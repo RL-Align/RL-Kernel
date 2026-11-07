@@ -352,6 +352,7 @@ def get_extensions():
                     "csrc/cuda/model_specific/qwenimage/det_linear.cu",
                     "csrc/cuda/model_specific/qwenimage/token_sum.cu",
                     "csrc/cuda/model_specific/qwenimage/latent_pack_unpack.cu",
+                    "csrc/cuda/model_specific/qwenimage/attn_out.cu",
                 ]
             )
             # The issue #386 CUDA bit reference must never inherit fast-math.
