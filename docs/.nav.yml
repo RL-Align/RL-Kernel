@@ -22,6 +22,7 @@ nav:
       - operators/tp-qkv-bias-gemm.md
       - operators/tp-attn-out-bias-gemm.md
       - operators/tp-mlp-gemm-gelu.md
+      - operators/tp-replicated-modules.md
       - operators/activation.md
       - operators/adaln-modulation.md
       - operators/attention.md
