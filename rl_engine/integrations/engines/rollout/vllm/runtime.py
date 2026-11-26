@@ -565,11 +565,20 @@ def _rollout_platform() -> str:
     NPU must be detected before treating the process as CUDA.
     """
 
-    if _npu_available():
-        return "npu"
-    if torch.version.hip is not None:
-        return "rocm"
-    return "cuda"
+    npu = _npu_available()
+    hip = getattr(torch.version, "hip", None)
+    if npu:
+        platform = "npu"
+    elif hip is not None:
+        platform = "rocm"
+    else:
+        platform = "cuda"
+    print(
+        "====lhd debug==== _rollout_platform "
+        f"pid={os.getpid()} npu_available={npu} hip={hip!r} -> {platform!r}",
+        flush=True,
+    )
+    return platform
 
 
 def _register_packed_inference_observer(observer: Any) -> None:
@@ -1893,10 +1902,24 @@ def _install_ascend_attention_hooks(integration: VllmIntegration) -> None:
 def _register_attention_backend(integration: VllmIntegration) -> None:
     global _RLK_ATTENTION_BACKEND, _RLK_ATTENTION_BUILDER, _RLK_ATTENTION_IMPL
 
-    if _rollout_platform() == "npu":
+    platform = _rollout_platform()
+    print(
+        "====lhd debug==== _register_attention_backend "
+        f"pid={os.getpid()} platform={platform!r}",
+        flush=True,
+    )
+    if platform == "npu":
+        print(
+            "====lhd debug==== _register_attention_backend -> Ascend hooks branch",
+            flush=True,
+        )
         _install_ascend_attention_hooks(integration)
         return
 
+    print(
+        "====lhd debug==== _register_attention_backend -> CUDA/ROCm register_backend branch",
+        flush=True,
+    )
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
     if torch.version.hip is not None:
@@ -2097,22 +2120,43 @@ def _register_attention_backend(integration: VllmIntegration) -> None:
 def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     """Install vLLM paged Attention, Qwen dense FFN and sampler Logp routes."""
 
+    print(
+        "====lhd debug==== install_vllm_integration enter "
+        f"pid={os.getpid()} module_file={__file__} "
+        f"cases={{att={plan.cases['attention'].case_id} "
+        f"ffn={plan.cases['ffn'].case_id} logp={plan.cases['logp'].case_id}}}",
+        flush=True,
+    )
     existing = get_active_integration("vllm")
     if existing is not None:
         if not isinstance(existing, VllmIntegration):
             raise RuntimeError("active vLLM integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("vLLM integration is already installed with another plan")
+        print(
+            "====lhd debug==== install_vllm_integration reuse existing integration",
+            flush=True,
+        )
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     set_active_integration("vllm", integration)
     platform = _rollout_platform()
     strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
     strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    print(
+        "====lhd debug==== install_vllm_integration branch "
+        f"platform={platform!r} strict_attention={strict_attention} "
+        f"strict_logp={strict_linear_logp}",
+        flush=True,
+    )
 
-    # Ascend: attention + FFN hooks. Skip CUDA FA shims, gpu_worker weight
-    # pool, ROCm layer diagnostics, and CUDA/ROCm logp sampler patches.
+    # Ascend: attention + FFN + logp hooks. Skip CUDA FA shims, gpu_worker
+    # weight pool, and ROCm layer / top-p capture diagnostics.
     if platform == "npu":
+        print(
+            "====lhd debug==== install_vllm_integration taking NPU early-return path",
+            flush=True,
+        )
         if strict_attention:
             try:
                 _patch_qwen3_strict_model()
@@ -2122,10 +2166,40 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     "confirm vLLM-Ascend still exposes "
                     "vllm.model_executor.models.qwen3.Qwen3Attention"
                 ) from exc
+        if strict_linear_logp:
+            # Transitional: pad LM-head to Megatron layout, route projection
+            # through Ascend det_gemm, publish context. AscendSampler subclasses
+            # vLLM Sampler; patching Sampler.forward covers it. No CUDA capture
+            # / ROCm worker sampler path.
+            from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+            _patch_qwen_lm_head_padding()
+            _patch_strict_lm_head_linear(det_gemm=DetGemmAscendOp())
+            _patch_qwen_compute_logits(integration)
         _register_attention_backend(integration)
         _patch_qwen_ffn(integration)
+        # Always patch Sampler so P/R also produces production readback; R
+        # routes through VllmLogpOperator + FusedLogpAscendOp (TP=1).
+        _patch_sampler(integration, strict_linear_logp=strict_linear_logp)
+        if strict_linear_logp:
+            integration.record_installed_hook(
+                "logp",
+                "vllm.model_executor.models.qwen3.Qwen3ForCausalLM.compute_logits,"
+                "vllm.v1.sample.sampler.Sampler.forward",
+            )
+        print(
+            "====lhd debug==== install_vllm_integration NPU path done "
+            "(attention + ffn + sampler"
+            f"{' + strict logp' if strict_linear_logp else ''} patched)",
+            flush=True,
+        )
         return integration
 
+    print(
+        "====lhd debug==== install_vllm_integration taking non-NPU "
+        f"({platform!r}) full path — Ascend hooks will NOT run here",
+        flush=True,
+    )
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
     # namespace before any attention backend is imported.
@@ -2182,9 +2256,32 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
 def register_vllm_plugin() -> None:
     """vLLM general-plugin entry point; inactive unless Vime exported a plan."""
 
-    if os.getenv("RL_KERNEL_VLLM_INTEGRATION", "").strip() not in {"1", "true", "True"}:
+    flag = os.getenv("RL_KERNEL_VLLM_INTEGRATION", "")
+    print(
+        "====lhd debug==== register_vllm_plugin enter "
+        f"pid={os.getpid()} RL_KERNEL_VLLM_INTEGRATION={flag!r} "
+        f"ATTENTION_CASE={os.getenv('RL_KERNEL_ATTENTION_CASE', '')!r} "
+        f"FFN_CASE={os.getenv('RL_KERNEL_FFN_CASE', '')!r} "
+        f"LOGP_CASE={os.getenv('RL_KERNEL_LOGP_CASE', '')!r} "
+        f"module_file={__file__}",
+        flush=True,
+    )
+    if flag.strip() not in {"1", "true", "True"}:
+        print(
+            "====lhd debug==== register_vllm_plugin SKIP "
+            "(RL_KERNEL_VLLM_INTEGRATION not enabled) — Ascend hooks will not install",
+            flush=True,
+        )
         return
+    print(
+        "====lhd debug==== register_vllm_plugin calling install_vllm_integration",
+        flush=True,
+    )
     install_vllm_integration(plan_from_environment())
+    print(
+        "====lhd debug==== register_vllm_plugin done",
+        flush=True,
+    )
 
 
 __all__ = [

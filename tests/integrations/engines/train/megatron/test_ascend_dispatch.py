@@ -179,7 +179,7 @@ def test_npu_ffn_uses_separate_ascend_linears(monkeypatch):
     )
 
 
-def _install_fake_megatron(monkeypatch, tp_world: int = 1):
+def _install_fake_megatron(monkeypatch, tp_world: int = 1, post_process: bool = True):
     import sys
     from types import ModuleType
 
@@ -233,7 +233,9 @@ def _install_fake_megatron(monkeypatch, tp_world: int = 1):
 
     class GPTModel:
         def __init__(self):
-            self.output_layer = ColumnParallelLinear()
+            self.post_process = post_process
+            if post_process:
+                self.output_layer = ColumnParallelLinear()
 
     gpt_model = ModuleType("megatron.core.models.gpt.gpt_model")
     gpt_model.GPTModel = GPTModel
@@ -309,6 +311,83 @@ def test_npu_logp_keeps_megatron_cross_entropy_off_npu(monkeypatch):
     loss = tensor_parallel.vocab_parallel_cross_entropy(logits, target)
 
     assert torch.equal(loss, torch.zeros(2, 3))
+
+
+def test_npu_logp_skips_pipeline_stages_without_lm_head(monkeypatch):
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+    import rl_engine.backends.ascend.logprob.logp as logp_mod
+
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", lambda: SimpleNamespace())
+    monkeypatch.setattr(logp_mod, "FusedLogpAscendOp", lambda: SimpleNamespace())
+    GPTModel, _column, _tensor_parallel = _install_fake_megatron(monkeypatch, post_process=False)
+
+    megatron_runtime._patch_npu_logp()
+    model = GPTModel()
+
+    assert model.post_process is False
+    assert not hasattr(model, "output_layer")
+
+
+def test_logp_training_uses_cuda_patch_off_npu(monkeypatch):
+    from rl_engine.integrations.common.state import clear_active_integration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    calls: list[str] = []
+    monkeypatch.setattr(megatron_runtime, "_npu_available", lambda: False)
+    monkeypatch.setattr(
+        megatron_runtime,
+        "_patch_strict_logp_output_layer",
+        lambda: calls.append("cuda"),
+    )
+    monkeypatch.setattr(
+        megatron_runtime,
+        "_patch_npu_logp",
+        lambda: calls.append("npu"),
+    )
+    clear_active_integration("megatron")
+    try:
+        megatron_runtime.install_megatron_integration(
+            IntegrationPlan.from_case_ids(logp="R/R"),
+            attention_classes=(),
+            ffn_classes=(),
+        )
+    finally:
+        clear_active_integration("megatron")
+
+    assert calls == ["cuda"]
+
+
+def test_logp_training_uses_npu_patch_on_npu(monkeypatch):
+    from rl_engine.integrations.common.state import clear_active_integration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    calls: list[str] = []
+    monkeypatch.setattr(megatron_runtime, "_npu_available", lambda: True)
+    monkeypatch.setattr(
+        megatron_runtime,
+        "_patch_strict_logp_output_layer",
+        lambda: calls.append("cuda"),
+    )
+    monkeypatch.setattr(
+        megatron_runtime,
+        "_patch_npu_logp",
+        lambda: calls.append("npu"),
+    )
+    clear_active_integration("megatron")
+    try:
+        integration = megatron_runtime.install_megatron_integration(
+            IntegrationPlan.from_case_ids(logp="R/R"),
+            attention_classes=(),
+            ffn_classes=(),
+        )
+    finally:
+        clear_active_integration("megatron")
+
+    assert calls == ["npu"]
+    assert integration._installed_hooks["logp"] == (
+        "megatron.core.models.gpt.gpt_model.GPTModel.output_layer,"
+        "megatron.core.tensor_parallel.vocab_parallel_cross_entropy"
+    )
 
 
 def test_npu_logp_rejects_tensor_parallel(monkeypatch):

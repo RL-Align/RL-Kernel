@@ -41,6 +41,7 @@ from rl_engine.integrations.common.operators import (
     _npu_available,
     _require_attention_accelerator,
     _require_ffn_accelerator,
+    _require_logp_accelerator,
     _require_nvidia_cuda,
     _split_gate_up,
     _strict_attention_projection_provenance,
@@ -1817,7 +1818,7 @@ class VllmLogpOperator:
         # Native sampling owns logits; strict selected-logp preserves its raw
         # local shard before the sampler applies in-place transformations.
         source_logits = logits
-        _require_nvidia_cuda(source_logits, "Logp")
+        runtime_platform = _require_logp_accelerator(source_logits)
         context = None
         local_logits = None
         sampling_mask = None
@@ -1830,7 +1831,7 @@ class VllmLogpOperator:
         replicated_sparse = (
             self._strict_linear_logp
             and self._worker_sampler
-            and torch.version.hip is not None
+            and runtime_platform == "rocm"
             and not torch.is_grad_enabled()
             and bool(
                 (sampler.sampling_states.top_p.np[sampling_metadata.idx_mapping_np] != 1.0).any()
@@ -1840,10 +1841,9 @@ class VllmLogpOperator:
         if sampling_temperature is None:
             sampling_temperature = 1.0
         support_temperature = sampling_temperature
-        if torch.version.hip is None:
-            # CUDA supports greedy sampling here. ROCm uses the command's
-            # positive scalar temperature inside the shared HIP scorer, as in
-            # the historical path; do not launch unused CUDA preprocessing.
+        if runtime_platform == "cuda":
+            # CUDA supports greedy sampling here. ROCm/NPU keep the framework
+            # temperature; do not launch unused CUDA preprocessing on them.
             if isinstance(sampling_temperature, torch.Tensor):
                 sampling_temperature = torch.where(
                     sampling_temperature < 1e-5, 1.0, sampling_temperature
@@ -1901,7 +1901,7 @@ class VllmLogpOperator:
                             available,
                         )
                     )
-            if getattr(torch.version, "hip", None) is None and (
+            if runtime_platform == "cuda" and (
                 getattr(sampling_metadata, "top_p", None) is not None
                 or getattr(sampling_metadata, "top_k", None) is not None
             ):
@@ -1961,7 +1961,23 @@ class VllmLogpOperator:
                     f"{context.hidden.size(0)} != {token_ids.numel()}"
                 )
             assert self._linear_logp is not None
-            if getattr(torch.version, "hip", None) is not None:
+            if runtime_platform == "npu":
+                # Transitional Ascend path: TP=1 selected logp from reused logits.
+                # Skip CUDA capture / ROCm sparse-nucleus replay for now.
+                selected = self._linear_logp.from_local_logits(
+                    local_logits,
+                    token_ids,
+                    tp_group=context.tp_group,
+                    vocab_start_index=context.vocab_start_index,
+                    global_vocab_size=context.global_vocab_size,
+                    real_vocab_size=context.real_vocab_size,
+                    temperature=sampling_temperature,
+                    target="rollout",
+                    diagnostics_hidden=context.hidden,
+                    diagnostics_lm_head_weight=context.lm_head_weight,
+                )
+                top_p_replay = False
+            elif getattr(torch.version, "hip", None) is not None:
                 top_p_replay = False
                 if self._worker_sampler:
                     # The GPU worker passes InputBatch, with sampling parameters
@@ -2048,18 +2064,19 @@ class VllmLogpOperator:
                     diagnostics_lm_head_weight=context.lm_head_weight,
                 )
             strict_provenance = self._linear_logp.provenance
-            expected_entrypoints = {
-                (
+            if runtime_platform == "npu":
+                expected_entrypoints = {"ascend_fused_logp_from_local_logits_tp1"}
+            elif torch.version.hip is not None:
+                expected_entrypoints = {
                     (
                         "sparse_nucleus_logp_from_local_logits_tp"
                         if top_p_replay
                         else "rocm_vocab_parallel_logp_from_local_logits_tp"
                     )
-                    if torch.version.hip is not None
-                    else "sm90_deterministic_logp_from_local_logits_tp"
-                )
-            }
-            if top_p_replay and torch.version.hip is None:
+                }
+            else:
+                expected_entrypoints = {"sm90_deterministic_logp_from_local_logits_tp"}
+            if top_p_replay and runtime_platform == "cuda":
                 expected_entrypoints.add("sm90_deterministic_top_p_logp_from_local_logits_tp")
             if replicated_sparse:
                 expected_entrypoints.add("sparse_nucleus_logp_from_replicated_logits")
@@ -2075,7 +2092,7 @@ class VllmLogpOperator:
             provenance = {
                 **dict(strict_provenance),
                 "runtime_platform": _device_name(local_logits),
-                "triton_used": torch.version.hip is not None,
+                "triton_used": runtime_platform == "rocm",
                 "execution": {
                     "role": "vllm_rollout_linear_logprob",
                     "strict_backend": True,

@@ -1137,6 +1137,9 @@ def _patch_npu_logp() -> None:
 
     def init_wrapped(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
+        # Non-final pipeline stages set post_process False and have no LM head.
+        if not getattr(self, "post_process", True):
+            return
         layer = getattr(self, "output_layer", None)
         if not isinstance(layer, ColumnParallelLinear):
             raise RuntimeError("strict Ascend logprob requires ColumnParallelLinear output_layer")
@@ -1242,13 +1245,11 @@ def install_megatron_integration(
     _patch_layer_alignment_diagnostics()
     npu_logp_patched = False
     if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        try:
-            _patch_strict_logp_output_layer()
-        except ModuleNotFoundError:
-            pass
         if _npu_available():
             _patch_npu_logp()
             npu_logp_patched = True
+        else:
+            _patch_strict_logp_output_layer()
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _patch_strict_rocm_rope()
         _patch_strict_attention_projections()

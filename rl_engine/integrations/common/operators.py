@@ -94,6 +94,18 @@ def _require_ffn_accelerator(tensor: torch.Tensor) -> str:
     return "rocm" if torch.version.hip is not None else "cuda"
 
 
+def _require_logp_accelerator(tensor: torch.Tensor) -> str:
+    """Return the Logp platform for the tensor's accelerator device."""
+
+    if tensor.device.type == "npu":
+        return "npu"
+    if tensor.device.type != "cuda":
+        raise RuntimeError(
+            "strict Logp R/R requires CUDA, ROCm, or Ascend NPU tensors"
+        )
+    return "rocm" if torch.version.hip is not None else "cuda"
+
+
 def _require_attention_accelerator(tensor: torch.Tensor) -> str:
     """Return the Attention platform for the tensor's accelerator device."""
 
