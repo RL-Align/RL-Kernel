@@ -83,10 +83,14 @@ def _require_nvidia_cuda(tensor: torch.Tensor, module: str) -> None:
 
 
 def _require_attention_accelerator(tensor: torch.Tensor) -> str:
-    """Return the real Attention platform behind PyTorch's CUDA device API."""
+    """Return the Attention platform for the tensor's accelerator device."""
 
+    if tensor.device.type == "npu":
+        return "npu"
     if tensor.device.type != "cuda":
-        raise RuntimeError("strict Attention R/R requires CUDA or ROCm GPU tensors")
+        raise RuntimeError(
+            "strict Attention R/R requires CUDA, ROCm, or Ascend NPU tensors"
+        )
     return "rocm" if torch.version.hip is not None else "cuda"
 
 
