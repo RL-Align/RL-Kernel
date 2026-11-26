@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Ascend Qwen3 FFN assembled from deterministic GEMM + split SwiGLU.
+
+Rollout transitional path (TP=1 / CP=1): separate gate/up linears, then
+``SwiGLUAscendOp``, then down projection. No packed SwiGLU kernel and no
+TP collective yet — ACL-graph custom-op observer wiring is deferred.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import torch
+from torch import Tensor
+
+BACKEND_ID = "rlkernel.ffn.qwen3.deterministic.v1"
+
+
+def register_packed_inference_observer(callback: Callable[[], None]) -> None:
+    """Accept the CUDA/ROCm-style observer without arming it on Ascend yet.
+
+    Ascend rollout FFN does not yet register an ACL-graph-safe custom op, so
+    there is no graph-captured execution point to notify. Returning here keeps
+    ``_patch_qwen_ffn`` installable on NPU without failing closed on the
+    observer. Wire a real callback when the ACL-graph custom op lands.
+    """
+
+    if not callable(callback):
+        raise TypeError("packed inference observer must be callable")
+
+
+def _split_gate_up(weight: Tensor, name: str) -> tuple[Tensor, Tensor]:
+    if weight.size(0) % 2:
+        raise ValueError(f"{name} first dimension must contain equal gate/up shards")
+    gate, up = weight.chunk(2, dim=0)
+    return gate.contiguous(), up.contiguous()
+
+
+def _validate_npu_tensor(tensor: Tensor, name: str) -> None:
+    if tensor.device.type != "npu":
+        raise RuntimeError(f"strict Ascend FFN requires NPU {name}, got {tensor.device}")
+    if tensor.dtype != torch.bfloat16:
+        raise TypeError(f"strict Ascend FFN requires bf16 {name}, got {tensor.dtype}")
+
+
+def _validate_ffn_inputs(
+    rmsnorm_output: Tensor,
+    gate_weight: Tensor,
+    up_weight: Tensor,
+    down_weight: Tensor,
+    fused_gate_up_weight: Tensor | None,
+) -> None:
+    for name, value in (
+        ("rmsnorm_output", rmsnorm_output),
+        ("gate_weight", gate_weight),
+        ("up_weight", up_weight),
+        ("down_weight", down_weight),
+    ):
+        _validate_npu_tensor(value, name)
+    if fused_gate_up_weight is not None:
+        _validate_npu_tensor(fused_gate_up_weight, "fused_gate_up_weight")
+        if fused_gate_up_weight.shape != (
+            gate_weight.shape[0] + up_weight.shape[0],
+            gate_weight.shape[1],
+        ):
+            raise ValueError("fused_gate_up_weight must match stacked gate/up shapes")
+    if gate_weight.shape != up_weight.shape:
+        raise ValueError("gate_weight and up_weight must share shape")
+    if gate_weight.shape[1] != rmsnorm_output.shape[-1]:
+        raise ValueError("gate/up in-features must match rmsnorm_output hidden size")
+    if down_weight.shape[1] != gate_weight.shape[0]:
+        raise ValueError("down_weight in-features must match gate/up out-features")
+    if down_weight.shape[0] != rmsnorm_output.shape[-1]:
+        raise ValueError("down_weight out-features must match rmsnorm_output hidden size")
+
+
+def _tp_world_size(tp_group: Any) -> int:
+    if tp_group is None:
+        return 1
+    import torch.distributed as dist
+
+    return int(dist.get_world_size(group=tp_group))
+
+
+def _gemm() -> Any:
+    from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+    return DetGemmAscendOp()
+
+
+def _swiglu() -> Any:
+    from rl_engine.backends.ascend.activation.swiglu import SwiGLUAscendOp
+
+    return SwiGLUAscendOp()
+
+
+def qwen3_ffn(
+    rmsnorm_output: Tensor,
+    gate_weight: Tensor,
+    up_weight: Tensor,
+    down_weight: Tensor,
+    *,
+    fused_gate_up_weight: Tensor | None = None,
+    tp_group: Any = None,
+    cp_group: Any = None,
+    sequence_parallel: bool = False,
+    deterministic: bool | None = None,
+    disable_split_k: bool | None = None,
+) -> Tensor:
+    """Bias-free SiLU-gated FFN on Ascend (TP=1 / CP=1 transitional path)."""
+
+    del disable_split_k
+    if not isinstance(sequence_parallel, bool):
+        raise TypeError("sequence_parallel must be a bool.")
+    if sequence_parallel:
+        raise RuntimeError("strict Ascend FFN does not support sequence parallelism")
+    if cp_group is not None:
+        raise RuntimeError("strict Ascend FFN requires CP=1")
+    if deterministic is False:
+        raise RuntimeError("strict Ascend FFN only supports deterministic=True")
+    tp_world = _tp_world_size(tp_group)
+    if tp_world != 1:
+        raise RuntimeError(f"strict Ascend FFN requires TP=1, got TP={tp_world}")
+    if fused_gate_up_weight is not None:
+        gate_weight, up_weight = _split_gate_up(fused_gate_up_weight, "fused_gate_up_weight")
+    _validate_ffn_inputs(
+        rmsnorm_output,
+        gate_weight,
+        up_weight,
+        down_weight,
+        fused_gate_up_weight=None,
+    )
+    input_shape = rmsnorm_output.shape
+    hidden_2d = rmsnorm_output.reshape(-1, input_shape[-1]).contiguous()
+    gemm = _gemm()
+    activated = _swiglu()(gemm.linear(hidden_2d, gate_weight), gemm.linear(hidden_2d, up_weight))
+    output = gemm.linear(activated, down_weight)
+    return output.reshape(*input_shape[:-1], down_weight.shape[0])
+
+
+def qwen3_ffn_packed_inference(
+    rmsnorm_output: Tensor,
+    fused_gate_up_weight: Tensor,
+    down_weight: Tensor,
+    *,
+    collective_handle: int = 0,
+    tp_world_size: int = 1,
+    collective: Any | None = None,
+) -> Tensor:
+    """Inference entry matching the CUDA/ROCm packed API for TP=1 only."""
+
+    del collective_handle, collective
+    if tp_world_size != 1:
+        raise RuntimeError(
+            f"strict Ascend packed FFN requires TP=1, got TP={tp_world_size}"
+        )
+    gate, up = _split_gate_up(fused_gate_up_weight, "fused_gate_up_weight")
+    return qwen3_ffn(
+        rmsnorm_output,
+        gate,
+        up,
+        down_weight,
+        fused_gate_up_weight=None,
+        tp_group=None,
+        cp_group=None,
+        sequence_parallel=False,
+        deterministic=True,
+    )
+
+
+class Qwen3FFNOp:
+    """Instantiable Ascend Qwen3 FFN for semantic operator dispatch."""
+
+    op_class = "ffn"
+    is_batch_invariant = True
+    backend_id = BACKEND_ID
+
+    def __init__(self) -> None:
+        self._gemm: Any | None = None
+        self._swiglu: Any | None = None
+
+    def prepare_packed_inference(
+        self,
+        fused_gate_up_weight: Tensor,
+        down_weight: Tensor,
+        *,
+        tp_group: Any,
+    ) -> tuple[int, int]:
+        """Bind rollout TP resources. Ascend transitional path only allows TP=1."""
+
+        del fused_gate_up_weight, down_weight
+        tp_world_size = _tp_world_size(tp_group)
+        if tp_world_size != 1:
+            raise RuntimeError(
+                f"strict Ascend packed FFN requires TP=1, got TP={tp_world_size}"
+            )
+        return 0, tp_world_size
+
+    def packed_inference_backend_id(self, collective_handle: int) -> str:
+        del collective_handle
+        return "none"
+
+    def packed_inference(
+        self,
+        rmsnorm_output: Tensor,
+        fused_gate_up_weight: Tensor,
+        down_weight: Tensor,
+        *,
+        collective_handle: int,
+        tp_world_size: int,
+    ) -> Tensor:
+        return qwen3_ffn_packed_inference(
+            rmsnorm_output,
+            fused_gate_up_weight,
+            down_weight,
+            collective_handle=collective_handle,
+            tp_world_size=tp_world_size,
+        )
+
+    def __call__(
+        self,
+        rmsnorm_output: Tensor,
+        gate_weight: Tensor,
+        up_weight: Tensor,
+        down_weight: Tensor,
+        *,
+        fused_gate_up_weight: Tensor | None = None,
+        tp_group: Any = None,
+        cp_group: Any = None,
+        sequence_parallel: bool = False,
+        deterministic: bool | None = None,
+        disable_split_k: bool | None = None,
+    ) -> Tensor:
+        return self.apply(
+            rmsnorm_output,
+            gate_weight,
+            up_weight,
+            down_weight,
+            fused_gate_up_weight=fused_gate_up_weight,
+            tp_group=tp_group,
+            cp_group=cp_group,
+            sequence_parallel=sequence_parallel,
+            deterministic=deterministic,
+            disable_split_k=disable_split_k,
+        )
+
+    def apply(
+        self,
+        rmsnorm_output: Tensor,
+        gate_weight: Tensor,
+        up_weight: Tensor,
+        down_weight: Tensor,
+        *,
+        fused_gate_up_weight: Tensor | None = None,
+        tp_group: Any = None,
+        cp_group: Any = None,
+        sequence_parallel: bool = False,
+        deterministic: bool | None = None,
+        disable_split_k: bool | None = None,
+    ) -> Tensor:
+        return qwen3_ffn(
+            rmsnorm_output,
+            gate_weight,
+            up_weight,
+            down_weight,
+            fused_gate_up_weight=fused_gate_up_weight,
+            tp_group=tp_group,
+            cp_group=cp_group,
+            sequence_parallel=sequence_parallel,
+            deterministic=deterministic,
+            disable_split_k=disable_split_k,
+        )
+
+
+__all__ = [
+    "BACKEND_ID",
+    "Qwen3FFNOp",
+    "qwen3_ffn",
+    "qwen3_ffn_packed_inference",
+    "register_packed_inference_observer",
+]

@@ -82,6 +82,18 @@ def _require_nvidia_cuda(tensor: torch.Tensor, module: str) -> None:
         raise RuntimeError(f"strict {module} R/R requires CUDA/ROCm GPU tensors")
 
 
+def _require_ffn_accelerator(tensor: torch.Tensor) -> str:
+    """Return the FFN platform for the tensor's accelerator device."""
+
+    if tensor.device.type == "npu":
+        return "npu"
+    if tensor.device.type != "cuda":
+        raise RuntimeError(
+            "strict FFN R/R requires CUDA, ROCm, or Ascend NPU tensors"
+        )
+    return "rocm" if torch.version.hip is not None else "cuda"
+
+
 def _require_attention_accelerator(tensor: torch.Tensor) -> str:
     """Return the Attention platform for the tensor's accelerator device."""
 

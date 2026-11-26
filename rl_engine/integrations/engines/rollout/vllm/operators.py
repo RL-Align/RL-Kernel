@@ -40,6 +40,7 @@ from rl_engine.integrations.common.operators import (
     _dtype_name,
     _npu_available,
     _require_attention_accelerator,
+    _require_ffn_accelerator,
     _require_nvidia_cuda,
     _split_gate_up,
     _strict_attention_projection_provenance,
@@ -1522,7 +1523,19 @@ class VllmFFNOperator:
 
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj")
         down = _weight(module.down_proj, "down_proj")
+        # Bind may run while weights are still on CPU in unit tests; hard
+        # accelerator checks belong in ``__call__``.
+        if fused_gate_up.device.type == "npu":
+            runtime_platform = "npu"
+        elif torch.version.hip is not None:
+            runtime_platform = "rocm"
+        else:
+            runtime_platform = "cuda"
         tp_world, tp_rank, tp_group = _vllm_tp_coordinates()
+        if runtime_platform == "npu" and tp_world != 1:
+            raise RuntimeError(
+                f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}"
+            )
         self._tp_coordinates = (tp_world, tp_rank, tp_group)
         operator = self._handle.get(
             fused_gate_up,
@@ -1553,13 +1566,41 @@ class VllmFFNOperator:
             bound_tp_world,
             backend_id,
         )
-        self._set_runtime_provenance(tp_world, backend_id)
+        self._set_runtime_provenance(
+            tp_world, backend_id, runtime_platform=runtime_platform
+        )
         return collective_handle, bound_tp_world
 
     def _set_runtime_provenance(
-        self, tp_world: int, deterministic_all_reduce_backend: str = "unbound"
+        self,
+        tp_world: int,
+        deterministic_all_reduce_backend: str = "unbound",
+        *,
+        runtime_platform: str | None = None,
     ) -> None:
-        runtime_platform = "rocm" if torch.version.hip is not None else "cuda"
+        if runtime_platform is None:
+            runtime_platform = "rocm" if torch.version.hip is not None else "cuda"
+        if runtime_platform == "npu":
+            if tp_world != 1:
+                raise RuntimeError(
+                    f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}"
+                )
+            self._last_provenance = {
+                "framework_layout": "vllm_tensor_parallel",
+                "tp_world_size": tp_world,
+                "runtime_platform": "npu",
+                "actual_backend": "rlkernel.ascend.det_gemm_swiglu",
+                "gemm_backend": "rlkernel.ascend.det_gemm",
+                "fallback": False,
+                "gate_up_projection": "separate_linear",
+                "deterministic_all_reduce_backend": (
+                    "none"
+                    if deterministic_all_reduce_backend in {"none", "unbound"}
+                    else deterministic_all_reduce_backend
+                ),
+                "triton_used": False,
+            }
+            return
         self._last_provenance = {
             "framework_layout": "vllm_tensor_parallel",
             "tp_world_size": tp_world,
@@ -1573,12 +1614,16 @@ class VllmFFNOperator:
         }
 
     def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        _require_nvidia_cuda(hidden_states, "FFN")
+        runtime_platform = _require_ffn_accelerator(hidden_states)
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj").contiguous()
         down = _weight(module.down_proj, "down_proj").contiguous()
         if self._tp_coordinates is None:
             self._tp_coordinates = _vllm_tp_coordinates()
         tp_world, _tp_rank, tp_group = self._tp_coordinates
+        if runtime_platform == "npu" and tp_world != 1:
+            raise RuntimeError(
+                f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}"
+            )
         operator = self._handle.get(
             hidden_states,
             topology={
@@ -1590,7 +1635,9 @@ class VllmFFNOperator:
         bound_backend = "unbound"
         if self._packed_inference_binding is not None:
             bound_backend = self._packed_inference_binding[2]
-        self._set_runtime_provenance(tp_world, bound_backend)
+        self._set_runtime_provenance(
+            tp_world, bound_backend, runtime_platform=runtime_platform
+        )
         if self._packed_inference_binding is not None:
             collective_handle, bound_tp_world, _ = self._packed_inference_binding
             if bound_tp_world != tp_world:
@@ -1616,6 +1663,7 @@ class VllmFFNOperator:
                 deterministic=True,
             )
         return output
+
 
 def _full_vocab_contract(logits: torch.Tensor) -> LogprobContract:
     dtype = {

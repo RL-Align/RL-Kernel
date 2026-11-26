@@ -122,10 +122,21 @@ ROCm 上已有「direct paged、无需 dense 物化」的先例（AITER batch-pr
 
 `P/P`（纯原生 MindSpeed / vLLM-Ascend、不经 RL-Kernel `R`）不在本门禁内；与训推 `R` 对齐目标无关。
 
+## Rollout FFN（过渡）
+
+与 Attention 不同，FFN **无 paged 布局缺口**。仓内已有 `DetGemmAscendOp` + 分离 `SwiGLUAscendOp`；过渡路径是拼装 + 接线，**不新增 Ascend C kernel**。
+
+| 项 | 做法 |
+| --- | --- |
+| 算子 | `rl_engine.backends.ascend.ffn`：`det_gemm.linear(gate/up)` → SwiGLU → down；`ops/ffn/qwen3.py` 在 NPU 上绑定该实现 |
+| 钩子 | NPU `install_vllm_integration` 调用 `_patch_qwen_ffn`；`VllmFFNOperator` 放行 npu，TP=1 |
+| Observer | `register_packed_inference_observer` 在 NPU 上 **no-op**（尚无 ACL-graph custom op）；图捕获就绪后再补回调 |
+| 不做（过渡） | `swiglu_packed`、TP>1 collective、ACL-graph custom op |
+
 ## 非目标
 
 - 不把 MindSpeed / 生产 `npu_fusion_attention` 记成 RL-Kernel `R`。
-- 不在本文展开 FFN/Logp 算子实现细节（仅记录与 attention 共用的 TP=1 约束）。
+- Logp rollout `R` 仍未在本文展开。
 - Launch / `RL_KERNEL_VLLM_INTEGRATION` 属进程接线，不属本缺口的算子解法。
 
 ## 状态与后续
@@ -135,6 +146,7 @@ ROCm 上已有「direct paged、无需 dense 物化」的先例（AITER batch-pr
 | A：Ascend attention 钩子 | 已接（`runtime.py` `_install_ascend_attention_hooks`） |
 | B4/B5：rollout 侧 gather/reshape | **过渡已落地**（`VllmAttentionOperator._npu_attention` 按 request gather）；有算子 paged/packed 入口后应删除或降级 |
 | B6：R 路径 cache 写入与算术拆分 | **过渡按改法 B 已落地**（operator 内显式 `impl.reshape_and_cache`，再 dense op）；长期仍可改为只替换 `forward_impl` |
+| Rollout FFN `R`（TP=1 拼装） | **过渡已落地**（`backends/ascend/ffn` + NPU `_patch_qwen_ffn`；observer no-op） |
 | 算子：paged / packed / decode 合同 | **open** — 后续 kernel 工作项 |
 | 训推多 TP / CP（确定性 collective） | **blocked** — 训练与 rollout 严格路径均 TP=1、CP=1；见上文「并行约束」 |
 

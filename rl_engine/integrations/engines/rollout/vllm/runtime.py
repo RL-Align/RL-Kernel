@@ -573,11 +573,11 @@ def _rollout_platform() -> str:
 
 
 def _register_packed_inference_observer(observer: Any) -> None:
-    """Lazy FFN packed-inference evidence callback for CUDA/ROCm backends.
+    """Lazy FFN packed-inference evidence callback for graph-captured backends.
 
-    This is only the CUDA/ROCm FFN custom-op observer used by ``_patch_qwen_ffn``.
-    It does not gate Ascend cudagraph / ACL graph; Ascend FFN observer wiring is
-    a later step when rollout FFN ``R`` is installed on NPU.
+    CUDA/ROCm arm the custom-op observer used by ``_patch_qwen_ffn``. Ascend
+    currently accepts the same registration as a no-op until an ACL-graph
+    custom op exists; this does not gate ACL graph capture itself.
     """
 
     platform = _rollout_platform()
@@ -589,10 +589,16 @@ def _register_packed_inference_observer(observer: Any) -> None:
         from rl_engine.backends.cuda.ffn.ffn import (
             register_packed_inference_observer as register,
         )
+    elif platform == "npu":
+        # Transitional: Ascend FFN has no ACL-graph custom op yet, so the
+        # observer is accepted as a no-op. Revisit when packed custom-op lands.
+        from rl_engine.backends.ascend.ffn.ffn import (
+            register_packed_inference_observer as register,
+        )
     else:
         raise RuntimeError(
             "packed FFN inference observer is not wired for "
-            f"platform {platform!r} yet (Ascend cudagraph/ACL graph is unrelated)"
+            f"platform {platform!r}"
         )
     register(observer)
 
@@ -2104,8 +2110,8 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
     strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
 
-    # Ascend (A): attention hooks only. Skip CUDA FA shims, gpu_worker weight
-    # pool, ROCm layer diagnostics, and CUDA/ROCm FFN/logp sampler patches.
+    # Ascend: attention + FFN hooks. Skip CUDA FA shims, gpu_worker weight
+    # pool, ROCm layer diagnostics, and CUDA/ROCm logp sampler patches.
     if platform == "npu":
         if strict_attention:
             try:
@@ -2117,6 +2123,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     "vllm.model_executor.models.qwen3.Qwen3Attention"
                 ) from exc
         _register_attention_backend(integration)
+        _patch_qwen_ffn(integration)
         return integration
 
     # vLLM imports this legacy rotary path even when every operator is routed
