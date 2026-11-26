@@ -143,6 +143,13 @@ def test_npu_install_patches_ffn(monkeypatch):
         "_patch_qwen_ffn",
         lambda integration: patched.append(("ffn", type(integration).__name__)),
     )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_sampler",
+        lambda integration, *, strict_linear_logp: patched.append(
+            ("sampler", strict_linear_logp)
+        ),
+    )
 
     from rl_engine.integrations.common.state import clear_active_integration
     from rl_engine.runtime.plan import IntegrationPlan
@@ -152,6 +159,7 @@ def test_npu_install_patches_ffn(monkeypatch):
     try:
         integration = vllm_runtime.install_vllm_integration(plan)
         assert ("ffn", "VllmIntegration") in patched
+        assert ("sampler", False) in patched
         assert integration.plan == plan
     finally:
         clear_active_integration("vllm")

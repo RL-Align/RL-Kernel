@@ -116,7 +116,7 @@ ROCm 上已有「direct paged、无需 dense 物化」的先例（AITER batch-pr
 | 侧 | 约束 | 代码事实（摘） |
 | --- | --- | --- |
 | **训练**（Megatron / MindSpeed 桥） | Attention、FFN、QKV/O 投影、logp 均强制 TP=1（Attention/FFN 另要求 CP=1） | `MegatronAttentionOperator`：`strict Ascend Attention requires TP=1 and CP=1`；`MegatronFFNOperator`：`strict Ascend FFN requires TP=1 and CP=1`；`runtime.py` 中 NPU projection / logp 同样拒 `TP!=1` |
-| **Rollout**（vLLM-Ascend） | Attention `R` 绑定强制 TP=1；FFN `R` 另文接线时同样先按 TP=1 | `VllmAttentionOperator` NPU 分支：`got TP=…` 当 `tp_world != 1` |
+| **Rollout**（vLLM-Ascend） | Attention / FFN / Logp `R` 均强制 TP=1 | `VllmAttentionOperator` / FFN packed / `LinearLogpWrapper.from_local_logits` NPU 分支：`TP!=1` 即报错 |
 
 根因不是「verl 配不了多卡」，而是 Ascend 侧尚无与 CUDA/ROCm 对等的**确定性 TP collective / canonical shard 树**。多 TP 属于后续并行工作项，**不**随 B4–B6 过渡路径自动放开。
 
@@ -133,10 +133,22 @@ ROCm 上已有「direct paged、无需 dense 物化」的先例（AITER batch-pr
 | Observer | `register_packed_inference_observer` 在 NPU 上 **no-op**（尚无 ACL-graph custom op）；图捕获就绪后再补回调 |
 | 不做（过渡） | `swiglu_packed`、TP>1 collective、ACL-graph custom op |
 
+## Rollout Logp（过渡）
+
+与 FFN 类似：**算子积木已有，缺的是 rollout 接线**；不新增 Ascend C kernel。训练侧 `_patch_npu_logp` 已接；rollout 侧原先 NPU `install` 提前 return，logp 完全未装。
+
+| 项 | 做法 |
+| --- | --- |
+| 算子 | `FusedLogpAscendOp`（复用已物化 logits）/ `FusedLinearLogpAscendOp`（训侧重算）；`LinearLogpWrapper.from_local_logits` NPU 分支 entrypoint=`ascend_fused_logp_from_local_logits_tp1` |
+| LM-head | `_patch_qwen_lm_head_padding` + `_patch_strict_lm_head_linear(det_gemm=DetGemmAscendOp())` |
+| Context | `_patch_qwen_compute_logits` 发布 hidden + LM-head shard |
+| Sampler | patch `vllm.v1.sample.sampler.Sampler.forward`（`AscendSampler` 继承该类，覆盖 vLLM-Ascend 热路径）；`VllmLogpOperator` NPU 走 `from_local_logits`，不做 CUDA capture / ROCm sparse-nucleus replay |
+| 约束 | TP=1；需 `RL_KERNEL_VLLM_REAL_VOCAB_SIZE` / `PADDED_VOCAB_SIZE`；进程需 `RL_KERNEL_VLLM_INTEGRATION=1` |
+| 不做（过渡） | TP>1 vocab-parallel logp、Ascend top-p nucleus replay、CUDA capture 路径 |
+
 ## 非目标
 
 - 不把 MindSpeed / 生产 `npu_fusion_attention` 记成 RL-Kernel `R`。
-- Logp rollout `R` 仍未在本文展开。
 - Launch / `RL_KERNEL_VLLM_INTEGRATION` 属进程接线，不属本缺口的算子解法。
 
 ## 状态与后续
@@ -147,6 +159,7 @@ ROCm 上已有「direct paged、无需 dense 物化」的先例（AITER batch-pr
 | B4/B5：rollout 侧 gather/reshape | **过渡已落地**（`VllmAttentionOperator._npu_attention` 按 request gather）；有算子 paged/packed 入口后应删除或降级 |
 | B6：R 路径 cache 写入与算术拆分 | **过渡按改法 B 已落地**（operator 内显式 `impl.reshape_and_cache`，再 dense op）；长期仍可改为只替换 `forward_impl` |
 | Rollout FFN `R`（TP=1 拼装） | **过渡已落地**（`backends/ascend/ffn` + NPU `_patch_qwen_ffn`；observer no-op） |
+| Rollout Logp `R`（TP=1） | **过渡已落地**（NPU install：lm_head padding/det_gemm + compute_logits + `Sampler.forward`；`from_local_logits` → `FusedLogpAscendOp`） |
 | 算子：paged / packed / decode 合同 | **open** — 后续 kernel 工作项 |
 | 训推多 TP / CP（确定性 collective） | **blocked** — 训练与 rollout 严格路径均 TP=1、CP=1；见上文「并行约束」 |
 
