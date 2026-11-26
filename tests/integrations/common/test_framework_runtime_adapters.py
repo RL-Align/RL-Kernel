@@ -289,6 +289,10 @@ def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
     monkeypatch,
 ):
     monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available",
+        lambda: False,
+    )
     plan = IntegrationPlan.from_case_ids(attention="P/R")
 
     configure_vllm_environment(plan)
@@ -297,8 +301,25 @@ def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
     assert os.environ["VLLM_ATTENTION_BACKEND"] == expected
 
 
+def test_vllm_ascend_attention_leaves_backend_env_unset(monkeypatch):
+    monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available",
+        lambda: True,
+    )
+    plan = IntegrationPlan.from_case_ids(attention="P/R")
+
+    configure_vllm_environment(plan)
+
+    assert "VLLM_ATTENTION_BACKEND" not in os.environ
+
+
 def test_vllm_rocm_attention_selects_aiter_metadata_backend(monkeypatch):
     monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available",
+        lambda: False,
+    )
     monkeypatch.setattr(torch.version, "hip", "7.1")
     plan = IntegrationPlan.from_case_ids(attention="P/R")
 
@@ -336,6 +357,10 @@ def test_vllm_rocm_registration_wraps_aiter_backend(monkeypatch):
     aiter.AiterFlashAttentionMetadataBuilder = AiterBuilder
     monkeypatch.setitem(sys.modules, registry.__name__, registry)
     monkeypatch.setitem(sys.modules, aiter.__name__, aiter)
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available",
+        lambda: False,
+    )
     monkeypatch.setattr(torch.version, "hip", "7.1")
 
     plan = IntegrationPlan.from_case_ids(attention="P/R")
@@ -368,6 +393,85 @@ def test_vllm_rocm_registration_wraps_aiter_backend(monkeypatch):
             "rl_engine.integrations.engines.rollout.vllm.runtime.RlKernelAttentionBackend",
         )
     ]
+
+
+def test_vllm_ascend_hooks_patch_dense_backend_selector(monkeypatch):
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available",
+        lambda: True,
+    )
+
+    class AscendAttentionBackendImpl:
+        def forward(self, *args, **kwargs):
+            return ("native", args, kwargs)
+
+    class AscendAttentionMetadataBuilder:
+        pass
+
+    class AscendAttentionBackend:
+        @staticmethod
+        def get_impl_cls():
+            return AscendAttentionBackendImpl
+
+        @staticmethod
+        def get_builder_cls():
+            return AscendAttentionMetadataBuilder
+
+        @classmethod
+        def supports_pcp(cls):
+            return cls is AscendAttentionBackend
+
+    class NPUPlatform:
+        @classmethod
+        def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads=None):
+            del selected_backend, attn_selector_config, num_heads
+            return "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
+
+    attention_v1 = ModuleType("vllm_ascend.attention.attention_v1")
+    attention_v1.AscendAttentionBackend = AscendAttentionBackend
+    attention_v1.AscendAttentionBackendImpl = AscendAttentionBackendImpl
+    attention_v1.AscendAttentionMetadataBuilder = AscendAttentionMetadataBuilder
+    attention_pkg = ModuleType("vllm_ascend.attention")
+    attention_pkg.attention_v1 = attention_v1
+    utils = ModuleType("vllm_ascend.attention.utils")
+    utils.enable_dcp = lambda: False
+    platform_mod = ModuleType("vllm_ascend.platform")
+    platform_mod.NPUPlatform = NPUPlatform
+    ascend_root = ModuleType("vllm_ascend")
+    ascend_root.attention = attention_pkg
+    ascend_root.platform = platform_mod
+    monkeypatch.setitem(sys.modules, "vllm_ascend", ascend_root)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention", attention_pkg)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.attention_v1", attention_v1)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.utils", utils)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.platform", platform_mod)
+
+    plan = IntegrationPlan.from_case_ids(attention="P/R")
+
+    class Integration:
+        def __init__(self):
+            self.plan = plan
+            self.installed = {}
+            self.hooks = []
+
+        def install_operator(self, module, operator):
+            self.installed[module] = operator
+
+        def record_installed_hook(self, module, hook):
+            self.hooks.append((module, hook))
+
+    integration = Integration()
+    _register_attention_backend(integration)
+
+    assert "attention" in integration.installed
+    assert integration.hooks == [
+        (
+            "attention",
+            "rl_engine.integrations.engines.rollout.vllm.runtime.RlKernelAscendAttentionBackend",
+        )
+    ]
+    path = NPUPlatform.get_attn_backend_cls(None, SimpleNamespace())
+    assert path.endswith("RlKernelAscendAttentionBackend")
 
 
 def test_megatron_install_is_idempotent_in_one_actor():
