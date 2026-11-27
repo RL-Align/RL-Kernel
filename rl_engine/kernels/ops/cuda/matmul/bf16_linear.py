@@ -22,6 +22,14 @@ from torch import Tensor
 from rl_engine.kernels.ops.cuda.matmul.deepgemm import require_deepgemm
 
 _FP8_MAX_INV = torch.tensor(1.0 / 448.0, dtype=torch.float32)
+_FP8_MAX_INV_ON: dict[torch.device, Tensor] = {}  # per device: no host copy (CUDA graphs)
+
+
+def _fp8_max_inv(device: torch.device) -> Tensor:
+    t = _FP8_MAX_INV_ON.get(device)
+    if t is None:
+        t = _FP8_MAX_INV_ON[device] = _FP8_MAX_INV.to(device)
+    return t
 
 
 def mxfp8_fake_quant(x: Tensor, block: int = 32) -> Tensor:
@@ -36,7 +44,7 @@ def mxfp8_fake_quant(x: Tensor, block: int = 32) -> Tensor:
     shape = x.shape
     xf = x.float().reshape(*shape[:-1], shape[-1] // block, block)
     amax = xf.abs().amax(-1).clamp(min=1e-4)
-    s = amax * _FP8_MAX_INV.to(x.device)
+    s = amax * _fp8_max_inv(x.device)
     e = ((s.view(torch.int32) + 0x7FFFFF) >> 23) & 0xFF  # biased exponent of the scale
     scale = (e << 23).view(torch.float32)
     inv = ((254 - e) << 23).view(torch.float32)  # 1 / scale, exact

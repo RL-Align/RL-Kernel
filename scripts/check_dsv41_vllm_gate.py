@@ -9,7 +9,8 @@ per-layer streams and final hidden state. Phase 2 (a fresh process) loads the ch
 into ``Dsv41Model`` (the actor), prefills every generated sequence, and compares every token
 vLLM processed at every layer, then the log-prob vLLM reported for every sampled token
 against ``Dsv41Model.selected_logprob`` at the same temperature (FP32 bits). Exit 0 when all
-are byte-identical.
+are byte-identical. ``--graph`` runs the decode steps from the plugin's CUDA graphs; a
+per-layer dump would make them eager, so only the log-probs are compared then.
 
     PYTHONPATH=. python scripts/check_dsv41_vllm_gate.py --ckpt TOY_DIR --lora 16,32,7
 """
@@ -32,13 +33,16 @@ def run_vllm(args, dump: pathlib.Path) -> None:
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # register() reaches the engine
     if args.lora:
         os.environ["RL_KERNEL_DSV41_TEST_LORA"] = args.lora
+    if args.graph:
+        os.environ["RL_KERNEL_DSV41_GRAPH"] = "1"
     from vllm import LLM, SamplingParams
 
     from rl_engine.integrations.dsv41.vllm_model import register
 
     register()
     shutil.rmtree(dump, ignore_errors=True)
-    os.environ["RL_KERNEL_DSV41_DUMP"] = str(dump)  # written once the directory exists
+    if not args.graph:  # a dump makes every step eager; graphs: compare log-probs only
+        os.environ["RL_KERNEL_DSV41_DUMP"] = str(dump)  # written once the directory exists
     llm = LLM(
         model=args.ckpt,
         tensor_parallel_size=1,
@@ -187,9 +191,8 @@ def compare(args, dump: pathlib.Path) -> dict:
         "logprobs_differ": lp_differ,
         "logprob_max_abs_diff": max_abs,
     }
-    report["passed"] = bool(
-        steps and compared and not unmatched and not any(differ) and lp_n and not lp_differ
-    )
+    streams_ok = steps and compared and not unmatched and not any(differ)
+    report["passed"] = bool((streams_ok or args.graph) and lp_n and not lp_differ)
     return report
 
 
@@ -205,6 +208,11 @@ def main() -> int:
     ap.add_argument("--gpu-util", type=float, default=0.4)
     ap.add_argument("--temperature", type=float, default=0.8, help="0 = greedy")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--graph",
+        action="store_true",
+        help="decode steps from the plugin's CUDA graphs (no per-layer dump: log-probs only)",
+    )
     ap.add_argument("--dump", default="dsv41_vllm_gate_dump")
     ap.add_argument("--phase", choices=["all", "vllm", "compare"], default="all")
     ap.add_argument("--out", help="write the JSON report here")

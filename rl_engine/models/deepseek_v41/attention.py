@@ -202,6 +202,39 @@ class Dsv41Batch:
         )
 
 
+    @classmethod
+    def decode_static(
+        cls, seq_lens: Tensor, window: int, max_model_len: int, ratios=(1, 2)
+    ) -> "Dsv41Batch":
+        """A decode step (one token per request) built on the device only, for a CUDA graph:
+        ``seq_lens`` int32 ``[R]`` (lengths after the step). Packed-entry layouts have a
+        fixed ``max_model_len // ratio`` entries per request; columns past a request's count
+        are masked by ``ends`` wherever they are read, so the bytes are :meth:`from_lens`'s."""
+        dev = seq_lens.device
+        reqs = seq_lens.shape[0]
+        s = seq_lens.long()
+        arange = torch.arange(reqs, device=dev)
+        entries = {}
+        for ratio in ratios:
+            width = max(max_model_len // ratio, 1)
+            entries[ratio] = (
+                (arange * width).int(),
+                arange[:, None].expand(reqs, width).reshape(-1),
+                torch.arange(width, device=dev)[None].expand(reqs, width).reshape(-1),
+                width,
+            )
+        return cls(
+            positions=s - 1,
+            token_req=arange,
+            seq_lens=seq_lens.int(),
+            query_lens=torch.ones(reqs, dtype=torch.int32, device=dev),
+            gather_lens=(1 + (s - 1).clamp(min=0, max=window - 1)).int(),
+            decode=True,
+            max_gather=window,
+            entries=entries,
+        )
+
+
 def _slots(table: Tensor, req: Tensor, index: Tensor, block: int) -> Tensor:
     return table[req, index // block].long() * block + index % block
 

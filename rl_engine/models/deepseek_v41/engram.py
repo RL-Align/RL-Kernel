@@ -149,12 +149,20 @@ def lookup_rows(w: EngramWeights, hashes: Tensor, device) -> Tensor:
 
 
 def engram_forward(
-    w: EngramWeights, streams: Tensor, hashes: Tensor, mask: Tensor | None, eps: float
+    w: EngramWeights,
+    streams: Tensor,
+    hashes: Tensor | None,
+    mask: Tensor | None,
+    eps: float,
+    rows: Tensor | None = None,
 ) -> Tensor:
-    """Streams BF16 ``[T, 4, H]`` after this layer's Engram (``hashes`` ``[T, L, cols]``)."""
+    """Streams BF16 ``[T, 4, H]`` after this layer's Engram (``hashes`` ``[T, L, cols]``, or
+    the looked-up ``rows`` of :func:`lookup_rows`: a CUDA graph cannot read host tables)."""
     from rl_engine.kernels.ops.cuda.engram import engram_gate_cuda
 
-    rows = lookup_rows(w, hashes[:, w.hash_index], streams.device)
+    if rows is None:
+        assert hashes is not None
+        rows = lookup_rows(w, hashes[:, w.hash_index], streams.device)
     kv = w.wkv(rows).float()  # BF16 wkv output, as DeepSeek's Linear
     return engram_gate_cuda(streams, kv, w.q_weight, w.k_weight, mask, eps)[0]
 

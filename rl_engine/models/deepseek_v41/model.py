@@ -60,13 +60,16 @@ class Dsv41DecoderLayer:
         shared: dict,
         hashes: Tensor | None = None,
         engram_mask: Tensor | None = None,
+        engram_rows: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """``streams`` BF16 ``[T, 4, H]`` and the carried pre ``[T, 4]`` (None at the model
         entry) -> the layer's output streams and the pre for the next layer."""
         if self.engram is not None:
-            if hashes is None:
+            if hashes is None and engram_rows is None:
                 raise ValueError(f"layer {self.index} has an Engram: pass engram windows")
-            streams = engram_forward(self.engram, streams, hashes, engram_mask, self.eps)
+            streams = engram_forward(
+                self.engram, streams, hashes, engram_mask, self.eps, rows=engram_rows
+            )
         p = self.hc_attn
         x, post, comb, attn_pre = mhc_pre_delayed_cuda(
             streams, p.fn, p.scale, p.base, pre, p.norm, self.eps
@@ -159,6 +162,19 @@ class Dsv41Model:
             raise ValueError("the model has Engram layers: pass engram_windows and a hasher")
         return self.hasher(windows)
 
+    def engram_rows(self, windows: Tensor) -> dict[int, Tensor]:
+        """Each Engram layer's looked-up table rows (``engram.lookup_rows``) by layer index:
+        the host-table part of the forward, done ahead of a CUDA graph."""
+        from rl_engine.models.deepseek_v41.engram import lookup_rows
+
+        hashes = self.engram_hashes(windows)
+        dev = windows.device
+        return {
+            layer.index: lookup_rows(layer.engram, hashes[:, layer.engram.hash_index], dev)
+            for layer in self.layers
+            if layer.engram is not None
+        }
+
     @torch.no_grad()
     def forward_batch(
         self,
@@ -168,23 +184,26 @@ class Dsv41Model:
         *,
         engram_windows: Tensor | None = None,
         engram_mask: Tensor | None = None,
+        engram_rows: dict[int, Tensor] | None = None,
         return_streams: bool = False,
     ):
         """Final hidden BF16 ``[T, H]`` (collapse by the last pre, then the final norm).
 
         ``input_ids`` int64 ``[T]`` in :class:`Dsv41Batch` order; ``engram_windows`` int64
-        ``[T, max_ngram]`` (``engram.ngram_windows``) when the model has Engram layers.
-        ``return_streams`` also returns each layer's output streams.
+        ``[T, max_ngram]`` (``engram.ngram_windows``) when the model has Engram layers, or
+        ``engram_rows`` (:meth:`engram_rows`). ``return_streams`` also returns each layer's
+        output streams.
         """
         input_ids = input_ids.long()
-        hashes = self.engram_hashes(engram_windows)
+        hashes = None if engram_rows is not None else self.engram_hashes(engram_windows)
         streams = self.embed_streams(input_ids)
         pre: Tensor | None = None
         shared: dict = {}
         per_layer = []
         for layer, cache in zip(self.layers, caches):
+            rows = engram_rows.get(layer.index) if engram_rows is not None else None
             streams, pre = layer.forward_batch(
-                streams, pre, batch, cache, shared, hashes, engram_mask
+                streams, pre, batch, cache, shared, hashes, engram_mask, rows
             )
             if return_streams:
                 per_layer.append(streams)

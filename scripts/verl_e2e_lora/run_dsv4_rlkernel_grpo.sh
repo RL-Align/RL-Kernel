@@ -87,14 +87,16 @@ fi
 export PYTHONPATH=$RLK_ROOT${PYTHONPATH:+:$PYTHONPATH}
 ROLLOUT_EXTRA=()
 if [[ $MODEL_FAMILY == dsv41 ]]; then
-  # DSv4.1 on vLLM main (rl_engine/integrations/dsv41): eager, no prefix caching; vLLM keeps
-  # scheduling and caches, RL-Kernel computes. No BI=0 ablation and no CUDA graphs yet.
-  if [[ $BI != 1 || $GRAPH == 1 ]]; then
-    echo "DSv4.1: only BI=1 GRAPH=0 so far" >&2
+  # DSv4.1 on vLLM main (rl_engine/integrations/dsv41): no prefix caching; vLLM keeps
+  # scheduling and caches, RL-Kernel computes. vLLM itself stays eager: GRAPH=1 turns on the
+  # plugin's own decode-step graphs (RL_KERNEL_DSV41_GRAPH, dsv41/decode_graphs.py). No BI=0.
+  if [[ $BI != 1 ]]; then
+    echo "DSv4.1: only BI=1 so far" >&2
     exit 64
   fi
+  EAGER=True
   RLK_WORKER=rl_engine.integrations.dsv41.vllm_worker
-  export RL_KERNEL_DSV41_ROLLOUT=1
+  export RL_KERNEL_DSV41_ROLLOUT=1 RL_KERNEL_DSV41_GRAPH=$GRAPH
   ROLLOUT_EXTRA=(actor_rollout_ref.rollout.enable_prefix_caching=False
     actor_rollout_ref.actor.rlkernel.max_model_len=$MAX_MODEL_LEN)
 else

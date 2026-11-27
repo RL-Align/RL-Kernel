@@ -70,8 +70,8 @@ def mask_to_candidates(
     rows, width = logits.shape
     nblocks = (width + block_size - 1) // block_size
     flags = torch.zeros(rows, nblocks + 1, dtype=torch.bool, device=logits.device)
-    ids = blocks.long().clone()
-    ids[ids < 0] = nblocks
+    ids = blocks.long()
+    ids = torch.where(ids < 0, nblocks, ids)  # no boolean-mask write: no host sync (graphs)
     flags.scatter_(1, ids, True)
     cols = torch.arange(width, device=logits.device)
     keep = flags[:, cols // block_size] & (

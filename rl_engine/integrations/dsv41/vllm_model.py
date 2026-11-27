@@ -21,6 +21,12 @@ every computation is :class:`Dsv41Model`'s, the actor's model:
 Supported: vLLM's V2 model runner, eager mode, no prefix caching, tensor and pipeline
 parallel 1, no speculative decoding; data parallel attention with expert parallel MoE.
 
+CUDA graphs: ``RL_KERNEL_DSV41_GRAPH=1`` (vLLM itself stays eager) captures the plugin's own
+graphs of decode-only steps (``decode_graphs.py``), one per padded request count
+(``RL_KERNEL_DSV41_GRAPH_SIZES``, default up to ``max_num_seqs``). Before each forward the
+expert-parallel ranks agree on the bucket (one all-reduce); a step any rank cannot run from
+a graph (prefill tokens, a dump, more requests than the largest size) runs eagerly on all.
+
 ``RL_KERNEL_DSV41_TEST_LORA=rank,alpha,seed`` attaches random adapters (the gate's).
 verl's adapter sync installs the actor's (``vllm_worker.py``,
 :meth:`RlkDeepseekV41ForCausalLM.rlk_set_lora`).
@@ -42,6 +48,9 @@ ENV_TEST_LORA = "RL_KERNEL_DSV41_TEST_LORA"
 ENV_LORA = "RL_KERNEL_DSV41_LORA"
 ENV_DUMP = "RL_KERNEL_DSV41_DUMP"
 ENV_TABLES = "RL_KERNEL_DSV41_ENGRAM_TABLES"  # mmap (default) | cuda | cpu
+ENV_GRAPH = "RL_KERNEL_DSV41_GRAPH"
+ENV_GRAPH_SIZES = "RL_KERNEL_DSV41_GRAPH_SIZES"
+_NO_GRAPH = 1 << 30  # a rank's vote when it cannot run this step from a graph
 
 _IN_DUMMY_RUN = [False]
 _WARNED: set[str] = set()
@@ -211,6 +220,8 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         self.rlk_n_layers = n_layers
         self.rlk_model = None  # Dsv41Model, built in load_weights
         self.rlk_dump_step = 0
+        self.rlk_graphs = None  # decode_graphs.DecodeGraphs, with RL_KERNEL_DSV41_GRAPH=1
+        self.rlk_max_seqs = vllm_config.scheduler_config.max_num_seqs
 
         # vLLM's attention layers, built on the meta device: they register their caches
         # (SWA, compressed KV, indexer K, compressor ring) under these prefixes.
@@ -299,6 +310,15 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
             engram_table_device=tables,
         )
         self._rlk_test_lora()
+        for layer in self.rlk_model.layers:
+            layer.moe.check_finite = "defer"  # a device flag: no host sync per layer (graphs)
+        if os.environ.get(ENV_GRAPH, "0") == "1":
+            from rl_engine.integrations.dsv41.decode_graphs import DEFAULT_SIZES, DecodeGraphs
+
+            spec = os.environ.get(ENV_GRAPH_SIZES)
+            sizes = [int(v) for v in spec.split(",")] if spec else list(DEFAULT_SIZES)
+            sizes = [v for v in sizes if v < self.rlk_max_seqs] + [self.rlk_max_seqs]
+            self.rlk_graphs = DecodeGraphs(self.rlk_model, self.rlk_max_len, sizes)
         return {n for n, _ in self.named_parameters()}
 
     def rlk_set_lora(self, adapters: list) -> None:
@@ -332,6 +352,8 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         for layer, (attn, moe) in zip(layers, adapters):
             layer.attn.w.lora = dict(attn)
             layer.moe.lora = moe
+        if self.rlk_graphs is not None:
+            self.rlk_graphs.reset()  # captured on the old adapters' tensors
 
     def _rlk_test_lora(self) -> None:
         spec = os.environ.get(ENV_TEST_LORA)
@@ -407,6 +429,10 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
             raise NotImplementedError("RL-Kernel DSv4.1 rollout: prompt embeddings")
         m = self.rlk_model
         md = get_forward_context().attn_metadata
+        if self.rlk_graphs is not None:
+            out = self._graph_forward(md, input_ids, lookback_token_ids)
+            if out is not None:
+                return out
         if not isinstance(md, dict) or f"{self.rlk_prefixes[0]}.swa_cache" not in md:
             return self._scratch_forward(input_ids, lookback_token_ids)
         swa = md[f"{self.rlk_prefixes[0]}.swa_cache"]
@@ -440,6 +466,58 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
             return h
         out = h.new_zeros(input_ids.shape[0], h.shape[1])
         out[:tokens] = h
+        return out
+
+    def _ep_group(self):
+        for layer in self.rlk_model.layers:
+            g = getattr(layer.moe, "ep_group", None)
+            if g is not None:
+                return g
+        return None
+
+    def _graph_forward(self, md, input_ids, lookback):
+        """The step from a decode graph, if every expert-parallel rank can run it from one
+        (``decode_graphs.py``); None: run it eagerly (every rank decides the same)."""
+        graphs = self.rlk_graphs
+        m = self.rlk_model
+        key = f"{self.rlk_prefixes[0]}.swa_cache"
+        has_md = isinstance(md, dict) and key in md
+        dump = os.environ.get(ENV_DUMP)
+        reqs, vote = 0, _NO_GRAPH
+        if has_md:
+            qsl = md[key].query_start_loc_cpu
+            reqs = qsl.shape[0] - 1
+            decode = reqs > 0 and bool(((qsl[1:] - qsl[:-1]) == 1).all())
+            if decode and not (dump and os.path.isdir(dump)) and graphs.bucket(reqs):
+                vote = reqs
+        elif graphs._bound is not None:
+            vote = 0  # an idle rank: padding only
+        votes = torch.tensor([vote, *graphs.captured()], dtype=torch.long, device="cuda")
+        group = self._ep_group()
+        if group is not None:
+            torch.distributed.all_reduce(votes, op=torch.distributed.ReduceOp.MAX, group=group)
+        votes = votes.tolist()
+        bucket = graphs.bucket(max(votes[0], 1)) if votes[0] < _NO_GRAPH else None
+        if bucket is None:
+            return None
+        recapture = bool(votes[1 + graphs.sizes.index(bucket)])
+        if not has_md:
+            h = graphs.run(bucket, 0, input_ids, None, None, None, recapture)
+            return h.new_zeros(input_ids.shape[0], h.shape[1])
+        from rl_engine.integrations.dsv41.engine_caches import engram_windows
+
+        swa = md[key]
+        ids = input_ids[:reqs]
+        rows = None
+        if m.hasher is not None:
+            if lookback is None:
+                raise RuntimeError("the model has Engram layers: vLLM passed no look-back ids")
+            win = engram_windows(ids, qsl, lookback, m.config.engram_max_ngram_size)
+            rows = m.engram_rows(win)
+        layers = self._engine_layers(md, reqs, qsl)
+        h = graphs.run(bucket, reqs, ids, swa.seq_lens[:reqs], layers, rows, recapture)
+        out = h.new_zeros(input_ids.shape[0], h.shape[1])
+        out[:reqs] = h
         return out
 
     def _rlk_dump(self, root, ids, positions, qsl, seq, per_layer, hidden) -> None:

@@ -95,6 +95,11 @@ for s in "$@"; do
           trainer.experiment_name=rlkernel_dsv41_L40_n8_r2048_cos_100steps \
           trainer.save_freq=25 trainer.default_local_dir="$OUT_DIR/D41_ckpt" \
           trainer.resume_mode=auto ;;
-    *) echo "unknown stage $s (E2 BL2 E3 A3 D41)"; exit 64 ;;
+    D41G) GRAPH=1 w41 "${D41_STEPS:-100}" stage D41G rlkernel "$WB" "${W41[@]}" "${COS_RLK[@]}" \
+          trainer.project_name=dsv41_rlkernel \
+          trainer.experiment_name=rlkernel_dsv41_L40_graph_n8_r2048_cos_100steps \
+          trainer.save_freq=25 trainer.default_local_dir="$OUT_DIR/D41G_ckpt" \
+          trainer.resume_mode=auto ;;
+    *) echo "unknown stage $s (E2 BL2 E3 A3 D41 D41G)"; exit 64 ;;
   esac
 done
