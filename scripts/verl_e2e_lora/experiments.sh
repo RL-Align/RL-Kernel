@@ -7,12 +7,14 @@
 # rollout DP 8 / EP 8, persist_w8 off, the DAPO math reward, wandb. Stages:
 #   E2   rlkernel, BI, rollout CUDA graphs, W6 workload (32 x 8, response <= 2048), 100 steps,
 #        constant lr 1e-4, checkpoint every 25.
-#   BL2  verl #7483 (Megatron actor + vLLM 0.32 LoRA rollout), W7 workload, 50 steps.
+#   BL2  verl #7483 (Megatron actor + vLLM 0.32 LoRA rollout), W7 workload, BL2_STEPS (default
+#        50; 100 for the comparison plan of 2026-11-27).
 #   E3   rlkernel, BI, graphs, W7 workload, 100 steps (a 100-step cosine), checkpoint every 25.
 #   A3   E3 with the rollout's batch invariance off (run.sh ablation), A3_STEPS (default 50;
 #        30 in the recorded run, to end before the allocation).
-#   D41  DSv4.1 (MODEL_FAMILY=dsv41, the release's 40 layers), rlkernel, BI, eager rollout (no
-#        graphs yet), W41 workload, 100 steps (a cosine), checkpoint every 25, no validation.
+#   D41  DSv4.1 (MODEL_FAMILY=dsv41, the release's 40 layers), rlkernel, BI, eager rollout,
+#        W41 workload, 100 steps (a cosine), checkpoint every 25, no validation.
+#   D41G D41 with the plugin's decode CUDA graphs (GRAPH=1, RL_KERNEL_DSV41_GRAPH).
 # W7 workload: 32 prompts x 16, prompt <= 1024, response <= 4096, AIME-2024 greedy before
 # training and every 10 steps, lr 1e-4 with 3 warmup steps and a cosine to 1e-5, and the
 # baseline launcher's PPO knobs in all runs (weight decay 0, clip 0.2 / 0.28, clip_c 10,
@@ -81,9 +83,9 @@ for s in "$@"; do
     E2) STEPS=100 GRAPH=1 stage E2 rlkernel "$WB" trainer.project_name="$PROJECT" \
           trainer.experiment_name=rlkernel_L43_ep8_graph_100steps \
           trainer.save_freq=25 trainer.default_local_dir="$OUT_DIR/E2_ckpt" ;;
-    BL2) w7 50 stage BL2 baseline "$WB" "${W7[@]}" "${COS_MEGATRON[@]}" \
+    BL2) w7 "${BL2_STEPS:-50}" stage BL2 baseline "$WB" "${W7[@]}" "${COS_MEGATRON[@]}" \
           +actor_rollout_ref.rollout.engine_kwargs.vllm.moe_backend=auto \
-          trainer.experiment_name=baseline7483_L43_n16_r4096_cos_50steps ;;
+          trainer.experiment_name="baseline7483_L43_n16_r4096_cos_${BL2_STEPS:-50}steps" ;;
     E3) GRAPH=1 w7 100 stage E3 rlkernel "$WB" "${W7[@]}" "${COS_RLK[@]}" \
           trainer.experiment_name=rlkernel_L43_graph_n16_r4096_cos_100steps \
           trainer.save_freq=25 trainer.default_local_dir="$OUT_DIR/E3_ckpt" ;;
