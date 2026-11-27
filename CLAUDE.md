@@ -143,8 +143,10 @@ ratios 1 / 2, Engram gate, q-RoPE without q-norm). Facts that cost time:
 - vLLM rollout plugin (`rl_engine/integrations/dsv41/`, `RL_KERNEL_DSV41_ROLLOUT=1`) on
   vLLM main `3f86db3` in env `rlk41` (torch 2.14): vLLM keeps scheduling, caches and
   metadata; vLLM's attention layers are built on meta (caches only), `Dsv41Model` computes.
-  Toy gate (`scripts/check_dsv41_vllm_gate.py`) PASS, 2026-11-27. Eager only, no prefix
-  caching.
+  Toy gate (`scripts/check_dsv41_vllm_gate.py`) PASS, 2026-11-27. No prefix caching. Decode
+  CUDA graphs are the plugin's own (`dsv41/decode_graphs.py`, `GRAPH=1`); vLLM stays eager.
+  On the release, 100 steps (`experiments.sh D41G`, 2026-11-28): mismatch 0 at every step,
+  175 s per step, `gen` 3.1x faster than eager (design doc 10.1).
 - verl GRPO on DSv4.1 (2026-11-27): the `rlkernel` engine loads DSv4.1 by architecture,
   `dsv41/vllm_worker.py` syncs adapters, launchers take `MODEL_FAMILY=dsv41`. Mismatch 0 on
   the toy (2 GPUs) and the release (40 layers, 8 x H200, EP 8, `GPU_UTIL=0.55`,

@@ -670,8 +670,8 @@ verl integration (base 10.1) is unchanged in shape. **As built (2026-11-27):**
 - Rollout worker `rl_engine/integrations/dsv41/vllm_worker.py`: adapter sync onto
   `Dsv41Model` (`rlk_set_lora`), sleep kept at level 1, and verl's `monkey_patch_model`
   reduced to its logits mask (its MoE weight-loader patch walks vLLM's own model).
-- Launchers: `MODEL_FAMILY=dsv41` in `scripts/verl_e2e_lora/` (env `rlk41`, eager, no
-  prefix caching); stage `D41` of `experiments.sh` is the 100-step run.
+- Launchers: `MODEL_FAMILY=dsv41` in `scripts/verl_e2e_lora/` (env `rlk41`, no prefix
+  caching); stages `D41` (eager) and `D41G` (decode graphs) of `experiments.sh`.
 - Toy (7 layers, 2 x H200, actor EP 2, rollout DP 2 / EP 2): mismatch 0 at 3 steps; the
   negative control (sync off) mismatches every response token from step 2. The release
   (40 layers, 8 x H200, actor EP 8 with recompute, rollout DP 8 / EP 8,
@@ -679,6 +679,46 @@ verl integration (base 10.1) is unchanged in shape. **As built (2026-11-27):**
   8 x 4 prompts, response <= 256; about 52 GB of weights per GPU on each side, 130 GB in
   use during the rollout, actor peak 59 GB; 112 s per step (generation 84 s: the eager
   rollout decodes at about 0.33 s per step).
+
+**Decode CUDA graphs (2026-11-27, `rl_engine/integrations/dsv41/decode_graphs.py`).** vLLM
+stays eager (`enforce_eager`); the plugin captures its own `torch.cuda.CUDAGraph` of a
+decode-only step per bucket of padded request counts (1, 2, 4, 8, 16, 24, ... up to
+`max_num_seqs`), launcher `GRAPH=1` (`RL_KERNEL_DSV41_GRAPH=1`). Prefill and mixed steps stay
+eager. What the graph needs, and how it gets it without changing a byte:
+
+- Static inputs: token ids, `seq_lens`, the block tables (one per distinct cache, padded rows
+  point at the null block 0), the ratio-2 compressor's ring blocks and the Engram rows. The
+  Engram rows are looked up from the host tables before replay (`Dsv41Model.engram_rows`), so
+  no host work runs inside the graph.
+- `Dsv41Batch.decode_static` builds the decode metadata on the device; the ratio-2 indexer
+  scores a fixed `max_model_len / 2` columns, masked past each request's end.
+- The ratio-2 compressor state: each request gets a scratch block; the ring is copied in and
+  written back with `torch.where`, and a row without a ring rewrites the first valid row's
+  target with that row's own bytes (no write race).
+- MoE: the static EP exchange (`ep_static_tokens` = the bucket) and `check_finite="defer"`
+  (a device flag, no `.item()`).
+- Collectives replay in lockstep: each step the EP ranks all-reduce (MAX) their request count
+  and a missing-graph flag per bucket; any missing bucket makes every rank capture it, and an
+  idle rank replays the bucket with padding only. A different adapter layout resets the
+  graphs.
+- Capture fixes in shared kernels, same bytes: the FP8 max-inverse constant cached per device
+  (`bf16_linear.py`), and `torch.where` instead of a boolean-mask write in `candidates.py`.
+
+Checks: the toy gate in graph mode (`check_dsv41_vllm_gate.py --graph`) PASS, 0 of 122
+log-probs differ; toy GRPO (DP 2 / EP 2) mismatch 0 at 3 steps.
+
+**100-step runs on the release (8 x H200, 40 layers, W41: 32 x 8, response <= 2048).**
+
+| Run | Mismatch | step (s) | gen (s) | update_actor (s) |
+|---|---|---|---|---|
+| `D41` eager (stopped at step 17) | 0 at all 17 | 557 | 495 | 40 |
+| `D41G` graphs, first 17 steps | 0 | 220 | 161 | 40 |
+| `D41G` graphs, all 100 steps | 0 at all 100 | 175 | 133 | 28 |
+
+Means per step. Responses averaged 1142 (eager) and 1207 (graphs) tokens over the first 17
+steps and 810 over all 100 steps of `D41G`. Graphs cut `gen` 3.1x and the step 2.5x; 100
+steps took 4.9 h. Graphs are captured lazily, once per bucket and rank (about 10 small
+buckets recaptured once more in the first 9 steps), not per rollout.
 
 ## 11. Memory and performance expectations
 
@@ -739,8 +779,8 @@ Progress (2026-11-25, 1 x H100; `tests/ops/{mhc,compressor,engram,topk}`,
 | 5 / training | `Dsv41Model.forward_train` (byte-equal to `forward_batch`) and the attention backward (`attention_backward.py`): no q-norm, BF16 dgrads with the MXFP8 rounding straight through, compressor backward at ratios 1 / 2, and the group handle: a KV source's attention returns a handle that the group's other layers take, so autograd sums their compressed-entry gradients into the source's compressor backward. LoRA on every target including the BF16 shared expert (`attach_lora` from DSv4). Checks: with the loss on a reuse layer only, dL/dx of the KV source matches finite differences (correlation 0.99, magnitude 0.93 to 0.98; steps below 0.2 drown in the FP8 KV rounding); every adapter gets a finite nonzero gradient |
 | 5 / recompute | `forward_train(recompute=True)`: per layer, autograd keeps the input streams and the carried pre and reruns the layer in the backward; a KV source's recompute function also returns the group handle, so the rerun backpropagates the group's summed entry gradient. Same forward bytes, gradients within the attention backward's atomics (cosine > 0.999); held activations 1116 to 136 MiB on the toy model at 400 tokens |
 | Gate | `scripts/check_dsv41_layerwise_gate.py`: rollout (staggered arrivals, chunked prefill, decode beside prefill) against the actor's packed prefill and the training forward, every layer byte-identical, LoRA rank 16. Toy model PASS; the release, all 40 layers (2026-11-26, 4 x H200, EP 4, Engram tables mapped from the shards, 2108 tokens): PASS, 0 differing tokens at every layer, final hidden and log-probs identical; loads in 20 s |
-| 8 (plugin) | vLLM rollout plugin on vLLM main `3f86db3` in `rlk41` (10.1): toy gate PASS (eager, 1 GPU, LoRA); next CUDA graphs |
-| 8 (verl) | `rlkernel` engine on DSv4.1 + adapter sync (10.1): verl GRPO mismatch 0 on the toy (2 GPUs) and the release (8 x H200, 2 steps), 2026-11-27; the 100-step run (`experiments.sh D41`) next |
+| 8 (plugin) | vLLM rollout plugin on vLLM main `3f86db3` in `rlk41` (10.1): toy gate PASS (eager, 1 GPU, LoRA); decode CUDA graphs (2026-11-27), graph gate PASS |
+| 8 (verl) | `rlkernel` engine on DSv4.1 + adapter sync (10.1): verl GRPO mismatch 0 on the toy (2 GPUs) and the release (8 x H200, 2 steps), 2026-11-27; `D41G` (graphs) mismatch 0 at all 100 steps, 175 s per step, 2026-11-28 |
 | Not started | layer-staged SWA (9), prefix-cache replay |
 
 Step 9 comes after a green gate on purpose: it changes which rows are computed and no
