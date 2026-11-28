@@ -2,7 +2,7 @@
 
 [Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-gdn-one-launch-b200-h100.zip).
 
-ZIP SHA-256: `004df9ff369680300d0e39adbbcbfe910b333db289a625d9aba5d1fb1045aa97`.
+ZIP SHA-256: `c3f58569ccc0ef21b60e286b50b9369a4f6c39c2c073715883777ece2a7c75c3`.
 
 ## Runs
 
