@@ -159,7 +159,9 @@ def _run_pipeline(
             k: inputs[k].grad.detach().cpu() for k in INPUTS if inputs[k].grad is not None
         },
         "snapshots": dict(trace.snapshots),
-        "leaf_digests": states[0].digests,
+        # no state: refused before the stages ran (a request check), so nothing was digested
+        "leaf_digests": states[0].digests if states else {},
+        "ran": bool(states),
         "seconds": seconds,
         "refused": refused,
         "readback": runner.readback(),
@@ -488,6 +490,8 @@ def main() -> None:
             tags,
             [f"block.{i}.grad" for i in reversed(range(50))],
         )
+    elif not observed["ran"]:  # refused before any stage ran: nothing to compare (``refused``)
+        drift_forward = drift_backward = None
     else:
         drift_forward, drift_backward = (
             pipe.stage_drift(
@@ -495,8 +499,9 @@ def main() -> None:
             )
             for back in (False, True)
         )
-    checks["block_outputs_bitwise"] = drift_forward is None
-    checks["block_output_gradients_bitwise"] = drift_backward is None
+    ran = layout is None or observed["ran"]
+    checks["block_outputs_bitwise"] = ran and drift_forward is None
+    checks["block_output_gradients_bitwise"] = ran and drift_backward is None
     verdict = shard_gradient_verdict(
         expected,
         observed["leaf_digests"],
@@ -552,7 +557,16 @@ def main() -> None:
             tp=args.tp,
             cp=args.cp,
             pp=args.pp,
-            pp_sizes=[r["stage"]["hi"] - r["stage"]["lo"] for r in gathered] if layout else None,
+            pp_sizes=(  # one per stage, in stage order (``--pp-sizes`` takes it back)
+                [
+                    s["hi"] - s["lo"]
+                    for _, s in sorted(
+                        {r["stage"]["pp_rank"]: r["stage"] for r in gathered}.items()
+                    )
+                ]
+                if layout
+                else None
+            ),
             inject_handoff=args.inject_handoff or None,
             train_time_embedder=args.train_time_embedder,
             torch_deterministic_algorithms=deterministic,

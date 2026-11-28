@@ -175,6 +175,8 @@ def _entry(rank, world, init, out, target, kwargs):
         dist.destroy_process_group()
     except Exception:
         out.put((rank, RuntimeError(traceback.format_exc())))
+        out.close()
+        out.join_thread()  # the traceback reaches the parent before the process ends
         os._exit(1)
 
 
@@ -200,11 +202,18 @@ def run_ranks(world, target, **kwargs):
             p.start()
         results = {}
         try:
+            waited = 0.0
             while len(results) < world:
                 try:
-                    rank, value = out.get(timeout=180)
+                    rank, value = out.get(timeout=5)
                 except queue_mod.Empty:
-                    raise RuntimeError(f"only ranks {sorted(results)} reported") from None
+                    waited += 5
+                    dead = [r for r, p in enumerate(procs) if r not in results and not p.is_alive()]
+                    if dead or waited >= 180:  # a hard crash does not wait for the timeout
+                        raise RuntimeError(
+                            f"only ranks {sorted(results)} reported; exited without: {dead}"
+                        ) from None
+                    continue
                 if isinstance(value, Exception):
                     raise value
                 results[rank] = value
@@ -232,10 +241,12 @@ def _staged(rank, world, *, sizes, checkpoint, schedule, lengths, dtype, frozen_
     mine = with_grads(passes)
     outs, losses = runner.run(mine, loss_fn, trace=Trace(), schedule=schedule)
     bad = []
-    for n, (got, want) in enumerate(zip(outs, reference["outs"])):
+    for n, (got, want) in enumerate(zip(outs, reference["outs"], strict=True)):
         bad += [f"out{n}.{k}" for k in (0, 1) if not torch.equal(got[k], want[k])]
     bad += [
-        f"loss{n}" for n, (a, b) in enumerate(zip(losses, reference["losses"])) if float(a) != b
+        f"loss{n}"
+        for n, (a, b) in enumerate(zip(losses, reference["losses"], strict=True))
+        if float(a) != b
     ]
     for name, p in model.named_parameters():
         want = reference["params"][name]
@@ -255,7 +266,7 @@ def _staged(rank, world, *, sizes, checkpoint, schedule, lengths, dtype, frozen_
             ]
     with torch.no_grad():  # the forward-only replay
         again, none = runner.run(passes, trace=Trace(), schedule=schedule)
-    for n, (got, want) in enumerate(zip(again, reference["outs"])):
+    for n, (got, want) in enumerate(zip(again, reference["outs"], strict=True)):
         bad += [f"replay{n}.{k}" for k in (0, 1) if not torch.equal(got[k], want[k])]
     if none:
         bad.append("a forward-only run returned losses")
@@ -495,6 +506,25 @@ class TestChecks:
             assert "unknown schedule 'zigzag'" in error
 
 
+def _loss_dtype(rank, world):
+    """A FP64 loss whose value FP32 would round: what every rank gets back."""
+    model = tiny_model()
+    layout = layout_of(world)
+    unload_off_stage(model, layout.stage)
+    runner = ProviderPipeline(model, layout, sp=False, strict_boundaries=False)
+
+    def fine_loss(n, video, audio):
+        return loss_fn(n, video, audio).double() * 0 + (1 + 2**-30)
+
+    _, losses = runner.run(with_grads([request()]), fine_loss, trace=Trace())
+    return [(str(x.dtype), float(x)) for x in losses]
+
+
+def test_every_rank_gets_the_loss_in_its_own_dtype():
+    """The last stage's FP64 loss reaches the other stage unrounded."""
+    assert run_ranks(2, _loss_dtype) == [[("torch.float64", 1 + 2**-30)]] * 2
+
+
 def _report(stage, position, sent=None, received=None, back_sent=None, back_received=None):
     lo = 25 * stage
     return dict(
@@ -509,11 +539,14 @@ def _report(stage, position, sent=None, received=None, back_sent=None, back_rece
 
 class TestHandoffProblems:
     KEY = (0, 25, "hidden_states")
+    TEMB = (0, 25, "temb")
 
     def _pair(self, positions=2):
-        ok = {self.KEY: [1, 2]}
-        return [_report(0, c, sent=ok, back_received=ok) for c in range(positions)] + [
-            _report(1, c, received=ok, back_sent=ok) for c in range(positions)
+        def ok():  # a table of its own per side, so a test can change one end
+            return {self.KEY: [1, 2], self.TEMB: [3, 4]}
+
+        return [_report(0, c, sent=ok(), back_received=ok()) for c in range(positions)] + [
+            _report(1, c, received=ok(), back_sent=ok()) for c in range(positions)
         ]
 
     def test_matching_ends_are_fine(self):
@@ -523,7 +556,7 @@ class TestHandoffProblems:
     def test_a_changed_digest_a_missing_end_and_a_lost_report(self):
         """Each defect is named."""
         reports = self._pair()
-        reports[3]["forward"]["received"] = {self.KEY: [1, 3]}
+        reports[3]["forward"]["received"][self.KEY] = [1, 3]
         assert pipe.handoff_problems(reports, 2) == [
             "forward 0->1 position 1: pass 0 hidden_states at block 25 arrived changed"
         ]
@@ -537,10 +570,33 @@ class TestHandoffProblems:
         reports = self._pair()
         for r in (reports[1], reports[3]):
             side = "sent" if r["stage"] == 0 else "received"
-            r["forward"][side] = {self.KEY: [7, 7]}
+            r["forward"][side] = {self.KEY: [7, 7], self.TEMB: [3, 4]}
         assert pipe.handoff_problems(reports, 2) == [
             "forward 0->1: position 1 sent other bytes than position 0"
         ]
+
+    def test_a_tensor_missing_at_both_ends_is_a_problem(self):
+        """Both ends agree, but a pass did not hand ``temb`` over (or no gradient came back)."""
+        reports = self._pair(positions=1)
+        for r in reports:
+            for side in ("sent", "received"):
+                r["forward"][side].pop(self.TEMB, None)
+        assert pipe.handoff_problems(reports, 2) == [
+            "forward 0->1 position 0: pass 0 temb was not handed over"
+        ]
+        reports = self._pair(positions=1)
+        reports[1]["forward"]["received"][(1, 25, "hidden_states")] = [5, 6]
+        reports[0]["forward"]["sent"][(1, 25, "hidden_states")] = [5, 6]
+        problems = pipe.handoff_problems(reports, 2)
+        assert "forward 0->1 position 0: pass 1 temb was not handed over" in problems
+        assert "backward 1->0 position 0: pass 1 hidden_states was not handed over" in problems
+
+    def test_a_forward_only_run_needs_no_gradients(self):
+        """Nothing came back (no loss): the backward tables may be empty."""
+        reports = self._pair(positions=1)
+        for r in reports:
+            r["backward"] = dict(sent={}, received={})
+        assert pipe.handoff_problems(reports, 2) == []
 
     def test_nothing_sent_is_a_problem(self):
         """A boundary without any forward tensor never counts as verified."""
@@ -646,6 +702,52 @@ class TestRefusals:
         with pytest.raises(Exception, match="wrapped on the instance"):
             runner.run([request()], loss_fn, trace=Trace())
 
+    def test_digested_gradients_hold_one_pass(self):
+        """A digest per shard key would keep only the last pass: several passes are refused."""
+
+        def digests(state):
+            state.digest_leaf = lambda name, grad: [0, 0]
+
+        with pytest.raises(ValueError, match="digest_leaf holds one pass"):
+            self._runner().run([request(), request(1)], loss_fn, trace=Trace(), configure=digests)
+
+    def test_a_request_that_cannot_be_digested_is_refused_alike(self, monkeypatch):
+        """Any error while reading the request is a refusal on every rank, not one rank's crash."""
+
+        def broken(t, **kw):
+            raise RuntimeError("cannot view a 0-d tensor")
+
+        monkeypatch.setattr(pipe.pm, "exact_digest", broken)
+        with pytest.raises(ValueError, match="requests refused: .*RuntimeError: cannot view"):
+            self._runner().run([request()], loss_fn, trace=Trace())
+
+    def test_a_scalar_timestep_is_digested(self):
+        """A 0-d tensor is read as one element (its bytes), not refused by the digest."""
+        layout = self._runner().layout
+        p = request()
+        p["timestep"] = torch.tensor(0.25)
+        try:
+            pipe.check_requests(layout, [p])
+        except ValueError as exc:  # the model may refuse the shape; the digest must not crash
+            assert "requests refused" in str(exc)
+
+    def test_pipelining_without_the_schedule_options_is_refused(self, monkeypatch):
+        """``scale_grads=`` and ``return_outputs=`` are required for PP > 1, by signature."""
+        import torch.distributed.pipelining as pipelining
+
+        pipe.require_pipelining()  # the installed torch has both
+
+        class Old:
+            def __init__(self, stage, n_microbatches, loss_fn=None):
+                pass
+
+            def step(self, *args, target=None, losses=None, **kwargs):
+                pass
+
+        monkeypatch.setattr(pipelining, "ScheduleGPipe", Old)
+        with pytest.raises(RuntimeError, match="scale_grads= and return_outputs="):
+            pipe.require_pipelining()
+
     @pytest.mark.parametrize("drop", ["timestep", "token_tags"])
     def test_an_incomplete_request_is_refused(self, drop):
         """A missing request tensor is named."""
@@ -659,7 +761,8 @@ class TestRefusals:
         runner, passes = self._runner(), [request(), request(1)]
         reference = unsplit(tiny_model(), passes)
         outs, losses = runner.run(with_grads(passes), loss_fn, trace=Trace())
-        for got, want in zip(outs, reference["outs"]):
+        assert len(losses) == len(passes)
+        for got, want in zip(outs, reference["outs"], strict=True):
             assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
         for name, p in runner.model.named_parameters():
             assert torch.equal(p.grad, reference["params"][name]), name
@@ -694,7 +797,8 @@ def test_digest_tensor_is_exact_digest():
 
 def test_nccl_connects_every_pair_at_init_for_a_pipeline_only(monkeypatch):
     """PP > 1 sets NCCL_RUNTIME_CONNECT=0 unless the caller chose; PP 1 leaves NCCL as it is."""
-    monkeypatch.delenv("NCCL_RUNTIME_CONNECT", raising=False)
+    monkeypatch.setenv("NCCL_RUNTIME_CONNECT", "x")  # records the original state for teardown
+    monkeypatch.delenv("NCCL_RUNTIME_CONNECT")
     assert pipe.set_nccl_env(1) == {"NCCL_RUNTIME_CONNECT": None}
     assert "NCCL_RUNTIME_CONNECT" not in os.environ
     assert pipe.set_nccl_env(4) == {"NCCL_RUNTIME_CONNECT": "0"}
