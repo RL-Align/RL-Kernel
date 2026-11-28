@@ -74,11 +74,14 @@ def make_grid(
     local_size: int | None = None,
     attention: str = "interim",
     cp_mode: str = "ulysses",
+    max_size_bytes: int = 256 << 20,
 ) -> Grid:
     """Rank ``r`` is ``(cp_rank, tp_rank) = divmod(r, tp)``; TP groups are consecutive ranks.
 
     ``local_size`` (ranks per node) selects the cross-node collective when the TP group spans
     nodes; ``None`` means the TP group is on one node (CUDA IPC fixed tree).
+    ``max_size_bytes`` is the TP collective's largest reduction (the row-parallel partial of the
+    rows a TP group holds); it sizes the staging buffer, not the reduction order.
     """
 
     from rl_engine.distributed.algorithms.collectives import DeterministicCollective
@@ -104,12 +107,12 @@ def make_grid(
                 local_size,
                 mine,
                 torch.cuda.current_device(),
-                max_size_bytes=256 << 20,
+                max_size_bytes=max_size_bytes,
                 group_ranks=tp_ranks,  # every rank creates all TP groups' subgroups (CP > 1)
             )
         else:
             collective = DeterministicCollective(
-                mine, torch.cuda.current_device(), max_size_bytes=256 << 20
+                mine, torch.cuda.current_device(), max_size_bytes=max_size_bytes
             )
     return Grid(
         tp,

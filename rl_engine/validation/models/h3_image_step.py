@@ -400,6 +400,25 @@ def _row_limited(ops: h3_block.CandidateOps) -> h3_block.CandidateOps:
     return ops
 
 
+@dataclass(frozen=True, eq=False)
+class PackedStream:
+    """The packed rows entering block 0 and the per-row metadata the blocks and the head use."""
+
+    hidden: torch.Tensor  # (B, S, 5376) BF16, canonical order [text | image rows]
+    temb: torch.Tensor  # (T, D) time embedding table
+    adaln: torch.Tensor  # (S,) int64 ``timestep_index * 3 + token_tag``
+    rope: tuple[torch.Tensor, torch.Tensor]  # FP32 (S, 96) cos / sin
+    timestep_indices: torch.Tensor  # (S,) int64
+    num_text: int
+    sequence_length: int
+    num_reference_rows: int
+
+    def selection(self) -> og.ImageSelection:
+        return og.ImageSelection.packed(
+            self.num_text, self.sequence_length, self.num_reference_rows
+        )
+
+
 class StrictImageTransformer:
     """The strict MiniMax-H3-Image transformer on a ``name -> tensor`` mapping (Diffusers names).
 
@@ -515,19 +534,8 @@ class StrictImageTransformer:
                 trace.add(f"block.{index}.{node.name}", values[node.name])
         return values[h3_block.OUTPUT]
 
-    def forward(
-        self,
-        inputs: StepInputs,
-        *,
-        trace: StepTrace | None = None,
-        checkpoint_blocks: bool = False,
-    ) -> torch.Tensor:
-        """Velocity ``(B, N_image, 96)`` of every image row, FP32, in selection order.
-
-        Trainable ``proj_in`` / head / block weights need the caller's
-        ``h3_full_model._canonical_session`` around forward and backward (see
-        :func:`training_step`).
-        """
+    def stream(self, inputs: StepInputs, trace: StepTrace | None = None) -> PackedStream:
+        """Everything before block 0: time embedding, ``proj_in``, text, refiner and packing."""
 
         def record(name: str, value: Any) -> None:
             if trace is not None:
@@ -586,19 +594,27 @@ class StrictImageTransformer:
             seq,
         )
         record("packed", hidden)
+        return PackedStream(
+            hidden=hidden,
+            temb=temb,
+            adaln=timestep_indices * ps.MODALITY_NUM + tags,
+            rope=prov.provider_rope(position_ids),
+            timestep_indices=timestep_indices,
+            num_text=num_text,
+            sequence_length=seq,
+            num_reference_rows=layout.num_reference_rows,
+        )
 
-        rope = prov.provider_rope(position_ids)
-        adaln = timestep_indices * ps.MODALITY_NUM + tags
-        for index in range(self.num_layers):
-            if checkpoint_blocks and torch.is_grad_enabled():
-                from torch.utils.checkpoint import checkpoint
-
-                hidden = checkpoint(
-                    self._run_block, index, hidden, temb, adaln, rope, None, use_reentrant=False
-                )
-            else:
-                hidden = self._run_block(index, hidden, temb, adaln, rope, trace)
-            record(f"block.{index}", hidden)
+    def head_rows(
+        self,
+        hidden: torch.Tensor,
+        temb: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        step: int,
+        held: og.RowOwnership,
+        trace: StepTrace | None = None,
+    ) -> tuple[torch.Tensor, Any]:
+        """``norm_out`` and the step's PDD head on the held rows; returns their output, the head."""
 
         hidden = self.final_norm(
             hidden,
@@ -609,15 +625,54 @@ class StrictImageTransformer:
             timestep_indices,
             NORM_EPS,
         )
-        record("norm_out", hidden)
-        bound = self.heads.bind(inputs.step, self.head_projection)
-        rows_held = og.RowOwnership.single(seq)
-        out = og.run_head(bound, hidden.float(), rows_held)
-        record("pdd_proj_out", out)
-        selection = og.ImageSelection.packed(num_text, seq, layout.num_reference_rows)
-        velocity = og.gather(out, selection, rows_held)
-        record("velocity", velocity)
         if trace is not None:
+            trace.add("norm_out", hidden)
+        bound = self.heads.bind(step, self.head_projection)
+        out = og.run_head(bound, hidden.float(), held)
+        if trace is not None:
+            trace.add("pdd_proj_out", out)
+        return out, bound
+
+    def forward(
+        self,
+        inputs: StepInputs,
+        *,
+        trace: StepTrace | None = None,
+        checkpoint_blocks: bool = False,
+    ) -> torch.Tensor:
+        """Velocity ``(B, N_image, 96)`` of every image row, FP32, in selection order.
+
+        Trainable ``proj_in`` / head / block weights need the caller's
+        ``h3_full_model._canonical_session`` around forward and backward (see
+        :func:`training_step`).
+        """
+
+        s = self.stream(inputs, trace)
+        hidden = s.hidden
+        for index in range(self.num_layers):
+            if checkpoint_blocks and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+
+                hidden = checkpoint(
+                    self._run_block,
+                    index,
+                    hidden,
+                    s.temb,
+                    s.adaln,
+                    s.rope,
+                    None,
+                    use_reentrant=False,
+                )
+            else:
+                hidden = self._run_block(index, hidden, s.temb, s.adaln, s.rope, trace)
+            if trace is not None:
+                trace.add(f"block.{index}", hidden)
+
+        held = og.RowOwnership.single(s.sequence_length)
+        out, bound = self.head_rows(hidden, s.temb, s.timestep_indices, inputs.step, held, trace)
+        velocity = og.gather(out, s.selection(), held)
+        if trace is not None:
+            trace.add("velocity", velocity)
             trace.bindings = self.bindings
             trace.head = bound.artifact()
         return velocity
