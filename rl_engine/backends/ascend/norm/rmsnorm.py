@@ -60,6 +60,13 @@ def _fixed_row_sum(values: torch.Tensor) -> torch.Tensor:
     return partial[..., 0]
 
 
+def _npu_backward_available() -> bool:
+    """Whether the fused Ascend C backward is compiled in."""
+    return _NPU_EXT_AVAILABLE and hasattr(_C_npu, "rmsnorm_ascend_backward") and hasattr(
+        _C_npu, "rmsnorm_ascend_rows_reduce"
+    )
+
+
 def _rms_norm_backward_rows(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -75,7 +82,27 @@ def _rms_norm_backward_rows(
     Both ordinary and canonical backward use this row-local computation.
     Parameter gradients are reduced by the caller, after all logical rows
     are available in the canonical case.
+
+    On NPU the fused Ascend C kernel computes both outputs in one pass. Its
+    per-row dot product is a fixed fp32 reduction over exactly H elements
+    (independent of N / block / chunk layout), and the elementwise ops keep
+    one fixed instruction order, so a logical row's dx is bitwise identical
+    under any batching. The FP32 contribution rows are `(dy * x) * rstd`,
+    bitwise equal to the PyTorch formula below.
     """
+    if _npu_backward_available() and x_2d.device.type == "npu" and x_2d.dtype in (
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ):
+        dx, rows = _C_npu.rmsnorm_ascend_backward(
+            x_2d.contiguous(),
+            weight.contiguous(),
+            rstd.contiguous().float(),
+            grad_out_2d.contiguous(),
+        )
+        return dx, rows
+
     dy_f = grad_out_2d.float()
     x_f = x_2d.float()
     w_f = weight.float()
@@ -98,6 +125,15 @@ def _rms_norm_backward(
     from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 
     dx, rows = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
+    if (
+        _npu_backward_available()
+        and rows.device.type == "npu"
+        and rows.dtype == torch.float32
+        and weight.dtype in (torch.float32, torch.bfloat16, torch.float16)
+    ):
+        # Exact fp32 left fold in row order, identical to the Python fold's
+        # association, fused cast to the weight dtype (CAST_RINT == RNE).
+        return dx, _C_npu.rmsnorm_ascend_rows_reduce(rows, weight.contiguous())
     return dx, reduce_rows_fp32(rows).to(weight.dtype)
 
 

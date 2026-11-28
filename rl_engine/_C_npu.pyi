@@ -51,6 +51,16 @@ def rmsnorm_ascend(
     weight: torch.Tensor,
     rstd: torch.Tensor,
 ) -> torch.Tensor: ...
+def rmsnorm_ascend_backward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    dy: torch.Tensor,
+) -> list[torch.Tensor]: ...
+def rmsnorm_ascend_rows_reduce(
+    rows: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor: ...
 def embedding_ascend(
     token_ids: torch.Tensor,
     weight: torch.Tensor,
