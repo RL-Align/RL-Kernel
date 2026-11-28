@@ -4,7 +4,7 @@ This is RFC #428 §7's report: training, prefill and decode against the qualifie
 
 [Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-e2e-speed-b200-h100-v2.zip).
 
-ZIP SHA-256: `010259830406de60dd1977927b007cad786895b76971ee03fae2b873ab47b013`.
+ZIP SHA-256: `c741d72f5dd54af5a43fd5a393c6918b0a1e2868e213cc98dda9c5b6d35a8cee`.
 
 Commits (every report has `tracked_tree_dirty: false`):
 - **Replay and training** were measured at `37e04258`, which is this PR's tree without #622's strict-provider files.
