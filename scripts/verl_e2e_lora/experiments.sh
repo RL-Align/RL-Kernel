@@ -26,6 +26,9 @@
 # CUDA_COMPAT_DIR, ...) before calling.
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Before env.sh: it defaults LAYERS to 4 and derives MODEL_CUT from it, and run.sh sources it
+# again with the exported LAYERS (the DSv4 stages ran the 4-layer cut until 2026-11-28).
+export LAYERS=${LAYERS:-43}
 # shellcheck disable=SC1091
 source "$HERE/env.sh"
 mkdir -p "$OUT_DIR"
