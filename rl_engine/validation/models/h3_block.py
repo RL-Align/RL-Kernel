@@ -92,6 +92,8 @@ _GEMM_ATTRS = {
 }
 INTERIM_GEMM = "triton _det_gemm_fp32_kernel (FP32 K loop, one BF16 rounding)"
 INTERIM_ATTENTION = "DeterministicAttentionOp(causal=False)"
+# Nodes run by ``ops.qk_norm`` (block and refiner alike).
+HEAD_NORM_NODES = ("q_norm", "k_norm")
 
 
 def gemm_rows_supported(device: torch.device | None = None) -> bool:
@@ -275,7 +277,8 @@ def gemm_session(ops: Any):
 
 
 def bindings(ops: Any, nodes=None) -> dict[str, Binding]:
-    """Each node's binding as ``ops`` runs it: the GEMM rows and attention say which operator ran.
+    """Each node's binding as ``ops`` runs it: the GEMM rows, attention and the per-head Q/K norm
+    say which operator ran (a norm the registry resolved to its PyTorch reference is ``reference``).
 
     ``nodes`` defaults to the block's ``NODES`` (the refiner passes its own). Without ``ops`` the
     static bindings are returned.
@@ -293,6 +296,11 @@ def bindings(ops: Any, nodes=None) -> dict[str, Binding]:
         if ops is not None and node.name == "attention" and hasattr(ops, "attention_h3"):
             if ops.attention_h3 is None:
                 binding = Binding(binding.rfc_row, "interim", INTERIM_ATTENTION)
+        if ops is not None and node.name in HEAD_NORM_NODES and hasattr(ops, "qk_norm"):
+            # the registry falls back to NativeH3QKRMSNormOp when the CUDA row does not load
+            ran = type(ops.qk_norm).__name__
+            if ran != binding.backend.split(".", 1)[0]:
+                binding = Binding(binding.rfc_row, "reference", f"{ran}.forward")
         out[node.name] = binding
     return out
 

@@ -135,6 +135,30 @@ def test_bindings_report_the_operators_that_ran():
     assert all(interim[n] == static[n] for n in others)
 
 
+def test_bindings_report_a_qk_norm_that_fell_back_to_the_reference():
+    """A Q/K norm the registry resolved to the PyTorch reference is reported as ``reference``."""
+    from rl_engine.reference.minimax_h3.qk_rmsnorm import NativeH3QKRMSNormOp
+
+    ops = _Ops()
+    ops.qk_norm = NativeH3QKRMSNormOp()
+    bound = h3_block.bindings(ops)
+    for name in h3_block.HEAD_NORM_NODES:
+        assert bound[name] == h3_block.Binding(
+            "h3_qk_rmsnorm_d128", "reference", "NativeH3QKRMSNormOp.forward"
+        )
+    static = h3_block.bindings(None)
+    others = set(h3_block.NODE_NAMES) - set(h3_block.HEAD_NORM_NODES)
+    assert all(bound[n] == h3_block.bindings(_Ops())[n] for n in others)
+    assert all(static[n].status == "row" for n in h3_block.HEAD_NORM_NODES)
+
+    class _CudaRow:  # stands in for the loaded CUDA row: same class name as the declared backend
+        pass
+
+    _CudaRow.__name__ = "H3QKRMSNormCudaOp"
+    ops.qk_norm = _CudaRow()
+    assert all(h3_block.bindings(ops)[n] == static[n] for n in h3_block.HEAD_NORM_NODES)
+
+
 def test_interim_gemm_ops_open_no_session():
     from rl_engine.ops.autograd.canonical_backward import active_session
 
