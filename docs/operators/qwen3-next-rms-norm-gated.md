@@ -149,7 +149,7 @@ golden uses vLLM's convention. The same report re-measures the zero-centred op
 
 ## Existing implementations: measured batch invariance, accuracy, gates
 
-![rms_norm_gated vs existing implementations](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/692c4082f9fe6ca0f0dba37d277a4422dd689ba2/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/rms_norm_gated.png)
+![rms_norm_gated vs existing implementations](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/c44f3f113ed22a549269f7160a0c863b3df6ba7a/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/rms_norm_gated.png)
 
 | Implementation | Batch-invariance checks | Forward correctly rounded | Worst grad err | Forward / fwd+bwd | C3/C4 gates |
 |---|---|---|---|---|---|
@@ -181,9 +181,9 @@ equal to the one-call `dweight`. This op passes because it declares FP32 per-row
 contributions that the harness folds in a fixed order. An earlier run reported C4 passes for
 these libraries: the swapped op still inherited this op's row contributions, so those checks
 measured this op's `dweight`, not the library's. The gates were rerun on a B200 from a clean
-tree at `339bc3ff` ([`rms_norm_gated_gates.json`](https://github.com/fusheng-ji/RL-Kernel/blob/692c4082f9fe6ca0f0dba37d277a4422dd689ba2/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/rms_norm_gated_gates.json),
+tree at `339bc3ff` ([`rms_norm_gated_gates.json`](https://github.com/fusheng-ji/RL-Kernel/blob/c44f3f113ed22a549269f7160a0c863b3df6ba7a/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/rms_norm_gated_gates.json),
 `--checks gates`); the other columns were not rerun.
-[`rms_norm_gated.json`](https://github.com/fusheng-ji/RL-Kernel/blob/692c4082f9fe6ca0f0dba37d277a4422dd689ba2/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/rms_norm_gated.json), with its `contract_gates` taken from that
+[`rms_norm_gated.json`](https://github.com/fusheng-ji/RL-Kernel/blob/c44f3f113ed22a549269f7160a0c863b3df6ba7a/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/rms_norm_gated.json), with its `contract_gates` taken from that
 rerun, was originally written from a clean tree at `abb56c2` by
 
 ```bash
