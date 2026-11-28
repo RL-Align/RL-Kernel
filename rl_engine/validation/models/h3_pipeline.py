@@ -24,10 +24,12 @@ What crosses a boundary, and why the result is the unsplit model's bit for bit:
 * several passes (micro-batches): their gradients accumulate in pass order on every stage, whatever
   the schedule interleaves.
 
-Every handoff is checked: both ends reduce the tensor to ``h3_parallel_model.digest_tensor`` as it
-leaves and as it is used, and after the passes the world agrees on them (a difference raises
-``HandoffError`` on every rank). The ranks of a stage must also have received the same bytes, and
-every rank must hold the same request.
+Every handoff is checked: both ends reduce the tensor to the two checksums of
+``h3_parallel_model.digest_tensor`` as it leaves and as it is used, and after the passes the world
+compares them (a difference raises ``HandoffError`` on every rank). Equal checksums are not a
+byte-for-byte proof: a change whose word differences cancel in both sums goes unseen (see
+``exact_digest``); any single changed word is seen. The ranks of a stage must also report the same
+checksums, and every rank must hold the same request (compared the same way).
 """
 
 from __future__ import annotations
@@ -48,6 +50,8 @@ from rl_engine.validation.models import h3_tp
 
 CONTRACT = "h3-pipeline-v1"
 SCHEDULES = ("serial", "gpipe", "1f1b")
+# The dtypes a loss may have (shared with every rank of the column in its own dtype).
+LOSS_DTYPES = (torch.float64, torch.float32, torch.bfloat16, torch.float16)
 # Top-level modules with parameters that run before block 0 / after block 49.
 FIRST_STAGE = ("proj_in", "audio_proj_in", "context_embedder", "token_refiner", "time_embedder")
 LAST_STAGE = ("norm_out", "proj_out", "audio_proj_out")
@@ -88,7 +92,7 @@ def set_nccl_env(pp: int) -> dict[str, str | None]:
 
 
 class HandoffError(RuntimeError):
-    """A boundary tensor did not arrive as it was sent, or ranks hold different requests."""
+    """A boundary tensor's checksums differ between its ends, or ranks hold different requests."""
 
 
 # --- partition -------------------------------------------------------------------------------
@@ -409,12 +413,15 @@ def check_requests(layout: Layout, passes: Sequence[dict[str, torch.Tensor]]) ->
             if extra or missing:
                 raise ValueError(f"pass {n}: unexpected {sorted(extra)}, missing {sorted(missing)}")
             hpf.check_inputs(inputs)
-        mine = [
-            {k: (str(p[k].dtype), tuple(p[k].shape), pm.exact_digest(p[k])) for k in REQUEST}
+        mine = [  # a 0-d tensor (a scalar ``timestep``) is digested as one element
+            {
+                k: (str(p[k].dtype), tuple(p[k].shape), pm.exact_digest(p[k].reshape(-1)))
+                for k in REQUEST
+            }
             for p in passes
         ]
-    except (ValueError, TypeError) as exc:
-        error = str(exc)
+    except (ValueError, TypeError, RuntimeError) as exc:  # refused on every rank, not one
+        error = f"{type(exc).__name__}: {exc}"
     everyone = _gather(layout, (error, mine), layout.world)
     errors = {r: e for r, (e, _) in enumerate(everyone) if e is not None}
     if errors:
@@ -464,7 +471,34 @@ def handoff_problems(reports: Sequence[dict[str, Any]], pp: int) -> list[str]:
                     )
                 if direction == "forward" and not sent:
                     problems.append(f"{direction} {src}->{dst} position {c}: nothing was sent")
+                problems += _missing(direction, src, dst, c, sent, forward_passes(ends[0]))
     return problems
+
+
+def forward_passes(report: dict[str, Any]) -> set[int]:
+    """The passes a report's stage handed on or received forward."""
+
+    return {k[0] for side in ("sent", "received") for k in report["forward"][side]}
+
+
+def _missing(direction, src, dst, c, sent: dict[tuple, Any], passes: set[int]) -> list[str]:
+    """Tensors a boundary must carry but did not (one end may be missing them both).
+
+    Forward, every pass hands on ``hidden_states`` and ``temb``. Backward (when anything came
+    back, i.e. a training run) every pass returns the ``hidden_states`` gradient; ``temb``'s is
+    returned only when it is trainable, so it is not required.
+    """
+
+    if direction == "backward" and not sent:
+        return []
+    need = ("hidden_states", "temb") if direction == "forward" else ("hidden_states",)
+    have = {(k[0], k[2]) for k in sent}
+    return [
+        f"{direction} {src}->{dst} position {c}: pass {n} {name} was not handed over"
+        for n in sorted(passes)
+        for name in need
+        if (n, name) not in have
+    ]
 
 
 def _at(table: dict[tuple, list[int]], a: dict, b: dict) -> dict[tuple, list[int]]:
@@ -503,6 +537,26 @@ class _Facts:
     keyed: bool
 
 
+def require_pipelining() -> None:
+    """Refuse a ``torch.distributed.pipelining`` without the schedule options used here.
+
+    ``scale_grads=False`` (gradients of several passes summed, not averaged) and ``step(...,
+    return_outputs=)``; checked by signature, so every rank of one installation decides alike.
+    """
+
+    import inspect
+
+    from torch.distributed.pipelining import ScheduleGPipe
+
+    init = inspect.signature(ScheduleGPipe.__init__).parameters
+    step = inspect.signature(ScheduleGPipe.step).parameters
+    if "scale_grads" not in init or "return_outputs" not in step:
+        raise RuntimeError(
+            f"pipeline stages need torch.distributed.pipelining with scale_grads= and "
+            f"return_outputs= (torch {torch.__version__} has neither or one); PP 1 does not"
+        )
+
+
 class Pipeline:
     """The H3 transformer on this rank's stage (see the module docstring).
 
@@ -524,6 +578,8 @@ class Pipeline:
             raise ValueError(
                 f"the layout splits {layout.stage.total} blocks, the model has {total}"
             )
+        if layout.stage.pp > 1:
+            require_pipelining()
         self.model, self.layout, self.sp = model, layout, sp
         self.strict_boundaries = strict_boundaries
         self._ops = ops
@@ -678,6 +734,17 @@ class Pipeline:
         with grad, self.execution(trace) as state:
             if configure is not None:
                 configure(state)
+            if (
+                len(passes) > 1
+                and loss_fn is not None
+                and getattr(state, "digest_leaf", None) is not None
+                and getattr(state, "grad_sink", None) is None
+            ):
+                # a digest is taken per shard key and the gradient freed: a later pass would
+                # replace an earlier pass's digest instead of accumulating (every rank alike)
+                raise ValueError(
+                    "digest_leaf holds one pass per call: run one pass, or a grad_sink"
+                )
             module = _StageModule(self.model, layout, passes, trace, self.corrupt)
             for first, count, kind in self._groups(passes, schedule):
                 out, loss = self._run_group(
@@ -708,6 +775,8 @@ class Pipeline:
             loss = loss_fn(n, video, audio)
             if loss.dim() != 0:
                 raise ValueError("loss_fn must return a scalar")
+            if loss.dtype not in LOSS_DTYPES:
+                raise ValueError(f"loss_fn must return a floating scalar, not {loss.dtype}")
             return loss
 
         if stage.pp == 1:  # nothing to hand over: the same module, without the library
@@ -799,11 +868,15 @@ class Pipeline:
             shared.append((pair[0], pair[1]))
         if not grad:
             return shared, []
-        values = torch.empty(len(passes), dtype=torch.float32, device=device)
+        # FP64 holds every loss dtype exactly; the codes restore each loss's own dtype
+        codes = torch.empty(len(passes), dtype=torch.int64, device=device)
+        values = torch.empty(len(passes), dtype=torch.float64, device=device)
         if layout.stage.last:
-            values = torch.stack([x.to(torch.float32).to(device) for x in losses])
+            codes = torch.tensor([LOSS_DTYPES.index(x.dtype) for x in losses], device=device)
+            values = torch.stack([x.detach().to(device, torch.float64) for x in losses])
+        dist.broadcast(codes, src=src, group=layout.column)
         dist.broadcast(values, src=src, group=layout.column)
-        return shared, list(values.unbind())
+        return shared, [v.to(LOSS_DTYPES[int(c)]) for v, c in zip(values, codes.tolist())]
 
     def readback(self) -> dict[str, Any]:
         """What this rank runs, for evidence."""
