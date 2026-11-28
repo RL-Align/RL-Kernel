@@ -222,16 +222,19 @@ def make_layout(
 
 
 def stage_parts(model) -> hpf.PackedParts:
-    """The provider forward in parts, with the scatter the execution context bound.
+    """The provider forward in parts, with the scatter and selection the execution context bound.
 
     A forward that is not a known provider forward, or that the caller wrapped on the instance, is
     refused: there would be no graph to split.
     """
 
-    pack = model.__dict__.get(hpf.PACK_ATTR)
-    if pack is None and "forward" in model.__dict__:
+    if hpf.PACK_ATTR in model.__dict__:  # bound by ``hpf.bind``; either op may be None
+        pack, select = model.__dict__[hpf.PACK_ATTR], model.__dict__.get(hpf.SELECT_ATTR)
+    elif "forward" in model.__dict__:
         raise hpf.UnknownForwardError("the model's forward is wrapped on the instance")
-    return hpf.packed_parts(hpf.known_variant(type(model)), pack or hpf.provider_pack)
+    else:
+        pack, select = None, None
+    return hpf.packed_parts(hpf.known_variant(type(model)), pack, select=select)
 
 
 class _Handoff:

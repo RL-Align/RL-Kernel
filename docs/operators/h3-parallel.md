@@ -317,8 +317,9 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
 
 ## Limits
 
-- Attention, SwiGLU and QK norm inside the block are the repo's interim operators; the parallel
-  rows only require them to be row/head independent, which the bitwise results confirm.
+- Attention and SwiGLU inside the block are the repo's interim operators and the QK norm is
+  `h3_qk_rmsnorm_d128`; the parallel rows only require them to be row/head independent, which the
+  bitwise results confirm.
 - Pipeline stages (`h3-pipeline-v1`) cover the actor's forward and backward. The vLLM-Omni rollout
   still refuses pipeline parallelism (`h3_omni_model`).
 - A stage that raises in the middle of a pass leaves the other stages waiting until the process
