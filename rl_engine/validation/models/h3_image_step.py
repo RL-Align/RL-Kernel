@@ -9,8 +9,9 @@ record the same nodes in the same order:
 
 * strict: :class:`StrictImageTransformer`, the RL-Kernel graph on the checkpoint's tensors. It
   uses the RFC #420 rows (the 17-node block graph of ``h3_block``, the refiner graph of
-  ``h3_refiner``, the time, projection, packing and final-norm rows) and the PDD head contract.
-  It does not import Diffusers.
+  ``h3_refiner``, the time, projection, packing and final-norm rows), the PDD head contract and
+  the output gather (``output_gather``: head over the packed rows, then the sequence-wide image
+  rows). It does not import Diffusers.
 * provider: :func:`run_provider`, the unmodified pinned Diffusers transformer, observed with
   forward hooks.
 
@@ -44,6 +45,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 import torch
 
+from rl_engine.models.minimax_h3_image import output_gather as og
 from rl_engine.models.minimax_h3_image import packed_layout as pl
 from rl_engine.models.minimax_h3_image import pdd_head as ph
 from rl_engine.models.minimax_h3_image import pdd_schedule as ps
@@ -480,11 +482,7 @@ class StrictImageTransformer:
                 }
         out["norm_out"] = bound("final_adaln_out", self.final_norm)
         out["pdd_proj_out"] = self.head_projection.provenance()
-        out["velocity"] = {
-            "rfc_row": "image_transformer_output_gather",
-            "status": "reference",
-            "backend": "torch.Tensor.index_select on canonical image rows",
-        }
+        out["velocity"] = og.binding()
         return out
 
     def _w(self, name: str) -> torch.Tensor:
@@ -613,12 +611,11 @@ class StrictImageTransformer:
         )
         record("norm_out", hidden)
         bound = self.heads.bind(inputs.step, self.head_projection)
-        out = bound(
-            hidden.float().reshape(-1, hidden.shape[-1]).contiguous(),
-            logical_keys=h3_block._row_keys(hidden),
-        ).view(*hidden.shape[:-1], ph.HEAD_WIDTH)
+        rows_held = og.RowOwnership.single(seq)
+        out = og.run_head(bound, hidden.float(), rows_held)
         record("pdd_proj_out", out)
-        velocity = out.index_select(1, arange[num_text:])
+        selection = og.ImageSelection.packed(num_text, seq, layout.num_reference_rows)
+        velocity = og.gather(out, selection, rows_held)
         record("velocity", velocity)
         if trace is not None:
             trace.bindings = self.bindings

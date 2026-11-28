@@ -19,6 +19,7 @@ import pytest
 import torch
 
 from rl_engine.models.minimax_h3_image import fingerprint as fp
+from rl_engine.models.minimax_h3_image import output_gather as og
 from rl_engine.models.minimax_h3_image import packed_layout as pl
 from rl_engine.models.minimax_h3_image import pdd_head as ph
 from rl_engine.models.minimax_h3_image import pdd_schedule as ps
@@ -347,7 +348,11 @@ def test_bindings_name_every_operator(strict):
     for node in ("proj_in", "pdd_proj_out"):  # rows of the FP32 boundary are SM90 only
         assert strict.bindings[node]["status"] == ("row" if sm90 else "interim")
     assert strict.bindings["norm_out"]["status"] == "row"
-    assert strict.bindings["velocity"]["status"] == "reference"
+    assert strict.bindings["velocity"] == {
+        "rfc_row": "image_transformer_output_gather",
+        "status": "row",
+        "backend": og.BACKEND,
+    }
     assert {f"block.{n}" for n in h3_block.NODE_NAMES} <= set(strict.bindings)
 
 
