@@ -2,7 +2,7 @@
 
 [Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-chain-b200.zip).
 
-ZIP SHA-256: `76028dfea0a2b8698aa8d14d1f82e8da47df4ea11f9cd5240ebfb33094e527c1`.
+ZIP SHA-256: `8b6f93ac8370f4043434d3bdd81e33c82e58cd20f72e972d55e29c01bcb58ee6`.
 
 Measured at commit `92e93a4` (`measured-commit.txt`) from clean clones, one
 stage after another on nodes with four B200 GPUs, in one environment
@@ -54,7 +54,7 @@ After the stack was aligned with the reviewed layout (runners under
 the whole TP4 x EP1 chain was run again from clean clones of `f05aaef6`
 (commit and tree in `measured-commit.txt` and every `run.json`), same environment
 and checkpoint as above: [raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-chain-stacktop-b200.zip),
-SHA-256 `bde7e27c5db8d92d1171f08d7858231e4f8dee4e4831f60c3103c95505245f09`
+SHA-256 `cf67f9b775e0b328c03f313902e1df4c46d9aa195fdb8253ff7a5948eaa0b1ca`
 (`figure.png` is the chain figure, `figure-bi.png` the batch-invariance matrix
 of the same commit).
 
