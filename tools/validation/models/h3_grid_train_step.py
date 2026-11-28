@@ -321,6 +321,7 @@ def main() -> None:
 
     rank, world = int(os.environ["SLURM_PROCID"]), int(os.environ["SLURM_NTASKS"])
     local = int(os.environ["SLURM_LOCALID"])
+    nccl_env = pipe.set_nccl_env(args.pp)
     torch.cuda.set_device(local)
     dist.init_process_group(
         "nccl",
@@ -405,6 +406,7 @@ def main() -> None:
         "max_norm": args.max_norm,
         "norms": [s["norm"] for s in reference],
         "pp": args.pp,
+        "nccl_env": nccl_env,
         "stage": None if stage is None else vars(stage),
         "schedules": [args.schedule, args.repeat_schedule] if args.pp > 1 else None,
         "grid_vs_canonical": _compare(reference, runs[0], stage),

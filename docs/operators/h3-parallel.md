@@ -190,7 +190,7 @@ written and read back and the replicas agree. The replacement is one rename per 
 between two renames can leave files of two steps; every rank raises then.
 `tools/validation/models/h3_grid_train_step.py --pp P` is G5 on a pipeline.
 
-The tool sets `NCCL_RUNTIME_CONNECT=0` for `--pp > 1` unless it is already set (`pipe.set_nccl_env`, recorded
+Both tools set `NCCL_RUNTIME_CONNECT=0` for `--pp > 1` unless it is already set (`pipe.set_nccl_env`, recorded
 as `nccl_env` in the report). By default NCCL connects a pair at its first send, and with PXN a cross-node send
 of a column of more than two ranks is relayed through a third rank of the column on the sender's node. NCCL
 2.29.7 deadlocks at the first such send in the reverse direction (the library's backward warm-up): PP4 x TP2
