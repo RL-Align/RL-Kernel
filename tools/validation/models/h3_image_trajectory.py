@@ -17,8 +17,9 @@ VAE and the Diffusers transformer, whose tensors the strict transformer reads, a
   edit reference row equal to its conditioned value after every update.
 * ``provider``: the same chain with the pinned Diffusers transformer, and again under each
   Diffusers kernel choice (for the transformer calls; the FP32 VAE keeps its default kernels).
-  Both arms must have the same inputs, heads, sigmas and timestep tables at every step; the velocity and latent distance per step, and the PSNR of the decoded
-  images, are reported next to the distance between Diffusers kernel choices.
+  Both arms must have the same inputs, heads, sigmas and timestep tables at every step; the
+  velocity and latent distance per step, and the PSNR of the decoded images, are reported next
+  to the distance between Diffusers kernel choices.
 * controls (fixtures in ``--controls``): the six steps run again as one loop, alone, batched with
   another request (the same request with seed + 1) at both positions, and in a physically
   permuted layout, each compared with the chain's step records at every step and field; a
