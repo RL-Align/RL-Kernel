@@ -58,8 +58,13 @@ against a different graph.
 
 ## Today's One-Block Result
 
-On block 0 (tiny layout) the trace reports 17 calls and 7 non-`row` nodes: 5 `interim`
-(O, gate-up and down GEMMs, attention, SwiGLU) and 2 `reference` (RoPE of Q and K). That list is exactly the work the unclaimed and claimed rows still owe;
+On block 0 (tiny layout), in a run where attention and the three GEMM rows ran their interim
+operators (a build without `H3FullAttentionOp`, off SM90, or `CandidateOps(attention="interim",
+gemm_rows="interim")`), the trace reports 17 calls and 7 non-`row` nodes: 5 `interim` (O, gate-up
+and down GEMMs, attention, SwiGLU) and 2 `reference` (RoPE of Q and K). Where `H3FullAttentionOp`
+runs, attention is `row`, and on SM90 with the GEMM rows so are the three GEMMs: down to 3
+non-`row` nodes (SwiGLU and the two RoPE nodes). The trace records what the run bound
+(`h3_block.bindings(ops)`). Its non-`row` list is exactly the work the unclaimed and claimed rows still owe;
 `h3_operator_trace.py verify --block 0` exits non-zero until it is empty. The block hook
 only sees node names, so every call also reports its accumulator, split policy and fallback
 state as not observed; `--allow row interim reference --allow-unobserved` checks the
