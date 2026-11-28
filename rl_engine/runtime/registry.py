@@ -232,6 +232,10 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     # WS1 pure-PyTorch ground-truth embedding ops
     TRITON_EMBEDDING = "rl_engine.kernels.ops.triton.linear.embedding.TritonEmbeddingOp"
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
+    TRITON_INDEX_SELECT = (
+        "rl_engine.backends.shared.triton.embedding.index_select.TritonIndexSelectOp"
+    )
+    PYTORCH_NATIVE_INDEX_SELECT = "rl_engine.reference.embedding.index_select.NativeIndexSelectOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
 
@@ -295,6 +299,12 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     )
     PYTORCH_H3_RMSNORM = "rl_engine.reference.minimax_h3.rmsnorm.NativeH3RMSNormOp"
     CUDA_H3_RMSNORM = "rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm.H3RMSNormCudaOp"
+    PYTORCH_H3_QK_RMSNORM = "rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp"
+    CUDA_H3_QK_RMSNORM = (
+        "rl_engine.backends.cuda.model_specific.minimax_h3.qk_rmsnorm.H3QKRMSNormCudaOp"
+    )
+    PYTORCH_H3_MM_ROPE = "rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp"
+    TRITON_H3_MM_ROPE = "rl_engine.backends.shared.triton.rope.h3_mm_rope.TritonH3MMRoPEOp"
     PYTORCH_H3_GATE_RESIDUAL = "rl_engine.reference.minimax_h3.gate_residual.NativeH3GateResidualOp"
     CUDA_H3_GATE_RESIDUAL = (
         "rl_engine.backends.cuda.model_specific.minimax_h3.gate_residual.H3GateResidualCudaOp"
@@ -309,6 +319,37 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
     return (
+        OperatorBackendDescriptor(
+            semantic_op="h3_mm_rope_3axis_partial",
+            backend_id="rlkernel.h3_mm_rope.triton",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"bfloat16", "float32"}),
+            supported_topologies={
+                "world_size": (1,),
+                "tensor_parallel_size": (1,),
+                "context_parallel_size": (1,),
+            },
+            determinism_or_alignment_properties={
+                "deterministic": True,
+                "batch_invariant": True,
+                "strict_observable": True,
+                "layout": "BSHD",
+                "head_dim": 128,
+                "rotary_dim": 96,
+                # Callers supply FP32 tables. H3 rounds the loaded coefficients and
+                # each product to the activation dtype before the final FP32 add.
+                "table_dtype": "float32",
+                "forward_rounding": "activation_dtype_tables_products_output",
+                "backward_rounding": "forward_coefficients_fp32_math_final_cast",
+                "fp_fusion": False,
+                "reduction": "none",
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=OpBackend.TRITON_H3_MM_ROPE.value,
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="h3-partial-rope-model-forward-fp32-vjp-v1",
+        ),
         OperatorBackendDescriptor(
             semantic_op="h3_ffn_gate_up_gemm",
             backend_id="rlkernel.h3_ffn_gate_up_gemm.triton.fp32_tiles.v1",
@@ -592,6 +633,35 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             implementation_class_or_factory=OpBackend.PYTORCH_H3_ODE_STEP.value,
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="h3-euler-fp32-reference-v1",
+        ),
+        OperatorBackendDescriptor(
+            semantic_op="index_select",
+            backend_id="triton-index-select",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
+            supported_topologies={
+                "rollout": {
+                    "world_size": (1,),
+                    "tensor_parallel_size": (1,),
+                    "context_parallel_size": (1,),
+                },
+                "training": {"world_size": (1,), "sharding": ("unsharded",)},
+            },
+            determinism_or_alignment_properties={
+                "algorithm": "unique_index_scatter_fp32_cast_once",
+                "layout": "strided_rank_ge_1_explicit_dim",
+                "unique_indices_required": True,
+                "gradient_compute_dtype": "float32",
+                "deterministic": True,
+                "batch_invariant": True,
+                "strict_observable": True,
+                "split_policy": "none",
+            },
+            lifecycle=OperatorLifecycle.REQUEST,
+            implementation_class_or_factory=OpBackend.TRITON_INDEX_SELECT.value,
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="rlkernel-index-select-unique-fp32-v1",
         ),
         OperatorBackendDescriptor(
             semantic_op="selected_logprob",
@@ -1034,6 +1104,7 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
+                "index_select": [OpBackend.TRITON_INDEX_SELECT],
                 "silu": [
                     OpBackend.CUDA_SILU,
                     OpBackend.TRITON_SILU,
@@ -1091,6 +1162,14 @@ class KernelRegistry:
                     OpBackend.PYTORCH_H3_ADALN_ROW_GATHER,
                 ],
                 "h3_rmsnorm": [OpBackend.CUDA_H3_RMSNORM, OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [
+                    OpBackend.CUDA_H3_QK_RMSNORM,
+                    OpBackend.PYTORCH_H3_QK_RMSNORM,
+                ],
+                "h3_mm_rope_3axis_partial": [
+                    OpBackend.TRITON_H3_MM_ROPE,
+                    OpBackend.PYTORCH_H3_MM_ROPE,
+                ],
                 "adaln_gate_residual": [
                     OpBackend.CUDA_H3_GATE_RESIDUAL,
                     OpBackend.PYTORCH_H3_GATE_RESIDUAL,
@@ -1141,6 +1220,7 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
+                "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "timestep_sinusoid_h3": [OpBackend.PYTORCH_H3_TIMESTEP_SINUSOID],
@@ -1152,6 +1232,9 @@ class KernelRegistry:
                 "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
                 "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
                 "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
+                # ROCm uses the reference until this Triton path is qualified there.
+                "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
                 "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
                 "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
                 "final_logit_softcap": [
@@ -1209,6 +1292,7 @@ class KernelRegistry:
                     OpBackend.TRITON_EMBEDDING,
                     OpBackend.PYTORCH_NATIVE_EMBEDDING,
                 ],
+                "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "timestep_sinusoid_h3": [OpBackend.PYTORCH_H3_TIMESTEP_SINUSOID],
@@ -1220,6 +1304,8 @@ class KernelRegistry:
                 "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
                 "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
                 "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
+                "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
                 "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
                 "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
@@ -1251,6 +1337,7 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
+                "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.PYTORCH_NATIVE_SWIGLU],
                 "timestep_sinusoid_h3": [OpBackend.PYTORCH_H3_TIMESTEP_SINUSOID],
@@ -1262,6 +1349,8 @@ class KernelRegistry:
                 "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
                 "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
                 "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
+                "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
                 "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
                 "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],

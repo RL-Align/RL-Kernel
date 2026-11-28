@@ -44,10 +44,10 @@ those two modules to `video_input_projection_fp32` / `video_output_projection_fp
 
 - No FP32 full-model golden (132 GB of weights); agreement is against the provider and its
   kernel-choice spread. Per-block FP32 golden evidence is in the one-block and refiner rows.
-- SwiGLU and QK norm are still `interim` bindings, and RoPE is `reference` (see the operator
-  trace). The O/gate_up/down GEMM rows (#535, #554) are bound on SM90 only and are `interim`
-  elsewhere; attention is `H3FullAttentionOp` (#553) when its extension is present. Each trace
-  reports the binding that ran. `time_proj` uses the provider in this harness.
+- SwiGLU is still an `interim` binding, and RoPE is `reference` (see the operator trace). The
+  O/gate_up/down GEMM rows (#535, #554) are bound on SM90 only and are `interim` elsewhere;
+  attention is `H3FullAttentionOp` (#553) when its extension is present. Each trace reports the
+  binding that ran. `time_proj` uses the provider in this harness.
 - Parameter-gradient fingerprints are GPU-side position-weighted checksums, not SHA-256.
 - Sampler is the deterministic Euler ODE; the stochastic `cps` transition is a separate row.
 
@@ -76,8 +76,13 @@ Three seeds of the single-vs-batched Euler control (`reports/experiments/h3-full
   - The row is data movement only, so the forward and every gradient are bitwise the provider's.
     `full_model_execution` binds it in candidate runs whenever the CUDA operator is present.
     `FullModelTrace.validate()["packed_bindings"]` reports `row` or `provider`.
-- **`packed_index_select`.** The output selection stays the provider's `index_select` and is reported
-  as `reference`; the row has no operator yet.
+- **`packed_index_select` (#663).** The H3 candidate calls the shared
+  [index_select](index-select.md) after `proj_out` and `audio_proj_out`, on its PyTorch
+  reference (`NativeIndexSelectOp`). Both calls select distinct sequence positions along
+  `dim=1` and pass `unique_indices=True`; the reference checks every index against `[0, S)`,
+  where `S` is the packed sequence length. The Triton backend gives the same bytes but is
+  2.27-2.32x slower for forward + backward on H100 at the H3 shapes, so H3 does not bind it.
+  The trace reports `reference`. Input packing and output selection are bound independently.
 - **`conditioning_noise_mix` (#476).** The FL2VA / Ref2VA anchors are noised once by
   `scheduler.scale_noise`. `h3_conditioning_noise.bind` routes that call to
   `ConditioningNoiseMixCudaOp`, which is bitwise the eager expression.

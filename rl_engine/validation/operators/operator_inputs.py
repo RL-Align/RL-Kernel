@@ -20,6 +20,7 @@ H3_FREQ_DIM = 256
 H3_TIME_HIDDEN = 5376
 H3_TIME_EMBED = 2688
 H3_HIDDEN = 5376
+H3_QK_HEADS, H3_QK_HEAD_DIM = 56, 128  # the 5376-wide query and key as heads
 
 
 def make_operator_inputs(
@@ -30,6 +31,7 @@ def make_operator_inputs(
 ) -> dict[str, Any]:
     """Build operator keyword inputs on the requested device from CLI shape and seed options."""
     builders = {
+        "index_select": _make_index_select_inputs,
         "rms_norm": _make_rms_norm_inputs,
         "qk_norm": _make_qk_norm_inputs,
         "pack": _make_pack_inputs,
@@ -47,6 +49,7 @@ def make_operator_inputs(
         "linear_logp": _make_linear_logp_inputs,
         "batch_invariant_logp": _make_batch_invariant_logp_inputs,
         "rope": _make_rope_inputs,
+        "h3_mm_rope_3axis_partial": _make_h3_mm_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
@@ -59,6 +62,7 @@ def make_operator_inputs(
         "adaln_projection_3mod": _make_adaln_projection_3mod_inputs,
         "adaln_row_gather": _make_adaln_row_gather_inputs,
         "h3_rmsnorm": _make_h3_rmsnorm_inputs,
+        "h3_qk_rmsnorm_d128": _make_h3_qk_rmsnorm_inputs,
         "adaln_gate_residual": _make_adaln_gate_residual_inputs,
         "final_adaln_out": _make_final_adaln_out_inputs,
         "h3_ode_step": _make_h3_ode_step_inputs,
@@ -74,6 +78,9 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
     if op_name == "video_patch_pack_unpack":
         shape = "x".join(str(dim) for dim in _video_patch_shape(args))
         return f"{_arg_str(args, 'patch_direction', 'pack')}-{shape}"
+    if op_name == "index_select":
+        select_shape, dim = _index_select_shape(args)
+        return f"{'x'.join(map(str, select_shape))}-dim{dim}"
     batch, seq = _batch_seq(args)
     vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
     names = {
@@ -95,6 +102,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "linear_logp": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
         "batch_invariant_logp": f"{batch}x{seq}x{vocab}",
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
+        "h3_mm_rope_3axis_partial": f"{batch}x{seq}x{_arg_int(args, 'n_heads', 56)}x128",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
@@ -110,6 +118,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "adaln_row_gather": f"{3 * _h3_num_timesteps(args)}x{6 * _h3_hidden(args)}"
         f"->{batch * seq}",
         "h3_rmsnorm": f"{batch}x{seq}x{_h3_hidden(args)}",
+        "h3_qk_rmsnorm_d128": f"{batch}x{seq}x{H3_QK_HEADS}x{H3_QK_HEAD_DIM}",
         "adaln_gate_residual": f"{batch}x{seq}x{_h3_hidden(args)}",
         "final_adaln_out": f"{batch}x{seq}x{_h3_hidden(args)}",
         # batch = packed-row count, seq = latent channel width (24 video / 32 audio)
@@ -174,6 +183,37 @@ def _make_video_output_projection_fp32_inputs(
         "bias": _floating_tensor((96,), args, dtype, device, offset=2),
         "logical_keys": keys,
         "parameter_id": "transformer.proj_out",
+    }
+
+
+def _index_select_shape(args: argparse.Namespace) -> tuple[tuple[int, ...], int]:
+    """Read an explicit shape/axis, defaulting to the H3 [B,S,D] use case."""
+    shape = getattr(args, "select_shape", None)
+    if shape is None:
+        batch, seq = _batch_seq(args)
+        shape = (batch, seq, _arg_int(args, "n_dim", 96))
+    dim = _arg_int(args, "select_dim", 1)
+    if not shape or any(size < 0 for size in shape):
+        raise ValueError("select_shape must contain nonnegative dimensions")
+    if not -len(shape) <= dim < len(shape):
+        raise ValueError(f"select_dim must be in [{-len(shape)}, {len(shape)})")
+    return tuple(shape), dim
+
+
+def _make_index_select_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Select alternate slices along dim, in reverse order and without duplicates."""
+    shape, dim = _index_select_shape(args)
+    axis_size = shape[dim]
+    # Skipped slices should have zero input gradient. Reversing distinguishes
+    # selection order from source order, including when the selection axis is 0.
+    index = torch.arange(0, axis_size, 2, device=device).flip(0)
+    return {
+        "x": _floating_tensor(shape, args, dtype, device, offset=0),
+        "index": index,
+        "dim": dim,
+        "unique_indices": True,
     }
 
 
@@ -412,6 +452,28 @@ def _make_rope_inputs(
     }
 
 
+def _make_h3_mm_rope_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Build BSHD activations and constant FP32 H3 three-axis position tables.
+
+    The generic CLI uses seeded synthetic positions; the operator benchmark and
+    block replay cover actual packed FL2VA layouts. Tables retain FP32 even for
+    BF16 activations, so the independent gold path can detect coefficient rounding.
+    """
+    from rl_engine.validation.models.h3_provider import provider_rope
+
+    batch, seq = _batch_seq(args)
+    heads = _arg_int(args, "n_heads", 56)
+    positions = _floating_tensor((seq, 3), args, torch.float64, device, offset=1)
+    cos, sin = provider_rope(positions)
+    return {
+        "x": _floating_tensor((batch, seq, heads, 128), args, dtype, device, offset=0),
+        "cos": cos,
+        "sin": sin,
+    }
+
+
 def _make_silu_inputs(
     args: argparse.Namespace, dtype: torch.dtype, device: torch.device
 ) -> dict[str, Any]:
@@ -608,6 +670,18 @@ def _make_h3_rmsnorm_inputs(
     weight = _floating_tensor((hidden,), args, torch.float32, device, 1).abs() + 0.5
     return {
         "x": _floating_tensor((batch, seq, hidden), args, dtype, device, 0),
+        "weight": weight.to(dtype),
+        "eps": 1e-5,
+    }
+
+
+def _make_h3_qk_rmsnorm_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    batch, seq = _batch_seq(args)
+    weight = _floating_tensor((H3_QK_HEAD_DIM,), args, torch.float32, device, 1).abs() + 0.5
+    return {
+        "x": _floating_tensor((batch, seq, H3_QK_HEADS, H3_QK_HEAD_DIM), args, dtype, device, 0),
         "weight": weight.to(dtype),
         "eps": 1e-5,
     }
