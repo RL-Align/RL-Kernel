@@ -286,6 +286,7 @@ def main() -> None:
     rank = int(os.environ["SLURM_PROCID"])
     world = int(os.environ["SLURM_NTASKS"])
     local = int(os.environ["SLURM_LOCALID"])
+    nccl_env = pipe.set_nccl_env(args.pp)
     torch.cuda.set_device(local)
     dist.init_process_group(
         "nccl",
@@ -569,6 +570,7 @@ def main() -> None:
                 else None
             ),
             strict_boundaries=strict,
+            nccl_env=nccl_env,
             world=world,
             spans=spans,
             all_bitwise=all(all(r["checks"].values()) for r in gathered),

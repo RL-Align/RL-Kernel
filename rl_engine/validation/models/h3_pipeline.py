@@ -32,6 +32,7 @@ every rank must hold the same request.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -63,6 +64,27 @@ REQUEST = (
     "audio_indices",
     "text_indices",
 )
+
+
+# NCCL connects a point-to-point pair lazily, at its first send (``NCCL_RUNTIME_CONNECT=1``, the
+# default). With PXN, a cross-node send of a pipeline column of more than two ranks is relayed
+# through a third rank of that column on the sender's node, and NCCL 2.29.7 deadlocks at the first
+# such send in the reverse direction (the backward warm-up of ``torch.distributed.pipelining``), on
+# B200 and H100 alike; columns of two ranks have no rank to relay through. Connecting every pair
+# when the communicator is created avoids it and changes no byte (PP4 x TP2 and PP8 over two
+# nodes, bitwise).
+NCCL_ENV = {"NCCL_RUNTIME_CONNECT": "0"}
+
+
+def set_nccl_env(pp: int) -> dict[str, str | None]:
+    """Call before ``init_process_group``: for ``pp > 1`` set ``NCCL_ENV`` where the caller left a
+    variable unset (a value the caller set is kept). Returns the values in effect, for the report.
+    """
+
+    if pp > 1:
+        for key, value in NCCL_ENV.items():
+            os.environ.setdefault(key, value)
+    return {key: os.environ.get(key) for key in NCCL_ENV}
 
 
 class HandoffError(RuntimeError):

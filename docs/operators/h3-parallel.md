@@ -180,6 +180,13 @@ gradients of the stage's blocks (and of the LoRA), with `--train-time-embedder` 
 the default CUDA backward of that gather does not repeat, so the single-GPU run differs from itself), and on rank 0 that the stages hold every block exactly once. `--inject` (a block's row) and
 `--inject-handoff BLOCK:ROW[:grad][:wire]` are the negative controls.
 
+The tool sets `NCCL_RUNTIME_CONNECT=0` for `--pp > 1` unless it is already set (`pipe.set_nccl_env`, recorded
+as `nccl_env` in the report). By default NCCL connects a pair at its first send, and with PXN a cross-node send
+of a column of more than two ranks is relayed through a third rank of the column on the sender's node. NCCL
+2.29.7 deadlocks at the first such send in the reverse direction (the library's backward warm-up): PP4 x TP2
+and PP8 over two nodes hung on B200 and H100, PP2 x TP4 did not. Connecting every pair at init (or
+`NCCL_PXN_DISABLE=1`) runs them, bitwise.
+
 Weights resident on the fullest rank, 8 GPUs (GiB, from the checkpoint): TP8 30.3, TP4 x PP2 18.2, TP2 x PP4
 12.5, PP8 10.0. TP keeps `adaln_proj.linear` (about 0.5 GiB per block) whole on every rank; stages split it.
 

@@ -692,6 +692,16 @@ def test_digest_tensor_is_exact_digest():
     assert pm.digest_tensor(x, chunk=16).tolist() == pm.exact_digest(x)
 
 
+def test_nccl_connects_every_pair_at_init_for_a_pipeline_only(monkeypatch):
+    """PP > 1 sets NCCL_RUNTIME_CONNECT=0 unless the caller chose; PP 1 leaves NCCL as it is."""
+    monkeypatch.delenv("NCCL_RUNTIME_CONNECT", raising=False)
+    assert pipe.set_nccl_env(1) == {"NCCL_RUNTIME_CONNECT": None}
+    assert "NCCL_RUNTIME_CONNECT" not in os.environ
+    assert pipe.set_nccl_env(4) == {"NCCL_RUNTIME_CONNECT": "0"}
+    monkeypatch.setenv("NCCL_RUNTIME_CONNECT", "1")
+    assert pipe.set_nccl_env(2) == {"NCCL_RUNTIME_CONNECT": "1"}
+
+
 # --- the stages on the H3 grid kernels -----------------------------------------------------------
 
 BLOCKS = 4
