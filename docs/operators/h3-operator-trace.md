@@ -58,9 +58,10 @@ against a different graph.
 
 ## Today's One-Block Result
 
-On block 0 (tiny layout), in a run where attention and the three GEMM rows ran their interim
-operators (a build without `H3FullAttentionOp`, off SM90, or `CandidateOps(attention="interim",
-gemm_rows="interim")`), the trace reports 17 calls and 7 non-`row` nodes: 5 `interim` (O, gate-up
+On block 0 (tiny layout), in a run where attention **and** the three GEMM rows all ran their
+interim operators (attention without `H3FullAttentionOp` or with `CandidateOps(attention="interim")`,
+and the GEMMs off SM90 or with `CandidateOps(gemm_rows="interim")`; this is a conditional example,
+not a fixed backend), the trace reports 17 calls and 7 non-`row` nodes: 5 `interim` (O, gate-up
 and down GEMMs, attention, SwiGLU) and 2 `reference` (RoPE of Q and K). Where `H3FullAttentionOp`
 runs, attention is `row`, and on SM90 with the GEMM rows so are the three GEMMs: down to 3
 non-`row` nodes (SwiGLU and the two RoPE nodes). The trace records what the run bound

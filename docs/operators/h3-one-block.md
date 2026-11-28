@@ -192,11 +192,12 @@ RL_KERNEL_H3_WEIGHTS=<dir> CUDA_VISIBLE_DEVICES=0,1 python -m pytest tests/model
 
 - **Single platform.** CUDA only. `DeterministicAttentionOp` and the Triton GEMM also build for
   ROCm, but the block has not been run there.
-- **Interim nodes.** Three to seven of the 17 nodes are not bound to a row operator: SwiGLU (interim)
+- **Interim nodes.** Three to nine of the 17 nodes are not bound to a row operator: SwiGLU (interim)
   and the two MM-RoPE nodes (reference) always; attention without `H3FullAttentionOp` and `o_proj`,
   `ffn_gate_up` and `ffn_down` off SM90 (interim), and these four also wherever
   `CandidateOps(attention="interim")` / `CandidateOps(gemm_rows="interim")` selects the interim
-  operators. Their speed and
+  operators; `q_norm` and `k_norm` (reference, `NativeH3QKRMSNormOp`) where the CUDA Q/K row does
+  not load. Their speed and
   rounding are not the owning rows' final ones, and the MM-RoPE nodes are the provider replay
   itself, so they carry no RL-Kernel evidence until `h3_mm_rope_3axis_partial` lands.
 - **Stand-in inputs.** The block input is a seeded stand-in and `temb` is the provider's.
