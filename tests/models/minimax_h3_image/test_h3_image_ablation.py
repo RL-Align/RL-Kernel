@@ -267,3 +267,23 @@ def test_heads_view_and_cast() -> None:
         4,
     ]
     assert [ab.head_for(None, i) for i in range(6)] == list(range(6))
+
+
+@pytest.mark.parametrize("step", range(6))
+@pytest.mark.parametrize("arm", ["x0_blend", "sample_dtype"])
+def test_euler_probe_forms_are_the_released_update_up_to_rounding(arm, step) -> None:
+    from rl_engine.models.minimax_h3_image import velocity_step as vs
+
+    def update(ablation):
+        sampler = vs.ImageVelocitySampler()
+        sampler.step_index = step
+        out = ab._update(sampler, step, velocity, rows.clone(), 8, ablation)
+        assert sampler.step_index == step + 1
+        return out
+
+    generator = torch.Generator().manual_seed(4)
+    rows = torch.randn(40, 96, generator=generator)
+    velocity = torch.randn(1, 40, 96, generator=generator)
+    strict, probe = update(None), update(ab.ImageAblation("I4", arm))
+    assert torch.equal(probe[:8], rows[:8])  # references untouched
+    torch.testing.assert_close(probe, strict, rtol=0, atol=1e-5 if arm == "x0_blend" else 5e-2)

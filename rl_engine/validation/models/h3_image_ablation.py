@@ -146,7 +146,7 @@ ROWS: dict[str, Row] = {
         "velocity form in FP32",
         "scheduler step",
         {
-            "x0_blend": Arm("x0 = x - s v, noise = x + (1 - s) v, x' = (1 - s') x0 + s' noise"),
+            "x0_blend": Arm("x0 = x + s v, noise = x - (1 - s) v, x' = (1 - s') x0 + s' noise"),
             "sample_dtype": Arm("update in BF16 (the transformer dtype), stored back as FP32"),
         },
     ),
@@ -978,8 +978,9 @@ def _update(
     v = (velocity[0] if velocity.ndim == 3 else velocity)[r:].float()
     x = image_rows[r:]
     if ablation.arm == "x0_blend":
-        x0 = x - sigma * v
-        noise = x + (1 - sigma) * v
+        # the released velocity is v = x0 - noise (x' = x + (s - s') v), so
+        x0 = x + sigma * v
+        noise = x - (1 - sigma) * v
         image_rows[r:] = (1 - sigma_next) * x0 + sigma_next * noise
     else:
         dt = (sigma - sigma_next).to(torch.bfloat16)
