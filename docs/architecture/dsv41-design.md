@@ -753,6 +753,34 @@ buckets recaptured once more in the first 9 steps), not per rollout.
   under `jobs/dsv41_native/`. Earlier BL2 / E3 attempts of 2026-11-28 ran the 4-layer cut
   (`experiments.sh` set `LAYERS` after sourcing `env.sh`, fixed in `1130b16d`) and are void.
 
+### 10.2 verl engine provider (2026-11-29)
+
+The plug-in keys (`model.external_lib`, the vLLM `worker_cls` / `worker_extension_cls`,
+`model.lora_rank=0` with the rank in `actor.rlkernel.lora_rank`) become one declared boundary,
+after RL-Align/vime PR 44. verl side: RL-Align/verl branch `rlk/engine-provider` (from fork
+main `31290b9a`), `verl/utils/engine_provider.py` and `docs/advance/engine_provider.md`.
+RL-Kernel side: `rl_engine/integrations/dsv4/verl_provider.py` (DSv4 and DSv4.1, the family
+from `config.json`), launcher `PROVIDER=strict|audit|auto`.
+
+- verl keeps data, reward, advantage, loss, scheduling and the weight-sync transport. The
+  provider supplies the engine backend, the rollout worker classes, the adapters
+  (`AdapterSpec`; verl records `model.lora.owner=provider`, so the reference policy is the
+  actor without adapters and the rollout sleeps at level 1 without vLLM's own LoRA) and a
+  bitwise claim with provenance (`backend_id`, `contract_id`).
+- Modes: `off` native verl; `auto` falls back when the provider cannot load; `audit` logs
+  `engine_provider/*`; `strict` fails the step whose `training/rollout_logprobs_mismatch_count`
+  is not 0, after its metrics are logged. `RL_KERNEL_DSV4_NON_BI=1` drops the claim.
+- Without `PROVIDER` the launcher passes the old keys, and `RlkWorker.sleep` still keeps
+  level 1, so unmodified verl keeps working.
+- The fork lacked two DSv4.1 pieces that upstream verl `10fc61ff` has, now on the branch:
+  vLLM's config for `deepseek_v41` (transformers does not know it) and the DSv4.1 text
+  prompt builder (the tokenizer has no chat template).
+- Toy, 2 x H200, 3 steps on the branch (job 507921): `strict` mismatch 0 at every step,
+  `engine_provider/bitwise_violation` 0; the negative control (`VARIANT=control`, adapters
+  not installed in the rollout) 8192 mismatched tokens at step 2 and `strict` stops the run
+  with `EngineProviderContractError`; the old keys without a provider mismatch 0 too.
+  CPU: 30 boundary tests in the fork, 6 provider tests here.
+
 ## 11. Memory and performance expectations
 
 Estimates from dimensions. Nothing here is measured.
@@ -814,6 +842,7 @@ Progress (2026-11-25, 1 x H100; `tests/ops/{mhc,compressor,engram,topk}`,
 | Gate | `scripts/check_dsv41_layerwise_gate.py`: rollout (staggered arrivals, chunked prefill, decode beside prefill) against the actor's packed prefill and the training forward, every layer byte-identical, LoRA rank 16. Toy model PASS; the release, all 40 layers (2026-11-26, 4 x H200, EP 4, Engram tables mapped from the shards, 2108 tokens): PASS, 0 differing tokens at every layer, final hidden and log-probs identical; loads in 20 s |
 | 8 (plugin) | vLLM rollout plugin on vLLM main `3f86db3` in `rlk41` (10.1): toy gate PASS (eager, 1 GPU, LoRA); decode CUDA graphs (2026-11-27), graph gate PASS |
 | 8 (verl) | `rlkernel` engine on DSv4.1 + adapter sync (10.1): verl GRPO mismatch 0 on the toy (2 GPUs) and the release (8 x H200, 2 steps), 2026-11-27; `D41G` (graphs) mismatch 0 at all 100 steps, 175 s per step, 2026-11-28; four-way comparison with native verl done (10.1), 2026-11-29 |
+| 8 (provider) | verl engine provider boundary (10.2) on RL-Align/verl `rlk/engine-provider`: toy `strict` mismatch 0, control stopped at step 2, 2026-11-29 |
 | Not started | layer-staged SWA (9), prefix-cache replay |
 
 Step 9 comes after a green gate on purpose: it changes which rows are computed and no
