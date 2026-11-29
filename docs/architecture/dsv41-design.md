@@ -746,6 +746,9 @@ buckets recaptured once more in the first 9 steps), not per rollout.
     against 7.1 h with validation. The `gen` gap is the open performance work of the DSv4
     doc (10.3): the EP exchange, the unmerged adapters' small kernels, the decode-size
     expert GEMM.
+- Curves: `docs/assets/validation/dsv41-verl-100steps-reward-logprob-diff.png` (reward and the
+  mean rollout / actor log-prob gap per step, D41G against native verl); the DSv4 pair is in
+  the DSv4 branch's `docs/assets/validation/`.
 - Logs on cluster u4478697: `outputs/{bl2_L43_100,e3_L43_100}/` and the native DSv4.1 run
   under `jobs/dsv41_native/`. Earlier BL2 / E3 attempts of 2026-11-28 ran the 4-layer cut
   (`experiments.sh` set `LAYERS` after sourcing `env.sh`, fixed in `1130b16d`) and are void.
