@@ -196,6 +196,8 @@ async def _engine(args: argparse.Namespace) -> int:
     report: dict[str, Any] = {
         "stage": "engine",
         "mode": args.mode,
+        # request order: the ranks' requests and tensors.pt follow it (the JSON keys are sorted)
+        "order": names,
         "topology": {
             "tensor_parallel": args.tp,
             "ulysses": args.ulysses,
@@ -308,7 +310,7 @@ def _replay(args: argparse.Namespace) -> int:
             json.loads((args.observe / "engine.json").read_text()),
             torch.load(args.observe / "tensors.pt", weights_only=False),
         )
-    for i, name in enumerate(engine["fixtures"]):
+    for i, name in enumerate(engine["order"]):
         blob = tensors[i]
         req = lead["requests"][i]
         layout = io.request_layout(
@@ -319,6 +321,7 @@ def _replay(args: argparse.Namespace) -> int:
         loop = ht.run_loop(denoiser, start, sampler=wk.triton_sampler, keep_inputs=False)
         seconds = time.perf_counter() - t0
         row: dict[str, Any] = {
+            "task_matches": _task_matches(engine, name, req),
             "layout_equal": pl_digest(layout) == req["layout"]["layout_sha256"],
             "start_rows_equal": io.digest(blob["start_rows"]) == req["start_rows_sha256"],
             "first_drift": ht.first_record_drift(loop.records[0], req["step_records"]),
@@ -327,7 +330,8 @@ def _replay(args: argparse.Namespace) -> int:
             "seconds": round(seconds, 1),
         }
         row["ok"] = (
-            row["layout_equal"]
+            row["task_matches"]
+            and row["layout_equal"]
             and row["start_rows_equal"]
             and row["first_drift"] is None
             and row["final_rows_equal"]
@@ -344,6 +348,13 @@ def _replay(args: argparse.Namespace) -> int:
     _write(args.out / "replay.json", out)
     print("ok", ok)
     return 0 if ok else 1
+
+
+def _task_matches(engine: dict, name: str, req: dict) -> bool:
+    """The named fixture is the request it is paired with (edit iff it has reference rows)."""
+
+    task = "edit" if req["layout"]["num_reference_rows"] else "t2i"
+    return bool(engine["fixtures"][name]["task"] == task)
 
 
 def pl_digest(layout: Any) -> str:
@@ -399,6 +410,45 @@ def _observe_distance(observe: Any, i: int, req: dict, blob: dict, loop: Any) ->
 # --- compare --------------------------------------------------------------------------------------
 
 
+def _drift(ours: torch.Tensor, theirs: torch.Tensor) -> dict[str, Any]:
+    """Bitwise, relative L2, max abs and the first differing row of two row tensors."""
+
+    if ours.shape != theirs.shape or ours.dtype != theirs.dtype:
+        return {"shape": [list(ours.shape), list(theirs.shape)], "dtype": [str(ours.dtype)]}
+    diff = ours.double() - theirs.double()
+    rows = (diff != 0).reshape(diff.shape[0], -1).any(dim=1).nonzero().flatten()
+    return {
+        "bitwise": not rows.numel(),
+        "rel_l2": _relative(ours, theirs),
+        "max_abs": float(diff.abs().max()) if diff.numel() else 0.0,
+        "rows_differ": int(rows.numel()),
+        "rows": int(diff.shape[0]),
+        "first_row": int(rows[0]) if rows.numel() else None,
+    }
+
+
+def _value_drift(directory: Path, name: str, blob: dict, req: dict) -> dict[str, Any]:
+    """The engine's text states and start rows against ``h3_image_step.py capture`` (the
+    stack's text contract and reference conditioning) of the same fixture, by value."""
+
+    from safetensors.torch import load_file
+
+    path = directory / f"{name}.inputs.safetensors"
+    if not path.is_file():
+        return {"stack_inputs": "missing"}
+    stack = load_file(str(path))
+    r = req["layout"]["num_reference_rows"]
+    rows, theirs = blob["start_rows"], stack["image_rows.0"]
+    out = {
+        "text_token_tags": bool(torch.equal(blob["text_tags"], stack["text_token_tags"])),
+        "prompt_embeds": _drift(blob["prompt_embeds"], stack["prompt_embeds"][0]),
+        "target_noise_rows": _drift(rows[r:], theirs[r:]),
+    }
+    if r:
+        out["reference_rows"] = _drift(rows[:r], theirs[:r])
+    return out
+
+
 def _stage(artifact: dict, name: str) -> dict:
     return next(s for s in artifact["stages"] if s["stage"] == name)
 
@@ -408,8 +458,13 @@ def _compare(args: argparse.Namespace) -> int:
 
     engine = json.loads((args.engine / "engine.json").read_text())
     lead = engine["ranks"][0]
+    tensors = (
+        torch.load(args.engine / "tensors.pt", weights_only=False)
+        if args.stack_inputs is not None
+        else None
+    )
     out: dict[str, Any] = {"stage": "compare", "against": "ws1_full strict chain", "fixtures": {}}
-    for i, name in enumerate(engine["fixtures"]):
+    for i, name in enumerate(engine["order"]):
         found = [
             d / f"{name}.strict.json" for d in args.stack if (d / f"{name}.strict.json").is_file()
         ]
@@ -425,6 +480,7 @@ def _compare(args: argparse.Namespace) -> int:
         cond = _stage(stack, "reference_conditioning")["tensors"]
         drift = ht.first_record_drift(req["step_records"], ht.chain_records(stack))
         out["fixtures"][name] = {
+            "task_matches": _task_matches(engine, name, req),
             "token_tags": lay["token_tags_sha256"] == inputs["presentation"]["token_tags_sha256"],
             "num_text_tokens": lay["num_text_tokens"] == inputs["presentation"]["num_text_tokens"],
             "layout": all(
@@ -447,6 +503,8 @@ def _compare(args: argparse.Namespace) -> int:
             "output_bytes": engine["fixtures"][name]["output_sha256"]
             == stack["trajectory"]["decoded"]["sha256"],
         }
+        if args.stack_inputs is not None:
+            out["fixtures"][name]["values"] = _value_drift(args.stack_inputs, name, tensors[i], req)
         print(name, json.dumps(out["fixtures"][name]), flush=True)
     _write(args.out / "compare.json", out)
     return 0
@@ -468,6 +526,9 @@ def main() -> int:
     parser.add_argument("--engine", type=Path, help="replay / compare: an engine stage's --out")
     parser.add_argument("--observe", type=Path, help="replay: an observe engine stage's --out")
     parser.add_argument("--stack", type=Path, nargs="+", help="compare: ws1_full run directories")
+    parser.add_argument(
+        "--stack-inputs", type=Path, help="compare: an h3_image_step.py capture --out directory"
+    )
     parser.add_argument(
         "--grid",
         choices=("ws1", "canonical"),
