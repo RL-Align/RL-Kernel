@@ -403,3 +403,30 @@ def test_chained_model_entry_refuses_a_sequence_shorter_than_cp_on_every_rank(ra
             sp=False,
             shard=shard,
         )
+
+
+def _ops_calls(fn) -> dict[str, int]:
+    """How often ``fn`` calls each ``ops.<name>(...)`` (from its syntax tree)."""
+
+    import ast
+    import inspect
+    import textwrap
+
+    calls: dict[str, int] = {}
+    for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fn)))):
+        f = node.func if isinstance(node, ast.Call) else None
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "ops":
+            calls[f.attr] = calls.get(f.attr, 0) + 1
+    return calls
+
+
+def test_grid_block_runs_the_qk_norm_and_rope_rows_it_reports():
+    """The grid's ``kernels`` report lists ``CandidateOps``' ``qk_norm`` and ``rope``; the block
+    runs both for Q and K, and no longer the Diffusers rotation."""
+
+    import inspect
+
+    calls = _ops_calls(h3_tp.run_tp_block_rows)
+    assert calls.get("qk_norm") == 2
+    assert calls.get("rope") == 2
+    assert "provider_apply_rotary" not in inspect.getsource(h3_tp)
