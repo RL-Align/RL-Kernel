@@ -49,9 +49,9 @@ Two workloads:
 - **certified:** the chain's shapes, 64 / 256 / 1024-token prompts, batch 1 and 4, 16 new tokens;
 - **long:** 512-token prompts with 512 new tokens.
 
-![B200](https://github.com/fusheng-ji/RL-Kernel/blob/9d2d72e1d64cb1beb76dbb7c837c1b6051bb0ec3/pending/qwen3-next-e2e-speed/qwen3-next-e2e-speed-b200-v2.png?raw=1)
+![B200](https://github.com/fusheng-ji/RL-Kernel/blob/a78d52dc09ce80970e1309dc0be9d60d144f9567/pending/qwen3-next-e2e-speed/qwen3-next-e2e-speed-b200-v2.png?raw=1)
 
-![H100](https://github.com/fusheng-ji/RL-Kernel/blob/9d2d72e1d64cb1beb76dbb7c837c1b6051bb0ec3/pending/qwen3-next-e2e-speed/qwen3-next-e2e-speed-h100-v2.png?raw=1)
+![H100](https://github.com/fusheng-ji/RL-Kernel/blob/a78d52dc09ce80970e1309dc0be9d60d144f9567/pending/qwen3-next-e2e-speed/qwen3-next-e2e-speed-h100-v2.png?raw=1)
 
 ## Rollout (prefill + decode), total seconds, at `3e06906f`
 
