@@ -50,14 +50,15 @@ DEFAULT_FIXTURES = "t2i_upscaled,edit_two_refs"
 
 
 def _chain_fixtures(root: Path) -> dict[str, dict[str, Any]]:
-    """The fixtures of ``h3_image_full_chain.py`` (tools are scripts, not a package)."""
+    """The fixtures of ``h3_image_full_chain.py`` and its geometry fixtures (tools are scripts,
+    not a package)."""
 
     path = Path(__file__).with_name("h3_image_full_chain.py")
     spec = importlib.util.spec_from_file_location("h3_image_full_chain_tool", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.fixtures(root)
+    return {**module.fixtures(root), **module.geometry_fixtures(root)}
 
 
 def _environment() -> dict[str, Any]:

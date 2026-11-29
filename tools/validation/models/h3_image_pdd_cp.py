@@ -26,6 +26,11 @@ and the final rows; the per-row metadata after sharding (positions, AdaLN indice
 indices, sequence-wide row ids gathered back from every rank) equal the full stream's. Every
 rank's flags are gathered; rank 0 writes ``summary.json`` (no paths) and
 ``<fixture>.records.json``. Exit 1 if a check fails on any rank.
+
+Each fixture first goes through ``h3_image_geometry.plan`` (``ws2_image_arbitrary_geometry``); its
+artifact (every rank's rows by source) is in ``summary.json``. A fixture the grid refuses (e.g. SP
+at an odd length) is recorded with its codes, after checking that the parallel transformer raises
+those codes on every rank before any collective and that every rank built the same plan.
 """
 
 from __future__ import annotations
@@ -44,6 +49,7 @@ import torch.distributed as dist
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.models.minimax_h3_image import pdd_head as ph
 from rl_engine.models.minimax_h3_image import velocity_step as vs
+from rl_engine.validation.models import h3_image_geometry as geo
 from rl_engine.validation.models import h3_image_parallel as hp
 from rl_engine.validation.models import h3_image_step as hs
 from rl_engine.validation.models import h3_image_trajectory as ht
@@ -151,6 +157,14 @@ def _metadata_check(model: hp.ParallelImageTransformer, inputs: hs.StepInputs) -
     return out
 
 
+def _same_on_every_rank(text: str, world: int) -> bool:
+    if world == 1:
+        return True
+    gathered: list[Any] = [None] * world
+    dist.all_gather_object(gathered, text)
+    return len(set(gathered)) == 1
+
+
 def _gather_flags(flags: dict[str, bool], world: int) -> list[dict[str, bool]]:
     names = sorted(flags)
     local = torch.tensor([int(flags[n]) for n in names], device="cuda")
@@ -159,6 +173,59 @@ def _gather_flags(flags: dict[str, bool], world: int) -> list[dict[str, bool]]:
     parts = [torch.empty_like(local) for _ in range(world)]
     dist.all_gather(parts, local)
     return [{n: bool(v) for n, v in zip(names, p.tolist())} for p in parts]
+
+
+# layout-independent refusals: ``h3_tp.make_grid`` raises on them before it makes a process group
+GRID_CODES = {"tp_size", "cp_size", "cp_mode", "ring_attention", "ulysses_heads"}
+
+
+def _grid_refused(args: argparse.Namespace, bare: Any, loaded: dict, rank: int, world: int) -> int:
+    """A grid that cannot be built: every fixture's plan is refused and ``make_grid`` raises."""
+
+    try:
+        h3_tp.make_grid(args.tp, args.cp, attention="h3_full", cp_mode=args.cp_mode)
+        raised = False
+    except ValueError:
+        raised = True
+    summary: dict[str, Any] = {
+        "schema": "rlkernel.h3_image.pdd_cp_evidence.v1",
+        "contract": hp.CONTRACT,
+        "rfc_row": hp.RFC_ROW,
+        "environment": {**STEP_TOOL._environment(), "world_size": world},
+        "grid": {"tp": args.tp, "cp": args.cp, "sp": bare.sp, "cp_mode": args.cp_mode},
+        "grid_refused": True,
+        "fixtures": {},
+    }
+    ok = True
+    for name, (length, (meta, steps)) in loaded.items():
+        plan = geo.plan(steps[0].layout, bare)
+        per_rank = _gather_flags(
+            {
+                "refused_before_collective": raised and not plan.accepted,
+                "same_plan_on_every_rank": _same_on_every_rank(plan.artifact()["sha256"], world),
+            },
+            world,
+        )
+        row = {
+            "sequence_length": length,
+            "layout_sha256": meta["layout_sha256"],
+            "geometry": plan.artifact(),
+            "accepted": plan.accepted,
+            "refused": plan.codes,
+            "per_rank": per_rank,
+            "ok": all(all(f.values()) for f in per_rank),
+        }
+        ok &= row["ok"]
+        summary["fixtures"][name] = row
+        if rank == 0:
+            print(name, json.dumps({"refused": plan.codes, "ok": row["ok"]}), flush=True)
+    summary["ok"] = ok
+    if rank == 0:
+        (args.out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+        print("ok", ok, flush=True)
+    dist.barrier()
+    dist.destroy_process_group()
+    return 0 if ok else 1
 
 
 def main() -> int:
@@ -185,7 +252,17 @@ def main() -> int:
         raise SystemExit(f"world {world} != tp {args.tp} x cp {args.cp}")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    h3_tp.check_ulysses_heads(args.tp, args.cp, attention="h3_full", cp_mode=args.cp_mode)
+    args.out.mkdir(parents=True, exist_ok=True)
+    names = [n for n in args.fixtures.split(",") if n]
+    loaded = {}
+    for name in names:
+        meta, steps = STEP_TOOL.load_inputs(args.inputs, name)
+        loaded[name] = (steps[0].layout.sequence_length, (meta, steps))
+    bare = geo.Topology(args.tp, args.cp, args.cp_mode, args.sp and args.tp > 1)
+    if world > 1 and any(
+        set(geo.plan(steps[0].layout, bare).codes) & GRID_CODES for _, (_, steps) in loaded.values()
+    ):
+        return _grid_refused(args, bare, loaded, rank, world)
 
     device = torch.device("cuda")
     began = time.perf_counter()
@@ -195,11 +272,6 @@ def main() -> int:
         dict(model.named_parameters()), heads, require_attention_row=True
     )
     load_seconds = time.perf_counter() - began
-    names = [n for n in args.fixtures.split(",") if n]
-    loaded = {}
-    for name in names:
-        meta, steps = STEP_TOOL.load_inputs(args.inputs, name)
-        loaded[name] = (steps[0].layout.sequence_length, (meta, steps))
     grid = (
         h3_tp.make_grid(
             args.tp,
@@ -243,8 +315,37 @@ def main() -> int:
             "sequence_length": length,
             "num_reference_rows": r,
             "layout_sha256": meta["layout_sha256"],
-            "rank_spans": pm.rank_spans(args.tp, args.cp, length, observed.sp),
         }
+        # ws2_image_arbitrary_geometry: accepted with every rank's rows, or refused on every rank
+        plan = geo.plan(layout, geo.Topology.of(grid, sp=observed.sp))
+        row["geometry"] = plan.artifact()
+        row["accepted"] = plan.accepted
+        if not plan.accepted:
+            try:
+                observed(first)
+                raised = False
+            except hp.TopologyError as exc:
+                raised = all(code in str(exc) for code in plan.codes)
+            per_rank = _gather_flags(
+                {
+                    "refused_before_collective": raised,
+                    "same_plan_on_every_rank": _same_on_every_rank(
+                        plan.artifact()["sha256"], world
+                    ),
+                },
+                world,
+            )
+            row.update(
+                refused=plan.codes,
+                per_rank=per_rank,
+                ok=all(all(f.values()) for f in per_rank),
+            )
+            ok &= row["ok"]
+            summary["fixtures"][name] = row
+            if rank == 0:
+                print(name, json.dumps({"refused": plan.codes, "ok": row["ok"]}), flush=True)
+            continue
+        row["rank_spans"] = plan.spans()
 
         ref_trace = hs.StepTrace(keep_tensors=args.block_tensors)
         with torch.no_grad():
@@ -297,7 +398,6 @@ def main() -> int:
         )
         summary["fixtures"][name] = row
         if rank == 0:
-            args.out.mkdir(parents=True, exist_ok=True)
             (args.out / f"{name}.records.json").write_text(
                 json.dumps(run.records[0], indent=1) + "\n"
             )

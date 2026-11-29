@@ -29,8 +29,9 @@ runs each row's single K sweep. The runner reports that distance next to the gri
 
 Scope: one request per call (the parallel block takes batch 1), forward only (the six-step
 rollout). Gradients under TP/CP through the PDD head belong to ``h3_image_lora_gradient_gate``;
-lengths a grid cannot split (SP needs every CP rank's rows divisible by ``tp``) are refused
-before any collective and are the subject of ``ws2_image_arbitrary_geometry``.
+every request first goes through ``h3_image_geometry.plan``
+(``ws2_image_arbitrary_geometry``), which accepts it with every rank's rows or refuses it, with
+every broken rule, before any collective (e.g. SP needs every CP rank's rows divisible by ``tp``).
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ import torch.distributed as dist
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.models.minimax_h3_image import output_gather as og
 from rl_engine.models.minimax_h3_image import pdd_head as ph
+from rl_engine.validation.models import h3_image_geometry as geo
 from rl_engine.validation.models import h3_image_step as hs
 from rl_engine.validation.models import h3_parallel_model as pm
 from rl_engine.validation.models import h3_tp
@@ -66,10 +68,9 @@ def canonical_grid(attention: str = "h3_full") -> h3_tp.Grid:
 def reduction_bytes(cp: int, length: int) -> int:
     """Bytes of the largest TP reduction for one request: the FP32 row-parallel partial
     (O, FFN-down) of the rows a CP rank holds, ``[1, rows, 5376]`` (with SP the reduce-scatter
-    input is the same block)."""
+    input is the same block). ``h3_image_geometry.reduction_bytes``."""
 
-    rows = max(par.SeqShard(length, cp, 0).sizes)
-    return rows * HIDDEN * 4
+    return geo.reduction_bytes(cp, length)
 
 
 def collective_bytes(cp: int, lengths: list[int]) -> int:
@@ -131,6 +132,7 @@ class ParallelImageTransformer:
         self.strict, self.grid, self.sp = strict, grid, sp
         self.device = strict.device
         self.calls = 0
+        self.plan: geo.GeometryPlan | None = None  # the last request's geometry plan
         self.bindings = self._bindings()
 
     def _bindings(self) -> dict[str, dict[str, str]]:
@@ -148,29 +150,24 @@ class ParallelImageTransformer:
         info = pm.grid_readback(self.grid, sp=self.sp, ops=self.strict.ops)
         info["image_contract"] = CONTRACT
         info["output_gather"] = og.CONTRACT
+        info["geometry"] = geo.CONTRACT
         return info
 
     def forward(self, inputs: hs.StepInputs, *, trace: hs.StepTrace | None = None) -> torch.Tensor:
         """Velocity ``(1, N_image, 96)`` of the image rows, FP32, the same on every rank."""
 
-        if inputs.batch != 1:
-            raise TopologyError(
-                f"the parallel block takes one request, got a batch of {inputs.batch}"
-            )
         grid, sp, strict = self.grid, self.sp, self.strict
+        # every rule, from the layout and the grid alone: every rank refuses alike (no collective)
+        plan = geo.plan(inputs.layout, geo.Topology.of(grid, sp=sp), batch=inputs.batch)
+        plan.raise_if_refused(TopologyError)
+        self.plan = plan
         s = strict.stream(inputs, trace)
         length = s.sequence_length
-        spans = pm.rank_spans(grid.tp, grid.cp, length, sp)
+        spans = plan.spans()
         rank = _rank(grid)
         shard = grid.seq_shard(length)
         par.require_rows_on_every_rank(shard)
         held = ownership(grid, length, sp)
-        capacity = getattr(grid.tp_collective, "max_size_bytes", None)
-        if capacity is not None and reduction_bytes(grid.cp, length) > capacity:
-            raise TopologyError(
-                f"{length} rows need {reduction_bytes(grid.cp, length)} bytes per TP reduction, "
-                f"the grid's collective holds {capacity}: size it with collective_bytes"
-            )
         lo, hi = spans[rank]
         cos, sin = par.coshard(shard, s.rope[0], s.rope[1], dim=0)
         idx = par.coshard(shard, s.adaln, dim=0)[0][lo - shard.lo : hi - shard.lo].contiguous()

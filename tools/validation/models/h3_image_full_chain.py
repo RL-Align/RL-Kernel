@@ -81,6 +81,37 @@ def fixtures(root: Path) -> dict[str, dict[str, Any]]:
     }
 
 
+EDIT3_PROMPT = (
+    "Seat the two hosts from <Picture 1> at a cafe table on the waterfront promenade of "
+    "<Picture 2>, with the boats of <Picture 3> in the background, at dusk; keep their faces, "
+    "clothes and the microphones unchanged."
+)
+
+
+def geometry_fixtures(root: Path) -> dict[str, dict[str, Any]]:
+    """Requests for ``ws2_image_arbitrary_geometry``; not part of ``--fixtures all``.
+
+    ``edit_three_refs``: three references of different geometry (the release's reference, the
+    showcase photo, and a tall crop of it) at a requested size that is not a multiple of 32.
+    """
+
+    from PIL import Image
+
+    ex = root / "examples"
+    ref1 = Image.open(ex / "reference1.png")
+    photo = Image.open(root / "assets/showcase/photo.jpg")
+    tall = photo.crop((0, 0, photo.width * 2 // 5, photo.height))
+    return {
+        "edit_three_refs": {
+            "request": fc.ImageRequest(
+                EDIT3_PROMPT, 1000, 1528, seed=11, references=(ref1, photo, tall)
+            ),
+            "source": "reference1.png + assets/showcase/photo.jpg + its left 2/5 crop, "
+            "1000x1528 requested, seed 11",
+        },
+    }
+
+
 def _sync() -> None:
     torch.cuda.synchronize()
 

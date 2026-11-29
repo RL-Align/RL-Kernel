@@ -65,8 +65,26 @@ def _strict(weights):
     )
 
 
+# ``ws2_image_arbitrary_geometry`` edge layouts: (text rows, reference latent grids, target grid).
+EDGE_LAYOUTS = {
+    # 128 rows: on CP4 (32 each) ranks 0-2 hold text only, rank 3 text and the target; on
+    # TP2 x CP2 with SP every rank holds 32 rows
+    "text_only_ranks": (122, [], (4, 6)),
+    # 27 rows: on CP3 (9, 9, 9) both shard boundaries fall inside reference 0 (rows 5..19)
+    "split_reference": (5, [(6, 10), (4, 4)], (2, 6)),
+    # 4 rows: one row per rank on CP4 or TP2 x CP2
+    "one_row_per_rank": (1, [], (2, 6)),
+    # 5 references of different geometry, 69 rows (odd), boundaries inside several of them
+    "five_references": (18, [(2, 2), (6, 4), (4, 10), (2, 14), (8, 6)], (6, 10)),
+}
+
+
 def _layout(task):
-    """T2I: 120 rows; edit: 150 rows (two references of different geometry, a prefix of 30)."""
+    """T2I: 120 rows; edit: 150 rows (two references of different geometry, a prefix of 30);
+    or one of ``EDGE_LAYOUTS``."""
+    if task in EDGE_LAYOUTS:
+        num_text, refs, target = EDGE_LAYOUTS[task]
+        return pl.build_layout(torch.ones(num_text, dtype=torch.long), refs, target)
     tags = torch.ones(40, dtype=torch.long)
     refs = []
     if task == "edit":
@@ -81,7 +99,7 @@ def _inputs(task, step=2, seed=1):
     g = torch.Generator().manual_seed(seed)
     return hs.StepInputs(
         torch.randn(1, layout.image_indices.numel(), 96, generator=g),
-        torch.randn(1, 40, 5120, generator=g),
+        torch.randn(1, layout.num_text_tokens, 5120, generator=g),
         layout,
         unique,
         indices,
@@ -144,7 +162,7 @@ def test_a_batch_is_refused(strict):
     from rl_engine.validation.models.h3_image_step import stack
 
     canonical = hp.ParallelImageTransformer(strict, hp.canonical_grid())
-    with pytest.raises(hp.TopologyError, match="one request"):
+    with pytest.raises(hp.TopologyError, match="batch: got a batch of 2"):
         canonical(stack([_inputs("t2i"), _inputs("t2i", seed=2)]))
 
 
@@ -201,6 +219,18 @@ GRIDS = [
     pytest.param(2, 2, True, "ulysses", "t2i", marks=gpus(4), id="tp2-cp2-sp-ulysses-t2i"),
     pytest.param(4, 1, False, "ulysses", "edit", marks=gpus(4), id="tp4-edit"),
     pytest.param(4, 2, False, "ring", "edit", marks=gpus(8), id="tp4-cp2-ring-edit"),
+    # ws2_image_arbitrary_geometry: shard boundaries in awkward places, CP sizes that are not
+    # powers of two
+    pytest.param(1, 4, False, "ring", "text_only_ranks", marks=gpus(4), id="cp4-ring-text-only"),
+    pytest.param(1, 3, False, "ring", "split_reference", marks=gpus(3), id="cp3-ring-split-ref"),
+    pytest.param(
+        2, 3, False, "ring", "split_reference", marks=gpus(6), id="tp2-cp3-ring-split-ref"
+    ),
+    pytest.param(1, 4, False, "ulysses", "one_row_per_rank", marks=gpus(4), id="cp4-u-one-row"),
+    pytest.param(2, 2, False, "ring", "one_row_per_rank", marks=gpus(4), id="tp2-cp2-one-row"),
+    pytest.param(1, 5, False, "ring", "five_references", marks=gpus(5), id="cp5-ring-five-refs"),
+    pytest.param(1, 7, False, "ring", "five_references", marks=gpus(7), id="cp7-ring-five-refs"),
+    pytest.param(2, 2, True, "ring", "text_only_ranks", marks=gpus(4), id="tp2-cp2-sp-text-only"),
 ]
 
 
@@ -237,7 +267,7 @@ def _sp_refusal_target(collective, dummy):
     try:
         observed(_inputs("edit"))  # 150 rows: 75 per CP rank, not divisible by tp=2
     except ValueError as exc:
-        return {"refused": torch.tensor(int("divisible by tp=2" in str(exc)))}
+        return {"refused": torch.tensor(int("sp_split" in str(exc)))}
     return {"refused": torch.tensor(0)}
 
 
@@ -291,7 +321,7 @@ def _small_collective_target(collective, dummy):
     try:
         observed(_inputs("edit"))  # 150 rows x 5376 x FP32 = 3.1 MiB per reduction
     except hp.TopologyError as exc:
-        return {"refused": torch.tensor(int("collective_bytes" in str(exc)))}
+        return {"refused": torch.tensor(int("collective_capacity" in str(exc)))}
     return {"refused": torch.tensor(0)}
 
 
