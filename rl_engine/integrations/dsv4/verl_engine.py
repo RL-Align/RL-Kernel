@@ -66,6 +66,8 @@ from verl.workers.config.engine import EngineConfig
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 
+from rl_engine.integrations.dsv4.verl_provider import model_family
+
 BACKEND = "rlkernel"
 _MIN_TEMPERATURE = 1e-5
 
@@ -74,17 +76,17 @@ _MIN_TEMPERATURE = 1e-5
 class RlkEngineConfig(EngineConfig):
     """``actor_rollout_ref.actor.rlkernel``.
 
-    ``lora_rank`` / ``lora_alpha``: the adapters (here, not in verl's ``model.lora_rank``,
-    which would also turn on vLLM's own LoRA in the rollout; ``vllm_worker.py`` installs
-    the adapters on the plugin instead). ``lora_attention`` / ``lora_moe`` /
-    ``lora_shared_expert``: which adapters :func:`attach_lora` creates. ``lora_seed``:
-    their initialization seed. ``entropy_chunk_rows``: rows per FP32 logits chunk for the
-    entropy metric. ``expert_parallel_size``: ranks per expert-parallel group (a divisor of
-    the world size; 1 = every rank holds every expert). ``activation_recompute``: per-layer
-    activation recompute in training forwards (``Dsv4Model.forward_train``): one BF16
-    ``[T, 4, H]`` tensor per layer instead of the layer's activations, for one more forward
-    per layer in the backward. Changes no forward byte. ``max_model_len``: the longest
-    sequence (RoPE tables).
+    ``lora_rank`` / ``lora_alpha``: the adapters (here, not in verl's ``model.lora_rank``, which
+    would also turn on vLLM's own LoRA in the rollout; ``vllm_worker.py`` installs the adapters
+    on the plugin instead). With verl's engine provider boundary (``verl_provider.py``) verl
+    records them as provider-owned (``model.lora.owner``). ``lora_attention`` / ``lora_moe`` /
+    ``lora_shared_expert``: which adapters :func:`attach_lora` creates. ``lora_seed``: their
+    initialization seed. ``entropy_chunk_rows``: rows per FP32 logits chunk for the entropy
+    metric. ``expert_parallel_size``: ranks per expert-parallel group (a divisor of the world
+    size; 1 = every rank holds every expert). ``activation_recompute``: per-layer activation
+    recompute in training forwards (``Dsv4Model.forward_train``): one BF16 ``[T, 4, H]`` tensor
+    per layer instead of the layer's activations, for one more forward per layer in the
+    backward. Changes no forward byte. ``max_model_len``: the longest sequence (RoPE tables).
     """
 
     strategy: str = BACKEND
@@ -117,14 +119,6 @@ class RlkActorConfig(ActorConfig):
         self.engine = self.rlkernel
 
 
-def model_family(path: str) -> str:
-    """``"dsv41"`` for a DeepSeek-V4.1 checkpoint (``DeepseekV41ForCausalLM``), else
-    ``"dsv4"``."""
-    import json
-
-    with open(os.path.join(path, "config.json")) as f:
-        archs = json.load(f).get("architectures") or []
-    return "dsv41" if "DeepseekV41ForCausalLM" in archs else "dsv4"
 
 
 def _load_dsv41(path: str, device, ep_group, max_model_len: int):

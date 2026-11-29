@@ -26,6 +26,13 @@
 # them, attention runs eagerly inside). The adapters are reserved at load
 # (RL_KERNEL_DSV4_LORA) and every sync copies into them, which the graphs read. Same bytes.
 #
+# PROVIDER=strict|audit|auto binds RL-Kernel through verl's engine provider boundary
+# (RL-Align/verl, verl/utils/engine_provider.py; provider rl_engine/integrations/dsv4/
+# verl_provider.py) instead of the three plug-in keys: the provider supplies the engine
+# module and the vLLM worker classes, and verl records the adapters as provider-owned.
+# strict fails the step whose mismatch count is not 0; audit records it. Unset (default):
+# the plug-in keys, which also run on unmodified verl.
+#
 # BI=0 is the ablation: the rollout without batch invariance (vLLM's own attention paths,
 # paged FP8 decode; rl_engine/integrations/dsv4/vllm_model.py). The mismatch count is then
 # nonzero by design; the run measures the rollout's speed without the invariance.
@@ -119,6 +126,16 @@ elif [[ $BI == 1 ]]; then
 else
     export VLLM_BATCH_INVARIANT=0 VLLM_DS4_DECODE_KERNEL=paged RL_KERNEL_DSV4_NON_BI=1
 fi
+GLUE=(actor_rollout_ref.model.external_lib=rl_engine.integrations.dsv4.verl_engine
+  $VLLM_KW.worker_cls=$RLK_WORKER.RlkWorker
+  $VLLM_KW.worker_extension_cls=$RLK_WORKER.RlkWorkerExtension)
+case ${PROVIDER:-} in
+  "") ;;
+  strict|audit|auto)
+    GLUE=(actor_rollout_ref.engine_provider.name=rl_engine.integrations.dsv4.verl_provider.provider
+      actor_rollout_ref.engine_provider.mode=$PROVIDER) ;;
+  *) echo "PROVIDER must be strict, audit or auto (got $PROVIDER)" >&2; exit 64 ;;
+esac
 export VLLM_USE_V1=1 NCCL_NVLS_ENABLE=0 TORCH_NCCL_AVOID_RECORD_STREAMS=1
 export RAY_TMPDIR=${RAY_TMPDIR:-/tmp/ray-$USER}
 # Slurm also sets ROCR_VISIBLE_DEVICES, which verl refuses next to CUDA_VISIBLE_DEVICES.
@@ -140,7 +157,6 @@ python3 -m verl.trainer.main_ppo \
     reward.custom_reward_function.path=$HERE/custom_reward.py \
     reward.custom_reward_function.name=compute_score \
     actor_rollout_ref.model.path=$MODEL_PATH \
-    actor_rollout_ref.model.external_lib=rl_engine.integrations.dsv4.verl_engine \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.model.trust_remote_code=True \
     actor_rollout_ref.actor.rlkernel.lora_rank=$LORA_RANK \
@@ -169,8 +185,7 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.enforce_eager=$EAGER \
     actor_rollout_ref.rollout.load_format=auto \
     "${ROLLOUT_EXTRA[@]}" \
-    $VLLM_KW.worker_cls=$RLK_WORKER.RlkWorker \
-    $VLLM_KW.worker_extension_cls=$RLK_WORKER.RlkWorkerExtension \
+    "${GLUE[@]}" \
     $VLLM_KW.enable_flashinfer_autotune=False \
     trainer.logger="$LOGGER" \
     trainer.project_name=${MODEL_FAMILY}_rlkernel \
