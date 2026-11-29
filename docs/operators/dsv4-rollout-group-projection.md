@@ -7,8 +7,10 @@ the original E4M3/E8M0 block128 weight into `CheckpointFP8Group`, preserving
 packed bytes/scales and the fixed AITER group128 FNUZ / CK no-split-K profile.
 It also binds original `wo_b` (TP1 full rows / TP>1 H/TP rows) and, via
 `bind_original_input_projection`, replaces fused `wq_a|wkv` so those GEMMs use
-the actor CK no-split-K path instead of AITER cu_num-tuned bpreshuffle. Bind
-after loading and before warmup. No framework source patch is needed.
+the actor CK no-split-K path instead of AITER cu_num-tuned bpreshuffle. The
+fused module is replicated (`MergedColumnParallelLinear(..., disable_tp=True)`);
+every TP rank loads the full original `wq_a` and `wkv`. Bind after loading and
+before warmup. No framework source patch is needed.
 
 Inverse RoPE remains exactly once in `forward_mqa`: the gfx950-only native
 fused path stays unset and this grouped projection consumes already unrotated

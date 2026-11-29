@@ -80,3 +80,13 @@ def test_empty_batch_and_geometry_check(checkpoint):
     assert empty.shape == (0, Q_LORA + HEAD)
     with pytest.raises(ValueError):
         bind_original_input_projection(_attention(head=256), path, 3)
+
+
+def test_rejects_column_sharded_fused_module(checkpoint):
+    path, _ = checkpoint
+    sharded = _attention()
+    sharded.fused_wqa_wkv.weight = torch.empty(
+        (Q_LORA + HEAD) // 2, HIDDEN, device="cuda", dtype=torch.float8_e4m3fnuz
+    )
+    with pytest.raises(ValueError, match="replicated width"):
+        bind_original_input_projection(sharded, path, 3)

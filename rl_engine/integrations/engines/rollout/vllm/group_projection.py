@@ -23,13 +23,19 @@ def wo_b_row_partition(hidden, columns, tp, rank):
 
 
 def bind_original_input_projection(attention, checkpoint_file, layer):
-    """Pin fused wq_a|wkv to the actor's two CheckpointFP8Linear projections (CK no-split-K)."""
+    """Pin replicated fused wq_a|wkv to the actor's two CheckpointFP8Linear GEMMs."""
     import torch
     from safetensors import safe_open
 
     from rl_engine.backends.rocm.gemm.checkpoint_fp8 import CheckpointFP8Linear
 
-    device = attention.fused_wqa_wkv.weight.device
+    fused = attention.fused_wqa_wkv.weight
+    expected = (attention.q_lora_rank, attention.head_dim)
+    if fused.shape[0] != sum(expected):
+        raise ValueError(
+            f"fused wq_a|wkv rows {fused.shape[0]} != replicated width {sum(expected)}"
+        )
+    device = fused.device
     projections = []
     with safe_open(str(checkpoint_file), framework="pt", device="cpu") as source:
         for key in ("wq_a", "wkv"):
@@ -41,8 +47,10 @@ def bind_original_input_projection(attention, checkpoint_file, layer):
                 )
             )
     widths = [p.codes.shape[0] for p in projections]
-    if widths != [attention.q_lora_rank, attention.head_dim]:
-        raise ValueError(f"original wq_a/wkv rows {widths} differ from the fused projection")
+    if widths != list(expected) or any(p.codes.shape[1] != fused.shape[1] for p in projections):
+        raise ValueError(
+            f"original wq_a/wkv {widths}xK differ from fused {tuple(fused.shape)}"
+        )
     attention._rlk_wq_a, attention._rlk_wkv = projections
 
     def project(self, hidden_states):
