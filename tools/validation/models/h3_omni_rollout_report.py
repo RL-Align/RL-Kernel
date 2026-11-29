@@ -234,6 +234,7 @@ async def _engine(args) -> dict[str, Any]:
             kwargs=dict(
                 transformer_dir=str(args.checkpoint / "transformer"),
                 strict_boundaries=args.strict_boundaries,
+                attention=args.attention,
                 release_weights=args.release_weights,
                 record_dir=str(calls_dir),
                 record_calls=tuple(range(args.record_calls)),
@@ -517,7 +518,9 @@ def _canonical(args) -> dict[str, Any]:
             seed=lora["seed"],
             b_zero=lora["b_zero"],
         )
-    grid = h3_tp.Grid(1, 1, 0, 0, None, None, "h3_full", "ring")
+    grid = h3_tp.Grid(
+        1, 1, 0, 0, None, None, args.attention, "ring" if args.attention == "h3_full" else "ulysses"
+    )
     installed = _flat(engine.get("install") or [])
     strict = bool(installed[0]["strict_boundaries"]) if installed else args.strict_boundaries
     rows = []
@@ -654,6 +657,7 @@ def main() -> None:
     ap.add_argument("--max-num-seqs", type=int, default=2)  # 1 would never batch A with B
     ap.add_argument("--record-calls", type=int, default=2)
     ap.add_argument("--strict-boundaries", action="store_true")
+    ap.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
     ap.add_argument("--release-weights", action="store_true")
     ap.add_argument("--lora-rank", type=int, default=0)
     ap.add_argument("--lora-alpha", type=float, default=128.0)
