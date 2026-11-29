@@ -23,6 +23,19 @@ counts and the kernels) to ``<dir>/rank<global rank>.json`` at install and after
 a row-parallel reduction exchanges FP32 partials of ``rows x 5376``). The handle is
 ``model.rl_kernel_h3_handle``; ``handle.remove()`` restores SGLang's forwards and removes it.
 A forward that raises is not counted: neither the model forward nor the bound forwards it ran.
+
+MiniMax-H3-Image (RFC #738, ``h3_image.py``): with ``RL_KERNEL_SGLANG_H3_IMAGE=strict`` (or
+``observe``) a worker that loads a ``MiniMaxH3DiTModel`` with the fused PDD heads gets
+``install_h3_image_sglang`` instead. In ``strict`` mode, at the first image loop, it releases
+SGLang's own DiT weights (its forward no longer runs) and loads ``StrictImageTransformer`` on the
+release's ``transformer_diffusers`` tensors (``RL_KERNEL_H3_IMAGE_ROOT``, default: SGLang's model
+path) in their place.
+With ``RL_KERNEL_SGLANG_H3_IMAGE_CAPTURE_DIR`` each finished request is written as
+``request<k>.json`` (its readback) and ``request<k>.pt`` (start rows, text states, final rows and,
+with ``RL_KERNEL_SGLANG_H3_IMAGE_KEEP_STEPS=1``, every step's rows and velocity), with the
+worker's report in ``image-rank<rank>.json``. ``RL_KERNEL_SGLANG_H3_IMAGE_PROBE_STEPS=0,..`` keeps,
+in ``observe`` mode, SGLang's refiner, block and final-layer outputs at those steps
+(``RL_KERNEL_SGLANG_H3_IMAGE_PROBE_BLOCKS``: ``all`` or a list of block indices).
 """
 
 from __future__ import annotations
@@ -47,20 +60,45 @@ TARGET = (
     "TransformerLoader.load_customized"
 )
 HANDLE = "rl_kernel_h3_handle"
+IMAGE = "RL_KERNEL_SGLANG_H3_IMAGE"
+IMAGE_ROOT = "RL_KERNEL_H3_IMAGE_ROOT"
+IMAGE_CAPTURE_DIR = "RL_KERNEL_SGLANG_H3_IMAGE_CAPTURE_DIR"
+IMAGE_KEEP_STEPS = "RL_KERNEL_SGLANG_H3_IMAGE_KEEP_STEPS"
+IMAGE_PROBE_STEPS = "RL_KERNEL_SGLANG_H3_IMAGE_PROBE_STEPS"
+IMAGE_PROBE_BLOCKS = "RL_KERNEL_SGLANG_H3_IMAGE_PROBE_BLOCKS"
+IMAGE_HANDLE = "rl_kernel_h3_image_handle"
 
 
 def enabled() -> bool:
     return os.getenv(ENABLE, "").strip() in {"1", "true", "True"}
 
 
-def register_sglang_plugin() -> None:
-    """SGLang diffusion-plugin entry point; inactive unless ``RL_KERNEL_SGLANG_H3_STRICT=1``."""
+def image_mode() -> str | None:
+    """``strict`` / ``observe`` from ``RL_KERNEL_SGLANG_H3_IMAGE``; ``None`` when unset."""
 
-    if not enabled():
+    from rl_engine.integrations.engines.rollout.sglang import h3_image
+
+    value = os.getenv(IMAGE, "").strip().lower()
+    if not value:
+        return None
+    if value not in h3_image.MODES:
+        raise ValueError(f"{IMAGE} must be one of {h3_image.MODES}, got {value!r}")
+    return value
+
+
+def register_sglang_plugin() -> None:
+    """SGLang diffusion-plugin entry point; inactive unless ``RL_KERNEL_SGLANG_H3_STRICT=1`` or
+    ``RL_KERNEL_SGLANG_H3_IMAGE`` is set."""
+
+    if not enabled() and image_mode() is None:
         return
     from sglang.multimodal_gen.runtime.platforms.plugins import HookType, plugin_hook
 
     plugin_hook(TARGET, HookType.AFTER)(after_transformer_load)
+
+
+def _is_image(model: torch.nn.Module) -> bool:
+    return getattr(getattr(model, "final_layer", None), "_pdd_heads", None) is not None
 
 
 def after_transformer_load(model, *args, **kwargs):
@@ -73,8 +111,83 @@ def after_transformer_load(model, *args, **kwargs):
     )
 
     bound = inspect.signature(TransformerLoader.load_customized).bind(*args, **kwargs)
-    install_in_worker(model, bound.arguments["server_args"])
+    server_args = bound.arguments["server_args"]
+    if image_mode() is not None and _is_image(model):
+        install_image_in_worker(model, server_args)
+    elif enabled():
+        install_in_worker(model, server_args)
     return model
+
+
+def _rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def install_image_in_worker(
+    model: torch.nn.Module,
+    server_args: Any,
+    *,
+    mode: str | None = None,
+    capture_dir: str | None = None,
+):
+    """Install the H3-Image binding in a worker (``h3_image.install_h3_image_sglang``)."""
+
+    from rl_engine.integrations.engines.rollout.sglang import h3_image
+
+    mode = mode or image_mode() or "strict"
+    directory = capture_dir if capture_dir is not None else os.getenv(IMAGE_CAPTURE_DIR)
+    out = Path(directory) if directory else None
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+    probe = tuple(int(s) for s in os.getenv(IMAGE_PROBE_STEPS, "").split(",") if s.strip())
+    chosen = os.getenv(IMAGE_PROBE_BLOCKS, "all").strip()
+    blocks = None if chosen in ("", "all") else tuple(int(s) for s in chosen.split(","))
+    # Refuse before loading anything (the version, the world, the settings, the model).
+    reasons = [h3_image.version_refusal()] + h3_image.server_args_refusals(server_args)
+    reasons += h3_image.model_refusals(model)
+    if any(reasons):
+        raise h3_image.BindingRefused("; ".join(r for r in reasons if r))
+    root = os.getenv(IMAGE_ROOT) or str(getattr(server_args, "model_path", ""))
+    rank = _rank()
+    handle_box: list[Any] = []
+
+    def factory():
+        # At the first image loop, after SGLang placed its components: free SGLang's DiT (its
+        # forward no longer runs), then load the stack's transformer in its place.
+        handle_box[0].released_bytes = h3_image.release_engine_dit(model)
+        torch.cuda.empty_cache()
+        return h3_image.strict_denoiser(root)
+
+    def on_request(req) -> None:
+        if out is None:
+            return
+        k = len(binding.requests) - 1
+        (out / f"request{k}.json").write_text(json.dumps(req.readback(), indent=2) + "\n")
+        if req.tensors:
+            torch.save(req.tensors, out / f"request{k}.pt")
+        write()
+
+    def write() -> None:
+        if out is not None and handle_box:
+            report = handle_box[0].report()
+            (out / f"image-rank{rank}.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    binding = h3_image.H3ImageSGLangBinding(
+        denoiser=None,
+        denoiser_factory=factory if mode == "strict" else None,
+        sampler=h3_image.velocity_sampler,
+        mode=mode,
+        keep_tensors=out is not None,
+        keep_steps=os.getenv(IMAGE_KEEP_STEPS, "").strip() in {"1", "true", "True"},
+        probe_steps=probe if mode == "observe" else (),
+        probe_blocks=blocks,
+        on_request=on_request,
+    )
+    handle = h3_image.install_h3_image_sglang(binding, model=model, server_args=server_args)
+    handle_box.append(handle)
+    setattr(model, IMAGE_HANDLE, handle)
+    write()
+    return handle
 
 
 def _collective(tp: int):
