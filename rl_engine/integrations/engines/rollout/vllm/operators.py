@@ -355,14 +355,7 @@ class VllmAttentionOperator:
     ) -> torch.Tensor:
         """Approach B: Ascend reshape_and_cache, then transitional dense gather+op."""
 
-        print(
-            "====lhd debug==== VllmAttentionOperator._npu_attention "
-            f"tp_world={tp_world} num_actual={num_actual} "
-            f"q={tuple(query.shape)} "
-            f"key={'None' if key is None else tuple(key.shape)} "
-            f"value={'None' if value is None else tuple(value.shape)}",
-            flush=True,
-        )
+        # No print()/logging here: this runs under ACL-graph / Dynamo fullgraph.
         if tp_world != 1:
             raise RuntimeError(
                 "strict Ascend rollout Attention requires TP=1, "
@@ -394,18 +387,8 @@ class VllmAttentionOperator:
                 raise RuntimeError(
                     "Ascend Attention impl is missing reshape_and_cache for RL-Kernel R"
                 )
-            print(
-                "====lhd debug==== calling Ascend reshape_and_cache (no FIA)",
-                flush=True,
-            )
             query, key, value, output = reshape_and_cache(
                 query, key, value, kv_cache, attn_metadata, output
-            )
-        else:
-            print(
-                "====lhd debug==== skip reshape_and_cache "
-                "(key/value is None; decode-style step)",
-                flush=True,
             )
 
         key_cache, value_cache = self._ascend_kv_cache_views(kv_cache)
@@ -415,19 +398,24 @@ class VllmAttentionOperator:
         block_tables = self._metadata_tensor(
             attn_metadata, "block_tables", "block_table", "block_table_tensor"
         )
-        query_starts = self._metadata_tensor(
-            attn_metadata, "query_start_loc", "query_start_loc_gpu", "query_start_loc_cpu"
+        # Host ints only: .tolist() on NPU tensors syncs D2H and is forbidden
+        # under ACL-graph GLOBAL capture (EE1016 / aclrtMemcpy 107030).
+        starts = self._host_int_list(
+            attn_metadata,
+            "_rlk_query_start_loc_cpu",
+            "query_start_loc_cpu",
+            "query_start_loc",
+            "query_start_loc_gpu",
+            list_attr=None,
         )
-        seq_lens_list = getattr(attn_metadata, "seq_lens_list", None)
-        if isinstance(seq_lens_list, list) and seq_lens_list:
-            seq_lens = [int(value) for value in seq_lens_list]
-        else:
-            seq_lens_tensor = self._metadata_tensor(
-                attn_metadata, "seq_lens", "seq_lens_cpu", "seq_lens_gpu"
-            )
-            seq_lens = [int(value) for value in seq_lens_tensor.tolist()]
-
-        starts = query_starts.tolist()
+        seq_lens = self._host_int_list(
+            attn_metadata,
+            "_rlk_seq_lens_cpu",
+            "seq_lens_cpu",
+            "seq_lens",
+            "seq_lens_gpu",
+            list_attr="seq_lens_list",
+        )
         if len(starts) < 2:
             raise RuntimeError("Ascend query_start_loc must contain at least two entries")
         request_count = len(starts) - 1
@@ -444,12 +432,6 @@ class VllmAttentionOperator:
 
         use_bnsd = bool(getattr(impl, "use_bnsd_kv_cache", False))
         ascend_op = self._npu_attention_op()
-        print(
-            "====lhd debug==== dense Ascend op ready "
-            f"op={type(ascend_op).__name__} requests={request_count} "
-            f"use_bnsd={use_bnsd} starts={starts} seq_lens={seq_lens}",
-            flush=True,
-        )
         scale = float(getattr(impl, "scale", query.size(-1) ** -0.5))
         output_heads = output.view(output.size(0), int(impl.num_heads), int(impl.head_size))
         hq = int(impl.num_heads)
@@ -490,12 +472,6 @@ class VllmAttentionOperator:
                 raise RuntimeError(
                     f"Ascend query head count mismatch: got {q_dense.size(1)}, expected {hq}"
                 )
-            print(
-                "====lhd debug==== DeterministicAttentionAscendOp.forward "
-                f"req={request_index} q={tuple(q_dense.shape)} "
-                f"k={tuple(k_dense.shape)} v={tuple(v_dense.shape)}",
-                flush=True,
-            )
             attn_out = ascend_op.forward(
                 q_dense,
                 k_dense,
@@ -666,6 +642,44 @@ class VllmAttentionOperator:
             if isinstance(value, torch.Tensor):
                 return value
         raise RuntimeError(f"vLLM Attention metadata is missing {'/'.join(names)}")
+
+    @staticmethod
+    def _host_int_list(
+        metadata: Any,
+        *names: str,
+        list_attr: str | None = None,
+    ) -> list[int]:
+        """Read schedule ints from host-side metadata only (ACL-graph safe).
+
+        Device ``.tolist()`` performs a synchronous D2H copy and is rejected
+        while an ACL/CUDA graph is capturing in GLOBAL mode.
+        """
+
+        if list_attr is not None:
+            listed = getattr(metadata, list_attr, None)
+            if isinstance(listed, list) and listed:
+                return [int(value) for value in listed]
+            if isinstance(listed, tuple) and listed:
+                return [int(value) for value in listed]
+
+        for name in names:
+            value = getattr(metadata, name, None)
+            if isinstance(value, (list, tuple)) and value:
+                return [int(item) for item in value]
+            if not isinstance(value, torch.Tensor):
+                continue
+            if value.device.type != "cpu":
+                continue
+            return [int(item) for item in value.tolist()]
+
+        missing = list(names)
+        if list_attr is not None:
+            missing = [list_attr, *missing]
+        raise RuntimeError(
+            "Ascend Attention needs host-side schedule metadata for ACL-graph "
+            f"(looked for {'/'.join(missing)}); device .tolist() is forbidden "
+            "during GLOBAL capture"
+        )
 
     def _dense_prefill_layout(
         self,
@@ -1306,10 +1320,6 @@ class VllmAttentionOperator:
         assert self._tp_coordinates is not None
         tp_world, tp_rank, tp_group = self._tp_coordinates
         if runtime_platform == "npu":
-            print(
-                "====lhd debug==== VllmAttentionOperator.__call__ -> _npu_attention",
-                flush=True,
-            )
             return self._npu_attention(
                 impl,
                 query,
