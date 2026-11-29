@@ -1,0 +1,72 @@
+{
+ "schema": 1,
+ "row": "final_e2e_h3_image_cuda",
+ "rfc": "RL-Align/RL-Kernel#738",
+ "model": {
+  "repo": "MiniMaxAI/MiniMax-H3-Image",
+  "revision": "8ced60068623def5b74b4d10558117cb61d6482d"
+ },
+ "text_encoder": {
+  "repo": "MiniMaxAI/MiniMax-H3",
+  "revision": "42ed227ee7df40d41602854ae760620d6eb651fe"
+ },
+ "runtimes": {
+  "diffusers": {
+   "repo": "huggingface/diffusers",
+   "commit": "875373ac7f5856071e345a3e394c74efccc6b9e6"
+  },
+  "vllm_omni": {
+   "repo": "vllm-project/vllm-omni",
+   "commit": "6039984e397d3b4b28afd4538fa0207594e3ecba",
+   "vllm": "0.33.0"
+  },
+  "sglang": {
+   "repo": "sgl-project/sglang",
+   "commit": "7716b0dece680e29eb0470ae6794b7203f495a3b"
+  }
+ },
+ "fixtures": [
+  {
+   "name": "t2i_upscaled",
+   "task": "t2i",
+   "requested": [
+    768,
+    1024
+   ],
+   "seed": 42,
+   "source": "examples/request.t2i.json of the release at 1024x768 (the ws1_full T2I fixture)"
+  },
+  {
+   "name": "edit_two_refs",
+   "task": "edit",
+   "requested": [
+    2048,
+    2048
+   ],
+   "seed": 7,
+   "source": "reference1.png + assets/showcase/photo.jpg of the release, 2048x2048 (the ws1_full edit fixture)"
+  }
+ ],
+ "arms": {
+  "P/P": "the runtime's own preprocessing, transformer and update",
+  "R/P": "RL-Kernel preprocessing (the sealed R bundle), the runtime's transformer and update",
+  "P/R": "the runtime's own preprocessing, the RL-Kernel strict transformer and update",
+  "R/R": "RL-Kernel preprocessing (the sealed R bundle), the RL-Kernel strict transformer and update"
+ },
+ "strict_repeats": 2,
+ "topology": {
+  "matched": "one GPU, TP 1, no CP, for every arm of every runtime",
+  "communication_arm": "vllm_omni: DiT TP 4 with the text encoder on TP 4 (P/P, P/R, R/R)"
+ },
+ "timing_buckets": [
+  "text_encode",
+  "vae_encode",
+  "transformer",
+  "communication",
+  "scheduler",
+  "vae_decode",
+  "output_resize"
+ ],
+ "claims": "one seed per fixture: exact replay only, no image-quality or reward claim",
+ "contract_sha256": "a4946583245bbe3ed98c9b54cd105d323353a6d0d0430d33231ce08c652c2f7b"
+}
