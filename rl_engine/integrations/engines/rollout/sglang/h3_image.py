@@ -401,7 +401,9 @@ class H3ImageSGLangBinding:
             import time
 
             t0 = time.perf_counter()
-            self.denoiser = self.denoiser_factory()
+            # SGLang runs the stage under inference mode; the stack's tensors must be ordinary
+            with torch.inference_mode(False):
+                self.denoiser = self.denoiser_factory()
             self.prepared["denoiser_seconds"] = round(time.perf_counter() - t0, 1)
         if self.heads is None:
             self.heads = getattr(self.denoiser, "heads", None)
@@ -547,10 +549,15 @@ class H3ImageSGLangBinding:
         self._settle(req, rows)
         if req.mode == "strict":
             unique, indices = req.plan[expected]
-            embeds = kwargs["prompt_embeds"]
-            inputs = hs.StepInputs(rows[None], embeds[None], layout, unique, indices, expected)
             assert self.denoiser is not None
-            with torch.no_grad():
+            # outside SGLang's inference mode (the stack's ops and head readback track tensor
+            # versions); the inputs are copied out of SGLang's inference tensors
+            with torch.inference_mode(False), torch.no_grad():
+                rows_in = rows.clone()
+                embeds = kwargs["prompt_embeds"].clone()
+                inputs = hs.StepInputs(
+                    rows_in[None], embeds[None], layout, unique, indices, expected
+                )
                 velocity = self.denoiser(inputs)[0].float()
             video, audio = velocity, rows.new_empty((0, 32))
         else:
@@ -724,21 +731,23 @@ def model_refusals(model: torch.nn.Module) -> list[str]:
 
 
 def release_engine_dit(model: torch.nn.Module) -> int:
-    """Replace every parameter and buffer of SGLang's DiT by a meta tensor; returns the bytes."""
+    """Replace every parameter and buffer of SGLang's DiT by an empty tensor on its device and
+    of its dtype (SGLang's component residency still moves the module); returns the bytes."""
 
     freed = 0
-    for module in model.modules():
-        for key, param in list(module._parameters.items()):
-            if param is None or param.is_meta:
-                continue
-            freed += param.numel() * param.element_size()
-            empty = torch.empty(param.shape, dtype=param.dtype, device="meta")
-            module._parameters[key] = torch.nn.Parameter(empty, requires_grad=False)
-        for key, buffer in list(module._buffers.items()):
-            if buffer is None or buffer.is_meta:
-                continue
-            freed += buffer.numel() * buffer.element_size()
-            module._buffers[key] = torch.empty(buffer.shape, dtype=buffer.dtype, device="meta")
+    with torch.inference_mode(False):
+        for module in model.modules():
+            for key, param in list(module._parameters.items()):
+                if param is None or param.numel() == 0:
+                    continue
+                freed += param.numel() * param.element_size()
+                empty = torch.empty(0, dtype=param.dtype, device=param.device)
+                module._parameters[key] = torch.nn.Parameter(empty, requires_grad=False)
+            for key, buffer in list(module._buffers.items()):
+                if buffer is None or buffer.numel() == 0:
+                    continue
+                freed += buffer.numel() * buffer.element_size()
+                module._buffers[key] = torch.empty(0, dtype=buffer.dtype, device=buffer.device)
     return freed
 
 

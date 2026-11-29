@@ -337,7 +337,8 @@ def test_release_engine_dit():
     model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.LayerNorm(3))
     freed = si.release_engine_dit(model)
     assert freed == (4 * 3 + 3 + 3 + 3) * 4
-    assert all(p.is_meta for p in model.parameters())
+    assert all(p.numel() == 0 and p.dtype == torch.float32 for p in model.parameters())
+    model.to("cpu", torch.float32)  # SGLang's residency still moves the module
 
 
 def test_strict_needs_a_denoiser():
@@ -445,3 +446,35 @@ def test_heads_checked_at_the_first_loop(monkeypatch):
     expected = si.engine_heads(model).artifact()["sha256"]
     assert binding.engine_heads_sha256 == expected
     assert handle.report()["engine_heads_sha256"] == expected
+
+
+def test_strict_runs_outside_inference_mode(monkeypatch):
+    """SGLang's stage runs under inference mode; the stack's denoiser is built and run outside."""
+
+    _relax_text_width(monkeypatch)
+    seen = []
+
+    class Checked(FakeDenoiser):
+        def __init__(self):
+            super().__init__()
+            seen.append(("build", torch.is_inference_mode_enabled()))
+            self.weight = torch.ones(3)
+
+        def __call__(self, inputs):
+            seen.append(("call", torch.is_inference_mode_enabled()))
+            assert not inputs.image_rows.is_inference() and not self.weight.is_inference()
+            return super().__call__(inputs)
+
+    binding = si.H3ImageSGLangBinding(
+        denoiser=None,
+        denoiser_factory=Checked,
+        sampler=lambda: vs.ImageVelocitySampler(device="cpu"),
+    )
+    handle = si.install_h3_image_sglang(binding)
+    try:
+        with torch.inference_mode():
+            _run(binding, [(4, 4)])
+    finally:
+        handle.remove()
+    assert seen[0] == ("build", False) and all(not on for _, on in seen)
+    assert binding.requests[0].done
