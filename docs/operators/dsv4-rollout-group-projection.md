@@ -30,3 +30,8 @@ MI300X/gfx942 original-checkpoint evidence, ordinary eager TP=PP=EP=CP=1:
 
 These results validate these boundaries only. They do not establish full
 four-layer parity, real-worker batch-position coverage or post-update acceptance.
+
+## MI308X (2026-11-28/29)
+
+With this binding: N1 fixed+copy+lccsmoke PASS; N4/N5 fixed+copy PASS (EP4-vs-EP1
+19/19). Formal LCC not finished.
