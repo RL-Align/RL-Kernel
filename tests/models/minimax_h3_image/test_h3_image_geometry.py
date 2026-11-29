@@ -167,6 +167,32 @@ def test_the_collective_capacity_rule():
     assert geo.plan(layout, geo.Topology(1, 2, collective_bytes=1)).accepted  # no TP collective
 
 
+def test_the_capacity_of_each_tp_collective():
+    """Cross-node TP (``HierarchicalCollective``) is bounded by its in-node stage's buffer."""
+
+    class Flat:
+        max_size_bytes = 3 * geo.BYTES_PER_ROW
+
+    class Hierarchical:
+        def __init__(self, local_size):
+            self.local_size, self._local = local_size, Flat()
+
+    class Grid:
+        tp, cp, cp_mode, attention = 8, 1, "ulysses", "h3_full"
+
+        def __init__(self, collective):
+            self.tp_collective = collective
+
+    assert geo.collective_capacity(Flat()) == 3 * geo.BYTES_PER_ROW
+    assert geo.collective_capacity(Hierarchical(4)) == 3 * geo.BYTES_PER_ROW
+    assert geo.collective_capacity(Hierarchical(1)) is None  # NCCL all-gather only
+    assert geo.collective_capacity(None) is None
+    layout = pl.build_layout(torch.ones(4, dtype=torch.long), [], (2, 2))  # 5 rows
+    topology = geo.Topology.of(Grid(Hierarchical(4)))
+    assert topology.collective_bytes == 3 * geo.BYTES_PER_ROW
+    assert geo.plan(layout, topology).codes == ["collective_capacity"]
+
+
 def test_the_plan_is_a_pure_function_with_a_digest():
     layout = LAYOUTS[37]
     t = geo.Topology(2, 3, "ring")

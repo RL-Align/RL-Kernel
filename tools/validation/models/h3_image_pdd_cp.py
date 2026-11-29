@@ -297,7 +297,7 @@ def main() -> int:
             "cp": args.cp,
             "sp": observed.sp,
             "cp_mode": args.cp_mode,
-            "collective_bytes": getattr(grid.tp_collective, "max_size_bytes", None),
+            "collective_bytes": geo.collective_capacity(grid.tp_collective),
         },
         "readback": observed.readback() if rank == 0 else None,
         "bindings": observed.bindings,

@@ -334,3 +334,34 @@ def test_a_request_larger_than_the_collective_is_refused_before_block_0():
         2, _small_collective_target, {"dummy": torch.zeros(1)}, deterministic_collective=False
     )
     assert all(int(r["refused"]) == 1 for r in ranks)
+
+
+def _hierarchical_small_target(collective, dummy):
+    del collective, dummy
+    from rl_engine.distributed.algorithms.hierarchical import HierarchicalCollective
+
+    strict = _strict(_weights())
+    grid = h3_tp.make_grid(
+        4, 1, local_size=2, attention="h3_full", cp_mode="ring", max_size_bytes=1 << 20
+    )
+    hierarchical = isinstance(grid.tp_collective, HierarchicalCollective)
+    observed = hp.ParallelImageTransformer(strict, grid)
+    try:
+        observed(_inputs("edit"))
+    except hp.TopologyError as exc:
+        refused = "collective_capacity" in str(exc)
+    else:
+        refused = False
+    return {"refused": torch.tensor(int(refused and hierarchical))}
+
+
+@gpus(4)
+def test_the_cross_node_collective_bounds_the_request_too():
+    """TP4 over two simulated nodes of 2 (``HierarchicalCollective``): its in-node buffer counts."""
+    from rl_engine.validation.distributed.h3_ws2 import run_world
+
+    _h3_attention_or_skip()
+    ranks = run_world(
+        4, _hierarchical_small_target, {"dummy": torch.zeros(1)}, deterministic_collective=False
+    )
+    assert all(int(r["refused"]) == 1 for r in ranks)

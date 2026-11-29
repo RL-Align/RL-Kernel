@@ -77,15 +77,32 @@ class Topology:
     def of(cls, grid: Any, *, sp: bool = False) -> Topology:
         """The topology of an ``h3_tp.Grid`` (its collective's buffer when it has one)."""
 
-        capacity = getattr(grid.tp_collective, "max_size_bytes", None)
         return cls(
             grid.tp,
             grid.cp,
             grid.cp_mode,
             sp and grid.tp > 1,
             grid.attention,
-            capacity if isinstance(capacity, int) else None,
+            collective_capacity(grid.tp_collective),
         )
+
+
+def collective_capacity(collective: Any) -> int | None:
+    """The largest reduction ``collective`` holds, in bytes; ``None``: no buffer bounds it.
+
+    ``DeterministicCollective`` has ``max_size_bytes``. The cross-node ``HierarchicalCollective``
+    first reduces inside the node through its own ``DeterministicCollective`` (``_local``, unused
+    with one rank per node), then all-gathers over NCCL, so its bound is that stage's buffer.
+    """
+
+    size = getattr(collective, "max_size_bytes", None)
+    if isinstance(size, int):
+        return size
+    local = getattr(collective, "_local", None)
+    if local is None or getattr(collective, "local_size", 1) <= 1:
+        return None
+    size = getattr(local, "max_size_bytes", None)
+    return size if isinstance(size, int) else None
 
 
 @dataclass(frozen=True)
