@@ -915,6 +915,33 @@ class TestInstallLifecycle:
         )
         assert om.check_engine_config(ok, tp=4) == []
 
+    def test_an_attention_the_actor_cannot_run_is_refused_before_any_change(self, monkeypatch):
+        """``attention`` must be one of the grid attentions; checked in the first phase."""
+
+        ext = self._ext(monkeypatch, [])
+        dit = ext.model_runner.pipeline.transformer
+        with pytest.raises(RuntimeError, match="no rank changed"):
+            ext.rlk_h3_install("ckpt", release_weights=True, attention="sdpa")
+        assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
+
+    @pytest.mark.parametrize("attention", ["h3_full", "fa4"])
+    def test_the_actor_attention_reaches_the_rollout_grid(self, monkeypatch, attention):
+        """``rlk_h3_install(attention=...)`` builds the rollout grid with that attention."""
+
+        from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
+
+        ext = self._ext(monkeypatch, [])
+        stub = om.tp_grid_from_group
+        seen = {}
+
+        def capture(*args, **kwargs):
+            seen.update(kwargs)
+            return stub(*args, **kwargs)
+
+        monkeypatch.setattr(om, "tp_grid_from_group", capture)
+        assert len(ext.rlk_h3_install("ckpt", attention=attention)) == 4
+        assert seen == {"attention": attention}
+
 
 class TestRolloutReportGates:
     """The G3 tool's gates: every batched call has its alone twin; replays read this run only."""

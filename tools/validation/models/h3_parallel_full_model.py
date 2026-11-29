@@ -265,7 +265,7 @@ def main() -> None:
     parser.add_argument(
         "--train-time-embedder", action="store_true", help="compare its gradients too (TP only)"
     )
-    parser.add_argument("--attention", choices=("interim", "h3_full"), default="h3_full")
+    parser.add_argument("--attention", choices=("interim", "h3_full", "fa4"), default="h3_full")
     parser.add_argument("--cp-mode", choices=("ulysses", "ring"), default="ring")
     parser.add_argument("--size", choices=tuple(SIZES), default="40")
     parser.add_argument("--local-size", type=int, default=8, help="GPUs per node")
