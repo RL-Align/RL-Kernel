@@ -240,6 +240,8 @@ def check_start(chain: Mapping[str, Any], start: Mapping[str, torch.Tensor]) -> 
         wrong.append("prompt_embeds")
     if tj.tensor_digest(start["text_token_tags"]) != text["text_token_tags"]:
         wrong.append("text_token_tags")
+    if "text_token_tags" in wrong:  # the layout cannot be rebuilt from other tags
+        raise SealError(f"the start is not what entered the reference's step 0: {wrong}")
     try:
         layout = ht.chain_layout(chain, start["text_token_tags"])
     except ht.TrajectoryError as exc:
@@ -325,7 +327,8 @@ def decode(
     """Unpack, decode and resize the final rows as ``run_chain`` does; record the bytes."""
 
     canvas = recorder.inputs["canvas"]
-    plan = cv.resolve_canvas(*canvas["requested"], canvas["min_generation_area"])
+    height, width = (int(v) for v in canvas["requested"])
+    plan = cv.resolve_canvas(height, width, int(canvas["min_generation_area"]))
     if list(plan.latent) != list(canvas["latent"]):
         raise SealError("the canvas rule does not give the sealed latent grid")
     latents = pp.ImagePatchPacker().unpack_target(
@@ -426,6 +429,16 @@ def _verify_fixture(
         raise SealError(f"{name}: {exc}") from exc
     if trajectory["label"] != name:
         raise SealError(f"{name}: trajectory label {trajectory['label']!r}")
+    geometry = entry["geometry"]
+    if geometry.get("sha256") != _geometry_digest(geometry):
+        raise SealError(f"{name}: geometry plan digest does not verify")
+    plan_topo = geometry["topology"]
+    if any(plan_topo[k] != topo[k] for k in TOPOLOGY_KEYS):
+        raise SealError(f"{name}: geometry plan topology differs from the run's")
+    if not geometry["accepted"] or len(geometry["ranks"]) != world:
+        raise SealError(f"{name}: geometry plan is not an accepted plan of {world} ranks")
+    if geometry["sequence_length"] != trajectory["inputs"]["layout"]["sequence_length"]:
+        raise SealError(f"{name}: geometry plan is for another sequence length")
     want = steps_sha256(trajectory)
     ranks = entry["per_rank"]
     if [p["rank"] for p in ranks] != list(range(world)):
@@ -436,16 +449,6 @@ def _verify_fixture(
         failed = sorted(k for k, v in p.get("flags", {}).items() if v is not True)
         if failed:
             raise SealError(f"{name}: rank {p['rank']} failed {failed}")
-    geometry = entry["geometry"]
-    if geometry.get("sha256") != _geometry_digest(geometry):
-        raise SealError(f"{name}: geometry plan digest does not verify")
-    if not geometry["accepted"] or len(geometry["ranks"]) != world:
-        raise SealError(f"{name}: geometry plan is not an accepted plan of {world} ranks")
-    plan_topo = geometry["topology"]
-    if any(plan_topo[k] != topo[k] for k in TOPOLOGY_KEYS):
-        raise SealError(f"{name}: geometry plan topology differs from the run's")
-    if geometry["sequence_length"] != trajectory["inputs"]["layout"]["sequence_length"]:
-        raise SealError(f"{name}: geometry plan is for another sequence length")
     chain = entry.get("chain")
     if role == "reference":
         if chain is None:

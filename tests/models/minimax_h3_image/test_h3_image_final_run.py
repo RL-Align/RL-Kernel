@@ -244,7 +244,7 @@ def test_geometry_of_another_topology_is_refused() -> None:
     entry = fr.fixture_entry(
         traj,
         geometry=_plan(run, geo.Topology(1, 2, "ring")),
-        per_rank=[{"steps_sha256": fr.steps_sha256(traj)}] * 2,
+        per_rank=[{"steps_sha256": fr.steps_sha256(traj)}],
     )
     with pytest.raises(fr.SealError, match="topology"):
         fr.verify(fr.seal("grid", _run((1, 1, "ring", False), 1), {"t2i": entry}))
