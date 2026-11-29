@@ -365,7 +365,7 @@ class _Heads:
         self.sha = sha
 
     def artifact(self):
-        return {"sha256": self.sha}
+        return {"heads": [{"weight_sha256": self.sha, "bias_sha256": self.sha}]}
 
 
 def test_lazy_denoiser_and_head_check(monkeypatch):
@@ -384,7 +384,7 @@ def test_lazy_denoiser_and_head_check(monkeypatch):
         denoiser=None,
         denoiser_factory=factory,
         sampler=lambda: vs.ImageVelocitySampler(device="cpu"),
-        engine_heads_sha256="ours",
+        engine_heads_sha256=si.heads_sha256(_Heads("ours")),
     )
     handle = si.install_h3_image_sglang(binding)
     try:
@@ -398,7 +398,7 @@ def test_lazy_denoiser_and_head_check(monkeypatch):
         denoiser=None,
         denoiser_factory=factory,
         sampler=lambda: vs.ImageVelocitySampler(device="cpu"),
-        engine_heads_sha256="theirs",
+        engine_heads_sha256=si.heads_sha256(_Heads("theirs")),
     )
     handle = si.install_h3_image_sglang(binding)
     try:
@@ -443,7 +443,7 @@ def test_heads_checked_at_the_first_loop(monkeypatch):
         _run(binding, [])
     finally:
         handle.remove()
-    expected = si.engine_heads(model).artifact()["sha256"]
+    expected = si.heads_sha256(si.engine_heads(model))
     assert binding.engine_heads_sha256 == expected
     assert handle.report()["engine_heads_sha256"] == expected
 
@@ -478,3 +478,18 @@ def test_strict_runs_outside_inference_mode(monkeypatch):
         handle.remove()
     assert seen[0] == ("build", False) and all(not on for _, on in seen)
     assert binding.requests[0].done
+
+
+def test_head_digest_is_bytes_only():
+    """A sealed and an unsealed bank of the same bytes have one digest; other bytes do not."""
+
+    from rl_engine.models.minimax_h3_image import pdd_head as ph
+
+    heads = _dit(with_heads=True).final_layer._pdd_heads
+    a = ph.from_fused(heads, sealed=False)
+    b = ph.from_fused({k: v.clone() for k, v in heads.items()}, sealed=False)
+    assert si.heads_sha256(a) == si.heads_sha256(b)
+    other = {k: v.clone() for k, v in heads.items()}
+    other["video_out.bias"][5, 0] += 1
+    assert si.heads_sha256(ph.from_fused(other, sealed=False)) != si.heads_sha256(a)
+    assert len(si.released_heads_sha256()) == 64

@@ -393,7 +393,7 @@ class H3ImageSGLangBinding:
             if reasons:
                 raise BindingRefused("; ".join(reasons))
             theirs = engine_heads(self.model)
-            self.engine_heads_sha256 = None if theirs is None else theirs.artifact()["sha256"]
+            self.engine_heads_sha256 = None if theirs is None else heads_sha256(theirs)
         if self.mode != "strict":
             return
         if self.denoiser is None:
@@ -408,7 +408,7 @@ class H3ImageSGLangBinding:
         if self.heads is None:
             self.heads = getattr(self.denoiser, "heads", None)
         if self.heads is not None and self.engine_heads_sha256 is not None:
-            ours = self.heads.artifact()["sha256"]
+            ours = heads_sha256(self.heads)
             if ours != self.engine_heads_sha256:
                 raise BindingRefused("SGLang's fused PDD heads are not the stack's heads")
 
@@ -683,7 +683,7 @@ class H3ImageSGLangHandle:
     def report(self) -> dict[str, Any]:
         b = self.binding
         if b.heads is not None:
-            self.stack_heads_sha256 = b.heads.artifact()["sha256"]
+            self.stack_heads_sha256 = heads_sha256(b.heads)
         if b.engine_heads_sha256 is not None:
             self.engine_heads_sha256 = b.engine_heads_sha256
         return {
@@ -695,6 +695,7 @@ class H3ImageSGLangHandle:
             + (["model_forward: StrictImageTransformer"] if b.mode == "strict" else []),
             "engine_heads_sha256": self.engine_heads_sha256,
             "stack_heads_sha256": self.stack_heads_sha256,
+            "released_heads_sha256": released_heads_sha256(),
             "heads_equal": (
                 None
                 if self.engine_heads_sha256 is None or self.stack_heads_sha256 is None
@@ -705,6 +706,28 @@ class H3ImageSGLangHandle:
             "external": list(EXTERNAL),
             "requests": [req.readback() for req in b.requests],
         }
+
+
+def head_digests(heads: Any) -> list[list[str]]:
+    """``[weight sha256, bias sha256]`` of each head's FP32 bytes, in step order."""
+
+    rows = heads.artifact()["heads"]
+    return [[row["weight_sha256"], row["bias_sha256"]] for row in rows]
+
+
+def heads_sha256(heads: Any) -> str:
+    """One digest of the six heads' bytes (not of the bank's ``sealed`` flag or schedule)."""
+
+    import hashlib
+
+    return hashlib.sha256(json.dumps(head_digests(heads)).encode()).hexdigest()
+
+
+def released_heads_sha256() -> str:
+    import hashlib
+
+    rows = [list(pair) for pair in ph.released_digests()]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
 def engine_heads(model: torch.nn.Module) -> ph.PDDHeads | None:
@@ -780,12 +803,12 @@ def install_h3_image_sglang(
     handle = H3ImageSGLangHandle(binding)
     if model is not None and check_heads:
         theirs = engine_heads(model)
-        handle.engine_heads_sha256 = None if theirs is None else theirs.artifact()["sha256"]
+        handle.engine_heads_sha256 = None if theirs is None else heads_sha256(theirs)
         binding.engine_heads_sha256 = handle.engine_heads_sha256
     elif model is not None:
         binding.model = model
     if binding.heads is not None:
-        handle.stack_heads_sha256 = binding.heads.artifact()["sha256"]
+        handle.stack_heads_sha256 = heads_sha256(binding.heads)
     if (
         binding.mode == "strict"
         and handle.engine_heads_sha256 is not None
