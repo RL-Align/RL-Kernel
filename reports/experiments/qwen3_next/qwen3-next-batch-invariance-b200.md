@@ -2,7 +2,7 @@
 
 [Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-pr549-evidence/qwen3-next-batch-invariance-b200.zip).
 
-ZIP SHA-256: `a6f7245c83d4e2fbbc949ba915abaf05a9b71d5fbeaaf241f846eab5addeb878`.
+ZIP SHA-256: `9312770b69671e70fcdbc5f2953cc63854e08050d2209a64e5eaa9e435054634`.
 
 Measured at commit `02c576c` (`measured-commit.txt`) from clean clones, one
 stage after another on one node with four B200 GPUs, in one environment
@@ -56,5 +56,5 @@ bitwise** (concurrency 13 / 13, interference 10 / 10, chunk 66 / 66, packing 8 /
 no failed cell, `first_failure: null`. The published copy is inside the chain
 archive of the full-model chain,
 [`qwen3-next-chain-stacktop-b200.zip`](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-chain-stacktop-b200.zip)
-(SHA-256 `bde7e27c5db8d92d1171f08d7858231e4f8dee4e4831f60c3103c95505245f09`,
+(SHA-256 `cf67f9b775e0b328c03f313902e1df4c46d9aa195fdb8253ff7a5948eaa0b1ca`,
 `bi/bi_matrix.json`, `figure-bi.png`).
