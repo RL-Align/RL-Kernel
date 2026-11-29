@@ -452,12 +452,20 @@ def test_release_first_refusals(engine):
         io.release_engine_dit_first(types.SimpleNamespace(transformer=None))
 
 
+def _cpu_worker(monkeypatch):
+    """The worker names ``cuda:<current device>`` for the strict load; the fake load ignores it."""
+
+    from rl_engine.integrations.engines.rollout.vllm import h3_image_omni_worker as wk
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    return wk
+
+
 @pytest.mark.parametrize("release", [True, False], ids=["release", "keep"])
 def test_worker_releases_the_engine_dit_before_the_strict_load(
     engine, monkeypatch, tmp_path, release
 ):
-    from rl_engine.integrations.engines.rollout.vllm import h3_image_omni_worker as wk
-
+    wk = _cpu_worker(monkeypatch)
     heads = _heads()
     pipeline = engine.MiniMaxH3ImagePipeline(heads)
     seen = []
@@ -482,8 +490,7 @@ def test_worker_releases_the_engine_dit_before_the_strict_load(
 
 
 def test_worker_refuses_before_releasing(engine, monkeypatch, tmp_path):
-    from rl_engine.integrations.engines.rollout.vllm import h3_image_omni_worker as wk
-
+    wk = _cpu_worker(monkeypatch)
     heads = _heads()
     pipeline = engine.MiniMaxH3ImagePipeline(heads)
     ext = wk.H3ImageOmniWorkerExtension()
