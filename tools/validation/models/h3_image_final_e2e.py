@@ -476,7 +476,7 @@ class DiffusersArms:
                     if arm == "P/R"
                     else "diffusers:MiniMaxH3Scheduler"
                 ),
-                "adapter_mode": adapter.mode,
+                "adapter_mode": adapter.policy.mode.value,
                 "artifact_sha256": run.artifact["artifact_sha256"],
             },
             readback=readback,
