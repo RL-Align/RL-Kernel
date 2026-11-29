@@ -323,7 +323,8 @@ def train_step(
     return {
         "velocity": velocity.detach(),
         "grads": grads,
-        "head": bound.heads.select(inputs.step).artifact(),
+        # as the rollout records it: the selection and the projection it ran on
+        "head": bound.heads.bind(inputs.step, bound.head_projection).artifact(),
         "plan": parallel.plan,
         "base_frozen": all(t.grad is None for t in strict.weights.values()),
     }
