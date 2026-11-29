@@ -25,8 +25,9 @@ a row-parallel reduction exchanges FP32 partials of ``rows x 5376``). The handle
 A forward that raises is not counted: neither the model forward nor the bound forwards it ran.
 
 MiniMax-H3-Image (RFC #738, ``h3_image.py``): with ``RL_KERNEL_SGLANG_H3_IMAGE=strict`` (or
-``observe``) a worker that loads a ``MiniMaxH3DiTModel`` with the fused PDD heads gets
-``install_h3_image_sglang`` instead. In ``strict`` mode, at the first image loop, it releases
+``observe``) a worker that loads a ``MiniMaxH3DiTModel`` gets ``install_h3_image_sglang``
+instead (its fused PDD heads, attached by the pipeline after the load, are checked at the first
+image loop). In ``strict`` mode, at the first image loop, it releases
 SGLang's own DiT weights (its forward no longer runs) and loads ``StrictImageTransformer`` on the
 release's ``transformer_diffusers`` tensors (``RL_KERNEL_H3_IMAGE_ROOT``, default: SGLang's model
 path) in their place.
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 from collections import Counter
 from pathlib import Path
@@ -97,10 +99,6 @@ def register_sglang_plugin() -> None:
     plugin_hook(TARGET, HookType.AFTER)(after_transformer_load)
 
 
-def _is_image(model: torch.nn.Module) -> bool:
-    return getattr(getattr(model, "final_layer", None), "_pdd_heads", None) is not None
-
-
 def after_transformer_load(model, *args, **kwargs):
     """AFTER hook of ``TransformerLoader.load_customized(self, path, server_args, name, ...)``."""
 
@@ -112,7 +110,9 @@ def after_transformer_load(model, *args, **kwargs):
 
     bound = inspect.signature(TransformerLoader.load_customized).bind(*args, **kwargs)
     server_args = bound.arguments["server_args"]
-    if image_mode() is not None and _is_image(model):
+    if image_mode() is not None:
+        # the fused PDD heads are attached by the pipeline after this hook: checked at the
+        # first image loop
         install_image_in_worker(model, server_args)
     elif enabled():
         install_in_worker(model, server_args)
@@ -144,7 +144,8 @@ def install_image_in_worker(
     blocks = None if chosen in ("", "all") else tuple(int(s) for s in chosen.split(","))
     # Refuse before loading anything (the version, the world, the settings, the model).
     reasons = [h3_image.version_refusal()] + h3_image.server_args_refusals(server_args)
-    reasons += h3_image.model_refusals(model)
+    if type(model).__name__ != "MiniMaxH3DiTModel":
+        reasons.append(f"{type(model).__name__} is not SGLang's MiniMaxH3DiTModel")
     if any(reasons):
         raise h3_image.BindingRefused("; ".join(r for r in reasons if r))
     root = os.getenv(IMAGE_ROOT) or str(getattr(server_args, "model_path", ""))
@@ -183,8 +184,15 @@ def install_image_in_worker(
         probe_blocks=blocks,
         on_request=on_request,
     )
-    handle = h3_image.install_h3_image_sglang(binding, model=model, server_args=server_args)
+    handle = h3_image.install_h3_image_sglang(
+        binding, model=model, server_args=server_args, check_heads=False
+    )
     handle_box.append(handle)
+    logging.getLogger(__name__).warning(
+        "RL-Kernel: SGLang H3-Image adapter installed (mode %s, contract %s)",
+        mode,
+        h3_image.CONTRACT,
+    )
     setattr(model, IMAGE_HANDLE, handle)
     write()
     return handle

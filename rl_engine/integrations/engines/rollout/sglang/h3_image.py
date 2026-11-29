@@ -366,6 +366,7 @@ class H3ImageSGLangBinding:
     heads: ph.PDDHeads | None = None
     denoiser_factory: Callable[[], Any] | None = None
     engine_heads_sha256: str | None = None
+    model: Any = None  # SGLang's DiT: its heads are checked at the first loop
     prepared: dict[str, Any] = field(default_factory=dict)
     keep_tensors: bool = False
     keep_steps: bool = False
@@ -383,8 +384,16 @@ class H3ImageSGLangBinding:
             raise ValueError("strict mode needs the stack's denoiser (or its factory)")
 
     def ensure_denoiser(self) -> None:
-        """Build the denoiser on first use and check its heads are SGLang's (strict mode)."""
+        """At the first loop: check SGLang's DiT (its fused PDD heads are attached by the
+        pipeline after the model loads), then build the denoiser and check its heads are
+        SGLang's (strict mode)."""
 
+        if self.model is not None and self.engine_heads_sha256 is None:
+            reasons = model_refusals(self.model)
+            if reasons:
+                raise BindingRefused("; ".join(reasons))
+            theirs = engine_heads(self.model)
+            self.engine_heads_sha256 = None if theirs is None else theirs.artifact()["sha256"]
         if self.mode != "strict":
             return
         if self.denoiser is None:
@@ -668,6 +677,8 @@ class H3ImageSGLangHandle:
         b = self.binding
         if b.heads is not None:
             self.stack_heads_sha256 = b.heads.artifact()["sha256"]
+        if b.engine_heads_sha256 is not None:
+            self.engine_heads_sha256 = b.engine_heads_sha256
         return {
             "contract_id": CONTRACT,
             "engine": ENGINE,
@@ -737,8 +748,13 @@ def install_h3_image_sglang(
     model: torch.nn.Module | None = None,
     server_args: Any = None,
     release_weights: bool = False,
+    check_heads: bool = True,
 ) -> H3ImageSGLangHandle:
-    """Bind SGLang's image stage to ``binding``. Every refusal is raised before any change."""
+    """Bind SGLang's image stage to ``binding``. Every refusal is raised before any change.
+
+    ``check_heads=False`` (in a worker, right after the DiT loads) defers the model check to the
+    first image loop: SGLang's pipeline attaches the fused PDD heads after loading the DiT.
+    """
 
     reasons = []
     version = version_refusal()
@@ -746,17 +762,19 @@ def install_h3_image_sglang(
         reasons.append(version)
     if server_args is not None:
         reasons += server_args_refusals(server_args)
-    if model is not None:
+    if model is not None and check_heads:
         reasons += model_refusals(model)
     if reasons:
         raise BindingRefused("cannot bind the SGLang H3-Image rollout: " + "; ".join(reasons))
     loop_module = importlib.import_module(LOOP_MODULE)
     stage_module = importlib.import_module(STAGE_MODULE)
     handle = H3ImageSGLangHandle(binding)
-    if model is not None:
+    if model is not None and check_heads:
         theirs = engine_heads(model)
         handle.engine_heads_sha256 = None if theirs is None else theirs.artifact()["sha256"]
         binding.engine_heads_sha256 = handle.engine_heads_sha256
+    elif model is not None:
+        binding.model = model
     if binding.heads is not None:
         handle.stack_heads_sha256 = binding.heads.artifact()["sha256"]
     if (

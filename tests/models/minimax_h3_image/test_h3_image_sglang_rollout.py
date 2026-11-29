@@ -405,3 +405,43 @@ def test_lazy_denoiser_and_head_check(monkeypatch):
             _run(binding, [])
     finally:
         handle.remove()
+
+
+def _dit(with_heads: bool):
+    class MiniMaxH3DiTModel(torch.nn.Module):
+        pass
+
+    model = MiniMaxH3DiTModel()
+    model.final_layer = torch.nn.Module()
+    model.final_layer._pdd_heads = None
+    if with_heads:
+        g = torch.Generator().manual_seed(3)
+        model.final_layer._pdd_heads = {
+            "video_out.weight": torch.randn(6, 96, 5376, generator=g),
+            "video_out.bias": torch.randn(6, 96, generator=g),
+        }
+    return model
+
+
+def test_heads_checked_at_the_first_loop(monkeypatch):
+    """In a worker the pipeline attaches the fused heads after the DiT loads (deferred check)."""
+
+    _relax_text_width(monkeypatch)
+    model = _dit(with_heads=False)
+    binding = si.H3ImageSGLangBinding(
+        denoiser=FakeDenoiser(), sampler=lambda: vs.ImageVelocitySampler(device="cpu")
+    )
+    with pytest.raises(si.BindingRefused, match="no fused PDD heads"):
+        si.install_h3_image_sglang(binding, model=model)
+    handle = si.install_h3_image_sglang(binding, model=model, check_heads=False)
+    try:
+        with pytest.raises(si.BindingRefused, match="no fused PDD heads"):
+            _run(binding, [])
+        model.final_layer._pdd_heads = _dit(with_heads=True).final_layer._pdd_heads
+        binding._current = None
+        _run(binding, [])
+    finally:
+        handle.remove()
+    expected = si.engine_heads(model).artifact()["sha256"]
+    assert binding.engine_heads_sha256 == expected
+    assert handle.report()["engine_heads_sha256"] == expected
