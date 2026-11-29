@@ -52,16 +52,18 @@ class _Shadow:
         self.model = copy.deepcopy(model)
 
     def __call__(self, inputs, trace=None):
+        # the adapter hands over the layout on the CPU, as the strict transformer takes it
+        device = next(self.model.parameters()).device
         layout = inputs.layout
         velocity = self.model(
-            hidden_states=inputs.image_rows,
-            encoder_hidden_states=inputs.prompt_embeds,
-            timestep=inputs.unique_timesteps,
-            timestep_indices=inputs.timestep_indices,
-            token_tags=layout.token_tags,
-            position_ids=layout.position_ids,
-            image_indices=layout.image_indices,
-            text_indices=layout.text_indices,
+            hidden_states=inputs.image_rows.to(device),
+            encoder_hidden_states=inputs.prompt_embeds.to(device),
+            timestep=inputs.unique_timesteps.to(device),
+            timestep_indices=inputs.timestep_indices.to(device),
+            token_tags=layout.token_tags.to(device),
+            position_ids=layout.position_ids.to(device),
+            image_indices=layout.image_indices.to(device),
+            text_indices=layout.text_indices.to(device),
             pdd_step_index=inputs.step,
             return_dict=False,
         )[0]
