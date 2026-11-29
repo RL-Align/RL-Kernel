@@ -5,8 +5,12 @@ fallback decodes the checkpoint weight to a BF16 cache and evaluates einsum.
 `bind_original_group_projection(attention, checkpoint, layer)` instead imports
 the original E4M3/E8M0 block128 weight into `CheckpointFP8Group`, preserving
 packed bytes/scales and the fixed AITER group128 FNUZ / CK no-split-K profile.
-The ordinary real vLLM `wo_b` call remains in use. Bind after loading and before
-warmup on the actual attention instance. No framework source patch is needed.
+It also binds original `wo_b` (TP1 full rows / TP>1 H/TP rows) and, via
+`bind_original_input_projection`, replaces fused `wq_a|wkv` so those GEMMs use
+the actor CK no-split-K path instead of AITER cu_num-tuned bpreshuffle. The
+fused module is replicated (`MergedColumnParallelLinear(..., disable_tp=True)`);
+every TP rank loads the full original `wq_a` and `wkv`. Bind after loading and
+before warmup. No framework source patch is needed.
 
 Inverse RoPE remains exactly once in `forward_mqa`: the gfx950-only native
 fused path stays unset and this grouped projection consumes already unrotated
@@ -28,3 +32,15 @@ MI300X/gfx942 original-checkpoint evidence, ordinary eager TP=PP=EP=CP=1:
 
 These results validate these boundaries only. They do not establish full
 four-layer parity, real-worker batch-position coverage or post-update acceptance.
+
+## MI308X (2026-11-28/29)
+
+8× MI308X (gfx942, 80 CU), this commit, verl `31290b9a`. Formal LCC stopped on
+request. Flattened base image; copy/LCC request bytes not fully checked against
+historical locks.
+
+| Group | Fixed | Copy 3/3 | Target | Notes |
+| --- | --- | --- | --- | --- |
+| N1 | PASS | PASS | lccsmoke PASS | `20261128T122243Z-fe28868d` |
+| N4 | PASS | PASS | LCC stopped mid update-1 | `20261129T013431Z-1cfa0196` |
+| N5 | PASS | PASS | LCC not started | EP4-vs-EP1 19/19 PASS |
