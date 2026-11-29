@@ -2,7 +2,7 @@
 
 [Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-distributed-logprob-ep4-b200.zip).
 
-ZIP SHA-256: `c7530d29f2495d19d43b5424215af960795f62d9676b223fe41c27aa2616ba53`.
+ZIP SHA-256: `4b1e8c9330ed9150cfc3cef9f8c83347c8cda40f91e97291c850b5389f667bca`.
 
 Measured at commit `78b0db04` (`measured-commit.txt`) from clean clones, one
 stage after another on one node with four B200 GPUs, torch 2.13.0+cu130,
@@ -76,6 +76,6 @@ commit (the quick suite, 5 cells, passed first). Result: **97 / 97 cells
 bitwise** (concurrency 13 / 13, interference 10 / 10, chunk 66 / 66, packing
 8 / 8), `first_failure: null`, with the same cell definitions as the EP1 run
 (`cells_sha256` equal). [Raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-batch-invariance-ep4-b200.zip),
-SHA-256 `b3012ab60e42fe372a843b02c2aebbf1dcf3320e54c1cacb57df58d40782fe4d`
+SHA-256 `6d072754502e613cd1c01a88f5fa863e96005213bc8319adae9b8c1a5f4358a9`
 (`bi/bi_matrix.json`, `figure.png`). EP4 training and weight export stay
 fail-closed (follow-up), so no EP4 training stage is claimed.
