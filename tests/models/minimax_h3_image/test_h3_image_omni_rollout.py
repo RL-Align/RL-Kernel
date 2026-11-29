@@ -389,10 +389,116 @@ def test_install_refusals(engine):
 def test_release_keeps_the_rope(engine):
     pipeline, _, _, handle = _bind(engine)
     freed = io.release_engine_dit(pipeline.transformer)
-    assert freed == 4 * 4 * 4 + 4 * 4
+    assert freed == ENGINE_DIT_BYTES
     assert pipeline.transformer.proj.weight.is_meta
     assert not pipeline.transformer.rope.freqs.is_meta
     handle.remove()
+
+
+ENGINE_DIT_BYTES = 4 * 4 * 4 + 4 * 4  # the fake DiT's proj (the RoPE buffer is kept)
+
+
+def test_release_first_then_bind(engine):
+    heads = _heads()
+    pipeline = engine.MiniMaxH3ImagePipeline(heads)
+    released = io.release_engine_dit_first(pipeline)
+    assert released.nbytes == ENGINE_DIT_BYTES
+    assert pipeline.transformer.proj.weight.is_meta
+    assert not pipeline.transformer.rope.freqs.is_meta
+    gone = MiniMaxH3DiTModel(heads)
+    gone.final_layer.fused_pdd_heads = {
+        k: v.to("meta") for k, v in gone.final_layer.fused_pdd_heads.items()
+    }
+    with pytest.raises(io.BindingRefused, match="were released"):
+        io.engine_heads(gone, sealed=False)  # a released bank is never read as the engine's
+    binding = io.H3ImageOmniBinding(FakeStrict(), heads, _sampler, keep_tensors=True)
+    handle = io.install_h3_image_omni(pipeline, binding, released=released)
+    assert handle.released == ENGINE_DIT_BYTES
+    assert handle.engine_heads_sha256 == heads.artifact()["sha256"]
+    assert handle.report()["engine_heads_equal"] is True
+    req = _request()
+    pipeline._denoise(**req)
+    record = binding.requests[0]
+    assert pipeline.transformer.engine_calls == 0 and record.mismatches == []
+    layout = io.request_layout(req["text_tags"], req["grids"], *TARGET)
+    start = ht.TrajectoryStart(record.start_rows[None], record.prompt_embeds[None], layout)
+    loop = ht.run_loop(FakeStrict(), start, sampler=_sampler)
+    assert ht.first_record_drift(loop.records[0], record.records) is None
+    assert torch.equal(loop.final_rows[0], record.final_rows)
+    with pytest.raises(RuntimeError, match="restart the engine"):
+        handle.remove()
+
+
+def test_release_first_refusals(engine):
+    heads = _heads()
+    pipeline = engine.MiniMaxH3ImagePipeline(heads)
+    other = engine.MiniMaxH3ImagePipeline(heads)
+    released = io.release_engine_dit_first(pipeline)
+    strict = io.H3ImageOmniBinding(FakeStrict(), heads, _sampler)
+    observe = io.H3ImageOmniBinding(None, heads, _sampler, mode="observe")
+    for binding, kw, why in (
+        (observe, {}, "only the strict loop"),
+        (strict, {"release_weights": True}, "already released"),
+    ):
+        with pytest.raises(RuntimeError, match=why):
+            io.install_h3_image_omni(pipeline, binding, released=released, **kw)
+    with pytest.raises(RuntimeError, match="not this pipeline"):
+        io.install_h3_image_omni(other, strict, released=released)
+    for p in (pipeline, other):  # nothing was bound
+        assert "forward" not in p.transformer.__dict__ and "_denoise" not in p.__dict__
+    assert engine._euler_target_step is _engine_euler
+    assert not other.transformer.proj.weight.is_meta
+    with pytest.raises(RuntimeError, match="cannot release"):
+        io.release_engine_dit_first(types.SimpleNamespace(transformer=None))
+
+
+@pytest.mark.parametrize("release", [True, False], ids=["release", "keep"])
+def test_worker_releases_the_engine_dit_before_the_strict_load(
+    engine, monkeypatch, tmp_path, release
+):
+    from rl_engine.integrations.engines.rollout.vllm import h3_image_omni_worker as wk
+
+    heads = _heads()
+    pipeline = engine.MiniMaxH3ImagePipeline(heads)
+    seen = []
+
+    def load_strict(transformer_dir, device):
+        seen.append(pipeline.transformer.proj.weight.is_meta)
+        return FakeStrict(), heads
+
+    monkeypatch.setattr(wk, "load_strict", load_strict)
+    monkeypatch.setattr(wk, "weights_digest", lambda strict: "w")
+    monkeypatch.setattr(wk, "triton_sampler", _sampler)
+    ext = wk.H3ImageOmniWorkerExtension()
+    ext.model_runner = types.SimpleNamespace(pipeline=pipeline)
+    (info,) = ext.rlk_h3_image_install(str(tmp_path), release_weights=release)
+    assert seen == [release]  # the engine DiT is already freed when the strict weights load
+    assert info["engine_heads_sha256"] == heads.artifact()["sha256"]
+    assert pipeline.transformer.proj.weight.is_meta is release
+    assert ext._handle().released == (ENGINE_DIT_BYTES if release else 0)
+    pipeline._denoise(**_request())
+    assert pipeline.transformer.engine_calls == 0
+    assert ext._handle().binding.requests[0].calls == list(range(6))
+
+
+def test_worker_refuses_before_releasing(engine, monkeypatch, tmp_path):
+    from rl_engine.integrations.engines.rollout.vllm import h3_image_omni_worker as wk
+
+    heads = _heads()
+    pipeline = engine.MiniMaxH3ImagePipeline(heads)
+    ext = wk.H3ImageOmniWorkerExtension()
+    ext.model_runner = types.SimpleNamespace(pipeline=pipeline)
+    with pytest.raises(RuntimeError, match="not a directory"):
+        ext.rlk_h3_image_install(str(tmp_path / "missing"), release_weights=True)
+    assert not pipeline.transformer.proj.weight.is_meta  # refused before anything was freed
+
+    def broken(transformer_dir, device):
+        raise OSError("unreadable shard")
+
+    monkeypatch.setattr(wk, "load_strict", broken)
+    with pytest.raises(RuntimeError, match="restart the engine"):
+        ext.rlk_h3_image_install(str(tmp_path), release_weights=True)
+    assert ext._rlk_h3_image is None
 
 
 def test_engine_heads_readback(engine):

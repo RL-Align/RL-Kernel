@@ -22,6 +22,7 @@ returns, so an error on any rank raises on every rank and no rank waits on one t
 from __future__ import annotations
 
 import functools
+import os
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -146,7 +147,9 @@ class H3ImageOmniWorkerExtension:
 
         ``mode="strict"`` runs the stack's transformer (``transformer_dir``) and sampler;
         ``mode="observe"`` keeps the engine's and records the same fields. On ``W`` ranks the
-        strict grid is ``h3_tp.make_grid(W // cp, cp)`` over the DiT world.
+        strict grid is ``h3_tp.make_grid(W // cp, cp)`` over the DiT world. With
+        ``release_weights`` the engine DiT is freed after the checks and before the strict load
+        (``release_engine_dit_first``), so the install peak is the serving footprint, not both.
         """
 
         from rl_engine.integrations.engines.rollout.vllm import h3_image_omni as io
@@ -164,6 +167,8 @@ class H3ImageOmniWorkerExtension:
                 reasons += io.check_engine_config(od_config, world=world)
             if mode == "strict" and transformer_dir is None:
                 reasons.append("strict mode needs transformer_dir")
+            elif mode == "strict" and not os.path.isdir(str(transformer_dir)):
+                reasons.append(f"transformer_dir {transformer_dir} is not a directory")
             if world % cp:
                 reasons.append(f"cp {cp} does not divide the DiT world {world}")
             if reasons:
@@ -174,6 +179,22 @@ class H3ImageOmniWorkerExtension:
             raise RuntimeError(f"rlk_h3_image_install refused on ranks {failed}; no rank changed")
 
         loaded: dict[str, Any] = {}
+        # The engine DiT is freed before the strict transformer loads, so the strict weights take
+        # its memory instead of sitting next to it (on TP4 that is its 15.4 GiB share per rank).
+        # Past this point a failure leaves an engine without its DiT: restart it.
+        first = mode == "strict" and release_weights
+
+        def release() -> int:
+            loaded["released"] = io.release_engine_dit_first(pipeline)
+            return loaded["released"].nbytes
+
+        if first:
+            _, failed = _gather(_run(release))
+            if failed:
+                raise RuntimeError(
+                    f"rlk_h3_image_install could not release the engine DiT on ranks {failed}; "
+                    "restart the engine"
+                )
 
         def load() -> None:
             device = torch.device("cuda", torch.cuda.current_device())
@@ -209,7 +230,10 @@ class H3ImageOmniWorkerExtension:
         if failed:
             loaded.clear()
             torch.cuda.empty_cache()
-            raise RuntimeError(f"rlk_h3_image_install failed on ranks {failed}; no rank changed")
+            changed = (
+                "the engine DiT is released; restart the engine" if first else "no rank changed"
+            )
+            raise RuntimeError(f"rlk_h3_image_install failed on ranks {failed}; {changed}")
 
         def bind() -> dict[str, Any]:
             handle = io.install_h3_image_omni(
@@ -217,7 +241,8 @@ class H3ImageOmniWorkerExtension:
                 loaded["binding"],
                 od_config=od_config,
                 world=world,
-                release_weights=release_weights,
+                release_weights=release_weights and not first,
+                released=loaded.get("released"),
             )
             self._rlk_h3_image = handle
             self._rlk_h3_image_info = {

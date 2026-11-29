@@ -516,13 +516,21 @@ def request_readback(req: RequestRecord) -> dict[str, Any]:
 # --- engine checks and install -------------------------------------------------------------------
 
 
-def engine_heads(transformer: torch.nn.Module, *, sealed: bool = True) -> ph.PDDHeads:
-    """The engine's fused PDD head bank as the stack reads it (sealed: the released bytes)."""
+def _fused_heads(transformer: torch.nn.Module) -> dict[str, torch.Tensor]:
+    """A CPU FP32 copy of the engine DiT's fused PDD heads."""
 
     fused = getattr(getattr(transformer, "final_layer", None), "fused_pdd_heads", None)
     if not fused:
         raise BindingRefused("the engine DiT has no fused PDD heads")
-    return ph.from_fused({k: v.detach().float().cpu() for k, v in fused.items()}, sealed=sealed)
+    if any(v.is_meta for v in fused.values()):
+        raise BindingRefused("the engine DiT's fused PDD heads were released")
+    return {k: v.detach().float().cpu() for k, v in fused.items()}
+
+
+def engine_heads(transformer: torch.nn.Module, *, sealed: bool = True) -> ph.PDDHeads:
+    """The engine's fused PDD head bank as the stack reads it (sealed: the released bytes)."""
+
+    return ph.from_fused(_fused_heads(transformer), sealed=sealed)
 
 
 def check_engine_pipeline(pipeline: Any) -> list[str]:
@@ -691,23 +699,41 @@ def install_h3_image_omni(
     od_config: Any = None,
     world: int = 1,
     release_weights: bool = False,
+    released: ReleasedDiT | None = None,
     watch_vae: bool = True,
 ) -> H3ImageOmniHandle:
-    """Bind the image loop of ``pipeline``. Every refusal is raised before any change."""
+    """Bind the image loop of ``pipeline``. Every refusal is raised before any change.
+
+    ``release_weights`` frees the engine DiT after binding. ``released`` is the record of
+    ``release_engine_dit_first``, when the DiT was freed before the strict transformer loaded; the
+    engine's heads are then read from the copy it took.
+    """
 
     reasons = check_engine_pipeline(pipeline)
     if od_config is not None:
         reasons += check_engine_config(od_config, world=world)
     if not reasons and binding.mode == "strict":
         reasons += om.check_process_world(world)
+    if released is not None:
+        if binding.mode != "strict":
+            reasons.append("the engine DiT was released: only the strict loop can serve")
+        if release_weights:
+            reasons.append("the engine DiT was already released (release_engine_dit_first)")
+        if released.transformer is not pipeline.transformer:
+            reasons.append("the released DiT is not this pipeline's transformer")
     if reasons:
         raise RuntimeError("cannot bind the H3-Image rollout: " + "; ".join(reasons))
     transformer = pipeline.transformer
     module = sys.modules[type(pipeline).__module__]
-    heads = engine_heads(transformer, sealed=binding.heads.sealed)
+    if released is None:
+        heads = engine_heads(transformer, sealed=binding.heads.sealed)
+    else:
+        heads = ph.from_fused(released.fused_heads, sealed=binding.heads.sealed)
     handle = H3ImageOmniHandle(
         pipeline, binding, module, engine_heads_sha256=heads.artifact()["sha256"]
     )
+    if released is not None:
+        handle.released = released.nbytes
     original_denoise = pipeline._denoise
     binding.engine_forward = transformer.forward
     binding.engine_step = module._euler_target_step
@@ -756,3 +782,34 @@ def release_engine_dit(
                     else empty
                 )
     return freed
+
+
+@dataclass(frozen=True)
+class ReleasedDiT:
+    """The engine DiT freed before the strict transformer loads (``release_engine_dit_first``)."""
+
+    transformer: torch.nn.Module
+    fused_heads: dict[str, torch.Tensor]  # CPU FP32 copy, read before the release
+    nbytes: int
+
+
+def release_engine_dit_first(
+    pipeline: Any, *, keep: tuple[str, ...] = KEEP_ON_RELEASE
+) -> ReleasedDiT:
+    """Copy the engine's fused PDD heads to the CPU, then free its DiT (``release_engine_dit``).
+
+    Run before the strict transformer loads, so that the strict weights take the engine DiT's
+    memory instead of sitting next to it during the install. The engine cannot run its own DiT
+    afterwards: bind the strict loop with ``install_h3_image_omni(..., released=...)``, or restart
+    the engine. Refused, with nothing freed, if the pipeline is not the validated engine.
+    """
+
+    reasons = check_engine_pipeline(pipeline)
+    if reasons:
+        raise RuntimeError("cannot release the engine DiT: " + "; ".join(reasons))
+    transformer = pipeline.transformer
+    fused = _fused_heads(transformer)
+    nbytes = release_engine_dit(transformer, keep)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return ReleasedDiT(transformer, fused, nbytes)
