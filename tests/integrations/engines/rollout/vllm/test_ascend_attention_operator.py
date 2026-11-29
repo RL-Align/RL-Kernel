@@ -130,6 +130,29 @@ def test_npu_attention_calls_reshape_and_cache_then_dense_op(monkeypatch):
     assert operator._last_provenance["dense_kv_materialized"] is True
 
 
+def test_host_int_list_prefers_cpu_and_rejects_device_only():
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),  # CPU
+        seq_lens_list=[1],
+    )
+    assert VllmAttentionOperator._host_int_list(
+        metadata, "query_start_loc_cpu", "query_start_loc"
+    ) == [0, 1]
+    assert VllmAttentionOperator._host_int_list(
+        metadata, "seq_lens_cpu", list_attr="seq_lens_list"
+    ) == [1]
+
+    device_only = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+    )
+    # Simulate a non-CPU device type without needing a real NPU/CUDA tensor.
+    device_only.query_start_loc = device_only.query_start_loc.to("meta")
+    with pytest.raises(RuntimeError, match="host-side schedule metadata"):
+        VllmAttentionOperator._host_int_list(
+            device_only, "_rlk_query_start_loc_cpu", "query_start_loc"
+        )
+
+
 def test_npu_attention_rejects_tp_greater_than_one(monkeypatch):
     monkeypatch.setattr(vllm_operators, "_npu_available", lambda: True)
     monkeypatch.setattr(
