@@ -166,6 +166,44 @@ def test_bind_swaps_the_forward_and_restores_it():
     assert selections[0] is kwargs["video_indices"] and selections[1] is kwargs["audio_indices"]
 
 
+@pytest.mark.parametrize("bind_pack", [False, True], ids=["select_only", "pack_and_select"])
+def test_stage_parts_run_the_ops_bind_installed(bind_pack):
+    """A pipeline stage takes the bound scatter and selection from the model, not the provider's."""
+
+    from rl_engine.validation.models import h3_pipeline as hpp
+
+    selections = []
+
+    def select(x, index, *, dim, unique_indices):
+        assert dim == 1 and unique_indices is True
+        selections.append(index)
+        return NativeIndexSelectOp()(x, index, dim=dim, unique_indices=unique_indices)
+
+    if hpf.forward_source_sha256(MODEL) not in hpf.KNOWN_FORWARDS:
+        pytest.skip("unknown provider forward")
+    model = _Model()
+    model.__class__ = type("_Staged", (MODEL,), {})
+    pack = NativePackedIndexCopyOp() if bind_pack else None
+
+    def staged(self, video, audio, text, **kwargs):
+        kwargs.pop("return_dict")
+        inputs = dict(hidden_states=video, audio_hidden_states=audio, encoder_hidden_states=text)
+        inputs.update(kwargs)
+        parts = hpp.stage_parts(self)
+        hidden_states, temb, adaln_indices, rotary_emb = parts.embed(self, inputs)
+        hidden_states = hpf.run_blocks(
+            self, self.transformer_blocks, hidden_states, temb, adaln_indices, rotary_emb
+        )
+        return parts.head(self, hidden_states, temb, inputs)
+
+    with hpf.bind(model, pack, select=select):
+        got = _run(staged, model)
+    assert len(selections) == 2
+    want = _run(inspect.unwrap(MODEL.forward), model)
+    for a, b in zip(got, want, strict=True):
+        assert _bitwise(a, b)
+
+
 def test_bind_refuses_an_unknown_forward_and_changes_nothing():
     class Other(MODEL):
         def forward(self, *args, **kwargs):
