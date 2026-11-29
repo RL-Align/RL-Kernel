@@ -101,6 +101,7 @@ def test_graph_is_well_formed():
         "h3_rmsnorm",
         "adaln_gate_residual",
         "h3_qkv_gemm",
+        "h3_qk_rmsnorm_d128",
         "h3_mm_rope_3axis_partial",
         "h3_full_attention",
         *h3_block.GEMM_ROWS.values(),
@@ -148,8 +149,8 @@ DECLARED_BINDINGS = {
     "q_proj": ("h3_qkv_gemm", "row"),
     "k_proj": ("h3_qkv_gemm", "row"),
     "v_proj": ("h3_qkv_gemm", "row"),
-    "q_norm": ("h3_qk_rmsnorm_d128", "interim"),
-    "k_norm": ("h3_qk_rmsnorm_d128", "interim"),
+    "q_norm": ("h3_qk_rmsnorm_d128", "row"),
+    "k_norm": ("h3_qk_rmsnorm_d128", "row"),
     "rope_q": ("h3_mm_rope_3axis_partial", "row"),
     "rope_k": ("h3_mm_rope_3axis_partial", "row"),
     "attention": ("h3_full_attention", "row"),
@@ -191,6 +192,30 @@ def test_bindings_report_the_operators_that_ran():
     assert interim["attention"].backend == h3_block.INTERIM_ATTENTION
     others = set(h3_block.NODE_NAMES) - {*h3_block.GEMM_ROWS, "attention"}
     assert all(interim[n] == static[n] for n in others)
+
+
+def test_bindings_report_a_qk_norm_that_fell_back_to_the_reference():
+    """A Q/K norm the registry resolved to the PyTorch reference is reported as ``reference``."""
+    from rl_engine.reference.minimax_h3.qk_rmsnorm import NativeH3QKRMSNormOp
+
+    ops = _Ops()
+    ops.qk_norm = NativeH3QKRMSNormOp()
+    bound = h3_block.bindings(ops)
+    for name in h3_block.HEAD_NORM_NODES:
+        assert bound[name] == h3_block.Binding(
+            "h3_qk_rmsnorm_d128", "reference", "NativeH3QKRMSNormOp.forward"
+        )
+    static = h3_block.bindings(None)
+    others = set(h3_block.NODE_NAMES) - set(h3_block.HEAD_NORM_NODES)
+    assert all(bound[n] == h3_block.bindings(_Ops())[n] for n in others)
+    assert all(static[n].status == "row" for n in h3_block.HEAD_NORM_NODES)
+
+    class _CudaRow:  # stands in for the loaded CUDA row: same class name as the declared backend
+        pass
+
+    _CudaRow.__name__ = "H3QKRMSNormCudaOp"
+    ops.qk_norm = _CudaRow()
+    assert all(h3_block.bindings(ops)[n] == static[n] for n in h3_block.HEAD_NORM_NODES)
 
 
 def test_interim_gemm_ops_open_no_session():

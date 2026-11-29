@@ -21,11 +21,17 @@ at S = 264, 925 and 3160:
 - **Accuracy.** The block output is exactly as close to the FP32 golden as diffusers' (relative
   error 5.2e-3 / 7.9e-3 / 9.0e-3).
 
-The current graph uses the AdaLN projection, modulated RMSNorm, gate residual, fused QKV,
-and registered partial MM-RoPE operators. Attention and the three GEMM projections use their
-row operators where supported. The bindings table below gives the conditions for each.
-An earlier A6000 run with Triton MM-RoPE passed the isolated RoPE forward checks and the
-block backward test. The block forward tests in that run reported RMSNorm differences.
+Twelve of the 17 nodes are bound to their row operators wherever the CUDA extension loads (AdaLN projection,
+modulated RMSNorm for `norm1` / `norm2`, the three Q/K/V projections, the per-head RMSNorm of Q and
+K, the registered partial MM-RoPE of Q and K, gate residual for the two residual nodes). Attention
+adds one where `H3FullAttentionOp` is built, and `o_proj`, `ffn_gate_up` and `ffn_down` add three on
+SM90 with the GEMM rows. The other one to five nodes use **interim** deterministic operators until
+their own rows land (SwiGLU, and attention and the three GEMMs where their rows do not run);
+`bindings(ops)` reports per node what a run used (see Graph and Bindings). The block-level promises
+above hold with whatever a node is bound to. Speed and the exact rounding of interim nodes belong to
+those operators, not to this row. An earlier A6000 run with Triton MM-RoPE passed the isolated RoPE
+forward checks and the block backward test. The block forward tests in that run reported RMSNorm
+differences.
 
 ## Entry Point
 
@@ -57,7 +63,7 @@ python tools/validation/models/plot_h3_block.py report.json
 | `adaln_projection` | `adaln_projection_3mod` | **row**: `H3AdaLNProjectionCudaOp` (registry) |
 | `norm1`, `norm2` | `h3_rmsnorm` | **row**: `H3RMSNormCudaOp.forward_modulated` (registry) |
 | `q_proj`, `k_proj`, `v_proj` | `h3_qkv_gemm` | **row**: `H3QKVGemmCudaOp`, one fused call (registry) |
-| `q_norm`, `k_norm` | `h3_qk_rmsnorm_d128` | interim: `H3RMSNormCudaOp.forward` on the 128-wide heads |
+| `q_norm`, `k_norm` | `h3_qk_rmsnorm_d128` | **row**: `H3QKRMSNormCudaOp` (registry; **reference** `NativeH3QKRMSNormOp` where the CUDA row does not load) |
 | `rope_q`, `rope_k` | `h3_mm_rope_3axis_partial` | **row**, resolved by the registry. Both nodes report `TritonH3MMRoPEOp` on validated CUDA runs or `NativeH3MMRoPEOp` on fallback. |
 | `attention` | `h3_full_attention` | **row**: `H3FullAttentionOp` (#553); interim `DeterministicAttentionOp(causal=False)` when its extension is missing |
 | `o_proj` | `h3_attention_o_gemm` | **row** on SM90: `H3AttentionOGemmOp` (#554); interim elsewhere |
@@ -222,9 +228,12 @@ RL_KERNEL_H3_WEIGHTS=<dir> CUDA_VISIBLE_DEVICES=0,1 python -m pytest tests/model
 
 - **Single platform.** CUDA only. `DeterministicAttentionOp` and the Triton GEMM also build for
   ROCm, but the block has not been run there.
-- **Interim nodes.** Q/K head normalization and SwiGLU always use interim operators here.
-  Attention and the three GEMM projections can also use interim operators depending on the device
-  and available extensions. Each report records which implementation ran.
+- **Interim nodes.** One to seven of the 17 nodes are not bound to a row operator: SwiGLU (interim)
+  always; attention without `H3FullAttentionOp` and `o_proj`, `ffn_gate_up` and `ffn_down` off SM90
+  (interim), and these four also wherever `CandidateOps(attention="interim")` /
+  `CandidateOps(gemm_rows="interim")` selects the interim operators; `q_norm` and `k_norm`
+  (reference, `NativeH3QKRMSNormOp`) where the CUDA Q/K row does not load. Their speed and rounding
+  are not the owning rows' final ones. Each report records which implementation ran.
 - **Stand-in inputs.** The block input is a seeded stand-in and `temb` is the provider's.
   Real packed projections arrive with the input-projection rows.
 - **Not covered here.** Block 0 only (`ws1_full_h3_transformer` covers 50 blocks and the refiner),

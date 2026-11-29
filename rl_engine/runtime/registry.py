@@ -299,6 +299,10 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     )
     PYTORCH_H3_RMSNORM = "rl_engine.reference.minimax_h3.rmsnorm.NativeH3RMSNormOp"
     CUDA_H3_RMSNORM = "rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm.H3RMSNormCudaOp"
+    PYTORCH_H3_QK_RMSNORM = "rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp"
+    CUDA_H3_QK_RMSNORM = (
+        "rl_engine.backends.cuda.model_specific.minimax_h3.qk_rmsnorm.H3QKRMSNormCudaOp"
+    )
     PYTORCH_H3_MM_ROPE = "rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp"
     TRITON_H3_MM_ROPE = "rl_engine.backends.shared.triton.rope.h3_mm_rope.TritonH3MMRoPEOp"
     PYTORCH_H3_GATE_RESIDUAL = "rl_engine.reference.minimax_h3.gate_residual.NativeH3GateResidualOp"
@@ -1158,6 +1162,10 @@ class KernelRegistry:
                     OpBackend.PYTORCH_H3_ADALN_ROW_GATHER,
                 ],
                 "h3_rmsnorm": [OpBackend.CUDA_H3_RMSNORM, OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [
+                    OpBackend.CUDA_H3_QK_RMSNORM,
+                    OpBackend.PYTORCH_H3_QK_RMSNORM,
+                ],
                 "h3_mm_rope_3axis_partial": [
                     OpBackend.TRITON_H3_MM_ROPE,
                     OpBackend.PYTORCH_H3_MM_ROPE,
@@ -1224,6 +1232,7 @@ class KernelRegistry:
                 "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
                 "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
                 "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
                 # ROCm uses the reference until this Triton path is qualified there.
                 "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
                 "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
@@ -1295,6 +1304,7 @@ class KernelRegistry:
                 "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
                 "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
                 "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
                 "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
                 "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
                 "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
@@ -1339,6 +1349,7 @@ class KernelRegistry:
                 "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
                 "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
                 "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
+                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
                 "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
                 "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
                 "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
