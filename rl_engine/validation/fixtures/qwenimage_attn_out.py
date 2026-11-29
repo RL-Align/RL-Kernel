@@ -13,13 +13,8 @@ from rl_engine.validation.fixtures.qwenimage_qkv import (
 from rl_engine.validation.fixtures.qwenimage_qkv import qkv_workload_rows as attn_out_workload_rows
 
 
-def make_attn_out_workload(name, dtype, device, seed=386):
-    """Construct both output-projection inputs; no attention or model weights run.
-
-    Reuse the QKV suite's geometry and row-layout helpers. Values represent the
-    flattened [24,128] head axis after joint attention, with independent image
-    and text output-projection parameters and a complete upstream gradient.
-    """
+def make_projection_workload(name, dtype, device, seed, make_parameters, shape_key, input_scope):
+    """Build seeded image/text inputs, logical row keys and per-stream parameters."""
     spec = ATTN_OUT_WORKLOADS[name]
     generator = torch.Generator(device="cpu").manual_seed(seed)
 
@@ -50,8 +45,7 @@ def make_attn_out_workload(name, dtype, device, seed=386):
             "x": x,
             "grad": grad,
             "keys": keys,
-            "weight": rand((HIDDEN, HIDDEN), HIDDEN**-0.5),
-            "bias": rand((HIDDEN,), 0.1),
+            **make_parameters(rand),
         }
     return {
         "streams": streams,
@@ -65,11 +59,28 @@ def make_attn_out_workload(name, dtype, device, seed=386):
             "cfg_branches": branches,
             "positive_lengths": list(spec.positive_lengths),
             "negative_lengths": list(spec.negative_lengths),
-            "image_attn_out_shape": list(streams["image"]["x"].shape),
-            "text_attn_out_shape": list(streams["text"]["x"].shape),
-            "input_scope": "seeded attention-exit values at model-derived token layouts",
+            f"image_{shape_key}_shape": list(streams["image"]["x"].shape),
+            f"text_{shape_key}_shape": list(streams["text"]["x"].shape),
+            "input_scope": input_scope,
         },
     }
+
+
+def make_attn_out_workload(name, dtype, device, seed=386):
+    """Construct seeded attention-exit inputs and independent output-projection weights."""
+
+    def parameters(rand):
+        return {"weight": rand((HIDDEN, HIDDEN), HIDDEN**-0.5), "bias": rand((HIDDEN,), 0.1)}
+
+    return make_projection_workload(
+        name,
+        dtype,
+        device,
+        seed,
+        parameters,
+        "attn_out",
+        "seeded attention-exit values at model-derived token layouts",
+    )
 
 
 __all__ = [
@@ -78,4 +89,5 @@ __all__ = [
     "attn_out_workload_rows",
     "canonical_attn_out_indices",
     "make_attn_out_workload",
+    "make_projection_workload",
 ]
