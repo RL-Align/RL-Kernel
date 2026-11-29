@@ -23,12 +23,7 @@ def wo_b_row_partition(hidden, columns, tp, rank):
 
 
 def bind_original_input_projection(attention, checkpoint_file, layer):
-    """Replace the replicated fused wq_a|wkv GEMM with the actor's two original projections.
-
-    vLLM's gfx942 path runs this GEMM through AITER bpreshuffle, whose kernel is picked
-    from tuned (gfx, cu_num, M, N, K) rows; on cu_num=80 those rows switch between
-    triton/CK/asm/opus kernels by M and break parity with the actor's fixed CK no-split-K.
-    """
+    """Pin fused wq_a|wkv to the actor's two CheckpointFP8Linear projections (CK no-split-K)."""
     import torch
     from safetensors import safe_open
 
@@ -108,12 +103,8 @@ def bind_original_group_projection(attention, checkpoint, layer, observer=None):
         if scale_source.get_shape() != [rows // 128, columns // 128]:
             raise ValueError("original wo_a scale geometry differs")
         start = rank * local_rows
-        # Read only this rank's original groups; never place a full model copy on each rank.
         weight = weight_source[start : start + local_rows].to(device)
         scale = scale_source[start // 128 : (start + local_rows) // 128].to(device)
-        # This rank's H/TP original wo_b rows with the FULL K (all rows at TP1), so every
-        # output element is accumulated exactly as in the TP1 actor. TP1 must not fall
-        # back to vLLM's cu_num-tuned bpreshuffle GEMM either.
         b_prefix = f"layers.{layer}.attn.wo_b"
         b_weight = source.get_slice(b_prefix + ".weight")
         b_scale = source.get_slice(b_prefix + ".scale")
