@@ -36,12 +36,16 @@ class Grid:
     cp_group: Any = None
     # "interim": the block's DeterministicAttentionOp (Ulysses only; its dK/dV is one GEMM, not a
     # chain a ring could continue). "h3_full": the H3 full-attention kernels (#553), which both
-    # Ulysses and the ring (``cp_mode="ring"``, any CP size) reproduce bitwise.
+    # Ulysses and the ring (``cp_mode="ring"``, any CP size) reproduce bitwise. "fa4":
+    # FlashAttention 4 with its deterministic backward (``fa4_attention``; Ulysses only, fast).
     attention: str = "interim"
     cp_mode: str = "ulysses"
 
     def seq_shard(self, length: int) -> par.SeqShard:
         return par.SeqShard(length, self.cp, self.cp_rank)
+
+
+ATTENTIONS = ("interim", "h3_full", "fa4")
 
 
 def check_ulysses_heads(tp: int, cp: int, *, attention: str, cp_mode: str) -> None:
@@ -55,7 +59,7 @@ def check_ulysses_heads(tp: int, cp: int, *, attention: str, cp_mode: str) -> No
     if cp == 1 or cp_mode != "ulysses":
         return
     local = par.HEADS // tp
-    if attention == "h3_full":
+    if attention in ("h3_full", "fa4"):
         from rl_engine.backends.cuda.model_specific.minimax_h3.ring_attention import LEGAL_HEADS
 
         if local % cp or local // cp not in LEGAL_HEADS:
@@ -87,10 +91,13 @@ def make_grid(
     from rl_engine.distributed.algorithms.collectives import DeterministicCollective
     from rl_engine.distributed.algorithms.hierarchical import HierarchicalCollective
 
-    if attention not in ("interim", "h3_full") or cp_mode not in ("ulysses", "ring"):
+    if attention not in ATTENTIONS or cp_mode not in ("ulysses", "ring"):
         raise ValueError(f"unknown attention {attention!r} or cp_mode {cp_mode!r}")
     if cp_mode == "ring" and attention != "h3_full":
-        raise ValueError("the ring continues the H3 kernels' dK/dV chain: use attention='h3_full'")
+        raise ValueError(
+            "the ring continues the H3 kernels' dK/dV chain: use attention='h3_full' "
+            "(attention='fa4' runs with cp_mode='ulysses')"
+        )
     check_ulysses_heads(tp, cp, attention=attention, cp_mode=cp_mode)
     world, rank = dist.get_world_size(), dist.get_rank()
     if world != tp * cp:
@@ -328,7 +335,13 @@ def run_tp_block_rows(
     from rl_engine.validation.models import h3_provider as prov
 
     q, k = prov.provider_apply_rotary(q, cos, sin), prov.provider_apply_rotary(k, cos, sin)
-    if grid.attention == "h3_full":
+    if grid.attention == "fa4":
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention as fa4
+
+        if grid.cp > 1 and grid.cp_mode != "ulysses":
+            raise ValueError("attention='fa4' runs with cp_mode='ulysses'")
+        attn = par.ulysses_attention(q, k, heads(v), fa4.attention, shard, grid.cp_group)
+    elif grid.attention == "h3_full":
         from rl_engine.backends.cuda.model_specific.minimax_h3 import ring_attention as ring
 
         if grid.cp_mode == "ring":

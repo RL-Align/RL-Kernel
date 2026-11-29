@@ -47,6 +47,7 @@ from typing import Any
 import torch
 
 CONTRACT = "h3-omni-rollout-v1"
+ROLLOUT_ATTENTIONS = ("h3_full", "fa4")  # the grid attentions an actor can run (h3_tp.ATTENTIONS)
 
 # vLLM-Omni 6039984e ``MiniMaxH3DiTModel.forward``'s keyword contract.
 KNOWN_KWARGS = frozenset(
@@ -376,8 +377,11 @@ class H3OmniModelBinding:
     def __post_init__(self) -> None:
         if self.grid.cp != 1:
             raise ValueError("the rollout grid is TP only (cp == 1)")
-        if self.grid.attention != "h3_full":
-            raise ValueError("the rollout runs the actor's attention: Grid(attention='h3_full')")
+        if self.grid.attention not in ROLLOUT_ATTENTIONS:
+            raise ValueError(
+                f"the rollout runs the actor's attention, one of {ROLLOUT_ATTENTIONS}: "
+                f"got Grid(attention={self.grid.attention!r})"
+            )
 
     def forward(self, *, pdd_step: Any = None, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         from rl_engine.validation.models import h3_lora
@@ -613,8 +617,19 @@ def grid_collective_staging_bytes(tp: int) -> int:
     )
 
 
-def tp_grid_from_group(group: Any, tp_rank: int, tp: int, device: Any = None):
-    """``h3_tp.Grid(tp, 1)`` on an existing TP process group (vLLM's), with #701's collective."""
+def tp_grid_from_group(
+    group: Any, tp_rank: int, tp: int, device: Any = None, attention: str = "h3_full"
+):
+    """``h3_tp.Grid(tp, 1)`` on an existing TP process group (vLLM's), with #701's collective.
+
+    ``attention`` is the actor's (``h3_full``, #553, or ``fa4``): the rollout's DiT calls equal the
+    training forward only if both run the same one.
+    """
+
+    if attention not in ROLLOUT_ATTENTIONS:
+        raise ValueError(
+            f"rollout attention must be one of {ROLLOUT_ATTENTIONS}, got {attention!r}"
+        )
 
     from rl_engine.distributed.algorithms.collectives import DeterministicCollective
     from rl_engine.validation.models import h3_tp
@@ -623,4 +638,5 @@ def tp_grid_from_group(group: Any, tp_rank: int, tp: int, device: Any = None):
     if tp > 1:
         device = torch.cuda.current_device() if device is None else device
         collective = DeterministicCollective(group, device, max_size_bytes=GRID_COLLECTIVE_BYTES)
-    return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, "h3_full", "ring")
+    cp_mode = "ring" if attention == "h3_full" else "ulysses"  # cp == 1: no CP exchange either way
+    return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, attention, cp_mode)
