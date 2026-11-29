@@ -720,6 +720,36 @@ steps and 810 over all 100 steps of `D41G`. Graphs cut `gen` 3.1x and the step 2
 steps took 4.9 h. Graphs are captured lazily, once per bucket and rank (about 10 small
 buckets recaptured once more in the first 9 steps), not per rollout.
 
+**Four-way comparison against native verl (owner's plan, 8 x H200, 100 steps each,
+2026-11-28 / 29).** Means per step; mismatch is `training/rollout_logprobs_mismatch_count`.
+
+| Run | Model | Workload | Mismatch per step | step (s) | gen (s) | update_actor (s) |
+|---|---|---|---|---|---|---|
+| Native DSv4.1 (verl, NeMo Automodel) | DSv4.1, first 8 layers | W41 | 523k mean, never 0 | 110 | 50 | 47 |
+| Ours DSv4.1 (`D41G`) | DSv4.1, 40 layers | W41 | 0 at all 100 | 175 | 133 | 28 |
+| Native DSv4 (`BL2`, verl #7483) | DSv4, 43 layers | W7 | 616k mean (344k to 1.01M), never 0 | 228 | 132 | 57 |
+| Ours DSv4 (`E3`, graphs) | DSv4, 43 layers | W7 | 0 at all 100 | 296 | 233 | 45 |
+
+- Native DSv4.1 cannot hold 40 layers: Automodel dequantizes the experts to BF16 (about
+  1087 GB); the 8-layer cut already peaks at 100 GB per GPU. The cut model cannot generate
+  (every response hits 2048 tokens, reward -2), so that row is a mismatch reference only.
+- BL2 against E3 (same workload, 32 x 16, responses <= 4096; validation greedy on 960 rows,
+  AIME 2024 repeated 32 times):
+  - Training: BL2's entropy drifts 0.46 to 2.22 (means of the first and last 10 steps) and
+    its reward 0.40 to 0.28; E3's entropy stays 0.32 to 0.29, reward 0.52 to 0.58.
+  - Validation: BL2 0.61 to 0.65 (minimum 0.56); E3 0.63 to 0.80. E3's scores are all
+    multiples of 1/30, because the 32 copies of each problem decode to the same bytes;
+    BL2's are not (0.6125), so its greedy decode depends on the batch.
+  - Speed: the step is 1.3x BL2's. `gen` is 1.77x (0.37 against 0.22 ms per token, mean
+    responses 1250 and 1214); the actor side is faster (`update_actor` 45 against 57 s,
+    `old_log_prob` 14 against 26 s). Validation took 423 against 296 s. 100 steps: 9.4 h
+    against 7.1 h with validation. The `gen` gap is the open performance work of the DSv4
+    doc (10.3): the EP exchange, the unmerged adapters' small kernels, the decode-size
+    expert GEMM.
+- Logs on cluster u4478697: `outputs/{bl2_L43_100,e3_L43_100}/` and the native DSv4.1 run
+  under `jobs/dsv41_native/`. Earlier BL2 / E3 attempts of 2026-11-28 ran the 4-layer cut
+  (`experiments.sh` set `LAYERS` after sourcing `env.sh`, fixed in `1130b16d`) and are void.
+
 ## 11. Memory and performance expectations
 
 Estimates from dimensions. Nothing here is measured.
@@ -780,7 +810,7 @@ Progress (2026-11-25, 1 x H100; `tests/ops/{mhc,compressor,engram,topk}`,
 | 5 / recompute | `forward_train(recompute=True)`: per layer, autograd keeps the input streams and the carried pre and reruns the layer in the backward; a KV source's recompute function also returns the group handle, so the rerun backpropagates the group's summed entry gradient. Same forward bytes, gradients within the attention backward's atomics (cosine > 0.999); held activations 1116 to 136 MiB on the toy model at 400 tokens |
 | Gate | `scripts/check_dsv41_layerwise_gate.py`: rollout (staggered arrivals, chunked prefill, decode beside prefill) against the actor's packed prefill and the training forward, every layer byte-identical, LoRA rank 16. Toy model PASS; the release, all 40 layers (2026-11-26, 4 x H200, EP 4, Engram tables mapped from the shards, 2108 tokens): PASS, 0 differing tokens at every layer, final hidden and log-probs identical; loads in 20 s |
 | 8 (plugin) | vLLM rollout plugin on vLLM main `3f86db3` in `rlk41` (10.1): toy gate PASS (eager, 1 GPU, LoRA); decode CUDA graphs (2026-11-27), graph gate PASS |
-| 8 (verl) | `rlkernel` engine on DSv4.1 + adapter sync (10.1): verl GRPO mismatch 0 on the toy (2 GPUs) and the release (8 x H200, 2 steps), 2026-11-27; `D41G` (graphs) mismatch 0 at all 100 steps, 175 s per step, 2026-11-28 |
+| 8 (verl) | `rlkernel` engine on DSv4.1 + adapter sync (10.1): verl GRPO mismatch 0 on the toy (2 GPUs) and the release (8 x H200, 2 steps), 2026-11-27; `D41G` (graphs) mismatch 0 at all 100 steps, 175 s per step, 2026-11-28; four-way comparison with native verl done (10.1), 2026-11-29 |
 | Not started | layer-staged SWA (9), prefix-cache replay |
 
 Step 9 comes after a green gate on purpose: it changes which rows are computed and no

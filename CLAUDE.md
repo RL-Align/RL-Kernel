@@ -156,8 +156,11 @@ ratios 1 / 2, Engram gate, q-RoPE without q-norm). Facts that cost time:
 - Comparison plan (owner, 2026-11-27): native verl DSv4.1 (NeMo Automodel engine; Megatron
   DSv4.1 support is not public; layer-cut model, it cannot fit 40 layers on 8 x H200), ours
   DSv4.1 (40 layers, `experiments.sh D41`), then native DSv4 (BL2) and ours DSv4 (E3), 100
-  steps each, measuring the mismatch count and the runtime. verl PR 8403 (Megatron Lite,
-  bitwise) needs SM100 (MegaMoE, UMMA backward): not runnable on H200.
+  steps each, measuring the mismatch count and the runtime. Done 2026-11-29 (design doc
+  10.1): ours 0 at every step in both models; native DSv4.1 (8-layer cut) 523k and BL2 616k
+  mismatched tokens per step. Steps: D41G 175 s; E3 296 s against BL2's 228 s, all in `gen`
+  (1.77x per token; our actor side is faster). BL2's entropy drifts to 2.2, E3's stays 0.3.
+  verl PR 8403 (Megatron Lite, bitwise) needs SM100 (MegaMoE, UMMA backward): not runnable on H200.
 
 ## This cluster (pinghsieh-rsv1)
 

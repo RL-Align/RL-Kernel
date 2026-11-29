@@ -723,8 +723,11 @@ Open, needs the multi-GPU machine:
       layers (2026-11-20 / 21): the guide is `scripts/verl_e2e_lora/README.md`, the runs
       `experiments.sh` (README section 8 has the numbers). rlkernel bitwise at every step
       (E2 100 steps at 32 x 8, E3 100 steps at 32 x 16 with responses up to 4096); the
-      baseline runs (BL2, 50 steps). Open: our decode step is about 2.5x the baseline's
-      (BI about 30 of the 50 ms); the profile and the directions are in section 10.3.
+      baseline runs (BL2, 50 steps). Rerun at 100 steps each after the NCCL fix
+      (2026-11-28 / 29, DSv4.1 doc 10.1): E3 0 at all 100, BL2 344k to 1.01M per step;
+      step 296 against 228 s, `gen` 1.77x per token. Open: our decode step is about 2.5x
+      the baseline's (BI about 30 of the 50 ms); the profile and the directions are in
+      section 10.3.
 - [x] The rollout's BI-off switch for the ablation (section 10; rollout side only, the
       actor's kernels have no non-invariant variant). In the 8-GPU guide as `run.sh ablation`.
       Full model (A3, 30 steps of E3's workload): decode step 56 against E3's 84 ms, 156k to
