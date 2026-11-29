@@ -180,7 +180,17 @@ gradients of the stage's blocks (and of the LoRA), with `--train-time-embedder` 
 the default CUDA backward of that gather does not repeat, so the single-GPU run differs from itself), and on rank 0 that the stages hold every block exactly once. `--inject` (a block's row) and
 `--inject-handoff BLOCK:ROW[:grad][:wire]` are the negative controls.
 
-The tool sets `NCCL_RUNTIME_CONNECT=0` for `--pp > 1` unless it is already set (`pipe.set_nccl_env`, recorded
+**Training step.** `H3GridActor(pipeline=layout)` (`h3-grid-train-v1`) is one stage of the LoRA training step:
+tensors keep their global block names, the refiner LoRA is on the first stage (whose ranks alone
+exchange its gradients), `forward_backward_many` pipelines the passes of an optimizer step and returns the
+losses and outputs on every rank, the exact clip counts over all stages, and a checkpoint names its stage.
+`export` gathers every stage's blocks to the first stage, checks every tensor's digest, and replaces the
+files the rollout reads (`cp<c>/rank<t>.pt`, all 50 blocks, unchanged format) only after every file was
+written and read back and the replicas agree. The replacement is one rename per file, so a failure
+between two renames can leave files of two steps; every rank raises then.
+`tools/validation/models/h3_grid_train_step.py --pp P` is G5 on a pipeline.
+
+Both tools set `NCCL_RUNTIME_CONNECT=0` for `--pp > 1` unless it is already set (`pipe.set_nccl_env`, recorded
 as `nccl_env` in the report). By default NCCL connects a pair at its first send, and with PXN a cross-node send
 of a column of more than two ranks is relayed through a third rank of the column on the sender's node. NCCL
 2.29.7 deadlocks at the first such send in the reverse direction (the library's backward warm-up): PP4 x TP2
