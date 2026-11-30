@@ -92,10 +92,12 @@ def test_whole_head_weight_columns_and_replicated_bias(world):
     shards = []
     for rank in range(world):
         local, local_bias = shard_attn_out_parameters(weight, bias, tp_world=world, tp_rank=rank)
+        assert local.untyped_storage().data_ptr() != weight.untyped_storage().data_ptr()
+        assert local_bias.data_ptr() != bias.data_ptr()
         heads = torch.arange(rank * (24 // world), (rank + 1) * (24 // world))
         expected = (heads[:, None] * 128 + torch.arange(128)).flatten().float()
         assert torch.equal(local[0], expected)
-        assert local_bias is bias
+        assert torch.equal(local_bias, bias)
         shards.append(local[0])
     assert torch.equal(torch.cat(shards), torch.arange(HIDDEN).float())
 

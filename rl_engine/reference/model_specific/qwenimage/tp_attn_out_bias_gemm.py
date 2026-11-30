@@ -36,7 +36,12 @@ def shard_attn_out_parameters(weight, bias, *, tp_world, tp_rank):
     validate_attn_out(weight.new_empty((1, HIDDEN)), weight, bias)
     tensor_parallel.validate_tp_rank(tp_world, tp_rank)
     width = HIDDEN // tp_world
-    return weight[:, tp_rank * width : (tp_rank + 1) * width].contiguous(), bias
+    return (
+        weight[:, tp_rank * width : (tp_rank + 1) * width].clone(
+            memory_format=torch.contiguous_format
+        ),
+        None if bias is None else bias.clone(),
+    )
 
 
 class QwenImageTPAttnOutBiasGemmReference(NativeAttnOutBiasGemmOp):
