@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
@@ -407,6 +408,40 @@ def test_all_ranks_reject_divergent_installed_replicas(monkeypatch, kind, tp):
 
     with ThreadPoolExecutor(max_workers=tp) as executor:
         list(executor.map(verify, range(tp)))
+
+
+@pytest.mark.parametrize("rollout_tp", [1, 2])
+def test_distributed_publication_reads_each_trainer_tensor_once(monkeypatch, rollout_tp):
+    _ThreadRanks(monkeypatch)
+    base, _, policy = _golden()
+    shards = [
+        {name: spec.shard(base[name], rank, 2).clone() for name, spec in policy.shard_specs.items()}
+        for rank in range(2)
+    ]
+    reads, lock = Counter(), Lock()
+    original = sync._distributed_tensor
+
+    def counting(group, policy, name, *args, **kwargs):
+        with lock:
+            reads[group.rank, name] += 1
+        return original(group, policy, name, *args, **kwargs)
+
+    monkeypatch.setattr(sync, "_distributed_tensor", counting)
+    publishers = {r: LocalTensorCopyBridge() for r in range(rollout_tp)}
+
+    def publish(rank):
+        return sync.CrossTPWeightSyncCoordinator(policy).publish_distributed(
+            shards[rank],
+            publishers if rank == 0 else None,
+            group=rank,
+            weight_version=1,
+            rollout_tp=rollout_tp,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        manifests, _ = list(executor.map(publish, range(2)))
+    assert reads == {(rank, name): 1 for rank in range(2) for name in policy.shard_specs}
+    assert set(manifests) == set(range(rollout_tp))
 
 
 def test_point_to_point_uses_global_ranks_with_torch_2_4_signatures(monkeypatch):

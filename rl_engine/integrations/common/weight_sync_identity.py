@@ -317,16 +317,24 @@ def _local_parts(
     return parts, _sharded_digest(spec, parts)
 
 
-def _local_records(
+def _check_local_ranks(
     policy: WeightSyncPolicy,
     specs: Mapping[str, ShardSpec],
     ranks: Mapping[int, Mapping[str, torch.Tensor]],
-) -> list[dict[str, Any]]:
+) -> None:
     _check_tp(len(ranks))
     if set(ranks) != set(range(len(ranks))):
         raise WeightManifestValidationError("missing or invalid trainer ranks")
     for tensors in ranks.values():
         policy.check_names(tuple(tensors), specs)
+
+
+def _local_records(
+    policy: WeightSyncPolicy,
+    specs: Mapping[str, ShardSpec],
+    ranks: Mapping[int, Mapping[str, torch.Tensor]],
+) -> list[dict[str, Any]]:
+    _check_local_ranks(policy, specs, ranks)
     return [
         _record(name, spec, _local_parts(policy, name, spec, ranks)[1])
         for name, spec in sorted(specs.items())
@@ -494,9 +502,13 @@ class _ShardBundle(torch.nn.Module):
 class CrossTPWeightSyncCoordinator:
     """Publish one #60 handle per target rank, with a shared logical identity.
 
-    Keep trainer weights stable for the duration of a sync. A hash pass reads
-    one tensor at a time. Publishing then builds one target bundle at a time
-    because the bridge accepts a complete per-consumer state dict.
+    Publication reads each trainer tensor once: it gathers one logical tensor,
+    hashes it, and cuts every rollout rank's shard from those same bytes
+    before moving to the next tensor. The bridge accepts a complete
+    per-consumer state dict, so the group leader holds all target bundles
+    (one logical copy of the model, on the target devices) until each is
+    published. The published identity therefore covers exactly the bytes
+    handed to the bridges.
     """
 
     def __init__(
@@ -525,10 +537,9 @@ class CrossTPWeightSyncCoordinator:
         target_devices: Mapping[int, torch.device | str] | None = None,
     ) -> dict[int, WeightUpdateManifest]:
         specs, adapters = self.policy.specs(lora_mode, lora_adapters, merged_lora=merged_lora)
-        records = _local_records(self.policy, specs, trainer_shards)
+        _check_local_ranks(self.policy, specs, trainer_shards)
         return self._publish(
             specs,
-            records,
             lambda name, spec: _local_parts(self.policy, name, spec, trainer_shards),
             publishers,
             _RankGroup(None, tp=1),
@@ -562,10 +573,8 @@ class CrossTPWeightSyncCoordinator:
         reports = ranks.reports((weight_version, rollout_tp, lora_mode, adapters, specs))
         if any(report != reports[0] for report in reports):
             raise WeightUpdateRejectedError("trainer ranks disagree on weight sync metadata")
-        records = _distributed_records(ranks, self.policy, specs, local_shards, trainer=True)
         return self._publish(
             specs,
-            records,
             lambda name, spec: _distributed_tensor(
                 ranks,
                 self.policy,
@@ -588,7 +597,6 @@ class CrossTPWeightSyncCoordinator:
     def _publish(
         self,
         specs,
-        records,
         read_parts,
         publishers,
         ranks,
@@ -600,7 +608,7 @@ class CrossTPWeightSyncCoordinator:
         adapters,
         target_devices,
     ) -> dict[int, WeightUpdateManifest]:
-        manifests = {}
+        leader = ranks.rank == 0
         with ranks.phase("prepare weight publication"):
             _check_tp(rollout_tp)
             _check_tp(self.policy.canonical_tp)
@@ -608,39 +616,43 @@ class CrossTPWeightSyncCoordinator:
                 raise WeightManifestValidationError("invalid weight version")
             for spec in specs.values():
                 spec.local_shape(rollout_tp)
-            if ranks.rank == 0:
-                if publishers is None or set(publishers) != set(range(rollout_tp)):
-                    raise WeightManifestValidationError(
-                        "one publisher is required per rollout rank"
-                    )
+            if leader and (publishers is None or set(publishers) != set(range(rollout_tp))):
+                raise WeightManifestValidationError("one publisher is required per rollout rank")
+
+        # One pass over the trainer weights: gather, hash and cut every target shard.
+        records = []
+        bundles: dict[int, dict[str, torch.Tensor]] = (
+            {target: {} for target in range(rollout_tp)} if leader else {}
+        )
+        devices = target_devices or {}
+        for name, spec in sorted(specs.items()):
+            parts, digest = read_parts(name, spec)
+            with ranks.phase(f"reshard tensor {name}"):
+                if leader:
+                    records.append(_record(name, spec, digest))
+                    logical = _logical_tensor(name, spec, parts)
+                    for target, bundle in bundles.items():
+                        bundle[name] = spec.shard(logical, target, rollout_tp).to(
+                            device=devices.get(target, "cpu"),
+                            copy=True,
+                            memory_format=torch.contiguous_format,
+                        )
+                    del logical
+            del parts
+
+        with ranks.phase("check logical weight identity"):
+            if leader:
                 hashes = _hashes(records, self.policy.shard_specs, mode, adapters)
-                expected_digests = {record["name"]: record["sha256"] for record in records}
                 _check_base(hashes, mode, self.pinned_base_weight_hash, self.expect_frozen_base)
                 logical_sync_id = str(uuid.uuid4())
+
+        manifests = {}
         try:
             for target in range(rollout_tp):
-                bundle = {}
-                for name, spec in sorted(specs.items()):
-                    parts, digest = read_parts(name, spec)
-                    with ranks.phase(f"reshard tensor {name}"):
-                        if ranks.rank == 0:
-                            if digest != expected_digests[name]:
-                                raise WeightManifestValidationError(
-                                    f"trainer tensor {name} changed while publishing"
-                                )
-                            bundle[name] = self._target_shard(
-                                name,
-                                spec,
-                                parts,
-                                target,
-                                rollout_tp,
-                                (target_devices or {}).get(target, "cpu"),
-                            )
-                    del parts
                 with ranks.phase(f"publish for rollout rank {target}"):
-                    if ranks.rank == 0:
+                    if leader:
                         manifests[target] = publishers[target].publish(
-                            _ShardBundle(bundle),
+                            _ShardBundle(bundles.pop(target)),
                             weight_version=weight_version,
                             metadata={
                                 WEIGHT_SYNC_IDENTITY_KEY: {
@@ -668,27 +680,24 @@ class CrossTPWeightSyncCoordinator:
                             },
                         )
         except Exception:
+            bundles.clear()
             for target, manifest in manifests.items():
                 try:
                     publishers[target].release(manifest.update_id)
                 except Exception:
                     logger.exception("Failed to release unpublished update %s", manifest.update_id)
             raise
-        if ranks.rank == 0 and mode == "none" and self.pinned_base_weight_hash is None:
+        if leader and mode == "none" and self.pinned_base_weight_hash is None:
             self.pinned_base_weight_hash = hashes.base_weight_hash
         return manifests
 
-    @staticmethod
-    def _target_shard(name, spec, parts, target, tp, device):
-        parts = _logical_parts(spec, parts)
-        logical = parts[0] if len(parts) == 1 else torch.cat(parts, dim=spec.dim)
-        if logical.shape != spec.shape:
-            raise WeightManifestValidationError(f"incomplete logical tensor {name}")
-        return spec.shard(logical, target, tp).to(
-            device=device,
-            copy=True,
-            memory_format=torch.contiguous_format,
-        )
+
+def _logical_tensor(name: str, spec: ShardSpec, parts: Sequence[torch.Tensor]) -> torch.Tensor:
+    parts = _logical_parts(spec, parts)
+    logical = parts[0] if len(parts) == 1 else torch.cat(parts, dim=spec.dim)
+    if logical.shape != spec.shape:
+        raise WeightManifestValidationError(f"incomplete logical tensor {name}")
+    return logical
 
 
 class StrictWeightInstallAdapter(WeightInstallAdapter, Protocol):
