@@ -41,10 +41,26 @@ def test_source_module_declaration_matches_tuple(declaration):
 
 @pytest.mark.parametrize(
     "declaration",
-    [None, 42, b"", bytearray(), {HELPER: 1}, {HELPER}, (HELPER, 1), ""],
+    [None, 42, b"", bytearray(), {HELPER: 1}, {HELPER}, (HELPER, 1), "", ".helper"],
 )
 def test_fingerprint_rejects_invalid_source_module_declaration(declaration):
     op = LocalOp()
     op._implementation_source_modules = declaration
     with pytest.raises(TypeError, match="_implementation_source_modules"):
         registry.operator_implementation_fingerprint(LocalOp, op)
+
+
+@pytest.mark.parametrize("own_module", [False, True], ids=["helper", "factory-module"])
+def test_fingerprint_rejects_unimportable_source_module(monkeypatch, own_module):
+    op = LocalOp()
+    missing_module = "rl_engine.runtime._missing_source_module"
+    if own_module:
+        monkeypatch.setattr(LocalOp, "__module__", missing_module)
+        registry.operator_implementation_fingerprint(LocalOp, op)
+    op._implementation_source_modules = (HELPER, missing_module)
+
+    with pytest.raises(ValueError, match="_implementation_source_modules") as exc:
+        registry.operator_implementation_fingerprint(LocalOp, op)
+
+    assert missing_module in str(exc.value)
+    assert isinstance(exc.value.__cause__, ModuleNotFoundError)

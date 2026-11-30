@@ -9,11 +9,12 @@ import hashlib
 import importlib
 import inspect
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from types import CodeType, MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, cast
+from typing import Any, Callable, Iterable, Mapping, Optional, cast
 
 
 class OperatorLifecycle(str, Enum):
@@ -489,7 +490,7 @@ def implementation_fingerprint(
     callable identities additionally make in-process replacements observable.
     Instances may declare ``_implementation_source_modules`` for shared helpers
     reached through delegation rather than cross-module entry points.
-    The declaration is a module name or a sequence of non-empty module names.
+    Declare an importable absolute module name or a sequence of such names.
     """
 
     factory = _load_factory(implementation)
@@ -503,13 +504,23 @@ def implementation_fingerprint(
         if (
             not isinstance(declared_modules, Sequence)
             or isinstance(declared_modules, (bytes, bytearray))
-            or any(not isinstance(name, str) or not name for name in declared_modules)
+            or any(
+                not isinstance(name, str) or not name or name.startswith(".")
+                for name in declared_modules
+            )
         ):
             raise TypeError(
-                "_implementation_source_modules must be a non-empty module name "
-                "or a sequence of non-empty module names"
+                "_implementation_source_modules must be a non-empty absolute module name "
+                "or a sequence of non-empty absolute module names"
             )
         entrypoint_modules.update(declared_modules)
+        for declared_module in sorted(entrypoint_modules):
+            try:
+                importlib.import_module(declared_module)
+            except ImportError as exc:
+                raise ValueError(
+                    f"_implementation_source_modules entry {declared_module!r} is not importable"
+                ) from exc
         for name in sorted(set(entrypoints)):
             value = getattr(instance, name, None)
             if callable(value):
