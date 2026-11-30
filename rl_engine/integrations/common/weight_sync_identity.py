@@ -729,6 +729,14 @@ class StrictWeightInstallAdapter(WeightInstallAdapter, Protocol):
     def readback_installed_lora_adapters(self) -> Sequence[Mapping[str, Any]]: ...
 
 
+class StrictWeightConsumer(WeightConsumer, Protocol):
+    """A bridge whose acknowledgement can be checked first and undone collectively."""
+
+    def prepare_acknowledgement(self, update_id: str) -> None: ...
+
+    def revoke_acknowledgement(self, update_id: str, reason: str) -> None: ...
+
+
 class AtomicWeightInstallAdapter(StrictWeightInstallAdapter, Protocol):
     def stage_install(
         self,
@@ -964,17 +972,32 @@ def install_verified_weights(
     active_version: int | None,
     before_mutation: Callable[[], None],
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Install and verify a candidate collectively before acknowledging it."""
+    """Install and verify a candidate collectively before acknowledging it.
+
+    Acknowledgement is two-step: every rank first runs the bridge's
+    acknowledgement checks, and only then do ranks acknowledge. If any rank's
+    acknowledgement still fails, ranks that already acknowledged revoke it, so
+    all bridges keep the previous version and reject the candidate.
+    """
     atomic = bool(getattr(adapter, "supports_atomic_staging", False))
     staged = cast(AtomicWeightInstallAdapter, adapter)
+    strict_bridge = cast(StrictWeightConsumer, bridge)
     update_id = manifest.update_id
     staging_started = False
+    acknowledged = False
     try:
         identity = verifier.validate_manifest(manifest, atomic_staging=atomic)
         with verifier.all_ranks("import strict weight update"):
             if not callable(getattr(adapter, "readback_installed_tensors", None)):
                 raise WeightUpdateRejectedError(
                     "strict update requires an installed-weight adapter"
+                )
+            if not all(
+                callable(getattr(bridge, method, None))
+                for method in ("prepare_acknowledgement", "revoke_acknowledgement")
+            ):
+                raise WeightUpdateRejectedError(
+                    "strict update requires a bridge that can prepare and revoke acknowledgements"
                 )
             if active_version is not None and manifest.weight_version <= active_version:
                 raise WeightUpdateRejectedError("strict weight version must increase")
@@ -991,12 +1014,16 @@ def install_verified_weights(
             read_lora = getattr(adapter, "readback_installed_lora_adapters", None)
             installed_lora = list(read_lora()) if callable(read_lora) else None
         provenance = verifier.verify(manifest, identity, installed, installed_lora)
+        with verifier.all_ranks("prepare weight acknowledgement"):
+            strict_bridge.prepare_acknowledgement(update_id)
         with verifier.all_ranks("commit verified weights"):
             if atomic:
                 before_mutation()
                 staged.commit_staged(update_id)
+                staging_started = False
         with verifier.all_ranks("acknowledge verified weights"):
-            bridge.acknowledge(update_id)
+            strict_bridge.acknowledge(update_id)
+            acknowledged = True
     except WeightUpdateRejectedError as exc:
         if staging_started:
             try:
@@ -1004,7 +1031,10 @@ def install_verified_weights(
             except Exception:
                 logger.exception("Failed to abort staged weight update %s", update_id)
         try:
-            bridge.reject(update_id, str(exc))
+            if acknowledged:
+                strict_bridge.revoke_acknowledgement(update_id, str(exc))
+            else:
+                bridge.reject(update_id, str(exc))
         except Exception:
             logger.exception("Failed to reject weight update %s", update_id)
         raise

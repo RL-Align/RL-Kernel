@@ -1111,6 +1111,32 @@ def test_rollout_refuses_strict_manifest_without_verifier():
     assert bridge.update_status(manifest.update_id) == "rejected"
 
 
+def test_revoke_acknowledgement_restores_previous_active_update():
+    bridge = LocalTensorCopyBridge()
+    model = torch.nn.Linear(1, 1, bias=False)
+    first = bridge.publish(model, weight_version=1)
+    bridge.import_update(first)
+    bridge.acknowledge(first.update_id)
+    second = bridge.publish(model, weight_version=2)
+    bridge.import_update(second)
+    bridge.prepare_acknowledgement(second.update_id)
+    assert bridge.update_status(second.update_id) == "imported"
+    bridge.acknowledge(second.update_id)
+
+    with pytest.raises(WeightUpdateRejectedError, match="cannot reject acknowledged"):
+        bridge.reject(second.update_id, "peer failed")
+    bridge.revoke_acknowledgement(second.update_id, "peer failed")
+    assert bridge.update_status(second.update_id) == "rejected"
+    assert (bridge.active_weight_version, bridge.active_update_id) == (1, first.update_id)
+    with pytest.raises(WeightUpdateRejectedError, match="was rejected"):
+        bridge.import_update(second)
+
+    third = bridge.publish(model, weight_version=3)
+    bridge.revoke_acknowledgement(third.update_id, "never acknowledged")
+    assert bridge.update_status(third.update_id) == "rejected"
+    assert bridge.active_update_id == first.update_id
+
+
 @pytest.mark.parametrize("transport", ["local-clone", "shared-memory"])
 def test_retract_publication_reopens_only_an_unseen_latest_version(transport):
     bridge = make_weight_bridge(transport)

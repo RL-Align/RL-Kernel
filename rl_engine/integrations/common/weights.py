@@ -1453,6 +1453,8 @@ class _LocalUpdateRecord:
     state: str = "published"
     import_count: int = 0
     rejection_reason: Optional[str] = None
+    # (active_weight_version, active_update_id) replaced by acknowledgement.
+    replaced_active: Optional[tuple[Optional[int], Optional[str]]] = None
 
 
 @dataclass
@@ -1596,7 +1598,8 @@ class LocalTensorCopyBridge:
             for name, tensor in record.tensors.items()
         }
 
-    def acknowledge(self, update_id: str) -> None:
+    def prepare_acknowledgement(self, update_id: str) -> None:
+        """Run every check `acknowledge` performs, without changing bridge state."""
         record = self._require_record(update_id)
         if record.state == "rejected":
             raise WeightUpdateRejectedError(
@@ -1609,6 +1612,12 @@ class LocalTensorCopyBridge:
                 f"cannot acknowledge update {update_id} before import_update succeeds"
             )
         self._validate_manifest(record, record.manifest)
+
+    def acknowledge(self, update_id: str) -> None:
+        self.prepare_acknowledgement(update_id)
+        record = self._require_record(update_id)
+        if record.state != "acknowledged":
+            record.replaced_active = (self.active_weight_version, self.active_update_id)
         record.state = "acknowledged"
         self.active_weight_version = record.manifest.weight_version
         self.active_update_id = update_id
@@ -1619,6 +1628,23 @@ class LocalTensorCopyBridge:
             raise WeightUpdateRejectedError(f"cannot reject acknowledged update {update_id}")
         record.state = "rejected"
         record.rejection_reason = reason
+
+    def revoke_acknowledgement(self, update_id: str, reason: str) -> None:
+        """Reject an update, undoing this bridge's acknowledgement if it has one.
+
+        A strict rollout group uses this when another rank fails to
+        acknowledge the same logical update, so every rank ends up with the
+        previously active version and a rejected candidate.
+        """
+        record = self._require_record(update_id)
+        if record.state != "acknowledged":
+            self.reject(update_id, reason)
+            return
+        record.state = "rejected"
+        record.rejection_reason = reason
+        if self.active_update_id == update_id and record.replaced_active is not None:
+            self.active_weight_version, self.active_update_id = record.replaced_active
+        record.replaced_active = None
 
     def _record_publication(self, update_id: str, version: int) -> None:
         self._latest_publication = (update_id, self._latest_published_weight_version)

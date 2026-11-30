@@ -519,6 +519,76 @@ def test_stale_lora_scaling_with_identical_tensors_is_rejected(atomic):
         }
 
 
+@pytest.mark.parametrize("stage", ["prepare", "acknowledge"])
+@pytest.mark.parametrize("atomic", [False, True], ids=["in-place", "atomic"])
+def test_one_rank_acknowledgement_failure_keeps_every_rank_consistent(monkeypatch, atomic, stage):
+    _ThreadRanks(monkeypatch)
+    base, lora, policy = _golden()
+    pinned = sync.logical_weight_hashes(policy, {0: base}).base_weight_hash
+    coordinator = sync.CrossTPWeightSyncCoordinator(policy, pinned_base_weight_hash=pinned)
+    bridges = {r: LocalTensorCopyBridge(source_rank=r) for r in range(2)}
+    manifests = {
+        v: coordinator.publish(
+            {0: base | {n: t * v for n, t in lora.items()}},
+            bridges,
+            weight_version=v,
+            rollout_tp=2,
+            lora_mode="unmerged",
+            lora_adapters=[ADAPTER],
+        )
+        for v in (1, 2, 3)
+    }
+    method = "prepare_acknowledgement" if stage == "prepare" else "acknowledge"
+    original = getattr(bridges[1], method)
+
+    def flaky(update_id):
+        if update_id == manifests[2][1].update_id:
+            raise RuntimeError("acknowledgement lost")
+        original(update_id)
+
+    monkeypatch.setattr(bridges[1], method, flaky)
+
+    def run(rank):
+        bridge = bridges[rank]
+        adapter = _ParameterInstaller(rank, atomic, None)
+        executor = RolloutExecutor(
+            weight_bridge=bridge,
+            weight_install_adapter=adapter,
+            weight_sync_verifier=sync.WeightSyncIdentityVerifier(
+                policy, rollout_tp=2, group=rank, pinned_base_weight_hash=pinned
+            ),
+        )
+        v1, v2, v3 = (manifests[v][rank].update_id for v in (1, 2, 3))
+        executor.update_weights(manifests[1][rank])
+        v1_params = {n: _tensor_sha256(t) for n, t in adapter.params.items()}
+
+        with pytest.raises(WeightUpdateRejectedError, match="rank 1: RuntimeError"):
+            executor.update_weights(manifests[2][rank])
+        assert (executor.active_weight_version, executor.active_weight_update_id) == (1, v1)
+        assert executor.weight_sync_provenance["weight_version"] == 1
+        assert (bridge.active_weight_version, bridge.active_update_id) == (1, v1)
+        assert bridge.update_status(v1) == "acknowledged"
+        assert bridge.update_status(v2) == "rejected"
+        # Atomic staging only swaps after every rank can acknowledge.
+        swapped = not atomic or stage == "acknowledge"
+        assert executor.sampling_blocked is swapped
+        assert executor.tainted_update_id == (v2 if swapped else None)
+        if not swapped:
+            assert v1_params == {n: _tensor_sha256(t) for n, t in adapter.params.items()}
+        executor.release_weight_update(v2)
+
+        executor.update_weights(manifests[3][rank])
+        assert (executor.active_weight_version, executor.active_weight_update_id) == (3, v3)
+        assert (bridge.active_weight_version, bridge.active_update_id) == (3, v3)
+        assert bridge.update_status(v3) == "acknowledged"
+        assert bridge.update_status(v1) == "released"
+        assert not executor.sampling_blocked
+        executor.release_weights()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(run, range(2)))
+
+
 def test_strict_shard_without_identity_is_refused_by_executor_and_bridge():
     base, _, policy = _golden()
     bridges = {r: LocalTensorCopyBridge() for r in range(2)}
