@@ -114,9 +114,10 @@ class TestAscendDetGemmCorrectness:
             (2, 96, 128),  # R=96 three full leaves
             (2, 32, 129),  # N=129 partial last tile
             (2, 32, 257),  # N=257 three tiles, partial last tile
-            (1, 32768, 32),  # R=32768 old cap boundary
-            (1, 65536, 32),  # R>32768: deeper mid-split stack
-            (1, 151936, 32),  # R=vocab (Qwen3-8B LM-head backward, issue #761)
+            (1, 32768, 32),  # R=32768 previous contract boundary
+            (2, 40960, 32),  # R > 32768 (verifies lifted TREE_DEPTH=20 cap)
+            (128, 4096, 12288),  # Qwen3-8B FFN gate/up
+            (128, 12288, 4096),  # Qwen3-8B FFN down
         ],
     )
     def test_forward_matches_tree_reference(self, shape):
@@ -297,27 +298,82 @@ class TestAscendDetGemmBackward:
 
         assert torch.equal(actual, expected)
 
-    def test_linear_backward_large_vocab_reduction_matches_reference(self):
-        # #761: DetGemmAscendOp.linear backward computes dA = grad @ weight,
-        # i.e. a reduction over the vocab-sized N (=151936) that the old
-        # TREE_DEPTH=10 cap rejected. Small M/K keep the tree reference cheap.
-        # weight has no grad, so only dA is produced.
+    def test_linear_qwen3_ffn_chunk_and_tp2_invariance(self):
+        # Verify linear() (rhs_transposed Cube path) is bitwise batch-invariant
+        # across ragged chunking and TP=2 half-K sharding on Qwen3-8B FFN shape.
         op = _get_op()
-        m, k, n = 2, 64, 151936
-        a = _rand(m, k, seed=20).requires_grad_(True)
-        weight = _rand(n, k, seed=21)  # physical [N, K]
-        g = _rand(m, n, seed=22)
-        op.linear(a, weight).backward(g)
-        ref = _k_tree_gemm(g, weight)  # dA = grad[M,N] @ weight[N,K], R=N=151936
-        assert tuple(a.grad.shape) == (m, k)
-        torch.testing.assert_close(a.grad.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+        m, k, n = 129, 4096, 12288
+        x = _rand(m, k, seed=18)
+        w = _rand(n, k, seed=19)
+        full = op.linear(x, w)
+        chunked = torch.cat([op.linear(part.contiguous(), w) for part in x.split(17)], dim=0)
+        assert torch.equal(full, chunked)
 
-    def test_reduction_above_max_r_raises(self):
-        # MAX_R = TREE_LEAF << TREE_DEPTH = 32 * 2^13 = 262144. One past the
-        # widened boundary must fail closed in the host dispatch (#761).
+        half = k // 2
+        part0 = op.linear(x[:, :half].contiguous(), w[:, :half].contiguous())
+        part1 = op.linear(x[:, half:].contiguous(), w[:, half:].contiguous())
+        assert torch.equal(full, part0 + part1)
+
+    def test_db_transposed_large_reduction_over_32768(self):
+        # Long-context weight gradient: R = M > 32768 must succeed and match db.t().
+        from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+        tokens, in_features, out_features = 33000, 32, 32
+        a = _rand(tokens, in_features, seed=20)
+        dc = _rand(tokens, out_features, seed=21)
+
+        expected = _C_npu.det_gemm_ascend_db(a, dc).t().contiguous()
+        actual = _C_npu.det_gemm_ascend_db_transposed(a, dc)
+
+        assert tuple(actual.shape) == (out_features, in_features)
+        assert actual.is_contiguous()
+        assert torch.equal(actual, expected)
+
+    @pytest.mark.parametrize("num_leaves", [1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 24, 128, 384, 4748])
+    def test_mid_split_tree_leaf_counts(self, num_leaves):
+        # Covers power-of-two and non-power-of-two leaf counts (incl. R=12288 -> 384
+        # and LM-head R=151936 -> 4748) across single- and multi-batch tree merges.
         op = _get_op()
-        r = (32 << 13) + 1  # 262145
-        a = _rand(1, r, seed=23)
-        b = _rand(r, 32, seed=24)
-        with pytest.raises(RuntimeError, match=r"R must be <= 262144"):
-            op(a, b)
+        k = num_leaves * _K_TREE_LEAF
+        a = _rand(2, k, seed=30)
+        b = _rand(k, 32, seed=31)
+        out = op(a, b)
+        ref = _k_tree_gemm(a, b)
+        assert out.isfinite().all()
+        torch.testing.assert_close(out.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+        if num_leaves % 2 == 0:
+            half = k // 2
+            sharded = op(a[:, :half].contiguous(), b[:half].contiguous()) + op(
+                a[:, half:].contiguous(), b[half:].contiguous()
+            )
+            assert torch.equal(out, sharded)
+
+    @pytest.mark.parametrize("tokens", [1, 4, 17])
+    def test_lm_head_da_issue_761_r151936(self, tokens):
+        # Issue #761: LM head input gradient has R = vocab = 151936 (> 32768 and > 65535).
+        from rl_engine.backends.ascend.gemm.det_gemm import _C_npu
+
+        vocab, hidden = 151936, 4096
+        dc = _rand(tokens, vocab, seed=40)
+        w_nk = _rand(vocab, hidden, seed=41)
+        w_kn = w_nk.t().contiguous()
+
+        # Path 1: _C_npu.det_gemm_ascend_da (rhsTransposed=True, both strides > 65535).
+        da_nk = _C_npu.det_gemm_ascend_da(dc, w_kn)
+        # Path 2: _DetLinearAscendFn.backward uses det_gemm_ascend_fwd(grad_out, weight).
+        da_kn = _C_npu.det_gemm_ascend_fwd(dc, w_nk)
+
+        assert tuple(da_nk.shape) == (tokens, hidden)
+        assert tuple(da_kn.shape) == (tokens, hidden)
+        assert da_nk.isfinite().all() and da_kn.isfinite().all()
+        assert torch.equal(da_nk, da_kn)
+
+        # Spot-check first 64 columns against the canonical tree reference.
+        ref = _k_tree_gemm(dc, w_nk[:, :64].contiguous())
+        torch.testing.assert_close(da_kn[:, :64].float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+
+        # Batch-invariance: row 0 at `tokens` must match single-token dA bitwise.
+        da_1 = _C_npu.det_gemm_ascend_da(dc[:1].contiguous(), w_kn)
+        assert torch.equal(da_nk[0], da_1[0])
+
+
