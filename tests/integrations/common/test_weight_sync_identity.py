@@ -1,0 +1,402 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import hashlib
+import struct
+from threading import Barrier, Lock
+
+import pytest
+import torch
+
+from rl_engine.integrations.common import weight_sync_identity as sync
+from rl_engine.integrations.common.weights import (
+    WEIGHT_SYNC_IDENTITY_KEY,
+    LocalTensorCopyBridge,
+    WeightBridgeUnavailableError,
+    WeightLayout,
+    WeightManifestValidationError,
+    WeightUpdateRejectedError,
+    _tensor_sha256,
+)
+
+TARGET = "model.language_model.layers.0.self_attn.q_proj"
+NORM = "model.language_model.norm.weight"
+ADAPTER = {"target": TARGET, "rank": 1, "alpha_ieee754_le_hex": struct.pack("<d", 2.0).hex()}
+
+
+def _golden():
+    base = {
+        f"{TARGET}.weight": torch.tensor([[1.0, -2.0], [0.5, 0.25]], dtype=torch.bfloat16),
+        NORM: torch.tensor([1.0, 0.5], dtype=torch.bfloat16),
+    }
+    adapter = {
+        f"{TARGET}.lora_A.weight": torch.tensor([[0.5, -0.25]], dtype=torch.bfloat16),
+        f"{TARGET}.lora_B.weight": torch.tensor([[0.125], [-0.5]], dtype=torch.bfloat16),
+    }
+    return (
+        base,
+        adapter,
+        sync.WeightSyncPolicy(
+            {
+                f"{TARGET}.weight": sync.ShardSpec((2, 2), "column"),
+                NORM: sync.ShardSpec((2,), "replicated"),
+            },
+            canonical_tp=8,
+        ),
+    )
+
+
+def test_canonical_golden_digests():
+    base, adapter, policy = _golden()
+    full = sync.logical_weight_hashes(policy, {0: base})
+    lora = sync.logical_weight_hashes(
+        policy,
+        {0: base | adapter},
+        lora_mode="unmerged",
+        lora_adapters=[ADAPTER],
+    )
+    assert (
+        full.base_weight_hash == "7a03998a5f7585fb101c845404eee099e38a0c48fe76949a4b9694014cb34974"
+    )
+    assert full.lora_weight_hash is None
+    assert (
+        full.weight_sync_hash == "cc2c8cfc0b0b0d146111c59b3f08db0634c2d158ec121fa29b259b1434ee8e8b"
+    )
+    assert lora.base_weight_hash == full.base_weight_hash
+    assert (
+        lora.lora_weight_hash == "72ebf97d1f198b50ed247355884b6027fe57e57df3bb78ef7371431605a25e0e"
+    )
+    assert (
+        lora.weight_sync_hash == "8c1d15359f97da14c530a633f16c147c73ddb18c3840e49d84c95909594073ba"
+    )
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        lambda t: t[1:3],
+        lambda t: t[:, 1:3],
+        lambda t: t[1, 1],
+        lambda t: t[:0],
+    ],
+)
+def test_tensor_sha256_only_hashes_logical_elements(view):
+    tensor = view(torch.arange(16, dtype=torch.bfloat16).reshape(4, 4))
+    raw = b"".join(
+        struct.pack("<H", w)
+        for w in tensor.clone().contiguous().view(torch.uint16).reshape(-1).tolist()
+    )
+    assert _tensor_sha256(tensor) == hashlib.sha256(raw).hexdigest()
+    assert _tensor_sha256(tensor) == sync.tensor_logical_sha256(tensor)
+
+
+def test_sharded_layout_requires_opt_in():
+    layout = WeightLayout(kind="tp-sharded", world_size=2, rank=1, tensor_parallel_size=2)
+    with pytest.raises(WeightBridgeUnavailableError):
+        layout.validate_supported()
+    layout.validate_supported(allow_tp_sharded=True)
+
+
+@pytest.mark.parametrize("mode,merged", [("merged", False), ("none", True)])
+def test_merged_lora_rejected(mode, merged):
+    base, _, policy = _golden()
+    with pytest.raises(WeightUpdateRejectedError, match="merged"):
+        sync.logical_weight_hashes(policy, {0: base}, lora_mode=mode, merged_lora=merged)
+
+
+@pytest.mark.parametrize("case", ["orphan", "shape", "metadata", "scaling"])
+def test_invalid_lora_rejected(case):
+    base, adapter, policy = _golden()
+    tensors = base | adapter
+    metadata = [ADAPTER]
+    if case == "orphan":
+        del tensors[f"{TARGET}.lora_B.weight"]
+    if case == "shape":
+        tensors[f"{TARGET}.lora_A.weight"] = torch.ones(2, 2, dtype=torch.bfloat16)
+    if case == "metadata":
+        metadata = []
+    if case == "scaling":
+        metadata = [{"target": TARGET, "rank": 1}]
+    with pytest.raises(WeightManifestValidationError):
+        sync.logical_weight_hashes(
+            policy, {0: tensors}, lora_mode="unmerged", lora_adapters=metadata
+        )
+
+
+def test_publisher_self_signing_mutated_frozen_base_is_rejected():
+    base, adapter, policy = _golden()
+    pinned = sync.logical_weight_hashes(policy, {0: base}).base_weight_hash
+    base[NORM][0] = 2
+    bridge = LocalTensorCopyBridge()
+    coordinator = sync.CrossTPWeightSyncCoordinator(policy, pinned_base_weight_hash=pinned)
+    with pytest.raises(WeightUpdateRejectedError, match="pinned base"):
+        coordinator.publish(
+            {0: base | adapter},
+            {0: bridge},
+            weight_version=1,
+            rollout_tp=1,
+            lora_mode="unmerged",
+            lora_adapters=[ADAPTER],
+        )
+
+    coordinator = sync.CrossTPWeightSyncCoordinator(policy, expect_frozen_base=False)
+    manifest = coordinator.publish(
+        {0: base | adapter},
+        {0: bridge},
+        weight_version=1,
+        rollout_tp=1,
+        lora_mode="unmerged",
+        lora_adapters=[ADAPTER],
+    )[0]
+    verifier = sync.WeightSyncIdentityVerifier(policy, pinned_base_weight_hash=pinned)
+    identity = verifier.validate_manifest(manifest)
+    with pytest.raises(WeightUpdateRejectedError, match="pinned base"):
+        verifier.verify(manifest, identity, bridge.import_update(manifest))
+
+
+class _ThreadRanks:
+    """Exercise collective sequencing on a CPU without a distributed backend."""
+
+    def __init__(self, monkeypatch, size=2):
+        self.size = size
+        self.barrier = Barrier(size, timeout=10)
+        self.lock = Lock()
+        self.values = [None] * size
+        self.original = sync._RankGroup
+        monkeypatch.setattr(sync, "_RankGroup", self.group)
+
+    def group(self, group, *, tp=None):
+        return self.original(group, tp=tp) if tp == 1 else _ThreadRank(self, group)
+
+    def reports(self, rank, value):
+        with self.lock:
+            self.values[rank] = value
+        self.barrier.wait()
+        results = self.values.copy()
+        self.barrier.wait()
+        return results
+
+
+class _ThreadRank:
+    def __init__(self, shared, rank):
+        self.shared = shared
+        self.rank = rank
+        self.size = shared.size
+
+    phase = sync._RankGroup.phase
+
+    def reports(self, value):
+        return self.shared.reports(self.rank, value)
+
+    def gather(self, tensor, unique):
+        reports = self.reports(tensor)
+        return [reports[rank] for rank in unique] if self.rank == 0 else []
+
+
+class _ParameterInstaller:
+    def __init__(self, rank, atomic, corrupt_version):
+        self.rank = rank
+        self.supports_atomic_staging = atomic
+        self.corrupt_version = corrupt_version
+        self.params = {}
+        self.staged = None
+        self.aborted = []
+        self.imported_intact = False
+
+    def _copy(self, manifest, tensors):
+        result = {
+            name: torch.nn.Parameter(t.clone(), requires_grad=False) for name, t in tensors.items()
+        }
+        if self.rank == 1 and manifest.weight_version == self.corrupt_version:
+            name = f"{TARGET}.lora_B.weight"
+            before = _tensor_sha256(tensors[name])
+            result[name].view(torch.int16).reshape(-1)[0].bitwise_xor_(1)
+            self.imported_intact = before == _tensor_sha256(tensors[name])
+        return result
+
+    def install(self, manifest, tensors):
+        self.params = self._copy(manifest, tensors)
+
+    def stage_install(self, manifest, tensors):
+        self.staged = self._copy(manifest, tensors)
+
+    def readback_installed_tensors(self, names=None):
+        return self.params if self.staged is None else self.staged
+
+    def commit_staged(self, update_id):
+        self.params, self.staged = self.staged, None
+
+    def abort_staged(self, update_id):
+        self.staged = None
+        self.aborted.append(update_id)
+
+    def release(self, update_id):
+        pass
+
+
+@pytest.mark.parametrize("atomic", [False, True], ids=["in-place", "atomic"])
+def test_tp1_to_tp2_two_versions_rank1_installed_corruption(monkeypatch, atomic):
+    _ThreadRanks(monkeypatch)
+    base, lora, policy = _golden()
+    pinned = sync.logical_weight_hashes(policy, {0: base}).base_weight_hash
+    coordinator = sync.CrossTPWeightSyncCoordinator(policy, pinned_base_weight_hash=pinned)
+    bridges = {r: LocalTensorCopyBridge(source_rank=r) for r in range(2)}
+    manifests = {
+        v: coordinator.publish(
+            {0: base | {n: t * v for n, t in lora.items()}},
+            bridges,
+            weight_version=v,
+            rollout_tp=2,
+            lora_mode="unmerged",
+            lora_adapters=[ADAPTER],
+        )
+        for v in (1, 2, 3)
+    }
+
+    def run(rank):
+        verifier = sync.WeightSyncIdentityVerifier(
+            policy,
+            rollout_tp=2,
+            group=rank,
+            pinned_base_weight_hash=pinned,
+        )
+        adapter = _ParameterInstaller(rank, atomic, 2)
+        active_version = None
+        mutation_started = False
+
+        def before_mutation():
+            nonlocal mutation_started
+            mutation_started = True
+
+        def install(version):
+            return sync.install_verified_weights(
+                verifier,
+                bridges[rank],
+                adapter,
+                manifests[version][rank],
+                active_version=active_version,
+                before_mutation=before_mutation,
+            )
+
+        _, provenance = install(1)
+        active_version = provenance["weight_version"]
+        original = {name: _tensor_sha256(tensor) for name, tensor in adapter.params.items()}
+        mutation_started = False
+        with pytest.raises(WeightUpdateRejectedError, match="installed lora_weight_hash"):
+            install(2)
+        rejected = manifests[2][rank].update_id
+        assert bridges[rank].update_status(rejected) == "rejected"
+        assert bridges[rank].active_weight_version == 1
+        if rank == 1:
+            assert adapter.imported_intact
+        if atomic:
+            assert not mutation_started
+            assert adapter.aborted == [rejected]
+            assert original == {n: _tensor_sha256(t) for n, t in adapter.params.items()}
+        else:
+            assert mutation_started
+        _, provenance = install(3)
+        assert provenance["weight_version"] == 3
+        assert provenance["all_ranks_agreed"]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(run, range(2)))
+
+
+@pytest.mark.parametrize("mismatch", ["logical_sync_id", "weight_version"])
+def test_all_ranks_reject_disagreement(monkeypatch, mismatch):
+    _ThreadRanks(monkeypatch)
+    base, _, policy = _golden()
+    manifests = sync.CrossTPWeightSyncCoordinator(policy).publish(
+        {0: base},
+        {r: LocalTensorCopyBridge() for r in range(2)},
+        weight_version=1,
+        rollout_tp=2,
+    )
+    original = manifests[1]
+    metadata = dict(original.metadata)
+    identities = dict(metadata[WEIGHT_SYNC_IDENTITY_KEY])
+    value = "other-update" if mismatch == "logical_sync_id" else 2
+    identities[mismatch] = value
+    metadata[WEIGHT_SYNC_IDENTITY_KEY] = identities
+    manifests[1] = replace(
+        original,
+        metadata=metadata,
+        weight_version=identities["weight_version"],
+    )
+
+    def validate(rank):
+        verifier = sync.WeightSyncIdentityVerifier(policy, rollout_tp=2, group=rank)
+        with pytest.raises(WeightUpdateRejectedError, match="disagree on logical weight update"):
+            verifier.validate_manifest(manifests[rank])
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(validate, range(2)))
+
+
+def test_missing_rank_reports_fail_closed():
+    _, _, policy = _golden()
+    with pytest.raises(WeightUpdateRejectedError, match="expected 2 rollout rank reports"):
+        sync.WeightSyncIdentityVerifier(policy, rollout_tp=2)
+
+
+@pytest.mark.parametrize("rollout_tp", [1, 2])
+def test_distributed_coordinator_consumes_only_rank_local_shards(monkeypatch, rollout_tp):
+    _ThreadRanks(monkeypatch)
+    base, _, policy = _golden()
+    shards = [
+        {name: spec.shard(base[name], rank, 2).clone() for name, spec in policy.shard_specs.items()}
+        for rank in range(2)
+    ]
+    publishers = {r: LocalTensorCopyBridge() for r in range(rollout_tp)}
+
+    def publish(rank):
+        return sync.CrossTPWeightSyncCoordinator(policy).publish_distributed(
+            shards[rank],
+            publishers if rank == 0 else None,
+            group=rank,
+            weight_version=1,
+            rollout_tp=rollout_tp,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        manifests, nonleader = list(executor.map(publish, range(2)))
+    assert not nonleader
+    expected = sync.logical_weight_hashes(policy, {0: base})
+    for rank, manifest in manifests.items():
+        identity = manifest.metadata[WEIGHT_SYNC_IDENTITY_KEY]
+        assert identity["trainer_tp"] == 2
+        assert identity["expected_weight_sync_hash"] == expected.weight_sync_hash
+        assert all(
+            torch.equal(tensor, policy.shard_specs[name].shard(base[name], rank, rollout_tp))
+            for name, tensor in publishers[rank].import_update(manifest).items()
+        )
+
+
+@pytest.mark.parametrize("kind,tp", [("replicated", 2), ("kv_replicated", 4)])
+def test_all_ranks_reject_divergent_installed_replicas(monkeypatch, kind, tp):
+    _ThreadRanks(monkeypatch, size=tp)
+    spec = sync.ShardSpec((8, 2), kind, num_kv_heads=2 if kind == "kv_replicated" else None)
+    policy = sync.WeightSyncPolicy({"weight": spec}, canonical_tp=8)
+    bridge = {rank: LocalTensorCopyBridge() for rank in range(tp)}
+    manifests = sync.CrossTPWeightSyncCoordinator(policy).publish(
+        {0: {"weight": torch.ones(8, 2, dtype=torch.bfloat16)}},
+        bridge,
+        weight_version=1,
+        rollout_tp=tp,
+    )
+
+    def verify(rank):
+        manifest = manifests[rank]
+        verifier = sync.WeightSyncIdentityVerifier(policy, rollout_tp=tp, group=rank)
+        identity = verifier.validate_manifest(manifest)
+        installed = bridge[rank].import_update(manifest)
+        if rank == 1:
+            installed["weight"].view(torch.int16).reshape(-1)[0].bitwise_xor_(1)
+        with pytest.raises(WeightUpdateRejectedError, match="replica digest mismatch"):
+            verifier.verify(manifest, identity, installed)
+
+    with ThreadPoolExecutor(max_workers=tp) as executor:
+        list(executor.map(verify, range(tp)))

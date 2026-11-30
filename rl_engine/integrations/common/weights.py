@@ -26,6 +26,7 @@ _CUDA_IPC_FORMAT = "pytorch-cuda-ipc-reduce-tensor-v1"
 _CUDA_VMM_FORMAT = "cuda-vmm-posix-fd-v1"
 _CUDA_VMM_TENSOR_ALIGNMENT = 256
 _SHARED_MEMORY_HAS_TRACK = "track" in inspect.signature(shared_memory.SharedMemory).parameters
+WEIGHT_SYNC_IDENTITY_KEY = "weight_sync_identity"
 _SUPPORTED_LAYOUT_KINDS = {"full-state", "replicated"}
 
 
@@ -36,8 +37,7 @@ class WeightLayout:
 
     Issue #13 supports complete full-state or replicated layouts. ZeRO-3 is
     allowed only after the training worker exports a gathered full-state view;
-    tensor-parallel shards and multi-node/RDMA transfers still pass through an
-    explicit blocker until layout-aware transports are implemented and tested.
+    strict identity sync opts into per-rank TP shards on the same node.
     """
 
     kind: str = "full-state"
@@ -81,14 +81,21 @@ class WeightLayout:
             "rdma_enabled": self.rdma_enabled,
         }
 
-    def validate_supported(self) -> None:
-        if self.kind not in _SUPPORTED_LAYOUT_KINDS:
+    def validate_supported(self, *, allow_tp_sharded: bool = False) -> None:
+        tp_sharded = allow_tp_sharded and self.kind == "tp-sharded"
+        if self.kind not in _SUPPORTED_LAYOUT_KINDS and not tp_sharded:
             raise WeightBridgeUnavailableError(
                 f"weight layout {self.kind!r} is not supported by this bridge. "
                 "Publish a gathered full-state update or implement a layout-aware "
                 "transport before exposing it to rollout workers."
             )
-        if self.tensor_parallel_size != 1:
+        if tp_sharded and (
+            self.world_size != self.tensor_parallel_size
+            or self.data_parallel_size != 1
+            or self.zero_stage != 0
+        ):
+            raise WeightManifestValidationError("invalid tp-sharded weight layout")
+        if self.tensor_parallel_size != 1 and not tp_sharded:
             raise WeightBridgeUnavailableError(
                 "tensor-parallel weight layouts are not supported by this bridge. "
                 "Publish a complete per-consumer layout or add a tensor-parallel adapter."
@@ -788,12 +795,8 @@ def _required_storage_numel(
 
 
 def _tensor_sha256(tensor: torch.Tensor) -> str:
-    snapshot = tensor.detach()
-    if snapshot.device.type != "cpu":
-        snapshot = snapshot.cpu()
-    if not snapshot.is_contiguous():
-        snapshot = snapshot.contiguous()
-    return hashlib.sha256(bytes(snapshot.untyped_storage())).hexdigest()
+    flat = tensor.detach().cpu().contiguous().reshape(-1)
+    return hashlib.sha256(memoryview(flat.view(torch.uint8).numpy())).hexdigest()
 
 
 def _resolve_cuda_device_uuid(device_index: int) -> str:
@@ -1351,7 +1354,9 @@ class WeightUpdateRejectedError(WeightBridgeError):
 def _validated_manifest_metadata(metadata: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     manifest_metadata = dict(metadata or {})
     layout = WeightLayout.from_metadata(manifest_metadata)
-    layout.validate_supported()
+    layout.validate_supported(
+        allow_tp_sharded=WEIGHT_SYNC_IDENTITY_KEY in manifest_metadata,
+    )
     manifest_metadata["layout"] = layout.to_metadata()
     return manifest_metadata
 
@@ -1657,7 +1662,11 @@ class LocalTensorCopyBridge:
         manifest: WeightUpdateManifest,
     ) -> None:
         expected = record.manifest
-        WeightLayout.from_metadata(manifest.metadata).validate_supported()
+        layout = WeightLayout.from_metadata(manifest.metadata)
+        strict = WEIGHT_SYNC_IDENTITY_KEY in expected.metadata
+        layout.validate_supported(allow_tp_sharded=strict)
+        if strict and layout != WeightLayout.from_metadata(expected.metadata):
+            raise WeightManifestValidationError("weight layout differs from the published layout")
         if manifest.transport != expected.transport:
             raise WeightManifestValidationError(
                 f"transport mismatch: expected {expected.transport}, got {manifest.transport}"
