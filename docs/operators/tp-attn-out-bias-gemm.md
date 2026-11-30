@@ -101,10 +101,8 @@ Rows are processed in independent slices when one output payload exceeds that
 capacity. Channel reduction order is unchanged by those row slices. A native
 GEMM launch supports at most 1,048,560 rows; larger unsliced calls fail closed.
 
-The CPU reference is restricted to CPU tensors. In the PyTorch 2.4.1 CI profile,
-CUDA `torch.addcmul` differs from scalar `fmaf` on adversarial inputs. Production
-execution therefore uses the native CUDA kernels, and CPU reference tests use
-the independently checked CPU primitive. There is no CUDA reference fallback.
+The CPU reference uses the WS1 single-rounding FP32 arithmetic for the reduction tree
+and weight gradient. The scalar `fmaf` oracle checks rounding independently.
 
 ## Accuracy
 

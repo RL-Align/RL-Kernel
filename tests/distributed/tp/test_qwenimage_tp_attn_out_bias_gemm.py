@@ -21,6 +21,7 @@ from rl_engine.reference.model_specific.qwenimage.tp_attn_out_bias_gemm import (
     shard_attn_out_parameters,
     validate_attn_out,
 )
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_attn_out import (
     ATTN_OUT_LAYOUTS,
     ATTN_OUT_WORKLOADS,
@@ -33,19 +34,6 @@ cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA required",
 )
-
-
-def equal_bytes(a, b):
-    if a is None or b is None:
-        return a is b
-    return (
-        a.dtype == b.dtype
-        and a.shape == b.shape
-        and torch.equal(
-            a.contiguous().reshape(-1).view(torch.uint8),
-            b.contiguous().reshape(-1).view(torch.uint8),
-        )
-    )
 
 
 def inputs(rows, dtype, seed=386):
@@ -138,7 +126,7 @@ def test_tp1_native_all_gradients(dtype, rows, bias_present):
     b = b if bias_present else None
     expected = native(x, w, b, grad, keys)
     actual = adapted(module.QwenImageTPAttnOutBiasGemmCudaOp(), x, w, b, grad, keys)
-    assert all(equal_bytes(a, z) for a, z in zip(actual, expected))
+    assert all(tensor_bytes_equal(a, z) for a, z in zip(actual, expected))
 
 
 @cuda
@@ -149,7 +137,7 @@ def test_independent_cpu_reference_and_accuracy(dtype):
     y = QwenImageTPAttnOutBiasGemmReference()(*cpu)
     grads = torch.autograd.grad(y, cpu, grad.cpu())
     actual = adapted(module.QwenImageTPAttnOutBiasGemmCudaOp(), x, w, b, grad, keys)
-    assert all(equal_bytes(a.cpu(), z) for a, z in zip(actual, (y, *grads)))
+    assert all(tensor_bytes_equal(a.cpu(), z) for a, z in zip(actual, (y, *grads)))
     independent = torch.nn.functional.linear(cpu[0].float(), cpu[1].float(), cpu[2].float())
     torch.testing.assert_close(
         actual[0].float().cpu(),
@@ -174,7 +162,7 @@ def test_row_layouts_and_capacity_chunking(dtype):
     for values, cuts in [((x, grad, keys), [(0, 1), (1, 8), (8, 17)]), (padded, None)]:
         a, g, k = values
         actual = adapted(op, a, w, b, g, k, cuts)
-        assert all(equal_bytes(v, z) for v, z in zip(actual, expected))
+        assert all(tensor_bytes_equal(v, z) for v, z in zip(actual, expected))
 
     # TP1 transport mock exercises row-capacity splitting without changing sums.
     class IdentityCollective:
@@ -190,7 +178,7 @@ def test_row_layouts_and_capacity_chunking(dtype):
     chunked = adapted(
         module.QwenImageTPAttnOutBiasGemmCudaOp(IdentityCollective()), x, w, b, grad, keys
     )
-    assert all(equal_bytes(v, z) for v, z in zip(chunked, expected))
+    assert all(tensor_bytes_equal(v, z) for v, z in zip(chunked, expected))
 
 
 @cuda
@@ -209,9 +197,9 @@ def test_noncontiguous_upstream_and_frozen_parameters(frozen):
         )
         y.backward(storage[:, ::2])
     session.validate_complete()
-    assert equal_bytes(x.grad, expected[1])
-    assert equal_bytes(w.grad, expected[2] if w.requires_grad else None)
-    assert equal_bytes(b.grad, expected[3] if b.requires_grad else None)
+    assert tensor_bytes_equal(x.grad, expected[1])
+    assert tensor_bytes_equal(w.grad, expected[2] if w.requires_grad else None)
+    assert tensor_bytes_equal(b.grad, expected[3] if b.requires_grad else None)
 
 
 @cuda
@@ -247,7 +235,7 @@ def test_tp1_noncurrent_device(dtype):
         torch.cuda.set_device(0)
         actual = adapted(module.QwenImageTPAttnOutBiasGemmCudaOp(), x, w, b, grad, keys)
         assert torch.cuda.current_device() == 0
-        assert all(equal_bytes(a, z) for a, z in zip(actual, expected))
+        assert all(tensor_bytes_equal(a, z) for a, z in zip(actual, expected))
     finally:
         torch.cuda.set_device(original)
 
@@ -271,7 +259,7 @@ def test_both_streams_share_one_session(dtype):
     session.validate_complete()
     for stream, gold in enumerate(expected):
         actual = outputs[stream], *grads[stream * 3 : (stream + 1) * 3]
-        assert all(equal_bytes(a, z) for a, z in zip(actual, gold))
+        assert all(tensor_bytes_equal(a, z) for a, z in zip(actual, gold))
 
 
 @cuda
@@ -283,7 +271,7 @@ def test_registry_inference_and_missing_extension_fail_closed(monkeypatch):
     with torch.no_grad():
         actual = op(x.requires_grad_(), w.requires_grad_(), b)
     expected = (_C.qwenimage_attn_out_tree_gemm(x.float(), w.float()) + b.float()).to(x.dtype)
-    assert equal_bytes(actual, expected)
+    assert tensor_bytes_equal(actual, expected)
     assert op.implementation_info(x, w, b)["fallback"] is False
     with pytest.raises(ValueError, match="NVIDIA"):
         op(x.cpu(), w.cpu(), b.cpu())
@@ -341,7 +329,7 @@ def check_workload(op, workload, dtype, world=1, rank=0):
         for layout in ATTN_OUT_LAYOUTS:
             local_x, g, k, cuts = attn_out_workload_rows(stream, layout)
             actual = adapted(op, local_x, weight, bias, g, k, cuts)
-            assert all(equal_bytes(a, z) for a, z in zip(actual, expected)), (
+            assert all(tensor_bytes_equal(a, z) for a, z in zip(actual, expected)), (
                 workload,
                 layout,
                 world,
@@ -385,7 +373,7 @@ def real_tp_worker(rank, world, directory):
                     local_w, local_b = shard_attn_out_parameters(w, b, tp_world=world, tp_rank=rank)
                     actual = adapted(op, x[:, owned], local_w, local_b, grad, keys)
                     gold = expected[0], expected[1][:, owned], expected[2][:, owned], expected[3]
-                    assert all(equal_bytes(a, z) for a, z in zip(actual, gold))
+                    assert all(tensor_bytes_equal(a, z) for a, z in zip(actual, gold))
                     checks += 1
                 for workload in ATTN_OUT_WORKLOADS:
                     checks += check_workload(op, workload, dtype, world, rank)
@@ -439,7 +427,10 @@ def scalar_tree(a, b):
     return merge(0, len(roots))
 
 
-def test_cpu_fma_primitive_matches_scalar_oracle():
+def test_cpu_fma_primitive_matches_scalar_oracle(monkeypatch):
+    from rl_engine.reference.model_specific.qwenimage import tp_attn_out_bias_gemm as reference
+
+    monkeypatch.setattr(reference, "HIDDEN", 2)
     generator = torch.Generator().manual_seed(386)
     a, b, c = torch.randn((3, 256), generator=generator)
     # Include operands which distinguish a fused FMA from two rounded operations.
@@ -450,7 +441,12 @@ def test_cpu_fma_primitive_matches_scalar_oracle():
     expected = torch.tensor(
         [oracle(x, y, z) for x, y, z in zip(a.tolist(), b.tolist(), c.tolist())]
     )
-    assert equal_bytes(torch.addcmul(c, a, b), expected)
+    # Each diagonal pair evaluates (c * 1) followed by a fused (a * b + c).
+    op = reference.QwenImageTPAttnOutBiasGemmReference()
+    for i in range(0, a.numel(), 2):
+        x = torch.stack((c[i : i + 2], a[i : i + 2]), dim=1)
+        w = torch.stack((torch.ones_like(b[i : i + 2]), b[i : i + 2]), dim=1)
+        assert tensor_bytes_equal(op(x, w).diagonal(), expected[i : i + 2])
 
 
 @cuda
@@ -464,7 +460,7 @@ def test_tiled_tree_against_scalar_fmaf(world, dtype, rows):
     actual = _C.qwenimage_attn_out_tree_gemm(x, w)
     for row, col in ((0, 0), (1, 31), (15, 63), (rows - 1, 64), (rows - 1, 3071)):
         expected = scalar_tree(x[row].cpu().tolist(), w[col].cpu().tolist())
-        assert equal_bytes(actual[row, col].cpu(), torch.tensor(expected))
+        assert tensor_bytes_equal(actual[row, col].cpu(), torch.tensor(expected))
 
 
 @cuda
@@ -481,7 +477,7 @@ def test_tiled_weight_fold_tail_against_scalar_fmaf(rows):
         value = 0.0
         for g, a in zip(grad[:, n].cpu().tolist(), x[:, k].cpu().tolist()):
             value = oracle(g, a, value)
-        assert equal_bytes(actual[n, k].cpu(), torch.tensor(value))
+        assert tensor_bytes_equal(actual[n, k].cpu(), torch.tensor(value))
 
 
 @cuda

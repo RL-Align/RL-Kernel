@@ -8,16 +8,15 @@ import json
 import platform
 import tempfile
 from datetime import timedelta
+from importlib.metadata import version
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-import triton
 
 from benchmarks.operators.gemm.benchmark_tp_attn_out_bias_gemm import (
-    equal_bytes,
     measure,
     single_gpu_fb,
     tp_calls,
@@ -27,6 +26,7 @@ from rl_engine.backends.cuda.model_specific.qwenimage.tp_attn_out_bias_gemm impo
     shard_attn_out_parameters,
 )
 from rl_engine.distributed import create_deterministic_collective
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_attn_out import (
     ATTN_OUT_WORKLOADS,
     attn_out_workload_rows,
@@ -110,7 +110,9 @@ def worker(rank, args, directory):
                     order = canonical_attn_out_indices(keys)
                     restored = torch.cat(actual[0])[order], actual[1][order], *actual[2:]
                     if op is not None:
-                        assert all(equal_bytes(a, b) for a, b in zip(restored, gold[name])), (
+                        assert all(
+                            tensor_bytes_equal(a, b) for a, b in zip(restored, gold[name])
+                        ), (
                             workload,
                             name,
                             layout,
@@ -204,7 +206,7 @@ def main():
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "triton": triton.__version__,
+        "triton": version("triton"),
         "nccl": torch.cuda.nccl.version(),
         "gpu": torch.cuda.get_device_name(),
         "tp": args.tp,

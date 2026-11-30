@@ -8,11 +8,11 @@ import json
 import platform
 import statistics
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import triton
 
 from rl_engine.backends.cuda.model_specific.qwenimage.tp_attn_out_bias_gemm import (
     QwenImageTPAttnOutBiasGemmCudaOp,
@@ -20,16 +20,7 @@ from rl_engine.backends.cuda.model_specific.qwenimage.tp_attn_out_bias_gemm impo
 from rl_engine.backends.extension import _C
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
-
-
-def equal_bytes(a, b):
-    return (
-        a.shape == b.shape
-        and a.dtype == b.dtype
-        and torch.equal(
-            a.detach().contiguous().view(torch.uint8), b.detach().contiguous().view(torch.uint8)
-        )
-    )
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 
 
 def measure(fn, warmup, samples, distributed=False):
@@ -142,7 +133,7 @@ def main():
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "triton": triton.__version__,
+        "triton": version("triton"),
         "gpu": torch.cuda.get_device_name(),
         "cpu_threads": torch.get_num_threads(),
         "seed": args.seed,
@@ -187,7 +178,7 @@ def main():
 
         gold, actual = single_gpu_fb(x, weight, bias, grad, keys), tp_fb()
         actual = torch.cat(actual[0]), *actual[1:]
-        assert all(equal_bytes(a, b) for a, b in zip(actual, gold))
+        assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, gold))
         del gold, actual
         for backend, forward, fb in [
             ("pytorch", lambda: F.linear(x, weight, bias), torch_fb),

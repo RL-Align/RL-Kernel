@@ -11,34 +11,18 @@ from rl_engine.backends.cuda.model_specific.qwenimage.adaln_mod_projection impor
     require_device,
     require_extension,
 )
+from rl_engine.backends.cuda.model_specific.qwenimage.tensor_parallel import collective_world
 from rl_engine.backends.extension import _C
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.autograd.canonical_backward import active_session
 from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 from rl_engine.reference.model_specific.qwenimage.tp_attn_out_bias_gemm import (
     HIDDEN,
-    TP_SIZES,
     shard_attn_out_parameters,
     validate_attn_out,
 )
 
 _CONTRACT = "qwenimage-attn-out-tp-tree"
-
-
-def _tp_world(collective):
-    world = 1 if collective is None else collective.world_size
-    if type(world) is not int or world not in TP_SIZES:
-        raise ValueError("TP size must be 1, 2, 4 or 8")
-    if collective is not None:
-        if not 0 <= collective.rank < world:
-            raise ValueError("collective rank must be in [0, TP size)")
-        if collective.backend_id != "cuda_ipc_fixed_tree":
-            raise ValueError(
-                "TP attention output requires the existing CUDA deterministic collective"
-            )
-        if collective.max_size_bytes < HIDDEN * 4:
-            raise ValueError("collective capacity cannot hold one FP32 output row")
-    return world
 
 
 def _forward(x, weight, bias, collective):
@@ -140,7 +124,9 @@ class QwenImageTPAttnOutBiasGemmCudaOp:
         if not all(callable(getattr(_C, name, None)) for name in symbols):
             raise RuntimeError("rebuild rl_engine._C with Qwen-Image attention output entry points")
         self.collective = collective
-        self.tp_world = _tp_world(collective)
+        self.tp_world = collective_world(collective)
+        if collective is not None and collective.max_size_bytes < HIDDEN * 4:
+            raise ValueError("collective capacity cannot hold one FP32 output row")
 
     def forward(self, x, weight, bias=None, *, logical_keys=None, parameter_id=None):
         validate_attn_out(x, weight, bias, self.tp_world)
