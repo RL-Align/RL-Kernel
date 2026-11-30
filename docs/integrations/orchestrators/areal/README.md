@@ -11,10 +11,12 @@ Nothing here is a claim of supported AReaL numerics.
 | `rl_engine/integrations/orchestrators/areal/config.py` | Parses one mapping into a frozen `ArealConfig`; the mode alone decides the operator groups |
 | `rl_engine/integrations/orchestrators/areal/install.py` | Installs the Megatron routes in one worker and publishes the three switches they depend on |
 | `rl_engine/integrations/orchestrators/areal/worker_entry.py` | Drops into AReaL's `SchedulingSpec.cmd`: installs, then runs AReaL's RPC server |
-| `rl_engine/integrations/orchestrators/areal/launch.py` | Copies an AReaL YAML with the training command repointed, then starts AReaL's launcher |
+| `rl_engine/integrations/orchestrators/areal/launch.py` | Copies an AReaL YAML with the training command repointed, publishes the rollout-side switches, then starts AReaL's launcher |
+| `rl_engine/integrations/orchestrators/areal/mismatch.py` | Splits a training/rollout log-probability comparison into numerical drift and policy lag |
 
-Not yet present: rollout-side propagation and mismatch statistics (next
-increment), and the AReaL-side hooks of tasks 3/5/6/7 in the issue.
+Not yet present: the AReaL-side hooks of tasks 3/5/6/7 (the upstream PRs), which
+is also what turns the comparison below into a live per-step statistic. Until
+then it runs over log-probabilities that a run recorded separately.
 
 ## Modes
 
@@ -69,6 +71,50 @@ says whether a worker entry is needed. Replacing the wrapper means adding one cl
 and changing the default, not editing the launcher. Every run records the strategy it
 used in `--dry-run` output and in `rlk-areal-config.json`
 (`rl_kernel_areal_injection`), so runs produced by different mechanisms never mix.
+## Rollout side
+
+The two halves of a run are configured differently, because AReaL configures them
+differently:
+
+| Side | Channel | Why |
+| --- | --- | --- |
+| Training workers (actor, ref) | `--rlk-config <json>` in the command | AReaL builds their environment from a whitelist, so exported variables do not reach them |
+| vLLM servers (rollout) | the launcher's own environment | AReaL starts them with `os.environ.copy()`, so `launch.py` exports `RL_KERNEL_VLLM_INTEGRATION`, `RL_KERNEL_MODE`, `VIME_RL_KERNEL_STRICT`, the case ids and the readback directory before starting the launcher |
+
+With mode `off`, `launch.py` exports nothing but its own mode marker, so an off
+run behaves exactly like stock AReaL even in a shell that still carries stale
+RL-Kernel variables.
+
+## Numerical versus policy lag
+
+`mismatch.compare()` takes the training and rollout log-probabilities of the same
+tokens and reports:
+
+- the exact mismatch count and rate (bitwise equality, the strict criterion);
+- the same split for same-version tokens, and separately for tokens whose
+  behaviour policy is older, so policy lag is never reported as numerical error;
+- absolute log-probability error percentiles;
+- the importance-ratio distribution and, with a clip value, how many tokens fall
+  outside `[1/clip, clip]`.
+
+`mismatch.write_comparison()` records the result as JSON under the run's readback
+directory.
+
+```python
+from rl_engine.integrations.orchestrators.areal import mismatch
+
+comparison, path = mismatch.compare_and_record(
+    readback_dir,
+    "pilot-a/strict/step-40",
+    training_logprobs,
+    rollout_logprobs,
+    mask=selected_token_mask,
+    policy_version=policy_versions,
+    behaviour_version=behaviour_versions,
+    clip=5.0,
+)
+print(mismatch.summarize(comparison))
+```
 
 ## Why the configuration travels as a file
 

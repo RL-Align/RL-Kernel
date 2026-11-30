@@ -128,7 +128,27 @@ def test_worker_config_file_records_mode_and_readback(areal_config: Path, tmp_pa
     # The mode is carried on the plan and in the worker's JSON, never as an
     # environment variable: nothing reads RL_KERNEL_AREAL_MODE.
     assert plan.mode == "observe"
-    assert plan.environment == {"RL_KERNEL_READBACK_DIR": str(readback)}
+    assert "RL_KERNEL_AREAL_MODE" not in plan.environment
+    assert plan.environment["RL_KERNEL_READBACK_DIR"] == str(readback)
+
+
+def test_off_mode_exports_nothing(areal_config: Path, tmp_path: Path) -> None:
+    plan = _prepare(areal_config, tmp_path, mode="off")
+
+    assert plan.environment == {}
+    assert plan.mode == "off"
+
+
+def test_rollout_environment_enables_the_vllm_plugin(areal_config: Path, tmp_path: Path) -> None:
+    plan = _prepare(areal_config, tmp_path, mode="strict")
+
+    environment = plan.environment
+    assert environment["RL_KERNEL_VLLM_INTEGRATION"] == "1"
+    assert environment["RL_KERNEL_MODE"] == "strict"
+    assert environment["VIME_RL_KERNEL_STRICT"] == "1"
+    assert environment["RL_KERNEL_ATTENTION_CASE"] == "R/R"
+    assert environment["RL_KERNEL_FFN_CASE"] == "R/R"
+    assert environment["RL_KERNEL_LOGP_CASE"] == "R/R"
 
 
 def test_observe_without_a_readback_directory_is_refused(
@@ -270,6 +290,26 @@ def test_dry_run_does_not_start_the_launcher(areal_config: Path, tmp_path: Path,
     assert "command: /opt/python examples/math/gsm8k_rl.py --config" in printed
 
 
+def test_the_module_is_runnable_as_a_command() -> None:
+    """The documented entry point is ``python -m ...launch``, so the guard must exist.
+
+    Without it the module imports and silently exits 0 without doing anything,
+    which reads exactly like a successful no-op run.
+    """
+    import subprocess
+    import sys
+
+    completed = subprocess.run(
+        [sys.executable, "-m", "rl_engine.integrations.orchestrators.areal.launch", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "Launch an AReaL run with RL-Kernel routes" in completed.stdout
+
+
 def test_run_receives_the_command_and_environment(areal_config: Path, tmp_path: Path) -> None:
     seen: dict[str, object] = {}
 
@@ -300,26 +340,6 @@ def test_run_receives_the_command_and_environment(areal_config: Path, tmp_path: 
     assert seen["command"][:2] == ["/opt/python", "examples/math/gsm8k_rl.py"]
     assert "RL_KERNEL_AREAL_MODE" not in seen["environment"]
     assert seen["environment"]["RL_KERNEL_READBACK_DIR"] == str(tmp_path / "readbacks")
-
-
-def test_the_module_is_runnable_as_a_command() -> None:
-    """The documented entry point is ``python -m ...launch``, so the guard must exist.
-
-    Without it the module imports and silently exits 0 without doing anything,
-    which reads exactly like a successful no-op run.
-    """
-    import subprocess
-    import sys
-
-    completed = subprocess.run(
-        [sys.executable, "-m", "rl_engine.integrations.orchestrators.areal.launch", "--help"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert "Launch an AReaL run with RL-Kernel routes" in completed.stdout
 
 
 def test_generated_files_land_beside_the_readbacks(areal_config: Path, tmp_path: Path) -> None:
