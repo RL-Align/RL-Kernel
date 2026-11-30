@@ -358,6 +358,13 @@ class _RankGroup:
             self.rank, self.size = dist.get_rank(group), dist.get_world_size(group)
             if self.rank < 0:
                 raise WeightUpdateRejectedError("worker is not in the weight-sync process group")
+        # Point-to-point calls take global ranks: torch 2.4 has no group_src/group_dst.
+        self.global_ranks = [self._global_rank(rank) for rank in range(self.size)]
+
+    def _global_rank(self, rank: int) -> int:
+        if self.size == 1 or self.group is None or self.group is dist.GroupMember.WORLD:
+            return rank
+        return dist.get_global_rank(self.group, rank)
 
     def reports(self, value: Any) -> list[Any]:
         if self.size == 1:
@@ -394,12 +401,12 @@ class _RankGroup:
             for rank, part in zip(unique, parts, strict=True):
                 if rank != 0 and part.numel():
                     raw = part.reshape(-1).view(torch.uint8)
-                    dist.recv(raw, group=self.group, group_src=rank)
+                    dist.recv(raw, src=self.global_ranks[rank], group=self.group)
         elif self.rank in unique:
             assert tensor is not None
             if tensor.numel():
                 raw = tensor.reshape(-1).view(torch.uint8)
-                dist.send(raw, group=self.group, group_dst=0)
+                dist.send(raw, dst=self.global_ranks[0], group=self.group)
         return parts
 
 

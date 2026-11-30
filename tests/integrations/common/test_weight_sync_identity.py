@@ -3,12 +3,17 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import timedelta
 import hashlib
+from pathlib import Path
+import socket
 import struct
 from threading import Barrier, Lock
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from rl_engine.integrations.common import weight_sync_identity as sync
 from rl_engine.integrations.common.weights import (
@@ -19,7 +24,9 @@ from rl_engine.integrations.common.weights import (
     WeightManifestValidationError,
     WeightUpdateRejectedError,
     _tensor_sha256,
+    make_weight_bridge,
 )
+from rl_engine.integrations.engines.rollout.interface import RolloutExecutor
 
 TARGET = "model.language_model.layers.0.self_attn.q_proj"
 NORM = "model.language_model.norm.weight"
@@ -400,3 +407,88 @@ def test_all_ranks_reject_divergent_installed_replicas(monkeypatch, kind, tp):
 
     with ThreadPoolExecutor(max_workers=tp) as executor:
         list(executor.map(verify, range(tp)))
+
+
+def test_point_to_point_uses_global_ranks_with_torch_2_4_signatures(monkeypatch):
+    """torch 2.4.1 send/recv accept only global `dst`/`src`, not group_dst/group_src."""
+    calls = []
+
+    def send(tensor, dst=None, group=None, tag=0):
+        calls.append(("send", dst, group))
+
+    def recv(tensor, src=None, group=None, tag=0):
+        calls.append(("recv", src, group))
+        tensor.fill_(7)
+
+    subgroup = object()
+    monkeypatch.setattr(sync.dist, "send", send)
+    monkeypatch.setattr(sync.dist, "recv", recv)
+    monkeypatch.setattr(sync.dist, "get_backend", lambda group: "gloo")
+    monkeypatch.setattr(sync.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(sync.dist, "get_global_rank", lambda group, rank: 3 + rank)
+    for rank in range(2):
+        monkeypatch.setattr(sync.dist, "get_rank", lambda group, rank=rank: rank)
+        group = sync._RankGroup(subgroup)
+        group.reports = lambda value: [value, None]
+        assert group.global_ranks == [3, 4]
+        parts = group.gather(torch.zeros(2, dtype=torch.bfloat16), range(2))
+        if rank == 0:
+            assert parts[1].view(torch.uint8).tolist() == [7] * 4
+    assert calls == [("recv", 4, subgroup), ("send", 3, subgroup)]
+
+
+def _subgroup_worker(rank, rendezvous, world):
+    """Trainer and rollout TP2 on global ranks 1 and 2 of a three-rank world."""
+    dist.init_process_group(
+        "gloo",
+        init_method=Path(rendezvous).as_uri(),
+        world_size=world,
+        rank=rank,
+        timeout=timedelta(seconds=45),
+    )
+    group = dist.new_group([1, 2], timeout=timedelta(seconds=45))
+    try:
+        if rank == 0:
+            return
+        base, _, policy = _golden()
+        local = {
+            name: spec.shard(base[name], rank - 1, 2).clone()
+            for name, spec in policy.shard_specs.items()
+        }
+        publishers = (
+            {r: make_weight_bridge("shared-memory") for r in range(2)} if rank == 1 else None
+        )
+        manifests = sync.CrossTPWeightSyncCoordinator(policy).publish_distributed(
+            local, publishers, weight_version=1, rollout_tp=2, group=group
+        )
+        delivered = [None, None]
+        dist.all_gather_object(delivered, manifests, group=group)
+        manifest = delivered[0][rank - 1]
+        expected = sync.logical_weight_hashes(policy, {0: base})
+        assert manifest.metadata[WEIGHT_SYNC_IDENTITY_KEY]["expected_weight_sync_hash"] == (
+            expected.weight_sync_hash
+        )
+        executor = RolloutExecutor(
+            weight_bridge=make_weight_bridge("shared-memory"),
+            weight_install_adapter=_ParameterInstaller(rank - 1, False, None),
+            weight_sync_verifier=sync.WeightSyncIdentityVerifier(policy, rollout_tp=2, group=group),
+        )
+        executor.update_weights(manifest)
+        assert executor.weight_sync_provenance["weight_sync_hash"] == expected.weight_sync_hash
+        executor.release_weights()
+        dist.barrier(group=group)
+        for target, handle in (manifests or {}).items():
+            publishers[target].release(handle.update_id)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gloo_subgroup_starting_at_nonzero_global_rank(tmp_path):
+    if not dist.is_gloo_available():
+        pytest.skip("requires the Gloo backend")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
+            pass
+    except PermissionError:
+        pytest.skip("Gloo requires IPv4 sockets, which are blocked in this environment")
+    mp.spawn(_subgroup_worker, nprocs=3, args=(tmp_path / "gloo-rendezvous", 3))
