@@ -118,6 +118,18 @@ def install_from_config(
                 attention_classes=attention_classes,
                 ffn_classes=ffn_classes,
             )
+    except ModuleNotFoundError as error:
+        # A strict install reaches for megatron APIs this integration does not own.
+        # When the pinned megatron lacks one, the bare ModuleNotFoundError reads
+        # like our bug; say what it actually means instead.
+        _restore_environ(snapshot)
+        if error.name and "linear_cross_entropy" in error.name:
+            raise RuntimeError(
+                "strict routes need megatron.core.transformer.linear_cross_entropy, which "
+                f"this megatron-core does not ship ({error.name}). Run this stack with "
+                "mode=observe, or use a megatron-core that provides that module."
+            ) from error
+        raise
     except BaseException:
         # A fail-closed install must not leave the process advertising a policy
         # it never installed: a caller that catches the error would otherwise
