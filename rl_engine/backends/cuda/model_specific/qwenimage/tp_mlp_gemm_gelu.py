@@ -11,12 +11,12 @@ from rl_engine.backends.cuda.model_specific.qwenimage.adaln_mod_projection impor
     require_device,
     require_extension,
 )
+from rl_engine.backends.cuda.model_specific.qwenimage.tensor_parallel import collective_world
 from rl_engine.backends.extension import _C
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.autograd.canonical_backward import active_session
 from rl_engine.reference.model_specific.qwenimage.tp_mlp_gemm_gelu import (
     HIDDEN,
-    TP_SIZES,
     shard_mlp_parameters,
     validate_mlp,
 )
@@ -121,16 +121,9 @@ class QwenImageTPMlpGemmGeluCudaOp:
         if not all(callable(getattr(_C, "mlp_up_gemm_gelu_cuda_" + s, None)) for s in symbols):
             raise RuntimeError("rebuild rl_engine._C with the fixed-tree MLP entry points")
         self.collective = collective
-        self.tp_world = 1 if collective is None else collective.world_size
-        if type(self.tp_world) is not int or self.tp_world not in TP_SIZES:
-            raise ValueError("TP size must be 1, 2, 4 or 8")
-        if collective is not None:
-            if not 0 <= collective.rank < self.tp_world:
-                raise ValueError("collective rank must be in [0, TP size)")
-            if collective.backend_id != "cuda_ipc_fixed_tree":
-                raise ValueError("TP MLP requires the existing CUDA deterministic collective")
-            if collective.max_size_bytes < HIDDEN * 4:
-                raise ValueError("collective capacity cannot hold one FP32 output row")
+        self.tp_world = collective_world(collective)
+        if collective is not None and collective.max_size_bytes < HIDDEN * 4:
+            raise ValueError("collective capacity cannot hold one FP32 output row")
 
     def forward(
         self, x, up_weight, up_bias, down_weight, down_bias, *, logical_keys=None, parameter_id=None
@@ -155,14 +148,14 @@ class QwenImageTPMlpGemmGeluCudaOp:
             raise RuntimeError("distributed MLP autograd requires a canonical backward session")
         trainable = torch.is_grad_enabled() and any(t.requires_grad for t in parameters)
         if trainable:
-            if active_session() is None:
+            if session is None:
                 raise RuntimeError("trainable MLP parameters require a canonical backward session")
             if logical_keys is None or not isinstance(parameter_id, str) or not parameter_id:
                 raise ValueError("trainable MLP parameters require logical_keys and parameter_id")
         x, up_weight, up_bias, down_weight, down_bias = (
             t.contiguous() for t in (x, up_weight, up_bias, down_weight, down_bias)
         )
-        if not torch.is_grad_enabled() or not any(t.requires_grad for t in (x, *parameters)):
+        if not differentiable:
             hidden, _ = _C.mlp_up_gemm_gelu_cuda_forward(x, up_weight, up_bias, False)
             return _tree_and_reduce(hidden, down_weight, self.collective, down_bias)
         previous = None

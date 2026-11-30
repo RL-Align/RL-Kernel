@@ -893,23 +893,17 @@ torch::Tensor mlp_up_gemm_gelu_cuda_db(torch::Tensor grad) {
     TORCH_CHECK(grad.scalar_type() == at::kBFloat16,
                 "mlp_up_gemm_gelu_cuda_db requires bf16 operands");
     const int64_t cols = grad.size(-1);
-    const int64_t rows = grad.numel() / cols;
-    auto db = torch::empty({cols}, grad.options().dtype(at::kFloat));
-    if (db.numel() == 0 || rows == 0) {
-        if (db.numel() != 0) {
-            db.zero_();
-        }
-        return db;
+    auto options = grad.options().dtype(at::kFloat);
+    if (grad.numel() == 0) {
+        return torch::zeros({cols}, options);
     }
+    const int64_t rows = grad.numel() / cols;
+    auto db = torch::empty({cols}, options);
     auto gc = grad.contiguous();
     const int blocks = static_cast<int>((cols + DB_CT - 1) / DB_CT);
     const int smem = 2 * DB_TR * DB_CT * static_cast<int>(sizeof(nv_bf16));
-    static bool configured = false;
-    if (!configured) {
-        cudaFuncSetAttribute(mlp_up_gemm_gelu_db_fold_wide_kernel,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        configured = true;
-    }
+    C10_CUDA_CHECK(cudaFuncSetAttribute(mlp_up_gemm_gelu_db_fold_wide_kernel,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     mlp_up_gemm_gelu_db_fold_wide_kernel<<<blocks, DB_THREADS, smem,
                                            at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const nv_bf16*>(gc.data_ptr<at::BFloat16>()), db.data_ptr<float>(),

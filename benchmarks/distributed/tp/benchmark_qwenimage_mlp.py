@@ -8,31 +8,28 @@ import json
 import platform
 import tempfile
 from datetime import timedelta
+from importlib.metadata import version
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import triton
 
-from benchmarks.operators.gemm.benchmark_tp_mlp_gemm_gelu import (
-    equal_bytes,
-    measure,
-    mlp_calls,
-    native_mlp,
-    pytorch_mlp_calls,
-)
+from benchmarks.operators.gemm.benchmark_tp_attn_out_bias_gemm import measure
+from benchmarks.operators.gemm.benchmark_tp_mlp_gemm_gelu import pytorch_mlp_calls
 from rl_engine.backends.cuda.model_specific.qwenimage.tp_mlp_gemm_gelu import (
     QwenImageTPMlpGemmGeluCudaOp,
     shard_mlp_parameters,
 )
 from rl_engine.distributed import create_deterministic_collective
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_mlp import (
     MLP_WORKLOADS,
     canonical_mlp_indices,
     make_mlp_workload,
     mlp_workload_rows,
 )
+from rl_engine.validation.operators.qwenimage_mlp import mlp_calls, native_mlp
 
 
 def worker(rank, args, directory):
@@ -92,7 +89,9 @@ def worker(rank, args, directory):
                     order = canonical_mlp_indices(keys)
                     restored = (torch.cat(actual[0])[order], actual[1][order], *actual[2:])
                     if args.backend == "tp":
-                        assert all(equal_bytes(a, b) for a, b in zip(restored, gold[name])), (
+                        assert all(
+                            tensor_bytes_equal(a, b) for a, b in zip(restored, gold[name])
+                        ), (
                             workload,
                             name,
                             layout,
@@ -196,7 +195,7 @@ def main():
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "triton": triton.__version__,
+        "triton": version("triton"),
         "nccl": torch.cuda.nccl.version(),
         "gpu": torch.cuda.get_device_name(),
         "backend": args.backend,

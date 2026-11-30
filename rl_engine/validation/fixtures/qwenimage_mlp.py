@@ -52,3 +52,25 @@ __all__ = [
     "make_mlp_workload",
     "mlp_workload_rows",
 ]
+
+
+def make_inputs(rows, seed=386, device="cuda"):
+    generator = torch.Generator().manual_seed(seed)
+
+    def rand(shape, scale=1):
+        return (torch.randn(shape, generator=generator) * scale).to(
+            device=device, dtype=torch.bfloat16
+        )
+
+    x = rand((rows, HIDDEN))
+    parameters = (
+        rand((INTERMEDIATE, HIDDEN), HIDDEN**-0.5),
+        rand((INTERMEDIATE,), 0.1),
+        rand((HIDDEN, INTERMEDIATE), INTERMEDIATE**-0.5),
+        rand((HIDDEN,), 0.1),
+    )
+    grad = rand(x.shape, HIDDEN**-0.5)
+    keys = torch.stack(
+        (torch.zeros(rows, device=device, dtype=torch.int64), torch.arange(rows, device=device)), 1
+    )
+    return x, parameters, grad, keys

@@ -9,58 +9,13 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from benchmarks.operators.gemm.benchmark_tp_attn_out_bias_gemm import equal_bytes, measure
+from benchmarks.operators.gemm.benchmark_tp_attn_out_bias_gemm import measure
 from rl_engine.backends.cuda.model_specific.qwenimage.tp_mlp_gemm_gelu import (
     QwenImageTPMlpGemmGeluCudaOp,
 )
-from rl_engine.backends.extension import _C
-from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from rl_engine.validation.fixtures.qwenimage_mlp import canonical_mlp_indices
-
-
-def native_mlp(x, up_weight, up_bias, down_weight, down_bias, grad, keys):
-    """Evaluate the WS1 tree using the existing pre-output and BF16 dX entries."""
-    hidden, pre = _C.mlp_up_gemm_gelu_cuda_forward(x, up_weight, up_bias, True)
-    _, partial = _C.mlp_up_gemm_gelu_cuda_forward(hidden, down_weight, None, True)
-    y = (partial + down_bias.float()).to(x.dtype)
-    dh = _C.mlp_up_gemm_gelu_cuda_dx(grad, down_weight)
-    gate = _C.mlp_up_gemm_gelu_cuda_gate(dh, pre)
-    dx = _C.mlp_up_gemm_gelu_cuda_dx(gate, up_weight)
-    order = canonical_mlp_indices(keys)
-    return (
-        y[order],
-        dx[order],
-        _C.mlp_up_gemm_gelu_cuda_dw(gate[order], x[order]),
-        _C.mlp_up_gemm_gelu_cuda_db(gate[order]).to(x.dtype),
-        _C.mlp_up_gemm_gelu_cuda_dw(grad[order], hidden[order]),
-        _C.mlp_up_gemm_gelu_cuda_db(grad[order]).to(x.dtype),
-    )
-
-
-def mlp_calls(op, x, parameters, grad, keys, cuts, parameter_id="mlp"):
-    """Keep fixture preparation outside timing and retain each layout's calls."""
-
-    def project():
-        return tuple(op(x[start:stop], *parameters) for start, stop in cuts)
-
-    def forward_backward():
-        with canonical_backward_session() as session:
-            ys = [
-                op(
-                    x[start:stop],
-                    *parameters,
-                    logical_keys=keys[start:stop],
-                    parameter_id=parameter_id,
-                )
-                for start, stop in cuts
-            ]
-            grads = torch.autograd.grad(
-                ys, (x, *parameters), [grad[start:stop] for start, stop in cuts]
-            )
-        session.validate_complete()
-        return tuple(ys), *grads
-
-    return torch.no_grad()(project), forward_backward
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
+from rl_engine.validation.fixtures.qwenimage_mlp import make_inputs
+from rl_engine.validation.operators.qwenimage_mlp import mlp_calls, native_mlp
 
 
 def pytorch_mlp_calls(x, parameters, grad, cuts):
@@ -85,28 +40,6 @@ def pytorch_mlp_calls(x, parameters, grad, cuts):
     return torch.no_grad()(project), forward_backward
 
 
-def make_inputs(rows, seed=386, device="cuda"):
-    generator = torch.Generator().manual_seed(seed)
-
-    def rand(shape, scale=1):
-        return (torch.randn(shape, generator=generator) * scale).to(
-            device=device, dtype=torch.bfloat16
-        )
-
-    x = rand((rows, 3072))
-    parameters = (
-        rand((12288, 3072), 3072**-0.5),
-        rand((12288,), 0.1),
-        rand((3072, 12288), 12288**-0.5),
-        rand((3072,), 0.1),
-    )
-    grad = rand(x.shape, 3072**-0.5)
-    keys = torch.stack(
-        (torch.zeros(rows, device=device, dtype=torch.int64), torch.arange(rows, device=device)), 1
-    )
-    return x, parameters, grad, keys
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 129, 4096, 6032, 6889])
@@ -129,7 +62,9 @@ def main():
         parameters = tuple(p.requires_grad_() for p in parameters)
         f, fb = mlp_calls(op, x, parameters, grad, keys, [(0, rows)])
         actual = fb()
-        assert all(equal_bytes(a, b) for a, b in zip((torch.cat(actual[0]), *actual[1:]), expected))
+        assert all(
+            tensor_bytes_equal(a, b) for a, b in zip((torch.cat(actual[0]), *actual[1:]), expected)
+        )
         del actual, expected
         for backend, pair in (
             ("tp1", (f, fb)),

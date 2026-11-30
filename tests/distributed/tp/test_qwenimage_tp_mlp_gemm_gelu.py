@@ -11,12 +11,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from benchmarks.operators.gemm.benchmark_tp_mlp_gemm_gelu import (
-    equal_bytes,
-    make_inputs,
-    mlp_calls,
-    native_mlp,
-)
 from rl_engine.backends.cuda.model_specific.qwenimage import tp_mlp_gemm_gelu as module
 from rl_engine.backends.extension import _C
 from rl_engine.reference.gemm.mlp_up_gemm_gelu import (
@@ -31,13 +25,16 @@ from rl_engine.reference.model_specific.qwenimage.tp_mlp_gemm_gelu import (
     shard_mlp_parameters,
     validate_mlp,
 )
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_mlp import (
     MLP_LAYOUTS,
     MLP_WORKLOADS,
     canonical_mlp_indices,
+    make_inputs,
     make_mlp_workload,
     mlp_workload_rows,
 )
+from rl_engine.validation.operators.qwenimage_mlp import mlp_calls, native_mlp
 
 cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -62,7 +59,7 @@ def test_forward_and_gradients(rows, seed):
     x, parameters, grad, keys = values
     actual = adapted(module.QwenImageTPMlpGemmGeluCudaOp(), x, parameters, grad, keys)
     expected = native_mlp(x, *parameters, grad, keys)
-    assert all(equal_bytes(a, b) for a, b in zip(actual, expected))
+    assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected))
 
 
 @cuda
@@ -75,9 +72,9 @@ def test_fp32_partial_entry(reduction):
     ]
     _, pre = _C.mlp_up_gemm_gelu_cuda_forward(a, b, None, True)
     actual = _C.mlp_up_gemm_gelu_cuda_tree_fp32(a, b)
-    assert actual.dtype == torch.float32 and equal_bytes(actual, pre)
+    assert actual.dtype == torch.float32 and tensor_bytes_equal(actual, pre)
     independent = tree_gemm(a[:2].cpu(), b[:4].t().cpu())
-    assert equal_bytes(actual[:2, :4].cpu(), independent)
+    assert tensor_bytes_equal(actual[:2, :4].cpu(), independent)
 
 
 @cuda
@@ -86,7 +83,7 @@ def test_independent_cpu_precision():
     up_weight, up_bias, down_weight, down_bias = parameters
     hidden, pre = _C.mlp_up_gemm_gelu_cuda_forward(x, up_weight, up_bias, True)
     cpu_pre = tree_gemm(x[:2].cpu(), up_weight[:8].t().cpu()) + up_bias[:8].float().cpu()
-    assert equal_bytes(pre[:2, :8].cpu(), cpu_pre)
+    assert tensor_bytes_equal(pre[:2, :8].cpu(), cpu_pre)
     torch.testing.assert_close(
         hidden[:2, :8].float().cpu(), gelu_tanh_fp32(cpu_pre), atol=0.05, rtol=0.02
     )
@@ -96,16 +93,16 @@ def test_independent_cpu_precision():
     dh = _C.mlp_up_gemm_gelu_cuda_dx(grad, down_weight)
     gate = _C.mlp_up_gemm_gelu_cuda_gate(dh, pre)
     cpu_dh = tree_gemm(grad[:2].cpu(), down_weight[:, :8].cpu()).to(torch.bfloat16)
-    assert equal_bytes(dh[:2, :8].cpu(), cpu_dh)
+    assert tensor_bytes_equal(dh[:2, :8].cpu(), cpu_dh)
     cpu_gate = mlp_up_gemm_gelu_reference_gate(cpu_pre, cpu_dh)
     torch.testing.assert_close(gate[:2, :8].float().cpu(), cpu_gate.float(), atol=0.1, rtol=0.02)
     cpu_dx = tree_gemm(gate[:2].cpu(), up_weight[:, :8].cpu()).to(torch.bfloat16)
-    assert equal_bytes(result[1][:2, :8].cpu(), cpu_dx)
+    assert tensor_bytes_equal(result[1][:2, :8].cpu(), cpu_dx)
     for index, rows, grads in [(2, x, gate), (4, hidden, grad)]:
         cpu_dw = left_fold_weight_gradient(grads[:, :8].cpu(), rows[:, :8].cpu()).to(torch.bfloat16)
         cpu_db = left_fold_bias_gradient(grads[:, :8].cpu()).to(torch.bfloat16)
-        assert equal_bytes(result[index][:8, :8].cpu(), cpu_dw)
-        assert equal_bytes(result[index + 1][:8].cpu(), cpu_db)
+        assert tensor_bytes_equal(result[index][:8, :8].cpu(), cpu_dw)
+        assert tensor_bytes_equal(result[index + 1][:8].cpu(), cpu_db)
 
 
 @cuda
@@ -132,7 +129,7 @@ def test_parameter_bi(layout):
     stream = {"x": x[None, None], "grad": grad[None, None], "keys": keys[None, None]}
     local_x, g, k, cuts = mlp_workload_rows(stream, layout)
     result = adapted(module.QwenImageTPMlpGemmGeluCudaOp(), local_x, parameters, g, k, cuts)
-    assert all(equal_bytes(a, b) for a, b in zip(result, expected))
+    assert all(tensor_bytes_equal(a, b) for a, b in zip(result, expected))
 
 
 @cuda
@@ -151,9 +148,9 @@ def test_frozen_parameters(frozen):
         y = op(x, *parameters, logical_keys=keys, parameter_id="frozen")
         y.backward(grad)
     session.validate_complete()
-    assert equal_bytes(x.grad, expected[1])
+    assert tensor_bytes_equal(x.grad, expected[1])
     for i, p in enumerate(parameters):
-        assert equal_bytes(p.grad, expected[i + 2]) if p.requires_grad else p.grad is None
+        assert tensor_bytes_equal(p.grad, expected[i + 2]) if p.requires_grad else p.grad is None
 
 
 @cuda
@@ -164,7 +161,7 @@ def test_registry_inference_and_validation(monkeypatch):
     op = KernelRegistry().get_op("qwenimage_tp_mlp_gemm_gelu", device=x.device)
     with torch.no_grad():
         y = op(x, *parameters)
-    assert equal_bytes(y, native_mlp(x, *parameters, grad, keys)[0])
+    assert tensor_bytes_equal(y, native_mlp(x, *parameters, grad, keys)[0])
     assert op.implementation_info(x, *parameters)["fallback"] is False
     with pytest.raises(TypeError, match="bfloat16"):
         validate_mlp(x.float(), *(p.float() for p in parameters))
@@ -199,7 +196,7 @@ def test_independent_streams_in_shared_session():
     session.validate_complete()
     for i in range(2):
         actual = (ys[i], *gradients[5 * i : 5 * (i + 1)])
-        assert all(equal_bytes(a, b) for a, b in zip(actual, expected[i]))
+        assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected[i]))
 
 
 @cuda
@@ -211,7 +208,7 @@ def test_noncontiguous_inputs_and_upstream():
     parameters = tuple(p.t().contiguous().t() if p.ndim == 2 else p for p in parameters)
     assert not x.is_contiguous() and not grad.is_contiguous()
     actual = adapted(module.QwenImageTPMlpGemmGeluCudaOp(), x, parameters, grad, keys)
-    assert all(equal_bytes(a, b) for a, b in zip(actual, expected))
+    assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected))
 
 
 def test_shape_and_topology_validation():
@@ -286,7 +283,7 @@ def check_workload(op, workload, world=1, rank=0):
             for name, value, gold in zip(
                 ("Y", "dX", "dW_up", "db_up", "dW_down", "db_down"), actual, expected
             ):
-                assert equal_bytes(value, gold), (
+                assert tensor_bytes_equal(value, gold), (
                     workload,
                     stream_name,
                     layout,
@@ -337,7 +334,7 @@ def check_adversarial_backward_order(op, world, rank):
     session.validate_complete()
     assert not session._qwenimage_mlp_tails
     actual = (torch.cat(ys), *grads)
-    assert all(equal_bytes(a, b) for a, b in zip(actual, expected))
+    assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected))
 
 
 def real_tp_worker(rank, world, directory):
@@ -364,7 +361,7 @@ def real_tp_worker(rank, world, directory):
                 expected = (full[0], full[1], full[2][own], full[3][own], full[4][:, own], full[5])
                 local = shard_mlp_parameters(*parameters, tp_world=world, tp_rank=rank)
                 actual = adapted(op, x, local, grad, keys)
-                assert all(equal_bytes(a, b) for a, b in zip(actual, expected))
+                assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected))
                 checks += 1
             del x, parameters, grad, keys, full, expected, local, actual
             check_adversarial_backward_order(op, world, rank)
@@ -385,3 +382,22 @@ def test_real_tp(world, tmp_path):
         pytest.skip(f"requires {world} NVIDIA GPUs")
     mp.spawn(real_tp_worker, args=(world, str(tmp_path)), nprocs=world, join=True)
     assert len(list(tmp_path.glob("rank-*.json"))) == world
+
+
+@cuda
+@pytest.mark.parametrize("shape", [(3, 0), (0, 64)])
+def test_bias_gradient_empty(shape):
+    grad = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    actual = _C.mlp_up_gemm_gelu_cuda_db(grad)
+    assert tensor_bytes_equal(
+        actual, torch.zeros(shape[-1], device=grad.device, dtype=torch.float32)
+    )
+
+
+@cuda
+def test_bias_gradient_on_two_devices_in_one_process():
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two NVIDIA GPUs")
+    for device in ("cuda:0", "cuda:1"):
+        grad = torch.ones((4, 64), dtype=torch.bfloat16, device=device)
+        assert tensor_bytes_equal(_C.mlp_up_gemm_gelu_cuda_db(grad), grad.float().sum(dim=0))

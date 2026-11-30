@@ -13,15 +13,16 @@ from rl_engine.reference.gemm.mlp_up_gemm_gelu import (
     mlp_up_gemm_gelu_reference_gate,
     tree_gemm,
 )
+from rl_engine.reference.model_specific.qwenimage import tensor_parallel
 from rl_engine.reference.model_specific.qwenimage.adaln_mod_projection import HIDDEN
-from rl_engine.reference.model_specific.qwenimage.tp_qkv_bias_gemm import TP_SIZES
+
+TP_SIZES = tensor_parallel.TP_SIZES
 
 INTERMEDIATE = 4 * HIDDEN
 
 
 def validate_mlp(x, up_weight, up_bias, down_weight, down_bias, tp_world=1):
-    if type(tp_world) is not int or tp_world not in TP_SIZES:
-        raise ValueError("TP size must be 1, 2, 4 or 8")
+    tensor_parallel.validate_tp_size(tp_world)
     width = INTERMEDIATE // tp_world
     if x.ndim != 2 or not 1 <= x.shape[0] <= 65535 * 64 or x.shape[1] != HIDDEN:
         raise ValueError("x must have shape [M,3072] with 1 <= M <= 4194240")
@@ -38,10 +39,7 @@ def validate_mlp(x, up_weight, up_bias, down_weight, down_bias, tp_world=1):
 def shard_mlp_parameters(up_weight, up_bias, down_weight, down_bias, *, tp_world, tp_rank):
     """Copy matching up rows/down columns into compact per-rank parameters."""
     validate_mlp(up_weight.new_empty((1, HIDDEN)), up_weight, up_bias, down_weight, down_bias)
-    if type(tp_world) is not int or tp_world not in TP_SIZES:
-        raise ValueError("TP size must be 1, 2, 4 or 8")
-    if type(tp_rank) is not int or not 0 <= tp_rank < tp_world:
-        raise ValueError("TP rank must be in [0, TP size)")
+    tensor_parallel.validate_tp_rank(tp_world, tp_rank)
     width = INTERMEDIATE // tp_world
     owned = slice(tp_rank * width, (tp_rank + 1) * width)
     return (
