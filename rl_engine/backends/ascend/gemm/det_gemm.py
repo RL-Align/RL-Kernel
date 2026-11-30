@@ -3,11 +3,11 @@
 
 """Ascend NPU batch-invariant deterministic GEMM (WS1 #146).
 
-Forward: hand-written Ascend C kernel (`_C_npu.det_gemm_ascend_*`). Every
-output row-tile is reduced end-to-end by exactly one AI-core block with a
-fixed ascending 32-element leaf order and the CUDA mid-split BF16-add tree,
-so per-element numerics are batch-invariant (the same algorithm as the CUDA
-`det_gemm_kernel.cu` and the Triton tree reference).
+Forward: hand-written Ascend C Cube + Vector kernels (`_C_npu.det_gemm_ascend_*`).
+32-element leaves along the reduction dimension are accumulated in FP32 on the
+Cube unit (Mmad), rounded once to BF16 (Fixpipe F322BF16), and merged pairwise
+on the Vector unit by the CUDA mid-split BF16-add tree, so per-element numerics
+are batch-invariant and TP=2 half-K additive (matching the CUDA SM90 algorithm).
 
 Backward: reuses the forward kernel on transposed operands, exactly like the
 CUDA op: dA = dC @ B^T, dB = A^T @ dC (with the canonical [N,K] layout
@@ -16,7 +16,6 @@ variant for native weights).
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
@@ -87,18 +86,6 @@ class _DetLinearAscendFn(Function):
     @staticmethod
     def forward(ctx, a, weight):
         ctx.save_for_backward(a, weight)
-        if (
-            os.getenv("RLK_A3_FFN_CUBE") == "1"
-            and a.ndim == 2
-            and weight.shape == (12288, 4096)
-            and a.shape[1] == 4096
-            and a.shape[0] > 0
-            and a.device == weight.device
-            and torch.npu.get_device_name(a.device.index) == "Ascend910_9362"
-        ):
-            from .a3_cube_trial import gate_up_linear
-
-            return gate_up_linear(a, weight)
         return _C_npu.det_gemm_ascend_fwd_rhs_transposed(a, weight)
 
     @staticmethod
