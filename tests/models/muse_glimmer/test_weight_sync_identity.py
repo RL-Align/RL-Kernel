@@ -5,13 +5,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket
 import struct
 from copy import deepcopy
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from rl_engine.integrations.common.weight_sync_identity import (
     CrossTPWeightSyncCoordinator,
@@ -23,6 +28,7 @@ from rl_engine.integrations.common.weights import (
     LocalTensorCopyBridge,
     WeightManifestValidationError,
     WeightUpdateRejectedError,
+    make_weight_bridge,
 )
 from rl_engine.integrations.engines.rollout.interface import RolloutExecutor
 from rl_engine.models.muse_glimmer import weight_sync
@@ -101,7 +107,8 @@ def checkpoint(tmp_path):
 
 def _logical_weights(specs, norm, version=1):
     weights = {}
-    for index, (name, spec) in enumerate(sorted(specs.items())):
+    for name, spec in specs.items():
+        index = sum(name.encode("ascii"))
         values = torch.arange(torch.Size(spec.shape).numel()).reshape(spec.shape)
         offset = version if ".lora_" in name else 0
         weights[name] = ((values + index + offset) % 97).to(torch.bfloat16)
@@ -299,11 +306,15 @@ class _ParameterInstaller:
         self.imported_intact = False
         self.released = []
 
-    def _copy(self, manifest, tensors):
-        params = {
-            name: torch.nn.Parameter(tensor.to(self.device, copy=True), requires_grad=False)
-            for name, tensor in tensors.items()
-        }
+    def _copy(self, manifest, tensors, params):
+        if params:
+            for name, tensor in tensors.items():
+                params[name].copy_(tensor)
+        else:
+            params = {
+                name: torch.nn.Parameter(tensor.to(self.device, copy=True), requires_grad=False)
+                for name, tensor in tensors.items()
+            }
         if manifest.weight_version == self.corrupt_version:
             name = f"{_Q}.lora_B.weight"
             before = tensors[name].detach().clone()
@@ -314,10 +325,10 @@ class _ParameterInstaller:
         return params
 
     def install(self, manifest, tensors):
-        self.active = self._copy(manifest, tensors)
+        self.active = self._copy(manifest, tensors, self.active)
 
     def stage_install(self, manifest, tensors):
-        self.staged = self._copy(manifest, tensors)
+        self.staged = self._copy(manifest, tensors, {})
 
     def commit_staged(self, update_id):
         self.active, self.staged = self.staged, None
@@ -362,3 +373,328 @@ def test_fused_projection_in_import_or_readback_fails_closed(checkpoint, monkeyp
         rollout.update_weights(manifest)
     assert bridge.update_status(manifest.update_id) == "rejected"
     assert rollout.sampling_blocked
+
+
+def _cross_process_consumer(transport, manifest, checkpoint, device):
+    if device == "cuda":
+        torch.cuda.set_device(0)
+    reference, policy = _fixture_policy(*checkpoint)
+    bridge = make_weight_bridge(transport)
+    adapter = _ParameterInstaller(device)
+    rollout = RolloutExecutor(
+        weight_bridge=bridge,
+        weight_install_adapter=adapter,
+        weight_sync_verifier=WeightSyncIdentityVerifier(policy),
+    )
+    try:
+        rollout.update_weights(manifest)
+        assert bridge.update_status(manifest.update_id) == "acknowledged"
+        assert rollout.weight_sync_provenance["transport"] == transport
+        assert rollout.weight_sync_provenance["final_norm_shard_sha256"] == checkpoint[1]
+        assert rollout.weight_sync_provenance["readback_verified"]
+        verify_final_norm_exact(adapter.active[FINAL_NORM], reference.tensor)
+        assert adapter.active[FINAL_NORM].device.type == device
+    finally:
+        rollout.release_weights()
+        bridge.release(manifest.update_id)
+    assert bridge.update_status(manifest.update_id) == "released"
+
+
+def _check_cross_process_transport(transport, device, checkpoint):
+    if device == "cuda":
+        torch.cuda.set_device(0)
+    reference, policy = _fixture_policy(*checkpoint)
+    tensors = _logical_weights(policy.shard_specs, reference.tensor)
+    bridge = make_weight_bridge(transport)
+    target_device = "cpu" if transport == "shared-memory" else device
+    manifest = CrossTPWeightSyncCoordinator(policy).publish(
+        {0: tensors},
+        {0: bridge},
+        weight_version=1,
+        rollout_tp=1,
+        target_devices={0: target_device},
+    )[0]
+    context = mp.get_context("spawn")
+    process = context.Process(
+        target=_cross_process_consumer,
+        args=(transport, manifest, checkpoint, device),
+    )
+    try:
+        process.start()
+        process.join(timeout=45)
+        assert process.exitcode == 0, f"{transport} consumer exit code {process.exitcode}"
+    finally:
+        if process.pid is not None:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+            process.close()
+        bridge.release(manifest.update_id)
+    assert bridge.update_status(manifest.update_id) == "released"
+
+
+def test_cross_process_cpu_shared_memory(checkpoint):
+    _check_cross_process_transport("shared-memory", "cpu", checkpoint)
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("transport", ["shared-memory", "cuda-vmm", "cuda-ipc"])
+def test_cross_process_cuda_transport(checkpoint, transport):
+    if not torch.cuda.is_available():
+        pytest.skip("requires one CUDA GPU")
+    _check_cross_process_transport(transport, "cuda", checkpoint)
+
+
+def _rank_weights(specs, norm, rank, tp, version, device):
+    """Create only this rank's shard, using its logical row and column coordinates."""
+    tensors = {}
+    for name, spec in specs.items():
+        index = sum(name.encode("ascii"))
+        shape = spec.local_shape(tp)
+        part = rank // (tp // spec.parts(tp))
+        if len(shape) == 1:
+            positions = torch.arange(shape[0], device=device)
+        else:
+            row_start = part * shape[0] if spec.dim == 0 else 0
+            col_start = part * shape[1] if spec.dim == 1 else 0
+            rows = torch.arange(row_start, row_start + shape[0], device=device)
+            columns = torch.arange(col_start, col_start + shape[1], device=device)
+            positions = rows[:, None] * spec.shape[1] + columns[None, :]
+        offset = version if ".lora_" in name else 0
+        values = ((positions + index + offset) % 97).to(torch.bfloat16)
+        if spec.kind == "vocab_parallel":
+            values[rows >= spec.shape[0]] = 0
+        tensors[name] = values
+    tensors[FINAL_NORM] = norm.to(device)
+    return tensors
+
+
+@pytest.mark.parametrize("tp", _TPS)
+def test_distributed_fixture_generates_only_the_expected_rank_shards(checkpoint, tp):
+    reference, policy = _fixture_policy(*checkpoint)
+    specs, _ = policy.specs("unmerged", _ADAPTERS)
+    logical = _logical_weights(specs, reference.tensor, 2)
+    for rank in range(tp):
+        expected = _shards(specs, logical, rank, tp)
+        actual = _rank_weights(specs, reference.tensor, rank, tp, 2, "cpu")
+        assert all(torch.equal(actual[name], expected[name]) for name in specs)
+
+
+def _run_rollout_update(rollout, adapter, manifest, expected, previous, rank, corrupt, atomic):
+    bridge = rollout.bridge
+    if corrupt:
+        with pytest.raises(WeightUpdateRejectedError, match="installed lora_weight_hash"):
+            rollout.update_weights(manifest)
+        assert bridge.update_status(manifest.update_id) == "rejected"
+        assert rollout.active_weight_version == 1
+        assert rollout.active_weight_update_id == previous
+        assert rollout.weight_sync_provenance["weight_version"] == 1
+        if rank == 1:
+            assert adapter.imported_intact
+        if atomic:
+            assert not rollout.sampling_blocked
+            assert torch.equal(
+                rollout.generate_candidates("sample"), expected[f"{_Q}.lora_B.weight"]
+            )
+        else:
+            assert rollout.sampling_blocked
+            assert rollout.tainted_update_id == manifest.update_id
+            with pytest.raises(WeightUpdateRejectedError, match="sampling blocked"):
+                rollout.generate_candidates("sample")
+        rollout.release_weight_update(manifest.update_id)
+        return
+
+    rollout.update_weights(manifest)
+    assert not rollout.sampling_blocked
+    assert rollout.tainted_update_id is None
+    assert rollout.active_weight_version == manifest.weight_version
+    assert bridge.update_status(manifest.update_id) == "acknowledged"
+    if previous is not None:
+        assert bridge.update_status(previous) == "released"
+        assert previous in adapter.released
+    provenance = rollout.weight_sync_provenance
+    identity = manifest.metadata[WEIGHT_SYNC_IDENTITY_KEY]
+    assert provenance["rank"] == rank
+    assert provenance["trainer_tp"] == identity["trainer_tp"]
+    assert provenance["rollout_tp"] == identity["rollout_tp"]
+    assert provenance["lora_mode"] == "unmerged"
+    assert provenance["weight_sync_hash"] == identity["expected_weight_sync_hash"]
+    assert provenance["logical_sync_id"] == identity["logical_sync_id"]
+    assert provenance["all_ranks_agreed"] and provenance["per_rank_verified"]
+    assert provenance["readback_verified"] and not provenance["fallback"]
+    assert all(
+        torch.equal(adapter.active[name].view(torch.uint16), values.view(torch.uint16))
+        for name, values in expected.items()
+    )
+
+
+def _distributed_worker(
+    rank,
+    rendezvous,
+    checkpoint,
+    pinned,
+    trainer_tp,
+    rollout_tp,
+    placement,
+    corrupt_second,
+    atomic,
+):
+    workers = max(trainer_tp, rollout_tp)
+    device = "cpu"
+    if placement != "cpu":
+        ordinal = rank if placement == "multi-gpu" else 0
+        torch.cuda.set_device(ordinal)
+        device = f"cuda:{ordinal}"
+    dist.init_process_group(
+        "gloo",
+        init_method=Path(rendezvous).as_uri(),
+        world_size=workers,
+        rank=rank,
+        timeout=timedelta(seconds=45),
+    )
+    trainer_group = dist.new_group(list(range(trainer_tp)), timeout=timedelta(seconds=45))
+    rollout_group = dist.new_group(list(range(rollout_tp)), timeout=timedelta(seconds=45))
+    reference, policy = _fixture_policy(*checkpoint)
+    norm = reference.tensor
+    specs, _ = policy.specs("unmerged", _ADAPTERS)
+    coordinator = CrossTPWeightSyncCoordinator(policy, pinned_base_weight_hash=pinned)
+    publishers = (
+        {r: make_weight_bridge("shared-memory") for r in range(rollout_tp)} if rank == 0 else None
+    )
+    previous_handles = {}
+    live_handles = {}
+    rollout = None
+    if rank < rollout_tp:
+        adapter = _ParameterInstaller(
+            device,
+            atomic=atomic,
+            corrupt_version=2 if corrupt_second and rank == 1 else None,
+        )
+        rollout = RolloutExecutor(
+            weight_bridge=make_weight_bridge("shared-memory"),
+            weight_install_adapter=adapter,
+            weight_sync_verifier=WeightSyncIdentityVerifier(
+                policy,
+                rollout_tp=rollout_tp,
+                group=rollout_group,
+                pinned_base_weight_hash=pinned,
+            ),
+        )
+        rollout.sampler = SimpleNamespace(
+            generate=lambda *a, **kw: adapter.active[f"{_Q}.lora_B.weight"]
+        )
+    received = [None]
+    try:
+        for version in range(1, 4 if corrupt_second else 3):
+            if rank < trainer_tp:
+                local_shards = _rank_weights(specs, norm, rank, trainer_tp, version, device)
+                updates = coordinator.publish_distributed(
+                    local_shards,
+                    publishers,
+                    weight_version=version,
+                    rollout_tp=rollout_tp,
+                    group=trainer_group,
+                    lora_mode="unmerged",
+                    lora_adapters=_ADAPTERS,
+                )
+                del local_shards
+                live_handles.update(
+                    {
+                        manifest.update_id: (publishers[target], manifest)
+                        for target, manifest in updates.items()
+                    }
+                )
+            targets = [updates.get(r) for r in range(workers)] if rank == 0 else None
+            received = [None]
+            dist.scatter_object_list(received, targets, src=0)
+            corrupt = corrupt_second and version == 2
+            if rollout is not None:
+                manifest = received[0]
+                expected = _rank_weights(
+                    specs,
+                    norm,
+                    rank,
+                    rollout_tp,
+                    1 if corrupt else version,
+                    device,
+                )
+                _run_rollout_update(
+                    rollout,
+                    adapter,
+                    manifest,
+                    expected,
+                    rollout.active_weight_update_id,
+                    rank,
+                    corrupt,
+                    atomic,
+                )
+            dist.barrier()
+            if rank == 0:
+                superseded = updates if corrupt else previous_handles
+                for target, handle in superseded.items():
+                    publishers[target].release(handle.update_id)
+                    assert publishers[target].update_status(handle.update_id) == "released"
+                    live_handles.pop(handle.update_id)
+                if not corrupt:
+                    previous_handles = updates
+        if rollout is not None:
+            final = rollout.active_weight_update_id
+            rollout.release_weights()
+            assert rollout.bridge.update_status(final) == "released"
+        dist.barrier()
+    finally:
+        if rollout is not None:
+            rollout.release_weights()
+            if received[0] is not None:
+                rollout.bridge.release(received[0].update_id)
+        for publisher, handle in live_handles.values():
+            publisher.release(handle.update_id)
+        dist.destroy_process_group()
+
+
+def _run_distributed(checkpoint, trainer_tp, rollout_tp, placement, *, corrupt=False, atomic=False):
+    if not dist.is_gloo_available():
+        pytest.skip("requires the Gloo backend")
+    if placement != "cpu" and not torch.cuda.is_available():
+        pytest.skip("requires one CUDA GPU")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM):
+            pass
+    except PermissionError:
+        pytest.skip("Gloo requires IPv4 sockets, which are blocked in this environment")
+    reference, policy = _fixture_policy(*checkpoint)
+    base = _logical_weights(policy.shard_specs, reference.tensor)
+    pinned = logical_weight_hashes(policy, {0: base}).base_weight_hash
+    rendezvous = checkpoint[0] / "gloo-rendezvous"
+    mp.spawn(
+        _distributed_worker,
+        nprocs=max(trainer_tp, rollout_tp),
+        args=(rendezvous, checkpoint, pinned, trainer_tp, rollout_tp, placement, corrupt, atomic),
+    )
+
+
+@pytest.mark.parametrize("atomic", [False, True], ids=["in-place", "atomic"])
+def test_tp1_to_tp2_two_versions_rank1_installed_corruption(checkpoint, atomic):
+    _run_distributed(checkpoint, 1, 2, "cpu", corrupt=True, atomic=atomic)
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("atomic", [False, True], ids=["in-place", "atomic"])
+def test_single_gpu_rank1_installed_corruption(checkpoint, atomic):
+    _run_distributed(checkpoint, 1, 2, "single-gpu", corrupt=True, atomic=atomic)
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize("rollout_tp", [1, 2])
+def test_single_gpu_cross_tp(checkpoint, rollout_tp):
+    _run_distributed(checkpoint, 2, rollout_tp, "single-gpu")
+
+
+@pytest.mark.cuda_only
+@pytest.mark.multi_gpu
+@pytest.mark.parametrize(("trainer_tp", "rollout_tp"), [(1, 2), (2, 2), (2, 1), (4, 2)])
+def test_multi_gpu_cross_tp(checkpoint, trainer_tp, rollout_tp):
+    required = max(trainer_tp, rollout_tp)
+    if torch.cuda.device_count() < required:
+        pytest.skip(f"requires {required} CUDA GPUs on a single node")
+    _run_distributed(checkpoint, trainer_tp, rollout_tp, "multi-gpu")
