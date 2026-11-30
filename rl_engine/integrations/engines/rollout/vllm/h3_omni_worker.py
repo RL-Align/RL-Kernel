@@ -97,12 +97,12 @@ class H3OmniWorkerExtension:
         (the G3 validation); rollout leaves it off, as each digest copies the tensors to the CPU.
 
         Three phases, each gathered over the TP group before the next starts (so no rank waits on
-        one that failed): (1) checks, a checkpoint preflight and rank 0's record directory: a
-        refusal changes nothing; (2) release of vLLM-Omni's DiT (``release_weights``) and the
-        load of this rank's shards: if a rank fails after a release, every rank's DiT is disabled
-        (``disable_engine_dit``) and the engine must be restarted; without a release nothing
-        changed and a retry is safe; (3) the binding, then request LoRAs are refused (the bound
-        model runs the actor's LoRA only).
+        one that failed): (1) checks (with ``attention="fa4"``, that FA4 resolves), a checkpoint
+        preflight and rank 0's record directory: a refusal changes nothing; (2) release of
+        vLLM-Omni's DiT (``release_weights``) and the load of this rank's shards: if a rank fails
+        after a release, every rank's DiT is disabled (``disable_engine_dit``) and the engine must
+        be restarted; without a release nothing changed and a retry is safe; (3) the binding, then
+        request LoRAs are refused (the bound model runs the actor's LoRA only).
         """
 
         from vllm.distributed.parallel_state import get_tp_group
@@ -126,6 +126,10 @@ class H3OmniWorkerExtension:
                 reasons.append(f"attention {attention!r} is not one of {om.ROLLOUT_ATTENTIONS}")
             if reasons:
                 raise RuntimeError("cannot bind the H3 rollout DiT: " + "; ".join(reasons))
+            if attention == "fa4":
+                from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+                fa4_attention.core()  # raises when FA4 is unavailable, before any release
             _preflight_checkpoint(transformer_dir)
             if record_dir is not None and tp_rank == 0:  # here, so a failure is gathered
                 Path(record_dir).mkdir(parents=True, exist_ok=True)

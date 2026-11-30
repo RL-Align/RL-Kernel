@@ -924,12 +924,29 @@ class TestInstallLifecycle:
             ext.rlk_h3_install("ckpt", release_weights=True, attention="sdpa")
         assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
 
+    def test_an_unavailable_fa4_is_refused_before_the_release(self, monkeypatch):
+        """FA4 is resolved in the check phase: a rank without it leaves vLLM-Omni's DiT loaded."""
+
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+        def missing():
+            raise ImportError("no FlashAttention 4")
+
+        monkeypatch.setattr(fa4_attention, "core", missing)
+        ext = self._ext(monkeypatch, [])
+        dit = ext.model_runner.pipeline.transformer
+        with pytest.raises(RuntimeError, match="no rank changed"):
+            ext.rlk_h3_install("ckpt", release_weights=True, attention="fa4")
+        assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
+
     @pytest.mark.parametrize("attention", ["h3_full", "fa4"])
     def test_the_actor_attention_reaches_the_rollout_grid(self, monkeypatch, attention):
         """``rlk_h3_install(attention=...)`` builds the rollout grid with that attention."""
 
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
         from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
 
+        monkeypatch.setattr(fa4_attention, "core", lambda: object())
         ext = self._ext(monkeypatch, [])
         stub = om.tp_grid_from_group
         seen = {}
