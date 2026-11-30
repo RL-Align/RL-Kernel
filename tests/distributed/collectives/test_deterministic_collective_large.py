@@ -94,6 +94,16 @@ def _check(collective, group_rank, tp, device) -> None:
     pieces = collective.all_gather(collective.reduce_scatter(rank_input(leaves)))
     assert torch.equal(_bits(full), _bits(pieces)), "all_reduce != reduce_scatter + all_gather"
 
+    # the H3 grid's all-reduce (reduce-scatter + all-gather from 4 MB on, rows split evenly):
+    # the all-reduce's bytes on both of its paths
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+
+    for rows in (tp * 537, tp * 537 + 1, tp * 8):
+        leaves = _leaves((rows, 5376), torch.float32, device, 19 + rows % 7)
+        want = collective.all_reduce(rank_input(leaves))
+        got = par.all_reduce(collective, rank_input(leaves))
+        assert torch.equal(_bits(got), _bits(want)), ("grid all_reduce", rows)
+
 
 def _worker(rank: int, port: int) -> None:
     torch.cuda.set_device(rank)
