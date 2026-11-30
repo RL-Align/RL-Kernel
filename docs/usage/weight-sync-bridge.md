@@ -324,8 +324,18 @@ are already available to one process. Use `publish_distributed` when each
 trainer process owns its local shards. All trainer ranks call it on the same
 Gloo process group with a finite timeout. Group rank 0 supplies one publisher
 per rollout rank and returns the manifests for delivery to the rollout group.
-The coordinator hashes one logical tensor at a time and prepares one target
-bundle at a time. Keep trainer tensors stable during publication. Set
+The coordinator reads each trainer tensor once. It gathers one logical
+tensor, hashes it, and cuts every rollout rank's shard from the same bytes
+before reading the next tensor, so the published identity covers exactly the
+bytes handed to the bridges. Because each bridge publishes a complete
+per-consumer state dict, the trainer group leader holds all target bundles
+until they are published: one logical copy of the model, spread over the
+target devices. Nothing is published until every tensor is read and the
+identity, including the frozen-base pin, is checked. If a later target's
+publication fails, the coordinator retracts the handles it already published.
+`retract_publication` reopens the weight version on a bridge only for its
+newest, never-imported handle, so the same logical update can be retried
+while a completed version is still refused. Set
 `target_devices` to the publisher's CUDA device for CUDA VMM or CUDA IPC.
 The shared-memory bridge publishes CPU tensors, which the rollout adapter can
 copy to its rank's CUDA device.
@@ -363,6 +373,14 @@ this independent pin.
 Pass a `WeightSyncIdentityVerifier` and a `StrictWeightInstallAdapter` to
 `RolloutExecutor`. Each rank in the configured rollout group calls
 `update_weights` with its own manifest for the same logical update.
+The adapter's `readback_installed_lora_adapters()` reports the unmerged LoRA
+adapters that inference applies, one mapping per adapter with exactly
+`target`, `rank`, and `scaling`, the multiplier applied to `B @ A`. Tensor
+bytes alone do not determine an adapter's contribution, so unmerged updates
+require this readback. The verifier compares the targets and ranks and
+compares `scaling` with `alpha / rank` as float64 bits. Other scaling rules,
+such as rsLoRA, are rejected. For a base-only update the readback, when
+present, must report no adapters.
 The adapter's `readback_installed_tensors()` returns the actual parameters
 used by inference, including the staged parameters while a candidate is
 being verified. Every rank validates the manifest identity and recomputes
@@ -372,6 +390,18 @@ identity from its readback before the executor activates the update.
 | --- | --- | --- |
 | Atomic staging | `commit_staged(update_id)` activates the verified buffer. | `abort_staged(update_id)` discards the candidate. The previous verified version remains available to sampling. |
 | In-place installation | The verified update clears the sampling guard. | All executors block sampling, retain the previous version number, and record the failed rank-local handle as `tainted_update_id`. A fresh verified update clears the guard. |
+
+Acknowledgement has two collective steps. Every rank first runs the bridge's
+`prepare_acknowledgement` checks, before an atomic adapter commits. Then every
+rank acknowledges. If one rank's acknowledgement still fails, ranks that
+already acknowledged call `revoke_acknowledgement`, so every bridge keeps the
+previous active version and marks the candidate rejected. A strict bridge
+must provide both methods.
+
+A strict shard is never a complete update. An executor without a verifier
+rejects any manifest with strict identity metadata or a `tp-sharded` layout.
+A bridge that holds the original publication record rejects a strict
+manifest whose metadata differs from the published metadata in any key.
 
 Both modes acknowledge after verification and release superseded updates on
 activation. If a commit hook or acknowledgement fails after a swap has
@@ -414,6 +444,10 @@ during publication, import, and installed-parameter readback.
 | Wrong HF checkpoint or altered shard | The loader raises `MuseGlimmerWorkloadError`. |
 | Final norm stored as `w - 1` or changed by a BF16 `(w - 1) + 1` round trip | Exact BF16 word comparison rejects the update. |
 | Merged LoRA, missing A/B partner, shape drift, or missing adapter scale | The strict LoRA contract rejects the update. |
+| Installed LoRA target, rank, or scaling differs from the trainer's, with identical tensors | The verifier rejects the readback adapter configuration. |
+| Strict identity metadata dropped or edited in transit | The executor or bridge rejects the manifest. |
+| One rank fails to acknowledge | Acknowledged ranks revoke, and every bridge keeps the previous version. |
+| One target publication fails | Published handles are retracted, and the same version can be retried. |
 | Fused projections | The model policy rejects the tensor names. |
 | Norm or KV-head replica divergence | The rollout group rejects on digest disagreement. |
 | Nonzero vocab padding bytes | The shard validator raises `WeightManifestValidationError`. |
