@@ -778,6 +778,7 @@ if _TRITON_AVAILABLE:
         CHUNK_K: tl.constexpr = 0,
         EVEN_K: tl.constexpr = False,
         EVEN_N: tl.constexpr = False,
+        TF32_MMA: tl.constexpr = False,
     ):
         """Compute a full FP32 GEMM tile or one fixed K chunk.
 
@@ -824,7 +825,13 @@ if _TRITON_AVAILABLE:
             if PROMOTE_INPUTS:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
-            dot = tl.dot(a, b, allow_tf32=False)
+            if TF32_MMA:
+                # BF16 operands promoted to FP32 are exact in TF32: the products are exact
+                # and the tensor core accumulates in FP32. Named explicitly so the
+                # instruction does not depend on the Triton version (see _triton_gemm_fp32).
+                dot = tl.dot(a, b, input_precision="tf32")
+            else:
+                dot = tl.dot(a, b, allow_tf32=False)
             if COMPENSATED:
                 # Kahan addition across K tiles. Explicit rounding keeps the
                 # compiler from reassociating away the compensation or folding
@@ -986,12 +993,20 @@ def _triton_gemm_fp32(
     bias: torch.Tensor | None = None,
     aligned_tiles: bool = False,
     cuda_fp32_compensation: bool = False,
+    bf16_tf32_mma: bool = False,
 ) -> torch.Tensor:
     """Compute a full-K FP32 GEMM with optional column bias.
 
     aligned_tiles permits omitting K/N load masks after divisibility checks.
     The generic FP32-output entry points request compensated accumulation on
     NVIDIA. Direct callers retain the original four-warp arithmetic by default.
+
+    bf16_tf32_mma pins the instruction for BF16 operands on sm_100: the TF32 tensor-core
+    MMA. Triton 3.7 lowers the default IEEE dot on these promoted operands to that MMA
+    (``tcgen05.mma kind::tf32``), Triton 3.8 to an FP32 FMA chain, so without the pin the
+    bits depend on the Triton version. With it both versions emit the same MMA and give
+    Triton 3.7's bits. It only applies to BF16 operands (exact in TF32) on compute
+    capability 10.x; elsewhere it is refused or ignored.
     """
 
     a, b = a.contiguous(), b.contiguous()
@@ -1004,6 +1019,9 @@ def _triton_gemm_fp32(
     # The largest live offset in a contiguous tensor is its element count minus one.
     index_options = {"INDEX_64": True} if max(a.numel(), b.numel(), c.numel()) > 2**31 else {}
     compensate = cuda_fp32_compensation and a.device.type == "cuda" and torch.version.hip is None
+    tf32_mma = bf16_tf32_mma and _bf16_tf32_mma_applies(a, b)
+    if tf32_mma and compensate:
+        raise ValueError("bf16_tf32_mma and cuda_fp32_compensation are exclusive")
     _det_gemm_fp32_kernel[grid](
         a,
         b,
@@ -1029,9 +1047,20 @@ def _triton_gemm_fp32(
         HAS_BIAS=bias is not None,
         EVEN_K=aligned_tiles and K % _BLOCK_K == 0,
         EVEN_N=aligned_tiles and N % _BLOCK_N == 0,
+        TF32_MMA=tf32_mma,
         **index_options,
     )
     return c
+
+
+def _bf16_tf32_mma_applies(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether the pinned TF32 MMA applies: BF16 operands on an sm_100-class NVIDIA GPU."""
+
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
+        raise TypeError("bf16_tf32_mma needs BF16 operands (exact in TF32)")
+    if a.device.type != "cuda" or torch.version.hip is not None:
+        return False
+    return torch.cuda.get_device_capability(a.device)[0] == 10
 
 
 def _triton_gemm(
