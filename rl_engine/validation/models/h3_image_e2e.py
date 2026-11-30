@@ -838,9 +838,8 @@ def gate(
     * Matched inputs: ``P/P`` and ``P/R`` share the runtime's start; every ``R`` arm's start is
       the bundle's.
     * Strict arms exact: each engine's ``P/R`` equals its replay. ``R/R`` equals the stack
-      runtime's ``R/R`` bit for bit when the runtime runs the stack's torch build; in another
-      build it equals the stack's loop run in that build (its replay), and the cross-build
-      comparison is reported, not gated (the strict arithmetic is bitwise within one build).
+      runtime's ``R/R`` bit for bit in every runtime, whatever its torch build, and its replay in
+      its own build when one was run.
       Every strict arm's repeat is bitwise.
     * ``topology_arms`` (the communication arm): :func:`check_arm`, and every strict arm equals
       its ``Grid(1, 1)`` replay.
@@ -851,7 +850,6 @@ def gate(
     by = {_key(a): a for a in arms}
     replays = replays or {}
     builds = builds or {}
-    stack_build = builds.get(stack_runtime)
     report: dict[str, Any] = {"arms": {}, "fixtures": {}, "builds": dict(builds)}
     ok = True
     for a in arms:
@@ -879,30 +877,26 @@ def gate(
                         rec["inputs"].get(k) == meta["digests"][k] for k in START_KEYS
                     )
         f["matched_inputs"] = matched
-        # 5a. R/R across runtimes and to the stack's chain
+        # 5a. R/R across runtimes (every torch build) and to the stack's chain
         stack = present.get((stack_runtime, "R/R"))
         cross: dict[str, Any] = {}
-        cross_build: dict[str, Any] = {}
         for rt in runtimes:
             rec = present[(rt, "R/R")]
             if rec is None or stack is None or rt == stack_runtime:
                 continue
-            build = builds.get(rt)
-            if build == stack_build:
-                cross[f"{rt} R/R = {stack_runtime} R/R"] = records_equal(rec, stack)
-            else:
-                cross[f"{rt} R/R = stack loop in {build}"] = _replay(replays, f"{rt}/{name}/R/R")
-                cross_build[f"{rt} R/R vs {stack_runtime} R/R"] = {
-                    **records_equal(rec, stack),
-                    "builds": [build, stack_build],
-                }
+            cross[f"{rt} R/R = {stack_runtime} R/R"] = {
+                **records_equal(rec, stack),
+                "builds": [builds.get(rt), builds.get(stack_runtime)],
+            }
+            key = f"{rt}/{name}/R/R"
+            if key in replays:  # the stack's loop in the runtime's own build, when replayed
+                cross[f"{rt} R/R = stack loop in {builds.get(rt)}"] = _replay(replays, key)
         if stack is not None and meta is not None:
             cross["stack R/R final = bundle chain"] = {
                 "equal": stack["final_rows_sha256"] is not None
                 and stack["step_records"][-1]["latent_sha256"] == meta["chain_final_latent_sha256"]
             }
         f["rr_across_runtimes"] = cross
-        f["rr_cross_build"] = cross_build
         # 5b. P/R against its own replay (the stack runtime: against its R/R, same inputs)
         pr_replay: dict[str, Any] = {}
         for rt in runtimes:

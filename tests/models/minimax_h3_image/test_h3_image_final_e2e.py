@@ -693,7 +693,7 @@ def test_gate_passes_a_consistent_run():
     assert all(v["equal"] for v in f["rr_across_runtimes"].values())
     assert set(f["strict_repeats"]) == {f"{rt} {a}" for rt in e2e.RUNTIMES for a in e2e.STRICT_ARMS}
     assert set(f["observe_repeats"]) == {f"{rt} {a}" for rt in e2e.RUNTIMES for a in ("P/P", "R/P")}
-    assert f["rr_cross_build"] == {}
+    assert "vllm_omni R/R = diffusers R/R" in f["rr_across_runtimes"]
 
 
 def test_gate_observe_repeats_are_reported_not_gated():
@@ -703,13 +703,19 @@ def test_gate_observe_repeats_are_reported_not_gated():
     assert not report["fixtures"]["t2i"]["observe_repeats"]["sglang P/P"]["equal"]
 
 
-def test_gate_rr_in_another_torch_build_is_gated_on_its_own_replay():
-    """A runtime in another torch build: R/R is gated against the stack's loop in that build
-    (its replay); the cross-build comparison to the stack runtime is reported, not gated."""
+def test_gate_rr_in_another_torch_build_is_gated_directly():
+    """R/R is gated against the stack runtime's R/R in every runtime, whatever its torch build;
+    a replay in the runtime's own build is gated too, but does not replace the direct check."""
 
     builds = {"diffusers": "2.13", "sglang": "2.13", "vllm_omni": "2.14"}
     arms, bundles, replays = _run()
-    # both repeats of the vLLM-Omni R/R arm come from the other build's arithmetic
+    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays, builds=builds)
+    f = report["fixtures"]["t2i"]
+    assert report["ok"], json.dumps(f, indent=1)[:2000]
+    direct = f["rr_across_runtimes"]["vllm_omni R/R = diffusers R/R"]
+    assert direct["equal"] and direct["builds"] == ["2.14", "2.13"]
+    assert f["rr_across_runtimes"]["vllm_omni R/R = stack loop in 2.14"]["equal"]
+    # both repeats of the vLLM-Omni R/R arm drift; its own replay still matches
     fixed = [
         a
         for a in arms
@@ -720,25 +726,14 @@ def test_gate_rr_in_another_torch_build_is_gated_on_its_own_replay():
     )
     fixed += [pert, {**copy.deepcopy(pert), "repeat": 1}]
     report = e2e.gate(fixed, bundles, fixtures=["t2i", "edit"], replays=replays, builds=builds)
-    f = report["fixtures"]["t2i"]
-    assert report["ok"], json.dumps(f, indent=1)[:2000]
-    assert "vllm_omni R/R = stack loop in 2.14" in f["rr_across_runtimes"]
-    assert "sglang R/R = diffusers R/R" in f["rr_across_runtimes"]
-    cb = f["rr_cross_build"]["vllm_omni R/R vs diffusers R/R"]
-    assert not cb["equal"] and cb["builds"] == ["2.14", "2.13"]
-    # the same arm with the stack's build is gated against the stack runtime directly
-    report = e2e.gate(fixed, bundles, fixtures=["t2i", "edit"], replays=replays)
     assert not report["ok"]
     assert not report["fixtures"]["t2i"]["rr_across_runtimes"]["vllm_omni R/R = diffusers R/R"][
         "equal"
     ]
-    # and without its replay the other build's R/R is not accepted
-    replays.pop("vllm_omni/t2i/R/R")
-    report = e2e.gate(fixed, bundles, fixtures=["t2i", "edit"], replays=replays, builds=builds)
+    # a failed replay in the runtime's own build also fails the gate
+    replays["vllm_omni/t2i/R/R"] = {"equal": False}
+    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays, builds=builds)
     assert not report["ok"]
-    assert report["fixtures"]["t2i"]["rr_across_runtimes"]["vllm_omni R/R = stack loop in 2.14"][
-        "missing"
-    ]
 
 
 @pytest.mark.parametrize(
