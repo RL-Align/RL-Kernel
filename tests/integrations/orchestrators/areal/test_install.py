@@ -49,12 +49,23 @@ def _fake_ffn_class(name: str) -> type:
 
 
 @pytest.fixture(autouse=True)
-def clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
+def clean_state() -> None:
+    """Isolate process state both ways.
+
+    ``install_from_config`` writes ``os.environ`` directly (that is the point),
+    so the fixture snapshots and restores the names it touches instead of relying
+    on another test's cleanup.
+    """
+    watched = (MODE_ENV, *EXPORTED)
+    saved = {name: os.environ.pop(name, None) for name in watched}
     clear_active_integration("megatron")
-    for name in (MODE_ENV, *EXPORTED):
-        monkeypatch.delenv(name, raising=False)
     yield
     clear_active_integration("megatron")
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def _observe(tmp_path: Path, **extra) -> ArealConfig:
@@ -216,3 +227,26 @@ def test_a_successful_install_keeps_the_exported_environment(tmp_path: Path) -> 
     assert os.environ[PROVIDER_STRICT_ENV] == "0"
     for name in CASE_ENVS:
         assert os.environ[name] == "P/P"
+
+
+def test_a_missing_megatron_module_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A strict install on an older megatron must say what is missing, not just fail."""
+    import builtins
+
+    from rl_engine.integrations.orchestrators.areal import install
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name.endswith("linear_cross_entropy"):
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(install, "initialize_from_environment", lambda args: (_ for _ in ()).throw(
+        ModuleNotFoundError("No module named 'megatron.core.transformer.linear_cross_entropy'",
+                            name="megatron.core.transformer.linear_cross_entropy")
+    ))
+    config = ArealConfig.from_mapping({"rl_kernel_areal_mode": "strict"})
+
+    with pytest.raises(RuntimeError, match="linear_cross_entropy"):
+        install.install_from_config(config)
