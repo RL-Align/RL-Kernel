@@ -90,6 +90,7 @@ recipe_sha=$(git -C "$RECIPES_DIR" rev-parse HEAD)
 # Validate prepared profiles and immutable runtime metadata before any GPU work.
 image=$("$PYTHON" - "$WORK" "$RUNTIME_LOCK" "$HEALTH_RECEIPT" "$RESOURCE_POLICY" \
     "$RECIPES_DIR/$lock_path" "$recipe_sha" "$EXPECTED_RLK_SHA" "$TARGET_DATASET" "${groups[@]}" <<'PY'
+import hashlib
 import json
 import re
 import sys
@@ -119,7 +120,9 @@ require(load(model / "config.json")["num_hidden_layers"] == 7, "Expected origina
 require((model / "checkpoint.lock.json").is_file(), "Missing checkpoint lock")
 require((work / "evidence/fixed-input-suite.json").is_file(), "Missing fixed audit suite")
 requests = work / "data/requests-N"
-require((requests / "requests.lock.json").is_file(), "Missing requests lock")
+request_lock = load(requests / "requests.lock.json")
+require(request_lock["model_sha256"] == load(model / "checkpoint.lock.json")["safetensors_sha256"], "Request/checkpoint lock mismatch")
+require(hashlib.sha256((model / "tokenizer.json").read_bytes()).hexdigest() == request_lock["tokenizer_sha256"], "Tokenizer hash mismatch")
 for name in groups:
     profile = load(work / "profiles" / (name + ".json"))
     tp = {"N1": 1, "N2": 2, "N3": 4, "N4": 8, "N5": 8}[name]
@@ -133,7 +136,14 @@ for name in groups:
     require(profile["update_limit"] == 3 and profile["target_load"] == dict(prompts=8, responses_per_prompt=16, prompt_cap=1024, response_cap=7168), "Wrong target workload")
 for task in ("copy", dataset):
     for step in range(1, 5):
-        require((requests / f"{task}-step{step}.json").is_file(), f"Missing {task} step {step} requests")
+        name = f"{task}-step{step}.json"
+        raw = (requests / name).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == request_lock["files"][name], f"Request hash mismatch: {name}")
+        request = json.loads(raw)
+        if task == dataset:
+            require(len(request["prompts"]) == 8 and request["samples_per_prompt"] == 16
+                    and request["prompt_cap"] == 1024 and request["max_tokens"] == 7168,
+                    f"Target workload differs: {name}")
 print(image)
 PY
 )
