@@ -162,6 +162,18 @@ class TestGradients:
         actor.zero_grad()
         assert all(q.grad is None for q in actor.parameters())
 
+    def test_only_the_lora_shards_are_gradient_leaves(self):
+        """The frozen base's shards are not made gradient leaves, so their ``dW`` (and the CP
+        row gathers for it) are not computed; the LoRA shards are, and sink as before."""
+
+        actor = _actor()
+        state = pm.ParallelState(_grid(), True)
+        actor._configure(state)
+        assert state.grad_sink == actor._sink
+        assert state.trainable(0, "lora.attn.to_q.A") and state.trainable(1, "lora.ff.net.2.B")
+        assert not state.trainable(0, "attn.to_q.weight")
+        assert not state.trainable(0, "ff.net.2.weight")
+
 
 class TestState:
     def test_lora_state_round_trips_in_place(self):

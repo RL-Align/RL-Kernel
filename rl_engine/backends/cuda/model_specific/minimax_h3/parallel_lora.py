@@ -36,7 +36,8 @@ v1 -> v2: the base GEMMs of gate/up, O and down moved to their rows' kernel.
 Work that does not change a byte: one ``z`` GEMM for all ``A`` of a column projection (each
 output column is the program a call per ``A`` runs); gradients autograd does not ask for (the
 frozen base weights) are not computed and their rows are not gathered; each row tensor of a
-token sum is gathered once over CP.
+token sum is gathered once over CP; the ``dA`` of all ``A`` of a column projection is one GEMM
+(each element sums the tokens in the same order as a call per ``A``).
 """
 
 from __future__ import annotations
@@ -152,7 +153,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         # dX = base + sum over A of dz A (in group order), one rounding
         low = None
         for dz, (a, _) in zip(dzs, groups):
-            term = g.gemm_f32(dz.contiguous(), a)
+            term = g.gemm_f32(dz.contiguous(), a.float())  # A is small: a copy beats widening
             low = term if low is None else low + term
         if gather:
             low = _rows_of(low, tp, rank)
@@ -168,16 +169,18 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             for grad, nw, nb in zip(grads, need_w, need_b)
         ]
         dws = [ctx.kernel(rg, rows_x, a_t=True) if nw else None for rg, nw in zip(rows_g, need_w)]
-        rows_dz = rows_z = None
+        rows_z = das = None
         if any(need_a):
-            rows_dz = par._cp_rows(dz_all, cp_shard, cp_group).split(widths, dim=1)
+            # dA of every A in one GEMM (dz_all^T x): each element sums the tokens in ascending
+            # order as one call per A does; x's rows widened once (faster than in the kernel)
+            rows_dz_all = par._cp_rows(dz_all, cp_shard, cp_group)
+            da_all = g.gemm_f32(rows_dz_all, rows_x.float(), a_t=True)  # (sum r, K)
+            das = da_all.split(widths, dim=0)
         if any(need_b):
             rows_z = par._cp_rows(z_all, cp_shard, cp_group).split(widths, dim=1)
         lora_grads, w_index = [], 0
         for i, (a, bs) in enumerate(groups):
-            lora_grads.append(
-                g.gemm_f32(rows_dz[i], rows_x, a_t=True).to(a.dtype) if need_a[i] else None
-            )  # dA (r, K)
+            lora_grads.append(das[i].to(a.dtype) if need_a[i] else None)  # dA (r, K)
             for b in bs:
                 lora_grads.append(
                     (g.gemm_f32(rows_g[w_index], rows_z[i], a_t=True) * scale).to(b.dtype)
@@ -291,13 +294,17 @@ class _RowParallelLoRA(torch.autograd.Function):
             grad = collective.all_gather(grad.contiguous())
         grad = grad.contiguous()
         dz = g.gemm_f32(grad, b) * scale  # (T, r): reduction over N, not sharded
-        dx = (fx.gemm(grad, w, out_dtype=F32) + g.gemm_f32(dz, a)).to(x.dtype) if need_x else None
+        dx = (
+            (fx.gemm(grad, w, out_dtype=F32) + g.gemm_f32(dz, a.float())).to(x.dtype)
+            if need_x
+            else None
+        )
         # token sums over every CP rank's rows; the BF16 grad rows serve dW and dB
         rows_g = par._cp_rows(grad, cp_shard, cp_group) if need_w or need_b else None
         rows_x = par._cp_rows(x, cp_shard, cp_group) if need_w or need_a else None
         dw = fx.gemm(rows_g, rows_x, a_t=True) if need_w else None
         da = (
-            g.gemm_f32(par._cp_rows(dz, cp_shard, cp_group), rows_x, a_t=True).to(a.dtype)
+            g.gemm_f32(par._cp_rows(dz, cp_shard, cp_group), rows_x.float(), a_t=True).to(a.dtype)
             if need_a
             else None
         )

@@ -175,6 +175,9 @@ class ParallelState:
         # ``grad_sink(block, name, grad)`` once it is accumulated and then freed; it takes
         # precedence over ``digest_leaf``. The sink owns ``grad`` (it may keep it).
         self.grad_sink: Callable[[int, str, torch.Tensor], None] | None = None
+        # With ``trainable`` set (training), only the shards ``trainable(block, name)`` accepts
+        # are gradient leaves; the others (a frozen base) get no gradient, not even computed.
+        self.trainable: Callable[[int, str], bool] | None = None
 
 
 def _digest_on_grad(state: ParallelState, key: str, name: str, leaf: torch.Tensor) -> None:
@@ -259,6 +262,11 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool | str, ops, state: Par
             shards=None if stored is None else stored["tensors"],
             lora=None if lora is None else lora["tensors"],
             lora_scale=2.0 if lora is None else lora["scale"],
+            trainable=(
+                None
+                if state.trainable is None
+                else (lambda name, _t=state.trainable: _t(index, name))
+            ),
         )
         if state.inject is not None and state.inject[0] == index and state.inject[2] == rank:
             row = state.inject[1]  # this rank holds it (check_injection)

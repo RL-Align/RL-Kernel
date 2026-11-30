@@ -228,6 +228,16 @@ class H3GridActor:
         self._received.add((index, name))  # distinct shards: a shard may sink more than once
         self._sunk[(index, name)] += 1
 
+    def _trainable(self, index: int, name: str) -> bool:
+        return (index, name) in self._by_leaf
+
+    def _configure(self, state) -> None:
+        """Gradients go to the LoRA parameters (``_sink``); only their shards are gradient
+        leaves, so the frozen base's weight gradients are not computed at all."""
+
+        state.grad_sink = self._sink
+        state.trainable = self._trainable
+
     def _execution(self):
         return pm.parallel_model_execution(
             self.model,
@@ -264,7 +274,7 @@ class H3GridActor:
             return losses[0], outputs[0]
         self._received = set()
         with torch_default_sdpa(), self._execution() as state:
-            state.grad_sink = self._sink
+            self._configure(state)
             video, audio = self.model(**inputs)
             loss = loss_fn(video, audio)
             if loss.dim() != 0:
@@ -305,7 +315,7 @@ class H3GridActor:
                 loss_fn,
                 trace=FullModelTrace(),
                 schedule=schedule,
-                configure=lambda state: setattr(state, "grad_sink", self._sink),
+                configure=self._configure,
             )
         short = sorted(k for k in self._by_leaf if self._sunk[k] < len(passes))
         # every rank must learn of it: the clip and the export that follow are collectives

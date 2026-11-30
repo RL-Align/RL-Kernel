@@ -13,6 +13,7 @@ canonical single-GPU block every other layout must equal bitwise.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -255,6 +256,7 @@ def run_tp_block_rows(
     shards: dict[str, torch.Tensor] | None = None,
     lora: dict[str, dict[str, torch.Tensor]] | None = None,
     lora_scale: float = 2.0,
+    trainable: Callable[[str], bool] | None = None,
 ) -> torch.Tensor:
     """The block body for rows this rank already holds (what a chained model hands each block).
 
@@ -268,6 +270,9 @@ def run_tp_block_rows(
     ``lora`` holds this rank's LoRA shards of the six targets (``h3_lora.shard_block_lora``);
     the projections then run ``h3-parallel-lora-v2`` with ``lora_scale``, and the shards are
     gradient leaves ``lora.<target>.<part>`` next to the weight shards.
+
+    ``trainable(name)`` (a trainer's): only those shards become gradient leaves; the others stay
+    constants, so their gradients (a frozen base's ``dW``) are not computed at all. ``None``: all.
     """
 
     par.require_rows_on_every_rank(shard)  # the chained model enters here, not through run_tp_block
@@ -277,7 +282,7 @@ def run_tp_block_rows(
 
     def leaf(name, tensor):
         """This block's weight shard ``name`` (see ``shard_leaf``)."""
-        return shard_leaf(name, tensor, leaves)
+        return shard_leaf(name, tensor, leaves if trainable is None or trainable(name) else None)
 
     def sharded(name, cut):
         """Shard ``name``: the stored one when the model holds shards, else ``cut()``."""
