@@ -1526,6 +1526,8 @@ class LocalTensorCopyBridge:
         self.source_rank = int(source_rank)
         self._updates: dict[str, _LocalUpdateRecord] = {}
         self._latest_published_weight_version = -1
+        # (update_id, previous latest version) of the newest publication.
+        self._latest_publication: Optional[tuple[str, int]] = None
         self.active_weight_version: Optional[int] = None
         self.active_update_id: Optional[str] = None
 
@@ -1565,7 +1567,7 @@ class LocalTensorCopyBridge:
             manifest=manifest,
             tensors=tensors,
         )
-        self._latest_published_weight_version = version
+        self._record_publication(manifest.update_id, version)
         logger.info(
             "Published weight update %s version=%s tensors=%s bytes=%s",
             manifest.update_id,
@@ -1617,6 +1619,34 @@ class LocalTensorCopyBridge:
             raise WeightUpdateRejectedError(f"cannot reject acknowledged update {update_id}")
         record.state = "rejected"
         record.rejection_reason = reason
+
+    def _record_publication(self, update_id: str, version: int) -> None:
+        self._latest_publication = (update_id, self._latest_published_weight_version)
+        self._latest_published_weight_version = version
+
+    def retract_publication(self, update_id: str) -> bool:
+        """Release a publication; reopen its version if no consumer has seen it.
+
+        Only the newest publication can be retracted, and only while it is
+        still unimported. Otherwise this is a plain `release` and the version
+        stays consumed. Returns whether the version can be published again.
+        """
+        record = self._updates.get(update_id)
+        latest = self._latest_publication
+        reopen = (
+            record is not None
+            and record.state == "published"
+            and record.import_count == 0
+            and latest is not None
+            and latest[0] == update_id
+            and record.manifest.weight_version == self._latest_published_weight_version
+        )
+        self.release(update_id)
+        if reopen:
+            assert latest is not None
+            self._latest_published_weight_version = latest[1]
+            self._latest_publication = None
+        return reopen
 
     def release(self, update_id: str) -> None:
         record = self._updates.pop(update_id, None)
@@ -1773,7 +1803,7 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
         )
         self._shared_memory_segments[manifest.update_id] = segments
         self._owned_shared_memory_update_ids.add(manifest.update_id)
-        self._latest_published_weight_version = version
+        self._record_publication(manifest.update_id, version)
         logger.info(
             "Published shared-memory weight update %s version=%s tensors=%s bytes=%s",
             manifest.update_id,
@@ -2125,7 +2155,7 @@ class CUDAVMMTensorBridge(LocalTensorCopyBridge):
                 copy_sources=list(state_tensors.values()),
             )
             self._owned_cuda_vmm_update_ids.add(manifest.update_id)
-            self._latest_published_weight_version = version
+            self._record_publication(manifest.update_id, version)
             logger.info(
                 "Published CUDA VMM weight update %s version=%s tensors=%s bytes=%s",
                 manifest.update_id,
@@ -2485,7 +2515,7 @@ class IPCWeightBridge(LocalTensorCopyBridge):
         )
         self._ipc_keepalive[manifest.update_id] = list(tensors.values())
         self.handle_registry[manifest.update_id] = handles
-        self._latest_published_weight_version = version
+        self._record_publication(manifest.update_id, version)
         logger.info(
             "Published CUDA IPC weight update %s version=%s tensors=%s bytes=%s",
             manifest.update_id,

@@ -682,10 +682,7 @@ class CrossTPWeightSyncCoordinator:
         except Exception:
             bundles.clear()
             for target, manifest in manifests.items():
-                try:
-                    publishers[target].release(manifest.update_id)
-                except Exception:
-                    logger.exception("Failed to release unpublished update %s", manifest.update_id)
+                _retract(publishers[target], manifest.update_id)
             raise
         if leader and mode == "none" and self.pinned_base_weight_hash is None:
             self.pinned_base_weight_hash = hashes.base_weight_hash
@@ -698,6 +695,18 @@ def _logical_tensor(name: str, spec: ShardSpec, parts: Sequence[torch.Tensor]) -
     if logical.shape != spec.shape:
         raise WeightManifestValidationError(f"incomplete logical tensor {name}")
     return logical
+
+
+def _retract(publisher: WeightPublisher, update_id: str) -> None:
+    """Withdraw an undelivered handle so the same logical update can be retried."""
+    try:
+        retract = getattr(publisher, "retract_publication", None)
+        if callable(retract):
+            retract(update_id)
+        else:
+            publisher.release(update_id)
+    except Exception:
+        logger.exception("Failed to retract unpublished update %s", update_id)
 
 
 class StrictWeightInstallAdapter(WeightInstallAdapter, Protocol):

@@ -1109,3 +1109,29 @@ def test_rollout_refuses_strict_manifest_without_verifier():
     with pytest.raises(WeightUpdateRejectedError, match="requires a weight-sync verifier"):
         RolloutExecutor(weight_bridge=bridge).update_weights(manifest)
     assert bridge.update_status(manifest.update_id) == "rejected"
+
+
+@pytest.mark.parametrize("transport", ["local-clone", "shared-memory"])
+def test_retract_publication_reopens_only_an_unseen_latest_version(transport):
+    bridge = make_weight_bridge(transport)
+    model = torch.nn.Linear(1, 1, bias=False)
+    first = bridge.publish(model, weight_version=7)
+    assert bridge.retract_publication(first.update_id)
+    assert bridge.update_status(first.update_id) == "released"
+    retry = bridge.publish(model, weight_version=7)
+
+    # Once a consumer has imported it, the version stays consumed.
+    bridge.import_update(retry)
+    assert not bridge.retract_publication(retry.update_id)
+    with pytest.raises(WeightManifestValidationError, match="must increase"):
+        bridge.publish(model, weight_version=7)
+
+    # Only the newest publication can reopen its version.
+    older = bridge.publish(model, weight_version=8)
+    newer = bridge.publish(model, weight_version=9)
+    assert not bridge.retract_publication(older.update_id)
+    assert bridge.retract_publication(newer.update_id)
+    with pytest.raises(WeightManifestValidationError, match="latest 8"):
+        bridge.publish(model, weight_version=8)
+    for update in (retry, older, bridge.publish(model, weight_version=9)):
+        bridge.release(update.update_id)

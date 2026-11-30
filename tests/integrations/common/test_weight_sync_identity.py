@@ -437,6 +437,36 @@ def test_strict_shard_without_identity_is_refused_by_executor_and_bridge():
     assert bridges[0].import_update(manifests[0])
 
 
+@pytest.mark.parametrize("transport", ["local-clone", "shared-memory"])
+def test_partial_publication_failure_can_retry_the_same_version(monkeypatch, transport):
+    base, _, policy = _golden()
+    publishers = {r: make_weight_bridge(transport) for r in range(2)}
+    coordinator = sync.CrossTPWeightSyncCoordinator(policy)
+    original = publishers[1].publish
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(kwargs["weight_version"])
+        if len(calls) == 1:
+            raise RuntimeError("transient publish failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(publishers[1], "publish", flaky)
+    with pytest.raises(RuntimeError, match="transient"):
+        coordinator.publish({0: base}, publishers, weight_version=7, rollout_tp=2)
+    assert not publishers[0]._updates and not publishers[1]._updates
+
+    manifests = coordinator.publish({0: base}, publishers, weight_version=7, rollout_tp=2)
+    identities = [m.metadata[WEIGHT_SYNC_IDENTITY_KEY] for m in manifests.values()]
+    assert {m.weight_version for m in manifests.values()} == {7}
+    assert len({identity["logical_sync_id"] for identity in identities}) == 1
+    # A completed version is still consumed on every target.
+    with pytest.raises(WeightManifestValidationError, match="got 7, latest 7"):
+        coordinator.publish({0: base}, publishers, weight_version=7, rollout_tp=2)
+    for target, manifest in manifests.items():
+        publishers[target].release(manifest.update_id)
+
+
 @pytest.mark.parametrize("rollout_tp", [1, 2])
 def test_distributed_publication_reads_each_trainer_tensor_once(monkeypatch, rollout_tp):
     _ThreadRanks(monkeypatch)
