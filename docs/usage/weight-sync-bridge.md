@@ -392,23 +392,30 @@ identity from its readback before the executor activates the update.
 | In-place installation | The verified update clears the sampling guard. | All executors block sampling, retain the previous version number, and record the failed rank-local handle as `tainted_update_id`. A fresh verified update clears the guard. |
 
 Acknowledgement has two collective steps. Every rank first runs the bridge's
-`prepare_acknowledgement` checks, before an atomic adapter commits. Then every
-rank acknowledges. If one rank's acknowledgement still fails, ranks that
-already acknowledged call `revoke_acknowledgement`, so every bridge keeps the
-previous active version and marks the candidate rejected. A strict bridge
-must provide both methods.
+`prepare_acknowledgement` checks before an atomic adapter commits. Each rank
+sets `acknowledge_attempted` before calling `acknowledge`. If that collective
+fails, every rank that attempted the call uses `revoke_acknowledgement`,
+including a rank whose call advanced the bridge and then raised. This restores
+the previous active bridge state and marks the candidate rejected. A strict
+bridge must support both preparation and revocation.
 
 A strict shard is never a complete update. An executor without a verifier
 rejects any manifest with strict identity metadata or a `tp-sharded` layout.
 A bridge that holds the original publication record rejects a strict
 manifest whose metadata differs from the published metadata in any key.
 
-Both modes acknowledge after verification and release superseded updates on
-activation. If a commit hook or acknowledgement fails after a swap has
-started, sampling stays blocked until recovery. A publisher must keep its
-transport storage alive until rollout consumers release their handles.
-Applications with their own sampling entry point must call
-`assert_sampling_allowed()` and coordinate sampling with installation.
+If a commit hook or acknowledgement fails after a swap has started, sampling
+stays blocked until recovery. Applications with their own sampling entry
+point must call `assert_sampling_allowed()` and coordinate sampling with
+installation.
+
+After strict activation, the executor logs and queues any failed release of a
+superseded update and returns the imported weights. `pending_weight_releases`
+lists the local update IDs, and `weight_release_errors` reports the latest
+error for each ID. The next strict activation and `release_weights()` retry
+queued releases. Call `flush_pending_weight_releases()` to retry explicitly
+and get the IDs still pending. A publisher must keep its transport storage
+alive until rollout consumers release their handles.
 
 Successful activation records `weight_sync_provenance` on the executor. It
 contains the workload and logical sync IDs, rank-local update ID, weight
@@ -446,7 +453,7 @@ during publication, import, and installed-parameter readback.
 | Merged LoRA, missing A/B partner, shape drift, or missing adapter scale | The strict LoRA contract rejects the update. |
 | Installed LoRA target, rank, or scaling differs from the trainer's, with identical tensors | The verifier rejects the readback adapter configuration. |
 | Strict identity metadata dropped or edited in transit | The executor or bridge rejects the manifest. |
-| One rank fails to acknowledge | Acknowledged ranks revoke, and every bridge keeps the previous version. |
+| One rank fails to acknowledge | Every rank that attempted acknowledgement revokes it, restoring the previous bridge state. |
 | One target publication fails | Published handles are retracted, and the same version can be retried. |
 | Fused projections | The model policy rejects the tensor names. |
 | Norm or KV-head replica divergence | The rollout group rejects on digest disagreement. |

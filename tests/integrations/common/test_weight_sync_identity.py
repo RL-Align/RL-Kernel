@@ -787,8 +787,11 @@ def _gloo_weight_update_worker(rank, rendezvous, exercise):
         if rank == 0:
             coordinator = sync.CrossTPWeightSyncCoordinator(policy)
             for version in (1, 2):
+                weights = {name: tensor * version for name, tensor in base.items()}
                 published.append(
-                    coordinator.publish({0: base}, publishers, weight_version=version, rollout_tp=2)
+                    coordinator.publish(
+                        {0: weights}, publishers, weight_version=version, rollout_tp=2
+                    )
                 )
         delivered = [published if rank == 0 else None]
         dist.broadcast_object_list(delivered, src=0)
@@ -840,4 +843,120 @@ def test_gloo_one_rank_loses_acknowledgement_after_applying_it(tmp_path):
         _gloo_weight_update_worker,
         nprocs=2,
         args=(tmp_path / "gloo-rendezvous", _assert_gloo_lost_acknowledgement),
+    )
+
+
+def _assert_superseded_release_failure(
+    rank, executor, first, second, *, fail_at="bridge", retry_at="flush", third=None
+):
+    bridge = executor.bridge
+    adapter = executor.weight_install_adapter
+    release_from_bridge = bridge.release
+    release_from_adapter = adapter.release
+    fail_release = rank == 1
+    adapter_released_first = False
+    error = f"cannot release v1 from {fail_at}"
+
+    def release_adapter(update_id):
+        nonlocal adapter_released_first
+        if update_id == first.update_id:
+            if fail_release and fail_at == "adapter":
+                raise OSError(error)
+            assert not adapter_released_first, "v1 was already released from the adapter"
+            adapter_released_first = True
+        release_from_adapter(update_id)
+
+    def release_bridge(update_id):
+        if update_id == first.update_id and fail_release and fail_at == "bridge":
+            raise OSError(error)
+        release_from_bridge(update_id)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(adapter, "release", release_adapter)
+        monkeypatch.setattr(bridge, "release", release_bridge)
+        executor.update_weights(first)
+        imported = executor.update_weights(second)
+        assert imported is executor.shared_weights
+        assert {name: _tensor_sha256(t) for name, t in imported.items()} == {
+            name: descriptor.sha256 for name, descriptor in second.tensors.items()
+        }
+        assert executor.active_weight_version == 2
+        assert executor.active_weight_update_id == second.update_id
+        assert (bridge.active_weight_version, bridge.active_update_id) == (2, second.update_id)
+        executor.assert_sampling_allowed()
+
+        pending = (first.update_id,) if rank == 1 else ()
+        errors = {first.update_id: error} if rank == 1 else {}
+        assert executor.pending_weight_releases == pending
+        assert executor.weight_release_errors == errors
+        assert executor.flush_pending_weight_releases() == pending
+        assert executor.pending_weight_releases == pending
+        assert executor.weight_release_errors == errors
+        status = "acknowledged" if rank == 1 else "released"
+        assert bridge.update_status(first.update_id) == status
+
+        fail_release = False
+        if retry_at == "next-update":
+            executor.update_weights(third)
+            assert executor.active_weight_version == 3
+            assert bridge.update_status(second.update_id) == "released"
+            executor.assert_sampling_allowed()
+        elif retry_at == "shutdown":
+            executor.release_weights()
+            assert executor.active_weight_update_id is None
+            assert bridge.update_status(second.update_id) == "released"
+        else:
+            assert executor.flush_pending_weight_releases() == ()
+            assert executor.active_weight_version == 2
+            assert bridge.update_status(second.update_id) == "acknowledged"
+            executor.assert_sampling_allowed()
+
+        assert adapter_released_first
+        assert bridge.update_status(first.update_id) == "released"
+        assert executor.pending_weight_releases == ()
+        assert executor.weight_release_errors == {}
+        executor.release_weights()
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "retry_at"), [("adapter", "next-update"), ("bridge", "shutdown")]
+)
+def test_one_rank_retries_superseded_release_after_activation(monkeypatch, fail_at, retry_at):
+    _ThreadRanks(monkeypatch)
+    base, _, policy = _golden()
+    coordinator = sync.CrossTPWeightSyncCoordinator(policy)
+    bridges = {rank: LocalTensorCopyBridge(source_rank=rank) for rank in range(2)}
+    updates = [
+        coordinator.publish(
+            {0: {name: tensor * version for name, tensor in base.items()}},
+            bridges,
+            weight_version=version,
+            rollout_tp=2,
+        )
+        for version in (1, 2, 3)
+    ]
+
+    def run(rank):
+        executor = RolloutExecutor(
+            weight_bridge=bridges[rank],
+            weight_install_adapter=_ParameterInstaller(rank, False, None),
+            weight_sync_verifier=sync.WeightSyncIdentityVerifier(policy, rollout_tp=2, group=rank),
+        )
+        first, second, third = (update[rank] for update in updates)
+        _assert_superseded_release_failure(
+            rank, executor, first, second, fail_at=fail_at, retry_at=retry_at, third=third
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = [executor.submit(run, rank) for rank in range(2)]
+        for result in (results[1], results[0]):
+            result.result()
+
+
+def test_gloo_one_rank_retries_superseded_release_after_activation(tmp_path):
+    _require_gloo()
+    mp.spawn(
+        _gloo_weight_update_worker,
+        nprocs=2,
+        args=(tmp_path / "gloo-rendezvous", _assert_superseded_release_failure),
     )

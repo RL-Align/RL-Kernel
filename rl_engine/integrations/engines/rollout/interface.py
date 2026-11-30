@@ -64,6 +64,8 @@ class RolloutExecutor:
         self.sampling_blocked = False
         self.tainted_update_id: str | None = None
         self._weight_sync_provenance: dict[str, Any] | None = None
+        self._pending_weight_releases: dict[str, str | None] = {}
+        self._adapter_releases_completed: set[str] = set()
         self.active_weight_version: Optional[int] = None
         self.active_weight_update_id: Optional[str] = None
         self.logp_op_type = resolve_logp_op_type(
@@ -166,7 +168,8 @@ class RolloutExecutor:
         self.sampling_blocked = False
         self.tainted_update_id = None
         if previous is not None and previous != manifest.update_id:
-            self.release_weight_update(previous)
+            self._pending_weight_releases.setdefault(previous, None)
+        self.flush_pending_weight_releases()
         return imported
 
     def assert_sampling_allowed(self) -> None:
@@ -178,18 +181,55 @@ class RolloutExecutor:
                 f"sampling blocked by rejected weight update {self.tainted_update_id}"
             )
 
-    def release_weights(self) -> None:
-        """Release the active weight update held by this rollout worker."""
+    @property
+    def pending_weight_releases(self) -> tuple[str, ...]:
+        """Rank-local IDs of superseded updates awaiting release."""
         with self._weight_sync_lock:
-            if self.active_weight_update_id is not None:
-                self.release_weight_update(self.active_weight_update_id)
+            return tuple(self._pending_weight_releases)
+
+    @property
+    def weight_release_errors(self) -> dict[str, str]:
+        """Snapshot of the latest release errors for pending updates."""
+        with self._weight_sync_lock:
+            return {
+                update_id: error
+                for update_id, error in self._pending_weight_releases.items()
+                if error is not None
+            }
+
+    def flush_pending_weight_releases(self) -> tuple[str, ...]:
+        """Retry superseded strict releases and return the IDs still pending."""
+        with self._weight_sync_lock:
+            for update_id in tuple(self._pending_weight_releases):
+                try:
+                    self.release_weight_update(update_id)
+                except Exception as exc:
+                    self._pending_weight_releases[update_id] = str(exc)
+                    logger.exception("Failed to release superseded weight update %s", update_id)
+            return tuple(self._pending_weight_releases)
+
+    def release_weights(self) -> None:
+        """Release the active weight update and retry deferred strict releases."""
+        with self._weight_sync_lock:
+            try:
+                if self.active_weight_update_id is not None:
+                    self.release_weight_update(self.active_weight_update_id)
+            finally:
+                self.flush_pending_weight_releases()
 
     def release_weight_update(self, update_id: str) -> None:
         """Release a specific manifest update, active or already superseded."""
         with self._weight_sync_lock:
-            if self.weight_install_adapter is not None:
+            if self.weight_install_adapter is not None and (
+                update_id not in self._adapter_releases_completed
+            ):
                 self.weight_install_adapter.release(update_id)
+                if self.weight_sync_verifier is not None:
+                    # Keep completed adapter cleanup if the bridge release raises.
+                    self._adapter_releases_completed.add(update_id)
             self.bridge.release(update_id)
+            self._adapter_releases_completed.discard(update_id)
+            self._pending_weight_releases.pop(update_id, None)
             if self.active_weight_update_id == update_id:
                 self.shared_weights = {}
                 self.active_weight_update_id = None
