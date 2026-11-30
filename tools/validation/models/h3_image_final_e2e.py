@@ -5,7 +5,7 @@
 """Released-weight evidence for RFC #738 ``final_e2e_h3_image_cuda`` (one runtime per process).
 
     # 1. Diffusers 875373ac (image venv, one GPU): R/R first (it writes the R bundles), then
-    #    R/P, P/P, P/R and the strict repeats
+    #    R/P, P/P, P/R, then the repeats of all four
     python tools/validation/models/h3_image_final_e2e.py diffusers --root <MiniMax-H3-Image> \\
         --text-encoder-root <MiniMax-H3> --out <DIR>/diffusers --bundles <DIR>/bundles
     # 2. vLLM-Omni 6039984e (its venv): one engine per mode; R arms wait for the bundles
@@ -18,9 +18,17 @@
     # 3. SGLang 7716b0de (its venv): one generator per mode
     python tools/validation/models/h3_image_final_e2e.py sglang --mode observe \\
         --model-path <SGLang model dir> --root <MiniMax-H3-Image> --out <DIR>/sglang ...
-    # 4. second process, image venv, one GPU: run_loop replay of the engines' P/R arms and the
-    #    stack's VAE decode of every engine arm's final rows
-    python tools/validation/models/h3_image_final_e2e.py replay --root ... --out <DIR>
+    # 4. second processes, one GPU each: run_loop replay of every engine strict arm in the
+    #    engine's own torch build (SGLang: image venv; vLLM-Omni: its venv, TP4 on Grid(1, 1)),
+    #    and the stack's VAE decode of every engine arm's final rows (image venv)
+    python tools/validation/models/h3_image_final_e2e.py replay --root <MiniMax-H3-Image> \\
+        --out <DIR> --dirs sglang --loader stack --tag stack
+    python tools/validation/models/h3_image_final_e2e.py replay --root <serving view> \\
+        --out <DIR> --dirs vllm_omni --loader vllm --tag vllm
+    python tools/validation/models/h3_image_final_e2e.py replay --root <serving view> \\
+        --out <DIR> --dirs vllm_omni_tp4 --loader vllm --grid canonical --tag vllm-tp4
+    python tools/validation/models/h3_image_final_e2e.py decode --root <MiniMax-H3-Image> \\
+        --out <DIR>
     # 5. CPU: merge, gate and seal; then verify in another process; then the charts
     python tools/validation/models/h3_image_final_e2e.py merge --out <DIR>
     python tools/validation/models/h3_image_final_e2e.py verify --out <DIR>
@@ -40,6 +48,7 @@ import asyncio
 import gc
 import importlib.util
 import json
+import math
 import os
 import platform
 import sys
@@ -110,8 +119,9 @@ def _environment(runtime: str) -> dict[str, Any]:
 
 
 def _arm_paths(out: Path, fixture: str, arm: str, repeat: int) -> tuple[Path, Path, Path]:
-    stem = out / "arms" / f"{fixture}.{e2e.arm_tag(arm)}.r{repeat}"
-    return stem.with_suffix(".json"), Path(f"{stem}.safetensors"), Path(f"{stem}.start.safetensors")
+    # not ``stem.with_suffix``: it would replace ``.r<repeat>`` and repeats would share a file
+    stem = f"{out / 'arms' / fixture}.{e2e.arm_tag(arm)}.r{repeat}"
+    return Path(f"{stem}.json"), Path(f"{stem}.safetensors"), Path(f"{stem}.start.safetensors")
 
 
 def _save_arm(
@@ -157,14 +167,18 @@ def _start(rows: torch.Tensor, embeds: torch.Tensor, tags: torch.Tensor) -> dict
 
 
 def _plan_arms(mode: str, arms: str | None, repeats: int) -> list[tuple[str, int]]:
-    """``(arm, repeat)`` in serving order: P arms before R arms (R arms wait for bundles)."""
+    """``(arm, repeat)`` in serving order: P arms before R arms (R arms wait for bundles).
+
+    Every arm runs ``repeats`` times; the timing split is reported from the last repeat (the
+    first request of a process carries its warm-up).
+    """
 
     chosen = arms.split(",") if arms else (["P/P", "R/P"] if mode == "observe" else ["P/R", "R/R"])
     for arm in chosen:
         e2e.arm_tag(arm)
         if (arm in e2e.STRICT_ARMS) != (mode == "strict"):
             raise SystemExit(f"arm {arm} is not served in {mode} mode")
-    reps = repeats if mode == "strict" else 1
+    reps = repeats
     return [(arm, rep) for rep in range(reps) for arm in chosen]
 
 
@@ -568,6 +582,8 @@ def cmd_diffusers(args: argparse.Namespace) -> int:
             torch.cuda.empty_cache()
     for repeat in range(1, args.repeats):
         for name in names:
+            keep(name, "P/P", repeat, arms.pipeline_arm)
+            keep(name, "R/P", repeat, arms.chain_arm)
             keep(name, "P/R", repeat, arms.pipeline_arm)
             keep(name, "R/R", repeat, arms.chain_arm)
             gc.collect()
@@ -994,18 +1010,107 @@ def _load_arm(directory: Path, fixture: str, arm: str, repeat: int):
     return record, steps, start
 
 
+REPLAY_ARMS = ("P/R", "R/R")
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
-    """``run_loop`` replay of each engine's ``P/R`` arm, and the stack's decode of every engine
-    arm's final rows (one GPU, image venv, a process of its own)."""
+    """``run_loop`` replay of the strict arms (``P/R``, ``R/R``, repeat 0) of the given runtime
+    directories, from each arm's own start rows, in a process of its own on one GPU.
+
+    The replay runs in the runtime's own torch build (``--loader vllm`` in the vLLM-Omni venv:
+    #884's ``load_strict`` and Triton update; ``--loader stack`` in a torch 2.13 venv: the
+    stack's ``StrictImageTransformer`` and its update). A multi-rank arm is replayed on
+    ``Grid(1, 1)`` (``--grid canonical``), its #878 reference. Writes ``replay-<tag>.json``.
+    """
+
+    from rl_engine.models.minimax_h3_image import packed_layout as pl
+    from rl_engine.validation.models import h3_image_trajectory as ht
+
+    contract = _contract()
+    names = _names(args, contract)
+    device = torch.device("cuda")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    sampler: Any
+    if args.loader == "vllm":
+        from rl_engine.integrations.engines.rollout.vllm import h3_image_omni_worker as wk
+
+        strict, _ = wk.load_strict(str(args.root / "transformer_diffusers"), device)
+        sampler = wk.triton_sampler
+    else:
+        from rl_engine.integrations.engines.rollout.sglang import h3_image as si
+
+        strict = si.strict_denoiser(str(args.root), device)
+        sampler = si.velocity_sampler
+    denoiser: Any = strict
+    if args.grid == "canonical":
+        from rl_engine.validation.models import h3_image_parallel as hp
+
+        denoiser = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    out: dict[str, Any] = {
+        "stage": "replay",
+        "loader": args.loader,
+        "grid": args.grid,
+        "environment": _environment("replay"),
+        "replays": {},
+    }
+    ok = True
+    for sub in args.dirs.split(","):
+        for name in names:
+            for arm in REPLAY_ARMS:
+                try:
+                    record, _, start = _load_arm(args.out / sub, name, arm, 0)
+                except FileNotFoundError:
+                    continue
+                key = f"{sub}/{name}/{arm}"
+                if record.get("error") or not start:
+                    out["replays"][key] = {"equal": False, "error": "arm failed or has no start"}
+                    ok = False
+                    continue
+                layout = pl.build_layout(
+                    start["text_token_tags"].cpu().long(),
+                    [(int(h), int(w)) for h, w in record["inputs"]["reference_grids"]],
+                    tuple(int(x) for x in record["inputs"]["target_grid"]),
+                )
+                run_start = ht.TrajectoryStart(
+                    start["start_rows"][None].float().to(device),
+                    start["prompt_embeds"][None].to(device),
+                    layout,
+                )
+                t0 = time.perf_counter()
+                loop = ht.run_loop(denoiser, run_start, sampler=sampler, keep_inputs=False)
+                torch.cuda.synchronize()
+                drift = ht.first_record_drift(loop.records[0], record["step_records"])
+                final = _digest(loop.final_rows[0]) == record["final_rows_sha256"]
+                res = {
+                    "equal": drift is None and final,
+                    "first_drift": drift,
+                    "final_rows_equal": final,
+                    "calls": loop.calls,
+                    "seconds": round(time.perf_counter() - t0, 1),
+                    "loader": args.loader,
+                    "grid": args.grid,
+                    "torch": torch.__version__,
+                }
+                out["replays"][key] = res
+                ok &= res["equal"]
+                print(key, "replay", res["equal"], flush=True)
+                del loop
+                torch.cuda.empty_cache()
+    _write(args.out / f"replay-{args.tag}.json", out)
+    print("ok", ok)
+    return 0 if ok else 1
+
+
+def cmd_decode(args: argparse.Namespace) -> int:
+    """The stack's VAE decode of every engine arm's final rows (image venv, one GPU): secondary
+    evidence next to each engine's own decode. Writes ``decode.json``."""
 
     from diffusers import AutoencoderKLMiniMaxH3Image
 
-    from rl_engine.integrations.engines.rollout.sglang import h3_image as si
     from rl_engine.models.minimax_h3_image import canvas as cv
     from rl_engine.models.minimax_h3_image import image_vae as iv
-    from rl_engine.models.minimax_h3_image import packed_layout as pl
     from rl_engine.models.minimax_h3_image import patch_pack as pp
-    from rl_engine.validation.models import h3_image_trajectory as ht
 
     contract = _contract()
     names = _names(args, contract)
@@ -1014,54 +1119,25 @@ def cmd_replay(args: argparse.Namespace) -> int:
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    strict = si.strict_denoiser(str(args.root), device)
     vae = iv.load_release_vae(AutoencoderKLMiniMaxH3Image, args.root / "vae_diffusers", device)
     contract_vae = iv.ImageVAEContract(vae)
     out: dict[str, Any] = {
-        "stage": "replay",
-        "environment": _environment("replay"),
-        "replays": {},
+        "stage": "decode",
+        "environment": _environment("decode"),
         "stack_decode": {},
     }
-    ok = True
-    for runtime in ("vllm_omni", "sglang"):
-        directory = args.out / runtime
+    for sub in args.dirs.split(","):
         for name in names:
             request = fixtures[name]["request"]
             plan = cv.resolve_canvas(request.height, request.width, request.min_generation_area)
             for arm in e2e.ARMS:
                 try:
-                    record, steps, start = _load_arm(directory, name, arm, 0)
+                    record, steps, _ = _load_arm(args.out / sub, name, arm, 0)
                 except FileNotFoundError:
                     continue
-                if record.get("error") or not start:
+                if record.get("error") or not steps:
                     continue
                 r = int(record["inputs"]["num_reference_rows"])
-                layout = pl.build_layout(
-                    start["text_token_tags"],
-                    [tuple(g) for g in record["inputs"]["reference_grids"]],
-                    tuple(record["inputs"]["target_grid"]),
-                )
-                if arm == "P/R":
-                    run_start = ht.TrajectoryStart(
-                        start["start_rows"][None].float(), start["prompt_embeds"][None], layout
-                    )
-                    t0 = time.perf_counter()
-                    loop = ht.run_loop(strict, run_start, sampler=si.velocity_sampler)
-                    torch.cuda.synchronize()
-                    drift = ht.first_record_drift(loop.records[0], record["step_records"])
-                    final = _digest(loop.final_rows[0]) == record["final_rows_sha256"]
-                    res = {
-                        "equal": drift is None and final,
-                        "first_drift": drift,
-                        "final_rows_equal": final,
-                        "calls": loop.calls,
-                        "seconds": round(time.perf_counter() - t0, 1),
-                    }
-                    out["replays"][f"{runtime}/{name}"] = res
-                    ok &= res["equal"]
-                    print(runtime, name, "replay", res["equal"], flush=True)
-                # the stack's decode of this arm's final rows (secondary evidence)
                 rows = torch.cat(
                     [steps["trajectory.5.reference_rows"], steps["trajectory.5.latent"]], dim=1
                 )
@@ -1070,13 +1146,16 @@ def cmd_replay(args: argparse.Namespace) -> int:
                 output = cv.resize_output(decoded.pixels, plan)
                 entry = e2e.decoded_entry(output, "image_vae_contract on the arm's final rows")
                 entry["equal_to_runtime_decode"] = entry["sha256"] == record["decoded"]["sha256"]
-                out["stack_decode"][f"{runtime}/{name}/{arm}"] = entry
-    _write(args.out / "replay.json", out)
-    print("ok", ok)
-    return 0 if ok else 1
-
-
-# --- merge, verify, chart ------------------------------------------------------------------------
+                runtime_px = steps.get("output_uint8")
+                if runtime_px is not None and tuple(runtime_px.shape) == tuple(output.shape):
+                    mse = float((runtime_px.double() - output.cpu().double()).pow(2).mean())
+                    entry["psnr_db_to_runtime_decode"] = (
+                        10 * math.log10(255.0**2 / mse) if mse else "bitwise"
+                    )
+                out["stack_decode"][f"{sub}/{name}/{arm}"] = entry
+    _write(args.out / "decode.json", out)
+    print("decoded", len(out["stack_decode"]))
+    return 0
 
 
 RUNTIME_DIRS = {"diffusers": "diffusers", "vllm_omni": "vllm_omni", "sglang": "sglang"}
@@ -1088,6 +1167,21 @@ def _all_arms(directory: Path) -> list[tuple[dict[str, Any], Path]]:
     for path in sorted((directory / "arms").glob("*.json")):
         found.append((json.loads(path.read_text()), path))
     return found
+
+
+def _builds(processes: dict[str, Any]) -> dict[str, str]:
+    """Runtime (and topology directory) -> its torch build; one build per runtime."""
+
+    builds: dict[str, set[str]] = {}
+    for key, proc in processes.items():
+        sub = key.split("/", 1)[0]
+        torch_build = str((proc.get("environment") or {}).get("torch"))
+        runtime = next((rt for rt, d in RUNTIME_DIRS.items() if d == sub), sub)
+        builds.setdefault(runtime, set()).add(torch_build)
+    for runtime, seen in builds.items():
+        if len(seen) != 1:
+            raise SystemExit(f"{runtime}: processes in more than one torch build: {sorted(seen)}")
+    return {k: next(iter(v)) for k, v in sorted(builds.items())}
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
@@ -1111,11 +1205,26 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 rec = dict(rec)
                 rec["topology_arm"] = sub
                 topology.append(rec)
-    replay = (
-        json.loads((root / "replay.json").read_text()) if (root / "replay.json").exists() else {}
+    replay: dict[str, Any] = {"processes": {}, "replays": {}}
+    for path in sorted(root.glob("replay-*.json")):
+        part = json.loads(path.read_text())
+        replay["processes"][path.stem] = {k: part.get(k) for k in ("loader", "grid", "environment")}
+        replay["replays"].update(part["replays"])
+    decode = (
+        json.loads((root / "decode.json").read_text()) if (root / "decode.json").exists() else {}
     )
+    processes = {}
+    for sub in (*RUNTIME_DIRS.values(), *TOPOLOGY_DIRS):
+        for p in sorted((root / sub).glob("process*.json")) if (root / sub).exists() else []:
+            processes[f"{sub}/{p.stem}"] = json.loads(p.read_text())
+    builds = _builds(processes)
     report = e2e.gate(
-        arms, bundles, fixtures=names, replays=replay.get("replays", {}), topology_arms=topology
+        arms,
+        bundles,
+        fixtures=names,
+        replays=replay["replays"],
+        topology_arms=topology,
+        builds=builds,
     )
     # reported: distances to the stack's R/R, per arm and runtime; and the R/P vs P/P pair
     dist: dict[str, Any] = {}
@@ -1139,6 +1248,19 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     dist[f"{sub}/{name}/{arm} vs diffusers R/R"] = e2e.distances(
                         load_file(str(p)), base, r
                     )
+        # against the runtime's own R/R (same build): P/P -> R/P isolates preprocessing,
+        # R/P -> R/R the transformer and update, P/R -> R/R preprocessing under the strict loop
+        for rt, sub in (*RUNTIME_DIRS.items(), *((t, t) for t in TOPOLOGY_DIRS)):
+            own = _arm_paths(root / sub, name, "R/R", 0)[1]
+            if not own.exists():
+                continue
+            own_t = load_file(str(own))
+            for arm in ("P/P", "R/P", "P/R"):
+                p = _arm_paths(root / sub, name, arm, 0)[1]
+                if p.exists():
+                    dist[f"{rt}/{name}/{arm} vs {rt} R/R"] = e2e.distances(
+                        load_file(str(p)), own_t, r
+                    )
         for rt, sub in RUNTIME_DIRS.items():
             a, b = (_arm_paths(root / sub, name, x, 0)[1] for x in ("P/P", "R/P"))
             if a.exists() and b.exists():
@@ -1146,13 +1268,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     load_file(str(a)), load_file(str(b)), r
                 )
     timing = {
-        f"{a['runtime']}/{a['fixture']}/{a['arm']}/r{a['repeat']}": a["timing"].get("buckets")
+        f"{a.get('topology_arm') or RUNTIME_DIRS[a['runtime']]}/{a['fixture']}/{a['arm']}"
+        f"/r{a['repeat']}": a["timing"].get("buckets")
         for a in arms + topology
     }
-    processes = {}
-    for sub in (*RUNTIME_DIRS.values(), *TOPOLOGY_DIRS):
-        for p in sorted((root / sub).glob("process*.json")) if (root / sub).exists() else []:
-            processes[f"{sub}/{p.stem}"] = json.loads(p.read_text())
     run = e2e.seal(
         {
             "schema": e2e.SCHEMA,
@@ -1162,6 +1281,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
             "arms": arms,
             "topology_arms": topology,
             "replay": replay,
+            "decode": decode,
+            "builds": builds,
             "gate": report,
             "distances": dist,
             "timing": timing,
@@ -1188,6 +1309,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         fixtures=names,
         replays=run["replay"].get("replays", {}),
         topology_arms=run["topology_arms"],
+        builds=run["builds"],
     )
     out: dict[str, Any] = {
         "seal_sha256": run["seal_sha256"],
@@ -1224,6 +1346,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if out["ok"] else 1
 
 
+def _last_repeat(timing: dict[str, Any], prefix: str) -> Any:
+    reps = sorted(
+        int(k.rsplit("/r", 1)[1]) for k in timing if k.rsplit("/r", 1)[0] == prefix and timing[k]
+    )
+    return timing[f"{prefix}/r{reps[-1]}"] if reps else None
+
+
 def cmd_chart(args: argparse.Namespace) -> int:
     import matplotlib
 
@@ -1238,27 +1367,38 @@ def cmd_chart(args: argparse.Namespace) -> int:
     fig, axes = plt.subplots(1, len(names), figsize=(6 * len(names), 4), squeeze=False)
     for ax, name in zip(axes[0], names):
         for rt in e2e.RUNTIMES:
-            for arm, style in (("P/P", "-"), ("R/P", "--")):
-                d = run["distances"].get(f"{rt}/{name}/{arm} vs diffusers R/R")
+            for arm, style in (("P/P", "-"), ("R/P", "--"), ("P/R", ":")):
+                d = run["distances"].get(f"{rt}/{name}/{arm} vs {rt} R/R")
                 if not d:
                     continue
                 ys = [max(s["latent"], 1e-12) for s in d["per_step"]]
                 ax.plot(range(6), ys, style, marker="o", color=colors[rt], label=f"{rt} {arm}")
+        d = run["distances"].get(f"vllm_omni/{name}/R/R vs diffusers R/R")
+        if d and any(s["latent"] for s in d["per_step"]):
+            ys = [max(s["latent"], 1e-12) for s in d["per_step"]]
+            ax.plot(
+                range(6),
+                ys,
+                "-.",
+                marker="x",
+                color="#777777",
+                label="vllm_omni R/R vs diffusers R/R (torch build)",
+            )
         ax.set_yscale("log")
         ax.set_xlabel("step")
-        ax.set_ylabel("generated latent rel. L2 to R/R")
+        ax.set_ylabel("generated latent rel. L2 to the runtime's R/R")
         ax.set_title(name)
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8)
     fig.tight_layout()
     fig.savefig(charts / "e2e-latent-vs-rr.png", dpi=140)
     plt.close(fig)
-    # timing split, rep 0 of every matched-topology arm
+    # timing split, the last repeat of every matched-topology arm (warm)
     labels, rows = [], []
     for name in names:
         for rt in e2e.RUNTIMES:
             for arm in e2e.ARMS:
-                b = run["timing"].get(f"{rt}/{name}/{arm}/r0")
+                b = _last_repeat(run["timing"], f"{rt}/{name}/{arm}")
                 if b:
                     labels.append(f"{name} {rt} {arm}")
                     rows.append([b.get(k) or 0.0 for k in e2e.BUCKETS])
@@ -1324,6 +1464,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--root", required=True, type=Path)
     r.add_argument("--out", required=True, type=Path)
     r.add_argument("--fixtures", default=None)
+    r.add_argument("--dirs", required=True, help="runtime directories, comma separated")
+    r.add_argument("--loader", choices=("stack", "vllm"), required=True)
+    r.add_argument("--grid", choices=("ws1", "canonical"), default="ws1")
+    r.add_argument("--tag", required=True)
+    dc = sub.add_parser("decode")
+    dc.add_argument("--root", required=True, type=Path)
+    dc.add_argument("--out", required=True, type=Path)
+    dc.add_argument("--fixtures", default=None)
+    dc.add_argument("--dirs", default="vllm_omni,sglang,vllm_omni_tp4")
 
     for name in ("merge", "verify"):
         m = sub.add_parser(name)
@@ -1339,6 +1488,7 @@ def main(argv: list[str] | None = None) -> int:
         "vllm": cmd_vllm,
         "sglang": cmd_sglang,
         "replay": cmd_replay,
+        "decode": cmd_decode,
         "merge": cmd_merge,
         "verify": cmd_verify,
         "chart": cmd_chart,

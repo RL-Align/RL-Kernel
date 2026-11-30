@@ -167,8 +167,7 @@ def _run(changes=None):
         bundles[name] = _bundle_meta(task)
         for rt in e2e.RUNTIMES:
             for arm in e2e.ARMS:
-                reps = (0, 1) if arm in e2e.STRICT_ARMS else (0,)
-                for rep in reps:
+                for rep in (0, 1):
                     key = (rt, name, arm, rep)
                     kw = changes.get(key, {})
                     arms.append(
@@ -177,7 +176,8 @@ def _run(changes=None):
                         )
                     )
             if rt != "diffusers":
-                replays[f"{rt}/{name}"] = {"equal": True}
+                for arm in e2e.STRICT_ARMS:
+                    replays[f"{rt}/{name}/{arm}"] = {"equal": True}
     return arms, bundles, replays
 
 
@@ -692,6 +692,53 @@ def test_gate_passes_a_consistent_run():
     assert all(f["matched_inputs"].values()) and len(f["matched_inputs"]) == 9
     assert all(v["equal"] for v in f["rr_across_runtimes"].values())
     assert set(f["strict_repeats"]) == {f"{rt} {a}" for rt in e2e.RUNTIMES for a in e2e.STRICT_ARMS}
+    assert set(f["observe_repeats"]) == {f"{rt} {a}" for rt in e2e.RUNTIMES for a in ("P/P", "R/P")}
+    assert f["rr_cross_build"] == {}
+
+
+def test_gate_observe_repeats_are_reported_not_gated():
+    arms, bundles, replays = _run({("sglang", "t2i", "P/P", 1): {"scale": 1.0001}})
+    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
+    assert report["ok"]
+    assert not report["fixtures"]["t2i"]["observe_repeats"]["sglang P/P"]["equal"]
+
+
+def test_gate_rr_in_another_torch_build_is_gated_on_its_own_replay():
+    """A runtime in another torch build: R/R is gated against the stack's loop in that build
+    (its replay); the cross-build comparison to the stack runtime is reported, not gated."""
+
+    builds = {"diffusers": "2.13", "sglang": "2.13", "vllm_omni": "2.14"}
+    arms, bundles, replays = _run()
+    # both repeats of the vLLM-Omni R/R arm come from the other build's arithmetic
+    fixed = [
+        a
+        for a in arms
+        if not (a["runtime"] == "vllm_omni" and a["fixture"] == "t2i" and a["arm"] == "R/R")
+    ]
+    pert = _arm(
+        "vllm_omni", "R/R", "t2i", "t2i", scale=1.0001, bundle_digests=bundles["t2i"]["digests"]
+    )
+    fixed += [pert, {**copy.deepcopy(pert), "repeat": 1}]
+    report = e2e.gate(fixed, bundles, fixtures=["t2i", "edit"], replays=replays, builds=builds)
+    f = report["fixtures"]["t2i"]
+    assert report["ok"], json.dumps(f, indent=1)[:2000]
+    assert "vllm_omni R/R = stack loop in 2.14" in f["rr_across_runtimes"]
+    assert "sglang R/R = diffusers R/R" in f["rr_across_runtimes"]
+    cb = f["rr_cross_build"]["vllm_omni R/R vs diffusers R/R"]
+    assert not cb["equal"] and cb["builds"] == ["2.14", "2.13"]
+    # the same arm with the stack's build is gated against the stack runtime directly
+    report = e2e.gate(fixed, bundles, fixtures=["t2i", "edit"], replays=replays)
+    assert not report["ok"]
+    assert not report["fixtures"]["t2i"]["rr_across_runtimes"]["vllm_omni R/R = diffusers R/R"][
+        "equal"
+    ]
+    # and without its replay the other build's R/R is not accepted
+    replays.pop("vllm_omni/t2i/R/R")
+    report = e2e.gate(fixed, bundles, fixtures=["t2i", "edit"], replays=replays, builds=builds)
+    assert not report["ok"]
+    assert report["fixtures"]["t2i"]["rr_across_runtimes"]["vllm_omni R/R = stack loop in 2.14"][
+        "missing"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -714,7 +761,7 @@ def test_gate_names_what_broke(change, where):
 
 def test_gate_fails_without_a_replay_or_an_arm_and_keeps_failed_arms():
     arms, bundles, replays = _run()
-    replays.pop("sglang/edit")
+    replays.pop("sglang/edit/P/R")
     report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
     assert not report["ok"] and report["fixtures"]["edit"]["pr_replay"]["sglang"]["missing"]
     arms, bundles, replays = _run()
@@ -730,12 +777,57 @@ def test_gate_fails_without_a_replay_or_an_arm_and_keeps_failed_arms():
     assert not report["arms"]["vllm_omni/t2i/R/P/0"]["no_error"]
 
 
-def test_topology_arms_are_checked():
+def test_topology_arms_are_checked_and_replayed():
     arms, bundles, replays = _run()
-    tp4 = _arm("vllm_omni", "P/R", "t2i", "t2i")
+    tp4 = {**_arm("vllm_omni", "P/R", "t2i", "t2i"), "topology_arm": "vllm_omni_tp4"}
+    replays["vllm_omni_tp4/t2i/P/R"] = {"equal": True}
+    kw = dict(fixtures=["t2i", "edit"], replays=replays)
+    report = e2e.gate(arms, bundles, topology_arms=[tp4], **kw)
+    assert report["ok"] and report["topology_replays"]["vllm_omni_tp4/t2i/P/R"]["equal"]
+    replays["vllm_omni_tp4/t2i/P/R"] = {"equal": False}
+    assert not e2e.gate(arms, bundles, topology_arms=[tp4], **kw)["ok"]
+    replays["vllm_omni_tp4/t2i/P/R"] = {"equal": True}
     tp4["timing"]["buckets"]["communication"] = None
-    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays, topology_arms=[tp4])
-    assert not report["ok"] and not report["topology_arms"]["vllm_omni/t2i/P/R/0"]["ok"]
+    report = e2e.gate(arms, bundles, topology_arms=[tp4], **kw)
+    assert not report["ok"]
+    assert not report["topology_arms"]["vllm_omni_tp4/vllm_omni/t2i/P/R/0"]["ok"]
+
+
+def _final_e2e_tool():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[3] / "tools/validation/models/h3_image_final_e2e.py"
+    spec = importlib.util.spec_from_file_location("h3_image_final_e2e_tool_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_arm_files_keep_each_repeat_and_every_arm_repeats(tmp_path):
+    tool = _final_e2e_tool()
+    files = {tool._arm_paths(tmp_path, "t2i", "P/R", rep) for rep in (0, 1)}
+    assert len(files) == 2 and len({p for f in files for p in f}) == 6
+    j0 = tool._arm_paths(tmp_path, "t2i", "P/R", 0)[0]
+    assert j0.name == "t2i.P-R.r0.json"
+    assert tool._plan_arms("observe", None, 2) == [("P/P", 0), ("R/P", 0), ("P/P", 1), ("R/P", 1)]
+    assert tool._plan_arms("strict", "P/R", 2) == [("P/R", 0), ("P/R", 1)]
+
+
+def test_builds_are_one_per_runtime():
+    tool = _final_e2e_tool()
+    env = lambda t: {"environment": {"torch": t}}  # noqa: E731
+    builds = tool._builds(
+        {
+            "diffusers/process": env("2.13"),
+            "vllm_omni/process-observe": env("2.14"),
+            "vllm_omni/process-strict": env("2.14"),
+            "vllm_omni_tp4/process-strict": env("2.14"),
+        }
+    )
+    assert builds == {"diffusers": "2.13", "vllm_omni": "2.14", "vllm_omni_tp4": "2.14"}
+    with pytest.raises(SystemExit, match="more than one"):
+        tool._builds({"sglang/process-observe": env("2.13"), "sglang/process-strict": env("2.14")})
 
 
 def test_seal_refuses_any_change():

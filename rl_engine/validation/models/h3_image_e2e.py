@@ -801,6 +801,22 @@ def _key(rec: Mapping[str, Any]) -> tuple[str, str, str, int]:
     return (rec["runtime"], rec["fixture"], rec["arm"], int(rec["repeat"]))
 
 
+def _repeat_pair(first: Mapping[str, Any], again: Mapping[str, Any] | None) -> dict[str, Any]:
+    if again is None:
+        return {"equal": False, "missing": True}
+    res = records_equal(first, again)
+    res["decoded_equal"] = (first.get("decoded") or {}).get("sha256") == (
+        again.get("decoded") or {}
+    ).get("sha256")
+    res["equal"] = res["equal"] and res["decoded_equal"]
+    return res
+
+
+def _replay(replays: Mapping[str, Mapping[str, Any]], key: str) -> dict[str, Any]:
+    rep = replays.get(key)
+    return dict(rep) if rep is not None else {"equal": False, "missing": True}
+
+
 def gate(
     arms: Sequence[Mapping[str, Any]],
     bundles: Mapping[str, Mapping[str, Any]],
@@ -810,19 +826,33 @@ def gate(
     runtimes: Sequence[str] = RUNTIMES,
     stack_runtime: str = "diffusers",
     topology_arms: Sequence[Mapping[str, Any]] = (),
+    builds: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """The final experiment gate over every arm of the matched topology.
 
-    ``bundles`` maps a fixture to its bundle's ``meta``; ``replays`` maps
-    ``"<runtime>/<fixture>"`` to the second-process ``run_loop`` replay of that runtime's
-    ``P/R`` arm (``{"equal": bool, ...}``; the stack runtime's ``P/R`` is checked against its
-    ``R/R`` directly). ``topology_arms`` (the communication arm) are checked by
-    :func:`check_arm` and reported, outside the matched-topology comparisons.
+    ``bundles`` maps a fixture to its bundle's ``meta``. ``replays`` maps
+    ``"<runtime dir>/<fixture>/<arm>"`` to the second-process ``run_loop`` replay of that strict
+    arm from its own start rows, run in the runtime's own torch build (``{"equal": bool, ...}``).
+    ``builds`` maps a runtime (and a topology arm's directory) to its torch build.
+
+    * Matched inputs: ``P/P`` and ``P/R`` share the runtime's start; every ``R`` arm's start is
+      the bundle's.
+    * Strict arms exact: each engine's ``P/R`` equals its replay. ``R/R`` equals the stack
+      runtime's ``R/R`` bit for bit when the runtime runs the stack's torch build; in another
+      build it equals the stack's loop run in that build (its replay), and the cross-build
+      comparison is reported, not gated (the strict arithmetic is bitwise within one build).
+      Every strict arm's repeat is bitwise.
+    * ``topology_arms`` (the communication arm): :func:`check_arm`, and every strict arm equals
+      its ``Grid(1, 1)`` replay.
+
+    Repeats of the observe arms (``P/P``, ``R/P``) are reported, not gated.
     """
 
     by = {_key(a): a for a in arms}
     replays = replays or {}
-    report: dict[str, Any] = {"arms": {}, "fixtures": {}}
+    builds = builds or {}
+    stack_build = builds.get(stack_runtime)
+    report: dict[str, Any] = {"arms": {}, "fixtures": {}, "builds": dict(builds)}
     ok = True
     for a in arms:
         checks = check_arm(a)
@@ -852,16 +882,27 @@ def gate(
         # 5a. R/R across runtimes and to the stack's chain
         stack = present.get((stack_runtime, "R/R"))
         cross: dict[str, Any] = {}
+        cross_build: dict[str, Any] = {}
         for rt in runtimes:
             rec = present[(rt, "R/R")]
-            if rec is not None and stack is not None and rt != stack_runtime:
+            if rec is None or stack is None or rt == stack_runtime:
+                continue
+            build = builds.get(rt)
+            if build == stack_build:
                 cross[f"{rt} R/R = {stack_runtime} R/R"] = records_equal(rec, stack)
+            else:
+                cross[f"{rt} R/R = stack loop in {build}"] = _replay(replays, f"{rt}/{name}/R/R")
+                cross_build[f"{rt} R/R vs {stack_runtime} R/R"] = {
+                    **records_equal(rec, stack),
+                    "builds": [build, stack_build],
+                }
         if stack is not None and meta is not None:
             cross["stack R/R final = bundle chain"] = {
                 "equal": stack["final_rows_sha256"] is not None
                 and stack["step_records"][-1]["latent_sha256"] == meta["chain_final_latent_sha256"]
             }
         f["rr_across_runtimes"] = cross
+        f["rr_cross_build"] = cross_build
         # 5b. P/R against its own replay (the stack runtime: against its R/R, same inputs)
         pr_replay: dict[str, Any] = {}
         for rt in runtimes:
@@ -871,26 +912,20 @@ def gate(
             if rt == stack_runtime and stack is not None:
                 pr_replay[rt] = records_equal(rec, stack)
             else:
-                rep = replays.get(f"{rt}/{name}")
-                pr_replay[rt] = dict(rep) if rep is not None else {"equal": False, "missing": True}
+                pr_replay[rt] = _replay(replays, f"{rt}/{name}/P/R")
         f["pr_replay"] = pr_replay
-        # 5c. repeats of the strict arms
+        # 5c. repeats: the strict arms gated, the observe arms reported
         repeats: dict[str, Any] = {}
+        observe_repeats: dict[str, Any] = {}
         for rt in runtimes:
-            for arm in STRICT_ARMS:
+            for arm in ARMS:
                 first = present[(rt, arm)]
-                again = by.get((rt, name, arm, 1))
-                if first is not None:
-                    if again is None:
-                        repeats[f"{rt} {arm}"] = {"equal": False, "missing": True}
-                    else:
-                        res = records_equal(first, again)
-                        res["decoded_equal"] = (first.get("decoded") or {}).get("sha256") == (
-                            again.get("decoded") or {}
-                        ).get("sha256")
-                        res["equal"] = res["equal"] and res["decoded_equal"]
-                        repeats[f"{rt} {arm}"] = res
+                if first is None:
+                    continue
+                res = _repeat_pair(first, by.get((rt, name, arm, 1)))
+                (repeats if arm in STRICT_ARMS else observe_repeats)[f"{rt} {arm}"] = res
         f["strict_repeats"] = repeats
+        f["observe_repeats"] = observe_repeats
         f_ok = (
             not f["missing_arms"]
             and all(matched.values())
@@ -902,10 +937,16 @@ def gate(
         ok &= f_ok
         report["fixtures"][name] = f
     report["topology_arms"] = {}
+    report["topology_replays"] = {}
     for a in topology_arms:
         checks = check_arm(a)
-        report["topology_arms"]["/".join(map(str, _key(a)))] = checks
+        report["topology_arms"]["/".join(map(str, (a.get("topology_arm"), *_key(a))))] = checks
         ok &= checks["ok"]
+        if a["arm"] in STRICT_ARMS and int(a["repeat"]) == 0:
+            key = f"{a.get('topology_arm')}/{a['fixture']}/{a['arm']}"
+            rep = _replay(replays, key)
+            report["topology_replays"][key] = rep
+            ok &= bool(rep["equal"])
     report["ok"] = bool(ok)
     return report
 
