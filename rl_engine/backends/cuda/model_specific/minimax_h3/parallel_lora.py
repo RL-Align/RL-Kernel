@@ -142,7 +142,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             base_partial = (
                 collective.reduce_scatter(base_partial)
                 if gather
-                else collective.all_reduce(base_partial)
+                else par.all_reduce(collective, base_partial)
             )
             dz_all = collective.all_reduce(dz_all)
         dz_all = dz_all * scale
@@ -274,7 +274,7 @@ class _RowParallelLoRA(torch.autograd.Function):
         base = par._units_partial(x, w, tp)  # the rows' kernel (O / down)
         z = par._units_partial(x, a, tp, kernel=g.gemm_f32)  # (T, r), FP32 arithmetic
         if tp > 1:
-            base = collective.reduce_scatter(base) if scatter else collective.all_reduce(base)
+            base = collective.reduce_scatter(base) if scatter else par.all_reduce(collective, base)
             z = collective.all_reduce(z)
         z_rows = _rows_of(z, tp, rank) if scatter else z
         y = (base + scale * g.gemm_f32(z_rows, b, b_t=True)).to(x.dtype)
