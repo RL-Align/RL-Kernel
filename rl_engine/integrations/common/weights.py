@@ -1663,10 +1663,17 @@ class LocalTensorCopyBridge:
     ) -> None:
         expected = record.manifest
         layout = WeightLayout.from_metadata(manifest.metadata)
-        strict = WEIGHT_SYNC_IDENTITY_KEY in expected.metadata
+        strict = (
+            WEIGHT_SYNC_IDENTITY_KEY in expected.metadata
+            or WEIGHT_SYNC_IDENTITY_KEY in manifest.metadata
+        )
+        if strict and manifest.metadata != expected.metadata:
+            # Strict identity, layout and trust anchors travel together; a
+            # manifest that drops or edits any of them is not this update.
+            raise WeightManifestValidationError(
+                "strict weight-sync metadata differs from the published update"
+            )
         layout.validate_supported(allow_tp_sharded=strict)
-        if strict and layout != WeightLayout.from_metadata(expected.metadata):
-            raise WeightManifestValidationError("weight layout differs from the published layout")
         if manifest.transport != expected.transport:
             raise WeightManifestValidationError(
                 f"transport mismatch: expected {expected.transport}, got {manifest.transport}"

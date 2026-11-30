@@ -30,6 +30,14 @@ from rl_engine.runtime.registry import kernel_registry, resolve_logp_op_type
 from rl_engine.utils.logger import logger
 
 
+def _requires_strict_sync(manifest: WeightUpdateManifest) -> bool:
+    """A TP shard is never a complete update, even if its identity metadata was lost."""
+    layout = manifest.metadata.get("layout")
+    return WEIGHT_SYNC_IDENTITY_KEY in manifest.metadata or (
+        isinstance(layout, Mapping) and layout.get("kind") == "tp-sharded"
+    )
+
+
 class RolloutExecutor:
     """
     Unified execution engine for RL rollout (sampling) phase.
@@ -81,7 +89,7 @@ class RolloutExecutor:
         if self.weight_sync_verifier is not None:
             with self._weight_sync_lock:
                 return self._update_strict_weights(manifest, self.weight_sync_verifier)
-        if WEIGHT_SYNC_IDENTITY_KEY in manifest.metadata:
+        if _requires_strict_sync(manifest):
             reason = "strict weight update requires a weight-sync verifier"
             try:
                 self.bridge.reject(manifest.update_id, reason)

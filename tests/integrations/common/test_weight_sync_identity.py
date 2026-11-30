@@ -410,6 +410,33 @@ def test_all_ranks_reject_divergent_installed_replicas(monkeypatch, kind, tp):
         list(executor.map(verify, range(tp)))
 
 
+def test_strict_shard_without_identity_is_refused_by_executor_and_bridge():
+    base, _, policy = _golden()
+    bridges = {r: LocalTensorCopyBridge() for r in range(2)}
+    manifests = sync.CrossTPWeightSyncCoordinator(policy).publish(
+        {0: base}, bridges, weight_version=1, rollout_tp=2
+    )
+
+    def without_identity(manifest):
+        metadata = dict(manifest.metadata)
+        del metadata[WEIGHT_SYNC_IDENTITY_KEY]
+        return replace(manifest, metadata=metadata)
+
+    stripped = without_identity(manifests[1])
+    assert stripped.metadata["layout"]["kind"] == "tp-sharded"
+    with pytest.raises(WeightUpdateRejectedError, match="requires a weight-sync verifier"):
+        RolloutExecutor(weight_bridge=bridges[1]).update_weights(stripped)
+    assert bridges[1].update_status(stripped.update_id) == "rejected"
+
+    edited = dict(manifests[0].metadata)
+    edited[WEIGHT_SYNC_IDENTITY_KEY] = dict(edited[WEIGHT_SYNC_IDENTITY_KEY], trainer_tp=2)
+    for bad in (without_identity(manifests[0]), replace(manifests[0], metadata=edited)):
+        with pytest.raises(WeightManifestValidationError, match="strict weight-sync metadata"):
+            bridges[0].import_update(bad)
+    assert bridges[0].update_status(manifests[0].update_id) == "published"
+    assert bridges[0].import_update(manifests[0])
+
+
 @pytest.mark.parametrize("rollout_tp", [1, 2])
 def test_distributed_publication_reads_each_trainer_tensor_once(monkeypatch, rollout_tp):
     _ThreadRanks(monkeypatch)
