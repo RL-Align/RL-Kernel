@@ -39,11 +39,17 @@ from rl_engine.runtime.plan import configure_integration_environment
 
 PROVIDER_STRICT_ENV = "VIME_RL_KERNEL_STRICT"
 
-#: Variables ``export_runtime_environment`` owns.  Snapshotted so a failed
-#: install can put the process back the way it was.
+#: Read by RL-Kernel's vLLM general plugin (``register_vllm_plugin``); the plugin
+#: is registered through the ``vllm.general_plugins`` entry point but stays inert
+#: until this switch is on.
+VLLM_INTEGRATION_ENV = "RL_KERNEL_VLLM_INTEGRATION"
+
+#: Variables ``export_runtime_environment`` and ``export_rollout_environment``
+#: own.  Snapshotted so a failed install can put the process back the way it was.
 EXPORTED_ENVIRON = (
     "RL_KERNEL_MODE",
     PROVIDER_STRICT_ENV,
+    VLLM_INTEGRATION_ENV,
     "RL_KERNEL_ATTENTION_CASE",
     "RL_KERNEL_FFN_CASE",
     "RL_KERNEL_LOGP_CASE",
@@ -140,4 +146,37 @@ def install_from_config(
     return integration
 
 
-__all__ = ["PROVIDER_STRICT_ENV", "export_runtime_environment", "install_from_config"]
+def export_rollout_environment(config: ArealConfig) -> dict[str, str]:
+    """Values the rollout side needs, for the process that starts the vLLM servers.
+
+    AReaL starts vLLM servers with ``os.environ.copy()`` of the launching process
+    (``areal.infra.launcher.vllm_server.launch_server_cmd``), while training
+    workers get a whitelisted environment.  So this half of the configuration has
+    to live in the launcher's environment, and the returned mapping is what the
+    wrapper adds before starting AReaL.
+
+    Off returns an empty mapping: an off run must behave like stock AReaL even if
+    the shell that started it still carries stale RL-Kernel variables.
+    """
+    if not config.enabled:
+        return {}
+    values = {
+        VLLM_INTEGRATION_ENV: "1",
+        "RL_KERNEL_MODE": config.policy_mode,
+        PROVIDER_STRICT_ENV: "1" if config.provider_strict else "0",
+        "RL_KERNEL_ATTENTION_CASE": config.plan.cases["attention"].case_id,
+        "RL_KERNEL_FFN_CASE": config.plan.cases["ffn"].case_id,
+        "RL_KERNEL_LOGP_CASE": config.plan.cases["logp"].case_id,
+    }
+    if config.readback_dir:
+        values["RL_KERNEL_READBACK_DIR"] = config.readback_dir
+    return values
+
+
+__all__ = [
+    "PROVIDER_STRICT_ENV",
+    "VLLM_INTEGRATION_ENV",
+    "export_rollout_environment",
+    "export_runtime_environment",
+    "install_from_config",
+]

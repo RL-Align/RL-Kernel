@@ -41,6 +41,7 @@ from rl_engine.integrations.orchestrators.areal.injection import (
     TRAINING_ROLES,
     select_injection,
 )
+from rl_engine.integrations.orchestrators.areal.install import export_rollout_environment
 from rl_engine.integrations.orchestrators.areal.worker_entry import DEFAULT_SERVER_MODULE
 
 logger = logging.getLogger(__name__)
@@ -233,9 +234,14 @@ def prepare(
 
     command = strategy.launch_command(python=python, script=script, yaml_path=yaml_path)
 
+    # The rollout side is configured through the launcher's own environment:
+    # AReaL starts vLLM servers with ``os.environ.copy()`` of this process, while
+    # training workers read the JSON above. Only variables a consumer reads belong
+    # here: the mode rides on the plan, not on RL_KERNEL_AREAL_MODE.
     environment: dict[str, str] = {}
     if config.readback_dir:
         environment["RL_KERNEL_READBACK_DIR"] = config.readback_dir
+    environment.update(export_rollout_environment(config))
 
     return LaunchPlan(
         config_path=config_path,
