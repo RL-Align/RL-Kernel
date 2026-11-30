@@ -23,6 +23,7 @@ from rl_engine.reference.model_specific.qwenimage.tp_qkv_bias_gemm import (
     shard_qkv_parameters,
     validate_qkv,
 )
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_qkv import (
     QKV_LAYOUTS,
     QKV_WORKLOADS,
@@ -35,14 +36,6 @@ cuda = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA required",
 )
-
-
-def equal_bytes(a, b):
-    return (
-        a.dtype == b.dtype
-        and a.shape == b.shape
-        and torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
-    )
 
 
 def indices(world, rank, device="cpu"):
@@ -77,7 +70,7 @@ def test_gathered_chunks_restore_global_64_channel_order(world):
         for r in range(world)
     ]
     actual = module._ordered_input_partials(torch.cat(shards), world)
-    assert equal_bytes(actual, full)
+    assert tensor_bytes_equal(actual, full)
 
 
 def test_geometry_and_backend_rejections():
@@ -91,7 +84,7 @@ def test_geometry_and_backend_rejections():
     with pytest.raises(TypeError, match="only"):
         validate_qkv(x.half(), w.half(), None)
     with pytest.raises(ValueError, match="deterministic collective"):
-        module._tp_world(SimpleNamespace(world_size=2, rank=0, backend_id="nccl_all_reduce"))
+        module.collective_world(SimpleNamespace(world_size=2, rank=0, backend_id="nccl_all_reduce"))
 
 
 def make_inputs(rows, dtype, seed=386):
@@ -160,11 +153,11 @@ def test_cpu_reference_and_original_native_bytes(dtype, seed, rows):
     assert_accuracy(y, ref, dtype, "forward_accuracy")
     for actual, expected in zip((dx, dw, db), rg):
         assert_accuracy(actual, expected, dtype, "gradient_accuracy")
-    assert equal_bytes(y, _C.qwenimage_det_linear_forward(x, w, b, 0, False)[0])
-    assert equal_bytes(dx, _C.qwenimage_det_linear_backward_input(grad.float(), w, dtype))
+    assert tensor_bytes_equal(y, _C.qwenimage_det_linear_forward(x, w, b, 0, False)[0])
+    assert tensor_bytes_equal(dx, _C.qwenimage_det_linear_backward_input(grad.float(), w, dtype))
     native_dw, native_db = _C.qwenimage_det_linear_backward_weight(grad.float(), x, dtype, True)
-    assert equal_bytes(dw, native_dw)
-    assert equal_bytes(db, native_db)
+    assert tensor_bytes_equal(dw, native_dw)
+    assert tensor_bytes_equal(db, native_db)
 
 
 @cuda
@@ -176,26 +169,26 @@ def test_permutation_microbatch_padding_and_repeat(dtype, rows):
     y, gs = evaluate(x, w, b, grad, keys=keys)
     for position in (0, rows // 2, rows - 1):
         sy, sg = evaluate(x[position : position + 1], w, b, grad[position : position + 1])
-        assert equal_bytes(sy, y[position : position + 1])
-        assert equal_bytes(sg[0], gs[0][position : position + 1])
+        assert tensor_bytes_equal(sy, y[position : position + 1])
+        assert tensor_bytes_equal(sg[0], gs[0][position : position + 1])
     order = torch.arange(rows - 1, -1, -1, device=x.device)
     py, pg = evaluate(x[order], w, b, grad[order], keys=keys[order])
-    assert equal_bytes(py[order], y)
-    assert equal_bytes(pg[0][order], gs[0])
-    assert all(equal_bytes(a, z) for a, z in zip(pg[1:], gs[1:]))
+    assert tensor_bytes_equal(py[order], y)
+    assert tensor_bytes_equal(pg[0][order], gs[0])
+    assert all(tensor_bytes_equal(a, z) for a, z in zip(pg[1:], gs[1:]))
     cy, cg = evaluate(x, w, b, grad, keys=keys, cuts=[(0, rows // 2), (rows // 2, rows)])
-    assert equal_bytes(cy, y)
-    assert all(equal_bytes(a, z) for a, z in zip(cg, gs))
+    assert tensor_bytes_equal(cy, y)
+    assert all(tensor_bytes_equal(a, z) for a, z in zip(cg, gs))
     pad_x = torch.cat((x, torch.ones_like(x[:3])))
     pad_g = torch.cat((grad, torch.ones_like(grad[:3])))
     pad_keys = torch.cat((keys, torch.full_like(keys[:3], -1)))
     zy, zg = evaluate(pad_x, w, b, pad_g, keys=pad_keys)
-    assert equal_bytes(zy[:rows], y)
-    assert equal_bytes(zg[0][:rows], gs[0])
-    assert all(equal_bytes(a, z) for a, z in zip(zg[1:], gs[1:]))
+    assert tensor_bytes_equal(zy[:rows], y)
+    assert tensor_bytes_equal(zg[0][:rows], gs[0])
+    assert all(tensor_bytes_equal(a, z) for a, z in zip(zg[1:], gs[1:]))
     ry, rg = evaluate(x, w, b, grad)
-    assert equal_bytes(ry, y)
-    assert all(equal_bytes(a, z) for a, z in zip(rg, gs))
+    assert tensor_bytes_equal(ry, y)
+    assert all(tensor_bytes_equal(a, z) for a, z in zip(rg, gs))
 
 
 class _SimulatedGather:
@@ -246,10 +239,10 @@ def test_simulated_tp_matches_original_native_all_gradients(dtype, world, rows):
         local_w, local_b = shard_qkv_parameters(w, b, tp_world=world, tp_rank=rank)
         transport = _SimulatedGather(grad, w, world, rank)
         y, (dx, dw, db) = evaluate(x, local_w, local_b, grad[:, idx], collective=transport)
-        assert equal_bytes(y, full_y[:, idx])
-        assert equal_bytes(dx, full_dx)
-        assert equal_bytes(dw, full_dw[idx])
-        assert equal_bytes(db, full_db[idx])
+        assert tensor_bytes_equal(y, full_y[:, idx])
+        assert tensor_bytes_equal(dx, full_dx)
+        assert tensor_bytes_equal(dw, full_dw[idx])
+        assert tensor_bytes_equal(db, full_db[idx])
 
 
 @cuda
@@ -265,8 +258,8 @@ def test_cancellation_parameter_gradients(dtype, rows):
     _, (_, dw, db) = evaluate(x, w, b, grad, frozen=("x",))
     gold_db = grad.double().cpu().sum(0)
     gold_dw = gold_db[:, None] * x[0].double().cpu()[None, :]
-    assert equal_bytes(dw.cpu(), gold_dw.to(dtype))
-    assert equal_bytes(db.cpu(), gold_db.to(dtype))
+    assert tensor_bytes_equal(dw.cpu(), gold_dw.to(dtype))
+    assert tensor_bytes_equal(db.cpu(), gold_db.to(dtype))
 
 
 @cuda
@@ -294,8 +287,8 @@ def test_two_stream_parameters_stay_separate_in_one_session():
     session.validate_complete()
     for (x, w, b), (_, _, _, grad) in zip(values, streams):
         dw, db = _C.qwenimage_det_linear_backward_weight(grad.float(), x, w.dtype, True)
-        assert equal_bytes(w.grad, dw)
-        assert equal_bytes(b.grad, db)
+        assert tensor_bytes_equal(w.grad, dw)
+        assert tensor_bytes_equal(b.grad, db)
 
 
 @cuda
@@ -307,7 +300,7 @@ def test_bias_is_added_before_the_bf16_output_conversion():
     w[:, :2] = 1
     with torch.no_grad():
         y = module.QwenImageTPQKVBiasGemmCudaOp()(x, w, b)
-    assert equal_bytes(y, torch.full_like(y, 1.0078125))
+    assert tensor_bytes_equal(y, torch.full_like(y, 1.0078125))
 
 
 @cuda
@@ -324,10 +317,10 @@ def test_existing_cuda_collective_tp1_integration(tmp_path):
     try:
         with create_deterministic_collective(device=x.device) as collective:
             payload = torch.arange(96, device=x.device, dtype=torch.float32).reshape(3, 32)
-            assert equal_bytes(collective.all_gather(payload), payload)
+            assert tensor_bytes_equal(collective.all_gather(payload), payload)
             actual, actual_grads = evaluate(x, w, b, grad, collective=collective)
-            assert equal_bytes(actual, expected)
-            assert all(equal_bytes(a, z) for a, z in zip(actual_grads, expected_grads))
+            assert tensor_bytes_equal(actual, expected)
+            assert all(tensor_bytes_equal(a, z) for a, z in zip(actual_grads, expected_grads))
     finally:
         dist.destroy_process_group()
 
@@ -340,7 +333,7 @@ def test_inference_no_bias_registry_and_fail_closed(monkeypatch):
     op = KernelRegistry().get_op("qwenimage_tp_qkv_bias_gemm", device=x.device)
     with torch.no_grad():
         y = op(x.requires_grad_(), w.requires_grad_())
-    assert equal_bytes(y, _C.qwenimage_det_linear_forward(x, w, None, 0, False)[0])
+    assert tensor_bytes_equal(y, _C.qwenimage_det_linear_forward(x, w, None, 0, False)[0])
     assert op.implementation_info(x, w, b)["fallback"] is False
     with pytest.raises(ValueError, match="NVIDIA"):
         op(x.cpu(), w.cpu(), b.cpu())
@@ -395,7 +388,7 @@ def _check_model_workload(workload, dtype, collective=None, check_cpu=False):
             active = canonical_qkv_indices(kk)
             actual = y[active], dx[active], dw, db
             for value, expected in zip(actual, gold):
-                assert equal_bytes(value, expected), (workload, stream_name, world, layout)
+                assert tensor_bytes_equal(value, expected), (workload, stream_name, world, layout)
             if check_cpu and layout == "batched":
                 cpu = [v.detach().cpu().float().requires_grad_() for v in (x[order], w, b)]
                 ref = QwenImageTPQKVBiasGemmReference().forward_fp32(*cpu)
@@ -475,7 +468,7 @@ def _real_tp_worker(rank, world, init_method, result_queue):
                             for name, value, expected in zip(
                                 ("Y", "dX", "dW", "dbias"), (y, dx, dw, db), gold
                             ):
-                                assert equal_bytes(value, expected), (
+                                assert tensor_bytes_equal(value, expected), (
                                     world,
                                     rank,
                                     dtype,
@@ -500,7 +493,7 @@ def _real_tp_worker(rank, world, init_method, result_queue):
                             inference = module.QwenImageTPQKVBiasGemmCudaOp(collective)(
                                 x, local_w, local_b
                             )
-                        assert equal_bytes(inference, gold_y)
+                        assert tensor_bytes_equal(inference, gold_y)
                         cases.append(
                             {
                                 "dtype": str(dtype),

@@ -10,17 +10,18 @@ import json
 import platform
 import statistics
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-import triton
 
 from rl_engine.backends.cuda.model_specific.qwenimage.tp_qkv_bias_gemm import (
     QwenImageTPQKVBiasGemmCudaOp,
 )
 from rl_engine.backends.extension import _C
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 
 
 def measure(fn, warmup, samples):
@@ -75,7 +76,7 @@ def main():
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "triton": triton.__version__,
+        "triton": version("triton"),
         "gpu": torch.cuda.get_device_name(),
         "cpu_threads": torch.get_num_threads(),
         "precision": {"allow_tf32": False, "allow_bf16_reduced_precision_reduction": False},
@@ -148,10 +149,7 @@ def main():
 
         # The reused native path is the byte-level control for the new adapter.
         reference, adapted = native_fb(), tp1_fb()
-        if not all(
-            torch.equal(a.detach().view(torch.uint8), z.detach().view(torch.uint8))
-            for a, z in zip(reference, adapted)
-        ):
+        if not all(tensor_bytes_equal(a, z) for a, z in zip(reference, adapted)):
             raise RuntimeError("TP1 output or gradient bytes differ from the original native API")
         del reference, adapted
         for backend in args.backends:

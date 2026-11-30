@@ -11,12 +11,12 @@ import statistics
 import tempfile
 import time
 from datetime import timedelta
+from importlib.metadata import version
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-import triton
 
 from rl_engine.backends.cuda.model_specific.qwenimage.tp_qkv_bias_gemm import (
     QwenImageTPQKVBiasGemmCudaOp,
@@ -25,22 +25,13 @@ from rl_engine.backends.cuda.model_specific.qwenimage.tp_qkv_bias_gemm import (
 from rl_engine.backends.extension import _C
 from rl_engine.distributed import create_deterministic_collective
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_qkv import (
     QKV_WORKLOADS,
     canonical_qkv_indices,
     make_qkv_workload,
     qkv_workload_rows,
 )
-
-
-def _equal_bytes(a, b):
-    return (
-        a.shape == b.shape
-        and a.dtype == b.dtype
-        and torch.equal(
-            a.detach().contiguous().view(torch.uint8), b.detach().contiguous().view(torch.uint8)
-        )
-    )
 
 
 def _measure(fn, warmup, samples):
@@ -149,7 +140,7 @@ def _measure_workloads(rank, world, args, op):
                 actual = fb()
                 order = canonical_qkv_indices(keys)
                 actual = torch.cat(actual[0])[order], actual[1][order], *actual[2:]
-                assert all(_equal_bytes(a, b) for a, b in zip(actual, gold[name]))
+                assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, gold[name]))
                 del actual, fb, keys, order, _
         del gold
         for name, stream in fixture["streams"].items():
@@ -257,7 +248,7 @@ def _worker(rank, world, args, directory):
             )
             actual = forward_backward()
             assert all(
-                _equal_bytes(a, b)
+                tensor_bytes_equal(a, b)
                 for a, b in zip(actual, (gold_y, gold_dx, gold_dw[idx], gold_db[idx]))
             )
             del actual, gold_y, gold_dx, gold_dw, gold_db, full_w, full_b, full_grad
@@ -316,7 +307,7 @@ def main():
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
-        "triton": triton.__version__,
+        "triton": version("triton"),
         "gpu": torch.cuda.get_device_name(),
         "seed": args.seed,
         "scope": "Real per-rank GPUs, NCCL process group and native CUDA IPC AllGather; "

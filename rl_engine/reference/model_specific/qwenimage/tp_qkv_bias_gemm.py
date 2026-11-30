@@ -7,14 +7,14 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from rl_engine.reference.model_specific.qwenimage import tensor_parallel
 from rl_engine.reference.model_specific.qwenimage.adaln_mod_projection import HIDDEN
 
-TP_SIZES = (1, 2, 4, 8)
+TP_SIZES = tensor_parallel.TP_SIZES
 
 
 def validate_qkv(x, weight, bias, tp_world=1):
-    if type(tp_world) is not int or tp_world not in TP_SIZES:
-        raise ValueError("TP size must be 1, 2, 4 or 8")
+    tensor_parallel.validate_tp_size(tp_world)
     if x.ndim != 2 or x.shape[0] < 1 or x.shape[1] != HIDDEN:
         raise ValueError("x must be nonempty [M,3072]")
     local_width = 3 * HIDDEN // tp_world
@@ -34,10 +34,7 @@ def validate_qkv(x, weight, bias, tp_world=1):
 def shard_qkv_parameters(weight, bias, *, tp_world, tp_rank):
     """Select the same contiguous head range from each of Q, K and V."""
     validate_qkv(weight.new_empty((1, HIDDEN)), weight, bias)
-    if type(tp_world) is not int or tp_world not in TP_SIZES:
-        raise ValueError("TP size must be 1, 2, 4 or 8")
-    if type(tp_rank) is not int or not 0 <= tp_rank < tp_world:
-        raise ValueError("TP rank must be in [0, TP size)")
+    tensor_parallel.validate_tp_rank(tp_world, tp_rank)
     width = HIDDEN // tp_world
     start = tp_rank * width
     weights = [part[start : start + width] for part in weight.chunk(3, 0)]

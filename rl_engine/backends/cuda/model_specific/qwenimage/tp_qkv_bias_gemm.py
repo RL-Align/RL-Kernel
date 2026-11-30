@@ -12,12 +12,12 @@ from rl_engine.backends.cuda.model_specific.qwenimage.adaln_mod_projection impor
     require_device,
     require_extension,
 )
+from rl_engine.backends.cuda.model_specific.qwenimage.tensor_parallel import collective_world
 from rl_engine.backends.extension import _C
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.autograd.canonical_backward import active_session
 from rl_engine.reference.model_specific.qwenimage.tp_qkv_bias_gemm import (
     HIDDEN,
-    TP_SIZES,
     shard_qkv_parameters,
     validate_qkv,
 )
@@ -35,18 +35,6 @@ def _require_qkv_extension():
         raise RuntimeError("rebuild rl_engine._C with Qwen-Image TP QKV entry points")
 
 
-def _tp_world(collective):
-    world = 1 if collective is None else collective.world_size
-    if type(world) is not int or world not in TP_SIZES:
-        raise ValueError("TP size must be 1, 2, 4 or 8")
-    if collective is not None:
-        if not 0 <= collective.rank < world:
-            raise ValueError("collective rank must be in [0, TP size)")
-        if collective.backend_id != "cuda_ipc_fixed_tree":
-            raise ValueError("TP QKV requires the existing CUDA deterministic collective")
-    return world
-
-
 def _ordered_input_partials(gathered, tp_world):
     """Convert rank-major [Q_rank,K_rank,V_rank] chunks to global Q/K/V order."""
     chunks = HIDDEN // _INPUT_CHUNK
@@ -60,7 +48,7 @@ def _ordered_input_partials(gathered, tp_world):
 
 
 def _input_gradient(grad, weight, dtype, collective):
-    world = _tp_world(collective)
+    world = collective_world(collective)
     rows_per_call = _INPUT_ROWS
     if world > 1:
         bytes_per_row = (3 * HIDDEN // _INPUT_CHUNK // world) * HIDDEN * 4
@@ -153,7 +141,7 @@ class QwenImageTPQKVBiasGemmCudaOp:
     def __init__(self, collective=None):
         _require_qkv_extension()
         self.collective = collective
-        self.tp_world = _tp_world(collective)
+        self.tp_world = collective_world(collective)
 
     def forward(self, x, weight, bias=None, *, logical_keys=None, parameter_id=None):
         validate_qkv(x, weight, bias, self.tp_world)
