@@ -3,15 +3,23 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Sequence
+from threading import RLock
+from typing import Any, Mapping, Optional, Sequence, cast
 
 import torch
 
+from rl_engine.integrations.common.weight_sync_identity import (
+    StrictWeightInstallAdapter,
+    WeightSyncIdentityVerifier,
+    install_verified_weights,
+)
 from rl_engine.integrations.common.weights import (
+    WEIGHT_SYNC_IDENTITY_KEY,
     WeightBridgeUnavailableError,
     WeightConsumer,
     WeightInstallAdapter,
     WeightUpdateManifest,
+    WeightUpdateRejectedError,
     make_weight_bridge,
 )
 from rl_engine.integrations.engines.rollout.vllm.sampler import (
@@ -35,12 +43,19 @@ class RolloutExecutor:
         weight_bridge: Optional[WeightConsumer] = None,
         weight_transport: Optional[str] = None,
         weight_install_adapter: Optional[WeightInstallAdapter] = None,
+        weight_sync_verifier: WeightSyncIdentityVerifier | None = None,
     ):
         self.config = model_config or {}
         transport = weight_transport or str(self.config.get("weight_transport", "cuda-vmm"))
         self.bridge = weight_bridge or make_weight_bridge(transport)
         self.shared_weights: dict[str, torch.Tensor] = {}
         self.weight_install_adapter = weight_install_adapter
+        self.weight_sync_verifier = weight_sync_verifier
+        self._weight_sync_lock = RLock()
+        self._sync_in_progress = False
+        self.sampling_blocked = False
+        self.tainted_update_id: str | None = None
+        self._weight_sync_provenance: dict[str, Any] | None = None
         self.active_weight_version: Optional[int] = None
         self.active_weight_update_id: Optional[str] = None
         self.logp_op_type = resolve_logp_op_type(
@@ -63,6 +78,17 @@ class RolloutExecutor:
         CUDA VMM imports return aliases to the published GPU allocation. Legacy
         CUDA IPC remains capability-gated until its lifecycle is validated.
         """
+        if self.weight_sync_verifier is not None:
+            with self._weight_sync_lock:
+                return self._update_strict_weights(manifest, self.weight_sync_verifier)
+        if WEIGHT_SYNC_IDENTITY_KEY in manifest.metadata:
+            reason = "strict weight update requires a weight-sync verifier"
+            try:
+                self.bridge.reject(manifest.update_id, reason)
+            except Exception:
+                logger.exception("Failed to reject weight update %s", manifest.update_id)
+            raise WeightUpdateRejectedError(reason)
+
         logger.info(
             "Importing weight update %s version=%s transport=%s",
             manifest.update_id,
@@ -89,25 +115,77 @@ class RolloutExecutor:
         logger.info("Activated %s imported weight tensors.", len(self.shared_weights))
         return self.shared_weights
 
+    @property
+    def weight_sync_provenance(self) -> dict[str, Any] | None:
+        provenance = self._weight_sync_provenance
+        return None if provenance is None else dict(provenance)
+
+    def _update_strict_weights(
+        self,
+        manifest: WeightUpdateManifest,
+        verifier: WeightSyncIdentityVerifier,
+    ) -> Mapping[str, torch.Tensor]:
+        adapter = cast(StrictWeightInstallAdapter, self.weight_install_adapter)
+        atomic = bool(getattr(adapter, "supports_atomic_staging", False))
+
+        def mark_mutating() -> None:
+            self._sync_in_progress = True
+
+        try:
+            imported, provenance = install_verified_weights(
+                verifier,
+                self.bridge,
+                adapter,
+                manifest,
+                active_version=self.active_weight_version,
+                before_mutation=mark_mutating,
+            )
+        except WeightUpdateRejectedError:
+            # If a commit hook or acknowledgement fails after the swap, even an
+            # atomic adapter must stop sampling until a verified recovery sync.
+            if not atomic or self._sync_in_progress:
+                self.sampling_blocked = True
+                self.tainted_update_id = manifest.update_id
+            raise
+        finally:
+            self._sync_in_progress = False
+
+        previous = self.active_weight_update_id
+        self.shared_weights = imported
+        self.active_weight_version = manifest.weight_version
+        self.active_weight_update_id = manifest.update_id
+        self._weight_sync_provenance = provenance
+        self.sampling_blocked = False
+        self.tainted_update_id = None
+        if previous is not None and previous != manifest.update_id:
+            self.release_weight_update(previous)
+        return imported
+
+    def assert_sampling_allowed(self) -> None:
+        """Reject sampling while live weights are changing or known to be tainted."""
+        if self._sync_in_progress:
+            raise WeightUpdateRejectedError("sampling blocked during strict weight installation")
+        if self.sampling_blocked:
+            raise WeightUpdateRejectedError(
+                f"sampling blocked by rejected weight update {self.tainted_update_id}"
+            )
+
     def release_weights(self) -> None:
         """Release the active weight update held by this rollout worker."""
-        if self.active_weight_update_id is None:
-            return
-        update_id = self.active_weight_update_id
-        if self.weight_install_adapter is not None:
-            self.weight_install_adapter.release(update_id)
-        self.bridge.release(update_id)
-        self.shared_weights = {}
-        self.active_weight_update_id = None
+        with self._weight_sync_lock:
+            if self.active_weight_update_id is not None:
+                self.release_weight_update(self.active_weight_update_id)
 
     def release_weight_update(self, update_id: str) -> None:
         """Release a specific manifest update, active or already superseded."""
-        if self.weight_install_adapter is not None:
-            self.weight_install_adapter.release(update_id)
-        self.bridge.release(update_id)
-        if self.active_weight_update_id == update_id:
-            self.shared_weights = {}
-            self.active_weight_update_id = None
+        with self._weight_sync_lock:
+            if self.weight_install_adapter is not None:
+                self.weight_install_adapter.release(update_id)
+            self.bridge.release(update_id)
+            if self.active_weight_update_id == update_id:
+                self.shared_weights = {}
+                self.active_weight_update_id = None
+                self._weight_sync_provenance = None
 
     def update_weights_via_ipc(self, ipc_handles: Mapping[str, Any]) -> Mapping[str, torch.Tensor]:
         """
@@ -169,26 +247,26 @@ class RolloutExecutor:
         """
         Generate GRPO rollout candidates through vLLM with shared prefix caching.
         """
-        sampler = self._prepare_sampler()
-        return sampler.generate(
-            prompts,
-            num_generations=num_generations,
-            sampling_params=sampling_params,
-        )
+        self.assert_sampling_allowed()
+        with self._weight_sync_lock:
+            self.assert_sampling_allowed()
+            sampler = self._prepare_sampler()
+            return sampler.generate(
+                prompts,
+                num_generations=num_generations,
+                sampling_params=sampling_params,
+            )
 
     def execute_rollout(self, input_ids: torch.Tensor):
         """
         Execute sampling using optimized fused kernels.
         Solves the O(G * L * V) memory wall for GRPO rollout.
         """
-        self._prepare_kernels()
+        self.assert_sampling_allowed()
+        with self._weight_sync_lock:
+            self.assert_sampling_allowed()
+            self._prepare_kernels()
 
-        # Optimized workflow:
-        # 1. High-throughput Attention computation.
-        # 2. Fused Logprobs calculation to bypass VRAM bottlenecks.
+            logger.info("Executing optimized rollout...")
 
-        logger.info("Executing optimized rollout...")
-
-        # Example: result = self.logp_op.forward(input_ids, self.shared_weights)
-
-        return {"status": "success", "device": "cuda" if torch.cuda.is_available() else "rocm"}
+            return {"status": "success", "device": "cuda" if torch.cuda.is_available() else "rocm"}

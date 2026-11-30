@@ -982,3 +982,130 @@ def test_cuda_vmm_driver_backend_prefers_env_libcuda(monkeypatch):
 
     assert bridge_module._CUDAVMMDriverBackend._find_libcuda(None) == "/custom/libcuda.so.1"
     assert calls == ["/custom/libcuda.so.1"]
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_strict_rollout_acknowledges_rejects_and_recovers(monkeypatch, atomic):
+    from rl_engine.integrations.common.weight_sync_identity import (
+        CrossTPWeightSyncCoordinator,
+        ShardSpec,
+        WeightSyncIdentityVerifier,
+        WeightSyncPolicy,
+    )
+    from rl_engine.integrations.engines.rollout.interface import RolloutExecutor
+
+    class Adapter:
+        supports_atomic_staging = atomic
+        params = None
+        staged = None
+        corrupt = False
+        corrupt_import = False
+
+        def _parameters(self, tensors):
+            if self.corrupt_import:
+                tensors["weight"].view(torch.int16)[0].bitwise_xor_(1)
+            params = torch.nn.Parameter(tensors["weight"].clone(), requires_grad=False)
+            if self.corrupt:
+                params.view(torch.int16)[0].bitwise_xor_(1)
+            return {"weight": params}
+
+        def stage_install(self, manifest, tensors):
+            self.staged = self._parameters(tensors)
+
+        def commit_staged(self, update_id):
+            self.params, self.staged = self.staged, None
+
+        def abort_staged(self, update_id):
+            self.staged = None
+
+        def install(self, manifest, tensors):
+            with pytest.raises(WeightUpdateRejectedError, match="during strict"):
+                executor.assert_sampling_allowed()
+            self.params = self._parameters(tensors)
+
+        def readback_installed_tensors(self, names=None):
+            return self.params if self.staged is None else self.staged
+
+        def release(self, update_id):
+            pass
+
+    bridge = LocalTensorCopyBridge()
+    policy = WeightSyncPolicy({"weight": ShardSpec((2,), "replicated")}, canonical_tp=1)
+    coordinator = CrossTPWeightSyncCoordinator(policy)
+    verifier = WeightSyncIdentityVerifier(policy)
+    adapter = Adapter()
+    executor = RolloutExecutor(
+        weight_bridge=bridge,
+        weight_install_adapter=adapter,
+        weight_sync_verifier=verifier,
+    )
+    monkeypatch.setattr(executor, "_prepare_kernels", lambda: None)
+
+    def publish(version):
+        return coordinator.publish(
+            {0: {"weight": torch.full((2,), version, dtype=torch.bfloat16)}},
+            {0: bridge},
+            rollout_tp=1,
+            weight_version=version,
+        )[0]
+
+    assert executor.weight_sync_provenance is None
+    first = publish(1)
+    executor.update_weights(first)
+    provenance = executor.weight_sync_provenance
+    assert provenance["readback_verified"] and provenance["all_ranks_agreed"]
+    assert provenance["rank"] == 0 and provenance["weight_version"] == 1
+    assert verifier.pinned_base_weight_hash == provenance["base_weight_hash"]
+    assert bridge.update_status(first.update_id) == "acknowledged"
+
+    for version, failure in [(2, "corrupt"), (3, "corrupt_import")]:
+        bad = publish(version)
+        setattr(adapter, failure, True)
+        with pytest.raises(WeightUpdateRejectedError, match="differs from trainer identity"):
+            executor.update_weights(bad)
+        setattr(adapter, failure, False)
+        assert bridge.update_status(bad.update_id) == "rejected"
+        assert executor.active_weight_version == 1
+        assert executor.weight_sync_provenance == provenance
+        assert executor.sampling_blocked is not atomic
+        if atomic:
+            assert executor.execute_rollout(torch.tensor([1]))["status"] == "success"
+            assert torch.equal(adapter.params["weight"], torch.ones(2, dtype=torch.bfloat16))
+        else:
+            assert executor.tainted_update_id == bad.update_id
+            with pytest.raises(WeightUpdateRejectedError, match="sampling blocked"):
+                executor.execute_rollout(torch.tensor([1]))
+            with pytest.raises(WeightUpdateRejectedError, match="sampling blocked"):
+                executor.generate_candidates("prompt")
+        executor.release_weight_update(bad.update_id)
+
+    clean = publish(4)
+    executor.update_weights(clean)
+    assert executor.weight_sync_provenance["weight_version"] == 4
+    assert not executor.sampling_blocked
+    assert executor.tainted_update_id is None
+    assert bridge.update_status(first.update_id) == "released"
+    executor.release_weights()
+    assert bridge.update_status(clean.update_id) == "released"
+    assert executor.weight_sync_provenance is None
+
+
+def test_rollout_refuses_strict_manifest_without_verifier():
+    from rl_engine.integrations.common.weight_sync_identity import (
+        CrossTPWeightSyncCoordinator,
+        ShardSpec,
+        WeightSyncPolicy,
+    )
+    from rl_engine.integrations.engines.rollout.interface import RolloutExecutor
+
+    bridge = LocalTensorCopyBridge()
+    policy = WeightSyncPolicy({"weight": ShardSpec((1,), "replicated")}, canonical_tp=1)
+    manifest = CrossTPWeightSyncCoordinator(policy).publish(
+        {0: {"weight": torch.ones(1, dtype=torch.bfloat16)}},
+        {0: bridge},
+        rollout_tp=1,
+        weight_version=1,
+    )[0]
+    with pytest.raises(WeightUpdateRejectedError, match="requires a weight-sync verifier"):
+        RolloutExecutor(weight_bridge=bridge).update_weights(manifest)
+    assert bridge.update_status(manifest.update_id) == "rejected"
