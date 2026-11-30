@@ -48,6 +48,7 @@ class _TPMlp(torch.autograd.Function):
         ctx, x, up_weight, up_bias, down_weight, down_bias, keys, parameter_id, collective, previous
     ):
         hidden, pre = _C.mlp_up_gemm_gelu_cuda_forward(x, up_weight, up_bias, True)
+        output = _tree_and_reduce(hidden, down_weight, collective, down_bias)
         ctx.save_for_backward(x, up_weight, down_weight, hidden, pre)
         ctx.collective = collective
         ctx.session = active_session()
@@ -56,15 +57,11 @@ class _TPMlp(torch.autograd.Function):
         for index in range(4):
             if ctx.needs_input_grad[index + 1]:
                 ctx.slots[index] = ctx.session.register(ctx.ids[index], keys)
-        return _tree_and_reduce(hidden, down_weight, collective, down_bias)
+        return output
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad):
-        # The extra forward edge orders independent microbatch VJPs across ranks.
-        # Release the session's tail before executing its first backward use.
-        if ctx.collective is not None:
-            ctx.session._qwenimage_mlp_tails.pop(ctx.collective, None)
         x, up_weight, down_weight, hidden, pre = ctx.saved_tensors
         grad = grad.contiguous()
         dx = du = da = dd = db = None
@@ -158,13 +155,8 @@ class QwenImageTPMlpGemmGeluCudaOp:
         if not differentiable:
             hidden, _ = _C.mlp_up_gemm_gelu_cuda_forward(x, up_weight, up_bias, False)
             return _tree_and_reduce(hidden, down_weight, self.collective, down_bias)
-        previous = None
-        if self.collective is not None:
-            # A shape signature cannot distinguish two equal-sized requests.
-            # An autograd edge, rather than scheduler priority, fixes their order.
-            if not hasattr(session, "_qwenimage_mlp_tails"):
-                session._qwenimage_mlp_tails = {}
-            previous = session._qwenimage_mlp_tails.get(self.collective)
+        ordered = self.tp_world > 1 and x.requires_grad
+        previous = session.collective_tails.get(self.collective) if ordered else None
         output = _TPMlp.apply(
             x,
             up_weight,
@@ -176,8 +168,8 @@ class QwenImageTPMlpGemmGeluCudaOp:
             self.collective,
             previous,
         )
-        if self.collective is not None:
-            session._qwenimage_mlp_tails[self.collective] = output
+        if ordered:
+            session.collective_tails[self.collective] = output
         return output
 
     __call__ = forward

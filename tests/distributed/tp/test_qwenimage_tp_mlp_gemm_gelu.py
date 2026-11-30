@@ -303,6 +303,14 @@ def test_model_layouts(workload):
     assert check_workload(module.QwenImageTPMlpGemmGeluCudaOp(), workload) == 14
 
 
+def test_reference_gate_preserves_row_order_with_batched_inputs():
+    pre = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 8
+    grad = pre.flip([0])
+    actual = mlp_up_gemm_gelu_reference_gate(pre, grad)
+    expected = torch.cat([mlp_up_gemm_gelu_reference_gate(p, g) for p, g in zip(pre, grad)])
+    assert tensor_bytes_equal(actual, expected)
+
+
 def check_adversarial_backward_order(op, world, rank):
     """Opposite rank-local priorities must not mix two independent requests."""
     from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
@@ -332,7 +340,7 @@ def check_adversarial_backward_order(op, world, rank):
             y.grad_fn._set_sequence_nr(index + 1 if rank % 2 == 0 else 2 - index)
         grads = torch.autograd.grad(ys, (x, *local), [grad[:9], grad[9:]])
     session.validate_complete()
-    assert not session._qwenimage_mlp_tails
+    assert not session.collective_tails
     actual = (torch.cat(ys), *grads)
     assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected))
 

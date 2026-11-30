@@ -245,7 +245,8 @@ def mlp_up_gemm_gelu_reference_gate(pre: torch.Tensor, grad_output: torch.Tensor
     """
 
     grad = grad_output.reshape(-1, grad_output.size(-1)).float()
-    return (grad * gelu_tanh_grad_fp32(pre.float())).to(torch.bfloat16)
+    pre = pre.reshape(-1, pre.size(-1)).float()
+    return (grad * gelu_tanh_grad_fp32(pre)).to(torch.bfloat16)
 
 
 def mlp_up_gemm_gelu_reference_backward(

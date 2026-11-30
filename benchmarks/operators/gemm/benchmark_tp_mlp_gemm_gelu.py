@@ -76,7 +76,15 @@ def main():
             )
             print(backend, rows, total["median_ms"], flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps({"seed": args.seed, "results": results}, indent=2) + "\n")
+    report = {
+        "seed": args.seed,
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
+        "gpu": torch.cuda.get_device_name(),
+        "cpu_threads": torch.get_num_threads(),
+        "results": results,
+    }
+    args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":
