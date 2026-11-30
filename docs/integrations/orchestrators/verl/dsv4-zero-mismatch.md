@@ -8,10 +8,13 @@ in through extension points verl already has.
 
 ## Requirements
 
-- verl with DeepSeek-V4.1 config and prompt support, which upstream verl's main does not
-  have yet. Either the branch of verl #7483 (commit `10fc61ff`; tested at `8c047f4d`), or
-  RL-Align/verl with its PR 7. The RL-Align/verl guide is its PR 8
-  (`docs/advance/rl_kernel_zero_mismatch.md`, `examples/tuning/lora/run_deepseek_v4_rlkernel.sh`).
+- verl pinned to `8c047f4d24f333c9106feefa527f711679878ddc`, a commit of verl #7483. verl's
+  main does not load DeepSeek-V4.1 yet (no `deepseek_v41` config fallback, no V4.1 prompt
+  builder); #7483 adds both. The commit is no longer on #7483's branch: fetch it by SHA
+  (`git fetch https://github.com/verl-project/verl.git 8c047f4d...`). The same guide and an
+  example script on the verl side, with the full pinned set: RL-Align/verl PR 8
+  (`docs/advance/rl_kernel_zero_mismatch.md`, `examples/tuning/lora/run_deepseek_v4_rlkernel.sh`,
+  `VERL_ROOT` selects the pinned checkout).
 - vLLM: the fork `ISEEKYAN/vllm@1a6542c` for DeepSeek-V4, vLLM main `3f86db3` for V4.1.
 - RL-Kernel installed with `pip install -e .` (its `vllm.general_plugins` entry point loads
   the rollout plugin in every vLLM process) and its `_C` extension built.
