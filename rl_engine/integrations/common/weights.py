@@ -1940,18 +1940,38 @@ class SharedMemoryTensorBridge(LocalTensorCopyBridge):
 
     def release(self, update_id: str) -> None:
         super().release(update_id)
-        segments = self._shared_memory_segments.pop(update_id, {})
+        segments = self._shared_memory_segments.get(update_id)
+        if not segments:
+            self._shared_memory_segments.pop(update_id, None)
+            self._owned_shared_memory_update_ids.discard(update_id)
+            return
         should_unlink = update_id in self._owned_shared_memory_update_ids
-        self._owned_shared_memory_update_ids.discard(update_id)
-        for segment in segments.values():
+        remaining: dict[str, shared_memory.SharedMemory] = {}
+        first_error: Exception | None = None
+        for name, segment in list(segments.items()):
+            segment_error: Exception | None = None
             try:
                 segment.close()
-            finally:
-                if should_unlink:
-                    try:
-                        segment.unlink()
-                    except FileNotFoundError:
-                        pass
+            except Exception as exc:
+                segment_error = exc
+            if should_unlink:
+                try:
+                    segment.unlink()
+                except FileNotFoundError:
+                    pass
+                except Exception as exc:
+                    if segment_error is None:
+                        segment_error = exc
+            if segment_error is not None:
+                remaining[name] = segment
+                if first_error is None:
+                    first_error = segment_error
+        if remaining:
+            self._shared_memory_segments[update_id] = remaining
+            assert first_error is not None
+            raise first_error
+        self._shared_memory_segments.pop(update_id, None)
+        self._owned_shared_memory_update_ids.discard(update_id)
 
     def _attach_shared_memory_manifest(self, manifest: WeightUpdateManifest) -> _LocalUpdateRecord:
         if manifest.transport != self.transport:

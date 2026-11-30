@@ -1175,3 +1175,49 @@ def test_retract_publication_reopens_only_an_unseen_latest_version(transport):
         bridge.publish(model, weight_version=8)
     for update in (retry, older, bridge.publish(model, weight_version=9)):
         bridge.release(update.update_id)
+
+
+def test_shared_memory_release_preserves_unlinked_segments_for_retry(monkeypatch):
+    from multiprocessing import shared_memory as mp_shared_memory
+
+    bridge = SharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    model = torch.nn.Linear(2, 2, bias=True)
+    manifest = bridge.publish(model, weight_version=1)
+    segments = dict(bridge._shared_memory_segments[manifest.update_id])
+    assert len(segments) == 2
+
+    first_name, first_seg = next(iter(segments.items()))
+    second_name, second_seg = list(segments.items())[1]
+    first_shm_name = first_seg.name
+    second_shm_name = second_seg.name
+    orig_unlink = first_seg.unlink
+    calls = 0
+
+    def flaky_unlink() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("busy")
+        orig_unlink()
+
+    monkeypatch.setattr(first_seg, "unlink", flaky_unlink)
+
+    with pytest.raises(OSError, match="busy"):
+        bridge.release(manifest.update_id)
+
+    assert calls == 1
+    assert set(bridge._shared_memory_segments[manifest.update_id]) == {first_name}
+    assert second_name not in bridge._shared_memory_segments[manifest.update_id]
+    assert manifest.update_id in bridge._owned_shared_memory_update_ids
+
+    with pytest.raises(FileNotFoundError):
+        mp_shared_memory.SharedMemory(name=second_shm_name)
+
+    reopened = mp_shared_memory.SharedMemory(name=first_shm_name)
+    reopened.close()
+
+    bridge.release(manifest.update_id)
+    assert manifest.update_id not in bridge._shared_memory_segments
+    assert manifest.update_id not in bridge._owned_shared_memory_update_ids
+    with pytest.raises(FileNotFoundError):
+        mp_shared_memory.SharedMemory(name=first_shm_name)
