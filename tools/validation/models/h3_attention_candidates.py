@@ -71,13 +71,15 @@ def _sdpa(backend_name, deterministic):
     backend = getattr(SDPBackend, backend_name)
 
     def run(q, k, v):
-        ctx = _deterministic() if deterministic else contextlib.nullcontext()
-        with sdpa_kernel([backend]), ctx:
+        with sdpa_kernel([backend]):
             out = F.scaled_dot_product_attention(
                 q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=SCALE
             )
         return out.transpose(1, 2)
 
+    # the backward reads the setting too, so ``measure`` holds it over each whole forward and
+    # backward (``_deterministic``), not this forward call alone
+    run.deterministic_algorithms = deterministic  # type: ignore[attr-defined]
     return run
 
 
@@ -259,11 +261,14 @@ def main() -> None:
     }
     reference = None
     results = {}
-    for name in args.candidates.split(","):
+    # the baseline first, so every other candidate is compared with it whatever the order given
+    names = sorted(args.candidates.split(","), key=lambda n: n != "h3_full_553")
+    for name in names:
         try:
-            r, alone = measure(
-                name, CANDIDATES[name], args.seq, args.heads_full, heads_local, args.repeats
-            )
+            fn = CANDIDATES[name]
+            det = getattr(fn, "deterministic_algorithms", False)
+            with _deterministic() if det else contextlib.nullcontext():
+                r, alone = measure(name, fn, args.seq, args.heads_full, heads_local, args.repeats)
             if name == "h3_full_553":
                 reference = alone
             if reference is not None:
