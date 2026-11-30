@@ -34,6 +34,24 @@
     python tools/validation/models/h3_image_final_e2e.py verify --out <DIR>
     python tools/validation/models/h3_image_final_e2e.py chart --out <DIR>
 
+On 93.6 GiB cards (H100) vLLM-Omni's engine and the strict transformer do not fit one GPU, and
+SGLang (which then offloads to the CPU) runs out of memory on its second strict request. The
+``vllm-omni-tp4`` gate profile (``h3_image_e2e.PROFILES``) covers that layout:
+
+    # SGLang: one request per process (one fixture, one arm, one repeat), each with its own tag
+    python tools/validation/models/h3_image_final_e2e.py sglang --mode strict --fixtures <F> \
+        --arms R/R --repeat-index 1 --tag <F>-R-R-r1 --out <DIR>/sglang ...
+    # vLLM-Omni: all four arms at DiT TP 4 / text-encoder TP 4, two repeats each
+    python tools/validation/models/h3_image_final_e2e.py vllm --mode observe --tp 4 \
+        --text-encoder-tp 4 --out <DIR>/vllm_omni_tp4 ...
+    python tools/validation/models/h3_image_final_e2e.py vllm --mode strict --tp 4 \
+        --text-encoder-tp 4 --out <DIR>/vllm_omni_tp4 ...
+    # replays: SGLang in the image venv; vLLM-Omni TP4 on Grid(1, 1) and Diffusers' strict arms
+    # in the vLLM-Omni venv (the stack runtime's R/R in the other torch build)
+    python tools/validation/models/h3_image_final_e2e.py replay --root <serving view> \
+        --out <DIR> --dirs diffusers --loader vllm --tag stack-in-vllm-build
+    python tools/validation/models/h3_image_final_e2e.py merge --out <DIR> --profile vllm-omni-tp4
+
 The workload is ``examples/models/minimax_h3_image/e2e-contract.json``. Every arm writes
 ``arms/<fixture>.<arm>.r<repeat>.json`` (``h3_image_e2e.arm_record``), its step tensors
 (``.safetensors``: ``trajectory.<i>.velocity`` / ``.latent`` / ``.reference_rows``, and
@@ -190,11 +208,14 @@ def _start(rows: torch.Tensor, embeds: torch.Tensor, tags: torch.Tensor) -> dict
     }
 
 
-def _plan_arms(mode: str, arms: str | None, repeats: int) -> list[tuple[str, int]]:
+def _plan_arms(
+    mode: str, arms: str | None, repeats: int, only: int | None = None
+) -> list[tuple[str, int]]:
     """``(arm, repeat)`` in serving order: P arms before R arms (R arms wait for bundles).
 
     Every arm runs ``repeats`` times; the timing split is reported from the last repeat (the
-    first request of a process carries its warm-up).
+    first request of a process carries its warm-up). ``only`` serves that one repeat (one
+    request per process, as SGLang needs on a 93.6 GiB card).
     """
 
     chosen = arms.split(",") if arms else (["P/P", "R/P"] if mode == "observe" else ["P/R", "R/R"])
@@ -202,8 +223,11 @@ def _plan_arms(mode: str, arms: str | None, repeats: int) -> list[tuple[str, int
         e2e.arm_tag(arm)
         if (arm in e2e.STRICT_ARMS) != (mode == "strict"):
             raise SystemExit(f"arm {arm} is not served in {mode} mode")
-    reps = repeats
-    return [(arm, rep) for rep in range(reps) for arm in chosen]
+    if only is not None:
+        if not 0 <= only < repeats:
+            raise SystemExit(f"--repeat-index {only} is not in [0, {repeats})")
+        return [(arm, only) for arm in chosen]
+    return [(arm, rep) for rep in range(repeats) for arm in chosen]
 
 
 # --- Diffusers ---------------------------------------------------------------------------------
@@ -827,7 +851,8 @@ def cmd_sglang(args: argparse.Namespace) -> int:
     names = _names(args, contract)
     st = _tool("h3_image_sglang_rollout")  # the #885 runner: requests
     out = args.out
-    run_dir = out / f"serve-{args.mode}"
+    suffix = f"-{args.tag}" if args.tag else ""
+    run_dir = out / f"serve-{args.mode}{suffix}"
     capture, e2e_dir = run_dir / "capture", run_dir / "e2e"
     e2e_dir.mkdir(parents=True, exist_ok=True)
     dist = run_dir / "dist"
@@ -856,7 +881,7 @@ def cmd_sglang(args: argparse.Namespace) -> int:
     table = st.requests(args.root)
     plan = [
         (name, arm, rep)
-        for arm, rep in _plan_arms(args.mode, args.arms, args.repeats)
+        for arm, rep in _plan_arms(args.mode, args.arms, args.repeats, args.repeat_index)
         for name in names
     ]
     served: list[dict[str, Any]] = []
@@ -919,7 +944,7 @@ def cmd_sglang(args: argparse.Namespace) -> int:
             ok = False
         j += 1
     _write(
-        out / f"process-{args.mode}.json",
+        out / f"process-{args.mode}{suffix}.json",
         {
             "runtime": "sglang",
             "mode": args.mode,
@@ -1249,6 +1274,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
         replays=replay["replays"],
         topology_arms=topology,
         builds=builds,
+        profile=args.profile,
     )
     # reported: distances to the stack's R/R, per arm and runtime; and the R/P vs P/P pair
     dist: dict[str, Any] = {}
@@ -1285,7 +1311,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
                     dist[f"{rt}/{name}/{arm} vs {rt} R/R"] = e2e.distances(
                         load_file(str(p)), own_t, r
                     )
-        for rt, sub in RUNTIME_DIRS.items():
+        for rt, sub in (*RUNTIME_DIRS.items(), *((t, t) for t in TOPOLOGY_DIRS)):
             a, b = (_arm_paths(root / sub, name, x, 0)[1] for x in ("P/P", "R/P"))
             if a.exists() and b.exists():
                 dist[f"{rt}/{name}/P/P vs R/P"] = e2e.distances(
@@ -1300,6 +1326,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
         {
             "schema": e2e.SCHEMA,
             "row": e2e.ROW,
+            "profile": args.profile,
             "contract": contract,
             "bundles": bundles,
             "arms": arms,
@@ -1334,6 +1361,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         replays=run["replay"].get("replays", {}),
         topology_arms=run["topology_arms"],
         builds=run["builds"],
+        profile=run.get("profile", e2e.DEFAULT_PROFILE),
     )
     out: dict[str, Any] = {
         "seal_sha256": run["seal_sha256"],
@@ -1387,10 +1415,24 @@ def cmd_chart(args: argparse.Namespace) -> int:
     names = e2e.contract_fixtures(run["contract"])
     charts = args.charts or args.out / "charts"
     charts.mkdir(parents=True, exist_ok=True)
-    colors = {"diffusers": "#2a6fdb", "vllm_omni": "#d9822b", "sglang": "#2e9d6a"}
+    colors = {
+        "diffusers": "#2a6fdb",
+        "vllm_omni": "#d9822b",
+        "sglang": "#2e9d6a",
+        "vllm_omni_tp4": "#8c564b",
+    }
+    profile = e2e.PROFILES[run.get("profile", e2e.DEFAULT_PROFILE)]
+    shown = (*e2e.RUNTIMES, *profile["full_topology"])
+    gpus = sorted(
+        {
+            str((p.get("environment") or {}).get("gpu"))
+            for p in run.get("processes", {}).values()
+            if (p.get("environment") or {}).get("gpu")
+        }
+    )
     fig, axes = plt.subplots(1, len(names), figsize=(6 * len(names), 4), squeeze=False)
     for ax, name in zip(axes[0], names):
-        for rt in e2e.RUNTIMES:
+        for rt in shown:
             for arm, style in (("P/P", "-"), ("R/P", "--"), ("P/R", ":")):
                 d = run["distances"].get(f"{rt}/{name}/{arm} vs {rt} R/R")
                 if not d:
@@ -1420,7 +1462,7 @@ def cmd_chart(args: argparse.Namespace) -> int:
     # timing split, the last repeat of every matched-topology arm (warm)
     labels, rows = [], []
     for name in names:
-        for rt in e2e.RUNTIMES:
+        for rt in shown:
             for arm in e2e.ARMS:
                 b = _last_repeat(run["timing"], f"{rt}/{name}/{arm}")
                 if b:
@@ -1434,7 +1476,7 @@ def cmd_chart(args: argparse.Namespace) -> int:
         ax.barh(labels, vals, left=left, color=palette[k], label=bucket)
         left = [a + b for a, b in zip(left, vals)]
     ax.set_xscale("symlog", linthresh=1.0)
-    ax.set_xlabel("seconds per request (one B200)")
+    ax.set_xlabel("seconds per request" + (f" ({', '.join(gpus)})" if gpus else ""))
     ax.invert_yaxis()
     ax.legend(fontsize=8, ncol=4, loc="lower right")
     fig.tight_layout()
@@ -1483,6 +1525,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--arms", default=None)
     s.add_argument("--repeats", type=int, default=2)
     s.add_argument("--fixtures", default=None)
+    s.add_argument(
+        "--repeat-index",
+        type=int,
+        default=None,
+        help="serve only this repeat (one request per process with one fixture and one arm)",
+    )
+    s.add_argument("--tag", default="", help="names this process's serve folder and record")
 
     r = sub.add_parser("replay")
     r.add_argument("--root", required=True, type=Path)
@@ -1502,6 +1551,8 @@ def main(argv: list[str] | None = None) -> int:
         m = sub.add_parser(name)
         m.add_argument("--out", required=True, type=Path)
         m.add_argument("--fixtures", default=None)
+        if name == "merge":
+            m.add_argument("--profile", choices=sorted(e2e.PROFILES), default=e2e.DEFAULT_PROFILE)
     c = sub.add_parser("chart")
     c.add_argument("--out", required=True, type=Path)
     c.add_argument("--charts", default=None, type=Path)

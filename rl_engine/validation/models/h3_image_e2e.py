@@ -82,6 +82,27 @@ RUNTIMES = ("diffusers", "vllm_omni", "sglang")
 ARMS = ("P/P", "R/P", "P/R", "R/R")
 STRICT_ARMS = ("P/R", "R/R")
 R_ARMS = ("R/P", "R/R")
+# The gate's topology profiles. ``one-gpu``: every runtime runs its four arms on one GPU (the
+# matched comparison); a TP arm (``vllm_omni_tp4``) adds communication time and is gated against
+# its ``Grid(1, 1)`` replay. ``vllm-omni-tp4``: for cards that cannot hold vLLM-Omni's engine and
+# the strict transformer on one GPU (93.6 GiB H100: about 123 GiB are needed), vLLM-Omni runs all
+# four arms only at DiT TP 4 / text-encoder TP 4 and is gated as a full topology arm (every arm,
+# matched inputs, strict repeats, strict arms = their ``Grid(1, 1)`` replay); the matched
+# comparison is Diffusers and SGLang, and the stack runtime's strict arms are replayed in the
+# other torch build (vLLM-Omni's), so R/R is still checked across builds.
+PROFILES: dict[str, dict[str, Any]] = {
+    "one-gpu": {
+        "runtimes": RUNTIMES,
+        "full_topology": (),
+        "stack_replay": False,
+    },
+    "vllm-omni-tp4": {
+        "runtimes": ("diffusers", "sglang"),
+        "full_topology": ("vllm_omni_tp4",),
+        "stack_replay": True,
+    },
+}
+DEFAULT_PROFILE = "one-gpu"
 BUCKETS = (
     "text_encode",
     "vae_encode",
@@ -823,10 +844,11 @@ def gate(
     *,
     fixtures: Sequence[str],
     replays: Mapping[str, Mapping[str, Any]] | None = None,
-    runtimes: Sequence[str] = RUNTIMES,
+    runtimes: Sequence[str] | None = None,
     stack_runtime: str = "diffusers",
     topology_arms: Sequence[Mapping[str, Any]] = (),
     builds: Mapping[str, str] | None = None,
+    profile: str = DEFAULT_PROFILE,
 ) -> dict[str, Any]:
     """The final experiment gate over every arm of the matched topology.
 
@@ -845,8 +867,17 @@ def gate(
       its ``Grid(1, 1)`` replay.
 
     Repeats of the observe arms (``P/P``, ``R/P``) are reported, not gated.
+
+    ``profile`` (:data:`PROFILES`) names the matched runtimes, the topology directories gated as
+    full runtimes, and whether the stack runtime's strict arms must also equal their replay in
+    another torch build. ``one-gpu`` (the default) adds nothing to the report.
     """
 
+    if profile not in PROFILES:
+        raise E2EError(f"unknown gate profile {profile!r}; one of {sorted(PROFILES)}")
+    prof = PROFILES[profile]
+    if runtimes is None:
+        runtimes = prof["runtimes"]
     by = {_key(a): a for a in arms}
     replays = replays or {}
     builds = builds or {}
@@ -891,6 +922,15 @@ def gate(
             key = f"{rt}/{name}/R/R"
             if key in replays:  # the stack's loop in the runtime's own build, when replayed
                 cross[f"{rt} R/R = stack loop in {builds.get(rt)}"] = _replay(replays, key)
+        if prof["stack_replay"]:
+            # the stack runtime's strict arms, replayed in the other torch build
+            for arm in STRICT_ARMS:
+                rep = _replay(replays, f"{stack_runtime}/{name}/{arm}")
+                own = builds.get(stack_runtime)
+                rep["builds"] = [rep.get("torch"), own]
+                rep["other_build"] = rep.get("torch") not in (None, own)
+                rep["equal"] = bool(rep["equal"]) and rep["other_build"]
+                cross[f"{stack_runtime} {arm} = stack loop in the other torch build"] = rep
         if stack is not None and meta is not None:
             cross["stack R/R final = bundle chain"] = {
                 "equal": stack["final_rows_sha256"] is not None
@@ -932,6 +972,15 @@ def gate(
         report["fixtures"][name] = f
     report["topology_arms"] = {}
     report["topology_replays"] = {}
+    if prof["full_topology"]:
+        report["profile"] = profile
+        report["topology_fixtures"] = {}
+        tby = {(a.get("topology_arm"), *_key(a)[1:]): a for a in topology_arms}
+        for sub in prof["full_topology"]:
+            for name in fixtures:
+                t = _full_topology_fixture(tby, sub, name, bundles.get(name))
+                report["topology_fixtures"][f"{sub}/{name}"] = t
+                ok &= t["ok"]
     for a in topology_arms:
         checks = check_arm(a)
         report["topology_arms"]["/".join(map(str, (a.get("topology_arm"), *_key(a))))] = checks
@@ -943,6 +992,50 @@ def gate(
             ok &= bool(rep["equal"])
     report["ok"] = bool(ok)
     return report
+
+
+def _full_topology_fixture(
+    tby: Mapping[tuple[Any, ...], Mapping[str, Any]],
+    sub: str,
+    name: str,
+    meta: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """A topology directory gated as a full runtime on one fixture: every arm present, matched
+    inputs, strict repeats bitwise (observe repeats reported). Each strict arm's ``Grid(1, 1)``
+    replay is gated with the other topology arms."""
+
+    present = {arm: tby.get((sub, name, arm, 0)) for arm in ARMS}
+    t: dict[str, Any] = {"missing_arms": [arm for arm, rec in present.items() if rec is None]}
+    matched: dict[str, Any] = {}
+    pp, pr = present["P/P"], present["P/R"]
+    if pp is not None and pr is not None:
+        matched[f"{sub} P/P = P/R"] = all(
+            pp["inputs"].get(k) == pr["inputs"].get(k) and pp["inputs"].get(k) for k in START_KEYS
+        )
+    for arm in R_ARMS:
+        rec = present[arm]
+        if rec is not None and meta is not None:
+            matched[f"{sub} {arm} = bundle"] = all(
+                rec["inputs"].get(k) == meta["digests"][k] for k in START_KEYS
+            )
+    t["matched_inputs"] = matched
+    repeats: dict[str, Any] = {}
+    observe: dict[str, Any] = {}
+    for arm in ARMS:
+        first = present[arm]
+        if first is None:
+            continue
+        res = _repeat_pair(first, tby.get((sub, name, arm, 1)))
+        (repeats if arm in STRICT_ARMS else observe)[f"{sub} {arm}"] = res
+    t["strict_repeats"] = repeats
+    t["observe_repeats"] = observe
+    t["ok"] = bool(
+        not t["missing_arms"]
+        and meta is not None
+        and all(matched.values())
+        and all(v["equal"] for v in repeats.values())
+    )
+    return t
 
 
 # --- distances (reported) --------------------------------------------------------------------
@@ -986,7 +1079,9 @@ __all__ = [
     "BUCKETS",
     "BUNDLE_SCHEMA",
     "CONTRACT",
+    "DEFAULT_PROFILE",
     "E2EError",
+    "PROFILES",
     "R_ARMS",
     "RBundle",
     "ROW",

@@ -788,6 +788,91 @@ def test_topology_arms_are_checked_and_replayed():
     assert not report["topology_arms"]["vllm_omni_tp4/vllm_omni/t2i/P/R/0"]["ok"]
 
 
+def _tp4_run(changes=None):
+    """The ``vllm-omni-tp4`` layout: Diffusers and SGLang matched on one GPU, vLLM-Omni's four
+    arms only as the TP4 topology directory, Diffusers' strict arms replayed in torch 2.14."""
+
+    arms, bundles, replays = _run(changes)
+    topo = [{**a, "topology_arm": "vllm_omni_tp4"} for a in arms if a["runtime"] == "vllm_omni"]
+    arms = [a for a in arms if a["runtime"] != "vllm_omni"]
+    for key in [k for k in replays if k.startswith("vllm_omni/")]:
+        replays[key.replace("vllm_omni/", "vllm_omni_tp4/", 1)] = replays.pop(key)
+    for name in ("t2i", "edit"):
+        for arm in e2e.STRICT_ARMS:
+            replays[f"diffusers/{name}/{arm}"] = {"equal": True, "torch": "2.14"}
+    builds = {"diffusers": "2.13", "sglang": "2.13", "vllm_omni_tp4": "2.14"}
+    kw = dict(
+        fixtures=["t2i", "edit"],
+        replays=replays,
+        topology_arms=topo,
+        builds=builds,
+        profile="vllm-omni-tp4",
+    )
+    return arms, bundles, kw
+
+
+def test_gate_profile_vllm_omni_tp4_passes_and_gates_tp4_as_a_runtime():
+    arms, bundles, kw = _tp4_run()
+    report = e2e.gate(arms, bundles, **kw)
+    assert report["ok"], json.dumps(report["fixtures"]["edit"], indent=1)[:2000]
+    assert report["profile"] == "vllm-omni-tp4"
+    f = report["fixtures"]["edit"]
+    assert f["missing_arms"] == [] and len(f["matched_inputs"]) == 6
+    cross = f["rr_across_runtimes"]
+    other = cross["diffusers R/R = stack loop in the other torch build"]
+    assert other["equal"] and other["builds"] == ["2.14", "2.13"]
+    assert "vllm_omni R/R = diffusers R/R" not in cross
+    t = report["topology_fixtures"]["vllm_omni_tp4/edit"]
+    assert t["ok"] and len(t["matched_inputs"]) == 3
+    assert set(t["strict_repeats"]) == {"vllm_omni_tp4 P/R", "vllm_omni_tp4 R/R"}
+    assert set(report["topology_replays"]) == {
+        f"vllm_omni_tp4/{n}/{a}" for n in ("t2i", "edit") for a in e2e.STRICT_ARMS
+    }
+
+
+@pytest.mark.parametrize(
+    "break_it",
+    ["no_stack_replay", "same_build", "tp4_arm_missing", "tp4_repeat", "tp4_inputs"],
+)
+def test_gate_profile_vllm_omni_tp4_names_what_broke(break_it):
+    changes = {}
+    if break_it == "tp4_repeat":
+        changes = {("vllm_omni", "t2i", "R/R", 1): {"scale": 1.0001}}
+    if break_it == "tp4_inputs":
+        changes = {("vllm_omni", "t2i", "P/P", 0): {"seed": 2}}
+    arms, bundles, kw = _tp4_run(changes)
+    if break_it == "no_stack_replay":
+        kw["replays"].pop("diffusers/t2i/R/R")
+    if break_it == "same_build":
+        kw["replays"]["diffusers/t2i/R/R"]["torch"] = "2.13"
+    if break_it == "tp4_arm_missing":
+        kw["topology_arms"] = [
+            a for a in kw["topology_arms"] if not (a["fixture"] == "t2i" and a["arm"] == "R/P")
+        ]
+    report = e2e.gate(arms, bundles, **kw)
+    assert not report["ok"]
+    assert (
+        report["fixtures"]["edit"]["ok"] and report["topology_fixtures"]["vllm_omni_tp4/edit"]["ok"]
+    )
+    if break_it in ("no_stack_replay", "same_build"):
+        key = "diffusers R/R = stack loop in the other torch build"
+        assert not report["fixtures"]["t2i"]["rr_across_runtimes"][key]["equal"]
+    else:
+        assert not report["topology_fixtures"]["vllm_omni_tp4/t2i"]["ok"]
+
+
+def test_gate_default_profile_report_is_unchanged_and_unknown_profile_refused():
+    arms, bundles, replays = _run()
+    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
+    explicit = e2e.gate(
+        arms, bundles, fixtures=["t2i", "edit"], replays=replays, profile=e2e.DEFAULT_PROFILE
+    )
+    assert report == explicit
+    assert "profile" not in report and "topology_fixtures" not in report
+    with pytest.raises(e2e.E2EError, match="unknown gate profile"):
+        e2e.gate(arms, bundles, fixtures=["t2i"], profile="h200")
+
+
 def _final_e2e_tool():
     import importlib.util
 
@@ -807,6 +892,9 @@ def test_arm_files_keep_each_repeat_and_every_arm_repeats(tmp_path):
     assert j0.name == "t2i.P-R.r0.json"
     assert tool._plan_arms("observe", None, 2) == [("P/P", 0), ("R/P", 0), ("P/P", 1), ("R/P", 1)]
     assert tool._plan_arms("strict", "P/R", 2) == [("P/R", 0), ("P/R", 1)]
+    assert tool._plan_arms("strict", "R/R", 2, 1) == [("R/R", 1)]
+    with pytest.raises(SystemExit, match="repeat-index"):
+        tool._plan_arms("strict", "R/R", 2, 2)
 
 
 def test_builds_are_one_per_runtime():
