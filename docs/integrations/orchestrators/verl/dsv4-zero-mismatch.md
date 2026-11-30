@@ -8,8 +8,10 @@ in through extension points verl already has.
 
 ## Requirements
 
-- verl at or after upstream `10fc61ff` (DeepSeek-V4.1 config and prompt support); tested at
-  `8c047f4d`, the head of verl #7483.
+- verl with DeepSeek-V4.1 config and prompt support, which upstream verl's main does not
+  have yet. Either the branch of verl #7483 (commit `10fc61ff`; tested at `8c047f4d`), or
+  RL-Align/verl with its PR 7. The RL-Align/verl guide is its PR 8
+  (`docs/advance/rl_kernel_zero_mismatch.md`, `examples/tuning/lora/run_deepseek_v4_rlkernel.sh`).
 - vLLM: the fork `ISEEKYAN/vllm@1a6542c` for DeepSeek-V4, vLLM main `3f86db3` for V4.1.
 - RL-Kernel installed with `pip install -e .` (its `vllm.general_plugins` entry point loads
   the rollout plugin in every vLLM process) and its `_C` extension built.

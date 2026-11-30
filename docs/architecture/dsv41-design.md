@@ -771,9 +771,12 @@ plug-in keys, provider-owned adapters (`model.lora.owner=provider`) replaced
   vLLM's kernels; it neither applies to the `rlkernel` engine nor conflicts with it;
 - the plug-in points need no verl change, so verl upgrades stay free.
 
-The fork's main also lacked two DeepSeek-V4.1 pieces that upstream verl `10fc61ff` has
-(vLLM's config for `deepseek_v41`, the V4.1 prompt builder); the guide therefore asks for
-verl at or after `10fc61ff`.
+The fork's main also lacked two DeepSeek-V4.1 pieces that the branch of verl #7483 has
+(commit `10fc61ff`, not in upstream main): vLLM's config for `deepseek_v41` and the V4.1
+prompt builder. RL-Align/verl PR 7 ports them; PR 8 adds the guide and an example script
+(`rlkernel` becomes an accepted train-backend suffix in its example naming check). Both were
+tested on 2 x H200 (DSv4.1 toy, DSv4 first 4 layers): mismatch 0 at every step with the
+adapters training.
 
 ## 11. Memory and performance expectations
 
