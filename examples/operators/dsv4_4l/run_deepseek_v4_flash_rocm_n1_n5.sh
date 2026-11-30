@@ -18,10 +18,14 @@ usage() {
     cat <<'EOF'
 Usage: bash run_deepseek_v4_flash_rocm_n1_n5.sh [--dry-run] [N1 N2 N3 N4 N5]
 Default: all five groups. Select a subset with positional group names.
-Required for execution: RECIPES_DIR, WORK, RUNTIME_LOCK, HEALTH_RECEIPT,
-RESOURCE_POLICY. GPUS is a space-separated physical GPU pool (default 0..7).
+Default execution prepares the pinned runtime and assets on the ROCm host.
+Set MODEL_PATH (prepared 7L checkpoint), DATA_PATH (original DAPO parquet),
+WORK (persistent workspace). MODEL_CACHE / DOWNLOAD_DAPO=1 opt in to downloads.
+GPUS is a space-separated physical GPU pool (default 0..7).
+GROUPS_TO_RUN can select groups instead of positional arguments.
 TARGET_DATASET=dapo (default); lcc is an explicit separate workload.
-EXPECTED_RLK_SHA selects the exact runtime RL-Kernel commit.
+WANDB_MODE=offline (default) or online with WANDB_API_KEY.
+RLK_PREPARED=1 uses an explicitly prepared runtime; see the documentation.
 EOF
 }
 fail() { echo "ERROR: $*" >&2; exit 1; }
@@ -33,7 +37,15 @@ case "${1:-}" in
 esac
 [[ "$NNODES" == 1 && "$NGPUS_PER_NODE" == 8 ]] || fail "single-node eight-GPU machine only"
 case "$TARGET_DATASET" in dapo|lcc) ;; *) fail "target must be dapo or lcc" ;; esac
-if (( $# == 0 )); then set -- N1 N2 N3 N4 N5; fi
+if (( $# == 0 )); then
+    if [[ -n "${GROUPS_TO_RUN:-}" ]]; then
+        read -r -a requested_groups <<< "$GROUPS_TO_RUN"
+        set -- "${requested_groups[@]}"
+    else
+        set -- N1 N2 N3 N4 N5
+    fi
+fi
+(( $# > 0 )) || fail "select at least one group"
 groups=("$@")
 read -r -a gpu_pool <<< "$GPUS"
 (( ${#gpu_pool[@]} >= 2 )) || fail "select at least two GPUs"
@@ -68,6 +80,11 @@ printf 'Layers=0..6 ActorSplit=4,3 Instances=1 Target=%s Updates=3 TargetBatch=8
 if (( dry_run )); then
     echo "DRY_RUN: topology only; no GPU execution or acceptance."
     exit 0
+fi
+
+if [[ "${RLK_PREPARED:-0}" != 1 ]]; then
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    exec "$PYTHON" "$script_dir/prepare_dsv4_rocm_n1_n5.py" "${groups[@]}"
 fi
 
 : "${RECIPES_DIR:?path to the prepared recipes checkout}"
@@ -166,6 +183,7 @@ run_root=$(tail -n 1 "$log")
 # process itself exits zero. A successful process exit is not acceptance.
 "$PYTHON" - "$WORK" "$run_root" "$TARGET_DATASET" "${groups[@]}" <<'PY'
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -174,6 +192,8 @@ root = Path(run).resolve()
 if root.parent != (Path(work) / "runs-N").resolve():
     raise SystemExit("Executor did not return a valid run directory")
 summary = json.loads((root / "summary.json").read_text())
+if os.environ.get("RUN_RECEIPT"):
+    Path(os.environ["RUN_RECEIPT"]).write_text(str(root) + "\n")
 failed = False
 for name in groups:
     row = summary[name]
