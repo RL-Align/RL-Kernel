@@ -851,3 +851,22 @@ def test_distances_and_non_finite():
     assert d["output_psnr_db"] == "bitwise" and d["output_mse"] == 0.0
     assert all(s["latent_bitwise"] and s["latent"] == 0.0 for s in d["per_step"])
     assert e2e.non_finite({"a": [1.0, {"b": math.inf}], "c": "x"}) == [".a[1].b"]
+
+
+def test_diffusers_process_holds_the_vae_release_flags():
+    # the #883 strict adapter pins these flags around the VAE calls; P/P runs unbound, so the
+    # process must hold the same ones or the two P arms encode the references differently
+    from rl_engine.models.minimax_h3_image import image_vae as iv
+
+    tool = _final_e2e_tool()
+    cudnn, matmul = torch.backends.cudnn, torch.backends.cuda.matmul
+    saved = (cudnn.deterministic, cudnn.benchmark, cudnn.allow_tf32, matmul.allow_tf32)
+    try:
+        cudnn.deterministic, cudnn.benchmark = False, True
+        cudnn.allow_tf32, matmul.allow_tf32 = False, True
+        flags = tool._vae_release_flags()
+        assert flags == dataclasses.asdict(iv.RELEASE_POLICY)
+        assert cudnn.deterministic and not cudnn.benchmark
+        assert cudnn.allow_tf32 and not matmul.allow_tf32
+    finally:
+        cudnn.deterministic, cudnn.benchmark, cudnn.allow_tf32, matmul.allow_tf32 = saved

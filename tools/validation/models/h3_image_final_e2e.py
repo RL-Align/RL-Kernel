@@ -118,6 +118,30 @@ def _environment(runtime: str) -> dict[str, Any]:
     return env
 
 
+def _vae_release_flags() -> dict[str, bool]:
+    """Set the process's backend flags to the image VAE release policy and return them.
+
+    The #883 adapter's strict mode runs the pipeline's VAE calls under this policy (cuDNN
+    algorithm selection pinned, PyTorch's TF32 defaults: cuDNN TF32 on, matmul TF32 off).
+    The Diffusers P/P arm runs the same pipeline unbound, so the process holds the same flags;
+    otherwise P/P's reference encode differs from P/R's (gate 1, matched inputs).
+    """
+
+    from rl_engine.models.minimax_h3_image import image_vae as iv
+
+    policy = iv.RELEASE_POLICY
+    torch.backends.cudnn.deterministic = policy.cudnn_deterministic
+    torch.backends.cudnn.benchmark = policy.cudnn_benchmark
+    torch.backends.cudnn.allow_tf32 = policy.cudnn_allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = policy.matmul_allow_tf32
+    return {
+        "cudnn_deterministic": bool(torch.backends.cudnn.deterministic),
+        "cudnn_benchmark": bool(torch.backends.cudnn.benchmark),
+        "cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+        "matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+    }
+
+
 def _arm_paths(out: Path, fixture: str, arm: str, repeat: int) -> tuple[Path, Path, Path]:
     # not ``stem.with_suffix``: it would replace ``.r<repeat>`` and repeats would share a file
     stem = f"{out / 'arms' / fixture}.{e2e.arm_tag(arm)}.r{repeat}"
@@ -531,8 +555,7 @@ def cmd_diffusers(args: argparse.Namespace) -> int:
     contract = _contract()
     names = _names(args, contract)
     out, bundles = args.out, args.bundles
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    flags = _vae_release_flags()
     arms = DiffusersArms(args)
     arms.encode_texts(names)
     arms.load()
@@ -596,6 +619,7 @@ def cmd_diffusers(args: argparse.Namespace) -> int:
             "environment": arms.env,
             "heads_released": arms.ctx.heads.digests == ph.released_digests(),
             "strict_bindings": arms.ctx.strict.bindings,
+            "backend_flags": flags,
             "fixtures": names,
         },
     )
