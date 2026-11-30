@@ -308,3 +308,146 @@ Before promoting a new weight handoff path:
 - keep publisher tensors and handles alive until consumers finish;
 - record blocked runtime capabilities explicitly instead of falling back silently;
 - release both publisher and consumer update ids during shutdown.
+
+## Strict Weight-Sync Identity
+
+The strict path implements RFC #501 WS2 `weight_sync_identity`. It accepts
+trainer and rollout TP sizes of 1, 2, 4, or 8 on one node. The coordinator
+validates the logical schema, hashes the trainer shards in canonical order,
+and publishes a rank-specific bundle through the existing bridge. A shared
+`logical_sync_id` identifies the logical update across both TP groups. Each
+rollout rank gets its own `WeightUpdateManifest.update_id` and a
+`tp-sharded` layout that identifies its target rank.
+
+Use `CrossTPWeightSyncCoordinator.publish` when the trainer shard mappings
+are already available to one process. Use `publish_distributed` when each
+trainer process owns its local shards. All trainer ranks call it on the same
+Gloo process group with a finite timeout. Group rank 0 supplies one publisher
+per rollout rank and returns the manifests for delivery to the rollout group.
+The coordinator hashes one logical tensor at a time and prepares one target
+bundle at a time. Keep trainer tensors stable during publication. Set
+`target_devices` to the publisher's CUDA device for CUDA VMM or CUDA IPC.
+The shared-memory bridge publishes CPU tensors, which the rollout adapter can
+copy to its rank's CUDA device.
+
+### Canonical bytes and unmerged LoRA
+
+The v1 hash uses SHA-256 of compact, ASCII JSON with sorted object keys.
+Each logical tensor record contains `name`, `dtype`, `shape`, and
+`sha256`. Records are sorted by name. The dtype string omits the
+`torch.` prefix. Replicated tensors compare whole-shard digests across
+replicas. Column shards stream raw bytes in rank order. Row shards stream raw
+bytes across ranks for each logical row. KV-head replica groups compare
+digests, then contribute the raw bytes of one copy per logical head. The
+verifier uses a per-rank digest audit when the group leader collects raw
+shards. The result is independent of the physical TP size.
+
+`base_weight_hash` covers the base records. In unmerged mode,
+`lora_weight_hash` covers separate `lora_A.weight` and `lora_B.weight`
+records and adapter metadata sorted by target. Each adapter records its
+target, rank, and `alpha_ieee754_le_hex`, the hex encoding of a little-endian
+float64. Column and KV-parallel projections replicate A and shard B with
+the base projection's rule. Row-parallel projections shard A across input
+columns and replicate B. With `lora_mode="none"`, `lora_weight_hash` is JSON
+`null`. The top-level `weight_sync_hash` covers the version
+`weight-sync-identity-v1`, the base hash, the LoRA mode, and the LoRA hash.
+
+Supply `pinned_base_weight_hash` from a verified initial base checkpoint
+when starting with an unmerged update. A verifier can also pin the first
+successfully activated full base update. Frozen-base mode requires each
+subsequent unmerged update to match both the trainer's expected base hash and
+this independent pin.
+
+### Rollout install and sampling
+
+Pass a `WeightSyncIdentityVerifier` and a `StrictWeightInstallAdapter` to
+`RolloutExecutor`. Each rank in the configured rollout group calls
+`update_weights` with its own manifest for the same logical update.
+The adapter's `readback_installed_tensors()` returns the actual parameters
+used by inference, including the staged parameters while a candidate is
+being verified. Every rank validates the manifest identity and recomputes
+identity from its readback before the executor activates the update.
+
+| Adapter mode | After unanimous verification | If any rank rejects the candidate |
+| --- | --- | --- |
+| Atomic staging | `commit_staged(update_id)` activates the verified buffer. | `abort_staged(update_id)` discards the candidate. The previous verified version remains available to sampling. |
+| In-place installation | The verified update clears the sampling guard. | All executors block sampling, retain the previous version number, and record the failed rank-local handle as `tainted_update_id`. A fresh verified update clears the guard. |
+
+Both modes acknowledge after verification and release superseded updates on
+activation. If a commit hook or acknowledgement fails after a swap has
+started, sampling stays blocked until recovery. A publisher must keep its
+transport storage alive until rollout consumers release their handles.
+Applications with their own sampling entry point must call
+`assert_sampling_allowed()` and coordinate sampling with installation.
+
+Successful activation records `weight_sync_provenance` on the executor. It
+contains the workload and logical sync IDs, rank-local update ID, weight
+version, base and LoRA hashes, LoRA mode, logical sync hash, trainer and
+rollout TP, canonical TP, local rank, transport, readback and rank-agreement
+flags, final-norm source and shard digest, and the fallback flag.
+
+### Muse-Glimmer-30B policy
+
+Use `reload_final_norm_from_hf` and `make_muse_glimmer_weight_sync_policy`
+from `rl_engine.models.muse_glimmer.weight_sync` on both sides. The policy
+uses the pinned #558 text schema and canonical TP8. Its vocabulary tensors
+hash only the 202,048 real rows. All 704 padding rows through row 202,751
+must have zero bytes, including the sign bits of BF16 zeros. K and V each
+have two logical KV heads. TP1 stores both, TP2 stores one per rank, and
+TP4 and TP8 replicate each head across contiguous groups of two and four
+ranks, respectively.
+
+The final norm `model.language_model.norm.weight` must match the original
+BF16 bytes. The HF reload verifies the pinned config and index digests, then
+verifies the digest of the shard containing the norm. It reads the
+safetensors header and payload with the Python standard library. Synthetic
+checkpoints must use `require_pinned_checkpoint=False` and provide their
+own `expected_shard_sha256`. The resulting provenance identifies a pinned
+checkpoint or a fixture. The model policy rejects the fused projection names
+`qkv_proj`, `qkvg_proj`, `linear_qkv`, `gate_up_proj`, and `linear_fc1`
+during publication, import, and installed-parameter readback.
+
+| Invalid input or state | Strict outcome |
+| --- | --- |
+| One changed bit in an installed rank-local parameter or the transport buffer | All rollout ranks reject. Atomic staging discards the candidate, and in-place installation blocks sampling. |
+| Frozen base drift with self-consistent publisher hashes | The verifier rejects against the independent base pin. |
+| Wrong HF checkpoint or altered shard | The loader raises `MuseGlimmerWorkloadError`. |
+| Final norm stored as `w - 1` or changed by a BF16 `(w - 1) + 1` round trip | Exact BF16 word comparison rejects the update. |
+| Merged LoRA, missing A/B partner, shape drift, or missing adapter scale | The strict LoRA contract rejects the update. |
+| Fused projections | The model policy rejects the tensor names. |
+| Norm or KV-head replica divergence | The rollout group rejects on digest disagreement. |
+| Nonzero vocab padding bytes | The shard validator raises `WeightManifestValidationError`. |
+| Missing rank or mismatched logical sync ID or version | The rollout group rejects or fails closed on the configured collective timeout. |
+| Sampling while poisoned | The executor raises `WeightUpdateRejectedError` until a verified sync succeeds. |
+
+### Validation commands
+
+Run these from the repository root. Set up a node-local temporary directory
+in each test job before running the commands.
+
+```bash
+run_dir=$(mktemp -d /tmp/weight-sync-identity.XXXXXX)
+trap 'rm -rf -- "$run_dir"' EXIT
+export TMPDIR="$run_dir" XDG_CACHE_HOME="$run_dir" PYTHONDONTWRITEBYTECODE=1
+
+CUDA_VISIBLE_DEVICES="" python -m pytest -v -rs -p no:cacheprovider \
+  --basetemp "$run_dir/cpu" \
+  tests/integrations/common/test_weight_sync_bridge.py \
+  tests/integrations/common/test_weight_sync_identity.py \
+  tests/models/muse_glimmer/test_museglimmer_fingerprint.py \
+  tests/models/muse_glimmer/test_weight_sync_identity.py
+
+# Run with one visible CUDA GPU.
+python -m pytest -v -rs -p no:cacheprovider --basetemp "$run_dir/single-gpu" \
+  tests/integrations/common/test_weight_sync_bridge.py \
+  tests/integrations/common/test_weight_sync_identity.py \
+  tests/models/muse_glimmer/test_weight_sync_identity.py
+
+# Run with at least two visible CUDA GPUs on the same node.
+python -m pytest -v -rs -p no:cacheprovider --basetemp "$run_dir/multi-gpu" \
+  tests/models/muse_glimmer/test_weight_sync_identity.py -m multi_gpu
+```
+
+Two CUDA GPUs exercise TP1→TP2, TP2→TP2, and TP2→TP1. TP4→TP2 requires
+four CUDA GPUs. The CPU fixture exercises every TP pairing, including TP8,
+through simulated shards.
