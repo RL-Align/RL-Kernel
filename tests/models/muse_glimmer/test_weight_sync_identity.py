@@ -22,6 +22,7 @@ from rl_engine.integrations.common.weight_sync_identity import (
     CrossTPWeightSyncCoordinator,
     WeightSyncIdentityVerifier,
     logical_weight_hashes,
+    lora_scaling,
 )
 from rl_engine.integrations.common.weights import (
     WEIGHT_SYNC_IDENTITY_KEY,
@@ -303,8 +304,17 @@ class _ParameterInstaller:
         self.corrupt_version = corrupt_version
         self.active = {}
         self.staged = None
+        self.lora = []
+        self.staged_lora = None
         self.imported_intact = False
         self.released = []
+
+    @staticmethod
+    def _lora(manifest):
+        return [
+            {"target": a["target"], "rank": a["rank"], "scaling": lora_scaling(a)}
+            for a in manifest.metadata[WEIGHT_SYNC_IDENTITY_KEY]["lora_adapters"]
+        ]
 
     def _copy(self, manifest, tensors, params):
         if params:
@@ -326,18 +336,24 @@ class _ParameterInstaller:
 
     def install(self, manifest, tensors):
         self.active = self._copy(manifest, tensors, self.active)
+        self.lora = self._lora(manifest)
 
     def stage_install(self, manifest, tensors):
         self.staged = self._copy(manifest, tensors, {})
+        self.staged_lora = self._lora(manifest)
 
     def commit_staged(self, update_id):
         self.active, self.staged = self.staged, None
+        self.lora, self.staged_lora = self.staged_lora, None
 
     def abort_staged(self, update_id):
-        self.staged = None
+        self.staged = self.staged_lora = None
 
     def readback_installed_tensors(self, names=None):
         return self.active if self.staged is None else self.staged
+
+    def readback_installed_lora_adapters(self):
+        return self.lora if self.staged_lora is None else self.staged_lora
 
     def release(self, update_id):
         self.released.append(update_id)

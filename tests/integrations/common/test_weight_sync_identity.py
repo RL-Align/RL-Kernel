@@ -160,8 +160,9 @@ def test_publisher_self_signing_mutated_frozen_base_is_rejected():
     )[0]
     verifier = sync.WeightSyncIdentityVerifier(policy, pinned_base_weight_hash=pinned)
     identity = verifier.validate_manifest(manifest)
+    installed_lora = [{"target": TARGET, "rank": 1, "scaling": 2.0}]
     with pytest.raises(WeightUpdateRejectedError, match="pinned base"):
-        verifier.verify(manifest, identity, bridge.import_update(manifest))
+        verifier.verify(manifest, identity, bridge.import_update(manifest), installed_lora)
 
 
 class _ThreadRanks:
@@ -210,8 +211,17 @@ class _ParameterInstaller:
         self.corrupt_version = corrupt_version
         self.params = {}
         self.staged = None
+        self.lora = []
+        self.staged_lora = None
         self.aborted = []
         self.imported_intact = False
+
+    @staticmethod
+    def _lora(manifest):
+        return [
+            {"target": a["target"], "rank": a["rank"], "scaling": sync.lora_scaling(a)}
+            for a in manifest.metadata[WEIGHT_SYNC_IDENTITY_KEY]["lora_adapters"]
+        ]
 
     def _copy(self, manifest, tensors):
         result = {
@@ -226,18 +236,24 @@ class _ParameterInstaller:
 
     def install(self, manifest, tensors):
         self.params = self._copy(manifest, tensors)
+        self.lora = self._lora(manifest)
 
     def stage_install(self, manifest, tensors):
         self.staged = self._copy(manifest, tensors)
+        self.staged_lora = self._lora(manifest)
 
     def readback_installed_tensors(self, names=None):
         return self.params if self.staged is None else self.staged
 
+    def readback_installed_lora_adapters(self):
+        return self.lora if self.staged_lora is None else self.staged_lora
+
     def commit_staged(self, update_id):
         self.params, self.staged = self.staged, None
+        self.lora, self.staged_lora = self.staged_lora, None
 
     def abort_staged(self, update_id):
-        self.staged = None
+        self.staged = self.staged_lora = None
         self.aborted.append(update_id)
 
     def release(self, update_id):
@@ -408,6 +424,99 @@ def test_all_ranks_reject_divergent_installed_replicas(monkeypatch, kind, tp):
 
     with ThreadPoolExecutor(max_workers=tp) as executor:
         list(executor.map(verify, range(tp)))
+
+
+def _lora_manifest(alpha=2.0, rank=1):
+    base, adapter, policy = _golden()
+    pinned = sync.logical_weight_hashes(policy, {0: base}).base_weight_hash
+    metadata = {
+        "target": TARGET,
+        "rank": rank,
+        "alpha_ieee754_le_hex": struct.pack("<d", alpha).hex(),
+    }
+    bridge = LocalTensorCopyBridge()
+    manifest = sync.CrossTPWeightSyncCoordinator(policy, pinned_base_weight_hash=pinned).publish(
+        {0: base | adapter},
+        {0: bridge},
+        weight_version=1,
+        rollout_tp=1,
+        lora_mode="unmerged",
+        lora_adapters=[metadata],
+    )[0]
+    verifier = sync.WeightSyncIdentityVerifier(policy, pinned_base_weight_hash=pinned)
+    return policy, bridge, manifest, verifier
+
+
+@pytest.mark.parametrize(
+    "readback,match",
+    [
+        ([{"target": TARGET, "rank": 1, "scaling": 1.0}], "scaling 1.0"),
+        ([{"target": TARGET, "rank": 1, "scaling": torch.tensor(1.0)}], "scaling 1.0"),
+        ([{"target": TARGET, "rank": 1, "scaling": -2.0}], "scaling -2.0"),
+        ([], "installed LoRA targets"),
+        (
+            [
+                {"target": TARGET, "rank": 1, "scaling": 2.0},
+                {"target": NORM, "rank": 1, "scaling": 2.0},
+            ],
+            "installed LoRA targets",
+        ),
+        ([{"target": TARGET, "rank": 1}], "invalid installed LoRA"),
+        ([{"target": TARGET, "rank": True, "scaling": 2.0}], "invalid installed LoRA"),
+        (None, "requires readback of the installed adapter"),
+    ],
+)
+def test_installed_lora_configuration_must_match_identity(readback, match):
+    _, bridge, manifest, verifier = _lora_manifest()
+    identity = verifier.validate_manifest(manifest)
+    installed = bridge.import_update(manifest)
+    good = [{"target": TARGET, "rank": 1, "scaling": torch.tensor(2.0, dtype=torch.float64)}]
+    assert verifier.verify(manifest, identity, installed, good)["readback_verified"]
+    with pytest.raises(WeightUpdateRejectedError, match=match):
+        verifier.verify(manifest, identity, installed, readback)
+
+
+def test_base_only_update_rejects_a_live_lora_adapter():
+    base, _, policy = _golden()
+    bridge = LocalTensorCopyBridge()
+    manifest = sync.CrossTPWeightSyncCoordinator(policy).publish(
+        {0: base}, {0: bridge}, weight_version=1, rollout_tp=1
+    )[0]
+    verifier = sync.WeightSyncIdentityVerifier(policy)
+    identity = verifier.validate_manifest(manifest)
+    installed = bridge.import_update(manifest)
+    assert verifier.verify(manifest, identity, installed, [])["lora_mode"] == "none"
+    with pytest.raises(WeightUpdateRejectedError, match="installed LoRA targets"):
+        verifier.verify(
+            manifest, identity, installed, [{"target": TARGET, "rank": 1, "scaling": 2.0}]
+        )
+
+
+@pytest.mark.parametrize("atomic", [False, True], ids=["in-place", "atomic"])
+def test_stale_lora_scaling_with_identical_tensors_is_rejected(atomic):
+    """Trainer alpha/rank is 2; rollout keeps scale 1. Every tensor byte matches."""
+    _, bridge, manifest, verifier = _lora_manifest()
+
+    class StaleScale(_ParameterInstaller):
+        @staticmethod
+        def _lora(manifest):
+            return [{"target": TARGET, "rank": 1, "scaling": 1.0}]
+
+    adapter = StaleScale(0, atomic, None)
+    executor = RolloutExecutor(
+        weight_bridge=bridge, weight_install_adapter=adapter, weight_sync_verifier=verifier
+    )
+    with pytest.raises(WeightUpdateRejectedError, match="scaling 1.0"):
+        executor.update_weights(manifest)
+    assert bridge.update_status(manifest.update_id) == "rejected"
+    assert executor.weight_sync_provenance is None
+    assert executor.sampling_blocked is not atomic
+    installed = adapter.params if not atomic else adapter.aborted
+    if not atomic:
+        imported = bridge.get_manifest(manifest.update_id).tensors
+        assert {n: _tensor_sha256(t) for n, t in installed.items()} == {
+            n: d.sha256 for n, d in imported.items()
+        }
 
 
 def test_strict_shard_without_identity_is_refused_by_executor_and_bridge():

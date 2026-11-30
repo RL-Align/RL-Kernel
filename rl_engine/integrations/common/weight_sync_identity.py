@@ -710,7 +710,14 @@ def _retract(publisher: WeightPublisher, update_id: str) -> None:
 
 
 class StrictWeightInstallAdapter(WeightInstallAdapter, Protocol):
-    """Must read the inference parameters, or the candidate parameters during staging."""
+    """Must read the inference parameters, or the candidate parameters during staging.
+
+    `readback_installed_lora_adapters()` reports the unmerged LoRA adapters the
+    inference path applies, one mapping per adapter with exactly `target`,
+    `rank` and `scaling` (the multiplier applied to `B @ A`, a float or a
+    one-element tensor). It is required for `lora_mode="unmerged"`. When it is
+    present for a base-only update, it must report no adapters.
+    """
 
     supports_atomic_staging: bool
 
@@ -718,6 +725,8 @@ class StrictWeightInstallAdapter(WeightInstallAdapter, Protocol):
         self,
         names: Sequence[str] | None = None,
     ) -> Mapping[str, torch.Tensor]: ...
+
+    def readback_installed_lora_adapters(self) -> Sequence[Mapping[str, Any]]: ...
 
 
 class AtomicWeightInstallAdapter(StrictWeightInstallAdapter, Protocol):
@@ -730,6 +739,60 @@ class AtomicWeightInstallAdapter(StrictWeightInstallAdapter, Protocol):
     def commit_staged(self, update_id: str) -> None: ...
 
     def abort_staged(self, update_id: str) -> None: ...
+
+
+def lora_scaling(adapter: Mapping[str, Any]) -> float:
+    """Standard LoRA scale `alpha / rank` from strict adapter metadata."""
+    alpha = struct.unpack("<d", bytes.fromhex(adapter["alpha_ieee754_le_hex"]))[0]
+    return alpha / adapter["rank"]
+
+
+def _float64_bits(value: float) -> bytes:
+    return struct.pack("<d", value)
+
+
+def _check_installed_lora(
+    expected: Sequence[Mapping[str, Any]],
+    installed: Sequence[Mapping[str, Any]] | None,
+) -> None:
+    """Compare the adapter configuration inference applies with the trainer's."""
+    want = {adapter["target"]: (adapter["rank"], lora_scaling(adapter)) for adapter in expected}
+    if installed is None:
+        if want:
+            raise WeightUpdateRejectedError(
+                "unmerged LoRA requires readback of the installed adapter configuration"
+            )
+        return
+    if not isinstance(installed, (list, tuple)):
+        raise WeightManifestValidationError("installed LoRA readback must be a sequence")
+    got = {}
+    for entry in installed:
+        if not isinstance(entry, Mapping) or set(entry) != {"target", "rank", "scaling"}:
+            raise WeightManifestValidationError("invalid installed LoRA adapter readback")
+        target, rank, scaling = entry["target"], entry["rank"], entry["scaling"]
+        if isinstance(scaling, torch.Tensor):
+            if scaling.numel() != 1:
+                raise WeightManifestValidationError(f"LoRA scaling for {target!r} is not a scalar")
+            scaling = scaling.item()
+        if (
+            not isinstance(target, str)
+            or target in got
+            or type(rank) is not int
+            or type(scaling) not in (int, float)
+        ):
+            raise WeightManifestValidationError("invalid installed LoRA target, rank or scaling")
+        got[target] = (rank, float(scaling))
+    if set(got) != set(want):
+        raise WeightUpdateRejectedError(
+            f"installed LoRA targets {sorted(got)} differ from trainer targets {sorted(want)}"
+        )
+    for target, (rank, scaling) in sorted(want.items()):
+        actual_rank, actual_scaling = got[target]
+        if actual_rank != rank or _float64_bits(actual_scaling) != _float64_bits(scaling):
+            raise WeightUpdateRejectedError(
+                f"installed LoRA {target} uses rank {actual_rank} scaling {actual_scaling!r}, "
+                f"trainer identity requires rank {rank} scaling {scaling!r}"
+            )
 
 
 class WeightSyncIdentityVerifier:
@@ -836,12 +899,19 @@ class WeightSyncIdentityVerifier:
         manifest: WeightUpdateManifest,
         identity: Mapping[str, Any],
         installed: Mapping[str, torch.Tensor],
+        installed_lora_adapters: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Readback collective. All ranks get the verified logical hashes or all reject."""
-        with self.all_ranks("validate installed tensor names"):
+        """Readback collective. All ranks get the verified logical hashes or all reject.
+
+        `installed_lora_adapters` is the adapter configuration read back from
+        inference (see `StrictWeightInstallAdapter`); tensor bytes alone do not
+        determine an unmerged LoRA's contribution.
+        """
+        with self.all_ranks("validate installed tensors and adapters"):
             mode = identity["lora_mode"]
             specs, adapters = self.policy.specs(mode, identity["lora_adapters"])
             self.policy.check_names(tuple(installed), specs)
+            _check_installed_lora(adapters, installed_lora_adapters)
 
         with self.all_ranks("verify installed weights"):
             records = _distributed_records(
@@ -918,7 +988,9 @@ def install_verified_weights(
                 before_mutation()
                 adapter.install(manifest, imported)
             installed = dict(adapter.readback_installed_tensors())
-        provenance = verifier.verify(manifest, identity, installed)
+            read_lora = getattr(adapter, "readback_installed_lora_adapters", None)
+            installed_lora = list(read_lora()) if callable(read_lora) else None
+        provenance = verifier.verify(manifest, identity, installed, installed_lora)
         with verifier.all_ranks("commit verified weights"):
             if atomic:
                 before_mutation()
