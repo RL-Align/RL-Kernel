@@ -54,7 +54,7 @@ def digest(path):
 
 def safe_env():
     # Credentials are not forwarded to training, builds, or offline reporting.
-    return {k: v for k, v in os.environ.items() if not k.startswith("WANDB_")}
+    return {k: v for k, v in os.environ.items() if not k.startswith("WANDB_")} | {"PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def run(*args, **kwargs):
@@ -166,6 +166,7 @@ def prepare_assets(work, repo, pins):
 
 def gpu_arch(repo, gpus):
     # Map the real selected ordinals through PCI/DRM/KFD, not a product label.
+    sys.dont_write_bytecode = True
     sys.path.insert(0, str(repo / "scripts"))
     from node import allocation, idle
 
@@ -199,6 +200,11 @@ def prepare_runtime(work, repo, pins, arch):
                 "Locked runtime image not present")
         return final
     if not original.exists():
+        base = pins["base_image"]["reference"]
+        present = subprocess.run(["docker", "image", "inspect", base], env=safe_env(),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if present.returncode:
+            run("docker", "pull", base)
         run(sys.executable, repo / "scripts/seven_layer/build.py", "--work", work)
     info = load(original)
     require(info["recipe_commit"] == commit and info["sources"] == pins, "Base runtime lock differs")
@@ -238,6 +244,19 @@ def prepare_requests(work, repo, runtime, model):
     if not profiles.exists() and not suite.exists():
         run(sys.executable, repo / "scripts/seven_layer/matrix.py", "prepare", "--work", work)
     require(profiles.is_dir() and suite.is_file(), "Incomplete existing profile/fixed audit preparation")
+    # Reconstruct the expected fixed suite from the committed generator in a
+    # scratch location, never overwrite the retained work/evidence files.
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=work, prefix="profile-check-") as temp:
+        scratch = Path(temp)
+        (scratch / "models").mkdir()
+        (scratch / "models/DeepSeek-V4-Flash-7L").symlink_to(model, target_is_directory=True)
+        run(sys.executable, repo / "scripts/seven_layer/matrix.py", "prepare", "--work", scratch)
+        require(load(suite) == load(scratch / "evidence/fixed-input-suite.json"), "Fixed audit suite differs")
+        for group in ("N1", "N2", "N3", "N4", "N5"):
+            require(load(profiles / f"{group}.json") == load(scratch / "profiles" / f"{group}.json"),
+                    f"Profile differs: {group}")
     requests = work / "data/requests-N"
     if requests.exists():
         lock = load(requests / "requests.lock.json")
@@ -320,16 +339,16 @@ def report(work, repo, runtime, run_root, report_python):
 def main(groups):
     work = Path(os.environ.get("WORK", "./dsv4-rocm-n1-n5-work")).resolve()
     work.mkdir(parents=True, exist_ok=True)
-    require(sys.version_info >= (3, 10), "Host Python 3.10+ required")
+    require(sys.version_info >= (3, 11), "Host Python 3.11+ required")
     require("," not in str(work), "Docker bind mount path cannot contain commas")
     for tool in ("git", "docker", "rocm-smi"):
         require(shutil.which(tool), f"Missing host tool: {tool}")
     require(Path("/dev/kfd").exists(), "ROCm /dev/kfd is unavailable")
     require(os.environ.get("WANDB_MODE", "offline") in {"offline", "online"}, "Invalid WANDB_MODE")
+    require(os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai") in
+            {"https://api.wandb.ai", "https://api.forge.coreweave.com"}, "Unsupported W&B server")
     if os.environ.get("WANDB_MODE") == "online":
         require(os.environ.get("WANDB_API_KEY"), "WANDB_MODE=online requires WANDB_API_KEY")
-        require(os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai") in
-                {"https://api.wandb.ai", "https://api.forge.coreweave.com"}, "Unsupported W&B server")
     gpus = list(map(int, os.environ.get("GPUS", "0 1 2 3 4 5 6 7").split()))
     with (work / ".amd-launch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
