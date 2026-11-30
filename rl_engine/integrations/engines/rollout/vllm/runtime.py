@@ -27,7 +27,10 @@ from rl_engine.integrations.common.linear_logp import (
     clear_rollout_linear_logp_context,
     publish_rollout_linear_logp_context,
 )
-from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.operators import (
+    _npu_available,
+    _strict_attention_projection_op,
+)
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
 from rl_engine.integrations.engines.rollout.vllm.operators import (
@@ -35,11 +38,6 @@ from rl_engine.integrations.engines.rollout.vllm.operators import (
     VllmFFNOperator,
     VllmLogpOperator,
 )
-
-if torch.version.hip is not None:
-    from rl_engine.backends.rocm.ffn.ffn import register_packed_inference_observer
-else:
-    from rl_engine.backends.cuda.ffn.ffn import register_packed_inference_observer
 from rl_engine.reference.norm.rms_norm import strict_add_rms_norm, strict_rms_norm
 from rl_engine.runtime.plan import (
     Implementation,
@@ -71,6 +69,8 @@ _STRICT_TOKENS_LOGPROBS_PATCH_MARKER = "__rl_kernel_original_tokens_logprobs__"
 _STRICT_DIRECT_STAGING_MARKER = "__rl_kernel_direct_staging_active__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
 _STRICT_WEIGHT_CACHE_REFRESH_MARKER = "__rl_kernel_original_finish_weight_update__"
+_ASCEND_ATTENTION_HOOK_MARKER = "__rl_kernel_ascend_attn_backend_hook__"
+_ASCEND_DENSE_ATTENTION_BACKEND_SUFFIX = "attention_v1.AscendAttentionBackend"
 _RLK_ATTENTION_BACKEND: type[Any] | None = None
 _RLK_ATTENTION_IMPL: type[Any] | None = None
 _RLK_ATTENTION_BUILDER: type[Any] | None = None
@@ -558,6 +558,55 @@ def _is_v1_sampler_profile_batch(value: Any) -> bool:
     )
 
 
+def _rollout_platform() -> str:
+    """Return the rollout accelerator platform for this process.
+
+    Ascend's ``transfer_to_npu`` can make ``torch.cuda.is_available()`` true, so
+    NPU must be detected before treating the process as CUDA.
+    """
+
+    npu = _npu_available()
+    hip = getattr(torch.version, "hip", None)
+    if npu:
+        platform = "npu"
+    elif hip is not None:
+        platform = "rocm"
+    else:
+        platform = "cuda"
+    return platform
+
+
+def _register_packed_inference_observer(observer: Any) -> None:
+    """Lazy FFN packed-inference evidence callback for graph-captured backends.
+
+    CUDA/ROCm arm the custom-op observer used by ``_patch_qwen_ffn``. Ascend
+    currently accepts the same registration as a no-op until an ACL-graph
+    custom op exists; this does not gate ACL graph capture itself.
+    """
+
+    platform = _rollout_platform()
+    if platform == "rocm":
+        from rl_engine.backends.rocm.ffn.ffn import (
+            register_packed_inference_observer as register,
+        )
+    elif platform == "cuda":
+        from rl_engine.backends.cuda.ffn.ffn import (
+            register_packed_inference_observer as register,
+        )
+    elif platform == "npu":
+        # Transitional: Ascend FFN has no ACL-graph custom op yet, so the
+        # observer is accepted as a no-op. Revisit when packed custom-op lands.
+        from rl_engine.backends.ascend.ffn.ffn import (
+            register_packed_inference_observer as register,
+        )
+    else:
+        raise RuntimeError(
+            "packed FFN inference observer is not wired for "
+            f"platform {platform!r}"
+        )
+    register(observer)
+
+
 def plan_from_environment() -> IntegrationPlan:
     """Compatibility alias for the shared process plan loader."""
 
@@ -570,9 +619,14 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
     os.environ["RL_KERNEL_VLLM_INTEGRATION"] = "1"
     configure_integration_environment(plan, readback_dir=readback_dir)
     if plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
-        os.environ["VLLM_ATTENTION_BACKEND"] = (
-            "ROCM_AITER_FA" if torch.version.hip is not None else "FLASH_ATTN"
-        )
+        platform = _rollout_platform()
+        # Ascend selects dense attention via NPUPlatform.get_attn_backend_cls
+        # (hardcoded AscendAttentionBackend), not VLLM_ATTENTION_BACKEND. Leave
+        # the env unset and install hooks in _install_ascend_attention_hooks.
+        if platform == "rocm":
+            os.environ["VLLM_ATTENTION_BACKEND"] = "ROCM_AITER_FA"
+        elif platform == "cuda":
+            os.environ["VLLM_ATTENTION_BACKEND"] = "FLASH_ATTN"
     if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
         real_vocab = os.getenv("RL_KERNEL_VLLM_REAL_VOCAB_SIZE", "").strip()
         padded_vocab = os.getenv("RL_KERNEL_VLLM_PADDED_VOCAB_SIZE", "").strip()
@@ -1027,7 +1081,7 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
                     if getattr(torch.version, "hip", None) is not None
                     else "compiled_cuda_graph"
                 )
-                register_packed_inference_observer(
+                _register_packed_inference_observer(
                     lambda: integration.record_execution(
                         "ffn", operator, execution_mode=execution_mode
                     )
@@ -1094,7 +1148,13 @@ def _patch_qwen3_strict_model(
     assert rms_norm_cls is not None
     assert linear_method_cls is not None
     assert attention_cls is not None
-    if rotary_cls is not None:
+    # Ascend OOT CustomOps (AscendRotaryEmbedding / Ascend RMSNorm) select
+    # forward_oot via CustomOp.dispatch_forward. Forcing forward_cuda makes
+    # RoPE call torch.ops._C.rotary_embedding (missing on NPU) and breaks
+    # ACL-graph / Dynamo profile_run. Prefer platform + class-module guards
+    # over a single _npu_available() snapshot at plugin-load time.
+    npu_runtime = _rollout_platform() == "npu" or _npu_available()
+    if rotary_cls is not None and not npu_runtime:
         _patch_strict_rocm_rotary_embedding(rotary_cls)
     if det_gemm is None:
         det_gemm = _strict_attention_projection_op()
@@ -1415,7 +1475,7 @@ def _patch_qwen3_strict_model(
         setattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER, row_parallel_forward)
         row_parallel_cls.forward = strict_row_parallel_forward
 
-    if not hasattr(rms_norm_cls, _STRICT_RMS_NORM_INIT_MARKER):
+    if not npu_runtime and not hasattr(rms_norm_cls, _STRICT_RMS_NORM_INIT_MARKER):
         rms_norm_init = rms_norm_cls.__init__
 
         def rms_norm_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
@@ -1431,6 +1491,11 @@ def _patch_qwen3_strict_model(
 
         def rotary_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
             rotary_init(instance, *args, **kwargs)
+            # AscendRotaryEmbedding subclasses RotaryEmbedding; keep OOT even
+            # when this wrap still runs from the shared RotaryEmbedding init.
+            if type(instance).__module__.startswith("vllm_ascend"):
+                instance._forward_method = instance.forward_oot
+                return
             instance._forward_method = instance.forward_cuda
             cache = getattr(instance, "cos_sin_cache", None)
             prepare = getattr(instance, "_rl_kernel_prepare_strict_rocm_tables", None)
@@ -1438,6 +1503,8 @@ def _patch_qwen3_strict_model(
                 prepare(cache.device)
 
         setattr(rotary_cls, _STRICT_ROTARY_INIT_MARKER, rotary_init)
+        # On Ascend still install the wrap so any residual forward_cuda force
+        # from parent RotaryEmbedding init is corrected back to OOT.
         rotary_cls.__init__ = rotary_init_wrapped
 
     if hasattr(attention_cls, _STRICT_MODEL_PATCH_MARKER):
@@ -1690,8 +1757,172 @@ def _patch_tokens_api_top_logprobs() -> None:
     ServingTokens._create_tokens_logprobs = wrapped
 
 
+def _install_ascend_attention_hooks(integration: VllmIntegration) -> None:
+    """Route Ascend dense GQA through RL-Kernel without wrapping fusion arithmetic.
+
+    vLLM-Ascend resolves dense attention by returning the
+    ``AscendAttentionBackend`` qualname from ``NPUPlatform.get_attn_backend_cls``,
+    ignoring ``AttentionBackendEnum`` overrides. Patch that selector and subclass
+    the Ascend backend so ``P`` keeps production FIA/paged while ``R`` enters
+    ``integration.execute`` → ``VllmAttentionOperator``.
+    """
+
+    global _RLK_ATTENTION_BACKEND, _RLK_ATTENTION_BUILDER, _RLK_ATTENTION_IMPL
+
+    try:
+        from vllm_ascend.attention.attention_v1 import (
+            AscendAttentionBackend,
+            AscendAttentionBackendImpl,
+            AscendAttentionMetadataBuilder,
+        )
+        from vllm_ascend.platform import NPUPlatform
+    except ImportError as exc:
+        raise RuntimeError(
+            "Ascend rollout attention hooks require vllm-ascend "
+            "(vllm_ascend.attention.attention_v1 / vllm_ascend.platform)"
+        ) from exc
+
+    operator: VllmAttentionOperator | None = None
+    if integration.plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
+        operator = VllmAttentionOperator(projection_collective_backend=_o_proj_collective_backend)
+        integration.install_operator("attention", operator)
+
+    class RlKernelAscendAttentionImpl(AscendAttentionBackendImpl):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            if operator is not None:
+                # Fail closed early on TP!=1; NPU arithmetic binds in the operator.
+                operator.bind_inference()
+
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
+            # Hot path under ACL-graph / Dynamo: no print()/logging here.
+            active = get_active_integration("vllm")
+            if active is not integration:
+                raise RuntimeError("vLLM Attention executed without its installed integration")
+
+            def native(_impl: Any, *call_args: Any, **call_kwargs: Any) -> Any:
+                return AscendAttentionBackendImpl.forward(self, *call_args, **call_kwargs)
+
+            return integration.execute("attention", native, self, *args, **kwargs)
+
+    class RlKernelAscendAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
+        def build(
+            self,
+            common_prefix_len: int,
+            common_attn_metadata: Any,
+            fast_build: bool = False,
+        ) -> Any:
+            metadata = super().build(
+                common_prefix_len,
+                common_attn_metadata,
+                fast_build=fast_build,
+            )
+            # Stash host schedule ints before ACL-graph capture. Device
+            # query_start_loc / seq_lens .tolist() syncs D2H and is rejected
+            # under GLOBAL capture (EE1016).
+            starts = getattr(common_attn_metadata, "query_start_loc_cpu", None)
+            if not isinstance(starts, torch.Tensor) or starts.device.type != "cpu":
+                starts = getattr(metadata, "query_start_loc_cpu", None)
+            if isinstance(starts, torch.Tensor) and starts.device.type == "cpu":
+                setattr(metadata, "_rlk_query_start_loc_cpu", starts)
+
+            lengths = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
+            if not isinstance(lengths, torch.Tensor) or lengths.device.type != "cpu":
+                lengths = getattr(common_attn_metadata, "seq_lens_cpu", None)
+            if not isinstance(lengths, torch.Tensor) or lengths.device.type != "cpu":
+                lengths = getattr(metadata, "seq_lens_cpu", None)
+            if isinstance(lengths, torch.Tensor) and lengths.device.type == "cpu":
+                setattr(metadata, "_rlk_seq_lens_cpu", lengths)
+                if not getattr(metadata, "seq_lens_list", None):
+                    setattr(
+                        metadata,
+                        "seq_lens_list",
+                        [int(value) for value in lengths.tolist()],
+                    )
+            return metadata
+
+    class RlKernelAscendAttentionBackend(AscendAttentionBackend):
+        @staticmethod
+        def get_impl_cls() -> type[Any]:
+            from vllm_ascend.attention.utils import enable_dcp
+
+            if enable_dcp():
+                raise RuntimeError(
+                    "RL-Kernel Ascend attention hooks do not support DCP yet; "
+                    "use prefill_context_parallel_size=1"
+                )
+            return RlKernelAscendAttentionImpl
+
+        @staticmethod
+        def get_builder_cls() -> type[Any]:
+            from vllm_ascend.attention.utils import enable_dcp
+
+            if enable_dcp():
+                raise RuntimeError(
+                    "RL-Kernel Ascend attention hooks do not support DCP yet; "
+                    "use prefill_context_parallel_size=1"
+                )
+            return RlKernelAscendAttentionMetadataBuilder
+
+        @classmethod
+        def supports_pcp(cls) -> bool:
+            # Ascend only claims PCP on the exact AscendAttentionBackend class.
+            return False
+
+    RlKernelAscendAttentionImpl.__module__ = __name__
+    RlKernelAscendAttentionImpl.__qualname__ = "RlKernelAscendAttentionImpl"
+    RlKernelAscendAttentionMetadataBuilder.__module__ = __name__
+    RlKernelAscendAttentionMetadataBuilder.__qualname__ = (
+        "RlKernelAscendAttentionMetadataBuilder"
+    )
+    RlKernelAscendAttentionBackend.__module__ = __name__
+    RlKernelAscendAttentionBackend.__qualname__ = "RlKernelAscendAttentionBackend"
+    _RLK_ATTENTION_IMPL = RlKernelAscendAttentionImpl
+    _RLK_ATTENTION_BUILDER = RlKernelAscendAttentionMetadataBuilder
+    _RLK_ATTENTION_BACKEND = RlKernelAscendAttentionBackend
+    globals()["RlKernelAscendAttentionImpl"] = RlKernelAscendAttentionImpl
+    globals()["RlKernelAscendAttentionMetadataBuilder"] = (
+        RlKernelAscendAttentionMetadataBuilder
+    )
+    globals()["RlKernelAscendAttentionBackend"] = RlKernelAscendAttentionBackend
+
+    if not getattr(NPUPlatform, _ASCEND_ATTENTION_HOOK_MARKER, False):
+        original_get_attn_backend_cls = NPUPlatform.__dict__["get_attn_backend_cls"]
+
+        @classmethod  # type: ignore[misc]
+        def get_attn_backend_cls_wrapped(
+            cls: type[Any],
+            selected_backend: Any,
+            attn_selector_config: Any,
+            num_heads: int | None = None,
+        ) -> str:
+            path = original_get_attn_backend_cls.__func__(
+                cls,
+                selected_backend,
+                attn_selector_config,
+                num_heads=num_heads,
+            )
+            if isinstance(path, str) and path.endswith(_ASCEND_DENSE_ATTENTION_BACKEND_SUFFIX):
+                rewritten = f"{__name__}.RlKernelAscendAttentionBackend"
+                return rewritten
+            return path
+
+        NPUPlatform.get_attn_backend_cls = get_attn_backend_cls_wrapped
+        setattr(NPUPlatform, _ASCEND_ATTENTION_HOOK_MARKER, True)
+
+    integration.record_installed_hook(
+        "attention",
+        f"{__name__}.RlKernelAscendAttentionBackend",
+    )
+
+
 def _register_attention_backend(integration: VllmIntegration) -> None:
     global _RLK_ATTENTION_BACKEND, _RLK_ATTENTION_BUILDER, _RLK_ATTENTION_IMPL
+
+    platform = _rollout_platform()
+    if platform == "npu":
+        _install_ascend_attention_hooks(integration)
+        return
 
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
 
@@ -1902,14 +2133,50 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     set_active_integration("vllm", integration)
+    platform = _rollout_platform()
+    strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
+    strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+
+    # Ascend: attention + FFN + logp hooks. Skip CUDA FA shims, gpu_worker
+    # weight pool, and ROCm layer / top-p capture diagnostics.
+    if platform == "npu":
+        if strict_attention:
+            try:
+                _patch_qwen3_strict_model()
+            except Exception as exc:
+                raise RuntimeError(
+                    "Ascend strict attention model patches failed; "
+                    "confirm vLLM-Ascend still exposes "
+                    "vllm.model_executor.models.qwen3.Qwen3Attention"
+                ) from exc
+        if strict_linear_logp:
+            # Transitional: pad LM-head to Megatron layout, route projection
+            # through Ascend det_gemm, publish context. AscendSampler subclasses
+            # vLLM Sampler; patching Sampler.forward covers it. No CUDA capture
+            # / ROCm worker sampler path.
+            from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+            _patch_qwen_lm_head_padding()
+            _patch_strict_lm_head_linear(det_gemm=DetGemmAscendOp())
+            _patch_qwen_compute_logits(integration)
+        _register_attention_backend(integration)
+        _patch_qwen_ffn(integration)
+        # Always patch Sampler so P/R also produces production readback; R
+        # routes through VllmLogpOperator + FusedLogpAscendOp (TP=1).
+        _patch_sampler(integration, strict_linear_logp=strict_linear_logp)
+        if strict_linear_logp:
+            integration.record_installed_hook(
+                "logp",
+                "vllm.model_executor.models.qwen3.Qwen3ForCausalLM.compute_logits,"
+                "vllm.v1.sample.sampler.Sampler.forward",
+            )
+        return integration
+
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
     # namespace before any attention backend is imported.
-    if torch.version.hip is None:
+    if platform == "cuda":
         _install_flash_attn_ops_compatibility()
-    strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
-    strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
-    if torch.version.hip is None:
         from rl_engine.integrations.engines.rollout.vllm.memory import (
             patch_weight_pool,
             prepare_worker_ipc,
@@ -1925,7 +2192,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         _patch_rocm_weight_cache_refresh()
     _patch_qwen3_layer_alignment_diagnostics()
     if strict_linear_logp:
-        if torch.version.hip is not None:
+        if platform == "rocm":
             _patch_rocm_top_p_scan(integration)
         else:
             from rl_engine.integrations.engines.rollout.vllm.sampling_support import install_capture
@@ -1940,7 +2207,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     # integration object chooses native versus RL-Kernel per module.
     _register_attention_backend(integration)
     _patch_qwen_ffn(integration)
-    if torch.version.hip is not None:
+    if platform == "rocm":
         # Current ROCm deployments use vLLM's V2 runner and its worker sampler.
         _patch_worker_sampler(integration, strict_linear_logp=strict_linear_logp)
     else:
@@ -1948,7 +2215,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     if strict_linear_logp:
         sampler_hook = (
             "vllm.v1.worker.gpu.sample.sampler.Sampler.__call__"
-            if torch.version.hip is not None
+            if platform == "rocm"
             else "vllm.v1.sample.sampler.Sampler.forward"
         )
         integration.record_installed_hook(
@@ -1961,12 +2228,16 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
 def register_vllm_plugin() -> None:
     """vLLM general-plugin entry point; inactive unless Vime exported a plan."""
 
-    if os.getenv("RL_KERNEL_VLLM_INTEGRATION", "").strip() not in {"1", "true", "True"}:
+    flag = os.getenv("RL_KERNEL_VLLM_INTEGRATION", "")
+    if flag.strip() not in {"1", "true", "True"}:
         return
     install_vllm_integration(plan_from_environment())
 
 
 __all__ = [
+    "_install_ascend_attention_hooks",
+    "_register_attention_backend",
+    "_rollout_platform",
     "configure_vllm_environment",
     "install_vllm_integration",
     "plan_from_environment",

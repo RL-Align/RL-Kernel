@@ -281,7 +281,9 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             semantic_op="attention",
             backend_id="rlkernel.attention.deterministic.v1",
             supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"cpu", "cuda", "rocm"}),
+            # NPU rollout/training bind DeterministicAttentionAscendOp directly
+            # (Megatron / VllmAttentionOperator) rather than AttentionAblationOp.
+            supported_devices=frozenset({"cpu", "cuda", "rocm", "npu"}),
             supported_dtypes=frozenset({"float32", "bfloat16", "float16"}),
             supported_topologies={"*": "*"},
             determinism_or_alignment_properties={
@@ -293,10 +295,12 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
                 "strict_schedules": {
                     "cuda": "single_batch_fa4_kernel_sm100_no_splitkv",
                     "rocm": "single_batch_aiter_ck_dense_mha_no_splitkv",
+                    "npu": "dense_bhsd_no_splitk_gather_from_paged_kv",
                 },
                 "platform_runtimes": {
                     "cuda": "rlkernel.cuda.attention.fa4_ag_rs.v1",
                     "rocm": "rlkernel.rocm.attention.aiter_ck_ag_rs.v1",
+                    "npu": "rlkernel.ascend.deterministic_attention",
                 },
                 "strict_observable": True,
             },
