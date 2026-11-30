@@ -202,6 +202,55 @@ and inherited environments. Git metadata alone is not a build attestation.
 The compact [JSON](task12-projection-gemm.json) contains p95/min/max, all memory
 fields, environment, timestamps and hashes of the complete external raw JSON.
 
+### Raw results, compact exports and p95
+
+The benchmark's `--json` writes **raw per-run results**, including each
+`samples_ms` array; only the console display omits those arrays. Keep raw results
+outside tracked reports. The committed aggregate is a different layer: its
+`rerun.before` and `rerun.after` objects are compact exports, combined with
+separately recorded numerical validation, comparison notes and historical data.
+The original report-generation script performed this compaction outside Git;
+that missing export step is now provided as a CPU-only command in the repository:
+
+```bash
+# Existing, preserved raw files; choose fresh compact output paths.
+python -m benchmarks.operators.gemm.projection_report \
+  --raw ../task12-pr718-artifacts/benchmark-before.json \
+  --summary ../task12-pr718-artifacts/statistics-followup/compact-before.json
+python -m benchmarks.operators.gemm.projection_report \
+  --raw ../task12-pr718-artifacts/benchmark-after.json \
+  --summary ../task12-pr718-artifacts/statistics-followup/compact-after.json
+```
+
+The exporter removes samples **only from the compact copy**, preserves all other
+run fields and API-unavailable records, and records SHA256 of the exact source
+JSON bytes as `raw_json_sha256`. It neither edits the raw file nor recomputes
+statistics. It refuses existing output files, including the raw source itself.
+These two exports reproduce the committed `rerun.before` / `rerun.after` objects
+exactly. They do not generate or assert fresh accuracy/history evidence for the
+aggregate report. Retain the raw files alongside their hashes: a digest is not
+a replacement for the original samples. Exporting an already compact result is
+rejected because its measured cases no longer contain raw samples.
+
+For future runs, p95 is explicitly **nearest-rank**:
+`sorted(samples)[ceil(0.95 * n) - 1]`, without interpolation. The harness uses
+integer arithmetic for that rank and records `p95_method` in new raw results.
+This is the empirical inverse-CDF convention (see [NumPy's method 1][quantile]).
+It legitimately equals the maximum for n=2; n=20 selects index 18 (rank 19), and
+n=30 selects index 28 (rank 29). No attempt is made to force p95 below the maximum.
+CPU tests cover those boundaries, input ordering and the measured result itself.
+
+**Recorded data keep their original statistical convention.** Their old formula
+was `sorted(samples)[min(n-1, int(0.95*n))]`; relative to nearest-rank it is one
+index high when `0.95*n` is an integer (e.g. n=20), but not for n=2 or n=30.
+All 60 successful timing records in the committed historical and rerun datasets
+have 30 real samples. A CPU audit against all four retained raw files verified
+the recorded p95 values and confirmed nearest-rank gives the same values in all
+60 cases. The two rerun raw-file hashes also match the committed digests.
+No timing/memory value, run timestamp, measured commit or binary/harness hash is
+changed, no sample is inferred from a summary, and no GPU experiment was rerun
+for this statistics/export follow-up. Raw samples and old metadata remain intact.
+
 New medians in milliseconds:
 
 | M×K×N | BF16 original | BF16 repaired | Original FP32 widen | Repaired direct FP32 |
@@ -298,3 +347,5 @@ Hopper operator results do not close H+M delivery or Task 13.
 [pr679]: https://github.com/RL-Align/RL-Kernel/pull/679
 [config]: https://huggingface.co/Qwen/Qwen3.6-35B-A3B/blob/345d467b117d1fd5eda9b879a5988de9ae5f47a7/config.json
 [model]: https://github.com/huggingface/transformers/blob/v5.13.1/src/transformers/models/qwen3_5_moe/modeling_qwen3_5_moe.py
+
+[quantile]: https://numpy.org/doc/stable/reference/generated/numpy.quantile.html#notes

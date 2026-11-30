@@ -10,7 +10,8 @@ import torch
 from benchmarks.operators.gemm.benchmark_projection_gemm import measure
 
 
-def test_each_output_is_released_before_the_next_call(monkeypatch):
+@pytest.mark.parametrize("repeats,expected_p95", ((2, 2.0), (20, 19.0), (30, 29.0)))
+def test_each_output_is_released_before_the_next_call(monkeypatch, repeats, expected_p95):
     refs = []
     events = []
     state = {"allocated": 100, "peak": 100, "calls": 0, "reset_at": []}
@@ -28,6 +29,7 @@ def test_each_output_is_released_before_the_next_call(monkeypatch):
     class Event:
         def __init__(self, enable_timing):
             assert enable_timing
+            self.position = len(events)
             self.is_end = len(events) % 2 == 1
             events.append(self)
 
@@ -36,7 +38,7 @@ def test_each_output_is_released_before_the_next_call(monkeypatch):
 
         def elapsed_time(self, end):
             assert end.is_end
-            return 1.0
+            return float(self.position // 2 + 1)
 
     def call():
         assert all(ref() is None for ref in refs), "previous output retained at next API call"
@@ -59,15 +61,18 @@ def test_each_output_is_released_before_the_next_call(monkeypatch):
     monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
     for _ in range(2):  # Includes the transition between two measured APIs.
         events.clear()
-        result = measure(call, warmup=3, repeats=5)
+        result = measure(call, warmup=3, repeats=repeats)
         assert result["dtype"] == "torch.float32"
         assert result["baseline_allocated_bytes"] == 100
         assert result["peak_allocated_bytes"] == 332
         assert result["peak_increment_bytes"] == 232
         assert result["post_release_allocated_bytes"] == 100
+        assert result["samples_ms"] == list(range(1, repeats + 1))
+        assert result["p95_ms"] == expected_p95
         assert all(ref() is None for ref in refs)
-    assert state["calls"] == 18  # 2 * (3 warmup + 5 timed + 1 memory call).
-    assert state["reset_at"] == [8, 17]
+    calls_per_api = 3 + repeats + 1  # warmup + timed + independent memory call.
+    assert state["calls"] == 2 * calls_per_api
+    assert state["reset_at"] == [calls_per_api - 1, 2 * calls_per_api - 1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a real CUDA device")

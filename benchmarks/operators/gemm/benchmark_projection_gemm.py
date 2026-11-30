@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import statistics
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,6 +32,17 @@ SHAPES = (
     (129, 2048, 1),
     (1, 2048, 248320),
 )
+
+P95_METHOD = "nearest-rank: sorted(samples)[ceil(0.95 * n) - 1], without interpolation"
+
+
+def p95_nearest_rank(samples: Sequence[float]) -> float:
+    """Return empirical p95; with fewer than 20 samples this can be the maximum."""
+    if not samples:
+        raise ValueError("p95 requires at least one sample")
+    # Exact integer form of ceil(95 * n / 100), avoiding floating-point rank drift.
+    rank = (95 * len(samples) + 99) // 100
+    return sorted(samples)[rank - 1]
 
 
 def measure(fn, warmup, repeats):
@@ -64,7 +76,7 @@ def measure(fn, warmup, repeats):
     return {
         "dtype": output_dtype,
         "median_ms": statistics.median(samples),
-        "p95_ms": sorted(samples)[min(repeats - 1, int(repeats * 0.95))],
+        "p95_ms": p95_nearest_rank(samples),
         "min_ms": min(samples),
         "max_ms": max(samples),
         "baseline_allocated_bytes": baseline,
@@ -78,7 +90,12 @@ def measure(fn, warmup, repeats):
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--json", type=Path, required=True)
+    parser.add_argument(
+        "--json",
+        type=Path,
+        required=True,
+        help="Raw run JSON including samples_ms; export a compact report with projection_report",
+    )
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=30)
     args = parser.parse_args()
@@ -119,6 +136,7 @@ def main():
         "seed": 642,
         "warmup": args.warmup,
         "repeats": args.repeats,
+        "p95_method": P95_METHOD,
         "cases": [],
     }
     torch.manual_seed(report["seed"])

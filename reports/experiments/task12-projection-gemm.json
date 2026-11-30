@@ -1235,5 +1235,7 @@
       "unstaged_source_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "provenance_metadata_note": "Historical source_diff_sha256 fields were renamed to unstaged_source_diff_sha256 without changing their values. They hash only the unstaged tracked diff under csrc/ and rl_engine/, not the committed source. The original commit and extension_sha256 identify the recorded revision and binary. New committed_tree_sha, staged_source_diff_sha256 and source_status fields were not collected during these runs and have not been backfilled. No timing or numerical results were changed."
-  }
+  },
+  "report_export_note": "benchmark --json is a raw per-run result and retains samples_ms. projection_report exports a separate compact copy plus SHA256 of the exact raw JSON, without editing raw data or recomputing statistics. rerun.before/after are these compact objects; the aggregate additionally retains separate validation/history.",
+  "p95_definition_note": "Recorded historical/rerun p95_ms values retain min(n-1,int(0.95*n)). All 60 measured cases were verified against retained real n=30 samples; nearest-rank ceil(0.95*n)-1 gives identical values. New harness runs declare nearest-rank in p95_method. No measured values or original provenance fields were changed and no GPU rerun was performed."
 }
