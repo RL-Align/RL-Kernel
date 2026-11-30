@@ -236,7 +236,7 @@ def _phase(name, fn, repeats, out_dir, rank, trace):
         "wall_s_median": statistics.median(walls),
         "profiled_wall_s": walls[-1],
         **summarize(rows),
-        "rows": rows[:400],
+        "rows": rows,
     }
 
 
