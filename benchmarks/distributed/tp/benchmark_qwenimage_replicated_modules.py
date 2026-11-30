@@ -55,6 +55,7 @@ def main():
         if world > 1
         else nullcontext(None)
     )
+    root = Path(__file__).resolve().parents[3]
     rows = []
     with context as collective:
         for dtype_name in args.dtypes:
@@ -70,17 +71,17 @@ def main():
                     c = None
                     if kind == "qk_norm":
                         x, grad = x.reshape(-1, 24, 128), grad.reshape(-1, 24, 128)
-                    gold = evaluate_replicated(kind, x, parameters, grad, keys, cuts)
                     if kind == "qk_norm" and world > 1:
+                        gold = evaluate_replicated(kind, x, parameters, grad, keys, cuts)
                         owned = slice(rank * 24 // world, (rank + 1) * 24 // world)
                         x, grad = x[:, owned].contiguous(), grad[:, owned].contiguous()
                         gold = (gold[0][:, owned], gold[1][:, owned], gold[2])
                         c = collective
-                    result = evaluate_replicated(
-                        kind, x, parameters, grad, keys, cuts, collective=c
-                    )
-                    assert all(tensor_bytes_equal(a, b) for a, b in zip(gold, result))
-                    del result, gold
+                        result = evaluate_replicated(
+                            kind, x, parameters, grad, keys, cuts, collective=c
+                        )
+                        assert all(tensor_bytes_equal(a, b) for a, b in zip(gold, result))
+                        del result, gold
                     backends = ("cuda", "pytorch") if world == 1 else ("cuda",)
                     for backend in backends:
                         calls = replicated_calls(
@@ -103,7 +104,7 @@ def main():
                             backend=backend,
                             forward=forward,
                             forward_backward=total,
-                            tp1_byte_equal=True if backend == "cuda" else None,
+                            tp1_byte_equal=True if c is not None else None,
                             effective_rows_per_second=metadata["active_rows"]
                             * 1000
                             / total["median_ms"],
@@ -141,7 +142,7 @@ def main():
                                     "complete forward/autograd"
                                 ),
                                 "sha256": {
-                                    p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                                    p: hashlib.sha256((root / p).read_bytes()).hexdigest()
                                     for p in sources
                                 },
                                 "results": rows,
