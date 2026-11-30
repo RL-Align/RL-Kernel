@@ -3,24 +3,26 @@
 
 """Muse Glimmer canonical TP tree (RFC #501, WS2 ``tp_canonical_tree``).
 
-Every TP reduction in a Muse Glimmer decoder layer is evaluated on one canonical tree whose
-leaves are the ``CANONICAL_TP = 8`` shards of the reduced dimension:
+Every TP reduction in a Muse Glimmer decoder layer follows the [G] fixed-leaf tree that the
+single-GPU projection (``dense_gemm`` / ``rl_engine.ops.gemm.fixed_leaf_linear``) already
+evaluates:
 
 * row-parallel forward sums -- ``self_attn.o_proj`` over 4,096 (8 shards of 512, 4 heads
   each) and ``mlp.down_proj`` over 19,968 (8 shards of 2,496);
 * column-parallel input gradients -- ``self_attn.q_proj`` / ``self_attn.gate_proj`` and
   ``mlp.gate_proj`` / ``mlp.up_proj`` reduce over their output dimension.
 
-Each leaf is one GEMM with FP32 output. Leaves are combined in FP32 as the balanced tree
-``((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))`` and rounded to the activation dtype
-exactly once. A physical TP rank ``r`` owns the contiguous leaves
-``[r * 8 / tp, (r + 1) * 8 / tp)``; it folds them locally into the root of its subtree and the
-deterministic collective folds the rank roots in the same balanced order. TP1, TP2, TP4 and
-TP8 therefore evaluate the same floating-point expression and agree byte for byte.
+[G] accumulates each 32-term leaf in FP32, rounds it to BF16, and merges leaves in a mid-split
+tree in leaf space, rounding every merge to BF16. Canonical TP is 8 and every canonical shard
+is a whole number of 32-term leaves, so the shard that physical TP rank ``r`` owns
+(canonical shards ``[r * 8 / tp, (r + 1) * 8 / tp)``) is exactly one subtree of that tree.
+Each rank therefore runs [G] on its contiguous shard, which yields its subtree root in BF16,
+and the fixed-tree collective folds the rank roots in the same balanced BF16 order::
 
-Every leaf GEMM has the same shape at every physical TP, so cross-TP equality only needs a
-run-to-run deterministic GEMM. The default leaf GEMM is the FP32 upcast reference; the
-qualified [G] kernel (``dense_gemm_qualification``) plugs in through ``gemm=``.
+    ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7))
+
+TP1, TP2, TP4 and TP8 all evaluate the single-GPU [G] expression and agree with it byte for
+byte. No new kernel is needed.
 
 K/V input gradients and the KV ownership map belong to ``kv_head_replication`` and are not
 covered here. Sequence-parallel reduce-scatter is not supported yet and fails closed.
@@ -45,10 +47,13 @@ from rl_engine.models.muse_glimmer.workload import (
 
 CANONICAL_TP_ENV = "RL_KERNEL_STRICT_CANONICAL_TP"
 SUPPORTED_PHYSICAL_TP = (1, 2, 4, 8)
-PARTIAL_DTYPE = torch.float32
+TREE_DTYPE = torch.bfloat16
+# [G] leaf size (``rl_engine.reference.gemm.det_gemm._K_TREE_LEAF``).
+GEMM_TREE_LEAF = 32
 
-# Collectives whose reduction order is the fixed balanced rank tree. Anything else, including
-# a native NCCL/RCCL all_reduce, is a reducing collective with an unspecified tree.
+# Collectives that fold rank inputs as the fixed balanced tree in the tensor dtype, so every
+# node rounds to BF16. Anything else, including a native NCCL/RCCL all_reduce, is a reducing
+# collective with an unspecified tree.
 FIXED_TREE_COLLECTIVES = frozenset(
     {"cuda_ipc_fixed_tree", "rocm_ipc_fixed_tree", "torch_distributed_balanced_tree"}
 )
@@ -72,7 +77,7 @@ class ProjectionSpec:
 
     @property
     def reduced_features(self) -> int:
-        """Size of the dimension the canonical tree reduces over."""
+        """Size of the dimension the TP tree reduces over."""
 
         return self.in_features if self.kind == ROW_PARALLEL else self.out_features
 
@@ -89,6 +94,12 @@ class ProjectionSpec:
             raise CanonicalTreeError(
                 f"{self.name}: reduced dimension {self.reduced_features} does not divide into "
                 f"{CANONICAL_TP} canonical shards"
+            )
+        if self.canonical_width % GEMM_TREE_LEAF:
+            raise CanonicalTreeError(
+                f"{self.name}: canonical shard {self.canonical_width} is not a whole number of "
+                f"{GEMM_TREE_LEAF}-term [G] leaves, so a TP shard would not be a subtree of the "
+                "single-GPU tree"
             )
 
 
@@ -112,14 +123,17 @@ def _official_projections() -> dict[str, ProjectionSpec]:
                 f"{spec.name}: canonical shard {spec.canonical_width} disagrees with the "
                 f"fingerprint's row_parallel_shards[{short!r}] = {width}"
             )
+    for spec in specs.values():
+        spec.validate()
     return specs
 
 
 MUSE_PROJECTIONS: dict[str, ProjectionSpec] = _official_projections()
 
-# Column-parallel projections that read the same input; their input gradients are summed in
-# this declared order, in FP32, after each lane has been reduced on its own canonical tree.
-# K/V join the attention group with ``kv_head_replication``.
+# Column-parallel projections that read the same input. Each lane's input gradient is reduced
+# on its own rank tree, then the lanes are added left to right in this declared order in BF16.
+# PROVISIONAL: the single-GPU layer's lane order has not been pinned yet (it is to be shared
+# with ``full_model_chain``). K/V join the attention group with ``kv_head_replication``.
 MUSE_COLUMN_GROUPS: dict[str, tuple[str, ...]] = {
     "attention": ("self_attn.q_proj", "self_attn.gate_proj"),
     "mlp": ("mlp.gate_proj", "mlp.up_proj"),
@@ -162,6 +176,8 @@ def require_canonical_tp() -> int:
 
 
 def leaves_per_rank(tp_world: int) -> int:
+    """Number of canonical shards one physical TP rank owns."""
+
     require_canonical_tp()
     if tp_world not in SUPPORTED_PHYSICAL_TP:
         raise CanonicalTreeError(f"physical TP {tp_world} is not one of {SUPPORTED_PHYSICAL_TP}")
@@ -197,49 +213,72 @@ def _tp_rank(collective: Any) -> int:
 
 
 # --------------------------------------------------------------------------------------------
-# Leaf GEMM and the FP32 tree
+# [G] fixed-leaf linear
 # --------------------------------------------------------------------------------------------
 
-PartialGemm = Callable[[Tensor, Tensor], Tensor]
-"""``gemm(a, b)`` returns ``a @ b.T`` in FP32 for ``a: [M, K]`` and ``b: [N, K]``."""
+TreeLinear = Callable[[Tensor, Tensor], Tensor]
+"""``linear(a, w)`` returns ``a @ w.T`` in BF16 on the [G] tree for ``a: [M, K]``, ``w: [N, K]``.
+
+Every GEMM in this module goes through it: the forward pass, the input gradient
+(``linear(g, w.T)``) and the weight gradient (``linear(g.T, x.T)``). Each one is therefore the
+[G] tree over its own reduced dimension.
+"""
+
+_REFERENCE_OP: Any = None
 
 
-def fp32_reference_gemm(a: Tensor, b: Tensor) -> Tensor:
-    """Upcast leaf GEMM: exact BF16 -> FP32 inputs, FP32 accumulation, no TF32."""
+def reference_tree_linear(a: Tensor, w: Tensor) -> Tensor:
+    """``DetGemmTreeReferenceOp``, the [G] gold, on any device. Slow; for CPU and checks."""
 
-    if a.is_cuda and (
-        torch.backends.cuda.matmul.allow_tf32 or torch.get_float32_matmul_precision() != "highest"
-    ):
-        raise CanonicalTreeError("TF32 is enabled; strict leaves need full FP32 accumulation")
-    return torch.matmul(a.to(PARTIAL_DTYPE), b.to(PARTIAL_DTYPE).t())
+    global _REFERENCE_OP
+    if _REFERENCE_OP is None:
+        from rl_engine.reference.gemm.det_gemm import DetGemmTreeReferenceOp
 
-
-fp32_reference_gemm.gemm_id = "fp32_upcast_reference"  # type: ignore[attr-defined]
+        _REFERENCE_OP = DetGemmTreeReferenceOp()
+    return _REFERENCE_OP(a, w.t())
 
 
-def gemm_id(gemm: PartialGemm) -> str:
-    return str(getattr(gemm, "gemm_id", getattr(gemm, "__qualname__", repr(gemm))))
+reference_tree_linear.gemm_id = "det_gemm_tree_reference"  # type: ignore[attr-defined]
 
 
-def _leaf(gemm: PartialGemm, a: Tensor, b: Tensor) -> Tensor:
-    out = gemm(a.contiguous(), b.contiguous())
-    if out.dtype != PARTIAL_DTYPE:
+def fixed_leaf_tree_linear(backend: str) -> TreeLinear:
+    """The qualified [G] kernel, ``rl_engine.ops.gemm.fixed_leaf_linear(backend=...)``."""
+
+    if backend not in ("cuda", "triton"):
+        raise CanonicalTreeError(f"unknown fixed-leaf backend {backend!r}")
+
+    def linear(a: Tensor, w: Tensor) -> Tensor:
+        from rl_engine.ops.gemm import fixed_leaf_linear
+
+        return fixed_leaf_linear(a, w, backend=backend)  # type: ignore[arg-type]
+
+    linear.gemm_id = f"fixed_leaf_linear[{backend}]"  # type: ignore[attr-defined]
+    return linear
+
+
+def default_tree_linear(device: torch.device | str) -> TreeLinear:
+    """CUDA: the CUDA [G] kernel. ROCm: the Triton [G] kernel. CPU: the reference tree."""
+
+    device = torch.device(device)
+    if device.type != "cuda":
+        return reference_tree_linear
+    return fixed_leaf_tree_linear("triton" if torch.version.hip is not None else "cuda")
+
+
+def gemm_id(linear: TreeLinear) -> str:
+    return str(getattr(linear, "gemm_id", getattr(linear, "__qualname__", repr(linear))))
+
+
+def _tree_gemm(linear: TreeLinear | None, a: Tensor, w: Tensor) -> Tensor:
+    if linear is None:
+        linear = default_tree_linear(a.device)
+    out = linear(a.contiguous(), w.contiguous())
+    if out.dtype != TREE_DTYPE or tuple(out.shape) != (a.size(0), w.size(0)):
         raise CanonicalTreeError(
-            f"leaf GEMM {gemm_id(gemm)} returned {out.dtype}; partials must be FP32 so the "
-            "tree rounds once"
+            f"tree linear {gemm_id(linear)} returned {out.dtype} {tuple(out.shape)}; expected "
+            f"{TREE_DTYPE} {(a.size(0), w.size(0))}"
         )
     return out
-
-
-def balanced_tree_sum(partials: Sequence[Tensor]) -> Tensor:
-    """``((p0 + p1) + (p2 + p3)) + ...`` over a power-of-two number of partials."""
-
-    values = list(partials)
-    if not values or len(values) & (len(values) - 1):
-        raise CanonicalTreeError(f"a balanced tree needs 2^k partials, got {len(values)}")
-    while len(values) > 1:
-        values = [values[i] + values[i + 1] for i in range(0, len(values), 2)]
-    return values[0]
 
 
 def _reduce_across_ranks(local_root: Tensor, collective: Any) -> Tensor:
@@ -251,8 +290,8 @@ def _reduce_across_ranks(local_root: Tensor, collective: Any) -> Tensor:
 def _check_tokens(name: str, value: Tensor) -> None:
     if value.dim() < 1 or value.numel() == 0:
         raise CanonicalTreeError(f"{name} must hold at least one token")
-    if not value.is_floating_point():
-        raise CanonicalTreeError(f"{name} must be floating point, got {value.dtype}")
+    if value.dtype != TREE_DTYPE:
+        raise CanonicalTreeError(f"{name} must be {TREE_DTYPE}, got {value.dtype}")
 
 
 # --------------------------------------------------------------------------------------------
@@ -260,7 +299,7 @@ def _check_tokens(name: str, value: Tensor) -> None:
 # --------------------------------------------------------------------------------------------
 
 
-def _check_row_shard(spec: ProjectionSpec, x_shard: Tensor, w_shard: Tensor, tp: int) -> int:
+def _check_row_shard(spec: ProjectionSpec, x_shard: Tensor, w_shard: Tensor, tp: int) -> None:
     spec.validate()
     if spec.kind != ROW_PARALLEL:
         raise CanonicalTreeError(f"{spec.name} is not row-parallel")
@@ -277,7 +316,6 @@ def _check_row_shard(spec: ProjectionSpec, x_shard: Tensor, w_shard: Tensor, tp:
         )
     if w_shard.dtype != x_shard.dtype:
         raise CanonicalTreeError(f"{spec.name}: weight and input dtypes differ")
-    return spec.canonical_width
 
 
 def row_parallel_forward(
@@ -286,24 +324,21 @@ def row_parallel_forward(
     spec: ProjectionSpec,
     *,
     collective: Any = None,
-    gemm: PartialGemm = fp32_reference_gemm,
+    linear: TreeLinear | None = None,
 ) -> Tensor:
-    """``x @ W.T`` for a row-parallel projection, summed on the canonical tree.
+    """``x @ W.T`` for a row-parallel projection, on the single-GPU [G] tree.
 
     ``x_shard`` is this rank's ``[..., in_features / tp]`` slice and ``w_shard`` the matching
-    ``[out_features, in_features / tp]`` weight slice. Returns the full replicated output in
-    the input dtype, rounded once from FP32.
+    ``[out_features, in_features / tp]`` weight slice. [G] on the shard gives this rank's
+    subtree root, and the fixed-tree collective folds the roots. Returns the full replicated
+    output.
     """
 
     tp = require_fixed_tree_collective(collective)
-    width = _check_row_shard(spec, x_shard, w_shard, tp)
-    x2d = x_shard.reshape(-1, x_shard.size(-1))
-    partials = [
-        _leaf(gemm, x2d.narrow(1, i * width, width), w_shard.narrow(1, i * width, width))
-        for i in range(leaves_per_rank(tp))
-    ]
-    total = _reduce_across_ranks(balanced_tree_sum(partials), collective)
-    return total.to(x_shard.dtype).reshape(*x_shard.shape[:-1], spec.out_features)
+    _check_row_shard(spec, x_shard, w_shard, tp)
+    root = _tree_gemm(linear, x_shard.reshape(-1, x_shard.size(-1)), w_shard)
+    total = _reduce_across_ranks(root, collective)
+    return total.reshape(*x_shard.shape[:-1], spec.out_features)
 
 
 def row_parallel_backward(
@@ -313,41 +348,36 @@ def row_parallel_backward(
     spec: ProjectionSpec,
     *,
     tp: int,
-    gemm: PartialGemm = fp32_reference_gemm,
+    linear: TreeLinear | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Input and weight gradients of a row-parallel shard; neither reduces across TP.
 
-    Both are computed per canonical leaf so a leaf's GEMM shape does not depend on TP.
+    ``grad_x`` reduces over ``out_features`` and ``grad_w`` over tokens, so each shard is the
+    matching slice of the single-GPU [G] gradient.
     """
 
-    width = _check_row_shard(spec, x_shard, w_shard, tp)
+    _check_row_shard(spec, x_shard, w_shard, tp)
+    _check_tokens("output gradient", grad_out)
     g2d = grad_out.reshape(-1, spec.out_features)
     x2d = x_shard.reshape(-1, x_shard.size(-1))
-    g_t = g2d.t()
-    grad_x, grad_w = [], []
-    for i in range(leaves_per_rank(tp)):
-        w_leaf = w_shard.narrow(1, i * width, width)
-        x_leaf = x2d.narrow(1, i * width, width)
-        grad_x.append(_leaf(gemm, g2d, w_leaf.t()))  # [T, width], reduces over out_features
-        grad_w.append(_leaf(gemm, g_t, x_leaf.t()))  # [out, width], reduces over tokens
-    grad_x_shard = torch.cat(grad_x, dim=1).to(x_shard.dtype).reshape(x_shard.shape)
-    grad_w_shard = torch.cat(grad_w, dim=1).to(w_shard.dtype)
-    return grad_x_shard, grad_w_shard
+    grad_x = _tree_gemm(linear, g2d, w_shard.t())
+    grad_w = _tree_gemm(linear, g2d.t(), x2d.t())
+    return grad_x.reshape(x_shard.shape), grad_w
 
 
 class _RowParallelLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x_shard, w_shard, spec, collective, gemm):
-        out = row_parallel_forward(x_shard, w_shard, spec, collective=collective, gemm=gemm)
+    def forward(ctx, x_shard, w_shard, spec, collective, linear):
+        out = row_parallel_forward(x_shard, w_shard, spec, collective=collective, linear=linear)
         ctx.save_for_backward(x_shard, w_shard)
-        ctx.spec, ctx.tp, ctx.gemm = spec, require_fixed_tree_collective(collective), gemm
+        ctx.spec, ctx.tp, ctx.linear = spec, require_fixed_tree_collective(collective), linear
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         x_shard, w_shard = ctx.saved_tensors
         grad_x, grad_w = row_parallel_backward(
-            grad_out, x_shard, w_shard, ctx.spec, tp=ctx.tp, gemm=ctx.gemm
+            grad_out, x_shard, w_shard, ctx.spec, tp=ctx.tp, linear=ctx.linear
         )
         return grad_x, grad_w, None, None, None
 
@@ -358,13 +388,13 @@ def canonical_row_parallel_linear(
     spec: ProjectionSpec | str,
     *,
     collective: Any = None,
-    gemm: PartialGemm = fp32_reference_gemm,
+    linear: TreeLinear | None = None,
 ) -> Tensor:
     """Differentiable row-parallel projection on the canonical tree."""
 
     if isinstance(spec, str):
         spec = muse_projection(spec)
-    return _RowParallelLinear.apply(x_shard, w_shard, spec, collective, gemm)
+    return _RowParallelLinear.apply(x_shard, w_shard, spec, collective, linear)
 
 
 # --------------------------------------------------------------------------------------------
@@ -372,7 +402,7 @@ def canonical_row_parallel_linear(
 # --------------------------------------------------------------------------------------------
 
 
-def _check_column_shard(spec: ProjectionSpec, w_shard: Tensor, x: Tensor, tp: int) -> int:
+def _check_column_shard(spec: ProjectionSpec, w_shard: Tensor, x: Tensor, tp: int) -> None:
     spec.validate()
     if spec.kind != COLUMN_PARALLEL:
         raise CanonicalTreeError(f"{spec.name} is not column-parallel")
@@ -386,7 +416,6 @@ def _check_column_shard(spec: ProjectionSpec, w_shard: Tensor, x: Tensor, tp: in
         raise CanonicalTreeError(f"{spec.name}: input width {x.size(-1)} != {spec.in_features}")
     if w_shard.dtype != x.dtype:
         raise CanonicalTreeError(f"{spec.name}: weight and input dtypes differ")
-    return spec.canonical_width
 
 
 def _check_group(specs: Sequence[ProjectionSpec], weights: Sequence[Tensor]) -> None:
@@ -407,21 +436,17 @@ def column_parallel_forward(
     specs: Sequence[ProjectionSpec],
     *,
     tp: int,
-    gemm: PartialGemm = fp32_reference_gemm,
+    linear: TreeLinear | None = None,
 ) -> tuple[Tensor, ...]:
-    """Local output shards; each canonical leaf of output columns is its own GEMM."""
+    """Local output shards; each reduces over ``in_features`` only, with no TP reduction."""
 
     _check_tokens("input", x)
     _check_group(specs, w_shards)
     x2d = x.reshape(-1, x.size(-1))
     outputs = []
     for spec, w_shard in zip(specs, w_shards, strict=True):
-        width = _check_column_shard(spec, w_shard, x, tp)
-        leaves = [
-            _leaf(gemm, x2d, w_shard.narrow(0, i * width, width))
-            for i in range(leaves_per_rank(tp))
-        ]
-        out = torch.cat(leaves, dim=1).to(x.dtype)
+        _check_column_shard(spec, w_shard, x, tp)
+        out = _tree_gemm(linear, x2d, w_shard)
         outputs.append(out.reshape(*x.shape[:-1], w_shard.size(0)))
     return tuple(outputs)
 
@@ -432,14 +457,13 @@ def column_parallel_input_grad(
     specs: Sequence[ProjectionSpec],
     *,
     collective: Any = None,
-    gemm: PartialGemm = fp32_reference_gemm,
-    out_dtype: torch.dtype | None = None,
+    linear: TreeLinear | None = None,
 ) -> Tensor:
-    """Input gradient of a column group: every lane on its own canonical tree, then the lanes
-    summed in declared order in FP32, then one rounding.
+    """Input gradient of a column group.
 
-    The lanes are packed into one collective call; an element-wise fixed-tree all_reduce keeps
-    each lane's tree separate.
+    Each lane is [G] over this rank's output-feature shard, which is a subtree root. The lanes
+    are stacked into one fixed-tree collective call; the reduction is element-wise, so each
+    lane keeps its own rank tree. The lanes are then added in declared order in BF16.
     """
 
     tp = require_fixed_tree_collective(collective)
@@ -449,24 +473,18 @@ def column_parallel_input_grad(
     roots = []
     for spec, g, w_shard in zip(specs, grad_outs, w_shards, strict=True):
         _check_tokens(f"{spec.name} gradient", g)
-        width = spec.canonical_width
+        spec.validate()
         local_out = spec.out_features // tp
         if tuple(w_shard.shape) != (local_out, spec.in_features) or g.size(-1) != local_out:
             raise CanonicalTreeError(f"{spec.name}: gradient or weight shard is not TP{tp}-local")
-        g2d = g.reshape(-1, local_out)
-        partials = [
-            _leaf(gemm, g2d.narrow(1, i * width, width), w_shard.narrow(0, i * width, width).t())
-            for i in range(leaves_per_rank(tp))
-        ]
-        roots.append(balanced_tree_sum(partials))
+        roots.append(_tree_gemm(linear, g.reshape(-1, local_out), w_shard.t()))
     if len({tuple(r.shape) for r in roots}) != 1:
         raise CanonicalTreeError("column group lanes cover different token counts")
     reduced = _reduce_across_ranks(torch.stack(roots), collective)
     total = reduced[0]
     for lane in range(1, reduced.size(0)):
         total = total + reduced[lane]
-    dtype = out_dtype if out_dtype is not None else grad_outs[0].dtype
-    return total.to(dtype).reshape(*grad_outs[0].shape[:-1], specs[0].in_features)
+    return total.reshape(*grad_outs[0].shape[:-1], specs[0].in_features)
 
 
 def column_parallel_weight_grads(
@@ -476,30 +494,26 @@ def column_parallel_weight_grads(
     specs: Sequence[ProjectionSpec],
     *,
     tp: int,
-    gemm: PartialGemm = fp32_reference_gemm,
+    linear: TreeLinear | None = None,
 ) -> tuple[Tensor, ...]:
-    """Weight-gradient shards; each reduces over tokens only, per canonical leaf of rows."""
+    """Weight-gradient shards; each reduces over tokens only."""
 
     x2d_t = x.reshape(-1, x.size(-1)).t()
     grads = []
     for spec, g, w_shard in zip(specs, grad_outs, w_shards, strict=True):
-        width = _check_column_shard(spec, w_shard, x, tp)
+        _check_column_shard(spec, w_shard, x, tp)
         g2d = g.reshape(-1, w_shard.size(0))
-        leaves = [
-            _leaf(gemm, g2d.narrow(1, i * width, width).t(), x2d_t)
-            for i in range(leaves_per_rank(tp))
-        ]
-        grads.append(torch.cat(leaves, dim=0).to(w_shard.dtype))
+        grads.append(_tree_gemm(linear, g2d.t(), x2d_t))
     return tuple(grads)
 
 
 class _ColumnParallelGroup(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, specs, collective, gemm, *w_shards):
+    def forward(ctx, x, specs, collective, linear, *w_shards):
         tp = require_fixed_tree_collective(collective)
-        outputs = column_parallel_forward(x, w_shards, specs, tp=tp, gemm=gemm)
+        outputs = column_parallel_forward(x, w_shards, specs, tp=tp, linear=linear)
         ctx.save_for_backward(x, *w_shards)
-        ctx.specs, ctx.collective, ctx.gemm, ctx.tp = specs, collective, gemm, tp
+        ctx.specs, ctx.collective, ctx.linear, ctx.tp = specs, collective, linear, tp
         return outputs
 
     @staticmethod
@@ -512,15 +526,10 @@ class _ColumnParallelGroup(torch.autograd.Function):
             for g, w in zip(grad_outs, w_shards, strict=True)
         ]
         grad_x = column_parallel_input_grad(
-            grads,
-            w_shards,
-            ctx.specs,
-            collective=ctx.collective,
-            gemm=ctx.gemm,
-            out_dtype=x.dtype,
+            grads, w_shards, ctx.specs, collective=ctx.collective, linear=ctx.linear
         )
         grad_ws = column_parallel_weight_grads(
-            grads, x, w_shards, ctx.specs, tp=ctx.tp, gemm=ctx.gemm
+            grads, x, w_shards, ctx.specs, tp=ctx.tp, linear=ctx.linear
         )
         return (grad_x, None, None, None, *grad_ws)
 
@@ -531,16 +540,16 @@ def canonical_column_parallel_group(
     specs: Sequence[ProjectionSpec | str],
     *,
     collective: Any = None,
-    gemm: PartialGemm = fp32_reference_gemm,
+    linear: TreeLinear | None = None,
 ) -> tuple[Tensor, ...]:
     """Differentiable column-parallel projections that share one input.
 
-    Returns this rank's output shard per projection. Backward produces the input gradient on
-    the canonical tree with every lane reduced separately and one final rounding.
+    Returns this rank's output shard per projection. In backward, each lane of the input
+    gradient is reduced on its own rank tree, then the lanes are summed in declared order.
     """
 
     resolved = tuple(muse_projection(s) if isinstance(s, str) else s for s in specs)
-    return _ColumnParallelGroup.apply(x, resolved, collective, gemm, *w_shards)
+    return _ColumnParallelGroup.apply(x, resolved, collective, linear, *w_shards)
 
 
 # --------------------------------------------------------------------------------------------
@@ -570,25 +579,30 @@ def tp_canonical_provenance(
     collective: Any = None,
     *,
     specs: Sequence[ProjectionSpec] | None = None,
-    gemm: PartialGemm = fp32_reference_gemm,
+    linear: TreeLinear | None = None,
+    device: torch.device | str = "cpu",
 ) -> dict[str, Any]:
     """What a strict run records about its TP tree."""
 
     tp = require_fixed_tree_collective(collective)
     rank = _tp_rank(collective)
     specs = list(MUSE_PROJECTIONS.values()) if specs is None else list(specs)
+    linear = default_tree_linear(device) if linear is None else linear
     return {
         "row": "tp_canonical_tree",
+        "contract": "fixed_leaf_tree_subtrees",
         "physical_tp": tp,
         "canonical_tp": CANONICAL_TP,
         "tp_rank": rank,
         "owned_canonical_leaves": owned_leaves(rank, tp),
         "collective_backend": "none" if collective is None else collective.backend_id,
-        "reduction_order": "balanced_tree_over_canonical_leaves",
-        "partial_dtype": str(PARTIAL_DTYPE).replace("torch.", ""),
-        "rounding": "once_after_tree",
-        "leaf_gemm": gemm_id(gemm),
+        "reduction_order": "gemm_mid_split_leaf_tree_then_balanced_rank_tree",
+        "gemm_leaf_terms": GEMM_TREE_LEAF,
+        "node_dtype": str(TREE_DTYPE).replace("torch.", ""),
+        "rounding": "every_leaf_and_merge",
+        "tree_linear": gemm_id(linear),
         "column_groups": {k: list(v) for k, v in MUSE_COLUMN_GROUPS.items()},
+        "column_lane_sum": "declared_order_bf16_provisional",
         "canonical_shards": {s.name: [s.kind, s.canonical_width] for s in specs},
     }
 
@@ -598,20 +612,23 @@ __all__ = [
     "COLUMN_PARALLEL",
     "CanonicalTreeError",
     "FIXED_TREE_COLLECTIVES",
+    "GEMM_TREE_LEAF",
     "MUSE_COLUMN_GROUPS",
     "MUSE_PROJECTIONS",
     "ProjectionSpec",
     "ROW_PARALLEL",
-    "balanced_tree_sum",
+    "TreeLinear",
     "canonical_column_parallel_group",
     "canonical_row_parallel_linear",
     "column_parallel_forward",
     "column_parallel_input_grad",
     "column_parallel_weight_grads",
-    "fp32_reference_gemm",
+    "default_tree_linear",
+    "fixed_leaf_tree_linear",
     "leaves_per_rank",
     "muse_projection",
     "owned_leaves",
+    "reference_tree_linear",
     "require_canonical_tp",
     "require_fixed_tree_collective",
     "row_parallel_backward",

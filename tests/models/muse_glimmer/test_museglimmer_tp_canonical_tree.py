@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Muse Glimmer canonical TP tree (RFC #501, WS2 ``tp_canonical_tree``).
 
-These tests run on CPU. Cross-TP equality uses one thread per TP rank and the production
-balanced-tree reduction (see ``tools/validation/models/museglimmer_tp_canonical_tree.py``);
-the 8-GPU run of the same script is the hardware evidence.
+These tests run on CPU, where the [G] linear is ``DetGemmTreeReferenceOp``. Cross-TP equality
+uses one thread per TP rank and the production balanced-tree reduction (see
+``tools/validation/models/museglimmer_tp_canonical_tree.py``); the 8-GPU run of the same script
+with the [G] CUDA kernel is the hardware evidence.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import torch
 
 from rl_engine.models.muse_glimmer import tp_canonical_tree as tct
 from rl_engine.models.muse_glimmer import workload as w
+from rl_engine.reference.gemm import det_gemm as det_gemm_reference
 
 REPO = Path(__file__).resolve().parents[3]
 TOOL = REPO / "tools/validation/models/museglimmer_tp_canonical_tree.py"
@@ -54,6 +56,19 @@ def test_official_shards_match_fingerprint():
     assert tct.muse_projection("mlp.up_proj").canonical_width == 2496
     # 512 = 4 heads of 128 per canonical shard.
     assert 512 // int(w.OFFICIAL_FINGERPRINT["head_dim"]) == 4
+
+
+def test_official_shards_are_whole_gemm_leaves():
+    assert tct.GEMM_TREE_LEAF == det_gemm_reference._K_TREE_LEAF
+    # o_proj / q / attention gate: 16 leaves per canonical shard; down / MLP gate / up: 78.
+    assert tct.muse_projection("self_attn.o_proj").canonical_width // tct.GEMM_TREE_LEAF == 16
+    assert tct.muse_projection("mlp.down_proj").canonical_width // tct.GEMM_TREE_LEAF == 78
+    for spec in tct.MUSE_PROJECTIONS.values():
+        spec.validate()
+
+
+def test_cpu_uses_reference_tree_linear():
+    assert tct.default_tree_linear("cpu") is tct.reference_tree_linear
 
 
 def test_owned_leaves_are_contiguous_subtrees():
@@ -106,15 +121,23 @@ def test_native_reducing_collective_fails_closed(backend):
         tct.row_parallel_forward(x, weight, spec, collective=_FakeCollective(backend))
 
 
-def test_bf16_leaf_gemm_fails_closed():
-    spec = tct.ProjectionSpec("p", tct.ROW_PARALLEL, 16, 4)
+def test_non_bf16_tree_linear_fails_closed():
+    spec = tct.ProjectionSpec("p", tct.ROW_PARALLEL, 8 * 32, 4)
 
-    def bf16_gemm(a, b):
-        return a @ b.t()
+    def fp32_linear(a, b):
+        return a.float() @ b.float().t()
 
-    x = torch.ones(2, 16, dtype=torch.bfloat16)
-    with pytest.raises(tct.CanonicalTreeError, match="partials must be FP32"):
-        tct.row_parallel_forward(x, torch.ones(4, 16, dtype=torch.bfloat16), spec, gemm=bf16_gemm)
+    x = torch.ones(2, spec.in_features, dtype=torch.bfloat16)
+    weight = torch.ones(4, spec.in_features, dtype=torch.bfloat16)
+    with pytest.raises(tct.CanonicalTreeError, match="tree linear"):
+        tct.row_parallel_forward(x, weight, spec, linear=fp32_linear)
+
+
+def test_non_bf16_input_fails_closed():
+    spec = tct.ProjectionSpec("p", tct.ROW_PARALLEL, 8 * 32, 4)
+    x = torch.ones(2, spec.in_features)
+    with pytest.raises(tct.CanonicalTreeError, match="must be torch.bfloat16"):
+        tct.row_parallel_forward(x, torch.ones(4, spec.in_features), spec)
 
 
 def test_shard_shape_mismatch_fails_closed():
@@ -130,16 +153,20 @@ def test_reduced_dimension_must_split_into_8_leaves():
         tct.ProjectionSpec("p", tct.ROW_PARALLEL, 12, 4).validate()
 
 
-def test_balanced_tree_rejects_non_power_of_two():
-    with pytest.raises(tct.CanonicalTreeError, match="2\\^k"):
-        tct.balanced_tree_sum([torch.zeros(1)] * 3)
+def test_canonical_shard_must_be_whole_gemm_leaves():
+    with pytest.raises(tct.CanonicalTreeError, match="32-term"):
+        tct.ProjectionSpec("p", tct.ROW_PARALLEL, 8 * 48, 4).validate()
 
 
-def test_balanced_tree_parenthesization():
-    values = [torch.tensor([float(v)]) for v in (1e8, 1.0, -1e8, 1.0)]
-    # (1e8 + 1) + (-1e8 + 1) in FP32 = 0, while a left fold gives 1.
-    assert tct.balanced_tree_sum(values).item() == 0.0
-    assert (((values[0] + values[1]) + values[2]) + values[3]).item() == 1.0
+def test_rank_tree_rounds_every_node_to_bf16():
+    from rl_engine.distributed.transports.rccl import TorchDistributedDeterministicCollective
+
+    values = torch.tensor([256.0, 1.0, 1.0, -256.0], dtype=torch.bfloat16)
+    # BF16: (256 + 1) -> 256 and (1 - 256) -> -255, so the balanced tree gives 1;
+    # a left fold gives ((256 + 1) + 1) - 256 = 0.
+    tree = TorchDistributedDeterministicCollective._balanced_tree_sum(values.clone()[:, None])
+    assert tree.item() == 1.0
+    assert (((values[0] + values[1]) + values[2]) + values[3]).item() == 0.0
 
 
 # --- numerics -------------------------------------------------------------------------------
@@ -156,18 +183,45 @@ def test_tp1_matches_fp64_and_repeats(tool):
     assert not failed, failed
 
 
-def test_row_forward_rounds_once(tool):
+def _bf16_balanced(values):
+    while len(values) > 1:
+        values = [values[i] + values[i + 1] for i in range(0, len(values), 2)]
+    return values[0]
+
+
+@pytest.mark.parametrize("name", ["self_attn.o_proj", "mlp.down_proj"])
+def test_tp_shards_are_subtrees_of_the_single_gpu_tree(tool, name):
+    """[G] per rank shard, then a BF16 balanced rank tree, is single-GPU [G] at every TP."""
+
+    inp = _tiny(tool)
+    spec = inp.specs[name]
+    x, weight = inp.inputs[name], inp.weights[name]
+    single_gpu = tct.reference_tree_linear(x, weight)
+    assert torch.equal(tct.row_parallel_forward(x, weight, spec), single_gpu)
+    for tp in (2, 4, 8):
+        roots = [
+            tct.reference_tree_linear(
+                tct.shard_activation(x, spec, r, tp), tct.shard_weight(weight, spec, r, tp)
+            )
+            for r in range(tp)
+        ]
+        assert torch.equal(_bf16_balanced(roots), single_gpu), tp
+
+
+def test_fp32_partial_contract_differs_from_single_gpu_tree(tool):
+    """Negative control: FP32 canonical partials rounded once do not reproduce [G]."""
+
     inp = _tiny(tool)
     spec = inp.specs["mlp.down_proj"]
     x, weight = inp.inputs["mlp.down_proj"], inp.weights["mlp.down_proj"]
     width = spec.canonical_width
-    leaves = [
+    partials = [
         x[:, i * width : (i + 1) * width].float()
         @ weight[:, i * width : (i + 1) * width].float().t()
         for i in range(8)
     ]
-    expected = tct.balanced_tree_sum(leaves).to(torch.bfloat16)
-    assert torch.equal(tct.row_parallel_forward(x, weight, spec), expected)
+    fp32_once = _bf16_balanced(partials).to(torch.bfloat16)
+    assert not torch.equal(fp32_once, tct.reference_tree_linear(x, weight))
 
 
 @pytest.mark.parametrize("tp", [2, 4, 8])
@@ -222,8 +276,8 @@ def test_left_fold_collective_is_detected(tool, monkeypatch):
     )
     spec = tct.ProjectionSpec("p", tct.ROW_PARALLEL, 8 * 64, 256)
     gen = torch.Generator().manual_seed(3)
-    x = torch.randn(32, spec.in_features, generator=gen)  # FP32 end to end: no final rounding
-    weight = torch.randn(spec.out_features, spec.in_features, generator=gen)
+    x = torch.randn(32, spec.in_features, generator=gen).to(torch.bfloat16)
+    weight = torch.randn(spec.out_features, spec.in_features, generator=gen).to(torch.bfloat16)
     tp1 = tct.row_parallel_forward(x, weight, spec)
     shared = {"world": 8, "barrier": threading.Barrier(8), "slots": {}}
     outs = {}
@@ -279,7 +333,10 @@ def test_provenance_records_topology(tool):
     assert prov["physical_tp"] == 4
     assert prov["canonical_tp"] == 8
     assert prov["owned_canonical_leaves"] == [6, 7]
-    assert prov["partial_dtype"] == "float32"
-    assert prov["rounding"] == "once_after_tree"
+    assert prov["contract"] == "fixed_leaf_tree_subtrees"
+    assert prov["node_dtype"] == "bfloat16"
+    assert prov["rounding"] == "every_leaf_and_merge"
+    assert prov["tree_linear"] == "det_gemm_tree_reference"
+    assert prov["column_lane_sum"] == "declared_order_bf16_provisional"
     assert prov["canonical_shards"]["mlp.down_proj"] == ["row", 2496]
     assert prov["collective_backend"] == tool.SIMULATED_BACKEND_ID

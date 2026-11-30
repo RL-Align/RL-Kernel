@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Validate the Muse Glimmer canonical TP tree: TP2/4/8 == TP1, byte for byte (RFC #501).
+"""Validate the Muse Glimmer canonical TP tree: TP2/4/8 == single-GPU [G], bytewise (RFC #501).
 
 Two launch modes run the same checks:
 
@@ -14,12 +14,14 @@ Two launch modes run the same checks:
       --device cuda --tp 2 4 8 --shapes muse --tokens 4096 --bench \
       --report museglimmer_tp_canonical_tree.json
 
-For every physical TP each rank recomputes the TP1 result locally (collective ``None``, all 8
-canonical leaves on one device) and compares its own slices with ``torch.equal``: row-parallel
-outputs and input/weight gradients for ``o_proj`` and ``down_proj``, and outputs, input
-gradients and weight gradients of the attention (q_proj + gate_proj) and MLP (gate_proj +
-up_proj) column groups. TP1 is also checked against an FP64 reference, for repeat-run
-determinism, and for batch invariance. Exit status is non-zero on any failed check.
+For every physical TP each rank recomputes the TP1 result locally (collective ``None``: one
+[G] call on the full weight, which is the single-GPU projection) and compares its own slices
+with ``torch.equal``: row-parallel outputs and input/weight gradients for ``o_proj`` and
+``down_proj``, and outputs, input gradients and weight gradients of the attention (q_proj +
+gate_proj) and MLP (gate_proj + up_proj) column groups. TP1 is also checked against FP64, for
+repeat-run determinism and for batch invariance, and on GPU against the
+``DetGemmTreeReferenceOp`` gold for a subset of tokens. On CPU the [G] linear is that gold
+itself. Exit status is non-zero on any failed check.
 """
 
 from __future__ import annotations
@@ -43,15 +45,20 @@ from rl_engine.models.muse_glimmer import tp_canonical_tree as tct  # noqa: E402
 
 DTYPE = torch.bfloat16
 TINY = {
-    # Same structure as Muse Glimmer at 1/32 scale; every reduced dim splits into 8 leaves.
-    "self_attn.o_proj": tct.ProjectionSpec("self_attn.o_proj", tct.ROW_PARALLEL, 128, 208),
-    "mlp.down_proj": tct.ProjectionSpec("mlp.down_proj", tct.ROW_PARALLEL, 624, 208),
-    "self_attn.q_proj": tct.ProjectionSpec("self_attn.q_proj", tct.COLUMN_PARALLEL, 208, 128),
-    "self_attn.gate_proj": tct.ProjectionSpec("self_attn.gate_proj", tct.COLUMN_PARALLEL, 208, 128),
-    "mlp.gate_proj": tct.ProjectionSpec("mlp.gate_proj", tct.COLUMN_PARALLEL, 208, 624),
-    "mlp.up_proj": tct.ProjectionSpec("mlp.up_proj", tct.COLUMN_PARALLEL, 208, 624),
+    # Same structure as Muse Glimmer, scaled down. Every TP-reduced dim splits into 8 canonical
+    # shards of whole 32-term [G] leaves: 1 leaf per shard for o_proj / q / attention gate and
+    # 3 for down / MLP gate / up (Muse: 16 and 78). The hidden size 208 is not a multiple of 32,
+    # so the reductions that do not cross TP end in a partial leaf.
+    "self_attn.o_proj": tct.ProjectionSpec("self_attn.o_proj", tct.ROW_PARALLEL, 256, 208),
+    "mlp.down_proj": tct.ProjectionSpec("mlp.down_proj", tct.ROW_PARALLEL, 768, 208),
+    "self_attn.q_proj": tct.ProjectionSpec("self_attn.q_proj", tct.COLUMN_PARALLEL, 208, 256),
+    "self_attn.gate_proj": tct.ProjectionSpec("self_attn.gate_proj", tct.COLUMN_PARALLEL, 208, 256),
+    "mlp.gate_proj": tct.ProjectionSpec("mlp.gate_proj", tct.COLUMN_PARALLEL, 208, 768),
+    "mlp.up_proj": tct.ProjectionSpec("mlp.up_proj", tct.COLUMN_PARALLEL, 208, 768),
 }
 ROW_NAMES = ("self_attn.o_proj", "mlp.down_proj")
+# [G] rounds every leaf and every merge to BF16 (unit roundoff 2^-9 per tree level).
+FP64_TOLERANCE = 1e-2
 
 
 def _specs(shapes: str) -> dict[str, tct.ProjectionSpec]:
@@ -82,23 +89,23 @@ class Inputs:
         self.hidden = _randn((tokens, width), seed + 999, device)
 
 
-def run_row(inp: Inputs, name: str, collective, tp: int, rank: int, gemm=tct.fp32_reference_gemm):
+def run_row(inp: Inputs, name: str, collective, tp: int, rank: int, linear=None):
     spec = inp.specs[name]
     x = tct.shard_activation(inp.inputs[name], spec, rank, tp).requires_grad_(True)
     w = tct.shard_weight(inp.weights[name], spec, rank, tp).requires_grad_(True)
-    out = tct.canonical_row_parallel_linear(x, w, spec, collective=collective, gemm=gemm)
+    out = tct.canonical_row_parallel_linear(x, w, spec, collective=collective, linear=linear)
     out.backward(inp.grads[name])
     return out.detach(), x.grad, w.grad
 
 
-def run_group(inp: Inputs, names, collective, tp: int, rank: int, gemm=tct.fp32_reference_gemm):
+def run_group(inp: Inputs, names, collective, tp: int, rank: int, linear=None):
     specs = [inp.specs[n] for n in names]
     x = inp.hidden.clone().requires_grad_(True)
     ws = [
         tct.shard_weight(inp.weights[n], s, rank, tp).requires_grad_(True)
         for n, s in zip(names, specs, strict=True)
     ]
-    outs = tct.canonical_column_parallel_group(x, ws, specs, collective=collective, gemm=gemm)
+    outs = tct.canonical_column_parallel_group(x, ws, specs, collective=collective, linear=linear)
     grads = [
         tct.shard_activation(inp.grads[n], s, rank, tp) for n, s in zip(names, specs, strict=True)
     ]
@@ -107,13 +114,13 @@ def run_group(inp: Inputs, names, collective, tp: int, rank: int, gemm=tct.fp32_
 
 
 def _collective_bytes(specs, tokens: int) -> int:
-    """Largest FP32 payload: a two-lane column group input gradient or a row output."""
+    """Largest BF16 payload: a two-lane column group input gradient or a row output."""
 
     # Row outputs are [tokens, out]; column-group input gradients are [2, tokens, in].
     widest = max(
         s.out_features if s.kind == tct.ROW_PARALLEL else s.in_features for s in specs.values()
     )
-    return 2 * tokens * widest * 4
+    return 2 * tokens * widest * DTYPE.itemsize
 
 
 def _make_collective(group, kind: str, device, min_size_bytes: int):
@@ -185,11 +192,10 @@ def tp1_checks(inp: Inputs, reference) -> list[dict[str, Any]]:
             ("grad_weight", reference["row"][name][2], g.t() @ x),
         ):
             err = ((actual.double() - exact).norm() / exact.norm()).item()
-            # One BF16 rounding of an FP32 result: relative error ~ 2^-9 in the norm.
             checks.append(
                 {
                     "check": f"TP1 {name} {part} vs FP64",
-                    "pass": err < 4e-3,
+                    "pass": err < FP64_TOLERANCE,
                     "detail": f"normalized_error={err:.3e}",
                 }
             )
@@ -211,7 +217,7 @@ def tp1_checks(inp: Inputs, reference) -> list[dict[str, Any]]:
         checks.append(
             {
                 "check": f"TP1 {group} group grad_input vs FP64",
-                "pass": err < 4e-3,
+                "pass": err < FP64_TOLERANCE,
                 "detail": f"normalized_error={err:.3e}",
             }
         )
@@ -221,10 +227,37 @@ def tp1_checks(inp: Inputs, reference) -> list[dict[str, Any]]:
             checks.append(
                 {
                     "check": f"TP1 {n} forward vs FP64",
-                    "pass": err < 4e-3,
+                    "pass": err < FP64_TOLERANCE,
                     "detail": f"normalized_error={err:.3e}",
                 }
             )
+    return checks
+
+
+def gold_checks(inp: Inputs, reference, tokens: int = 8) -> list[dict[str, Any]]:
+    """TP1 against ``DetGemmTreeReferenceOp`` for the first ``tokens`` rows.
+
+    Covers forward outputs and input gradients. Weight gradients reduce over every token, and
+    the scalar reference is too slow for that at Muse shapes.
+    """
+
+    gold = tct.reference_tree_linear
+    checks: list[dict[str, Any]] = []
+    for name in ROW_NAMES:
+        x, w, g = inp.inputs[name][:tokens], inp.weights[name], inp.grads[name][:tokens]
+        out, gx, _ = reference["row"][name]
+        _eq(checks, f"TP1 {name} forward vs gold", out[:tokens], gold(x, w))
+        _eq(checks, f"TP1 {name} grad_input vs gold", gx[:tokens], gold(g, w.t()))
+    x = inp.hidden[:tokens]
+    for group, names in tct.MUSE_COLUMN_GROUPS.items():
+        outs, gx, _ = reference["group"][group]
+        for n, o in zip(names, outs, strict=True):
+            _eq(checks, f"TP1 {n} forward vs gold", o[:tokens], gold(x, inp.weights[n]))
+        lanes = [gold(inp.grads[n][:tokens], inp.weights[n].t()) for n in names]
+        total = lanes[0]
+        for lane in lanes[1:]:
+            total = total + lane
+        _eq(checks, f"TP1 {group} group grad_input vs gold", gx[:tokens], total)
     return checks
 
 
@@ -278,14 +311,14 @@ def run(rank: int, world: int, args) -> int:
     )
     if device.type == "cuda":
         torch.cuda.set_device(device)
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
     specs = _specs(args.shapes)
     inp = Inputs(specs, args.tokens, device, args.seed)
     reference = tp1_reference(inp)
     report: dict[str, Any] = {"checks": [], "bench": [], "provenance": {}}
     if rank == 0:
         report["checks"] += tp1_checks(inp, reference)
+        if device.type == "cuda":
+            report["checks"] += gold_checks(inp, reference)
     for tp in args.tp:
         if tp > world:
             raise SystemExit(f"TP{tp} needs {tp} ranks, launched {world}")
@@ -296,7 +329,9 @@ def run(rank: int, world: int, args) -> int:
             )
             checks = check_tp(inp, tp, rank, collective, reference)
             report["checks"] += [dict(c, rank=rank) for c in checks]
-            report["provenance"][f"TP{tp}"] = tct.tp_canonical_provenance(collective)
+            report["provenance"][f"TP{tp}"] = tct.tp_canonical_provenance(
+                collective, specs=list(specs.values()), device=device
+            )
             if args.bench:
                 bench = bench_tp(inp, tp, rank, group, collective, device, args.iters)
                 if rank == 0:
@@ -377,7 +412,7 @@ def run_threads(args) -> int:
                 collective = ThreadedBalancedTreeCollective(shared, rank)
                 results[rank] = (
                     check_tp(inp, tp, rank, collective, reference),
-                    tct.tp_canonical_provenance(collective),
+                    tct.tp_canonical_provenance(collective, specs=list(inp.specs.values())),
                 )
             except BaseException as exc:  # surface the failure, unblock the peers
                 shared["barrier"].abort()
