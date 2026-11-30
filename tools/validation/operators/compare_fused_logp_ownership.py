@@ -71,6 +71,9 @@ def main():
                     x = x[..., ::2]
                 labels = torch.randint(shape[-1], shape[:-1], device="cuda", dtype=torch.int32)
                 upstream = torch.randn(shape[:-1], device="cuda", dtype=dtype)
+                # Space out the target scores so row mix-ups exceed the reference tolerance.
+                rows = torch.arange(labels.numel(), device=x.device).reshape(labels.shape)
+                x.scatter_(-1, labels.long().unsqueeze(-1), (-2 * rows).to(dtype).unsqueeze(-1))
                 outputs, gradients = [], []
                 for op in (old, new):
                     logits = x.detach().requires_grad_()
@@ -99,7 +102,12 @@ def main():
                     atol=tolerance,
                     rtol=tolerance,
                 )
-                indices = torch.tensor([0], device="cuda", dtype=torch.int32)
+                row_indices = [labels.numel() - 1, 1, 3] if labels.numel() == 6 else [1, 0]
+                indices = torch.tensor(row_indices, device="cuda", dtype=torch.int32)
+                selected = torch.zeros_like(labels, dtype=torch.bool).view(-1)
+                selected[indices.long()] = True
+                selected = selected.view_as(labels)
+                case["row_indices"] = row_indices
                 variant_hashes = {}
                 for method in (
                     "apply_fp32",
@@ -111,17 +119,31 @@ def main():
                     "online_indexed_out",
                     "online_indexed_fp32",
                 ):
+                    indexed = "indexed" in method
+                    uses_output = method.endswith("out")
                     results = []
                     for op in (old, new):
-                        call_args = [indices] if "indexed" in method else []
-                        if method.endswith("out"):
+                        call_args = [indices] if indexed else []
+                        if uses_output:
                             output = torch.full(shape[:-1], 123.0, device="cuda", dtype=dtype)
                             call_args.append(output)
                         result = getattr(op, method)(x, labels, *call_args)
-                        if method.endswith("out"):
+                        if uses_output:
                             assert result.data_ptr() == output.data_ptr()
                         results.append(result)
-                    variant_hashes[method] = compare(results[1], results[0])
+                    actual, expected = results[1], results[0]
+                    assert actual.shape == labels.shape
+                    assert actual.dtype == (dtype if uses_output else torch.float32)
+                    variant_hashes[method] = compare(actual, expected)
+                    if indexed:
+                        torch.testing.assert_close(
+                            actual[selected].float(),
+                            reference[selected].to(actual.dtype).float(),
+                            atol=tolerance,
+                            rtol=tolerance,
+                        )
+                        inactive_value = 123.0 if uses_output else 0.0
+                        assert (actual[~selected] == inactive_value).all(), method
                 case["variant_sha256"] = variant_hashes
                 cases.append(case)
     torch.cuda.synchronize()

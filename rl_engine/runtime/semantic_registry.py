@@ -489,6 +489,7 @@ def implementation_fingerprint(
     callable identities additionally make in-process replacements observable.
     Instances may declare ``_implementation_source_modules`` for shared helpers
     reached through delegation rather than cross-module entry points.
+    The declaration is a module name or a sequence of non-empty module names.
     """
 
     factory = _load_factory(implementation)
@@ -496,7 +497,19 @@ def implementation_fingerprint(
     runtime_entrypoints = {}
     entrypoint_modules: set[str] = set()
     if instance is not None:
-        entrypoint_modules.update(getattr(instance, "_implementation_source_modules", ()))
+        declared_modules = getattr(instance, "_implementation_source_modules", ())
+        if isinstance(declared_modules, str):
+            declared_modules = (declared_modules,)
+        if (
+            not isinstance(declared_modules, Sequence)
+            or isinstance(declared_modules, (bytes, bytearray))
+            or any(not isinstance(name, str) or not name for name in declared_modules)
+        ):
+            raise TypeError(
+                "_implementation_source_modules must be a non-empty module name "
+                "or a sequence of non-empty module names"
+            )
+        entrypoint_modules.update(declared_modules)
         for name in sorted(set(entrypoints)):
             value = getattr(instance, name, None)
             if callable(value):

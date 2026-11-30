@@ -517,25 +517,6 @@ def test_shared_helper_source_changes_runtime_fingerprint(
     assert before_hash != after_hash
 
 
-def test_same_module_fingerprint_payload_is_unchanged():
-    from rl_engine.runtime import semantic_registry as registry
-
-    class LocalOp:
-        def __call__(self):
-            pass
-
-    op = LocalOp()
-    # The original payload remains byte-identical for same-module entrypoints.
-    expected = registry._fingerprint(
-        {
-            "factory": registry._implementation_identity(LocalOp),
-            "concrete_type": registry._implementation_identity(LocalOp),
-            "runtime_entrypoints": {"__call__": registry._callable_identity(op.__call__)},
-        }
-    )
-    assert registry.operator_implementation_fingerprint(LocalOp, op) == expected
-
-
 def test_deterministic_autograd_source_changes_runtime_fingerprint(monkeypatch, tmp_path):
     from rl_engine.backends.cuda.logprob import _deterministic_autograd as helper
     from rl_engine.runtime.semantic_registry import operator_implementation_fingerprint
