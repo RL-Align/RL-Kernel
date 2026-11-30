@@ -172,18 +172,26 @@ class _RowParallel(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        """``dX`` from this rank's weight shard; ``dW`` sweeps every CP rank's rows."""
+        """``dX`` from this rank's weight shard; ``dW`` sweeps every CP rank's rows.
+
+        A gradient autograd does not ask for (a frozen weight) is not computed, nor are the
+        rows gathered for it; the gradients it asks for are unchanged."""
         x, w = ctx.saved_tensors
+        need_x, need_w = ctx.needs_input_grad[:2]
         if ctx.scatter:  # sequence-parallel: the rows of dY are sharded; gather them (exact)
             grad = ctx.collective.all_gather(grad.contiguous())
         grad = grad.contiguous()
-        dx = fx.gemm(grad, w)  # reduction over N: independent of the shard
+        dx = fx.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
         # reduction over tokens: with CP the rows of every CP rank, so the token sweep is the
         # unsharded one (each CP rank computes the same dW; no partial sums are merged)
-        dw = fx.gemm(
-            _cp_rows(grad, ctx.cp_shard, ctx.cp_group),
-            _cp_rows(x, ctx.cp_shard, ctx.cp_group),
-            a_t=True,
+        dw = (
+            fx.gemm(
+                _cp_rows(grad, ctx.cp_shard, ctx.cp_group),
+                _cp_rows(x, ctx.cp_shard, ctx.cp_group),
+                a_t=True,
+            )
+            if need_w
+            else None
         )
         return dx, dw, None, None, None, None, None
 
@@ -247,10 +255,15 @@ class _ColumnParallel(torch.autograd.Function):
                 else ctx.collective.all_reduce(partial)
             )
         dx = partial.to(x.dtype)
-        rows_x = _cp_rows(full_x, ctx.cp_shard, ctx.cp_group)
+        need_w = ctx.needs_input_grad[7:]  # frozen weights: no dW, no row gathers for it
+        rows_x = _cp_rows(full_x, ctx.cp_shard, ctx.cp_group) if any(need_w) else None
         dws = tuple(
-            ctx.kernel(_cp_rows(grad, ctx.cp_shard, ctx.cp_group), rows_x, a_t=True)
-            for grad in grads
+            (
+                ctx.kernel(_cp_rows(grad, ctx.cp_shard, ctx.cp_group), rows_x, a_t=True)
+                if need
+                else None
+            )
+            for grad, need in zip(grads, need_w)
         )
         return (dx, None, None, None, None, None, None, *dws)
 
