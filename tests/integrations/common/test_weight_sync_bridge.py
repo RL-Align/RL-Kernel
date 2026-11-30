@@ -982,3 +982,242 @@ def test_cuda_vmm_driver_backend_prefers_env_libcuda(monkeypatch):
 
     assert bridge_module._CUDAVMMDriverBackend._find_libcuda(None) == "/custom/libcuda.so.1"
     assert calls == ["/custom/libcuda.so.1"]
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_strict_rollout_acknowledges_rejects_and_recovers(monkeypatch, atomic):
+    from rl_engine.integrations.common.weight_sync_identity import (
+        CrossTPWeightSyncCoordinator,
+        ShardSpec,
+        WeightSyncIdentityVerifier,
+        WeightSyncPolicy,
+    )
+    from rl_engine.integrations.engines.rollout.interface import RolloutExecutor
+
+    class Adapter:
+        supports_atomic_staging = atomic
+        params = None
+        staged = None
+        corrupt = False
+        corrupt_import = False
+
+        def _parameters(self, tensors):
+            if self.corrupt_import:
+                tensors["weight"].view(torch.int16)[0].bitwise_xor_(1)
+            params = torch.nn.Parameter(tensors["weight"].clone(), requires_grad=False)
+            if self.corrupt:
+                params.view(torch.int16)[0].bitwise_xor_(1)
+            return {"weight": params}
+
+        def stage_install(self, manifest, tensors):
+            self.staged = self._parameters(tensors)
+
+        def commit_staged(self, update_id):
+            self.params, self.staged = self.staged, None
+
+        def abort_staged(self, update_id):
+            self.staged = None
+
+        def install(self, manifest, tensors):
+            with pytest.raises(WeightUpdateRejectedError, match="during strict"):
+                executor.assert_sampling_allowed()
+            self.params = self._parameters(tensors)
+
+        def readback_installed_tensors(self, names=None):
+            return self.params if self.staged is None else self.staged
+
+        def release(self, update_id):
+            pass
+
+    bridge = LocalTensorCopyBridge()
+    policy = WeightSyncPolicy({"weight": ShardSpec((2,), "replicated")}, canonical_tp=1)
+    coordinator = CrossTPWeightSyncCoordinator(policy)
+    verifier = WeightSyncIdentityVerifier(policy)
+    adapter = Adapter()
+    executor = RolloutExecutor(
+        weight_bridge=bridge,
+        weight_install_adapter=adapter,
+        weight_sync_verifier=verifier,
+    )
+    monkeypatch.setattr(executor, "_prepare_kernels", lambda: None)
+
+    def publish(version):
+        return coordinator.publish(
+            {0: {"weight": torch.full((2,), version, dtype=torch.bfloat16)}},
+            {0: bridge},
+            rollout_tp=1,
+            weight_version=version,
+        )[0]
+
+    assert executor.weight_sync_provenance is None
+    first = publish(1)
+    executor.update_weights(first)
+    provenance = executor.weight_sync_provenance
+    assert provenance["readback_verified"] and provenance["all_ranks_agreed"]
+    assert provenance["rank"] == 0 and provenance["weight_version"] == 1
+    assert verifier.pinned_base_weight_hash == provenance["base_weight_hash"]
+    assert bridge.update_status(first.update_id) == "acknowledged"
+
+    for version, failure in [(2, "corrupt"), (3, "corrupt_import")]:
+        bad = publish(version)
+        setattr(adapter, failure, True)
+        with pytest.raises(WeightUpdateRejectedError, match="differs from trainer identity"):
+            executor.update_weights(bad)
+        setattr(adapter, failure, False)
+        assert bridge.update_status(bad.update_id) == "rejected"
+        assert executor.active_weight_version == 1
+        assert executor.weight_sync_provenance == provenance
+        assert executor.sampling_blocked is not atomic
+        if atomic:
+            assert executor.execute_rollout(torch.tensor([1]))["status"] == "success"
+            assert torch.equal(adapter.params["weight"], torch.ones(2, dtype=torch.bfloat16))
+        else:
+            assert executor.tainted_update_id == bad.update_id
+            with pytest.raises(WeightUpdateRejectedError, match="sampling blocked"):
+                executor.execute_rollout(torch.tensor([1]))
+            with pytest.raises(WeightUpdateRejectedError, match="sampling blocked"):
+                executor.generate_candidates("prompt")
+        executor.release_weight_update(bad.update_id)
+
+    clean = publish(4)
+    executor.update_weights(clean)
+    assert executor.weight_sync_provenance["weight_version"] == 4
+    assert not executor.sampling_blocked
+    assert executor.tainted_update_id is None
+    assert bridge.update_status(first.update_id) == "released"
+    executor.release_weights()
+    assert bridge.update_status(clean.update_id) == "released"
+    assert executor.weight_sync_provenance is None
+
+
+def test_rollout_refuses_strict_manifest_without_verifier():
+    from rl_engine.integrations.common.weight_sync_identity import (
+        CrossTPWeightSyncCoordinator,
+        ShardSpec,
+        WeightSyncPolicy,
+    )
+    from rl_engine.integrations.engines.rollout.interface import RolloutExecutor
+
+    bridge = LocalTensorCopyBridge()
+    policy = WeightSyncPolicy({"weight": ShardSpec((1,), "replicated")}, canonical_tp=1)
+    manifest = CrossTPWeightSyncCoordinator(policy).publish(
+        {0: {"weight": torch.ones(1, dtype=torch.bfloat16)}},
+        {0: bridge},
+        rollout_tp=1,
+        weight_version=1,
+    )[0]
+    with pytest.raises(WeightUpdateRejectedError, match="requires a weight-sync verifier"):
+        RolloutExecutor(weight_bridge=bridge).update_weights(manifest)
+    assert bridge.update_status(manifest.update_id) == "rejected"
+
+
+def test_revoke_first_acknowledgement_clears_active_update():
+    bridge = LocalTensorCopyBridge()
+    model = torch.nn.Linear(1, 1, bias=False)
+    first = bridge.publish(model, weight_version=1)
+    bridge.import_update(first)
+    bridge.acknowledge(first.update_id)
+    assert (bridge.active_weight_version, bridge.active_update_id) == (1, first.update_id)
+
+    bridge.revoke_acknowledgement(first.update_id, "acknowledgement lost")
+
+    assert bridge.update_status(first.update_id) == "rejected"
+    assert (bridge.active_weight_version, bridge.active_update_id) == (None, None)
+
+
+def test_revoke_acknowledgement_restores_previous_active_update():
+    bridge = LocalTensorCopyBridge()
+    model = torch.nn.Linear(1, 1, bias=False)
+    first = bridge.publish(model, weight_version=1)
+    bridge.import_update(first)
+    bridge.acknowledge(first.update_id)
+    second = bridge.publish(model, weight_version=2)
+    bridge.import_update(second)
+    bridge.prepare_acknowledgement(second.update_id)
+    assert bridge.update_status(second.update_id) == "imported"
+    bridge.acknowledge(second.update_id)
+
+    with pytest.raises(WeightUpdateRejectedError, match="cannot reject acknowledged"):
+        bridge.reject(second.update_id, "peer failed")
+    bridge.revoke_acknowledgement(second.update_id, "peer failed")
+    assert bridge.update_status(second.update_id) == "rejected"
+    assert (bridge.active_weight_version, bridge.active_update_id) == (1, first.update_id)
+    with pytest.raises(WeightUpdateRejectedError, match="was rejected"):
+        bridge.import_update(second)
+
+    third = bridge.publish(model, weight_version=3)
+    bridge.revoke_acknowledgement(third.update_id, "never acknowledged")
+    assert bridge.update_status(third.update_id) == "rejected"
+    assert bridge.active_update_id == first.update_id
+
+
+@pytest.mark.parametrize("transport", ["local-clone", "shared-memory"])
+def test_retract_publication_reopens_only_an_unseen_latest_version(transport):
+    bridge = make_weight_bridge(transport)
+    model = torch.nn.Linear(1, 1, bias=False)
+    first = bridge.publish(model, weight_version=7)
+    assert bridge.retract_publication(first.update_id)
+    assert bridge.update_status(first.update_id) == "released"
+    retry = bridge.publish(model, weight_version=7)
+
+    # Once a consumer has imported it, the version stays consumed.
+    bridge.import_update(retry)
+    assert not bridge.retract_publication(retry.update_id)
+    with pytest.raises(WeightManifestValidationError, match="must increase"):
+        bridge.publish(model, weight_version=7)
+
+    # Only the newest publication can reopen its version.
+    older = bridge.publish(model, weight_version=8)
+    newer = bridge.publish(model, weight_version=9)
+    assert not bridge.retract_publication(older.update_id)
+    assert bridge.retract_publication(newer.update_id)
+    with pytest.raises(WeightManifestValidationError, match="latest 8"):
+        bridge.publish(model, weight_version=8)
+    for update in (retry, older, bridge.publish(model, weight_version=9)):
+        bridge.release(update.update_id)
+
+
+def test_shared_memory_release_preserves_unlinked_segments_for_retry(monkeypatch):
+    from multiprocessing import shared_memory as mp_shared_memory
+
+    bridge = SharedMemoryTensorBridge(source_worker="trainer", source_rank=0)
+    model = torch.nn.Linear(2, 2, bias=True)
+    manifest = bridge.publish(model, weight_version=1)
+    segments = dict(bridge._shared_memory_segments[manifest.update_id])
+    assert len(segments) == 2
+
+    first_name, first_seg = next(iter(segments.items()))
+    second_name, second_seg = list(segments.items())[1]
+    first_shm_name = first_seg.name
+    second_shm_name = second_seg.name
+    orig_unlink = first_seg.unlink
+    calls = 0
+
+    def flaky_unlink() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("busy")
+        orig_unlink()
+
+    monkeypatch.setattr(first_seg, "unlink", flaky_unlink)
+
+    with pytest.raises(OSError, match="busy"):
+        bridge.release(manifest.update_id)
+
+    assert calls == 1
+    assert set(bridge._shared_memory_segments[manifest.update_id]) == {first_name}
+    assert second_name not in bridge._shared_memory_segments[manifest.update_id]
+    assert manifest.update_id in bridge._owned_shared_memory_update_ids
+
+    with pytest.raises(FileNotFoundError):
+        mp_shared_memory.SharedMemory(name=second_shm_name)
+
+    reopened = mp_shared_memory.SharedMemory(name=first_shm_name)
+    reopened.close()
+
+    bridge.release(manifest.update_id)
+    assert manifest.update_id not in bridge._shared_memory_segments
+    assert manifest.update_id not in bridge._owned_shared_memory_update_ids
+    with pytest.raises(FileNotFoundError):
+        mp_shared_memory.SharedMemory(name=first_shm_name)
