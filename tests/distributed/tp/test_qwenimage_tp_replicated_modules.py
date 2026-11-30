@@ -11,10 +11,10 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from benchmarks.operators.gemm.benchmark_tp_attn_out_bias_gemm import equal_bytes
 from rl_engine.backends.cuda.model_specific.qwenimage.replicated_modules import broadcast_condition
 from rl_engine.distributed import create_deterministic_collective
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_qkv import QKV_WORKLOADS, qkv_workload_rows
 from rl_engine.validation.fixtures.qwenimage_replicated import (
     MODULES,
@@ -56,7 +56,16 @@ def test_complete_small_precision_and_layouts(kind, dtype):
     for layout in ("reverse", "microbatch", "padding", "repeat"):
         a, dy, keys, cuts = replicated_layout(x, g, k, layout)
         actual = evaluate_replicated(kind, a, p, dy, keys, cuts)
-        assert all(equal_bytes(left, right) for left, right in zip(expected, actual)), layout
+        assert all(tensor_bytes_equal(left, right) for left, right in zip(expected, actual)), layout
+
+
+def test_condition_inference_without_session():
+    condition = torch.tensor([[1.0], [2.0]], requires_grad=True)
+    keys = torch.tensor([[1, 0], [-1, -1], [0, 1]])
+    with torch.no_grad():
+        value = broadcast_condition(condition, keys, parameter_id="condition")
+    assert not value.requires_grad
+    assert tensor_bytes_equal(value, condition.detach()[[1, 0, 0]])
 
 
 def test_condition_shared_consumers_and_padding():
@@ -74,7 +83,7 @@ def test_condition_shared_consumers_and_padding():
                 gs.append(grad * (use + 1))
             values.append(torch.autograd.grad(ys, c, gs)[0])
         session.validate_complete()
-    assert equal_bytes(values[0], values[1])
+    assert tensor_bytes_equal(values[0], values[1])
     assert torch.equal(values[0][1], torch.zeros(2))
 
 
@@ -105,7 +114,7 @@ def _worker(rank, world, directory):
                         expected = (gold[0][:, owned], gold[1][:, owned], gold[2])
                         c = collective
                     actual = evaluate_replicated(kind, a, p, dy, keys, cuts, collective=c)
-                    assert all(equal_bytes(v, w) for v, w in zip(actual, expected)), (
+                    assert all(tensor_bytes_equal(v, w) for v, w in zip(actual, expected)), (
                         rank,
                         kind,
                         layout,
@@ -114,7 +123,7 @@ def _worker(rank, world, directory):
                     checked += len(actual)
                 if kind != "block_norm":
                     # These complete gradients must not be summed over replicas.
-                    assert not equal_bytes(gold[-1], gold[-1] * world)
+                    assert not tensor_bytes_equal(gold[-1], gold[-1] * world)
             # All six model workloads, including sequential CFG as a call layout.
             for name in QKV_WORKLOADS:
                 for kind in MODULES:
@@ -147,7 +156,7 @@ def _worker(rank, world, directory):
                             expected = (gold[0][:, owned], gold[1][:, owned], gold[2])
                             c = collective
                         actual = evaluate_replicated(kind, aa, p, gg, kk, cc, collective=c)
-                        assert all(equal_bytes(v, w) for v, w in zip(actual, expected)), (
+                        assert all(tensor_bytes_equal(v, w) for v, w in zip(actual, expected)), (
                             rank,
                             kind,
                             name,
@@ -206,7 +215,7 @@ def test_noncontiguous_inputs_and_upstream(kind):
     actual = evaluate_replicated(
         kind, strided(x), tuple(strided(p) for p in parameters), strided(grad), keys, [(0, 17)]
     )
-    assert all(equal_bytes(a, b) for a, b in zip(expected, actual))
+    assert all(tensor_bytes_equal(a, b) for a, b in zip(expected, actual))
 
 
 @cuda
@@ -223,13 +232,13 @@ def test_frozen_leaves_and_inference(kind, frozen):
         y = module_forward(kind, x, parameters, keys)
         y.backward(grad)
     session.validate_complete()
-    assert x.grad is None if frozen == "input" else equal_bytes(x.grad, gold[1])
+    assert x.grad is None if frozen == "input" else tensor_bytes_equal(x.grad, gold[1])
     for p, expected in zip(parameters, gold[2:]):
-        assert p.grad is None if frozen == "parameters" else equal_bytes(p.grad, expected)
+        assert p.grad is None if frozen == "parameters" else tensor_bytes_equal(p.grad, expected)
     with torch.no_grad(), canonical_backward_session() as session:
         y = module_forward(kind, x, parameters, keys)
     session.validate_complete()
-    assert equal_bytes(y, gold[0])
+    assert tensor_bytes_equal(y, gold[0])
 
 
 @cuda
@@ -245,10 +254,10 @@ def test_qk_noncurrent_device():
         expected = evaluate_replicated("qk_norm", x, p, g, k, [(0, 7)])
         torch.cuda.set_device(0)
         actual = evaluate_replicated("qk_norm", x, p, g, k, [(0, 7)])
-        assert all(equal_bytes(a, b) for a, b in zip(expected, actual))
+        assert all(tensor_bytes_equal(a, b) for a, b in zip(expected, actual))
         with torch.no_grad():
             y = module_forward("qk_norm", x, p, k)
-        assert equal_bytes(y, expected[0])
+        assert tensor_bytes_equal(y, expected[0])
         assert torch.cuda.current_device() == 0
     finally:
         torch.cuda.set_device(original)
@@ -368,7 +377,7 @@ def check_tp_boundaries(rank, world, collective):
     local = shard(parameters)
     for layout in ("batched", "reverse", "microbatch"):
         actual = run(local, collective, layout)
-        assert all(equal_bytes(a, b) for a, b in zip(actual, expected)), (
+        assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected)), (
             "boundary",
             rank,
             world,
@@ -439,7 +448,7 @@ def test_original_silu_projection_arithmetic(dtype, chunks):
         actual = replicated_silu_projection(*leaves, logical_keys=keys, parameter_id="original")
         derivatives = torch.autograd.grad(actual, leaves, grad)
     session.validate_complete()
-    assert all(equal_bytes(a, b) for a, b in zip((actual, *derivatives), expected))
+    assert all(tensor_bytes_equal(a, b) for a, b in zip((actual, *derivatives), expected))
 
 
 @cuda
@@ -466,7 +475,7 @@ def test_distinct_stream_parameters_in_shared_session():
     session.validate_complete()
     for index, gold in enumerate(expected):
         actual = (ys[index], *derivatives[index * 3 : index * 3 + 3])
-        assert all(equal_bytes(a, b) for a, b in zip(actual, gold))
+        assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, gold))
 
 
 @cuda
@@ -495,7 +504,7 @@ def test_linear_dispatch_boundary_precision_and_layouts(dtype, rows):
     for layout in ("reverse", "microbatch", "padding", "repeat"):
         a, dy, k, cuts = replicated_layout(x, grad, keys, layout)
         actual = evaluate_replicated("image_input", a, parameters, dy, k, cuts)
-        assert all(equal_bytes(a, b) for a, b in zip(actual, expected)), (rows, layout)
+        assert all(tensor_bytes_equal(a, b) for a, b in zip(actual, expected)), (rows, layout)
 
 
 @cuda
@@ -511,8 +520,8 @@ def test_native_weight_tails_and_mixed_gradient_dtype(input_dtype, output_dtype)
     dw, db = _C.qwenimage_det_linear_backward_weight(grad, x, output_dtype, True)
     expected = grad.double().cpu().T @ x.double().cpu()
     expected_bias = grad.double().cpu().sum(0)
-    assert equal_bytes(dw.cpu(), expected.to(output_dtype))
-    assert equal_bytes(db.cpu(), expected_bias.to(output_dtype))
+    assert tensor_bytes_equal(dw.cpu(), expected.to(output_dtype))
+    assert tensor_bytes_equal(db.cpu(), expected_bias.to(output_dtype))
 
 
 @cuda
@@ -525,4 +534,4 @@ def test_native_empty_weight_keeps_bias_gradient(dtype):
     grad[0], grad[1], grad[2] = 1.0, 2**-24, -1.0
     dw, db = _C.qwenimage_det_linear_backward_weight(grad, x, dtype, True)
     assert dw.shape == (17, 0) and dw.dtype == dtype
-    assert equal_bytes(db.cpu(), grad.double().cpu().sum(0).to(dtype))
+    assert tensor_bytes_equal(db.cpu(), grad.double().cpu().sum(0).to(dtype))

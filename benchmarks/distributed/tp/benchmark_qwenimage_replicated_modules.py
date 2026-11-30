@@ -12,8 +12,9 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from benchmarks.operators.gemm.benchmark_tp_attn_out_bias_gemm import equal_bytes, measure
+from benchmarks.operators.gemm.benchmark_tp_attn_out_bias_gemm import measure
 from rl_engine.distributed import create_deterministic_collective
+from rl_engine.validation.common.bitwise import tensor_bytes_equal
 from rl_engine.validation.fixtures.qwenimage_qkv import QKV_WORKLOADS, qkv_workload_rows
 from rl_engine.validation.fixtures.qwenimage_replicated import (
     MODULES,
@@ -78,7 +79,7 @@ def main():
                     result = evaluate_replicated(
                         kind, x, parameters, grad, keys, cuts, collective=c
                     )
-                    assert all(equal_bytes(a, b) for a, b in zip(gold, result))
+                    assert all(tensor_bytes_equal(a, b) for a, b in zip(gold, result))
                     del result, gold
                     backends = ("cuda", "pytorch") if world == 1 else ("cuda",)
                     for backend in backends:

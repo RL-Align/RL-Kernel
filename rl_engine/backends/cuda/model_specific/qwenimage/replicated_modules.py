@@ -19,17 +19,24 @@ from rl_engine.ops.autograd.canonical_backward import active_session
 from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32, rmsnorm_dweight_rows_fp32
 
 
-def _session(keys, parameter_id, rows, device):
+def _session(parameter_id):
     session = active_session()
     if session is None:
         raise RuntimeError("replicated parameter gradients require a canonical backward session")
     if not isinstance(parameter_id, str) or not parameter_id:
         raise ValueError("parameter_id must be a nonempty string")
+    return session
+
+
+def _validate_keys(keys, device, rows=None):
     if keys is None or keys.ndim != 2 or keys.shape[1] not in (2, 3):
         raise ValueError("logical_keys must have two or three columns")
-    if keys.dtype != torch.int64 or keys.device != device or keys.shape[0] != rows:
+    if (
+        keys.dtype != torch.int64
+        or keys.device != device
+        or (rows is not None and keys.shape[0] != rows)
+    ):
         raise ValueError("logical_keys must be int64 with one row per input on the same device")
-    return session
 
 
 class _Linear(torch.autograd.Function):
@@ -47,7 +54,8 @@ class _Linear(torch.autograd.Function):
         ctx.ids = [str(parameter_id) + suffix for suffix in (".weight", ".bias")]
         ctx.slots = {}
         if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-            ctx.session = _session(keys, parameter_id, x.shape[0], x.device)
+            _validate_keys(keys, x.device, x.shape[0])
+            ctx.session = _session(parameter_id)
             for index in (1, 2):
                 if ctx.needs_input_grad[index]:
                     ctx.slots[index] = ctx.session.register(ctx.ids[index - 1], keys)
@@ -148,7 +156,7 @@ class _Broadcast(torch.autograd.Function):
         ctx.shape = condition.shape
         ctx.dtype = condition.dtype
         ctx.parameter_id = parameter_id
-        ctx.session = _session(keys, parameter_id, keys.shape[0], condition.device)
+        ctx.session = _session(parameter_id)
         ctx.slot = ctx.session.register(parameter_id, keys)
         return condition.index_select(0, keys[:, 0].clamp_min(0))
 
@@ -180,11 +188,8 @@ def broadcast_condition(condition, logical_keys, *, parameter_id):
     """
     if condition.ndim != 2 or condition.shape[0] < 1:
         raise ValueError("condition must be a nonempty matrix")
-    if logical_keys is None or logical_keys.ndim != 2:
-        raise ValueError("logical_keys must be a matrix")
-    _session(logical_keys, parameter_id, logical_keys.shape[0], condition.device)
-    valid = logical_keys[:, 0] >= 0
-    if torch.any(logical_keys[valid, 0] >= condition.shape[0]):
+    _validate_keys(logical_keys, condition.device)
+    if torch.any(logical_keys[:, 0] >= condition.shape[0]):
         raise ValueError("logical sample index exceeds condition batch")
     if not condition.requires_grad or not torch.is_grad_enabled():
         return condition.index_select(0, logical_keys[:, 0].clamp_min(0))
@@ -212,7 +217,6 @@ class _QKNorm(torch.autograd.Function):
         ctx.collective = collective
         ctx.shape = x.shape
         if ctx.needs_input_grad[1]:
-            ctx.session = _session(keys, parameter_id, x.shape[0], x.device)
             ctx.parameter_id = parameter_id
             ctx.slot = ctx.session.register(parameter_id, _head_keys(keys, local_heads * world))
         return y.reshape_as(x)
@@ -282,7 +286,8 @@ def replicated_qk_rmsnorm(x, weight, *, logical_keys, parameter_id, collective=N
             return _C.rmsnorm_forward(x.reshape(-1, 128).contiguous(), aligned(weight), 1e-6)[
                 0
             ].reshape_as(x)
-    session = _session(logical_keys, parameter_id, x.shape[0], x.device)
+    _validate_keys(logical_keys, x.device, x.shape[0])
+    session = _session(parameter_id)
     previous = None
     if collective is not None:
         if collective.device != x.device or collective.backend_id != "cuda_ipc_fixed_tree":
