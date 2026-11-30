@@ -976,15 +976,15 @@ def install_verified_weights(
 
     Acknowledgement is two-step: every rank first runs the bridge's
     acknowledgement checks, and only then do ranks acknowledge. If any rank's
-    acknowledgement still fails, ranks that already acknowledged revoke it, so
-    all bridges keep the previous version and reject the candidate.
+    acknowledgement still fails, every rank that attempted it asks its bridge
+    to revoke it. All bridges keep the previous version and reject the candidate.
     """
     atomic = bool(getattr(adapter, "supports_atomic_staging", False))
     staged = cast(AtomicWeightInstallAdapter, adapter)
     strict_bridge = cast(StrictWeightConsumer, bridge)
     update_id = manifest.update_id
     staging_started = False
-    acknowledged = False
+    acknowledge_attempted = False
     try:
         identity = verifier.validate_manifest(manifest, atomic_staging=atomic)
         with verifier.all_ranks("import strict weight update"):
@@ -1022,8 +1022,8 @@ def install_verified_weights(
                 staged.commit_staged(update_id)
                 staging_started = False
         with verifier.all_ranks("acknowledge verified weights"):
+            acknowledge_attempted = True
             strict_bridge.acknowledge(update_id)
-            acknowledged = True
     except WeightUpdateRejectedError as exc:
         if staging_started:
             try:
@@ -1031,7 +1031,7 @@ def install_verified_weights(
             except Exception:
                 logger.exception("Failed to abort staged weight update %s", update_id)
         try:
-            if acknowledged:
+            if acknowledge_attempted:
                 strict_bridge.revoke_acknowledgement(update_id, str(exc))
             else:
                 bridge.reject(update_id, str(exc))

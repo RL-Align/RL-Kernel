@@ -1111,6 +1111,20 @@ def test_rollout_refuses_strict_manifest_without_verifier():
     assert bridge.update_status(manifest.update_id) == "rejected"
 
 
+def test_revoke_first_acknowledgement_clears_active_update():
+    bridge = LocalTensorCopyBridge()
+    model = torch.nn.Linear(1, 1, bias=False)
+    first = bridge.publish(model, weight_version=1)
+    bridge.import_update(first)
+    bridge.acknowledge(first.update_id)
+    assert (bridge.active_weight_version, bridge.active_update_id) == (1, first.update_id)
+
+    bridge.revoke_acknowledgement(first.update_id, "acknowledgement lost")
+
+    assert bridge.update_status(first.update_id) == "rejected"
+    assert (bridge.active_weight_version, bridge.active_update_id) == (None, None)
+
+
 def test_revoke_acknowledgement_restores_previous_active_update():
     bridge = LocalTensorCopyBridge()
     model = torch.nn.Linear(1, 1, bias=False)

@@ -519,7 +519,7 @@ def test_stale_lora_scaling_with_identical_tensors_is_rejected(atomic):
         }
 
 
-@pytest.mark.parametrize("stage", ["prepare", "acknowledge"])
+@pytest.mark.parametrize("stage", ["prepare", "acknowledge", "post-acknowledge"])
 @pytest.mark.parametrize("atomic", [False, True], ids=["in-place", "atomic"])
 def test_one_rank_acknowledgement_failure_keeps_every_rank_consistent(monkeypatch, atomic, stage):
     _ThreadRanks(monkeypatch)
@@ -542,9 +542,11 @@ def test_one_rank_acknowledgement_failure_keeps_every_rank_consistent(monkeypatc
     original = getattr(bridges[1], method)
 
     def flaky(update_id):
-        if update_id == manifests[2][1].update_id:
-            raise RuntimeError("acknowledgement lost")
-        original(update_id)
+        if update_id != manifests[2][1].update_id:
+            return original(update_id)
+        if stage == "post-acknowledge":
+            original(update_id)
+        raise RuntimeError("acknowledgement lost")
 
     monkeypatch.setattr(bridges[1], method, flaky)
 
@@ -570,7 +572,7 @@ def test_one_rank_acknowledgement_failure_keeps_every_rank_consistent(monkeypatc
         assert bridge.update_status(v1) == "acknowledged"
         assert bridge.update_status(v2) == "rejected"
         # Atomic staging only swaps after every rank can acknowledge.
-        swapped = not atomic or stage == "acknowledge"
+        swapped = not atomic or stage != "prepare"
         assert executor.sampling_blocked is swapped
         assert executor.tainted_update_id == (v2 if swapped else None)
         if not swapped:
@@ -754,7 +756,7 @@ def _subgroup_worker(rank, rendezvous, world):
         dist.destroy_process_group()
 
 
-def test_gloo_subgroup_starting_at_nonzero_global_rank(tmp_path):
+def _require_gloo():
     if not dist.is_gloo_available():
         pytest.skip("requires the Gloo backend")
     try:
@@ -762,4 +764,80 @@ def test_gloo_subgroup_starting_at_nonzero_global_rank(tmp_path):
             pass
     except PermissionError:
         pytest.skip("Gloo requires IPv4 sockets, which are blocked in this environment")
+
+
+def test_gloo_subgroup_starting_at_nonzero_global_rank(tmp_path):
+    _require_gloo()
     mp.spawn(_subgroup_worker, nprocs=3, args=(tmp_path / "gloo-rendezvous", 3))
+
+
+def _gloo_weight_update_worker(rank, rendezvous, exercise):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous.as_uri(),
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=45),
+    )
+    publishers = {r: make_weight_bridge("shared-memory") for r in range(2)} if rank == 0 else {}
+    bridge = make_weight_bridge("shared-memory")
+    published = []
+    try:
+        base, _, policy = _golden()
+        if rank == 0:
+            coordinator = sync.CrossTPWeightSyncCoordinator(policy)
+            for version in (1, 2):
+                published.append(
+                    coordinator.publish({0: base}, publishers, weight_version=version, rollout_tp=2)
+                )
+        delivered = [published if rank == 0 else None]
+        dist.broadcast_object_list(delivered, src=0)
+        manifests = [update[rank] for update in delivered[0]]
+        executor = RolloutExecutor(
+            weight_bridge=bridge,
+            weight_install_adapter=_ParameterInstaller(rank, True, None),
+            weight_sync_verifier=sync.WeightSyncIdentityVerifier(policy, rollout_tp=2),
+        )
+        try:
+            exercise(rank, executor, *manifests)
+        finally:
+            for manifest in manifests:
+                bridge.release(manifest.update_id)
+        dist.barrier()
+    finally:
+        for update in published:
+            for target, manifest in update.items():
+                publishers[target].release(manifest.update_id)
+        dist.destroy_process_group()
+
+
+def _assert_gloo_lost_acknowledgement(rank, executor, first, second):
+    bridge = executor.bridge
+    executor.update_weights(first)
+    acknowledge = bridge.acknowledge
+
+    def lose_receipt(update_id):
+        acknowledge(update_id)
+        raise RuntimeError("acknowledgement lost")
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        if rank == 1:
+            monkeypatch.setattr(bridge, "acknowledge", lose_receipt)
+        with pytest.raises(WeightUpdateRejectedError, match="rank 1: RuntimeError"):
+            executor.update_weights(second)
+
+    assert executor.sampling_blocked
+    assert executor.active_weight_version == 1
+    assert executor.active_weight_update_id == first.update_id
+    assert (bridge.active_weight_version, bridge.active_update_id) == (1, first.update_id)
+    assert bridge.update_status(first.update_id) == "acknowledged"
+    assert bridge.update_status(second.update_id) == "rejected"
+
+
+def test_gloo_one_rank_loses_acknowledgement_after_applying_it(tmp_path):
+    _require_gloo()
+    mp.spawn(
+        _gloo_weight_update_worker,
+        nprocs=2,
+        args=(tmp_path / "gloo-rendezvous", _assert_gloo_lost_acknowledgement),
+    )
