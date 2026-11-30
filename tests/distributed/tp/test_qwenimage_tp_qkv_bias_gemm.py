@@ -87,6 +87,20 @@ def test_geometry_and_backend_rejections():
         module.collective_world(SimpleNamespace(world_size=2, rank=0, backend_id="nccl_all_reduce"))
 
 
+def test_failed_native_forward_leaves_no_canonical_slots(monkeypatch):
+    def fail(*args):
+        raise RuntimeError("forward failed")
+
+    monkeypatch.setattr(module, "_C", SimpleNamespace(qwenimage_det_linear_forward=fail))
+    x = torch.ones(1, 1)
+    with canonical_backward_session() as session:
+        with pytest.raises(RuntimeError, match="forward failed"):
+            module._TPQKV.apply(
+                x, torch.ones_like(x, requires_grad=True), None, keys_for(x), "qkv", None, None
+            )
+        session.validate_complete()
+
+
 def make_inputs(rows, dtype, seed=386):
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
@@ -416,6 +430,22 @@ def test_model_workloads_accuracy_and_bi(dtype, workload):
     _check_model_workload(workload, dtype, check_cpu=True)
 
 
+def check_backward_collective_order(collective):
+    x, weight, bias, grad = make_inputs(2, torch.float32)
+    rank, world = collective.rank, collective.world_size
+    local_weight, local_bias = shard_qkv_parameters(weight, bias, tp_world=world, tp_rank=rank)
+    owned = indices(world, rank, x.device)
+    expected = _C.qwenimage_det_linear_backward_input(grad, weight, x.dtype)
+    op = module.QwenImageTPQKVBiasGemmCudaOp(collective)
+    x.requires_grad_()
+    with canonical_backward_session():
+        outputs = [op(row, local_weight, local_bias) for row in x.split(1)]
+        for i, y in enumerate(outputs):
+            y.grad_fn._set_sequence_nr(1 + i if rank % 2 else 2 - i)
+        (actual,) = torch.autograd.grad(outputs, x, grad[:, owned].split(1))
+    assert tensor_bytes_equal(actual, expected)
+
+
 def _real_tp_worker(rank, world, init_method, result_queue):
     import torch.distributed as dist
 
@@ -433,6 +463,7 @@ def _real_tp_worker(rank, world, init_method, result_queue):
             timeout=timedelta(minutes=5),
         )
         with create_deterministic_collective(device=torch.device("cuda", rank)) as collective:
+            check_backward_collective_order(collective)
             for dtype in (torch.bfloat16, torch.float32):
                 for seed in (386, 387):
                     for rows in (1, 17, 129, 4096, 6032, 6889):

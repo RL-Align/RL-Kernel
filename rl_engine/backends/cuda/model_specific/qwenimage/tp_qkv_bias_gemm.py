@@ -37,12 +37,11 @@ def _require_qkv_extension():
 
 def _ordered_input_partials(gathered, tp_world):
     """Convert rank-major [Q_rank,K_rank,V_rank] chunks to global Q/K/V order."""
-    chunks = HIDDEN // _INPUT_CHUNK
-    rows = gathered.shape[1]
+    chunks, rows, width = gathered.shape
     return (
-        gathered.view(tp_world, 3, chunks // tp_world, rows, HIDDEN)
+        gathered.view(tp_world, 3, -1, rows, width)
         .permute(1, 0, 2, 3, 4)
-        .reshape(3 * chunks, rows, HIDDEN)
+        .reshape(chunks, rows, width)
         .contiguous()
     )
 
@@ -51,7 +50,7 @@ def _input_gradient(grad, weight, dtype, collective):
     world = collective_world(collective)
     rows_per_call = _INPUT_ROWS
     if world > 1:
-        bytes_per_row = (3 * HIDDEN // _INPUT_CHUNK // world) * HIDDEN * 4
+        bytes_per_row = (weight.size(0) // _INPUT_CHUNK) * weight.size(1) * 4
         rows_per_call = min(rows_per_call, collective.max_size_bytes // bytes_per_row)
         if rows_per_call < 1:
             raise ValueError("collective capacity cannot hold one row of QKV input partials")
@@ -68,7 +67,7 @@ def _input_gradient(grad, weight, dtype, collective):
 
 class _TPQKV(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, bias, logical_keys, parameter_id, collective):
+    def forward(ctx, x, weight, bias, logical_keys, parameter_id, collective, previous):
         ctx.save_for_backward(x, weight)
         ctx.collective = collective
         ctx.session = active_session()
@@ -79,11 +78,12 @@ class _TPQKV(torch.autograd.Function):
                 raise RuntimeError("trainable QKV parameters require a canonical backward session")
             if logical_keys is None or not isinstance(parameter_id, str) or not parameter_id:
                 raise ValueError("trainable QKV parameters require logical_keys and parameter_id")
-            if ctx.needs_input_grad[1]:
-                ctx.weight_slot = ctx.session.register(ctx.weight_id, logical_keys)
-            if ctx.needs_input_grad[2]:
-                ctx.bias_slot = ctx.session.register(ctx.bias_id, logical_keys)
-        return _C.qwenimage_det_linear_forward(x, weight, bias, 0, False)[0]
+        output = _C.qwenimage_det_linear_forward(x, weight, bias, 0, False)[0]
+        if ctx.needs_input_grad[1]:
+            ctx.weight_slot = ctx.session.register(ctx.weight_id, logical_keys)
+        if ctx.needs_input_grad[2]:
+            ctx.bias_slot = ctx.session.register(ctx.bias_id, logical_keys)
+        return output
 
     @staticmethod
     @once_differentiable
@@ -124,7 +124,7 @@ class _TPQKV(torch.autograd.Function):
                 impl=_CONTRACT,
                 family="cuda",
             )
-        return dx, dw, db, None, None, None
+        return dx, dw, db, None, None, None, None
 
 
 class QwenImageTPQKVBiasGemmCudaOp:
@@ -159,14 +159,21 @@ class QwenImageTPQKVBiasGemmCudaOp:
         bias = None if bias is None else aligned(bias)
         if not torch.is_grad_enabled():
             return _C.qwenimage_det_linear_forward(x, weight, bias, 0, False)[0]
-        return _TPQKV.apply(
+        session = active_session()
+        ordered = self.tp_world > 1 and x.requires_grad and session is not None
+        previous = session.collective_tails.get(self.collective) if ordered else None
+        output = _TPQKV.apply(
             x,
             weight,
             bias,
             logical_keys,
             parameter_id,
             self.collective,
+            previous,
         )
+        if ordered:
+            session.collective_tails[self.collective] = output
+        return output
 
     __call__ = forward
 

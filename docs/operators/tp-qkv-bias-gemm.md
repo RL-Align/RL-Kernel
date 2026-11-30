@@ -61,6 +61,10 @@ must remain open until all backward calls complete. `shard_qkv_parameters` is a
 setup helper for full weights; callers with correctly packed local weights can
 pass those weights directly.
 
+For graphs with several distributed QKV calls, wrap the forwards in one canonical
+backward session, including when only the inputs require gradients. The session
+orders their backward AllGathers across ranks.
+
 For inference, call under `torch.no_grad()`; keys and a session are unnecessary.
 For trainable parameters, use a stable parameter ID and logical keys on every
 call. All microbatch forwards for a backward graph must register in one session
