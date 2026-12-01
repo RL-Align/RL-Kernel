@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -128,6 +129,45 @@ else:
     else:
         assert "Validation produced no report; skipped plotting." in plot_log
         assert "simulated plot result" not in result.stdout
+
+
+def test_runbook_exits_2_with_a_message_when_nvcc_is_missing(tmp_path, monkeypatch):
+    system_path = os.pathsep.join(("/usr/bin", "/bin"))
+    if shutil.which("nvcc", path=system_path):
+        pytest.skip("nvcc is installed in a system directory")
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    calls = tmp_path / "calls.log"
+    stub = (
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"with open({str(calls)!r}, 'a') as log:\n"
+        "    log.write(' '.join([Path(sys.argv[0]).name, *sys.argv[1:]]) + '\\n')\n"
+        "if sys.argv[1:] == ['-']:\n"
+        "    sys.stdin.read()\n"
+    )
+    for name in ("python", "git"):
+        path = commands / name
+        path.write_text(stub)
+        path.chmod(0o755)
+    result_dir = tmp_path / "evidence"
+    monkeypatch.setenv("PATH", str(commands) + os.pathsep + system_path)
+    monkeypatch.setenv("CUDA_HOME", str(tmp_path / "no-cuda-toolkit"))
+    monkeypatch.setenv("H3_RESULT_DIR", str(result_dir))
+    result = subprocess.run(
+        ["bash", str(ROOT / "ci/scripts/run_h3_down_h100.sh"), "smoke"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert (
+        f"nvcc not found on PATH or in {tmp_path / 'no-cuda-toolkit'}/bin; "
+        "set CUDA_HOME to a CUDA 12.4 toolkit"
+    ) in result.stderr
+    assert not (result_dir / "nvcc.txt").exists()
+    assert "pytest" not in calls.read_text()
 
 
 @pytest.mark.parametrize("via_symlink", [False, True])

@@ -30,6 +30,10 @@ if ! command -v nvcc >/dev/null 2>&1 && [[ -x "${CUDA_HOME:-/usr/local/cuda}/bin
     export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
     export PATH="$CUDA_HOME/bin:$PATH"
 fi
+if ! command -v nvcc >/dev/null 2>&1; then
+    echo "nvcc not found on PATH or in ${CUDA_HOME:-/usr/local/cuda}/bin; set CUDA_HOME to a CUDA 12.4 toolkit" >&2
+    exit 2
+fi
 # BuildExtension's explicit 90a flags cover the TMA path; do not add plain compute_90 PTX.
 unset TORCH_CUDA_ARCH_LIST
 
