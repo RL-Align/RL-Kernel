@@ -825,17 +825,10 @@ class LinearLogpWrapper:
         global_vocab_size: int,
         real_vocab_size: int,
     ) -> None:
-        if (
-            global_vocab_size != local_vocab * world
-            or vocab_start_index != rank * local_vocab
-        ):
-            raise ValueError(
-                "reused rollout LM-head logits must use equal rank-ordered TP shards"
-            )
+        if global_vocab_size != local_vocab * world or vocab_start_index != rank * local_vocab:
+            raise ValueError("reused rollout LM-head logits must use equal rank-ordered TP shards")
         if not 0 < real_vocab_size <= global_vocab_size:
-            raise ValueError(
-                "real_vocab_size must be within the padded global vocabulary"
-            )
+            raise ValueError("real_vocab_size must be within the padded global vocabulary")
 
     def from_local_logits(
         self,
@@ -969,9 +962,9 @@ class LinearLogpWrapper:
         if not local_logits.is_cuda:
             raise RuntimeError("strict reused LM-head logits require CUDA/ROCm")
         if torch.version.hip is not None:
-            if replay_ids.shape != replay_logprobs.shape or replay_ids.size(
+            if replay_ids.shape != replay_logprobs.shape or replay_ids.size(0) != local_logits.size(
                 0
-            ) != local_logits.size(0):
+            ):
                 raise ValueError("top-p support must match the local-logit rows")
             # The sampler transports every retained ID. Integer accumulation
             # preserves membership when the sampled token also appears in topk.
@@ -999,25 +992,17 @@ class LinearLogpWrapper:
             return result
         rank, world = self._tp_coordinates(tp_group)
         if tp_group is None or world <= 1:
-            raise ValueError(
-                "reused rollout LM-head logits require a multi-rank TP group"
-            )
+            raise ValueError("reused rollout LM-head logits require a multi-rank TP group")
         local_vocab = int(local_logits.size(1))
         requested_global = int(global_vocab_size)
         if requested_global != local_vocab * world:
             raise ValueError("reused rollout LM-head logits must use equal TP shards")
         if int(vocab_start_index) != rank * local_vocab:
-            raise ValueError(
-                "reused rollout LM-head logits use a wrong TP shard offset"
-            )
+            raise ValueError("reused rollout LM-head logits use a wrong TP shard offset")
         real = int(real_vocab_size)
         if not 0 < real <= requested_global:
-            raise ValueError(
-                "real_vocab_size must be within the padded global vocabulary"
-            )
-        self._validate_targets(
-            target_ids, rows=local_logits.size(0), real_vocab_size=real
-        )
+            raise ValueError("real_vocab_size must be within the padded global vocabulary")
+        self._validate_targets(target_ids, rows=local_logits.size(0), real_vocab_size=real)
         temperature_tensor = self._temperature_tensor(
             temperature, rows=local_logits.size(0), device=local_logits.device
         )

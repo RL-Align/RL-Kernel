@@ -118,6 +118,8 @@ def _lm_head_embedding_class():
 
 
 def _baseline_main(worktree, output, rendezvous):
+    from vllm.v1.sample.sampler import Sampler
+
     import rl_engine
     from rl_engine.backends.extension import _C
     from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
@@ -136,7 +138,6 @@ def _baseline_main(worktree, output, rendezvous):
         _provider_impl,
     )
     from rl_engine.runtime.plan import IntegrationPlan
-    from vllm.v1.sample.sampler import Sampler
 
     assert Path(rl_engine.__file__).resolve().is_relative_to(worktree)
     assert _C is not None
@@ -453,6 +454,8 @@ def _exercise_compute(framework, selected, integration, hidden, rand, monkeypatc
 
 
 def _exercise_logp(framework, integration, hidden, weight, monkeypatch):
+    from vllm.v1.sample.sampler import Sampler
+
     from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
     from rl_engine.integrations.engines.rollout.vllm import operators as vops
     from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
@@ -462,7 +465,6 @@ def _exercise_logp(framework, integration, hidden, weight, monkeypatch):
         _provider_impl,
     )
     from rl_engine.runtime.groups import OperatorGroup
-    from vllm.v1.sample.sampler import Sampler
 
     g5 = integration.plan.group_enabled(OperatorGroup.G5)
     if g5:

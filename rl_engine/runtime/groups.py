@@ -36,12 +36,10 @@ class ModelFamily(str, Enum):
 G1, G2, G3, G4, G5, G6, G7 = OperatorGroup
 DENSE_GROUPS = frozenset({G1, G2, G3, G4, G5})
 MOE_GROUPS = DENSE_GROUPS | {G6, G7}
-MODEL_GROUPS = MappingProxyType(
-    {ModelFamily.DENSE: DENSE_GROUPS, ModelFamily.MOE: MOE_GROUPS}
-)
+MODEL_GROUPS = MappingProxyType({ModelFamily.DENSE: DENSE_GROUPS, ModelFamily.MOE: MOE_GROUPS})
 GROUP_DEPENDENCIES = MappingProxyType({G5: frozenset({G2})})
-GROUP_PRESETS: Mapping[str, tuple[ModelFamily, frozenset[OperatorGroup]]] = (
-    MappingProxyType({"dense-no-g5": (ModelFamily.DENSE, DENSE_GROUPS - {G5})})
+GROUP_PRESETS: Mapping[str, tuple[ModelFamily, frozenset[OperatorGroup]]] = MappingProxyType(
+    {"dense-no-g5": (ModelFamily.DENSE, DENSE_GROUPS - {G5})}
 )
 
 
@@ -71,9 +69,7 @@ def validate_group_selection(
     allowed = MODEL_GROUPS[family]
     outside = selected - allowed
     if outside:
-        raise ValueError(
-            f"{family.value} does not support {', '.join(sorted(outside))}"
-        )
+        raise ValueError(f"{family.value} does not support {', '.join(sorted(outside))}")
     for group, prerequisites in GROUP_DEPENDENCIES.items():
         for required in sorted(prerequisites - selected):
             if group in selected:
@@ -86,17 +82,11 @@ def validate_group_selection(
             raise ValueError(f"{mode.value} requires all groups disabled")
     elif mode is RLKernelMode.RELAXED:
         if not selected:
-            raise ValueError(
-                "relaxed requires enabled groups; use off for the empty set"
-            )
+            raise ValueError("relaxed requires enabled groups; use off for the empty set")
         if selected == allowed:
-            raise ValueError(
-                "relaxed requires a proper subset; use strict for all groups"
-            )
+            raise ValueError("relaxed requires a proper subset; use strict for all groups")
     else:
-        raise ValueError(
-            f"{mode.value} is a legacy mode and does not select operator groups"
-        )
+        raise ValueError(f"{mode.value} is a legacy mode and does not select operator groups")
     return selected
 
 
@@ -117,8 +107,7 @@ class GroupSwitchPlan:
         )
         if self.preset is not None and (
             self.mode is not RLKernelMode.RELAXED
-            or GROUP_PRESETS.get(self.preset)
-            != (self.model_family, self.enabled_groups)
+            or GROUP_PRESETS.get(self.preset) != (self.model_family, self.enabled_groups)
         ):
             raise ValueError(f"invalid group selection for preset {self.preset!r}")
 
@@ -135,9 +124,7 @@ class GroupSwitchPlan:
         family = ModelFamily(model_family)
         if groups_override is not None:
             if mode is RLKernelMode.STRICT or preset is not None:
-                raise ValueError(
-                    "groups_override is incompatible with strict or a named preset"
-                )
+                raise ValueError("groups_override is incompatible with strict or a named preset")
             selected = _parse_groups(groups_override)
         elif preset is not None:
             if preset not in GROUP_PRESETS:

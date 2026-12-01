@@ -25,10 +25,7 @@ from rl_engine.contracts.operators.logprob import (
     ReductionSpec,
     ShardingSpec,
 )
-from rl_engine.reference.logprob.vocab_parallel_logp import (
-    BACKEND_ID,
-    DEFAULT_NUM_VOCAB_TILES,
-)
+from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID, DEFAULT_NUM_VOCAB_TILES
 from rl_engine.runtime.groups import OperatorGroup
 from rl_engine.runtime.plan import integration_plan_from_environment
 from rl_engine.runtime.registry import kernel_registry
@@ -283,15 +280,11 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
     projection = getattr(context, "projection", None)
     partition = getattr(context, "vocab_partition", None)
     if strict and not isinstance(hidden, torch.Tensor):
-        raise RuntimeError(
-            "strict Vime linear_logp request is missing structural context"
-        )
+        raise RuntimeError("strict Vime linear_logp request is missing structural context")
     if linear_logp is None and strict and isinstance(hidden, torch.Tensor):
         linear_logp = _default_strict_linear_logp()
     if linear_logp is not None and isinstance(hidden, torch.Tensor):
-        if projection is None or not isinstance(
-            getattr(projection, "weight", None), torch.Tensor
-        ):
+        if projection is None or not isinstance(getattr(projection, "weight", None), torch.Tensor):
             raise RuntimeError("linear_logp context must expose projection.weight")
         if partition is None:
             raise RuntimeError("linear_logp context must expose vocab_partition")
@@ -324,9 +317,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         if materialized_local_logits:
             reuse_local_logits = True
         if keep_mask is not None and not reuse_local_logits:
-            raise RuntimeError(
-                "strict top-p replay requires reusable materialized local logits"
-            )
+            raise RuntimeError("strict top-p replay requires reusable materialized local logits")
         with_entropy = bool(getattr(request, "with_entropy", False))
         with_entropy_grad = bool(getattr(request, "with_entropy_grad", False))
         local_logits_temperature = _local_logits_temperature(request)
@@ -344,14 +335,10 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             if materialized_local_logits:
                 local_logits = request_logits
             if not isinstance(local_logits, torch.Tensor):
-                raise RuntimeError(
-                    "strict reusable LM-head context is missing local logits"
-                )
+                raise RuntimeError("strict reusable LM-head context is missing local logits")
             if keep_mask is not None:
                 if keep_mask.shape != local_logits.shape:
-                    raise RuntimeError(
-                        "strict top-p replay mask must match local logits"
-                    )
+                    raise RuntimeError("strict top-p replay mask must match local logits")
                 local_logits = local_logits.masked_fill(~keep_mask, float("-inf"))
             from_local_logits = getattr(linear_logp, "from_local_logits", None)
             if not callable(from_local_logits):
@@ -407,9 +394,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         entropy_provenance: dict[str, Any] = {}
         if fast_metric_entropy:
             if strict_lse is None:
-                raise RuntimeError(
-                    "metric-only entropy requires the strict local-logits LSE"
-                )
+                raise RuntimeError("metric-only entropy requires the strict local-logits LSE")
             entropy = _metric_entropy_from_strict_lse(
                 local_logits,
                 strict_lse,
@@ -479,9 +464,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             "hidden_shape": list(hidden.shape),
             "hidden_dtype": str(hidden.dtype).replace("torch.", ""),
             "target_shape": list(request.target_ids.shape),
-            "tp_world_size": int(
-                getattr(request, "metadata", {}).get("tp_world_size", 1)
-            ),
+            "tp_world_size": int(getattr(request, "metadata", {}).get("tp_world_size", 1)),
             "tp_rank": int(getattr(request, "metadata", {}).get("tp_rank", 0)),
             "cp_world_size": int(request.token_layout.world_size),
             "cp_rank": int(request.token_layout.rank),
@@ -508,13 +491,8 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
 
     contract, num_vocab_tiles = _contract_for_request(request)
     dispatch = kernel_registry.get_logprob_op(contract, requested_backend=BACKEND_ID)
-    if (
-        dispatch.provenance["actual_backend"] != BACKEND_ID
-        or dispatch.provenance["fallback"]
-    ):
-        raise RuntimeError(
-            "explicit WS2 backend dispatch changed during materialization"
-        )
+    if dispatch.provenance["actual_backend"] != BACKEND_ID or dispatch.provenance["fallback"]:
+        raise RuntimeError("explicit WS2 backend dispatch changed during materialization")
     if getattr(request, "with_entropy", False):
         logp, _lse, entropy = dispatch.op.apply_with_entropy(
             request.logits,
@@ -598,12 +576,8 @@ def provider(
     if integration is None:
         if plan.uses_group_routing:
             from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
-            from rl_engine.integrations.common.runtime import (
-                FrameworkOperatorIntegration,
-            )
-            from rl_engine.integrations.engines.train.megatron.operators import (
-                MegatronLogpOperator,
-            )
+            from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+            from rl_engine.integrations.engines.train.megatron.operators import MegatronLogpOperator
 
             operator = MegatronLogpOperator(
                 _provider_impl,

@@ -1569,8 +1569,11 @@ class VllmLogpOperator:
         )
 
     def _validate_before_sampling(
-        self, source_logits: torch.Tensor, context: Any,
-        sampling_temperature: Any, sampling_metadata: Any,
+        self,
+        source_logits: torch.Tensor,
+        context: Any,
+        sampling_temperature: Any,
+        sampling_metadata: Any,
     ) -> None:
         assert self._linear_logp is not None
         world, rank, tp_group = _vllm_tp_coordinates()

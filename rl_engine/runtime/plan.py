@@ -151,9 +151,7 @@ class IntegrationPlan:
         }
         return cls(
             {
-                module: operator_ablation_case(
-                    module, "R/R" if group in selected else "P/P"
-                )
+                module: operator_ablation_case(module, "R/R" if group in selected else "P/P")
                 for module, group in summary.items()
             },
             group_plan,
@@ -238,9 +236,7 @@ def integration_plan_from_environment() -> IntegrationPlan:
             selected = validate_group_selection(groups, resolved_mode, model_family)
             group_plan = GroupSwitchPlan(resolved_mode, model_family, selected, preset)
         if validated is not None and validated != str(group_plan.validated).lower():
-            raise ValueError(
-                "RL_KERNEL_GROUPS_VALIDATED conflicts with the group selection"
-            )
+            raise ValueError("RL_KERNEL_GROUPS_VALIDATED conflicts with the group selection")
         return IntegrationPlan._from_group_plan(group_plan)
 
     return IntegrationPlan.from_case_ids(
@@ -269,8 +265,7 @@ def configure_integration_environment(
             os.environ.pop(variable, None)
     else:
         values = (
-            ",".join(sorted(group.value for group in group_plan.enabled_groups))
-            or "none",
+            ",".join(sorted(group.value for group in group_plan.enabled_groups)) or "none",
             group_plan.mode.value,
             group_plan.model_family.value,
             group_plan.preset,
