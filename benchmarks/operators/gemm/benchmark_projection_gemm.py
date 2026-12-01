@@ -36,6 +36,15 @@ SHAPES = (
 P95_METHOD = "nearest-rank: sorted(samples)[ceil(0.95 * n) - 1], without interpolation"
 
 
+def benchmark_provenance() -> dict[str, str]:
+    """Collect Git metadata and the script hash from the benchmark's checkout."""
+    script = Path(__file__).resolve()
+    return {
+        **source_provenance(cwd=script.parent),
+        "benchmark_sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
+    }
+
+
 def p95_nearest_rank(samples: Sequence[float]) -> float:
     """Return empirical p95; with fewer than 20 samples this can be the maximum."""
     if not samples:
@@ -108,10 +117,9 @@ def main():
     extension = Path(_C.__file__)
     report = {
         "utc": datetime.now(timezone.utc).isoformat(),
-        **source_provenance(),
+        **benchmark_provenance(),
         "extension_sha256": hashlib.sha256(extension.read_bytes()).hexdigest(),
         "extension_path": str(extension.resolve()),
-        "benchmark_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "provenance_helper_sha256": hashlib.sha256(
             Path(source_provenance.__code__.co_filename).read_bytes()
         ).hexdigest(),

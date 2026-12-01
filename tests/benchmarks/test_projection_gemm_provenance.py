@@ -2,7 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import hashlib
+import runpy
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -41,6 +43,47 @@ def _foreign_git_locations(path):
 @pytest.fixture
 def repo(tmp_path):
     return _make_repo(tmp_path)
+
+
+def test_benchmark_provenance_uses_script_checkout_not_process_cwd(
+    repo, tmp_path_factory, monkeypatch
+):
+    from benchmarks.operators.gemm import benchmark_projection_gemm as benchmark
+
+    checkout_a, git_a = repo
+    checkout_b, git_b = _make_repo(tmp_path_factory.mktemp("checkout_b"))
+    relative_script = Path("benchmarks/operators/gemm/benchmark_projection_gemm.py")
+    script_bytes = Path(benchmark.__file__).read_bytes()
+    for checkout, git, label in ((checkout_a, git_a, "A"), (checkout_b, git_b, "B")):
+        script = checkout / relative_script
+        script.parent.mkdir(parents=True)
+        script.write_bytes(script_bytes + f"\n# Checkout {label}\n".encode())
+        git("add", ".")
+        git("commit", "-qm", f"checkout {label}")
+
+    # Distinct source states also expose Git tree/diff/status contamination.
+    (checkout_a / "rl_engine/operator.py").write_text("A staged\n")
+    git_a("add", "rl_engine")
+    (checkout_a / "csrc/kernel.cu").write_text("A unstaged\n")
+    expected = source_provenance(checkout_a)
+    assert expected["commit"] != source_provenance(checkout_b)["commit"]
+
+    monkeypatch.chdir(checkout_b)
+    # Load the actual script from A without invoking its CUDA benchmark main().
+    namespace = runpy.run_path(
+        str(checkout_a / relative_script), run_name="benchmarks.operators.gemm._checkout_a"
+    )
+    record = namespace["benchmark_provenance"]()
+    assert record["commit"] == expected["commit"]
+    assert {key: record[key] for key in expected} == expected
+    assert (
+        record["benchmark_sha256"]
+        == hashlib.sha256((checkout_a / relative_script).read_bytes()).hexdigest()
+    )
+    assert (
+        record["benchmark_sha256"]
+        != hashlib.sha256((checkout_b / relative_script).read_bytes()).hexdigest()
+    )
 
 
 def test_clean_revisions_have_distinct_committed_trees(repo):
