@@ -36,13 +36,12 @@ def _observed_phase(
 
 
 def _worker_dispatch(
-    source: str, readback: Mapping[str, Any], plan: Mapping[str, Any]
+    source: str, readback: Mapping[str, Any], cases: Mapping[str, Any]
 ) -> dict[str, Any]:
     target = readback.get("target")
     framework = readback.get("framework")
     operators = readback.get("operators", {})
     hooks = readback.get("installed_hooks", {})
-    cases = plan.get("cases", {})
     # The prototype writes separate RoPE first-call records with no generic hooks.
     rope_readback = readback.get("module") == "rope" and readback.get("role") in (
         "training",
@@ -113,16 +112,15 @@ def build_run_manifest(
     configuration = dict(configuration)
     if configuration.get("overrides"):
         configuration["validated"] = False
-    plan = configuration["integration_plan"]
+    cases = configuration["integration_plan"].get("cases", {})
     workers = [
-        _worker_dispatch(source, record, plan) for source, record in sorted(readbacks.items())
+        _worker_dispatch(source, record, cases) for source, record in sorted(readbacks.items())
     ]
     observed = {"training": set(), "rollout": set()}
     for worker in workers:
         target = worker["target"]
         if target in observed:
             observed[target].update(worker["operators"])
-    cases = plan.get("cases", {})
     missing_execution_by_target = {
         target: sorted(_requested_operators(cases, target) - operators)
         for target, operators in observed.items()
