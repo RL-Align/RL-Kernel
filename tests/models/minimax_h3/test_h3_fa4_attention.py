@@ -71,11 +71,37 @@ def test_the_rollout_grid_takes_the_actor_attention():
         om.tp_grid_from_group(None, 0, 1, attention="interim")
 
 
-def test_the_grid_report_names_the_fa4_build_only_for_fa4():
+def test_the_grid_report_names_the_fa4_build_only_for_fa4(monkeypatch):
+    from rl_engine.backends.cuda.attention.flash_attn import StrictFlashAttention4Core
     from rl_engine.validation.models import h3_parallel_model as pm
 
     assert pm._attention_readback("h3_full") is None
     assert pm._attention_readback("interim") is None
+
+    def fake_fa4(
+        q,
+        k,
+        v,
+        *,
+        softmax_scale=None,
+        causal=False,
+        num_splits=0,
+        pack_gqa=None,
+        deterministic=False,
+        return_lse=False,
+    ):
+        raise AssertionError("the readback must not run attention")
+
+    core = StrictFlashAttention4Core(_op=fake_fa4, _package_version="4.test")
+    monkeypatch.setattr(fa4, "_CORE", core)
+    assert pm._attention_readback("fa4") == {
+        "contract": "h3-fa4-deterministic-v1",
+        "backend": core.backend_id,
+        "api_source": "flash_attn.cute.interface",
+        "package_version": "4.test",
+        "num_splits": 1,
+        "deterministic_backward": True,
+    }
 
 
 # --- GPU -------------------------------------------------------------------------------------
