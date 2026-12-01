@@ -18,6 +18,7 @@ import torch
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
+from rl_engine.integrations.common.runtime import UnsupportedGroupPath
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
@@ -27,9 +28,13 @@ from rl_engine.integrations.engines.train.megatron.operators import (
     MegatronFFNOperator,
     MegatronLogpOperator,
     _fused_rms_norm_input,
+    _route_fused_rms_norm,
 )
 from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
-from rl_engine.runtime.plan import Implementation, IntegrationPlan
+from rl_engine.runtime.groups import OperatorGroup
+from rl_engine.runtime.plan import IntegrationPlan
+
+G1, G2, G3, G4, G5, _, _ = OperatorGroup
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_ATTENTION_PATCH_MARKER = "__rl_kernel_original_strict_attention_init__"
@@ -110,7 +115,7 @@ def _save_megatron_layer_diagnostic(
     else:
         raise RuntimeError("Megatron layer diagnostics require [S,B,H] or [T,H]")
     call_index = int(getattr(instance, "__rl_kernel_layer_diagnostic_call__", 0))
-    setattr(instance, "__rl_kernel_layer_diagnostic_call__", call_index + 1)
+    instance.__rl_kernel_layer_diagnostic_call__ = call_index + 1
     indices_cpu = _diagnostic_rows(int(input_rows.size(0)))
     indices = indices_cpu.to(device=input_rows.device)
     rank = _diagnostic_rank()
@@ -138,9 +143,7 @@ def _save_megatron_layer_diagnostic(
     torch.save(
         payload,
         output_dir
-        / (
-            f"megatron-pid{os.getpid()}-rank{rank:05d}-layer{layer:02d}-" f"call{call_index:08d}.pt"
-        ),
+        / (f"megatron-pid{os.getpid()}-rank{rank:05d}-layer{layer:02d}-call{call_index:08d}.pt"),
     )
 
 
@@ -320,17 +323,19 @@ def _apply_strict_rocm_rope(
     raise RuntimeError(f"strict ROCm RoPE expects 3-D or 4-D tensors, got {tensor.shape}")
 
 
-def _patch_strict_rocm_rope() -> None:
+def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> None:
     """Use one deterministic RoPE implementation for Megatron and vLLM."""
 
-    if torch.version.hip is None:
+    if torch.version.hip is None and integration is None:
         return
     attention_module = importlib.import_module("megatron.core.transformer.attention")
     if hasattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER):
         return
-    from rl_engine.backends.rocm.rope.rope import RocmDeterministicRoPEOp
+    operator = None
+    if torch.version.hip is not None:
+        from rl_engine.backends.rocm.rope.rope import RocmDeterministicRoPEOp
 
-    operator = RocmDeterministicRoPEOp()
+        operator = RocmDeterministicRoPEOp()
     original = attention_module.apply_rotary_pos_emb
 
     def strict_apply_rotary_pos_emb(
@@ -340,24 +345,37 @@ def _patch_strict_rocm_rope() -> None:
         cu_seqlens: torch.Tensor | None = None,
         mscale: float = 1.0,
         cp_group: Any = None,
+        **kwargs: Any,
     ) -> torch.Tensor:
-        if torch.version.hip is None:
-            return original(tensor, freqs, config, cu_seqlens, mscale, cp_group)
-        if bool(getattr(config, "rotary_interleaved", False)):
-            raise RuntimeError("strict ROCm RoPE requires non-interleaved Qwen3 layout")
-        if bool(getattr(config, "multi_latent_attention", False)) or float(mscale) != 1.0:
-            raise RuntimeError("strict ROCm RoPE does not support MLA or mscale != 1")
-        if freqs.ndim < 1 or int(freqs.shape[-1]) != int(tensor.shape[-1]):
-            raise RuntimeError(
-                "strict ROCm RoPE requires full-dimension frequency tensors: "
-                f"freqs={tuple(freqs.shape)}, tensor={tuple(tensor.shape)}"
+        def native():
+            return original(tensor, freqs, config, cu_seqlens, mscale, cp_group, **kwargs)
+
+        def aligned():
+            if bool(getattr(config, "rotary_interleaved", False)):
+                raise UnsupportedGroupPath("aligned RoPE requires non-interleaved Qwen3 layout")
+            if bool(getattr(config, "multi_latent_attention", False)) or float(mscale) != 1.0:
+                raise UnsupportedGroupPath("aligned RoPE does not support MLA or mscale != 1")
+            if operator is None:
+                # Megatron's CUDA Qwen layout matches vLLM's NeoX rotary operation.
+                return native()
+            if freqs.ndim < 1 or int(freqs.shape[-1]) != int(tensor.shape[-1]):
+                raise UnsupportedGroupPath("strict ROCm RoPE requires full-dimension frequencies")
+            positions = _strict_rocm_rope_positions(tensor, freqs, cu_seqlens, cp_group)
+            return _apply_strict_rocm_rope(tensor, positions, operator)
+
+        if integration is not None:
+            return integration.execute_group(
+                G1, "rope", aligned, native, backend="rlkernel.rope.aligned.v1"
             )
-        positions = _strict_rocm_rope_positions(tensor, freqs, cu_seqlens, cp_group)
-        return _apply_strict_rocm_rope(tensor, positions, operator)
+        return aligned() if operator is not None else native()
 
     strict_apply_rotary_pos_emb.__name__ = getattr(original, "__name__", "apply_rotary_pos_emb")
     setattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
-    setattr(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)
+    attention_module.apply_rotary_pos_emb = strict_apply_rotary_pos_emb
+    if integration is not None:
+        integration.record_group_hook(
+            G1, "rope", f"{attention_module.__name__}.apply_rotary_pos_emb"
+        )
 
 
 def _install_torch_dist_object_compatibility() -> None:
@@ -377,8 +395,8 @@ def _install_torch_dist_object_compatibility() -> None:
             normalized[key] = value
         return original(normalized, flat_mapping, rename_mapping)
 
-    setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)
-    setattr(strategy, "_replace_sharded_keys_with_state_dict_keys", wrapped)
+    wrapped.__rl_kernel_dcp_object_compatibility__ = True
+    strategy._replace_sharded_keys_with_state_dict_keys = wrapped
 
 
 class _DeterministicTensorParallelReduce(torch.autograd.Function):
@@ -458,6 +476,20 @@ def _tp_world_size(group: Any | None) -> int:
     ):
         return 1
     return int(torch.distributed.get_world_size(group=group))
+
+
+def _cp_world_size() -> int:
+    from megatron.core import parallel_state
+
+    return int(parallel_state.get_context_parallel_world_size())
+
+
+def _native_tp_mapping(name: str, value: torch.Tensor, group: Any | None) -> torch.Tensor:
+    if _tp_world_size(group) <= 1:
+        return value
+    from megatron.core.tensor_parallel import mappings
+
+    return getattr(mappings, name)(value, group=group)
 
 
 def _fixed_tree_collective(
@@ -567,6 +599,7 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
         tp_group: Any,
+        deterministic_collectives: bool = True,
     ) -> torch.Tensor:
         from rl_engine.ops.gemm.det_gemm import det_gemm_linear
 
@@ -587,7 +620,8 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
         ctx.bias_dtype = None if bias is None else bias.dtype
         ctx.has_bias = bias is not None
         ctx.tp_group = tp_group
-        ctx.cp_layout = canonical_cp.current_layout()
+        ctx.deterministic_collectives = deterministic_collectives
+        ctx.cp_layout = canonical_cp.current_layout() if deterministic_collectives else None
         if ctx.batch_major:
             return (
                 output_2d.reshape(input_value.shape[1], input_value.shape[0], weight.size(0))
@@ -599,6 +633,10 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_output: torch.Tensor):
         from rl_engine.backends.cuda.logprob.linear_logp import _deterministic_tp_all_reduce_
+        from rl_engine.ops.gemm.det_gemm import (
+            det_gemm_linear_input_gradient,
+            det_gemm_linear_weight_gradient,
+        )
 
         input_2d, weight = ctx.saved_tensors
         if ctx.batch_major:
@@ -609,10 +647,15 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
             raise TypeError("strict TP LM-head backward requires BF16 dlogits")
         grad_input = grad_weight = grad_bias = None
         if ctx.needs_input_grad[0]:
-            grad_input = _canonical_column_input_gradient(
-                dlogits, weight, _tp_world_size(ctx.tp_group)
-            )
-            _deterministic_tp_all_reduce_(grad_input, ctx.tp_group)
+            if ctx.deterministic_collectives:
+                grad_input = _canonical_column_input_gradient(
+                    dlogits, weight, _tp_world_size(ctx.tp_group)
+                )
+                _deterministic_tp_all_reduce_(grad_input, ctx.tp_group)
+            else:
+                grad_input = det_gemm_linear_input_gradient(dlogits, weight)
+                if _tp_world_size(ctx.tp_group) > 1:
+                    torch.distributed.all_reduce(grad_input, group=ctx.tp_group)
             if ctx.batch_major:
                 grad_input = (
                     grad_input.reshape(ctx.input_shape[1], ctx.input_shape[0], ctx.input_shape[2])
@@ -624,15 +667,20 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
             grad_input = grad_input.to(ctx.input_dtype)
         if ctx.needs_input_grad[1]:
             tp_world = _tp_world_size(ctx.tp_group)
-            grad_weight = canonical_cp.weight_gradient(
-                input_2d,
-                dlogits,
-                ctx.cp_layout,
-                chunks=int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world))) // tp_world,
-            ).to(ctx.weight_dtype)
+            if ctx.deterministic_collectives:
+                grad_weight = canonical_cp.weight_gradient(
+                    input_2d,
+                    dlogits,
+                    ctx.cp_layout,
+                    chunks=int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
+                    // tp_world,
+                )
+            else:
+                grad_weight = det_gemm_linear_weight_gradient(input_2d, dlogits)
+            grad_weight = grad_weight.to(ctx.weight_dtype)
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = dlogits.float().sum(dim=0).to(ctx.bias_dtype)
-        return grad_input, grad_weight, grad_bias, None
+        return (grad_input, grad_weight, grad_bias) + (None,) * (len(ctx.needs_input_grad) - 3)
 
 
 def _optional_class(path: str) -> type[Any] | None:
@@ -692,6 +740,9 @@ def _patch_strict_attention_projections(
     det_gemm: Any | None = None,
     copy_to_tp: Callable[[torch.Tensor], torch.Tensor] | None = None,
     reduce_from_tp: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    integration: MegatronIntegration | None = None,
+    use_strict_norm: bool = True,
+    deterministic_collectives: bool = True,
 ) -> None:
     """Use the shared deterministic GEMM for Megatron Attention projections."""
 
@@ -725,14 +776,13 @@ def _patch_strict_attention_projections(
             def linear(x, w):
                 return det_gemm(x, w.t().contiguous())
 
+        cp_layout = canonical_cp.current_layout() if deterministic_collectives else None
         output_2d = (
             _CanonicalColumnProjection.apply(input_2d, weight, linear, column_tp_world)
-            if column_tp_world is not None
+            if deterministic_collectives and column_tp_world is not None
             else (
-                canonical_cp.CPRowLinear.apply(
-                    input_2d, weight, linear, canonical_cp.current_layout()
-                )
-                if canonical_cp.current_layout() is not None
+                canonical_cp.CPRowLinear.apply(input_2d, weight, linear, cp_layout)
+                if cp_layout is not None
                 else linear(input_2d, weight)
             )
         )
@@ -747,6 +797,8 @@ def _patch_strict_attention_projections(
     ) -> torch.Tensor:
         """Use the configured canonical TP tree for row-parallel projection."""
 
+        if not deterministic_collectives:
+            return deterministic_projection(input_value, weight, bias)
         tp_world = _tp_world_size(_module_tp_group(module))
         canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
         if canonical_tp < tp_world or canonical_tp % tp_world:
@@ -799,6 +851,10 @@ def _patch_strict_attention_projections(
                 callback_backend(copy_to_tp),
             )
             return copy_to_tp(input_value)
+        if not deterministic_collectives:
+            return _native_tp_mapping(
+                "copy_to_tensor_model_parallel_region", input_value, _module_tp_group(module)
+            )
         collective = _fixed_tree_collective(module, input_value)
         record_collective_backend(
             core_attention,
@@ -819,13 +875,25 @@ def _patch_strict_attention_projections(
                 callback_backend(reduce_from_tp),
             )
             return reduce_from_tp(input_value)
+        if not deterministic_collectives:
+            return _native_tp_mapping(
+                "reduce_from_tensor_model_parallel_region", input_value, _module_tp_group(module)
+            )
         collective = _fixed_tree_collective(module, input_value)
         record_collective_backend(
             core_attention,
             _MEGATRON_TP_OUTPUT_PROJECTION_COLLECTIVE_ATTR,
             _collective_backend_id(collective),
         )
-        return _deterministic_reduce_from_tensor_model_parallel_region(input_value, collective)
+        output = _deterministic_reduce_from_tensor_model_parallel_region(input_value, collective)
+        if integration is not None:
+            integration.record_collective_execution(
+                "o_proj_collective",
+                tp_world=_tp_world_size(_module_tp_group(module)),
+                cp_world=_cp_world_size(),
+                backend=f"rlkernel.{_collective_backend_id(collective)}" if collective else "none",
+            )
+        return output
 
     def bind_collective_identity(module: Any, core_attention: Any, attribute: str) -> None:
         collective = _fixed_tree_collective(module)
@@ -851,10 +919,12 @@ def _patch_strict_attention_projections(
         if runtime_gather_output is not None:
             gather_output = bool(runtime_gather_output)
         if gather_output:
-            raise RuntimeError("strict Attention QKV does not support gathered column output")
+            raise UnsupportedGroupPath(
+                "strict Attention QKV does not support gathered column output"
+            )
         selected_weight = getattr(module, "weight", None) if weight is None else weight
         if not isinstance(selected_weight, torch.Tensor):
-            raise RuntimeError("strict Attention QKV requires an allocated weight")
+            raise UnsupportedGroupPath("strict Attention QKV requires an allocated weight")
         core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
         copied = strict_tp_copy(module, core_attention, input_value)
         skip_bias_add = bool(getattr(module, "skip_bias_add", False))
@@ -872,10 +942,14 @@ def _patch_strict_attention_projections(
         input_value: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not bool(getattr(module, "input_is_parallel", False)):
-            raise RuntimeError("strict Attention output projection requires TP-sharded input")
+            raise UnsupportedGroupPath(
+                "strict Attention output projection requires TP-sharded input"
+            )
         weight = getattr(module, "weight", None)
         if not isinstance(weight, torch.Tensor):
-            raise RuntimeError("strict Attention output projection requires an allocated weight")
+            raise UnsupportedGroupPath(
+                "strict Attention output projection requires an allocated weight"
+            )
         core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
         output = deterministic_output_projection(module, input_value, weight, None)
         output = strict_tp_reduce(module, core_attention, output)
@@ -887,40 +961,40 @@ def _patch_strict_attention_projections(
 
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         attention_init(instance, *args, **kwargs)
-        for norm_name in ("q_layernorm", "k_layernorm"):
-            norm = getattr(instance, norm_name, None)
-            if norm is not None:
-                norm._rlk_sharded_heads = True
+        if use_strict_norm:
+            _mark_attention_norms(instance)
         qkv = instance.linear_qkv
         projection = instance.linear_proj
         core_attention = getattr(instance, "core_attention", None)
-        if sequence_parallel_enabled(qkv) or sequence_parallel_enabled(projection):
+        sequence_parallel = sequence_parallel_enabled(qkv) or sequence_parallel_enabled(projection)
+        if sequence_parallel and integration is None:
             raise RuntimeError(
                 "strict Attention projection collectives do not support sequence parallelism"
             )
-        setattr(qkv, _STRICT_ATTENTION_PROJECTION_MARKER, "qkv")
-        setattr(projection, _STRICT_ATTENTION_PROJECTION_MARKER, "o_proj")
+        if integration is None:
+            setattr(qkv, _STRICT_ATTENTION_PROJECTION_MARKER, "qkv")
+            setattr(projection, _STRICT_ATTENTION_PROJECTION_MARKER, "o_proj")
         object.__setattr__(qkv, _STRICT_ATTENTION_CORE_MARKER, core_attention)
         object.__setattr__(projection, _STRICT_ATTENTION_CORE_MARKER, core_attention)
-        if copy_to_tp is None:
+        if copy_to_tp is None and deterministic_collectives and integration is None:
             bind_collective_identity(
                 qkv,
                 core_attention,
                 _MEGATRON_TP_QKV_DGRAD_COLLECTIVE_ATTR,
             )
-        else:
+        elif copy_to_tp is not None:
             record_collective_backend(
                 core_attention,
                 _MEGATRON_TP_QKV_DGRAD_COLLECTIVE_ATTR,
                 callback_backend(copy_to_tp),
             )
-        if reduce_from_tp is None:
+        if reduce_from_tp is None and deterministic_collectives and integration is None:
             bind_collective_identity(
                 projection,
                 core_attention,
                 _MEGATRON_TP_OUTPUT_PROJECTION_COLLECTIVE_ATTR,
             )
-        else:
+        elif reduce_from_tp is not None:
             record_collective_backend(
                 core_attention,
                 _MEGATRON_TP_OUTPUT_PROJECTION_COLLECTIVE_ATTR,
@@ -929,7 +1003,14 @@ def _patch_strict_attention_projections(
         if hasattr(qkv, "layer_norm_weight"):
 
             def te_qkv_forward(module: Any, input_value: torch.Tensor) -> Any:
-                normalized = _fused_rms_norm_input(module, input_value, "linear_qkv")
+                normalized = _route_fused_rms_norm(
+                    module,
+                    input_value,
+                    "linear_qkv",
+                    use_strict_norm=use_strict_norm,
+                    deterministic_collectives=deterministic_collectives,
+                    integration=integration,
+                )
                 normalized = strict_tp_copy(module, core_attention, normalized)
                 return (
                     deterministic_projection(
@@ -945,15 +1026,45 @@ def _patch_strict_attention_projections(
                 output = deterministic_output_projection(module, input_value, module.weight, None)
                 return strict_tp_reduce(module, core_attention, output), None
 
-            qkv.forward = MethodType(te_qkv_forward, qkv)
-            projection.forward = MethodType(te_projection_forward, projection)
+            qkv_forward = te_qkv_forward
+            o_proj_forward = te_projection_forward
         else:
             # Per-instance forwards bypass Megatron's arithmetic collectives.
-            qkv.allreduce_dgrad = False
-            if callable(getattr(qkv, "forward", None)):
-                qkv.forward = MethodType(local_qkv_forward, qkv)
-            if callable(getattr(projection, "forward", None)):
-                projection.forward = MethodType(local_projection_forward, projection)
+            if integration is None:
+                qkv.allreduce_dgrad = False
+            qkv_forward = local_qkv_forward
+            o_proj_forward = local_projection_forward
+
+        def bind(module, subpath, forward):
+            native = getattr(module, "forward", None)
+            if integration is None:
+                if callable(native) or hasattr(qkv, "layer_norm_weight"):
+                    module.forward = MethodType(forward, module)
+                return
+            if not callable(native):
+                return
+
+            def selected(*forward_args, **forward_kwargs):
+                def run():
+                    if sequence_parallel:
+                        raise UnsupportedGroupPath(
+                            "projection does not support sequence parallelism"
+                        )
+                    return forward(module, *forward_args, **forward_kwargs)
+
+                return integration.execute_group(
+                    G2,
+                    subpath,
+                    run,
+                    lambda: native(*forward_args, **forward_kwargs),
+                    backend="rlkernel.det_gemm.projection.v1",
+                    coupled_collective="o_proj_collective" if subpath == "o_proj" else None,
+                )
+
+            module.forward = selected
+
+        bind(qkv, "qkv_proj", qkv_forward)
+        bind(projection, "o_proj", o_proj_forward)
 
     def column_forward_impl_wrapped(
         instance: Any,
@@ -986,17 +1097,88 @@ def _patch_strict_attention_projections(
 
     setattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER, attention_init)
     self_attention_cls.__init__ = attention_init_wrapped
-    column_linear_cls._forward_impl = column_forward_impl_wrapped
-    row_linear_cls._forward_impl = row_forward_impl_wrapped
+    if integration is None:
+        column_linear_cls._forward_impl = column_forward_impl_wrapped
+        row_linear_cls._forward_impl = row_forward_impl_wrapped
+    else:
+        integration.record_group_hook(G2, "qkv_proj", "megatron.SelfAttention.linear_qkv.forward")
+        integration.record_group_hook(G2, "o_proj", "megatron.SelfAttention.linear_proj.forward")
+        if use_strict_norm:
+            integration.record_group_hook(G1, "rmsnorm", "megatron.SelfAttention.fused_qkv_rmsnorm")
+        if deterministic_collectives:
+            integration.record_group_hook(
+                G5, "o_proj_collective", "megatron.SelfAttention.tp_reduce"
+            )
 
 
-def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
+def _mark_attention_norms(instance: Any) -> None:
+    for name in ("q_layernorm", "k_layernorm"):
+        norm = getattr(instance, name, None)
+        if norm is not None:
+            norm._rlk_sharded_heads = True
+
+
+def _patch_fused_norm_with_native_linear(
+    integration: MegatronIntegration, owner: type[Any], projection_name: str
+) -> None:
+    """Split the fused TE boundary when the native column GEMM owns the route."""
+    original_init = owner.__init__
+
+    def init(instance: Any, *args: Any, **kwargs: Any) -> None:
+        original_init(instance, *args, **kwargs)
+        if projection_name == "linear_qkv":
+            _mark_attention_norms(instance)
+        projection = getattr(instance, projection_name, None)
+        if getattr(projection, "layer_norm_weight", None) is None:
+            return
+        native = projection.forward
+
+        def forward(hidden: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            def aligned():
+                if args or kwargs or getattr(projection, "sequence_parallel", False):
+                    raise UnsupportedGroupPath("fused RMSNorm requires a local column linear")
+                if getattr(projection, "return_layernorm_output", False):
+                    raise UnsupportedGroupPath(
+                        "fused RMSNorm does not return intermediate activations"
+                    )
+                normalized = _fused_rms_norm_input(
+                    projection, hidden, projection_name, deterministic_collectives=False
+                )
+                copy = _native_tp_mapping(
+                    "copy_to_tensor_model_parallel_region", normalized, _module_tp_group(projection)
+                )
+                bias = getattr(projection, "bias", None)
+                return_bias = getattr(projection, "return_bias", False)
+                output = torch.nn.functional.linear(
+                    copy, projection.weight, None if return_bias else bias
+                )
+                return output, bias if return_bias else None
+
+            return integration.execute_group(
+                G1,
+                "rmsnorm",
+                aligned,
+                lambda: native(hidden, *args, **kwargs),
+                backend="rlkernel.rms_norm.strict.v1",
+            )
+
+        projection.forward = forward
+
+    owner.__init__ = init
+    integration.record_group_hook(G1, "rmsnorm", f"{owner.__name__}.{projection_name}.forward")
+
+
+def _patch_strict_te_rms_norm(
+    rms_norm_cls: type[Any] | None = None, *, integration: MegatronIntegration | None = None
+) -> None:
     """Match standalone TE RMSNorm modules to the strict rollout arithmetic."""
 
     if rms_norm_cls is None:
         try:
             from transformer_engine.pytorch import RMSNorm
         except ImportError:
+            if integration is not None:
+                _patch_strict_te_rms_norm(torch.nn.RMSNorm, integration=integration)
             return
 
         rms_norm_cls = RMSNorm
@@ -1005,23 +1187,46 @@ def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
     original = rms_norm_cls.forward
 
     def wrapped(instance: Any, input_value: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        if args or kwargs:
-            raise RuntimeError("strict TE RMSNorm does not accept extra forward arguments")
-        if bool(getattr(instance, "zero_centered_gamma", False)):
-            raise RuntimeError("strict TE RMSNorm does not support zero-centered gamma")
-        return canonical_cp.rms_norm(
-            input_value,
-            instance.weight,
-            float(instance.eps),
-            sharded_heads=bool(getattr(instance, "_rlk_sharded_heads", False)),
+        def aligned():
+            if args or kwargs:
+                raise UnsupportedGroupPath("strict TE RMSNorm does not accept extra arguments")
+            if bool(getattr(instance, "zero_centered_gamma", False)):
+                raise UnsupportedGroupPath("strict TE RMSNorm does not support zero-centered gamma")
+            if integration is not None and not integration.plan.group_enabled(G5):
+                if isinstance(instance, torch.nn.RMSNorm):
+                    return original(instance, input_value)
+                return torch.nn.functional.rms_norm(
+                    input_value, (input_value.size(-1),), instance.weight, float(instance.eps)
+                )
+            eps = instance.eps
+            return canonical_cp.rms_norm(
+                input_value,
+                instance.weight,
+                torch.finfo(input_value.dtype).eps if eps is None else float(eps),
+                sharded_heads=bool(getattr(instance, "_rlk_sharded_heads", False)),
+            )
+
+        if integration is None:
+            return aligned()
+        return integration.execute_group(
+            G1,
+            "rmsnorm",
+            aligned,
+            lambda: original(instance, input_value, *args, **kwargs),
+            backend="rlkernel.rms_norm.strict.v1",
         )
 
     setattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER, original)
     rms_norm_cls.forward = wrapped
+    if integration is not None:
+        integration.record_group_hook(G1, "rmsnorm", f"{rms_norm_cls.__name__}.forward")
 
 
 def _patch_strict_logp_output_layer(
     linear_cross_entropy_cls: type[Any] | None = None,
+    *,
+    integration: MegatronIntegration | None = None,
+    deterministic_collectives: bool = True,
 ) -> None:
     """Replace Megatron's duplicate LM-head path with one reusable strict result."""
 
@@ -1033,7 +1238,7 @@ def _patch_strict_logp_output_layer(
         return
     original = linear_cross_entropy_cls.forward
 
-    def wrapped(
+    def selected(
         instance: Any,
         input_: torch.Tensor,
         weight: torch.Tensor | None = None,
@@ -1044,43 +1249,59 @@ def _patch_strict_logp_output_layer(
         ignore_index: int = -100,
     ) -> Any:
         if output_cross_entropy_loss:
-            return original(
-                instance,
-                input_,
-                weight,
-                runtime_gather_output,
-                output_cross_entropy_loss,
-                labels,
-                reduction,
-                ignore_index,
-            )
+            raise UnsupportedGroupPath("reusable LM head does not compute cross entropy")
         output_weight = instance.weight if weight is None else weight
         if output_weight is None:
-            raise RuntimeError("strict TP LM head requires an explicit weight")
+            raise UnsupportedGroupPath("strict TP LM head requires an explicit weight")
         gather_output = (
             instance.gather_output if runtime_gather_output is None else bool(runtime_gather_output)
         )
         if gather_output:
-            raise RuntimeError("strict reusable TP LM head does not support gathered logits")
+            raise UnsupportedGroupPath(
+                "strict reusable TP LM head does not support gathered logits"
+            )
         if bool(getattr(instance, "sequence_parallel", False)):
-            raise RuntimeError("strict reusable TP LM head does not support sequence parallelism")
+            raise UnsupportedGroupPath(
+                "strict reusable TP LM head does not support sequence parallelism"
+            )
         if bool(getattr(instance, "explicit_expert_comm", False)) or bool(
             getattr(instance, "disable_grad_reduce", False)
         ):
-            raise RuntimeError("strict reusable TP LM head requires ordinary TP dgrad reduction")
+            raise UnsupportedGroupPath(
+                "strict reusable TP LM head requires ordinary TP dgrad reduction"
+            )
         bias = instance.bias if not instance.skip_bias_add else None
         output = _DeterministicTPOutputProjection.apply(
-            input_, output_weight, bias, instance.tp_group
+            input_, output_weight, bias, instance.tp_group, deterministic_collectives
         )
         instance._rl_kernel_local_logits = output
         output_bias = instance.bias if instance.skip_bias_add else None
         return output, output_bias
+
+    def wrapped(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        def native():
+            return original(instance, *args, **kwargs)
+
+        if integration is None:
+            if kwargs.get("output_cross_entropy_loss", False) or (len(args) > 3 and args[3]):
+                return native()
+            return selected(instance, *args, **kwargs)
+        instance._rl_kernel_local_logits = None
+        return integration.execute_group(
+            G4,
+            "lm_head",
+            lambda: selected(instance, *args, **kwargs),
+            native,
+            backend="rlkernel.det_gemm.lm_head.v1",
+        )
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
     wrapped.__doc__ = getattr(original, "__doc__", None)
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER, original)
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
     linear_cross_entropy_cls.forward = wrapped
+    if integration is not None:
+        integration.record_group_hook(G4, "lm_head", "megatron.LinearCrossEntropyModule.forward")
 
 
 def install_megatron_integration(
@@ -1099,53 +1320,102 @@ def install_megatron_integration(
             raise RuntimeError("Megatron integration is already installed with another plan")
         return existing
 
-    rl_kernel_operators: dict[str, Any] = {}
-    if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-        rl_kernel_operators["attention"] = MegatronAttentionOperator()
-    if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
-        rl_kernel_operators["ffn"] = MegatronFFNOperator()
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        rl_kernel_operators["logp"] = MegatronLogpOperator(
-            _provider_impl,
-            linear_logp=LinearLogpWrapper(),
+    grouped = plan.uses_group_routing
+    g3 = plan.uses_rl_kernel(G3, module="attention", target="training")
+    ffn = plan.uses_rl_kernel(G2, module="ffn", target="training")
+    logp = plan.uses_rl_kernel(G4, module="logp", target="training")
+    norm = plan.group_enabled(G1) if grouped else g3 and ffn
+    collectives = plan.group_enabled(G5) if grouped else True
+    integration = MegatronIntegration(plan, rl_kernel_operators={})
+    evidence = integration if grouped else None
+    if g3:
+        integration.install_operator(
+            "attention",
+            MegatronAttentionOperator(
+                deterministic_collectives=collectives,
+                integration=evidence,
+            ),
         )
-    integration = MegatronIntegration(plan, rl_kernel_operators=rl_kernel_operators)
+    if ffn:
+        integration.install_operator(
+            "ffn",
+            MegatronFFNOperator(
+                use_strict_norm=norm if grouped else True,
+                deterministic_collectives=collectives,
+                integration=evidence,
+            ),
+        )
+    if logp:
+        integration.install_operator(
+            "logp",
+            MegatronLogpOperator(
+                _provider_impl,
+                linear_logp=LinearLogpWrapper(deterministic_collectives=collectives),
+                integration=evidence,
+                group_routing=grouped,
+            ),
+        )
     resolved_attention = _unique_classes(
         _discover_attention_classes() if attention_classes is None else attention_classes
     )
     resolved_ffn = _unique_classes(_discover_ffn_classes() if ffn_classes is None else ffn_classes)
-    if (
-        plan.implementation_for("attention", "training") is Implementation.RL_KERNEL
-        and not resolved_attention
-    ):
+    if g3 and not resolved_attention:
         raise RuntimeError("R/R Megatron Attention selected but no supported class was found")
-    if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL and not resolved_ffn:
+    if ffn and not resolved_ffn:
         raise RuntimeError("R/R Megatron FFN selected but no supported class was found")
 
     set_active_integration("megatron", integration)
     _patch_layer_alignment_diagnostics()
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        _patch_strict_logp_output_layer()
-    if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
+    if logp:
+        if grouped:
+            _patch_strict_logp_output_layer(
+                integration=evidence, deterministic_collectives=collectives
+            )
+            if collectives:
+                integration.record_group_hook(
+                    G5, "logp_collective", "megatron.linear_logp.vocab_collective"
+                )
+        else:
+            _patch_strict_logp_output_layer()
+    if grouped:
+        if norm:
+            _patch_strict_rocm_rope(integration)
+            _patch_strict_te_rms_norm(integration=integration)
+            from megatron.core.transformer.attention import SelfAttention
+
+            _patch_fused_norm_with_native_linear(integration, SelfAttention, "linear_qkv")
+            for cls in resolved_ffn:
+                _patch_fused_norm_with_native_linear(integration, cls, "linear_fc1")
+        if ffn:
+            _patch_strict_attention_projections(
+                integration=integration,
+                use_strict_norm=norm,
+                deterministic_collectives=collectives,
+            )
+            if norm:
+                integration.record_group_hook(G1, "rmsnorm", "megatron.MLP.fused_fc1_rmsnorm")
+            if collectives:
+                integration.record_group_hook(G5, "ffn_collective", "megatron.MLP.tp_cp_collective")
+    elif g3:
         _patch_strict_rocm_rope()
         _patch_strict_attention_projections()
-        if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
+        if norm:
             _patch_strict_te_rms_norm()
-    for cls in resolved_attention:
-        _patch_forward(cls, integration=integration, module="attention")
-    if resolved_attention:
+    if resolved_attention and (g3 or not grouped):
+        for cls in resolved_attention:
+            _patch_forward(cls, integration=integration, module="attention")
         integration.record_installed_hook(
             "attention",
             ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
         )
-    for cls in resolved_ffn:
-        _patch_forward(cls, integration=integration, module="ffn")
-    if resolved_ffn:
+    if resolved_ffn and (ffn or not grouped):
+        for cls in resolved_ffn:
+            _patch_forward(cls, integration=integration, module="ffn")
         integration.record_installed_hook(
             "ffn",
             ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
         )
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+    if logp:
         integration.record_installed_hook(
             "logp",
             "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
@@ -1162,9 +1432,11 @@ def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
     _install_torch_dist_object_compatibility()
     plan = integration_plan_from_environment()
     integration = install_megatron_integration(plan)
-    if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
+    if plan.uses_rl_kernel(G3, module="attention", target="training"):
         _precompile_strict_attention_training(_args)
-    if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":
+    if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1" and (
+        not plan.uses_group_routing or plan.group_enabled(G5)
+    ):
         canonical_cp.install()
     return integration
 

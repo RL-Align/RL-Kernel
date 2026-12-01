@@ -28,6 +28,33 @@ DETERMINISTIC_STAGING_RESERVE_OP = "rl_kernel::deterministic_staging_reserve_"
 DETERMINISTIC_STAGED_ALL_REDUCE_OP = "rl_kernel::deterministic_staged_all_reduce"
 
 
+class NativeCollective:
+    """Leading-dimension collectives using the framework's process group."""
+
+    def __init__(self, group: Any, world_size: int) -> None:
+        self.group = group
+        self.world_size = world_size
+
+    def all_reduce(self, value: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+        if out is not value:
+            out.copy_(value)
+        dist.all_reduce(out, group=self.group)
+        return out
+
+    def all_gather(self, value: torch.Tensor) -> torch.Tensor:
+        output = value.new_empty((value.size(0) * self.world_size, *value.shape[1:]))
+        dist.all_gather_into_tensor(output, value, group=self.group)
+        return output
+
+    def reduce_scatter(self, value: torch.Tensor) -> torch.Tensor:
+        output = value.new_empty((value.size(0) // self.world_size, *value.shape[1:]))
+        dist.reduce_scatter_tensor(output, value, group=self.group)
+        return output
+
+    def reduce_scatter_many(self, values: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        return tuple(self.reduce_scatter(value.contiguous()) for value in values)
+
+
 def _ipc_allocation_context():
     """IPC handles require resident cudaMalloc storage, not offloadable VMM."""
     module = sys.modules.get("torch_memory_saver")
@@ -840,6 +867,7 @@ from rl_engine.distributed.transports.rccl import (  # noqa: E402
 __all__ = [
     "DETERMINISTIC_ALL_REDUCE_OP",
     "DeterministicCollective",
+    "NativeCollective",
     "RCCLDeterministicCollective",
     "TorchDistributedDeterministicCollective",
     "collective_for_group",
