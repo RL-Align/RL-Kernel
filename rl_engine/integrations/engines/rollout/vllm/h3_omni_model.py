@@ -534,6 +534,7 @@ class H3OmniModelHandle:
             "tp": grid.tp,
             "tp_rank": grid.tp_rank,
             "attention": grid.attention,
+            "lora_gemm": grid.lora_gemm,
             "strict_boundaries": self.binding.strict_boundaries,
             "sdpa_backends_outside_the_call": sdpa_backends_enabled(),
             "tp_collective": type(grid.tp_collective).__name__ if grid.tp_collective else None,
@@ -620,18 +621,26 @@ def grid_collective_staging_bytes(tp: int) -> int:
 
 
 def tp_grid_from_group(
-    group: Any, tp_rank: int, tp: int, device: Any = None, attention: str = "h3_full"
+    group: Any,
+    tp_rank: int,
+    tp: int,
+    device: Any = None,
+    attention: str = "h3_full",
+    lora_gemm: str = "ieee",
 ):
     """``h3_tp.Grid(tp, 1)`` on an existing TP process group (vLLM's), with #701's collective.
 
-    ``attention`` is the actor's (``h3_full``, #553, or ``fa4``): the rollout's DiT calls equal the
-    training forward only if both run the same one.
+    ``attention`` (``h3_full``, #553, or ``fa4``) and ``lora_gemm`` (``parallel_lora.GEMMS``) are
+    the actor's: the rollout's DiT calls equal the training forward only if both run the same.
     """
 
     if attention not in ROLLOUT_ATTENTIONS:
         raise ValueError(
             f"rollout attention must be one of {ROLLOUT_ATTENTIONS}, got {attention!r}"
         )
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
+
+    pl.check_gemm(lora_gemm)
 
     from rl_engine.distributed.algorithms.collectives import DeterministicCollective
     from rl_engine.validation.models import h3_tp
@@ -641,4 +650,4 @@ def tp_grid_from_group(
         device = torch.cuda.current_device() if device is None else device
         collective = DeterministicCollective(group, device, max_size_bytes=GRID_COLLECTIVE_BYTES)
     cp_mode = "ring" if attention == "h3_full" else "ulysses"  # cp == 1: no CP exchange either way
-    return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, attention, cp_mode)
+    return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, attention, cp_mode, lora_gemm=lora_gemm)

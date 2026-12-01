@@ -255,6 +255,31 @@ zero), cut for each run's grid, and every LoRA shard's gradient is compared too
 up to the sign of a zero). The two token-refiner blocks are not on the grid and carry no LoRA in the
 runner; on every rank they would run `strict_lora_linear` alike.
 
+### Tensor-core LoRA products (`lora_gemm="fast"`, `h3-parallel-lora-fast-v1`)
+
+An opt-in grid option (`h3_tp.Grid.lora_gemm`, `make_grid(lora_gemm=...)`, `--lora-gemm` on the
+runners, the rollout's `rlk_h3_install(lora_gemm=...)`); the default `"ieee"` is the contract above.
+With `"fast"`, the four LoRA products whose operands are BF16 values run the grid's base GEMM program
+(`base_gemm.gemm`: BF16 tensor cores, FP32 accumulate, quack on SM100) with FP32 output:
+
+| Product | Operands | `"fast"` |
+|---|---|---|
+| `z = x A^T`, column targets (one GEMM for Q, K, V) | `x`, `A` | base GEMM |
+| `z = sum_K x A^T`, row targets, per K-unit | `x`, `A` shard | base GEMM, same units and tree |
+| `dz = s * sum_N dy B`, column targets, per output unit | `dy`, `B` shard | base GEMM, same units and tree |
+| `dz = s * dy B`, row targets | `dy`, `B` | base GEMM |
+| `z B^T`, `dz A`, `dA = dz^T x`, `dB = dy^T z` | one FP32 operand (`K` or `N` = `r`) | `ieee`, as in `"ieee"` |
+
+The products are exact in both programs; only the order of the FP32 additions inside a tile differs,
+so the bytes differ from `"ieee"`. At the recipe's shapes the moved products run 5-12x faster
+(B200 survey of RFC #420 `cuda_perf_closeout`, step 3), with an error to FP64 of ~6e-6 rel. L2 against ~7e-7 for `ieee`,
+both far below one BF16 rounding (3.9e-3). The base GEMM is row- and column-invariant and each unit
+keeps its shape for every `tp`, so with `"fast"` every layout still equals the canonical
+`Grid(1, 1, lora_gemm="fast")` run bit for bit (`test_h3_parallel_lora.py`'s grid test runs both
+settings). FP32 adapters run `ieee` in both settings. Actor, rollout, the canonical replays and the
+token-refiner LoRA (`h3_lora.refiner_lora_gemm`, set by `parallel_model_execution`) take the grid's
+setting, which the grid report records (`lora_gemm`; the actor's `parallel_lora` names the contract).
+
 ## Rollout on the grid (`h3-omni-rollout-v1`)
 
 `rl_engine/integrations/engines/rollout/vllm/h3_omni_model.py` makes a vLLM-Omni rollout run the

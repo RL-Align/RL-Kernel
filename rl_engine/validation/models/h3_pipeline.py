@@ -198,6 +198,7 @@ def make_layout(
     local_size: int | None = None,
     attention: str = "h3_full",
     cp_mode: str = "ring",
+    lora_gemm: str = "ieee",
 ) -> Layout:
     """Global rank ``r`` is ``(pp_rank, cp_rank, tp_rank)`` with TP fastest; a stage is ``tp * cp``
     consecutive ranks.
@@ -209,7 +210,13 @@ def make_layout(
 
     block_sizes(total, pp, sizes)  # refused on every rank before any group exists
     grid = h3_tp.make_grid(
-        tp, cp, local_size=local_size, attention=attention, cp_mode=cp_mode, pp=pp
+        tp,
+        cp,
+        local_size=local_size,
+        attention=attention,
+        cp_mode=cp_mode,
+        pp=pp,
+        lora_gemm=lora_gemm,
     )
     size = tp * cp
     columns = [dist.new_group([s * size + c for s in range(pp)]) for c in range(size)]

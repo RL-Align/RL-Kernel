@@ -26,6 +26,7 @@ LoRA through the same patch, so both run the same refiner forward.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import MethodType
 
 import torch
@@ -47,6 +48,9 @@ REFINER_ATTR = "_rlk_refiner_lora"
 REFINER_SEED_BLOCK = 1000  # refiner block i draws its LoRA as block 1000 + i
 _REFINER_FORWARD = "_rlk_refiner_forward"  # a patched target linear's original forward
 _REFINER_BLOCK_FORWARD = "_rlk_refiner_block_forward"  # a patched refiner block's original forward
+# The LoRA products' program a refiner block runs (``parallel_lora.GEMMS``): set for the duration
+# of ``refiner_lora_gemm`` (the grid's ``lora_gemm`` in ``parallel_model_execution``), else "ieee".
+REFINER_GEMM_ATTR = "_rlk_refiner_lora_gemm"
 REFINER_MATH_ATTR = (
     "_rlk_refiner_math_sdpa"  # set by pin_refiner_math_sdpa: math SDPA without a LoRA
 )
@@ -121,13 +125,16 @@ def _refiner_forward(block, target: str):
         if lora is None:
             return linear.__dict__[_REFINER_FORWARD](x)
         parts, scale = lora["tensors"][target], lora["scale"]
+        gemm = block.__dict__.get(REFINER_GEMM_ATTR, "ieee")
         x2 = x.reshape(-1, x.shape[-1])
         if kind == "col":
             y = pl.column_parallel_lora_linear(
-                x2, [linear.weight], [(parts["A"], [parts["B"]])], scale, kernel=kernel
+                x2, [linear.weight], [(parts["A"], [parts["B"]])], scale, kernel=kernel, gemm=gemm
             )[0]
         else:
-            y = pl.row_parallel_lora_linear(x2, linear.weight, parts["A"], parts["B"], scale)
+            y = pl.row_parallel_lora_linear(
+                x2, linear.weight, parts["A"], parts["B"], scale, gemm=gemm
+            )
         return y.reshape(*x.shape[:-1], y.shape[-1])
 
     return forward
@@ -232,6 +239,25 @@ def attach_refiner_lora(
     return sum(
         v.numel() * v.element_size() for lo in loras for p in lo.values() for v in p.values()
     )
+
+
+@contextmanager
+def refiner_lora_gemm(model, gemm: str):
+    """The token-refiner blocks' LoRA products run ``gemm`` inside this context (as the grid's)."""
+
+    pl.check_gemm(gemm)
+    blocks = refiner_blocks(model)
+    saved = [b.__dict__.get(REFINER_GEMM_ATTR) for b in blocks]
+    try:
+        for b in blocks:
+            b.__dict__[REFINER_GEMM_ATTR] = gemm
+        yield
+    finally:
+        for b, old in zip(blocks, saved):
+            if old is None:
+                b.__dict__.pop(REFINER_GEMM_ATTR, None)
+            else:
+                b.__dict__[REFINER_GEMM_ATTR] = old
 
 
 def has_refiner_lora(model) -> bool:

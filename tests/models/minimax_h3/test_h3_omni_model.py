@@ -751,7 +751,9 @@ class TestInstallLifecycle:
         for name in ("vllm", "vllm.distributed"):
             monkeypatch.setitem(sys.modules, name, sys.modules.get(name) or ModuleType(name))
         monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", ps)
-        grid = SimpleNamespace(tp=4, tp_rank=tp_rank, cp=1, attention="h3_full", tp_collective=None)
+        grid = SimpleNamespace(
+            tp=4, tp_rank=tp_rank, cp=1, attention="h3_full", lora_gemm="ieee", tp_collective=None
+        )
         monkeypatch.setattr(om, "tp_grid_from_group", lambda *a, **k: grid)
         monkeypatch.setattr(wk, "_preflight_checkpoint", lambda d: 1)
 
@@ -957,7 +959,32 @@ class TestInstallLifecycle:
 
         monkeypatch.setattr(om, "tp_grid_from_group", capture)
         assert len(ext.rlk_h3_install("ckpt", attention=attention)) == 4
-        assert seen == {"attention": attention}
+        assert seen == {"attention": attention, "lora_gemm": "ieee"}
+
+    @pytest.mark.parametrize("lora_gemm", ["ieee", "fast"])
+    def test_the_actor_lora_gemm_reaches_the_rollout_grid(self, monkeypatch, lora_gemm):
+        """``rlk_h3_install(lora_gemm=...)`` builds the rollout grid with that LoRA program."""
+
+        from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
+
+        ext = self._ext(monkeypatch, [])
+        stub = om.tp_grid_from_group
+        seen = {}
+
+        def capture(*args, **kwargs):
+            seen.update(kwargs)
+            return stub(*args, **kwargs)
+
+        monkeypatch.setattr(om, "tp_grid_from_group", capture)
+        assert len(ext.rlk_h3_install("ckpt", lora_gemm=lora_gemm)) == 4
+        assert seen == {"attention": "h3_full", "lora_gemm": lora_gemm}
+
+    def test_an_unknown_lora_gemm_is_refused_before_anything_changes(self, monkeypatch):
+        ext = self._ext(monkeypatch, [])
+        dit = ext.model_runner.pipeline.transformer
+        with pytest.raises(RuntimeError, match="lora_gemm 'tc'"):
+            ext.rlk_h3_install("ckpt", lora_gemm="tc", release_weights=True)
+        assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
 
 
 class TestRolloutReportGates:
