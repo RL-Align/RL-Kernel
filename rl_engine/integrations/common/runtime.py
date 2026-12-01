@@ -16,12 +16,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 import torch
 
 from rl_engine.integrations.common.layout import recorded_layout
 from rl_engine.integrations.common.readiness import deterministic_projection_verified
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
+from rl_engine.runtime.provenance.dispatch import fallback_reasons, resolve_observed_backend
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,7 @@ class OperatorReadback:
     call_count: int
     execution_mode: str = "eager"
     provenance: Mapping[str, Any] = field(default_factory=dict)
+    observed_backend: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.__dict__.copy()
@@ -63,9 +66,11 @@ class FrameworkOperatorIntegration:
         self._readbacks: dict[str, OperatorReadback] = {}
         self._installed_hooks: dict[str, str] = {}
         self._fallbacks: list[dict[str, str]] = []
+        self._observed_fallbacks: dict[tuple[str, str | None], None] = {}
         self._reported_routes: set[str] = set()
         self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
         self._lock = RLock()
+        self._readback_id = uuid4().hex
         self._defer_persist = defer_persist
         self._persistence_pid: int | None = None
         if not defer_persist and os.getenv("RL_KERNEL_READBACK_DIR", "").strip():
@@ -243,15 +248,17 @@ class FrameworkOperatorIntegration:
             provenance = dict(raw_provenance) if isinstance(raw_provenance, Mapping) else {}
         else:
             provenance = dict(execution_provenance)
-        actual_backend = _actual_backend(provenance) or backend_id
-        fallback = _contains_fallback(provenance)
+        observed_backend = resolve_observed_backend(
+            provenance, backend_id, self.framework, normalized
+        )
+        reasons = fallback_reasons(provenance)
         should_report = False
         route_changed = False
         route_fingerprint = (
             implementation.value,
             backend_id,
-            actual_backend,
-            fallback,
+            observed_backend,
+            reasons,
             _runtime_platform(provenance),
             deterministic_projection_verified(provenance),
         )
@@ -268,7 +275,10 @@ class FrameworkOperatorIntegration:
                 call_count=self._counts[normalized],
                 execution_mode=execution_mode,
                 provenance=provenance,
+                observed_backend=observed_backend,
             )
+            for reason in reasons:
+                self._observed_fallbacks.setdefault((normalized, reason), None)
             if normalized not in self._reported_routes:
                 self._reported_routes.add(normalized)
                 should_report = _route_report_enabled()
@@ -277,15 +287,16 @@ class FrameworkOperatorIntegration:
                 route_changed = True
         if route_changed:
             self._persist_readback()
+        actual_backend = observed_backend or backend_id
         if should_report:
             print(
                 "[RL-Kernel][route] "
                 f"framework={self.framework} target={self.target} module={normalized} "
                 f"requested={implementation.value} actual={actual_backend} "
-                f"fallback={str(fallback).lower()}",
+                f"fallback={str(bool(reasons)).lower()}",
                 flush=True,
             )
-        if implementation is Implementation.RL_KERNEL and fallback:
+        if implementation is Implementation.RL_KERNEL and reasons:
             self.record_fallback(normalized, f"operator provenance selected {actual_backend}")
             raise RuntimeError(
                 f"{self.framework} {normalized} strict RL-Kernel route reported fallback"
@@ -303,6 +314,10 @@ class FrameworkOperatorIntegration:
                 "canonical_layout": recorded_layout(),
                 "installed_hooks": dict(self._installed_hooks),
                 "fallbacks": list(self._fallbacks),
+                "observed_fallbacks": [
+                    {"module": module, "reason": reason}
+                    for module, reason in self._observed_fallbacks
+                ],
                 "profile_calls": dict(self._profile_counts),
                 "operators": {
                     module: self._live_operator_readback(module, readback)
@@ -343,8 +358,12 @@ class FrameworkOperatorIntegration:
         directory = os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
         if not directory:
             return
-        target = Path(directory)
-        path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
+        # Serialize snapshots through publication, including reentrant hook rollback.
+        with self._lock:
+            self._write_readback(Path(directory))
+
+    def _write_readback(self, target: Path) -> None:
+        path = target / f"{self.framework}-{self.target}-{self._readback_id}-{os.getpid()}.json"
         payload = json.dumps(self.readback(), indent=2, sort_keys=True)
         missing: list[Path] = []
         parent = target
@@ -394,44 +413,12 @@ def _contains_triton(value: Any) -> bool:
     return False
 
 
-def _contains_fallback(value: Any) -> bool:
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            normalized_key = str(key).strip().lower()
-            if normalized_key in {
-                "fallback",
-                "fallback_used",
-                "split_kv_fallback",
-                "used_fallback",
-            } and item not in (False, None, "", 0):
-                return True
-            if _contains_fallback(item):
-                return True
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(_contains_fallback(item) for item in value)
-    return False
-
-
 def _contains_profile_only(value: Any) -> bool:
     if not isinstance(value, Mapping):
         return False
     if value.get("profile_only") is True:
         return True
     return any(_contains_profile_only(item) for item in value.values())
-
-
-def _actual_backend(value: Any) -> str | None:
-    if not isinstance(value, Mapping):
-        return None
-    direct = value.get("actual_backend")
-    if isinstance(direct, str) and direct.strip():
-        return direct.strip()
-    for item in value.values():
-        nested = _actual_backend(item)
-        if nested is not None:
-            return nested
-    return None
 
 
 def _route_report_enabled() -> bool:
