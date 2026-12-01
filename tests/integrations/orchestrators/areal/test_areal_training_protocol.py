@@ -70,6 +70,8 @@ def test_cli_reports_break_even(capsys):
     ("mutate", "message"),
     [
         (lambda d: d.update(schema_version="v1"), "schema_version"),
+        (lambda d: d.pop("protocol_id"), "protocol_id"),
+        (lambda d: d["time_to_target"].update(clock="wall"), "time_to_target.clock"),
         (lambda d: d.pop("arms"), "missing section 'arms'"),
         (lambda d: d["arms"].pop("B0+"), "arms must define B0+"),
         (lambda d: d["arms"]["B0"].update(consistency_mode=False), "consistency_mode"),

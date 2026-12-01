@@ -62,6 +62,7 @@ ARM_ONLY_KEYS = frozenset(
     {"actor.use_decoupled_loss", "actor.rejection_sampling", "actor.prox_logp_method"}
 )
 SELECTED = "selected"
+CLOCK = "launch_to_step_end_minus_eval_and_save"
 PILOT_OUTCOMES = ("confirm_arm", "confirm_relaxed_first", "optimize_strict_first", "no_gain")
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -104,6 +105,8 @@ def _validate_header(data: Mapping[str, Any], errors: list[str]) -> None:
     version = data.get("protocol_version")
     if not isinstance(version, str) or not _SEMVER.match(version):
         errors.append("protocol_version must be MAJOR.MINOR.PATCH")
+    if not isinstance(data.get("protocol_id"), str) or not data.get("protocol_id"):
+        errors.append("protocol_id must be a non-empty string")
     if data.get("status") not in STATUSES:
         errors.append(f"status must be one of {STATUSES}")
     changelog = data.get("changelog")
@@ -234,8 +237,8 @@ def _validate_time_to_target(data: Mapping[str, Any], errors: list[str]) -> None
         return
     if not _positive_int(rule.get("consecutive_evals")):
         errors.append("time_to_target.consecutive_evals must be a positive integer")
-    if rule.get("clock") != "launch_to_step_end":
-        errors.append("time_to_target.clock must be 'launch_to_step_end'")
+    if rule.get("clock") != CLOCK:
+        errors.append(f"time_to_target.clock must be {CLOCK!r}")
     if rule.get("censored_if_not_reached") is not True:
         errors.append("time_to_target.censored_if_not_reached must be true")
 

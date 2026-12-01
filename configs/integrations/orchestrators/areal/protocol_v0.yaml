@@ -11,6 +11,7 @@
 #     configs/integrations/orchestrators/areal/protocol_v0.yaml
 
 schema_version: rlkernel.areal.training_protocol.v0
+protocol_id: areal-dense-v0
 protocol_version: 0.1.0
 status: proposal
 roadmap: RL-Align/RL-Kernel#872
@@ -138,7 +139,9 @@ score_margin:
 
 time_to_target:
   consecutive_evals: 3
-  clock: launch_to_step_end  # includes startup; offline eval time excluded
+  # From launch (startup included) to the end of the step, minus in-run eval and
+  # checkpoint-save time (AReaL timeperf/eval + timeperf/save).
+  clock: launch_to_step_end_minus_eval_and_save
   gpu_hours: gpus_times_wall_clock
   censored_if_not_reached: true
 

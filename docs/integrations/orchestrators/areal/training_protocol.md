@@ -219,9 +219,12 @@ the score must hold for 20 further steps. A single lucky evaluation does not
 count.
 
 - **Steps-to-target** is that evaluation's step.
-- **Time-to-target** is the wall-clock from launch to the end of that step.
-  It includes startup (startup is also reported on its own) and excludes
-  offline evaluation.
+- **Time-to-target** is the wall-clock from launch to the end of that step,
+  minus the time spent in in-run evaluation and checkpoint saving (AReaL's
+  `timeperf/eval` and `timeperf/save`). The checkpoint saves exist only
+  because of this protocol's evaluation, so they are not charged to the arm.
+  Startup is included, and is also reported on its own. Offline evaluation
+  never counts.
 - **GPU-hours-to-target** = 8 GPUs × time-to-target. All arms use the same
   layout, so the two rank arms identically. Both are reported so later
   layouts can differ.
