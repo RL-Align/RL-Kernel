@@ -443,6 +443,26 @@ def _flat(results: Any) -> list:
     return out
 
 
+def canonical_settings(
+    engine: dict[str, Any], attention: str | None, strict_boundaries: bool
+) -> tuple[str, bool]:
+    """The attention and boundaries the canonical replay runs: those the engine run installed
+    (its install record in ``engine.json``), so a flag not repeated here cannot make the replay
+    differ from the rollout. ``--attention`` given to this stage must agree with the record;
+    records written before the option existed ran ``h3_full``."""
+
+    installed = _flat(engine.get("install") or [])
+    if not installed:
+        return attention or "h3_full", strict_boundaries
+    recorded = installed[0].get("attention", "h3_full")
+    if attention is not None and attention != recorded:
+        raise ValueError(
+            f"--attention {attention!r} differs from the engine run's {recorded!r}: "
+            "the canonical replay runs the rollout's attention"
+        )
+    return recorded, bool(installed[0]["strict_boundaries"])
+
+
 # --- native (acceptance 6: reported, not a gate) ---------------------------------------------
 
 
@@ -518,11 +538,10 @@ def _canonical(args) -> dict[str, Any]:
             seed=lora["seed"],
             b_zero=lora["b_zero"],
         )
+    attention, strict = canonical_settings(engine, args.attention, args.strict_boundaries)
     grid = h3_tp.Grid(
-        1, 1, 0, 0, None, None, args.attention, "ring" if args.attention == "h3_full" else "ulysses"
+        1, 1, 0, 0, None, None, attention, "ring" if attention == "h3_full" else "ulysses"
     )
-    installed = _flat(engine.get("install") or [])
-    strict = bool(installed[0]["strict_boundaries"]) if installed else args.strict_boundaries
     rows = []
     for path, rec in _listed_captures(args, engine):
         inputs = {
@@ -551,6 +570,7 @@ def _canonical(args) -> dict[str, Any]:
         print(json.dumps(rows[-1]))
     return {
         "grid": "Grid(1, 1), one GPU",
+        "attention": attention,
         "strict_boundaries": strict,
         "lora": lora,
         "calls": rows,
@@ -657,7 +677,11 @@ def main() -> None:
     ap.add_argument("--max-num-seqs", type=int, default=2)  # 1 would never batch A with B
     ap.add_argument("--record-calls", type=int, default=2)
     ap.add_argument("--strict-boundaries", action="store_true")
-    ap.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
+    ap.add_argument(
+        "--attention",
+        choices=("h3_full", "fa4"),
+        help="default h3_full; canonical replays the engine run's recorded attention",
+    )
     ap.add_argument("--release-weights", action="store_true")
     ap.add_argument("--lora-rank", type=int, default=0)
     ap.add_argument("--lora-alpha", type=float, default=128.0)
@@ -672,6 +696,8 @@ def main() -> None:
     )
     args = ap.parse_args()
     check_args(ap, args)
+    if args.stage != "canonical" and args.attention is None:
+        args.attention = "h3_full"
     args.out.mkdir(parents=True, exist_ok=True)
     if args.stage == "engine":
         report = asyncio.run(_engine(args))
