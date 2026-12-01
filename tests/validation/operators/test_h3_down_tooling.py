@@ -166,8 +166,8 @@ def test_runbook_exits_2_with_a_message_when_nvcc_is_missing(tmp_path, monkeypat
         f"nvcc not found on PATH or in {tmp_path / 'no-cuda-toolkit'}/bin; "
         "set CUDA_HOME to a CUDA 12.4 toolkit"
     ) in result.stderr
-    assert not (result_dir / "nvcc.txt").exists()
-    assert "pytest" not in calls.read_text()
+    assert not result_dir.exists()  # checked before the evidence directory is claimed
+    assert not calls.exists() or "pytest" not in calls.read_text()
 
 
 @pytest.mark.parametrize("via_symlink", [False, True])

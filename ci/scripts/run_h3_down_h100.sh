@@ -7,6 +7,15 @@ repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_dir"
 mode="${1:-smoke}"
 case "$mode" in smoke|full) ;; *) echo 'Usage: bash ci/scripts/run_h3_down_h100.sh [smoke|full]' >&2; exit 2 ;; esac
+# Non-login development shells may omit the CUDA toolkit from PATH.
+if ! command -v nvcc >/dev/null 2>&1 && [[ -x "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" ]]; then
+    export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+    export PATH="$CUDA_HOME/bin:$PATH"
+fi
+if ! command -v nvcc >/dev/null 2>&1; then
+    echo "nvcc not found on PATH or in ${CUDA_HOME:-/usr/local/cuda}/bin; set CUDA_HOME to a CUDA 12.4 toolkit" >&2
+    exit 2
+fi
 result_dir="${H3_RESULT_DIR:-$repo_dir/artifacts/h3-down/$(date -u +%Y%m%dT%H%M%SZ)}"
 mkdir -p -- "$result_dir"
 existing_evidence="$(find -H -- "$result_dir" -mindepth 1 -maxdepth 1 -print -quit)"
@@ -25,15 +34,6 @@ export RL_KERNEL_REQUIRE_EXT=1
 export RL_KERNEL_DET_GEMM_BACKEND=sm90
 export MAX_JOBS="${MAX_JOBS:-8}"
 export PYTHONUNBUFFERED=1
-# Non-login development shells may omit the CUDA toolkit from PATH.
-if ! command -v nvcc >/dev/null 2>&1 && [[ -x "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" ]]; then
-    export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
-    export PATH="$CUDA_HOME/bin:$PATH"
-fi
-if ! command -v nvcc >/dev/null 2>&1; then
-    echo "nvcc not found on PATH or in ${CUDA_HOME:-/usr/local/cuda}/bin; set CUDA_HOME to a CUDA 12.4 toolkit" >&2
-    exit 2
-fi
 # BuildExtension's explicit 90a flags cover the TMA path; do not add plain compute_90 PTX.
 unset TORCH_CUDA_ARCH_LIST
 
