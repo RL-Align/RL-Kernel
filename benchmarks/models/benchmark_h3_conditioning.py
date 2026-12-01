@@ -6,6 +6,9 @@
 CUDA-event medians, bandwidth and peak memory per case, plus the backend
 the registry dispatched. Timings alternate candidate/provider execution order;
 backward timings exclude forward setup. Cases live in ``rl_engine/validation/models/h3_report.py``.
+Every ``{key}_gbps`` divides the case's forward I/O byte count by that key's
+median, so the ``*_backward`` figures are forward-bytes-normalized rates, not
+backward memory traffic; the printed line labels them ``GB/s fwd bytes``.
 
     python benchmarks/models/benchmark_h3_conditioning.py --op timestep_sinusoid_h3
     python benchmarks/models/benchmark_h3_conditioning.py --op all --json out.json
@@ -25,6 +28,16 @@ import torch  # noqa: E402
 from rl_engine.runtime.registry import KernelRegistry  # noqa: E402
 from rl_engine.validation.models.h3_chain import environment  # noqa: E402
 from rl_engine.validation.models.h3_report import PERF_CASES, TIMED_KEYS, measure  # noqa: E402
+
+
+def format_timed(key: str, row: dict) -> str:
+    """One timed key of a case summary line; backward GB/s is labeled as forward-bytes-based."""
+
+    unit = "GB/s fwd bytes" if key.endswith("_backward") else "GB/s"
+    return (
+        f"{key}={row[f'{key}_us']:.2f}us ({row[f'{key}_gbps']:.1f} {unit}, "
+        f"peak {row[f'{key}_peak_mib']:.2f} MiB)"
+    )
 
 
 def main() -> None:
@@ -49,12 +62,7 @@ def main() -> None:
         for case in PERF_CASES[name](registry):
             row = measure(case, args.warmup, args.iters)
             results.append(row)
-            parts = [
-                f"{key}={row[f'{key}_us']:.2f}us ({row[f'{key}_gbps']:.1f} GB/s, "
-                f"peak {row[f'{key}_peak_mib']:.2f} MiB)"
-                for key in TIMED_KEYS
-                if f"{key}_us" in row
-            ]
+            parts = [format_timed(key, row) for key in TIMED_KEYS if f"{key}_us" in row]
             order = row["execution_order"]
             phases = [" -> ".join(order[f"iteration_{i}"]) for i in (0, 1)]
             print(
@@ -64,6 +72,7 @@ def main() -> None:
                 + " / ".join(phases)
             )
     if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps({"environment": env, "results": results}, indent=2) + "\n")
 
 
