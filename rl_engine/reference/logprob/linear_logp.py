@@ -308,9 +308,7 @@ def _chunked_local_linear_logp_stats(
     return local_max, local_sum, local_target_logit, owner_count
 
 
-def _native_tp_all_gather(
-    tensor: torch.Tensor, tp_group: Any, world_size: int
-) -> torch.Tensor:
+def _native_tp_all_gather(tensor: torch.Tensor, tp_group: Any, world_size: int) -> torch.Tensor:
     dist = _require_distributed_initialized()
     chunks = [torch.empty_like(tensor) for _ in range(world_size)]
     dist.all_gather(chunks, tensor, group=tp_group)
@@ -334,9 +332,7 @@ def _merge_tp_local_logp(
     dist = _require_distributed_initialized()
     world_size = dist.get_world_size(group=tp_group)
     if local_lse.shape != local_target_logit.shape:
-        raise ValueError(
-            "local LSE and selected-logit summaries must have matching shapes"
-        )
+        raise ValueError("local LSE and selected-logit summaries must have matching shapes")
     if local_lse.ndim == 1:
         summaries_per_rank = 1
         local_lse_summaries = local_lse.unsqueeze(0)
@@ -348,17 +344,13 @@ def _merge_tp_local_logp(
         local_lse_summaries = local_lse
         local_target_summaries = local_target_logit
     else:
-        raise ValueError(
-            "linear_logp summaries must be [tokens] or [summaries, tokens]"
-        )
+        raise ValueError("linear_logp summaries must be [tokens] or [summaries, tokens]")
 
     if world_size <= 1 and summaries_per_rank == 1:
         global_lse = local_lse
         return local_target_logit - global_lse, global_lse
 
-    local_stats = torch.stack(
-        (local_lse_summaries, local_target_summaries), dim=0
-    ).contiguous()
+    local_stats = torch.stack((local_lse_summaries, local_target_summaries), dim=0).contiguous()
     if world_size <= 1:
         gathered = local_stats.unsqueeze(0)
     elif not deterministic_collectives:
@@ -370,9 +362,7 @@ def _merge_tp_local_logp(
             device=local_stats.device,
         )
         if collective is None:
-            raise RuntimeError(
-                "tensor-parallel linear_logp requires an RL-Kernel collective"
-            )
+            raise RuntimeError("tensor-parallel linear_logp requires an RL-Kernel collective")
         gathered = collective.all_gather(
             local_stats,
             validate_signature=False,

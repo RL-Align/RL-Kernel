@@ -45,8 +45,8 @@ from rl_engine.integrations.common.runtime import (
 from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.attention.ablation import AttentionAblationConfig
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID as LOGP_BACKEND_ID
-from rl_engine.runtime.policy import strict_contract_enabled
 from rl_engine.runtime.groups import OperatorGroup
+from rl_engine.runtime.policy import strict_contract_enabled
 
 _MEGATRON_TP_QKV_DGRAD_COLLECTIVE_ATTR = "__rl_kernel_tp_qkv_dgrad_collective_backend__"
 
