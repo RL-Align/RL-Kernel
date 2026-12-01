@@ -46,7 +46,7 @@ from collections.abc import Sequence
 
 import torch
 
-from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
+from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.hierarchical import tree_add
@@ -295,14 +295,14 @@ class _RowParallelLoRA(torch.autograd.Function):
         grad = grad.contiguous()
         dz = g.gemm_f32(grad, b) * scale  # (T, r): reduction over N, not sharded
         dx = (
-            (fx.gemm(grad, w, out_dtype=F32) + g.gemm_f32(dz, a.float())).to(x.dtype)
+            (bg.gemm(grad, w, out_dtype=F32) + g.gemm_f32(dz, a.float())).to(x.dtype)
             if need_x
             else None
         )
         # token sums over every CP rank's rows; the BF16 grad rows serve dW and dB
         rows_g = par._cp_rows(grad, cp_shard, cp_group) if need_w or need_b else None
         rows_x = par._cp_rows(x, cp_shard, cp_group) if need_w or need_a else None
-        dw = fx.gemm(rows_g, rows_x, a_t=True) if need_w else None
+        dw = bg.gemm(rows_g, rows_x, a_t=True) if need_w else None
         da = (
             g.gemm_f32(par._cp_rows(dz, cp_shard, cp_group), rows_x.float(), a_t=True).to(a.dtype)
             if need_a
