@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""CPU checks of the matched component timing tool (RFC #738 ``image_perf_closeout``)."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+TOOL = Path(__file__).parents[3] / "tools/validation/models/h3_image_rl_components.py"
+
+
+@pytest.fixture(scope="module")
+def tool():
+    spec = importlib.util.spec_from_file_location("h3_image_rl_components", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_sample_plan_gives_each_sample_its_own_seed(tool):
+    prompts = [f"p{i}" for i in range(8)]
+    plan = tool.sample_plan(prompts, 4, 2, 4, 512)
+    assert [e["prompt"] for e in plan] == ["p4"] * 4 + ["p5"] * 4
+    assert len({e["seed"] for e in plan}) == 8
+    assert all(e["height"] == e["width"] == 512 for e in plan)
+
+
+@pytest.mark.parametrize("sample", range(40))
+def test_window_is_contiguous_inside_the_range(tool, sample):
+    steps = tool.window_steps(sample, 2, 0, 5, seed=0)
+    assert len(steps) == 2 and steps[1] == steps[0] + 1
+    assert 0 <= steps[0] and steps[-1] <= 5
+
+
+def test_window_is_seeded(tool):
+    first = [tool.window_steps(s, 2, 0, 5, seed=3) for s in range(16)]
+    assert first == [tool.window_steps(s, 2, 0, 5, seed=3) for s in range(16)]
+    assert len({tuple(w) for w in first}) > 1  # not one window for every sample
+
+
+def test_read_prompts_takes_the_user_turn(tool, tmp_path):
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    rows = [
+        {"prompt": [{"role": "system", "content": "s"}, {"role": "user", "content": "a cat"}]},
+        {"prompt": [{"role": "user", "content": "a dog"}]},
+    ]
+    path = tmp_path / "train.parquet"
+    pd.DataFrame(rows).to_parquet(path)
+    assert tool.read_prompts(path) == ["a cat", "a dog"]
+
+
+def test_summarize(tool):
+    assert tool.summarize([]) == {"count": 0}
+    s = tool.summarize([1.0, 3.0])
+    assert (s["count"], s["total"], s["mean"], s["min"], s["max"]) == (2, 4.0, 2.0, 1.0, 3.0)
