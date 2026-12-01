@@ -19,9 +19,10 @@ For every physical TP each rank recomputes the TP1 result locally (collective ``
 with ``torch.equal``: row-parallel outputs and input/weight gradients for ``o_proj`` and
 ``down_proj``, and outputs, input gradients and weight gradients of the attention (q_proj +
 gate_proj) and MLP (gate_proj + up_proj) column groups. TP1 is also checked against FP64, for
-repeat-run determinism and for batch invariance, and on GPU against the
-``DetGemmTreeReferenceOp`` gold for a subset of tokens. On CPU the [G] linear is that gold
-itself. Exit status is non-zero on any failed check.
+repeat-run determinism and for batch invariance. On GPU it is also checked against the
+``DetGemmTreeReferenceOp`` gold for a subset of tokens and, at Muse shapes, against single-GPU
+``dense_gemm`` with autograd on the full shapes (the RFC acceptance target). On CPU the [G]
+linear is that gold itself. Exit status is non-zero on any failed check.
 """
 
 from __future__ import annotations
@@ -254,10 +255,55 @@ def gold_checks(inp: Inputs, reference, tokens: int = 8) -> list[dict[str, Any]]
         for n, o in zip(names, outs, strict=True):
             _eq(checks, f"TP1 {n} forward vs gold", o[:tokens], gold(x, inp.weights[n]))
         lanes = [gold(inp.grads[n][:tokens], inp.weights[n].t()) for n in names]
-        total = lanes[0]
-        for lane in lanes[1:]:
-            total = total + lane
-        _eq(checks, f"TP1 {group} group grad_input vs gold", gx[:tokens], total)
+        _eq(checks, f"TP1 {group} group grad_input vs gold", gx[:tokens], lane_sum(lanes))
+    return checks
+
+
+def lane_sum(lanes) -> torch.Tensor:
+    """Declared-order lane sum of the single-GPU layer: FP32, left to right, one rounding."""
+
+    total = lanes[0].float()
+    for lane in lanes[1:]:
+        total = total + lane.float()
+    return total.to(DTYPE)
+
+
+def dense_gemm_checks(inp: Inputs, reference) -> list[dict[str, Any]]:
+    """TP1 against single-GPU ``dense_gemm`` on the full Muse shapes, autograd included.
+
+    This is the RFC acceptance target: TP2/4/8 equal TP1, and TP1 equals ``dense_gemm``.
+    """
+
+    from rl_engine.models.muse_glimmer.dense_gemm import dense_gemm
+
+    backend = "triton" if torch.version.hip is not None else "cuda"
+
+    def run(x, w, g):
+        x = x.clone().requires_grad_(True)
+        w = w.clone().requires_grad_(True)
+        out = dense_gemm(x, w, backend=backend)
+        out.backward(g)
+        return out.detach(), x.grad, w.grad
+
+    checks: list[dict[str, Any]] = []
+    for name in ROW_NAMES:
+        out, gx, gw = run(inp.inputs[name], inp.weights[name], inp.grads[name])
+        for part, actual, expected in zip(
+            ("forward", "grad_input", "grad_weight"),
+            reference["row"][name],
+            (out, gx, gw),
+            strict=True,
+        ):
+            _eq(checks, f"TP1 {name} {part} vs dense_gemm", actual, expected)
+    for group, names in tct.MUSE_COLUMN_GROUPS.items():
+        outs, gx, gws = reference["group"][group]
+        lanes = []
+        for i, n in enumerate(names):
+            out, lane_gx, gw = run(inp.hidden, inp.weights[n], inp.grads[n])
+            lanes.append(lane_gx)
+            _eq(checks, f"TP1 {n} forward vs dense_gemm", outs[i], out)
+            _eq(checks, f"TP1 {n} grad_weight vs dense_gemm", gws[i], gw)
+        _eq(checks, f"TP1 {group} group grad_input vs dense_gemm", gx, lane_sum(lanes))
     return checks
 
 
@@ -319,6 +365,8 @@ def run(rank: int, world: int, args) -> int:
         report["checks"] += tp1_checks(inp, reference)
         if device.type == "cuda":
             report["checks"] += gold_checks(inp, reference)
+            if args.shapes == "muse":
+                report["checks"] += dense_gemm_checks(inp, reference)
     for tp in args.tp:
         if tp > world:
             raise SystemExit(f"TP{tp} needs {tp} ranks, launched {world}")

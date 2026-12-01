@@ -39,13 +39,14 @@ G(s0..s7) = ((G(s0) + G(s1)) + (G(s2) + G(s3))) + ((G(s4) + G(s5)) + (G(s6) + G(
 Physical TP rank `r` owns canonical shards `[r·8/tp, (r+1)·8/tp)` and runs [G] once on its
 contiguous K slice, which yields its subtree root in BF16. The fixed-tree collective
 (`cuda_ipc_fixed_tree`, `rocm_ipc_fixed_tree` or `torch_distributed_balanced_tree`) folds the
-rank roots in the balanced order with a BF16 add at every node, which is the top of the same
-tree. No new kernel is needed.
+rank roots in the balanced order; every node adds in FP32 and rounds to BF16, which is the top of
+the same tree. No new kernel is needed.
 
 A column group (attention `q_proj` + `gate_proj`; MLP `gate_proj` + `up_proj`) reduces each
 lane's input gradient on its own rank tree (lanes are packed into one collective call), then adds
-the lanes left to right **in declared order in BF16**. This lane order is provisional until the
-single-GPU layer's order is pinned (shared with `full_model_chain`).
+the lanes left to right **in FP32 and rounds to BF16 once**. The order is the #558 trace order:
+`q, k, v, attn_gate` for attention and `mlp_gate, up` for the MLP. K and V join the attention
+group with `kv_head_replication`; until then the group is `q, attn_gate`.
 
 ## Precision and cast points
 
@@ -98,6 +99,11 @@ torchrun --nproc-per-node 8 tools/validation/models/museglimmer_tp_canonical_tre
 
 For each TP, every rank compares its output, input-gradient and weight-gradient slices with the
 locally recomputed TP1 result, which is one [G] call on the full weight, using `torch.equal`. TP1
-is also checked against FP64, for repeat-run determinism and for batch invariance. On GPU, TP1
-forward outputs and input gradients are compared with `DetGemmTreeReferenceOp` for the first 8
-tokens.
+is also checked against FP64, for repeat-run determinism and for batch invariance. On GPU:
+
+- **Acceptance:** at Muse shapes, TP1 equals single-GPU `dense_gemm` on the full shapes. That
+  covers outputs and, through `dense_gemm`'s own autograd, input and weight gradients; the
+  group input gradient sums the per-lane gradients in FP32 and rounds once. With the cross-TP
+  checks, TP2/4/8 therefore equal `dense_gemm`.
+- Forward outputs and input gradients are compared with `DetGemmTreeReferenceOp` for the first
+  8 tokens.

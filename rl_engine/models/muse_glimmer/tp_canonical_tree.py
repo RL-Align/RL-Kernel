@@ -130,10 +130,10 @@ def _official_projections() -> dict[str, ProjectionSpec]:
 
 MUSE_PROJECTIONS: dict[str, ProjectionSpec] = _official_projections()
 
-# Column-parallel projections that read the same input. Each lane's input gradient is reduced
-# on its own rank tree, then the lanes are added left to right in this declared order in BF16.
-# PROVISIONAL: the single-GPU layer's lane order has not been pinned yet (it is to be shared
-# with ``full_model_chain``). K/V join the attention group with ``kv_head_replication``.
+# Column-parallel projections that read the same input, in the #558 trace order
+# (attention: q, k, v, attn_gate; MLP: mlp_gate, up). Each lane's input gradient is reduced on
+# its own rank tree; the lanes are then added left to right in this order in FP32 and rounded to
+# BF16 once. K/V join the attention group, between q and the gate, with ``kv_head_replication``.
 MUSE_COLUMN_GROUPS: dict[str, tuple[str, ...]] = {
     "attention": ("self_attn.q_proj", "self_attn.gate_proj"),
     "mlp": ("mlp.gate_proj", "mlp.up_proj"),
@@ -463,7 +463,8 @@ def column_parallel_input_grad(
 
     Each lane is [G] over this rank's output-feature shard, which is a subtree root. The lanes
     are stacked into one fixed-tree collective call; the reduction is element-wise, so each
-    lane keeps its own rank tree. The lanes are then added in declared order in BF16.
+    lane keeps its own rank tree. The lanes are then added left to right in declared order in
+    FP32 and rounded to BF16 once.
     """
 
     tp = require_fixed_tree_collective(collective)
@@ -481,10 +482,10 @@ def column_parallel_input_grad(
     if len({tuple(r.shape) for r in roots}) != 1:
         raise CanonicalTreeError("column group lanes cover different token counts")
     reduced = _reduce_across_ranks(torch.stack(roots), collective)
-    total = reduced[0]
+    total = reduced[0].float()
     for lane in range(1, reduced.size(0)):
-        total = total + reduced[lane]
-    return total.reshape(*grad_outs[0].shape[:-1], specs[0].in_features)
+        total = total + reduced[lane].float()
+    return total.to(TREE_DTYPE).reshape(*grad_outs[0].shape[:-1], specs[0].in_features)
 
 
 def column_parallel_weight_grads(
@@ -545,7 +546,8 @@ def canonical_column_parallel_group(
     """Differentiable column-parallel projections that share one input.
 
     Returns this rank's output shard per projection. In backward, each lane of the input
-    gradient is reduced on its own rank tree, then the lanes are summed in declared order.
+    gradient is reduced on its own rank tree, then the lanes are summed in declared order in
+    FP32 and rounded once.
     """
 
     resolved = tuple(muse_projection(s) if isinstance(s, str) else s for s in specs)
@@ -602,7 +604,7 @@ def tp_canonical_provenance(
         "rounding": "every_leaf_and_merge",
         "tree_linear": gemm_id(linear),
         "column_groups": {k: list(v) for k, v in MUSE_COLUMN_GROUPS.items()},
-        "column_lane_sum": "declared_order_bf16_provisional",
+        "column_lane_sum": "declared_order_fp32_round_once",
         "canonical_shards": {s.name: [s.kind, s.canonical_width] for s in specs},
     }
 

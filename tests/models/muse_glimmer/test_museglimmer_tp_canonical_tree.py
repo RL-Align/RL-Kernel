@@ -257,6 +257,22 @@ def test_cross_tp_equals_tp1(tool, tp):
         assert len(results[rank]) == 16
 
 
+def test_column_lanes_sum_in_fp32_and_round_once():
+    """Lanes add left to right in FP32 with one rounding, not a BF16 rounding per add."""
+
+    specs = [tct.ProjectionSpec(f"lane{i}", tct.COLUMN_PARALLEL, 16, 8 * 32) for i in range(3)]
+    lane_values = iter([256.0, 1.0, 1.0])
+
+    def constant_linear(a, w):
+        return torch.full((a.size(0), w.size(0)), next(lane_values), dtype=torch.bfloat16)
+
+    grads = [torch.zeros(2, 8 * 32, dtype=torch.bfloat16) for _ in specs]
+    weights = [torch.zeros(8 * 32, 16, dtype=torch.bfloat16) for _ in specs]
+    total = tct.column_parallel_input_grad(grads, weights, specs, linear=constant_linear)
+    # FP32: 256 + 1 + 1 = 258, exact in BF16. A BF16 add per step gives 256 + 1 -> 256 twice.
+    assert torch.all(total == 258.0)
+
+
 def test_left_fold_collective_is_detected(tool, monkeypatch):
     """Negative control: a native-style left fold over ranks must not match TP1."""
 
@@ -337,6 +353,6 @@ def test_provenance_records_topology(tool):
     assert prov["node_dtype"] == "bfloat16"
     assert prov["rounding"] == "every_leaf_and_merge"
     assert prov["tree_linear"] == "det_gemm_tree_reference"
-    assert prov["column_lane_sum"] == "declared_order_bf16_provisional"
+    assert prov["column_lane_sum"] == "declared_order_fp32_round_once"
     assert prov["canonical_shards"]["mlp.down_proj"] == ["row", 2496]
     assert prov["collective_backend"] == tool.SIMULATED_BACKEND_ID
