@@ -15,6 +15,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from rl_engine.utils.eager_dispatch import direct_call_allowed
+
 _SUPPORTED_WORLD_SIZES = (1, 2, 4, 8)
 _DEFAULT_MAX_SIZE_BYTES = 64 * 1024 * 1024
 _COLLECTIVE_STAGING_FRAMES = 3
@@ -64,8 +66,7 @@ def _ipc_allocation_context():
     return nullcontext()
 
 
-@torch.library.custom_op(DETERMINISTIC_ALL_REDUCE_OP, mutates_args={"input"})
-def _deterministic_all_reduce_(input: torch.Tensor, collective_handle: int) -> None:
+def _deterministic_all_reduce_impl(input: torch.Tensor, collective_handle: int) -> None:
     """Expose the stateful IPC reduction as an explicit graph mutation."""
 
     from rl_engine import _C
@@ -74,6 +75,11 @@ def _deterministic_all_reduce_(input: torch.Tensor, collective_handle: int) -> N
         _C.deterministic_collective_rocm_ipc_all_reduce_input(collective_handle, input, input)
     else:
         _C.deterministic_collective_all_reduce_fused(collective_handle, input, input)
+
+
+_deterministic_all_reduce_ = torch.library.custom_op(
+    DETERMINISTIC_ALL_REDUCE_OP, _deterministic_all_reduce_impl, mutates_args={"input"}
+)
 
 
 @_deterministic_all_reduce_.register_fake
@@ -91,12 +97,14 @@ def deterministic_all_reduce_inplace(
 ) -> torch.Tensor:
     """Run the graph-visible deterministic all-reduce in place."""
 
-    _deterministic_all_reduce_(input, collective_handle)
+    if direct_call_allowed(input):
+        _deterministic_all_reduce_impl(input, collective_handle)
+    else:
+        _deterministic_all_reduce_(input, collective_handle)
     return input
 
 
-@torch.library.custom_op(DETERMINISTIC_STAGING_RESERVE_OP, mutates_args={"staging"})
-def _deterministic_staging_reserve_(staging: torch.Tensor, collective_handle: int) -> None:
+def _deterministic_staging_reserve_impl(staging: torch.Tensor, collective_handle: int) -> None:
     """Wait until every peer has finished reading the shared direct-output slot."""
 
     from rl_engine import _C
@@ -107,6 +115,11 @@ def _deterministic_staging_reserve_(staging: torch.Tensor, collective_handle: in
         _C.deterministic_collective_prepare_staged(collective_handle, staging)
 
 
+_deterministic_staging_reserve_ = torch.library.custom_op(
+    DETERMINISTIC_STAGING_RESERVE_OP, _deterministic_staging_reserve_impl, mutates_args={"staging"}
+)
+
+
 @_deterministic_staging_reserve_.register_fake
 def _deterministic_staging_reserve_fake(
     staging: torch.Tensor,
@@ -115,8 +128,7 @@ def _deterministic_staging_reserve_fake(
     del staging, collective_handle
 
 
-@torch.library.custom_op(DETERMINISTIC_STAGED_ALL_REDUCE_OP, mutates_args=())
-def _deterministic_staged_all_reduce(
+def _deterministic_staged_all_reduce_impl(
     staging: torch.Tensor,
     collective_handle: int,
 ) -> torch.Tensor:
@@ -130,6 +142,11 @@ def _deterministic_staged_all_reduce(
     else:
         _C.deterministic_collective_all_reduce_staged(collective_handle, staging, output)
     return output
+
+
+_deterministic_staged_all_reduce = torch.library.custom_op(
+    DETERMINISTIC_STAGED_ALL_REDUCE_OP, _deterministic_staged_all_reduce_impl, mutates_args=()
+)
 
 
 @_deterministic_staged_all_reduce.register_fake
@@ -146,7 +163,10 @@ def deterministic_staging_reserve(
     *,
     collective_handle: int,
 ) -> torch.Tensor:
-    _deterministic_staging_reserve_(staging, collective_handle)
+    if direct_call_allowed(staging):
+        _deterministic_staging_reserve_impl(staging, collective_handle)
+    else:
+        _deterministic_staging_reserve_(staging, collective_handle)
     return staging
 
 
@@ -155,6 +175,8 @@ def deterministic_all_reduce_staged(
     *,
     collective_handle: int,
 ) -> torch.Tensor:
+    if direct_call_allowed(staging):
+        return _deterministic_staged_all_reduce_impl(staging, collective_handle)
     return _deterministic_staged_all_reduce(staging, collective_handle)
 
 
