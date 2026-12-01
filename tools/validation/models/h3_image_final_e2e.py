@@ -877,6 +877,8 @@ def cmd_sglang(args: argparse.Namespace) -> int:
     )
     if args.text_encoder:
         kwargs["component_paths"] = {"text_encoder": str(args.text_encoder)}
+    if args.master_port is not None:
+        kwargs["master_port"] = args.master_port
     gen = DiffGenerator.from_pretrained(**kwargs)
     table = st.requests(args.root)
     plan = [
@@ -1532,6 +1534,14 @@ def main(argv: list[str] | None = None) -> int:
         help="serve only this repeat (one request per process with one fixture and one arm)",
     )
     s.add_argument("--tag", default="", help="names this process's serve folder and record")
+    s.add_argument(
+        "--master-port",
+        type=int,
+        default=None,
+        help="the worker's torch.distributed port (SGLang's default 30005); give processes that "
+        "start together distinct ports: SGLang checks the port when it parses the arguments and "
+        "binds it later, so two of them can both take the default and one fails with EADDRINUSE",
+    )
 
     r = sub.add_parser("replay")
     r.add_argument("--root", required=True, type=Path)
