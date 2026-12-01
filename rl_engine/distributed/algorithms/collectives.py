@@ -26,6 +26,25 @@ _COLLECTIVES: dict[tuple[int, int, int, int], Any] = {}
 DETERMINISTIC_ALL_REDUCE_OP = "rl_kernel::deterministic_all_reduce_"
 DETERMINISTIC_STAGING_RESERVE_OP = "rl_kernel::deterministic_staging_reserve_"
 DETERMINISTIC_STAGED_ALL_REDUCE_OP = "rl_kernel::deterministic_staged_all_reduce"
+# Optional override of the large-message all-reduce schedule (CUDA IPC only):
+# unset keeps the extension default (two-shot from 8 MiB on TP >= 4), "off"
+# or a negative value keeps the one-shot schedule, an integer sets the
+# smallest two-shot message in bytes. Both schedules are bitwise identical.
+TWO_SHOT_MIN_BYTES_ENV = "RL_KERNEL_DET_ALL_REDUCE_TWO_SHOT_MIN_BYTES"
+
+
+def _two_shot_min_bytes_from_environment() -> int | None:
+    raw = os.environ.get(TWO_SHOT_MIN_BYTES_ENV, "").strip().lower()
+    if not raw:
+        return None
+    if raw in {"off", "none", "disabled", "one_shot"}:
+        return -1
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{TWO_SHOT_MIN_BYTES_ENV} must be an integer or 'off', got {raw!r}"
+        ) from exc
 
 
 def _ipc_allocation_context():
@@ -332,14 +351,18 @@ class DeterministicCollective:
                     f"LD_PRELOAD={os.environ.get('LD_PRELOAD', '')}"
                 )
             raise
+        two_shot_min_bytes = _two_shot_min_bytes_from_environment()
         local_meta = {
             "handle": handle,
             "offset": int(offset),
             "capacity": self.max_size_bytes,
             "hostname": socket.gethostname(),
+            "two_shot_min_bytes": two_shot_min_bytes,
         }
         gathered_meta = self._exchange_meta(local_meta)
         self._validate_meta(gathered_meta)
+        if {meta.get("two_shot_min_bytes") for meta in gathered_meta} != {two_shot_min_bytes}:
+            raise ValueError(f"all ranks must use the same {TWO_SHOT_MIN_BYTES_ENV}")
 
         handles = [meta["handle"] for meta in gathered_meta]
         offsets = [meta["offset"] for meta in gathered_meta]
@@ -349,6 +372,8 @@ class DeterministicCollective:
             offsets,
             self.rank,
         )
+        if two_shot_min_bytes is not None:
+            self._apply_two_shot_min_bytes(two_shot_min_bytes)
 
     def _create_npu_state(self) -> None:
         self._lock = threading.Lock()
@@ -388,6 +413,54 @@ class DeterministicCollective:
         capacities = {meta["capacity"] for meta in complete_meta}
         if capacities != {self.max_size_bytes}:
             raise ValueError("all ranks must use the same max_size_bytes")
+
+    # ------------------------------------------------------------------ #
+    # Schedule selection
+    # ------------------------------------------------------------------ #
+
+    @property
+    def two_shot_min_bytes(self) -> int | None:
+        """Smallest fused all-reduce that uses the two-shot schedule.
+
+        ``None`` when the backend has no two-shot schedule (NPU, or a CUDA
+        extension built before it existed); a negative value means disabled.
+        """
+
+        getter = getattr(self._extension, "deterministic_collective_two_shot_min_bytes", None)
+        if self._backend != "cuda" or getter is None or not self._handle:
+            return None
+        return int(getter(self._handle))
+
+    def set_two_shot_min_bytes(self, min_bytes: int) -> None:
+        """Collectively select the large all-reduce schedule on every rank.
+
+        Every rank must pass the same value (checked here, with a host
+        synchronization): ranks that disagree would run different schedules
+        over the same staging buffers. Both schedules evaluate every element
+        with the same fixed tree, so results are bitwise identical.
+        """
+
+        self._check_open()
+        if self._backend != "cuda":
+            raise RuntimeError("the two-shot schedule is only available on CUDA")
+        values: list[int | None] = [None] * self.world_size
+        dist.all_gather_object(values, int(min_bytes), group=self.group)
+        if set(values) != {int(min_bytes)}:
+            raise ValueError(f"all ranks must set the same two-shot threshold; got {values}")
+        with self._lock:
+            torch.cuda.synchronize(self.device)
+            self._apply_two_shot_min_bytes(int(min_bytes))
+        self._synchronize_ranks()
+
+    def _apply_two_shot_min_bytes(self, min_bytes: int) -> None:
+        setter = getattr(self._extension, "deterministic_collective_set_two_shot_min_bytes", None)
+        if setter is None:
+            if min_bytes >= 0:
+                raise RuntimeError(
+                    "this RL-Kernel CUDA extension has no two-shot all-reduce; rebuild it"
+                )
+            return
+        setter(self._handle, int(min_bytes))
 
     # ------------------------------------------------------------------ #
     # Public collectives
@@ -839,6 +912,7 @@ from rl_engine.distributed.transports.rccl import (  # noqa: E402
 
 __all__ = [
     "DETERMINISTIC_ALL_REDUCE_OP",
+    "TWO_SHOT_MIN_BYTES_ENV",
     "DeterministicCollective",
     "RCCLDeterministicCollective",
     "TorchDistributedDeterministicCollective",
