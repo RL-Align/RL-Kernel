@@ -10,10 +10,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from rl_engine.integrations.common.runtime import (
-    FrameworkOperatorIntegration,
-    UnsupportedGroupPath,
-)
+from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration, UnsupportedGroupPath
 from rl_engine.integrations.engines.rollout.vllm import operators as vops
 from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
 from rl_engine.integrations.engines.train.megatron import operators as mops

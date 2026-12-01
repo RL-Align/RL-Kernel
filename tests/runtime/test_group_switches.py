@@ -36,19 +36,14 @@ def test_dense_subset_matrix(groups):
         if valid:
             assert validate_group_selection(groups, mode) == groups
             assert (
-                IntegrationPlan.from_groups(groups, mode=mode).group_plan.enabled_groups
-                == groups
+                IntegrationPlan.from_groups(groups, mode=mode).group_plan.enabled_groups == groups
             )
         else:
-            with pytest.raises(
-                ValueError, match="G5 requires G2" if invalid_dependency else None
-            ):
+            with pytest.raises(ValueError, match="G5 requires G2" if invalid_dependency else None):
                 validate_group_selection(groups, mode)
 
 
-@pytest.mark.parametrize(
-    "groups", ["G9", "foo", "G6", "G7", "G1,,G2", "none,G1", "G1,g1"]
-)
+@pytest.mark.parametrize("groups", ["G9", "foo", "G6", "G7", "G1,,G2", "none,G1", "G1,g1"])
 def test_invalid_groups(groups):
     with pytest.raises(ValueError):
         IntegrationPlan.from_groups(groups)
@@ -57,11 +52,7 @@ def test_invalid_groups(groups):
 def test_mode_resolution():
     strict = IntegrationPlan.from_mode("strict").group_plan
     assert strict.enabled_groups == DENSE_GROUPS
-    assert (
-        strict.validated
-        and strict.fail_on_fallback
-        and strict.bitwise_consistent_eligible
-    )
+    assert strict.validated and strict.fail_on_fallback and strict.bitwise_consistent_eligible
     for mode in ("off", "observe"):
         disabled = IntegrationPlan.from_mode(mode).group_plan
         assert not disabled.enabled_groups
@@ -108,9 +99,7 @@ def test_environment_plan_transitions(monkeypatch, plan):
     assert plan.group_plan.validated == (
         plan.group_plan.mode != "relaxed" or bool(plan.group_plan.preset)
     )
-    assert plan.group_plan.bitwise_consistent_eligible == (
-        plan.group_plan.mode == "strict"
-    )
+    assert plan.group_plan.bitwise_consistent_eligible == (plan.group_plan.mode == "strict")
     legacy = IntegrationPlan.from_case_ids(attention="P/R", ffn="R/P")
     configure_integration_environment(legacy)
     assert all(name not in os.environ for name in group_env)

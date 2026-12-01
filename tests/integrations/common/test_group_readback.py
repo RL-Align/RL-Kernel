@@ -5,10 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from rl_engine.integrations.common.runtime import (
-    FrameworkOperatorIntegration,
-    UnsupportedGroupPath,
-)
+from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration, UnsupportedGroupPath
 from rl_engine.runtime.groups import OperatorGroup
 from rl_engine.runtime.plan import IntegrationPlan
 
@@ -42,8 +39,7 @@ def test_relaxed_coupled_fallback_and_unused_paths():
     payload = integration.readback()
     assert payload["deviated_from_preset"]
     assert (
-        payload["groups"]["G5"]["subpaths"]["ffn_collective"]["fallback_reason"]
-        == "G2.ffn: bias"
+        payload["groups"]["G5"]["subpaths"]["ffn_collective"]["fallback_reason"] == "G2.ffn: bias"
     )
     assert payload["groups"]["G1"]["actual_backend"] == "unobserved"
     integration.assert_groups_ready({G2: ["ffn"], G5: ["ffn_collective"]})
@@ -79,13 +75,9 @@ def test_fallback_guard():
     native = Mock()
     operator = Mock(side_effect=UnsupportedGroupPath("unsupported"))
     with pytest.raises(RuntimeError, match="strict route"):
-        strict.execute_group(
-            G4, "selected_logp", operator, native, backend="rlkernel.logp"
-        )
+        strict.execute_group(G4, "selected_logp", operator, native, backend="rlkernel.logp")
     native.assert_not_called()
     with pytest.raises(RuntimeError, match="missing native callback"):
-        relaxed.execute_group(
-            G4, "selected_logp", operator, None, backend="rlkernel.logp"
-        )
+        relaxed.execute_group(G4, "selected_logp", operator, None, backend="rlkernel.logp")
     assert strict.readback()["groups"]["G4"]["fallback"]
     assert relaxed.readback()["groups"]["G4"]["call_count"] == 0
