@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 from rl_engine.integrations.common.state import (
     clear_active_integration,
     get_active_integration,
@@ -33,11 +34,12 @@ from rl_engine.integrations.orchestrators.areal.config import (
 )
 from rl_engine.integrations.orchestrators.areal.install import (
     PROVIDER_STRICT_ENV,
+    assert_installation_ready,
     export_rollout_environment,
     export_runtime_environment,
     install_from_config,
 )
-from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
+from rl_engine.runtime.plan import Implementation
 
 CASE_ENVS = ("RL_KERNEL_ATTENTION_CASE", "RL_KERNEL_FFN_CASE", "RL_KERNEL_LOGP_CASE")
 EXPORTED = ("RL_KERNEL_MODE", PROVIDER_STRICT_ENV, *CASE_ENVS, READBACK_ENV)
@@ -133,19 +135,40 @@ def test_strict_install_forwards_the_all_rl_kernel_plan(tmp_path: Path, monkeypa
     import rl_engine.integrations.orchestrators.areal.install as install_module
 
     seen: dict[str, object] = {}
-    sentinel = object()
+
+    class _Stub:
+        """Stands in for the Megatron integration: records the plan, reports hooks."""
+
+        def __init__(self, plan) -> None:  # noqa: ANN001
+            self._plan = plan
+
+        def readback(self):  # noqa: ANN201
+            hooks = {
+                module: f"stub.{module}"
+                for module, case in self._plan.cases.items()
+                if case.implementation_for("training") is Implementation.RL_KERNEL
+            }
+            return {
+                "framework": "megatron",
+                "target": "training",
+                "plan": self._plan.to_dict(),
+                "installed_hooks": hooks,
+                "fallbacks": [],
+                "profile_calls": {},
+                "operators": {},
+            }
 
     def recorder(plan, **kwargs):  # noqa: ANN001, ANN003
         seen["plan"] = plan
         seen["kwargs"] = kwargs
-        return sentinel
+        return _Stub(plan)
 
     monkeypatch.setattr(install_module, "install_megatron_integration", recorder)
     config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
 
     result = install_module.install_from_config(config, attention_classes=(), ffn_classes=())
 
-    assert result is sentinel
+    assert isinstance(result, _Stub)
     plan = seen["plan"]
     assert {module: case.case_id for module, case in plan.cases.items()} == {
         "attention": "R/R",
@@ -233,18 +256,53 @@ def test_a_successful_install_keeps_the_exported_environment(tmp_path: Path) -> 
         assert os.environ[name] == "P/P"
 
 
+def test_startup_assertion_passes_when_every_selected_route_is_installed() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    class _Ready:
+        def readback(self):  # noqa: ANN201
+            return {
+                "framework": "megatron",
+                "target": "training",
+                "plan": config.plan.to_dict(),
+                "installed_hooks": {"attention": "a", "ffn": "f", "logp": "l"},
+                "fallbacks": [],
+                "profile_calls": {},
+                "operators": {},
+            }
+
+    assert_installation_ready(config, _Ready())
+
+
+def test_startup_assertion_names_the_route_that_was_not_installed() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    class _Missing:
+        def readback(self):  # noqa: ANN201
+            return {
+                "framework": "megatron",
+                "target": "training",
+                "plan": config.plan.to_dict(),
+                "installed_hooks": {"attention": "a", "ffn": "f"},
+                "fallbacks": [],
+                "profile_calls": {},
+                "operators": {},
+            }
+
+    with pytest.raises(RuntimeError, match="selected route\\(s\\) not installed: logp"):
+        assert_installation_ready(config, _Missing())
+
+
+def test_startup_assertion_rejects_an_enabled_run_that_installed_nothing() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    with pytest.raises(RuntimeError, match="nothing was installed"):
+        assert_installation_ready(config, None)
+
+
 def test_a_missing_megatron_module_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
     """A strict install on an older megatron must say what is missing, not just fail."""
-    import builtins
-
     from rl_engine.integrations.orchestrators.areal import install
-
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name.endswith("linear_cross_entropy"):
-            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
-        return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(
         install,
@@ -256,7 +314,7 @@ def test_a_missing_megatron_module_is_explained(monkeypatch: pytest.MonkeyPatch)
             )
         ),
     )
-    config = ArealConfig.from_mapping({"rl_kernel_areal_mode": "strict"})
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
 
     with pytest.raises(RuntimeError, match="linear_cross_entropy"):
         install.install_from_config(config)

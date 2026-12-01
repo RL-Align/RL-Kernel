@@ -176,6 +176,35 @@ comparison, path = mismatch.compare_and_record(
 print(mismatch.summarize(comparison))
 ```
 
+## Two gates behind a "strict" claim
+
+"Strict" needs two different checks, because they can be decided at different
+times and by different people:
+
+| Gate | When | Question | Where |
+| --- | --- | --- | --- |
+| Installation | worker start, right after install | is every selected route hooked in this process? | `install.assert_installation_ready` |
+| Execution | after the run | did every selected route actually run, on the intended backend, with no fallback? | `verify.check_directory` |
+
+The second gate cannot run at startup: at that moment no forward has happened, so
+a "did it execute" check would fail on every honest run.
+
+`launch.py` applies the execution gate automatically for `strict` runs that have a
+readback directory, and turns a disagreement into a non-zero exit:
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.verify \
+  --readbacks /abs/path/to/run/readbacks
+# strict-ready: 8 readback(s) in ...
+# NOT strict-ready: ...
+#   - megatron-training-4242.json (training): zero calls: ffn
+```
+
+`--expect-target` narrows which roles must be present (default: `training` and
+`rollout`); `--allow-native` judges a native run, where a plan that selects no
+RL-Kernel route is not a failure. A strict run without a readback directory is
+reported as unverified rather than silently accepted.
+
 ## Why the configuration travels as a file
 
 AReaL builds a training worker's environment from a fixed whitelist
