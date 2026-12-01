@@ -97,6 +97,18 @@ two nodes.
   ascending row order, so each rounding is the unsharded one for any shard sizes. The backward is
   serial over the ranks by construction and each rank holds one full K/V: exactness, not speed or
   memory. It needs `attention="h3_full"` (the #553 kernels); the interim attention is Ulysses only.
+- `attention="fa4"` (`h3-fa4-deterministic-v1`, `fa4_attention.py`): FlashAttention 4's CuTe
+  kernels through the repo's strict FA4 core (no split-KV, `deterministic=True`). Each head is its
+  own program and a row depends only on its own query and all keys in a fixed order, so the bytes
+  repeat and do not depend on the batch or on the head count of the launch (56 / 28 / 14 / 7):
+  TP, Ulysses CP and the single-GPU run agree bitwise. Ulysses only (FA4 has no entry that
+  continues another rank's dK / dV accumulators). It rounds the softmax probabilities to BF16
+  before `P @ V`, like SDPA, so its error against FP64 is the provider's (2.3e-3 relative L2 at
+  4,296 rows), about 1.4x #553's (1.66e-3); #553 and FA4 are each deterministic, not equal to each
+  other, so a grid and its canonical run use the same one. At 4,296 rows on B200, forward +
+  backward of 7 heads takes 0.72 ms against #553's 44.5 ms. The rollout (`h3_omni_model`) takes the
+  actor's attention (`rlk_h3_install(attention=...)`), and the grid report names the FA4 source and
+  version (`attention_readback`).
 - `scatter_packed` / `gather_packed`: exact packed IO, ragged gather by padding: `distributed_packed_io`.
   `scatter_from_root` (only one rank holds the packed input; point-to-point row ranges),
   `gather_selected` (only the selected rows travel, e.g. `video_indices`, with an adjoint that
@@ -330,9 +342,12 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
 
 ## Limits
 
-- Attention and SwiGLU inside the block are the repo's interim operators and the QK norm is
-  `h3_qk_rmsnorm_d128`; the parallel rows only require them to be row/head independent, which the
-  bitwise results confirm.
+- Attention inside the block is the grid's `attention`: the #553 kernels (`h3_full`, the default
+  of the tools, the actor and the rollout), FA4 deterministic (`fa4`) or the repo's interim
+  operator (`interim`, tests only). SwiGLU is the interim operator, the QK norm is
+  `h3_qk_rmsnorm_d128` and Q/K RoPE is `h3_mm_rope_3axis_partial` (the rows the one-block replay
+  binds); the parallel rows only require them to be row/head independent, which the bitwise results
+  confirm.
 - Pipeline stages (`h3-pipeline-v1`) cover the actor's forward and backward. The vLLM-Omni rollout
   still refuses pipeline parallelism (`h3_omni_model`).
 - A stage that raises in the middle of a pass leaves the other stages waiting until the process

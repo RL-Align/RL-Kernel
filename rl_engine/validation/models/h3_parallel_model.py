@@ -440,6 +440,16 @@ def first_drift(
     return None
 
 
+def _attention_readback(attention: str) -> dict[str, Any] | None:
+    """The FA4 build ``attention="fa4"`` runs (source, version, fixed knobs); ``None`` otherwise."""
+
+    if attention != "fa4":
+        return None
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+    return fa4_attention.readback()
+
+
 def _base_gemm_readback() -> dict[str, Any] | None:
     """The backend of the grid's base GEMMs (``base_gemm``: quack or Triton, the same bytes)."""
 
@@ -495,6 +505,7 @@ def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
             None if grid.cp == 1 else "h3-ring-cp-v1" if grid.cp_mode == "ring" else "ulysses"
         ),
         "attention": grid.attention,
+        "attention_readback": _attention_readback(grid.attention),
         "base_gemm": _base_gemm_readback(),
         "kernels": ops.backends(),
     }
