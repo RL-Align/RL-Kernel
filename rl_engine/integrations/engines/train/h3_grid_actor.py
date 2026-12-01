@@ -45,7 +45,7 @@ import math
 import os
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -107,7 +107,7 @@ class H3GridActor:
         model,
         grid: h3_tp.Grid,
         *,
-        sp: bool,
+        sp: bool | Literal["auto"],
         strict_boundaries: bool,
         ops: hb.CandidateOps | None = None,
         group: dist.ProcessGroup | None = None,
@@ -115,9 +115,16 @@ class H3GridActor:
     ):
         """``group`` holds every rank of the grid (default: the whole world; with ``pipeline`` every
         rank of every stage). The canonical ``Grid(1, 1)`` run of each rank passes a group of that
-        rank alone. ``pipeline`` makes this rank a stage (``grid`` is then its stage's grid)."""
+        rank alone. ``pipeline`` makes this rank a stage (``grid`` is then its stage's grid).
+        ``sp="auto"`` decides sequence parallelism per sequence: on when every CP rank's rows split
+        evenly over the TP ranks, off otherwise (both give the same bytes, ``h3-parallel-v2``); a
+        trainer whose packed lengths vary with the prompt can then not be refused by ``sp=True``."""
 
+        if not (isinstance(sp, bool) or sp == "auto"):
+            raise ValueError(f"sp must be True, False or 'auto', got {sp!r}")
         if pipeline is not None:
+            if sp == "auto":
+                raise ValueError("sp='auto' is not supported with a pipeline")
             if pipeline.grid is not grid:
                 raise ValueError("grid must be the pipeline layout's grid")
             if pipeline.stage.total != len(model.transformer_blocks):
@@ -183,7 +190,7 @@ class H3GridActor:
         self._runner: pipe.Pipeline | None = None
         if pipeline is not None:
             self._runner = pipe.Pipeline(
-                model, pipeline, sp=sp, strict_boundaries=strict_boundaries, ops=ops
+                model, pipeline, sp=sp is True, strict_boundaries=strict_boundaries, ops=ops
             )
 
     @property

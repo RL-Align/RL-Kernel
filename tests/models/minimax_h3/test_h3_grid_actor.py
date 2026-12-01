@@ -7,6 +7,7 @@ The bitwise training step against the single-GPU run is G5 (``h3_grid_train_step
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -142,6 +143,44 @@ class TestParameters:
         model.transformer_blocks[1].__dict__[pm.LORA_ATTR]["scale"] = 1.0
         with pytest.raises(ValueError, match="scales differ"):
             _actor(model)
+
+
+class TestSequenceParallelChoice:
+    """``sp="auto"``: the actor hands the per-sequence choice to the grid (``pm.sp_divides``)."""
+
+    def test_auto_reaches_the_grid_execution_and_the_readback(self, monkeypatch):
+        seen = {}
+
+        def execution(model, grid, *, sp, **kw):
+            seen["sp"] = sp
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(ga.pm, "parallel_model_execution", execution)
+        actor = ga.H3GridActor(_model(), _grid(), sp="auto", strict_boundaries=False)
+        with actor._execution():
+            pass
+        assert seen == {"sp": "auto"}
+        ops = SimpleNamespace(backends=dict)
+        assert pm.grid_readback(actor.grid, sp=actor.sp, ops=ops)["sp"] == "auto"
+
+    @pytest.mark.parametrize("sp", ["on", 1, None])
+    def test_other_values_are_refused(self, sp):
+        with pytest.raises(ValueError, match="sp must be True, False or 'auto'"):
+            ga.H3GridActor(_model(), _grid(), sp=sp, strict_boundaries=False)
+
+    def test_auto_is_refused_with_a_pipeline(self):
+        layout = _stage_layout(0)
+        with pytest.raises(ValueError, match="sp='auto' is not supported with a pipeline"):
+            ga.H3GridActor(
+                _model(), layout.grid, sp="auto", strict_boundaries=False, pipeline=layout
+            )
+
+    @pytest.mark.parametrize(
+        ("length", "split"), [(4296, True), (3980, False), (3983, False), (3984, True)]
+    )
+    def test_g6_lengths(self, length, split):
+        """TP4 x CP2: the recipe size splits; the G6 packs of 3,980 / 3,983 rows do not."""
+        assert pm.sp_divides(4, 2, length) is split
 
 
 class TestGradients:
