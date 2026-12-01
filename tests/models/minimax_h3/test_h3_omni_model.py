@@ -980,6 +980,20 @@ class TestRolloutReportGates:
         assert batch_twins(drifted) == (2, 1)
         assert batch_twins([call("a", 1)]) == (0, 0)
 
+    def test_canonical_replays_the_engine_runs_attention(self):
+        from tools.validation.models import h3_omni_rollout_report as tool
+
+        engine = {"install": [[{"attention": "fa4", "strict_boundaries": False}] * 4]}
+        assert tool.canonical_settings(engine, None, True) == ("fa4", False)
+        assert tool.canonical_settings(engine, "fa4", True) == ("fa4", False)
+        with pytest.raises(ValueError, match="differs from the engine run's 'fa4'"):
+            tool.canonical_settings(engine, "h3_full", False)
+        # a record from before the option ran h3_full; no record: this stage's flags
+        older = {"install": [[{"strict_boundaries": True}]]}
+        assert tool.canonical_settings(older, None, False) == ("h3_full", True)
+        assert tool.canonical_settings({}, None, False) == ("h3_full", False)
+        assert tool.canonical_settings({}, "fa4", True) == ("fa4", True)
+
     def test_replays_read_only_this_runs_listed_captures(self, tmp_path):
         from types import SimpleNamespace
 
