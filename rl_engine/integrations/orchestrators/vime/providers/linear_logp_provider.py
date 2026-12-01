@@ -11,7 +11,7 @@ owns the numerical backend, TP reduction, and provenance.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,8 +25,12 @@ from rl_engine.contracts.operators.logprob import (
     ReductionSpec,
     ShardingSpec,
 )
-from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID, DEFAULT_NUM_VOCAB_TILES
-from rl_engine.runtime.plan import Implementation, operator_ablation_case
+from rl_engine.reference.logprob.vocab_parallel_logp import (
+    BACKEND_ID,
+    DEFAULT_NUM_VOCAB_TILES,
+)
+from rl_engine.runtime.groups import OperatorGroup
+from rl_engine.runtime.plan import integration_plan_from_environment
 from rl_engine.runtime.registry import kernel_registry
 
 
@@ -279,11 +283,15 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
     projection = getattr(context, "projection", None)
     partition = getattr(context, "vocab_partition", None)
     if strict and not isinstance(hidden, torch.Tensor):
-        raise RuntimeError("strict Vime linear_logp request is missing structural context")
+        raise RuntimeError(
+            "strict Vime linear_logp request is missing structural context"
+        )
     if linear_logp is None and strict and isinstance(hidden, torch.Tensor):
         linear_logp = _default_strict_linear_logp()
     if linear_logp is not None and isinstance(hidden, torch.Tensor):
-        if projection is None or not isinstance(getattr(projection, "weight", None), torch.Tensor):
+        if projection is None or not isinstance(
+            getattr(projection, "weight", None), torch.Tensor
+        ):
             raise RuntimeError("linear_logp context must expose projection.weight")
         if partition is None:
             raise RuntimeError("linear_logp context must expose vocab_partition")
@@ -316,7 +324,9 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         if materialized_local_logits:
             reuse_local_logits = True
         if keep_mask is not None and not reuse_local_logits:
-            raise RuntimeError("strict top-p replay requires reusable materialized local logits")
+            raise RuntimeError(
+                "strict top-p replay requires reusable materialized local logits"
+            )
         with_entropy = bool(getattr(request, "with_entropy", False))
         with_entropy_grad = bool(getattr(request, "with_entropy_grad", False))
         local_logits_temperature = _local_logits_temperature(request)
@@ -334,10 +344,14 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             if materialized_local_logits:
                 local_logits = request_logits
             if not isinstance(local_logits, torch.Tensor):
-                raise RuntimeError("strict reusable LM-head context is missing local logits")
+                raise RuntimeError(
+                    "strict reusable LM-head context is missing local logits"
+                )
             if keep_mask is not None:
                 if keep_mask.shape != local_logits.shape:
-                    raise RuntimeError("strict top-p replay mask must match local logits")
+                    raise RuntimeError(
+                        "strict top-p replay mask must match local logits"
+                    )
                 local_logits = local_logits.masked_fill(~keep_mask, float("-inf"))
             from_local_logits = getattr(linear_logp, "from_local_logits", None)
             if not callable(from_local_logits):
@@ -393,7 +407,9 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         entropy_provenance: dict[str, Any] = {}
         if fast_metric_entropy:
             if strict_lse is None:
-                raise RuntimeError("metric-only entropy requires the strict local-logits LSE")
+                raise RuntimeError(
+                    "metric-only entropy requires the strict local-logits LSE"
+                )
             entropy = _metric_entropy_from_strict_lse(
                 local_logits,
                 strict_lse,
@@ -463,16 +479,18 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             "hidden_shape": list(hidden.shape),
             "hidden_dtype": str(hidden.dtype).replace("torch.", ""),
             "target_shape": list(request.target_ids.shape),
-            "tp_world_size": int(getattr(request, "metadata", {}).get("tp_world_size", 1)),
+            "tp_world_size": int(
+                getattr(request, "metadata", {}).get("tp_world_size", 1)
+            ),
             "tp_rank": int(getattr(request, "metadata", {}).get("tp_rank", 0)),
-            "cp_world_size": int(getattr(request, "token_layout").world_size),
-            "cp_rank": int(getattr(request, "token_layout").rank),
+            "cp_world_size": int(request.token_layout.world_size),
+            "cp_rank": int(request.token_layout.rank),
         }
         backend_id = str(provenance.get("actual_backend", linear_logp.backend_id))
         contract_id = (
             "linear_logp:"
             f"tp={getattr(request, 'metadata', {}).get('tp_world_size', 1)}:"
-            f"cp={getattr(request, 'token_layout').world_size}:"
+            f"cp={request.token_layout.world_size}:"
             f"vocab={partition.padded_size}"
         )
         return LinearLogpResult(
@@ -490,8 +508,13 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
 
     contract, num_vocab_tiles = _contract_for_request(request)
     dispatch = kernel_registry.get_logprob_op(contract, requested_backend=BACKEND_ID)
-    if dispatch.provenance["actual_backend"] != BACKEND_ID or dispatch.provenance["fallback"]:
-        raise RuntimeError("explicit WS2 backend dispatch changed during materialization")
+    if (
+        dispatch.provenance["actual_backend"] != BACKEND_ID
+        or dispatch.provenance["fallback"]
+    ):
+        raise RuntimeError(
+            "explicit WS2 backend dispatch changed during materialization"
+        )
     if getattr(request, "with_entropy", False):
         logp, _lse, entropy = dispatch.op.apply_with_entropy(
             request.logits,
@@ -548,22 +571,58 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
 _provider_impl.backend_id = BACKEND_ID  # type: ignore[attr-defined]
 
 
-def provider(request: Any) -> LinearLogpResult:
+def provider(
+    request: Any,
+    *,
+    native_fallback: Callable[[Any], LinearLogpResult] | None = None,
+) -> LinearLogpResult:
     """Route Vime training logp through the active Megatron integration."""
 
-    case = operator_ablation_case("logp", os.getenv("RL_KERNEL_LOGP_CASE", "P/P"))
-    if case.training is Implementation.PRODUCTION:
+    from rl_engine.integrations.common.state import get_active_integration
+
+    integration = get_active_integration("megatron")
+    plan = (
+        integration.plan
+        if integration is not None and integration.plan.uses_group_routing
+        else integration_plan_from_environment()
+    )
+    if not plan.uses_rl_kernel(OperatorGroup.G4, module="logp", target="training"):
+        if plan.uses_group_routing and native_fallback is not None:
+            return native_fallback(request)
         raise RuntimeError(
             "the RL-Kernel linear_logp provider must not be configured for a "
             "production Megatron logp route; omit --linear-logp-provider so "
             "Vime executes calculate_log_probs_and_entropy directly"
         )
 
-    from rl_engine.integrations.common.state import get_active_integration
-
-    integration = get_active_integration("megatron")
     if integration is None:
+        if plan.uses_group_routing:
+            from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+            from rl_engine.integrations.common.runtime import (
+                FrameworkOperatorIntegration,
+            )
+            from rl_engine.integrations.engines.train.megatron.operators import (
+                MegatronLogpOperator,
+            )
+
+            operator = MegatronLogpOperator(
+                _provider_impl,
+                linear_logp=LinearLogpWrapper(
+                    deterministic_collectives=plan.group_enabled(OperatorGroup.G5)
+                ),
+                group_routing=True,
+            )
+            integration = FrameworkOperatorIntegration(
+                framework="megatron",
+                target="training",
+                plan=plan,
+                rl_kernel_operators={"logp": operator},
+            )
+            return integration.execute("logp", native_fallback, request)
         return _provider_impl(request)
+
+    if plan.uses_group_routing:
+        return integration.execute("logp", native_fallback, request)
 
     def native_unavailable(_request: Any) -> LinearLogpResult:
         raise RuntimeError(

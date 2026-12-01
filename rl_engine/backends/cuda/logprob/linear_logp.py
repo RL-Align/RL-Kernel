@@ -18,6 +18,7 @@ from rl_engine.distributed.algorithms.collectives import collective_for_group
 from rl_engine.reference.logprob.linear_logp import (
     _assert_global_targets_async,
     _deterministic_tp_all_reduce_,
+    _native_tp_all_gather,
     _merge_tp_local_logp,
     _require_distributed_initialized,
     _validate_even_tp_vocab_partition_local,
@@ -1082,6 +1083,7 @@ def _strict_logp_vocab_summaries(
     vocab_start: int,
     global_vocab: int,
     tp_group: Any,
+    deterministic_collectives: bool = True,
     top_p_args: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute summaries in canonical virtual-TP shards.
@@ -1096,14 +1098,20 @@ def _strict_logp_vocab_summaries(
     physical_tp = dist.get_world_size(group=tp_group)
     physical_rank = dist.get_rank(group=tp_group)
     raw_canonical_tp = os.getenv(_STRICT_LOGP_CANONICAL_TP_ENV, "").strip()
-    canonical_tp = physical_tp if not raw_canonical_tp else int(raw_canonical_tp)
+    canonical_tp = (
+        int(raw_canonical_tp)
+        if deterministic_collectives and raw_canonical_tp
+        else physical_tp
+    )
     if canonical_tp < physical_tp or canonical_tp % physical_tp:
         raise ValueError(
             f"{_STRICT_LOGP_CANONICAL_TP_ENV}={canonical_tp} must be a positive "
             f"multiple of physical TP={physical_tp}"
         )
     raw_canonical_vocab = os.getenv(_STRICT_LOGP_CANONICAL_VOCAB_ENV, "").strip()
-    canonical_global_vocab = global_vocab if not raw_canonical_vocab else int(raw_canonical_vocab)
+    canonical_global_vocab = (
+        global_vocab if not raw_canonical_vocab else int(raw_canonical_vocab)
+    )
     if canonical_global_vocab < global_vocab:
         raise ValueError(
             f"{_STRICT_LOGP_CANONICAL_VOCAB_ENV}={canonical_global_vocab} must be "
@@ -1127,6 +1135,9 @@ def _strict_logp_vocab_summaries(
     if not layout_matches:
         if physical_tp == 1:
             global_logits = logits
+        elif not deterministic_collectives:
+            gathered = _native_tp_all_gather(logits, tp_group, physical_tp)
+            global_logits = gathered.permute(1, 0, 2).reshape(logits.size(0), -1)
         else:
             collective = collective_for_group(
                 tp_group,
@@ -1202,6 +1213,7 @@ def _strict_tp_run(
     real_vocab,
     temperature,
     tp_group,
+    deterministic_collectives: bool = True,
 ):
     required = (
         "linear_logp_local_bf16_forward",
@@ -1222,19 +1234,23 @@ def _strict_tp_run(
         global_vocab_size=int(global_vocab),
     )
     if not 0 < int(real_vocab) <= global_vocab:
-        raise ValueError(f"invalid real_vocab_size={real_vocab} for padded vocab={global_vocab}")
+        raise ValueError(
+            f"invalid real_vocab_size={real_vocab} for padded vocab={global_vocab}"
+        )
     if _validate_tp_targets_enabled():
         # Opt-in diagnostics retain the synchronized cross-rank checks. The
         # cached contiguous [0, V) partition plus a valid target already prove
         # unique ownership during normal execution.
         _validate_global_targets(target, int(real_vocab), tp_group)
         dist = _require_distributed_initialized()
-        owners = ((target >= int(vocab_start)) & (target < int(vocab_start) + weight.size(0))).to(
-            torch.int32
-        )
+        owners = (
+            (target >= int(vocab_start)) & (target < int(vocab_start) + weight.size(0))
+        ).to(torch.int32)
         dist.all_reduce(owners, op=dist.ReduceOp.SUM, group=tp_group)
         if bool((owners != 1).any().item()):
-            raise ValueError("each selected target must have exactly one TP LM-head owner")
+            raise ValueError(
+                "each selected target must have exactly one TP LM-head owner"
+            )
     else:
         _assert_global_targets_async(target, int(real_vocab))
     logits = det_gemm_linear(hidden_2d, weight)
@@ -1263,8 +1279,14 @@ def _strict_tp_run(
         vocab_start=int(vocab_start),
         global_vocab=global_vocab,
         tp_group=tp_group,
+        deterministic_collectives=deterministic_collectives,
     )
-    logp, lse = _merge_tp_local_logp(local_lse, local_target, tp_group=tp_group)
+    logp, lse = _merge_tp_local_logp(
+        local_lse,
+        local_target,
+        tp_group=tp_group,
+        deterministic_collectives=deterministic_collectives,
+    )
     return logp, lse, hidden_2d, weight, target, logits, temp
 
 
@@ -1277,6 +1299,7 @@ def _strict_logp_from_local_logits_tp_run(
     real_vocab_size: int = -1,
     temperature: Optional[torch.Tensor] = None,
     tp_group: Any,
+    deterministic_collectives: bool = True,
 ):
     """Raw strict TP logp over a previously materialized deterministic LM head."""
 
@@ -1297,8 +1320,14 @@ def _strict_logp_from_local_logits_tp_run(
     )
     real_vocab = global_vocab if int(real_vocab_size) < 0 else int(real_vocab_size)
     if not 0 < real_vocab <= global_vocab:
-        raise ValueError(f"invalid real_vocab_size={real_vocab} for padded vocab={global_vocab}")
-    target = target_ids.reshape(-1).to(device=local_logits.device, dtype=torch.long).contiguous()
+        raise ValueError(
+            f"invalid real_vocab_size={real_vocab} for padded vocab={global_vocab}"
+        )
+    target = (
+        target_ids.reshape(-1)
+        .to(device=local_logits.device, dtype=torch.long)
+        .contiguous()
+    )
     if target.numel() != local_logits.size(0):
         raise ValueError("target_ids must contain one id per local-logits row")
     _assert_global_targets_async(target, real_vocab)
@@ -1327,8 +1356,14 @@ def _strict_logp_from_local_logits_tp_run(
         vocab_start=vocab_start,
         global_vocab=global_vocab,
         tp_group=tp_group,
+        deterministic_collectives=deterministic_collectives,
     )
-    logp, lse = _merge_tp_local_logp(local_lse, local_target, tp_group=tp_group)
+    logp, lse = _merge_tp_local_logp(
+        local_lse,
+        local_target,
+        tp_group=tp_group,
+        deterministic_collectives=deterministic_collectives,
+    )
     lead_shape = target_ids.shape
     return logp, lse, target, logits, temp, lead_shape
 
@@ -1346,15 +1381,19 @@ class _StrictLocalLogitsTPAutograd(torch.autograd.Function):
         real_vocab_size,
         temperature,
         tp_group,
+        deterministic_collectives,
     ):
-        logp, lse, target, logits, temp, lead_shape = _strict_logp_from_local_logits_tp_run(
-            local_logits,
-            target_ids,
-            vocab_start_index=vocab_start_index,
-            global_vocab_size=global_vocab_size,
-            real_vocab_size=real_vocab_size,
-            temperature=temperature,
-            tp_group=tp_group,
+        logp, lse, target, logits, temp, lead_shape = (
+            _strict_logp_from_local_logits_tp_run(
+                local_logits,
+                target_ids,
+                vocab_start_index=vocab_start_index,
+                global_vocab_size=global_vocab_size,
+                real_vocab_size=real_vocab_size,
+                temperature=temperature,
+                tp_group=tp_group,
+                deterministic_collectives=deterministic_collectives,
+            )
         )
         ctx.save_for_backward(target, logits, lse, temp)
         ctx.vocab_start = int(vocab_start_index)
@@ -1366,18 +1405,24 @@ class _StrictLocalLogitsTPAutograd(torch.autograd.Function):
     def backward(ctx, grad_logp, grad_lse):
         target, logits, lse, temp = ctx.saved_tensors
         if grad_logp is None and grad_lse is None:
-            return (None, None, None, None, None, None, None)
-        logp_grad = torch.zeros_like(lse) if grad_logp is None else grad_logp.reshape(-1).float()
+            return (None,) * 8
+        logp_grad = (
+            torch.zeros_like(lse)
+            if grad_logp is None
+            else grad_logp.reshape(-1).float()
+        )
         dlogits = torch.empty_like(logits)
         _C.linear_logp_logits_bf16_to_dlogits(
             logits, dlogits, target, logp_grad, lse, ctx.vocab_start
         )
         if grad_lse is not None:
             probs = torch.exp(logits.float() - lse.reshape(-1, 1))
-            dlogits = (dlogits.float() + probs * grad_lse.reshape(-1, 1).float()).to(torch.bfloat16)
+            dlogits = (dlogits.float() + probs * grad_lse.reshape(-1, 1).float()).to(
+                torch.bfloat16
+            )
         if temp.numel():
             dlogits = (dlogits.float() / temp.reshape(-1, 1)).to(torch.bfloat16)
-        return dlogits.reshape(ctx.input_shape).contiguous(), None, None, None, None, None, None
+        return (dlogits.reshape(ctx.input_shape).contiguous(),) + (None,) * 7
 
 
 def sm90_deterministic_logp_from_local_logits_tp(
@@ -1389,6 +1434,7 @@ def sm90_deterministic_logp_from_local_logits_tp(
     real_vocab_size: int = -1,
     temperature: Optional[torch.Tensor] = None,
     tp_group: Any,
+    deterministic_collectives: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge a deterministic TP LM-head result without recomputing its GEMM."""
 
@@ -1401,15 +1447,19 @@ def sm90_deterministic_logp_from_local_logits_tp(
             int(real_vocab_size),
             temperature,
             tp_group,
+            deterministic_collectives,
         )
-    logp, lse, _target, _logits, _temp, lead_shape = _strict_logp_from_local_logits_tp_run(
-        local_logits,
-        target_ids,
-        vocab_start_index=vocab_start_index,
-        global_vocab_size=global_vocab_size,
-        real_vocab_size=real_vocab_size,
-        temperature=temperature,
-        tp_group=tp_group,
+    logp, lse, _target, _logits, _temp, lead_shape = (
+        _strict_logp_from_local_logits_tp_run(
+            local_logits,
+            target_ids,
+            vocab_start_index=vocab_start_index,
+            global_vocab_size=global_vocab_size,
+            real_vocab_size=real_vocab_size,
+            temperature=temperature,
+            tp_group=tp_group,
+            deterministic_collectives=deterministic_collectives,
+        )
     )
     return logp.reshape(lead_shape), lse.reshape(lead_shape)
 
@@ -1425,6 +1475,7 @@ def sm90_deterministic_top_p_logp_from_local_logits_tp(
     real_vocab_size: int = -1,
     temperature: Optional[torch.Tensor] = None,
     tp_group: Any,
+    deterministic_collectives: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Score a compact top-p replay set with the dense kernel's reduction order.
 
@@ -1434,7 +1485,9 @@ def sm90_deterministic_top_p_logp_from_local_logits_tp(
 
     required = "linear_logp_top_p_local_bf16_forward"
     if not (_EXT_AVAILABLE and hasattr(_C, required)):
-        raise RuntimeError(f"strict TP top-p logits logp missing CUDA symbol: {required}")
+        raise RuntimeError(
+            f"strict TP top-p logits logp missing CUDA symbol: {required}"
+        )
     if torch.is_grad_enabled() and local_logits.requires_grad:
         raise RuntimeError("compact top-p local-logits logp is inference-only")
     if local_logits.ndim != 2 or local_logits.dtype != torch.bfloat16:
@@ -1457,16 +1510,26 @@ def sm90_deterministic_top_p_logp_from_local_logits_tp(
     )
     real_vocab = global_vocab if int(real_vocab_size) < 0 else int(real_vocab_size)
     if not 0 < real_vocab <= global_vocab:
-        raise ValueError(f"invalid real_vocab_size={real_vocab} for padded vocab={global_vocab}")
-    target = target_ids.reshape(-1).to(device=local_logits.device, dtype=torch.long).contiguous()
+        raise ValueError(
+            f"invalid real_vocab_size={real_vocab} for padded vocab={global_vocab}"
+        )
+    target = (
+        target_ids.reshape(-1)
+        .to(device=local_logits.device, dtype=torch.long)
+        .contiguous()
+    )
     if target.numel() != local_logits.size(0):
         raise ValueError("target_ids must contain one id per local-logits row")
     _assert_global_targets_async(target, real_vocab)
 
     if temperature is None:
-        temp = torch.ones(local_logits.size(0), device=local_logits.device, dtype=torch.float32)
+        temp = torch.ones(
+            local_logits.size(0), device=local_logits.device, dtype=torch.float32
+        )
     else:
-        temp = temperature.to(device=local_logits.device, dtype=torch.float32).reshape(-1)
+        temp = temperature.to(device=local_logits.device, dtype=torch.float32).reshape(
+            -1
+        )
         if temp.numel() == 1:
             temp = temp.expand(local_logits.size(0)).contiguous()
         if temp.numel() != local_logits.size(0):
@@ -1474,16 +1537,24 @@ def sm90_deterministic_top_p_logp_from_local_logits_tp(
         torch._assert_async((temp > 0).all(), "temperature must be positive")
 
     ids = replay_ids.to(device=local_logits.device, dtype=torch.int32).contiguous()
-    values = replay_logprobs.to(device=local_logits.device, dtype=torch.float32).contiguous()
+    values = replay_logprobs.to(
+        device=local_logits.device, dtype=torch.float32
+    ).contiguous()
     local_target, local_lse = _strict_logp_vocab_summaries(
         local_logits,
         target,
         vocab_start=vocab_start,
         global_vocab=global_vocab,
         tp_group=tp_group,
+        deterministic_collectives=deterministic_collectives,
         top_p_args=(ids, values, temp),
     )
-    logp, lse = _merge_tp_local_logp(local_lse, local_target, tp_group=tp_group)
+    logp, lse = _merge_tp_local_logp(
+        local_lse,
+        local_target,
+        tp_group=tp_group,
+        deterministic_collectives=deterministic_collectives,
+    )
     return logp.reshape(target_ids.shape), lse.reshape(target_ids.shape)
 
 
@@ -1500,6 +1571,7 @@ class _StrictTensorParallelLinearLogpAutograd(torch.autograd.Function):
         real_vocab,
         temperature,
         tp_group,
+        deterministic_collectives,
     ):
         logp, lse, hidden_2d, weight, target, logits, temp = _strict_tp_run(
             hidden,
@@ -1511,10 +1583,12 @@ class _StrictTensorParallelLinearLogpAutograd(torch.autograd.Function):
             real_vocab=real_vocab,
             temperature=temperature,
             tp_group=tp_group,
+            deterministic_collectives=deterministic_collectives,
         )
         ctx.save_for_backward(hidden_2d, weight, target, logits, lse, temp)
         ctx.vocab_start = int(vocab_start)
         ctx.tp_group = tp_group
+        ctx.deterministic_collectives = deterministic_collectives
         ctx.lead_shape = hidden.shape[:-1]
         ctx.hidden_dtype, ctx.weight_dtype = hidden.dtype, weight.dtype
         ctx.has_bias = bias is not None
@@ -1525,32 +1599,47 @@ class _StrictTensorParallelLinearLogpAutograd(torch.autograd.Function):
     def backward(ctx, grad_logp, grad_lse):
         hidden, weight, target, logits, lse, temp = ctx.saved_tensors
         if grad_logp is None and grad_lse is None:
-            return (None, None, None, None, None, None, None, None, None)
-        logp_grad = torch.zeros_like(lse) if grad_logp is None else grad_logp.reshape(-1).float()
+            return (None,) * 10
+        logp_grad = (
+            torch.zeros_like(lse)
+            if grad_logp is None
+            else grad_logp.reshape(-1).float()
+        )
         dlogits = torch.empty_like(logits)
         _C.linear_logp_logits_bf16_to_dlogits(
             logits, dlogits, target, logp_grad, lse, ctx.vocab_start
         )
         if grad_lse is not None:
             probs = torch.exp(logits.float() - lse.reshape(-1, 1))
-            dlogits = (dlogits.float() + probs * grad_lse.reshape(-1, 1).float()).to(torch.bfloat16)
+            dlogits = (dlogits.float() + probs * grad_lse.reshape(-1, 1).float()).to(
+                torch.bfloat16
+            )
         if temp.numel():
-            dlogits = (dlogits.float() / temp.reshape(-1, 1)).to(torch.bfloat16).contiguous()
+            dlogits = (
+                (dlogits.float() / temp.reshape(-1, 1)).to(torch.bfloat16).contiguous()
+            )
         else:
             dlogits = dlogits.contiguous()
         grad_hidden = grad_weight = None
         if ctx.needs_input_grad[0]:
             grad_hidden = det_gemm_linear_input_gradient(dlogits, weight)
-            _deterministic_tp_all_reduce_(grad_hidden, ctx.tp_group)
+            if ctx.deterministic_collectives:
+                _deterministic_tp_all_reduce_(grad_hidden, ctx.tp_group)
+            else:
+                _require_distributed_initialized().all_reduce(
+                    grad_hidden, group=ctx.tp_group
+                )
             grad_hidden = grad_hidden.reshape(ctx.lead_shape + (weight.size(1),)).to(
                 ctx.hidden_dtype
             )
         if ctx.needs_input_grad[1]:
-            grad_weight = det_gemm_linear_weight_gradient(hidden, dlogits).to(ctx.weight_dtype)
+            grad_weight = det_gemm_linear_weight_gradient(hidden, dlogits).to(
+                ctx.weight_dtype
+            )
         grad_bias = None
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = dlogits.float().sum(dim=0).to(ctx.bias_dtype)
-        return grad_hidden, grad_weight, grad_bias, None, None, None, None, None, None
+        return (grad_hidden, grad_weight, grad_bias) + (None,) * 7
 
 
 def sm90_deterministic_linear_logp(
@@ -1653,6 +1742,7 @@ def sm90_deterministic_linear_logp_tp(
     real_vocab_size: int = -1,
     temperature: Optional[torch.Tensor] = None,
     tp_group: Any = None,
+    deterministic_collectives: bool = True,
 ):
     """Strict TP selected logprob; the high-performance fused path is unchanged."""
     if tp_group is None:
@@ -1660,7 +1750,9 @@ def sm90_deterministic_linear_logp_tp(
     if global_vocab_size is None:
         dist = _require_distributed_initialized()
         global_vocab_size = lm_head_weight_shard.size(0) * dist.get_world_size(tp_group)
-    real_vocab = int(global_vocab_size) if int(real_vocab_size) < 0 else int(real_vocab_size)
+    real_vocab = (
+        int(global_vocab_size) if int(real_vocab_size) < 0 else int(real_vocab_size)
+    )
     if torch.is_grad_enabled() and (
         hidden.requires_grad
         or lm_head_weight_shard.requires_grad
@@ -1676,6 +1768,7 @@ def sm90_deterministic_linear_logp_tp(
             real_vocab,
             temperature,
             tp_group,
+            deterministic_collectives,
         )
     logp, lse, _hidden, _weight, _target, _logits, _temp = _strict_tp_run(
         hidden,
@@ -1687,5 +1780,6 @@ def sm90_deterministic_linear_logp_tp(
         real_vocab=real_vocab,
         temperature=temperature,
         tp_group=tp_group,
+        deterministic_collectives=deterministic_collectives,
     )
     return logp.reshape(hidden.shape[:-1]), lse.reshape(hidden.shape[:-1])
