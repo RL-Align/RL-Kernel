@@ -142,6 +142,18 @@ def _validate_training(data: Mapping[str, Any], errors: list[str]) -> None:
     staleness = overrides.get("rollout.max_head_offpolicyness")
     if not isinstance(staleness, int) or isinstance(staleness, bool) or staleness < 0:
         errors.append("rollout.max_head_offpolicyness must be a non-negative integer")
+    data_section = data.get("data")
+    train = data_section.get("train") if isinstance(data_section, Mapping) else None
+    if not isinstance(train, Mapping) or not _positive_int(
+        train.get("decontamination_ignore_grams_in_min_prompts")
+    ):
+        errors.append(
+            "data.train.decontamination_ignore_grams_in_min_prompts must be a positive integer"
+        )
+    if not isinstance(data_section, Mapping) or not isinstance(
+        data_section.get("prompt_suffix"), str
+    ):
+        errors.append("data.prompt_suffix must be a string")
     if training.get("dynamic_sampling") is not False:
         errors.append("training.dynamic_sampling must be false (fixed effective batch)")
 
@@ -154,6 +166,12 @@ def _validate_evaluation(data: Mapping[str, Any], errors: list[str]) -> None:
         errors.append("evaluation.cadence_steps must be a positive integer")
     if evaluation.get("eval_at_step_0") is not True:
         errors.append("evaluation.eval_at_step_0 must be true (shared starting score)")
+    grader = evaluation.get("grader")
+    if not isinstance(grader, Mapping) or not all(
+        isinstance(grader.get(key), str) and grader.get(key)
+        for key in ("id", "extraction", "equivalence")
+    ):
+        errors.append("evaluation.grader needs id, extraction and equivalence")
     sampling = evaluation.get("sampling")
     if not isinstance(sampling, Mapping):
         errors.append("evaluation.sampling must be a mapping")

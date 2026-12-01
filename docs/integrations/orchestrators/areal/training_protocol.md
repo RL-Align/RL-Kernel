@@ -61,6 +61,16 @@ the DAPO paper [[DAPO](#references), Sec. 3.5]: 17K prompts with integer answers
 whose normalized problem text matches an AIME 2024 or MATH500 problem exactly,
 or shares a 13-gram with one. Record the number removed in the run manifest.
 
+- **Boilerplate 13-grams are ignored.** A 13-gram that occurs in 20 or more
+  training prompts is stock competition phrasing, not leakage. Examples:
+  "n where m and n are relatively prime positive integers find m n" (257
+  prompts) and "frac m n where m and n are relatively prime positive integers
+  find" (183).
+- **Effect.** Without this exception the rule removes 473 of 17,917 prompts;
+  349 of those share only 1–3 such grams. With the threshold at 20 it removes
+  129.
+- **Exact matches** are always removed.
+
 **Held-out evaluation.**
 
 | Benchmark | Source | Problems | Samples per problem | Metric | Role |
@@ -79,12 +89,29 @@ or shares a 13-gram with one. Record the number removed in the run manifest.
   because Qwen3-8B nears saturation on it quickly.
 - Dataset revisions are pinned by hash in the run manifest (task 9).
 
-**Prompt and reward.** Use the DAPO answer-line prompt ("… The last line of
-your response should be of the form Answer: $Answer"), with no chat template
-and no thinking tags. The reward is +1 for a correct answer and −1 otherwise
-[[DAPO](#references), Eq. 7]. One pinned grader (`dapo_answer_line_v1`)
-scores both the training reward and the held-out evaluation, and its
-implementation hash goes into the manifest.
+**Prompt.** Use the DAPO answer-line prompt ("… The last line of your
+response should be of the form Answer: $Answer"), followed by a blank line
+(`prompt_suffix: "\n\n"`). There is no chat template and there are no
+thinking tags.
+
+**Graders.** Both graders share one answer extraction and have their
+implementation hashes recorded in the manifest.
+
+- **Training reward: `dapo_answer_line_v1`.**
+  - The answer is the last `Answer:` line within the response's last 300
+    characters.
+  - It is normalized the Minerva way and compared as an exact string.
+  - The reward is +1 for a correct answer and −1 otherwise
+    [[DAPO](#references), Eq. 7]. This is DAPO's rule; it suits
+    DAPO-Math-17k, whose answers are integers.
+- **Held-out evaluation: `dapo_answer_line_math_verify_v1`.**
+  - It extracts the answer the same way.
+  - It counts the answer correct if it matches exactly **or** is equivalent
+    under `math-verify==0.8.0`, the version AReaL pins.
+  - Without this, MATH500 answers written in another valid LaTeX form would
+    count as wrong. The primary score would then move with formatting rather
+    than with correctness.
+  - The strict-match score is reported alongside.
 
 ## Model and hardware
 
@@ -259,7 +286,8 @@ generation per arm, before strict's rollout overhead.
 
 Before pilot a, a 20-step B0 calibration run, which counts for nothing else,
 projects the 300-step wall-clock. If the projection exceeds 16 h, the
-protocol is revised to 6,144 max new tokens (v0.2.0) before any pilot run.
+protocol is revised to 6,144 max new tokens (next minor version) before any
+pilot run.
 
 ## Matched controls and staleness
 

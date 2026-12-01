@@ -45,6 +45,7 @@ def test_shipped_protocol_is_valid(protocol):
     assert set(protocol["arms"]) == {"B0", "B0+", "B1", "B2"}
     # YAML 1.1 would read a bare `off` as False.
     assert protocol["arms"]["B0"]["consistency_mode"] == "off"
+    assert protocol["data"]["prompt_suffix"] == "\n\n"
 
 
 def test_shipped_protocol_matches_the_roadmap(protocol):
@@ -97,6 +98,12 @@ def test_cli_reports_break_even(capsys):
         ),
         (lambda d: d["training"]["derived"].update(responses_per_step=1), "responses_per_step"),
         (lambda d: d["training"].update(dynamic_sampling=True), "dynamic_sampling"),
+        (
+            lambda d: d["data"]["train"].update(decontamination_ignore_grams_in_min_prompts=0),
+            "decontamination_ignore_grams_in_min_prompts",
+        ),
+        (lambda d: d["data"].pop("prompt_suffix"), "prompt_suffix"),
+        (lambda d: d["evaluation"].pop("grader"), "evaluation.grader"),
         (lambda d: d["evaluation"]["benchmarks"][1].update(role="primary"), "exactly one primary"),
         (lambda d: d["targets"].update(fraction_of_b0_gain=1.5), "fraction_of_b0_gain"),
         (lambda d: d["targets"]["frozen_targets"].update(math500=0.7), "status 'accepted'"),

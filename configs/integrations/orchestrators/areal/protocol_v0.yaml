@@ -40,10 +40,15 @@ data:
     dedup_key: extra_info.index
     decontaminate_against: [aime2024, math500]
     decontamination: normalized_problem_text_exact_or_13gram
+    # 13-grams found in this many training prompts or more are stock competition
+    # phrasing ("... relatively prime positive integers find m n"), not leakage;
+    # they are ignored. Exact matches are always removed.
+    decontamination_ignore_grams_in_min_prompts: 20
   prompt_template: dapo_answer_line  # "... The last line of your response should be of the form Answer: $Answer"
+  prompt_suffix: "\n\n"  # appended to the DAPO user content; no chat template
   max_prompt_tokens: 1024
   reward:
-    grader: dapo_answer_line_v1  # one pinned grader for train reward and held-out eval
+    grader: dapo_answer_line_v1  # train reward: DAPO answer line, normalized exact match
     correct: 1.0
     incorrect: -1.0
 
@@ -94,6 +99,11 @@ evaluation:
   eval_at_step_0: true
   cadence_steps: 10
   seed: 0
+  grader:
+    id: dapo_answer_line_math_verify_v1
+    extraction: dapo_answer_line_v1  # same answer-line extraction as the train reward
+    equivalence: math-verify==0.8.0  # pinned by AReaL; correct if exact OR equivalent
+    also_report: dapo_answer_line_v1  # strict score, reported alongside
   sampling:
     temperature: 1.0
     top_p: 0.7
@@ -260,7 +270,7 @@ budget_rules:
     steps: 20
     seed: 1
     max_projected_hours: 16
-    fallback_max_new_tokens: 6144  # applied as protocol v0.2.0 before any pilot run
+    fallback_max_new_tokens: 6144  # applied as the next minor version before any pilot run
   extend_full_if_b0_target_after_fraction: 0.8
   extended_full_steps: 500
   checkpoint_keep_every_steps: 50  # plus the final one; others deleted after eval
