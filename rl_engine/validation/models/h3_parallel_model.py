@@ -450,7 +450,7 @@ def _attention_readback(attention: str) -> dict[str, Any] | None:
     return fa4_attention.readback()
 
 
-def grid_readback(grid: h3_tp.Grid, *, sp: bool, ops) -> dict[str, Any]:
+def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
     """Runtime identity of this rank's layout: topology, rank order, collectives, kernels.
 
     It has no fallback field, because nothing here measures one. What the grid itself runs
