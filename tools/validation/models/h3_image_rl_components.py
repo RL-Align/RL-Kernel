@@ -284,6 +284,25 @@ def _load_samples(captures: list[Path]) -> list[dict[str, Any]]:
     return samples
 
 
+def _scope_head_check_to_grid(rank: int, world: int) -> None:
+    """Run ``pdd_head.check_ranks`` over this rank's own grid, not the world.
+
+    Every data-parallel rank here is a one-GPU grid (``canonical_grid``) holding other samples,
+    which may be at other window steps. ``h3_image_parallel`` checks the head over the default
+    group, which is the grid only when the grid is the whole world; a DP replica's grid is its
+    own singleton group.
+    """
+
+    import functools
+
+    import torch.distributed as dist
+
+    from rl_engine.models.minimax_h3_image import pdd_head as ph
+
+    groups = [dist.new_group([r]) for r in range(world)]  # every rank creates every group
+    ph.check_ranks = functools.partial(ph.check_ranks, group=groups[rank])
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch.distributed as dist
 
@@ -303,6 +322,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     device = torch.device("cuda", local)
     if world > 1:
         dist.init_process_group("nccl", device_id=device)
+        _scope_head_check_to_grid(rank, world)
     out_dir = args.out
     report: dict[str, Any] = {
         "schema": SCHEMA,
