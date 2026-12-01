@@ -696,7 +696,7 @@ class H3GridActor:
 
         return {
             "contract": CONTRACT,
-            "parallel_lora": pl.CONTRACT,
+            "parallel_lora": pl.GEMMS[self.grid.lora_gemm],
             "parallel_model": pm.CONTRACT,
             "grid": pm.grid_readback(self.grid, sp=self.sp, ops=self.ops),
             "strict_boundaries": self.strict_boundaries,

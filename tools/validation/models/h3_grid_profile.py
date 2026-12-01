@@ -250,6 +250,7 @@ def main() -> None:
     ap.add_argument("--sp", action="store_true")
     ap.add_argument("--cp-mode", choices=("ulysses", "ring"), default="ring")
     ap.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
+    ap.add_argument("--lora-gemm", choices=("ieee", "fast"), default="ieee")
     ap.add_argument("--size", choices=tuple(SIZES), default="recipe")
     ap.add_argument("--strict-boundaries", action="store_true")
     ap.add_argument("--lora-rank", type=int, default=64)
@@ -281,7 +282,9 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = False
     args.out.mkdir(parents=True, exist_ok=True)
 
-    grid = h3_tp.make_grid(args.tp, args.cp, attention=args.attention, cp_mode=args.cp_mode)
+    grid = h3_tp.make_grid(
+        args.tp, args.cp, attention=args.attention, cp_mode=args.cp_mode, lora_gemm=args.lora_gemm
+    )
     model = sl.load_sharded_model(
         args.checkpoint / "transformer", grid.tp, grid.tp_rank, "cuda"
     ).eval()
@@ -324,6 +327,7 @@ def main() -> None:
         "sp": args.sp,
         "cp_mode": args.cp_mode,
         "attention": args.attention,
+        "lora_gemm": args.lora_gemm,
         "size": args.size,
         "rows": rows,
         "strict_boundaries": args.strict_boundaries,

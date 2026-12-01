@@ -83,6 +83,7 @@ class H3OmniWorkerExtension:
         *,
         strict_boundaries: bool = True,
         attention: str = "h3_full",
+        lora_gemm: str = "ieee",
         release_weights: bool = False,
         record_dir: str | None = None,
         record_calls: tuple[int, ...] = (0,),
@@ -90,8 +91,8 @@ class H3OmniWorkerExtension:
     ) -> list[dict[str, Any]]:
         """Bind the H3 rollout DiT on every TP rank, or on none.
 
-        ``attention`` is the actor grid's (``h3_full`` or ``fa4``), so that each DiT call equals
-        the training forward.
+        ``attention`` (``h3_full`` or ``fa4``) and ``lora_gemm`` (``"ieee"`` or ``"fast"``) are
+        the actor grid's, so that each DiT call equals the training forward.
 
         ``record_digests`` keeps every DiT call's input and output digests for ``rlk_h3_report``
         (the G3 validation); rollout leaves it off, as each digest copies the tensors to the CPU.
@@ -124,6 +125,10 @@ class H3OmniWorkerExtension:
             reasons += om.check_process_world(tp)
             if attention not in om.ROLLOUT_ATTENTIONS:
                 reasons.append(f"attention {attention!r} is not one of {om.ROLLOUT_ATTENTIONS}")
+            from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
+
+            if lora_gemm not in pl.GEMMS:
+                reasons.append(f"lora_gemm {lora_gemm!r} is not one of {tuple(pl.GEMMS)}")
             if reasons:
                 raise RuntimeError("cannot bind the H3 rollout DiT: " + "; ".join(reasons))
             if attention == "fa4":
@@ -209,7 +214,7 @@ class H3OmniWorkerExtension:
 
         def make_grid() -> None:
             grids["grid"] = om.tp_grid_from_group(
-                tp_group.device_group, tp_rank, tp, attention=attention
+                tp_group.device_group, tp_rank, tp, attention=attention, lora_gemm=lora_gemm
             )
 
         def bind() -> dict[str, Any]:

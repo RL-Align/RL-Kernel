@@ -45,6 +45,9 @@ class Grid:
     # world, or a single GPU), and the global rank of its first member.
     group: Any = None
     first_rank: int = 0
+    # The LoRA products' program (``parallel_lora``): "ieee" (``h3-parallel-lora-v2``) or "fast"
+    # (``h3-parallel-lora-fast-v1``: BF16-valued products on the base GEMM's tensor-core program).
+    lora_gemm: str = "ieee"
 
     @property
     def rank(self) -> int:
@@ -91,6 +94,7 @@ def make_grid(
     cp_mode: str = "ulysses",
     pp: int = 1,
     max_size_bytes: int = 256 << 20,
+    lora_gemm: str = "ieee",
 ) -> Grid:
     """Rank ``r`` is ``(cp_rank, tp_rank) = divmod(r, tp)``; TP groups are consecutive ranks.
 
@@ -115,6 +119,7 @@ def make_grid(
             "(attention='fa4' runs with cp_mode='ulysses')"
         )
     check_ulysses_heads(tp, cp, attention=attention, cp_mode=cp_mode)
+    pl.check_gemm(lora_gemm)
     world, rank = dist.get_world_size(), dist.get_rank()
     size = tp * cp
     if pp < 1 or world != size * pp:
@@ -152,6 +157,7 @@ def make_grid(
         cp_mode,
         grids[stage],
         stage * size,
+        lora_gemm=lora_gemm,
     )
 
 
@@ -315,6 +321,7 @@ def run_tp_block_rows(
             grid.tp_rank,
             gather,
             kernel=kernel,
+            gemm=grid.lora_gemm,
             **cp_args,
         )
 
@@ -331,6 +338,7 @@ def run_tp_block_rows(
             tp,
             grid.tp_rank,
             sp,
+            gemm=grid.lora_gemm,
             **cp_args,
         )
 
@@ -433,6 +441,7 @@ def block_target(
     lora_rank: int = 0,
     lora_seed: int = 0,
     lora_b_zero: bool = False,
+    lora_gemm: str = "ieee",
 ):
     """``run_world`` target: this rank's rows of the parallel block (and gradients) for one case."""
 
@@ -445,6 +454,7 @@ def block_target(
         local_size=local_size if local_size > 0 else None,
         attention=attention,
         cp_mode=cp_mode,
+        lora_gemm=lora_gemm,
     )
     return block_case(
         load_h3_block_weights("cuda"),

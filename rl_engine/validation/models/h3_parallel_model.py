@@ -304,10 +304,15 @@ def parallel_model_execution(
     not support (the video projections need SM90); the blocks run on ``grid`` either way.
     """
 
+    from rl_engine.validation.models import h3_lora
+
     ops = ops or hb.CandidateOps()
     state = ParallelState(grid, sp)
-    with full_model_execution(
-        model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
+    with (
+        full_model_execution(
+            model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
+        ),
+        h3_lora.refiner_lora_gemm(model, grid.lora_gemm),
     ):
         saved = [(block, block.forward) for block in model.transformer_blocks]
         try:
@@ -479,6 +484,7 @@ def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
         "tp": grid.tp,
         "cp": grid.cp,
         "sp": sp,
+        "lora_gemm": grid.lora_gemm,
         "tp_rank": grid.tp_rank,
         "cp_rank": grid.cp_rank,
         "first_rank": grid.first_rank,

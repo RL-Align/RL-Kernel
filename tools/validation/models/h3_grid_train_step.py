@@ -299,6 +299,12 @@ def main() -> None:
         default="h3_full",
         help="h3_full: #553 (ring or Ulysses); fa4: FlashAttention 4, deterministic (Ulysses)",
     )
+    ap.add_argument(
+        "--lora-gemm",
+        choices=("ieee", "fast"),
+        default="ieee",
+        help="LoRA products: ieee (h3-parallel-lora-v2) or fast (BF16 tensor cores, opt-in)",
+    )
     ap.add_argument("--size", choices=tuple(SIZES), default="925")
     ap.add_argument("--provider-boundaries", action="store_true")
     ap.add_argument("--lora-rank", type=int, default=64)
@@ -352,10 +358,23 @@ def main() -> None:
     opt_kw = dict(lr=args.lr, weight_decay=args.weight_decay)
     layout = stage = None
     if args.pp > 1:
-        layout = pipe.make_layout(args.pp, args.tp, args.cp, cp_mode=args.cp_mode)
+        layout = pipe.make_layout(
+            args.pp,
+            args.tp,
+            args.cp,
+            attention=args.attention,
+            cp_mode=args.cp_mode,
+            lora_gemm=args.lora_gemm,
+        )
         grid, stage = layout.grid, layout.stage
     else:
-        grid = h3_tp.make_grid(args.tp, args.cp, attention=args.attention, cp_mode=args.cp_mode)
+        grid = h3_tp.make_grid(
+            args.tp,
+            args.cp,
+            attention=args.attention,
+            cp_mode=args.cp_mode,
+            lora_gemm=args.lora_gemm,
+        )
     transformer = args.checkpoint / "transformer"
 
     # 1. canonical: the whole model and LoRA on Grid(1, 1); this rank's cut of each tensor
@@ -364,7 +383,7 @@ def main() -> None:
     h3_lora.attach_lora(model, 1, 0, **lora_kw)
     canonical = ga.H3GridActor(
         model,
-        h3_tp.Grid(1, 1, 0, 0, attention=args.attention),
+        h3_tp.Grid(1, 1, 0, 0, attention=args.attention, lora_gemm=args.lora_gemm),
         sp=False,
         strict_boundaries=strict,
         group=singles[rank],
@@ -404,6 +423,7 @@ def main() -> None:
         "sp": args.sp,
         "cp_mode": args.cp_mode,
         "attention": args.attention,
+        "lora_gemm": args.lora_gemm,
         "size": args.size,
         "rows": rows,
         "strict_boundaries": strict,

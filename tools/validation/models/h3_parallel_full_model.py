@@ -290,6 +290,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("ulysses", "ring"),
         help="default: ring for --attention h3_full, ulysses otherwise",
     )
+    parser.add_argument(
+        "--lora-gemm",
+        choices=("ieee", "fast"),
+        default="ieee",
+        help="LoRA products: ieee (h3-parallel-lora-v2) or fast (BF16 tensor cores, opt-in)",
+    )
     parser.add_argument("--size", choices=tuple(SIZES), default="40")
     parser.add_argument("--local-size", type=int, default=8, help="GPUs per node")
     parser.add_argument("--inject", default="", help="BLOCK:ROW:RANK negative control")
@@ -389,6 +395,7 @@ def main() -> None:
         local_size=args.local_size if args.tp > args.local_size else None,
         attention=args.attention,
         cp_mode=args.cp_mode,
+        lora_gemm=args.lora_gemm,
     )
     sizes = [int(s) for s in args.pp_sizes.split(",")] if args.pp_sizes else None
     layout = corrupt = None
@@ -400,7 +407,7 @@ def main() -> None:
             corrupt = parse_handoff(args.inject_handoff, starts, length)
     else:
         grid = h3_tp.make_grid(args.tp, args.cp, **grid_kw)
-    canonical = h3_tp.Grid(1, 1, 0, 0, attention=args.attention)
+    canonical = h3_tp.Grid(1, 1, 0, 0, attention=args.attention, lora_gemm=args.lora_gemm)
     # The canonical run reduces each unsharded gradient to the digest of this rank's shard of it.
     reference = _run(
         model,
@@ -616,6 +623,7 @@ def main() -> None:
             sp=args.sp,
             cp_mode=args.cp_mode,
             attention=args.attention,
+            lora_gemm=args.lora_gemm,
             size=args.size,
             packed_rows=length,
             inject=args.inject or None,
