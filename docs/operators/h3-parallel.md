@@ -56,6 +56,19 @@ shard shape and on any CUDA device. Against those operators on the same rows in 
 `v1 -> v2` changed only gate/up, O and down, from `h3-projection-gemm-v1` to this kernel; Q/K/V and
 every collective are unchanged. The LoRA products stay on `h3-projection-gemm-v1` (FP32 operands).
 
+**quack (`h3-base-gemm-v1`).** Both kernels give the same bytes as quack's CuTe-DSL GEMM
+(`quack.gemm_interface.gemm`, `tuned=False`, `split_k=1`) on SM100: each output element is the FP32
+sum of the exact BF16 products in ascending `K` order, whatever the tile. `base_gemm` therefore runs
+every base GEMM of the grid (forwards, `dX`, `dW`, the row-parallel K-units) on quack when it applies
+and on the kernel above otherwise; the choice changes no byte (`test_h3_base_gemm.py` checks every
+transpose, a strided K-unit view and both output dtypes at the grid's shapes and odd ones). quack
+applies to BF16 operands without a bias in its TMA layout (one unit stride, the other a multiple of 8
+elements, 16-byte aligned start); a transposed `A` with `M` not a multiple of 8, a bias or FP32
+operands run the kernel above. `RL_KERNEL_H3_BASE_GEMM`: `auto` (default; quack on SM100 when it
+imports), `quack` (refuse without it) or `triton`. Other architectures stay on Triton under `auto`
+until the same check has run there. At the G6 actor's shapes quack is 3.0-3.7x faster than the
+64x64 launch; the grid report records the backend (`base_gemm`).
+
 ## Cross-node collective
 
 `DeterministicCollective` is CUDA IPC and therefore single node. `HierarchicalCollective(local_size)`

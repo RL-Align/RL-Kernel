@@ -450,6 +450,16 @@ def _attention_readback(attention: str) -> dict[str, Any] | None:
     return fa4_attention.readback()
 
 
+def _base_gemm_readback() -> dict[str, Any] | None:
+    """The backend of the grid's base GEMMs (``base_gemm``: quack or Triton, the same bytes)."""
+
+    if not torch.cuda.is_available():
+        return None
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm
+
+    return base_gemm.readback()
+
+
 def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
     """Runtime identity of this rank's layout: topology, rank order, collectives, kernels.
 
@@ -496,5 +506,6 @@ def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
         ),
         "attention": grid.attention,
         "attention_readback": _attention_readback(grid.attention),
+        "base_gemm": _base_gemm_readback(),
         "kernels": ops.backends(),
     }
