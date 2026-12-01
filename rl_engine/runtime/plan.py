@@ -6,12 +6,28 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Mapping
 
 from rl_engine.contracts.diagnostics.modules import module_debug_matrix
+from rl_engine.runtime.groups import (
+    GroupSwitchPlan,
+    ModelFamily,
+    OperatorGroup,
+    validate_group_selection,
+)
+from rl_engine.runtime.policy import RLKernelMode, rl_kernel_mode_policy
+
+_GROUP_ENV = (
+    "RL_KERNEL_GROUPS",
+    "RL_KERNEL_GROUP_MODE",
+    "RL_KERNEL_MODEL_FAMILY",
+    "RL_KERNEL_PRESET",
+    "RL_KERNEL_GROUPS_VALIDATED",
+)
 
 
 class Implementation(str, Enum):
@@ -91,6 +107,7 @@ class IntegrationPlan:
     """One independently selectable P/R case for Attention, FFN, and Logp."""
 
     cases: Mapping[str, OperatorAblationCase]
+    group_plan: GroupSwitchPlan | None = None
 
     def __post_init__(self) -> None:
         normalized = dict(self.cases)
@@ -124,16 +141,107 @@ class IntegrationPlan:
             raise ValueError(f"unknown integration module {module!r}") from exc
         return case.implementation_for(target)
 
+    @classmethod
+    def _from_group_plan(cls, group_plan: GroupSwitchPlan) -> IntegrationPlan:
+        selected = group_plan.enabled_groups
+        summary = {
+            "attention": OperatorGroup.G3,
+            "ffn": OperatorGroup.G2,
+            "logp": OperatorGroup.G4,
+        }
+        return cls(
+            {
+                module: operator_ablation_case(
+                    module, "R/R" if group in selected else "P/P"
+                )
+                for module, group in summary.items()
+            },
+            group_plan,
+        )
+
+    @classmethod
+    def from_mode(
+        cls,
+        mode: str | RLKernelMode,
+        *,
+        model_family: str | ModelFamily = ModelFamily.DENSE,
+        groups_override: Iterable[str | OperatorGroup] | str | None = None,
+        preset: str | None = None,
+    ) -> IntegrationPlan:
+        mode = RLKernelMode(mode)
+        if mode in {RLKernelMode.AUDIT, RLKernelMode.AUTO}:
+            if groups_override is not None or preset is not None:
+                raise ValueError(f"{mode.value} does not accept group selection")
+            case = rl_kernel_mode_policy(mode).case_id
+            return cls.from_case_ids(attention=case, ffn=case, logp=case)
+        return cls._from_group_plan(
+            GroupSwitchPlan.resolve(
+                mode,
+                model_family=model_family,
+                groups_override=groups_override,
+                preset=preset,
+            )
+        )
+
+    @classmethod
+    def from_groups(
+        cls,
+        groups: Iterable[str | OperatorGroup] | str,
+        *,
+        mode: str | RLKernelMode = RLKernelMode.RELAXED,
+        model_family: str | ModelFamily = ModelFamily.DENSE,
+    ) -> IntegrationPlan:
+        mode = RLKernelMode(mode)
+        family = ModelFamily(model_family)
+        selected = validate_group_selection(groups, mode, family)
+        return cls._from_group_plan(GroupSwitchPlan(mode, family, selected))
+
+    @property
+    def uses_group_routing(self) -> bool:
+        return self.group_plan is not None
+
+    def group_enabled(self, group: str | OperatorGroup) -> bool:
+        if self.group_plan is None:
+            raise ValueError("group routing requires a group plan")
+        return OperatorGroup.parse(group) in self.group_plan.enabled_groups
+
+    def uses_rl_kernel(self, group: OperatorGroup, *, module: str, target: str) -> bool:
+        if self.uses_group_routing:
+            return self.group_enabled(group)
+        return self.implementation_for(module, target) is Implementation.RL_KERNEL
+
     def to_dict(self) -> dict[str, Any]:
         matrix = module_debug_matrix()
-        return {
+        payload = {
             "schema_version": matrix["schema_version"],
             "cases": {module: case.to_dict() for module, case in self.cases.items()},
         }
+        if self.group_plan is not None:
+            payload["group_plan"] = self.group_plan.to_dict()
+        return payload
 
 
 def integration_plan_from_environment() -> IntegrationPlan:
     """Materialize the one plan inherited by framework worker processes."""
+
+    groups, mode, family, preset, validated = (os.getenv(name) for name in _GROUP_ENV)
+    if groups is not None or mode is not None:
+        if mode is None:
+            raise ValueError("RL_KERNEL_GROUP_MODE is required with RL_KERNEL_GROUPS")
+        resolved_mode = RLKernelMode(mode.strip().lower())
+        model_family = ModelFamily("dense" if family is None else family)
+        if groups is None:
+            group_plan = GroupSwitchPlan.resolve(
+                resolved_mode, model_family=model_family, preset=preset
+            )
+        else:
+            selected = validate_group_selection(groups, resolved_mode, model_family)
+            group_plan = GroupSwitchPlan(resolved_mode, model_family, selected, preset)
+        if validated is not None and validated != str(group_plan.validated).lower():
+            raise ValueError(
+                "RL_KERNEL_GROUPS_VALIDATED conflicts with the group selection"
+            )
+        return IntegrationPlan._from_group_plan(group_plan)
 
     return IntegrationPlan.from_case_ids(
         attention=os.getenv("RL_KERNEL_ATTENTION_CASE", "P/P"),
@@ -155,6 +263,24 @@ def configure_integration_environment(
         ("logp", "RL_KERNEL_LOGP_CASE"),
     ):
         os.environ[variable] = plan.cases[module].case_id
+    group_plan = plan.group_plan
+    if group_plan is None:
+        for variable in _GROUP_ENV:
+            os.environ.pop(variable, None)
+    else:
+        values = (
+            ",".join(sorted(group.value for group in group_plan.enabled_groups))
+            or "none",
+            group_plan.mode.value,
+            group_plan.model_family.value,
+            group_plan.preset,
+            str(group_plan.validated).lower(),
+        )
+        for variable, value in zip(_GROUP_ENV, values, strict=True):
+            if value is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = value
     if readback_dir:
         os.environ["RL_KERNEL_READBACK_DIR"] = readback_dir
 
