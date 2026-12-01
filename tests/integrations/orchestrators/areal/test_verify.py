@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Coverage for judging a finished AReaL run from its readbacks.
+
+The verdict is what turns "the run exited 0" into "every route the mode claims
+actually executed", so the tests are built from readback files on disk rather
+than from live integration objects.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+
+from rl_engine.integrations.orchestrators.areal import verify
+
+
+def _payload(*, target: str, modules=("attention", "ffn", "logp"), calls: int = 1, fallbacks=()):
+    cases = {}
+    for module in ("attention", "ffn", "logp"):
+        selected = "R/R" if module in modules else "P/P"
+        key = f"{target}_implementation"
+        cases[module] = {
+            "module": module,
+            "case_id": selected,
+            "training_implementation": "rl_kernel" if selected == "R/R" else "production",
+            "rollout_implementation": "rl_kernel" if selected == "R/R" else "production",
+            "purpose": "test",
+            "diagnostic_axes": [],
+        }
+        cases[module][key] = "rl_kernel" if selected == "R/R" else "production"
+    operators = {
+        module: {
+            "framework": "megatron" if target == "training" else "vllm",
+            "target": target,
+            "module": module,
+            "case_id": "R/R",
+            "implementation": "rl_kernel",
+            "backend_id": f"rlkernel.{module}.core",
+            "call_count": calls,
+            "execution_mode": "eager",
+            "provenance": {"runtime_platform": "cuda"},
+        }
+        for module in modules
+    }
+    return {
+        "framework": "megatron" if target == "training" else "vllm",
+        "target": target,
+        "plan": {"schema_version": "rlkernel.debug_matrix.v1", "cases": cases},
+        "installed_hooks": {module: f"fake.{module}.forward" for module in modules},
+        "fallbacks": list(fallbacks),
+        "profile_calls": {},
+        "operators": operators,
+    }
+
+
+def _write(directory: Path, name: str, payload) -> Path:
+    path = directory / name
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _both_sides(directory: Path, **kwargs) -> None:
+    _write(directory, "megatron-training-1.json", _payload(target="training", **kwargs))
+    _write(directory, "vllm-rollout-1.json", _payload(target="rollout", **kwargs))
+
+
+def test_a_run_with_both_sides_ready_is_ok(tmp_path: Path) -> None:
+    _both_sides(tmp_path)
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert verdict.ok
+    assert len(verdict.files) == 2
+    assert verdict.failures() == []
+
+
+def test_a_missing_rollout_side_is_not_ok(tmp_path: Path) -> None:
+    _write(tmp_path, "megatron-training-1.json", _payload(target="training"))
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert not verdict.ok
+    assert verdict.missing_targets == ("rollout",)
+    assert verdict.failures() == ["no readback for target rollout"]
+
+
+def test_a_route_that_never_ran_fails_the_run(tmp_path: Path) -> None:
+    _both_sides(tmp_path, calls=0)
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert not verdict.ok
+    assert any("zero calls" in problem for problem in verdict.failures())
+
+
+def test_a_native_run_is_refused_unless_explicitly_allowed(tmp_path: Path) -> None:
+    _both_sides(tmp_path, modules=())
+
+    refused = verify.check_directory(tmp_path)
+    allowed = verify.check_directory(tmp_path, require_strict=False)
+
+    assert not refused.ok
+    assert any("selects no RL-Kernel route" in problem for problem in refused.failures())
+    assert allowed.ok
+
+
+def test_readbacks_for_other_targets_are_ignored(tmp_path: Path) -> None:
+    _write(tmp_path, "megatron-training-1.json", _payload(target="training"))
+    _write(tmp_path, "vllm-rollout-1.json", _payload(target="rollout"))
+    _write(tmp_path, "ref-training-1.json", _payload(target="ref"))
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert verdict.ok
+    assert {verdict.target for verdict in verdict.files} == {"training", "rollout"}
+
+
+def test_a_fallback_recorded_on_either_side_fails_the_run(tmp_path: Path) -> None:
+    _both_sides(tmp_path, fallbacks=[{"module": "ffn", "reason": "unsupported"}])
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert not verdict.ok
+    assert all(any("fallbacks" in problem for problem in [f]) for f in verdict.failures())
+
+
+def test_unreadable_json_is_reported_not_swallowed(tmp_path: Path) -> None:
+    _both_sides(tmp_path)
+    (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert not verdict.ok
+    assert any("unreadable readback" in problem for problem in verdict.failures())
+
+
+def test_a_missing_directory_fails(tmp_path: Path) -> None:
+    verdict = verify.check_directory(tmp_path / "nope")
+
+    assert not verdict.ok
+    assert set(verdict.missing_targets) == {"training", "rollout"}
+
+
+def test_verdict_serializes(tmp_path: Path) -> None:
+    _both_sides(tmp_path)
+
+    payload = verify.check_directory(tmp_path).to_dict()
+
+    assert payload["schema_version"] == 1
+    assert payload["ok"] is True
+    assert payload["expected_targets"] == ["training", "rollout"]
+    assert len(payload["files"]) == 2
+
+
+def test_cli_exit_codes_and_output(tmp_path: Path, capsys) -> None:
+    _both_sides(tmp_path)
+
+    assert verify.main(["--readbacks", str(tmp_path)]) == 0
+    assert "strict-ready" in capsys.readouterr().out
+
+    _write(tmp_path, "megatron-training-2.json", _payload(target="training", calls=0))
+    assert verify.main(["--readbacks", str(tmp_path)]) == 1
+    output = capsys.readouterr().out
+    assert "NOT strict-ready" in output
+    assert "zero calls" in output
+
+
+def test_cli_json_output(tmp_path: Path, capsys) -> None:
+    _both_sides(tmp_path)
+
+    assert verify.main(["--readbacks", str(tmp_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+
+
+def test_cli_accepts_a_custom_expected_target(tmp_path: Path) -> None:
+    _write(tmp_path, "megatron-training-1.json", _payload(target="training"))
+
+    assert verify.main(["--readbacks", str(tmp_path), "--expect-target", "training"]) == 0

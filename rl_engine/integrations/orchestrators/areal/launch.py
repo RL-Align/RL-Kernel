@@ -42,6 +42,7 @@ from rl_engine.integrations.orchestrators.areal.injection import (
     select_injection,
 )
 from rl_engine.integrations.orchestrators.areal.install import export_rollout_environment
+from rl_engine.integrations.orchestrators.areal.verify import check_directory
 from rl_engine.integrations.orchestrators.areal.worker_entry import DEFAULT_SERVER_MODULE
 
 logger = logging.getLogger(__name__)
@@ -276,8 +277,37 @@ def main(
     if run is None:
         env = dict(os.environ)
         env.update(plan.environment)
-        return subprocess.call(plan.command, env=env)
-    return run(plan.command, plan.environment)
+        exit_code = subprocess.call(plan.command, env=env)
+    else:
+        exit_code = run(plan.command, plan.environment)
+    return _combine_with_verdict(exit_code, plan)
+
+
+def _combine_with_verdict(exit_code: int, plan: LaunchPlan) -> int:
+    """A clean exit is not enough for a strict run: the evidence has to agree.
+
+    A worker can exit 0 after routing nothing, and the training loop cannot tell
+    the difference -- so the readbacks are judged here, where the run ends.
+    """
+    if exit_code != 0:
+        return exit_code
+    readback = plan.environment.get("RL_KERNEL_READBACK_DIR")
+    if plan.mode != "strict":
+        return exit_code
+    if not readback:
+        print(
+            "warning: strict run without --readback-dir; strict readiness is unverified",
+            file=sys.stderr,
+        )
+        return exit_code
+    verdict = check_directory(readback)
+    if verdict.ok:
+        print(f"strict-ready: {len(verdict.files)} readback(s) in {readback}")
+        return 0
+    print(f"NOT strict-ready: {readback}", file=sys.stderr)
+    for problem in verdict.failures():
+        print(f"  - {problem}", file=sys.stderr)
+    return 1
 
 
 __all__ = [

@@ -29,6 +29,7 @@ import os
 from collections.abc import Iterable
 from typing import Any, Mapping
 
+from rl_engine.integrations.common.readiness import selected_modules
 from rl_engine.integrations.common.state import get_active_integration
 from rl_engine.integrations.engines.train.megatron.runtime import (
     initialize_from_environment,
@@ -124,6 +125,7 @@ def install_from_config(
                 attention_classes=attention_classes,
                 ffn_classes=ffn_classes,
             )
+        assert_installation_ready(config, integration)
     except ModuleNotFoundError as error:
         # A strict install reaches for megatron APIs this integration does not own.
         # When the pinned megatron lacks one, the bare ModuleNotFoundError reads
@@ -144,6 +146,26 @@ def install_from_config(
         raise
     logger.info("AReaL integration installed in pid=%d", os.getpid())
     return integration
+
+
+def assert_installation_ready(config: ArealConfig, integration: Any) -> None:
+    """Fail at startup if a selected route was not hooked.
+
+    This is the half of strict readiness that can be decided before anything
+    runs: "the route is installed in this process".  Whether it *executed* is a
+    later question, decided by
+    :func:`rl_engine.integrations.orchestrators.areal.verify.check_directory` over
+    the readbacks, because at this point no forward has happened yet.
+    """
+    if integration is None:
+        raise RuntimeError("AReaL integration is enabled but nothing was installed")
+    readback = integration.readback()
+    hooks = readback.get("installed_hooks", {}) or {}
+    missing = [module for module in selected_modules(readback) if module not in hooks]
+    if missing:
+        raise RuntimeError(
+            "AReaL integration is not ready: selected route(s) not installed: " + ", ".join(missing)
+        )
 
 
 def export_rollout_environment(config: ArealConfig) -> dict[str, str]:
@@ -175,6 +197,7 @@ def export_rollout_environment(config: ArealConfig) -> dict[str, str]:
 
 __all__ = [
     "PROVIDER_STRICT_ENV",
+    "assert_installation_ready",
     "VLLM_INTEGRATION_ENV",
     "export_rollout_environment",
     "export_runtime_environment",

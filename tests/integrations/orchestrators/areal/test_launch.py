@@ -251,7 +251,11 @@ def test_a_configuration_without_a_rewritable_role_is_refused(tmp_path: Path) ->
 
     with pytest.raises(SystemExit, match="no training role with its own scheduling_spec"):
         launch.prepare(
-            areal_config=path, mode="strict", work_dir=tmp_path / "work", python="/opt/python"
+            areal_config=path,
+            mode="strict",
+            work_dir=tmp_path / "work",
+            python="/opt/python",
+            script="examples/math/gsm8k_rl.py",
         )
 
 
@@ -260,7 +264,12 @@ def test_a_non_mapping_document_is_refused(tmp_path: Path) -> None:
     path.write_text("- 1\n- 2\n", encoding="utf-8")
 
     with pytest.raises(SystemExit, match="must contain a YAML mapping"):
-        launch.prepare(areal_config=path, mode="strict", work_dir=tmp_path / "work")
+        launch.prepare(
+            areal_config=path,
+            mode="strict",
+            work_dir=tmp_path / "work",
+            script="examples/math/gsm8k_rl.py",
+        )
 
 
 def test_dry_run_does_not_start_the_launcher(areal_config: Path, tmp_path: Path, capsys) -> None:
@@ -371,3 +380,105 @@ def test_an_explicit_work_dir_still_wins(areal_config: Path, tmp_path: Path) -> 
     )
 
     assert plan.yaml_path.parent == explicit.resolve()
+
+
+def _write_readbacks(directory: Path, *, calls: int = 1) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for target, framework in (("training", "megatron"), ("rollout", "vllm")):
+        cases = {
+            module: {
+                "module": module,
+                "case_id": "R/R",
+                "training_implementation": "rl_kernel",
+                "rollout_implementation": "rl_kernel",
+                "purpose": "test",
+                "diagnostic_axes": [],
+            }
+            for module in ("attention", "ffn", "logp")
+        }
+        payload = {
+            "framework": framework,
+            "target": target,
+            "plan": {"schema_version": "rlkernel.debug_matrix.v1", "cases": cases},
+            "installed_hooks": {module: "fake" for module in cases},
+            "fallbacks": [],
+            "profile_calls": {},
+            "operators": {
+                module: {
+                    "framework": framework,
+                    "target": target,
+                    "module": module,
+                    "case_id": "R/R",
+                    "implementation": "rl_kernel",
+                    "backend_id": f"rlkernel.{module}.core",
+                    "call_count": calls,
+                    "execution_mode": "eager",
+                    "provenance": {"runtime_platform": "cuda"},
+                }
+                for module in cases
+            },
+        }
+        (directory / f"{framework}-{target}-1.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+
+def _run_launch(
+    tmp_path: Path, areal_config: Path, *, mode: str, readback: Path | None, code: int = 0
+):
+    argv = [
+        "--areal-config",
+        str(areal_config),
+        "--mode",
+        mode,
+        "--work-dir",
+        str(tmp_path / "work"),
+        "--python",
+        "/opt/python",
+        "--script",
+        "examples/math/gsm8k_rl.py",
+    ]
+    if readback is not None:
+        argv += ["--readback-dir", str(readback)]
+    return launch.main(argv, run=lambda command, environment: code)
+
+
+def test_a_ready_strict_run_keeps_the_launcher_exit_code(
+    areal_config: Path, tmp_path: Path, capsys
+) -> None:
+    readback = tmp_path / "readbacks"
+    _write_readbacks(readback)
+
+    assert _run_launch(tmp_path, areal_config, mode="strict", readback=readback) == 0
+    assert "strict-ready" in capsys.readouterr().out
+
+
+def test_a_strict_run_whose_routes_never_ran_fails_the_wrapper(
+    areal_config: Path, tmp_path: Path, capsys
+) -> None:
+    readback = tmp_path / "readbacks"
+    _write_readbacks(readback, calls=0)
+
+    assert _run_launch(tmp_path, areal_config, mode="strict", readback=readback) == 1
+    assert "NOT strict-ready" in capsys.readouterr().err
+
+
+def test_a_failing_launcher_is_not_relabelled(areal_config: Path, tmp_path: Path) -> None:
+    readback = tmp_path / "readbacks"
+    _write_readbacks(readback, calls=0)
+
+    assert _run_launch(tmp_path, areal_config, mode="strict", readback=readback, code=7) == 7
+
+
+def test_a_non_strict_run_is_not_judged(areal_config: Path, tmp_path: Path) -> None:
+    readback = tmp_path / "readbacks"
+    _write_readbacks(readback, calls=0)
+
+    assert _run_launch(tmp_path, areal_config, mode="observe", readback=readback) == 0
+
+
+def test_a_strict_run_without_readbacks_warns_instead_of_claiming_readiness(
+    areal_config: Path, tmp_path: Path, capsys
+) -> None:
+    assert _run_launch(tmp_path, areal_config, mode="strict", readback=None) == 0
+    assert "strict readiness is unverified" in capsys.readouterr().err
