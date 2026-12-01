@@ -57,3 +57,24 @@ def test_summarize(tool):
     assert tool.summarize([]) == {"count": 0}
     s = tool.summarize([1.0, 3.0])
     assert (s["count"], s["total"], s["mean"], s["min"], s["max"]) == (2, 4.0, 2.0, 1.0, 3.0)
+
+
+def test_compare_counts_bits_not_closeness(tool):
+    import torch
+
+    a = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    same = tool.compare(a.clone(), a)
+    assert same["equal"] and same["differing"] == 0 and same["rel_l2"] == 0.0
+    b = a.clone()
+    b[1, 2] = torch.nextafter(b[1, 2], torch.tensor(1e9))
+    near = tool.compare(b, a)
+    assert not near["equal"] and near["differing"] == 1 and 0 < near["max_abs"] < 1e-5
+    assert tool.compare(a.to(torch.bfloat16), a)["equal"] is False  # dtype counts too
+    assert tool.compare(a[:2], a) == {"equal": False, "shape": [[2, 4], [3, 4]]}
+
+
+def test_consistency_subcommand_parses(tool, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(tool, "cmd_consistency", lambda args: seen.setdefault("args", args) and 0)
+    tool.main(["consistency", "--root", "r", "--captures", "a,b", "--out", "o"])
+    assert seen["args"].captures == "a,b" and seen["args"].lora_rank == 64

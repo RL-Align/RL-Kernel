@@ -176,7 +176,7 @@ async def _rollout(args: argparse.Namespace) -> int:
                     cp=1,
                     release_weights=args.mode == "strict",
                     keep_tensors=args.mode == "strict",
-                    keep_steps=False,
+                    keep_steps=args.mode == "strict" and args.keep_steps,
                 ),
             )
             await vt._rpc(
@@ -541,6 +541,179 @@ def cmd_train(args: argparse.Namespace) -> int:
     return code
 
 
+# --- consistency (RL-Kernel, data parallel): the actor's replay against the strict rollout ------
+
+
+def compare(actor: torch.Tensor, rollout: torch.Tensor) -> dict[str, Any]:
+    """Bit equality of two tensors, and how far apart they are when they are not equal."""
+
+    a = actor.detach().float().cpu().reshape(-1)
+    r = rollout.detach().float().cpu().reshape(-1)
+    if a.shape != r.shape:
+        return {"equal": False, "shape": [list(actor.shape), list(rollout.shape)]}
+    equal = actor.dtype == rollout.dtype and bool(
+        torch.equal(actor.detach().cpu(), rollout.detach().cpu())
+    )
+    d = (a - r).double()
+    return {
+        "equal": equal,
+        "differing": int((d != 0).sum()),
+        "elements": int(a.numel()),
+        "rel_l2": float(d.norm() / r.double().norm().clamp_min(1e-30)),
+        "max_abs": float(d.abs().max()) if a.numel() else 0.0,
+        "dtypes": [str(actor.dtype), str(rollout.dtype)],
+    }
+
+
+def cmd_consistency(args: argparse.Namespace) -> int:
+    """Every strict rollout step replayed through the actor's model, teacher-forced.
+
+    The rollout (``rollout --keep-steps``, vLLM-Omni TP 2 with the strict DiT bound) saved each
+    step's input rows, velocity and updated rows. Each rank takes its share of the samples and, for
+    each step ``k``, feeds the rollout's own input rows to the actor's model (``Grid(1, 1)``, as
+    ``train``) three ways: no LoRA; LoRA with ``B = 0`` (the adapters before the first update) under
+    ``no_grad``, as ``old_log_prob``; and the same LoRA through the checkpointed training forward
+    and backward, as ``update_actor``. Each velocity is compared with the rollout's, and the
+    sampler's update of the old-log-prob velocity with the rollout's updated rows. This is the R/R
+    counterpart of comparing verl-omni's rollout and actor velocities on the same inputs.
+    """
+
+    import torch.distributed as dist
+
+    from rl_engine.integrations.engines.rollout.vllm import h3_image_omni as io
+    from rl_engine.integrations.engines.rollout.vllm import h3_image_omni_worker as wk
+    from rl_engine.models.minimax_h3_image import pdd_schedule as ps
+    from rl_engine.validation.models import h3_full_model as hfm
+    from rl_engine.validation.models import h3_image_lora_gate as gate
+    from rl_engine.validation.models import h3_image_parallel as hp
+    from rl_engine.validation.models import h3_image_step as hs
+
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local = int(os.environ.get("LOCAL_RANK", "0"))
+    torch.cuda.set_device(local)
+    device = torch.device("cuda", local)
+    if world > 1:
+        dist.init_process_group("nccl", device_id=device)
+        _scope_head_check_to_grid(rank, world)
+
+    strict, _heads = wk.load_strict(str(args.root / "transformer_diffusers"), device)
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    spec = gate.TrainSpec(
+        lora=True,
+        lora_rank=args.lora_rank,
+        lora_alpha=args.lora_alpha,
+        lora_seed=args.seed,
+        lora_b_zero=True,
+        checkpoint_blocks=True,
+    )
+    held = gate.shard_lora(gate.make_lora(spec, strict.num_layers, device=device), spec, 1, 0)
+    samples = _load_samples([Path(c) for c in args.captures.split(",")])
+    mine = [i for i in range(len(samples)) if i % world == rank]
+
+    def sink(block: int, name: str, grad: torch.Tensor) -> None:
+        del block, name, grad  # the gradients are not compared here
+
+    records: list[dict[str, Any]] = []
+    code = 0
+    try:
+        for i in mine:
+            blob = samples[i]
+            steps = blob.get("steps") or []
+            if len(steps) != NUM_STEPS:
+                raise RuntimeError(f"sample {i}: {len(steps)} saved steps; rerun with --keep-steps")
+            layout = io.request_layout(
+                blob["text_tags"], [tuple(g) for g in blob["reference_grids"]], *blob["target_grid"]
+            )
+            plan = ps.row_timestep_plan(layout)
+            embeds = blob["prompt_embeds"][None].to(device)
+            r = layout.num_reference_rows
+            sampler = wk.triton_sampler()
+            for k in range(NUM_STEPS):
+                source = blob["start_rows"] if k == 0 else steps[k - 1]["rows"]
+                rows = source[None].to(device).clone()
+                unique, indices = plan[k]
+                inputs = hs.StepInputs(rows, embeds, layout, unique, indices, k)
+                expected = steps[k]["velocity"]
+                with torch.no_grad():
+                    plain = model(inputs, training=hp.GridTraining(lora=None))
+                    old = model(inputs, training=hp.GridTraining(lora=held))
+                training = hp.GridTraining(lora=held, grad_sink=sink, checkpoint_blocks=True)
+                upstream = gate.generated_upstream(inputs, args.seed * 131 + i * 7 + k)
+                with hfm._canonical_session(True):
+                    trained = model(inputs, training=training)
+                    trained.backward(upstream.to(trained))
+                updated = rows.clone()
+                sampler.step(k, old[0].detach(), updated[0], r, pdd_head=k)
+                records.append(
+                    {
+                        "sample": i,
+                        "step": k,
+                        "no_lora": compare(plain[0], expected),
+                        "old_log_prob": compare(old[0], expected),
+                        "update_actor": compare(trained.detach()[0], expected),
+                        "rows_after_update": compare(updated[0], steps[k]["rows"]),
+                    }
+                )
+            if rank == 0:
+                print(f"sample {i}: done", flush=True)
+    except Exception as exc:
+        traceback.print_exc()
+        records.append({"error": f"{type(exc).__name__}: {exc}"})
+        code = 1
+    gathered: list[Any] = [records]
+    if world > 1:
+        gathered = [None] * world
+        dist.all_gather_object(gathered, records)
+    if rank == 0:
+        flat = [x for part in gathered for x in part]
+        errors = [x["error"] for x in flat if "error" in x]
+        flat = [x for x in flat if "error" not in x]
+        kinds = ("no_lora", "old_log_prob", "update_actor", "rows_after_update")
+        per_step = []
+        for k in range(NUM_STEPS):
+            at = [x for x in flat if x["step"] == k]
+            row: dict[str, Any] = {"step": k, "pairs": len(at)}
+            for kind in kinds:
+                row[kind] = {
+                    "equal": sum(bool(x[kind]["equal"]) for x in at),
+                    "max_rel_l2": max((x[kind].get("rel_l2", 0.0) for x in at), default=None),
+                }
+            per_step.append(row)
+        totals = {
+            kind: {"equal": sum(bool(x[kind]["equal"]) for x in flat), "pairs": len(flat)}
+            for kind in kinds
+        }
+        report = {
+            "schema": SCHEMA,
+            "stage": "consistency",
+            "world": world,
+            "samples": len(samples),
+            "lora": {"rank": args.lora_rank, "alpha": args.lora_alpha, "b_zero": True},
+            "rollout_topology": "vLLM-Omni DiT TP 2, strict binding (#884)",
+            "actor_topology": "Grid(1, 1), one GPU per rank",
+            "per_step": per_step,
+            "totals": totals,
+            "errors": errors,
+            "records": flat,
+            "environment": {
+                "torch": torch.__version__,
+                "device": torch.cuda.get_device_name(device),
+                "capability": list(torch.cuda.get_device_capability(device)),
+            },
+        }
+        _write(args.out / "consistency.json", report)
+        print(json.dumps({"totals": totals, "errors": errors}), flush=True)
+        code = max(code, 1 if errors else 0)
+    if world > 1:
+        codes: list[Any] = [None] * world
+        dist.all_gather_object(codes, code)
+        code = max(codes)
+        dist.barrier()
+        dist.destroy_process_group()
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="command", required=True)
@@ -557,6 +730,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--bare", action="store_true")
     r.add_argument("--rounds", type=int, default=2)
     r.add_argument("--init-timeout", type=int, default=1800)
+    r.add_argument(
+        "--keep-steps",
+        action="store_true",
+        help="also save every step's velocity and rows (strict mode), for `consistency`",
+    )
     r.add_argument("--out", required=True, type=Path)
     t = sub.add_parser("train")
     t.add_argument("--root", required=True, type=Path)
@@ -575,9 +753,18 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--probe-calls", type=int, default=3)
     t.add_argument("--out", required=True, type=Path)
+    c = sub.add_parser("consistency")
+    c.add_argument("--root", required=True, type=Path)
+    c.add_argument("--captures", required=True)
+    c.add_argument("--lora-rank", type=int, default=64)
+    c.add_argument("--lora-alpha", type=int, default=128)
+    c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
     if args.command == "rollout":
         return cmd_rollout(args)
+    if args.command == "consistency":
+        return cmd_consistency(args)
     return cmd_train(args)
 
 
