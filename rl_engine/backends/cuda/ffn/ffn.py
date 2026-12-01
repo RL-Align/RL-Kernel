@@ -217,8 +217,18 @@ def qwen3_ffn_packed_inference(
     collective_handle: int = 0,
     tp_world_size: int = 1,
     collective: Any | None = None,
+    deterministic_collectives: bool = True,
+    tp_group: Any | None = None,
 ) -> Tensor:
     """Inference-only packed FFN entry compatible with torch.compile."""
+
+    if not deterministic_collectives:
+        output = _canonical_packed_ffn_local_output(
+            rmsnorm_output, fused_gate_up_weight, down_weight, 1
+        )
+        if tp_world_size > 1:
+            torch.distributed.all_reduce(output, group=tp_group)
+        return output
 
     canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world_size)))
     if canonical_tp < tp_world_size or canonical_tp % tp_world_size:
@@ -1036,6 +1046,8 @@ class Qwen3FFNOp:
         *,
         collective_handle: int,
         tp_world_size: int,
+        deterministic_collectives: bool = True,
+        tp_group: Any | None = None,
     ) -> Tensor:
         return qwen3_ffn_packed_inference(
             rmsnorm_output,
@@ -1044,6 +1056,8 @@ class Qwen3FFNOp:
             collective_handle=collective_handle,
             tp_world_size=tp_world_size,
             collective=self._packed_inference_collectives.get(collective_handle),
+            deterministic_collectives=deterministic_collectives,
+            tp_group=tp_group,
         )
 
     def __call__(

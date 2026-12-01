@@ -45,9 +45,15 @@ from rl_engine.integrations.common.operators import (
     _tensor_cache_token,
     _weight,
 )
+from rl_engine.integrations.common.runtime import (
+    FrameworkOperatorIntegration,
+    UnsupportedGroupPath,
+    agree_group_preflight,
+)
 from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID as LOGP_BACKEND_ID
 from rl_engine.reference.logprob.vocab_parallel_logp import DEFAULT_NUM_VOCAB_TILES
+from rl_engine.runtime.groups import OperatorGroup
 
 
 def _optional_env_int(name: str) -> int | None:
@@ -127,6 +133,12 @@ def _vllm_tp_coordinates() -> tuple[int, int, Any]:
         return world, rank, group
     except (ImportError, AssertionError):
         return 1, 0, None
+
+
+def _vllm_cp_world() -> int:
+    from vllm.distributed import get_dcp_group, get_pcp_group
+
+    return int(get_pcp_group().world_size) * int(get_dcp_group().world_size)
 
 
 def _vllm_kv_cache_views(
@@ -988,13 +1000,14 @@ class VllmAttentionOperator:
         output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
-            raise RuntimeError("strict vLLM Attention does not support quantized output")
+            raise UnsupportedGroupPath("strict vLLM Attention does not support quantized output")
         if attn_metadata is None:
             if output is None:
                 raise RuntimeError("vLLM profiling Attention requires an output buffer")
+            self._last_provenance = {"profile_only": True}
             return output.zero_()
         if query.ndim != 3:
-            raise RuntimeError("vLLM query must use [tokens, heads, head_dim]")
+            raise UnsupportedGroupPath("vLLM query must use [tokens, heads, head_dim]")
         runtime_platform = _require_attention_accelerator(query)
 
         num_actual = int(getattr(attn_metadata, "num_actual_tokens", query.size(0)))
@@ -1034,7 +1047,7 @@ class VllmAttentionOperator:
             platform=runtime_platform,
         )
         if key_cache.dtype != query.dtype or value_cache.dtype != query.dtype:
-            raise RuntimeError("strict vLLM Attention requires an unquantized KV cache")
+            raise UnsupportedGroupPath("strict vLLM Attention requires an unquantized KV cache")
         if self._pcp is not None:
             result = self._pcp.forward(
                 runtime, impl, query, output, attn_metadata, key_cache, value_cache, block_table
@@ -1192,13 +1205,22 @@ class VllmAttentionOperator:
 class VllmFFNOperator:
     backend_id = FFN_BACKEND_ID
 
-    def __init__(self, handle: SemanticOperatorHandle | None = None) -> None:
+    def __init__(
+        self,
+        handle: SemanticOperatorHandle | None = None,
+        *,
+        deterministic_collectives: bool = True,
+        integration: FrameworkOperatorIntegration | None = None,
+    ) -> None:
         self._handle = handle or SemanticOperatorHandle(
             target="rollout", semantic_op="ffn", backend_id=self.backend_id
         )
         self._last_provenance: dict[str, Any] = {}
         self._packed_inference_binding: tuple[int, int, str] | None = None
         self._tp_coordinates: tuple[int, int, Any] | None = None
+        self._deterministic_collectives = deterministic_collectives
+        self._integration = integration
+        self._cp_world: int | None = None
 
     @property
     def provenance(self) -> Mapping[str, Any]:
@@ -1217,6 +1239,8 @@ class VllmFFNOperator:
         down = _weight(module.down_proj, "down_proj")
         tp_world, tp_rank, tp_group = _vllm_tp_coordinates()
         self._tp_coordinates = (tp_world, tp_rank, tp_group)
+        if self._integration is not None and self._deterministic_collectives:
+            self._cp_world = _vllm_cp_world()
         operator = self._handle.get(
             fused_gate_up,
             topology={
@@ -1225,6 +1249,10 @@ class VllmFFNOperator:
                 "context_parallel_size": 1,
             },
         )
+        if not self._deterministic_collectives:
+            backend = "none" if tp_world == 1 else "vllm.tensor_model_parallel_all_reduce"
+            self._packed_inference_binding = (0, tp_world, backend)
+            return 0, tp_world
         prepare = getattr(operator, "prepare_packed_inference", None)
         if not callable(prepare):
             raise RuntimeError("strict FFN backend lacks packed inference preparation")
@@ -1249,6 +1277,27 @@ class VllmFFNOperator:
         self._set_runtime_provenance(tp_world, backend_id)
         return collective_handle, bound_tp_world
 
+    @staticmethod
+    def unsupported_reason(module: Any) -> str | None:
+        for projection in (module.gate_up_proj, module.down_proj):
+            if getattr(projection, "bias", None) is not None:
+                return "deterministic Qwen FFN requires bias-free projections"
+            if not isinstance(getattr(projection, "weight", None), torch.Tensor):
+                return "deterministic Qwen FFN requires unquantized weights"
+        return None
+
+    def record_collective(self) -> None:
+        if self._integration is None or not self._deterministic_collectives:
+            return
+        if self._packed_inference_binding is not None and self._cp_world is not None:
+            _, tp_world, backend = self._packed_inference_binding
+            self._integration.record_collective_execution(
+                "ffn_collective",
+                tp_world=tp_world,
+                cp_world=self._cp_world,
+                backend=f"rlkernel.{backend}" if backend != "none" else "none",
+            )
+
     def _set_runtime_provenance(
         self, tp_world: int, deterministic_all_reduce_backend: str = "unbound"
     ) -> None:
@@ -1266,6 +1315,9 @@ class VllmFFNOperator:
         }
 
     def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._integration is not None:
+            if (reason := self.unsupported_reason(module)) is not None:
+                raise UnsupportedGroupPath(reason)
         _require_nvidia_cuda(hidden_states, "FFN")
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj").contiguous()
         down = _weight(module.down_proj, "down_proj").contiguous()
@@ -1281,6 +1333,20 @@ class VllmFFNOperator:
             },
         )
         bound_backend = "unbound"
+        if not self._deterministic_collectives:
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            output = operator.packed_inference(
+                hidden_states,
+                fused_gate_up,
+                down,
+                collective_handle=0,
+                tp_world_size=1,
+                deterministic_collectives=False,
+            )
+            if tp_world > 1:
+                output = tensor_model_parallel_all_reduce(output)
+            return output
         if self._packed_inference_binding is not None:
             bound_backend = self._packed_inference_binding[2]
         self._set_runtime_provenance(tp_world, bound_backend)
@@ -1308,6 +1374,7 @@ class VllmFFNOperator:
                 sequence_parallel=False,
                 deterministic=True,
             )
+        self.record_collective()
         return output
 
 
@@ -1383,11 +1450,20 @@ class VllmLogpOperator:
         *,
         worker_sampler: bool = False,
         strict_linear_logp: bool = False,
+        deterministic_collectives: bool = True,
+        integration: FrameworkOperatorIntegration | None = None,
     ) -> None:
         self._native_forward = native_forward
         self._worker_sampler = worker_sampler
         self._strict_linear_logp = strict_linear_logp
-        self._linear_logp = LinearLogpWrapper() if strict_linear_logp else None
+        self._linear_logp = (
+            LinearLogpWrapper(
+                **({} if deterministic_collectives else {"deterministic_collectives": False})
+            )
+            if strict_linear_logp
+            else None
+        )
+        self._integration = integration
         self._last_provenance: dict[str, Any] = {}
 
     @property
@@ -1460,6 +1536,94 @@ class VllmLogpOperator:
         predict_bonus_token: bool = False,
         logprobs_mode_override: Any = None,
     ) -> Any:
+        sampled = []
+
+        def native() -> Any:
+            if sampled:
+                return sampled[0]
+            if self._worker_sampler:
+                result = self._native_forward(sampler, logits, sampling_metadata)
+            else:
+                result = self._native_forward(
+                    sampler,
+                    logits,
+                    sampling_metadata,
+                    predict_bonus_token=predict_bonus_token,
+                    logprobs_mode_override=logprobs_mode_override,
+                )
+            sampled.append(result)
+            return result
+
+        def run():
+            return self._run(sampler, logits, sampling_metadata, logprobs_mode_override, native)
+
+        if self._integration is None:
+            return run()
+        return self._integration.execute_group(
+            OperatorGroup.G4,
+            "selected_logp",
+            run,
+            native,
+            backend=self.backend_id,
+            provenance_source=self,
+        )
+
+    def _validate_before_sampling(
+        self, source_logits: torch.Tensor, context: Any,
+        sampling_temperature: Any, sampling_metadata: Any,
+    ) -> None:
+        assert self._linear_logp is not None
+        world, rank, tp_group = _vllm_tp_coordinates()
+        reason = None
+        try:
+            if context is None:
+                raise ValueError("sampler has no matching hidden/LM-head context")
+            if (
+                not self._worker_sampler
+                and getattr(sampling_metadata, "max_num_logprobs", 0) is None
+                and not getattr(sampling_metadata, "logprob_token_ids", None)
+            ):
+                raise ValueError("selected-token logp requires a sampler logprob request")
+            rank, world = self._linear_logp._tp_coordinates(context.tp_group)
+            tp_group = context.tp_group
+            if source_logits.ndim != 2 or context.hidden.size(0) != source_logits.size(0):
+                raise ValueError("strict rollout linear_logp hidden/logits row mismatch")
+            if source_logits.size(1) < context.real_vocab_size:
+                raise ValueError("strict rollout source logits do not cover the real vocabulary")
+            if torch.version.hip is None and source_logits.dtype != torch.bfloat16:
+                raise ValueError("strict rollout CUDA logp requires BF16 raw logits")
+            self._linear_logp.validate_local_vocab(
+                context.lm_head_weight.size(0),
+                rank=rank,
+                world=world,
+                vocab_start_index=context.vocab_start_index,
+                global_vocab_size=context.global_vocab_size,
+                real_vocab_size=context.real_vocab_size,
+            )
+            self._linear_logp._temperature_tensor(
+                sampling_temperature, rows=source_logits.size(0), device=source_logits.device
+            )
+        except ValueError as exc:
+            reason = str(exc)
+        agree_group_preflight(reason, source_logits, tp_group, world)
+
+    def _score_local_logits(self, *args, **kwargs):
+        assert self._linear_logp is not None
+        try:
+            return self._linear_logp.from_local_logits(*args, **kwargs)
+        except (ValueError, NotImplementedError) as exc:
+            if self._integration is None:
+                raise
+            raise UnsupportedGroupPath(str(exc)) from exc
+
+    def _run(
+        self,
+        sampler: Any,
+        logits: torch.Tensor,
+        sampling_metadata: Any,
+        logprobs_mode_override: Any,
+        native: Callable[[], Any],
+    ) -> Any:
         # Native sampling owns logits; strict selected-logp preserves its raw
         # local shard before the sampler applies in-place transformations.
         source_logits = logits
@@ -1497,7 +1661,16 @@ class VllmLogpOperator:
             elif sampling_temperature < 1e-5:
                 sampling_temperature = 1.0
         if self._strict_linear_logp:
-            context = take_rollout_linear_logp_context()
+            try:
+                context = take_rollout_linear_logp_context()
+            except RuntimeError:
+                if self._integration is None:
+                    raise
+            if self._integration is not None:
+                self._validate_before_sampling(
+                    source_logits, context, sampling_temperature, sampling_metadata
+                )
+            assert context is not None
             if source_logits.ndim != 2:
                 raise RuntimeError("vLLM sampler logits must be [tokens, vocab]")
             if context.hidden.size(0) != source_logits.size(0):
@@ -1572,16 +1745,7 @@ class VllmLogpOperator:
                         :, context.vocab_start_index : context.vocab_start_index + available
                     ]
         with capture_support(capture_mask) as support:
-            if self._worker_sampler:
-                result = self._native_forward(sampler, logits, sampling_metadata)
-            else:
-                result = self._native_forward(
-                    sampler,
-                    logits,
-                    sampling_metadata,
-                    predict_bonus_token=predict_bonus_token,
-                    logprobs_mode_override=logprobs_mode_override,
-                )
+            result = native()
         if capture_mask:
             assert context is not None and local_logits is not None
             complete_mask = support.get("mask")
@@ -1664,7 +1828,7 @@ class VllmLogpOperator:
                             target="rollout",
                         )
                 else:
-                    selected = self._linear_logp.from_local_logits(
+                    selected = self._score_local_logits(
                         local_logits,
                         token_ids,
                         tp_group=context.tp_group,
@@ -1681,7 +1845,7 @@ class VllmLogpOperator:
                 top_p_replay = sampling_mask is not None
                 if sampling_mask is not None:
                     local_logits = local_logits.masked_fill(~sampling_mask, float("-inf"))
-                selected = self._linear_logp.from_local_logits(
+                selected = self._score_local_logits(
                     local_logits,
                     token_ids,
                     tp_group=context.tp_group,
@@ -1734,12 +1898,23 @@ class VllmLogpOperator:
                 "source_logits_shape": list(source_logits.shape),
                 "source_logits_dtype": _dtype_name(source_logits),
             }
-            return self._replace_sampled_value(
+            output = self._replace_sampled_value(
                 result,
                 token_ids=token_ids,
                 selected=selected,
                 provenance=provenance,
             )
+            if self._integration is not None and self._integration.plan.group_enabled(
+                OperatorGroup.G5
+            ):
+                _, world = self._linear_logp._tp_coordinates(context.tp_group)
+                self._integration.record_collective_execution(
+                    "logp_collective",
+                    tp_world=world,
+                    cp_world=_vllm_cp_world(),
+                    backend="rlkernel.logp.vocab_collective.v1" if world > 1 else "none",
+                )
+            return output
 
         if source_logits.ndim != 2:
             raise RuntimeError("vLLM sampler logits must be [tokens, vocab]")
