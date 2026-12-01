@@ -10,7 +10,6 @@ output dtypes; layouts quack cannot take, and a bias, run the Triton launch.
 
 from __future__ import annotations
 
-
 import pytest
 import torch
 
@@ -82,7 +81,13 @@ def _operands(m, n, k, layout, gen):
     return draw(m, k), draw(k, n), {}
 
 
-SHAPES = [(2148, 3584, 5376), (4296, 192, 5376), (2148, 5376, 1792), (333, 64, 1792), (65, 896, 896)]
+SHAPES = [
+    (2148, 3584, 5376),
+    (4296, 192, 5376),
+    (2148, 5376, 1792),
+    (333, 64, 1792),
+    (65, 896, 896),
+]
 
 
 @pytest.mark.parametrize("layout", ["nn", "b_t", "a_t", "unit"])

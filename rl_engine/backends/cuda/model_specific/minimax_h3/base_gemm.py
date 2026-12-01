@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""The H3 grid's base projections on quack's GEMM where it gives the same bytes (``h3-base-gemm-v1``).
+"""The H3 grid's base projections on quack's GEMM where it gives the same bytes
+(``h3-base-gemm-v1``).
 
 The grid's base GEMMs take BF16 operands and accumulate in FP32: Q/K/V on ``h3-projection-gemm-v1``
 (``h3_projection.gemm``, 128 x 128 x 64 tiles) and gate/up, O, down on the rows' fixed launch
@@ -17,8 +18,8 @@ added, and both operands are 2-D with one unit stride, the other stride a multip
 a 16-byte aligned start (quack's TMA layout); otherwise the Triton launch runs.
 
 ``RL_KERNEL_H3_BASE_GEMM``: ``auto`` (default: quack on SM100 when it imports, else Triton),
-``quack`` (refuse to run without it) or ``triton`` (never quack). ``auto`` leaves other architectures
-on Triton until the same-bytes check has run there.
+``quack`` (refuse to run without it) or ``triton`` (never quack). ``auto`` leaves other
+architectures on Triton until the same-bytes check has run there.
 """
 
 from __future__ import annotations
