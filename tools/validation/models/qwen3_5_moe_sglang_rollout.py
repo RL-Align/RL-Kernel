@@ -264,7 +264,8 @@ def engine(request: Path, response: Path) -> int:
         return 1
     params = {"temperature": 0.0, "max_new_tokens": spec["new_tokens"]}
     outputs = {}
-    for name, prompts in {"batch": PROMPTS, "single": PROMPTS[:1]}.items():
+    workloads = {"batch": PROMPTS, "single": PROMPTS[:1], "batch_repeat": PROMPTS}
+    for name, prompts in workloads.items():
         got = server.generate(input_ids=prompts, sampling_params=params, return_logprob=True)
         rows = []
         for prompt, item in zip(prompts, got, strict=True):
@@ -345,6 +346,15 @@ def _checks(result: dict[str, Any], records: dict[str, list], args) -> dict[str,
             "same_tokens": [x[1] for x in a] == [x[1] for x in b],
             "bitwise_equal_rows": sum(1 for x, y in zip(a, b) if x == y),
         }
+        if "batch_repeat" in outputs:
+            # The same batch again: run-to-run determinism of every request's capture.
+            first_rids = [row["rid"] for row in outputs["batch"]]
+            again_rids = [row["rid"] for row in outputs["batch_repeat"]]
+            pairs = [(by_rid.get(x, []), by_rid.get(y, [])) for x, y in zip(first_rids, again_rids)]
+            checks["batch_repeat"] = {
+                "rows": sum(min(len(x), len(y)) for x, y in pairs),
+                "bitwise_equal_rows": sum(1 for x, y in pairs for p, q in zip(x, y) if p == q),
+            }
     checks["pass"] = (
         checks["engine_started"]
         and checks["ranks_reported"]

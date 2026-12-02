@@ -28,6 +28,7 @@ EXPERTS = 4
 VOCAB = 64
 DIGEST = "f" * 64
 REAL_IDENTITY = adapter.sglang_identity
+REAL_GDN_OPS = adapter.GDN_OPS  # rl_engine.ops.linear_attn where importable (Tasks 21-23)
 
 
 @pytest.fixture(autouse=True)
@@ -42,6 +43,13 @@ def _validated_sglang(monkeypatch):
         "tested": "stand-in",
     }
     monkeypatch.setattr(adapter, "sglang_identity", lambda root=None: dict(identity))
+    # The stand-ins have no GDN state pool: GDN binding is tested with explicit fake operators.
+    monkeypatch.setattr(adapter, "GDN_OPS", None)
+    monkeypatch.setattr(
+        adapter,
+        "BOUND_FAMILIES",
+        {k: v for k, v in adapter.BOUND_FAMILIES.items() if k not in adapter.GDN_FAMILIES},
+    )
 
 
 # -- stand-ins with SGLang's names --------------------------------------------------------------
@@ -915,7 +923,7 @@ def test_plugin_writes_the_refusal_and_stops_the_worker(tmp_path):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or adapter.GDN_OPS is None,
+    not torch.cuda.is_available() or REAL_GDN_OPS is None,
     reason="needs CUDA and rl_engine.ops.linear_attn (RFC #642 Tasks 21-23)",
 )
 @pytest.mark.parametrize("phase", ["conv", "recurrence", "bound"])
@@ -926,7 +934,7 @@ def test_bound_gdn_request_is_batch_invariant_on_gpu(phase):
     pool layout (conv ``[slots, C, 3]`` BF16, temporal ``[slots, HV, V, K]`` FP32).
     """
 
-    ops = adapter.GDN_OPS
+    ops = REAL_GDN_OPS
     dev = torch.device("cuda")
     hk, hv, d = 16, 32, 128
     channels = 2 * hk * d + hv * d
