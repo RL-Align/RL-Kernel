@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import torch
 
+from rl_engine.contracts.operators.gdn import GDNContract
 from rl_engine.ops.linear_attn.layout import (
     GDNProjectionGeometry,
     flat_qkv_tp_index,
@@ -41,6 +42,7 @@ __all__ = [
     "causal_conv1d_sequence",
     "flat_qkv_tp_index",
     "flat_to_group_major_index",
+    "gated_delta_rule_recurrent",
     "gdn_gates",
     "gdn_qk_l2norm",
     "group_major_to_flat_index",
@@ -104,6 +106,60 @@ def gdn_qk_l2norm(x):
     from rl_engine.backends.shared.triton.linear_attn.gdn_gates import gdn_qk_l2norm as _norm
 
     return _norm(x)
+
+
+def gated_delta_rule_recurrent(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    contract: GDNContract,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed ``[T, HV, V]`` output and a new ``[blocks, HV, V, K]`` state bank.
+
+    Arguments follow :class:`GDNContract.validate`, except that ``A_log`` and
+    ``dt_bias`` may also be BF16 (the Qwen3.6 checkpoint dtype); they are
+    widened to FP32 exactly before use. Forward only (Task 25 owns backward).
+    """
+    if not isinstance(contract, GDNContract):
+        raise ValueError("contract must be a GDNContract")
+    _require_cuda(mixed_qkv, a, b, A_log, dt_bias, state, indices)
+    params = []
+    for name, param in (("A_log", A_log), ("dt_bias", dt_bias)):
+        if param.dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"{name} must be FP32 or BF16")
+        params.append(param.float())
+    A_log32, dt_bias32 = params
+    boundaries = contract.validate(mixed_qkv, a, b, A_log32, dt_bias32, state, indices, cu_seqlens)
+    if any(t.requires_grad for t in (mixed_qkv, a, b, A_log, dt_bias, state)) and (
+        torch.is_grad_enabled()
+    ):
+        raise NotImplementedError("gated_delta_rule_recurrent is forward only (RFC #642 Task 25)")
+    from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule import (
+        launch_gated_delta_rule_recurrent,
+    )
+
+    def last_dim_contiguous(t):
+        return t if t.numel() == 0 or t.stride(-1) == 1 else t.contiguous()
+
+    return launch_gated_delta_rule_recurrent(
+        last_dim_contiguous(mixed_qkv),
+        last_dim_contiguous(a),
+        last_dim_contiguous(b),
+        A_log32.contiguous(),
+        dt_bias32.contiguous(),
+        state,
+        indices,
+        torch.tensor(boundaries, dtype=torch.int64).to(mixed_qkv.device),
+        num_k_heads=contract.num_k_heads,
+        scale=contract.scale,
+        use_qk_l2norm=contract.use_qk_l2norm,
+    )
 
 
 def causal_conv1d_sequence(
