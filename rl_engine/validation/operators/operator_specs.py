@@ -44,6 +44,7 @@ OP_SPECS = {
         op_class="elementwise",
         gold_path="rl_engine.reference.norm.latent_normalize.NativeLatentNormalizeOp",
         gold_method="forward_fp32",
+        output_matches_input_dtype=True,
         candidate_paths={
             "pytorch": "rl_engine.reference.norm.latent_normalize.NativeLatentNormalizeOp",
             "cuda": "rl_engine.backends.cuda.norm.latent_normalize.LatentNormalizeCudaOp",
@@ -55,6 +56,7 @@ OP_SPECS = {
         op_class="elementwise",
         gold_path="rl_engine.reference.norm.latent_normalize.NativeLatentDenormalizeOp",
         gold_method="forward_fp32",
+        output_matches_input_dtype=True,
         candidate_paths={
             "pytorch": "rl_engine.reference.norm.latent_normalize.NativeLatentDenormalizeOp",
             "cuda": "rl_engine.backends.cuda.norm.latent_normalize.LatentDenormalizeCudaOp",

@@ -37,9 +37,6 @@ void validate_x(const torch::Tensor& x, int64_t block_size) {
               "x must be float32 or bfloat16");
   TORCH_CHECK(block_size == 128 || block_size == 256 || block_size == 512,
               "block_size must be 128, 256, or 512");
-#if defined(__CUDA_FTZ) && __CUDA_FTZ
-  TORCH_CHECK(false, "latent_normalize requires a build without fast-math/FTZ");
-#endif
 }
 
 void validate_stat(const torch::Tensor& stat, const torch::Tensor& x) {

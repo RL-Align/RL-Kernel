@@ -37,7 +37,11 @@ class LatentNormalizeCudaOp:
         if _C is None or not all(
             hasattr(_C, name) for name in ("latent_normalize_forward", "latent_normalize_backward")
         ):
-            raise RuntimeError("Rebuild rl_engine._C with the CUDA latent_normalize kernels")
+            raise RuntimeError(
+                "Rebuild rl_engine._C with the CUDA latent_normalize kernels and strict math: "
+                "disable KERNEL_ALIGN_USE_FAST_MATH and external relaxed-math/FTZ flags. "
+                "Unsafe build configurations omit these kernels and bindings."
+            )
         if block_size not in (128, 256, 512):
             raise ValueError("block_size must be 128, 256, or 512")
         self.block_size = block_size

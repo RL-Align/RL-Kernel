@@ -4,7 +4,7 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
-#if defined(KERNEL_ALIGN_WITH_CUDA)
+#if defined(KERNEL_ALIGN_WITH_LATENT_NORMALIZE)
 torch::Tensor latent_normalize_forward_cuda(torch::Tensor x, torch::Tensor mean,
     torch::Tensor std_inv, bool inverse, int64_t block_size);
 torch::Tensor latent_normalize_backward_cuda(torch::Tensor grad,
@@ -591,7 +591,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
     m.doc() = "RL-Kernel High-Performance Operator Extension Library";
 
-#if defined(KERNEL_ALIGN_WITH_CUDA)
+#if defined(KERNEL_ALIGN_WITH_LATENT_NORMALIZE)
     m.def("latent_normalize_forward", &latent_normalize_forward_cuda,
           "Strict latent normalization/inverse forward",
           pybind11::arg("x"), pybind11::arg("mean"), pybind11::arg("std_inv"),

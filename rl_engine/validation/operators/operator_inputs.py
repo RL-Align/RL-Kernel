@@ -115,6 +115,8 @@ def _make_adaln_modulation_inputs(
 
 
 def _make_latent_normalize_inputs(args, dtype, device):
+    if dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("latent_normalize/latent_denormalize support only float32 and bfloat16")
     batch, seq = _batch_seq(args)
     return {
         "x": _floating_tensor((batch, 16, 1, seq), args, dtype, device, offset=0),

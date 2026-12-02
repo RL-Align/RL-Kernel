@@ -23,7 +23,13 @@ Each arithmetic operation rounds separately in FP32, with round-to-nearest CUDA
 intrinsics. No FMA contraction, reciprocal substitution, reductions, atomics,
 TF32 or fast math are used. Output and gradient each cast once to the input dtype.
 The inverse is not guaranteed to recover original bytes after BF16 rounding.
-The build rejects execution when compiled with CUDA flush-to-zero enabled.
+The supported build configuration includes this source and its Python bindings
+only when `strict_cuda_math` is true. Fast-math builds, and recognized external
+NVCC flags that relax FP32 arithmetic (including flush-to-zero), omit both.
+Requesting the CUDA operator from such a build raises an explicit rebuild error;
+it never falls back to the reference. This uses the repository's shared build-flag
+policy, not an unreliable `__CUDA_FTZ` preprocessor check. Custom compiler wrappers
+that hide their effective flags are outside this build qualification.
 
 This is the issue's FP32 arithmetic contract, not a claim of byte equality with
 an unmodified Diffusers BF16 pipeline. The runtime adapter must pin the statistics
@@ -31,6 +37,21 @@ values and how the inverse standard deviations are constructed. The released
 [pipeline](https://github.com/huggingface/diffusers/blob/main/src/diffusers/pipelines/qwenimage/pipeline_qwenimage.py)
 uses division by the inverse standard deviation for denormalization. This operator
 accepts the already-constructed FP32 vectors and does not load checkpoint statistics.
+
+### Training/rollout integration plan
+
+A strict adapter must bind this same arithmetic contract on both rollout and
+training recomputation. Pin the checkpoint statistics, their FP32 conversion and
+reciprocal construction, tensor layout, operation order and output cast points.
+Do not mix this FP32-intermediate path on one side with unchanged Diffusers BF16
+intermediates on the other and claim byte equality. Unsupported strict bindings
+must fail explicitly. Any comparison with the native BF16 pipeline belongs in
+an explicitly reported accuracy/audit comparison, not a strict parity claim.
+
+Adapter acceptance should compare normalization/inverse outputs byte-for-byte
+between those paths, then verify downstream per-step velocities, latents and
+log-probabilities with identical replay inputs. This PR provides the standalone
+operator and its tests; it does not implement or qualify the model adapters.
 
 Unsupported layouts/dtypes, trainable statistics, empty tensors and multiple
 frames fail explicitly. Higher-order gradients, CUDA graph/torch.compile
@@ -92,3 +113,17 @@ forward time is also reported to separate wrapper overhead. Backward timings use
 a retained graph and exclude forward. Results establish only the recorded hardware
 profile. H100/SM90, full-model trajectories and other platforms require separate
 validation; A100 results do not establish those claims.
+
+Build-policy tests exercise strict, fast-math, external FTZ and ROCm configurations,
+including the actual binding declarations and registrations after preprocessing.
+Qualify strict and fast-math native builds in separate clean checkouts: the latter
+must still load `_C` but expose neither latent symbol, and both operator constructors
+and CUDA registry requests must reject it. Never reuse a previous strict binary as
+evidence for a fast-math build.
+
+The CLI rejects FP16 before constructing a candidate; FP16 is not silently converted.
+Both operator specs enforce that candidate output dtype equals input dtype. The
+benchmark asserts that its eager timing reference stays on the same CUDA device
+and dtype; the separate CPU gold is used for accuracy only. Optional environment
+tools are resolved through PATH. If unavailable or failing, their report fields
+are null and `metadata_errors` records the reason, preserving completed measurements.

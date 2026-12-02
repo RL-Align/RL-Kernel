@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import platform
+import shutil
 import statistics
 import subprocess
 from functools import partial
@@ -30,8 +31,24 @@ from rl_engine.validation.operators.op_checks import CandidateSpec, OperatorCase
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def command(*args):
-    return subprocess.check_output(args, cwd=ROOT, text=True).strip()
+def command(*args, errors):
+    """Record unavailable metadata without discarding completed GPU measurements."""
+    executable = shutil.which(args[0])
+    key = " ".join(args)
+    if executable is None:
+        errors[key] = f"{args[0]} not found on PATH"
+        return None
+    try:
+        return subprocess.check_output(
+            [executable, *args[1:]],
+            cwd=ROOT,
+            text=True,
+            stderr=subprocess.STDOUT,
+            timeout=10,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors[key] = str(exc)
+        return None
 
 
 def byte_mismatches(a, b):
@@ -127,6 +144,7 @@ def main():
                             inputs={"x": x, "mean": mu, "std_inv": si},
                             gold_fn=gold_fn,
                             grad_input_names=("x",),
+                            candidate_output_dtype=dtype,
                         )
                     ],
                     check_grad=True,
@@ -140,6 +158,10 @@ def main():
                     partial(torch.autograd.grad, y, x, dy, retain_graph=True), args.iterations
                 )
                 ref_y = ref(x, mu, si)
+                if ref_y.device != x.device or ref_y.dtype != x.dtype:
+                    raise AssertionError(
+                        "Eager timing reference must preserve CUDA device and dtype"
+                    )
                 eager_backward_us = latency_us(
                     partial(torch.autograd.grad, ref_y, x, dy, retain_graph=True), args.iterations
                 )
@@ -161,6 +183,7 @@ def main():
                         "cuda_backward_us": cuda_backward_us,
                         "eager_backward_us": eager_backward_us,
                         "forward_speedup": eager_us / cuda_us,
+                        "eager_device": str(ref_y.device),
                     }
                 )
     source_paths = [
@@ -169,16 +192,23 @@ def main():
         "rl_engine/reference/norm/latent_normalize.py",
         "rl_engine/ops/norm/latent_normalize.py",
     ]
+    metadata_errors = {}
     report = {
         "gpu": torch.cuda.get_device_name(),
         "capability": torch.cuda.get_device_capability(),
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "python": platform.python_version(),
-        "driver": command("nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"),
-        "nvcc": command("/usr/local/cuda/bin/nvcc", "--version"),
-        "base_commit": command("git", "rev-parse", "HEAD"),
-        "working_tree": command("git", "status", "--short"),
+        "driver": command(
+            "nvidia-smi",
+            "--query-gpu=driver_version",
+            "--format=csv,noheader",
+            errors=metadata_errors,
+        ),
+        "nvcc": command("nvcc", "--version", errors=metadata_errors),
+        "base_commit": command("git", "rev-parse", "HEAD", errors=metadata_errors),
+        "working_tree": command("git", "status", "--short", errors=metadata_errors),
+        "metadata_errors": metadata_errors,
         "source_sha256": {
             p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() for p in source_paths
         },
