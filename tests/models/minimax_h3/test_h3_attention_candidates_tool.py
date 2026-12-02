@@ -22,18 +22,19 @@ def test_the_baseline_runs_first_and_detalg_holds_over_the_measurement(monkeypat
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "stub")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (0, 0))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    # main() switches TF32 off; restored after the test
-    monkeypatch.setattr(
-        torch.backends.cuda.matmul, "allow_tf32", torch.backends.cuda.matmul.allow_tf32
-    )
-    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", torch.backends.cudnn.allow_tf32)
+    # main() switches TF32 off; restored after the test by hand: torch 2.14's cuBLASModule keeps
+    # the flag behind __getattr__, so monkeypatch's undo would delete it and stop there
+    tf32 = torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32
     order = "sdpa_flash_detalg,sdpa_flash,h3_full_553"
     monkeypatch.setattr(
         sys, "argv", ["h3_attention_candidates", "--candidates", order, "--out", str(tmp_path)]
     )
 
     before = torch.are_deterministic_algorithms_enabled()
-    ac.main()
+    try:
+        ac.main()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32
 
     assert seen == [("h3_full_553", before), ("sdpa_flash_detalg", True), ("sdpa_flash", before)]
     assert torch.are_deterministic_algorithms_enabled() == before
