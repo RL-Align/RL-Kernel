@@ -8,6 +8,11 @@
 #   bash setup.sh baseline   # verl #7483's uv env + the Megatron-Bridge / Megatron-LM commits
 #   bash setup.sh data       # checkpoint (~160 GB), DAPO / AIME parquet, the L$LAYERS view
 #   bash setup.sh all        # the three, in this order
+#
+# MODEL_FAMILY=dsv41 (DeepSeek-V4.1-Flash): `rlkernel` builds $RLK41_ENV instead (torch 2.14,
+# vLLM main from source) and `data` fetches the V4.1 release (40 layers, no layer view).
+# RL-Kernel is installed editable, so its `_C` is built inside this checkout for one torch:
+# to keep both families, give each its own checkout (RLK_ROOT).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/env.sh"
@@ -37,9 +42,9 @@ preflight() {
 # A CUDA_HOME with the standard layout. The conda cuda-toolkit keeps headers and libraries
 # under targets/x86_64-linux, which DeepGEMM's runtime JIT and the extension builds expect at
 # include/ and lib64/.
-cuda_home() {
+cuda_home() { # [suffix]: run.sh expects cuda130-home (DSv4) and cuda130-home41 (DSv4.1)
   if [[ -n ${SYSTEM_CUDA_HOME:-} ]]; then echo "$SYSTEM_CUDA_HOME"; return; fi
-  local h=$LORA_E2E_ROOT/envs/cuda130-home
+  local h=$LORA_E2E_ROOT/envs/cuda130-home${1:-}
   mkdir -p "$h"
   ln -sfn "$RLK_ENV/bin" "$h/bin"
   ln -sfn "$RLK_ENV/targets/x86_64-linux/include" "$h/include"
@@ -154,6 +159,128 @@ EOF
   )
 }
 
+# DSv4.1: the DSv4 package set, then torch 2.14 and vLLM main; FlashMLA and DeepGEMM rebuilt
+# against torch 2.14 in their own source copies (the DSv4 env's builds stay intact).
+setup_rlkernel41() {
+  say "RL-Kernel DSv4.1 env at $RLK_ENV"
+  if [[ ! -x $RLK_ENV/bin/python ]]; then
+    if [[ -n ${SYSTEM_CUDA_HOME:-} ]]; then
+      conda create -y -p "$RLK_ENV" -c conda-forge python=3.12 ninja
+    else
+      conda create -y -p "$RLK_ENV" -c nvidia -c conda-forge python=3.12 cuda-toolkit=13.0 ninja
+    fi
+  fi
+  local py=$RLK_ENV/bin/python
+  export CUDA_HOME
+  CUDA_HOME=$(cuda_home 41)
+  export PATH=$CUDA_HOME/bin:$RLK_ENV/bin:$PATH TORCH_CUDA_ARCH_LIST=9.0
+  export CPLUS_INCLUDE_PATH=$CUDA_HOME/include/cccl${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}
+  nvcc --version | tail -1
+  # torch 2.14 needs C++20 and vLLM main GCC >= 13: the GCC 14 that conda's CUDA toolkit
+  # brings (or the system's, with SYSTEM_CUDA_HOME).
+  local gcc=$RLK_ENV/bin/x86_64-conda-linux-gnu-gcc gxx=$RLK_ENV/bin/x86_64-conda-linux-gnu-g++
+  [[ -x $gxx ]] || { gcc=$(command -v gcc); gxx=$(command -v g++); }
+  $gxx --version | head -1
+  if [[ ! -f $RLK_ENV/include/elfutils/libdwfl.h ]]; then
+    # DeepJIT (vLLM's vendored DeepGEMM) includes libdwfl.h
+    conda install -y -q -p "$RLK_ENV" -c conda-forge elfutils
+  fi
+
+  say "vLLM main $VLLM_MAIN_COMMIT (source)"
+  clone "$VLLM_MAIN_REPO" "$VLLM_MAIN_COMMIT" "$SRC_DIR/vllm-main"
+
+  if ! $py -c 'import torch, sys; sys.exit(0 if torch.__version__.startswith("2.14") else 1)' \
+       2>/dev/null; then
+    say "the DSv4 package set, then torch 2.14 + vLLM main's requirements"
+    $py -m pip install -q --no-deps -r "$HERE/rlkernel-env.lock.txt" \
+      --extra-index-url "$VERL_WHEELHOUSE"
+    $py -m pip install -q torch==2.14.0 torchvision==0.29.2 torchaudio==2.11.1 \
+      --index-url "$TORCH_INDEX"
+    $py -m pip install -q -r "$SRC_DIR/vllm-main/requirements/build/cuda.txt"
+    $py -m pip install -q -r "$SRC_DIR/vllm-main/requirements/cuda.txt"
+    # The lock's flash-attn is built for torch 2.13 (undefined symbols under 2.14), and vLLM's
+    # rotary embedding imports it when present; nothing here needs it.
+    $py -m pip uninstall -y -q flash-attn || true
+  fi
+
+  say "FlashMLA $FLASHMLA_COMMIT against torch 2.14 (own copy, ops renamed)"
+  local src=$SRC_DIR/FlashMLA-41
+  clone "$FLASHMLA_REPO" "$FLASHMLA_COMMIT" "$src" submodules
+  if ! $py -c 'import flash_mla' 2>/dev/null; then
+    # vLLM main builds its own FlashMLA into the same torch op namespaces (_flashmla_C,
+    # _flashmla_extension_C); loading both segfaults. Rename ours (the .so names stay).
+    git -C "$src" checkout -q -- .
+    sed -i -e '/STABLE_TORCH_LIBRARY/{s/\b_flashmla_C\b/_rlk_flashmla_C/;s/\b_flashmla_extension_C\b/_rlk_flashmla_extension_C/}' \
+      "$src/csrc/api/api.cpp" "$src/csrc/extension/torch_api.cpp"
+    sed -i 's/torch\.ops\._flashmla_C\b/torch.ops._rlk_flashmla_C/' \
+      "$src/flash_mla/flash_mla_interface.py"
+    (cd "$src" && CC=$gcc CXX=$gxx FLASH_MLA_DISABLE_SM100=1 \
+      $py -m pip install -q --no-build-isolation --no-deps .)
+  fi
+
+  say "DeepGEMM $DEEPGEMM_COMMIT against torch 2.14 (own copy, + the paged-MQA empty-batch fix)"
+  src=$SRC_DIR/DeepGEMM-41
+  clone "$DEEPGEMM_REPO" "$DEEPGEMM_COMMIT" "$src" submodules
+  if [[ $($py -c 'import importlib.metadata as m; print(m.version("deep_gemm"))' \
+          2>/dev/null) != 2.6.1+e21c821 ]]; then
+    git -C "$src" checkout -q -- .
+    # torch 2.14's ATen needs C++20 (DeepGEMM's setup.py says C++17); the flag is the host
+    # extension's only. Hidden from git, so the version stays 2.6.1+e21c821 (not +local),
+    # which rl_engine/kernels/ops/cuda/matmul/deepgemm.py requires.
+    sed -i 's/-std=c++17/-std=c++20/g' "$src/setup.py"
+    git -C "$src" update-index --assume-unchanged setup.py
+    touch "$src/scripts/__init__.py"   # see setup_rlkernel
+    grep -qx scripts/__init__.py "$src/.git/info/exclude" ||
+      echo scripts/__init__.py >> "$src/.git/info/exclude"
+    (cd "$src" && CC=$gcc CXX=$gxx $py -m pip install -q --no-build-isolation --no-deps .)
+  fi
+  local patch=$HERE/deepgemm-sm90-paged-mqa-empty.patch site
+  site=$($py -c 'import importlib.util as u, os
+print(os.path.dirname(list(u.find_spec("deep_gemm").submodule_search_locations)[0]))')
+  if patch -p1 -d "$site" -N --dry-run -s < "$patch" > /dev/null 2>&1; then
+    patch -p1 -d "$site" -N -s < "$patch"
+  fi
+  patch -p1 -d "$site" -R --dry-run -s < "$patch" > /dev/null  # fails if the fix is missing
+
+  say "vLLM main (source build, 1-2 h)"
+  if ! $py -c 'import vllm.models.deepseek_v41' 2>/dev/null; then
+    (cd "$SRC_DIR/vllm-main" && CC=$gcc CXX=$gxx CUDAHOSTCXX=$gxx \
+      TORCH_CUDA_ARCH_LIST=9.0a NVCC_THREADS=1 VLLM_TARGET_DEVICE=cuda \
+      $py -m pip install --no-build-isolation --no-deps -e . > "$SRC_DIR/vllm-main-build.log" 2>&1) ||
+      { tail -30 "$SRC_DIR/vllm-main-build.log"; exit 1; }
+  fi
+
+  say "verl $VERL_COMMIT (editable, no deps)"
+  clone "$VERL_REPO" "$VERL_COMMIT" "$VERL_DIR"
+  $py -m pip install -q --no-deps -e "$VERL_DIR"
+
+  say "RL-Kernel (editable: builds _C against torch 2.14, registers the vLLM plugin)"
+  # conda's ld searches its sysroot only: link -lcuda against the toolkit's stub (the driver's
+  # libcuda is loaded at run time).
+  (cd "$RLK_ROOT" && CC=$gcc CXX=$gxx CUDAHOSTCXX=$gxx \
+    LIBRARY_PATH=$RLK_ENV/lib/stubs${LIBRARY_PATH:+:$LIBRARY_PATH} \
+    KERNEL_ALIGN_MOE_SM90=1 RL_KERNEL_REQUIRE_EXT=1 \
+    $py -m pip install -q --no-build-isolation --no-deps -e .)
+
+  say "RL-Kernel DSv4.1 env check"
+  (cd /tmp && $py - <<'EOF'
+import importlib.metadata as m
+import torch, vllm, verl, deep_gemm, flash_mla
+import vllm.models.deepseek_v41.nvidia.model
+import rl_engine._C as c
+assert hasattr(c, "dsv41_mhc_pre"), "_C built without the DSv4.1 kernels"
+assert hasattr(c, "sm90_moe_fc1_swiglu_quant_forward"), "_C built without KERNEL_ALIGN_MOE_SM90=1"
+assert torch.__version__.startswith("2.14"), torch.__version__
+eps = [e.value for e in m.entry_points(group="vllm.general_plugins")]
+assert any(v.startswith("rl_engine.") for v in eps), f"RL-Kernel vLLM plugin not registered: {eps}"
+print("torch", torch.__version__, torch.version.cuda, "| vllm", vllm.__version__,
+      "| deep_gemm", m.version("deep_gemm"), "| flash_mla", m.version("flash_mla"),
+      "| gpus", torch.cuda.device_count(), torch.cuda.get_device_name(0))
+print("rlkernel dsv41 env ok")
+EOF
+  )
+}
+
 setup_baseline() {
   say "baseline env: verl #7483 uv env"
   command -v uv >/dev/null || { echo "need uv (https://docs.astral.sh/uv/)"; exit 1; }
@@ -244,13 +371,20 @@ EOF
   ln -sfn dapo-math-17k.parquet "$DATA_DIR/train.parquet"
   ln -sfn aime-2024.parquet "$DATA_DIR/test.parquet"
 
-  say "first $LAYERS layers -> $MODEL_CUT"
-  # Symlinks to the checkpoint plus an edited config. No MTP layer (neither run uses it).
-  mkdir -p "$MODEL_CUT"
+  # The DSv4.1 release runs whole (LAYERS=40): MODEL_CUT is the checkpoint itself.
+  [[ $MODEL_CUT -ef $MODEL_DIR ]] || layer_view "$LAYERS" "$MODEL_CUT"
+  if [[ -n ${GATE_CUT:-} && ! $GATE_CUT -ef $MODEL_CUT ]]; then layer_view 4 "$GATE_CUT"; fi
+}
+
+layer_view() { # n dir: the first n layers as symlinks to the checkpoint plus an edited config
+  local py=${PY:-$RLK_ENV/bin/python} n=$1 cut=$2 f
+  say "first $n layers -> $cut"
+  # No MTP layer (no run uses it).
+  mkdir -p "$cut"
   for f in "$MODEL_DIR"/*; do
-    [[ $(basename "$f") == config.json ]] || ln -sfn "$f" "$MODEL_CUT/$(basename "$f")"
+    [[ $(basename "$f") == config.json ]] || ln -sfn "$f" "$cut/$(basename "$f")"
   done
-  $py - "$MODEL_DIR/config.json" "$MODEL_CUT/config.json" "$LAYERS" <<'EOF'
+  $py - "$MODEL_DIR/config.json" "$cut/config.json" "$n" <<'EOF'
 import json, sys
 c = json.load(open(sys.argv[1]))
 c["num_hidden_layers"] = int(sys.argv[3])
@@ -261,10 +395,14 @@ EOF
 }
 
 case ${1:-} in
-  rlkernel) preflight; setup_rlkernel ;;
+  rlkernel) preflight
+    if [[ $MODEL_FAMILY == dsv41 ]]; then setup_rlkernel41; else setup_rlkernel; fi ;;
   baseline) preflight; setup_baseline ;;
   data) setup_data ;;
-  all) preflight; setup_rlkernel; setup_baseline; setup_data ;;
+  all) preflight
+    if [[ $MODEL_FAMILY == dsv41 ]]; then setup_rlkernel41  # no DSv4.1 baseline here
+    else setup_rlkernel; setup_baseline; fi
+    setup_data ;;
   *) echo "usage: setup.sh rlkernel|baseline|data|all"; exit 64 ;;
 esac
 say "setup ${1} done"

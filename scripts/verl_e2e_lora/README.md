@@ -56,19 +56,21 @@ invariance costs the rollout and the rest.
 | Network | GitHub, PyPI, download.pytorch.org, the verl wheelhouse, Hugging Face (`HF_TOKEN` if needed) |
 | Time | setup 3-4 h (the vLLM fork builds from source); then about 3-5 h of runs |
 
-**Model size.** Both runs train on the first `LAYERS` layers of the checkpoint (default 4:
-window, window, C4, C128, one of each attention type). Set `LAYERS` before `setup.sh data`
-and keep it for every run.
+**Model size.** Both runs train on the first `LAYERS` layers of the checkpoint (default 43,
+the full model). Set `LAYERS` before `setup.sh data` and keep it for every run. `LAYERS=4`
+(window, window, C4, C128, one of each attention type) is the small view; `run.sh gate`
+always runs on it, and `setup.sh data` builds it next to the full one.
 - Small views (sections 2 to 7): without expert parallelism every GPU holds a whole copy of
   the actor and, during generation, of the rollout. Each layer is about 3.2 GB of FP4
   experts plus 6.4 GB of E4M3 expert weights kept expanded for speed. At 4 layers on H200
   the 2-GPU run peaked at 49 GB in the actor, next to the rollout's 35 % of the GPU. On
   H100 80 GB, 4 layers do not fit: use `LAYERS=2` (window layers only, so no compressed
   attention; say so in the report).
-- The full model (`LAYERS=43`, section 8): EP 8 in the actor (`ACTOR_EP=8`) and the rollout
-  (`ROLLOUT_DP=8`), activation recompute, and `RL_KERNEL_DSV4_PERSIST_W8=0` (the E4M3
-  expansion per call instead of kept: same bytes). The actor peaked at 60 GB per H200 at
-  8192 tokens per micro-batch.
+- The full model (`LAYERS=43`, the default; section 8): EP 8 in the actor (`ACTOR_EP=8`)
+  and the rollout (`ROLLOUT_DP=8`), activation recompute, and `RL_KERNEL_DSV4_PERSIST_W8=0`
+  (the E4M3 expansion per call instead of kept: same bytes), with the math reward. `run.sh`
+  sets these by default above 8 layers. The actor peaked at 60 GB per H200 at 8192 tokens
+  per micro-batch.
 
 ## 1. Setup (host)
 
@@ -78,7 +80,8 @@ export LORA_E2E_ROOT=~/dsv4-lora-e2e HF_TOKEN=...   # optional overrides (env.sh
 bash setup.sh rlkernel   # conda env: torch 2.13 / CUDA 13, FlashMLA, DeepGEMM, vLLM fork,
                          # verl, RL-Kernel (_C with the MoE kernels + the vLLM plugin)
 bash setup.sh baseline   # verl #7483's uv env + the Bridge / Megatron-LM commits
-bash setup.sh data       # checkpoint (~160 GB), DAPO-Math-17k + AIME parquet, L$LAYERS view
+bash setup.sh data       # checkpoint (~160 GB), DAPO-Math-17k + AIME parquet, the L$LAYERS
+                         # view and the 4-layer view for the gate
 ```
 
 Success: `rlkernel env ok` (with `torch 2.13.0+cu130 ... 13.0 | vllm 20260817.dev33+g1a6542cde
@@ -122,7 +125,7 @@ send the four logs and JSON reports; the training runs would only repeat the fai
 `vllm_ablation.log` is the ablation's rollout (section 5) on the same check: it must run to
 the end, and its differences are expected (report its log-prob line).
 
-## 3. RL-Kernel + verl (8 GPUs, 20 steps, ~1 h)
+## 3. RL-Kernel + verl (8 GPUs, 20 steps)
 
 ```bash
 tmux new -s rlk
@@ -144,7 +147,7 @@ Out of memory: retry in this order and note what worked.
 1. `GPU_UTIL=0.3`.
 2. `TOKENS_PER_GPU=3072 MAX_RESPONSE_LENGTH=1024`. The baseline must then use the same
    values: they are the workload.
-3. `LAYERS=3`. Rerun `setup.sh data` first, and redo every run.
+3. A smaller view (`LAYERS=4`, or fewer). Rerun `setup.sh data` first, and redo every run.
 
 Pass them as `GPU_UTIL=0.3 bash run.sh rlkernel`.
 

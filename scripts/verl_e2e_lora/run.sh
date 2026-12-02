@@ -42,6 +42,14 @@ OVERLONG=${OVERLONG:-512}
 #   the bitwise check needs.
 # - math: verl's own scorer for the data's data_source (math_dapo: the "Answer:" line
 #   against the ground truth), for the full model.
+# The full model (more than 8 layers): experiments.sh's settings, unless set. Actor EP 8 and
+# rollout DP / EP 8 with activation recompute, the E4M3 expert weights expanded per call
+# (same bytes), and the math reward (a full model scores on math).
+if (( LAYERS > 8 )); then
+  export ACTOR_EP=${ACTOR_EP:-8} ROLLOUT_DP=${ROLLOUT_DP:-8} RECOMPUTE=${RECOMPUTE:-1}
+  export RL_KERNEL_DSV4_PERSIST_W8=${RL_KERNEL_DSV4_PERSIST_W8:-0} GPU_UTIL=${GPU_UTIL:-0.4}
+  REWARD=${REWARD:-math}
+fi
 REWARD=${REWARD:-synthetic}
 [[ $MODEL_FAMILY == dsv41 ]] && TOKEN_FAMILY=deepseekv41 || TOKEN_FAMILY=deepseekv4
 COMMON=(
@@ -129,7 +137,7 @@ case $VARIANT in
     # vLLM's share of the GPU in the vLLM gates: 0.4 of an H200 holds the 4-layer view; an
     # H100 80 GB needs about 0.8.
     GATE_GPU_UTIL=${GATE_GPU_UTIL:-0.4}
-    vgate=(python scripts/check_dsv4_vllm_gate.py --ckpt "$MODEL_CUT" --gpu-util "$GATE_GPU_UTIL")
+    vgate=(python scripts/check_dsv4_vllm_gate.py --ckpt "${GATE_CUT:-$MODEL_CUT}" --gpu-util "$GATE_GPU_UTIL")
     use_rlk_env
     info
     cd "$RLK_ROOT"
@@ -142,10 +150,10 @@ case $VARIANT in
     # The ablation's rollout (report only: its bytes differ by design).
     CUDA_VISIBLE_DEVICES=0 "${vgate[@]}" --non-bi --lora 16,32,7 --dump "$RUN/dump" \
       --out "$RUN/vllm_ablation.json" 2>&1 | tee "$RUN/vllm_ablation.log"
-    CUDA_VISIBLE_DEVICES=0 python scripts/check_dsv4_layerwise_gate.py --ckpt "$MODEL_CUT" \
+    CUDA_VISIBLE_DEVICES=0 python scripts/check_dsv4_layerwise_gate.py --ckpt "${GATE_CUT:-$MODEL_CUT}" \
       --out "$RUN/layerwise_gate.json" 2>&1 | tee "$RUN/layerwise_gate.log"
     CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc-per-node 2 scripts/check_dsv4_verl_engine.py \
-      --model "$MODEL_CUT" 2>&1 | tee "$RUN/verl_engine.log"
+      --model "${GATE_CUT:-$MODEL_CUT}" 2>&1 | tee "$RUN/verl_engine.log"
     rm -rf "$RUN/dump"
     ;;
   rlkernel)
