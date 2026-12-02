@@ -509,6 +509,7 @@ class H3OmniModelHandle:
     transformer: torch.nn.Module
     binding: H3OmniModelBinding
     released: int = 0
+    pool_bytes_returned: int = 0
     _previous: Any = _ABSENT
 
     def remove(self) -> None:
@@ -539,6 +540,7 @@ class H3OmniModelHandle:
             "sdpa_backends_outside_the_call": sdpa_backends_enabled(),
             "tp_collective": type(grid.tp_collective).__name__ if grid.tp_collective else None,
             "engine_parameter_bytes_released": self.released,
+            "sleep_pool_bytes_returned": self.pool_bytes_returned,
             "calls": self.binding.calls,
             "lora": bool(getattr(self.binding.model.transformer_blocks[0], pm.LORA_ATTR, None)),
             "record_errors": list(self.binding.record_errors),
@@ -565,6 +567,43 @@ def release_engine_weights(transformer: torch.nn.Module) -> int:
                     else empty
                 )
     return freed
+
+
+SLEEP_POOL_WEIGHTS_TAG = "weights"  # vLLM's CuMemAllocator tag for the engine's weights
+
+
+def return_released_pool_memory() -> int:
+    """Give the device the memory of released engine weights that vLLM's sleep mode still maps.
+
+    With sleep mode on, vLLM-Omni allocates the pipeline's weights in ``CuMemAllocator``'s
+    ``"weights"`` pool. A tensor freed there goes back to that pool, and
+    ``torch.cuda.empty_cache()`` does not return a pluggable allocator's segments
+    (pytorch/pytorch#145168, noted in ``vllm/device_allocator/cumem.py``), so after
+    ``release_engine_weights`` the engine's DiT (one TP shard, ~16 GiB per rank for H3 at TP 4)
+    stays mapped next to the bound model, and every later ``sleep`` backs it up as well. vLLM
+    returns a pool's free segments with ``CuMemAllocator._trim`` once it stops allocating from that
+    pool; the weights pool is not allocated from after loading, so the same call is applied here.
+
+    Returns the bytes returned (0 without sleep mode, i.e. when vLLM made no allocator in this
+    process, or when vLLM's allocator has no ``_trim``).
+    """
+
+    import gc
+    import sys
+
+    cumem = sys.modules.get("vllm.device_allocator.cumem")
+    allocator = getattr(getattr(cumem, "CuMemAllocator", None), "instance", None)
+    trim = getattr(allocator, "_trim", None)
+    pools = getattr(allocator, "allocator_and_pools", {}).get(SLEEP_POOL_WEIGHTS_TAG, [])
+    if allocator is None or trim is None or not pools:
+        return 0
+    gc.collect()  # the released tensors must be freed back to the pool first
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    before = allocator.get_current_usage()
+    for pool, _ in pools:
+        trim(pool)
+    return before - allocator.get_current_usage()
 
 
 def disable_engine_dit(transformer: torch.nn.Module, reason: str) -> None:
@@ -596,6 +635,7 @@ def install_h3_omni_model(
     )
     if release_weights:
         handle.released = release_engine_weights(transformer)
+        handle.pool_bytes_returned = return_released_pool_memory()
     transformer.forward = binding.forward
     return handle
 

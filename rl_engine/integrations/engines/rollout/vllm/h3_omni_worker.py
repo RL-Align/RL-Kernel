@@ -145,13 +145,15 @@ class H3OmniWorkerExtension:
 
         pipeline = self._rlk_pipeline()
         od_config = getattr(self, "od_config", None) or getattr(pipeline, "od_config", None)
-        loaded: dict[str, Any] = {"released": 0}
+        loaded: dict[str, Any] = {"released": 0, "pool_returned": 0}
 
         def load() -> None:
             # The engine's DiT never runs again once bound; free it before loading the actor's
-            # model (a rank may not hold both).
+            # model (a rank may not hold both). With sleep mode its memory sits in vLLM's weights
+            # pool, which empty_cache does not return: return_released_pool_memory does.
             if release_weights:
                 loaded["released"] = om.release_engine_weights(pipeline.transformer)
+                loaded["pool_returned"] = om.return_released_pool_memory()
             torch.cuda.empty_cache()
             model = sl.load_sharded_model(transformer_dir, tp, tp_rank, "cuda").eval()
             for p in model.parameters():
@@ -228,6 +230,7 @@ class H3OmniWorkerExtension:
             binding.record_errors = record_errors
             handle = om.install_h3_omni_model(pipeline.transformer, binding, od_config=od_config)
             handle.released = loaded["released"]
+            handle.pool_bytes_returned = loaded["pool_returned"]
             self._rlk_h3 = handle
             _refuse_request_lora(self)
             torch.cuda.empty_cache()
