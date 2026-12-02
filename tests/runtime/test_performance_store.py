@@ -177,6 +177,12 @@ def test_schema_versions_and_validation_constraints():
     with pytest.raises(ValueError, match="must not be empty"):
         replace(wl, device_model="")
 
+    with pytest.raises(ValueError, match="non-empty tuple of non-negative ints"):
+        replace(wl, shape=(-0.5, 4096))  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="must be ints >= 1"):
+        replace(_op_record(wl), measured_iterations=1.5)  # type: ignore[arg-type]
+
     with pytest.raises(ValueError, match="must not be empty"):
         replace(_op_record(wl), backend_id="")
 
@@ -266,6 +272,13 @@ def test_profiler_npu_uses_events_and_accelerator_memory(monkeypatch):
 
     with pytest.raises(ValueError, match="must agree"):
         profiler.measure_operator_record(lambda: None, workload=wl, provenance=train_prov)
+
+    with pytest.raises(ValueError, match="must agree"):
+        profiler.measure_operator_record(
+            lambda: None,
+            workload=_workload(phase=ExecutionPhase.DECODE, device_type="cpu"),
+            provenance=prov,
+        )
 
 
 def test_profiler_npu_unmounted_fails_closed_on_timing(monkeypatch):

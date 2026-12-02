@@ -39,6 +39,10 @@ def _is_nonneg_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _is_pos_int(value: Any) -> bool:
+    return _is_nonneg_int(value) and value >= 1
+
+
 @dataclass(frozen=True)
 class DeviceSoftwareIdentity(_JsonRecord):
     """Reproducible hardware and software version identity for a measurement."""
@@ -78,8 +82,8 @@ class OperatorWorkloadKey(_JsonRecord):
     speculative_draft_len: int | None = None
 
     def __post_init__(self) -> None:
-        dims = tuple(int(d) for d in self.shape)
-        if not dims or any(d < 0 for d in dims):
+        dims = tuple(self.shape)
+        if not dims or any(not _is_nonneg_int(d) for d in dims):
             raise ValueError("shape must be a non-empty tuple of non-negative ints")
         device_type = _normalize_device(self.device_type)
         dtype = _normalize_dtype(self.dtype)
@@ -105,11 +109,13 @@ class OperatorWorkloadKey(_JsonRecord):
         object.__setattr__(self, "topology", _freeze(self.topology))
         if self.expert_token_counts is not None:
             counts = tuple(self.expert_token_counts)
-            if any(count < 0 for count in counts):
-                raise ValueError("expert token counts must be nonnegative")
+            if any(not _is_nonneg_int(count) for count in counts):
+                raise ValueError("expert token counts must be nonnegative ints")
             object.__setattr__(self, "expert_token_counts", counts)
-        if self.speculative_draft_len is not None and self.speculative_draft_len < 0:
-            raise ValueError("speculative draft length must be nonnegative")
+        if self.speculative_draft_len is not None and not _is_nonneg_int(
+            self.speculative_draft_len
+        ):
+            raise ValueError("speculative draft length must be a nonnegative int")
 
     def to_dict(self) -> dict[str, Any]:
         data = super().to_dict()
@@ -162,8 +168,8 @@ class OperatorPerformanceRecord(_JsonRecord):
                 "backend_id, descriptor_fingerprint, and implementation_fingerprint "
                 "must not be empty"
             )
-        if self.warmup_iterations < 1 or self.measured_iterations < 1:
-            raise ValueError("warmup_iterations and measured_iterations must be >= 1")
+        if not _is_pos_int(self.warmup_iterations) or not _is_pos_int(self.measured_iterations):
+            raise ValueError("warmup_iterations and measured_iterations must be ints >= 1")
         if not math.isfinite(self.kernel_latency_ms) or self.kernel_latency_ms <= 0:
             raise ValueError("kernel_latency_ms must be finite and > 0")
         if self.elapsed_latency_ms is not None and (
@@ -173,6 +179,8 @@ class OperatorPerformanceRecord(_JsonRecord):
         workspace, allocated = self.peak_workspace_bytes, self.peak_allocated_bytes
         if any(size is not None and not _is_nonneg_int(size) for size in (workspace, allocated)):
             raise ValueError("observed memory sizes must be nonnegative ints")
+        if MeasurementScope(self.scope) is not MeasurementScope.OPERATOR:
+            raise ValueError("operator performance records must use MeasurementScope.OPERATOR")
         object.__setattr__(self, "scope", MeasurementScope.OPERATOR)
 
     @property
@@ -226,8 +234,8 @@ class EndToEndPerformanceRecord(_JsonRecord):
                 f"unsupported end-to-end performance record version {self.schema_version!r}"
             )
         if (
-            self.warmup_steps < 1
-            or self.measured_steps < 1
+            not _is_pos_int(self.warmup_steps)
+            or not _is_pos_int(self.measured_steps)
             or not math.isfinite(self.step_latency_ms)
             or self.step_latency_ms <= 0
         ):
@@ -240,6 +248,8 @@ class EndToEndPerformanceRecord(_JsonRecord):
             raise ValueError("0 <= peak_allocated_bytes <= peak_reserved_bytes is required")
         if not (self.workload_id and self.model_id and self.plan_fingerprint):
             raise ValueError("workload_id, model_id, and plan_fingerprint must not be empty")
+        if MeasurementScope(self.scope) is not MeasurementScope.END_TO_END:
+            raise ValueError("end-to-end performance records must use MeasurementScope.END_TO_END")
         object.__setattr__(self, "phase", ExecutionPhase(self.phase))
         object.__setattr__(self, "scope", MeasurementScope.END_TO_END)
         object.__setattr__(self, "topology", _freeze(self.topology))
