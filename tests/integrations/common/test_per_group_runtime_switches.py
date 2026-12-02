@@ -1190,7 +1190,7 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
             down_shape = (4,) if invalid_at_init and invalid_down_weight else (4, 4)
             reason = bias_reason
             if invalid_down_weight:
-                reason = "deterministic Qwen FFN requires 2-D weights"
+                reason = "down_proj.weight must be two-dimensional"
             elif zero_centered_gamma:
                 reason = "strict linear_fc1 does not support zero-centered gamma"
             routes.clear()
@@ -1260,8 +1260,11 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
                 if framework == "vllm":
                     assert bindings == ([rank] if scenario in {"packed", "skew_at_call"} else [])
                 if scenario == "skew_at_call" and rank == 1:
-                    module.down_proj.bias = torch.zeros(4)
-                    module.config.add_bias_linear = True
+                    if invalid_down_weight:
+                        module.down_proj.weight = torch.empty(4)
+                    else:
+                        module.down_proj.bias = torch.zeros(4)
+                        module.config.add_bias_linear = True
 
                 def forward(x):
                     if framework == "megatron":
@@ -1272,6 +1275,16 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
                 if compiled:
                     torch._dynamo.reset()
                     run = torch.compile(run, fullgraph=True, backend="eager")
+                if invalid_down_weight:
+                    expected_error = RuntimeError if compiled else ValueError
+                    with pytest.raises(expected_error, match=reason):
+                        run(local)
+                    assert not routes
+                    groups = integration.readback()["groups"]
+                    ffn = groups["G2"]["subpaths"]["ffn"]
+                    assert ffn["call_count"] == 0
+                    assert ffn["fallback"] is False
+                    return
                 if strict:
                     with pytest.raises(RuntimeError, match=reason):
                         run(local)
@@ -1306,6 +1319,7 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
             check(scenario)
         if framework == "vllm":
             check("skew_at_init", invalid_down_weight=True)
+            check("skew_at_call", invalid_down_weight=True)
             check("strict", invalid_down_weight=True)
         else:
             check("packed", zero_centered_gamma=True)
