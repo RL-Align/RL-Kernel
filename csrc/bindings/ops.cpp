@@ -572,7 +572,20 @@ void compress_main_ds_mla_cuda(torch::Tensor state_cache, torch::Tensor block_ta
                                torch::Tensor rms_weight, double eps,
                                torch::Tensor cos_sin_cache, torch::Tensor k_cache,
                                int64_t k_block_size, torch::Tensor k_slots, int64_t ratio);
+void dsv41_compress_main(torch::Tensor state_cache, torch::Tensor block_table,
+                         torch::Tensor token_to_req, torch::Tensor positions,
+                         torch::Tensor rms_weight, double eps, torch::Tensor cos_sin_cache,
+                         torch::Tensor k_cache, int64_t k_block_size, torch::Tensor k_slots,
+                         int64_t ratio, std::optional<torch::Tensor> latent);
+void dsv41_store_rows(torch::Tensor rows, torch::Tensor positions, torch::Tensor rms_weight,
+                      double eps, torch::Tensor cos_sin_cache, torch::Tensor k_cache,
+                      int64_t k_block_size, torch::Tensor k_slots, int64_t ratio,
+                      std::optional<torch::Tensor> latent);
 // DSv4 attention query / output side (csrc/cuda/attention/dsv4_qo.cu)
+torch::Tensor dsv41_q_rope_kv_insert(torch::Tensor q, torch::Tensor kv, torch::Tensor positions,
+                                     torch::Tensor cos_sin_cache, torch::Tensor cache,
+                                     int64_t cache_block_size, torch::Tensor slots,
+                                     int64_t padded_heads);
 torch::Tensor dsv4_q_norm_rope_kv_insert(torch::Tensor q, torch::Tensor kv,
                                          torch::Tensor positions, torch::Tensor cos_sin_cache,
                                          torch::Tensor cache, int64_t cache_block_size,
@@ -616,6 +629,34 @@ torch::Tensor dsv4_mhc_head_backward(torch::Tensor dy, torch::Tensor res, torch:
                                      torch::Tensor ss, double rms_eps, double eps,
                                      std::optional<torch::Tensor> norm_weight, double norm_eps,
                                      bool bf16_out);
+// DSv4.1 mHC (dsv41-mhc-v1, same file)
+std::vector<torch::Tensor> dsv41_mhc_pre(torch::Tensor res, torch::Tensor pmix,
+                                         torch::Tensor pss, torch::Tensor scale,
+                                         torch::Tensor base, double rms_eps, double eps,
+                                         int64_t iters, double post_mult,
+                                         std::optional<torch::Tensor> pre_in,
+                                         std::optional<torch::Tensor> norm_weight,
+                                         double norm_eps);
+torch::Tensor dsv41_mhc_collapse(torch::Tensor res, torch::Tensor pre,
+                                 std::optional<torch::Tensor> norm_weight, double norm_eps);
+std::vector<torch::Tensor> dsv41_mhc_pre_backward(
+    torch::Tensor dy, torch::Tensor dpost, torch::Tensor dcomb, torch::Tensor dpre_out,
+    torch::Tensor res, torch::Tensor fn, torch::Tensor scale, torch::Tensor base,
+    torch::Tensor raw, torch::Tensor ss, std::optional<torch::Tensor> pre_in, double rms_eps,
+    double eps, int64_t iters, double post_mult, std::optional<torch::Tensor> norm_weight,
+    double norm_eps, bool bf16_out);
+std::vector<torch::Tensor> dsv41_mhc_collapse_backward(torch::Tensor dy, torch::Tensor res,
+                                                       torch::Tensor pre,
+                                                       std::optional<torch::Tensor> norm_weight,
+                                                       double norm_eps, bool bf16_out);
+// DSv4.1 Engram gate (csrc/cuda/engram/dsv41_engram.cu)
+std::vector<torch::Tensor> dsv41_engram_gate(torch::Tensor x, torch::Tensor kv, torch::Tensor qw,
+                                             torch::Tensor kw, std::optional<torch::Tensor> mask,
+                                             double eps, double clamp);
+torch::Tensor dsv41_engram_gate_backward(torch::Tensor dout, torch::Tensor x, torch::Tensor kv,
+                                         torch::Tensor qw, torch::Tensor kw,
+                                         std::optional<torch::Tensor> mask, double eps,
+                                         double clamp, bool bf16_out);
 // DSv4 MoE router (csrc/cuda/router/dsv4_router.cu)
 void dsv4_router_topk(torch::Tensor logits, std::optional<torch::Tensor> bias,
                       std::optional<torch::Tensor> input_ids, std::optional<torch::Tensor> tid2eid,
@@ -676,6 +717,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 indexer compressor: window softmax, RMSNorm, RoPE, FP8 entry into the K cache");
     m.def("compress_main_ds_mla", &compress_main_ds_mla_cuda,
           "DSv4 main-KV compressor (C4/C128): fp8_ds_mla entries into the paged KV cache");
+    m.def("dsv41_compress_main", &dsv41_compress_main,
+          "DSv4.1 main-KV compressor at ratio 2 into fp8_ds_mla (+ optional pre-RoPE latent)");
+    m.def("dsv41_store_rows", &dsv41_store_rows,
+          "DSv4.1 unpooled entries (ratio-1 main KV or indexer K): row -> RMSNorm -> RoPE -> FP8");
+    m.def("dsv41_q_rope_kv_insert", &dsv41_q_rope_kv_insert,
+          "DSv4.1 q RoPE (padded heads, no q-norm) and KV RoPE + fp8_ds_mla insert");
     m.def("dsv4_q_norm_rope_kv_insert", &dsv4_q_norm_rope_kv_insert,
           "DSv4 q-norm + RoPE (padded heads) and KV RoPE + fp8_ds_mla insert");
     m.def("dsv4_inv_rope_fp8", &dsv4_inv_rope_fp8,
@@ -700,6 +747,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 mHC pre backward (frozen params) -> d_residual");
     m.def("dsv4_mhc_head_backward", &dsv4_mhc_head_backward,
           "DSv4 mHC head backward (frozen params) -> d_residual");
+    m.def("dsv41_mhc_pre", &dsv41_mhc_pre,
+          "DSv4.1 mHC delayed pre (dsv41-mhc-v1): mix with pre_in (stream 0 if absent) -> "
+          "(y, post, comb, pre_out, raw, ss)");
+    m.def("dsv41_mhc_collapse", &dsv41_mhc_collapse,
+          "DSv4.1 mHC final collapse: (residual, pre) -> y (normed if a weight is given)");
+    m.def("dsv41_mhc_pre_backward", &dsv41_mhc_pre_backward,
+          "DSv4.1 mHC delayed pre backward (frozen params) -> (d_residual, d_pre_in)");
+    m.def("dsv41_mhc_collapse_backward", &dsv41_mhc_collapse_backward,
+          "DSv4.1 mHC collapse backward -> (d_residual, d_pre)");
+    m.def("dsv41_engram_gate", &dsv41_engram_gate,
+          "DSv4.1 Engram gate (dsv41-engram-v1): streams + wkv rows -> (out, gate)");
+    m.def("dsv41_engram_gate_backward", &dsv41_engram_gate_backward,
+          "DSv4.1 Engram gate backward (frozen tables / wkv / q / k) -> dX");
     m.def("dsv4_router_topk", &dsv4_router_topk,
           "DSv4 router: sqrt-softplus, top-6 (or hash) routing and scaled weights",
           py::arg("logits"), py::arg("bias"), py::arg("input_ids"), py::arg("tid2eid"),

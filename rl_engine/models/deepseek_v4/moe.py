@@ -231,6 +231,9 @@ class Dsv4MoE:
     # Checkpoint FP8 shared expert (used instead of shared_fc1 / shared_fc2):
     # ``((q [2F_s, H], scale), (q [H, F_s], scale))``, 128x128 FP32 block scales.
     shared_fp8: tuple | None = None
+    # A ready shared-expert provider (``forward(x, None) -> (y, saved)``, ``backward_dx``,
+    # ``swiglu_limit``), e.g. DSv4.1's BF16 shared expert; used instead of the above.
+    shared_provider: Any = None
     ep_group: Any = None  # torch.distributed process group; None = EP 1
     # MXFP8 quant fail-closed check: True reads the flag back (one host sync per call);
     # "defer" ORs it into ``nonfinite`` on the device (CUDA-graph capturable; the caller
@@ -247,7 +250,12 @@ class Dsv4MoE:
 
     def __post_init__(self) -> None:
         self._routed = _routed_backend()
-        if self.shared_fp8 is not None:
+        if self.shared_provider is not None:
+            if self.shared_fp8 is not None or self.shared_fc1 is not None:
+                raise ValueError("give one shared expert: provider, shared_fp8 or shared_fc1/2")
+            self._shared = self.shared_provider
+            self._shared_w = self.shared_provider  # exposes fc1 / fc2 for the LoRA path
+        elif self.shared_fp8 is not None:
             if self.shared_fc1 is not None:
                 raise ValueError("give shared_fc1 / shared_fc2 or shared_fp8, not both")
             self._shared = _shared_backend()
@@ -532,7 +540,10 @@ class Dsv4MoE:
         q, scale, h = swiglu.silu_and_mul_clamp_quant_cuda(
             z, self._shared.swiglu_limit, return_h=True
         )
-        y = w.fc2.forward_quantized((q, scale))
+        if hasattr(w.fc2, "forward_quantized"):  # FP8 fc2: the fused SwiGLU quantized h
+            y = w.fc2.forward_quantized((q, scale))
+        else:  # a BF16 fc2 (DSv4.1) takes h and rounds it itself
+            y = w.fc2(h)
         if lo.shared_fc2 is not None:
             y = lora_apply(y, h, lo.shared_fc2)
         return y, {"z": z, "x": x, "h": h}
@@ -544,8 +555,8 @@ class Dsv4MoE:
         from rl_engine.kernels.ops.cuda.activation import silu_and_mul_clamp as swiglu
         from rl_engine.models.deepseek_v4.lora import lora_backward
 
-        if self._shared.backward != "fp8":
-            raise NotImplementedError("shared-expert LoRA needs the FP8 backward")
+        if self._shared.backward not in ("fp8", "bf16"):
+            raise NotImplementedError("shared-expert LoRA needs the FP8 or BF16 backward")
         lo, w = self.lora, self._shared_w
         dy = dout.to(torch.bfloat16).contiguous()
         if not dy.shape[0]:

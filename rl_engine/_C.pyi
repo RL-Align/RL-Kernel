@@ -484,6 +484,42 @@ def compress_main_ds_mla(
     k_slots: torch.Tensor,
     ratio: int,
 ) -> None: ...
+def dsv41_compress_main(
+    state_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    positions: torch.Tensor,
+    rms_weight: torch.Tensor,
+    eps: float,
+    cos_sin_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    k_block_size: int,
+    k_slots: torch.Tensor,
+    ratio: int,
+    latent: torch.Tensor | None,
+) -> None: ...
+def dsv41_store_rows(
+    rows: torch.Tensor,
+    positions: torch.Tensor,
+    rms_weight: torch.Tensor,
+    eps: float,
+    cos_sin_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    k_block_size: int,
+    k_slots: torch.Tensor,
+    ratio: int,
+    latent: torch.Tensor | None,
+) -> None: ...
+def dsv41_q_rope_kv_insert(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    cache: torch.Tensor,
+    cache_block_size: int,
+    slots: torch.Tensor,
+    padded_heads: int,
+) -> torch.Tensor: ...
 def dsv4_q_norm_rope_kv_insert(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -588,6 +624,71 @@ def dsv4_mhc_head_backward(
     eps: float,
     norm_weight: torch.Tensor | None,
     norm_eps: float,
+    bf16_out: bool,
+) -> torch.Tensor: ...
+def dsv41_mhc_pre(
+    res: torch.Tensor,
+    pmix: torch.Tensor,
+    pss: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    rms_eps: float,
+    eps: float,
+    iters: int,
+    post_mult: float,
+    pre_in: torch.Tensor | None,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+) -> list[torch.Tensor]: ...
+def dsv41_mhc_collapse(
+    res: torch.Tensor, pre: torch.Tensor, norm_weight: torch.Tensor | None, norm_eps: float
+) -> torch.Tensor: ...
+def dsv41_mhc_pre_backward(
+    dy: torch.Tensor,
+    dpost: torch.Tensor,
+    dcomb: torch.Tensor,
+    dpre_out: torch.Tensor,
+    res: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    base: torch.Tensor,
+    raw: torch.Tensor,
+    ss: torch.Tensor,
+    pre_in: torch.Tensor | None,
+    rms_eps: float,
+    eps: float,
+    iters: int,
+    post_mult: float,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    bf16_out: bool,
+) -> list[torch.Tensor]: ...
+def dsv41_mhc_collapse_backward(
+    dy: torch.Tensor,
+    res: torch.Tensor,
+    pre: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float,
+    bf16_out: bool,
+) -> list[torch.Tensor]: ...
+def dsv41_engram_gate(
+    x: torch.Tensor,
+    kv: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+    clamp: float,
+) -> list[torch.Tensor]: ...
+def dsv41_engram_gate_backward(
+    dout: torch.Tensor,
+    x: torch.Tensor,
+    kv: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+    clamp: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
 def dsv4_router_topk(
