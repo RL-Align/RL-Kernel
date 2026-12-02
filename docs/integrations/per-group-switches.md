@@ -63,6 +63,19 @@ native result if strict selected-token scoring encounters a supported
 fallback after sampling. Structural VIME logp callers can supply
 `native_fallback` to enable fallback for their request.
 
+## TP preflight boundaries
+
+- Compile-time TP preflight runs during Dynamo tracing and requires all TP
+  ranks to enter compilation in lockstep. Identical tensor shapes alone
+  cannot prevent a single-rank recompile triggered by differences in strides
+  or contiguity. Coordinate dynamic recompiles after warmup, for example
+  with `torch.compiler.set_enable_guard_collectives(True)`, or disable them
+  with vLLM's post-warmup `fail_on_recompile` guard policy.
+- Cross-rank TP preflight during CUDA Graph capture requires a CPU/Gloo-capable
+  control group such as vLLM's TP `cpu_group`. For direct capture with an
+  NCCL-only device group, such as Megatron's device TP group, validate and
+  warm up the route across TP ranks before entering `cuda.graph()`.
+
 ## Ablation choices
 
 Single-group runs are valid for G1, G2, G3, and G4. Dropping an individual

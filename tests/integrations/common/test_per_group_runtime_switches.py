@@ -1154,7 +1154,6 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
         native_group = dist.new_group(backend="gloo", timeout=timeout)
         packed_group = dist.new_group(backend="gloo", timeout=timeout)
         local = torch.full((1, 4), rank + 1.0)
-        expected = torch.full_like(local, 3.0)
         routes = []
         bindings = []
 
@@ -1177,22 +1176,29 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
         def train_ffn(x, *_weights, tp_group, **_kwargs):
             return reduce(x, "packed", tp_group)
 
-        reason = (
+        bias_reason = (
             "deterministic Qwen FFN requires bias-free projections"
             if framework == "vllm"
             else "strict Qwen3 FFN requires bias-free projections"
         )
 
-        def check(scenario):
+        def check(scenario, *, invalid_down_weight=False, zero_centered_gamma=False):
             strict = scenario == "strict"
             skewed = scenario != "packed"
-            initial_bias = rank == 1 and scenario in {"skew_at_init", "strict"}
+            invalid_at_init = rank == 1 and scenario in {"skew_at_init", "strict"}
+            initial_bias = invalid_at_init and not (invalid_down_weight or zero_centered_gamma)
+            down_shape = (4,) if invalid_at_init and invalid_down_weight else (4, 4)
+            reason = bias_reason
+            if invalid_down_weight:
+                reason = "deterministic Qwen FFN requires 2-D weights"
+            elif zero_centered_gamma:
+                reason = "strict linear_fc1 does not support zero-centered gamma"
             routes.clear()
             bindings.clear()
             plan = (
                 IntegrationPlan.from_mode("strict")
                 if strict
-                else IntegrationPlan.from_groups("G2,G5")
+                else IntegrationPlan.from_groups("G1,G2,G5" if zero_centered_gamma else "G2,G5")
             )
             integration = _integration(framework, plan)
 
@@ -1200,9 +1206,15 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
                 def __init__(self):
                     self.gate_up_proj = self.linear_fc1 = NS(weight=torch.empty(8, 4), bias=None)
                     self.down_proj = self.linear_fc2 = NS(
-                        weight=torch.empty(4, 4), bias=torch.zeros(4) if initial_bias else None
+                        weight=torch.empty(down_shape),
+                        bias=torch.zeros(4) if initial_bias else None,
                     )
                     self.config = NS(add_bias_linear=initial_bias, gated_linear_unit=True)
+                    if zero_centered_gamma:
+                        self.linear_fc1.layer_norm_weight = torch.zeros(4)
+                        self.linear_fc1.normalization = "RMSNorm"
+                        self.linear_fc1.zero_centered_gamma = not strict or rank == 1
+                        self.linear_fc1.eps = 1e-6
 
                 def forward(self, x, **_kwargs):
                     output = reduce(x, "native", native_group)
@@ -1265,22 +1277,39 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
                         run(local)
                     assert not routes
                 else:
-                    assert torch.equal(run(local), expected)
+                    expected = torch.full_like(local, 2.0 if zero_centered_gamma else 3.0)
+                    torch.testing.assert_close(run(local), expected)
                     assert routes == (["native"] if skewed else ["packed"])
 
                 groups = integration.readback()["groups"]
                 ffn = groups["G2"]["subpaths"]["ffn"]
                 assert ffn["fallback_reason"] == (reason if skewed else None)
+                assert ffn["fallback"] is skewed
                 assert ffn["call_count"] == int(not strict)
                 if not strict:
                     collective = groups["G5"]["subpaths"]["ffn_collective"]
                     assert collective["fallback_reason"] == (
                         f"G2.ffn: {reason}" if skewed else None
                     )
+                    assert collective["fallback"] is skewed
                     assert collective["call_count"] == 1
+                if zero_centered_gamma:
+                    rmsnorm = groups["G1"]["subpaths"].get("rmsnorm")
+                    if strict:
+                        assert rmsnorm is None
+                    else:
+                        assert rmsnorm["call_count"] == 1
+                        assert rmsnorm["fallback"] is True
+                        assert rmsnorm["fallback_reason"] == reason
 
         for scenario in ("packed", "skew_at_init", "skew_at_call", "strict"):
             check(scenario)
+        if framework == "vllm":
+            check("skew_at_init", invalid_down_weight=True)
+            check("strict", invalid_down_weight=True)
+        else:
+            check("packed", zero_centered_gamma=True)
+            check("strict", zero_centered_gamma=True)
     finally:
         dist.destroy_process_group()
 

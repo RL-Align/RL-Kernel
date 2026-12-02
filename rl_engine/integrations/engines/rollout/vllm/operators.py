@@ -1285,8 +1285,11 @@ class VllmFFNOperator:
         for projection in (module.gate_up_proj, module.down_proj):
             if getattr(projection, "bias", None) is not None:
                 return "deterministic Qwen FFN requires bias-free projections"
-            if not isinstance(getattr(projection, "weight", None), torch.Tensor):
+            weight = getattr(projection, "weight", None)
+            if not isinstance(weight, torch.Tensor):
                 return "deterministic Qwen FFN requires unquantized weights"
+            if weight.ndim != 2:
+                return "deterministic Qwen FFN requires 2-D weights"
         return None
 
     def _tp_groups(self, module: Any) -> tuple[int, Any, Any]:
