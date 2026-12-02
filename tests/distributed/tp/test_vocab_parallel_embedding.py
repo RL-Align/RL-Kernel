@@ -137,6 +137,26 @@ def test_cpu_grad_weight_seeds_each_token_once():
     assert torch.equal(grad.view(torch.int32), expected.view(torch.int32))
 
 
+def test_skewed_repeat_counts_match_ordered_weight_gradient():
+    gen = torch.Generator().manual_seed(642)
+    ids = torch.cat((torch.arange(128), torch.tensor([0] * 63 + [1] * 7 + [2] * 7 + [3] * 2)))
+    ids = ids[torch.randperm(ids.numel(), generator=gen)]
+    dy = torch.randn(ids.numel(), 3, generator=gen).bfloat16()
+    hot = (ids == 0).nonzero(as_tuple=True)[0]
+    dy[hot, 0] = 0
+    dy[hot[:3], 0] = torch.tensor([256, 1, -256], dtype=dy.dtype)
+    expected = torch.zeros(128, 3)
+    for token, contribution in zip(ids.tolist(), dy.float(), strict=True):
+        expected[token] += contribution
+    assert expected[0, 0].item() == 1
+
+    weight = torch.zeros_like(expected, dtype=dy.dtype, requires_grad=True)
+    op = kernel_registry.get_op("vocab_parallel_embedding", device="cpu")
+    out = op(ids, weight, sharding=ShardingSpec(0, 1, ((0, 128),), 128, 128))
+    (grad,) = torch.autograd.grad(out, weight, dy)
+    assert torch.equal(grad.view(torch.int16), expected.bfloat16().view(torch.int16))
+
+
 def _tp2_worker(rank, kind, backend_override, init_method):
     if kind == "musa":
         is_musa_available()  # register the device and MCCL in the spawned process

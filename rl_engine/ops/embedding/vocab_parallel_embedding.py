@@ -75,13 +75,24 @@ class VocabParallelEmbeddingOp(torch.nn.Module):
         tokens, counts = torch.unique_consecutive(sorted_ids, return_counts=True)
         starts = counts.cumsum(0) - counts
 
-        # Fold in input order from +0. Each step adds only real contributions
-        # and writes once per token, even when many positions share an id.
+        # Seed from +0, then fold each token's rows in their original order.
         sums = 0.0 + rows.index_select(0, starts)
-        for offset in range(1, int(counts.max().item())):
-            active = (counts > offset).nonzero(as_tuple=True)[0]
-            next_rows = rows.index_select(0, starts.index_select(0, active) + offset)
-            sums.index_copy_(0, active, sums.index_select(0, active) + next_rows)
+        if tokens.numel() < sorted_ids.numel():
+            repeated = (counts > 1).nonzero(as_tuple=True)[0]
+            lengths, order = counts.index_select(0, repeated).sort()
+            active = repeated.index_select(0, order)
+            lengths, finished = torch.unique_consecutive(lengths, return_counts=True)
+            # Retire equal-length groups together. Only surviving groups take
+            # part in later additions, even if one token dominates the batch.
+            offset = 1
+            for length, n_finished in torch.stack((lengths, finished), dim=1).tolist():
+                first = starts.index_select(0, active)
+                partial = sums.index_select(0, active)
+                for position in range(offset, length):
+                    partial.add_(rows.index_select(0, first + position))
+                sums.index_copy_(0, active, partial)
+                active = active[n_finished:]
+                offset = length
         return grad_weight.index_copy_(0, tokens, sums.to(weight_dtype))
 
     def forward(
