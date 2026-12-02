@@ -1182,15 +1182,41 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
             else "strict Qwen3 FFN requires bias-free projections"
         )
 
-        def check(scenario, *, invalid_down_weight=False, zero_centered_gamma=False):
+        if framework == "vllm":
+            from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+            unquantized_method = UnquantizedLinearMethod()
+
+            class QuantizedLinearMethod:
+                pass
+
+            quantized_method = QuantizedLinearMethod()
+        else:
+            unquantized_method = None
+            quantized_method = None
+
+        def check(
+            scenario,
+            *,
+            invalid_down_weight=False,
+            quantized_weight_shape=None,
+            zero_centered_gamma=False,
+        ):
             strict = scenario == "strict"
             skewed = scenario != "packed"
             invalid_at_init = rank == 1 and scenario in {"skew_at_init", "strict"}
-            initial_bias = invalid_at_init and not (invalid_down_weight or zero_centered_gamma)
+            initial_bias = invalid_at_init and not (
+                invalid_down_weight or quantized_weight_shape is not None or zero_centered_gamma
+            )
             down_shape = (4,) if invalid_at_init and invalid_down_weight else (4, 4)
+            quantized_at_init = quantized_weight_shape is not None and (
+                scenario in {"skew_at_init", "strict"}
+            )
             reason = bias_reason
             if invalid_down_weight:
                 reason = "down_proj.weight must be two-dimensional"
+            elif quantized_weight_shape is not None:
+                reason = "deterministic Qwen FFN requires unquantized weights"
             elif zero_centered_gamma:
                 reason = "strict linear_fc1 does not support zero-centered gamma"
             routes.clear()
@@ -1204,10 +1230,33 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
 
             class MLP:
                 def __init__(self):
-                    self.gate_up_proj = self.linear_fc1 = NS(weight=torch.empty(8, 4), bias=None)
+                    gate_up_weight = (
+                        torch.empty(quantized_weight_shape, dtype=torch.uint8)
+                        if quantized_at_init and len(quantized_weight_shape) == 3
+                        else torch.empty(8, 4)
+                    )
+                    down_weight = (
+                        torch.empty(quantized_weight_shape, dtype=torch.uint8)
+                        if quantized_at_init and len(quantized_weight_shape) == 2
+                        else torch.empty(down_shape)
+                    )
+                    gate_up_method = (
+                        quantized_method
+                        if quantized_at_init and len(quantized_weight_shape) == 3
+                        else unquantized_method
+                    )
+                    down_method = (
+                        quantized_method
+                        if quantized_at_init and len(quantized_weight_shape) == 2
+                        else unquantized_method
+                    )
+                    self.gate_up_proj = self.linear_fc1 = NS(
+                        weight=gate_up_weight, bias=None, quant_method=gate_up_method
+                    )
                     self.down_proj = self.linear_fc2 = NS(
-                        weight=torch.empty(down_shape),
+                        weight=down_weight,
                         bias=torch.zeros(4) if initial_bias else None,
+                        quant_method=down_method,
                     )
                     self.config = NS(add_bias_linear=initial_bias, gated_linear_unit=True)
                     if zero_centered_gamma:
@@ -1321,6 +1370,10 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
             check("skew_at_init", invalid_down_weight=True)
             check("skew_at_call", invalid_down_weight=True)
             check("strict", invalid_down_weight=True)
+            check("skew_at_init", quantized_weight_shape=(512, 4, 34))
+            check("strict", quantized_weight_shape=(512, 4, 34))
+            check("skew_at_init", quantized_weight_shape=(4, 4))
+            check("strict", quantized_weight_shape=(4, 4))
         else:
             check("packed", zero_centered_gamma=True)
             check("strict", zero_centered_gamma=True)
