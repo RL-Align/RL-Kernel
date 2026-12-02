@@ -177,6 +177,7 @@ async def _rollout(args: argparse.Namespace) -> int:
                     release_weights=args.mode == "strict",
                     keep_tensors=args.mode == "strict",
                     keep_steps=args.mode == "strict" and args.keep_steps,
+                    attention=args.attention,
                 ),
             )
             await vt._rpc(
@@ -337,7 +338,7 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     t0 = time.perf_counter()
     strict, _heads = wk.load_strict(str(args.root / "transformer_diffusers"), device)
-    model = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention))
     report["load_seconds"] = round(time.perf_counter() - t0, 1)
 
     samples = _load_samples([Path(c) for c in args.captures.split(",")])
@@ -598,7 +599,7 @@ def cmd_consistency(args: argparse.Namespace) -> int:
         _scope_head_check_to_grid(rank, world)
 
     strict, _heads = wk.load_strict(str(args.root / "transformer_diffusers"), device)
-    model = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention))
     spec = gate.TrainSpec(
         lora=True,
         lora_rank=args.lora_rank,
@@ -692,6 +693,7 @@ def cmd_consistency(args: argparse.Namespace) -> int:
             "lora": {"rank": args.lora_rank, "alpha": args.lora_alpha, "b_zero": True},
             "rollout_topology": "vLLM-Omni DiT TP 2, strict binding (#884)",
             "actor_topology": "Grid(1, 1), one GPU per rank",
+            "attention": args.attention,
             "per_step": per_step,
             "totals": totals,
             "errors": errors,
@@ -735,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="also save every step's velocity and rows (strict mode), for `consistency`",
     )
+    r.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
     r.add_argument("--out", required=True, type=Path)
     t = sub.add_parser("train")
     t.add_argument("--root", required=True, type=Path)
@@ -752,6 +755,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--clip", type=float, default=1.0)
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--probe-calls", type=int, default=3)
+    t.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
     t.add_argument("--out", required=True, type=Path)
     c = sub.add_parser("consistency")
     c.add_argument("--root", required=True, type=Path)
@@ -759,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--lora-rank", type=int, default=64)
     c.add_argument("--lora-alpha", type=int, default=128)
     c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
     c.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
     if args.command == "rollout":
