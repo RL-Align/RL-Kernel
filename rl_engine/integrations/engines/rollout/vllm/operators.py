@@ -1281,15 +1281,21 @@ class VllmFFNOperator:
         return collective_handle, bound_tp_world
 
     @staticmethod
+    def invalid_weight_reason(module: Any) -> str | None:
+        for name in ("gate_up_proj", "down_proj"):
+            projection = getattr(module, name)
+            weight = getattr(projection, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.ndim != 2:
+                return f"{name}.weight must be two-dimensional"
+        return None
+
+    @staticmethod
     def unsupported_reason(module: Any) -> str | None:
         for projection in (module.gate_up_proj, module.down_proj):
             if getattr(projection, "bias", None) is not None:
                 return "deterministic Qwen FFN requires bias-free projections"
-            weight = getattr(projection, "weight", None)
-            if not isinstance(weight, torch.Tensor):
+            if not isinstance(getattr(projection, "weight", None), torch.Tensor):
                 return "deterministic Qwen FFN requires unquantized weights"
-            if weight.ndim != 2:
-                return "deterministic Qwen FFN requires 2-D weights"
         return None
 
     def _tp_groups(self, module: Any) -> tuple[int, Any, Any]:
@@ -1306,12 +1312,17 @@ class VllmFFNOperator:
         preflight_group = cpu_group if cpu_group is not None else device_group
         return torch.distributed.get_world_size(device_group), device_group, preflight_group
 
-    def preflight_reason(self, module: Any) -> str | None:
-        reason = self.unsupported_reason(module)
+    def _resolve_preflight(self, module: Any, reason: str | None) -> str | None:
         if not torch.distributed.is_initialized():
             return reason
         world, _, group = self._tp_groups(module)
         return resolve_group_preflight(reason, group, world)
+
+    def preflight_fatal_reason(self, module: Any) -> str | None:
+        return self._resolve_preflight(module, self.invalid_weight_reason(module))
+
+    def preflight_reason(self, module: Any) -> str | None:
+        return self._resolve_preflight(module, self.unsupported_reason(module))
 
     def record_collective(self, output: torch.Tensor) -> None:
         if self._integration is None or not self._deterministic_collectives:
@@ -1344,6 +1355,8 @@ class VllmFFNOperator:
 
     def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._integration is not None:
+            if (fatal := self.preflight_fatal_reason(module)) is not None:
+                raise ValueError(fatal)
             if (reason := self.preflight_reason(module)) is not None:
                 raise UnsupportedGroupPath(reason)
         _require_nvidia_cuda(hidden_states, "FFN")

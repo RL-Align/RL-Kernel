@@ -1080,7 +1080,10 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
         def wrapped_init(instance: Any, *args: Any, **kwargs: Any) -> None:
             nonlocal compiled_evidence_armed
             original_init(instance, *args, **kwargs)
-            if grouped and operator.preflight_reason(instance) is not None:
+            if grouped and (
+                operator.preflight_fatal_reason(instance) is not None
+                or operator.preflight_reason(instance) is not None
+            ):
                 return
             _handle, tp_world_size = operator.bind_packed_inference(instance)
             if not grouped and not compiled_evidence_armed:
