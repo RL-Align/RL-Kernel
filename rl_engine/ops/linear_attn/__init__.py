@@ -41,6 +41,8 @@ __all__ = [
     "causal_conv1d_sequence",
     "flat_qkv_tp_index",
     "flat_to_group_major_index",
+    "gdn_gates",
+    "gdn_qk_l2norm",
     "group_major_to_flat_index",
     "reorder_qkv_channels",
     "split_group_major_qkvz",
@@ -88,6 +90,20 @@ def _check_indices(indices: torch.Tensor, sequences: int, blocks: int, device) -
         or indices.unique().numel() != sequences
     ):
         raise ValueError("indices must name unique nonnegative in-range state slots")
+
+
+def gdn_gates(a, b, A_log, dt_bias):
+    """FP32 ``(g, beta)`` ``[T, HV]`` with the ``vllm_decode_v1`` gate formulas."""
+    from rl_engine.backends.shared.triton.linear_attn.gdn_gates import gdn_gates as _gates
+
+    return _gates(a, b, A_log, dt_bias)
+
+
+def gdn_qk_l2norm(x):
+    """FP32 ``x / sqrt(sum(x*x) + 1e-6)`` over the last axis (the in-kernel Q/K norm)."""
+    from rl_engine.backends.shared.triton.linear_attn.gdn_gates import gdn_qk_l2norm as _norm
+
+    return _norm(x)
 
 
 def causal_conv1d_sequence(
