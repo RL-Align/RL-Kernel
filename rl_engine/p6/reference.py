@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Independent T02-T06 CPU entry points; no production kernel registration."""
 
-from .contract import require
 from .oracle import add, backward, bf16_value, forward, matrix, matrix_hex
+from .routed_combine import fixed_order_combine_cpu
 
 
 def canonical_unpermute_fwd(plan, rows, context):
@@ -27,26 +27,7 @@ def canonical_unpermute_fwd(plan, rows, context):
 
 
 def fixed_order_combine_fwd(plan, canonical_rows, context):
-    plan.validate(context)
-    require(len(canonical_rows) == len(plan.token_ids), "UNSUPPORTED_GEOMETRY", "token rows")
-    values = [
-        matrix(slots, 6, plan.hidden_size, "fp32", "canonical", mask)
-        for slots, mask in zip(canonical_rows, plan.valid_slots, strict=True)
-    ]
-    result = [[0.0] * plan.hidden_size for _ in plan.token_ids]
-    seen = [False] * len(plan.token_ids)
-    partials = []
-    for slot in range(6):
-        for i, mask in enumerate(plan.valid_slots):
-            if mask[slot]:
-                result[i] = (
-                    [add(a, b) for a, b in zip(result[i], values[i][slot], strict=True)]
-                    if seen[i]
-                    else list(values[i][slot])
-                )
-                seen[i] = True
-        partials.append(matrix_hex(result))
-    return {"routed": result, "routed_fp32": matrix_hex(result), "slot_partials_fp32": partials}
+    return fixed_order_combine_cpu(plan, canonical_rows, context)
 
 
 def shared_residual_merge_fwd(plan, routed, shared, residual, context):

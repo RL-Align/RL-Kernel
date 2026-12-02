@@ -20,6 +20,7 @@ Every operator page should include:
 
 - [SiLU / SwiGLU Activation](activation.md)
 - [P6 T05 Fused MoE Combine](p6-fused-combine.md)
+- [P6 T03 Fixed-order Routed Combine](p6-routed-combine.md)
 - [Standard Attention](attention.md)
 - [Fused LogP](fused-logp.md)
 - [Fused Linear LogP](linear-logp.md)

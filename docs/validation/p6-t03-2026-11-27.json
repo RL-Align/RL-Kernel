@@ -1,0 +1,104 @@
+{
+  "schema": "p6-validation.v1",
+  "task_id": "T03",
+  "branch": "p6-t03-fixed-order-combine",
+  "base_commit": "080655e7b9baacce9871e1e2a17adc5b72f3e9bb",
+  "audit_date": "2026-11-27",
+  "scope": "P6 package and test suite on a local CPU-only macOS arm64 host, run against the uncommitted T03 working tree on top of base_commit; not production certified",
+  "execution_device": "cpu",
+  "cuda_available": false,
+  "environments": [
+    {
+      "python": "3.12.16",
+      "torch": "2.15.0"
+    },
+    {
+      "python": "3.10.22",
+      "torch": "2.14.1"
+    }
+  ],
+  "ci_matrix": "Python 3.10/3.12 run locally with the commands of .github/workflows/p6-start-kit.yml; remote CI status is on the PR",
+  "checks": [
+    {
+      "command": "python -m ruff check rl_engine/p6 tests/p6 rl_engine/kernels/ops/triton/moe benchmarks/p6_combine.py",
+      "result": "PASS on 3.12 and 3.10: All checks passed"
+    },
+    {
+      "command": "python -m ruff format --check rl_engine/p6 tests/p6 rl_engine/kernels/ops/triton/moe benchmarks/p6_combine.py",
+      "result": "PASS on 3.12 and 3.10: 25 files already formatted"
+    },
+    {
+      "command": "python -m black --check --line-length=100 <T05 files>; python -m isort --check-only --profile black --line-length=100 <T05 files>; python -m flake8 --max-line-length=100 --extend-ignore=E203,E704 <T05 files>",
+      "result": "PASS on 3.12 and 3.10",
+      "notes": "T05 files only, as in the workflow; T03 does not modify them"
+    },
+    {
+      "command": "python -m pytest tests/p6 -q --junitxml=p6-results.xml",
+      "result": "PASS on 3.12 and 3.10: 253 passed, 62 skipped, 26 subtests passed",
+      "notes": "62 skips are the T05 GPU cases and optional offline-compile cases; no T03 test is skipped"
+    },
+    {
+      "command": "python -m pytest tests/p6/test_routed_combine.py -q",
+      "result": "PASS on 3.12 and 3.10: 80 passed"
+    },
+    {
+      "command": "mkdocs build --strict -f mkdocs.yaml",
+      "result": "PASS on 3.12 and 3.10",
+      "environment": "mkdocs 1.6.1",
+      "notes": "The new page has no git history before the first commit; the revision-date plugin used the current timestamp"
+    },
+    {
+      "command": "python -m rl_engine.p6 conformance --device torch-cpu --hidden-size 4096 --output p6-artifact",
+      "result": "PASS on 3.12 and 3.10"
+    },
+    {
+      "command": "python -m rl_engine.p6 verify p6-artifact",
+      "result": "ARTIFACT_INTEGRITY_AND_CPU_REPLAY_PASS on 3.12 and 3.10",
+      "cases": 10,
+      "operator_recordings": 50,
+      "gpu_reexecuted": false,
+      "production_certified": false
+    }
+  ],
+  "junit_counts": [
+    {
+      "python": "3.12",
+      "tests": "341",
+      "errors": "0",
+      "failures": "0",
+      "skipped": "62"
+    },
+    {
+      "python": "3.10",
+      "tests": "341",
+      "errors": "0",
+      "failures": "0",
+      "skipped": "62"
+    }
+  ],
+  "t03_verdicts": {
+    "identity_discrete": "PASS: 11 identity and geometry rejections return the frozen status codes",
+    "forward_bytes": "PASS: scalar CPU equals the 9 frozen fixed_order_combine_fwd recordings and the 6 T03 golden cases; PyTorch CPU equals scalar CPU for list, contiguous and non-contiguous inputs",
+    "negative_tests": "PASS: 8 negative fixtures rejected on both entry points; 3 non-FP32 tensor dtypes rejected with DTYPE_MISMATCH",
+    "invariance": "PASS: packed-row arrival order (5 seeds), padding rows and per-token batch composition leave bytes and order_hash unchanged",
+    "wrong_implementation_controls": "PASS: reversed order, per-slot BF16 rounding, zero-initialised accumulator, arrival-order sum and torch.sum each differ on at least one fixture"
+  },
+  "fixture": {
+    "path": "tests/p6/data/t03-combine.v1.json",
+    "payload_sha256": "21802c81fc2f81b4f62caa0bb01a5928f74dfa5e8d0d916dc7bdba513423606e",
+    "positive_cases": 6,
+    "negative_cases": 8,
+    "data": "synthetic only"
+  },
+  "source_sha256": "dc5a8bf2f465b7791203539913d1b65adf863a6d3821a5a217adec2b495082a8",
+  "not_run": [
+    "P6_COMPILE_T05=1 offline CUDA compile (12 cases): Triton has no macOS wheel; covered by remote CI on Linux",
+    "T05 GPU suite and any CUDA execution of the T03 PyTorch reference: no local GPU",
+    "CUDA Graph hardware execution",
+    "live P4/P5",
+    "full repository regression"
+  ],
+  "foundation_compatibility": "UNVERIFIED",
+  "performance": "NOT_CERTIFIED",
+  "production_certified": false
+}
