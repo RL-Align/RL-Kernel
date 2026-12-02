@@ -41,6 +41,7 @@ from rl_engine.integrations.common.runtime import (
     FrameworkOperatorIntegration,
     UnsupportedGroupPath,
     agree_group_preflight,
+    resolve_group_preflight,
 )
 from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.attention.ablation import AttentionAblationConfig
@@ -609,6 +610,27 @@ class MegatronFFNOperator:
             "execution": dict(self._last_provenance),
         }
 
+    def _preflight_reason(
+        self, module: Any, per_token_scale: torch.Tensor | None, kwargs: Mapping[str, Any]
+    ) -> str | None:
+        # Megatron's dense MLP path forwards padding_mask=None even when
+        # no token padding is active. It is a routing-only argument and must
+        # not be treated as expert-token scaling in the strict dense wrapper.
+        if per_token_scale is not None or any(
+            name != "padding_mask" or value is not None for name, value in kwargs.items()
+        ):
+            return "strict dense Qwen3 FFN does not accept expert token scaling"
+        config = module.config
+        if bool(getattr(config, "add_bias_linear", False)):
+            return "strict Qwen3 FFN requires bias-free projections"
+        if not bool(getattr(config, "gated_linear_unit", False)):
+            return "strict Qwen3 FFN requires a gated linear unit"
+        if self._integration is not None:
+            return _fused_rms_norm_rejection(
+                module.linear_fc1, "linear_fc1", use_strict_norm=self._use_strict_norm
+            )
+        return None
+
     def __call__(
         self,
         module: Any,
@@ -616,28 +638,16 @@ class MegatronFFNOperator:
         per_token_scale: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None]:
-        # Megatron's dense MLP path forwards padding_mask=None even when
-        # no token padding is active. It is a routing-only argument and must
-        # not be treated as expert-token scaling in the strict dense wrapper.
-        if kwargs:
-            unexpected = {
-                name: value
-                for name, value in kwargs.items()
-                if name != "padding_mask" or value is not None
-            }
-            if unexpected:
-                raise UnsupportedGroupPath(
-                    "strict dense Qwen3 FFN does not accept expert token scaling"
-                )
-        if per_token_scale is not None:
-            raise UnsupportedGroupPath(
-                "strict dense Qwen3 FFN does not accept expert token scaling"
-            )
-        config = module.config
-        if bool(getattr(config, "add_bias_linear", False)):
-            raise UnsupportedGroupPath("strict Qwen3 FFN requires bias-free projections")
-        if not bool(getattr(config, "gated_linear_unit", False)):
-            raise UnsupportedGroupPath("strict Qwen3 FFN requires a gated linear unit")
+        reason = self._preflight_reason(module, per_token_scale, kwargs)
+        tp_group = getattr(module, "tp_group", None)
+        if self._integration is not None and torch.distributed.is_initialized():
+            parallel_state = _megatron_parallel_state()
+            tp_world = int(parallel_state.get_tensor_model_parallel_world_size())
+            if tp_world > 1 and tp_group is None:
+                tp_group = parallel_state.get_tensor_model_parallel_group()
+            reason = resolve_group_preflight(reason, tp_group, tp_world)
+        if reason is not None:
+            raise UnsupportedGroupPath(reason)
         _require_nvidia_cuda(hidden_states, "FFN")
         hidden_states = _route_fused_rms_norm(
             module.linear_fc1,
@@ -687,9 +697,9 @@ class MegatronFFNOperator:
             up,
             down,
             fused_gate_up_weight=fused_gate_up,
-            tp_group=getattr(module, "tp_group", None),
+            tp_group=tp_group,
             cp_group=cp_group,
-            sequence_parallel=bool(getattr(config, "sequence_parallel", False)),
+            sequence_parallel=bool(getattr(module.config, "sequence_parallel", False)),
             deterministic=True,
             **collective_options,
         )
@@ -782,7 +792,7 @@ class MegatronLogpOperator:
             )
         except ValueError as exc:
             reason = str(exc)
-        agree_group_preflight(reason, group, world)
+        agree_group_preflight(reason, group, world, share_reason=True)
         return world
 
     def __call__(self, request: Any) -> Any:

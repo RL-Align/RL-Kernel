@@ -22,7 +22,7 @@ import torch
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
-from rl_engine.integrations.common.runtime import UnsupportedGroupPath, agree_group_preflight
+from rl_engine.integrations.common.runtime import UnsupportedGroupPath, resolve_group_preflight
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
@@ -1340,18 +1340,8 @@ def _patch_strict_attention_projections(
                 )
                 tp_group = _module_tp_group(module)
                 tp_world = _tp_world_size(tp_group)
-                if (
-                    tp_world > 1
-                    and not torch._dynamo.is_compiling()
-                    and torch.distributed.is_initialized()
-                    and not (
-                        torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
-                    )
-                ):
-                    try:
-                        agree_group_preflight(reason, tp_group, tp_world, share_reason=True)
-                    except UnsupportedGroupPath as exc:
-                        reason = str(exc)
+                if tp_world > 1 and torch.distributed.is_initialized():
+                    reason = resolve_group_preflight(reason, tp_group, tp_world)
 
                 def run():
                     if reason is not None:

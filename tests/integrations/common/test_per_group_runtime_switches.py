@@ -10,7 +10,11 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration, UnsupportedGroupPath
+from rl_engine.integrations.common.runtime import (
+    FrameworkOperatorIntegration,
+    UnsupportedGroupPath,
+    resolve_group_preflight,
+)
 from rl_engine.integrations.engines.rollout.vllm import operators as vops
 from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
 from rl_engine.integrations.engines.train.megatron import operators as mops
@@ -857,7 +861,7 @@ def test_compile_eager_records_relaxed_fallback_on_each_execution():
         assert norm["fallback"] and report["deviated_from_preset"]
 
 
-def _gloo_megatron_preflight(rank, rendezvous):
+def _gloo_megatron_preflight(rank, rendezvous, compiled):
     from datetime import timedelta
 
     from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
@@ -866,7 +870,8 @@ def _gloo_megatron_preflight(rank, rendezvous):
         "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15)
     )
     try:
-        for mode in ("strict", "relaxed"):
+
+        def check(mode):
             group = dist.group.WORLD
             plan = (
                 IntegrationPlan.from_mode("strict")
@@ -890,8 +895,22 @@ def _gloo_megatron_preflight(rank, rendezvous):
                     else NS()
                 ),
             )
-            native = Mock(return_value="native result")
+
+            def native(_request, value):
+                assert mode == "relaxed"
+                return value + 1
+
+            def forward(value):
+                return integration.execute("logp", native, request, value)
+
+            # The selected operator takes a structural request. The test input
+            # makes the native path produce a tensor in the compiled graph.
+            integration.install_operator("logp", lambda request, _: operator(request))
+            run = torch.compile(forward, fullgraph=True, backend="eager") if compiled else forward
             with pytest.MonkeyPatch.context() as patch:
+                if not compiled:
+                    patch.setattr(torch.cuda, "is_initialized", lambda: True)
+                    patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
                 reduce = dist.all_reduce
 
                 def checked_reduce(tensor, *, op, group, reduce=reduce):
@@ -900,30 +919,50 @@ def _gloo_megatron_preflight(rank, rendezvous):
 
                 consensus = Mock(side_effect=checked_reduce)
                 patch.setattr(dist, "all_reduce", consensus)
+                value = torch.ones(2, 4)
                 if mode == "strict":
-                    reason = "another TP rank" if rank == 0 else "missing structural context"
-                    with pytest.raises(RuntimeError, match=reason):
-                        integration.execute("logp", native, request)
+                    with pytest.raises(RuntimeError, match="missing structural context"):
+                        run(value)
+                    consensus.assert_called_once()
                 else:
-                    assert integration.execute("logp", native, request) == "native result"
-                consensus.assert_called_once()
-            assert native.call_count == int(mode == "relaxed")
+                    for _ in range(2):
+                        assert torch.equal(run(value), value + 1)
+                    assert consensus.call_count == (1 if compiled else 2)
             provider.assert_not_called()
+
+        for mode in ("strict", "relaxed"):
+            check(mode)
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo process-group backend")
-def test_megatron_tp2_gloo_g4_preflight_with_no_tensors_on_one_rank(tmp_path):
+def test_megatron_tp2_gloo_g4_preflight_with_no_tensors_on_one_rank(tmp_path, compiled):
     torch.multiprocessing.spawn(
-        _gloo_megatron_preflight, args=((tmp_path / "gloo").as_uri(),), nprocs=2, join=True
+        _gloo_megatron_preflight,
+        args=((tmp_path / "gloo").as_uri(), compiled),
+        nprocs=2,
+        join=True,
     )
 
 
-def _gloo_projection_preflight(rank, rendezvous, framework):
+def test_group_preflight_skips_cuda_only_group_during_stream_capture(monkeypatch):
+    monkeypatch.setattr(dist, "get_backend_config", lambda _group: "cuda:nccl")
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    reduce = Mock()
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    assert resolve_group_preflight("local rejection", None, 2) == "local rejection"
+    assert resolve_group_preflight(None, None, 2) is None
+    reduce.assert_not_called()
+
+
+def _gloo_projection_preflight(rank, rendezvous, framework, compiled):
     from datetime import timedelta
 
-    from vllm.distributed import parallel_state
+    if framework == "vllm":
+        from vllm.distributed import parallel_state
 
     timeout = timedelta(seconds=15)
     dist.init_process_group(
@@ -938,6 +977,8 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
         expected = torch.full_like(local, 3.0)
         native_calls = []
         staged_calls = []
+        gemm_calls = []
+        unquantized_calls = []
 
         def reduce(x, group, calls):
             calls.append(group)
@@ -949,6 +990,7 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
             return reduce(x, staged_group, staged_calls)
 
         def gemm(x, weight, *, out=None):
+            gemm_calls.append(rank)
             output = x @ weight.T
             return output if out is None else out.copy_(output)
 
@@ -962,6 +1004,7 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
                 weight = torch.eye(4)
 
                 def apply(self, layer, x, bias=None):
+                    unquantized_calls.append(rank)
                     return x @ layer.weight.T
 
                 def _forward_impl(self, *_):
@@ -985,7 +1028,6 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
                 else IntegrationPlan.from_groups("G2,G5")
             )
             integration = _integration(framework, plan)
-            selected_gemm = Mock(side_effect=gemm)
             with pytest.MonkeyPatch.context() as patch:
                 patch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "2")
                 if framework == "vllm":
@@ -1005,7 +1047,7 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
                         direct_staging_view=lambda *_a, **_kw: torch.empty_like(local),
                     )
                     patch.setattr(vrun, "collective_for_group", Mock(return_value=collective))
-                    patch.setattr(vrun, "deterministic_staging_reserve", Mock())
+                    patch.setattr(vrun, "deterministic_staging_reserve", lambda *_a, **_kw: None)
                     patch.setattr(
                         vrun, "deterministic_all_reduce_staged", lambda x, **_kw: staged(x)
                     )
@@ -1014,7 +1056,7 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
                         linear_method_cls=Linear,
                         attention_cls=Attention,
                         row_parallel_cls=Linear,
-                        det_gemm=NS(linear=selected_gemm),
+                        det_gemm=NS(linear=gemm),
                         integration=integration,
                         use_strict_norm=False,
                     )
@@ -1025,7 +1067,7 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
                         self_attention_cls=Attention,
                         column_linear_cls=Linear,
                         row_linear_cls=Linear,
-                        det_gemm=NS(linear=selected_gemm),
+                        det_gemm=NS(linear=gemm),
                         copy_to_tp=staged,
                         reduce_from_tp=staged,
                         integration=integration,
@@ -1035,7 +1077,8 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
                     projections = {"o_proj": module.linear_proj, "qkv_proj": module.linear_qkv}
 
                 for subpath, projection in projections.items():
-                    selected_gemm.reset_mock()
+                    gemm_calls.clear()
+                    unquantized_calls.clear()
                     native_calls.clear()
                     staged_calls.clear()
                     if framework == "vllm":
@@ -1046,31 +1089,209 @@ def _gloo_projection_preflight(rank, rendezvous, framework):
                     else:
                         projection.gather_output = rank == 1
                         reason = "strict Attention QKV does not support gathered column output"
+                    run = projection.forward
+                    if compiled:
+                        run = torch.compile(run, fullgraph=True, backend="eager")
                     if strict:
                         with pytest.raises(RuntimeError, match=reason):
-                            projection.forward(skewed)
+                            run(skewed)
                     else:
-                        assert torch.equal(projection.forward(skewed)[0], expected.view_as(skewed))
-                    selected_gemm.assert_not_called()
+                        assert torch.equal(run(skewed)[0], expected.view_as(skewed))
+                    assert not gemm_calls
+                    assert unquantized_calls == ([] if strict else [rank])
                     assert native_calls == ([] if strict else [native_group])
                     assert not staged_calls
-                    readback = integration.readback()["groups"]["G2"]["subpaths"][subpath]
+                    groups = integration.readback()["groups"]
+                    readback = groups["G2"]["subpaths"][subpath]
                     assert readback["fallback"] and readback["fallback_reason"] == reason
+                    assert readback["call_count"] == int(not strict)
+                    if subpath == "o_proj" and not strict:
+                        collective = groups["G5"]["subpaths"]["o_proj_collective"]
+                        assert collective["fallback_reason"] == f"G2.o_proj: {reason}"
                     projection.input_is_parallel = True
                     projection.gather_output = False
-                    assert torch.equal(projection.forward(local.clone())[0], expected)
-                    selected_gemm.assert_called_once()
+                    # Each rank traces the symmetric case independently of the skewed trace.
+                    if compiled:
+                        torch._dynamo.reset()
+                    assert torch.equal(run(local.clone())[0], expected)
+                    assert gemm_calls == [rank]
                     assert staged_calls == [staged_group]
+                    groups = integration.readback()["groups"]
+                    assert groups["G2"]["subpaths"][subpath]["call_count"] == 1 + int(not strict)
+                    if framework == "vllm":
+                        collective = groups["G5"]["subpaths"]["o_proj_collective"]
+                        assert collective["call_count"] == 1 + int(not strict)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("framework", ["vllm", "megatron"])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo process-group backend")
-def test_tp2_projection_gloo_agrees_before_native_or_staged_collective(tmp_path, framework):
+def test_tp2_projection_gloo_agrees_before_native_or_staged_collective(
+    tmp_path, framework, compiled
+):
     torch.multiprocessing.spawn(
         _gloo_projection_preflight,
-        args=((tmp_path / "gloo").as_uri(), framework),
+        args=((tmp_path / "gloo").as_uri(), framework, compiled),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
+    from datetime import timedelta
+
+    if framework == "vllm":
+        from vllm.distributed import parallel_state
+        from vllm.model_executor.models import qwen2
+
+    timeout = timedelta(seconds=15)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout
+    )
+    try:
+        native_group = dist.new_group(backend="gloo", timeout=timeout)
+        packed_group = dist.new_group(backend="gloo", timeout=timeout)
+        local = torch.full((1, 4), rank + 1.0)
+        expected = torch.full_like(local, 3.0)
+        routes = []
+        bindings = []
+
+        def reduce(x, route, group):
+            routes.append(route)
+            output = x.clone()
+            dist.all_reduce(output, group=group)
+            return output
+
+        def prepare(_gate_up, _down, *, tp_group):
+            assert tp_group is packed_group
+            dist.barrier(group=tp_group)
+            bindings.append(rank)
+            return 7, 2
+
+        def packed(x, *_weights, collective_handle, tp_world_size):
+            assert collective_handle == 7 and tp_world_size == 2
+            return reduce(x, "packed", packed_group)
+
+        def train_ffn(x, *_weights, tp_group, **_kwargs):
+            return reduce(x, "packed", tp_group)
+
+        reason = (
+            "deterministic Qwen FFN requires bias-free projections"
+            if framework == "vllm"
+            else "strict Qwen3 FFN requires bias-free projections"
+        )
+
+        def check(scenario):
+            strict = scenario == "strict"
+            skewed = scenario != "packed"
+            initial_bias = rank == 1 and scenario in {"skew_at_init", "strict"}
+            routes.clear()
+            bindings.clear()
+            plan = (
+                IntegrationPlan.from_mode("strict")
+                if strict
+                else IntegrationPlan.from_groups("G2,G5")
+            )
+            integration = _integration(framework, plan)
+
+            class MLP:
+                def __init__(self):
+                    self.gate_up_proj = self.linear_fc1 = NS(weight=torch.empty(8, 4), bias=None)
+                    self.down_proj = self.linear_fc2 = NS(
+                        weight=torch.empty(4, 4), bias=torch.zeros(4) if initial_bias else None
+                    )
+                    self.config = NS(add_bias_linear=initial_bias, gated_linear_unit=True)
+
+                def forward(self, x, **_kwargs):
+                    output = reduce(x, "native", native_group)
+                    return output if framework == "vllm" else (output, None)
+
+            with pytest.MonkeyPatch.context() as patch:
+                if framework == "vllm":
+                    backend = NS(prepare_packed_inference=prepare, packed_inference=packed)
+                    handle = NS(get=lambda *_a, **_kw: backend, provenance={})
+                    patch.setattr(qwen2, "Qwen2MLP", MLP)
+                    patch.setattr(vops, "_vllm_cp_world", lambda: 1)
+                    patch.setattr(vops, "_require_nvidia_cuda", lambda *_: None)
+                    patch.setattr(vops, "det_gemm_backend_id", lambda: "test")
+                    patch.setattr(vrun, "_configure_strict_ffn_compilation", lambda: None)
+                    patch.setattr(
+                        vrun, "VllmFFNOperator", lambda **kw: vops.VllmFFNOperator(handle, **kw)
+                    )
+                    coordinator = NS(cpu_group=dist.group.WORLD, device_group=packed_group)
+                    if scenario == "skew_at_call":
+                        MLP.tp_group = coordinator
+                    patch.setattr(
+                        parallel_state,
+                        "get_tp_group",
+                        lambda: coordinator if scenario in {"packed", "skew_at_init"} else None,
+                    )
+                    vrun._patch_qwen_ffn(integration)
+                else:
+                    MLP.tp_group = packed_group
+                    patch.setattr(mops, "_require_nvidia_cuda", lambda *_: None)
+                    patch.setattr(mops, "det_gemm_backend_id", lambda: "test")
+                    state = NS(
+                        get_tensor_model_parallel_world_size=lambda: 2,
+                        get_context_parallel_world_size=lambda: 1,
+                    )
+                    patch.setattr(mops, "_megatron_parallel_state", lambda: state)
+                    handle = NS(get=lambda *_a, **_kw: train_ffn, provenance={})
+                    integration.install_operator(
+                        "ffn", mops.MegatronFFNOperator(handle, integration=integration)
+                    )
+                    mrun._patch_forward(MLP, integration=integration, module="ffn")
+
+                module = MLP()
+                if framework == "vllm":
+                    assert bindings == ([rank] if scenario in {"packed", "skew_at_call"} else [])
+                if scenario == "skew_at_call" and rank == 1:
+                    module.down_proj.bias = torch.zeros(4)
+                    module.config.add_bias_linear = True
+
+                def forward(x):
+                    if framework == "megatron":
+                        return module.forward(x, padding_mask=None)[0]
+                    return module.forward(x)
+
+                run = forward
+                if compiled:
+                    torch._dynamo.reset()
+                    run = torch.compile(run, fullgraph=True, backend="eager")
+                if strict:
+                    with pytest.raises(RuntimeError, match=reason):
+                        run(local)
+                    assert not routes
+                else:
+                    assert torch.equal(run(local), expected)
+                    assert routes == (["native"] if skewed else ["packed"])
+
+                groups = integration.readback()["groups"]
+                ffn = groups["G2"]["subpaths"]["ffn"]
+                assert ffn["fallback_reason"] == (reason if skewed else None)
+                assert ffn["call_count"] == int(not strict)
+                if not strict:
+                    collective = groups["G5"]["subpaths"]["ffn_collective"]
+                    assert collective["fallback_reason"] == (
+                        f"G2.ffn: {reason}" if skewed else None
+                    )
+                    assert collective["call_count"] == 1
+
+        for scenario in ("packed", "skew_at_init", "skew_at_call", "strict"):
+            check(scenario)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("framework", ["vllm", "megatron"])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo process-group backend")
+def test_tp2_ffn_gloo_agrees_before_native_or_packed_collective(tmp_path, framework, compiled):
+    torch.multiprocessing.spawn(
+        _gloo_ffn_preflight,
+        args=((tmp_path / "gloo").as_uri(), framework, compiled),
         nprocs=2,
         join=True,
     )
