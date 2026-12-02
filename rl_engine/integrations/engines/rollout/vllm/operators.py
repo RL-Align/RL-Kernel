@@ -1207,6 +1207,17 @@ class VllmAttentionOperator:
         return output
 
 
+def _is_quantized_projection(projection: Any) -> bool:
+    quant_method = getattr(projection, "quant_method", None)
+    if quant_method is None:
+        return False
+    try:
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    except ImportError:
+        return type(quant_method).__name__ != "UnquantizedLinearMethod"
+    return not isinstance(quant_method, UnquantizedLinearMethod)
+
+
 class VllmFFNOperator:
     backend_id = FFN_BACKEND_ID
 
@@ -1284,6 +1295,8 @@ class VllmFFNOperator:
     def invalid_weight_reason(module: Any) -> str | None:
         for name in ("gate_up_proj", "down_proj"):
             projection = getattr(module, name)
+            if _is_quantized_projection(projection):
+                continue
             weight = getattr(projection, "weight", None)
             if isinstance(weight, torch.Tensor) and weight.ndim != 2:
                 return f"{name}.weight must be two-dimensional"
@@ -1292,6 +1305,8 @@ class VllmFFNOperator:
     @staticmethod
     def unsupported_reason(module: Any) -> str | None:
         for projection in (module.gate_up_proj, module.down_proj):
+            if _is_quantized_projection(projection):
+                return "deterministic Qwen FFN requires unquantized weights"
             if getattr(projection, "bias", None) is not None:
                 return "deterministic Qwen FFN requires bias-free projections"
             if not isinstance(getattr(projection, "weight", None), torch.Tensor):
