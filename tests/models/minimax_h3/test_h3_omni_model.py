@@ -351,6 +351,125 @@ class TestInstall:
         handle = om.install_h3_omni_model(t, _Binding(), release_weights=True)
         assert handle.released == 16 * 4 + 4 * 4
         assert t.w.is_meta and t.b.is_meta and t() == "bound"
+        assert handle.pool_bytes_returned == 0  # no sleep pool in this process
+
+
+class _FakeCuMemAllocator:
+    """vLLM's ``CuMemAllocator`` as far as ``return_released_pool_memory`` uses it."""
+
+    instance = None
+
+    def __init__(self, usage, freed_by_pool):
+        self.usage, self.freed_by_pool, self.trimmed = usage, freed_by_pool, []
+        self.allocator_and_pools = {
+            "weights": [("w0", None), ("w1", None)],
+            "kv_cache": [("kv", None)],
+            "cudagraph": [("cg", None)],
+        }
+
+    def get_current_usage(self):
+        return self.usage
+
+    def _trim(self, pool):
+        self.trimmed.append(pool)
+        self.usage -= self.freed_by_pool.get(pool, 0)
+
+
+class TestSleepPool:
+    """Released engine weights in vLLM's sleep-mode pool are returned to the device."""
+
+    def _install(self, monkeypatch, allocator):
+        import sys
+        from types import ModuleType
+
+        cumem = ModuleType("vllm.device_allocator.cumem")
+        cls = type("CuMemAllocator", (), {"instance": allocator})
+        cumem.CuMemAllocator = cls
+        monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", cumem)
+
+    def test_only_the_weights_pools_are_trimmed(self, monkeypatch):
+        alloc = _FakeCuMemAllocator(100, {"w0": 30, "w1": 5, "kv": 50})
+        self._install(monkeypatch, alloc)
+        assert om.return_released_pool_memory() == 35
+        assert alloc.trimmed == ["w0", "w1"]  # never the KV cache or CUDA graph pools
+
+    @pytest.mark.parametrize("case", ["no_module", "no_instance", "no_trim", "no_weights_pool"])
+    def test_without_sleep_mode_nothing_happens(self, monkeypatch, case):
+        import sys
+
+        alloc = _FakeCuMemAllocator(100, {"w0": 30})
+        if case == "no_module":
+            monkeypatch.delitem(sys.modules, "vllm.device_allocator.cumem", raising=False)
+        else:
+            self._install(monkeypatch, None if case == "no_instance" else alloc)
+        if case == "no_trim":
+            monkeypatch.setattr(_FakeCuMemAllocator, "_trim", None)
+        if case == "no_weights_pool":
+            del alloc.allocator_and_pools["weights"]
+        assert om.return_released_pool_memory() == 0
+        assert alloc.usage == 100
+
+    def test_install_returns_the_pool_after_the_release_only(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(om, "return_released_pool_memory", lambda: calls.append(1) or 7)
+        t = MiniMaxH3DiTModel()
+        handle = om.install_h3_omni_model(t, _Binding())
+        assert calls == [] and handle.pool_bytes_returned == 0
+        handle.remove()
+        handle = om.install_h3_omni_model(t, _Binding(), release_weights=True)
+        assert calls == [1] and handle.pool_bytes_returned == 7
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_real_cumem_pool_memory_comes_back(self):
+        """The bug and the fix on vLLM's own allocator: weights allocated in its ``"weights"``
+        pool, moved to ``meta`` by ``release_engine_weights``, stay mapped after
+        ``empty_cache`` (as on the G6 rollout ranks); ``return_released_pool_memory`` gives
+        them back. Runs in a subprocess: the allocator is a process-wide singleton."""
+
+        import subprocess
+        import sys
+        import textwrap
+
+        pytest.importorskip("vllm.device_allocator.cumem")
+        code = textwrap.dedent(
+            """
+            import gc, json, torch
+            from vllm.device_allocator.cumem import CuMemAllocator
+            from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
+
+            alloc = CuMemAllocator.get_instance()
+            n = 64 << 20
+            with alloc.use_memory_pool(tag="weights"):
+                dit = torch.nn.Module()
+                for i in range(4):
+                    dit.register_parameter(
+                        f"w{i}", torch.nn.Parameter(torch.ones(n // 2, dtype=torch.bfloat16))
+                    )
+                keep = torch.ones(n // 2, dtype=torch.bfloat16)  # another component's weights
+            torch.cuda.synchronize()
+            free0 = torch.cuda.mem_get_info()[0]
+            released = om.release_engine_weights(dit)
+            gc.collect()
+            torch.cuda.empty_cache()
+            free1 = torch.cuda.mem_get_info()[0]
+            returned = om.return_released_pool_memory()
+            free2 = torch.cuda.mem_get_info()[0]
+            print(json.dumps(dict(released=released, returned=returned,
+                                  after_empty_cache=free1 - free0, after_return=free2 - free0,
+                                  keep=float(keep[0]))))
+            """
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+        )
+        assert out.returncode == 0, out.stderr[-4000:]
+        import json
+
+        r = json.loads(out.stdout.strip().splitlines()[-1])
+        n = 64 << 20
+        assert r["released"] == 4 * n and r["keep"] == 1.0
+        assert r["after_empty_cache"] < n  # the bug: empty_cache returns (almost) nothing
+        assert r["returned"] == 4 * n and r["after_return"] >= 4 * n
 
 
 class TestSDPA:
@@ -846,10 +965,14 @@ class TestInstallLifecycle:
         assert om.grid_collective_staging_bytes(4) == col._COLLECTIVE_STAGING_FRAMES * per_frame
 
     def test_bound_engine_refuses_request_lora_and_remove_after_release(self, monkeypatch):
+        from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
+
+        monkeypatch.setattr(om, "return_released_pool_memory", lambda: 9)
         ext = self._ext(monkeypatch, [])
         dit = ext.model_runner.pipeline.transformer
         replies = ext.rlk_h3_install("ckpt", release_weights=True)
         assert len(replies) == 4 and replies[1]["engine_parameter_bytes_released"] == 12
+        assert replies[1]["sleep_pool_bytes_returned"] == 9  # returned right after the release
         manager = ext.lora_manager
         manager.set_request_adapter(None)  # deactivating is fine
         assert manager.calls == [(None, 1.0)]
