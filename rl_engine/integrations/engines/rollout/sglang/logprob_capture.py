@@ -102,9 +102,34 @@ class TargetLogprobCapture:
         self.forwards = 0
         self.rows = 0
         self.records: list[dict[str, Any]] = []
+        if self.tp > 1 and logprob_fn is None:
+            self._require_collective()
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("")
+
+    def _require_collective(self) -> None:
+        """The TP merge's fixed-order all-gather, created now so a missing one refuses install.
+
+        ``triton_deterministic_linear_logp_tp`` merges the per-rank ``(lse, target logit)``
+        statistics through RL-Kernel's deterministic collective (``rl_engine._C``); without it
+        the first sampled batch would fail mid-serving. Every TP rank calls this at the same
+        install point.
+        """
+
+        from rl_engine.distributed.algorithms.collectives import collective_for_group
+
+        try:
+            collective = collective_for_group(self.tp_group, device=self.weight.device)
+        except Exception as error:  # noqa: BLE001 - reported as the refusal
+            raise RuntimeError(
+                f"TP target-logprob capture needs RL-Kernel's deterministic collective: {error}"
+            ) from error
+        if collective is None:
+            raise RuntimeError(
+                "TP target-logprob capture needs RL-Kernel's deterministic collective over "
+                "SGLang's TP group"
+            )
 
     # -- hooks --------------------------------------------------------------------------------
 

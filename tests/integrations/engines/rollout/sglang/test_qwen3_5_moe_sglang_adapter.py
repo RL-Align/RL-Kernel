@@ -810,6 +810,24 @@ def test_capture_refuses_a_sample_without_a_forward():
         capture.on_hidden((torch.zeros(1), []))
 
 
+def test_tp_capture_refuses_at_construction_without_the_collective(monkeypatch):
+    from rl_engine.distributed.algorithms import collectives
+
+    def unavailable(group, **kwargs):
+        raise RuntimeError("the RL-Kernel CUDA extension is required")
+
+    monkeypatch.setattr(collectives, "collective_for_group", unavailable)
+    with pytest.raises(RuntimeError, match="needs RL-Kernel's deterministic collective"):
+        lc.TargetLogprobCapture(
+            lm_head_weight=torch.zeros(4, 2), vocab_size=8, tp=2, tp_group=object()
+        )
+    monkeypatch.setattr(collectives, "collective_for_group", lambda group, **kwargs: None)
+    with pytest.raises(RuntimeError, match="over SGLang's TP group"):
+        lc.TargetLogprobCapture(
+            lm_head_weight=torch.zeros(4, 2), vocab_size=8, tp=2, tp_group=object()
+        )
+
+
 def test_float_bits_keep_signed_zero():
     assert lc.float_bits(torch.tensor([0.0, -0.0])) == [0, -(2**31)]
 
@@ -894,3 +912,112 @@ def test_plugin_writes_the_refusal_and_stops_the_worker(tmp_path):
         plugin.install_in_model_runner(runner, config)
     refused = json.loads((tmp_path / "sglang" / "rank0.json").read_text())
     assert "CUDA graphs are enabled" in refused["refused"]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or adapter.GDN_OPS is None,
+    reason="needs CUDA and rl_engine.ops.linear_attn (RFC #642 Tasks 21-23)",
+)
+@pytest.mark.parametrize("phase", ["conv", "recurrence", "bound"])
+def test_bound_gdn_request_is_batch_invariant_on_gpu(phase):
+    """Request 0 alone and in a batch of four, prefill then 16 decode steps, same bits.
+
+    Qwen3.6 GDN geometry at TP1 (16 K heads, 32 V heads, dim 128, conv width 4); SGLang's state
+    pool layout (conv ``[slots, C, 3]`` BF16, temporal ``[slots, HV, V, K]`` FP32).
+    """
+
+    ops = adapter.GDN_OPS
+    dev = torch.device("cuda")
+    hk, hv, d = 16, 32, 128
+    channels = 2 * hk * d + hv * d
+    gen = torch.Generator(device="cpu").manual_seed(0)
+
+    def rand(*shape, scale=1.0, dtype=torch.bfloat16):
+        return (torch.randn(*shape, generator=gen) * scale).to(dtype)
+
+    attn = SimpleNamespace(
+        layer_id=0,
+        num_k_heads=hk,
+        num_v_heads=hv,
+        head_k_dim=d,
+        head_v_dim=d,
+        conv_weights=rand(channels, 4, scale=0.5).to(dev),
+        bias=None,
+        activation="silu",
+        A_log=rand(hv, dtype=torch.float32).to(dev),
+        dt_bias=rand(hv).to(dev),
+    )
+    prompts = [11, 9, 15, 2]
+    steps = 16
+    # Per-request inputs: request r's rows are the same whatever batch it runs in.
+    rows = {
+        r: (rand(n + steps, channels), rand(n + steps, hv), rand(n + steps, hv))
+        for r, n in enumerate(prompts)
+    }
+
+    def run(requests):
+        conv = torch.zeros(8, channels, 3, dtype=torch.bfloat16, device=dev)
+        ssm = torch.zeros(8, hv, d, d, dtype=torch.float32, device=dev)
+        slots = [5, 2, 7, 1][: len(requests)]
+        cache = SimpleNamespace(conv=[conv], temporal=ssm)
+        backend = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(mamba2_layer_cache=lambda layer_id: cache),
+            forward_metadata=SimpleNamespace(
+                mamba_cache_indices=torch.tensor(slots, dtype=torch.int32, device=dev)
+            ),
+        )
+        bound = adapter.bind_gdn(attn, backend, ops)
+        outs = []
+        for step in range(steps + 1):
+            if step == 0:
+                take = [slice(0, prompts[r]) for r in requests]
+                batch = SimpleNamespace(
+                    forward_mode=_Mode(False),
+                    extend_seq_lens_cpu=[prompts[r] for r in requests],
+                    extend_prefix_lens_cpu=[0] * len(requests),
+                )
+            else:
+                take = [slice(prompts[r] + step - 1, prompts[r] + step) for r in requests]
+                batch = SimpleNamespace(forward_mode=_Mode(True))
+            x, a, b = (
+                torch.cat([rows[r][i][t] for r, t in zip(requests, take)]).to(dev) for i in range(3)
+            )
+            if phase == "bound":
+                out = bound(batch, x, a, b)[0]
+            else:
+                lengths = [t.stop - t.start for t in take]
+                cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()])
+                idx = torch.arange(len(requests), device=dev)
+                state = conv[: len(requests)] if phase == "conv" else ssm[: len(requests)]
+                if phase == "conv":
+                    out, new = ops.causal_conv1d_sequence(
+                        x, attn.conv_weights, state, idx, cu, activation="silu"
+                    )
+                    conv[: len(requests)] = new
+                else:
+                    out, new = ops.gated_delta_rule_recurrent(
+                        x,
+                        a,
+                        b,
+                        attn.A_log,
+                        attn.dt_bias,
+                        state,
+                        idx,
+                        cu,
+                        contract=adapter.gdn_contract(attn, ops),
+                    )
+                    ssm[: len(requests)] = new
+            outs.append(out[: prompts[requests[0]] if step == 0 else 1].clone())
+        return outs
+
+    with torch.no_grad():
+        single, batch = run([0]), run([0, 1, 2, 3])
+    differ = [
+        step
+        for step, (s, b) in enumerate(zip(single, batch, strict=True))
+        if not torch.equal(
+            s.view(torch.int16) if s.dtype == torch.bfloat16 else s,
+            b.view(torch.int16) if b.dtype == torch.bfloat16 else b,
+        )
+    ]
+    assert differ == [], f"{phase}: request 0 differs alone vs in a batch at steps {differ}"
