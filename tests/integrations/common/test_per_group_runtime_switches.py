@@ -671,7 +671,8 @@ def test_megatron_fused_norm_and_projection_are_independent(monkeypatch, selecte
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_compile_eager_rejects_reported_strict_fallback(legacy):
+@pytest.mark.parametrize("compiled", [False, True])
+def test_rejects_reported_strict_provenance_fallback(legacy, compiled):
     def selected(x):
         return x + 1
 
@@ -686,13 +687,154 @@ def test_compile_eager_rejects_reported_strict_fallback(legacy):
     def forward(x):
         return integration.execute("attention", torch.neg if legacy else None, x) * 2
 
+    run = torch.compile(forward, fullgraph=True, backend="eager") if compiled else forward
     with pytest.raises(RuntimeError, match="operator reported fallback|route reported fallback"):
-        torch.compile(forward, fullgraph=True, backend="eager")(torch.ones(2))
+        run(torch.ones(2))
     report = integration.readback()
     if legacy:
         assert report["fallbacks"]
     else:
-        assert report["groups"]["G3"]["subpaths"]["attention_core"]["fallback"]
+        evidence = report["groups"]["G3"]["subpaths"]["attention_core"]
+        assert evidence["fallback_reason"] == "operator reported fallback to native.test"
+        assert evidence["fallback"] and evidence["call_count"] == 0
+
+
+@pytest.mark.parametrize("backend", ["eager", "inductor"])
+def test_compiled_execution_records_every_call(backend):
+    from rl_engine.reference.norm.rms_norm import strict_rms_norm
+
+    integration = _integration("vllm", IntegrationPlan.from_groups("G1"))
+    integration.record_group_hook(G1, "rmsnorm", "test.RMSNorm.forward")
+    x = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+    weight = torch.ones(4)
+
+    def forward(hidden):
+        return integration.execute_group(
+            G1,
+            "rmsnorm",
+            lambda: (strict_rms_norm(hidden, weight, eps=1e-6), hidden),
+            None,
+            backend="rlkernel.rms_norm.strict.v1",
+        )[0]
+
+    compiled = torch.compile(forward, fullgraph=True, backend=backend)
+    for count, hidden in enumerate((x, -x), start=1):
+        torch.testing.assert_close(compiled(hidden), strict_rms_norm(hidden, weight, eps=1e-6))
+        norm = integration.readback()["groups"]["G1"]["subpaths"]["rmsnorm"]
+        assert norm["call_count"] == count
+        assert norm["actual_backend"] == "rlkernel.rms_norm.strict.v1"
+    torch.testing.assert_close(forward(x), strict_rms_norm(x, weight, eps=1e-6))
+    assert integration.readback()["groups"]["G1"]["subpaths"]["rmsnorm"]["call_count"] == 3
+    integration.assert_groups_ready({G1: ("rmsnorm",)})
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+def test_affine_less_rmsnorm_rejection_preserves_reason(compiled, strict):
+    plan = IntegrationPlan.from_mode("strict") if strict else IntegrationPlan.from_groups("G1")
+    integration = _integration("vllm", plan)
+
+    class Norm:
+        weight = None
+        has_weight = False
+        variance_size_override = None
+
+        def forward_native(self, x, residual):
+            raise AssertionError("native is unavailable")
+
+    vrun._patch_qwen3_strict_model(
+        rms_norm_cls=Norm,
+        linear_method_cls=NS(apply=None),
+        attention_cls=type("Attention", (), {}),
+        integration=integration,
+        use_strict_projections=False,
+        deterministic_collectives=False,
+    )
+    norm = Norm()
+
+    def forward(x):
+        if strict:
+            return norm.forward_cuda(x) + 1
+
+        def reject():
+            raise UnsupportedGroupPath("strict RMSNorm requires an affine weight")
+
+        return integration.execute_group(G1, "rmsnorm", reject, None, backend="unused") + 1
+
+    run = torch.compile(forward, fullgraph=True, backend="eager") if compiled else forward
+    reason = "strict RMSNorm requires an affine weight"
+    guard = "strict route" if strict else "missing native callback"
+    with pytest.raises(RuntimeError, match=f"vllm G1.rmsnorm {guard}: {reason}"):
+        run(torch.ones(1, 4))
+    evidence = integration.readback()["groups"]["G1"]["subpaths"]["rmsnorm"]
+    assert evidence["fallback"] and evidence["fallback_reason"] == reason
+    assert evidence["call_count"] == 0
+
+
+@pytest.mark.parametrize("tp_world", [1, 2])
+def test_compiled_vllm_row_projection_records_collective(monkeypatch, tp_world):
+    from vllm.distributed import parallel_state
+
+    integration = _integration("vllm", IntegrationPlan.from_groups("G2,G5"))
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(vrun, "_vllm_cp_world", lambda: 1)
+    monkeypatch.setattr(vrun, "_RLK_O_PROJ_COLLECTIVE_BACKEND", None)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: NS(device_group=object()))
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world))
+    monkeypatch.setenv("RL_KERNEL_VLLM_CUDAGRAPH_MAX_CAPTURE_SIZE", "1")
+
+    class Method:
+        def apply(self, *_):
+            raise AssertionError("native GEMM executed")
+
+    class Row:
+        input_is_parallel = reduce_results = True
+        return_bias = skip_bias_add = False
+        tp_size, tp_rank = tp_world, 0
+        bias = None
+        weight = torch.eye(4)
+        quant_method = Method()
+
+        def forward(self, x):
+            assert self.tp_size == 1
+            return self.quant_method.apply(self, x)
+
+    class Attention:
+        def __init__(self):
+            self.qkv_proj = NS()
+            self.o_proj = Row()
+
+    collective = NS(
+        _handle=3,
+        backend_id="test_collective",
+        prepare_direct_staging_views=Mock(),
+        direct_staging_view=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(vrun, "collective_for_group", lambda _: collective)
+    monkeypatch.setattr(
+        vrun, "deterministic_all_reduce_inplace", lambda x, **_kwargs: x.mul_(tp_world)
+    )
+    vrun._patch_qwen3_strict_model(
+        rms_norm_cls=NS(forward_native=None),
+        linear_method_cls=Method,
+        attention_cls=Attention,
+        row_parallel_cls=Row,
+        det_gemm=NS(linear=lambda x, weight, *, out: x @ weight.T),
+        integration=integration,
+        use_strict_norm=False,
+    )
+
+    compiled = torch.compile(Attention().o_proj.forward, fullgraph=True, backend="eager")
+    for count in (1, 2):
+        x = torch.ones(1, 4)
+        torch.testing.assert_close(compiled(x), x * tp_world)
+        evidence = integration.readback()["groups"]["G5"]["subpaths"]["o_proj_collective"]
+        assert evidence["actual_backend"] == (
+            "none" if tp_world == 1 else "rlkernel.test_collective"
+        )
+        assert evidence["call_count"] == (0 if tp_world == 1 else count)
+        if tp_world == 1:
+            assert evidence["tp_world"] == evidence["cp_world"] == 1
 
 
 def test_compile_eager_records_relaxed_fallback_on_each_execution():
@@ -775,6 +917,162 @@ def _gloo_megatron_preflight(rank, rendezvous):
 def test_megatron_tp2_gloo_g4_preflight_with_no_tensors_on_one_rank(tmp_path):
     torch.multiprocessing.spawn(
         _gloo_megatron_preflight, args=((tmp_path / "gloo").as_uri(),), nprocs=2, join=True
+    )
+
+
+def _gloo_projection_preflight(rank, rendezvous, framework):
+    from datetime import timedelta
+
+    from vllm.distributed import parallel_state
+
+    timeout = timedelta(seconds=15)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timeout
+    )
+    try:
+        native_group = dist.new_group(backend="gloo", timeout=timeout)
+        staged_group = dist.new_group(backend="gloo", timeout=timeout)
+        assert native_group is not staged_group
+        local = torch.full((1, 4), rank + 1.0)
+        skewed = local if rank == 0 else local[0]
+        expected = torch.full_like(local, 3.0)
+        native_calls = []
+        staged_calls = []
+
+        def reduce(x, group, calls):
+            calls.append(group)
+            output = x.reshape(1, 4)
+            dist.all_reduce(output, group=group)
+            return output.view_as(x)
+
+        def staged(x):
+            return reduce(x, staged_group, staged_calls)
+
+        def gemm(x, weight, *, out=None):
+            output = x @ weight.T
+            return output if out is None else out.copy_(output)
+
+        for strict in (False, True):
+
+            class Linear:
+                input_is_parallel = reduce_results = return_bias = True
+                tp_size, tp_rank, tp_group = 2, rank, staged_group
+                bias = None
+                skip_bias_add = False
+                weight = torch.eye(4)
+
+                def apply(self, layer, x, bias=None):
+                    return x @ layer.weight.T
+
+                def _forward_impl(self, *_):
+                    raise AssertionError("unused Megatron projection")
+
+                def forward(self, x):
+                    return (
+                        reduce(self.quant_method.apply(self, x), native_group, native_calls),
+                        None,
+                    )
+
+            class Attention:
+                def __init__(self):
+                    self.qkv_proj = self.linear_qkv = Linear()
+                    self.o_proj = self.linear_proj = Linear()
+                    self.o_proj.quant_method = self.linear_qkv.quant_method = Linear()
+
+            plan = (
+                IntegrationPlan.from_mode("strict")
+                if strict
+                else IntegrationPlan.from_groups("G2,G5")
+            )
+            integration = _integration(framework, plan)
+            selected_gemm = Mock(side_effect=gemm)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "2")
+                if framework == "vllm":
+                    patch.setenv("RL_KERNEL_VLLM_CUDAGRAPH_MAX_CAPTURE_SIZE", "1")
+                    patch.setattr(torch.version, "hip", None)
+                    patch.setattr(vrun, "_vllm_cp_world", lambda: 1)
+                    patch.setattr(
+                        parallel_state,
+                        "get_tp_group",
+                        lambda: NS(device_group=staged_group, cpu_group=dist.group.WORLD),
+                    )
+                    collective = NS(
+                        group=staged_group,
+                        backend_id="test",
+                        _handle=9,
+                        prepare_direct_staging_views=Mock(),
+                        direct_staging_view=lambda *_a, **_kw: torch.empty_like(local),
+                    )
+                    patch.setattr(vrun, "collective_for_group", Mock(return_value=collective))
+                    patch.setattr(vrun, "deterministic_staging_reserve", Mock())
+                    patch.setattr(
+                        vrun, "deterministic_all_reduce_staged", lambda x, **_kw: staged(x)
+                    )
+                    vrun._patch_qwen3_strict_model(
+                        rms_norm_cls=NS(forward_native=None),
+                        linear_method_cls=Linear,
+                        attention_cls=Attention,
+                        row_parallel_cls=Linear,
+                        det_gemm=NS(linear=selected_gemm),
+                        integration=integration,
+                        use_strict_norm=False,
+                    )
+                    module = Attention()
+                    projections = {"o_proj": module.o_proj}
+                else:
+                    mrun._patch_strict_attention_projections(
+                        self_attention_cls=Attention,
+                        column_linear_cls=Linear,
+                        row_linear_cls=Linear,
+                        det_gemm=NS(linear=selected_gemm),
+                        copy_to_tp=staged,
+                        reduce_from_tp=staged,
+                        integration=integration,
+                        use_strict_norm=False,
+                    )
+                    module = Attention()
+                    projections = {"o_proj": module.linear_proj, "qkv_proj": module.linear_qkv}
+
+                for subpath, projection in projections.items():
+                    selected_gemm.reset_mock()
+                    native_calls.clear()
+                    staged_calls.clear()
+                    if framework == "vllm":
+                        reason = "projection requires matching hidden and weight dimensions"
+                    elif subpath == "o_proj":
+                        projection.input_is_parallel = rank == 0
+                        reason = "strict Attention output projection requires TP-sharded input"
+                    else:
+                        projection.gather_output = rank == 1
+                        reason = "strict Attention QKV does not support gathered column output"
+                    if strict:
+                        with pytest.raises(RuntimeError, match=reason):
+                            projection.forward(skewed)
+                    else:
+                        assert torch.equal(projection.forward(skewed)[0], expected.view_as(skewed))
+                    selected_gemm.assert_not_called()
+                    assert native_calls == ([] if strict else [native_group])
+                    assert not staged_calls
+                    readback = integration.readback()["groups"]["G2"]["subpaths"][subpath]
+                    assert readback["fallback"] and readback["fallback_reason"] == reason
+                    projection.input_is_parallel = True
+                    projection.gather_output = False
+                    assert torch.equal(projection.forward(local.clone())[0], expected)
+                    selected_gemm.assert_called_once()
+                    assert staged_calls == [staged_group]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("framework", ["vllm", "megatron"])
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo process-group backend")
+def test_tp2_projection_gloo_agrees_before_native_or_staged_collective(tmp_path, framework):
+    torch.multiprocessing.spawn(
+        _gloo_projection_preflight,
+        args=((tmp_path / "gloo").as_uri(), framework),
+        nprocs=2,
+        join=True,
     )
 
 

@@ -72,6 +72,24 @@ def _strict_attention_platform_contract(platform: str) -> tuple[str, str, str]:
     raise RuntimeError(f"unsupported strict Attention platform {platform!r}")
 
 
+def _fused_rms_norm_rejection(projection: Any, name: str, *, use_strict_norm: bool) -> str | None:
+    weight = getattr(projection, "layer_norm_weight", None)
+    if weight is None:
+        return None
+    if not isinstance(weight, torch.Tensor):
+        return f"{name}.layer_norm_weight must be a tensor"
+    normalization = getattr(projection, "normalization", None)
+    if normalization != "RMSNorm":
+        if use_strict_norm or normalization != "LayerNorm":
+            return f"strict {name} requires fused RMSNorm"
+        return None
+    if getattr(projection, "layer_norm_bias", None) is not None:
+        return f"strict {name} RMSNorm must be bias-free"
+    if use_strict_norm and bool(getattr(projection, "zero_centered_gamma", False)):
+        return f"strict {name} does not support zero-centered gamma"
+    return None
+
+
 def _fused_rms_norm_input(
     projection: Any,
     hidden_states: torch.Tensor,
@@ -85,11 +103,10 @@ def _fused_rms_norm_input(
     weight = getattr(projection, "layer_norm_weight", None)
     if weight is None:
         return hidden_states
-    if not isinstance(weight, torch.Tensor):
-        raise UnsupportedGroupPath(f"{name}.layer_norm_weight must be a tensor")
+    reason = _fused_rms_norm_rejection(projection, name, use_strict_norm=use_strict_norm)
+    if reason is not None:
+        raise UnsupportedGroupPath(reason)
     if getattr(projection, "normalization", None) != "RMSNorm":
-        if use_strict_norm or getattr(projection, "normalization", None) != "LayerNorm":
-            raise UnsupportedGroupPath(f"strict {name} requires fused RMSNorm")
         return torch.nn.functional.layer_norm(
             hidden_states,
             (hidden_states.size(-1),),
@@ -97,11 +114,7 @@ def _fused_rms_norm_input(
             getattr(projection, "layer_norm_bias", None),
             float(projection.eps),
         )
-    if getattr(projection, "layer_norm_bias", None) is not None:
-        raise UnsupportedGroupPath(f"strict {name} RMSNorm must be bias-free")
     if bool(getattr(projection, "zero_centered_gamma", False)):
-        if use_strict_norm:
-            raise UnsupportedGroupPath(f"strict {name} does not support zero-centered gamma")
         weight = weight + 1
     eps = float(projection.eps)
     from rl_engine.distributed.algorithms.canonical_cp import rms_norm

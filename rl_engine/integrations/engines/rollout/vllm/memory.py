@@ -5,6 +5,8 @@ import inspect
 import textwrap
 from functools import wraps
 
+from rl_engine.integrations.common.patching import set_patch_attribute
+
 
 def prepare_worker_ipc(worker):
     """Create resident IPC arenas before entering vLLM's offloadable pool."""
@@ -87,5 +89,5 @@ def patch_weight_pool(worker_class=None, prepare=None):
             return original(self, *args, **kwargs)
 
     load_model._rlk_weight_pool_fix = True
-    worker_class.load_model = load_model
+    set_patch_attribute(worker_class, "load_model", load_model)
     return True

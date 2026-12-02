@@ -11,7 +11,6 @@ import os
 import pathlib
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
-from contextvars import ContextVar
 from threading import Lock
 from types import MethodType
 from typing import Any
@@ -21,8 +20,14 @@ import torch
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
-from rl_engine.integrations.common.runtime import UnsupportedGroupPath
-from rl_engine.integrations.common.state import get_active_integration, set_active_integration
+from rl_engine.integrations.common.patching import patch_transaction
+from rl_engine.integrations.common.patching import set_patch_attribute as _set_patch_attribute
+from rl_engine.integrations.common.runtime import UnsupportedGroupPath, agree_group_preflight
+from rl_engine.integrations.common.state import (
+    clear_active_integration,
+    get_active_integration,
+    set_active_integration,
+)
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
     _MEGATRON_TP_OUTPUT_PROJECTION_COLLECTIVE_ATTR,
@@ -31,6 +36,7 @@ from rl_engine.integrations.engines.train.megatron.operators import (
     MegatronFFNOperator,
     MegatronLogpOperator,
     _fused_rms_norm_input,
+    _fused_rms_norm_rejection,
     _route_fused_rms_norm,
 )
 from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
@@ -51,24 +57,6 @@ _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_f
 
 
 _INSTALL_LOCK = Lock()
-_INSTALL_ROLLBACK: ContextVar[ExitStack | None] = ContextVar(
-    "megatron_install_rollback", default=None
-)
-
-
-def _set_patch_attribute(owner: Any, name: str, value: Any) -> None:
-    rollback = _INSTALL_ROLLBACK.get()
-    if rollback is None:
-        setattr(owner, name, value)
-        return
-    attributes = vars(owner)
-    if name in attributes:
-        original = attributes[name]
-        setattr(owner, name, value)
-        rollback.callback(setattr, owner, name, original)
-    else:
-        setattr(owner, name, value)
-        rollback.callback(delattr, owner, name)
 
 
 def _alignment_diagnostics_enabled() -> bool:
@@ -918,6 +906,7 @@ def _patch_strict_attention_projections(
                 tp_world=_tp_world_size(_module_tp_group(module)),
                 cp_world=_cp_world_size(),
                 backend=f"rlkernel.{_collective_backend_id(collective)}" if collective else "none",
+                dependency=output,
             )
         return output
 
@@ -935,22 +924,45 @@ def _patch_strict_attention_projections(
             getattr(config, "sequence_parallel", False)
         )
 
+    def qkv_rejection(
+        module: Any,
+        input_value: torch.Tensor,
+        weight: torch.Tensor | None = None,
+        runtime_gather_output: bool | None = None,
+    ) -> str | None:
+        gather_output = bool(getattr(module, "gather_output", False))
+        if runtime_gather_output is not None:
+            gather_output = bool(runtime_gather_output)
+        if gather_output:
+            return "strict Attention QKV does not support gathered column output"
+        selected_weight = getattr(module, "weight", None) if weight is None else weight
+        if not isinstance(selected_weight, torch.Tensor):
+            return "strict Attention QKV requires an allocated weight"
+        if integration is None:
+            return None
+        return projection_shape_rejection(input_value, selected_weight)
+
+    def projection_shape_rejection(input_value: torch.Tensor, weight: torch.Tensor) -> str | None:
+        if (
+            input_value.ndim == 0
+            or weight.ndim != 2
+            or input_value.size(-1) != weight.size(-1)
+            or input_value.dtype != weight.dtype
+        ):
+            return "strict Attention projection requires matching hidden and weight dimensions"
+        return None
+
     def local_qkv_forward(
         module: Any,
         input_value: torch.Tensor,
         weight: torch.Tensor | None = None,
         runtime_gather_output: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        gather_output = bool(getattr(module, "gather_output", False))
-        if runtime_gather_output is not None:
-            gather_output = bool(runtime_gather_output)
-        if gather_output:
-            raise UnsupportedGroupPath(
-                "strict Attention QKV does not support gathered column output"
-            )
-        selected_weight = getattr(module, "weight", None) if weight is None else weight
-        if not isinstance(selected_weight, torch.Tensor):
-            raise UnsupportedGroupPath("strict Attention QKV requires an allocated weight")
+        if integration is None:
+            reason = qkv_rejection(module, input_value, weight, runtime_gather_output)
+            if reason is not None:
+                raise UnsupportedGroupPath(reason)
+        selected_weight = module.weight if weight is None else weight
         core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
         copied = strict_tp_copy(module, core_attention, input_value)
         skip_bias_add = bool(getattr(module, "skip_bias_add", False))
@@ -963,21 +975,35 @@ def _patch_strict_attention_projections(
         )
         return output, getattr(module, "bias", None) if skip_bias_add else None
 
+    def row_rejection(module: Any, input_value: torch.Tensor, *, fused: bool = False) -> str | None:
+        if not fused and not bool(getattr(module, "input_is_parallel", False)):
+            return "strict Attention output projection requires TP-sharded input"
+        weight = getattr(module, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            return "strict Attention output projection requires an allocated weight"
+        if integration is None:
+            return None
+        reason = projection_shape_rejection(input_value, weight)
+        if reason is not None or not deterministic_collectives:
+            return reason
+        world = _tp_world_size(_module_tp_group(module))
+        canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(world)))
+        if canonical_tp < world or canonical_tp % world:
+            return "strict Attention output projection requires canonical TP divisible by TP size"
+        if input_value.size(-1) % (canonical_tp // world):
+            return "strict Attention output projection cannot form canonical TP chunks"
+        return None
+
     def local_projection_forward(
         module: Any,
         input_value: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not bool(getattr(module, "input_is_parallel", False)):
-            raise UnsupportedGroupPath(
-                "strict Attention output projection requires TP-sharded input"
-            )
-        weight = getattr(module, "weight", None)
-        if not isinstance(weight, torch.Tensor):
-            raise UnsupportedGroupPath(
-                "strict Attention output projection requires an allocated weight"
-            )
+        if integration is None:
+            reason = row_rejection(module, input_value)
+            if reason is not None:
+                raise UnsupportedGroupPath(reason)
         core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
-        output = deterministic_output_projection(module, input_value, weight, None)
+        output = deterministic_output_projection(module, input_value, module.weight, None)
         output = strict_tp_reduce(module, core_attention, output)
         skip_bias_add = bool(getattr(module, "skip_bias_add", False))
         bias = getattr(module, "bias", None)
@@ -1028,6 +1054,19 @@ def _patch_strict_attention_projections(
             )
         if hasattr(qkv, "layer_norm_weight"):
 
+            def te_qkv_rejection(module: Any, input_value: torch.Tensor) -> str | None:
+                reason = qkv_rejection(module, input_value)
+                if reason is not None:
+                    return reason
+                return _fused_rms_norm_rejection(
+                    module,
+                    "linear_qkv",
+                    use_strict_norm=use_strict_norm and integration.fail_on_fallback,
+                )
+
+            def te_row_rejection(module: Any, input_value: torch.Tensor) -> str | None:
+                return row_rejection(module, input_value, fused=True)
+
             def te_qkv_forward(module: Any, input_value: torch.Tensor) -> Any:
                 normalized = _route_fused_rms_norm(
                     module,
@@ -1054,14 +1093,18 @@ def _patch_strict_attention_projections(
 
             qkv_forward = te_qkv_forward
             o_proj_forward = te_projection_forward
+            validate_qkv = te_qkv_rejection
+            validate_row = te_row_rejection
         else:
             # Per-instance forwards bypass Megatron's arithmetic collectives.
             if integration is None:
                 qkv.allreduce_dgrad = False
             qkv_forward = local_qkv_forward
             o_proj_forward = local_projection_forward
+            validate_qkv = qkv_rejection
+            validate_row = row_rejection
 
-        def bind(module, subpath, forward):
+        def bind(module, subpath, forward, validate):
             native = getattr(module, "forward", None)
             if integration is None:
                 if callable(native) or hasattr(qkv, "layer_norm_weight"):
@@ -1071,26 +1114,47 @@ def _patch_strict_attention_projections(
                 return
 
             def selected(*forward_args, **forward_kwargs):
+                reason = (
+                    "projection does not support sequence parallelism"
+                    if sequence_parallel
+                    else validate(module, *forward_args, **forward_kwargs)
+                )
+                tp_group = _module_tp_group(module)
+                tp_world = _tp_world_size(tp_group)
+                if (
+                    tp_world > 1
+                    and not torch._dynamo.is_compiling()
+                    and torch.distributed.is_initialized()
+                    and not (
+                        torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
+                    )
+                ):
+                    try:
+                        agree_group_preflight(reason, tp_group, tp_world, share_reason=True)
+                    except UnsupportedGroupPath as exc:
+                        reason = str(exc)
+
                 def run():
-                    if sequence_parallel:
-                        raise UnsupportedGroupPath(
-                            "projection does not support sequence parallelism"
-                        )
+                    if reason is not None:
+                        raise UnsupportedGroupPath(reason)
                     return forward(module, *forward_args, **forward_kwargs)
+
+                def fallback():
+                    return native(*forward_args, **forward_kwargs)
 
                 return integration.execute_group(
                     G2,
                     subpath,
                     run,
-                    lambda: native(*forward_args, **forward_kwargs),
+                    fallback if reason is not None else None,
                     backend="rlkernel.det_gemm.projection.v1",
                     coupled_collective="o_proj_collective" if subpath == "o_proj" else None,
                 )
 
             module.forward = selected
 
-        bind(qkv, "qkv_proj", qkv_forward)
-        bind(projection, "o_proj", o_proj_forward)
+        bind(qkv, "qkv_proj", qkv_forward, validate_qkv)
+        bind(projection, "o_proj", o_proj_forward, validate_row)
 
     def column_forward_impl_wrapped(
         instance: Any,
@@ -1337,20 +1401,15 @@ def install_megatron_integration(
     ffn_classes: Iterable[type[Any]] | None = None,
 ) -> MegatronIntegration:
     """Install Attention, dense FFN and structural Logp routes in one actor."""
-    with _INSTALL_LOCK, ExitStack() as rollback:
-        token = _INSTALL_ROLLBACK.set(rollback)
-        try:
-            integration = _install_megatron_integration(plan, attention_classes, ffn_classes)
-            rollback.pop_all()
-            return integration
-        finally:
-            _INSTALL_ROLLBACK.reset(token)
+    with _INSTALL_LOCK, patch_transaction() as rollback:
+        return _install_megatron_integration(plan, attention_classes, ffn_classes, rollback)
 
 
 def _install_megatron_integration(
     plan: IntegrationPlan,
     attention_classes: Iterable[type[Any]] | None,
     ffn_classes: Iterable[type[Any]] | None,
+    rollback: ExitStack,
 ) -> MegatronIntegration:
     existing = get_active_integration("megatron")
     if existing is not None:
@@ -1366,7 +1425,8 @@ def _install_megatron_integration(
     logp = plan.uses_rl_kernel(G4, module="logp", target="training")
     norm = plan.group_enabled(G1) if grouped else g3 and ffn
     collectives = plan.group_enabled(G5) if grouped else True
-    integration = MegatronIntegration(plan, rl_kernel_operators={})
+    integration = MegatronIntegration(plan, rl_kernel_operators={}, defer_persistence=True)
+    rollback.callback(integration.disarm)
     evidence = integration if grouped else None
     if g3:
         integration.install_operator(
@@ -1461,6 +1521,8 @@ def _install_megatron_integration(
             "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
         )
     set_active_integration("megatron", integration)
+    rollback.callback(clear_active_integration, "megatron", expected=integration)
+    integration.activate()
     return integration
 
 

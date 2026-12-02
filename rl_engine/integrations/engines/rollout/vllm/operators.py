@@ -1286,7 +1286,7 @@ class VllmFFNOperator:
                 return "deterministic Qwen FFN requires unquantized weights"
         return None
 
-    def record_collective(self) -> None:
+    def record_collective(self, output: torch.Tensor) -> None:
         if self._integration is None or not self._deterministic_collectives:
             return
         if self._packed_inference_binding is not None and self._cp_world is not None:
@@ -1296,6 +1296,7 @@ class VllmFFNOperator:
                 tp_world=tp_world,
                 cp_world=self._cp_world,
                 backend=f"rlkernel.{backend}" if backend != "none" else "none",
+                dependency=output,
             )
 
     def _set_runtime_provenance(
@@ -1374,7 +1375,7 @@ class VllmFFNOperator:
                 sequence_parallel=False,
                 deterministic=True,
             )
-        self.record_collective()
+        self.record_collective(output)
         return output
 
 

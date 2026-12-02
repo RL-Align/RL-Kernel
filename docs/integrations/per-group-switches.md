@@ -52,6 +52,9 @@ counts, and fallback reasons by subpath. `assert_groups_ready()` checks the
 required subpaths after a workload runs. An unused subpath reports
 `unobserved`. A G5 collective can satisfy readiness with zero calls when
 the runtime explicitly confirms both TP and CP are 1.
+Compiled calls record executions when the graph runs. CUDA Graph capture
+records the calls made during capture. Raw CUDA Graph replay does not
+re-enter the host callbacks, so replay does not increment those counts.
 
 In relaxed mode, a supported native fallback records its reason and sets
 `deviated_from_preset`. A native FFN fallback also records the deviation on
@@ -67,8 +70,10 @@ group from the full Dense set is valid for G1, G3, G4, and G5. To isolate
 G2 with G5 disabled, compare `{G1,G2,G3,G4}` with `{G1,G3,G4}`. Report the
 G5-off condition with the result.
 
-Single-H200 acceptance covers BF16 operator routing on both adapters,
-four-way selected-token logp bitwise parity with an independent legacy
-checkout, and the real vLLM sampler's fallback behavior. TP=2 mock tests
-cover collective routing. Real TP=2/4 and CP=2 numerical parity and
-step-time measurements are pending multi-GPU validation.
+Single-H200 acceptance covers BF16 operator routing on both adapters and the
+real vLLM sampler's fallback behavior. Parity checks verify 0-bit parity for
+each framework's full chained decoder block against an independent
+`63235765` baseline, plus cross-framework 0-bit parity on the shared
+post-RoPE chain (unifying CUDA RoPE across frameworks is tracked separately).
+TP=2 mock and Gloo tests cover collective routing. Real TP=2/4 and CP=2
+numerical parity and step-time measurements are pending multi-GPU validation.
