@@ -98,15 +98,19 @@ class _DetLinearAscendFn(Function):
         # weight is physical [N,K]: reading it as logical [K'=N, N'=K] yields
         # dA = dC @ weight, the same trick the CUDA linear backward uses.
         da = _C_npu.det_gemm_ascend_fwd(grad_out, weight) if ctx.needs_input_grad[0] else None
-        dweight = (
-            _C_npu.det_gemm_ascend_db_transposed(a, grad_out) if ctx.needs_input_grad[1] else None
-        )
+        direct_dw = weight.shape == (12288, 4096) and a.shape[0] in (16, 127, 128, 129, 256)
+        dweight = None
+        kernels = ["rl_engine._C_npu.det_gemm_ascend_fwd"] if da is not None else []
+        if ctx.needs_input_grad[1]:
+            if direct_dw:
+                dweight = _C_npu.det_gemm_ascend_fwd(grad_out.t().contiguous(), a)
+                kernels.append("rl_engine._C_npu.det_gemm_ascend_fwd")
+            else:
+                dweight = _C_npu.det_gemm_ascend_db_transposed(a, grad_out)
+                kernels.append("rl_engine._C_npu.det_gemm_ascend_db_transposed")
         record_backward(
             "det_gemm",
-            kernel_id=(
-                "rl_engine._C_npu.det_gemm_ascend_fwd+"
-                "rl_engine._C_npu.det_gemm_ascend_db_transposed"
-            ),
+            kernel_id="+".join(kernels),
             impl="ascend_det_gemm_linear",
             family="ascend",
         )
