@@ -115,7 +115,9 @@ def _instrument(ops: hb.CandidateOps) -> None:
         ("gate", "gate"),
         ("swiglu", "swiglu"),
     ):
-        _label_calls(getattr(ops, attr), label)
+        op = getattr(ops, attr, None)  # the H3-Image bundle has no qk_norm or rope operator
+        if op is not None:
+            _label_calls(op, label)
 
 
 def _label_calls(op, label: str) -> None:
