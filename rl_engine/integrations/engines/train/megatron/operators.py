@@ -741,7 +741,7 @@ class MegatronLogpOperator:
     def provenance(self) -> Mapping[str, Any]:
         return dict(self._last_provenance)
 
-    def _group_preflight(self, request: Any, context: Any, logits: Any) -> int:
+    def _group_preflight(self, request: Any, context: Any) -> int:
         assert self._linear_logp is not None
         hidden = getattr(context, "hidden", None)
         projection = getattr(context, "projection", None)
@@ -769,10 +769,7 @@ class MegatronLogpOperator:
             )
         except ValueError as exc:
             reason = str(exc)
-        tensor = hidden if isinstance(hidden, torch.Tensor) else logits
-        if not isinstance(tensor, torch.Tensor):
-            raise UnsupportedGroupPath(reason or "Megatron linear_logp requires a tensor request")
-        agree_group_preflight(reason, tensor, group, world)
+        agree_group_preflight(reason, group, world)
         return world
 
     def __call__(self, request: Any) -> Any:
@@ -781,7 +778,7 @@ class MegatronLogpOperator:
         hidden = getattr(request, "hidden", None)
         if not isinstance(hidden, torch.Tensor):
             hidden = getattr(context, "hidden", None)
-        world = self._group_preflight(request, context, logits) if self._group_routing else 1
+        world = self._group_preflight(request, context) if self._group_routing else 1
         strict = self._group_routing or strict_contract_enabled()
         if isinstance(hidden, torch.Tensor):
             if self._linear_logp is None:

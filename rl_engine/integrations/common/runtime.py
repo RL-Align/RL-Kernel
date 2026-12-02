@@ -12,10 +12,12 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any
+from weakref import WeakValueDictionary
 
 import torch
 
@@ -40,12 +42,13 @@ class UnsupportedGroupPath(RuntimeError):
     """An unsupported route detected before side effects or with a reusable result."""
 
 
-def agree_group_preflight(
-    reason: str | None, tensor: torch.Tensor, process_group: Any, world_size: int
-) -> None:
+def agree_group_preflight(reason: str | None, process_group: Any, world_size: int) -> None:
     """Resolve rank-local validation before any operator collective or RNG draw."""
     if world_size > 1:
-        rejected = tensor.new_tensor(reason is not None, dtype=torch.int32)
+        backend_config = torch.distributed.get_backend_config(process_group)
+        devices = [entry.split(":", 1)[0] for entry in backend_config.split(",")]
+        device = "cpu" if "cpu" in devices else devices[0]
+        rejected = torch.tensor(reason is not None, dtype=torch.int32, device=device)
         torch.distributed.all_reduce(
             rejected, op=torch.distributed.ReduceOp.MAX, group=process_group
         )
@@ -53,6 +56,74 @@ def agree_group_preflight(
             reason = reason or "another TP rank rejected the operator contract"
     if reason is not None:
         raise UnsupportedGroupPath(reason)
+
+
+_COMPILED_INTEGRATIONS: WeakValueDictionary[int, FrameworkOperatorIntegration] = (
+    WeakValueDictionary()
+)
+_COMPILED_INTEGRATION_IDS = count()
+
+
+@torch.library.custom_op("rl_kernel::compiled_execution", mutates_args={"token"})
+def _compiled_execution(
+    token: torch.Tensor,
+    dependency: torch.Tensor | None,
+    integration_id: str,
+    route: str,
+    subpath: str,
+    backend: str,
+    tp_world: int,
+    cp_world: int,
+) -> None:
+    # The token keeps the callback in the graph. The result dependency orders it after the op.
+    integration = _COMPILED_INTEGRATIONS[integration_id]
+    if tp_world:
+        integration.record_collective_execution(
+            subpath, tp_world=tp_world, cp_world=cp_world, backend=backend
+        )
+    else:
+        integration.record_group_execution(OperatorGroup(route), subpath, backend)
+    token.fill_(0)
+
+
+@_compiled_execution.register_fake
+def _compiled_execution_fake(token, dependency, integration_id, route, subpath, backend, tp, cp):
+    return None
+
+
+@torch.library.custom_op("rl_kernel::compiled_fallback", mutates_args={"token"})
+def _compiled_fallback(
+    token: torch.Tensor,
+    dependency: torch.Tensor | None,
+    integration_id: int,
+    route: str,
+    subpath: str,
+    reason: str,
+    coupled_collective: str,
+    error: str,
+) -> None:
+    integration = _COMPILED_INTEGRATIONS[integration_id]
+    if error:
+        if route:
+            integration.record_group_execution(
+                OperatorGroup(route),
+                subpath,
+                f"{integration.framework}.production.{subpath}",
+                fallback_reason=reason,
+                executed=False,
+            )
+        else:
+            integration.record_fallback(subpath, f"operator provenance selected {reason}")
+        raise RuntimeError(error)
+    integration._record_group_fallback(OperatorGroup(route), subpath, reason, coupled_collective)
+    token.fill_(0)
+
+
+@_compiled_fallback.register_fake
+def _compiled_fallback_fake(
+    token, dependency, integration_id, route, subpath, reason, coupled_collective, error
+):
+    return None
 
 
 @dataclass
@@ -121,6 +192,9 @@ class FrameworkOperatorIntegration:
         self._defer_persist = defer_persist
         self._persistence_pid: int | None = None
         self._disarmed = False
+        self._compiled_id = next(_COMPILED_INTEGRATION_IDS)
+        self._compiled_fallback_token = torch.zeros((), dtype=torch.int64, device="cpu")
+        _COMPILED_INTEGRATIONS[self._compiled_id] = self
         if not defer_persist and os.getenv("RL_KERNEL_READBACK_DIR", "").strip():
             atexit.register(self._persist_readback)
 
@@ -222,22 +296,24 @@ class FrameworkOperatorIntegration:
         try:
             result = operator()
         except UnsupportedGroupPath as exc:
-            return self._fallback_group(group, subpath, native, exc, coupled_collective)
-        if torch._dynamo.is_compiling():
-            return result
+            return self._fallback_group(group, subpath, native, str(exc), coupled_collective)
+        compiling = torch._dynamo.is_compiling()
         provenance = _execution_provenance(
-            selected=provenance_source or operator, args=(), kwargs={}, result=result
+            selected=provenance_source or operator,
+            args=(),
+            kwargs={},
+            result=result,
+            infer_platform=not compiling,
         )
         if _contains_profile_only(provenance):
             return result
         if _contains_fallback(provenance):
-            reason = UnsupportedGroupPath(
-                f"operator reported fallback to {_actual_backend(provenance) or 'native'}"
-            )
-            # The operator has already performed work. Its provenance does not
-            # establish that re-running a native callback is safe.
-            return self._fallback_group(group, subpath, None, reason, coupled_collective)
-        self.record_group_execution(group, subpath, _actual_backend(provenance) or backend)
+            reason = f"operator reported fallback to {_actual_backend(provenance) or 'native'}"
+            # Provenance alone does not establish that a native retry is safe.
+            self._fallback_group(group, subpath, None, reason, coupled_collective)
+            return result
+        if not compiling:
+            self.record_group_execution(group, subpath, _actual_backend(provenance) or backend)
         return result
 
     def _fallback_group(
@@ -245,21 +321,68 @@ class FrameworkOperatorIntegration:
         group: OperatorGroup,
         subpath: str,
         native: Callable[[], Any] | None,
-        error: UnsupportedGroupPath,
+        reason: str,
         coupled_collective: str | None,
     ) -> Any:
-        reason = str(error) or type(error).__name__
-        backend = f"{self.framework}.production.{subpath}"
+        reason = reason or "UnsupportedGroupPath"
         if self.fail_on_fallback or native is None:
-            self.record_group_execution(
-                group, subpath, backend, fallback_reason=reason, executed=False
-            )
             guard = "strict route" if self.fail_on_fallback else "missing native callback"
-            raise RuntimeError(
-                f"{self.framework} {group.value}.{subpath} {guard}: {reason}"
-            ) from error
+            error = f"{self.framework} {group.value}.{subpath} {guard}: {reason}"
+            if torch._dynamo.is_compiling():
+                self._compiled_fallback(group.value, subpath, reason, error=error)
+                return None
+            self.record_group_execution(
+                group,
+                subpath,
+                f"{self.framework}.production.{subpath}",
+                fallback_reason=reason,
+                executed=False,
+            )
+            raise RuntimeError(error)
         result = native()
-        self.record_group_execution(group, subpath, backend, fallback_reason=reason)
+        if torch._dynamo.is_compiling():
+            first_output = result[0] if isinstance(result, tuple) and result else result
+            self._compiled_fallback(
+                group.value,
+                subpath,
+                reason,
+                coupled_collective,
+                dependency=first_output if isinstance(first_output, torch.Tensor) else None,
+            )
+        else:
+            self._record_group_fallback(group, subpath, reason, coupled_collective)
+        return result
+
+    def _compiled_fallback(
+        self,
+        route: str,
+        subpath: str,
+        reason: str,
+        coupled_collective: str | None = None,
+        *,
+        error: str = "",
+        dependency: torch.Tensor | None = None,
+    ) -> None:
+        # An input mutation keeps the callback in the full graph even when
+        # the caller discards the operator result. The dependency orders it
+        # after the native tensor computation without a device synchronization.
+        _compiled_fallback(
+            self._compiled_fallback_token,
+            dependency,
+            self._compiled_id,
+            route,
+            subpath,
+            reason,
+            coupled_collective or "",
+            error,
+        )
+
+    def _record_group_fallback(
+        self, group: OperatorGroup, subpath: str, reason: str, coupled_collective: str | None
+    ) -> None:
+        self.record_group_execution(
+            group, subpath, f"{self.framework}.production.{subpath}", fallback_reason=reason
+        )
         if coupled_collective and self.plan.group_enabled(OperatorGroup.G5):
             self.record_group_execution(
                 OperatorGroup.G5,
@@ -267,7 +390,6 @@ class FrameworkOperatorIntegration:
                 f"{self.framework}.production.{coupled_collective}",
                 fallback_reason=f"{group.value}.{subpath}: {reason}",
             )
-        return result
 
     def install_operator(self, module: str, operator: Callable[..., Any]) -> None:
         normalized = module.strip().lower()
@@ -389,6 +511,19 @@ class FrameworkOperatorIntegration:
         # the non-compiled execution path while keeping the selected operator
         # inside the captured graph.
         if torch._dynamo.is_compiling():
+            if implementation is Implementation.RL_KERNEL:
+                provenance = _execution_provenance(
+                    selected=selected, args=args, kwargs=kwargs, result=result, infer_platform=False
+                )
+                if not _contains_profile_only(provenance) and _contains_fallback(provenance):
+                    actual = _actual_backend(provenance) or "native"
+                    self._compiled_fallback(
+                        "",
+                        normalized,
+                        actual,
+                        error=f"{self.framework} {normalized} strict RL-Kernel route reported "
+                        f"fallback to {actual}",
+                    )
             return result
         raw_provenance = getattr(selected, "provenance", {})
         if _contains_profile_only(raw_provenance):
@@ -768,6 +903,7 @@ def _execution_provenance(
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     result: Any,
+    infer_platform: bool = True,
 ) -> dict[str, Any]:
     """Capture backend evidence from the callable, result, and real tensors."""
 
@@ -779,7 +915,7 @@ def _execution_provenance(
             provenance.update(result_provenance)
         else:
             provenance.setdefault("result", dict(result_provenance))
-    if _runtime_platform(provenance) is None:
+    if infer_platform and _runtime_platform(provenance) is None:
         inferred = _infer_runtime_platform((args, kwargs, result))
         if inferred is not None:
             provenance["runtime_platform"] = inferred

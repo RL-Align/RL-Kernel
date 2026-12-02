@@ -9,6 +9,7 @@ import importlib
 import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -29,7 +30,7 @@ def _fixed_inputs():
     return rand(ROWS, HIDDEN), rand(VOCAB, HIDDEN), rand
 
 
-def _sampling_metadata(*, greedy=True, seed=0):
+def _sampling_metadata(*, greedy=True, seed=0, tokens=None):
     from vllm.v1.sample.logits_processor import LogitsProcessors
     from vllm.v1.sample.metadata import SamplingMetadata
 
@@ -40,6 +41,10 @@ def _sampling_metadata(*, greedy=True, seed=0):
             index: torch.Generator(device="cuda").manual_seed(seed + index) for index in range(ROWS)
         }
     )
+    allowed_mask = None
+    if tokens is not None:
+        allowed_mask = torch.ones(ROWS, VOCAB, device=tokens.device, dtype=torch.bool)
+        allowed_mask.scatter_(1, tokens[:, None], False)
     return SamplingMetadata(
         temperature=None if greedy else torch.ones(ROWS, device="cuda"),
         all_greedy=greedy,
@@ -54,7 +59,7 @@ def _sampling_metadata(*, greedy=True, seed=0):
         presence_penalties=torch.empty(0, device="cuda"),
         repetition_penalties=torch.empty(0, device="cuda"),
         output_token_ids=[[] for _ in range(ROWS)],
-        allowed_token_ids_mask=None,
+        allowed_token_ids_mask=allowed_mask,
         bad_words_token_ids={},
         logitsprocs=LogitsProcessors(),
     )
@@ -118,25 +123,10 @@ def _lm_head_embedding_class():
 
 
 def _baseline_main(worktree, output, rendezvous):
-    from vllm.v1.sample.sampler import Sampler
-
     import rl_engine
     from rl_engine.backends.extension import _C
-    from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
     from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
-    from rl_engine.integrations.engines.rollout.vllm.operators import VllmLogpOperator
-    from rl_engine.integrations.engines.rollout.vllm.runtime import (
-        _STRICT_PROJECTION_MARKER,
-        _patch_strict_lm_head_linear,
-    )
     from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
-    from rl_engine.integrations.engines.train.megatron.operators import MegatronLogpOperator
-    from rl_engine.integrations.engines.train.megatron.runtime import (
-        _patch_strict_logp_output_layer,
-    )
-    from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
-        _provider_impl,
-    )
     from rl_engine.runtime.plan import IntegrationPlan
 
     assert Path(rl_engine.__file__).resolve().is_relative_to(worktree)
@@ -144,43 +134,22 @@ def _baseline_main(worktree, output, rendezvous):
     dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=0, world_size=1)
     try:
         with torch.no_grad():
-            hidden, weight, _ = _fixed_inputs()
             plan = IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R", logp="R/R")
-            train = MegatronIntegration(
-                plan,
-                rl_kernel_operators={
-                    "logp": MegatronLogpOperator(_provider_impl, linear_logp=LinearLogpWrapper()),
-                },
-            )
-            rollout = VllmIntegration(
-                plan,
-                rl_kernel_operators={
-                    "logp": VllmLogpOperator(Sampler.forward, strict_linear_logp=True),
-                },
-            )
-            output_cls = _lm_head_class(weight)
-            _patch_strict_logp_output_layer(output_cls)
-            meg_logits, _ = output_cls().forward(hidden)
-            embedding_cls = _lm_head_embedding_class()
-            _patch_strict_lm_head_linear(linear_method_cls=embedding_cls)
-            layer = NS(weight=weight, **{_STRICT_PROJECTION_MARKER: "lm_head"})
-            rollout_logits = embedding_cls().apply(layer, hidden)
-            _publish(hidden, weight)
-            sample = rollout.execute(
-                "logp", Sampler.forward, Sampler(), rollout_logits, _sampling_metadata()
-            )
-            token_ids = sample.sampled_token_ids.flatten().long()
-            training = train.execute(
-                "logp", lambda *_: None, _meg_request(hidden, weight, meg_logits, token_ids)
-            )
-            torch.save(
-                {
-                    "tokens": token_ids.cpu(),
-                    "megatron": _bits(training.logp),
-                    "vllm": _bits(sample.logprobs_tensors.logprobs[:, 0]),
-                },
-                output,
-            )
+            results = {}
+            for framework, adapter in (
+                ("megatron", MegatronIntegration),
+                ("vllm", VllmIntegration),
+            ):
+                with pytest.MonkeyPatch.context() as patch:
+                    integration = adapter(plan, rl_kernel_operators={})
+                    hidden, weight, rand = _fixed_inputs()
+                    qkv, finish = _decoder_block(
+                        framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, patch
+                    )
+                    _, results[framework] = _exercise_logp(
+                        framework, integration, finish(*qkv), weight, patch, tokens=_fixed_tokens()
+                    )
+            torch.save(results, output)
     finally:
         dist.destroy_process_group()
 
@@ -224,6 +193,7 @@ def independent_baseline(h200):
         assert git("rev-parse", "HEAD", cwd=worktree).startswith(BASE)
         assert git("status", "--porcelain", cwd=worktree) == ""
         env = dict(os.environ, PYTHONPATH=str(worktree), PYTHONDONTWRITEBYTECODE="1")
+        env["RL_KERNEL_MODE"] = "strict"
         subprocess.run(
             [
                 sys.executable,
@@ -260,24 +230,20 @@ class _MegatronLinear:
         return self._forward_impl(hidden, self.weight), None
 
 
-class _MegatronAttention:
-    def __init__(self, qkv, output):
-        self.linear_qkv = _MegatronLinear(qkv)
-        self.linear_proj = _MegatronLinear(output)
+def _decoder_block(framework, selected, integration, hidden, rand, monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 
-
-def _exercise_compute(framework, selected, integration, hidden, rand, monkeypatch):
     from rl_engine.integrations.engines.rollout.vllm import operators as vops
     from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
     from rl_engine.integrations.engines.train.megatron import operators as mops
     from rl_engine.integrations.engines.train.megatron import runtime as mrun
-    from rl_engine.runtime.groups import OperatorGroup
 
-    g1, g2, g3, _, g5, _, _ = OperatorGroup
+    grouped = getattr(integration.plan, "uses_group_routing", False)
+    route = {"integration": integration} if grouped else {}
+    collective = dict(route, deterministic_collectives="G5" in selected) if grouped else {}
+    norm_gate = dict(collective, use_strict_norm="G1" in selected) if grouped else {}
     train = framework == "megatron"
-    monkeypatch.setattr(mrun, "_cp_world_size", lambda: 1)
-    monkeypatch.setattr(vrun, "_vllm_cp_world", lambda: 1)
-    monkeypatch.setattr(vops, "_vllm_cp_world", lambda: 1)
     monkeypatch.setattr(vops, "_vllm_tp_coordinates", lambda: (1, 0, None))
     state = NS(
         get_context_parallel_world_size=lambda: 1,
@@ -286,12 +252,17 @@ def _exercise_compute(framework, selected, integration, hidden, rand, monkeypatc
         get_tensor_model_parallel_rank=lambda: 0,
     )
     monkeypatch.setattr(mops, "_megatron_parallel_state", lambda: state)
+    if grouped:
+        monkeypatch.setattr(vrun, "_vllm_cp_world", lambda: 1)
+        monkeypatch.setattr(vops, "_vllm_cp_world", lambda: 1)
+        monkeypatch.setattr(mrun, "_cp_world_size", lambda: 1)
+        monkeypatch.setattr(vrun, "_RLK_O_PROJ_COLLECTIVE_BACKEND", None)
 
     class Norm:
         has_weight = True
         variance_size_override = None
         variance_epsilon = eps = 1e-6
-        weight = torch.ones(HIDDEN, device="cuda", dtype=torch.bfloat16)
+        weight = 1 + rand(HIDDEN)
 
         def forward(self, x):
             return torch.nn.functional.rms_norm(x, (HIDDEN,), self.weight, self.eps)
@@ -299,21 +270,8 @@ def _exercise_compute(framework, selected, integration, hidden, rand, monkeypatc
         def forward_native(self, x, residual=None):
             return self.forward(x)
 
-    class Rotary:
-        is_neox_style = True
-
-        def forward_cuda(self, pos, q, k):
-            from vllm import _custom_ops as ops
-
-            cos_sin = torch.cat(
-                (
-                    torch.ones(ROWS, HIDDEN // 2, device="cuda"),
-                    torch.zeros(ROWS, HIDDEN // 2, device="cuda"),
-                ),
-                dim=-1,
-            )
-            ops.rotary_embedding(pos, q, k, HIDDEN, cos_sin.to(q.dtype), True)
-            return q, k
+    class Rotary(RotaryEmbedding):
+        pass
 
     class LinearMethod:
         def apply(self, layer, x, bias=None):
@@ -331,63 +289,85 @@ def _exercise_compute(framework, selected, integration, hidden, rand, monkeypatc
             self.o_proj = RolloutRow()
             self.o_proj.weight = output
 
-    class TrainAttention(_MegatronAttention):
+    class MegatronLinear(_MegatronLinear):
         pass
 
-    class TrainNorm(Norm):
-        pass
+    class TrainAttention:
+        def __init__(self, qkv, output):
+            self.linear_qkv = MegatronLinear(qkv)
+            self.linear_proj = MegatronLinear(output)
 
-    if train and g1 in selected:
-        mrun._patch_strict_te_rms_norm(TrainNorm, integration=integration)
-        attention_module = importlib.import_module("megatron.core.transformer.attention")
-        original = attention_module.apply_rotary_pos_emb
-        monkeypatch.setattr(attention_module, "apply_rotary_pos_emb", original)
-        mrun._patch_strict_rocm_rope(integration)
-        config = NS(apply_rope_fusion=False, rotary_interleaved=False, multi_latent_attention=False)
-        rope_group = NS(size=lambda: 1, rank=lambda: 0)
-        try:
-            attention_module.apply_rotary_pos_emb(
-                hidden.reshape(ROWS, 1, 1, HIDDEN),
-                rand(ROWS, 1, 1, HIDDEN).float(),
-                config,
-                cp_group=rope_group,
+    if train:
+        if "G1" in selected:
+            mrun._patch_strict_te_rms_norm(Norm, **route)
+            attention_module = importlib.import_module("megatron.core.transformer.attention")
+            if grouped:
+                monkeypatch.setattr(
+                    attention_module, "apply_rotary_pos_emb", attention_module.apply_rotary_pos_emb
+                )
+                mrun._patch_strict_rocm_rope(integration)
+                delattr(attention_module, mrun._STRICT_ROCM_ROPE_PATCH_MARKER)
+        if "G2" in selected:
+            mrun._patch_strict_attention_projections(
+                self_attention_cls=TrainAttention,
+                column_linear_cls=MegatronLinear,
+                row_linear_cls=MegatronLinear,
+                **norm_gate,
             )
-        finally:
-            delattr(attention_module, mrun._STRICT_ROCM_ROPE_PATCH_MARKER)
-        assert TrainNorm().forward(hidden).shape == hidden.shape
-    if train and g2 in selected:
-        mrun._patch_strict_attention_projections(
-            self_attention_cls=TrainAttention,
-            column_linear_cls=_MegatronLinear,
-            row_linear_cls=_MegatronLinear,
-            integration=integration,
-            use_strict_norm=g1 in selected,
-            deterministic_collectives=g5 in selected,
-        )
         model = TrainAttention(rand(3 * HIDDEN, HIDDEN), rand(HIDDEN, HIDDEN))
-        assert model.linear_qkv.forward(hidden)[0].shape == (ROWS, 3 * HIDDEN)
-        assert model.linear_proj.forward(hidden)[0].shape == hidden.shape
-    if not train and (g1 in selected or g2 in selected):
-        vrun._patch_qwen3_strict_model(
-            rms_norm_cls=Norm,
-            rotary_cls=Rotary,
-            linear_method_cls=LinearMethod,
-            attention_cls=RolloutAttention,
-            row_parallel_cls=RolloutRow,
-            integration=integration,
-            use_strict_norm=g1 in selected,
-            use_strict_projections=g2 in selected,
-            deterministic_collectives=g5 in selected,
-        )
-        if g1 in selected:
-            assert Norm().forward_cuda(hidden).shape == hidden.shape
-            Rotary().forward_cuda(torch.arange(ROWS, device="cuda"), hidden.clone(), hidden.clone())
-        if g2 in selected:
-            model = RolloutAttention(rand(3 * HIDDEN, HIDDEN), rand(HIDDEN, HIDDEN))
-            assert LinearMethod().apply(model.qkv_proj, hidden).shape == (ROWS, 3 * HIDDEN)
-            assert model.o_proj.forward(hidden)[0].shape == hidden.shape
-    if g2 in selected:
-        gate_up, down = rand(2 * HIDDEN, HIDDEN), rand(HIDDEN, HIDDEN)
+        norm = Norm().forward
+        qkv_project = lambda x: model.linear_qkv.forward(x)[0]  # noqa: E731
+        o_project = lambda x: model.linear_proj.forward(x)[0]  # noqa: E731
+    else:
+        if "G1" in selected or "G2" in selected:
+            vrun._patch_qwen3_strict_model(
+                rms_norm_cls=Norm,
+                rotary_cls=Rotary,
+                linear_method_cls=LinearMethod,
+                attention_cls=RolloutAttention,
+                row_parallel_cls=RolloutRow,
+                **(dict(norm_gate, use_strict_projections="G2" in selected) if grouped else {}),
+            )
+        model = RolloutAttention(rand(3 * HIDDEN, HIDDEN), rand(HIDDEN, HIDDEN))
+        norm = Norm().forward_cuda if "G1" in selected else Norm().forward_native
+        qkv_project = lambda x: LinearMethod().apply(model.qkv_proj, x)  # noqa: E731
+        o_project = lambda x: model.o_proj.forward(x)[0]  # noqa: E731
+
+    normalized = norm(hidden) if "G1" in selected else hidden
+    qkv = qkv_project(normalized)
+    query, key, value = (x.contiguous().reshape(ROWS, 1, HIDDEN) for x in qkv.chunk(3, dim=-1))
+    if "G1" in selected:
+        positions = torch.arange(ROWS, device="cuda")
+        base = 10000.0
+        if train:
+            rotary_dim = torch.arange(0, HIDDEN, 2, device="cuda", dtype=torch.float32)
+            angles = positions.float()[:, None] * base ** (-rotary_dim[None, :] / HIDDEN)
+            freqs = torch.cat((angles, angles), dim=-1)[:, None, None, :]
+            config = NS(
+                apply_rope_fusion=False, rotary_interleaved=False, multi_latent_attention=False
+            )
+            rope_group = NS(size=lambda: 1, rank=lambda: 0)
+            query, key = (
+                attention_module.apply_rotary_pos_emb(
+                    x.unsqueeze(1), freqs, config, cp_group=rope_group
+                ).squeeze(1)
+                for x in (query, key)
+            )
+        else:
+            with set_current_vllm_config(VllmConfig()):
+                rope = Rotary(HIDDEN, HIDDEN, ROWS, base, True, torch.bfloat16).cuda()
+            query, key = rope.forward_cuda(positions, query, key)
+
+    def native(*_):
+        raise AssertionError("native operator executed")
+
+    if "G3" in selected:
+        operator = mops.MegatronAttentionOperator() if train else vops.VllmAttentionOperator()
+        integration.install_operator("attention", operator)
+        integration.record_installed_hook("attention", f"{type(operator).__name__}.__call__")
+
+    gate_up, down = rand(2 * HIDDEN, HIDDEN), rand(HIDDEN, HIDDEN)
+    if "G2" in selected:
         if train:
 
             class MLP:
@@ -395,65 +375,70 @@ def _exercise_compute(framework, selected, integration, hidden, rand, monkeypatc
                 linear_fc1 = NS(weight=gate_up)
                 linear_fc2 = NS(weight=down)
                 tp_group = None
+                forward = native
 
-                def forward(self, x):
-                    raise AssertionError("native FFN executed")
-
-            operator = mops.MegatronFFNOperator(
-                use_strict_norm=g1 in selected,
-                deterministic_collectives=g5 in selected,
-                integration=integration,
-            )
-            integration.install_operator("ffn", operator)
+            integration.install_operator("ffn", mops.MegatronFFNOperator(**norm_gate))
             mrun._patch_forward(MLP, integration=integration, module="ffn")
             integration.record_installed_hook("ffn", "MLP.forward")
-            if g5 in selected:
-                integration.record_group_hook(g5, "ffn_collective", "MLP.forward")
-            assert MLP().forward(hidden)[0].shape == hidden.shape
+            if grouped and "G5" in selected:
+                integration.record_group_hook(mrun.G5, "ffn_collective", "MLP.forward")
+            mlp = MLP()
+
+            def ffn(x):
+                return mlp.forward(x)[0]
+
         else:
             from vllm.model_executor.models import qwen2
 
             class MLP:
                 gate_up_proj = NS(weight=gate_up)
                 down_proj = NS(weight=down)
-
-                def forward(self, x):
-                    raise AssertionError("native FFN executed")
+                forward = native
 
             monkeypatch.setattr(qwen2, "Qwen2MLP", MLP)
             vrun._patch_qwen_ffn(integration)
-            assert MLP().forward(hidden).shape == hidden.shape
-    if g3 in selected:
-        query = rand(ROWS, 1, HIDDEN)
-        key = rand(ROWS, 1, HIDDEN)
-        value = rand(ROWS, 1, HIDDEN)
+            ffn = MLP().forward
 
-        def native(*_):
-            raise AssertionError("native attention executed")
-
-        if train:
-            operator = mops.MegatronAttentionOperator()
-            args = (NS(), query.unsqueeze(1), key.unsqueeze(1), value.unsqueeze(1), None)
+    def finish(q, k, v, *, zero_ffn=False):
+        if "G3" in selected:
+            if train:
+                args = (NS(), q.unsqueeze(1), k.unsqueeze(1), v.unsqueeze(1), None)
+            else:
+                cache = torch.zeros((2, 1, 16, 1, HIDDEN), device=v.device, dtype=v.dtype)
+                cache[0, 0, :ROWS] = k
+                cache[1, 0, :ROWS] = v
+                metadata = NS(
+                    block_table=torch.tensor([[0]], device="cuda", dtype=torch.int32),
+                    query_start_loc=torch.tensor([0, ROWS], device="cuda", dtype=torch.int32),
+                    seq_lens=torch.tensor([ROWS], device="cuda", dtype=torch.int32),
+                    num_actual_tokens=ROWS,
+                    max_seq_len=ROWS,
+                )
+                impl = NS(head_size=HIDDEN, num_heads=1, num_kv_heads=1, scale=HIDDEN**-0.5)
+                args = (impl, object(), q, k, v, cache, metadata)
+            attn_output = integration.execute("attention", native, *args).reshape_as(hidden)
         else:
-            operator = vops.VllmAttentionOperator()
-            cache = rand(2, 1, 16, 1, HIDDEN)
-            cache[0, 0, :ROWS] = key
-            cache[1, 0, :ROWS] = value
-            metadata = NS(
-                block_table=torch.tensor([[0]], device="cuda", dtype=torch.int32),
-                query_start_loc=torch.tensor([0, ROWS], device="cuda", dtype=torch.int32),
-                seq_lens=torch.tensor([ROWS], device="cuda", dtype=torch.int32),
-                num_actual_tokens=ROWS,
-                max_seq_len=ROWS,
-            )
-            impl = NS(head_size=HIDDEN, num_heads=1, num_kv_heads=1, scale=HIDDEN**-0.5)
-            args = (impl, object(), query, key, value, cache, metadata)
-        integration.install_operator("attention", operator)
-        integration.record_installed_hook("attention", f"{type(operator).__name__}.__call__")
-        assert integration.execute("attention", native, *args).numel() == hidden.numel()
+            attn_output = v.reshape_as(hidden)
+        projected = o_project(attn_output)
+        residual = hidden + projected
+        ffn_input = norm(residual) if "G1" in selected else residual
+        if "G2" not in selected:
+            return ffn_input
+        ffn_output = ffn(ffn_input)
+        return residual + (torch.zeros_like(ffn_output) if zero_ffn else ffn_output)
+
+    return (query, key, value), finish
 
 
-def _exercise_logp(framework, integration, hidden, weight, monkeypatch):
+def _fixed_tokens():
+    return torch.tensor([8, 72, 87, 200], device="cuda")
+
+
+def _unexpected_native(*_):
+    raise AssertionError("native logp executed")
+
+
+def _exercise_logp(framework, integration, hidden, weight, monkeypatch, *, tokens=None):
     from vllm.v1.sample.sampler import Sampler
 
     from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
@@ -464,46 +449,47 @@ def _exercise_logp(framework, integration, hidden, weight, monkeypatch):
     from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import (
         _provider_impl,
     )
-    from rl_engine.runtime.groups import OperatorGroup
 
-    g5 = integration.plan.group_enabled(OperatorGroup.G5)
-    if g5:
-        integration.record_group_hook(OperatorGroup.G5, "logp_collective", "vocab collective")
+    grouped = getattr(integration.plan, "uses_group_routing", False)
+    g5 = not grouped or integration.plan.group_enabled("G5")
+    route = {"integration": integration} if grouped else {}
+    collective = dict(route, deterministic_collectives=g5) if grouped else {}
+    linear_logp = {"deterministic_collectives": g5} if grouped else {}
+    if grouped and g5:
+        integration.record_group_hook(mrun.G5, "logp_collective", "vocab collective")
     integration.record_installed_hook("logp", f"{framework}.selected_logp")
     if framework == "megatron":
         output_cls = _lm_head_class(weight)
-        mrun._patch_strict_logp_output_layer(
-            output_cls,
-            integration=integration,
-            deterministic_collectives=g5,
-        )
+        mrun._patch_strict_logp_output_layer(output_cls, **collective)
         logits, _ = output_cls().forward(hidden)
-        tokens = logits.argmax(dim=1)
+        if tokens is None:
+            tokens = logits.argmax(dim=1)
         operator = mops.MegatronLogpOperator(
             _provider_impl,
-            linear_logp=LinearLogpWrapper(deterministic_collectives=g5),
-            integration=integration,
-            group_routing=True,
+            linear_logp=LinearLogpWrapper(**linear_logp),
+            **(dict(route, group_routing=True) if grouped else {}),
         )
         integration.install_operator("logp", operator)
         request = _meg_request(hidden, weight, logits, tokens)
-        return tokens.cpu(), _bits(integration.execute("logp", None, request).logp)
+        return tokens.cpu(), _bits(integration.execute("logp", _unexpected_native, request).logp)
     embedding_cls = _lm_head_embedding_class()
-    vrun._patch_strict_lm_head_linear(linear_method_cls=embedding_cls, integration=integration)
+    vrun._patch_strict_lm_head_linear(linear_method_cls=embedding_cls, **route)
     layer = NS(weight=weight, **{vrun._STRICT_PROJECTION_MARKER: "lm_head"})
     logits = embedding_cls().apply(layer, hidden)
-    monkeypatch.setattr(vops, "_vllm_cp_world", lambda: 1)
-    operator = vops.VllmLogpOperator(
-        Sampler.forward,
-        strict_linear_logp=True,
-        deterministic_collectives=g5,
-        integration=integration,
-    )
+    if grouped:
+        monkeypatch.setattr(vops, "_vllm_cp_world", lambda: 1)
+    operator = vops.VllmLogpOperator(Sampler.forward, strict_linear_logp=True, **collective)
     _publish(hidden, weight)
-    output = operator(Sampler(), logits, _sampling_metadata())
-    return output.sampled_token_ids.flatten().long().cpu(), _bits(
-        output.logprobs_tensors.logprobs[:, 0]
-    )
+    args = (Sampler(), logits, _sampling_metadata(tokens=tokens))
+    if grouped:
+        output = operator(*args)
+    else:
+        integration.install_operator("logp", operator)
+        output = integration.execute("logp", Sampler.forward, *args)
+    sampled_tokens = output.sampled_token_ids.flatten().long()
+    if tokens is not None:
+        torch.testing.assert_close(sampled_tokens, tokens, rtol=0, atol=0)
+    return sampled_tokens.cpu(), _bits(output.logprobs_tensors.logprobs[:, 0])
 
 
 @pytest.mark.parametrize("framework", ["megatron", "vllm"])
@@ -521,9 +507,8 @@ def test_independent_gpu_groups(h200, monkeypatch, group, framework):
         rl_kernel_operators={},
     )
     hidden, weight, rand = _fixed_inputs()
-    _exercise_compute(
-        framework, plan.group_plan.enabled_groups, integration, hidden, rand, monkeypatch
-    )
+    qkv, finish = _decoder_block(framework, {group}, integration, hidden, rand, monkeypatch)
+    assert finish(*qkv).shape == hidden.shape
     if group == "G4":
         _exercise_logp(framework, integration, hidden, weight, monkeypatch)
     integration.assert_groups_ready()
@@ -535,32 +520,40 @@ def test_independent_gpu_groups(h200, monkeypatch, group, framework):
     )
 
 
+def _assert_bitwise(actual, expected):
+    mismatches = int((actual != expected).sum())
+    assert mismatches == 0, f"{mismatches} selected logp bit-pattern mismatches"
+
+
 @torch.no_grad()
-def test_four_way_legacy_bitwise_parity(h200, independent_baseline, monkeypatch):
+def test_chained_decoder_block_bitwise_parity(h200, independent_baseline, monkeypatch):
     from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
     from rl_engine.runtime.plan import IntegrationPlan
 
-    plan = IntegrationPlan.from_mode("strict")
-    values = {
-        "63235765 Megatron R/R": independent_baseline["megatron"],
-        "63235765 vLLM R/R": independent_baseline["vllm"],
-    }
+    megatron_logp = megatron_qkv = None
     for framework in ("megatron", "vllm"):
         with monkeypatch.context() as patch:
             integration = FrameworkOperatorIntegration(
                 framework=framework,
                 target="training" if framework == "megatron" else "rollout",
-                plan=plan,
+                plan=IntegrationPlan.from_mode("strict"),
                 rl_kernel_operators={},
             )
             hidden, weight, rand = _fixed_inputs()
-            _exercise_compute(
-                framework, plan.group_plan.enabled_groups, integration, hidden, rand, patch
+            qkv, finish = _decoder_block(
+                framework, {"G1", "G2", "G3", "G5"}, integration, hidden, rand, patch
             )
-            tokens, values[f"strict {framework}"] = _exercise_logp(
-                framework, integration, hidden, weight, patch
+            score = partial(
+                _exercise_logp,
+                framework,
+                integration,
+                weight=weight,
+                monkeypatch=patch,
+                tokens=_fixed_tokens(),
             )
-            torch.testing.assert_close(tokens, independent_baseline["tokens"], rtol=0, atol=0)
+
+            _, logp = score(finish(*qkv))
+            _assert_bitwise(logp, independent_baseline[framework])
             integration.assert_groups_ready()
             g5 = integration.readback()["groups"]["G5"]
             assert (g5["actual_backend"], g5["call_count"], g5["tp_world"], g5["cp_world"]) == (
@@ -569,11 +562,16 @@ def test_four_way_legacy_bitwise_parity(h200, independent_baseline, monkeypatch)
                 1,
                 1,
             )
-    mismatches = {
-        name: int((value != independent_baseline["megatron"]).sum())
-        for name, value in values.items()
-    }
-    assert mismatches == dict.fromkeys(values, 0), mismatches
+            if framework == "megatron":
+                megatron_qkv, megatron_logp = qkv, logp
+            else:
+                meg_q, meg_k, meg_v = megatron_qkv
+                # V comes from the same QKV weights and is never rotated.
+                assert torch.equal(qkv[2], meg_v)
+                shared = (meg_q, meg_k, qkv[2])
+                _assert_bitwise(score(finish(*shared))[1], megatron_logp)
+                with pytest.raises(AssertionError, match="bit-pattern mismatches"):
+                    _assert_bitwise(score(finish(*shared, zero_ffn=True))[1], megatron_logp)
 
 
 @pytest.mark.parametrize("mode", ["strict", "relaxed"])
@@ -641,6 +639,156 @@ def test_real_vllm_sampler_fallback(h200, monkeypatch, mode, stage):
         readback = integration.readback()
         assert readback["groups"]["G4"]["subpaths"]["selected_logp"]["fallback"]
         assert readback["deviated_from_preset"] == (mode == "relaxed")
+
+
+def test_inductor_fullgraph_strict_provenance_failure(h200):
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    def selected(x):
+        return x.square()
+
+    selected.provenance = {"fallback": True, "actual_backend": "vllm.production.attention"}
+    integration = FrameworkOperatorIntegration(
+        framework="vllm",
+        target="rollout",
+        plan=IntegrationPlan.from_mode("strict"),
+        rl_kernel_operators={"attention": selected},
+    )
+
+    def forward(x):
+        return integration.execute("attention", None, x) + 1
+
+    compiled = torch.compile(forward, fullgraph=True, backend="inductor")
+    with pytest.raises(RuntimeError, match="operator reported fallback to vllm.production"):
+        compiled(torch.ones(ROWS, HIDDEN, device="cuda"))
+    assert integration.readback()["groups"]["G3"]["subpaths"]["attention_core"]["fallback"]
+
+
+@pytest.mark.parametrize("backend", ["eager", "inductor"])
+@torch.no_grad()
+def test_fullgraph_real_vllm_rmsnorm_relaxed_fallback(h200, backend):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    class Norm(RMSNorm):
+        pass
+
+    integration = FrameworkOperatorIntegration(
+        framework="vllm",
+        target="rollout",
+        plan=IntegrationPlan.from_groups("G1"),
+        rl_kernel_operators={},
+    )
+    vrun._patch_qwen3_strict_model(
+        rms_norm_cls=Norm,
+        linear_method_cls=NS(apply=None),
+        attention_cls=type("Attention", (), {}),
+        integration=integration,
+        use_strict_projections=False,
+        deterministic_collectives=False,
+    )
+    with set_current_vllm_config(VllmConfig()):
+        norm = Norm(HIDDEN, has_weight=False, dtype=torch.bfloat16)
+    hidden, _, _ = _fixed_inputs()
+    expected = norm.forward_native(hidden)
+    compiled = torch.compile(norm, fullgraph=True, backend=backend)
+    for count in (1, 2):
+        torch.testing.assert_close(compiled(hidden), expected)
+        report = integration.readback()
+        norm_report = report["groups"]["G1"]["subpaths"]["rmsnorm"]
+        assert norm_report["call_count"] == count
+        assert norm_report["fallback"] and report["deviated_from_preset"]
+
+
+@torch.no_grad()
+def test_cuda_o_proj_stages_then_falls_back_to_native_row(h200, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.distributed import parallel_state
+
+    from rl_engine.distributed.algorithms.collectives import DeterministicCollective
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    integration = FrameworkOperatorIntegration(
+        framework="vllm",
+        target="rollout",
+        plan=IntegrationPlan.from_groups("G2,G5"),
+        rl_kernel_operators={},
+    )
+    hidden, _, rand = _fixed_inputs()
+    weight = rand(HIDDEN, HIDDEN)
+    native_reduce = Mock(wraps=dist.all_reduce)
+
+    class Method:
+        def apply(self, layer, x, bias=None):
+            return torch.nn.functional.linear(x, layer.weight, bias)
+
+    class Row:
+        # Model a TP row boundary with a real singleton CUDA collective on one H200.
+        input_is_parallel = reduce_results = return_bias = True
+        tp_size = 2
+        tp_rank = 0
+        bias = None
+        skip_bias_add = False
+        quant_method = Method()
+
+        def forward(self, x):
+            result = self.quant_method.apply(self, x)
+            native_reduce(result)
+            return result, None
+
+    class Attention:
+        def __init__(self):
+            self.qkv_proj = NS(weight=weight, tp_size=2)
+            self.o_proj = Row()
+            self.o_proj.weight = weight
+
+    staged = Mock(wraps=vrun.deterministic_all_reduce_staged)
+    monkeypatch.setattr(vrun, "deterministic_all_reduce_staged", staged)
+    monkeypatch.setattr(vrun, "_vllm_cp_world", lambda: 1)
+    monkeypatch.setattr(vrun, "_RLK_O_PROJ_COLLECTIVE_BACKEND", None)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: NS(device_group=dist.group.WORLD))
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "2")
+    monkeypatch.setenv("RL_KERNEL_VLLM_CUDAGRAPH_MAX_CAPTURE_SIZE", str(ROWS))
+    # Direct-output deterministic GEMM uses the no-split-K cuBLASLt contract.
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "cublaslt_nosplitk")
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8")
+    monkeypatch.setenv("CUBLASLT_WORKSPACE_SIZE", "1")
+
+    collective = DeterministicCollective(dist.group.WORLD, max_size_bytes=65536)
+    monkeypatch.setattr(vrun, "collective_for_group", lambda _: collective)
+    try:
+        vrun._patch_qwen3_strict_model(
+            rms_norm_cls=NS(forward_native=None),
+            linear_method_cls=Method,
+            attention_cls=Attention,
+            row_parallel_cls=Row,
+            integration=integration,
+            use_strict_norm=False,
+        )
+        row = Attention().o_proj
+        assert row.forward(hidden)[0].shape == hidden.shape
+        assert getattr(row, vrun._STRICT_DIRECT_STAGING_MARKER)
+        torch.testing.assert_close(
+            row.forward(hidden[0])[0], torch.nn.functional.linear(hidden[0], weight), rtol=0, atol=0
+        )
+        assert not getattr(row, vrun._STRICT_DIRECT_STAGING_MARKER)
+        torch.cuda.synchronize()
+        staged.assert_called_once()
+        native_reduce.assert_called_once()
+        report = integration.readback()
+        assert report["deviated_from_preset"]
+        assert report["groups"]["G2"]["subpaths"]["o_proj"]["fallback"]
+        assert report["groups"]["G5"]["subpaths"]["o_proj_collective"]["fallback"]
+    finally:
+        collective.close()
 
 
 if __name__ == "__main__":
