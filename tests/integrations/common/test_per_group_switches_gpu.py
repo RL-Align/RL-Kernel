@@ -706,6 +706,74 @@ def test_fullgraph_real_vllm_rmsnorm_relaxed_fallback(h200, backend):
 
 
 @torch.no_grad()
+def test_fullgraph_installed_vllm_rmsnorm_records_success(h200, monkeypatch):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+
+    from rl_engine.integrations.common import state
+    from rl_engine.integrations.engines.rollout.vllm import memory
+    from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    monkeypatch.setattr(state, "_ACTIVE", {})
+    monkeypatch.setattr(vrun, "set_patch_attribute", partial(monkeypatch.setattr, raising=False))
+    monkeypatch.setattr(memory, "set_patch_attribute", partial(monkeypatch.setattr, raising=False))
+    integration = vrun.install_vllm_integration(IntegrationPlan.from_groups("G1"))
+    with set_current_vllm_config(VllmConfig()):
+        norm = RMSNorm(HIDDEN, dtype=torch.bfloat16).cuda()
+        rope = RotaryEmbedding(HIDDEN, HIDDEN, ROWS, 10000.0, True, torch.bfloat16).cuda()
+    hidden, _, _ = _fixed_inputs()
+    expected = torch.nn.functional.rms_norm(hidden, (HIDDEN,), norm.weight, norm.variance_epsilon)
+    compiled = torch.compile(norm, fullgraph=True, backend="inductor")
+    for count in (1, 2):
+        torch.testing.assert_close(compiled(hidden), expected, rtol=0, atol=0)
+        evidence = integration.readback()["groups"]["G1"]["subpaths"]["rmsnorm"]
+        assert evidence["call_count"] == count
+        assert evidence["actual_backend"] == "rlkernel.rms_norm.strict.v1"
+    rope.forward_cuda(torch.arange(ROWS, device="cuda"), hidden.clone(), hidden.clone())
+    integration.assert_groups_ready()
+
+
+@torch.no_grad()
+def test_inductor_fullgraph_real_vllm_rmsnorm_strict_rejection(h200):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+    from rl_engine.integrations.engines.rollout.vllm import runtime as vrun
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    class Norm(RMSNorm):
+        pass
+
+    integration = FrameworkOperatorIntegration(
+        framework="vllm",
+        target="rollout",
+        plan=IntegrationPlan.from_mode("strict"),
+        rl_kernel_operators={},
+    )
+    vrun._patch_qwen3_strict_model(
+        rms_norm_cls=Norm,
+        linear_method_cls=NS(apply=None),
+        attention_cls=type("Attention", (), {}),
+        integration=integration,
+        use_strict_projections=False,
+        deterministic_collectives=False,
+    )
+    with set_current_vllm_config(VllmConfig()):
+        norm = Norm(HIDDEN, has_weight=False, dtype=torch.bfloat16)
+    hidden, _, _ = _fixed_inputs()
+    compiled = torch.compile(lambda x: norm(x) + 1, fullgraph=True, backend="inductor")
+    reason = "strict RMSNorm requires an affine weight"
+    with pytest.raises(RuntimeError, match=reason):
+        compiled(hidden)
+    evidence = integration.readback()["groups"]["G1"]["subpaths"]["rmsnorm"]
+    assert evidence["fallback"] and evidence["fallback_reason"] == reason
+    assert evidence["call_count"] == 0
+
+
+@torch.no_grad()
 def test_cuda_o_proj_stages_then_falls_back_to_native_row(h200, monkeypatch):
     from unittest.mock import Mock
 

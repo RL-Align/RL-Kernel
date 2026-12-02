@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from rl_engine.integrations.engines.train.megatron import runtime as runtime
+from rl_engine.integrations.engines.train.megatron import operators, runtime
 from rl_engine.ops.gemm import det_gemm
 
 
@@ -111,7 +111,7 @@ def test_qkv_installed_forward_uses_canonical_backward(monkeypatch, te):
 
     monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "4")
     monkeypatch.setattr(runtime, "_tp_world_size", lambda group: 2)
-    monkeypatch.setattr(runtime, "_fused_rms_norm_input", lambda module, x, name: x)
+    monkeypatch.setattr(operators, "_fused_rms_norm_input", lambda module, x, name, **kwargs: x)
     monkeypatch.setattr(det_gemm, "det_gemm_linear_input_gradient", lambda dy, w: dy @ w)
     monkeypatch.setattr(det_gemm, "det_gemm_linear_weight_gradient", lambda x, dy: dy.t() @ x)
     runtime._patch_strict_attention_projections(

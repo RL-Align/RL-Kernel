@@ -5,6 +5,8 @@ import inspect
 import textwrap
 from functools import wraps
 
+from rl_engine.integrations.common.patching import set_patch_attribute
+
 
 def tp_collective_min_bytes(config) -> int:
     """Bytes of the largest TP all-reduce one vLLM forward issues.
@@ -104,5 +106,5 @@ def patch_weight_pool(worker_class=None, prepare=None):
             return original(self, *args, **kwargs)
 
     load_model._rlk_weight_pool_fix = True
-    worker_class.load_model = load_model
+    set_patch_attribute(worker_class, "load_model", load_model)
     return True

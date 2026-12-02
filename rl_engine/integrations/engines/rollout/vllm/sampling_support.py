@@ -10,6 +10,8 @@ from functools import wraps
 
 import torch
 
+from rl_engine.integrations.common.patching import set_patch_attribute
+
 _CAPTURE = ContextVar("rl_kernel_sampling_support", default=None)
 _MARKER = "_rl_kernel_complete_support_capture"
 
@@ -30,7 +32,7 @@ def install_capture():
         return result
 
     setattr(wrapped, _MARKER, True)
-    topk_topp_sampler.apply_top_k_top_p = wrapped
+    set_patch_attribute(topk_topp_sampler, "apply_top_k_top_p", wrapped)
 
 
 def supports_capture(sampler):
