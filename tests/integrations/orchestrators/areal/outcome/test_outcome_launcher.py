@@ -170,6 +170,14 @@ def test_missing_prototype_module_is_reported(monkeypatch):
         _ = launcher.PrototypeLauncher().launch
 
 
+def test_other_launch_module_at_the_prototype_path_is_reported(monkeypatch):
+    other = types.ModuleType("adapter_launch")
+    other.prepare = lambda *a, **k: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, launcher.PROTOTYPE_LAUNCH_MODULE, other)
+    with pytest.raises(arms.ArmUnavailable, match="not the prototype launcher"):
+        _ = launcher.PrototypeLauncher().launch
+
+
 def _plan(tmp_path: Path, command: list[str]) -> launcher.LaunchPlan:
     arm_dir = tmp_path / "launch"
     arm_dir.mkdir(parents=True)

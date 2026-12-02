@@ -34,6 +34,10 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome.arms import 
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.spec import RunSpec
 
 PROTOTYPE_LAUNCH_MODULE = "rl_engine.integrations.orchestrators.areal.launch"
+# The prototype's API. Task 4's adapter (RL-Align/RL-Kernel#904) adds a different module at
+# the same path; it is detected here instead of failing later with an AttributeError.
+PROTOTYPE_API = ("read_vocabulary", "ExperimentSpec", "arm_environment", "build_config",
+                 "scrubbed_environment")  # fmt: skip
 PROTOTYPE_TRAINER_MODULE = "rl_engine.integrations.orchestrators.areal.run_trainer"
 # The training script: RLVRWorkflow with the pinned grader and plain-text prompts.
 TRAIN_SCRIPT = Path(__file__).with_name("train_dapo.py")
@@ -159,6 +163,14 @@ class PrototypeLauncher:
                     "the prototype launcher needs rl_engine.integrations.orchestrators.areal."
                     "launch (branch perf/areal-training-overhead-round1) on the import path"
                 ) from exc
+            missing = [name for name in PROTOTYPE_API if not hasattr(self._module, name)]
+            if missing:
+                self._module = None
+                raise ArmUnavailable(
+                    f"{PROTOTYPE_LAUNCH_MODULE} is not the prototype launcher (missing "
+                    f"{', '.join(missing)}); with the task 4 adapter installed, use a launcher "
+                    "built on it"
+                )
         return self._module
 
     def unsupported_reason(self, arm: Arm) -> str | None:
