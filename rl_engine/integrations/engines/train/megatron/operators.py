@@ -627,7 +627,9 @@ class MegatronFFNOperator:
             return "strict Qwen3 FFN requires a gated linear unit"
         if self._integration is not None:
             return _fused_rms_norm_rejection(
-                module.linear_fc1, "linear_fc1", use_strict_norm=self._use_strict_norm
+                module.linear_fc1,
+                "linear_fc1",
+                use_strict_norm=self._use_strict_norm and self._integration.fail_on_fallback,
             )
         return None
 
