@@ -49,6 +49,7 @@ from rl_engine.integrations.common.runtime import (
     FrameworkOperatorIntegration,
     UnsupportedGroupPath,
     agree_group_preflight,
+    resolve_group_preflight,
 )
 from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID as LOGP_BACKEND_ID
@@ -122,17 +123,21 @@ def _rocm_paged_kv_max_tokens() -> int | None:
     return limit
 
 
-def _vllm_tp_coordinates() -> tuple[int, int, Any]:
+def _vllm_tp_coordinator() -> Any:
     try:
         from vllm.distributed.parallel_state import get_tp_group
 
-        coordinator = get_tp_group()
-        group = getattr(coordinator, "device_group", coordinator)
-        rank = int(getattr(coordinator, "rank_in_group", 0))
-        world = int(getattr(coordinator, "world_size", 1))
-        return world, rank, group
-    except (ImportError, AssertionError):
-        return 1, 0, None
+        return get_tp_group()
+    except (ImportError, AssertionError, RuntimeError):
+        return None
+
+
+def _vllm_tp_coordinates() -> tuple[int, int, Any]:
+    coordinator = _vllm_tp_coordinator()
+    group = getattr(coordinator, "device_group", coordinator)
+    rank = int(getattr(coordinator, "rank_in_group", 0))
+    world = int(getattr(coordinator, "world_size", 1))
+    return world, rank, group
 
 
 def _vllm_cp_world() -> int:
@@ -1217,7 +1222,6 @@ class VllmFFNOperator:
         )
         self._last_provenance: dict[str, Any] = {}
         self._packed_inference_binding: tuple[int, int, str] | None = None
-        self._tp_coordinates: tuple[int, int, Any] | None = None
         self._deterministic_collectives = deterministic_collectives
         self._integration = integration
         self._cp_world: int | None = None
@@ -1237,8 +1241,7 @@ class VllmFFNOperator:
 
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj")
         down = _weight(module.down_proj, "down_proj")
-        tp_world, tp_rank, tp_group = _vllm_tp_coordinates()
-        self._tp_coordinates = (tp_world, tp_rank, tp_group)
+        tp_world, tp_group, _ = self._tp_groups(module)
         if self._integration is not None and self._deterministic_collectives:
             self._cp_world = _vllm_cp_world()
         operator = self._handle.get(
@@ -1286,6 +1289,27 @@ class VllmFFNOperator:
                 return "deterministic Qwen FFN requires unquantized weights"
         return None
 
+    def _tp_groups(self, module: Any) -> tuple[int, Any, Any]:
+        if self._integration is None or not torch.distributed.is_initialized():
+            world, _, group = _vllm_tp_coordinates()
+            return world, group, group
+        coordinator = getattr(module, "tp_group", None)
+        if coordinator is None:
+            coordinator = _vllm_tp_coordinator()
+        cpu_group = getattr(coordinator, "cpu_group", None)
+        device_group = getattr(coordinator, "device_group", coordinator)
+        if device_group is None:
+            device_group = cpu_group if cpu_group is not None else torch.distributed.group.WORLD
+        preflight_group = cpu_group if cpu_group is not None else device_group
+        return torch.distributed.get_world_size(device_group), device_group, preflight_group
+
+    def preflight_reason(self, module: Any) -> str | None:
+        reason = self.unsupported_reason(module)
+        if not torch.distributed.is_initialized():
+            return reason
+        world, _, group = self._tp_groups(module)
+        return resolve_group_preflight(reason, group, world)
+
     def record_collective(self, output: torch.Tensor) -> None:
         if self._integration is None or not self._deterministic_collectives:
             return
@@ -1317,14 +1341,12 @@ class VllmFFNOperator:
 
     def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._integration is not None:
-            if (reason := self.unsupported_reason(module)) is not None:
+            if (reason := self.preflight_reason(module)) is not None:
                 raise UnsupportedGroupPath(reason)
         _require_nvidia_cuda(hidden_states, "FFN")
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj").contiguous()
         down = _weight(module.down_proj, "down_proj").contiguous()
-        if self._tp_coordinates is None:
-            self._tp_coordinates = _vllm_tp_coordinates()
-        tp_world, _tp_rank, tp_group = self._tp_coordinates
+        tp_world, tp_group, _ = self._tp_groups(module)
         operator = self._handle.get(
             hidden_states,
             topology={

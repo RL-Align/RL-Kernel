@@ -39,29 +39,58 @@ class UnsupportedGroupPath(RuntimeError):
     """An unsupported route detected before side effects or with a reusable result."""
 
 
+def _resolve_group_preflight(
+    reason: str | None, process_group: Any, share_reason: bool
+) -> str | None:
+    backend_config = torch.distributed.get_backend_config(process_group)
+    devices = [entry.split(":", 1)[0] for entry in backend_config.split(",")]
+    device = "cpu" if "cpu" in devices else devices[0]
+    if device != "cpu" and torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+        return reason
+    rejected = torch.tensor(reason is not None, dtype=torch.int32, device=device)
+    torch.distributed.all_reduce(rejected, op=torch.distributed.ReduceOp.MAX, group=process_group)
+    if not rejected.item():
+        return None
+    if share_reason:
+        reasons: list[str | None] = [None] * torch.distributed.get_world_size(process_group)
+        torch.distributed.all_gather_object(reasons, reason, group=process_group)
+        return next(item for item in reasons if item is not None)
+    return reason or "another TP rank rejected the operator contract"
+
+
+@torch._dynamo.assume_constant_result
+def _compile_group_preflight(
+    reason: str | None, group_name: str | None, share_reason: bool
+) -> str | None:
+    from torch.distributed.distributed_c10d import _resolve_process_group
+
+    group = None if group_name is None else _resolve_process_group(group_name)
+    return _resolve_group_preflight(reason, group, share_reason)
+
+
+def resolve_group_preflight(
+    reason: str | None, process_group: Any, world_size: int, *, share_reason: bool = True
+) -> str | None:
+    """Agree on a rejection before any operator collective or RNG draw."""
+    if world_size <= 1:
+        return reason
+    if torch._dynamo.is_compiling():
+        # Dynamo represents ProcessGroup arguments as fake objects. Resolve
+        # the real group by name while tracing, with no collective in the graph.
+        group_name = None if process_group is None else process_group.group_name
+        return _compile_group_preflight(reason, group_name, share_reason)
+    return _resolve_group_preflight(reason, process_group, share_reason)
+
+
 def agree_group_preflight(
     reason: str | None, process_group: Any, world_size: int, *, share_reason: bool = False
 ) -> None:
-    """Resolve rank-local validation before any operator collective or RNG draw."""
-    if world_size > 1:
-        backend_config = torch.distributed.get_backend_config(process_group)
-        devices = [entry.split(":", 1)[0] for entry in backend_config.split(",")]
-        device = "cpu" if "cpu" in devices else devices[0]
-        rejected = torch.tensor(reason is not None, dtype=torch.int32, device=device)
-        torch.distributed.all_reduce(
-            rejected, op=torch.distributed.ReduceOp.MAX, group=process_group
-        )
-        if rejected.item():
-            if share_reason:
-                reasons: list[str | None] = [None] * torch.distributed.get_world_size(process_group)
-                torch.distributed.all_gather_object(reasons, reason, group=process_group)
-                reason = next(item for item in reasons if item is not None)
-            reason = reason or "another TP rank rejected the operator contract"
+    reason = resolve_group_preflight(reason, process_group, world_size, share_reason=share_reason)
     if reason is not None:
         raise UnsupportedGroupPath(reason)
 
 
-_COMPILED_INTEGRATIONS: WeakValueDictionary[int, FrameworkOperatorIntegration] = (
+_COMPILED_INTEGRATIONS: WeakValueDictionary[str, FrameworkOperatorIntegration] = (
     WeakValueDictionary()
 )
 _COMPILED_INTEGRATION_IDS = count()
@@ -72,7 +101,7 @@ _READBACK_LOCK = Lock()
 def _compiled_execution(
     token: torch.Tensor,
     dependency: torch.Tensor | None,
-    integration_id: int,
+    integration_id: str,
     route: str,
     subpath: str,
     backend: str,
@@ -99,7 +128,7 @@ def _compiled_execution_fake(token, dependency, integration_id, route, subpath, 
 def _compiled_fallback(
     token: torch.Tensor,
     dependency: torch.Tensor | None,
-    integration_id: int,
+    integration_id: str,
     route: str,
     subpath: str,
     reason: str,
@@ -200,7 +229,8 @@ class FrameworkOperatorIntegration:
         self._lock = Lock()
         self._disarmed = False
         self._persistence_deferred = defer_persistence
-        self._compiled_id = next(_COMPILED_INTEGRATION_IDS)
+        # Dynamo can generalize integer attributes across traces of different integrations.
+        self._compiled_id = str(next(_COMPILED_INTEGRATION_IDS))
         self._compiled_token = torch.zeros((), dtype=torch.int64, device="cpu")
         _COMPILED_INTEGRATIONS[self._compiled_id] = self
         if not defer_persistence and os.getenv("RL_KERNEL_READBACK_DIR", "").strip():

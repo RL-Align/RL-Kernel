@@ -36,7 +36,7 @@ from rl_engine.integrations.common.patching import (
     set_patch_attribute,
     set_patch_item,
 )
-from rl_engine.integrations.common.runtime import UnsupportedGroupPath, agree_group_preflight
+from rl_engine.integrations.common.runtime import UnsupportedGroupPath, resolve_group_preflight
 from rl_engine.integrations.common.state import (
     clear_active_integration,
     get_active_integration,
@@ -95,6 +95,7 @@ _RLK_ATTENTION_BUILDER: type[Any] | None = None
 _RLK_O_PROJ_COLLECTIVE_BACKEND: str | None = None
 _INSTALL_LOCK = Lock()
 _NATIVE_ROW_FALLBACK: ContextVar[Any] = ContextVar("vllm_native_row_fallback", default=None)
+_COMPILED_NATIVE_ROW_FALLBACK = "__rl_kernel_compiled_native_row_fallback__"
 _VLLM_LAYER_DIAGNOSTIC_BUFFER: dict[str, Any] | None = None
 _VLLM_LAYER_DIAGNOSTIC_CALLS = 0
 _VLLM_LAYER_DIAGNOSTIC_ACTIVE_LAYER: int | None = None
@@ -1079,7 +1080,7 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
         def wrapped_init(instance: Any, *args: Any, **kwargs: Any) -> None:
             nonlocal compiled_evidence_armed
             original_init(instance, *args, **kwargs)
-            if grouped and operator.unsupported_reason(instance):
+            if grouped and operator.preflight_reason(instance) is not None:
                 return
             _handle, tp_world_size = operator.bind_packed_inference(instance)
             if not grouped and not compiled_evidence_armed:
@@ -1387,10 +1388,15 @@ def _patch_qwen3_strict_model(
         if marker == "o_proj" and route_row_projection and isinstance(layer, row_parallel_cls):
             # RowParallelLinear owns routing and the collective. Its native
             # forward can be selected because a different rank rejected.
+            native_fallback = (
+                getattr(layer, _COMPILED_NATIVE_ROW_FALLBACK, False)
+                if torch._dynamo.is_compiling()
+                else _NATIVE_ROW_FALLBACK.get() is layer
+            )
             if (
                 not integration.plan.group_enabled(G2)
-                or (not torch._dynamo.is_compiling() and _NATIVE_ROW_FALLBACK.get() is layer)
-                or projection_rejection(layer, x)
+                or native_fallback
+                or projection_rejection(layer, x) is not None
             ):
                 return unquantized_apply(method, layer, x, bias)
             return deterministic_linear_apply(method, layer, x, bias)
@@ -1634,7 +1640,13 @@ def _patch_qwen3_strict_model(
 
             def native():
                 if torch._dynamo.is_compiling():
-                    return row_parallel_forward(instance, input_)
+                    # Dynamo tracks the layer attribute within the trace.
+                    previous = getattr(instance, _COMPILED_NATIVE_ROW_FALLBACK, False)
+                    setattr(instance, _COMPILED_NATIVE_ROW_FALLBACK, True)
+                    try:
+                        return row_parallel_forward(instance, input_)
+                    finally:
+                        setattr(instance, _COMPILED_NATIVE_ROW_FALLBACK, previous)
                 token = _NATIVE_ROW_FALLBACK.set(instance)
                 try:
                     return row_parallel_forward(instance, input_)
@@ -1648,10 +1660,8 @@ def _patch_qwen3_strict_model(
             if (
                 int(instance.tp_size) > 1
                 and instance.reduce_results
-                and not torch._dynamo.is_compiling()
                 and torch.distributed.is_available()
                 and torch.distributed.is_initialized()
-                and not (input_.is_cuda and torch.cuda.is_current_stream_capturing())
             ):
                 if (
                     agreed_reason is None
@@ -1659,15 +1669,9 @@ def _patch_qwen3_strict_model(
                     and getattr(instance, _STRICT_O_PROJ_COLLECTIVE_MARKER, None) is None
                 ):
                     agreed_reason = "strict rollout o_proj requires a bound TP collective"
-                try:
-                    agree_group_preflight(
-                        agreed_reason,
-                        _o_proj_tp_group(instance),
-                        int(instance.tp_size),
-                        share_reason=True,
-                    )
-                except UnsupportedGroupPath as exc:
-                    agreed_reason = str(exc)
+                agreed_reason = resolve_group_preflight(
+                    agreed_reason, _o_proj_tp_group(instance), int(instance.tp_size)
+                )
 
             def selected():
                 if agreed_reason is not None:
