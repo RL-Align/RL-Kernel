@@ -29,6 +29,8 @@ from typing import Any, TypeVar
 import torch
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+# the grid attentions the actor can run (``h3_tp.ATTENTIONS`` without the test-only interim)
+ROLLOUT_ATTENTIONS = ("h3_full", "fa4")
 
 
 def _run(fn: Callable[[], Any]) -> dict[str, Any]:
@@ -142,6 +144,7 @@ class H3ImageOmniWorkerExtension:
         release_weights: bool = False,
         keep_tensors: bool = True,
         keep_steps: bool = False,
+        attention: str = "h3_full",
     ) -> list[dict[str, Any]]:
         """Bind the image loop on every rank, or on none.
 
@@ -150,6 +153,11 @@ class H3ImageOmniWorkerExtension:
         strict grid is ``h3_tp.make_grid(W // cp, cp)`` over the DiT world. With
         ``release_weights`` the engine DiT is freed after the checks and before the strict load
         (``release_engine_dit_first``), so the install peak is the serving footprint, not both.
+
+        ``attention`` is the actor grid's (``h3_full`` or ``fa4``), so that each DiT call equals
+        the training forward. With ``fa4`` one GPU also runs the grid block (``Grid(1, 1)``, as
+        the actor) instead of the one-GPU strict transformer, CP needs ``cp_mode="ulysses"``, and
+        FA4 is resolved in the checks, before any release.
         """
 
         from rl_engine.integrations.engines.rollout.vllm import h3_image_omni as io
@@ -171,8 +179,16 @@ class H3ImageOmniWorkerExtension:
                 reasons.append(f"transformer_dir {transformer_dir} is not a directory")
             if world % cp:
                 reasons.append(f"cp {cp} does not divide the DiT world {world}")
+            if attention not in ROLLOUT_ATTENTIONS:
+                reasons.append(f"attention {attention!r} is not one of {ROLLOUT_ATTENTIONS}")
+            elif attention == "fa4" and cp > 1 and cp_mode != "ulysses":
+                reasons.append("attention 'fa4' runs with cp_mode 'ulysses'")
             if reasons:
                 raise RuntimeError("cannot bind the H3-Image rollout: " + "; ".join(reasons))
+            if mode == "strict" and attention == "fa4":
+                from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+                fa4_attention.core()  # raises when FA4 is unavailable, before any release
 
         _, failed = _gather(_run(check))
         if failed:
@@ -202,16 +218,20 @@ class H3ImageOmniWorkerExtension:
                 strict, heads = load_strict(str(transformer_dir), device)
                 loaded["weights_sha256"] = weights_digest(strict)
                 denoiser: Any = strict
-                if world > 1:
+                if world > 1 or attention != "h3_full":
                     from rl_engine.validation.models import h3_image_parallel as hp
                     from rl_engine.validation.models import h3_tp
 
-                    grid = h3_tp.make_grid(
-                        world // cp,
-                        cp,
-                        attention="h3_full",
-                        cp_mode=cp_mode,
-                        max_size_bytes=hp.collective_bytes(cp, [max_rows]),
+                    grid = (
+                        h3_tp.make_grid(
+                            world // cp,
+                            cp,
+                            attention=attention,
+                            cp_mode=cp_mode,
+                            max_size_bytes=hp.collective_bytes(cp, [max_rows]),
+                        )
+                        if world > 1
+                        else hp.canonical_grid(attention)
                     )
                     denoiser = hp.ParallelImageTransformer(strict, grid, sp=sp)
             else:

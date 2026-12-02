@@ -572,3 +572,45 @@ def test_engine_packer_matches_the_stack_layout():
 def _pdd_config() -> dict:
     grid = ps.config_sigmas()
     return {"sigmas": grid, "num_inference_steps": len(grid) - 1}
+
+
+@pytest.mark.parametrize(
+    "kw,why",
+    [
+        ({"attention": "sdpa"}, "attention 'sdpa' is not one of"),
+        ({"attention": "fa4", "cp": 1, "cp_mode": "ring"}, None),
+    ],
+    ids=["unknown", "fa4-one-gpu"],
+)
+def test_worker_checks_the_attention_before_releasing(engine, monkeypatch, tmp_path, kw, why):
+    """An attention the actor grid cannot run is refused; FA4 resolves before any release."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+    wk = _cpu_worker(monkeypatch)
+    heads = _heads()
+    pipeline = engine.MiniMaxH3ImagePipeline(heads)
+    ext = wk.H3ImageOmniWorkerExtension()
+    ext.model_runner = types.SimpleNamespace(pipeline=pipeline)
+
+    def unavailable():
+        raise RuntimeError("FA4 unavailable here")
+
+    monkeypatch.setattr(fa4_attention, "core", unavailable)
+    with pytest.raises(RuntimeError, match=why or "FA4 unavailable here"):
+        ext.rlk_h3_image_install(str(tmp_path), release_weights=True, **kw)
+    assert not pipeline.transformer.proj.weight.is_meta  # refused before anything was freed
+    assert ext._rlk_h3_image is None
+
+
+def test_worker_refuses_fa4_with_the_ring(engine, monkeypatch, tmp_path):
+    wk = _cpu_worker(monkeypatch)
+    heads = _heads()
+    pipeline = engine.MiniMaxH3ImagePipeline(heads)
+    ext = wk.H3ImageOmniWorkerExtension()
+    ext.model_runner = types.SimpleNamespace(pipeline=pipeline)
+    with pytest.raises(RuntimeError, match="'fa4' runs with cp_mode 'ulysses'"):
+        ext.rlk_h3_image_install(
+            str(tmp_path), attention="fa4", cp=2, cp_mode="ring", release_weights=True
+        )
+    assert not pipeline.transformer.proj.weight.is_meta
