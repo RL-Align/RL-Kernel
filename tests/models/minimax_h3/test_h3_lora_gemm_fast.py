@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""``lora_gemm="fast"`` (``h3-parallel-lora-fast-v1``): the BF16-valued LoRA products on the base GEMM.
+"""``lora_gemm="fast"`` (``h3-parallel-lora-fast-v1``): the BF16-valued LoRA products on the base
+GEMM.
 
 CPU: the option's checks, the grid field, the refiner context and the rollout report's replay of
 the recorded setting. GPU: with ``"fast"`` the four BF16-valued products (``z = x A^T`` and ``dy B``
@@ -45,7 +46,11 @@ class TestOption:
         x = torch.zeros(4, 64)
         with pytest.raises(ValueError, match="unknown LoRA gemm"):
             pl.column_parallel_lora_linear(
-                x, [torch.zeros(64, 64)], [(torch.zeros(2, 64), [torch.zeros(64, 2)])], 2.0, gemm="x"
+                x,
+                [torch.zeros(64, 64)],
+                [(torch.zeros(2, 64), [torch.zeros(64, 2)])],
+                2.0,
+                gemm="x",
             )
         with pytest.raises(ValueError, match="unknown LoRA gemm"):
             pl.row_parallel_lora_linear(
@@ -67,7 +72,9 @@ class TestOption:
     def test_the_canonical_replay_runs_the_recorded_gemm(self):
         from tools.validation.models import h3_omni_rollout_report as tool
 
-        engine = {"install": [{"attention": "fa4", "strict_boundaries": False, "lora_gemm": "fast"}]}
+        engine = {
+            "install": [{"attention": "fa4", "strict_boundaries": False, "lora_gemm": "fast"}]
+        }
         assert tool.canonical_lora_gemm(engine, None) == "fast"
         assert tool.canonical_lora_gemm(engine, "fast") == "fast"
         with pytest.raises(ValueError, match="differs from the engine run's 'fast'"):
@@ -120,10 +127,15 @@ def _units(a, b, local=par.UNITS, *, cols_of_a=True):
     if cols_of_a:  # z = sum_K x A^T, K-units
         u = a.shape[1] // local
         return tree_add(
-            [_fast(a[:, i * u : (i + 1) * u], b[:, i * u : (i + 1) * u], b_t=True) for i in range(local)]
+            [
+                _fast(a[:, i * u : (i + 1) * u], b[:, i * u : (i + 1) * u], b_t=True)
+                for i in range(local)
+            ]
         )
     u = a.shape[1] // local  # dz = sum_N dy B, N-units
-    return tree_add([_fast(a[:, j * u : (j + 1) * u], b[j * u : (j + 1) * u]) for j in range(local)])
+    return tree_add(
+        [_fast(a[:, j * u : (j + 1) * u], b[j * u : (j + 1) * u]) for j in range(local)]
+    )
 
 
 def _expected(kind, x, w, a, b, dy):
