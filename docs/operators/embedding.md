@@ -133,10 +133,72 @@ Triton sorted-segment backward and canonical logical-row ordering.
 - `tests/ops/embedding/test_canonical_embedding.py`
 - `tests/backends/ascend/test_embedding_ascend.py`
 
-## Known Limitations
+## Vocabulary-parallel embedding
 
-- The CUDA SM90 and Triton paths are single-card coverage, not TP/vocab-parallel
-  integration paths.
+Qwen3.6-35B-A3B has an input embedding table of `[248320, 2048]` and no configured
+pad token. On TP=2 each rank can store 124160 rows. Both ranks provide the same
+global token ids and receive the same activations. The operator accepts the existing
+`ShardingSpec` vocabulary partition, including uneven shards and trailing vocabulary
+padding.
+
+```python
+from rl_engine.contracts.operators.logprob import ShardingSpec
+from rl_engine.runtime.registry import kernel_registry
+
+spec = ShardingSpec(
+    tp_rank=tp_rank,
+    tp_world_size=2,
+    vocab_shard_bounds=((0, 124160), (124160, 248320)),
+    real_vocab_size=248320,
+    padded_vocab_size=248320,
+)
+op = kernel_registry.get_op("vocab_parallel_embedding", device=local_weight.device)
+out = op(token_ids, local_weight, sharding=spec, tp_group=tp_group, token_mask=active)
+```
+
+Pass an explicit TP process group for sharded execution. Omitting the group selects
+TP=1. All ranks must agree on the partition, ids and optional boolean mask. An active
+id must be inside the real vocabulary. A masked position emits zero and contributes
+no weight gradient, even when its id is negative or points into the padded tail.
+An active id of zero gathers row zero normally.
+
+Each rank gathers its owned rows and fills other positions with zero. An all-reduce
+on the bytes copies each owner's row to all ranks, preserving the weight dtype and
+bit pattern. Backward expects replicated upstream gradients. Each rank groups its
+local ids and accumulates repeated-token gradients in flattened token order in FP32,
+then casts once to the weight dtype. The weight gradient stays on the owning rank.
+
+Run the TP=1 and TP=2 parity tests with:
+
+```bash
+python -m pytest -q tests/distributed/tp/test_vocab_parallel_embedding.py
+```
+
+The two-device tests select NCCL/RCCL on CUDA/ROCm and MCCL on MUSA. To benchmark
+the full Qwen shape on two Hopper devices, run:
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m benchmarks.distributed.benchmark_vocab_parallel_embedding \
+  --device cuda --dtype bfloat16 float32 --vocab-size 248320 --hidden-size 2048 \
+  --tokens 1 32 256 2048 8192 --modes forward backward forward_backward \
+  --warmup 30 --iterations 100 --output artifacts/vocab-embedding-tp2.json
+```
+
+MUSA selects the PyTorch implementation pending hardware validation. Use
+`--device musa --backend triton` to compare the shared Triton candidate against
+PyTorch on the same MUSA devices. On ROCm use `--device cuda`. The benchmark
+checks output and local weight gradient parity before timing. Providers alternate
+order, and each latency sample includes the slowest rank. Backward-only timing
+reuses a prepared graph. The JSON includes raw millisecond samples, their median
+and standard deviation, and the maximum extra allocated bytes across ranks.
+The ratio is PyTorch reference latency divided by selected-backend latency for
+the same shards and inputs. When dispatch selects that reference, the benchmark
+reports its timing once and a ratio of 1.
+
+## Dense embedding limitations
+
+- The `embedding` entry point gathers from a single local table. The
+  `vocab_parallel_embedding` entry point handles global ids and TP communication.
 - Token ids must be in `[0, vocab)`. The Triton fast path reports invalid ids
   asynchronously; use its explicit validator when the error must be raised at the call
   boundary.
