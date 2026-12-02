@@ -217,11 +217,18 @@ def test_bf16_parameters_equal_widened_parameters():
 
 def test_vllm_packed_decode_kernel_agrees_bitwise():
     """Provider agreement: one decode step equals vLLM 0.30.0's packed decode kernel."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        vllm_version = version("vllm")
+    except PackageNotFoundError:
+        vllm_version = None
+    if vllm_version != "0.30.0":
+        pytest.skip(f"needs the audited vLLM 0.30.0 decode kernel, found {vllm_version}")
     ops = pytest.importorskip("vllm.third_party.flash_linear_attention.ops")
     contract, args = _case([1, 1, 1, 1], blocks=6)
     qkv, a, b, A_log, dt_bias, state, slots, cu = args
-    slots = slots.clamp_min(1)  # vLLM reserves slot 0
-    slots = torch.tensor([1, 2, 3, 5], device=DEV)
+    slots = torch.tensor([1, 2, 3, 5], device=DEV)  # vLLM reserves slot 0
     out, bank = _run(contract, [qkv, a, b, A_log, dt_bias, state, slots, cu])
     v_state = state.clone()
     v_out = torch.zeros(4, 1, 32, 128, device=DEV, dtype=qkv.dtype)
