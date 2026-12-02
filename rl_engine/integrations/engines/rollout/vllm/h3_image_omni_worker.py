@@ -227,7 +227,8 @@ class H3ImageOmniWorkerExtension:
                             world // cp,
                             cp,
                             attention=attention,
-                            cp_mode=cp_mode,
+                            # one CP rank exchanges nothing; make_grid refuses fa4 with the ring
+                            cp_mode="ulysses" if cp == 1 and attention == "fa4" else cp_mode,
                             max_size_bytes=hp.collective_bytes(cp, [max_rows]),
                         )
                         if world > 1

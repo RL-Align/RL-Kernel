@@ -603,6 +603,44 @@ def test_worker_checks_the_attention_before_releasing(engine, monkeypatch, tmp_p
     assert ext._rlk_h3_image is None
 
 
+@pytest.mark.parametrize(
+    "attention,cp_mode", [("fa4", "ulysses"), ("h3_full", "ring")], ids=["fa4", "h3_full"]
+)
+def test_worker_grid_on_one_cp_rank(engine, monkeypatch, tmp_path, attention, cp_mode):
+    """DiT TP 2 without CP (the recipe's rollout): FA4's grid gets ``cp_mode="ulysses"``, since
+    ``make_grid`` refuses FA4 with the ring and one CP rank exchanges nothing; ``h3_full`` keeps the
+    default."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+    from rl_engine.validation.models import h3_image_parallel as hp
+    from rl_engine.validation.models import h3_tp
+
+    wk = _cpu_worker(monkeypatch)
+    heads = _heads()
+    pipeline = engine.MiniMaxH3ImagePipeline(heads)
+    grids = []
+
+    def make_grid(tp, cp, **kw):
+        grids.append((tp, cp, kw["attention"], kw["cp_mode"]))
+        return "grid"
+
+    def gather(replies, mine, group=None):
+        replies[:] = [mine] * len(replies)
+
+    monkeypatch.setattr(wk, "_world", lambda: (None, 0, 2))
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(fa4_attention, "core", lambda: None)
+    monkeypatch.setattr(h3_tp, "make_grid", make_grid)
+    monkeypatch.setattr(hp, "ParallelImageTransformer", lambda strict, grid, sp: strict)
+    monkeypatch.setattr(wk, "load_strict", lambda transformer_dir, device: (FakeStrict(), heads))
+    monkeypatch.setattr(wk, "weights_digest", lambda strict: "w")
+    monkeypatch.setattr(wk, "triton_sampler", _sampler)
+    ext = wk.H3ImageOmniWorkerExtension()
+    ext.model_runner = types.SimpleNamespace(pipeline=pipeline)
+    ext.rlk_h3_image_install(str(tmp_path), attention=attention)
+    assert grids == [(2, 1, attention, cp_mode)]
+
+
 def test_worker_refuses_fa4_with_the_ring(engine, monkeypatch, tmp_path):
     wk = _cpu_worker(monkeypatch)
     heads = _heads()
