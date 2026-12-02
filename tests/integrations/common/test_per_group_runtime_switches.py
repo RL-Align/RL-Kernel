@@ -1209,9 +1209,7 @@ def _gloo_ffn_preflight(rank, rendezvous, framework, compiled):
                 invalid_down_weight or quantized_weight_shape is not None or zero_centered_gamma
             )
             down_shape = (4,) if invalid_at_init and invalid_down_weight else (4, 4)
-            quantized_at_init = quantized_weight_shape is not None and (
-                scenario in {"skew_at_init", "strict"}
-            )
+            quantized_at_init = invalid_at_init and quantized_weight_shape is not None
             reason = bias_reason
             if invalid_down_weight:
                 reason = "down_proj.weight must be two-dimensional"
