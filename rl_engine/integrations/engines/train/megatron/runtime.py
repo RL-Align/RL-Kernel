@@ -575,7 +575,9 @@ def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> N
             if bool(getattr(config, "multi_latent_attention", False)) or float(mscale) != 1.0:
                 raise UnsupportedGroupPath("aligned RoPE does not support MLA or mscale != 1")
             if operator is None:
-                # Megatron's CUDA Qwen layout matches vLLM's NeoX rotary operation.
+                if getattr(config, "apply_rope_fusion", False):
+                    raise UnsupportedGroupPath("aligned CUDA RoPE requires apply_rope_fusion=False")
+                # Preserve the CUDA arithmetic of Megatron's unfused NeoX layout.
                 return native()
             if freqs.ndim < 1 or int(freqs.shape[-1]) != int(tensor.shape[-1]):
                 raise UnsupportedGroupPath("strict ROCm RoPE requires full-dimension frequencies")
