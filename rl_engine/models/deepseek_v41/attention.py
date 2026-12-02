@@ -366,6 +366,7 @@ class Dsv41Attention:
         latent = torch.zeros(tokens, c.head_dim, dtype=torch.bfloat16, device=hidden.device)
         if c.ratio == 2:
             score = w.comp_wkv(hidden, torch.float32)  # [T, 2 * head_dim]: kv | gate
+            assert caches.state is not None
             if self._zero_ape is None:
                 self._zero_ape = torch.zeros(
                     2, c.head_dim, dtype=torch.float32, device=hidden.device
@@ -404,6 +405,7 @@ class Dsv41Attention:
         tokens = hidden.shape[0]
         positions, req = batch.positions, batch.token_req
         assert w.idx_wq_b is not None and w.idx_weights_proj is not None
+        assert caches.idx_k is not None
         weights = _bf16_gemm(hidden.contiguous(), w.idx_weights_proj, torch.bfloat16)
         iq = w.idx_wq_b(qr).view(tokens, c.index_heads, c.index_head_dim)
         q8, w_out = indexer_q_rope_fp8_cuda(

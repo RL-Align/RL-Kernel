@@ -91,6 +91,7 @@ class DecodeGraphs:
             role = cfg.layer_role(i)
             kinds = [("swa", el.swa_table, el.swa.shape[1], 1)]
             if el.kv is not None:
+                assert el.idx_k is not None
                 kinds.append(("kv", el.kv_table, el.kv.shape[1], max(role.ratio, 1)))
                 kinds.append(("idx", el.idx_k_table, el.idx_k.shape[1], max(role.ratio, 1)))
             for kind, src, block, ratio in kinds:
@@ -181,6 +182,7 @@ class DecodeGraphs:
         """``StepCaches._scratch_state`` with fixed shapes: one scratch block per request
         (block ``r + 1``; a decode step's open group lies in one block)."""
         ring = el.ring
+        assert ring is not None
         cap, width = ring.shape[1], ring.shape[2]
         if cap < ratio or STATE_BLOCK % ratio:
             raise ValueError(f"compressor ring of {cap} rows, ratio {ratio}")
