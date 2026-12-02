@@ -143,7 +143,8 @@ class Dsv41Model:
         caches: list[LayerCaches] = []
         for i, layer in enumerate(self.layers):
             role = self.config.layer_role(i)
-            group = caches[role.kv_source] if role.ratio and role.kv_source != i else None
+            src = role.kv_source
+            group = caches[src] if role.ratio and src is not None and src != i else None
             caches.append(
                 new_group_caches(
                     layer.attn.c, requests, max_len, self.embed.device, seed + i, group=group
@@ -168,6 +169,8 @@ class Dsv41Model:
         from rl_engine.models.deepseek_v41.engram import lookup_rows
 
         hashes = self.engram_hashes(windows)
+        if hashes is None:  # no Engram layer
+            return {}
         dev = windows.device
         return {
             layer.index: lookup_rows(layer.engram, hashes[:, layer.engram.hash_index], dev)

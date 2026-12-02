@@ -98,6 +98,7 @@ class StepCaches:
     def _scratch_state(self, c, el: EngineLayer, ratio, seq_lens, query_lens) -> None:
         if el.ring is None or el.ring_blocks is None:
             raise ValueError("a ratio-2 KV source needs its compressor ring")
+        ring_blocks = el.ring_blocks
         cap = el.ring.shape[1]
         if cap < ratio:
             raise ValueError(f"compressor ring of {cap} rows < ratio {ratio}")
@@ -132,7 +133,7 @@ class StepCaches:
             rq = torch.tensor(req, dtype=torch.long, device=dev)
             p = torch.tensor(pos, dtype=torch.long, device=dev)
             scratch = table[rq, p // STATE_BLOCK].long() * STATE_BLOCK + p % STATE_BLOCK
-            return el.ring_blocks[rq].long(), p % cap, scratch
+            return ring_blocks[rq].long(), p % cap, scratch
 
         if carry_req:
             rb, row, scratch = slots(carry_req, carry_pos)

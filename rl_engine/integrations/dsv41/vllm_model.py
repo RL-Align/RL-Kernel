@@ -40,6 +40,7 @@ import functools
 import importlib
 import os
 import pathlib
+from typing import Any
 
 import torch
 from torch import nn
@@ -218,9 +219,9 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         self.rlk_config = cfg
         self.rlk_max_len = mc.max_model_len
         self.rlk_n_layers = n_layers
-        self.rlk_model = None  # Dsv41Model, built in load_weights
+        self.rlk_model: Any = None  # Dsv41Model, built in load_weights
         self.rlk_dump_step = 0
-        self.rlk_graphs = None  # decode_graphs.DecodeGraphs, with RL_KERNEL_DSV41_GRAPH=1
+        self.rlk_graphs: Any = None  # decode_graphs.DecodeGraphs, with RL_KERNEL_DSV41_GRAPH=1
         self.rlk_max_seqs = vllm_config.scheduler_config.max_num_seqs
 
         # vLLM's attention layers, built on the meta device: they register their caches
@@ -449,9 +450,7 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         if m.hasher is not None:
             if lookback_token_ids is None:
                 raise RuntimeError("the model has Engram layers: vLLM passed no look-back ids")
-            windows = engram_windows(
-                ids, qsl, lookback_token_ids, m.config.engram_max_ngram_size
-            )
+            windows = engram_windows(ids, qsl, lookback_token_ids, m.config.engram_max_ngram_size)
         dump = os.environ.get(ENV_DUMP)
         if dump and not os.path.isdir(dump):
             dump = None
@@ -541,5 +540,3 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
             path / f"step{self.rlk_dump_step:05d}.pt",
         )
         self.rlk_dump_step += 1
-
-

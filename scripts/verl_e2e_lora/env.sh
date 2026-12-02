@@ -19,12 +19,19 @@ if [[ $MODEL_FAMILY == dsv41 ]]; then
   else export MODEL_CUT=$MODEL_DIR-L$LAYERS; fi
 else
   export MODEL_DIR=$LORA_E2E_ROOT/models/DeepSeek-V4-Flash
-  export LAYERS=${LAYERS:-4}          # first N layers of the checkpoint (README section 0)
+  export LAYERS=${LAYERS:-43}         # first N layers of the checkpoint (README section 0)
   export MODEL_CUT=$LORA_E2E_ROOT/models/DeepSeek-V4-Flash-L$LAYERS
+fi
+# `run.sh gate` runs on one or two GPUs: a view of the first 4 layers (window, window, C4,
+# C128), or the run's own view when that is as small.
+if [[ $MODEL_FAMILY != dsv41 ]]; then
+  if (( LAYERS <= 4 )); then export GATE_CUT=$MODEL_CUT
+  else export GATE_CUT=$LORA_E2E_ROOT/models/DeepSeek-V4-Flash-L4; fi
 fi
 
 # --- Model and data ---
-export MODEL_REPO=deepseek-ai/DeepSeek-V4-Flash
+if [[ $MODEL_FAMILY == dsv41 ]]; then export MODEL_REPO=deepseek-ai/DeepSeek-V4.1-Flash
+else export MODEL_REPO=deepseek-ai/DeepSeek-V4-Flash; fi
 HF_DATA=https://huggingface.co/datasets/BytedTsinghua-SIA
 export TRAIN_URL=$HF_DATA/DAPO-Math-17k/resolve/main/data/dapo-math-17k.parquet
 export VAL_URL=$HF_DATA/AIME-2024/resolve/main/data/aime-2024.parquet
@@ -58,6 +65,9 @@ export RLK41_ENV=${RLK41_ENV:-$LORA_E2E_ROOT/envs/rlk41}
 if [[ $MODEL_FAMILY == dsv41 ]]; then export RLK_ENV=$RLK41_ENV; fi
 export VLLM_FORK_REPO=https://github.com/ISEEKYAN/vllm.git
 export VLLM_FORK_COMMIT=1a6542cdebbaabbf9972c358de8d6baa54e46b0c   # vLLM #54955 lineage
+# DSv4.1's rollout: vLLM main (it has vllm/models/deepseek_v41), built from source
+export VLLM_MAIN_REPO=https://github.com/vllm-project/vllm.git
+export VLLM_MAIN_COMMIT=3f86db3b2df84dc2e4d10b81da43afad132d66c6
 # vLLM's DS4 deterministic top-k, built by setup.sh (the BI rollout loads it)
 export DS4_BI_TOPK_LIB=${DS4_BI_TOPK_LIB:-$LORA_E2E_ROOT/build/ds4_bi_topk/ds4_bi_topk.so}
 export DEEPGEMM_REPO=https://github.com/vllm-project/DeepGEMM.git

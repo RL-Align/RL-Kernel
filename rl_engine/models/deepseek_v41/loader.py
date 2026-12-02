@@ -102,8 +102,8 @@ def checkpoint_spec(
         spec[p + "ffn.gate.weight"] = ((c.n_routed_experts, h), bf)
         spec[p + "ffn.gate.bias"] = ((c.n_routed_experts,), f32)
         f = c.moe_intermediate_size
-        for e in range(n_experts):
-            x = f"{p}ffn.experts.{e}."
+        for j in range(n_experts):
+            x = f"{p}ffn.experts.{j}."
             _fp4(spec, x + "w1", f, h)
             _fp4(spec, x + "w3", f, h)
             _fp4(spec, x + "w2", h, f)
@@ -398,13 +398,12 @@ def load_model(
     if mmap_tables and not isinstance(src, SafetensorsDir):
         raise ValueError('engram_table_device="mmap" needs a checkpoint directory')
     table_device = (
-        device
-        if engram_table_device is None or mmap_tables
-        else torch.device(engram_table_device)
+        device if engram_table_device is None or mmap_tables else torch.device(engram_table_device)
     )
 
     def table(name):
         return _mmap_tensor(src, name) if mmap_tables else src[name].to(table_device)
+
     n = config.num_hidden_layers if num_layers is None else num_layers
 
     def t(name):
