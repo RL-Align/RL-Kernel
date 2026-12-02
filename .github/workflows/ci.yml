@@ -122,8 +122,12 @@ jobs:
             tests/backends/rocm/test_rocm_lm_head_weight_cache.py \
             -v
 
-      - name: Run WS2 Vocab-Parallel Logprob Tests (CPU-safe)
-        run: python -m pytest tests/distributed/tp/test_vocab_parallel_logp.py -v
+      - name: Run Vocab-Parallel Logprob and Embedding Tests (CPU-safe)
+        run: |
+          python -m pytest -v \
+            tests/distributed/tp/test_vocab_parallel_logp.py \
+            tests/distributed/tp/test_vocab_parallel_embedding.py \
+            tests/benchmarks/test_vocab_parallel_embedding_benchmark.py
 
       - name: Run WS2 Wrapper Interface and FFN Tests (CPU-safe)
         run: |
