@@ -1302,16 +1302,43 @@ def _patch_qwen3_strict_model(
         output = output_2d.reshape(*x.shape[:-1], layer.weight.shape[0])
         return output
 
+    route_row_projection = (
+        use_strict_projections
+        and row_parallel_cls is not None
+        and (integration is not None or deterministic_collectives)
+    )
+
+    def projection_rejection(layer: Any, x: torch.Tensor, partitions: int = 1) -> str | None:
+        if (
+            x.ndim < 2
+            or x.dtype != layer.weight.dtype
+            or x.size(-1) != layer.weight.size(-1) * partitions
+        ):
+            return "projection requires matching hidden and weight dimensions"
+        if (
+            getattr(layer, _STRICT_O_PROJ_FUSED_ALL_REDUCE_MARKER, False)
+            and getattr(layer, "bias", None) is not None
+            and not layer.skip_bias_add
+        ):
+            return "strict ROCm o_proj fusion requires a bias-free linear"
+        return None
+
     def routed_linear_apply(method: Any, layer: Any, x: torch.Tensor, bias=None):
         marker = getattr(layer, _STRICT_PROJECTION_MARKER, None)
         if integration is None or marker not in {"qkv", "o_proj"}:
             return deterministic_linear_apply(method, layer, x, bias)
 
+        if marker == "o_proj" and route_row_projection and isinstance(layer, row_parallel_cls):
+            # RowParallelLinear owns routing and the collective. Its native
+            # forward reaches this hook with the same rejected local input.
+            if not integration.plan.group_enabled(G2) or projection_rejection(layer, x):
+                return unquantized_apply(method, layer, x, bias)
+            return deterministic_linear_apply(method, layer, x, bias)
+
         def project():
-            if x.ndim < 2 or x.dtype != layer.weight.dtype or x.size(-1) != layer.weight.size(-1):
-                raise UnsupportedGroupPath(
-                    "projection requires matching hidden and weight dimensions"
-                )
+            reason = projection_rejection(layer, x)
+            if reason is not None:
+                raise UnsupportedGroupPath(reason)
             return deterministic_linear_apply(method, layer, x, bias)
 
         return integration.execute_group(
@@ -1468,22 +1495,17 @@ def _patch_qwen3_strict_model(
                 canonical_tp == int(module.tp_size),
             )
 
-    if (
-        deterministic_collectives
-        and use_strict_projections
-        and row_parallel_cls is not None
-        and not hasattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER)
-    ):
+    if route_row_projection and not hasattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER):
         row_parallel_forward = row_parallel_cls.forward
 
-        def strict_row_parallel_forward(instance: Any, input_: torch.Tensor) -> Any:
+        def deterministic_row_parallel_forward(instance: Any, input_: torch.Tensor) -> Any:
             collective = getattr(instance, _STRICT_O_PROJ_COLLECTIVE_MARKER, None)
             if collective is None:
                 output = row_parallel_forward(instance, input_)
                 if (
                     integration is not None
                     and not torch._dynamo.is_compiling()
-                    and getattr(instance, _STRICT_PROJECTION_MARKER, None) == "o_proj"
+                    and deterministic_collectives
                     and int(instance.tp_size) == 1
                 ):
                     integration.record_collective_execution(
@@ -1537,6 +1559,35 @@ def _patch_qwen3_strict_model(
                 return output
             output_bias = instance.bias if instance.skip_bias_add else None
             return output, output_bias
+
+        def strict_row_parallel_forward(instance: Any, input_: torch.Tensor) -> Any:
+            if getattr(instance, _STRICT_PROJECTION_MARKER, None) != "o_proj":
+                return row_parallel_forward(instance, input_)
+            setattr(instance, _STRICT_DIRECT_STAGING_MARKER, False)
+            if integration is None:
+                return deterministic_row_parallel_forward(instance, input_)
+
+            def native():
+                return row_parallel_forward(instance, input_)
+
+            if not integration.plan.group_enabled(G2):
+                return native()
+            partitions = 1 if getattr(instance, "input_is_parallel", True) else instance.tp_size
+            reason = projection_rejection(instance, input_, partitions)
+
+            def selected():
+                if reason is not None:
+                    raise UnsupportedGroupPath(reason)
+                return deterministic_row_parallel_forward(instance, input_)
+
+            return integration.execute_group(
+                G2,
+                "o_proj",
+                selected,
+                native if reason is not None else None,
+                backend="rlkernel.det_gemm.projection.v1",
+                coupled_collective="o_proj_collective",
+            )
 
         setattr(row_parallel_cls, _STRICT_ROW_PARALLEL_PATCH_MARKER, row_parallel_forward)
         row_parallel_cls.forward = strict_row_parallel_forward
@@ -1644,7 +1695,15 @@ def _patch_qwen3_strict_model(
         linear_method_cls.apply = routed_linear_apply
         if integration is not None:
             integration.record_group_hook(G2, "qkv_proj", "vllm.UnquantizedLinearMethod.apply")
-            integration.record_group_hook(G2, "o_proj", "vllm.UnquantizedLinearMethod.apply")
+            integration.record_group_hook(
+                G2,
+                "o_proj",
+                (
+                    "vllm.RowParallelLinear.forward"
+                    if route_row_projection
+                    else "vllm.UnquantizedLinearMethod.apply"
+                ),
+            )
             if deterministic_collectives:
                 integration.record_group_hook(
                     G5, "o_proj_collective", "vllm.RowParallelLinear.forward"

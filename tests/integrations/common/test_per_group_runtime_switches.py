@@ -668,3 +668,293 @@ def test_megatron_fused_norm_and_projection_are_independent(monkeypatch, selecte
     groups = integration.readback()["groups"]
     assert groups[selected]["call_count"] == 1
     assert groups["G2" if selected == "G1" else "G1"]["actual_backend"] == "unobserved"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_compile_eager_rejects_reported_strict_fallback(legacy):
+    def selected(x):
+        return x + 1
+
+    selected.provenance = {"execution": {"fallback": True, "actual_backend": "native.test"}}
+    plan = (
+        IntegrationPlan.from_case_ids(attention="R/R")
+        if legacy
+        else IntegrationPlan.from_mode("strict")
+    )
+    integration = _integration("vllm", plan, attention=selected)
+
+    def forward(x):
+        return integration.execute("attention", torch.neg if legacy else None, x) * 2
+
+    with pytest.raises(RuntimeError, match="operator reported fallback|route reported fallback"):
+        torch.compile(forward, fullgraph=True, backend="eager")(torch.ones(2))
+    report = integration.readback()
+    if legacy:
+        assert report["fallbacks"]
+    else:
+        assert report["groups"]["G3"]["subpaths"]["attention_core"]["fallback"]
+
+
+def test_compile_eager_records_relaxed_fallback_on_each_execution():
+    integration = _integration("vllm", IntegrationPlan.from_groups("G1"))
+
+    def forward(x):
+        def selected():
+            raise UnsupportedGroupPath("test native RMSNorm")
+
+        return integration.execute_group(
+            G1, "rmsnorm", selected, lambda: x + 1, backend="rlkernel.rms_norm.strict.v1"
+        )
+
+    compiled = torch.compile(forward, fullgraph=True, backend="eager")
+    for count in (1, 2):
+        torch.testing.assert_close(compiled(torch.tensor([count])), torch.tensor([count + 1]))
+        report = integration.readback()
+        norm = report["groups"]["G1"]["subpaths"]["rmsnorm"]
+        assert norm["call_count"] == count
+        assert norm["fallback"] and report["deviated_from_preset"]
+
+
+def _gloo_megatron_preflight(rank, rendezvous):
+    from datetime import timedelta
+
+    from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15)
+    )
+    try:
+        for mode in ("strict", "relaxed"):
+            group = dist.group.WORLD
+            plan = (
+                IntegrationPlan.from_mode("strict")
+                if mode == "strict"
+                else IntegrationPlan.from_groups("G4")
+            )
+            provider = Mock(side_effect=AssertionError("operator passed rejected preflight"))
+            operator = mops.MegatronLogpOperator(
+                provider, linear_logp=LinearLogpWrapper(), group_routing=True
+            )
+            integration = _integration("megatron", plan, logp=operator)
+            request = NS(
+                tensor_parallel_group=group,
+                context=(
+                    NS(
+                        hidden=torch.ones(2, 4),
+                        projection=NS(weight=torch.ones(8, 4)),
+                        vocab_partition=NS(local_start=0, padded_size=16, real_size=16),
+                    )
+                    if rank == 0
+                    else NS()
+                ),
+            )
+            native = Mock(return_value="native result")
+            with pytest.MonkeyPatch.context() as patch:
+                reduce = dist.all_reduce
+
+                def checked_reduce(tensor, *, op, group, reduce=reduce):
+                    assert tensor.device.type == "cpu" and op == dist.ReduceOp.MAX
+                    return reduce(tensor, op=op, group=group)
+
+                consensus = Mock(side_effect=checked_reduce)
+                patch.setattr(dist, "all_reduce", consensus)
+                if mode == "strict":
+                    reason = "another TP rank" if rank == 0 else "missing structural context"
+                    with pytest.raises(RuntimeError, match=reason):
+                        integration.execute("logp", native, request)
+                else:
+                    assert integration.execute("logp", native, request) == "native result"
+                consensus.assert_called_once()
+            assert native.call_count == int(mode == "relaxed")
+            provider.assert_not_called()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo process-group backend")
+def test_megatron_tp2_gloo_g4_preflight_with_no_tensors_on_one_rank(tmp_path):
+    torch.multiprocessing.spawn(
+        _gloo_megatron_preflight, args=((tmp_path / "gloo").as_uri(),), nprocs=2, join=True
+    )
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_megatron_cuda_rope_rejects_fusion(monkeypatch, strict):
+    import sys
+
+    native = Mock(side_effect=lambda tensor, *_a, **_k: tensor + 1)
+    attention = NS(__name__="attention", apply_rotary_pos_emb=native)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.attention", attention)
+    monkeypatch.setattr(torch.version, "hip", None)
+    plan = IntegrationPlan.from_mode("strict") if strict else IntegrationPlan.from_groups("G1")
+    integration = _integration("megatron", plan)
+    mrun._patch_strict_rocm_rope(integration)
+    x = torch.zeros(2)
+    config = NS(apply_rope_fusion=True)
+    if strict:
+        with pytest.raises(RuntimeError, match="apply_rope_fusion=False"):
+            attention.apply_rotary_pos_emb(x, x, config)
+    else:
+        torch.testing.assert_close(attention.apply_rotary_pos_emb(x, x, config), x + 1)
+    assert native.call_count == int(not strict)
+    report = integration.readback()
+    rope = report["groups"]["G1"]["subpaths"]["rope"]
+    assert rope["fallback"] and rope["call_count"] == int(not strict)
+    assert report["deviated_from_preset"] == (not strict)
+
+
+def test_megatron_install_failure_leaves_no_active_integration(monkeypatch):
+    import sys
+
+    from rl_engine.integrations.common import state
+
+    monkeypatch.setattr(state, "_ACTIVE", {})
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.linear_cross_entropy", None)
+    plan = IntegrationPlan.from_groups("G4")
+    with pytest.raises(ModuleNotFoundError, match="linear_cross_entropy"):
+        mrun.install_megatron_integration(plan, attention_classes=(), ffn_classes=())
+    assert state.get_active_integration("megatron") is None
+    installed = mrun.install_megatron_integration(
+        IntegrationPlan.from_mode("off"), attention_classes=(), ffn_classes=()
+    )
+    assert state.get_active_integration("megatron") is installed
+
+
+def test_megatron_install_rolls_back_earlier_hooks_and_can_retry(monkeypatch):
+    import sys
+
+    from rl_engine.integrations.common import state
+
+    class SelfAttention:
+        pass
+
+    class MLP:
+        def forward(self, x):
+            return x
+
+    native = Mock()
+    attention = NS(__name__="attention", SelfAttention=SelfAttention, apply_rotary_pos_emb=native)
+    monkeypatch.setitem(sys.modules, "megatron.core.transformer.attention", attention)
+    monkeypatch.setattr(state, "_ACTIVE", {})
+    monkeypatch.setattr(torch.version, "hip", None)
+
+    class Norm:
+        def forward(self, x):
+            return x
+
+    original_norm = Norm.forward
+    patch_norm = mrun._patch_strict_te_rms_norm
+    monkeypatch.setattr(
+        mrun, "_patch_strict_te_rms_norm", lambda **kwargs: patch_norm(Norm, **kwargs)
+    )
+    patch_projections = Mock(side_effect=RuntimeError("injected projection patch failure"))
+    monkeypatch.setattr(mrun, "_patch_strict_attention_projections", patch_projections)
+    original_mlp = MLP.__init__
+    plan = IntegrationPlan.from_groups("G1,G2")
+    with pytest.raises(RuntimeError, match="injected projection"):
+        mrun.install_megatron_integration(plan, attention_classes=(), ffn_classes=(MLP,))
+    assert state.get_active_integration("megatron") is None
+    assert attention.apply_rotary_pos_emb is native
+    assert not hasattr(attention, mrun._STRICT_ROCM_ROPE_PATCH_MARKER)
+    assert Norm.forward is original_norm
+    assert not hasattr(Norm, mrun._STRICT_TE_RMS_NORM_PATCH_MARKER)
+    assert MLP.__init__ is original_mlp
+    patch_projections.side_effect = None
+    installed = mrun.install_megatron_integration(plan, attention_classes=(), ffn_classes=(MLP,))
+    assert state.get_active_integration("megatron") is installed
+    assert attention.apply_rotary_pos_emb is not native
+    assert installed.readback()["groups"]["G1"]["installed_hooks"]
+
+
+@pytest.mark.parametrize("rocm", [False, True])
+def test_vllm_o_proj_falls_back_to_whole_row_forward(monkeypatch, rocm):
+    from vllm.distributed import parallel_state
+
+    integration = _integration("vllm", IntegrationPlan.from_groups("G2,G5"))
+    monkeypatch.setattr(torch.version, "hip", "6.3" if rocm else None)
+    monkeypatch.setattr(vrun, "_vllm_cp_world", lambda: 1)
+    monkeypatch.setattr(vrun, "_RLK_O_PROJ_COLLECTIVE_BACKEND", None)
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: NS(device_group=object()))
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "2")
+    monkeypatch.setenv("RL_KERNEL_VLLM_CUDAGRAPH_MAX_CAPTURE_SIZE", "2")
+    calls = []
+
+    class Method:
+        def apply(self, layer, x, bias=None):
+            calls.append("native GEMM")
+            return x @ layer.weight.T
+
+    class Row:
+        input_is_parallel = reduce_results = return_bias = True
+        tp_size = 2
+        tp_rank = 0
+        bias = None
+        skip_bias_add = False
+        weight = torch.eye(4)
+        quant_method = Method()
+
+        def forward(self, x):
+            result = self.quant_method.apply(self, x)
+            calls.append("native all-reduce")
+            return result * 2, None
+
+    class Attention:
+        def __init__(self):
+            self.qkv_proj = NS(weight=torch.eye(4), tp_size=2)
+            self.o_proj = Row()
+
+    staging = torch.empty(2, 4)
+    collective = NS(
+        direct_staging_view=Mock(return_value=staging),
+        prepare_direct_staging_views=Mock(),
+        _handle=9,
+        backend_id="test",
+    )
+    monkeypatch.setattr(vrun, "collective_for_group", lambda _: collective)
+    monkeypatch.setattr(vrun, "deterministic_staging_reserve", Mock())
+
+    def staged_reduce(x, **kwargs):
+        assert x.data_ptr() == staging.data_ptr()
+        calls.append("staged all-reduce")
+        return x * 2
+
+    def project(x, w, *, out):
+        calls.append("staged GEMM")
+        assert out is staging
+        return out.copy_(x @ w.T)
+
+    monkeypatch.setattr(vrun, "deterministic_all_reduce_staged", staged_reduce)
+    if rocm:
+        rocm_gemm = importlib.import_module("rl_engine.backends.rocm.gemm.det_gemm")
+
+        def fused(x, w, **kwargs):
+            calls.append("fused GEMM and all-reduce")
+            return (x @ w.T) * 2
+
+        monkeypatch.setattr(rocm_gemm, "det_gemm_linear_all_reduce_inference", fused)
+    vrun._patch_qwen3_strict_model(
+        rms_norm_cls=NS(forward_native=None),
+        linear_method_cls=Method,
+        attention_cls=Attention,
+        row_parallel_cls=Row,
+        det_gemm=NS(linear=project),
+        integration=integration,
+        use_strict_norm=False,
+    )
+    row = Attention().o_proj
+    if rocm:
+        setattr(row, vrun._STRICT_O_PROJ_COMPILED_COLLECTIVE_SLOT, 30)
+        setattr(row, vrun._STRICT_O_PROJ_FUSED_ALL_REDUCE_MARKER, True)
+    x = torch.ones(2, 4)
+    torch.testing.assert_close(row.forward(x)[0], 2 * x)
+    assert getattr(row, vrun._STRICT_DIRECT_STAGING_MARKER) is (not rocm)
+    torch.testing.assert_close(row.forward(x[0])[0], 2 * x[0])
+    assert not getattr(row, vrun._STRICT_DIRECT_STAGING_MARKER)
+    strict_calls = ["fused GEMM and all-reduce"] if rocm else ["staged GEMM", "staged all-reduce"]
+    assert calls == strict_calls + ["native GEMM", "native all-reduce"]
+    report = integration.readback()
+    assert report["deviated_from_preset"]
+    for group, path in (("G2", "o_proj"), ("G5", "o_proj_collective")):
+        item = report["groups"][group]["subpaths"][path]
+        assert item["fallback"] and item["call_count"] == 2
+        assert "matching hidden and weight dimensions" in item["fallback_reason"]

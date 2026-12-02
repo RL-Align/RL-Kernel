@@ -10,6 +10,9 @@ import io
 import os
 import pathlib
 from collections.abc import Callable, Iterable
+from contextlib import ExitStack
+from contextvars import ContextVar
+from threading import Lock
 from types import MethodType
 from typing import Any
 
@@ -45,6 +48,27 @@ _STRICT_LOGP_OUTPUT_PATCH_MARKER = "__rl_kernel_original_strict_logp_output_forw
 _STRICT_LOGP_REUSABLE_MARKER = "__rl_kernel_reusable_local_logits__"
 _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
+
+
+_INSTALL_LOCK = Lock()
+_INSTALL_ROLLBACK: ContextVar[ExitStack | None] = ContextVar(
+    "megatron_install_rollback", default=None
+)
+
+
+def _set_patch_attribute(owner: Any, name: str, value: Any) -> None:
+    rollback = _INSTALL_ROLLBACK.get()
+    if rollback is None:
+        setattr(owner, name, value)
+        return
+    attributes = vars(owner)
+    if name in attributes:
+        original = attributes[name]
+        setattr(owner, name, value)
+        rollback.callback(setattr, owner, name, original)
+    else:
+        setattr(owner, name, value)
+        rollback.callback(delattr, owner, name)
 
 
 def _alignment_diagnostics_enabled() -> bool:
@@ -233,8 +257,8 @@ def _patch_layer_alignment_diagnostics() -> None:
             )
         return result
 
-    setattr(TransformerLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER, original)
-    TransformerLayer.forward = wrapped
+    _set_patch_attribute(TransformerLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER, original)
+    _set_patch_attribute(TransformerLayer, "forward", wrapped)
 
 
 def _strict_rocm_rope_positions(
@@ -356,7 +380,9 @@ def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> N
             if bool(getattr(config, "multi_latent_attention", False)) or float(mscale) != 1.0:
                 raise UnsupportedGroupPath("aligned RoPE does not support MLA or mscale != 1")
             if operator is None:
-                # Megatron's CUDA Qwen layout matches vLLM's NeoX rotary operation.
+                if getattr(config, "apply_rope_fusion", False):
+                    raise UnsupportedGroupPath("aligned CUDA RoPE requires apply_rope_fusion=False")
+                # Preserve the CUDA arithmetic of Megatron's unfused NeoX layout.
                 return native()
             if freqs.ndim < 1 or int(freqs.shape[-1]) != int(tensor.shape[-1]):
                 raise UnsupportedGroupPath("strict ROCm RoPE requires full-dimension frequencies")
@@ -370,8 +396,8 @@ def _patch_strict_rocm_rope(integration: MegatronIntegration | None = None) -> N
         return aligned() if operator is not None else native()
 
     strict_apply_rotary_pos_emb.__name__ = getattr(original, "__name__", "apply_rotary_pos_emb")
-    setattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
-    attention_module.apply_rotary_pos_emb = strict_apply_rotary_pos_emb
+    _set_patch_attribute(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
+    _set_patch_attribute(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)
     if integration is not None:
         integration.record_group_hook(
             G1, "rope", f"{attention_module.__name__}.apply_rotary_pos_emb"
@@ -728,8 +754,8 @@ def _patch_forward(
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
     wrapped.__doc__ = getattr(original, "__doc__", None)
-    setattr(cls, _PATCH_MARKER, original)
-    cls.forward = wrapped
+    _set_patch_attribute(cls, _PATCH_MARKER, original)
+    _set_patch_attribute(cls, "forward", wrapped)
 
 
 def _patch_strict_attention_projections(
@@ -1095,11 +1121,11 @@ def _patch_strict_attention_projections(
             return deterministic_output_projection(instance, input, weight, kwargs.get("bias"))
         return row_forward_impl(instance, input, weight, *args, **kwargs)
 
-    setattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER, attention_init)
-    self_attention_cls.__init__ = attention_init_wrapped
+    _set_patch_attribute(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER, attention_init)
+    _set_patch_attribute(self_attention_cls, "__init__", attention_init_wrapped)
     if integration is None:
-        column_linear_cls._forward_impl = column_forward_impl_wrapped
-        row_linear_cls._forward_impl = row_forward_impl_wrapped
+        _set_patch_attribute(column_linear_cls, "_forward_impl", column_forward_impl_wrapped)
+        _set_patch_attribute(row_linear_cls, "_forward_impl", row_forward_impl_wrapped)
     else:
         integration.record_group_hook(G2, "qkv_proj", "megatron.SelfAttention.linear_qkv.forward")
         integration.record_group_hook(G2, "o_proj", "megatron.SelfAttention.linear_proj.forward")
@@ -1164,7 +1190,7 @@ def _patch_fused_norm_with_native_linear(
 
         projection.forward = forward
 
-    owner.__init__ = init
+    _set_patch_attribute(owner, "__init__", init)
     integration.record_group_hook(G1, "rmsnorm", f"{owner.__name__}.{projection_name}.forward")
 
 
@@ -1216,8 +1242,8 @@ def _patch_strict_te_rms_norm(
             backend="rlkernel.rms_norm.strict.v1",
         )
 
-    setattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER, original)
-    rms_norm_cls.forward = wrapped
+    _set_patch_attribute(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER, original)
+    _set_patch_attribute(rms_norm_cls, "forward", wrapped)
     if integration is not None:
         integration.record_group_hook(G1, "rmsnorm", f"{rms_norm_cls.__name__}.forward")
 
@@ -1297,9 +1323,9 @@ def _patch_strict_logp_output_layer(
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
     wrapped.__doc__ = getattr(original, "__doc__", None)
-    setattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER, original)
-    setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
-    linear_cross_entropy_cls.forward = wrapped
+    _set_patch_attribute(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER, original)
+    _set_patch_attribute(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
+    _set_patch_attribute(linear_cross_entropy_cls, "forward", wrapped)
     if integration is not None:
         integration.record_group_hook(G4, "lm_head", "megatron.LinearCrossEntropyModule.forward")
 
@@ -1311,7 +1337,21 @@ def install_megatron_integration(
     ffn_classes: Iterable[type[Any]] | None = None,
 ) -> MegatronIntegration:
     """Install Attention, dense FFN and structural Logp routes in one actor."""
+    with _INSTALL_LOCK, ExitStack() as rollback:
+        token = _INSTALL_ROLLBACK.set(rollback)
+        try:
+            integration = _install_megatron_integration(plan, attention_classes, ffn_classes)
+            rollback.pop_all()
+            return integration
+        finally:
+            _INSTALL_ROLLBACK.reset(token)
 
+
+def _install_megatron_integration(
+    plan: IntegrationPlan,
+    attention_classes: Iterable[type[Any]] | None,
+    ffn_classes: Iterable[type[Any]] | None,
+) -> MegatronIntegration:
     existing = get_active_integration("megatron")
     if existing is not None:
         if not isinstance(existing, MegatronIntegration):
@@ -1364,7 +1404,6 @@ def install_megatron_integration(
     if ffn and not resolved_ffn:
         raise RuntimeError("R/R Megatron FFN selected but no supported class was found")
 
-    set_active_integration("megatron", integration)
     _patch_layer_alignment_diagnostics()
     if logp:
         if grouped:
@@ -1421,6 +1460,7 @@ def install_megatron_integration(
             "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
             "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
         )
+    set_active_integration("megatron", integration)
     return integration
 
 

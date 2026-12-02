@@ -1608,7 +1608,7 @@ class VllmLogpOperator:
             )
         except ValueError as exc:
             reason = str(exc)
-        agree_group_preflight(reason, source_logits, tp_group, world)
+        agree_group_preflight(reason, tp_group, world)
 
     def _score_local_logits(self, *args, **kwargs):
         assert self._linear_logp is not None
