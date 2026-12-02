@@ -398,13 +398,12 @@ def load_model(
     if mmap_tables and not isinstance(src, SafetensorsDir):
         raise ValueError('engram_table_device="mmap" needs a checkpoint directory')
     table_device = (
-        device
-        if engram_table_device is None or mmap_tables
-        else torch.device(engram_table_device)
+        device if engram_table_device is None or mmap_tables else torch.device(engram_table_device)
     )
 
     def table(name):
         return _mmap_tensor(src, name) if mmap_tables else src[name].to(table_device)
+
     n = config.num_hidden_layers if num_layers is None else num_layers
 
     def t(name):

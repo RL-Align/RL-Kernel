@@ -449,9 +449,7 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         if m.hasher is not None:
             if lookback_token_ids is None:
                 raise RuntimeError("the model has Engram layers: vLLM passed no look-back ids")
-            windows = engram_windows(
-                ids, qsl, lookback_token_ids, m.config.engram_max_ngram_size
-            )
+            windows = engram_windows(ids, qsl, lookback_token_ids, m.config.engram_max_ngram_size)
         dump = os.environ.get(ENV_DUMP)
         if dump and not os.path.isdir(dump):
             dump = None
@@ -541,5 +539,3 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
             path / f"step{self.rlk_dump_step:05d}.pt",
         )
         self.rlk_dump_step += 1
-
-

@@ -287,8 +287,9 @@ class DecodeGraphs:
             if self.pool is None:
                 self.pool = torch.cuda.graph_pool_handle()
             g = torch.cuda.CUDAGraph()
-            with torch.no_grad(), torch.cuda.graph(
-                g, pool=self.pool, capture_error_mode="thread_local"
+            with (
+                torch.no_grad(),
+                torch.cuda.graph(g, pool=self.pool, capture_error_mode="thread_local"),
             ):
                 self._body(B)
         finally:

@@ -201,7 +201,6 @@ class Dsv41Batch:
             entries=entries,
         )
 
-
     @classmethod
     def decode_static(
         cls, seq_lens: Tensor, window: int, max_model_len: int, ratios=(1, 2)

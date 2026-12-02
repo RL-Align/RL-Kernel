@@ -89,22 +89,36 @@ def main() -> None:
         if layer == 0:
             step["n"] += 1
         if step["n"] <= args.calls and layer is not None and layer < args.layers:
-            emit(f"=== step {step['n']} layer {layer} {type(self).__name__} tokens "
-                 f"{hidden_states.shape[0]} positions {positions[:16].tolist()}")
-            for attr in ("compress_ratio", "is_kv_source", "kv_source_layer_id",
-                         "compressed_cache_prefix", "window_size", "head_dim",
-                         "n_local_heads", "padded_heads", "kv_cache_dtype",
-                         "swa_bytes_per_token", "compressed_bytes_per_token",
-                         "kv_page_alignment", "prefix"):
+            emit(
+                f"=== step {step['n']} layer {layer} {type(self).__name__} tokens "
+                f"{hidden_states.shape[0]} positions {positions[:16].tolist()}"
+            )
+            for attr in (
+                "compress_ratio",
+                "is_kv_source",
+                "kv_source_layer_id",
+                "compressed_cache_prefix",
+                "window_size",
+                "head_dim",
+                "n_local_heads",
+                "padded_heads",
+                "kv_cache_dtype",
+                "swa_bytes_per_token",
+                "compressed_bytes_per_token",
+                "kv_page_alignment",
+                "prefix",
+            ):
                 if hasattr(self, attr):
                     emit(f"  {attr}: {getattr(self, attr)}")
             for name, mod in self.named_modules():
                 kv = getattr(mod, "kv_cache", None)
                 if isinstance(kv, torch.Tensor) and kv.numel():
-                    emit(f"  cache {name or '<self>'} ({type(mod).__name__}, "
-                         f"prefix {getattr(mod, 'prefix', '?')}, block_size "
-                         f"{getattr(mod, 'block_size', '?')}): {kv.dtype} "
-                         f"{tuple(kv.shape)} stride {kv.stride()}")
+                    emit(
+                        f"  cache {name or '<self>'} ({type(mod).__name__}, "
+                        f"prefix {getattr(mod, 'prefix', '?')}, block_size "
+                        f"{getattr(mod, 'block_size', '?')}): {kv.dtype} "
+                        f"{tuple(kv.shape)} stride {kv.stride()}"
+                    )
             md = get_forward_context().attn_metadata
             if isinstance(md, dict):
                 for key, value in md.items():
@@ -129,8 +143,10 @@ def main() -> None:
         max_num_seqs=8,
         trust_remote_code=True,
     )
-    prompts = [{"prompt_token_ids": list(range(100, 170))},
-               {"prompt_token_ids": list(range(300, 305))}]
+    prompts = [
+        {"prompt_token_ids": list(range(100, 170))},
+        {"prompt_token_ids": list(range(300, 305))},
+    ]
     outs = llm.generate(prompts, SamplingParams(max_tokens=3, temperature=0.0))
     for o in outs:
         emit(f"generated {o.outputs[0].token_ids}")
