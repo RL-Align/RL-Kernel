@@ -21,8 +21,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from rl_engine.platforms.device import device_ctx  # noqa: E402
+from rl_engine.runtime.performance import (  # noqa: E402
+    ExecutionPhase,
+    OperatorPerformanceRecord,
+    OperatorWorkloadKey,
+)
+from rl_engine.runtime.semantic_registry import OperatorInstanceProvenance  # noqa: E402
 from rl_engine.utils.logger import logger  # noqa: E402
 from rl_engine.validation.common import selected_logprobs_reference  # noqa: E402
+from rl_engine.validation.operators import accelerator  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -153,6 +160,14 @@ class GPUProfiler:
         return "AMD-GCN/RDNA"
 
 
+_ALLOWED_TARGETS_BY_PHASE: dict[ExecutionPhase, frozenset[str]] = {
+    ExecutionPhase.TRAIN: frozenset({"training"}),
+    ExecutionPhase.PREFILL: frozenset({"rollout", "training"}),
+    ExecutionPhase.DECODE: frozenset({"rollout"}),
+    ExecutionPhase.VERIFY: frozenset({"rollout"}),
+}
+
+
 class PerformanceProfiler:
     """
     Automated end-to-end performance profiling suite.
@@ -170,48 +185,136 @@ class PerformanceProfiler:
         )
         self._metrics: list[BenchmarkMetrics] = []
 
-    def _sync(self) -> None:
+    def _accel_mod(self) -> Any:
         if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            return torch.cuda if torch.cuda.is_available() else None
+        if self.device.type == "npu":
+            return accelerator._npu() if accelerator.npu_available() else None
+        return None
+
+    def _sync(self) -> None:
+        if (mod := self._accel_mod()) is not None:
+            mod.synchronize(self.device)
 
     def _reset_memory(self) -> None:
-        if self.device.type == "cuda":
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(self.device)
+        if (mod := self._accel_mod()) is not None:
+            mod.reset_peak_memory_stats(self.device)
+
+    def _peak_memory_bytes(self) -> int | None:
+        if (mod := self._accel_mod()) is not None:
+            return int(mod.max_memory_allocated(self.device))
+        return None
 
     def _peak_memory_gb(self) -> float:
-        if self.device.type != "cuda":
-            return 0.0
-        return torch.cuda.max_memory_allocated(self.device) / (1024**3)
+        peak_bytes = self._peak_memory_bytes()
+        return 0.0 if peak_bytes is None else peak_bytes / (1024**3)
 
-    def _time_kernel(self, fn) -> tuple[Any, float, float | None]:
+    def _event_pair(self) -> tuple[Any, Any] | None:
+        if self.device.type not in {"cuda", "npu"}:
+            return None
+        mod = self._accel_mod()
+        event_cls = getattr(mod, "Event", None) if mod is not None else None
+        if event_cls is None:
+            raise ValueError(
+                f"device timing events are required for {self.device.type}, "
+                "but the backend runtime is unavailable"
+            )
+        return event_cls(enable_timing=True), event_cls(enable_timing=True)
+
+    def _time_kernel(
+        self, fn, *, wall_times: list[float] | None = None
+    ) -> tuple[Any, float, float | None]:
         """Run fn with warmup + repeat, return (last_result, median_ms, std_ms)."""
-        result = None
-        for _ in range(max(0, self.warmup)):
-            result = fn()
-        self._sync()
+        mod = self._accel_mod()
+        prev_device = None
+        if mod is not None and self.device.index is not None and hasattr(mod, "set_device"):
+            if hasattr(mod, "current_device"):
+                prev_device = mod.current_device()
+            mod.set_device(self.device)
 
-        elapsed: list[float] = []
-        self._reset_memory()
-        for _ in range(max(1, self.repeat)):
-            if self.device.type == "cuda":
-                start = torch.cuda.Event(enable_timing=True)
-                end = torch.cuda.Event(enable_timing=True)
-                start.record()
+        try:
+            result = None
+            for _ in range(max(0, self.warmup)):
+                result = None
                 result = fn()
-                end.record()
-                end.synchronize()
-                elapsed.append(start.elapsed_time(end))
-            else:
-                t0 = time.perf_counter()
-                result = fn()
-                self._sync()
-                elapsed.append((time.perf_counter() - t0) * 1000.0)
+            result = None
+            self._sync()
 
-        self._sync()
-        median_ms = statistics.median(elapsed)
-        std_ms = statistics.stdev(elapsed) if len(elapsed) > 1 else None
-        return result, median_ms, std_ms
+            elapsed: list[float] = []
+            self._reset_memory()
+            for _ in range(max(1, self.repeat)):
+                result = None
+                events = self._event_pair()
+                if events is not None:
+                    start, end = events
+                    t0 = time.perf_counter()
+                    start.record()
+                    result = fn()
+                    end.record()
+                    end.synchronize()
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    elapsed.append(float(start.elapsed_time(end)))
+                else:
+                    t0 = time.perf_counter()
+                    result = fn()
+                    self._sync()
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    elapsed.append(wall_ms)
+                if wall_times is not None:
+                    wall_times.append(wall_ms)
+
+            self._sync()
+            median_ms = statistics.median(elapsed)
+            std_ms = statistics.stdev(elapsed) if len(elapsed) > 1 else None
+            return result, median_ms, std_ms
+        finally:
+            if prev_device is not None:
+                mod.set_device(prev_device)
+
+    def measure_operator_record(
+        self,
+        fn: Callable[[], Any],
+        *,
+        workload: OperatorWorkloadKey,
+        provenance: OperatorInstanceProvenance,
+        peak_workspace_bytes: int | None = None,
+    ) -> OperatorPerformanceRecord:
+        """Measure one exact operator variant (stream event and wall-clock latencies)."""
+
+        is_hip = self.device.type == "cuda" and bool(getattr(torch.version, "hip", None))
+        platform = "rocm" if is_hip else self.device.type
+        if platform not in {"cpu", "cuda", "rocm", "npu"}:
+            raise ValueError(f"operator measurement has no synchronization for {platform}")
+        prov_target = provenance.target.strip().lower()
+        workload_platform = (
+            "rocm" if is_hip and workload.device_type == "cuda" else workload.device_type
+        )
+        if (
+            workload.semantic_op != provenance.semantic_op
+            or prov_target not in _ALLOWED_TARGETS_BY_PHASE[workload.phase]
+            or workload_platform != platform
+        ):
+            raise ValueError("workload, profiler device, and operator provenance must agree")
+        if self.warmup < 1:
+            raise ValueError("operator measurements require a warmup")
+
+        wall_times: list[float] = []
+        _, kernel_ms, _ = self._time_kernel(fn, wall_times=wall_times)
+        allocated = self._peak_memory_bytes()
+        return OperatorPerformanceRecord(
+            workload=workload,
+            backend_id=provenance.backend_id,
+            descriptor_fingerprint=provenance.descriptor_fingerprint,
+            implementation_fingerprint=provenance.implementation_fingerprint,
+            warmup_iterations=self.warmup,
+            measured_iterations=len(wall_times),
+            synchronized=True,
+            kernel_latency_ms=kernel_ms,
+            peak_workspace_bytes=peak_workspace_bytes,
+            peak_allocated_bytes=allocated,
+            elapsed_latency_ms=statistics.median(wall_times),
+            factory_options_fingerprint=provenance.factory_options_fingerprint,
+        )
 
     def _measure_peak_memory_once(self, fn) -> float:
         """Measure peak allocation for one invocation after the configured warmup."""

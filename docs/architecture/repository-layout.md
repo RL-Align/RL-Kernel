@@ -41,7 +41,7 @@ RL-Kernel/
 │   │   ├── plan.py                 # Executable P/P, P/R, R/P, R/R selections
 │   │   ├── executor.py
 │   │   ├── provenance/            # Stable versioned operator identities
-│   │   └── {selector,performance}/ # Reserved for future measured selection policies
+│   │   └── {selector,performance}/ # Measurement records and constraint-bounded selection
 │   ├── distributed/
 │   │   ├── algorithms/             # Canonical arithmetic/collective ordering
 │   │   └── transports/             # RCCL and transport bindings
@@ -121,9 +121,8 @@ MUSA kernel. Docker images and CI jobs are added only when executable support ex
 
 Strict routing must first establish contract eligibility, supported topology,
 precision, and validated provenance. Performance rankings can only choose among
-eligible implementations. This PR preserves the existing dispatcher, priorities,
-strict/fallback policies and kernel algorithms. The reserved selector/performance
-packages do not introduce an unvalidated fastest-path router.
+eligible implementations. The selector and performance packages record and rank
+measurements; they do not introduce an unvalidated fastest-path router.
 
 ## Tests and acceptance ownership
 
