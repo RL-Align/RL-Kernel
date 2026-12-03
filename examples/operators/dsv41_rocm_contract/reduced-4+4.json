@@ -1,0 +1,158 @@
+{
+  "schema": "dsv41-rocm-reduced-v1",
+  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+  "config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+  "tier": "4+4",
+  "layer_ids": [
+    0,
+    1,
+    2,
+    3,
+    20,
+    21,
+    22,
+    24
+  ],
+  "encoder_layer_ids": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "decoder_layer_ids": [
+    20,
+    21,
+    22,
+    24
+  ],
+  "pp2_stages": [
+    [
+      0,
+      1,
+      2,
+      3
+    ],
+    [
+      20,
+      21,
+      22,
+      24
+    ]
+  ],
+  "substitutions": [
+    {
+      "replaced": 23,
+      "with": 24,
+      "rule": 2
+    }
+  ],
+  "dspark": false,
+  "roles": [
+    {
+      "layer": 0,
+      "part": "encoder",
+      "ratio": 0,
+      "mode": "window",
+      "kv_source": null,
+      "index_source": null,
+      "candidate_source": false,
+      "uses_candidates": false,
+      "engram": null,
+      "routing": "scored",
+      "dspark_tap": false
+    },
+    {
+      "layer": 1,
+      "part": "encoder",
+      "ratio": 0,
+      "mode": "window",
+      "kv_source": null,
+      "index_source": null,
+      "candidate_source": false,
+      "uses_candidates": false,
+      "engram": 0,
+      "routing": "scored",
+      "dspark_tap": false
+    },
+    {
+      "layer": 2,
+      "part": "encoder",
+      "ratio": 2,
+      "mode": "full",
+      "kv_source": 2,
+      "index_source": 2,
+      "candidate_source": false,
+      "uses_candidates": false,
+      "engram": null,
+      "routing": "scored",
+      "dspark_tap": false
+    },
+    {
+      "layer": 3,
+      "part": "encoder",
+      "ratio": 2,
+      "mode": "reuse",
+      "kv_source": 2,
+      "index_source": 2,
+      "candidate_source": false,
+      "uses_candidates": false,
+      "engram": null,
+      "routing": "scored",
+      "dspark_tap": false
+    },
+    {
+      "layer": 20,
+      "part": "decoder",
+      "ratio": 1,
+      "mode": "full",
+      "kv_source": 20,
+      "index_source": 20,
+      "candidate_source": true,
+      "uses_candidates": false,
+      "engram": null,
+      "routing": "scored",
+      "dspark_tap": false
+    },
+    {
+      "layer": 21,
+      "part": "decoder",
+      "ratio": 1,
+      "mode": "reuse",
+      "kv_source": 20,
+      "index_source": 20,
+      "candidate_source": false,
+      "uses_candidates": false,
+      "engram": null,
+      "routing": "scored",
+      "dspark_tap": false
+    },
+    {
+      "layer": 22,
+      "part": "decoder",
+      "ratio": 1,
+      "mode": "reuse",
+      "kv_source": 20,
+      "index_source": 20,
+      "candidate_source": false,
+      "uses_candidates": false,
+      "engram": null,
+      "routing": "scored",
+      "dspark_tap": false
+    },
+    {
+      "layer": 24,
+      "part": "decoder",
+      "ratio": 1,
+      "mode": "reindex",
+      "kv_source": 20,
+      "index_source": 24,
+      "candidate_source": false,
+      "uses_candidates": true,
+      "engram": null,
+      "routing": "scored",
+      "dspark_tap": false
+    }
+  ],
+  "fingerprint": "dae13f7bdf462066f974f68144f5d501954ed49a7310ab382a854739670d29c3"
+}
