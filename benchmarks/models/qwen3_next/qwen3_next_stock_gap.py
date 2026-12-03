@@ -374,6 +374,19 @@ def worker_main(args):
     return 0
 
 
+def step_environment(base_env, out, step, workload):
+    """The arm's environment with a fresh vLLM compile cache for this step.
+
+    vLLM's default cache (``~/.cache/vllm``) is shared by every job. When one TP rank
+    fails to load its cached graph it recompiles and waits in a collective that the ranks
+    which loaded theirs never enter, and the engine hangs. A cache per step keeps every
+    rank on the same path.
+    """
+    env = arm_environment(base_env, STEPS[step][1])
+    env["VLLM_CACHE_ROOT"] = str(out / "cache" / "vllm" / f"{step}-{workload}")
+    return env
+
+
 def run_step(manifest, base_env, script, out, step, workload, inputs, args):
     name = f"{step}-{workload}"
     if not bench.wait_gpus_idle():
@@ -400,7 +413,7 @@ def run_step(manifest, base_env, script, out, step, workload, inputs, args):
         code = subprocess.run(
             command,
             cwd=manifest["source"],
-            env=arm_environment(base_env, STEPS[step][1]),
+            env=step_environment(base_env, out, step, workload),
             stdout=handle,
             stderr=subprocess.STDOUT,
             timeout=args.timeout,

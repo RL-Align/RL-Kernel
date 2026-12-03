@@ -212,6 +212,15 @@ def test_steps_run_stock_rollouts_stock_and_strict_replay():
     }
 
 
+def test_each_step_gets_its_own_vllm_compile_cache(tmp_path):
+    base = {"PATH": "/bin", "VLLM_CACHE_ROOT": "/home/shared"}
+    first = gap.step_environment(base, tmp_path, "rollout-primary", "synthetic")
+    second = gap.step_environment(base, tmp_path, "rollout-repeat", "synthetic")
+    assert first["VLLM_CACHE_ROOT"] != second["VLLM_CACHE_ROOT"]
+    assert first["VLLM_CACHE_ROOT"].startswith(str(tmp_path))
+    assert base["VLLM_CACHE_ROOT"] == "/home/shared"
+
+
 def test_engine_is_the_speed_tests_stock_graph_engine_at_this_length():
     manifest = {"checkpoint": "/ckpt", "topology": {"ep": 1}}
     arguments = gap.engine_arguments(manifest, "gsm8k")
