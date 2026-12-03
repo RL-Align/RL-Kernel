@@ -61,7 +61,8 @@ def layer_roles_markdown(config: DeepSeekV41Config, specs: dict[str, dict]) -> s
         )
     lines += [
         "",
-        f"Model: image token id {model['image_token_id']} (text only, image tokens fail closed); "
+        f"Model: image token id {model['image_token_id']} (multimodal opt-in: ViT + aligner, "
+        "image tokens route with bias_vl, no Engram); "
         f"{model['num_nextn_predict_layers']} next-n layers (DSpark unsupported).",
         "",
         "## Reduced tiers",

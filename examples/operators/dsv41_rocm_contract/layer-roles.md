@@ -47,7 +47,7 @@ The decoder starts at layer 20; the encoder is below it.
 | 38 | decoder | 1 | reuse | 20 | 36 | - | - | scored | yes |
 | 39 | decoder | 1 | reuse | 20 | 36 | - | - | scored | yes |
 
-Model: image token id 129264 (text only, image tokens fail closed); 3 next-n layers (DSpark unsupported).
+Model: image token id 129264 (multimodal opt-in: ViT + aligner, image tokens route with bias_vl, no Engram); 3 next-n layers (DSpark unsupported).
 
 ## Reduced tiers
 

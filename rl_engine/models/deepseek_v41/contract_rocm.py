@@ -272,7 +272,7 @@ def layer_roles(config: Any) -> tuple[LayerRoleRocm, ...]:
 
 
 def model_roles(config: Any) -> dict[str, Any]:
-    """Model-level contract: image token, text-only, DSpark and next-n layers."""
+    """Model-level contract: image token, multimodal opt-in, DSpark and next-n layers."""
     cfg = _as_config(config)
     image = cfg.to_dict().get("image_token_id")
     if type(image) is not int:
@@ -280,7 +280,13 @@ def model_roles(config: Any) -> dict[str, Any]:
     t = cfg.text
     return {
         "image_token_id": image,
-        "text_only": True,  # CUDA D10: image tokens fail closed
+        # Roadmap M5: multimodal is supported but off by default. Opt in with
+        # ``DeepSeekV41TextModel(vision=True)`` plus a ``Dsv41VisionTower``; image tokens route
+        # with ``gate.bias_vl`` and take no Engram.
+        "multimodal": "opt-in",
+        "vision_default": False,
+        "image_routing_bias": "bias_vl",
+        "image_engram": False,
         "dspark_supported": False,  # CUDA D9
         "dspark_target_layer_ids": list(t.get("dspark_target_layer_ids", [])),
         "num_nextn_predict_layers": t["num_nextn_predict_layers"],

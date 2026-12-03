@@ -75,7 +75,9 @@ def test_role_table(cfg, roles):
 
 def test_model_roles(cfg):
     m = c.model_roles(cfg)
-    assert m["image_token_id"] == 129264 and m["text_only"] is True
+    assert m["image_token_id"] == 129264 and m["multimodal"] == "opt-in"
+    assert m["vision_default"] is False and m["image_routing_bias"] == "bias_vl"
+    assert m["image_engram"] is False and "text_only" not in m
     assert m["dspark_supported"] is False and m["num_nextn_predict_layers"] == 3
 
 

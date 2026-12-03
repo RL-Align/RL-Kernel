@@ -4,7 +4,9 @@ Roadmap module M0, item 0: what every other module of the ROCm port of
 DeepSeek-V4.1-Flash-1017 agrees on. Follows the CUDA release on `main`
 (`docs/architecture/dsv41-design.md`, `rl_engine/models/deepseek_v41/config.py`), with the
 roadmap's layer-reduction rules. Decided 2026-12-03: where the roadmap and the CUDA release
-differ, the CUDA release wins (frozen weights + LoRA, no DSpark, text only, no Megatron).
+differ, the CUDA release wins (frozen weights + LoRA, no DSpark, no Megatron). One exception,
+also decided 2026-12-03: vision (M5) is implemented as the roadmap describes, off by default
+(`docs/operators/dsv41-vision-rocm.md`); the CUDA release is text only (D10).
 
 Code: `rl_engine/models/deepseek_v41/contract_rocm.py`. Generated files:
 `examples/operators/dsv41_rocm_contract/` (four reduced-layer specs, `layer-roles.md`).
@@ -51,8 +53,10 @@ Full table: `examples/operators/dsv41_rocm_contract/layer-roles.md`.
 - Decoder = layers at or above the KV source of the last layer (20); encoder = below it.
 - Routing: every layer scored (`noaux_tc`, sqrt-softplus top-6 of 384); the config has no
   hash layers.
-- DSpark taps 37–39 and the 3 next-n layers are listed but unsupported (CUDA D9). Image
-  tokens (`image_token_id` 129264) are rejected: text only (CUDA D10).
+- DSpark taps 37–39 and the 3 next-n layers are listed but unsupported (CUDA D9).
+- Image tokens (`image_token_id` 129264): multimodal is opt-in (`DeepSeekV41TextModel(vision=True)`
+  plus the vision tower). Image-span tokens route with `gate.bias_vl` and get no Engram
+  contribution. Without it, the model is text only and those ids are plain text.
 
 ## 3. Reduced-layer specs
 
@@ -106,6 +110,7 @@ profiles in use:
 | Routed experts forward / backward | `dsv41-triton-routed-mlp-v1`, `dsv41-triton-routed-bwd-bf16-v1` |
 | MoE block (router, plan, slot-order combine) | `dsv41-rocm-moe-v1` |
 | LoRA | `dsv41-triton-lora-v1` |
+| Vision tower (ViT, aligner) | `dsv41-triton-vision-v1` |
 | Sparse attention backward (aiter, CSR) | `aiter.326c.h16.k32.csr64.sink32.canonical_queries.v1` |
 | Whole model today | `dsv41-text-frozen-quant-embedding-head-input-ste-shared-kernels-v1` (model operator line) |
 
@@ -126,7 +131,8 @@ the trainable parameters are LoRA adapters.
 | Shared expert fc1 / fc2 | done (M3) |
 | Attention `wq_a`, `wkv`, `wq_b`, `wo_b` | **not implemented** |
 
-Frozen: routed experts (MXFP4), shared expert, router gate and bias, attention and
+Frozen: vision tower (ViT, aligner, image delimiter embeddings), routed experts (MXFP4),
+shared expert, router gate, `bias` and `bias_vl`, attention and
 compressor weights, indexer, mHC, norms, sink, Engram tables and projections, embedding,
 head. Frozen parts pass dX only.
 
@@ -150,6 +156,7 @@ They must be frozen, and the attention LoRA added. The roadmap's full-parameter 
 | Compressed KV | FP4, group 16, E4M3 scales |
 | Engram tables | FP8 codes and scales, never upcast in storage |
 | Embedding, head | BF16; the head is promoted exactly to FP32 and logits stay FP32 |
+| Vision tower weights, image delimiter embeddings | BF16, no scales; the tower's RMSNorm weights upcast exactly to FP32 |
 
 Unlike the CUDA release on SM90 (D11, D15: FP8 KV and FP8 indexer K), the ROCm model uses
 the release's FP4 formats for the compressed KV and the indexer.
