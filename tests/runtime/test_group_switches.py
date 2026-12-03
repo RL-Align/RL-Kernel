@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+import itertools
+import os
+
+import pytest
+
+from rl_engine.runtime.groups import DENSE_GROUPS, validate_group_selection
+from rl_engine.runtime.plan import (
+    Implementation,
+    IntegrationPlan,
+    configure_integration_environment,
+    integration_plan_from_environment,
+)
+
+DENSE_SUBSETS = [
+    frozenset(groups)
+    for size in range(6)
+    for groups in itertools.combinations(sorted(DENSE_GROUPS), size)
+]
+
+
+@pytest.mark.parametrize(
+    "groups", DENSE_SUBSETS, ids=lambda groups: ",".join(sorted(groups)) or "none"
+)
+def test_dense_subset_matrix(groups):
+    invalid_dependency = "G5" in groups and "G2" not in groups
+    modes = {
+        "off": not groups,
+        "observe": not groups,
+        "strict": groups == DENSE_GROUPS,
+        "relaxed": bool(groups) and groups < DENSE_GROUPS and not invalid_dependency,
+    }
+    for mode, valid in modes.items():
+        if valid:
+            assert validate_group_selection(groups, mode) == groups
+            assert (
+                IntegrationPlan.from_groups(groups, mode=mode).group_plan.enabled_groups == groups
+            )
+        else:
+            with pytest.raises(ValueError, match="G5 requires G2" if invalid_dependency else None):
+                validate_group_selection(groups, mode)
+
+
+@pytest.mark.parametrize("groups", ["G9", "foo", "G6", "G7", "G1,,G2", "none,G1", "G1,g1"])
+def test_invalid_groups(groups):
+    with pytest.raises(ValueError):
+        IntegrationPlan.from_groups(groups)
+
+
+def test_mode_resolution():
+    strict = IntegrationPlan.from_mode("strict").group_plan
+    assert strict.enabled_groups == DENSE_GROUPS
+    assert strict.validated and strict.fail_on_fallback and strict.bitwise_consistent_eligible
+    for mode in ("off", "observe"):
+        disabled = IntegrationPlan.from_mode(mode).group_plan
+        assert not disabled.enabled_groups
+        assert disabled.validated and not disabled.bitwise_consistent_eligible
+    for mode, case in (("audit", "R/R"), ("auto", "P/P")):
+        legacy = IntegrationPlan.from_mode(mode)
+        assert legacy.group_plan is None
+        assert {entry.case_id for entry in legacy.cases.values()} == {case}
+    with pytest.raises(ValueError, match="groups_override"):
+        IntegrationPlan.from_mode("strict", groups_override="G1")
+    with pytest.raises(ValueError, match="use strict"):
+        IntegrationPlan.from_groups(DENSE_GROUPS)
+    with pytest.raises(ValueError, match="use off"):
+        IntegrationPlan.from_groups("none")
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        IntegrationPlan.from_groups("g3,g1"),
+        IntegrationPlan.from_mode("strict"),
+        IntegrationPlan.from_mode("off"),
+        IntegrationPlan.from_mode("relaxed", preset="dense-no-g5"),
+    ],
+)
+def test_environment_plan_transitions(monkeypatch, plan):
+    group_env = (
+        "RL_KERNEL_GROUPS",
+        "RL_KERNEL_GROUP_MODE",
+        "RL_KERNEL_MODEL_FAMILY",
+        "RL_KERNEL_PRESET",
+        "RL_KERNEL_GROUPS_VALIDATED",
+    )
+    for name in (
+        *group_env,
+        "RL_KERNEL_ATTENTION_CASE",
+        "RL_KERNEL_FFN_CASE",
+        "RL_KERNEL_LOGP_CASE",
+    ):
+        monkeypatch.setenv(name, "stale")
+    configure_integration_environment(plan)
+    assert integration_plan_from_environment() == plan
+    assert os.environ.get("RL_KERNEL_PRESET") == plan.group_plan.preset
+    assert plan.group_plan.validated == (
+        plan.group_plan.mode != "relaxed" or bool(plan.group_plan.preset)
+    )
+    assert plan.group_plan.bitwise_consistent_eligible == (plan.group_plan.mode == "strict")
+    legacy = IntegrationPlan.from_case_ids(attention="P/R", ffn="R/P")
+    configure_integration_environment(legacy)
+    assert all(name not in os.environ for name in group_env)
+    assert integration_plan_from_environment() == legacy
+    assert legacy.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+    assert legacy.implementation_for("ffn", "rollout") is Implementation.PRODUCTION
+    configure_integration_environment(plan)
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "invalid summary")
+    assert integration_plan_from_environment() == plan
+
+
+@pytest.mark.parametrize(
+    "mode,groups", [("bad", "G1"), ("", "G1"), ("relaxed", ""), ("relaxed", "G9")]
+)
+def test_malformed_environment(monkeypatch, mode, groups):
+    monkeypatch.setenv("RL_KERNEL_GROUP_MODE", mode)
+    monkeypatch.setenv("RL_KERNEL_GROUPS", groups)
+    with pytest.raises(ValueError):
+        integration_plan_from_environment()

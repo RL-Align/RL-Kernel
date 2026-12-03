@@ -165,12 +165,14 @@ class AttentionAblationOp:
         self.communication_backend = communication_backend.strip()
         self._runtime_group: Any = None
         self._runtime_platform: str | None = None
+        self._runtime_deterministic_collectives = True
 
     def bind_accelerator_runtime(
         self,
         tensor: Tensor,
         *,
         process_group: Any = None,
+        deterministic_collectives: bool = True,
     ) -> Any:
         """Bind the strict runtime matching a CUDA or ROCm tensor.
 
@@ -184,9 +186,19 @@ class AttentionAblationOp:
                 "production Attention requires a CUDA or ROCm accelerator tensor"
             )
         platform = "rocm" if torch.version.hip is not None else "cuda"
-        return self.bind_runtime(platform=platform, process_group=process_group)
+        return self.bind_runtime(
+            platform=platform,
+            process_group=process_group,
+            deterministic_collectives=deterministic_collectives,
+        )
 
-    def bind_runtime(self, *, platform: str, process_group: Any = None) -> Any:
+    def bind_runtime(
+        self,
+        *,
+        platform: str,
+        process_group: Any = None,
+        deterministic_collectives: bool = True,
+    ) -> Any:
         """Bind one platform runtime and reject process-local identity drift."""
 
         normalized = platform.strip().lower()
@@ -201,21 +213,44 @@ class AttentionAblationOp:
                 raise AttentionContractError(
                     "Attention runtime is already bound to another process group"
                 )
+            if deterministic_collectives != self._runtime_deterministic_collectives:
+                raise AttentionContractError(
+                    "Attention runtime collective route changed after binding"
+                )
             return self.core
 
+        options: dict[str, Any] = {"process_group": process_group}
+        if process_group is not None and not deterministic_collectives:
+            from rl_engine.backends.cuda.attention.cp_comm import CUDAAGRSAttentionCPCommunication
+            from rl_engine.distributed.algorithms.collectives import NativeCollective
+
+            transport = NativeCollective(
+                process_group, torch.distributed.get_world_size(group=process_group)
+            )
+            communication = CUDAAGRSAttentionCPCommunication
+            if normalized == "rocm":
+                from rl_engine.backends.rocm.attention.strict_runtime import (
+                    RCCLAGRSAttentionCPCommunication,
+                )
+
+                communication = RCCLAGRSAttentionCPCommunication
+            options["communication"] = communication(
+                process_group=process_group, collective=transport
+            )
         runtime: Any
         if normalized == "rocm":
             from rl_engine.backends.rocm.attention.strict_runtime import StrictRocmAttentionRuntime
 
-            runtime = StrictRocmAttentionRuntime(process_group=process_group)
+            runtime = StrictRocmAttentionRuntime(**options)
         else:
             from rl_engine.backends.cuda.attention.strict_runtime import StrictCUDAAttentionRuntime
 
-            runtime = StrictCUDAAttentionRuntime(process_group=process_group)
+            runtime = StrictCUDAAttentionRuntime(**options)
         self.core = runtime
         self.cp_backend = runtime
         self._runtime_group = process_group
         self._runtime_platform = normalized
+        self._runtime_deterministic_collectives = deterministic_collectives
         return runtime
 
     def bind_cuda_runtime(self, *, process_group: Any = None) -> Any:

@@ -15,6 +15,8 @@ class RLKernelMode(str, Enum):
     AUDIT = "audit"
     AUTO = "auto"
     OFF = "off"
+    OBSERVE = "observe"
+    RELAXED = "relaxed"
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,8 @@ _POLICIES = {
     RLKernelMode.AUDIT: RLKernelModePolicy(RLKernelMode.AUDIT, True, "R/R", "strict", False, True),
     RLKernelMode.AUTO: RLKernelModePolicy(RLKernelMode.AUTO, True, "P/P", "auto", False, False),
     RLKernelMode.OFF: RLKernelModePolicy(RLKernelMode.OFF, False, "P/P", None, False, False),
+    RLKernelMode.OBSERVE: RLKernelModePolicy(RLKernelMode.OBSERVE, False, "P/P", None, False, True),
+    RLKernelMode.RELAXED: RLKernelModePolicy(RLKernelMode.RELAXED, True, "P/P", None, False, False),
 }
 
 

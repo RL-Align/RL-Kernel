@@ -273,6 +273,7 @@ class _RocmTrainingFFNFunction(common._DeterministicFFNFunction):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -288,6 +289,7 @@ def qwen3_ffn_training(
     sequence_parallel: bool = False,
     deterministic: bool | None = None,
     disable_split_k: bool | None = None,
+    deterministic_collectives: bool = True,
 ) -> Tensor:
     """Run strict ROCm training with canonical CP order and packed gradients."""
 
@@ -315,6 +317,7 @@ def qwen3_ffn_training(
         cp_group,
         sequence_parallel,
         deterministic,
+        deterministic_collectives,
     )
 
 

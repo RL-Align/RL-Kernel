@@ -5,7 +5,10 @@ KV storage is sharded by logical token position. Attention queries are divided
 between CP ranks; outputs are gathered without any floating-point reduction.
 Every query sees the same logical KV order as CP1.
 """
+
 import torch
+
+from rl_engine.distributed.algorithms.collectives import NativeCollective
 
 
 def restore_interleaved_pages(gathered, *, interleave, block_size, page_count):
@@ -23,16 +26,22 @@ def restore_interleaved_pages(gathered, *, interleave, block_size, page_count):
 
 
 class PagedContextParallel:
-    def __init__(self, coordinator, interleave=1):
+    def __init__(self, coordinator, interleave=1, *, deterministic_collectives=True):
         self.world = coordinator.world_size
         self.rank = coordinator.rank_in_group
         self.group = coordinator.device_group
         self.interleave = int(interleave)
         self.collective = None
+        self.deterministic_collectives = deterministic_collectives
+        self._native = (
+            None if deterministic_collectives else NativeCollective(self.group, self.world)
+        )
         if self.world < 2 or self.interleave < 1:
             raise ValueError("PCP requires multiple ranks and a positive cache interleave")
 
     def bind(self, max_size_bytes):
+        if not self.deterministic_collectives:
+            return
         # Exactly the transport used by CUDAAGRSAttentionCPCommunication in
         # training TP4/CP2. Bind before vLLM starts CUDA Graph capture.
         from rl_engine.distributed.algorithms.collectives import collective_for_group
@@ -64,14 +73,15 @@ class PagedContextParallel:
                 requests, local_pages, block, cache.size(2), cache.size(3)
             )
             planes.append(torch.where(live[..., None, None], plane, 0))
-        if self.collective is None:
-            self.bind(sum(p.numel() * p.element_size() for p in planes))
-        # vLLM broadcasts the same scheduled batch to every PCP worker.
-        # Its first graph-only metadata shape can appear during capture;
-        # Python object collectives for signature checks cannot run there.
-        gathered = self.collective.all_gather_many(
-            tuple(planes), validate_signature=not torch.cuda.is_current_stream_capturing()
-        )
+        if self.deterministic_collectives:
+            if self.collective is None:
+                self.bind(sum(p.numel() * p.element_size() for p in planes))
+            # vLLM broadcasts the same scheduled batch to every PCP worker.
+            gathered = self.collective.all_gather_many(
+                tuple(planes), validate_signature=not torch.cuda.is_current_stream_capturing()
+            )
+        else:
+            gathered = tuple(self._native.all_gather(plane) for plane in planes)
         logical = []
         for plane in gathered:
             ordered = plane.reshape(
@@ -147,8 +157,12 @@ class PagedContextParallel:
                 query[begin:end].unsqueeze(2).contiguous(), keys, values, **kwargs
             )
             local_output[: end - begin].copy_(result.out.squeeze(2))
-        gathered = self.collective.all_gather(
-            local_output, validate_signature=not torch.cuda.is_current_stream_capturing()
+        gathered = (
+            self.collective.all_gather(
+                local_output, validate_signature=not torch.cuda.is_current_stream_capturing()
+            )
+            if self.deterministic_collectives
+            else self._native.all_gather(local_output)
         )
         output.view(output.size(0), int(impl.num_heads), int(impl.head_size))[:count].copy_(
             gathered[:count]

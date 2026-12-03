@@ -18,12 +18,14 @@ class MegatronIntegration(FrameworkOperatorIntegration):
         plan: IntegrationPlan,
         *,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
+        defer_persistence: bool = False,
     ) -> None:
         super().__init__(
             framework="megatron",
             target="training",
             plan=plan,
             rl_kernel_operators=rl_kernel_operators,
+            defer_persistence=defer_persistence,
         )
 
     def attention(self, native: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:

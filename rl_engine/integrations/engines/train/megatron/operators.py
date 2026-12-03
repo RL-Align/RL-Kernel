@@ -37,9 +37,16 @@ from rl_engine.integrations.common.operators import (
     _tensor_cache_token,
     _weight,
 )
+from rl_engine.integrations.common.runtime import (
+    FrameworkOperatorIntegration,
+    UnsupportedGroupPath,
+    agree_group_preflight,
+    resolve_group_preflight,
+)
 from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.attention.ablation import AttentionAblationConfig
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID as LOGP_BACKEND_ID
+from rl_engine.runtime.groups import OperatorGroup
 from rl_engine.runtime.policy import strict_contract_enabled
 
 _MEGATRON_TP_QKV_DGRAD_COLLECTIVE_ATTR = "__rl_kernel_tp_qkv_dgrad_collective_backend__"
@@ -66,28 +73,94 @@ def _strict_attention_platform_contract(platform: str) -> tuple[str, str, str]:
     raise RuntimeError(f"unsupported strict Attention platform {platform!r}")
 
 
+def _fused_rms_norm_rejection(projection: Any, name: str, *, use_strict_norm: bool) -> str | None:
+    weight = getattr(projection, "layer_norm_weight", None)
+    if weight is None:
+        return None
+    if not isinstance(weight, torch.Tensor):
+        return f"{name}.layer_norm_weight must be a tensor"
+    normalization = getattr(projection, "normalization", None)
+    if normalization != "RMSNorm":
+        if use_strict_norm or normalization != "LayerNorm":
+            return f"strict {name} requires fused RMSNorm"
+        return None
+    if getattr(projection, "layer_norm_bias", None) is not None:
+        return f"strict {name} RMSNorm must be bias-free"
+    if use_strict_norm and bool(getattr(projection, "zero_centered_gamma", False)):
+        return f"strict {name} does not support zero-centered gamma"
+    return None
+
+
 def _fused_rms_norm_input(
     projection: Any,
     hidden_states: torch.Tensor,
     name: str,
+    *,
+    use_strict_norm: bool = True,
+    deterministic_collectives: bool = True,
 ) -> torch.Tensor:
     """Recover the RMSNorm hidden by TE's LayerNormLinear wrapper."""
 
     weight = getattr(projection, "layer_norm_weight", None)
     if weight is None:
         return hidden_states
-    if not isinstance(weight, torch.Tensor):
-        raise RuntimeError(f"{name}.layer_norm_weight must be a tensor")
+    reason = _fused_rms_norm_rejection(projection, name, use_strict_norm=use_strict_norm)
+    if reason is not None:
+        raise UnsupportedGroupPath(reason)
     if getattr(projection, "normalization", None) != "RMSNorm":
-        raise RuntimeError(f"strict {name} requires fused RMSNorm")
-    if getattr(projection, "layer_norm_bias", None) is not None:
-        raise RuntimeError(f"strict {name} RMSNorm must be bias-free")
+        return torch.nn.functional.layer_norm(
+            hidden_states,
+            (hidden_states.size(-1),),
+            weight,
+            getattr(projection, "layer_norm_bias", None),
+            float(projection.eps),
+        )
     if bool(getattr(projection, "zero_centered_gamma", False)):
-        raise RuntimeError(f"strict {name} does not support zero-centered gamma")
-    eps = float(getattr(projection, "eps"))
+        weight = weight + 1
+    eps = float(projection.eps)
     from rl_engine.distributed.algorithms.canonical_cp import rms_norm
 
-    return rms_norm(hidden_states, weight, eps)
+    if use_strict_norm and deterministic_collectives:
+        return rms_norm(hidden_states, weight, eps)
+    if use_strict_norm:
+        return torch.nn.functional.rms_norm(hidden_states, (hidden_states.size(-1),), weight, eps)
+    # Native TE RMSNorm accumulates variance in FP32 before casting the result.
+    return torch.nn.functional.rms_norm(
+        hidden_states.float(), (hidden_states.size(-1),), weight.float(), eps
+    ).to(hidden_states.dtype)
+
+
+def _route_fused_rms_norm(
+    projection: Any,
+    hidden: torch.Tensor,
+    name: str,
+    *,
+    use_strict_norm: bool,
+    deterministic_collectives: bool,
+    integration: FrameworkOperatorIntegration | None,
+) -> torch.Tensor:
+    def aligned():
+        return _fused_rms_norm_input(
+            projection,
+            hidden,
+            name,
+            use_strict_norm=use_strict_norm,
+            deterministic_collectives=deterministic_collectives,
+        )
+
+    if (
+        not use_strict_norm
+        or integration is None
+        or getattr(projection, "layer_norm_weight", None) is None
+    ):
+        return aligned()
+    return integration.execute_group(
+        OperatorGroup.G1,
+        "rmsnorm",
+        aligned,
+        lambda: _fused_rms_norm_input(projection, hidden, name, use_strict_norm=False),
+        backend="rlkernel.rms_norm.strict.v1",
+    )
 
 
 def _megatron_parallel_state() -> Any:
@@ -165,11 +238,19 @@ class MegatronAttentionOperator:
 
     backend_id = ATTENTION_BACKEND_ID
 
-    def __init__(self, handle: SemanticOperatorHandle | None = None) -> None:
+    def __init__(
+        self,
+        handle: SemanticOperatorHandle | None = None,
+        *,
+        deterministic_collectives: bool = True,
+        integration: FrameworkOperatorIntegration | None = None,
+    ) -> None:
         self._handle = handle or SemanticOperatorHandle(
             target="training", semantic_op="attention", backend_id=self.backend_id
         )
         self._last_provenance: dict[str, Any] = {}
+        self._deterministic_collectives = deterministic_collectives
+        self._integration = integration
         self._packed_layout_owner: Any | None = None
         self._packed_layout_key: tuple[Any, ...] | None = None
         self._packed_layout_value: tuple[tuple[int, ...], tuple[int, ...]] | None = None
@@ -266,15 +347,17 @@ class MegatronAttentionOperator:
     ) -> torch.Tensor:
         del attn_mask_type
         if attention_bias is not None:
-            raise RuntimeError("strict RL-Kernel Attention does not accept bias")
+            raise UnsupportedGroupPath("strict RL-Kernel Attention does not accept bias")
         if num_splits not in (None, 1):
-            raise RuntimeError("strict RL-Kernel Attention requires num_splits=1")
+            raise UnsupportedGroupPath("strict RL-Kernel Attention requires num_splits=1")
         if attention_mask is not None and attention_mask.numel() > 1:
-            raise RuntimeError("strict RL-Kernel Attention supports only its causal contract")
+            raise UnsupportedGroupPath(
+                "strict RL-Kernel Attention supports only its causal contract"
+            )
         expected_ndim = 3 if packed_seq_params is not None else 4
         if query.ndim != expected_ndim or key.ndim != expected_ndim or value.ndim != expected_ndim:
             layout = "[T, H, D]" if packed_seq_params is not None else "[S, B, H, D]"
-            raise RuntimeError(f"Megatron Attention Q/K/V must use {layout}")
+            raise UnsupportedGroupPath(f"Megatron Attention Q/K/V must use {layout}")
         runtime_platform = _require_attention_accelerator(query)
         strict_core_id, strict_schedule, communication_backend = (
             _strict_attention_platform_contract(runtime_platform)
@@ -294,7 +377,12 @@ class MegatronAttentionOperator:
                 "context_parallel_size": cp_world,
             },
         )
-        operator.bind_accelerator_runtime(query, process_group=cp_group)
+        if cp_group is not None and not self._deterministic_collectives:
+            operator.bind_accelerator_runtime(
+                query, process_group=cp_group, deterministic_collectives=False
+            )
+        else:
+            operator.bind_accelerator_runtime(query, process_group=cp_group)
         scale = float(getattr(module, "softmax_scale", query.size(-1) ** -0.5))
 
         def execute_sequence(
@@ -453,6 +541,16 @@ class MegatronAttentionOperator:
             ),
             **execution_provenance,
         }
+        if self._integration is not None and self._deterministic_collectives and cp_world > 1:
+            self._integration.record_group_hook(
+                OperatorGroup.G5, "attention_collective", "megatron.attention.cp_ag_rs"
+            )
+            self._integration.record_collective_execution(
+                "attention_collective",
+                tp_world=tp_world,
+                cp_world=cp_world,
+                backend=f"rlkernel.{communication_backend}",
+            )
         return output
 
 
@@ -486,11 +584,21 @@ class _MegatronCPWeightGradient(torch.autograd.Function):
 class MegatronFFNOperator:
     backend_id = FFN_BACKEND_ID
 
-    def __init__(self, handle: SemanticOperatorHandle | None = None) -> None:
+    def __init__(
+        self,
+        handle: SemanticOperatorHandle | None = None,
+        *,
+        use_strict_norm: bool = True,
+        deterministic_collectives: bool = True,
+        integration: FrameworkOperatorIntegration | None = None,
+    ) -> None:
         self._handle = handle or SemanticOperatorHandle(
             target="training", semantic_op="ffn", backend_id=self.backend_id
         )
         self._last_provenance: dict[str, Any] = {}
+        self._use_strict_norm = use_strict_norm
+        self._deterministic_collectives = deterministic_collectives
+        self._integration = integration
 
     @property
     def provenance(self) -> Mapping[str, Any]:
@@ -502,6 +610,29 @@ class MegatronFFNOperator:
             "execution": dict(self._last_provenance),
         }
 
+    def _preflight_reason(
+        self, module: Any, per_token_scale: torch.Tensor | None, kwargs: Mapping[str, Any]
+    ) -> str | None:
+        # Megatron's dense MLP path forwards padding_mask=None even when
+        # no token padding is active. It is a routing-only argument and must
+        # not be treated as expert-token scaling in the strict dense wrapper.
+        if per_token_scale is not None or any(
+            name != "padding_mask" or value is not None for name, value in kwargs.items()
+        ):
+            return "strict dense Qwen3 FFN does not accept expert token scaling"
+        config = module.config
+        if bool(getattr(config, "add_bias_linear", False)):
+            return "strict Qwen3 FFN requires bias-free projections"
+        if not bool(getattr(config, "gated_linear_unit", False)):
+            return "strict Qwen3 FFN requires a gated linear unit"
+        if self._integration is not None:
+            return _fused_rms_norm_rejection(
+                module.linear_fc1,
+                "linear_fc1",
+                use_strict_norm=self._use_strict_norm and self._integration.fail_on_fallback,
+            )
+        return None
+
     def __call__(
         self,
         module: Any,
@@ -509,40 +640,39 @@ class MegatronFFNOperator:
         per_token_scale: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None]:
-        # Megatron's dense MLP path forwards padding_mask=None even when
-        # no token padding is active. It is a routing-only argument and must
-        # not be treated as expert-token scaling in the strict dense wrapper.
-        if kwargs:
-            unexpected = {
-                name: value
-                for name, value in kwargs.items()
-                if name != "padding_mask" or value is not None
-            }
-            if unexpected:
-                raise RuntimeError("strict dense Qwen3 FFN does not accept expert token scaling")
-        if per_token_scale is not None:
-            raise RuntimeError("strict dense Qwen3 FFN does not accept expert token scaling")
+        reason = self._preflight_reason(module, per_token_scale, kwargs)
+        tp_group = getattr(module, "tp_group", None)
+        if self._integration is not None and torch.distributed.is_initialized():
+            parallel_state = _megatron_parallel_state()
+            tp_world = int(parallel_state.get_tensor_model_parallel_world_size())
+            if tp_world > 1 and tp_group is None:
+                tp_group = parallel_state.get_tensor_model_parallel_group()
+            reason = resolve_group_preflight(reason, tp_group, tp_world)
+        if reason is not None:
+            raise UnsupportedGroupPath(reason)
         _require_nvidia_cuda(hidden_states, "FFN")
-        config = module.config
-        if bool(getattr(config, "add_bias_linear", False)):
-            raise RuntimeError("strict Qwen3 FFN requires bias-free projections")
-        if not bool(getattr(config, "gated_linear_unit", False)):
-            raise RuntimeError("strict Qwen3 FFN requires a gated linear unit")
-        hidden_states = _fused_rms_norm_input(
+        hidden_states = _route_fused_rms_norm(
             module.linear_fc1,
             hidden_states,
             "linear_fc1",
+            use_strict_norm=self._use_strict_norm,
+            deterministic_collectives=self._deterministic_collectives,
+            integration=self._integration,
         )
         fused_gate_up = _weight(module.linear_fc1, "linear_fc1").contiguous()
         down = _weight(module.linear_fc2, "linear_fc2").contiguous()
         parallel_state = _megatron_parallel_state()
         cp_world = int(parallel_state.get_context_parallel_world_size())
-        if cp_world > 1 and torch.is_grad_enabled():
+        if self._deterministic_collectives and cp_world > 1 and torch.is_grad_enabled():
             fused_gate_up = _MegatronCPWeightGradient.apply(fused_gate_up, cp_world)
             down = _MegatronCPWeightGradient.apply(down, cp_world)
         gate, up = _split_gate_up(fused_gate_up, "linear_fc1")
         tp_world = int(parallel_state.get_tensor_model_parallel_world_size())
-        cp_group = parallel_state.get_context_parallel_group() if cp_world > 1 else None
+        cp_group = (
+            parallel_state.get_context_parallel_group()
+            if self._deterministic_collectives and cp_world > 1
+            else None
+        )
         operator = self._handle.get(
             hidden_states,
             topology={
@@ -560,17 +690,28 @@ class MegatronFFNOperator:
             from rl_engine.backends.rocm.ffn import qwen3_ffn_training
 
             ffn = qwen3_ffn_training
+        collective_options = (
+            {} if self._deterministic_collectives else {"deterministic_collectives": False}
+        )
         output = ffn(
             hidden_states,
             gate,
             up,
             down,
             fused_gate_up_weight=fused_gate_up,
-            tp_group=getattr(module, "tp_group", None),
+            tp_group=tp_group,
             cp_group=cp_group,
-            sequence_parallel=bool(getattr(config, "sequence_parallel", False)),
+            sequence_parallel=bool(getattr(module.config, "sequence_parallel", False)),
             deterministic=True,
+            **collective_options,
         )
+        if self._integration is not None and self._deterministic_collectives:
+            self._integration.record_collective_execution(
+                "ffn_collective",
+                tp_world=tp_world,
+                cp_world=cp_world,
+                backend="rlkernel.ffn.tp_cp_collective.v1",
+            )
         self._last_provenance = {
             "framework_layout": "megatron_sequence_parallel",
             "cp_world_size": cp_world,
@@ -606,9 +747,13 @@ class MegatronLogpOperator:
         provider: Any,
         *,
         linear_logp: LinearLogpWrapper | None = None,
+        integration: FrameworkOperatorIntegration | None = None,
+        group_routing: bool = False,
     ) -> None:
         self._provider = provider
         self._linear_logp = linear_logp
+        self._integration = integration
+        self._group_routing = group_routing
         self._last_provenance: dict[str, Any] = {}
 
     @property
@@ -621,18 +766,60 @@ class MegatronLogpOperator:
     def provenance(self) -> Mapping[str, Any]:
         return dict(self._last_provenance)
 
+    def _group_preflight(self, request: Any, context: Any) -> int:
+        assert self._linear_logp is not None
+        hidden = getattr(context, "hidden", None)
+        projection = getattr(context, "projection", None)
+        weight = getattr(projection, "weight", None)
+        partition = getattr(context, "vocab_partition", None)
+        group = getattr(request, "tensor_parallel_group", None)
+        rank, world = self._linear_logp._tp_coordinates(group)
+        reason = None
+        try:
+            if not isinstance(hidden, torch.Tensor):
+                raise ValueError("Megatron linear_logp request is missing structural context")
+            if not isinstance(weight, torch.Tensor) or partition is None:
+                raise ValueError(
+                    "Megatron linear_logp requires LM-head weights and vocabulary partition"
+                )
+            if hidden.ndim != 2 or weight.ndim != 2 or hidden.size(1) != weight.size(1):
+                raise ValueError("Megatron linear_logp requires aligned 2-D hidden and weights")
+            self._linear_logp.validate_local_vocab(
+                weight.size(0),
+                rank=rank,
+                world=world,
+                vocab_start_index=int(partition.local_start),
+                global_vocab_size=int(partition.padded_size),
+                real_vocab_size=int(partition.real_size),
+            )
+        except ValueError as exc:
+            reason = str(exc)
+        agree_group_preflight(reason, group, world, share_reason=True)
+        return world
+
     def __call__(self, request: Any) -> Any:
         logits = getattr(request, "logits", None)
         context = getattr(request, "context", None)
         hidden = getattr(request, "hidden", None)
         if not isinstance(hidden, torch.Tensor):
             hidden = getattr(context, "hidden", None)
-        strict = strict_contract_enabled()
+        world = self._group_preflight(request, context) if self._group_routing else 1
+        strict = self._group_routing or strict_contract_enabled()
         if isinstance(hidden, torch.Tensor):
             if self._linear_logp is None:
                 raise RuntimeError("Megatron linear_logp route is not installed")
             _require_nvidia_cuda(hidden, "linear_logp")
             result = self._provider(request, linear_logp=self._linear_logp)
+            if self._integration is not None and self._integration.plan.group_enabled(
+                OperatorGroup.G5
+            ):
+                cp_world = int(_megatron_parallel_state().get_context_parallel_world_size())
+                self._integration.record_collective_execution(
+                    "logp_collective",
+                    tp_world=world,
+                    cp_world=cp_world,
+                    backend="rlkernel.logp.vocab_collective.v1" if world > 1 else "none",
+                )
             self._last_provenance = {
                 "interface": "vime.selected_logprob_provider",
                 "operator": self.backend_id,

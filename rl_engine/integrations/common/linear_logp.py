@@ -301,7 +301,8 @@ class LinearLogpWrapper:
     # without changing the old registry route.
     backend_id = "rlkernel.linear_logp.bitwise.v1"
 
-    def __init__(self) -> None:
+    def __init__(self, *, deterministic_collectives: bool = True) -> None:
+        self.deterministic_collectives = deterministic_collectives
         self._op: Any | None = None
         self._tp_op: Any | None = None
         self._rocm_op: Any | None = None
@@ -814,6 +815,21 @@ class LinearLogpWrapper:
         )
         return result, lse, str(op.backend_id)
 
+    @staticmethod
+    def validate_local_vocab(
+        local_vocab: int,
+        *,
+        rank: int,
+        world: int,
+        vocab_start_index: int,
+        global_vocab_size: int,
+        real_vocab_size: int,
+    ) -> None:
+        if global_vocab_size != local_vocab * world or vocab_start_index != rank * local_vocab:
+            raise ValueError("reused rollout LM-head logits must use equal rank-ordered TP shards")
+        if not 0 < real_vocab_size <= global_vocab_size:
+            raise ValueError("real_vocab_size must be within the padded global vocabulary")
+
     def from_local_logits(
         self,
         local_logits: torch.Tensor,
@@ -844,13 +860,15 @@ class LinearLogpWrapper:
         rank, world = self._tp_coordinates(tp_group)
         local_vocab = int(local_logits.size(1))
         requested_global = int(global_vocab_size)
-        expected_global = local_vocab * world
-        expected_start = rank * local_vocab
-        if requested_global != expected_global or int(vocab_start_index) != expected_start:
-            raise ValueError("reused rollout LM-head logits must use equal rank-ordered TP shards")
         real = int(real_vocab_size)
-        if not 0 < real <= requested_global:
-            raise ValueError("real_vocab_size must be within the padded global vocabulary")
+        self.validate_local_vocab(
+            local_vocab,
+            rank=rank,
+            world=world,
+            vocab_start_index=int(vocab_start_index),
+            global_vocab_size=requested_global,
+            real_vocab_size=real,
+        )
         self._validate_targets(
             target_ids,
             rows=local_logits.size(0),
@@ -895,6 +913,7 @@ class LinearLogpWrapper:
                 global_vocab_size=requested_global,
                 real_vocab_size=real,
                 temperature=temperature_tensor,
+                deterministic_collectives=self.deterministic_collectives,
             )
             kernel_backend = self.backend_id
             runtime_platform = "cuda"
@@ -1001,6 +1020,7 @@ class LinearLogpWrapper:
             global_vocab_size=requested_global,
             real_vocab_size=real,
             temperature=temperature_tensor,
+            deterministic_collectives=self.deterministic_collectives,
         )
         self._last_provenance = {
             **self._mismatch_provenance(),
@@ -1116,6 +1136,11 @@ class LinearLogpWrapper:
                     global_vocab_size=requested_global_vocab,
                     real_vocab_size=real,
                     temperature=temperature_tensor,
+                    **(
+                        {}
+                        if self.deterministic_collectives
+                        else {"deterministic_collectives": False}
+                    ),
                 )
             else:
                 result, _lse = op(
@@ -1161,7 +1186,9 @@ class LinearLogpWrapper:
             "global_vocab_size": requested_global_vocab,
             "requested_global_vocab_size": requested_global_vocab,
             "real_vocab_size": real,
-            "requested_real_vocab_size": None if real_vocab_size is None else int(real_vocab_size),
+            "requested_real_vocab_size": (
+                None if real_vocab_size is None else int(real_vocab_size)
+            ),
             "temperature": None if temperature is None else "provided",
             "contract_version": contract_version,
             "logits_materialized": True,

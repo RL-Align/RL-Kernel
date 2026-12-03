@@ -14,6 +14,7 @@ from torch import Tensor
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.distributed.algorithms.collectives import _COLLECTIVES as _SHARED_COLLECTIVES
 from rl_engine.distributed.algorithms.collectives import (
+    NativeCollective,
     collective_for_group,
     deterministic_all_reduce_inplace,
     deterministic_all_reduce_staged,
@@ -308,8 +309,18 @@ def qwen3_ffn_packed_inference(
     collective_handle: int = 0,
     tp_world_size: int = 1,
     collective: Any | None = None,
+    deterministic_collectives: bool = True,
+    tp_group: Any | None = None,
 ) -> Tensor:
     """Inference-only packed FFN entry compatible with torch.compile."""
+
+    if not deterministic_collectives:
+        output = _canonical_packed_ffn_local_output(
+            rmsnorm_output, fused_gate_up_weight, down_weight, 1
+        )
+        if tp_world_size > 1:
+            torch.distributed.all_reduce(output, group=tp_group)
+        return output
 
     canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world_size)))
     if canonical_tp < tp_world_size or canonical_tp % tp_world_size:
@@ -412,11 +423,13 @@ def _canonical_tp_column_projection(
     input_value: Tensor,
     weight: Tensor,
     *,
-    tp_world: int,
+    tp_world: int | None,
     disable_split_k: bool,
 ) -> Tensor:
     """Run column projections at the validated canonical TP output width."""
 
+    if tp_world is None:
+        return _linear_fwd(input_value, weight, disable_split_k=disable_split_k)
     canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
     if canonical_tp < tp_world or canonical_tp % tp_world:
         raise ValueError(
@@ -452,11 +465,13 @@ def _canonical_tp_down_projection(
     activated: Tensor,
     down_weight: Tensor,
     *,
-    tp_world: int,
+    tp_world: int | None,
     disable_split_k: bool,
 ) -> Tensor:
     """Recreate the canonical TP fixed tree before the physical TP reduce."""
 
+    if tp_world is None:
+        return _linear_fwd(activated, down_weight, disable_split_k=disable_split_k)
     canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
     if canonical_tp < tp_world or canonical_tp % tp_world:
         raise ValueError(
@@ -504,6 +519,8 @@ def _linear_dw(a: Tensor, grad_output: Tensor, *, disable_split_k: bool) -> Tens
 
 
 def _canonical_tp_chunks(tp_world):
+    if tp_world is None:
+        return 1
     canonical = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
     if canonical < tp_world or canonical % tp_world:
         raise ValueError("canonical TP must be a positive multiple of physical TP")
@@ -684,9 +701,11 @@ class _DeterministicFFNFunction(torch.autograd.Function):
         cp_group: Any,
         sequence_parallel: bool,
         disable_split_k: bool,
+        deterministic_collectives: bool,
     ) -> Tensor:
         tp_dist = _require_parallel_group(tp_group, "tensor")
-        _require_parallel_group(cp_group, "context")
+        if deterministic_collectives:
+            _require_parallel_group(cp_group, "context")
         if sequence_parallel and tp_dist is None:
             raise ValueError("sequence_parallel requires a tensor-parallel group.")
 
@@ -715,8 +734,15 @@ class _DeterministicFFNFunction(torch.autograd.Function):
                 gemm_tokens * packed_width * element_size,
             )
         # Create TP before CP so every rank follows the same group order.
-        tp_collective = _collective_for_group(tp_group, min_size_bytes=min_size_bytes)
-        cp_collective = _collective_for_group(cp_group, min_size_bytes=min_size_bytes)
+        canonical_world = tp_world if deterministic_collectives else None
+        if deterministic_collectives:
+            tp_collective = _collective_for_group(tp_group, min_size_bytes=min_size_bytes)
+            cp_collective = _collective_for_group(cp_group, min_size_bytes=min_size_bytes)
+        else:
+            tp_collective = (
+                NativeCollective(tp_group, tp_world) if tp_world > 1 or sequence_parallel else None
+            )
+            cp_collective = None
 
         if sequence_parallel:
             rmsnorm_output_2d = _all_gather_tokens(rmsnorm_output_2d, tp_collective)
@@ -729,19 +755,18 @@ class _DeterministicFFNFunction(torch.autograd.Function):
         packed_gate_up = (
             fused_gate_up_weight is not None
             and disable_split_k
-            and (_canonical_tp_chunks(tp_world) == 1 or combine_columns)
+            and (_canonical_tp_chunks(canonical_world) == 1 or combine_columns)
         )
         if packed_gate_up:
             assert fused_gate_up_weight is not None
-            canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
-            if canonical_tp == tp_world or combine_columns:
+            if _canonical_tp_chunks(canonical_world) == 1 or combine_columns:
                 gate_up = _linear_fwd(rmsnorm_output_2d, fused_gate_up_weight, disable_split_k=True)
             else:
                 gate_w, up_w = fused_gate_up_weight.chunk(2, dim=0)
                 gate_up = torch.cat(
                     [
                         _canonical_tp_column_projection(
-                            rmsnorm_output_2d, w, tp_world=tp_world, disable_split_k=True
+                            rmsnorm_output_2d, w, tp_world=canonical_world, disable_split_k=True
                         )
                         for w in (gate_w, up_w)
                     ],
@@ -752,20 +777,20 @@ class _DeterministicFFNFunction(torch.autograd.Function):
             gate = _canonical_tp_column_projection(
                 rmsnorm_output_2d,
                 gate_weight,
-                tp_world=tp_world,
+                tp_world=canonical_world,
                 disable_split_k=disable_split_k,
             )
             up = _canonical_tp_column_projection(
                 rmsnorm_output_2d,
                 up_weight,
-                tp_world=tp_world,
+                tp_world=canonical_world,
                 disable_split_k=disable_split_k,
             )
             activated = _C.swiglu_forward(gate, up)
         output = _canonical_tp_down_projection(
             activated,
             down_weight,
-            tp_world=tp_world,
+            tp_world=canonical_world,
             disable_split_k=disable_split_k,
         )
 
@@ -794,11 +819,11 @@ class _DeterministicFFNFunction(torch.autograd.Function):
                 down_weight,
             )
         ctx.input_shape = input_shape
-        ctx.tp_world = tp_world
+        ctx.tp_world = canonical_world
         ctx.tp_collective = tp_collective
         from rl_engine.distributed.algorithms.canonical_cp import current_layout
 
-        ctx.cp_layout = current_layout()
+        ctx.cp_layout = current_layout() if deterministic_collectives else None
         ctx.cp_collective = cp_collective
         ctx.sequence_parallel = sequence_parallel
         ctx.disable_split_k = disable_split_k
@@ -970,6 +995,7 @@ class _DeterministicFFNFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -985,6 +1011,7 @@ def qwen3_ffn(
     sequence_parallel: bool = False,
     deterministic: bool | None = None,
     disable_split_k: bool | None = None,
+    deterministic_collectives: bool = True,
 ) -> Tensor:
     """Apply a bias-free SiLU-gated FFN with deterministic backward kernels.
 
@@ -1046,6 +1073,7 @@ def qwen3_ffn(
         cp_group,
         sequence_parallel,
         deterministic,
+        deterministic_collectives,
     )
 
 
@@ -1167,6 +1195,8 @@ class Qwen3FFNOp:
         *,
         collective_handle: int,
         tp_world_size: int,
+        deterministic_collectives: bool = True,
+        tp_group: Any | None = None,
     ) -> Tensor:
         return qwen3_ffn_packed_inference(
             rmsnorm_output,
@@ -1175,6 +1205,8 @@ class Qwen3FFNOp:
             collective_handle=collective_handle,
             tp_world_size=tp_world_size,
             collective=self._packed_inference_collectives.get(collective_handle),
+            deterministic_collectives=deterministic_collectives,
+            tp_group=tp_group,
         )
 
     def __call__(

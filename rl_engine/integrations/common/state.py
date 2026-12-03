@@ -18,7 +18,7 @@ from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 
 FrameworkName = Literal["megatron", "vllm"]
 
-_ACTIVE: dict[FrameworkName, FrameworkOperatorIntegration] = {}
+_ACTIVE: dict[str, FrameworkOperatorIntegration] = {}
 _LOCK = Lock()
 
 
@@ -38,15 +38,18 @@ def set_active_integration(
 
 
 def get_active_integration(
-    framework: FrameworkName,
+    framework: str,
 ) -> FrameworkOperatorIntegration | None:
     with _LOCK:
         return _ACTIVE.get(framework)
 
 
-def clear_active_integration(framework: FrameworkName) -> None:
+def clear_active_integration(
+    framework: FrameworkName, *, expected: FrameworkOperatorIntegration | None = None
+) -> None:
     with _LOCK:
-        _ACTIVE.pop(framework, None)
+        if expected is None or _ACTIVE.get(framework) is expected:
+            _ACTIVE.pop(framework, None)
 
 
 __all__ = [

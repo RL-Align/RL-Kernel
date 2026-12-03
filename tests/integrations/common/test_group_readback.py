@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+from unittest.mock import Mock
+
+import pytest
+
+from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration, UnsupportedGroupPath
+from rl_engine.runtime.groups import OperatorGroup
+from rl_engine.runtime.plan import IntegrationPlan
+
+G1, G2, G3, G4, G5, _, _ = OperatorGroup
+
+
+def _integration(plan):
+    return FrameworkOperatorIntegration(
+        framework="test", target="training", plan=plan, rl_kernel_operators={}
+    )
+
+
+def test_relaxed_coupled_fallback_and_unused_paths():
+    integration = _integration(IntegrationPlan.from_groups("G2,G5"))
+    native = Mock()
+    unsupported = Mock(side_effect=UnsupportedGroupPath("bias"))
+    for group, path in ((G2, "ffn"), (G5, "ffn_collective")):
+        integration.record_group_hook(group, path, "hook")
+    assert (
+        integration.execute_group(
+            G2,
+            "ffn",
+            unsupported,
+            native,
+            backend="rlkernel.ffn",
+            coupled_collective="ffn_collective",
+        )
+        is native.return_value
+    )
+    native.assert_called_once_with()
+    payload = integration.readback()
+    assert payload["deviated_from_preset"]
+    assert (
+        payload["groups"]["G5"]["subpaths"]["ffn_collective"]["fallback_reason"] == "G2.ffn: bias"
+    )
+    assert payload["groups"]["G1"]["actual_backend"] == "unobserved"
+    integration.assert_groups_ready({G2: ["ffn"], G5: ["ffn_collective"]})
+    with pytest.raises(RuntimeError, match="G2.qkv_proj unobserved"):
+        integration.assert_groups_ready()
+
+
+@pytest.mark.parametrize("mode", ["strict", "relaxed"])
+def test_collective_noop_requires_confirmed_topology(mode):
+    plan = (
+        IntegrationPlan.from_mode(mode)
+        if mode == "strict"
+        else IntegrationPlan.from_groups("G2,G5")
+    )
+    integration = _integration(plan)
+    for group in plan.group_plan.enabled_groups:
+        path = "ffn_collective" if group is G5 else "test"
+        integration.record_group_hook(group, path, "hook")
+        if group is not G5:
+            integration.record_group_execution(group, path, "rlkernel.test")
+    with pytest.raises(RuntimeError, match="G5 unobserved"):
+        integration.assert_groups_ready({})
+    integration.record_collective_execution(
+        "ffn_collective", tp_world=1, cp_world=1, backend="none"
+    )
+    integration.assert_groups_ready({G5: ["ffn_collective"]})
+    assert integration.readback()["groups"]["G5"]["call_count"] == 0
+
+
+def test_fallback_guard():
+    strict = _integration(IntegrationPlan.from_mode("strict"))
+    relaxed = _integration(IntegrationPlan.from_groups("G4"))
+    native = Mock()
+    operator = Mock(side_effect=UnsupportedGroupPath("unsupported"))
+    with pytest.raises(RuntimeError, match="strict route"):
+        strict.execute_group(G4, "selected_logp", operator, native, backend="rlkernel.logp")
+    native.assert_not_called()
+    with pytest.raises(RuntimeError, match="missing native callback"):
+        relaxed.execute_group(G4, "selected_logp", operator, None, backend="rlkernel.logp")
+    assert strict.readback()["groups"]["G4"]["fallback"]
+    assert relaxed.readback()["groups"]["G4"]["call_count"] == 0
