@@ -440,6 +440,28 @@ class TestRefinerLoRA:
         h3_lora._set_refiner(model, None, 2.0, "cpu")
         assert block(1)["flash"] == torch.backends.cuda.flash_sdp_enabled()  # no LoRA: as before
 
+    def test_a_pinned_refiner_runs_attention_on_the_math_backend_without_a_lora(self):
+        """The model-row tool's provider refiner has no LoRA; pinning puts it on math SDPA."""
+
+        flash = torch.backends.cuda.flash_sdp_enabled()
+        model = _Model()
+        assert h3_lora.pin_refiner_math_sdpa(model) == 2
+        assert h3_lora.pin_refiner_math_sdpa(model) == 2  # again: still wrapped once
+        for block in model.token_refiner.refiner_blocks:
+            assert block.__dict__["_rlk_refiner_block_forward"].__func__ is _RefinerBlock.forward
+            seen = block(1)
+            assert seen["math"] and not seen["flash"] and seen["x"] == 1
+        block = model.token_refiner.refiner_blocks[0]
+        h3_lora._set_refiner(  # a LoRA attached and removed again keeps the pin
+            model, [h3_lora.make_refiner_lora(i, rank=R) for i in range(2)], 2.0, "cpu"
+        )
+        h3_lora._set_refiner(model, None, 2.0, "cpu")
+        assert not block(1)["flash"]
+        assert torch.backends.cuda.flash_sdp_enabled() == flash  # restored after each call
+
+    def test_pinning_a_model_without_a_token_refiner_does_nothing(self):
+        assert h3_lora.pin_refiner_math_sdpa(nn.Module()) == 0
+
     def test_the_gate_up_base_runs_the_rows_fixed_kernel(self, monkeypatch):
         """As in the blocks (h3-parallel-lora-v2): gate/up on the fixed kernel, Q/K/V not."""
 
