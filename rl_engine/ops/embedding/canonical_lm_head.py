@@ -27,21 +27,25 @@ class _CanonicalCudaLMHead(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         hidden, weight = ctx.saved_tensors
-        grad_rows = grad_out.reshape(-1, grad_out.shape[-1]).float()
         hidden_rows = hidden.reshape(-1, hidden.shape[-1])
+        grad_rows = grad_out.reshape(hidden_rows.size(0), weight.size(0)).float()
         grad_hidden = (
-            _C.det_gemm_rowwise_fwd_fp32(grad_rows, weight.float())
-            .reshape_as(hidden)
-            .to(hidden.dtype)
+            _C.det_gemm_rowwise_fwd_fp32(grad_rows, weight).reshape_as(hidden).to(hidden.dtype)
         )
 
         def reducer(rows, grads):
-            return _C.det_gemm_rowwise_fwd_fp32(grads.float().t().contiguous(), rows.float()).to(
+            return _C.det_gemm_rowwise_fwd_fp32(grads.float().t().contiguous(), rows).to(
                 weight.dtype
             )
 
         grad_weight = ctx.session.submit_linear(
             ctx.parameter_id, ctx.slot, hidden_rows, grad_rows, reducer
+        )
+        record_backward(
+            "lm_head",
+            kernel_id="rl_engine._C.det_gemm_rowwise_fwd_fp32",
+            impl="cuda_det_gemm",
+            family="cuda",
         )
         return grad_hidden, grad_weight, None, None
 
@@ -78,15 +82,15 @@ class _CanonicalRowLMHead(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         hidden, weight = ctx.saved_tensors
-        grad_rows = grad_out.reshape(-1, grad_out.shape[-1]).contiguous()
         hidden_rows = hidden.reshape(-1, hidden.shape[-1]).contiguous()
-        grad_hidden = (
-            ctx.matmul_op(grad_rows.to(weight.dtype), weight).reshape_as(hidden).to(hidden.dtype)
-        )
+        grad_rows = grad_out.reshape(hidden_rows.size(0), weight.size(0)).contiguous()
+        if ctx.provenance["family"] != "triton":
+            grad_rows = grad_rows.to(weight.dtype)
+        grad_hidden = ctx.matmul_op(grad_rows, weight).reshape_as(hidden).to(hidden.dtype)
 
         def reducer(rows, grads):
             return ctx.matmul_op(
-                grads.to(weight.dtype).t().contiguous(),
+                grads.t().contiguous(),
                 rows.to(weight.dtype),
             ).to(weight.dtype)
 

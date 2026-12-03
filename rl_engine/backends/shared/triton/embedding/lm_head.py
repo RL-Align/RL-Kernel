@@ -11,53 +11,60 @@ import torch
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_gemm
 from rl_engine.ops.autograd.backward_runtime import record_backward
+from rl_engine.ops.embedding.bias_gradient import lm_head_bias_gradient
 
 
 class _TritonLMHeadFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight, bias, output_fp32=False):
+        if (
+            hidden.dim() < 2
+            or weight.dim() != 2
+            or hidden.size(-1) != weight.size(1)
+            or not weight.size(1)
+        ):
+            raise ValueError("LM-head expects [..., H] and [V, H] with positive H")
+        if hidden.device.type not in ("cuda", "musa") or hidden.device != weight.device:
+            raise RuntimeError("Triton LM-head inputs must share an accelerator device")
+        if bias is not None:
+            if bias.shape != (weight.size(0),):
+                raise ValueError("LM-head bias must have shape [V]")
+            if bias.device != hidden.device:
+                raise RuntimeError("LM-head bias and hidden must share a device")
+            if bias.dtype != torch.bfloat16:
+                raise TypeError("Triton LM-head requires BF16 bias")
         ctx.save_for_backward(hidden, weight, bias if bias is not None else hidden.new_empty(0))
         ctx.has_bias = bias is not None
         flat = hidden.reshape(-1, hidden.size(-1)).contiguous()
         out = _triton_gemm(
             flat,
-            weight.t().contiguous(),
-            output_dtype=torch.float32 if output_fp32 else None,
+            weight.t(),
+            output_dtype=torch.float32,
         )
         if bias is not None:
             out = out + bias
+        if not output_fp32:
+            out = out.to(torch.bfloat16)
         return out.reshape(*hidden.shape[:-1], weight.size(0))
 
     @staticmethod
     def backward(ctx, grad_output):
         hidden, weight, bias = ctx.saved_tensors
-        grad_2d = grad_output.reshape(-1, weight.size(0)).contiguous()
-        hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
-        weight_c = weight.contiguous()
-        if grad_2d.dtype != torch.bfloat16:
-            grad_2d = grad_2d.to(torch.bfloat16)
-        if hidden_2d.dtype != torch.bfloat16:
-            hidden_2d = hidden_2d.to(torch.bfloat16)
-        if weight_c.dtype != torch.bfloat16:
-            weight_c = weight_c.to(torch.bfloat16)
+        hidden_rows = hidden.reshape(-1, hidden.size(-1))
+        dy = grad_output.reshape(hidden_rows.size(0), weight.size(0))
         grad_hidden = grad_weight = grad_bias = None
         if ctx.needs_input_grad[0]:
-            # Keep the reduction in FP32 before restoring the execution dtype.
-            # BF16-input dot rounding can otherwise exceed the shared gradient
-            # accuracy contract for the full-vocabulary projection.
             grad_hidden = (
-                _triton_gemm(grad_2d, weight_c, output_dtype=torch.float32)
+                _triton_gemm(dy, weight, output_dtype=torch.float32)
                 .reshape_as(hidden)
                 .to(hidden.dtype)
             )
         if ctx.needs_input_grad[1]:
-            grad_weight = _triton_gemm(grad_2d.t().contiguous(), hidden_2d).to(weight.dtype)
+            grad_weight = _triton_gemm(dy.t(), hidden_rows, output_dtype=torch.float32).to(
+                weight.dtype
+            )
         if ctx.has_bias and ctx.needs_input_grad[2]:
-            rows = grad_output.reshape(-1, weight.size(0)).float()
-            acc = torch.zeros((rows.shape[1],), device=rows.device, dtype=torch.float32)
-            for index in range(rows.shape[0]):
-                acc = acc + rows[index]
-            grad_bias = acc.to(bias.dtype)
+            grad_bias = lm_head_bias_gradient(dy, bias.dtype)
         record_backward(
             "lm_head",
             kernel_id="rl_engine.backends.shared.triton.gemm.det_gemm._triton_gemm",
@@ -106,5 +113,5 @@ class TritonLMHeadOp:
     def parameter_vjp_contributions_fp32(self, *, hidden, weight, grad_output, bias=None):
         del weight, bias
         rows_h = hidden.reshape(-1, hidden.size(-1)).float()
-        rows_g = grad_output.reshape(-1, grad_output.size(-1)).float()
+        rows_g = grad_output.reshape(rows_h.size(0), grad_output.size(-1)).float()
         return {"weight": rows_g[:, :, None] * rows_h[:, None, :]}
