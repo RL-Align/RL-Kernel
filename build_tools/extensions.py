@@ -220,6 +220,7 @@ def get_extensions():
             "csrc/cuda/logprob/deterministic_logp_kernel.cu",
             "csrc/cuda/gemm/det_gemm_kernel.cu",
             "csrc/cuda/norm/rmsnorm.cu",
+            "csrc/cuda/norm/fused_add_norm.cu",
             "csrc/cuda/activation/activation.cu",
             "csrc/cuda/attention/deterministic_attention.cu",
         ]
@@ -244,8 +245,7 @@ def get_extensions():
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
-            nvcc_flags.append("--use_fast_math")
-            # Preserve other operators' build behavior; F2 explicitly fails closed.
+            nvcc_flags.extend(["--use_fast_math", "-DRL_KERNEL_USE_FAST_MATH"])
             if not is_rocm:
                 nvcc_flags.append("-DRL_KERNEL_F2_FAST_MATH_BUILD")
         if not is_rocm:
