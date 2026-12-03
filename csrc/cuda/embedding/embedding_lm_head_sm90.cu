@@ -36,11 +36,13 @@ __device__ __forceinline__ T from_float(float value) {
 }
 
 __device__ __forceinline__ void two_sum_accumulate(float partial, float &sum, float &comp) {
-    // Knuth TwoSum recovers the roundoff from adding this partial to sum.
+    // Neumaier / FastTwoSum: subtracting s from the larger-magnitude operand
+    // recovers the roundoff without intermediate overflow when s is finite.
     const float s = __fadd_rn(sum, partial);
     if (isfinite(s)) {
-        const float bb = __fsub_rn(s, sum);
-        const float err = __fadd_rn(__fsub_rn(sum, __fsub_rn(s, bb)), __fsub_rn(partial, bb));
+        const float err = fabsf(sum) >= fabsf(partial)
+            ? __fadd_rn(__fsub_rn(sum, s), partial)
+            : __fadd_rn(__fsub_rn(partial, s), sum);
         comp = __fadd_rn(comp, err);
     }
     sum = s;

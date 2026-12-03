@@ -242,6 +242,35 @@ def test_forward_overflow_and_infinity_keep_sign(entry, backend, dtype, width, c
 
 
 @HOPPER
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize(
+    ("backend", "dtype", "width", "idx"),
+    [
+        ("sm90", torch.float32, 2, 1),
+        ("sm90", torch.float32, H, 1),
+        ("sm90", torch.float32, H, 32),
+        ("sm90", BF16, H, 32),
+        ("triton", BF16, H, 32),
+    ],
+    ids=("sm90-fp32-short", "sm90-fp32-warp", "sm90-fp32-block", "sm90-bf16", "triton-bf16"),
+)
+def test_finite_near_max_compensated_sum(entry, backend, dtype, width, idx):
+    x = torch.ones((1, width), device="cuda", dtype=dtype)
+    w = x.new_zeros((2, width))
+    hi = torch.finfo(dtype).max
+    lo = -(2.0**121) if dtype == BF16 else -3.0 * 2.0**103
+    w[0, 0], w[0, idx] = lo, hi
+    w[1, 0], w[1, idx] = -lo, -hi
+
+    out_dtype = torch.float32 if entry == "forward_fp32" else dtype
+    expected = (x.double() @ w.double().T).to(out_dtype)
+    logits = getattr(op(backend), entry)(x, w)
+    assert expected.isfinite().all()
+    assert logits.isfinite().all()
+    bits(logits, expected)
+
+
+@HOPPER
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_bias_only_backward_provenance(backend, monkeypatch):
     x, w, bias = rand(3, 16), rand(7, 16), rand(7).requires_grad_()

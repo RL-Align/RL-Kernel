@@ -715,12 +715,12 @@ if _TRITON_AVAILABLE:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
             partial = tl.dot(a, b, allow_tf32=False)
-            # Recover the FP32 rounding error of each tile addition with Knuth TwoSum.
+            # Neumaier / FastTwoSum avoids intermediate overflow near FLT_MAX.
             s = acc + partial
             # A non-finite sum has no rounding residual.
             finite_s = (s - s) == 0.0
-            bb = s - acc
-            err = (acc - (s - bb)) + (partial - bb)
+            acc_larger = tl.abs(acc) >= tl.abs(partial)
+            err = tl.where(acc_larger, (acc - s) + partial, (partial - s) + acc)
             comp = comp + tl.where(finite_s, err, 0.0)
             acc = s
             a_ptrs += BLOCK_K * tl.cast(stride_ak, tl.int64)
