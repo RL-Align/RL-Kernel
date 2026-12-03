@@ -92,7 +92,10 @@ python -m pytest -q tests/ops/vision/test_dsv41_vision_rocm.py \
   the M3 golden.
 - Model: with no images every output is byte-identical to the text-only model; merged rows at
   `inputs_embeds`; Engram masked; images refused at `start_pos > 0` or later stages.
-- The image-loading tests need Pillow, which the development environment lacks; they skip.
+- Preprocessing (needs Pillow): `load_image` gives patches byte-identical to the official
+  `load_image` on random images (including padding and the wide-image branch), and the same
+  grids; set `DSV41_OFFICIAL_IMAGE_PROCESSOR` to the official `inference/image_processor.py`
+  to run that comparison (it skips otherwise).
 
 ## Not done
 

@@ -21,11 +21,9 @@ from rl_engine.reference.vision import dsv41_vision as gold
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 
-OFFICIAL_IP = os.environ.get(
-    "DSV41_OFFICIAL_IMAGE_PROCESSOR",
-    "/mnt/c/Users/Administrator/AppData/Local/Temp/claude/a0dc0fe0b54f8630/"
-    "a01c5a3f-a08c-4052-8b8c-224d98039e31/scratchpad/image_processor.py",
-)
+# Path to DeepSeek's inference/image_processor.py (DeepSeek-V4.1-Flash-1017 at revision
+# 08c8657f02291e11b6f6b63e0e16014f8e748518); the comparison with it skips when unset.
+OFFICIAL_IP = os.environ.get("DSV41_OFFICIAL_IMAGE_PROCESSOR", "")
 
 
 def bits(t):
@@ -402,9 +400,9 @@ def test_image_token_types_layout():
 
 
 def test_matches_official_functions():
-    if not os.path.exists(OFFICIAL_IP):
-        pytest.skip("official image_processor.py copy not available")
-    pytest.importorskip("PIL")
+    if not OFFICIAL_IP or not os.path.exists(OFFICIAL_IP):
+        pytest.skip("set DSV41_OFFICIAL_IMAGE_PROCESSOR to the official image_processor.py")
+    pil = pytest.importorskip("PIL.Image")
     spec = importlib.util.spec_from_file_location("official_image_processor", OFFICIAL_IP)
     off = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(off)
@@ -418,6 +416,23 @@ def test_matches_official_functions():
     for args in (Args(), type("A", (Args,), {"vision_max_wh_ratio": 4.0})()):
         for h, w in [(1, 5000), (60, 4000)]:
             assert ip.plan_image_grid(w, h, args) == off.plan_image_grid(w, h, args)
+    # load_image: the same encoded image gives byte-identical patches and grids (the official
+    # function takes a record: {"data": raw bytes})
+    import io
+
+    g = torch.Generator().manual_seed(0)
+    for size, args in (
+        ((640, 480), Args()),
+        ((97, 301), Args()),
+        ((1500, 200), type("A", (Args,), {"vision_max_wh_ratio": 4.0})()),
+    ):
+        pixels = torch.randint(0, 256, (size[1], size[0], 3), generator=g, dtype=torch.uint8)
+        buf = io.BytesIO()
+        pil.fromarray(pixels.numpy(), "RGB").save(buf, "PNG")
+        ours = ip.load_image(buf.getvalue(), args)
+        theirs = off.load_image({"data": buf.getvalue()}, args)
+        assert ours[1:] == tuple(theirs[1:])
+        assert torch.equal(ours[0].view(torch.int16), theirs[0].view(torch.int16))
 
 
 def test_build_vl_inputs_layout_and_load_image():
@@ -450,7 +465,14 @@ def test_build_vl_inputs_layout_and_load_image():
     img.save(buf, "PNG")
     p_bytes = ip.load_image(buf.getvalue(), a)[0]
     assert torch.equal(p_bytes, inputs[0].patches)
-    expect = ((torch.tensor([10.0, 200.0, 30.0]) / 255 - 0.5) / 0.5).bfloat16()
-    assert torch.equal(p_bytes[0, :, 0, 0], expect)
+
+    # 640x480 is scaled to 644x483 and centred on a 644x490 grey (127) canvas: pixel (0, 0) is
+    # padding, the centre pixel (x 322, y 245) is the image colour
+    def norm(rgb):
+        return ((torch.tensor(rgb, dtype=torch.float32) / 255 - 0.5) / 0.5).bfloat16()
+
+    assert torch.equal(p_bytes[0, :, 0, 0], norm([127.0, 127.0, 127.0]))
+    centre = (245 // 14) * 46 + 322 // 14
+    assert torch.equal(p_bytes[centre, :, 245 % 14, 322 % 14], norm([10.0, 200.0, 30.0]))
     with pytest.raises(TypeError):
         ip.load_image(123, a)
