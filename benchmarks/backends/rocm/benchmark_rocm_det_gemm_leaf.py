@@ -26,7 +26,6 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -432,12 +431,12 @@ def _run_case(
             )
 
         leaf_timing = _measure(
-            partial(_launch_leaf, case, config, a, b, workspace, plan),
+            lambda: _launch_leaf(case, config, a, b, workspace, plan),  # noqa: B023
             warmup=warmup,
             samples=samples,
         )
         tree_timing = _measure(
-            partial(_launch_tree, case, config, a, b, workspace, output, plan),
+            lambda: _launch_tree(case, config, a, b, workspace, output, plan),  # noqa: B023
             warmup=warmup,
             samples=samples,
         )
