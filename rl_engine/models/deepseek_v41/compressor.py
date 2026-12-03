@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.backends.rocm.attention.v41_compressor_pool import compressor_pool
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
 from rl_engine.backends.rocm.norm.v41_rmsnorm import rmsnorm
 
 
@@ -27,7 +28,7 @@ class Compressor(torch.nn.Module):
         self.head_dim = t["head_dim"]
         if wkv.shape != (self.head_dim, self.dim) or norm_weight.shape != (self.head_dim,):
             raise ValueError("compressor checkpoint shape mismatch")
-        if wkv.device.type != "cuda" or not torch.version.hip or norm_weight.device != wkv.device:
+        if not gpu_tensor_ok(wkv) or norm_weight.device != wkv.device:
             raise ValueError("compressor weights must share an AMD ROCm GPU")
         if self.ratio == 2 and (
             wgate is None or wgate.shape != wkv.shape or wgate.device != wkv.device

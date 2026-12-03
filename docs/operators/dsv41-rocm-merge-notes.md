@@ -73,6 +73,21 @@ None of M3's 18 files conflicts with main:
 The only existing file M3 modifies is the branch's own ROCm
 `rl_engine/models/deepseek_v41/model.py`, which moves with the rename in section 1.
 
+## 4. M4 on dsv4.1-rocm (CUDA development path, toy checkpoint)
+
+New files are on ROCm-only paths that main does not have: `rl_engine/backends/rocm/dev_platform.py`,
+`rl_engine/backends/rocm/attention/dsv41_sparse_triton.py`,
+`rl_engine/models/deepseek_v41/toy_rocm.py`, `scripts/*_rocm.py`, `tests/**/*rocm*.py`.
+
+Existing files changed, all ROCm-only (main's CUDA code does not import them):
+
+- `rl_engine/backends/rocm/{attention,engram,gemm,mhc,norm}/*`: the `torch.version.hip`
+  guards become `dev_platform.gpu_tensor_ok`, and ROCm-only launch keys go through
+  `dev_platform.launch_kwargs`. On ROCm both are identities, so the ROCm path is unchanged.
+- `rl_engine/models/deepseek_v41/attention.py` (2 lines, `sparse_attention()`) and
+  `compressor.py` (1 guard): both belong to the branch's ROCm model, which moves with the rename
+  in section 1. `attention.py` is already in the conflict list.
+
 ## Regenerating the list
 
 ```bash
