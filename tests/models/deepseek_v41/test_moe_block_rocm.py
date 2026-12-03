@@ -9,7 +9,7 @@ LoRA, expert parallelism and loading, on a small synthetic layer.
   dequantized weights with straight-through quantizers.
 * EP: R ranks are simulated by threads on one device (``dist`` patched with an in-process
   ``all_to_all_single`` / ``all_reduce``; one rank computes at a time). Output and ``dx``
-  are byte-equal to EP = 1 for R = 2 and 4, with a rank holding no tokens; the static
+  are byte-equal to EP = 1 for R = 2, 4 and 8, with a rank holding no tokens; the static
   exchange is byte-equal to the dynamic one.
 """
 
@@ -446,7 +446,16 @@ def _run_ep(monkeypatch, layer, counts, *, lora=None, static=False, backward=Tru
     return torch.cat(xs), torch.cat(douts), results
 
 
-@pytest.mark.parametrize("counts", [[13, 18], [5, 0, 17, 9]])
+@pytest.mark.parametrize(
+    "counts",
+    [
+        [13, 18],
+        [5, 0, 17, 9],
+        # EP8 (2 of the 16 test experts per rank; the real layer is 384 / 8 = 48): empty
+        # ranks and single-token (decode-like) ranks
+        [0, 1, 9, 0, 17, 1, 4, 30],
+    ],
+)
 def test_ep_is_byte_equal_to_ep1(monkeypatch, counts):
     layer = _layer()
     x, dout, results = _run_ep(monkeypatch, layer, counts)
@@ -455,9 +464,9 @@ def test_ep_is_byte_equal_to_ep1(monkeypatch, counts):
     assert bits_equal(torch.cat([g[0] for _, g in results]), grads1[0])
 
 
-def test_ep_static_exchange_equals_dynamic(monkeypatch):
+@pytest.mark.parametrize("counts", [[5, 0, 17, 9], [0, 1, 9, 0, 17, 1, 4, 30]])
+def test_ep_static_exchange_equals_dynamic(monkeypatch, counts):
     layer = _layer()
-    counts = [5, 0, 17, 9]
     x, _, static = _run_ep(monkeypatch, layer, counts, static=True, backward=False)
     out1, _ = _block(_moe(layer), x)
     assert bits_equal(torch.cat([o for o, _ in static]), out1)
