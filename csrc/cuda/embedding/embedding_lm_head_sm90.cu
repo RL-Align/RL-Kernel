@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 //
-// Single-card SM90 batch-invariant embedding and LM-head reference kernels.
+// Single-card SM90 batch-invariant embedding and LM-head kernels.
 //
-// These kernels intentionally avoid Split-K. For LM-head, each output element
-// owns the full hidden-dimension reduction inside one CTA, so the K traversal
-// and reduction tree depend only on hidden_size, not on batch/sequence layout.
+// Each LM-head tile owns its full K reduction independently of batch layout.
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <mutex>
@@ -23,8 +24,6 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kMaxCachedDevices = 64;
 
-// Reference path: one CTA per logit is intentionally throughput-heavy for large
-// vocab prefill. It exists to preserve a fixed K reduction order for WS1.
 
 template <typename T>
 __device__ __forceinline__ float to_float(T value) {
@@ -88,29 +87,91 @@ __global__ void lm_head_sm90_forward_kernel(const scalar_t *__restrict__ hidden,
                                             output_t *__restrict__ output,
                                             int64_t num_tokens, int64_t hidden_size,
                                             int64_t vocab_size) {
-    const int64_t out_idx = static_cast<int64_t>(blockIdx.x);
-    const int64_t total = num_tokens * vocab_size;
-    if (out_idx >= total) {
+    if (hidden_size <= 32) {
+        // For short reductions (notably microbatch weight gradients), each
+        // lane can finish a complete output without a shared-memory reduction.
+        for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < num_tokens * vocab_size; idx += int64_t(gridDim.x) * blockDim.x) {
+            const int64_t row = idx / vocab_size, col = idx % vocab_size;
+            float acc = 0.0f;
+            for (int64_t k = 0; k < hidden_size; ++k)
+                acc += to_float(hidden[row * hidden_size + k]) * to_float(weight[col * hidden_size + k]);
+            output[idx] = from_float<output_t>(bias ? acc + bias[col] : acc);
+        }
         return;
     }
+    for (int64_t out_idx = blockIdx.x; out_idx < num_tokens * vocab_size; out_idx += gridDim.x) {
+        const int64_t token_row = out_idx / vocab_size;
+        const int64_t vocab_col = out_idx - token_row * vocab_size;
+        const scalar_t *hidden_row = hidden + token_row * hidden_size;
+        const scalar_t *weight_row = weight + vocab_col * hidden_size;
 
-    const int64_t token_row = out_idx / vocab_size;
-    const int64_t vocab_col = out_idx - token_row * vocab_size;
-    const scalar_t *hidden_row = hidden + token_row * hidden_size;
-    const scalar_t *weight_row = weight + vocab_col * hidden_size;
-
-    float acc = 0.0f;
-    for (int64_t k = threadIdx.x; k < hidden_size; k += blockDim.x) {
-        acc += to_float(hidden_row[k]) * to_float(weight_row[k]);
-    }
-    acc = block_sum<kThreads>(acc);
-
-    if (threadIdx.x == 0) {
-        if (bias != nullptr) {
-            acc += bias[vocab_col];
+        float acc = 0.0f;
+        for (int64_t k = threadIdx.x; k < hidden_size; k += blockDim.x) {
+            acc += to_float(hidden_row[k]) * to_float(weight_row[k]);
         }
-        output[out_idx] = from_float<output_t>(acc);
+        acc = block_sum<kThreads>(acc);
+
+        if (threadIdx.x == 0) {
+            if (bias != nullptr) {
+                acc += bias[vocab_col];
+            }
+            output[out_idx] = from_float<output_t>(acc);
+        }
+        __syncthreads();
     }
+}
+
+// A warp owns a 16x16 tile through the entire reduction. Add each
+// tensor-core partial in FP32, including for a single decode row.
+template <typename output_t>
+__global__ void lm_head_bf16_tiles(const __nv_bfloat16 *hidden, const __nv_bfloat16 *weight,
+                                   const float *bias, output_t *output,
+                                   int64_t m, int64_t n, int64_t k) {
+    namespace wmma = nvcuda::wmma;
+    constexpr int warps = 4;
+    __shared__ __align__(32) float values[warps][16 * 16];
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int64_t col_tiles = (n + 15) / 16;
+    const int64_t tile_count = ((m + 15) / 16) * col_tiles;
+    for (int64_t tile = int64_t(blockIdx.x) * warps + warp; tile < tile_count;
+         tile += int64_t(gridDim.x) * warps) {
+        const int64_t row = (tile / col_tiles) * 16;
+        const int64_t col = (tile % col_tiles) * 16;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> sum;
+        wmma::fill_fragment(sum, 0.0f);
+        for (int64_t start = 0; start < k; start += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> partial;
+            wmma::load_matrix_sync(a, hidden + row * k + start, k);
+            wmma::load_matrix_sync(b, weight + col * k + start, k);
+            wmma::fill_fragment(partial, 0.0f);
+            wmma::mma_sync(partial, a, b, partial);
+#pragma unroll
+            for (int i = 0; i < sum.num_elements; ++i) sum.x[i] += partial.x[i];
+        }
+        wmma::store_matrix_sync(values[warp], sum, 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int i = lane; i < 256; i += 32) {
+            const int64_t r = row + i / 16, c = col + i % 16;
+            if (r < m && c < n) {
+                float value = values[warp][i];
+                if (bias) value += bias[c];
+                output[r * n + c] = static_cast<output_t>(value);
+            }
+        }
+        __syncwarp();
+    }
+}
+
+// WMMA loads complete, 32-byte-aligned rows even on the boundary.
+torch::Tensor tile_operand(torch::Tensor rows) {
+    const int64_t pad = (16 - rows.size(0) % 16) % 16;
+    if (pad) return at::constant_pad_nd(rows, {0, 0, 0, pad}, 0);
+    if (reinterpret_cast<uintptr_t>(rows.data_ptr()) % 32) return rows.clone();
+    return rows;
 }
 
 std::vector<int64_t> embedding_output_sizes(torch::Tensor token_ids, int64_t hidden_size) {
@@ -245,7 +306,8 @@ torch::Tensor lm_head_sm90_forward_impl(torch::Tensor hidden, torch::Tensor weig
     TORCH_CHECK(hidden_size > 0, "lm_head hidden dimension must be non-zero");
     const int64_t vocab_size = weight.size(0);
     const int64_t num_tokens = hidden.numel() / hidden_size;
-    const at::ScalarType compute_dtype = output_fp32 ? at::kFloat : hidden.scalar_type();
+    const at::ScalarType compute_dtype = hidden.scalar_type() == weight.scalar_type()
+        ? hidden.scalar_type() : at::kFloat;
 
     auto hidden_2d = hidden.reshape({num_tokens, hidden_size}).to(compute_dtype).contiguous();
     auto weight_2d = weight.to(compute_dtype).contiguous();
@@ -270,28 +332,49 @@ torch::Tensor lm_head_sm90_forward_impl(torch::Tensor hidden, torch::Tensor weig
     }
 
     const int64_t total = num_tokens * vocab_size;
-    TORCH_CHECK(total <= std::numeric_limits<int>::max(),
-                "lm_head_sm90 launch size exceeds CUDA grid limit");
-    auto output_2d = output.reshape({num_tokens, vocab_size});
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    if (compute_dtype == at::kBFloat16 && hidden_size % 16 == 0) {
+        hidden_2d = tile_operand(hidden_2d);
+        weight_2d = tile_operand(weight_2d);
+        auto a = reinterpret_cast<const __nv_bfloat16 *>(hidden_2d.data_ptr<at::BFloat16>());
+        auto b = reinterpret_cast<const __nv_bfloat16 *>(weight_2d.data_ptr<at::BFloat16>());
+        const int64_t tiles = ((num_tokens + 15) / 16) * ((vocab_size + 15) / 16);
+        const int blocks = std::min<int64_t>((tiles + 3) / 4, 65535);
+        if (output_fp32) {
+            lm_head_bf16_tiles<<<blocks, 128, 0, stream>>>(
+                a, b, bias_ptr, output.data_ptr<float>(), num_tokens, vocab_size, hidden_size);
+        } else {
+            lm_head_bf16_tiles<<<blocks, 128, 0, stream>>>(
+                a, b, bias_ptr, output.data_ptr<at::BFloat16>(), num_tokens, vocab_size, hidden_size);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return output;
+    }
+    const int64_t work = hidden_size <= 32 ? (total + kThreads - 1) / kThreads : total;
+    const int blocks = std::min<int64_t>(work, 65535);
+    // Mixed inputs compute in FP32. Cast once, after adding bias.
+    const bool float_store = output_fp32 || compute_dtype != hidden.scalar_type();
+    auto output_2d = float_store && output.scalar_type() != at::kFloat
+        ? torch::empty(output.sizes(), output.options().dtype(at::kFloat)) : output;
 
     AT_DISPATCH_FLOATING_TYPES_AND2(
         at::kHalf, at::kBFloat16, compute_dtype, "lm_head_sm90_forward", [&] {
-            if (output_fp32) {
+            if (float_store) {
                 lm_head_sm90_forward_kernel<scalar_t, float>
-                    <<<static_cast<int>(total), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+                    <<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
                         hidden_2d.data_ptr<scalar_t>(), weight_2d.data_ptr<scalar_t>(),
                         bias_ptr, output_2d.data_ptr<float>(), num_tokens, hidden_size,
                         vocab_size);
             } else {
                 lm_head_sm90_forward_kernel<scalar_t, scalar_t>
-                    <<<static_cast<int>(total), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+                    <<<blocks, kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
                         hidden_2d.data_ptr<scalar_t>(), weight_2d.data_ptr<scalar_t>(),
                         bias_ptr, output_2d.data_ptr<scalar_t>(), num_tokens, hidden_size,
                         vocab_size);
             }
         });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return output;
+    return output_2d.to(output.scalar_type());
 }
 
 } // namespace
@@ -319,9 +402,7 @@ torch::Tensor det_gemm_rowwise_fwd_fp32(torch::Tensor a, torch::Tensor b) {
                 "det_gemm_rowwise_fwd_fp32 expects [M,K] @ [K,N]");
     TORCH_CHECK(a.size(1) == b.size(0),
                 "det_gemm_rowwise_fwd_fp32: K mismatch");
-    // lm_head_sm90_forward_impl computes one output element per CTA using a
-    // fixed 256-thread block reduction. Passing B^T as [N,K] exposes that
-    // deterministic rowwise reduction as a general GEMM configuration.
+    // Expose the same row-independent projection for logical [K,N] operands.
     return lm_head_sm90_forward_impl(
         a, b.transpose(0, 1).contiguous(), torch::optional<torch::Tensor>{}, true);
 }
