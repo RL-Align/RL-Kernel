@@ -1,17 +1,11 @@
 # Muse Glimmer F2 QK Norm Scale and RoPE Contract
 
-Status: Draft with eager references and CUDA/Triton first-order autograd candidates.
-Full platform qualification and final acceptance tolerances remain pending.
-
-This contract scopes `qknorm_scaled_rope` (F2) and separates upstream model semantics
-from proposed strict execution rules. A proposal below is not an upstream-approved guarantee.
-
 ## Sources and precedence
 
 - [RFC #501](https://github.com/RL-Align/RL-Kernel/issues/501): F2 scope, strict numerical
   requirements, platforms and acceptance criteria.
 - [Foundation PR #558](https://github.com/RL-Align/RL-Kernel/pull/558), inspected at
-  `e1f86ecf340eeb58cb934f08468fc561590f84b0` (open at inspection):
+  `e1f86ecf340eeb58cb934f08468fc561590f84b0`:
   `OFFICIAL_FINGERPRINT` and `OFFICIAL_FROZEN_SEMANTICS` in
   `rl_engine/models/muse_glimmer/workload.py`, mirrored in the manifest.
 - [Pinned Transformers implementation](https://github.com/huggingface/transformers/blob/856157a2f3e9594954310df18fdccc31ffddebe9/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py):
@@ -20,11 +14,6 @@ from proposed strict execution rules. A proposal below is not an upstream-approv
   `e69eb21d6efd815a48499d4d0e4180afda2f443beb441a734d50efc2cf83f975`.
 - [RoPE PR #228](https://github.com/RL-Align/RL-Kernel/pull/228): implementation reuse,
   not authority for Muse Glimmer precision or cast points.
-
-Foundation fields govern the model semantics. The source-derived eager behavior below
-fills in cast boundaries absent from those fields. Proposed strict rules must preserve
-the model semantics or explicitly declare deviations. Reconcile this draft when the
-foundation revision changes; record PyTorch, CUDA and Triton versions in validation reports.
 
 ## Scope
 
@@ -68,8 +57,7 @@ k_normalized = n_k
 ```
 
 The Python scalar multiplication is modeled using FP32 opmath followed by a BF16
-output cast; do not pre-round the scalar `3.87` to BF16. Confirm this behavior in
-the pinned validation environment.
+output cast; do not pre-round the scalar `3.87` to BF16.
 
 For a local layer, let `z` be the scaled Q or normalized K. Select BF16 cos/sin by
 the token's absolute position and repeat the half-width table across both halves:
@@ -85,29 +73,14 @@ Preserve both product casts inside a fused kernel. FP32 products followed by onl
 one final BF16 cast do not reproduce this eager behavior. Global layers return
 `q_scaled` and `k_normalized` directly.
 
-## Proposed interface and table ownership
+## Interface
 
-- Contiguous BF16 Q `[T, Hq, 128]` and K `[T, Hk, 128]` on the same device.
-- Local positions are int64 `[T]`, indexing a shared table by absolute position.
-- Outputs preserve input shapes and dtype; inputs are not mutated.
-- Full-model validation uses `(Hq, Hk) = (32, 2)`. Explicitly enumerate supported
-  shard geometries before claiming TP integration; per-head arithmetic must not
-  depend on head count.
-- A single CUDA-built table supplies both CUDA and Triton, as required by RFC #501.
-  Proposed storage is BF16 `[P, 64]` per cosine/sine table. Record theta, dimension,
-  position coverage, construction algorithm and content hash. Specify the exact
-  frequency/power/trigonometric algorithm before treating table generation as frozen.
-- Local positions must satisfy `0 <= position < P` and the pinned context limit.
-  Chunking must not reset positions. Global execution does not read the table.
-- Empty input returns empty outputs without a zero-block launch.
-- Reject unsupported dtype, shape, layout, device, layer mode or table identity;
-  do not silently dispatch to a non-strict fallback. Document which identity checks
-  are performed by the wrapper versus the runtime integration.
+F2 accepts contiguous BF16 Q `[T,Hq,128]` and K `[T,Hk,128]` on the same GPU. Outputs preserve shape and dtype. Empty inputs return empty outputs. For local layers, absolute int64 positions `[T]` index a registered pair of BF16 tables `[P,64]`. Positions must be within the table and pinned context limit.
 
-## Proposed strict arithmetic
+## Strict arithmetic
 
 Use FP32 accumulation independent of batch size, row placement and chunk size.
-For the 128-element norm sum, propose this explicit tree:
+For the 128-element norm sum, both kernels use this tree:
 
 ```text
 a[i] = FP32(x32[i] * x32[i])
@@ -120,7 +93,7 @@ CUDA and Triton must implement the same logical tree; do not assume an unconstra
 `tl.sum` reproduces it. Disable fast math and prevent contraction/reassociation across
 declared operations and cast boundaries. Avoid cross-block atomics for F2 reductions.
 
-The executable candidate is `fixed_sum_128` (FP32 half-split tree v1), used by
+The reference uses `fixed_sum_128` (FP32 half-split tree v1), used by
 `qknorm_scaled_rope_fixed_tree_reference`. `fixed_dot_128` separately rounds FP32
 products before applying this tree and is used in the declared backward reference.
 The original model reference remains unchanged. The fixed-tree forward reference
@@ -135,18 +108,7 @@ dot products use an absolute bound based on `sum(abs(products))`; cancellation c
 make relative error large. A balanced tree improves the worst-case depth bound over
 a sequential fold but is not guaranteed to be more accurate on every input.
 
-Tests include an order-sensitive cancellation witness, a positive-sum error bound,
-and BF16 bit-pattern equality under token partitioning and permutation. Backend
-parity results are limited to the reported environments; compiler-IR qualification
-and performance work remain outstanding.
-
-The forward candidates select CUDA `rsqrtf` and Triton `libdevice.rsqrt`, while the
-model reference keeps `torch.pow(m32, -0.5)`. The SM89 experiment (local experiment record; not included in this PR)
-found zero FP32 mismatches against PyTorch on 1,114,119 sampled inputs with
-PyTorch 2.14.1+cu132 and Triton 3.8.0. Direct CUDA/Triton pow candidates disagreed.
-This is measured compatibility on that environment, not equivalence for all inputs
-or architectures. Validate again on other supported targets. The earlier CUDA
-sketch's `powf` placeholder is not used by the forward implementation.
+CUDA uses `rsqrtf` and Triton uses `libdevice.rsqrt`. The model reference uses `torch.pow(m32, -0.5)`. See the [SM80 shuffle mapping](qknorm-reduction-shuffle-mapping.md) for the reduction proof.
 
 ## Backward boundary
 
@@ -162,7 +124,7 @@ This identity does not freeze its floating-point evaluation or make it bitwise e
 to eager autograd. BF16 table quantization also means transpose must not be justified
 by assuming an exactly orthogonal stored rotation.
 
-The implemented VJP v2 candidate uses the following explicit grouping. `B` denotes
+VJP v2 uses the following explicit grouping. `B` denotes
 BF16 round-to-nearest-even and `F` conversion to FP32. The upstream gradient `dy`
 is BF16; each displayed FP32 arithmetic operation rounds separately.
 
@@ -184,74 +146,9 @@ correction = FP32(u * mean_dot)
 dx = B(FP32(r * FP32(g - correction)))
 ```
 
-V2 avoids explicitly computing `r^3`, which underflowed for finite large inputs
-in v1 and erased the correction term. For example, K=2^55 and a gradient of one
-on the first 64 channels and zero on the rest produced normalized L2 error 1.0
-against FP64. The corrected K gradient is +2^-56 / -2^-56 across the two halves.
-The seven-stage ordered sum is unchanged, but its leaves and surrounding FP32
-grouping change: v2 intentionally does not preserve v1 gradient bits. Historical
-v1 artifacts remain evidence for that version only; forward/rstd bits remain valid.
-This does not establish correctness for arbitrary overflow/nonfinite inputs.
+Using the FP32 normalized input in the dot product avoids premature underflow of `r^3` for large finite inputs. The explicit VJP reference checks the declared grouping, and independent FP64 autograd checks its mathematical derivative.
 
-The per-head dot uses the same seven-stage tree as forward, without cross-head or
-cross-token atomics. This grouping is an F2 proposal, not a foundation-frozen
-backward program or a bitwise match to eager autograd scheduling. Independent FP64
-autograd checks the mathematical derivative; the explicit VJP reference checks
-strict candidate arithmetic. No norm-weight gradient is needed.
-
-## Validation and remaining decisions
-
-Keep three distinct references/checks:
-
-1. Model reference: pinned operation order and BF16 cast boundaries, using ordinary
-   PyTorch/autograd. This does not prescribe PyTorch's internal reduction tree.
-2. Strict reference: executable declared arithmetic, shared as the CUDA/Triton target.
-3. Independent FP64 reference: mathematical correctness from the same quantized inputs,
-   promoted to FP64, without BF16 intermediate casts. Declare whether a diagnostic uses
-   shared quantized tables or independently generated FP64 tables; do not conflate them.
-
-Require CUDA/Triton strict parity and batch invariance for outputs and gradients.
-Check forward chunk invariance with identical absolute positions, local/global behavior,
-long positions, cast-sensitive cases, zero/near-zero inputs, and unsupported-input errors.
-Use `torch.equal` as specified by the RFC; if literal byte equality is claimed, add a
-bit-pattern check because numerical equality alone does not distinguish signed zero.
-Correctness uses FP64 error bounds and normalized gradient error, not strict parity
-tolerances. Define the error metric, zero-reference handling and justified thresholds
-before acceptance; do not loosen tolerances to conceal CUDA/Triton mismatches.
-
-Each kernel PR supplies CUDA and Triton; Triton must support A100. ROCm uses the Triton
-path, with cross-vendor equality measured in the RFC's later validation rounds.
-
-Before declaring the numerical contract complete:
-
-- [x] Select and test reciprocal-square-root candidates on SM89; other targets remain pending.
-- [ ] Confirm the proposed reduction tree and record compiler arithmetic controls.
-- [x] Specify candidate table construction algorithm and hash serialization (below).
-- [x] Specify candidate backward cast points, accumulation order and saved intermediates.
-- [ ] Pin supported geometries, software versions and correctness error thresholds.
-- [ ] Record any deviation from foundation/source semantics for review.
-
-Reported GPU correctness/parity results apply only to the tested cases and environments.
-This draft does not claim universal equality, performance results or upstream approval.
-
-## Reference implementation
-
-`rl_engine/reference/rope/qknorm_scaled_rope.py` provides the BF16 model reference,
-an independent FP64 formula and a reference table builder. The builder supports CPU
-for testing; it is not the production table provenance implementation. `fp64_math`
-accepts FP64 leaves for gradient comparison without BF16 leaf-gradient accumulation.
-
-Run the reference tests with PyTorch and pytest installed:
-
-```bash
-python -m pytest tests/ops/rope/test_qknorm_scaled_rope.py -q
-```
-
-The relative-L2 bounds in these tests (0.02 forward, 0.03 backward) are provisional
-smoke-test bounds on deterministic fixtures, not accepted kernel error thresholds.
-They include independently generated FP64 versus BF16 table differences.
-
-## Forward kernel candidates
+## Forward entry point
 
 `rl_engine.ops.rope.qknorm_scaled_rope.qknorm_scaled_rope_forward` requires an
 explicit `backend="cuda"` or `backend="triton"`. It returns a named tuple with
@@ -271,48 +168,6 @@ Builds using the project's fast-math option mark F2 unavailable rather than sile
 changing its arithmetic. FP32 additions and multiplications use explicit rounding
 intrinsics. Triton disables FP fusion and NVIDIA libdevice FTZ. ROCm selects the
 shared Triton implementation, but requires separate numerical validation.
-
-For isolated GPU validation without building the whole repository extension:
-
-```bash
-RL_KERNEL_F2_TEST_JIT=1 MAX_JOBS=2 TORCH_CUDA_ARCH_LIST=8.9 \
-  python -m pytest tests/ops/rope/test_qknorm_scaled_rope_forward.py -q
-```
-
-Use the target GPU's architecture instead of `8.9` when appropriate. This fixture
-compiles only F2, uses PyTorch's default C++ standard, and adds explicit no-fast-math
-CUDA flags. The CUDA/ROCm build now delegates the C++ standard to PyTorch rather
-than forcing C++17 (PyTorch 2.14 requires C++20). The standard SM80 extension build
-and 73 targeted tests passed; fixed-data outputs matched the isolated build bitwise.
-See the SM80 integration report (local experiment record; not included in this PR)
-for artifacts and preliminary call timings. Other platforms and cross-GPU bitwise
-identity remain unvalidated.
-
-The SM89 forward validation (local experiment record; not included in this PR) passed
-37 tests (reference and forward suites, no skips), including direct CUDA/Triton
-bit-pattern comparisons of BF16 outputs and FP32 rstd. This does not qualify backward,
-other GPU targets, table provenance or the repository-wide extension build.
-
-CUDA forward now delegates position-range checking to its checked native entry
-point, avoiding a duplicate Python GPU-to-host bounds check. Python still validates
-metadata and preserves its ValueError for out-of-range positions; Triton still
-checks bounds in Python. No validation is cached. See the
-SM80 bounds-check regression (local experiment record; not included in this PR):
-80 targeted tests passed and fixed-data outputs remained bitwise identical.
-
-Triton now uses one warp per head on SM80, following a 1/2/4-warp sweep and
-80-test regression. Other architectures retain four warps. The logical reduction
-tree and rounding rules are unchanged. See the
-SM80 warp-tuning report (local experiment record; not included in this PR)
-for bitwise checks and device-side timing methodology.
-
-Position bounds validation is now fused separately from the floating-point
-operator: CUDA and Triton each scan int64 positions in one predicate kernel and
-read one int32 flag on the host. This integer reduction does not change the FP32
-arithmetic tree. Empty inputs skip validation, no validity is cached, and graph
-capture remains unsupported. The validation-fusion report (local experiment record; not included in this PR)
-records 94 passing tests, unchanged fixed-data outputs, sanitizer results and
-Nsight confirmation of one validation kernel and one synchronization per check.
 
 ## Autograd entry point
 
@@ -339,22 +194,14 @@ backward binding validates gradient and saved-rstd geometry, device and dtype.
 Bounds validation remains synchronous; graph capture and runtime registry binding
 are not provided by this entry point.
 
-The SM89 first-order validation (local experiment record; not included in this PR)
-passed 64 reference/forward/backward tests with no skips. CUDA/Triton gradients
-matched bitwise on the tested cases; independent FP64 autograd comparisons used
-the unchanged provisional 0.03 relative-L2 bound, checked per head in GPU tests.
-This evidence is limited to the stated software/hardware and input fixtures.
-
-
-## Table identity contract (A100 validated)
+## Table identity contract
 
 `rl_engine.ops.rope.rope_table.build_shared_rope_table(P, device="cuda")`
 returns registered `(cos, sin)` tensors for the existing public F2 signature.
 The NVIDIA CUDA producer executes eager FP32 `arange(0,128,2)/128`,
 `pow(500000, exponent)`, reciprocal, absolute position multiplication, cos/sin,
 then BF16 casts. Autocast is disabled. Algorithm ID is
-`f2-torch-fp32-pow-recip-mul-cos-sin-bf16-v1`. This is a candidate implementation
-contract, not a claim that upstream has approved a universal table artifact.
+`f2-torch-fp32-pow-recip-mul-cos-sin-bf16-v1`.
 
 `table_identity(cos, sin)` returns immutable identity metadata. SHA-256 covers
 sorted compact ASCII JSON metadata plus newline, then all cosine and sine BF16
@@ -379,25 +226,18 @@ remain immutable. Weak registry references do not retain unused tensor storage.
 Native extension and private Triton entry points retain their structural/bounds
 checks and are internal interfaces, not standalone provenance enforcement.
 CPU artifact loading supports tests; it does not introduce a CPU kernel fallback.
-No canonical cross-platform hash is hardcoded or inferred from an arbitrary
-external table. The standard SM80 extension and complete targeted suite passed
-120 tests with no skips, including table round trips and public-entry rejection.
-See table identity validation (local experiment record; not included in this PR)
-for identity, timing samples and limitations.
 
+## Validation
 
-## Native eager performance baseline
+On A100, build the standard extension and run the F2 suites from the repository root.
 
-The A100 native baseline report (local experiment record; not included in this PR)
-compares the pinned native eager functions with both public fused backends, covering
-forward, backward and combined training calls at T=1/128/2048. It includes lookup
-and dispatch overhead, excludes table creation, and makes no full-model speedup claim.
+```bash
+export TORCH_CUDA_ARCH_LIST=8.0 RL_KERNEL_REQUIRE_EXT=1
+unset RL_KERNEL_F2_TEST_JIT KERNEL_ALIGN_USE_FAST_MATH
+python setup.py build_ext --inplace
+python -m pytest -q tests/ops/rope/test_qknorm_scaled_rope{,_forward}.py tests/ops/rope/test_rope_table_identity.py
+```
 
+The suites check CUDA/Triton bit patterns, batch permutations and token partitions. The independent FP64 reference generates its own rotary angles. Current fixtures use provisional relative L2 bounds of 0.02 for forward outputs and 0.03 for gradients per token and head, with gradient reference norms clamped below at 1e-30. Final tolerances remain under review.
 
-## A100–H100 validation
-
-The H100 report (local experiment record; not included in this PR) records 121 passing
-tests and zero bit differences across 144 tensor comparisons against A100 VJP v2.
-The cross-device probe reuses identical inputs and the verified A100 table.
-This validates the tested SM80/cu130 and SM90/cu132 environments, not all GPUs
-or inputs. H100 used an isolated F2 build, not the full extension build.
+[A100 validation evidence](https://github.com/cr-zhao/RL-Kernel/tree/8bf3e9ce3005b142c6ffe475d3823a0051a0cbf6) includes build logs, test results, device kernel traces and native eager benchmark samples. ROCm validation is pending.
