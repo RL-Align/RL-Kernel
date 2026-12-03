@@ -182,9 +182,10 @@ def main() -> int:
     parser.add_argument("--skip-end-to-end", action="store_true")
     args = parser.parse_args()
 
+    import torch_npu  # noqa: F401  (must precede torch.npu attribute access)
+
     if not torch.npu.is_available():
         raise SystemExit("NPU unavailable")
-    torch_npu = __import__("torch_npu")  # noqa: F401  (registers the npu device)
     device = torch.device("npu:0")
 
     from rl_engine.backends.ascend.norm.rmsnorm import RMSNormAscendOp

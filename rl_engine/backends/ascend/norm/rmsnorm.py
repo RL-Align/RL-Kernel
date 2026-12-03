@@ -9,13 +9,32 @@ import torch
 
 from rl_engine.utils.logger import logger
 
-_C_npu: Any = None
-try:
-    from rl_engine import _C_npu
 
-    _NPU_EXT_AVAILABLE = True
-except ImportError:  # pragma: no cover - Ascend extension not built
-    _NPU_EXT_AVAILABLE = False
+def _load_npu_ext() -> Any:
+    try:
+        from rl_engine import _C_npu as ext
+    except ImportError:  # pragma: no cover - Ascend extension not built
+        return None
+    return ext
+
+
+_C_npu: Any = _load_npu_ext()
+_NPU_EXT_AVAILABLE = _C_npu is not None
+
+
+def _npu_ext() -> Any:
+    """Return the compiled extension, retrying a too-early import.
+
+    Importing ``rl_engine._C_npu`` fails if it runs before ``torch_npu`` has
+    loaded the NPU runtime. That failure would otherwise be cached in
+    ``_NPU_EXT_AVAILABLE`` for the whole process and silently disable the
+    fused path; retry once the module is actually needed.
+    """
+    global _C_npu, _NPU_EXT_AVAILABLE
+    if _C_npu is None:
+        _C_npu = _load_npu_ext()
+        _NPU_EXT_AVAILABLE = _C_npu is not None
+    return _C_npu
 
 
 def _ascend_supported(x: torch.Tensor) -> bool:
@@ -62,8 +81,9 @@ def _fixed_row_sum(values: torch.Tensor) -> torch.Tensor:
 
 def _npu_backward_available() -> bool:
     """Whether the fused Ascend C backward is compiled in."""
-    return _NPU_EXT_AVAILABLE and hasattr(_C_npu, "rmsnorm_ascend_backward") and hasattr(
-        _C_npu, "rmsnorm_ascend_rows_reduce"
+    ext = _npu_ext()
+    return ext is not None and hasattr(ext, "rmsnorm_ascend_backward") and hasattr(
+        ext, "rmsnorm_ascend_rows_reduce"
     )
 
 
@@ -90,11 +110,21 @@ def _rms_norm_backward_rows(
     under any batching. The FP32 contribution rows are `(dy * x) * rstd`,
     bitwise equal to the PyTorch formula below.
     """
-    if _npu_backward_available() and x_2d.device.type == "npu" and x_2d.dtype in (
-        torch.float32,
-        torch.bfloat16,
-        torch.float16,
-    ):
+    # The fused kernel requires every operand on the same NPU, one common
+    # dtype, and a 1-D fp32 rstd. Check here so mismatched inputs take the
+    # portable path instead of raising from the C++ TORCH_CHECKs.
+    fused_ready = (
+        x_2d.device.type == "npu"
+        and x_2d.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and weight.device == x_2d.device
+        and weight.dtype == x_2d.dtype
+        and grad_out_2d.device == x_2d.device
+        and grad_out_2d.dtype == x_2d.dtype
+        and rstd.device == x_2d.device
+        and rstd.dim() == 1
+        and rstd.numel() == x_2d.size(0)
+    )
+    if fused_ready and _npu_backward_available():
         dx, rows = _C_npu.rmsnorm_ascend_backward(
             x_2d.contiguous(),
             weight.contiguous(),
@@ -116,25 +146,32 @@ def _rms_norm_backward_rows(
     return dx.to(x_2d.dtype), rows
 
 
+def _rows_to_weight(rows: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Fold fp32 contribution rows into the weight dtype in row order."""
+    if (
+        rows.device.type == "npu"
+        and rows.dtype == torch.float32
+        and weight.device == rows.device
+        and weight.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and _npu_backward_available()
+    ):
+        # Exact fp32 left fold in row order, identical to the Python fold's
+        # association, fused cast to the weight dtype (CAST_RINT == RNE).
+        return _C_npu.rmsnorm_ascend_rows_reduce(rows, weight.contiguous())
+
+    from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+
+    return reduce_rows_fp32(rows).to(weight.dtype)
+
+
 def _rms_norm_backward(
     x_2d: torch.Tensor,
     weight: torch.Tensor,
     rstd: torch.Tensor,
     grad_out_2d: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
-
     dx, rows = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
-    if (
-        _npu_backward_available()
-        and rows.device.type == "npu"
-        and rows.dtype == torch.float32
-        and weight.dtype in (torch.float32, torch.bfloat16, torch.float16)
-    ):
-        # Exact fp32 left fold in row order, identical to the Python fold's
-        # association, fused cast to the weight dtype (CAST_RINT == RNE).
-        return dx, _C_npu.rmsnorm_ascend_rows_reduce(rows, weight.contiguous())
-    return dx, reduce_rows_fp32(rows).to(weight.dtype)
+    return dx, _rows_to_weight(rows, weight)
 
 
 def _fixed_rstd(x32: torch.Tensor, eps: float) -> torch.Tensor:
@@ -185,11 +222,25 @@ class _RMSNormAscendFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         x_2d, weight, rstd = ctx.saved_tensors
         hidden = x_2d.size(-1)
+        needs_x, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+
+        if not needs_x and not needs_weight:
+            return None, None, None
 
         grad_out_2d = grad_output.reshape(-1, hidden).contiguous()
-        dx, dw = _rms_norm_backward(x_2d, weight, rstd, grad_out_2d)
+        if needs_x and needs_weight:
+            dx, dw = _rms_norm_backward(x_2d, weight, rstd, grad_out_2d)
+        elif needs_x:
+            # dx is row-local; skip the dgamma row fold entirely.
+            dx, _ = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
+            dw = None
+        else:
+            # The fused kernel emits the fp32 rows used by dgamma; skip dx.
+            _, rows = _rms_norm_backward_rows(x_2d, weight, rstd, grad_out_2d)
+            dx, dw = None, _rows_to_weight(rows, weight)
 
-        dx = dx.reshape(ctx.lead_shape + (hidden,))
+        if dx is not None:
+            dx = dx.reshape(ctx.lead_shape + (hidden,))
         return dx, dw, None
 
 
@@ -197,7 +248,8 @@ class RMSNormAscendOp:
     # Ascend C batch-invariant RMSNorm (forward kernel).
 
     def __init__(self) -> None:
-        if not _NPU_EXT_AVAILABLE or not hasattr(_C_npu, "rmsnorm_ascend"):
+        ext = _npu_ext()
+        if ext is None or not hasattr(ext, "rmsnorm_ascend"):
             raise RuntimeError(
                 "rmsnorm_ascend is not compiled into the extension. Rebuild with "
                 "KERNEL_ALIGN_FORCE_ASCEND=1 on an Ascend NPU host: 'pip install -e .'"
