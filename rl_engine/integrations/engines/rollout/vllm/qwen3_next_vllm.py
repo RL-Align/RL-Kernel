@@ -188,7 +188,15 @@ class SharedQwenGDN(QwenGatedDeltaNetAttention):
             state.recurrent.index_fill_(0, reset.long(), 0)
         else:
             state = GDNState(conv, recurrent)
-        value, next_state = TP4GDN.forward(self, hidden_states[:tokens], state, indices, cu)
+        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+        if ablation.active("gdn_core") or ablation.active("gdn_conv"):
+            from rl_engine.models.qwen3_next.qwen3_next_ablation_gdn import vllm_layer
+
+            with vllm_layer(self, metadata):
+                value, next_state = TP4GDN.forward(self, hidden_states[:tokens], state, indices, cu)
+        else:
+            value, next_state = TP4GDN.forward(self, hidden_states[:tokens], state, indices, cu)
         trace_state_hook = getattr(self, "trace_state_hook", None)
         if trace_state_hook is not None:
             trace_state_hook(next_state, indices, cu)

@@ -159,6 +159,13 @@ def runtime_argv(checkpoint, *, training, ep=1, providers=True, seq_length=1040,
     return argv
 
 
+def _logprob_ablated():
+    """A9: VIME keeps its own logprob instead of the RL-Kernel provider."""
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    return ablation.active("logprob")
+
+
 def create_actor(checkpoint, *, training, ep=1, providers=True, seq_length=1040, tp=4):
     """Call real native setup/load after the caller initializes Torch distributed.
 
@@ -235,7 +242,7 @@ def create_actor(checkpoint, *, training, ep=1, providers=True, seq_length=1040,
         load_checkpoint(
             model, None, None, checkpointing_context={}, skip_load_to_model_and_opt=False
         )
-        if providers:
+        if providers and not _logprob_ablated():
             install_vime_logprob_provider()
         return args, model, None, None
 
@@ -245,6 +252,6 @@ def create_actor(checkpoint, *, training, ep=1, providers=True, seq_length=1040,
     load_checkpoint(
         model, optimizer, scheduler, checkpointing_context={}, skip_load_to_model_and_opt=False
     )
-    if providers:
+    if providers and not _logprob_ablated():
         install_vime_logprob_provider()
     return args, model, optimizer, scheduler

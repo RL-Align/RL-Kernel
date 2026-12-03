@@ -206,6 +206,10 @@ def shared_moe_ep(x, router_weight, gate_up_local, down_local, *, group):
         raise ValueError("Qwen3-Next expert weights must remain BF16")
     if not dist.is_initialized() or group is None or dist.get_world_size(group) != EP:
         raise ValueError("EP4 experts require an explicit four-rank group")
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    if ablation.active("moe_route") or ablation.active("moe_gemm"):
+        raise ValueError("The MoE ablation rows run at EP1 only")
     routes = stable_top10_routes(shared_router(x, router_weight))
     outputs = _EPRoutedExperts.apply(
         x, gate_up_local, down_local, routes.indices, dist.get_rank(group), group

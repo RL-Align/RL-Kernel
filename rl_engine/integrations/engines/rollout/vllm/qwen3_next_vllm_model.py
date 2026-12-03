@@ -137,13 +137,21 @@ def validate_profile(vllm_config):
     # The shared MoE below owns all forward arithmetic and prevents repacking.
     if vllm_config.kernel_config.moe_backend != "triton":
         raise ValueError("Set kernel_config.moe_backend='triton' for plain native BF16 allocation")
-    if vllm_config.attention_config.backend != AttentionBackendEnum.CUSTOM:
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    # The A7 ablation runs vLLM's own attention backend in place of the shared one.
+    if vllm_config.attention_config.backend != AttentionBackendEnum.CUSTOM and not ablation.active(
+        "attention"
+    ):
         raise ValueError("Set attention_config.backend='CUSTOM' for the shared paged-KV backend")
 
 
 def _rms(value, module):
     from rl_engine.backends.cuda.norm.rmsnorm import Qwen3NextRMSNormCudaOp
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
 
+    if ablation.active("norm"):
+        return ablation.stock_rms_norm(value, module.weight, 1e-6)
     return Qwen3NextRMSNormCudaOp()(value, module.weight, eps=1e-6)
 
 
@@ -186,6 +194,10 @@ class SharedVLLMAttention(Qwen3NextAttention):
         query, key = _rms(query, self.q_norm), _rms(key, self.k_norm)
         query = TP4FullAttention._rotate(self, query, positions).reshape(-1, 1024)
         key = TP4FullAttention._rotate(self, key, positions).reshape(-1, 256)
+        kv_tap = getattr(self, "shared_kv_tap", None)
+        if kv_tap is not None:
+            # Set by a trace owner when vLLM's own backend (A7) owns the paged cache layout.
+            kv_tap(key, value)
         attended = self.attn(query, key, value).reshape(-1, 4, 256) * gate.sigmoid()
         local = shared_linear(attended.reshape(-1, 1024), self.o_proj.weight)
         return _ReduceFromTP.apply(local, self.shared_tp_group)
@@ -296,7 +308,11 @@ def _bind_native_model(model, group, ep=1):
                 raise ValueError("Native GDN was not constructed with the shared cache adapter")
         else:
             attention = layer.self_attn
-            if attention.attn.attn_backend is not SharedAttentionBackend:
+            from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+            if attention.attn.attn_backend is not SharedAttentionBackend and not ablation.active(
+                "attention"
+            ):
                 raise ValueError("Full attention must use the explicit shared paged-KV backend")
             _require_weight(attention.qkv_proj.weight, (2560, 2048), "attention QKV/gate")
             _require_weight(attention.o_proj.weight, (2048, 1024), "attention output")
