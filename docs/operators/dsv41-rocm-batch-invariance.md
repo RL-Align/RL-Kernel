@@ -67,6 +67,7 @@ ROCm evidence that pins those bytes needs regenerating.
 
 ## M4 in the meantime
 
-M4 work that compares runs with the same batch composition does not depend on this: the
-serving-engine cache layout, decode graphs (replay against eager), and the vLLM / verl
-integration code. The layerwise gate and the end-to-end zero-mismatch check wait for the fix.
+The layerwise gate and the end-to-end zero-mismatch check wait for this fix. The rest of M4
+(serving-engine cache layout, decode graphs, the vLLM / verl integration code) also needs a
+varlen, paged model interface first: see
+[`dsv41-rocm-model-serving-interface.md`](dsv41-rocm-model-serving-interface.md).
