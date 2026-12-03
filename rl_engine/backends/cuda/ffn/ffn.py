@@ -25,6 +25,7 @@ from rl_engine.distributed.algorithms.collectives import (
     deterministic_all_reduce_staged,
     deterministic_staging_reserve,
 )
+from rl_engine.utils.eager_dispatch import direct_call_allowed
 
 QWEN3_8B_HIDDEN_SIZE = 4096
 QWEN3_8B_INTERMEDIATE_SIZE = 12288
@@ -70,8 +71,7 @@ def _packed_gate_up_inference(hidden: Tensor, weight: Tensor) -> Tensor:
     return _C.swiglu_packed_forward(gate_up)
 
 
-@torch.library.custom_op("rl_kernel::qwen3_ffn_packed_inference_cuda", mutates_args=())
-def _qwen3_ffn_packed_inference(
+def _qwen3_ffn_packed_inference_impl(
     rmsnorm_output: Tensor,
     fused_gate_up_weight: Tensor,
     down_weight: Tensor,
@@ -90,7 +90,24 @@ def _qwen3_ffn_packed_inference(
     return output.reshape(*input_shape[:-1], output.size(-1))
 
 
-@_qwen3_ffn_packed_inference.register_fake
+_qwen3_ffn_packed_inference_op = torch.library.custom_op(
+    "rl_kernel::qwen3_ffn_packed_inference_cuda",
+    _qwen3_ffn_packed_inference_impl,
+    mutates_args=(),
+)
+
+
+def _qwen3_ffn_packed_inference(
+    rmsnorm_output: Tensor,
+    fused_gate_up_weight: Tensor,
+    down_weight: Tensor,
+) -> Tensor:
+    if direct_call_allowed(rmsnorm_output, fused_gate_up_weight, down_weight):
+        return _qwen3_ffn_packed_inference_impl(rmsnorm_output, fused_gate_up_weight, down_weight)
+    return _qwen3_ffn_packed_inference_op(rmsnorm_output, fused_gate_up_weight, down_weight)
+
+
+@_qwen3_ffn_packed_inference_op.register_fake
 def _qwen3_ffn_packed_inference_fake(
     rmsnorm_output: Tensor,
     fused_gate_up_weight: Tensor,
@@ -100,11 +117,7 @@ def _qwen3_ffn_packed_inference_fake(
     return rmsnorm_output.new_empty((*rmsnorm_output.shape[:-1], down_weight.shape[0]))
 
 
-@torch.library.custom_op(
-    "rl_kernel::qwen3_ffn_packed_inference_to_staging_cuda",
-    mutates_args={"output"},
-)
-def _qwen3_ffn_packed_inference_to_staging(
+def _qwen3_ffn_packed_inference_to_staging_impl(
     rmsnorm_output: Tensor,
     fused_gate_up_weight: Tensor,
     down_weight: Tensor,
@@ -123,7 +136,30 @@ def _qwen3_ffn_packed_inference_to_staging(
     )
 
 
-@_qwen3_ffn_packed_inference_to_staging.register_fake
+_qwen3_ffn_packed_inference_to_staging_op = torch.library.custom_op(
+    "rl_kernel::qwen3_ffn_packed_inference_to_staging_cuda",
+    _qwen3_ffn_packed_inference_to_staging_impl,
+    mutates_args={"output"},
+)
+
+
+def _qwen3_ffn_packed_inference_to_staging(
+    rmsnorm_output: Tensor,
+    fused_gate_up_weight: Tensor,
+    down_weight: Tensor,
+    output: Tensor,
+) -> None:
+    if direct_call_allowed(rmsnorm_output, fused_gate_up_weight, down_weight, output):
+        _qwen3_ffn_packed_inference_to_staging_impl(
+            rmsnorm_output, fused_gate_up_weight, down_weight, output
+        )
+    else:
+        _qwen3_ffn_packed_inference_to_staging_op(
+            rmsnorm_output, fused_gate_up_weight, down_weight, output
+        )
+
+
+@_qwen3_ffn_packed_inference_to_staging_op.register_fake
 def _qwen3_ffn_packed_inference_to_staging_fake(
     rmsnorm_output: Tensor,
     fused_gate_up_weight: Tensor,
@@ -133,8 +169,7 @@ def _qwen3_ffn_packed_inference_to_staging_fake(
     del rmsnorm_output, fused_gate_up_weight, down_weight, output
 
 
-@torch.library.custom_op("rl_kernel::qwen3_ffn_canonical_columns_cuda", mutates_args=())
-def _qwen3_ffn_canonical_columns(
+def _qwen3_ffn_canonical_columns_impl(
     hidden: Tensor,
     gate_up_weight: Tensor,
     down_weight: Tensor,
@@ -158,7 +193,25 @@ def _qwen3_ffn_canonical_columns(
     return parts[0].reshape(*hidden.shape[:-1], down_weight.size(0))
 
 
-@_qwen3_ffn_canonical_columns.register_fake
+_qwen3_ffn_canonical_columns_op = torch.library.custom_op(
+    "rl_kernel::qwen3_ffn_canonical_columns_cuda",
+    _qwen3_ffn_canonical_columns_impl,
+    mutates_args=(),
+)
+
+
+def _qwen3_ffn_canonical_columns(
+    hidden: Tensor,
+    gate_up_weight: Tensor,
+    down_weight: Tensor,
+    chunks: int,
+) -> Tensor:
+    if direct_call_allowed(hidden, gate_up_weight, down_weight):
+        return _qwen3_ffn_canonical_columns_impl(hidden, gate_up_weight, down_weight, chunks)
+    return _qwen3_ffn_canonical_columns_op(hidden, gate_up_weight, down_weight, chunks)
+
+
+@_qwen3_ffn_canonical_columns_op.register_fake
 def _qwen3_ffn_canonical_columns_fake(hidden, gate_up_weight, down_weight, chunks):
     return hidden.new_empty((*hidden.shape[:-1], down_weight.size(0)))
 

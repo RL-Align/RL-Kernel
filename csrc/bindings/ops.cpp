@@ -187,6 +187,8 @@ void deterministic_collective_all_reduce_staged(
     int64_t handle, torch::Tensor& input, torch::Tensor& output);
 void deterministic_collective_all_reduce_fused(
     int64_t handle, torch::Tensor& input, torch::Tensor& output);
+void deterministic_collective_set_two_shot_min_bytes(int64_t handle, int64_t min_bytes);
+int64_t deterministic_collective_two_shot_min_bytes(int64_t handle);
 void deterministic_collective_reduce_scatter(int64_t handle, torch::Tensor& output);
 void deterministic_collective_all_gather(int64_t handle, torch::Tensor& output);
 void deterministic_collective_all_gather_fused(
@@ -653,6 +655,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_collective_all_reduce_fused",
         &deterministic_collective_all_reduce_fused,
         "Run a fused small-message deterministic fixed-tree all-reduce");
+    m.def(
+        "deterministic_collective_set_two_shot_min_bytes",
+        &deterministic_collective_set_two_shot_min_bytes,
+        "Set the smallest fused all-reduce that uses the two-shot schedule (negative disables)");
+    m.def(
+        "deterministic_collective_two_shot_min_bytes",
+        &deterministic_collective_two_shot_min_bytes,
+        "Return the two-shot all-reduce threshold in bytes (negative = disabled)");
     m.def(
         "deterministic_collective_reduce_scatter",
         &deterministic_collective_reduce_scatter,

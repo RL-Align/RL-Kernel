@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import torch
 
+from rl_engine.utils.eager_dispatch import direct_call_allowed
 
-@torch.library.custom_op("rl_kernel::strict_rms_norm", mutates_args=())
-def _strict_rms_norm(
+
+def _strict_rms_norm_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
@@ -22,6 +23,11 @@ def _strict_rms_norm(
     return torch.nn.functional.rms_norm(x, (x.shape[-1],), weight, eps)
 
 
+_strict_rms_norm = torch.library.custom_op(
+    "rl_kernel::strict_rms_norm", _strict_rms_norm_impl, mutates_args=()
+)
+
+
 @_strict_rms_norm.register_fake
 def _strict_rms_norm_fake(
     x: torch.Tensor,
@@ -32,8 +38,7 @@ def _strict_rms_norm_fake(
     return torch.empty_like(x)
 
 
-@torch.library.custom_op("rl_kernel::strict_add_rms_norm", mutates_args=())
-def _strict_add_rms_norm(
+def _strict_add_rms_norm_impl(
     x: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -56,6 +61,11 @@ def _strict_add_rms_norm(
     return normalized, updated_residual
 
 
+_strict_add_rms_norm = torch.library.custom_op(
+    "rl_kernel::strict_add_rms_norm", _strict_add_rms_norm_impl, mutates_args=()
+)
+
+
 @_strict_add_rms_norm.register_fake
 def _strict_add_rms_norm_fake(
     x: torch.Tensor,
@@ -73,6 +83,10 @@ def strict_rms_norm(
     *,
     eps: float,
 ) -> torch.Tensor:
+    # Eager callers (vLLM eager steps) skip the dispatcher; compiled and
+    # graph-traced callers still see the opaque custom op.
+    if direct_call_allowed(x, weight):
+        return _strict_rms_norm_impl(x, weight, eps)
     return _strict_rms_norm(x, weight, eps)
 
 
@@ -83,6 +97,8 @@ def strict_add_rms_norm(
     *,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if direct_call_allowed(x, residual, weight):
+        return _strict_add_rms_norm_impl(x, residual, weight, eps)
     return _strict_add_rms_norm(x, residual, weight, eps)
 
 
