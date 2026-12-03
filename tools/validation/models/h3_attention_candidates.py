@@ -173,11 +173,18 @@ def _timed(fn, repeats):
 
 
 def _fp64(q, k, v, go):
-    q, k, v = (x.detach().double().requires_grad_(True) for x in (q, k, v))
-    p = (torch.einsum("bshd,bthd->bhst", q, k) * SCALE).softmax(-1)
-    out = torch.einsum("bhst,bthd->bshd", p, v)
-    out.backward(go.double())
-    return [t.detach() for t in (out, q.grad, k.grad, v.grad)]
+    """FP64 attention and its input gradients, one head at a time: the FP64 scores of every head
+    at once are 14 x 2.65 GiB at 18,867 rows, several times over through softmax and backward."""
+
+    parts = []
+    for h in range(q.shape[2]):
+        qh, kh, vh = (x[:, :, h : h + 1].detach().double().requires_grad_(True) for x in (q, k, v))
+        p = (torch.einsum("bshd,bthd->bhst", qh, kh) * SCALE).softmax(-1)
+        out = torch.einsum("bhst,bthd->bshd", p, vh)
+        out.backward(go[:, :, h : h + 1].double())
+        parts.append([t.detach() for t in (out, qh.grad, kh.grad, vh.grad)])
+        del p, out
+    return [torch.cat(ts, dim=2) for ts in zip(*parts, strict=True)]
 
 
 def _rel(a, ref):
