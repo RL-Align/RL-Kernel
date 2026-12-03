@@ -33,6 +33,12 @@ from rl_engine.integrations.common.operators import (
 )
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+from rl_engine.integrations.engines.rollout.vllm.moe import (
+    STRICT_PROJECTION_MARKER as _STRICT_PROJECTION_MARKER,
+    patch_qwen_moe_attention_projections,
+    patch_qwen_moe_compute_logits,
+    patch_qwen_moe_ffn,
+)
 from rl_engine.integrations.engines.rollout.vllm.operators import (
     VllmAttentionOperator,
     VllmFFNOperator,
@@ -48,7 +54,6 @@ from rl_engine.runtime.plan import (
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_MODEL_PATCH_MARKER = "__rl_kernel_original_strict_model_init__"
-_STRICT_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
 _STRICT_FFN_INIT_MARKER = "__rl_kernel_original_strict_ffn_init__"
 _STRICT_RMS_NORM_INIT_MARKER = "__rl_kernel_original_strict_rms_norm_init__"
 _STRICT_ATTENTION_RMS_NORM_MARKER = "__rl_kernel_strict_attention_rms_norm__"
@@ -1204,11 +1209,12 @@ def _patch_qwen3_strict_model(
             *,
             out: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            result = (
-                linear(input_2d, weight, out=out)
-                if linear is not None
-                else det_gemm(input_2d, weight.t().contiguous())
-            )
+            if linear is None:
+                result = det_gemm(input_2d, weight.t().contiguous())
+            elif out is None:
+                result = linear(input_2d, weight)
+            else:
+                result = linear(input_2d, weight, out=out)
             if projection_bias is not None:
                 result = result + projection_bias
             return result
@@ -2137,7 +2143,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
     strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
     strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
 
-    # Ascend: attention + FFN + logp hooks. Skip CUDA FA shims, gpu_worker
+    # Ascend: attention + FFN/MoE + logp hooks. Skip CUDA FA shims, gpu_worker
     # weight pool, and ROCm layer / top-p capture diagnostics.
     if platform == "npu":
         if strict_attention:
@@ -2149,6 +2155,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     "confirm vLLM-Ascend still exposes "
                     "vllm.model_executor.models.qwen3.Qwen3Attention"
                 ) from exc
+            patch_qwen_moe_attention_projections()
         if strict_linear_logp:
             # Transitional: pad LM-head to Megatron layout, route projection
             # through Ascend det_gemm, publish context. AscendSampler subclasses
@@ -2161,6 +2168,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
             _patch_qwen_compute_logits(integration)
         _register_attention_backend(integration)
         _patch_qwen_ffn(integration)
+        patch_qwen_moe_ffn(integration)
         # Always patch Sampler so P/R also produces production readback; R
         # routes through VllmLogpOperator + FusedLogpAscendOp (TP=1).
         _patch_sampler(integration, strict_linear_logp=strict_linear_logp)
@@ -2170,6 +2178,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                 "vllm.model_executor.models.qwen3.Qwen3ForCausalLM.compute_logits,"
                 "vllm.v1.sample.sampler.Sampler.forward",
             )
+            patch_qwen_moe_compute_logits(integration)
         return integration
 
     # vLLM imports this legacy rotary path even when every operator is routed
