@@ -271,6 +271,27 @@ def test_finite_near_max_compensated_sum(entry, backend, dtype, width, idx):
 
 
 @HOPPER
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_bf16_logits_with_float_max_tile(backend, entry):
+    x = torch.ones((1, H), device="cuda", dtype=BF16)
+    w = x.new_zeros((2, H))
+    w[0, 0] = -3.0 * 2.0**103
+    # Three representable BF16 terms in one K tile sum exactly to FLT_MAX.
+    for index, exponent in enumerate((120, 112, 104), start=32):
+        w[0, index] = 255.0 * 2.0**exponent
+    # Keep the final result finite in both FP32 and BF16.
+    w[0, 64] = -(2.0**126)
+    w[1] = -w[0]
+
+    actual = getattr(op(backend), entry)(x, w)
+    expected = (x.double() @ w.double().T).to(actual.dtype)
+    assert expected.isfinite().all()
+    assert actual.isfinite().all()
+    bits(actual, expected)
+
+
+@HOPPER
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_bias_only_backward_provenance(backend, monkeypatch):
     x, w, bias = rand(3, 16), rand(7, 16), rand(7).requires_grad_()
