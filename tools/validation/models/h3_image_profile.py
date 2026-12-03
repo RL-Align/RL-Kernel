@@ -163,6 +163,17 @@ def main(argv: list[str] | None = None) -> int:
         "bindings": model.bindings,
         "cases": {},
     }
+    grads: dict[str, torch.Tensor] = {}
+
+    def sink(block: int, name: str, grad: torch.Tensor) -> None:
+        """As the actor's update: each LoRA gradient accumulates in FP32."""
+
+        key = f"{block}:{name}"
+        if key in grads:
+            grads[key] += grad.float()
+        else:
+            grads[key] = grad.float().clone()
+
     code = 0
     for case in [c for c in args.cases.split(",") if c]:
         entry: dict[str, Any] = {}
@@ -185,7 +196,8 @@ def main(argv: list[str] | None = None) -> int:
                     model(inputs, training=hp.GridTraining(lora=lora))
 
             def train(inputs: Any = inputs) -> None:
-                training = hp.GridTraining(lora=held, grad_sink=None, checkpoint_blocks=True)
+                grads.clear()
+                training = hp.GridTraining(lora=held, grad_sink=sink, checkpoint_blocks=True)
                 upstream = gate.generated_upstream(inputs, 0)
                 with hfm._canonical_session(True):
                     out = model(inputs, training=training)
