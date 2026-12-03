@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import struct
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -120,6 +121,8 @@ class PagedKVStepState:
     padded_seq_len_upper_bound: tuple[int, ...] | None = None
     request_ids: tuple[str, ...] = ()
     slot_mapping: tuple[int, ...] | None = None
+    kv_cache_group_id: int | None = None
+    attention_group_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,18 +168,22 @@ class DecodeStepRecord:
     actual_seq_lens: tuple[int, ...]
     step_time_ms: float
     request_ids: tuple[str, ...] = ()
+    worker_request_ids: tuple[str, ...] = ()
     query_lens: tuple[int, ...] = ()
+    kv_cache_group_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "step_index": self.step_index,
             "phase": self.phase,
             "request_ids": list(self.request_ids),
+            "worker_request_ids": list(self.worker_request_ids),
             "token_ids": list(self.token_ids),
             "target_logprobs": list(self.target_logprobs),
             "query_lens": list(self.query_lens),
             "cache_positions": list(self.cache_positions),
             "actual_seq_lens": list(self.actual_seq_lens),
+            "kv_cache_group_id": self.kv_cache_group_id,
             "step_time_ms": self.step_time_ms,
         }
 
@@ -231,12 +238,18 @@ class OrdinaryMoEDecodeBaselineReport:
     projection_counts: Mapping[str, int] = field(default_factory=dict)
     hook_summary: Mapping[str, Any] = field(default_factory=dict)
     request_ids: tuple[str, ...] = ()
+    worker_request_ids: tuple[str, ...] = ()
+    kv_cache_group_id: int | None = None
+    attention_group_summary: Mapping[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "config": self.config.to_dict(),
             "request_ids": list(self.request_ids),
+            "worker_request_ids": list(self.worker_request_ids),
+            "kv_cache_group_id": self.kv_cache_group_id,
+            "attention_group_summary": dict(self.attention_group_summary),
             "prompt_lengths": list(self.prompt_lengths),
             "generated_token_ids": [list(seq) for seq in self.generated_token_ids],
             "target_logprobs": [list(seq) for seq in self.target_logprobs],
@@ -889,7 +902,9 @@ def run_ordinary_moe_decode_baseline(
                 actual_seq_lens=step_out.kv_state.actual_seq_lens,
                 step_time_ms=elapsed_ms,
                 request_ids=step_out.kv_state.request_ids,
+                worker_request_ids=step_out.kv_state.request_ids,
                 query_lens=step_out.kv_state.query_lens,
+                kv_cache_group_id=step_out.kv_state.kv_cache_group_id,
             )
         )
         current_inputs = tuple(next_inputs)
@@ -941,6 +956,8 @@ def run_ordinary_moe_decode_baseline(
         projection_counts=projection_counts,
         hook_summary=hook_summary,
         request_ids=tracked_request_ids,
+        worker_request_ids=tracked_request_ids,
+        kv_cache_group_id=records[0].kv_cache_group_id if records else None,
     )
 
 
@@ -992,17 +1009,19 @@ def _extract_attr_int_list(owner: Any, *attr_names: str) -> list[int] | None:
     return None
 
 
-def _extract_block_table_2d(source: Any) -> torch.Tensor | None:
+def _extract_block_table_2d(source: Any, *, group_id: int = 0) -> torch.Tensor | None:
     if source is None:
         return None
     if isinstance(source, torch.Tensor):
         if source.ndim == 2:
             return source.detach().to(device="cpu", dtype=torch.int32)
         return None
-    # vLLM V1 MultiGroupBlockTable -> first KV cache group BlockTable
+    # vLLM V1 MultiGroupBlockTable -> target KV cache group BlockTable
     nested_tables = getattr(source, "block_tables", None)
     if isinstance(nested_tables, Sequence) and nested_tables:
-        return _extract_block_table_2d(nested_tables[0])
+        if 0 <= group_id < len(nested_tables):
+            return _extract_block_table_2d(nested_tables[group_id], group_id=0)
+        return None
     # vLLM V1 BlockTable exposes CPU/device tensors or numpy arrays
     get_cpu = getattr(source, "get_cpu_tensor", None)
     if callable(get_cpu):
@@ -1012,7 +1031,7 @@ def _extract_block_table_2d(source: Any) -> torch.Tensor | None:
     for attr_name in ("block_table_cpu", "block_table_np", "block_table"):
         candidate = getattr(source, attr_name, None)
         if candidate is not None and candidate is not source:
-            parsed = _extract_block_table_2d(candidate)
+            parsed = _extract_block_table_2d(candidate, group_id=group_id)
             if parsed is not None:
                 return parsed
     get_dev = getattr(source, "get_device_tensor", None)
@@ -1028,9 +1047,11 @@ def _extract_block_table_2d(source: Any) -> torch.Tensor | None:
         first = source[0]
         if isinstance(first, Sequence) and not isinstance(first, (str, bytes)):
             return torch.tensor([[int(v) for v in row] for row in source], dtype=torch.int32)
-        # Indexed MultiGroupBlockTable (supports __getitem__(0) returning BlockTable)
+        # Indexed MultiGroupBlockTable (supports __getitem__(group_id) returning BlockTable)
         if not isinstance(first, (int, float)):
-            return _extract_block_table_2d(first)
+            if 0 <= group_id < len(source):
+                return _extract_block_table_2d(source[group_id], group_id=0)
+            return None
     return None
 
 
@@ -1069,10 +1090,55 @@ def _extract_prev_computed_tokens(scheduler_output: Any) -> dict[str, int]:
     return prev
 
 
-def _first_kv_cache_tensor(kv_caches: Any) -> torch.Tensor | None:
+_LINEAR_OR_STATE_GROUP_MARKERS = (
+    "mamba",
+    "gdn",
+    "deltanet",
+    "linear_attention",
+    "linearattention",
+    "gla",
+    "ssm",
+)
+_NON_FULL_ATTN_WINDOW_MARKERS = ("sliding", "chunked_local", "local_attention")
+
+
+@dataclass(frozen=True)
+class _KVGroupDescriptor:
+    """Resolved metadata for one vLLM KV cache / attention group."""
+
+    group_id: int
+    spec_type: str
+    builders: tuple[Any, ...]
+    builder_names: tuple[str, ...]
+    layer_names: tuple[str, ...]
+    block_size: int | None
+    is_linear_or_state: bool
+    is_full_attention: bool
+
+    def to_summary(self, *, total_groups: int) -> dict[str, Any]:
+        return {
+            "kv_cache_group_id": self.group_id,
+            "spec_type": self.spec_type,
+            "builders": list(self.builder_names),
+            "layer_count": len(self.layer_names),
+            "sample_layers": list(self.layer_names[:4]),
+            "block_size": self.block_size,
+            "is_full_attention": self.is_full_attention,
+            "total_kv_cache_groups": total_groups,
+        }
+
+
+def _first_kv_cache_tensor(
+    kv_caches: Any, *, preferred_layer_names: Sequence[str] = ()
+) -> torch.Tensor | None:
     if isinstance(kv_caches, torch.Tensor):
         return kv_caches
     if isinstance(kv_caches, Mapping):
+        for layer_name in preferred_layer_names:
+            if layer_name in kv_caches:
+                found = _first_kv_cache_tensor(kv_caches[layer_name])
+                if found is not None:
+                    return found
         for value in kv_caches.values():
             found = _first_kv_cache_tensor(value)
             if found is not None:
@@ -1085,11 +1151,29 @@ def _first_kv_cache_tensor(kv_caches: Any) -> torch.Tensor | None:
     return None
 
 
-def _resolve_worker_kv_geometry(worker: Any, model_runner: Any) -> tuple[int, int]:
-    """Read ``(block_size, num_blocks)`` directly from the live worker config / KV caches."""
+def _resolve_worker_kv_geometry(
+    worker: Any,
+    model_runner: Any,
+    *,
+    kv_cache_group_id: int = 0,
+    layer_names: Sequence[str] = (),
+) -> tuple[int, int]:
+    """Read ``(block_size, num_blocks)`` for the target KV cache group from the live worker."""
 
     block_size: int | None = None
     num_blocks: int | None = None
+
+    kv_cache_cfg = getattr(model_runner, "kv_cache_config", None)
+    if kv_cache_cfg is not None:
+        raw_nb = getattr(kv_cache_cfg, "num_blocks", None)
+        if raw_nb is not None:
+            num_blocks = int(raw_nb)
+        groups = getattr(kv_cache_cfg, "kv_cache_groups", None)
+        if isinstance(groups, Sequence) and 0 <= kv_cache_group_id < len(groups):
+            spec = getattr(groups[kv_cache_group_id], "kv_cache_spec", None)
+            raw_bs = getattr(spec, "block_size", None)
+            if raw_bs is not None:
+                block_size = int(raw_bs)
 
     for owner in (worker, model_runner):
         vllm_cfg = getattr(owner, "vllm_config", None)
@@ -1106,24 +1190,10 @@ def _resolve_worker_kv_geometry(worker: Any, model_runner: Any) -> tuple[int, in
                         num_blocks = int(raw_nb)
                         break
 
-    kv_cache_cfg = getattr(model_runner, "kv_cache_config", None)
-    if kv_cache_cfg is not None:
-        if num_blocks is None:
-            raw_nb = getattr(kv_cache_cfg, "num_blocks", None)
-            if raw_nb is not None:
-                num_blocks = int(raw_nb)
-        if block_size is None:
-            groups = getattr(kv_cache_cfg, "kv_cache_groups", None)
-            if isinstance(groups, Sequence) and groups:
-                spec = getattr(groups[0], "kv_cache_spec", None)
-                raw_bs = getattr(spec, "block_size", None)
-                if raw_bs is not None:
-                    block_size = int(raw_bs)
-
     kv_caches = getattr(model_runner, "kv_caches", None)
     if kv_caches is None:
         kv_caches = getattr(worker, "kv_caches", None)
-    kv_tensor = _first_kv_cache_tensor(kv_caches)
+    kv_tensor = _first_kv_cache_tensor(kv_caches, preferred_layer_names=layer_names)
     if kv_tensor is not None:
         if kv_tensor.ndim == 5:
             # [2, num_blocks, block_size, Hkv, D]
@@ -1141,13 +1211,18 @@ def _resolve_worker_kv_geometry(worker: Any, model_runner: Any) -> tuple[int, in
     if block_size is None or num_blocks is None:
         raise RuntimeError(
             "worker KV trace could not resolve KV cache geometry from worker "
-            f"(block_size={block_size}, num_blocks={num_blocks})"
+            f"(kv_cache_group_id={kv_cache_group_id}, "
+            f"block_size={block_size}, num_blocks={num_blocks})"
         )
     return block_size, num_blocks
 
 
-def _unwrap_attn_metadata(metadata: Any) -> Any:
+def _unwrap_attn_metadata(metadata: Any, *, preferred_layer_names: Sequence[str] = ()) -> Any:
     if isinstance(metadata, Mapping):
+        for layer_name in preferred_layer_names:
+            val = metadata.get(layer_name)
+            if val is not None:
+                return val
         for value in metadata.values():
             if value is not None:
                 return value
@@ -1155,33 +1230,195 @@ def _unwrap_attn_metadata(metadata: Any) -> Any:
     return metadata
 
 
-def _discover_attn_metadata_builders(model_runner: Any) -> list[Any]:
-    builders: list[Any] = []
-    seen_ids: set[int] = set()
+def _classify_kv_group(
+    group_id: int,
+    *,
+    spec: Any,
+    builders: Sequence[Any],
+    layer_names: Sequence[str],
+    backend_names: Sequence[str] = (),
+) -> _KVGroupDescriptor:
+    spec_type = type(spec).__name__ if spec is not None else "unknown"
+    builder_names = tuple(type(b).__name__ for b in builders)
+    tokens = " ".join(
+        [
+            spec_type,
+            str(getattr(spec, "type_id", "")),
+            *builder_names,
+            *backend_names,
+        ]
+    ).lower()
+    is_linear_or_state = any(marker in tokens for marker in _LINEAR_OR_STATE_GROUP_MARKERS)
+    is_non_full_window = any(marker in tokens for marker in _NON_FULL_ATTN_WINDOW_MARKERS)
+    is_full_attention = (
+        ("fullattention" in tokens) or (not is_linear_or_state and not is_non_full_window)
+    )
+    raw_bs = getattr(spec, "block_size", None) if spec is not None else None
+    return _KVGroupDescriptor(
+        group_id=group_id,
+        spec_type=spec_type,
+        builders=tuple(builders),
+        builder_names=builder_names,
+        layer_names=tuple(str(name) for name in layer_names),
+        block_size=int(raw_bs) if raw_bs is not None else None,
+        is_linear_or_state=is_linear_or_state,
+        is_full_attention=is_full_attention,
+    )
 
-    def _add(candidate: Any) -> None:
+
+def _discover_worker_kv_groups(model_runner: Any) -> list[_KVGroupDescriptor]:
+    """Discover per-KV-cache-group attention metadata builders on a vLLM V1 worker."""
+
+    kv_cache_cfg = getattr(model_runner, "kv_cache_config", None)
+    kv_groups_cfg = getattr(kv_cache_cfg, "kv_cache_groups", None)
+    kv_groups_list = list(kv_groups_cfg) if isinstance(kv_groups_cfg, Sequence) else []
+
+    attn_groups_raw = getattr(model_runner, "attn_groups", None)
+    attn_groups_list = list(attn_groups_raw) if isinstance(attn_groups_raw, Sequence) else []
+
+    flat_builders_raw = getattr(model_runner, "attn_metadata_builders", None)
+    flat_builders = list(flat_builders_raw) if isinstance(flat_builders_raw, Sequence) else []
+
+    single_builder = getattr(model_runner, "attn_metadata_builder", None)
+
+    num_groups = max(len(kv_groups_list), len(attn_groups_list), len(flat_builders))
+    if num_groups == 0 and single_builder is not None:
+        num_groups = 1
+
+    def _append_builder(
+        candidate: Any, target: list[Any], seen_ids: set[int]
+    ) -> None:
         if candidate is not None and callable(getattr(candidate, "build", None)):
             if id(candidate) not in seen_ids:
                 seen_ids.add(id(candidate))
-                builders.append(candidate)
+                target.append(candidate)
 
-    _add(getattr(model_runner, "attn_metadata_builder", None))
-    for attr_name in ("attn_metadata_builders",):
-        seq = getattr(model_runner, attr_name, None)
-        if isinstance(seq, Sequence):
-            for item in seq:
-                _add(item)
-    attn_groups = getattr(model_runner, "attn_groups", None)
-    if isinstance(attn_groups, Sequence):
-        for group_list in attn_groups:
-            items = group_list if isinstance(group_list, Sequence) else (group_list,)
-            for group in items:
-                _add(getattr(group, "metadata_builder", None))
-                group_builders = getattr(group, "metadata_builders", None)
-                if isinstance(group_builders, Sequence):
-                    for b in group_builders:
-                        _add(b)
-    return builders
+    descriptors: list[_KVGroupDescriptor] = []
+    for g_idx in range(num_groups):
+        spec = None
+        layer_names: list[str] = []
+        builders: list[Any] = []
+        backend_names: list[str] = []
+        seen_builder_ids: set[int] = set()
+
+        if g_idx < len(kv_groups_list):
+            g_cfg = kv_groups_list[g_idx]
+            spec = getattr(g_cfg, "kv_cache_spec", None)
+            raw_layers = getattr(g_cfg, "layer_names", None)
+            if isinstance(raw_layers, Sequence) and not isinstance(raw_layers, (str, bytes)):
+                layer_names.extend(str(name) for name in raw_layers)
+
+        if g_idx < len(attn_groups_list):
+            entry = attn_groups_list[g_idx]
+            items = entry if isinstance(entry, Sequence) else (entry,)
+            for ag in items:
+                if spec is None:
+                    spec = getattr(ag, "kv_cache_spec", None)
+                backend = getattr(ag, "backend", None)
+                if backend is not None:
+                    backend_names.append(
+                        backend.__name__ if isinstance(backend, type) else type(backend).__name__
+                    )
+                ag_layers = getattr(ag, "layer_names", None)
+                if isinstance(ag_layers, Sequence) and not isinstance(ag_layers, (str, bytes)):
+                    for ln in ag_layers:
+                        if str(ln) not in layer_names:
+                            layer_names.append(str(ln))
+                _append_builder(
+                    getattr(ag, "metadata_builder", None), builders, seen_builder_ids
+                )
+                ag_builders = getattr(ag, "metadata_builders", None)
+                if isinstance(ag_builders, Sequence):
+                    for b in ag_builders:
+                        _append_builder(b, builders, seen_builder_ids)
+
+        if g_idx < len(flat_builders):
+            _append_builder(flat_builders[g_idx], builders, seen_builder_ids)
+        if g_idx == 0 and single_builder is not None:
+            _append_builder(single_builder, builders, seen_builder_ids)
+
+        descriptors.append(
+            _classify_kv_group(
+                g_idx,
+                spec=spec,
+                builders=builders,
+                layer_names=layer_names,
+                backend_names=backend_names,
+            )
+        )
+    return descriptors
+
+
+def _select_worker_kv_group(
+    model_runner: Any,
+    *,
+    target_kv_cache_group_id: int | None = None,
+) -> tuple[_KVGroupDescriptor, int]:
+    """Select the target full-attention paged KV cache group on a vLLM worker."""
+
+    groups = _discover_worker_kv_groups(model_runner)
+    total_groups = len(groups)
+    if target_kv_cache_group_id is not None:
+        if target_kv_cache_group_id < 0:
+            raise ValueError(
+                f"kv_cache_group_id must be >= 0, got {target_kv_cache_group_id}"
+            )
+        if groups:
+            if target_kv_cache_group_id >= len(groups):
+                raise ValueError(
+                    f"kv_cache_group_id={target_kv_cache_group_id} out of range "
+                    f"[0, {len(groups)})"
+                )
+            return groups[target_kv_cache_group_id], total_groups
+        return (
+            _KVGroupDescriptor(
+                group_id=target_kv_cache_group_id,
+                spec_type="explicit",
+                builders=(),
+                builder_names=(),
+                layer_names=(),
+                block_size=None,
+                is_linear_or_state=False,
+                is_full_attention=True,
+            ),
+            1,
+        )
+
+    if not groups:
+        return (
+            _KVGroupDescriptor(
+                group_id=0,
+                spec_type="default",
+                builders=(),
+                builder_names=(),
+                layer_names=(),
+                block_size=None,
+                is_linear_or_state=False,
+                is_full_attention=True,
+            ),
+            1,
+        )
+
+    full_attn = [g for g in groups if g.is_full_attention and not g.is_linear_or_state]
+    if not full_attn:
+        summary = [
+            f"group[{g.group_id}](spec={g.spec_type}, builders={list(g.builder_names)})"
+            for g in groups
+        ]
+        raise RuntimeError(
+            "no full-attention paged KV cache group found among worker attention groups: "
+            + ", ".join(summary)
+        )
+
+    # Prefer explicit FullAttentionSpec / Ascend / RL-Kernel attention group when multiple exist.
+    for candidate in full_attn:
+        if "fullattention" in candidate.spec_type.lower() or any(
+            kw in name.lower()
+            for name in candidate.builder_names
+            for kw in ("rlkernel", "ascend", "flash")
+        ):
+            return candidate, total_groups
+    return full_attn[0], total_groups
 
 
 def _capture_worker_kv_step(
@@ -1192,6 +1429,7 @@ def _capture_worker_kv_step(
     pre_prev_computed: dict[str, int],
     captured_attn_metadata: Any,
     captured_common_attn_metadata: Any,
+    selected_group: _KVGroupDescriptor,
     step_time_ms: float,
     timing_synchronized: bool,
 ) -> dict[str, Any] | None:
@@ -1199,11 +1437,15 @@ def _capture_worker_kv_step(
 
     model_runner = getattr(worker, "model_runner", worker)
     input_batch = getattr(model_runner, "input_batch", None)
-    attn_metadata = _unwrap_attn_metadata(captured_attn_metadata)
+    attn_metadata = _unwrap_attn_metadata(
+        captured_attn_metadata,
+        preferred_layer_names=selected_group.layer_names,
+    )
     if attn_metadata is None:
         attn_metadata = _unwrap_attn_metadata(
             getattr(model_runner, "last_attn_metadata", None)
-            or getattr(model_runner, "attn_metadata", None)
+            or getattr(model_runner, "attn_metadata", None),
+            preferred_layer_names=selected_group.layer_names,
         )
     common_meta = captured_common_attn_metadata
 
@@ -1331,8 +1573,13 @@ def _capture_worker_kv_step(
     else:
         cache_positions = [int(seq_len) - 1 for seq_len in actual_seq_lens]
 
-    # 5. KV geometry and physical block tables from worker.
-    block_size, num_blocks = _resolve_worker_kv_geometry(worker, model_runner)
+    # 5. KV geometry and physical block tables for the selected attention KV cache group.
+    block_size, num_blocks = _resolve_worker_kv_geometry(
+        worker,
+        model_runner,
+        kv_cache_group_id=selected_group.group_id,
+        layer_names=selected_group.layer_names,
+    )
     max_needed_pages = max(
         1, max((seq_len + block_size - 1) // block_size for seq_len in actual_seq_lens)
     )
@@ -1344,7 +1591,7 @@ def _capture_worker_kv_step(
         for attr_name in ("block_tables", "block_table", "block_table_tensor"):
             candidate = getattr(owner, attr_name, None)
             if candidate is not None:
-                parsed = _extract_block_table_2d(candidate)
+                parsed = _extract_block_table_2d(candidate, group_id=selected_group.group_id)
                 if parsed is not None:
                     bt_tensor = parsed[:batch_size]
                     break
@@ -1353,7 +1600,7 @@ def _capture_worker_kv_step(
 
     if bt_tensor is None and input_batch is not None:
         raw_bt = getattr(input_batch, "block_table", None)
-        parsed = _extract_block_table_2d(raw_bt)
+        parsed = _extract_block_table_2d(raw_bt, group_id=selected_group.group_id)
         if parsed is not None:
             req_id_to_index = getattr(input_batch, "req_id_to_index", None)
             if isinstance(req_id_to_index, Mapping):
@@ -1388,6 +1635,10 @@ def _capture_worker_kv_step(
         else None
     )
 
+    group_name = (
+        f"{selected_group.spec_type}:"
+        + (",".join(selected_group.builder_names) if selected_group.builder_names else "default")
+    )
     return {
         "phase": phase,
         "request_ids": list(request_ids),
@@ -1401,6 +1652,8 @@ def _capture_worker_kv_step(
             [int(v) for v in padded_upper] if padded_upper is not None else None
         ),
         "slot_mapping": [int(v) for v in slot_mapping] if slot_mapping is not None else None,
+        "kv_cache_group_id": int(selected_group.group_id),
+        "attention_group_name": group_name,
         "step_time_ms": float(step_time_ms),
         "timing_synchronized": bool(timing_synchronized),
     }
@@ -1409,8 +1662,11 @@ def _capture_worker_kv_step(
 class _WorkerDecodeTraceSession:
     """In-worker state capturing per-step KV metadata, timing, and peak memory."""
 
-    def __init__(self, worker: Any) -> None:
+    def __init__(self, worker: Any, *, kv_cache_group_id: int | None = None) -> None:
         self.worker = worker
+        self.target_kv_cache_group_id = kv_cache_group_id
+        self.selected_group: _KVGroupDescriptor | None = None
+        self.total_kv_cache_groups: int = 1
         self.steps: list[dict[str, Any]] = []
         self._pop_cursor: int = 0
         self._orig_execute_model: Any = None
@@ -1427,12 +1683,21 @@ class _WorkerDecodeTraceSession:
             raise RuntimeError(
                 "worker does not expose callable execute_model(...) for decode baseline capture"
             )
+        model_runner = getattr(self.worker, "model_runner", self.worker)
+        selected_group, total_groups = _select_worker_kv_group(
+            model_runner,
+            target_kv_cache_group_id=self.target_kv_cache_group_id,
+        )
+        self.selected_group = selected_group
+        self.total_kv_cache_groups = total_groups
+
         if self._reset_fn is not None:
             self._reset_fn()
             self.memory_reset_before_run = True
 
-        model_runner = getattr(self.worker, "model_runner", self.worker)
-        for builder in _discover_attn_metadata_builders(model_runner):
+        # Only hook metadata builders belonging to the selected full-attention KV cache group
+        # so hybrid GDN/Mamba builders running earlier in the same step cannot shadow it.
+        for builder in selected_group.builders:
             orig_build = builder.build
             session = self
 
@@ -1490,6 +1755,7 @@ class _WorkerDecodeTraceSession:
                 if _session._sync_fn is not None:
                     _session._sync_fn()
                 step_time_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+                assert _session.selected_group is not None
                 step_payload = _capture_worker_kv_step(
                     _session.worker,
                     scheduler_output,
@@ -1497,6 +1763,7 @@ class _WorkerDecodeTraceSession:
                     pre_prev_computed=pre_prev,
                     captured_attn_metadata=_session._current_attn_metadata,
                     captured_common_attn_metadata=_session._current_common_attn_metadata,
+                    selected_group=_session.selected_group,
                     step_time_ms=step_time_ms,
                     timing_synchronized=_session._sync_fn is not None,
                 )
@@ -1520,8 +1787,14 @@ class _WorkerDecodeTraceSession:
             mem = self._read_peak_fn(self.memory_reset_before_run)
         finally:
             self.uninstall()
+        group_summary = (
+            self.selected_group.to_summary(total_groups=self.total_kv_cache_groups)
+            if self.selected_group is not None
+            else {}
+        )
         return {
             "steps": list(self.steps),
+            "attention_group": group_summary,
             "memory": {
                 "peak_memory_bytes": mem.peak_memory_bytes,
                 "memory_source": mem.memory_source,
@@ -1540,19 +1813,27 @@ class _WorkerDecodeTraceSession:
         self._patched_builders.clear()
 
 
-def _worker_start_decode_baseline_trace(worker: Any) -> dict[str, Any]:
+def _worker_start_decode_baseline_trace(
+    worker: Any,
+    *,
+    kv_cache_group_id: int | None = None,
+) -> dict[str, Any]:
     """Top-level picklable worker RPC entrypoint to start KV/timing/memory capture."""
 
     existing = getattr(worker, _WORKER_TRACE_SESSION_ATTR, None)
     if existing is not None:
         existing.uninstall()
-    session = _WorkerDecodeTraceSession(worker)
+    session = _WorkerDecodeTraceSession(worker, kv_cache_group_id=kv_cache_group_id)
     session.install()
     setattr(worker, _WORKER_TRACE_SESSION_ATTR, session)
+    assert session.selected_group is not None
     return {
         "worker_pid": os.getpid(),
         "memory_reset_before_run": session.memory_reset_before_run,
         "timing_synchronized": session._sync_fn is not None,
+        "attention_group": session.selected_group.to_summary(
+            total_groups=session.total_kv_cache_groups
+        ),
     }
 
 
@@ -1585,8 +1866,12 @@ class VllmAscendDecodeBaselineWorkerExtension:
     (``VLLM_ALLOW_INSECURE_SERIALIZATION=0``).
     """
 
-    def rlk_start_decode_baseline_trace(self) -> dict[str, Any]:
-        return _worker_start_decode_baseline_trace(self)
+    def rlk_start_decode_baseline_trace(
+        self,
+        *,
+        kv_cache_group_id: int | None = None,
+    ) -> dict[str, Any]:
+        return _worker_start_decode_baseline_trace(self, kv_cache_group_id=kv_cache_group_id)
 
     def rlk_pop_decode_baseline_steps(self) -> list[dict[str, Any]]:
         return _worker_pop_decode_baseline_steps(self)
@@ -1649,18 +1934,31 @@ class _WorkerTraceRPCClient:
             return result[0]
         return result
 
-    def _call(self, fn: Callable[[Any], Any], method_name: str) -> Any:
+    def _call(
+        self,
+        fn: Callable[..., Any],
+        method_name: str,
+        *,
+        kwargs: Mapping[str, Any] | None = None,
+    ) -> Any:
+        call_kwargs = dict(kwargs) if kwargs else {}
         if self._worker is not None:
-            return fn(self._worker)
+            return fn(self._worker, **call_kwargs)
         assert self._collective_rpc is not None
+
+        def _invoke(target: Any) -> Any:
+            if call_kwargs:
+                return self._collective_rpc(target, kwargs=call_kwargs)
+            return self._collective_rpc(target)
+
         if self._use_extension_method_names:
-            raw = self._collective_rpc(method_name)
+            raw = _invoke(method_name)
             return self._unwrap_single_rank(raw)
         try:
-            raw = self._collective_rpc(fn)
+            raw = _invoke(fn)
         except Exception as primary_exc:
             try:
-                raw = self._collective_rpc(method_name)
+                raw = _invoke(method_name)
             except Exception as fallback_exc:
                 raise RuntimeError(
                     "worker collective_rpc failed for decode baseline trace collector "
@@ -1675,9 +1973,18 @@ class _WorkerTraceRPCClient:
             return self._unwrap_single_rank(raw)
         return self._unwrap_single_rank(raw)
 
-    def start(self) -> dict[str, Any]:
+    def start(self, *, kv_cache_group_id: int | None = None) -> dict[str, Any]:
+        kwargs = (
+            {"kv_cache_group_id": int(kv_cache_group_id)}
+            if kv_cache_group_id is not None
+            else None
+        )
         return dict(
-            self._call(_worker_start_decode_baseline_trace, "rlk_start_decode_baseline_trace")
+            self._call(
+                _worker_start_decode_baseline_trace,
+                "rlk_start_decode_baseline_trace",
+                kwargs=kwargs,
+            )
         )
 
     def pop_steps(self) -> list[dict[str, Any]]:
@@ -1690,6 +1997,156 @@ class _WorkerTraceRPCClient:
         )
 
 
+_VLLM_INTERNAL_ID_SUFFIX_RE = re.compile(r"[0-9a-fA-F]{8}")
+
+
+class _EngineRequestIdMapper:
+    """Capture external -> internal request_id mappings as requests enter vLLM.
+
+    vLLM 0.18.0 appends an 8-hex-character random suffix to ``request_id`` in
+    ``Processor.process_inputs`` so the worker sees internal IDs (e.g.
+    ``0-ab12cd34``) while ``RequestOutput`` returns the external ID (``0``).
+    """
+
+    def __init__(self, llm: Any) -> None:
+        self._llm = llm
+        self.external_to_internal: dict[str, str] = {}
+        self._restores: list[tuple[Any, str, Any]] = []
+
+    def __enter__(self) -> _EngineRequestIdMapper:
+        engine = getattr(self._llm, "llm_engine", self._llm)
+        processor = getattr(engine, "processor", None) or getattr(self._llm, "processor", None)
+        if processor is not None and callable(getattr(processor, "process_inputs", None)):
+            orig_process = processor.process_inputs
+            mapper = self
+
+            @wraps(orig_process)
+            def _wrapped_process_inputs(*args: Any, **kwargs: Any) -> Any:
+                ext_id = kwargs.get("request_id")
+                if ext_id is None and args and isinstance(args[0], str):
+                    ext_id = args[0]
+                res = orig_process(*args, **kwargs)
+                internal_id: str | None = None
+                if hasattr(res, "request_id"):
+                    raw_int = getattr(res, "request_id", None)
+                    if raw_int is not None:
+                        internal_id = str(raw_int)
+                elif isinstance(res, tuple):
+                    for item in res:
+                        raw_int = getattr(item, "request_id", None)
+                        if raw_int is not None:
+                            internal_id = str(raw_int)
+                            break
+                if ext_id is not None and internal_id:
+                    mapper.external_to_internal[str(ext_id)] = internal_id
+                return res
+
+            processor.process_inputs = _wrapped_process_inputs
+            self._restores.append((processor, "process_inputs", orig_process))
+
+        out_proc = getattr(engine, "output_processor", None) or getattr(
+            self._llm, "output_processor", None
+        )
+        if out_proc is not None and callable(getattr(out_proc, "add_request", None)):
+            orig_add = out_proc.add_request
+            mapper = self
+
+            @wraps(orig_add)
+            def _wrapped_out_add(*args: Any, **kwargs: Any) -> Any:
+                req = kwargs.get("request")
+                if req is None and args:
+                    req = args[0]
+                if req is not None:
+                    internal_id = getattr(req, "request_id", None)
+                    ext_id = getattr(req, "external_req_id", None) or getattr(
+                        req, "external_request_id", None
+                    )
+                    if ext_id is not None and internal_id is not None:
+                        mapper.external_to_internal.setdefault(str(ext_id), str(internal_id))
+                return orig_add(*args, **kwargs)
+
+            out_proc.add_request = _wrapped_out_add
+            self._restores.append((out_proc, "add_request", orig_add))
+
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for obj, attr_name, orig in reversed(self._restores):
+            setattr(obj, attr_name, orig)
+        self._restores.clear()
+
+
+def _resolve_worker_request_ids(
+    external_request_ids: Sequence[str],
+    step0_worker_ids: Sequence[str],
+    captured_mapping: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Map external output request IDs to the worker's internal request IDs on prefill.
+
+    Uses the exact engine-captured ``external -> internal`` mapping when
+    available; otherwise falls back to exact match or unambiguous vLLM 0.18.0
+    ``<external_id>-<8-hex>`` bijection on step 0. Subsequent decode steps must
+    match these resolved internal worker IDs by exact string equality.
+    """
+
+    ext_ids = tuple(str(r) for r in external_request_ids)
+    worker_ids = tuple(str(r) for r in step0_worker_ids)
+    if len(worker_ids) != len(ext_ids) or len(set(worker_ids)) != len(ext_ids):
+        raise RuntimeError(
+            f"prefill worker request_ids={worker_ids!r} do not match external "
+            f"request_ids={ext_ids!r}"
+        )
+
+    mapping = dict(captured_mapping) if captured_mapping else {}
+    if all(ext in mapping for ext in ext_ids):
+        resolved = tuple(str(mapping[ext]) for ext in ext_ids)
+        if len(set(resolved)) != len(ext_ids) or set(resolved) != set(worker_ids):
+            raise RuntimeError(
+                f"engine external->internal request_id mapping {resolved!r} does not "
+                f"match prefill worker request_ids={worker_ids!r}"
+            )
+        return resolved
+
+    if set(worker_ids) == set(ext_ids):
+        return ext_ids
+
+    resolved_list: list[str] = []
+    used: set[str] = set()
+    for ext in ext_ids:
+        if ext in mapping and mapping[ext] in worker_ids:
+            candidates = [mapping[ext]]
+        elif ext in worker_ids:
+            candidates = [ext]
+        else:
+            prefix = f"{ext}-"
+            candidates = [
+                wid
+                for wid in worker_ids
+                if wid.startswith(prefix)
+                and _VLLM_INTERNAL_ID_SUFFIX_RE.fullmatch(wid[len(prefix) :]) is not None
+            ]
+        if len(candidates) != 1:
+            raise RuntimeError(
+                f"could not uniquely map external request_id={ext!r} to prefill "
+                f"worker request_ids={worker_ids!r} (matches={candidates!r})"
+            )
+        chosen = candidates[0]
+        if chosen in used:
+            raise RuntimeError(
+                f"ambiguous mapping: worker request_id={chosen!r} matched multiple "
+                f"external request_ids={ext_ids!r}"
+            )
+        used.add(chosen)
+        resolved_list.append(chosen)
+
+    if used != set(worker_ids):
+        raise RuntimeError(
+            f"prefill worker request_ids={worker_ids!r} had unmapped entries for "
+            f"external request_ids={ext_ids!r}"
+        )
+    return tuple(resolved_list)
+
+
 def _deserialize_worker_step_trace(
     step_index: int, payload: Mapping[str, Any]
 ) -> WorkerKVStepTrace:
@@ -1697,6 +2154,8 @@ def _deserialize_worker_step_trace(
     bt = torch.tensor(payload["block_tables"], dtype=torch.int32)
     padded = payload.get("padded_seq_len_upper_bound")
     slot_map = payload.get("slot_mapping")
+    raw_gid = payload.get("kv_cache_group_id")
+    raw_gname = payload.get("attention_group_name")
     kv_state = PagedKVStepState(
         phase=str(payload["phase"]),
         block_tables=bt,
@@ -1710,6 +2169,8 @@ def _deserialize_worker_step_trace(
         ),
         request_ids=req_ids,
         slot_mapping=tuple(int(v) for v in slot_map) if slot_map is not None else None,
+        kv_cache_group_id=int(raw_gid) if raw_gid is not None else None,
+        attention_group_name=str(raw_gname) if raw_gname is not None else None,
     )
     return WorkerKVStepTrace(
         step_index=step_index,
@@ -1785,6 +2246,8 @@ def _align_worker_step_to_request_ids(
         ),
         request_ids=expected,
         slot_mapping=reordered_slot_mapping,
+        kv_cache_group_id=kv.kv_cache_group_id,
+        attention_group_name=kv.attention_group_name,
     )
     return WorkerKVStepTrace(
         step_index=trace.step_index,
@@ -1901,6 +2364,7 @@ def build_vllm_ordinary_decode_step_fn(
     config: OrdinaryMoEDecodeConfig,
     *,
     worker: Any | None = None,
+    kv_cache_group_id: int | None = None,
     sampling_params_factory: Callable[[OrdinaryMoEDecodeConfig], Any] | None = None,
     request_id_prefix: str = "moe-decode-baseline",
 ) -> Callable[[str, int, Sequence[Sequence[int]]], DecodeStepOutput]:
@@ -1927,7 +2391,9 @@ def build_vllm_ordinary_decode_step_fn(
         else _default_vllm_sampling_params
     )
     rpc = _WorkerTraceRPCClient(llm_engine, worker=worker)
-    active_request_ids: list[str] = []
+    active_external_ids: list[str] = []
+    active_worker_ids: list[str] = []
+    captured_id_map: dict[str, str] = {}
     session_started = False
     last_memory_snapshot: list[WorkerMemorySnapshot] = []
 
@@ -1961,17 +2427,21 @@ def build_vllm_ordinary_decode_step_fn(
         if phase == "prefill":
             if session_started:
                 _finish()
-            active_request_ids.clear()
+            active_external_ids.clear()
+            active_worker_ids.clear()
+            captured_id_map.clear()
             params = make_params(config)
             _validate_vllm_sampling_params(params, config)
-            rpc.start()
+            rpc.start(kv_cache_group_id=kv_cache_group_id)
             session_started = True
-            for req_idx, seq in enumerate(step_inputs):
-                req_id = f"{request_id_prefix}-{req_idx}"
-                active_request_ids.append(req_id)
-                _add_request_to_engine(llm_engine, req_id, seq, params)
+            with _EngineRequestIdMapper(llm_engine) as id_mapper:
+                for req_idx, seq in enumerate(step_inputs):
+                    req_id = f"{request_id_prefix}-{req_idx}"
+                    active_external_ids.append(req_id)
+                    _add_request_to_engine(llm_engine, req_id, seq, params)
+            captured_id_map.update(id_mapper.external_to_internal)
         else:
-            if not session_started or len(step_inputs) != len(active_request_ids):
+            if not session_started or len(step_inputs) != len(active_external_ids):
                 raise ValueError(
                     "decode step requires an active prefilled batch of matching size"
                 )
@@ -1988,15 +2458,20 @@ def build_vllm_ordinary_decode_step_fn(
                 f"expected exactly 1 worker execute_model step for engine step {step_idx}, "
                 f"captured {len(worker_steps)}"
             )
-        trace = _align_worker_step_to_request_ids(
-            _deserialize_worker_step_trace(step_idx, worker_steps[0]),
-            active_request_ids,
-        )
+        raw_trace = _deserialize_worker_step_trace(step_idx, worker_steps[0])
+        if phase == "prefill":
+            resolved = _resolve_worker_request_ids(
+                active_external_ids,
+                raw_trace.request_ids,
+                captured_mapping=captured_id_map,
+            )
+            active_worker_ids.extend(resolved)
+        trace = _align_worker_step_to_request_ids(raw_trace, active_worker_ids)
 
         by_req_id = {str(getattr(out, "request_id", "")): out for out in step_outputs}
         tokens: list[int] = []
         logprobs: list[float] = []
-        for req_id in active_request_ids:
+        for req_id in active_external_ids:
             req_out = by_req_id.get(req_id)
             if req_out is None:
                 raise RuntimeError(
@@ -2073,6 +2548,7 @@ def run_vllm_ordinary_moe_decode_baseline(
     prompt_token_ids: Sequence[Sequence[int]],
     *,
     worker: Any | None = None,
+    kv_cache_group_id: int | None = None,
     integration: VllmIntegration | None = None,
     model: Any | None = None,
     projection_counter: ProjectionExecutionCounter | None = None,
@@ -2082,11 +2558,13 @@ def run_vllm_ordinary_moe_decode_baseline(
     """Single-rank vLLM-Ascend entrypoint producing the Task 47 baseline report.
 
     Submits each prompt **once** with ``max_tokens=config.max_new_tokens`` so a
-    single persistent ``request_id`` executes 1 prefill step followed by
-    ``max_new_tokens - 1`` single-token KV-cached decode steps. Live paged KV
-    metadata, device-synchronized per-step timings, and peak NPU memory are
-    captured inside the worker process executing the model and verified on the
-    driver against expected lengths, positions, and request-ID continuity.
+    single persistent request executes 1 prefill step followed by
+    ``max_new_tokens - 1`` single-token KV-cached decode steps. Maps external
+    ``RequestOutput.request_id`` values to vLLM's internal worker request IDs
+    (including vLLM 0.18.0's 8-hex random suffix), verifies exact internal-ID
+    continuity across steps, selects the target full-attention KV cache group
+    on hybrid models, and reads live KV metadata, synchronized per-step timings,
+    and peak NPU memory inside the worker process.
     """
 
     if not prompt_token_ids:
@@ -2107,10 +2585,13 @@ def run_vllm_ordinary_moe_decode_baseline(
     _validate_vllm_sampling_params(params, config)
 
     rpc = _WorkerTraceRPCClient(llm, worker=worker)
-    rpc.start()
+    rpc.start(kv_cache_group_id=kv_cache_group_id)
     worker_result: dict[str, Any] | None = None
+    captured_id_map: dict[str, str] = {}
     try:
-        request_outputs = _drive_vllm_persistent_requests(llm, prompts, params)
+        with _EngineRequestIdMapper(llm) as id_mapper:
+            request_outputs = _drive_vllm_persistent_requests(llm, prompts, params)
+        captured_id_map = dict(id_mapper.external_to_internal)
     finally:
         worker_result = rpc.finish()
 
@@ -2127,9 +2608,9 @@ def run_vllm_ordinary_moe_decode_baseline(
         request_ids_list.append(rid)
         generated_per_req.append(toks)
         logprobs_per_req.append(lps)
-    expected_request_ids = tuple(request_ids_list)
-    if len(set(expected_request_ids)) != batch_size:
-        raise RuntimeError(f"vLLM returned duplicate request_ids: {expected_request_ids!r}")
+    expected_external_ids = tuple(request_ids_list)
+    if len(set(expected_external_ids)) != batch_size:
+        raise RuntimeError(f"vLLM returned duplicate request_ids: {expected_external_ids!r}")
 
     assert worker_result is not None
     raw_steps = list(worker_result.get("steps", ()))
@@ -2139,18 +2620,26 @@ def run_vllm_ordinary_moe_decode_baseline(
             f"(1 prefill + {config.max_new_tokens - 1} decode), captured {len(raw_steps)}"
         )
 
+    step0_raw = _deserialize_worker_step_trace(0, raw_steps[0])
+    expected_worker_ids = _resolve_worker_request_ids(
+        expected_external_ids,
+        step0_raw.request_ids,
+        captured_mapping=captured_id_map,
+    )
+
     prev_seq_lens = [0] * batch_size
     records: list[DecodeStepRecord] = []
     prefill_time_ms = 0.0
     decode_time_ms = 0.0
     all_steps_synchronized = True
+    verified_group_id: int | None = None
 
     for step_idx, raw_step in enumerate(raw_steps):
         expected_phase = "prefill" if step_idx == 0 else "decode"
-        trace = _align_worker_step_to_request_ids(
-            _deserialize_worker_step_trace(step_idx, raw_step),
-            expected_request_ids,
+        deserialized = step0_raw if step_idx == 0 else _deserialize_worker_step_trace(
+            step_idx, raw_step
         )
+        trace = _align_worker_step_to_request_ids(deserialized, expected_worker_ids)
         kv_state = trace.kv_state
         if kv_state.phase != expected_phase:
             raise ValueError(
@@ -2162,12 +2651,20 @@ def run_vllm_ordinary_moe_decode_baseline(
                 f"step {step_idx} kv_state.block_size={kv_state.block_size} != "
                 f"config.block_size={config.block_size}"
             )
+        if step_idx == 0:
+            verified_group_id = kv_state.kv_cache_group_id
+        elif kv_state.kv_cache_group_id != verified_group_id:
+            raise RuntimeError(
+                f"step {step_idx} kv_cache_group_id={kv_state.kv_cache_group_id} != "
+                f"prefill kv_cache_group_id={verified_group_id}"
+            )
+
         expected_q_lens = prompt_lengths if step_idx == 0 else tuple(1 for _ in range(batch_size))
         validate_paged_kv_step(
             kv_state,
             expected_prev_seq_lens=prev_seq_lens,
             expected_query_lens=expected_q_lens,
-            expected_request_ids=expected_request_ids,
+            expected_request_ids=expected_worker_ids,
             graph_mode=config.graph_mode,
         )
 
@@ -2192,8 +2689,10 @@ def run_vllm_ordinary_moe_decode_baseline(
                 cache_positions=kv_state.cache_positions,
                 actual_seq_lens=kv_state.actual_seq_lens,
                 step_time_ms=trace.step_time_ms,
-                request_ids=expected_request_ids,
+                request_ids=expected_external_ids,
+                worker_request_ids=expected_worker_ids,
                 query_lens=kv_state.query_lens,
+                kv_cache_group_id=kv_state.kv_cache_group_id,
             )
         )
 
@@ -2216,6 +2715,14 @@ def run_vllm_ordinary_moe_decode_baseline(
         device_verified = worker_mem.device_verified
         mem_reset_done = worker_mem.memory_reset_before_run
         worker_pid = worker_mem.worker_pid
+
+    raw_attn_group = worker_result.get("attention_group")
+    attention_group_summary = (
+        dict(raw_attn_group) if isinstance(raw_attn_group, Mapping) else {}
+    )
+    if verified_group_id is None and "kv_cache_group_id" in attention_group_summary:
+        raw_gid = attention_group_summary["kv_cache_group_id"]
+        verified_group_id = int(raw_gid) if raw_gid is not None else None
 
     total_time_ms = prefill_time_ms + decode_time_ms
     prefill_tokens = sum(prompt_lengths)
@@ -2253,7 +2760,10 @@ def run_vllm_ordinary_moe_decode_baseline(
         performance=perf,
         projection_counts=projection_counts,
         hook_summary=hook_summary,
-        request_ids=expected_request_ids,
+        request_ids=expected_external_ids,
+        worker_request_ids=expected_worker_ids,
+        kv_cache_group_id=verified_group_id,
+        attention_group_summary=attention_group_summary,
     )
 
 
