@@ -17,6 +17,11 @@ from rl_engine.contracts.numerical import load_contract
 
 try:
     import triton
+except ImportError:
+    triton = None
+
+_HAS_TRITON = triton is not None
+if _HAS_TRITON:
 
     from rl_engine.backends.shared.triton.gemm import deterministic_gemm_triton
     from rl_engine.backends.shared.triton.gemm.det_gemm import (
@@ -28,15 +33,12 @@ try:
         _copy_tree_root_kernel,
         _det_gemm_tree_leaf_kernel,
         _det_gemm_tree_reduce_kernel,
-        _det_gemm_tree_reduce_to_output_kernel,
+        _det_gemm_tree_reduce_to_output_rocm_kernel,
         _device_tree_plan,
         _gfx942_qwen_tree_leaf_config,
         _triton_tree_gemm,
     )
 
-    _HAS_TRITON = True
-except ImportError:
-    _HAS_TRITON = False
 
 torch.backends.cuda.matmul.allow_tf32 = False
 DEV = "cuda"
@@ -490,6 +492,60 @@ def test_target_shapes_invariance(name, gemm, shape):
     ), f"{name}: batch-invariance broken at shape {shape}"
 
 
+@pytest.mark.cuda_only
+def test_cuda_scalar_tree_handles_deep_k():
+    """K=14336 used to overflow the 1 KB device stack of the recursive tree."""
+    torch.manual_seed(11)
+    # N=65 fails the SM90 N%BN == 0 gate, so the scalar tree runs on every
+    # build; the SM90 path deliberately uses 32-wide leaves and is only
+    # compared against itself by the batch-invariance suites.
+    M, K, N = 1, 14336, 65
+    a = _rand(M, K)
+    b = _rand(K, N)
+    out = deterministic_gemm(a, b)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    thresholds = load_contract()["accuracy"]["default"]["reduction"]["bfloat16"]
+    torch.testing.assert_close(out, _k_tree_gemm(a, b), **thresholds)
+
+
+@pytest.mark.cuda_only
+def test_cuda_scalar_tree_handles_vocab_sized_k():
+    """K=262144 (Gemma 4 vocab) is the deepest tree any model reaches."""
+    torch.manual_seed(12)
+    M, K, N = 64, 262144, 8
+    b = _rand(K, N)
+    row = _rand(1, K)
+    big = _rand(M, K)
+    big[0] = row[0]
+    out = deterministic_gemm(row, b)
+    big_out = deterministic_gemm(big, b)
+    torch.cuda.synchronize()
+    assert torch.equal(out[0], big_out[0])
+    # The invariance check alone would accept a traversal error shared by both
+    # calls; compare against the canonical midpoint tree as well.
+    thresholds = load_contract()["accuracy"]["default"]["reduction"]["bfloat16"]
+    torch.testing.assert_close(out, _k_tree_gemm(row, b), **thresholds)
+
+
+@pytest.mark.cuda_only
+def test_cuda_scalar_tree_uses_64bit_operand_index():
+    """M*K above INT_MAX used to wrap the linear operand index."""
+    free, _ = torch.cuda.mem_get_info()
+    if free < 8 * 2**30:
+        pytest.skip("needs ~4.3 GiB for an operand with M*K > 2**31")
+    torch.manual_seed(13)
+    M, K, N = 65537, 32800, 1  # 65537 * 32800 = 2_149_613_600 > 2**31 - 1
+    a = _rand(M, K)
+    b = _rand(K, N)
+    out = deterministic_gemm(a, b)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    expected = a[-1].double() @ b[:, 0].double()
+    thresholds = load_contract()["accuracy"]["default"]["reduction"]["bfloat16"]
+    torch.testing.assert_close(out[-1, 0].double(), expected, **thresholds)
+
+
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
 def test_triton_ragged_tiles_mask_all_axes():
     """Non-multiple M/N/K tiles must not read or write past tensor bounds."""
@@ -554,7 +610,7 @@ def test_triton_final_tree_level_direct_output_matches_legacy_copy_raw_bytes():
     upper = torch.tensor([1], device=DEV, dtype=torch.int64)
     root = torch.tensor([2], device=DEV, dtype=torch.int64)
     block = 256
-    grid = (1, triton.cdiv(m_size * n_size, block))
+    grid = (triton.cdiv(m_size * n_size, block), 1)
     _det_gemm_tree_reduce_kernel[grid](
         legacy_workspace,
         lower,
@@ -574,7 +630,7 @@ def test_triton_final_tree_level_direct_output_matches_legacy_copy_raw_bytes():
     )
 
     actual = torch.empty_like(expected)
-    _det_gemm_tree_reduce_to_output_kernel[(triton.cdiv(actual.numel(), block),)](
+    _det_gemm_tree_reduce_to_output_rocm_kernel[(triton.cdiv(actual.numel(), block),)](
         workspace,
         actual,
         lower,
@@ -679,3 +735,25 @@ def test_triton_wgrad_reads_positive_stride_transpose_view_raw_bytes():
 
     assert direct is output_buffer
     _assert_same_raw_bytes(direct, legacy)
+
+
+@pytest.mark.cuda_only
+def test_det_gemm_large_k_64bit_regression():
+    # Force the scalar path for vocab-sized K, then cross INT_MAX in the
+    # tensor-core path's output. A distinct final row detects wrapped stores.
+    a = torch.ones((1, 248320), device=DEV, dtype=torch.bfloat16)
+    b = torch.zeros((248320, 1), device=DEV, dtype=torch.bfloat16)
+    b[-1] = 3
+    assert _C.det_gemm_fwd(a, b).item() == 3
+    hidden, weight = _rand(10000, 2048), _rand(248320, 2048)
+    result = _C.det_gemm_fwd_rhs_transposed(hidden, weight)
+    expected = _C.det_gemm_fwd_rhs_transposed(hidden[-1:], weight)
+    _assert_same_raw_bytes(result[-1:], expected)
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.parametrize("m", [8192, 31040], ids=lambda m: f"m{m}")
+def test_triton_bf16_tree_grid_y_regression(m):
+    a = torch.ones((m, 64), device=DEV, dtype=torch.bfloat16)
+    b = torch.ones((64, 2048), device=DEV, dtype=torch.bfloat16)
+    assert (_triton_tree_gemm(a, b) == 64).all()

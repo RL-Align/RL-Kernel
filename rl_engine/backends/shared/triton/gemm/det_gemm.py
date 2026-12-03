@@ -520,8 +520,8 @@ if _TRITON_AVAILABLE:
         N: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        operation = tl.program_id(0)
-        block = tl.program_id(1)
+        operation = tl.program_id(1)
+        block = tl.program_id(0).to(tl.int64)
         offsets = (block * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
         elements = M * N
         mask = offsets < elements
@@ -698,9 +698,9 @@ if _TRITON_AVAILABLE:
         # One program = one output tile, walks the whole K in fixed order.
         # No split-K -> K-accumulation order independent of M -> batch-invariant.
         pid_m, pid_n = tl.program_id(0), tl.program_id(1)
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        offs_k = tl.arange(0, BLOCK_K)
+        offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
         a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -714,8 +714,8 @@ if _TRITON_AVAILABLE:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
             acc += tl.dot(a, b, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_ptrs += BLOCK_K * tl.cast(stride_ak, tl.int64)
+            b_ptrs += BLOCK_K * tl.cast(stride_bk, tl.int64)
         c = acc.to(c_ptr.dtype.element_ty)
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
@@ -723,10 +723,13 @@ if _TRITON_AVAILABLE:
 
 
 def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    a, b = a.contiguous(), b.contiguous()
     M, K = a.shape
     _, N = b.shape
     c = torch.empty((M, N), device=a.device, dtype=torch.float32)
+    if M == 0 or N == 0:
+        return c
+    if K == 0:
+        return c.zero_()
     grid = (triton.cdiv(M, _BLOCK_M), triton.cdiv(N, _BLOCK_N))
     _det_gemm_fp32_kernel[grid](
         a,
@@ -744,7 +747,8 @@ def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         BLOCK_M=_BLOCK_M,
         BLOCK_N=_BLOCK_N,
         BLOCK_K=_BLOCK_K,
-        PROMOTE_INPUTS=True,
+        PROMOTE_INPUTS=(a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16),
+        enable_fp_fusion=False,
     )
     return c
 
@@ -997,7 +1001,7 @@ def _triton_tree_gemm(
                     BLOCK=reduction_block,
                 )
             else:
-                reduction_grid = (len(operations), triton.cdiv(m_size * n_size, reduction_block))
+                reduction_grid = (triton.cdiv(m_size * n_size, reduction_block), len(operations))
                 _det_gemm_tree_reduce_kernel[reduction_grid](
                     workspace,
                     lower,
