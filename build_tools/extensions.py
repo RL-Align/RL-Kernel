@@ -316,7 +316,7 @@ def get_extensions():
             warnings.warn(
                 f"External NVCC flags relax FP32 math or cannot be checked ({relaxed_reason}). "
                 "Disabling the joint-attention softmax CUDA bit reference, attn-out bias GEMM, "
-                "and txt-in RMSNorm linear native bindings.",
+                "txt-in RMSNorm linear, and latent normalization native bindings.",
                 RuntimeWarning,
                 stacklevel=2,
             )
@@ -358,6 +358,7 @@ def get_extensions():
             # When fast-math is requested for other kernels, leave these
             # symbols out so registry fallback remains explicit and truthful.
             if strict_cuda_math:
+                cuda_sources.append("csrc/cuda/norm/latent_normalize.cu")
                 cuda_sources.append("csrc/cuda/gemm/attn_out_bias_gemm.cu")
                 cuda_sources.append("csrc/cuda/norm/txt_in_rmsnorm_linear.cu")
                 cuda_sources.append("csrc/cuda/attention/joint_attn_softmax.cu")
@@ -452,6 +453,7 @@ def get_extensions():
         if adaln_cuda_enabled:
             cxx_flags.append("-DRLK_ADALN_CUDA_ENABLED")
         if strict_cuda_math:
+            cxx_flags.append("-DKERNEL_ALIGN_WITH_LATENT_NORMALIZE")
             cxx_flags.append("-DKERNEL_ALIGN_WITH_ATTN_OUT_BIAS_GEMM")
             cxx_flags.append("-DKERNEL_ALIGN_WITH_JOINT_ATTN_SOFTMAX")
         extra_link_args = list(torch_rpath)
