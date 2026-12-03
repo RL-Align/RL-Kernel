@@ -1137,6 +1137,9 @@ def _patch_npu_logp() -> None:
 
     def init_wrapped(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
+        # Non-final pipeline stages set post_process False and have no LM head.
+        if not getattr(self, "post_process", True):
+            return
         layer = getattr(self, "output_layer", None)
         if not isinstance(layer, ColumnParallelLinear):
             raise RuntimeError("strict Ascend logprob requires ColumnParallelLinear output_layer")
@@ -1164,7 +1167,8 @@ def _patch_npu_logp() -> None:
                 raise RuntimeError("strict Ascend logprob requires an output weight")
             if input_.ndim != 3:
                 raise RuntimeError(
-                    f"strict Ascend logprob expects [S,B,H] hidden states, got {tuple(input_.shape)}"
+                    "strict Ascend logprob expects [S,B,H] hidden states, "
+                    f"got {tuple(input_.shape)}"
                 )
             sequence, batch, _hidden = input_.shape
             logits = gemm.linear(input_.reshape(sequence * batch, _hidden), weight)
@@ -1242,13 +1246,15 @@ def install_megatron_integration(
     _patch_layer_alignment_diagnostics()
     npu_logp_patched = False
     if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        try:
-            _patch_strict_logp_output_layer()
-        except ModuleNotFoundError:
-            pass
+        # NPU uses the Ascend LM-head / fused-logp path (MindSpeed core r0.18
+        # has no LinearCrossEntropyModule). Non-NPU must install the strict
+        # LinearCrossEntropyModule patch for real; do not swallow ImportError
+        # and then claim the hook is installed.
         if _npu_available():
             _patch_npu_logp()
             npu_logp_patched = True
+        else:
+            _patch_strict_logp_output_layer()
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _patch_strict_rocm_rope()
         _patch_strict_attention_projections()
