@@ -45,3 +45,18 @@ def test_the_baseline_runs_first_and_detalg_holds_over_the_measurement(monkeypat
         "sdpa_flash",
     ]
     assert [c["bitwise_vs_553"] for c in report["candidates"]] == [True, False, False]
+
+
+def test_the_fp64_reference_per_head_equals_all_heads_at_once():
+    """The FP64 reference runs one head at a time; the result is the all-heads computation's."""
+
+    g = torch.Generator().manual_seed(0)
+    q, k, v, go = (torch.randn(1, 33, 3, ac.D, generator=g).to(torch.bfloat16) for _ in range(4))
+    got = ac._fp64(q, k, v, go)
+    qd, kd, vd = (x.double().requires_grad_(True) for x in (q, k, v))
+    p = (torch.einsum("bshd,bthd->bhst", qd, kd) * ac.SCALE).softmax(-1)
+    out = torch.einsum("bhst,bthd->bshd", p, vd)
+    out.backward(go.double())
+    for a, b in zip(got, (out, qd.grad, kd.grad, vd.grad), strict=True):
+        assert a.dtype == torch.float64 and a.shape == b.shape
+        torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
