@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
 from rl_engine.backends.rocm.gemm.v41_fp8 import quantize_fp8_block32
 from rl_engine.kernels.ops.triton.moe.fused_mlp import _decode_e4m3, _e8m0_scale
 
@@ -80,7 +81,7 @@ def _fake4(X, Y, D: tl.constexpr, G: tl.constexpr, E4S: tl.constexpr):
 class _FP4(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, group, e4scale):
-        if x.device.type != "cuda" or not torch.version.hip or x.dtype != torch.bfloat16:
+        if not gpu_tensor_ok(x) or x.dtype != torch.bfloat16:
             raise ValueError("V4.1 FP4 codec requires ROCm BF16 activations")
         if group not in (16, 32) or x.shape[-1] % group:
             raise ValueError("FP4 activation group must divide the last dimension")
@@ -132,8 +133,7 @@ class _RoPE(torch.autograd.Function):
         if x.dtype != torch.bfloat16 or cos.dtype != torch.float32 or sin.dtype != torch.float32:
             raise ValueError("RoPE requires BF16 input and FP32 frequencies")
         if (
-            x.device.type != "cuda"
-            or not torch.version.hip
+            not gpu_tensor_ok(x)
             or cos.device != x.device
             or sin.device != x.device
         ):

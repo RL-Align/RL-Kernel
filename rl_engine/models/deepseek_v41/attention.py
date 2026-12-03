@@ -9,7 +9,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from rl_engine.backends.rocm.attention.native_sparse import NativeSparseAttention
+from rl_engine.backends.rocm.attention.native_sparse import sparse_attention
 from rl_engine.backends.rocm.attention.v41_transforms import fp4_roundtrip, fp8_roundtrip, rotary
 from rl_engine.backends.rocm.norm.v41_rmsnorm import rmsnorm
 from .compressor import Compressor
@@ -114,7 +114,7 @@ class Attention(torch.nn.Module):
                 self.index_gain = torch.nn.Parameter(
                     checkpoint.tensor(c + ".k_norm.weight", device=device)
                 )
-        self.sparse = NativeSparseAttention()
+        self.sparse = sparse_attention()
         self.reset()
 
     def reset(self):

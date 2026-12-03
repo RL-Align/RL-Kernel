@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
+
 
 @triton.jit
 def _gate(
@@ -117,7 +119,7 @@ def _value_bwd(PART, DV, D: tl.constexpr, H: tl.constexpr):
 
 
 def _validate(x, key, value, qw, kw, mask, eps):
-    if not torch.version.hip or x.device.type != "cuda":
+    if not gpu_tensor_ok(x):
         raise RuntimeError("Engram gate requires an AMD ROCm GPU")
     if x.ndim < 3 or key.shape != x.shape or value.shape != (*x.shape[:-2], x.shape[-1]):
         raise ValueError("expected x/key [...,HC,D] and value [...,D]")

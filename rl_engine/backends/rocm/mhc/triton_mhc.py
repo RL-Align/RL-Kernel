@@ -70,6 +70,7 @@ import triton.language as tl
 
 from torch.autograd.function import once_differentiable
 
+from rl_engine.backends.rocm.dev_platform import IS_ROCM, launch_kwargs
 from rl_engine.contracts.operators.mhc import PROFILE
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.autograd.canonical_backward import active_session
@@ -1103,10 +1104,14 @@ def _split(x: torch.Tensor, fn: torch.Tensor, config: dict):
         BLOCK_K=BLOCK_K,
         LOG2_BLOCK_K=_log2(BLOCK_K),
         SPLITK_BLOCK_SIZE=splitk_block_size,
-        num_warps=config["num_warps"],
-        num_stages=config["num_stages"],
-        waves_per_eu=config["waves_per_eu"],
-        **DOT_OPTIONS,
+        **launch_kwargs(
+            {
+                "num_warps": config["num_warps"],
+                "num_stages": config["num_stages"],
+                "waves_per_eu": config["waves_per_eu"],
+                **DOT_OPTIONS,
+            }
+        ),
     )
     return acc, acc_sq
 
@@ -1302,7 +1307,7 @@ def _mhc_post_forward(layer_input, residual, post_mix, comb_mix, config):
         n=n,
         BLOCK_M=BLOCK_M,
         BLOCK_C=BLOCK_C,
-        **cfg,
+        **launch_kwargs(cfg),
     )
     return out
 
@@ -1925,9 +1930,14 @@ def check_head_inputs(residual, fn, scale, base):
 
 
 def _require_rocm():
-    """Raise unless the current GPU is a ROCm GPU of a validated architecture."""
-    if torch.version.hip is None or not torch.cuda.is_available():
+    """Raise unless the current GPU is a ROCm GPU of a validated architecture.
+
+    On NVIDIA GPUs (development path only, see dev_platform) any CUDA GPU is accepted.
+    """
+    if not torch.cuda.is_available():
         raise RuntimeError("The Triton mHC ops require a ROCm GPU.")
+    if not IS_ROCM:
+        return
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0]
     if arch not in VALIDATED_ARCHS:
         raise RuntimeError(

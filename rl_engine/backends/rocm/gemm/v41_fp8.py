@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
 from rl_engine.contracts.operators.expert_training import QuantizedExpertActivation
 from rl_engine.kernels.ops.triton.moe.fused_mlp import _decode_e4m3, _e8m0_scale
 
@@ -29,7 +30,7 @@ def _quant32(X, C, S, K: tl.constexpr):
 
 
 def quantize_fp8_block32(x):
-    if not torch.version.hip or x.device.type != "cuda":
+    if not gpu_tensor_ok(x):
         raise RuntimeError("V4.1 FP8 quantization requires AMD ROCm")
     if x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[-1] == 0 or x.shape[-1] % 32:
         raise ValueError("expected BF16 [M,K] with positive block32-aligned K")
@@ -141,7 +142,7 @@ class V41FP8Linear(torch.nn.Module):
             raise ValueError("expected original 32x32 weight scales")
         if weight.dtype != torch.float8_e4m3fn or scales.dtype != torch.float8_e8m0fnu:
             raise TypeError("expected original OCP E4M3/E8M0 weights/scales")
-        if not torch.version.hip or weight.device.type != "cuda" or scales.device != weight.device:
+        if not gpu_tensor_ok(weight) or scales.device != weight.device:
             raise ValueError("weights/scales must be colocated on AMD ROCm")
         if not torch.isfinite(weight.float()).all() or not torch.isfinite(scales.float()).all():
             raise ValueError("nonfinite checkpoint weights or scales")

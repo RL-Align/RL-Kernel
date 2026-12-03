@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
+
 
 @triton.jit
 def _pool(KV, S, Y, P, D: tl.constexpr, R: tl.constexpr):
@@ -38,7 +40,7 @@ def _pool_bwd(DY, KV, P, Y, DK, DS, D: tl.constexpr, R: tl.constexpr):
 class _Pool(torch.autograd.Function):
     @staticmethod
     def forward(ctx, kv, score):
-        if not torch.version.hip or kv.device.type != "cuda":
+        if not gpu_tensor_ok(kv):
             raise RuntimeError("V4.1 compressor pooling requires an AMD ROCm GPU")
         if kv.shape != score.shape or kv.ndim < 3 or kv.shape[-2] not in (1, 2):
             raise ValueError("expected matching [...,ratio,D] with ratio 1 or 2")

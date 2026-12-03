@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
+
 
 @triton.jit
 def _norm(X, W, Y, R, D: tl.constexpr, EPS: tl.constexpr, B: tl.constexpr):
@@ -45,7 +47,7 @@ def _norm_dw(P, DW, T: tl.constexpr, D: tl.constexpr):
 class _Norm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps):
-        if not torch.version.hip or x.device.type != "cuda":
+        if not gpu_tensor_ok(x):
             raise RuntimeError("V4.1 RMSNorm requires AMD ROCm")
         if x.ndim < 1 or weight.shape != (x.shape[-1],) or not 0 < x.shape[-1] <= 8192:
             raise ValueError("expected x[...,D], weight[D], 0 < D <= 8192")

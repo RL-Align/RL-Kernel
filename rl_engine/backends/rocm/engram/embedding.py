@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
 from rl_engine.kernels.ops.triton.moe.fused_mlp import _decode_e4m3, _e8m0_scale
 
 
@@ -35,7 +36,7 @@ class ResidentEngramRows(torch.nn.Module):
             raise ValueError("embedding scale shape mismatch")
         if original_row_ids.dtype != torch.int64 or original_row_ids.shape != (weight.shape[0],):
             raise ValueError("expected one original int64 ID per resident row")
-        if not torch.version.hip or weight.device.type != "cuda":
+        if not gpu_tensor_ok(weight):
             raise RuntimeError("resident Engram row lookup requires AMD ROCm")
         if scale.device != weight.device or original_row_ids.device != weight.device:
             raise ValueError("all embedding tensors must share the GPU")
