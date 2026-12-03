@@ -48,6 +48,28 @@ def test_cut_shard_is_the_parallel_slicing(tp):
         assert torch.equal(second, par.shard_rows(rows[512:], tp, r))
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_the_adaln_cut_is_the_tp_adaln_shard(tp):
+    """``adaln_rows`` cuts the rows ``tp_adaln_3mod`` runs on (weight rows, bias entries)."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+        shard_adaln_projection,
+    )
+
+    gen = torch.Generator().manual_seed(tp)
+    weight = torch.randn(18 * 256, 32, generator=gen).bfloat16()  # 3 x 6 x H, H = 256
+    bias = torch.randn(18 * 256, generator=gen).bfloat16()
+    pieces = []
+    for r in range(tp):
+        w_shard, b_shard = shard_adaln_projection(weight, bias, tp, r)
+        assert torch.equal(sl.cut_shard(weight, tuple(weight.shape), "adaln_rows", tp, r), w_shard)
+        assert torch.equal(sl.cut_shard(bias, tuple(bias.shape), "adaln_rows", tp, r), b_shard)
+        pieces.append(w_shard)
+    assert torch.equal(torch.cat(pieces), weight)  # every row once, in rank order
+    with pytest.raises(ValueError, match="chunk boundaries"):  # 18 x 8 rows: not 64 per rank
+        sl.cut_shard(torch.zeros(144, 4), (144, 4), "adaln_rows", 2, 0)
+
+
 def test_cut_shard_refuses_what_the_harness_refuses():
     with pytest.raises(ValueError):
         sl.cut_shard(torch.zeros(12, 4), (12, 4), "rows", 2, 0)  # 12 rows are not 8 units
@@ -80,6 +102,10 @@ def tiny_checkpoint(tmp_path_factory):
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 def test_loader_matches_from_pretrained(tiny_checkpoint, tp):
+    from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+        shard_adaln_projection,
+    )
+
     root, reference = tiny_checkpoint
     ref = dict(reference.named_parameters())
     for r in range(tp):
@@ -114,6 +140,14 @@ def test_loader_matches_from_pretrained(tiny_checkpoint, tp):
                 "ff.hidden": par.shard_rows(fused[:half], tp, r),
                 "ff.gate": par.shard_rows(fused[half:], tp, r),
                 "ff.net.2.weight": par.shard_cols(full["ff.net.2.weight"], tp, r),
+                **dict(
+                    zip(
+                        ("adaln_proj.linear.weight", "adaln_proj.linear.bias"),
+                        shard_adaln_projection(
+                            full["adaln_proj.linear.weight"], full["adaln_proj.linear.bias"], tp, r
+                        ),
+                    )
+                ),
             }
             assert set(stored["tensors"]) == set(expected)
             for name, shard in stored["tensors"].items():
@@ -133,6 +167,23 @@ def test_a_sharded_model_does_not_run_outside_the_grid(tiny_checkpoint):
     for module in (block.attn.to_q, block.attn.to_out[0], block.ff.net[0].proj, block.ff.net[2]):
         with pytest.raises(RuntimeError, match="parallel_model_execution"):
             module(x)  # refused before any shape check
+    temb = torch.zeros(1, TINY["time_embed_dim"], dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="parallel_model_execution"):
+        block.adaln_proj.linear(temb)  # the AdaLN projection is stored as rows too
+    assert len(block.adaln_proj.linear._forward_pre_hooks) == 1  # weight and bias: one hook
+
+
+def test_the_adaln_projection_is_not_held_in_full(tiny_checkpoint):
+    """Every block's ``adaln_proj.linear`` stays on ``meta``; a rank holds 1/tp of its rows."""
+
+    root, reference = tiny_checkpoint
+    full = reference.transformer_blocks[0].adaln_proj.linear.weight
+    for tp in (1, 2, 4):
+        model = sl.load_sharded_model(root, tp, tp - 1, "cpu")
+        for block in model.transformer_blocks:
+            assert block.adaln_proj.linear.weight.is_meta and block.adaln_proj.linear.bias.is_meta
+            stored = getattr(block, pm.SHARDS_ATTR)["tensors"]["adaln_proj.linear.weight"]
+            assert stored.shape == (full.shape[0] // tp, full.shape[1])
 
 
 def test_a_projection_of_the_wrong_shape_is_refused(tiny_checkpoint, tmp_path):

@@ -243,6 +243,43 @@ def shard_leaf(
     return tensor
 
 
+ADALN_WEIGHT, ADALN_BIAS = "adaln_proj.linear.weight", "adaln_proj.linear.bias"
+
+
+def adaln_table(
+    temb: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, ops: hb.CandidateOps, grid: Grid
+) -> tuple[torch.Tensor, ...]:
+    """The block's six AdaLN tensors from ``temb`` and this rank's rows of the projection.
+
+    ``tp=1``: ``weight`` / ``bias`` are the whole projection and ``ops.projection`` (the WS1
+    ``adaln_projection_3mod`` row) computes the table. ``tp>1``: they are this rank's rows
+    (``tp_adaln_projection.shard_adaln_projection``) and ``tp_adaln_3mod`` computes its columns
+    with the same kernel and all-gathers them in rank order over ``grid.tp_collective``, so every
+    rank holds the WS1 bytes (and, for a ``temb`` that requires a gradient, the WS1 ``d_temb``:
+    its backward folds the rank-ordered chunk partials in WS1's order). Its backward expects the
+    same table gradient on every TP rank, which holds without sequence parallelism; under SP or
+    CP a rank's ``d_temb`` is partial with either binding, which is why the full-model tool
+    refuses ``--train-time-embedder`` there.
+
+    The projection is frozen on the grid (it is not a gradient leaf): a ``tp>1`` call that would
+    build its weight gradient is refused instead of dropping it.
+    """
+
+    if grid.tp == 1:
+        return ops.projection(temb, weight, bias)
+    if torch.is_grad_enabled() and (weight.requires_grad or bias.requires_grad):
+        raise ValueError(
+            "the grid's AdaLN projection is frozen; its tp>1 binding (tp_adaln_3mod) computes no "
+            "weight gradient on the grid: freeze adaln_proj.linear"
+        )
+    from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+        H3TPAdaLNProjectionCudaOp,
+    )
+
+    op = H3TPAdaLNProjectionCudaOp(grid.tp_collective, weight.shape[0] * grid.tp)
+    return op(temb, weight, bias)
+
+
 def run_tp_block_rows(
     weights: dict[str, torch.Tensor],
     h_res: torch.Tensor,
@@ -267,8 +304,9 @@ def run_tp_block_rows(
     with ``sp``), ``cos`` / ``sin`` the rotary tables of its CP rows. Returns the residual rows.
 
     ``shards`` holds this rank's shards of the sharded projections, keyed like
-    ``h3_parallel_model.SHARDED_WEIGHTS`` (a weight-sharded model loads only those); without it
-    each shard is cut from the full weight in ``weights``. The two give the same bytes.
+    ``h3_parallel_model.SHARDED_WEIGHTS`` (a weight-sharded model loads only those), and of the
+    AdaLN projection (``adaln_proj.linear.weight`` / ``.bias``, see :func:`adaln_table`); without
+    it each shard is cut from the full weight in ``weights``. The two give the same bytes.
 
     ``lora`` holds this rank's LoRA shards of the six targets (``h3_lora.shard_block_lora``);
     the projections then run ``h3-parallel-lora-v2`` with ``lora_scale``, and the shards are
@@ -291,7 +329,17 @@ def run_tp_block_rows(
         """Shard ``name``: the stored one when the model holds shards, else ``cut()``."""
         return leaf(name, shards[name] if shards is not None else cut())
 
-    table = ops.projection(temb, w("adaln_proj.linear.weight"), w("adaln_proj.linear.bias"))
+    if shards is not None and ADALN_WEIGHT in shards:
+        adaln = shards[ADALN_WEIGHT], shards[ADALN_BIAS]
+    elif tp > 1:
+        from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+            shard_adaln_projection,
+        )
+
+        adaln = shard_adaln_projection(w(ADALN_WEIGHT), w(ADALN_BIAS), tp, grid.tp_rank)
+    else:
+        adaln = w(ADALN_WEIGHT), w(ADALN_BIAS)
+    table = adaln_table(temb, *adaln, ops, grid)
 
     cp_shard = shard if grid.cp > 1 else None  # dW sweeps every CP rank's rows
     cp_args = dict(cp_shard=cp_shard, cp_group=grid.cp_group)
@@ -439,6 +487,7 @@ def block_target(
     lora_seed: int = 0,
     lora_b_zero: bool = False,
     lora_gemm: str = "ieee",
+    temb_grad: bool = False,
 ):
     """``run_world`` target: this rank's rows of the parallel block (and gradients) for one case."""
 
@@ -464,6 +513,7 @@ def block_target(
         lora_rank=lora_rank,
         lora_seed=lora_seed,
         lora_b_zero=lora_b_zero,
+        temb_grad=temb_grad,
     )
 
 
@@ -479,11 +529,14 @@ def block_case(
     lora_rank: int = 0,
     lora_seed: int = 0,
     lora_b_zero: bool = False,
+    temb_grad: bool = False,
 ):
     """Run block 0 on ``grid``; the global rows this rank returns are in ``rows``.
 
     ``lora_rank > 0`` puts a seeded LoRA on the six targets (``h3_lora.make_block_lora``,
     scale ``2``), cut for this rank; its gradients are returned as ``dw.lora.<target>.<part>``.
+    ``temb_grad`` (with ``backward``) also returns ``temb``'s gradient as ``dtemb`` (a trained
+    time embedder's input; whole on every rank without SP / CP).
     """
 
     lora = None
@@ -502,11 +555,12 @@ def block_case(
     rope = (ctx["rope"][0][:n], ctx["rope"][1][:n])
     ops = hb.CandidateOps()
     leaves: dict[str, torch.Tensor] | None = {} if backward else None
+    temb = ctx["temb"].clone().requires_grad_(backward and temb_grad)
     with torch.set_grad_enabled(backward):
         out = run_tp_block(
             weights,
             hidden,
-            ctx["temb"],
+            temb,
             index,
             rope,
             ops,
@@ -527,6 +581,9 @@ def block_case(
         full_grad = torch.randn(1, n, HIDDEN, generator=gen).to(out.dtype).cuda()
         out.backward(full_grad[:, lo:hi])
         result["dx"] = hidden.grad[:, lo:hi].detach()
+        if temb_grad:
+            assert temb.grad is not None
+            result["dtemb"] = temb.grad.detach()
         assert leaves is not None
         for name, tensor in leaves.items():
             result["dw." + name] = tensor.grad.detach()
