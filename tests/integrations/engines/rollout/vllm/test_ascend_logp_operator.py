@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+from __future__ import annotations
+
+from collections import namedtuple
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from rl_engine.integrations.common import operators as common_operators
+from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+from rl_engine.integrations.engines.rollout.vllm import operators as vllm_operators
+from rl_engine.integrations.engines.rollout.vllm import runtime as vllm_runtime
+
+
+def test_require_logp_accelerator_accepts_npu_device_type():
+    tensor = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    assert common_operators._require_logp_accelerator(tensor) == "npu"
+
+
+def _force_tensor_device_type(monkeypatch, device_type: str) -> None:
+    """Make Tensor.device.type report an accelerator without a real device."""
+
+    class _Device:
+        type = device_type
+
+        def __eq__(self, other: object) -> bool:
+            return getattr(other, "type", None) == device_type
+
+        def __hash__(self) -> int:
+            return hash(device_type)
+
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda self: _Device()))
+    monkeypatch.setattr(
+        LinearLogpWrapper,
+        "_temperature_tensor",
+        staticmethod(
+            lambda temperature, *, rows, device: (
+                None
+                if temperature is None
+                else torch.full((rows,), float(temperature), dtype=torch.float32)
+            )
+        ),
+    )
+
+
+def test_linear_logp_from_local_logits_npu_tp1(monkeypatch):
+    calls = []
+
+    class FakeLogp:
+        def __call__(self, logits, token_ids):
+            calls.append((tuple(logits.shape), tuple(token_ids.shape), float(logits[0, 0])))
+            return torch.tensor([-1.25], dtype=torch.float32)
+
+    _force_tensor_device_type(monkeypatch, "npu")
+    wrapper = LinearLogpWrapper()
+    monkeypatch.setattr(wrapper, "_resolve_ascend_logp", lambda: FakeLogp())
+    monkeypatch.setattr(wrapper, "_tp_coordinates", lambda _group: (0, 1))
+
+    local_logits = torch.tensor([[2.0, 3.0, 4.0, 5.0]], dtype=torch.float32)
+    # Pad beyond real vocab so the Ascend path must trim before scoring.
+    local_logits = torch.cat([local_logits, torch.zeros(1, 4)], dim=1)
+    target_ids = torch.tensor([1], dtype=torch.long)
+    result = wrapper.from_local_logits(
+        local_logits,
+        target_ids,
+        tp_group=object(),
+        vocab_start_index=0,
+        global_vocab_size=8,
+        real_vocab_size=4,
+        temperature=2.0,
+        target="rollout",
+    )
+    assert torch.equal(result, torch.tensor([-1.25]))
+    assert calls == [((1, 4), (1,), 1.0)]
+    assert wrapper.provenance["strict_entrypoint"] == "ascend_fused_logp_from_local_logits_tp1"
+    assert wrapper.provenance["runtime_platform"] == "npu"
+    assert wrapper.provenance["deterministic_linear_logp"] is True
+
+
+def test_linear_logp_from_local_logits_npu_rejects_tp(monkeypatch):
+    _force_tensor_device_type(monkeypatch, "npu")
+    wrapper = LinearLogpWrapper()
+    monkeypatch.setattr(wrapper, "_tp_coordinates", lambda _group: (0, 2))
+    with pytest.raises(RuntimeError, match="TP=1"):
+        wrapper.from_local_logits(
+            torch.zeros(1, 4),
+            torch.zeros(1, dtype=torch.long),
+            tp_group=object(),
+            vocab_start_index=0,
+            global_vocab_size=8,
+            real_vocab_size=4,
+        )
+
+
+def test_vllm_logp_npu_uses_from_local_logits(monkeypatch):
+    tensors = namedtuple("LogprobsTensors", "logprob_token_ids logprobs")
+
+    @dataclass
+    class Result:
+        sampled_token_ids: torch.Tensor
+        logprobs_tensors: object
+
+    result = Result(
+        torch.tensor([[1]]),
+        tensors(torch.tensor([[1, 2, 3]]), torch.zeros(1, 3)),
+    )
+    context = SimpleNamespace(
+        hidden=torch.zeros(1, 2),
+        lm_head_weight=torch.zeros(4, 2),
+        bias=None,
+        tp_group=None,
+        vocab_start_index=0,
+        global_vocab_size=4,
+        real_vocab_size=4,
+    )
+    monkeypatch.setattr(vllm_operators, "take_rollout_linear_logp_context", lambda: context)
+    monkeypatch.setattr(vllm_operators, "_require_logp_accelerator", lambda *_: "npu")
+
+    calls = []
+
+    class Wrapper:
+        backend_id = "rlkernel.linear_logp.bitwise.v1"
+        provenance = {
+            "deterministic_linear_logp": True,
+            "actual_backend": "rlkernel.linear_logp.bitwise.v1",
+            "strict_entrypoint": "ascend_fused_logp_from_local_logits_tp1",
+            "runtime_platform": "npu",
+        }
+
+        def from_local_logits(self, logits, ids, **kwargs):
+            calls.append(
+                {
+                    "logits": logits.detach().clone(),
+                    "ids": ids.detach().clone(),
+                    "temperature": kwargs.get("temperature"),
+                    "real_vocab_size": kwargs.get("real_vocab_size"),
+                }
+            )
+            return torch.tensor([-3.5])
+
+    monkeypatch.setattr(vllm_operators, "LinearLogpWrapper", Wrapper)
+
+    def native(sampler, logits, metadata, **kwargs):
+        del sampler, kwargs
+        logits.fill_(-100)
+        return result
+
+    op = vllm_operators.VllmLogpOperator(native, strict_linear_logp=True)
+    metadata = SimpleNamespace(temperature=1.5, top_p=None, top_k=None)
+    source = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    actual = op(SimpleNamespace(), source.clone(), metadata)
+
+    assert len(calls) == 1
+    assert torch.equal(calls[0]["logits"], source)
+    assert torch.equal(calls[0]["ids"], torch.tensor([1]))
+    assert calls[0]["temperature"] == 1.5
+    assert calls[0]["real_vocab_size"] == 4
+    assert torch.equal(actual.logprobs_tensors.logprobs, torch.tensor([[-3.5, 0.0, 0.0]]))
+    assert op.provenance["execution"]["top_p_replay"] is False
+    assert op.provenance["strict_entrypoint"] == "ascend_fused_logp_from_local_logits_tp1"
+
+
+def test_npu_install_patches_strict_logp(monkeypatch):
+    patched = []
+
+    monkeypatch.setattr(vllm_runtime, "_rollout_platform", lambda: "npu")
+    monkeypatch.setattr(vllm_runtime, "get_active_integration", lambda *_: None)
+    monkeypatch.setattr(vllm_runtime, "set_active_integration", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_qwen3_strict_model",
+        lambda: patched.append("attention_model"),
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_register_attention_backend",
+        lambda integration: patched.append(("attention", type(integration).__name__)),
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_qwen_ffn",
+        lambda integration: patched.append(("ffn", type(integration).__name__)),
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_qwen_lm_head_padding",
+        lambda: patched.append("lm_head_padding"),
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_strict_lm_head_linear",
+        lambda **kwargs: patched.append(
+            ("lm_head_linear", type(kwargs.get("det_gemm")).__name__)
+        ),
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_qwen_compute_logits",
+        lambda integration: patched.append(("compute_logits", type(integration).__name__)),
+    )
+    monkeypatch.setattr(
+        vllm_runtime,
+        "_patch_sampler",
+        lambda integration, *, strict_linear_logp: patched.append(
+            ("sampler", strict_linear_logp)
+        ),
+    )
+    # Avoid constructing the real Ascend GEMM op (needs compiled _C_npu).
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+
+    class FakeDetGemm:
+        pass
+
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", FakeDetGemm)
+    monkeypatch.setenv("RL_KERNEL_VLLM_REAL_VOCAB_SIZE", "151936")
+    monkeypatch.setenv("RL_KERNEL_VLLM_PADDED_VOCAB_SIZE", "152064")
+
+    from rl_engine.integrations.common.state import clear_active_integration
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/R")
+    clear_active_integration("vllm")
+    try:
+        integration = vllm_runtime.install_vllm_integration(plan)
+        assert "lm_head_padding" in patched
+        assert ("lm_head_linear", "FakeDetGemm") in patched
+        assert ("compute_logits", "VllmIntegration") in patched
+        assert ("sampler", True) in patched
+        assert integration.plan == plan
+    finally:
+        clear_active_integration("vllm")

@@ -306,6 +306,8 @@ class LinearLogpWrapper:
         self._tp_op: Any | None = None
         self._rocm_op: Any | None = None
         self._rocm_linear: Any | None = None
+        self._ascend_logp: Any | None = None
+        self._ascend_linear_logp: Any | None = None
         self._last_provenance: dict[str, Any] = {}
 
     @property
@@ -363,6 +365,20 @@ class LinearLogpWrapper:
 
             self._rocm_linear = DetGemmOp()
         return self._rocm_linear
+
+    def _resolve_ascend_logp(self) -> Any:
+        if self._ascend_logp is None:
+            from rl_engine.backends.ascend.logprob.logp import FusedLogpAscendOp
+
+            self._ascend_logp = FusedLogpAscendOp()
+        return self._ascend_logp
+
+    def _resolve_ascend_linear_logp(self) -> Any:
+        if self._ascend_linear_logp is None:
+            from rl_engine.backends.ascend.logprob.linear_logp import FusedLinearLogpAscendOp
+
+            self._ascend_linear_logp = FusedLinearLogpAscendOp()
+        return self._ascend_linear_logp
 
     @staticmethod
     def _tp_coordinates(tp_group: Any) -> tuple[int, int]:
@@ -654,11 +670,18 @@ class LinearLogpWrapper:
             raise ValueError(
                 f"linear_logp wrapper expects hidden [tokens, hidden], got {tuple(hidden.shape)}"
             )
-        if not hidden.is_cuda:
-            raise RuntimeError("strict linear_logp requires CUDA/ROCm GPU tensors")
+        if hidden.device.type not in {"cuda", "npu"}:
+            raise RuntimeError("strict linear_logp requires CUDA/ROCm/NPU tensors")
         if lm_head_weight.ndim != 2:
             raise ValueError("linear_logp LM-head weight must be [vocab_local, hidden]")
-        if hidden.dtype != torch.bfloat16 or lm_head_weight.dtype != torch.bfloat16:
+        if hidden.device.type == "npu":
+            if hidden.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                raise TypeError(
+                    "strict Ascend linear_logp requires bf16/fp16/fp32 hidden and LM-head"
+                )
+            if lm_head_weight.dtype != hidden.dtype:
+                raise TypeError("strict Ascend linear_logp hidden/LM-head dtypes must match")
+        elif hidden.dtype != torch.bfloat16 or lm_head_weight.dtype != torch.bfloat16:
             raise TypeError("strict linear_logp requires bfloat16 hidden and LM-head")
         if lm_head_weight.device != hidden.device:
             raise ValueError("linear_logp hidden and LM-head must share a device")
@@ -837,8 +860,9 @@ class LinearLogpWrapper:
             torch.float32,
         ):
             raise TypeError("strict reused LM-head logits must be 2-D bf16/fp16/fp32")
-        if not local_logits.is_cuda:
-            raise RuntimeError("strict reused LM-head logits require CUDA/ROCm")
+        device_type = local_logits.device.type
+        if device_type not in {"cuda", "npu"}:
+            raise RuntimeError("strict reused LM-head logits require CUDA/ROCm/NPU")
         if target_ids.device != local_logits.device:
             raise ValueError("linear_logp target_ids must share the logits device")
         rank, world = self._tp_coordinates(tp_group)
@@ -856,7 +880,30 @@ class LinearLogpWrapper:
             rows=local_logits.size(0),
             real_vocab_size=real,
         )
-        if torch.version.hip is not None:
+        lse: torch.Tensor | None = None
+        if device_type == "npu":
+            if world != 1:
+                raise RuntimeError(
+                    f"strict Ascend from_local_logits requires TP=1, got TP={world}"
+                )
+            scored = local_logits
+            temperature_tensor = self._temperature_tensor(
+                temperature,
+                rows=local_logits.size(0),
+                device=local_logits.device,
+            )
+            if temperature_tensor is not None:
+                scored = scored / temperature_tensor.unsqueeze(-1)
+            if real < scored.size(1):
+                scored = scored[:, :real].contiguous()
+            else:
+                scored = scored.contiguous()
+            result = self._resolve_ascend_logp()(scored, target_ids)
+            kernel_backend = "rlkernel.ascend.fused_logp"
+            runtime_platform = "npu"
+            strict_entrypoint = "ascend_fused_logp_from_local_logits_tp1"
+            contract_version = "ascend-fused-logp-from-local-logits-tp1-v1"
+        elif torch.version.hip is not None:
             result, lse, kernel_backend = self._rocm_from_local_logits(
                 local_logits,
                 target_ids,
@@ -920,7 +967,11 @@ class LinearLogpWrapper:
             "logits_materialized": True,
             "lm_head_result_reused": True,
         }
-        return (result, lse) if return_lse else result
+        if return_lse:
+            if lse is None:
+                raise RuntimeError("Ascend from_local_logits does not return LSE yet")
+            return result, lse
+        return result
 
     def from_local_logits_top_p(
         self,
@@ -1080,7 +1131,30 @@ class LinearLogpWrapper:
         )
         effective_weight = lm_head_weight
         effective_bias = bias
-        if torch.version.hip is not None:
+        if hidden.device.type == "npu":
+            if tensor_parallel:
+                raise RuntimeError("strict Ascend linear_logp requires TP=1")
+            if effective_bias is not None:
+                raise RuntimeError("strict Ascend linear_logp does not support bias")
+            if temperature is not None:
+                raise RuntimeError(
+                    "strict Ascend fused linear_logp does not support temperature yet; "
+                    "use from_local_logits for rollout scoring"
+                )
+            result = self._resolve_ascend_linear_logp()(
+                hidden,
+                effective_weight,
+                target_ids,
+                None,
+                tp_group=None,
+                vocab_start_index=0,
+                global_vocab_size=requested_global_vocab,
+            )
+            kernel_backend = "rlkernel.ascend.fused_linear_logp"
+            runtime_platform = "npu"
+            strict_entrypoint = "ascend_fused_linear_logp_tp1"
+            contract_version = "ascend-fused-linear-logp-tp1-v1"
+        elif torch.version.hip is not None:
             local_logits = self._resolve_rocm_linear().linear(hidden, effective_weight)
             if effective_bias is not None:
                 local_logits = local_logits + effective_bias
