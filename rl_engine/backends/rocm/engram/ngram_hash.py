@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from sympy import nextprime
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
+
 
 @triton.jit
 def _map_ids(IDS, MAP, MASK, CACHE, L: tl.constexpr, CAP: tl.constexpr, START: tl.constexpr):
@@ -71,7 +73,7 @@ class EngramHash(torch.nn.Module):
             or token_map.numel() != t["vocab_size"]
         ):
             raise ValueError("expected a complete compressed int64 tokenizer map")
-        if not torch.version.hip or token_map.device.type != "cuda":
+        if not gpu_tensor_ok(token_map):
             raise RuntimeError("Engram hashing requires AMD ROCm")
         if max_batch_size <= 0 or max_seq_len <= 0:
             raise ValueError("history capacity must be positive")

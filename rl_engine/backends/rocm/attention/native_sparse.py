@@ -79,3 +79,12 @@ class NativeSparseAttention:
             )
             self.executed = True
         return out
+
+
+def sparse_attention():
+    """NativeSparseAttention on ROCm, the Triton CUDA development path elsewhere."""
+    if torch.version.hip is not None:
+        return NativeSparseAttention()
+    from rl_engine.backends.rocm.attention.dsv41_sparse_triton import TritonSparseAttention
+
+    return TritonSparseAttention()

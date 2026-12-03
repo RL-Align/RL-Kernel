@@ -5,6 +5,10 @@ Training and inference use the same ROCm kernels (shared-kernel parity). This
 profile differentiates dense/nonquantized parameters, routing and input paths;
 packed weights, token embeddings and the head are explicitly frozen. It is not
 full-parameter training or an independent inference backend.
+
+The MoE follows the CUDA release (``Dsv41MoE``, ``moe_rocm.py``): the gate, the routed experts
+and the shared expert are frozen (LoRA adapters are the trainable MoE parameters); the
+input gradient flows through the experts, the shared expert and the routing weights.
 """
 
 from dataclasses import dataclass
@@ -15,18 +19,20 @@ from safetensors.torch import load_file
 from rl_engine.backends.rocm.engram.ngram_hash import EngramHash
 from rl_engine.backends.rocm.mhc.v41_delayed import collapse, inverse_rms, split_sinkhorn
 from rl_engine.backends.rocm.mhc.triton_mhc import mhc_post_dsv4
-from rl_engine.backends.rocm.moe.v41_router import route_top6
-from rl_engine.backends.rocm.moe.v41_combine import combine
 from rl_engine.backends.rocm.norm.v41_rmsnorm import rmsnorm
 from .attention import Attention
 from .checkpoint import LayerCheckpoint
 from .config import DeepSeekV41Config
-from .expert import V41Expert
-from .loading import projection, engram
+from .loading import engram
+from .moe_rocm import load_moe
 
 
 class MoE(torch.nn.Module):
-    def __init__(self, config, checkpoint, layer_id, device):
+    """The layer's MoE: :class:`~rl_engine.models.deepseek_v41.moe_rocm.Dsv41MoE` (the CUDA
+    release's block on ROCm Triton kernels: route plan, slot-order combine, EP, frozen gate,
+    experts and shared expert; LoRA adapters through ``block.lora``)."""
+
+    def __init__(self, config, checkpoint, layer_id, device, ep_group=None):
         super().__init__()
         t = config.text
         if (
@@ -38,39 +44,16 @@ class MoE(torch.nn.Module):
             t["swiglu_limit"],
         ) != (384, 6, 1, "sqrtsoftplus", 1.5, 10.0):
             raise ValueError("unsupported MoE numerical profile")
-        prefix = f"layers.{layer_id}.ffn"
-        self.gate = torch.nn.Parameter(
-            checkpoint.tensor(prefix + ".gate.weight", device=device).float()
-        )
-        self.register_buffer(
-            "bias", checkpoint.tensor(prefix + ".gate.bias", device=device).float()
-        )
-
-        def expert(name):
-            return V41Expert(
-                *(projection(checkpoint, name + "." + k, device) for k in ("w1", "w2", "w3"))
-            )
-
-        self.experts = torch.nn.ModuleList([expert(prefix + f".experts.{i}") for i in range(384)])
-        self.shared = expert(prefix + ".shared_experts")
+        self.block = load_moe(checkpoint, t, layer_id, device, ep_group=ep_group)
         self.layer_id = layer_id
 
     def forward(self, x, trace):
         shape = x.shape
-        flat = x.reshape(-1, shape[-1])
-        weights, ids = route_top6(F.linear(flat.float(), self.gate), self.bias)
-        # Original implementation accumulates experts in ascending global ID.
-        ordered, permutation = ids.sort(-1)
-        ordered_weights = weights.gather(-1, permutation)
-        slots = flat.new_zeros((flat.shape[0], 6, flat.shape[1]))
-        for original_id in ordered.unique().tolist():
-            tokens, slot = torch.where(ordered == original_id)
-            slots[tokens, slot] = self.experts[original_id](
-                flat[tokens], ordered_weights[tokens, slot]
-            )
-        trace(f"layers.{self.layer_id}.moe.expert_ids", ordered)
-        trace(f"layers.{self.layer_id}.moe.routing_weights", ordered_weights)
-        return combine(slots, self.shared(flat)).reshape(shape)
+        y = self.block(x.reshape(-1, shape[-1]))
+        ids, weights = self.block.last_route
+        trace(f"layers.{self.layer_id}.moe.expert_ids", ids.view(*shape[:-1], -1))
+        trace(f"layers.{self.layer_id}.moe.routing_weights", weights.view(*shape[:-1], -1))
+        return y.reshape(shape)
 
 
 class Block(torch.nn.Module):

@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.rocm.dev_platform import gpu_tensor_ok
+
 
 @triton.jit
 def _inv(X, R, D: tl.constexpr, EPS: tl.constexpr, B: tl.constexpr):
@@ -27,7 +29,7 @@ def _inv_bwd(DR, X, R, DX, D: tl.constexpr, B: tl.constexpr):
 class _InverseRMS(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, eps):
-        if x.dtype != torch.float32 or x.device.type != "cuda" or not torch.version.hip:
+        if x.dtype != torch.float32 or not gpu_tensor_ok(x):
             raise ValueError("mHC controller inverse RMS requires ROCm FP32 rows")
         x = x.contiguous()
         d = x.shape[-1]
@@ -130,7 +132,7 @@ class _Split(torch.autograd.Function):
             raise ValueError("delayed mHC profile requires HC4 controller shapes")
         if any(t.dtype != torch.float32 or t.device != mixes.device for t in (mixes, scale, base)):
             raise ValueError("controller operands must share FP32 device")
-        if mixes.device.type != "cuda" or not torch.version.hip or not 1 <= iters <= 32:
+        if not gpu_tensor_ok(mixes) or not 1 <= iters <= 32:
             raise ValueError("requires ROCm and 1..32 Sinkhorn iterations")
         mixes, scale, base = (t.contiguous() for t in (mixes, scale, base))
         lead = mixes.shape[:-1]
