@@ -20,10 +20,12 @@ task 38's vLLM-Ascend MoE integration:
 from __future__ import annotations
 
 import math
+import os
 import struct
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any
 
 import torch
@@ -116,6 +118,30 @@ class PagedKVStepState:
     block_size: int
     num_blocks: int
     padded_seq_len_upper_bound: tuple[int, ...] | None = None
+    request_ids: tuple[str, ...] = ()
+    slot_mapping: tuple[int, ...] | None = None
+
+
+@dataclass(frozen=True)
+class WorkerKVStepTrace:
+    """Per-step KV metadata and synchronized timing captured inside a vLLM worker."""
+
+    step_index: int
+    request_ids: tuple[str, ...]
+    kv_state: PagedKVStepState
+    step_time_ms: float
+    timing_synchronized: bool = False
+
+
+@dataclass(frozen=True)
+class WorkerMemorySnapshot:
+    """Peak device memory reported from the process executing the model."""
+
+    peak_memory_bytes: int | None
+    memory_source: str
+    device_verified: bool
+    memory_reset_before_run: bool = False
+    worker_pid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -138,13 +164,17 @@ class DecodeStepRecord:
     cache_positions: tuple[int, ...]
     actual_seq_lens: tuple[int, ...]
     step_time_ms: float
+    request_ids: tuple[str, ...] = ()
+    query_lens: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "step_index": self.step_index,
             "phase": self.phase,
+            "request_ids": list(self.request_ids),
             "token_ids": list(self.token_ids),
             "target_logprobs": list(self.target_logprobs),
+            "query_lens": list(self.query_lens),
             "cache_positions": list(self.cache_positions),
             "actual_seq_lens": list(self.actual_seq_lens),
             "step_time_ms": self.step_time_ms,
@@ -167,6 +197,7 @@ class BaselinePerformanceRecord:
     device_verified: bool
     timing_synchronized: bool = False
     memory_reset_before_run: bool = False
+    worker_pid: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -182,6 +213,7 @@ class BaselinePerformanceRecord:
             "device_verified": self.device_verified,
             "timing_synchronized": self.timing_synchronized,
             "memory_reset_before_run": self.memory_reset_before_run,
+            "worker_pid": self.worker_pid,
         }
 
 
@@ -198,11 +230,13 @@ class OrdinaryMoEDecodeBaselineReport:
     performance: BaselinePerformanceRecord
     projection_counts: Mapping[str, int] = field(default_factory=dict)
     hook_summary: Mapping[str, Any] = field(default_factory=dict)
+    request_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "config": self.config.to_dict(),
+            "request_ids": list(self.request_ids),
             "prompt_lengths": list(self.prompt_lengths),
             "generated_token_ids": [list(seq) for seq in self.generated_token_ids],
             "target_logprobs": [list(seq) for seq in self.target_logprobs],
@@ -265,6 +299,7 @@ def validate_paged_kv_step(
     *,
     expected_prev_seq_lens: Sequence[int],
     expected_query_lens: Sequence[int] | None = None,
+    expected_request_ids: Sequence[str] | None = None,
     graph_mode: str = "eager",
 ) -> None:
     """Validate paged KV block tables, cache positions, and slot uniqueness.
@@ -291,6 +326,22 @@ def validate_paged_kv_step(
         raise ValueError("paged KV metadata lengths do not match batch size")
     if expected_query_lens is not None and len(expected_query_lens) != batch_size:
         raise ValueError("expected_query_lens length does not match batch size")
+    if state.request_ids:
+        if len(state.request_ids) != batch_size:
+            raise ValueError("paged KV request_ids length does not match batch size")
+        if any(not rid for rid in state.request_ids):
+            raise ValueError("paged KV request_ids must be non-empty strings")
+        if len(set(state.request_ids)) != batch_size:
+            raise ValueError(f"duplicate request_id in KV step: {state.request_ids!r}")
+    if expected_request_ids is not None:
+        expected_ids = tuple(str(r) for r in expected_request_ids)
+        if len(expected_ids) != batch_size:
+            raise ValueError("expected_request_ids length does not match batch size")
+        if tuple(state.request_ids) != expected_ids:
+            raise RuntimeError(
+                f"request_id mismatch across steps: got {state.request_ids!r}, "
+                f"expected {expected_ids!r}"
+            )
     if state.block_tables.ndim != 2 or int(state.block_tables.size(0)) < batch_size:
         raise ValueError(
             f"block_tables must be 2-D [B, max_pages], got {tuple(state.block_tables.shape)}"
@@ -299,7 +350,7 @@ def validate_paged_kv_step(
         if len(state.padded_seq_len_upper_bound) != batch_size:
             raise ValueError("padded_seq_len_upper_bound length does not match batch size")
         for req_idx, (actual, upper) in enumerate(
-            zip(state.actual_seq_lens, state.padded_seq_len_upper_bound)
+            zip(state.actual_seq_lens, state.padded_seq_len_upper_bound, strict=True)
         ):
             if upper < actual:
                 raise ValueError(
@@ -373,7 +424,15 @@ def validate_paged_kv_step(
             page_id = pages[pos // state.block_size]
             live_history_slots.add(page_id * state.block_size + (pos % state.block_size))
 
+    total_new_tokens = sum(int(q) for q in state.query_lens)
+    if state.slot_mapping is not None and len(state.slot_mapping) < total_new_tokens:
+        raise ValueError(
+            f"paged KV slot_mapping length {len(state.slot_mapping)} < "
+            f"total scheduled tokens {total_new_tokens}"
+        )
+
     used_new_slots: set[int] = set()
+    slot_cursor = 0
     for req_idx in range(batch_size):
         prev_len = int(expected_prev_seq_lens[req_idx])
         actual_len = int(state.actual_seq_lens[req_idx])
@@ -381,6 +440,14 @@ def validate_paged_kv_step(
         for pos in range(prev_len, actual_len):
             page_id = pages[pos // state.block_size]
             phys_slot = page_id * state.block_size + (pos % state.block_size)
+            if state.slot_mapping is not None:
+                actual_slot = int(state.slot_mapping[slot_cursor])
+                if actual_slot != phys_slot:
+                    raise RuntimeError(
+                        f"paged KV slot_mapping mismatch for request {req_idx} "
+                        f"logical pos {pos}: got {actual_slot}, expected {phys_slot}"
+                    )
+            slot_cursor += 1
             if phys_slot in live_history_slots:
                 raise RuntimeError(
                     f"paged KV write overwrites live history slot {phys_slot} "
@@ -461,7 +528,7 @@ def compare_decode_reports_bitwise(
                 "b": len(report_b.steps),
             },
         }
-    for step_idx, (sa, sb) in enumerate(zip(report_a.steps, report_b.steps)):
+    for step_idx, (sa, sb) in enumerate(zip(report_a.steps, report_b.steps, strict=True)):
         if sa.phase != sb.phase:
             return {
                 "passed": False,
@@ -474,7 +541,9 @@ def compare_decode_reports_bitwise(
             }
         if sa.token_ids != sb.token_ids:
             req_idx = next(
-                i for i, (ta, tb) in enumerate(zip(sa.token_ids, sb.token_ids)) if ta != tb
+                i
+                for i, (ta, tb) in enumerate(zip(sa.token_ids, sb.token_ids, strict=True))
+                if ta != tb
             )
             return {
                 "passed": False,
@@ -489,7 +558,9 @@ def compare_decode_reports_bitwise(
         if sa.cache_positions != sb.cache_positions:
             req_idx = next(
                 i
-                for i, (pa, pb) in enumerate(zip(sa.cache_positions, sb.cache_positions))
+                for i, (pa, pb) in enumerate(
+                    zip(sa.cache_positions, sb.cache_positions, strict=True)
+                )
                 if pa != pb
             )
             return {
@@ -502,7 +573,9 @@ def compare_decode_reports_bitwise(
                     "b": sb.cache_positions[req_idx],
                 },
             }
-        for req_idx, (la, lb) in enumerate(zip(sa.target_logprobs, sb.target_logprobs)):
+        for req_idx, (la, lb) in enumerate(
+            zip(sa.target_logprobs, sb.target_logprobs, strict=True)
+        ):
             if _fp32_bits(la) != _fp32_bits(lb):
                 return {
                     "passed": False,
@@ -543,7 +616,7 @@ def verify_decode_against_dense_reference(
             raise ValueError(
                 f"request {req_idx} dense logprob count {len(ref)} != generated count {len(cand)}"
             )
-        for step_idx, (c_val, r_val) in enumerate(zip(cand, ref)):
+        for step_idx, (c_val, r_val) in enumerate(zip(cand, ref, strict=True)):
             err = abs(c_val - r_val)
             if err > max_abs_err:
                 max_abs_err = err
@@ -574,16 +647,63 @@ def verify_decode_against_dense_reference(
     return {"passed": True, "max_abs_error": max_abs_err, "first_mismatch": None}
 
 
-def _default_device_hooks() -> tuple[
+def _is_npu_tensor_like(obj: Any) -> bool:
+    if isinstance(obj, torch.Tensor):
+        return obj.device.type == "npu"
+    dev = getattr(obj, "device", None)
+    return getattr(dev, "type", None) == "npu" and hasattr(obj, "shape")
+
+
+def _model_has_in_process_npu_tensors(model: Any | None) -> bool:
+    """Return True iff ``model`` exposes at least one NPU tensor in this process."""
+
+    if model is None:
+        return False
+    for attr_name in ("parameters", "buffers"):
+        accessor = getattr(model, attr_name, None)
+        if callable(accessor):
+            try:
+                for tensor in accessor():
+                    if _is_npu_tensor_like(tensor):
+                        return True
+            except Exception:
+                pass
+    modules_fn = getattr(model, "modules", None)
+    if callable(modules_fn):
+        try:
+            for mod in modules_fn():
+                for field_name in ("weight", "bias", "w13_weight", "w2_weight"):
+                    candidate = getattr(mod, field_name, None)
+                    if _is_npu_tensor_like(candidate):
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _default_device_hooks(
+    model: Any | None = None,
+) -> tuple[
     Callable[[], None] | None,
     Callable[[], None] | None,
     Callable[[], tuple[int | None, str, bool]],
 ]:
+    """Return default in-process NPU hooks only when ``model`` is verified in-process.
+
+    When the model runs in a separate worker process (or ``model`` is not
+    verified to hold in-process NPU tensors), reading ``torch.npu`` from the
+    driver process would measure the driver rather than the model worker. In
+    that case we refuse to mark ``device_verified=True`` and leave peak memory
+    unverified unless a worker memory probe supplies it.
+    """
+
     npu = getattr(torch, "npu", None)
     is_npu_avail = getattr(npu, "is_available", None)
     if callable(is_npu_avail):
         try:
             if bool(is_npu_avail()):
+                if not _model_has_in_process_npu_tensors(model):
+                    return None, None, lambda: (None, "driver_process_unverified", False)
                 sync_fn = getattr(npu, "synchronize", None)
                 reset_fn = getattr(npu, "reset_peak_memory_stats", None)
                 return (
@@ -591,13 +711,68 @@ def _default_device_hooks() -> tuple[
                     reset_fn if callable(reset_fn) else None,
                     lambda: (
                         int(npu.max_memory_allocated()),
-                        "torch.npu.max_memory_allocated",
+                        "in_process.torch.npu.max_memory_allocated",
                         True,
                     ),
                 )
         except Exception:
             pass
     return None, None, lambda: (None, "cpu_unavailable", False)
+
+
+def _worker_npu_device_hooks() -> tuple[
+    Callable[[], None] | None,
+    Callable[[], None] | None,
+    Callable[[bool], WorkerMemorySnapshot],
+]:
+    """Return NPU sync, peak-reset, and peak-memory reader inside the worker process."""
+
+    worker_pid = os.getpid()
+    npu = getattr(torch, "npu", None)
+    is_npu_avail = getattr(npu, "is_available", None)
+    if callable(is_npu_avail):
+        try:
+            if bool(is_npu_avail()):
+                sync_fn = getattr(npu, "synchronize", None)
+                reset_fn = getattr(npu, "reset_peak_memory_stats", None)
+                active_sync = sync_fn if callable(sync_fn) else None
+                active_reset = reset_fn if callable(reset_fn) else None
+
+                def _read_worker_peak(reset_done: bool) -> WorkerMemorySnapshot:
+                    try:
+                        if active_sync is not None:
+                            active_sync()
+                        peak = int(npu.max_memory_allocated())
+                    except Exception:
+                        return WorkerMemorySnapshot(
+                            peak_memory_bytes=None,
+                            memory_source="worker_memory_read_failed",
+                            device_verified=False,
+                            memory_reset_before_run=reset_done,
+                            worker_pid=worker_pid,
+                        )
+                    return WorkerMemorySnapshot(
+                        peak_memory_bytes=peak,
+                        memory_source="worker.torch.npu.max_memory_allocated",
+                        device_verified=True,
+                        memory_reset_before_run=reset_done,
+                        worker_pid=worker_pid,
+                    )
+
+                return active_sync, active_reset, _read_worker_peak
+        except Exception:
+            pass
+    return (
+        None,
+        None,
+        lambda _reset_done: WorkerMemorySnapshot(
+            peak_memory_bytes=None,
+            memory_source="worker_npu_unavailable",
+            device_verified=False,
+            memory_reset_before_run=False,
+            worker_pid=worker_pid,
+        ),
+    )
 
 
 def run_ordinary_moe_decode_baseline(
@@ -627,7 +802,7 @@ def run_ordinary_moe_decode_baseline(
         if not seq:
             raise ValueError(f"prompt_token_ids[{req_idx}] must be non-empty")
 
-    default_sync, default_reset, default_probe = _default_device_hooks()
+    default_sync, default_reset, default_probe = _default_device_hooks(model=model)
     active_sync = sync_device if sync_device is not None else default_sync
     active_reset = reset_peak_memory if reset_peak_memory is not None else default_reset
     active_probe = memory_probe if memory_probe is not None else default_probe
@@ -642,6 +817,7 @@ def run_ordinary_moe_decode_baseline(
     generated_per_req: list[list[int]] = [[] for _ in range(batch_size)]
     logprobs_per_req: list[list[float]] = [[] for _ in range(batch_size)]
     records: list[DecodeStepRecord] = []
+    tracked_request_ids: tuple[str, ...] = ()
 
     prefill_time_ms = 0.0
     decode_time_ms = 0.0
@@ -667,10 +843,13 @@ def run_ordinary_moe_decode_baseline(
                 f"step {step_idx} kv_state.block_size={step_out.kv_state.block_size} != "
                 f"config.block_size={config.block_size}"
             )
+        if step_idx == 0 and step_out.kv_state.request_ids:
+            tracked_request_ids = tuple(str(r) for r in step_out.kv_state.request_ids)
         validate_paged_kv_step(
             step_out.kv_state,
             expected_prev_seq_lens=prev_seq_lens,
             expected_query_lens=[len(seq) for seq in current_inputs],
+            expected_request_ids=tracked_request_ids if tracked_request_ids else None,
             graph_mode=config.graph_mode,
         )
         if len(step_out.token_ids) != batch_size or len(step_out.target_logprobs) != batch_size:
@@ -709,6 +888,8 @@ def run_ordinary_moe_decode_baseline(
                 cache_positions=step_out.kv_state.cache_positions,
                 actual_seq_lens=step_out.kv_state.actual_seq_lens,
                 step_time_ms=elapsed_ms,
+                request_ids=step_out.kv_state.request_ids,
+                query_lens=step_out.kv_state.query_lens,
             )
         )
         current_inputs = tuple(next_inputs)
@@ -746,6 +927,7 @@ def run_ordinary_moe_decode_baseline(
         device_verified=device_verified,
         timing_synchronized=active_sync is not None,
         memory_reset_before_run=memory_reset_done,
+        worker_pid=os.getpid() if device_verified and memory_probe is None else None,
     )
 
     return OrdinaryMoEDecodeBaselineReport(
@@ -758,109 +940,1131 @@ def run_ordinary_moe_decode_baseline(
         performance=perf,
         projection_counts=projection_counts,
         hook_summary=hook_summary,
+        request_ids=tracked_request_ids,
     )
 
 
-def _extract_vllm_step_token_and_logprob(request_output: Any) -> tuple[int, float]:
+_WORKER_TRACE_SESSION_ATTR = "_rlk_decode_baseline_trace_session"
+
+
+def _unwrap_cpu_buffer(obj: Any) -> Any:
+    if obj is None or isinstance(obj, torch.Tensor):
+        return obj
+    cpu_attr = getattr(obj, "cpu", None)
+    if isinstance(cpu_attr, torch.Tensor):
+        return cpu_attr
+    np_attr = getattr(obj, "np", None)
+    if np_attr is not None and not callable(np_attr):
+        return np_attr
+    return obj
+
+
+def _as_int_list(obj: Any) -> list[int] | None:
+    raw = _unwrap_cpu_buffer(obj)
+    if raw is None:
+        return None
+    if isinstance(raw, torch.Tensor):
+        flat = raw.detach().to(device="cpu").reshape(-1)
+        return [int(v) for v in flat.tolist()]
+    if hasattr(raw, "tolist") and not isinstance(raw, (list, tuple)):
+        data = raw.tolist()
+        if isinstance(data, list):
+            if data and isinstance(data[0], list):
+                flat_list: list[int] = []
+                for row in data:
+                    flat_list.extend(int(v) for v in row)
+                return flat_list
+            return [int(v) for v in data]
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return [int(v) for v in raw]
+    return None
+
+
+def _extract_attr_int_list(owner: Any, *attr_names: str) -> list[int] | None:
+    if owner is None:
+        return None
+    for name in attr_names:
+        val = getattr(owner, name, None)
+        if val is not None:
+            parsed = _as_int_list(val)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _extract_block_table_2d(source: Any) -> torch.Tensor | None:
+    if source is None:
+        return None
+    if isinstance(source, torch.Tensor):
+        if source.ndim == 2:
+            return source.detach().to(device="cpu", dtype=torch.int32)
+        return None
+    # vLLM V1 MultiGroupBlockTable -> first KV cache group BlockTable
+    nested_tables = getattr(source, "block_tables", None)
+    if isinstance(nested_tables, Sequence) and nested_tables:
+        return _extract_block_table_2d(nested_tables[0])
+    # vLLM V1 BlockTable exposes CPU/device tensors or numpy arrays
+    get_cpu = getattr(source, "get_cpu_tensor", None)
+    if callable(get_cpu):
+        tensor = get_cpu()
+        if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+            return tensor.detach().to(device="cpu", dtype=torch.int32)
+    for attr_name in ("block_table_cpu", "block_table_np", "block_table"):
+        candidate = getattr(source, attr_name, None)
+        if candidate is not None and candidate is not source:
+            parsed = _extract_block_table_2d(candidate)
+            if parsed is not None:
+                return parsed
+    get_dev = getattr(source, "get_device_tensor", None)
+    if callable(get_dev):
+        tensor = get_dev()
+        if isinstance(tensor, torch.Tensor) and tensor.ndim == 2:
+            return tensor.detach().to(device="cpu", dtype=torch.int32)
+    if hasattr(source, "tolist") and not isinstance(source, (list, tuple)):
+        data = source.tolist()
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            return torch.tensor(data, dtype=torch.int32)
+    if isinstance(source, Sequence) and not isinstance(source, (str, bytes)) and source:
+        first = source[0]
+        if isinstance(first, Sequence) and not isinstance(first, (str, bytes)):
+            return torch.tensor([[int(v) for v in row] for row in source], dtype=torch.int32)
+        # Indexed MultiGroupBlockTable (supports __getitem__(0) returning BlockTable)
+        if not isinstance(first, (int, float)):
+            return _extract_block_table_2d(first)
+    return None
+
+
+def _extract_num_scheduled_tokens(scheduler_output: Any) -> dict[str, int] | None:
+    if scheduler_output is None:
+        return None
+    mapping = getattr(scheduler_output, "num_scheduled_tokens", None)
+    if isinstance(mapping, Mapping):
+        return {str(k): int(v) for k, v in mapping.items()}
+    return None
+
+
+def _extract_prev_computed_tokens(scheduler_output: Any) -> dict[str, int]:
+    prev: dict[str, int] = {}
+    if scheduler_output is None:
+        return prev
+    new_reqs = getattr(scheduler_output, "scheduled_new_reqs", None)
+    if isinstance(new_reqs, Sequence):
+        for req in new_reqs:
+            rid = getattr(req, "req_id", None)
+            if rid is not None:
+                prev[str(rid)] = int(getattr(req, "num_computed_tokens", 0))
+    cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+    if cached is not None:
+        if isinstance(cached, Sequence):
+            for req in cached:
+                rid = getattr(req, "req_id", None)
+                if rid is not None:
+                    prev[str(rid)] = int(getattr(req, "num_computed_tokens", 0))
+        else:
+            req_ids = getattr(cached, "req_ids", None)
+            computed = getattr(cached, "num_computed_tokens", None)
+            if isinstance(req_ids, Sequence) and isinstance(computed, Sequence):
+                for rid, count in zip(req_ids, computed, strict=True):
+                    prev[str(rid)] = int(count)
+    return prev
+
+
+def _first_kv_cache_tensor(kv_caches: Any) -> torch.Tensor | None:
+    if isinstance(kv_caches, torch.Tensor):
+        return kv_caches
+    if isinstance(kv_caches, Mapping):
+        for value in kv_caches.values():
+            found = _first_kv_cache_tensor(value)
+            if found is not None:
+                return found
+    elif isinstance(kv_caches, Sequence) and not isinstance(kv_caches, (str, bytes)):
+        for item in kv_caches:
+            found = _first_kv_cache_tensor(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _resolve_worker_kv_geometry(worker: Any, model_runner: Any) -> tuple[int, int]:
+    """Read ``(block_size, num_blocks)`` directly from the live worker config / KV caches."""
+
+    block_size: int | None = None
+    num_blocks: int | None = None
+
+    for owner in (worker, model_runner):
+        vllm_cfg = getattr(owner, "vllm_config", None)
+        cache_cfg = getattr(vllm_cfg, "cache_config", None) or getattr(owner, "cache_config", None)
+        if cache_cfg is not None:
+            if block_size is None:
+                raw_bs = getattr(cache_cfg, "block_size", None)
+                if raw_bs is not None:
+                    block_size = int(raw_bs)
+            if num_blocks is None:
+                for attr in ("num_gpu_blocks", "num_blocks"):
+                    raw_nb = getattr(cache_cfg, attr, None)
+                    if raw_nb is not None:
+                        num_blocks = int(raw_nb)
+                        break
+
+    kv_cache_cfg = getattr(model_runner, "kv_cache_config", None)
+    if kv_cache_cfg is not None:
+        if num_blocks is None:
+            raw_nb = getattr(kv_cache_cfg, "num_blocks", None)
+            if raw_nb is not None:
+                num_blocks = int(raw_nb)
+        if block_size is None:
+            groups = getattr(kv_cache_cfg, "kv_cache_groups", None)
+            if isinstance(groups, Sequence) and groups:
+                spec = getattr(groups[0], "kv_cache_spec", None)
+                raw_bs = getattr(spec, "block_size", None)
+                if raw_bs is not None:
+                    block_size = int(raw_bs)
+
+    kv_caches = getattr(model_runner, "kv_caches", None)
+    if kv_caches is None:
+        kv_caches = getattr(worker, "kv_caches", None)
+    kv_tensor = _first_kv_cache_tensor(kv_caches)
+    if kv_tensor is not None:
+        if kv_tensor.ndim == 5:
+            # [2, num_blocks, block_size, Hkv, D]
+            if num_blocks is None:
+                num_blocks = int(kv_tensor.size(1))
+            if block_size is None:
+                block_size = int(kv_tensor.size(2))
+        elif kv_tensor.ndim == 4:
+            # [num_blocks, block_size, Hkv, D]
+            if num_blocks is None:
+                num_blocks = int(kv_tensor.size(0))
+            if block_size is None:
+                block_size = int(kv_tensor.size(1))
+
+    if block_size is None or num_blocks is None:
+        raise RuntimeError(
+            "worker KV trace could not resolve KV cache geometry from worker "
+            f"(block_size={block_size}, num_blocks={num_blocks})"
+        )
+    return block_size, num_blocks
+
+
+def _unwrap_attn_metadata(metadata: Any) -> Any:
+    if isinstance(metadata, Mapping):
+        for value in metadata.values():
+            if value is not None:
+                return value
+        return None
+    return metadata
+
+
+def _discover_attn_metadata_builders(model_runner: Any) -> list[Any]:
+    builders: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _add(candidate: Any) -> None:
+        if candidate is not None and callable(getattr(candidate, "build", None)):
+            if id(candidate) not in seen_ids:
+                seen_ids.add(id(candidate))
+                builders.append(candidate)
+
+    _add(getattr(model_runner, "attn_metadata_builder", None))
+    for attr_name in ("attn_metadata_builders",):
+        seq = getattr(model_runner, attr_name, None)
+        if isinstance(seq, Sequence):
+            for item in seq:
+                _add(item)
+    attn_groups = getattr(model_runner, "attn_groups", None)
+    if isinstance(attn_groups, Sequence):
+        for group_list in attn_groups:
+            items = group_list if isinstance(group_list, Sequence) else (group_list,)
+            for group in items:
+                _add(getattr(group, "metadata_builder", None))
+                group_builders = getattr(group, "metadata_builders", None)
+                if isinstance(group_builders, Sequence):
+                    for b in group_builders:
+                        _add(b)
+    return builders
+
+
+def _capture_worker_kv_step(
+    worker: Any,
+    scheduler_output: Any,
+    *,
+    pre_scheduled_tokens: dict[str, int] | None,
+    pre_prev_computed: dict[str, int],
+    captured_attn_metadata: Any,
+    captured_common_attn_metadata: Any,
+    step_time_ms: float,
+    timing_synchronized: bool,
+) -> dict[str, Any] | None:
+    """Extract live per-request KV schedule metadata inside the executing worker."""
+
+    model_runner = getattr(worker, "model_runner", worker)
+    input_batch = getattr(model_runner, "input_batch", None)
+    attn_metadata = _unwrap_attn_metadata(captured_attn_metadata)
+    if attn_metadata is None:
+        attn_metadata = _unwrap_attn_metadata(
+            getattr(model_runner, "last_attn_metadata", None)
+            or getattr(model_runner, "attn_metadata", None)
+        )
+    common_meta = captured_common_attn_metadata
+
+    request_ids: list[str] = []
+    if input_batch is not None and getattr(input_batch, "req_ids", None) is not None:
+        batch_req_ids = [str(rid) for rid in input_batch.req_ids]
+        if pre_scheduled_tokens is not None:
+            request_ids = [rid for rid in batch_req_ids if pre_scheduled_tokens.get(rid, 0) > 0]
+            missing = [
+                rid
+                for rid, cnt in pre_scheduled_tokens.items()
+                if cnt > 0 and rid not in request_ids
+            ]
+            if missing:
+                raise RuntimeError(
+                    "scheduled requests missing from worker input_batch.req_ids: "
+                    f"{missing!r}"
+                )
+        else:
+            request_ids = batch_req_ids
+    elif pre_scheduled_tokens is not None:
+        request_ids = [rid for rid, cnt in pre_scheduled_tokens.items() if cnt > 0]
+    else:
+        raise RuntimeError(
+            "worker step trace could not determine scheduled request_ids "
+            "from input_batch or scheduler_output"
+        )
+
+    if not request_ids:
+        return None
+    batch_size = len(request_ids)
+
+    # 1. Query lengths from attention metadata / model_runner and scheduler_output.
+    starts = (
+        _extract_attr_int_list(
+            common_meta, "query_start_loc_cpu", "query_start_loc"
+        )
+        or _extract_attr_int_list(
+            attn_metadata,
+            "_rlk_query_start_loc_cpu",
+            "query_start_loc_cpu",
+            "query_start_loc",
+        )
+        or _extract_attr_int_list(model_runner, "query_start_loc_cpu", "query_start_loc")
+    )
+    attn_query_lens: list[int] | None = None
+    if starts is not None and len(starts) >= batch_size + 1:
+        attn_query_lens = [int(starts[i + 1]) - int(starts[i]) for i in range(batch_size)]
+
+    sched_query_lens: list[int] | None = None
+    if pre_scheduled_tokens is not None and all(rid in pre_scheduled_tokens for rid in request_ids):
+        sched_query_lens = [int(pre_scheduled_tokens[rid]) for rid in request_ids]
+
+    if attn_query_lens is not None and sched_query_lens is not None:
+        if attn_query_lens != sched_query_lens:
+            raise RuntimeError(
+                f"worker query_lens mismatch: attn_metadata={attn_query_lens} "
+                f"!= scheduler_output={sched_query_lens}"
+            )
+        query_lens = attn_query_lens
+    elif attn_query_lens is not None:
+        query_lens = attn_query_lens
+    elif sched_query_lens is not None:
+        query_lens = sched_query_lens
+    else:
+        raise RuntimeError("worker step trace could not determine query_lens")
+
+    # 2. Padded upper bound (if any) and exact actual_seq_lens.
+    padded_upper_raw = _extract_attr_int_list(
+        common_meta, "seq_lens_cpu_upper_bound"
+    ) or _extract_attr_int_list(attn_metadata, "seq_lens_cpu_upper_bound")
+    padded_upper = (
+        padded_upper_raw[:batch_size]
+        if padded_upper_raw is not None and len(padded_upper_raw) >= batch_size
+        else None
+    )
+
+    actual_seq_lens_raw = (
+        _extract_attr_int_list(common_meta, "seq_lens_cpu", "seq_lens")
+        or _extract_attr_int_list(attn_metadata, "seq_lens_cpu", "seq_lens", "seq_lens_list")
+        or _extract_attr_int_list(model_runner, "seq_lens_cpu", "seq_lens")
+    )
+    if actual_seq_lens_raw is None and padded_upper is None:
+        # Only fall back to _rlk_seq_lens_cpu when no static-pad upper bound exists.
+        actual_seq_lens_raw = _extract_attr_int_list(attn_metadata, "_rlk_seq_lens_cpu")
+    if actual_seq_lens_raw is not None and len(actual_seq_lens_raw) >= batch_size:
+        actual_seq_lens = actual_seq_lens_raw[:batch_size]
+    elif all(rid in pre_prev_computed for rid in request_ids):
+        actual_seq_lens = [
+            int(pre_prev_computed[rid]) + int(query_lens[i])
+            for i, rid in enumerate(request_ids)
+        ]
+    else:
+        raise RuntimeError("worker step trace could not determine actual_seq_lens")
+
+    # 3. Actual worker phase derived from worker's pre-step computed counts.
+    prev_lens: list[int] = []
+    for i, rid in enumerate(request_ids):
+        if rid in pre_prev_computed:
+            prev_lens.append(int(pre_prev_computed[rid]))
+        else:
+            prev_lens.append(int(actual_seq_lens[i]) - int(query_lens[i]))
+    if all(p == 0 for p in prev_lens):
+        phase = "prefill"
+    elif all(p > 0 for p in prev_lens):
+        phase = "decode"
+    else:
+        phase = "mixed"
+
+    # 4. Cache positions from worker positions buffer (preferring real RoPE/KV positions).
+    total_tokens = sum(query_lens)
+    positions_raw = (
+        _extract_attr_int_list(attn_metadata, "positions_cpu", "positions")
+        or _extract_attr_int_list(common_meta, "positions_cpu", "positions")
+        or _extract_attr_int_list(model_runner, "positions_cpu", "positions")
+    )
+    if positions_raw is not None and len(positions_raw) >= total_tokens and total_tokens > 0:
+        cache_positions: list[int] = []
+        cursor = 0
+        for q_len in query_lens:
+            if q_len < 1:
+                raise RuntimeError(f"worker step trace saw non-positive query_len={q_len}")
+            cache_positions.append(int(positions_raw[cursor + q_len - 1]))
+            cursor += q_len
+    else:
+        cache_positions = [int(seq_len) - 1 for seq_len in actual_seq_lens]
+
+    # 5. KV geometry and physical block tables from worker.
+    block_size, num_blocks = _resolve_worker_kv_geometry(worker, model_runner)
+    max_needed_pages = max(
+        1, max((seq_len + block_size - 1) // block_size for seq_len in actual_seq_lens)
+    )
+
+    bt_tensor: torch.Tensor | None = None
+    for owner in (attn_metadata, common_meta):
+        if owner is None:
+            continue
+        for attr_name in ("block_tables", "block_table", "block_table_tensor"):
+            candidate = getattr(owner, attr_name, None)
+            if candidate is not None:
+                parsed = _extract_block_table_2d(candidate)
+                if parsed is not None:
+                    bt_tensor = parsed[:batch_size]
+                    break
+        if bt_tensor is not None:
+            break
+
+    if bt_tensor is None and input_batch is not None:
+        raw_bt = getattr(input_batch, "block_table", None)
+        parsed = _extract_block_table_2d(raw_bt)
+        if parsed is not None:
+            req_id_to_index = getattr(input_batch, "req_id_to_index", None)
+            if isinstance(req_id_to_index, Mapping):
+                row_indices = [int(req_id_to_index[rid]) for rid in request_ids]
+                bt_tensor = parsed.index_select(0, torch.tensor(row_indices, dtype=torch.long))
+            else:
+                bt_tensor = parsed[:batch_size]
+
+    if bt_tensor is None:
+        raise RuntimeError(
+            "worker step trace could not extract live block_tables from "
+            "attn_metadata or input_batch"
+        )
+    if int(bt_tensor.size(0)) < batch_size:
+        raise RuntimeError(
+            f"worker block_tables has {int(bt_tensor.size(0))} rows for {batch_size} requests"
+        )
+    slice_cols = min(int(bt_tensor.size(1)), max_needed_pages)
+    block_tables_rows = [
+        [int(v) for v in bt_tensor[i, :slice_cols].tolist()] for i in range(batch_size)
+    ]
+
+    # 6. Physical slot_mapping (optional, validated against block_tables on driver).
+    slot_mapping_raw = (
+        _extract_attr_int_list(attn_metadata, "slot_mapping_cpu", "slot_mapping")
+        or _extract_attr_int_list(common_meta, "slot_mapping_cpu", "slot_mapping")
+        or _extract_attr_int_list(model_runner, "slot_mapping_cpu", "slot_mapping")
+    )
+    slot_mapping = (
+        slot_mapping_raw[:total_tokens]
+        if slot_mapping_raw is not None and len(slot_mapping_raw) >= total_tokens
+        else None
+    )
+
+    return {
+        "phase": phase,
+        "request_ids": list(request_ids),
+        "block_tables": block_tables_rows,
+        "actual_seq_lens": [int(v) for v in actual_seq_lens],
+        "query_lens": [int(v) for v in query_lens],
+        "cache_positions": [int(v) for v in cache_positions],
+        "block_size": int(block_size),
+        "num_blocks": int(num_blocks),
+        "padded_seq_len_upper_bound": (
+            [int(v) for v in padded_upper] if padded_upper is not None else None
+        ),
+        "slot_mapping": [int(v) for v in slot_mapping] if slot_mapping is not None else None,
+        "step_time_ms": float(step_time_ms),
+        "timing_synchronized": bool(timing_synchronized),
+    }
+
+
+class _WorkerDecodeTraceSession:
+    """In-worker state capturing per-step KV metadata, timing, and peak memory."""
+
+    def __init__(self, worker: Any) -> None:
+        self.worker = worker
+        self.steps: list[dict[str, Any]] = []
+        self._pop_cursor: int = 0
+        self._orig_execute_model: Any = None
+        self._patched_builders: list[tuple[Any, Any]] = []
+        self._in_step: bool = False
+        self._current_attn_metadata: Any = None
+        self._current_common_attn_metadata: Any = None
+        self._sync_fn, self._reset_fn, self._read_peak_fn = _worker_npu_device_hooks()
+        self.memory_reset_before_run: bool = False
+
+    def install(self) -> None:
+        execute_model = getattr(self.worker, "execute_model", None)
+        if not callable(execute_model):
+            raise RuntimeError(
+                "worker does not expose callable execute_model(...) for decode baseline capture"
+            )
+        if self._reset_fn is not None:
+            self._reset_fn()
+            self.memory_reset_before_run = True
+
+        model_runner = getattr(self.worker, "model_runner", self.worker)
+        for builder in _discover_attn_metadata_builders(model_runner):
+            orig_build = builder.build
+            session = self
+
+            @wraps(orig_build)
+            def _wrapped_build(
+                *b_args: Any,
+                _orig: Any = orig_build,
+                _session: _WorkerDecodeTraceSession = session,
+                **b_kwargs: Any,
+            ) -> Any:
+                metadata = _orig(*b_args, **b_kwargs)
+                if _session._in_step and _session._current_attn_metadata is None:
+                    _session._current_attn_metadata = metadata
+                    if "common_attn_metadata" in b_kwargs:
+                        _session._current_common_attn_metadata = b_kwargs["common_attn_metadata"]
+                    elif len(b_args) >= 2:
+                        _session._current_common_attn_metadata = b_args[1]
+                return metadata
+
+            builder.build = _wrapped_build
+            self._patched_builders.append((builder, orig_build))
+
+        self._orig_execute_model = execute_model
+        session = self
+
+        @wraps(execute_model)
+        def _wrapped_execute_model(
+            *args: Any,
+            _orig: Any = execute_model,
+            _session: _WorkerDecodeTraceSession = session,
+            **kwargs: Any,
+        ) -> Any:
+            scheduler_output = kwargs.get("scheduler_output")
+            if scheduler_output is None and args:
+                scheduler_output = args[0]
+
+            total_sched = getattr(scheduler_output, "total_num_scheduled_tokens", None)
+            pre_scheduled = _extract_num_scheduled_tokens(scheduler_output)
+            if (
+                scheduler_output is None
+                or (total_sched is not None and int(total_sched) == 0)
+                or (pre_scheduled is not None and sum(pre_scheduled.values()) == 0)
+            ):
+                return _orig(*args, **kwargs)
+
+            pre_prev = _extract_prev_computed_tokens(scheduler_output)
+            _session._current_attn_metadata = None
+            _session._current_common_attn_metadata = None
+            _session._in_step = True
+            try:
+                if _session._sync_fn is not None:
+                    _session._sync_fn()
+                t0 = time.perf_counter()
+                result = _orig(*args, **kwargs)
+                if _session._sync_fn is not None:
+                    _session._sync_fn()
+                step_time_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+                step_payload = _capture_worker_kv_step(
+                    _session.worker,
+                    scheduler_output,
+                    pre_scheduled_tokens=pre_scheduled,
+                    pre_prev_computed=pre_prev,
+                    captured_attn_metadata=_session._current_attn_metadata,
+                    captured_common_attn_metadata=_session._current_common_attn_metadata,
+                    step_time_ms=step_time_ms,
+                    timing_synchronized=_session._sync_fn is not None,
+                )
+                if step_payload is not None:
+                    _session.steps.append(step_payload)
+                return result
+            finally:
+                _session._in_step = False
+                _session._current_attn_metadata = None
+                _session._current_common_attn_metadata = None
+
+        self.worker.execute_model = _wrapped_execute_model
+
+    def pop_steps(self) -> list[dict[str, Any]]:
+        chunk = list(self.steps[self._pop_cursor :])
+        self._pop_cursor = len(self.steps)
+        return chunk
+
+    def finish(self) -> dict[str, Any]:
+        try:
+            mem = self._read_peak_fn(self.memory_reset_before_run)
+        finally:
+            self.uninstall()
+        return {
+            "steps": list(self.steps),
+            "memory": {
+                "peak_memory_bytes": mem.peak_memory_bytes,
+                "memory_source": mem.memory_source,
+                "device_verified": mem.device_verified,
+                "memory_reset_before_run": mem.memory_reset_before_run,
+                "worker_pid": mem.worker_pid,
+            },
+        }
+
+    def uninstall(self) -> None:
+        if self._orig_execute_model is not None:
+            self.worker.execute_model = self._orig_execute_model
+            self._orig_execute_model = None
+        for builder, orig_build in reversed(self._patched_builders):
+            builder.build = orig_build
+        self._patched_builders.clear()
+
+
+def _worker_start_decode_baseline_trace(worker: Any) -> dict[str, Any]:
+    """Top-level picklable worker RPC entrypoint to start KV/timing/memory capture."""
+
+    existing = getattr(worker, _WORKER_TRACE_SESSION_ATTR, None)
+    if existing is not None:
+        existing.uninstall()
+    session = _WorkerDecodeTraceSession(worker)
+    session.install()
+    setattr(worker, _WORKER_TRACE_SESSION_ATTR, session)
+    return {
+        "worker_pid": os.getpid(),
+        "memory_reset_before_run": session.memory_reset_before_run,
+        "timing_synchronized": session._sync_fn is not None,
+    }
+
+
+def _worker_pop_decode_baseline_steps(worker: Any) -> list[dict[str, Any]]:
+    """Top-level picklable worker RPC entrypoint to pop newly recorded step traces."""
+
+    session = getattr(worker, _WORKER_TRACE_SESSION_ATTR, None)
+    if session is None:
+        raise RuntimeError("no active decode baseline trace session on worker")
+    return session.pop_steps()
+
+
+def _worker_finish_decode_baseline_trace(worker: Any) -> dict[str, Any]:
+    """Top-level picklable worker RPC entrypoint to stop capture and return traces + memory."""
+
+    session = getattr(worker, _WORKER_TRACE_SESSION_ATTR, None)
+    if session is None:
+        raise RuntimeError("no active decode baseline trace session on worker")
+    try:
+        return session.finish()
+    finally:
+        if getattr(worker, _WORKER_TRACE_SESSION_ATTR, None) is session:
+            delattr(worker, _WORKER_TRACE_SESSION_ATTR)
+
+
+class VllmAscendDecodeBaselineWorkerExtension:
+    """Optional vLLM ``worker_extension_cls`` exposing string-RPC trace methods.
+
+    Useful when vLLM V1 multiprocessing disables callable ``collective_rpc``
+    (``VLLM_ALLOW_INSECURE_SERIALIZATION=0``).
+    """
+
+    def rlk_start_decode_baseline_trace(self) -> dict[str, Any]:
+        return _worker_start_decode_baseline_trace(self)
+
+    def rlk_pop_decode_baseline_steps(self) -> list[dict[str, Any]]:
+        return _worker_pop_decode_baseline_steps(self)
+
+    def rlk_finish_decode_baseline_trace(self) -> dict[str, Any]:
+        return _worker_finish_decode_baseline_trace(self)
+
+
+def _discover_in_process_worker(llm: Any) -> Any | None:
+    candidates = [
+        getattr(llm, "worker", None),
+        getattr(llm, "driver_worker", None),
+    ]
+    engine = getattr(llm, "llm_engine", llm)
+    model_executor = getattr(engine, "model_executor", None)
+    if model_executor is not None:
+        candidates.append(getattr(model_executor, "driver_worker", None))
+    engine_core_client = getattr(engine, "engine_core", None)
+    inner_core = getattr(engine_core_client, "engine_core", engine_core_client)
+    core_executor = getattr(inner_core, "model_executor", None)
+    if core_executor is not None:
+        candidates.append(getattr(core_executor, "driver_worker", None))
+    for candidate in candidates:
+        if candidate is not None and callable(getattr(candidate, "execute_model", None)):
+            return candidate
+    return None
+
+
+class _WorkerTraceRPCClient:
+    """Dispatch trace start/pop/finish to the single TP=1/EP=1 vLLM worker."""
+
+    def __init__(self, llm: Any, worker: Any | None = None) -> None:
+        self._worker = worker
+        self._collective_rpc: Callable[..., Any] | None = None
+        self._use_extension_method_names: bool = False
+
+        if self._worker is None:
+            rpc = getattr(llm, "collective_rpc", None)
+            if not callable(rpc):
+                engine = getattr(llm, "llm_engine", None)
+                rpc = getattr(engine, "collective_rpc", None)
+            if callable(rpc):
+                self._collective_rpc = rpc
+            else:
+                self._worker = _discover_in_process_worker(llm)
+
+        if self._worker is None and self._collective_rpc is None:
+            raise RuntimeError(
+                "cannot attach worker KV/memory collector: vLLM engine exposes neither "
+                "collective_rpc(...) nor an in-process worker with execute_model(...)"
+            )
+
+    def _unwrap_single_rank(self, result: Any) -> Any:
+        if isinstance(result, list):
+            if len(result) != 1:
+                raise RuntimeError(
+                    "ordinary Ascend MoE decode baseline requires exactly 1 worker "
+                    f"(TP=1/EP=1), got {len(result)} worker RPC results"
+                )
+            return result[0]
+        return result
+
+    def _call(self, fn: Callable[[Any], Any], method_name: str) -> Any:
+        if self._worker is not None:
+            return fn(self._worker)
+        assert self._collective_rpc is not None
+        if self._use_extension_method_names:
+            raw = self._collective_rpc(method_name)
+            return self._unwrap_single_rank(raw)
+        try:
+            raw = self._collective_rpc(fn)
+        except Exception as primary_exc:
+            try:
+                raw = self._collective_rpc(method_name)
+            except Exception as fallback_exc:
+                raise RuntimeError(
+                    "worker collective_rpc failed for decode baseline trace collector "
+                    f"(callable error: {primary_exc}; extension method error: {fallback_exc}). "
+                    "Either enable VLLM_ALLOW_INSECURE_SERIALIZATION=1 / "
+                    "VLLM_ENABLE_V1_MULTIPROCESSING=0, or pass "
+                    "worker_extension_cls="
+                    "'rl_engine.integrations.engines.rollout.vllm.moe_decode_baseline."
+                    "VllmAscendDecodeBaselineWorkerExtension'."
+                ) from fallback_exc
+            self._use_extension_method_names = True
+            return self._unwrap_single_rank(raw)
+        return self._unwrap_single_rank(raw)
+
+    def start(self) -> dict[str, Any]:
+        return dict(
+            self._call(_worker_start_decode_baseline_trace, "rlk_start_decode_baseline_trace")
+        )
+
+    def pop_steps(self) -> list[dict[str, Any]]:
+        raw = self._call(_worker_pop_decode_baseline_steps, "rlk_pop_decode_baseline_steps")
+        return list(raw)
+
+    def finish(self) -> dict[str, Any]:
+        return dict(
+            self._call(_worker_finish_decode_baseline_trace, "rlk_finish_decode_baseline_trace")
+        )
+
+
+def _deserialize_worker_step_trace(
+    step_index: int, payload: Mapping[str, Any]
+) -> WorkerKVStepTrace:
+    req_ids = tuple(str(r) for r in payload["request_ids"])
+    bt = torch.tensor(payload["block_tables"], dtype=torch.int32)
+    padded = payload.get("padded_seq_len_upper_bound")
+    slot_map = payload.get("slot_mapping")
+    kv_state = PagedKVStepState(
+        phase=str(payload["phase"]),
+        block_tables=bt,
+        actual_seq_lens=tuple(int(v) for v in payload["actual_seq_lens"]),
+        query_lens=tuple(int(v) for v in payload["query_lens"]),
+        cache_positions=tuple(int(v) for v in payload["cache_positions"]),
+        block_size=int(payload["block_size"]),
+        num_blocks=int(payload["num_blocks"]),
+        padded_seq_len_upper_bound=(
+            tuple(int(v) for v in padded) if padded is not None else None
+        ),
+        request_ids=req_ids,
+        slot_mapping=tuple(int(v) for v in slot_map) if slot_map is not None else None,
+    )
+    return WorkerKVStepTrace(
+        step_index=step_index,
+        request_ids=req_ids,
+        kv_state=kv_state,
+        step_time_ms=float(payload.get("step_time_ms", 0.0)),
+        timing_synchronized=bool(payload.get("timing_synchronized", False)),
+    )
+
+
+def _deserialize_worker_memory(payload: Mapping[str, Any] | None) -> WorkerMemorySnapshot:
+    if not isinstance(payload, Mapping):
+        return WorkerMemorySnapshot(
+            peak_memory_bytes=None,
+            memory_source="worker_memory_unverified",
+            device_verified=False,
+            memory_reset_before_run=False,
+            worker_pid=None,
+        )
+    raw_peak = payload.get("peak_memory_bytes")
+    raw_pid = payload.get("worker_pid")
+    return WorkerMemorySnapshot(
+        peak_memory_bytes=int(raw_peak) if raw_peak is not None else None,
+        memory_source=str(payload.get("memory_source", "worker_memory_unverified")),
+        device_verified=bool(payload.get("device_verified", False)),
+        memory_reset_before_run=bool(payload.get("memory_reset_before_run", False)),
+        worker_pid=int(raw_pid) if raw_pid is not None else None,
+    )
+
+
+def _align_worker_step_to_request_ids(
+    trace: WorkerKVStepTrace,
+    expected_request_ids: Sequence[str],
+) -> WorkerKVStepTrace:
+    """Verify exact request-ID membership and reorder step metadata to prompt order."""
+
+    expected = tuple(str(r) for r in expected_request_ids)
+    actual = trace.request_ids
+    if len(actual) != len(expected) or set(actual) != set(expected):
+        raise RuntimeError(
+            f"step {trace.step_index} worker request_ids={actual!r} do not match "
+            f"persistent request_ids={expected!r}"
+        )
+    if actual == expected:
+        return trace
+
+    index_by_id = {rid: idx for idx, rid in enumerate(actual)}
+    order = [index_by_id[rid] for rid in expected]
+    kv = trace.kv_state
+    reordered_bt = kv.block_tables.index_select(0, torch.tensor(order, dtype=torch.long))
+    reordered_slot_mapping: tuple[int, ...] | None = None
+    if kv.slot_mapping is not None:
+        starts: list[int] = [0]
+        for q_len in kv.query_lens:
+            starts.append(starts[-1] + int(q_len))
+        aligned_slots: list[int] = []
+        for idx in order:
+            aligned_slots.extend(kv.slot_mapping[starts[idx] : starts[idx + 1]])
+        reordered_slot_mapping = tuple(aligned_slots)
+
+    aligned_kv = PagedKVStepState(
+        phase=kv.phase,
+        block_tables=reordered_bt,
+        actual_seq_lens=tuple(kv.actual_seq_lens[i] for i in order),
+        query_lens=tuple(kv.query_lens[i] for i in order),
+        cache_positions=tuple(kv.cache_positions[i] for i in order),
+        block_size=kv.block_size,
+        num_blocks=kv.num_blocks,
+        padded_seq_len_upper_bound=(
+            tuple(kv.padded_seq_len_upper_bound[i] for i in order)
+            if kv.padded_seq_len_upper_bound is not None
+            else None
+        ),
+        request_ids=expected,
+        slot_mapping=reordered_slot_mapping,
+    )
+    return WorkerKVStepTrace(
+        step_index=trace.step_index,
+        request_ids=expected,
+        kv_state=aligned_kv,
+        step_time_ms=trace.step_time_ms,
+        timing_synchronized=trace.timing_synchronized,
+    )
+
+
+def _extract_vllm_token_and_logprob_at(request_output: Any, token_index: int) -> tuple[int, float]:
     outputs = getattr(request_output, "outputs", None)
     if not outputs:
         raise RuntimeError("vLLM RequestOutput is missing completion outputs")
     completion = outputs[0]
     token_ids = getattr(completion, "token_ids", None)
-    if not token_ids:
-        raise RuntimeError("vLLM CompletionOutput produced zero tokens for 1-token step")
-    tok = int(token_ids[0])
+    if token_ids is None or len(token_ids) <= token_index:
+        raise RuntimeError(
+            f"vLLM CompletionOutput has {0 if token_ids is None else len(token_ids)} tokens, "
+            f"needed index {token_index}"
+        )
+    tok = int(token_ids[token_index])
     logprobs_seq = getattr(completion, "logprobs", None)
-    if not logprobs_seq or not isinstance(logprobs_seq[0], Mapping):
+    if (
+        logprobs_seq is None
+        or len(logprobs_seq) <= token_index
+        or not isinstance(logprobs_seq[token_index], Mapping)
+    ):
         raise RuntimeError(
             "vLLM CompletionOutput is missing target logprobs (expected SamplingParams(logprobs=1))"
         )
-    entry = logprobs_seq[0].get(tok)
+    entry = logprobs_seq[token_index].get(tok)
     if entry is None:
-        raise RuntimeError(f"vLLM logprobs map is missing generated token_id={tok}")
+        raise RuntimeError(
+            f"vLLM logprobs map at step {token_index} is missing generated token_id={tok}"
+        )
     raw_lp = entry.logprob if hasattr(entry, "logprob") else entry
     return tok, float(raw_lp)
+
+
+def _extract_vllm_request_tokens_and_logprobs(
+    request_output: Any,
+    expected_tokens: int,
+) -> tuple[str, tuple[int, ...], tuple[float, ...]]:
+    req_id = getattr(request_output, "request_id", None)
+    if req_id is None or not str(req_id).strip():
+        raise RuntimeError("vLLM RequestOutput is missing non-empty request_id")
+    outputs = getattr(request_output, "outputs", None)
+    if not outputs:
+        raise RuntimeError(f"vLLM RequestOutput {req_id!r} is missing completion outputs")
+    completion = outputs[0]
+    token_ids = getattr(completion, "token_ids", None)
+    if token_ids is None or len(token_ids) != expected_tokens:
+        raise RuntimeError(
+            f"vLLM request {req_id!r} produced "
+            f"{0 if token_ids is None else len(token_ids)} tokens, "
+            f"expected max_new_tokens={expected_tokens} (check ignore_eos=True)"
+        )
+    tokens: list[int] = []
+    logprobs: list[float] = []
+    for idx in range(expected_tokens):
+        tok, lp = _extract_vllm_token_and_logprob_at(request_output, idx)
+        if not math.isfinite(lp):
+            raise RuntimeError(
+                f"non-finite target logprob for request {req_id!r} step={idx}: {lp}"
+            )
+        tokens.append(tok)
+        logprobs.append(lp)
+    return str(req_id), tuple(tokens), tuple(logprobs)
 
 
 def _default_vllm_sampling_params(config: OrdinaryMoEDecodeConfig) -> Any:
     from vllm import SamplingParams
 
     return SamplingParams(
-        max_tokens=1,
+        max_tokens=config.max_new_tokens,
         temperature=config.temperature,
         top_p=config.top_p,
         top_k=config.top_k,
         logprobs=1,
         seed=config.seed,
+        ignore_eos=True,
     )
 
 
+def _validate_vllm_sampling_params(params: Any, config: OrdinaryMoEDecodeConfig) -> None:
+    raw_max_tokens = (
+        params.get("max_tokens")
+        if isinstance(params, Mapping)
+        else getattr(params, "max_tokens", None)
+    )
+    if raw_max_tokens is not None and int(raw_max_tokens) != config.max_new_tokens:
+        raise ValueError(
+            f"ordinary decode baseline requires a single multi-token request with "
+            f"max_tokens={config.max_new_tokens}, got max_tokens={raw_max_tokens}"
+        )
+
+
+def _add_request_to_engine(
+    engine: Any,
+    request_id: str,
+    prompt_token_ids: Sequence[int],
+    params: Any,
+) -> None:
+    prompt_payload = {"prompt_token_ids": [int(tok) for tok in prompt_token_ids]}
+    try:
+        engine.add_request(request_id, prompt_payload, params)
+    except TypeError:
+        engine.add_request(request_id=request_id, prompt=prompt_payload, params=params)
+
+
 def build_vllm_ordinary_decode_step_fn(
-    llm: Any,
+    llm_engine: Any,
     config: OrdinaryMoEDecodeConfig,
     *,
-    kv_state_extractor: Callable[[Any, str, int, Sequence[int], Sequence[int]], PagedKVStepState],
+    worker: Any | None = None,
     sampling_params_factory: Callable[[OrdinaryMoEDecodeConfig], Any] | None = None,
+    request_id_prefix: str = "moe-decode-baseline",
 ) -> Callable[[str, int, Sequence[Sequence[int]]], DecodeStepOutput]:
-    """Build a single-rank vLLM eager ``step_fn`` for ``run_ordinary_moe_decode_baseline``.
+    """Build a persistent-request ``step_fn`` over a vLLM ``LLMEngine`` + worker hook.
 
-    Drives ``llm.generate(..., sampling_params=SamplingParams(max_tokens=1, logprobs=1))``
-    step by step while tracking the running token prefix per request, extracting
-    real generated tokens and target logprobs from vLLM, and delegating live
-    paged KV metadata capture to ``kv_state_extractor``.
+    Submits each prompt **once** during prefill with ``max_tokens=config.max_new_tokens``
+    and advances the exact same ``request_id``s via ``llm_engine.step()`` on every
+    subsequent decode step, reading live per-step KV metadata directly from the
+    executing worker.
     """
+
+    if not callable(getattr(llm_engine, "add_request", None)) or not callable(
+        getattr(llm_engine, "step", None)
+    ):
+        raise TypeError(
+            "build_vllm_ordinary_decode_step_fn requires a vLLM LLMEngine exposing "
+            "add_request(...) and step(...); for vllm.LLM use "
+            "run_vllm_ordinary_moe_decode_baseline(...) instead of repeated generate(max_tokens=1)"
+        )
 
     make_params = (
         sampling_params_factory
         if sampling_params_factory is not None
         else _default_vllm_sampling_params
     )
-    running_prefixes: list[list[int]] = []
+    rpc = _WorkerTraceRPCClient(llm_engine, worker=worker)
+    active_request_ids: list[str] = []
+    session_started = False
+    last_memory_snapshot: list[WorkerMemorySnapshot] = []
+
+    def _finish() -> WorkerMemorySnapshot:
+        nonlocal session_started
+        if not session_started:
+            return (
+                last_memory_snapshot[-1]
+                if last_memory_snapshot
+                else WorkerMemorySnapshot(
+                    peak_memory_bytes=None,
+                    memory_source="worker_memory_unverified",
+                    device_verified=False,
+                    memory_reset_before_run=False,
+                    worker_pid=None,
+                )
+            )
+        session_started = False
+        result = rpc.finish()
+        snap = _deserialize_worker_memory(result.get("memory"))
+        last_memory_snapshot.clear()
+        last_memory_snapshot.append(snap)
+        return snap
 
     def step_fn(
         phase: str,
         step_idx: int,
         step_inputs: Sequence[Sequence[int]],
     ) -> DecodeStepOutput:
+        nonlocal session_started
         if phase == "prefill":
-            running_prefixes.clear()
-            for seq in step_inputs:
-                running_prefixes.append([int(tok) for tok in seq])
-        else:
-            if len(step_inputs) != len(running_prefixes):
-                raise ValueError("decode step_inputs batch size does not match prefill batch size")
+            if session_started:
+                _finish()
+            active_request_ids.clear()
+            params = make_params(config)
+            _validate_vllm_sampling_params(params, config)
+            rpc.start()
+            session_started = True
             for req_idx, seq in enumerate(step_inputs):
+                req_id = f"{request_id_prefix}-{req_idx}"
+                active_request_ids.append(req_id)
+                _add_request_to_engine(llm_engine, req_id, seq, params)
+        else:
+            if not session_started or len(step_inputs) != len(active_request_ids):
+                raise ValueError(
+                    "decode step requires an active prefilled batch of matching size"
+                )
+            for seq in step_inputs:
                 if len(seq) != 1:
                     raise ValueError(
                         f"ordinary decode step expects 1 token per request, got {len(seq)}"
                     )
-                running_prefixes[req_idx].append(int(seq[0]))
 
-        prompts = [{"prompt_token_ids": list(prefix)} for prefix in running_prefixes]
-        params = make_params(config)
-        request_outputs = llm.generate(prompts, sampling_params=params, use_tqdm=False)
-        if len(request_outputs) != len(running_prefixes):
+        step_outputs = llm_engine.step()
+        worker_steps = rpc.pop_steps()
+        if len(worker_steps) != 1:
             raise RuntimeError(
-                f"vLLM returned {len(request_outputs)} outputs for {len(running_prefixes)} requests"
+                f"expected exactly 1 worker execute_model step for engine step {step_idx}, "
+                f"captured {len(worker_steps)}"
             )
+        trace = _align_worker_step_to_request_ids(
+            _deserialize_worker_step_trace(step_idx, worker_steps[0]),
+            active_request_ids,
+        )
 
+        by_req_id = {str(getattr(out, "request_id", "")): out for out in step_outputs}
         tokens: list[int] = []
         logprobs: list[float] = []
-        for req_out in request_outputs:
-            tok, lp = _extract_vllm_step_token_and_logprob(req_out)
+        for req_id in active_request_ids:
+            req_out = by_req_id.get(req_id)
+            if req_out is None:
+                raise RuntimeError(
+                    f"LLMEngine.step() at step {step_idx} did not emit output for {req_id!r}"
+                )
+            tok, lp = _extract_vllm_token_and_logprob_at(req_out, step_idx)
             tokens.append(tok)
             logprobs.append(lp)
 
-        query_lens = [len(seq) for seq in step_inputs]
-        actual_seq_lens = [len(prefix) for prefix in running_prefixes]
-        kv_state = kv_state_extractor(llm, phase, step_idx, query_lens, actual_seq_lens)
+        if step_idx == config.max_new_tokens - 1:
+            _finish()
+
         return DecodeStepOutput(
             token_ids=tuple(tokens),
             target_logprobs=tuple(logprobs),
-            kv_state=kv_state,
+            kv_state=trace.kv_state,
         )
 
+    def _memory_probe() -> tuple[int | None, str, bool]:
+        snap = _finish()
+        return snap.peak_memory_bytes, snap.memory_source, snap.device_verified
+
+    step_fn.finish = _finish  # type: ignore[attr-defined]
+    step_fn.close = _finish  # type: ignore[attr-defined]
+    step_fn.memory_probe = _memory_probe  # type: ignore[attr-defined]
     return step_fn
+
+
+def _drive_vllm_persistent_requests(
+    llm: Any,
+    prompts: tuple[tuple[int, ...], ...],
+    params: Any,
+    *,
+    request_id_prefix: str = "moe-decode-baseline",
+) -> list[Any]:
+    """Execute one persistent multi-token generation over ``vllm.LLM`` or ``LLMEngine``."""
+
+    generate_fn = getattr(llm, "generate", None)
+    if callable(generate_fn):
+        prompt_dicts = [{"prompt_token_ids": list(seq)} for seq in prompts]
+        try:
+            outputs = generate_fn(prompt_dicts, sampling_params=params, use_tqdm=False)
+        except TypeError:
+            outputs = generate_fn(prompt_dicts, sampling_params=params)
+        return list(outputs)
+
+    add_request_fn = getattr(llm, "add_request", None)
+    step_fn = getattr(llm, "step", None)
+    has_unfinished_fn = getattr(llm, "has_unfinished_requests", None)
+    if callable(add_request_fn) and callable(step_fn) and callable(has_unfinished_fn):
+        req_ids = [f"{request_id_prefix}-{idx}" for idx in range(len(prompts))]
+        for req_id, seq in zip(req_ids, prompts, strict=True):
+            _add_request_to_engine(llm, req_id, seq, params)
+        finished_by_id: dict[str, Any] = {}
+        while has_unfinished_fn():
+            for out in step_fn():
+                rid = str(getattr(out, "request_id", ""))
+                if getattr(out, "finished", False) or rid in req_ids:
+                    finished_by_id[rid] = out
+        missing = [rid for rid in req_ids if rid not in finished_by_id]
+        if missing:
+            raise RuntimeError(f"vLLM LLMEngine finished without outputs for {missing!r}")
+        return [finished_by_id[rid] for rid in req_ids]
+
+    raise TypeError(
+        "vLLM entrypoint expects an LLM exposing generate(...) or an LLMEngine exposing "
+        "add_request(...), step(...), and has_unfinished_requests()"
+    )
 
 
 def run_vllm_ordinary_moe_decode_baseline(
@@ -868,33 +2072,188 @@ def run_vllm_ordinary_moe_decode_baseline(
     config: OrdinaryMoEDecodeConfig,
     prompt_token_ids: Sequence[Sequence[int]],
     *,
-    kv_state_extractor: Callable[[Any, str, int, Sequence[int], Sequence[int]], PagedKVStepState],
+    worker: Any | None = None,
     integration: VllmIntegration | None = None,
     model: Any | None = None,
     projection_counter: ProjectionExecutionCounter | None = None,
     sampling_params_factory: Callable[[OrdinaryMoEDecodeConfig], Any] | None = None,
     memory_probe: Callable[[], tuple[int | None, str, bool]] | None = None,
-    sync_device: Callable[[], None] | None = None,
-    reset_peak_memory: Callable[[], None] | None = None,
 ) -> OrdinaryMoEDecodeBaselineReport:
-    """Single-rank eager vLLM-Ascend entrypoint producing the Task 47 baseline report."""
+    """Single-rank vLLM-Ascend entrypoint producing the Task 47 baseline report.
 
-    step_fn = build_vllm_ordinary_decode_step_fn(
-        llm,
-        config,
-        kv_state_extractor=kv_state_extractor,
-        sampling_params_factory=sampling_params_factory,
+    Submits each prompt **once** with ``max_tokens=config.max_new_tokens`` so a
+    single persistent ``request_id`` executes 1 prefill step followed by
+    ``max_new_tokens - 1`` single-token KV-cached decode steps. Live paged KV
+    metadata, device-synchronized per-step timings, and peak NPU memory are
+    captured inside the worker process executing the model and verified on the
+    driver against expected lengths, positions, and request-ID continuity.
+    """
+
+    if not prompt_token_ids:
+        raise ValueError("prompt_token_ids must contain at least one request")
+    prompts = tuple(tuple(int(tok) for tok in seq) for seq in prompt_token_ids)
+    for req_idx, seq in enumerate(prompts):
+        if not seq:
+            raise ValueError(f"prompt_token_ids[{req_idx}] must be non-empty")
+    batch_size = len(prompts)
+    prompt_lengths = tuple(len(seq) for seq in prompts)
+
+    make_params = (
+        sampling_params_factory
+        if sampling_params_factory is not None
+        else _default_vllm_sampling_params
     )
-    return run_ordinary_moe_decode_baseline(
-        config,
-        prompt_token_ids,
-        step_fn,
-        integration=integration,
-        model=model,
-        projection_counter=projection_counter,
-        memory_probe=memory_probe,
-        sync_device=sync_device,
-        reset_peak_memory=reset_peak_memory,
+    params = make_params(config)
+    _validate_vllm_sampling_params(params, config)
+
+    rpc = _WorkerTraceRPCClient(llm, worker=worker)
+    rpc.start()
+    worker_result: dict[str, Any] | None = None
+    try:
+        request_outputs = _drive_vllm_persistent_requests(llm, prompts, params)
+    finally:
+        worker_result = rpc.finish()
+
+    if len(request_outputs) != batch_size:
+        raise RuntimeError(
+            f"vLLM returned {len(request_outputs)} outputs for {batch_size} requests"
+        )
+
+    request_ids_list: list[str] = []
+    generated_per_req: list[tuple[int, ...]] = []
+    logprobs_per_req: list[tuple[float, ...]] = []
+    for req_out in request_outputs:
+        rid, toks, lps = _extract_vllm_request_tokens_and_logprobs(req_out, config.max_new_tokens)
+        request_ids_list.append(rid)
+        generated_per_req.append(toks)
+        logprobs_per_req.append(lps)
+    expected_request_ids = tuple(request_ids_list)
+    if len(set(expected_request_ids)) != batch_size:
+        raise RuntimeError(f"vLLM returned duplicate request_ids: {expected_request_ids!r}")
+
+    assert worker_result is not None
+    raw_steps = list(worker_result.get("steps", ()))
+    if len(raw_steps) != config.max_new_tokens:
+        raise RuntimeError(
+            f"expected exactly {config.max_new_tokens} worker execute_model steps "
+            f"(1 prefill + {config.max_new_tokens - 1} decode), captured {len(raw_steps)}"
+        )
+
+    prev_seq_lens = [0] * batch_size
+    records: list[DecodeStepRecord] = []
+    prefill_time_ms = 0.0
+    decode_time_ms = 0.0
+    all_steps_synchronized = True
+
+    for step_idx, raw_step in enumerate(raw_steps):
+        expected_phase = "prefill" if step_idx == 0 else "decode"
+        trace = _align_worker_step_to_request_ids(
+            _deserialize_worker_step_trace(step_idx, raw_step),
+            expected_request_ids,
+        )
+        kv_state = trace.kv_state
+        if kv_state.phase != expected_phase:
+            raise ValueError(
+                f"step {step_idx} worker observed phase={kv_state.phase!r}, "
+                f"expected {expected_phase!r}"
+            )
+        if kv_state.block_size != config.block_size:
+            raise ValueError(
+                f"step {step_idx} kv_state.block_size={kv_state.block_size} != "
+                f"config.block_size={config.block_size}"
+            )
+        expected_q_lens = prompt_lengths if step_idx == 0 else tuple(1 for _ in range(batch_size))
+        validate_paged_kv_step(
+            kv_state,
+            expected_prev_seq_lens=prev_seq_lens,
+            expected_query_lens=expected_q_lens,
+            expected_request_ids=expected_request_ids,
+            graph_mode=config.graph_mode,
+        )
+
+        step_tokens = tuple(generated_per_req[i][step_idx] for i in range(batch_size))
+        step_logprobs = tuple(logprobs_per_req[i][step_idx] for i in range(batch_size))
+        for i in range(batch_size):
+            prev_seq_lens[i] = int(kv_state.actual_seq_lens[i])
+
+        if expected_phase == "prefill":
+            prefill_time_ms += trace.step_time_ms
+        else:
+            decode_time_ms += trace.step_time_ms
+        if not trace.timing_synchronized:
+            all_steps_synchronized = False
+
+        records.append(
+            DecodeStepRecord(
+                step_index=step_idx,
+                phase=expected_phase,
+                token_ids=step_tokens,
+                target_logprobs=step_logprobs,
+                cache_positions=kv_state.cache_positions,
+                actual_seq_lens=kv_state.actual_seq_lens,
+                step_time_ms=trace.step_time_ms,
+                request_ids=expected_request_ids,
+                query_lens=kv_state.query_lens,
+            )
+        )
+
+    hook_summary: dict[str, Any] = {}
+    if integration is not None:
+        hook_summary = assert_qwen_moe_rollout_hooks_active(integration, model=model)
+
+    projection_counts: dict[str, int] = {}
+    if projection_counter is not None:
+        projection_counts = projection_counter.assert_executed()
+
+    worker_mem = _deserialize_worker_memory(worker_result.get("memory"))
+    if memory_probe is not None:
+        peak_mem, mem_source, device_verified = memory_probe()
+        mem_reset_done = worker_mem.memory_reset_before_run
+        worker_pid = worker_mem.worker_pid
+    else:
+        peak_mem = worker_mem.peak_memory_bytes
+        mem_source = worker_mem.memory_source
+        device_verified = worker_mem.device_verified
+        mem_reset_done = worker_mem.memory_reset_before_run
+        worker_pid = worker_mem.worker_pid
+
+    total_time_ms = prefill_time_ms + decode_time_ms
+    prefill_tokens = sum(prompt_lengths)
+    decode_tokens = batch_size * max(0, config.max_new_tokens - 1)
+    prefill_tps = (
+        (prefill_tokens / (prefill_time_ms / 1000.0)) if prefill_time_ms > 0.0 else 0.0
+    )
+    decode_tps = (
+        (decode_tokens / (decode_time_ms / 1000.0)) if decode_time_ms > 0.0 else 0.0
+    )
+
+    perf = BaselinePerformanceRecord(
+        prefill_time_ms=prefill_time_ms,
+        decode_time_ms=decode_time_ms,
+        total_time_ms=total_time_ms,
+        prefill_tokens=prefill_tokens,
+        decode_tokens=decode_tokens,
+        prefill_tokens_per_s=prefill_tps,
+        decode_tokens_per_s=decode_tps,
+        peak_memory_bytes=peak_mem,
+        memory_source=mem_source,
+        device_verified=device_verified,
+        timing_synchronized=all_steps_synchronized and bool(records),
+        memory_reset_before_run=mem_reset_done,
+        worker_pid=worker_pid,
+    )
+
+    return OrdinaryMoEDecodeBaselineReport(
+        schema_version=BASELINE_SCHEMA_VERSION,
+        config=config,
+        prompt_lengths=prompt_lengths,
+        generated_token_ids=tuple(generated_per_req),
+        target_logprobs=tuple(logprobs_per_req),
+        steps=tuple(records),
+        performance=perf,
+        projection_counts=projection_counts,
+        hook_summary=hook_summary,
+        request_ids=expected_request_ids,
     )
 
 
@@ -907,6 +2266,9 @@ __all__ = [
     "OrdinaryMoEDecodeConfig",
     "PagedKVStepState",
     "ProjectionExecutionCounter",
+    "VllmAscendDecodeBaselineWorkerExtension",
+    "WorkerKVStepTrace",
+    "WorkerMemorySnapshot",
     "build_vllm_ordinary_decode_step_fn",
     "compare_decode_reports_bitwise",
     "gather_paged_kv_exact",

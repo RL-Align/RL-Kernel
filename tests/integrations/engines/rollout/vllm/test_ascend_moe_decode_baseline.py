@@ -23,6 +23,8 @@ from rl_engine.integrations.engines.rollout.vllm.moe_decode_baseline import (
     OrdinaryMoEDecodeConfig,
     PagedKVStepState,
     ProjectionExecutionCounter,
+    VllmAscendDecodeBaselineWorkerExtension,
+    build_vllm_ordinary_decode_step_fn,
     compare_decode_reports_bitwise,
     gather_paged_kv_exact,
     run_ordinary_moe_decode_baseline,
@@ -541,53 +543,628 @@ def test_runner_synchronizes_device_timing_and_resets_peak_memory():
     assert report.performance.device_verified is True
 
 
-def test_run_vllm_ordinary_moe_decode_baseline_consumes_vllm_outputs():
-    seen_prompts: list[list[int]] = []
+class _FakeBlockTable:
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self._cpu = tensor
 
-    class FakeLLM:
-        def generate(self, prompts, *, sampling_params, use_tqdm=False):
-            del use_tqdm
-            assert sampling_params["max_tokens"] == 1
-            assert sampling_params["logprobs"] == 1
-            out = []
-            for p in prompts:
-                seq = list(p["prompt_token_ids"])
-                seen_prompts.append(seq)
-                next_tok = (seq[-1] + 1) % 32
-                lp_val = -0.1 * len(seq)
-                comp = SimpleNamespace(
-                    token_ids=[next_tok],
-                    logprobs=[{next_tok: SimpleNamespace(logprob=lp_val)}],
-                )
-                out.append(SimpleNamespace(outputs=[comp]))
-            return out
+    def get_cpu_tensor(self) -> torch.Tensor:
+        return self._cpu
 
-    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
 
-    def kv_extractor(_llm, phase: str, _step_idx: int, q_lens, actual_lens):
-        return PagedKVStepState(
-            phase=phase,
-            block_tables=torch.tensor([[0, 1, 2]], dtype=torch.int32),
-            actual_seq_lens=tuple(actual_lens),
-            query_lens=tuple(q_lens),
-            cache_positions=tuple(a - 1 for a in actual_lens),
-            block_size=2,
-            num_blocks=4,
+class _FakeAttnMetadataBuilder:
+    def build(self, common_prefix_len: int, common_attn_metadata, fast_build: bool = False):
+        del common_prefix_len, fast_build
+        return SimpleNamespace(
+            block_tables=common_attn_metadata.block_table_tensor.clone(),
+            query_start_loc_cpu=common_attn_metadata.query_start_loc_cpu.clone(),
+            seq_lens_cpu=common_attn_metadata.seq_lens_cpu.clone(),
+            seq_lens_cpu_upper_bound=common_attn_metadata.seq_lens_cpu_upper_bound,
+            slot_mapping=common_attn_metadata.slot_mapping.clone(),
+            num_actual_tokens=int(common_attn_metadata.query_start_loc_cpu[-1].item()),
+            num_decodes=common_attn_metadata.num_decodes,
         )
 
+
+class _FakeVllmV1Worker(VllmAscendDecodeBaselineWorkerExtension):
+    """Minimal vLLM V1 worker simulating live KV pages, positions, and slot_mapping."""
+
+    def __init__(
+        self,
+        *,
+        block_size: int = 2,
+        num_blocks: int = 16,
+        position_drift_on_decode: int = 0,
+        corrupt_slot_on_decode: bool = False,
+        static_pad_upper_bound: int | None = None,
+    ) -> None:
+        self.block_size = block_size
+        self.num_blocks = num_blocks
+        self.position_drift_on_decode = position_drift_on_decode
+        self.corrupt_slot_on_decode = corrupt_slot_on_decode
+        self.static_pad_upper_bound = static_pad_upper_bound
+        self.vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=block_size, num_gpu_blocks=num_blocks)
+        )
+        self._next_page = 0
+        self._req_pages: dict[str, list[int]] = {}
+        self._req_len: dict[str, int] = {}
+        self._builder = _FakeAttnMetadataBuilder()
+        self.model_runner = SimpleNamespace(
+            vllm_config=self.vllm_config,
+            attn_metadata_builder=self._builder,
+            input_batch=SimpleNamespace(req_ids=[], req_id_to_index={}, block_table=None),
+            positions_cpu=None,
+            last_attn_metadata=None,
+        )
+        self.executed_steps: list[dict[str, object]] = []
+
+    def _ensure_pages(self, req_id: str, total_len: int) -> list[int]:
+        pages = self._req_pages.setdefault(req_id, [])
+        needed = (total_len + self.block_size - 1) // self.block_size
+        while len(pages) < needed:
+            pages.append(self._next_page)
+            self._next_page += 1
+        return pages
+
+    def execute_model(self, scheduler_output):
+        if getattr(scheduler_output, "total_num_scheduled_tokens", 0) == 0:
+            return None
+
+        req_ids: list[str] = list(scheduler_output.batch_order)
+        num_sched = scheduler_output.num_scheduled_tokens
+        prev_computed: dict[str, int] = {}
+        for req in getattr(scheduler_output, "scheduled_new_reqs", ()):
+            prev_computed[req.req_id] = int(req.num_computed_tokens)
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is not None:
+            for rid, comp in zip(cached.req_ids, cached.num_computed_tokens, strict=True):
+                prev_computed[rid] = int(comp)
+
+        max_pages = 1
+        seq_lens: list[int] = []
+        starts: list[int] = [0]
+        positions: list[int] = []
+        slots: list[int] = []
+        for rid in req_ids:
+            q_len = int(num_sched[rid])
+            prev_len = int(prev_computed[rid])
+            actual_len = prev_len + q_len
+            pages = self._ensure_pages(rid, actual_len)
+            max_pages = max(max_pages, len(pages))
+            seq_lens.append(actual_len)
+            starts.append(starts[-1] + q_len)
+            is_decode = prev_len > 0
+            for offset in range(q_len):
+                logical_pos = prev_len + offset
+                pos_val = logical_pos + (self.position_drift_on_decode if is_decode else 0)
+                positions.append(pos_val)
+                page_id = pages[logical_pos // self.block_size]
+                phys_slot = page_id * self.block_size + (logical_pos % self.block_size)
+                if self.corrupt_slot_on_decode and is_decode:
+                    phys_slot = 0
+                slots.append(phys_slot)
+            self._req_len[rid] = actual_len
+
+        bt_rows = []
+        for rid in req_ids:
+            pages = self._req_pages[rid]
+            bt_rows.append(pages + [-1] * (max_pages - len(pages)))
+        bt_tensor = torch.tensor(bt_rows, dtype=torch.int32)
+
+        self.model_runner.input_batch.req_ids = list(req_ids)
+        self.model_runner.input_batch.req_id_to_index = {
+            rid: idx for idx, rid in enumerate(req_ids)
+        }
+        self.model_runner.input_batch.block_table = SimpleNamespace(
+            block_tables=[_FakeBlockTable(bt_tensor)]
+        )
+        self.model_runner.positions_cpu = torch.tensor(positions, dtype=torch.int32)
+
+        upper = (
+            torch.tensor([self.static_pad_upper_bound] * len(req_ids), dtype=torch.int32)
+            if self.static_pad_upper_bound is not None
+            else None
+        )
+        common_meta = SimpleNamespace(
+            block_table_tensor=bt_tensor,
+            query_start_loc_cpu=torch.tensor(starts, dtype=torch.int32),
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
+            seq_lens_cpu_upper_bound=upper,
+            slot_mapping=torch.tensor(slots, dtype=torch.int32),
+            num_decodes=sum(1 for rid in req_ids if prev_computed[rid] > 0),
+        )
+        self.model_runner.last_attn_metadata = self._builder.build(0, common_meta)
+        self.executed_steps.append(
+            {"req_ids": tuple(req_ids), "num_scheduled_tokens": dict(num_sched)}
+        )
+        return SimpleNamespace(req_ids=req_ids)
+
+
+class _FakePersistentVllmLLM:
+    """Simulates vLLM V1 LLM.generate running 1 persistent request across N steps."""
+
+    def __init__(
+        self,
+        worker: _FakeVllmV1Worker,
+        *,
+        swap_order_on_step1: bool = False,
+        inject_empty_step: bool = False,
+        block_callable_rpc: bool = False,
+        reopen_request_on_decode: bool = False,
+        fake_prefill_on_decode_same_id: bool = False,
+    ) -> None:
+        self.worker = worker
+        self.swap_order_on_step1 = swap_order_on_step1
+        self.inject_empty_step = inject_empty_step
+        self.block_callable_rpc = block_callable_rpc
+        self.reopen_request_on_decode = reopen_request_on_decode
+        self.fake_prefill_on_decode_same_id = fake_prefill_on_decode_same_id
+        self.generate_calls: list[dict[str, object]] = []
+
+    def collective_rpc(self, method):
+        if callable(method):
+            if self.block_callable_rpc:
+                raise RuntimeError("callable collective_rpc disabled without insecure pickle")
+            return [method(self.worker)]
+        fn = getattr(self.worker, method)
+        return [fn()]
+
+    def generate(self, prompts, *, sampling_params, use_tqdm=False):
+        del use_tqdm
+        max_tokens = int(sampling_params["max_tokens"])
+        assert sampling_params["logprobs"] == 1
+        self.generate_calls.append(
+            {
+                "prompts": [list(p["prompt_token_ids"]) for p in prompts],
+                "max_tokens": max_tokens,
+            }
+        )
+        req_ids = [f"req-{idx}" for idx in range(len(prompts))]
+        seqs = [list(p["prompt_token_ids"]) for p in prompts]
+        gen_tokens: list[list[int]] = [[] for _ in prompts]
+        gen_lps: list[list[dict[int, object]]] = [[] for _ in prompts]
+        computed = [0 for _ in prompts]
+
+        for step_idx in range(max_tokens):
+            if self.inject_empty_step and step_idx == 1:
+                self.worker.execute_model(
+                    SimpleNamespace(
+                        total_num_scheduled_tokens=0,
+                        num_scheduled_tokens={},
+                        batch_order=[],
+                    )
+                )
+
+            order = list(range(len(prompts)))
+            if self.swap_order_on_step1 and step_idx == 1 and len(order) > 1:
+                order.reverse()
+
+            if step_idx == 0:
+                sched = SimpleNamespace(
+                    total_num_scheduled_tokens=sum(len(s) for s in seqs),
+                    batch_order=[req_ids[i] for i in order],
+                    num_scheduled_tokens={req_ids[i]: len(seqs[i]) for i in order},
+                    scheduled_new_reqs=[
+                        SimpleNamespace(req_id=req_ids[i], num_computed_tokens=0) for i in order
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+                )
+            elif self.reopen_request_on_decode:
+                new_ids = [f"reopened-{step_idx}-{i}" for i in range(len(prompts))]
+                sched = SimpleNamespace(
+                    total_num_scheduled_tokens=sum(len(seqs[i]) for i in order),
+                    batch_order=[new_ids[i] for i in order],
+                    num_scheduled_tokens={new_ids[i]: len(seqs[i]) for i in order},
+                    scheduled_new_reqs=[
+                        SimpleNamespace(req_id=new_ids[i], num_computed_tokens=0) for i in order
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+                )
+            elif self.fake_prefill_on_decode_same_id:
+                sched = SimpleNamespace(
+                    total_num_scheduled_tokens=sum(len(seqs[i]) for i in order),
+                    batch_order=[req_ids[i] for i in order],
+                    num_scheduled_tokens={req_ids[i]: len(seqs[i]) for i in order},
+                    scheduled_new_reqs=[
+                        SimpleNamespace(req_id=req_ids[i], num_computed_tokens=0) for i in order
+                    ],
+                    scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+                )
+            else:
+                sched = SimpleNamespace(
+                    total_num_scheduled_tokens=len(order),
+                    batch_order=[req_ids[i] for i in order],
+                    num_scheduled_tokens={req_ids[i]: 1 for i in order},
+                    scheduled_new_reqs=[],
+                    scheduled_cached_reqs=SimpleNamespace(
+                        req_ids=[req_ids[i] for i in order],
+                        num_computed_tokens=[computed[i] for i in order],
+                    ),
+                )
+
+            self.worker.execute_model(sched)
+            for i in range(len(prompts)):
+                next_tok = (seqs[i][-1] + 1) % 32
+                lp_val = -0.1 * (len(seqs[i]) + step_idx)
+                gen_tokens[i].append(next_tok)
+                gen_lps[i].append({next_tok: SimpleNamespace(logprob=lp_val)})
+                computed[i] = len(seqs[i]) if step_idx == 0 else computed[i] + 1
+                seqs[i].append(next_tok)
+
+        return [
+            SimpleNamespace(
+                request_id=req_ids[i],
+                outputs=[SimpleNamespace(token_ids=gen_tokens[i], logprobs=gen_lps[i])],
+            )
+            for i in range(len(prompts))
+        ]
+
+
+def _make_dict_params(config: OrdinaryMoEDecodeConfig) -> dict[str, object]:
+    return {
+        "max_tokens": config.max_new_tokens,
+        "temperature": config.temperature,
+        "logprobs": 1,
+        "ignore_eos": True,
+    }
+
+
+def test_run_vllm_persistent_request_captures_real_worker_kv_across_prefill_and_decode():
+    worker = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    orig_execute = worker.execute_model
+    orig_build = worker.model_runner.attn_metadata_builder.build
+    llm = _FakePersistentVllmLLM(worker, swap_order_on_step1=True, inject_empty_step=True)
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
+
     report = run_vllm_ordinary_moe_decode_baseline(
-        FakeLLM(),
+        llm,
         cfg,
-        [(2, 5)],
-        kv_state_extractor=kv_extractor,
-        sampling_params_factory=lambda c: {
-            "max_tokens": 1,
-            "temperature": c.temperature,
-            "logprobs": 1,
-        },
+        [(2, 5, 8), (10, 11)],
+        sampling_params_factory=_make_dict_params,
     )
-    assert seen_prompts == [[2, 5], [2, 5, 6], [2, 5, 6, 7]]
-    assert report.generated_token_ids == ((6, 7, 8),)
-    assert [s.cache_positions[0] for s in report.steps] == [1, 2, 3]
-    assert report.performance.prefill_tokens == 2
-    assert report.performance.decode_tokens == 2
+
+    # Exactly ONE multi-token generate() call, never repeated generate(max_tokens=1).
+    assert len(llm.generate_calls) == 1
+    assert llm.generate_calls[0]["max_tokens"] == 3
+    assert llm.generate_calls[0]["prompts"] == [[2, 5, 8], [10, 11]]
+
+    # Same persistent request IDs continuously across 1 prefill + 2 single-token decode steps.
+    assert report.request_ids == ("req-0", "req-1")
+    assert [s.phase for s in report.steps] == ["prefill", "decode", "decode"]
+    assert [s.request_ids for s in report.steps] == [
+        ("req-0", "req-1"),
+        ("req-0", "req-1"),
+        ("req-0", "req-1"),
+    ]
+    assert [s.query_lens for s in report.steps] == [(3, 2), (1, 1), (1, 1)]
+    assert [s.cache_positions for s in report.steps] == [(2, 1), (3, 2), (4, 3)]
+    assert [s.actual_seq_lens for s in report.steps] == [(3, 2), (4, 3), (5, 4)]
+    assert report.generated_token_ids == ((9, 10, 11), (12, 13, 14))
+    assert report.performance.prefill_tokens == 5
+    assert report.performance.decode_tokens == 4
+    assert report.performance.device_verified is False
+
+    # Worker hooks must be cleanly restored after the run.
+    assert worker.execute_model == orig_execute
+    assert worker.model_runner.attn_metadata_builder.build == orig_build
+    payload = report.to_dict()
+    assert payload["request_ids"] == ["req-0", "req-1"]
+    assert payload["steps"][0]["query_lens"] == [3, 2]
+    assert payload["steps"][1]["query_lens"] == [1, 1]
+
+
+def test_run_vllm_rejects_max_tokens_1_reopened_request_and_repeated_prefill():
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
+
+    # 1. SamplingParams(max_tokens=1) is rejected upfront.
+    worker = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    llm = _FakePersistentVllmLLM(worker)
+    with pytest.raises(ValueError, match="max_tokens=3, got max_tokens=1"):
+        run_vllm_ordinary_moe_decode_baseline(
+            llm,
+            cfg,
+            [(2, 5)],
+            sampling_params_factory=lambda c: {"max_tokens": 1, "logprobs": 1},
+        )
+
+    # 2. Reopening a new request_id on decode steps fails closed.
+    worker_reopen = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    llm_reopen = _FakePersistentVllmLLM(worker_reopen, reopen_request_on_decode=True)
+    with pytest.raises(RuntimeError, match="do not match persistent request_ids"):
+        run_vllm_ordinary_moe_decode_baseline(
+            llm_reopen, cfg, [(2, 5)], sampling_params_factory=_make_dict_params
+        )
+
+    # 3. Repeating prefill with the same request_id fails closed.
+    worker_reprefill = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    llm_reprefill = _FakePersistentVllmLLM(
+        worker_reprefill, fake_prefill_on_decode_same_id=True
+    )
+    with pytest.raises(ValueError, match="worker observed phase='prefill', expected 'decode'"):
+        run_vllm_ordinary_moe_decode_baseline(
+            llm_reprefill, cfg, [(2, 5)], sampling_params_factory=_make_dict_params
+        )
+
+    # 4. build_vllm_ordinary_decode_step_fn refuses generate()-only LLM objects.
+    with pytest.raises(TypeError, match="requires a vLLM LLMEngine"):
+        build_vllm_ordinary_decode_step_fn(llm, cfg)
+
+
+def test_worker_kv_capture_catches_position_drift_slot_mismatch_and_supports_static_pad():
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
+
+    # Worker RoPE/cache position drift on decode must be caught from worker positions_cpu.
+    worker_drift = _FakeVllmV1Worker(block_size=2, num_blocks=16, position_drift_on_decode=1)
+    llm_drift = _FakePersistentVllmLLM(worker_drift)
+    with pytest.raises(ValueError, match="cache_position=3 != expected prev_seq_len=2"):
+        run_vllm_ordinary_moe_decode_baseline(
+            llm_drift, cfg, [(2, 5)], sampling_params_factory=_make_dict_params
+        )
+
+    # Worker slot_mapping mismatch against block_tables must be caught.
+    worker_bad_slot = _FakeVllmV1Worker(block_size=2, num_blocks=16, corrupt_slot_on_decode=True)
+    llm_bad_slot = _FakePersistentVllmLLM(worker_bad_slot)
+    with pytest.raises(RuntimeError, match="paged KV slot_mapping mismatch"):
+        run_vllm_ordinary_moe_decode_baseline(
+            llm_bad_slot, cfg, [(2, 5)], sampling_params_factory=_make_dict_params
+        )
+
+    # ACL-graph static pad upper bound is captured separately from actual_seq_lens,
+    # and extension-method RPC fallback works when callable RPC is disabled.
+    cfg_pad = OrdinaryMoEDecodeConfig(
+        model_id="Qwen3.6-35B-A3B",
+        max_new_tokens=3,
+        block_size=2,
+        graph_mode="acl_graph_static_pad",
+    )
+    worker_pad = _FakeVllmV1Worker(block_size=2, num_blocks=16, static_pad_upper_bound=8)
+    llm_pad = _FakePersistentVllmLLM(worker_pad, block_callable_rpc=True)
+    report = run_vllm_ordinary_moe_decode_baseline(
+        llm_pad, cfg_pad, [(2, 5)], sampling_params_factory=_make_dict_params
+    )
+    assert [s.actual_seq_lens for s in report.steps] == [(2,), (3,), (4,)]
+    assert [s.cache_positions for s in report.steps] == [(1,), (2,), (3,)]
+
+
+def test_persistent_llm_engine_add_request_once_and_step_loop():
+    worker = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+
+    class FakeLLMEngine:
+        def __init__(self, target_worker: _FakeVllmV1Worker) -> None:
+            self.model_executor = SimpleNamespace(driver_worker=target_worker)
+            self.added_requests: list[tuple[str, list[int], int]] = []
+            self._active: dict[str, dict[str, object]] = {}
+
+        def add_request(self, request_id: str, prompt, params):
+            seq = list(prompt["prompt_token_ids"])
+            max_tokens = int(params["max_tokens"])
+            self.added_requests.append((request_id, list(seq), max_tokens))
+            self._active[request_id] = {
+                "seq": seq,
+                "max_tokens": max_tokens,
+                "computed": 0,
+                "gen_tokens": [],
+                "gen_lps": [],
+            }
+
+        def has_unfinished_requests(self) -> bool:
+            return any(
+                len(st["gen_tokens"]) < int(st["max_tokens"]) for st in self._active.values()
+            )
+
+        def step(self):
+            req_ids = list(self._active.keys())
+            new_reqs = []
+            cached_ids = []
+            cached_comp = []
+            num_sched = {}
+            for rid in req_ids:
+                st = self._active[rid]
+                comp = int(st["computed"])
+                if comp == 0:
+                    q_len = len(st["seq"])
+                    new_reqs.append(SimpleNamespace(req_id=rid, num_computed_tokens=0))
+                else:
+                    q_len = 1
+                    cached_ids.append(rid)
+                    cached_comp.append(comp)
+                num_sched[rid] = q_len
+
+            sched = SimpleNamespace(
+                total_num_scheduled_tokens=sum(num_sched.values()),
+                batch_order=req_ids,
+                num_scheduled_tokens=num_sched,
+                scheduled_new_reqs=new_reqs,
+                scheduled_cached_reqs=SimpleNamespace(
+                    req_ids=cached_ids, num_computed_tokens=cached_comp
+                ),
+            )
+            self.model_executor.driver_worker.execute_model(sched)
+
+            outputs = []
+            for rid in req_ids:
+                st = self._active[rid]
+                seq = st["seq"]
+                next_tok = (seq[-1] + 2) % 32
+                lp_val = -0.2 * (len(st["gen_tokens"]) + 1)
+                st["gen_tokens"].append(next_tok)
+                st["gen_lps"].append({next_tok: SimpleNamespace(logprob=lp_val)})
+                st["computed"] = len(seq) if int(st["computed"]) == 0 else int(st["computed"]) + 1
+                seq.append(next_tok)
+                outputs.append(
+                    SimpleNamespace(
+                        request_id=rid,
+                        finished=len(st["gen_tokens"]) >= int(st["max_tokens"]),
+                        outputs=[
+                            SimpleNamespace(
+                                token_ids=list(st["gen_tokens"]),
+                                logprobs=list(st["gen_lps"]),
+                            )
+                        ],
+                    )
+                )
+            return outputs
+
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
+    engine = FakeLLMEngine(worker)
+    report = run_vllm_ordinary_moe_decode_baseline(
+        engine, cfg, [(1, 3, 5)], sampling_params_factory=_make_dict_params
+    )
+    # add_request called ONCE for the whole 3-token generation (1 prefill + 2 decode).
+    assert len(engine.added_requests) == 1
+    assert engine.added_requests[0][2] == 3
+    assert [s.phase for s in report.steps] == ["prefill", "decode", "decode"]
+    assert [s.request_ids for s in report.steps] == [
+        ("moe-decode-baseline-0",),
+        ("moe-decode-baseline-0",),
+        ("moe-decode-baseline-0",),
+    ]
+    assert [s.query_lens for s in report.steps] == [(3,), (1,), (1,)]
+
+    # Also test step_fn adapter over LLMEngine via run_ordinary_moe_decode_baseline.
+    worker2 = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    engine2 = FakeLLMEngine(worker2)
+    step_fn = build_vllm_ordinary_decode_step_fn(
+        engine2, cfg, sampling_params_factory=_make_dict_params
+    )
+    report2 = run_ordinary_moe_decode_baseline(cfg, [(1, 3, 5)], step_fn)
+    assert len(engine2.added_requests) == 1
+    assert report2.request_ids == ("moe-decode-baseline-0",)
+    assert [s.query_lens for s in report2.steps] == [(3,), (1,), (1,)]
+
+
+def test_peak_memory_uses_worker_process_and_refuses_unverified_driver_memory(monkeypatch):
+    driver_events: list[str] = []
+
+    class FakeDriverNPU:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def synchronize() -> None:
+            driver_events.append("driver_sync")
+
+        @staticmethod
+        def reset_peak_memory_stats() -> None:
+            driver_events.append("driver_reset")
+
+        @staticmethod
+        def max_memory_allocated() -> int:
+            driver_events.append("driver_read")
+            return 111
+
+    monkeypatch.setattr(torch, "npu", FakeDriverNPU, raising=False)
+
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=2, block_size=4)
+    kv_prefill = PagedKVStepState(
+        phase="prefill",
+        block_tables=torch.tensor([[0]], dtype=torch.int32),
+        actual_seq_lens=(2,),
+        query_lens=(2,),
+        cache_positions=(1,),
+        block_size=4,
+        num_blocks=2,
+    )
+    kv_decode = PagedKVStepState(
+        phase="decode",
+        block_tables=torch.tensor([[0]], dtype=torch.int32),
+        actual_seq_lens=(3,),
+        query_lens=(1,),
+        cache_positions=(2,),
+        block_size=4,
+        num_blocks=2,
+    )
+
+    def _step(phase, step_idx, _inputs):
+        del step_idx
+        return DecodeStepOutput((5,), (-0.1,), kv_prefill if phase == "prefill" else kv_decode)
+
+    # 1. Without an in-process NPU model, driver torch.npu must NOT be reported as verified.
+    rep_unverified = run_ordinary_moe_decode_baseline(cfg, [(1, 2)], _step, model=None)
+    assert rep_unverified.performance.device_verified is False
+    assert rep_unverified.performance.peak_memory_bytes is None
+    assert rep_unverified.performance.memory_source == "driver_process_unverified"
+    assert driver_events == []
+
+    # 2. With a verified in-process NPU model, default hooks sync, reset, and read NPU peak.
+    in_proc_npu_model = SimpleNamespace(
+        parameters=lambda: [SimpleNamespace(device=SimpleNamespace(type="npu"), shape=(2, 2))]
+    )
+    rep_in_proc = run_ordinary_moe_decode_baseline(cfg, [(1, 2)], _step, model=in_proc_npu_model)
+    assert rep_in_proc.performance.device_verified is True
+    assert rep_in_proc.performance.peak_memory_bytes == 111
+    assert rep_in_proc.performance.memory_source == "in_process.torch.npu.max_memory_allocated"
+    assert rep_in_proc.performance.memory_reset_before_run is True
+    assert rep_in_proc.performance.timing_synchronized is True
+    assert "driver_reset" in driver_events
+    assert "driver_read" in driver_events
+
+    # 3. Separate-worker vLLM RPC returns worker peak memory (987654321), NOT driver (111).
+    worker = _FakeVllmV1Worker(block_size=4, num_blocks=8)
+    llm = _FakePersistentVllmLLM(worker)
+    orig_rpc = llm.collective_rpc
+
+    def _remote_worker_rpc(method):
+        res = orig_rpc(method)
+        if getattr(method, "__name__", "") == "_worker_finish_decode_baseline_trace":
+            res[0]["memory"] = {
+                "peak_memory_bytes": 987654321,
+                "memory_source": "worker.torch.npu.max_memory_allocated",
+                "device_verified": True,
+                "memory_reset_before_run": True,
+                "worker_pid": 42424,
+            }
+        return res
+
+    llm.collective_rpc = _remote_worker_rpc
+    rep_remote = run_vllm_ordinary_moe_decode_baseline(
+        llm, cfg, [(1, 2)], sampling_params_factory=_make_dict_params
+    )
+    assert rep_remote.performance.peak_memory_bytes == 987654321
+    assert rep_remote.performance.memory_source == "worker.torch.npu.max_memory_allocated"
+    assert rep_remote.performance.device_verified is True
+    assert rep_remote.performance.memory_reset_before_run is True
+    assert rep_remote.performance.worker_pid == 42424
+
+    # 4. If worker cannot supply peak memory, report stays unverified (never driver's 111).
+    worker_no_mem = _FakeVllmV1Worker(block_size=4, num_blocks=8)
+    llm_no_mem = _FakePersistentVllmLLM(worker_no_mem)
+    orig_rpc_2 = llm_no_mem.collective_rpc
+
+    def _remote_worker_no_mem_rpc(method):
+        res = orig_rpc_2(method)
+        if getattr(method, "__name__", "") == "_worker_finish_decode_baseline_trace":
+            res[0]["memory"] = {
+                "peak_memory_bytes": None,
+                "memory_source": "worker_npu_unavailable",
+                "device_verified": False,
+                "memory_reset_before_run": False,
+                "worker_pid": 42425,
+            }
+        return res
+
+    llm_no_mem.collective_rpc = _remote_worker_no_mem_rpc
+    rep_no_mem = run_vllm_ordinary_moe_decode_baseline(
+        llm_no_mem, cfg, [(1, 2)], sampling_params_factory=_make_dict_params
+    )
+    assert rep_no_mem.performance.peak_memory_bytes is None
+    assert rep_no_mem.performance.device_verified is False
+    assert rep_no_mem.performance.memory_source == "worker_npu_unavailable"
+    assert rep_no_mem.performance.worker_pid == 42425
+
+    # 5. Direct in-worker trace session uses worker torch.npu for reset, sync, and peak read.
+    driver_events.clear()
+    worker_npu_live = _FakeVllmV1Worker(block_size=4, num_blocks=8)
+    llm_npu_live = _FakePersistentVllmLLM(worker_npu_live)
+    rep_worker_npu = run_vllm_ordinary_moe_decode_baseline(
+        llm_npu_live, cfg, [(1, 2)], sampling_params_factory=_make_dict_params
+    )
+    assert rep_worker_npu.performance.peak_memory_bytes == 111
+    assert rep_worker_npu.performance.memory_source == "worker.torch.npu.max_memory_allocated"
+    assert rep_worker_npu.performance.device_verified is True
+    assert rep_worker_npu.performance.memory_reset_before_run is True
+    assert rep_worker_npu.performance.timing_synchronized is True
+    assert driver_events[0] == "driver_reset"
+    assert driver_events.count("driver_sync") >= 4
+    assert driver_events[-1] == "driver_read"
