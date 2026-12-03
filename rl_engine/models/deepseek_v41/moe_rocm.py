@@ -43,7 +43,8 @@ slot-ordered fan-in plus the shared expert's ``dx``, plus the router's ``dx`` fr
 EP group.
 
 DSv4.1 has no hash-routed layers (the router still accepts ``tid2eid``) and, like the CUDA
-release, no image-token routing bias (vision is not loaded, D10).
+release, no image-token routing bias by default (vision is opt-in: ``load_moe(vision=True)``
+loads ``gate.bias_vl`` and image-id tokens route by it, as in the official code).
 """
 
 from __future__ import annotations
@@ -87,9 +88,17 @@ PROFILE = "dsv41-rocm-moe-v1"
 # --------------------------------------------------------------------------- router
 class _RouterFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gate_weight, bias, input_ids, tid2eid, scale):
+    def forward(ctx, x, gate_weight, bias, input_ids, tid2eid, scale, bias_vl=None, image_id=None):
         logits = gate_logits(x, gate_weight)
-        weights, ids = route_topk_triton(logits, bias, scale, input_ids=input_ids, tid2eid=tid2eid)
+        weights, ids = route_topk_triton(
+            logits,
+            bias,
+            scale,
+            input_ids=input_ids,
+            tid2eid=tid2eid,
+            bias_vl=bias_vl,
+            image_token_id=image_id,
+        )
         ctx.save_for_backward(logits, ids, gate_weight)
         ctx.scale = scale
         ctx.x_dtype = x.dtype
@@ -106,7 +115,7 @@ class _RouterFunction(torch.autograd.Function):
             dx = route_backward_dx_triton(
                 logits, ids, d_weights, gate_weight, ctx.scale, out_dtype=ctx.x_dtype
             )
-        return dx, None, None, None, None, None
+        return dx, None, None, None, None, None, None, None
 
 
 @dataclass
@@ -117,6 +126,14 @@ class Dsv41Router:
     bias: Tensor | None = None  # FP32 [E], scored layers
     tid2eid: Tensor | None = None  # int32/int64 [vocab, 6], hash layers
     routed_scaling_factor: float = 1.5
+    # Vision (opt-in): tokens whose raw id is ``image_token_id`` pick experts by ``bias_vl``
+    # (FP32 [E]) instead of ``bias``; the weights stay unbiased. Both None = text-only.
+    bias_vl: Tensor | None = None
+    image_token_id: int | None = None
+
+    @property
+    def vision(self) -> bool:
+        return self.bias_vl is not None and self.image_token_id is not None and self.tid2eid is None
 
     def __call__(self, x: Tensor, input_ids: Tensor | None = None) -> tuple[Tensor, Tensor]:
         """``(weights FP32 [T, 6], ids int32 [T, 6])``; differentiable in ``x``."""
@@ -124,13 +141,16 @@ class Dsv41Router:
             raise ValueError("hash routing requires input_ids")
         if self.tid2eid is None and self.bias is None:
             raise ValueError("a scored router needs e_score_correction_bias")
+        vl = self.vision and input_ids is not None
         return _RouterFunction.apply(
             x,
             self.gate_weight,
             self.bias,
-            input_ids if self.tid2eid is not None else None,
+            input_ids if (self.tid2eid is not None or vl) else None,
             self.tid2eid,
             float(self.routed_scaling_factor),
+            self.bias_vl if vl else None,
+            self.image_token_id if vl else None,
         )
 
 
@@ -697,13 +717,17 @@ def load_moe(
     *,
     ep_group=None,
     check_finite: bool | str = True,
+    vision: bool = False,
+    image_token_id: int | None = None,
 ) -> Dsv41MoE:
     """One layer's :class:`Dsv41MoE` from the original checkpoint names
     (``layers.<i>.ffn.{gate, experts.<e>.w1/w2/w3, shared_experts.w1/w2/w3}``).
 
     ``checkpoint`` exposes ``tensor(key, device=)`` and ``projection(prefix, device=)``
     (:class:`~rl_engine.models.deepseek_v41.checkpoint.LayerCheckpoint`). With ``ep_group``
-    only this rank's ``E / R`` experts are loaded.
+    only this rank's ``E / R`` experts are loaded. ``vision=True`` (opt-in) also loads
+    ``gate.bias_vl`` (FP32 [E], the router bias of image-span tokens) and arms the router with
+    ``image_token_id`` (required then); the default loads what the text-only release loads.
     """
     t = text_config
     if (t["num_experts_per_tok"], t["scoring_func"], t["swiglu_limit"]) != (
@@ -728,6 +752,13 @@ def load_moe(
         bias=checkpoint.tensor(prefix + ".gate.bias", device=device).float().contiguous(),
         routed_scaling_factor=float(t["routed_scaling_factor"]),
     )
+    if vision:
+        if image_token_id is None:
+            raise ValueError("vision routing needs image_token_id")
+        router.bias_vl = (
+            checkpoint.tensor(prefix + ".gate.bias_vl", device=device).float().contiguous()
+        )
+        router.image_token_id = int(image_token_id)
     w1 = _expert_mx(checkpoint, prefix, owned, ("w1", "w3"), device)
     w2 = _expert_mx(checkpoint, prefix, owned, ("w2",), device)
     s = prefix + ".shared_experts."
@@ -761,11 +792,18 @@ class _MoEBlockFn(torch.autograd.Function):
     def forward(ctx, x, residual, input_ids, moe, *lora_params):
         r = moe.router
         logits = gate_logits(x, r.gate_weight)
-        hash_ids = input_ids if r.tid2eid is not None else None
+        vl = r.vision and input_ids is not None
+        hash_ids = input_ids if (r.tid2eid is not None or vl) else None
         if r.tid2eid is not None and input_ids is None:
             raise ValueError("hash routing requires input_ids")
         weights, ids = route_topk_triton(
-            logits, r.bias, r.routed_scaling_factor, input_ids=hash_ids, tid2eid=r.tid2eid
+            logits,
+            r.bias,
+            r.routed_scaling_factor,
+            input_ids=hash_ids,
+            tid2eid=r.tid2eid,
+            bias_vl=r.bias_vl if vl else None,
+            image_token_id=r.image_token_id if vl else None,
         )
         moe.last_route = (ids.detach(), weights.detach())
         plan = build_plan_triton(ids, moe.num_experts)

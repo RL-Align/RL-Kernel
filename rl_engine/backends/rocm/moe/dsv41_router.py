@@ -63,9 +63,12 @@ def _topk_kernel(
     IDS,
     rows,
     c,
+    BIAS_VL,
+    image_id,
     E: tl.constexpr,
     BE: tl.constexpr,
     HASH: tl.constexpr,
+    VL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     base = L + row * E
@@ -81,7 +84,12 @@ def _topk_kernel(
         e = tl.arange(0, BE)
         valid = e < E
         s = _sqrt_softplus(tl.load(base + e, mask=valid, other=0.0))
-        key = s + tl.load(BIAS + e, mask=valid, other=0.0)
+        b = tl.load(BIAS + e, mask=valid, other=0.0)
+        if VL:
+            # image-span tokens (raw id == image_id) pick experts by bias_vl, the rest by bias
+            is_image = tl.load(INPUT_IDS + row).to(tl.int64) == image_id
+            b = tl.where(is_image, tl.load(BIAS_VL + e, mask=valid, other=0.0), b)
+        key = s + b
         key = tl.where(key != key, -1e30, key)
         avail = valid
         id0, avail = _pick(key, avail, e, BE)
@@ -211,14 +219,24 @@ def route_topk_triton(
     *,
     input_ids: Tensor | None = None,
     tid2eid: Tensor | None = None,
+    bias_vl: Tensor | None = None,
+    image_token_id: int | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """``(weights FP32 [T, 6], ids int32 [T, 6])``; hash routing when ``tid2eid`` is given."""
+    """``(weights FP32 [T, 6], ids int32 [T, 6])``; hash routing when ``tid2eid`` is given.
+
+    Vision (scored layers only): with ``bias_vl`` and ``image_token_id`` both set, a row whose
+    ``input_ids`` entry is ``image_token_id`` selects its experts by ``s + bias_vl`` instead of
+    ``s + bias``; the weights still come from the unbiased scores. Either one unset (the
+    default) is the text-only kernel, byte for byte. Hash layers ignore both.
+    """
     _check_logits(logits)
     logits = logits.contiguous()
     rows, experts = logits.shape
     weights = torch.empty(rows, TOP_K, dtype=torch.float32, device=logits.device)
     ids = torch.empty(rows, TOP_K, dtype=torch.int32, device=logits.device)
     hashed = tid2eid is not None
+    vl = bias_vl is not None and image_token_id is not None and not hashed
+    bias_vl_arg = logits  # never read unless vl
     if hashed:
         if input_ids is None:
             raise ValueError("hash routing requires input_ids")
@@ -236,6 +254,13 @@ def route_topk_triton(
             raise ValueError(f"bias must be [{experts}]")
         bias_arg = bias.to(torch.float32).contiguous()
         table = tokens = ids  # never read
+        if vl:
+            if input_ids is None or input_ids.shape != (rows,):
+                raise ValueError(f"vision routing needs input_ids [{rows}]")
+            if bias_vl.shape != (experts,):
+                raise ValueError(f"bias_vl must be [{experts}]")
+            bias_vl_arg = bias_vl.to(torch.float32).contiguous()
+            tokens = input_ids.contiguous()
     if rows:
         with torch.cuda.device(logits.device):
             _topk_kernel[(rows,)](
@@ -247,9 +272,12 @@ def route_topk_triton(
                 ids,
                 rows,
                 float(routed_scaling_factor),
+                bias_vl_arg,
+                int(image_token_id) if vl else 0,
                 E=experts,
                 BE=triton.next_power_of_2(experts),
                 HASH=hashed,
+                VL=vl,
                 num_warps=4,
                 enable_fp_fusion=False,
             )

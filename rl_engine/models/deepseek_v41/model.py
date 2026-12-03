@@ -32,7 +32,9 @@ class MoE(torch.nn.Module):
     release's block on ROCm Triton kernels: route plan, slot-order combine, EP, frozen gate,
     experts and shared expert; LoRA adapters through ``block.lora``)."""
 
-    def __init__(self, config, checkpoint, layer_id, device, ep_group=None):
+    def __init__(
+        self, config, checkpoint, layer_id, device, ep_group=None, *, vision=False, image_id=None
+    ):
         super().__init__()
         t = config.text
         if (
@@ -44,12 +46,27 @@ class MoE(torch.nn.Module):
             t["swiglu_limit"],
         ) != (384, 6, 1, "sqrtsoftplus", 1.5, 10.0):
             raise ValueError("unsupported MoE numerical profile")
-        self.block = load_moe(checkpoint, t, layer_id, device, ep_group=ep_group)
+        if vision:
+            self.block = load_moe(
+                checkpoint,
+                t,
+                layer_id,
+                device,
+                ep_group=ep_group,
+                vision=True,
+                image_token_id=image_id,
+            )
+        else:
+            self.block = load_moe(checkpoint, t, layer_id, device, ep_group=ep_group)
         self.layer_id = layer_id
 
-    def forward(self, x, trace):
+    def forward(self, x, trace, route_ids=None):
+        """``route_ids`` ([b, s] raw token ids) arms the image-span routing bias; None = text."""
         shape = x.shape
-        y = self.block(x.reshape(-1, shape[-1]))
+        if route_ids is None:
+            y = self.block(x.reshape(-1, shape[-1]))
+        else:
+            y = self.block(x.reshape(-1, shape[-1]), input_ids=route_ids.reshape(-1))
         ids, weights = self.block.last_route
         trace(f"layers.{self.layer_id}.moe.expert_ids", ids.view(*shape[:-1], -1))
         trace(f"layers.{self.layer_id}.moe.routing_weights", weights.view(*shape[:-1], -1))
@@ -57,13 +74,15 @@ class MoE(torch.nn.Module):
 
 
 class Block(torch.nn.Module):
-    def __init__(self, config, checkpoint, layer_id, device, tp=None):
+    def __init__(self, config, checkpoint, layer_id, device, tp=None, *, image_id=None):
         super().__init__()
         self.layer_id = layer_id
         self.t = config.text
         prefix = f"layers.{layer_id}"
         self.attn = Attention(config, checkpoint, layer_id, device, tp=tp)
-        self.ffn = MoE(config, checkpoint, layer_id, device)
+        self.ffn = MoE(
+            config, checkpoint, layer_id, device, vision=image_id is not None, image_id=image_id
+        )
         self.engram = (
             engram(checkpoint, config, layer_id, device)
             if config.layer_plan(layer_id).engram
@@ -110,9 +129,12 @@ class Block(torch.nn.Module):
             comb.reshape(-1, n, n),
         ).reshape(b, s, n, d)
 
-    def forward(self, x, previous_pre, start_pos, state, hashes, trace):
+    def forward(
+        self, x, previous_pre, start_pos, state, hashes, trace, engram_mask=None, route_ids=None
+    ):
         if self.engram is not None:
-            x = self.engram(x, hashes)
+            extra = () if engram_mask is None else (engram_mask,)
+            x = self.engram(x, hashes, *extra)
             trace(f"layers.{self.layer_id}.engram", x)
         pre, post, comb = self.mixes(x, "attn")
         a = rmsnorm(collapse(x, previous_pre), self.attn_gain, eps=self.t["rms_norm_eps"])
@@ -122,7 +144,7 @@ class Block(torch.nn.Module):
         trace(f"layers.{self.layer_id}.attention.residual", x)
         next_pre, post, comb = self.mixes(x, "ffn")
         f = rmsnorm(collapse(x, pre), self.ffn_gain, eps=self.t["rms_norm_eps"])
-        f = self.ffn(f, trace)
+        f = self.ffn(f, trace) if route_ids is None else self.ffn(f, trace, route_ids)
         x = self.post(f, x, post, comb)
         trace(f"layers.{self.layer_id}.hidden", x)
         trace(f"layers.{self.layer_id}.next_pre", next_pre)
@@ -161,9 +183,22 @@ class DeepSeekV41TextModel(torch.nn.Module):
         first_stage=True,
         last_stage=True,
         attention_tp=None,
+        vision=False,
+        image_token_id=None,
     ):
         super().__init__()
         config.plan_layers(tuple(layer_ids))
+        # Vision (opt-in): loads every layer's ``gate.bias_vl`` and lets ``forward`` take
+        # ``image_embeds``. The id defaults to the config's top-level ``image_token_id``.
+        self.vision = bool(vision)
+        self.image_token_id = None
+        if self.vision:
+            image_token_id = (
+                config.to_dict().get("image_token_id") if image_token_id is None else image_token_id
+            )
+            if type(image_token_id) is not int:
+                raise ValueError("vision needs an integer image_token_id")
+            self.image_token_id = image_token_id
         self.config = config
         self.layer_ids = tuple(layer_ids)
         self.first_stage, self.last_stage = first_stage, last_stage
@@ -184,7 +219,9 @@ class DeepSeekV41TextModel(torch.nn.Module):
         )
         self.blocks = torch.nn.ModuleDict()
         for layer in layer_ids:
-            self.blocks[str(layer)] = Block(config, checkpoint, layer, device, tp=attention_tp)
+            self.blocks[str(layer)] = Block(
+                config, checkpoint, layer, device, tp=attention_tp, image_id=self.image_token_id
+            )
             print("RLK_V41_LAYER_LOADED", layer, flush=True)
         self.reset()
 
@@ -216,8 +253,23 @@ class DeepSeekV41TextModel(torch.nn.Module):
         collect_trace=False,
         boundary=None,
         target_ids=None,
+        image_embeds=None,
     ):
+        """``image_embeds`` (vision models, first stage, ``start_pos == 0`` only): a callable
+        ``merge(h) -> h`` that overwrites the image spans of the BF16 ``h`` ``[b, s, H]`` (the
+        embedding lookup) in place or by copy, e.g. a bound ``Dsv41VisionTower`` merge. It runs
+        forward-only (no gradient reaches the tower or the delimiter embeddings). Tokens whose
+        id is ``image_token_id`` are the image mask: they route by ``bias_vl`` and neither take
+        part in an Engram n-gram nor receive an Engram contribution. Trace point
+        ``inputs_embeds`` is the merged ``h``. None = the text-only path, unchanged."""
         b, s = input_ids.shape
+        if image_embeds is not None:
+            if not self.vision:
+                raise ValueError("image_embeds needs a model built with vision=True")
+            if not self.first_stage:
+                raise ValueError("image embeddings can only enter at the first pipeline stage")
+            if start_pos != 0:
+                raise ValueError("image spans must be prefilled in a single chunk (start_pos 0)")
         if start_pos == 0:
             self.reset()
             self._batch = b
@@ -237,16 +289,29 @@ class DeepSeekV41TextModel(torch.nn.Module):
                 "this profile requires all-valid text tokens; "
                 "arbitrary padding masks are unsupported"
             )
-        hashes = self.hasher(input_ids, start_pos)
+        image_mask = engram_mask = route_ids = None
+        if image_embeds is not None:
+            image_mask = input_ids == self.image_token_id
+            engram_mask = ~image_mask
+            route_ids = input_ids
+            hashes = self.hasher(input_ids, start_pos, engram_mask)
+        else:
+            hashes = self.hasher(input_ids, start_pos)
         t = self.config.text
+        inputs_embeds = None
         if self.first_stage:
             if boundary is not None:
                 raise ValueError("first stage does not accept an upstream boundary")
-            x = (
-                F.embedding(input_ids, self.embedding)[:, :, None, :]
-                .expand(-1, -1, t["hc_mult"], -1)
-                .contiguous()
-            )
+            h = F.embedding(input_ids, self.embedding)
+            if image_embeds is not None:
+                with torch.no_grad():
+                    merged = image_embeds(h)
+                if merged is None:
+                    merged = h
+                if merged.shape != h.shape or merged.dtype != h.dtype or merged.device != h.device:
+                    raise ValueError("image_embeds must return the merged [b, s, H] tensor")
+                h = inputs_embeds = merged.detach()
+            x = h[:, :, None, :].expand(-1, -1, t["hc_mult"], -1).contiguous()
             pre = torch.zeros((b, s, t["hc_mult"]), device=x.device, dtype=torch.float32)
             pre[..., 0] = 1
         else:
@@ -270,13 +335,18 @@ class DeepSeekV41TextModel(torch.nn.Module):
 
         if self.first_stage:
             trace("embedding", x)
+            if inputs_embeds is not None:
+                trace("inputs_embeds", inputs_embeds)
         for layer, block in self.blocks.items():
             h = (
                 hashes[:, :, t["engram_layer_ids"].index(int(layer))]
                 if block.engram is not None
                 else None
             )
-            x, pre = block(x, pre, start_pos, self.state, h, trace)
+            if image_mask is None:
+                x, pre = block(x, pre, start_pos, self.state, h, trace)
+            else:
+                x, pre = block(x, pre, start_pos, self.state, h, trace, engram_mask, route_ids)
         if self.last_stage:
             hidden = rmsnorm(collapse(x, pre), self.norm, eps=t["rms_norm_eps"])
             logits = F.linear(hidden.float(), self.head)

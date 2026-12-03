@@ -88,6 +88,19 @@ Existing files changed, all ROCm-only (main's CUDA code does not import them):
   `compressor.py` (1 guard): both belong to the branch's ROCm model, which moves with the rename
   in section 1. `attention.py` is already in the conflict list.
 
+## 5. M0 and M5 on dsv4.1-rocm (contract, vision)
+
+New files only on ROCm-only paths (`rl_engine/backends/rocm/vision/`, `rl_engine/reference/vision/`,
+`rl_engine/models/deepseek_v41/{contract,vision,image_processor}_rocm.py`,
+`rl_engine/reference/moe/dsv41_router_vl.py`, `examples/operators/dsv41_rocm_contract/`,
+`scripts/*_rocm.py`, `tests/**/*rocm*.py`).
+
+M5 changes three existing branch files, all ROCm-only: `rl_engine/backends/rocm/moe/dsv41_router.py`
+(per-token image bias in the top-k kernel), `rl_engine/models/deepseek_v41/moe_rocm.py`
+(`bias_vl` loading) and `rl_engine/models/deepseek_v41/model.py` (`vision=True`,
+`image_embeds`). With vision off, every output is byte-identical to before. `model.py` moves
+with the package rename in section 1.
+
 ## Regenerating the list
 
 ```bash
