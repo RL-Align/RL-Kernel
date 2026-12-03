@@ -19,6 +19,10 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `eval_heldout.py` | offline evaluation of the HF checkpoints with one native vLLM engine, outside the training clock |
 | `capture.py` | `run_record.json`: per-update stats, clocks, generated tokens, realized staleness, evaluations, status (failed, short and cancelled runs too) |
 | `report.py`, `figures.py` | targets, sustained time-to-target, margins, pilot decision, stability events, per-eval / per-step CSV, summary-table rows, curves |
+| `matching.py` | two runs differ only in their arm: run spec, AReaL config, revisions, data manifest and code fingerprints compared key by key, grouped by the protocol's `controls.matched` |
+| `consistency_gate.py` | same-version consistency of a run; the strict arm's zero-mismatch gate |
+| `pilot_a.py` | one pilot-a arm (task 18): matched-controls preflight against B0, `run_arm`, then the gate and the matched check of the launched run |
+| `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, ratio-decomposition fields (task 13), the partial pilot-decision row |
 
 `run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
 `rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
@@ -61,3 +65,28 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.report 
   correct if it matches the reference after DAPO normalisation or math-verify 0.8.0 finds it
   equivalent; targets and margins use it. The strict `dapo_answer_line_v1` score (also the
   training reward rule) is reported alongside as `score_strict`.
+
+## Pilot a (task 18)
+
+B0 runs with `run_arm` as above. B1 (strict, G1-G5) runs through `pilot_a.py`, which
+checks it against the B0 run before launching it and gates it after the run:
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a \
+    --arm B1 --run-id pilot_a-B1-s1 --out "$RUNS" --reference "$RUNS/pilot_a-B0-s1" \
+    -- --model "$QWEN3_8B_BASE" --data "$DATA" --areal-root "$AREAL" --pins pins.json
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.pilot_a_report \
+    --runs "$RUNS/pilot_a-B0-s1" "$RUNS/pilot_a-B1-s1" --out "$REPORT"
+```
+
+- **Matched controls**: every key of `run_spec.json`, `launch/config.yaml` and
+  `revisions.json`, the data manifest checksums and the code fingerprints (protocol, graders,
+  data preparation, launch, kernels and runtime) must be equal, except the arm-only keys (the
+  arm, the protocol's differing `areal_overrides`, the per-arm worker environment and
+  command) and run-local names and paths. The vLLM server arguments (CUDA graph mode) are
+  compared although they sit in the worker environment. Revision keys may be allowed to
+  differ only by name (`--allow-revision-key`); the built `_C` hash never is.
+- **Zero-mismatch gate** (strict): every update has the consistency counts, at least one
+  same-version token, and zero same-version, mixed-sequence and non-finite mismatches.
+- **Decision row**: B1's row only, marked provisional; the decision table needs pilot b's B2
+  (task 19). The ratio-decomposition fields stay empty until task 13 adds them to the stats.
