@@ -1168,3 +1168,296 @@ def test_peak_memory_uses_worker_process_and_refuses_unverified_driver_memory(mo
     assert driver_events[0] == "driver_reset"
     assert driver_events.count("driver_sync") >= 4
     assert driver_events[-1] == "driver_read"
+
+
+def test_vllm_018_internal_suffixed_request_ids_map_to_external_outputs_and_detect_reopen():
+    """Regression (P1): vLLM 0.18.0 adds an 8-hex random suffix to internal worker req_ids."""
+
+    class _FakeVllm018Processor:
+        def __init__(self, suffixes: list[str]) -> None:
+            self._suffixes = list(suffixes)
+
+        def process_inputs(self, request_id: str, prompt, params):
+            del prompt, params
+            suffix = self._suffixes.pop(0)
+            return None, SimpleNamespace(request_id=f"{request_id}-{suffix}")
+
+    class _FakeVllm018LLM:
+        def __init__(
+            self,
+            worker: _FakeVllmV1Worker,
+            *,
+            suffixes: list[str],
+            expose_processor: bool = True,
+            swap_order_on_step1: bool = False,
+            change_suffix_on_decode: bool = False,
+        ) -> None:
+            self.worker = worker
+            self._suffixes = list(suffixes)
+            self._swap_order_on_step1 = swap_order_on_step1
+            self._change_suffix_on_decode = change_suffix_on_decode
+            if expose_processor:
+                self.llm_engine = SimpleNamespace(
+                    processor=_FakeVllm018Processor(suffixes)
+                )
+
+        def collective_rpc(self, method, *, kwargs=None):
+            call_kwargs = dict(kwargs) if kwargs else {}
+            if callable(method):
+                return [method(self.worker, **call_kwargs)]
+            return [getattr(self.worker, method)(**call_kwargs)]
+
+        def generate(self, prompts, *, sampling_params, use_tqdm=False):
+            del use_tqdm
+            max_tokens = int(sampling_params["max_tokens"])
+            external_ids = [str(i) for i in range(len(prompts))]
+            if hasattr(self, "llm_engine"):
+                internal_ids = []
+                for ext_id, prompt in zip(external_ids, prompts, strict=True):
+                    _, core_req = self.llm_engine.processor.process_inputs(
+                        ext_id, prompt, sampling_params
+                    )
+                    internal_ids.append(core_req.request_id)
+            else:
+                internal_ids = [
+                    f"{ext}-{suf}"
+                    for ext, suf in zip(external_ids, self._suffixes, strict=True)
+                ]
+
+            seqs = [list(p["prompt_token_ids"]) for p in prompts]
+            gen_tokens: list[list[int]] = [[] for _ in prompts]
+            gen_lps: list[list[dict[int, object]]] = [[] for _ in prompts]
+            computed = [0 for _ in prompts]
+
+            for step_idx in range(max_tokens):
+                order = list(range(len(prompts)))
+                if self._swap_order_on_step1 and step_idx == 1 and len(order) > 1:
+                    order.reverse()
+                step_internal_ids = list(internal_ids)
+                if self._change_suffix_on_decode and step_idx == 1:
+                    step_internal_ids = [f"{ext}-99887766" for ext in external_ids]
+
+                if step_idx == 0:
+                    sched = SimpleNamespace(
+                        total_num_scheduled_tokens=sum(len(s) for s in seqs),
+                        batch_order=[step_internal_ids[i] for i in order],
+                        num_scheduled_tokens={
+                            step_internal_ids[i]: len(seqs[i]) for i in order
+                        },
+                        scheduled_new_reqs=[
+                            SimpleNamespace(req_id=step_internal_ids[i], num_computed_tokens=0)
+                            for i in order
+                        ],
+                        scheduled_cached_reqs=SimpleNamespace(req_ids=[], num_computed_tokens=[]),
+                    )
+                else:
+                    sched = SimpleNamespace(
+                        total_num_scheduled_tokens=len(order),
+                        batch_order=[step_internal_ids[i] for i in order],
+                        num_scheduled_tokens={step_internal_ids[i]: 1 for i in order},
+                        scheduled_new_reqs=[],
+                        scheduled_cached_reqs=SimpleNamespace(
+                            req_ids=[step_internal_ids[i] for i in order],
+                            num_computed_tokens=[computed[i] for i in order],
+                        ),
+                    )
+                self.worker.execute_model(sched)
+                for i in range(len(prompts)):
+                    next_tok = (seqs[i][-1] + 1) % 32
+                    lp_val = -0.15 * (step_idx + 1)
+                    gen_tokens[i].append(next_tok)
+                    gen_lps[i].append({next_tok: SimpleNamespace(logprob=lp_val)})
+                    computed[i] = len(seqs[i]) if step_idx == 0 else computed[i] + 1
+                    seqs[i].append(next_tok)
+
+            return [
+                SimpleNamespace(
+                    request_id=external_ids[i],
+                    outputs=[SimpleNamespace(token_ids=gen_tokens[i], logprobs=gen_lps[i])],
+                )
+                for i in range(len(prompts))
+            ]
+
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
+
+    # 1. With engine processor hook: external "0"/"1" map to internal "0-ab12cd34"/"1-ef567890"
+    #    across 1 prefill + 2 single-token decode steps (including order swap on decode step 1).
+    worker_a = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    llm_a = _FakeVllm018LLM(
+        worker_a,
+        suffixes=["ab12cd34", "ef567890"],
+        expose_processor=True,
+        swap_order_on_step1=True,
+    )
+    orig_process_inputs = llm_a.llm_engine.processor.process_inputs
+    rep_a = run_vllm_ordinary_moe_decode_baseline(
+        llm_a, cfg, [(2, 5, 8), (10, 11)], sampling_params_factory=_make_dict_params
+    )
+    assert llm_a.llm_engine.processor.process_inputs == orig_process_inputs
+    assert rep_a.request_ids == ("0", "1")
+    assert rep_a.worker_request_ids == ("0-ab12cd34", "1-ef567890")
+    assert [s.phase for s in rep_a.steps] == ["prefill", "decode", "decode"]
+    assert [s.request_ids for s in rep_a.steps] == [("0", "1"), ("0", "1"), ("0", "1")]
+    assert [s.worker_request_ids for s in rep_a.steps] == [
+        ("0-ab12cd34", "1-ef567890"),
+        ("0-ab12cd34", "1-ef567890"),
+        ("0-ab12cd34", "1-ef567890"),
+    ]
+    assert [s.query_lens for s in rep_a.steps] == [(3, 2), (1, 1), (1, 1)]
+    assert rep_a.to_dict()["worker_request_ids"] == ["0-ab12cd34", "1-ef567890"]
+
+    # 2. Without exposed processor: suffix bijection resolves step 0 and checks exact internal
+    #    IDs across decode steps 1 and 2.
+    worker_b = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    llm_b = _FakeVllm018LLM(worker_b, suffixes=["1122aabb"], expose_processor=False)
+    rep_b = run_vllm_ordinary_moe_decode_baseline(
+        llm_b, cfg, [(4, 6)], sampling_params_factory=_make_dict_params
+    )
+    assert rep_b.request_ids == ("0",)
+    assert rep_b.worker_request_ids == ("0-1122aabb",)
+    assert [s.phase for s in rep_b.steps] == ["prefill", "decode", "decode"]
+
+    # 3. If decode step 1 receives a NEW random suffix (reopened request), it MUST fail closed.
+    worker_c = _FakeVllmV1Worker(block_size=2, num_blocks=16)
+    llm_c = _FakeVllm018LLM(
+        worker_c,
+        suffixes=["ab12cd34"],
+        expose_processor=True,
+        change_suffix_on_decode=True,
+    )
+    with pytest.raises(RuntimeError, match="do not match persistent request_ids"):
+        run_vllm_ordinary_moe_decode_baseline(
+            llm_c, cfg, [(4, 6)], sampling_params_factory=_make_dict_params
+        )
+
+
+def test_hybrid_qwen36_multi_attention_groups_selects_full_attention_over_gdn():
+    """Regression (P2): hybrid GDN + FullAttention models must verify full-attention paged KV."""
+
+    class MambaSpec:
+        def __init__(self, block_size: int) -> None:
+            self.block_size = block_size
+
+    class FullAttentionSpec:
+        def __init__(self, block_size: int) -> None:
+            self.block_size = block_size
+
+    class GDNAttentionMetadataBuilder:
+        def build(self, common_prefix_len: int, common_attn_metadata, fast_build: bool = False):
+            del common_prefix_len, common_attn_metadata, fast_build
+            # Deliberately bogus GDN state metadata that must NOT shadow full-attention KV.
+            return SimpleNamespace(
+                block_tables=torch.tensor([[999]], dtype=torch.int32),
+                query_start_loc_cpu=torch.tensor([0, 99], dtype=torch.int32),
+                seq_lens_cpu=torch.tensor([99], dtype=torch.int32),
+                slot_mapping=torch.tensor([999], dtype=torch.int32),
+            )
+
+    class RlKernelAscendAttentionMetadataBuilder(_FakeAttnMetadataBuilder):
+        pass
+
+    class _HybridQwen36Worker(_FakeVllmV1Worker):
+        def __init__(self, *, include_full_attention: bool = True) -> None:
+            super().__init__(block_size=2, num_blocks=16)
+            self.gdn_builder = GDNAttentionMetadataBuilder()
+            self.full_attn_builder = RlKernelAscendAttentionMetadataBuilder()
+            self.include_full_attention = include_full_attention
+
+            gdn_spec = MambaSpec(block_size=128)
+            full_spec = FullAttentionSpec(block_size=2)
+            if include_full_attention:
+                kv_groups = [
+                    SimpleNamespace(
+                        kv_cache_spec=gdn_spec,
+                        layer_names=["model.layers.0.linear_attn"],
+                    ),
+                    SimpleNamespace(
+                        kv_cache_spec=full_spec,
+                        layer_names=["model.layers.3.self_attn"],
+                    ),
+                ]
+                attn_groups = [
+                    [
+                        SimpleNamespace(
+                            kv_cache_spec=gdn_spec,
+                            metadata_builder=self.gdn_builder,
+                            layer_names=["model.layers.0.linear_attn"],
+                        )
+                    ],
+                    [
+                        SimpleNamespace(
+                            kv_cache_spec=full_spec,
+                            metadata_builder=self.full_attn_builder,
+                            layer_names=["model.layers.3.self_attn"],
+                        )
+                    ],
+                ]
+            else:
+                kv_groups = [
+                    SimpleNamespace(
+                        kv_cache_spec=gdn_spec,
+                        layer_names=["model.layers.0.linear_attn"],
+                    )
+                ]
+                attn_groups = [
+                    [
+                        SimpleNamespace(
+                            kv_cache_spec=gdn_spec,
+                            metadata_builder=self.gdn_builder,
+                            layer_names=["model.layers.0.linear_attn"],
+                        )
+                    ]
+                ]
+
+            self.model_runner.attn_metadata_builder = None
+            self.model_runner.kv_cache_config = SimpleNamespace(
+                num_blocks=16, kv_cache_groups=kv_groups
+            )
+            self.model_runner.attn_groups = attn_groups
+
+        def execute_model(self, scheduler_output):
+            if getattr(scheduler_output, "total_num_scheduled_tokens", 0) == 0:
+                return None
+            # GDN group 0 executes FIRST in every step!
+            gdn_meta = self.gdn_builder.build(0, SimpleNamespace())
+            self._builder = self.full_attn_builder
+            result = super().execute_model(scheduler_output)
+            # Also make MultiGroupBlockTable place GDN table at index 0 and FullAttn at index 1.
+            full_bt = self.model_runner.input_batch.block_table.block_tables[0]
+            gdn_bt = _FakeBlockTable(torch.tensor([[999]], dtype=torch.int32))
+            self.model_runner.input_batch.block_table = SimpleNamespace(
+                block_tables=[gdn_bt, full_bt]
+            )
+            self.model_runner.last_attn_metadata = {
+                "model.layers.0.linear_attn": gdn_meta,
+                "model.layers.3.self_attn": self.model_runner.last_attn_metadata,
+            }
+            return result
+
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
+
+    # 1. Auto-selection skips GDN group 0 and validates FullAttention group 1.
+    hybrid_worker = _HybridQwen36Worker(include_full_attention=True)
+    orig_gdn_build = hybrid_worker.gdn_builder.build
+    orig_full_build = hybrid_worker.full_attn_builder.build
+    llm = _FakePersistentVllmLLM(hybrid_worker)
+    report = run_vllm_ordinary_moe_decode_baseline(
+        llm, cfg, [(1, 4, 7)], sampling_params_factory=_make_dict_params
+    )
+    assert hybrid_worker.gdn_builder.build == orig_gdn_build
+    assert hybrid_worker.full_attn_builder.build == orig_full_build
+    assert report.kv_cache_group_id == 1
+    assert [s.kv_cache_group_id for s in report.steps] == [1, 1, 1]
+    assert report.attention_group_summary["kv_cache_group_id"] == 1
+    assert report.attention_group_summary["spec_type"] == "FullAttentionSpec"
+    assert report.attention_group_summary["total_kv_cache_groups"] == 2
+    assert report.to_dict()["kv_cache_group_id"] == 1
+    assert report.to_dict()["attention_group_summary"]["spec_type"] == "FullAttentionSpec"
+
+    # 2. GDN-only worker (no full-attention group) must fail closed.
+    gdn_only_worker = _HybridQwen36Worker(include_full_attention=False)
+    llm_gdn_only = _FakePersistentVllmLLM(gdn_only_worker)
+    with pytest.raises(RuntimeError, match="no full-attention paged KV cache group found"):
+        run_vllm_ordinary_moe_decode_baseline(
+            llm_gdn_only, cfg, [(1, 4, 7)], sampling_params_factory=_make_dict_params
+        )
