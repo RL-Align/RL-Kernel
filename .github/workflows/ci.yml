@@ -103,7 +103,9 @@ jobs:
             tests/validation/cross_config/ tests/entrypoints/test_cross_config_cli.py \
             tests/runtime/test_stateless_executor.py \
             tests/contracts/test_tolerance_contract.py \
-            tests/runtime/test_kernel_registry.py
+            tests/runtime/test_kernel_registry.py \
+            tests/runtime/test_performance_store.py \
+            tests/runtime/test_performance_selector.py
 
       - name: Run Attention Ground-Truth Tests (CPU-safe)
         run: |
