@@ -321,3 +321,27 @@ def test_npu_logp_rejects_tensor_parallel(monkeypatch):
 
     with pytest.raises(RuntimeError, match="TP=1"):
         megatron_runtime._patch_npu_logp()
+
+
+def test_npu_logp_skips_non_final_pipeline_stage(monkeypatch):
+    """PP ranks with post_process=False legitimately have no LM head."""
+
+    import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+    import rl_engine.backends.ascend.logprob.logp as logp_mod
+
+    monkeypatch.setattr(det_gemm, "DetGemmAscendOp", lambda: SimpleNamespace())
+    monkeypatch.setattr(logp_mod, "FusedLogpAscendOp", lambda: SimpleNamespace())
+    GPTModel, ColumnParallelLinear, _tp = _install_fake_megatron(monkeypatch)
+
+    def init_with_pipeline_flag(self, *, post_process=True):
+        self.post_process = post_process
+        self.output_layer = ColumnParallelLinear() if post_process else None
+
+    GPTModel.__init__ = init_with_pipeline_flag
+    megatron_runtime._patch_npu_logp()
+
+    intermediate = GPTModel(post_process=False)
+    assert intermediate.output_layer is None
+
+    final = GPTModel(post_process=True)
+    assert getattr(final.output_layer, "_rlk_npu_output_layer", False) is True
