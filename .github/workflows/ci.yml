@@ -83,6 +83,26 @@ jobs:
             tests/ops/rope/test_qwen3_6_partial_rope.py \
             tests/benchmarks/test_qwen3_6_partial_rope_benchmark.py
 
+      - name: Run Linear-Attention Reference Tests (CPU-only)
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+            tests/ops/linear_attn/ tests/reference/linear_attn/
+
+      - name: Run GDN Batch-Invariance Regression Tests (AVX2)
+        env:
+          ATEN_CPU_CAPABILITY: avx2
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+        run: |
+          if ! grep -qw avx2 /proc/cpuinfo; then
+            echo "::error::AVX2 is required for this regression test."
+            exit 1
+          fi
+          python -c "import torch; assert torch.backends.cpu.get_cpu_capability() == 'AVX2'"
+          python -m pytest -q \
+            tests/reference/linear_attn/test_gdn_reference.py \
+            tests/reference/linear_attn/test_gdn_sequence.py \
+            -k 'gdn_batch_invariance or sequence_agrees_with_batched_step'
+
       - name: Run Cross-Configuration Contract Tests (CPU-safe)
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
@@ -134,6 +154,13 @@ jobs:
             tests/benchmarks/test_rocm_collective_benchmark.py \
             tests/backends/rocm/test_rocm_paged_workspace.py \
             tests/distributed/collectives/test_collective_ipc_errors.py
+
+      - name: Run DSv4 Sampling Gate and M10 Logprob Tests (CPU-safe)
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -rs \
+            tests/validation/sampling_params/test_sampling_gate.py \
+            tests/validation/m10/test_m10_precheck.py \
+            tests/validation/m10/test_m10_score.py
 
   docs:
     runs-on: ubuntu-latest
