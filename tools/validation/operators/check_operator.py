@@ -151,6 +151,8 @@ def parse_args() -> argparse.Namespace:
         "--json", action="store_true", help="Print the full structured report as JSON."
     )
     args = parser.parse_args()
+    if args.op in ("latent_normalize", "latent_denormalize") and args.dtype == "fp16":
+        parser.error(f"{args.op} supports only --dtype fp32 or bf16")
     if args.normalized_dim is None:
         args.normalized_dim = (
             DEFAULT_ATTN_OUT_DIM if args.op == "attn_out_bias_gemm" else DEFAULT_HIDDEN

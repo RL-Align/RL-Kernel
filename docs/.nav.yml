@@ -22,6 +22,7 @@ nav:
       - operators/tp-qkv-bias-gemm.md
       - operators/tp-attn-out-bias-gemm.md
       - operators/activation.md
+      - operators/latent-normalize.md
       - operators/adaln-modulation.md
       - operators/attention.md
       - operators/joint-attn-softmax.md

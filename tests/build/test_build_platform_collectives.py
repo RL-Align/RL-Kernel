@@ -114,7 +114,7 @@ def test_fast_math_build_excludes_bit_reference_softmax(monkeypatch) -> None:
         ("test", False, {}, False),
     ],
 )
-def test_attn_out_bindings_follow_build_config(monkeypatch, hip, fast_math, nvcc_env, expected):
+def test_strict_cuda_bindings_follow_build_config(monkeypatch, hip, fast_math, nvcc_env, expected):
     warning = (
         pytest.warns(RuntimeWarning, match="attn-out bias GEMM")
         if nvcc_env and not expected
@@ -126,6 +126,10 @@ def test_attn_out_bindings_follow_build_config(monkeypatch, hip, fast_math, nvcc
         )
     assert ("csrc/cuda/gemm/attn_out_bias_gemm.cu" in extension["sources"]) == expected
     assert ("csrc/cuda/norm/txt_in_rmsnorm_linear.cu" in extension["sources"]) == expected
+    assert ("csrc/cuda/norm/latent_normalize.cu" in extension["sources"]) == expected
+    assert (
+        "-DKERNEL_ALIGN_WITH_LATENT_NORMALIZE" in extension["extra_compile_args"]["cxx"]
+    ) == expected
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ preprocessor unavailable")
@@ -147,6 +151,10 @@ def test_attn_out_bindings_follow_build_config(monkeypatch, hip, fast_math, nvcc
         "txt_in_norm_stats_cuda",
         "txt_in_dx_cuda",
         "txt_in_dgamma_fold_cuda",
+        "latent_normalize_forward_cuda",
+        "latent_normalize_backward_cuda",
+        'm.def("latent_normalize_forward"',
+        'm.def("latent_normalize_backward"',
     ):
         assert (symbol in result.stdout) == expected
 
@@ -162,6 +170,8 @@ def test_external_fast_math_flags_exclude_bit_reference_softmax(monkeypatch, var
 
     assert "csrc/cuda/attention/joint_attn_softmax.cu" not in extension["sources"]
     assert "-DKERNEL_ALIGN_WITH_JOINT_ATTN_SOFTMAX" not in extension["extra_compile_args"]["cxx"]
+    assert "csrc/cuda/norm/latent_normalize.cu" not in extension["sources"]
+    assert "-DKERNEL_ALIGN_WITH_LATENT_NORMALIZE" not in extension["extra_compile_args"]["cxx"]
 
 
 @pytest.mark.parametrize(
