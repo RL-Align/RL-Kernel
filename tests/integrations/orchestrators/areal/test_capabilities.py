@@ -10,24 +10,30 @@ from rl_engine.integrations.orchestrators.areal.capabilities import (
     validate_capabilities,
 )
 from rl_engine.models.qwen3.spec import OFFICIAL_FINGERPRINT
-from rl_engine.runtime.plan import IntegrationPlan
+from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
 def baseline():
+    model = {
+        **OFFICIAL_FINGERPRINT,
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+    }
     return ArealCapabilities(
-        model={
-            **OFFICIAL_FINGERPRINT,
-            "model_type": "qwen3",
-            "architectures": ["Qwen3ForCausalLM"],
-        },
+        training_model=model,
+        rollout_model=dict(model),
         training_dtype="torch.bfloat16",
         rollout_dtype="bf16",
         training_tp=4,
         training_cp=1,
+        training_pp=1,
+        training_ep=1,
         rollout_tp=4,
+        rollout_pp=1,
+        rollout_ep=1,
         rollout_prefill_cp=1,
         rollout_decode_cp=1,
         training_cuda_capability=(9, 0),
@@ -58,6 +64,14 @@ def test_strict_accepts_initial_profile(baseline, strict_plan):
         ({"rollout_dtype": None}, "rollout.dtype"),
         ({"training_tp": 2}, "training.tp"),
         ({"training_cp": 2}, "training.cp"),
+        ({"training_pp": 2}, "training.pp"),
+        ({"training_ep": 2}, "training.ep"),
+        ({"training_ep": None}, "training.ep"),
+        ({"rollout_pp": 2}, "rollout.pp"),
+        ({"rollout_pp": None}, "rollout.pp"),
+        ({"rollout_ep": 2}, "rollout.ep"),
+        ({"training_model": None}, "training.model"),
+        ({"rollout_model": None}, "rollout.model"),
         ({"rollout_tp": 2}, "rollout.tp"),
         ({"rollout_prefill_cp": 2}, "rollout.prefill_cp"),
         ({"rollout_decode_cp": 2}, "rollout.decode_cp"),
@@ -89,6 +103,8 @@ def test_strict_rejects_unsupported_or_unknown_settings(baseline, strict_plan, c
         ({"attention_bias": True}, "model.attention_bias"),
         ({"rope_scaling": {"rope_type": "linear", "factor": 2}}, "model.rope_scaling"),
         ({"rope_theta": 10_000}, "model.rope_theta"),
+        ({"rope_theta": 10**400}, "model.rope_theta"),
+        ({"rope_scaling": False}, "model.rope_scaling"),
         ({"rope_theta": None}, "model.rope_theta"),
         (
             {"rope_parameters": {"rope_type": "default", "type": "linear"}},
@@ -96,11 +112,13 @@ def test_strict_rejects_unsupported_or_unknown_settings(baseline, strict_plan, c
         ),
     ],
 )
-def test_strict_checks_checkpoint_metadata(baseline, strict_plan, changes, field):
-    unsupported = replace(baseline, model=baseline.model | changes)
+@pytest.mark.parametrize("role", ["training", "rollout"])
+def test_strict_checks_checkpoint_metadata(baseline, strict_plan, changes, field, role):
+    model_field = f"{role}_model"
+    unsupported = replace(baseline, **{model_field: getattr(baseline, model_field) | changes})
     with pytest.raises(ValueError, match="AReaL strict configuration") as error:
         validate_capabilities("strict", strict_plan, unsupported)
-    assert f"{field}=" in str(error.value)
+    assert f"{role}.{field}=" in str(error.value)
 
 
 def test_strict_rejects_a_partial_plan(baseline):
@@ -140,7 +158,9 @@ def test_relaxed_downgrades_all_selected_modules_for_shared_incompatibility(base
 @pytest.mark.parametrize("mode", ["off", "observe"])
 def test_native_modes_do_not_apply_strict_capability_constraints(mode, baseline, caplog):
     plan = IntegrationPlan.from_case_ids()
-    result = validate_capabilities(mode, plan, replace(baseline, model={}, training_tp=None))
+    result = validate_capabilities(
+        mode, plan, replace(baseline, training_model=None, rollout_model=None, training_tp=None)
+    )
     assert result.plan is plan
     assert result.issues == ()
     assert not caplog.records
@@ -153,6 +173,42 @@ def test_relaxed_rejects_one_sided_routes(baseline):
 
 
 def test_strict_accepts_default_rope_in_new_hf_config(baseline, strict_plan):
-    model = dict(baseline.model, rope_parameters={"rope_type": "default", "rope_theta": 1_000_000})
+    model = dict(
+        baseline.training_model, rope_parameters={"rope_type": "default", "rope_theta": 1_000_000}
+    )
     del model["rope_theta"]
-    assert not validate_capabilities("strict", strict_plan, replace(baseline, model=model)).issues
+    assert not validate_capabilities(
+        "strict", strict_plan, replace(baseline, training_model=model)
+    ).issues
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+def test_native_modes_reject_rl_kernel_routes(mode, baseline, strict_plan):
+    with pytest.raises(ValueError, match="all-P/P"):
+        validate_capabilities(mode, strict_plan, baseline)
+
+
+def test_relaxed_rollout_model_mismatch_falls_back_on_both_sides(baseline):
+    plan = IntegrationPlan.from_case_ids(attention="R/R", ffn="R/R")
+    unsupported = replace(baseline, rollout_model=baseline.rollout_model | {"attention_bias": True})
+    result = validate_capabilities("relaxed", plan, unsupported)
+
+    assert result.plan.cases["attention"].case_id == "P/P"
+    assert result.plan.cases["ffn"].case_id == "R/R"
+    assert [issue.field for issue in result.issues] == ["rollout.model.attention_bias"]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_relaxed_requires_a_mixed_requested_plan(baseline, strict_plan, strict):
+    plan = strict_plan if strict else IntegrationPlan.from_case_ids()
+    with pytest.raises(ValueError, match="both native and RL-Kernel groups"):
+        validate_capabilities("relaxed", plan, baseline)
+
+
+def test_strict_rejects_a_case_label_that_disagrees_with_dispatch(baseline, strict_plan):
+    cases = dict(strict_plan.cases)
+    cases["attention"] = replace(
+        cases["attention"], training=Implementation.PRODUCTION, rollout=Implementation.PRODUCTION
+    )
+    with pytest.raises(ValueError, match="inconsistent attention case"):
+        validate_capabilities("strict", IntegrationPlan(cases), baseline)

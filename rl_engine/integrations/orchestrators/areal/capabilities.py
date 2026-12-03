@@ -33,12 +33,17 @@ class ArealCapabilities:
     AReaL or backend defaults have not been resolved.
     """
 
-    model: Mapping[str, Any]
+    training_model: Mapping[str, Any] | None
+    rollout_model: Mapping[str, Any] | None
     training_dtype: str | None
     rollout_dtype: str | None
     training_tp: int | None
     training_cp: int | None
+    training_pp: int | None
+    training_ep: int | None
     rollout_tp: int | None
+    rollout_pp: int | None
+    rollout_ep: int | None
     rollout_prefill_cp: int | None
     rollout_decode_cp: int | None
     training_cuda_capability: tuple[int, int] | None
@@ -79,78 +84,116 @@ class CapabilityValidation:
 def validate_capabilities(
     mode: str, plan: IntegrationPlan, capabilities: ArealCapabilities
 ) -> CapabilityValidation:
-    """Check effective settings before constructing training or rollout models.
+    """Check a requested plan before constructing training or rollout models.
 
     This first profile follows the AReaL prototype's Qwen3-8B BF16 CUDA
     baseline in #872. Relaxed validation applies only to selected modules
     and replaces an unsupported route on both sides of the integration plan.
     """
-    if mode in ("off", "observe"):
-        return CapabilityValidation(plan)
-    if mode not in ("strict", "relaxed"):
+    if mode not in ("off", "observe", "strict", "relaxed"):
         raise ValueError(f"unknown AReaL consistency mode {mode!r}")
 
-    selected = tuple(
-        module
-        for module, case in sorted(plan.cases.items())
-        if Implementation.RL_KERNEL in (case.training, case.rollout)
-    )
-    if mode == "strict" and any(case.case_id != "R/R" for case in plan.cases.values()):
+    selected = []
+    for module, case in sorted(plan.cases.items()):
+        if case.training is not case.rollout:
+            raise ValueError(f"AReaL {mode} requires matching training and rollout routes")
+        if case.training is Implementation.RL_KERNEL:
+            expected_case = "R/R"
+            selected.append(module)
+        elif case.training is Implementation.PRODUCTION:
+            expected_case = "P/P"
+        else:
+            raise ValueError(f"AReaL {mode} has an unknown {module} route {case.training!r}")
+        if case.case_id != expected_case:
+            raise ValueError(f"AReaL {mode} has inconsistent {module} case {case.case_id!r}")
+
+    if mode in ("off", "observe"):
+        if selected:
+            raise ValueError(f"AReaL {mode} capability validation requires an all-P/P plan")
+        return CapabilityValidation(plan)
+    if mode == "strict" and len(selected) != len(plan.cases):
         raise ValueError("AReaL strict capability validation requires an all-R/R plan")
-    if mode == "relaxed" and any(case.training is not case.rollout for case in plan.cases.values()):
-        raise ValueError("AReaL relaxed requires matching training and rollout routes")
+    if mode == "relaxed" and not 0 < len(selected) < len(plan.cases):
+        raise ValueError("AReaL relaxed requires both native and RL-Kernel groups")
 
     issues: list[CapabilityIssue] = []
 
-    def check(field: str, actual: Any, expected: Any, modules: tuple[str, ...] = selected) -> None:
-        affected = tuple(module for module in modules if module in selected)
+    def check(
+        field: str, actual: Any, expected: Any, modules: tuple[str, ...] | None = None
+    ) -> None:
+        affected = tuple(module for module in selected if modules is None or module in modules)
         if affected and (type(actual) is not type(expected) or actual != expected):
             issues.append(CapabilityIssue(field, actual, expected, affected))
 
-    model = capabilities.model
-    check("model.model_type", model.get("model_type"), "qwen3")
-    architectures = model.get("architectures")
-    if isinstance(architectures, list):
-        architectures = tuple(architectures)
-    check("model.architectures", architectures, ("Qwen3ForCausalLM",))
-    for field in _MODEL_DIMENSIONS:
-        check(f"model.{field}", model.get(field), OFFICIAL_FINGERPRINT[field])
-    check("model.quantized", bool(model.get("quantization_config")), False)
-    check("model.tie_word_embeddings", model.get("tie_word_embeddings"), False, ("logp",))
-    check("model.hidden_act", model.get("hidden_act"), OFFICIAL_FINGERPRINT["hidden_act"], ("ffn",))
-    check("model.attention_bias", model.get("attention_bias"), False, ("attention",))
-    theta_values = []
-    if model.get("rope_theta") is not None:
-        theta_values.append(("model.rope_theta", model["rope_theta"]))
-    for field in ("rope_scaling", "rope_parameters"):
-        rope = model.get(field)
-        if not rope:
-            continue
-        default_rope = False
-        if isinstance(rope, Mapping):
-            types = [rope[key] for key in ("rope_type", "type") if key in rope]
-            default_rope = (
-                bool(types)
-                and all(value == "default" for value in types)
-                and not (set(rope) - {"rope_type", "type", "rope_theta"})
-            )
-            if "rope_theta" in rope:
-                theta_values.append((f"model.{field}.rope_theta", rope["rope_theta"]))
-        check(f"model.{field}", "default" if default_rope else rope, "default", ("attention",))
-    for field, theta in theta_values or [("model.rope_theta", None)]:
+    def check_model(role: str, model: Mapping[str, Any] | None) -> None:
+        if model is None:
+            check(f"{role}.model", None, "resolved Qwen3-8B configuration")
+            return
+        check(f"{role}.model.model_type", model.get("model_type"), "qwen3")
+        architectures = model.get("architectures")
+        if isinstance(architectures, list):
+            architectures = tuple(architectures)
+        check(f"{role}.model.architectures", architectures, ("Qwen3ForCausalLM",))
+        for field in _MODEL_DIMENSIONS:
+            check(f"{role}.model.{field}", model.get(field), OFFICIAL_FINGERPRINT[field])
+        check(f"{role}.model.quantized", bool(model.get("quantization_config")), False)
         check(
-            field,
-            float(theta) if type(theta) in (int, float) else theta,
-            OFFICIAL_FINGERPRINT["rope_theta"],
-            ("attention",),
+            f"{role}.model.tie_word_embeddings", model.get("tie_word_embeddings"), False, ("logp",)
         )
+        check(
+            f"{role}.model.hidden_act",
+            model.get("hidden_act"),
+            OFFICIAL_FINGERPRINT["hidden_act"],
+            ("ffn",),
+        )
+        check(f"{role}.model.attention_bias", model.get("attention_bias"), False, ("attention",))
+        theta_values = []
+        if model.get("rope_theta") is not None:
+            theta_values.append((f"{role}.model.rope_theta", model["rope_theta"]))
+        for field in ("rope_scaling", "rope_parameters"):
+            rope = model.get(field)
+            if rope is None or (isinstance(rope, Mapping) and not rope):
+                continue
+            default_rope = False
+            if isinstance(rope, Mapping):
+                types = [rope[key] for key in ("rope_type", "type") if key in rope]
+                default_rope = (
+                    bool(types)
+                    and all(value == "default" for value in types)
+                    and not (set(rope) - {"rope_type", "type", "rope_theta"})
+                )
+                if "rope_theta" in rope:
+                    theta_values.append((f"{role}.model.{field}.rope_theta", rope["rope_theta"]))
+            check(
+                f"{role}.model.{field}",
+                "default" if default_rope else rope,
+                "default",
+                ("attention",),
+            )
+        official_theta = OFFICIAL_FINGERPRINT["rope_theta"]
+        for field, theta in theta_values or [(f"{role}.model.rope_theta", None)]:
+            check(
+                field,
+                (
+                    official_theta
+                    if type(theta) in (int, float) and theta == official_theta
+                    else theta
+                ),
+                official_theta,
+                ("attention",),
+            )
 
-    for role in ("training", "rollout"):
+    for role, model in (
+        ("training", capabilities.training_model),
+        ("rollout", capabilities.rollout_model),
+    ):
+        check_model(role, model)
         dtype = getattr(capabilities, f"{role}_dtype")
         if dtype in ("bf16", "torch.bfloat16"):
             dtype = "bfloat16"
         check(f"{role}.dtype", dtype, "bfloat16")
-        check(f"{role}.tp", getattr(capabilities, f"{role}_tp"), 4)
+        for axis, expected in (("tp", 4), ("pp", 1), ("ep", 1)):
+            check(f"{role}.{axis}", getattr(capabilities, f"{role}_{axis}"), expected)
         check(f"{role}.cuda_capability", getattr(capabilities, f"{role}_cuda_capability"), (9, 0))
 
     check("training.cp", capabilities.training_cp, 1)
