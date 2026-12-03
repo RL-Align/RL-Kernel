@@ -439,14 +439,14 @@ class TestSleepPool:
 
             alloc = CuMemAllocator.get_instance()
             n = 64 << 20
+            dev = dict(dtype=torch.bfloat16, device="cuda")
             with alloc.use_memory_pool(tag="weights"):
                 dit = torch.nn.Module()
                 for i in range(4):
-                    dit.register_parameter(
-                        f"w{i}", torch.nn.Parameter(torch.ones(n // 2, dtype=torch.bfloat16))
-                    )
-                keep = torch.ones(n // 2, dtype=torch.bfloat16)  # another component's weights
+                    dit.register_parameter(f"w{i}", torch.nn.Parameter(torch.ones(n // 2, **dev)))
+                keep = torch.ones(n // 2, **dev)  # another component's weights
             torch.cuda.synchronize()
+            in_pool = alloc.get_current_usage()
             free0 = torch.cuda.mem_get_info()[0]
             released = om.release_engine_weights(dit)
             gc.collect()
@@ -454,7 +454,7 @@ class TestSleepPool:
             free1 = torch.cuda.mem_get_info()[0]
             returned = om.return_released_pool_memory()
             free2 = torch.cuda.mem_get_info()[0]
-            print(json.dumps(dict(released=released, returned=returned,
+            print(json.dumps(dict(released=released, returned=returned, in_pool=in_pool,
                                   after_empty_cache=free1 - free0, after_return=free2 - free0,
                                   keep=float(keep[0]))))
             """
@@ -467,6 +467,7 @@ class TestSleepPool:
 
         r = json.loads(out.stdout.strip().splitlines()[-1])
         n = 64 << 20
+        assert r["in_pool"] >= 5 * n  # the weights really are in vLLM's pool (on the device)
         assert r["released"] == 4 * n and r["keep"] == 1.0
         assert r["after_empty_cache"] < n  # the bug: empty_cache returns (almost) nothing
         assert r["returned"] == 4 * n and r["after_return"] >= 4 * n
