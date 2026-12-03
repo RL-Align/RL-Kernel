@@ -150,8 +150,16 @@ seven sharded projections per block (Q / K / V, the attention output, the hidden
 The shards are stored on the block (`SHARDS_ATTR`) with the `(tp, tp_rank)` they were cut for, and
 the block refuses another grid. Called outside `parallel_model_execution`, the projections whose
 weights are on `meta` raise (a forward pre-hook), since `F.linear` would return a `meta` tensor. They are the bytes `parallel.shard_rows` / `shard_cols` cut from the
-full weight, so the run is compared against the same canonical run. Everything else (embedders,
-refiner, norms, `adaln_proj`, boundary projections) is still held in full on every rank.
+full weight, so the run is compared against the same canonical run. Each block's AdaLN projection
+(`adaln_proj.linear`, the largest weight of a block: 24.2 GiB over the 50 blocks) is stored the same
+way, as this rank's rows of the `3 x 6 x H` table (`tp_adaln_projection.adaln_column_shard`, the
+whole weight at `tp=1`). With `tp > 1` the grid computes the table with `tp_adaln_3mod`
+(`h3_tp.adaln_table`): every rank runs the WS1 `det_linear` kernel on its rows and the columns are
+all-gathered in rank order, so every rank holds the single-GPU bytes, and a trained time embedder's
+`d_temb` is the single-GPU one. The projection is frozen on the grid: a `tp > 1` call that would
+build its weight gradient is refused. The grid report names the binding (`adaln_projection`).
+Everything else (embedders, refiner, norms, boundary projections) is still held in full on every
+rank.
 `--provider-boundaries` (`parallel_model_execution(..., strict_boundaries=False)`) leaves the
 boundary modules on the provider in both runs, for GPUs the strict boundary rows do not support.
 
@@ -222,8 +230,9 @@ of a column of more than two ranks is relayed through a third rank of the column
 and PP8 over two nodes hung on B200 and H100, PP2 x TP4 did not. Connecting every pair at init (or
 `NCCL_PXN_DISABLE=1`) runs them, bitwise.
 
-Weights resident on the fullest rank, 8 GPUs (GiB, from the checkpoint): TP8 30.3, TP4 x PP2 18.2, TP2 x PP4
-12.5, PP8 10.0. TP keeps `adaln_proj.linear` (about 0.5 GiB per block) whole on every rank; stages split it.
+Weights resident on the fullest rank, 8 GPUs (GiB, from the checkpoint): TP8 9.1, TP4 x PP2 9.1, TP2 x PP4
+9.4, PP8 10.0. TP shards `adaln_proj.linear` (about 0.5 GiB per block) by rows and stages split it; while TP
+held it whole on every rank, these were TP8 30.3, TP4 x PP2 18.2, TP2 x PP4 12.5.
 
 ## LoRA on the grid (`h3-parallel-lora-v2`)
 
@@ -312,7 +321,13 @@ and block hooks. What would change the result is refused before anything changes
 cache, control hints, PDD steps, FastH3 sparse (VSA) attention, VDN attention, sequence / CFG / pipeline
 parallelism, another TP size, cache backends, quantization, an engine LoRA (`lora_path`),
 full-graph compile without `enforce_eager`, and a DiT whose instance `forward` is already replaced.
-`release_weights=True` moves the engine's own DiT parameters to `meta`.
+`release_weights=True` moves the engine's own DiT parameters to `meta`. With vLLM's sleep mode on, the
+engine's weights live in `CuMemAllocator`'s `"weights"` pool, whose freed segments
+`torch.cuda.empty_cache()` does not return (pytorch/pytorch#145168), so the release is followed by
+`return_released_pool_memory()`: vLLM's own `CuMemAllocator._trim` on the weights pools, which are no
+longer allocated from after loading, before the bound model loads. On the G6 rollout (TP4) it gave back
+12.5 of the released DiT's 15.5 GiB per rank (the rest shares segments with the text encoder and VAE,
+which stay); the install report records `sleep_pool_bytes_returned`. Without sleep mode it does nothing.
 
 `h3_omni_worker.H3OmniWorkerExtension` is a vLLM-Omni `worker_extension_cls`; through
 `collective_rpc` it installs the binding on every worker (`rlk_h3_install`), puts a LoRA on it
@@ -383,17 +398,18 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
   single-GPU block's. The gather makes every rank hold all rows of the GEMM operands for the
   backward.
 - Only the sharded projection weights get exact gradients. The block's unsharded parameters
-  (`norm1` / `norm2` / `attn.norm_q` / `attn.norm_k` weights, `adaln_proj.linear`) are applied to
-  the rows or heads this rank holds and their gradients are not reduced across ranks: under CP, SP
-  or (for the QK norms) TP each rank holds a partial gradient. The full-model runner freezes them
-  and compares the 350 shard gradients only; training them on a grid needs a reduction that is not
-  part of `h3-parallel-v2`.
+  (`norm1` / `norm2` / `attn.norm_q` / `attn.norm_k` weights, and `adaln_proj.linear` at `tp=1`)
+  are applied to the rows or heads this rank holds and their gradients are not reduced across
+  ranks: under CP, SP or (for the QK norms) TP each rank holds a partial gradient. The full-model
+  runner freezes them and compares the 350 shard gradients only; training them on a grid needs a
+  reduction that is not part of `h3-parallel-v2`. At `tp > 1` the AdaLN projection is not a
+  gradient leaf at all (`tp_adaln_3mod` computes no weight gradient; asking for one is refused).
 - The compute paths (`seq_sharded_linear`, `run_tp_block`, `run_tp_block_rows`, hence the full
   model) need at least one row on every CP rank; the ring and the packed IO themselves accept ranks
   that hold no rows.
 - The full-model runner keeps the whole 33B checkpoint on every rank for the canonical run. With
-  `--sharded` the grid run holds only the 350 projection shards of its TP rank; the other block
-  parameters (`adaln_proj.linear` above all, about 0.5 GB per block) stay replicated.
+  `--sharded` the grid run holds only the 350 projection shards and the 50 AdaLN row shards of its
+  TP rank; the other block parameters (norm weights, about 20 KB per block) stay replicated.
 - `HierarchicalCollective` assumes ranks are packed node-major and node counts of 1/2/4/8.
   With several TP groups (CP > 1) it is given every TP group's ranks (`group_ranks`, as
   `make_grid` does) and every rank creates all their subgroups in one order, as
