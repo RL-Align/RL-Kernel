@@ -704,6 +704,7 @@ if _TRITON_AVAILABLE:
         a_ptrs = a_ptr + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        comp = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for k in range(0, tl.cdiv(K, BLOCK_K)):
             k_rem = K - k * BLOCK_K
             a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < k_rem)
@@ -713,10 +714,16 @@ if _TRITON_AVAILABLE:
             if PROMOTE_INPUTS:
                 a = a.to(tl.float32)
                 b = b.to(tl.float32)
-            acc += tl.dot(a, b, allow_tf32=False)
+            partial = tl.dot(a, b, allow_tf32=False)
+            # Recover the FP32 rounding error of each tile addition with Knuth TwoSum.
+            s = acc + partial
+            bb = s - acc
+            err = (acc - (s - bb)) + (partial - bb)
+            acc = s
+            comp = comp + err
             a_ptrs += BLOCK_K * tl.cast(stride_ak, tl.int64)
             b_ptrs += BLOCK_K * tl.cast(stride_bk, tl.int64)
-        c = acc.to(c_ptr.dtype.element_ty)
+        c = (acc + comp).to(c_ptr.dtype.element_ty)
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, c, mask=mask)

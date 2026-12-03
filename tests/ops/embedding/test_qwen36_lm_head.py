@@ -155,6 +155,47 @@ def test_unscaled_forward_fp32_accuracy(backend, m, v):
 
 @HOPPER
 @pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("stride", (16, 32), ids=lambda stride: f"stride{stride}")
+@pytest.mark.parametrize("reverse_k", (False, True), ids=("forward-k", "reverse-k"))
+def test_well_conditioned_forward_fp32_cancellation(backend, stride, reverse_k):
+    x = torch.ones((1, H), device="cuda", dtype=BF16)
+    w = torch.zeros_like(x)
+    w[:, :64] = 1
+    w[:, -64:] = -1
+    w[:, -1] = 0
+    w[:, 64:1984:stride] = 2**-19
+    if reverse_k:
+        w = w.flip(1)
+    w = w.expand(V // 8, -1).contiguous()
+    expected = x.double() @ w.double().T
+    assert (expected == 1 + (1920 // stride) * 2**-19).all()
+
+    forward = op(backend).forward_fp32
+    logits = forward(x, w)
+    accuracy("well-conditioned forward", logits, expected, "forward_accuracy")
+    bits(logits, expected.float())
+    batch = forward(x.expand(8, -1).contiguous(), w)
+    bits(batch, logits.expand_as(batch))
+    print(
+        f"reference={expected[0, 0].item():.17g} output={logits[0, 0].item():.17g} "
+        "raw-bit mismatches (M=1 vs M=8): 0"
+    )
+
+
+@HOPPER
+@pytest.mark.parametrize("dtype", (BF16, torch.float16, torch.float32))
+@pytest.mark.parametrize("products", ((0, 1, 2), (0, 256, 512)), ids=("short-k", "strided-k"))
+def test_sm90_scalar_forward_fp32_cancellation(dtype, products):
+    x = torch.ones((1, products[-1] + 1), device="cuda", dtype=dtype)
+    w = torch.zeros_like(x)
+    # The long fixture places all three products in one thread's K accumulation.
+    w[0, list(products)] = w.new_tensor([64, 2**-19, -63])
+    logits = sm90.SM90LMHeadOp().forward_fp32(x, w)
+    bits(logits, (x.double() @ w.double().T).float())
+
+
+@HOPPER
+@pytest.mark.parametrize("backend", BACKENDS)
 def test_bias_only_backward_provenance(backend, monkeypatch):
     x, w, bias = rand(3, 16), rand(7, 16), rand(7).requires_grad_()
     y = op(backend).forward_fp32(x, w, bias=bias)

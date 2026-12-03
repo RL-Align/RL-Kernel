@@ -35,6 +35,15 @@ __device__ __forceinline__ T from_float(float value) {
     return static_cast<T>(value);
 }
 
+__device__ __forceinline__ void two_sum_accumulate(float partial, float &sum, float &comp) {
+    // Knuth TwoSum recovers the roundoff from adding this partial to sum.
+    const float s = __fadd_rn(sum, partial);
+    const float bb = __fsub_rn(s, sum);
+    const float err = __fadd_rn(__fsub_rn(sum, __fsub_rn(s, bb)), __fsub_rn(partial, bb));
+    sum = s;
+    comp = __fadd_rn(comp, err);
+}
+
 template <int BlockSize>
 __device__ __forceinline__ float block_sum(float value) {
     static_assert(BlockSize % 32 == 0, "BlockSize must be a warp multiple");
@@ -93,9 +102,13 @@ __global__ void lm_head_sm90_forward_kernel(const scalar_t *__restrict__ hidden,
         for (int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
              idx < num_tokens * vocab_size; idx += int64_t(gridDim.x) * blockDim.x) {
             const int64_t row = idx / vocab_size, col = idx % vocab_size;
-            float acc = 0.0f;
-            for (int64_t k = 0; k < hidden_size; ++k)
-                acc += to_float(hidden[row * hidden_size + k]) * to_float(weight[col * hidden_size + k]);
+            float acc = 0.0f, comp = 0.0f;
+            const scalar_t *hidden_row = hidden + row * hidden_size;
+            const scalar_t *weight_row = weight + col * hidden_size;
+            for (int64_t k = 0; k < hidden_size; ++k) {
+                two_sum_accumulate(to_float(hidden_row[k]) * to_float(weight_row[k]), acc, comp);
+            }
+            acc = __fadd_rn(acc, comp);
             output[idx] = from_float<output_t>(bias ? acc + bias[col] : acc);
         }
         return;
@@ -106,11 +119,11 @@ __global__ void lm_head_sm90_forward_kernel(const scalar_t *__restrict__ hidden,
         const scalar_t *hidden_row = hidden + token_row * hidden_size;
         const scalar_t *weight_row = weight + vocab_col * hidden_size;
 
-        float acc = 0.0f;
+        float acc = 0.0f, comp = 0.0f;
         for (int64_t k = threadIdx.x; k < hidden_size; k += blockDim.x) {
-            acc += to_float(hidden_row[k]) * to_float(weight_row[k]);
+            two_sum_accumulate(to_float(hidden_row[k]) * to_float(weight_row[k]), acc, comp);
         }
-        acc = block_sum<kThreads>(acc);
+        acc = block_sum<kThreads>(__fadd_rn(acc, comp));
 
         if (threadIdx.x == 0) {
             if (bias != nullptr) {
@@ -122,8 +135,8 @@ __global__ void lm_head_sm90_forward_kernel(const scalar_t *__restrict__ hidden,
     }
 }
 
-// A warp owns a 16x16 tile through the entire reduction. Add each
-// tensor-core partial in FP32, including for a single decode row.
+// A warp owns a 16x16 tile through the entire reduction. Accumulate
+// tensor-core partials with FP32 compensation, including for a single decode row.
 template <typename output_t>
 __global__ void lm_head_bf16_tiles(const __nv_bfloat16 *hidden, const __nv_bfloat16 *weight,
                                    const float *bias, output_t *output,
@@ -139,8 +152,9 @@ __global__ void lm_head_bf16_tiles(const __nv_bfloat16 *hidden, const __nv_bfloa
          tile += int64_t(gridDim.x) * warps) {
         const int64_t row = (tile / col_tiles) * 16;
         const int64_t col = (tile % col_tiles) * 16;
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> sum;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> sum, comp;
         wmma::fill_fragment(sum, 0.0f);
+        wmma::fill_fragment(comp, 0.0f);
         for (int64_t start = 0; start < k; start += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b;
@@ -150,7 +164,13 @@ __global__ void lm_head_bf16_tiles(const __nv_bfloat16 *hidden, const __nv_bfloa
             wmma::fill_fragment(partial, 0.0f);
             wmma::mma_sync(partial, a, b, partial);
 #pragma unroll
-            for (int i = 0; i < sum.num_elements; ++i) sum.x[i] += partial.x[i];
+            for (int i = 0; i < sum.num_elements; ++i) {
+                two_sum_accumulate(partial.x[i], sum.x[i], comp.x[i]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < sum.num_elements; ++i) {
+            sum.x[i] = __fadd_rn(sum.x[i], comp.x[i]);
         }
         wmma::store_matrix_sync(values[warp], sum, 16, wmma::mem_row_major);
         __syncwarp();
