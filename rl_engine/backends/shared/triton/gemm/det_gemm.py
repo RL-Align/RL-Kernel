@@ -717,13 +717,17 @@ if _TRITON_AVAILABLE:
             partial = tl.dot(a, b, allow_tf32=False)
             # Recover the FP32 rounding error of each tile addition with Knuth TwoSum.
             s = acc + partial
+            # A non-finite sum has no rounding residual.
+            finite_s = (s - s) == 0.0
             bb = s - acc
             err = (acc - (s - bb)) + (partial - bb)
+            comp = comp + tl.where(finite_s, err, 0.0)
             acc = s
-            comp = comp + err
             a_ptrs += BLOCK_K * tl.cast(stride_ak, tl.int64)
             b_ptrs += BLOCK_K * tl.cast(stride_bk, tl.int64)
-        c = (acc + comp).to(c_ptr.dtype.element_ty)
+        finite_acc = (acc - acc) == 0.0
+        total = tl.where(finite_acc, acc + comp, acc)
+        c = total.to(c_ptr.dtype.element_ty)
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, c, mask=mask)

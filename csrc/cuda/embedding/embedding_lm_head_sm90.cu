@@ -38,37 +38,61 @@ __device__ __forceinline__ T from_float(float value) {
 __device__ __forceinline__ void two_sum_accumulate(float partial, float &sum, float &comp) {
     // Knuth TwoSum recovers the roundoff from adding this partial to sum.
     const float s = __fadd_rn(sum, partial);
-    const float bb = __fsub_rn(s, sum);
-    const float err = __fadd_rn(__fsub_rn(sum, __fsub_rn(s, bb)), __fsub_rn(partial, bb));
+    if (isfinite(s)) {
+        const float bb = __fsub_rn(s, sum);
+        const float err = __fadd_rn(__fsub_rn(sum, __fsub_rn(s, bb)), __fsub_rn(partial, bb));
+        comp = __fadd_rn(comp, err);
+    }
     sum = s;
-    comp = __fadd_rn(comp, err);
+}
+
+__device__ __forceinline__ float two_sum_finalize(float sum, float comp) {
+    return isfinite(sum) ? __fadd_rn(sum, comp) : sum;
+}
+
+__device__ __forceinline__ void two_prod_accumulate(float a, float b, float &sum, float &comp) {
+    // Dot2 uses the fused product residual alongside the TwoSum residual.
+    const float p = __fmul_rn(a, b);
+    two_sum_accumulate(p, sum, comp);
+    if (isfinite(p) && isfinite(sum)) {
+        const float p_err = __fmaf_rn(a, b, -p);
+        if (isfinite(p_err)) {
+            comp = __fadd_rn(comp, p_err);
+        }
+    }
+}
+
+__device__ __forceinline__ void warp_sum(float &sum, float &comp) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other_sum = __shfl_down_sync(0xffffffff, sum, offset);
+        const float other_comp = __shfl_down_sync(0xffffffff, comp, offset);
+        two_sum_accumulate(other_sum, sum, comp);
+        if (isfinite(sum) && isfinite(other_comp)) {
+            comp = __fadd_rn(comp, other_comp);
+        }
+    }
 }
 
 template <int BlockSize>
-__device__ __forceinline__ float block_sum(float value) {
+__device__ __forceinline__ void block_sum(float &sum, float &comp) {
     static_assert(BlockSize % 32 == 0, "BlockSize must be a warp multiple");
-    __shared__ float shared[BlockSize / 32];
+    __shared__ float2 shared[BlockSize / 32];
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
 
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(0xffffffff, value, offset);
-    }
-
+    warp_sum(sum, comp);
     if (lane == 0) {
-        shared[warp] = value;
+        shared[warp] = make_float2(sum, comp);
     }
     __syncthreads();
 
-    value = threadIdx.x < (BlockSize / 32) ? shared[lane] : 0.0f;
     if (warp == 0) {
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            value += __shfl_down_sync(0xffffffff, value, offset);
-        }
+        const float2 partial = lane < (BlockSize / 32) ? shared[lane] : make_float2(0.0f, 0.0f);
+        sum = partial.x;
+        comp = partial.y;
+        warp_sum(sum, comp);
     }
-    return value;
 }
 
 template <typename input_t, typename output_t>
@@ -106,9 +130,9 @@ __global__ void lm_head_sm90_forward_kernel(const scalar_t *__restrict__ hidden,
             const scalar_t *hidden_row = hidden + row * hidden_size;
             const scalar_t *weight_row = weight + col * hidden_size;
             for (int64_t k = 0; k < hidden_size; ++k) {
-                two_sum_accumulate(to_float(hidden_row[k]) * to_float(weight_row[k]), acc, comp);
+                two_prod_accumulate(to_float(hidden_row[k]), to_float(weight_row[k]), acc, comp);
             }
-            acc = __fadd_rn(acc, comp);
+            acc = two_sum_finalize(acc, comp);
             output[idx] = from_float<output_t>(bias ? acc + bias[col] : acc);
         }
         return;
@@ -121,11 +145,12 @@ __global__ void lm_head_sm90_forward_kernel(const scalar_t *__restrict__ hidden,
 
         float acc = 0.0f, comp = 0.0f;
         for (int64_t k = threadIdx.x; k < hidden_size; k += blockDim.x) {
-            two_sum_accumulate(to_float(hidden_row[k]) * to_float(weight_row[k]), acc, comp);
+            two_prod_accumulate(to_float(hidden_row[k]), to_float(weight_row[k]), acc, comp);
         }
-        acc = block_sum<kThreads>(__fadd_rn(acc, comp));
+        block_sum<kThreads>(acc, comp);
 
         if (threadIdx.x == 0) {
+            acc = two_sum_finalize(acc, comp);
             if (bias != nullptr) {
                 acc += bias[vocab_col];
             }
@@ -170,7 +195,7 @@ __global__ void lm_head_bf16_tiles(const __nv_bfloat16 *hidden, const __nv_bfloa
         }
 #pragma unroll
         for (int i = 0; i < sum.num_elements; ++i) {
-            sum.x[i] = __fadd_rn(sum.x[i], comp.x[i]);
+            sum.x[i] = two_sum_finalize(sum.x[i], comp.x[i]);
         }
         wmma::store_matrix_sync(values[warp], sum, 16, wmma::mem_row_major);
         __syncwarp();

@@ -195,6 +195,53 @@ def test_sm90_scalar_forward_fp32_cancellation(dtype, products):
 
 
 @HOPPER
+@pytest.mark.parametrize(("width", "second_term"), [(2, 1), (2048, 256), (2048, 1)])
+def test_sm90_fp32_product_roundoff(width, second_term):
+    x = torch.zeros((1, width), device="cuda", dtype=torch.float32)
+    w = torch.zeros_like(x)
+    x[0, 0], w[0, 0] = 128, -128.0546875
+    x[0, second_term] = w[0, second_term] = 128.03125
+
+    logits = op("sm90").forward_fp32(x, w)
+    bits(logits, x.new_tensor([[1.0009765625]]))
+    accuracy("scalar product roundoff", logits, x.double() @ w.double().T, "forward_accuracy")
+
+
+@HOPPER
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize(
+    ("backend", "dtype", "width"),
+    [
+        ("sm90", BF16, H),
+        ("triton", BF16, H),
+        ("sm90", torch.float32, 2),
+        ("sm90", torch.float32, H),
+    ],
+    ids=("sm90-bf16", "triton-bf16", "sm90-fp32-short", "sm90-fp32-block"),
+)
+@pytest.mark.parametrize(
+    "case", ("single_infinity", "finite_product_overflow", "finite_sum_overflow")
+)
+def test_forward_overflow_and_infinity_keep_sign(entry, backend, dtype, width, case):
+    x = torch.ones((1, width), device="cuda", dtype=dtype)
+    w = x.new_zeros((4, width))
+    w[2, 1] = 3
+    if case == "single_infinity":
+        w[0, 0], w[1, 0] = float("inf"), -float("inf")
+    elif case == "finite_product_overflow":
+        x[0, 0] = 2.0**65
+        w[0, 0], w[1, 0] = 2.0**65, -(2.0**65)
+    else:
+        # For long K the two terms belong to different WMMA/Triton tiles or scalar warps.
+        terms = [0, 32] if width > 32 else [0, 1]
+        w[0, terms], w[1, terms] = 2.0**127, -(2.0**127)
+
+    logits = getattr(op(backend), entry)(x, w)
+    out_dtype = torch.float32 if entry == "forward_fp32" else dtype
+    bits(logits, x.new_tensor([[float("inf"), -float("inf"), 3.0, 0.0]], dtype=out_dtype))
+
+
+@HOPPER
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_bias_only_backward_provenance(backend, monkeypatch):
     x, w, bias = rand(3, 16), rand(7, 16), rand(7).requires_grad_()
