@@ -136,13 +136,13 @@ def test_relaxed_falls_back_only_for_affected_enabled_modules(baseline, caplog):
     assert result.plan.cases["ffn"].case_id == "R/R"
     assert result.plan.cases["logp"].case_id == "P/P"
     assert plan.cases["attention"].case_id == "R/R"
-    assert result.to_dict()["fallback_modules"] == ["attention"]
+    assert result.to_dict()["fallback_routes"] == ["attention"]
     assert result.to_dict()["issues"] == [
         {
             "field": "training.apply_rope_fusion",
             "actual": True,
             "expected": False,
-            "modules": ("attention",),
+            "routes": ("attention",),
         }
     ]
     assert "AReaL relaxed fallback for attention" in caplog.text
@@ -152,7 +152,7 @@ def test_relaxed_downgrades_all_selected_modules_for_shared_incompatibility(base
     plan = IntegrationPlan.from_case_ids(attention="R/R", logp="R/R")
     result = validate_capabilities("relaxed", plan, replace(baseline, rollout_tp=2))
     assert result.plan == IntegrationPlan.from_case_ids()
-    assert result.to_dict()["fallback_modules"] == ["attention", "logp"]
+    assert result.to_dict()["fallback_routes"] == ["attention", "logp"]
 
 
 @pytest.mark.parametrize("mode", ["off", "observe"])
@@ -212,3 +212,64 @@ def test_strict_rejects_a_case_label_that_disagrees_with_dispatch(baseline, stri
     )
     with pytest.raises(ValueError, match="inconsistent attention case"):
         validate_capabilities("strict", IntegrationPlan(cases), baseline)
+
+
+@pytest.fixture
+def group_plan():
+    if not hasattr(IntegrationPlan, "from_groups"):
+        pytest.skip("requires the Task 2 group-plan API from #909")
+    return IntegrationPlan.from_groups
+
+
+def test_relaxed_accepts_g1_without_a_legacy_route(baseline, group_plan):
+    plan = group_plan(["G1"])
+
+    result = validate_capabilities("relaxed", plan, baseline)
+
+    assert result.plan is plan
+    assert result.to_dict()["fallback_routes"] == []
+
+
+def test_relaxed_removes_g5_when_its_g2_prerequisite_falls_back(baseline, group_plan):
+    plan = group_plan(["G1", "G2", "G3", "G5"])
+    incompatible = replace(
+        baseline, rollout_model=baseline.rollout_model | {"attention_bias": True}
+    )
+
+    result = validate_capabilities("relaxed", plan, incompatible)
+
+    assert result.plan.to_dict()["group_plan"]["enabled_groups"] == ["G1", "G3"]
+    assert plan.to_dict()["group_plan"]["enabled_groups"] == ["G1", "G2", "G3", "G5"]
+    assert result.to_dict()["fallback_routes"] == ["G2", "G5"]
+    assert [issue.field for issue in result.issues] == [
+        "rollout.model.attention_bias",
+        "groups.G5",
+    ]
+
+
+def test_relaxed_all_groups_fallback_keeps_native_observation(baseline, group_plan):
+    plan = group_plan(["G1"])
+
+    result = validate_capabilities("relaxed", plan, replace(baseline, apply_rope_fusion=True))
+
+    effective = result.plan.to_dict()["group_plan"]
+    assert effective["mode"] == "observe"
+    assert effective["enabled_groups"] == []
+    assert result.to_dict()["fallback_routes"] == ["G1"]
+
+
+def test_relaxed_fallback_records_deviation_from_a_named_preset(baseline, group_plan):
+    plan = IntegrationPlan.from_mode("relaxed", preset="dense-no-g5")
+
+    result = validate_capabilities("relaxed", plan, replace(baseline, apply_rope_fusion=True))
+
+    effective = result.plan.to_dict()["group_plan"]
+    assert effective["enabled_groups"] == ["G2", "G3", "G4"]
+    assert effective["preset"] is None
+    assert not effective["validated"]
+    assert result.to_dict()["deviated_from_preset"]
+
+
+def test_group_plan_mode_must_agree_with_requested_mode(baseline, group_plan):
+    with pytest.raises(ValueError, match="does not match the group plan"):
+        validate_capabilities("observe", group_plan(["G1"]), baseline)

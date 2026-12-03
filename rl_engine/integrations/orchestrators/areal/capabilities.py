@@ -60,7 +60,7 @@ class CapabilityIssue:
     field: str
     actual: Any
     expected: Any
-    modules: tuple[str, ...]
+    routes: tuple[str, ...]
 
     def describe(self) -> str:
         return f"{self.field}={self.actual!r} (expected {self.expected!r})"
@@ -70,29 +70,22 @@ class CapabilityIssue:
 class CapabilityValidation:
     plan: IntegrationPlan
     issues: tuple[CapabilityIssue, ...] = ()
+    deviated_from_preset: bool = False
+
+    @property
+    def fallback_routes(self) -> list[str]:
+        return sorted({route for issue in self.issues for route in issue.routes})
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "effective_plan": self.plan.to_dict(),
-            "fallback_modules": sorted(
-                {module for issue in self.issues for module in issue.modules}
-            ),
+            "fallback_routes": self.fallback_routes,
+            "deviated_from_preset": self.deviated_from_preset,
             "issues": [asdict(issue) for issue in self.issues],
         }
 
 
-def validate_capabilities(
-    mode: str, plan: IntegrationPlan, capabilities: ArealCapabilities
-) -> CapabilityValidation:
-    """Check a requested plan before constructing training or rollout models.
-
-    This first profile follows the AReaL prototype's Qwen3-8B BF16 CUDA
-    baseline in #872. Relaxed validation applies only to selected modules
-    and replaces an unsupported route on both sides of the integration plan.
-    """
-    if mode not in ("off", "observe", "strict", "relaxed"):
-        raise ValueError(f"unknown AReaL consistency mode {mode!r}")
-
+def _legacy_routes(mode: str, plan: IntegrationPlan) -> tuple[str, ...]:
     selected = []
     for module, case in sorted(plan.cases.items()):
         if case.training is not case.rollout:
@@ -110,18 +103,77 @@ def validate_capabilities(
     if mode in ("off", "observe"):
         if selected:
             raise ValueError(f"AReaL {mode} capability validation requires an all-P/P plan")
-        return CapabilityValidation(plan)
     if mode == "strict" and len(selected) != len(plan.cases):
         raise ValueError("AReaL strict capability validation requires an all-R/R plan")
     if mode == "relaxed" and not 0 < len(selected) < len(plan.cases):
         raise ValueError("AReaL relaxed requires both native and RL-Kernel groups")
+    return tuple(selected)
+
+
+def _fallback_group_plan(
+    model_family: str, selected: tuple[str, ...], issues: list[CapabilityIssue]
+) -> IntegrationPlan:
+    from rl_engine.runtime.groups import GROUP_DEPENDENCIES
+
+    remaining = set(selected) - {route for issue in issues for route in issue.routes}
+    while True:
+        blocked = {
+            group.value: sorted(
+                required.value for required in prerequisites if required.value not in remaining
+            )
+            for group, prerequisites in GROUP_DEPENDENCIES.items()
+            if group.value in remaining
+        }
+        blocked = {group: missing for group, missing in blocked.items() if missing}
+        if not blocked:
+            break
+        for group, missing in sorted(blocked.items()):
+            issues.append(
+                CapabilityIssue(
+                    f"groups.{group}",
+                    True,
+                    {"requires": missing},
+                    (group,),
+                )
+            )
+        remaining.difference_update(blocked)
+
+    # Task 2 requires a nonempty requested Relaxed selection. Keep observing
+    # native execution if preflight moves every selected group to native.
+    return IntegrationPlan.from_groups(  # type: ignore[attr-defined]  # Added by Task 2.
+        remaining, mode="relaxed" if remaining else "observe", model_family=model_family
+    )
+
+
+def validate_capabilities(
+    mode: str, plan: IntegrationPlan, capabilities: ArealCapabilities
+) -> CapabilityValidation:
+    """Check a requested plan before constructing training or rollout models.
+
+    This first profile follows the AReaL prototype's Qwen3-8B BF16 CUDA
+    baseline in #872. Relaxed validation applies only to selected modules
+    and replaces an unsupported route on both sides of the integration plan.
+    Diagnostics use group IDs when present and module names for legacy plans.
+    """
+    if mode not in ("off", "observe", "strict", "relaxed"):
+        raise ValueError(f"unknown AReaL consistency mode {mode!r}")
+
+    group_plan = getattr(plan, "group_plan", None)
+    if group_plan is None:
+        selected = _legacy_routes(mode, plan)
+    else:
+        if group_plan.mode.value != mode:
+            raise ValueError(f"AReaL mode {mode!r} does not match the group plan")
+        selected = tuple(sorted(group.value for group in group_plan.enabled_groups))
+    if mode in ("off", "observe"):
+        return CapabilityValidation(plan)
 
     issues: list[CapabilityIssue] = []
 
     def check(
-        field: str, actual: Any, expected: Any, modules: tuple[str, ...] | None = None
+        field: str, actual: Any, expected: Any, routes: tuple[str, ...] | None = None
     ) -> None:
-        affected = tuple(module for module in selected if modules is None or module in modules)
+        affected = tuple(route for route in selected if routes is None or route in routes)
         if affected and (type(actual) is not type(expected) or actual != expected):
             issues.append(CapabilityIssue(field, actual, expected, affected))
 
@@ -138,15 +190,20 @@ def validate_capabilities(
             check(f"{role}.model.{field}", model.get(field), OFFICIAL_FINGERPRINT[field])
         check(f"{role}.model.quantized", bool(model.get("quantization_config")), False)
         check(
-            f"{role}.model.tie_word_embeddings", model.get("tie_word_embeddings"), False, ("logp",)
+            f"{role}.model.tie_word_embeddings",
+            model.get("tie_word_embeddings"),
+            False,
+            ("logp", "G4"),
         )
         check(
             f"{role}.model.hidden_act",
             model.get("hidden_act"),
             OFFICIAL_FINGERPRINT["hidden_act"],
-            ("ffn",),
+            ("ffn", "G2"),
         )
-        check(f"{role}.model.attention_bias", model.get("attention_bias"), False, ("attention",))
+        check(
+            f"{role}.model.attention_bias", model.get("attention_bias"), False, ("attention", "G2")
+        )
         theta_values = []
         if model.get("rope_theta") is not None:
             theta_values.append((f"{role}.model.rope_theta", model["rope_theta"]))
@@ -168,7 +225,7 @@ def validate_capabilities(
                 f"{role}.model.{field}",
                 "default" if default_rope else rope,
                 "default",
-                ("attention",),
+                ("attention", "G1"),
             )
         official_theta = OFFICIAL_FINGERPRINT["rope_theta"]
         for field, theta in theta_values or [(f"{role}.model.rope_theta", None)]:
@@ -180,8 +237,11 @@ def validate_capabilities(
                     else theta
                 ),
                 official_theta,
-                ("attention",),
+                ("attention", "G1"),
             )
+
+    if group_plan is not None:
+        check("model_family", group_plan.model_family.value, "dense")
 
     for role, model in (
         ("training", capabilities.training_model),
@@ -201,25 +261,35 @@ def validate_capabilities(
     check("rollout.decode_cp", capabilities.rollout_decode_cp, 1)
     check("training.sequence_parallel", capabilities.sequence_parallel, False)
     check("training.fp8_enabled", capabilities.fp8_enabled, False)
-    check("training.apply_rope_fusion", capabilities.apply_rope_fusion, False, ("attention",))
-    check("training.enable_chunked_logits", capabilities.enable_chunked_logits, True, ("logp",))
+    check("training.apply_rope_fusion", capabilities.apply_rope_fusion, False, ("attention", "G1"))
+    check(
+        "training.enable_chunked_logits", capabilities.enable_chunked_logits, True, ("logp", "G4")
+    )
     check("rollout.vllm_v1", capabilities.vllm_v1, True)
 
     if not issues:
         return CapabilityValidation(plan)
 
-    message = ", ".join(issue.describe() for issue in issues)
     if mode == "strict":
+        message = ", ".join(issue.describe() for issue in issues)
         raise ValueError(f"AReaL strict configuration is unsupported: {message}")
 
-    fallback_modules = {module for issue in issues for module in issue.modules}
-    fallback_plan = IntegrationPlan(
-        {
-            module: operator_ablation_case(module, "P/P") if module in fallback_modules else case
-            for module, case in plan.cases.items()
-        }
+    if group_plan is None:
+        fallback_routes = {route for issue in issues for route in issue.routes}
+        fallback_plan = IntegrationPlan(
+            {
+                module: operator_ablation_case(module, "P/P") if module in fallback_routes else case
+                for module, case in plan.cases.items()
+            }
+        )
+    else:
+        fallback_plan = _fallback_group_plan(group_plan.model_family.value, selected, issues)
+    result = CapabilityValidation(
+        fallback_plan, tuple(issues), group_plan is not None and group_plan.preset is not None
     )
     logger.warning(
-        "AReaL relaxed fallback for %s: %s", ", ".join(sorted(fallback_modules)), message
+        "AReaL relaxed fallback for %s: %s",
+        ", ".join(result.fallback_routes),
+        ", ".join(issue.describe() for issue in issues),
     )
-    return CapabilityValidation(fallback_plan, tuple(issues))
+    return result
