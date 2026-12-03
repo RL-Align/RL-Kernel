@@ -250,8 +250,19 @@ def _resident_bytes(model) -> int:
     return total
 
 
-def main() -> None:
-    """Run the canonical model and the grid on this rank, compare them, write the report."""
+def resolve_cp_mode(attention: str, cp_mode: str | None) -> str:
+    """``--cp-mode``: by default ring for ``h3_full`` (it continues the H3 kernels' dK/dV
+    chain) and Ulysses for every other attention; an explicit ring with another attention is
+    refused here, before any rank loads the checkpoint (``h3_tp.make_grid`` refuses it too)."""
+
+    if cp_mode is None:
+        return "ring" if attention == "h3_full" else "ulysses"
+    if cp_mode == "ring" and attention != "h3_full":
+        raise ValueError(f"--cp-mode ring needs --attention h3_full, got {attention!r}")
+    return cp_mode
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--tp", type=int, required=True)
@@ -265,8 +276,12 @@ def main() -> None:
     parser.add_argument(
         "--train-time-embedder", action="store_true", help="compare its gradients too (TP only)"
     )
-    parser.add_argument("--attention", choices=("interim", "h3_full"), default="h3_full")
-    parser.add_argument("--cp-mode", choices=("ulysses", "ring"), default="ring")
+    parser.add_argument("--attention", choices=("interim", "h3_full", "fa4"), default="h3_full")
+    parser.add_argument(
+        "--cp-mode",
+        choices=("ulysses", "ring"),
+        help="default: ring for --attention h3_full, ulysses otherwise",
+    )
     parser.add_argument("--size", choices=tuple(SIZES), default="40")
     parser.add_argument("--local-size", type=int, default=8, help="GPUs per node")
     parser.add_argument("--inject", default="", help="BLOCK:ROW:RANK negative control")
@@ -283,7 +298,17 @@ def main() -> None:
     parser.add_argument("--lora-seed", type=int, default=0)
     parser.add_argument("--lora-b-zero", action="store_true", help="B = 0, the recipe's init")
     parser.add_argument("--out", type=Path, required=True)
+    return parser
+
+
+def main() -> None:
+    """Run the canonical model and the grid on this rank, compare them, write the report."""
+    parser = build_parser()
     args = parser.parse_args()
+    try:
+        args.cp_mode = resolve_cp_mode(args.attention, args.cp_mode)
+    except ValueError as e:
+        parser.error(str(e))
 
     rank = int(os.environ["SLURM_PROCID"])
     world = int(os.environ["SLURM_NTASKS"])
