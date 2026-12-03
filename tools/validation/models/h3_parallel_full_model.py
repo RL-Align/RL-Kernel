@@ -43,6 +43,11 @@ that runs through every stage (TP only: under CP / SP each rank holds a partial 
 ``--provider-boundaries`` this also turns on PyTorch's deterministic kernels in both runs: the
 provider's final AdaLN gathers rows, and that gather's default CUDA backward does not repeat, so
 the single-GPU run would differ from itself.
+
+With ``--provider-boundaries`` both runs' token refiner (replicated, not on the grid) runs its
+attention on PyTorch's math SDPA backend (``h3_lora.pin_refiner_math_sdpa``, as a refiner LoRA
+does in G5 / G6): on H100 the default backends' forward gave one of two results from process to
+process, so the single-GPU run did not repeat (report field ``refiner_sdpa``).
 """
 
 from __future__ import annotations
@@ -231,13 +236,16 @@ def shard_gradient_verdict(expected: dict, observed: dict, blocks: int, *, lora:
     }
 
 
-def _prepare(model, *, time_embedder: bool = False) -> None:
-    """Checkpoint the blocks and freeze the parameters: the shard leaves carry the gradients."""
+def _prepare(model, *, time_embedder: bool = False, refiner_math: bool = False) -> None:
+    """Checkpoint the blocks and freeze the parameters: the shard leaves carry the gradients.
+    ``refiner_math``: the provider refiner's attention on the math SDPA backend (module doc)."""
     model.enable_gradient_checkpointing()
     for p in model.parameters():
         p.requires_grad_(False)
     for p in model.time_embedder.parameters():
         p.requires_grad_(time_embedder)
+    if refiner_math:
+        h3_lora.pin_refiner_math_sdpa(model)
 
 
 def _resident_bytes(model) -> int:
@@ -344,7 +352,11 @@ def main() -> None:
         .to("cuda")
         .eval()
     )
-    _prepare(model, time_embedder=args.train_time_embedder)
+    _prepare(
+        model,
+        time_embedder=args.train_time_embedder,
+        refiner_math=args.provider_boundaries,
+    )
     load_seconds = time.perf_counter() - started
     strict = not args.provider_boundaries
     deterministic = args.train_time_embedder and not strict
@@ -421,7 +433,11 @@ def main() -> None:
             "cuda",
             stage=None if layout is None else layout.stage,
         ).eval()
-        _prepare(model, time_embedder=args.train_time_embedder)
+        _prepare(
+            model,
+            time_embedder=args.train_time_embedder,
+            refiner_math=args.provider_boundaries,
+        )
         if args.lora_rank:  # the sharded model starts without a LoRA; give it the grid's
             h3_lora.attach_lora(model, grid.tp, grid.tp_rank, **lora_kw)
         sharded = {
@@ -595,6 +611,7 @@ def main() -> None:
             inject_handoff=args.inject_handoff or None,
             train_time_embedder=args.train_time_embedder,
             torch_deterministic_algorithms=deterministic,
+            refiner_sdpa="math" if args.provider_boundaries else None,
             **merged,
             sp=args.sp,
             cp_mode=args.cp_mode,

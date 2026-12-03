@@ -47,6 +47,9 @@ REFINER_ATTR = "_rlk_refiner_lora"
 REFINER_SEED_BLOCK = 1000  # refiner block i draws its LoRA as block 1000 + i
 _REFINER_FORWARD = "_rlk_refiner_forward"  # a patched target linear's original forward
 _REFINER_BLOCK_FORWARD = "_rlk_refiner_block_forward"  # a patched refiner block's original forward
+REFINER_MATH_ATTR = (
+    "_rlk_refiner_math_sdpa"  # set by pin_refiner_math_sdpa: math SDPA without a LoRA
+)
 
 
 def make_block_lora(
@@ -131,11 +134,12 @@ def _refiner_forward(block, target: str):
 
 
 def _refiner_block_forward(block):
-    """The block's forward, on the math SDPA backend while it holds a LoRA (see module doc)."""
+    """The block's forward, on the math SDPA backend while it holds a LoRA or is pinned to it
+    (see module doc and ``pin_refiner_math_sdpa``)."""
 
     def forward(self, *args, **kwargs):
         original = self.__dict__[_REFINER_BLOCK_FORWARD]
-        if REFINER_ATTR not in self.__dict__:
+        if REFINER_ATTR not in self.__dict__ and not self.__dict__.get(REFINER_MATH_ATTR):
             return original(*args, **kwargs)
         from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -145,13 +149,35 @@ def _refiner_block_forward(block):
     return forward
 
 
-def _patch_refiner(block) -> None:
-    """Route the block's six target linears through ``_refiner_forward`` and its attention onto
-    the math SDPA backend (once)."""
+def _patch_refiner_block(block) -> None:
+    """Wrap the block's forward in ``_refiner_block_forward`` (once)."""
 
     if _REFINER_BLOCK_FORWARD not in block.__dict__:
         block.__dict__[_REFINER_BLOCK_FORWARD] = block.forward
         block.forward = MethodType(_refiner_block_forward(block), block)
+
+
+def pin_refiner_math_sdpa(model) -> int:
+    """Run every token-refiner block's attention on PyTorch's math SDPA backend, with or without
+    a LoRA; returns the number of blocks pinned.
+
+    Without a LoRA the provider refiner runs PyTorch's default SDPA backends, whose forward does
+    not repeat bit for bit on every GPU: on H100 the one-GPU forward of ``refiner.0`` at 925-928
+    rows gave one of two results from process to process (2 x 4 H100, 2026-12-03; it repeated on
+    B200). A tool that compares two runs of the provider path pins it, as a LoRA does."""
+
+    blocks = refiner_blocks(model)
+    for block in blocks:
+        _patch_refiner_block(block)
+        block.__dict__[REFINER_MATH_ATTR] = True
+    return len(blocks)
+
+
+def _patch_refiner(block) -> None:
+    """Route the block's six target linears through ``_refiner_forward`` and its attention onto
+    the math SDPA backend (once)."""
+
+    _patch_refiner_block(block)
     for target in SHAPES:
         linear = block.get_submodule(target)
         if linear.bias is not None:
