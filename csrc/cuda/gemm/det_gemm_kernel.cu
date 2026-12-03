@@ -233,6 +233,7 @@ void launch_db_small_k(const nv_bf16* X,
                        int in_features,
                        int out_features,
                        cudaStream_t stream) {
+  if (in_features == 0 || out_features == 0) return;
   dim3 block(SMALL_THREADS);
   dim3 grid(cdiv(in_features, SMALL_N_TILE), cdiv(out_features, SMALL_M_TILE));
   constexpr int smem_elements = SMALL_K_TILE * (SMALL_N_TILE + SMALL_M_TILE);
@@ -502,6 +503,11 @@ torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
   const bool transpose_output = output_layout == OutputLayout::kNM;
   auto options = a.options().dtype(output_fp32 ? torch::kFloat32 : torch::kBFloat16);
   auto c = transpose_output ? torch::empty({N, M}, options) : torch::empty({M, N}, options);
+  if (M == 0 || N == 0) return c;
+  if (K == 0) {
+    c.zero_();
+    return c;
+  }
   auto stream = at::cuda::getCurrentCUDAStream();
 
 #if defined(RL_KERNEL_ENABLE_SM90)
@@ -600,7 +606,7 @@ torch::Tensor det_gemm_fwd_fp32(torch::Tensor a, torch::Tensor b) {
   a = a.contiguous(); b = b.contiguous();
   TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "det_gemm_fwd_fp32: expect 2D [M,K]@[K,N]");
   TORCH_CHECK(b.size(0) == a.size(1), "det_gemm_fwd_fp32: K mismatch");
-  // Keep the FP32 running sum; only the final store is BF16.
+  // Store the BF16 tree result in FP32.
   return gemm_dispatch(a, b, RhsLayout::kKN, OutputLayout::kMN, true);
 }
 

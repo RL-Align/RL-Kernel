@@ -47,42 +47,54 @@ class _SM90LMHeadFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         hidden, weight, bias = ctx.saved_tensors
-        if not _EXT_AVAILABLE:
-            raise RuntimeError("SM90 LM-head backward requires the deterministic GEMM extension")
-        symbol = "det_gemm_rowwise_fwd_fp32"
-        # Older extensions provide a deterministic BF16-only backward.
-        if (
-            not hasattr(_C, symbol)
-            and not ctx.output_fp32
-            and all(t.dtype == torch.bfloat16 for t in (grad_output, hidden, weight))
-        ):
-            symbol = "det_gemm_fwd"
-        gemm = getattr(_C, symbol, None)
-        if gemm is None:
-            raise RuntimeError(f"SM90 LM-head backward requires _C.{symbol}")
         hidden_rows = hidden.reshape(-1, hidden.size(-1))
         dy = grad_output.reshape(hidden_rows.size(0), weight.size(0))
         grad_hidden = grad_weight = grad_bias = None
-        if ctx.needs_input_grad[0]:
-            grad_hidden = (
-                gemm(dy.contiguous(), weight.contiguous()).reshape_as(hidden).to(hidden.dtype)
-                if dy.numel()
-                else torch.zeros_like(hidden)
-            )
-        if ctx.needs_input_grad[1]:
-            grad_weight = (
-                gemm(dy.t().contiguous(), hidden_rows.contiguous()).to(weight.dtype)
-                if dy.numel()
-                else torch.zeros_like(weight)
-            )
+        used_gemm = False
+        if not dy.numel():
+            if ctx.needs_input_grad[0]:
+                grad_hidden = torch.zeros_like(hidden)
+            if ctx.needs_input_grad[1]:
+                grad_weight = torch.zeros_like(weight)
+        elif any(ctx.needs_input_grad[:2]):
+            if not _EXT_AVAILABLE:
+                raise RuntimeError(
+                    "SM90 LM-head backward requires the deterministic GEMM extension"
+                )
+            symbol = "det_gemm_rowwise_fwd_fp32"
+            # Older extensions provide a deterministic BF16-only backward.
+            if (
+                not hasattr(_C, symbol)
+                and not ctx.output_fp32
+                and all(t.dtype == torch.bfloat16 for t in (grad_output, hidden, weight))
+            ):
+                symbol = "det_gemm_fwd"
+            gemm = getattr(_C, symbol, None)
+            if gemm is None:
+                raise RuntimeError(f"SM90 LM-head backward requires _C.{symbol}")
+            if ctx.needs_input_grad[0]:
+                grad_hidden = (
+                    gemm(dy.contiguous(), weight.contiguous()).reshape_as(hidden).to(hidden.dtype)
+                )
+            if ctx.needs_input_grad[1]:
+                grad_weight = gemm(dy.t().contiguous(), hidden_rows.contiguous()).to(weight.dtype)
+            used_gemm = True
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = lm_head_bias_gradient(dy, bias.dtype)
-        record_backward(
-            "lm_head",
-            kernel_id=f"rl_engine._C.{symbol}",
-            impl="cuda_det_gemm",
-            family="cuda",
-        )
+        if used_gemm:
+            record_backward(
+                "lm_head",
+                kernel_id=f"rl_engine._C.{symbol}",
+                impl="cuda_det_gemm",
+                family="cuda",
+            )
+        elif grad_bias is not None:
+            record_backward(
+                "lm_head",
+                kernel_id="rl_engine.ops.embedding.bias_gradient.lm_head_bias_gradient",
+                impl="cuda_lm_head_bias_gradient",
+                family="cuda",
+            )
         return grad_hidden, grad_weight, grad_bias, None
 
 

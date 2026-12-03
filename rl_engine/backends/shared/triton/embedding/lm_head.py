@@ -53,24 +53,40 @@ class _TritonLMHeadFn(torch.autograd.Function):
         hidden_rows = hidden.reshape(-1, hidden.size(-1))
         dy = grad_output.reshape(hidden_rows.size(0), weight.size(0))
         grad_hidden = grad_weight = grad_bias = None
-        if ctx.needs_input_grad[0]:
-            grad_hidden = (
-                _triton_gemm(dy, weight, output_dtype=torch.float32)
-                .reshape_as(hidden)
-                .to(hidden.dtype)
-            )
-        if ctx.needs_input_grad[1]:
-            grad_weight = _triton_gemm(dy.t(), hidden_rows, output_dtype=torch.float32).to(
-                weight.dtype
-            )
+        used_gemm = False
+        if not dy.numel():
+            if ctx.needs_input_grad[0]:
+                grad_hidden = torch.zeros_like(hidden)
+            if ctx.needs_input_grad[1]:
+                grad_weight = torch.zeros_like(weight)
+        elif any(ctx.needs_input_grad[:2]):
+            if ctx.needs_input_grad[0]:
+                grad_hidden = (
+                    _triton_gemm(dy, weight, output_dtype=torch.float32)
+                    .reshape_as(hidden)
+                    .to(hidden.dtype)
+                )
+            if ctx.needs_input_grad[1]:
+                grad_weight = _triton_gemm(dy.t(), hidden_rows, output_dtype=torch.float32).to(
+                    weight.dtype
+                )
+            used_gemm = True
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = lm_head_bias_gradient(dy, bias.dtype)
-        record_backward(
-            "lm_head",
-            kernel_id="rl_engine.backends.shared.triton.gemm.det_gemm._triton_gemm",
-            impl="triton_det_gemm",
-            family="triton",
-        )
+        if used_gemm:
+            record_backward(
+                "lm_head",
+                kernel_id="rl_engine.backends.shared.triton.gemm.det_gemm._triton_gemm",
+                impl="triton_det_gemm",
+                family="triton",
+            )
+        elif grad_bias is not None:
+            record_backward(
+                "lm_head",
+                kernel_id="rl_engine.ops.embedding.bias_gradient.lm_head_bias_gradient",
+                impl="triton_lm_head_bias_gradient",
+                family="triton",
+            )
         return grad_hidden, grad_weight, grad_bias, None
 
 

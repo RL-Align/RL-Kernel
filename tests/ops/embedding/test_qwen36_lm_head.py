@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ from torch.nn import functional as F
 
 from rl_engine.backends.cuda.embedding import lm_head as sm90
 from rl_engine.backends.extension import _C
+from rl_engine.backends.shared.triton.embedding import lm_head as triton_lm_head
 from rl_engine.backends.shared.triton.embedding.lm_head import TritonLMHeadOp
 from rl_engine.backends.shared.triton.gemm import TritonDetGemmOp
 from rl_engine.integrations.engines.train.megatron.runtime import _canonical_column_input_gradient
@@ -135,6 +137,47 @@ def test_session_rejects_inactive_parameter(m):
         session.submit_linear("active", a, torch.ones(1, 1), torch.ones(1, 1), torch.mm)
         with pytest.raises(RuntimeError, match="no active logical rows for inactive"):
             session.submit_linear("inactive", b, torch.ones(m, 1), torch.ones(m, 1), torch.mm)
+
+
+@HOPPER
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize(("m", "v"), [(1, V), (64, V // 8)])
+def test_unscaled_forward_fp32_accuracy(backend, m, v):
+    torch.manual_seed(64217)
+    x, w = rand(m, H), rand(v, H)
+    logits = op(backend).forward_fp32(x, w)
+    assert logits.dtype == torch.float32 and logits.shape == (m, v)
+    # Bound FP64 weight storage while checking every logit.
+    x64 = x.double()
+    expected = torch.cat([x64 @ rows.double().T for rows in w.split(4096)], dim=1)
+    accuracy("unscaled forward", logits, expected, "forward_accuracy")
+
+
+@HOPPER
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_bias_only_backward_provenance(backend, monkeypatch):
+    x, w, bias = rand(3, 16), rand(7, 16), rand(7).requires_grad_()
+    y = op(backend).forward_fp32(x, w, bias=bias)
+    dy = torch.arange(y.numel(), device=y.device, dtype=y.dtype).reshape_as(y)
+    # Install spies after forward, which itself projects through GEMM on Triton.
+    target, names = (
+        (sm90._C, ("det_gemm_rowwise_fwd_fp32", "det_gemm_fwd"))
+        if backend == "sm90"
+        else (triton_lm_head, ("_triton_gemm",))
+    )
+    spies = []
+    for name in names:
+        spy = Mock(wraps=getattr(target, name))
+        monkeypatch.setattr(target, name, spy)
+        spies.append(spy)
+    previous_count = snapshot_backward_runtime().get("lm_head", {}).get("execution_count", 0)
+    (db,) = torch.autograd.grad(y, bias, dy)
+    bits(db, dy.sum(0).to(bias.dtype))
+    for spy in spies:
+        spy.assert_not_called()
+    event = snapshot_backward_runtime()["lm_head"]
+    assert event["execution_count"] == previous_count + 1
+    assert event["kernel_ids"] == ["rl_engine.ops.embedding.bias_gradient.lm_head_bias_gradient"]
 
 
 @HOPPER

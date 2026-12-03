@@ -738,6 +738,29 @@ def test_triton_wgrad_reads_positive_stride_transpose_view_raw_bytes():
 
 
 @pytest.mark.cuda_only
+@pytest.mark.parametrize(("m", "k", "n"), [(0, 33, 5), (1, 33, 0), (2, 0, 5)])
+@pytest.mark.parametrize(
+    ("name", "dtype"), [("det_gemm_fwd", torch.bfloat16), ("det_gemm_fwd_fp32", torch.float32)]
+)
+def test_det_gemm_empty_dimensions(name, dtype, m, k, n):
+    out = getattr(_C, name)(_rand(m, k), _rand(k, n))
+    torch.cuda.synchronize()
+    control = torch.ones(4, device=DEV) + 1
+    assert (control == 2).all()
+    assert out.shape == (m, n) and out.dtype == dtype
+    assert torch.equal(out, torch.zeros_like(out))
+
+
+@pytest.mark.cuda_only
+@pytest.mark.parametrize(("features", "outputs"), [(0, 5), (5, 0)])
+def test_det_gemm_small_k_empty_weight_gradient(features, outputs):
+    dw = _C.det_gemm_db_transposed(_rand(3, features), _rand(3, outputs))
+    torch.cuda.synchronize()
+    assert ((torch.ones(4, device=DEV) + 1) == 2).all()
+    assert dw.shape == (outputs, features)
+
+
+@pytest.mark.cuda_only
 def test_det_gemm_large_k_64bit_regression():
     # Force the scalar path for vocab-sized K, then cross INT_MAX in the
     # tensor-core path's output. A distinct final row detects wrapped stores.

@@ -747,7 +747,8 @@ def _triton_gemm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         BLOCK_M=_BLOCK_M,
         BLOCK_N=_BLOCK_N,
         BLOCK_K=_BLOCK_K,
-        PROMOTE_INPUTS=(a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16),
+        # Preserve FP32 dot accuracy even when both operands are BF16.
+        PROMOTE_INPUTS=True,
         enable_fp_fusion=False,
     )
     return c

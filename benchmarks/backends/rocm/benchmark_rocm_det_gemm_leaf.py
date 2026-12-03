@@ -26,6 +26,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -327,8 +328,8 @@ def _launch_tree(
         strict=True,
     ):
         grid = (
-            len(operations),
             triton.cdiv(case.m_size * case.n_size, reduction_block),
+            len(operations),
         )
         _det_gemm_tree_reduce_kernel[grid](
             workspace,
@@ -431,12 +432,12 @@ def _run_case(
             )
 
         leaf_timing = _measure(
-            lambda: _launch_leaf(case, config, a, b, workspace, plan),
+            partial(_launch_leaf, case, config, a, b, workspace, plan),
             warmup=warmup,
             samples=samples,
         )
         tree_timing = _measure(
-            lambda: _launch_tree(case, config, a, b, workspace, output, plan),
+            partial(_launch_tree, case, config, a, b, workspace, output, plan),
             warmup=warmup,
             samples=samples,
         )
