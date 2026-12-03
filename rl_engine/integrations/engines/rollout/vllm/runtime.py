@@ -32,6 +32,12 @@ from rl_engine.integrations.common.linear_logp import (
 from rl_engine.integrations.common.operators import _npu_available, _strict_attention_projection_op
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+from rl_engine.integrations.engines.rollout.vllm.moe import (
+    STRICT_PROJECTION_MARKER as _STRICT_PROJECTION_MARKER,
+    patch_qwen_moe_attention_projections,
+    patch_qwen_moe_compute_logits,
+    patch_qwen_moe_ffn,
+)
 from rl_engine.integrations.engines.rollout.vllm.operators import (
     VllmAttentionOperator,
     VllmFFNOperator,
@@ -47,7 +53,6 @@ from rl_engine.runtime.plan import (
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_MODEL_PATCH_MARKER = "__rl_kernel_original_strict_model_init__"
-_STRICT_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
 _STRICT_FFN_INIT_MARKER = "__rl_kernel_original_strict_ffn_init__"
 _STRICT_RMS_NORM_INIT_MARKER = "__rl_kernel_original_strict_rms_norm_init__"
 _STRICT_ATTENTION_RMS_NORM_MARKER = "__rl_kernel_strict_attention_rms_norm__"
@@ -1281,11 +1286,12 @@ def _patch_qwen3_strict_model(
             *,
             out: torch.Tensor | None = None,
         ) -> torch.Tensor:
-            result = (
-                linear(input_2d, weight, out=out)
-                if linear is not None
-                else det_gemm(input_2d, weight.t().contiguous())
-            )
+            if linear is None:
+                result = det_gemm(input_2d, weight.t().contiguous())
+            elif out is None:
+                result = linear(input_2d, weight)
+            else:
+                result = linear(input_2d, weight, out=out)
             if projection_bias is not None:
                 result = result + projection_bias
             return result
@@ -2058,6 +2064,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     undo.callback(restore_attention)
                     restore_qk = install_ascend_qk(integration)
                     undo.callback(restore_qk)
+                    patch_qwen_moe_attention_projections()
                     if ffn_r:
                         from .ascend_block_norm import install_ascend_block_norm
 
@@ -2071,8 +2078,10 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
                     _patch_strict_lm_head_linear(det_gemm=gemm)
                     _patch_qwen_compute_logits(integration)
                     _patch_sampler(integration, strict_linear_logp=True)
+                    patch_qwen_moe_compute_logits(integration)
                 if ffn_r:
                     _patch_qwen_ffn(integration)
+                    patch_qwen_moe_ffn(integration)
                 set_active_integration("vllm", integration)
                 undo.pop_all()
             finally:
