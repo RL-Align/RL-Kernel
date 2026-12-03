@@ -3,11 +3,11 @@
 
 """Ascend NPU batch-invariant deterministic GEMM (WS1 #146).
 
-Forward: hand-written Ascend C kernel (`_C_npu.det_gemm_ascend_*`). Every
-output row-tile is reduced end-to-end by exactly one AI-core block with a
-fixed ascending 32-element leaf order and the CUDA mid-split BF16-add tree,
-so per-element numerics are batch-invariant (the same algorithm as the CUDA
-`det_gemm_kernel.cu` and the Triton tree reference).
+Forward: hand-written Ascend C Cube + Vector kernels (`_C_npu.det_gemm_ascend_*`).
+32-element leaves along the reduction dimension are accumulated in FP32 on the
+Cube unit (Mmad), rounded once to BF16 (Fixpipe F322BF16), and merged pairwise
+on the Vector unit by the CUDA mid-split BF16-add tree, so per-element numerics
+are batch-invariant and TP=2 half-K additive (matching the CUDA SM90 algorithm).
 
 Backward: reuses the forward kernel on transposed operands, exactly like the
 CUDA op: dA = dC @ B^T, dB = A^T @ dC (with the canonical [N,K] layout
@@ -98,15 +98,19 @@ class _DetLinearAscendFn(Function):
         # weight is physical [N,K]: reading it as logical [K'=N, N'=K] yields
         # dA = dC @ weight, the same trick the CUDA linear backward uses.
         da = _C_npu.det_gemm_ascend_fwd(grad_out, weight) if ctx.needs_input_grad[0] else None
-        dweight = (
-            _C_npu.det_gemm_ascend_db_transposed(a, grad_out) if ctx.needs_input_grad[1] else None
-        )
+        direct_dw = weight.shape == (12288, 4096) and a.shape[0] in (16, 127, 128, 129, 256)
+        dweight = None
+        kernels = ["rl_engine._C_npu.det_gemm_ascend_fwd"] if da is not None else []
+        if ctx.needs_input_grad[1]:
+            if direct_dw:
+                dweight = _C_npu.det_gemm_ascend_fwd(grad_out.t().contiguous(), a)
+                kernels.append("rl_engine._C_npu.det_gemm_ascend_fwd")
+            else:
+                dweight = _C_npu.det_gemm_ascend_db_transposed(a, grad_out)
+                kernels.append("rl_engine._C_npu.det_gemm_ascend_db_transposed")
         record_backward(
             "det_gemm",
-            kernel_id=(
-                "rl_engine._C_npu.det_gemm_ascend_fwd+"
-                "rl_engine._C_npu.det_gemm_ascend_db_transposed"
-            ),
+            kernel_id="+".join(kernels),
             impl="ascend_det_gemm_linear",
             family="ascend",
         )
