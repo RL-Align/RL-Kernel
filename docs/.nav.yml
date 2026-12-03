@@ -19,6 +19,7 @@ nav:
       - operators/qwenimage-adaln-mod-projection.md
       - operators/qwenimage-final-adaln-out.md
       - operators/qwenimage-sp.md
+      - operators/tp-qkv-bias-gemm.md
       - operators/activation.md
       - operators/latent-normalize.md
       - operators/adaln-modulation.md
