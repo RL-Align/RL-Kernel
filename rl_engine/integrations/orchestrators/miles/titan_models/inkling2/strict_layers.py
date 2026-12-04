@@ -7,7 +7,9 @@ model before FSDP2 / EP wrap it, so parameter names, sharding and the weight
 sync stay the Miles ones. The arithmetic is not written here: every forward
 calls the operators of ``rl_engine.models.inkling2.strict`` (the framework-free
 model whose ``forward_full`` the trainer must match bit for bit), composed the
-way ``StrictInkling2Model._layer`` composes them. The Miles composition code
+way ``StrictInkling2Model._layer`` composes them, with the strict model's own
+training layout (``strict.layout.full_layout`` / ``conv_history``) and per-expert
+step (``strict.moe.expert_rows``). The Miles composition code
 (``Inkling2Block.forward``, ``Inkling2Model.forward``) runs unchanged; it
 already mirrors ``_layer`` / ``_run``.
 
@@ -19,7 +21,7 @@ records as a fallback.
 from __future__ import annotations
 
 import importlib
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -58,6 +60,8 @@ class _Strict:
 
     pkg: Any = None
     ops: Any = None
+    layout: Any = None
+    moe: Any = None
     config: Any = None
     attention: Any = None
     attention_name = "reference"
@@ -69,8 +73,13 @@ def strict_available() -> bool:
     try:
         _Strict.pkg = importlib.import_module(STRICT_PACKAGE)
         _Strict.ops = importlib.import_module(STRICT_PACKAGE + ".ops")
-    except ImportError:
-        _Strict.pkg = _Strict.ops = None
+        _Strict.layout = importlib.import_module(STRICT_PACKAGE + ".layout")
+        _Strict.moe = importlib.import_module(STRICT_PACKAGE + ".moe")
+        for name in ("full_layout", "conv_history"):
+            getattr(_Strict.layout, name)
+        _Strict.moe.expert_rows
+    except (ImportError, AttributeError):
+        _Strict.pkg = _Strict.ops = _Strict.layout = _Strict.moe = None
         return False
     return True
 
@@ -89,16 +98,14 @@ def _local(t):
 
 
 def _full_layout(positions: torch.Tensor):
-    """The strict model's packed training layout of ``positions`` (its own code)."""
-    model_mod = importlib.import_module(STRICT_PACKAGE + ".model")
-    public = getattr(model_mod, "full_layout", None)
-    if public is not None:
-        return public(positions, _Strict.config)
-    cls = model_mod.StrictInkling2Model
-    shim = SimpleNamespace(device=positions.device, config=_Strict.config)
-    shim._tau = MethodType(cls._tau, shim)
-    shim._history_index = MethodType(cls._history_index, shim)
-    return cls._full_layout(shim, positions)
+    """``strict.layout.full_layout``: the packed training layout ``forward_full`` uses."""
+    cfg = _Strict.config
+    return _Strict.layout.full_layout(
+        positions,
+        sconv_kernel=cfg.sconv_kernel,
+        log_n_floor=cfg.log_n_floor,
+        log_alpha=cfg.log_alpha,
+    )
 
 
 def layout_of(positions: torch.Tensor):
@@ -111,13 +118,11 @@ def layout_of(positions: torch.Tensor):
 
 
 def _conv(x, positions, kernel, *, dynamic=None, heads=1):
-    """``StrictInkling2Model._conv`` for a training call (zero state, history from ``x``)."""
+    """The strict model's training convolution: zero state, history from ``x``."""
     layout = layout_of(positions)
-    taps = _Strict.config.sconv_kernel - 1
-    state = x.new_zeros((layout.num_segments * taps, x.shape[-1]))
-    ext = torch.cat((state, x))
+    history, _ = _Strict.layout.conv_history(x, layout)
     extra = {} if dynamic is None else {"dynamic": dynamic, "heads": heads}
-    return _Strict.ops.short_conv(x, ext[layout.hist_index], layout.pos, kernel, **extra)
+    return _Strict.ops.short_conv(x, history, layout.pos, kernel, **extra)
 
 
 # ---------------------------------------------------------------- modules ---
@@ -259,7 +264,7 @@ class StrictRoutedExperts(RoutedExperts):
         from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
 
         del padding_mask_T
-        ops, moe = _Strict.ops, importlib.import_module(STRICT_PACKAGE + ".moe")
+        moe = _Strict.moe
         T, K = topk_expert_ids_TK.shape
         dispatcher = self.token_dispatcher
         routed_RD, tokens_per_local_expert, metadata = dispatcher.dispatch(
@@ -277,8 +282,11 @@ class StrictRoutedExperts(RoutedExperts):
             group = rows[offset : offset + count]
             # checkpoint layout: row 2f is gate f, row 2f + 1 is up f (a pure row permutation)
             w13_e = _bf16(w13[expert].transpose(0, 1).reshape(-1, w13.shape[-1]))
-            hidden = ops.softcapped_swiglu(ops.det_linear(group, w13_e), act.gate_cap, act.up_cap)
-            outputs.append(ops.det_linear(hidden, _bf16(w2[expert])))
+            outputs.append(
+                moe.expert_rows(
+                    group, w13_e, _bf16(w2[expert]), gate_cap=act.gate_cap, up_cap=act.up_cap
+                )
+            )
             offset += count
         out_RD = torch.cat(outputs) if outputs else rows.new_zeros((0, rows.shape[-1]))
         if getattr(dispatcher, "ep_mesh", None) is not None:
@@ -335,7 +343,7 @@ def bind_layers(model, hf_config, *, attention_backend: str = "reference") -> di
         "sink_gate": "rl_engine.sink_gate.apply_attention_sink_gate",
         "message_controller": "rl_engine.strict.ops.message_controller",
         "router": "rl_engine.strict.ops.route",
-        "experts": f"rl_engine.strict.ops.det_linear+softcapped_swiglu[{gemm}]",
+        "experts": f"rl_engine.strict.moe.expert_rows[{gemm}]",
         "expert_merge": "rl_engine.strict.moe.combine_expert_rows",
     }
     groups.update(ids)
