@@ -32,10 +32,3 @@ def test_benchmark_visits_both_backends_for_each_strategy(operation):
             assert len(samples[name, order.value]) == 2
         assert providers[name].call_args_list == expected_calls
     assert barrier.call_count == len(samples) * 3
-
-
-def test_strategy_pr_can_benchmark_one_ordering():
-    selected = ReductionOrdering.LEFT_FOLD
-    providers = {"triton": Mock(), "pytorch": Mock()}
-    samples = run_benchmark("mul", providers, synchronize=Mock(), orderings=[selected], repeats=1)
-    assert list(samples) == [("triton", selected.value), ("pytorch", selected.value)]

@@ -9,8 +9,8 @@ sum(input, axis=None, reduction_ordering=None, empty_value=None)
 reduce(input, axis, combine_fn, reduction_ordering=None, empty_value=None)
 ```
 
-Both entry points remove the selected axis. Negative axes count from the end.
-`axis=None` flattens in logical row-major order. The input dtype sets the precision.
+The API reduces the selected axis in the input dtype. Negative axes count from the
+end and `axis=None` selects all elements in logical row-major order.
 `sum` passes its arguments to `reduce` with built-in addition. Triton's
 `ordered.add` and `ordered.mul` correspond to `torch.add` and `torch.mul`.
 
@@ -23,22 +23,16 @@ inputs. A Triton caller uses the same helper before launch.
 
 ## Adding a strategy
 
-`ReductionOrdering` names the three planned strategies. The common framework
-handles the API and dispatch. Until a strategy is implemented, a nonempty input
-reports that strategy's name, including for a single element.
+The framework starts with an empty `ReductionOrdering` enum and a placeholder
+in each backend's `reduce` for nonempty inputs. Add one enum member in the
+same PR as its PyTorch and Triton implementations. The release default will be
+chosen after the strategies have been benchmarked.
 
-1. Add the PyTorch implementation to `_IMPLEMENTATIONS`. It receives the input
-   with the reduction axis last and the original binary combiner.
-2. Connect the matching branch of Triton's `_reduce_axis` to an inlined
-   `@triton.jit` function. It receives the prepared tile, normalized axis and
-   compile-time combiner.
-3. Use the shared `order` pytest fixture to exercise each ordering.
-   `check_row_results` takes the same input and three callables for the PyTorch
-   reference, training and inference. It checks shape, dtype and output bits.
-   The strategy PR supplies the real callables and records its device results.
-
-Omitted and explicit `None` orderings use the same provisional default.
-The release default will be selected after benchmarking all three implementations.
+The `order` pytest fixture and the benchmark iterate over the enum. A new
+member automatically gets a PyTorch sum smoke test and a benchmark case for
+each backend. For numerical acceptance, pass that ordering and the reference,
+training and inference callables to `check_row_results`. It checks shape, dtype
+and output bits on the same input.
 
 ## Checking the framework
 
@@ -52,9 +46,8 @@ The second command lists the benchmark cases. For measurements, use
 the same prepared workload and supply its device's completion barrier. The
 harness collects raw end-to-end samples in microseconds. For addition it runs
 native `tl.sum` and `torch.sum` once per workload, then measures the
-`triton` and `pytorch` providers for every ordering. Other combiners run
-only the two ordered providers. Use `orderings=[ReductionOrdering.LEFT_FOLD]`,
-for example, to benchmark a strategy as soon as its implementations are ready.
+`triton` and `pytorch` providers for each registered ordering.
+The initial sum benchmark therefore lists just the two native baselines.
 
 The [implementation plan](https://github.com/RL-Align/RL-Kernel/issues/728#user-content-implementation-plan)
 lists the per-strategy numerical acceptance cases and benchmark workloads.

@@ -7,15 +7,9 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
-from rl_engine.contracts.operators.ordered_reduction import (
-    DEFAULT_ORDERING,
-    ReductionOrdering,
-    empty_result,
-)
+from rl_engine.contracts.operators.ordered_reduction import empty_result
 
 Combine = Callable[[Tensor, Tensor], Tensor]
-# Each strategy takes the rows with the reduction axis last and the original combiner.
-_IMPLEMENTATIONS: dict[ReductionOrdering, Callable[[Tensor, Combine], Tensor]] = {}
 
 
 def reduce(
@@ -25,24 +19,13 @@ def reduce(
     reduction_ordering: str | None = None,
     empty_value=None,
 ) -> Tensor:
-    """Reduce one axis in the input dtype. An explicit None axis flattens in logical order."""
-    order = ReductionOrdering(
-        DEFAULT_ORDERING if reduction_ordering is None else reduction_ordering
-    )
+    """Reduce one axis with the supplied elementwise combiner."""
     if not callable(combine_fn):
         raise TypeError("combine_fn must be an elementwise binary callable")
     if input.numel() == 0:
         return empty_result(input, axis, empty_value)
-    if axis is None:
-        rows = input.reshape(-1)
-    else:
-        values = input if input.ndim else input.reshape(1)
-        rows = values.movedim(axis, -1)
-
-    implementation = _IMPLEMENTATIONS.get(order)
-    if implementation is None:
-        raise NotImplementedError(f"Missing PyTorch reduction for {order.value}")
-    return implementation(rows, combine_fn)
+    # TODO: Dispatch nonempty inputs when the first strategy lands.
+    raise NotImplementedError("No ordered reduction strategy is implemented yet")
 
 
 def sum(

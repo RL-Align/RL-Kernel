@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Names and empty-axis semantics shared by the two ordered-reduction backends."""
+"""Shared ordering enum and empty-axis semantics for ordered reductions."""
 
 from enum import Enum
 
@@ -8,15 +8,7 @@ import torch
 
 
 class ReductionOrdering(str, Enum):
-    """Pass a member's string value as a compile-time argument to a fused kernel."""
-
-    LEFT_FOLD = "LEFT_FOLD"
-    INNER_TREE = "INNER_TREE"
-    COLUMN_FOLD_256 = "COLUMN_FOLD_256"
-
-
-# The RFC reference uses this provisional default until task 5 compares all three trees.
-DEFAULT_ORDERING = ReductionOrdering.COLUMN_FOLD_256.value
+    """Each strategy PR adds its member alongside its PyTorch and Triton implementations."""
 
 
 def empty_result(input: torch.Tensor, axis: int | None, empty_value=None) -> torch.Tensor:

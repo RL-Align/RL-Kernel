@@ -12,20 +12,20 @@ def _bits(tensor):
     return tensor.reshape(-1).clone(memory_format=torch.contiguous_format).view(torch.uint8)
 
 
-@pytest.fixture(params=list(ReductionOrdering), ids=lambda order: order.name)
+@pytest.fixture(params=list(ReductionOrdering))
 def order(request):
     return request.param.value
 
 
 @pytest.fixture
-def check_row_results(order):
+def check_row_results():
     """Compare one ordering's reference, training and inference calls on the same input."""
 
-    def check(x, *, reference, training, inference):
-        expected = reference(x, reduction_ordering=order)
-        trained = training(x, reduction_ordering=order)
+    def check(x, *, reference, training, inference, reduction_ordering=None):
+        expected = reference(x, reduction_ordering=reduction_ordering)
+        trained = training(x, reduction_ordering=reduction_ordering)
         with torch.inference_mode():
-            inferred = inference(x, reduction_ordering=order)
+            inferred = inference(x, reduction_ordering=reduction_ordering)
         expected_bits = _bits(expected)
         for label, result in (("training", trained), ("inference", inferred)):
             assert result.shape == expected.shape, label
