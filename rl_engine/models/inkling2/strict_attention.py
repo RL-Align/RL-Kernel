@@ -80,7 +80,7 @@ def strict_relative_attention(
     q_THD: torch.Tensor,
     k_TKD: torch.Tensor,
     v_TKD: torch.Tensor,
-    rel_THE: torch.Tensor,
+    rel_THE: Optional[torch.Tensor],
     cu_seqlens: torch.Tensor,
     *,
     is_local: bool,
@@ -89,6 +89,8 @@ def strict_relative_attention(
     meta: Optional[AttentionMeta] = None,
     gate: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
+    rel_r: Optional[torch.Tensor] = None,
+    rel_proj: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Training layout; drop-in for Miles ``relative_attention`` (returns out, lse).
 
@@ -108,6 +110,8 @@ def strict_relative_attention(
         meta=meta,
         gate=gate,
         sinks=sinks,
+        rel_r=rel_r,
+        rel_proj=rel_proj,
     )
 
 
@@ -115,7 +119,7 @@ def strict_relative_attention_chunk(
     q_THD: torch.Tensor,
     k_TKD: torch.Tensor,
     v_TKD: torch.Tensor,
-    rel_THE: torch.Tensor,
+    rel_THE: Optional[torch.Tensor],
     cu_q: torch.Tensor,
     q_start_positions: torch.Tensor,
     kv_starts: torch.Tensor,
@@ -127,6 +131,8 @@ def strict_relative_attention_chunk(
     meta: Optional[AttentionMeta] = None,
     gate: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
+    rel_r: Optional[torch.Tensor] = None,
+    rel_proj: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Prefill chunk with contiguous K/V history (inference, no autograd).
 
@@ -146,6 +152,8 @@ def strict_relative_attention_chunk(
         meta=meta,
         gate=gate,
         sinks=sinks,
+        rel_r=rel_r,
+        rel_proj=rel_proj,
         pack_gqa=pack_gqa,
     )
 
@@ -154,7 +162,7 @@ def strict_relative_attention_paged(
     q_THD: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    rel_THE: torch.Tensor,
+    rel_THE: Optional[torch.Tensor],
     cu_q: torch.Tensor,
     q_start_positions: torch.Tensor,
     page_table: torch.Tensor,
@@ -167,6 +175,8 @@ def strict_relative_attention_paged(
     meta: Optional[AttentionMeta] = None,
     gate: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
+    rel_r: Optional[torch.Tensor] = None,
+    rel_proj: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode (one query per sequence) or prefill over a paged cache (no autograd).
 
@@ -188,6 +198,8 @@ def strict_relative_attention_paged(
         meta=meta,
         gate=gate,
         sinks=sinks,
+        rel_r=rel_r,
+        rel_proj=rel_proj,
         pack_gqa=pack_gqa,
     )
 

@@ -549,3 +549,104 @@ def test_gated_backward_deterministic_and_close_to_reference(lengths, window, qk
     for name, got, ref in zip("q k v rel gate sinks".split(), first, leaves):
         err = (got.float() - ref.grad).norm() / ref.grad.norm().clamp_min(1e-12)
         assert err < 1e-2, f"d{name} relative error {err:.3e}"
+
+
+def _rel_inputs(tokens, seed, extent=E):
+    gen = torch.Generator().manual_seed(seed)
+    r = (torch.randn(tokens, HQ, 16, generator=gen) * 2).bfloat16().cuda()
+    proj = (torch.randn(16, extent, generator=gen) * 0.3).cuda()  # fp32 parameter, like Miles
+    return r, proj
+
+
+@pytest.mark.parametrize("window", [1023, None, 100])
+def test_fused_relative_projection_is_bitwise_the_projected_rel(window):
+    from rl_engine.models.inkling2.relative_bias import project_relative_logits
+
+    sa = _strict()
+    lengths = [1300, 333, 1]
+    q, k, v, _, cu = _inputs(lengths, seed=81)
+    r, proj = _rel_inputs(q.shape[0], seed=82)
+    rel = project_relative_logits(r, proj)
+    is_local = window is not None
+    sw = (window or 0) + 1
+    gate, sinks = _gate_inputs(q.shape[0], seed=83)
+    for g, sk in ((None, None), (gate, sinks)):
+        ref = sa.strict_relative_attention(
+            q, k, v, rel, cu, is_local=is_local, sliding_window=sw, gate=g, sinks=sk
+        )
+        got = sa.strict_relative_attention(
+            q,
+            k,
+            v,
+            None,
+            cu,
+            is_local=is_local,
+            sliding_window=sw,
+            gate=g,
+            sinks=sk,
+            rel_r=r,
+            rel_proj=proj,
+        )
+        assert torch.equal(got[0], ref[0]) and torch.equal(got[1], ref[1])
+        k_cache, v_cache, table = _paged_cache(k, v, cu, 128, seed=84)
+        seq_of_row = torch.repeat_interleave(
+            torch.arange(len(lengths)), torch.tensor(lengths)
+        ).cuda()
+        pos = torch.cat([torch.arange(n) for n in lengths]).int().cuda()
+        cu_q = torch.arange(q.shape[0] + 1, dtype=torch.int32, device="cuda")
+        dec = sa.strict_relative_attention_paged(
+            q,
+            k_cache,
+            v_cache,
+            None,
+            cu_q,
+            pos,
+            table[seq_of_row],
+            is_local=is_local,
+            sliding_window=sw,
+            gate=g,
+            sinks=sk,
+            rel_r=r,
+            rel_proj=proj,
+        )
+        assert torch.equal(dec[0], ref[0]) and torch.equal(dec[1], ref[1])
+
+
+@pytest.mark.parametrize("lengths,window,qk_scale", LAYOUTS)
+def test_fused_relative_projection_backward(lengths, window, qk_scale):
+    from rl_engine.models.inkling2.relative_bias import project_relative_logits
+
+    sa = _strict()
+    q, k, v, _, cu = _inputs(lengths, seed=91, qk_scale=qk_scale)
+    r, proj = _rel_inputs(q.shape[0], seed=92)
+    is_local = window is not None
+    sw = (window or 0) + 1
+    gen = torch.Generator().manual_seed(93)
+    g_out = torch.randn(q.shape, generator=gen).cuda()
+    g_lse = torch.randn(q.shape[:2], generator=gen).cuda()
+
+    def run():
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v, r, proj)]
+        out, lse = sa.strict_relative_attention(
+            *leaves[:3],
+            None,
+            cu,
+            is_local=is_local,
+            sliding_window=sw,
+            rel_r=leaves[3],
+            rel_proj=leaves[4],
+        )
+        torch.autograd.backward((out, lse), (g_out, g_lse))
+        return [t.grad for t in leaves]
+
+    first, second = run(), run()
+    for a, b in zip(first, second):
+        assert torch.equal(a, b)
+    assert first[3].dtype == r.dtype and first[4].dtype == proj.dtype
+    leaves = [t.detach().float().requires_grad_(True) for t in (q, k, v, r, proj)]
+    rel = project_relative_logits(leaves[3], leaves[4])
+    ref_out, ref_lse = _reference(*leaves[:3], rel, cu, window)
+    torch.autograd.backward((ref_out, ref_lse), (g_out, g_lse))
+    for name, got, ref in zip("q k v r proj".split(), first, leaves):
+        err = (got.float() - ref.grad).norm() / ref.grad.norm().clamp_min(1e-12)
+        assert err < 1e-2, f"d{name} relative error {err:.3e}"

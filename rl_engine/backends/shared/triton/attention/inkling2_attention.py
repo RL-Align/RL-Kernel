@@ -96,6 +96,42 @@ def _tile_page(PT, seq, pt_stride, t, kv_len, page_size, BLOCK_N: tl.constexpr):
 
 
 @triton.jit
+def _bias(
+    REL,
+    rel_off,
+    RR,
+    rr_off,
+    PW,
+    s_pw,
+    dist,
+    mask,
+    row_mask,
+    FUSED_REL: tl.constexpr,
+    NCH: tl.constexpr,
+):
+    """Relative bias of one tile in fp32, as the value of a ``rel.dtype`` tensor.
+
+    Unfused: gather ``rel[row, head, dist]``.  Fused: compute it from ``r`` [.., NCH] and
+    the projection ``w`` [NCH, extent] exactly like ``project_relative_logits``: fp32
+    ``out = r_0 * w_0``, then ``out = out + r_c * w_c`` channel by channel, each multiply
+    and add rounded on its own (``mul_rn`` / ``add_rn`` are never contracted to an FMA),
+    then rounded to ``r``'s dtype.  ``rel_off`` / ``rr_off`` are per-row element offsets.
+    """
+    if FUSED_REL:
+        r_c = tl.load(RR + rr_off, mask=row_mask, other=0.0).to(tl.float32)
+        w_c = tl.load(PW + dist, mask=mask, other=0.0).to(tl.float32)
+        acc = libdevice.mul_rn(r_c[:, None], w_c)
+        for c in range(1, NCH):  # not unrolled: fewer live registers, measured faster
+            r_c = tl.load(RR + rr_off + c, mask=row_mask, other=0.0).to(tl.float32)
+            w_c = tl.load(PW + c * s_pw + dist, mask=mask, other=0.0).to(tl.float32)
+            acc = libdevice.add_rn(acc, libdevice.mul_rn(r_c[:, None], w_c))
+        bias = acc.to(RR.dtype.element_ty).to(tl.float32)
+    else:
+        bias = tl.load(REL + rel_off[:, None] + dist, mask=mask, other=0.0).to(tl.float32)
+    return bias
+
+
+@triton.jit
 def _scores(
     q,
     k,
@@ -108,8 +144,14 @@ def _scores(
     row_ok,
     kmask,
     sm_scale,
+    RR,
+    rr_off,
+    PW,
+    s_pw,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
+    FUSED_REL: tl.constexpr,
+    NCH: tl.constexpr,
 ):
     """Base-2 logits of one [BLOCK_M, BLOCK_N] tile; masked entries are -inf."""
     s = tl.dot(q, tl.trans(k))
@@ -120,7 +162,7 @@ def _scores(
     has_bias = keep & (dist < EXTENT)
     # head_off is a scalar (one head per program) or a per-row vector (GQA-packed rows)
     row_off = rel_rows * s_rt + head_off
-    bias = tl.load(REL + row_off[:, None] + dist, mask=has_bias, other=0.0).to(tl.float32)
+    bias = _bias(REL, row_off, RR, rr_off, PW, s_pw, dist, has_bias, row_ok, FUSED_REL, NCH)
     s = s * sm_scale
     s = tl.where(has_bias, s + bias, s)
     s2 = tl.where(keep, s * 1.4426950408889634, float("-inf"))
@@ -159,12 +201,18 @@ def _fwd_tile(
     s_rt,
     s_rh,
     sm_scale,
+    RR,
+    rr_off,
+    PW,
+    s_pw,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
     MODE: tl.constexpr,
     PAGED: tl.constexpr,
     BLOCK_N: tl.constexpr,
     USE_TMA: tl.constexpr = False,
+    FUSED_REL: tl.constexpr = False,
+    NCH: tl.constexpr = 16,
 ):
     """One key tile of the online softmax; returns the page of the next tile too.
 
@@ -204,8 +252,14 @@ def _fwd_tile(
             row_ok,
             kmask,
             sm_scale,
+            RR,
+            rr_off,
+            PW,
+            s_pw,
             WINDOW,
             EXTENT,
+            FUSED_REL,
+            NCH,
         )
     elif MODE == 1:
         if USE_TMA and not PAGED:
@@ -216,8 +270,8 @@ def _fwd_tile(
             v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
         dist = offs_m[:, None] - offs_n[None, :]
         row_off = q_rows * s_rt + h * s_rh
-        bias = tl.load(REL + row_off[:, None] + dist, mask=row_ok[:, None], other=0.0).to(
-            tl.float32
+        bias = _bias(
+            REL, row_off, RR, rr_off, PW, s_pw, dist, row_ok[:, None], row_ok, FUSED_REL, NCH
         )
         s = tl.dot(q, tl.trans(k)) * sm_scale
         s2 = (s + bias) * 1.4426950408889634
@@ -287,6 +341,11 @@ def _ink2_attn_fwd_kernel(
     s_sh,
     s_yt,
     s_yh,
+    RR,
+    PW,
+    s_rr_t,
+    s_rr_h,
+    s_pw,
     sm_scale,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
@@ -299,6 +358,8 @@ def _ink2_attn_fwd_kernel(
     STORE_CTX: tl.constexpr,
     GATED: tl.constexpr,
     USE_TMA: tl.constexpr,
+    FUSED_REL: tl.constexpr,
+    NCH: tl.constexpr,
 ):
     # heaviest blocks first: later query blocks see more key tiles (full layers)
     bid = tl.num_programs(0) - 1 - tl.program_id(0)
@@ -330,6 +391,7 @@ def _ink2_attn_fwd_kernel(
     offs_d = tl.arange(0, HEAD_DIM)
     row_ok = (g < heads_per_prog) & (offs_m >= q_pos) & (offs_m < kv_len)
     q_rows = (q_loc + offs_m - q_pos).to(tl.int64)
+    rr_off = q_rows * s_rr_t + h * s_rr_h  # row offsets into r (fused relative projection)
     q = tl.load(
         Q + q_rows[:, None] * s_qt + h[:, None] * s_qh + offs_d[None, :],
         mask=row_ok[:, None],
@@ -373,6 +435,10 @@ def _ink2_attn_fwd_kernel(
         s_rt,
         s_rh,
         sm_scale,
+        RR,
+        rr_off,
+        PW,
+        s_pw,
     )
     # Segment bounds; all depend only on m_start.  d0: first tile with a key after m_start
     # (diagonal), w0: first tile fully inside every row's window.
@@ -385,15 +451,57 @@ def _ink2_attn_fwd_kernel(
         # local layers: [lo, w0) window edge | [w0, d0) mask-free with bias | [d0, end) diagonal
         for t in range(lo, w0):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
+                acc,
+                l_i,
+                m_i,
+                q,
+                t,
+                pg,
+                *args,
+                WINDOW,
+                EXTENT,
+                0,
+                PAGED,
+                BLOCK_N,
+                USE_TMA,
+                FUSED_REL,
+                NCH,
             )
         for t in range(w0, d0):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 1, PAGED, BLOCK_N, USE_TMA
+                acc,
+                l_i,
+                m_i,
+                q,
+                t,
+                pg,
+                *args,
+                WINDOW,
+                EXTENT,
+                1,
+                PAGED,
+                BLOCK_N,
+                USE_TMA,
+                FUSED_REL,
+                NCH,
             )
         for t in range(d0, end):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
+                acc,
+                l_i,
+                m_i,
+                q,
+                t,
+                pg,
+                *args,
+                WINDOW,
+                EXTENT,
+                0,
+                PAGED,
+                BLOCK_N,
+                USE_TMA,
+                FUSED_REL,
+                NCH,
             )
     else:
         # full layers: [lo, w0) window edge | [w0, a1) mask-free beyond the extent |
@@ -401,16 +509,58 @@ def _ink2_attn_fwd_kernel(
         if WINDOW >= 0:
             for t in range(lo, w0):
                 acc, l_i, m_i, pg = _fwd_tile(
-                    acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
+                    acc,
+                    l_i,
+                    m_i,
+                    q,
+                    t,
+                    pg,
+                    *args,
+                    WINDOW,
+                    EXTENT,
+                    0,
+                    PAGED,
+                    BLOCK_N,
+                    USE_TMA,
+                    FUSED_REL,
+                    NCH,
                 )
         a1 = tl.minimum(tl.maximum(tl.maximum(m_start - EXTENT + 1, 0) // BLOCK_N, w0), d0)
         for t in range(w0, a1):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 2, PAGED, BLOCK_N, USE_TMA
+                acc,
+                l_i,
+                m_i,
+                q,
+                t,
+                pg,
+                *args,
+                WINDOW,
+                EXTENT,
+                2,
+                PAGED,
+                BLOCK_N,
+                USE_TMA,
+                FUSED_REL,
+                NCH,
             )
         for t in range(a1, end):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
+                acc,
+                l_i,
+                m_i,
+                q,
+                t,
+                pg,
+                *args,
+                WINDOW,
+                EXTENT,
+                0,
+                PAGED,
+                BLOCK_N,
+                USE_TMA,
+                FUSED_REL,
+                NCH,
             )
 
     has_mass = l_i > 0.0
@@ -473,10 +623,17 @@ def _bwd_dq_tile(
     s_rt,
     s_rh,
     sm_scale,
+    RR,
+    PW,
+    s_rr_t,
+    s_rr_h,
+    s_pw,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
     MODE: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    FUSED_REL: tl.constexpr = False,
+    NCH: tl.constexpr = 16,
 ):
     # MODE 0 masked; 2: all keys visible to all rows, at distance >= extent (no bias).
     offs_n = t * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -512,8 +669,14 @@ def _bwd_dq_tile(
             row_ok,
             kmask,
             sm_scale,
+            RR,
+            rows_m * s_rr_t + h * s_rr_h,
+            PW,
+            s_pw,
             WINDOW,
             EXTENT,
+            FUSED_REL,
+            NCH,
         )
         p = tl.where(keep, tl.math.exp2(s2 - lse2[:, None]), 0.0)
         dp = tl.dot(do, tl.trans(v))
@@ -551,10 +714,17 @@ def _bwd_dkv_tile(
     s_dt,
     s_dh,
     sm_scale,
+    RR,
+    PW,
+    s_rr_t,
+    s_rr_h,
+    s_pw,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
     MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    FUSED_REL: tl.constexpr = False,
+    NCH: tl.constexpr = 16,
 ):
     # MODE 0 masked.  MODE 1 / 2: every row of the query tile is valid and sees every
     # key of the block; 1 inside the extent (bias kept), 2 at distance >= extent.
@@ -568,7 +738,19 @@ def _bwd_dkv_tile(
         dist = offs_m[:, None] - offs_n[None, :]
         row_off = rows_m * s_rt + h * s_rh
         # key columns past the document end are never stored; keep their reads in bounds
-        bias = tl.load(REL + row_off[:, None] + dist, mask=kmask[None, :], other=0.0).to(tl.float32)
+        bias = _bias(
+            REL,
+            row_off,
+            RR,
+            rows_m * s_rr_t + h * s_rr_h,
+            PW,
+            s_pw,
+            dist,
+            kmask[None, :],
+            offs_m >= 0,
+            FUSED_REL,
+            NCH,
+        )
         s2 = (tl.dot(q, tl.trans(k)) * sm_scale + bias) * 1.4426950408889634
         p = tl.math.exp2(s2 - lse2[:, None])
         dv = tl.dot(tl.trans(p.to(do.dtype)), do, dv)
@@ -608,8 +790,14 @@ def _bwd_dkv_tile(
             row_ok,
             kmask,
             sm_scale,
+            RR,
+            rows_m * s_rr_t + h * s_rr_h,
+            PW,
+            s_pw,
             WINDOW,
             EXTENT,
+            FUSED_REL,
+            NCH,
         )
         p = tl.where(keep, tl.math.exp2(s2 - lse2[:, None]), 0.0)
         dv = tl.dot(tl.trans(p.to(do.dtype)), do, dv)
@@ -643,12 +831,19 @@ def _ink2_attn_bwd_dq_kernel(
     s_dt,
     s_dh,
     sm_scale,
+    RR,
+    PW,
+    s_rr_t,
+    s_rr_h,
+    s_pw,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
     GROUP: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    FUSED_REL: tl.constexpr,
+    NCH: tl.constexpr,
 ):
     bid = tl.program_id(0)
     h = tl.program_id(1)
@@ -710,11 +905,18 @@ def _ink2_attn_bwd_dq_kernel(
         s_rt,
         s_rh,
         sm_scale,
+        RR,
+        PW,
+        s_rr_t,
+        s_rr_h,
+        s_pw,
     )
     if WINDOW >= 0 and WINDOW < EXTENT:
         # local layers: one masked loop (a mask-free interior path measured slower for dq)
         for t in range(lo, end):
-            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N)
+            dq = _bwd_dq_tile(
+                dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N, FUSED_REL, NCH
+            )
     else:
         # same split as the forward: [lo, w0) masked | [w0, a1) plain | [a1, end) masked
         d0 = tl.maximum((m_start + 1) // BLOCK_N, lo)
@@ -722,12 +924,18 @@ def _ink2_attn_bwd_dq_kernel(
         if WINDOW >= 0:
             w0 = tl.minimum(tl.maximum(_cdiv_pos(m_start + BLOCK_M - 1 - WINDOW, BLOCK_N), lo), d0)
             for t in range(lo, w0):
-                dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N)
+                dq = _bwd_dq_tile(
+                    dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N, FUSED_REL, NCH
+                )
         a1 = tl.minimum(tl.maximum(tl.maximum(m_start - EXTENT + 1, 0) // BLOCK_N, w0), d0)
         for t in range(w0, a1):
-            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 2, BLOCK_N)
+            dq = _bwd_dq_tile(
+                dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 2, BLOCK_N, FUSED_REL, NCH
+            )
         for t in range(a1, end):
-            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N)
+            dq = _bwd_dq_tile(
+                dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N, FUSED_REL, NCH
+            )
 
     dq = dq * sm_scale
     tl.store(
@@ -761,12 +969,19 @@ def _ink2_attn_bwd_dkv_kernel(
     s_dt,
     s_dh,
     sm_scale,
+    RR,
+    PW,
+    s_rr_t,
+    s_rr_h,
+    s_pw,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
     GROUP: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    FUSED_REL: tl.constexpr,
+    NCH: tl.constexpr,
 ):
     bid = tl.program_id(0)
     kvh = tl.program_id(1)
@@ -816,16 +1031,51 @@ def _ink2_attn_bwd_dkv_kernel(
     args = (Q, DO, LSE2, DELTA, REL, loc, seq_len)
     for g in range(GROUP):
         h = kvh * GROUP + g
-        tail = (h, offs_n, offs_d, kmask, s_qt, s_qh, s_rt, s_rh, s_dt, s_dh, sm_scale)
+        tail = (h, offs_n, offs_d, kmask, s_qt, s_qh, s_rt, s_rh, s_dt, s_dh, sm_scale, RR, PW)
+        tail2 = (s_rr_t, s_rr_h, s_pw)
         for mt in range(q_lo, p0):
-            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 0, BLOCK_M)
+            dk, dv = _bwd_dkv_tile(
+                dk, dv, k, v, mt, *args, *tail, *tail2, WINDOW, EXTENT, 0, BLOCK_M, FUSED_REL, NCH
+            )
         for mt in range(p0, p1):
             if WINDOW >= 0 and WINDOW < EXTENT:  # compile-time choice
-                dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 1, BLOCK_M)
+                dk, dv = _bwd_dkv_tile(
+                    dk,
+                    dv,
+                    k,
+                    v,
+                    mt,
+                    *args,
+                    *tail,
+                    *tail2,
+                    WINDOW,
+                    EXTENT,
+                    1,
+                    BLOCK_M,
+                    FUSED_REL,
+                    NCH,
+                )
             else:
-                dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 2, BLOCK_M)
+                dk, dv = _bwd_dkv_tile(
+                    dk,
+                    dv,
+                    k,
+                    v,
+                    mt,
+                    *args,
+                    *tail,
+                    *tail2,
+                    WINDOW,
+                    EXTENT,
+                    2,
+                    BLOCK_M,
+                    FUSED_REL,
+                    NCH,
+                )
         for mt in range(p1, q_hi + 1):
-            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 0, BLOCK_M)
+            dk, dv = _bwd_dkv_tile(
+                dk, dv, k, v, mt, *args, *tail, *tail2, WINDOW, EXTENT, 0, BLOCK_M, FUSED_REL, NCH
+            )
 
     dk = dk * sm_scale
     tl.store(
@@ -919,29 +1169,136 @@ def _ink2_attn_bwd_pre_kernel(
     tl.store(LSE2 + r64 * s_lt + h * s_lh, lse * 1.4426950408889634, mask=ok)
 
 
+@triton.jit
+def _rel_proj_bwd_r_kernel(
+    DREL,
+    PW,
+    DR,
+    n_rows,
+    s_pw,
+    E: tl.constexpr,
+    NCH: tl.constexpr,
+    BR: tl.constexpr,
+    BE: tl.constexpr,
+):
+    """d_r[row, c] = sum_d d_rel[row, d] * w[c, d]; one block of rows, d in fixed order."""
+    rows = tl.program_id(0) * BR + tl.arange(0, BR)
+    ok = rows < n_rows
+    r64 = rows.to(tl.int64)
+    cc = tl.arange(0, NCH)
+    acc = tl.zeros([BR, NCH], tl.float32)
+    for e0 in range(0, E, BE):
+        ee = e0 + tl.arange(0, BE)
+        g = tl.load(DREL + r64[:, None] * E + ee[None, :], mask=ok[:, None], other=0.0)
+        w = tl.load(PW + cc[None, :] * s_pw + ee[:, None])  # [BE, NCH]
+        acc = tl.dot(g, w.to(g.dtype), acc)
+    tl.store(DR + r64[:, None] * NCH + cc[None, :], acc.to(DR.dtype.element_ty), mask=ok[:, None])
+
+
+@triton.jit
+def _rel_proj_bwd_w_kernel(
+    DREL,
+    RR,
+    WS,
+    n_rows,
+    CHUNK: tl.constexpr,
+    E: tl.constexpr,
+    NCH: tl.constexpr,
+    BR: tl.constexpr,
+    BE: tl.constexpr,
+):
+    """WS[chunk, c, d] = sum over the chunk's rows of r[row, c] * d_rel[row, d] (fixed order)."""
+    chunk = tl.program_id(0)
+    eb = tl.program_id(1)
+    ee = eb * BE + tl.arange(0, BE)
+    cc = tl.arange(0, NCH)
+    acc = tl.zeros([NCH, BE], tl.float32)
+    for r0 in range(0, CHUNK, BR):
+        rows = chunk * CHUNK + r0 + tl.arange(0, BR)
+        ok = rows < n_rows
+        r64 = rows.to(tl.int64)
+        rr = tl.load(RR + r64[:, None] * NCH + cc[None, :], mask=ok[:, None], other=0.0)
+        g = tl.load(DREL + r64[:, None] * E + ee[None, :], mask=ok[:, None], other=0.0)
+        acc = tl.dot(tl.trans(rr.to(g.dtype)), g, acc)
+    tl.store(WS + (chunk * NCH + cc[:, None]) * E + ee[None, :], acc)
+
+
+@triton.jit
+def _ordered_fold_kernel(WS, OUT, n_chunks, numel, BLOCK: tl.constexpr):
+    """OUT[i] = sum over chunks of WS[chunk, i], chunks in increasing order."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ok = offs < numel
+    acc = tl.zeros([BLOCK], tl.float32)
+    for c in range(0, n_chunks):
+        acc = acc + tl.load(WS + c * numel + offs, mask=ok, other=0.0)  # < 2**31 elements
+    tl.store(OUT + offs, acc.to(OUT.dtype.element_ty), mask=ok)
+
+
+_REL_W_CHUNK = 2048  # rows per partial of the projection-weight gradient (fixed)
+
+
+def _rel_proj_backward(
+    drel: torch.Tensor, rel_r: torch.Tensor, w: torch.Tensor, proj_dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gradients of r [T, H, NCH] and of the projection [NCH, E] from d_rel [T, H, E]."""
+    nch, extent = w.shape
+    rows = drel.shape[0] * drel.shape[1]
+    dr = torch.empty_like(rel_r)
+    dproj = torch.empty((nch, extent), dtype=proj_dtype, device=drel.device)
+    if rows == 0:
+        return dr, dproj.zero_()
+    _rel_proj_bwd_r_kernel[(triton.cdiv(rows, 64),)](
+        drel, w, dr, rows, w.stride(0), E=extent, NCH=nch, BR=64, BE=64, num_warps=4
+    )
+    n_chunks = triton.cdiv(rows, _REL_W_CHUNK)
+    ws = torch.empty((n_chunks, nch, extent), dtype=torch.float32, device=drel.device)
+    _rel_proj_bwd_w_kernel[(n_chunks, extent // 64)](
+        drel, rel_r, ws, rows, CHUNK=_REL_W_CHUNK, E=extent, NCH=nch, BR=64, BE=64, num_warps=4
+    )
+    numel = nch * extent
+    _ordered_fold_kernel[(triton.cdiv(numel, 1024),)](ws, dproj, n_chunks, numel, BLOCK=1024)
+    return dr, dproj
+
+
 # --------------------------------------------------------------------------------------
 # host side
 # --------------------------------------------------------------------------------------
 
 
-def _check_common(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rel: torch.Tensor) -> None:
+def _check_common(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rel: Optional[torch.Tensor]
+) -> None:
     if q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:
         raise ValueError("expected q [T, Hq, D] and matching k/v [Tk, Hkv, D]")
     if q.shape[-1] != k.shape[-1] or q.shape[-1] not in (16, 32, 64, 128, 256):
         raise ValueError("head_dim must match and be a power of two in [16, 256]")
     if q.shape[1] % k.shape[1]:
         raise ValueError("query heads must be a multiple of KV heads")
-    if rel.ndim != 3 or rel.shape[:2] != q.shape[:2]:
+    if rel is not None and (rel.ndim != 3 or rel.shape[:2] != q.shape[:2]):
         raise ValueError("rel must be [T, Hq, extent]")
     if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
         raise TypeError("q/k/v must be bfloat16")
-    if rel.dtype not in (torch.bfloat16, torch.float32):
+    if rel is not None and rel.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("rel must be bfloat16 or float32")
-    for t in (q, k, v, rel):
+    for t in (q, k, v) if rel is None else (q, k, v, rel):
         if t.stride(-1) != 1:
             raise ValueError("last dimension must be contiguous")
         if not t.is_cuda:
             raise RuntimeError("CUDA tensors required")
+
+
+REL_DIM = 16  # channels of the relative-logit input r (Inkling 2 d_rel)
+
+
+def _rel_weight(rel_r: torch.Tensor, rel_proj: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
+    """Validate the fused-projection inputs; returns the weight cast like Miles (to r.dtype)."""
+    if rel_r.shape != (q.shape[0], q.shape[1], REL_DIM) or rel_r.stride(-1) != 1:
+        raise ValueError(f"rel_r must be [T, Hq, {REL_DIM}] with a contiguous last dim")
+    if rel_proj.ndim != 2 or rel_proj.shape[0] != REL_DIM or rel_proj.shape[1] % 64:
+        raise ValueError(f"rel_proj must be [{REL_DIM}, extent] with extent a multiple of 64")
+    if rel_r.dtype not in (torch.bfloat16, torch.float32) or rel_r.device != q.device:
+        raise TypeError("rel_r must be bf16 or fp32 on the query device")
+    return rel_proj.to(device=q.device, dtype=rel_r.dtype).contiguous()
 
 
 def _aligned(t: torch.Tensor) -> torch.Tensor:
@@ -1141,7 +1498,7 @@ def _launch_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    rel: torch.Tensor,
+    rel: Optional[torch.Tensor],
     meta: AttentionMeta,
     window: Optional[int],
     scale: float,
@@ -1149,10 +1506,26 @@ def _launch_fwd(
     gate: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
     store_ctx: bool = True,
+    rel_r: Optional[torch.Tensor] = None,
+    rel_w: Optional[torch.Tensor] = None,
 ) -> tuple[Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
-    """Returns (context or None, lse, gated bf16 output or None)."""
+    """Returns (context or None, lse, gated bf16 output or None).
+
+    The relative bias comes from ``rel`` [T, Hq, E] or, fused, from ``rel_r`` [T, Hq, 16]
+    and ``rel_w`` [16, E] (already cast to ``rel_r.dtype``, see :func:`_rel_weight`).
+    """
     _check_common(q, k, v, rel)
-    q, k, v, rel = (_aligned(t) for t in (q, k, v, rel))
+    q, k, v = (_aligned(t) for t in (q, k, v))
+    fused = rel is None
+    if fused:
+        if rel_r is None or rel_w is None:
+            raise ValueError("pass rel, or rel_r and rel_proj")
+        rel_r = _aligned(rel_r)
+        extent = rel_w.shape[1]
+    else:
+        assert rel is not None
+        rel = _aligned(rel)
+        extent = rel.shape[-1]
     if out_dtype not in (torch.float32, torch.bfloat16):
         raise TypeError("out_dtype must be float32 or bfloat16")
     tokens, q_heads, head_dim = q.shape
@@ -1178,6 +1551,15 @@ def _launch_fwd(
     # Contiguous K/V on Hopper / Blackwell: mask-free tiles load K/V with TMA (the values are
     # the same as pointer loads; masked tiles and the paged layout keep pointer loads).
     use_tma = meta.page_table is None and _has_tma(q.device)
+    if fused:
+        assert rel_r is not None and rel_w is not None
+        rel_t, s_rt, s_rh = lse, 0, 0
+        rr_t, pw_t = rel_r, rel_w
+        s_rr_t, s_rr_h, s_pw = rel_r.stride(0), rel_r.stride(1), rel_w.stride(0)
+    else:
+        assert rel is not None
+        rel_t, s_rt, s_rh = rel, rel.stride(0), rel.stride(1)
+        rr_t, pw_t, s_rr_t, s_rr_h, s_pw = lse, lse, 0, 0, 0
     hd = k.shape[-1]
     kd = TensorDescriptor.from_tensor(k.view(k.shape[0], -1), [BLOCK_N, hd])  # unused if not
     vd = TensorDescriptor.from_tensor(v.view(v.shape[0], -1), [BLOCK_N, hd])  # use_tma
@@ -1187,7 +1569,7 @@ def _launch_fwd(
         v,
         kd,
         vd,
-        rel,
+        rel_t,
         out,
         lse,
         meta.blk_seq,
@@ -1208,8 +1590,8 @@ def _launch_fwd(
         k.stride(1),
         v.stride(0),
         v.stride(1),
-        rel.stride(0),
-        rel.stride(1),
+        s_rt,
+        s_rh,
         out.stride(0),
         out.stride(1),
         lse.stride(0),
@@ -1223,9 +1605,14 @@ def _launch_fwd(
         s_t.stride(1),
         y_t.stride(0),
         y_t.stride(1),
+        rr_t,
+        pw_t,
+        s_rr_t,
+        s_rr_h,
+        s_pw,
         float(scale),
         WINDOW=_window_arg(window),
-        EXTENT=rel.shape[-1],
+        EXTENT=extent,
         GROUP=q_heads // k.shape[1],
         HEAD_DIM=head_dim,
         BLOCK_M=BLOCK_M,
@@ -1235,6 +1622,8 @@ def _launch_fwd(
         STORE_CTX=store_ctx,
         GATED=gated,
         USE_TMA=use_tma,
+        FUSED_REL=fused,
+        NCH=REL_DIM,
         **_launch_opts(q.device, "fwd"),
     )
     return ctx_out, lse, y
@@ -1260,20 +1649,32 @@ def _gate_views(
 
 class _Inkling2VarlenAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, rel, gate, sinks, meta, window, scale, out_dtype):
-        q, k, v, rel = (t.contiguous() for t in (q, k, v, rel))
+    def forward(ctx, q, k, v, rel, gate, sinks, rel_r, rel_proj, meta, window, scale, out_dtype):
+        q, k, v = (t.contiguous() for t in (q, k, v))
         if k.shape[0] != q.shape[0]:
             raise ValueError("varlen attention needs one K/V row per query row")
         if meta.cu_seqlens is None or meta.page_table is not None or meta.row_group != 1:
             raise ValueError("training attention needs varlen_attention_meta()")
-        out, lse, y = _launch_fwd(q, k, v, rel, meta, window, scale, out_dtype, gate, sinks)
-        gated = y is not None
-        if gated:
-            gate3, sinks2 = _gate_views(gate, sinks, q)
-            ctx.save_for_backward(q, k, v, rel, out, lse, gate3, sinks2)
-            ctx.gate_shape = gate.shape
+        fused = rel is None
+        if fused:
+            rel_r = rel_r.contiguous()
+            rel_w = _rel_weight(rel_r, rel_proj, q)
+            src = [rel_r, rel_w]
+            ctx.proj_dtype = rel_proj.dtype
         else:
-            ctx.save_for_backward(q, k, v, rel, out, lse)
+            rel = rel.contiguous()
+            rel_w = None
+            src = [rel]
+        out, lse, y = _launch_fwd(
+            q, k, v, rel, meta, window, scale, out_dtype, gate, sinks, rel_r=rel_r, rel_w=rel_w
+        )
+        gated = y is not None
+        extra = []
+        if gated:
+            extra = list(_gate_views(gate, sinks, q))
+            ctx.gate_shape = gate.shape
+        ctx.save_for_backward(q, k, v, out, lse, *src, *extra)
+        ctx.fused = fused
         ctx.gated = gated
         ctx.meta = meta
         ctx.window = window
@@ -1284,11 +1685,18 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out, grad_lse):
-        if ctx.gated:
-            q, k, v, rel, out, lse, gate3, sinks = ctx.saved_tensors
+        saved = list(ctx.saved_tensors)
+        q, k, v, out, lse = saved[:5]
+        rest = saved[5:]
+        if ctx.fused:
+            rel_r, rel_w = rest[:2]
+            rest = rest[2:]
+            rel = None
         else:
-            q, k, v, rel, out, lse = ctx.saved_tensors
-            gate3 = sinks = None
+            rel = rest[0]
+            rest = rest[1:]
+            rel_r = rel_w = None
+        gate3, sinks = (rest[0], rest[1]) if ctx.gated else (None, None)
         meta = ctx.meta
         tokens, q_heads, head_dim = q.shape
         do = torch.empty(q.shape, dtype=q.dtype, device=q.device)
@@ -1337,35 +1745,53 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
         dq = torch.empty_like(q)
         dk = torch.empty_like(k)
         dv = torch.empty_like(v)
-        drel = torch.empty_like(rel)  # every element is written by the dq kernel
+        # d_rel: every element is written by the dq kernel.  Fused: a temporary in r's dtype
+        # that the projection backward turns into d_r and d_proj.
+        if ctx.fused:
+            assert rel_r is not None and rel_w is not None
+            extent = rel_w.shape[1]
+            drel = torch.empty((tokens, q_heads, extent), dtype=rel_r.dtype, device=q.device)
+            rel_t = drel  # not read: the kernels compute the bias from r and w
+            rr_t, pw_t = rel_r, rel_w
+            rr_strides = (rel_r.stride(0), rel_r.stride(1), rel_w.stride(0))
+        else:
+            assert rel is not None
+            extent = rel.shape[-1]
+            drel = torch.empty_like(rel)
+            rel_t, rr_t, pw_t, rr_strides = rel, lse, lse, (0, 0, 0)
         # The backward reuses the forward's query-block table: blocks of 64 positions, which
         # are also the key blocks of the dk/dv grid.
         assert BWD_BLOCK_M == BWD_BLOCK_N == BLOCK_M
         common = dict(
             WINDOW=_window_arg(ctx.window),
-            EXTENT=rel.shape[-1],
+            EXTENT=extent,
             GROUP=q_heads // k.shape[1],
             HEAD_DIM=head_dim,
             BLOCK_M=BWD_BLOCK_M,
             BLOCK_N=BWD_BLOCK_N,
+            FUSED_REL=ctx.fused,
+            NCH=REL_DIM,
         )
         strides = (
             q.stride(0),
             q.stride(1),
             k.stride(0),
             k.stride(1),
-            rel.stride(0),
-            rel.stride(1),
+            drel.stride(0),
+            drel.stride(1),
             lse.stride(0),
             lse.stride(1),
             float(ctx.scale),
+            rr_t,
+            pw_t,
+            *rr_strides,
         )
         num_seqs = meta.q_lens.numel()
         _ink2_attn_bwd_dq_kernel[(meta.grid, q_heads)](
             q,
             k,
             v,
-            rel,
+            rel_t,
             do,
             lse2,
             delta,
@@ -1383,7 +1809,7 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             q,
             k,
             v,
-            rel,
+            rel_t,
             do,
             lse2,
             delta,
@@ -1398,7 +1824,11 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             **_launch_opts(q.device, "dkv"),
         )
         dgate_out = dgate.view(ctx.gate_shape) if ctx.gated else None
-        return dq, dk, dv, drel, dgate_out, dsinks, None, None, None, None
+        if ctx.fused:
+            assert rel_r is not None and rel_w is not None
+            d_r, d_proj = _rel_proj_backward(drel, rel_r, rel_w, ctx.proj_dtype)
+            return dq, dk, dv, None, dgate_out, dsinks, d_r, d_proj, None, None, None, None
+        return dq, dk, dv, drel, dgate_out, dsinks, None, None, None, None, None, None
 
 
 def _scale(head_dim: int, scale: Optional[float]) -> float:
@@ -1411,7 +1841,10 @@ def _group(q: torch.Tensor, k: torch.Tensor) -> int:
     return q.shape[1] // k.shape[1]
 
 
-def _forward_only(q, k, v, rel, meta, window, scale, out_dtype, gate, sinks):
+def _forward_only(q, k, v, rel, meta, window, scale, out_dtype, gate, sinks, rel_r, rel_proj):
+    if (rel is None) == (rel_r is None or rel_proj is None):
+        raise ValueError("pass either rel or (rel_r and rel_proj)")
+    rel_w = None if rel is not None else _rel_weight(rel_r, rel_proj, q)
     out, lse, y = _launch_fwd(
         q,
         k,
@@ -1424,6 +1857,8 @@ def _forward_only(q, k, v, rel, meta, window, scale, out_dtype, gate, sinks):
         gate,
         sinks,
         store_ctx=gate is None,
+        rel_r=rel_r,
+        rel_w=rel_w,
     )
     return (y, lse) if gate is not None else (out, lse)
 
@@ -1436,6 +1871,8 @@ _PACK_DOC = """
     with the same layout (then the layout arguments and ``pack_gqa`` are ignored).
     ``gate`` / ``sinks``: apply the sink / output gate in the epilogue and return the bf16
     gated output instead of the context (see :func:`inkling2_attention_varlen`).
+    ``rel_r`` / ``rel_proj``: pass ``rel=None`` and these instead to compute the relative
+    bias inside the kernel (see :func:`inkling2_attention_varlen`).
 """
 
 
@@ -1443,7 +1880,7 @@ def inkling2_attention_varlen(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    rel: torch.Tensor,
+    rel: Optional[torch.Tensor],
     cu_seqlens: Optional[torch.Tensor],
     *,
     window: Optional[int],
@@ -1452,6 +1889,8 @@ def inkling2_attention_varlen(
     meta: Optional[AttentionMeta] = None,
     gate: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
+    rel_r: Optional[torch.Tensor] = None,
+    rel_proj: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed training layout (differentiable in q, k, v, rel and through lse).
 
@@ -1467,13 +1906,32 @@ def inkling2_attention_varlen(
     sigmoid(lse - sinks))`` [T, Hq, D] (ctx = the context after the ``out_dtype`` cast),
     bit-identical to ``apply_attention_sink_gate_strict`` followed by ``.bfloat16()``;
     gradients then also flow to ``gate`` and ``sinks``.
+
+    Fused relative projection: pass ``rel=None``, ``rel_r`` [T, Hq, 16] (the clipped, tau
+    scaled ``r``) and ``rel_proj`` [16, extent] (``RelLogitsProj.proj``).  The kernel computes
+    each bias it needs exactly like ``project_relative_logits`` (bitwise), so the
+    [T, Hq, extent] tensor is never stored; gradients flow to ``rel_r`` and ``rel_proj``
+    (the weight gradient is reduced over fixed 2048-row chunks in a fixed order).
     """
     if meta is None:
         if cu_seqlens is None:
             raise ValueError("pass cu_seqlens or meta")
         meta = varlen_attention_meta(cu_seqlens, q.shape[0], _group(q, k))
+    if (rel is None) == (rel_r is None or rel_proj is None):
+        raise ValueError("pass either rel or (rel_r and rel_proj)")
     return _Inkling2VarlenAttention.apply(
-        q, k, v, rel, gate, sinks, meta, window, _scale(q.shape[-1], scale), out_dtype
+        q,
+        k,
+        v,
+        rel,
+        gate,
+        sinks,
+        rel_r,
+        rel_proj,
+        meta,
+        window,
+        _scale(q.shape[-1], scale),
+        out_dtype,
     )
 
 
@@ -1481,7 +1939,7 @@ def inkling2_attention_chunk(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    rel: torch.Tensor,
+    rel: Optional[torch.Tensor],
     cu_q: Optional[torch.Tensor],
     q_start_positions: Optional[torch.Tensor],
     kv_starts: Optional[torch.Tensor],
@@ -1493,6 +1951,8 @@ def inkling2_attention_chunk(
     meta: Optional[AttentionMeta] = None,
     gate: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
+    rel_r: Optional[torch.Tensor] = None,
+    rel_proj: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked prefill over contiguous K/V (forward only).
 
@@ -1508,14 +1968,14 @@ def inkling2_attention_chunk(
         )
     elif meta.page_table is not None:
         raise ValueError("chunk attention needs chunk_attention_meta()")
-    return _forward_only(q, k, v, rel, meta, window, scale, out_dtype, gate, sinks)
+    return _forward_only(q, k, v, rel, meta, window, scale, out_dtype, gate, sinks, rel_r, rel_proj)
 
 
 def inkling2_attention_paged(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
-    rel: torch.Tensor,
+    rel: Optional[torch.Tensor],
     cu_q: Optional[torch.Tensor],
     q_start_positions: Optional[torch.Tensor],
     page_table: Optional[torch.Tensor],
@@ -1528,6 +1988,8 @@ def inkling2_attention_paged(
     meta: Optional[AttentionMeta] = None,
     gate: Optional[torch.Tensor] = None,
     sinks: Optional[torch.Tensor] = None,
+    rel_r: Optional[torch.Tensor] = None,
+    rel_proj: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode / prefill over a paged KV cache (forward only).
 
@@ -1550,7 +2012,9 @@ def inkling2_attention_paged(
         )
     elif meta.page_table is None:
         raise ValueError("paged attention needs paged_attention_meta()")
-    return _forward_only(q, k_cache, v_cache, rel, meta, window, scale, out_dtype, gate, sinks)
+    return _forward_only(
+        q, k_cache, v_cache, rel, meta, window, scale, out_dtype, gate, sinks, rel_r, rel_proj
+    )
 
 
 inkling2_attention_chunk.__doc__ = (inkling2_attention_chunk.__doc__ or "") + _PACK_DOC
