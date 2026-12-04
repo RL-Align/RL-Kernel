@@ -67,6 +67,7 @@ class _Strict:
     attention_name = "reference"
     moe_backend = "reference"
     moe_triton: Any = None
+    arith = "v1"
 
 
 def strict_available() -> bool:
@@ -120,8 +121,33 @@ def layout_of(positions: torch.Tensor):
 
 
 def _conv(x, positions, kernel, *, dynamic=None, heads=1):
-    """The strict model's training convolution: zero state, history from ``x``."""
+    """``StrictInkling2Model._conv`` for a training call (zero state).
+
+    v1: ``conv_history`` + ``ops.short_conv``. v2: WS1's packed Triton convolution over the
+    layout's ``cu_seqlens`` (no per-row history gather), as the strict model does.
+    """
     layout = layout_of(positions)
+    if _Strict.arith == "v2":
+        from rl_engine.models.inkling2.short_conv_triton import (
+            inkling_dynamic_conv_with_coefficients,
+            inkling_short_conv,
+        )
+
+        if dynamic is None:
+            out, _ = inkling_short_conv(
+                x, layout.pos, kernel, cu_seqlens=layout.cu_seqlens, state=None
+            )
+        else:
+            out, _ = inkling_dynamic_conv_with_coefficients(
+                x,
+                layout.pos,
+                kernel,
+                dynamic,
+                heads=heads,
+                cu_seqlens=layout.cu_seqlens,
+                state=None,
+            )
+        return out
     history, _ = _Strict.layout.conv_history(x, layout)
     extra = {} if dynamic is None else {"dynamic": dynamic, "heads": heads}
     return _Strict.ops.short_conv(x, history, layout.pos, kernel, **extra)
@@ -204,6 +230,8 @@ class StrictAttention(Inkling2Attention):
             layout.block_size,
             window=self.window,
             scale=Dh**-0.5,
+            # v2's Triton attention reads cu_seqlens from the layout; fresh K/V (no paged cache)
+            **({"layout": layout, "fresh_kv": True} if _Strict.arith == "v2" else {}),
         )
         from rl_engine.models.inkling2.sink_gate import apply_attention_sink_gate
 
@@ -371,6 +399,11 @@ def bind_layers(model, hf_config, *, backends: dict) -> dict[str, str]:
     _Strict.attention = pkg.get_attention_backend(backends["attention"])
     _Strict.attention_name = backends["attention"]
     _Strict.moe_backend = backends["moe"]
+    _Strict.arith = backends["arith"]
+    if backends["arith"] == "v2":
+        strict_arith = importlib.import_module(STRICT_PACKAGE + ".arith")
+        if strict_arith.arith_version() != "v2":
+            raise RuntimeError("the strict package does not see ARITH=v2 in this process")
     if backends["moe"] == "triton":
         _Strict.moe_triton = importlib.import_module("rl_engine.models.inkling2.moe_triton")
         experts = f"rl_engine.moe_triton.grouped[{_Strict.moe_triton.ARITHMETIC_CONTRACT}]"
