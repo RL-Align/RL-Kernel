@@ -60,8 +60,11 @@ NUM_WARPS = 4
 NUM_STAGES = 2
 BWD_BLOCK_M = 64
 BWD_BLOCK_N = 64
-BWD_NUM_WARPS = 4
-BWD_NUM_STAGES = 1
+# fixed per kernel (B200): dq spills heavily with 4 warps; dk/dv is fastest with 4 warps
+BWD_DQ_NUM_WARPS = 8
+BWD_DQ_NUM_STAGES = 3
+BWD_DKV_NUM_WARPS = 4
+BWD_DKV_NUM_STAGES = 1
 
 # auto GQA packing when sequences average at most this many query tokens (decode, verify)
 PACK_GQA_MAX_TOKENS_PER_SEQ = 16
@@ -409,13 +412,13 @@ def _bwd_dq_tile(
     sm_scale,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
-    PLAIN: tl.constexpr,
+    MODE: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    # PLAIN: all keys visible to all rows and at distance >= extent (no bias gradient).
+    # MODE 0 masked; 2: all keys visible to all rows, at distance >= extent (no bias).
     offs_n = t * BLOCK_N + tl.arange(0, BLOCK_N)
     rows_n = (loc + offs_n).to(tl.int64)
-    if PLAIN:
+    if MODE == 2:
         k = tl.load(K + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
         v = tl.load(V + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
         s2 = tl.dot(q, tl.trans(k)) * sm_scale * 1.4426950408889634
@@ -487,13 +490,28 @@ def _bwd_dkv_tile(
     sm_scale,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
-    PLAIN: tl.constexpr,
+    MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
 ):
-    # PLAIN: every row of the query tile is valid, sees every key, at distance >= extent.
+    # MODE 0 masked.  MODE 1 / 2: every row of the query tile is valid and sees every
+    # key of the block; 1 inside the extent (bias kept), 2 at distance >= extent.
     offs_m = mt * BLOCK_M + tl.arange(0, BLOCK_M)
     rows_m = (loc + offs_m).to(tl.int64)
-    if PLAIN:
+    if MODE == 1:
+        q = tl.load(Q + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :])
+        do = tl.load(DO + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :])
+        lse2 = tl.load(LSE2 + rows_m * s_dt + h * s_dh)
+        delta = tl.load(DELTA + rows_m * s_dt + h * s_dh)
+        dist = offs_m[:, None] - offs_n[None, :]
+        row_off = rows_m * s_rt + h * s_rh
+        # key columns past the document end are never stored; keep their reads in bounds
+        bias = tl.load(REL + row_off[:, None] + dist, mask=kmask[None, :], other=0.0).to(tl.float32)
+        s2 = (tl.dot(q, tl.trans(k)) * sm_scale + bias) * 1.4426950408889634
+        p = tl.math.exp2(s2 - lse2[:, None])
+        dv = tl.dot(tl.trans(p.to(do.dtype)), do, dv)
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+    elif MODE == 2:
         q = tl.load(Q + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :])
         do = tl.load(DO + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :])
         lse2 = tl.load(LSE2 + rows_m * s_dt + h * s_dh)
@@ -616,8 +634,9 @@ def _ink2_attn_bwd_dq_kernel(
         sm_scale,
     )
     if WINDOW >= 0 and WINDOW < EXTENT:
+        # local layers: one masked loop (a mask-free interior path measured slower for dq)
         for t in range(lo, end):
-            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N)
     else:
         # same split as the forward: [lo, w0) masked | [w0, a1) plain | [a1, end) masked
         d0 = tl.maximum((m_start + 1) // BLOCK_N, lo)
@@ -625,12 +644,12 @@ def _ink2_attn_bwd_dq_kernel(
         if WINDOW >= 0:
             w0 = tl.minimum(tl.maximum(_cdiv_pos(m_start + BLOCK_M - 1 - WINDOW, BLOCK_N), lo), d0)
             for t in range(lo, w0):
-                dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+                dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N)
         a1 = tl.minimum(tl.maximum(tl.maximum(m_start - EXTENT + 1, 0) // BLOCK_N, w0), d0)
         for t in range(w0, a1):
-            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, True, BLOCK_N)
+            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 2, BLOCK_N)
         for t in range(a1, end):
-            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, 0, BLOCK_N)
 
     dq = dq * sm_scale
     tl.store(
@@ -697,12 +716,18 @@ def _ink2_attn_bwd_dkv_kernel(
     if WINDOW >= 0:
         last_row = tl.minimum(last_row, n_start + BLOCK_N - 1 + WINDOW)
     q_hi = last_row // BLOCK_M
-    # query tiles in ascending order; on full layers the tiles that are entirely valid,
-    # entirely after the key block and at distance >= extent take the plain path:
-    # [q_lo, p0) masked | [p0, p1) plain | [p1, q_hi] masked.
+    # query tiles in ascending order: [q_lo, p0) masked | [p0, p1) mask-free | [p1, q_hi]
+    # masked.  Mask-free tiles are entirely valid and every row sees every key of the block:
+    # inside the window with bias on local layers, at distance >= extent on full layers.
     p0 = q_hi + 1
     p1 = q_hi + 1
-    if not (WINDOW >= 0 and WINDOW < EXTENT):
+    if WINDOW >= 0 and WINDOW < EXTENT:
+        # local layers: query tiles entirely after the key block, entirely valid and whose
+        # rows all have the whole block inside their window run mask-free (bias kept)
+        p0 = tl.minimum(tl.maximum(_cdiv_pos(n_start + BLOCK_N - 1, BLOCK_M), q_lo), q_hi + 1)
+        p1 = tl.minimum((n_start + WINDOW + 1) // BLOCK_M, seq_len // BLOCK_M)
+        p1 = tl.minimum(tl.maximum(p1, p0), q_hi + 1)
+    else:
         p0 = tl.minimum(
             tl.maximum(_cdiv_pos(n_start + BLOCK_N - 1 + EXTENT, BLOCK_M), q_lo), q_hi + 1
         )
@@ -715,11 +740,14 @@ def _ink2_attn_bwd_dkv_kernel(
         h = kvh * GROUP + g
         tail = (h, offs_n, offs_d, kmask, s_qt, s_qh, s_rt, s_rh, s_dt, s_dh, sm_scale)
         for mt in range(q_lo, p0):
-            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, False, BLOCK_M)
+            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 0, BLOCK_M)
         for mt in range(p0, p1):
-            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, True, BLOCK_M)
+            if WINDOW >= 0 and WINDOW < EXTENT:  # compile-time choice
+                dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 1, BLOCK_M)
+            else:
+                dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 2, BLOCK_M)
         for mt in range(p1, q_hi + 1):
-            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, False, BLOCK_M)
+            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, 0, BLOCK_M)
 
     dk = dk * sm_scale
     tl.store(
@@ -942,8 +970,6 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             HEAD_DIM=head_dim,
             BLOCK_M=BWD_BLOCK_M,
             BLOCK_N=BWD_BLOCK_N,
-            num_warps=BWD_NUM_WARPS,
-            num_stages=BWD_NUM_STAGES,
         )
         strides = (
             q.stride(0),
@@ -972,6 +998,8 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             lens.numel(),
             *strides,
             **common,
+            num_warps=BWD_DQ_NUM_WARPS,
+            num_stages=BWD_DQ_NUM_STAGES,
         )
         _ink2_attn_bwd_dkv_kernel[(grid, k.shape[1])](
             q,
@@ -989,6 +1017,8 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             lens.numel(),
             *strides,
             **common,
+            num_warps=BWD_DKV_NUM_WARPS,
+            num_stages=BWD_DKV_NUM_STAGES,
         )
         return dq, dk, dv, drel, None, None, None, None
 
