@@ -776,6 +776,168 @@ def _attn_res_bwd_kernel(
         _store_rows(DQ_ROWS, dqm, dqt, qi, qmask, T * H, row_off, H, M, TL)
 
 
+@triton.jit
+def _store_row(ptr, row_off, H, xm, xt, M: tl.constexpr, TL: tl.constexpr):
+    tl.store(ptr + row_off + tl.arange(0, M), xm.to(ptr.dtype.element_ty))
+    if TL > 0:
+        ct = M + tl.arange(0, TL)
+        tl.store(ptr + row_off + ct, xt.to(ptr.dtype.element_ty), mask=ct < H)
+
+
+@triton.jit
+def _attn_res_bwd1_kernel(
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+    G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15,
+    ADD, GADD, Q, QSCALE, DO, DQ_ROWS, H, INV_H,
+    N: tl.constexpr, NP: tl.constexpr, M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
+    HAS_ADD: tl.constexpr,
+):  # fmt: skip
+    """Single-query backward on 1D main/tail vectors.
+
+    The general kernel's ``[QP, lanes]`` tiles with QP = 1 cost extra layout
+    conversions and query-axis reductions. Logits use the forward's tree
+    (``row_tree``) on the same products, so the probabilities are the
+    forward's; the in-row gradient sums use ``tl.sum`` (fixed per build).
+    """
+    row_off = tl.program_id(0).to(tl.int64) * H
+    dym, dyt = _load_row(DO, row_off, H, M, TL)
+    if N == 1:
+        vm, vt = _source(
+            0,
+            N,
+            HAS_ADD,
+            ADD,
+            row_off,
+            H,
+            M,
+            TL,
+            S0,
+            S1,
+            S2,
+            S3,
+            S4,
+            S5,
+            S6,
+            S7,
+            S8,
+            S9,
+            S10,
+            S11,
+            S12,
+            S13,
+            S14,
+            S15,
+        )
+        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
+        inv = tl.sum(libdevice.rsqrt(ss * INV_H + _EPS), axis=0)
+        dyv = tl.sum(dym * vm, axis=0)
+        if TL > 0:
+            dyv = dyv + tl.sum(dyt * vt, axis=0)
+        coef = inv * inv * inv * dyv * INV_H
+        g = _pick(0, G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15)
+        _store_row(g, row_off, H, inv * dym - coef * vm, inv * dyt - coef * vt, M, TL)
+        if HAS_ADD:
+            _store_row(GADD, row_off, H, inv * dym - coef * vm, inv * dyt - coef * vt, M, TL)
+    else:
+        qm, qt = _load_row(Q, 0, H, M, TL)
+        qm = qm * QSCALE
+        qt = qt * QSCALE
+        idx = tl.arange(0, NP)
+        invs = tl.zeros([NP], dtype=tl.float32)
+        logits = tl.full([NP], float("-inf"), dtype=tl.float32)
+        dots = tl.zeros([NP], dtype=tl.float32)
+        dyvs = tl.zeros([NP], dtype=tl.float32)
+        for i in tl.static_range(N):
+            vm, vt = _source(
+                i,
+                N,
+                HAS_ADD,
+                ADD,
+                row_off,
+                H,
+                M,
+                TL,
+                S0,
+                S1,
+                S2,
+                S3,
+                S4,
+                S5,
+                S6,
+                S7,
+                S8,
+                S9,
+                S10,
+                S11,
+                S12,
+                S13,
+                S14,
+                S15,
+            )
+            ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
+            inv = libdevice.rsqrt(ss * INV_H + _EPS)
+            dot = row_tree(tl.reshape(vm * qm, [1, M]), tl.reshape(vt * qt, [1, TLS]), 1, M, TL)
+            dyv = tl.sum(dym * vm, axis=0)
+            if TL > 0:
+                dyv = dyv + tl.sum(dyt * vt, axis=0)
+            invs = tl.where(idx == i, inv, invs)
+            dots = tl.where(idx == i, dot, dots)
+            logits = tl.where(idx == i, dot * inv, logits)
+            dyvs = tl.where(idx == i, dyv, dyvs)
+        peak = tl.max(logits, axis=0)
+        exps = tl.where(idx < N, libdevice.exp(logits - peak), 0.0)
+        denom = _scalar_at(exps, idx, 0)
+        for i in tl.static_range(1, N):
+            denom = denom + _scalar_at(exps, idx, i)
+        probs = tl.math.div_rn(exps, denom)
+        dps = invs * dyvs
+        dls = probs * (dps - tl.sum(probs * dps, axis=0))
+        dinvs = probs * dyvs + dls * dots
+        dqm = tl.zeros([M], dtype=tl.float32)
+        dqt = tl.zeros([TLS], dtype=tl.float32)
+        for i in tl.static_range(N):
+            vm, vt = _source(
+                i,
+                N,
+                HAS_ADD,
+                ADD,
+                row_off,
+                H,
+                M,
+                TL,
+                S0,
+                S1,
+                S2,
+                S3,
+                S4,
+                S5,
+                S6,
+                S7,
+                S8,
+                S9,
+                S10,
+                S11,
+                S12,
+                S13,
+                S14,
+                S15,
+            )
+            inv = _scalar_at(invs, idx, i)
+            p = _scalar_at(probs, idx, i)
+            dl = _scalar_at(dls, idx, i)
+            coef = _scalar_at(dinvs, idx, i) * inv * inv * inv * INV_H
+            dm = inv * (p * dym + dl * qm) - coef * vm
+            dt = inv * (p * dyt + dl * qt) - coef * vt
+            g = _pick(i, G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15)
+            _store_row(g, row_off, H, dm, dt, M, TL)
+            if HAS_ADD:
+                if i == N - 1:
+                    _store_row(GADD, row_off, H, dm, dt, M, TL)
+            dqm += (dl * inv) * vm
+            dqt += (dl * inv) * vt
+        _store_row(DQ_ROWS, row_off, H, dqm, dqt, M, TL)
+
+
 def _pad(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     return list(tensors) + [tensors[0]] * (MAX_SOURCES - len(tensors))
 
@@ -940,12 +1102,21 @@ class _AttnResFunction(torch.autograd.Function):
             else do
         )
         if tokens:
-            _attn_res_bwd_kernel[(tokens,)](
-                *_pad(sources), *_pad(grads), add,
-                gadd if gadd is not None else grads[0],
-                *qs4, _qscale(hidden), do, dq_rows, tokens, hidden, inv_h,
-                HAS_ADD=addend is not None, **cfg, **LAUNCH_OPTS,
-            )  # fmt: skip
+            if nq == 1:
+                _attn_res_bwd1_kernel[(tokens,)](
+                    *_pad(sources), *_pad(grads), add,
+                    gadd if gadd is not None else grads[0],
+                    queries[0], _qscale(hidden), do, dq_rows, hidden, inv_h,
+                    N=n, NP=cfg["NP"], M=cfg["M"], TL=cfg["TL"], TLS=cfg["TLS"],
+                    HAS_ADD=addend is not None, num_warps=cfg["num_warps"], **LAUNCH_OPTS,
+                )  # fmt: skip
+            else:
+                _attn_res_bwd_kernel[(tokens,)](
+                    *_pad(sources), *_pad(grads), add,
+                    gadd if gadd is not None else grads[0],
+                    *qs4, _qscale(hidden), do, dq_rows, tokens, hidden, inv_h,
+                    HAS_ADD=addend is not None, **cfg, **LAUNCH_OPTS,
+                )  # fmt: skip
         d_q: list[torch.Tensor | None] = [None] * nq
         if n > 1:
             scale = _qscale(hidden)
@@ -993,6 +1164,9 @@ def block_attention_residual_multi_triton(
     out = _AttnResFunction.apply(
         len(qs), bool(ws), add, normalize, norm_eps, out_dtype, *qs, *ws, *srcs
     )
+    if len(qs) == 1:
+        # A view's backward is free; unbind's backward re-stacks the gradient.
+        return [out.view(out.shape[1:])]
     return list(out.unbind(0))
 
 
