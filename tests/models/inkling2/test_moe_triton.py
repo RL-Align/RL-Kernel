@@ -309,8 +309,11 @@ def test_tile_shape_does_not_change_bits_on_sm100(block_n, block_k):
     pinned = kernels.grouped_gemm(x, w, plan.schedule, plan.num_rows, row_index=plan.row_token)
     out = torch.empty_like(pinned)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
+    x_desc = TensorDescriptor.from_tensor(x, [1, block_k])
     kernels._grouped_gemm_kernel[(sms,)](
-        TensorDescriptor.from_tensor(x, [1, block_k]),
+        x_desc,
+        x_desc,
+        x_desc,
         plan.row_token,
         TensorDescriptor.from_tensor(w, [1, block_n, block_k]),
         out,

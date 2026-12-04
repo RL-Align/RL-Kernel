@@ -64,14 +64,18 @@ GEMM_NUM_WARPS = 4
 # spills (ptxas, sm_90a), with 8 warps it does not.  Same tiles, same K order.
 SM90_NUM_WARPS = 8
 GEMM_NUM_STAGES = 4
+SPLIT_NUM_STAGES = 2  # three A pieces per stage (shared memory)
 WGRAD_BLOCK_N = 128
 WGRAD_BLOCK_K = 256
-WGRAD_SPLIT_BLOCK_K = 128  # hi/mid/lo split path (router), tensor-memory bound
 # Dense weight gradient (the router, E = 1): rows are cut into chunks of at
 # least DENSE_CHUNK_ROWS (multiple of WGRAD_BLOCK_R), at most DENSE_MAX_CHUNKS
-# chunks, reduced per chunk in parallel and then summed in chunk order.
+# chunks, reduced per chunk in parallel and then summed in chunk order.  Only
+# as many chunks as needed to reach DENSE_TARGET_PROGRAMS programs (a constant,
+# not the SM count, so the order does not depend on the GPU model): a wide
+# output such as the LM head already has enough tiles and is not chunked.
 DENSE_CHUNK_ROWS = 1024
 DENSE_MAX_CHUNKS = 64
+DENSE_TARGET_PROGRAMS = 1024
 WGRAD_BLOCK_R = 32
 WGRAD_NUM_WARPS = 4
 WGRAD_NUM_STAGES = 4
@@ -82,8 +86,10 @@ ARITHMETIC_CONTRACT = (
     "bf16-mma-fp32-acc-sequential-k,no-splitk,no-autotune,"
     f"gemm-bm{BLOCK_M}-bn{BLOCK_N}-bk{BLOCK_K};"
     "gate_up=round-bf16,act-fp32(aten-op-order);"
-    f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R},dense-chunks>={DENSE_CHUNK_ROWS}rows-summed-in-order;"
-    "fp32-out-or-split=bn128;sm90=warps8,gather-via-index_select"
+    f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R},"
+    f"dense-chunks>={DENSE_CHUNK_ROWS}rows-to-{DENSE_TARGET_PROGRAMS}programs-in-order;"
+    "fp32-out-or-split=bn128;split=presplit-hi-mid-lo,lo-mid-hi-order;"
+    "sm90=warps8,gather-via-index_select"
 )
 
 
@@ -113,14 +119,28 @@ def _num_warps(device: torch.device, sm100_warps: int) -> int:
     return sm100_warps if _is_sm100(device) else SM90_NUM_WARPS
 
 
+def _tma_rows(t: torch.Tensor) -> bool:
+    # A 2-D operand TMA can read: unit last stride, 16-byte aligned rows and
+    # base.  The width may be less than the row stride (a view of a padded
+    # buffer); the descriptor zero-fills past the width.
+    return (
+        t.ndim == 2
+        and t.stride(1) == 1
+        and (t.stride(0) * t.element_size()) % 16 == 0
+        and t.data_ptr() % 16 == 0
+    )
+
+
 def _bind_cuda_context(device: torch.device) -> None:
     # The TMA descriptors are encoded with the driver API at launch, which
     # needs a current context.  An autograd worker thread has none until a
     # runtime call or a first module load binds the primary context (seen:
     # "Failed to create tensor map descriptor: invalid device context" when
     # the backward kernels were already loaded by another thread).  A stream
-    # query binds it without waiting for the GPU.
-    torch.cuda.current_stream(device).query()
+    # query binds it without waiting for the GPU.  It is not allowed while a
+    # CUDA graph is being captured; the capturing thread has a context anyway.
+    if not torch.cuda.is_current_stream_capturing():
+        torch.cuda.current_stream(device).query()
 
 
 if _TRITON_AVAILABLE:
@@ -139,24 +159,73 @@ if _TRITON_AVAILABLE:
         return pid_m, pid_n
 
     @triton.jit
-    def _split_dot(a, b, acc, SPLIT_A: tl.constexpr):
-        if SPLIT_A:
-            # FP32 left operand -> hi + mid + lo BF16 pieces.  Each BF16*BF16
-            # product is exact in FP32; the pieces are accumulated lo first.
+    def _split3_rowblock_kernel(
+        X,
+        Out,
+        Xr,
+        Rep,
+        rows,
+        cols,
+        k_cols,
+        stride_x,
+        stride_o,
+        stride_xr,
+        stride_rep,
+        BLOCK_R: tl.constexpr,
+        BLOCK: tl.constexpr,
+        K_BLOCK: tl.constexpr,
+    ):
+        # Row-block layout for the weight gradient: original rows r0..r0+BR of
+        # dY become three consecutive BR-row blocks [lo; mid; hi] of ``Out`` and
+        # the matching X rows are repeated three times in ``Rep``.  The plain
+        # BF16 weight-gradient loop then accumulates lo, mid, hi per BR rows,
+        # the same order as three MMAs on in-register pieces.  Rows past the
+        # end are zero.
+        row = tl.program_id(0)
+        block = row // BLOCK_R
+        lane = row % BLOCK_R
+        base = block.to(tl.int64) * 3 * BLOCK_R + lane
+        valid = row < rows
+        for c0 in range(0, cols, BLOCK):
+            offs = c0 + tl.arange(0, BLOCK)
+            mask = offs < cols
+            a = tl.load(X + row.to(tl.int64) * stride_x + offs, mask=mask & valid, other=0.0)
             hi = a.to(tl.bfloat16)
             rem = a - hi.to(tl.float32)
             mid = rem.to(tl.bfloat16)
             lo = (rem - mid.to(tl.float32)).to(tl.bfloat16)
-            acc = tl.dot(lo, b, acc)
-            acc = tl.dot(mid, b, acc)
-            acc = tl.dot(hi, b, acc)
-        else:
-            acc = tl.dot(a, b, acc)
-        return acc
+            tl.store(Out + base * stride_o + offs, lo, mask=mask)
+            tl.store(Out + (base + BLOCK_R) * stride_o + offs, mid, mask=mask)
+            tl.store(Out + (base + 2 * BLOCK_R) * stride_o + offs, hi, mask=mask)
+        for c0 in range(0, k_cols, K_BLOCK):
+            offs = c0 + tl.arange(0, K_BLOCK)
+            mask = offs < k_cols
+            v = tl.load(Xr + row.to(tl.int64) * stride_xr + offs, mask=mask & valid, other=0.0)
+            for j in tl.static_range(3):
+                tl.store(Rep + (base + j * BLOCK_R) * stride_rep + offs, v, mask=mask)
+
+    @triton.jit
+    def _split3_kernel(X, Hi, Mid, Lo, cols, stride_x, stride_p, BLOCK: tl.constexpr):
+        # FP32 -> hi + mid + lo BF16 pieces (round to nearest each time).  Each
+        # BF16*BF16 product is exact in FP32, so three MMAs on the pieces keep
+        # close to FP32 accuracy (TorchTitan HiMidLoLinear "hi_mid_lo").
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < cols
+        a = tl.load(X + row * stride_x + offs, mask=mask, other=0.0)
+        hi = a.to(tl.bfloat16)
+        rem = a - hi.to(tl.float32)
+        mid = rem.to(tl.bfloat16)
+        lo = (rem - mid.to(tl.float32)).to(tl.bfloat16)
+        tl.store(Hi + row * stride_p + offs, hi, mask=mask)
+        tl.store(Mid + row * stride_p + offs, mid, mask=mask)
+        tl.store(Lo + row * stride_p + offs, lo, mask=mask)
 
     @triton.jit
     def _grouped_gemm_kernel(
         XD,
+        XD_MID,
+        XD_LO,
         RowIdx,
         WD,
         Y,
@@ -216,7 +285,11 @@ if _TRITON_AVAILABLE:
                     b = WD.load([expert, pid_n * BLOCK_N, k0]).reshape(BLOCK_N, BLOCK_K).T
                 else:
                     b = WD.load([expert, k0, pid_n * BLOCK_N]).reshape(BLOCK_K, BLOCK_N)
-                acc = _split_dot(a, b, acc, SPLIT_A)
+                if SPLIT_A:
+                    # XD holds the hi piece; accumulate lo, mid, hi in order.
+                    acc = tl.dot(XD_LO.load([row_start, k0]), b, acc)
+                    acc = tl.dot(XD_MID.load([row_start, k0]), b, acc)
+                acc = tl.dot(a, b, acc)
             offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
             y_ptrs = Y + rows.to(tl.int64)[:, None] * stride_yr + offs_n[None, :]
             tl.store(
@@ -314,7 +387,6 @@ if _TRITON_AVAILABLE:
         stride_dwn,
         DENSE: tl.constexpr,
         HAS_ROW_IDX: tl.constexpr,
-        SPLIT_DY: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
         BLOCK_R: tl.constexpr,
@@ -344,7 +416,7 @@ if _TRITON_AVAILABLE:
                 x = XD.gather(tl.load(RowIdx + r0 + tl.arange(0, BLOCK_R)), k0)
             else:
                 x = XD.load([r0, k0])
-            acc = _split_dot(dy.T, x, acc, SPLIT_DY)
+            acc = tl.dot(dy.T, x, acc)
         tail = row_start + full_chunks * BLOCK_R
         if tail < row_end:
             rows = tail + tl.arange(0, BLOCK_R)
@@ -355,7 +427,7 @@ if _TRITON_AVAILABLE:
                 x = XD.gather(tl.load(RowIdx + tl.where(r_mask, rows, tail)), k0)
             else:
                 x = XD.load([tail, k0])
-            acc = _split_dot(dy.T, x, acc, SPLIT_DY)
+            acc = tl.dot(dy.T, x, acc)
         offs_n = n0 + tl.arange(0, BLOCK_N)
         offs_k = k0 + tl.arange(0, BLOCK_K)
         dw_ptrs = (
@@ -493,8 +565,8 @@ def grouped_gemm(
     A float32 ``x`` against BF16/FP16 weights uses the hi/mid/lo split.
     """
     _require_triton()
-    if weight.ndim != 3 or not weight.is_contiguous() or not x.is_contiguous():
-        raise ValueError("grouped_gemm needs a contiguous 2-D x and 3-D weight")
+    if weight.ndim != 3 or not weight.is_contiguous() or not _tma_rows(x):
+        raise ValueError("grouped_gemm needs a TMA-ready 2-D x and a contiguous 3-D weight")
     split = x.dtype == torch.float32 and weight.dtype != torch.float32
     out_dtype = out_dtype or weight.dtype
     block_n = SPLIT_BLOCK_N if split or out_dtype == torch.float32 else BLOCK_N
@@ -518,15 +590,19 @@ def grouped_gemm(
     if row_index is not None and not sm100:
         x = x.index_select(0, row_index)
         row_index = None
+    if split and row_index is not None:
+        raise ValueError("the hi/mid/lo split path takes rows in order (no gather)")
+    pieces = split3(x) if split else (x,)
     _bind_cuda_context(x.device)
     if row_index is not None:
-        x_desc = TensorDescriptor.from_tensor(x, [1, BLOCK_K])
+        x_descs = [TensorDescriptor.from_tensor(x, [1, BLOCK_K])]
     else:
-        x_desc = TensorDescriptor.from_tensor(x, [BLOCK_M, BLOCK_K])
+        x_descs = [TensorDescriptor.from_tensor(p, [BLOCK_M, BLOCK_K]) for p in pieces]
+    x_descs += [x_descs[0]] * (3 - len(x_descs))
     w_desc = TensorDescriptor.from_tensor(weight, w_block)
     num_sms = _num_sms(x.device.index or 0)
     _grouped_gemm_kernel[(num_sms,)](
-        x_desc,
+        *x_descs,
         row_index if row_index is not None else out,
         w_desc,
         out,
@@ -540,18 +616,51 @@ def grouped_gemm(
         HAS_ROW_IDX=row_index is not None,
         B_NK=weight_layout == "nk",
         SPLIT_A=split,
-        # The hi/mid/lo split rewrites the operand in registers; the compiler's
-        # warp specialisation only handles operands that stay in TMA buffers.
-        WARP_SPEC=sm100 and not split,
+        WARP_SPEC=sm100,
         NUM_SMS=num_sms,
         BLOCK_M=BLOCK_M,
         BLOCK_N=block_n,
         BLOCK_K=BLOCK_K,
         GROUP_M=GROUP_M,
         num_warps=_num_warps(x.device, GEMM_NUM_WARPS),
-        num_stages=GEMM_NUM_STAGES,
+        num_stages=SPLIT_NUM_STAGES if split else GEMM_NUM_STAGES,
     )
     return out
+
+
+def _split3_rowblocks(dy: torch.Tensor, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``dY`` FP32 ``[T, N]`` -> BF16 ``[3 * T_pad, N]`` row blocks; ``X`` repeated alike."""
+    rows, cols = dy.shape
+    k_cols = x.shape[1]
+    blocks = triton.cdiv(rows, WGRAD_BLOCK_R)
+    stride_o = -(-cols // 8) * 8
+    stride_rep = -(-k_cols // 8) * 8
+    out = torch.empty(
+        (3 * blocks * WGRAD_BLOCK_R, stride_o), device=dy.device, dtype=torch.bfloat16
+    )
+    rep = torch.empty((3 * blocks * WGRAD_BLOCK_R, stride_rep), device=x.device, dtype=x.dtype)
+    _split3_rowblock_kernel[(blocks * WGRAD_BLOCK_R,)](
+        dy, out, x, rep, rows, cols, k_cols, dy.stride(0), stride_o, x.stride(0), stride_rep,
+        BLOCK_R=WGRAD_BLOCK_R, BLOCK=1024, K_BLOCK=1024, num_warps=4,
+    )  # fmt: skip
+    return out[:, :cols], rep[:, :k_cols]
+
+
+def split3(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FP32 ``[R, C]`` -> BF16 ``(hi, mid, lo)`` with ``hi + mid + lo`` ~= ``x``.
+
+    The pieces are views of buffers with 16-byte aligned rows (TMA-ready).
+    """
+    rows, cols = x.shape
+    stride = -(-cols // 8) * 8
+    buffer = torch.empty((3, rows, stride), device=x.device, dtype=torch.bfloat16)
+    pieces = (buffer[0, :, :cols], buffer[1, :, :cols], buffer[2, :, :cols])
+    if rows and cols:
+        block = min(1024, triton.next_power_of_2(cols))
+        _split3_kernel[(rows, triton.cdiv(cols, block))](
+            x, *pieces, cols, x.stride(0), stride, BLOCK=block, num_warps=4
+        )
+    return pieces
 
 
 def _cap_args(gate_cap: float, up_cap: float) -> tuple[float, float, float, float]:
@@ -654,8 +763,8 @@ def grouped_wgrad(
     A float32 ``dy`` against BF16/FP16 ``x`` uses the hi/mid/lo split.
     """
     _require_triton()
-    if not dy.is_contiguous() or not x.is_contiguous():
-        raise ValueError("grouped_wgrad needs contiguous operands")
+    if not _tma_rows(dy) or not _tma_rows(x):
+        raise ValueError("grouped_wgrad needs TMA-ready 2-D operands")
     dense = expert_offsets is None
     num_experts = 1 if expert_offsets is None else expert_offsets.numel() - 1
     num_rows = dy.shape[0]
@@ -667,21 +776,33 @@ def grouped_wgrad(
     if num_rows == 0:
         return dw.zero_()
     split = dy.dtype == torch.float32 and x.dtype != torch.float32
-    block_k = WGRAD_SPLIT_BLOCK_K if split else WGRAD_BLOCK_K
+    if split and not dense:
+        raise ValueError("the hi/mid/lo weight gradient is only supported for one dense group")
     if row_index is not None and not _is_sm100(x.device):
         x = x.index_select(0, row_index)
         row_index = None
+    block_k = WGRAD_BLOCK_K
     chunk_rows = num_rows
     num_programs_e = num_experts
     target = dw
     if dense:
-        chunks = min(triton.cdiv(num_rows, DENSE_CHUNK_ROWS), DENSE_MAX_CHUNKS)
+        tiles = triton.cdiv(n_size, WGRAD_BLOCK_N) * triton.cdiv(k_size, block_k)
+        chunks = min(
+            triton.cdiv(num_rows, DENSE_CHUNK_ROWS),
+            DENSE_MAX_CHUNKS,
+            triton.cdiv(DENSE_TARGET_PROGRAMS, tiles),
+        )
         chunk_rows = triton.cdiv(triton.cdiv(num_rows, chunks), WGRAD_BLOCK_R) * WGRAD_BLOCK_R
         num_programs_e = triton.cdiv(num_rows, chunk_rows)
         if num_programs_e > 1:
             target = torch.empty(
                 (num_programs_e, n_size, k_size), device=dy.device, dtype=torch.float32
             )
+    kernel_rows = num_rows
+    if split:
+        dy, x = _split3_rowblocks(dy, x)
+        kernel_rows = dy.shape[0]
+        chunk_rows *= 3  # same chunk boundaries in original rows
     _bind_cuda_context(dy.device)
     dy_desc = TensorDescriptor.from_tensor(dy, [WGRAD_BLOCK_R, WGRAD_BLOCK_N])
     if row_index is not None:
@@ -698,7 +819,7 @@ def grouped_wgrad(
         row_index if row_index is not None else target,
         target,
         target if dense else expert_offsets,
-        num_rows,
+        kernel_rows,
         chunk_rows,
         n_size,
         k_size,
@@ -706,7 +827,6 @@ def grouped_wgrad(
         target.stride(1),
         DENSE=dense,
         HAS_ROW_IDX=row_index is not None,
-        SPLIT_DY=split,
         BLOCK_N=WGRAD_BLOCK_N,
         BLOCK_K=block_k,
         BLOCK_R=WGRAD_BLOCK_R,
