@@ -8,7 +8,7 @@ Also reports relative L2 error against an FP64 reference, and a train/rollout co
 study comparing the native stacks (eager and ``torch.compile`` of the same chain) with the
 strict ops: train-vs-rollout mismatch, batch invariance, run-to-run determinism of ``dw`` and
 the strict CUDA vs Triton cross-profile mismatch. Writes ``perf.json``, ``summary.md``,
-``situ-perf.png`` and ``situ-consistency.png`` into ``--out-dir``.
+``situ-perf.png``, ``situ-roofline.png`` and ``situ-consistency.png`` into ``--out-dir``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,14 @@ import pathlib
 import numpy as np
 import torch
 
+from benchmarks.common.roofline import (
+    RooflinePoint,
+    device_roofs,
+    measured_copy_bandwidth,
+    plot_roofline,
+    roofline_markdown,
+    roofline_rows,
+)
 from rl_engine.ops.activation.situ_glu import situ_glu, situ_glu_reference
 
 BETA = 4.0
@@ -432,11 +440,68 @@ def _perf_lines(perf, accuracy):
     return lines
 
 
+# Roofline work model per output element (I columns of a row, bf16 I/O, FP32 math).
+# Forward, 12 FP32 ops including 3 transcendentals counted as 1 op each:
+#   g/beta, tanh, *beta, exp(-g), 1+, 1/x, a*s, u/lb, tanh, *lb, p*U, *w
+# Forward bytes: read g, u (2 x 2) and write out (2), so 6 per element.
+# Backward: the recompute (11) plus the derivatives (15) is 26 ops. Its bytes are read x (4) +
+# dout (2) and write dx (4), so 10 per element.
+# fwd+bwd as timed (an autograd step) is the sum of the two. The routing weights add 4 bytes
+# per row and are negligible.
+_FWD_OPS, _FWD_BYTES = 12, 6
+_BWD_OPS, _BWD_BYTES = 26, 10
+
+
+def _roofline(perf, path):
+    """Plot the roofline of the largest timed size; return its summary.md lines."""
+    roofs = device_roofs()
+    bw = measured_copy_bandwidth()
+    rows = str(max(ROWS))
+    n = int(rows) * INTER
+    pts = []
+    for impl in IMPLS:
+        pts.append(
+            RooflinePoint(
+                f"fwd {impl} rows={rows}",
+                _FWD_OPS * n,
+                _FWD_BYTES * n,
+                perf[impl]["fwd_ms"][rows] / 1e3,
+            )
+        )
+        pts.append(
+            RooflinePoint(
+                f"fwd+bwd {impl} rows={rows}",
+                (_FWD_OPS + _BWD_OPS) * n,
+                (_FWD_BYTES + _BWD_BYTES) * n,
+                perf[impl]["fwdbwd_ms"][rows] / 1e3,
+            )
+        )
+    plot_roofline(
+        pts,
+        path,
+        roofs=roofs,
+        measured_bw=bw,
+        title=f"SiTU-GLU roofline (I = {INTER}, bf16, routing weights; "
+        f"transcendentals counted as 1 op)",
+    )
+    return [
+        "## Roofline (bytes = compulsory HBM traffic; % of the attainable datasheet roof)",
+        "",
+        *roofline_markdown(roofline_rows(pts, roofs, bw)),
+        "",
+    ]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", default="docs/assets/validation/kimi-k31-situ")
     ap.add_argument("--skip-perf", action="store_true", help="skip perf and FP64 accuracy parts")
     ap.add_argument("--skip-consistency", action="store_true", help="skip the consistency study")
+    ap.add_argument(
+        "--perf-from-json",
+        action="store_true",
+        help="reuse perf and accuracy from --out-dir/perf.json instead of timing again",
+    )
     args = ap.parse_args()
 
     out_dir = pathlib.Path(args.out_dir)
@@ -453,11 +518,16 @@ def main() -> None:
         "",
     ]
     if not args.skip_perf:
-        perf, accuracy = _perf_and_accuracy()
+        if args.perf_from_json:
+            old = json.loads((out_dir / "perf.json").read_text())
+            perf, accuracy = old["perf"], old["accuracy_rel_l2_vs_fp64"]
+        else:
+            perf, accuracy = _perf_and_accuracy()
         result["perf"] = perf
         result["accuracy_rel_l2_vs_fp64"] = accuracy
         lines += _perf_lines(perf, accuracy)
         _plot(perf, out_dir / "situ-perf.png")
+        lines += _roofline(perf, out_dir / "situ-roofline.png")
     if not args.skip_consistency:
         cons, per_row = _consistency()
         result["consistency"] = cons

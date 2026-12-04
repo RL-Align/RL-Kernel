@@ -21,6 +21,17 @@ Device: NVIDIA H100 80GB HBM3; I = 3072, bf16, routing weights, beta = 4.0, line
 | cuda | 1.659e-03 | 1.658e-03 | 1.406e-07 |
 | triton | 1.659e-03 | 1.658e-03 | 1.342e-07 |
 | eager | 1.659e-03 | 1.658e-03 | 1.450e-07 |
+## Roofline (bytes = compulsory HBM traffic; % of the attainable datasheet roof)
+
+| kernel | FLOP/byte | GFLOP/s | GB/s | bound | % of roof | % of measured copy roof |
+|---|---|---|---|---|---|---|
+| fwd cuda rows=32768 | 2 | 3275.1 | 1637.6 | memory | 48.9% | 54.0% |
+| fwd+bwd cuda rows=32768 | 2.38 | 4261.1 | 1794.1 | memory | 53.6% | 59.1% |
+| fwd triton rows=32768 | 2 | 3038.9 | 1519.5 | memory | 45.4% | 50.1% |
+| fwd+bwd triton rows=32768 | 2.38 | 4485.3 | 1888.6 | memory | 56.4% | 62.2% |
+| fwd eager rows=32768 | 2 | 308.3 | 154.1 | memory | 4.6% | 5.1% |
+| fwd+bwd eager rows=32768 | 2.38 | 352.2 | 148.3 | memory | 4.4% | 4.9% |
+
 
 ## Train/rollout consistency (4096 rows)
 
