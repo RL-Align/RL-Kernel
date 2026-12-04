@@ -57,13 +57,21 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                 (und_indices, und_gate_up_weight, und_down_weight),
                 (gen_indices, gen_gate_up_weight, gen_down_weight),
             ):
-                x_expert = gate_up = act = None
+                x_save = gate_up_save = act_save = None
                 if indices.numel():
                     x_expert = x.index_select(0, indices).contiguous()
                     gate_up = det_gemm_linear(x_expert, gate_up_weight)
                     act = _C.swiglu_packed_forward(gate_up)
                     y.index_copy_(0, indices, det_gemm_linear(act, down_weight))
-                saved.extend((indices, gate_up_weight, down_weight, x_expert, gate_up, act))
+                    if gate_up_weight.requires_grad:
+                        x_save = x_expert
+                    if x.requires_grad or gate_up_weight.requires_grad:
+                        gate_up_save = gate_up
+                    if down_weight.requires_grad:
+                        act_save = act
+                saved.extend(
+                    (indices, gate_up_weight, down_weight, x_save, gate_up_save, act_save)
+                )
         ctx.save_for_backward(*saved)
         return y
 
@@ -92,19 +100,20 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                 d_gate_up_weight = d_down_weight = None
                 if indices.numel():
                     grad_expert = grad_y.index_select(0, indices).contiguous()
-                    d_act = det_gemm_linear_input_gradient(grad_expert, down_weight)
                     if need_down:
                         d_down_weight = det_gemm_linear_weight_gradient(act, grad_expert)
-                    d_gate, d_up = _C.swiglu_packed_backward(d_act, gate_up)
-                    d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
-                    if need_x:
-                        dx.index_copy_(
-                            0,
-                            indices,
-                            det_gemm_linear_input_gradient(d_gate_up, gate_up_weight),
-                        )
-                    if need_gate_up:
-                        d_gate_up_weight = det_gemm_linear_weight_gradient(x_expert, d_gate_up)
+                    if need_x or need_gate_up:
+                        d_act = det_gemm_linear_input_gradient(grad_expert, down_weight)
+                        d_gate, d_up = _C.swiglu_packed_backward(d_act, gate_up)
+                        d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
+                        if need_x:
+                            dx.index_copy_(
+                                0,
+                                indices,
+                                det_gemm_linear_input_gradient(d_gate_up, gate_up_weight),
+                            )
+                        if need_gate_up:
+                            d_gate_up_weight = det_gemm_linear_weight_gradient(x_expert, d_gate_up)
                 else:
                     if need_gate_up:
                         d_gate_up_weight = torch.zeros_like(gate_up_weight)

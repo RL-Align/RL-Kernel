@@ -467,3 +467,40 @@ def test_cublaslt_split_k_is_disabled_on_first_gemm_in_fresh_process():
         check=False,
     )
     assert run.returncode == 0, run.stdout + run.stderr
+
+
+@HOPPER
+def test_frozen_weights_skip_saving_unused_expert_activations():
+    m, h, inter = 4096, 3584, 18944
+    torch.manual_seed(435)
+    x_frozen = torch.randn((m, h), dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    x_train = x_frozen.detach().clone().requires_grad_(True)
+    gu = (torch.randn((2 * inter, h), dtype=torch.float32, device="cuda") / (h**0.5)).to(
+        torch.bfloat16
+    )
+    dn = (torch.randn((h, inter), dtype=torch.float32, device="cuda") / (inter**0.5)).to(
+        torch.bfloat16
+    )
+    gu_train = gu.detach().clone().requires_grad_(True)
+    dn_train = dn.detach().clone().requires_grad_(True)
+    gen = torch.arange(m, device="cuda", dtype=torch.int64)
+    und = gen[:0]
+    dy = (torch.randn((m, h), dtype=torch.float32, device="cuda") / m).to(torch.bfloat16)
+
+    saved_shapes: list[tuple[int, ...]] = []
+
+    def pack_hook(tensor):
+        saved_shapes.append(tuple(tensor.shape))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack_hook, lambda t: t):
+        y_frozen = mot_swiglu_mlp(x_frozen, gu, dn, gu, dn, und, gen)
+    (dx_frozen,) = torch.autograd.grad(y_frozen, (x_frozen,), grad_outputs=dy)
+
+    assert (m, h) not in saved_shapes
+    assert (m, inter) not in saved_shapes
+    assert (m, 2 * inter) in saved_shapes
+
+    y_train = mot_swiglu_mlp(x_train, gu, dn, gu_train, dn_train, und, gen)
+    (dx_train,) = torch.autograd.grad(y_train, (x_train,), grad_outputs=dy)
+    _assert_same_bits(dx_frozen, dx_train)
