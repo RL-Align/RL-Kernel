@@ -11,7 +11,11 @@ forwards ``PYTHONPATH`` to its Ray workers). It does two things only:
   ``miles.backends.torchtitan_utils.config._MODEL_PACKAGE_ROOTS`` right after
   Miles imports that module, and in the launcher makes Miles copy every
   ``RL_KERNEL_INKLING2_*`` variable into the Ray job's runtime_env, so trainer
-  actors on every node see the switch however Ray was started.
+  actors on every node see the switch however Ray was started;
+* when ``RL_KERNEL_INKLING2_STRICT=1`` (not the diagnostic mode alone) and the
+  checkout has the strict SGLang package, sets SGLang's own
+  ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``), so the rollout side
+  also needs nothing but the switch.
 
 ``--titan-model-name inkling2`` then resolves to ``<MODEL_ROOT>.inkling2`` while
 the launch command and ``scripts/run_inkling2_mini.py`` stay byte-identical to
@@ -121,6 +125,26 @@ def install() -> None:
     sys.meta_path.insert(0, ModelRootFinder())
 
 
+SGLANG_PACKAGE_ENV = "SGLANG_EXTERNAL_MODEL_PACKAGE"
+SGLANG_PACKAGE = "rl_engine.integrations.engines.rollout.sglang.inkling2_strict"
+# <RLK>/rl_engine/integrations, found from this file; importing rl_engine would import torch
+_INTEGRATIONS = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
+_SGLANG_PACKAGE_INIT = os.path.join(
+    _INTEGRATIONS, "engines", "rollout", "sglang", "inkling2_strict", "__init__.py"
+)
+
+
+def select_sglang_package(env=os.environ) -> None:
+    """With the strict switch on, point SGLang's external-model hook at the strict rollout package.
+
+    SGLang reads ``SGLANG_EXTERNAL_MODEL_PACKAGE`` when its model registry is first imported, in
+    the engine processes, so setting it at interpreter start is early enough. An explicit value
+    wins; a checkout without the package leaves SGLang alone (the rollout then stays native).
+    """
+    if env.get(STRICT_ENV, "0") == "1" and os.path.isfile(_SGLANG_PACKAGE_INIT):
+        env.setdefault(SGLANG_PACKAGE_ENV, SGLANG_PACKAGE)
+
+
 def requested(env=os.environ) -> bool:
     return env.get(STRICT_ENV, "0") == "1" or bool(env.get(TRAIN_MODE_ENV))
 
@@ -128,3 +152,4 @@ def requested(env=os.environ) -> bool:
 _run_shadowed_sitecustomize()
 if requested():
     install()
+select_sglang_package()

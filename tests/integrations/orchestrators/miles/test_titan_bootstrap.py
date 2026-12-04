@@ -106,3 +106,43 @@ def test_train_mode_resolution():
     ) == ("passthrough")
     with pytest.raises(ValueError):
         strict_env.strict_enabled({strict_env.STRICT: "yes"})
+
+
+def _load_bootstrap(tmp_path, with_package: bool):
+    """A copy of the bootstrap inside a fake <RLK> tree, with or without the SGLang package."""
+    import importlib.util
+    import shutil
+
+    rlk = tmp_path / "rlk"
+    boot = rlk / "rl_engine/integrations/orchestrators/miles/titan_bootstrap"
+    boot.mkdir(parents=True)
+    shutil.copy(BOOTSTRAP / "sitecustomize.py", boot / "sitecustomize.py")
+    if with_package:
+        pkg = rlk / "rl_engine/integrations/engines/rollout/sglang/inkling2_strict"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("")
+    spec = importlib.util.spec_from_file_location("rlk_site_copy", boot / "sitecustomize.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "env,with_package,expected",
+    [
+        (
+            {strict_env.STRICT: "1"},
+            True,
+            "rl_engine.integrations.engines.rollout.sglang.inkling2_strict",
+        ),
+        ({strict_env.STRICT: "1"}, False, None),
+        ({strict_env.TRAIN_MODE: "passthrough"}, True, None),
+        ({}, True, None),
+        ({strict_env.STRICT: "1", "SGLANG_EXTERNAL_MODEL_PACKAGE": "mine"}, True, "mine"),
+    ],
+)
+def test_sglang_package_follows_the_switch(tmp_path, env, with_package, expected):
+    module = _load_bootstrap(tmp_path, with_package)
+    env = dict(env)
+    module.select_sglang_package(env)
+    assert env.get("SGLANG_EXTERNAL_MODEL_PACKAGE") == expected
