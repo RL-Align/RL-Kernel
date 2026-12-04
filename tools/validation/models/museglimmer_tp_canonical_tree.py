@@ -128,7 +128,10 @@ def _make_collective(group, kind: str, device, min_size_bytes: int):
     if kind == "torch" or device.type == "cpu":
         from rl_engine.distributed.transports.rccl import TorchDistributedDeterministicCollective
 
-        return TorchDistributedDeterministicCollective(group=group, device=device)
+        # The default 64 MiB cap is below the Muse column-group dX payload.
+        return TorchDistributedDeterministicCollective(
+            group=group, device=device, max_size_bytes=min_size_bytes
+        )
     from rl_engine.distributed.algorithms.collectives import collective_for_group
 
     return collective_for_group(group, min_size_bytes=min_size_bytes, device=device)
