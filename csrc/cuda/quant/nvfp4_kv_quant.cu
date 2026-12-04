@@ -345,6 +345,7 @@ c10::ScalarType decode_dtype_code(int64_t code) {
       TORCH_CHECK(false, "nvfp4_kv_quant: invalid out_dtype_code ", code,
                   " (expected 0=bf16, 1=fp16, 2=fp32)");
   }
+  return torch::kFloat32;  // Unreachable; satisfies -Wreturn-type.
 }
 
 int compute_grid(int64_t num_groups, int lanes_per_group) {
