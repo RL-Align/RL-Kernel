@@ -223,6 +223,25 @@ three so they cannot disagree:
 | `RL_KERNEL_MODE` | `rl_engine.runtime.policy.strict_contract_enabled` |
 | `VIME_RL_KERNEL_STRICT` | the selected-logprob provider, which never consults `RL_KERNEL_MODE` |
 
+## Running the acceptance matrix
+
+Task 4's acceptance line is comparative: strict must show zero same-version mismatches and the native arm must be unchanged, under both synchronous and asynchronous rollout. `acceptance` runs that as a matrix and records what each cell produced.
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.acceptance \
+  --areal-config configs/integrations/orchestrators/areal/gsm8k-1gpu-native.yaml \
+  --modes off,strict \
+  --variant sync=cfg/sync.yaml \
+  --variant async=cfg/async.yaml \
+  --script examples/math/gsm8k_rl.py \
+  --work-dir runs/acceptance
+```
+
+Each cell gets its own directory (one readback tree per arm, so one arm cannot mask another) and the run writes `acceptance.json` next to them: per cell the exit code, the readback count per target, and for every route its call count and backend id.
+
+The script does not judge. `verify` owns the verdict -- per run, from the readbacks -- and comparing arms over time is the run-manifest work of issue #872 task 9. What the matrix gives you is the evidence those two need, produced the same way every time.
+
+
 ## Validation scope
 
 The pipeline configuration in this directory runs on **one** GPU with
