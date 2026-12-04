@@ -1,25 +1,60 @@
 # SPDX-License-Identifier: Apache-2.0
 import pytest
 
-from rl_engine.integrations.orchestrators.miles.inkling2_recipe import plan
+from rl_engine.integrations.common import inkling2_strict_env as strict_env
+from rl_engine.integrations.orchestrators.miles.inkling2_recipe import (
+    MILES_REVISION,
+    launch_environment,
+    plan,
+)
 
 
 def test_pinned_native_plan(tmp_path):
-    run = plan(tmp_path, tmp_path, tmp_path, tmp_path / "a",
-               platform="cuda", mode="native", steps=100)
+    run = plan(
+        tmp_path, tmp_path, tmp_path, tmp_path / "a", platform="cuda", mode="native", steps=100
+    )
     assert run["manifest"]["ep"] == 8
     assert run["manifest"]["response_length"] == 4096
+    assert run["manifest"]["miles_revision"].startswith("1e1d3fe8") and len(MILES_REVISION) == 40
     assert "execute(ScriptArgs" in run["argv"][2]
     assert "prepare(" not in run["argv"][2]
+    assert run["env"] == {} and run["manifest"]["environment"] == {}
 
 
-@pytest.mark.parametrize("platform,mode", [("cuda", "strict"), ("rocm", "native"),
-                                          ("rocm", "strict")])
-def test_external_runtime_gate(tmp_path, platform, mode):
+def test_cuda_strict_is_the_same_recipe_plus_environment(tmp_path):
+    args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
+    native = plan(*args, platform="cuda", mode="native", steps=10)
+    strict = plan(*args, platform="cuda", mode="strict", steps=10)
+    assert strict["argv"] == native["argv"] and strict["cwd"] == native["cwd"]
+    assert strict["env"][strict_env.STRICT] == "1"
+    assert strict["env"][strict_env.READBACK_DIR] == str((tmp_path / "out" / "readback").resolve())
+    paths = strict["env"]["PYTHONPATH"].split(":")
+    assert paths[:2] == [str(strict_env.BOOTSTRAP_DIR), str(strict_env.RL_KERNEL_ROOT)]
+    assert strict["manifest"]["environment"] == strict["env"]
+    with pytest.raises(ValueError, match="environment only"):
+        plan(*args, platform="cuda", mode="strict", steps=10, qualified_entry=tmp_path / "w.py")
+
+
+def test_launch_environment_drops_inherited_strict_variables():
+    base = {
+        strict_env.STRICT: "1",
+        strict_env.READBACK_DIR: "/x",
+        "PYTHONPATH": "/opt/deps",
+        "A": "b",
+    }
+    native = launch_environment({}, base)
+    assert not strict_env.recorded(native) and native["A"] == "b"
+    strict = launch_environment({strict_env.STRICT: "1", "PYTHONPATH": "/rlk"}, base)
+    assert strict["PYTHONPATH"] == "/rlk:/opt/deps" and strict_env.recorded(strict) == {
+        strict_env.STRICT: "1"
+    }
+
+
+@pytest.mark.parametrize("mode", ["native", "strict"])
+def test_rocm_needs_a_qualified_entry(tmp_path, mode):
     args = (tmp_path, tmp_path, tmp_path, tmp_path / "b")
     with pytest.raises(RuntimeError, match="qualified"):
-        plan(*args, platform=platform, mode=mode, steps=200)
-    run = plan(*args, platform=platform, mode=mode, steps=200,
-               qualified_entry=tmp_path / "worker.py")
-    assert run["manifest"]["platform"] == platform
+        plan(*args, platform="rocm", mode=mode, steps=200)
+    run = plan(*args, platform="rocm", mode=mode, steps=200, qualified_entry=tmp_path / "worker.py")
+    assert run["manifest"]["platform"] == "rocm"
     assert run["argv"][-2] == "--manifest"

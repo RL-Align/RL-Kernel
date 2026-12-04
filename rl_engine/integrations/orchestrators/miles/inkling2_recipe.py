@@ -2,13 +2,20 @@
 """INK-75: pinned, preconverted checkpoint GRPO launch planning."""
 
 import argparse
+import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
+from rl_engine.integrations.common import inkling2_strict_env as strict_env
+
 MILES_REVISION = "1e1d3fe833fcd79c072c35149a56937536492559"
+RECIPE_SCRIPT = "scripts/run_inkling2_mini.py"
 # Do not invoke the upstream prepare() path: it downloads an unpinned revision.
+# CUDA native and strict both run this entry with the same arguments; strict
+# differs only in the RL_KERNEL_INKLING2_* environment (inkling2_strict_env).
 NATIVE_ENTRY = (
     "import sys; from scripts.run_inkling2_mini import ScriptArgs, execute; "
     "execute(ScriptArgs(num_nodes=1, num_gpus_per_node=int(sys.argv[1]), "
@@ -28,12 +35,15 @@ def plan(
     steps,
     gpus=8,
     qualified_entry=None,
+    readback_dir=None,
 ):
-    """Return argv, never silently fall back to the native CUDA recipe.
+    """Return cwd, argv, the added environment and the manifest of one arm.
 
-    A separately qualified worker launcher is mandatory for strict mode and
-    ROCm because the pinned upstream recipe hardcodes FA4 and lacks a strict
-    startup binding. Such launchers consume this same explicit manifest.
+    CUDA: both modes run the pinned upstream recipe unchanged (same argv,
+    same ``recipe_sha256``); strict only adds the strict worker environment,
+    which ``launch`` records in ``run.json``. ROCm still needs a separately
+    qualified worker launcher because the upstream recipe hardcodes FA4; it
+    consumes this same explicit manifest.
     """
     if platform not in ("cuda", "rocm") or mode not in ("native", "strict"):
         raise ValueError("unknown platform or execution mode")
@@ -43,11 +53,18 @@ def plan(
     model_dir, data_dir, output_dir = map(
         lambda p: Path(p).resolve(), (model_dir, data_dir, output_dir)
     )
-    native = platform == "cuda" and mode == "native"
-    if native and gpus != 8:
-        raise ValueError("pinned native reference uses eight GPUs")
-    if not native and qualified_entry is None:
-        raise RuntimeError("a qualified ROCm/strict worker entry is required")
+    cuda = platform == "cuda"
+    if cuda and gpus != 8:
+        raise ValueError("the pinned CUDA recipe uses eight GPUs")
+    if cuda and qualified_entry is not None:
+        raise ValueError("CUDA arms run the pinned recipe; strict is set by environment only")
+    if not cuda and qualified_entry is None:
+        raise RuntimeError("a qualified ROCm worker entry is required")
+    env: dict[str, str] = {}
+    if cuda and mode == "strict":
+        env = strict_env.strict_launch_env(
+            readback_dir=Path(readback_dir or output_dir / "readback")
+        )
     spec = dict(
         platform=platform,
         mode=mode,
@@ -77,8 +94,10 @@ def plan(
         weight_decay=0.1,
         adam_beta1=0.9,
         adam_beta2=0.98,
+        recipe_script=RECIPE_SCRIPT,
+        environment=dict(env),
     )
-    if native:
+    if cuda:
         argv = [
             sys.executable,
             "-c",
@@ -92,7 +111,19 @@ def plan(
     else:
         entry = Path(qualified_entry).resolve()
         argv = [sys.executable, str(entry), "--manifest", str(output_dir / "run.json")]
-    return {"cwd": str(root), "argv": argv, "manifest": spec}
+    return {"cwd": str(root), "argv": argv, "env": env, "manifest": spec}
+
+
+def launch_environment(added: dict, base=None) -> dict:
+    """``base`` without inherited strict variables, plus ``added``; PYTHONPATH is prepended."""
+    base = dict(os.environ if base is None else base)
+    for key in list(base):
+        if key.startswith(strict_env.PREFIX):
+            del base[key]
+    out = {**base, **added}
+    if "PYTHONPATH" in added and base.get("PYTHONPATH"):
+        out["PYTHONPATH"] = os.pathsep.join((added["PYTHONPATH"], base["PYTHONPATH"]))
+    return out
 
 
 def launch(run):
@@ -116,8 +147,8 @@ def launch(run):
         props = torch.cuda.get_device_properties(rank)
         if actual == "rocm" and props.gcnArchName.split(":")[0] != "gfx950":
             raise RuntimeError("initial ROCm recipe requires gfx950")
-        if actual == "cuda" and spec["mode"] == "native" and "B200" not in props.name:
-            raise RuntimeError("native reference requires B200")
+        if actual == "cuda" and "B200" not in props.name:
+            raise RuntimeError("the CUDA recipe requires B200")
     checkpoint = Path(spec["checkpoint"])
     for name in ("model.safetensors.index.json", "config.json", "hf_quant_config.json"):
         if not (checkpoint / name).is_file():
@@ -127,10 +158,19 @@ def launch(run):
         raise RuntimeError("expected BF16-dequant sidecar")
     if not Path(spec["dataset"]).is_file():
         raise RuntimeError("missing prepared dataset")
+    env = launch_environment(run.get("env", {}))
+    if spec["mode"] == "strict" and not strict_env.strict_enabled(env):
+        raise RuntimeError("strict arm without the strict worker environment")
+    recipe = Path(root) / spec["recipe_script"]
+    record = {
+        **spec,
+        "recipe_sha256": hashlib.sha256(recipe.read_bytes()).hexdigest(),
+        "environment": {**strict_env.recorded(env), **{"PYTHONPATH": env.get("PYTHONPATH", "")}},
+    }
     out = Path(spec["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
-    (out / "run.json").write_text(json.dumps(spec, indent=2) + "\n")
-    subprocess.run(run["argv"], cwd=root, check=True)
+    (out / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+    subprocess.run(run["argv"], cwd=root, check=True, env=env)
 
 
 def main():
@@ -141,7 +181,8 @@ def main():
     parser.add_argument("--mode", choices=("native", "strict"), required=True)
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--gpus", type=int, default=8)
-    parser.add_argument("--qualified-entry")
+    parser.add_argument("--qualified-entry", help="ROCm only")
+    parser.add_argument("--readback-dir", help="CUDA strict: provenance directory")
     parser.add_argument("--execute", action="store_true")
     args = vars(parser.parse_args())
     execute = args.pop("execute")
