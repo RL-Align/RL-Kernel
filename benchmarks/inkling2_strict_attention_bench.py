@@ -223,16 +223,21 @@ def bench_decode(batch, ctx, is_local, results, fa4, page=128):
     tag = f"decode {'local' if is_local else 'full'} B{batch}x{ctx}"
     row = {"case": tag}
 
-    def ours_dec():
+    def ours_dec(pack=None):
         return sa.strict_relative_attention_paged(
-            q, k_cache, v_cache, rel, cu_q, starts, table, is_local=is_local
+            q, k_cache, v_cache, rel, cu_q, starts, table, is_local=is_local, pack_gqa=pack
         )
 
-    out = ours_dec()
+    out = ours_dec()  # auto: GQA-packed for decode
     row["ours_fwd_ms"] = timed(ours_dec)
+    unpacked = ours_dec(False)
+    row["ours_unpacked_fwd_ms"] = timed(lambda: ours_dec(False))
     full = sa.strict_relative_attention(q_all, k, v, rel_all, cu, is_local=is_local)
     row["bitwise_vs_training"] = bool(
-        torch.equal(out[0], full[0][last.long()]) and torch.equal(out[1], full[1][last.long()])
+        torch.equal(out[0], full[0][last.long()])
+        and torch.equal(out[1], full[1][last.long()])
+        and torch.equal(unpacked[0], out[0])
+        and torch.equal(unpacked[1], out[1])
     )
     if fa4 is not None:
         seqlens = torch.full((batch,), ctx, dtype=torch.int32, device="cuda")

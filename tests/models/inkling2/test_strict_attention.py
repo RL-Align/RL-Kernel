@@ -112,8 +112,11 @@ def _paged_cache(k, v, cu, page_size, seed):
     return k_cache, v_cache, table.to(k.device)
 
 
+@pytest.mark.parametrize("pack", [False, True, None], ids=["unpacked", "gqa-packed", "auto"])
 @pytest.mark.parametrize("window", [1023, None])
-def test_training_chunked_prefill_and_paged_decode_are_bitwise_identical(window):
+def test_training_chunked_prefill_and_paged_decode_are_bitwise_identical(window, pack):
+    """Every non-training call also runs with the query heads of a KV head packed into one
+    tile (``pack_gqa``); the rows still match the unpacked training call bit for bit."""
     sa = _strict()
     lengths = [1400, 333, 64, 1]
     q, k, v, rel, cu = _inputs(lengths, seed=2)
@@ -149,6 +152,7 @@ def test_training_chunked_prefill_and_paged_decode_are_bitwise_identical(window)
             torch.tensor(starts, **dev),
             torch.tensor(kv_starts, **dev),
             is_local=is_local,
+            pack_gqa=pack,
         )
         assert torch.equal(out, ref_out[rows]), f"chunk={chunk}"
         assert torch.equal(lse, ref_lse[rows]), f"chunk={chunk}"
@@ -169,6 +173,7 @@ def test_training_chunked_prefill_and_paged_decode_are_bitwise_identical(window)
         pos.int(),
         table[seq_of_row],
         is_local=is_local,
+        pack_gqa=pack,
     )
     assert torch.equal(out, ref_out)
     assert torch.equal(lse, ref_lse)
@@ -183,6 +188,7 @@ def test_training_chunked_prefill_and_paged_decode_are_bitwise_identical(window)
         torch.zeros(len(lengths), dtype=torch.int32, device="cuda"),
         table,
         is_local=is_local,
+        pack_gqa=pack,
     )
     assert torch.equal(out, ref_out) and torch.equal(lse, ref_lse)
     # Decode never reads past the query: a cache that is NaN after it gives the same bits.
@@ -203,6 +209,7 @@ def test_training_chunked_prefill_and_paged_decode_are_bitwise_identical(window)
         rows.int(),
         torch.arange(len(probes), **dev) * 1400,
         is_local=is_local,
+        pack_gqa=pack,
     )
     assert torch.equal(out, ref_out[rows]) and torch.equal(lse, ref_lse[rows])
     # (b) and (c) reused the kernel compiled for (a): no new specialisation appeared.
@@ -301,3 +308,27 @@ def test_bf16_output_and_positions_helper():
     )
     assert out16.dtype == torch.bfloat16
     assert torch.equal(out16, out32.bfloat16()) and torch.equal(lse16, lse32)
+
+
+@pytest.mark.parametrize("q_heads,kv_heads", [(4, 4), (8, 4), (16, 2)])
+def test_gqa_packing_other_group_sizes(q_heads, kv_heads):
+    """Packed decode equals the unpacked training call for group sizes 1, 2 and 8."""
+    sa = _strict()
+    gen = torch.Generator().manual_seed(q_heads * 10 + kv_heads)
+    lengths = [700, 130, 1]
+    total = sum(lengths)
+    q = (torch.randn(total, q_heads, D, generator=gen) * 0.8).bfloat16().cuda()
+    k = (torch.randn(total, kv_heads, D, generator=gen) * 0.8).bfloat16().cuda()
+    v = torch.randn(total, kv_heads, D, generator=gen).bfloat16().cuda()
+    rel = (torch.randn(total, q_heads, E, generator=gen) * 0.5).bfloat16().cuda()
+    cu = torch.tensor([0, 700, 830, 831], dtype=torch.int32, device="cuda")
+    pos = torch.cat([torch.arange(n) for n in lengths]).int().cuda()
+    kv_starts = torch.repeat_interleave(cu[:-1].cpu(), torch.tensor(lengths)).int().cuda()
+    cu_q = torch.arange(total + 1, dtype=torch.int32, device="cuda")
+    for is_local in (True, False):
+        ref = sa.strict_relative_attention(q, k, v, rel, cu, is_local=is_local)
+        for pack in (False, True):
+            out = sa.strict_relative_attention_chunk(
+                q, k, v, rel, cu_q, pos, kv_starts, is_local=is_local, pack_gqa=pack
+            )
+            assert torch.equal(out[0], ref[0]) and torch.equal(out[1], ref[1])

@@ -102,6 +102,7 @@ def strict_relative_attention_chunk(
     is_local: bool,
     sliding_window: int = SLIDING_WINDOW,
     out_dtype: torch.dtype = torch.float32,
+    pack_gqa: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Prefill chunk with contiguous K/V history (inference, no autograd).
 
@@ -118,6 +119,7 @@ def strict_relative_attention_chunk(
         kv_starts,
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
+        pack_gqa=pack_gqa,
     )
 
 
@@ -134,6 +136,7 @@ def strict_relative_attention_paged(
     page_size: int = PAGE_SIZE,
     sliding_window: int = SLIDING_WINDOW,
     out_dtype: torch.dtype = torch.float32,
+    pack_gqa: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode (one query per sequence) or prefill over a paged cache (no autograd).
 
@@ -152,6 +155,7 @@ def strict_relative_attention_paged(
         page_size=page_size,
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
+        pack_gqa=pack_gqa,
     )
 
 

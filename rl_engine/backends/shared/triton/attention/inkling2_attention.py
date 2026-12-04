@@ -20,8 +20,13 @@ document position as well and are visited in ascending order, from
 ``max(block_start - window, 0) // BLOCK_N`` to the tile holding the block end.  With
 ``BLOCK_M == BLOCK_N`` that list depends only on the row's position, so a query row
 sees the same tiles, in the same order, with the same values, whether it comes from a
-packed training batch, a prefill chunk or a decode step, and it sits in the same row
-of the MMA tile in every case (MMA rows are independent).  On full layers the tiles
+packed training batch, a prefill chunk or a decode step.  Unpacked, it also sits in
+the same row of the MMA tile every time.  With ``pack_gqa`` (decode / verify) the query
+heads of one KV head share a tile: row r holds position ``block_start + r // 4`` of
+head ``r % 4`` (group 3 padded to 4), a runtime row mapping in the same compiled kernel.
+The row's slot and neighbours change, its inputs, key tiles and operations do not; MMA
+rows are independent, and the tests check packed == unpacked == training bitwise.
+On full layers the tiles
 whose keys are all visible and all at distance >= extent take a mask-free code path;
 that split is also a function of the block start only.  There is no split-KV, no
 autotuning and no shape-dependent configuration.  The three entry points launch one
@@ -56,6 +61,8 @@ BWD_NUM_WARPS = 4
 BWD_NUM_STAGES = 1
 
 _CONTIGUOUS_PAGE = 1 << 30
+# auto GQA packing when sequences average at most this many query tokens (decode, verify)
+PACK_GQA_MAX_TOKENS_PER_SEQ = 16
 _LOG2E = 1.4426950408889634
 
 
@@ -91,9 +98,9 @@ def _scores(
     if WINDOW >= 0:
         keep = keep & (dist <= WINDOW)
     has_bias = keep & (dist < EXTENT)
-    bias = tl.load(REL + rel_rows[:, None] * s_rt + head_off + dist, mask=has_bias, other=0.0).to(
-        tl.float32
-    )
+    # head_off is a scalar (one head per program) or a per-row vector (GQA-packed rows)
+    row_off = rel_rows * s_rt + head_off
+    bias = tl.load(REL + row_off[:, None] + dist, mask=has_bias, other=0.0).to(tl.float32)
     s = s * sm_scale
     s = tl.where(has_bias, s + bias, s)
     s2 = tl.where(keep, s * 1.4426950408889634, float("-inf"))
@@ -188,7 +195,7 @@ def _cdiv_pos(x, d: tl.constexpr):
     return (tl.maximum(x, 0) + d - 1) // d
 
 
-@triton.jit(do_not_specialize=["num_seqs", "pt_stride", "page_size"])
+@triton.jit(do_not_specialize=["num_seqs", "pt_stride", "page_size", "row_group", "heads_per_prog"])
 def _ink2_attn_fwd_kernel(
     Q,
     K,
@@ -206,6 +213,8 @@ def _ink2_attn_fwd_kernel(
     num_seqs,
     pt_stride,
     page_size,
+    row_group,
+    heads_per_prog,
     s_qt,
     s_qh,
     s_kt,
@@ -228,7 +237,7 @@ def _ink2_attn_fwd_kernel(
     OUT_BF16: tl.constexpr,
 ):
     bid = tl.program_id(0)
-    h = tl.program_id(1)
+    hb = tl.program_id(1)
     seq = tl.load(BLK_SEQ + bid)
     if seq >= num_seqs:
         return
@@ -237,18 +246,29 @@ def _ink2_attn_fwd_kernel(
     q_len = tl.load(SEQ_Q_LEN + seq)
     kv_loc = tl.load(SEQ_KV_LOC + seq)
     kv_len = q_pos + q_len
-    m_tile = q_pos // BLOCK_M + (bid - tl.load(CU_BLK + seq))
-    m_start = m_tile * BLOCK_M
-    if m_start >= kv_len:
+    # Row r of the tile is (position blk_start + r // row_group, head hb * heads_per_prog +
+    # r % row_group).  Unpacked: row_group = heads_per_prog = 1, 64 positions of one query
+    # head.  GQA-packed: row_group = next_pow2(GROUP), heads_per_prog = GROUP, so the query
+    # heads of one KV head share the K/V tiles.  Both are runtime values (one compiled
+    # kernel), and the key tiles of a row still come from its 64-aligned position block.
+    tok_per_blk = BLOCK_M // row_group
+    blk_start = (q_pos // tok_per_blk + (bid - tl.load(CU_BLK + seq))) * tok_per_blk
+    if blk_start >= kv_len:
         return
-    kvh = h // GROUP
+    m_start = (blk_start // BLOCK_M) * BLOCK_M
+    r = tl.arange(0, BLOCK_M)
+    g = r % row_group
+    offs_m = blk_start + r // row_group
+    h = hb * heads_per_prog + tl.minimum(g, heads_per_prog - 1)
+    kvh = (hb * heads_per_prog) // GROUP
 
-    offs_m = m_start + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
-    row_ok = (offs_m >= q_pos) & (offs_m < kv_len)
+    row_ok = (g < heads_per_prog) & (offs_m >= q_pos) & (offs_m < kv_len)
     q_rows = (q_loc + offs_m - q_pos).to(tl.int64)
     q = tl.load(
-        Q + q_rows[:, None] * s_qt + h * s_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0
+        Q + q_rows[:, None] * s_qt + h[:, None] * s_qh + offs_d[None, :],
+        mask=row_ok[:, None],
+        other=0.0,
     )
 
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
@@ -312,7 +332,11 @@ def _ink2_attn_fwd_kernel(
     lse = tl.where(has_mass, (m_i + tl.math.log2(l_use)) * 0.6931471805599453, float("-inf"))
     if OUT_BF16:
         out = out.to(tl.bfloat16)
-    tl.store(OUT + q_rows[:, None] * s_ot + h * s_oh + offs_d[None, :], out, mask=row_ok[:, None])
+    tl.store(
+        OUT + q_rows[:, None] * s_ot + h[:, None] * s_oh + offs_d[None, :],
+        out,
+        mask=row_ok[:, None],
+    )
     tl.store(LSE + q_rows * s_lt + h * s_lh, lse, mask=row_ok)
 
 
@@ -700,6 +724,10 @@ def _aligned(t: torch.Tensor) -> torch.Tensor:
     return t if ok else t.contiguous()
 
 
+def _next_power_of_2(value: int) -> int:
+    return 1 << (value - 1).bit_length()
+
+
 def _window_arg(window: Optional[int]) -> int:
     if window is None:
         return -1
@@ -743,6 +771,7 @@ def _launch_fwd(
     window: Optional[int],
     scale: float,
     out_dtype: torch.dtype,
+    pack_gqa: Optional[bool] = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _check_common(q, k, v, rel)
     q, k, v, rel = (_aligned(t) for t in (q, k, v, rel))
@@ -759,7 +788,15 @@ def _launch_fwd(
     lse = torch.empty((tokens, q_heads), dtype=torch.float32, device=q.device)
     if tokens == 0 or num_seqs == 0:
         return out, lse
-    blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, tokens, BLOCK_M)
+    group = q_heads // k.shape[1]
+    if pack_gqa is None:
+        # decode / speculative verify: few query tokens per sequence (shape-only, no sync)
+        pack_gqa = group > 1 and tokens <= PACK_GQA_MAX_TOKENS_PER_SEQ * num_seqs
+    row_group = _next_power_of_2(group) if pack_gqa else 1
+    heads_per_prog = group if pack_gqa else 1
+    if BLOCK_M % row_group:
+        raise ValueError("GQA group too large to pack into one tile")
+    blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, tokens, BLOCK_M // row_group)
     if page_table is None:
         # contiguous K/V: one all-zero page per sequence, larger than any position
         pt, pt_stride, page_size = (
@@ -772,7 +809,7 @@ def _launch_fwd(
             raise ValueError("page_table must be [num_seqs, max_pages]")
         pt = page_table.to(device=dev, dtype=torch.int32).contiguous()
         pt_stride = pt.stride(0)
-    _ink2_attn_fwd_kernel[(grid, q_heads)](
+    _ink2_attn_fwd_kernel[(grid, q_heads // heads_per_prog)](
         q,
         k,
         v,
@@ -789,6 +826,8 @@ def _launch_fwd(
         num_seqs,
         pt_stride,
         page_size,
+        row_group,
+        heads_per_prog,
         q.stride(0),
         q.stride(1),
         k.stride(0),
@@ -953,12 +992,17 @@ def inkling2_attention_chunk(
     window: Optional[int],
     scale: Optional[float] = None,
     out_dtype: torch.dtype = torch.float32,
+    pack_gqa: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked prefill over contiguous K/V (forward only).
 
     Sequence ``i`` has queries ``q[cu_q[i]:cu_q[i + 1]]`` at document positions
     ``q_start_positions[i] + j``; its K/V for positions ``0 .. q_start + n - 1``
     (history and the new chunk) are the rows ``kv_starts[i] + pos`` of ``k``/``v``.
+
+    ``pack_gqa``: put the query heads of one KV head in the same tile (fewer K/V reads,
+    for decode / verify).  ``None`` picks it when sequences average at most
+    ``PACK_GQA_MAX_TOKENS_PER_SEQ`` query tokens.  Results are bitwise the same either way.
     """
     cu = cu_q.to(dtype=torch.int32)
     return _launch_fwd(
@@ -975,6 +1019,7 @@ def inkling2_attention_chunk(
         window,
         _scale(q.shape[-1], scale),
         out_dtype,
+        pack_gqa,
     )
 
 
@@ -991,12 +1036,17 @@ def inkling2_attention_paged(
     window: Optional[int],
     scale: Optional[float] = None,
     out_dtype: torch.dtype = torch.float32,
+    pack_gqa: Optional[bool] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode / prefill over a paged KV cache (forward only).
 
     ``k_cache``/``v_cache`` are [num_slots, Hkv, D]; position ``pos`` of sequence ``i``
     lives in slot ``page_table[i, pos // page_size] * page_size + pos % page_size``.
     The cache must already hold K/V for every position up to the last query.
+
+    ``pack_gqa``: put the query heads of one KV head in the same tile (fewer K/V reads,
+    for decode / verify).  ``None`` picks it when sequences average at most
+    ``PACK_GQA_MAX_TOKENS_PER_SEQ`` query tokens.  Results are bitwise the same either way.
     """
     if page_size <= 0:
         raise ValueError("page_size must be positive")
@@ -1015,6 +1065,7 @@ def inkling2_attention_paged(
         window,
         _scale(q.shape[-1], scale),
         out_dtype,
+        pack_gqa,
     )
 
 
