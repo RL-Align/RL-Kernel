@@ -236,6 +236,24 @@ OP_SPECS = {
         },
         grad_input_names=("gate", "up"),
     ),
+    "mot_swiglu_mlp": OperatorSpec(
+        name="mot_swiglu_mlp",
+        op_class="reduction",
+        gold_path="rl_engine.reference.ffn.mot_swiglu_mlp.NativeMotSwiGLUMLPOp",
+        gold_method="forward_fp64",
+        candidate_paths={
+            "cuda": "rl_engine.backends.cuda.ffn.mot_swiglu_mlp.MotSwiGLUMLPCudaOp",
+            "cuda-sm90": "rl_engine.backends.cuda.ffn.mot_swiglu_mlp.MotSwiGLUMLPCudaOp",
+            "pytorch": "rl_engine.reference.ffn.mot_swiglu_mlp.NativeMotSwiGLUMLPOp",
+        },
+        grad_input_names=(
+            "x",
+            "und_gate_up_weight",
+            "und_down_weight",
+            "gen_gate_up_weight",
+            "gen_down_weight",
+        ),
+    ),
     "final_logit_softcap": OperatorSpec(
         name="final_logit_softcap",
         op_class="elementwise",

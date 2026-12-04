@@ -8,6 +8,11 @@ from typing import Any
 
 import torch
 
+from rl_engine.contracts.operators.mot_swiglu_mlp import (
+    BAGEL_HIDDEN_SIZE,
+    BAGEL_INTERMEDIATE_SIZE,
+)
+
 DEFAULT_HIDDEN = 4096
 DEFAULT_N_HEADS = 32
 DEFAULT_N_KV_HEADS = 8
@@ -39,6 +44,7 @@ def make_operator_inputs(
         "rope": _make_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
+        "mot_swiglu_mlp": _make_mot_swiglu_mlp_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
         "embedding": _make_embedding_inputs,
         "lm_head": _make_lm_head_inputs,
@@ -70,6 +76,10 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
+        "mot_swiglu_mlp": (
+            f"{batch * seq}x{_arg_int(args, 'hidden_size', BAGEL_HIDDEN_SIZE)}"
+            f"x{_arg_int(args, 'intermediate_size', BAGEL_INTERMEDIATE_SIZE)}"
+        ),
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
         "embedding": f"{batch}x{seq}x{vocab}x{_normalized_dim(args)}",
         "lm_head": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
@@ -224,6 +234,33 @@ def _make_logp_inputs(
     return {
         "logits": _floating_tensor((batch, seq, vocab), args, dtype, device, offset=0),
         "token_ids": _token_ids((batch, seq), vocab, args, device),
+    }
+
+
+def _make_mot_swiglu_mlp_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    batch, seq = _batch_seq(args)
+    tokens = batch * seq
+    hidden = _arg_int(args, "hidden_size", BAGEL_HIDDEN_SIZE)
+    intermediate = _arg_int(args, "intermediate_size", BAGEL_INTERMEDIATE_SIZE)
+    rows = torch.arange(tokens, device=device)
+    return {
+        "x": _floating_tensor((tokens, hidden), args, torch.float32, device, 0).to(dtype),
+        "und_gate_up_weight": _floating_tensor(
+            (2 * intermediate, hidden), args, torch.float32, device, 1
+        ).mul_(hidden**-0.5).to(dtype),
+        "und_down_weight": _floating_tensor(
+            (hidden, intermediate), args, torch.float32, device, 2
+        ).mul_(intermediate**-0.5).to(dtype),
+        "gen_gate_up_weight": _floating_tensor(
+            (2 * intermediate, hidden), args, torch.float32, device, 3
+        ).mul_(hidden**-0.5).to(dtype),
+        "gen_down_weight": _floating_tensor(
+            (hidden, intermediate), args, torch.float32, device, 4
+        ).mul_(intermediate**-0.5).to(dtype),
+        "und_indices": rows[::2],
+        "gen_indices": rows[1::2],
     }
 
 
