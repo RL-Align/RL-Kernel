@@ -33,6 +33,7 @@ without warp specialisation, and the token gather is an ``index_select``.
 from __future__ import annotations
 
 import functools
+import threading
 
 import torch
 
@@ -131,16 +132,26 @@ def _tma_rows(t: torch.Tensor) -> bool:
     )
 
 
+_BOUND = threading.local()
+
+
 def _bind_cuda_context(device: torch.device) -> None:
     # The TMA descriptors are encoded with the driver API at launch, which
     # needs a current context.  An autograd worker thread has none until a
     # runtime call or a first module load binds the primary context (seen:
     # "Failed to create tensor map descriptor: invalid device context" when
     # the backward kernels were already loaded by another thread).  A stream
-    # query binds it without waiting for the GPU.  It is not allowed while a
-    # CUDA graph is being captured; the capturing thread has a context anyway.
-    if not torch.cuda.is_current_stream_capturing():
-        torch.cuda.current_stream(device).query()
+    # query binds it without waiting for the GPU; once per thread and device
+    # is enough.  It is not allowed while a CUDA graph is being captured; the
+    # capturing thread has a context anyway.
+    index = device.index or 0
+    bound = getattr(_BOUND, "devices", None)
+    if bound is None:
+        bound = _BOUND.devices = set()
+    if index in bound or torch.cuda.is_current_stream_capturing():
+        return
+    torch.cuda.current_stream(device).query()
+    bound.add(index)
 
 
 if _TRITON_AVAILABLE:
