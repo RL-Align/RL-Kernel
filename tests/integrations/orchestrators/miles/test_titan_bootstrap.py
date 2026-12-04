@@ -202,7 +202,7 @@ def test_ws2_actor_hook(tmp_path, with_module, extra_env, result):
 
 
 def test_arith_selects_all_backends_together():
-    assert strict_env.backend_names({}) == {
+    assert strict_env.backend_names({strict_env.ARITH: "v1"}) == {
         "arith": "v1",
         "gemm": "det",
         "attention": "reference",
@@ -211,6 +211,7 @@ def test_arith_selects_all_backends_together():
         "overrides": [],
     }
     v2 = strict_env.backend_names({strict_env.ARITH: "v2"})
+    assert strict_env.backend_names({}) == v2  # the default contract
     assert (v2["gemm"], v2["attention"], v2["moe"], v2["overrides"]) == (
         "tc",
         "triton",

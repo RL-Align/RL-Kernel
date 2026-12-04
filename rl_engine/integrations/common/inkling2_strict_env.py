@@ -14,8 +14,9 @@ variables:
     ``t``, ``side``, ``logical_visits``, ``complete``, ``fallback_free``,
     ``fallbacks``); ``miles_run_report --readback`` reads them per step.
 ``RL_KERNEL_INKLING2_ARITH``
-    The strict arithmetic contract, ``v1`` (default until v2 is validated),
-    ``v2`` or ``v3``. It selects the GEMM, attention and MoE backends together
+    The strict arithmetic contract, ``v1``, ``v2`` (default since the v2
+    Miles 8-GPU, M1 and SGLang S2 gates passed bit for bit) or ``v3``. It
+    selects the GEMM, attention and MoE backends together
     (:data:`ARITH_BACKENDS`) and the selected-token logprob
     (:data:`ARITH_LOGPROB`), read through :func:`backend_names`, so the trainer
     and the rollout cannot mix contracts. ``v3`` is ``v2`` with the fused
@@ -57,7 +58,7 @@ ARITH = PREFIX + "ARITH"
 GEMM_BACKEND = PREFIX + "GEMM_BACKEND"
 ATTENTION_BACKEND = PREFIX + "ATTENTION_BACKEND"
 MOE_BACKEND = PREFIX + "MOE_BACKEND"
-DEFAULT_ARITH = "v1"
+DEFAULT_ARITH = "v2"
 # The backend names each contract binds; every backend registers under these names
 # (rl_engine.models.inkling2.strict: register_gemm_backend / register_attention_backend /
 # register_moe_backend). v1: the validated FP32-FFMA det tile and the PyTorch references.

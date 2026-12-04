@@ -62,7 +62,9 @@ def test_rocm_needs_a_qualified_entry(tmp_path, mode):
 
 def test_strict_arm_records_the_arithmetic_contract(tmp_path):
     args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
-    v1 = plan(*args, platform="cuda", mode="strict", steps=10)
+    default = plan(*args, platform="cuda", mode="strict", steps=10)
+    assert default["env"][strict_env.ARITH] == "v2" and default["manifest"]["arith"] == "v2"
+    v1 = plan(*args, platform="cuda", mode="strict", steps=10, arith="v1")
     assert v1["env"][strict_env.ARITH] == "v1" and v1["manifest"]["arith"] == "v1"
     v2 = plan(*args, platform="cuda", mode="strict", steps=10, arith="v2")
     assert v2["env"][strict_env.ARITH] == "v2" and v2["manifest"]["environment"] == v2["env"]
