@@ -33,8 +33,8 @@ import torch
 import torch.distributed as dist
 from miles.backends.torchtitan_utils.models.inkling2.model import Fp32OutLinear, Inkling2Model
 
-from rl_engine.integrations.common.inkling2_strict_env import ATTENTION_BACKEND as ATTENTION_ENV
 from rl_engine.integrations.common.inkling2_strict_env import READBACK_DIR as READBACK_ENV
+from rl_engine.integrations.common.inkling2_strict_env import backend_names
 from rl_engine.runtime.provenance.inkling2 import VisitEvidence, read_topology
 
 LOGICAL_VISITS = 48
@@ -43,7 +43,11 @@ BACKEND = "miles-torchtitan"
 # Operator groups of one visit -> the implementation bound in this process
 # (``strict_layers.bind_layers`` fills it; "native:..." groups are fallbacks).
 STRICT_OPS: dict[str, str] = {}
-HEAD_KERNEL = "rl_engine.lm_head_logprob._UnembedFP32[triton.det_gemm_fp32]"
+# inkling2_strict_env.backend_names() of this process: arithmetic contract and its backends
+BACKENDS: dict = {}
+HEAD_KERNEL = (
+    "lm_head: STRICT_OPS['dense_linear'] (strict.ops.det_linear), else INK-32 _UnembedFP32"
+)
 LOGPROB_KERNEL = "rl_engine.lm_head_logprob.selected_logprob[triton.batch_invariant_logp]"
 
 
@@ -51,7 +55,10 @@ def visit_fallback() -> str | None:
     if not STRICT_OPS:
         return "native:unbound"
     native = sorted(name for name, impl in STRICT_OPS.items() if impl.startswith("native:"))
-    return None if not native else "native:" + ",".join(native)
+    parts = (["native:" + ",".join(native)] if native else []) + [
+        "diagnostic:" + o for o in BACKENDS.get("overrides", [])
+    ]
+    return ";".join(parts) or None
 
 
 def _convert(config, cls):
@@ -78,10 +85,22 @@ class StrictFp32OutLinear(Fp32OutLinear):
         self.valid_vocab_size = config.valid_vocab_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from rl_engine.models.inkling2.lm_head_logprob import _UnembedFP32
+        """Raw FP32 logits of the valid vocabulary; Miles applies the softcap after this.
+
+        With the strict package bound this is the strict model's ``lm_head_logits`` GEMM
+        (``strict.ops.det_linear`` through the contract's GEMM backend); otherwise INK-32's
+        ``_UnembedFP32`` (the same det tile as v1).
+        """
+        from rl_engine.integrations.orchestrators.miles.titan_models.inkling2 import strict_layers
 
         weight = self.weight.to(x.dtype)[: self.valid_vocab_size]
-        out = _UnembedFP32.apply(x.reshape(-1, x.shape[-1]), weight)
+        flat = x.reshape(-1, x.shape[-1])
+        if strict_layers._Strict.ops is not None:
+            out = strict_layers._Strict.ops.det_linear(flat, weight, out_dtype=torch.float32)
+        else:
+            from rl_engine.models.inkling2.lm_head_logprob import _UnembedFP32
+
+            out = _UnembedFP32.apply(flat, weight)
         return out.view(*x.shape[:-1], -1)
 
 
@@ -104,13 +123,9 @@ class StrictInkling2Model(Inkling2Model):
         if config.rlk_hf_config is None:
             raise RuntimeError("strict config carries no checkpoint config")
         STRICT_OPS.clear()
-        STRICT_OPS.update(
-            bind_layers(
-                self,
-                config.rlk_hf_config,
-                attention_backend=os.environ.get(ATTENTION_ENV, "reference"),
-            )
-        )
+        BACKENDS.clear()
+        BACKENDS.update(backend_names())
+        STRICT_OPS.update(bind_layers(self, config.rlk_hf_config, backends=BACKENDS))
         print(
             f"[rlk-inkling2] strict ops {json.dumps(STRICT_OPS, sort_keys=True)}",
             file=sys.stderr,
@@ -179,13 +194,21 @@ def _write_readback(report: dict, *, forward: int, tokens: int) -> None:
         "fallbacks": sorted({r["fallback"] for r in records if r["fallback"] is not None}),
         "head": HEAD_KERNEL,
         "logprob": LOGPROB_KERNEL,
+        "arith": BACKENDS.get("arith"),
+        "backends": {k: BACKENDS.get(k) for k in ("gemm", "attention", "moe")},
     }
     with open(os.path.join(root, f"trainer-rank{rank}.jsonl"), "a") as f:
         f.write(json.dumps(line) + "\n")
     if forward == 1:
         with open(os.path.join(root, f"trainer-rank{rank}-first.json"), "w") as f:
             json.dump(
-                {**report, "ops": STRICT_OPS, "head": HEAD_KERNEL, "logprob": LOGPROB_KERNEL},
+                {
+                    **report,
+                    "ops": STRICT_OPS,
+                    "backends": BACKENDS,
+                    "head": HEAD_KERNEL,
+                    "logprob": LOGPROB_KERNEL,
+                },
                 f,
                 indent=1,
             )

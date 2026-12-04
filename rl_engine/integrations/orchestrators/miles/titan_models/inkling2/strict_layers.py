@@ -65,6 +65,8 @@ class _Strict:
     config: Any = None
     attention: Any = None
     attention_name = "reference"
+    moe_backend = "reference"
+    moe_triton: Any = None
 
 
 def strict_available() -> bool:
@@ -231,23 +233,18 @@ class StrictMoE(MoE):
         )
         # route() slices its descending sort: make the [T, K] tensors dense for the dispatcher
         ids, weights = ids.contiguous(), weights.contiguous()
-        routing_map_TE = torch.zeros(
-            x_TD.shape[0], self.num_experts, dtype=torch.bool, device=x_TD.device
-        ).scatter_(-1, ids, True)
+        # per-expert route counts straight from the router's ids (no dense [T, E] map)
+        counted = ids if padding_mask_T is None else ids[~padding_mask_T]
         if self.training:
             import torch_remat as remat
 
-            masked = (
-                routing_map_TE
-                if padding_mask_T is None
-                else routing_map_TE & ~padding_mask_T.unsqueeze(-1)
-            )
             if not remat.is_recomputing():
                 with torch.no_grad():
-                    router.tokens_per_expert_E.add_(masked.sum(dim=0))
-        return self.routed_experts(
-            x_TD, weights, ids, routing_map_TE.sum(dim=0), padding_mask_T=padding_mask_T
-        )
+                    router.tokens_per_expert_E.add_(
+                        torch.bincount(counted.reshape(-1), minlength=self.num_experts).float()
+                    )
+        counts_E = torch.bincount(ids.reshape(-1), minlength=self.num_experts)
+        return self.routed_experts(x_TD, weights, ids, counts_E, padding_mask_T=padding_mask_T)
 
 
 class StrictRoutedExperts(RoutedExperts):
@@ -272,25 +269,14 @@ class StrictRoutedExperts(RoutedExperts):
         routed_RD, tokens_per_local_expert, metadata = dispatcher.dispatch(
             x_TD, topk_scores_TK, topk_expert_ids_TK, num_local_tokens_per_expert_E
         )
-        counts = tokens_per_local_expert.tolist()
         w13 = _local(self.w13.weight)  # [e, 2, F, D]: gate rows, then up rows
         w2 = _local(self.w2.weight)  # [e, D, F]
         act = self.activation_fn
-        outputs, offset = [], 0
         rows = routed_RD.bfloat16()
-        for expert, count in enumerate(counts):
-            if not count:
-                continue
-            group = rows[offset : offset + count]
-            # checkpoint layout: row 2f is gate f, row 2f + 1 is up f (a pure row permutation)
-            w13_e = _bf16(w13[expert].transpose(0, 1).reshape(-1, w13.shape[-1]))
-            outputs.append(
-                moe.expert_rows(
-                    group, w13_e, _bf16(w2[expert]), gate_cap=act.gate_cap, up_cap=act.up_cap
-                )
-            )
-            offset += count
-        out_RD = torch.cat(outputs) if outputs else rows.new_zeros((0, rows.shape[-1]))
+        if _Strict.moe_backend == "triton":
+            out_RD = _grouped_experts_triton(rows, w13, w2, tokens_per_local_expert, act)
+        else:
+            out_RD = _grouped_experts_reference(rows, w13, w2, tokens_per_local_expert, act, moe)
         if getattr(dispatcher, "ep_mesh", None) is not None:
             with maybe_set_sparse_mesh():
                 out_RD = dispatcher._unpermute(
@@ -307,6 +293,45 @@ class StrictRoutedExperts(RoutedExperts):
         return moe.combine_expert_rows(rows_TKD, topk_expert_ids_TK, topk_scores_TK).to(x_TD.dtype)
 
 
+def _grouped_experts_reference(rows, w13, w2, tokens_per_local_expert, act, moe):
+    """v1: ``strict.moe.expert_rows`` per local expert (det GEMM; needs host counts)."""
+    outputs, offset = [], 0
+    for expert, count in enumerate(tokens_per_local_expert.tolist()):
+        if not count:
+            continue
+        group = rows[offset : offset + count]
+        # checkpoint layout: row 2f is gate f, row 2f + 1 is up f (a pure row permutation)
+        w13_e = _bf16(w13[expert].transpose(0, 1).reshape(-1, w13.shape[-1]))
+        outputs.append(
+            moe.expert_rows(
+                group, w13_e, _bf16(w2[expert]), gate_cap=act.gate_cap, up_cap=act.up_cap
+            )
+        )
+        offset += count
+    return torch.cat(outputs) if outputs else rows.new_zeros((0, rows.shape[-1]))
+
+
+def _grouped_experts_triton(rows, w13, w2, tokens_per_local_expert, act):
+    """v2: ``moe_triton`` grouped GEMMs on the expert-grouped rows; stacked ``w13`` as stored,
+    device offsets, no per-expert loop, copy or host sync."""
+    mt = _Strict.moe_triton
+    offsets = torch.zeros(
+        tokens_per_local_expert.numel() + 1, dtype=torch.int32, device=rows.device
+    )
+    offsets[1:] = torch.cumsum(tokens_per_local_expert, 0).to(torch.int32)
+    schedule = mt.expert_block_schedule(offsets, rows.shape[0])
+    hidden = mt.grouped_gate_up_act(
+        rows,
+        _bf16(w13),
+        offsets,
+        w13_layout="stacked",
+        gate_cap=act.gate_cap,
+        up_cap=act.up_cap,
+        schedule=schedule,
+    )
+    return mt.grouped_down(hidden, _bf16(w2), offsets, schedule=schedule)
+
+
 _SWAPS = (
     (Inkling2RMSNorm, StrictRMSNorm, ("norm",)),
     (ShortConv, StrictShortConv, ("short_conv",)),
@@ -317,17 +342,42 @@ _SWAPS = (
 )
 
 
-def bind_layers(model, hf_config, *, attention_backend: str = "reference") -> dict[str, str]:
-    """Swap the strict forwards into ``model``; returns group -> implementation id."""
+def bind_layers(model, hf_config, *, backends: dict) -> dict[str, str]:
+    """Swap the strict forwards into ``model``; returns group -> implementation id.
+
+    ``backends`` is ``inkling2_strict_env.backend_names()``: the arithmetic contract's GEMM,
+    attention and MoE backends. A backend the strict package cannot provide is an error,
+    never a silent fallback to another contract.
+    """
+    import os
+
+    from rl_engine.integrations.common.inkling2_strict_env import GEMM_BACKEND
+
     groups = dict(NATIVE)
     if not strict_available():
+        if backends["arith"] != "v1":
+            raise RuntimeError(f"ARITH={backends['arith']} needs the strict model package")
         return groups
-    pkg = _Strict.pkg
+    pkg, ops = _Strict.pkg, _Strict.ops
     text = hf_config if isinstance(hf_config, dict) else hf_config.to_dict()
     _Strict.config = pkg.StrictInkling2Config.from_hf(text)
-    _Strict.attention = pkg.get_attention_backend(attention_backend)
-    _Strict.attention_name = attention_backend
-    gemm = _Strict.ops.GEMM_KERNEL_ID
+    # strict.ops reads its dense-GEMM backend from the environment: pin it to the contract's
+    if os.environ.get(GEMM_BACKEND, backends["gemm"]) != backends["gemm"]:
+        raise RuntimeError("GEMM backend override disagrees with backend_names()")
+    os.environ[GEMM_BACKEND] = backends["gemm"]
+    gemm = ops.gemm_kernel_id() if hasattr(ops, "gemm_kernel_id") else ops.GEMM_KERNEL_ID
+    if backends["gemm"] != "det" and not hasattr(ops, "gemm_kernel_id"):
+        raise RuntimeError("this strict package has no selectable GEMM backend")
+    _Strict.attention = pkg.get_attention_backend(backends["attention"])
+    _Strict.attention_name = backends["attention"]
+    _Strict.moe_backend = backends["moe"]
+    if backends["moe"] == "triton":
+        _Strict.moe_triton = importlib.import_module("rl_engine.models.inkling2.moe_triton")
+        experts = f"rl_engine.moe_triton.grouped[{_Strict.moe_triton.ARITHMETIC_CONTRACT}]"
+    elif backends["moe"] == "reference":
+        experts = f"rl_engine.strict.moe.expert_rows[{gemm}]"
+    else:
+        raise RuntimeError(f"unknown MoE backend {backends['moe']!r}")
     for module in model.modules():
         for native_cls, strict_cls, _ in _SWAPS:
             if type(module) is native_cls:
@@ -344,8 +394,8 @@ def bind_layers(model, hf_config, *, attention_backend: str = "reference") -> di
         "attention": _Strict.attention.kernel_id,
         "sink_gate": "rl_engine.sink_gate.apply_attention_sink_gate",
         "message_controller": "rl_engine.strict.ops.message_controller",
-        "router": "rl_engine.strict.ops.route",
-        "experts": f"rl_engine.strict.moe.expert_rows[{gemm}]",
+        "router": f"rl_engine.strict.ops.route[{gemm}]",
+        "experts": experts,
         "expert_merge": "rl_engine.strict.moe.combine_expert_rows",
     }
     groups.update(ids)
