@@ -693,6 +693,13 @@ void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
 torch::Tensor silu_and_mul_clamp_backward_cuda(torch::Tensor dh, torch::Tensor z, double limit);
+// Strict attention-residual mix (csrc/cuda/norm/attn_res.cu)
+void attn_res_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw, double eps,
+                       torch::Tensor out, torch::Tensor stats);
+void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw,
+                       torch::Tensor dout, torch::Tensor stats, torch::Tensor d_prefix,
+                       torch::Tensor d_block, std::optional<torch::Tensor> dsw_rows);
+torch::Tensor attn_res_reduce_rows_cuda(torch::Tensor rows);
 #endif
 
 // PyBind11 Module Registration
@@ -801,6 +808,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
           "Deterministic backward of the clamped SwiGLU");
+    m.def("attn_res_fwd", &attn_res_fwd_cuda, "Strict AttnRes mix forward (attn-res-cuda-v1)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("eps"), py::arg("out"),
+          py::arg("stats"));
+    m.def("attn_res_bwd", &attn_res_bwd_cuda, "Strict AttnRes mix backward (attn-res-cuda-v1)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("dout"), py::arg("stats"),
+          py::arg("d_prefix"), py::arg("d_block"), py::arg("dsw_rows"));
+    m.def("attn_res_reduce_rows", &attn_res_reduce_rows_cuda,
+          "Left fold of FP32 rows over tokens (bit-identical to reduce_rows_fp32)");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
