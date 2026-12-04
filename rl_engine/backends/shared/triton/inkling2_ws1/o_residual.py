@@ -81,16 +81,18 @@ def o_residual_forward(
     require_cuda(attention, residual, weight)
     attention = attention.contiguous()
     residual = residual.contiguous()
-    weight = weight.contiguous()
+    # B = weight.T as a contiguous [K, N] copy, as _triton_gemm_fp32 does. Reading weight.T
+    # through strides gives the same bits (one sequential FMA chain over K per output) but is
+    # about 3x slower under Triton 3.8.0, which lowers this dot to FFMA.
+    b = weight.t().contiguous()
     m, k = attention.shape
-    n = weight.shape[0]
+    n = b.shape[1]
     out = torch.empty((m, n), device=attention.device, dtype=out_dtype)
     if m and n:
         grid = (triton.cdiv(m, _BLOCK_M), triton.cdiv(n, _BLOCK_N))
-        # B = weight.T read in place: stride_bk = weight.stride(1), stride_bn = weight.stride(0).
         _o_residual_kernel[grid](
             attention,
-            weight,
+            b,
             residual,
             bias if bias is not None else residual,
             out,
@@ -99,8 +101,8 @@ def o_residual_forward(
             k,
             attention.stride(0),
             attention.stride(1),
-            weight.stride(1),
-            weight.stride(0),
+            b.stride(0),
+            b.stride(1),
             residual.stride(0),
             out.stride(0),
             HAS_BIAS=bias is not None,
