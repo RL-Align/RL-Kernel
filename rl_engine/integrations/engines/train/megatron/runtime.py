@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import logging
 import os
 import pathlib
 from collections.abc import Callable, Iterable
@@ -30,6 +31,8 @@ from rl_engine.integrations.engines.train.megatron.operators import (
 )
 from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
+
+logger = logging.getLogger(__name__)
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_ATTENTION_PATCH_MARKER = "__rl_kernel_original_strict_attention_init__"
@@ -1022,15 +1025,30 @@ def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
 
 def _patch_strict_logp_output_layer(
     linear_cross_entropy_cls: type[Any] | None = None,
-) -> None:
-    """Replace Megatron's duplicate LM-head path with one reusable strict result."""
+) -> bool:
+    """Replace Megatron's duplicate LM-head path with one reusable strict result.
+
+    Returns whether the patch was applied.  megatron-core before 0.20 has no
+    ``linear_cross_entropy`` module -- and no fused duplicate LM-head path that
+    would need unifying -- so a missing module means there is nothing to patch.
+    The strict logp route still runs, through ``MegatronLogpOperator``.
+    """
 
     if linear_cross_entropy_cls is None:
-        from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
-
+        try:
+            from megatron.core.transformer.linear_cross_entropy import (
+                LinearCrossEntropyModule,
+            )
+        except ModuleNotFoundError as error:
+            logger.info(
+                "megatron has no %s module; skipping the fused LM-head patch. Strict "
+                "logp runs through the operator route instead.",
+                error.name or "linear_cross_entropy",
+            )
+            return False
         linear_cross_entropy_cls = LinearCrossEntropyModule
     if hasattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER):
-        return
+        return False
     original = linear_cross_entropy_cls.forward
 
     def wrapped(
@@ -1081,6 +1099,7 @@ def _patch_strict_logp_output_layer(
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER, original)
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
     linear_cross_entropy_cls.forward = wrapped
+    return True
 
 
 def install_megatron_integration(
