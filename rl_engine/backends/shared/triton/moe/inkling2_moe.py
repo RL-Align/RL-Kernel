@@ -67,6 +67,11 @@ GEMM_NUM_STAGES = 4
 WGRAD_BLOCK_N = 128
 WGRAD_BLOCK_K = 256
 WGRAD_SPLIT_BLOCK_K = 128  # hi/mid/lo split path (router), tensor-memory bound
+# Dense weight gradient (the router, E = 1): rows are cut into chunks of at
+# least DENSE_CHUNK_ROWS (multiple of WGRAD_BLOCK_R), at most DENSE_MAX_CHUNKS
+# chunks, reduced per chunk in parallel and then summed in chunk order.
+DENSE_CHUNK_ROWS = 1024
+DENSE_MAX_CHUNKS = 64
 WGRAD_BLOCK_R = 32
 WGRAD_NUM_WARPS = 4
 WGRAD_NUM_STAGES = 4
@@ -77,7 +82,7 @@ ARITHMETIC_CONTRACT = (
     "bf16-mma-fp32-acc-sequential-k,no-splitk,no-autotune,"
     f"gemm-bm{BLOCK_M}-bn{BLOCK_N}-bk{BLOCK_K};"
     "gate_up=round-bf16,act-fp32(aten-op-order);"
-    f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R};"
+    f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R},dense-chunks>={DENSE_CHUNK_ROWS}rows-summed-in-order;"
     "fp32-out-or-split=bn128;sm90=warps8,gather-via-index_select"
 )
 
@@ -106,6 +111,16 @@ def _is_sm100(device: torch.device) -> bool:
 
 def _num_warps(device: torch.device, sm100_warps: int) -> int:
     return sm100_warps if _is_sm100(device) else SM90_NUM_WARPS
+
+
+def _bind_cuda_context(device: torch.device) -> None:
+    # The TMA descriptors are encoded with the driver API at launch, which
+    # needs a current context.  An autograd worker thread has none until a
+    # runtime call or a first module load binds the primary context (seen:
+    # "Failed to create tensor map descriptor: invalid device context" when
+    # the backward kernels were already loaded by another thread).  A stream
+    # query binds it without waiting for the GPU.
+    torch.cuda.current_stream(device).query()
 
 
 if _TRITON_AVAILABLE:
@@ -292,6 +307,7 @@ if _TRITON_AVAILABLE:
         DW,
         Offsets,
         num_rows,
+        chunk_rows,
         N,
         K,
         stride_dwe,
@@ -308,8 +324,10 @@ if _TRITON_AVAILABLE:
         pid_n = tl.program_id(0) // num_pid_k
         pid_k = tl.program_id(0) % num_pid_k
         if DENSE:
-            row_start = 0
-            row_end = num_rows
+            # One fixed chunk of rows per program; the chunks are summed in
+            # order afterwards (``_sum_chunks_kernel``).
+            row_start = expert * chunk_rows
+            row_end = tl.minimum(row_start + chunk_rows, num_rows)
         else:
             row_start = tl.load(Offsets + expert)
             row_end = tl.load(Offsets + expert + 1)
@@ -351,6 +369,15 @@ if _TRITON_AVAILABLE:
             acc.to(DW.dtype.element_ty),
             mask=(offs_n < N)[:, None] & (offs_k < K)[None, :],
         )
+
+    @triton.jit
+    def _sum_chunks_kernel(Partials, Out, num_chunks, numel, BLOCK: tl.constexpr):
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for chunk in range(num_chunks):  # fixed left fold over the row chunks
+            acc = acc + tl.load(Partials + chunk * numel + offs, mask=mask, other=0.0)
+        tl.store(Out + offs, acc.to(Out.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _block_schedule_kernel(
@@ -491,6 +518,7 @@ def grouped_gemm(
     if row_index is not None and not sm100:
         x = x.index_select(0, row_index)
         row_index = None
+    _bind_cuda_context(x.device)
     if row_index is not None:
         x_desc = TensorDescriptor.from_tensor(x, [1, BLOCK_K])
     else:
@@ -619,7 +647,10 @@ def grouped_wgrad(
 ) -> torch.Tensor:
     """``dW[e] = dY[rows(e)]^T @ X[src(rows(e))]`` -> ``[E, N, K]`` in fixed row order.
 
-    ``expert_offsets=None`` means one dense group over all rows (``E = 1``).
+    ``expert_offsets=None`` means one dense group over all rows (``E = 1``):
+    the rows are cut into fixed chunks (see ``DENSE_CHUNK_ROWS``), each chunk
+    is reduced in row order, and the FP32 chunk results are summed in chunk
+    order.  The order depends only on the row count, so it is reproducible.
     A float32 ``dy`` against BF16/FP16 ``x`` uses the hi/mid/lo split.
     """
     _require_triton()
@@ -627,18 +658,31 @@ def grouped_wgrad(
         raise ValueError("grouped_wgrad needs contiguous operands")
     dense = expert_offsets is None
     num_experts = 1 if expert_offsets is None else expert_offsets.numel() - 1
+    num_rows = dy.shape[0]
     n_size = dy.shape[1]
     k_size = x.shape[1]
     dw = torch.empty((num_experts, n_size, k_size), device=dy.device, dtype=out_dtype)
     if num_experts == 0:
         return dw
-    if dy.shape[0] == 0:
+    if num_rows == 0:
         return dw.zero_()
     split = dy.dtype == torch.float32 and x.dtype != torch.float32
     block_k = WGRAD_SPLIT_BLOCK_K if split else WGRAD_BLOCK_K
     if row_index is not None and not _is_sm100(x.device):
         x = x.index_select(0, row_index)
         row_index = None
+    chunk_rows = num_rows
+    num_programs_e = num_experts
+    target = dw
+    if dense:
+        chunks = min(triton.cdiv(num_rows, DENSE_CHUNK_ROWS), DENSE_MAX_CHUNKS)
+        chunk_rows = triton.cdiv(triton.cdiv(num_rows, chunks), WGRAD_BLOCK_R) * WGRAD_BLOCK_R
+        num_programs_e = triton.cdiv(num_rows, chunk_rows)
+        if num_programs_e > 1:
+            target = torch.empty(
+                (num_programs_e, n_size, k_size), device=dy.device, dtype=torch.float32
+            )
+    _bind_cuda_context(dy.device)
     dy_desc = TensorDescriptor.from_tensor(dy, [WGRAD_BLOCK_R, WGRAD_BLOCK_N])
     if row_index is not None:
         x_desc = TensorDescriptor.from_tensor(x, [1, block_k])
@@ -646,19 +690,20 @@ def grouped_wgrad(
         x_desc = TensorDescriptor.from_tensor(x, [WGRAD_BLOCK_R, block_k])
     grid = (
         triton.cdiv(n_size, WGRAD_BLOCK_N) * triton.cdiv(k_size, block_k),
-        num_experts,
+        num_programs_e,
     )
     _grouped_wgrad_kernel[grid](
         dy_desc,
         x_desc,
-        row_index if row_index is not None else dw,
-        dw,
-        dw if dense else expert_offsets,
-        dy.shape[0],
+        row_index if row_index is not None else target,
+        target,
+        target if dense else expert_offsets,
+        num_rows,
+        chunk_rows,
         n_size,
         k_size,
-        dw.stride(0),
-        dw.stride(1),
+        target.stride(0),
+        target.stride(1),
         DENSE=dense,
         HAS_ROW_IDX=row_index is not None,
         SPLIT_DY=split,
@@ -668,6 +713,11 @@ def grouped_wgrad(
         num_warps=_num_warps(dy.device, WGRAD_NUM_WARPS),
         num_stages=WGRAD_NUM_STAGES,
     )
+    if target is not dw:
+        numel = n_size * k_size
+        _sum_chunks_kernel[(triton.cdiv(numel, ELEMWISE_BLOCK),)](
+            target, dw, num_programs_e, numel, BLOCK=ELEMWISE_BLOCK, num_warps=4
+        )
     return dw
 
 

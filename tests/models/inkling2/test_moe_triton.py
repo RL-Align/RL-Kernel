@@ -351,3 +351,52 @@ def test_sm90_code_path_gives_the_same_bits(monkeypatch):
     for a, b in zip(default, sm90, strict=True):
         assert torch.equal(a, b)
     assert torch.equal(moe.router_gate_logits(x, gate), logits)
+
+
+@pytest.mark.parametrize("tokens", [1024, 5000, 70001])
+def test_router_wgrad_chunked_reduction(tokens):
+    """The dense dW cuts rows into fixed chunks and sums them in order."""
+    from rl_engine.backends.shared.triton.moe import inkling2_moe as kernels
+
+    gen = torch.Generator(device=DEV).manual_seed(31)
+    x = torch.randn(tokens, 2304, device=DEV, generator=gen).bfloat16()
+    d = torch.randn(tokens, 128, device=DEV, generator=gen)
+    first = kernels.grouped_wgrad(d, x, None)
+    assert torch.equal(first, kernels.grouped_wgrad(d, x, None))
+    ref = d.double().T @ x.double()
+    assert ((first[0].double() - ref).norm() / ref.norm()).item() < 1e-5
+
+
+def test_kernels_launch_from_a_thread_without_cuda_context():
+    """Regression: an autograd worker thread may have no current context when
+    the backward kernels were already loaded by another thread."""
+    import threading
+
+    from rl_engine.backends.shared.triton.moe import inkling2_moe as kernels
+
+    x = torch.randn(300, 2304, device=DEV).bfloat16()
+    w = (torch.randn(128, 2304, device=DEV) * 0.02).bfloat16()
+    d = torch.randn(300, 128, device=DEV)
+    expected = (
+        kernels.grouped_gemm(d, w.unsqueeze(0), None, 300, weight_layout="kn"),
+        kernels.grouped_wgrad(d, x, None),
+    )
+    torch.cuda.synchronize()
+    result: dict = {}
+
+    def worker():
+        try:
+            result["out"] = (
+                kernels.grouped_gemm(d, w.unsqueeze(0), None, 300, weight_layout="kn"),
+                kernels.grouped_wgrad(d, x, None),
+            )
+            torch.cuda.synchronize()
+        except Exception as exc:  # reported below
+            result["error"] = exc
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert "error" not in result, result.get("error")
+    for a, b in zip(result["out"], expected, strict=True):
+        assert torch.equal(a, b)

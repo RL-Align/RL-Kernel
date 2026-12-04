@@ -239,8 +239,25 @@ def bench_ep1(tokens: int, iters: int, sglang, scalar_max_tokens: int) -> dict:
         _clear(x_g, gate_g)
         torch.mm(x_g.float(), gate_g.float().T).backward(d_logits)
 
+    def torch_hi_mid_lo_router(pieces: int):
+        # TorchTitan HiMidLoLinear: BF16 forward with FP32 output; the FP32
+        # output gradient is split into BF16 pieces for the backward GEMMs.
+        def run():
+            torch.mm(x, gate.T, out_dtype=torch.float32)
+            rest, parts = d_logits, []
+            for _ in range(pieces):
+                part = rest.bfloat16()
+                parts.append(part)
+                rest = rest - part.float()
+            sum(torch.mm(p, gate, out_dtype=torch.float32) for p in parts).bfloat16()
+            sum(torch.mm(p.T, x, out_dtype=torch.float32) for p in parts)
+
+        return run
+
     result["triton_router_fwd_bwd_ms"] = _time(triton_router_bwd, iters)
     result["torch_fp32_router_fwd_bwd_ms"] = _time(torch_router_fp32_bwd, iters)
+    result["torch_hi_mid_router_fwd_bwd_ms"] = _time(torch_hi_mid_lo_router(2), iters)
+    result["torch_hi_mid_lo_router_fwd_bwd_ms"] = _time(torch_hi_mid_lo_router(3), iters)
     return result
 
 
