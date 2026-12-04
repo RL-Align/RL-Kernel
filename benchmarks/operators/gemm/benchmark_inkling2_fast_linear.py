@@ -1,10 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Strict Inkling 2 dense layers: fast_linear vs det-GEMM (FP32 FFMA tile) vs cuBLAS.
 
+Every backend computes the same three products by direct calls (no autograd):
+forward ``x @ w.T``, ``dX = grad @ w`` and ``dW = grad.T @ x``.
 ``det`` is the strict model's ``det_linear``: ``_det_gemm_fp32_kernel``
-(64x64x32, inputs promoted to FP32, no TF32) forward and backward, as in
-``rl_engine/models/inkling2/strict/ops.py``.  ``cublas`` is ``torch.mm`` on BF16
-(``out_dtype=float32`` for FP32 outputs): not row invariant, a speed bound only.
+(64x64x32, inputs promoted to FP32, no TF32), as in
+``rl_engine/models/inkling2/strict/ops.py``.  ``cublas`` is ``torch.mm`` on BF16;
+FP32-output layers use ``out_dtype=float32`` and TorchTitan's ``HiMidLoLinear``
+("hi_mid") backward.  cuBLAS is not row invariant: a speed bound only.
+``*_ms`` is wall time per call (includes launch overhead); ``*_gpu_ms`` is the
+same work replayed from a CUDA graph (GPU time only).
 Prints one JSON line per (layer, tokens) and writes them to ``--out``.
 """
 
@@ -23,6 +28,7 @@ from rl_engine.backends.shared.triton.gemm.det_gemm import (
     _BLOCK_N,
     _det_gemm_fp32_kernel,
 )
+from rl_engine.models.inkling2 import dense_linear as dl
 from rl_engine.models.inkling2.dense_linear import fast_linear
 
 F32, BF16 = torch.float32, torch.bfloat16
@@ -66,7 +72,32 @@ def _time(fn, iters: int) -> float:
     return statistics.median(samples)
 
 
-def bench(name, k, n, out, tokens, iters, skip_det_bwd):
+def _graph_time(fn, iters: int) -> float | None:
+    """GPU time of ``fn`` replayed from a CUDA graph (no launch overhead)."""
+    try:
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            fn()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fn()
+    except RuntimeError:
+        return None
+    return _time(graph.replay, iters)
+
+
+def _pieces(t: torch.Tensor, n: int) -> list[torch.Tensor]:
+    out, rest = [], t
+    for _ in range(n):
+        piece = rest.bfloat16()
+        out.append(piece)
+        rest = rest - piece.float()
+    return out
+
+
+def bench(name, k, n, out, tokens, iters):
     gen = torch.Generator(device="cuda").manual_seed(0)
     x = (torch.randn(tokens, k, device="cuda", generator=gen) * 0.5).bfloat16()
     w = (torch.randn(n, k, device="cuda", generator=gen) / k**0.5).bfloat16()
@@ -79,38 +110,45 @@ def bench(name, k, n, out, tokens, iters, skip_det_bwd):
     row["fast_rel_err"] = ((fast.double() - ref).norm() / ref.norm()).item()
     row["det_rel_err"] = ((det.double() - ref).norm() / ref.norm()).item()
     del ref
-    row["fast_fwd_ms"] = _time(lambda: fast_linear(x, w, out), iters)
-    row["det_fwd_ms"] = _time(lambda: det_gemm(x, w.t()).to(out), iters)
-    if out == F32:
-        row["cublas_fwd_ms"] = _time(lambda: torch.mm(x, w.T, out_dtype=F32), iters)
+    # Direct calls, no autograd, the same three products for every backend:
+    # forward x @ w.T, dX = grad @ w, dW = grad.T @ x (det_linear's backward).
+    impls = {
+        "fast": (
+            lambda: fast_linear(x, w, out),
+            lambda: dl._input_grad(grad, w, BF16),
+            lambda: dl._weight_grad(grad, x, BF16),
+        ),
+        "det": (
+            lambda: det_gemm(x, w.t()).to(out),
+            lambda: det_gemm(grad, w).to(BF16),
+            lambda: det_gemm(grad.t(), x).to(BF16),
+        ),
+    }
+    if out == F32:  # TorchTitan HiMidLoLinear default ("hi_mid", two BF16 pieces)
+        impls["cublas"] = (
+            lambda: torch.mm(x, w.T, out_dtype=F32),
+            lambda: sum(torch.mm(p, w, out_dtype=F32) for p in _pieces(grad, 2)).to(BF16),
+            lambda: sum(torch.mm(p.t(), x, out_dtype=F32) for p in _pieces(grad, 2)).to(BF16),
+        )
     else:
-        row["cublas_fwd_ms"] = _time(lambda: torch.mm(x, w.T), iters)
-    xg, wg = x.clone().requires_grad_(), w.clone().requires_grad_()
+        impls["cublas"] = (
+            lambda: torch.mm(x, w.T),
+            lambda: torch.mm(grad, w),
+            lambda: torch.mm(grad.t(), x),
+        )
+    for impl, (fwd, dx, dw) in impls.items():
+        slow = impl == "det" and tokens * n * k > 4e11
+        n_iter = max(2, iters // 4) if slow else iters
 
-    def fast_fwd_bwd():
-        xg.grad = wg.grad = None
-        fast_linear(xg, wg, out).backward(grad)
+        def fwd_bwd(fwd=fwd, dx=dx, dw=dw):
+            fwd()
+            dx()
+            dw()
 
-    def det_fwd_bwd():
-        det_gemm(x, w.t()).to(out)
-        det_gemm(grad, w).to(BF16)  # dX, as det_linear's backward
-        det_gemm(grad.t(), x).to(BF16)  # dW
-
-    def cublas_fwd_bwd():
-        xg.grad = wg.grad = None
-        (torch.mm(xg, wg.T, out_dtype=F32) if out == F32 else torch.mm(xg, wg.T)).backward(grad)
-
-    row["fast_fwd_bwd_ms"] = _time(fast_fwd_bwd, iters)
-    if not skip_det_bwd:
-        row["det_fwd_bwd_ms"] = _time(det_fwd_bwd, max(2, iters // 4))
-    try:
-        row["cublas_fwd_bwd_ms"] = _time(cublas_fwd_bwd, iters)
-    except RuntimeError as exc:  # mm(out_dtype=float32) has no autograd formula
-        row["cublas_fwd_bwd_ms"] = None
-        row["cublas_note"] = str(exc).splitlines()[0][:80]
-    row["speedup_fwd_vs_det"] = row["det_fwd_ms"] / row["fast_fwd_ms"]
-    if row.get("det_fwd_bwd_ms"):
-        row["speedup_fwd_bwd_vs_det"] = row["det_fwd_bwd_ms"] / row["fast_fwd_bwd_ms"]
+        row[f"{impl}_fwd_ms"] = _time(fwd, n_iter)
+        row[f"{impl}_fwd_bwd_ms"] = _time(fwd_bwd, n_iter)
+        row[f"{impl}_fwd_gpu_ms"] = _graph_time(fwd, n_iter)
+        row[f"{impl}_fwd_bwd_gpu_ms"] = _graph_time(fwd_bwd, n_iter)
     return row
 
 
@@ -124,7 +162,7 @@ def main() -> None:
     rows = []
     for name, k, n, out in LAYERS:
         for tokens in [args.lm_head_tokens] if name == "lm_head" else args.tokens:
-            row = bench(name, k, n, out, tokens, args.iters, skip_det_bwd=False)
+            row = bench(name, k, n, out, tokens, args.iters)
             rows.append(row)
             print(json.dumps(row), flush=True)
             torch.cuda.empty_cache()
