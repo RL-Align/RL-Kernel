@@ -6,11 +6,13 @@
 
 #include "../utils/tma_utils.cuh"
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cuda_bf16.h>
 #include <math_constants.h>
@@ -1973,6 +1975,277 @@ inline void init_tensor_map_noswizzle(CUtensorMap *tmap, const nv_bfloat16 *gmem
     TORCH_CHECK(res == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed for fused_linear_logp_sm90");
 }
 
+// ---------------------------------------------------------------------------
+// Muse softcap LM-head forward.
+//
+// One CTA owns one (row block, canonical 128-column tile). It emits one FP32
+// (max, non-target sumexp, target_z) partial per canonical tile; a second kernel merges
+// the partials in ascending canonical-tile order. The internal column tile is
+// 64; two subtiles are folded into the canonical partial in ascending order.
+// This is a real CUDA forward, not the shared PyTorch reference.
+// ---------------------------------------------------------------------------
+constexpr int SS_BM = 64;
+constexpr int SS_BN = 64;
+constexpr int SS_TILE_V = 128;
+constexpr int SS_WARPS = 4;
+constexpr int SS_WG_THREADS = SS_WARPS * 32;
+constexpr int SS_WARP_M = SS_BM / SS_WARPS;
+constexpr int SS_M_TILES = SS_WARP_M / MMA_M;
+constexpr int SS_N_TILES = SS_BN / MMA_N;
+constexpr int SS_K_TILES = BK / MMA_K;
+constexpr int SS_KK_GROUPS = BK / 32;
+constexpr int SS_STAGES = STAGES;
+
+static_assert(SS_WARP_M % MMA_M == 0, "softcap rows per warp must be a multiple of MMA_M");
+static_assert(BK % 32 == 0, "softcap BK must be a multiple of 32");
+
+__global__ void fused_softcap_linear_logp_sm90_kernel(
+    const __grid_constant__ CUtensorMap h_tmap,
+    const __grid_constant__ CUtensorMap w_tmap,
+    const int *__restrict__ target,
+    const float *__restrict__ bias,
+    float *__restrict__ part_max,
+    float *__restrict__ part_sum,
+    float *__restrict__ part_zt,
+    int N,
+    int D,
+    int V,
+    float output_multiplier,
+    float softcap) {
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int row_block = blockIdx.x;
+    const int tile = blockIdx.y;
+    const int row_base = row_block * SS_BM;
+    const int num_rows = min(SS_BM, N - row_base);
+    const int col_base = tile * SS_TILE_V;
+    const int kd = D / BK;
+
+    extern __shared__ __align__(1024) char smem[];
+    nv_bfloat16 *sH = reinterpret_cast<nv_bfloat16 *>(smem);
+    nv_bfloat16 *sW = sH + SS_STAGES * SS_BM * BK;
+    float *sLogits = reinterpret_cast<float *>(sW + SS_STAGES * SS_BN * BK);
+    int *mbar_base = reinterpret_cast<int *>(sLogits + SS_BM * SS_TILE_V);
+
+    const uint64_t sH_base_tma = __cvta_generic_to_shared(sH);
+    const uint64_t sW_base_tma = __cvta_generic_to_shared(sW);
+    const uint32_t sH_base = static_cast<uint32_t>(sH_base_tma);
+    const uint32_t sW_base = static_cast<uint32_t>(sW_base_tma);
+    uint64_t mbar[SS_STAGES];
+#pragma unroll
+    for (int s = 0; s < SS_STAGES; ++s)
+        mbar[s] = __cvta_generic_to_shared(mbar_base + 2 * s);
+
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < SS_STAGES; ++s)
+            mbarrier_init(mbar[s], 1);
+        asm volatile("fence.mbarrier_init.release.cluster;");
+    }
+    __syncthreads();
+
+    const uint32_t tile_bytes = (SS_BM * BK + SS_BN * BK) * sizeof(nv_bfloat16);
+
+    auto issue_load = [&](int k, int col_sub) {
+        const int buf = k % SS_STAGES;
+        const int k_off = k * BK;
+        mbarrier_arrive_expect_tx(mbar[buf], tile_bytes);
+        tma_2d_g2s(sH_base_tma + buf * SS_BM * BK * sizeof(nv_bfloat16), &h_tmap, k_off,
+                   row_base, mbar[buf]);
+        tma_2d_g2s(sW_base_tma + buf * SS_BN * BK * sizeof(nv_bfloat16), &w_tmap, k_off,
+                   col_sub, mbar[buf]);
+    };
+
+    int phase[SS_STAGES];
+#pragma unroll
+    for (int s = 0; s < SS_STAGES; ++s)
+        phase[s] = 0;
+
+    for (int sub = 0; sub < 2; ++sub) {
+        const int col_sub = col_base + sub * SS_BN;
+        if (col_sub >= V)
+            break;
+
+        float acc[SS_M_TILES][SS_N_TILES][4];
+#pragma unroll
+        for (int mi = 0; mi < SS_M_TILES; ++mi)
+#pragma unroll
+            for (int n = 0; n < SS_N_TILES; ++n)
+                acc[mi][n][0] = acc[mi][n][1] = acc[mi][n][2] = acc[mi][n][3] = 0.0f;
+
+        if (tid == 0) {
+#pragma unroll
+            for (int s = 0; s < SS_STAGES - 1; ++s)
+                if (s < kd)
+                    issue_load(s, col_sub);
+        }
+        for (int k = 0; k < kd; ++k) {
+            const int buf = k % SS_STAGES;
+            if (tid == 0 && k + (SS_STAGES - 1) < kd)
+                issue_load(k + (SS_STAGES - 1), col_sub);
+            mbarrier_wait(mbar[buf], phase[buf]);
+            phase[buf] ^= 1;
+            __syncthreads();
+
+            const uint32_t sH_buf = sH_base + buf * SS_BM * BK * sizeof(nv_bfloat16);
+            const uint32_t sW_buf = sW_base + buf * SS_BN * BK * sizeof(nv_bfloat16);
+
+            uint32_t A[SS_M_TILES][SS_K_TILES][4];
+#pragma unroll
+            for (int mi = 0; mi < SS_M_TILES; ++mi) {
+                const int row0 = warp * SS_WARP_M + mi * MMA_M + (lane % 16);
+#pragma unroll
+                for (int kt = 0; kt < SS_K_TILES; ++kt) {
+                    const uint32_t a_addr =
+                        sH_buf + (row0 * BK + (lane / 16) * 8 + kt * MMA_K) * sizeof(nv_bfloat16);
+                    ldmatrix_x4(A[mi][kt], a_addr);
+                }
+            }
+
+#pragma unroll
+            for (int n = 0; n < SS_N_TILES; ++n) {
+#pragma unroll
+                for (int kk = 0; kk < SS_KK_GROUPS; ++kk) {
+                    uint32_t b4[4];
+                    const uint32_t b_addr =
+                        sW_buf + ((n * MMA_N + (lane % 8)) * BK + (lane / 8) * 8 + kk * 32) *
+                                     sizeof(nv_bfloat16);
+                    ldmatrix_x4(b4, b_addr);
+                    const uint32_t B0[2] = {b4[0], b4[1]};
+                    const uint32_t B1[2] = {b4[2], b4[3]};
+#pragma unroll
+                    for (int mi = 0; mi < SS_M_TILES; ++mi) {
+                        mma_m16n8k16(A[mi][2 * kk + 0], B0, acc[mi][n]);
+                        mma_m16n8k16(A[mi][2 * kk + 1], B1, acc[mi][n]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < SS_M_TILES; ++mi) {
+            const int row = warp * SS_WARP_M + mi * MMA_M + lane / 4;
+#pragma unroll
+            for (int n = 0; n < SS_N_TILES; ++n) {
+                const int col = n * MMA_N + (lane % 4) * 2;
+                sLogits[row * SS_TILE_V + sub * SS_BN + col + 0] = acc[mi][n][0];
+                sLogits[row * SS_TILE_V + sub * SS_BN + col + 1] = acc[mi][n][1];
+                sLogits[(row + 8) * SS_TILE_V + sub * SS_BN + col + 0] = acc[mi][n][2];
+                sLogits[(row + 8) * SS_TILE_V + sub * SS_BN + col + 1] = acc[mi][n][3];
+            }
+        }
+        __syncthreads();
+    }
+
+    // Each warp owns a row. Pair columns 32 apart before the 16,8,4,2,1 sum tree.
+    static_assert(SS_BN == 64, "softcap warp reduction requires two 32-column halves");
+    constexpr unsigned mask = 0xffffffffu;
+    for (int r = warp; r < num_rows; r += SS_WARPS) {
+        const int row_index = row_base + r;
+        const int tgt = target[row_index];
+        float canon_max = -CUDART_INF_F;
+        float canon_sum = 0.0f;
+        float target_z = 0.0f;
+
+        for (int sub = 0; sub < 2; ++sub) {
+            const int col_sub = col_base + sub * SS_BN;
+            if (col_sub >= V)
+                break;
+            float z[2];
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int c = lane + 32 * half;
+                const int col = col_sub + c;
+                float val = -CUDART_INF_F;
+                if (col < V) {
+                    val = sLogits[r * SS_TILE_V + sub * SS_BN + c];
+                    if (bias != nullptr)
+                        val = __fadd_rn(val, bias[col]);
+                    // Match the model's BF16 stores after projection and each epilogue op.
+                    val = __bfloat162float(__float2bfloat16_rn(val));
+                    val = __bfloat162float(__float2bfloat16_rn(__fmul_rn(val, output_multiplier)));
+                    val = __bfloat162float(__float2bfloat16_rn(__fdiv_rn(val, softcap)));
+                    val = __bfloat162float(__float2bfloat16_rn(tanhf(val)));
+                    val = __bfloat162float(__float2bfloat16_rn(__fmul_rn(val, softcap)));
+                }
+                z[half] = val;
+            }
+
+            const int target_offset = tgt - col_sub;
+            if (target_offset >= 0 && target_offset < SS_BN) {
+                // Select the owning lane directly, including the sign bit of a zero score.
+                target_z = __shfl_sync(mask, target_offset < 32 ? z[0] : z[1], target_offset % 32);
+            }
+            float tile_max = fmaxf(-CUDART_INF_F, fmaxf(z[0], z[1]));
+#pragma unroll
+            for (int stride = 16; stride >= 1; stride >>= 1)
+                tile_max = fmaxf(tile_max, __shfl_down_sync(mask, tile_max, stride));
+            const float new_max = fmaxf(canon_max, __shfl_sync(mask, tile_max, 0));
+
+            float tile_sum = 0.0f;
+            if (new_max != -CUDART_INF_F) {
+                const int col = col_sub + lane;
+                const float a = col < V && col != tgt ? expf(__fsub_rn(z[0], new_max)) : 0.0f;
+                const float b = col + 32 < V && col + 32 != tgt
+                                    ? expf(__fsub_rn(z[1], new_max)) : 0.0f;
+                tile_sum = __fadd_rn(a, b);
+#pragma unroll
+                for (int stride = 16; stride >= 1; stride >>= 1)
+                    tile_sum = __fadd_rn(tile_sum, __shfl_down_sync(mask, tile_sum, stride));
+            }
+            if (lane == 0)
+                canon_sum = __fadd_rn(__fmul_rn(canon_sum, expf(__fsub_rn(canon_max, new_max))),
+                                      tile_sum);
+            canon_max = new_max;
+        }
+
+        if (lane == 0) {
+            const int64_t index = static_cast<int64_t>(tile) * N + row_index;
+            part_max[index] = canon_max;
+            part_sum[index] = canon_sum;
+            part_zt[index] = target_z;
+        }
+    }
+}
+
+__global__ void fused_softcap_linear_logp_sm90_merge_kernel(
+    const float *__restrict__ part_max,
+    const float *__restrict__ part_sum,
+    const float *__restrict__ part_zt,
+    float *__restrict__ out_value,
+    float *__restrict__ out_lse,
+    int N,
+    int n_tiles) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= N)
+        return;
+
+    float M = -CUDART_INF_F;
+    for (int tile = 0; tile < n_tiles; ++tile)
+        M = fmaxf(M, part_max[static_cast<int64_t>(tile) * N + r]);
+
+    if (M == -CUDART_INF_F) {
+        out_value[r] = -CUDART_INF_F;
+        out_lse[r] = -CUDART_INF_F;
+        return;
+    }
+
+    float other_sum = 0.0f;
+    float Z = 0.0f;
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        const int64_t index = static_cast<int64_t>(tile) * N + r;
+        other_sum = __fadd_rn(other_sum,
+                              __fmul_rn(part_sum[index], expf(__fsub_rn(part_max[index], M))));
+        Z = __fadd_rn(Z, part_zt[index]);
+    }
+    // Keep the non-target mass separate when the selected probability is nearly one.
+    out_value[r] = other_sum == 0.0f ? 0.0f
+                                     : -log1pf(__fmul_rn(other_sum, expf(__fsub_rn(M, Z))));
+    out_lse[r] = __fadd_rn(M, logf(__fadd_rn(other_sum, expf(__fsub_rn(Z, M)))));
+}
+
 } // namespace
 
 std::vector<torch::Tensor> linear_logp_probs_bf16_forward(torch::Tensor logits,
@@ -2161,6 +2434,114 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_forward(torch::Tensor hidden,
                                                           int64_t real_vocab_size) {
     return fused_linear_logp_sm90_forward_impl(hidden, weight, target, bias, 0, false,
                                                 temperature, return_logits, real_vocab_size);
+}
+
+// Soft-capped Muse LM-head forward. hidden [N,D] bf16, weight [V,D] bf16,
+// target [N] int32/int64, optional bias [V] f32. Returns (logp [N] f32,
+// lse [N] f32). The forward emits per-canonical-128-tile partials and merges
+// them in ascending tile order; the softcap is applied before every fold.
+std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
+    torch::Tensor hidden, torch::Tensor weight, torch::Tensor target,
+    torch::optional<torch::Tensor> bias, double output_multiplier, double softcap) {
+#if defined(RL_KERNEL_USE_FAST_MATH)
+    TORCH_CHECK(false, "softcap LM-head was built with fast math; rebuild with KERNEL_ALIGN_USE_FAST_MATH=0");
+#endif
+    TORCH_CHECK(hidden.is_cuda() && weight.is_cuda(), "hidden and weight must be CUDA tensors");
+    TORCH_CHECK(weight.device() == hidden.device(),
+                "lm_head_weight must be on the same device as hidden");
+    c10::cuda::CUDAGuard device_guard(hidden.device());
+    TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous(), "inputs must be contiguous");
+    TORCH_CHECK(hidden.dim() == 2 && weight.dim() == 2, "hidden/weight must be 2-D tensors");
+    TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
+    TORCH_CHECK(weight.scalar_type() == at::kBFloat16, "weight must be bfloat16");
+    TORCH_CHECK(at::cuda::getDeviceProperties(hidden.get_device())->major == 9,
+                "softcap CUDA kernel requires SM90");
+    TORCH_CHECK(hidden.size(0) <= INT_MAX - 256 && hidden.size(1) <= INT_MAX &&
+                weight.size(0) <= 65535LL * SS_TILE_V,
+                "dimensions exceed the supported launch range");
+    const int N = hidden.size(0);
+    const int D = hidden.size(1);
+    const int V = weight.size(0);
+    TORCH_CHECK(weight.size(1) == D, "hidden/weight hidden-dim mismatch");
+    TORCH_CHECK(D > 0 && V > 0, "hidden dimension and vocab must be positive");
+    TORCH_CHECK(D % BK == 0, "D must be a multiple of ", BK, " for the SM90 softcap kernel");
+    TORCH_CHECK(target.dim() == 1, "target must be one-dimensional");
+    TORCH_CHECK(target.scalar_type() == at::kInt || target.scalar_type() == at::kLong,
+                "target must be int32 or int64");
+    TORCH_CHECK(target.numel() == N, "target must have one id per token");
+    TORCH_CHECK(target.device() == hidden.device(), "target must be on the hidden device");
+    TORCH_CHECK(std::isfinite(static_cast<float>(output_multiplier)), "output multiplier must be finite");
+    TORCH_CHECK(softcap == 20.0, "Muse LM-head requires softcap=20.0, got ", softcap);
+
+    if (bias.has_value()) {
+        TORCH_CHECK(bias->device() == hidden.device(), "bias must be on the hidden device");
+        TORCH_CHECK(bias->dim() == 1 && bias->numel() == V, "bias must have shape [V]");
+        TORCH_CHECK(bias->is_floating_point(), "bias must have a floating dtype");
+    }
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(hidden.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+                "TMA inputs require 16-byte-aligned storage");
+    auto opts_f = hidden.options().dtype(torch::kFloat);
+    auto out_value = torch::empty({N}, opts_f);
+    auto out_lse = torch::empty({N}, opts_f);
+    if (N == 0)
+        return {out_value, out_lse};
+
+    // Validate before narrowing: an int64 id may wrap into the valid int32 range.
+    const int64_t target_min = target.min().item<int64_t>();
+    const int64_t target_max = target.max().item<int64_t>();
+    TORCH_CHECK(target_min >= 0 && target_max < V,
+                "target_ids out of range: expected [0, ", V - 1, "], got [", target_min, ", ",
+                target_max, "]");
+
+    auto target_i = target.to(torch::kInt32).contiguous();
+
+    const float *bias_ptr = nullptr;
+    torch::Tensor bias_f;
+    if (bias.has_value()) {
+        TORCH_CHECK(bias->device() == hidden.device(),
+                    "bias must be on the same device as hidden");
+        TORCH_CHECK(bias->numel() == V, "bias must have V=", V, " elements");
+        bias_f = bias->to(torch::kFloat).contiguous();
+        bias_ptr = bias_f.data_ptr<float>();
+    }
+
+    CUtensorMap h_tmap, w_tmap;
+    init_tensor_map_noswizzle(
+        &h_tmap, reinterpret_cast<const nv_bfloat16 *>(hidden.data_ptr<at::BFloat16>()), N, D,
+        SS_BM, BK);
+    init_tensor_map_noswizzle(
+        &w_tmap, reinterpret_cast<const nv_bfloat16 *>(weight.data_ptr<at::BFloat16>()), V, D,
+        SS_BN, BK);
+
+    const int n_tiles = (V + SS_TILE_V - 1) / SS_TILE_V;
+    auto part_max = torch::empty({n_tiles, N}, opts_f);
+    auto part_sum = torch::empty({n_tiles, N}, opts_f);
+    auto part_zt = torch::empty({n_tiles, N}, opts_f);
+
+    const int smem = SS_STAGES * (SS_BM * BK + SS_BN * BK) * sizeof(nv_bfloat16) +
+                     (SS_BM * SS_TILE_V) * sizeof(float) + SS_STAGES * 8;
+    if (smem > 48 * 1024) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(fused_softcap_linear_logp_sm90_kernel,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    }
+
+    dim3 grid((N + SS_BM - 1) / SS_BM, n_tiles);
+    fused_softcap_linear_logp_sm90_kernel<<<grid, SS_WG_THREADS, smem,
+                                           at::cuda::getCurrentCUDAStream()>>>(
+        h_tmap, w_tmap, target_i.data_ptr<int>(), bias_ptr, part_max.data_ptr<float>(),
+        part_sum.data_ptr<float>(), part_zt.data_ptr<float>(), N, D, V,
+        static_cast<float>(output_multiplier), static_cast<float>(softcap));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const int merge_threads = 256;
+    const int merge_blocks = (N + merge_threads - 1) / merge_threads;
+    fused_softcap_linear_logp_sm90_merge_kernel<<<merge_blocks, merge_threads, 0,
+                                                   at::cuda::getCurrentCUDAStream()>>>(
+        part_max.data_ptr<float>(), part_sum.data_ptr<float>(), part_zt.data_ptr<float>(),
+        out_value.data_ptr<float>(), out_lse.data_ptr<float>(), N, n_tiles);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_value, out_lse};
 }
 
 // Vocab-parallel local-shard forward. Target ids stay in global-vocab
