@@ -255,12 +255,12 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
             # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
             cuda_sources.append("csrc/cuda/activation/silu_and_mul_clamp.cu")
-            # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
-            cuda_sources.append("csrc/cuda/norm/attn_res.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
+            # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
+            cuda_sources.append("csrc/cuda/norm/attn_res.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
             # DSv4 attention query / output side.
