@@ -47,6 +47,7 @@ and then the query blocks in ascending order.
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from typing import Optional
@@ -55,6 +56,7 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 BLOCK_M = 64
 BLOCK_N = 64
@@ -132,6 +134,8 @@ def _fwd_tile(
     pg,
     K,
     V,
+    KD,
+    VD,
     REL,
     PT,
     seq,
@@ -157,6 +161,7 @@ def _fwd_tile(
     MODE: tl.constexpr,
     PAGED: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    USE_TMA: tl.constexpr = False,
 ):
     """One key tile of the online softmax; returns the page of the next tile too.
 
@@ -168,6 +173,7 @@ def _fwd_tile(
     changes how the K/V rows are addressed.
     """
     offs_n = t * BLOCK_N + tl.arange(0, BLOCK_N)
+    HD: tl.constexpr = offs_d.shape[0]
     kmask = offs_n < kv_len
     if PAGED:
         # this tile's page was loaded one iteration earlier; fetch the next one now
@@ -199,8 +205,12 @@ def _fwd_tile(
             EXTENT,
         )
     elif MODE == 1:
-        k = tl.load(K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
-        v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
+        if USE_TMA and not PAGED:
+            k = KD.load([(kv_loc + t * BLOCK_N).to(tl.int32), kvh * HD])
+            v = VD.load([(kv_loc + t * BLOCK_N).to(tl.int32), kvh * HD])
+        else:
+            k = tl.load(K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
+            v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
         dist = offs_m[:, None] - offs_n[None, :]
         row_off = q_rows * s_rt + h * s_rh
         bias = tl.load(REL + row_off[:, None] + dist, mask=row_ok[:, None], other=0.0).to(
@@ -209,8 +219,12 @@ def _fwd_tile(
         s = tl.dot(q, tl.trans(k)) * sm_scale
         s2 = (s + bias) * 1.4426950408889634
     else:
-        k = tl.load(K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
-        v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
+        if USE_TMA and not PAGED:
+            k = KD.load([(kv_loc + t * BLOCK_N).to(tl.int32), kvh * HD])
+            v = VD.load([(kv_loc + t * BLOCK_N).to(tl.int32), kvh * HD])
+        else:
+            k = tl.load(K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
+            v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
         s2 = tl.dot(q, tl.trans(k)) * sm_scale * 1.4426950408889634
     m_new = tl.maximum(m_i, tl.max(s2, 1))
     m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -232,6 +246,8 @@ def _ink2_attn_fwd_kernel(
     Q,
     K,
     V,
+    KD,
+    VD,
     REL,
     OUT,
     LSE,
@@ -279,8 +295,10 @@ def _ink2_attn_fwd_kernel(
     PAGED: tl.constexpr,
     STORE_CTX: tl.constexpr,
     GATED: tl.constexpr,
+    USE_TMA: tl.constexpr,
 ):
-    bid = tl.program_id(0)
+    # heaviest blocks first: later query blocks see more key tiles (full layers)
+    bid = tl.num_programs(0) - 1 - tl.program_id(0)
     hb = tl.program_id(1)
     seq = tl.load(BLK_SEQ + bid)
     if seq >= num_seqs:
@@ -330,6 +348,8 @@ def _ink2_attn_fwd_kernel(
     args = (
         K,
         V,
+        KD,
+        VD,
         REL,
         PT,
         seq,
@@ -362,15 +382,15 @@ def _ink2_attn_fwd_kernel(
         # local layers: [lo, w0) window edge | [w0, d0) mask-free with bias | [d0, end) diagonal
         for t in range(lo, w0):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
             )
         for t in range(w0, d0):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 1, PAGED, BLOCK_N
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 1, PAGED, BLOCK_N, USE_TMA
             )
         for t in range(d0, end):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
             )
     else:
         # full layers: [lo, w0) window edge | [w0, a1) mask-free beyond the extent |
@@ -378,16 +398,16 @@ def _ink2_attn_fwd_kernel(
         if WINDOW >= 0:
             for t in range(lo, w0):
                 acc, l_i, m_i, pg = _fwd_tile(
-                    acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
+                    acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
                 )
         a1 = tl.minimum(tl.maximum(tl.maximum(m_start - EXTENT + 1, 0) // BLOCK_N, w0), d0)
         for t in range(w0, a1):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 2, PAGED, BLOCK_N
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 2, PAGED, BLOCK_N, USE_TMA
             )
         for t in range(a1, end):
             acc, l_i, m_i, pg = _fwd_tile(
-                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N, USE_TMA
             )
 
     has_mass = l_i > 0.0
@@ -928,6 +948,11 @@ def _aligned(t: torch.Tensor) -> torch.Tensor:
     return t if ok else t.contiguous()
 
 
+@functools.lru_cache(maxsize=None)
+def _has_tma(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device)[0] >= 9
+
+
 def _next_power_of_2(value: int) -> int:
     return 1 << (value - 1).bit_length()
 
@@ -1138,10 +1163,18 @@ def _launch_fwd(
         return ctx_out, lse, y
     pt = meta.page_table if meta.page_table is not None else meta.q_lens
     pt_stride = meta.page_table.stride(0) if meta.page_table is not None else 0
+    # Contiguous K/V on Hopper / Blackwell: mask-free tiles load K/V with TMA (the values are
+    # the same as pointer loads; masked tiles and the paged layout keep pointer loads).
+    use_tma = meta.page_table is None and _has_tma(q.device)
+    hd = k.shape[-1]
+    kd = TensorDescriptor.from_tensor(k.view(k.shape[0], -1), [BLOCK_N, hd])  # unused if not
+    vd = TensorDescriptor.from_tensor(v.view(v.shape[0], -1), [BLOCK_N, hd])  # use_tma
     _ink2_attn_fwd_kernel[(meta.grid, q_heads // meta.heads_per_prog)](
         q,
         k,
         v,
+        kd,
+        vd,
         rel,
         out,
         lse,
@@ -1189,6 +1222,7 @@ def _launch_fwd(
         PAGED=meta.page_table is not None,
         STORE_CTX=store_ctx,
         GATED=gated,
+        USE_TMA=use_tma,
         num_warps=NUM_WARPS,
         num_stages=NUM_STAGES,
     )
