@@ -39,6 +39,16 @@ variables:
     load the RL-Kernel model package; without ``STRICT=1`` it builds the
     unchanged Miles model (passthrough).
 
+``TRITON_PTXAS_BLACKWELL_PATH`` (Triton's own variable)
+    On B200 the strict kernels' bits depend on the ptxas that assembles them (ARITH v3:
+    Triton's bundled ptxas and CUDA 13.0's differ from the first message-gated visit).
+    ``flashinfer.triton`` sets it to the system ptxas (release >= 13) when imported,
+    unless it is set, so SGLang uses CUDA's ptxas while a process that never imports
+    flashinfer would use Triton's. Every strict process applies that rule up front
+    (:func:`pin_ptxas`); an explicit value wins. Readback lines and run manifests
+    record the choice (:func:`ptxas_record`). H100 is not affected by this rule;
+    ``TRITON_PTXAS_PATH`` is recorded too.
+
 ``PYTHONPATH`` must hold the RL-Kernel root and :data:`BOOTSTRAP_DIR`, whose
 ``sitecustomize`` makes Miles' ``--titan-model-name inkling2`` resolve to the
 RL-Kernel package, copies the ``RL_KERNEL_INKLING2_*`` variables into each Miles
@@ -76,6 +86,8 @@ ARITH_BACKENDS: dict[str, dict[str, str]] = {
 ARITH_LOGPROB: dict[str, str] = {"v1": "unembed", "v2": "unembed", "v3": "lm_head_tc"}
 _OVERRIDES = {"gemm": GEMM_BACKEND, "attention": ATTENTION_BACKEND, "moe": MOE_BACKEND}
 TRAIN_MODES = ("passthrough", "strict")
+PTXAS_BLACKWELL = "TRITON_PTXAS_BLACKWELL_PATH"
+PTXAS_VARS = ("TRITON_PTXAS_PATH", PTXAS_BLACKWELL)
 DETERMINISTIC = PREFIX + "DETERMINISTIC"
 STEP_DIGEST_DIR = PREFIX + "STEP_DIGEST_DIR"
 WEIGHT_SYNC_CHECK = PREFIX + "WEIGHT_SYNC_CHECK"
@@ -139,6 +151,49 @@ def strict_launch_env(
 
 
 def recorded(env=None) -> dict[str, str]:
-    """The ``RL_KERNEL_INKLING2_*`` variables of ``env``, for a run manifest."""
+    """The ``RL_KERNEL_INKLING2_*`` and ``TRITON_PTXAS_*`` variables of ``env``, for a manifest."""
     env = os.environ if env is None else env
-    return {k: env[k] for k in sorted(env) if k.startswith(PREFIX)}
+    return {k: env[k] for k in sorted(env) if k.startswith(PREFIX) or k in PTXAS_VARS}
+
+
+def _ptxas_release(path: str) -> str | None:
+    import re
+    import subprocess
+
+    try:
+        out = subprocess.check_output([path, "--version"], stderr=subprocess.STDOUT).decode()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    m = re.search(r"release (\d+\.\d+)", out)
+    return m.group(1) if m else None
+
+
+def pin_ptxas(env=None) -> str | None:
+    """Fix the ptxas Triton uses for Blackwell before any strict kernel compiles.
+
+    ``flashinfer.triton``'s rule, applied up front so the choice does not depend on what a
+    process imports: an explicit ``TRITON_PTXAS_BLACKWELL_PATH`` wins; else, when the
+    ``ptxas`` on ``PATH`` is release 13 or newer, set the variable to it; else leave it
+    unset (Triton's bundled ptxas). Returns the pinned path or ``None``.
+    """
+    import shutil
+
+    env = os.environ if env is None else env
+    if env.get(PTXAS_BLACKWELL):
+        return env[PTXAS_BLACKWELL]
+    ptxas = shutil.which("ptxas", path=env.get("PATH"))
+    release = _ptxas_release(ptxas) if ptxas else None
+    if ptxas and release and int(release.split(".")[0]) >= 13:
+        env[PTXAS_BLACKWELL] = ptxas
+        return ptxas
+    return None
+
+
+def ptxas_record(env=None) -> dict:
+    """``{var: {"path", "release"} or None}`` for ``TRITON_PTXAS_*``, for readback lines."""
+    env = os.environ if env is None else env
+    out: dict = {}
+    for var in PTXAS_VARS:
+        path = env.get(var)
+        out[var] = {"path": path, "release": _ptxas_release(path)} if path else None
+    return out

@@ -149,6 +149,9 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
     os.makedirs(a.workdir, exist_ok=True)
+    from rl_engine.integrations.common.inkling2_strict_env import pin_ptxas
+
+    pin_ptxas()  # before the first kernel compiles: both models use the trainer's ptxas
     checkpoint = _tiny_checkpoint(a.workdir) if a.tiny else a.checkpoint
 
     from rl_engine.integrations.orchestrators.miles.titan_models.inkling2 import strict as binding
@@ -160,7 +163,12 @@ def main():
     )
     miles = build_miles_strict(checkpoint, seq_len)
     reference = StrictInkling2Model(load_hf_weights(checkpoint, device="cuda"))
-    report = {"checkpoint": checkpoint, "ops": dict(binding.STRICT_OPS), "calls": []}
+    report = {
+        "checkpoint": checkpoint,
+        "ops": dict(binding.STRICT_OPS),
+        "ptxas": dict(binding.PTXAS),
+        "calls": [],
+    }
     t0 = time.time()
     for start in range(0, len(seqs_all), a.pack):
         seqs = seqs_all[start : start + a.pack]

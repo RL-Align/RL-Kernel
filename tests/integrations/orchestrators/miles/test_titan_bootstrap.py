@@ -235,3 +235,31 @@ def test_arith_selects_all_backends_together():
     env = strict_env.strict_launch_env(arith_version="v2")
     assert env[strict_env.ARITH] == "v2"
     assert strict_env.recorded(env) == {strict_env.STRICT: "1", strict_env.ARITH: "v2"}
+
+
+def _fake_ptxas(tmp_path, release: str) -> str:
+    tool = tmp_path / "ptxas"
+    tool.write_text(f"#!/bin/sh\necho 'Cuda compilation tools, release {release}, V{release}.88'\n")
+    tool.chmod(0o755)
+    return str(tool)
+
+
+def test_pin_ptxas_follows_flashinfer_rule(tmp_path):
+    tool = _fake_ptxas(tmp_path, "13.0")
+    env = {"PATH": str(tmp_path)}
+    assert strict_env.pin_ptxas(env) == tool
+    assert env[strict_env.PTXAS_BLACKWELL] == tool
+    assert strict_env.ptxas_record(env)[strict_env.PTXAS_BLACKWELL] == {
+        "path": tool,
+        "release": "13.0",
+    }
+    assert strict_env.recorded(env) == {strict_env.PTXAS_BLACKWELL: tool}
+
+
+def test_pin_ptxas_keeps_explicit_choice_and_old_ptxas(tmp_path):
+    explicit = {"PATH": str(tmp_path), strict_env.PTXAS_BLACKWELL: "/some/ptxas"}
+    assert strict_env.pin_ptxas(explicit) == "/some/ptxas"
+    _fake_ptxas(tmp_path, "12.8")
+    old = {"PATH": str(tmp_path)}
+    assert strict_env.pin_ptxas(old) is None and strict_env.PTXAS_BLACKWELL not in old
+    assert strict_env.pin_ptxas({"PATH": str(tmp_path / "missing")}) is None

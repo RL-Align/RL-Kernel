@@ -45,7 +45,7 @@ from miles.backends.torchtitan_utils.models.inkling2.model import Fp32OutLinear,
 
 from rl_engine.integrations.common.inkling2_strict_env import ARITH as ARITH_ENV
 from rl_engine.integrations.common.inkling2_strict_env import READBACK_DIR as READBACK_ENV
-from rl_engine.integrations.common.inkling2_strict_env import backend_names
+from rl_engine.integrations.common.inkling2_strict_env import backend_names, pin_ptxas, ptxas_record
 from rl_engine.runtime.provenance.inkling2 import VisitEvidence, read_topology
 
 LOGICAL_VISITS = 48
@@ -56,6 +56,8 @@ BACKEND = "miles-torchtitan"
 STRICT_OPS: dict[str, str] = {}
 # inkling2_strict_env.backend_names() of this process: arithmetic contract and its backends
 BACKENDS: dict = {}
+# inkling2_strict_env.ptxas_record() after pin_ptxas(): the ptxas the strict kernels compile with
+PTXAS: dict = {}
 HEAD_KERNEL = (
     "lm_head: STRICT_OPS['dense_linear'] (strict.ops.det_linear), else INK-32 _UnembedFP32"
 )
@@ -202,6 +204,10 @@ class StrictInkling2Model(Inkling2Model):
         # the strict package reads ARITH with its own default: pin the contract's choice for this
         # process, so an unset variable cannot run one version while the readback reports another
         os.environ.setdefault(ARITH_ENV, BACKENDS["arith"])
+        # assemble the strict kernels with the ptxas SGLang uses (flashinfer's rule, up front)
+        pin_ptxas()
+        PTXAS.clear()
+        PTXAS.update(ptxas_record())
         STRICT_OPS.update(bind_layers(self, config.rlk_hf_config, backends=BACKENDS))
         _FUSED_HEAD.clear()
         if BACKENDS.get("logprob") == "lm_head_tc":
@@ -211,6 +217,7 @@ class StrictInkling2Model(Inkling2Model):
             file=sys.stderr,
             flush=True,
         )
+        print(f"[rlk-inkling2] ptxas {json.dumps(PTXAS, sort_keys=True)}", file=sys.stderr)
         install_strict_logprob()
         self._evidence: VisitEvidence | None = None
         self._topology: dict | None = None
@@ -327,6 +334,7 @@ def _write_readback(report: dict, *, forward: int, tokens: int) -> None:
         "logprob": logprob_kernel,
         "arith": BACKENDS.get("arith"),
         "backends": {k: BACKENDS.get(k) for k in ("gemm", "attention", "moe", "logprob")},
+        "ptxas": PTXAS,
     }
     with open(os.path.join(root, f"trainer-rank{rank}.jsonl"), "a") as f:
         f.write(json.dumps(line) + "\n")
@@ -337,6 +345,7 @@ def _write_readback(report: dict, *, forward: int, tokens: int) -> None:
                     **report,
                     "ops": STRICT_OPS,
                     "backends": BACKENDS,
+                    "ptxas": PTXAS,
                     "head": head_kernel,
                     "logprob": logprob_kernel,
                 },

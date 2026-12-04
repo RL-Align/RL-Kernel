@@ -90,6 +90,9 @@ def main():
     p.add_argument("--out", required=True)
     a = p.parse_args()
 
+    from rl_engine.integrations.common.inkling2_strict_env import pin_ptxas, ptxas_record
+
+    pin_ptxas()  # recompute with the ptxas the SGLang engine assembled its kernels with
     from rl_engine.models.inkling2.strict import StrictInkling2Model, load_hf_weights
     from rl_engine.models.inkling2.strict.arith import backend_names
 
@@ -135,6 +138,7 @@ def main():
         "attention_backend": a.attention_backend,
         "moe_backend": a.moe_backend,
         "contract": backend_names(),
+        "ptxas": ptxas_record(),
         "seconds": time.time() - t0,
         "total": total,
         "per_sample": per_sample,
