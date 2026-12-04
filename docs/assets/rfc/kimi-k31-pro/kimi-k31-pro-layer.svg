@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1300" viewBox="0 0 1600 1300" role="img">
+<defs><style><![CDATA[
+.title{font:700 27px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.subtitle{font:15px Arial,Helvetica,sans-serif;fill:#52655c}
+.label{font:700 18px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.body{font:14px Arial,Helvetica,sans-serif;fill:#4a5f54}
+.small{font:12px Arial,Helvetica,sans-serif;fill:#50675d}
+.green{font:700 17px Arial,Helvetica,sans-serif;fill:#16754f}
+.core1{font:700 19px Arial,Helvetica,sans-serif;fill:#ffffff}
+.core2{font:14px Arial,Helvetica,sans-serif;fill:#e9f7ef}
+.box{fill:#ffffff;stroke:#6b8d7c;stroke-width:1.65}
+.dashbox{fill:#ffffff;stroke:#7ea08d;stroke-width:1.6;stroke-dasharray:7 5}
+.section{fill:#f7fbf8;stroke:#78a38b;stroke-width:1.7}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.7}
+.soft{fill:#eaf6ee;stroke:#5c9b77;stroke-width:1.6}
+.line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
+.dash{fill:none;stroke:#87a693;stroke-width:1.6;stroke-dasharray:7 6}
+]]></style><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker></defs>
+<rect fill="#ffffff" x="0" y="0" width="1600" height="1300" rx="0" />
+<text class="title" x="72" y="60" text-anchor="start">Kimi-K3.1-Pro — one decoder layer / numerical boundaries</text>
+<text class="subtitle" x="72" y="89" text-anchor="start">Attention variants are disjoint by layer. Shared MoE/FFN and AttnRes boundaries require independent qualification.</text>
+<rect class="dashbox" x="570" y="135" width="460" height="78" rx="12" />
+<text class="label" x="800" y="170" text-anchor="middle">Input hidden states</text>
+<text class="body" x="800" y="197" text-anchor="middle">shape [tokens, 7168] · BF16/quant profiles</text>
+<polyline class="line" points="800,213 800,242" marker-end="url(#arrow)"/>
+<rect class="box" x="570" y="242" width="460" height="82" rx="12" />
+<text class="label" x="800" y="277" text-anchor="middle">Norm + attention projections</text>
+<text class="body" x="800" y="304" text-anchor="middle">reuse generic GEMM/norm; validate K3.1 shapes</text>
+<path class="line" d="M 800 324 V 357 H 422 V 378" marker-end="url(#arrow)"/>
+<path class="line" d="M 800 357 H 1178 V 378" marker-end="url(#arrow)"/>
+<rect class="section" x="132" y="378" width="580" height="259" rx="12" />
+<text class="green" x="422" y="412" text-anchor="middle">KDA attention path</text>
+<rect class="box" x="158" y="437" width="528" height="87" rx="12" />
+<text class="label" x="422" y="472" text-anchor="middle">Chunked prefill / recurrent scan</text>
+<text class="body" x="422" y="499" text-anchor="middle">fixed scan, segment masks and state ordering</text>
+<rect class="box" x="158" y="545" width="528" height="77" rx="12" />
+<text class="label" x="422" y="580" text-anchor="middle">Decode / state continuation</text>
+<text class="body" x="422" y="607" text-anchor="middle">same arithmetic across prefill and decode</text>
+<polyline class="line" points="422,524 422,545" marker-end="url(#arrow)"/>
+<rect class="section" x="888" y="378" width="580" height="259" rx="12" />
+<text class="green" x="1178" y="412" text-anchor="middle">Gated DSA attention path</text>
+<rect class="box" x="913" y="436" width="530" height="80" rx="12" />
+<text class="label" x="1178" y="471" text-anchor="middle">Indexer + stable top-2048</text>
+<text class="body" x="1178" y="498" text-anchor="middle">32 × 128 scoring, key normalization, tie order</text>
+<rect class="box" x="913" y="536" width="530" height="84" rx="12" />
+<text class="label" x="1178" y="571" text-anchor="middle">Sparse gated MLA</text>
+<text class="body" x="1178" y="598" text-anchor="middle">exact selected KV, attention/gate and backward</text>
+<polyline class="line" points="1178,516 1178,536" marker-end="url(#arrow)"/>
+<path class="line" d="M 422 637 V 672 H 800 V 689" marker-end="url(#arrow)"/>
+<path class="line" d="M 1178 637 V 672 H 800" marker-end="url(#arrow)"/>
+<rect class="box" x="551" y="690" width="498" height="78" rx="12" />
+<text class="label" x="800" y="725" text-anchor="middle">Attention output projection</text>
+<text class="body" x="800" y="752" text-anchor="middle">per-token numerical contract and mask/caches</text>
+<polyline class="line" points="800,768 800,803" marker-end="url(#arrow)"/>
+<rect class="section" x="123" y="803" width="1354" height="256" rx="12" />
+<text class="green" x="800" y="838" text-anchor="middle">Feed-forward / expert routing (one of two per-layer variants)</text>
+<rect class="box" x="168" y="868" width="542" height="133" rx="12" />
+<text class="label" x="439" y="903" text-anchor="middle">Dense FFN (first layer)</text>
+<text class="body" x="439" y="930" text-anchor="middle">dense GEMM + SiTU-GLU</text>
+<text class="body" x="439" y="951" text-anchor="middle">activation/cast ordering differs from DSv4 SwiGLU</text>
+<rect class="box" x="884" y="868" width="542" height="133" rx="12" />
+<text class="label" x="1155" y="903" text-anchor="middle">Latent MoE FFN (remaining layers)</text>
+<text class="body" x="1155" y="930" text-anchor="middle">sigmoid router · 896 experts · top-16 + 2 shared</text>
+<text class="body" x="1155" y="951" text-anchor="middle">MXFP4 expert GEMM, ordered EP combine and LoRA</text>
+<path class="line" d="M 800 856 H 439 V 868" marker-end="url(#arrow)"/>
+<path class="line" d="M 800 856 H 1155 V 868" marker-end="url(#arrow)"/>
+<path class="line" d="M 439 1001 V 1026 H 800 V 1081" marker-end="url(#arrow)"/>
+<path class="line" d="M 1155 1001 V 1026 H 800" marker-end="url(#arrow)"/>
+<rect class="box" x="509" y="1082" width="582" height="78" rx="12" />
+<text class="label" x="800" y="1117" text-anchor="middle">AttnRes / residual update</text>
+<text class="body" x="800" y="1144" text-anchor="middle">model-specific group state, norm and cast points</text>
+<polyline class="line" points="800,1160 800,1181" marker-end="url(#arrow)"/>
+<rect class="core" x="581" y="1181" width="438" height="76" rx="12" />
+<text class="core1" x="800" y="1216" text-anchor="middle">Output hidden states</text>
+<text class="core2" x="800" y="1243" text-anchor="middle">preserve exact values for next layer</text>
+<text class="small" x="82" y="1284" text-anchor="start">Reuse: generic GEMM, quant helpers, stable sort, EP combine and logprob. Extend/new: KDA, DSA, SiTU, AttnRes, K3 MoE layout.</text>
+</svg>

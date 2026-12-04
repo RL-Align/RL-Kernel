@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1240" viewBox="0 0 1600 1240" role="img">
+<defs><style><![CDATA[
+.title{font:700 27px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.subtitle{font:15px Arial,Helvetica,sans-serif;fill:#52655c}
+.label{font:700 18px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.body{font:14px Arial,Helvetica,sans-serif;fill:#4a5f54}
+.small{font:12px Arial,Helvetica,sans-serif;fill:#50675d}
+.green{font:700 17px Arial,Helvetica,sans-serif;fill:#16754f}
+.core1{font:700 19px Arial,Helvetica,sans-serif;fill:#ffffff}
+.core2{font:14px Arial,Helvetica,sans-serif;fill:#e9f7ef}
+.box{fill:#ffffff;stroke:#6b8d7c;stroke-width:1.65}
+.dashbox{fill:#ffffff;stroke:#7ea08d;stroke-width:1.6;stroke-dasharray:7 5}
+.section{fill:#f7fbf8;stroke:#78a38b;stroke-width:1.7}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.7}
+.soft{fill:#eaf6ee;stroke:#5c9b77;stroke-width:1.6}
+.line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
+.dash{fill:none;stroke:#87a693;stroke-width:1.6;stroke-dasharray:7 6}
+]]></style><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker></defs>
+<rect fill="#ffffff" x="0" y="0" width="1600" height="1240" rx="0" />
+<text class="title" x="72" y="59" text-anchor="start">Kimi-K3.1-Pro — RL-Kernel train / rollout consistency map</text>
+<text class="subtitle" x="72" y="88" text-anchor="start">93-layer 2.8T MoE · 69 KDA + 24 Gated DSA · text first, vision path separately gated</text>
+<rect class="dashbox" x="105" y="146" width="326" height="70" rx="12" />
+<text class="label" x="268" y="181" text-anchor="middle">Text input</text>
+<text class="body" x="268" y="208" text-anchor="middle">token IDs + positions</text>
+<rect class="dashbox" x="1169" y="146" width="326" height="70" rx="12" />
+<text class="label" x="1332" y="181" text-anchor="middle">Image input</text>
+<text class="body" x="1332" y="208" text-anchor="middle">pixels / processor output</text>
+<rect class="box" x="105" y="256" width="326" height="95" rx="12" />
+<text class="label" x="268" y="291" text-anchor="middle">Text embedding</text>
+<text class="body" x="268" y="318" text-anchor="middle">vocabulary 160K · hidden 7168</text>
+<text class="body" x="268" y="339" text-anchor="middle">position / packing identity</text>
+<rect class="box" x="1169" y="256" width="326" height="95" rx="12" />
+<text class="label" x="1332" y="291" text-anchor="middle">MoonViT-V2 encoder</text>
+<text class="body" x="1332" y="318" text-anchor="middle">401M vision parameters</text>
+<text class="body" x="1332" y="339" text-anchor="middle">Phase B — not covered by text RL</text>
+<rect class="dashbox" x="1169" y="391" width="326" height="83" rx="12" />
+<text class="label" x="1332" y="426" text-anchor="middle">Visual tokens / merge</text>
+<text class="body" x="1332" y="453" text-anchor="middle">processor and projection contract</text>
+<rect class="core" x="545" y="420" width="510" height="77" rx="12" />
+<text class="core1" x="800" y="455" text-anchor="middle">Logical token stream</text>
+<text class="core2" x="800" y="482" text-anchor="middle">same tokens, masks, positions and policy version</text>
+<polyline class="line" points="268,216 268,256" marker-end="url(#arrow)"/>
+<polyline class="line" points="1332,216 1332,256" marker-end="url(#arrow)"/>
+<path class="line" d="M 268 351 V 402 H 645 V 420" marker-end="url(#arrow)"/>
+<polyline class="line" points="1332,351 1332,391" marker-end="url(#arrow)"/>
+<path class="line" d="M 1169 432 H 1055" marker-end="url(#arrow)"/>
+<rect class="section" x="117" y="535" width="1366" height="474" rx="15" />
+<text class="green" x="800" y="571" text-anchor="middle">93-layer Kimi-K3.1-Pro text decoder</text>
+<text class="body" x="800" y="595" text-anchor="middle">one dense FFN layer + 92 MoE FFN layers · per-layer attention chooses one path</text>
+<polyline class="line" points="800,497 800,535" marker-end="url(#arrow)"/>
+<path class="line" d="M 800 605 V 617 H 437 V 634" marker-end="url(#arrow)"/>
+<path class="line" d="M 800 617 H 1162 V 634" marker-end="url(#arrow)"/>
+<rect class="box" x="184" y="634" width="509" height="127" rx="12" />
+<text class="label" x="438.5" y="669" text-anchor="middle">KDA (69 layers)</text>
+<text class="body" x="438.5" y="696" text-anchor="middle">Linear attention · chunked prefill and decode</text>
+<text class="body" x="438.5" y="717" text-anchor="middle">recurrent state + deterministic scan / backward</text>
+<text class="body" x="438.5" y="738" text-anchor="middle">New Kimi-family numerical contract in RL-Kernel</text>
+<rect class="box" x="907" y="634" width="509" height="127" rx="12" />
+<text class="label" x="1161.5" y="669" text-anchor="middle">Gated DSA (24 layers)</text>
+<text class="body" x="1161.5" y="696" text-anchor="middle">indexer: 32 heads × 128 · stable top-2048</text>
+<text class="body" x="1161.5" y="717" text-anchor="middle">sparse latent KV and gated MLA</text>
+<text class="body" x="1161.5" y="738" text-anchor="middle">New model semantics; reuse only generic primitives</text>
+<path class="line" d="M 437 761 V 784 H 800 V 814" marker-end="url(#arrow)"/>
+<path class="line" d="M 1162 761 V 784 H 800" marker-end="url(#arrow)"/>
+<rect class="soft" x="333" y="814" width="934" height="97" rx="12" />
+<text class="label" x="800" y="849" text-anchor="middle">FFN on each layer</text>
+<text class="body" x="800" y="876" text-anchor="middle">layer 0: dense  |  later layers: 896 routed experts, top-16 + 2 shared</text>
+<text class="body" x="800" y="897" text-anchor="middle">latent MoE / SiTU-GLU · MXFP4 weights / MXFP8 activations; reuse qualified primitives</text>
+<polyline class="line" points="800,911 800,935" marker-end="url(#arrow)"/>
+<rect class="box" x="439" y="936" width="722" height="62" rx="12" />
+<text class="label" x="800" y="971" text-anchor="middle">AttnRes + model state / residual boundary</text>
+<text class="body" x="800" y="998" text-anchor="middle">freeze exact grouped-state ordering in pinned model config</text>
+<path class="line" d="M 800 1009 V 1032" marker-end="url(#arrow)"/>
+<rect class="box" x="586" y="1032" width="428" height="70" rx="12" />
+<text class="label" x="800" y="1067" text-anchor="middle">Final norm + LM head</text>
+<text class="body" x="800" y="1094" text-anchor="middle">vocab-projection and logprob reduction</text>
+<polyline class="line" points="800,1102 800,1122" marker-end="url(#arrow)"/>
+<rect class="core" x="557" y="1122" width="486" height="79" rx="12" />
+<text class="core1" x="800" y="1157" text-anchor="middle">Selected-token logprobs</text>
+<text class="core2" x="800" y="1184" text-anchor="middle">strict: independent train recompute = rollout bits</text>
+<text class="small" x="85" y="1225" text-anchor="start">Schematic, not an execution trace. Exact layer order, dimensions, checkpoint and kernels must be pinned in WS1.</text>
+</svg>
