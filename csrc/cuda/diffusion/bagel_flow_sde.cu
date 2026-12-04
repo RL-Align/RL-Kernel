@@ -5,6 +5,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cub/block/block_reduce.cuh>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -16,16 +17,20 @@ namespace {
 constexpr int kLatentWidth = 64;
 constexpr int kMaxTokens = 4096;
 constexpr int kThreads = 256;
-constexpr int kWarps = kThreads / 32;
 constexpr int kTile = kThreads * 4;
-constexpr float kLogSqrt2Pi = 0.9189385332046727f;
+constexpr float kTwoPiE = 17.0794677734375f;
+constexpr float kTwoPiETail = 6.719096177221218e-7f;  // FP32 remainder of 2 * pi * e
+constexpr float kLogTwoPiE = 2.8378770664093453f;
+using TileReduce = cub::BlockReduce<float, kThreads, cub::BLOCK_REDUCE_WARP_REDUCTIONS>;
 
 struct StepCoefficients {
     float drift;
     float velocity_scale;
     float stddev;
-    float inv_std;
-    float log_normalizer;
+    float residual_scale;
+    float unit_variance;
+    float inv_unit_variance;
+    float log_center;
 };
 
 StepCoefficients step_coefficients(float t, float next_t, float eta) {
@@ -37,23 +42,21 @@ StepCoefficients step_coefficients(float t, float next_t, float eta) {
     TORCH_CHECK(std::isfinite(eta) && eta > 0.0f, "invalid SDE noise level");
 
     const float dt = t - next_t;
-    // Flow-GRPO uses the second schedule entry in the denominator at sigma=1.
     const float denominator = 1.0f - (t == 1.0f ? next_t : t);
     const float scaled_variance = (eta * eta) * (dt / denominator);
     const float variance = scaled_variance * t;
     TORCH_CHECK(std::isfinite(variance) && variance > 0.0f, "invalid FP32 SDE variance");
 
-    // Combine dt with the drift factor before applying it to each latent element.
     const float drift = 0.5f * scaled_variance;
-    const float stddev = std::sqrt(variance);
-    return {drift, -std::fma(drift, 1.0f - t, dt), stddev, 1.0f / stddev,
-            std::log(stddev) + kLogSqrt2Pi};
-}
-
-void check_latents(const at::Tensor& sample, const at::Tensor& other) {
-    TORCH_CHECK(other.device() == sample.device() && other.sizes() == sample.sizes() &&
-                    other.scalar_type() == at::kFloat && other.is_contiguous(),
-                "BAGEL SDE latents must be matching contiguous CUDA FP32 tensors");
+    // Scale by a power of two so centered squares can be summed before normalization.
+    const int shift = std::ilogb(variance) / 2 + 2;
+    const float unit_variance = std::ldexp(variance, -2 * shift);
+    const float relative = std::fma(kTwoPiE, variance, -1.0f);
+    const float log_center = 0.5f * (std::abs(relative) < 0.5f
+        ? std::log1p(std::fma(kTwoPiETail, variance, relative))
+        : std::log(variance) + kLogTwoPiE);
+    return {drift, -std::fma(drift, 1.0f - t, dt), std::sqrt(variance),
+            std::ldexp(1.0f, -shift), unit_variance, 1.0f / unit_variance, log_center};
 }
 
 const int* check_inputs(
@@ -63,9 +66,11 @@ const int* check_inputs(
                     sample.size(0) > 0 && sample.size(0) <= 65535 &&
                     sample.size(1) > 0 && sample.size(1) <= kMaxTokens,
                 "expected CUDA latents [batch, tokens, 64] with at most 4096 tokens");
-    check_latents(sample, sample);
-    check_latents(sample, velocity);
-    check_latents(sample, data);
+    for (const auto* tensor : {&sample, &velocity, &data}) {
+        TORCH_CHECK(tensor->device() == sample.device() && tensor->sizes() == sample.sizes() &&
+                        tensor->scalar_type() == at::kFloat && tensor->is_contiguous(),
+                    "BAGEL SDE latents must be matching contiguous CUDA FP32 tensors");
+    }
     if (!lengths) {
         return nullptr;
     }
@@ -80,22 +85,33 @@ __device__ __forceinline__ int valid_elements(const int* lengths, int row, int w
     return lengths == nullptr ? width : max(0, min(lengths[row], width / kLatentWidth)) * kLatentWidth;
 }
 
-__device__ __forceinline__ float mean_offset(float x, float v, StepCoefficients step) {
+struct RequestTile {
+    int64_t row_offset;
+    int first;
+    int end;
+    int valid;
+};
+
+__device__ __forceinline__ RequestTile request_tile(const int* lengths, int width) {
+    const int start = blockIdx.x * kTile;
+    return {static_cast<int64_t>(blockIdx.y) * width, start + int(threadIdx.x),
+            min(start + kTile, width), valid_elements(lengths, blockIdx.y, width)};
+}
+
+__device__ __forceinline__ float mean_offset(float x, float v, const StepCoefficients& step) {
     return __fmaf_rn(-step.drift, x, __fmul_rn(v, step.velocity_scale));
 }
 
-__device__ __forceinline__ float standardized_residual(
-    float next, float x, float offset, StepCoefficients step) {
-    // Subtract the original latent before the small drift, avoiding a rounded
-    // x + offset in the residual when the final transition variance is small.
-    return __fmul_rn(__fsub_rn(__fsub_rn(next, x), offset), step.inv_std);
+__device__ __forceinline__ float scaled_residual(
+    float next, float x, float offset, const StepCoefficients& step) {
+    return __fmul_rn(__fsub_rn(__fsub_rn(next, x), offset), step.residual_scale);
 }
 
-__device__ __forceinline__ float warp_sum(float value) {
-    for (int stride = 16; stride > 0; stride /= 2) {
-        value = __fadd_rn(value, __shfl_down_sync(0xffffffff, value, stride));
-    }
-    return value;
+__device__ __forceinline__ float finish_logp(
+    float centered_sum, int count, const StepCoefficients& step) {
+    // Sum (residual^2 - variance), then apply the normalizer once per request.
+    return __fmaf_rn(-0.5f * step.inv_unit_variance, centered_sum,
+                     __fmul_rn(-static_cast<float>(count), step.log_center));
 }
 
 __global__ void sde_forward(
@@ -103,59 +119,47 @@ __global__ void sde_forward(
     const float* __restrict__ data, const int* __restrict__ lengths,
     float* __restrict__ action, float* __restrict__ partials, int width,
     StepCoefficients step, bool replay) {
-    __shared__ float warp_sums[kWarps];
-    const int row = blockIdx.y;
-    const int tile_start = blockIdx.x * kTile;
-    const int end = valid_elements(lengths, row, width);
-    const int64_t offset = static_cast<int64_t>(row) * width;
+    __shared__ TileReduce::TempStorage storage;
+    const auto tile = request_tile(lengths, width);
     float lane_sum = 0.0f;
-    for (int i = tile_start + threadIdx.x; i < tile_start + kTile && i < width; i += kThreads) {
-        const int64_t index = offset + i;
-        if (i < end) {
-            const float x = sample[index];
-            const float offset = mean_offset(x, velocity[index], step);
-            const float next =
-                replay ? data[index] : __fadd_rn(x, __fmaf_rn(data[index], step.stddev, offset));
-            action[index] = next;
-            const float z = standardized_residual(next, x, offset, step);
-            const float q = __fmul_rn(-0.5f, __fmul_rn(z, z));
-            lane_sum = __fadd_rn(lane_sum, __fsub_rn(q, step.log_normalizer));
-        } else {
+    for (int i = tile.first; i < tile.end; i += kThreads) {
+        const int64_t index = tile.row_offset + i;
+        if (i >= tile.valid) {
             action[index] = 0.0f;
+            continue;
         }
+        const float x = sample[index];
+        const float offset = mean_offset(x, velocity[index], step);
+        const float next =
+            replay ? data[index] : __fadd_rn(x, __fmaf_rn(data[index], step.stddev, offset));
+        action[index] = next;
+        const float r = scaled_residual(next, x, offset, step);
+        lane_sum = __fadd_rn(lane_sum, __fmaf_rn(r, r, -step.unit_variance));
     }
 
-    const int lane = threadIdx.x % 32;
-    const int warp = threadIdx.x / 32;
-    const float sum = warp_sum(lane_sum);
-    if (lane == 0) {
-        warp_sums[warp] = sum;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        const float tile_sum = warp_sum(lane < kWarps ? warp_sums[lane] : 0.0f);
-        if (lane == 0) {
-            partials[static_cast<int64_t>(row) * gridDim.x + blockIdx.x] = tile_sum;
-        }
+    const float tile_sum = TileReduce(storage).Sum(lane_sum);
+    if (threadIdx.x == 0) {
+        partials[static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x] =
+            gridDim.x == 1 ? finish_logp(tile_sum, tile.valid, step) : tile_sum;
     }
 }
 
 __global__ void sum_tiles(
     const float* __restrict__ partials, const int* __restrict__ lengths,
-    float* __restrict__ logp, int batch, int width, int tiles) {
+    float* __restrict__ logp, int batch, int width, int tiles, StepCoefficients step) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= batch) {
         return;
     }
 
-    const int active_tiles = (valid_elements(lengths, row, width) + kTile - 1) / kTile;
+    const int valid = valid_elements(lengths, row, width);
+    const int active_tiles = (valid + kTile - 1) / kTile;
     const auto* request = partials + static_cast<int64_t>(row) * tiles;
-    // Skip entirely padded tiles so padding never changes the request's arithmetic.
     float sum = request[0];
     for (int tile = 1; tile < active_tiles; ++tile) {
         sum = __fadd_rn(sum, request[tile]);
     }
-    logp[row] = sum;
+    logp[row] = finish_logp(sum, valid, step);
 }
 
 __global__ void sde_backward(
@@ -163,25 +167,22 @@ __global__ void sde_backward(
     const float* __restrict__ action, const float* __restrict__ grad_logp,
     const int* __restrict__ lengths, float* __restrict__ dx, float* __restrict__ dv,
     int width, StepCoefficients step) {
-    const int row = blockIdx.y;
-    const int tile_start = blockIdx.x * kTile;
-    const int end = valid_elements(lengths, row, width);
-    const int64_t offset = static_cast<int64_t>(row) * width;
-    const float grad_scale = __fmul_rn(grad_logp[row], step.inv_std);
-    for (int i = tile_start + threadIdx.x; i < tile_start + kTile && i < width; i += kThreads) {
-        const int64_t index = offset + i;
-        if (i < end) {
-            const float x = sample[index];
-            const float offset = mean_offset(x, velocity[index], step);
-            // The recorded action is constant. d(logp)/d(mean) = (action - mean) / variance.
-            const float z = standardized_residual(action[index], x, offset, step);
-            const float d_mean = __fmul_rn(z, grad_scale);
-            dx[index] = __fmul_rn(d_mean, __fsub_rn(1.0f, step.drift));
-            dv[index] = __fmul_rn(d_mean, step.velocity_scale);
-        } else {
+    const auto tile = request_tile(lengths, width);
+    const float grad_scale = __fmul_rn(
+        __fmul_rn(grad_logp[blockIdx.y], step.residual_scale), step.inv_unit_variance);
+    for (int i = tile.first; i < tile.end; i += kThreads) {
+        const int64_t index = tile.row_offset + i;
+        if (i >= tile.valid) {
             dx[index] = 0.0f;
             dv[index] = 0.0f;
+            continue;
         }
+        const float x = sample[index];
+        const float offset = mean_offset(x, velocity[index], step);
+        const float r = scaled_residual(action[index], x, offset, step);
+        const float d_mean = __fmul_rn(r, grad_scale);
+        dx[index] = __fmul_rn(d_mean, __fsub_rn(1.0f, step.drift));
+        dv[index] = __fmul_rn(d_mean, step.velocity_scale);
     }
 }
 
@@ -200,15 +201,14 @@ std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     auto action = at::empty_like(sample);
     auto logp = at::empty({batch}, sample.options());
     auto partials = tiles == 1 ? logp : at::empty({batch, tiles}, sample.options());
-    const dim3 grid(tiles, batch);
-    sde_forward<<<grid, kThreads, 0, stream>>>(
+    sde_forward<<<dim3(tiles, batch), kThreads, 0, stream>>>(
         sample.data_ptr<float>(), velocity.data_ptr<float>(), data.data_ptr<float>(), counts,
         action.data_ptr<float>(), partials.data_ptr<float>(), width, step, replay);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if (tiles > 1) {
         sum_tiles<<<(batch + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-            partials.data_ptr<float>(), counts, logp.data_ptr<float>(), batch, width, tiles);
+            partials.data_ptr<float>(), counts, logp.data_ptr<float>(), batch, width, tiles, step);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {action, logp};

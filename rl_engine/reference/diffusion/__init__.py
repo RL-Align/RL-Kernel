@@ -39,7 +39,8 @@ def bagel_flow_sde_reference(
     std_value = std.item()
     normalizer = (std.log() + 0.5 * math.log(2.0 * math.pi)).item()
 
-    x, v, data = sample.to(dtype), velocity.to(dtype), data.to(dtype)
+    x, v = sample.to(dtype), velocity.to(dtype)
+    data = data.to(dtype, copy=observed_next is not None and lengths is None)
     padding = None
     if lengths is not None:
         token_ids = torch.arange(sample.size(1), device=sample.device)

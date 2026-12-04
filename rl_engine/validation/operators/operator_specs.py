@@ -35,11 +35,11 @@ OP_SPECS = {
     "bagel_flow_sde_step_logp": OperatorSpec(
         name="bagel_flow_sde_step_logp",
         op_class="reduction",
-        gold_path="rl_engine.validation.operators.operator_specs.GtestBagelFlowSDEReference",
+        gold_path="rl_engine.reference.diffusion.BagelFlowSDEReference",
         gold_method="forward_fp64",
         candidate_paths={
-            "pytorch": "rl_engine.validation.operators.operator_specs.GtestBagelFlowSDEReference",
-            "cuda": "rl_engine.validation.operators.operator_specs.GtestBagelFlowSDECUDA",
+            "pytorch": "rl_engine.reference.diffusion.BagelFlowSDEReference",
+            "cuda": "rl_engine.backends.cuda.diffusion.BagelFlowSDECUDA",
         },
         grad_input_names=("sample", "velocity"),
     ),
@@ -306,29 +306,15 @@ OP_SPECS = {
 }
 
 
-class GtestBagelFlowSDEReference:
-    """The generic gtest VJP checks the differentiable per-request logp output."""
+def _comparison_output(op_name: str, run: Any) -> Any:
+    if op_name != "bagel_flow_sde_step_logp":
+        return run
 
-    def __init__(self) -> None:
-        from rl_engine.reference.diffusion import BagelFlowSDEReference
+    def logp(**inputs) -> torch.Tensor:
+        # The sampled action is detached. The generic VJP check needs logp only.
+        return run(**inputs)[1]
 
-        self._op = BagelFlowSDEReference()
-
-    def __call__(self, **inputs) -> torch.Tensor:
-        return self._op(**inputs)[1]
-
-    def forward_fp64(self, **inputs) -> torch.Tensor:
-        return self._op.forward_fp64(**inputs)[1]
-
-
-class GtestBagelFlowSDECUDA:
-    def __init__(self) -> None:
-        from rl_engine.backends.cuda.diffusion import BagelFlowSDECUDA
-
-        self._op = BagelFlowSDECUDA()
-
-    def __call__(self, **inputs) -> torch.Tensor:
-        return self._op(**inputs)[1]
+    return logp
 
 
 class GtestPackOp:
@@ -399,7 +385,7 @@ def make_operator_case(
         op_class=spec.op_class,
         dtype=dtype,
         inputs=make_operator_inputs(args.op, args, dtype, device),
-        gold_fn=gold_fn,
+        gold_fn=_comparison_output(args.op, gold_fn),
         grad_input_names=spec.grad_input_names,
     )
 
@@ -416,7 +402,7 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
             name=f"{candidate_name}-{args.op}",
             backend=candidate_name,
             arch_key=args.arch_key,
-            fn=candidate_op,
+            fn=_comparison_output(args.op, candidate_op),
         )
 
     supported = sorted([*spec.candidate_paths, "native"])

@@ -37,10 +37,11 @@ train_logp.sum().backward()
   one or more requests and 1–4096 latent tokens per request, with up to 65535
   requests subject to device memory. Pass one `valid_tokens` prefix length per
   request for right-padded batches. Padding contributes zero to the density
-  and returns zero in the action and input gradients.
+  and returns zero in the action and input gradients. CUDA Graph replay uses
+  the lengths captured with the graph.
 - The two outputs are FP32 actions `[B, L, 64]` and log probabilities `[B]`.
-  The caller owns per-request RNG, CFG, the rollout trajectory, and the
-  mapping between stored actions and schedule entries.
+  Returned actions have independent storage in both modes. The caller owns
+  per-request RNG, CFG, the trajectory, and its schedule entries.
 - CPU defaults to the eager PyTorch reference. NVIDIA CUDA defaults to the
   native extension and raises on unsupported input or an unavailable build.
   Use `backend="pytorch"` to run the diagnostic FP32 reference on NVIDIA CUDA.
@@ -67,14 +68,12 @@ z = ((action - x) - offset) / sqrt(variance)
 element_logp = -0.5 * z**2 - log(sqrt(variance)) - 0.5 * log(2*pi)
 ```
 
-CUDA subtracts the original latent before subtracting the small mean offset.
-This limits rounding error near the last step. The normalization and sum are
-part of the RL-Kernel profile used by both rollout and training. The
-forward kernel writes the action and reduces each 1024-element tile in FP32.
-One thread per request folds its active partials in ascending tile order.
-The VJP recomputes the offset and differentiates the normalized Gaussian
-density with the action held fixed. Use positive noise levels for this SDE
-profile.
+CUDA computes the residual as `(action - x) - offset`. It sums the centered
+squares `residual**2 - variance` in FP32 across fixed 1024-element tiles and
+applies the centered normalizer once per request. A power-of-two scale keeps
+the variance and its reciprocal in range. The tile order stays fixed under
+padding. This arithmetic limits cancellation when the summed logp is close to
+zero. The VJP holds the action fixed. Use positive noise levels for this profile.
 
 Accuracy checks compare actions, log probabilities and VJPs with the
 independent FP64 reference. Strict replay and batch/padding invariance tests

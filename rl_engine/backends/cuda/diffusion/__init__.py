@@ -12,6 +12,24 @@ from rl_engine.backends.extension import _C
 from rl_engine.contracts.operators.bagel_flow_sde import BagelSDEStep, validate_inputs
 
 
+def _cuda_latent(tensor: torch.Tensor, save: bool) -> torch.Tensor:
+    value = tensor.float().resolve_neg().contiguous()
+    return value.clone() if save and value.is_inference() else value
+
+
+def _device_lengths(lengths: tuple[int, ...] | None, device: torch.device) -> torch.Tensor | None:
+    if lengths is None:
+        return None
+    with torch.cuda.device(device):
+        if not torch.cuda.is_current_stream_capturing():
+            return torch.tensor(lengths, dtype=torch.int32, device=device)
+        # Capture scalar fills instead of a host transfer. Lengths are fixed for this graph.
+        counts = torch.empty(len(lengths), dtype=torch.int32, device=device)
+        for row, length in enumerate(lengths):
+            counts[row].fill_(length)
+        return counts
+
+
 class _BagelFlowSDE(torch.autograd.Function):
     @staticmethod
     def forward(ctx, sample, velocity, data, lengths, step, replay):
@@ -30,13 +48,13 @@ class _BagelFlowSDE(torch.autograd.Function):
             return (None,) * 6
         sample, velocity, action, lengths = ctx.saved_tensors
         dx, dv = _C.bagel_flow_sde_backward(
-            sample, velocity, action, grad_logp.contiguous(), lengths, *ctx.params
+            sample, velocity, action, grad_logp.resolve_neg().contiguous(), lengths, *ctx.params
         )
         return dx, dv, None, None, None, None
 
 
 class BagelFlowSDECUDA:
-    """Cutoff-aware per-request fixed reduction and a fused logp VJP."""
+    """CUDA sampling, scoring, and first-order logp gradients."""
 
     backend_id = "rlkernel.cuda.bagel_flow_sde_step_logp"
     op_class = "reduction"
@@ -61,16 +79,12 @@ class BagelFlowSDECUDA:
         if not sample.is_cuda or torch.version.hip is not None:
             raise ValueError("the BAGEL CUDA backend requires an NVIDIA CUDA tensor")
         data, lengths = validate_inputs(sample, velocity, noise, observed_next, valid_tokens)
-        device_lengths = (
-            torch.tensor(lengths, dtype=torch.int32, device=sample.device)
-            if lengths is not None
-            else None
-        )
+        save = torch.is_grad_enabled() and (sample.requires_grad or velocity.requires_grad)
         return _BagelFlowSDE.apply(
-            sample.float().contiguous(),
-            velocity.float().contiguous(),
-            data.contiguous(),
-            device_lengths,
+            _cuda_latent(sample, save),
+            _cuda_latent(velocity, save),
+            data.resolve_neg().contiguous(),
+            _device_lengths(lengths, sample.device),
             step,
             observed_next is not None,
         )

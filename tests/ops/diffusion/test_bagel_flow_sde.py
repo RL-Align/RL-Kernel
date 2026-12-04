@@ -202,3 +202,96 @@ def test_cuda_multi_step_trace_recomputes_on_another_stream():
     torch.cuda.current_stream().wait_stream(replay_stream)
     for (_, _, _, rollout_logp), replay_logp in zip(records, scores, strict=True):
         _bits_equal(rollout_logp, replay_logp)
+
+
+def test_reference_replay_keeps_recorded_action():
+    sample, velocity, observed = _latents(1, 5)
+    saved = observed.clone()
+    step = BagelSDEStep(0.75, 0.5, 0.7)
+    replay, _ = bagel_flow_sde_step_logp(sample, velocity, step, observed_next=observed)
+    replay.zero_()
+    _bits_equal(observed, saved)
+
+
+@pytest.mark.ws1
+@CUDA_SDE
+def test_cuda_inference_latents_can_be_replayed_with_gradients():
+    step = BagelSDEStep(0.75, 0.5, 0.7)
+    with torch.inference_mode():
+        sample, velocity, noise = _latents(2, 17, device="cuda")
+        observed, rollout = bagel_flow_sde_step_logp(sample, velocity, step, noise=noise)
+    velocity = velocity.clone().requires_grad_()
+    _, logp = bagel_flow_sde_step_logp(sample, velocity, step, observed_next=observed)
+    _bits_equal(logp, rollout)
+    actual = torch.autograd.grad(logp.sum(), velocity)[0]
+    _, expected = bagel_flow_sde_step_logp(sample.clone(), velocity, step, observed_next=observed)
+    _bits_equal(actual, torch.autograd.grad(expected.sum(), velocity)[0])
+
+
+@pytest.mark.ws1
+@CUDA_SDE
+@pytest.mark.parametrize("name", ["sample", "velocity", "noise", "observed_next"])
+def test_cuda_materializes_negative_views(name):
+    sample, velocity, data = _latents(2, 17, device="cuda")
+    inputs = {"sample": sample, "velocity": velocity}
+    inputs["noise" if name != "observed_next" else "observed_next"] = data
+    inputs[name] = torch._neg_view(inputs[name])
+    step = BagelSDEStep(0.75, 0.5, 0.7)
+    materialized = {**inputs, name: inputs[name].resolve_neg()}
+    expected = bagel_flow_sde_step_logp(step=step, **materialized)
+    actual = bagel_flow_sde_step_logp(step=step, **inputs)
+    for a, b in zip(actual, expected, strict=True):
+        _bits_equal(a, b)
+
+
+@pytest.mark.ws1
+@CUDA_SDE
+def test_cuda_materializes_negative_upstream_view():
+    sample, velocity, observed = _latents(2, 17, device="cuda")
+    velocity.requires_grad_()
+    step = BagelSDEStep(0.75, 0.5, 0.7)
+    _, logp = bagel_flow_sde_step_logp(sample, velocity, step, observed_next=observed)
+    upstream = torch._neg_view(torch.ones_like(logp))
+    expected = torch.autograd.grad(logp, velocity, upstream.resolve_neg(), retain_graph=True)
+    actual = torch.autograd.grad(logp, velocity, upstream)
+    _bits_equal(actual[0], expected[0])
+
+
+@pytest.mark.ws1
+@CUDA_SDE
+def test_cuda_near_zero_logp_for_full_image():
+    schedule = bagel_shifted_schedule(50, 3.0).tolist()
+    step = BagelSDEStep(schedule[9], schedule[10], 0.7)
+    t, next_t, eta = step.timestep, step.next_timestep, step.noise_level
+    variance = eta**2 * (t - next_t) * t / (1 - t)
+    # Choose a recorded action with a density near one, so its log density is near zero.
+    value = math.sqrt(-variance * math.log(2.0 * math.pi * variance))
+    sample = torch.zeros((1, 4096, 64), device="cuda")
+    observed = torch.full_like(sample, value)
+    _, logp = bagel_flow_sde_step_logp(sample, sample, step, observed_next=observed)
+    _, golden = bagel_flow_sde_reference(
+        sample, sample, step, observed_next=observed, dtype=torch.float64
+    )
+    torch.testing.assert_close(logp, golden.float(), atol=1e-3, rtol=5e-5)
+
+
+@pytest.mark.ws1
+@CUDA_SDE
+@pytest.mark.parametrize("lengths", [None, (17, 12)])
+def test_cuda_graph_replay_matches_eager(lengths):
+    sample, velocity, noise = _latents(2, 23, device="cuda")
+    step = BagelSDEStep(0.75, 0.5, 0.7)
+
+    def run():
+        return bagel_flow_sde_step_logp(sample, velocity, step, noise=noise, valid_tokens=lengths)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        action, logp = run()
+    for factor in (0.5, 2.0):
+        noise.mul_(factor)
+        graph.replay()
+        eager_action, eager_logp = run()
+        _bits_equal(action, eager_action)
+        _bits_equal(logp, eager_logp)
