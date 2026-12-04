@@ -15,6 +15,12 @@ Each takes ``meta=``: build it once per batch / decode step with
 :func:`varlen_attention_meta`, :func:`chunk_attention_meta` or :func:`paged_attention_meta`
 and reuse it for all layers and visits (saves the per-call index kernels; no host sync).
 
+Each also takes ``gate=`` ([T, Hq * D], the ``gate_attn`` output) and ``sinks=`` ([T, Hq],
+the ``attn_sink_proj`` output): the sink / output gate then runs in the kernel epilogue and
+the first output is the bf16 input of ``wo_ud``, bit-identical to
+``apply_attention_sink_gate_strict(ctx, lse, sinks, gate).bfloat16()``; in training the
+gradients flow to ``gate`` and ``sinks`` too.
+
 Inputs are exactly what Miles TorchTitan ``Inkling2Attention.forward`` hands to
 ``relative_attention``: q after the L2 clip (and log-scaling tau on full layers),
 k after the L2 clip, v after the value RMSNorm (all bf16, token-major), and
@@ -81,6 +87,8 @@ def strict_relative_attention(
     sliding_window: int = SLIDING_WINDOW,
     out_dtype: torch.dtype = torch.float32,
     meta: Optional[AttentionMeta] = None,
+    gate: Optional[torch.Tensor] = None,
+    sinks: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Training layout; drop-in for Miles ``relative_attention`` (returns out, lse).
 
@@ -98,6 +106,8 @@ def strict_relative_attention(
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
         meta=meta,
+        gate=gate,
+        sinks=sinks,
     )
 
 
@@ -115,6 +125,8 @@ def strict_relative_attention_chunk(
     out_dtype: torch.dtype = torch.float32,
     pack_gqa: Optional[bool] = None,
     meta: Optional[AttentionMeta] = None,
+    gate: Optional[torch.Tensor] = None,
+    sinks: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Prefill chunk with contiguous K/V history (inference, no autograd).
 
@@ -132,6 +144,8 @@ def strict_relative_attention_chunk(
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
         meta=meta,
+        gate=gate,
+        sinks=sinks,
         pack_gqa=pack_gqa,
     )
 
@@ -151,6 +165,8 @@ def strict_relative_attention_paged(
     out_dtype: torch.dtype = torch.float32,
     pack_gqa: Optional[bool] = None,
     meta: Optional[AttentionMeta] = None,
+    gate: Optional[torch.Tensor] = None,
+    sinks: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode (one query per sequence) or prefill over a paged cache (no autograd).
 
@@ -170,6 +186,8 @@ def strict_relative_attention_paged(
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
         meta=meta,
+        gate=gate,
+        sinks=sinks,
         pack_gqa=pack_gqa,
     )
 

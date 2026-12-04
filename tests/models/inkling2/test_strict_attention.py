@@ -451,3 +451,101 @@ def test_drel_fully_written_without_zero_init(lengths, window, qk_scale, monkeyp
 
     monkeypatch.setattr(torch, "empty_like", nan_empty_like)
     assert torch.equal(rel_grad(), clean)
+
+
+def _gate_inputs(tokens, seed):
+    gen = torch.Generator().manual_seed(seed)
+    gate = (torch.randn(tokens, HQ * D, generator=gen) * 2).bfloat16().cuda()
+    sinks = (torch.randn(tokens, HQ, generator=gen) * 2 + 3).bfloat16().cuda()
+    return gate, sinks
+
+
+def _sink_gate_reference(ctx, lse, sinks, gate):
+    """Miles / apply_attention_sink_gate: (ctx * sigmoid(gate)) * sigmoid(lse - sink)."""
+    g = torch.sigmoid(gate.float()).reshape_as(ctx)
+    return (ctx.float() * g) * torch.sigmoid(lse - sinks.float()).unsqueeze(-1)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("window", [1023, None])
+def test_gated_epilogue_is_bitwise_the_strict_formula(window, out_dtype):
+    sa = _strict()
+    lengths = [1100, 333, 1]
+    q, k, v, rel, cu = _inputs(lengths, seed=61)
+    gate, sinks = _gate_inputs(q.shape[0], seed=62)
+    is_local = window is not None
+    ctx, lse = sa.strict_relative_attention(
+        q, k, v, rel, cu, is_local=is_local, out_dtype=out_dtype
+    )
+    expect = _sink_gate_reference(ctx, lse, sinks, gate).bfloat16()
+    y, lse_g = sa.strict_relative_attention(
+        q, k, v, rel, cu, is_local=is_local, out_dtype=out_dtype, gate=gate, sinks=sinks
+    )
+    assert y.dtype == torch.bfloat16 and y.shape == ctx.shape
+    assert torch.equal(lse_g, lse)
+    assert torch.equal(y, expect)
+    # the same bits from a paged decode of every token, GQA-packed, and from chunks
+    k_cache, v_cache, table = _paged_cache(k, v, cu, 128, seed=63)
+    seq_of_row = torch.repeat_interleave(torch.arange(len(lengths)), torch.tensor(lengths)).cuda()
+    pos = torch.cat([torch.arange(n) for n in lengths]).int().cuda()
+    cu_q = torch.arange(q.shape[0] + 1, dtype=torch.int32, device="cuda")
+    for pack in (False, True):
+        y_d, _ = sa.strict_relative_attention_paged(
+            q,
+            k_cache,
+            v_cache,
+            rel,
+            cu_q,
+            pos,
+            table[seq_of_row],
+            is_local=is_local,
+            out_dtype=out_dtype,
+            pack_gqa=pack,
+            gate=gate,
+            sinks=sinks,
+        )
+        assert torch.equal(y_d, y)
+    kv_starts = torch.repeat_interleave(cu[:-1].cpu(), torch.tensor(lengths)).int().cuda()
+    y_c, _ = sa.strict_relative_attention_chunk(
+        q,
+        k,
+        v,
+        rel,
+        cu_q,
+        pos,
+        kv_starts,
+        is_local=is_local,
+        out_dtype=out_dtype,
+        gate=gate,
+        sinks=sinks,
+    )
+    assert torch.equal(y_c, y)
+
+
+@pytest.mark.parametrize("lengths,window,qk_scale", LAYOUTS)
+def test_gated_backward_deterministic_and_close_to_reference(lengths, window, qk_scale):
+    sa = _strict()
+    q, k, v, rel, cu = _inputs(lengths, seed=71, qk_scale=qk_scale)
+    gate, sinks = _gate_inputs(q.shape[0], seed=72)
+    is_local = window is not None
+    sw = (window or 0) + 1
+    g_y = torch.randn(q.shape, generator=torch.Generator().manual_seed(73)).bfloat16().cuda()
+
+    def run():
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v, rel, gate, sinks)]
+        y, _ = sa.strict_relative_attention(
+            *leaves[:4], cu, is_local=is_local, sliding_window=sw, gate=leaves[4], sinks=leaves[5]
+        )
+        y.backward(g_y)
+        return [t.grad for t in leaves]
+
+    first, second = run(), run()
+    for a, b in zip(first, second):
+        assert torch.equal(a, b)
+    leaves = [t.detach().float().requires_grad_(True) for t in (q, k, v, rel, gate, sinks)]
+    ctx, lse = _reference(*leaves[:4], cu, window)
+    y_ref = _sink_gate_reference(ctx, lse, leaves[5], leaves[4])
+    y_ref.backward(g_y.float())
+    for name, got, ref in zip("q k v rel gate sinks".split(), first, leaves):
+        err = (got.float() - ref.grad).norm() / ref.grad.norm().clamp_min(1e-12)
+        assert err < 1e-2, f"d{name} relative error {err:.3e}"
