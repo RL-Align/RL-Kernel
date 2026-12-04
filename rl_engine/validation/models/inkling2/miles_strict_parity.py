@@ -83,12 +83,15 @@ def main():
     p.add_argument("--rollout-id", type=int, default=0)
     p.add_argument("--samples", type=int, default=8, help="how many dumped samples to rescore")
     p.add_argument("--pack", type=int, default=2, help="samples per forward_full call")
-    p.add_argument("--attention-backend", default="reference")
-    p.add_argument("--moe-backend", default="reference")
+    # None follows RL_KERNEL_INKLING2_ARITH (the trainer's contract); a name pins that backend,
+    # which the strict model records as an override (a diagnostic, not a gate run)
+    p.add_argument("--attention-backend", default=None)
+    p.add_argument("--moe-backend", default=None)
     p.add_argument("--out", required=True)
     a = p.parse_args()
 
     from rl_engine.models.inkling2.strict import StrictInkling2Model, load_hf_weights
+    from rl_engine.models.inkling2.strict.arith import backend_names
 
     rows, tokens = load_trainer_rows(a.dump, a.rollout_id)
     chosen = sorted(rows)[: a.samples]
@@ -131,11 +134,14 @@ def main():
         "pack": a.pack,
         "attention_backend": a.attention_backend,
         "moe_backend": a.moe_backend,
+        "contract": backend_names(),
         "seconds": time.time() - t0,
         "total": total,
         "per_sample": per_sample,
         "strict_evidence": {
-            k: evidence[k] for k in ("complete", "fallback_free", "logical_visits") if k in evidence
+            k: evidence[k]
+            for k in ("complete", "fallback_free", "logical_visits", "kernel_id")
+            if k in evidence
         },
     }
     with open(a.out, "w") as f:
