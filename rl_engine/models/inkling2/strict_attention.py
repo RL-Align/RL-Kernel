@@ -11,6 +11,10 @@ position, whatever the batch, packing, prefill chunking or paging:
 * :func:`strict_relative_attention_chunk` - chunked prefill over contiguous K/V.
 * :func:`strict_relative_attention_paged` - decode / prefill over a paged KV cache.
 
+Each takes ``meta=``: build it once per batch / decode step with
+:func:`varlen_attention_meta`, :func:`chunk_attention_meta` or :func:`paged_attention_meta`
+and reuse it for all layers and visits (saves the per-call index kernels; no host sync).
+
 Inputs are exactly what Miles TorchTitan ``Inkling2Attention.forward`` hands to
 ``relative_attention``: q after the L2 clip (and log-scaling tau on full layers),
 k after the L2 clip, v after the value RMSNorm (all bf16, token-major), and
@@ -33,9 +37,13 @@ from typing import Optional
 import torch
 
 from rl_engine.backends.shared.triton.attention.inkling2_attention import (
+    AttentionMeta,
+    chunk_attention_meta,
     inkling2_attention_chunk,
     inkling2_attention_paged,
     inkling2_attention_varlen,
+    paged_attention_meta,
+    varlen_attention_meta,
 )
 
 SLIDING_WINDOW = 1024
@@ -72,6 +80,7 @@ def strict_relative_attention(
     is_local: bool,
     sliding_window: int = SLIDING_WINDOW,
     out_dtype: torch.dtype = torch.float32,
+    meta: Optional[AttentionMeta] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Training layout; drop-in for Miles ``relative_attention`` (returns out, lse).
 
@@ -88,6 +97,7 @@ def strict_relative_attention(
         cu_seqlens,
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
+        meta=meta,
     )
 
 
@@ -104,6 +114,7 @@ def strict_relative_attention_chunk(
     sliding_window: int = SLIDING_WINDOW,
     out_dtype: torch.dtype = torch.float32,
     pack_gqa: Optional[bool] = None,
+    meta: Optional[AttentionMeta] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Prefill chunk with contiguous K/V history (inference, no autograd).
 
@@ -120,6 +131,7 @@ def strict_relative_attention_chunk(
         kv_starts,
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
+        meta=meta,
         pack_gqa=pack_gqa,
     )
 
@@ -138,6 +150,7 @@ def strict_relative_attention_paged(
     sliding_window: int = SLIDING_WINDOW,
     out_dtype: torch.dtype = torch.float32,
     pack_gqa: Optional[bool] = None,
+    meta: Optional[AttentionMeta] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode (one query per sequence) or prefill over a paged cache (no autograd).
 
@@ -156,11 +169,13 @@ def strict_relative_attention_paged(
         page_size=page_size,
         window=attention_window(is_local, sliding_window),
         out_dtype=out_dtype,
+        meta=meta,
         pack_gqa=pack_gqa,
     )
 
 
 __all__ = [
+    "AttentionMeta",
     "PAGE_SIZE",
     "SLIDING_WINDOW",
     "attention_window",
@@ -168,4 +183,7 @@ __all__ = [
     "strict_relative_attention",
     "strict_relative_attention_chunk",
     "strict_relative_attention_paged",
+    "chunk_attention_meta",
+    "paged_attention_meta",
+    "varlen_attention_meta",
 ]

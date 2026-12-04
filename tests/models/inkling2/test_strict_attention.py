@@ -402,3 +402,24 @@ def test_cuda_graph_capture_and_replay():
     assert torch.equal(out_g, out_e)
     for a, b in zip(grads_g, leaves):
         assert torch.equal(a, b.grad)
+
+
+def test_reused_meta_gives_the_same_bits():
+    """One AttentionMeta per batch / decode step, reused by every layer, changes no bit."""
+    sa = _strict()
+    lengths = [900, 130, 1]
+    q, k, v, rel, cu = _inputs(lengths, seed=41)
+    meta = sa.varlen_attention_meta(cu, q.shape[0])
+    k_cache, v_cache, table = _paged_cache(k, v, cu, 128, seed=42)
+    last = (cu[1:] - 1).long()
+    pos = (cu[1:] - cu[:-1] - 1).to(torch.int32)
+    cu_q = torch.arange(len(lengths) + 1, dtype=torch.int32, device="cuda")
+    pmeta = sa.paged_attention_meta(cu_q, pos, table, 128, len(lengths))
+    for is_local in (True, False):
+        ref = sa.strict_relative_attention(q, k, v, rel, cu, is_local=is_local)
+        got = sa.strict_relative_attention(q, k, v, rel, cu, is_local=is_local, meta=meta)
+        assert torch.equal(ref[0], got[0]) and torch.equal(ref[1], got[1])
+        dec = sa.strict_relative_attention_paged(
+            q[last], k_cache, v_cache, rel[last], None, None, None, is_local=is_local, meta=pmeta
+        )
+        assert torch.equal(dec[0], ref[0][last]) and torch.equal(dec[1], ref[1][last])

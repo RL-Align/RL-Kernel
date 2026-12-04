@@ -48,6 +48,7 @@ and then the query blocks in ascending order.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -827,75 +828,188 @@ def _block_table(
     return blk_seq, cu_blk, grid
 
 
-def _launch_fwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    rel: torch.Tensor,
+@dataclass(frozen=True)
+class AttentionMeta:
+    """Per-batch launch metadata, reusable by every attention call with the same layout.
+
+    Build it once per batch (training) or per decode step with one of
+    :func:`varlen_attention_meta`, :func:`chunk_attention_meta` or
+    :func:`paged_attention_meta` and pass it as ``meta=`` to all 48 visits: this skips
+    the per-call index kernels and Python work.  Everything stays on the GPU (no host
+    sync, CUDA-graph capturable).  The bits of the result do not depend on it.
+    """
+
+    num_tokens: int
+    group: int
+    q_locs: torch.Tensor
+    q_starts: torch.Tensor
+    q_lens: torch.Tensor
+    kv_locs: torch.Tensor
+    page_table: Optional[torch.Tensor]
+    page_size: int
+    blk_seq: torch.Tensor
+    cu_blk: torch.Tensor
+    grid: int
+    row_group: int
+    heads_per_prog: int
+    cu_seqlens: Optional[torch.Tensor] = None  # varlen only (backward)
+
+
+def _build_meta(
+    num_tokens: int,
+    group: int,
     q_locs: torch.Tensor,
     q_starts: torch.Tensor,
     q_lens: torch.Tensor,
     kv_locs: torch.Tensor,
     page_table: Optional[torch.Tensor],
     page_size: int,
+    pack_gqa: Optional[bool],
+    cu_seqlens: Optional[torch.Tensor] = None,
+) -> AttentionMeta:
+    dev = q_lens.device
+    q_locs, q_starts, q_lens, kv_locs = (
+        t.to(device=dev, dtype=torch.int32).contiguous()
+        for t in (q_locs, q_starts, q_lens, kv_locs)
+    )
+    num_seqs = q_lens.numel()
+    if pack_gqa is None:
+        # decode / speculative verify: few query tokens per sequence (shape-only, no sync)
+        pack_gqa = group > 1 and num_tokens <= PACK_GQA_MAX_TOKENS_PER_SEQ * num_seqs
+    row_group = _next_power_of_2(group) if pack_gqa else 1
+    heads_per_prog = group if pack_gqa else 1
+    if BLOCK_M % row_group:
+        raise ValueError("GQA group too large to pack into one tile")
+    blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, num_tokens, BLOCK_M // row_group)
+    if page_table is None:
+        # contiguous K/V: the page table is not read (PAGED=False)
+        pt: Optional[torch.Tensor] = None
+        page_size = 1 << 30
+    else:
+        if page_size <= 0 or page_size % BLOCK_N:
+            raise ValueError(f"page_size must be a positive multiple of {BLOCK_N}")
+        if page_table.ndim != 2 or page_table.shape[0] != num_seqs:
+            raise ValueError("page_table must be [num_seqs, max_pages]")
+        pt = page_table.to(device=dev, dtype=torch.int32).contiguous()
+    return AttentionMeta(
+        num_tokens=num_tokens,
+        group=group,
+        q_locs=q_locs,
+        q_starts=q_starts,
+        q_lens=q_lens,
+        kv_locs=kv_locs,
+        page_table=pt,
+        page_size=page_size,
+        blk_seq=blk_seq,
+        cu_blk=cu_blk,
+        grid=grid,
+        row_group=row_group,
+        heads_per_prog=heads_per_prog,
+        cu_seqlens=cu_seqlens,
+    )
+
+
+def varlen_attention_meta(
+    cu_seqlens: torch.Tensor, num_tokens: int, group: int = 3
+) -> AttentionMeta:
+    """Metadata for :func:`inkling2_attention_varlen` (training layout, unpacked)."""
+    cu = cu_seqlens.to(dtype=torch.int32).contiguous()
+    locs = cu[:-1]
+    return _build_meta(
+        num_tokens, group, locs, torch.zeros_like(locs), cu[1:] - locs, locs, None, 1, False, cu
+    )
+
+
+def chunk_attention_meta(
+    cu_q: torch.Tensor,
+    q_start_positions: torch.Tensor,
+    kv_starts: torch.Tensor,
+    num_tokens: int,
+    group: int = 3,
+    pack_gqa: Optional[bool] = None,
+) -> AttentionMeta:
+    """Metadata for :func:`inkling2_attention_chunk`."""
+    cu = cu_q.to(dtype=torch.int32)
+    return _build_meta(
+        num_tokens,
+        group,
+        cu[:-1],
+        q_start_positions,
+        cu[1:] - cu[:-1],
+        kv_starts,
+        None,
+        1,
+        pack_gqa,
+    )
+
+
+def paged_attention_meta(
+    cu_q: torch.Tensor,
+    q_start_positions: torch.Tensor,
+    page_table: torch.Tensor,
+    page_size: int,
+    num_tokens: int,
+    group: int = 3,
+    pack_gqa: Optional[bool] = None,
+) -> AttentionMeta:
+    """Metadata for :func:`inkling2_attention_paged`."""
+    cu = cu_q.to(dtype=torch.int32)
+    return _build_meta(
+        num_tokens,
+        group,
+        cu[:-1],
+        q_start_positions,
+        cu[1:] - cu[:-1],
+        torch.zeros_like(cu[:-1]),
+        page_table,
+        page_size,
+        pack_gqa,
+    )
+
+
+def _launch_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel: torch.Tensor,
+    meta: AttentionMeta,
     window: Optional[int],
     scale: float,
     out_dtype: torch.dtype,
-    pack_gqa: Optional[bool] = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _check_common(q, k, v, rel)
     q, k, v, rel = (_aligned(t) for t in (q, k, v, rel))
     if out_dtype not in (torch.float32, torch.bfloat16):
         raise TypeError("out_dtype must be float32 or bfloat16")
     tokens, q_heads, head_dim = q.shape
-    num_seqs = q_lens.numel()
-    dev = q.device
-    q_locs, q_starts, q_lens, kv_locs = (
-        t.to(device=dev, dtype=torch.int32).contiguous()
-        for t in (q_locs, q_starts, q_lens, kv_locs)
-    )
+    if meta.num_tokens != tokens or meta.group != q_heads // k.shape[1]:
+        raise ValueError("attention meta was built for another token count or GQA group")
     out = torch.empty((tokens, q_heads, head_dim), dtype=out_dtype, device=q.device)
     lse = torch.empty((tokens, q_heads), dtype=torch.float32, device=q.device)
+    num_seqs = meta.q_lens.numel()
     if tokens == 0 or num_seqs == 0:
         return out, lse
-    group = q_heads // k.shape[1]
-    if pack_gqa is None:
-        # decode / speculative verify: few query tokens per sequence (shape-only, no sync)
-        pack_gqa = group > 1 and tokens <= PACK_GQA_MAX_TOKENS_PER_SEQ * num_seqs
-    row_group = _next_power_of_2(group) if pack_gqa else 1
-    heads_per_prog = group if pack_gqa else 1
-    if BLOCK_M % row_group:
-        raise ValueError("GQA group too large to pack into one tile")
-    blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, tokens, BLOCK_M // row_group)
-    if page_table is None:
-        # contiguous K/V: the page table is not read (PAGED=False)
-        pt, pt_stride, page_size = torch.zeros(1, dtype=torch.int32, device=dev), 0, 1 << 30
-    else:
-        if page_size % BLOCK_N:
-            raise ValueError(f"page_size must be a multiple of {BLOCK_N}")
-        if page_table.ndim != 2 or page_table.shape[0] != num_seqs:
-            raise ValueError("page_table must be [num_seqs, max_pages]")
-        pt = page_table.to(device=dev, dtype=torch.int32).contiguous()
-        pt_stride = pt.stride(0)
-    _ink2_attn_fwd_kernel[(grid, q_heads // heads_per_prog)](
+    pt = meta.page_table if meta.page_table is not None else meta.q_lens
+    pt_stride = meta.page_table.stride(0) if meta.page_table is not None else 0
+    _ink2_attn_fwd_kernel[(meta.grid, q_heads // meta.heads_per_prog)](
         q,
         k,
         v,
         rel,
         out,
         lse,
-        blk_seq,
-        cu_blk,
-        q_locs,
-        q_starts,
-        q_lens,
-        kv_locs,
+        meta.blk_seq,
+        meta.cu_blk,
+        meta.q_locs,
+        meta.q_starts,
+        meta.q_lens,
+        meta.kv_locs,
         pt,
         num_seqs,
         pt_stride,
-        page_size,
-        row_group,
-        heads_per_prog,
+        meta.page_size,
+        meta.row_group,
+        meta.heads_per_prog,
         q.stride(0),
         q.stride(1),
         k.stride(0),
@@ -916,37 +1030,32 @@ def _launch_fwd(
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         OUT_BF16=out_dtype == torch.bfloat16,
-        PAGED=page_table is not None,
+        PAGED=meta.page_table is not None,
         num_warps=NUM_WARPS,
         num_stages=NUM_STAGES,
     )
     return out, lse
 
 
-def _varlen_meta(cu_seqlens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    cu = cu_seqlens.to(dtype=torch.int32).contiguous()
-    locs = cu[:-1]
-    return locs, torch.zeros_like(locs), cu[1:] - locs
-
-
 class _Inkling2VarlenAttention(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, rel, cu_seqlens, window, scale, out_dtype):
+    def forward(ctx, q, k, v, rel, meta, window, scale, out_dtype):
         q, k, v, rel = (t.contiguous() for t in (q, k, v, rel))
         if k.shape[0] != q.shape[0]:
             raise ValueError("varlen attention needs one K/V row per query row")
-        locs, starts, lens = _varlen_meta(cu_seqlens)
-        out, lse = _launch_fwd(
-            q, k, v, rel, locs, starts, lens, locs, None, 1, window, scale, out_dtype
-        )
-        ctx.save_for_backward(q, k, v, rel, out, lse, cu_seqlens)
+        if meta.cu_seqlens is None or meta.page_table is not None or meta.row_group != 1:
+            raise ValueError("training attention needs varlen_attention_meta()")
+        out, lse = _launch_fwd(q, k, v, rel, meta, window, scale, out_dtype)
+        ctx.save_for_backward(q, k, v, rel, out, lse)
+        ctx.meta = meta
         ctx.window = window
         ctx.scale = scale
         return out, lse
 
     @staticmethod
     def backward(ctx, grad_out, grad_lse):
-        q, k, v, rel, out, lse, cu_seqlens = ctx.saved_tensors
+        q, k, v, rel, out, lse = ctx.saved_tensors
+        meta = ctx.meta
         tokens, q_heads, head_dim = q.shape
         do = torch.zeros_like(q) if grad_out is None else grad_out.to(q.dtype).contiguous()
         delta = (do.float() * out.float()).sum(-1)
@@ -958,11 +1067,9 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
         dk = torch.empty_like(k)
         dv = torch.empty_like(v)
         drel = torch.zeros_like(rel)
-        locs, starts, lens = _varlen_meta(cu_seqlens)
-        cu = cu_seqlens.to(dtype=torch.int32).contiguous()
-        # The dk/dv grid reuses the query-block table, so key blocks are BWD_BLOCK_M wide.
-        assert BWD_BLOCK_M == BWD_BLOCK_N
-        blk_seq, cu_blk, grid = _block_table(starts, lens, tokens, BWD_BLOCK_M)
+        # The backward reuses the forward's query-block table: blocks of 64 positions, which
+        # are also the key blocks of the dk/dv grid.
+        assert BWD_BLOCK_M == BWD_BLOCK_N == BLOCK_M
         common = dict(
             WINDOW=_window_arg(ctx.window),
             EXTENT=rel.shape[-1],
@@ -982,7 +1089,8 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             lse.stride(1),
             float(ctx.scale),
         )
-        _ink2_attn_bwd_dq_kernel[(grid, q_heads)](
+        num_seqs = meta.q_lens.numel()
+        _ink2_attn_bwd_dq_kernel[(meta.grid, q_heads)](
             q,
             k,
             v,
@@ -992,16 +1100,16 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             delta,
             dq,
             drel,
-            blk_seq,
-            cu_blk,
-            cu,
-            lens.numel(),
+            meta.blk_seq,
+            meta.cu_blk,
+            meta.cu_seqlens,
+            num_seqs,
             *strides,
             **common,
             num_warps=BWD_DQ_NUM_WARPS,
             num_stages=BWD_DQ_NUM_STAGES,
         )
-        _ink2_attn_bwd_dkv_kernel[(grid, k.shape[1])](
+        _ink2_attn_bwd_dkv_kernel[(meta.grid, k.shape[1])](
             q,
             k,
             v,
@@ -1011,10 +1119,10 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             delta,
             dk,
             dv,
-            blk_seq,
-            cu_blk,
-            cu,
-            lens.numel(),
+            meta.blk_seq,
+            meta.cu_blk,
+            meta.cu_seqlens,
+            num_seqs,
             *strides,
             **common,
             num_warps=BWD_DKV_NUM_WARPS,
@@ -1027,16 +1135,32 @@ def _scale(head_dim: int, scale: Optional[float]) -> float:
     return float(scale) if scale is not None else 1.0 / math.sqrt(head_dim)
 
 
+def _group(q: torch.Tensor, k: torch.Tensor) -> int:
+    if q.ndim != 3 or k.ndim != 3 or q.shape[1] % k.shape[1]:
+        raise ValueError("expected q [T, Hq, D] and k [Tk, Hkv, D] with Hq % Hkv == 0")
+    return q.shape[1] // k.shape[1]
+
+
+_PACK_DOC = """
+    ``pack_gqa``: put the query heads of one KV head in the same tile (fewer K/V reads,
+    for decode / verify).  ``None`` picks it when sequences average at most
+    ``PACK_GQA_MAX_TOKENS_PER_SEQ`` query tokens.  Results are bitwise the same either way.
+    ``meta``: metadata from the matching ``*_attention_meta`` builder, to reuse across calls
+    with the same layout (then the layout arguments and ``pack_gqa`` are ignored).
+"""
+
+
 def inkling2_attention_varlen(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     rel: torch.Tensor,
-    cu_seqlens: torch.Tensor,
+    cu_seqlens: Optional[torch.Tensor],
     *,
     window: Optional[int],
     scale: Optional[float] = None,
     out_dtype: torch.dtype = torch.float32,
+    meta: Optional[AttentionMeta] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed training layout (differentiable in q, k, v, rel and through lse).
 
@@ -1044,10 +1168,15 @@ def inkling2_attention_varlen(
     ranges ``cu_seqlens[i]:cu_seqlens[i + 1]`` and positions restart at 0 in each.
     ``window`` is the largest allowed ``pos_q - pos_k`` (Miles ``sliding_window - 1``)
     or ``None`` for full causal attention.  Returns ``(out [T, Hq, D] out_dtype,
-    lse [T, Hq] fp32 natural log)``.
+    lse [T, Hq] fp32 natural log)``.  ``meta``: :func:`varlen_attention_meta` result to
+    reuse across the layers of one batch (``cu_seqlens`` is then ignored).
     """
+    if meta is None:
+        if cu_seqlens is None:
+            raise ValueError("pass cu_seqlens or meta")
+        meta = varlen_attention_meta(cu_seqlens, q.shape[0], _group(q, k))
     return _Inkling2VarlenAttention.apply(
-        q, k, v, rel, cu_seqlens, window, _scale(q.shape[-1], scale), out_dtype
+        q, k, v, rel, meta, window, _scale(q.shape[-1], scale), out_dtype
     )
 
 
@@ -1056,42 +1185,31 @@ def inkling2_attention_chunk(
     k: torch.Tensor,
     v: torch.Tensor,
     rel: torch.Tensor,
-    cu_q: torch.Tensor,
-    q_start_positions: torch.Tensor,
-    kv_starts: torch.Tensor,
+    cu_q: Optional[torch.Tensor],
+    q_start_positions: Optional[torch.Tensor],
+    kv_starts: Optional[torch.Tensor],
     *,
     window: Optional[int],
     scale: Optional[float] = None,
     out_dtype: torch.dtype = torch.float32,
     pack_gqa: Optional[bool] = None,
+    meta: Optional[AttentionMeta] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked prefill over contiguous K/V (forward only).
 
     Sequence ``i`` has queries ``q[cu_q[i]:cu_q[i + 1]]`` at document positions
     ``q_start_positions[i] + j``; its K/V for positions ``0 .. q_start + n - 1``
     (history and the new chunk) are the rows ``kv_starts[i] + pos`` of ``k``/``v``.
-
-    ``pack_gqa``: put the query heads of one KV head in the same tile (fewer K/V reads,
-    for decode / verify).  ``None`` picks it when sequences average at most
-    ``PACK_GQA_MAX_TOKENS_PER_SEQ`` query tokens.  Results are bitwise the same either way.
     """
-    cu = cu_q.to(dtype=torch.int32)
-    return _launch_fwd(
-        q,
-        k,
-        v,
-        rel,
-        cu[:-1],
-        q_start_positions,
-        cu[1:] - cu[:-1],
-        kv_starts,
-        None,
-        1,
-        window,
-        _scale(q.shape[-1], scale),
-        out_dtype,
-        pack_gqa,
-    )
+    if meta is None:
+        if cu_q is None or q_start_positions is None or kv_starts is None:
+            raise ValueError("pass the layout tensors or meta")
+        meta = chunk_attention_meta(
+            cu_q, q_start_positions, kv_starts, q.shape[0], _group(q, k), pack_gqa
+        )
+    elif meta.page_table is not None:
+        raise ValueError("chunk attention needs chunk_attention_meta()")
+    return _launch_fwd(q, k, v, rel, meta, window, _scale(q.shape[-1], scale), out_dtype)
 
 
 def inkling2_attention_paged(
@@ -1099,51 +1217,55 @@ def inkling2_attention_paged(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     rel: torch.Tensor,
-    cu_q: torch.Tensor,
-    q_start_positions: torch.Tensor,
-    page_table: torch.Tensor,
+    cu_q: Optional[torch.Tensor],
+    q_start_positions: Optional[torch.Tensor],
+    page_table: Optional[torch.Tensor],
     *,
     page_size: int,
     window: Optional[int],
     scale: Optional[float] = None,
     out_dtype: torch.dtype = torch.float32,
     pack_gqa: Optional[bool] = None,
+    meta: Optional[AttentionMeta] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Decode / prefill over a paged KV cache (forward only).
 
     ``k_cache``/``v_cache`` are [num_slots, Hkv, D]; position ``pos`` of sequence ``i``
-    lives in slot ``page_table[i, pos // page_size] * page_size + pos % page_size``.
-    The cache must already hold K/V for every position up to the last query.
-
-    ``pack_gqa``: put the query heads of one KV head in the same tile (fewer K/V reads,
-    for decode / verify).  ``None`` picks it when sequences average at most
-    ``PACK_GQA_MAX_TOKENS_PER_SEQ`` query tokens.  Results are bitwise the same either way.
+    lives in slot ``page_table[i, pos // page_size] * page_size + pos % page_size``
+    (``page_size`` a multiple of 64).  The cache must already hold K/V for every position
+    up to the last query.
     """
-    if page_size <= 0 or page_size % BLOCK_N:
-        raise ValueError(f"page_size must be a positive multiple of {BLOCK_N}")
-    cu = cu_q.to(dtype=torch.int32)
+    if meta is None:
+        if cu_q is None or q_start_positions is None or page_table is None:
+            raise ValueError("pass the layout tensors or meta")
+        meta = paged_attention_meta(
+            cu_q,
+            q_start_positions,
+            page_table,
+            page_size,
+            q.shape[0],
+            _group(q, k_cache),
+            pack_gqa,
+        )
+    elif meta.page_table is None:
+        raise ValueError("paged attention needs paged_attention_meta()")
     return _launch_fwd(
-        q,
-        k_cache,
-        v_cache,
-        rel,
-        cu[:-1],
-        q_start_positions,
-        cu[1:] - cu[:-1],
-        torch.zeros_like(cu[:-1]),
-        page_table,
-        page_size,
-        window,
-        _scale(q.shape[-1], scale),
-        out_dtype,
-        pack_gqa,
+        q, k_cache, v_cache, rel, meta, window, _scale(q.shape[-1], scale), out_dtype
     )
 
 
+inkling2_attention_chunk.__doc__ = (inkling2_attention_chunk.__doc__ or "") + _PACK_DOC
+inkling2_attention_paged.__doc__ = (inkling2_attention_paged.__doc__ or "") + _PACK_DOC
+
+
 __all__ = [
+    "AttentionMeta",
     "BLOCK_M",
     "BLOCK_N",
     "inkling2_attention_chunk",
     "inkling2_attention_paged",
     "inkling2_attention_varlen",
+    "chunk_attention_meta",
+    "paged_attention_meta",
+    "varlen_attention_meta",
 ]
