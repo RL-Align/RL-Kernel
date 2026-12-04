@@ -15,7 +15,11 @@ row and token count, median milliseconds (``triton.testing.do_bench``) of:
 * INK-17 O projection + residual: Triton and cuBLAS ``F.linear`` + add for
   scale at 3072 -> 2304; scalar ``_C`` vs Triton on its square 2304 -> 2304
   contract;
-* INK-32 / INK-40 logprob: unfused eager softcap + Triton logprob vs fused.
+* INK-32 / INK-40 logprob: unfused eager softcap + Triton logprob vs fused;
+* INK-32 LM head end to end (hidden -> selected logprob): the FP32-FFMA path
+  (``lm_head_logprob``), the same GEMM with the fused softcap logprob
+  (``lm_head_logprob_fused``), the fused tensor-core v2 (``lm_head_logprob_tc``)
+  and Miles-style cuBLAS FP32 logits + eager softcap + ``log_softmax``.
 
     python benchmarks/benchmark_inkling2_ws1_kernels.py --out results.json
 """
@@ -212,11 +216,43 @@ def bench_logprob(tokens: int) -> dict:
     }
 
 
+def bench_lm_head(tokens: int) -> dict:
+    from rl_engine.models.inkling2.lm_head_logprob import (
+        lm_head_logprob,
+        lm_head_logprob_fused,
+        lm_head_logprob_tc,
+    )
+
+    hidden = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16).requires_grad_()
+    weight = (torch.randn(VOCAB, HIDDEN, device="cuda") * 0.02).bfloat16().requires_grad_()
+    targets = torch.randint(0, VALID, (tokens,), device="cuda")
+    grad = torch.randn(tokens, device="cuda")
+    leaves = [hidden, weight]
+
+    def cublas():
+        logits = F.linear(hidden, weight[:VALID]).float()
+        capped = 30.0 * torch.tanh(logits / 30.0)
+        return torch.log_softmax(capped, dim=-1).gather(1, targets[:, None])[:, 0]
+
+    ffma = lambda: lm_head_logprob(hidden, weight, targets)  # noqa: E731
+    ffma_fused = lambda: lm_head_logprob_fused(  # noqa: E731
+        hidden, weight, targets, validate=False
+    )
+    tc = lambda: lm_head_logprob_tc(hidden, weight, targets, validate=False)  # noqa: E731
+    result = {}
+    for name, fn in (("ffma", ffma), ("ffma_fused", ffma_fused), ("tc", tc), ("cublas", cublas)):
+        result[f"{name}_fwd"] = _bench(fn)
+        result[f"{name}_fwd_bwd"] = _bench(_grad_run(fn, leaves, grad))
+        torch.cuda.empty_cache()
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=None)
     parser.add_argument("--tokens", default="1,64,4096,16384")
     parser.add_argument("--logprob-tokens", default="1,64,1024,4096")
+    parser.add_argument("--lm-head-tokens", default="1,64,1024,4096")
     args = parser.parse_args()
     tokens = [int(t) for t in args.tokens.split(",")]
     torch.manual_seed(0)
@@ -237,6 +273,9 @@ def main() -> None:
         torch.cuda.empty_cache()
     for t in (int(t) for t in args.logprob_tokens.split(",")):
         results["rows"][f"ink32_40_logprob/T{t}"] = bench_logprob(t)
+        torch.cuda.empty_cache()
+    for t in (int(t) for t in args.lm_head_tokens.split(",")):
+        results["rows"][f"ink32_lm_head/T{t}"] = bench_lm_head(t)
         torch.cuda.empty_cache()
     text = json.dumps(results, indent=2, sort_keys=True)
     print(text)

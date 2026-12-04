@@ -188,3 +188,87 @@ def lm_head_logprob_fused(
         raise ValueError("fused unembedding logprob needs both tensors on one CUDA device")
     raw = _UnembedFP32.apply(hidden, weight[:valid_vocab_size].bfloat16())
     return softcap_selected_logprob(raw, targets, validate=validate)
+
+
+class _TensorCoreLmHeadLogprob(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, weight, targets, real_vocab):
+        from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import lm_head_forward
+
+        hidden = hidden.contiguous()
+        weight = weight.contiguous()
+        target_1d = targets.reshape(-1).to(torch.int64).contiguous()
+        logp, lse = lm_head_forward(
+            hidden, weight, target_1d, real_vocab, LOGIT_SOFTCAP, IGNORE_INDEX
+        )
+        ctx.save_for_backward(hidden, weight, target_1d, lse)
+        ctx.real_vocab = real_vocab
+        ctx.mark_non_differentiable(lse)
+        return logp, lse
+
+    @staticmethod
+    def backward(ctx, grad_logp, grad_lse):
+        from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import lm_head_backward
+
+        hidden, weight, target_1d, lse = ctx.saved_tensors
+        if grad_logp is None:
+            return None, None, None, None
+        d_hidden, d_weight = lm_head_backward(
+            hidden,
+            weight,
+            target_1d,
+            lse,
+            grad_logp.reshape(-1).float().contiguous(),
+            ctx.real_vocab,
+            LOGIT_SOFTCAP,
+            IGNORE_INDEX,
+            need_hidden=ctx.needs_input_grad[0],
+            need_weight=ctx.needs_input_grad[1],
+        )
+        return d_hidden, d_weight, None, None
+
+
+def lm_head_logprob_tc(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    valid_vocab_size: int = VALID_VOCAB_SIZE,
+    validate: bool = True,
+    return_lse: bool = False,
+):
+    """Fused tensor-core LM head + softcap + selected logprob (strict v2 arithmetic).
+
+    ``hidden [T, H]`` BF16 and the stored ``weight [V, H]`` (BF16, or FP32
+    master weights cast to BF16) give the FP32 selected logprob of ``targets``
+    over the first ``valid_vocab_size`` columns, with ``cap * tanh(x / cap)``,
+    cap 30, and ignore index -100 (logprob 0, no gradient). The FP32 logits
+    are never materialized: 64 fixed vocabulary tiles produce per-row
+    ``(max, sumexp, target)`` partials merged in tile order. Each row's result
+    depends only on that row. The logits use BF16 tensor-core MMA, so the bits
+    differ from :func:`lm_head_logprob` (FP32 FFMA tile); the values agree to
+    FP32 GEMM rounding. ``validate=False`` skips the target check (a host
+    sync) for CUDA-graph capture. With ``return_lse`` the per-row FP32 LSE is
+    also returned (no gradient).
+    """
+    if hidden.ndim != 2 or min(hidden.shape) <= 0 or weight.ndim != 2:
+        raise ValueError("expected nonempty 2-D hidden and unembedding weight")
+    if weight.shape[1] != hidden.shape[1] or not 0 < valid_vocab_size <= weight.shape[0]:
+        raise ValueError("invalid unembedding geometry or valid vocabulary size")
+    if hidden.dtype != torch.bfloat16 or weight.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("unembedding requires BF16 hidden and BF16/FP32 weight")
+    if hidden.device != weight.device or not hidden.is_cuda:
+        raise ValueError("tensor-core LM head needs both tensors on one CUDA device")
+    if targets.shape != hidden.shape[:1] or targets.device != hidden.device:
+        raise ValueError("targets must match token count and device")
+    if targets.dtype not in (torch.int32, torch.int64):
+        raise TypeError("targets must be integer IDs")
+    if validate:
+        ignored = targets == IGNORE_INDEX
+        invalid = ((targets < 0) | (targets >= valid_vocab_size)) & ~ignored
+        if bool(invalid.any()):
+            raise ValueError("target outside valid vocabulary")
+    logp, lse = _TensorCoreLmHeadLogprob.apply(
+        hidden, weight.to(torch.bfloat16), targets, valid_vocab_size
+    )
+    return (logp, lse) if return_lse else logp

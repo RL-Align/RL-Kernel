@@ -519,3 +519,118 @@ def test_vocab_logprob_fused_matches_without_host_mask(monkeypatch):
         assert torch.equal(a, b)
     replay = _capture(lambda: vocab_logprob_fused(raw0, targets, platform="cuda", validate=False))
     assert torch.equal(replay[0], fused[0]) and torch.equal(replay[1], fused[1])
+
+
+# --------------------------------------------------------------------------- INK-32 v2 (O3)
+
+
+def _tc_case(tokens=300, vocab=201024, valid=200058, seed=110):
+    hidden = _randn(tokens, 2304, seed=seed)
+    weight = _randn(vocab, 2304, seed=seed + 1, scale=0.05)
+    targets = torch.randint(0, valid, (tokens,), device=DEV, generator=_gen(seed + 2))
+    targets[::7] = -100
+    targets[1] = valid - 1
+    return hidden, weight, targets, valid
+
+
+def test_lm_head_tc_matches_fp64_reference():
+    from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import materialized_logits
+    from rl_engine.models.inkling2.lm_head_logprob import lm_head_logprob, lm_head_logprob_tc
+
+    hidden, weight, targets, valid = _tc_case()
+    logp, lse = lm_head_logprob_tc(hidden, weight, targets, return_lse=True)
+    capped = 30.0 * torch.tanh(materialized_logits(hidden, weight[:valid]).double() / 30.0)
+    ref_lse = torch.logsumexp(capped, dim=-1)
+    safe = torch.where(targets == -100, 0, targets)
+    ref = torch.where(targets == -100, 0.0, capped.gather(1, safe[:, None])[:, 0] - ref_lse)
+    torch.testing.assert_close(lse.double(), ref_lse, atol=1e-5, rtol=0)
+    torch.testing.assert_close(logp.double(), ref, atol=1e-5, rtol=0)
+    assert torch.all(logp[targets == -100] == 0)
+    # Same contract as the FP32-FFMA INK-32 path, different GEMM rounding.
+    torch.testing.assert_close(logp, lm_head_logprob(hidden, weight, targets), atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 5, 129])
+def test_lm_head_tc_rows_are_batch_invariant(rows):
+    from rl_engine.models.inkling2.lm_head_logprob import lm_head_logprob_tc
+
+    hidden, weight, targets, _ = _tc_case()
+    picked = torch.randperm(300, generator=torch.Generator().manual_seed(rows))[:rows].to(DEV)
+
+    def run(h, t):
+        h = h.clone().requires_grad_()
+        logp, lse = lm_head_logprob_tc(h, weight, t, return_lse=True)
+        logp.backward(torch.linspace(0.5, 1.5, logp.numel(), device=DEV))
+        return logp, lse, h.grad
+
+    full = run(hidden, targets)
+    part = run(hidden[picked], targets[picked])
+    grad_full = run(hidden[picked].repeat(3, 1), targets[picked].repeat(3))
+    assert torch.equal(part[0], full[0][picked]) and torch.equal(part[1], full[1][picked])
+    assert torch.equal(part[0], grad_full[0][:rows])
+    # dH of a row depends only on the row and its own upstream gradient.
+    scale = torch.linspace(0.5, 1.5, 300, device=DEV)[picked]
+    h = hidden[picked].clone().requires_grad_()
+    lm_head_logprob_tc(h, weight, targets[picked]).backward(scale)
+    assert torch.equal(h.grad, full[2][picked])
+
+
+def test_lm_head_tc_backward_is_deterministic_and_close():
+    from rl_engine.models.inkling2.lm_head_logprob import lm_head_logprob_tc
+
+    hidden, weight, targets, valid = _tc_case(tokens=200, vocab=5000, valid=4900)
+    grad = torch.randn(200, device=DEV, generator=_gen(120))
+
+    def run():
+        h = hidden.clone().requires_grad_()
+        w = weight.clone().requires_grad_()
+        lm_head_logprob_tc(h, w, targets, valid_vocab_size=valid).backward(grad)
+        return h.grad, w.grad
+
+    first, second = run(), run()
+    assert torch.equal(first[0], second[0]) and torch.equal(first[1], second[1])
+    assert not first[1][valid:].any()
+    h = hidden.float().requires_grad_()
+    w = weight[:valid].float().requires_grad_()
+    capped = 30.0 * torch.tanh((h @ w.t()) / 30.0)
+    safe = torch.where(targets == -100, 0, targets)
+    ref = torch.log_softmax(capped, -1).gather(1, safe[:, None])[:, 0]
+    torch.where(targets == -100, 0.0, ref).backward(grad)
+    for got, want in ((first[0], h.grad), (first[1][:valid], w.grad)):
+        rel = (got.float() - want).norm() / want.norm()
+        assert rel < 5e-3, rel
+
+
+def test_lm_head_tc_graph_capture():
+    from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import lm_head_backward
+    from rl_engine.models.inkling2.lm_head_logprob import lm_head_logprob_tc
+
+    hidden, weight, targets, valid = _tc_case(tokens=64, vocab=5000, valid=4900)
+    eager = lm_head_logprob_tc(hidden, weight, targets, valid_vocab_size=valid, return_lse=True)
+    replay = _capture(
+        lambda: lm_head_logprob_tc(
+            hidden, weight, targets, valid_vocab_size=valid, validate=False, return_lse=True
+        )
+    )
+    assert torch.equal(eager[0], replay[0]) and torch.equal(eager[1], replay[1])
+    grad = torch.ones(64, device=DEV)
+
+    def backward():
+        return lm_head_backward(hidden, weight, targets, eager[1], grad, valid, 30.0, -100)
+
+    eager_grads = backward()
+    replay_grads = _capture(backward)
+    assert torch.equal(eager_grads[0], replay_grads[0])
+    assert torch.equal(eager_grads[1], replay_grads[1])
+
+
+def test_det_gemm_fp32_large_output_offsets():
+    from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_gemm
+
+    # 10800 x 200058 FP32 outputs pass 2**31 elements: int32 row offsets would wrap.
+    a = _randn(10800, 32, seed=130)
+    b = _randn(32, 200058, seed=131)
+    full = _triton_gemm(a, b, output_dtype=torch.float32)
+    tail = _triton_gemm(a[-5:].contiguous(), b, output_dtype=torch.float32)
+    assert torch.equal(full[-5:], tail)
+    del full
