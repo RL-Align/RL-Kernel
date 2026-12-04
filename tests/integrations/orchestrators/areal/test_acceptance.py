@@ -62,13 +62,13 @@ def test_both_arms_run_and_are_recorded(areal_config: Path, tmp_path: Path) -> N
         run=run,
     )
 
-    assert [mode for mode in result["modes"]] == ["off", "strict"]
+    assert list(result["arms"]) == ["off", "strict"]
     assert len(seen) == 2
     # each arm gets its own directory, so one cannot mask the other
     assert "/off/generated/" in " ".join(seen[0])
     assert "/strict/generated/" in " ".join(seen[1])
     comparison = json.loads((tmp_path / "work" / acceptance.COMPARISON_NAME).read_text())
-    assert sorted(comparison["modes"]) == ["off", "strict"]
+    assert sorted(comparison["arms"]) == ["off", "strict"]
 
 
 def test_a_summary_reports_calls_and_backends(areal_config: Path, tmp_path: Path) -> None:
@@ -84,12 +84,12 @@ def test_a_summary_reports_calls_and_backends(areal_config: Path, tmp_path: Path
 
     result = acceptance.run_arms(areal_config=areal_config, work_dir=work, script="s.py", run=run)
 
-    strict = result["modes"]["strict"]
+    strict = result["arms"]["strict"]
     assert strict["files"] == 1
     assert strict["targets"] == {"training": 1}
     assert strict["calls"] == {"training/attention": 3}
     assert strict["backends"] == {"training/attention": "rlkernel.attention"}
-    assert result["modes"]["off"]["files"] == 0
+    assert result["arms"]["off"]["files"] == 0
 
 
 def test_describe_names_the_arm_and_its_counts(areal_config: Path, tmp_path: Path) -> None:
@@ -110,3 +110,32 @@ def test_describe_names_the_arm_and_its_counts(areal_config: Path, tmp_path: Pat
 
     assert "strict:" in text and "off:" in text
     assert "rollout/ffn" in text
+
+
+def test_variants_cross_the_modes_into_one_arm_each(tmp_path: Path) -> None:
+    """The acceptance matrix is modes x scheduling variants, one directory per cell."""
+    sync = tmp_path / "sync.yaml"
+    async_ = tmp_path / "async.yaml"
+    for path in (sync, async_):
+        path.write_text(AREAL_CONFIG, encoding="utf-8")
+    seen: list[str] = []
+
+    def run(command, environment):
+        seen.append(" ".join(command))
+        return 0
+
+    result = acceptance.run_arms(
+        areal_config=sync,
+        work_dir=tmp_path / "work",
+        modes=("off", "strict"),
+        script="s.py",
+        run=run,
+        variants={"sync": sync, "async": async_},
+    )
+
+    assert list(result["arms"]) == ["off-sync", "strict-sync", "off-async", "strict-async"]
+    assert len(seen) == 4
+    for label in result["arms"]:
+        assert (tmp_path / "work" / label / "readbacks").is_dir()
+    assert result["arms"]["strict-async"]["mode"] == "strict"
+    assert result["arms"]["strict-async"]["variant"] == "async"
