@@ -50,3 +50,21 @@ Decode step (ms):
 | strict-triton | 0.010 | 0.013 | 0.030 | 0.095 | 0.180 |
 | fla-fused-recurrent | 0.046 | 0.047 | 0.048 | 0.082 | 0.150 |
 
+Roofline (FLOPs = useful recurrence work; bytes = compulsory HBM traffic; % of the attainable datasheet roof):
+
+| kernel | FLOP/byte | GFLOP/s | GB/s | bound | % of roof | % of measured copy roof |
+|---|---|---|---|---|---|---|
+| prefill strict-cuda T=32768 | 89.5 | 5260.8 | 58.8 | compute | 7.9% | 7.9% |
+| prefill strict-triton T=32768 | 89.5 | 2017.9 | 22.6 | compute | 3.0% | 3.0% |
+| prefill fla-chunk T=32768 | 89.5 | 20588.5 | 230.1 | memory | 6.9% | 7.6% |
+| prefill fla-fused-recurrent T=32768 | 89.5 | 5582.4 | 62.4 | compute | 8.3% | 8.3% |
+| fwd+bwd strict-cuda T=32768 | 123 | 3354.2 | 27.2 | compute | 5.0% | 5.0% |
+| fwd+bwd strict-triton T=32768 | 123 | 1871.9 | 15.2 | compute | 2.8% | 2.8% |
+| fwd+bwd fla-chunk T=32768 | 123 | 25134.9 | 204.0 | memory | 6.1% | 6.7% |
+| decode strict-cuda N=1 | 0.867 | 113.2 | 130.6 | memory | 3.9% | 4.3% |
+| decode strict-triton N=1 | 0.867 | 136.5 | 157.6 | memory | 4.7% | 5.2% |
+| decode fla-fused-recurrent N=1 | 0.867 | 29.9 | 34.5 | memory | 1.0% | 1.1% |
+| decode strict-cuda N=256 | 0.867 | 2262.6 | 2611.2 | memory | 77.9% | 86.1% |
+| decode strict-triton N=256 | 0.867 | 1954.9 | 2256.0 | memory | 67.3% | 74.4% |
+| decode fla-fused-recurrent N=256 | 0.867 | 2344.1 | 2705.1 | memory | 80.8% | 89.2% |
+

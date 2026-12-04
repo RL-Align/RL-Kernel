@@ -10,7 +10,8 @@ Part A compares, per stack, a *train* output (packed prefill) against a
 *rollout* output (token-by-token continuous-batch decode over a state pool) for
 identical tokens: native fla (``chunk_kda`` vs ``fused_recurrent_kda``) and the
 strict CUDA / Triton kernels (``kda_recurrent`` vs ``kda_decode_``).
-Part B times prefill, forward+backward and decode. Part C renders PNGs and a
+Part B times prefill, forward+backward and decode, and places them on a roofline.
+Part C renders PNGs and a
 markdown summary.
 
 Run from the repo root: ``PYTHONPATH=. python benchmarks/benchmark_kimi_k31_kda.py``.
@@ -31,6 +32,14 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import triton.testing  # noqa: E402
 
+from benchmarks.common.roofline import (  # noqa: E402
+    RooflinePoint,
+    device_roofs,
+    measured_copy_bandwidth,
+    plot_roofline,
+    roofline_markdown,
+    roofline_rows,
+)
 from rl_engine.contracts.operators.kda import KDAContract  # noqa: E402
 from rl_engine.ops.linear_attn.kda import kda_decode_, kda_recurrent  # noqa: E402
 from rl_engine.reference.linear_attn.kda import kda_sequence_reference  # noqa: E402
@@ -476,7 +485,64 @@ def plot_perf(perf, heads, path):
     plt.close(fig)
 
 
-def write_summary(abl, perf, heads, path):
+# Roofline work model per (token, value head), K = V = 128, bf16 I/O. FLOPs count the
+# recurrence's useful FP32 work: per token the state is decayed (VK), u = S.k (2VK),
+# S += w k^T (2VK) and o = S.qs (2VK), i.e. 7VK. The backward recomputes the forward
+# state update (5VK) and the reverse scan does about 15VK. Bytes are compulsory HBM
+# traffic only: inputs read once and outputs written once. Checkpoints and scratch are
+# excluded, because they are a design choice rather than compulsory traffic. Decode also
+# reads and writes the FP32 state.
+_TOKEN_IO = (3 * K + 2 * V) * 2 + 2  # q, k, g, v in + o out (bf16) + beta
+_BWD_IO = (3 * K + V) * 2 + 2 + V * 2 + (3 * K + V) * 2 + 2  # re-read inputs, dout, grads
+
+
+def roofline_points(perf, heads):
+    vk = V * K
+    roof = {"fla-chunk": "BF16 tensor"}
+    pts = []
+
+    def add(label, impl, ms, flops, nbytes):
+        if isinstance(ms, float):
+            pts.append(
+                RooflinePoint(label, flops, nbytes, ms / 1e3, roof.get(impl, "FP32 (CUDA cores)"))
+            )
+
+    t = str(max(int(k) for k in perf["prefill"]["strict-cuda"]))
+    for impl, s in perf["prefill"].items():
+        n = int(t) * heads
+        add(f"prefill {impl} T={t}", impl, s.get(t), 7 * vk * n, _TOKEN_IO * n)
+    for impl, s in perf["fwd_bwd"].items():
+        n = int(t) * heads
+        add(f"fwd+bwd {impl} T={t}", impl, s.get(t), 27 * vk * n, (_TOKEN_IO + _BWD_IO) * n)
+    for nb in ("1", str(max(int(k) for k in perf["decode"]["strict-cuda"]))):
+        for impl, s in perf["decode"].items():
+            n = int(nb) * heads
+            add(f"decode {impl} N={nb}", impl, s.get(nb), 7 * vk * n, (8 * vk + _TOKEN_IO) * n)
+    return pts
+
+
+def write_roofline(perf, heads, path):
+    """Plot the roofline and return its summary.md lines."""
+    roofs = device_roofs()
+    bw = measured_copy_bandwidth()
+    pts = roofline_points(perf, heads)
+    plot_roofline(
+        pts,
+        path,
+        roofs=roofs,
+        measured_bw=bw,
+        title=geom_title(heads, "KDA roofline (FLOPs = useful recurrence work)"),
+    )
+    return [
+        "Roofline (FLOPs = useful recurrence work; bytes = compulsory HBM traffic; "
+        "% of the attainable datasheet roof):",
+        "",
+        *roofline_markdown(roofline_rows(pts, roofs, bw)),
+        "",
+    ]
+
+
+def write_summary(abl, perf, heads, path, roofline_lines=()):
     L = [
         f"### Kimi-K3.1 KDA (H=HV={heads}, K=V={K}, lower_bound={LB}, "
         f"{torch.cuda.get_device_name()})",
@@ -525,6 +591,7 @@ def write_summary(abl, perf, heads, path):
                 for i, s in perf[key].items()
             ]
             L.append("")
+    L += list(roofline_lines)
     Path(path).write_text("\n".join(L) + "\n")
 
 
@@ -538,21 +605,33 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--skip-perf", action="store_true")
     ap.add_argument("--skip-ablation", action="store_true")
+    ap.add_argument(
+        "--from-json",
+        action="store_true",
+        help="re-render plots and summary from ablation.json / perf.json in --out-dir",
+    )
     args = ap.parse_args()
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     style()
     abl = perf = None
+    if args.from_json:
+        abl = json.loads((out / "ablation.json").read_text())
+        perf = json.loads((out / "perf.json").read_text())
     if not args.skip_ablation:
-        abl = run_ablation(args.heads, args.quick)
-        (out / "ablation.json").write_text(json.dumps(abl))
+        if abl is None:
+            abl = run_ablation(args.heads, args.quick)
+            (out / "ablation.json").write_text(json.dumps(abl))
         plot_consistency(abl, args.heads, out / "kda-consistency.png")
         plot_accuracy(abl, args.heads, out / "kda-accuracy.png")
+    roofline_lines = []
     if not args.skip_perf:
-        perf = run_perf(args.heads, args.quick)
-        (out / "perf.json").write_text(json.dumps(perf, indent=1))
+        if perf is None:
+            perf = run_perf(args.heads, args.quick)
+            (out / "perf.json").write_text(json.dumps(perf, indent=1))
         plot_perf(perf, args.heads, out / "kda-perf.png")
-    write_summary(abl, perf, args.heads, out / "summary.md")
+        roofline_lines = write_roofline(perf, args.heads, out / "kda-roofline.png")
+    write_summary(abl, perf, args.heads, out / "summary.md", roofline_lines)
     print(f"wrote results to {out}")
 
 
