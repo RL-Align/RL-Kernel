@@ -334,3 +334,20 @@ def test_tile_shape_does_not_change_bits_on_sm100(block_n, block_k):
         num_stages=3,
     )
     assert torch.equal(out, pinned)
+
+
+def test_sm90_code_path_gives_the_same_bits(monkeypatch):
+    """Run the SM90 branch (index_select gather, 8 warps, no warp specialisation)
+    on this GPU; forward and backward must match the default branch bit for bit."""
+    from rl_engine.backends.shared.triton.moe import inkling2_moe as kernels
+
+    x, w13, w2, ids = _make(**REAL, tokens=384, seed=29)
+    weights = torch.rand(ids.shape, device=DEV)
+    gate = w13[0, 0, :128].contiguous()
+    default = _run_backward(x, ids, w13, w2, weights)
+    logits = moe.router_gate_logits(x, gate)
+    monkeypatch.setattr(kernels, "_arch_major", lambda device_index: 9)
+    sm90 = _run_backward(x, ids, w13, w2, weights)
+    for a, b in zip(default, sm90, strict=True):
+        assert torch.equal(a, b)
+    assert torch.equal(moe.router_gate_logits(x, gate), logits)

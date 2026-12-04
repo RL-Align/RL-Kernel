@@ -14,7 +14,9 @@ program owns one ``[BLOCK_N, BLOCK_K]`` output tile and walks that expert's
 rows from first to last in ``BLOCK_R`` chunks.  No atomics, so two runs on the
 same inputs give identical bits.
 
-Kernels (TMA tensor descriptors, tcgen05/wgmma via ``tl.dot``; SM90+):
+Kernels (TMA tensor descriptors, tcgen05/wgmma via ``tl.dot``; SM90+).
+Tuned and verified on SM100 (B200).  On SM90 the same tiles run with 8 warps,
+without warp specialisation, and the token gather is an ``index_select``.
 
 * ``grouped_gemm``: ``Y[r] = X[src(r)] @ B[e(r)]`` for ``B = W^T`` (``"nk"``
   weights, the forward) or ``B = W`` (``"kn"``, the input gradient).
@@ -52,10 +54,15 @@ BLOCK_M = 128
 BLOCK_N = 256
 # The hi/mid/lo split (FP32 left operand, backward only) needs three
 # accumulating MMAs per step and does not fit BLOCK_N=256 in tensor memory.
+# FP32 output (the router forward, N = 128) does not fit BLOCK_N=256 in SM90
+# shared memory.  Both use BLOCK_N=128, chosen by dtype, never by row count.
 SPLIT_BLOCK_N = 128
 BLOCK_K = 64
 GROUP_M = 8
 GEMM_NUM_WARPS = 4
+# SM90 keeps the MMA accumulator in registers: with 4 warps the 128x256 tile
+# spills (ptxas, sm_90a), with 8 warps it does not.  Same tiles, same K order.
+SM90_NUM_WARPS = 8
 GEMM_NUM_STAGES = 4
 WGRAD_BLOCK_N = 128
 WGRAD_BLOCK_K = 256
@@ -70,7 +77,8 @@ ARITHMETIC_CONTRACT = (
     "bf16-mma-fp32-acc-sequential-k,no-splitk,no-autotune,"
     f"gemm-bm{BLOCK_M}-bn{BLOCK_N}-bk{BLOCK_K};"
     "gate_up=round-bf16,act-fp32(aten-op-order);"
-    f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R}"
+    f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R};"
+    "fp32-out-or-split=bn128;sm90=warps8,gather-via-index_select"
 )
 
 
@@ -82,6 +90,22 @@ def _require_triton() -> None:
 @functools.lru_cache(maxsize=None)
 def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.lru_cache(maxsize=None)
+def _arch_major(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
+
+
+def _is_sm100(device: torch.device) -> bool:
+    # TMA gather (``tile::gather4``) and Triton's automatic warp specialisation
+    # need SM100.  On SM90 the gather becomes ``index_select`` + a plain TMA
+    # load: every output row still does the same arithmetic on the same row.
+    return _arch_major(device.index or 0) >= 10
+
+
+def _num_warps(device: torch.device, sm100_warps: int) -> int:
+    return sm100_warps if _is_sm100(device) else SM90_NUM_WARPS
 
 
 if _TRITON_AVAILABLE:
@@ -445,7 +469,8 @@ def grouped_gemm(
     if weight.ndim != 3 or not weight.is_contiguous() or not x.is_contiguous():
         raise ValueError("grouped_gemm needs a contiguous 2-D x and 3-D weight")
     split = x.dtype == torch.float32 and weight.dtype != torch.float32
-    block_n = SPLIT_BLOCK_N if split else BLOCK_N
+    out_dtype = out_dtype or weight.dtype
+    block_n = SPLIT_BLOCK_N if split or out_dtype == torch.float32 else BLOCK_N
     if weight_layout == "nk":
         _, n_size, k_size = weight.shape
         w_block = [1, block_n, BLOCK_K]
@@ -458,10 +483,14 @@ def grouped_gemm(
         raise ValueError("x width does not match the weight reduction dimension")
     if not split and x.dtype != weight.dtype:
         raise TypeError("grouped_gemm operands must share dtype (or FP32 x with BF16 W)")
-    out = torch.empty((num_rows, n_size), device=x.device, dtype=out_dtype or weight.dtype)
+    out = torch.empty((num_rows, n_size), device=x.device, dtype=out_dtype)
     if num_rows == 0:
         return out
     dense = schedule is None
+    sm100 = _is_sm100(x.device)
+    if row_index is not None and not sm100:
+        x = x.index_select(0, row_index)
+        row_index = None
     if row_index is not None:
         x_desc = TensorDescriptor.from_tensor(x, [1, BLOCK_K])
     else:
@@ -485,13 +514,13 @@ def grouped_gemm(
         SPLIT_A=split,
         # The hi/mid/lo split rewrites the operand in registers; the compiler's
         # warp specialisation only handles operands that stay in TMA buffers.
-        WARP_SPEC=not split,
+        WARP_SPEC=sm100 and not split,
         NUM_SMS=num_sms,
         BLOCK_M=BLOCK_M,
         BLOCK_N=block_n,
         BLOCK_K=BLOCK_K,
         GROUP_M=GROUP_M,
-        num_warps=GEMM_NUM_WARPS,
+        num_warps=_num_warps(x.device, GEMM_NUM_WARPS),
         num_stages=GEMM_NUM_STAGES,
     )
     return out
@@ -607,6 +636,9 @@ def grouped_wgrad(
         return dw.zero_()
     split = dy.dtype == torch.float32 and x.dtype != torch.float32
     block_k = WGRAD_SPLIT_BLOCK_K if split else WGRAD_BLOCK_K
+    if row_index is not None and not _is_sm100(x.device):
+        x = x.index_select(0, row_index)
+        row_index = None
     dy_desc = TensorDescriptor.from_tensor(dy, [WGRAD_BLOCK_R, WGRAD_BLOCK_N])
     if row_index is not None:
         x_desc = TensorDescriptor.from_tensor(x, [1, block_k])
@@ -633,7 +665,7 @@ def grouped_wgrad(
         BLOCK_N=WGRAD_BLOCK_N,
         BLOCK_K=block_k,
         BLOCK_R=WGRAD_BLOCK_R,
-        num_warps=WGRAD_NUM_WARPS,
+        num_warps=_num_warps(dy.device, WGRAD_NUM_WARPS),
         num_stages=WGRAD_NUM_STAGES,
     )
     return dw
