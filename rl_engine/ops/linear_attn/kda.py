@@ -53,7 +53,9 @@ def _gate_mode_id(contract: KDAContract) -> int:
 
 
 def _ckpt_offsets(boundaries: tuple[int, ...], interval: int, device) -> tuple[torch.Tensor, int]:
-    counts = [(end - start + interval - 1) // interval for start, end in zip(boundaries, boundaries[1:])]
+    counts = [
+        (end - start + interval - 1) // interval for start, end in zip(boundaries, boundaries[1:])
+    ]
     offsets, total = [], 0
     for c in counts:
         offsets.append(total)

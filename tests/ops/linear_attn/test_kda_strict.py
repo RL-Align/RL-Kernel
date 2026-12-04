@@ -196,7 +196,9 @@ def test_batch_invariance_neighbours_and_order(impl):
         assert torch.equal(kda_recurrent(**alone, contract=contract, impl=impl),
                            o_all[cu[n] : cu[n + 1]])  # fmt: skip
     # Reversed packing order.
-    perm = torch.cat([torch.arange(cu[2], cu[3]), torch.arange(cu[1], cu[2]), torch.arange(0, cu[1])])
+    perm = torch.cat(
+        [torch.arange(cu[2], cu[3]), torch.arange(cu[1], cu[2]), torch.arange(0, cu[1])]
+    )
     rev = {k: (v[perm.to(DEV)] if k in ("q", "k", "v", "g", "beta") else v) for k, v in x.items()}
     rev["cu_seqlens"] = torch.tensor([0, 128, 133, 433])
     o_rev = kda_recurrent(**rev, contract=contract, impl=impl)
@@ -242,7 +244,9 @@ def test_backward_matches_fp64_autograd(impl, gate):
     x = _inputs(contract, [70, 0, 45], dtype=torch.float32, seed=2)
     h0 = torch.randn(3, 4, 128, 128, device=DEV) * 0.05
     grads, do, dht = _grads(impl, contract, x, h0=h0)
-    ref_leaves = {k: v.detach().double().requires_grad_() for k, v in x.items() if k != "cu_seqlens"}
+    ref_leaves = {
+        k: v.detach().double().requires_grad_() for k, v in x.items() if k != "cu_seqlens"
+    }
     h0r = h0.double().requires_grad_()
     ref = _fp64_reference_grads(contract, ref_leaves, h0r, x["cu_seqlens"], do, dht)
     for name, value in grads.items():
@@ -300,7 +304,9 @@ def test_backward_per_token_grads_are_batch_invariant(impl):
     x = _inputs(contract, [120, 33], seed=8)
     packed, do, _ = _grads(impl, contract, x)
     alone_x = _slice_tokens(x, slice(120, 153), 33)
-    leaves = {k: v.detach().clone().requires_grad_() for k, v in alone_x.items() if k != "cu_seqlens"}
+    leaves = {
+        k: v.detach().clone().requires_grad_() for k, v in alone_x.items() if k != "cu_seqlens"
+    }
     o, ht = kda_recurrent(**leaves, cu_seqlens=alone_x["cu_seqlens"], contract=contract,
                           impl=impl, output_final_state=True)  # fmt: skip
     gen = torch.Generator(device=DEV).manual_seed(11)

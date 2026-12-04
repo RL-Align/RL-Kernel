@@ -203,8 +203,13 @@ def logprob_probe(a, b, seed=123):
 
     la, lb = lp(a), lp(b)
     d = (la - lb).abs()
-    return dict(mismatched_tokens=int((la != lb).sum().item()), num_tokens=T, max_abs=d.max().item(),
-                mean_abs=d.mean().item(), per_token_abs=d.tolist())  # fmt: skip
+    return dict(
+        mismatched_tokens=int((la != lb).sum().item()),
+        num_tokens=T,
+        max_abs=d.max().item(),
+        mean_abs=d.mean().item(),
+        per_token_abs=d.tolist(),
+    )
 
 
 def batch_invariance(x, lengths, contract, seq=2):
@@ -239,8 +244,11 @@ def run_ablation(heads, quick):
             entry["token_bin_head_max_abs"] = binned_head_matrix(tr, ro)
         res["stacks"][name] = entry
         res["accuracy_rel_l2_vs_fp64"][name] = dict(train=rel_l2(tr, ref), rollout=rel_l2(ro, ref))
-        print(f"  {name}: mismatch={entry['mismatch_fraction']:.3e} max={entry['max_abs']:.3e} "
-              f"lp_mismatch_tokens={entry['logprob_probe']['mismatched_tokens']}", flush=True)
+        print(
+            f"  {name}: mismatch={entry['mismatch_fraction']:.3e} max={entry['max_abs']:.3e} "
+            f"lp_mismatch_tokens={entry['logprob_probe']['mismatched_tokens']}",
+            flush=True,
+        )
     res["batch_invariance"] = batch_invariance(x, lengths, contract)
     return res
 
@@ -276,7 +284,10 @@ def run_perf(heads, quick):
     for T in Ts:
         x = packed_x(heads, T)
         print(f"[perf] T={T}", flush=True)
-        fns = {f"strict-{i}": (lambda i=i: kda_recurrent(**x, contract=contract, impl=i)) for i in IMPLS}
+        fns = {
+            f"strict-{i}": (lambda i=i: kda_recurrent(**x, contract=contract, impl=i))
+            for i in IMPLS
+        }
         fns["fla-chunk"] = lambda: native_train(x)
         fns["fla-fused-recurrent"] = lambda: native_prefill_recurrent(x)
         for name, fn in fns.items():
@@ -353,12 +364,19 @@ def plot_consistency(abl, heads, path):
     fig, axs = plt.subplots(2, 2, figsize=(13, 9))
     ax = axs[0, 0]
     vals = [st[n]["mismatch_fraction"] for n in names]
-    bars = ax.bar(range(len(names)), [max(v, 1e-12) for v in vals], color=[COLORS[n] for n in names])
+    bars = ax.bar(
+        range(len(names)), [max(v, 1e-12) for v in vals], color=[COLORS[n] for n in names]
+    )
     ax.set_yscale("log")
     ax.set_xticks(range(len(names)), names, rotation=15)
     for b, v in zip(bars, vals):
-        ax.annotate(f"{v:.3e}" if v else "0", (b.get_x() + b.get_width() / 2, b.get_height()),
-                    ha="center", va="bottom", fontsize=9)
+        ax.annotate(
+            f"{v:.3e}" if v else "0",
+            (b.get_x() + b.get_width() / 2, b.get_height()),
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
     ax.set_ylabel("mismatched output elements (fraction)")
     ax.set_title("(a) train vs rollout: bitwise-mismatched elements")
 
@@ -387,7 +405,10 @@ def plot_consistency(abl, heads, path):
     ax.set_title("(c) native stack: max |train - rollout| per token bin x head")
 
     ax = axs[1, 1]
-    lp = {n: np.array(st[n]["logprob_probe"]["per_token_abs"]) for n in ("native", "strict-cuda", "strict-triton")}
+    lp = {
+        n: np.array(st[n]["logprob_probe"]["per_token_abs"])
+        for n in ("native", "strict-cuda", "strict-triton")
+    }
     fl = floor_of(list(lp.values()))
     for n, y in lp.items():
         draw_floor_series(ax, n, y, fl, COLORS[n])
@@ -396,9 +417,12 @@ def plot_consistency(abl, heads, path):
     ax.set_ylabel("|logp_train - logp_rollout|")
     ax.legend(fontsize=8)
     cnt = ", ".join(f"{n.split('-')[-1]}={st[n]['logprob_probe']['mismatched_tokens']}" for n in lp)
-    ax.set_title(f"(d) toy selected-token logprob diff; mismatched tokens/{st['native']['logprob_probe']['num_tokens']}: {cnt}")
+    n_tok = st["native"]["logprob_probe"]["num_tokens"]
+    ax.set_title(f"(d) toy selected-token logprob diff; mismatched tokens/{n_tok}: {cnt}")
     ax.title.set_fontsize(8)
-    fig.suptitle(geom_title(heads, "KDA train (packed prefill) vs rollout (token decode) consistency"))
+    fig.suptitle(
+        geom_title(heads, "KDA train (packed prefill) vs rollout (token decode) consistency")
+    )
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -415,12 +439,16 @@ def plot_accuracy(abl, heads, path):
         bars = ax.bar(xs + (j - 0.5) * w, ys, w, label=role, hatch=hatch,
                       color=[COLORS[n] for n in names], edgecolor="white")  # fmt: skip
         for b, y in zip(bars, ys):
-            ax.annotate(f"{y:.1e}", (b.get_x() + b.get_width() / 2, y), ha="center", va="bottom", fontsize=7)
+            ax.annotate(
+                f"{y:.1e}", (b.get_x() + b.get_width() / 2, y), ha="center", va="bottom", fontsize=7
+            )
     ax.set_yscale("log")
     ax.set_xticks(xs, names, rotation=15)
     ax.set_ylabel("relative L2 error vs FP64 reference")
     ax.legend()
-    ax.set_title(geom_title(heads, "KDA output accuracy vs FP64 reference (bf16 outputs)"), fontsize=10)
+    ax.set_title(
+        geom_title(heads, "KDA output accuracy vs FP64 reference (bf16 outputs)"), fontsize=10
+    )
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -449,27 +477,53 @@ def plot_perf(perf, heads, path):
 
 
 def write_summary(abl, perf, heads, path):
-    L = [f"### Kimi-K3.1 KDA (H=HV={heads}, K=V={K}, lower_bound={LB}, {torch.cuda.get_device_name()})", ""]
+    L = [
+        f"### Kimi-K3.1 KDA (H=HV={heads}, K=V={K}, lower_bound={LB}, "
+        f"{torch.cuda.get_device_name()})",
+        "",
+    ]
     if abl:
         L += [f"Train-vs-rollout consistency (lengths {abl['lengths']}):", "",
-              "| stack | mismatched elems | max abs diff | logprob mismatched tokens | max logprob diff | rel L2 train / rollout vs FP64 |",
+              "| stack | mismatched elems | max abs diff | logprob mismatched tokens "
+              "| max logprob diff | rel L2 train / rollout vs FP64 |",
               "|---|---|---|---|---|---|"]  # fmt: skip
         for n, s in abl["stacks"].items():
             a, lp = abl["accuracy_rel_l2_vs_fp64"][n], s["logprob_probe"]
             L.append(f"| {n} | {s['mismatch_fraction']:.3e} | {s['max_abs']:.3e} | "
                      f"{lp['mismatched_tokens']}/{lp['num_tokens']} | {lp['max_abs']:.3e} | "
                      f"{a['train']:.2e} / {a['rollout']:.2e} |")  # fmt: skip
-        L += ["", "Batch invariance (sequence #2 alone vs packed):", "", "| stack | mismatch fraction | max abs |", "|---|---|---|"]
-        L += [f"| {n} | {b['mismatch_fraction']:.3e} | {b['max_abs']:.3e} |" for n, b in abl["batch_invariance"].items()]
+        L += [
+            "",
+            "Batch invariance (sequence #2 alone vs packed):",
+            "",
+            "| stack | mismatch fraction | max abs |",
+            "|---|---|---|",
+        ]
+        L += [
+            f"| {n} | {b['mismatch_fraction']:.3e} | {b['max_abs']:.3e} |"
+            for n, b in abl["batch_invariance"].items()
+        ]
         L.append("")
     if perf:
         fmt = lambda v: f"{v:.3f}" if isinstance(v, float) else str(v)  # noqa: E731
-        for key, title in (("prefill", "Prefill forward (ms)"), ("fwd_bwd", "Forward+backward (ms)"),
-                           ("fwd_bwd_peak_mem_mb", "Forward+backward peak memory delta (MiB)"),
-                           ("decode", "Decode step (ms)")):  # fmt: skip
+        tables = (
+            ("prefill", "Prefill forward (ms)"),
+            ("fwd_bwd", "Forward+backward (ms)"),
+            ("fwd_bwd_peak_mem_mb", "Forward+backward peak memory delta (MiB)"),
+            ("decode", "Decode step (ms)"),
+        )
+        for key, title in tables:
             keys = sorted({int(k) for s in perf[key].values() for k in s})
-            L += [f"{title}:", "", "| impl | " + " | ".join(map(str, keys)) + " |", "|---" * (len(keys) + 1) + "|"]
-            L += [f"| {i} | " + " | ".join(fmt(s.get(str(k), "-")) for k in keys) + " |" for i, s in perf[key].items()]
+            L += [
+                f"{title}:",
+                "",
+                "| impl | " + " | ".join(map(str, keys)) + " |",
+                "|---" * (len(keys) + 1) + "|",
+            ]
+            L += [
+                f"| {i} | " + " | ".join(fmt(s.get(str(k), "-")) for k in keys) + " |"
+                for i, s in perf[key].items()
+            ]
             L.append("")
     Path(path).write_text("\n".join(L) + "\n")
 
