@@ -16,11 +16,23 @@ already mirrors ``_layer`` / ``_run``.
 If the strict model package is not importable, ``bind_layers`` leaves the
 module alone and reports the group as native, which the visit evidence then
 records as a fallback.
+
+``ARITH=v3`` fuses every RMSNorm into the AttnRes read or the message gate
+(``StrictInkling2Model._layer_v3``), so the Miles composition can no longer run
+unchanged: under v3 the blocks become ``StrictInkling2BlockV3`` (the ``_layer_v3``
+composition over the Miles submodules), the final norm ``StrictOutputNormV3``
+(fused output read, inside the norm's own call so FSDP2 unshards its weight) and
+the loop queries ``StrictLoopQueries`` (the four messages in one read). The model
+forward is ``StrictInkling2Model._forward_v3``. Both replaced Miles forwards are
+pinned by source hash (:data:`MILES_FORWARD_SHA256`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import inspect
+import textwrap
 from types import SimpleNamespace
 from typing import Any
 
@@ -36,6 +48,16 @@ from torch.distributed.tensor import DTensor
 from torchtitan.models.common.moe import MoE, RoutedExperts
 
 STRICT_PACKAGE = "rl_engine.models.inkling2.strict"
+# sha256 of the dedented source of the Miles forwards that ARITH=v3 replaces (Miles 1e1d3fe8);
+# a different Miles fails the v3 build instead of silently diverging from its composition
+MILES_FORWARD_SHA256 = {
+    "Inkling2Block.forward": "e2c6832ab2b81741248dd0f1ad2c5098acb2537625669521f0df70fc009eb5b6",
+    "Inkling2Block._attention_inputs": (
+        "50cbb1ac1268e6880bdb48df78552383d9d125eec11e3c49c900993c2f99d4c6"
+    ),
+    "Inkling2Model.forward": "13eaf05a40906ca91a86cfcd98959dddd467e59b556a1f2443a5889fee55acd8",
+    "LoopQueries.forward": "958165d46a138d6e7badb603927d402674dc4aabdf1d863495a7eb88df2351f1",
+}
 LAYOUT_ATTR = "_rlk_strict_layout"
 _V_NORM_EPS = 1e-6
 
@@ -163,6 +185,10 @@ def _conv(x, positions, kernel, *, dynamic=None, heads=1):
 
 class StrictRMSNorm(Inkling2RMSNorm):
     def forward(self, x: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        if _Strict.arith == "v3":  # every v3 RMSNorm is the fixed pair tree (embed norm here)
+            return _Strict.model.rmsnorm_tree(
+                x, _local(self.weight), eps=self.eps, out_dtype=out_dtype
+            )
         return _Strict.ops.rmsnorm(x, _local(self.weight), self.eps, out_dtype)
 
 
@@ -216,7 +242,10 @@ class StrictAttention(Inkling2Attention):
             output_scale=tau,
         )
         k = ops.l2_clip(k.view(n, Hkv, Dh), threshold=self.k_l2_clip.threshold)
-        v = ops.rmsnorm(v.view(n, Hkv, Dh), None, _V_NORM_EPS)
+        if _Strict.arith == "v3":
+            v = _Strict.model.rmsnorm_tree(v.view(n, Hkv, Dh), None, eps=_V_NORM_EPS)
+        else:
+            v = ops.rmsnorm(v.view(n, Hkv, Dh), None, _V_NORM_EPS)
         r = ops.l2_clip(
             r.view(n, H, self.d_rel),
             threshold=self.rel_l2_clip.threshold,
@@ -370,6 +399,166 @@ def _grouped_experts_triton(rows, w13, w2, tokens_per_local_expert, act):
     return mt.grouped_down(hidden, _bf16(w2), offsets, schedule=schedule)
 
 
+# ------------------------------------------------------------------ ARITH v3 ---
+
+
+def _gate(controller) -> Any:
+    return _Strict.model.GateWeights(
+        _bf16(controller.down_weight),
+        _bf16(controller.gain_weight),
+        _bf16(controller.forget_weight),
+    )
+
+
+class StrictLoopQueries(miles_model.LoopQueries):
+    """``module=None`` (v3): the four messages of a core visit in one multi-query read.
+
+    Order as ``StrictInkling2Model._loop_messages``: Q[2c], KV[2c], KV[2c+1], Q[2c+1]
+    (Miles' attn, k, v, mlp). Read inside this module's call, where FSDP2 has the
+    queries unsharded.
+    """
+
+    def forward(self, bank, core_index, module=None):
+        if module is not None:
+            return super().forward(bank, core_index, module)
+        c = 2 * core_index
+        queries = [self.queries[c], self.kv_queries[c], self.kv_queries[c + 1], self.queries[c + 1]]
+        mixes = _Strict.model.block_attention_residual_multi(bank, None, queries)
+        return dict(zip(("attn", "k", "v", "mlp"), mixes, strict=True))
+
+
+class StrictOutputNormV3(Inkling2RMSNorm):
+    """v3 final norm: the output AttnRes read with the norm fused (``_run``'s attn_res.output)."""
+
+    def forward(self, blocks, partial, query):  # type: ignore[override]
+        (hidden,) = _Strict.model.block_attention_residual_multi(
+            blocks,
+            partial,
+            [query],
+            rmsnorm=True,
+            rmsnorm_weights=[_local(self.weight)],
+            rmsnorm_eps=self.eps,
+        )
+        return hidden
+
+
+class StrictInkling2BlockV3(miles_model.Inkling2Block):
+    """``StrictInkling2Model._layer_v3`` over the Miles submodules (already strict-bound).
+
+    Attention, its short conv, the MoE and the MLP short conv are the bound Miles
+    modules; the residual update is Miles' own (bit-identical to
+    ``update_block_residual_strict``, as under v1/v2).
+    """
+
+    def forward(self, blocks, partial, docs, messages=None):
+        m = _Strict.model
+        multi, blend = m.block_attention_residual_multi, m.blend_rmsnorm
+        if self.is_local:
+            eps = self.attn_norm.eps
+            norms = [_local(self.attn_norm.weight)] * 3
+        else:
+            eps = self.q_input_norm.eps
+            norms = [
+                _local(n.weight) for n in (self.q_input_norm, self.k_input_norm, self.v_input_norm)
+            ]
+        msgs = None
+        if messages is not None:
+            loop_queries, bank, core_index = messages
+            msgs = loop_queries(bank, core_index, None)
+        if not blocks and (msgs is not None or not self.is_local):
+            raise RuntimeError("v3: only the first (local) layer runs without blocks")
+        if msgs is None:
+            if not blocks:  # layer 0: the raw partial, normalized
+                q_in = k_in = v_in = m.rmsnorm_tree(partial, norms[0], eps=eps)
+            elif self.is_local:
+                (normed,) = multi(
+                    blocks,
+                    partial,
+                    [self.attn_query()],
+                    rmsnorm=True,
+                    rmsnorm_weights=[norms[0]],
+                    rmsnorm_eps=eps,
+                )
+                q_in = k_in = v_in = normed
+            else:
+                query = self.attn_query()
+                q_in, k_in, v_in = multi(
+                    blocks,
+                    partial,
+                    [query[0], query[1], query[2]],
+                    rmsnorm=True,
+                    rmsnorm_weights=norms,
+                    rmsnorm_eps=eps,
+                )
+        else:
+            query = self.attn_query()
+            if self.is_local:
+                (mix,) = multi(blocks, partial, [query])
+                streams = [mix, mix, mix]
+            else:
+                streams = multi(blocks, partial, [query[0], query[1], query[2]])
+            q_in, k_in, v_in = (
+                blend(stream, msgs[name], _gate(self.controllers[name]), weight, eps=eps)
+                for name, stream, weight in zip(("attn", "k", "v"), streams, norms, strict=True)
+            )
+        attention = self.attn_sconv(self.attn(q_in, k_in, v_in, docs), docs.positions)
+
+        if self.is_block_boundary:
+            sources, last, addend = [*blocks, partial], attention, None
+        else:
+            sources, last, addend = blocks, partial, attention
+        mlp_norm = _local(self.mlp_norm.weight)
+        if msgs is None:
+            (moe_in,) = multi(
+                sources,
+                last,
+                [self.mlp_query()],
+                partial_addend=addend,
+                rmsnorm=True,
+                rmsnorm_weights=[mlp_norm],
+                rmsnorm_eps=self.mlp_norm.eps,
+            )
+        else:
+            (mix,) = multi(sources, last, [self.mlp_query()], partial_addend=addend)
+            moe_in = blend(
+                mix, msgs["mlp"], _gate(self.controllers["mlp"]), mlp_norm, eps=self.mlp_norm.eps
+            )
+        mlp = self.mlp_sconv(self.feed_forward(moe_in), docs.positions)
+
+        if self.is_block_boundary:
+            return [*blocks, partial], (attention.float() + mlp.float()).to(partial.dtype)
+        return blocks, (partial.float() + attention.float() + mlp.float()).to(partial.dtype)
+
+
+def miles_forward_sha256() -> dict[str, str]:
+    """The dedented source hashes of the Miles forwards v3 replaces, in this process."""
+    fns = {
+        "Inkling2Block.forward": miles_model.Inkling2Block.forward,
+        "Inkling2Block._attention_inputs": miles_model.Inkling2Block._attention_inputs,
+        "Inkling2Model.forward": miles_model.Inkling2Model.forward,
+        "LoopQueries.forward": miles_model.LoopQueries.forward,
+    }
+    return {
+        name: hashlib.sha256(textwrap.dedent(inspect.getsource(fn)).encode()).hexdigest()
+        for name, fn in fns.items()
+    }
+
+
+def _bind_v3(model) -> None:
+    got = miles_forward_sha256()
+    if got != MILES_FORWARD_SHA256:
+        changed = sorted(k for k in got if got[k] != MILES_FORWARD_SHA256.get(k))
+        raise RuntimeError(f"ARITH=v3: Miles forwards differ from the pinned ones: {changed}")
+    for module in model.modules():
+        if type(module) is miles_model.Inkling2Block:
+            module.__class__ = StrictInkling2BlockV3
+        elif type(module) is miles_model.LoopQueries:
+            module.__class__ = StrictLoopQueries
+    if type(model.norm) is not StrictRMSNorm:
+        raise RuntimeError("ARITH=v3: the final norm is not the bound strict RMSNorm")
+    model.norm.__class__ = StrictOutputNormV3
+
+
 _SWAPS = (
     (Inkling2RMSNorm, StrictRMSNorm, ("norm",)),
     (ShortConv, StrictShortConv, ("short_conv",)),
@@ -430,6 +619,8 @@ def bind_layers(model, hf_config, *, backends: dict) -> dict[str, str]:
     # the exact functions forward_full calls (the fused *_strict drop-ins in newer packages)
     _Strict.model = importlib.import_module(STRICT_PACKAGE + ".model")
     miles_model.block_attn_res = _Strict.model.block_attention_residual
+    if backends["arith"] == "v3":
+        _bind_v3(model)
     ids = {
         "norm": "rl_engine.strict.ops.rmsnorm",
         "attn_res": _qualname(_Strict.model.block_attention_residual),
@@ -443,5 +634,10 @@ def bind_layers(model, hf_config, *, backends: dict) -> dict[str, str]:
         "experts": experts,
         "expert_merge": "rl_engine.strict.moe.combine_expert_rows",
     }
+    if backends["arith"] == "v3":
+        m = _Strict.model
+        ids["norm"] = _qualname(m.rmsnorm_tree)
+        ids["attn_res"] = _qualname(m.block_attention_residual_multi) + "[rmsnorm fused]"
+        ids["message_controller"] = _qualname(m.blend_rmsnorm)
     groups.update(ids)
     return groups

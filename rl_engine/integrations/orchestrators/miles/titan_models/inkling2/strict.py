@@ -211,6 +211,36 @@ class StrictInkling2Model(Inkling2Model):
             dim=int(self.lm_head.weight.shape[1]),
         )
 
+    def _forward_v3(self, tokens, positions):
+        """Miles' ``Inkling2Model.forward`` (pinned by ``strict_layers.MILES_FORWARD_SHA256``)
+        with the output read and final norm fused (``StrictOutputNormV3``); returns the hidden
+        rows (``_skip_lm_head``)."""
+        from miles.backends.torchtitan_utils.models.inkling2.layers import PackedDocs
+
+        assert (
+            positions is not None and positions.ndim == 1
+        ), "Inkling2 trains on one packed sequence"
+        docs = PackedDocs.build(
+            positions, n_floor=self.log_scaling_n_floor, alpha=self.log_scaling_alpha
+        )
+        partial = self.embed_norm(self.tok_embeddings(tokens))
+        blocks: list[torch.Tensor] = []
+        layers = list(self.layers.values())
+        for layer in layers[: self.core.start]:
+            blocks, partial = self._run_layer(layer, blocks, partial, docs)
+        prelude_blocks, prelude_partial = list(blocks), partial
+        for pass_idx in range(self.num_passes):
+            bank = None
+            if pass_idx:
+                bank = [*blocks[len(prelude_blocks) + 1 :], partial]
+                blocks, partial = list(prelude_blocks), prelude_partial
+            for core_index, layer in enumerate(layers[self.core.start : self.core.stop]):
+                messages = None if bank is None else (self.loop_queries, bank, core_index)
+                blocks, partial = self._run_layer(layer, blocks, partial, docs, messages)
+        for layer in layers[self.core.stop :]:
+            blocks, partial = self._run_layer(layer, blocks, partial, docs)
+        return self.norm(blocks, partial, self.output_query())
+
     def _topology_once(self, device: torch.device) -> dict:
         if self._topology is None:
             groups = {"world": dist.group.WORLD if dist.is_initialized() else None}
@@ -236,7 +266,10 @@ class StrictInkling2Model(Inkling2Model):
     def forward(self, tokens, positions=None, attention_metadata=None, **kwargs):
         self._evidence = VisitEvidence(self._topology_once(tokens.device))
         try:
-            out = super().forward(tokens, positions, attention_metadata, **kwargs)
+            if _FUSED_HEAD:
+                out = self._forward_v3(tokens, positions)
+            else:
+                out = super().forward(tokens, positions, attention_metadata, **kwargs)
             report = self._evidence.report()
         finally:
             self._evidence = None
