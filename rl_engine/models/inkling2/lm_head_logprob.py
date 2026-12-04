@@ -105,3 +105,86 @@ def lm_head_logprob(
         raise ValueError("unembedding tensors must share a CPU or CUDA/ROCm device")
     raw = _UnembedFP32.apply(hidden, weight[:valid_vocab_size].bfloat16())
     return selected_logprob(softcap_valid_logits(raw, valid_vocab_size=valid_vocab_size), targets)
+
+
+class _SoftcapSelectedLogprob(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, raw_logits, targets, cap):
+        from rl_engine.backends.shared.triton.inkling2_ws1.softcap_logprob import (
+            softcap_logp_forward,
+        )
+
+        raw = raw_logits.contiguous()
+        target_1d = targets.reshape(-1).to(torch.int64).contiguous()
+        output, lse = softcap_logp_forward(raw, target_1d, cap, IGNORE_INDEX)
+        ctx.save_for_backward(raw, target_1d, lse)
+        ctx.cap = cap
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from rl_engine.backends.shared.triton.inkling2_ws1.softcap_logprob import (
+            softcap_logp_backward,
+        )
+
+        raw, target_1d, lse = ctx.saved_tensors
+        grad = softcap_logp_backward(
+            raw,
+            target_1d,
+            lse,
+            grad_output.reshape(-1).contiguous().float(),
+            ctx.cap,
+            IGNORE_INDEX,
+        )
+        return grad, None, None
+
+
+def softcap_selected_logprob(
+    raw_logits: torch.Tensor, targets: torch.Tensor, *, validate: bool = True
+) -> torch.Tensor:
+    """Fused ``selected_logprob(softcap_valid_logits(raw))`` on valid-vocabulary FP32 logits.
+
+    The softcap runs inside the batch-invariant online-LSE kernel and its
+    backward, so no capped copy is stored. Values and gradients equal the
+    unfused composition bit for bit. ``validate=False`` skips the target range
+    check (a host sync) for CUDA-graph capture.
+    """
+    if raw_logits.ndim != 2 or min(raw_logits.shape) <= 0:
+        raise ValueError("expected nonempty [tokens, valid_vocab] logits")
+    if raw_logits.dtype != torch.float32 or not raw_logits.is_cuda:
+        raise TypeError("fused softcap logprob expects CUDA FP32 logits")
+    if targets.shape != raw_logits.shape[:1] or targets.device != raw_logits.device:
+        raise ValueError("targets must match token count and device")
+    if targets.dtype not in (torch.int32, torch.int64):
+        raise TypeError("targets must be integer IDs")
+    if validate:
+        ignored = targets == IGNORE_INDEX
+        invalid = ((targets < 0) | (targets >= raw_logits.shape[-1])) & ~ignored
+        if bool(invalid.any()):
+            raise ValueError("target outside valid vocabulary")
+    return _SoftcapSelectedLogprob.apply(raw_logits, targets, LOGIT_SOFTCAP)
+
+
+def lm_head_logprob_fused(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    valid_vocab_size: int = VALID_VOCAB_SIZE,
+    validate: bool = True,
+) -> torch.Tensor:
+    """:func:`lm_head_logprob` with the softcap fused into the logprob kernel (CUDA).
+
+    Same GEMM (``_UnembedFP32``) and the same result bit for bit; the capped
+    FP32 logits are neither materialized nor saved for backward.
+    """
+    if hidden.ndim != 2 or min(hidden.shape) <= 0 or weight.ndim != 2:
+        raise ValueError("expected nonempty 2-D hidden and unembedding weight")
+    if weight.shape[1] != hidden.shape[1] or not 0 < valid_vocab_size <= weight.shape[0]:
+        raise ValueError("invalid unembedding geometry or valid vocabulary size")
+    if hidden.dtype != torch.bfloat16 or weight.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("unembedding requires BF16 hidden and BF16/FP32 weight")
+    if hidden.device != weight.device or not hidden.is_cuda:
+        raise ValueError("fused unembedding logprob needs both tensors on one CUDA device")
+    raw = _UnembedFP32.apply(hidden, weight[:valid_vocab_size].bfloat16())
+    return softcap_selected_logprob(raw, targets, validate=validate)
