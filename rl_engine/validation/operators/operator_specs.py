@@ -22,6 +22,7 @@ class OperatorSpec:
     gold_method: str
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
+    grad_output_mode: str = "unit"
 
 
 def _load_object(path: str) -> Any:
@@ -184,7 +185,16 @@ OP_SPECS = {
                 "BagelLatentEmbedIOCudaOp"
             ),
         },
-        # The dedicated BAGEL suite supplies the contract's token-mean dY.
+        grad_input_names=(
+            "packed_latent",
+            "vae2llm_weight",
+            "vae2llm_bias",
+            "fc1_weight",
+            "fc1_bias",
+            "fc2_weight",
+            "fc2_bias",
+        ),
+        grad_output_mode="token_mean",
     ),
     "lm_head": OperatorSpec(
         name="lm_head",
@@ -384,6 +394,7 @@ def make_operator_case(
         inputs=make_operator_inputs(args.op, args, dtype, device),
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
+        grad_output_mode=spec.grad_output_mode,
     )
 
 

@@ -85,27 +85,27 @@ class _LinearWithBias(torch.autograd.Function):
     def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         x, weight = x.contiguous(), weight.contiguous()
         ctx.save_for_backward(x, weight)
-        ctx.backend = det_gemm_backend()
-        _configure_strict_gemm(ctx.backend, x.device)
-        with torch.autocast(device_type="cuda", enabled=False):
+        with torch.cuda.device(x.device), torch.autocast(device_type="cuda", enabled=False):
+            ctx.backend = det_gemm_backend()
+            _configure_strict_gemm(ctx.backend, x.device)
             mm = det_gemm_linear(x, weight)
-        return (mm.float() + bias.float()).to(x.dtype)
+            return (mm.float() + bias.float()).to(x.dtype)
 
     @staticmethod
     def backward(ctx, grad_output: Tensor) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
         x, weight = ctx.saved_tensors
-        if det_gemm_backend() != ctx.backend:
-            raise RuntimeError("BAGEL latent embedding GEMM backend changed between passes")
-        _configure_strict_gemm(ctx.backend, x.device)
         dy = grad_output.contiguous()
         dx = dw = db = None
-        with torch.autocast(device_type="cuda", enabled=False):
+        with torch.cuda.device(x.device), torch.autocast(device_type="cuda", enabled=False):
+            if det_gemm_backend() != ctx.backend:
+                raise RuntimeError("BAGEL latent embedding GEMM backend changed between passes")
+            _configure_strict_gemm(ctx.backend, x.device)
             if ctx.needs_input_grad[0]:
                 dx = det_gemm_linear_input_gradient(dy, weight)
             if ctx.needs_input_grad[1]:
                 dw = det_gemm_linear_weight_gradient(x, dy)
-        if ctx.needs_input_grad[2]:
-            db = _C.reduce_rows_fp32_left_fold(dy.float()).to(dy.dtype)
+            if ctx.needs_input_grad[2]:
+                db = _C.reduce_rows_fp32_left_fold(dy.float()).to(dy.dtype)
         return dx, dw, db
 
 
@@ -113,12 +113,14 @@ class _TimestepSiLU(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor) -> Tensor:
         ctx.save_for_backward(x)
-        return _C.silu_forward(x)
+        with torch.cuda.device(x.device):
+            return _C.silu_forward(x)
 
     @staticmethod
     def backward(ctx, grad_output: Tensor) -> Tensor:
         (x,) = ctx.saved_tensors
-        return _C.silu_backward(grad_output.contiguous(), x)
+        with torch.cuda.device(x.device):
+            return _C.silu_backward(grad_output.contiguous(), x)
 
 
 def _validate_time_mlp(

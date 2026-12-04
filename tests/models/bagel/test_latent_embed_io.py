@@ -538,3 +538,65 @@ assert torch.equal(result.contiguous().view(torch.uint16), b[None].view(torch.ui
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=90
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@requires_hopper
+def test_linear_with_bias_scopes_device_for_backend_and_gemm(monkeypatch):
+    from rl_engine.backends.cuda.model_specific.bagel import latent_embed_io as cuda_io
+
+    active_devices: list[torch.device] = []
+    observed: dict[str, list[torch.device | None]] = {
+        "backend": [],
+        "fwd": [],
+        "dx": [],
+        "dw": [],
+    }
+    real_device_cls = torch.cuda.device
+
+    class TrackedDevice(real_device_cls):
+        def __init__(self, dev):
+            super().__init__(dev)
+            self._tracked_dev = torch.device(dev)
+
+        def __enter__(self):
+            active_devices.append(self._tracked_dev)
+            return super().__enter__()
+
+        def __exit__(self, *args):
+            try:
+                return super().__exit__(*args)
+            finally:
+                active_devices.pop()
+
+    def wrap(key, fn):
+        def inner(*args, **kwargs):
+            observed[key].append(active_devices[-1] if active_devices else None)
+            return fn(*args, **kwargs)
+
+        return inner
+
+    monkeypatch.setattr(torch.cuda, "device", TrackedDevice)
+    monkeypatch.setattr(cuda_io, "det_gemm_backend", wrap("backend", cuda_io.det_gemm_backend))
+    monkeypatch.setattr(cuda_io, "det_gemm_linear", wrap("fwd", cuda_io.det_gemm_linear))
+    monkeypatch.setattr(
+        cuda_io,
+        "det_gemm_linear_input_gradient",
+        wrap("dx", cuda_io.det_gemm_linear_input_gradient),
+    )
+    monkeypatch.setattr(
+        cuda_io,
+        "det_gemm_linear_weight_gradient",
+        wrap("dw", cuda_io.det_gemm_linear_weight_gradient),
+    )
+
+    x = torch.randn(4, 3584, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    w = torch.randn(64, 3584, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    b = torch.randn(64, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    y = bagel_latent_embed_out(x, w, b)
+    y.sum().backward()
+
+    expected = x.device
+    assert observed["backend"] == [expected, expected]
+    assert observed["fwd"] == [expected]
+    assert observed["dx"] == [expected]
+    assert observed["dw"] == [expected]
