@@ -240,7 +240,12 @@ class _Engine:
         sums["llm.layers.0.mlp.gate._one"] = "buffer"
         return {
             "success": True,
-            "ranks": [{"checksums": sums, "parallelism_info": {"tp_rank": 0, "tp_size": 1}}],
+            "ranks": [
+                {
+                    "checksums": sums,
+                    "parallelism_info": [{"role": "target", "tp_rank": 0, "tp_size": 1}],
+                }
+            ],
         }
 
     async def flush_cache(self):

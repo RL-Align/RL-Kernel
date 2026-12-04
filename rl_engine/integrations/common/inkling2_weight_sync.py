@@ -166,8 +166,17 @@ class SGLangPlacement:
                 raise ValueError(f"invalid placement {self}")
 
     @classmethod
-    def from_parallelism_info(cls, info: Mapping[str, Any], *, ep_size: int = 1) -> SGLangPlacement:
-        """From the ``parallelism_info`` SGLang's weights checker returns (attention DP off)."""
+    def from_parallelism_info(cls, info: Any, *, ep_size: int = 1) -> SGLangPlacement:
+        """From the ``parallelism_info`` SGLang's weights checker returns (attention DP off).
+
+        SGLang 99f0be56 sends a list with one entry per runner role on that GPU
+        (``target`` plus any draft runners); the target model's entry is used.
+        """
+        if isinstance(info, (list, tuple)):
+            targets = [entry for entry in info if entry.get("role", "target") == "target"]
+            if len(targets) != 1:
+                raise ValueError(f"expected one target runner in {info}")
+            info = targets[0]
         tp_rank, tp_size = int(info["tp_rank"]), int(info["tp_size"])
         if tp_size % ep_size:
             raise ValueError("EP size must divide TP size")

@@ -37,6 +37,8 @@ SERVER_ARGS = (
     "128",
     "--disable-radix-cache",
     "--skip-server-warmup",
+    "--disable-decode-cuda-graph",  # the server only answers weight checks
+    "--disable-prefill-cuda-graph",
 )
 
 
@@ -48,6 +50,12 @@ def _request(url: str, payload: dict | None, key: str, timeout: float = 600.0) -
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def _get(url: str, key: str) -> dict:
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read() or b"{}")
 
 
@@ -149,10 +157,17 @@ def readback_report(args) -> dict:
         args.mem_fraction,
     )
     timings = {}
+    resolved: dict = {}
     try:
         start = time.time()
         wait_ready(args.port, key, process, args.timeout)
         timings["server_ready_s"] = round(time.time() - start, 1)
+        info = _get(f"http://127.0.0.1:{args.port}/server_info", key)
+        # This SGLang build resolves ep_size = tp_size for Inkling 2 (megamoe
+        # all-to-all): attention is TP-sharded, experts EP-sharded.
+        resolved = {
+            k: info.get(k) for k in ("tp_size", "ep_size", "moe_a2a_backend", "moe_dp_size")
+        }
         start = time.time()
         response = _request(
             f"http://127.0.0.1:{args.port}/weights_checker",
@@ -166,9 +181,11 @@ def readback_report(args) -> dict:
             process.wait(timeout=120)
         except subprocess.TimeoutExpired:
             process.kill()
+    Path(args.out).with_suffix(".response.json").write_text(json.dumps(response))
     ranks = response.get("ranks") or []
+    ep_size = int(resolved.get("ep_size") or args.ep)
     placements = [
-        SGLangPlacement.from_parallelism_info(entry["parallelism_info"], ep_size=args.ep)
+        SGLangPlacement.from_parallelism_info(entry["parallelism_info"], ep_size=ep_size)
         for entry in ranks
     ]
     start = time.time()
@@ -196,13 +213,17 @@ def readback_report(args) -> dict:
             attention_backend="fa4",
             router_backend="sglang.inkling2.route_topk",
             cache_isolation=True,
-            reduction_order="weights only: per-rank parameter readback equals the TP shard layout",
+            reduction_order=(
+                f"weights only: per-rank parameter readback equals the attention-TP{args.tp} / "
+                f"MoE-EP{ep_size} shard layout"
+            ),
             source=str(Path(args.out).name),
         )
     report = qualify_tp_ep(topology, evidence=evidence)
     return {
         "tp": args.tp,
-        "ep": args.ep,
+        "ep": ep_size,
+        "server_resolved": resolved,
         "checkpoint": Path(args.checkpoint).name,
         "server_command": [c if c != key else "<admin-key>" for c in command[1:]],
         "ranks": len(ranks),
