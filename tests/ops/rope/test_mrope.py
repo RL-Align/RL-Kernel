@@ -25,6 +25,8 @@ from rl_engine.reference.rope.mrope import (
     QWEN4_ROTARY_DIM,
     QWEN4_THETA,
     NativeMRoPEOp,
+    _should_bypass_tensor_cache,
+    build_mrope_cos_sin,
     build_mrope_cos_sin_cache,
     interleave_mrope_axes,
 )
@@ -177,6 +179,56 @@ class TestNativeMRoPEGolden:
             op(x, pos.float())
         with pytest.raises(ValueError, match="must have shape"):
             op(x, torch.zeros(3, 8, dtype=torch.long))  # 2-D [3, S] rejected when B=2
+
+    def test_build_mrope_cos_sin_reconciles_rank_and_is_3axis(self, monkeypatch):
+        half = QWEN4_ROTARY_DIM // 2
+
+        # 1-D [T]: infers 1-axis; is_3axis=True rejected even when T % 3 == 0.
+        pos_1d = torch.arange(6, dtype=torch.long)
+        cos_1d, sin_1d = build_mrope_cos_sin(pos_1d)
+        assert cos_1d.shape == (6, half) and sin_1d.shape == (6, half)
+        with pytest.raises(ValueError, match="is_3axis=True requires"):
+            build_mrope_cos_sin(pos_1d, is_3axis=True)
+
+        # 3-D [3, B, S]: infers 3-axis; is_3axis=False and leading dim != 3 rejected.
+        pos_3d = _make_vision_positions_3d(2, 5, torch.device("cpu"))
+        cos_auto, sin_auto = build_mrope_cos_sin(pos_3d)
+        cos_exp, sin_exp = build_mrope_cos_sin(pos_3d, is_3axis=True)
+        assert cos_auto.shape == (10, half)
+        _assert_bitwise_equal(cos_auto, cos_exp, "3d inferred cos")
+        _assert_bitwise_equal(sin_auto, sin_exp, "3d inferred sin")
+        with pytest.raises(ValueError, match="require is_3axis=True"):
+            build_mrope_cos_sin(pos_3d, is_3axis=False)
+        with pytest.raises(ValueError, match="3-D positions must have shape"):
+            build_mrope_cos_sin(torch.zeros(4, 2, 5, dtype=torch.long))
+
+        # 2-D [3, T]: ambiguous without explicit is_3axis; explicit True/False both work.
+        pos_2d_3 = pos_3d[:, 0, :].contiguous()
+        with pytest.raises(ValueError, match="ambiguous"):
+            build_mrope_cos_sin(pos_2d_3)
+        cos_3ax, _ = build_mrope_cos_sin(pos_2d_3, is_3axis=True)
+        cos_b3, _ = build_mrope_cos_sin(pos_2d_3, is_3axis=False)
+        assert cos_3ax.shape == (5, half)
+        assert cos_b3.shape == (15, half)
+
+        # 2-D [B=2, S]: unambiguously 1-axis; is_3axis=True rejected.
+        pos_2d_b2 = torch.arange(10, dtype=torch.long).view(2, 5)
+        cos_b2, _ = build_mrope_cos_sin(pos_2d_b2)
+        assert cos_b2.shape == (10, half)
+        with pytest.raises(ValueError, match="2-D 3-axis positions must have shape"):
+            build_mrope_cos_sin(pos_2d_b2, is_3axis=True)
+
+        # Non-integer dtype and unsupported rank rejected.
+        with pytest.raises(TypeError, match="integer dtype"):
+            build_mrope_cos_sin(pos_1d.float())
+        with pytest.raises(ValueError, match="positions must be 1-D"):
+            build_mrope_cos_sin(torch.zeros(1, 2, 3, 4, dtype=torch.long))
+
+        # Missing private torch._C dispatch-stack hook falls back cleanly.
+        monkeypatch.setattr(torch._C, "_len_torch_dispatch_stack", None, raising=False)
+        assert _should_bypass_tensor_cache(torch.device("cpu")) is False
+        cos_fallback, _ = build_mrope_cos_sin(pos_1d)
+        _assert_bitwise_equal(cos_fallback, cos_1d, "fallback without private _C hook")
 
     def test_accepts_nn_parameter_and_fake_tensor_does_not_poison_cache(self):
         from torch._subclasses.fake_tensor import FakeTensorMode

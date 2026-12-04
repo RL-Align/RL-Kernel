@@ -162,7 +162,9 @@ def resolve_mrope_layout(
 
 def _should_bypass_tensor_cache(dev: torch.device) -> bool:
     """Bypass global tensor caches during tracing, TorchDispatch modes, or CUDA graph capture."""
-    if torch.compiler.is_compiling() or torch._C._len_torch_dispatch_stack() > 0:
+    len_dispatch = getattr(torch._C, "_len_torch_dispatch_stack", None)
+    in_dispatch_mode = callable(len_dispatch) and len_dispatch() > 0
+    if torch.compiler.is_compiling() or in_dispatch_mode:
         return True
     return dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
 
@@ -195,6 +197,8 @@ def _make_col_indices(half: int, dev: torch.device) -> tuple[Tensor, Tensor]:
     return col_cos, col_cos + half
 
 
+# Small static geometry tables (half elements each; ~256 B for Qwen4). Clear
+# via `_cached_*.cache_clear()` if resetting a CUDA context in-process.
 @lru_cache(maxsize=64)
 def _cached_axis_indices(
     section: tuple[int, int, int], interleaved: bool, device_str: str
@@ -296,16 +300,68 @@ def build_mrope_cos_sin(
     theta: float = QWEN4_THETA,
     mrope_section: Sequence[int] = QWEN4_MROPE_SECTION,
     interleaved: bool = True,
-    is_3axis: bool = False,
+    is_3axis: bool | None = None,
     cos_sin_cache: Tensor | None = None,
     device: torch.device | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Compute or gather FP32 ``(cos, sin)`` tables of shape ``[table_len, rotary_dim // 2]``.
 
+    ``is_3axis`` is inferred when ``positions`` rank is unambiguous:
+    - 1-D ``[T]`` -> ``False`` (raises if ``is_3axis=True``).
+    - 3-D ``[3, B, S]`` -> ``True`` (raises if ``shape[0] != 3`` or ``is_3axis=False``).
+    - 2-D ``[3, T]`` vs ``[B, S]`` -> raises when ``shape[0] == 3`` and ``is_3axis is None``
+      so 3-axis packed positions are never silently flattened as 1-axis batch positions.
+
     When ``cos_sin_cache`` is provided, ``positions`` must be non-negative indices
     in ``[0, cos_sin_cache.shape[0])``; bounds are not synchronized back to CPU on
     the GPU hot path.
     """
+    if not isinstance(positions, Tensor):
+        raise TypeError(f"positions must be a torch.Tensor, got {type(positions).__name__}")
+    if positions.is_floating_point() or positions.is_complex() or positions.dtype == torch.bool:
+        raise TypeError(f"positions must have an integer dtype, got {positions.dtype}")
+    if is_3axis is not None and not isinstance(is_3axis, bool):
+        raise TypeError(f"is_3axis must be a bool or None, got {type(is_3axis).__name__}")
+
+    if positions.ndim == 1:
+        if is_3axis is True:
+            raise ValueError(
+                f"is_3axis=True requires 2-D [3, T] or 3-D [3, B, S] positions, "
+                f"got 1-D shape {tuple(positions.shape)}"
+            )
+        resolved_3axis = False
+    elif positions.ndim == 2:
+        if is_3axis is True:
+            if positions.shape[0] != 3:
+                raise ValueError(
+                    f"2-D 3-axis positions must have shape [3, T], got {tuple(positions.shape)}"
+                )
+            resolved_3axis = True
+        elif is_3axis is False:
+            resolved_3axis = False
+        else:
+            if positions.shape[0] == 3:
+                raise ValueError(
+                    f"2-D positions with shape {tuple(positions.shape)} are ambiguous "
+                    "between 3-axis [3, T] and 1-axis [B=3, S]; pass is_3axis explicitly"
+                )
+            resolved_3axis = False
+    elif positions.ndim == 3:
+        if positions.shape[0] != 3:
+            raise ValueError(
+                f"3-D positions must have shape [3, B, S], got {tuple(positions.shape)}"
+            )
+        if is_3axis is False:
+            raise ValueError(
+                f"3-D positions {tuple(positions.shape)} require is_3axis=True (or None)"
+            )
+        resolved_3axis = True
+    else:
+        raise ValueError(
+            f"positions must be 1-D [T], 2-D [B, S]/[3, T], or 3-D [3, B, S], "
+            f"got shape {tuple(positions.shape)}"
+        )
+
     section = validate_mrope_config(
         rotary_dim, rotary_dim, theta, mrope_section, interleaved=interleaved
     )
@@ -315,7 +371,7 @@ def build_mrope_cos_sin(
         theta=theta,
         section=section,
         interleaved=interleaved,
-        is_3axis=is_3axis,
+        is_3axis=resolved_3axis,
         cos_sin_cache=cos_sin_cache,
         device=device,
     )
