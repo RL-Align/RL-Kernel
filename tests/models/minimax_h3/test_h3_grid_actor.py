@@ -7,6 +7,7 @@ The bitwise training step against the single-GPU run is G5 (``h3_grid_train_step
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -144,6 +145,44 @@ class TestParameters:
             _actor(model)
 
 
+class TestSequenceParallelChoice:
+    """``sp="auto"``: the actor hands the per-sequence choice to the grid (``pm.sp_divides``)."""
+
+    def test_auto_reaches_the_grid_execution_and_the_readback(self, monkeypatch):
+        seen = {}
+
+        def execution(model, grid, *, sp, **kw):
+            seen["sp"] = sp
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(ga.pm, "parallel_model_execution", execution)
+        actor = ga.H3GridActor(_model(), _grid(), sp="auto", strict_boundaries=False)
+        with actor._execution():
+            pass
+        assert seen == {"sp": "auto"}
+        ops = SimpleNamespace(backends=dict)
+        assert pm.grid_readback(actor.grid, sp=actor.sp, ops=ops)["sp"] == "auto"
+
+    @pytest.mark.parametrize("sp", ["on", 1, None])
+    def test_other_values_are_refused(self, sp):
+        with pytest.raises(ValueError, match="sp must be True, False or 'auto'"):
+            ga.H3GridActor(_model(), _grid(), sp=sp, strict_boundaries=False)
+
+    def test_auto_is_refused_with_a_pipeline(self):
+        layout = _stage_layout(0)
+        with pytest.raises(ValueError, match="sp='auto' is not supported with a pipeline"):
+            ga.H3GridActor(
+                _model(), layout.grid, sp="auto", strict_boundaries=False, pipeline=layout
+            )
+
+    @pytest.mark.parametrize(
+        ("length", "split"), [(4296, True), (3980, False), (3983, False), (3984, True)]
+    )
+    def test_g6_lengths(self, length, split):
+        """TP4 x CP2: the recipe size splits; the G6 packs of 3,980 / 3,983 rows do not."""
+        assert pm.sp_divides(4, 2, length) is split
+
+
 class TestGradients:
     def test_each_pass_is_added_in_order_and_base_grads_are_dropped(self):
         actor = _actor()
@@ -161,6 +200,18 @@ class TestGradients:
             actor._sink(0, name, g1.float())
         actor.zero_grad()
         assert all(q.grad is None for q in actor.parameters())
+
+    def test_only_the_lora_shards_are_gradient_leaves(self):
+        """The frozen base's shards are not made gradient leaves, so their ``dW`` (and the CP
+        row gathers for it) are not computed; the LoRA shards are, and sink as before."""
+
+        actor = _actor()
+        state = pm.ParallelState(_grid(), True)
+        actor._configure(state)
+        assert state.grad_sink == actor._sink
+        assert state.trainable(0, "lora.attn.to_q.A") and state.trainable(1, "lora.ff.net.2.B")
+        assert not state.trainable(0, "attn.to_q.weight")
+        assert not state.trainable(0, "ff.net.2.weight")
 
 
 class TestState:
@@ -388,6 +439,28 @@ class TestRefinerLoRA:
         assert seen["math"] and not seen["flash"] and seen["x"] == 1
         h3_lora._set_refiner(model, None, 2.0, "cpu")
         assert block(1)["flash"] == torch.backends.cuda.flash_sdp_enabled()  # no LoRA: as before
+
+    def test_a_pinned_refiner_runs_attention_on_the_math_backend_without_a_lora(self):
+        """The model-row tool's provider refiner has no LoRA; pinning puts it on math SDPA."""
+
+        flash = torch.backends.cuda.flash_sdp_enabled()
+        model = _Model()
+        assert h3_lora.pin_refiner_math_sdpa(model) == 2
+        assert h3_lora.pin_refiner_math_sdpa(model) == 2  # again: still wrapped once
+        for block in model.token_refiner.refiner_blocks:
+            assert block.__dict__["_rlk_refiner_block_forward"].__func__ is _RefinerBlock.forward
+            seen = block(1)
+            assert seen["math"] and not seen["flash"] and seen["x"] == 1
+        block = model.token_refiner.refiner_blocks[0]
+        h3_lora._set_refiner(  # a LoRA attached and removed again keeps the pin
+            model, [h3_lora.make_refiner_lora(i, rank=R) for i in range(2)], 2.0, "cpu"
+        )
+        h3_lora._set_refiner(model, None, 2.0, "cpu")
+        assert not block(1)["flash"]
+        assert torch.backends.cuda.flash_sdp_enabled() == flash  # restored after each call
+
+    def test_pinning_a_model_without_a_token_refiner_does_nothing(self):
+        assert h3_lora.pin_refiner_math_sdpa(nn.Module()) == 0
 
     def test_the_gate_up_base_runs_the_rows_fixed_kernel(self, monkeypatch):
         """As in the blocks (h3-parallel-lora-v2): gate/up on the fixed kernel, Q/K/V not."""
