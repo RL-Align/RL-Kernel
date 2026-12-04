@@ -197,6 +197,17 @@ OP_SPECS = {
         },
         grad_input_names=("a", "b"),
     ),
+    "mot_routed_gemm": OperatorSpec(
+        name="mot_routed_gemm",
+        op_class="reduction",
+        gold_path="rl_engine.reference.gemm.mot_routed_gemm.MotRoutedGemmReferenceOp",
+        gold_method="__call__",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.gemm.mot_routed_gemm.NativeMotRoutedGemmOp",
+            "cuda": "rl_engine.backends.cuda.gemm.mot_routed_gemm.MotRoutedGemmCudaOp",
+        },
+        grad_input_names=("x", "und_weight", "gen_weight", "und_bias", "gen_bias"),
+    ),
     "rope": OperatorSpec(
         name="rope",
         op_class="elementwise",

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from argparse import Namespace
 from importlib.resources import files
 
 import pytest
@@ -18,6 +19,8 @@ from rl_engine.backends.cuda.gemm.det_gemm import DetGemmOp, det_gemm_backend
 from rl_engine.contracts.operators.mot_routed_gemm import validate_mot_routed_gemm
 from rl_engine.ops.gemm import mot_routed_gemm
 from rl_engine.reference.gemm import MotRoutedGemmReferenceOp, NativeMotRoutedGemmOp
+from rl_engine.runtime.registry import KernelRegistry
+from rl_engine.validation.operators.operator_specs import make_candidate, make_operator_case
 
 BF16 = torch.bfloat16
 FLOAT_INPUTS = ("x", "und_weight", "gen_weight", "und_bias", "gen_bias", "gen_lora_a", "gen_lora_b")
@@ -460,3 +463,38 @@ def test_split_k_guard_fails_closed(monkeypatch):
     monkeypatch.setattr(torch.backends.cuda, "matmul", MatmulFlags())
     with pytest.raises(RuntimeError, match="requires BF16 Split-K disabled"):
         backend._configure_strict_backend("cublaslt_nosplitk")
+
+
+@pytest.mark.unit
+def test_registry_has_no_cpu_fallback():
+    with pytest.raises(RuntimeError, match="requires CUDA/Hopper"):
+        KernelRegistry().get_op("mot_routed_gemm", "cpu")
+
+
+@pytest.mark.unit
+def test_operator_validation_registration():
+    args = Namespace(
+        op="mot_routed_gemm",
+        candidate="pytorch",
+        arch_key=None,
+        batch=1,
+        seq=4,
+        k_dim=64,
+        n_dim=128,
+    )
+    case = make_operator_case(args, BF16, torch.device("cpu"))
+    candidate = make_candidate(args)
+    assert case.op_class == "reduction"
+    gold = case.gold_fn(**case.inputs)
+    assert gold.shape == (4, 128) and gold.dtype == torch.float64
+    torch.testing.assert_close(
+        candidate.fn(**case.inputs).double(), gold, **_tolerance("forward_accuracy")
+    )
+
+
+@pytest.mark.ws1
+@requires_hopper
+def test_cuda_registry_matches_public_entrypoint():
+    op = KernelRegistry().get_op("mot_routed_gemm", "cuda")
+    inputs = _random_inputs(1, 2)
+    assert_bitwise_equal(op(**inputs), mot_routed_gemm(**inputs))
