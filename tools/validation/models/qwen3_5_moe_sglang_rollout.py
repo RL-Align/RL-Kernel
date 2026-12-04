@@ -28,7 +28,8 @@ Subcommands:
 ``check-sglang``
     Hash an SGLang source tree's adapter seam files and compare the digest with the pinned
     commit in ``configs/integrations/engines/rollout/sglang-qwen3_6.json``; exit 1 on a
-    mismatch. Run it on the overlay before any engine starts.
+    mismatch. Run it on the overlay before any engine starts. stdout is the JSON result only;
+    logs go to stderr.
 
 The plugin is found through a ``*.dist-info`` entry-point shim on ``PYTHONPATH`` (so no
 ``pip install`` of RL-Kernel into the SGLang environment is needed); ``RL-Kernel`` itself must be
@@ -38,6 +39,7 @@ importable (``PYTHONPATH=<checkout>``).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -342,7 +344,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "engine":
         return engine(Path(args.request), Path(args.response))
     if args.command == "check-sglang":
-        checked = check_sglang(Path(args.root), Path(args.pin))
+        # stdout carries only the JSON: RL-Kernel's logger (created on the adapter import) and
+        # anything else printed while checking go to stderr.
+        os.environ["RL_KERNEL_LOG_STREAM"] = "stderr"
+        with contextlib.redirect_stdout(sys.stderr):
+            checked = check_sglang(Path(args.root), Path(args.pin))
         print(json.dumps(checked, indent=2))
         return 0 if checked["matches_pin"] else 1
     if args.command == "slice":

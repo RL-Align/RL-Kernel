@@ -65,3 +65,23 @@ def test_check_sglang_accepts_the_pinned_digest(tmp_path):
     pin_path.write_text(json.dumps(pin))
     assert tool.check_sglang(root, pin_path)["matches_pin"] is True
     assert tool.main(["check-sglang", "--root", str(root), "--pin", str(pin_path)]) == 0
+
+
+def test_check_sglang_stdout_is_only_json(tmp_path):
+    """RL-Kernel logs on import; in a fresh process they must go to stderr, not stdout."""
+    import os
+    import subprocess
+    import sys
+
+    root = _fake_sglang(tmp_path / "sglang")
+    env = {k: v for k, v in os.environ.items() if k != "RL_KERNEL_LOG_STREAM"}
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(tool.REPO), env.get("PYTHONPATH")]))
+    done = subprocess.run(
+        [sys.executable, str(Path(tool.__file__)), "check-sglang", "--root", str(root)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert done.returncode == 1, done.stderr
+    assert json.loads(done.stdout)["matches_pin"] is False
