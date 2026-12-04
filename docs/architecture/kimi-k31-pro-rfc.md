@@ -1,14 +1,12 @@
 Status: Proposed  
 Date: 2026-12-04  
-Related: #415 (Gemma-4 RFC template), #642 (Miles integration), #230 (ablation), #872 (operator groups), #915 (umbrella roadmap).
+Related: #415 (Gemma-4 RFC template), #230 (ablation), #872 (operator groups), #915 (umbrella roadmap).
 
 ## 1. Motivation and scope
 
 Bring **[moonshotai/Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)** into RL-Kernel. Following #415, the deliverable is an auditable **operator-level train/rollout consistency contract**, WS1/WS2 coverage, ablations, and an end-to-end **native framework vs native framework + RL-Kernel** comparison. RL-Kernel does **not** replace RL orchestration, dataset flow, rewards, optimizer, or weight synchronization.
 
-**Phase A:** text-decoder LoRA RL using released MXFP4 frozen-base checkpoint; CUDA-first on Miles/Megatron/SGLang. Reproduce actual weight updates, then qualify strict selected-token logprob parity, parallel layouts and performance. **Phase A-ROCm:** verl/Megatron mLite/vLLM as a separate, explicitly supported comparison. **Phase B:** MoonViT-V2 multimodal path, gated independently.
-
-**Prior art matters.** [Inferact/zero-mismatch-rl](https://github.com/Inferact/zero-mismatch-rl) and the [vLLM November 6 report](https://vllm.ai/blog/2026-11-06-zero-mismatch-async-rl) already report a **100-step K3.1 CUDA zero-mismatch LoRA run** and an AMD MI355X zero-mismatch path. The project must *not* claim first-ever K3.1 bitwise consistency. The goal is independent RL-Kernel operator coverage, reusable contracts, heterogeneous platform support, verified flexible parallelism and competitive *same-hardware* performance.
+**Phase A:** text-decoder LoRA RL using the released MXFP4 frozen-base checkpoint, with CUDA as the first platform. Reproduce actual weight updates, then qualify strict selected-token logprob parity, parallel layouts and performance. **Phase A-ROCm:** qualify the ROCm kernel and distributed paths separately. **Phase B:** MoonViT-V2 multimodal path, gated independently.
 
 Out of initial scope: full-parameter BF16 fine-tuning of the 2.8T model, cross-vendor byte identity, one-million-token **training** certification, default P/D or speculative decoding, and multimodal RL before Phase A is closed.
 
@@ -42,25 +40,13 @@ Compared with current main, **[#635](https://github.com/RL-Align/RL-Kernel/pull/
 
 **Extend rather than copy:** the existing sparse-attention/indexer pieces, fixed-order MoE dispatch/combine and SM90 fused MXFP4 expert GEMM. DeepSeek's scorer, attention cache, router and expert layouts differ from K3.1's **896-expert / top-16 latent MoE**. Validate Kimi's DSA indexer, mask, sparse gather, sigmoid routing, shared experts, MXFP4 scaling and per-expert LoRA before reusing their implementations. No kernel is considered complete until the Kimi-specific forward, backward (where required), batch/chunk and topology gates pass.
 
-**New in RL-Kernel for this model:** KDA recurrent prefill/decode scan and backward, Gated DSA arithmetic and cache contract, the 69+24 hybrid layer assembly, **SiTU-GLU**, **AttnRes**, MoonViT-V2 (Phase B) and the **Miles + SGLang adapter**. The existing rl_engine/integrations/orchestrators/miles/__init__.py is only an extension point. **AttnRes is not DeepSeek mHC; SiTU-GLU is not DeepSeek clamp-SwiGLU; Engram is not a K3.1 feature.** Here, *New* means new work for RL-Kernel, not necessarily an architectural invention over Kimi K3; DSA on K3's MLA layers is the key K3.1 attention change.
+**New in RL-Kernel for this model:** KDA recurrent prefill/decode scan and backward, Gated DSA arithmetic and cache contract, the 69+24 hybrid layer assembly, **SiTU-GLU**, **AttnRes**, MoonViT-V2 (Phase B) and the training/rollout runtime bindings. **AttnRes is not DeepSeek mHC; SiTU-GLU is not DeepSeek clamp-SwiGLU; Engram is not a K3.1 feature.** Here, *New* means new work for RL-Kernel, not necessarily an architectural invention over Kimi K3; DSA on K3's MLA layers is the key K3.1 attention change.
 
-Keep shared operators under rl_engine/ops/ / contracts/, model assembly under rl_engine/models/kimi_k31/, CUDA implementations under backends/cuda/ or csrc/cuda/, and Miles integration under integrations/orchestrators/miles/, following #497. Changes to common kernels must preserve the merged V4/V4.1 regression signatures.
-
-
-
-## 4. Framework selection and native baselines
-
-**CUDA first — Miles + Megatron + SGLang.** Miles [#4666](https://github.com/radixark/miles/pull/4666) and [#4667](https://github.com/radixark/miles/pull/4667) provide K3.1 training/LoRA recipes, but both were open drafts at the time of audit. The [Miles model page](https://github.com/radixark/miles/blob/main/docs/models/kimi/kimi-k31.md) describes a W4A16 LoRA run on 32 H200s with **44 recorded steps** and nonzero train/rollout logprob absolute difference (**~0.014–0.018**). Pin the source/image, reproduce an effective update and post-update weight refresh, and verify the documentation's moonshotai/Kimi-K3.1 reference resolves to the exact requested **moonshotai/Kimi-K3.1-Pro checkpoint**.
-
-**ROCm secondary — verl + Megatron mLite + vLLM.** [verl #8574](https://github.com/verl-project/verl/pull/8574) is a draft reporting three MI355X GRPO steps with a **zero-difference batch-invariant arm** and a **nonzero native-fast arm**, based on patched engines/plugins. Benchmark RL-Kernel against **both** on the same ROCm configuration, not only against native fast.
-
-**vime:** reusable Megatron/vLLM infrastructure exists, but no verified complete native K3.1-Pro training, rollout and sync recipe was identified; it is not the first baseline.
-
-**Scope boundary:** Miles/verl own sampling, data flow, optimizer, scheduling and weight synchronization; RL-Kernel owns operator numerics, integration bindings and verification. [Inferact/zero-mismatch-rl](https://github.com/Inferact/zero-mismatch-rl) and [vLLM's November report](https://vllm.ai/blog/2026-11-06-zero-mismatch-async-rl) already document K3.1 zero-mismatch experiments. This RFC is about independent RL-Kernel reuse, coverage, parallelism and efficiency, **not a first-ever K3.1 zero-mismatch claim**.
+Keep shared operators under rl_engine/ops/ / contracts/, model assembly under rl_engine/models/kimi_k31/, CUDA implementations under backends/cuda/ or csrc/cuda/, following #497. Changes to common kernels must preserve the merged V4/V4.1 regression signatures.
 
 
 
-## 5. Strict numerical and evidence contract
+## 4. Strict numerical and evidence contract
 
 1. Compare **the same logical token IDs, same actual model/adapter weights, same policy version, positions, masks, image inputs (Phase B), routing decisions and sampling context**. Training independently recomputes selected-token logprobs; do not report copied rollout logprobs as a consistency test.
 2. For every strict operator, pin accumulator dtype, reduction tree/merge order, cast points, MXFP4 dequantization, FP32/BF16/FP8 epilogues and launch/split policy. Unsupported strict shapes or hardware **fail closed**; no silent native fallback.
@@ -70,7 +56,7 @@ Keep shared operators under rl_engine/ops/ / contracts/, model assembly under rl
 6. WS2: validate actual TP/PP/EP/CP/SP layouts on single-node and ≥2 homogeneous nodes, and matching logical inputs across supported layouts. Cross-CUDA/ROCm bit equality is an **independent optional claim**; hardware-specific strict results must be separate.
 7. Keep the [#230](https://github.com/RL-Align/RL-Kernel/issues/230) ablation taxonomy and [#872](https://github.com/RL-Align/RL-Kernel/issues/872) operator groups; log requested vs actual implementation and fallback state. No new subsystem should bypass the canonical [#497](https://github.com/RL-Align/RL-Kernel/pull/497) repo layout.
 
-## 6. Work-item table
+## 5. Work-item table
 
 Status: Open · In progress · In review · Merged. One unified task table covers all **61 work packages**. **Reuse / qualify** requires Kimi-specific gates; **Extend** specializes existing code; **New** adds a missing model or integration path. Leave Owner blank until claimed.
 
@@ -138,37 +124,21 @@ Status: Open · In progress · In review · Merged. One unified task table cover
 | 60 | multimodal_rl_full_chain | Phase B: fixed image+text rollout, independent trainer recompute, and real RL update; strict WS1/WS2 gates separate from text-only<br><sub>Depends on: 58-59</sub> | multimodal P2<br><sub>CUDA first</sub> | New |  | Open |
 | 61 | long_context_agentic_extensions | Optional: >2K sparse-key, 16K/128K/1M-scale feasibility, multi-turn tool trajectories, P/D and speculative decode each separate gate<br><sub>Depends on: 30; full text baseline</sub> | extension P2<br><sub>CUDA + ROCm</sub> | New |  | Open |
 
-## 7. Controlled experiments and rollout baselines
+## 6. Delivery gates / recommended claim order
 
-**CUDA:** **C0** is the unmodified Miles W4A16 LoRA path; **C1** uses the same Miles revision, model, dataset, hardware, topology and RL algorithm with RL-Kernel **Strict**; **C2** optionally uses an explicitly named selective/relaxed preset and must *not* be described as bitwise-consistent. Keep Miles' native attention-DP, R3 and --use-rollout-logprobs settings visible. A copied rollout logprob is not an independent train/rollout comparison.
-
-**ROCm:** **R0** is verl #8574 native fast, **R1** its already-aligned batch-invariant arm, and **R2** the same stack with RL-Kernel Strict after qualifying the actual adapter. R2 must be compared on the *same* MI355X hardware against **both** R0 and R1. Separate kernel mismatch at the same policy version from stale-policy weight lag.
-
-**Record for each run:** pinned checkpoint/engine/source and container hashes, GPU/node count, actual TP/PP/EP/CP/SP/DP layout, precision, tokens checked, mismatches, mean/max logprob difference, per-stage latency, tokens/s, peak HBM/host memory, GPU-hours, reward and quality. No claims based on different hardware, different datasets or unreproduced draft-PR results.
-
-
-
-## 8. Delivery gates / recommended claim order
-
-- **G0 (P0):** tasks 01–07, 39–42. Prove the *exact Pro checkpoint* works on the chosen native Miles route; freeze the environment and a reduced structural fixture. Do not start 2.8T duplicate implementation from scratch.
+- **G0 (P0):** tasks 01–07, 39–42. Prove the *exact Pro checkpoint* works with the selected native baseline; freeze the environment and a reduced structural fixture. Do not start 2.8T duplicate implementation from scratch.
 - **G1 (WS1):** 08–30. Close dense/KDA/DSA/router/MXFP4/AttnRes/LoRA/selected-logp strict contracts, then pass the 4-layer, 13+-layer and full-model text chain.
 - **G2 (WS2):** 31–38. Start with feasible TP/EP/PP/CP/SP matrices; require real ≥2-node validation for distributed completion. Unsupported geometries are clearly marked rather than inferred.
-- **G3 (evidence):** 46–55, 57. Run ablations, C0/C1 (optional C2), 3 nontrivial updates first, then longer 10/100 steps and reproducible perf/quality tables.
-- **G4 (ROCm):** 04, 43–44, 56. Use R0/R1/R2 on MI355X; compare against the **already zero-mismatch** upstream aligned mode.
+- **G3 (evidence):** 46–55, 57. Run ablations and native-versus-strict comparisons, with 3 nontrivial updates first, then longer 10/100 steps and reproducible perf/quality tables.
+- **G4 (ROCm):** 04, 43–44, 56. Qualify ROCm adapter and strict parity on a pinned MI355X setup; report comparison conditions explicitly.
 - **G5 (optional independent phases):** 45, 58–61. Vime bring-up, multimodal path, agentic long context, P/D and speculative decoding must have their own evidence and must not block text CUDA closeout.
 
 A row is **not done** on CPU tests only, copied rollout logprobs, a single lucky batch, mismatched model IDs or an unverified image. Model-wide completion requires actual full-checkpoint results and the gate-specific runtime traces.
 
-## 9. References
+## 7. References
 
-- RFC template: #415; RL-Kernel/Miles integration roadmap: #642; umbrella: #915.
+- RFC template: #415; numerical ablations: #230; shared operator groups: #872; umbrella roadmap: #915.
 - Official checkpoint: https://huggingface.co/moonshotai/Kimi-K3.1-Pro
 - Official config: https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/main/config.json
-- Miles implementation: https://github.com/radixark/miles/pull/4666 and https://github.com/radixark/miles/pull/4667
-- Miles merged model page: https://github.com/radixark/miles/blob/main/docs/models/kimi/kimi-k31.md
-- verl ROCm: https://github.com/verl-project/verl/pull/8574
-- Native K3.1 zero-mismatch report: https://vllm.ai/blog/2026-11-06-zero-mismatch-async-rl
-- vLLM day-0 runtime: https://vllm.ai/blog/2026-11-04-kimi-k31-pro
-- Vime: https://github.com/vllm-project/vime
 
 If interested, comment below with the **exact work-item ID**, target hardware and proposed PR scope.
