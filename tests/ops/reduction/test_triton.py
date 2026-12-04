@@ -11,7 +11,14 @@ if torch.cuda.is_available():
     import triton
     import triton.language as tl
 
+    from benchmarks.operators.reduction.workload import _load_row
     from rl_engine.backends.shared.triton.reduction import ordered
+
+    @triton.jit
+    def _copy_row(x, y, row_stride, col_stride, WIDTH: tl.constexpr, SPLIT: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        values = _load_row(x + row * row_stride, col_stride, WIDTH, SPLIT)
+        tl.store(y + row * WIDTH + tl.arange(0, WIDTH), values)
 
     @triton.jit
     def _tile_sum(
@@ -32,11 +39,6 @@ pytestmark = [
     pytest.mark.ws1,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU"),
 ]
-
-
-@pytest.fixture(params=list(ReductionOrdering), ids=lambda order: order.name)
-def order(request):
-    return request.param.value
 
 
 def assert_bits(actual, expected):
@@ -71,9 +73,23 @@ def test_conformance(order):
     from benchmarks.operators.reduction.workload import make_rows, torch_rows, triton_rows
 
     distinguishing = torch.tensor([[1e8, 1, -1e8, 1]], device="cuda")
-    assert_bits(
-        triton_rows(distinguishing, ordering=order), torch_rows(distinguishing, ordering=order)
+    actual = triton_rows(distinguishing, ordering=order)
+    expected = torch_rows(distinguishing, ordering=order)
+    assert_bits(actual, expected)
+    high_precision = distinguishing.double().sum(dim=-1)
+    assert torch.equal(
+        (actual.double() - high_precision).abs(), (expected.double() - high_precision).abs()
     )
+    _check_backward_and_rollout(distinguishing, order)
+    # Exercise true in-kernel reductions on a two-dimensional computed tile.
+    matrix = distinguishing.reshape(2, 2)
+    from rl_engine.reference.reduction import ordered as torch_ordered
+
+    for axis in (None, 0, -1):
+        expected = torch_ordered.sum(matrix * matrix, axis, order)
+        out = torch.empty_like(expected)
+        _tile_sum[(1,)](matrix, out, 2, 2, axis, order, enable_fp_fusion=False)
+        assert_bits(out, expected)
     for length in (1, 5, 255, 256, 257, 513):
         for op in ("sum", "add", "mul", "sub"):
             for dtype in (torch.float32, torch.bfloat16):
@@ -99,7 +115,7 @@ def test_fused_singleton_axes(order, shape, axis):
     assert_bits(out, expected)
 
 
-def test_backward_and_rollout(order):
+def _check_backward_and_rollout(values, order):
     from benchmarks.operators.reduction.workload import torch_rows, triton_rows
 
     class ScaleRows(torch.autograd.Function):
@@ -114,8 +130,7 @@ def test_backward_and_rollout(order):
             return None, triton_rows(values * grad_output, ordering=order)
 
     # The weight gradient and inference receive the same per-row contributions.
-    values = torch.tensor([[-0.0], [3.0]], device="cuda")
-    weights = torch.ones(2, device="cuda", requires_grad=True)
+    weights = torch.ones(values.shape[0], device=values.device, requires_grad=True)
     ScaleRows.apply(values, weights).sum().backward()
     with torch.inference_mode():
         rollout = triton_rows(values, ordering=order)
@@ -123,7 +138,11 @@ def test_backward_and_rollout(order):
     assert_bits(rollout, torch_rows(values, ordering=order))
 
 
-def test_benchmark_providers_and_native_loads():
+def test_backward_and_rollout(order):
+    _check_backward_and_rollout(torch.tensor([[-0.0], [3.0]], device="cuda"), order)
+
+
+def test_benchmark_providers_and_row_loads():
     from benchmarks.operators.reduction.benchmark_ordered_reduction import measurements
     from benchmarks.operators.reduction.workload import make_rows, triton_rows
 
@@ -132,4 +151,11 @@ def test_benchmark_providers_and_native_loads():
     ordered_pairs = [(p, order.value) for order in ReductionOrdering for p in ("triton", "pytorch")]
     assert providers == [("tl.sum", None), ("torch.sum", None), *ordered_pairs]
     assert [(p, o) for p, o, _ in measurements(x, "mul")] == ordered_pairs
-    assert_bits(triton_rows(x, "native", split_load=True), triton_rows(x, "native"))
+    # Native tl.sum may legally change its tree across load layouts. Inspect the
+    # loaded elements directly, including their order, independently of that baseline.
+    for split in (False, True):
+        out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+        _copy_row[(x.shape[0],)](x, out, *x.stride(), x.shape[1], split)
+        assert_bits(out, x)
+    exact = torch.arange(24, device="cuda", dtype=torch.float32).reshape(3, 8)
+    assert_bits(triton_rows(exact, "native"), exact.sum(dim=1))

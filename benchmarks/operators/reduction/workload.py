@@ -17,6 +17,18 @@ def _subtract(left, right):
 
 
 @triton.jit
+def _load_row(start, col_stride, WIDTH: tl.constexpr, SPLIT_LOAD: tl.constexpr):
+    if SPLIT_LOAD and WIDTH > 1:
+        offsets = tl.arange(0, WIDTH // 2)
+        first = tl.load(start + offsets * col_stride)
+        second = tl.load(start + (offsets + WIDTH // 2) * col_stride)
+        # Stack the two halves in their original order before invoking the same reducer.
+        return tl.reshape(tl.trans(tl.join(first, second)), (WIDTH,))
+    else:
+        return tl.load(start + tl.arange(0, WIDTH) * col_stride)
+
+
+@triton.jit
 def _row_kernel(
     x,
     y,
@@ -29,15 +41,7 @@ def _row_kernel(
     EMPTY: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    start = x + row * row_stride
-    if SPLIT_LOAD and WIDTH > 1:
-        offsets = tl.arange(0, WIDTH // 2)
-        first = tl.load(start + offsets * col_stride)
-        second = tl.load(start + (offsets + WIDTH // 2) * col_stride)
-        # Stack the two halves in their original order before invoking the same reducer.
-        tile = tl.reshape(tl.trans(tl.join(first, second)), (WIDTH,))
-    else:
-        tile = tl.load(start + tl.arange(0, WIDTH) * col_stride)
+    tile = _load_row(x + row * row_stride, col_stride, WIDTH, SPLIT_LOAD)
     if OP == "native":
         result = tl.sum(tile, axis=0)
     elif OP == "sum":

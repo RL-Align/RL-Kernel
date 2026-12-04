@@ -5,23 +5,23 @@
 import pytest
 import torch
 
-from rl_engine.contracts.operators.ordered_reduction import DEFAULT_ORDERING, ReductionOrdering
+from rl_engine.contracts.operators.ordered_reduction import DEFAULT_ORDERING
 from rl_engine.reference.reduction import ordered
 
 pytestmark = pytest.mark.unit
 
 
-@pytest.fixture(params=list(ReductionOrdering), ids=lambda order: order.name)
-def order(request):
-    return request.param.value
-
-
-def test_tree_and_precision(order):
+@pytest.mark.parametrize(
+    "order,expected", [("LEFT_FOLD", 1.0), ("INNER_TREE", 0.0), ("COLUMN_FOLD_256", 2.0)]
+)
+def test_rfc_example(order, expected):
     x = torch.tensor([1e8, 1, -1e8, 1], dtype=torch.float32)
-    expected = {"LEFT_FOLD": 1.0, "INNER_TREE": 0.0, "COLUMN_FOLD_256": 2.0}[order]
     result = ordered.sum(x, reduction_ordering=order)
     assert torch.equal(result.view(torch.int32), torch.tensor(expected).view(torch.int32))
     assert abs(result.double() - x.double().sum()) == abs(expected - 2.0)
+
+
+def test_precision(order):
     bf16 = torch.tensor([256, 1, 1], dtype=torch.bfloat16)
     assert ordered.sum(bf16, reduction_ordering=order).dtype == torch.bfloat16
     assert ordered.sum(bf16.float(), reduction_ordering=order).item() == 258
@@ -67,11 +67,14 @@ def test_layout_axis_and_custom_combiner(order):
         ordered.sum(matrix, 0, "unknown")
 
 
-def test_builtin_and_custom_singleton(order):
+@pytest.mark.parametrize(
+    "order,negative", [("LEFT_FOLD", False), ("INNER_TREE", True), ("COLUMN_FOLD_256", False)]
+)
+def test_builtin_and_custom_singleton(order, negative):
     negative_zero = torch.tensor([-0.0])
     actual = ordered.sum(negative_zero, reduction_ordering=order)
     custom = ordered.reduce(negative_zero, 0, lambda a, b: a + b, order)
-    assert actual.signbit().item() == (order == "INNER_TREE")
+    assert actual.signbit().item() == negative
     assert custom.signbit().item()
     assert ordered.reduce(negative_zero, 0, torch.mul, order).signbit().item()
     assert (

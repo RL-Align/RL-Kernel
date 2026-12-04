@@ -87,14 +87,17 @@ def main():
                         samples = time_call(call, args.warmup, args.repeats, device)
                     except (CompilationError, NotImplementedError) as error:
                         # Finish the matrix so the available providers still have raw samples.
-                        record["error"] = str(error)
+                        cause = error
+                        while cause.__cause__ is not None:
+                            cause = cause.__cause__
+                        record["error"] = str(cause)
                         display = "ERROR"
                     else:
                         record.update(samples_us=samples, median_us=statistics.median(samples))
                         display = f"{record['median_us']:.2f}"
                     print(rows, length, x.shape[1], layout, provider, ordering or "-", display)
                     if "error" in record:
-                        print(record["error"])
+                        print(record["error"].splitlines()[-1])
                     results.append(record)
     if args.json:
         args.json.write_text(
