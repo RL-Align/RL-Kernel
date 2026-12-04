@@ -199,3 +199,30 @@ def test_ws2_actor_hook(tmp_path, with_module, extra_env, result):
     else:
         assert out.returncode == 0, out.stderr
         assert out.stdout.strip() == result
+
+
+def test_arith_selects_all_backends_together():
+    assert strict_env.backend_names({}) == {
+        "arith": "v1",
+        "gemm": "det",
+        "attention": "reference",
+        "moe": "reference",
+        "overrides": [],
+    }
+    v2 = strict_env.backend_names({strict_env.ARITH: "v2"})
+    assert (v2["gemm"], v2["attention"], v2["moe"], v2["overrides"]) == (
+        "tc",
+        "triton",
+        "triton",
+        [],
+    )
+    # a diagnostic override is recorded, so it can never pass as a gate run
+    mixed = strict_env.backend_names({strict_env.ARITH: "v2", strict_env.GEMM_BACKEND: "det"})
+    assert mixed["gemm"] == "det" and mixed["overrides"] == ["gemm=det"]
+    same = strict_env.backend_names({strict_env.ARITH: "v2", strict_env.MOE_BACKEND: "triton"})
+    assert same["overrides"] == []
+    with pytest.raises(ValueError):
+        strict_env.arith({strict_env.ARITH: "v9"})
+    env = strict_env.strict_launch_env(arith_version="v2")
+    assert env[strict_env.ARITH] == "v2"
+    assert strict_env.recorded(env) == {strict_env.STRICT: "1", strict_env.ARITH: "v2"}

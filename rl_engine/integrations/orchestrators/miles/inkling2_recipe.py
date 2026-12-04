@@ -36,6 +36,7 @@ def plan(
     gpus=8,
     qualified_entry=None,
     readback_dir=None,
+    arith=None,
 ):
     """Return cwd, argv, the added environment and the manifest of one arm.
 
@@ -63,7 +64,7 @@ def plan(
     env: dict[str, str] = {}
     if cuda and mode == "strict":
         env = strict_env.strict_launch_env(
-            readback_dir=Path(readback_dir or output_dir / "readback")
+            readback_dir=Path(readback_dir or output_dir / "readback"), arith_version=arith
         )
     spec = dict(
         platform=platform,
@@ -95,6 +96,7 @@ def plan(
         adam_beta1=0.9,
         adam_beta2=0.98,
         recipe_script=RECIPE_SCRIPT,
+        arith=env.get(strict_env.ARITH),
         environment=dict(env),
     )
     if cuda:
@@ -183,6 +185,7 @@ def main():
     parser.add_argument("--gpus", type=int, default=8)
     parser.add_argument("--qualified-entry", help="ROCm only")
     parser.add_argument("--readback-dir", help="CUDA strict: provenance directory")
+    parser.add_argument("--arith", choices=tuple(strict_env.ARITH_BACKENDS), help="CUDA strict")
     parser.add_argument("--execute", action="store_true")
     args = vars(parser.parse_args())
     execute = args.pop("execute")

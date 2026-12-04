@@ -13,8 +13,16 @@ variables:
     Directory for per-forward provenance lines (``<side>-...jsonl``, fields
     ``t``, ``side``, ``logical_visits``, ``complete``, ``fallback_free``,
     ``fallbacks``); ``miles_run_report --readback`` reads them per step.
-``RL_KERNEL_INKLING2_ATTENTION_BACKEND`` / ``RL_KERNEL_INKLING2_MOE_BACKEND``
-    Registered strict backend names (default ``reference``).
+``RL_KERNEL_INKLING2_ARITH``
+    The strict arithmetic contract, ``v1`` (default until v2 is validated) or
+    ``v2``. It selects the GEMM, attention and MoE backends together
+    (:data:`ARITH_BACKENDS`, read through :func:`backend_names`), so the trainer
+    and the rollout cannot mix contracts. Launchers set it explicitly so
+    ``run.json`` and the runtime_env carry it.
+``RL_KERNEL_INKLING2_GEMM_BACKEND`` / ``..._ATTENTION_BACKEND`` / ``..._MOE_BACKEND``
+    Diagnostics only: override one backend of the chosen contract. A run with
+    any override is not a gate run; bindings record it as a visit fallback
+    (``diagnostic:<op>=<name>``), so it is never ``fallback_free``.
 ``RL_KERNEL_INKLING2_TRAIN_MODE``
     Trainer-only diagnostic override: ``passthrough`` loads the RL-Kernel model
     package but builds the unchanged Miles model (proves the seam is inert).
@@ -42,8 +50,20 @@ PREFIX = "RL_KERNEL_INKLING2_"
 STRICT = PREFIX + "STRICT"
 TRAIN_MODE = PREFIX + "TRAIN_MODE"
 READBACK_DIR = PREFIX + "READBACK_DIR"
+ARITH = PREFIX + "ARITH"
+GEMM_BACKEND = PREFIX + "GEMM_BACKEND"
 ATTENTION_BACKEND = PREFIX + "ATTENTION_BACKEND"
 MOE_BACKEND = PREFIX + "MOE_BACKEND"
+DEFAULT_ARITH = "v1"
+# The backend names each contract binds; every backend registers under these names
+# (rl_engine.models.inkling2.strict: register_gemm_backend / register_attention_backend /
+# register_moe_backend). v1: the validated FP32-FFMA det tile and the PyTorch references.
+# v2: tensor-core GEMM (moe-kernels), Triton attention, Triton MoE.
+ARITH_BACKENDS: dict[str, dict[str, str]] = {
+    "v1": {"gemm": "det", "attention": "reference", "moe": "reference"},
+    "v2": {"gemm": "tc", "attention": "triton", "moe": "triton"},
+}
+_OVERRIDES = {"gemm": GEMM_BACKEND, "attention": ATTENTION_BACKEND, "moe": MOE_BACKEND}
 TRAIN_MODES = ("passthrough", "strict")
 DETERMINISTIC = PREFIX + "DETERMINISTIC"
 STEP_DIGEST_DIR = PREFIX + "STEP_DIGEST_DIR"
@@ -68,12 +88,40 @@ def train_mode(env=None) -> str:
     return mode
 
 
-def strict_launch_env(*, readback_dir=None, base_pythonpath: str | None = None) -> dict[str, str]:
+def arith(env=None) -> str:
+    value = (os.environ if env is None else env).get(ARITH) or DEFAULT_ARITH
+    if value not in ARITH_BACKENDS:
+        raise ValueError(f"{ARITH}={value!r}; expected one of {tuple(ARITH_BACKENDS)}")
+    return value
+
+
+def backend_names(env=None) -> dict:
+    """``{"arith", "gemm", "attention", "moe", "overrides"}`` for this process.
+
+    ``overrides`` lists ``"<op>=<name>"`` for each diagnostic per-op variable that
+    changes the contract's choice; a gate run has none.
+    """
+    env = os.environ if env is None else env
+    version = arith(env)
+    names = dict(ARITH_BACKENDS[version])
+    overrides = []
+    for op, var in _OVERRIDES.items():
+        value = env.get(var)
+        if value and value != names[op]:
+            names[op] = value
+            overrides.append(f"{op}={value}")
+    return {"arith": version, **names, "overrides": overrides}
+
+
+def strict_launch_env(
+    *, readback_dir=None, base_pythonpath: str | None = None, arith_version: str | None = None
+) -> dict[str, str]:
     """The variables a strict-arm launch adds to the native environment."""
     paths = [str(BOOTSTRAP_DIR), str(RL_KERNEL_ROOT)]
     if base_pythonpath:
         paths.append(base_pythonpath)
-    env = {STRICT: "1", "PYTHONPATH": os.pathsep.join(paths)}
+    version = arith({ARITH: arith_version} if arith_version else {})
+    env = {STRICT: "1", ARITH: version, "PYTHONPATH": os.pathsep.join(paths)}
     if readback_dir is not None:
         env[READBACK_DIR] = str(readback_dir)
     return env

@@ -58,3 +58,14 @@ def test_rocm_needs_a_qualified_entry(tmp_path, mode):
     run = plan(*args, platform="rocm", mode=mode, steps=200, qualified_entry=tmp_path / "worker.py")
     assert run["manifest"]["platform"] == "rocm"
     assert run["argv"][-2] == "--manifest"
+
+
+def test_strict_arm_records_the_arithmetic_contract(tmp_path):
+    args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
+    v1 = plan(*args, platform="cuda", mode="strict", steps=10)
+    assert v1["env"][strict_env.ARITH] == "v1" and v1["manifest"]["arith"] == "v1"
+    v2 = plan(*args, platform="cuda", mode="strict", steps=10, arith="v2")
+    assert v2["env"][strict_env.ARITH] == "v2" and v2["manifest"]["environment"] == v2["env"]
+    assert plan(*args, platform="cuda", mode="native", steps=10)["manifest"]["arith"] is None
+    with pytest.raises(ValueError):
+        plan(*args, platform="cuda", mode="strict", steps=10, arith="v3")
