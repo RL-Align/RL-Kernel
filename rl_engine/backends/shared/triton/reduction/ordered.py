@@ -26,6 +26,19 @@ def mul(left, right):
 
 
 @triton.jit
+def _reduce_axis(values, dim: tl.constexpr, combine_fn: tl.constexpr, order: tl.constexpr):
+    # Strategy PRs replace their branch with a call to an inlined @triton.jit helper.
+    if order == _LEFT:
+        tl.static_assert(False, "LEFT_FOLD Triton strategy is not implemented")
+    elif order == _INNER:
+        tl.static_assert(False, "INNER_TREE Triton strategy is not implemented")
+    elif order == _COLUMN:
+        tl.static_assert(False, "COLUMN_FOLD_256 Triton strategy is not implemented")
+    else:
+        tl.static_assert(False, "unknown reduction_ordering")
+
+
+@triton.jit
 def reduce(
     input,
     axis: tl.constexpr,
@@ -35,9 +48,6 @@ def reduce(
 ):
     """Reduce a loaded tile. Call empty_result on the host if there are zero input elements."""
     order: tl.constexpr = _DEFAULT if reduction_ordering is None else reduction_ordering
-    tl.static_assert(
-        order == _LEFT or order == _INNER or order == _COLUMN, "unknown reduction_ordering"
-    )
     if axis is None:
         values = tl.reshape(input, (input.numel,))
         dim: tl.constexpr = 0
@@ -50,23 +60,7 @@ def reduce(
         values = input
         dim: tl.constexpr = axis + len(input.shape) if axis < 0 else axis
 
-    if values.shape[dim] == 1:
-        # A singleton has no pairs. Only the two seeded folds apply their built-in identity.
-        leaf = tl.reshape(values, values.shape[:dim] + values.shape[dim + 1 :])
-        if order != _INNER:
-            if combine_fn == add:
-                return add(tl.full(leaf.shape, 0, leaf.dtype), leaf)
-            if combine_fn == mul:
-                return mul(tl.full(leaf.shape, 1, leaf.dtype), leaf)
-        return leaf
-    # Tasks 2–4 replace their own branch with an inlined @triton.jit tree.
-    # An unavailable tree must never silently run with tl.reduce's unspecified pairing.
-    elif order == _LEFT:
-        tl.static_assert(False, "LEFT_FOLD Triton strategy is not implemented")
-    elif order == _INNER:
-        tl.static_assert(False, "INNER_TREE Triton strategy is not implemented")
-    else:
-        tl.static_assert(False, "COLUMN_FOLD_256 Triton strategy is not implemented")
+    return _reduce_axis(values, dim, combine_fn, order)
 
 
 @triton.jit
