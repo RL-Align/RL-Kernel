@@ -58,11 +58,11 @@ DEFAULT_ARITH = "v1"
 # The backend names each contract binds; every backend registers under these names
 # (rl_engine.models.inkling2.strict: register_gemm_backend / register_attention_backend /
 # register_moe_backend). v1: the validated FP32-FFMA det tile and the PyTorch references.
-# v2: tensor-core GEMM (moe-kernels fast_gemm_fp32, registered as "fast"), Triton attention,
+# v2: tensor-core GEMM (moe-kernels fast_gemm_fp32, registered as "tc"), Triton attention,
 # Triton MoE.
 ARITH_BACKENDS: dict[str, dict[str, str]] = {
     "v1": {"gemm": "det", "attention": "reference", "moe": "reference"},
-    "v2": {"gemm": "fast", "attention": "triton", "moe": "triton"},
+    "v2": {"gemm": "tc", "attention": "triton", "moe": "triton"},
 }
 _OVERRIDES = {"gemm": GEMM_BACKEND, "attention": ATTENTION_BACKEND, "moe": MOE_BACKEND}
 TRAIN_MODES = ("passthrough", "strict")

@@ -211,7 +211,7 @@ def test_arith_selects_all_backends_together():
     }
     v2 = strict_env.backend_names({strict_env.ARITH: "v2"})
     assert (v2["gemm"], v2["attention"], v2["moe"], v2["overrides"]) == (
-        "fast",
+        "tc",
         "triton",
         "triton",
         [],
