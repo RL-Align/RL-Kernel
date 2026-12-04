@@ -74,10 +74,10 @@ baseline B is measured against.
 
 ## Known gaps
 
-- `inkling2_recipe.MILES_REVISION` pins `43ee2489`; the image runs `1e1d3fe8`, six
-  commits later, with no change to the Inkling 2 model files or
-  `scripts/run_inkling2_mini.py`. The paired gate needs both arms on one revision, so
-  arm A is re-run on whatever revision the strict worker uses.
+- `inkling2_recipe.MILES_REVISION` (and `fingerprint.MILES_REVISION`) pin the Miles
+  commit of the published image, `1e1d3fe8` (2026-12-04; previously `43ee2489`, six
+  commits earlier, with no change to the Inkling 2 model files or
+  `scripts/run_inkling2_mini.py`). Both arms run on this revision.
 - Miles routing replay (R3) does not run for this model: rollout reports
   `routed_experts payload is all zeros` and retries. Arm A runs without it.
 - Native Miles exposes no 48-visit routes, so arm A carries no per-visit route hashes.
