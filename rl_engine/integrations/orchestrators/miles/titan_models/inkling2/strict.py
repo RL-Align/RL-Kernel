@@ -43,6 +43,7 @@ import torch
 import torch.distributed as dist
 from miles.backends.torchtitan_utils.models.inkling2.model import Fp32OutLinear, Inkling2Model
 
+from rl_engine.integrations.common.inkling2_strict_env import ARITH as ARITH_ENV
 from rl_engine.integrations.common.inkling2_strict_env import READBACK_DIR as READBACK_ENV
 from rl_engine.integrations.common.inkling2_strict_env import backend_names
 from rl_engine.runtime.provenance.inkling2 import VisitEvidence, read_topology
@@ -198,6 +199,9 @@ class StrictInkling2Model(Inkling2Model):
         STRICT_OPS.clear()
         BACKENDS.clear()
         BACKENDS.update(backend_names())
+        # the strict package reads ARITH with its own default: pin the contract's choice for this
+        # process, so an unset variable cannot run one version while the readback reports another
+        os.environ.setdefault(ARITH_ENV, BACKENDS["arith"])
         STRICT_OPS.update(bind_layers(self, config.rlk_hf_config, backends=BACKENDS))
         _FUSED_HEAD.clear()
         if BACKENDS.get("logprob") == "lm_head_tc":
