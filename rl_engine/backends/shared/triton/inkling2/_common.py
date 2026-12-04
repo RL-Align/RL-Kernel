@@ -110,9 +110,13 @@ def _matmul_partial_kernel(
 def _left_fold_kernel(WS, OUT, S, NUMEL, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < NUMEL
-    acc = tl.load(WS + offs, mask=mask, other=0.0)
-    for s in range(1, S):
-        acc = acc + tl.load(WS + s.to(tl.int64) * NUMEL + offs, mask=mask, other=0.0)
+    ptr = WS + offs
+    acc = tl.load(ptr, mask=mask, other=0.0)
+    for _ in range(1, S):
+        # 64-bit pointer step: no int32 overflow, and no Triton-only method on a
+        # range() variable (mypy types it as int).
+        ptr += NUMEL
+        acc = acc + tl.load(ptr, mask=mask, other=0.0)
     tl.store(OUT + offs, acc.to(OUT.dtype.element_ty), mask=mask)
 
 

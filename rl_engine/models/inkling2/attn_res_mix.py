@@ -122,7 +122,7 @@ def block_attention_residual_multi_strict(
     """
     if not 1 <= len(queries) <= 4:
         raise ValueError("expected 1 to 4 queries")
-    sources = ()
+    sources: tuple[torch.Tensor, ...] = ()
     for query in queries:
         sources = _validated_sources(blocks, partial, query, partial_addend)
     if rmsnorm_weights is not None:
