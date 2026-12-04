@@ -22,6 +22,7 @@ class OperatorSpec:
     gold_method: str
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
+    grad_output_mode: str = "unit"
 
 
 def _load_object(path: str) -> Any:
@@ -207,6 +208,7 @@ OP_SPECS = {
             "cuda": "rl_engine.backends.cuda.gemm.mot_routed_gemm.MotRoutedGemmCudaOp",
         },
         grad_input_names=("x", "und_weight", "gen_weight", "und_bias", "gen_bias"),
+        grad_output_mode="token_mean",
     ),
     "rope": OperatorSpec(
         name="rope",
@@ -376,6 +378,7 @@ def make_operator_case(
         inputs=make_operator_inputs(args.op, args, dtype, device),
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
+        grad_output_mode=spec.grad_output_mode,
     )
 
 

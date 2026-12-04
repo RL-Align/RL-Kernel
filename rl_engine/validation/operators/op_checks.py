@@ -29,6 +29,7 @@ class OperatorCase:
     inputs: Mapping[str, Any]
     gold_fn: Callable[..., Any]
     grad_input_names: tuple[str, ...] = ()
+    grad_output_mode: str = "unit"
 
 
 @dataclass(frozen=True)
@@ -224,7 +225,12 @@ def _run_case_backward(
     # would compare different vector-Jacobian products.
     # grad_mode="ones" is the old output.sum().backward() smoke path.
     # grad_mode="random" is closer to training, where dL/doutput is non-uniform.
-    grad_outputs = _make_grad_outputs(candidate_outputs, grad_mode=grad_mode, seed=grad_seed)
+    grad_outputs = _make_grad_outputs(
+        candidate_outputs,
+        grad_mode=grad_mode,
+        seed=grad_seed,
+        grad_output_mode=case.grad_output_mode,
+    )
     shared_upstreams = [
         grad.to(device=output.device, dtype=output.dtype)
         for grad, output in zip(grad_outputs, candidate_outputs, strict=True)
@@ -440,31 +446,40 @@ def _make_grad_outputs(
     *,
     grad_mode: str,
     seed: int,
+    grad_output_mode: str = "unit",
 ) -> list[torch.Tensor]:
     if grad_mode == "ones":
         # All-one upstream gradients make the scalar loss equal output.sum().
-        return [torch.ones_like(output, dtype=torch.float32) for output in outputs]
-    if grad_mode != "random":
+        grad_outputs = [torch.ones_like(output, dtype=torch.float32) for output in outputs]
+    elif grad_mode == "random":
+        grad_outputs = []
+        generators: dict[torch.device, torch.Generator] = {}
+        for output in outputs:
+            if output.device not in generators:
+                # Generators are device-local; a CUDA generator cannot draw CPU tensors.
+                generator = torch.Generator(device=output.device)
+                generator.manual_seed(seed)
+                generators[output.device] = generator
+            # Random upstream gradients test a non-uniform dL/doutput. The same
+            # tensors are later reused for gold so the comparison stays fair.
+            grad_outputs.append(
+                torch.randn(
+                    output.shape,
+                    generator=generators[output.device],
+                    device=output.device,
+                    dtype=torch.float32,
+                )
+            )
+    else:
         raise ValueError(f"unsupported grad_mode: {grad_mode}")
 
-    grad_outputs: list[torch.Tensor] = []
-    generators: dict[torch.device, torch.Generator] = {}
-    for output in outputs:
-        if output.device not in generators:
-            # Generators are device-local; a CUDA generator cannot draw CPU tensors.
-            generator = torch.Generator(device=output.device)
-            generator.manual_seed(seed)
-            generators[output.device] = generator
-        # Random upstream gradients test a non-uniform dL/doutput. The same
-        # tensors are later reused for gold so the comparison stays fair.
-        grad_outputs.append(
-            torch.randn(
-                output.shape,
-                generator=generators[output.device],
-                device=output.device,
-                dtype=torch.float32,
-            )
-        )
+    if grad_output_mode == "token_mean":
+        return [
+            grad / float(output.shape[0]) if output.ndim >= 1 and output.shape[0] > 0 else grad
+            for grad, output in zip(grad_outputs, outputs, strict=True)
+        ]
+    if grad_output_mode != "unit":
+        raise ValueError(f"unsupported grad_output_mode: {grad_output_mode}")
     return grad_outputs
 
 
