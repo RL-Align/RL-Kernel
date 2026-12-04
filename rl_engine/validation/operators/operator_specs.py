@@ -167,6 +167,25 @@ OP_SPECS = {
         },
         grad_input_names=("weight",),
     ),
+    "bagel_latent_embed_io": OperatorSpec(
+        name="bagel_latent_embed_io",
+        op_class="reduction",
+        gold_path=(
+            "rl_engine.reference.model_specific.bagel.latent_embed_io.BagelLatentEmbedIOReference"
+        ),
+        gold_method="forward",
+        candidate_paths={
+            "cuda": (
+                "rl_engine.backends.cuda.model_specific.bagel.latent_embed_io."
+                "BagelLatentEmbedIOCudaOp"
+            ),
+            "cuda-sm90": (
+                "rl_engine.backends.cuda.model_specific.bagel.latent_embed_io."
+                "BagelLatentEmbedIOCudaOp"
+            ),
+        },
+        # The dedicated BAGEL suite supplies the contract's token-mean dY.
+    ),
     "lm_head": OperatorSpec(
         name="lm_head",
         op_class="reduction",

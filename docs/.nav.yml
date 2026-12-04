@@ -32,6 +32,7 @@ nav:
       - operators/sampling.md
       - operators/det-gemm.md
       - operators/embedding.md
+      - operators/bagel-latent-embed-io.md
       - operators/final-logit-softcap.md
   - Developer Guide:
     - contributing/README.md

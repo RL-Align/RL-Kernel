@@ -41,6 +41,7 @@ def make_operator_inputs(
         "swiglu": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
         "embedding": _make_embedding_inputs,
+        "bagel_latent_embed_io": _make_bagel_latent_embed_io_inputs,
         "lm_head": _make_lm_head_inputs,
         "kv_cache_attention": _make_kv_cache_attention_inputs,
     }
@@ -72,6 +73,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
         "embedding": f"{batch}x{seq}x{vocab}x{_normalized_dim(args)}",
+        "bagel_latent_embed_io": f"{batch}x{seq}x64to3584",
         "lm_head": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
         "kv_cache_attention": f"{batch}x{DEFAULT_N_HEADS}x1x{seq + 1}x{DEFAULT_HEAD_DIM}",
     }
@@ -290,6 +292,53 @@ def _make_final_logit_softcap_inputs(
     batch, seq = _batch_seq(args)
     vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
     return {"x": _floating_tensor((batch, seq, vocab), args, dtype, device, 0)}
+
+
+def _make_bagel_latent_embed_io_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    from math import isqrt, sqrt
+
+    from rl_engine.contracts.operators.bagel_latent_embed_io import (
+        FREQ_DIM,
+        HIDDEN_SIZE,
+        MAX_LATENT_SIZE,
+        PATCH_DIM,
+    )
+
+    batch, seq = _batch_seq(args)
+    side = isqrt(seq)
+    if not 0 < seq <= MAX_LATENT_SIZE**2:
+        raise ValueError("bagel_latent_embed_io requires 1 to 4096 tokens per image")
+    if side**2 == seq:
+        grids = [(side, side)]
+    else:
+        rows, tail = divmod(seq, MAX_LATENT_SIZE)
+        grids = [(rows, MAX_LATENT_SIZE)] if rows else []
+        if tail:
+            grids.append((1, tail))
+
+    tokens = batch * seq
+    inputs = {
+        "packed_latent": _floating_tensor((tokens, PATCH_DIM), args, dtype, device, offset=0),
+        "timesteps": torch.linspace(0, 1, tokens, dtype=torch.float32, device=device),
+        "pos_embed_table": _floating_tensor(
+            (MAX_LATENT_SIZE**2, HIDDEN_SIZE), args, dtype, device, offset=1
+        ),
+        "grid_shapes": grids * batch,
+    }
+    for offset, (name, width) in enumerate(
+        (("vae2llm", PATCH_DIM), ("fc1", FREQ_DIM), ("fc2", HIDDEN_SIZE)), start=2
+    ):
+        weight = _floating_tensor(
+            (HIDDEN_SIZE, width), args, torch.float32, device, offset=2 * offset
+        )
+        bias = _floating_tensor(
+            (HIDDEN_SIZE,), args, torch.float32, device, offset=2 * offset + 1
+        )
+        inputs[f"{name}_weight"] = (weight / sqrt(width)).to(dtype)
+        inputs[f"{name}_bias"] = (bias / sqrt(width)).to(dtype)
+    return inputs
 
 
 def _make_embedding_inputs(
