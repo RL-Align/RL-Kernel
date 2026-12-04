@@ -192,27 +192,35 @@ def lm_head_logprob_fused(
 
 class _TensorCoreLmHeadLogprob(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, weight, targets, real_vocab):
+    def forward(ctx, hidden, weight, targets, real_vocab, with_entropy):
         from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import lm_head_forward
 
         hidden = hidden.contiguous()
         weight = weight.contiguous()
         target_1d = targets.reshape(-1).to(torch.int64).contiguous()
-        logp, lse = lm_head_forward(
-            hidden, weight, target_1d, real_vocab, LOGIT_SOFTCAP, IGNORE_INDEX
+        logp, lse, entropy = lm_head_forward(
+            hidden,
+            weight,
+            target_1d,
+            real_vocab,
+            LOGIT_SOFTCAP,
+            IGNORE_INDEX,
+            with_entropy=with_entropy,
         )
+        if entropy is None:
+            entropy = lse.new_empty((0,))
         ctx.save_for_backward(hidden, weight, target_1d, lse)
         ctx.real_vocab = real_vocab
-        ctx.mark_non_differentiable(lse)
-        return logp, lse
+        ctx.mark_non_differentiable(lse, entropy)
+        return logp, lse, entropy
 
     @staticmethod
-    def backward(ctx, grad_logp, grad_lse):
+    def backward(ctx, grad_logp, grad_lse, grad_entropy):
         from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import lm_head_backward
 
         hidden, weight, target_1d, lse = ctx.saved_tensors
         if grad_logp is None:
-            return None, None, None, None
+            return None, None, None, None, None
         d_hidden, d_weight = lm_head_backward(
             hidden,
             weight,
@@ -225,7 +233,7 @@ class _TensorCoreLmHeadLogprob(torch.autograd.Function):
             need_hidden=ctx.needs_input_grad[0],
             need_weight=ctx.needs_input_grad[1],
         )
-        return d_hidden, d_weight, None, None
+        return d_hidden, d_weight, None, None, None
 
 
 def lm_head_logprob_tc(
@@ -236,8 +244,9 @@ def lm_head_logprob_tc(
     valid_vocab_size: int = VALID_VOCAB_SIZE,
     validate: bool = True,
     return_lse: bool = False,
+    return_entropy: bool = False,
 ):
-    """Fused tensor-core LM head + softcap + selected logprob (strict v2 arithmetic).
+    """Fused tensor-core LM head + softcap + selected logprob (strict v3 arithmetic).
 
     ``hidden [T, H]`` BF16 and the stored ``weight [V, H]`` (BF16, or FP32
     master weights cast to BF16) give the FP32 selected logprob of ``targets``
@@ -249,7 +258,11 @@ def lm_head_logprob_tc(
     differ from :func:`lm_head_logprob` (FP32 FFMA tile); the values agree to
     FP32 GEMM rounding. ``validate=False`` skips the target check (a host
     sync) for CUDA-graph capture. With ``return_lse`` the per-row FP32 LSE is
-    also returned (no gradient).
+    also returned (no gradient). With ``return_entropy`` the per-row FP32
+    entropy of the capped distribution is returned too (no gradient), from one
+    more per-tile statistic; ``logp`` and ``lse`` have the same bits with or
+    without it. Return order: ``logp``, then ``lse`` and ``entropy`` when
+    requested.
     """
     if hidden.ndim != 2 or min(hidden.shape) <= 0 or weight.ndim != 2:
         raise ValueError("expected nonempty 2-D hidden and unembedding weight")
@@ -268,7 +281,14 @@ def lm_head_logprob_tc(
         invalid = ((targets < 0) | (targets >= valid_vocab_size)) & ~ignored
         if bool(invalid.any()):
             raise ValueError("target outside valid vocabulary")
-    logp, lse = _TensorCoreLmHeadLogprob.apply(
-        hidden, weight.to(torch.bfloat16), targets, valid_vocab_size
+    logp, lse, entropy = _TensorCoreLmHeadLogprob.apply(
+        hidden, weight.to(torch.bfloat16), targets, valid_vocab_size, return_entropy
     )
-    return (logp, lse) if return_lse else logp
+    if not return_lse and not return_entropy:
+        return logp
+    out = [logp]
+    if return_lse:
+        out.append(lse)
+    if return_entropy:
+        out.append(entropy)
+    return tuple(out)

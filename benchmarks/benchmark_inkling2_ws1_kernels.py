@@ -239,11 +239,16 @@ def bench_lm_head(tokens: int) -> dict:
         hidden, weight, targets, validate=False
     )
     tc = lambda: lm_head_logprob_tc(hidden, weight, targets, validate=False)  # noqa: E731
+    tc_entropy = lambda: lm_head_logprob_tc(  # noqa: E731
+        hidden, weight, targets, validate=False, return_entropy=True
+    )[0]
     result = {}
     for name, fn in (("ffma", ffma), ("ffma_fused", ffma_fused), ("tc", tc), ("cublas", cublas)):
         result[f"{name}_fwd"] = _bench(fn)
         result[f"{name}_fwd_bwd"] = _bench(_grad_run(fn, leaves, grad))
         torch.cuda.empty_cache()
+    with torch.no_grad():
+        result["tc_with_entropy_fwd"] = _bench(tc_entropy)
     return result
 
 

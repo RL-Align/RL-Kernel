@@ -634,3 +634,38 @@ def test_det_gemm_fp32_large_output_offsets():
     tail = _triton_gemm(a[-5:].contiguous(), b, output_dtype=torch.float32)
     assert torch.equal(full[-5:], tail)
     del full
+
+
+def test_lm_head_tc_fused_entropy():
+    from rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc import materialized_logits
+    from rl_engine.models.inkling2.lm_head_logprob import lm_head_logprob_tc
+
+    hidden, weight, targets, valid = _tc_case()
+    grad = torch.linspace(-1, 1, hidden.shape[0], device=DEV)
+
+    def run(with_entropy):
+        h = hidden.clone().requires_grad_()
+        out = lm_head_logprob_tc(
+            h, weight, targets, return_lse=True, return_entropy=with_entropy, validate=False
+        )
+        out[0].backward(grad)
+        return out, h.grad
+
+    (logp, lse, entropy), dh = run(True)
+    (logp0, lse0), dh0 = run(False)
+    # The entropy statistic leaves logp, lse and the gradient bit-identical.
+    assert torch.equal(logp, logp0) and torch.equal(lse, lse0) and torch.equal(dh, dh0)
+    assert not entropy.requires_grad
+    capped = 30.0 * torch.tanh(materialized_logits(hidden, weight[:valid]).double() / 30.0)
+    logq = torch.log_softmax(capped, dim=-1)
+    ref = -(logq.exp() * logq).sum(-1)
+    torch.testing.assert_close(entropy.double(), ref, atol=1e-4, rtol=1e-5)
+    picked = torch.arange(1, hidden.shape[0], 7, device=DEV)
+    part = lm_head_logprob_tc(
+        hidden[picked], weight, targets[picked], return_entropy=True, validate=False
+    )
+    assert torch.equal(part[1], entropy[picked])
+    replay = _capture(
+        lambda: lm_head_logprob_tc(hidden, weight, targets, return_entropy=True, validate=False)
+    )
+    assert torch.equal(replay[1], entropy)
