@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, det_colsum, require_cuda
+from ._common import LAUNCH_OPTS, det_colsum, mul_rn, require_cuda
 from .attn_res import inv_hidden, lane_split, row_tree
 
 
@@ -60,13 +60,13 @@ def _rms_fwd_kernel(
     rmask = rows < ROWS
     xm, xt = load_row_tile(X, rows, rmask, H, M, TL)
     r = libdevice.rsqrt(row_tree(xm * xm, xt * xt, BR, M, TL) * INV_H + EPS)
-    ym = xm * r[:, None]
-    yt = xt * r[:, None]
+    ym = mul_rn(xm, r[:, None])
+    yt = mul_rn(xt, r[:, None])
     if HAS_W:
         one = tl.zeros([BR], dtype=tl.int64)
         wm, wt = load_row_tile(W, one, rmask, H, M, TL)
-        ym = ym * wm
-        yt = yt * wt
+        ym = mul_rn(ym, wm)
+        yt = mul_rn(yt, wt)
     store_row_tile(Y, ym, yt, rows, rmask, H, M, TL)
     tl.store(R + rows, r, mask=rmask)
 

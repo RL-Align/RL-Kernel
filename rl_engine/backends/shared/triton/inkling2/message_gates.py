@@ -41,7 +41,15 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, TOKEN_CHUNK, det_colsum, det_matmul, require_cuda, tree_sum_rows
+from ._common import (
+    LAUNCH_OPTS,
+    TOKEN_CHUNK,
+    det_colsum,
+    det_matmul,
+    mul_rn,
+    require_cuda,
+    tree_sum_rows,
+)
 from .attn_res import inv_hidden, row_tree
 from .rmsnorm_tree import load_row_tile, row_config
 
@@ -182,9 +190,9 @@ def _out_norm_kernel(
     r = libdevice.rsqrt(tree_sum_rows(sp, BM, NBPC) * INV_H + EPS)
     m2 = rmask[:, None] & nmask[None, :]
     offs = rows[:, None] * H + nn[None, :]
-    y = tl.load(OUT + offs, mask=m2, other=0.0) * r[:, None]
+    y = mul_rn(tl.load(OUT + offs, mask=m2, other=0.0), r[:, None])
     if HAS_W:
-        y = y * tl.load(W + nn, mask=nmask, other=0.0).to(tl.float32)[None, :]
+        y = mul_rn(y, tl.load(W + nn, mask=nmask, other=0.0).to(tl.float32)[None, :])
     tl.store(Y + offs, y.to(Y.dtype.element_ty), mask=m2)
     if tl.program_id(1) == 0:
         tl.store(RO + rows, r, mask=rmask)

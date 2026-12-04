@@ -41,7 +41,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, det_colsum, require_cuda, tree_sum_rows
+from ._common import LAUNCH_OPTS, add_rn, det_colsum, mul_rn, require_cuda, tree_sum_rows
 
 MAX_SOURCES = 16
 MAX_QUERIES = 4
@@ -204,13 +204,20 @@ def _source(
 
 @triton.jit
 def _col(tile, idx, i: tl.constexpr):
-    # Exact: every other lane contributes +0 (values here are never -0).
-    return tl.sum(tl.where(idx[None, :] == i, tile, 0.0), axis=1)
+    """Column i of ``[QP, NP]``, exactly.
+
+    A max over the masked row (filler -inf) returns the value bit for bit in
+    any reduction order. A masked *sum* would be exact too, but Triton 3.8
+    merges a chain of such sums (the softmax denominator's left fold) into
+    one reduction and re-associates the fold; a max chain cannot be merged.
+    """
+    return tl.max(tl.where(idx[None, :] == i, tile, float("-inf")), axis=1)
 
 
 @triton.jit
 def _scalar_at(vec, idx, i: tl.constexpr):
-    return tl.sum(tl.where(idx == i, vec, 0.0), axis=0)
+    """Element i of ``[NP]``, exactly (see ``_col``)."""
+    return tl.max(tl.where(idx == i, vec, float("-inf")), axis=0)
 
 
 @triton.jit
@@ -267,7 +274,7 @@ def _softmax_parts(logits, idx, N: tl.constexpr):
     exps = libdevice.exp(logits - peak[:, None])
     denom = _col(exps, idx, 0)
     for i in tl.static_range(1, N):
-        denom = denom + _col(exps, idx, i)
+        denom = add_rn(denom, _col(exps, idx, i))
     return exps, denom
 
 
@@ -308,8 +315,8 @@ def _mix(
         )
         ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
         inv = libdevice.rsqrt(ss * INV_H + _EPS)
-        om = tl.broadcast_to(tl.reshape(vm * inv, [1, M]), [QP, M])
-        ot = tl.broadcast_to(tl.reshape(vt * inv, [1, TLS]), [QP, TLS])
+        om = tl.broadcast_to(tl.reshape(mul_rn(vm, inv), [1, M]), [QP, M])
+        ot = tl.broadcast_to(tl.reshape(mul_rn(vt, inv), [1, TLS]), [QP, TLS])
     else:
         QM, QT = _gather_rows(Q0, Q1, Q2, Q3, QSCALE, qi, NQ, H, QP, M, TL, TLS)
         idx = tl.arange(0, NP)
@@ -376,14 +383,14 @@ def _mix(
             )
             inv = _scalar_at(invs, idx, i)
             p = tl.math.div_rn(_col(exps, idx, i), denom)
-            tm = p[:, None] * tl.reshape(vm * inv, [1, M])
-            tt = p[:, None] * tl.reshape(vt * inv, [1, TLS])
+            tm = mul_rn(p[:, None], tl.reshape(mul_rn(vm, inv), [1, M]))
+            tt = mul_rn(p[:, None], tl.reshape(mul_rn(vt, inv), [1, TLS]))
             if i == 0:
                 om = tm
                 ot = tt
             else:
-                om = om + tm
-                ot = ot + tt
+                om = add_rn(om, tm)
+                ot = add_rn(ot, tt)
     return om, ot
 
 
@@ -440,12 +447,12 @@ def _attn_res_fwd_kernel(
     if NORM:
         ss = row_tree(om * om, ot * ot, QP, M, TL)
         r = libdevice.rsqrt(ss * INV_H + NEPS)
-        om = om * r[:, None]
-        ot = ot * r[:, None]
+        om = mul_rn(om, r[:, None])
+        ot = mul_rn(ot, r[:, None])
         if HAS_W:
             wm, wt = _gather_rows(W0, W1, W2, W3, 1.0, qi, NQ, H, QP, M, TL, TLS)
-            om = om * wm
-            ot = ot * wt
+            om = mul_rn(om, wm)
+            ot = mul_rn(ot, wt)
     _store_rows(OUT, om, ot, qi, qmask, T * H, row_off, H, M, TL)
 
 

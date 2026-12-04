@@ -26,7 +26,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, det_colsum, require_cuda, tree_sum_rows
+from ._common import LAUNCH_OPTS, det_colsum, mul_rn, require_cuda, tree_sum_rows
 
 LOG_SCALING_FLOOR = 8192.0
 LOG_SCALING_ALPHA = 0.1
@@ -70,16 +70,17 @@ def _clip_fwd_kernel(
     value = x.to(tl.float32)
     if HAS_SCALE:
         head = rows % NH
-        value = value * tl.load(
-            SCALE + head[:, None] * D + dd[None, :], mask=rmask[:, None], other=0.0
-        ).to(tl.float32)
+        value = mul_rn(
+            value,
+            tl.load(SCALE + head[:, None] * D + dd[None, :], mask=rmask[:, None], other=0.0),
+        )
     ss = tree_sum_rows(value * value, BR, D)
     norm = tl.where(ss > 0, tl.sqrt_rn(ss), ss)
     factor = tl.minimum(tl.math.div_rn(1.0, norm + _EPS) * THRESHOLD, 1.0)
-    out = (value * factor[:, None]).to(X.dtype.element_ty)
+    out = mul_rn(value, factor[:, None]).to(X.dtype.element_ty)
     if OSCALE != 0:
         tau = _tau(OS, rows // NH, rmask, OSCALE)
-        out = (out.to(tl.float32) * tau[:, None]).to(X.dtype.element_ty)
+        out = mul_rn(out, tau[:, None]).to(X.dtype.element_ty)
     tl.store(OUT + offs, out, mask=rmask[:, None])
 
 
@@ -139,7 +140,7 @@ def _log_scale_kernel(X, POS, OUT, NUMEL, INNER, BLOCK: tl.constexpr):
     t = offs // INNER
     tau = _tau(POS, t, mask, 2)
     x = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32)
-    tl.store(OUT + offs, (x * tau).to(OUT.dtype.element_ty), mask=mask)
+    tl.store(OUT + offs, mul_rn(x, tau).to(OUT.dtype.element_ty), mask=mask)
 
 
 def _oscale_mode(output_scale, positions) -> tuple[int, torch.Tensor | None]:

@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, require_cuda
+from ._common import LAUNCH_OPTS, mul_rn, require_cuda
 
 
 @triton.jit
@@ -36,7 +36,7 @@ def _sink_gate_fwd_kernel(C, LSE, SINK, GATE, OUT, NH, HD, BH: tl.constexpr, BD:
     lse = tl.load(LSE + t * NH + hh, mask=hmask, other=0.0)
     sink = tl.load(SINK + t * NH + hh, mask=hmask, other=0.0).to(tl.float32)
     scale = _sigmoid(lse - sink)
-    out = (c * _sigmoid(g)) * scale[:, None]
+    out = mul_rn(mul_rn(c, _sigmoid(g)), scale[:, None])
     tl.store(OUT + offs, out, mask=m2)
 
 

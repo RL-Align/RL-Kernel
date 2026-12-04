@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ._common import LAUNCH_OPTS, TOKEN_CHUNK, det_matmul, require_cuda
+from ._common import LAUNCH_OPTS, TOKEN_CHUNK, add_rn, det_matmul, mul_rn, require_cuda
 
 REL_DIM = 16
 _BR = 32
@@ -38,11 +38,11 @@ def _rel_proj_fwd_kernel(REL, W, OUT, ROWS, E, D: tl.constexpr, BR: tl.constexpr
     ctype = REL.dtype.element_ty
     r = tl.load(REL + rows * D, mask=rmask, other=0.0).to(tl.float32)
     w = tl.load(W + cols, mask=cmask, other=0.0).to(ctype).to(tl.float32)
-    acc = r[:, None] * w[None, :]
+    acc = mul_rn(r[:, None], w[None, :])
     for c in tl.static_range(1, D):
         r = tl.load(REL + rows * D + c, mask=rmask, other=0.0).to(tl.float32)
         w = tl.load(W + c * E + cols, mask=cmask, other=0.0).to(ctype).to(tl.float32)
-        acc = acc + r[:, None] * w[None, :]
+        acc = add_rn(acc, mul_rn(r[:, None], w[None, :]))
     tl.store(
         OUT + rows[:, None] * E + cols[None, :],
         acc.to(OUT.dtype.element_ty),

@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ._common import LAUNCH_OPTS, require_cuda
+from ._common import LAUNCH_OPTS, add_rn, mul_rn, require_cuda
 
 TOP_K = 8
 _BH = 512
@@ -34,8 +34,8 @@ def _merge_fwd_kernel(G, MAP, W, OUT, HID, HAS_W: tl.constexpr, K: tl.constexpr,
         src = tl.load(MAP + t * K + s).to(tl.int64)
         v = tl.load(G + src * HID + cols, mask=cmask, other=0.0).to(tl.float32)
         if HAS_W:
-            v = v * tl.load(W + t * K + s).to(tl.float32)
-        acc = acc + v
+            v = mul_rn(v, tl.load(W + t * K + s))
+        acc = add_rn(acc, v)
     tl.store(OUT + t * HID + cols, acc.to(OUT.dtype.element_ty), mask=cmask)
 
 
@@ -137,9 +137,9 @@ def _residual_kernel(P, A, M, OUT, NUMEL, BOUNDARY: tl.constexpr, BLOCK: tl.cons
     a = tl.load(A + offs, mask=mask, other=0.0).to(tl.float32)
     m = tl.load(M + offs, mask=mask, other=0.0).to(tl.float32)
     if BOUNDARY:
-        y = a + m
+        y = add_rn(a, m)
     else:
-        y = (tl.load(P + offs, mask=mask, other=0.0).to(tl.float32) + a) + m
+        y = add_rn(add_rn(tl.load(P + offs, mask=mask, other=0.0), a), m)
     tl.store(OUT + offs, y.to(OUT.dtype.element_ty), mask=mask)
 
 
