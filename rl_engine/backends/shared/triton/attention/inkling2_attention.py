@@ -60,15 +60,18 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 BLOCK_M = 64
 BLOCK_N = 64
-NUM_WARPS = 4
-NUM_STAGES = 2
 BWD_BLOCK_M = 64
 BWD_BLOCK_N = 64
-# fixed per kernel (B200): dq spills heavily with 4 warps; dk/dv is fastest with 4 warps
-BWD_DQ_NUM_WARPS = 8
-BWD_DQ_NUM_STAGES = 3
-BWD_DKV_NUM_WARPS = 4
-BWD_DKV_NUM_STAGES = 1
+# Launch configs, fixed per GPU architecture (compute capability major): (num_warps,
+# num_stages) of the forward, dq and dk/dv kernels.  A config never depends on the batch.
+# SM100 values are measured on B200 (dq spills registers with 4 warps; dk/dv is fastest
+# with 4 warps / 1 stage; more forward stages or 8 forward warps are slower).  SM90 starts
+# from the same values: not yet tuned on H100 (the H100 handoff measures the candidates).
+LAUNCH_CONFIGS = {
+    10: {"fwd": (4, 2), "dq": (8, 3), "dkv": (4, 1)},
+    9: {"fwd": (4, 2), "dq": (8, 3), "dkv": (4, 1)},
+}
+_DEFAULT_ARCH = 10
 
 # auto GQA packing when sequences average at most this many query tokens (decode, verify)
 PACK_GQA_MAX_TOKENS_PER_SEQ = 16
@@ -949,8 +952,17 @@ def _aligned(t: torch.Tensor) -> torch.Tensor:
 
 
 @functools.lru_cache(maxsize=None)
+def _cc_major(device: torch.device) -> int:
+    return torch.cuda.get_device_capability(device)[0]
+
+
+def _launch_opts(device: torch.device, kernel: str) -> dict:
+    warps, stages = LAUNCH_CONFIGS.get(_cc_major(device), LAUNCH_CONFIGS[_DEFAULT_ARCH])[kernel]
+    return {"num_warps": warps, "num_stages": stages}
+
+
 def _has_tma(device: torch.device) -> bool:
-    return torch.cuda.get_device_capability(device)[0] >= 9
+    return _cc_major(device) >= 9
 
 
 def _next_power_of_2(value: int) -> int:
@@ -1223,8 +1235,7 @@ def _launch_fwd(
         STORE_CTX=store_ctx,
         GATED=gated,
         USE_TMA=use_tma,
-        num_warps=NUM_WARPS,
-        num_stages=NUM_STAGES,
+        **_launch_opts(q.device, "fwd"),
     )
     return ctx_out, lse, y
 
@@ -1366,8 +1377,7 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             num_seqs,
             *strides,
             **common,
-            num_warps=BWD_DQ_NUM_WARPS,
-            num_stages=BWD_DQ_NUM_STAGES,
+            **_launch_opts(q.device, "dq"),
         )
         _ink2_attn_bwd_dkv_kernel[(meta.grid, k.shape[1])](
             q,
@@ -1385,8 +1395,7 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
             num_seqs,
             *strides,
             **common,
-            num_warps=BWD_DKV_NUM_WARPS,
-            num_stages=BWD_DKV_NUM_STAGES,
+            **_launch_opts(q.device, "dkv"),
         )
         dgate_out = dgate.view(ctx.gate_shape) if ctx.gated else None
         return dq, dk, dv, drel, dgate_out, dsinks, None, None, None, None
