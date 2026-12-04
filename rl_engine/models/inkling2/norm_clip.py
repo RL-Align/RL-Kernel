@@ -151,3 +151,57 @@ def inkling_l2_clip_strict(
     return l2_clip_triton(
         x, threshold=threshold, scale=scale, output_scale=output_scale, positions=positions
     )
+
+
+def inkling_rmsnorm_tree_reference(
+    x: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    *,
+    eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Fixed-tree RMSNorm on any device: ``inkling_rmsnorm``'s CPU formula.
+
+    ``x * rsqrt(fixed_sum_last(x^2) / H + eps)`` in FP32, times the FP32
+    weight, cast once. This is the norm contract of the fused INK-56 kernels
+    (AttnRes + norm, message blend + norm, ``inkling_rmsnorm_tree_strict``).
+    The GPU path of ``inkling_rmsnorm`` (``rmsnorm_triton``) reduces with
+    ``tl.sum`` instead and is not bit-identical to it.
+    """
+    if x.ndim < 1 or x.shape[-1] == 0:
+        raise ValueError("expected a nonempty last axis")
+    rows = x.float()
+    y = rows * torch.rsqrt(fixed_sum_last(rows.square()) / rows.shape[-1] + eps)
+    if weight is not None:
+        y = y * weight.float()
+    return y.to(out_dtype)
+
+
+def inkling_rmsnorm_tree_strict(
+    x: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    *,
+    eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Batch-invariant Triton RMSNorm, bit-identical to ``inkling_rmsnorm_tree_reference``.
+
+    Forward and deterministic backward (token-chunked weight gradient). CPU
+    and ROCm run the reference.
+    """
+    if x.ndim < 2 or x.shape[-1] == 0 or x.numel() == 0:
+        raise ValueError("expected nonempty rows")
+    if not math.isfinite(eps) or eps <= 0:
+        raise ValueError("eps must be finite and positive")
+    if x.dtype not in (torch.float32, torch.bfloat16) or out_dtype not in (
+        torch.float32,
+        torch.bfloat16,
+    ):
+        raise TypeError("expected BF16 or FP32 input and output")
+    if weight is not None and (weight.shape != (x.shape[-1],) or weight.device != x.device):
+        raise ValueError("weight must be [hidden] on the input device")
+    if not x.is_cuda or torch.version.hip is not None:
+        return inkling_rmsnorm_tree_reference(x, weight, eps=eps, out_dtype=out_dtype)
+    from rl_engine.backends.shared.triton.inkling2 import rmsnorm_tree_triton
+
+    return rmsnorm_tree_triton(x, weight, eps=eps, out_dtype=out_dtype)

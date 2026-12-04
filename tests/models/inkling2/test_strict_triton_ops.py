@@ -7,6 +7,7 @@ import torch
 
 from rl_engine.models.inkling2.attn_res_mix import (
     block_attention_residual,
+    block_attention_residual_multi_strict,
     block_attention_residual_strict,
 )
 from rl_engine.models.inkling2.expert_merge import (
@@ -23,6 +24,7 @@ from rl_engine.models.inkling2.log_scaling import (
 from rl_engine.models.inkling2.message_gates import (
     GateWeights,
     blend_cross_pass_message,
+    blend_cross_pass_message_rmsnorm_strict,
     blend_cross_pass_message_strict,
 )
 from rl_engine.models.inkling2.norm_clip import (
@@ -30,6 +32,8 @@ from rl_engine.models.inkling2.norm_clip import (
     REL_THRESHOLD,
     inkling_l2_clip,
     inkling_l2_clip_strict,
+    inkling_rmsnorm_tree_reference,
+    inkling_rmsnorm_tree_strict,
 )
 from rl_engine.models.inkling2.relative_bias import (
     project_relative_logits,
@@ -451,6 +455,243 @@ def test_forward_ops_capture_in_cuda_graph():
         )
 
     eager = run()  # also compiles every kernel before capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    graph.replay()
+    torch.cuda.synchronize()
+    for a, b in zip(captured, eager, strict=True):
+        assert torch.equal(a, b)
+
+
+# ---------------------------------------------------------------- INK-56 O3
+
+
+def _tree_norm(x, w, out_dtype=torch.bfloat16):
+    return inkling_rmsnorm_tree_reference(x, w, eps=1e-6, out_dtype=out_dtype)
+
+
+@pytest.mark.parametrize("n_sources", [1, 2, 5, 9])
+@pytest.mark.parametrize("n_queries", [1, 3, 4])
+@pytest.mark.parametrize("addend", [False, True])
+def test_attn_res_multi_query_bitwise(n_sources, n_queries, addend):
+    srcs, _, add = _attn_res_inputs(n_sources, 400, addend, seed=11)
+    g = torch.Generator(device="cuda").manual_seed(12)
+    queries = [torch.randn(HIDDEN, device=_dev(), generator=g) for _ in range(n_queries)]
+
+    def multi(*xs):
+        *ss, a = xs
+        outs = block_attention_residual_multi_strict(ss[:-1], ss[-1], queries, partial_addend=a)
+        return torch.stack(outs, dim=1)  # [T, Q, H]: rows stay leading
+
+    def slicer(xs, lo, hi):
+        return tuple(None if x is None else x[lo:hi] for x in xs)
+
+    full = _rows_invariant(multi, (*srcs, add), slicer)
+    for j, q in enumerate(queries):
+        single = block_attention_residual_strict(srcs[:-1], srcs[-1], q, partial_addend=add)
+        reference = block_attention_residual(srcs[:-1], srcs[-1], q, partial_addend=add)
+        assert torch.equal(full[:, j], single)
+        assert torch.equal(single, reference)
+
+
+@pytest.mark.parametrize("hidden", [17, 128, 2048, 3072])
+def test_attn_res_lane_split_any_hidden(hidden):
+    g = torch.Generator(device="cuda").manual_seed(13)
+    srcs = [torch.randn(65, hidden, device=_dev(), generator=g).bfloat16() for _ in range(3)]
+    srcs[1][7] = -0.0  # an all -0 row in one source
+    qs = [torch.randn(hidden, device=_dev(), generator=g) for _ in range(2)]
+    outs = block_attention_residual_multi_strict(srcs[:-1], srcs[-1], qs)
+    for q, out in zip(qs, outs, strict=True):
+        assert torch.equal(out, block_attention_residual(srcs[:-1], srcs[-1], q))
+    w = torch.randn(hidden, device=_dev(), generator=g)
+    normed = block_attention_residual_multi_strict(
+        srcs[:-1], srcs[-1], qs, rmsnorm=True, rmsnorm_weights=[w, w]
+    )
+    for out, y in zip(outs, normed, strict=True):
+        assert torch.equal(y, _tree_norm(out, w))
+
+
+@pytest.mark.parametrize("n_sources", [1, 4])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+def test_attn_res_fused_rmsnorm_bitwise(n_sources, weighted, out_dtype):
+    srcs, _, add = _attn_res_inputs(n_sources, 333, True, seed=14)
+    g = torch.Generator(device="cuda").manual_seed(15)
+    queries = [torch.randn(HIDDEN, device=_dev(), generator=g) for _ in range(3)]
+    weights = (
+        [1 + 0.1 * torch.randn(HIDDEN, device=_dev(), generator=g) for _ in range(3)]
+        if weighted
+        else None
+    )
+
+    def fused(*xs):
+        *ss, a = xs
+        outs = block_attention_residual_multi_strict(
+            ss[:-1], ss[-1], queries, partial_addend=a, rmsnorm=True,
+            rmsnorm_weights=weights, out_dtype=out_dtype,
+        )  # fmt: skip
+        return torch.stack(outs, dim=1)
+
+    def slicer(xs, lo, hi):
+        return tuple(x[lo:hi] for x in xs)
+
+    full = _rows_invariant(fused, (*srcs, add), slicer)
+    assert full.dtype == out_dtype
+    for j, q in enumerate(queries):
+        mix = block_attention_residual(srcs[:-1], srcs[-1], q, partial_addend=add)
+        expected = _tree_norm(mix, weights[j] if weighted else None, out_dtype)
+        assert torch.equal(full[:, j], expected)
+
+
+@pytest.mark.parametrize("n_sources", [1, 4])
+@pytest.mark.parametrize("rmsnorm", [False, True])
+def test_attn_res_multi_backward(n_sources, rmsnorm):
+    srcs, _, add = _attn_res_inputs(n_sources, 257, True, seed=16)
+    srcs = [s.float().requires_grad_(True) for s in srcs]
+    add = add.float().requires_grad_(True)
+    g = torch.Generator(device="cuda").manual_seed(17)
+    qs = [torch.randn(HIDDEN, device=_dev(), generator=g).requires_grad_(True) for _ in range(3)]
+    ws = [(1 + 0.1 * torch.randn(HIDDEN, device=_dev(), generator=g)).requires_grad_(True)
+          for _ in range(3)]  # fmt: skip
+    grad = torch.randn(257, 3, HIDDEN, device=_dev())
+    nq = 3
+
+    def strict(*xs):
+        ss, a, q3, w3 = (
+            xs[:n_sources],
+            xs[n_sources],
+            xs[n_sources + 1 : n_sources + 1 + nq],
+            xs[-nq:],
+        )
+        outs = block_attention_residual_multi_strict(
+            ss[:-1], ss[-1], list(q3), partial_addend=a, rmsnorm=rmsnorm,
+            rmsnorm_weights=list(w3) if rmsnorm else None, out_dtype=torch.float32,
+        )  # fmt: skip
+        return torch.stack(outs, dim=1)
+
+    def ref(*xs):
+        ss, a, q3, w3 = (
+            xs[:n_sources],
+            xs[n_sources],
+            xs[n_sources + 1 : n_sources + 1 + nq],
+            xs[-nq:],
+        )
+        outs = [block_attention_residual(ss[:-1], ss[-1], q, partial_addend=a) for q in q3]
+        if rmsnorm:
+            outs = [_tree_norm(o, w, torch.float32) for o, w in zip(outs, w3, strict=True)]
+        return torch.stack(outs, dim=1)
+
+    if n_sources == 1:
+        for q in qs:
+            q.requires_grad_(False)
+    if not rmsnorm:
+        for w in ws:
+            w.requires_grad_(False)
+    inputs = (*srcs, add, *qs, *ws)
+    actual = _assert_deterministic(strict, inputs, grad)
+    expected = _grads(ref, inputs, grad)
+    _assert_close_grads(actual, expected, rtol=1e-3, atol=1e-4)
+    sub = _grads(strict, tuple(x[:65] if x.ndim == 2 else x for x in inputs), grad[:65])
+    for a, b in zip(sub[: n_sources + 1], actual[: n_sources + 1], strict=True):
+        assert torch.equal(a, b[:65])
+
+
+@pytest.mark.parametrize("hidden", [2304, 128, 17, 3072])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_rmsnorm_tree_strict(hidden, dtype, weighted):
+    g = torch.Generator(device="cuda").manual_seed(18)
+    x = (torch.randn(333, hidden, device=_dev(), generator=g) * 3).to(dtype)
+    x[4] = -0.0
+    w = (1 + 0.1 * torch.randn(hidden, device=_dev(), generator=g)) if weighted else None
+
+    def strict(xx):
+        return inkling_rmsnorm_tree_strict(xx, w)
+
+    full = _rows_invariant(strict, (x,), lambda xs, lo, hi: (xs[0][lo:hi],))
+    assert torch.equal(full, _tree_norm(x, w))
+    inputs = (x.float().requires_grad_(True),) + ((w.requires_grad_(True),) if weighted else ())
+    grad = torch.randn(333, hidden, device=_dev())
+
+    def strict_g(xx, *ww):
+        return inkling_rmsnorm_tree_strict(xx, ww[0] if ww else None, out_dtype=torch.float32)
+
+    def ref_g(xx, *ww):
+        return _tree_norm(xx, ww[0] if ww else None, torch.float32)
+
+    actual = _assert_deterministic(strict_g, inputs, grad)
+    _assert_close_grads(actual, _grads(ref_g, inputs, grad), rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("bf16_destination", [False, True])
+def test_message_gate_fused_rmsnorm(weighted, bf16_destination):
+    dest, msg, down, gain, forget = _gate_inputs(400, seed=19)
+    if bf16_destination:
+        dest = dest.bfloat16()
+    gw = GateWeights(down, gain, forget)
+    g = torch.Generator(device="cuda").manual_seed(20)
+    w = (1 + 0.1 * torch.randn(HIDDEN, device=_dev(), generator=g)) if weighted else None
+
+    def fused(d, m):
+        return blend_cross_pass_message_rmsnorm_strict(d, m, gw, w)
+
+    full = _rows_invariant(fused, (dest, msg), lambda xs, lo, hi: tuple(x[lo:hi] for x in xs))
+    assert full.dtype == torch.bfloat16
+    assert torch.equal(full, _tree_norm(blend_cross_pass_message_strict(dest, msg, gw), w))
+
+    inputs = tuple(t.float().requires_grad_(True) for t in (dest, msg, down, gain, forget))
+    if weighted:
+        inputs = inputs + (w.requires_grad_(True),)
+    grad = torch.randn(400, HIDDEN, device=_dev())
+
+    def strict_g(d, m, a, b, c, *ww):
+        return blend_cross_pass_message_rmsnorm_strict(
+            d, m, GateWeights(a, b, c), ww[0] if ww else None, out_dtype=torch.float32
+        )
+
+    def ref_g(d, m, a, b, c, *ww):
+        blended = blend_cross_pass_message_strict(d, m, GateWeights(a, b, c))
+        return _tree_norm(blended, ww[0] if ww else None, torch.float32)
+
+    actual = _assert_deterministic(strict_g, inputs, grad)
+    # Same blend kernel on both sides; the norm VJPs differ only by FP32 order,
+    # but the gate backward rounds dg/df to BF16 (as Miles does), so a few
+    # roundings flip: use the message-gate backward criterion.
+    for a, b in zip(actual, _grads(ref_g, inputs, grad), strict=True):
+        assert (a - b).abs().max().item() <= 3e-2 * b.abs().max().item() + 1e-4
+        assert torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0) > 0.999
+    sub = _grads(strict_g, (inputs[0][:65], inputs[1][:65], *inputs[2:]), grad[:65])
+    assert torch.equal(sub[0], actual[0][:65]) and torch.equal(sub[1], actual[1][:65])
+
+
+def test_o3_fused_ops_capture_in_cuda_graph():
+    srcs, _, add = _attn_res_inputs(4, 96, True, seed=21)
+    g = torch.Generator(device="cuda").manual_seed(22)
+    qs = [torch.randn(HIDDEN, device=_dev(), generator=g) for _ in range(4)]
+    ws = [torch.randn(HIDDEN, device=_dev(), generator=g) for _ in range(3)]
+    dest, msg, down, gain, forget = _gate_inputs(96, seed=23)
+    gw = GateWeights(down, gain, forget)
+    x = torch.randn(96, HIDDEN, device=_dev(), generator=g).bfloat16()
+
+    def run():
+        return (
+            *block_attention_residual_multi_strict(srcs[:-1], srcs[-1], qs),
+            *block_attention_residual_multi_strict(
+                srcs[:-1],
+                srcs[-1],
+                qs[:3],
+                partial_addend=add,
+                rmsnorm=True,
+                rmsnorm_weights=ws,
+            ),  # fmt: skip
+            blend_cross_pass_message_rmsnorm_strict(dest, msg, gw, ws[0]),
+            inkling_rmsnorm_tree_strict(x, ws[1]),
+        )
+
+    eager = run()
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

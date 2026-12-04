@@ -116,3 +116,46 @@ def blend_loop_streams_strict(
         name: blend_cross_pass_message_strict(destinations[name], messages[name], controllers[name])
         for name in STREAMS
     }
+
+
+def blend_cross_pass_message_rmsnorm_strict(
+    destination: torch.Tensor,
+    message: torch.Tensor,
+    weights: GateWeights,
+    rmsnorm_weight: torch.Tensor | None,
+    *,
+    eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Message gate followed by the fixed-tree RMSNorm, fused (INK-56 O3).
+
+    Equals ``inkling_rmsnorm_tree_reference(blend_cross_pass_message_strict(
+    destination, message, weights), rmsnorm_weight)`` bit for bit, without
+    writing the FP32 blend to the caller. Use it where Miles normalizes the
+    controller output (attention input norms, MLP norm). CPU runs the
+    reference composition.
+    """
+    _validate_gate(destination, message, weights)
+    if rmsnorm_weight is not None and (
+        rmsnorm_weight.shape != (destination.shape[-1],)
+        or rmsnorm_weight.device != destination.device
+    ):
+        raise ValueError("norm weight must be [hidden] on the gate device")
+    if not destination.is_cuda or torch.version.hip is not None:
+        from rl_engine.models.inkling2.norm_clip import inkling_rmsnorm_tree_reference
+
+        blended = blend_cross_pass_message(destination, message, weights)
+        return inkling_rmsnorm_tree_reference(blended, rmsnorm_weight, eps=eps, out_dtype=out_dtype)
+    from rl_engine.backends.shared.triton.inkling2 import blend_cross_pass_message_triton
+
+    return blend_cross_pass_message_triton(
+        destination,
+        message,
+        weights.down,
+        weights.gain,
+        weights.forget,
+        norm_weight=rmsnorm_weight,
+        normalize=True,
+        norm_eps=eps,
+        out_dtype=out_dtype,
+    )

@@ -10,7 +10,8 @@ Miles ``MessageController``:
 
 Forward, five launches, every one with a fixed configuration:
 
-1. ``rstd``: per-row inverse RMS of each half (fixed in-row reduction).
+1. ``rstd``: per-row inverse RMS of each half with the fixed pair tree
+   (2048 + 256 lanes), the same reduction as ``fixed_sum_last``.
 2. ``skinny`` (one launch per half): the rank-64 down projection. Each
    H-wide half of K is cut into a FIXED number of chunks
    (``_K_SPLITS_PER_HALF``, never chosen from the row count); each program
@@ -18,6 +19,10 @@ Forward, five launches, every one with a fixed configuration:
 3. ``fold``: partials are added in chunk order, then rounded once to BF16.
 4. ``blend``: a 2D grid over (64 rows, 128 columns) runs the gain/forget
    GEMMs and the FP32 blend.
+5. optional ``out_norm``: the blend RMS-normalized with the fixed pair tree
+   (each aligned 128-column block's subtree from ``blend``, folded by a
+   tree), times the norm weight, cast once (BF16). Bit-identical to
+   ``inkling_rmsnorm_tree_reference`` of the FP32 blend.
 
 Every row's arithmetic is the same whatever the number of rows, so the
 output is batch invariant. cuBLAS ``F.linear`` in the reference may pick a
@@ -36,7 +41,9 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, TOKEN_CHUNK, det_matmul, require_cuda
+from ._common import LAUNCH_OPTS, TOKEN_CHUNK, det_colsum, det_matmul, require_cuda, tree_sum_rows
+from .attn_res import inv_hidden, row_tree
+from .rmsnorm_tree import load_row_tile, row_config
 
 RANK = 64
 _EPS = tl.constexpr(1e-6)
@@ -44,25 +51,19 @@ _BM = 64  # rows per tile, every kernel
 _BK = 64  # K step of the skinny GEMM
 _BN = 128  # columns per blend / norm-backward tile
 _K_SPLITS_PER_HALF = 4  # fixed split of each H-wide half of K
-_RSTD_ROWS = 16
 
 
 @triton.jit
-def _rstd_kernel(D, M, RSTD, T, H, INV_H, BR: tl.constexpr, BK: tl.constexpr):
+def _rstd_kernel(
+    D, M, RSTD, T, H, INV_H, BR: tl.constexpr, MM: tl.constexpr, TL: tl.constexpr
+):  # fmt: skip
+    """Per-row inverse RMS of each half with the fixed pair tree (main + tail lanes)."""
     rows = (tl.program_id(0) * BR + tl.arange(0, BR)).to(tl.int64)
     rmask = rows < T
-    acc_d = tl.zeros((BR, BK), dtype=tl.float32)
-    acc_m = tl.zeros((BR, BK), dtype=tl.float32)
-    for k0 in range(0, H, BK):
-        kk = k0 + tl.arange(0, BK)
-        m2 = rmask[:, None] & (kk[None, :] < H)
-        offs = rows[:, None] * H + kk[None, :]
-        d = tl.load(D + offs, mask=m2, other=0.0).to(tl.float32)
-        m = tl.load(M + offs, mask=m2, other=0.0).to(tl.float32)
-        acc_d += d * d
-        acc_m += m * m
-    rd = libdevice.rsqrt(tl.sum(acc_d, axis=1) * INV_H + _EPS)
-    rm = libdevice.rsqrt(tl.sum(acc_m, axis=1) * INV_H + _EPS)
+    xm, xt = load_row_tile(D, rows, rmask, H, MM, TL)
+    rd = libdevice.rsqrt(row_tree(xm * xm, xt * xt, BR, MM, TL) * INV_H + _EPS)
+    xm, xt = load_row_tile(M, rows, rmask, H, MM, TL)
+    rm = libdevice.rsqrt(row_tree(xm * xm, xt * xt, BR, MM, TL) * INV_H + _EPS)
     tl.store(RSTD + rows * 2, rd, mask=rmask)
     tl.store(RSTD + rows * 2 + 1, rm, mask=rmask)
 
@@ -143,8 +144,9 @@ def _gain_forget(h, WG, WF, nn, nmask, R: tl.constexpr):
 
 @triton.jit
 def _blend_kernel(
-    D, M, WG, WF, HIN, OUT, T, H, R: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr
-):
+    D, M, WG, WF, HIN, OUT, SSP, T, H, NBP,
+    R: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, NORM: tl.constexpr,
+):  # fmt: skip
     rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
     nn = tl.program_id(1) * BN + tl.arange(0, BN)
     rmask = rows < T
@@ -158,6 +160,78 @@ def _blend_kernel(
     m = tl.load(M + offs, mask=m2, other=0.0).to(tl.float32)
     out = (1.0 - libdevice.tanh(f)) * d + libdevice.tanh(g) * m
     tl.store(OUT + offs, out, mask=m2)
+    if NORM:
+        # Pair-tree sum of this aligned 128-column block: a subtree of the row tree.
+        o = tl.where(m2, out, 0.0)
+        tl.store(SSP + rows * NBP + tl.program_id(1), tree_sum_rows(o * o, BM, BN), mask=rmask)
+
+
+@triton.jit
+def _out_norm_kernel(
+    OUT, SSP, W, Y, RO, T, H, NBP, INV_H, EPS,
+    HAS_W: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, NBPC: tl.constexpr,
+):  # fmt: skip
+    """y = (out * rsqrt(tree(out^2) / H + eps)) [* w]; tree = fold of the block subtrees."""
+    rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
+    nn = tl.program_id(1) * BN + tl.arange(0, BN)
+    rmask = rows < T
+    nmask = nn < H
+    sp = tl.load(
+        SSP + rows[:, None] * NBP + tl.arange(0, NBPC)[None, :], mask=rmask[:, None], other=0.0
+    )
+    r = libdevice.rsqrt(tree_sum_rows(sp, BM, NBPC) * INV_H + EPS)
+    m2 = rmask[:, None] & nmask[None, :]
+    offs = rows[:, None] * H + nn[None, :]
+    y = tl.load(OUT + offs, mask=m2, other=0.0) * r[:, None]
+    if HAS_W:
+        y = y * tl.load(W + nn, mask=nmask, other=0.0).to(tl.float32)[None, :]
+    tl.store(Y + offs, y.to(Y.dtype.element_ty), mask=m2)
+    if tl.program_id(1) == 0:
+        tl.store(RO + rows, r, mask=rmask)
+
+
+@triton.jit
+def _out_norm_bwd_partial_kernel(
+    OUT, W, DY, RO, SP, DWROWS, T, H, NB,
+    HAS_W: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+):  # fmt: skip
+    rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
+    nn = tl.program_id(1) * BN + tl.arange(0, BN)
+    rmask = rows < T
+    nmask = nn < H
+    m2 = rmask[:, None] & nmask[None, :]
+    offs = rows[:, None] * H + nn[None, :]
+    o = tl.load(OUT + offs, mask=m2, other=0.0)
+    dy = tl.load(DY + offs, mask=m2, other=0.0).to(tl.float32)
+    g = dy
+    if HAS_W:
+        g = dy * tl.load(W + nn, mask=nmask, other=0.0).to(tl.float32)[None, :]
+        r = tl.load(RO + rows, mask=rmask, other=0.0)
+        tl.store(DWROWS + offs, dy * o * r[:, None], mask=m2)
+    tl.store(SP + rows * NB + tl.program_id(1), tl.sum(g * o, axis=1), mask=rmask)
+
+
+@triton.jit
+def _out_norm_bwd_final_kernel(
+    OUT, W, DY, RO, SP, DOUT, T, H, NB, INV_H,
+    HAS_W: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+):  # fmt: skip
+    rows = (tl.program_id(0) * BM + tl.arange(0, BM)).to(tl.int64)
+    nn = tl.program_id(1) * BN + tl.arange(0, BN)
+    rmask = rows < T
+    nmask = nn < H
+    s = tl.load(SP + rows * NB, mask=rmask, other=0.0)
+    for b in range(1, NB):
+        s = s + tl.load(SP + rows * NB + b, mask=rmask, other=0.0)
+    r = tl.load(RO + rows, mask=rmask, other=0.0)
+    m2 = rmask[:, None] & nmask[None, :]
+    offs = rows[:, None] * H + nn[None, :]
+    o = tl.load(OUT + offs, mask=m2, other=0.0)
+    g = tl.load(DY + offs, mask=m2, other=0.0).to(tl.float32)
+    if HAS_W:
+        g = g * tl.load(W + nn, mask=nmask, other=0.0).to(tl.float32)[None, :]
+    coef = r * r * r * s * INV_H
+    tl.store(DOUT + offs, r[:, None] * g - o * coef[:, None], mask=m2)
 
 
 @triton.jit
@@ -272,10 +346,6 @@ def _norm_bwd_final_kernel(
         tl.store(DM + offs, tl.load(DM + offs, mask=m2, other=0.0) + gx, mask=m2)
 
 
-def _inv(hidden: int) -> float:
-    return float(torch.tensor(1.0) / torch.tensor(float(hidden)))
-
-
 def _skinny(a0, a1, lda, b0, b1, b_strides, rstd, tokens, hidden, norm: bool) -> torch.Tensor:
     """Split-K rank-64 GEMM over [half 0 | half 1], folded to BF16 [T, 64]."""
     splits = 2 * _K_SPLITS_PER_HALF
@@ -310,32 +380,46 @@ def _skinny(a0, a1, lda, b0, b1, b_strides, rstd, tokens, hidden, norm: bool) ->
     return out
 
 
+def _blend(destination, message, gain, forget, h, out, ssp, nbp, norm: bool) -> None:
+    tokens, hidden = destination.shape
+    _blend_kernel[(triton.cdiv(tokens, _BM), triton.cdiv(hidden, _BN))](
+        destination, message, gain, forget, h, out, ssp if ssp is not None else out,
+        tokens, hidden, nbp, R=RANK, BM=_BM, BN=_BN, NORM=norm, num_warps=4, **LAUNCH_OPTS,
+    )  # fmt: skip
+
+
 def message_gate_forward(
     destination: torch.Tensor,
     message: torch.Tensor,
     down: torch.Tensor,
     gain: torch.Tensor,
     forget: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return (FP32 out [T, H], BF16 h [T, 64], FP32 rstd [T, 2])."""
+    norm_weight: torch.Tensor | None = None,
+    *,
+    normalize: bool = False,
+    norm_eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Return (output, BF16 h [T, 64], FP32 rstd [T, 2], FP32 output rstd [T] or None).
+
+    Without ``normalize`` the output is the FP32 blend. With it, the blend is
+    RMS-normalized with the fixed pair tree (times ``norm_weight``) and cast
+    once to ``out_dtype``.
+    """
     tokens, hidden = destination.shape
     dev = destination.device
     out = torch.empty((tokens, hidden), device=dev, dtype=torch.float32)
     rstd = torch.empty((tokens, 2), device=dev, dtype=torch.float32)
     if not tokens:
-        return out, torch.empty((0, RANK), device=dev, dtype=torch.bfloat16), rstd
-    _rstd_kernel[(triton.cdiv(tokens, _RSTD_ROWS),)](
-        destination,
-        message,
-        rstd,
-        tokens,
-        hidden,
-        _inv(hidden),
-        BR=_RSTD_ROWS,
-        BK=256,
-        num_warps=4,
-        **LAUNCH_OPTS,
-    )
+        h0 = torch.empty((0, RANK), device=dev, dtype=torch.bfloat16)
+        if normalize:
+            return out.to(out_dtype), h0, rstd, out.new_empty((0,))
+        return out, h0, rstd, None
+    cfg = row_config(hidden)
+    _rstd_kernel[(triton.cdiv(tokens, cfg["BR"]),)](
+        destination, message, rstd, tokens, hidden, inv_hidden(hidden),
+        BR=cfg["BR"], MM=cfg["M"], TL=cfg["TL"], num_warps=cfg["num_warps"], **LAUNCH_OPTS,
+    )  # fmt: skip
     # down is [64, 2H]; its transpose element (k, r) sits at r * 2H + k.
     h = _skinny(
         destination,
@@ -349,37 +433,51 @@ def message_gate_forward(
         hidden,
         norm=True,
     )
-    _blend_kernel[(triton.cdiv(tokens, _BM), triton.cdiv(hidden, _BN))](
-        destination,
-        message,
-        gain,
-        forget,
-        h,
-        out,
-        tokens,
-        hidden,
-        R=RANK,
-        BM=_BM,
-        BN=_BN,
-        num_warps=4,
-        **LAUNCH_OPTS,
-    )
-    return out, h, rstd
+    if not normalize:
+        _blend(destination, message, gain, forget, h, out, None, 1, norm=False)
+        return out, h, rstd, None
+    nb = triton.cdiv(hidden, _BN)
+    nbp = triton.next_power_of_2(nb)
+    ssp = torch.zeros((tokens, nbp), device=dev, dtype=torch.float32)
+    _blend(destination, message, gain, forget, h, out, ssp, nbp, norm=True)
+    y = torch.empty((tokens, hidden), device=dev, dtype=out_dtype)
+    r_out = torch.empty((tokens,), device=dev, dtype=torch.float32)
+    _out_norm_kernel[(triton.cdiv(tokens, _BM), nb)](
+        out, ssp, norm_weight if norm_weight is not None else out, y, r_out, tokens, hidden,
+        nbp, inv_hidden(hidden), float(norm_eps), HAS_W=norm_weight is not None, BM=_BM,
+        BN=_BN, NBPC=nbp, num_warps=4, **LAUNCH_OPTS,
+    )  # fmt: skip
+    return y, h, rstd, r_out
 
 
 class _MessageGateFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, destination, message, down, gain, forget):  # type: ignore[override]
-        out, h, rstd = message_gate_forward(destination, message, down, gain, forget)
-        ctx.save_for_backward(destination, message, down, gain, forget, h, rstd)
-        return out
+    def forward(  # type: ignore[override]
+        ctx, destination, message, down, gain, forget, norm_weight, normalize, norm_eps, out_dtype
+    ):
+        y, h, rstd, r_out = message_gate_forward(
+            destination, message, down, gain, forget, norm_weight,
+            normalize=normalize, norm_eps=norm_eps, out_dtype=out_dtype,
+        )  # fmt: skip
+        ctx.save_for_backward(destination, message, down, gain, forget, norm_weight, h, rstd, r_out)
+        ctx.normalize = normalize
+        ctx.has_w = norm_weight is not None
+        return y
 
     @staticmethod
     def backward(ctx, grad_out):  # type: ignore[override]
-        destination, message, down, gain, forget, h, rstd = ctx.saved_tensors
+        destination, message, down, gain, forget, norm_weight, h, rstd, r_out = ctx.saved_tensors
         tokens, hidden = destination.shape
         dev = destination.device
         grad_out = grad_out.contiguous()
+        d_norm_w = None
+        if ctx.normalize:
+            if not ctx.has_w:
+                norm_weight = None
+            grad_out, d_norm_w = _out_norm_backward(
+                destination, message, gain, forget, h, norm_weight, r_out, grad_out,
+                need_dw=norm_weight is not None and ctx.needs_input_grad[5],
+            )  # fmt: skip
         dgf = torch.empty((tokens, 2 * hidden), device=dev, dtype=torch.bfloat16)
         dd = torch.empty((tokens, hidden), device=dev, dtype=torch.float32)
         dm = torch.empty_like(dd)
@@ -449,7 +547,7 @@ class _MessageGateFunction(torch.autograd.Function):
                 tokens,
                 hidden,
                 nbh,
-                _inv(hidden),
+                inv_hidden(hidden),
                 R=RANK,
                 BM=_BM,
                 BN=_BN,
@@ -465,7 +563,45 @@ class _MessageGateFunction(torch.autograd.Function):
             d_forget = det_matmul(dgf[:, hidden:].t(), h, k_chunk=TOKEN_CHUNK).to(forget.dtype)
         if ctx.needs_input_grad[2]:
             d_down = det_matmul(dh.t(), nb, k_chunk=TOKEN_CHUNK).to(down.dtype)
-        return dd.to(destination.dtype), dm.to(message.dtype), d_down, d_gain, d_forget
+        return (
+            dd.to(destination.dtype),
+            dm.to(message.dtype),
+            d_down,
+            d_gain,
+            d_forget,
+            d_norm_w,
+            None,
+            None,
+            None,
+        )
+
+
+def _out_norm_backward(destination, message, gain, forget, h, norm_weight, r_out, dy, need_dw):
+    """Recompute the FP32 blend and return (dL/d blend, weight gradient or None)."""
+    tokens, hidden = destination.shape
+    dev = destination.device
+    out = torch.empty((tokens, hidden), device=dev, dtype=torch.float32)
+    d_out = torch.empty_like(out)
+    dw_rows = torch.empty_like(out) if norm_weight is not None else out
+    if tokens:
+        _blend(destination, message, gain, forget, h, out, None, 1, norm=False)
+        nb = triton.cdiv(hidden, _BN)
+        sp = torch.empty((tokens, nb), device=dev, dtype=torch.float32)
+        grid = (triton.cdiv(tokens, _BM), nb)
+        w = norm_weight if norm_weight is not None else out
+        _out_norm_bwd_partial_kernel[grid](
+            out, w, dy, r_out, sp, dw_rows, tokens, hidden, nb,
+            HAS_W=norm_weight is not None, BM=_BM, BN=_BN, num_warps=4, **LAUNCH_OPTS,
+        )  # fmt: skip
+        _out_norm_bwd_final_kernel[grid](
+            out, w, dy, r_out, sp, d_out, tokens, hidden, nb, inv_hidden(hidden),
+            HAS_W=norm_weight is not None, BM=_BM, BN=_BN, num_warps=4, **LAUNCH_OPTS,
+        )  # fmt: skip
+    d_w = None
+    if need_dw:
+        d_w = det_colsum(dw_rows) if tokens else out.new_zeros((hidden,))
+        d_w = d_w.to(norm_weight.dtype)
+    return d_out, d_w
 
 
 def blend_cross_pass_message_triton(
@@ -474,17 +610,30 @@ def blend_cross_pass_message_triton(
     down: torch.Tensor,
     gain: torch.Tensor,
     forget: torch.Tensor,
+    *,
+    norm_weight: torch.Tensor | None = None,
+    normalize: bool = False,
+    norm_eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Differentiable Triton message gate; FP32 ``[T, H]`` output.
+    """Differentiable Triton message gate.
 
-    Shapes are validated by the caller: destination/message ``[T, H]``,
-    down ``[64, 2H]``, gain/forget ``[H, 64]``; BF16 or FP32 each.
+    Without ``normalize``: the FP32 ``[T, H]`` blend. With it: the blend
+    RMS-normalized by the fixed pair tree (times ``norm_weight``), cast once
+    to ``out_dtype``. Shapes are validated by the caller: destination/message
+    ``[T, H]``, down ``[64, 2H]``, gain/forget ``[H, 64]``; BF16 or FP32 each.
     """
     require_cuda(destination, message, down, gain, forget)
+    if norm_weight is not None and not normalize:
+        raise ValueError("norm_weight needs normalize=True")
     return _MessageGateFunction.apply(
         destination.contiguous(),
         message.contiguous(),
         down.contiguous(),
         gain.contiguous(),
         forget.contiguous(),
+        norm_weight.contiguous() if norm_weight is not None else None,
+        bool(normalize),
+        float(norm_eps),
+        out_dtype,
     )

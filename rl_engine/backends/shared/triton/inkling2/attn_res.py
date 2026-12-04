@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """INK-08 Block Attention Residual mix, batch-invariant Triton forward/backward.
 
-Arithmetic per token row (Miles ``block_attn_res`` with the RL-Kernel fixed
-reduction tree), all FP32:
+Arithmetic per token row and query (Miles ``block_attn_res`` with the
+RL-Kernel fixed reduction tree), all FP32:
 
     v_n   = source_n (+ partial_addend for the last source)
     inv_n = rsqrt(tree(v_n * v_n) * fp32(1 / H) + 1e-6)   (PyTorch's scalar division)
@@ -13,6 +13,21 @@ reduction tree), all FP32:
 One program owns one token row, so the result never depends on the number
 of rows. The forward is bit-identical to
 ``rl_engine.models.inkling2.attn_res_mix.block_attention_residual``.
+
+Several queries over the same sources run in one pass (``Q`` up to 4): the
+sources are read once per pass and ``inv_n`` is shared, while each query's
+dot products, softmax and fold use exactly the single-query arithmetic, so
+every query's output is bit-identical to a separate call.
+
+Optionally the output is RMS-normalized in the same kernel with the fixed
+pair tree (``rows * rsqrt(tree(rows^2) * fp32(1/H) + eps) [* weight]``, one
+cast), bit-identical to ``inkling_rmsnorm_tree_reference`` of the FP32 mix.
+
+Rows are processed as a power-of-two main part plus a power-of-two tail
+(2304 = 2048 + 256 lanes instead of 4096). The pair tree of the zero-padded
+row equals ``tree(main) + tree(tail)``; a final ``+ 0.0`` (only when there is
+a tail) reproduces the reference's ``+0`` padding for an all ``-0`` row.
+
 Sources are passed as separate pointers (no stacking copy), up to 16.
 """
 
@@ -28,29 +43,36 @@ from triton.language.extra.cuda import libdevice
 from ._common import LAUNCH_OPTS, det_colsum, require_cuda, tree_sum_rows
 
 MAX_SOURCES = 16
+MAX_QUERIES = 4
 _EPS = tl.constexpr(1e-6)
+
+
+def lane_split(hidden: int) -> tuple[int, int]:
+    """(main, tail) lane counts: main = largest power of two <= H, tail pow2 or 0."""
+    main = 1 << (hidden.bit_length() - 1)
+    rest = hidden - main
+    return main, (triton.next_power_of_2(rest) if rest else 0)
+
+
+def inv_hidden(hidden: int) -> float:
+    """PyTorch divides by a Python scalar as a multiply by its FP32 reciprocal."""
+    return float(torch.tensor(1.0) / torch.tensor(float(hidden)))
+
+
+@triton.jit
+def row_tree(main, tail, BQ: tl.constexpr, M: tl.constexpr, TL: tl.constexpr):
+    """Fixed pair tree of each row of ``[BQ, M]`` + ``[BQ, TL]`` (see module doc)."""
+    s = tree_sum_rows(main, BQ, M)
+    if TL > 0:
+        s = (s + tree_sum_rows(tail, BQ, TL)) + 0.0
+    return s
 
 
 @triton.jit
 def _pick(
     i: tl.constexpr,
-    P0,
-    P1,
-    P2,
-    P3,
-    P4,
-    P5,
-    P6,
-    P7,
-    P8,
-    P9,
-    P10,
-    P11,
-    P12,
-    P13,
-    P14,
-    P15,
-):
+    P0, P1, P2, P3, P4, P5, P6, P7, P8, P9, P10, P11, P12, P13, P14, P15,
+):  # fmt: skip
     p = P0
     if i == 1:
         p = P1
@@ -86,87 +108,102 @@ def _pick(
 
 
 @triton.jit
-def _load_source(
+def _load_row(ptr, row_off, H, M: tl.constexpr, TL: tl.constexpr):
+    vm = tl.load(ptr + row_off + tl.arange(0, M)).to(tl.float32)
+    if TL > 0:
+        ct = M + tl.arange(0, TL)
+        vt = tl.load(ptr + row_off + ct, mask=ct < H, other=0.0).to(tl.float32)
+    else:
+        vt = tl.zeros([1], dtype=tl.float32)  # placeholder, never used
+    return vm, vt
+
+
+@triton.jit
+def _load_rows(ptr, qi, qmask, stride, row_off, H, M: tl.constexpr, TL: tl.constexpr):
+    """``[QP, M]`` and ``[QP, TLS]`` FP32 tiles of ``ptr[q, row, :]`` (``stride`` per q)."""
+    cm = tl.arange(0, M)
+    base = ptr + qi[:, None].to(tl.int64) * stride + row_off
+    xm = tl.load(base + cm[None, :], mask=qmask[:, None], other=0.0).to(tl.float32)
+    if TL > 0:
+        ct = M + tl.arange(0, TL)
+        xt = tl.load(base + ct[None, :], mask=qmask[:, None] & (ct < H)[None, :], other=0.0).to(
+            tl.float32
+        )
+    else:
+        xt = (qi[:, None] * 0).to(tl.float32)  # [QP, 1] placeholder, never used
+    return xm, xt
+
+
+@triton.jit
+def _store_rows(ptr, xm, xt, qi, qmask, stride, row_off, H, M: tl.constexpr, TL: tl.constexpr):
+    cm = tl.arange(0, M)
+    base = ptr + qi[:, None].to(tl.int64) * stride + row_off
+    tl.store(base + cm[None, :], xm.to(ptr.dtype.element_ty), mask=qmask[:, None])
+    if TL > 0:
+        ct = M + tl.arange(0, TL)
+        tl.store(
+            base + ct[None, :],
+            xt.to(ptr.dtype.element_ty),
+            mask=qmask[:, None] & (ct < H)[None, :],
+        )
+
+
+@triton.jit
+def _source(
     i: tl.constexpr,
     N: tl.constexpr,
     HAS_ADD: tl.constexpr,
     ADD,
     row_off,
-    cols,
-    mask,
-    S0,
-    S1,
-    S2,
-    S3,
-    S4,
-    S5,
-    S6,
-    S7,
-    S8,
-    S9,
-    S10,
-    S11,
-    S12,
-    S13,
-    S14,
-    S15,
-):
+    H,
+    M: tl.constexpr,
+    TL: tl.constexpr,
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+):  # fmt: skip
     src = _pick(i, S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15)
-    v = tl.load(src + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+    vm, vt = _load_row(src, row_off, H, M, TL)
     if HAS_ADD:
         if i == N - 1:
-            v = v + tl.load(ADD + row_off + cols, mask=mask, other=0.0).to(tl.float32)
-    return v
+            am, at = _load_row(ADD, row_off, H, M, TL)
+            vm = vm + am
+            if TL > 0:
+                vt = vt + at
+    return vm, vt
+
+
+@triton.jit
+def _col(tile, idx, i: tl.constexpr):
+    # Exact: every other lane contributes +0 (values here are never -0).
+    return tl.sum(tl.where(idx[None, :] == i, tile, 0.0), axis=1)
 
 
 @triton.jit
 def _scalar_at(vec, idx, i: tl.constexpr):
-    # Exact: every other lane contributes +0.
     return tl.sum(tl.where(idx == i, vec, 0.0), axis=0)
 
 
 @triton.jit
-def _attn_res_fwd_kernel(
-    S0,
-    S1,
-    S2,
-    S3,
-    S4,
-    S5,
-    S6,
-    S7,
-    S8,
-    S9,
-    S10,
-    S11,
-    S12,
-    S13,
-    S14,
-    S15,
-    ADD,
-    Q,
-    OUT,
-    H,
-    INV_H,
-    N: tl.constexpr,
-    HAS_ADD: tl.constexpr,
-    BH: tl.constexpr,
-    NP: tl.constexpr,
-):
-    row = tl.program_id(0)
-    row_off = row.to(tl.int64) * H
-    cols = tl.arange(0, BH)
-    mask = cols < H
+def _logits(
+    QM, QT, row_off, H, INV_H,
+    N: tl.constexpr, HAS_ADD: tl.constexpr, ADD,
+    QP: tl.constexpr, NP: tl.constexpr, M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+):  # fmt: skip
+    """Pass 1: per-source inv (``[NP]``), per-query logits and dots (``[QP, NP]``)."""
     idx = tl.arange(0, NP)
-    if N == 1:
-        v = _load_source(
-            0,
+    invs = tl.zeros([NP], dtype=tl.float32)
+    logits = tl.full([QP, NP], float("-inf"), dtype=tl.float32)
+    dots = tl.zeros([QP, NP], dtype=tl.float32)
+    for i in tl.static_range(N):
+        vm, vt = _source(
+            i,
             N,
             HAS_ADD,
             ADD,
             row_off,
-            cols,
-            mask,
+            H,
+            M,
+            TL,
             S0,
             S1,
             S2,
@@ -184,147 +221,43 @@ def _attn_res_fwd_kernel(
             S14,
             S15,
         )
-        ss = tree_sum_rows(tl.reshape(v * v, [1, BH]), 1, BH)
+        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
         inv = libdevice.rsqrt(ss * INV_H + _EPS)
-        tl.store(OUT + row_off + cols, tl.reshape(v * inv, [BH]), mask=mask)
-    else:
-        q = tl.load(Q + cols, mask=mask, other=0.0)
-        invs = tl.zeros([NP], dtype=tl.float32)
-        logits = tl.full([NP], float("-inf"), dtype=tl.float32)
-        for i in tl.static_range(N):
-            v = _load_source(
-                i,
-                N,
-                HAS_ADD,
-                ADD,
-                row_off,
-                cols,
-                mask,
-                S0,
-                S1,
-                S2,
-                S3,
-                S4,
-                S5,
-                S6,
-                S7,
-                S8,
-                S9,
-                S10,
-                S11,
-                S12,
-                S13,
-                S14,
-                S15,
-            )
-            ss = tree_sum_rows(tl.reshape(v * v, [1, BH]), 1, BH)
-            inv = libdevice.rsqrt(ss * INV_H + _EPS)
-            dot = tree_sum_rows(tl.reshape(v * q, [1, BH]), 1, BH)
-            invs = tl.where(idx == i, inv, invs)
-            logits = tl.where(idx == i, dot * inv, logits)
-        peak = tl.max(logits, axis=0)
-        exps = libdevice.exp(logits - peak)
-        denom = _scalar_at(exps, idx, 0)
-        for i in tl.static_range(1, N):
-            denom = denom + _scalar_at(exps, idx, i)
-        acc = tl.zeros([BH], dtype=tl.float32)
-        for i in tl.static_range(N):
-            v = _load_source(
-                i,
-                N,
-                HAS_ADD,
-                ADD,
-                row_off,
-                cols,
-                mask,
-                S0,
-                S1,
-                S2,
-                S3,
-                S4,
-                S5,
-                S6,
-                S7,
-                S8,
-                S9,
-                S10,
-                S11,
-                S12,
-                S13,
-                S14,
-                S15,
-            )
-            p = tl.math.div_rn(_scalar_at(exps, idx, i), denom)
-            term = p * (v * _scalar_at(invs, idx, i))
-            if i == 0:
-                acc = term
-            else:
-                acc = acc + term
-        tl.store(OUT + row_off + cols, acc, mask=mask)
+        dot = row_tree(vm[None, :] * QM, vt[None, :] * QT, QP, M, TL)
+        invs = tl.where(idx == i, inv, invs)
+        dots = tl.where(idx[None, :] == i, dot[:, None], dots)
+        logits = tl.where(idx[None, :] == i, (dot * inv)[:, None], logits)
+    return invs, logits, dots
 
 
 @triton.jit
-def _attn_res_bwd_kernel(
-    S0,
-    S1,
-    S2,
-    S3,
-    S4,
-    S5,
-    S6,
-    S7,
-    S8,
-    S9,
-    S10,
-    S11,
-    S12,
-    S13,
-    S14,
-    S15,
-    G0,
-    G1,
-    G2,
-    G3,
-    G4,
-    G5,
-    G6,
-    G7,
-    G8,
-    G9,
-    G10,
-    G11,
-    G12,
-    G13,
-    G14,
-    G15,
-    ADD,
-    GADD,
-    Q,
-    DY,
-    DQ_ROWS,
-    H,
-    INV_H,
-    N: tl.constexpr,
-    HAS_ADD: tl.constexpr,
-    BH: tl.constexpr,
-    NP: tl.constexpr,
-):
-    row = tl.program_id(0)
-    row_off = row.to(tl.int64) * H
-    cols = tl.arange(0, BH)
-    mask = cols < H
-    hf = H.to(tl.float32)
-    idx = tl.arange(0, NP)
-    dy = tl.load(DY + row_off + cols, mask=mask, other=0.0).to(tl.float32)
+def _softmax_parts(logits, idx, N: tl.constexpr):
+    peak = tl.max(logits, axis=1)
+    exps = libdevice.exp(logits - peak[:, None])
+    denom = _col(exps, idx, 0)
+    for i in tl.static_range(1, N):
+        denom = denom + _col(exps, idx, i)
+    return exps, denom
+
+
+@triton.jit
+def _mix(
+    Q, row_off, H, INV_H, qi, qmask,
+    N: tl.constexpr, HAS_ADD: tl.constexpr, ADD,
+    QP: tl.constexpr, NP: tl.constexpr, M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+):  # fmt: skip
+    """FP32 mix for every query: ``([QP, M], [QP, TLS])``."""
     if N == 1:
-        v = _load_source(
+        vm, vt = _source(
             0,
             N,
             HAS_ADD,
             ADD,
             row_off,
-            cols,
-            mask,
+            H,
+            M,
+            TL,
             S0,
             S1,
             S2,
@@ -342,70 +275,57 @@ def _attn_res_bwd_kernel(
             S14,
             S15,
         )
-        ss = tl.sum(v * v, axis=0)
+        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
         inv = libdevice.rsqrt(ss * INV_H + _EPS)
-        dyv = tl.sum(dy * v, axis=0)
-        dv = inv * dy - (inv * inv * inv * dyv / hf) * v
-        g = _pick(0, G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15)
-        tl.store(g + row_off + cols, dv.to(g.dtype.element_ty), mask=mask)
-        if HAS_ADD:
-            tl.store(GADD + row_off + cols, dv.to(GADD.dtype.element_ty), mask=mask)
+        om = tl.broadcast_to(tl.reshape(vm * inv, [1, M]), [QP, M])
+        ot = tl.broadcast_to(tl.reshape(vt * inv, [1, TLS]), [QP, TLS])
     else:
-        q = tl.load(Q + cols, mask=mask, other=0.0)
-        invs = tl.zeros([NP], dtype=tl.float32)
-        logits = tl.full([NP], float("-inf"), dtype=tl.float32)
-        dots = tl.zeros([NP], dtype=tl.float32)
-        dyvs = tl.zeros([NP], dtype=tl.float32)
+        QM, QT = _load_rows(Q, qi, qmask, H, 0, H, M, TL)
+        idx = tl.arange(0, NP)
+        invs, logits, dots = _logits(
+            QM,
+            QT,
+            row_off,
+            H,
+            INV_H,
+            N,
+            HAS_ADD,
+            ADD,
+            QP,
+            NP,
+            M,
+            TL,
+            TLS,
+            S0,
+            S1,
+            S2,
+            S3,
+            S4,
+            S5,
+            S6,
+            S7,
+            S8,
+            S9,
+            S10,
+            S11,
+            S12,
+            S13,
+            S14,
+            S15,
+        )
+        exps, denom = _softmax_parts(logits, idx, N)
+        om = tl.zeros([QP, M], dtype=tl.float32)
+        ot = tl.zeros([QP, TLS], dtype=tl.float32)
         for i in tl.static_range(N):
-            v = _load_source(
+            vm, vt = _source(
                 i,
                 N,
                 HAS_ADD,
                 ADD,
                 row_off,
-                cols,
-                mask,
-                S0,
-                S1,
-                S2,
-                S3,
-                S4,
-                S5,
-                S6,
-                S7,
-                S8,
-                S9,
-                S10,
-                S11,
-                S12,
-                S13,
-                S14,
-                S15,
-            )
-            ss = tree_sum_rows(tl.reshape(v * v, [1, BH]), 1, BH)
-            inv = libdevice.rsqrt(ss * INV_H + _EPS)
-            dot = tree_sum_rows(tl.reshape(v * q, [1, BH]), 1, BH)
-            invs = tl.where(idx == i, inv, invs)
-            dots = tl.where(idx == i, dot, dots)
-            logits = tl.where(idx == i, dot * inv, logits)
-            dyvs = tl.where(idx == i, tl.sum(dy * v, axis=0), dyvs)
-        peak = tl.max(logits, axis=0)
-        exps = libdevice.exp(logits - peak)
-        exps = tl.where(idx < N, exps, 0.0)
-        probs = exps / tl.sum(exps, axis=0)
-        dps = invs * dyvs
-        dls = probs * (dps - tl.sum(probs * dps, axis=0))
-        dinvs = probs * dyvs + dls * dots
-        dq = tl.zeros([BH], dtype=tl.float32)
-        for i in tl.static_range(N):
-            v = _load_source(
-                i,
-                N,
-                HAS_ADD,
-                ADD,
-                row_off,
-                cols,
-                mask,
+                H,
+                M,
+                TL,
                 S0,
                 S1,
                 S2,
@@ -424,126 +344,553 @@ def _attn_res_bwd_kernel(
                 S15,
             )
             inv = _scalar_at(invs, idx, i)
-            p = _scalar_at(probs, idx, i)
-            dl = _scalar_at(dls, idx, i)
-            dinv = _scalar_at(dinvs, idx, i)
-            dv = inv * (p * dy + dl * q) - (dinv * inv * inv * inv / hf) * v
-            g = _pick(i, G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15)
-            tl.store(g + row_off + cols, dv.to(g.dtype.element_ty), mask=mask)
-            if HAS_ADD:
-                if i == N - 1:
-                    tl.store(GADD + row_off + cols, dv.to(GADD.dtype.element_ty), mask=mask)
-            dq += (dl * inv) * v
-        tl.store(DQ_ROWS + row_off + cols, dq, mask=mask)
+            p = tl.math.div_rn(_col(exps, idx, i), denom)
+            tm = p[:, None] * tl.reshape(vm * inv, [1, M])
+            tt = p[:, None] * tl.reshape(vt * inv, [1, TLS])
+            if i == 0:
+                om = tm
+                ot = tt
+            else:
+                om = om + tm
+                ot = ot + tt
+    return om, ot
 
 
-def _inv_hidden(hidden: int) -> float:
-    # PyTorch divides by a Python scalar as a multiply by its FP32 reciprocal.
-    return float(torch.tensor(1.0) / torch.tensor(float(hidden)))
+@triton.jit
+def _attn_res_fwd_kernel(
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+    ADD, Q, NW, OUT, T, H, INV_H, NEPS,
+    N: tl.constexpr, NQ: tl.constexpr, QP: tl.constexpr, NP: tl.constexpr,
+    M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr, HAS_ADD: tl.constexpr,
+    NORM: tl.constexpr, HAS_W: tl.constexpr,
+):  # fmt: skip
+    row_off = tl.program_id(0).to(tl.int64) * H
+    qi = tl.arange(0, QP)
+    qmask = qi < NQ
+    om, ot = _mix(
+        Q,
+        row_off,
+        H,
+        INV_H,
+        qi,
+        qmask,
+        N,
+        HAS_ADD,
+        ADD,
+        QP,
+        NP,
+        M,
+        TL,
+        TLS,
+        S0,
+        S1,
+        S2,
+        S3,
+        S4,
+        S5,
+        S6,
+        S7,
+        S8,
+        S9,
+        S10,
+        S11,
+        S12,
+        S13,
+        S14,
+        S15,
+    )
+    if NORM:
+        ss = row_tree(om * om, ot * ot, QP, M, TL)
+        r = libdevice.rsqrt(ss * INV_H + NEPS)
+        om = om * r[:, None]
+        ot = ot * r[:, None]
+        if HAS_W:
+            wm, wt = _load_rows(NW, qi, qmask, H, 0, H, M, TL)
+            om = om * wm
+            ot = ot * wt
+    _store_rows(OUT, om, ot, qi, qmask, T * H, row_off, H, M, TL)
+
+
+@triton.jit
+def _norm_bwd_kernel(
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+    ADD, Q, NW, DY, DO, DWROWS, T, H, INV_H, NEPS,
+    N: tl.constexpr, NQ: tl.constexpr, QP: tl.constexpr, NP: tl.constexpr,
+    M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
+    HAS_ADD: tl.constexpr, HAS_W: tl.constexpr,
+):  # fmt: skip
+    """Recompute the mix, then the RMSNorm VJP: DO = dL/d(mix), DWROWS = dy * mix * r."""
+    row_off = tl.program_id(0).to(tl.int64) * H
+    qi = tl.arange(0, QP)
+    qmask = qi < NQ
+    om, ot = _mix(
+        Q,
+        row_off,
+        H,
+        INV_H,
+        qi,
+        qmask,
+        N,
+        HAS_ADD,
+        ADD,
+        QP,
+        NP,
+        M,
+        TL,
+        TLS,
+        S0,
+        S1,
+        S2,
+        S3,
+        S4,
+        S5,
+        S6,
+        S7,
+        S8,
+        S9,
+        S10,
+        S11,
+        S12,
+        S13,
+        S14,
+        S15,
+    )
+    ss = row_tree(om * om, ot * ot, QP, M, TL)
+    r = libdevice.rsqrt(ss * INV_H + NEPS)
+    dym, dyt = _load_rows(DY, qi, qmask, T * H, row_off, H, M, TL)
+    gm = dym
+    gt = dyt
+    if HAS_W:
+        wm, wt = _load_rows(NW, qi, qmask, H, 0, H, M, TL)
+        gm = dym * wm
+        gt = dyt * wt
+        _store_rows(
+            DWROWS,
+            dym * om * r[:, None],
+            dyt * ot * r[:, None],
+            qi,
+            qmask,
+            T * H,
+            row_off,
+            H,
+            M,
+            TL,
+        )
+    s = tl.sum(gm * om, axis=1)
+    if TL > 0:
+        s = s + tl.sum(gt * ot, axis=1)
+    coef = r * r * r * s * INV_H
+    _store_rows(
+        DO,
+        r[:, None] * gm - om * coef[:, None],
+        r[:, None] * gt - ot * coef[:, None],
+        qi,
+        qmask,
+        T * H,
+        row_off,
+        H,
+        M,
+        TL,
+    )
+
+
+@triton.jit
+def _store_grad(
+    i: tl.constexpr, N: tl.constexpr, HAS_ADD: tl.constexpr, GADD, row_off, H, dm, dt,
+    M: tl.constexpr, TL: tl.constexpr,
+    G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15,
+):  # fmt: skip
+    g = _pick(i, G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15)
+    one = tl.arange(0, 1)
+    _store_rows(g, dm[None, :], dt[None, :], one, one < 1, 0, row_off, H, M, TL)
+    if HAS_ADD:
+        if i == N - 1:
+            _store_rows(GADD, dm[None, :], dt[None, :], one, one < 1, 0, row_off, H, M, TL)
+
+
+@triton.jit
+def _attn_res_bwd_kernel(
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+    G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15,
+    ADD, GADD, Q, DO, DQ_ROWS, T, H, INV_H,
+    N: tl.constexpr, NQ: tl.constexpr, QP: tl.constexpr, NP: tl.constexpr,
+    M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr, HAS_ADD: tl.constexpr,
+):  # fmt: skip
+    """Source / addend gradients and per-row query-gradient rows, all queries at once."""
+    row_off = tl.program_id(0).to(tl.int64) * H
+    qi = tl.arange(0, QP)
+    qmask = qi < NQ
+    dom, dot_ = _load_rows(DO, qi, qmask, T * H, row_off, H, M, TL)
+    if N == 1:
+        vm, vt = _source(
+            0,
+            N,
+            HAS_ADD,
+            ADD,
+            row_off,
+            H,
+            M,
+            TL,
+            S0,
+            S1,
+            S2,
+            S3,
+            S4,
+            S5,
+            S6,
+            S7,
+            S8,
+            S9,
+            S10,
+            S11,
+            S12,
+            S13,
+            S14,
+            S15,
+        )
+        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
+        inv = libdevice.rsqrt(ss * INV_H + _EPS)
+        inv = tl.sum(inv, axis=0)
+        gm = tl.sum(dom, axis=0)
+        dyv = tl.sum(gm * vm, axis=0)
+        if TL > 0:
+            gt = tl.sum(dot_, axis=0)
+            dyv = dyv + tl.sum(gt * vt, axis=0)
+        else:
+            gt = gm
+        coef = inv * inv * inv * dyv * INV_H
+        _store_grad(
+            0,
+            N,
+            HAS_ADD,
+            GADD,
+            row_off,
+            H,
+            inv * gm - coef * vm,
+            inv * gt - coef * vt,
+            M,
+            TL,
+            G0,
+            G1,
+            G2,
+            G3,
+            G4,
+            G5,
+            G6,
+            G7,
+            G8,
+            G9,
+            G10,
+            G11,
+            G12,
+            G13,
+            G14,
+            G15,
+        )
+    else:
+        QM, QT = _load_rows(Q, qi, qmask, H, 0, H, M, TL)
+        idx = tl.arange(0, NP)
+        invs, logits, dots = _logits(
+            QM,
+            QT,
+            row_off,
+            H,
+            INV_H,
+            N,
+            HAS_ADD,
+            ADD,
+            QP,
+            NP,
+            M,
+            TL,
+            TLS,
+            S0,
+            S1,
+            S2,
+            S3,
+            S4,
+            S5,
+            S6,
+            S7,
+            S8,
+            S9,
+            S10,
+            S11,
+            S12,
+            S13,
+            S14,
+            S15,
+        )
+        dyvs = tl.zeros([QP, NP], dtype=tl.float32)
+        for i in tl.static_range(N):
+            vm, vt = _source(
+                i,
+                N,
+                HAS_ADD,
+                ADD,
+                row_off,
+                H,
+                M,
+                TL,
+                S0,
+                S1,
+                S2,
+                S3,
+                S4,
+                S5,
+                S6,
+                S7,
+                S8,
+                S9,
+                S10,
+                S11,
+                S12,
+                S13,
+                S14,
+                S15,
+            )
+            dyv = tl.sum(dom * vm[None, :], axis=1)
+            if TL > 0:
+                dyv = dyv + tl.sum(dot_ * vt[None, :], axis=1)
+            dyvs = tl.where(idx[None, :] == i, dyv[:, None], dyvs)
+        exps, denom = _softmax_parts(logits, idx, N)
+        probs = tl.math.div_rn(exps, denom[:, None])
+        dps = invs[None, :] * dyvs
+        dls = probs * (dps - tl.sum(probs * dps, axis=1)[:, None])
+        dinvs = tl.sum(probs * dyvs + dls * dots, axis=0)  # summed over queries
+        dqm = tl.zeros([QP, M], dtype=tl.float32)
+        dqt = tl.zeros([QP, TLS], dtype=tl.float32)
+        for i in tl.static_range(N):
+            vm, vt = _source(
+                i,
+                N,
+                HAS_ADD,
+                ADD,
+                row_off,
+                H,
+                M,
+                TL,
+                S0,
+                S1,
+                S2,
+                S3,
+                S4,
+                S5,
+                S6,
+                S7,
+                S8,
+                S9,
+                S10,
+                S11,
+                S12,
+                S13,
+                S14,
+                S15,
+            )
+            inv = _scalar_at(invs, idx, i)
+            p = _col(probs, idx, i)
+            dl = _col(dls, idx, i)
+            coef = _scalar_at(dinvs, idx, i) * inv * inv * inv * INV_H
+            dm = inv * tl.sum(p[:, None] * dom + dl[:, None] * QM, axis=0) - coef * vm
+            dt = inv * tl.sum(p[:, None] * dot_ + dl[:, None] * QT, axis=0) - coef * vt
+            _store_grad(
+                i,
+                N,
+                HAS_ADD,
+                GADD,
+                row_off,
+                H,
+                dm,
+                dt,
+                M,
+                TL,
+                G0,
+                G1,
+                G2,
+                G3,
+                G4,
+                G5,
+                G6,
+                G7,
+                G8,
+                G9,
+                G10,
+                G11,
+                G12,
+                G13,
+                G14,
+                G15,
+            )
+            dqm += (dl * inv)[:, None] * vm[None, :]
+            dqt += (dl * inv)[:, None] * vt[None, :]
+        _store_rows(DQ_ROWS, dqm, dqt, qi, qmask, T * H, row_off, H, M, TL)
 
 
 def _pad(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     return list(tensors) + [tensors[0]] * (MAX_SOURCES - len(tensors))
 
 
-def _launch_cfg(hidden: int, n: int) -> dict:
+def _cfg(hidden: int, n: int, nq: int) -> dict:
+    main, tail = lane_split(hidden)
+    qp = triton.next_power_of_2(nq)
+    lanes = qp * (main + tail)
     return {
-        "BH": triton.next_power_of_2(hidden),
-        "NP": max(2, triton.next_power_of_2(n)),
         "N": n,
-        "num_warps": 8 if hidden > 2048 else 4,
+        "NQ": nq,
+        "QP": qp,
+        "NP": max(2, triton.next_power_of_2(n)),
+        "M": main,
+        "TL": tail,
+        "TLS": max(tail, 1),
+        "num_warps": 16 if lanes > 4096 else (8 if lanes > 1024 else 4),
     }
 
 
 def attn_res_forward(
     sources: Sequence[torch.Tensor],
-    query_eff: torch.Tensor,
+    queries_eff: torch.Tensor,
     addend: torch.Tensor | None,
+    norm_weights: torch.Tensor | None = None,
+    *,
+    normalize: bool = False,
+    norm_eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """FP32 ``[T, H]`` output. ``query_eff`` is the FP32 query times H**-0.5."""
+    """``[Q, T, H]`` output. ``queries_eff`` is ``[Q, H]`` FP32 (query * H**-0.5)."""
     first = sources[0]
     tokens, hidden = first.shape
-    out = torch.empty((tokens, hidden), device=first.device, dtype=torch.float32)
+    nq = queries_eff.shape[0]
+    out = torch.empty((nq, tokens, hidden), device=first.device, dtype=out_dtype)
     if tokens:
-        add = addend if addend is not None else first
         _attn_res_fwd_kernel[(tokens,)](
             *_pad(sources),
-            add,
-            query_eff,
+            addend if addend is not None else first,
+            queries_eff,
+            norm_weights if norm_weights is not None else queries_eff,
             out,
+            tokens,
             hidden,
-            _inv_hidden(hidden),
+            inv_hidden(hidden),
+            float(norm_eps),
             HAS_ADD=addend is not None,
-            **_launch_cfg(hidden, len(sources)),
+            NORM=normalize,
+            HAS_W=norm_weights is not None,
+            **_cfg(hidden, len(sources), nq),
             **LAUNCH_OPTS,
         )
     return out
 
 
-def attn_res_backward(
-    sources: Sequence[torch.Tensor],
-    query_eff: torch.Tensor,
-    addend: torch.Tensor | None,
-    grad_out: torch.Tensor,
-) -> tuple[list[torch.Tensor], torch.Tensor | None, torch.Tensor | None]:
-    """Return (source grads, FP32 grad of query_eff or None, addend grad)."""
-    first = sources[0]
-    tokens, hidden = first.shape
-    grads = [torch.empty_like(s) for s in sources]
-    gadd = torch.empty_like(addend) if addend is not None else None
-    n = len(sources)
-    dq_rows = (
-        torch.empty((tokens, hidden), device=first.device, dtype=torch.float32)
-        if n > 1
-        else first.new_empty((0,), dtype=torch.float32)
-    )
-    if tokens:
-        add = addend if addend is not None else first
-        _attn_res_bwd_kernel[(tokens,)](
-            *_pad(sources),
-            *_pad(grads),
-            add,
-            gadd if gadd is not None else grads[0],
-            query_eff,
-            grad_out.contiguous(),
-            dq_rows,
-            hidden,
-            _inv_hidden(hidden),
-            HAS_ADD=addend is not None,
-            **_launch_cfg(hidden, n),
-            **LAUNCH_OPTS,
-        )
-    if n == 1:
-        return grads, None, gadd
-    if tokens:
-        dq = det_colsum(dq_rows)
-    else:
-        dq = torch.zeros((hidden,), device=first.device, dtype=torch.float32)
-    return grads, dq, gadd
+def _colsum(rows: torch.Tensor, hidden: int) -> torch.Tensor:
+    if rows.shape[0]:
+        return det_colsum(rows)
+    return rows.new_zeros((hidden,))
 
 
 class _AttnResFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, query, addend, *sources):  # type: ignore[override]
-        scale = sources[0].shape[-1] ** -0.5
-        query_eff = (query.float() * scale).contiguous()
-        out = attn_res_forward(sources, query_eff, addend)
-        ctx.save_for_backward(query_eff, addend, *sources)
+    def forward(  # type: ignore[override]
+        ctx, queries_eff, norm_weights, addend, normalize, norm_eps, out_dtype, *sources
+    ):
+        out = attn_res_forward(
+            sources,
+            queries_eff,
+            addend,
+            norm_weights,
+            normalize=normalize,
+            norm_eps=norm_eps,
+            out_dtype=out_dtype,
+        )
+        ctx.save_for_backward(queries_eff, norm_weights, addend, *sources)
         ctx.has_addend = addend is not None
-        ctx.query_dtype = query.dtype
-        ctx.scale = scale
+        ctx.has_w = norm_weights is not None
+        ctx.normalize = normalize
+        ctx.norm_eps = norm_eps
         return out
 
     @staticmethod
     def backward(ctx, grad_out):  # type: ignore[override]
-        query_eff, addend, *sources = ctx.saved_tensors
+        queries_eff, norm_weights, addend, *sources = ctx.saved_tensors
         if not ctx.has_addend:
             addend = None
-        grads, dq_eff, gadd = attn_res_backward(sources, query_eff, addend, grad_out)
-        dquery = None
-        if dq_eff is not None and ctx.needs_input_grad[0]:
-            dquery = (dq_eff * ctx.scale).to(ctx.query_dtype)
-        return (dquery, gadd, *grads)
+        if not ctx.has_w:
+            norm_weights = None
+        first = sources[0]
+        tokens, hidden = first.shape
+        nq = queries_eff.shape[0]
+        n = len(sources)
+        cfg = _cfg(hidden, n, nq)
+        inv_h = inv_hidden(hidden)
+        add = addend if addend is not None else first
+        grad_out = grad_out.contiguous()
+        dnorm_w = None
+        if ctx.normalize:
+            do = torch.empty((nq, tokens, hidden), device=first.device, dtype=torch.float32)
+            dw_rows = torch.empty_like(do) if norm_weights is not None else do
+            if tokens:
+                _norm_bwd_kernel[(tokens,)](
+                    *_pad(sources), add, queries_eff,
+                    norm_weights if norm_weights is not None else queries_eff,
+                    grad_out, do, dw_rows, tokens, hidden, inv_h, float(ctx.norm_eps),
+                    HAS_ADD=addend is not None, HAS_W=norm_weights is not None,
+                    **cfg, **LAUNCH_OPTS,
+                )  # fmt: skip
+            if norm_weights is not None and ctx.needs_input_grad[1]:
+                dnorm_w = torch.stack([_colsum(dw_rows[j], hidden) for j in range(nq)])
+        else:
+            do = grad_out.float()
+        grads = [torch.empty_like(s) for s in sources]
+        gadd = torch.empty_like(addend) if addend is not None else None
+        dq_rows = (
+            torch.empty((nq, tokens, hidden), device=first.device, dtype=torch.float32)
+            if n > 1
+            else do
+        )
+        if tokens:
+            _attn_res_bwd_kernel[(tokens,)](
+                *_pad(sources), *_pad(grads), add,
+                gadd if gadd is not None else grads[0],
+                queries_eff, do, dq_rows, tokens, hidden, inv_h,
+                HAS_ADD=addend is not None, **cfg, **LAUNCH_OPTS,
+            )  # fmt: skip
+        dq = None
+        if n > 1 and ctx.needs_input_grad[0]:
+            dq = torch.stack([_colsum(dq_rows[j], hidden) for j in range(nq)])
+        return (dq, dnorm_w, gadd, None, None, None, *grads)
+
+
+def block_attention_residual_multi_triton(
+    sources: Sequence[torch.Tensor],
+    queries: Sequence[torch.Tensor],
+    partial_addend: torch.Tensor | None = None,
+    *,
+    norm_weights: Sequence[torch.Tensor] | None = None,
+    normalize: bool = False,
+    norm_eps: float = 1e-6,
+    out_dtype: torch.dtype = torch.float32,
+) -> list[torch.Tensor]:
+    """Differentiable Triton AttnRes for up to 4 queries over the same sources.
+
+    Returns one ``[T, H]`` tensor per query. Without ``normalize`` each is the
+    FP32 mix, bit-identical to a single-query call. With ``normalize`` the mix
+    is RMS-normalized by the fixed pair tree (times ``norm_weights[j]`` when
+    given) and cast once to ``out_dtype``. The caller validates shapes.
+    """
+    if not 1 <= len(sources) <= MAX_SOURCES:
+        raise ValueError(f"AttnRes Triton path supports 1..{MAX_SOURCES} sources")
+    if not 1 <= len(queries) <= MAX_QUERIES:
+        raise ValueError(f"AttnRes Triton path supports 1..{MAX_QUERIES} queries")
+    if norm_weights is not None and (not normalize or len(norm_weights) != len(queries)):
+        raise ValueError("norm_weights need normalize=True and one weight per query")
+    require_cuda(*queries, *sources)
+    srcs = [s.contiguous() for s in sources]
+    add = partial_addend.contiguous() if partial_addend is not None else None
+    scale = srcs[0].shape[-1] ** -0.5
+    # Same expression as the reference: FP32 query times the Python scalar.
+    q_eff = torch.stack([q.float() * scale for q in queries])
+    w = torch.stack([x.float() for x in norm_weights]) if norm_weights is not None else None
+    out = _AttnResFunction.apply(q_eff, w, add, normalize, norm_eps, out_dtype, *srcs)
+    return list(out.unbind(0))
 
 
 def block_attention_residual_triton(
@@ -551,14 +898,5 @@ def block_attention_residual_triton(
     query: torch.Tensor,
     partial_addend: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Differentiable Triton AttnRes over ``sources`` (blocks then partial).
-
-    The caller validates shapes; every source and the addend must be
-    contiguous ``[T, H]`` BF16/FP32 CUDA tensors.
-    """
-    if not 1 <= len(sources) <= MAX_SOURCES:
-        raise ValueError(f"AttnRes Triton path supports 1..{MAX_SOURCES} sources")
-    require_cuda(query, *sources)
-    srcs = [s.contiguous() for s in sources]
-    add = partial_addend.contiguous() if partial_addend is not None else None
-    return _AttnResFunction.apply(query, add, *srcs)
+    """Single-query FP32 AttnRes (bit-identical to the reference)."""
+    return block_attention_residual_multi_triton(sources, [query], partial_addend)[0]
