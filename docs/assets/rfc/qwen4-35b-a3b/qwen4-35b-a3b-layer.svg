@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1520" viewBox="0 0 1600 1520">
+<defs><style>
+.title{font:700 27px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.sub{font:15px Arial,Helvetica,sans-serif;fill:#506458}
+.label{font:700 18px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.small{font:15px Arial,Helvetica,sans-serif;fill:#496253}
+.tiny{font:13px Arial,Helvetica,sans-serif;fill:#506458}
+.green{font:700 16px Arial,Helvetica,sans-serif;fill:#16754f}
+.wlabel{font:700 18px Arial,Helvetica,sans-serif;fill:white}
+.wsmall{font:14px Arial,Helvetica,sans-serif;fill:#ecf6f0}
+.foot{font:700 14px Arial,Helvetica,sans-serif;fill:#16754f}
+.box{fill:#fff;stroke:#7b9b88;stroke-width:1.5}
+.dash{fill:#fff;stroke:#84a695;stroke-width:1.5;stroke-dasharray:7 5}
+.panel{fill:#f8fbf9;stroke:#7b9b88;stroke-width:1.5}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.5}
+.line{stroke:#60806d;stroke-width:1.5;fill:none}
+.dline{stroke:#809c8e;stroke-width:1.5;stroke-dasharray:6 5;fill:none}
+</style><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#60806d"/></marker><marker id="dasharrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#809c8e"/></marker></defs>
+<rect width="1600" height="1520" fill="white"/>
+<text x="80" y="58" class="title" text-anchor="start">One Qwen4-35B-A3B layer — strict operator boundaries</text>
+<text x="80" y="86" class="sub" text-anchor="start">Megatron train / SGLang rollout | trace key: layer_id + layer_type (gdn | qsa) + sublayer + hc_stream + tensor_role</text>
+
+<rect class="dash" x="522" y="130" width="556" height="82" rx="11"/>
+<text x="800" y="160" class="label" text-anchor="middle">Residual state [T, 4 streams, 2048]</text>
+<text x="800" y="185" class="small" text-anchor="middle">hyper-connection state from the previous sublayer</text>
+<rect class="box" x="513" y="250" width="574" height="90" rx="11"/>
+<text x="800" y="284" class="label" text-anchor="middle">HC combine + RMSNorm</text>
+<text x="800" y="312" class="small" text-anchor="middle">fixed stream order | eps 1e-6 | (1 + w) weights | declared casts</text>
+<path class="line" d="M800 212L800 250" marker-end="url(#arrow)"/>
+
+<rect class="panel" x="80" y="230" width="342" height="130" rx="11"/>
+<text x="251" y="264" class="label" text-anchor="middle">N-gram PLE (layer 2 only)</text>
+<text x="251" y="292" class="small" text-anchor="middle">hash bi/trigram → 20B table gather</text>
+<text x="251" y="316" class="small" text-anchor="middle">gated proj + conv k4 → residual</text>
+<text x="251" y="342" class="tiny" text-anchor="middle">bitwise across GPU / host / NVLink placement</text>
+<rect class="panel" x="1178" y="230" width="342" height="130" rx="11"/>
+<text x="1349" y="264" class="label" text-anchor="middle">Named precision profile</text>
+<text x="1349" y="292" class="small" text-anchor="middle">BF16 weights | FP4 K/V on QSA</text>
+<text x="1349" y="316" class="small" text-anchor="middle">GDN state FP32 vs BF16 declared</text>
+<text x="1349" y="342" class="tiny" text-anchor="middle">indexer BF16 strict | FP8 = separate profile</text>
+<path class="dline" d="M422 295L513 295" marker-end="url(#dasharrow)"/>
+<path class="dline" d="M1178 295L1087 295" marker-end="url(#dasharrow)"/>
+
+<text x="612" y="383" class="tiny" text-anchor="middle">layer_type selects exactly one token mixer</text>
+<path class="line" d="M800 340L800 392L423 392L423 470" marker-end="url(#arrow)"/>
+<path class="line" d="M800 392L1177 392L1177 470" marker-end="url(#arrow)"/>
+
+<rect class="panel" x="80" y="410" width="691" height="470" rx="14"/>
+<text x="426" y="448" class="green" text-anchor="middle">GATED DELTANET | 30 layers</text>
+<rect class="panel" x="829" y="410" width="691" height="470" rx="14"/>
+<text x="1175" y="448" class="green" text-anchor="middle">QWEN SPARSE ATTENTION (QSA) | 10 layers</text>
+
+<rect class="box" x="130" y="470" width="587" height="78" rx="11"/>
+<text x="423.5" y="500" class="label" text-anchor="middle">QKVZ / a / b projections</text>
+<text x="423.5" y="525" class="small" text-anchor="middle">16 QK / 32 V heads | d128 | deterministic GEMM</text>
+<rect class="box" x="130" y="570" width="587" height="78" rx="11"/>
+<text x="423.5" y="600" class="label" text-anchor="middle">Causal conv k4 + decay / beta gates</text>
+<text x="423.5" y="625" class="small" text-anchor="middle">softplus / sigmoid / Q-K L2 norm | conv-state cache</text>
+<rect class="box" x="130" y="670" width="587" height="78" rx="11"/>
+<text x="423.5" y="700" class="label" text-anchor="middle">Chunked train ⇄ recurrent decode</text>
+<text x="423.5" y="725" class="small" text-anchor="middle">same state dtype, chunk boundary and reduction order</text>
+<rect class="box" x="130" y="770" width="587" height="78" rx="11"/>
+<text x="423.5" y="800" class="label" text-anchor="middle">Gated RMSNorm + O projection</text>
+<text x="423.5" y="825" class="small" text-anchor="middle">prefill → decode state handoff | prefix reuse parity</text>
+<path class="line" d="M423 548L423 570" marker-end="url(#arrow)"/>
+<path class="line" d="M423 648L423 670" marker-end="url(#arrow)"/>
+<path class="line" d="M423 748L423 770" marker-end="url(#arrow)"/>
+
+<rect class="box" x="883" y="470" width="587" height="78" rx="11"/>
+<text x="1176.5" y="500" class="label" text-anchor="middle">Q / K / V projections + QK-norm + mRoPE</text>
+<text x="1176.5" y="525" class="small" text-anchor="middle">Q16 / KV2 / d256 | rotary dim 64 | theta 1e7</text>
+<rect class="box" x="883" y="570" width="587" height="78" rx="11"/>
+<text x="1176.5" y="600" class="label" text-anchor="middle">Indexer + stable top-512 block selection</text>
+<text x="1176.5" y="625" class="small" text-anchor="middle">4 heads / 1 key head, d128 | blocks of 4 | index replay</text>
+<rect class="box" x="883" y="670" width="587" height="78" rx="11"/>
+<text x="1176.5" y="700" class="label" text-anchor="middle">FP4 K/V round-trip + block-sparse attention</text>
+<text x="1176.5" y="725" class="small" text-anchor="middle">E4M3 scale per 16 | STE backward | paged FP4 cache</text>
+<rect class="box" x="883" y="770" width="587" height="78" rx="11"/>
+<text x="1176.5" y="800" class="label" text-anchor="middle">Sigmoid output gate + O projection</text>
+<text x="1176.5" y="825" class="small" text-anchor="middle">2048 tokens + partial block | prefill / decode parity</text>
+<path class="line" d="M1177 548L1177 570" marker-end="url(#arrow)"/>
+<path class="line" d="M1177 648L1177 670" marker-end="url(#arrow)"/>
+<path class="line" d="M1177 748L1177 770" marker-end="url(#arrow)"/>
+
+<path class="line" d="M423 848L423 905L800 905L800 925" marker-end="url(#arrow)"/>
+<path class="line" d="M1177 848L1177 905L800 905"/>
+<rect class="box" x="513" y="925" width="574" height="78" rx="11"/>
+<text x="800" y="955" class="label" text-anchor="middle">HC rank-256 write-back</text>
+<text x="800" y="980" class="small" text-anchor="middle">down-proj SiLU → up-proj gate mix into 4 streams</text>
+
+<rect class="panel" x="80" y="1040" width="1440" height="210" rx="14"/>
+<text x="800" y="1075" class="green" text-anchor="middle">MoE SUBLAYER | after every layer</text>
+<path class="line" d="M800 1003L800 1040" marker-end="url(#arrow)"/>
+<rect class="box" x="110" y="1100" width="260" height="110" rx="11"/>
+<text x="240" y="1134" class="label" text-anchor="middle">HC combine + norm</text>
+<text x="240" y="1160" class="small" text-anchor="middle">4 streams → [T, 2048]</text>
+<text x="240" y="1186" class="tiny" text-anchor="middle">fixed stream order</text>
+<rect class="box" x="390" y="1100" width="260" height="110" rx="11"/>
+<text x="520" y="1134" class="label" text-anchor="middle">Softmax router</text>
+<text x="520" y="1160" class="small" text-anchor="middle">FP32 | 256 → stable top-8</text>
+<text x="520" y="1186" class="tiny" text-anchor="middle">R3 routing replay</text>
+<rect class="box" x="670" y="1100" width="260" height="110" rx="11"/>
+<text x="800" y="1134" class="label" text-anchor="middle">Grouped experts</text>
+<text x="800" y="1160" class="small" text-anchor="middle">SwiGLU H2048 / I512</text>
+<text x="800" y="1186" class="tiny" text-anchor="middle">alltoall EP dispatch</text>
+<rect class="box" x="950" y="1100" width="260" height="110" rx="11"/>
+<text x="1080" y="1134" class="label" text-anchor="middle">Shared expert</text>
+<text x="1080" y="1160" class="small" text-anchor="middle">I512 + sigmoid gate</text>
+<text x="1080" y="1186" class="tiny" text-anchor="middle">fixed add order</text>
+<rect class="box" x="1230" y="1100" width="260" height="110" rx="11"/>
+<text x="1360" y="1134" class="label" text-anchor="middle">Combine + write-back</text>
+<text x="1360" y="1160" class="small" text-anchor="middle">rank-256 HC mix</text>
+<text x="1360" y="1186" class="tiny" text-anchor="middle">fixed merge tree</text>
+<path class="line" d="M370 1155L390 1155" marker-end="url(#arrow)"/>
+<path class="line" d="M650 1155L670 1155" marker-end="url(#arrow)"/>
+<path class="line" d="M930 1155L950 1155" marker-end="url(#arrow)"/>
+<path class="line" d="M1210 1155L1230 1155" marker-end="url(#arrow)"/>
+
+<rect class="core" x="523" y="1290" width="554" height="88" rx="11"/>
+<text x="800" y="1324" class="wlabel" text-anchor="middle">Layer output — 4 residual streams</text>
+<text x="800" y="1352" class="wsmall" text-anchor="middle">fixed forward/backward casts and reduction order</text>
+<path class="line" d="M800 1250L800 1290" marker-end="url(#arrow)"/>
+<rect class="dash" x="559" y="1414" width="482" height="52" rx="11"/>
+<text x="800" y="1446" class="label" text-anchor="middle">WS1 per-layer first-drift trace</text>
+<path class="line" d="M800 1378L800 1414" marker-end="url(#arrow)"/>
+<text x="81" y="1500" class="foot" text-anchor="start">WS2: Megatron EP / TP + SP and SGLang TP rollout preserve the WS1 strict arithmetic contract, R3 routes and QSA block selections.</text>
+</svg>
