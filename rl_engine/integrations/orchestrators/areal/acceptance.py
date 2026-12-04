@@ -56,29 +56,44 @@ def run_arms(
     modes: Sequence[str] = DEFAULT_MODES,
     script: str | None = None,
     run: Callable[[Sequence[str], Mapping[str, str]], int] | None = None,
+    variants: Mapping[str, pathlib.Path] | None = None,
 ) -> dict[str, Any]:
-    """Run each mode into its own directory and return {mode: summary}."""
-    result: dict[str, Any] = {"modes": {}, "config": str(areal_config)}
-    for mode in modes:
-        arm = work_dir / mode
-        readbacks = arm / "readbacks"
-        readbacks.mkdir(parents=True, exist_ok=True)
-        argv = [
-            "--areal-config",
-            str(areal_config),
-            "--mode",
-            mode,
-            "--readback-dir",
-            str(readbacks),
-            "--work-dir",
-            str(arm / "generated"),
-        ]
-        if script:
-            argv += ["--script", script]
-        exit_code = launch.main(argv, run=run)
-        summary = summarise(readbacks)
-        summary["exit_code"] = exit_code
-        result["modes"][mode] = summary
+    """Run every (variant, mode) pair into its own directory.
+
+    The acceptance line is a matrix, not a single comparison: the two arithmetic
+    arms crossed with the scheduling variants a run can use (synchronous and
+    asynchronous rollout).  ``variants`` maps a name to a configuration; with none
+    given the single configuration is used and the arms are named by mode alone.
+    """
+    configurations: Mapping[str, pathlib.Path] = (
+        {"": areal_config} if not variants else dict(variants)
+    )
+    result: dict[str, Any] = {"arms": {}, "configs": {}, "modes": list(modes)}
+    for variant, config in configurations.items():
+        result["configs"][variant or "base"] = str(config)
+        for mode in modes:
+            label = f"{mode}-{variant}" if variant else mode
+            arm = work_dir / label
+            readbacks = arm / "readbacks"
+            readbacks.mkdir(parents=True, exist_ok=True)
+            argv = [
+                "--areal-config",
+                str(config),
+                "--mode",
+                mode,
+                "--readback-dir",
+                str(readbacks),
+                "--work-dir",
+                str(arm / "generated"),
+            ]
+            if script:
+                argv += ["--script", script]
+            exit_code = launch.main(argv, run=run)
+            summary = summarise(readbacks)
+            summary["exit_code"] = exit_code
+            summary["mode"] = mode
+            summary["variant"] = variant or "base"
+            result["arms"][label] = summary
     comparison = work_dir / COMPARISON_NAME
     comparison.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     result["comparison"] = str(comparison)
@@ -88,14 +103,14 @@ def run_arms(
 def describe(result: Mapping[str, Any]) -> str:
     """One line per arm: what it wrote, how often each route ran, on which backend."""
     lines: list[str] = []
-    for mode, summary in result.get("modes", {}).items():
+    for label, summary in result.get("arms", {}).items():
         lines.append(
-            f"{mode:>7}: exit={summary['exit_code']} files={summary['files']} "
+            f"{label:>14}: exit={summary['exit_code']} files={summary['files']} "
             f"targets={summary['targets']}"
         )
         if summary["calls"]:
-            lines.append(f"{'':>7}  calls={summary['calls']}")
-            lines.append(f"{'':>7}  backends={summary['backends']}")
+            lines.append(f"{'':>14}  calls={summary['calls']}")
+            lines.append(f"{'':>14}  backends={summary['backends']}")
     return "\n".join(lines)
 
 
@@ -110,17 +125,31 @@ def _parse_args(argv: Sequence[str]) -> Any:
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--script", default=None)
     parser.add_argument("--modes", default=",".join(DEFAULT_MODES))
+    parser.add_argument(
+        "--variant",
+        action="append",
+        default=[],
+        metavar="NAME=CONFIG",
+        help="add a scheduling variant (e.g. sync=gsm8k-sync.yaml); repeatable",
+    )
     return parser.parse_args(list(argv))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     modes = tuple(mode.strip() for mode in args.modes.split(",") if mode.strip())
+    variants: dict[str, pathlib.Path] = {}
+    for item in args.variant:
+        name, _, path = item.partition("=")
+        if not name or not path:
+            raise SystemExit(f"--variant expects NAME=CONFIG, got {item!r}")
+        variants[name] = pathlib.Path(path)
     result = run_arms(
         areal_config=pathlib.Path(args.areal_config),
         work_dir=pathlib.Path(args.work_dir),
         modes=modes,
         script=args.script,
+        variants=variants or None,
     )
     print(describe(result))
     print(f"comparison: {result['comparison']}")
