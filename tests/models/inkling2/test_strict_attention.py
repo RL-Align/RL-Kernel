@@ -334,3 +334,71 @@ def test_gqa_packing_other_group_sizes(q_heads, kv_heads):
                 q, k, v, rel, cu_q, pos, kv_starts, is_local=is_local, pack_gqa=pack
             )
             assert torch.equal(out[0], ref[0]) and torch.equal(out[1], ref[1])
+
+
+def test_cuda_graph_capture_and_replay():
+    """Paged decode (packed / unpacked), chunked prefill and training forward + backward are
+    capturable in a CUDA graph (no host sync) and replay bitwise like eager calls."""
+    sa = _strict()
+    lengths = [700, 300, 129]
+    q, k, v, rel, cu = _inputs(lengths, seed=31)
+    k_cache, v_cache, table = _paged_cache(k, v, cu, 128, seed=32)
+    n = len(lengths)
+    dev = dict(dtype=torch.int32, device="cuda")
+    last = (cu[1:] - 1).long()
+    s_q, s_rel = q[last].clone(), rel[last].clone()
+    s_pos = (cu[1:] - cu[:-1] - 1).to(torch.int32)
+    s_cu = torch.arange(n + 1, **dev)
+    calls = {
+        "decode-packed": lambda: sa.strict_relative_attention_paged(
+            s_q, k_cache, v_cache, s_rel, s_cu, s_pos, table, is_local=True, pack_gqa=True
+        ),
+        "decode-unpacked": lambda: sa.strict_relative_attention_paged(
+            s_q, k_cache, v_cache, s_rel, s_cu, s_pos, table, is_local=False, pack_gqa=False
+        ),
+        "chunk": lambda: sa.strict_relative_attention_chunk(
+            s_q, k, v, s_rel, s_cu, s_pos, cu[:-1].clone(), is_local=True
+        ),
+    }
+    stream = torch.cuda.Stream()
+    for name, fn in calls.items():
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            fn()  # warm-up / compile outside the graph
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_g, lse_g = fn()
+        for step in range(3):  # new inputs in the same buffers, as a decode loop does
+            s_q.copy_(q[last - step])
+            s_rel.copy_(rel[last - step])
+            s_pos.copy_((cu[1:] - cu[:-1] - 1 - step).to(torch.int32))
+            graph.replay()
+            out_e, lse_e = fn()
+            assert torch.equal(out_g, out_e) and torch.equal(lse_g, lse_e), (name, step)
+
+    # training forward + backward in one graph
+    leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v, rel)]
+    g_out = torch.randn(q.shape, device="cuda")
+    g_lse = torch.randn(q.shape[:2], device="cuda")
+
+    def train_step():
+        for t in leaves:
+            t.grad = None
+        out, lse = sa.strict_relative_attention(*leaves, cu, is_local=True)
+        torch.autograd.backward((out, lse), (g_out, g_lse))
+        return out
+
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        train_step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_g = train_step()
+    graph.replay()
+    grads_g = [t.grad.clone() for t in leaves]
+    out_e = train_step()
+    assert torch.equal(out_g, out_e)
+    for a, b in zip(grads_g, leaves):
+        assert torch.equal(a, b.grad)
