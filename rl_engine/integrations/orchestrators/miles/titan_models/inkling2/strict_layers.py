@@ -224,6 +224,11 @@ class StrictAttention(Inkling2Attention):
             output_scale=tau,
         )
         rel = ops.relative_logits(r, _local(self.rel_logits_proj.proj))
+        extra = {"layout": layout, "fresh_kv": True} if _Strict.arith == "v2" else {}
+        # a backend with a fused sink/gate epilogue returns the gated BF16 rows (as forward_full)
+        fuse = bool(getattr(_Strict.attention, "fused_sink_gate", False))
+        if fuse:
+            extra.update(gate=gate, sinks=sinks)
         context, lse = _Strict.attention(
             q,
             k,
@@ -236,9 +241,11 @@ class StrictAttention(Inkling2Attention):
             window=self.window,
             scale=Dh**-0.5,
             # v2's Triton attention reads cu_seqlens from the layout; fresh K/V (no paged cache)
-            **({"layout": layout, "fresh_kv": True} if _Strict.arith == "v2" else {}),
+            **extra,
         )
-        gated = _Strict.model.apply_attention_sink_gate(context, lse, sinks, gate)
+        gated = (
+            context if fuse else _Strict.model.apply_attention_sink_gate(context, lse, sinks, gate)
+        )
         return ops.det_linear(gated.reshape(n, -1).to(q_in.dtype), _bf16(self.wo_ud.weight))
 
 
