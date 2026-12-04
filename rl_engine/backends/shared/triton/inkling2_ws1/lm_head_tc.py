@@ -25,9 +25,11 @@ that row: not on the row count, the batch, or the launch.
 Backward recomputes the logits chunk by chunk (fixed chunks of
 ``CHUNK_TILES`` global tiles), writes the BF16 logit gradient of the chunk
 (the FP32-output linear's gradient is rounded to BF16 first, as in Miles),
-and runs two tensor-core GEMMs: ``dH += G @ W_chunk`` (FP32, chunks added in
-order, so each row stays independent) and ``dW_chunk = G^T @ H`` (all rows in
-one fixed K loop, no split-K, no atomics).
+and runs two tensor-core GEMMs on the moe-kernels dense TMA backend
+(``rl_engine.backends.shared.triton.moe.inkling2_moe``): ``dH += G @ W_chunk``
+(``grouped_gemm``, row independent, FP32 chunk results added in order) and
+``dW_chunk = G^T @ H`` (``grouped_wgrad``: fixed row chunks reduced in order,
+then summed in chunk order). No atomics.
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+
+from rl_engine.backends.shared.triton.moe import inkling2_moe as _moe
 
 from ._common import require_cuda
 from .softcap_logprob import _inv, _softcap, _softcap_grad
@@ -50,7 +54,8 @@ KERNEL_ID = (
     "rl_engine.triton.inkling2_ws1.lm_head_tc"
     f"[bf16-mma,fp32-acc,bm{BLOCK_M}-bn{BLOCK_N}-bk{BLOCK_K},sequential-k,"
     f"{NUM_TILES}-global-tiles,online-lse,tile-order-merge;"
-    f"bwd=chunk{CHUNK_TILES}-tiles,bf16-dlogits,dH-chunks-in-order,dW-no-split-k]"
+    f"bwd=chunk{CHUNK_TILES}-tiles,bf16-dlogits,dH-chunks-in-order;"
+    f"bwd-gemms={_moe.ARITHMETIC_CONTRACT}]"
 )
 
 
@@ -394,13 +399,22 @@ def lm_head_backward(
             )
         g_chunk = g[:, :cw]
         w_chunk = weight[begin : begin + cw]
-        if need_hidden:
-            _mm(g_chunk, w_chunk, d_hidden, accumulate=True)
+        if need_hidden and tokens:
+            # dH += G @ W_chunk: moe dense TMA GEMM, row independent; chunks added in order.
+            d_hidden += _moe.grouped_gemm(
+                g_chunk,
+                w_chunk.unsqueeze(0),
+                None,
+                tokens,
+                weight_layout="kn",
+                out_dtype=torch.float32,
+            )
         if need_weight:
             assert d_weight is not None
             d_chunk = d_weight[begin : begin + cw]
             if tokens:
-                _mm(g_chunk.t(), hidden, d_chunk, accumulate=False)
+                # dW_chunk = G^T @ H: moe dense TMA weight gradient (fixed row chunks in order).
+                d_chunk.copy_(_moe.grouped_wgrad(g_chunk, hidden, None, out_dtype=weight.dtype)[0])
             else:
                 d_chunk.zero_()
     return (d_hidden.to(hidden.dtype) if need_hidden else None), d_weight
