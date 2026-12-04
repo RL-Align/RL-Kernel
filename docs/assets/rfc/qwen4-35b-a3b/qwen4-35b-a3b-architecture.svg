@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1220" viewBox="0 0 1600 1220">
+<defs><style>
+.title{font:700 27px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.sub{font:15px Arial,Helvetica,sans-serif;fill:#506458}
+.label{font:700 18px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.small{font:15px Arial,Helvetica,sans-serif;fill:#496253}
+.tiny{font:13px Arial,Helvetica,sans-serif;fill:#506458}
+.green{font:700 16px Arial,Helvetica,sans-serif;fill:#16754f}
+.wlabel{font:700 18px Arial,Helvetica,sans-serif;fill:white}
+.wsmall{font:14px Arial,Helvetica,sans-serif;fill:#ecf6f0}
+.foot{font:700 14px Arial,Helvetica,sans-serif;fill:#16754f}
+.box{fill:#fff;stroke:#7b9b88;stroke-width:1.5}
+.dash{fill:#fff;stroke:#84a695;stroke-width:1.5;stroke-dasharray:7 5}
+.panel{fill:#f8fbf9;stroke:#7b9b88;stroke-width:1.5}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.5}
+.line{stroke:#60806d;stroke-width:1.5;fill:none}
+.dline{stroke:#809c8e;stroke-width:1.5;stroke-dasharray:6 5;fill:none}
+</style><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#60806d"/></marker><marker id="dasharrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#809c8e"/></marker></defs>
+<rect width="1600" height="1220" fill="white"/>
+<text x="80" y="59" class="title" text-anchor="start">Qwen4-35B-A3B — RL-Kernel train / rollout consistency map</text>
+<text x="80" y="87" class="sub" text-anchor="start">CUDA + ROCm | Miles Native vs Miles + RL-Kernel | Megatron + SGLang | 35B total / ~3B active + 20B n-gram PLE + 2B MTP</text>
+
+<rect class="dash" x="85" y="142" width="334" height="73" rx="11"/>
+<text x="252" y="172" class="label" text-anchor="middle">Text input</text>
+<text x="252" y="197" class="small" text-anchor="middle">token IDs, positions and masks</text>
+<rect class="dash" x="1180" y="142" width="334" height="73" rx="11"/>
+<text x="1347" y="172" class="label" text-anchor="middle">Image / video input</text>
+<text x="1347" y="197" class="small" text-anchor="middle">pixel values, grid THW</text>
+
+<rect class="box" x="85" y="254" width="334" height="92" rx="11"/>
+<text x="252" y="288" class="label" text-anchor="middle">Token embedding</text>
+<text x="252" y="316" class="small" text-anchor="middle">hidden 2048 | vocab 248320 padded</text>
+<rect class="box" x="1180" y="254" width="334" height="92" rx="11"/>
+<text x="1347" y="288" class="label" text-anchor="middle">Vision encoder</text>
+<text x="1347" y="316" class="small" text-anchor="middle">27-layer ViT | hidden 1152 | patch 16</text>
+<rect class="box" x="1180" y="375" width="334" height="92" rx="11"/>
+<text x="1347" y="409" class="label" text-anchor="middle">Vision merger</text>
+<text x="1347" y="437" class="small" text-anchor="middle">temporal 2 | 2x2 merge → 2048</text>
+
+<rect class="box" x="551" y="443" width="498" height="92" rx="11"/>
+<text x="800" y="477" class="label" text-anchor="middle">Text / vision merge → 4 residual streams</text>
+<text x="800" y="505" class="small" text-anchor="middle">interleaved mRoPE [11,11,10] | identical positions and masks</text>
+<path class="line" d="M252 215L252 254" marker-end="url(#arrow)"/>
+<path class="line" d="M1347 215L1347 254" marker-end="url(#arrow)"/>
+<path class="line" d="M1347 346L1347 375" marker-end="url(#arrow)"/>
+<path class="line" d="M419 300 C500 300 500 489 551 489" marker-end="url(#arrow)"/>
+<path class="line" d="M1180 420 C1105 420 1100 489 1049 489" marker-end="url(#arrow)"/>
+
+<rect class="panel" x="85" y="574" width="1430" height="300" rx="14"/>
+<text x="800" y="610" class="green" text-anchor="middle">HYBRID DECODER | 10 blocks × (3 × Gated DeltaNet → MoE + 1 × QSA → MoE) = 40 layers</text>
+<text x="800" y="636" class="small" text-anchor="middle">4-stream hyper-connections (rank-256 gated residual) around every token-mixer and MoE sublayer</text>
+<path class="line" d="M800 535L800 574" marker-end="url(#arrow)"/>
+
+<rect class="box" x="120" y="665" width="270" height="130" rx="11"/>
+<text x="255" y="698" class="label" text-anchor="middle">GDN | layer 4k</text>
+<text x="255" y="726" class="small" text-anchor="middle">16 QK / 32 V heads | d128</text>
+<text x="255" y="750" class="small" text-anchor="middle">→ MoE</text>
+<text x="255" y="778" class="tiny" text-anchor="middle">fixed-size state + conv k4</text>
+<rect class="box" x="425" y="665" width="270" height="130" rx="11"/>
+<text x="560" y="698" class="label" text-anchor="middle">GDN | layer 4k+1</text>
+<text x="560" y="726" class="small" text-anchor="middle">16 QK / 32 V heads | d128</text>
+<text x="560" y="750" class="small" text-anchor="middle">→ MoE</text>
+<text x="560" y="778" class="tiny" text-anchor="middle">fixed-size state + conv k4</text>
+<rect class="box" x="730" y="665" width="270" height="130" rx="11"/>
+<text x="865" y="698" class="label" text-anchor="middle">GDN | layer 4k+2</text>
+<text x="865" y="726" class="small" text-anchor="middle">16 QK / 32 V heads | d128</text>
+<text x="865" y="750" class="small" text-anchor="middle">→ MoE</text>
+<text x="865" y="778" class="tiny" text-anchor="middle">layer 2 only: + n-gram PLE</text>
+<rect class="core" x="1035" y="665" width="270" height="130" rx="11"/>
+<text x="1170" y="698" class="wlabel" text-anchor="middle">QSA | layer 4k+3</text>
+<text x="1170" y="726" class="wsmall" text-anchor="middle">Q16 / KV2 / d256 | top-512 blocks</text>
+<text x="1170" y="750" class="wsmall" text-anchor="middle">→ MoE</text>
+<text x="1170" y="778" class="wsmall" text-anchor="middle">FP4 K/V paged cache</text>
+<path class="line" d="M390 730L425 730" marker-end="url(#arrow)"/>
+<path class="line" d="M695 730L730 730" marker-end="url(#arrow)"/>
+<path class="line" d="M1000 730L1035 730" marker-end="url(#arrow)"/>
+<rect class="dash" x="1340" y="665" width="140" height="130" rx="11"/>
+<text x="1410" y="722" class="label" text-anchor="middle">× 10</text>
+<text x="1410" y="748" class="tiny" text-anchor="middle">k = 0 … 9</text>
+<path class="dline" d="M1305 730L1340 730" marker-end="url(#dasharrow)"/>
+<text x="800" y="838" class="small" text-anchor="middle">every layer → MoE: 256 routed experts, softmax FP32 router, top-8 + 1 shared expert (sigmoid gate) | SwiGLU I512</text>
+<text x="800" y="860" class="tiny" text-anchor="middle">30 GDN layers keep recurrent + conv state; only the 10 QSA layers keep a KV cache (FP4) and an indexer cache</text>
+
+<rect class="dash" x="85" y="927" width="414" height="110" rx="11"/>
+<text x="292" y="961" class="label" text-anchor="middle">N-gram embedding (PLE) @ layer 2</text>
+<text x="292" y="989" class="small" text-anchor="middle">hashed bi/trigrams | 20B-param table</text>
+<text x="292" y="1013" class="small" text-anchor="middle">gated projection + short conv k4</text>
+<path class="dline" d="M292 927L292 902L102 902L102 812L865 812L865 797" marker-end="url(#dasharrow)"/>
+
+<rect class="core" x="570" y="930" width="460" height="96" rx="11"/>
+<text x="800" y="964" class="wlabel" text-anchor="middle">Output / LM head</text>
+<text x="800" y="992" class="wsmall" text-anchor="middle">HC reduce → RMSNorm → vocab 248320 (untied)</text>
+<path class="line" d="M800 874L800 930" marker-end="url(#arrow)"/>
+
+<rect class="dash" x="1101" y="927" width="413" height="110" rx="11"/>
+<text x="1307.5" y="961" class="label" text-anchor="middle">MTP head (separate profile)</text>
+<text x="1307.5" y="989" class="small" text-anchor="middle">1 full-attention layer | 3 draft tokens</text>
+<text x="1307.5" y="1013" class="small" text-anchor="middle">not part of the base strict gate</text>
+<path class="dline" d="M1030 978L1101 978" marker-end="url(#dasharrow)"/>
+
+<rect class="dash" x="632" y="1062" width="337" height="86" rx="11"/>
+<text x="800.5" y="1096" class="label" text-anchor="middle">Selected-token logprob</text>
+<text x="800.5" y="1124" class="small" text-anchor="middle">fixed vocab reduction | exact compare</text>
+<path class="line" d="M800 1026L800 1062" marker-end="url(#arrow)"/>
+<text x="85" y="1193" class="foot" text-anchor="start">Miles Megatron EP / TP + SP   |   SGLang Rollout   |   R3 + QSA index replay   |   WS1 / WS2 strict parity   |   Native-speed target</text>
+</svg>
