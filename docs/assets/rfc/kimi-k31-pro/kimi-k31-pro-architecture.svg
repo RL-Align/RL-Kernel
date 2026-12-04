@@ -16,7 +16,7 @@
 .line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
 .dash{fill:none;stroke:#87a693;stroke-width:1.6;stroke-dasharray:7 6}
 ]]></style><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker></defs>
-<rect class="white" x="0" y="0" width="1600" height="1240" rx="0" />
+<rect fill="#ffffff" x="0" y="0" width="1600" height="1240" rx="0" />
 <text class="title" x="72" y="59" text-anchor="start">Kimi-K3.1-Pro — RL-Kernel train / rollout consistency map</text>
 <text class="subtitle" x="72" y="88" text-anchor="start">93-layer 2.8T MoE · 69 KDA + 24 Gated DSA · text first, vision path separately gated</text>
 <rect class="dashbox" x="105" y="146" width="326" height="70" rx="12" />
