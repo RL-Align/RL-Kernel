@@ -248,6 +248,31 @@ def test_parallel_block_equals_single_gpu_bitwise(tp, cp, sp, length, h3_block_w
 
 
 @needs_gpu
+@pytest.mark.parametrize("tp", [pytest.param(2, marks=gpus(2)), pytest.param(4, marks=gpus(4))])
+def test_tp_adaln_gives_every_rank_the_single_gpu_temb_gradient(tp, h3_block_weights_cuda):
+    """With ``tp > 1`` the block's AdaLN table is ``tp_adaln_3mod`` on the rank's rows; a trained
+    time embedder's input gradient is still the single-GPU one, bitwise, on every rank."""
+
+    _triton()
+    ranks = run_world(
+        tp,
+        h3_tp.block_target,
+        {"dummy": torch.zeros(1)},
+        tp=tp,
+        cp=1,
+        backward=True,
+        temb_grad=True,
+    )
+    ref = h3_tp.block_case(
+        h3_block_weights_cuda, h3_tp.Grid(1, 1, 0, 0), backward=True, temb_grad=True
+    )
+    out, _ = _assemble(ranks, tp, 1)
+    assert torch.equal(out.cpu(), ref["out"].cpu())
+    for r in ranks:
+        assert torch.equal(r["dtemb"].cpu(), ref["dtemb"].cpu()), f"rank {int(r['rank'])} d_temb"
+
+
+@needs_gpu
 @gpus(2)
 def test_ulysses_matches_unsharded_attention_for_ragged_lengths():
     _triton()
@@ -471,3 +496,57 @@ def test_the_rotation_reference_check_sees_code_not_comments():
         "note = 'provider_apply_rotary'\n"
     )
     assert "provider_apply_rotary" not in _references(after)
+
+
+class _ProjectionOps:
+    """``ops`` stand-in: records the WS1 projection call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def projection(self, temb, weight, bias):
+        self.calls.append((temb, weight, bias))
+        return ("ws1",)
+
+
+def test_adaln_table_runs_the_ws1_row_on_one_tp_rank():
+    ops = _ProjectionOps()
+    temb, weight, bias = torch.zeros(1, 4), torch.zeros(18 * 64, 4), torch.zeros(18 * 64)
+    assert h3_tp.adaln_table(temb, weight, bias, ops, h3_tp.Grid(1, 2, 0, 1)) == ("ws1",)
+    assert ops.calls == [(temb, weight, bias)]
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_adaln_table_runs_tp_adaln_on_the_rank_rows(monkeypatch, tp):
+    """``tp > 1``: ``tp_adaln_3mod`` on the TP collective, sized by the whole table."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import tp_adaln_projection as tpa
+
+    made = []
+
+    class FakeOp:
+        def __init__(self, collective, n_total):
+            made.append((collective, n_total))
+
+        def __call__(self, temb, weight, bias):
+            return ("tp", weight.shape[0])
+
+    monkeypatch.setattr(tpa, "H3TPAdaLNProjectionCudaOp", FakeOp)
+    coll = object()
+    grid = h3_tp.Grid(tp, 1, tp - 1, 0, tp_collective=coll)
+    weight, bias = torch.zeros(18 * 64 * 4 // tp, 4), torch.zeros(18 * 64 * 4 // tp)
+    ops = _ProjectionOps()
+    assert h3_tp.adaln_table(torch.zeros(1, 4), weight, bias, ops, grid) == ("tp", weight.shape[0])
+    assert made == [(coll, 18 * 64 * 4)] and not ops.calls
+
+
+def test_adaln_table_refuses_a_trainable_projection_under_tp():
+    """``tp_adaln_3mod`` on the grid computes no weight gradient: refused, not dropped."""
+
+    grid = h3_tp.Grid(2, 1, 0, 0)
+    weight = torch.zeros(18 * 64, 4, requires_grad=True)
+    with pytest.raises(ValueError, match="frozen"):
+        h3_tp.adaln_table(torch.zeros(1, 4), weight, torch.zeros(18 * 64), None, grid)
+    with torch.no_grad(), pytest.raises(Exception) as info:  # no gradient: not refused for that
+        h3_tp.adaln_table(torch.zeros(1, 4), weight, torch.zeros(18 * 64), None, grid)
+    assert "frozen" not in str(info.value)
