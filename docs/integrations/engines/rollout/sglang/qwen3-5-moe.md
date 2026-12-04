@@ -252,7 +252,7 @@ bodies leave that to Task 46. The SGLang side is therefore defined here:
 | Engine flags | `--disable-cuda-graph`; at TP2, all-reduce fusion off |
 | Workload | Four token-id prompts (lengths 11, 9, 15 and 2), 16 greedy tokens each. Run as a batch, then prompt 0 alone, then the batch again: 48 sampled forwards. On B200 the run counts 49 model forwards: SGLang's default MoE runner there is FlashInfer TRT-LLM, whose autotune runs one extra forward at startup. On H100 the default is Triton fused MoE, with no autotune, so the count is 48. |
 | GDN operators | The `partial+GDN` and `strict+GDN` runs overlay the Task 21–23 branch's `rl_engine.ops.linear_attn`. |
-| `_C` build | TP2 needs `rl_engine._C` for the TP capture. RL-Kernel's build uses `-std=c++17`, but torch 2.14.1 requires C++20, so the evidence copy was built with `-std=c++20` (an environment finding for Task 3). |
+| `_C` build | TP2 needs `rl_engine._C` for the TP capture. torch 2.14's headers need C++20 for host C++; `build_tools/extensions.py` now picks `-std=c++20` for torch 2.14 and later and keeps `-std=c++17` for older torch. The evidence above was built from a copy with the flag patched by hand. |
 
 This 4-layer slice is a development fixture until Task 8's fixture lands, never full-model
 acceptance. When Task 8 lands, `qwen3_5_moe_fixture.build` delegates to it and sets its own

@@ -95,3 +95,15 @@ def test_package_data_real_json_is_not_reinterpreted(tmp_path) -> None:
 
     assert _resolve_package_data_source(source, project_root=tmp_path) == source
     assert "build_py" in get_cmdclass()
+
+
+def test_cuda_host_cxx_standard_follows_torch(monkeypatch) -> None:
+    monkeypatch.setattr(torch, "__version__", "2.13.0+cu130")
+    extension = _load_extension_config(monkeypatch, hip=None)
+    assert "-std=c++17" in extension["extra_compile_args"]["cxx"]
+    monkeypatch.setattr(torch, "__version__", "2.14.1+cu130")
+    extension = _load_extension_config(monkeypatch, hip=None)
+    cxx = extension["extra_compile_args"]["cxx"]
+    assert "-std=c++20" in cxx
+    assert "-std=c++17" not in cxx
+    assert not any(flag.startswith("-std=") for flag in extension["extra_compile_args"]["nvcc"])
