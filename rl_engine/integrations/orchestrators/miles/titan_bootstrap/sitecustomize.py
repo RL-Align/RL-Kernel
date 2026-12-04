@@ -9,7 +9,9 @@ forwards ``PYTHONPATH`` to its Ray workers). It does two things only:
 * when ``RL_KERNEL_INKLING2_STRICT=1`` (or the diagnostic
   ``RL_KERNEL_INKLING2_TRAIN_MODE``) is set, prepends :data:`MODEL_ROOT` to
   ``miles.backends.torchtitan_utils.config._MODEL_PACKAGE_ROOTS`` right after
-  Miles imports that module.
+  Miles imports that module, and in the launcher makes Miles copy every
+  ``RL_KERNEL_INKLING2_*`` variable into the Ray job's runtime_env, so trainer
+  actors on every node see the switch however Ray was started.
 
 ``--titan-model-name inkling2`` then resolves to ``<MODEL_ROOT>.inkling2`` while
 the launch command and ``scripts/run_inkling2_mini.py`` stay byte-identical to
@@ -24,11 +26,15 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
+from typing import Any, Callable
 
-STRICT_ENV = "RL_KERNEL_INKLING2_STRICT"
-TRAIN_MODE_ENV = "RL_KERNEL_INKLING2_TRAIN_MODE"
+PREFIX = "RL_KERNEL_INKLING2_"
+STRICT_ENV = PREFIX + "STRICT"
+TRAIN_MODE_ENV = PREFIX + "TRAIN_MODE"
 MODEL_ROOT = "rl_engine.integrations.orchestrators.miles.titan_models"
 TARGET = "miles.backends.torchtitan_utils.config"
+# Miles builds the Ray job's runtime_env from this module's train_env_vars()
+ENV_TARGET = "miles.utils.external_utils.command_utils.common"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -44,52 +50,75 @@ def _run_shadowed_sitecustomize() -> None:
         return
 
 
-def prepend_model_root(config_module, root: str) -> None:
+def prepend_model_root(config_module, root: str = MODEL_ROOT) -> None:
     roots = tuple(config_module._MODEL_PACKAGE_ROOTS)
     if root not in roots:
         config_module._MODEL_PACKAGE_ROOTS = (root, *roots)
 
 
+def forward_strict_env(common_module) -> None:
+    """Add the launcher's ``RL_KERNEL_INKLING2_*`` variables to every Ray job's runtime_env.
+
+    Ray workers otherwise inherit only the environment their raylet was started
+    with; with ``MILES_SCRIPT_EXTERNAL_RAY=1`` (or a worker node) that is not the
+    launcher's. PYTHONPATH already travels this way (Miles adds it itself).
+    """
+    native = common_module.train_env_vars
+    if getattr(native, "_rlk_forwarding", False):
+        return
+
+    def train_env_vars(*args, **kwargs):
+        env = native(*args, **kwargs)
+        strict = {k: v for k, v in os.environ.items() if k.startswith(PREFIX)}
+        return {**env, **strict}
+
+    train_env_vars._rlk_forwarding = True  # type: ignore[attr-defined]
+    common_module.train_env_vars = train_env_vars
+
+
+HOOKS: dict[str, Callable[[Any], None]] = {
+    TARGET: prepend_model_root,
+    ENV_TARGET: forward_strict_env,
+}
+
+
 class _PatchingLoader(importlib.abc.Loader):
-    def __init__(self, loader, root: str):
+    def __init__(self, loader, hook):
         self._loader = loader
-        self._root = root
+        self._hook = hook
 
     def create_module(self, spec):
         return self._loader.create_module(spec)
 
     def exec_module(self, module):
         self._loader.exec_module(module)
-        prepend_model_root(module, self._root)
+        self._hook(module)
 
 
 class ModelRootFinder(importlib.abc.MetaPathFinder):
-    """Wraps the loader of ``TARGET`` so the root is added once it is executed."""
-
-    def __init__(self, root: str):
-        self.root = root
+    """Wraps the loaders of the ``HOOKS`` modules so each hook runs once its module is executed."""
 
     def find_spec(self, fullname, path, target=None):
-        if fullname != TARGET:
+        hook = HOOKS.get(fullname)
+        if hook is None:
             return None
         for finder in sys.meta_path:
             if finder is self or not hasattr(finder, "find_spec"):
                 continue
             spec = finder.find_spec(fullname, path, target)
             if spec is not None and spec.loader is not None:
-                spec.loader = _PatchingLoader(spec.loader, self.root)
+                spec.loader = _PatchingLoader(spec.loader, hook)
                 return spec
         return None
 
 
-def install(root: str) -> None:
+def install() -> None:
     if any(isinstance(f, ModelRootFinder) for f in sys.meta_path):
         return
-    module = sys.modules.get(TARGET)
-    if module is not None:
-        prepend_model_root(module, root)
-        return
-    sys.meta_path.insert(0, ModelRootFinder(root))
+    for name, hook in HOOKS.items():
+        if name in sys.modules:
+            hook(sys.modules[name])
+    sys.meta_path.insert(0, ModelRootFinder())
 
 
 def requested(env=os.environ) -> bool:
@@ -98,4 +127,4 @@ def requested(env=os.environ) -> bool:
 
 _run_shadowed_sitecustomize()
 if requested():
-    install(MODEL_ROOT)
+    install()

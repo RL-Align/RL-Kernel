@@ -24,6 +24,14 @@ def _fake_miles(tmp_path: Path) -> Path:
     (pkg / "config.py").write_text(
         '_MODEL_PACKAGE_ROOTS = ("miles.backends.torchtitan_utils.models", "torchtitan.models")\n'
     )
+    cu = tmp_path / "fake" / "miles" / "utils" / "external_utils" / "command_utils"
+    cu.mkdir(parents=True)
+    for d in (cu.parent.parent, cu.parent, cu):
+        (d / "__init__.py").write_text("")
+    (cu / "common.py").write_text(
+        "def train_env_vars(request, env, *, config=None):\n    return dict(env)\n"
+    )
+    (cu / "backend.py").write_text("from .common import train_env_vars\n")
     shadow = tmp_path / "shadow"
     shadow.mkdir()
     (shadow / "sitecustomize.py").write_text("import builtins\nbuiltins._RLK_SHADOW_RAN = True\n")
@@ -45,8 +53,11 @@ def _run(tmp_path: Path, extra_env: dict) -> list[str]:
         """
         import builtins
         import miles.backends.torchtitan_utils.config as c
+        from miles.utils.external_utils.command_utils.backend import train_env_vars
         print(getattr(builtins, "_RLK_SHADOW_RAN", False))
         print(",".join(c._MODEL_PACKAGE_ROOTS))
+        env = train_env_vars(None, {"A": "1"})
+        print(",".join(sorted(env)))
         """
     )
     out = subprocess.run(
@@ -68,9 +79,11 @@ NATIVE_ROOTS = ["miles.backends.torchtitan_utils.models", "torchtitan.models"]
     ],
 )
 def test_root_prepended_only_when_requested(tmp_path, extra_env, patched):
-    shadow_ran, roots = _run(tmp_path, extra_env)
+    shadow_ran, roots, forwarded = _run(tmp_path, extra_env)
     assert shadow_ran == "True"
     assert roots.split(",") == ([ROOT] if patched else []) + NATIVE_ROOTS
+    # the launcher's runtime_env carries the strict variables to Ray workers on every node
+    assert forwarded.split(",") == sorted(["A", *(extra_env if patched else ())])
 
 
 def test_bootstrap_uses_the_shared_contract():
