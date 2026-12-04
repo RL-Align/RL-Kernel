@@ -32,6 +32,17 @@ def _load_object(path: str) -> Any:
 
 
 OP_SPECS = {
+    "bagel_flow_sde_step_logp": OperatorSpec(
+        name="bagel_flow_sde_step_logp",
+        op_class="reduction",
+        gold_path="rl_engine.validation.operators.operator_specs.GtestBagelFlowSDEReference",
+        gold_method="forward_fp64",
+        candidate_paths={
+            "pytorch": "rl_engine.validation.operators.operator_specs.GtestBagelFlowSDEReference",
+            "cuda": "rl_engine.validation.operators.operator_specs.GtestBagelFlowSDECUDA",
+        },
+        grad_input_names=("sample", "velocity"),
+    ),
     "rms_norm": OperatorSpec(
         name="rms_norm",
         op_class="reduction",
@@ -293,6 +304,31 @@ OP_SPECS = {
         grad_input_names=("x",),
     ),
 }
+
+
+class GtestBagelFlowSDEReference:
+    """The generic gtest VJP checks the differentiable per-request logp output."""
+
+    def __init__(self) -> None:
+        from rl_engine.reference.diffusion import BagelFlowSDEReference
+
+        self._op = BagelFlowSDEReference()
+
+    def __call__(self, **inputs) -> torch.Tensor:
+        return self._op(**inputs)[1]
+
+    def forward_fp64(self, **inputs) -> torch.Tensor:
+        return self._op.forward_fp64(**inputs)[1]
+
+
+class GtestBagelFlowSDECUDA:
+    def __init__(self) -> None:
+        from rl_engine.backends.cuda.diffusion import BagelFlowSDECUDA
+
+        self._op = BagelFlowSDECUDA()
+
+    def __call__(self, **inputs) -> torch.Tensor:
+        return self._op(**inputs)[1]
 
 
 class GtestPackOp:

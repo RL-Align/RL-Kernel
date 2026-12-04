@@ -4,6 +4,15 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
+#if defined(KERNEL_ALIGN_WITH_CUDA)
+std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
+    at::Tensor sample, at::Tensor velocity, at::Tensor data, std::optional<at::Tensor> lengths,
+    float t, float next_t, float eta, bool replay);
+std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_backward(
+    at::Tensor sample, at::Tensor velocity, at::Tensor action, at::Tensor grad_logp,
+    std::optional<at::Tensor> lengths, float t, float next_t, float eta);
+#endif
+
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
 #if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
@@ -519,6 +528,11 @@ at::Tensor prefix_shared_attention(
 // PyBind11 Module Registration
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "RL-Kernel High-Performance Operator Extension Library";
+
+#if defined(KERNEL_ALIGN_WITH_CUDA)
+    m.def("bagel_flow_sde_forward", &bagel_flow_sde_forward, "BAGEL SDE sample or replay");
+    m.def("bagel_flow_sde_backward", &bagel_flow_sde_backward, "BAGEL SDE logp VJP");
+#endif
 
     m.def("fused_logp", &fused_logp_forward, "Fused logp forward fallback");
 #if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
