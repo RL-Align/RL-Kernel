@@ -611,6 +611,21 @@ def _ink2_attn_bwd_dq_kernel(
     delta = tl.load(DELTA + rows_m * s_dt + h * s_dh, mask=row_ok, other=0.0)
     dq = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
 
+    # d_rel is allocated uninitialised: the tile loop below writes every distance a row can
+    # see (d <= min(pos, window)); zero the rest of the row (d up to extent) here.
+    if WINDOW >= 0:
+        z_row = tl.minimum(offs_m, WINDOW) + 1
+        z_first = tl.minimum(m_start, WINDOW) + 1
+    else:
+        z_row = offs_m + 1
+        z_first = m_start + 1
+    rel_off = rows_m * s_rt + h * s_rh
+    zeros = tl.zeros([BLOCK_M, BLOCK_N], DREL.dtype.element_ty)
+    for e0 in range((z_first // BLOCK_N) * BLOCK_N, EXTENT, BLOCK_N):
+        d = e0 + tl.arange(0, BLOCK_N)
+        zmask = row_ok[:, None] & (d[None, :] >= z_row[:, None]) & (d[None, :] < EXTENT)
+        tl.store(DREL + rel_off[:, None] + d[None, :], zeros, mask=zmask)
+
     lo = 0
     if WINDOW >= 0:
         lo = tl.maximum(m_start - WINDOW, 0) // BLOCK_N
@@ -1066,7 +1081,7 @@ class _Inkling2VarlenAttention(torch.autograd.Function):
         dq = torch.empty_like(q)
         dk = torch.empty_like(k)
         dv = torch.empty_like(v)
-        drel = torch.zeros_like(rel)
+        drel = torch.empty_like(rel)  # every element is written by the dq kernel
         # The backward reuses the forward's query-block table: blocks of 64 positions, which
         # are also the key blocks of the dk/dv grid.
         assert BWD_BLOCK_M == BWD_BLOCK_N == BLOCK_M

@@ -423,3 +423,31 @@ def test_reused_meta_gives_the_same_bits():
             q[last], k_cache, v_cache, rel[last], None, None, None, is_local=is_local, meta=pmeta
         )
         assert torch.equal(dec[0], ref[0][last]) and torch.equal(dec[1], ref[1][last])
+
+
+@pytest.mark.parametrize("lengths,window,qk_scale", LAYOUTS)
+def test_drel_fully_written_without_zero_init(lengths, window, qk_scale, monkeypatch):
+    """The backward allocates d_rel uninitialised; poisoning that allocation with NaN must
+    not change the gradient (every element is written by the dq kernel)."""
+    sa = _strict()
+    q, k, v, rel, cu = _inputs(lengths, seed=51, qk_scale=qk_scale)
+    is_local = window is not None
+    sw = (window or 0) + 1
+
+    def rel_grad():
+        leaves = [t.detach().clone().requires_grad_(True) for t in (q, k, v, rel)]
+        out, lse = sa.strict_relative_attention(*leaves, cu, is_local=is_local, sliding_window=sw)
+        torch.autograd.backward((out, lse), (torch.ones_like(out), torch.ones_like(lse)))
+        return leaves[3].grad
+
+    clean = rel_grad()
+    empty_like = torch.empty_like
+
+    def nan_empty_like(t, *args, **kwargs):
+        out = empty_like(t, *args, **kwargs)
+        if out.is_floating_point():
+            out.fill_(float("nan"))
+        return out
+
+    monkeypatch.setattr(torch, "empty_like", nan_empty_like)
+    assert torch.equal(rel_grad(), clean)
