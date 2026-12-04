@@ -35,6 +35,8 @@ __all__ = [
 
 KDA_IMPLS = ("cuda", "triton")
 _DEFAULT_CKPT = 64
+#: V rows per CUDA backward block (kBwdBlockRows in kda_recurrent.cu).
+_CUDA_BWD_BLOCK_ROWS = 64
 
 
 def kda_profile(impl: str) -> str:
@@ -97,10 +99,11 @@ def _launch_bwd(impl, q, k, v, g, beta, A_log, dt_bias, cu_dev, do, ckpt, ckpt_o
     HV, V = v.shape[1:]
     N = cu_dev.numel() - 1
     f32, dev = torch.float32, q.device
-    dqs = torch.empty((T, HV, K), dtype=f32, device=dev)
+    nvb = V // _CUDA_BWD_BLOCK_ROWS  # V blocks, each writing its own partial slice
+    dqs = torch.empty((nvb, T, HV, K), dtype=f32, device=dev)
     dkn = torch.empty_like(dqs)
     dgk = torch.empty_like(dqs)
-    dbeta = torch.empty((T, HV), dtype=f32, device=dev)
+    dbeta = torch.empty((nvb, T, HV), dtype=f32, device=dev)
     dv = torch.empty((T, HV, V), dtype=f32, device=dev)
     dh0 = torch.empty((N, HV, V, K), dtype=f32, device=dev) if need_dh0 else None
     scratch = torch.empty((N * HV, interval, V, K), dtype=f32, device=dev)
@@ -110,7 +113,15 @@ def _launch_bwd(impl, q, k, v, g, beta, A_log, dt_bias, cu_dev, do, ckpt, ckpt_o
         _gate_mode_id(contract), float(contract.lower_bound or 0.0), contract.resolved_scale,
         contract.l2norm_eps, contract.use_qk_l2norm, interval,
     )  # fmt: skip
-    return dqs, dkn, dgk, dbeta, dv, dh0
+    return _sum_blocks(dqs), _sum_blocks(dkn), _sum_blocks(dgk), _sum_blocks(dbeta), dv, dh0
+
+
+def _sum_blocks(parts: torch.Tensor) -> torch.Tensor:
+    """Sum the leading V-block axis in ascending order (never with atomics)."""
+    acc = parts[0].clone()
+    for i in range(1, parts.shape[0]):
+        acc += parts[i]
+    return acc
 
 
 def _sum_groups(x: torch.Tensor, heads: int) -> torch.Tensor:
@@ -124,6 +135,18 @@ def _sum_groups(x: torch.Tensor, heads: int) -> torch.Tensor:
     for j in range(1, group):
         acc += x[:, :, j]
     return acc
+
+
+_UNIT_CU: dict = {}
+
+
+def _unit_cu_seqlens(T: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Cached ``arange(T + 1)`` on host and device: one token per sequence (decode)."""
+    key = (T, str(device))
+    if key not in _UNIT_CU:
+        host = torch.arange(T + 1, dtype=torch.int64)
+        _UNIT_CU[key] = (host, host.to(device=device, dtype=torch.int32))
+    return _UNIT_CU[key]
 
 
 class _KDARecurrentFn(torch.autograd.Function):
@@ -200,7 +223,8 @@ class _KDARecurrentFn(torch.autograd.Function):
         )  # fmt: skip
 
 
-def _prepare(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, initial_state, impl):
+def _prepare(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, initial_state, impl,
+             cu_dev=None):  # fmt: skip
     if impl not in KDA_IMPLS:
         raise ValueError(f"impl must be one of {KDA_IMPLS}; no silent fallback")
     if not q.is_cuda:
@@ -208,7 +232,8 @@ def _prepare(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, initial_sta
     if q.dtype == torch.float64:
         raise ValueError("strict KDA kernels take FP32/BF16/FP16 inputs; FP64 is reference-only")
     boundaries = contract.validate(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, initial_state)
-    cu_dev = torch.tensor(boundaries, dtype=torch.int32, device=q.device)
+    if cu_dev is None:
+        cu_dev = torch.tensor(boundaries, dtype=torch.int32, device=q.device)
     tensors = tuple(x.contiguous() for x in (q, k, v, g, beta))
     return tensors, boundaries, cu_dev
 
@@ -266,6 +291,7 @@ def kda_decode_(
     impl: str = "cuda",
     cu_seqlens: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    check_indices: bool = True,
 ) -> torch.Tensor:
     """Rollout step: advance the FP32 states in ``state_pool`` in place.
 
@@ -274,12 +300,17 @@ def kda_decode_(
     overwritten. Without ``cu_seqlens`` every sequence contributes exactly one
     token (``T == N``); with it, a sequence may append several tokens (chunked
     prefill continuation) through the same kernel.
+
+    ``check_indices=False`` skips the slot range/uniqueness check, which needs a
+    device-to-host sync; the caller (e.g. a rollout engine that already owns the
+    slot allocator) then guarantees it. Shapes and dtypes are always checked.
     """
     T = q.shape[0]
+    cu_dev = None
     if cu_seqlens is None:
-        cu_seqlens = torch.arange(T + 1, dtype=torch.int64)
+        cu_seqlens, cu_dev = _unit_cu_seqlens(T, q.device)
     (q, k, v, g, beta), boundaries, cu_dev = _prepare(
-        q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, None, impl
+        q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, None, impl, cu_dev
     )
     N = len(boundaries) - 1
     expected = (contract.num_v_heads, contract.head_v_dim, contract.head_k_dim)
@@ -297,9 +328,10 @@ def kda_decode_(
         or state_indices.device != q.device
     ):
         raise ValueError("state_indices must be int64 [N] on the input device")
-    active = state_indices[state_indices >= 0]
-    if bool((active >= state_pool.shape[0]).any()) or active.unique().numel() != active.numel():
-        raise ValueError("active state indices must be unique and in range")
+    if check_indices:
+        active = state_indices[state_indices >= 0]
+        if bool((active >= state_pool.shape[0]).any()) or active.unique().numel() != active.numel():
+            raise ValueError("active state indices must be unique and in range")
     out_dtype = v.dtype if out_dtype is None else out_dtype
     return _launch_fwd(
         impl, q, k, v, g, beta, A_log, dt_bias, cu_dev, contract, out_dtype,

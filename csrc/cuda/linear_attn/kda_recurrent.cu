@@ -4,7 +4,9 @@
 // Strict Kimi Delta Attention (KDA) recurrence, numeric profile
 // ``kda-recurrent-cuda-v1`` (Kimi-K3.1-Pro, RFC #924 work items 11-13).
 //
-// One token-serial arithmetic serves prefill, decode, cached-state
+// A fully parallel prep kernel evaluates the state-independent per-token terms
+// (L2 norms, gate, decay, beta) once per (token, value head); the scans then
+// only run the state recurrence. One token-serial arithmetic serves prefill, decode, cached-state
 // continuation and the training forward, so all of them agree bit for bit.
 // The backward recomputes the forward from FP32 checkpoints with the *same*
 // device functions and uses no atomics.
@@ -33,10 +35,11 @@
 // expf/log1pf are the accurate CUDA libm routines (deterministic, no SFU
 // approximation); fast math is rejected below.
 //
-// Backward (one block per (sequence, value head), 16 warps covering all V):
-// per-token cross-row sums (dqs, dkn, dgk, dbeta) are summed per lane over the
-// warp's rows in ascending row order, then over warps in ascending warp order
-// through shared memory. Results: per-token gradients w.r.t. qs, kn, gk,
+// Backward (blocks of 8 warps x 8 rows = 64 V rows of one (sequence, value
+// head)): per-token cross-row sums (dqs, dkn, dgk, dbeta) are summed per lane
+// over the warp's rows in ascending row order, over warps in ascending warp
+// order through shared memory, and over V blocks in ascending order by the
+// caller. Results: per-token gradients w.r.t. qs, kn, gk,
 // sigmoid(beta) and v; the q/k L2 norm, gate and sigmoid chains are applied on
 // the host in FP32 PyTorch.
 
@@ -48,6 +51,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #if defined(__USE_FAST_MATH__)
 #error "kda_recurrent.cu requires precise FP32 math (expf/log1pf); do not build with --use_fast_math"
@@ -59,7 +63,9 @@ constexpr int kWarp = 32;
 constexpr int kFwdWarps = 4;
 constexpr int kFwdRows = 4;  // rows per warp in the forward
 constexpr int kFwdBlockRows = kFwdWarps * kFwdRows;
-constexpr int kBwdWarps = 16;
+constexpr int kBwdWarps = 8;
+constexpr int kBwdRows = 8;  // rows per warp in the backward
+constexpr int kBwdBlockRows = kBwdWarps * kBwdRows;
 constexpr unsigned kFull = 0xffffffffu;
 
 enum GateMode : int { kLowerBoundSigmoid = 0, kSoftplus = 1 };
@@ -121,6 +127,13 @@ struct Params {
   int ckpt_interval;
   const int64_t* ckpt_off;
   float* ckpt;
+  // Per-token preprocessed inputs written by kda_prep_kernel, FP32:
+  // qs / kn / decay [T, HV, K] and beta [T, HV] (q, k already expanded to HV).
+  float* pqs;
+  float* pkn;
+  float* pdecay;
+  float* pbeta;
+  int64_t T;  // total packed tokens
 };
 
 // Token-t inputs for lane `lane`, value head hv. Shared by forward and
@@ -164,16 +177,76 @@ __device__ __forceinline__ void token_inputs(const Params& p, int64_t t, int h, 
 }
 
 // One state row: h <- h * decay; u = h.k; w = beta (v - u); h <- fma(w, k, h).
+// Split in two so the backward can keep the decayed row without re-reading it.
 template <int KPL>
-__device__ __forceinline__ void state_row_step(float (&h)[KPL], const float (&kn)[KPL],
-                                               const float (&decay)[KPL], float v, float beta,
-                                               float& u, float& w) {
+__device__ __forceinline__ void decay_row(float (&h)[KPL], const float (&decay)[KPL]) {
 #pragma unroll
   for (int i = 0; i < KPL; ++i) h[i] = __fmul_rn(h[i], decay[i]);
+}
+
+template <int KPL>
+__device__ __forceinline__ void update_row(float (&h)[KPL], const float (&kn)[KPL], float v,
+                                           float beta, float& u, float& w) {
   u = dot_k<KPL>(h, kn);
   w = __fmul_rn(beta, __fsub_rn(v, u));
 #pragma unroll
   for (int i = 0; i < KPL; ++i) h[i] = fmaf(w, kn[i], h[i]);
+}
+
+template <int KPL>
+__device__ __forceinline__ void state_row_step(float (&h)[KPL], const float (&kn)[KPL],
+                                               const float (&decay)[KPL], float v, float beta,
+                                               float& u, float& w) {
+  decay_row<KPL>(h, decay);
+  update_row<KPL>(h, kn, v, beta, u, w);
+}
+
+// Everything token t contributes that does not depend on the state. Loading
+// token t+1 while token t updates the state takes the global loads and the
+// L2-norm / gate arithmetic off the serial chain; the values (and hence the
+// bits) are exactly those of token_inputs.
+template <int KPL, int R>
+struct TokenIn {
+  float qs[KPL], kn[KPL], decay[KPL], beta, v[R];
+};
+
+template <typename in_t, int KPL, int R>
+__device__ __forceinline__ void load_token(const Params& p, int64_t t, int hv, int lane, int row0,
+                                           TokenIn<KPL, R>& x) {
+  const int64_t off = (t * p.HV + hv) * p.K + lane * KPL;
+#pragma unroll
+  for (int i = 0; i < KPL; ++i) {
+    x.qs[i] = p.pqs[off + i];
+    x.kn[i] = p.pkn[off + i];
+    x.decay[i] = p.pdecay[off + i];
+  }
+  x.beta = p.pbeta[t * p.HV + hv];
+  const in_t* vrow = static_cast<const in_t*>(p.v) + (t * p.HV + hv) * p.V + row0;
+#pragma unroll
+  for (int r = 0; r < R; ++r) x.v[r] = to_f32<in_t>(vrow[r]);
+}
+
+// The state-independent per-token work, once per (token, value head) and fully
+// parallel: one warp per (t, hv). The scans only read the results, so the
+// expensive transcendental math is neither repeated per V block / warp nor on
+// the serial chain; the values are exactly those of token_inputs.
+template <typename in_t, int KPL>
+__global__ void __launch_bounds__(kFwdWarps* kWarp) kda_prep_kernel(Params p, int64_t T) {
+  const int64_t item = static_cast<int64_t>(blockIdx.x) * kFwdWarps + threadIdx.x / kWarp;
+  const int lane = threadIdx.x % kWarp;
+  if (item >= T * p.HV) return;
+  const int64_t t = item / p.HV;
+  const int hv = static_cast<int>(item % p.HV);
+  float qs[KPL], kn[KPL], decay[KPL], beta;
+  token_inputs<in_t, KPL>(p, t, hv / (p.HV / p.H), hv, lane, qs, kn, decay, beta);
+  const int64_t off = item * p.K + lane * KPL;
+#pragma unroll
+  for (int i = 0; i < KPL; ++i) {
+    p.pqs[off + i] = qs[i];
+    p.pkn[off + i] = kn[i];
+    p.pdecay[off + i] = decay[i];
+  }
+  if (lane == 0) p.pbeta[item] = beta;
 }
 
 template <int KPL>
@@ -197,7 +270,6 @@ __global__ void __launch_bounds__(kFwdWarps* kWarp)
   const int lane = threadIdx.x % kWarp;
   const int n = blockIdx.y / p.HV;
   const int hv = blockIdx.y % p.HV;
-  const int h = hv / (p.HV / p.H);
   const int row0 = blockIdx.x * kFwdBlockRows + warp * kFwdRows;
   const int64_t bos = p.cu[n];
   const int64_t eos = p.cu[n + 1];
@@ -217,6 +289,8 @@ __global__ void __launch_bounds__(kFwdWarps* kWarp)
     }
   }
   const int64_t c_base = p.ckpt != nullptr ? p.ckpt_off[n] : 0;
+  TokenIn<KPL, kFwdRows> cur, nxt;
+  if (bos < eos) load_token<in_t, KPL, kFwdRows>(p, bos, hv, lane, row0, cur);
   for (int64_t t = bos; t < eos; ++t) {
     if (p.ckpt != nullptr && (t - bos) % p.ckpt_interval == 0) {
       const int64_t c = c_base + (t - bos) / p.ckpt_interval;
@@ -224,17 +298,16 @@ __global__ void __launch_bounds__(kFwdWarps* kWarp)
 #pragma unroll
       for (int r = 0; r < kFwdRows; ++r) store_row<KPL>(base + static_cast<int64_t>(row0 + r) * p.K, S[r]);
     }
-    float qs[KPL], kn[KPL], decay[KPL], beta;
-    token_inputs<in_t, KPL>(p, t, h, hv, lane, qs, kn, decay, beta);
-    const in_t* vrow = static_cast<const in_t*>(p.v) + (t * p.HV + hv) * p.V + row0;
+    if (t + 1 < eos) load_token<in_t, KPL, kFwdRows>(p, t + 1, hv, lane, row0, nxt);
     out_t* orow = o + (t * p.HV + hv) * p.V + row0;
 #pragma unroll
     for (int r = 0; r < kFwdRows; ++r) {
       float u, w;
-      state_row_step<KPL>(S[r], kn, decay, to_f32<in_t>(vrow[r]), beta, u, w);
-      const float out = dot_k<KPL>(S[r], qs);
+      state_row_step<KPL>(S[r], cur.kn, cur.decay, cur.v[r], cur.beta, u, w);
+      const float out = dot_k<KPL>(S[r], cur.qs);
       if (lane == 0) orow[r] = from_f32<out_t>(out);
     }
+    cur = nxt;
   }
   if (ht != nullptr) {
     const int64_t slot = ht_idx[n];
@@ -246,27 +319,31 @@ __global__ void __launch_bounds__(kFwdWarps* kWarp)
   }
 }
 
-// grid: (N * HV); block: kBwdWarps warps, RB rows per warp, RB * kBwdWarps == V.
-template <typename in_t, int KPL, int RB>
+// grid: (V / kBwdBlockRows, N * HV); block: kBwdWarps warps of kBwdRows rows.
+// Each block owns kBwdBlockRows V rows of one (sequence, value head) and
+// writes its partial cross-row sums (dqs, dkn, dgk, dbeta) to its own slice
+// [blockIdx.x] of the output; the host adds the slices in ascending order.
+template <typename in_t, int KPL>
 __global__ void __launch_bounds__(kBwdWarps* kWarp)
     kda_bwd_kernel(Params p, const in_t* __restrict__ dout, const float* __restrict__ dht,
                    float* __restrict__ scratch, float* __restrict__ dqs, float* __restrict__ dkn,
                    float* __restrict__ dgk, float* __restrict__ dbeta, float* __restrict__ dv,
                    float* __restrict__ dh0) {
   constexpr int K = KPL * kWarp;
-  static_assert(3 * K < kBwdWarps * kWarp, "one reducer thread per (grad, channel) plus dbeta");
-  __shared__ float red[3][kBwdWarps][K];
-  __shared__ float red_beta[kBwdWarps];
+  constexpr int RB = kBwdRows;
+  // Double-buffered by token parity: one __syncthreads per token suffices.
+  __shared__ float red[2][3][kBwdWarps][K];
+  __shared__ float red_beta[2][kBwdWarps];
   const int warp = threadIdx.x / kWarp;
   const int lane = threadIdx.x % kWarp;
-  const int n = blockIdx.x / p.HV;
-  const int hv = blockIdx.x % p.HV;
-  const int h = hv / (p.HV / p.H);
-  const int row0 = warp * RB;
+  const int n = blockIdx.y / p.HV;
+  const int hv = blockIdx.y % p.HV;
+  const int row0 = blockIdx.x * kBwdBlockRows + warp * RB;
   const int64_t bos = p.cu[n];
   const int64_t eos = p.cu[n + 1];
   const int64_t VK = static_cast<int64_t>(p.V) * p.K;
-  float* sbase = scratch + static_cast<int64_t>(blockIdx.x) * p.ckpt_interval * VK + lane * KPL;
+  const int64_t part = static_cast<int64_t>(blockIdx.x) * p.T * p.HV;
+  float* sbase = scratch + static_cast<int64_t>(blockIdx.y) * p.ckpt_interval * VK + lane * KPL;
 
   float dS[RB][KPL];
   if (dht != nullptr) {
@@ -281,96 +358,128 @@ __global__ void __launch_bounds__(kBwdWarps* kWarp)
   }
   const int64_t length = eos - bos;
   const int64_t n_chunks = (length + p.ckpt_interval - 1) / p.ckpt_interval;
+  int buf = 0;
   for (int64_t ci = 0; ci < n_chunks; ++ci) {
     const int64_t c = n_chunks - 1 - ci;
     const int64_t t0 = bos + c * p.ckpt_interval;
     const int64_t t1 = min(t0 + p.ckpt_interval, eos);
-    // Recompute the chunk forward from its checkpoint; stash S before each token.
+    // Recompute the chunk forward from its checkpoint; stash S before each
+    // token. Same helpers and order as the forward, hence the same bits.
     {
       float S[RB][KPL];
       const float* cbase = p.ckpt + ((p.ckpt_off[n] + c) * p.HV + hv) * VK + lane * KPL;
 #pragma unroll
       for (int r = 0; r < RB; ++r) load_row<KPL>(S[r], cbase + static_cast<int64_t>(row0 + r) * p.K);
+      TokenIn<KPL, RB> cur, nxt;
+      load_token<in_t, KPL, RB>(p, t0, hv, lane, row0, cur);
       for (int64_t t = t0; t < t1; ++t) {
         float* sb = sbase + (t - t0) * VK;
 #pragma unroll
         for (int r = 0; r < RB; ++r) store_row<KPL>(sb + static_cast<int64_t>(row0 + r) * p.K, S[r]);
-        float qs[KPL], kn[KPL], decay[KPL], beta;
-        token_inputs<in_t, KPL>(p, t, h, hv, lane, qs, kn, decay, beta);
-        const in_t* vrow = static_cast<const in_t*>(p.v) + (t * p.HV + hv) * p.V + row0;
+        if (t + 1 < t1) load_token<in_t, KPL, RB>(p, t + 1, hv, lane, row0, nxt);
 #pragma unroll
         for (int r = 0; r < RB; ++r) {
           float u, w;
-          state_row_step<KPL>(S[r], kn, decay, to_f32<in_t>(vrow[r]), beta, u, w);
+          state_row_step<KPL>(S[r], cur.kn, cur.decay, cur.v[r], cur.beta, u, w);
         }
+        cur = nxt;
+      }
+    }
+    // Reverse scan over the chunk. Token t-1's inputs, stashed state and
+    // dout are prefetched while token t is processed.
+    TokenIn<KPL, RB> cur, prv;
+    float sp_cur[RB][KPL], sp_prv[RB][KPL], do_cur[RB], do_prv[RB];
+    load_token<in_t, KPL, RB>(p, t1 - 1, hv, lane, row0, cur);
+    {
+      const float* sb = sbase + (t1 - 1 - t0) * VK;
+      const in_t* dorow = dout + ((t1 - 1) * p.HV + hv) * p.V + row0;
+#pragma unroll
+      for (int r = 0; r < RB; ++r) {
+        load_row<KPL>(sp_cur[r], sb + static_cast<int64_t>(row0 + r) * p.K);
+        do_cur[r] = to_f32<in_t>(dorow[r]);
       }
     }
     for (int64_t t = t1 - 1; t >= t0; --t) {
-      float qs[KPL], kn[KPL], decay[KPL], beta;
-      token_inputs<in_t, KPL>(p, t, h, hv, lane, qs, kn, decay, beta);
-      const in_t* vrow = static_cast<const in_t*>(p.v) + (t * p.HV + hv) * p.V + row0;
-      const in_t* dorow = dout + (t * p.HV + hv) * p.V + row0;
-      const float* sb = sbase + (t - t0) * VK;
+      if (t - 1 >= t0) {
+        load_token<in_t, KPL, RB>(p, t - 1, hv, lane, row0, prv);
+        const float* sb = sbase + (t - 1 - t0) * VK;
+        const in_t* dorow = dout + ((t - 1) * p.HV + hv) * p.V + row0;
+#pragma unroll
+        for (int r = 0; r < RB; ++r) {
+          load_row<KPL>(sp_prv[r], sb + static_cast<int64_t>(row0 + r) * p.K);
+          do_prv[r] = to_f32<in_t>(dorow[r]);
+        }
+      }
       float acc_q[KPL], acc_k[KPL], acc_g[KPL];
 #pragma unroll
       for (int i = 0; i < KPL; ++i) acc_q[i] = acc_k[i] = acc_g[i] = 0.0f;
       float acc_b = 0.0f;
 #pragma unroll
       for (int r = 0; r < RB; ++r) {
-        float hd[KPL];
-        load_row<KPL>(hd, sb + static_cast<int64_t>(row0 + r) * p.K);
-        const float v = to_f32<in_t>(vrow[r]);
-        float u, w;
-        state_row_step<KPL>(hd, kn, decay, v, beta, u, w);  // hd := S_t (new state)
-        const float d_o = to_f32<in_t>(dorow[r]);
-        // Decayed state: subtracting w k from S_t would not invert the fma
-        // exactly, so recompute it from the stash with the forward's rounding.
-        float hdec[KPL];
-        load_row<KPL>(hdec, sb + static_cast<int64_t>(row0 + r) * p.K);
+        // hdec = S_prev * decay and S_t = fma(w, k, hdec): the forward's two
+        // halves of state_row_step, with the forward's rounding.
+        float hdec[KPL], hn[KPL];
 #pragma unroll
-        for (int i = 0; i < KPL; ++i) hdec[i] = __fmul_rn(hdec[i], decay[i]);
+        for (int i = 0; i < KPL; ++i) hdec[i] = sp_cur[r][i];
+        decay_row<KPL>(hdec, cur.decay);
+#pragma unroll
+        for (int i = 0; i < KPL; ++i) hn[i] = hdec[i];
+        float u, w;
+        update_row<KPL>(hn, cur.kn, cur.v[r], cur.beta, u, w);
+        const float d_o = do_cur[r];
 #pragma unroll
         for (int i = 0; i < KPL; ++i) {
-          dS[r][i] = fmaf(d_o, qs[i], dS[r][i]);   // o = S_t . qs
-          acc_q[i] = fmaf(hd[i], d_o, acc_q[i]);
+          dS[r][i] = fmaf(d_o, cur.qs[i], dS[r][i]);  // o = S_t . qs
+          acc_q[i] = fmaf(hn[i], d_o, acc_q[i]);
         }
-        const float dw = dot_k<KPL>(dS[r], kn);   // S_t = hdec + w k
-        const float dvv = __fmul_rn(beta, dw);
+        const float dw = dot_k<KPL>(dS[r], cur.kn);  // S_t = hdec + w k
+        const float dvv = __fmul_rn(cur.beta, dw);
         const float du = -dvv;
         if (lane == 0) dv[(t * p.HV + hv) * p.V + row0 + r] = dvv;
-        acc_b = fmaf(dw, __fsub_rn(v, u), acc_b);
+        acc_b = fmaf(dw, __fsub_rn(cur.v[r], u), acc_b);
 #pragma unroll
         for (int i = 0; i < KPL; ++i) {
           acc_k[i] = fmaf(dS[r][i], w, acc_k[i]);
           acc_k[i] = fmaf(hdec[i], du, acc_k[i]);
-          const float dhd = fmaf(du, kn[i], dS[r][i]);  // u = hdec . k
-          acc_g[i] = fmaf(dhd, hdec[i], acc_g[i]);      // hdec = S_prev * exp(gk)
-          dS[r][i] = __fmul_rn(dhd, decay[i]);
+          const float dhd = fmaf(du, cur.kn[i], dS[r][i]);  // u = hdec . k
+          acc_g[i] = fmaf(dhd, hdec[i], acc_g[i]);          // hdec = S_prev * exp(gk)
+          dS[r][i] = __fmul_rn(dhd, cur.decay[i]);
         }
       }
 #pragma unroll
       for (int i = 0; i < KPL; ++i) {
-        red[0][warp][lane * KPL + i] = acc_q[i];
-        red[1][warp][lane * KPL + i] = acc_k[i];
-        red[2][warp][lane * KPL + i] = acc_g[i];
+        red[buf][0][warp][lane * KPL + i] = acc_q[i];
+        red[buf][1][warp][lane * KPL + i] = acc_k[i];
+        red[buf][2][warp][lane * KPL + i] = acc_g[i];
       }
-      if (lane == 0) red_beta[warp] = acc_b;
+      if (lane == 0) red_beta[buf][warp] = acc_b;
       __syncthreads();
-      // Cross-warp sums in ascending warp order (3 * K <= blockDim.x - 1).
-      const int64_t out = (t * p.HV + hv) * p.K;
-      if (threadIdx.x < 3 * K) {
-        const int which = threadIdx.x / K;
-        const int kk = threadIdx.x % K;
-        float s = red[which][0][kk];
-        for (int wi = 1; wi < kBwdWarps; ++wi) s = __fadd_rn(s, red[which][wi][kk]);
-        float* dst = which == 0 ? dqs : (which == 1 ? dkn : dgk);
-        dst[out + kk] = s;
-      } else if (threadIdx.x == blockDim.x - 1) {
-        float s = red_beta[0];
-        for (int wi = 1; wi < kBwdWarps; ++wi) s = __fadd_rn(s, red_beta[wi]);
-        dbeta[t * p.HV + hv] = s;
+      // Cross-warp sums in ascending warp order. The buffer written next
+      // token is the other one, and this token's reads finish before the
+      // writers of the token after that pass the next barrier.
+      const int64_t out = part * p.K + (t * p.HV + hv) * p.K;
+      for (int j = threadIdx.x; j <= 3 * K; j += blockDim.x) {
+        if (j < 3 * K) {
+          const int which = j / K;
+          const int kk = j % K;
+          float s = red[buf][which][0][kk];
+          for (int wi = 1; wi < kBwdWarps; ++wi) s = __fadd_rn(s, red[buf][which][wi][kk]);
+          float* dst = which == 0 ? dqs : (which == 1 ? dkn : dgk);
+          dst[out + kk] = s;
+        } else {
+          float s = red_beta[buf][0];
+          for (int wi = 1; wi < kBwdWarps; ++wi) s = __fadd_rn(s, red_beta[buf][wi]);
+          dbeta[part + t * p.HV + hv] = s;
+        }
       }
-      __syncthreads();
+      buf ^= 1;
+      cur = prv;
+#pragma unroll
+      for (int r = 0; r < RB; ++r) {
+        do_cur[r] = do_prv[r];
+#pragma unroll
+        for (int i = 0; i < KPL; ++i) sp_cur[r][i] = sp_prv[r][i];
+      }
     }
   }
   if (dh0 != nullptr) {
@@ -436,6 +545,8 @@ Params make_params(const torch::Tensor& q, const torch::Tensor& k, const torch::
   p.ckpt_interval = static_cast<int>(ckpt_interval);
   p.ckpt = nullptr;
   p.ckpt_off = nullptr;
+  p.T = q.size(0);
+  p.pqs = p.pkn = p.pdecay = p.pbeta = nullptr;
   if (ckpt.has_value()) {
     check_cuda(*ckpt, "ckpt");
     check_cuda(*ckpt_off, "ckpt_offsets");
@@ -447,10 +558,39 @@ Params make_params(const torch::Tensor& q, const torch::Tensor& k, const torch::
   return p;
 }
 
+// Allocates the FP32 per-token buffers of kda_prep_kernel (kept alive by the
+// caller until the launches are enqueued; the caching allocator orders reuse on
+// the stream).
+std::vector<torch::Tensor> alloc_prep(Params& p, const torch::Tensor& q) {
+  const auto opts = q.options().dtype(torch::kFloat32);
+  std::vector<torch::Tensor> bufs = {torch::empty({p.T, p.HV, p.K}, opts), torch::empty({p.T, p.HV, p.K}, opts),
+                                     torch::empty({p.T, p.HV, p.K}, opts), torch::empty({p.T, p.HV}, opts)};
+  p.pqs = bufs[0].data_ptr<float>();
+  p.pkn = bufs[1].data_ptr<float>();
+  p.pdecay = bufs[2].data_ptr<float>();
+  p.pbeta = bufs[3].data_ptr<float>();
+  return bufs;
+}
+
+template <typename in_t>
+void launch_prep(const Params& p, cudaStream_t stream) {
+  if (p.T == 0) return;
+  const int64_t items = p.T * p.HV;
+  const dim3 grid(static_cast<unsigned>((items + rl_kda::kFwdWarps - 1) / rl_kda::kFwdWarps));
+  const dim3 block(rl_kda::kFwdWarps * rl_kda::kWarp);
+  if (p.K == 128) {
+    rl_kda::kda_prep_kernel<in_t, 4><<<grid, block, 0, stream>>>(p, p.T);
+  } else {
+    rl_kda::kda_prep_kernel<in_t, 2><<<grid, block, 0, stream>>>(p, p.T);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <typename in_t, typename out_t>
 void launch_fwd(const Params& p, int64_t N, torch::Tensor& o, const float* h0, const int64_t* h0_idx,
                 float* ht, const int64_t* ht_idx, cudaStream_t stream) {
   TORCH_CHECK(p.V % rl_kda::kFwdBlockRows == 0, "kda: V must be a multiple of 16");
+  launch_prep<in_t>(p, stream);
   const dim3 grid(p.V / rl_kda::kFwdBlockRows, static_cast<unsigned>(N * p.HV));
   const dim3 block(rl_kda::kFwdWarps * rl_kda::kWarp);
   out_t* out = static_cast<out_t*>(o.data_ptr());
@@ -466,22 +606,15 @@ template <typename in_t>
 void launch_bwd(const Params& p, int64_t N, const torch::Tensor& dout, const float* dht,
                 float* scratch, float* dqs, float* dkn, float* dgk, float* dbeta, float* dv,
                 float* dh0, cudaStream_t stream) {
-  const dim3 grid(static_cast<unsigned>(N * p.HV));
+  launch_prep<in_t>(p, stream);
+  const dim3 grid(p.V / rl_kda::kBwdBlockRows, static_cast<unsigned>(N * p.HV));
   const dim3 block(rl_kda::kBwdWarps * rl_kda::kWarp);
   const in_t* d = static_cast<const in_t*>(dout.data_ptr());
-#define RL_KDA_BWD(KPL, RB)                                                                    \
-  rl_kda::kda_bwd_kernel<in_t, KPL, RB>                                                       \
-      <<<grid, block, 0, stream>>>(p, d, dht, scratch, dqs, dkn, dgk, dbeta, dv, dh0)
-  if (p.K == 128 && p.V == 128) {
-    RL_KDA_BWD(4, 8);
-  } else if (p.K == 128 && p.V == 64) {
-    RL_KDA_BWD(4, 4);
-  } else if (p.K == 64 && p.V == 128) {
-    RL_KDA_BWD(2, 8);
+  if (p.K == 128) {
+    rl_kda::kda_bwd_kernel<in_t, 4><<<grid, block, 0, stream>>>(p, d, dht, scratch, dqs, dkn, dgk, dbeta, dv, dh0);
   } else {
-    RL_KDA_BWD(2, 4);
+    rl_kda::kda_bwd_kernel<in_t, 2><<<grid, block, 0, stream>>>(p, d, dht, scratch, dqs, dkn, dgk, dbeta, dv, dh0);
   }
-#undef RL_KDA_BWD
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -529,6 +662,7 @@ void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     hti = ht_idx->data_ptr<int64_t>();
   }
   if (N == 0 || p.HV == 0) return;
+  const auto prep = alloc_prep(p, q);
   auto stream = at::cuda::getCurrentCUDAStream();
   const bool out_f32 = o.scalar_type() == torch::kFloat32;
   TORCH_CHECK(out_f32 || o.scalar_type() == q.scalar_type(), "kda: o must be FP32 or the input dtype");
@@ -549,8 +683,9 @@ void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   }
 }
 
-// Backward. Writes per-token gradients w.r.t. qs / kn / gk ([T, HV, K]),
-// sigmoid(beta) ([T, HV]) and v ([T, HV, V]), all FP32, and dh0 if given.
+// Backward. Writes per-token gradients w.r.t. qs / kn / gk and sigmoid(beta) as
+// V-block partials ([V / 64, T, HV, K] and [V / 64, T, HV], summed by the caller
+// in ascending block order), v ([T, HV, V], complete), all FP32, and dh0 if given.
 // ``scratch`` must hold N * HV * ckpt_interval * V * K FP32 values.
 void kda_recurrent_bwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
                             torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
@@ -571,6 +706,10 @@ void kda_recurrent_bwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     check_cuda(*t, "grad buffer");
     TORCH_CHECK(t->scalar_type() == torch::kFloat32, "kda: grad buffers must be FP32");
   }
+  const int64_t nvb = p.V / rl_kda::kBwdBlockRows;
+  TORCH_CHECK(dqs.numel() == nvb * p.T * p.HV * p.K && dkn.numel() == dqs.numel() &&
+                  dgk.numel() == dqs.numel() && dbeta.numel() == nvb * p.T * p.HV,
+              "kda: partial grad buffers must be [V / 64, T, HV, K] and [V / 64, T, HV]");
   TORCH_CHECK(scratch.numel() >= N * p.HV * ckpt_interval * static_cast<int64_t>(p.V) * p.K,
               "kda: scratch is too small");
   const float* dhtp = nullptr;
@@ -585,6 +724,7 @@ void kda_recurrent_bwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
     dh0p = dh0->data_ptr<float>();
   }
   if (N == 0 || p.HV == 0) return;
+  const auto prep = alloc_prep(p, q);
   auto stream = at::cuda::getCurrentCUDAStream();
   float* bufs[] = {scratch.data_ptr<float>(), dqs.data_ptr<float>(), dkn.data_ptr<float>(),
                    dgk.data_ptr<float>(), dbeta.data_ptr<float>(), dv.data_ptr<float>()};

@@ -138,7 +138,8 @@ def native_decode_step(x, pool, slots, rows=None):
 def strict_decode_step(x, pool, slots, contract, impl, rows=None):
     sel = (lambda t: t) if rows is None else (lambda t: t[rows])
     return kda_decode_(sel(x["q"]), sel(x["k"]), sel(x["v"]), sel(x["g"]), sel(x["beta"]),
-                       x["A_log"], x["dt_bias"], pool, slots, contract=contract, impl=impl)  # fmt: skip
+                       x["A_log"], x["dt_bias"], pool, slots, contract=contract, impl=impl,
+                       check_indices=False)  # fmt: skip
 
 
 def rollout(step_fn, x, lengths, heads):
