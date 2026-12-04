@@ -41,7 +41,12 @@ from rl_engine.models.inkling2.strict import (
     random_weights,
 )
 from rl_engine.models.inkling2.strict.cache import PagedSequenceCache
-from rl_engine.validation.ablation.inkling2.model_probes import ProbeInput, run_recompute_check
+from rl_engine.validation.ablation.inkling2.model_probes import (
+    ProbeInput,
+    ProbeMutation,
+    SiteFault,
+    run_recompute_check,
+)
 
 
 def _bits(x: torch.Tensor) -> torch.Tensor:
@@ -200,7 +205,9 @@ def check_ink34(model, tokens) -> dict:
     return res
 
 
-def check_long(model, tokens, length: int, chunk: int, decode: int) -> dict:
+def check_long(
+    model, tokens, length: int, chunk: int, decode: int, log_scaling_probe: bool = False
+) -> dict:
     LongContextPlan().validate(length)
     doc = _long_doc(tokens, length)
     res: dict = {"length": length, "prefill_chunk": chunk, "decode_steps": decode}
@@ -229,7 +236,48 @@ def check_long(model, tokens, length: int, chunk: int, decode: int) -> dict:
     res["rows_with_log_scaling_tau_gt_1"] = tau_rows
     scored = ref[:-1]
     res["mean_logprob"] = float(scored.float().mean())
+    if log_scaling_probe:
+        res["no_log_scaling_probe"] = _no_log_scaling(model, doc, ref)
     return res
+
+
+def _no_log_scaling(model, doc: torch.Tensor, ref: torch.Tensor) -> dict:
+    """INK-49 A1 at long context: drop tau on every full-attention visit.
+
+    tau = 1 + alpha * log(max((pos + 1) / n_floor, 1)) is 1 below position
+    ``n_floor`` (8192), so the fault must leave every earlier row bitwise
+    unchanged and show up only from ``n_floor`` on.
+    """
+    cfg = model.config
+    full = frozenset(v.logical for v in cfg.visits() if not cfg.is_local(v.physical))
+
+    def no_tau(fn, args, kwargs, visit):
+        return fn(*args, **{**kwargs, "output_scale": None})
+
+    mutation = ProbeMutation(
+        [SiteFault("l2_clip.q", full, no_tau), SiteFault("l2_clip.r", full, no_tau)]
+    )
+    data = ProbeInput.pack([doc], model.device)
+    t = time.time()
+    with torch.no_grad():
+        out = model.forward_full(
+            data.tokens, data.positions, targets=data.targets, mutation=mutation
+        )
+    seconds = time.time() - t
+    differ = (_bits(out.logprob[:-1]) != _bits(ref[:-1])).nonzero().flatten()
+    floor = cfg.log_n_floor
+    diff = (out.logprob[:-1].float() - ref[:-1].float()).abs()
+    return {
+        "full_attention_visits": sorted(full),
+        "mismatches": int(differ.numel()),
+        "first_mismatch_position": None if differ.numel() == 0 else int(differ[0]),
+        "mismatches_below_n_floor": int((differ < floor).sum()),
+        "mismatches_from_n_floor": int((differ >= floor).sum()),
+        "rows_from_n_floor": max(0, int(ref.numel()) - 1 - floor),
+        "max_abs": float(diff.max()),
+        "mean_abs_from_n_floor": float(diff[floor:].mean()) if diff.numel() > floor else None,
+        "seconds": round(seconds, 1),
+    }
 
 
 def main() -> None:
@@ -241,6 +289,9 @@ def main() -> None:
     p.add_argument("--length", type=int, default=4096)
     p.add_argument("--chunk", type=int, default=1024)
     p.add_argument("--decode", type=int, default=8)
+    p.add_argument(
+        "--log-scaling-probe", action="store_true", help="also run INK-49 A1 without tau"
+    )
     p.add_argument("--recompute-docs", default="192,128")
     p.add_argument("--out", required=True)
     a = p.parse_args()
@@ -275,7 +326,7 @@ def main() -> None:
     if a.check == "ink34":
         res = check_ink34(model, tokens)
     elif a.check == "long":
-        res = check_long(model, tokens, a.length, a.chunk, a.decode)
+        res = check_long(model, tokens, a.length, a.chunk, a.decode, a.log_scaling_probe)
     else:
         lengths = [int(x) for x in a.recompute_docs.split(",")]
         docs = [torch.tensor(t[:n]) for t, n in zip(tokens[: len(lengths)], lengths, strict=True)]
