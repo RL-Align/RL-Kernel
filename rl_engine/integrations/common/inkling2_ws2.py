@@ -11,7 +11,9 @@ workers), independent of ``RL_KERNEL_INKLING2_STRICT``:
     ``..._DETERMINISTIC_PIECES`` (comma list of ``dispatch``,
     ``reduce_scatter``, ``shared_grad``; default all),
     ``..._DETERMINISTIC_COLLECTIVE`` (``auto`` / ``ipc`` / ``all_to_all``) and
-    ``..._VISIT_ORDER`` (``forward`` / ``backward``) select the variant.
+    ``..._VISIT_ORDER`` (``backward``, default, one FP32 running sum / ``forward``)
+    select the variant. Digests and per-bucket weight hashing are diagnostics:
+    they run only when their variable is set.
 ``RL_KERNEL_INKLING2_STEP_DIGEST_DIR=<dir>``
     Per-rank gradient and parameter digests at every optimizer step.
 ``RL_KERNEL_INKLING2_WEIGHT_SYNC_CHECK=enforce|record``
@@ -99,7 +101,7 @@ def after_actor_init(actor) -> dict[str, Any]:
             actor.model_parts,
             pieces=pieces,
             collective=env.get(DETERMINISTIC_COLLECTIVE, "auto"),
-            visit_order=env.get(VISIT_ORDER, "forward"),
+            visit_order=env.get(VISIT_ORDER, "backward"),
         )
         actor._rlk_ws2_install = installed
         report["deterministic"] = public_report(installed)

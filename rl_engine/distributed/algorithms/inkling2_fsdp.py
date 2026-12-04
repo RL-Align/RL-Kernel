@@ -17,12 +17,13 @@ Miles model by :func:`install_deterministic_training`:
     one reduction order.
 ``shared_grad``
     INK-21. The core layers (``model.core``, L6-17) run ``num_passes`` (3)
-    times per forward, and FSDP2 reduce-scatters and accumulates their
-    gradient once per visit, in backward order. :class:`SharedWeightVisitFold`
-    keeps each visit's reduced shard apart and folds them in FP32 in the
-    declared visit order (``forward``: visit 0, 1, 2, the RFC contract;
-    ``backward``: 2, 1, 0, which needs no extra memory and equals FSDP2's own
-    accumulation), then accumulates micro-batches in arrival order.
+    times per forward; by default autograd sums the three visits' gradients
+    into the unsharded BF16 gradient before FSDP2's single reduce-scatter.
+    :class:`SharedWeightVisitFold` keeps each visit's gradient apart and folds
+    them in FP32 in a declared visit order, and FSDP2 reduce-scatters that FP32
+    fold. Default ``backward`` (2, 1, 0, the arrival order): one FP32 running
+    sum per parameter. ``forward`` (0, 1, 2, the RFC contract order) keeps the
+    two later visits' BF16 gradients until the first visit's arrives.
 
 All ranks must install the same pieces in the same order (installation runs
 collectives on every FSDP process group).
@@ -37,12 +38,12 @@ import socket
 import time
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.distributed as dist
+from torch.utils._pytree import tree_leaves
 
 from rl_engine.distributed.algorithms.inkling2_ep import (
     all_to_all_reduce_scatter,
@@ -196,160 +197,221 @@ class DeterministicReduceScatter(_ReduceScatterBase):  # type: ignore[misc,valid
         }
 
 
-@dataclass
-class _VisitState:
-    visits: int
-    parts: list[torch.Tensor] = field(default_factory=list)
-    total: torch.Tensor | None = None
-    template: Any = None
-    materialized: bool = False
-    arrived: int = 0
+class _VisitAlias(torch.autograd.Function):
+    """Identity on one visit's use of an unsharded parameter; its backward hands the
+    visit's gradient to :class:`SharedWeightVisitFold` instead of autograd's sum."""
+
+    @staticmethod
+    def forward(ctx, weight, fold, fsdp_param):
+        ctx.fold, ctx.fsdp_param = fold, fsdp_param
+        return weight.view_as(weight)
+
+    @staticmethod
+    def backward(ctx, grad):
+        ctx.fold._receive(ctx.fsdp_param, grad)
+        return None, None, None
 
 
 class SharedWeightVisitFold:
-    """INK-21: fold the per-visit reduced gradients of looped weights in a declared order.
+    """INK-21: per-visit gradients of looped weights, folded in FP32 in a declared visit order.
 
-    Installed through FSDP2's post-accumulate-grad hooks on the sharded
-    parameters of the core-layer FSDP modules. Each visit's reduce-scatter
-    output is taken out of ``param.grad`` (so FSDP2 never adds visits into
-    each other), and when the micro-batch's last visit arrives the shards are
-    folded in FP32 in ``order`` by
-    :func:`rl_engine.models.inkling2.shared_weight_grad.accumulate_shared_weight_gradients`.
-    Micro-batch totals are summed in arrival order; ``param.grad`` holds the
-    running total between backward passes, so clipping and the optimizer see
-    a normal gradient.
+    FSDP2 reduce-scatters a module that runs several times per forward only
+    once per backward; by then autograd has already summed the visits' gradients
+    into the unsharded gradient, in the parameter dtype (BF16) and in arrival
+    order. Here, while the core-layer FSDP module runs with gradients enabled,
+    each of its unsharded parameters is replaced by a per-visit identity
+    (:class:`_VisitAlias`); the alias backward keeps that visit's gradient
+    apart. FSDP2 registers one post-backward per forward call and the last one
+    (the first visit's) runs after every visit's gradient of that module; just
+    before it, the gradients each parameter received are folded in FP32 and
+    handed to FSDP2 as ``unsharded_accumulated_grad`` (reduce dtype), so its one
+    reduce-scatter per micro-batch reduces the FP32 fold. Parameters may have
+    fewer visits than the module (Inkling's message controllers run in passes 1
+    and 2 only); each folds the visits it got. Order: ``backward`` (default;
+    arrival order, last visit first, one FP32 running sum) or ``forward``
+    (first visit first, via
+    :func:`rl_engine.models.inkling2.shared_weight_grad.accumulate_shared_weight_gradients`;
+    keeps the later visits' gradients until the fold). Micro-batches then
+    accumulate in FSDP2's sharded gradient in arrival order.
     """
 
-    def __init__(self, *, visits: int, order: str = "forward") -> None:
+    def __init__(self, *, visits: int, order: str = "backward") -> None:
         if visits < 1:
             raise ValueError("visits must be positive")
         if order not in ("forward", "backward"):
             raise ValueError("order must be forward or backward")
         self.visits = visits
         self.order = order
-        self._states: dict[torch.nn.Parameter, _VisitState] = {}
+        self._parts: dict[int, list[torch.Tensor]] = {}
+        self._arrived: dict[int, int] = {}
         self._callback_queued = False
+        self.params = 0
         self.folds = 0
-        self.partial_folds = 0
+        self.visit_histogram: Counter[int] = Counter()
+        self.unflushed = 0
+        self.inplace_wgrad_disabled = 0
+        self.held_bytes = 0
         self.peak_held_bytes = 0
-        self._held_bytes = 0
 
     def attach(self, module: torch.nn.Module) -> int:
-        count = 0
-        for param in _fsdp_params(module):
-            if param in self._states or not param.requires_grad:
-                continue
-            self._states[param] = _VisitState(self.visits)
-            param.register_post_accumulate_grad_hook(self._on_grad)
-            count += 1
-        module.register_forward_pre_hook(self._on_forward, prepend=True)
-        return count
+        """Alias the parameters this FSDP module manages during its grad-enabled forwards."""
+        state = module._get_fsdp_state()  # type: ignore[operator]
+        groups = list(state._fsdp_param_groups)
+        fsdp_params = [fp for g in groups for fp in g.fsdp_params if fp.sharded_param.requires_grad]
+        calls = {"forward": 0}
+        # TorchTitan Linear can add each visit's WGRAD into the leaf ``.grad`` in
+        # place (GEMM epilogue, ``inplace_wgrad_accum``); that is the visit sum this
+        # fold replaces, and it requires the leaf weight, so it is switched off on
+        # the folded modules (the attribute is read on every forward).
+        for sub in module.modules():
+            if getattr(sub, "inplace_wgrad_accum", False) is True:
+                setattr(sub, "inplace_wgrad_accum", False)
+                self.inplace_wgrad_disabled += 1
 
-    # A new micro-batch: take back the running total so FSDP2 assigns fresh
-    # per-visit gradients instead of adding into it.
-    def _on_forward(self, module, args) -> None:
-        for param in _fsdp_params(module):
-            state = self._states.get(param)
-            if state is None:
-                continue
-            grad = param.grad
-            if grad is None:
-                if state.materialized:  # optimizer zeroed the gradients: new step
-                    state.total, state.materialized = None, False
-                continue
-            local = grad._local_tensor if hasattr(grad, "_local_tensor") else grad
-            if not (state.materialized and state.total is not None and local is state.total):
-                state.total = local
-            state.template = grad
-            state.materialized = False
-            param.grad = None
+        def in_backward() -> bool:
+            return torch._C._current_graph_task_id() != -1
 
-    def _on_grad(self, param) -> None:
-        state = self._states[param]
-        grad = param.grad
-        if grad is None:
-            return
-        state.template = grad
-        local = grad._local_tensor if hasattr(grad, "_local_tensor") else grad
-        param.grad = None
+        def pre(_module, args, kwargs):
+            if not torch.is_grad_enabled():
+                return
+            # FSDP2 registers a post-backward per forward call only for calls with
+            # grad-requiring tensor inputs; a module without any (Inkling's
+            # ResidualQuery returns its own parameter) is reduced once, from FSDP2's
+            # final callback. Activation-checkpoint recompute is not a new visit.
+            leaves = tree_leaves((args, kwargs))
+            if not in_backward() and any(
+                isinstance(t, torch.Tensor) and t.requires_grad for t in leaves
+            ):
+                calls["forward"] += 1
+            for fp in fsdp_params:
+                alias = _VisitAlias.apply(fp.unsharded_param, self, fp)
+                _set_param(fp, alias)
+
+        def post(_module, _args, _output):
+            if not torch.is_grad_enabled():
+                return
+            for fp in fsdp_params:
+                _set_param(fp, fp.unsharded_param)
+
+        # after FSDP2's pre-forward (unshard), before its post-forward (reshard)
+        module.register_forward_pre_hook(pre, with_kwargs=True)
+        module.register_forward_hook(post, prepend=True)
+
+        # FSDP2 runs one post-backward per forward call and param group (a
+        # TorchTitan EP block has two groups); fold a group's parameters just
+        # before its last one.
+        pending = {"groups": 0}
+
+        def wrap(group):
+            native = group.post_backward
+            members = [fp for fp in group.fsdp_params if fp.sharded_param.requires_grad]
+            seen = {"n": 0}
+
+            def post_backward(*args, **kwargs):
+                seen["n"] += 1
+                if seen["n"] >= calls["forward"]:
+                    for fp in members:
+                        if id(fp) in self._parts:
+                            self._fold(fp)
+                    seen["n"] = 0
+                    pending["groups"] += 1
+                    if pending["groups"] == len(groups):
+                        calls["forward"] = pending["groups"] = 0
+                return native(*args, **kwargs)
+
+            group.post_backward = post_backward
+
+        for group in groups:
+            wrap(group)
+        self.params += len(fsdp_params)
+        return len(fsdp_params)
+
+    @staticmethod
+    def _nbytes(t: torch.Tensor) -> int:
+        local = getattr(t, "_local_tensor", t)
+        return local.numel() * local.element_size()
+
+    def _receive(self, fsdp_param, grad: torch.Tensor) -> None:
+        # ``grad`` is whatever autograd would have accumulated into the unsharded
+        # parameter: a plain tensor, or a DTensor (TorchTitan SPMD parameters,
+        # possibly Partial on the DP dims). Only elementwise ops are applied, so
+        # DTensors fold locally and keep their placements.
+        key = id(fsdp_param)
+        parts = self._parts.setdefault(key, [])
         if self.order == "backward":
-            # running FP32 sum in arrival (= backward) order, as FSDP2's own `+=`
-            state.parts = [local if not state.parts else state.parts[0] + local]
+            if parts:
+                parts[0].add_(grad)  # FP32 += BF16: exact promotion, one FP32 rounding
+            else:
+                parts.append(grad.float())
+                self.held_bytes += self._nbytes(parts[0])
         else:
-            state.parts.append(local)
-            self._held_bytes += local.numel() * local.element_size()
-            self.peak_held_bytes = max(self.peak_held_bytes, self._held_bytes)
-        state.arrived += 1
-        if state.arrived == state.visits:
-            self._fold(state, partial=False)
-        self._queue_finalize()
+            parts.append(grad)
+            self.held_bytes += self._nbytes(grad)
+        self.peak_held_bytes = max(self.peak_held_bytes, self.held_bytes)
+        self._arrived[key] = self._arrived.get(key, 0) + 1
+        self._queue_check()
 
-    def _fold(self, state: _VisitState, *, partial: bool) -> None:
+    def _fold(self, fsdp_param) -> None:
         from rl_engine.models.inkling2.shared_weight_grad import accumulate_shared_weight_gradients
 
-        parts = state.parts
+        key = id(fsdp_param)
+        parts = self._parts.pop(key)
+        arrived = self._arrived.pop(key)
         if self.order == "forward":
-            # parts arrive in backward order (last visit first); visit v = n-1-i
-            n = len(parts)
-            by_visit = {n - 1 - i: part for i, part in enumerate(parts)}
-            folded = accumulate_shared_weight_gradients(by_visit, visit_order=range(n))
-            self._held_bytes -= sum(p.numel() * p.element_size() for p in parts)
+            # gradients arrive in backward order: arrival i is the param's visit n - 1 - i
+            # (FP32 inputs: the contract op returns the dtype of its first input)
+            by_visit = {arrived - 1 - i: part.float() for i, part in enumerate(parts)}
+            total = accumulate_shared_weight_gradients(by_visit, visit_order=range(arrived))
+            self.held_bytes -= sum(self._nbytes(p) for p in parts)
         else:
-            folded = parts[0]
-        state.total = folded if state.total is None else state.total + folded
-        state.parts = []
-        state.arrived = 0
+            total = parts[0]
+            self.held_bytes -= self._nbytes(total)
+        reduce_dtype = fsdp_param.reduce_dtype or fsdp_param.param_dtype or total.dtype
+        total = total.to(reduce_dtype)
+        if fsdp_param.unsharded_accumulated_grad is None:
+            fsdp_param.unsharded_accumulated_grad = total
+        else:
+            fsdp_param.unsharded_accumulated_grad += total
         self.folds += 1
-        self.partial_folds += int(partial)
+        self.visit_histogram[arrived] += 1
 
-    def _queue_finalize(self) -> None:
+    def _queue_check(self) -> None:
         if self._callback_queued:
             return
         self._callback_queued = True
-        torch.autograd.Variable._execution_engine.queue_callback(self._finalize)
+        torch.autograd.Variable._execution_engine.queue_callback(self._end_of_backward)
 
-    def _finalize(self) -> None:
+    def _end_of_backward(self) -> None:
         self._callback_queued = False
-        for param, state in self._states.items():
-            if state.parts:
-                self._fold(state, partial=True)
-            if state.total is None or state.materialized:
-                continue
-            template = state.template
-            grad: torch.Tensor
-            if hasattr(template, "_local_tensor"):
-                from torch.distributed.tensor import DTensor
-
-                grad = DTensor.from_local(
-                    state.total,
-                    template.device_mesh,
-                    template.placements,
-                    run_check=False,
-                    shape=template.shape,
-                    stride=template.stride(),
-                )
-            else:
-                grad = state.total
-            param.grad = grad
-            state.materialized = True
+        if self._parts:
+            # Gradients arrived after FSDP2's last post-backward of their module:
+            # they were not reduced. Fail closed.
+            self.unflushed += len(self._parts)
+            self._parts.clear()
+            self._arrived.clear()
+            self.held_bytes = 0
+            raise RuntimeError(
+                f"shared-weight visit fold: {self.unflushed} parameters missed the reduce"
+            )
 
     def summary(self) -> dict[str, Any]:
         return {
-            "params": len(self._states),
+            "params": self.params,
             "visits": self.visits,
             "order": self.order,
             "folds": self.folds,
-            "partial_folds": self.partial_folds,
+            "visit_histogram": {str(k): v for k, v in sorted(self.visit_histogram.items())},
+            "unflushed": self.unflushed,
+            "inplace_wgrad_disabled": self.inplace_wgrad_disabled,
             "peak_held_bytes": self.peak_held_bytes,
         }
 
 
-def _fsdp_params(module: torch.nn.Module) -> Iterable[torch.nn.Parameter]:
-    """The sharded parameters FSDP2 manages for ``module`` (its own state only)."""
-    state = module._get_fsdp_state()  # type: ignore[operator]
-    for group in state._fsdp_param_groups:
-        for fsdp_param in group.fsdp_params:
-            yield fsdp_param.sharded_param
+def _set_param(fsdp_param, value: torch.Tensor) -> None:
+    info = fsdp_param._module_info
+    info.module._parameters[info.param_name] = value
+    for shared, name in zip(info.shared_modules, info.shared_param_names):
+        shared._parameters[name] = value
 
 
 _LAYER = re.compile(r"^layers\.(\d+)(?:\.|$)")
@@ -369,7 +431,7 @@ def install_deterministic_training(
     *,
     pieces: Iterable[str] = PIECES,
     collective: str = "auto",
-    visit_order: str = "forward",
+    visit_order: str = "backward",
     core: range | None = None,
     ipc_bytes: int = DEFAULT_IPC_BYTES,
     chunk_bytes: int = DEFAULT_CHUNK_BYTES,
