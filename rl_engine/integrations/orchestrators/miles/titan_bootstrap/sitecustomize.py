@@ -12,6 +12,10 @@ forwards ``PYTHONPATH`` to its Ray workers). It does two things only:
   Miles imports that module, and in the launcher makes Miles copy every
   ``RL_KERNEL_INKLING2_*`` variable into the Ray job's runtime_env, so trainer
   actors on every node see the switch however Ray was started;
+* when a WS2 variable is set too (``RL_KERNEL_INKLING2_DETERMINISTIC=1``,
+  ``..._STEP_DIGEST_DIR``, ``..._WEIGHT_SYNC_CHECK``; any of them also turns the
+  two hooks above on), hands ``miles.backends.torchtitan_utils.actor`` to
+  ``rl_engine.integrations.common.inkling2_ws2.patch_actor`` once Miles imports it;
 * when ``RL_KERNEL_INKLING2_STRICT=1`` (not the diagnostic mode alone) and the
   checkout has the strict SGLang package, sets SGLang's own
   ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``), so the rollout side
@@ -80,9 +84,43 @@ def forward_strict_env(common_module) -> None:
     common_module.train_env_vars = train_env_vars
 
 
+# INK-56 WS2 (deterministic EP/FSDP2, weight-sync checks) patches the Miles trainer actor
+WS2_TARGET = "miles.backends.torchtitan_utils.actor"
+WS2_MODULE = "rl_engine.integrations.common.inkling2_ws2"
+# <RLK>/rl_engine/integrations, found from this file; importing rl_engine would import torch
+_INTEGRATIONS = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
+_WS2_FILE = os.path.join(_INTEGRATIONS, "common", "inkling2_ws2.py")
+
+
+def ws2_requested(env=os.environ) -> bool:
+    return (
+        env.get(PREFIX + "DETERMINISTIC", "0") == "1"
+        or bool(env.get(PREFIX + "STEP_DIGEST_DIR"))
+        or env.get(PREFIX + "WEIGHT_SYNC_CHECK", "") in ("enforce", "record")
+    )
+
+
+def patch_ws2_actor(actor_module) -> None:
+    """Hand the Miles actor module to the WS2 hooks (a no-op there when no WS2 variable is set).
+
+    A checkout without the WS2 module is fine unless a WS2 variable asks for it: then the
+    trainer must not silently run without it.
+    """
+    if not os.path.isfile(_WS2_FILE):
+        if ws2_requested():
+            raise RuntimeError(
+                f"RL_KERNEL_INKLING2_* asks for WS2 but {WS2_MODULE} is not in this checkout"
+            )
+        return
+    import importlib
+
+    importlib.import_module(WS2_MODULE).patch_actor(actor_module)
+
+
 HOOKS: dict[str, Callable[[Any], None]] = {
     TARGET: prepend_model_root,
     ENV_TARGET: forward_strict_env,
+    WS2_TARGET: patch_ws2_actor,
 }
 
 
@@ -127,8 +165,6 @@ def install() -> None:
 
 SGLANG_PACKAGE_ENV = "SGLANG_EXTERNAL_MODEL_PACKAGE"
 SGLANG_PACKAGE = "rl_engine.integrations.engines.rollout.sglang.inkling2_strict"
-# <RLK>/rl_engine/integrations, found from this file; importing rl_engine would import torch
-_INTEGRATIONS = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
 _SGLANG_PACKAGE_INIT = os.path.join(
     _INTEGRATIONS, "engines", "rollout", "sglang", "inkling2_strict", "__init__.py"
 )
@@ -146,7 +182,7 @@ def select_sglang_package(env=os.environ) -> None:
 
 
 def requested(env=os.environ) -> bool:
-    return env.get(STRICT_ENV, "0") == "1" or bool(env.get(TRAIN_MODE_ENV))
+    return env.get(STRICT_ENV, "0") == "1" or bool(env.get(TRAIN_MODE_ENV)) or ws2_requested(env)
 
 
 _run_shadowed_sitecustomize()

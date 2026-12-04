@@ -146,3 +146,56 @@ def test_sglang_package_follows_the_switch(tmp_path, env, with_package, expected
     env = dict(env)
     module.select_sglang_package(env)
     assert env.get("SGLANG_EXTERNAL_MODEL_PACKAGE") == expected
+
+
+def _ws2_tree(tmp_path, with_module: bool) -> dict:
+    """Fake <RLK> (bootstrap copy, optional WS2 module) and a fake Miles actor module."""
+    import shutil
+
+    rlk = tmp_path / "rlk"
+    boot = rlk / "rl_engine/integrations/orchestrators/miles/titan_bootstrap"
+    boot.mkdir(parents=True)
+    shutil.copy(BOOTSTRAP / "sitecustomize.py", boot / "sitecustomize.py")
+    common = rlk / "rl_engine/integrations/common"
+    common.mkdir(parents=True)
+    for d in (rlk / "rl_engine", rlk / "rl_engine/integrations", common):
+        (d / "__init__.py").write_text("")
+    if with_module:
+        (common / "inkling2_ws2.py").write_text("def patch_actor(m):\n    m.PATCHED = True\n")
+    actor = tmp_path / "fake" / "miles" / "backends" / "torchtitan_utils"
+    actor.mkdir(parents=True)
+    for d in (actor.parent.parent, actor.parent, actor):
+        (d / "__init__.py").write_text("")
+    (actor / "actor.py").write_text("PATCHED = False\n")
+    return {"PYTHONPATH": os.pathsep.join([str(boot), str(rlk), str(tmp_path / "fake")])}
+
+
+@pytest.mark.parametrize(
+    "with_module,extra_env,result",
+    [
+        (True, {"RL_KERNEL_INKLING2_DETERMINISTIC": "1"}, "True"),
+        (True, {strict_env.STRICT: "1"}, "True"),
+        (False, {strict_env.STRICT: "1"}, "False"),
+        (False, {"RL_KERNEL_INKLING2_WEIGHT_SYNC_CHECK": "record"}, "error"),
+        (True, {}, "False"),
+    ],
+)
+def test_ws2_actor_hook(tmp_path, with_module, extra_env, result):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(strict_env.PREFIX)}
+    env.update(_ws2_tree(tmp_path, with_module), **extra_env)
+    # rl_engine itself may resolve to an installed copy, so the WS2 module is registered here;
+    # the file in the fake tree is what the bootstrap's existence check sees
+    code = (
+        "import sys, types\n"
+        "m = types.ModuleType('rl_engine.integrations.common.inkling2_ws2')\n"
+        "m.patch_actor = lambda a: setattr(a, 'PATCHED', True)\n"
+        "sys.modules[m.__name__] = m\n"
+        "import miles.backends.torchtitan_utils.actor as a\n"
+        "print(a.PATCHED)\n"
+    )
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    if result == "error":
+        assert out.returncode != 0 and "asks for WS2" in out.stderr
+    else:
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == result

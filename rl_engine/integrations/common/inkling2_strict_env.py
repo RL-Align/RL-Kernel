@@ -18,6 +18,14 @@ variables:
 ``RL_KERNEL_INKLING2_TRAIN_MODE``
     Trainer-only diagnostic override: ``passthrough`` loads the RL-Kernel model
     package but builds the unchanged Miles model (proves the seam is inert).
+``RL_KERNEL_INKLING2_DETERMINISTIC`` (``1``), ``..._DETERMINISTIC_PIECES``,
+``..._DETERMINISTIC_COLLECTIVE``, ``..._VISIT_ORDER``, ``..._STEP_DIGEST_DIR``,
+``..._WEIGHT_SYNC_CHECK`` (``enforce`` / ``record``), ``..._WEIGHT_SYNC_DIR``
+    WS2 (deterministic EP/FSDP2 gradients, weight-sync checks), read by
+    ``rl_engine.integrations.common.inkling2_ws2`` in the Miles trainer actor.
+    ``DETERMINISTIC=1``, ``STEP_DIGEST_DIR`` or ``WEIGHT_SYNC_CHECK`` alone also
+    load the RL-Kernel model package; without ``STRICT=1`` it builds the
+    unchanged Miles model (passthrough).
 
 ``PYTHONPATH`` must hold the RL-Kernel root and :data:`BOOTSTRAP_DIR`, whose
 ``sitecustomize`` makes Miles' ``--titan-model-name inkling2`` resolve to the
@@ -37,6 +45,9 @@ READBACK_DIR = PREFIX + "READBACK_DIR"
 ATTENTION_BACKEND = PREFIX + "ATTENTION_BACKEND"
 MOE_BACKEND = PREFIX + "MOE_BACKEND"
 TRAIN_MODES = ("passthrough", "strict")
+DETERMINISTIC = PREFIX + "DETERMINISTIC"
+STEP_DIGEST_DIR = PREFIX + "STEP_DIGEST_DIR"
+WEIGHT_SYNC_CHECK = PREFIX + "WEIGHT_SYNC_CHECK"
 
 RL_KERNEL_ROOT = Path(__file__).resolve().parents[3]
 BOOTSTRAP_DIR = RL_KERNEL_ROOT / "rl_engine/integrations/orchestrators/miles/titan_bootstrap"
