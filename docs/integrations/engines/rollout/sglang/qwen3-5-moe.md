@@ -17,7 +17,8 @@ tasks bind into. In this first round:
 | Capture | `rl_engine/integrations/engines/rollout/sglang/logprob_capture.py` |
 | SGLang plugin | `rl_engine/integrations/engines/rollout/sglang/srt_plugin.py`, entry point `sglang.srt.plugins: rl_kernel_qwen3_5_moe` |
 | Evidence tool | `tools/validation/models/qwen3_5_moe_sglang_rollout.py` (`slice`, `run`) |
-| Tests | `tests/integrations/engines/rollout/sglang/test_qwen3_5_moe_sglang_adapter.py` |
+| Fixture | `tools/validation/models/qwen3_5_moe_fixture.py` (`build`, `load`; the one place Task 8's fixture plugs in) |
+| Tests | `tests/integrations/engines/rollout/sglang/test_qwen3_5_moe_sglang_adapter.py`, `tests/validation/models/test_qwen3_5_moe_fixture.py` |
 
 ## Target
 
@@ -247,14 +248,15 @@ bodies leave that to Task 46. The SGLang side is therefore defined here:
 | Hardware | 2 × B200 (one node) |
 | Container | miles image: torch 2.14.1+cu130, sglang-kernel 0.4.11 |
 | SGLang source | `sglang-miles` `297e54fd`, overlaid on the image's SGLang (source digest `8a300d05…`) |
-| Checkpoint | 4-layer slice of the pinned checkpoint: the first three GDN layers and one full-attention layer, plus the embedding, final norm, lm_head and the vision tower (SGLang builds it for this architecture; text requests never run it). All tensors are copied unchanged and verified against the manifest. |
+| Checkpoint | 4-layer slice of the pinned checkpoint: the first three GDN layers and one full-attention layer, plus the embedding, final norm, lm_head and the vision tower (SGLang builds it for this architecture; text requests never run it). All tensors are copied unchanged and verified against the manifest. `fixture.json` records the source shards, the config changes and the weights' sha256; `run` checks the checkpoint against it before the engine starts and copies it into `run.json`. |
 | Engine flags | `--disable-cuda-graph`; at TP2, all-reduce fusion off |
-| Workload | Four token-id prompts (lengths 11, 9, 15 and 2), 16 greedy tokens each. Run as a batch, then prompt 0 alone, then the batch again (49 model forwards). |
+| Workload | Four token-id prompts (lengths 11, 9, 15 and 2), 16 greedy tokens each. Run as a batch, then prompt 0 alone, then the batch again: 48 sampled forwards. On B200 the run counts 49 model forwards: SGLang's default MoE runner there is FlashInfer TRT-LLM, whose autotune runs one extra forward at startup. On H100 the default is Triton fused MoE, with no autotune, so the count is 48. |
 | GDN operators | The `partial+GDN` and `strict+GDN` runs overlay the Task 21–23 branch's `rl_engine.ops.linear_attn`. |
 | `_C` build | TP2 needs `rl_engine._C` for the TP capture. RL-Kernel's build uses `-std=c++17`, but torch 2.14.1 requires C++20, so the evidence copy was built with `-std=c++20` (an environment finding for Task 3). |
 
 This 4-layer slice is a development fixture until Task 8's fixture lands, never full-model
-acceptance.
+acceptance. When Task 8 lands, `qwen3_5_moe_fixture.build` delegates to it and sets its own
+`source`; `load`, `run` and the evidence scripts stay as they are.
 
 **Per-run results.**
 
