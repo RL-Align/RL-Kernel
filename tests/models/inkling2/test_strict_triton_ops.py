@@ -264,7 +264,15 @@ def test_relative_projection(dtype):
         return (xs[0][lo:hi], xs[1])
 
     full = _rows_invariant(project_relative_logits_strict, (rel, weight), slicer)
-    assert torch.equal(full, project_relative_logits(rel, weight))
+    reference = project_relative_logits(rel, weight)
+    assert torch.equal(full, reference)
+
+    def fast(r, w):
+        return project_relative_logits_strict(r, w, exact=False)
+
+    # Tensor-core variant: batch invariant, close to (not equal to) the fold.
+    fast_full = _rows_invariant(fast, (rel, weight), slicer)
+    torch.testing.assert_close(fast_full.float(), reference.float(), rtol=1e-2, atol=1e-2)
 
     inputs = (rel.requires_grad_(True), weight.requires_grad_(True))
     grad = torch.randn(tokens, HEADS, EXTENT, device=_dev()).to(dtype)

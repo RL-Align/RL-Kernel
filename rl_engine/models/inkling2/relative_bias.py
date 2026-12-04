@@ -61,7 +61,9 @@ def lookup_relative_bias(
     return torch.where(valid[:, None, :], bias, torch.zeros_like(bias))
 
 
-def project_relative_logits_strict(relative: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def project_relative_logits_strict(
+    relative: torch.Tensor, weight: torch.Tensor, *, exact: bool = True
+) -> torch.Tensor:
     """Batch-invariant INK-56 binding of ``project_relative_logits``.
 
     CUDA folds the 16 channels in order per output element in a Triton
@@ -69,10 +71,14 @@ def project_relative_logits_strict(relative: torch.Tensor, weight: torch.Tensor)
     uses fixed-tile GEMMs and a token-chunked weight-gradient reduction. CPU
     runs the reference. ``lookup_relative_bias`` is already a pure gather and
     stays as is; the attention kernel fuses the lookup.
+
+    ``exact=False`` (CUDA only) runs one tensor-core dot per tile instead:
+    batch invariant and several times faster on long sequences, but not
+    bit-identical to the reference. Training and inference must agree on it.
     """
     _validate_projection(relative, weight)
     if not relative.is_cuda or torch.version.hip is not None:
         return project_relative_logits(relative, weight)
     from rl_engine.backends.shared.triton.inkling2 import project_relative_logits_triton
 
-    return project_relative_logits_triton(relative, weight)
+    return project_relative_logits_triton(relative, weight, exact=exact)

@@ -144,6 +144,14 @@ def _cases(tokens: int):
         (rel, rel_w),
         rnd(tokens, HEADS, EXTENT, dtype=bf16),
     )
+    yield (
+        "INK-11 relative_projection exact=False",
+        project_relative_logits,
+        lambda r, w: project_relative_logits_strict(r, w, exact=False),
+        lambda r, w: torch.einsum("thd,de->the", r, w.to(r.dtype)),
+        (rel, rel_w),
+        rnd(tokens, HEADS, EXTENT, dtype=bf16),
+    )
     # INK-07 + INK-12 (full-layer Q: learnable scale, fused tau)
     pos = torch.arange(tokens, device=dev) % 32768
     tau = full_attention_tau(pos)
