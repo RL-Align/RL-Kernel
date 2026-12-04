@@ -73,15 +73,16 @@ class NativeGRPOLossOp:
             0, group_id, torch.ones_like(flat_rewards)
         )
         sums = flat_rewards.new_zeros(num_groups).index_add_(0, group_id, flat_rewards)
-        sq_sums = flat_rewards.new_zeros(num_groups).index_add_(
-            0, group_id, flat_rewards * flat_rewards
-        )
-
         means = sums / counts
-        variance = (sq_sums / counts) - means * means
-        stds = variance.clamp_min(eps**2).sqrt()
 
-        return (flat_rewards - means[group_id]) / stds[group_id]
+        # Two-pass population variance (VarianceFormula.TWO_PASS): centre before
+        # squaring. E[x^2] - E[x]^2 cancels catastrophically once the rewards share
+        # a large offset.
+        centered = flat_rewards - means[group_id]
+        sq_sums = flat_rewards.new_zeros(num_groups).index_add_(0, group_id, centered * centered)
+        stds = (sq_sums / counts).clamp_min(eps**2).sqrt()
+
+        return centered / stds[group_id]
 
     @staticmethod
     def expand_advantages(

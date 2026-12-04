@@ -118,6 +118,32 @@ def test_variable_group_boundaries():
     assert torch.allclose(got, expected, atol=1e-5)
 
 
+# Rewards sharing a large offset: E[x^2] - E[x]^2 cancels catastrophically in FP32
+# (here it returns +/-1.5e6), while the two-pass form the loss contract requires
+# (VarianceFormula.TWO_PASS) recovers the offset-free advantages.
+_OFFSET_REWARDS = (10000.0, 10001.0, 10002.0, 10003.0, 5.0, 5.0, 7.0, 5.0)
+_OFFSET_BOUNDS = (0, 4, 8)
+
+
+def _offset_free_advantages():
+    rewards = torch.tensor(_OFFSET_REWARDS, dtype=torch.float64)
+    out = []
+    for start, end in zip(_OFFSET_BOUNDS, _OFFSET_BOUNDS[1:], strict=False):
+        group = rewards[start:end]
+        centered = group - group.mean()
+        out.append(centered / centered.pow(2).mean().sqrt())
+    return torch.cat(out).float()
+
+
+def test_group_advantages_two_pass_variance_with_large_offset():
+    op = NativeGRPOLossOp()
+    rewards = torch.tensor(_OFFSET_REWARDS)
+    got = op.group_advantages(rewards, group_boundaries=list(_OFFSET_BOUNDS))
+    assert torch.allclose(got, _offset_free_advantages(), atol=1e-5)
+    shifted = op.group_advantages(rewards[:4] - 10000.0, samples_per_prompt=4)
+    assert torch.allclose(got[:4], shifted, atol=1e-5)
+
+
 def test_requires_exactly_one_group_spec():
     op = NativeGRPOLossOp()
     rewards = _batch(seed=6).rewards
@@ -256,6 +282,14 @@ def test_triton_group_advantages_matches_native():
     got_b = fused.group_advantages(rewards, group_boundaries=[0, 5, 12])
     exp_b = native.group_advantages(rewards, group_boundaries=[0, 5, 12])
     assert torch.allclose(got_b, exp_b, atol=1e-5)
+
+
+@requires_triton_cuda
+def test_triton_group_advantages_two_pass_variance_with_large_offset():
+    fused = TritonGRPOLossOp()
+    rewards = torch.tensor(_OFFSET_REWARDS, device="cuda")
+    got = fused.group_advantages(rewards, group_boundaries=list(_OFFSET_BOUNDS))
+    assert torch.allclose(got.cpu(), _offset_free_advantages(), atol=1e-5)
 
 
 @requires_triton_cuda
