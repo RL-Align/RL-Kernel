@@ -18,7 +18,7 @@
 </style><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#60806d"/></marker><marker id="dasharrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#809c8e"/></marker></defs>
 <rect width="1600" height="1520" fill="white"/>
 <text x="80" y="58" class="title" text-anchor="start">One Qwen4-35B-A3B layer — strict operator boundaries</text>
-<text x="80" y="86" class="sub" text-anchor="start">Megatron train / SGLang rollout | trace key: layer_id + layer_type (gdn | qsa) + sublayer + hc_stream + tensor_role</text>
+<text x="80" y="86" class="sub" text-anchor="start">verl VeOmni train / vLLM rollout | trace key: layer_id + layer_type (gdn | qsa) + sublayer + hc_stream + tensor_role</text>
 
 <rect class="dash" x="522" y="130" width="556" height="82" rx="11"/>
 <text x="800" y="160" class="label" text-anchor="middle">Residual state [T, 4 streams, 2048]</text>
@@ -32,7 +32,7 @@
 <text x="251" y="264" class="label" text-anchor="middle">N-gram PLE (layer 2 only)</text>
 <text x="251" y="292" class="small" text-anchor="middle">hash bi/trigram → 20B table gather</text>
 <text x="251" y="316" class="small" text-anchor="middle">gated proj + conv k4 → residual</text>
-<text x="251" y="342" class="tiny" text-anchor="middle">bitwise across GPU / host / NVLink placement</text>
+<text x="251" y="342" class="tiny" text-anchor="middle">frozen | bitwise across shard / pinned-host placement</text>
 <rect class="panel" x="1178" y="230" width="342" height="130" rx="11"/>
 <text x="1349" y="264" class="label" text-anchor="middle">Named precision profile</text>
 <text x="1349" y="292" class="small" text-anchor="middle">BF16 weights | FP4 K/V on QSA</text>
@@ -123,5 +123,5 @@
 <rect class="dash" x="559" y="1414" width="482" height="52" rx="11"/>
 <text x="800" y="1446" class="label" text-anchor="middle">WS1 per-layer first-drift trace</text>
 <path class="line" d="M800 1378L800 1414" marker-end="url(#arrow)"/>
-<text x="81" y="1500" class="foot" text-anchor="start">WS2: Megatron EP / TP + SP and SGLang TP rollout preserve the WS1 strict arithmetic contract, R3 routes and QSA block selections.</text>
+<text x="81" y="1500" class="foot" text-anchor="start">WS2: VeOmni FSDP2 / EP / Ulysses SP / PLE-parallel and vLLM TP rollout preserve the WS1 strict arithmetic contract, R3 routes and QSA block selections.</text>
 </svg>
