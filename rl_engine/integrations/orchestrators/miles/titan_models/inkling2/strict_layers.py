@@ -81,7 +81,7 @@ def _bf16(weight: torch.Tensor) -> torch.Tensor:
     return weight.to(torch.bfloat16)
 
 
-def _local(t: torch.Tensor) -> torch.Tensor:
+def _local(t):
     return t.to_local() if isinstance(t, DTensor) else t
 
 
@@ -125,15 +125,15 @@ def _conv(x, positions, kernel, *, dynamic=None, heads=1):
 
 class StrictRMSNorm(Inkling2RMSNorm):
     def forward(self, x: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-        return _Strict.ops.rmsnorm(x, self.weight, self.eps, out_dtype)
+        return _Strict.ops.rmsnorm(x, _local(self.weight), self.eps, out_dtype)
 
 
 class StrictShortConv(ShortConv):
     def forward(self, x, positions, dynamic_input=None):
         if self.dynamic:
             dynamic = _Strict.ops.det_linear(_bf16(dynamic_input), _bf16(self.weight_proj))
-            return _conv(x, positions, self.static_w, dynamic=dynamic, heads=self.n_heads)
-        return _conv(x, positions, self.weight)
+            return _conv(x, positions, _local(self.static_w), dynamic=dynamic, heads=self.n_heads)
+        return _conv(x, positions, _local(self.weight))
 
 
 class StrictMessageController(MessageController):
@@ -162,19 +162,19 @@ class StrictAttention(Inkling2Attention):
         gate = ops.det_linear(q_in, _bf16(self.gate_attn.weight))
         sinks = ops.det_linear(q_in, _bf16(self.attn_sink_proj.weight))
         if self.is_local:
-            k = _conv(k, docs.positions, self.k_sconv.weight)
-            v = _conv(v, docs.positions, self.v_sconv.weight)
+            k = _conv(k, docs.positions, _local(self.k_sconv.weight))
+            v = _conv(v, docs.positions, _local(self.v_sconv.weight))
             tau = None
         else:
             k_dyn = ops.det_linear(k_in, _bf16(self.k_sconv.weight_proj))
             v_dyn = ops.det_linear(v_in, _bf16(self.v_sconv.weight_proj))
-            k = _conv(k, docs.positions, self.k_sconv.static_w, dynamic=k_dyn, heads=Hkv)
-            v = _conv(v, docs.positions, self.v_sconv.static_w, dynamic=v_dyn, heads=Hkv)
+            k = _conv(k, docs.positions, _local(self.k_sconv.static_w), dynamic=k_dyn, heads=Hkv)
+            v = _conv(v, docs.positions, _local(self.v_sconv.static_w), dynamic=v_dyn, heads=Hkv)
             tau = layout.tau
         q = ops.l2_clip(
             q.view(n, H, Dh),
             threshold=self.q_l2_clip.threshold,
-            scale=self.q_l2_clip.scale,
+            scale=_local(self.q_l2_clip.scale),
             output_scale=tau,
         )
         k = ops.l2_clip(k.view(n, Hkv, Dh), threshold=self.k_l2_clip.threshold)
@@ -182,10 +182,10 @@ class StrictAttention(Inkling2Attention):
         r = ops.l2_clip(
             r.view(n, H, self.d_rel),
             threshold=self.rel_l2_clip.threshold,
-            scale=self.rel_l2_clip.scale,
+            scale=_local(self.rel_l2_clip.scale),
             output_scale=tau,
         )
-        rel = ops.relative_logits(r, self.rel_logits_proj.proj)
+        rel = ops.relative_logits(r, _local(self.rel_logits_proj.proj))
         context, lse = _Strict.attention(
             q,
             k,
