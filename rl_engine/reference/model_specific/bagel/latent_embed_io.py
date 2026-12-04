@@ -103,7 +103,10 @@ class NativeBagelLatentEmbedIO(nn.Module):
     ) -> Tensor:
         batch, _, height, width = latents.shape
         packed = pack_reference(latents).reshape(-1, 64)
-        features = timestep_features_reference(timesteps, dtype=torch.float32).to(packed.dtype)
+        indices = torch.arange(128, device=timesteps.device, dtype=torch.float32)
+        freqs = torch.exp(-math.log(10000.0) * indices / 128)
+        angles = timesteps[:, None] * freqs
+        features = torch.cat((angles.cos(), angles.sin()), dim=-1).to(packed.dtype)
         time = self.fc2(F.silu(self.fc1(features)))
         embedded = (self.vae2llm(packed) + time) + pos_embed_table.index_select(0, position_ids)
         return unpack_reference(
