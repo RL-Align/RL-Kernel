@@ -7,7 +7,6 @@ from rl_engine.reference.rope.mrope import (
     QWEN4_ROTARY_DIM,
     QWEN4_THETA,
     NativeMRoPEOp,
-    build_mrope_cos_sin,
     build_mrope_cos_sin_cache,
     interleave_mrope_axes,
 )
@@ -20,7 +19,6 @@ __all__ = [
     "QWEN4_MROPE_SECTION",
     "QWEN4_ROTARY_DIM",
     "QWEN4_THETA",
-    "build_mrope_cos_sin",
     "build_mrope_cos_sin_cache",
     "interleave_mrope_axes",
 ]
