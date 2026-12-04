@@ -54,7 +54,7 @@ def build_model_config(
             strict_model_config,
         )
 
-        config = strict_model_config(config)
+        config = strict_model_config(config, hf_config)
     print(
         f"[rlk-inkling2] {__name__} mode={mode} model={type(config).__qualname__}",
         file=sys.stderr,

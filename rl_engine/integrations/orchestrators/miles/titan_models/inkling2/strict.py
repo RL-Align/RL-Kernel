@@ -11,9 +11,12 @@ state-dict adapter, weight sync); only forwards change:
 * selected-token logprob: Miles' two scoring layouts (``PaddedRows`` and
   ``PackedSlices``) are re-pointed at INK-32 ``selected_logprob`` (the Triton
   batch-invariant logprob). Entropy stays Miles' own metric.
-* every other operator still runs the Miles implementation. Each visit records
-  which operator groups are not yet strict as its ``fallback``, so the run
-  reports ``fallback_free=False`` until they are replaced (see ``STRICT_OPS``).
+* every other operator group: ``strict_layers.bind_layers`` swaps in forwards
+  that call the shared strict model operators
+  (``rl_engine.models.inkling2.strict``). A group whose implementation is
+  not available keeps the Miles forward and is recorded as each visit's
+  ``fallback``, so the run reports ``fallback_free=False`` until every group
+  is strict (``STRICT_OPS`` lists what is bound).
 
 Each model forward records the 48 logical visits in a ``VisitEvidence`` and,
 when ``RLK_INKLING2_READBACK_DIR`` is set, appends one JSON line per forward to
@@ -36,26 +39,17 @@ READBACK_ENV = "RLK_INKLING2_READBACK_DIR"
 LOGICAL_VISITS = 48
 BACKEND = "miles-torchtitan"
 
-# Operator groups of one visit and the implementation each one runs now.
-# A group is strict once it calls the shared RL-Kernel strict model operator.
-STRICT_OPS: dict[str, str] = {
-    "norm": "native:miles.F.rms_norm",
-    "attn_res": "native:miles.block_attn_res",
-    "dense_linear": "native:torchtitan.Linear",
-    "short_conv": "native:miles.ShortConv",
-    "l2_clip": "native:miles.QKL2Clip",
-    "attention": "native:miles.flex_attention",
-    "sink_gate": "native:miles.sigmoid_gate",
-    "message_controller": "native:miles.MessageController",
-    "router": "native:torchtitan.TokenChoiceTopKRouter",
-    "experts": "native:torchtitan.grouped_mm",
-    "expert_merge": "native:torchtitan.deterministic_scatter_add",
-}
+ATTENTION_ENV = "RLK_INKLING2_ATTENTION_BACKEND"
+# Operator groups of one visit -> the implementation bound in this process
+# (``strict_layers.bind_layers`` fills it; "native:..." groups are fallbacks).
+STRICT_OPS: dict[str, str] = {}
 HEAD_KERNEL = "rl_engine.lm_head_logprob._UnembedFP32[triton.det_gemm_fp32]"
 LOGPROB_KERNEL = "rl_engine.lm_head_logprob.selected_logprob[triton.batch_invariant_logp]"
 
 
 def visit_fallback() -> str | None:
+    if not STRICT_OPS:
+        return "native:unbound"
     native = sorted(name for name, impl in STRICT_OPS.items() if impl.startswith("native:"))
     return None if not native else "native:" + ",".join(native)
 
@@ -94,7 +88,8 @@ class StrictFp32OutLinear(Fp32OutLinear):
 class StrictInkling2Model(Inkling2Model):
     @dataclass(kw_only=True, slots=True)
     class Config(Inkling2Model.Config):
-        pass
+        rlk_hf_config: dict | None = None
+        """The checkpoint's config.json, for the strict model geometry."""
 
     def __init__(self, config: Config):
         super().__init__(config)
@@ -102,6 +97,25 @@ class StrictInkling2Model(Inkling2Model):
             raise TypeError("strict config must build StrictFp32OutLinear")
         if self.lm_head.valid_vocab_size != self.unpadded_vocab_size:
             raise ValueError("head and model disagree on the valid vocabulary")
+        from rl_engine.integrations.orchestrators.miles.titan_models.inkling2.strict_layers import (
+            bind_layers,
+        )
+
+        if config.rlk_hf_config is None:
+            raise RuntimeError("strict config carries no checkpoint config")
+        STRICT_OPS.clear()
+        STRICT_OPS.update(
+            bind_layers(
+                self,
+                config.rlk_hf_config,
+                attention_backend=os.environ.get(ATTENTION_ENV, "reference"),
+            )
+        )
+        print(
+            f"[rlk-inkling2] strict ops {json.dumps(STRICT_OPS, sort_keys=True)}",
+            file=sys.stderr,
+            flush=True,
+        )
         install_strict_logprob()
         self._evidence: VisitEvidence | None = None
         self._topology: dict | None = None
@@ -117,7 +131,7 @@ class StrictInkling2Model(Inkling2Model):
         evidence = self._evidence
         if evidence is not None:
             visit = len(evidence.records)
-            kernel = STRICT_OPS["attention"].split(":", 1)[1]
+            kernel = STRICT_OPS.get("attention", "native:unbound").split(":", 1)[-1]
             evidence.record(
                 visit,
                 backend=BACKEND,
@@ -177,7 +191,7 @@ def _write_readback(report: dict, *, forward: int, tokens: int) -> None:
             )
 
 
-def strict_model_config(config):
+def strict_model_config(config, hf_config):
     """Miles' Inkling2 config -> the same config building the strict classes."""
     if type(config) is not Inkling2Model.Config or type(config.lm_head) is not Fp32OutLinear.Config:
         raise TypeError("expected the Miles Inkling2 model config")
@@ -185,6 +199,7 @@ def strict_model_config(config):
     head.valid_vocab_size = config.unpadded_vocab_size
     config = _convert(config, StrictInkling2Model)
     config.lm_head = head
+    config.rlk_hf_config = hf_config if isinstance(hf_config, dict) else hf_config.to_dict()
     return config
 
 
