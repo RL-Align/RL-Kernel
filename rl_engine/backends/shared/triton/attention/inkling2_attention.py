@@ -26,13 +26,16 @@ heads of one KV head share a tile: row r holds position ``block_start + r // 4``
 head ``r % 4`` (group 3 padded to 4), a runtime row mapping in the same compiled kernel.
 The row's slot and neighbours change, its inputs, key tiles and operations do not; MMA
 rows are independent, and the tests check packed == unpacked == training bitwise.
-On full layers the tiles
-whose keys are all visible and all at distance >= extent take a mask-free code path;
-that split is also a function of the block start only.  There is no split-KV, no
-autotuning and no shape-dependent configuration.  The three entry points launch one
-compiled kernel: a key position becomes a K/V row through
-``base + page_table[seq, pos // page] * page + pos % page`` (the contiguous layout is
-a single all-zero page of size 2**30), so only runtime arguments differ.  K/V rows at
+Which code path a (block, key tile) pair takes is also a function of the block start
+only: on local layers the tiles strictly inside every row's window and before the
+diagonal run without masks (bias still added), on full layers the tiles whose keys are
+all visible and all at distance >= extent run without masks and without bias; window
+edge, extent edge and diagonal tiles take the masked path.  There is no split-KV, no
+autotuning and no shape-dependent configuration.  K/V addressing is a constexpr:
+contiguous (training, chunked prefill: one kernel) or paged (decode / paged prefill:
+a second kernel, page size a multiple of 64 so a key tile lies in one page, next
+page prefetched).  Both compile the same attention arithmetic; only the address of a
+K/V row differs, and the tests check the two layouts bitwise.  K/V rows at
 or past the last query position are never loaded (unwritten cache slots may hold
 NaN), and ``+ 0.0`` makes the sign of an all-zero output canonical.
 
@@ -60,19 +63,19 @@ BWD_BLOCK_N = 64
 BWD_NUM_WARPS = 4
 BWD_NUM_STAGES = 1
 
-_CONTIGUOUS_PAGE = 1 << 30
 # auto GQA packing when sequences average at most this many query tokens (decode, verify)
 PACK_GQA_MAX_TOKENS_PER_SEQ = 16
 _LOG2E = 1.4426950408889634
 
 
 @triton.jit
-def _kv_rows(PT, seq, pt_stride, kv_base, offs_n, kmask, page_size):
-    # Physical K/V row of each key position, branch-free so both layouts run the same
-    # compiled kernel: row = base + page_table[seq, pos // page] * page + pos % page.
-    # The contiguous layout uses one all-zero page of size 2**30 and base = row of pos 0.
-    page = tl.load(PT + seq.to(tl.int64) * pt_stride + offs_n // page_size, mask=kmask, other=0)
-    return kv_base.to(tl.int64) + page.to(tl.int64) * page_size + (offs_n % page_size)
+def _tile_page(PT, seq, pt_stride, t, kv_len, page_size, BLOCK_N: tl.constexpr):
+    # Page of key tile t.  page_size is a multiple of BLOCK_N, so a tile lies in one page.
+    return tl.load(
+        PT + seq.to(tl.int64) * pt_stride + (t * BLOCK_N) // page_size,
+        mask=t * BLOCK_N < kv_len,
+        other=0,
+    ).to(tl.int64)
 
 
 @triton.jit
@@ -114,6 +117,7 @@ def _fwd_tile(
     m_i,
     q,
     t,
+    pg,
     K,
     V,
     REL,
@@ -138,23 +142,29 @@ def _fwd_tile(
     sm_scale,
     WINDOW: tl.constexpr,
     EXTENT: tl.constexpr,
-    PLAIN: tl.constexpr,
+    MODE: tl.constexpr,
+    PAGED: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """One key tile of the online softmax.
+    """One key tile of the online softmax; returns the page of the next tile too.
 
-    PLAIN False: general tile (causal / window / extent / length masks, bias).
-    PLAIN True: every key is visible to every row and lies beyond the bias extent.
+    MODE 0: general tile (causal / window / extent / length masks, bias).
+    MODE 1: every key is visible to every row and inside the bias extent (no masks).
+    MODE 2: every key is visible to every row and beyond the bias extent (no bias).
     Which one a (query block, key tile) pair uses depends only on document positions,
-    so a row runs the same code for the same tile in every entry point.
+    so a row runs the same code for the same tile in every entry point.  PAGED only
+    changes how the K/V rows are addressed.
     """
     offs_n = t * BLOCK_N + tl.arange(0, BLOCK_N)
-    if PLAIN:
-        kmask = offs_n >= 0
+    kmask = offs_n < kv_len
+    if PAGED:
+        # this tile's page was loaded one iteration earlier; fetch the next one now
+        pg_next = _tile_page(PT, seq, pt_stride, t + 1, kv_len, page_size, BLOCK_N)
+        rows = pg * page_size + ((t * BLOCK_N) % page_size) + tl.arange(0, BLOCK_N)
     else:
-        kmask = offs_n < kv_len
-    rows = _kv_rows(PT, seq, pt_stride, kv_loc, offs_n, kmask, page_size)
-    if not PLAIN:
+        pg_next = pg
+        rows = kv_loc.to(tl.int64) + offs_n
+    if MODE == 0:
         k = tl.load(
             K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :], mask=kmask[:, None], other=0.0
         )
@@ -176,6 +186,16 @@ def _fwd_tile(
             WINDOW,
             EXTENT,
         )
+    elif MODE == 1:
+        k = tl.load(K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
+        v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
+        dist = offs_m[:, None] - offs_n[None, :]
+        row_off = q_rows * s_rt + h * s_rh
+        bias = tl.load(REL + row_off[:, None] + dist, mask=row_ok[:, None], other=0.0).to(
+            tl.float32
+        )
+        s = tl.dot(q, tl.trans(k)) * sm_scale
+        s2 = (s + bias) * 1.4426950408889634
     else:
         k = tl.load(K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
         v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
@@ -187,7 +207,7 @@ def _fwd_tile(
     l_i = l_i * alpha + tl.sum(p, 1)
     acc = acc * alpha[:, None]
     acc = tl.dot(p.to(v.dtype), v, acc)
-    return acc, l_i, m_new
+    return acc, l_i, m_new, pg_next
 
 
 @triton.jit
@@ -235,6 +255,7 @@ def _ink2_attn_fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     OUT_BF16: tl.constexpr,
+    PAGED: tl.constexpr,
 ):
     bid = tl.program_id(0)
     hb = tl.program_id(1)
@@ -307,23 +328,44 @@ def _ink2_attn_fwd_kernel(
         s_rh,
         sm_scale,
     )
+    # Segment bounds; all depend only on m_start.  d0: first tile with a key after m_start
+    # (diagonal), w0: first tile fully inside every row's window.
+    d0 = tl.maximum((m_start + 1) // BLOCK_N, lo)
+    w0 = lo
+    if WINDOW >= 0:
+        w0 = tl.minimum(tl.maximum(_cdiv_pos(m_start + BLOCK_M - 1 - WINDOW, BLOCK_N), lo), d0)
+    pg = _tile_page(PT, seq, pt_stride, lo, kv_len, page_size, BLOCK_N)
     if WINDOW >= 0 and WINDOW < EXTENT:
-        for t in range(lo, end):
-            acc, l_i, m_i = _fwd_tile(acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+        # local layers: [lo, w0) window edge | [w0, d0) mask-free with bias | [d0, end) diagonal
+        for t in range(lo, w0):
+            acc, l_i, m_i, pg = _fwd_tile(
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
+            )
+        for t in range(w0, d0):
+            acc, l_i, m_i, pg = _fwd_tile(
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 1, PAGED, BLOCK_N
+            )
+        for t in range(d0, end):
+            acc, l_i, m_i, pg = _fwd_tile(
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
+            )
     else:
-        d0 = tl.maximum((m_start + 1) // BLOCK_N, lo)
-        w0 = lo
+        # full layers: [lo, w0) window edge | [w0, a1) mask-free beyond the extent |
+        # [a1, end) masked (extent edge, bias region, diagonal)
         if WINDOW >= 0:
-            w0 = tl.minimum(tl.maximum(_cdiv_pos(m_start + BLOCK_M - 1 - WINDOW, BLOCK_N), lo), d0)
             for t in range(lo, w0):
-                acc, l_i, m_i = _fwd_tile(
-                    acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, False, BLOCK_N
+                acc, l_i, m_i, pg = _fwd_tile(
+                    acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
                 )
         a1 = tl.minimum(tl.maximum(tl.maximum(m_start - EXTENT + 1, 0) // BLOCK_N, w0), d0)
         for t in range(w0, a1):
-            acc, l_i, m_i = _fwd_tile(acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, True, BLOCK_N)
+            acc, l_i, m_i, pg = _fwd_tile(
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 2, PAGED, BLOCK_N
+            )
         for t in range(a1, end):
-            acc, l_i, m_i = _fwd_tile(acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+            acc, l_i, m_i, pg = _fwd_tile(
+                acc, l_i, m_i, q, t, pg, *args, WINDOW, EXTENT, 0, PAGED, BLOCK_N
+            )
 
     has_mass = l_i > 0.0
     l_use = tl.where(has_mass, l_i, 1.0)
@@ -798,13 +840,11 @@ def _launch_fwd(
         raise ValueError("GQA group too large to pack into one tile")
     blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, tokens, BLOCK_M // row_group)
     if page_table is None:
-        # contiguous K/V: one all-zero page per sequence, larger than any position
-        pt, pt_stride, page_size = (
-            torch.zeros(1, dtype=torch.int32, device=dev),
-            0,
-            _CONTIGUOUS_PAGE,
-        )
+        # contiguous K/V: the page table is not read (PAGED=False)
+        pt, pt_stride, page_size = torch.zeros(1, dtype=torch.int32, device=dev), 0, 1 << 30
     else:
+        if page_size % BLOCK_N:
+            raise ValueError(f"page_size must be a multiple of {BLOCK_N}")
         if page_table.ndim != 2 or page_table.shape[0] != num_seqs:
             raise ValueError("page_table must be [num_seqs, max_pages]")
         pt = page_table.to(device=dev, dtype=torch.int32).contiguous()
@@ -848,6 +888,7 @@ def _launch_fwd(
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         OUT_BF16=out_dtype == torch.bfloat16,
+        PAGED=page_table is not None,
         num_warps=NUM_WARPS,
         num_stages=NUM_STAGES,
     )
@@ -1048,8 +1089,8 @@ def inkling2_attention_paged(
     for decode / verify).  ``None`` picks it when sequences average at most
     ``PACK_GQA_MAX_TOKENS_PER_SEQ`` query tokens.  Results are bitwise the same either way.
     """
-    if page_size <= 0:
-        raise ValueError("page_size must be positive")
+    if page_size <= 0 or page_size % BLOCK_N:
+        raise ValueError(f"page_size must be a positive multiple of {BLOCK_N}")
     cu = cu_q.to(dtype=torch.int32)
     return _launch_fwd(
         q,

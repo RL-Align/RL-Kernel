@@ -3,8 +3,9 @@
 
 Thin, model-level wrapper over the Triton kernel in
 ``rl_engine.backends.shared.triton.attention.inkling2_attention``.  All three entry
-points run the same compiled kernel and give bitwise-identical rows for the same
-document position, whatever the batch, packing, prefill chunking or paging:
+points run the same attention arithmetic (contiguous and paged K/V addressing are two
+compilations of one kernel) and give bitwise-identical rows for the same document
+position, whatever the batch, packing, prefill chunking or paging:
 
 * :func:`strict_relative_attention` - training layout (packed documents), autograd.
 * :func:`strict_relative_attention_chunk` - chunked prefill over contiguous K/V.
