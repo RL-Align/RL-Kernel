@@ -24,20 +24,40 @@ import time
 import torch
 
 
+def _key(rollout_log_probs, response_length: int) -> tuple[int, bytes]:
+    """A sample's identity across the dump files: its response length and FP32 rollout logprobs.
+
+    ``policy_loss_debug`` samples carry no rollout index (their ``index`` counts within a
+    micro-batch), but both files keep the rollout's own logprobs of the response.
+    """
+    lp = torch.as_tensor(rollout_log_probs, dtype=torch.float32).flatten()[:response_length]
+    return response_length, lp.contiguous().numpy().tobytes()
+
+
 def load_trainer_rows(dump: str, rollout_id: int):
-    """{sample index: (old_log_probs [R] fp32, response_length)} from policy_loss_debug."""
-    rows: dict[int, tuple[torch.Tensor, int]] = {}
-    for path in sorted(glob.glob(os.path.join(dump, "policy_loss_debug", "rank_*_call_*.pt"))):
-        data = torch.load(path, weights_only=False, map_location="cpu")
-        for sample in data["samples"]:
-            r = int(sample["response_length"])
-            rows.setdefault(int(sample["index"]), (sample["old_log_probs"][:r].float(), r))
+    """{rollout sample index: (old_log_probs [R] fp32, R)} and {index: tokens}.
+
+    Trainer rows are matched to rollout samples by :func:`_key`; an unmatched or
+    ambiguous trainer row is an error.
+    """
     samples = torch.load(
         os.path.join(dump, "rollout_data", f"{rollout_id}.pt"),
         weights_only=False,
         map_location="cpu",
     )["samples"]
-    tokens = {int(s["index"]): torch.tensor(s["tokens"], dtype=torch.long) for s in samples}
+    tokens = {i: torch.tensor(s["tokens"], dtype=torch.long) for i, s in enumerate(samples)}
+    by_key: dict[tuple[int, bytes], list[int]] = {}
+    for i, s in enumerate(samples):
+        by_key.setdefault(_key(s["rollout_log_probs"], int(s["response_length"])), []).append(i)
+    rows: dict[int, tuple[torch.Tensor, int]] = {}
+    for path in sorted(glob.glob(os.path.join(dump, "policy_loss_debug", "rank_*_call_*.pt"))):
+        data = torch.load(path, weights_only=False, map_location="cpu")
+        for sample in data["samples"]:
+            r = int(sample["response_length"])
+            match = by_key.get(_key(sample["rollout_log_probs"], r), [])
+            if len(match) != 1:
+                raise ValueError(f"{path}: trainer row matches {len(match)} rollout samples")
+            rows.setdefault(match[0], (sample["old_log_probs"][:r].float(), r))
     return rows, tokens
 
 
