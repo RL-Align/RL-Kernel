@@ -68,4 +68,4 @@ def test_strict_arm_records_the_arithmetic_contract(tmp_path):
     assert v2["env"][strict_env.ARITH] == "v2" and v2["manifest"]["environment"] == v2["env"]
     assert plan(*args, platform="cuda", mode="native", steps=10)["manifest"]["arith"] is None
     with pytest.raises(ValueError):
-        plan(*args, platform="cuda", mode="strict", steps=10, arith="v3")
+        plan(*args, platform="cuda", mode="strict", steps=10, arith="v9")

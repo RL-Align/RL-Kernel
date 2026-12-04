@@ -132,7 +132,7 @@ def _conv(x, positions, kernel, *, dynamic=None, heads=1):
     layout's ``cu_seqlens`` (no per-row history gather), as the strict model does.
     """
     layout = layout_of(positions)
-    if _Strict.arith == "v2":
+    if _Strict.arith != "v1":  # v2 and v3 share the layer arithmetic
         from rl_engine.models.inkling2.short_conv_triton import (
             inkling_dynamic_conv_with_coefficients,
             inkling_short_conv,
@@ -224,7 +224,7 @@ class StrictAttention(Inkling2Attention):
             output_scale=tau,
         )
         rel = ops.relative_logits(r, _local(self.rel_logits_proj.proj))
-        extra = {"layout": layout, "fresh_kv": True} if _Strict.arith == "v2" else {}
+        extra = {"layout": layout, "fresh_kv": True} if _Strict.arith != "v1" else {}
         # a backend with a fused sink/gate epilogue returns the gated BF16 rows (as forward_full)
         fuse = bool(getattr(_Strict.attention, "fused_sink_gate", False))
         if fuse:
@@ -410,10 +410,12 @@ def bind_layers(model, hf_config, *, backends: dict) -> dict[str, str]:
     _Strict.attention_name = backends["attention"]
     _Strict.moe_backend = backends["moe"]
     _Strict.arith = backends["arith"]
-    if backends["arith"] == "v2":
+    if backends["arith"] != "v1":
         strict_arith = importlib.import_module(STRICT_PACKAGE + ".arith")
-        if strict_arith.arith_version() != "v2":
-            raise RuntimeError("the strict package does not see ARITH=v2 in this process")
+        if strict_arith.arith_version() != backends["arith"]:
+            raise RuntimeError(
+                f"the strict package does not see ARITH={backends['arith']} in this process"
+            )
     if backends["moe"] == "triton":
         _Strict.moe_triton = importlib.import_module("rl_engine.models.inkling2.moe_triton")
         experts = f"rl_engine.moe_triton.grouped[{_Strict.moe_triton.ARITHMETIC_CONTRACT}]"

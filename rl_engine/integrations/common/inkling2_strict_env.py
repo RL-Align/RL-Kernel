@@ -14,10 +14,13 @@ variables:
     ``t``, ``side``, ``logical_visits``, ``complete``, ``fallback_free``,
     ``fallbacks``); ``miles_run_report --readback`` reads them per step.
 ``RL_KERNEL_INKLING2_ARITH``
-    The strict arithmetic contract, ``v1`` (default until v2 is validated) or
-    ``v2``. It selects the GEMM, attention and MoE backends together
-    (:data:`ARITH_BACKENDS`, read through :func:`backend_names`), so the trainer
-    and the rollout cannot mix contracts. Launchers set it explicitly so
+    The strict arithmetic contract, ``v1`` (default until v2 is validated),
+    ``v2`` or ``v3``. It selects the GEMM, attention and MoE backends together
+    (:data:`ARITH_BACKENDS`) and the selected-token logprob
+    (:data:`ARITH_LOGPROB`), read through :func:`backend_names`, so the trainer
+    and the rollout cannot mix contracts. ``v3`` is ``v2`` with the fused
+    tensor-core LM head logprob (``lm_head_logprob_tc``: no FP32 logits, the full
+    stored ``[201024, H]`` table, softcap 30). Launchers set it explicitly so
     ``run.json`` and the runtime_env carry it.
 ``RL_KERNEL_INKLING2_GEMM_BACKEND`` / ``..._ATTENTION_BACKEND`` / ``..._MOE_BACKEND``
     Diagnostics only: override one backend of the chosen contract. A run with
@@ -63,7 +66,13 @@ DEFAULT_ARITH = "v1"
 ARITH_BACKENDS: dict[str, dict[str, str]] = {
     "v1": {"gemm": "det", "attention": "reference", "moe": "reference"},
     "v2": {"gemm": "tc", "attention": "triton", "moe": "triton"},
+    "v3": {"gemm": "tc", "attention": "triton", "moe": "triton"},
 }
+# The selected-token logprob of each contract. "unembed": FP32 logits of the valid
+# vocabulary through the contract's GEMM, softcap, INK-32 selected_logprob.
+# "lm_head_tc": rl_engine.models.inkling2.lm_head_logprob.lm_head_logprob_tc over the full
+# stored unembedding table (fused GEMM + softcap + logprob over 64 fixed vocabulary tiles).
+ARITH_LOGPROB: dict[str, str] = {"v1": "unembed", "v2": "unembed", "v3": "lm_head_tc"}
 _OVERRIDES = {"gemm": GEMM_BACKEND, "attention": ATTENTION_BACKEND, "moe": MOE_BACKEND}
 TRAIN_MODES = ("passthrough", "strict")
 DETERMINISTIC = PREFIX + "DETERMINISTIC"
@@ -97,7 +106,7 @@ def arith(env=None) -> str:
 
 
 def backend_names(env=None) -> dict:
-    """``{"arith", "gemm", "attention", "moe", "overrides"}`` for this process.
+    """``{"arith", "gemm", "attention", "moe", "logprob", "overrides"}`` for this process.
 
     ``overrides`` lists ``"<op>=<name>"`` for each diagnostic per-op variable that
     changes the contract's choice; a gate run has none.
@@ -111,7 +120,7 @@ def backend_names(env=None) -> dict:
         if value and value != names[op]:
             names[op] = value
             overrides.append(f"{op}={value}")
-    return {"arith": version, **names, "overrides": overrides}
+    return {"arith": version, **names, "logprob": ARITH_LOGPROB[version], "overrides": overrides}
 
 
 def strict_launch_env(

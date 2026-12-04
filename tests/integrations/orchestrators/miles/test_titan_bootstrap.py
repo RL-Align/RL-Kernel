@@ -207,6 +207,7 @@ def test_arith_selects_all_backends_together():
         "gemm": "det",
         "attention": "reference",
         "moe": "reference",
+        "logprob": "unembed",
         "overrides": [],
     }
     v2 = strict_env.backend_names({strict_env.ARITH: "v2"})
@@ -216,6 +217,13 @@ def test_arith_selects_all_backends_together():
         "triton",
         [],
     )
+    assert v2["logprob"] == "unembed"
+    # v3 = v2's layer backends + the fused tensor-core LM head logprob
+    v3 = strict_env.backend_names({strict_env.ARITH: "v3"})
+    assert {k: v3[k] for k in ("gemm", "attention", "moe")} == {
+        k: v2[k] for k in ("gemm", "attention", "moe")
+    }
+    assert v3["logprob"] == "lm_head_tc" and v3["overrides"] == []
     # a diagnostic override is recorded, so it can never pass as a gate run
     mixed = strict_env.backend_names({strict_env.ARITH: "v2", strict_env.GEMM_BACKEND: "det"})
     assert mixed["gemm"] == "det" and mixed["overrides"] == ["gemm=det"]
