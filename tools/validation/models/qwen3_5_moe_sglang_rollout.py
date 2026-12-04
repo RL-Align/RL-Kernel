@@ -25,6 +25,11 @@ Subcommands:
     With ``--expect-refusal`` the engine must fail to start and the rank reports must name the
     refusal.
 
+``check-sglang``
+    Hash an SGLang source tree's adapter seam files and compare the digest with the pinned
+    commit in ``configs/integrations/engines/rollout/sglang-qwen3_6.json``; exit 1 on a
+    mismatch. Run it on the overlay before any engine starts.
+
 The plugin is found through a ``*.dist-info`` entry-point shim on ``PYTHONPATH`` (so no
 ``pip install`` of RL-Kernel into the SGLang environment is needed); ``RL-Kernel`` itself must be
 importable (``PYTHONPATH=<checkout>``).
@@ -43,6 +48,8 @@ from typing import Any
 
 from tools.validation.models import qwen3_5_moe_fixture as fixture
 
+REPO = Path(__file__).resolve().parents[3]
+SGLANG_PIN = REPO / "configs/integrations/engines/rollout/sglang-qwen3_6.json"
 PLUGIN_GROUP = "sglang.srt.plugins"
 PLUGIN_ENTRY = (
     "rl_kernel_qwen3_5_moe = "
@@ -279,6 +286,23 @@ def _checks(result: dict[str, Any], records: dict[str, list], args) -> dict[str,
     return checks
 
 
+def check_sglang(root: Path, pin_path: Path = SGLANG_PIN) -> dict[str, Any]:
+    """The seam-file identity of the SGLang tree at ``root`` against the pinned commit."""
+    from rl_engine.integrations.engines.rollout.sglang import qwen3_5_moe as adapter
+
+    pin = json.loads(pin_path.read_text())["sglang"]
+    identity = adapter.sglang_identity(root)
+    missing = sorted(name for name, sha in identity["files"].items() if sha is None)
+    return {
+        "pinned_commit": pin["commit"],
+        "pinned_digest": pin["seam_files_digest"],
+        "digest": identity["digest"],
+        "missing_files": missing,
+        "matches_pin": identity["digest"] == pin["seam_files_digest"],
+        "tested": identity["tested"],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -308,12 +332,19 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         help="the engine must refuse to start and every rank report must contain this text",
     )
+    c = sub.add_parser("check-sglang")
+    c.add_argument("--root", required=True, help="the SGLang package directory (python/sglang)")
+    c.add_argument("--pin", default=str(SGLANG_PIN))
     e = sub.add_parser("engine", help="internal: the engine phase of run, in a child process")
     e.add_argument("--request", required=True)
     e.add_argument("--response", required=True)
     args = parser.parse_args(argv)
     if args.command == "engine":
         return engine(Path(args.request), Path(args.response))
+    if args.command == "check-sglang":
+        checked = check_sglang(Path(args.root), Path(args.pin))
+        print(json.dumps(checked, indent=2))
+        return 0 if checked["matches_pin"] else 1
     if args.command == "slice":
         print(
             json.dumps(

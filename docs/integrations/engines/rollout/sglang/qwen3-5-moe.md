@@ -16,9 +16,10 @@ tasks bind into. In this first round:
 | Adapter | `rl_engine/integrations/engines/rollout/sglang/qwen3_5_moe.py` |
 | Capture | `rl_engine/integrations/engines/rollout/sglang/logprob_capture.py` |
 | SGLang plugin | `rl_engine/integrations/engines/rollout/sglang/srt_plugin.py`, entry point `sglang.srt.plugins: rl_kernel_qwen3_5_moe` |
-| Evidence tool | `tools/validation/models/qwen3_5_moe_sglang_rollout.py` (`slice`, `run`) |
+| Evidence tool | `tools/validation/models/qwen3_5_moe_sglang_rollout.py` (`slice`, `run`, `check-sglang`) |
+| SGLang pin | `configs/integrations/engines/rollout/sglang-qwen3_6.json` (commit, seam-file digest, image and how to overlay it) |
 | Fixture | `tools/validation/models/qwen3_5_moe_fixture.py` (`build`, `load`; the one place Task 8's fixture plugs in) |
-| Tests | `tests/integrations/engines/rollout/sglang/test_qwen3_5_moe_sglang_adapter.py`, `tests/validation/models/test_qwen3_5_moe_fixture.py` |
+| Tests | `tests/integrations/engines/rollout/sglang/test_qwen3_5_moe_sglang_adapter.py`, `tests/validation/models/test_qwen3_5_moe_fixture.py`, `tests/integrations/engines/rollout/sglang/test_sglang_pin.py` |
 
 ## Target
 
@@ -182,7 +183,11 @@ stops the TP worker and writes the reason to its report.
 
 - **SGLang source digest not in `TESTED_SGLANG_SOURCES`.** This applies in every mode. In
   `observe`/`partial`, `allow_untested` overrides it and the override is recorded; `strict` never
-  accepts the override.
+  accepts the override. The miles recipe pins no SGLang commit (its image takes the
+  `sglang-miles` head at build time), so the adapter's pin is
+  `configs/integrations/engines/rollout/sglang-qwen3_6.json`: `sglang-miles` `297e54fd`, digest
+  `8a300d05…`. `check-sglang --root <checkout>/python/sglang` compares a tree with it before any
+  engine starts.
 - **Server settings that bypass a forward or change the model:**
   - CUDA graphs;
   - `torch.compile`;

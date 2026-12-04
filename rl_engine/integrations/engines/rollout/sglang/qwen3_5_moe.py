@@ -103,6 +103,7 @@ SOURCE_FILES = (
     "srt/managers/tp_worker.py",
 )
 # Digest of SOURCE_FILES (``sglang_identity()["digest"]``) -> the revision it was validated on.
+# The pinned commit and how to get it: configs/integrations/engines/rollout/sglang-qwen3_6.json.
 TESTED_SGLANG_SOURCES: dict[str, str] = {
     "8a300d058c58b82ce78bcc22d0e307a3b772057e2e3f050b0719b79eeab2aa59": (
         "sglang-miles 297e54fd (SGLang of the miles 65feb4a6 Qwen3.6 recipe)"
