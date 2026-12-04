@@ -60,8 +60,9 @@ def _tiny_checkpoint(directory: str) -> str:
         k: v.detach().to(torch.bfloat16).contiguous()
         for k, v in adapter.to_hf(model.state_dict()).items()
     }
-    save_file(hf, os.path.join(directory, "model.safetensors"))
-    index = {"weight_map": {k: "model.safetensors" for k in hf}}
+    shard = "model-00001-of-00001.safetensors"  # TorchTitan's adapter reads the shard number
+    save_file(hf, os.path.join(directory, shard))
+    index = {"weight_map": {k: shard for k in hf}}
     with open(os.path.join(directory, "model.safetensors.index.json"), "w") as f:
         json.dump(index, f)
     write_checkpoint_config(Path(directory))

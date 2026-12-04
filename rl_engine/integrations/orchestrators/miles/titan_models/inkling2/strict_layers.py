@@ -229,6 +229,8 @@ class StrictMoE(MoE):
             top_k=router.top_k,
             route_scale=router.route_scale,
         )
+        # route() slices its descending sort: make the [T, K] tensors dense for the dispatcher
+        ids, weights = ids.contiguous(), weights.contiguous()
         routing_map_TE = torch.zeros(
             x_TD.shape[0], self.num_experts, dtype=torch.bool, device=x_TD.device
         ).scatter_(-1, ids, True)
