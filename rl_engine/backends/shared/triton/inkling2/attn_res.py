@@ -33,6 +33,7 @@ Sources are passed as separate pointers (no stacking copy), up to 16.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
 import torch
@@ -54,6 +55,7 @@ def lane_split(hidden: int) -> tuple[int, int]:
     return main, (triton.next_power_of_2(rest) if rest else 0)
 
 
+@functools.lru_cache(maxsize=None)
 def inv_hidden(hidden: int) -> float:
     """PyTorch divides by a Python scalar as a multiply by its FP32 reciprocal."""
     return float(torch.tensor(1.0) / torch.tensor(float(hidden)))
@@ -146,6 +148,42 @@ def _store_rows(ptr, xm, xt, qi, qmask, stride, row_off, H, M: tl.constexpr, TL:
             xt.to(ptr.dtype.element_ty),
             mask=qmask[:, None] & (ct < H)[None, :],
         )
+
+
+@triton.jit
+def _pick4(j: tl.constexpr, P0, P1, P2, P3):
+    p = P0
+    if j == 1:
+        p = P1
+    if j == 2:
+        p = P2
+    if j == 3:
+        p = P3
+    return p
+
+
+@triton.jit
+def _gather_rows(
+    P0, P1, P2, P3, SCALE, qi, NQ: tl.constexpr, H,
+    QP: tl.constexpr, M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
+):  # fmt: skip
+    """``[QP, M]`` / ``[QP, TLS]`` FP32 tiles of ``P_j.float() * SCALE`` for j < NQ.
+
+    With SCALE = fp32(H**-0.5) this is the reference's ``query.float() * scale``
+    (one FP32 multiply); with SCALE = 1.0 it is an exact ``weight.float()``.
+    """
+    cm = tl.arange(0, M)
+    xm = tl.zeros([QP, M], dtype=tl.float32)
+    xt = tl.zeros([QP, TLS], dtype=tl.float32)
+    for j in tl.static_range(NQ):
+        p = _pick4(j, P0, P1, P2, P3)
+        rm = tl.load(p + cm).to(tl.float32) * SCALE
+        xm = tl.where(qi[:, None] == j, rm[None, :], xm)
+        if TL > 0:
+            ct = M + tl.arange(0, TL)
+            rt = tl.load(p + ct, mask=ct < H, other=0.0).to(tl.float32) * SCALE
+            xt = tl.where(qi[:, None] == j, rt[None, :], xt)
+    return xm, xt
 
 
 @triton.jit
@@ -242,7 +280,7 @@ def _softmax_parts(logits, idx, N: tl.constexpr):
 
 @triton.jit
 def _mix(
-    Q, row_off, H, INV_H, qi, qmask,
+    Q0, Q1, Q2, Q3, QSCALE, NQ: tl.constexpr, row_off, H, INV_H, qi, qmask,
     N: tl.constexpr, HAS_ADD: tl.constexpr, ADD,
     QP: tl.constexpr, NP: tl.constexpr, M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
     S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
@@ -280,7 +318,7 @@ def _mix(
         om = tl.broadcast_to(tl.reshape(vm * inv, [1, M]), [QP, M])
         ot = tl.broadcast_to(tl.reshape(vt * inv, [1, TLS]), [QP, TLS])
     else:
-        QM, QT = _load_rows(Q, qi, qmask, H, 0, H, M, TL)
+        QM, QT = _gather_rows(Q0, Q1, Q2, Q3, QSCALE, qi, NQ, H, QP, M, TL, TLS)
         idx = tl.arange(0, NP)
         invs, logits, dots = _logits(
             QM,
@@ -359,7 +397,7 @@ def _mix(
 @triton.jit
 def _attn_res_fwd_kernel(
     S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
-    ADD, Q, NW, OUT, T, H, INV_H, NEPS,
+    ADD, Q0, Q1, Q2, Q3, W0, W1, W2, W3, QSCALE, OUT, T, H, INV_H, NEPS,
     N: tl.constexpr, NQ: tl.constexpr, QP: tl.constexpr, NP: tl.constexpr,
     M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr, HAS_ADD: tl.constexpr,
     NORM: tl.constexpr, HAS_W: tl.constexpr,
@@ -368,7 +406,12 @@ def _attn_res_fwd_kernel(
     qi = tl.arange(0, QP)
     qmask = qi < NQ
     om, ot = _mix(
-        Q,
+        Q0,
+        Q1,
+        Q2,
+        Q3,
+        QSCALE,
+        NQ,
         row_off,
         H,
         INV_H,
@@ -405,7 +448,7 @@ def _attn_res_fwd_kernel(
         om = om * r[:, None]
         ot = ot * r[:, None]
         if HAS_W:
-            wm, wt = _load_rows(NW, qi, qmask, H, 0, H, M, TL)
+            wm, wt = _gather_rows(W0, W1, W2, W3, 1.0, qi, NQ, H, QP, M, TL, TLS)
             om = om * wm
             ot = ot * wt
     _store_rows(OUT, om, ot, qi, qmask, T * H, row_off, H, M, TL)
@@ -414,7 +457,7 @@ def _attn_res_fwd_kernel(
 @triton.jit
 def _norm_bwd_kernel(
     S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
-    ADD, Q, NW, DY, DO, DWROWS, T, H, INV_H, NEPS,
+    ADD, Q0, Q1, Q2, Q3, W0, W1, W2, W3, QSCALE, DY, DO, DWROWS, T, H, INV_H, NEPS,
     N: tl.constexpr, NQ: tl.constexpr, QP: tl.constexpr, NP: tl.constexpr,
     M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
     HAS_ADD: tl.constexpr, HAS_W: tl.constexpr,
@@ -424,7 +467,12 @@ def _norm_bwd_kernel(
     qi = tl.arange(0, QP)
     qmask = qi < NQ
     om, ot = _mix(
-        Q,
+        Q0,
+        Q1,
+        Q2,
+        Q3,
+        QSCALE,
+        NQ,
         row_off,
         H,
         INV_H,
@@ -461,7 +509,7 @@ def _norm_bwd_kernel(
     gm = dym
     gt = dyt
     if HAS_W:
-        wm, wt = _load_rows(NW, qi, qmask, H, 0, H, M, TL)
+        wm, wt = _gather_rows(W0, W1, W2, W3, 1.0, qi, NQ, H, QP, M, TL, TLS)
         gm = dym * wm
         gt = dyt * wt
         _store_rows(
@@ -512,7 +560,7 @@ def _store_grad(
 def _attn_res_bwd_kernel(
     S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
     G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15,
-    ADD, GADD, Q, DO, DQ_ROWS, T, H, INV_H,
+    ADD, GADD, Q0, Q1, Q2, Q3, QSCALE, DO, DQ_ROWS, T, H, INV_H,
     N: tl.constexpr, NQ: tl.constexpr, QP: tl.constexpr, NP: tl.constexpr,
     M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr, HAS_ADD: tl.constexpr,
 ):  # fmt: skip
@@ -588,7 +636,7 @@ def _attn_res_bwd_kernel(
             G15,
         )
     else:
-        QM, QT = _load_rows(Q, qi, qmask, H, 0, H, M, TL)
+        QM, QT = _gather_rows(Q0, Q1, Q2, Q3, QSCALE, qi, NQ, H, QP, M, TL, TLS)
         idx = tl.arange(0, NP)
         invs, logits, dots = _logits(
             QM,
@@ -746,27 +794,39 @@ def _cfg(hidden: int, n: int, nq: int) -> dict:
     }
 
 
+@functools.lru_cache(maxsize=None)
+def _qscale(hidden: int) -> float:
+    """fp32(H**-0.5): the reference multiplies an FP32 query by this Python scalar."""
+    return float(torch.tensor(hidden**-0.5, dtype=torch.float32))
+
+
+def _pad4(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    return list(tensors) + [tensors[0]] * (MAX_QUERIES - len(tensors))
+
+
 def attn_res_forward(
     sources: Sequence[torch.Tensor],
-    queries_eff: torch.Tensor,
+    queries: Sequence[torch.Tensor],
     addend: torch.Tensor | None,
-    norm_weights: torch.Tensor | None = None,
+    norm_weights: Sequence[torch.Tensor] | None = None,
     *,
     normalize: bool = False,
     norm_eps: float = 1e-6,
     out_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """``[Q, T, H]`` output. ``queries_eff`` is ``[Q, H]`` FP32 (query * H**-0.5)."""
+    """``[Q, T, H]`` output for ``Q`` raw ``[H]`` queries (scaled in the kernel)."""
     first = sources[0]
     tokens, hidden = first.shape
-    nq = queries_eff.shape[0]
+    nq = len(queries)
     out = torch.empty((nq, tokens, hidden), device=first.device, dtype=out_dtype)
     if tokens:
+        ws = norm_weights if norm_weights is not None else queries
         _attn_res_fwd_kernel[(tokens,)](
             *_pad(sources),
             addend if addend is not None else first,
-            queries_eff,
-            norm_weights if norm_weights is not None else queries_eff,
+            *_pad4(queries),
+            *_pad4(ws),
+            _qscale(hidden),
             out,
             tokens,
             hidden,
@@ -790,53 +850,67 @@ def _colsum(rows: torch.Tensor, hidden: int) -> torch.Tensor:
 class _AttnResFunction(torch.autograd.Function):
     @staticmethod
     def forward(  # type: ignore[override]
-        ctx, queries_eff, norm_weights, addend, normalize, norm_eps, out_dtype, *sources
+        ctx, nq, has_w, addend, normalize, norm_eps, out_dtype, *tensors
     ):
+        queries = tensors[:nq]
+        weights = tensors[nq : 2 * nq] if has_w else None
+        sources = tensors[2 * nq :] if has_w else tensors[nq:]
         out = attn_res_forward(
             sources,
-            queries_eff,
+            queries,
             addend,
-            norm_weights,
+            weights,
             normalize=normalize,
             norm_eps=norm_eps,
             out_dtype=out_dtype,
         )
-        ctx.save_for_backward(queries_eff, norm_weights, addend, *sources)
+        ctx.save_for_backward(addend, *tensors)
+        ctx.nq = nq
+        ctx.has_w = has_w
         ctx.has_addend = addend is not None
-        ctx.has_w = norm_weights is not None
         ctx.normalize = normalize
         ctx.norm_eps = norm_eps
         return out
 
     @staticmethod
     def backward(ctx, grad_out):  # type: ignore[override]
-        queries_eff, norm_weights, addend, *sources = ctx.saved_tensors
+        addend, *tensors = ctx.saved_tensors
+        nq = ctx.nq
+        queries = tensors[:nq]
+        norm_weights = tensors[nq : 2 * nq] if ctx.has_w else None
+        sources = tensors[2 * nq :] if ctx.has_w else tensors[nq:]
         if not ctx.has_addend:
             addend = None
-        if not ctx.has_w:
-            norm_weights = None
         first = sources[0]
         tokens, hidden = first.shape
-        nq = queries_eff.shape[0]
         n = len(sources)
         cfg = _cfg(hidden, n, nq)
         inv_h = inv_hidden(hidden)
         add = addend if addend is not None else first
+        qs4 = _pad4(queries)
+        ws4 = _pad4(norm_weights if norm_weights is not None else queries)
         grad_out = grad_out.contiguous()
-        dnorm_w = None
+        d_w: list[torch.Tensor | None] = [None] * nq
         if ctx.normalize:
             do = torch.empty((nq, tokens, hidden), device=first.device, dtype=torch.float32)
             dw_rows = torch.empty_like(do) if norm_weights is not None else do
             if tokens:
                 _norm_bwd_kernel[(tokens,)](
-                    *_pad(sources), add, queries_eff,
-                    norm_weights if norm_weights is not None else queries_eff,
+                    *_pad(sources), add, *qs4, *ws4, _qscale(hidden),
                     grad_out, do, dw_rows, tokens, hidden, inv_h, float(ctx.norm_eps),
                     HAS_ADD=addend is not None, HAS_W=norm_weights is not None,
                     **cfg, **LAUNCH_OPTS,
                 )  # fmt: skip
-            if norm_weights is not None and ctx.needs_input_grad[1]:
-                dnorm_w = torch.stack([_colsum(dw_rows[j], hidden) for j in range(nq)])
+            if norm_weights is not None:
+                w_off = 6 + nq  # needs_input_grad index of the first weight
+                d_w = [
+                    (
+                        _colsum(dw_rows[j], hidden).to(norm_weights[j].dtype)
+                        if ctx.needs_input_grad[w_off + j]
+                        else None
+                    )
+                    for j in range(nq)
+                ]
         else:
             do = grad_out.float()
         grads = [torch.empty_like(s) for s in sources]
@@ -850,13 +924,22 @@ class _AttnResFunction(torch.autograd.Function):
             _attn_res_bwd_kernel[(tokens,)](
                 *_pad(sources), *_pad(grads), add,
                 gadd if gadd is not None else grads[0],
-                queries_eff, do, dq_rows, tokens, hidden, inv_h,
+                *qs4, _qscale(hidden), do, dq_rows, tokens, hidden, inv_h,
                 HAS_ADD=addend is not None, **cfg, **LAUNCH_OPTS,
             )  # fmt: skip
-        dq = None
-        if n > 1 and ctx.needs_input_grad[0]:
-            dq = torch.stack([_colsum(dq_rows[j], hidden) for j in range(nq)])
-        return (dq, dnorm_w, gadd, None, None, None, *grads)
+        d_q: list[torch.Tensor | None] = [None] * nq
+        if n > 1:
+            scale = _qscale(hidden)
+            d_q = [
+                (
+                    (_colsum(dq_rows[j], hidden) * scale).to(queries[j].dtype)
+                    if ctx.needs_input_grad[6 + j]
+                    else None
+                )
+                for j in range(nq)
+            ]
+        d_w_part = d_w if ctx.has_w else []
+        return (None, None, gadd, None, None, None, *d_q, *d_w_part, *grads)
 
 
 def block_attention_residual_multi_triton(
@@ -874,7 +957,8 @@ def block_attention_residual_multi_triton(
     Returns one ``[T, H]`` tensor per query. Without ``normalize`` each is the
     FP32 mix, bit-identical to a single-query call. With ``normalize`` the mix
     is RMS-normalized by the fixed pair tree (times ``norm_weights[j]`` when
-    given) and cast once to ``out_dtype``. The caller validates shapes.
+    given) and cast once to ``out_dtype``. Queries and weights are read by the
+    kernel directly (no stacking); the caller validates shapes.
     """
     if not 1 <= len(sources) <= MAX_SOURCES:
         raise ValueError(f"AttnRes Triton path supports 1..{MAX_SOURCES} sources")
@@ -885,11 +969,11 @@ def block_attention_residual_multi_triton(
     require_cuda(*queries, *sources)
     srcs = [s.contiguous() for s in sources]
     add = partial_addend.contiguous() if partial_addend is not None else None
-    scale = srcs[0].shape[-1] ** -0.5
-    # Same expression as the reference: FP32 query times the Python scalar.
-    q_eff = torch.stack([q.float() * scale for q in queries])
-    w = torch.stack([x.float() for x in norm_weights]) if norm_weights is not None else None
-    out = _AttnResFunction.apply(q_eff, w, add, normalize, norm_eps, out_dtype, *srcs)
+    qs = [q.contiguous() for q in queries]
+    ws = [w.contiguous() for w in norm_weights] if norm_weights is not None else []
+    out = _AttnResFunction.apply(
+        len(qs), bool(ws), add, normalize, norm_eps, out_dtype, *qs, *ws, *srcs
+    )
     return list(out.unbind(0))
 
 
