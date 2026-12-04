@@ -56,7 +56,7 @@ def visit_fallback() -> str | None:
         return "native:unbound"
     native = sorted(name for name, impl in STRICT_OPS.items() if impl.startswith("native:"))
     parts = (["native:" + ",".join(native)] if native else []) + [
-        "diagnostic:" + o for o in BACKENDS.get("overrides", [])
+        "override:" + o for o in BACKENDS.get("overrides", [])
     ]
     return ";".join(parts) or None
 

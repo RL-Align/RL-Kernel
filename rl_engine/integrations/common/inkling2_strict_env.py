@@ -22,7 +22,7 @@ variables:
 ``RL_KERNEL_INKLING2_GEMM_BACKEND`` / ``..._ATTENTION_BACKEND`` / ``..._MOE_BACKEND``
     Diagnostics only: override one backend of the chosen contract. A run with
     any override is not a gate run; bindings record it as a visit fallback
-    (``diagnostic:<op>=<name>``), so it is never ``fallback_free``.
+    (``override:<op>=<name>``), so it is never ``fallback_free``.
 ``RL_KERNEL_INKLING2_TRAIN_MODE``
     Trainer-only diagnostic override: ``passthrough`` loads the RL-Kernel model
     package but builds the unchanged Miles model (proves the seam is inert).
