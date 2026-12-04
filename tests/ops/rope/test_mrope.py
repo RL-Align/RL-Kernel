@@ -180,7 +180,7 @@ class TestNativeMRoPEGolden:
         with pytest.raises(ValueError, match="must have shape"):
             op(x, torch.zeros(3, 8, dtype=torch.long))  # 2-D [3, S] rejected when B=2
 
-    def test_build_mrope_cos_sin_reconciles_rank_and_is_3axis(self, monkeypatch):
+    def test_build_mrope_cos_sin_reconciles_rank_and_is_3axis(self):
         half = QWEN4_ROTARY_DIM // 2
 
         # 1-D [T]: infers 1-axis; is_3axis=True rejected even when T % 3 == 0.
@@ -223,12 +223,6 @@ class TestNativeMRoPEGolden:
             build_mrope_cos_sin(pos_1d.float())
         with pytest.raises(ValueError, match="positions must be 1-D"):
             build_mrope_cos_sin(torch.zeros(1, 2, 3, 4, dtype=torch.long))
-
-        # Missing private torch._C dispatch-stack hook falls back cleanly.
-        monkeypatch.setattr(torch._C, "_len_torch_dispatch_stack", None, raising=False)
-        assert _should_bypass_tensor_cache(torch.device("cpu")) is False
-        cos_fallback, _ = build_mrope_cos_sin(pos_1d)
-        _assert_bitwise_equal(cos_fallback, cos_1d, "fallback without private _C hook")
 
     def test_accepts_nn_parameter_and_fake_tensor_does_not_poison_cache(self):
         from torch._subclasses.fake_tensor import FakeTensorMode
@@ -282,6 +276,12 @@ class TestNativeMRoPEGolden:
         assert not torch._subclasses.fake_tensor.is_fake(eager_out)
         assert not torch._subclasses.fake_tensor.is_fake(eager_cached)
         _assert_bitwise_equal(eager_cached, eager_out, "eager after FakeTensorMode")
+
+    def test_missing_dispatch_stack_hook_bypasses_cache(self, monkeypatch):
+        # Without the private hook a FakeTensorMode cannot be detected, so the
+        # caches must be skipped rather than risk storing fake tensors.
+        monkeypatch.delattr(torch._C, "_len_torch_dispatch_stack", raising=False)
+        assert _should_bypass_tensor_cache(torch.device("cpu"))
 
 
 @requires_cuda_mrope

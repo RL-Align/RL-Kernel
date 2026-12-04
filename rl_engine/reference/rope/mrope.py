@@ -162,9 +162,12 @@ def resolve_mrope_layout(
 
 def _should_bypass_tensor_cache(dev: torch.device) -> bool:
     """Bypass global tensor caches during tracing, TorchDispatch modes, or CUDA graph capture."""
-    len_dispatch = getattr(torch._C, "_len_torch_dispatch_stack", None)
-    in_dispatch_mode = callable(len_dispatch) and len_dispatch() > 0
-    if torch.compiler.is_compiling() or in_dispatch_mode:
+    if torch.compiler.is_compiling():
+        return True
+    # Private PyTorch hook. If a release drops it, bypass the caches instead of
+    # risking fake tensors from an undetected FakeTensorMode being cached.
+    dispatch_stack_len = getattr(torch._C, "_len_torch_dispatch_stack", None)
+    if dispatch_stack_len is None or dispatch_stack_len() > 0:
         return True
     return dev.type == "cuda" and torch.cuda.is_current_stream_capturing()
 
