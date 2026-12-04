@@ -111,7 +111,8 @@ def _pick(
 
 @triton.jit
 def _load_row(ptr, row_off, H, M: tl.constexpr, TL: tl.constexpr):
-    vm = tl.load(ptr + row_off + tl.arange(0, M)).to(tl.float32)
+    cm = tl.arange(0, M)
+    vm = tl.load(ptr + row_off + cm, mask=cm < H, other=0.0).to(tl.float32)
     if TL > 0:
         ct = M + tl.arange(0, TL)
         vt = tl.load(ptr + row_off + ct, mask=ct < H, other=0.0).to(tl.float32)
@@ -778,7 +779,8 @@ def _attn_res_bwd_kernel(
 
 @triton.jit
 def _store_row(ptr, row_off, H, xm, xt, M: tl.constexpr, TL: tl.constexpr):
-    tl.store(ptr + row_off + tl.arange(0, M), xm.to(ptr.dtype.element_ty))
+    cm = tl.arange(0, M)
+    tl.store(ptr + row_off + cm, xm.to(ptr.dtype.element_ty), mask=cm < H)
     if TL > 0:
         ct = M + tl.arange(0, TL)
         tl.store(ptr + row_off + ct, xt.to(ptr.dtype.element_ty), mask=ct < H)
@@ -938,6 +940,148 @@ def _attn_res_bwd1_kernel(
         _store_row(DQ_ROWS, row_off, H, dqm, dqt, M, TL)
 
 
+@triton.jit
+def _attn_res_fwd1_kernel(
+    S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
+    ADD, Q, QSCALE, NW, OUT, H, INV_H, NEPS,
+    N: tl.constexpr, NP: tl.constexpr, M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
+    HAS_ADD: tl.constexpr, NORM: tl.constexpr, HAS_W: tl.constexpr,
+):  # fmt: skip
+    """Single-query forward on 1D main/tail vectors.
+
+    Same operations in the same order as the general kernel with one query
+    (query scaled by a plain FP32 multiply, tree dots, max/exp, add_rn
+    denominator fold, mul_rn/add_rn mix, optional tree norm), so the bits are
+    identical; Triton 3.8 compiles the general kernel's [1, lanes] tiles
+    poorly, this one does not.
+    """
+    row_off = tl.program_id(0).to(tl.int64) * H
+    if N == 1:
+        vm, vt = _source(
+            0,
+            N,
+            HAS_ADD,
+            ADD,
+            row_off,
+            H,
+            M,
+            TL,
+            S0,
+            S1,
+            S2,
+            S3,
+            S4,
+            S5,
+            S6,
+            S7,
+            S8,
+            S9,
+            S10,
+            S11,
+            S12,
+            S13,
+            S14,
+            S15,
+        )
+        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
+        inv = libdevice.rsqrt(ss * INV_H + _EPS)
+        om = mul_rn(vm, inv)
+        ot = mul_rn(vt, inv)
+    else:
+        qm, qt = _load_row(Q, 0, H, M, TL)
+        qm = qm * QSCALE
+        qt = qt * QSCALE
+        idx = tl.arange(0, NP)
+        invs = tl.zeros([NP], dtype=tl.float32)
+        logits = tl.full([NP], float("-inf"), dtype=tl.float32)
+        for i in tl.static_range(N):
+            vm, vt = _source(
+                i,
+                N,
+                HAS_ADD,
+                ADD,
+                row_off,
+                H,
+                M,
+                TL,
+                S0,
+                S1,
+                S2,
+                S3,
+                S4,
+                S5,
+                S6,
+                S7,
+                S8,
+                S9,
+                S10,
+                S11,
+                S12,
+                S13,
+                S14,
+                S15,
+            )
+            ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
+            inv = libdevice.rsqrt(ss * INV_H + _EPS)
+            dot = row_tree(tl.reshape(vm * qm, [1, M]), tl.reshape(vt * qt, [1, TLS]), 1, M, TL)
+            invs = tl.where(idx == i, inv, invs)
+            logits = tl.where(idx == i, dot * inv, logits)
+        peak = tl.max(logits, axis=0)
+        exps = libdevice.exp(logits - peak)
+        denom = _scalar_at(exps, idx, 0)
+        for i in tl.static_range(1, N):
+            denom = add_rn(denom, _scalar_at(exps, idx, i))
+        om = tl.zeros([M], dtype=tl.float32)
+        ot = tl.zeros([TLS], dtype=tl.float32)
+        for i in tl.static_range(N):
+            vm, vt = _source(
+                i,
+                N,
+                HAS_ADD,
+                ADD,
+                row_off,
+                H,
+                M,
+                TL,
+                S0,
+                S1,
+                S2,
+                S3,
+                S4,
+                S5,
+                S6,
+                S7,
+                S8,
+                S9,
+                S10,
+                S11,
+                S12,
+                S13,
+                S14,
+                S15,
+            )
+            inv = _scalar_at(invs, idx, i)
+            p = tl.math.div_rn(_scalar_at(exps, idx, i), denom)
+            tm = mul_rn(p, mul_rn(vm, inv))
+            tt = mul_rn(p, mul_rn(vt, inv))
+            if i == 0:
+                om = tm
+                ot = tt
+            else:
+                om = add_rn(om, tm)
+                ot = add_rn(ot, tt)
+    if NORM:
+        ss = row_tree(tl.reshape(om * om, [1, M]), tl.reshape(ot * ot, [1, TLS]), 1, M, TL)
+        r = tl.sum(libdevice.rsqrt(ss * INV_H + NEPS), axis=0)
+        om = mul_rn(om, r)
+        ot = mul_rn(ot, r)
+        if HAS_W:
+            wm, wt = _load_row(NW, 0, H, M, TL)
+            om = mul_rn(om, wm)
+            ot = mul_rn(ot, wt)
+    _store_row(OUT, row_off, H, om, ot, M, TL)
+
+
 def _pad(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     return list(tensors) + [tensors[0]] * (MAX_SOURCES - len(tensors))
 
@@ -945,7 +1089,6 @@ def _pad(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
 def _cfg(hidden: int, n: int, nq: int) -> dict:
     main, tail = lane_split(hidden)
     qp = triton.next_power_of_2(nq)
-    lanes = qp * (main + tail)
     return {
         "N": n,
         "NQ": nq,
@@ -954,7 +1097,10 @@ def _cfg(hidden: int, n: int, nq: int) -> dict:
         "M": main,
         "TL": tail,
         "TLS": max(tail, 1),
-        "num_warps": 16 if lanes > 4096 else (8 if lanes > 1024 else 4),
+        # One row per program: 4 warps beat 8 and 16 for every AttnRes kernel and query
+        # count on B200 under Triton 3.7.1 and 3.8.0 (up to 2x). Forward bits do not depend
+        # on it (trees and elementwise ops); it fixes the backward's in-row tl.sum order.
+        "num_warps": 4,
     }
 
 
@@ -1002,23 +1148,47 @@ def attn_res_forward(
     out = torch.empty((nq, tokens, hidden), device=first.device, dtype=out_dtype)
     if tokens:
         ws = norm_weights if norm_weights is not None else queries
-        _attn_res_fwd_kernel[(tokens,)](
-            *_pad(sources),
-            addend if addend is not None else first,
-            *_row_args(queries),
-            *_row_args(ws),
-            _qscale(hidden),
-            out,
-            tokens,
-            hidden,
-            inv_hidden(hidden),
-            float(norm_eps),
-            HAS_ADD=addend is not None,
-            NORM=normalize,
-            HAS_W=norm_weights is not None,
-            **_cfg(hidden, len(sources), nq),
-            **LAUNCH_OPTS,
-        )
+        cfg = _cfg(hidden, len(sources), nq)
+        if nq == 1:
+            _attn_res_fwd1_kernel[(tokens,)](
+                *_pad(sources),
+                addend if addend is not None else first,
+                queries[0],
+                _qscale(hidden),
+                ws[0],
+                out,
+                hidden,
+                inv_hidden(hidden),
+                float(norm_eps),
+                N=len(sources),
+                NP=cfg["NP"],
+                M=cfg["M"],
+                TL=cfg["TL"],
+                TLS=cfg["TLS"],
+                HAS_ADD=addend is not None,
+                NORM=normalize,
+                HAS_W=norm_weights is not None,
+                num_warps=cfg["num_warps"],
+                **LAUNCH_OPTS,
+            )
+        else:
+            _attn_res_fwd_kernel[(tokens,)](
+                *_pad(sources),
+                addend if addend is not None else first,
+                *_row_args(queries),
+                *_row_args(ws),
+                _qscale(hidden),
+                out,
+                tokens,
+                hidden,
+                inv_hidden(hidden),
+                float(norm_eps),
+                HAS_ADD=addend is not None,
+                NORM=normalize,
+                HAS_W=norm_weights is not None,
+                **cfg,
+                **LAUNCH_OPTS,
+            )
     return out
 
 
