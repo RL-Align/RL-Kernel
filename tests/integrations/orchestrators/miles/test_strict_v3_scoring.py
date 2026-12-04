@@ -77,11 +77,14 @@ class FakeHead(torch.nn.Module):
         )
         self.calls = []
 
-    def forward(self, x, targets=None):
+    def forward(self, x, targets=None, return_entropy=False):
         self.calls.append((x.shape[0], targets is not None, torch.is_grad_enabled()))
         if targets is None:
             return x.float() @ self.weight.t()
-        return -(x.float() * self.weight[targets]).sum(-1).abs() - 1
+        logp = -(x.float() * self.weight[targets]).sum(-1).abs() - 1
+        if return_entropy:
+            return logp, (x.float() ** 2).sum(-1).detach()
+        return logp
 
 
 def _setup(strict, dim=4, vocab=11):
@@ -165,3 +168,20 @@ def test_head_targets_need_v3(strict):
             torch.zeros(2, 4),
             targets=torch.zeros(2, dtype=torch.long),
         )
+
+
+def test_fused_entropy_comes_from_the_scoring_pass(strict):
+    head, hidden, layout = _setup(strict)
+    plain, _ = strict._fused_score(
+        layout, hidden, with_entropy=False, entropy_requires_grad=False, tp_group=None
+    )
+    strict._FUSED_HEAD["entropy"] = True
+    head.calls.clear()
+    logp, entropy = strict._fused_score(
+        layout, hidden, with_entropy=True, entropy_requires_grad=False, tp_group=None
+    )
+    assert head.calls == [(4, True, True)]  # no extra logits pass
+    assert torch.equal(logp, plain) and logp.requires_grad and not entropy.requires_grad
+    rows = hidden[0, layout.row_index].detach()
+    assert torch.equal(entropy[layout.row_index], (rows**2).sum(-1))
+    assert torch.equal(entropy[[0, 1, 4]], torch.zeros(3))

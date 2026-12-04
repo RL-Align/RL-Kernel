@@ -31,6 +31,7 @@ when ``RL_KERNEL_INKLING2_READBACK_DIR`` is set, appends one JSON line per forwa
 """
 
 import importlib
+import inspect
 import json
 import os
 import sys
@@ -92,8 +93,13 @@ def _head_kernels() -> tuple[str, str]:
     kernel_id = importlib.import_module(
         "rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc"
     ).KERNEL_ID
+    entropy = (
+        "fused (return_entropy)"
+        if _FUSED_HEAD.get("entropy")
+        else "STRICT_OPS['dense_linear'] logits"
+    )
     return (
-        "lm_head: fused into the logprob (no logits); entropy metric: STRICT_OPS['dense_linear']",
+        f"lm_head: fused into the logprob (no logits); entropy metric: {entropy}",
         f"rl_engine.lm_head_logprob.lm_head_logprob_tc[{kernel_id}]",
     )
 
@@ -131,7 +137,9 @@ class StrictFp32OutLinear(Fp32OutLinear):
             raise ValueError("invalid valid vocabulary size")
         self.valid_vocab_size = config.valid_vocab_size
 
-    def forward(self, x: torch.Tensor, targets: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, targets: torch.Tensor | None = None, return_entropy: bool = False
+    ):
         """Raw FP32 logits of the valid vocabulary; Miles applies the softcap after this.
 
         With the strict package bound this is the strict model's ``lm_head_logits`` GEMM
@@ -141,12 +149,20 @@ class StrictFp32OutLinear(Fp32OutLinear):
         With ``targets`` (``ARITH=v3`` only): the FP32 selected logprob ``[N]`` of the
         ``[N, H]`` rows ``x`` from ``lm_head_logprob_tc`` over the FULL stored table (the 64
         vocabulary tiles are cut from its row count, so it is never sliced to the valid rows).
+        ``return_entropy`` also returns the kernel's no-grad FP32 entropy ``[N]`` (same logprob
+        bits either way).
         """
         if targets is not None:
             if not _FUSED_HEAD:
                 raise RuntimeError("lm_head(targets=...) is the ARITH=v3 fused logprob only")
+            extra = {"return_entropy": True} if return_entropy else {}
             return _lm_head_logprob_tc()(
-                x, self.weight, targets, valid_vocab_size=self.valid_vocab_size, validate=False
+                x,
+                self.weight,
+                targets,
+                valid_vocab_size=self.valid_vocab_size,
+                validate=False,
+                **extra,
             )
         from rl_engine.integrations.orchestrators.miles.titan_models.inkling2 import strict_layers
 
@@ -198,7 +214,7 @@ class StrictInkling2Model(Inkling2Model):
 
     def _bind_fused_head(self) -> None:
         """ARITH=v3: forward returns the final hidden rows; PaddedRows.score calls the head."""
-        _lm_head_logprob_tc()  # fail at build time, not at the first score
+        fused = _lm_head_logprob_tc()  # fail at build time, not at the first score
         if self.final_logit_softcapping != FUSED_HEAD_SOFTCAP:
             raise ValueError(
                 f"ARITH=v3: lm_head_logprob_tc fixes the softcap at {FUSED_HEAD_SOFTCAP}, "
@@ -209,6 +225,8 @@ class StrictInkling2Model(Inkling2Model):
             head=weakref.ref(self.lm_head),
             cap=float(self.final_logit_softcapping),
             dim=int(self.lm_head.weight.shape[1]),
+            # newer WS1 heads return the entropy metric from the same pass
+            entropy="return_entropy" in inspect.signature(fused).parameters,
         )
 
     def _forward_v3(self, tokens, positions):
@@ -358,7 +376,8 @@ def _fused_score(layout, hidden, *, with_entropy, entropy_requires_grad, tp_grou
 
     Each row's logprob depends only on that row, so the response rows carry the same bits
     as a full-[T] call; prompt rows get 0 (their loss mask is 0). dW sums over the scored
-    rows only, in the kernel's fixed order.
+    rows only, in the kernel's fixed order. Entropy (a no-grad metric) comes from the same
+    kernel pass when the head supports ``return_entropy``, else from the contract-GEMM logits.
     """
     head, cap, dim = _fused_head()
     rows = hidden.squeeze(0)
@@ -372,12 +391,18 @@ def _fused_score(layout, hidden, *, with_entropy, entropy_requires_grad, tp_grou
         raise RuntimeError("ARITH=v3: a microbatch without response rows")
     picked = rows.index_select(0, index)
     targets = layout._targets.index_select(0, index).to(torch.int64)
-    logp = head(picked, targets=targets)
+    if with_entropy and entropy_requires_grad:
+        raise RuntimeError("ARITH=v3 has no entropy gradient (entropy_coef must be 0)")
+    fused_entropy = with_entropy and _FUSED_HEAD.get("entropy", False)
+    if fused_entropy:
+        logp, values = head(picked, targets=targets, return_entropy=True)
+    else:
+        logp = head(picked, targets=targets)
     log_probs = logp.new_zeros(rows.size(0)).index_copy(0, index, logp)
     entropy = None
-    if with_entropy:
-        if entropy_requires_grad:
-            raise RuntimeError("ARITH=v3 has no entropy gradient (entropy_coef must be 0)")
+    if fused_entropy:
+        entropy = values.detach().new_zeros(rows.size(0)).index_copy(0, index, values.detach())
+    elif with_entropy:
         from miles.backends.training_utils.loss.hub import math_utils
 
         parts = []
