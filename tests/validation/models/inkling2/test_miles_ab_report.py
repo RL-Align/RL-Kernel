@@ -135,3 +135,45 @@ def test_pair_runs_upstream_gates(tmp_path):
     strict["step_metrics"][0]["fallback_free"] = False
     with pytest.raises(ValueError, match="fallback"):
         summarize(e2e, [perf], strict, [{**perf, "mode": "strict"}])
+
+
+def write_readback(root, steps, *, fallback_step=None):
+    rb = root / "readback"
+    rb.mkdir()
+    lines = []
+    for n in range(steps):
+        t = 1767225600 + 100 * (n + 1) - 10  # inside step n's window
+        ok = n != fallback_step
+        lines.append(
+            json.dumps(
+                dict(
+                    t=t,
+                    side="trainer",
+                    logical_visits=48,
+                    complete=True,
+                    fallback_free=ok,
+                    fallbacks=[] if ok else ["native:attention"],
+                )
+            )
+        )
+    (rb / "trainer-rank0.jsonl").write_text("\n".join(lines) + "\n")
+    return rb
+
+
+def test_readback_fills_strict_gate_fields(tmp_path):
+    dump = write_run(tmp_path, steps=2)
+    rb = write_readback(tmp_path, 2, fallback_step=1)
+    perf, e2e = collect(tmp_path, IDENTITY, warmup=0, dump=dump, engines=1, readback=rb)
+    rows = e2e["step_metrics"]
+    assert (rows[0]["fallback_free"], rows[0]["logical_visits"]) == (True, 48)
+    assert rows[1]["fallback_free"] is False and rows[1]["fallbacks"] == ["native:attention"]
+    assert [p["readback_forwards"] for p in perf["provenance"]] == [1, 1]
+
+
+def test_readback_missing_window_is_not_fallback_free(tmp_path):
+    dump = write_run(tmp_path, steps=1)
+    rb = tmp_path / "readback"
+    rb.mkdir()
+    _, e2e = collect(tmp_path, IDENTITY, warmup=0, dump=dump, engines=1, readback=rb)
+    row = e2e["step_metrics"][0]
+    assert row["fallback_free"] is False and row["logical_visits"] == 0

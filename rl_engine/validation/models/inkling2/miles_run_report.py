@@ -8,6 +8,8 @@ same field definitions. It reads only files the run wrote:
   gpu_mem*.csv       ``nvidia-smi --query-gpu=timestamp,index,memory.used`` samples
   sglang_metrics*.jsonl  optional: periodic scrapes of each engine's Prometheus counters
   dump/              optional ``--dump-details`` output (policy_loss_debug, rollout_data)
+  readback/          optional strict-arm readback: ``*.jsonl``, one line per model forward
+                     (``t``, ``side``, ``logical_visits``, ``complete``, ``fallback_free``)
 
 Field definitions:
   bit_mismatches     selected tokens whose FP32 rollout and trainer logprob bit patterns
@@ -18,6 +20,9 @@ Field definitions:
   decode_ms          mean SGLang inter-token latency in the step window
   peak_memory_bytes  max whole-GPU memory over all GPUs and samples in the step window
   step window        from the end of the previous step to the end of this one
+  fallback_free      strict arm: every readback forward in the step window recorded 48 visits
+                     with no fallback (False when the window has no readback line)
+  logical_visits     strict arm: fewest visits any readback forward in the window recorded
 """
 
 import argparse
@@ -134,6 +139,32 @@ def window_latency(series, start, end):
     return tuple(out)
 
 
+def read_readback(root: Path):
+    """All readback lines under ``root`` (one JSON object per model forward)."""
+    lines = []
+    for path in sorted(glob.glob(str(root / "**" / "*.jsonl"), recursive=True)):
+        for line in open(path):
+            if line.strip():
+                lines.append(json.loads(line))
+    return lines
+
+
+def step_provenance(lines, steps, start, end):
+    """Per logged step: the strict visit/fallback evidence of the forwards in its window."""
+    out = {}
+    for step in steps:
+        inside = [x for x in lines if start[step] < x["t"] <= end[step]]
+        out[step] = {
+            "fallback_free": bool(inside)
+            and all(x["complete"] and x["fallback_free"] for x in inside),
+            "logical_visits": min((x["logical_visits"] for x in inside), default=0),
+            "readback_forwards": len(inside),
+            "readback_sides": sorted({x["side"] for x in inside}),
+            "fallbacks": sorted({f for x in inside for f in x.get("fallbacks", ())}),
+        }
+    return out
+
+
 def dump_step_metrics(dump: Path, steps, rows):
     """Per-step selected-token counts from ``--dump-details``; calls are grouped per step."""
     import torch
@@ -185,6 +216,7 @@ def collect(
     dump: Path | None = None,
     engines: int | None = None,
     samples_per_step: int = 256,
+    readback: Path | None = None,
 ):
     """Return (performance report, e2e report or None) for one run directory."""
     rows, end = parse_train_log((run / "train.log").read_text(errors="replace"))
@@ -219,6 +251,12 @@ def collect(
     ]
     perf = {**meta, "samples": samples, "missing_latency_or_memory_steps": missing}
     e2e = None if dump is None else {**meta, "step_metrics": dump_step_metrics(dump, steps, rows)}
+    if readback is not None:
+        provenance = step_provenance(read_readback(readback), steps, start, end)
+        perf["provenance"] = [{"step": step, **provenance[step]} for step in steps]
+        if e2e is not None:
+            for row in e2e["step_metrics"]:
+                row.update(provenance[row["log_step"]])
     return perf, e2e
 
 
@@ -240,6 +278,7 @@ def main():
     p.add_argument("--dataset", type=Path, required=True)
     p.add_argument("--recipe", type=Path, required=True, help="the launch script that was run")
     p.add_argument("--dump", type=Path)
+    p.add_argument("--readback", type=Path, help="strict arm: readback directory")
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--engines", type=int, help="SGLang engines per scrape file (default: all)")
     a = p.parse_args()
@@ -257,7 +296,9 @@ def main():
         dataset_sha256=sha256_file(a.dataset),
         recipe_sha256=sha256_file(a.recipe),
     )
-    perf, e2e = collect(a.run, identity, warmup=a.warmup, dump=a.dump, engines=a.engines)
+    perf, e2e = collect(
+        a.run, identity, warmup=a.warmup, dump=a.dump, engines=a.engines, readback=a.readback
+    )
     os.makedirs(a.out.parent, exist_ok=True)
     Path(f"{a.out}_perf.json").write_text(json.dumps(perf, indent=1))
     if e2e is not None:
