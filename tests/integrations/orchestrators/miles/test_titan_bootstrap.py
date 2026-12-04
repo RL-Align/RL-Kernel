@@ -7,7 +7,10 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 import rl_engine
+from rl_engine.integrations.common import inkling2_strict_env as strict_env
 
 BOOTSTRAP = Path(rl_engine.__file__).parent / "integrations/orchestrators/miles/titan_bootstrap"
 ROOT = "rl_engine.integrations.orchestrators.miles.titan_models"
@@ -27,16 +30,17 @@ def _fake_miles(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _run(tmp_path: Path, env_root: str | None) -> list[str]:
+def _run(tmp_path: Path, extra_env: dict) -> list[str]:
     base = _fake_miles(tmp_path)
     repo = Path(rl_engine.__file__).parent.parent
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         [str(BOOTSTRAP), str(repo), str(base / "fake"), str(base / "shadow")]
     )
-    env.pop("RLK_MILES_TITAN_MODEL_ROOT", None)
-    if env_root is not None:
-        env["RLK_MILES_TITAN_MODEL_ROOT"] = env_root
+    for key in list(env):
+        if key.startswith(strict_env.PREFIX):
+            del env[key]
+    env.update(extra_env)
     code = textwrap.dedent(
         """
         import builtins
@@ -51,12 +55,41 @@ def _run(tmp_path: Path, env_root: str | None) -> list[str]:
     return out.stdout.split()
 
 
-def test_root_prepended_only_with_env(tmp_path):
-    shadow_ran, roots = _run(tmp_path / "on", ROOT)
-    assert shadow_ran == "True"
-    assert roots.split(",")[0] == ROOT
-    assert roots.split(",")[1:] == ["miles.backends.torchtitan_utils.models", "torchtitan.models"]
+NATIVE_ROOTS = ["miles.backends.torchtitan_utils.models", "torchtitan.models"]
 
-    shadow_ran, roots = _run(tmp_path / "off", None)
+
+@pytest.mark.parametrize(
+    "extra_env,patched",
+    [
+        ({strict_env.STRICT: "1"}, True),
+        ({strict_env.TRAIN_MODE: "passthrough"}, True),
+        ({}, False),
+        ({strict_env.STRICT: "0"}, False),
+    ],
+)
+def test_root_prepended_only_when_requested(tmp_path, extra_env, patched):
+    shadow_ran, roots = _run(tmp_path, extra_env)
     assert shadow_ran == "True"
-    assert roots.split(",") == ["miles.backends.torchtitan_utils.models", "torchtitan.models"]
+    assert roots.split(",") == ([ROOT] if patched else []) + NATIVE_ROOTS
+
+
+def test_bootstrap_uses_the_shared_contract():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("rlk_site", BOOTSTRAP / "sitecustomize.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.STRICT_ENV == strict_env.STRICT
+    assert module.TRAIN_MODE_ENV == strict_env.TRAIN_MODE
+    assert module.MODEL_ROOT == ROOT
+    assert strict_env.BOOTSTRAP_DIR == BOOTSTRAP.resolve()
+
+
+def test_train_mode_resolution():
+    assert strict_env.train_mode({}) == "passthrough"
+    assert strict_env.train_mode({strict_env.STRICT: "1"}) == "strict"
+    assert strict_env.train_mode(
+        {strict_env.STRICT: "1", strict_env.TRAIN_MODE: "passthrough"}
+    ) == ("passthrough")
+    with pytest.raises(ValueError):
+        strict_env.strict_enabled({strict_env.STRICT: "yes"})

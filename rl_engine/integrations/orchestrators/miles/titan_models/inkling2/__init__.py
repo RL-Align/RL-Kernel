@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """INK-56: the Inkling2 TorchTitan model package Miles loads as ``inkling2``.
 
-``RLK_INKLING2_TRAIN_MODE`` selects what the package builds:
+``RL_KERNEL_INKLING2_STRICT=1`` builds the strict model; the diagnostic
+``RL_KERNEL_INKLING2_TRAIN_MODE`` overrides it
+(``rl_engine.integrations.common.inkling2_strict_env``):
 
-``passthrough`` (default)
+``passthrough`` (without the strict switch)
     Exactly the Miles model: the config comes from Miles' own
     ``build_model_config`` and is returned unchanged. Used to prove that the
     loading seam itself changes nothing (bitwise-equal trainer replay).
@@ -16,7 +18,6 @@ The Miles parameter tree is never changed, so the state-dict adapter, the HF
 export and the weight sync to SGLang are the Miles ones.
 """
 
-import os
 import sys
 
 from miles.backends.torchtitan_utils.models.inkling2 import (
@@ -24,17 +25,10 @@ from miles.backends.torchtitan_utils.models.inkling2 import (
 )
 from miles.backends.torchtitan_utils.models.inkling2 import dist_muon_layouts
 
+from rl_engine.integrations.common.inkling2_strict_env import TRAIN_MODE as MODE_ENV
+from rl_engine.integrations.common.inkling2_strict_env import train_mode
+
 __all__ = ["MODE_ENV", "build_model_config", "dist_muon_layouts", "train_mode"]
-
-MODE_ENV = "RLK_INKLING2_TRAIN_MODE"
-MODES = ("passthrough", "strict")
-
-
-def train_mode() -> str:
-    mode = os.environ.get(MODE_ENV, "passthrough")
-    if mode not in MODES:
-        raise ValueError(f"{MODE_ENV}={mode!r}; expected one of {MODES}")
-    return mode
 
 
 def build_model_config(

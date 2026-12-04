@@ -19,7 +19,7 @@ state-dict adapter, weight sync); only forwards change:
   is strict (``STRICT_OPS`` lists what is bound).
 
 Each model forward records the 48 logical visits in a ``VisitEvidence`` and,
-when ``RLK_INKLING2_READBACK_DIR`` is set, appends one JSON line per forward to
+when ``RL_KERNEL_INKLING2_READBACK_DIR`` is set, appends one JSON line per forward to
 ``<dir>/trainer-rank<r>.jsonl``.
 """
 
@@ -33,13 +33,13 @@ import torch
 import torch.distributed as dist
 from miles.backends.torchtitan_utils.models.inkling2.model import Fp32OutLinear, Inkling2Model
 
+from rl_engine.integrations.common.inkling2_strict_env import ATTENTION_BACKEND as ATTENTION_ENV
+from rl_engine.integrations.common.inkling2_strict_env import READBACK_DIR as READBACK_ENV
 from rl_engine.runtime.provenance.inkling2 import VisitEvidence, read_topology
 
-READBACK_ENV = "RLK_INKLING2_READBACK_DIR"
 LOGICAL_VISITS = 48
 BACKEND = "miles-torchtitan"
 
-ATTENTION_ENV = "RLK_INKLING2_ATTENTION_BACKEND"
 # Operator groups of one visit -> the implementation bound in this process
 # (``strict_layers.bind_layers`` fills it; "native:..." groups are fallbacks).
 STRICT_OPS: dict[str, str] = {}

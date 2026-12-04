@@ -6,15 +6,17 @@ Put this directory on ``PYTHONPATH`` together with a directory that provides
 forwards ``PYTHONPATH`` to its Ray workers). It does two things only:
 
 * runs the ``sitecustomize`` it shadows, if the image has one;
-* when ``RLK_MILES_TITAN_MODEL_ROOT`` names a package, prepends that package to
+* when ``RL_KERNEL_INKLING2_STRICT=1`` (or the diagnostic
+  ``RL_KERNEL_INKLING2_TRAIN_MODE``) is set, prepends :data:`MODEL_ROOT` to
   ``miles.backends.torchtitan_utils.config._MODEL_PACKAGE_ROOTS`` right after
   Miles imports that module.
 
-``--titan-model-name inkling2`` then resolves to
-``<RLK_MILES_TITAN_MODEL_ROOT>.inkling2`` while the launch command and
-``scripts/run_inkling2_mini.py`` stay byte-identical to the native arm. No Miles
-or TorchTitan file is changed. Without the environment variable nothing is
-patched.
+``--titan-model-name inkling2`` then resolves to ``<MODEL_ROOT>.inkling2`` while
+the launch command and ``scripts/run_inkling2_mini.py`` stay byte-identical to
+the native arm. No Miles or TorchTitan file is changed. Without the variables
+nothing is patched. This file runs at every interpreter start (SGLang
+schedulers included), so it imports nothing heavy; the variable names are the
+contract of ``rl_engine.integrations.common.inkling2_strict_env``.
 """
 
 import importlib.abc
@@ -23,7 +25,9 @@ import importlib.util
 import os
 import sys
 
-ROOT_ENV = "RLK_MILES_TITAN_MODEL_ROOT"
+STRICT_ENV = "RL_KERNEL_INKLING2_STRICT"
+TRAIN_MODE_ENV = "RL_KERNEL_INKLING2_TRAIN_MODE"
+MODEL_ROOT = "rl_engine.integrations.orchestrators.miles.titan_models"
 TARGET = "miles.backends.torchtitan_utils.config"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -88,6 +92,10 @@ def install(root: str) -> None:
     sys.meta_path.insert(0, ModelRootFinder(root))
 
 
+def requested(env=os.environ) -> bool:
+    return env.get(STRICT_ENV, "0") == "1" or bool(env.get(TRAIN_MODE_ENV))
+
+
 _run_shadowed_sitecustomize()
-if os.environ.get(ROOT_ENV):
-    install(os.environ[ROOT_ENV])
+if requested():
+    install(MODEL_ROOT)

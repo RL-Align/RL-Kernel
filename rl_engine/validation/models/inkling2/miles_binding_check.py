@@ -3,7 +3,7 @@
 
 Runs inside the Miles image (needs ``miles`` and ``torchtitan``). Builds the
 Miles TorchTitan Inkling2 model through the RL-Kernel model package in strict
-mode (``RLK_INKLING2_TRAIN_MODE=strict``), with the dtypes FSDP2's
+mode (``RL_KERNEL_INKLING2_STRICT=1``), with the dtypes FSDP2's
 mixed-precision policies give the trainer forward (BF16 parameters, FP32
 residual queries), and the framework-free strict model from the same
 checkpoint. For packed token sequences it compares
@@ -53,7 +53,7 @@ def _tiny_checkpoint(directory: str) -> str:
 
     from tests.fast.backends.inkling2_tiny import random_model, write_checkpoint_config
 
-    os.environ["RLK_INKLING2_TRAIN_MODE"] = "passthrough"
+    os.environ["RL_KERNEL_INKLING2_TRAIN_MODE"] = "passthrough"
     config, model = random_model(Path(directory))
     adapter = type(model).state_dict_adapter_cls(config, None)
     hf = {
@@ -65,7 +65,7 @@ def _tiny_checkpoint(directory: str) -> str:
     with open(os.path.join(directory, "model.safetensors.index.json"), "w") as f:
         json.dump(index, f)
     write_checkpoint_config(Path(directory))
-    os.environ["RLK_INKLING2_TRAIN_MODE"] = "strict"
+    os.environ["RL_KERNEL_INKLING2_TRAIN_MODE"] = "strict"
     return directory
 
 
@@ -76,7 +76,7 @@ def build_miles_strict(checkpoint: str, seq_len: int):
 
     from rl_engine.integrations.orchestrators.miles.titan_models.inkling2 import build_model_config
 
-    os.environ["RLK_INKLING2_TRAIN_MODE"] = "strict"
+    os.environ["RL_KERNEL_INKLING2_TRAIN_MODE"] = "strict"
     config = build_model_config(
         "looped",
         parallelism=ParallelismConfig(),
