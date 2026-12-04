@@ -1,0 +1,1027 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Batch-invariant Inkling 2 relative-bias attention (Triton, forward + backward).
+
+Semantics follow Miles TorchTitan ``relative_attention`` (Inkling 2):
+
+    s[i, j] = scale * q[i] . k[j] + rel[i, h, pos_i - pos_j]   (bias only if 0 <= d < extent)
+    keep    = same document, 0 <= pos_i - pos_j, and pos_i - pos_j <= window (local layers)
+    out[i]  = softmax(s[i, keep]) @ v,  lse[i] = logsumexp(s[i, keep])  (natural log, fp32)
+
+``pos`` is the position inside the document (it restarts at 0 for every packed
+document).  GQA maps query head ``h`` to KV head ``h // (Hq // Hkv)``.
+
+Batch invariance
+----------------
+Every program owns ``BLOCK_M`` consecutive query positions of one document and one
+query head; the block starts at a multiple of ``BLOCK_M`` of the *document position*,
+never at a packed-buffer offset.  Key tiles start at multiples of ``BLOCK_N`` of the
+document position as well and are visited in ascending order, from
+``max(block_start - window, 0) // BLOCK_N`` to the tile holding the block end.  With
+``BLOCK_M == BLOCK_N`` that list depends only on the row's position, so a query row
+sees the same tiles, in the same order, with the same values, whether it comes from a
+packed training batch, a prefill chunk or a decode step, and it sits in the same row
+of the MMA tile in every case (MMA rows are independent).  On full layers the tiles
+whose keys are all visible and all at distance >= extent take a mask-free code path;
+that split is also a function of the block start only.  There is no split-KV, no
+autotuning and no shape-dependent configuration.  The three entry points launch one
+compiled kernel: a key position becomes a K/V row through
+``base + page_table[seq, pos // page] * page + pos % page`` (the contiguous layout is
+a single all-zero page of size 2**30), so only runtime arguments differ.  K/V rows at
+or past the last query position are never loaded (unwritten cache slots may hold
+NaN), and ``+ 0.0`` makes the sign of an all-zero output canonical.
+
+Backward (training layout only) uses two kernels without atomics: ``dq`` + ``d_rel``
+per query block (each ``(row, head, distance)`` gradient is written by exactly one
+lane), and ``dk``/``dv`` per key block, looping over the query heads of the KV group
+and then the query blocks in ascending order.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+import torch
+import triton
+import triton.language as tl
+
+BLOCK_M = 64
+BLOCK_N = 64
+NUM_WARPS = 4
+NUM_STAGES = 2
+BWD_BLOCK_M = 64
+BWD_BLOCK_N = 64
+BWD_NUM_WARPS = 4
+BWD_NUM_STAGES = 1
+
+_CONTIGUOUS_PAGE = 1 << 30
+_LOG2E = 1.4426950408889634
+
+
+@triton.jit
+def _kv_rows(PT, seq, pt_stride, kv_base, offs_n, kmask, page_size):
+    # Physical K/V row of each key position, branch-free so both layouts run the same
+    # compiled kernel: row = base + page_table[seq, pos // page] * page + pos % page.
+    # The contiguous layout uses one all-zero page of size 2**30 and base = row of pos 0.
+    page = tl.load(PT + seq.to(tl.int64) * pt_stride + offs_n // page_size, mask=kmask, other=0)
+    return kv_base.to(tl.int64) + page.to(tl.int64) * page_size + (offs_n % page_size)
+
+
+@triton.jit
+def _scores(
+    q,
+    k,
+    REL,
+    rel_rows,
+    s_rt,
+    head_off,
+    offs_m,
+    offs_n,
+    row_ok,
+    kmask,
+    sm_scale,
+    WINDOW: tl.constexpr,
+    EXTENT: tl.constexpr,
+):
+    """Base-2 logits of one [BLOCK_M, BLOCK_N] tile; masked entries are -inf."""
+    s = tl.dot(q, tl.trans(k))
+    dist = offs_m[:, None] - offs_n[None, :]
+    keep = row_ok[:, None] & kmask[None, :] & (dist >= 0)
+    if WINDOW >= 0:
+        keep = keep & (dist <= WINDOW)
+    has_bias = keep & (dist < EXTENT)
+    bias = tl.load(REL + rel_rows[:, None] * s_rt + head_off + dist, mask=has_bias, other=0.0).to(
+        tl.float32
+    )
+    s = s * sm_scale
+    s = tl.where(has_bias, s + bias, s)
+    s2 = tl.where(keep, s * 1.4426950408889634, float("-inf"))
+    return s2, keep, has_bias, dist
+
+
+@triton.jit
+def _fwd_tile(
+    acc,
+    l_i,
+    m_i,
+    q,
+    t,
+    K,
+    V,
+    REL,
+    PT,
+    seq,
+    pt_stride,
+    kv_loc,
+    page_size,
+    kv_len,
+    kvh,
+    h,
+    q_rows,
+    offs_m,
+    offs_d,
+    row_ok,
+    s_kt,
+    s_kh,
+    s_vt,
+    s_vh,
+    s_rt,
+    s_rh,
+    sm_scale,
+    WINDOW: tl.constexpr,
+    EXTENT: tl.constexpr,
+    PLAIN: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """One key tile of the online softmax.
+
+    PLAIN False: general tile (causal / window / extent / length masks, bias).
+    PLAIN True: every key is visible to every row and lies beyond the bias extent.
+    Which one a (query block, key tile) pair uses depends only on document positions,
+    so a row runs the same code for the same tile in every entry point.
+    """
+    offs_n = t * BLOCK_N + tl.arange(0, BLOCK_N)
+    if PLAIN:
+        kmask = offs_n >= 0
+    else:
+        kmask = offs_n < kv_len
+    rows = _kv_rows(PT, seq, pt_stride, kv_loc, offs_n, kmask, page_size)
+    if not PLAIN:
+        k = tl.load(
+            K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :], mask=kmask[:, None], other=0.0
+        )
+        v = tl.load(
+            V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :], mask=kmask[:, None], other=0.0
+        )
+        s2, keep, has_bias, dist = _scores(
+            q,
+            k,
+            REL,
+            q_rows,
+            s_rt,
+            h * s_rh,
+            offs_m,
+            offs_n,
+            row_ok,
+            kmask,
+            sm_scale,
+            WINDOW,
+            EXTENT,
+        )
+    else:
+        k = tl.load(K + rows[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
+        v = tl.load(V + rows[:, None] * s_vt + kvh * s_vh + offs_d[None, :])
+        s2 = tl.dot(q, tl.trans(k)) * sm_scale * 1.4426950408889634
+    m_new = tl.maximum(m_i, tl.max(s2, 1))
+    m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
+    alpha = tl.where(m_new == m_i, 1.0, tl.math.exp2(m_i - m_use))
+    p = tl.math.exp2(s2 - m_use[:, None])
+    l_i = l_i * alpha + tl.sum(p, 1)
+    acc = acc * alpha[:, None]
+    acc = tl.dot(p.to(v.dtype), v, acc)
+    return acc, l_i, m_new
+
+
+@triton.jit
+def _cdiv_pos(x, d: tl.constexpr):
+    return (tl.maximum(x, 0) + d - 1) // d
+
+
+@triton.jit(do_not_specialize=["num_seqs", "pt_stride", "page_size"])
+def _ink2_attn_fwd_kernel(
+    Q,
+    K,
+    V,
+    REL,
+    OUT,
+    LSE,
+    BLK_SEQ,
+    CU_BLK,
+    SEQ_Q_LOC,
+    SEQ_Q_POS,
+    SEQ_Q_LEN,
+    SEQ_KV_LOC,
+    PT,
+    num_seqs,
+    pt_stride,
+    page_size,
+    s_qt,
+    s_qh,
+    s_kt,
+    s_kh,
+    s_vt,
+    s_vh,
+    s_rt,
+    s_rh,
+    s_ot,
+    s_oh,
+    s_lt,
+    s_lh,
+    sm_scale,
+    WINDOW: tl.constexpr,
+    EXTENT: tl.constexpr,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    OUT_BF16: tl.constexpr,
+):
+    bid = tl.program_id(0)
+    h = tl.program_id(1)
+    seq = tl.load(BLK_SEQ + bid)
+    if seq >= num_seqs:
+        return
+    q_loc = tl.load(SEQ_Q_LOC + seq)
+    q_pos = tl.load(SEQ_Q_POS + seq)
+    q_len = tl.load(SEQ_Q_LEN + seq)
+    kv_loc = tl.load(SEQ_KV_LOC + seq)
+    kv_len = q_pos + q_len
+    m_tile = q_pos // BLOCK_M + (bid - tl.load(CU_BLK + seq))
+    m_start = m_tile * BLOCK_M
+    if m_start >= kv_len:
+        return
+    kvh = h // GROUP
+
+    offs_m = m_start + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    row_ok = (offs_m >= q_pos) & (offs_m < kv_len)
+    q_rows = (q_loc + offs_m - q_pos).to(tl.int64)
+    q = tl.load(
+        Q + q_rows[:, None] * s_qt + h * s_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0
+    )
+
+    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+    l_i = tl.zeros([BLOCK_M], tl.float32)
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+
+    # Key tiles in ascending order.  When the bias extent can end inside the visible
+    # range (full layers), tiles whose keys are all visible and all at distance >= extent
+    # run without masks and bias: [lo, w0) masked | [w0, a1) plain | [a1, end) masked.
+    # The split depends only on m_start (a document position), never on the batch.
+    lo = 0
+    if WINDOW >= 0:
+        lo = tl.maximum(m_start - WINDOW, 0) // BLOCK_N
+    end = (m_start + BLOCK_M - 1) // BLOCK_N + 1
+    args = (
+        K,
+        V,
+        REL,
+        PT,
+        seq,
+        pt_stride,
+        kv_loc,
+        page_size,
+        kv_len,
+        kvh,
+        h,
+        q_rows,
+        offs_m,
+        offs_d,
+        row_ok,
+        s_kt,
+        s_kh,
+        s_vt,
+        s_vh,
+        s_rt,
+        s_rh,
+        sm_scale,
+    )
+    if WINDOW >= 0 and WINDOW < EXTENT:
+        for t in range(lo, end):
+            acc, l_i, m_i = _fwd_tile(acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+    else:
+        d0 = tl.maximum((m_start + 1) // BLOCK_N, lo)
+        w0 = lo
+        if WINDOW >= 0:
+            w0 = tl.minimum(tl.maximum(_cdiv_pos(m_start + BLOCK_M - 1 - WINDOW, BLOCK_N), lo), d0)
+            for t in range(lo, w0):
+                acc, l_i, m_i = _fwd_tile(
+                    acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, False, BLOCK_N
+                )
+        a1 = tl.minimum(tl.maximum(tl.maximum(m_start - EXTENT + 1, 0) // BLOCK_N, w0), d0)
+        for t in range(w0, a1):
+            acc, l_i, m_i = _fwd_tile(acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, True, BLOCK_N)
+        for t in range(a1, end):
+            acc, l_i, m_i = _fwd_tile(acc, l_i, m_i, q, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+
+    has_mass = l_i > 0.0
+    l_use = tl.where(has_mass, l_i, 1.0)
+    # "+ 0.0" folds a possible -0.0 into +0.0 so the sign of an all-zero row is canonical.
+    out = acc / l_use[:, None] + 0.0
+    lse = tl.where(has_mass, (m_i + tl.math.log2(l_use)) * 0.6931471805599453, float("-inf"))
+    if OUT_BF16:
+        out = out.to(tl.bfloat16)
+    tl.store(OUT + q_rows[:, None] * s_ot + h * s_oh + offs_d[None, :], out, mask=row_ok[:, None])
+    tl.store(LSE + q_rows * s_lt + h * s_lh, lse, mask=row_ok)
+
+
+@triton.jit
+def _bwd_dq_tile(
+    dq,
+    q,
+    do,
+    lse2,
+    delta,
+    t,
+    K,
+    V,
+    REL,
+    DREL,
+    loc,
+    seq_len,
+    kvh,
+    h,
+    rows_m,
+    offs_m,
+    offs_d,
+    row_ok,
+    s_kt,
+    s_kh,
+    s_rt,
+    s_rh,
+    sm_scale,
+    WINDOW: tl.constexpr,
+    EXTENT: tl.constexpr,
+    PLAIN: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    # PLAIN: all keys visible to all rows and at distance >= extent (no bias gradient).
+    offs_n = t * BLOCK_N + tl.arange(0, BLOCK_N)
+    rows_n = (loc + offs_n).to(tl.int64)
+    if PLAIN:
+        k = tl.load(K + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
+        v = tl.load(V + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :])
+        s2 = tl.dot(q, tl.trans(k)) * sm_scale * 1.4426950408889634
+        p = tl.math.exp2(s2 - lse2[:, None])
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+    else:
+        kmask = offs_n < seq_len
+        k = tl.load(
+            K + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :],
+            mask=kmask[:, None],
+            other=0.0,
+        )
+        v = tl.load(
+            V + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :],
+            mask=kmask[:, None],
+            other=0.0,
+        )
+        s2, keep, has_bias, dist = _scores(
+            q,
+            k,
+            REL,
+            rows_m,
+            s_rt,
+            h * s_rh,
+            offs_m,
+            offs_n,
+            row_ok,
+            kmask,
+            sm_scale,
+            WINDOW,
+            EXTENT,
+        )
+        p = tl.where(keep, tl.math.exp2(s2 - lse2[:, None]), 0.0)
+        dp = tl.dot(do, tl.trans(v))
+        ds = tl.where(keep, p * (dp - delta[:, None]), 0.0)
+        tl.store(
+            DREL + rows_m[:, None] * s_rt + h * s_rh + dist,
+            ds.to(DREL.dtype.element_ty),
+            mask=has_bias,
+        )
+    return tl.dot(ds.to(k.dtype), k, dq)
+
+
+@triton.jit
+def _bwd_dkv_tile(
+    dk,
+    dv,
+    k,
+    v,
+    mt,
+    Q,
+    DO,
+    LSE2,
+    DELTA,
+    REL,
+    loc,
+    seq_len,
+    h,
+    offs_n,
+    offs_d,
+    kmask,
+    s_qt,
+    s_qh,
+    s_rt,
+    s_rh,
+    s_dt,
+    s_dh,
+    sm_scale,
+    WINDOW: tl.constexpr,
+    EXTENT: tl.constexpr,
+    PLAIN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    # PLAIN: every row of the query tile is valid, sees every key, at distance >= extent.
+    offs_m = mt * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows_m = (loc + offs_m).to(tl.int64)
+    if PLAIN:
+        q = tl.load(Q + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :])
+        do = tl.load(DO + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :])
+        lse2 = tl.load(LSE2 + rows_m * s_dt + h * s_dh)
+        delta = tl.load(DELTA + rows_m * s_dt + h * s_dh)
+        s2 = tl.dot(q, tl.trans(k)) * sm_scale * 1.4426950408889634
+        p = tl.math.exp2(s2 - lse2[:, None])
+        dv = tl.dot(tl.trans(p.to(do.dtype)), do, dv)
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+    else:
+        row_ok = offs_m < seq_len
+        q = tl.load(
+            Q + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0
+        )
+        do = tl.load(
+            DO + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :],
+            mask=row_ok[:, None],
+            other=0.0,
+        )
+        lse2 = tl.load(LSE2 + rows_m * s_dt + h * s_dh, mask=row_ok, other=0.0)
+        delta = tl.load(DELTA + rows_m * s_dt + h * s_dh, mask=row_ok, other=0.0)
+        s2, keep, has_bias, dist = _scores(
+            q,
+            k,
+            REL,
+            rows_m,
+            s_rt,
+            h * s_rh,
+            offs_m,
+            offs_n,
+            row_ok,
+            kmask,
+            sm_scale,
+            WINDOW,
+            EXTENT,
+        )
+        p = tl.where(keep, tl.math.exp2(s2 - lse2[:, None]), 0.0)
+        dv = tl.dot(tl.trans(p.to(do.dtype)), do, dv)
+        dp = tl.dot(do, tl.trans(v))
+        ds = tl.where(keep, p * (dp - delta[:, None]), 0.0)
+    dk = tl.dot(tl.trans(ds.to(q.dtype)), q, dk)
+    return dk, dv
+
+
+@triton.jit
+def _ink2_attn_bwd_dq_kernel(
+    Q,
+    K,
+    V,
+    REL,
+    DO,
+    LSE2,
+    DELTA,
+    DQ,
+    DREL,
+    BLK_SEQ,
+    CU_BLK,
+    CU_SEQ,
+    num_seqs,
+    s_qt,
+    s_qh,
+    s_kt,
+    s_kh,
+    s_rt,
+    s_rh,
+    s_dt,
+    s_dh,
+    sm_scale,
+    WINDOW: tl.constexpr,
+    EXTENT: tl.constexpr,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    bid = tl.program_id(0)
+    h = tl.program_id(1)
+    seq = tl.load(BLK_SEQ + bid)
+    if seq >= num_seqs:
+        return
+    loc = tl.load(CU_SEQ + seq)
+    seq_len = tl.load(CU_SEQ + seq + 1) - loc
+    m_start = (bid - tl.load(CU_BLK + seq)) * BLOCK_M
+    kvh = h // GROUP
+    offs_m = m_start + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    row_ok = offs_m < seq_len
+    rows_m = (loc + offs_m).to(tl.int64)
+    q = tl.load(
+        Q + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0
+    )
+    do = tl.load(
+        DO + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :], mask=row_ok[:, None], other=0.0
+    )
+    lse2 = tl.load(LSE2 + rows_m * s_dt + h * s_dh, mask=row_ok, other=0.0)
+    delta = tl.load(DELTA + rows_m * s_dt + h * s_dh, mask=row_ok, other=0.0)
+    dq = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+
+    lo = 0
+    if WINDOW >= 0:
+        lo = tl.maximum(m_start - WINDOW, 0) // BLOCK_N
+    end = (m_start + BLOCK_M - 1) // BLOCK_N + 1
+    args = (
+        K,
+        V,
+        REL,
+        DREL,
+        loc,
+        seq_len,
+        kvh,
+        h,
+        rows_m,
+        offs_m,
+        offs_d,
+        row_ok,
+        s_kt,
+        s_kh,
+        s_rt,
+        s_rh,
+        sm_scale,
+    )
+    if WINDOW >= 0 and WINDOW < EXTENT:
+        for t in range(lo, end):
+            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+    else:
+        # same split as the forward: [lo, w0) masked | [w0, a1) plain | [a1, end) masked
+        d0 = tl.maximum((m_start + 1) // BLOCK_N, lo)
+        w0 = lo
+        if WINDOW >= 0:
+            w0 = tl.minimum(tl.maximum(_cdiv_pos(m_start + BLOCK_M - 1 - WINDOW, BLOCK_N), lo), d0)
+            for t in range(lo, w0):
+                dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+        a1 = tl.minimum(tl.maximum(tl.maximum(m_start - EXTENT + 1, 0) // BLOCK_N, w0), d0)
+        for t in range(w0, a1):
+            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, True, BLOCK_N)
+        for t in range(a1, end):
+            dq = _bwd_dq_tile(dq, q, do, lse2, delta, t, *args, WINDOW, EXTENT, False, BLOCK_N)
+
+    dq = dq * sm_scale
+    tl.store(
+        DQ + rows_m[:, None] * s_qt + h * s_qh + offs_d[None, :],
+        dq.to(DQ.dtype.element_ty),
+        mask=row_ok[:, None],
+    )
+
+
+@triton.jit
+def _ink2_attn_bwd_dkv_kernel(
+    Q,
+    K,
+    V,
+    REL,
+    DO,
+    LSE2,
+    DELTA,
+    DK,
+    DV,
+    BLK_SEQ,
+    CU_BLK,
+    CU_SEQ,
+    num_seqs,
+    s_qt,
+    s_qh,
+    s_kt,
+    s_kh,
+    s_rt,
+    s_rh,
+    s_dt,
+    s_dh,
+    sm_scale,
+    WINDOW: tl.constexpr,
+    EXTENT: tl.constexpr,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    bid = tl.program_id(0)
+    kvh = tl.program_id(1)
+    seq = tl.load(BLK_SEQ + bid)
+    if seq >= num_seqs:
+        return
+    loc = tl.load(CU_SEQ + seq)
+    seq_len = tl.load(CU_SEQ + seq + 1) - loc
+    n_start = (bid - tl.load(CU_BLK + seq)) * BLOCK_N
+    offs_n = n_start + tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, HEAD_DIM)
+    kmask = offs_n < seq_len
+    rows_n = (loc + offs_n).to(tl.int64)
+    k = tl.load(
+        K + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :], mask=kmask[:, None], other=0.0
+    )
+    v = tl.load(
+        V + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :], mask=kmask[:, None], other=0.0
+    )
+    dk = tl.zeros([BLOCK_N, HEAD_DIM], tl.float32)
+    dv = tl.zeros([BLOCK_N, HEAD_DIM], tl.float32)
+
+    q_lo = n_start // BLOCK_M
+    last_row = seq_len - 1
+    if WINDOW >= 0:
+        last_row = tl.minimum(last_row, n_start + BLOCK_N - 1 + WINDOW)
+    q_hi = last_row // BLOCK_M
+    # query tiles in ascending order; on full layers the tiles that are entirely valid,
+    # entirely after the key block and at distance >= extent take the plain path:
+    # [q_lo, p0) masked | [p0, p1) plain | [p1, q_hi] masked.
+    p0 = q_hi + 1
+    p1 = q_hi + 1
+    if not (WINDOW >= 0 and WINDOW < EXTENT):
+        p0 = tl.minimum(
+            tl.maximum(_cdiv_pos(n_start + BLOCK_N - 1 + EXTENT, BLOCK_M), q_lo), q_hi + 1
+        )
+        p1 = tl.minimum(tl.maximum(seq_len // BLOCK_M, p0), q_hi + 1)
+        if WINDOW >= 0:
+            # every row of a plain tile must also see the whole key block
+            p1 = tl.minimum(p1, tl.maximum((n_start + WINDOW + 1) // BLOCK_M, p0))
+    args = (Q, DO, LSE2, DELTA, REL, loc, seq_len)
+    for g in range(GROUP):
+        h = kvh * GROUP + g
+        tail = (h, offs_n, offs_d, kmask, s_qt, s_qh, s_rt, s_rh, s_dt, s_dh, sm_scale)
+        for mt in range(q_lo, p0):
+            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, False, BLOCK_M)
+        for mt in range(p0, p1):
+            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, True, BLOCK_M)
+        for mt in range(p1, q_hi + 1):
+            dk, dv = _bwd_dkv_tile(dk, dv, k, v, mt, *args, *tail, WINDOW, EXTENT, False, BLOCK_M)
+
+    dk = dk * sm_scale
+    tl.store(
+        DK + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :],
+        dk.to(DK.dtype.element_ty),
+        mask=kmask[:, None],
+    )
+    tl.store(
+        DV + rows_n[:, None] * s_kt + kvh * s_kh + offs_d[None, :],
+        dv.to(DV.dtype.element_ty),
+        mask=kmask[:, None],
+    )
+
+
+# --------------------------------------------------------------------------------------
+# host side
+# --------------------------------------------------------------------------------------
+
+
+def _check_common(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, rel: torch.Tensor) -> None:
+    if q.ndim != 3 or k.ndim != 3 or v.shape != k.shape:
+        raise ValueError("expected q [T, Hq, D] and matching k/v [Tk, Hkv, D]")
+    if q.shape[-1] != k.shape[-1] or q.shape[-1] not in (16, 32, 64, 128, 256):
+        raise ValueError("head_dim must match and be a power of two in [16, 256]")
+    if q.shape[1] % k.shape[1]:
+        raise ValueError("query heads must be a multiple of KV heads")
+    if rel.ndim != 3 or rel.shape[:2] != q.shape[:2]:
+        raise ValueError("rel must be [T, Hq, extent]")
+    if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise TypeError("q/k/v must be bfloat16")
+    if rel.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("rel must be bfloat16 or float32")
+    for t in (q, k, v, rel):
+        if t.stride(-1) != 1:
+            raise ValueError("last dimension must be contiguous")
+        if not t.is_cuda:
+            raise RuntimeError("CUDA tensors required")
+
+
+def _aligned(t: torch.Tensor) -> torch.Tensor:
+    """Row strides and base pointer 16-element aligned, so every entry point hits the
+    same Triton specialisation (Triton keys compiled kernels on divisibility by 16)."""
+    ok = t.data_ptr() % 16 == 0 and all(st % 16 == 0 for st in t.stride()[:-1])
+    return t if ok else t.contiguous()
+
+
+def _window_arg(window: Optional[int]) -> int:
+    if window is None:
+        return -1
+    if window < 0:
+        raise ValueError("window must be >= 0 or None")
+    return int(window)
+
+
+def _block_table(
+    q_starts: torch.Tensor, q_lens: torch.Tensor, n_query_rows: int, block_m: int
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Per-program sequence id and the cumulative block count, without host sync.
+
+    A sequence whose queries cover positions [p0, p0 + n) owns the aligned blocks
+    p0 // BLOCK_M .. (p0 + n - 1) // BLOCK_M.  The grid uses the upper bound
+    rows // BLOCK_M + 2 * seqs; surplus programs see seq == num_seqs and exit.
+    """
+    num_seqs = q_lens.numel()
+    first = torch.div(q_starts, block_m, rounding_mode="floor")
+    last = torch.div(q_starts + q_lens - 1, block_m, rounding_mode="floor")
+    counts = torch.where(q_lens > 0, last - first + 1, torch.zeros_like(q_lens))
+    cu_blk = torch.zeros(num_seqs + 1, dtype=torch.int32, device=q_lens.device)
+    cu_blk[1:] = torch.cumsum(counts, 0)
+    grid = n_query_rows // block_m + 2 * num_seqs
+    ids = torch.arange(grid, dtype=torch.int32, device=q_lens.device)
+    blk_seq = torch.searchsorted(cu_blk[1:], ids, right=True).to(torch.int32)
+    return blk_seq, cu_blk, grid
+
+
+def _launch_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel: torch.Tensor,
+    q_locs: torch.Tensor,
+    q_starts: torch.Tensor,
+    q_lens: torch.Tensor,
+    kv_locs: torch.Tensor,
+    page_table: Optional[torch.Tensor],
+    page_size: int,
+    window: Optional[int],
+    scale: float,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    _check_common(q, k, v, rel)
+    q, k, v, rel = (_aligned(t) for t in (q, k, v, rel))
+    if out_dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError("out_dtype must be float32 or bfloat16")
+    tokens, q_heads, head_dim = q.shape
+    num_seqs = q_lens.numel()
+    dev = q.device
+    q_locs, q_starts, q_lens, kv_locs = (
+        t.to(device=dev, dtype=torch.int32).contiguous()
+        for t in (q_locs, q_starts, q_lens, kv_locs)
+    )
+    out = torch.empty((tokens, q_heads, head_dim), dtype=out_dtype, device=q.device)
+    lse = torch.empty((tokens, q_heads), dtype=torch.float32, device=q.device)
+    if tokens == 0 or num_seqs == 0:
+        return out, lse
+    blk_seq, cu_blk, grid = _block_table(q_starts, q_lens, tokens, BLOCK_M)
+    if page_table is None:
+        # contiguous K/V: one all-zero page per sequence, larger than any position
+        pt, pt_stride, page_size = (
+            torch.zeros(1, dtype=torch.int32, device=dev),
+            0,
+            _CONTIGUOUS_PAGE,
+        )
+    else:
+        if page_table.ndim != 2 or page_table.shape[0] != num_seqs:
+            raise ValueError("page_table must be [num_seqs, max_pages]")
+        pt = page_table.to(device=dev, dtype=torch.int32).contiguous()
+        pt_stride = pt.stride(0)
+    _ink2_attn_fwd_kernel[(grid, q_heads)](
+        q,
+        k,
+        v,
+        rel,
+        out,
+        lse,
+        blk_seq,
+        cu_blk,
+        q_locs,
+        q_starts,
+        q_lens,
+        kv_locs,
+        pt,
+        num_seqs,
+        pt_stride,
+        page_size,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        v.stride(0),
+        v.stride(1),
+        rel.stride(0),
+        rel.stride(1),
+        out.stride(0),
+        out.stride(1),
+        lse.stride(0),
+        lse.stride(1),
+        float(scale),
+        WINDOW=_window_arg(window),
+        EXTENT=rel.shape[-1],
+        GROUP=q_heads // k.shape[1],
+        HEAD_DIM=head_dim,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        OUT_BF16=out_dtype == torch.bfloat16,
+        num_warps=NUM_WARPS,
+        num_stages=NUM_STAGES,
+    )
+    return out, lse
+
+
+def _varlen_meta(cu_seqlens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    cu = cu_seqlens.to(dtype=torch.int32).contiguous()
+    locs = cu[:-1]
+    return locs, torch.zeros_like(locs), cu[1:] - locs
+
+
+class _Inkling2VarlenAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, rel, cu_seqlens, window, scale, out_dtype):
+        q, k, v, rel = (t.contiguous() for t in (q, k, v, rel))
+        if k.shape[0] != q.shape[0]:
+            raise ValueError("varlen attention needs one K/V row per query row")
+        locs, starts, lens = _varlen_meta(cu_seqlens)
+        out, lse = _launch_fwd(
+            q, k, v, rel, locs, starts, lens, locs, None, 1, window, scale, out_dtype
+        )
+        ctx.save_for_backward(q, k, v, rel, out, lse, cu_seqlens)
+        ctx.window = window
+        ctx.scale = scale
+        return out, lse
+
+    @staticmethod
+    def backward(ctx, grad_out, grad_lse):
+        q, k, v, rel, out, lse, cu_seqlens = ctx.saved_tensors
+        tokens, q_heads, head_dim = q.shape
+        do = torch.zeros_like(q) if grad_out is None else grad_out.to(q.dtype).contiguous()
+        delta = (do.float() * out.float()).sum(-1)
+        if grad_lse is not None:
+            delta = delta - grad_lse.float()
+        delta = delta.contiguous()
+        lse2 = (lse * _LOG2E).contiguous()
+        dq = torch.empty_like(q)
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        drel = torch.zeros_like(rel)
+        locs, starts, lens = _varlen_meta(cu_seqlens)
+        cu = cu_seqlens.to(dtype=torch.int32).contiguous()
+        # The dk/dv grid reuses the query-block table, so key blocks are BWD_BLOCK_M wide.
+        assert BWD_BLOCK_M == BWD_BLOCK_N
+        blk_seq, cu_blk, grid = _block_table(starts, lens, tokens, BWD_BLOCK_M)
+        common = dict(
+            WINDOW=_window_arg(ctx.window),
+            EXTENT=rel.shape[-1],
+            GROUP=q_heads // k.shape[1],
+            HEAD_DIM=head_dim,
+            BLOCK_M=BWD_BLOCK_M,
+            BLOCK_N=BWD_BLOCK_N,
+            num_warps=BWD_NUM_WARPS,
+            num_stages=BWD_NUM_STAGES,
+        )
+        strides = (
+            q.stride(0),
+            q.stride(1),
+            k.stride(0),
+            k.stride(1),
+            rel.stride(0),
+            rel.stride(1),
+            lse.stride(0),
+            lse.stride(1),
+            float(ctx.scale),
+        )
+        _ink2_attn_bwd_dq_kernel[(grid, q_heads)](
+            q,
+            k,
+            v,
+            rel,
+            do,
+            lse2,
+            delta,
+            dq,
+            drel,
+            blk_seq,
+            cu_blk,
+            cu,
+            lens.numel(),
+            *strides,
+            **common,
+        )
+        _ink2_attn_bwd_dkv_kernel[(grid, k.shape[1])](
+            q,
+            k,
+            v,
+            rel,
+            do,
+            lse2,
+            delta,
+            dk,
+            dv,
+            blk_seq,
+            cu_blk,
+            cu,
+            lens.numel(),
+            *strides,
+            **common,
+        )
+        return dq, dk, dv, drel, None, None, None, None
+
+
+def _scale(head_dim: int, scale: Optional[float]) -> float:
+    return float(scale) if scale is not None else 1.0 / math.sqrt(head_dim)
+
+
+def inkling2_attention_varlen(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    *,
+    window: Optional[int],
+    scale: Optional[float] = None,
+    out_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed training layout (differentiable in q, k, v, rel and through lse).
+
+    q [T, Hq, D], k/v [T, Hkv, D] (bf16), rel [T, Hq, extent]; documents are the
+    ranges ``cu_seqlens[i]:cu_seqlens[i + 1]`` and positions restart at 0 in each.
+    ``window`` is the largest allowed ``pos_q - pos_k`` (Miles ``sliding_window - 1``)
+    or ``None`` for full causal attention.  Returns ``(out [T, Hq, D] out_dtype,
+    lse [T, Hq] fp32 natural log)``.
+    """
+    return _Inkling2VarlenAttention.apply(
+        q, k, v, rel, cu_seqlens, window, _scale(q.shape[-1], scale), out_dtype
+    )
+
+
+def inkling2_attention_chunk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rel: torch.Tensor,
+    cu_q: torch.Tensor,
+    q_start_positions: torch.Tensor,
+    kv_starts: torch.Tensor,
+    *,
+    window: Optional[int],
+    scale: Optional[float] = None,
+    out_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked prefill over contiguous K/V (forward only).
+
+    Sequence ``i`` has queries ``q[cu_q[i]:cu_q[i + 1]]`` at document positions
+    ``q_start_positions[i] + j``; its K/V for positions ``0 .. q_start + n - 1``
+    (history and the new chunk) are the rows ``kv_starts[i] + pos`` of ``k``/``v``.
+    """
+    cu = cu_q.to(dtype=torch.int32)
+    return _launch_fwd(
+        q,
+        k,
+        v,
+        rel,
+        cu[:-1],
+        q_start_positions,
+        cu[1:] - cu[:-1],
+        kv_starts,
+        None,
+        1,
+        window,
+        _scale(q.shape[-1], scale),
+        out_dtype,
+    )
+
+
+def inkling2_attention_paged(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    rel: torch.Tensor,
+    cu_q: torch.Tensor,
+    q_start_positions: torch.Tensor,
+    page_table: torch.Tensor,
+    *,
+    page_size: int,
+    window: Optional[int],
+    scale: Optional[float] = None,
+    out_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode / prefill over a paged KV cache (forward only).
+
+    ``k_cache``/``v_cache`` are [num_slots, Hkv, D]; position ``pos`` of sequence ``i``
+    lives in slot ``page_table[i, pos // page_size] * page_size + pos % page_size``.
+    The cache must already hold K/V for every position up to the last query.
+    """
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    cu = cu_q.to(dtype=torch.int32)
+    return _launch_fwd(
+        q,
+        k_cache,
+        v_cache,
+        rel,
+        cu[:-1],
+        q_start_positions,
+        cu[1:] - cu[:-1],
+        torch.zeros_like(cu[:-1]),
+        page_table,
+        page_size,
+        window,
+        _scale(q.shape[-1], scale),
+        out_dtype,
+    )
+
+
+__all__ = [
+    "BLOCK_M",
+    "BLOCK_N",
+    "inkling2_attention_chunk",
+    "inkling2_attention_paged",
+    "inkling2_attention_varlen",
+]
