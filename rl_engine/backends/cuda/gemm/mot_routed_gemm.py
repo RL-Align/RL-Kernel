@@ -91,12 +91,12 @@ class _MotRoutedGemmFn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_y):
         x_und, x_gen, uw, gw, und, gen, ub, gb, a, b, hidden = ctx.saved_tensors
-        if det_gemm_backend() != ctx.backend:
-            raise RuntimeError("mot_routed_gemm requires the same GEMM backend in backward")
         need_x, need_uw, need_gw, _, _, need_ub, need_gb, need_a, need_b, _, _ = (
             ctx.needs_input_grad
         )
         with torch.cuda.device(x_gen.device), torch.autocast("cuda", enabled=False):
+            if det_gemm_backend() != ctx.backend:
+                raise RuntimeError("mot_routed_gemm requires the same GEMM backend in backward")
             _configure_strict_backend(ctx.backend)
             grad_y = grad_y.to(x_gen.dtype).contiguous()
             g_und = grad_y.index_select(0, und).contiguous()
@@ -132,7 +132,8 @@ class _MotRoutedGemmFn(torch.autograd.Function):
             if ctx.backend == "cublaslt_nosplitk":
                 _assert_split_k_disabled()
 
-        kernel_id = det_gemm_backend_id()
+            kernel_id = det_gemm_backend_id()
+
         if (need_ub and und.numel()) or (need_gb and gen.numel()):
             kernel_id += "+rl_engine._C.reduce_rows_fp32_left_fold"
         record_backward(
