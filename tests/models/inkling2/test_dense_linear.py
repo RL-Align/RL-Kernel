@@ -168,3 +168,19 @@ def test_concat_matches_separate_forward_and_is_deterministic():
     for i, (dw, w) in enumerate(zip(first[1:], ws, strict=True)):
         ref = (i + 1) * x.double().sum(0).expand(w.shape[0], -1)
         assert ((dw.double() - ref).norm() / ref.norm()).item() < 8e-3
+
+
+@pytest.mark.parametrize("name,k,n,out", SHAPES, ids=IDS)
+def test_linear_ops_equal_fp32_gemm_then_cast(name, k, n, out):
+    """FAST_LINEAR_OPS (cast in the epilogue) == fast_gemm_fp32(...).to(dtype)."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("bitwise across tile widths is an SM100 property")
+    ops = dl.FAST_LINEAR_OPS
+    x, w = _make(k, n, 513, seed=17)
+    grad = torch.randn(513, n, device=DEV).to(out)
+    assert torch.equal(ops.forward(x, w, out), dl.fast_gemm_fp32(x, w.t()).to(out))
+    assert torch.equal(ops.input_grad(grad, w, BF16), dl.fast_gemm_fp32(grad, w).to(BF16))
+    assert torch.equal(ops.weight_grad(grad, x, BF16), dl.fast_gemm_fp32(grad.t(), x).to(BF16))
+    big = torch.randn(5000, n, device=DEV).to(out)
+    xb, _ = _make(k, n, 5000, seed=18)
+    assert torch.equal(ops.weight_grad(big, xb, BF16), dl.fast_gemm_fp32(big.t(), xb).to(BF16))

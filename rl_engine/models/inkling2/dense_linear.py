@@ -27,6 +27,10 @@ import torch
 
 from rl_engine.backends.shared.triton.moe import inkling2_moe as _k
 
+FAST_LINEAR_KERNEL_ID = (
+    "rl_engine.triton.inkling2_rowwise_tc_gemm"
+    "[bf16-mma,fp32-acc,bm128-bk64,no-split-k;dw=row-chunks-in-order;cast-in-epilogue]"
+)
 FAST_GEMM_KERNEL_ID = (
     "rl_engine.triton.inkling2_rowwise_tc_gemm"
     "[bf16-mma,fp32-acc,bm128-bk64,no-split-k;dw=row-chunks-in-order]"
@@ -226,3 +230,41 @@ def fast_linear_concat(
     lead = x.shape[:-1]
     outs = _FastLinearConcatFunction.apply(x.reshape(-1, x.shape[-1]), out_dtype, *weights)
     return tuple(o.reshape(*lead, o.shape[-1]) for o in outs)
+
+
+class FastLinearOps:
+    """The three ``det_linear`` products with the cast done in the kernel epilogue.
+
+    For the strict model's GEMM registry (``register_gemm_backend(..., linear=
+    FAST_LINEAR_OPS)``): ``forward(x, w, out_dtype)``, ``input_grad(grad, w,
+    dtype)`` and ``weight_grad(grad, x, dtype)`` return the result already in the
+    requested dtype.  Each is one FP32 accumulation rounded once, the same values
+    as ``fast_gemm_fp32(...).to(dtype)`` (bitwise on SM100, where the tile shape
+    does not change bits), without the FP32 round trip through memory.
+    """
+
+    kernel_id = FAST_LINEAR_KERNEL_ID
+
+    @staticmethod
+    def forward(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        lead = x.shape[:-1]
+        out = _forward(x.reshape(-1, x.shape[-1]), weight, out_dtype)
+        return out.reshape(*lead, weight.shape[0])
+
+    @staticmethod
+    def input_grad(grad: torch.Tensor, weight: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        lead = grad.shape[:-1]
+        g = grad.reshape(-1, grad.shape[-1])
+        if g.dtype not in (torch.float32, weight.dtype):
+            g = g.float()
+        return _input_grad(g, weight, dtype).reshape(*lead, weight.shape[1])
+
+    @staticmethod
+    def weight_grad(grad: torch.Tensor, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        g = grad.reshape(-1, grad.shape[-1])
+        if g.dtype not in (torch.float32, x.dtype):
+            g = g.float()
+        return _weight_grad(g, x.reshape(-1, x.shape[-1]), dtype)
+
+
+FAST_LINEAR_OPS = FastLinearOps()
