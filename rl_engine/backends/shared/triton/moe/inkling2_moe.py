@@ -58,6 +58,7 @@ BLOCK_N = 256
 # FP32 output (the router forward, N = 128) does not fit BLOCK_N=256 in SM90
 # shared memory.  Both use BLOCK_N=128, chosen by dtype, never by row count.
 SPLIT_BLOCK_N = 128
+MIN_BLOCK_N = 32  # narrow outputs: next power of two >= N, at least this
 BLOCK_K = 64
 GROUP_M = 8
 GEMM_NUM_WARPS = 4
@@ -89,7 +90,7 @@ ARITHMETIC_CONTRACT = (
     "gate_up=round-bf16,act-fp32(aten-op-order);"
     f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R},"
     f"dense-chunks>={DENSE_CHUNK_ROWS}rows-to-{DENSE_TARGET_PROGRAMS}programs-in-order;"
-    "fp32-out-or-split=bn128;split=presplit-hi-mid-lo,lo-mid-hi-order;"
+    "fp32-out-or-split=bn128;narrow-n=bn-next-pow2>=32;split=presplit-hi-mid-lo,lo-mid-hi-order;"
     "sm90=warps8,gather-via-index_select"
 )
 
@@ -107,6 +108,13 @@ def _num_sms(device_index: int) -> int:
 @functools.lru_cache(maxsize=None)
 def _arch_major(device_index: int) -> int:
     return torch.cuda.get_device_capability(device_index)[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _device_info(device_index: int) -> tuple[bool, int, int]:
+    """(SM100 path, SM count, GEMM warps) of one device; looked up once."""
+    sm100 = _arch_major(device_index) >= 10
+    return sm100, _num_sms(device_index), GEMM_NUM_WARPS if sm100 else SM90_NUM_WARPS
 
 
 def _is_sm100(device: torch.device) -> bool:
@@ -551,6 +559,29 @@ def block_schedule(expert_offsets: torch.Tensor, num_rows: int) -> torch.Tensor:
     return sched
 
 
+def _block_n(n_size: int, narrow_dtype: bool) -> int:
+    """Output tile width: a property of the weight (N) and dtype, never of the rows.
+
+    BLOCK_N (or SPLIT_BLOCK_N for FP32 output / the hi/mid/lo split), shrunk to
+    the smallest power of two >= N, at least MIN_BLOCK_N, for narrow layers
+    (the sink projection, N = 24, would otherwise waste 90% of a 256 tile).
+    """
+    block_n = SPLIT_BLOCK_N if narrow_dtype else BLOCK_N
+    return max(MIN_BLOCK_N, min(block_n, triton.next_power_of_2(n_size)))
+
+
+def _gemm_stages(block_n: int, sm100: bool = True, fp32_out: bool = False) -> int:
+    # Narrower B tiles leave shared memory for a deeper TMA pipeline (stages
+    # never change the arithmetic, only how far loads run ahead).  FP32 output
+    # with an unaligned row stride, and SM90 at 128, need a larger epilogue
+    # buffer (262 KB at 6 stages), so they keep 4.
+    if block_n >= BLOCK_N or fp32_out:
+        return GEMM_NUM_STAGES
+    if block_n >= 128:
+        return 6 if sm100 else GEMM_NUM_STAGES
+    return 8
+
+
 def _schedule_blocks(schedule: torch.Tensor) -> int:
     return (schedule.numel() - 1) // 3
 
@@ -564,6 +595,7 @@ def grouped_gemm(
     weight_layout: str = "nk",
     row_index: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    _trusted: bool = False,
 ) -> torch.Tensor:
     """Grouped GEMM over expert row blocks.
 
@@ -576,42 +608,41 @@ def grouped_gemm(
     A float32 ``x`` against BF16/FP16 weights uses the hi/mid/lo split.
     """
     _require_triton()
-    if weight.ndim != 3 or not weight.is_contiguous() or not _tma_rows(x):
+    if not _trusted and (weight.ndim != 3 or not weight.is_contiguous() or not _tma_rows(x)):
         raise ValueError("grouped_gemm needs a TMA-ready 2-D x and a contiguous 3-D weight")
     split = x.dtype == torch.float32 and weight.dtype != torch.float32
     out_dtype = out_dtype or weight.dtype
-    block_n = SPLIT_BLOCK_N if split or out_dtype == torch.float32 else BLOCK_N
     if weight_layout == "nk":
         _, n_size, k_size = weight.shape
-        w_block = [1, block_n, BLOCK_K]
     elif weight_layout == "kn":
         _, k_size, n_size = weight.shape
-        w_block = [1, BLOCK_K, block_n]
     else:
         raise ValueError(f"unknown weight_layout {weight_layout!r}")
+    block_n = _block_n(n_size, split or out_dtype == torch.float32)
+    w_block = [1, block_n, BLOCK_K] if weight_layout == "nk" else [1, BLOCK_K, block_n]
     if x.shape[1] != k_size:
         raise ValueError("x width does not match the weight reduction dimension")
     if not split and x.dtype != weight.dtype:
         raise TypeError("grouped_gemm operands must share dtype (or FP32 x with BF16 W)")
-    out = torch.empty((num_rows, n_size), device=x.device, dtype=out_dtype)
+    device = x.device
+    out = torch.empty((num_rows, n_size), device=device, dtype=out_dtype)
     if num_rows == 0:
         return out
     dense = schedule is None
-    sm100 = _is_sm100(x.device)
+    sm100, num_sms, warps = _device_info(device.index or 0)
     if row_index is not None and not sm100:
         x = x.index_select(0, row_index)
         row_index = None
     if split and row_index is not None:
         raise ValueError("the hi/mid/lo split path takes rows in order (no gather)")
     pieces = split3(x) if split else (x,)
-    _bind_cuda_context(x.device)
+    _bind_cuda_context(device)
     if row_index is not None:
         x_descs = [TensorDescriptor.from_tensor(x, [1, BLOCK_K])]
     else:
         x_descs = [TensorDescriptor.from_tensor(p, [BLOCK_M, BLOCK_K]) for p in pieces]
     x_descs += [x_descs[0]] * (3 - len(x_descs))
     w_desc = TensorDescriptor.from_tensor(weight, w_block)
-    num_sms = _num_sms(x.device.index or 0)
     _grouped_gemm_kernel[(num_sms,)](
         *x_descs,
         row_index if row_index is not None else out,
@@ -633,8 +664,10 @@ def grouped_gemm(
         BLOCK_N=block_n,
         BLOCK_K=BLOCK_K,
         GROUP_M=GROUP_M,
-        num_warps=_num_warps(x.device, GEMM_NUM_WARPS),
-        num_stages=SPLIT_NUM_STAGES if split else GEMM_NUM_STAGES,
+        num_warps=warps,
+        num_stages=(
+            SPLIT_NUM_STAGES if split else _gemm_stages(block_n, sm100, out_dtype == torch.float32)
+        ),
     )
     return out
 

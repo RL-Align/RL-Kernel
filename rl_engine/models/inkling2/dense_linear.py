@@ -61,7 +61,9 @@ def _forward(x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype) -> t
         k_pad = w.stride(0)
         w = torch.nn.functional.pad(weight, (0, k_pad - weight.shape[1])).contiguous()
         x = torch.nn.functional.pad(x, (0, k_pad - x.shape[1]))
-    return _k.grouped_gemm(_tma_ready(x), w.unsqueeze(0), None, x.shape[0], out_dtype=out_dtype)
+    return _k.grouped_gemm(
+        _tma_ready(x), w.unsqueeze(0), None, x.shape[0], out_dtype=out_dtype, _trusted=True
+    )
 
 
 def _input_grad(grad: torch.Tensor, weight: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -128,7 +130,11 @@ def fast_linear(
     if weight.shape[0] == 0:
         raise ValueError("fast_linear needs at least one output feature")
     lead = x.shape[:-1]
-    out = _FastLinearFunction.apply(x.reshape(-1, x.shape[-1]), weight, out_dtype)
+    x2 = x.reshape(-1, x.shape[-1])
+    if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
+        out = _FastLinearFunction.apply(x2, weight, out_dtype)
+    else:  # inference: skip the autograd wrapper (same kernels, same bits)
+        out = _forward(x2, weight, out_dtype)
     return out.reshape(*lead, weight.shape[0])
 
 
