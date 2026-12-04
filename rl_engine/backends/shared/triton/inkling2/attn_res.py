@@ -151,38 +151,31 @@ def _store_rows(ptr, xm, xt, qi, qmask, stride, row_off, H, M: tl.constexpr, TL:
 
 
 @triton.jit
-def _pick4(j: tl.constexpr, P0, P1, P2, P3):
-    p = P0
-    if j == 1:
-        p = P1
-    if j == 2:
-        p = P2
-    if j == 3:
-        p = P3
-    return p
-
-
-@triton.jit
 def _gather_rows(
-    P0, P1, P2, P3, SCALE, qi, NQ: tl.constexpr, H,
+    P, O1, O2, O3, SCALE, qi, NQ: tl.constexpr, H,
     QP: tl.constexpr, M: tl.constexpr, TL: tl.constexpr, TLS: tl.constexpr,
 ):  # fmt: skip
-    """``[QP, M]`` / ``[QP, TLS]`` FP32 tiles of ``P_j.float() * SCALE`` for j < NQ.
+    """``[QP, M]`` / ``[QP, TLS]`` FP32 tiles of ``row_j.float() * SCALE`` for j < NQ.
 
-    With SCALE = fp32(H**-0.5) this is the reference's ``query.float() * scale``
-    (one FP32 multiply); with SCALE = 1.0 it is an exact ``weight.float()``.
+    Row j starts ``O_j`` elements after ``P`` (``O_0 = 0``), so the tile is one
+    2D load. With SCALE = fp32(H**-0.5) this is the reference's
+    ``query.float() * scale`` (one FP32 multiply); with SCALE = 1.0 it is an
+    exact ``weight.float()``.
     """
+    off = tl.zeros([QP], dtype=tl.int64)
+    off = tl.where(qi == 1, O1, off)
+    off = tl.where(qi == 2, O2, off)
+    off = tl.where(qi == 3, O3, off)
+    qmask = qi < NQ
     cm = tl.arange(0, M)
-    xm = tl.zeros([QP, M], dtype=tl.float32)
-    xt = tl.zeros([QP, TLS], dtype=tl.float32)
-    for j in tl.static_range(NQ):
-        p = _pick4(j, P0, P1, P2, P3)
-        rm = tl.load(p + cm).to(tl.float32) * SCALE
-        xm = tl.where(qi[:, None] == j, rm[None, :], xm)
-        if TL > 0:
-            ct = M + tl.arange(0, TL)
-            rt = tl.load(p + ct, mask=ct < H, other=0.0).to(tl.float32) * SCALE
-            xt = tl.where(qi[:, None] == j, rt[None, :], xt)
+    xm = tl.load(P + off[:, None] + cm[None, :], mask=qmask[:, None], other=0.0)
+    xm = xm.to(tl.float32) * SCALE
+    if TL > 0:
+        ct = M + tl.arange(0, TL)
+        m2 = qmask[:, None] & (ct < H)[None, :]
+        xt = tl.load(P + off[:, None] + ct[None, :], mask=m2, other=0.0).to(tl.float32) * SCALE
+    else:
+        xt = tl.zeros([QP, TLS], dtype=tl.float32)
     return xm, xt
 
 
@@ -394,6 +387,8 @@ def _mix(
     return om, ot
 
 
+# Kernel argument groups ``Q0, Q1, Q2, Q3`` / ``W0, W1, W2, W3`` are
+# (base pointer, element offset of row 1, of row 2, of row 3); see ``_row_args``.
 @triton.jit
 def _attn_res_fwd_kernel(
     S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, S12, S13, S14, S15,
@@ -800,8 +795,25 @@ def _qscale(hidden: int) -> float:
     return float(torch.tensor(hidden**-0.5, dtype=torch.float32))
 
 
-def _pad4(tensors: Sequence[torch.Tensor]) -> list[torch.Tensor]:
-    return list(tensors) + [tensors[0]] * (MAX_QUERIES - len(tensors))
+def _row_args(tensors: Sequence[torch.Tensor]) -> list:
+    """Kernel arguments for up to 4 ``[H]`` rows: base tensor + 3 element offsets.
+
+    Rows of one dtype are addressed in place through their element distance
+    from the first row (fixed per call, so CUDA graphs replay them). Rows of
+    mixed dtype or misaligned storage are stacked as FP32 (exact) instead.
+    """
+    base = tensors[0]
+    size = base.element_size()
+    offsets = []
+    for t in tensors:
+        distance = t.data_ptr() - base.data_ptr()
+        if t.dtype != base.dtype or distance % size:
+            stacked = torch.stack([x.float() for x in tensors])
+            hidden = stacked.shape[1]
+            return [stacked, *[j * hidden for j in range(1, MAX_QUERIES)]]
+        offsets.append(distance // size)
+    offsets += [0] * (MAX_QUERIES - len(offsets))
+    return [base, *offsets[1:]]
 
 
 def attn_res_forward(
@@ -824,8 +836,8 @@ def attn_res_forward(
         _attn_res_fwd_kernel[(tokens,)](
             *_pad(sources),
             addend if addend is not None else first,
-            *_pad4(queries),
-            *_pad4(ws),
+            *_row_args(queries),
+            *_row_args(ws),
             _qscale(hidden),
             out,
             tokens,
@@ -887,8 +899,8 @@ class _AttnResFunction(torch.autograd.Function):
         cfg = _cfg(hidden, n, nq)
         inv_h = inv_hidden(hidden)
         add = addend if addend is not None else first
-        qs4 = _pad4(queries)
-        ws4 = _pad4(norm_weights if norm_weights is not None else queries)
+        qs4 = _row_args(queries)
+        ws4 = _row_args(norm_weights if norm_weights is not None else queries)
         grad_out = grad_out.contiguous()
         d_w: list[torch.Tensor | None] = [None] * nq
         if ctx.normalize:

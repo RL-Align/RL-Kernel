@@ -700,3 +700,27 @@ def test_o3_fused_ops_capture_in_cuda_graph():
     torch.cuda.synchronize()
     for a, b in zip(captured, eager, strict=True):
         assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("layout", ["param_views", "mixed_dtype"])
+def test_attn_res_query_layouts(layout):
+    srcs, _, add = _attn_res_inputs(4, 129, True, seed=24)
+    g = torch.Generator(device="cuda").manual_seed(25)
+    if layout == "param_views":
+        # Strict model: lw.attn_query[i] are rows of one [3, H] parameter.
+        param = torch.randn(3, HIDDEN, device=_dev(), generator=g)
+        queries = [param[i] for i in range(3)]
+    else:
+        queries = [
+            torch.randn(HIDDEN, device=_dev(), generator=g).bfloat16(),
+            torch.randn(HIDDEN, device=_dev(), generator=g),
+        ]
+    weights = [torch.randn(HIDDEN, device=_dev(), generator=g) for _ in queries]
+    outs = block_attention_residual_multi_strict(srcs[:-1], srcs[-1], queries, partial_addend=add)
+    normed = block_attention_residual_multi_strict(
+        srcs[:-1], srcs[-1], queries, partial_addend=add, rmsnorm=True, rmsnorm_weights=weights
+    )
+    for q, w, out, y in zip(queries, weights, outs, normed, strict=True):
+        single = block_attention_residual_strict(srcs[:-1], srcs[-1], q, partial_addend=add)
+        assert torch.equal(out, single)
+        assert torch.equal(y, _tree_norm(single, w))
