@@ -21,8 +21,10 @@ variables:
 
 ``PYTHONPATH`` must hold the RL-Kernel root and :data:`BOOTSTRAP_DIR`, whose
 ``sitecustomize`` makes Miles' ``--titan-model-name inkling2`` resolve to the
-RL-Kernel package. Miles forwards ``PYTHONPATH`` to its Ray workers, and the
-other variables reach them through the Ray head started from the same shell.
+RL-Kernel package, copies the ``RL_KERNEL_INKLING2_*`` variables into each Miles
+Ray job's runtime_env (Miles forwards ``PYTHONPATH`` itself), and, when the
+checkout has the strict SGLang package, sets SGLang's
+``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it.
 """
 
 import os
