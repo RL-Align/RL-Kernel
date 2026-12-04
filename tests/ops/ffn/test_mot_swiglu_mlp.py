@@ -2,12 +2,14 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import argparse
+import importlib
 import json
 import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -143,6 +145,18 @@ def test_public_cuda_operator_and_registry_reject_cpu(small_operands):
         mot_swiglu_mlp(*small_operands, torch.tensor([0]), torch.tensor([1, 2]))
     with pytest.raises(RuntimeError, match="No functional backend.*mot_swiglu_mlp"):
         KernelRegistry().get_op("mot_swiglu_mlp", "cpu")
+
+
+def test_split_k_guard_refuses_to_run_if_permission_stays_enabled(monkeypatch):
+    mlp = importlib.import_module("rl_engine.backends.cuda.ffn.mot_swiglu_mlp")
+    monkeypatch.setattr(mlp, "DetGemmOp", object)
+    monkeypatch.setattr(
+        torch.backends.cuda,
+        "matmul",
+        SimpleNamespace(allow_bf16_reduced_precision_reduction_split_k=True),
+    )
+    with pytest.raises(RuntimeError, match="requires BF16 Split-K disabled"):
+        mlp._prepare_gemm("cublaslt_nosplitk")
 
 
 def test_fp64_reference_forward_and_vjp():
@@ -287,9 +301,11 @@ def test_bagel_batch_and_packing_invariance(bagel_weights):
     for tokens in (17, 1024):
         for perm in (rows[:tokens], torch.randperm(tokens, device=x.device, generator=generator)):
             unpack = perm.argsort()
-            actual = _forward_dx(x[perm], bagel_weights, (rows[:0], unpack), dy[perm])
-            for lhs, rhs in zip(actual, expected, strict=True):
+            actual = _forward_dx(x[perm], bagel_weights, (rows[:0], rows[:tokens]), dy[perm])
+            routed = _forward_dx(x[:tokens], bagel_weights, (rows[:0], perm), dy[:tokens])
+            for lhs, reordered, rhs in zip(actual, routed, expected, strict=True):
                 _assert_same_bits(lhs[unpack[:2]], rhs)
+                _assert_same_bits(reordered[:2], rhs)
 
 
 @pytest.mark.cuda_only
