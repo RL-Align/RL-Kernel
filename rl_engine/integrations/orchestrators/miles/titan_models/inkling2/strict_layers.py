@@ -67,6 +67,7 @@ class _Strict:
     attention_name = "reference"
     moe_backend = "reference"
     moe_triton: Any = None
+    model: Any = None
     arith = "v1"
 
 
@@ -85,6 +86,10 @@ def strict_available() -> bool:
         _Strict.pkg = _Strict.ops = _Strict.layout = _Strict.moe = None
         return False
     return True
+
+
+def _qualname(fn) -> str:
+    return f"{fn.__module__}.{fn.__name__}"
 
 
 def _bf16(weight: torch.Tensor) -> torch.Tensor:
@@ -233,9 +238,7 @@ class StrictAttention(Inkling2Attention):
             # v2's Triton attention reads cu_seqlens from the layout; fresh K/V (no paged cache)
             **({"layout": layout, "fresh_kv": True} if _Strict.arith == "v2" else {}),
         )
-        from rl_engine.models.inkling2.sink_gate import apply_attention_sink_gate
-
-        gated = apply_attention_sink_gate(context, lse, sinks, gate)
+        gated = _Strict.model.apply_attention_sink_gate(context, lse, sinks, gate)
         return ops.det_linear(gated.reshape(n, -1).to(q_in.dtype), _bf16(self.wo_ud.weight))
 
 
@@ -415,17 +418,17 @@ def bind_layers(model, hf_config, *, backends: dict) -> dict[str, str]:
         for native_cls, strict_cls, _ in _SWAPS:
             if type(module) is native_cls:
                 module.__class__ = strict_cls
-    from rl_engine.models.inkling2.attn_res_mix import block_attention_residual
-
-    miles_model.block_attn_res = block_attention_residual
+    # the exact functions forward_full calls (the fused *_strict drop-ins in newer packages)
+    _Strict.model = importlib.import_module(STRICT_PACKAGE + ".model")
+    miles_model.block_attn_res = _Strict.model.block_attention_residual
     ids = {
         "norm": "rl_engine.strict.ops.rmsnorm",
-        "attn_res": "rl_engine.attn_res_mix.block_attention_residual",
+        "attn_res": _qualname(_Strict.model.block_attention_residual),
         "dense_linear": gemm,
         "short_conv": "rl_engine.strict.ops.short_conv",
         "l2_clip": "rl_engine.strict.ops.l2_clip",
         "attention": _Strict.attention.kernel_id,
-        "sink_gate": "rl_engine.sink_gate.apply_attention_sink_gate",
+        "sink_gate": _qualname(_Strict.model.apply_attention_sink_gate),
         "message_controller": "rl_engine.strict.ops.message_controller",
         "router": f"rl_engine.strict.ops.route[{gemm}]",
         "experts": experts,
