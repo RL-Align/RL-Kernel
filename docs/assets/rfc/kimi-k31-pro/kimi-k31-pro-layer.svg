@@ -16,7 +16,7 @@
 .line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
 .dash{fill:none;stroke:#87a693;stroke-width:1.6;stroke-dasharray:7 6}
 ]]></style><marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker></defs>
-<rect class="white" x="0" y="0" width="1600" height="1300" rx="0" />
+<rect fill="#ffffff" x="0" y="0" width="1600" height="1300" rx="0" />
 <text class="title" x="72" y="60" text-anchor="start">Kimi-K3.1-Pro — one decoder layer / numerical boundaries</text>
 <text class="subtitle" x="72" y="89" text-anchor="start">Attention variants are disjoint by layer. Shared MoE/FFN and AttnRes boundaries require independent qualification.</text>
 <rect class="dashbox" x="570" y="135" width="460" height="78" rx="12" />
