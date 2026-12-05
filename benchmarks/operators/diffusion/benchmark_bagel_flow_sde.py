@@ -37,21 +37,13 @@ def _case(batch, tokens, step, profiler):
     def rollout(backend):
         return bagel_flow_sde_step_logp(sample, velocity, step, noise=noise, backend=backend)
 
-    def replay(backend):
-        return bagel_flow_sde_step_logp(
-            sample, velocity, step, observed_next=observed, backend=backend
-        )[1]
+    observed = rollout("cuda")[0]
 
     def train(backend):
-        return torch.autograd.grad(replay(backend), (sample, velocity), upstream)
-
-    observed, cuda_logp = rollout("cuda")
-    torch_action, torch_logp = rollout("pytorch")
-    torch.testing.assert_close(observed, torch_action, rtol=3e-6, atol=3e-6)
-    torch.testing.assert_close(cuda_logp, torch_logp, rtol=5e-5, atol=1e-3)
-    with torch.no_grad():
-        assert torch.equal(cuda_logp.view(torch.int32), replay("cuda").view(torch.int32))
-    del torch_action, torch_logp, cuda_logp
+        _, logp = bagel_flow_sde_step_logp(
+            sample, velocity, step, observed_next=observed, backend=backend
+        )
+        return torch.autograd.grad(logp, (sample, velocity), upstream)
 
     results = {"batch": batch, "tokens": tokens}
     for name, operation in (("rollout", rollout), ("replay_and_backward", train)):

@@ -19,12 +19,7 @@ def bagel_shifted_schedule(num_timesteps: int, timestep_shift: float) -> torch.T
     """Build the N-point grid on CPU in FP64, and store it as FP32."""
     if type(num_timesteps) is not int or num_timesteps < 2:
         raise ValueError("num_timesteps must be an integer of at least two")
-    if (
-        isinstance(timestep_shift, bool)
-        or not isinstance(timestep_shift, (int, float))
-        or not math.isfinite(timestep_shift)
-        or timestep_shift <= 0.0
-    ):
+    if not 0.0 < timestep_shift < math.inf:
         raise ValueError("timestep_shift must be positive and finite")
     grid = torch.linspace(1.0, 0.0, num_timesteps, dtype=torch.float64, device="cpu")
     weighted = timestep_shift * grid
@@ -45,8 +40,6 @@ def bagel_flow_sde_step_logp(
     backend: str = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample with explicit noise or score a recorded action and return per-request logp."""
-    if not isinstance(step, BagelSDEStep):
-        raise TypeError("step must be a BagelSDEStep")
     if backend not in ("auto", "cuda", "pytorch"):
         raise ValueError(f"unsupported BAGEL SDE backend: {backend!r}")
     if sample.device.type not in ("cpu", "cuda") or (

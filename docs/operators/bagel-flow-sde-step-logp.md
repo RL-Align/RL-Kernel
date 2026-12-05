@@ -63,6 +63,6 @@ python tools/validation/operators/check_operator.py --op bagel_flow_sde_step_log
 RL_KERNEL_LOG_STREAM=stderr python -m benchmarks.operators.diffusion.benchmark_bagel_flow_sde
 ```
 
-The operator CLI checks sampling and padded replay, including actions, logp,
-and gradients. The benchmark reports median eager latency and extra allocated
-VRAM for matched CUDA and PyTorch inputs.
+The operator CLI checks logp and its gradients on padded replay. Pytest also
+checks sampled actions and bitwise invariance. The benchmark reports eager
+latency and extra allocated VRAM for CUDA and PyTorch.

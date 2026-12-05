@@ -30,13 +30,15 @@ def bagel_flow_sde_reference(
         (step.timestep, step.next_timestep, step.noise_level), dtype=dtype, device="cpu"
     )
     dt = t - next_t
-    sigma_for_denominator = next_t if step.timestep == 1.0 else t
-    scaled_variance = eta.square() * (dt / (1.0 - sigma_for_denominator))
+    denominator = 1.0 - (next_t if step.timestep == 1.0 else t)
+    scaled_variance = eta.square() * (dt / denominator)
     std = (scaled_variance * t).sqrt()
+    std_value = std.item()
+    if not 0.0 < std_value < math.inf:
+        raise ValueError("SDE variance must be positive and finite")
     correction = 0.5 * scaled_variance
     sample_scale = (1.0 - correction).item()
     velocity_scale = (-(dt + correction * (1.0 - t))).item()
-    std_value = std.item()
     normalizer = (std.log() + 0.5 * math.log(2.0 * math.pi)).item()
 
     x, v = sample.to(dtype), velocity.to(dtype)
@@ -46,9 +48,7 @@ def bagel_flow_sde_reference(
         token_ids = torch.arange(sample.size(1), device=sample.device)
         counts = torch.tensor(lengths, device=sample.device)
         padding = (token_ids >= counts[:, None]).unsqueeze(-1)
-        x = x.masked_fill(padding, 0)
-        v = v.masked_fill(padding, 0)
-        data = data.masked_fill(padding, 0)
+        x, v, data = (value.masked_fill(padding, 0) for value in (x, v, data))
 
     mean = x * sample_scale + v * velocity_scale
     action = (mean + data * std_value).detach() if observed_next is None else data

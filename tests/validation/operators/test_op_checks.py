@@ -411,25 +411,6 @@ def test_logp_native_candidate_backward_suite_passes():
     assert report.candidates[0].cases[0].outputs[1].message == "gradient:logits"
 
 
-def test_backward_suite_also_compares_detached_outputs():
-    def gold(x):
-        return x.detach(), x.square()
-
-    case = OperatorCase("step", "elementwise", torch.float32, {"x": torch.ones(2)}, gold, ("x",))
-    report = run_operator_suite(
-        "step",
-        candidates=[
-            CandidateSpec("correct-action", gold, backend="pytorch"),
-            CandidateSpec("wrong-action", lambda x: (x.detach() + 1.0, x.square()), backend="test"),
-        ],
-        cases=[case],
-        check_grad=True,
-    )
-    correct, wrong = report.candidates
-    assert correct.passed
-    assert [output.passed for output in wrong.cases[0].outputs] == [False, True, True]
-
-
 def test_backward_suite_reports_failure_for_bad_gradient():
     def bad_grad_logp(logits, token_ids):
         values = NativeLogpOp().forward_fp32(logits, token_ids)

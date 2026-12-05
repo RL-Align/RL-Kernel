@@ -14,18 +14,6 @@ LATENT_WIDTH = 64
 MAX_LATENT_TOKENS = 4096
 
 
-def _fp32(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite FP32 scalar")
-    try:
-        (rounded,) = struct.unpack("f", struct.pack("f", value))
-    except (OverflowError, struct.error) as exc:
-        raise ValueError(f"{name} must be a finite FP32 scalar") from exc
-    if not math.isfinite(rounded):
-        raise ValueError(f"{name} must be a finite FP32 scalar")
-    return rounded
-
-
 @dataclass(frozen=True)
 class BagelSDEStep:
     """Adjacent FP32 entries of the shifted schedule and the exploration noise level."""
@@ -35,19 +23,15 @@ class BagelSDEStep:
     noise_level: float
 
     def __post_init__(self) -> None:
-        t = _fp32(self.timestep, "timestep")
-        next_t = _fp32(self.next_timestep, "next_timestep")
-        noise_level = _fp32(self.noise_level, "noise_level")
+        try:
+            packed = struct.pack("3f", self.timestep, self.next_timestep, self.noise_level)
+        except (OverflowError, struct.error) as exc:
+            raise ValueError("step parameters must be representable in FP32") from exc
+        t, next_t, noise_level = struct.unpack("3f", packed)
         if not 0.0 <= next_t < t <= 1.0:
             raise ValueError("expected 0 <= next_timestep < timestep <= 1")
-        if noise_level <= 0.0:
-            raise ValueError("noise_level must be positive for an SDE step")
-
-        denominator = 1.0 - (next_t if t == 1.0 else t)
-        eta_squared = _fp32(noise_level * noise_level, "squared noise_level")
-        scaled_variance = _fp32(eta_squared * (t - next_t) / denominator, "scaled variance")
-        if _fp32(scaled_variance * t, "step variance") <= 0.0:
-            raise ValueError("SDE step variance must be positive in FP32")
+        if not 0.0 < noise_level < math.inf:
+            raise ValueError("noise_level must be positive and finite")
 
         object.__setattr__(self, "timestep", t)
         object.__setattr__(self, "next_timestep", next_t)

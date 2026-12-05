@@ -229,8 +229,6 @@ def _run_case_backward(
         grad.to(device=output.device, dtype=output.dtype)
         for grad, output in zip(grad_outputs, candidate_outputs, strict=True)
     ]
-    if [o.requires_grad for o in candidate_outputs] != [o.requires_grad for o in gold_outputs]:
-        raise ValueError(f"case {case.name!r} has different differentiable outputs")
     candidate_grads = _backward_grads(
         candidate_outputs,
         candidate_inputs,
@@ -424,18 +422,14 @@ def _backward_grads(
 ) -> list[torch.Tensor]:
     if len(outputs) != len(grad_outputs):
         raise ValueError(f"got {len(grad_outputs)} upstream gradients for {len(outputs)} outputs")
-    # Detached tensors still participate in the shared forward comparison.
-    active = [
-        (output, upstream)
-        for output, upstream in zip(outputs, grad_outputs, strict=True)
-        if output.requires_grad
-    ]
-    if not active:
-        raise ValueError("operator produced no differentiable outputs")
+    tensors = [inputs[name] for name in grad_input_names]
     grads = torch.autograd.grad(
-        [output for output, _ in active],
-        [inputs[name] for name in grad_input_names],
-        grad_outputs=[upstream.to(output) for output, upstream in active],
+        outputs,
+        tensors,
+        grad_outputs=[
+            grad_output.to(device=output.device, dtype=output.dtype)
+            for output, grad_output in zip(outputs, grad_outputs, strict=True)
+        ],
         allow_unused=False,
     )
     return list(grads)

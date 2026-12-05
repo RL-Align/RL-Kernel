@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -359,6 +359,16 @@ class _LogpSM90CandidateAdapter:
         return self._candidate(logits_2d, labels_1d).view(orig_shape)
 
 
+class _BagelLogpAdapter:
+    """Expose the differentiable score to the operator checker."""
+
+    def __init__(self, op: Any) -> None:
+        self._op = op
+
+    def __call__(self, **inputs) -> torch.Tensor:
+        return self._op(**inputs)[1]
+
+
 def operator_names() -> tuple[str, ...]:
     return tuple(OP_SPECS)
 
@@ -369,6 +379,8 @@ def make_operator_case(
     spec = OP_SPECS[args.op]
     gold_op = _load_object(spec.gold_path)()
     gold_fn = getattr(gold_op, spec.gold_method)
+    if args.op == "bagel_flow_sde_step_logp":
+        gold_fn = _BagelLogpAdapter(gold_fn)
     return OperatorCase(
         name=f"{args.op}-{dtype}-{operator_shape_name(args.op, args)}",
         op_class=spec.op_class,
@@ -379,20 +391,6 @@ def make_operator_case(
     )
 
 
-def make_operator_cases(
-    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
-) -> list[OperatorCase]:
-    case = make_operator_case(args, dtype, device)
-    if args.op != "bagel_flow_sde_step_logp":
-        return [case]
-    inputs = dict(case.inputs)
-    batch, tokens, _ = inputs["sample"].shape
-    # A fixed recorded action lets gold and candidate score the same observation.
-    inputs["observed_next"] = inputs.pop("noise")
-    inputs["valid_tokens"] = tuple(max(1, tokens - row - 1) for row in range(batch))
-    return [case, replace(case, name=f"{case.name}-padded-replay", inputs=inputs)]
-
-
 def make_candidate(args: argparse.Namespace) -> CandidateSpec:
     spec = OP_SPECS[args.op]
     candidate_name = "pytorch" if args.candidate == "native" else args.candidate
@@ -401,6 +399,8 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
         candidate_op = _load_object(spec.candidate_paths[candidate_name])()
         if args.op == "logp" and candidate_name == "cuda-sm90":
             candidate_op = _LogpSM90CandidateAdapter(candidate_op)
+        elif args.op == "bagel_flow_sde_step_logp":
+            candidate_op = _BagelLogpAdapter(candidate_op)
         return CandidateSpec(
             name=f"{candidate_name}-{args.op}",
             backend=candidate_name,

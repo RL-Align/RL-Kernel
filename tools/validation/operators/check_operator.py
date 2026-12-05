@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 from rl_engine.validation.operators import run_operator_suite  # noqa: E402
 from rl_engine.validation.operators.operator_specs import (  # noqa: E402
     make_candidate,
-    make_operator_cases,
+    make_operator_case,
     operator_names,
 )
 
@@ -145,10 +145,11 @@ def main() -> None:
     dtype = _parse_dtype(args.dtype)
     device = _select_device(args.device)
     candidate = make_candidate(args)
+    case = make_operator_case(args, dtype, device)
     report = run_operator_suite(
         args.op,
         candidates=[candidate],
-        cases=make_operator_cases(args, dtype, device),
+        cases=[case],
         check_grad=args.check_grad,
         grad_mode=args.grad_mode,
         grad_seed=args.grad_seed,

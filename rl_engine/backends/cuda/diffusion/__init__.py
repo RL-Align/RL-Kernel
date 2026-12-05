@@ -43,7 +43,7 @@ class _BagelFlowSDE(torch.autograd.Function):
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_action, grad_logp):
+    def backward(ctx, _grad_action, grad_logp):
         if grad_logp is None:
             return (None,) * 6
         sample, velocity, action, lengths = ctx.saved_tensors
@@ -61,9 +61,7 @@ class BagelFlowSDECUDA:
     fallback = False
 
     def __init__(self) -> None:
-        if not all(
-            hasattr(_C, name) for name in ("bagel_flow_sde_forward", "bagel_flow_sde_backward")
-        ):
+        if not hasattr(_C, "bagel_flow_sde_forward"):
             raise RuntimeError("build the NVIDIA CUDA extension to use the BAGEL SDE operator")
 
     def __call__(
@@ -76,8 +74,8 @@ class BagelFlowSDECUDA:
         observed_next: torch.Tensor | None = None,
         valid_tokens: Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not sample.is_cuda or torch.version.hip is not None:
-            raise ValueError("the BAGEL CUDA backend requires an NVIDIA CUDA tensor")
+        if not sample.is_cuda:
+            raise ValueError("the BAGEL CUDA backend requires a CUDA tensor")
         data, lengths = validate_inputs(sample, velocity, noise, observed_next, valid_tokens)
         save = torch.is_grad_enabled() and (sample.requires_grad or velocity.requires_grad)
         return _BagelFlowSDE.apply(

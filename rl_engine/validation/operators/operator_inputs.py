@@ -93,7 +93,8 @@ def _make_bagel_flow_sde_step_logp_inputs(
     return {
         "sample": _floating_tensor(shape, args, dtype, device, offset=0),
         "velocity": _floating_tensor(shape, args, dtype, device, offset=1),
-        "noise": _floating_tensor(shape, args, torch.float32, device, offset=2),
+        "observed_next": _floating_tensor(shape, args, torch.float32, device, offset=2),
+        "valid_tokens": tuple(max(1, seq - row % 2) for row in range(batch)),
         "step": BagelSDEStep(0.75, 0.5, 0.7),
     }
 
