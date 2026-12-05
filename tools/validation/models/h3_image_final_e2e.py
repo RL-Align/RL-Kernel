@@ -683,11 +683,15 @@ async def _vllm(args: argparse.Namespace) -> int:
                 keep_steps=True,
             ),
         )
-        await vt._rpc(
+        e2e_install = await vt._rpc(
             engine,
             "rlk_e2e_install",
             kwargs={"bundles": str(args.bundles), "profile_comm": world > 1},
         )
+        # the text encoder off cuDNN SDPA on every rank: its plan is chosen per process
+        sdp = [r.get("text_encoder_cudnn_sdp") for r in e2e_install]
+        if any(v is not False for v in sdp):
+            raise RuntimeError(f"the text encoder's cuDNN SDPA is not off on every rank: {sdp}")
         for k, (name, arm, rep) in enumerate(plan):
             inject = arm in e2e.R_ARMS
             if inject:
@@ -756,6 +760,7 @@ async def _vllm(args: argparse.Namespace) -> int:
             },
             "environment": env,
             "install": install,
+            "e2e_install": e2e_install,
             "binding": {k: v for k, v in lead.items() if k != "requests"},
         },
     )

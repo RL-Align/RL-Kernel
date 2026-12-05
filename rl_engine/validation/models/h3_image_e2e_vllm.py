@@ -23,6 +23,12 @@ three points, the callables of vLLM-Omni 6039984e's ``MiniMaxH3ImagePipeline``:
 * ``vae.decode_latent`` -> ``vae_decode``; ``minimax_h3_quantize_image`` and
   ``minimax_h3_resize_image_output`` -> ``output_resize``.
 
+It also sets the engine text encoder's ``cudnn_sdp`` to ``False`` (vLLM-Omni's own switch,
+``text_encoder_cudnn_sdp``). With cuDNN SDPA on, the encoder's attention runs a plan that cuDNN
+picks per process: on H100, with the text encoder on TP 4, two processes encoded the same prompt
+to different states (the P/P and P/R arms run in different processes). PyTorch's other SDPA
+backends give the same bytes in every process.
+
 ``rlk_e2e_report`` returns every request's timing split and injection record.
 """
 
@@ -119,6 +125,13 @@ def _inject(state: E2EOmniState, kw: dict[str, Any]) -> dict[str, Any]:
     return {**kw, **injected}
 
 
+def text_encoder_cudnn_sdp(pipeline: Any) -> bool | None:
+    """The engine text encoder's ``cudnn_sdp`` (``None``: no text encoder on the pipeline)."""
+
+    encoder = getattr(pipeline, "text_encoder", None)
+    return None if encoder is None else bool(getattr(encoder, "cudnn_sdp", True))
+
+
 def install_e2e(pipeline: Any, state: E2EOmniState) -> list[tuple[Any, str, Any]]:
     """Wrap the pipeline's stage callables (see the module doc); returns the restore list."""
 
@@ -177,6 +190,9 @@ def install_e2e(pipeline: Any, state: E2EOmniState) -> list[tuple[Any, str, Any]
             seen[name] = round(seen.get(name, 0.0) + s, 6)
         return out
 
+    encoder = getattr(pipeline, "text_encoder", None)
+    if encoder is not None:
+        put(encoder, "cudnn_sdp", False)
     put(pipeline, "forward", request)
     put(pipeline, "_encode_text", lambda *a, **k: state.time("text_encode", encode_text, *a, **k))
     put(
@@ -215,9 +231,15 @@ class H3ImageE2EOmniWorkerExtension(H3ImageOmniWorkerExtension):
         self._handle()  # the adapter is bound first: its points stay inside ours
         _, rank, world = _world()
         state = E2EOmniState(bundles, profile_comm, world)
-        install_e2e(self._rlk_pipeline(), state)
+        pipeline = self._rlk_pipeline()
+        install_e2e(pipeline, state)
         self._rlk_e2e = state
-        return {"rank": rank, "world": world, "profile_comm": state.profile_comm}
+        return {
+            "rank": rank,
+            "world": world,
+            "profile_comm": state.profile_comm,
+            "text_encoder_cudnn_sdp": text_encoder_cudnn_sdp(pipeline),
+        }
 
     def _e2e(self) -> E2EOmniState:
         if self._rlk_e2e is None:
@@ -241,4 +263,9 @@ class H3ImageE2EOmniWorkerExtension(H3ImageOmniWorkerExtension):
         return {"rank": rank, "world": world, "requests": list(state.requests)}
 
 
-__all__ = ["E2EOmniState", "H3ImageE2EOmniWorkerExtension", "install_e2e"]
+__all__ = [
+    "E2EOmniState",
+    "H3ImageE2EOmniWorkerExtension",
+    "install_e2e",
+    "text_encoder_cudnn_sdp",
+]
