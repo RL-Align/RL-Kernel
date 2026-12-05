@@ -571,9 +571,9 @@ class TestG5InjectTarget:
                 t.zero_()
 
         monkeypatch.setattr(g5.dist, "all_reduce", all_reduce)
-        actor = SimpleNamespace(
-            rank=rank, names=["30.attn.to_v.A"] if rank >= 4 else ["3.attn.to_v.A"]
-        )
+        # The injected rank is global: a DP actor's own rank is its replica's.
+        monkeypatch.setattr(g5.dist, "get_rank", lambda group=None: rank)
+        actor = SimpleNamespace(names=["30.attn.to_v.A"] if rank >= 4 else ["3.attn.to_v.A"])
         return g5._inject_target(actor, spec, "cpu")
 
     def test_a_rank_of_another_stage_accepts_a_tensor_it_does_not_hold(self, monkeypatch):
