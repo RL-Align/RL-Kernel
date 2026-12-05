@@ -101,9 +101,13 @@ For each TP, every rank compares its output, input-gradient and weight-gradient 
 locally recomputed TP1 result, which is one [G] call on the full weight, using `torch.equal`. TP1
 is also checked against FP64, for repeat-run determinism and for batch invariance. On GPU:
 
-- **Acceptance:** at Muse shapes, TP1 equals single-GPU `dense_gemm` on the full shapes. That
-  covers outputs and, through `dense_gemm`'s own autograd, input and weight gradients; the
-  group input gradient sums the per-lane gradients in FP32 and rounds once. With the cross-TP
-  checks, TP2/4/8 therefore equal `dense_gemm`.
+- **Acceptance:** at Muse shapes, TP1 equals single-GPU `dense_gemm` on the full shapes:
+  outputs and, through `dense_gemm`'s own autograd, input and weight gradients of every
+  projection, column lanes one at a time included. With the cross-TP checks, TP2/4/8 therefore
+  equal `dense_gemm`.
+- A column group's input gradient is not a `dense_gemm` output: it is the declared lane sum
+  (#558 trace order, FP32, one rounding) chosen in the RFC. The group check confirms that rule
+  is applied to the `dense_gemm` lanes. A decoder that lets autograd accumulate the lanes in
+  BF16, in engine order, is a different expression and is not what this row promises.
 - Forward outputs and input gradients are compared with `DetGemmTreeReferenceOp` for the first
   8 tokens.

@@ -258,8 +258,27 @@ def gold_checks(inp: Inputs, reference, tokens: int = 8) -> list[dict[str, Any]]
         for n, o in zip(names, outs, strict=True):
             _eq(checks, f"TP1 {n} forward vs gold", o[:tokens], gold(x, inp.weights[n]))
         lanes = [gold(inp.grads[n][:tokens], inp.weights[n].t()) for n in names]
-        _eq(checks, f"TP1 {group} group grad_input vs gold", gx[:tokens], lane_sum(lanes))
+        for n, lane, expected in zip(names, lane_input_grads(inp, names), lanes, strict=True):
+            _eq(checks, f"TP1 {n} grad_input vs gold", lane[:tokens], expected)
+        _eq(
+            checks,
+            f"TP1 {group} group grad_input vs {LANE_SUM} of gold lanes",
+            gx[:tokens],
+            lane_sum(lanes),
+        )
     return checks
+
+
+# The group dX rule is the RFC decision (#558 trace order, FP32, one rounding), not something a
+# per-projection reference can produce. Lanes are checked against the reference one by one; the
+# group check only confirms the rule is applied to those lanes.
+LANE_SUM = "declared lane sum"
+
+
+def lane_input_grads(inp: Inputs, names) -> list[torch.Tensor]:
+    """TP1 input gradient of each lane on its own, through the same column-group code path."""
+
+    return [run_group(inp, [n], None, 1, 0)[1] for n in names]
 
 
 def lane_sum(lanes) -> torch.Tensor:
@@ -301,12 +320,19 @@ def dense_gemm_checks(inp: Inputs, reference) -> list[dict[str, Any]]:
     for group, names in tct.MUSE_COLUMN_GROUPS.items():
         outs, gx, gws = reference["group"][group]
         lanes = []
+        ours = lane_input_grads(inp, names)
         for i, n in enumerate(names):
             out, lane_gx, gw = run(inp.hidden, inp.weights[n], inp.grads[n])
             lanes.append(lane_gx)
             _eq(checks, f"TP1 {n} forward vs dense_gemm", outs[i], out)
+            _eq(checks, f"TP1 {n} grad_input vs dense_gemm", ours[i], lane_gx)
             _eq(checks, f"TP1 {n} grad_weight vs dense_gemm", gws[i], gw)
-        _eq(checks, f"TP1 {group} group grad_input vs dense_gemm", gx, lane_sum(lanes))
+        _eq(
+            checks,
+            f"TP1 {group} group grad_input vs {LANE_SUM} of dense_gemm lanes",
+            gx,
+            lane_sum(lanes),
+        )
     return checks
 
 
@@ -446,9 +472,19 @@ class ThreadedBalancedTreeCollective:
 
 
 def run_threads(args) -> int:
+    """Admit the simulated collective only for this run, so importers keep the real allowlist."""
+
+    allowed = tct.FIXED_TREE_COLLECTIVES
+    tct.FIXED_TREE_COLLECTIVES = allowed | {SIMULATED_BACKEND_ID}
+    try:
+        return _run_threads(args)
+    finally:
+        tct.FIXED_TREE_COLLECTIVES = allowed
+
+
+def _run_threads(args) -> int:
     import threading
 
-    tct.FIXED_TREE_COLLECTIVES = tct.FIXED_TREE_COLLECTIVES | {SIMULATED_BACKEND_ID}
     device = torch.device("cpu")
     inp = Inputs(_specs(args.shapes), args.tokens, device, args.seed)
     reference = tp1_reference(inp)

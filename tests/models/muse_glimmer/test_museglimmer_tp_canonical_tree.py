@@ -112,6 +112,15 @@ def test_unsupported_physical_tp_fails_closed(tp):
         tct.leaves_per_rank(tp)
 
 
+@pytest.mark.parametrize("shard", ["shard_activation", "shard_weight"])
+@pytest.mark.parametrize(("rank", "tp", "match"), [(0, 3, "physical TP"), (2, 2, "outside")])
+def test_sharding_helpers_fail_closed(shard, rank, tp, match):
+    spec = tct.muse_projection("self_attn.o_proj")
+    value = torch.zeros(6656, 4096, dtype=torch.bfloat16)
+    with pytest.raises(tct.CanonicalTreeError, match=match):
+        getattr(tct, shard)(value, spec, rank, tp)
+
+
 @pytest.mark.parametrize("backend", ["nccl", "rccl", None])
 def test_native_reducing_collective_fails_closed(backend):
     spec = tct.muse_projection("self_attn.o_proj")
@@ -181,6 +190,18 @@ def test_tp1_matches_fp64_and_repeats(tool):
     reference = tool.tp1_reference(inp)
     failed = [c for c in tool.tp1_checks(inp, reference) if not c["pass"]]
     assert not failed, failed
+
+
+def test_gold_checks_each_column_lane_and_label_the_lane_sum(tool):
+    inp = _tiny(tool)
+    checks = tool.gold_checks(inp, tool.tp1_reference(inp), tokens=4)
+    assert all(c["pass"] for c in checks), [c for c in checks if not c["pass"]]
+    labels = {c["check"] for c in checks}
+    for names in tct.MUSE_COLUMN_GROUPS.values():
+        for n in names:
+            assert f"TP1 {n} grad_input vs gold" in labels
+    group_labels = [label for label in labels if "group grad_input" in label]
+    assert group_labels and all(tool.LANE_SUM in label for label in group_labels)
 
 
 def _bf16_balanced(values):
@@ -315,6 +336,7 @@ def test_left_fold_collective_is_detected(tool, monkeypatch):
 
 
 def test_validation_tool_threads_end_to_end(tool, tmp_path):
+    allowed = tct.FIXED_TREE_COLLECTIVES
     report = tmp_path / "report.json"
     code = tool.main(
         [
@@ -336,6 +358,9 @@ def test_validation_tool_threads_end_to_end(tool, tmp_path):
     )
     assert code == 0
     assert report.exists()
+    # The simulated collective is admitted only for the run.
+    assert tct.FIXED_TREE_COLLECTIVES == allowed
+    assert tool.SIMULATED_BACKEND_ID not in tct.FIXED_TREE_COLLECTIVES
 
 
 def test_provenance_records_topology(tool):

@@ -564,7 +564,7 @@ def canonical_column_parallel_group(
 def shard_weight(weight: Tensor, spec: ProjectionSpec, tp_rank: int, tp_world: int) -> Tensor:
     """Megatron-style contiguous shard of a full weight for ``tp_rank``."""
 
-    leaves_per_rank(tp_world)
+    owned_leaves(tp_rank, tp_world)
     if spec.kind == ROW_PARALLEL:
         width = spec.in_features // tp_world
         return weight.narrow(1, tp_rank * width, width).contiguous()
@@ -575,6 +575,7 @@ def shard_weight(weight: Tensor, spec: ProjectionSpec, tp_rank: int, tp_world: i
 def shard_activation(x: Tensor, spec: ProjectionSpec, tp_rank: int, tp_world: int) -> Tensor:
     """Row-parallel input slice (the column-parallel output layout) for ``tp_rank``."""
 
+    owned_leaves(tp_rank, tp_world)
     width = spec.reduced_features // tp_world
     return x.narrow(-1, tp_rank * width, width).contiguous()
 
