@@ -42,14 +42,24 @@ def mot_swiglu_mlp_fp64(
     Pass FP64 leaves to obtain unrounded FP64 gradients. BF16 inputs also work
     and produce FP64 outputs, with gradients cast to the leaf dtype by autograd.
     """
+    und_indices, gen_indices = validate_mot_swiglu_mlp_inputs(
+        x,
+        und_gate_up_weight,
+        und_down_weight,
+        gen_gate_up_weight,
+        gen_down_weight,
+        und_indices,
+        gen_indices,
+        allowed_dtypes=(torch.bfloat16, torch.float32, torch.float64),
+    )
     return _routed_mlp(
         x.double(),
         und_gate_up_weight.double(),
         und_down_weight.double(),
         gen_gate_up_weight.double(),
         gen_down_weight.double(),
-        und_indices.to(torch.int64),
-        gen_indices.to(torch.int64),
+        und_indices,
+        gen_indices,
     )
 
 

@@ -193,6 +193,21 @@ def test_fp64_reference_empty_expert_gradients(small_operands):
         torch.testing.assert_close(grad, torch.zeros_like(weight), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    ("und", "gen", "error", "match"),
+    [
+        ([0], [1], ValueError, "cover every token"),
+        ([0, 0], [2], ValueError, "disjoint partition"),
+        ([0, 1], [1], ValueError, "disjoint partition"),
+        ([0.75], [1, 2], TypeError, "int32 or torch.int64"),
+    ],
+)
+def test_fp64_reference_rejects_invalid_routing(small_operands, und, gen, error, match):
+    x, *weights = (tensor.double() for tensor in small_operands)
+    with pytest.raises(error, match=match):
+        mot_swiglu_mlp_fp64(x, *weights, torch.tensor(und), torch.tensor(gen))
+
+
 def test_operator_validation_entry():
     args = argparse.Namespace(
         op="mot_swiglu_mlp",
