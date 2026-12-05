@@ -72,7 +72,7 @@ def _sink_gate_bwd_kernel(
     da = dy * scale[:, None]
     tl.store(DC + offs, (da * sg).to(DC.dtype.element_ty), mask=m2)
     tl.store(DGATE + offs, (da * c * (1.0 - sg) * sg).to(DGATE.dtype.element_ty), mask=m2)
-    dscale = tl.sum(dy * (c * sg), axis=1)
+    dscale = tl.sum(mul_rn(dy, c * sg), axis=1)
     dz = dscale * (1.0 - scale) * scale
     tl.store(DLSE + t * NH + hh, dz, mask=hmask)
     tl.store(DSINK + t * NH + hh, (-dz).to(DSINK.dtype.element_ty), mask=hmask)

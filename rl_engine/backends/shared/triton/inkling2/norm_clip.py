@@ -26,7 +26,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, det_colsum, mul_rn, require_cuda, tree_sum_rows
+from ._common import LAUNCH_OPTS, add_rn, det_colsum, mul_rn, require_cuda, tree_sum_rows
 
 LOG_SCALING_FLOOR = 8192.0
 LOG_SCALING_ALPHA = 0.1
@@ -44,7 +44,7 @@ def _tau(OS, t, rmask, OSCALE: tl.constexpr):
     else:
         pos = tl.load(OS + t, mask=rmask, other=0).to(tl.int64)
         ratio = tl.math.div_rn((pos + 1).to(tl.float32), 8192.0)
-        tau = 1.0 + 0.1 * libdevice.log(tl.maximum(ratio, 1.0))
+        tau = add_rn(1.0, mul_rn(0.1, libdevice.log(tl.maximum(ratio, 1.0))))
     return tau
 
 
@@ -74,7 +74,7 @@ def _clip_fwd_kernel(
             value,
             tl.load(SCALE + head[:, None] * D + dd[None, :], mask=rmask[:, None], other=0.0),
         )
-    ss = tree_sum_rows(value * value, BR, D)
+    ss = tree_sum_rows(mul_rn(value, value), BR, D)
     norm = tl.where(ss > 0, tl.sqrt_rn(ss), ss)
     factor = tl.minimum(tl.math.div_rn(1.0, norm + _EPS) * THRESHOLD, 1.0)
     out = mul_rn(value, factor[:, None]).to(X.dtype.element_ty)
@@ -112,7 +112,7 @@ def _clip_bwd_kernel(
             tl.float32
         )
         value = value * s
-    ss = tree_sum_rows(value * value, BR, D)
+    ss = tree_sum_rows(mul_rn(value, value), BR, D)
     nonzero = ss > 0
     norm = tl.where(nonzero, tl.sqrt_rn(ss), ss)
     raw = tl.math.div_rn(1.0, norm + _EPS) * THRESHOLD
@@ -123,10 +123,10 @@ def _clip_bwd_kernel(
         dc = (dc * tau[:, None]).to(X.dtype.element_ty).to(tl.float32)
     dvalue = dc * factor[:, None]
     active = (raw <= 1.0) & nonzero
-    dfactor = tl.sum(dc * value, axis=1)
+    dfactor = tl.sum(mul_rn(dc, value), axis=1)
     safe_norm = tl.where(nonzero, norm, 1.0)
     coef = tl.where(active, -dfactor * raw / (norm + _EPS) / safe_norm, 0.0)
-    dvalue = dvalue + coef[:, None] * value
+    dvalue = add_rn(dvalue, mul_rn(coef[:, None], value))
     if HAS_SCALE:
         tl.store(DSCALE_ROWS + offs, dvalue * xf, mask=rmask[:, None])
         dvalue = dvalue * s

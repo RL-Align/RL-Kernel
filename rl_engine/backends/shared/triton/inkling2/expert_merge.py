@@ -59,7 +59,7 @@ def _merge_bwd_kernel(
             rows = tl.load(
                 G + src[:, None] * HID + cols[None, :], mask=cmask[None, :], other=0.0
             ).to(tl.float32)
-            dw += dy[None, :] * rows
+            dw = add_rn(dw, mul_rn(dy[None, :], rows))  # ptxas 13.0 made this an FFMA2
         tl.store(
             DG + src[:, None] * HID + cols[None, :], g.to(DG.dtype.element_ty), mask=cmask[None, :]
         )

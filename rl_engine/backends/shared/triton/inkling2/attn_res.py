@@ -260,9 +260,11 @@ def _logits(
             S14,
             S15,
         )
-        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
-        inv = libdevice.rsqrt(ss * INV_H + _EPS)
-        dot = row_tree(vm[None, :] * QM, vt[None, :] * QT, QP, M, TL)
+        ss = row_tree(
+            tl.reshape(mul_rn(vm, vm), [1, M]), tl.reshape(mul_rn(vt, vt), [1, TLS]), 1, M, TL
+        )
+        inv = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), _EPS))
+        dot = row_tree(mul_rn(vm[None, :], QM), mul_rn(vt[None, :], QT), QP, M, TL)
         invs = tl.where(idx == i, inv, invs)
         dots = tl.where(idx[None, :] == i, dot[:, None], dots)
         logits = tl.where(idx[None, :] == i, (dot * inv)[:, None], logits)
@@ -314,8 +316,10 @@ def _mix(
             S14,
             S15,
         )
-        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
-        inv = libdevice.rsqrt(ss * INV_H + _EPS)
+        ss = row_tree(
+            tl.reshape(mul_rn(vm, vm), [1, M]), tl.reshape(mul_rn(vt, vt), [1, TLS]), 1, M, TL
+        )
+        inv = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), _EPS))
         om = tl.broadcast_to(tl.reshape(mul_rn(vm, inv), [1, M]), [QP, M])
         ot = tl.broadcast_to(tl.reshape(mul_rn(vt, inv), [1, TLS]), [QP, TLS])
     else:
@@ -446,8 +450,8 @@ def _attn_res_fwd_kernel(
         S15,
     )
     if NORM:
-        ss = row_tree(om * om, ot * ot, QP, M, TL)
-        r = libdevice.rsqrt(ss * INV_H + NEPS)
+        ss = row_tree(mul_rn(om, om), mul_rn(ot, ot), QP, M, TL)
+        r = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), NEPS))
         om = mul_rn(om, r[:, None])
         ot = mul_rn(ot, r[:, None])
         if HAS_W:
@@ -506,8 +510,8 @@ def _norm_bwd_kernel(
         S14,
         S15,
     )
-    ss = row_tree(om * om, ot * ot, QP, M, TL)
-    r = libdevice.rsqrt(ss * INV_H + NEPS)
+    ss = row_tree(mul_rn(om, om), mul_rn(ot, ot), QP, M, TL)
+    r = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), NEPS))
     dym, dyt = _load_rows(DY, qi, qmask, T * H, row_off, H, M, TL)
     gm = dym
     gt = dyt
@@ -527,14 +531,14 @@ def _norm_bwd_kernel(
             M,
             TL,
         )
-    s = tl.sum(gm * om, axis=1)
+    s = tl.sum(mul_rn(gm, om), axis=1)
     if TL > 0:
-        s = s + tl.sum(gt * ot, axis=1)
+        s = s + tl.sum(mul_rn(gt, ot), axis=1)
     coef = r * r * r * s * INV_H
     _store_rows(
         DO,
-        r[:, None] * gm - om * coef[:, None],
-        r[:, None] * gt - ot * coef[:, None],
+        add_rn(mul_rn(r[:, None], gm), -mul_rn(om, coef[:, None])),
+        add_rn(mul_rn(r[:, None], gt), -mul_rn(ot, coef[:, None])),
         qi,
         qmask,
         T * H,
@@ -599,14 +603,16 @@ def _attn_res_bwd_kernel(
             S14,
             S15,
         )
-        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
-        inv = libdevice.rsqrt(ss * INV_H + _EPS)
+        ss = row_tree(
+            tl.reshape(mul_rn(vm, vm), [1, M]), tl.reshape(mul_rn(vt, vt), [1, TLS]), 1, M, TL
+        )
+        inv = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), _EPS))
         inv = tl.sum(inv, axis=0)
         gm = tl.sum(dom, axis=0)
-        dyv = tl.sum(gm * vm, axis=0)
+        dyv = tl.sum(mul_rn(gm, vm), axis=0)
         if TL > 0:
             gt = tl.sum(dot_, axis=0)
-            dyv = dyv + tl.sum(gt * vt, axis=0)
+            dyv = dyv + tl.sum(mul_rn(gt, vt), axis=0)
         else:
             gt = gm
         coef = inv * inv * inv * dyv * INV_H
@@ -617,8 +623,8 @@ def _attn_res_bwd_kernel(
             GADD,
             row_off,
             H,
-            inv * gm - coef * vm,
-            inv * gt - coef * vt,
+            add_rn(mul_rn(inv, gm), -mul_rn(coef, vm)),
+            add_rn(mul_rn(inv, gt), -mul_rn(coef, vt)),
             M,
             TL,
             G0,
@@ -700,15 +706,15 @@ def _attn_res_bwd_kernel(
                 S14,
                 S15,
             )
-            dyv = tl.sum(dom * vm[None, :], axis=1)
+            dyv = tl.sum(mul_rn(dom, vm[None, :]), axis=1)
             if TL > 0:
-                dyv = dyv + tl.sum(dot_ * vt[None, :], axis=1)
+                dyv = dyv + tl.sum(mul_rn(dot_, vt[None, :]), axis=1)
             dyvs = tl.where(idx[None, :] == i, dyv[:, None], dyvs)
         exps, denom = _softmax_parts(logits, idx, N)
         probs = tl.math.div_rn(exps, denom[:, None])
         dps = invs[None, :] * dyvs
-        dls = probs * (dps - tl.sum(probs * dps, axis=1)[:, None])
-        dinvs = tl.sum(probs * dyvs + dls * dots, axis=0)  # summed over queries
+        dls = probs * (dps - tl.sum(mul_rn(probs, dps), axis=1)[:, None])
+        dinvs = tl.sum(add_rn(mul_rn(probs, dyvs), mul_rn(dls, dots)), axis=0)  # over queries
         dqm = tl.zeros([QP, M], dtype=tl.float32)
         dqt = tl.zeros([QP, TLS], dtype=tl.float32)
         for i in tl.static_range(N):
@@ -742,8 +748,11 @@ def _attn_res_bwd_kernel(
             p = _col(probs, idx, i)
             dl = _col(dls, idx, i)
             coef = _scalar_at(dinvs, idx, i) * inv * inv * inv * INV_H
-            dm = inv * tl.sum(p[:, None] * dom + dl[:, None] * QM, axis=0) - coef * vm
-            dt = inv * tl.sum(p[:, None] * dot_ + dl[:, None] * QT, axis=0) - coef * vt
+            # Scalar .rn ops (see _common.mul_rn): ptxas 13.0 changed tail-lane bits here.
+            sm = tl.sum(add_rn(mul_rn(p[:, None], dom), mul_rn(dl[:, None], QM)), axis=0)
+            st = tl.sum(add_rn(mul_rn(p[:, None], dot_), mul_rn(dl[:, None], QT)), axis=0)
+            dm = add_rn(mul_rn(inv, sm), -mul_rn(coef, vm))
+            dt = add_rn(mul_rn(inv, st), -mul_rn(coef, vt))
             _store_grad(
                 i,
                 N,
@@ -772,8 +781,8 @@ def _attn_res_bwd_kernel(
                 G14,
                 G15,
             )
-            dqm += (dl * inv)[:, None] * vm[None, :]
-            dqt += (dl * inv)[:, None] * vt[None, :]
+            dqm = add_rn(dqm, mul_rn((dl * inv)[:, None], vm[None, :]))
+            dqt = add_rn(dqt, mul_rn((dl * inv)[:, None], vt[None, :]))
         _store_rows(DQ_ROWS, dqm, dqt, qi, qmask, T * H, row_off, H, M, TL)
 
 
@@ -830,16 +839,20 @@ def _attn_res_bwd1_kernel(
             S14,
             S15,
         )
-        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
-        inv = tl.sum(libdevice.rsqrt(ss * INV_H + _EPS), axis=0)
-        dyv = tl.sum(dym * vm, axis=0)
+        ss = row_tree(
+            tl.reshape(mul_rn(vm, vm), [1, M]), tl.reshape(mul_rn(vt, vt), [1, TLS]), 1, M, TL
+        )
+        inv = tl.sum(libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), _EPS)), axis=0)
+        dyv = tl.sum(mul_rn(dym, vm), axis=0)
         if TL > 0:
-            dyv = dyv + tl.sum(dyt * vt, axis=0)
+            dyv = dyv + tl.sum(mul_rn(dyt, vt), axis=0)
         coef = inv * inv * inv * dyv * INV_H
+        dm = add_rn(mul_rn(inv, dym), -mul_rn(coef, vm))
+        dt = add_rn(mul_rn(inv, dyt), -mul_rn(coef, vt))
         g = _pick(0, G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15)
-        _store_row(g, row_off, H, inv * dym - coef * vm, inv * dyt - coef * vt, M, TL)
+        _store_row(g, row_off, H, dm, dt, M, TL)
         if HAS_ADD:
-            _store_row(GADD, row_off, H, inv * dym - coef * vm, inv * dyt - coef * vt, M, TL)
+            _store_row(GADD, row_off, H, dm, dt, M, TL)
     else:
         qm, qt = _load_row(Q, 0, H, M, TL)
         qm = qm * QSCALE
@@ -876,12 +889,16 @@ def _attn_res_bwd1_kernel(
                 S14,
                 S15,
             )
-            ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
-            inv = libdevice.rsqrt(ss * INV_H + _EPS)
-            dot = row_tree(tl.reshape(vm * qm, [1, M]), tl.reshape(vt * qt, [1, TLS]), 1, M, TL)
-            dyv = tl.sum(dym * vm, axis=0)
+            ss = row_tree(
+                tl.reshape(mul_rn(vm, vm), [1, M]), tl.reshape(mul_rn(vt, vt), [1, TLS]), 1, M, TL
+            )
+            inv = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), _EPS))
+            dot = row_tree(
+                tl.reshape(mul_rn(vm, qm), [1, M]), tl.reshape(mul_rn(vt, qt), [1, TLS]), 1, M, TL
+            )
+            dyv = tl.sum(mul_rn(dym, vm), axis=0)
             if TL > 0:
-                dyv = dyv + tl.sum(dyt * vt, axis=0)
+                dyv = dyv + tl.sum(mul_rn(dyt, vt), axis=0)
             invs = tl.where(idx == i, inv, invs)
             dots = tl.where(idx == i, dot, dots)
             logits = tl.where(idx == i, dot * inv, logits)
@@ -893,8 +910,8 @@ def _attn_res_bwd1_kernel(
             denom = denom + _scalar_at(exps, idx, i)
         probs = tl.math.div_rn(exps, denom)
         dps = invs * dyvs
-        dls = probs * (dps - tl.sum(probs * dps, axis=0))
-        dinvs = probs * dyvs + dls * dots
+        dls = probs * (dps - tl.sum(mul_rn(probs, dps), axis=0))
+        dinvs = add_rn(mul_rn(probs, dyvs), mul_rn(dls, dots))
         dqm = tl.zeros([M], dtype=tl.float32)
         dqt = tl.zeros([TLS], dtype=tl.float32)
         for i in tl.static_range(N):
@@ -928,15 +945,15 @@ def _attn_res_bwd1_kernel(
             p = _scalar_at(probs, idx, i)
             dl = _scalar_at(dls, idx, i)
             coef = _scalar_at(dinvs, idx, i) * inv * inv * inv * INV_H
-            dm = inv * (p * dym + dl * qm) - coef * vm
-            dt = inv * (p * dyt + dl * qt) - coef * vt
+            dm = add_rn(mul_rn(inv, add_rn(mul_rn(p, dym), mul_rn(dl, qm))), -mul_rn(coef, vm))
+            dt = add_rn(mul_rn(inv, add_rn(mul_rn(p, dyt), mul_rn(dl, qt))), -mul_rn(coef, vt))
             g = _pick(i, G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15)
             _store_row(g, row_off, H, dm, dt, M, TL)
             if HAS_ADD:
                 if i == N - 1:
                     _store_row(GADD, row_off, H, dm, dt, M, TL)
-            dqm += (dl * inv) * vm
-            dqt += (dl * inv) * vt
+            dqm = add_rn(dqm, mul_rn(dl * inv, vm))
+            dqt = add_rn(dqt, mul_rn(dl * inv, vt))
         _store_row(DQ_ROWS, row_off, H, dqm, dqt, M, TL)
 
 
@@ -983,8 +1000,10 @@ def _attn_res_fwd1_kernel(
             S14,
             S15,
         )
-        ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
-        inv = libdevice.rsqrt(ss * INV_H + _EPS)
+        ss = row_tree(
+            tl.reshape(mul_rn(vm, vm), [1, M]), tl.reshape(mul_rn(vt, vt), [1, TLS]), 1, M, TL
+        )
+        inv = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), _EPS))
         om = mul_rn(vm, inv)
         ot = mul_rn(vt, inv)
     else:
@@ -1021,9 +1040,13 @@ def _attn_res_fwd1_kernel(
                 S14,
                 S15,
             )
-            ss = row_tree(tl.reshape(vm * vm, [1, M]), tl.reshape(vt * vt, [1, TLS]), 1, M, TL)
-            inv = libdevice.rsqrt(ss * INV_H + _EPS)
-            dot = row_tree(tl.reshape(vm * qm, [1, M]), tl.reshape(vt * qt, [1, TLS]), 1, M, TL)
+            ss = row_tree(
+                tl.reshape(mul_rn(vm, vm), [1, M]), tl.reshape(mul_rn(vt, vt), [1, TLS]), 1, M, TL
+            )
+            inv = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), _EPS))
+            dot = row_tree(
+                tl.reshape(mul_rn(vm, qm), [1, M]), tl.reshape(mul_rn(vt, qt), [1, TLS]), 1, M, TL
+            )
             invs = tl.where(idx == i, inv, invs)
             logits = tl.where(idx == i, dot * inv, logits)
         peak = tl.max(logits, axis=0)
@@ -1071,8 +1094,10 @@ def _attn_res_fwd1_kernel(
                 om = add_rn(om, tm)
                 ot = add_rn(ot, tt)
     if NORM:
-        ss = row_tree(tl.reshape(om * om, [1, M]), tl.reshape(ot * ot, [1, TLS]), 1, M, TL)
-        r = tl.sum(libdevice.rsqrt(ss * INV_H + NEPS), axis=0)
+        ss = row_tree(
+            tl.reshape(mul_rn(om, om), [1, M]), tl.reshape(mul_rn(ot, ot), [1, TLS]), 1, M, TL
+        )
+        r = tl.sum(libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), NEPS)), axis=0)
         om = mul_rn(om, r)
         ot = mul_rn(ot, r)
         if HAS_W:

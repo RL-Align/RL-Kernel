@@ -49,8 +49,15 @@ def mul_rn(a, b):
     Triton 3.8 rewrites ``p * (v * inv)`` (scalar, vector, scalar) for some
     unroll counts, which changed AttnRes bits for exactly five sources; every
     bit-critical forward product goes through this helper instead.
+
+    It also keeps the operation scalar. LLVM's SLP vectorizer otherwise packs
+    neighbouring FP32 ops into ``mul.rn.f32x2`` / ``add.rn.f32x2``, and the
+    CUDA 13.0 ptxas (V13.0.88, which ``flashinfer`` selects through
+    ``TRITON_PTXAS_BLACKWELL_PATH``) contracts such a pair into ``FFMA2``
+    despite ``.rn`` and ``--fmad=false``; Triton's bundled ptxas does not.
+    Scalar ``.rn`` operations are never contracted by either.
     """
-    a, b = tl.broadcast(a.to(tl.float32), b.to(tl.float32))
+    a, b = tl.broadcast(tl.cast(a, tl.float32), tl.cast(b, tl.float32))
     return tl.inline_asm_elementwise(
         "mul.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32, is_pure=True, pack=1
     )
@@ -59,9 +66,22 @@ def mul_rn(a, b):
 @triton.jit
 def add_rn(a, b):
     """FP32 ``a + b`` as one PTX ``add.rn.f32`` per element (see ``mul_rn``)."""
-    a, b = tl.broadcast(a.to(tl.float32), b.to(tl.float32))
+    a, b = tl.broadcast(tl.cast(a, tl.float32), tl.cast(b, tl.float32))
     return tl.inline_asm_elementwise(
         "add.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+@triton.jit
+def one_minus_rn(a):
+    """FP32 ``1 - a`` as one PTX ``sub.rn.f32`` per element (see ``mul_rn``)."""
+    return tl.inline_asm_elementwise(
+        "sub.rn.f32 $0, 0f3F800000, $1;",
+        "=r,r",
+        [tl.cast(a, tl.float32)],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
     )
 
 

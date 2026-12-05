@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from ._common import LAUNCH_OPTS, det_colsum, mul_rn, require_cuda
+from ._common import LAUNCH_OPTS, add_rn, det_colsum, mul_rn, require_cuda
 from .attn_res import inv_hidden, lane_split, row_tree
 
 
@@ -59,7 +59,9 @@ def _rms_fwd_kernel(
     rows = (tl.program_id(0) * BR + tl.arange(0, BR)).to(tl.int64)
     rmask = rows < ROWS
     xm, xt = load_row_tile(X, rows, rmask, H, M, TL)
-    r = libdevice.rsqrt(row_tree(xm * xm, xt * xt, BR, M, TL) * INV_H + EPS)
+    r = libdevice.rsqrt(
+        add_rn(mul_rn(row_tree(mul_rn(xm, xm), mul_rn(xt, xt), BR, M, TL), INV_H), EPS)
+    )
     ym = mul_rn(xm, r[:, None])
     yt = mul_rn(xt, r[:, None])
     if HAS_W:
@@ -89,14 +91,14 @@ def _rms_bwd_kernel(
         gm = dym * wm
         gt = dyt * wt
         store_row_tile(DWROWS, dym * xm * r[:, None], dyt * xt * r[:, None], rows, rmask, H, M, TL)
-    s = tl.sum(gm * xm, axis=1)
+    s = tl.sum(mul_rn(gm, xm), axis=1)
     if TL > 0:
-        s = s + tl.sum(gt * xt, axis=1)
+        s = s + tl.sum(mul_rn(gt, xt), axis=1)
     coef = r * r * r * s * INV_H
     store_row_tile(
         DX,
-        r[:, None] * gm - xm * coef[:, None],
-        r[:, None] * gt - xt * coef[:, None],
+        add_rn(mul_rn(r[:, None], gm), -mul_rn(xm, coef[:, None])),
+        add_rn(mul_rn(r[:, None], gt), -mul_rn(xt, coef[:, None])),
         rows,
         rmask,
         H,

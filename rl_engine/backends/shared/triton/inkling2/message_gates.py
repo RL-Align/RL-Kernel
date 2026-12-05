@@ -44,9 +44,11 @@ from triton.language.extra.cuda import libdevice
 from ._common import (
     LAUNCH_OPTS,
     TOKEN_CHUNK,
+    add_rn,
     det_colsum,
     det_matmul,
     mul_rn,
+    one_minus_rn,
     require_cuda,
     tree_sum_rows,
 )
@@ -69,9 +71,13 @@ def _rstd_kernel(
     rows = (tl.program_id(0) * BR + tl.arange(0, BR)).to(tl.int64)
     rmask = rows < T
     xm, xt = load_row_tile(D, rows, rmask, H, MM, TL)
-    rd = libdevice.rsqrt(row_tree(xm * xm, xt * xt, BR, MM, TL) * INV_H + _EPS)
+    rd = libdevice.rsqrt(
+        add_rn(mul_rn(row_tree(mul_rn(xm, xm), mul_rn(xt, xt), BR, MM, TL), INV_H), _EPS)
+    )
     xm, xt = load_row_tile(M, rows, rmask, H, MM, TL)
-    rm = libdevice.rsqrt(row_tree(xm * xm, xt * xt, BR, MM, TL) * INV_H + _EPS)
+    rm = libdevice.rsqrt(
+        add_rn(mul_rn(row_tree(mul_rn(xm, xm), mul_rn(xt, xt), BR, MM, TL), INV_H), _EPS)
+    )
     tl.store(RSTD + rows * 2, rd, mask=rmask)
     tl.store(RSTD + rows * 2 + 1, rm, mask=rmask)
 
@@ -166,12 +172,15 @@ def _blend_kernel(
     offs = rows[:, None] * H + nn[None, :]
     d = tl.load(D + offs, mask=m2, other=0.0).to(tl.float32)
     m = tl.load(M + offs, mask=m2, other=0.0).to(tl.float32)
-    out = (1.0 - libdevice.tanh(f)) * d + libdevice.tanh(g) * m
+    # Scalar .rn ops: the packed f32x2 form is contracted to FFMA2 by ptxas 13.0.
+    out = add_rn(mul_rn(one_minus_rn(libdevice.tanh(f)), d), mul_rn(libdevice.tanh(g), m))
     tl.store(OUT + offs, out, mask=m2)
     if NORM:
         # Pair-tree sum of this aligned 128-column block: a subtree of the row tree.
         o = tl.where(m2, out, 0.0)
-        tl.store(SSP + rows * NBP + tl.program_id(1), tree_sum_rows(o * o, BM, BN), mask=rmask)
+        tl.store(
+            SSP + rows * NBP + tl.program_id(1), tree_sum_rows(mul_rn(o, o), BM, BN), mask=rmask
+        )
 
 
 @triton.jit
@@ -187,7 +196,7 @@ def _out_norm_kernel(
     sp = tl.load(
         SSP + rows[:, None] * NBP + tl.arange(0, NBPC)[None, :], mask=rmask[:, None], other=0.0
     )
-    r = libdevice.rsqrt(tree_sum_rows(sp, BM, NBPC) * INV_H + EPS)
+    r = libdevice.rsqrt(add_rn(mul_rn(tree_sum_rows(sp, BM, NBPC), INV_H), EPS))
     m2 = rmask[:, None] & nmask[None, :]
     offs = rows[:, None] * H + nn[None, :]
     y = mul_rn(tl.load(OUT + offs, mask=m2, other=0.0), r[:, None])
@@ -216,7 +225,7 @@ def _out_norm_bwd_partial_kernel(
         g = dy * tl.load(W + nn, mask=nmask, other=0.0).to(tl.float32)[None, :]
         r = tl.load(RO + rows, mask=rmask, other=0.0)
         tl.store(DWROWS + offs, dy * o * r[:, None], mask=m2)
-    tl.store(SP + rows * NB + tl.program_id(1), tl.sum(g * o, axis=1), mask=rmask)
+    tl.store(SP + rows * NB + tl.program_id(1), tl.sum(mul_rn(g, o), axis=1), mask=rmask)
 
 
 @triton.jit
@@ -239,7 +248,7 @@ def _out_norm_bwd_final_kernel(
     if HAS_W:
         g = g * tl.load(W + nn, mask=nmask, other=0.0).to(tl.float32)[None, :]
     coef = r * r * r * s * INV_H
-    tl.store(DOUT + offs, r[:, None] * g - o * coef[:, None], mask=m2)
+    tl.store(DOUT + offs, add_rn(mul_rn(r[:, None], g), -mul_rn(o, coef[:, None])), mask=m2)
 
 
 @triton.jit
@@ -277,8 +286,8 @@ def _gate_bwd_kernel(
     tl.store(DD + offs, dy * (1.0 - tf), mask=m2)
     tl.store(DM + offs, dy * tg, mask=m2)
     goffs = rows[:, None] * (2 * H) + nn[None, :]
-    tl.store(DGF + goffs, (dy * m * (1.0 - tg * tg)).to(tl.bfloat16), mask=m2)
-    tl.store(DGF + goffs + H, (-(dy * d) * (1.0 - tf * tf)).to(tl.bfloat16), mask=m2)
+    tl.store(DGF + goffs, (dy * m * one_minus_rn(mul_rn(tg, tg))).to(tl.bfloat16), mask=m2)
+    tl.store(DGF + goffs + H, (-(dy * d) * one_minus_rn(mul_rn(tf, tf))).to(tl.bfloat16), mask=m2)
 
 
 @triton.jit
@@ -310,7 +319,7 @@ def _norm_bwd_partial_kernel(
     j = tl.program_id(1)
     rmask = rows < T
     x, dn, m2, offs, half, cols = _norm_tile(D, M, WD, DH, rows, rmask, j, H, NBH, R, BN)
-    tl.store(SP + rows * (2 * NBH) + j, tl.sum(dn * x, axis=1), mask=rmask)
+    tl.store(SP + rows * (2 * NBH) + j, tl.sum(mul_rn(dn, x), axis=1), mask=rmask)
     rstd = tl.load(RSTD + rows * 2 + half, mask=rmask, other=0.0)
     tl.store(
         NB + rows[:, None] * (2 * H) + (half * H + cols)[None, :],
@@ -347,7 +356,7 @@ def _norm_bwd_final_kernel(
         s = s + tl.load(SP + base + b, mask=rmask, other=0.0)
     rstd = tl.load(RSTD + rows * 2 + half, mask=rmask, other=0.0)
     coef = rstd * rstd * rstd * s * INV_H
-    gx = rstd[:, None] * dn - x * coef[:, None]
+    gx = add_rn(mul_rn(rstd[:, None], dn), -mul_rn(x, coef[:, None]))
     if half == 0:
         tl.store(DD + offs, tl.load(DD + offs, mask=m2, other=0.0) + gx, mask=m2)
     else:
