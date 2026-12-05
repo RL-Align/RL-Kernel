@@ -398,7 +398,9 @@ def _fused_rows(rows, targets, *, with_entropy, entropy_requires_grad):
         )
     if rows.size(0) == 0:
         raise RuntimeError("ARITH=v3: a microbatch without response rows")
-    if with_entropy and entropy_requires_grad:
+    # PackedSlices.forward_log_probs leaves entropy_requires_grad at its default (True) in
+    # Miles' no-grad old-logprob pass: only a request under autograd asks for a gradient
+    if with_entropy and entropy_requires_grad and torch.is_grad_enabled():
         raise RuntimeError("ARITH=v3 has no entropy gradient (entropy_coef must be 0)")
     targets = targets.to(device=rows.device, dtype=torch.int64)
     if not with_entropy:

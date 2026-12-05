@@ -222,3 +222,20 @@ def test_packed_slices_refuse_unsupported_options(strict):
     with pytest.raises(RuntimeError, match="no TP"):
         strict._fused_packed(tp2, hidden, args=ARGS, rollout_sampling_mask=None, **kwargs)
     assert head.calls == []
+
+
+def test_entropy_grad_request_under_no_grad_is_a_metric(strict):
+    """Miles' old-logprob pass (no_grad) leaves entropy_requires_grad at its default True."""
+    head, hidden, _ = _setup(strict)
+    processors, _ = _packed_processors(strict, hidden)
+    with torch.no_grad():
+        res = strict._fused_packed(
+            processors,
+            hidden,
+            args=ARGS,
+            with_entropy=True,
+            entropy_requires_grad=True,
+            rollout_sampling_mask=None,
+            **LAYOUT,
+        )
+    assert head.calls == [(5, True, False)] and len(res["entropy"]) == 2
