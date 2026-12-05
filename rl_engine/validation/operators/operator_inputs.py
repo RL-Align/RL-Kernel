@@ -31,6 +31,7 @@ def make_operator_inputs(
         "matmul": _make_matmul_inputs,
         "det_gemm": _make_det_gemm_inputs,
         "attention": _make_attention_inputs,
+        "gen_joint_attention": _make_gen_joint_attention_inputs,
         "prefix_shared_attention": _make_prefix_shared_attention_inputs,
         "cp_attention": _make_cp_attention_inputs,
         "logp": _make_logp_inputs,
@@ -61,6 +62,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "matmul": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "det_gemm": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
+        "gen_joint_attention": f"{batch}x{seq}x28x4x128",
         "prefix_shared_attention": f"{batch}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}"
         f"x{seq}x{DEFAULT_HEAD_DIM}",
         "cp_attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}xcp2",
@@ -180,6 +182,23 @@ def _make_attention_inputs(
         inputs["key_padding_mask"] = key_padding_mask
 
     return inputs
+
+
+def _make_gen_joint_attention_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    batch, seq = _batch_seq(args)
+    k_offsets = [0]
+    for i in range(batch):
+        k_offsets.append(k_offsets[-1] + seq + (32, 8, 0)[i % 3])
+    return {
+        "q": _floating_tensor((batch * seq, 28, 128), args, dtype, device, 0),
+        "k": _floating_tensor((k_offsets[-1], 4, 128), args, dtype, device, 1),
+        "v": _floating_tensor((k_offsets[-1], 4, 128), args, dtype, device, 2),
+        "cu_seqlens_q": torch.arange(batch + 1, dtype=torch.int32, device="cpu") * seq,
+        "cu_seqlens_k": torch.tensor(k_offsets, dtype=torch.int32, device="cpu"),
+        "causal": True,
+    }
 
 
 def _make_prefix_shared_attention_inputs(
