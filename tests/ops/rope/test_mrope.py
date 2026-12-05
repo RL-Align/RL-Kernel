@@ -386,6 +386,10 @@ class TestMRoPECudaBatchInvariance:
         x_full = torch.randn(5, 16, 23, QWEN4_HEAD_DIM, device=device, generator=gen).to(dtype)
         g_full = torch.randn_like(x_full)
         pos_full = _make_vision_positions_3d(5, 23, device)
+        # Right padding: 9 unrelated tokens at position 0 appended to a sequence.
+        x_pad = torch.randn(1, 16, 9, QWEN4_HEAD_DIM, device=device, generator=gen).to(dtype)
+        g_pad = torch.randn_like(x_pad)
+        pos_pad = torch.zeros(3, 1, 9, dtype=torch.long, device=device)
 
         xf = x_full.clone().requires_grad_(True)
         yf = mrope_cuda(xf, pos_full)
@@ -397,6 +401,12 @@ class TestMRoPECudaBatchInvariance:
             ys.backward(g_full[i : i + 1])
             _assert_bitwise_equal(yf[i], ys[0], f"batch fwd row {i}")
             _assert_bitwise_equal(xf.grad[i], xs.grad[0], f"batch bwd row {i}")
+
+            xp = torch.cat((x_full[i : i + 1], x_pad), dim=2).requires_grad_(True)
+            yp = mrope_cuda(xp, torch.cat((pos_full[:, i : i + 1, :], pos_pad), dim=2))
+            yp.backward(torch.cat((g_full[i : i + 1], g_pad), dim=2))
+            _assert_bitwise_equal(yp[0, :, :23], yf[i], f"padded fwd row {i}")
+            _assert_bitwise_equal(xp.grad[0, :, :23], xf.grad[i], f"padded bwd row {i}")
 
     def test_packed_unrelated_tokens_invariance_bitwise(self):
         from rl_engine.backends.cuda.rope.mrope import mrope_cuda
