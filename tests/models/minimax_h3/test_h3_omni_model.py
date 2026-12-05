@@ -915,6 +915,50 @@ class TestInstallLifecycle:
         )
         assert om.check_engine_config(ok, tp=4) == []
 
+    def test_an_attention_the_actor_cannot_run_is_refused_before_any_change(self, monkeypatch):
+        """``attention`` must be one of the grid attentions; checked in the first phase."""
+
+        ext = self._ext(monkeypatch, [])
+        dit = ext.model_runner.pipeline.transformer
+        with pytest.raises(RuntimeError, match="no rank changed"):
+            ext.rlk_h3_install("ckpt", release_weights=True, attention="sdpa")
+        assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
+
+    def test_an_unavailable_fa4_is_refused_before_the_release(self, monkeypatch):
+        """FA4 is resolved in the check phase: a rank without it leaves vLLM-Omni's DiT loaded."""
+
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+        def missing():
+            raise ImportError("no FlashAttention 4")
+
+        monkeypatch.setattr(fa4_attention, "core", missing)
+        ext = self._ext(monkeypatch, [])
+        dit = ext.model_runner.pipeline.transformer
+        with pytest.raises(RuntimeError, match="no rank changed"):
+            ext.rlk_h3_install("ckpt", release_weights=True, attention="fa4")
+        assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
+
+    @pytest.mark.parametrize("attention", ["h3_full", "fa4"])
+    def test_the_actor_attention_reaches_the_rollout_grid(self, monkeypatch, attention):
+        """``rlk_h3_install(attention=...)`` builds the rollout grid with that attention."""
+
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+        from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
+
+        monkeypatch.setattr(fa4_attention, "core", lambda: object())
+        ext = self._ext(monkeypatch, [])
+        stub = om.tp_grid_from_group
+        seen = {}
+
+        def capture(*args, **kwargs):
+            seen.update(kwargs)
+            return stub(*args, **kwargs)
+
+        monkeypatch.setattr(om, "tp_grid_from_group", capture)
+        assert len(ext.rlk_h3_install("ckpt", attention=attention)) == 4
+        assert seen == {"attention": attention}
+
 
 class TestRolloutReportGates:
     """The G3 tool's gates: every batched call has its alone twin; replays read this run only."""
@@ -935,6 +979,20 @@ class TestRolloutReportGates:
         ]  # B's batched input differs
         assert batch_twins(drifted) == (2, 1)
         assert batch_twins([call("a", 1)]) == (0, 0)
+
+    def test_canonical_replays_the_engine_runs_attention(self):
+        from tools.validation.models import h3_omni_rollout_report as tool
+
+        engine = {"install": [[{"attention": "fa4", "strict_boundaries": False}] * 4]}
+        assert tool.canonical_settings(engine, None, True) == ("fa4", False)
+        assert tool.canonical_settings(engine, "fa4", True) == ("fa4", False)
+        with pytest.raises(ValueError, match="differs from the engine run's 'fa4'"):
+            tool.canonical_settings(engine, "h3_full", False)
+        # a record from before the option ran h3_full; no record: this stage's flags
+        older = {"install": [[{"strict_boundaries": True}]]}
+        assert tool.canonical_settings(older, None, False) == ("h3_full", True)
+        assert tool.canonical_settings({}, None, False) == ("h3_full", False)
+        assert tool.canonical_settings({}, "fa4", True) == ("fa4", True)
 
     def test_replays_read_only_this_runs_listed_captures(self, tmp_path):
         from types import SimpleNamespace
