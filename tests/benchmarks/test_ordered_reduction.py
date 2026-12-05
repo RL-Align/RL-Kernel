@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
+"""Check reproducible workloads, case discovery and timing dispatch on CPU."""
 
 from enum import Enum
 from functools import partial
@@ -15,7 +16,7 @@ pytestmark = pytest.mark.unit
 
 
 class _ExampleOrdering(str, Enum):
-    """Exercise multi-strategy dispatch while the production registry is empty."""
+    """Two test-only orderings with distinct values for tracing provider calls."""
 
     FIRST = "first"
     SECOND = "second"
@@ -23,6 +24,7 @@ class _ExampleOrdering(str, Enum):
 
 @pytest.mark.parametrize(("operation", "padding"), [("sum", 0), ("mul", 1)])
 def test_benchmark_inputs_share_values_across_layouts(operation, padding):
+    """Check that dtype, batch and stride variants see the same source values and padding."""
     inputs = {
         (length, x.shape[0], x.dtype, x.stride(-1)): x
         for length, x in benchmark.benchmark_inputs(operation)
@@ -42,16 +44,19 @@ def test_benchmark_inputs_share_values_across_layouts(operation, padding):
 
 @pytest.mark.parametrize("operation", ["sum", "add"])
 def test_empty_orderings_list_native_baselines(operation):
+    """Keep each native addition baseline available once with an empty ordering selection."""
     assert list(benchmark.benchmark_cases(operation, ())) == [("tl.sum", None), ("torch.sum", None)]
 
 
 @pytest.mark.parametrize("operation", ["mul", "sub"])
 def test_benchmark_rejects_empty_case_list(operation):
+    """Report an empty selection when the operation also has no native baseline."""
     with pytest.raises(ValueError, match=f"No benchmark cases for '{operation}'"):
         benchmark.run_benchmark(operation, {}, synchronize=Mock(), orderings=iter(()))
 
 
 def test_cli_labels_native_baselines(monkeypatch, capsys):
+    """Keep the native-only notice on stderr so stdout contains just the provider rows."""
     monkeypatch.setattr(
         benchmark, "benchmark_cases", partial(benchmark.benchmark_cases, orderings=())
     )
@@ -63,6 +68,7 @@ def test_cli_labels_native_baselines(monkeypatch, capsys):
 
 @pytest.mark.parametrize("mode", [[], ["--list-inputs"]], ids=["cases", "inputs"])
 def test_cli_rejects_unknown_operation(mode, capsys):
+    """Reject an invalid operation before printing either inputs or providers."""
     with pytest.raises(SystemExit) as error:
         benchmark.main([*mode, "--operation", "unknown"])
     assert error.value.code == 2
@@ -86,6 +92,7 @@ def test_cli_rejects_unknown_operation(mode, capsys):
     ids=["registered", "injected"],
 )
 def test_benchmark_visits_both_backends_for_each_strategy(operation, options, expected_orders):
+    """Verify provider arguments, sample counts and completion barriers for every case."""
     providers = {name: Mock() for name in ("tl.sum", "torch.sum", "triton", "pytorch")}
     barrier = Mock()
     samples = benchmark.run_benchmark(

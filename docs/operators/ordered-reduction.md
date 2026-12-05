@@ -1,8 +1,9 @@
 # Ordered reductions
 
-The Triton and PyTorch entry points share two signatures. A fused kernel imports
-`ordered` from `rl_engine.backends.shared.triton.reduction`. Its eager reference
-imports `ordered` from `rl_engine.reference.reduction`.
+Use these helpers when a fused Triton kernel and an eager PyTorch reference
+need to combine the same values in the same order. They share two signatures.
+Computing a nonempty reduction requires a registered strategy. The framework
+PR provides the API and harness with an empty registry.
 
 ```python
 sum(input, axis=None, reduction_ordering=None)
@@ -14,6 +15,29 @@ end and `axis=None` selects all elements in logical row-major order.
 `sum` passes its arguments to `reduce` with built-in addition. Triton's
 `ordered.add` and `ordered.mul` correspond to `torch.add` and `torch.mul`.
 
+For example, to compute one product per row, choose a `ReductionOrdering`
+member on the host. Pass its `.value` as the fused kernel's `ORDER` argument
+and use the same member in the eager reference. Both results have shape
+`(rows,)` for input of shape `(rows, columns)`.
+
+```python
+import torch
+import triton
+import triton.language as tl
+
+from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
+from rl_engine.reference.reduction import ordered as torch_ordered
+
+
+@triton.jit
+def row_products(tile, ORDER: tl.constexpr):
+    return triton_ordered.reduce(tile, -1, triton_ordered.mul, reduction_ordering=ORDER)
+
+
+def reference_row_products(x, member):
+    return torch_ordered.reduce(x, -1, torch.mul, reduction_ordering=member.value)
+```
+
 Both entry points require a positive reduction-axis length. The caller handles
 logical empty rows and chooses the values for masked lanes. For example, a
 fused kernel can compute a sum of squares on a fixed-width tile.
@@ -21,7 +45,7 @@ fused kernel can compute a sum of squares on a fixed-width tile.
 ```python
 offsets = tl.arange(0, BLOCK)  # BLOCK is at least 1
 x = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=0)
-total = ordered.sum(x * x)
+total = triton_ordered.sum(x * x)
 ```
 
 When `n_cols == 0`, every lane holds zero and this sum returns zero. A caller
@@ -34,10 +58,10 @@ rows and returns an empty tensor of shape `(0,)`.
 
 ## Adding a strategy
 
-The framework starts with an empty `ReductionOrdering` enum and a placeholder
-in each backend's `reduce` for nonempty inputs. Add one enum member in the
-same PR as its PyTorch and Triton implementations. The release default will be
-chosen after the strategies have been benchmarked.
+Import `ReductionOrdering` from `rl_engine.contracts.operators.ordered_reduction`.
+Add one enum member in the same PR as its PyTorch and Triton implementations.
+`reduction_ordering=None` requests the shared default. The release default
+will be chosen after the strategies have been benchmarked.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new
 member runs the CPU sum tests and gets a benchmark case for each backend.
@@ -70,11 +94,31 @@ the same logical values. For example, source lengths 255, 256 and 257 use
 padded widths 256, 256 and 512. Padding uses zero for sum, addition and
 subtraction, or one for multiplication.
 
-For each input, bind all providers to the same prepared tensor `x` and call
-`run_benchmark(operation, providers, synchronize=...)`. The harness collects
-raw end-to-end samples in microseconds. For addition it runs native `tl.sum`
-and `torch.sum` once per workload, then measures the `triton` and `pytorch`
-providers for each registered ordering.
+To time one input, bind all providers to the same tensor and axis. In the
+example below, the caller supplies `launch_native_sum` and `launch_ordered_sum`
+to launch the two Triton kernels, and `synchronize` to wait for `device`.
+
+```python
+from functools import partial
+
+from benchmarks.operators.reduction.benchmark_ordered_reduction import (
+    benchmark_inputs,
+    run_benchmark,
+)
+
+source_length, x = next(benchmark_inputs("sum", device=device))
+providers = {
+    "tl.sum": partial(launch_native_sum, x, axis=-1),
+    "torch.sum": partial(torch.sum, x, dim=-1, dtype=x.dtype),
+    "triton": partial(launch_ordered_sum, x, axis=-1),
+    "pytorch": partial(torch_ordered.sum, x, axis=-1),
+}
+samples = run_benchmark("sum", providers, synchronize=synchronize)
+```
+
+`samples["torch.sum", None]` contains the native PyTorch times in microseconds.
+For a registered `member`, `samples["triton", member.value]` and
+`samples["pytorch", member.value]` contain the two sets of ordered timings.
 
 The [implementation plan](https://github.com/RL-Align/RL-Kernel/issues/728#user-content-implementation-plan)
 lists the per-strategy numerical acceptance cases and benchmark workloads.

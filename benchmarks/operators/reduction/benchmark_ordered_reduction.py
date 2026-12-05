@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Benchmark a prepared workload across ordered reductions and native sum baselines."""
+"""Compare ordered Triton and PyTorch reductions on the same prepared tensor.
+
+Use ``benchmark_inputs`` to create workloads and ``run_benchmark`` to time the
+callables supplied by the caller. Running this module as a CLI lists the
+providers for one operation. Pass ``--list-inputs`` to inspect its input shapes.
+"""
 
 import argparse
 import sys
@@ -18,7 +23,20 @@ _OPERATIONS = ("sum", "add", "mul", "sub")
 def benchmark_inputs(
     operation: str = "sum", *, device: str | torch.device = "cpu"
 ) -> Iterator[tuple[int, torch.Tensor]]:
-    """Yield (source length, padded rows). Bind all providers to the same tensor before timing."""
+    """Yield ``(source_length, rows)`` on ``device`` for one benchmark operation.
+
+    Choose ``sum``, ``add``, ``mul`` or ``sub``. Each row contains ``source_length``
+    values, padded to the smallest power-of-two width that fits them. The
+    padding is one for multiplication and zero for the other operations.
+    Reduce the full padded width and pass the same tensor to every provider.
+
+    Each source length has one-row and 32-row batches, column strides of 1
+    and 2, and BF16 values paired with their exact FP32 casts.
+
+    >>> length, rows = next(benchmark_inputs())
+    >>> length, tuple(rows.shape), rows.dtype
+    (255, (1, 256), torch.bfloat16)
+    """
     if operation not in _OPERATIONS:
         raise ValueError(f"No benchmark inputs defined for {operation!r}")
     generator = torch.Generator(device="cpu").manual_seed(0)
@@ -46,7 +64,17 @@ def benchmark_inputs(
 def benchmark_cases(
     operation: str, orderings: Iterable[ReductionOrdering] = ReductionOrdering
 ) -> Iterator[tuple[str, str | None]]:
-    """Yield each baseline once and both backends for every ordering."""
+    """Yield ``(provider_name, ordering_value)`` keys for one operation.
+
+    Pass an iterable of enum members to select strategies. The default
+    visits all registered members and yields ``triton`` and ``pytorch`` for
+    each. The addition workloads (``sum``, ``add``) also yield each native
+    baseline once, with ordering ``None``. An empty selection for an operation
+    without a native baseline raises ``ValueError``.
+
+    >>> list(benchmark_cases("sum", orderings=()))
+    [('tl.sum', None), ('torch.sum', None)]
+    """
     orderings = tuple(orderings)
     if operation in ("sum", "add"):
         yield "tl.sum", None
@@ -67,10 +95,22 @@ def run_benchmark(
     warmup: int = 3,
     repeats: int = 10,
 ) -> dict[tuple[str, str | None], list[float]]:
-    """Return raw end-to-end samples in microseconds for one input configuration.
+    """Time the selected providers on one prepared workload.
 
-    Providers have the workload arguments bound. Ordered providers additionally accept
-    reduction_ordering. The caller supplies the completion barrier for its workload.
+    ``operation`` and ``orderings`` select cases as in ``benchmark_cases``.
+    Map each selected provider name to a host callable in ``providers``. Bind
+    the input, axis, combiner and any launch arguments in advance. Native
+    baselines take no arguments. The ``triton`` and ``pytorch`` callables accept
+    the keyword ``reduction_ordering``. The ``tl.sum`` provider launches the
+    caller's native Triton kernel.
+
+    For each case, run ``warmup`` calls and wait once. Then time ``repeats``
+    individual calls, including ``synchronize()`` in each wall-clock sample.
+    Supply a zero-argument function that waits for the workload to finish
+    on its device. Synchronous CPU workloads can use ``lambda: None``.
+
+    Return a dict keyed by ``(provider_name, ordering_value)``, with a list
+    of elapsed times in microseconds per key. Both counts must be positive.
     """
     if warmup < 1 or repeats < 1:
         raise ValueError("warmup and repeats must be positive")
@@ -93,6 +133,12 @@ def run_benchmark(
 
 
 def main(argv: list[str] | None = None) -> None:
+    """List benchmark cases or input configurations for ``--operation`` on stdout.
+
+    Pass ``--list-inputs`` for the input matrix. With an empty registry, the
+    addition case listing identifies the native baselines on stderr.
+    Omitting ``argv`` reads the command-line arguments.
+    """
     parser = argparse.ArgumentParser(description="List the benchmark cases for one workload.")
     parser.add_argument("--operation", choices=_OPERATIONS, default="sum")
     parser.add_argument(
