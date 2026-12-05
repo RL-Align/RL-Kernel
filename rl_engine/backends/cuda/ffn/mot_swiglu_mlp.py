@@ -59,8 +59,11 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
     ):
         # Pinned fixed-tile no-split-K GEMM with FP32 accumulation (SM80+).
-        pid_m = tl.program_id(0).to(tl.int64)
-        pid_n = tl.program_id(1).to(tl.int64)
+        # 1D tile grid with 64-bit decoding avoids CUDA's 65,535 grid.y ceiling.
+        tiles_n = tl.cdiv(N, BLOCK_N).to(tl.int64)
+        pid = tl.program_id(0).to(tl.int64)
+        pid_m = pid // tiles_n
+        pid_n = pid - pid_m * tiles_n
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
         offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
@@ -137,7 +140,7 @@ def _triton_bf16_mm(a: Tensor, b: Tensor) -> Tensor:
     if k_size == 0:
         out.zero_()
         return out
-    grid = (triton.cdiv(m_size, _TRITON_BLOCK_M), triton.cdiv(n_size, _TRITON_BLOCK_N))
+    grid = (triton.cdiv(m_size, _TRITON_BLOCK_M) * triton.cdiv(n_size, _TRITON_BLOCK_N),)
     _det_gemm_bf16_triton_kernel[grid](
         a,
         b,
@@ -256,9 +259,7 @@ def _swiglu_packed_forward(gate_up: Tensor, backend: str) -> Tensor:
         if n == 0:
             return out
         grid = (triton.cdiv(n, _TRITON_ACT_BLOCK),)
-        _swiglu_packed_fwd_triton_kernel[grid](
-            gate_up_c, out, n, width, BLOCK=_TRITON_ACT_BLOCK
-        )
+        _swiglu_packed_fwd_triton_kernel[grid](gate_up_c, out, n, width, BLOCK=_TRITON_ACT_BLOCK)
         return out
     return _C.swiglu_packed_forward(gate_up)
 
@@ -315,9 +316,7 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                         gate_up_save = gate_up
                     if down_weight.requires_grad:
                         act_save = act
-                saved.extend(
-                    (indices, gate_up_weight, down_weight, x_save, gate_up_save, act_save)
-                )
+                saved.extend((indices, gate_up_weight, down_weight, x_save, gate_up_save, act_save))
         ctx.save_for_backward(*saved)
         return y
 

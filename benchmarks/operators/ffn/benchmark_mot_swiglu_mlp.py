@@ -11,10 +11,7 @@ import torch
 from torch import Tensor
 
 from rl_engine.backends.cuda.ffn.mot_swiglu_mlp import mot_swiglu_mlp_backend
-from rl_engine.contracts.operators.mot_swiglu_mlp import (
-    BAGEL_HIDDEN_SIZE,
-    BAGEL_INTERMEDIATE_SIZE,
-)
+from rl_engine.contracts.operators.mot_swiglu_mlp import BAGEL_HIDDEN_SIZE, BAGEL_INTERMEDIATE_SIZE
 from rl_engine.ops.ffn import mot_swiglu_mlp
 from rl_engine.reference.ffn import native_mot_swiglu_mlp
 

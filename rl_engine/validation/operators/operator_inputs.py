@@ -8,10 +8,7 @@ from typing import Any
 
 import torch
 
-from rl_engine.contracts.operators.mot_swiglu_mlp import (
-    BAGEL_HIDDEN_SIZE,
-    BAGEL_INTERMEDIATE_SIZE,
-)
+from rl_engine.contracts.operators.mot_swiglu_mlp import BAGEL_HIDDEN_SIZE, BAGEL_INTERMEDIATE_SIZE
 
 DEFAULT_HIDDEN = 4096
 DEFAULT_N_HEADS = 32
@@ -249,16 +246,20 @@ def _make_mot_swiglu_mlp_inputs(
         "x": _floating_tensor((tokens, hidden), args, torch.float32, device, 0).to(dtype),
         "und_gate_up_weight": _floating_tensor(
             (2 * intermediate, hidden), args, torch.float32, device, 1
-        ).mul_(hidden**-0.5).to(dtype),
-        "und_down_weight": _floating_tensor(
-            (hidden, intermediate), args, torch.float32, device, 2
-        ).mul_(intermediate**-0.5).to(dtype),
+        )
+        .mul_(hidden**-0.5)
+        .to(dtype),
+        "und_down_weight": _floating_tensor((hidden, intermediate), args, torch.float32, device, 2)
+        .mul_(intermediate**-0.5)
+        .to(dtype),
         "gen_gate_up_weight": _floating_tensor(
             (2 * intermediate, hidden), args, torch.float32, device, 3
-        ).mul_(hidden**-0.5).to(dtype),
-        "gen_down_weight": _floating_tensor(
-            (hidden, intermediate), args, torch.float32, device, 4
-        ).mul_(intermediate**-0.5).to(dtype),
+        )
+        .mul_(hidden**-0.5)
+        .to(dtype),
+        "gen_down_weight": _floating_tensor((hidden, intermediate), args, torch.float32, device, 4)
+        .mul_(intermediate**-0.5)
+        .to(dtype),
         "und_indices": rows[::2],
         "gen_indices": rows[1::2],
     }

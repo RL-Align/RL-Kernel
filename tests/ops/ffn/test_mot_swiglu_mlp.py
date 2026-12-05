@@ -594,3 +594,16 @@ def test_frozen_weights_skip_saving_unused_expert_activations():
     y_train = mot_swiglu_mlp(x_train, gu, dn, gu_train, dn_train, und, gen)
     (dx_train,) = torch.autograd.grad(y_train, (x_train,), grad_outputs=dy)
     _assert_same_bits(dx_frozen, dx_train)
+
+
+@pytest.mark.cuda_only
+@CUDA_BF16
+@pytest.mark.parametrize("intermediate", [2_097_120, 2_097_121])
+def test_triton_wide_intermediate_exceeding_grid_y_limit(monkeypatch, intermediate):
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
+    x = torch.zeros((1, 1), device="cuda", dtype=BF16)
+    gate_up = x.new_zeros((2 * intermediate, 1))
+    down = x.new_zeros((1, intermediate))
+    rows = torch.arange(1, device=x.device)
+    out = mot_swiglu_mlp(x, gate_up, down, gate_up, down, rows, rows[:0])
+    _assert_same_bits(out, x)
