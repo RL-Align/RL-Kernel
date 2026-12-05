@@ -26,7 +26,7 @@ def reduce(
     reduction_ordering: tl.constexpr = None,
     empty_value: tl.constexpr = None,
 ):
-    """Reduce a loaded tile. Call empty_result on the host if there are zero input elements."""
+    """Reduce a loaded tile. The calling operator handles empty inputs before kernel launch."""
     # TODO: Dispatch on reduction_ordering when the first strategy lands.
     tl.static_assert(False, "No ordered reduction strategy is implemented yet")
 
