@@ -28,7 +28,7 @@ y = mot_swiglu_mlp(
 | `und_indices`, `gen_indices` | `[T_und]`, `[T_gen]` | `torch.int32` or `torch.int64` |
 | Return `y` | `[T, H]` | `torch.bfloat16` |
 
-All operands must be on the same NVIDIA Hopper device. Strided operands are
+All operands must be on the same NVIDIA CUDA SM80+ device (Ampere/Ada/Hopper+). Strided operands are
 accepted. The two index tensors can be unsorted and must enumerate every row
 exactly once between them. The operator normalizes indices to `int64` for
 both gather and scatter. Either expert may have zero rows. First-order
@@ -40,15 +40,21 @@ Freezing an expert's weights still allows gradients to flow to its input rows.
 Set the same `RL_KERNEL_DET_GEMM_BACKEND` in rollout and training before
 starting either process.
 
-| Profile | GEMM arithmetic | Startup settings |
-| --- | --- | --- |
-| `sm90` | Fixed-order SM90 GEMMs with BF16 merges of FP32 K-tile accumulations at BAGEL dimensions | SM90-enabled RL-Kernel extension |
-| `cublaslt_nosplitk` | Full-K FP32 accumulation with BF16 output | `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` |
+| Profile | GEMM arithmetic | Supported GPUs | Startup settings |
+| --- | --- | --- | --- |
+| `sm90` | Fixed-order SM90 GEMMs with BF16 merges of FP32 K-tile accumulations at BAGEL dimensions | Hopper (SM90) | SM90-enabled RL-Kernel extension |
+| `cublaslt_nosplitk` | Full-K FP32 accumulation with BF16 output | Hopper (SM90) | `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` |
+| `triton` | Pinned 64x64x32 no-split-K FP32 accumulation with BF16 output | CUDA SM80+ (A100, Hopper+) | None (pure Triton GEMM + Triton SwiGLU, no `_C` extension required) |
+
+In `auto` mode, Hopper selects `cublaslt_nosplitk` when its startup environment
+variables are present and `sm90` otherwise; non-SM90 SM80+ CUDA GPUs (such as
+A100) select `triton`. Explicitly requesting `sm90` or `cublaslt_nosplitk` on
+non-SM90 GPUs fails closed without falling back.
 
 The cuBLASLt profile disables BF16 and FP16 reduced-precision reduction and
 Split-K before the first GEMM. Route selection fails closed if the required
-kernels or device are unavailable. The compiled packed SwiGLU kernel applies
-this operation order in both profiles:
+kernels or device are unavailable. Both the compiled packed SwiGLU kernel (SM90)
+and the Triton SwiGLU kernel (`triton`) apply this operation order:
 
 ```python
 act = ((gate.float() * (1.0 / (1.0 + (-gate.float()).exp()))) * up.float()).to(torch.bfloat16)
@@ -71,8 +77,8 @@ index dtype parity use integer bit-pattern checks.
 - Acceptance suite `tests/ops/ffn/test_mot_swiglu_mlp.py`
 - Benchmark `benchmarks/operators/ffn/benchmark_mot_swiglu_mlp.py`
 
-Run the benchmark on Hopper with `RL_KERNEL_DET_GEMM_BACKEND=sm90` or the
-cuBLASLt startup settings above. It reports synchronized eager latency and
+Run the benchmark on SM80+ GPUs (auto-selecting `triton` on A100, or `sm90` /
+`cublaslt_nosplitk` on Hopper). It reports synchronized eager latency and
 incremental peak PyTorch allocator memory for 512px, 1024px and packed
 three-branch 1024px CFG workloads. It compares the strict implementation
 against native PyTorch BF16 linear, SiLU and multiplication.

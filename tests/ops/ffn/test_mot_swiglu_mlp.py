@@ -16,7 +16,7 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.backends.cuda.ffn import MotSwiGLUMLPCudaOp
-from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
+from rl_engine.backends.cuda.ffn.mot_swiglu_mlp import mot_swiglu_mlp_backend
 from rl_engine.backends.extension import _C
 from rl_engine.contracts.operators.mot_swiglu_mlp import (
     BAGEL_HIDDEN_SIZE,
@@ -30,6 +30,12 @@ from rl_engine.validation.operators.operator_specs import make_candidate, make_o
 
 BF16 = torch.bfloat16
 H = BAGEL_HIDDEN_SIZE
+CUDA_BF16 = pytest.mark.skipif(
+    torch.version.hip is not None
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 8,
+    reason="requires NVIDIA CUDA SM80+",
+)
 HOPPER = pytest.mark.skipif(
     torch.version.hip is not None
     or not torch.cuda.is_available()
@@ -203,14 +209,15 @@ def test_operator_validation_entry():
 
 
 @pytest.mark.cuda_only
-@HOPPER
+@CUDA_BF16
 def test_swiglu_single_cast_operation_order_and_double_rounding():
     gate = torch.tensor([[0.78515625, 0.5]], dtype=BF16, device="cuda")
     up = torch.tensor([[1.7421875, 0.75]], dtype=BF16, device="cuda")
     packed = torch.cat((gate, up), dim=-1)
     explicit = ((gate.float() * (1.0 / (1.0 + (-gate.float()).exp()))) * up.float()).to(BF16)
     expected = torch.tensor([[0.9375, 0.2333984375]], dtype=BF16, device="cuda")
-    _assert_same_bits(_C.swiglu_packed_forward(packed), explicit)
+    if mot_swiglu_mlp_backend() != "triton":
+        _assert_same_bits(_C.swiglu_packed_forward(packed), explicit)
     _assert_same_bits(explicit, expected)
     assert (F.silu(gate.float()) * up.float()).to(BF16)[0, 0].item() == 0.94140625
     assert (F.silu(gate) * up)[0, 1].item() == 0.232421875
@@ -235,7 +242,7 @@ def bagel_weights():
 
 @pytest.mark.cuda_only
 @pytest.mark.ws1
-@HOPPER
+@CUDA_BF16
 @pytest.mark.parametrize("t_und", [0, 19], ids=["single-expert", "mixed"])
 def test_bagel_fp64_accuracy(bagel_weights, t_und):
     tokens = t_und + 1024
@@ -290,7 +297,7 @@ def _forward_dx(x, weights, indices, dy):
 
 @pytest.mark.cuda_only
 @pytest.mark.ws1
-@HOPPER
+@CUDA_BF16
 def test_bagel_batch_and_packing_invariance(bagel_weights):
     generator = torch.Generator(device="cuda").manual_seed(435)
     x, dy = (_sample((1024, H), generator) for _ in range(2))
@@ -310,7 +317,7 @@ def test_bagel_batch_and_packing_invariance(bagel_weights):
 
 @pytest.mark.cuda_only
 @pytest.mark.ws1
-@HOPPER
+@CUDA_BF16
 @pytest.mark.parametrize("vary_und", [True, False], ids=["fixed-gen", "fixed-und"])
 def test_bagel_modality_mix_invariance(bagel_weights, vary_und):
     generator = torch.Generator(device="cuda").manual_seed(435)
@@ -335,7 +342,7 @@ def test_bagel_modality_mix_invariance(bagel_weights, vary_und):
 
 @pytest.mark.cuda_only
 @pytest.mark.ws1
-@HOPPER
+@CUDA_BF16
 def test_bagel_frozen_und_and_int32_parity(bagel_weights):
     generator = torch.Generator(device="cuda").manual_seed(435)
     x = _sample((18, H), generator).requires_grad_()
@@ -362,7 +369,7 @@ def test_bagel_frozen_und_and_int32_parity(bagel_weights):
 
 
 @pytest.mark.cuda_only
-@HOPPER
+@CUDA_BF16
 @pytest.mark.parametrize("t_und,t_gen", [(0, 3), (3, 0), (0, 0)])
 def test_empty_experts_and_noncontiguous_operands(t_und, t_gen):
     generator = torch.Generator(device="cuda").manual_seed(435)
@@ -395,6 +402,8 @@ def test_empty_experts_and_noncontiguous_operands(t_und, t_gen):
     ],
 )
 def test_missing_extension_symbol_fails_closed(small_operands, monkeypatch, symbol):
+    if mot_swiglu_mlp_backend() == "triton":
+        pytest.skip("extension symbol check applies to SM90 backends")
     operands = tuple(tensor.cuda() for tensor in small_operands)
     und, gen = torch.arange(3, device="cuda").split((1, 2))
     monkeypatch.delattr(_C, symbol)
@@ -403,21 +412,52 @@ def test_missing_extension_symbol_fails_closed(small_operands, monkeypatch, symb
 
 
 @pytest.mark.cuda_only
-@HOPPER
+@CUDA_BF16
 def test_backend_switch_between_forward_and_backward_fails_closed(small_operands, monkeypatch):
     operands = [tensor.cuda().requires_grad_() for tensor in small_operands]
     und, gen = torch.arange(3, device="cuda").split((1, 2))
     y = mot_swiglu_mlp(*operands, und, gen)
-    other = "sm90" if det_gemm_backend() == "cublaslt_nosplitk" else "cublaslt_nosplitk"
+    active = mot_swiglu_mlp_backend()
+    other = "sm90" if active != "sm90" else "triton"
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", other)
-    with pytest.raises(RuntimeError, match="same GEMM backend"):
+    with pytest.raises(RuntimeError, match="same GEMM backend|requires SM90"):
         y.sum().backward()
+
+
+@pytest.mark.cuda_only
+@CUDA_BF16
+@pytest.mark.parametrize("requested", ["sm90", "cublaslt_nosplitk"])
+def test_non_sm90_rejects_hopper_backends(small_operands, monkeypatch, requested):
+    operands = tuple(tensor.cuda() for tensor in small_operands)
+    und, gen = torch.arange(3, device="cuda").split((1, 2))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
+    with pytest.raises(RuntimeError, match="requires SM90"):
+        mot_swiglu_mlp(*operands, und, gen)
+
+
+@pytest.mark.cuda_only
+@CUDA_BF16
+def test_explicit_triton_backend(small_operands, monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
+    assert mot_swiglu_mlp_backend() == "triton"
+    operands = tuple(tensor.cuda().requires_grad_() for tensor in small_operands)
+    und, gen = torch.arange(3, device="cuda").split((1, 2))
+    y = mot_swiglu_mlp(*operands, und, gen)
+    dy = (torch.ones_like(y).float() / y.shape[0]).to(BF16)
+    grads = torch.autograd.grad(y, operands, dy)
+    ref_ops = tuple(t.detach().double().requires_grad_() for t in operands)
+    y_ref = mot_swiglu_mlp_fp64(*ref_ops, und, gen)
+    ref_grads = torch.autograd.grad(y_ref, ref_ops, dy.double())
+    torch.testing.assert_close(y.double(), y_ref, atol=5e-2, rtol=2e-2)
+    for lhs, rhs in zip(grads, ref_grads, strict=True):
+        torch.testing.assert_close(lhs.double(), rhs, atol=1e-1, rtol=2e-2)
 
 
 @pytest.mark.cuda_only
 @HOPPER
 def test_cublaslt_split_k_is_disabled_on_first_gemm_in_fresh_process():
-    if det_gemm_backend() != "cublaslt_nosplitk":
+    if mot_swiglu_mlp_backend() != "cublaslt_nosplitk":
         pytest.skip("cold-start test applies to the cuBLASLt profile")
     script = """
         import importlib
@@ -469,7 +509,7 @@ def test_cublaslt_split_k_is_disabled_on_first_gemm_in_fresh_process():
     assert run.returncode == 0, run.stdout + run.stderr
 
 
-@HOPPER
+@CUDA_BF16
 def test_frozen_weights_skip_saving_unused_expert_activations():
     m, h, inter = 4096, 3584, 18944
     torch.manual_seed(435)
