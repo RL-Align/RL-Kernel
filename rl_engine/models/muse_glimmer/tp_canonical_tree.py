@@ -521,9 +521,11 @@ class _ColumnParallelGroup(torch.autograd.Function):
     def backward(ctx, *grad_outs):
         x, *w_shards = ctx.saved_tensors
         grads = [
-            g
-            if g is not None
-            else torch.zeros(*x.shape[:-1], w.size(0), dtype=x.dtype, device=x.device)
+            (
+                g
+                if g is not None
+                else torch.zeros(*x.shape[:-1], w.size(0), dtype=x.dtype, device=x.device)
+            )
             for g, w in zip(grad_outs, w_shards, strict=True)
         ]
         grad_x = column_parallel_input_grad(

@@ -1,4 +1,4 @@
-Sat Dec  5 00:02:31 2026       
+Sat Dec  5 00:02:31 2026
 +-----------------------------------------------------------------------------------------+
 | NVIDIA-SMI 610.57.04              KMD Version: 610.57.04     CUDA UMD Version: 13.3     |
 +-----------------------------------------+------------------------+----------------------+
@@ -66,14 +66,14 @@ Legend:
   PIX  = Connection traversing at most a single PCIe bridge
   NV#  = Connection traversing a bonded set of # NVLinks
  	[4mGPU0	GPU1	GPU2	GPU3	GPU4	GPU5	GPU6	GPU7	[0m
- GPU0	X	OK	OK	OK	OK	OK	OK	OK	
- GPU1	OK	X	OK	OK	OK	OK	OK	OK	
- GPU2	OK	OK	X	OK	OK	OK	OK	OK	
- GPU3	OK	OK	OK	X	OK	OK	OK	OK	
- GPU4	OK	OK	OK	OK	X	OK	OK	OK	
- GPU5	OK	OK	OK	OK	OK	X	OK	OK	
- GPU6	OK	OK	OK	OK	OK	OK	X	OK	
- GPU7	OK	OK	OK	OK	OK	OK	OK	X	
+ GPU0	X	OK	OK	OK	OK	OK	OK	OK
+ GPU1	OK	X	OK	OK	OK	OK	OK	OK
+ GPU2	OK	OK	X	OK	OK	OK	OK	OK
+ GPU3	OK	OK	OK	X	OK	OK	OK	OK
+ GPU4	OK	OK	OK	OK	X	OK	OK	OK
+ GPU5	OK	OK	OK	OK	OK	X	OK	OK
+ GPU6	OK	OK	OK	OK	OK	OK	X	OK
+ GPU7	OK	OK	OK	OK	OK	OK	OK	X
 
 Legend:
 
@@ -99,9 +99,9 @@ index e4f95d4a..c3864dc4 100644
 @@ -128,7 +128,7 @@ def _make_collective(group, kind: str, device, min_size_bytes: int):
      if kind == "torch" or device.type == "cpu":
          from rl_engine.distributed.transports.rccl import TorchDistributedDeterministicCollective
- 
+
 -        return TorchDistributedDeterministicCollective(group=group, device=device)
 +        return TorchDistributedDeterministicCollective(group=group, device=device, max_size_bytes=min_size_bytes)
      from rl_engine.distributed.algorithms.collectives import collective_for_group
- 
+
      return collective_for_group(group, min_size_bytes=min_size_bytes, device=device)

@@ -490,9 +490,11 @@ def _summary(args, device, world, checks, bench, provenance) -> dict[str, Any]:
         "row": "tp_canonical_tree",
         "rfc": "RL-Align/RL-Kernel#501",
         "device": args.device,
-        "device_name": torch.cuda.get_device_name(device)
-        if device.type == "cuda"
-        else platform.processor() or platform.machine(),
+        "device_name": (
+            torch.cuda.get_device_name(device)
+            if device.type == "cuda"
+            else platform.processor() or platform.machine()
+        ),
         "torch": torch.__version__,
         "shapes": args.shapes,
         "tokens": args.tokens,
