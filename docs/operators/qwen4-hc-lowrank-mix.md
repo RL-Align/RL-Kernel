@@ -48,6 +48,8 @@ The tests compare forward results and first-order gradients with PyTorch.
 They also check exact batch-split and CUDA Graph PDL equality on NVIDIA.
 
 The benchmark compares the fused gate with a PyTorch gate using the same CUDA
-projections, and includes a PyTorch linear reference. Results describe the
-standalone CUDA operator for the GPU and shapes exercised. Forward and
-backward use CUDA Graph replay. Backward reuses the prepared autograd graph.
+projections, and includes a PyTorch linear reference. It also times write-back
+forward against PyTorch. It reports per-call medians from interleaved CUDA
+Graph replays. Each case uses 31 timed replays with eight calls per replay.
+Backward reuses the prepared autograd graph. Run on an idle GPU for comparable
+absolute latency across machines.
