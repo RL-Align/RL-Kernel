@@ -158,6 +158,7 @@ def main():
             "all",
             "silu",
             "swiglu",
+            "swiglu_packed",
             "rope",
             "embedding",
             "rmsnorm",

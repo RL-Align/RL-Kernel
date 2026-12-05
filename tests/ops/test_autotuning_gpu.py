@@ -33,13 +33,20 @@ def _case(name, dtype):
         """Create a random CUDA tensor of ``shape`` that requires gradients."""
         return torch.randn(shape, device="cuda", dtype=dtype, requires_grad=True)
 
-    if name in ("silu", "swiglu"):
+    if name in ("silu", "swiglu", "swiglu_packed"):
         from rl_engine.backends.shared.triton.activation.swiglu import TritonSiLUOp, TritonSwiGLUOp
+        from rl_engine.contracts.operators.activation import SwiGLUPackedOrder
 
         x = tensor((3, 1030))[:, ::2]
+        if name == "silu":
+            return TritonSiLUOp(), (x,)
+        swiglu = TritonSwiGLUOp()
+        # TritonSwiGLUOp takes keyword arguments only.
+        if name == "swiglu":
+            return (lambda gate, up: swiglu(gate=gate, up=up)), (x, tensor(x.shape))
         return (
-            (TritonSiLUOp(), (x,)) if name == "silu" else (TritonSwiGLUOp(), (x, tensor(x.shape)))
-        )
+            lambda packed: swiglu(packed_input=packed, packed_order=SwiGLUPackedOrder.UP_GATE)
+        ), (tensor((3, 2 * 515)),)
     if name == "rope":
         from rl_engine.backends.shared.triton.rope.rope import TritonRoPEOp
 
@@ -84,7 +91,18 @@ def _case(name, dtype):
 
 @pytest.mark.parametrize(
     "name",
-    ["silu", "swiglu", "rope", "embedding", "rmsnorm", "ratio_kl", "logp", "gemm", "attention"],
+    [
+        "silu",
+        "swiglu",
+        "swiglu_packed",
+        "rope",
+        "embedding",
+        "rmsnorm",
+        "ratio_kl",
+        "logp",
+        "gemm",
+        "attention",
+    ],
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_forward_backward_and_hot_cache(tuning, monkeypatch, name, dtype):
@@ -289,7 +307,18 @@ def test_profiling_preserves_callers_stream(tuning):
 
 @pytest.mark.parametrize(
     "name",
-    ["silu", "swiglu", "rope", "embedding", "rmsnorm", "ratio_kl", "gemm", "attention", "logp"],
+    [
+        "silu",
+        "swiglu",
+        "swiglu_packed",
+        "rope",
+        "embedding",
+        "rmsnorm",
+        "ratio_kl",
+        "gemm",
+        "attention",
+        "logp",
+    ],
 )
 def test_hot_new_values_and_gradients(tuning, monkeypatch, name):
     """Hot launches on new seeds match fixed results; backward keeps the forward policy."""

@@ -78,13 +78,15 @@ operators, and hardware backends fit together.
 
 ## Current Scope and Roadmap
 
-The current end-to-end path uses Qwen3-8B Dense with vime.
+The end-to-end paths run Qwen3-8B Dense with vime, and DeepSeek-V4-Flash and
+DeepSeek-V4.1-Flash MoE with verl (see [Quick Start](#quick-start)).
 
 | Area | Current | Next |
 | :--- | :--- | :--- |
-| **Model** | Qwen3-8B Dense | [DeepSeek-V4-Flash-0731 MoE](docs/blog/2026-08-09-dsv4-flash-moe-consistency-roadmap.md) |
-| **Orchestration** | vime | Miles and AReaL |
-| **Engines** | vLLM rollout and Megatron-LM training | More rollout and training engines |
+| **Model** | Qwen3-8B Dense; DeepSeek-V4-Flash and DeepSeek-V4.1-Flash MoE (LoRA) | More MoE models |
+| **Orchestration** | vime, verl | Miles and AReaL |
+| **Engines** | vLLM rollout; Megatron-LM training (Qwen3-8B), RL-Kernel's own engine (DeepSeek-V4 / V4.1) | More rollout and training engines |
+| **Hardware** | Qwen3-8B: H100 and MI300X; DeepSeek-V4 / V4.1: H200 | DeepSeek-V4 / V4.1 on ROCm |
 
 ## Benchmark Highlights
 
@@ -120,6 +122,16 @@ checks were verified on MI300X. Ascend support is limited to dav_c220. Support f
 hardware models is in progress.
 
 ## Quick Start
+
+Pick a model; each link goes to its commands.
+
+| Model | Framework | Hardware | Result | Guide |
+| :--- | :--- | :--- | :--- | :--- |
+| [Qwen3-8B](#qwen3-8b-with-vime) | vime: Megatron-LM training, vLLM rollout | 8 x H100 (CUDA), 8 x MI300X (ROCm) | 0 mismatched tokens over 200 steps | [Blog](docs/blog/2026-09-18-rl-kernel-amd-vime-qwen3-8b-train-rollout-bitwise-consistency.md) |
+| [DeepSeek-V4-Flash](#deepseek-v4-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 43 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv4-zero-mismatch.md) |
+| [DeepSeek-V4.1-Flash](#deepseek-v41-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 40 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv41-zero-mismatch.md) |
+
+### Qwen3-8B with vime
 
 Use a compatible vime environment on an eight-GPU H100 or MI300X node.
 Clone the project and follow the [installation guide](docs/getting_started/installation.md)
@@ -169,6 +181,45 @@ requires top-k -1 and positive temperature. ROCm rollout CP > 1 remains
 unvalidated, and verify is CUDA-only. See the
 [CUDA/ROCm support table](docs/usage/cuda-rocm-consistency-audit.md#common-command)
 and [measured H100 results](docs/usage/h100-matrix-validation.md) for exact coverage.
+
+### DeepSeek-V4-Flash with verl
+
+Hopper GPUs (H100 or H200); the full model needs 8 x H200. Setup builds vLLM from source and
+downloads a checkpoint of about 160 GB, so allow 3 to 4 hours the first time.
+
+```bash
+git clone https://github.com/RL-Align/RL-Kernel && cd RL-Kernel
+cd scripts/verl_e2e_lora
+
+bash setup.sh rlkernel               # environment: RL-Kernel, vLLM, verl, DeepGEMM, FlashMLA
+bash setup.sh data                   # checkpoint and DAPO-Math-17k
+
+bash run.sh gate                     # 2 GPUs: byte-for-byte check of rollout, actor and training forward
+bash run.sh rlkernel                 # 8 GPUs: 20 GRPO steps on the full 43 layers
+```
+
+[`scripts/verl_e2e_lora/README.md`](scripts/verl_e2e_lora/README.md) has every knob, and
+[the verl guide](docs/integrations/orchestrators/verl/dsv4-zero-mismatch.md) the overrides
+for your own verl command.
+
+### DeepSeek-V4.1-Flash with verl
+
+The DeepSeek-V4 requirements, plus about 196 GB of host memory per node for the Engram
+tables. `MODEL_FAMILY=dsv41` selects a separate environment (torch 2.14, vLLM main) and the
+V4.1 release.
+
+```bash
+git clone https://github.com/RL-Align/RL-Kernel && cd RL-Kernel
+cd scripts/verl_e2e_lora
+
+MODEL_FAMILY=dsv41 bash setup.sh rlkernel   # environment for DeepSeek-V4.1 (vLLM main)
+MODEL_FAMILY=dsv41 bash setup.sh data       # checkpoint and DAPO-Math-17k
+
+bash experiments.sh D41G                    # 8 GPUs: the 100-step run
+```
+
+RL-Kernel's extension is built inside the checkout for one torch version: to run both
+DeepSeek-V4 and V4.1, use one checkout for each.
 
 ## Community and Contributions
 

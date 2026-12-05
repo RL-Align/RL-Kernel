@@ -9,6 +9,7 @@ import torch
 OPERATORS = (
     "silu",
     "swiglu",
+    "swiglu_packed",
     "rope",
     "embedding",
     "rmsnorm",
@@ -69,16 +70,22 @@ def make_case(name, dtype, *, rows=3, width=129, layout="contiguous", values="ra
             x.copy_(pattern.repeat((x.numel() + 8) // 9)[: x.numel()].reshape(x.shape))
         return x.requires_grad_(grad)
 
-    if name in ("silu", "swiglu"):
+    if name in ("silu", "swiglu", "swiglu_packed"):
         from rl_engine.backends.shared.triton.activation.swiglu import TritonSiLUOp, TritonSwiGLUOp
+        from rl_engine.contracts.operators.activation import SwiGLUPackedOrder
 
+        if name == "silu":
+            return Workload(TritonSiLUOp(), (tensor((rows, width)),))
+        swiglu = TritonSwiGLUOp()
+        # TritonSwiGLUOp takes keyword arguments only; the workload passes its inputs positionally.
+        if name == "swiglu":
+            return Workload(
+                lambda gate, up: swiglu(gate=gate, up=up),
+                (tensor((rows, width)), tensor((rows, width))),
+            )
         return Workload(
-            TritonSiLUOp() if name == "silu" else TritonSwiGLUOp(),
-            (
-                (tensor((rows, width)),)
-                if name == "silu"
-                else (tensor((rows, width)), tensor((rows, width)))
-            ),
+            lambda packed: swiglu(packed_input=packed, packed_order=SwiGLUPackedOrder.GATE_UP),
+            (tensor((rows, 2 * width)),),
         )
     if name == "rope":
         from rl_engine.backends.shared.triton.rope.rope import TritonRoPEOp

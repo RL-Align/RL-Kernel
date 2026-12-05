@@ -76,6 +76,7 @@ def test_amortization_requires_confirmed_positive_savings(tuned, benefit, break_
     [
         "silu",
         "swiglu",
+        "swiglu_packed",
         "rope",
         "embedding",
         "rmsnorm",

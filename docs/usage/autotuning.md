@@ -23,7 +23,7 @@ subsequently change. Configure the environment before starting work.
 
 | Operator | Tuned work |
 | --- | --- |
-| SiLU / SwiGLU | Forward and backward elementwise blocks and launch parameters |
+| SiLU / SwiGLU | Forward and backward elementwise blocks and launch parameters; packed SwiGLU input: launch parameters, block fixed |
 | RoPE | Forward and backward launch parameters; rotation layout unchanged |
 | Embedding | Forward launch parameters; sorted backward remains fixed |
 | RMSNorm | Forward and input-gradient kernels; weight-gradient row fold fixed |
@@ -38,7 +38,9 @@ Reduction layouts, arithmetic precision, K partitioning and Split-K policy are
 not search dimensions. Reduction candidates vary pipeline stage count only;
 warp layouts are fixed because changing them can reorder a reduction and produce
 differences on later inputs despite matching the initial validation input.
-Elementwise candidates also vary warp counts; SiLU and SwiGLU vary block sizes.
+Elementwise candidates also vary warp counts; SiLU and SwiGLU with separate
+inputs vary block sizes. Packed SwiGLU input keeps its block and its
+two-dimensional (rows x tiles) grid.
 
 ## Independent core backends
 
