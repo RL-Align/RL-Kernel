@@ -6,6 +6,8 @@
 import torch
 from torch.nn import functional as F
 
+from rl_engine.contracts.operators.mot_routed_gemm import validate_mot_routed_gemm
+
 
 def _routed_linear(
     x: torch.Tensor,
@@ -24,8 +26,19 @@ def _routed_linear(
     def cast(tensor):
         return tensor.to(dtype) if tensor is not None else None
 
-    und = und_indices.long()
-    gen = gen_indices.long()
+    und, gen = validate_mot_routed_gemm(
+        x,
+        und_weight,
+        gen_weight,
+        und_indices,
+        gen_indices,
+        und_bias,
+        gen_bias,
+        gen_lora_a,
+        gen_lora_b,
+        gen_lora_scale,
+        allowed_dtypes=(torch.bfloat16, torch.float32, torch.float64),
+    )
     x_und, x_gen = x[und].to(dtype), x[gen].to(dtype)
     y_und = F.linear(x_und, cast(und_weight), cast(und_bias))
     y_gen = F.linear(x_gen, cast(gen_weight), cast(gen_bias))

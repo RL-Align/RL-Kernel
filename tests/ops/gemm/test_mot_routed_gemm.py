@@ -244,7 +244,8 @@ def test_backend_separation_cancellation():
 @pytest.mark.ws1
 @requires_hopper
 def test_cublaslt_split_k_cold_start():
-    code = textwrap.dedent("""
+    code = textwrap.dedent(
+        """
         import importlib
         import torch
 
@@ -277,13 +278,15 @@ def test_cublaslt_split_k_cold_start():
         assert calls == [1]
         assert matmul.allow_bf16_reduced_precision_reduction_split_k is False
         print("CuBLASLt cold start: Split-K disabled before and after the first GEMM")
-    """)
+    """
+    )
     env = dict(
         os.environ,
         RL_KERNEL_DET_GEMM_BACKEND="cublaslt_nosplitk",
         CUBLAS_WORKSPACE_CONFIG=":16:8",
         CUBLASLT_WORKSPACE_SIZE="1",
     )
+    env.pop("RL_KERNEL_BAGEL_GEMM_BACKEND", None)
     result = subprocess.run(
         [sys.executable, "-c", code],
         env=env,
@@ -518,6 +521,10 @@ def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
 @requires_cuda_bf16
 def test_explicit_triton_backend_and_shared_env_isolation(monkeypatch):
     from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
+    from rl_engine.ops.autograd.backward_runtime import (
+        reset_backward_runtime,
+        snapshot_backward_runtime,
+    )
 
     monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
@@ -532,7 +539,11 @@ def test_explicit_triton_backend_and_shared_env_isolation(monkeypatch):
 
     inputs = _random_inputs(2, 17, k=128, n=96)
     dy = (torch.randn((19, 96), device="cuda") / 19).to(BF16)
+    reset_backward_runtime()
     actual, grads = _vjp(inputs, dy)
+    snap = snapshot_backward_runtime()["mot_routed_gemm"]
+    assert snap["family"] == "triton"
+    assert snap["impl"] == "triton_mot_routed_gemm"
     expected, gold_grads = _vjp(
         inputs, dy.double(), op=MotRoutedGemmReferenceOp(), dtype=torch.float64
     )
@@ -562,6 +573,9 @@ def test_bias_only_backward_telemetry_omits_unexecuted_gemm():
     snap = snapshot_backward_runtime()["mot_routed_gemm"]
     assert "det_gemm" not in snap["kernel_id"]
     assert "reduce_rows_fp32_left_fold" in snap["kernel_id"]
+    expected_family = "triton" if mot_routed_gemm_backend() == "triton" else "cuda"
+    assert snap["family"] == expected_family
+    assert snap["impl"] == f"{expected_family}_mot_routed_gemm"
 
     # Output width N=0 launches neither GEMM nor bias reduction.
     w_empty = torch.empty((0, 4), device="cuda", dtype=BF16)
@@ -620,6 +634,50 @@ def test_operator_validation_registration():
     torch.testing.assert_close(
         candidate.fn(**case.inputs).double(), gold, **_tolerance("forward_accuracy")
     )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("op_cls", [MotRoutedGemmReferenceOp, NativeMotRoutedGemmOp])
+def test_reference_and_native_validate_routes_and_preserve_fp64(op_cls):
+    op = op_cls()
+    x = torch.ones((3, 4), dtype=BF16)
+    w = torch.ones((2, 4), dtype=BF16)
+
+    # Missing row
+    with pytest.raises(ValueError, match="route lengths must add up to T"):
+        op(x, w, w, torch.tensor([0, 1]), torch.empty(0, dtype=torch.int64))
+    # Duplicate within one expert
+    with pytest.raises(ValueError, match="partition"):
+        op(x, w, w, torch.tensor([0, 0]), torch.tensor([1]))
+    # Cross-expert overlap leaving row 2 unwritten
+    with pytest.raises(ValueError, match="partition"):
+        op(x, w, w, torch.tensor([0, 1]), torch.tensor([1]))
+    # Floating-point indices must be rejected rather than truncated by .long()
+    with pytest.raises(TypeError, match="int32 or int64"):
+        op(x, w, w, torch.tensor([0.75, 1.0]), torch.tensor([2]))
+
+    # Valid FP64 inputs remain supported for FP64 autograd verification.
+    if op_cls is MotRoutedGemmReferenceOp:
+        x64 = torch.ones((2, 4), dtype=torch.float64, requires_grad=True)
+        w64 = torch.full((2, 4), 0.5, dtype=torch.float64)
+        out64 = op(x64, w64, w64, torch.tensor([0]), torch.tensor([1]))
+        assert out64.dtype == torch.float64
+        (dx64,) = torch.autograd.grad(out64.sum(), (x64,))
+        assert dx64.dtype == torch.float64
+
+
+@pytest.mark.ws1
+@requires_cuda_bf16
+@pytest.mark.parametrize("n_width", [4_194_240, 4_194_241])
+def test_triton_wide_output_exceeds_grid_y_limit(monkeypatch, n_width):
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
+    x = torch.ones((1, 1), device="cuda", dtype=BF16)
+    w = torch.ones((n_width, 1), device="cuda", dtype=BF16)
+    und = torch.tensor([0], device="cuda", dtype=torch.int64)
+    gen = torch.empty(0, device="cuda", dtype=torch.int64)
+    out = mot_routed_gemm(x, w, w, und, gen)
+    assert out.shape == (1, n_width)
+    assert out[0, 0].item() == 1.0 and out[0, -1].item() == 1.0
 
 
 @pytest.mark.ws1

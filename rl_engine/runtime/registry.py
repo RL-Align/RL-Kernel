@@ -115,9 +115,7 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     # NON-deterministic reference (torch.matmul); reference/benchmark ONLY,
     # intentionally excluded from det_gemm dispatch (cuBLAS breaks invariance).
     PYTORCH_GEMM = "rl_engine.kernels.ops.pytorch.matmul.det_gemm.NativeGemmOp"
-    CUDA_MOT_ROUTED_GEMM = (
-        "rl_engine.backends.cuda.gemm.mot_routed_gemm.MotRoutedGemmCudaOp"
-    )
+    CUDA_MOT_ROUTED_GEMM = "rl_engine.backends.cuda.gemm.mot_routed_gemm.MotRoutedGemmCudaOp"
     # Batch-invariant selected-logprob (WS1 #148: locked reduction order)
     TRITON_BATCH_INVARIANT_LOGP = (
         "rl_engine.kernels.ops.triton.loss.batch_invariant_logp.TritonBatchInvariantLogpOp"

@@ -19,8 +19,10 @@ def validate_mot_routed_gemm(
     gen_lora_a: torch.Tensor | None,
     gen_lora_b: torch.Tensor | None,
     gen_lora_scale: float,
+    *,
+    allowed_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Validate the BF16 invocation and return the two normalized routes."""
+    """Validate the routed projection inputs and return the two normalized routes."""
     if x.ndim != 2 or und_weight.ndim != 2 or gen_weight.ndim != 2:
         raise ValueError("x and both expert weights must be 2-D")
     if und_weight.shape != gen_weight.shape or und_weight.shape[1] != x.shape[1]:
@@ -45,8 +47,13 @@ def validate_mot_routed_gemm(
 
     for tensor in (x, und_weight, gen_weight, und_bias, gen_bias, gen_lora_a, gen_lora_b):
         if tensor is not None:
-            if tensor.dtype != torch.bfloat16:
-                raise TypeError("x, weights, biases and LoRA tensors must have dtype bfloat16")
+            if tensor.dtype not in allowed_dtypes:
+                if allowed_dtypes == (torch.bfloat16,):
+                    raise TypeError("x, weights, biases and LoRA tensors must have dtype bfloat16")
+                raise TypeError(
+                    "x, weights, biases and LoRA tensors must have dtype in "
+                    + ", ".join(str(dt) for dt in allowed_dtypes)
+                )
             if tensor.device != x.device:
                 raise ValueError("all tensors must be on x.device")
 

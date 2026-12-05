@@ -58,23 +58,35 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
     ):
         # Pinned fixed-tile no-split-K GEMM with FP32 accumulation (SM80+).
-        pid_m = tl.program_id(0).to(tl.int64)
-        pid_n = tl.program_id(1).to(tl.int64)
+        # 1D tile grid with 64-bit decoding avoids CUDA's 65,535 grid.y ceiling.
+        m_i64 = M.to(tl.int64)
+        n_i64 = N.to(tl.int64)
+        k_i64 = K.to(tl.int64)
+        tiles_n = tl.cdiv(n_i64, BLOCK_N)
+        pid = tl.program_id(0).to(tl.int64)
+        pid_m = pid // tiles_n
+        pid_n = pid - pid_m * tiles_n
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
         offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
         a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
         b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        a_k_step = tl.full((), BLOCK_K, tl.int64) * stride_ak
+        b_k_step = tl.full((), BLOCK_K, tl.int64) * stride_bk
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_rem = K - k * BLOCK_K
-            a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_rem), other=0.0)
-            b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < N), other=0.0)
+        for k in range(0, tl.cdiv(k_i64, BLOCK_K)):
+            k_rem = k_i64 - k.to(tl.int64) * BLOCK_K
+            a = tl.load(
+                a_ptrs, mask=(offs_m[:, None] < m_i64) & (offs_k[None, :] < k_rem), other=0.0
+            )
+            b = tl.load(
+                b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < n_i64), other=0.0
+            )
             acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_ptrs += a_k_step
+            b_ptrs += b_k_step
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
-        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        mask = (offs_m[:, None] < m_i64) & (offs_n[None, :] < n_i64)
         tl.store(c_ptrs, acc.to(tl.bfloat16), mask=mask)
 
     @triton.jit(do_not_specialize=["rows", "cols"])
@@ -92,7 +104,8 @@ if _TRITON_AVAILABLE:
         mask = offs_c < cols
         acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
         for r in range(0, rows):
-            val = tl.load(x_ptr + r * stride_row + offs_c * stride_col, mask=mask, other=0.0).to(
+            row_offset = r.to(tl.int64) * stride_row
+            val = tl.load(x_ptr + row_offset + offs_c * stride_col, mask=mask, other=0.0).to(
                 tl.float32
             )
             acc = acc + val
@@ -108,7 +121,7 @@ def _triton_bf16_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     if k_size == 0:
         out.zero_()
         return out
-    grid = (triton.cdiv(m_size, _TRITON_BLOCK_M), triton.cdiv(n_size, _TRITON_BLOCK_N))
+    grid = (triton.cdiv(m_size, _TRITON_BLOCK_M) * triton.cdiv(n_size, _TRITON_BLOCK_N),)
     _det_gemm_bf16_triton_kernel[grid](
         a,
         b,
@@ -366,11 +379,12 @@ class _MotRoutedGemmFn(torch.autograd.Function):
                     parts.append("rl_engine._C.reduce_rows_fp32_left_fold")
 
         if parts:
+            is_triton = ctx.backend == _TRITON_BACKEND
             record_backward(
                 "mot_routed_gemm",
                 kernel_id="+".join(parts),
-                impl="cuda_mot_routed_gemm",
-                family="cuda",
+                impl="triton_mot_routed_gemm" if is_triton else "cuda_mot_routed_gemm",
+                family="triton" if is_triton else "cuda",
             )
         return dx, duw, dgw, None, None, dub, dgb, da, db, None, None
 
