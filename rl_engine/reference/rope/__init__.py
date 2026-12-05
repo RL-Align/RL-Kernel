@@ -9,6 +9,8 @@ from rl_engine.reference.rope.mrope import (
     NativeMRoPEOp,
     build_mrope_cos_sin_cache,
     interleave_mrope_axes,
+    resolve_mrope_layout,
+    validate_mrope_config,
 )
 from rl_engine.reference.rope.rope import NativeRoPEOp
 
@@ -21,4 +23,6 @@ __all__ = [
     "QWEN4_THETA",
     "build_mrope_cos_sin_cache",
     "interleave_mrope_axes",
+    "resolve_mrope_layout",
+    "validate_mrope_config",
 ]
