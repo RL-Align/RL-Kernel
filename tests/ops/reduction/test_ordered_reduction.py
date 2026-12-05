@@ -43,9 +43,8 @@ def test_cancellation_row(order, dtype, magnitude, bits):
     assert solo.shape == () and solo.dtype == dtype
     # Both magnitudes are large enough to lose a unit term in the input dtype.
     rfc_sums = {"LEFT_FOLD": 1.0, "INNER_TREE": 0.0, "COLUMN_FOLD_256": 2.0}
-    if order in rfc_sums:
-        expected = row.new_tensor(rfc_sums[order])
-        assert torch.equal(solo.view(bits), expected.view(bits))
+    expected = row.new_tensor(rfc_sums[order])
+    assert torch.equal(solo.view(bits), expected.view(bits))
 
     batch = torch.stack((torch.ones_like(row), row, -torch.ones_like(row)))
     strided = torch.full((3, 8), torch.nan, dtype=row.dtype)[:, ::2]
@@ -82,7 +81,12 @@ def test_empty_axis(combine):
             return ordered.sum(x, axis, **kwargs)
         return ordered.reduce(x, axis, combine, **kwargs)
 
-    for shape, axis, out_shape in [((2, 0), -1, (2,)), ((2, 0), None, ()), ((0, 0), 1, (0,))]:
+    for shape, axis, out_shape in [
+        ((2, 0), -1, (2,)),
+        ((2, 0), None, ()),
+        ((0, 0), 1, (0,)),
+        ((2, 0, 3), -2, (2, 3)),
+    ]:
         x = torch.empty(shape, dtype=torch.int64)
         for kwargs in ({}, {"empty_value": None}):
             with pytest.raises(ValueError, match="empty_value"):
@@ -92,6 +96,23 @@ def test_empty_axis(combine):
             assert result.dtype == x.dtype
             assert torch.equal(result, torch.full(out_shape, value, dtype=x.dtype))
     assert run(torch.empty(0, 3), 1).shape == (0,)
+
+
+def test_triton_empty_reduction_before_launch():
+    pytest.importorskip("triton.runtime.jit")
+    from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
+
+    x = torch.empty(2, 0, requires_grad=True)
+    with pytest.raises(ValueError, match="empty_value"):
+        triton_ordered.reduce_if_empty(x, axis=-1)
+    filled = triton_ordered.reduce_if_empty(x, axis=-1, empty_value=-0.0)
+    assert filled.shape == (2,) and filled.dtype == x.dtype and filled.device == x.device
+    assert filled.signbit().all()
+    filled.sum().backward()
+    assert x.grad is not None and x.grad.shape == x.shape
+    assert triton_ordered.reduce_if_empty(x.T, axis=1).shape == (0,)
+    assert triton_ordered.reduce_if_empty(torch.zeros(2, 3), axis=1, empty_value=7) is None
+    assert triton_ordered.reduce_if_empty(torch.tensor(0)) is None
 
 
 def test_empty_gradient_and_fill_sign():
