@@ -7,7 +7,7 @@ or the generation expert with a separate LoRA branch.
 ## Inputs and output
 
 Import `mot_routed_gemm` from `rl_engine.ops.gemm`. All tensors must be on the
-same CUDA Hopper device.
+same NVIDIA CUDA SM80+ device (Ampere/Ada/Hopper+).
 
 | Argument | Shape and dtype |
 | --- | --- |
@@ -27,19 +27,25 @@ scattering. Callers may pass strided tensors.
 ## Backend and rounding
 
 Pin `RL_KERNEL_DET_GEMM_BACKEND` to the same value in rollout and training.
-The operator uses the existing [deterministic GEMM](det-gemm.md) with one of two
-Hopper profiles.
+The operator supports two Hopper profiles via [deterministic GEMM](det-gemm.md)
+and a self-contained Triton BF16 profile for SM80+ CUDA GPUs (including A100):
 
-| Environment value | Profile ID | Reduction |
-| --- | --- | --- |
-| `sm90` | `rlkernel.det_gemm.sm90.v1` | FP32 inside K tiles with BF16 rounding across tile merges for tiled GEMMs |
-| `cublaslt_nosplitk` | `rlkernel.det_gemm.cublaslt_nosplitk.v1` | FP32 full-K accumulation and BF16 output |
+| Environment value | Profile ID | Supported GPUs | Reduction |
+| --- | --- | --- | --- |
+| `sm90` | `rlkernel.det_gemm.sm90.v1` | Hopper (SM90) | FP32 inside K tiles with BF16 rounding across tile merges for tiled GEMMs |
+| `cublaslt_nosplitk` | `rlkernel.det_gemm.cublaslt_nosplitk.v1` | Hopper (SM90) | FP32 full-K accumulation and BF16 output |
+| `triton` | `rlkernel.det_gemm.triton_nosplitk_cuda.v1` | CUDA SM80+ (A100, Hopper+) | Pinned 64x64x32 no-split-K FP32 accumulation and BF16 output (no `_C` extension required) |
+
+In `auto` mode, Hopper selects `cublaslt_nosplitk` when its startup environment
+variables are set and `sm90` otherwise; non-SM90 SM80+ CUDA GPUs (such as A100)
+select `triton`. Explicitly requesting `sm90` or `cublaslt_nosplitk` on a
+non-SM90 GPU fails closed instead of falling back.
 
 For cuBLASLt, set `CUBLAS_WORKSPACE_CONFIG=:16:8` and
 `CUBLASLT_WORKSPACE_SIZE=1` before starting the process. The operator sets the
 PyTorch reduced-precision reduction controls to `(False, False)` after GEMM
-initialization and verifies that BF16 Split-K is disabled. The production
-operator requires the compiled CUDA extension. ROCm remains open.
+initialization and verifies that BF16 Split-K is disabled. The Hopper profiles
+require the compiled CUDA extension; `triton` runs without `_C`. ROCm remains open.
 
 Each expert's forward GEMM returns BF16. With bias, the expert output is
 `(mm.float() + bias.float()).to(torch.bfloat16)`. The optional generation
@@ -54,9 +60,9 @@ backward GEMMs. Trainable parameters of an empty expert receive zero gradients.
 
 ## Accuracy and verification
 
-Within either pinned backend, WS1 tests check bitwise invariance of forward
+Within any pinned backend, WS1 tests check bitwise invariance of forward
 output and input gradients across packing and modality mix. The cancellation
-probe yields `1.0` on SM90 and `2.0` on cuBLASLt after post-GEMM bias.
+probe yields `1.0` on SM90 and `2.0` on cuBLASLt or Triton after post-GEMM bias.
 
 The independent FP64 comparison uses the BF16 `reduction` tolerances from
 `ws1-c1-v2` in `rl_engine/contracts/profiles/precision/ws1.json`.

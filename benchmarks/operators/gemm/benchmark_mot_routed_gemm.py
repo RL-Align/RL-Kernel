@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Benchmark strict and native BF16 BAGEL routed projections on Hopper."""
+"""Benchmark strict and native BF16 BAGEL routed projections on CUDA SM80+."""
 
 import argparse
 import os
@@ -12,7 +12,7 @@ import time
 
 import torch
 
-from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend_id
+from rl_engine.backends.cuda.gemm.mot_routed_gemm import mot_routed_gemm_backend_id
 from rl_engine.ops.gemm import mot_routed_gemm
 from rl_engine.reference.gemm import NativeMotRoutedGemmOp
 
@@ -112,9 +112,9 @@ def main():
     if args.warmup < 1 or args.iters < 1:
         parser.error("--warmup and --iters must be positive")
     if torch.version.hip is not None or not torch.cuda.is_available():
-        parser.error("benchmark requires NVIDIA Hopper")
-    if torch.cuda.get_device_capability()[0] != 9:
-        parser.error("benchmark requires SM90")
+        parser.error("benchmark requires NVIDIA CUDA")
+    if torch.cuda.get_device_capability()[0] < 8:
+        parser.error("benchmark requires CUDA SM80+")
 
     if args.implementation == "all":
         # Measure the native baseline before strict initialization can set process BLAS flags.
@@ -142,7 +142,7 @@ def main():
     if args.implementation == "native":
         _benchmark(NativeMotRoutedGemmOp(), "native_f_linear", args.warmup, args.iters)
     else:
-        _benchmark(mot_routed_gemm, det_gemm_backend_id(), args.warmup, args.iters)
+        _benchmark(mot_routed_gemm, mot_routed_gemm_backend_id(), args.warmup, args.iters)
 
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ from importlib.resources import files
 import pytest
 import torch
 
-from rl_engine.backends.cuda.gemm.det_gemm import DetGemmOp, det_gemm_backend
+from rl_engine.backends.cuda.gemm.det_gemm import DetGemmOp
+from rl_engine.backends.cuda.gemm.mot_routed_gemm import mot_routed_gemm_backend
 from rl_engine.contracts.operators.mot_routed_gemm import validate_mot_routed_gemm
 from rl_engine.ops.gemm import mot_routed_gemm
 from rl_engine.reference.gemm import MotRoutedGemmReferenceOp, NativeMotRoutedGemmOp
@@ -24,11 +25,17 @@ from rl_engine.validation.operators.operator_specs import make_candidate, make_o
 
 BF16 = torch.bfloat16
 FLOAT_INPUTS = ("x", "und_weight", "gen_weight", "und_bias", "gen_bias", "gen_lora_a", "gen_lora_b")
+requires_cuda_bf16 = pytest.mark.skipif(
+    torch.version.hip is not None
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] < 8,
+    reason="mot_routed_gemm requires NVIDIA CUDA SM80+",
+)
 requires_hopper = pytest.mark.skipif(
     torch.version.hip is not None
     or not torch.cuda.is_available()
     or torch.cuda.get_device_capability()[0] != 9,
-    reason="mot_routed_gemm requires CUDA SM90",
+    reason="test requires CUDA SM90",
 )
 
 
@@ -86,7 +93,7 @@ def test_normalizes_mixed_routes_without_reordering():
 
 @pytest.mark.unit
 def test_cuda_operator_rejects_cpu():
-    with pytest.raises(ValueError, match="requires a CUDA/Hopper tensor"):
+    with pytest.raises(ValueError, match="requires an NVIDIA CUDA tensor"):
         mot_routed_gemm(**_cpu_example())
 
 
@@ -171,7 +178,7 @@ def _tolerance(judgment):
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 @pytest.mark.parametrize(
     ("t_und", "t_gen", "n", "bias", "rank"),
     [
@@ -200,7 +207,10 @@ def test_ws1_accuracy(t_und, t_gen, n, bias, rank):
             .sum()
             .item()
         )
-        print(f"{det_gemm_backend()} T_loss={t_loss} {name}: {diffs}/{gold.numel()} outside gate")
+        print(
+            f"{mot_routed_gemm_backend()} T_loss={t_loss} {name}: "
+            f"{diffs}/{gold.numel()} outside gate"
+        )
         torch.testing.assert_close(promoted, gold, **tolerance)
 
     check("y", actual, expected, _tolerance("forward_accuracy"))
@@ -210,7 +220,7 @@ def test_ws1_accuracy(t_und, t_gen, n, bias, rank):
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 def test_backend_separation_cancellation():
     x = torch.ones((1, 64), device="cuda", dtype=BF16)
     weight = torch.zeros((3584, 64), device="cuda", dtype=BF16)
@@ -225,8 +235,9 @@ def test_backend_separation_cancellation():
         bias,
         bias,
     )
-    value = {"sm90": 1.0, "cublaslt_nosplitk": 2.0}[det_gemm_backend()]
-    print(f"{det_gemm_backend()} cancellation output = {y[0, 0].item()}")
+    active = mot_routed_gemm_backend()
+    value = {"sm90": 1.0, "cublaslt_nosplitk": 2.0, "triton": 2.0}[active]
+    print(f"{active} cancellation output = {y[0, 0].item()}")
     assert_bitwise_equal(y, torch.full_like(y, value))
 
 
@@ -286,7 +297,7 @@ def test_cublaslt_split_k_cold_start():
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 def test_bias_reduction_follows_expert_index_order():
     inputs = _random_inputs(3, 3, rank=0)
     inputs["und_indices"] = torch.tensor([5, 1, 3], device="cuda")
@@ -298,11 +309,35 @@ def test_bias_reduction_follows_expert_index_order():
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 def test_lora_early_scaled_vjp():
     inputs = _random_inputs(2, 17, k=128, n=96)
     dy = torch.randn((96, 19), device="cuda", dtype=BF16).t()
-    gemm = DetGemmOp()
+    backend_mod = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
+    active = mot_routed_gemm_backend()
+
+    if active == "triton":
+
+        class _TritonLinearFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, a, w):
+                ctx.save_for_backward(a, w)
+                return backend_mod._triton_bf16_mm(a, w.t())
+
+            @staticmethod
+            def backward(ctx, grad_out):
+                a, w = ctx.saved_tensors
+                da = backend_mod._triton_bf16_mm(grad_out, w) if ctx.needs_input_grad[0] else None
+                dw = (
+                    backend_mod._triton_bf16_mm(grad_out.t(), a)
+                    if ctx.needs_input_grad[1]
+                    else None
+                )
+                return da, dw
+
+        linear_fn = _TritonLinearFn.apply
+    else:
+        linear_fn = DetGemmOp().linear
 
     def declared_forward(
         x,
@@ -317,9 +352,9 @@ def test_lora_early_scaled_vjp():
         gen_lora_scale,
     ):
         x_und, x_gen = x[und_indices], x[gen_indices]
-        und = (gemm.linear(x_und, und_weight).float() + und_bias.float()).to(BF16)
-        gen = (gemm.linear(x_gen, gen_weight).float() + gen_bias.float()).to(BF16)
-        delta = gemm.linear(gemm.linear(x_gen, gen_lora_a), gen_lora_b)
+        und = (linear_fn(x_und, und_weight).float() + und_bias.float()).to(BF16)
+        gen = (linear_fn(x_gen, gen_weight).float() + gen_bias.float()).to(BF16)
+        delta = linear_fn(linear_fn(x_gen, gen_lora_a), gen_lora_b)
         gen = (gen.float() + gen_lora_scale * delta.float()).to(BF16)
         y = x.new_empty((x.shape[0], und_weight.shape[0]))
         y[und_indices], y[gen_indices] = und, gen
@@ -335,7 +370,7 @@ def test_lora_early_scaled_vjp():
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 def test_routing_dtype_parity_and_frozen_und_dx():
     inputs = _random_inputs(17, 32)
     dy = torch.randn((49, 128), device="cuda", dtype=BF16)
@@ -355,7 +390,7 @@ def test_routing_dtype_parity_and_frozen_und_dx():
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 @pytest.mark.parametrize("position", ["prefix", "interleaved", "suffix-reversed"])
 def test_batch_and_packing_invariance(position):
     inputs = _random_inputs(2, 17, k=3584, n=4608)
@@ -385,7 +420,7 @@ def test_batch_and_packing_invariance(position):
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 @pytest.mark.parametrize(
     ("fixed", "other_count"),
     [("gen", t) for t in (0, 1, 2, 17, 128)] + [("und", t) for t in (0, 16, 256, 1024)],
@@ -413,7 +448,7 @@ def test_modality_mix_invariance(fixed, other_count):
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 @pytest.mark.parametrize(("t_und", "t_gen"), [(3, 0), (0, 3), (0, 0)])
 def test_empty_expert_gradients_and_gemm_launches(monkeypatch, t_und, t_gen):
     backend = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
@@ -421,6 +456,7 @@ def test_empty_expert_gradients_and_gemm_launches(monkeypatch, t_und, t_gen):
         "det_gemm_linear",
         "det_gemm_linear_input_gradient",
         "det_gemm_linear_weight_gradient",
+        "_triton_bf16_mm",
     ):
         original = getattr(backend, name)
 
@@ -445,6 +481,8 @@ def test_empty_expert_gradients_and_gemm_launches(monkeypatch, t_und, t_gen):
 @requires_hopper
 @pytest.mark.parametrize("symbol", ["det_gemm_fwd_rhs_transposed", "reduce_rows_fp32_left_fold"])
 def test_missing_extension_symbol_fails_closed(monkeypatch, symbol):
+    if mot_routed_gemm_backend() == "triton":
+        pytest.skip("extension symbol check applies to SM90 backends")
     backend = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
     monkeypatch.delattr(backend._C, symbol)
     with pytest.raises(RuntimeError, match=symbol):
@@ -452,7 +490,7 @@ def test_missing_extension_symbol_fails_closed(monkeypatch, symbol):
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 def test_split_k_guard_fails_closed(monkeypatch):
     backend = importlib.import_module("rl_engine.backends.cuda.gemm.mot_routed_gemm")
     monkeypatch.setattr(backend, "DetGemmOp", lambda: None)
@@ -463,6 +501,34 @@ def test_split_k_guard_fails_closed(monkeypatch):
     monkeypatch.setattr(torch.backends.cuda, "matmul", MatmulFlags())
     with pytest.raises(RuntimeError, match="requires BF16 Split-K disabled"):
         backend._configure_strict_backend("cublaslt_nosplitk")
+
+
+@pytest.mark.ws1
+@requires_cuda_bf16
+@pytest.mark.parametrize("requested", ["sm90", "cublaslt_nosplitk"])
+def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
+    with pytest.raises(RuntimeError, match="requires SM90"):
+        mot_routed_gemm(**_random_inputs(1, 2))
+
+
+@pytest.mark.ws1
+@requires_cuda_bf16
+def test_explicit_triton_backend(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
+    assert mot_routed_gemm_backend() == "triton"
+    inputs = _random_inputs(2, 17, k=128, n=96)
+    dy = (torch.randn((19, 96), device="cuda") / 19).to(BF16)
+    actual, grads = _vjp(inputs, dy)
+    expected, gold_grads = _vjp(
+        inputs, dy.double(), op=MotRoutedGemmReferenceOp(), dtype=torch.float64
+    )
+    torch.testing.assert_close(actual.double(), expected, **_tolerance("forward_accuracy"))
+    for name in grads:
+        torch.testing.assert_close(
+            grads[name].double(), gold_grads[name], **_tolerance("gradient_accuracy")
+        )
 
 
 @pytest.mark.unit
@@ -493,7 +559,7 @@ def test_operator_validation_registration():
 
 
 @pytest.mark.ws1
-@requires_hopper
+@requires_cuda_bf16
 def test_cuda_registry_matches_public_entrypoint():
     op = KernelRegistry().get_op("mot_routed_gemm", "cuda")
     inputs = _random_inputs(1, 2)
