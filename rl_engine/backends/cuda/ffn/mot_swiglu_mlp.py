@@ -60,7 +60,10 @@ if _TRITON_AVAILABLE:
     ):
         # Pinned fixed-tile no-split-K GEMM with FP32 accumulation (SM80+).
         # 1D tile grid with 64-bit decoding avoids CUDA's 65,535 grid.y ceiling.
-        tiles_n = tl.cdiv(N, BLOCK_N).to(tl.int64)
+        m_i64 = M.to(tl.int64)
+        n_i64 = N.to(tl.int64)
+        k_i64 = K.to(tl.int64)
+        tiles_n = tl.cdiv(n_i64, BLOCK_N)
         pid = tl.program_id(0).to(tl.int64)
         pid_m = pid // tiles_n
         pid_n = pid - pid_m * tiles_n
@@ -69,16 +72,22 @@ if _TRITON_AVAILABLE:
         offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
         a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
         b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        a_k_step = tl.full((), BLOCK_K, tl.int64) * stride_ak
+        b_k_step = tl.full((), BLOCK_K, tl.int64) * stride_bk
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_rem = K - k * BLOCK_K
-            a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_rem), other=0.0)
-            b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < N), other=0.0)
+        for k in range(0, tl.cdiv(k_i64, BLOCK_K)):
+            k_rem = k_i64 - k.to(tl.int64) * BLOCK_K
+            a = tl.load(
+                a_ptrs, mask=(offs_m[:, None] < m_i64) & (offs_k[None, :] < k_rem), other=0.0
+            )
+            b = tl.load(
+                b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < n_i64), other=0.0
+            )
             acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_ptrs += a_k_step
+            b_ptrs += b_k_step
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
-        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        mask = (offs_m[:, None] < m_i64) & (offs_n[None, :] < n_i64)
         tl.store(c_ptrs, acc.to(tl.bfloat16), mask=mask)
 
     @triton.jit(do_not_specialize=["n_elements", "width"])
@@ -92,12 +101,13 @@ if _TRITON_AVAILABLE:
         # Match csrc/cuda/activation/activation.cu (libdevice expf + single BF16 cast).
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        width_i64 = width.to(tl.int64)
         mask = offs < n_elements
-        row = offs // width
-        col = offs - row * width
-        gate_idx = row * (2 * width) + col
+        row = offs // width_i64
+        col = offs - row * width_i64
+        gate_idx = row * (2 * width_i64) + col
         g = tl.load(gate_up_ptr + gate_idx, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(gate_up_ptr + gate_idx + width, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gate_up_ptr + gate_idx + width_i64, mask=mask, other=0.0).to(tl.float32)
         s = tl.div_rn(1.0, 1.0 + libdevice.exp(-g))
         y = (g * s) * u
         tl.store(out_ptr + offs, y.to(tl.bfloat16), mask=mask)
@@ -115,13 +125,14 @@ if _TRITON_AVAILABLE:
         # Match csrc/cuda/activation/activation.cu::swiglu_packed_backward_kernel.
         pid = tl.program_id(0).to(tl.int64)
         offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        width_i64 = width.to(tl.int64)
         mask = offs < n_elements
-        row = offs // width
-        col = offs - row * width
-        gate_idx = row * (2 * width) + col
+        row = offs // width_i64
+        col = offs - row * width_i64
+        gate_idx = row * (2 * width_i64) + col
         dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(gate_up_ptr + gate_idx, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(gate_up_ptr + gate_idx + width, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gate_up_ptr + gate_idx + width_i64, mask=mask, other=0.0).to(tl.float32)
         s = tl.div_rn(1.0, 1.0 + libdevice.exp(-g))
         silu_g = g * s
         silu_grad = s * tl.fma(g, 1.0 - s, 1.0)

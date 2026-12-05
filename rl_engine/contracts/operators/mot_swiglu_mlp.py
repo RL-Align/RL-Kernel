@@ -17,8 +17,10 @@ def validate_mot_swiglu_mlp_inputs(
     gen_down_weight: Tensor,
     und_indices: Tensor,
     gen_indices: Tensor,
+    *,
+    allowed_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
 ) -> tuple[Tensor, Tensor]:
-    """Validate BF16 operands and return the complete partition as int64 indices."""
+    """Validate operands and return the complete partition as int64 indices."""
     operands = {
         "x": x,
         "und_gate_up_weight": und_gate_up_weight,
@@ -29,8 +31,13 @@ def validate_mot_swiglu_mlp_inputs(
     for name, tensor in operands.items():
         if tensor.ndim != 2:
             raise ValueError(f"{name} must be 2-D")
-        if tensor.dtype != torch.bfloat16:
-            raise TypeError(f"{name} must have dtype torch.bfloat16")
+        if tensor.dtype not in allowed_dtypes:
+            expected = (
+                "torch.bfloat16"
+                if allowed_dtypes == (torch.bfloat16,)
+                else ", ".join(str(d) for d in allowed_dtypes)
+            )
+            raise TypeError(f"{name} must have dtype {expected}")
         if tensor.device != x.device:
             raise ValueError(f"{name} must be on {x.device}")
 
