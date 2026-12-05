@@ -22,24 +22,29 @@ class _ExampleOrdering(str, Enum):
     SECOND = "second"
 
 
-@pytest.mark.parametrize(("operation", "padding"), [("sum", 0), ("mul", 1)])
+@pytest.mark.parametrize(("operation", "padding"), [("sum", 0), ("add", 0), ("mul", 1), ("sub", 0)])
 def test_benchmark_inputs_share_values_across_layouts(operation, padding):
-    """Check that dtype, batch and stride variants see the same source values and padding."""
+    """Compare every layout with the seeded source rows and operation-specific padding."""
     inputs = {
         (length, x.shape[0], x.dtype, x.stride(-1)): x
         for length, x in benchmark.benchmark_inputs(operation)
     }
-    for length, width in [(255, 256), (256, 256), (257, 512), (513, 1024), (4096, 4096)]:
-        batch = inputs[length, 32, torch.bfloat16, 1]
-        assert batch.shape == (32, width)
-        assert (batch[:, length:] == padding).all()
-        values = batch[:, :length]
-        assert values.min() < padding < values.max()
+    widths = [(255, 256), (256, 256), (257, 512), (513, 1024), (4096, 4096)]
+    assert len(inputs) == len(widths) * 2 * 2 * 2  # Batch sizes, dtypes and column strides.
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    for length, width in widths:
+        source = torch.randn(32, length, generator=generator, dtype=torch.float32, device="cpu")
+        if operation == "mul":
+            source = 1 + source.clamp(-1, 1) / 128
+        source = source.to(torch.bfloat16)
         for rows in (1, 32):
             for dtype in (torch.bfloat16, torch.float32):
-                expected = batch[:rows].to(dtype)
+                expected = source[:rows].to(dtype)
                 for stride in (1, 2):
-                    assert torch.equal(inputs[length, rows, dtype, stride], expected)
+                    x = inputs[length, rows, dtype, stride]
+                    assert x.shape == (rows, width)
+                    assert torch.equal(x[:, :length], expected)
+                    assert (x[:, length:] == padding).all()
 
 
 @pytest.mark.parametrize("operation", ["sum", "add"])

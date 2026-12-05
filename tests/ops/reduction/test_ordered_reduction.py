@@ -40,9 +40,13 @@ def test_public_signatures(name, expected):
     # Check the kernel declaration even on hosts where Triton cannot be imported.
     source = files("rl_engine").joinpath("backends/shared/triton/reduction/ordered.py")
     module = ast.parse(source.read_text(encoding="utf-8"))
-    args = next(
+    matches = [
         node.args for node in module.body if isinstance(node, ast.FunctionDef) and node.name == name
-    )
+    ]
+    assert (
+        len(matches) == 1
+    ), f"Expected one top-level Triton definition of {name}, got {len(matches)}"
+    args = matches[0]
     for param in ast.walk(args):
         if isinstance(param, ast.arg):
             param.annotation = None
@@ -92,7 +96,9 @@ def test_cancellation_row(order, dtype, magnitude, bits):
     assert solo.shape == () and solo.dtype == dtype
     # Both magnitudes are large enough to lose a unit term in the input dtype.
     rfc_sums = {"LEFT_FOLD": 1.0, "INNER_TREE": 0.0, "COLUMN_FOLD_256": 2.0}
-    expected = row.new_tensor(rfc_sums[ReductionOrdering(order).name])
+    name = ReductionOrdering(order).name
+    assert name in rfc_sums, f"Add the expected cancellation result for {name}"
+    expected = row.new_tensor(rfc_sums[name])
     assert torch.equal(solo.view(bits), expected.view(bits))
 
     batch = torch.stack((torch.ones_like(row), row, -torch.ones_like(row)))

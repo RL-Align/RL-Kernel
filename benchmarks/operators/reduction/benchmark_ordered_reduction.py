@@ -104,6 +104,10 @@ def run_benchmark(
     the keyword ``reduction_ordering``. The ``tl.sum`` provider launches the
     caller's native Triton kernel.
 
+    Before timing a new workload, compare the two ordered outputs for each
+    selected strategy on that input. This timer records elapsed time even if
+    a callable returns an incorrect result.
+
     For each case, run ``warmup`` calls and wait once. Then time ``repeats``
     individual calls, including ``synchronize()`` in each wall-clock sample.
     Supply a zero-argument function that waits for the workload to finish
