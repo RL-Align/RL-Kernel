@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+import struct
 import sys
 from types import SimpleNamespace
 
@@ -89,6 +91,75 @@ def _make_fused_moe_module(
     return module
 
 
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+
+
+def _independent_pairwise_sum_f32(values: list[float]) -> float:
+    level = [_f32(v) for v in values]
+    while len(level) > 1:
+        nxt: list[float] = []
+        for idx in range(0, len(level), 2):
+            if idx + 1 < len(level):
+                nxt.append(_f32(level[idx] + level[idx + 1]))
+            else:
+                nxt.append(level[idx])
+        level = nxt
+    return level[0]
+
+
+def _independent_cpu_route_reference(
+    router_logits: torch.Tensor,
+    *,
+    top_k: int,
+    renormalize: bool = True,
+    scoring_func: str = "softmax",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Independent Python/FP32 router oracle (does not call production code)."""
+
+    rows_w: list[list[float]] = []
+    rows_idx: list[list[int]] = []
+    for row in router_logits.to(dtype=torch.float32).tolist():
+        f32_row = [_f32(v) for v in row]
+        # Stable descending by raw FP32 logit; lower expert index wins ties.
+        ranked = sorted(enumerate(f32_row), key=lambda item: (-item[1], item[0]))
+        picked = ranked[:top_k]
+        indices = [idx for idx, _ in picked]
+        if scoring_func == "softmax":
+            row_max = max(f32_row)
+            exps = [_f32(math.exp(_f32(v - row_max))) for v in f32_row]
+            denom_all = _independent_pairwise_sum_f32(exps)
+            probs = [_f32(e / denom_all) for e in exps]
+            weights = [probs[idx] for idx in indices]
+            if renormalize:
+                denom_k = _independent_pairwise_sum_f32(weights)
+                weights = [_f32(w / denom_k) for w in weights]
+        elif scoring_func == "sigmoid":
+            if renormalize:
+                log_sigs = [
+                    _f32(-math.log1p(math.exp(-v)) if v >= 0.0 else v - math.log1p(math.exp(v)))
+                    for _, v in picked
+                ]
+                m = max(log_sigs)
+                exps = [_f32(math.exp(_f32(v - m))) for v in log_sigs]
+                denom_k = _independent_pairwise_sum_f32(exps)
+                weights = [_f32(e / denom_k) for e in exps]
+            else:
+                weights = [
+                    _f32(
+                        1.0 / (1.0 + math.exp(-v))
+                        if v >= 0.0
+                        else math.exp(v) / (1.0 + math.exp(v))
+                    )
+                    for _, v in picked
+                ]
+        else:
+            raise ValueError(f"unsupported scoring_func {scoring_func!r}")
+        rows_w.append(weights)
+        rows_idx.append(indices)
+    return torch.tensor(rows_w, dtype=torch.float32), torch.tensor(rows_idx, dtype=torch.long)
+
+
 def _reference_moe_forward(
     hidden_states: torch.Tensor,
     module: SimpleNamespace,
@@ -99,7 +170,7 @@ def _reference_moe_forward(
     orig_shape = hidden_states.shape
     x = hidden_states.reshape(-1, orig_shape[-1])
     router_logits = (x.float() @ weights.router_weight.float().t()).to(dtype=x.dtype)
-    topk_w, topk_idx = route_tokens_deterministic(
+    topk_w, topk_idx = _independent_cpu_route_reference(
         router_logits,
         top_k=weights.top_k,
         renormalize=weights.renormalize,
@@ -157,6 +228,272 @@ def test_route_tokens_deterministic_breaks_ties_by_lower_expert_id():
     assert sig_indices.tolist() == [[0]]
     assert torch.isfinite(sig_weights).all()
     assert torch.allclose(sig_weights, torch.tensor([[1.0]], dtype=torch.float32))
+
+
+def test_fixed_pairwise_router_sum_and_batch_invariance():
+    # Pairwise sum distinguishes (1+1)+(1e8-1e8)=2.0 from left-to-right 0.0.
+    cancel = torch.tensor([[1.0, 1.0, 1e8, -1e8]], dtype=torch.float32)
+    assert float(vllm_moe._fixed_pairwise_row_sum(cancel).item()) == 2.0
+    # Odd width also reduces cleanly.
+    odd = torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0]], dtype=torch.float32)
+    assert float(vllm_moe._fixed_pairwise_row_sum(odd).item()) == 15.0
+
+    gen = torch.Generator().manual_seed(99)
+    logits = torch.randn(7, 9, generator=gen, dtype=torch.float32)
+    for scoring in ("softmax", "sigmoid"):
+        batch_w, batch_idx = route_tokens_deterministic(
+            logits, top_k=3, renormalize=True, scoring_func=scoring
+        )
+        for row in range(logits.size(0)):
+            single_w, single_idx = route_tokens_deterministic(
+                logits[row : row + 1], top_k=3, renormalize=True, scoring_func=scoring
+            )
+            assert torch.equal(batch_idx[row : row + 1], single_idx)
+            assert torch.equal(
+                batch_w[row : row + 1].view(torch.int32),
+                single_w.view(torch.int32),
+            )
+
+
+def test_moe_operator_supports_pluggable_router_backend_and_records_provenance(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    module = _make_fused_moe_module(num_experts=4, top_k=2, hidden_size=8, intermediate_size=6)
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+
+    default_op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    default_op(module, hidden)
+    assert default_op.provenance["execution"]["router_backend"] == "fp32_fixed_tree_stable_topk"
+    assert default_op.provenance["execution"]["router_cross_platform_exact_declared"] is False
+    assert default_op.provenance["execution"]["router_runtime_value_checks"] is False
+
+    router_calls = []
+
+    class _CustomAscendRouter:
+        backend_id = "rlkernel.ascend.moe_router.v1"
+        cross_platform_exact = True
+
+        def __call__(self, router_logits, *, top_k, renormalize, scoring_func):
+            router_calls.append((tuple(router_logits.shape), top_k, renormalize, scoring_func))
+            weights = torch.full((router_logits.size(0), top_k), 1.0 / top_k, dtype=torch.float32)
+            indices = torch.arange(top_k, dtype=torch.long).unsqueeze(0).expand(
+                router_logits.size(0), -1
+            )
+            return weights, indices.contiguous()
+
+    plugged_op = VllmAscendMoEOperator(
+        gemm_factory=_FakeDetGemm,
+        swiglu_factory=_FakeSwiGLU,
+        router_backend=_CustomAscendRouter(),
+    )
+    out = plugged_op(module, hidden)
+    assert out.shape == hidden.shape
+    assert router_calls == [((2, 4), 2, True, "softmax")]
+    assert plugged_op.provenance["execution"]["router_backend"] == "rlkernel.ascend.moe_router.v1"
+    assert plugged_op.provenance["execution"]["router_cross_platform_exact_declared"] is True
+    assert plugged_op.provenance["execution"]["router_runtime_value_checks"] is True
+
+    # Opt-out custom router must record router_runtime_value_checks=False in provenance.
+    trusted_router = _CustomAscendRouter()
+    trusted_router.skip_runtime_value_checks = True
+    trusted_op = VllmAscendMoEOperator(
+        gemm_factory=_FakeDetGemm,
+        swiglu_factory=_FakeSwiGLU,
+        router_backend=trusted_router,
+    )
+    trusted_op(module, hidden)
+    assert trusted_op.provenance["execution"]["router_runtime_value_checks"] is False
+
+
+def test_router_backend_output_contract_validation_fails_closed(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    module = _make_fused_moe_module(num_experts=4, top_k=2, hidden_size=8, intermediate_size=6)
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+
+    bad_cases = [
+        # Out-of-range expert ID 99 (previously silently left slot zeroed)
+        (
+            lambda *a, **k: (
+                torch.full((2, 2), 0.5, dtype=torch.float32),
+                torch.tensor([[0, 99], [1, 2]], dtype=torch.long),
+            ),
+            ValueError,
+            "out of range",
+        ),
+        # Negative expert ID
+        (
+            lambda *a, **k: (
+                torch.full((2, 2), 0.5, dtype=torch.float32),
+                torch.tensor([[-1, 0], [1, 2]], dtype=torch.long),
+            ),
+            ValueError,
+            "out of range",
+        ),
+        # Duplicate expert IDs within one token
+        (
+            lambda *a, **k: (
+                torch.full((2, 2), 0.5, dtype=torch.float32),
+                torch.tensor([[1, 1], [0, 2]], dtype=torch.long),
+            ),
+            ValueError,
+            "duplicate experts",
+        ),
+        # Wrong shape
+        (
+            lambda *a, **k: (
+                torch.full((2, 3), 0.5, dtype=torch.float32),
+                torch.tensor([[0, 1, 2], [0, 1, 2]], dtype=torch.long),
+            ),
+            ValueError,
+            "shape",
+        ),
+        # Non-FP32 weights
+        (
+            lambda *a, **k: (
+                torch.full((2, 2), 0.5, dtype=torch.bfloat16),
+                torch.tensor([[0, 1], [1, 2]], dtype=torch.long),
+            ),
+            TypeError,
+            "float32",
+        ),
+        # NaN weights
+        (
+            lambda *a, **k: (
+                torch.tensor([[float("nan"), 0.5], [0.5, 0.5]], dtype=torch.float32),
+                torch.tensor([[0, 1], [1, 2]], dtype=torch.long),
+            ),
+            ValueError,
+            "finite",
+        ),
+        # Non-integer indices
+        (
+            lambda *a, **k: (
+                torch.full((2, 2), 0.5, dtype=torch.float32),
+                torch.tensor([[0.0, 1.0], [1.0, 2.0]], dtype=torch.float32),
+            ),
+            TypeError,
+            "integer tensor",
+        ),
+        # Device mismatch (meta vs cpu)
+        (
+            lambda *a, **k: (
+                torch.empty((2, 2), dtype=torch.float32, device="meta"),
+                torch.empty((2, 2), dtype=torch.long, device="meta"),
+            ),
+            ValueError,
+            "must stay on",
+        ),
+    ]
+    for bad_router, exc_type, match in bad_cases:
+        op = VllmAscendMoEOperator(
+            gemm_factory=_FakeDetGemm,
+            swiglu_factory=_FakeSwiGLU,
+            router_backend=bad_router,
+        )
+        with pytest.raises(exc_type, match=match):
+            op(module, hidden)
+
+
+def test_moe_backend_bypass_reports_delegated_router_provenance(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    module = _make_fused_moe_module(num_experts=4, top_k=2, hidden_size=8, intermediate_size=6)
+    hidden = torch.ones(2, 8, dtype=torch.bfloat16)
+
+    class _FakeFusedMoeBackend:
+        backend_id = "rlkernel.ascend.fused_moe.v1"
+
+        def __call__(self, x, weights):
+            del weights
+            return x * 2.0
+
+    def _must_not_run(*_args, **_kwargs):
+        raise AssertionError("router_backend must not run when moe_backend is supplied")
+
+    op = VllmAscendMoEOperator(
+        gemm_factory=_FakeDetGemm,
+        swiglu_factory=_FakeSwiGLU,
+        moe_backend=_FakeFusedMoeBackend(),
+        router_backend=_must_not_run,
+    )
+    out = op(module, hidden)
+    assert torch.equal(out, hidden * 2.0)
+    exec_prov = op.provenance["execution"]
+    assert exec_prov["actual_backend"] == "rlkernel.ascend.fused_moe.v1"
+    assert exec_prov["router_backend"] == "delegated_to_moe_backend"
+    assert exec_prov["router_cross_platform_exact_declared"] is False
+    assert exec_prov["gemm_backend"] == "delegated_to_moe_backend"
+    assert exec_prov["combine_order"] == "delegated_to_moe_backend"
+
+
+def test_route_tokens_deterministic_matches_independent_cpu_oracle():
+    gen = torch.Generator().manual_seed(2026)
+    logits = torch.randn(6, 8, generator=gen, dtype=torch.float32)
+    for scoring in ("softmax", "sigmoid"):
+        for renorm in (True, False):
+            w_got, idx_got = route_tokens_deterministic(
+                logits, top_k=3, renormalize=renorm, scoring_func=scoring
+            )
+            w_ref, idx_ref = _independent_cpu_route_reference(
+                logits, top_k=3, renormalize=renorm, scoring_func=scoring
+            )
+            assert torch.equal(idx_got, idx_ref)
+            assert torch.allclose(w_got, w_ref, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "npu") and callable(getattr(torch.npu, "is_available", None))
+         and torch.npu.is_available()),
+    reason="requires Ascend NPU device",
+)
+def test_npu_route_tokens_batch_vs_single_raw_byte_invariance():
+    gen = torch.Generator().manual_seed(77)
+    logits = torch.randn(8, 256, generator=gen, dtype=torch.float32).to("npu")
+    batch_w, batch_idx = route_tokens_deterministic(logits, top_k=8, renormalize=True)
+    for row in range(logits.size(0)):
+        single_w, single_idx = route_tokens_deterministic(
+            logits[row : row + 1], top_k=8, renormalize=True
+        )
+        assert torch.equal(batch_idx[row : row + 1], single_idx)
+        assert torch.equal(
+            batch_w[row : row + 1].view(torch.int32),
+            single_w.view(torch.int32),
+        )
+
+
+def test_vllm_ffn_bind_packed_inference_detects_npu_when_weights_on_cpu(monkeypatch):
+    from rl_engine.integrations.engines.rollout.vllm import operators as vllm_operators
+
+    # Exercise the real VllmFFNOperator + SemanticOperatorHandle resolution path
+    # (not a fake handle) when the process is NPU but weights are still on CPU.
+    module = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=torch.ones(8, 4, dtype=torch.bfloat16)),
+        down_proj=SimpleNamespace(weight=torch.ones(4, 4, dtype=torch.bfloat16)),
+    )
+    monkeypatch.setattr(vllm_operators, "_npu_available", lambda: True)
+    monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (1, 0, None))
+    monkeypatch.setattr(
+        vllm_operators.VllmFFNOperator,
+        "_npu_resolution_tensor",
+        staticmethod(
+            lambda weight: SimpleNamespace(
+                device=SimpleNamespace(type="npu"),
+                dtype=weight.dtype,
+            )
+        ),
+    )
+
+    ffn_op = vllm_operators.VllmFFNOperator()
+    assert ffn_op.bind_packed_inference(module) == (0, 1)
+    assert ffn_op.provenance["execution"]["runtime_platform"] == "npu"
+
+    monkeypatch.setattr(vllm_operators, "_vllm_tp_coordinates", lambda: (2, 0, object()))
+    with pytest.raises(RuntimeError, match="strict Ascend rollout FFN requires TP=1"):
+        ffn_op.bind_packed_inference(module)
 
 
 def test_moe_parallel_world_sizes_fail_closed_on_query_error(monkeypatch):

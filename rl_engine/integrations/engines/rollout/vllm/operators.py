@@ -1529,14 +1529,24 @@ class VllmFFNOperator:
             "execution": dict(self._last_provenance),
         }
 
+    @staticmethod
+    def _npu_resolution_tensor(weight: torch.Tensor) -> torch.Tensor:
+        npu = getattr(torch, "npu", None)
+        current_device = getattr(npu, "current_device", None)
+        if callable(current_device):
+            device = torch.device("npu", int(current_device()))
+        else:
+            device = torch.device("npu")
+        return torch.empty(0, dtype=weight.dtype, device=device)
+
     def bind_packed_inference(self, module: Any) -> tuple[int, int]:
         """Bind vLLM's TP group before torch.compile captures the model."""
 
         fused_gate_up = _weight(module.gate_up_proj, "gate_up_proj")
         down = _weight(module.down_proj, "down_proj")
-        # Bind may run while weights are still on CPU in unit tests; hard
-        # accelerator checks belong in ``__call__``.
-        if fused_gate_up.device.type == "npu":
+        # Bind may run while weights are still on CPU during model init or unit
+        # tests; detect NPU via process capability as well as tensor device.
+        if fused_gate_up.device.type == "npu" or _npu_available():
             runtime_platform = "npu"
         elif torch.version.hip is not None:
             runtime_platform = "rocm"
@@ -1548,8 +1558,11 @@ class VllmFFNOperator:
                 f"strict Ascend rollout FFN requires TP=1, got TP={tp_world}"
             )
         self._tp_coordinates = (tp_world, tp_rank, tp_group)
+        resolution_tensor = fused_gate_up
+        if runtime_platform == "npu" and fused_gate_up.device.type != "npu":
+            resolution_tensor = self._npu_resolution_tensor(fused_gate_up)
         operator = self._handle.get(
-            fused_gate_up,
+            resolution_tensor,
             topology={
                 "world_size": tp_world,
                 "tensor_parallel_size": tp_world,
