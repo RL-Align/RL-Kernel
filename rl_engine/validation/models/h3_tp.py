@@ -48,6 +48,12 @@ class Grid:
     # The LoRA products' program (``parallel_lora``): "ieee" (``h3-parallel-lora-v2``) or "fast"
     # (``h3-parallel-lora-fast-v1``: BF16-valued products on the base GEMM's tensor-core program).
     lora_gemm: str = "ieee"
+    # Data parallelism (``make_grid(dp=...)``): ``dp`` replicas of this grid, this rank's replica,
+    # and the group of the ``dp`` ranks that hold this rank's position in every replica (``None``
+    # at ``dp=1``). ``group`` and ``first_rank`` are then those of this rank's replica.
+    dp: int = 1
+    dp_rank: int = 0
+    dp_group: Any = None
 
     @property
     def rank(self) -> int:
@@ -94,12 +100,17 @@ def make_grid(
     cp_mode: str = "ulysses",
     pp: int = 1,
     lora_gemm: str = "ieee",
+    dp: int = 1,
 ) -> Grid:
     """Rank ``r`` is ``(cp_rank, tp_rank) = divmod(r, tp)``; TP groups are consecutive ranks.
 
     With ``pp > 1`` the world is ``pp`` such grids of ``tp * cp`` consecutive ranks each (one per
     pipeline stage, ``h3_pipeline``), and the rank's own one is returned. Every rank creates the
     groups of every grid, in one order.
+
+    With ``dp > 1`` the world is ``dp`` such grids, each a whole replica of the model (data
+    parallelism, ``H3GridActor``'s pass split); ``Grid.dp_group`` then joins the ranks that hold the
+    same position in every replica. ``pp`` and ``dp`` do not combine.
 
     ``local_size`` (ranks per node) selects the cross-node collective when the TP group spans
     nodes; ``None`` means the TP group is on one node (CUDA IPC fixed tree).
@@ -119,15 +130,23 @@ def make_grid(
     pl.check_gemm(lora_gemm)
     world, rank = dist.get_world_size(), dist.get_rank()
     size = tp * cp
-    if pp < 1 or world != size * pp:
-        raise ValueError(f"world {world} != tp {tp} x cp {cp}" + (f" x pp {pp}" if pp != 1 else ""))
-    stage, in_stage = divmod(rank, size)
+    if pp < 1 or dp < 1 or (pp > 1 and dp > 1):
+        raise ValueError(f"pp {pp} and dp {dp} must be at least 1, and not both above 1")
+    if world != size * pp * dp:
+        raise ValueError(
+            f"world {world} != tp {tp} x cp {cp}"
+            + (f" x pp {pp}" if pp != 1 else "")
+            + (f" x dp {dp}" if dp != 1 else "")
+        )
+    stage, in_stage = divmod(rank, size)  # the pipeline stage, or the DP replica
     cp_rank, tp_rank = divmod(in_stage, tp)
     bases = range(0, world, size)
     tp_ranks = [list(range(b + c * tp, b + (c + 1) * tp)) for b in bases for c in range(cp)]
     tp_groups = [dist.new_group(ranks) for ranks in tp_ranks]
     cp_groups = [dist.new_group(list(range(b + t, b + size, tp))) for b in bases for t in range(tp)]
-    grids = [dist.new_group(list(range(b, b + size))) for b in bases] if pp > 1 else [None]
+    several = pp > 1 or dp > 1
+    grids = [dist.new_group(list(range(b, b + size))) for b in bases] if several else [None]
+    dp_groups = [dist.new_group([b + q for b in bases]) for q in range(size)] if dp > 1 else None
     collective: DeterministicCollective | HierarchicalCollective | None = None
     if tp > 1:
         mine = tp_groups[stage * cp + cp_rank]
@@ -155,6 +174,9 @@ def make_grid(
         grids[stage],
         stage * size,
         lora_gemm=lora_gemm,
+        dp=dp,
+        dp_rank=stage if dp > 1 else 0,
+        dp_group=dp_groups[in_stage] if dp_groups is not None else None,
     )
 
 

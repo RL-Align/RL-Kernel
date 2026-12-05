@@ -27,6 +27,11 @@ checks that both CP replicas of each TP rank hold the same tensors.
         --checkpoint <dir with transformer/> --tp 4 --cp 2 --sp --cp-mode ring --size 925 \\
         --provider-boundaries --refiner-lora --repeat --out <dir>
 
+``--dp D`` runs ``D`` replicas of the grid (``D * tp * cp`` ranks): replica ``r`` runs passes
+``r, r + D, ...`` and the replicas exchange each round's gradients and add them in pass order
+(``H3GridActor.exchange``), so every rank must still match its single-GPU run bit for bit; each
+replica exports to its own ``cp<r * cp + c>/`` folder and all replicas must hold the same LoRA.
+
 ``--pp P`` runs the grid as ``P`` pipeline stages (``h3-pipeline-v1``; ``P * tp * cp`` ranks): each
 rank compares the tensors its stage holds, rank 0 checks that the ranks together hold every tensor
 of the canonical run, the passes of an optimizer step go through ``--schedule`` (the repeat through
@@ -269,14 +274,17 @@ def _check_args(ap: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 
     if args.optimizer_steps < 1 or args.passes < 1:
         ap.error("--optimizer-steps and --passes must be at least 1")
+    dp = getattr(args, "dp", 1)
+    if dp < 1 or (dp > 1 and getattr(args, "pp", 1) > 1):
+        ap.error("--dp must be at least 1 and does not combine with --pp")
     if args.inject is None:
         return
     name, colon, at = args.inject.rpartition(":")
     if not colon or not at.isdecimal():
         ap.error("--inject takes NAME:RANK")
     pp = getattr(args, "pp", 1)
-    if int(at) >= args.tp * args.cp * pp:
-        ap.error(f"--inject: no rank {at} in a pp {pp} x tp {args.tp} x cp {args.cp} run")
+    if int(at) >= args.tp * args.cp * pp * dp:
+        ap.error(f"--inject: no rank {at} in a pp {pp} x dp {dp} x tp {args.tp} x cp {args.cp} run")
     if name.startswith("refiner."):
         # finish_grads replaces every rank's refiner gradients with rank 0's
         ap.error("--inject: the refiner broadcast would overwrite it; name a block tensor")
@@ -319,6 +327,7 @@ def main() -> None:
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--repeat", action="store_true")
     ap.add_argument("--pp", type=int, default=1, help="pipeline stages")
+    ap.add_argument("--dp", type=int, default=1, help="data-parallel replicas of the grid")
     ap.add_argument("--schedule", choices=pipe.SCHEDULES, default="1f1b")
     ap.add_argument("--repeat-schedule", choices=pipe.SCHEDULES, default="serial")
     ap.add_argument(
@@ -342,8 +351,10 @@ def main() -> None:
         world_size=world,
         device_id=torch.device("cuda", local),
     )
-    if world != args.tp * args.cp * args.pp:
-        raise SystemExit(f"world {world} != tp {args.tp} x cp {args.cp} x pp {args.pp}")
+    if world != args.tp * args.cp * args.pp * args.dp:
+        raise SystemExit(
+            f"world {world} != tp {args.tp} x cp {args.cp} x pp {args.pp} x dp {args.dp}"
+        )
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     singles = [dist.new_group([r]) for r in range(world)]  # every rank creates every group
@@ -374,6 +385,7 @@ def main() -> None:
             attention=args.attention,
             cp_mode=args.cp_mode,
             lora_gemm=args.lora_gemm,
+            dp=args.dp,
         )
     transformer = args.checkpoint / "transformer"
 
@@ -433,6 +445,8 @@ def main() -> None:
         "max_norm": args.max_norm,
         "norms": [s["norm"] for s in reference],
         "pp": args.pp,
+        "dp": args.dp,
+        "dp_rank": grid.dp_rank,
         "nccl_env": nccl_env,
         "stage": None if stage is None else vars(stage),
         "schedules": [args.schedule, args.repeat_schedule] if args.pp > 1 else None,

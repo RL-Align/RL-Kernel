@@ -92,7 +92,7 @@ def _agree(holders: list[tuple[int, dict[str, str]]]) -> None:
         blocks = {k: v for k, v in digests.items() if not k.startswith("refiner.")}
         ref = {k: v for k, v in digests.items() if k.startswith("refiner.")}
         if by_tp.setdefault(tp_rank, blocks) != blocks:
-            raise RuntimeError(f"the CP replicas of TP rank {tp_rank} hold different LoRA")
+            raise RuntimeError(f"the CP / DP replicas of TP rank {tp_rank} hold different LoRA")
         if refiner is None:
             refiner = ref
         elif refiner != ref:
@@ -134,11 +134,21 @@ class H3GridActor:
                 )
         self.pipeline = pipeline
         self.stage = None if pipeline is None else pipeline.stage
+        if grid.dp > 1:
+            if pipeline is not None:
+                raise ValueError("a pipeline and data parallelism do not combine")
+            if group is None:
+                group = grid.group  # the collectives below are this replica's
+            elif group is not grid.group:
+                raise ValueError("with dp > 1 the group must be the grid's replica group")
         h3_lora.require_refiner_lora_supported(model, strict_boundaries=strict_boundaries)
         self.model, self.grid, self.sp = model, grid, sp
         self.strict_boundaries = strict_boundaries
         self._ops = ops  # resolved on the first pass (the CUDA kernel rows)
         self.group = group
+        self.dp, self.dp_rank, self.dp_group = grid.dp, grid.dp_rank, grid.dp_group
+        # The rollout replica this rank's export feeds (``cp<replica>/``): one per (DP, CP) pair.
+        self.replica = grid.dp_rank * grid.cp + grid.cp_rank
         self.rank, self.world = _world(group)
         self.names: list[str] = []  # lora_digests keys, in parameter order
         self._params: list[nn.Parameter] = []
@@ -187,6 +197,13 @@ class H3GridActor:
                     self._counted[id(p)] = self.rank == 0
         self._received: set[tuple[int, str]] = set()
         self._sunk: Counter[tuple[int, str]] = Counter()
+        # Data parallelism: a deferred pass records its gradient contributions here, in the order
+        # they arrive, instead of adding them; ``exchange`` replays every replica's in pass order.
+        self._capture: list[tuple[tuple[Any, ...], torch.Tensor]] | None = None
+        self._pending: list[tuple[int, list[tuple[tuple[Any, ...], torch.Tensor]]]] = []
+        if self.dp > 1:
+            for i, p in enumerate(self._refiner):
+                p.register_hook(functools.partial(self._refiner_hook, i))
         self._runner: pipe.Pipeline | None = None
         if pipeline is not None:
             self._runner = pipe.Pipeline(
@@ -222,18 +239,34 @@ class H3GridActor:
 
         return self._counted[id(p)]
 
+    @staticmethod
+    def _accumulate(p: nn.Parameter, grad: torch.Tensor) -> None:
+        """``p.grad += grad``, the first time a copy: every gradient takes this one path."""
+
+        if p.grad is None:
+            p.grad = grad.contiguous().clone()
+        else:
+            p.grad.add_(grad)
+
     def _sink(self, index: int, name: str, grad: torch.Tensor) -> None:
         p = self._by_leaf.get((index, name))
         if p is None:
             return  # a frozen base shard
         if grad.dtype != p.dtype:
             raise TypeError(f"{index}.{name}: gradient {grad.dtype} for a {p.dtype} shard")
-        if p.grad is None:
-            p.grad = grad.contiguous().clone()
+        if self._capture is not None:
+            self._capture.append((("block", index, name), grad.contiguous().clone()))
         else:
-            p.grad.add_(grad)
+            self._accumulate(p, grad)
         self._received.add((index, name))  # distinct shards: a shard may sink more than once
         self._sunk[(index, name)] += 1
+
+    def _refiner_hook(self, i: int, grad: torch.Tensor) -> None:
+        """Every contribution autograd is about to add to refiner tensor ``i`` (DP actors only):
+        recorded during a deferred pass, whose own accumulation is then discarded."""
+
+        if self._capture is not None:
+            self._capture.append((("refiner", i), grad.detach().contiguous().clone()))
 
     def _trainable(self, index: int, name: str) -> bool:
         return (index, name) in self._by_leaf
@@ -269,11 +302,81 @@ class H3GridActor:
         self,
         inputs: dict[str, Any],
         loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        *,
+        defer: int | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """One pass: ``loss = loss_fn(video, audio)`` (already divided by the accumulation count),
         its backward, and each LoRA gradient added to its parameter. Returns the detached loss
-        and outputs."""
+        and outputs.
 
+        ``defer=n`` (data parallelism): this is global pass ``n`` of the accumulation; its gradient
+        contributions are kept, not added, until ``exchange`` adds every replica's passes in pass
+        order. A DP actor's passes must be deferred."""
+
+        if defer is not None:
+            if self._runner is not None:
+                raise ValueError("a pipeline does not defer passes")
+            if any(n == defer for n, _ in self._pending):
+                raise ValueError(f"pass {defer} is already pending")
+            stash = [p.grad for p in self._refiner]
+            for p in self._refiner:
+                p.grad = None
+            self._capture = []
+            try:
+                loss, out = self._pass(inputs, loss_fn)
+                self._pending.append((defer, self._capture))
+            finally:
+                self._capture = None
+                for p, g in zip(self._refiner, stash):  # autograd's own accumulation is dropped
+                    p.grad = g
+            return loss, out
+        if self.dp > 1:
+            raise RuntimeError("a DP actor's passes are deferred (defer=n, then exchange)")
+        return self._pass(inputs, loss_fn)
+
+    def exchange(self) -> int:
+        """Collective over the DP replicas: every pending pass of every replica, its gradient
+        contributions added in global pass order (then in the order they arrived), exactly as one
+        replica running all the passes in that order would add them. Returns the number of passes
+        added. A no-op at ``dp=1``."""
+
+        if self.dp == 1:
+            if self._pending:
+                raise RuntimeError("deferred passes on a dp=1 actor")
+            return 0
+        mine, self._pending = self._pending, []
+        head = [(n, [(key, tuple(t.shape), t.dtype) for key, t in entries]) for n, entries in mine]
+        flat = [t.view(torch.uint8).reshape(-1) for _, entries in mine for _, t in entries]
+        device = self._params[0].device
+        buffer = torch.cat(flat) if flat else torch.empty(0, dtype=torch.uint8, device=device)
+        heads: list[Any] = [None] * self.dp
+        dist.all_gather_object(heads, (head, buffer.numel()), group=self.dp_group)
+        size = max(n for _, n in heads)
+        padded = torch.zeros(size, dtype=torch.uint8, device=device)
+        padded[: buffer.numel()] = buffer
+        buffers = [torch.empty_like(padded) for _ in range(self.dp)]
+        dist.all_gather(buffers, padded, group=self.dp_group)
+        passes: dict[int, list[tuple[tuple[Any, ...], torch.Tensor]]] = {}
+        for (replica_head, _), got in zip(heads, buffers):
+            offset = 0
+            for n, entries in replica_head:
+                if n in passes:
+                    raise RuntimeError(f"pass {n} ran on more than one replica")
+                cut = []
+                for key, shape, dtype in entries:
+                    count = math.prod(shape) * torch.empty(0, dtype=dtype).element_size()
+                    cut.append((key, got[offset : offset + count].clone().view(dtype).view(shape)))
+                    offset += count
+                passes[n] = cut
+        for n in sorted(passes):
+            for key, grad in passes[n]:
+                if key[0] == "refiner":
+                    self._accumulate(self._refiner[key[1]], grad)
+                else:
+                    self._accumulate(self._by_leaf[(key[1], key[2])], grad)
+        return len(passes)
+
+    def _pass(self, inputs, loss_fn):
         if self._runner is not None:
             losses, outputs = self.forward_backward_many(
                 [inputs], lambda _, video, audio: loss_fn(video, audio), schedule="serial"
@@ -305,9 +408,12 @@ class H3GridActor:
         ``loss_fn(n, video, audio)`` is pass ``n``'s loss, already divided by the accumulation
         count. On a pipeline the passes are interleaved by ``schedule`` (one of
         ``h3_pipeline.SCHEDULES``) and ``loss_fn`` runs on the last stage only; without one they run
-        one after the other.
+        one after the other. With ``dp > 1`` the replicas split them (``_forward_backward_dp``) and
+        the gradients are the bytes one replica running them all in order would hold.
         """
 
+        if self._runner is None and self.dp > 1:
+            return self._forward_backward_dp(passes, loss_fn)
         if self._runner is None:
             losses, outputs = [], []
             for n, inputs in enumerate(passes):
@@ -332,6 +438,29 @@ class H3GridActor:
                 f"block LoRA shards without a gradient in every pass, per rank: {missing}"
                 + (f" (here e.g. {short[:3]})" if short else "")
             )
+        return losses, outputs
+
+    def _forward_backward_dp(self, passes, loss_fn):
+        """``forward_backward_many`` on ``dp`` replicas: replica ``r`` runs passes
+        ``r, r + dp, ...``; after each round of ``dp`` passes ``exchange`` adds them in pass order.
+        Every replica returns every pass's loss and outputs (gathered from the replica that ran
+        it)."""
+
+        local: dict[int, tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]] = {}
+        for first in range(0, len(passes), self.dp):
+            n = first + self.dp_rank
+            if n < len(passes):
+                local[n] = self.forward_backward(passes[n], functools.partial(loss_fn, n), defer=n)
+            self.exchange()
+        device = self._params[0].device
+        cpu = {n: (loss.cpu(), tuple(t.cpu() for t in out)) for n, (loss, out) in local.items()}
+        everyone: list[Any] = [None] * self.dp
+        dist.all_gather_object(everyone, cpu, group=self.dp_group)
+        merged = {n: v for got in everyone for n, v in got.items()}
+        if sorted(merged) != list(range(len(passes))):
+            raise RuntimeError(f"the replicas ran passes {sorted(merged)} of {len(passes)}")
+        losses = [merged[n][0].to(device) for n in range(len(passes))]
+        outputs = [tuple(t.to(device) for t in merged[n][1]) for n in range(len(passes))]
         return losses, outputs
 
     def _everyone(self, value: Any) -> list[Any]:
@@ -462,15 +591,18 @@ class H3GridActor:
 
     def export(self, directory: str) -> dict[str, Any]:
         """Write this rank's LoRA to ``<directory>/cp<c>/rank<t>.pt`` (atomically) and check that
-        every TP rank's CP replicas hold the same digests and every rank the same refiner LoRA.
+        every TP rank's CP (and DP) replicas hold the same digests and every rank the same refiner
+        LoRA.
 
-        The rollout engine fed by CP group ``c`` loads ``<directory>/cp<c>/rank{rank}.pt``. On a
-        pipeline the first stage writes the files of all blocks (``_export_pipeline``).
+        The rollout engine fed by CP group ``c`` loads ``<directory>/cp<c>/rank{rank}.pt``; with
+        ``dp > 1`` there is one such group per (DP replica, CP rank), ``c = dp_rank * cp + cp_rank``
+        (``self.replica``). On a pipeline the first stage writes the files of all blocks
+        (``_export_pipeline``).
         """
 
         if self.pipeline is not None and self.pipeline.stage.pp > 1:
             return self._export_pipeline(directory)
-        folder = os.path.join(directory, f"cp{self.grid.cp_rank}")
+        folder = os.path.join(directory, f"cp{self.replica}")
         path = os.path.join(folder, f"rank{self.grid.tp_rank}.pt")
         # A rank whose write fails still joins the gather below, so every rank learns of it and
         # raises, instead of the others waiting in the collective for a rank that left.
@@ -486,9 +618,11 @@ class H3GridActor:
             digests_here = {}
         mine = (self.grid.tp_rank, digests_here, error)
         everyone: list[Any] = [mine]
-        if self.world > 1:
-            everyone = [None] * self.world
-            dist.all_gather_object(everyone, mine, group=self.group)
+        # with DP the agreement spans every replica: the whole world
+        group, world = (None, dist.get_world_size()) if self.dp > 1 else (self.group, self.world)
+        if world > 1:
+            everyone = [None] * world
+            dist.all_gather_object(everyone, mine, group=group)
         failed = [(rank, err) for rank, (_, _, err) in enumerate(everyone) if err is not None]
         if failed:
             raise RuntimeError(f"the LoRA export failed on ranks {failed}")
@@ -703,6 +837,7 @@ class H3GridActor:
             "lora_tensors": len(self._params),
             "refiner_lora_tensors": len(self._refiner),
             "lora_scale": self.scale,
+            **({} if self.dp == 1 else {"dp": self.dp, "dp_rank": self.dp_rank}),
             "sdpa_backends_outside_the_call": sdpa_backends_enabled(),
             **({} if self._runner is None else {"pipeline": self._runner.readback()}),
         }
