@@ -158,6 +158,14 @@ class TestNativeMRoPEGolden:
         op = NativeMRoPEOp()
         _assert_bitwise_equal(op(x, pos), op(x, pos, cos_sin_cache=cache), "cache vs dynamic")
 
+    def test_cos_sin_cache_on_another_device_is_rejected(self):
+        # The cache is never copied per call, so a cache on another device must fail fast.
+        x = torch.randn(2, 16, 13, QWEN4_HEAD_DIM)
+        pos = _make_vision_positions_3d(2, 13, torch.device("cpu"))
+        cache = build_mrope_cos_sin_cache(128, device="meta")
+        with pytest.raises(RuntimeError, match="not copied per call"):
+            NativeMRoPEOp()(x, pos, cos_sin_cache=cache)
+
     def test_validation_rejects_invalid_inputs(self):
         op = NativeMRoPEOp()
         x = torch.zeros(2, 4, 8, QWEN4_HEAD_DIM)

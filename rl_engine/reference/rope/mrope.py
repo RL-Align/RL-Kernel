@@ -255,8 +255,9 @@ def _build_mrope_cos_sin_validated(
             raise TypeError(f"cos_sin_cache must be float32, got {cos_sin_cache.dtype}")
         if cos_sin_cache.device != resolved_dev:
             raise RuntimeError(
-                f"cos_sin_cache device ({cos_sin_cache.device}) must match target device "
-                f"({resolved_dev})"
+                f"cos_sin_cache is on {cos_sin_cache.device}, expected {resolved_dev}. "
+                "Build it with build_mrope_cos_sin_cache(..., device=...) or move it once "
+                "with .to(); it is not copied per call."
             )
         if is_3axis:
             axis_idx = (
@@ -309,7 +310,11 @@ def build_mrope_cos_sin_cache(
     theta: float = QWEN4_THETA,
     device: torch.device | str = "cpu",
 ) -> Tensor:
-    """Build vLLM-compatible FP32 ``[max_pos, rotary_dim]`` ``cos | sin`` cache."""
+    """Build vLLM-compatible FP32 ``[max_pos, rotary_dim]`` ``cos | sin`` cache.
+
+    Build it on the activations' device. ``NativeMRoPEOp`` and ``mrope_cuda`` reject a
+    cache on another device instead of copying it on every call.
+    """
     if max_position_embeddings <= 0:
         raise ValueError(f"max_position_embeddings must be positive, got {max_position_embeddings}")
     validate_mrope_config(rotary_dim, rotary_dim, theta, (rotary_dim // 2, 0, 0))
