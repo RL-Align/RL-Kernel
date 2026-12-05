@@ -1,0 +1,321 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Declared capability dimensions on the semantic operator catalog (RFC #642 task 50).
+
+A request constrains a dimension only when it sets it; a backend answers with
+what it declared. "Not declared" is not "supported": a constrained dimension
+that the descriptor never declared fails under its own name, so a phase or a
+gradient requirement cannot be satisfied by evidence from another one.
+"""
+
+from __future__ import annotations
+
+from dataclasses import fields
+
+import pytest
+
+from rl_engine.runtime.semantic_registry import (
+    ExecutionPhase,
+    OperatorBackendDescriptor,
+    OperatorFallbackPolicy,
+    OperatorLifecycle,
+    OperatorRequirements,
+    OperatorResolutionError,
+    OperatorResolutionPolicy,
+    SemanticOperatorCatalog,
+)
+
+CAPABILITIES = ("phase", "state_dtype", "gradient", "numerical_profile")
+
+
+def _descriptor(**overrides) -> OperatorBackendDescriptor:
+    values = dict(
+        semantic_op="selected_logprob",
+        backend_id="rlkernel.reference_logp",
+        supported_targets=frozenset({"training", "rollout"}),
+        supported_devices=frozenset({"cuda"}),
+        supported_dtypes=frozenset({"bfloat16"}),
+        supported_topologies={"*": "*"},
+        determinism_or_alignment_properties={"strict_observable": True},
+        lifecycle=OperatorLifecycle.PROCESS,
+        implementation_class_or_factory="rl_engine.utils.logger.logger",
+        fallback_policy=OperatorFallbackPolicy.ERROR,
+        version_or_build_fingerprint="reference-logp-v1",
+        supported_phases=frozenset({"training"}),
+        supported_state_dtypes=frozenset({"float32"}),
+        supports_gradients=True,
+        numerical_profiles=frozenset({"strict-bf16-v1"}),
+    )
+    values.update(overrides)
+    return OperatorBackendDescriptor(**values)
+
+
+def _requirements(**overrides) -> OperatorRequirements:
+    values = dict(device="cuda", dtype="bfloat16")
+    values.update(overrides)
+    return OperatorRequirements(**values)
+
+
+def _resolve(
+    descriptor: OperatorBackendDescriptor | None = None,
+    requirements: OperatorRequirements | None = None,
+    policy: OperatorResolutionPolicy | None = None,
+):
+    catalog = SemanticOperatorCatalog([descriptor or _descriptor()])
+    return catalog.session(policy).resolve(
+        semantic_op="selected_logprob",
+        requested_backend="rlkernel.reference_logp",
+        target="training",
+        requirements=requirements or _requirements(),
+    )
+
+
+def _decisions(resolution) -> dict[str, object]:
+    return {item.capability: item for item in resolution.trace.capability_decisions}
+
+
+def test_requirements_normalize_capability_values():
+    requirements = _requirements(
+        phase=" train ",
+        state_dtype="fp32",
+        gradient=True,
+        numerical_profile=" Strict-BF16-v1 ",
+    )
+
+    assert requirements.phase == "training"
+    assert requirements.state_dtype == "float32"
+    assert requirements.gradient is True
+    assert requirements.numerical_profile == "strict-bf16-v1"
+
+
+def test_requirements_accept_the_phase_enum():
+    assert _requirements(phase=ExecutionPhase.DECODE).phase == "decode"
+
+
+def test_requirements_reject_an_unknown_phase():
+    with pytest.raises(ValueError, match="unsupported execution phase"):
+        _requirements(phase="serving")
+
+
+@pytest.mark.parametrize(
+    ("dimension", "value", "message"),
+    [
+        ("phase", "*", "must be a concrete value"),
+        ("phase", "any", "must be a concrete value"),
+        ("phase", "   ", "unsupported execution phase"),
+        ("state_dtype", "*", "must be a concrete value"),
+        ("state_dtype", "any", "must be a concrete value"),
+        ("state_dtype", "   ", "must be a concrete value"),
+        ("numerical_profile", "*", "must be a concrete value"),
+        ("numerical_profile", "any", "must be a concrete value"),
+        ("numerical_profile", "   ", "must not be empty"),
+    ],
+)
+def test_requirements_reject_a_non_concrete_value(dimension, value, message):
+    # A wildcard or an empty value is a declaration, not a request: accepting
+    # it here would let a requirement match nothing (or everything) by accident.
+    with pytest.raises(ValueError, match=message):
+        _requirements(**{dimension: value})
+
+
+def test_requirements_reject_a_non_boolean_gradient():
+    with pytest.raises(TypeError, match="gradient must be a bool or None"):
+        _requirements(gradient=1)
+
+
+def test_requirements_reject_an_empty_numerical_profile():
+    with pytest.raises(ValueError, match="numerical profile must not be empty"):
+        _requirements(numerical_profile="   ")
+
+
+def test_capability_fields_stay_keyword_only_and_keep_the_positional_schema():
+    # ``schema_version`` must remain the fifth positional argument so an
+    # existing positional caller keeps binding it there.
+    requirements = OperatorRequirements("cuda", "bfloat16", {}, {}, "custom-schema")
+
+    assert requirements.schema_version == "custom-schema"
+    assert requirements.phase is None
+    for name in CAPABILITIES:
+        assert next(item for item in fields(OperatorRequirements) if item.name == name).kw_only
+
+
+def test_descriptor_keeps_its_positional_schema():
+    descriptor = OperatorBackendDescriptor(
+        "selected_logprob",
+        "rlkernel.reference_logp",
+        frozenset({"training"}),
+        frozenset({"cuda"}),
+        frozenset({"bfloat16"}),
+        {"*": "*"},
+        {"strict_observable": True},
+        OperatorLifecycle.PROCESS,
+        "rl_engine.utils.logger.logger",
+        OperatorFallbackPolicy.ERROR,
+        "reference-logp-v1",
+        False,
+        "custom-schema",
+    )
+
+    assert descriptor.schema_version == "custom-schema"
+    assert descriptor.supported_phases == frozenset()
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "supported_targets",
+        "supported_devices",
+        "supported_dtypes",
+        "supported_phases",
+        "supported_state_dtypes",
+        "numerical_profiles",
+    ],
+)
+def test_descriptor_rejects_a_bare_string_for_a_declaration_set(field_name):
+    # A single string would be split into characters and never match.
+    with pytest.raises(TypeError, match=field_name):
+        _descriptor(**{field_name: "float16"})
+
+
+def test_descriptor_normalizes_the_declared_capabilities():
+    descriptor = _descriptor(
+        supported_phases=frozenset({"train", "prefill"}),
+        supported_state_dtypes=frozenset({"fp32"}),
+        numerical_profiles=frozenset({" Strict-BF16-v1 "}),
+    )
+
+    assert descriptor.supported_phases == frozenset({"training", "prefill"})
+    assert descriptor.supported_state_dtypes == frozenset({"float32"})
+    assert descriptor.numerical_profiles == frozenset({"strict-bf16-v1"})
+
+
+def test_requirements_that_constrain_nothing_add_no_capability_decisions():
+    resolution = _resolve()
+
+    assert set(_decisions(resolution)).isdisjoint(CAPABILITIES)
+
+
+def test_declared_capabilities_resolve_by_name():
+    resolution = _resolve(
+        requirements=_requirements(
+            phase="training",
+            state_dtype="float32",
+            gradient=True,
+            numerical_profile="strict-bf16-v1",
+        )
+    )
+
+    decisions = _decisions(resolution)
+    for capability in CAPABILITIES:
+        assert capability in decisions, capability
+        assert decisions[capability].passed is True, capability
+
+
+def test_gradient_false_is_a_forward_only_request():
+    resolution = _resolve(
+        descriptor=_descriptor(supports_gradients=None),
+        requirements=_requirements(gradient=False),
+    )
+
+    assert "gradient" not in _decisions(resolution)
+
+
+@pytest.mark.parametrize(
+    ("capability", "requirement"),
+    [
+        ("phase", {"phase": "decode"}),
+        ("state_dtype", {"state_dtype": "bfloat16"}),
+        ("numerical_profile", {"numerical_profile": "loose-fp16"}),
+    ],
+)
+def test_undeclared_capability_value_fails_under_its_own_name(capability, requirement):
+    with pytest.raises(OperatorResolutionError, match=capability):
+        _resolve(requirements=_requirements(**requirement))
+
+
+def test_requested_gradient_without_a_declaration_fails():
+    with pytest.raises(OperatorResolutionError, match="not declared"):
+        _resolve(
+            descriptor=_descriptor(supports_gradients=None),
+            requirements=_requirements(gradient=True),
+        )
+
+
+def test_declared_missing_gradient_support_is_reported_as_unsupported():
+    with pytest.raises(OperatorResolutionError, match="declares no gradient support"):
+        _resolve(
+            descriptor=_descriptor(supports_gradients=False),
+            requirements=_requirements(gradient=True),
+        )
+
+
+def test_undeclared_phase_names_the_missing_declaration():
+    with pytest.raises(OperatorResolutionError, match="not declared"):
+        _resolve(
+            descriptor=_descriptor(supported_phases=frozenset()),
+            requirements=_requirements(phase="decode"),
+        )
+
+
+def test_declared_phase_mismatch_names_the_requested_value():
+    with pytest.raises(OperatorResolutionError, match="'decode'"):
+        _resolve(requirements=_requirements(phase="decode"))
+
+
+def test_declared_value_mismatch_lists_the_declaration_deterministically():
+    descriptor = _descriptor(supported_phases=frozenset({"prefill", "training"}))
+
+    with pytest.raises(OperatorResolutionError) as caught:
+        _resolve(descriptor=descriptor, requirements=_requirements(phase="decode"))
+
+    assert "['prefill', 'training']" in str(caught.value)
+
+
+def test_capability_failures_are_not_waived_by_a_non_strict_policy():
+    with pytest.raises(OperatorResolutionError, match="phase"):
+        _resolve(
+            requirements=_requirements(phase="verify"),
+            policy=OperatorResolutionPolicy(strict=False),
+        )
+
+
+@pytest.mark.parametrize("phase", [phase.value for phase in ExecutionPhase])
+def test_wildcard_phase_accepts_every_requested_phase(phase):
+    resolution = _resolve(
+        descriptor=_descriptor(supported_phases=frozenset({"*"})),
+        requirements=_requirements(phase=phase),
+    )
+
+    assert _decisions(resolution)["phase"].passed is True
+
+
+def test_wildcard_declarations_accept_concrete_requests():
+    resolution = _resolve(
+        descriptor=_descriptor(
+            supported_phases=frozenset({"*"}),
+            supported_state_dtypes=frozenset({"*"}),
+            numerical_profiles=frozenset({"*"}),
+        ),
+        requirements=_requirements(
+            phase="decode",
+            state_dtype="bfloat16",
+            numerical_profile="bf16-strict-v1",
+        ),
+    )
+
+    decisions = _decisions(resolution)
+    for capability in ("phase", "state_dtype", "numerical_profile"):
+        assert decisions[capability].passed is True, capability
+
+
+def test_capability_dimensions_are_reported_in_serialized_records():
+    requirements = _requirements(phase="training", gradient=True)
+    descriptor = _descriptor()
+
+    assert requirements.to_dict()["phase"] == "training"
+    assert requirements.to_dict()["gradient"] is True
+    assert requirements.schema_version.endswith(".v2")
+    assert descriptor.to_dict()["supported_phases"] == ["training"]
+    assert descriptor.to_dict()["supports_gradients"] is True
+    assert descriptor.schema_version.endswith(".v2")
