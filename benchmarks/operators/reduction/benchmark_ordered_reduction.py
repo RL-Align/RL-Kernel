@@ -7,7 +7,37 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 from time import perf_counter_ns
 
+import torch
+
 from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+
+
+def benchmark_inputs(
+    operation: str = "sum", *, device: str | torch.device = "cpu"
+) -> Iterator[tuple[int, torch.Tensor]]:
+    """Yield (source length, padded rows). Bind all providers to the same tensor before timing."""
+    if operation not in ("sum", "add", "mul", "sub"):
+        raise ValueError(f"No benchmark inputs defined for {operation!r}")
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    batch_size = 32
+    for length in (255, 256, 257, 513, 4096):
+        width = 1 << (length - 1).bit_length()
+        values = torch.randn(
+            batch_size, length, device="cpu", dtype=torch.float32, generator=generator
+        )
+        if operation == "mul":
+            # Keep long products in range while varying factors on both sides of one.
+            values = 1 + values.clamp(-1, 1) / 128
+        padded = torch.nn.functional.pad(
+            values.to(torch.bfloat16), (0, width - length), value=1 if operation == "mul" else 0
+        ).to(device)
+        for dtype in (torch.bfloat16, torch.float32):
+            contiguous = padded.to(dtype)
+            strided = contiguous.new_full((batch_size, 2 * width), torch.nan)[:, ::2]
+            strided.copy_(contiguous)
+            for batch in (contiguous, strided):
+                yield length, batch[:1]
+                yield length, batch
 
 
 def benchmark_cases(
@@ -59,5 +89,14 @@ def run_benchmark(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="List the benchmark cases for one workload.")
     parser.add_argument("--operation", default="sum")
-    for provider, order in benchmark_cases(parser.parse_args().operation):
-        print(provider, order or "-")
+    parser.add_argument(
+        "--list-inputs", action="store_true", help="Show the prepared input matrix."
+    )
+    args = parser.parse_args()
+    if args.list_inputs:
+        print("rows source_length padded_width dtype column_stride")
+        for length, x in benchmark_inputs(args.operation):
+            print(x.shape[0], length, x.shape[1], x.dtype, x.stride(1))
+    else:
+        for provider, order in benchmark_cases(args.operation):
+            print(provider, order or "-")
