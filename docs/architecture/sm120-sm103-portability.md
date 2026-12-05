@@ -140,10 +140,10 @@ call (shape and finiteness only).
 
 ## Known gaps (need hardware)
 
-* On SM103 and SM120, hardware checks covered the registry gating and the smoke
-  calls of `sm120_portability_check.py` (shape and finiteness). The `_C` fatbin
-  probe ran against a real `_C` on SM103 only. No kernel on this page was
-  checked numerically or bitwise there.
+* On SM103 and SM120, hardware checks covered the registry gating, the `_C`
+  fatbin probe (on an `_C` built on the device) and the smoke calls of
+  `sm120_portability_check.py` (shape and finiteness). No kernel on this page
+  was checked numerically or bitwise there.
 * `CUDA_DET_GEMM` with `KERNEL_ALIGN_DET_GEMM_SM90=1` on SM100/SM103/SM120 is
   allowed by the rule (no Hopper-exclusive instruction) but untested; whether
   the `sm_90`-named sources even build as `sm_103a` / `sm_120a` is untested.
