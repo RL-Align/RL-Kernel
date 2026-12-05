@@ -2450,7 +2450,6 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
     TORCH_CHECK(weight.device() == hidden.device(),
                 "lm_head_weight must be on the same device as hidden");
     c10::cuda::CUDAGuard device_guard(hidden.device());
-    TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous(), "inputs must be contiguous");
     TORCH_CHECK(hidden.dim() == 2 && weight.dim() == 2, "hidden/weight must be 2-D tensors");
     TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
     TORCH_CHECK(weight.scalar_type() == at::kBFloat16, "weight must be bfloat16");
@@ -2470,7 +2469,9 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
                 "target must be int32 or int64");
     TORCH_CHECK(target.numel() == N, "target must have one id per token");
     TORCH_CHECK(target.device() == hidden.device(), "target must be on the hidden device");
-    TORCH_CHECK(std::isfinite(static_cast<float>(output_multiplier)), "output multiplier must be finite");
+    // Validate in double before narrowing the kernel argument to float.
+    TORCH_CHECK(std::isfinite(output_multiplier) && std::abs(output_multiplier) <= 0x1.fffffep+127,
+                "output multiplier must be finite and in float32 range");
     TORCH_CHECK(softcap == 20.0, "Muse LM-head requires softcap=20.0, got ", softcap);
 
     if (bias.has_value()) {
@@ -2478,14 +2479,16 @@ std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
         TORCH_CHECK(bias->dim() == 1 && bias->numel() == V, "bias must have shape [V]");
         TORCH_CHECK(bias->is_floating_point(), "bias must have a floating dtype");
     }
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(hidden.data_ptr()) % 16 == 0 &&
-                reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
-                "TMA inputs require 16-byte-aligned storage");
     auto opts_f = hidden.options().dtype(torch::kFloat);
     auto out_value = torch::empty({N}, opts_f);
     auto out_lse = torch::empty({N}, opts_f);
     if (N == 0)
         return {out_value, out_lse};
+
+    TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous(), "inputs must be contiguous");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(hidden.data_ptr()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+                "TMA inputs require 16-byte-aligned storage");
 
     // Validate before narrowing: an int64 id may wrap into the valid int32 range.
     const int64_t target_min = target.min().item<int64_t>();

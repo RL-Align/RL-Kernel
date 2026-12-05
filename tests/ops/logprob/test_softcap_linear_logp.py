@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
-import threading
 from pathlib import Path
 
 import pytest
@@ -256,65 +256,111 @@ def test_first_order_autograd_only():
         torch.autograd.grad(grad.sum(), hidden)
 
 
-def test_overlapping_precision_contexts_restore_tf32():
+@pytest.mark.parametrize("precision", ["highest", "high", "medium"])
+def test_reference_does_not_change_global_precision(monkeypatch, precision):
     from rl_engine.reference.logprob.softcap_linear_logp import _fixed_matmul
 
-    device = torch.device("cuda")
-    previous = torch.get_float32_matmul_precision()
-    started = threading.Event()
-    entered = threading.Event()
-    values = []
-
-    def worker():
-        started.set()
-        with _fixed_matmul(device):
-            values.append(torch.get_float32_matmul_precision())
-            entered.set()
-
-    torch.set_float32_matmul_precision("high")
-    thread = threading.Thread(target=worker)
-    try:
-        with _fixed_matmul(device):
-            thread.start()
-            assert started.wait(5)
-            assert not entered.wait(0.1)
-            assert torch.get_float32_matmul_precision() == "highest"
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-        assert values == ["highest"]
-        assert torch.get_float32_matmul_precision() == "high"
-    finally:
-        thread.join(timeout=5)
-        torch.set_float32_matmul_precision(previous)
+    monkeypatch.setattr(torch, "get_float32_matmul_precision", lambda: precision)
+    monkeypatch.setattr(
+        torch, "set_float32_matmul_precision", lambda _: pytest.fail("global write")
+    )
+    cuda = torch.device("cuda")
+    if precision != "highest":
+        with pytest.raises(RuntimeError, match="highest"), _fixed_matmul(cuda, torch.float32):
+            pytest.fail("reduced precision was accepted")
+    else:
+        with _fixed_matmul(cuda, torch.float32):
+            pass
+    for device, dtype in [(cuda, torch.float64), (torch.device("cpu"), torch.float32)]:
+        with _fixed_matmul(device, dtype):
+            pass
 
 
-@pytest.mark.parametrize("level", ["highest", "high", "medium"])
-def test_cuda_matmul_precision_restored_after_error(level):
-    from rl_engine.reference.logprob.softcap_linear_logp import _fixed_matmul
+def test_meta_softcap_and_unregistered_autocast(monkeypatch):
+    from rl_engine.reference.logprob.softcap_linear_logp import _disable_autocast, _fixed_matmul
 
-    previous = torch.get_float32_matmul_precision()
-    try:
-        torch.set_float32_matmul_precision(level)
-        with pytest.raises(ValueError, match="test error"), _fixed_matmul(torch.device("cuda")):
-            assert torch.get_float32_matmul_precision() == "highest"
-            raise ValueError("test error")
-        assert torch.get_float32_matmul_precision() == level
-    finally:
-        torch.set_float32_matmul_precision(previous)
+    meta = torch.empty(2, 3, device="meta")
+    with _fixed_matmul(meta.device, meta.dtype):
+        result = softcap_transform(meta, CAP, MULT)
+    assert result.device == meta.device and result.shape == meta.shape
+
+    def unavailable(device_type):
+        assert device_type == "musa"
+        raise RuntimeError("unregistered device")
+
+    monkeypatch.setattr(torch.amp, "is_autocast_available", unavailable)
+    with _disable_autocast("musa"):
+        pass
 
 
-def test_cpu_matmul_leaves_cuda_precision_alone(monkeypatch):
-    from rl_engine.reference.logprob.softcap_linear_logp import _fixed_matmul
+@pytest.mark.parametrize("name", ["cap", "multiplier"])
+@pytest.mark.parametrize(
+    "value", [True, torch.tensor(True), "20", b"20", torch.tensor(20 + 0j), torch.tensor(1 + 2j)]
+)
+def test_rejects_non_real_scalar_inputs(name, value):
+    h, w, t, _ = _case(2, 8, 23)
+    kwargs = {"cap": CAP, "multiplier": MULT, name: value}
+    with pytest.raises(TypeError, match="real numeric scalar"):
+        softcap_linear_logp(h, w, t, **kwargs)
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    previous = torch.get_float32_matmul_precision()
-    try:
-        torch.set_float32_matmul_precision("medium")
-        with _fixed_matmul(torch.device("cpu")):
-            assert torch.get_float32_matmul_precision() == "medium"
-        assert torch.get_float32_matmul_precision() == "medium"
-    finally:
-        torch.set_float32_matmul_precision(previous)
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_rejects_float8_inputs(dtype):
+    h, w, t, b = _case(2, 8, 23, bias=True)
+    for x, weight, bias in (
+        (h.to(dtype), w.to(dtype), b),
+        (h, w.to(dtype), b),
+        (h, w, b.to(dtype)),
+    ):
+        with pytest.raises(TypeError, match="unsupported"):
+            softcap_linear_logp(x, weight, t, bias, cap=CAP, multiplier=MULT)
+
+
+def test_bf16_bias_gradient_matches_reference():
+    h, w, t, b = _case(3, 8, 13, bias=True, dtype=torch.bfloat16)
+    b = b.to(torch.bfloat16).requires_grad_()
+    actual = softcap_linear_logp(h, w, t, b, cap=CAP, multiplier=MULT)
+    expected = softcap_linear_logp_reference(h, w, t, b, cap=CAP, multiplier=MULT)
+    torch.testing.assert_close(actual, expected)
+    (got,) = torch.autograd.grad(actual.sum(), b)
+    (want,) = torch.autograd.grad(expected.sum(), b)
+    torch.testing.assert_close(got, want)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_saturated_tanh_gradient_and_output_dtype(dtype):
+    h = torch.tensor([[1.0]], dtype=dtype, requires_grad=True)
+    w = torch.tensor([[867.0], [0.0]], dtype=dtype, requires_grad=True)
+    ids = torch.tensor([1])
+    expected = softcap_linear_logp_reference(h, w, ids, cap=CAP, multiplier=MULT)
+    actual = SoftcapLinearLogpOp()(h, w, ids, cap=CAP, multiplier=MULT)
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual, expected.float())
+    for got, want in zip(
+        torch.autograd.grad(actual.sum(), (h, w)),
+        torch.autograd.grad(expected.sum(), (h, w)),
+        strict=True,
+    ):
+        torch.testing.assert_close(
+            got,
+            want,
+            atol=0 if dtype == torch.float32 else 1e-13,
+            rtol=1e-6 if dtype == torch.float32 else 1e-12,
+        )
+
+
+def test_fp64_gradient_keeps_internal_normalization_precision():
+    h, w, t, b = _case(4, 8, 11, dtype=torch.float64, bias=True)
+    for x in (h, w, b):
+        x.requires_grad_()
+    outputs = [
+        op(h, w, t, b, cap=CAP, multiplier=MULT)
+        for op in (softcap_linear_logp, softcap_linear_logp_reference)
+    ]
+    assert outputs[0].dtype == torch.float32
+    grads = [torch.autograd.grad(out.sum(), (h, w, b)) for out in outputs]
+    for got, want in zip(*grads, strict=True):
+        torch.testing.assert_close(got, want, atol=1e-13, rtol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -775,7 +821,7 @@ def test_triton_source_uses_libdevice_math():
 
 
 requires_triton_cuda = pytest.mark.skipif(
-    not (torch.cuda.is_available()),
+    not torch.cuda.is_available() or importlib.util.find_spec("triton") is None,
     reason="Triton/CUDA softcap parity requires a CUDA device",
 )
 
@@ -806,7 +852,7 @@ def _softcap_cuda_available():
     try:
         from rl_engine.backends.cuda.logprob.softcap_linear_logp import _cuda_available
 
-        return _cuda_available()
+        return _cuda_available() and importlib.util.find_spec("triton") is not None
     except Exception:
         return False
 
@@ -1147,12 +1193,16 @@ def test_cuda_backward_reprojection_matches_forward_on_cancellation(monkeypatch)
 
 
 @requires_sm90
-def test_cuda_binding_rejects_non_muse_cap():
+def test_cuda_binding_rejects_invalid_scalars():
     from rl_engine.backends.extension import _C
 
     h, w, t, _ = _case(1, 32, 2, dtype=torch.bfloat16)
+    h, w, t = h.cuda(), w.cuda(), t.cuda()
     with pytest.raises(RuntimeError, match="Muse.*softcap.*20"):
-        _C.fused_softcap_linear_logp_sm90(h.cuda(), w.cuda(), t.cuda(), None, MULT, 30.0)
+        _C.fused_softcap_linear_logp_sm90(h, w, t, None, MULT, 30.0)
+    for multiplier in (1e300, -1e300, float("nan")):
+        with pytest.raises(RuntimeError, match="output multiplier"):
+            _C.fused_softcap_linear_logp_sm90(h, w, t, None, multiplier, CAP)
 
 
 @requires_sm90
@@ -1195,6 +1245,14 @@ def test_cuda_accepts_contiguous_unaligned_views():
     assert torch.equal(
         op(h, w, t, cap=CAP, multiplier=MULT), op(shifted_h, shifted_w, t, cap=CAP, multiplier=MULT)
     )
+
+    def gradients(x, weight):
+        x.requires_grad_()
+        weight.requires_grad_()
+        return torch.autograd.grad(op(x, weight, t, cap=CAP, multiplier=MULT).sum(), (x, weight))
+
+    for got, want in zip(gradients(shifted_h, shifted_w), gradients(h, w), strict=True):
+        assert torch.equal(got, want)
 
 
 @requires_triton_cuda
@@ -1314,6 +1372,18 @@ def test_cuda_backward_batch_position_invariance(d, v, with_bias):
     )
 
 
+class _CountWeightCopies(TorchDispatchMode):
+    def __init__(self, weight):
+        super().__init__()
+        self.weight = weight
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten.clone.default and args[0].data_ptr() == self.weight.data_ptr():
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
 @requires_triton_cuda
 def test_triton_autocast_noncontiguous_and_empty_backward():
     from rl_engine.backends.shared.triton.logprob.softcap_linear_logp import (
@@ -1339,6 +1409,9 @@ def test_triton_autocast_noncontiguous_and_empty_backward():
         for actual, expected in zip(plain, amp, strict=True):
             assert torch.equal(actual, expected)
         assert torch.equal(call(h, w, t, b), plain[0])
+        with _CountWeightCopies(w) as copies:
+            assert call(h[:0], w, t[:0], b).shape == (0,)
+        assert copies.count == 0
         with _RejectFullFP32Weight(w):
             empty = _vjp(call, h[:0], w, t[:0], b, grad[:0])
         assert empty[0].numel() == 0 and empty[1].shape == h[:0].shape
@@ -1418,11 +1491,25 @@ def test_triton_launches_on_input_device(monkeypatch):
     device = torch.device("cuda", (original + 1) % torch.cuda.device_count())
 
     launched = set()
+    active_devices = []
+
+    class TrackDevice(torch.cuda.device):
+        def __enter__(self):
+            result = super().__enter__()
+            active_devices.append(self.idx)
+            return result
+
+        def __exit__(self, *args):
+            active_devices.pop()
+            return super().__exit__(*args)
+
+    monkeypatch.setattr(torch.cuda, "device", TrackDevice)
 
     def check_device(kernel):
         run = kernel.run
 
         def launch(*args, **kwargs):
+            assert active_devices and active_devices[-1] == device.index
             assert torch.cuda.current_device() == device.index
             launched.add(kernel)
             return run(*args, **kwargs)
@@ -1465,7 +1552,10 @@ def test_triton_launches_on_input_device(monkeypatch):
 @requires_triton_cuda
 def test_gpu_model_facing_registry_entry():
     pytest.importorskip("triton")
-    from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
+    from rl_engine.backends.cuda.logprob.softcap_linear_logp import (
+        RegisteredCudaSoftcapLinearLogpOp,
+        _cuda_available,
+    )
     from rl_engine.backends.shared.triton.logprob.softcap_linear_logp import (
         TritonSoftcapLinearLogpOp,
     )
@@ -1474,11 +1564,128 @@ def test_gpu_model_facing_registry_entry():
     h, w, t, _ = _case(3, 64, 129, 501, dtype=torch.bfloat16)
     h, w, t = h.cuda(), w.cuda(), t.cuda()
     op = kernel_registry.get_op("lm_head_softcap_logprob", device=h.device)
+    use_cuda_entry = (
+        _cuda_available()
+        and torch.version.hip is None
+        and any(
+            torch.cuda.get_device_capability(i)[0] == 9 for i in range(torch.cuda.device_count())
+        )
+    )
     expected_backend = (
-        CudaSoftcapLinearLogpOp if _softcap_cuda_available() else TritonSoftcapLinearLogpOp
+        RegisteredCudaSoftcapLinearLogpOp if use_cuda_entry else TritonSoftcapLinearLogpOp
     )
     assert isinstance(op, expected_backend)
     assert kernel_registry.get_op("softcap_linear_logp", device=h.device) is op
     got = op(h, w, t, cap=CAP, multiplier=MULT)
     expected = _fp64_forward(h, w, t, None)
     torch.testing.assert_close(got, expected.float(), atol=2e-2, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "devices,fast_math", [((8, 9), False), ((9, 8), False), ((8, 8), False), ((9, 9), True)]
+)
+def test_registry_routes_visible_cuda_devices(monkeypatch, devices, fast_math):
+    import importlib
+    import sys
+    from types import SimpleNamespace
+
+    from rl_engine.backends import extension
+    from rl_engine.backends.cuda.logprob import softcap_linear_logp as cuda_backend
+
+    registry_module = importlib.import_module("rl_engine.runtime.registry")
+    monkeypatch.setenv("KERNEL_ALIGN_USE_FAST_MATH", "1" if fast_math else "0")
+
+    def capability(device=None):
+        index = device.index if isinstance(device, torch.device) else device
+        return devices[index or 0], 0
+
+    monkeypatch.setattr(registry_module, "device_ctx", SimpleNamespace(device_type="cuda"))
+    monkeypatch.setattr(extension, "_C", SimpleNamespace(fused_softcap_linear_logp_sm90=True))
+    monkeypatch.setattr(extension, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(cuda_backend, "_cuda_available", lambda: True)
+    monkeypatch.setattr(cuda_backend, "_require_triton_backward", lambda: None)
+    monkeypatch.setattr(cuda_backend.CudaSoftcapLinearLogpOp, "apply", lambda *a, **kw: "cuda")
+
+    class TritonStub:
+        def __call__(self, *args, **kwargs):
+            return "triton"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "rl_engine.backends.shared.triton.logprob.softcap_linear_logp",
+        SimpleNamespace(
+            TritonSoftcapLinearLogpOp=TritonStub, triton_softcap_linear_logp=TritonStub()
+        ),
+    )
+    registry = registry_module.KernelRegistry()
+    for index, major in enumerate(devices):
+        device = torch.device("cuda", index)
+        op = registry.get_op("lm_head_softcap_logprob", device=device)
+        if fast_math or 9 not in devices:
+            assert isinstance(op, TritonStub)
+        hidden = SimpleNamespace(is_cuda=True, device=device)
+        assert op(hidden, None, None, cap=CAP, multiplier=MULT) == (
+            "cuda" if major == 9 and not fast_math else "triton"
+        )
+
+
+@pytest.mark.parametrize("n, expected_copies", [(0, 0), (2, 1)])
+def test_cuda_wrapper_copies_strided_weight_once(monkeypatch, n, expected_copies):
+    from types import SimpleNamespace
+
+    from rl_engine.backends.cuda.logprob import softcap_linear_logp as cuda_backend
+
+    weight = torch.zeros(32, 64, dtype=torch.bfloat16).t()
+
+    def kernel(h, w, *args):
+        assert w.shape == weight.shape and (not n or w.is_contiguous())
+        return torch.zeros(n), torch.zeros(n)
+
+    monkeypatch.setattr(cuda_backend, "_C", SimpleNamespace(fused_softcap_linear_logp_sm90=kernel))
+    monkeypatch.setattr(cuda_backend, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(cuda_backend, "_check_cuda_inputs", lambda *args: None)
+    monkeypatch.setattr(cuda_backend, "_require_triton_backward", lambda: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
+    with _CountWeightCopies(weight) as copies:
+        out = cuda_backend.CudaSoftcapLinearLogpOp()(
+            weight.new_zeros((n, 32)),
+            weight,
+            torch.zeros(n, dtype=torch.int64),
+            cap=CAP,
+            multiplier=MULT,
+        )
+    assert copies.count == expected_copies
+    assert out.shape == (n,)
+
+
+@requires_triton_cuda
+def test_triton_shared_backward_direct_empty_and_mismatched_rows():
+    from rl_engine.backends.shared.triton.logprob.softcap_backward import (
+        bf16_softcap_linear_logp_backward,
+    )
+
+    h, w, t, b = _case(0, 32, 17, dtype=torch.bfloat16, bias=True)
+    h, w, t, b = h.cuda(), w.cuda(), t.cuda(), b.cuda()
+    empty = h.new_empty(0, dtype=torch.float32)
+    kwargs = dict(
+        selected_logp=empty,
+        cap=CAP,
+        multiplier=MULT,
+        lead_shape=(0,),
+        hidden_dtype=h.dtype,
+        weight_dtype=w.dtype,
+        bias_dtype=b.dtype,
+    )
+    dh, dw, db = bf16_softcap_linear_logp_backward(empty, h, w, t, b, empty, **kwargs)
+    assert (
+        dh.shape == h.shape
+        and torch.equal(dw, torch.zeros_like(w))
+        and torch.equal(db, torch.zeros_like(b))
+    )
+    for key in ("grad_logp", "lse", "selected_logp"):
+        args = dict(grad_logp=empty, hidden=h, weight=w, target=t, bias=b, lse=empty, **kwargs)
+        args[key] = h.new_ones(1)
+        with pytest.raises(ValueError, match="one value per row"):
+            bf16_softcap_linear_logp_backward(**args)

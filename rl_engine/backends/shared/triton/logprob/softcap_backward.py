@@ -7,7 +7,12 @@ import torch
 import triton
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
-from rl_engine.reference.logprob.softcap_linear_logp import ROW_TILE, VOCAB_TILE, softcap_transform
+from rl_engine.reference.logprob.softcap_linear_logp import (
+    ROW_TILE,
+    VOCAB_TILE,
+    _empty_backward,
+    softcap_transform,
+)
 
 
 def _bf16_gemm(a, b, out=None):
@@ -58,6 +63,24 @@ def bf16_softcap_linear_logp_backward(
 ):
     """Keep row/vocabulary reduction order; bound FP32 dW scratch to one tile."""
     n, d = hidden.shape
+    for tensor in (grad_logp, lse, selected_logp):
+        if tensor.numel() != n or tensor.device != hidden.device:
+            raise ValueError(
+                "grad_logp, lse and selected_logp must have one value per row on the hidden device"
+            )
+    if n == 0:
+        return _empty_backward(
+            hidden,
+            weight,
+            bias,
+            lead_shape,
+            hidden_dtype,
+            weight_dtype,
+            bias_dtype,
+            compute_grad_hidden,
+            compute_grad_weight,
+            compute_grad_bias,
+        )
     # Fixed GEMM tiles mask tails; output row count does not select a different reduction.
     vocab = weight.size(0)
     grad = grad_logp.reshape(-1).float()

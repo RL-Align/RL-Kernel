@@ -13,8 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
-import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Optional
 
 import torch
@@ -25,28 +24,34 @@ INTERNAL_VOCAB_TILE = 64
 ROW_TILE = 256
 VOCAB_TILE = 1 << 14
 CONTRACT_VERSION = "lm-head-softcap-logprob-bf16-target-excluded-v3"
+_SUPPORTED_FLOATING_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
-_MATMUL_PRECISION_LOCK = threading.RLock()
+
+def _disable_autocast(device_type: str):
+    if device_type in ("cpu", "cuda"):
+        return torch.autocast(device_type=device_type, enabled=False)
+    if device_type != "meta":
+        try:
+            supported = torch.amp.is_autocast_available(device_type)
+        except RuntimeError:
+            # PyTorch may not recognize a device name until its extension is loaded.
+            supported = False
+        if supported:
+            return torch.autocast(device_type=device_type, enabled=False)
+    return nullcontext()
 
 
 @contextmanager
-def _fixed_matmul(device: torch.device):
-    device_type = "cuda" if device.type == "cuda" else "cpu"
-    with torch.autocast(device_type=device_type, enabled=False):
-        if device_type != "cuda":
-            yield
-            return
-        # The precision policy is process-wide; restore the caller's exact level.
-        with _MATMUL_PRECISION_LOCK:
-            previous = torch.get_float32_matmul_precision()
-            if previous == "highest":
-                yield
-                return
-            torch.set_float32_matmul_precision("highest")
-            try:
-                yield
-            finally:
-                torch.set_float32_matmul_precision(previous)
+def _fixed_matmul(device: torch.device, dtype: torch.dtype):
+    # A per-op lock cannot isolate a process-wide precision change from other threads.
+    if device.type == "cuda" and dtype == torch.float32:
+        if torch.get_float32_matmul_precision() != "highest":
+            raise RuntimeError(
+                "PyTorch LM-head reference requires highest CUDA FP32 matmul precision. "
+                "Set torch.set_float32_matmul_precision('highest') before using the reference."
+            )
+    with _disable_autocast(device.type):
+        yield
 
 
 def _compute_dtype(hidden: torch.Tensor, weight: torch.Tensor) -> torch.dtype:
@@ -106,13 +111,16 @@ def _validate_shapes(
         raise ValueError("weight must contain at least one vocabulary row")
     if weight.size(-1) != hidden.size(-1):
         raise ValueError(f"hidden dim {hidden.size(-1)} must match weight dim {weight.size(-1)}")
+    if (
+        hidden.dtype not in _SUPPORTED_FLOATING_DTYPES
+        or weight.dtype not in _SUPPORTED_FLOATING_DTYPES
+    ):
+        raise TypeError(f"unsupported hidden/weight dtype: {hidden.dtype}, {weight.dtype}")
     if hidden.dtype != weight.dtype:
         raise ValueError(
             f"hidden dtype {hidden.dtype} must match weight dtype {weight.dtype}; "
             "cast explicitly before calling"
         )
-    if not (hidden.dtype.is_floating_point or hidden.dtype == torch.float64):
-        raise TypeError(f"unsupported hidden dtype {hidden.dtype}")
     if hidden.device != weight.device:
         raise ValueError(f"hidden device {hidden.device} must match weight device {weight.device}")
     if target_ids.dtype not in (torch.int32, torch.int64):
@@ -126,10 +134,14 @@ def _validate_shapes(
             )
         if bias.device != hidden.device:
             raise ValueError(f"bias device {bias.device} must match hidden device {hidden.device}")
-        if not bias.dtype.is_floating_point:
-            raise TypeError(f"bias must use a floating dtype, got {bias.dtype}")
+        if bias.dtype not in _SUPPORTED_FLOATING_DTYPES:
+            raise TypeError(f"unsupported floating dtype for bias: {bias.dtype}")
     for name, value in (("multiplier", multiplier), ("softcap", cap)):
+        if isinstance(value, (bool, str, bytes)):
+            raise TypeError(f"{name} must be a real numeric scalar")
         if isinstance(value, torch.Tensor):
+            if value.dtype == torch.bool or value.is_complex():
+                raise TypeError(f"{name} must be a real numeric scalar")
             if value.numel() != 1:
                 raise ValueError(f"{name} must be a scalar")
             if value.requires_grad:
@@ -137,7 +149,7 @@ def _validate_shapes(
     try:
         multiplier_f = float(multiplier)
         cap_f = float(cap)
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
         raise ValueError("multiplier and cap must be real scalars") from exc
     limits = torch.finfo(torch.float32)
     if not math.isfinite(multiplier_f) or abs(multiplier_f) > limits.max:
@@ -159,8 +171,7 @@ def _validate_shapes(
 
 def softcap_transform(logits: torch.Tensor, cap: float, multiplier: float = 1.0) -> torch.Tensor:
     cap_f = float(cap)
-    device_type = "cuda" if logits.device.type == "cuda" else "cpu"
-    with torch.autocast(device_type=device_type, enabled=False):
+    with _disable_autocast(logits.device.type):
         if logits.dtype == torch.bfloat16:
             # Preserve each BF16 store in the pinned Transformers model, including tanh.
             scaled = logits * float(multiplier)
@@ -211,7 +222,7 @@ def softcap_linear_logp_tile_partials(
             if v0 >= vocab:
                 break
             v1 = min(v0 + INTERNAL_VOCAB_TILE, vocab)
-            with _fixed_matmul(hidden.device):
+            with _fixed_matmul(hidden.device, compute_dtype):
                 logits = _fixed_row_block_linear(
                     hidden_c, weight_c[v0:v1], None if bias_c is None else bias_c[v0:v1]
                 )
@@ -294,7 +305,7 @@ def softcap_linear_logp_reference(
     weight_c = weight.to(compute_dtype)
     bias_c = None if bias is None else bias.to(compute_dtype)
     target_1d = target_ids.reshape(-1).to(device=hidden.device, dtype=torch.long)
-    with _fixed_matmul(hidden.device):
+    with _fixed_matmul(hidden.device, compute_dtype):
         logits = torch.nn.functional.linear(hidden_2d, weight_c, bias_c)
     if hidden.dtype == torch.bfloat16:
         logits = logits.to(torch.bfloat16)
@@ -322,6 +333,30 @@ def _pad_rows(*tensors: torch.Tensor, row_tile: int, pad_value: float = 0.0):
     return tuple(padded), n
 
 
+def _empty_backward(
+    hidden_2d,
+    weight,
+    bias,
+    lead_shape,
+    hidden_dtype,
+    weight_dtype,
+    bias_dtype,
+    compute_grad_hidden,
+    compute_grad_weight,
+    compute_grad_bias,
+):
+    grad_h = (
+        hidden_2d.new_empty(tuple(lead_shape) + (hidden_2d.size(-1),), dtype=hidden_dtype)
+        if compute_grad_hidden
+        else None
+    )
+    grad_w = torch.zeros_like(weight, dtype=weight_dtype) if compute_grad_weight else None
+    grad_b = (
+        torch.zeros_like(bias, dtype=bias_dtype) if bias is not None and compute_grad_bias else None
+    )
+    return grad_h, grad_w, grad_b
+
+
 def chunked_softcap_linear_logp_backward(
     grad_logp: torch.Tensor,
     hidden_2d: torch.Tensor,
@@ -344,18 +379,18 @@ def chunked_softcap_linear_logp_backward(
     """Chunked matrix VJP with model-dtype softcap differentiation."""
     n, d = hidden_2d.shape
     if n == 0:
-        grad_h = (
-            hidden_2d.new_empty(tuple(lead_shape) + (d,), dtype=hidden_dtype)
-            if compute_grad_hidden
-            else None
+        return _empty_backward(
+            hidden_2d,
+            weight,
+            bias,
+            lead_shape,
+            hidden_dtype,
+            weight_dtype,
+            bias_dtype,
+            compute_grad_hidden,
+            compute_grad_weight,
+            compute_grad_bias,
         )
-        grad_w = torch.zeros_like(weight, dtype=weight_dtype) if compute_grad_weight else None
-        grad_b = (
-            torch.zeros_like(bias, dtype=bias_dtype)
-            if bias is not None and compute_grad_bias
-            else None
-        )
-        return grad_h, grad_w, grad_b
     if (
         hidden_2d.is_cuda
         and hidden_2d.dtype == weight.dtype == torch.bfloat16
@@ -428,21 +463,23 @@ def chunked_softcap_linear_logp_backward(
         grad_h_tile = grad_h[r0 : r0 + ROW_TILE] if grad_h is not None else None
         for v0 in range(0, vocab, VOCAB_TILE):
             v1 = min(v0 + VOCAB_TILE, vocab)
-            with _fixed_matmul(hidden_2d.device):
+            with _fixed_matmul(hidden_2d.device, compute_dtype):
                 logits = torch.nn.functional.linear(
                     rows,
                     weight_c[v0:v1],
                     None if bias_c is None else bias_c[v0:v1],
                 )
-            if hidden_dtype == torch.bfloat16:
-                # Recompute only this chunk. BF16 autograd uses the rounded tanh output
-                # and rounds intermediate gradients at the same boundaries as the model.
-                with torch.inference_mode(False), torch.enable_grad():
-                    projected = logits.detach().to(torch.bfloat16).requires_grad_(True)
-                    z_bf16 = softcap_transform(projected, cap, multiplier)
-                z = z_bf16.detach().to(compute_dtype)
-            else:
-                z = softcap_transform(logits, cap, multiplier)
+            with torch.inference_mode(False), torch.enable_grad():
+                projected = (
+                    logits.detach()
+                    .to(
+                        torch.bfloat16 if hidden_dtype == torch.bfloat16 else compute_dtype,
+                        copy=torch.is_inference(logits),
+                    )
+                    .requires_grad_(True)
+                )
+                transformed = softcap_transform(projected, cap, multiplier)
+            z = transformed.detach().to(compute_dtype)
             dz = -torch.exp(z - rows_lse.unsqueeze(1))
             local_idx = rows_target - v0
             owns = (local_idx >= 0) & (local_idx < (v1 - v0))
@@ -451,13 +488,10 @@ def chunked_softcap_linear_logp_backward(
                 owns, rows_target_grad, dz[block_rows, safe_local]
             )
             dz *= rows_grad.unsqueeze(1)
-            if hidden_dtype == torch.bfloat16:
-                with torch.inference_mode(False):
-                    dx = torch.autograd.grad(z_bf16, projected, dz.to(torch.bfloat16))[0]
-                dx = dx.to(compute_dtype)
-            else:
-                dx = dz * (1.0 - (z / float(cap)) * (z / float(cap))) * float(multiplier)
-            with _fixed_matmul(hidden_2d.device):
+            with torch.inference_mode(False):
+                dx = torch.autograd.grad(transformed, projected, dz.to(transformed.dtype))[0]
+            dx = dx.to(compute_dtype)
+            with _fixed_matmul(hidden_2d.device, compute_dtype):
                 if grad_h_tile is not None:
                     grad_h_tile += torch.matmul(dx, weight_c[v0:v1])
                 if grad_w is not None:
@@ -498,8 +532,6 @@ class _SoftcapLinearLogpFunction(torch.autograd.Function):
             multiplier=multiplier,
         )
         logp, lse = merge_softcap_tile_partials(part_max, part_sum, part_zt)
-        logp = logp.float()
-        lse = lse.float()
         ctx.save_for_backward(hidden_2d, weight_c, bias_t, target_1d, lse, logp)
         ctx.has_bias = bias is not None
         ctx.cap = cap
@@ -508,7 +540,7 @@ class _SoftcapLinearLogpFunction(torch.autograd.Function):
         ctx.hidden_dtype = hidden.dtype
         ctx.weight_dtype = weight.dtype
         ctx.bias_dtype = bias.dtype if bias is not None else None
-        return logp.reshape(hidden.shape[:-1])
+        return logp.float().reshape(hidden.shape[:-1])
 
     @staticmethod
     @once_differentiable

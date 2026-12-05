@@ -60,6 +60,7 @@ def inspect_junit(path, profile):
     cases = ET.parse(path).getroot().findall(".//testcase")
     require(bool(cases), "pytest produced no test cases")
     skipped = []
+    passed_names = set()
     passed_families = {}
     for case in cases:
         name = case.get("name", "")
@@ -75,11 +76,13 @@ def inspect_junit(path, profile):
             )
             skipped.append(name)
         else:
+            passed_names.add(name)
             family = name.split("[")[0]
             passed_families[family] = passed_families.get(family, 0) + 1
     required = {
         "test_triton_forward_matches_fp64_and_backward": 4,
         "test_triton_jit_smoke": 1,
+        "test_triton_shared_backward_direct_empty_and_mismatched_rows": 1,
         "test_triton_launches_on_input_device": 1,
         "test_triton_concentrated_target_gradient": 5,
         "test_gpu_shared_backward_crosses_row_and_vocab_tiles": 4,
@@ -96,12 +99,13 @@ def inspect_junit(path, profile):
                 "test_cuda_forward_matches_reference": 1,
                 "test_cuda_concentrated_target_gradient": 5,
                 "test_cuda_rejects_ragged_d": 1,
+                "test_cuda_wrapper_preserves_target_range_error": 1,
                 "test_cuda_rejects_missing_backward_backend": 1,
                 "test_cuda_non_default_stream_ordering": 1,
                 "test_cuda_binding_rejects_target_before_int32_narrowing": 1,
                 "test_cuda_accepts_contiguous_unaligned_views": 1,
                 "test_cuda_backward_batch_position_invariance": 4,
-                "test_cuda_binding_rejects_non_muse_cap": 1,
+                "test_cuda_binding_rejects_invalid_scalars": 1,
                 "test_cuda_backward_reprojection_matches_forward_on_cancellation": 1,
             }
         )
@@ -110,6 +114,10 @@ def inspect_junit(path, profile):
             passed_families.get(family, 0) >= minimum,
             f"Missing required GPU tests: {family} (need {minimum})",
         )
+    require(
+        "test_partials_and_autograd_reject_out_of_range_targets[cuda]" in passed_names,
+        "Missing required GPU target-range test",
+    )
     return {
         "passed": len(cases) - len(skipped),
         "skipped_sm90": skipped,
@@ -511,7 +519,9 @@ def render_report(report):
             for baseline in ("native_bf16", "native_fp32"):
                 base = lookup.get((baseline, row["N"], row["mode"]))
                 ratios.append(
-                    f"{base['gpu_ms_median'] / row['gpu_ms_median']:.3f}x" if base else "n/a"
+                    f"{base['gpu_ms_median'] / row['gpu_ms_median']:.3f}x"
+                    if base and row["gpu_ms_median"] > 0
+                    else "n/a"
                 )
             lines.append(
                 f"| {row['backend']} | {row['N']} | {row['mode']} | {row['gpu_ms_median']:.3f} | "

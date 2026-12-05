@@ -42,7 +42,9 @@ def _junit(tmp_path, extra=""):
             f'<testcase name="test_triton_forward_matches_fp64_and_backward[{i}]"/>'
             for i in range(4)
         )
+        + '<testcase name="test_partials_and_autograd_reject_out_of_range_targets[cuda]"/>'
         + '<testcase name="test_triton_jit_smoke"/>'
+        + '<testcase name="test_triton_shared_backward_direct_empty_and_mismatched_rows"/>'
         + '<testcase name="test_triton_launches_on_input_device"/>'
         + "".join(
             f'<testcase name="test_triton_concentrated_target_gradient[{i}]"/>' for i in range(5)
@@ -78,7 +80,7 @@ def test_only_a100_profile_allows_sm90_skips(tmp_path):
         '<testcase name="test_cuda_parity"><skipped '
         'message="CUDA softcap kernel requires an SM90 device"/></testcase>',
     )
-    assert inspect_junit(path, "a100")["passed"] == 23
+    assert inspect_junit(path, "a100")["passed"] == 25
     with pytest.raises(RuntimeError, match="Unexpected skipped"):
         inspect_junit(path, "h100")
 
@@ -112,11 +114,12 @@ def _cuda_junit_cases():
         for name in (
             "forward_matches_reference",
             "rejects_ragged_d",
+            "wrapper_preserves_target_range_error",
             "rejects_missing_backward_backend",
             "non_default_stream_ordering",
             "binding_rejects_target_before_int32_narrowing",
             "accepts_contiguous_unaligned_views",
-            "binding_rejects_non_muse_cap",
+            "binding_rejects_invalid_scalars",
             "backward_reprojection_matches_forward_on_cancellation",
         )
     )
@@ -130,7 +133,7 @@ def _cuda_junit_cases():
 
 
 def test_complete_h100_suite_passes(tmp_path):
-    assert inspect_junit(_junit(tmp_path, _cuda_junit_cases()), "h100")["passed"] == 50
+    assert inspect_junit(_junit(tmp_path, _cuda_junit_cases()), "h100")["passed"] == 53
 
 
 @pytest.mark.parametrize(
@@ -158,7 +161,7 @@ def test_missing_backward_invariance_cases_fail_acceptance(
         ("a100", "test_triton_backward_reprojection_matches_forward_on_cancellation"),
         ("h100", "test_triton_backward_reprojection_matches_forward_on_cancellation"),
         ("a100", "test_triton_launches_on_input_device"),
-        ("h100", "test_cuda_binding_rejects_non_muse_cap"),
+        ("h100", "test_cuda_binding_rejects_invalid_scalars"),
         ("h100", "test_cuda_backward_reprojection_matches_forward_on_cancellation"),
     ],
 )
@@ -336,6 +339,18 @@ def test_markdown_reports_fair_baseline_and_separate_accuracy_oracles():
     assert "test_cuda_only" in md and "not evaluated" in md
 
 
+def test_markdown_omits_ratio_for_zero_gpu_time():
+    from tools.validation.operators.check_lm_head_softcap_logprob import render_report
+
+    report = {
+        "profile": "h100",
+        "status": "failed",
+        "benchmarks": [_benchmark_row("native_bf16", 2), _benchmark_row("triton", 0)],
+    }
+    row = next(line for line in render_report(report).splitlines() if line.startswith("| triton |"))
+    assert "| n/a | n/a |" in row
+
+
 def test_timing_summary_retains_rounds_and_detects_invalid_samples():
     from tools.validation.operators.check_lm_head_softcap_logprob import summarize_timings
 
@@ -432,4 +447,11 @@ def test_missing_cross_tile_regression_fails_acceptance(tmp_path):
     family = "test_gpu_shared_backward_crosses_row_and_vocab_tiles"
     path.write_text(path.read_text().replace(f'<testcase name="{family}[3]"/>', ""))
     with pytest.raises(RuntimeError, match=family):
+        inspect_junit(path, "a100")
+
+
+def test_cpu_target_range_case_cannot_substitute_for_gpu(tmp_path):
+    path = _junit(tmp_path)
+    path.write_text(path.read_text().replace("range_targets[cuda]", "range_targets[cpu]"))
+    with pytest.raises(RuntimeError, match="GPU target-range"):
         inspect_junit(path, "a100")

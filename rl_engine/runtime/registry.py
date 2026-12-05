@@ -102,13 +102,13 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     TRITON_LINEAR_LOGP = "rl_engine.kernels.ops.triton.loss.linear_logp.TritonLinearLogpOp"
     PYTORCH_LINEAR_LOGP = "rl_engine.kernels.ops.pytorch.loss.linear_logp.NativeLinearLogpOp"
     CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90 = (
-        "rl_engine.kernels.ops.cuda.loss.softcap_linear_logp.CudaSoftcapLinearLogpOp"
+        "rl_engine.backends.cuda.logprob.softcap_linear_logp.RegisteredCudaSoftcapLinearLogpOp"
     )
     TRITON_SOFTCAP_LINEAR_LOGP = (
-        "rl_engine.kernels.ops.triton.loss.softcap_linear_logp.TritonSoftcapLinearLogpOp"
+        "rl_engine.backends.shared.triton.logprob.softcap_linear_logp.TritonSoftcapLinearLogpOp"
     )
     PYTORCH_SOFTCAP_LINEAR_LOGP = (
-        "rl_engine.kernels.ops.pytorch.loss.softcap_linear_logp.SoftcapLinearLogpOp"
+        "rl_engine.reference.logprob.softcap_linear_logp.SoftcapLinearLogpOp"
     )
     # Fused policy-ratio + KL-penalty front-end (PPO/GRPO), logits -> (ratio, kl)
     TRITON_RATIO_KL = "rl_engine.kernels.ops.triton.loss.ratio_kl.TritonRatioKLOp"
@@ -1050,7 +1050,13 @@ class KernelRegistry:
                     ll_list.insert(0, OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90)
 
             softcap_logp_compiled = _EXT_AVAILABLE and hasattr(_C, "fused_softcap_linear_logp_sm90")
-            if softcap_logp_compiled and cc_major == 9:
+            if softcap_logp_compiled and (
+                cc_major == 9
+                or any(
+                    torch.cuda.get_device_capability(i)[0] == 9
+                    for i in range(torch.cuda.device_count())
+                )
+            ):
                 sl_list = self._priority_map["cuda"]["softcap_linear_logp"]
                 if OpBackend.CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90 not in sl_list:
                     sl_list.insert(0, OpBackend.CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90)

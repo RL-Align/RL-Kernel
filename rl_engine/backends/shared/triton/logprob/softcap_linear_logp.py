@@ -192,7 +192,7 @@ def triton_softcap_linear_logp_partials(
         raise TypeError("Triton softcap_linear_logp requires bfloat16 hidden and weight")
     multiplier, cap = _validate_shapes(hidden, weight, target_ids, bias, multiplier, cap)
     hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
-    weight_c = weight.contiguous()
+    weight_c = weight.contiguous() if hidden_2d.size(0) else weight
     target_1d = target_ids.reshape(-1).to(device=hidden_2d.device, dtype=torch.int64).contiguous()
     bias_t = bias.contiguous() if bias is not None else hidden_2d
     n, d = hidden_2d.shape
@@ -292,7 +292,7 @@ class _TritonSoftcapLinearLogpFunction(torch.autograd.Function):
             hidden, weight, target_ids, bias, multiplier, cap, check_target_range=False
         )
         hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
-        weight_c = weight.contiguous()
+        weight_c = weight.contiguous() if hidden_2d.size(0) else weight
         target_1d = (
             target_ids.reshape(-1).to(device=hidden_2d.device, dtype=torch.long).contiguous()
         )
@@ -301,7 +301,7 @@ class _TritonSoftcapLinearLogpFunction(torch.autograd.Function):
             hidden_2d,
             weight_c,
             target_1d,
-            bias if bias is not None else None,
+            bias_t if bias is not None else None,
             cap=cap,
             multiplier=multiplier,
         )
