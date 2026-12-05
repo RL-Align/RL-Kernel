@@ -234,6 +234,27 @@ Weights resident on the fullest rank, 8 GPUs (GiB, from the checkpoint): TP8 9.1
 9.4, PP8 10.0. TP shards `adaln_proj.linear` (about 0.5 GiB per block) by rows and stages split it; while TP
 held it whole on every rank, these were TP8 30.3, TP4 x PP2 18.2, TP2 x PP4 12.5.
 
+## Data-parallel replicas of the grid
+
+`make_grid(..., dp=D)` builds `D` whole replicas of a `tp x cp` grid on `D * tp * cp` ranks (replica `r`
+holds ranks `r * tp * cp ...`); `Grid.dp_rank` is this rank's replica and `Grid.dp_group` joins the `D` ranks
+that hold the same position in every replica. `pp` and `dp` do not combine.
+
+`H3GridActor` on such a grid splits the passes of an optimizer step: replica `r` runs passes `r, r + D, ...`,
+and after each round of `D` passes `exchange()` all-gathers every replica's gradient contributions over
+`dp_group` and adds them in global pass order (within a pass, in the order they arrived). During its pass a
+replica records the contributions instead of adding them: the block LoRA shards' through the actor's sink,
+the token-refiner LoRA's through a tensor hook (autograd's own accumulation is discarded). So every rank's
+`.grad` holds the bytes of one replica running every pass in order, which is the single-GPU run's; an
+all-reduce of per-replica sums would be deterministic but not those bytes, since BF16 addition is not
+associative. Losses and outputs of every pass are gathered to every replica. `export` writes replica `r`'s
+LoRA to `cp<r * cp + c>/` (one rollout replica per (DP replica, CP rank)) and checks that all replicas hold
+the same tensors. `h3_grid_train_step.py --dp D` is G5 with data parallelism.
+
+On B200 (G6 workload, actor TP4 with FA4 and Ulysses, `lora_gemm="fast"`), TP4 x DP2 against TP4 x CP2 on the
+same 8 GPUs: `update_actor` 52.7 -> 28.9 s and `old_log_prob` 11.2 -> 7.1 s per step, the step 98.3 -> 70.3 s,
+the R/R gate 0 on every step. The exchange moves each pass's LoRA gradient shard once per round.
+
 ## LoRA on the grid (`h3-parallel-lora-v2`)
 
 `rl_engine/backends/cuda/model_specific/minimax_h3/parallel_lora.py` puts a LoRA,
@@ -388,6 +409,8 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
   `h3_qk_rmsnorm_d128` and Q/K RoPE is `h3_mm_rope_3axis_partial` (the rows the one-block replay
   binds); the parallel rows only require them to be row/head independent, which the bitwise results
   confirm.
+- Data-parallel replicas (`make_grid(dp=...)`) do not combine with pipeline stages. A round with fewer
+  passes than replicas leaves the remaining replicas idle until `exchange`.
 - Pipeline stages (`h3-pipeline-v1`) cover the actor's forward and backward. The vLLM-Omni rollout
   still refuses pipeline parallelism (`h3_omni_model`).
 - A stage that raises in the middle of a pass leaves the other stages waiting until the process
