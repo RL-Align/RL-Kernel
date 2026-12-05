@@ -98,21 +98,14 @@ def test_empty_axis(combine):
     assert run(torch.empty(0, 3), 1).shape == (0,)
 
 
-def test_triton_empty_reduction_before_launch():
-    pytest.importorskip("triton.runtime.jit")
-    from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
-
-    x = torch.empty(2, 0, requires_grad=True)
+def test_masked_tile_uses_the_empty_axis_rule():
+    x = torch.ones(2, 1, requires_grad=True)
     with pytest.raises(ValueError, match="empty_value"):
-        triton_ordered.reduce_if_empty(x, axis=-1)
-    filled = triton_ordered.reduce_if_empty(x, axis=-1, empty_value=-0.0)
-    assert filled.shape == (2,) and filled.dtype == x.dtype and filled.device == x.device
-    assert filled.signbit().all()
-    filled.sum().backward()
-    assert x.grad is not None and x.grad.shape == x.shape
-    assert triton_ordered.reduce_if_empty(x.T, axis=1).shape == (0,)
-    assert triton_ordered.reduce_if_empty(torch.zeros(2, 3), axis=1, empty_value=7) is None
-    assert triton_ordered.reduce_if_empty(torch.tensor(0)) is None
+        ordered.sum(x, axis=1, axis_is_empty=True)
+    result = ordered.reduce(x, 1, torch.sub, empty_value=-0.0, axis_is_empty=True)
+    assert result.shape == (2,) and result.signbit().all()
+    result.sum().backward()
+    assert torch.equal(x.grad, torch.zeros_like(x))
 
 
 def test_empty_gradient_and_fill_sign():
