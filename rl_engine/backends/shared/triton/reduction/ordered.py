@@ -38,14 +38,17 @@ def _fold_columns(rows, combine_fn: tl.constexpr):
     WIDTH: tl.constexpr = rows.shape[1]
     COLS: tl.constexpr = 256 if WIDTH > 256 else WIDTH
     if WIDTH > 256:
-        offsets = tl.broadcast_to(tl.arange(0, COLS)[None, :], (ROWS, COLS))
-        columns = tl.gather(rows, offsets, axis=1)
+        BLOCKS: tl.constexpr = WIDTH // 256
+        blocks = tl.reshape(rows, (ROWS, BLOCKS, COLS))
+        block_indices = tl.full((ROWS, 1, COLS), 0, tl.int32)
+        first = tl.reshape(tl.gather(blocks, block_indices, 1), (ROWS, COLS))
+        columns = _seed_columns(first, combine_fn)
+        # Index the block dimension, keeping each value in its own column.
+        for block in range(1, BLOCKS):
+            terms = tl.reshape(tl.gather(blocks, block_indices + block, 1), (ROWS, COLS))
+            columns = combine_fn(columns, terms)
     else:
-        columns = rows
-    columns = _seed_columns(columns, combine_fn)
-    if WIDTH > 256:
-        for block in tl.static_range(1, WIDTH // 256):
-            columns = combine_fn(columns, tl.gather(rows, offsets + block * 256, axis=1))
+        columns = _seed_columns(rows, combine_fn)
 
     # Split the first and second halves on every round: (0, 128), then (0, 64), ...
     for stage in tl.static_range(8):
@@ -73,18 +76,10 @@ def _column_fold_256(input, axis: tl.constexpr, combine_fn: tl.constexpr):
         if DIM == RANK - 1:
             rows = tl.reshape(input, (ROWS, WIDTH))
         else:
-            # Flatten the axes on either side of DIM. Row r selects one logical
-            # (outer, inner) position; consecutive terms along DIM are 'stride' apart.
-            stride = 1
-            for dim in tl.static_range(DIM + 1, RANK):
-                stride *= input.shape[dim]
-            row = tl.arange(0, ROWS)
-            start = (row // stride) * WIDTH * stride + row % stride
-            offsets = start[:, None] + tl.arange(0, WIDTH)[None, :] * stride
-            flat = tl.reshape(input, (input.numel,))
-            rows = tl.reshape(
-                tl.gather(flat, tl.reshape(offsets, (input.numel,)), 0), (ROWS, WIDTH)
-            )
+            # Collapse dimensions on either side of the axis before moving it last.
+            INNER: tl.constexpr = tl.block_type(input.dtype, input.shape[DIM + 1 :]).numel
+            tile = tl.reshape(input, (ROWS // INNER, WIDTH, INNER))
+            rows = tl.reshape(tl.permute(tile, (0, 2, 1)), (ROWS, WIDTH))
         return tl.reshape(
             _fold_columns(rows, combine_fn), input.shape[:DIM] + input.shape[DIM + 1 :]
         )

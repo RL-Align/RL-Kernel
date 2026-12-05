@@ -29,6 +29,8 @@ and 512. The column totals are then combined at distances 128, 64, down to 1.
 Built-in addition starts each column at positive zero and multiplication at
 one. A custom function starts at its first occupied slot. Unpaired column
 totals carry forward. Padding in the caller's tile counts as input to the tree.
+Boolean addition wraps in one bit. Cast a mask to a wider integer before
+calling `sum` to count its true entries.
 
 Add each enum member alongside its PyTorch and Triton implementations.
 Omitting the ordering currently selects the only implemented strategy.

@@ -15,8 +15,9 @@ if torch.cuda.is_available():
     from rl_engine.backends.shared.triton.reduction import ordered
 
     @triton.jit
-    def _fused_sum(x, out, AXIS: tl.constexpr, ORDER: tl.constexpr):
-        tile = tl.reshape(tl.load(x + tl.arange(0, 32)), (2, 4, 4))
+    def _fused_sum(x, out, SHAPE: tl.constexpr, AXIS: tl.constexpr, ORDER: tl.constexpr):
+        size: tl.constexpr = SHAPE[0] * SHAPE[1] * SHAPE[2]
+        tile = tl.reshape(tl.load(x + tl.arange(0, size)), SHAPE)
         result = ordered.sum(tile * tile, axis=AXIS, reduction_ordering=ORDER)
         if AXIS is None:
             tl.store(out, result)
@@ -64,12 +65,15 @@ def test_row_conformance(order, check_row_results, operation, dtype, length):
     )
 
 
-@pytest.mark.parametrize("axis", [None, 0, 1, -1])
-def test_computed_tile_axes(order, axis):
-    x = torch.arange(32, device="cuda", dtype=torch.float32).reshape(2, 4, 4) / 5
+@pytest.mark.parametrize(
+    ("shape", "axis"),
+    [((2, 4, 4), axis) for axis in (None, 0, 1, -1)] + [((2, 512, 4), 1), ((1, 1, 4096), -1)],
+)
+def test_computed_tile_axes(order, shape, axis):
+    x = torch.randn(shape, generator=torch.Generator().manual_seed(9)).to("cuda")
     expected = torch_ordered.sum(x * x, axis, order)
     actual = torch.empty_like(expected)
-    _fused_sum[(1,)](x, actual, axis, order, enable_fp_fusion=False)
+    _fused_sum[(1,)](x, actual, shape, axis, order, enable_fp_fusion=False)
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
