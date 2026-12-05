@@ -32,11 +32,10 @@ def _device_lengths(lengths: tuple[int, ...] | None, device: torch.device) -> to
 
 class _BagelFlowSDE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, sample, velocity, data, lengths, step, replay):
-        params = (step.timestep, step.next_timestep, step.noise_level)
-        action, logp = _C.bagel_flow_sde_forward(sample, velocity, data, lengths, *params, replay)
+    def forward(ctx, sample, velocity, data, lengths, t, next_t, eta, replay):
+        action, logp = _C.bagel_flow_sde_forward(sample, velocity, data, lengths, t, next_t, eta, replay)
         ctx.save_for_backward(sample, velocity, action, lengths)
-        ctx.params = params
+        ctx.params = (t, next_t, eta)
         ctx.mark_non_differentiable(action)
         ctx.set_materialize_grads(False)
         return action, logp
@@ -45,12 +44,12 @@ class _BagelFlowSDE(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, _grad_action, grad_logp):
         if grad_logp is None:
-            return (None,) * 6
+            return (None,) * 8
         sample, velocity, action, lengths = ctx.saved_tensors
         dx, dv = _C.bagel_flow_sde_backward(
             sample, velocity, action, grad_logp.resolve_neg().contiguous(), lengths, *ctx.params
         )
-        return dx, dv, None, None, None, None
+        return (dx, dv) + (None,) * 6
 
 
 class BagelFlowSDECUDA:
@@ -76,12 +75,15 @@ class BagelFlowSDECUDA:
         if not sample.is_cuda:
             raise ValueError("the BAGEL CUDA backend requires a CUDA tensor")
         data, lengths = validate_inputs(sample, velocity, noise, observed_next, valid_tokens)
-        save = torch.is_grad_enabled() and (sample.requires_grad or velocity.requires_grad)
-        return _BagelFlowSDE.apply(
-            _cuda_latent(sample, save),
-            _cuda_latent(velocity, save),
+        needs_grad = torch.is_grad_enabled() and (sample.requires_grad or velocity.requires_grad)
+        forward = _BagelFlowSDE.apply if needs_grad else _C.bagel_flow_sde_forward
+        return forward(
+            _cuda_latent(sample, needs_grad),
+            _cuda_latent(velocity, needs_grad),
             data.resolve_neg().contiguous(),
             _device_lengths(lengths, sample.device),
-            step,
+            step.timestep,
+            step.next_timestep,
+            step.noise_level,
             observed_next is not None,
         )

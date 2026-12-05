@@ -26,11 +26,10 @@ using TileReduce = cub::BlockReduce<float, kThreads, cub::BLOCK_REDUCE_WARP_REDU
 struct StepCoefficients {
     float drift;
     float velocity_scale;
-    float stddev;
+    float variance;
     float residual_scale;
     float unit_variance;
     float inv_unit_variance;
-    float log_center;
 };
 
 StepCoefficients step_coefficients(float t, float next_t, float eta) {
@@ -48,12 +47,15 @@ StepCoefficients step_coefficients(float t, float next_t, float eta) {
     // Scale by a power of two so centered squares can be summed before normalization.
     const int shift = std::ilogb(variance) / 2 + 2;
     const float unit_variance = std::ldexp(variance, -2 * shift);
+    return {drift, -std::fma(drift, 1.0f - t, dt), variance,
+            std::ldexp(1.0f, -shift), unit_variance, 1.0f / unit_variance};
+}
+
+float gaussian_log_center(float variance) {
     const float relative = std::fma(kTwoPiE, variance, -1.0f);
-    const float log_center = 0.5f * (std::abs(relative) < 0.5f
+    return 0.5f * (std::abs(relative) < 0.5f
         ? std::log1p(std::fma(kTwoPiETail, variance, relative))
         : std::log(variance) + kLogTwoPiE);
-    return {drift, -std::fma(drift, 1.0f - t, dt), std::sqrt(variance),
-            std::ldexp(1.0f, -shift), unit_variance, 1.0f / unit_variance, log_center};
 }
 
 const int* check_inputs(
@@ -105,17 +107,17 @@ __device__ __forceinline__ float scaled_residual(
 }
 
 __device__ __forceinline__ float finish_logp(
-    float centered_sum, int count, const StepCoefficients& step) {
+    float centered_sum, int count, float inv_unit_variance, float log_center) {
     // Sum (residual^2 - variance), then apply the normalizer once per request.
-    return __fmaf_rn(-0.5f * step.inv_unit_variance, centered_sum,
-                     __fmul_rn(-static_cast<float>(count), step.log_center));
+    return __fmaf_rn(-0.5f * inv_unit_variance, centered_sum,
+                     __fmul_rn(-static_cast<float>(count), log_center));
 }
 
 __global__ void sde_forward(
     const float* __restrict__ sample, const float* __restrict__ velocity,
     const float* __restrict__ data, const int* __restrict__ lengths,
     float* __restrict__ action, float* __restrict__ partials, int width,
-    StepCoefficients step, bool replay) {
+    StepCoefficients step, float stddev, float log_center, bool replay) {
     __shared__ TileReduce::TempStorage storage;
     const auto tile = request_tile(lengths, width);
     float lane_sum = 0.0f;
@@ -128,7 +130,7 @@ __global__ void sde_forward(
         const float x = sample[index];
         const float offset = mean_offset(x, velocity[index], step);
         const float next =
-            replay ? data[index] : __fadd_rn(x, __fmaf_rn(data[index], step.stddev, offset));
+            replay ? data[index] : __fadd_rn(x, __fmaf_rn(data[index], stddev, offset));
         action[index] = next;
         const float r = scaled_residual(next, x, offset, step);
         lane_sum = __fadd_rn(lane_sum, __fmaf_rn(r, r, -step.unit_variance));
@@ -137,13 +139,15 @@ __global__ void sde_forward(
     const float tile_sum = TileReduce(storage).Sum(lane_sum);
     if (threadIdx.x == 0) {
         partials[static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x] =
-            gridDim.x == 1 ? finish_logp(tile_sum, tile.valid, step) : tile_sum;
+            gridDim.x == 1 ? finish_logp(tile_sum, tile.valid, step.inv_unit_variance, log_center)
+                           : tile_sum;
     }
 }
 
 __global__ void sum_tiles(
     const float* __restrict__ partials, const int* __restrict__ lengths,
-    float* __restrict__ logp, int batch, int width, int tiles, StepCoefficients step) {
+    float* __restrict__ logp, int batch, int width, int tiles,
+    float inv_unit_variance, float log_center) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= batch) {
         return;
@@ -156,7 +160,7 @@ __global__ void sum_tiles(
     for (int tile = 1; tile < active_tiles; ++tile) {
         sum = __fadd_rn(sum, request[tile]);
     }
-    logp[row] = finish_logp(sum, valid, step);
+    logp[row] = finish_logp(sum, valid, inv_unit_variance, log_center);
 }
 
 __global__ void sde_backward(
@@ -190,6 +194,8 @@ std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     float t, float next_t, float eta, bool replay) {
     const int* counts = check_inputs(sample, velocity, data, lengths);
     const auto step = step_coefficients(t, next_t, eta);
+    const float log_center = gaussian_log_center(step.variance);
+    const float stddev = replay ? 0.0f : std::sqrt(step.variance);
     const c10::cuda::CUDAGuard guard(sample.device());
     const auto stream = at::cuda::getCurrentCUDAStream();
     const int batch = sample.size(0);
@@ -200,12 +206,13 @@ std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     auto partials = tiles == 1 ? logp : at::empty({batch, tiles}, sample.options());
     sde_forward<<<dim3(tiles, batch), kThreads, 0, stream>>>(
         sample.data_ptr<float>(), velocity.data_ptr<float>(), data.data_ptr<float>(), counts,
-        action.data_ptr<float>(), partials.data_ptr<float>(), width, step, replay);
+        action.data_ptr<float>(), partials.data_ptr<float>(), width, step, stddev, log_center, replay);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if (tiles > 1) {
         sum_tiles<<<(batch + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-            partials.data_ptr<float>(), counts, logp.data_ptr<float>(), batch, width, tiles, step);
+            partials.data_ptr<float>(), counts, logp.data_ptr<float>(), batch, width, tiles,
+            step.inv_unit_variance, log_center);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {action, logp};

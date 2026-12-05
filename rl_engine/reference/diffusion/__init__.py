@@ -68,5 +68,5 @@ class BagelFlowSDEReference:
     __call__ = staticmethod(bagel_flow_sde_reference)
 
     @staticmethod
-    def forward_fp64(**kwargs) -> tuple[torch.Tensor, torch.Tensor]:
-        return bagel_flow_sde_reference(**kwargs, dtype=torch.float64)
+    def forward_fp64(*args, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        return bagel_flow_sde_reference(*args, **kwargs, dtype=torch.float64)

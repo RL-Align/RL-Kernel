@@ -9,10 +9,10 @@ import torch
 
 from rl_engine.backends.extension import _C
 from rl_engine.ops.diffusion import BagelSDEStep, bagel_flow_sde_step_logp, bagel_shifted_schedule
-from rl_engine.reference.diffusion import bagel_flow_sde_reference
+from rl_engine.reference.diffusion import BagelFlowSDEReference
 
 REPLAY_STEP = BagelSDEStep(0.75, 0.5, 0.7)
-fp64_reference = partial(bagel_flow_sde_reference, dtype=torch.float64)
+fp64_reference = BagelFlowSDEReference.forward_fp64
 
 
 def _cuda_latents(batch, tokens, velocity_dtype=torch.float32):
@@ -79,7 +79,8 @@ class TestBAGELCUDA:
         velocity.requires_grad_()
         schedule = bagel_shifted_schedule(50, 3.0).tolist()
         step = BagelSDEStep(schedule[index], schedule[index + 1], 0.7)
-        action, rollout_logp = bagel_flow_sde_step_logp(sample, velocity, step, noise=noise)
+        with torch.no_grad():
+            action, rollout_logp = bagel_flow_sde_step_logp(sample, velocity, step, noise=noise)
         gold_action, _ = fp64_reference(sample, velocity, step, noise=noise)
         torch.testing.assert_close(action, gold_action.float(), rtol=3e-6, atol=3e-6)
 
@@ -95,7 +96,7 @@ class TestBAGELCUDA:
             logp, (sample, velocity, target), weight, allow_unused=True
         )
         dx_ref, dv_ref = torch.autograd.grad(gold_logp, (sample, velocity), weight.double())
-        assert d_target is None and not action.requires_grad
+        assert d_target is None and not replay_action.requires_grad
         torch.testing.assert_close(dx, dx_ref, rtol=8e-5, atol=8e-5)
         torch.testing.assert_close(dv, dv_ref)
 
@@ -104,8 +105,7 @@ class TestBAGELCUDA:
         sample, velocity, noise = _cuda_latents(1, tokens)
         sample.requires_grad_()
         velocity.requires_grad_()
-        step = BagelSDEStep(0.6, 0.5, 0.7)
-        action, logp = bagel_flow_sde_step_logp(sample, velocity, step, noise=noise)
+        action, logp = bagel_flow_sde_step_logp(sample, velocity, REPLAY_STEP, noise=noise)
         dx, dv = torch.autograd.grad(logp.sum(), (sample, velocity))
 
         # A wider strided row with NaN padding detects reads into excluded tokens.
@@ -116,7 +116,7 @@ class TestBAGELCUDA:
             value[1, :tokens] = values[0].detach()
             packed.append(value.requires_grad_(values.requires_grad))
         batch_action, batch_logp = bagel_flow_sde_step_logp(
-            packed[0], packed[1], step, noise=packed[2], valid_tokens=(tokens + 1, tokens, 5)
+            packed[0], packed[1], REPLAY_STEP, noise=packed[2], valid_tokens=(tokens + 1, tokens, 5)
         )
         batch_dx, batch_dv = torch.autograd.grad(batch_logp[1], packed[:2])
         _bits_equal(batch_logp[1:2], logp)

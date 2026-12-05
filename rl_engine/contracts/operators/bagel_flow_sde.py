@@ -51,10 +51,9 @@ def validate_inputs(
     batch, tokens, _ = sample.shape
     if not 1 <= batch <= 65535 or not 1 <= tokens <= MAX_LATENT_TOKENS:
         raise ValueError(f"batch and tokens must be in [1, 65535] and [1, {MAX_LATENT_TOKENS}]")
-    if (noise is None) == (observed_next is None):
+    action_input = noise if observed_next is None else observed_next
+    if action_input is None or (noise is not None and observed_next is not None):
         raise ValueError("provide exactly one of noise or observed_next")
-    action_input = observed_next if noise is None else noise
-    assert action_input is not None
 
     allowed = (torch.float32, torch.bfloat16, torch.float16)
     if sample.dtype not in allowed or velocity.dtype not in allowed:
