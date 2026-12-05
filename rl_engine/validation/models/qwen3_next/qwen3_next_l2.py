@@ -903,6 +903,30 @@ def checked_artifact_path(record, *, artifact_root=None):
     return path
 
 
+def same_baseline_provider(baseline_identity, identity):
+    """The matrix ran the baseline's provider: the same identity, or its ablation twin.
+
+    An ablation run (``provider_config["ablation"]``, baseline B) replays the certified
+    baseline's frozen inputs with one strict component replaced. It differs from the
+    baseline identity only by that label and by carrying no certificate (the profile
+    refuses ablation with a certificate), so a raw-bit matrix pass of an ablation row is
+    checked against the same baseline generation.
+    """
+    if baseline_identity == identity:
+        return True
+    config = identity.get("provider_config")
+    if (
+        not isinstance(config, dict)
+        or not config.get("ablation")
+        or "scheduler_profile_certificate" in identity
+    ):
+        return False
+    twin = {**identity, "provider_config": {k: v for k, v in config.items() if k != "ablation"}}
+    if "scheduler_profile_certificate" in baseline_identity:
+        twin["scheduler_profile_certificate"] = baseline_identity["scheduler_profile_certificate"]
+    return twin == baseline_identity
+
+
 def _validate_report_artifacts(report, *, roles, expected_identity, artifact_root):
     identity = report["identity"]
     if expected_identity is not None and identity != expected_identity:
@@ -926,7 +950,9 @@ def _validate_report_artifacts(report, *, roles, expected_identity, artifact_roo
         original_identity = baseline.get("metadata", {}).get("identity", {})
         if json_digest(original_identity) != fixture["baseline_identity"]:
             raise ValueError("Baseline generation provenance changed")
-        if identity.get("weight_version") == "baseline" and original_identity != identity:
+        if identity.get("weight_version") == "baseline" and not same_baseline_provider(
+            original_identity, identity
+        ):
             raise ValueError("Baseline weights/provider differ from the matrix")
         baseline_request = worker_request(
             L2Case(int(length), 4, "full"),

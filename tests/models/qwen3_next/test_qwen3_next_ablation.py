@@ -310,6 +310,32 @@ def test_ablation_manifest_is_a_labelled_qualification_twin(tmp_path, ablation_t
         ablation_tool.ablation_manifest(l2_dir, l2, attempt, "A2,A3", tmp_path / "other")
 
 
+def test_raw_bit_ablation_matrix_checks_against_its_baseline_generation():
+    # A raw-bit pass (A1) runs the full L2 validation; the baseline generation was made
+    # by the certified identity, which the ablation twin matches except label/certificate.
+    from rl_engine.validation.models.qwen3_next.qwen3_next_l2 import same_baseline_provider
+
+    baseline = strict_identity()
+    twin = copy.deepcopy(baseline)
+    del twin["scheduler_profile_certificate"]
+    twin["provider_config"]["ablation"] = "A1"
+    assert same_baseline_provider(baseline, baseline)
+    assert same_baseline_provider(baseline, twin)
+    certified_twin = {
+        **twin,
+        "scheduler_profile_certificate": baseline["scheduler_profile_certificate"],
+    }
+    assert not same_baseline_provider(baseline, certified_twin)
+    other = copy.deepcopy(twin)
+    other["provider_config"]["sources"] = {"f": "changed"}
+    assert not same_baseline_provider(baseline, other)
+    unlabelled = copy.deepcopy(twin)
+    del unlabelled["provider_config"]["ablation"]
+    assert not same_baseline_provider(baseline, unlabelled)
+    moved = {**twin, "checkpoint": "/models/other"}
+    assert not same_baseline_provider(baseline, moved)
+
+
 def test_ablation_run_can_never_be_a_chain_predecessor(tmp_path):
     sys.path.insert(0, str(ROOT / "tools/validation/models/qwen3_next"))
     from qwen3_next_runtime import STAGES
