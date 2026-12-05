@@ -328,6 +328,42 @@ def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
     )
 
 
+def _fixed_pairwise_row_sum(values: torch.Tensor) -> torch.Tensor:
+    """Reduce ``[T, N]`` FP32 rows with an explicit adjacent pairwise tree.
+
+    For odd widths, pairs ``(0, 1), (2, 3), ...`` are summed and the trailing
+    element is carried to the next level. This matches a balanced binary tree
+    for power-of-two widths (e.g. Qwen3.6 ``E=256``, ``top_k=8``), and differs
+    from ``det_gemm``'s mid-split tree for non-power-of-two widths.
+    """
+
+    if values.ndim != 2:
+        raise ValueError(f"values must be 2-D [T, N], got {tuple(values.shape)}")
+    width = int(values.size(1))
+    if width < 1:
+        raise ValueError("values must have at least one column")
+    cur = values.to(dtype=torch.float32)
+    while int(cur.size(1)) > 1:
+        n = int(cur.size(1))
+        even = (n // 2) * 2
+        paired = cur[:, 0:even:2] + cur[:, 1:even:2]
+        if n % 2 == 1:
+            cur = torch.cat((paired, cur[:, -1:]), dim=1)
+        else:
+            cur = paired
+    return cur
+
+
+def _fixed_softmax_fp32(logits: torch.Tensor) -> torch.Tensor:
+    """Row-wise FP32 softmax with explicit max, exp, and pairwise sum tree."""
+
+    logits_fp32 = logits.to(dtype=torch.float32)
+    row_max = logits_fp32.amax(dim=-1, keepdim=True)
+    exp_vals = torch.exp(logits_fp32 - row_max)
+    denom = _fixed_pairwise_row_sum(exp_vals)
+    return exp_vals / denom
+
+
 def route_tokens_deterministic(
     router_logits: torch.Tensor,
     *,
@@ -335,16 +371,20 @@ def route_tokens_deterministic(
     renormalize: bool = True,
     scoring_func: str = "softmax",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute FP32 router probabilities and stable tie-breaking top-k indices.
+    """Compute FP32 router weights and stable tie-breaking top-k indices.
 
-    Equal scores always break ties in favor of the smaller expert index.
+    Uses raw FP32 logits with stable descending ``argsort`` (smaller expert ID
+    wins ties) and explicit pairwise reduction trees for softmax/normalization
+    to prevent device reduction-order drift across batch sizes. Cross-platform
+    CPU-vs-NPU ``exp``/``logsigmoid`` rounding remains a tolerance boundary
+    until a dedicated Ascend router kernel (issue #563 task 13) is plugged in.
     """
 
     if router_logits.ndim != 2:
         raise ValueError(f"router_logits must be 2-D [T, E], got {tuple(router_logits.shape)}")
     logits_fp32 = router_logits.to(dtype=torch.float32)
     if scoring_func == "softmax":
-        probs = F.softmax(logits_fp32, dim=-1)
+        probs = _fixed_softmax_fp32(logits_fp32)
     elif scoring_func == "sigmoid":
         probs = torch.sigmoid(logits_fp32)
     else:
@@ -356,15 +396,69 @@ def route_tokens_deterministic(
     order = torch.argsort(-logits_fp32, dim=-1, stable=True)
     topk_indices = order[:, :top_k].contiguous()
     if renormalize and scoring_func == "sigmoid":
-        # Compute sigmoid(x_i) / sum_j sigmoid(x_j) in log space so strongly
-        # negative logits (e.g. [-1000, -1001]) do not underflow to 0 / 0 NaN.
+        # Compute sigmoid(x_i) / sum_j sigmoid(x_j) in log space with the same
+        # fixed pairwise softmax tree so negative logits do not underflow to NaN.
         topk_logits = torch.gather(logits_fp32, dim=-1, index=topk_indices)
-        topk_weights = F.softmax(F.logsigmoid(topk_logits), dim=-1)
+        topk_weights = _fixed_softmax_fp32(F.logsigmoid(topk_logits))
     else:
         topk_weights = torch.gather(probs, dim=-1, index=topk_indices)
         if renormalize:
-            denom = topk_weights.sum(dim=-1, keepdim=True)
+            denom = _fixed_pairwise_row_sum(topk_weights)
             topk_weights = topk_weights / denom
+    return topk_weights, topk_indices
+
+
+def _validate_router_outputs(
+    topk_weights: Any,
+    topk_indices: Any,
+    *,
+    router_logits: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    check_values: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Contract validation for router outputs.
+
+    Metadata checks (type, shape, device, dtype) always run with zero host
+    synchronization. Expensive value checks (finite, bounds, uniqueness) run
+    only when ``check_values=True`` (custom router backends), using a single
+    combined device-side predicate so the happy path does at most one D2H sync.
+    """
+
+    if not isinstance(topk_weights, torch.Tensor) or not isinstance(topk_indices, torch.Tensor):
+        raise TypeError("router_backend must return a (topk_weights, topk_indices) tensor pair")
+    expected_shape = (int(router_logits.size(0)), top_k)
+    if tuple(topk_weights.shape) != expected_shape or tuple(topk_indices.shape) != expected_shape:
+        raise ValueError(
+            f"router outputs must have shape {expected_shape}, got "
+            f"weights={tuple(topk_weights.shape)} indices={tuple(topk_indices.shape)}"
+        )
+    if topk_weights.device != router_logits.device or topk_indices.device != router_logits.device:
+        raise ValueError(
+            f"router outputs must stay on {router_logits.device}, got "
+            f"weights={topk_weights.device} indices={topk_indices.device}"
+        )
+    if topk_indices.is_floating_point() or topk_indices.dtype == torch.bool:
+        raise TypeError(f"router topk_indices must be an integer tensor, got {topk_indices.dtype}")
+    if topk_weights.dtype != torch.float32:
+        raise TypeError(f"router topk_weights must be float32, got {topk_weights.dtype}")
+    if check_values and topk_weights.numel() > 0:
+        valid = torch.isfinite(topk_weights).all()
+        valid = valid & (topk_indices >= 0).all() & (topk_indices < num_experts).all()
+        if top_k > 1:
+            sorted_ids, _ = torch.sort(topk_indices, dim=-1)
+            valid = valid & ~(sorted_ids[:, 1:] == sorted_ids[:, :-1]).any()
+        if not bool(valid.item()):
+            if not bool(torch.isfinite(topk_weights).all().item()):
+                raise ValueError("router topk_weights must be finite")
+            min_id = int(topk_indices.min().item())
+            max_id = int(topk_indices.max().item())
+            if min_id < 0 or max_id >= num_experts:
+                raise ValueError(
+                    f"router topk_indices out of range [0, {num_experts}): "
+                    f"min={min_id}, max={max_id}"
+                )
+            raise ValueError("router topk_indices must not contain duplicate experts per token")
     return topk_weights, topk_indices
 
 
@@ -411,10 +505,12 @@ class VllmAscendMoEOperator:
         gemm_factory: Callable[[], Any] | None = None,
         swiglu_factory: Callable[[], Any] | None = None,
         moe_backend: Callable[[torch.Tensor, Qwen3MoeRolloutWeights], torch.Tensor] | None = None,
+        router_backend: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> None:
         self._gemm_factory = gemm_factory
         self._swiglu_factory = swiglu_factory
         self._moe_backend = moe_backend
+        self._router_backend = router_backend
         self._gemm: Any | None = None
         self._swiglu: Any | None = None
         self._last_provenance: dict[str, Any] = {}
@@ -453,11 +549,28 @@ class VllmAscendMoEOperator:
             return hidden_2d.clone()
 
         router_logits = gemm.linear(hidden_2d, weights.router_weight)
-        topk_weights, topk_indices = route_tokens_deterministic(
+        router_fn = (
+            self._router_backend
+            if self._router_backend is not None
+            else route_tokens_deterministic
+        )
+        raw_weights, raw_indices = router_fn(
             router_logits,
             top_k=weights.top_k,
             renormalize=weights.renormalize,
             scoring_func=weights.scoring_func,
+        )
+        check_router_values = (
+            self._router_backend is not None
+            and not bool(getattr(self._router_backend, "skip_runtime_value_checks", False))
+        )
+        topk_weights, topk_indices = _validate_router_outputs(
+            raw_weights,
+            raw_indices,
+            router_logits=router_logits,
+            num_experts=weights.num_experts,
+            top_k=weights.top_k,
+            check_values=check_router_values,
         )
 
         # Store per-slot expert outputs in [T, top_k, H], then reduce across
@@ -525,9 +638,30 @@ class VllmAscendMoEOperator:
         if self._moe_backend is not None:
             out_2d = self._moe_backend(hidden_2d, weights)
             actual_backend = getattr(self._moe_backend, "backend_id", self.backend_id)
+            gemm_backend_id = "delegated_to_moe_backend"
+            router_backend_id = "delegated_to_moe_backend"
+            router_cross_platform_exact_declared = False
+            router_runtime_value_checks = False
+            combine_order = "delegated_to_moe_backend"
         else:
             out_2d = self._run_per_expert_baseline(hidden_2d, weights)
             actual_backend = self.backend_id
+            gemm_backend_id = "rlkernel.ascend.det_gemm"
+            router_backend_id = (
+                getattr(self._router_backend, "backend_id", "custom_router_backend")
+                if self._router_backend is not None
+                else "fp32_fixed_tree_stable_topk"
+            )
+            router_cross_platform_exact_declared = bool(
+                getattr(self._router_backend, "cross_platform_exact", False)
+                if self._router_backend is not None
+                else False
+            )
+            router_runtime_value_checks = (
+                self._router_backend is not None
+                and not bool(getattr(self._router_backend, "skip_runtime_value_checks", False))
+            )
+            combine_order = "fixed_slot_pairwise_fp32"
 
         self._last_provenance = {
             "framework_layout": "vllm_ascend_moe",
@@ -542,9 +676,11 @@ class VllmAscendMoEOperator:
             "has_shared_expert_gate": weights.shared_expert_gate_weight is not None,
             "runtime_platform": "npu",
             "actual_backend": actual_backend,
-            "gemm_backend": "rlkernel.ascend.det_gemm",
-            "router_backend": "fp32_stable_topk",
-            "combine_order": "fixed_slot_pairwise_fp32",
+            "gemm_backend": gemm_backend_id,
+            "router_backend": router_backend_id,
+            "router_cross_platform_exact_declared": router_cross_platform_exact_declared,
+            "router_runtime_value_checks": router_runtime_value_checks,
+            "combine_order": combine_order,
             "fallback": False,
             "triton_used": False,
         }
