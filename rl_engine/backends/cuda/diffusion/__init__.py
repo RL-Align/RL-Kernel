@@ -58,11 +58,10 @@ class BagelFlowSDECUDA:
 
     backend_id = "rlkernel.cuda.bagel_flow_sde_step_logp"
     op_class = "reduction"
-    fallback = False
 
     def __init__(self) -> None:
         if not hasattr(_C, "bagel_flow_sde_forward"):
-            raise RuntimeError("build the NVIDIA CUDA extension to use the BAGEL SDE operator")
+            raise RuntimeError("BAGEL SDE requires the NVIDIA CUDA extension with fast math disabled")
 
     def __call__(
         self,

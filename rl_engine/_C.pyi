@@ -2,6 +2,7 @@
 # This file is a type stub for the compiled C++ extension module.
 import torch
 
+# BAGEL SDE is exported by NVIDIA CUDA builds with fast math disabled.
 def bagel_flow_sde_forward(
     sample: torch.Tensor,
     velocity: torch.Tensor,

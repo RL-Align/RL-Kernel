@@ -41,16 +41,16 @@ def bagel_flow_sde_reference(
     velocity_scale = (-(dt + correction * (1.0 - t))).item()
     normalizer = (std.log() + 0.5 * math.log(2.0 * math.pi)).item()
 
-    x, v = sample.to(dtype), velocity.to(dtype)
+    mean = sample.to(dtype) * sample_scale + velocity.to(dtype) * velocity_scale
     data = data.to(dtype, copy=observed_next is not None and lengths is None)
     padding = None
     if lengths is not None:
         token_ids = torch.arange(sample.size(1), device=sample.device)
         counts = torch.tensor(lengths, device=sample.device)
         padding = (token_ids >= counts[:, None]).unsqueeze(-1)
-        x, v, data = (value.masked_fill(padding, 0) for value in (x, v, data))
+        mean = mean.masked_fill(padding, 0)
+        data = data.masked_fill(padding, 0)
 
-    mean = x * sample_scale + v * velocity_scale
     action = (mean + data * std_value).detach() if observed_next is None else data
     standardized = (action - mean) / std_value
     log_density = -0.5 * standardized.square() - normalizer

@@ -4,7 +4,7 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
-#if defined(KERNEL_ALIGN_WITH_CUDA)
+#if defined(KERNEL_ALIGN_WITH_BAGEL_SDE)
 std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     at::Tensor sample, at::Tensor velocity, at::Tensor data, std::optional<at::Tensor> lengths,
     float t, float next_t, float eta, bool replay);
@@ -529,7 +529,7 @@ at::Tensor prefix_shared_attention(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "RL-Kernel High-Performance Operator Extension Library";
 
-#if defined(KERNEL_ALIGN_WITH_CUDA)
+#if defined(KERNEL_ALIGN_WITH_BAGEL_SDE)
     m.def("bagel_flow_sde_forward", &bagel_flow_sde_forward, "BAGEL SDE sample or replay");
     m.def("bagel_flow_sde_backward", &bagel_flow_sde_backward, "BAGEL SDE logp VJP");
 #endif

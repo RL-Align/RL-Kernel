@@ -359,14 +359,13 @@ class _LogpSM90CandidateAdapter:
         return self._candidate(logits_2d, labels_1d).view(orig_shape)
 
 
-class _BagelLogpAdapter:
+def _bagel_logp(op):
     """Expose the differentiable score to the operator checker."""
 
-    def __init__(self, op: Any) -> None:
-        self._op = op
+    def score(**inputs) -> torch.Tensor:
+        return op(**inputs)[1]
 
-    def __call__(self, **inputs) -> torch.Tensor:
-        return self._op(**inputs)[1]
+    return score
 
 
 def operator_names() -> tuple[str, ...]:
@@ -380,7 +379,7 @@ def make_operator_case(
     gold_op = _load_object(spec.gold_path)()
     gold_fn = getattr(gold_op, spec.gold_method)
     if args.op == "bagel_flow_sde_step_logp":
-        gold_fn = _BagelLogpAdapter(gold_fn)
+        gold_fn = _bagel_logp(gold_fn)
     return OperatorCase(
         name=f"{args.op}-{dtype}-{operator_shape_name(args.op, args)}",
         op_class=spec.op_class,
@@ -400,7 +399,7 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
         if args.op == "logp" and candidate_name == "cuda-sm90":
             candidate_op = _LogpSM90CandidateAdapter(candidate_op)
         elif args.op == "bagel_flow_sde_step_logp":
-            candidate_op = _BagelLogpAdapter(candidate_op)
+            candidate_op = _bagel_logp(candidate_op)
         return CandidateSpec(
             name=f"{candidate_name}-{args.op}",
             backend=candidate_name,

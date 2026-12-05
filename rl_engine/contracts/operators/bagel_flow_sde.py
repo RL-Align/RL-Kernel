@@ -57,15 +57,15 @@ def validate_inputs(
     assert action_input is not None
 
     allowed = (torch.float32, torch.bfloat16, torch.float16)
-    for name, tensor, dtypes in (
-        ("sample", sample, allowed),
-        ("velocity", velocity, allowed),
-        ("noise or observed_next", action_input, (torch.float32,)),
-    ):
+    if sample.dtype not in allowed or velocity.dtype not in allowed:
+        raise ValueError(f"sample and velocity must have dtype in {allowed}")
+    if action_input.dtype != torch.float32:
+        raise ValueError("noise or observed_next must have dtype torch.float32")
+    if any(t.layout != torch.strided for t in (sample, velocity, action_input)):
+        raise ValueError("BAGEL SDE inputs must be strided tensors")
+    for tensor in (velocity, action_input):
         if tensor.shape != sample.shape or tensor.device != sample.device:
-            raise ValueError(f"{name} must have the shape and device of sample")
-        if tensor.dtype not in dtypes or tensor.layout != torch.strided:
-            raise ValueError(f"{name} must be a strided tensor with dtype in {dtypes}")
+            raise ValueError("velocity and noise or observed_next must match sample's shape and device")
 
     lengths = None
     if valid_tokens is not None:

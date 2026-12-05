@@ -15,17 +15,16 @@ REPLAY_STEP = BagelSDEStep(0.75, 0.5, 0.7)
 fp64_reference = partial(bagel_flow_sde_reference, dtype=torch.float64)
 
 
-def _latents(batch, tokens, dtype=torch.float32, device="cpu"):
-    generator = torch.Generator(device=device).manual_seed(435)
+def _cuda_latents(batch, tokens, velocity_dtype=torch.float32):
+    generator = torch.Generator(device="cuda").manual_seed(435)
     shape = (batch, tokens, 64)
-    sample = torch.randn(shape, generator=generator, device=device)
-    velocity = torch.randn(shape, generator=generator, dtype=dtype, device=device)
-    noise = torch.randn(shape, generator=generator, device=device)
+    sample = torch.randn(shape, generator=generator, device="cuda")
+    velocity = torch.randn(shape, generator=generator, dtype=velocity_dtype, device="cuda")
+    noise = torch.randn(shape, generator=generator, device="cuda")
     return sample, velocity, noise
 
 
 def _bits_equal(left, right):
-    assert left.shape == right.shape
     assert left.dtype == right.dtype == torch.float32
     assert torch.equal(left.contiguous().view(torch.int32), right.contiguous().view(torch.int32))
 
@@ -36,12 +35,13 @@ def test_schedule(count, shift):
     grid = [1.0 - i / (count - 1) for i in range(count)]
     golden = torch.tensor([shift * u / (1.0 + (shift - 1.0) * u) for u in grid])
     _bits_equal(schedule, golden)
-    assert schedule[0].item() == 1.0 and schedule[-1].item() == 0.0
     assert torch.all(schedule[:-1] > schedule[1:])
 
 
 def test_first_step_density_sums_only_valid_latents():
-    sample = torch.ones(2, 2, 64, requires_grad=True)
+    sample = torch.ones(2, 2, 64)
+    sample[0, 1] = torch.nan
+    sample.requires_grad_()
     velocity = torch.full_like(sample, 2.0, requires_grad=True)
     noise = torch.full_like(sample, 0.5, requires_grad=True)
     step = BagelSDEStep(1.0, 0.75, 0.5)
@@ -74,7 +74,7 @@ class TestBAGELCUDA:
         [(1, torch.float32, 0), (1024, torch.float16, 21), (4096, torch.bfloat16, 48)],
     )
     def test_forward_and_vjp_match_fp64(self, tokens, dtype, index):
-        sample, velocity, noise = _latents(2, tokens, dtype=dtype, device="cuda")
+        sample, velocity, noise = _cuda_latents(2, tokens, dtype)
         sample.requires_grad_()
         velocity.requires_grad_()
         schedule = bagel_shifted_schedule(50, 3.0).tolist()
@@ -83,7 +83,7 @@ class TestBAGELCUDA:
         gold_action, _ = fp64_reference(sample, velocity, step, noise=noise)
         torch.testing.assert_close(action, gold_action.float(), rtol=3e-6, atol=3e-6)
 
-        target = action.detach().clone().requires_grad_()
+        target = action.clone().requires_grad_()
         replay_action, logp = bagel_flow_sde_step_logp(sample, velocity, step, observed_next=target)
         _, gold_logp = fp64_reference(sample, velocity, step, observed_next=target)
         _bits_equal(replay_action, action)
@@ -95,13 +95,13 @@ class TestBAGELCUDA:
             logp, (sample, velocity, target), weight, allow_unused=True
         )
         dx_ref, dv_ref = torch.autograd.grad(gold_logp, (sample, velocity), weight.double())
-        assert d_target is None
+        assert d_target is None and not action.requires_grad
         torch.testing.assert_close(dx, dx_ref, rtol=8e-5, atol=8e-5)
         torch.testing.assert_close(dv, dv_ref)
 
     @pytest.mark.parametrize("tokens", [7, 17])
     def test_padding_and_batch_position_preserve_bits(self, tokens):
-        sample, velocity, noise = _latents(1, tokens, device="cuda")
+        sample, velocity, noise = _cuda_latents(1, tokens)
         sample.requires_grad_()
         velocity.requires_grad_()
         step = BagelSDEStep(0.6, 0.5, 0.7)
@@ -128,7 +128,7 @@ class TestBAGELCUDA:
 
     def test_inference_latents_can_be_replayed_with_gradients(self):
         with torch.inference_mode():
-            sample, velocity, noise = _latents(2, 17, device="cuda")
+            sample, velocity, noise = _cuda_latents(2, 17)
             observed, rollout = bagel_flow_sde_step_logp(sample, velocity, REPLAY_STEP, noise=noise)
         velocity = velocity.clone().requires_grad_()
         _, logp = bagel_flow_sde_step_logp(sample, velocity, REPLAY_STEP, observed_next=observed)
@@ -150,7 +150,7 @@ class TestBAGELCUDA:
         torch.testing.assert_close(logp, golden.float(), atol=1e-3, rtol=5e-5)
 
     def test_padded_graph_replay_matches_eager(self):
-        sample, velocity, noise = _latents(2, 23, device="cuda")
+        sample, velocity, noise = _cuda_latents(2, 23)
         run = partial(
             bagel_flow_sde_step_logp, sample, velocity, REPLAY_STEP, noise=noise, valid_tokens=(17, 12)
         )

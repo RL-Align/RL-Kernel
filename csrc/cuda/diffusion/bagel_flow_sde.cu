@@ -34,9 +34,6 @@ struct StepCoefficients {
 };
 
 StepCoefficients step_coefficients(float t, float next_t, float eta) {
-#ifdef KERNEL_ALIGN_USE_FAST_MATH
-    TORCH_CHECK(false, "BAGEL SDE requires a build with KERNEL_ALIGN_USE_FAST_MATH=0");
-#endif
     TORCH_CHECK(0.0f <= next_t && next_t < t && t <= 1.0f,
                 "expected 0 <= next_timestep < timestep <= 1");
     TORCH_CHECK(std::isfinite(eta) && eta > 0.0f, "invalid SDE noise level");

@@ -26,7 +26,7 @@ train_logp.sum().backward()
   zero to logp and returns zero action and gradients. CUDA Graph replay
   uses the prefix lengths captured with the graph.
 - CPU uses PyTorch. On NVIDIA CUDA, `backend="auto"` requires the native extension
-  to preserve the strict arithmetic profile. Use `backend="pytorch"` to run the
+  built with fast math disabled. Use `backend="pytorch"` to run the
   diagnostic reference explicitly. The CUDA extension provides first-order gradients.
 
 ## Numerical contract
