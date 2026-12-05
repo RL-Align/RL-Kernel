@@ -206,11 +206,10 @@ def test_stock_norms_match_the_strict_ones(engine):
     assert rel(ablation.stock_gated_norm(h, g, z, 1e-6), strict) < 1e-2
 
 
-def test_vime_stock_logprob_matches_the_strict_provider(tmp_path):
+def test_stock_logprobs_match_the_fp32_reference(tmp_path):
+    # The strict provider runs only at TP4 (its contract refuses one rank). On one GPU both
+    # stock paths are checked against the FP32 log-softmax the strict provider computes.
     import torch.distributed as dist
-
-    from rl_engine.models.qwen3_next.qwen3_next_forward import shared_logprob
-    from rl_engine.models.qwen3_next.qwen3_next_logprob import qwen_logprob_contract
 
     if not dist.is_initialized():
         dist.init_process_group(
@@ -219,12 +218,7 @@ def test_vime_stock_logprob_matches_the_strict_provider(tmp_path):
     group = dist.new_group([0])
     logits = (torch.randn(24, 151936, device="cuda") * 3).to(torch.bfloat16)
     targets = torch.randint(0, 151936, (24,), device="cuda")
-    strict, _, _ = shared_logprob(
-        logits,
-        targets,
-        contract=qwen_logprob_contract(logits, rank=0, world_size=1),
-        tp_group=group,
-    )
+    strict = logits.float().log_softmax(-1).gather(-1, targets[:, None]).squeeze(-1)
     stock = ablation.stock_logprob_replay(logits, targets, group)
     torch.testing.assert_close(stock, strict, atol=1e-4, rtol=1e-4)
     rollout = ablation.stock_logprob_rollout(logits, targets)
