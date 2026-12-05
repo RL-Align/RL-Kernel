@@ -9,11 +9,12 @@ import hashlib
 import importlib
 import inspect
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from types import CodeType, MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, cast
+from typing import Any, Callable, Iterable, Mapping, Optional, cast
 
 
 class OperatorLifecycle(str, Enum):
@@ -487,25 +488,62 @@ def implementation_fingerprint(
     concrete class, the defining modules, and explicitly named runtime entry
     points. Module content covers helper functions called by an entry point;
     callable identities additionally make in-process replacements observable.
+    Instances may declare ``_implementation_source_modules`` for shared helpers
+    reached through delegation rather than cross-module entry points.
+    Declare an importable absolute module name or a sequence of such names.
     """
 
     factory = _load_factory(implementation)
     concrete_type = type(instance) if instance is not None else None
     runtime_entrypoints = {}
+    entrypoint_modules: set[str] = set()
     if instance is not None:
+        declared_modules = getattr(instance, "_implementation_source_modules", ())
+        if isinstance(declared_modules, str):
+            declared_modules = (declared_modules,)
+        if (
+            not isinstance(declared_modules, Sequence)
+            or isinstance(declared_modules, (bytes, bytearray))
+            or any(
+                not isinstance(name, str) or not name or name.startswith(".")
+                for name in declared_modules
+            )
+        ):
+            raise TypeError(
+                "_implementation_source_modules must be a non-empty absolute module name "
+                "or a sequence of non-empty absolute module names"
+            )
+        entrypoint_modules.update(declared_modules)
+        for declared_module in sorted(entrypoint_modules):
+            try:
+                importlib.import_module(declared_module)
+            except ImportError as exc:
+                raise ValueError(
+                    f"_implementation_source_modules entry {declared_module!r} is not importable"
+                ) from exc
         for name in sorted(set(entrypoints)):
             value = getattr(instance, name, None)
             if callable(value):
                 runtime_entrypoints[name] = _callable_identity(value)
-    return _fingerprint(
-        {
-            "factory": _implementation_identity(factory),
-            "concrete_type": (
-                _implementation_identity(concrete_type) if concrete_type is not None else None
-            ),
-            "runtime_entrypoints": runtime_entrypoints,
-        }
+                module_name = getattr(value, "__module__", None)
+                if isinstance(module_name, str):
+                    entrypoint_modules.add(module_name)
+    identity: dict[str, Any] = {
+        "factory": _implementation_identity(factory),
+        "concrete_type": (
+            _implementation_identity(concrete_type) if concrete_type is not None else None
+        ),
+        "runtime_entrypoints": runtime_entrypoints,
+    }
+    # Include shared helpers reached through inherited entrypoints or declared delegation.
+    entrypoint_modules.difference_update(
+        {None, getattr(factory, "__module__", None), getattr(concrete_type, "__module__", None)}
     )
+    if entrypoint_modules:
+        identity["entrypoint_modules"] = {
+            name: _module_identity(name) for name in sorted(entrypoint_modules)
+        }
+    return _fingerprint(identity)
 
 
 def operator_instance_fingerprint(**identity: str) -> str:
