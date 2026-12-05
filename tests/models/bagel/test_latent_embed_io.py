@@ -47,9 +47,7 @@ HOPPER = (
     and torch.cuda.is_available()
     and torch.cuda.get_device_capability()[0] == 9
 )
-requires_cuda_bf16 = pytest.mark.skipif(
-    not CUDA_BF16, reason="requires an NVIDIA CUDA SM80+ GPU"
-)
+requires_cuda_bf16 = pytest.mark.skipif(not CUDA_BF16, reason="requires an NVIDIA CUDA SM80+ GPU")
 requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires an NVIDIA Hopper GPU")
 
 
@@ -550,6 +548,7 @@ assert torch.equal(result.contiguous().view(torch.uint16), b[None].view(torch.ui
         "CUBLAS_WORKSPACE_CONFIG": ":16:8",
         "CUBLASLT_WORKSPACE_SIZE": "1",
     }
+    env.pop("RL_KERNEL_BAGEL_GEMM_BACKEND", None)
     result = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=90
     )
@@ -689,3 +688,85 @@ def test_sm90_candidate_rejects_non_sm90_and_triton(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     with pytest.raises(RuntimeError, match="refuses the Triton backend"):
         candidate.fn(**inputs)
+
+
+def test_reference_rejects_mismatched_timesteps_and_grid_token_counts():
+    ref = BagelLatentEmbedIOReference()
+    args = {
+        "packed_latent": torch.ones((2, PATCH_DIM), dtype=torch.float64, requires_grad=True),
+        "timesteps": torch.tensor([0.25, 0.75], dtype=FP32),
+        "vae2llm_weight": torch.zeros((HIDDEN_SIZE, PATCH_DIM), dtype=torch.float64),
+        "vae2llm_bias": torch.zeros((HIDDEN_SIZE,), dtype=torch.float64),
+        "fc1_weight": torch.zeros((HIDDEN_SIZE, FREQ_DIM), dtype=torch.float64),
+        "fc1_bias": torch.zeros((HIDDEN_SIZE,), dtype=torch.float64),
+        "fc2_weight": torch.zeros((HIDDEN_SIZE, HIDDEN_SIZE), dtype=torch.float64),
+        "fc2_bias": torch.zeros((HIDDEN_SIZE,), dtype=torch.float64),
+        "pos_embed_table": torch.zeros((16, HIDDEN_SIZE), dtype=BF16),
+        "grid_shapes": [(1, 2)],
+    }
+    # Valid FP64 inputs succeed and preserve FP64 gradients.
+    out = ref.forward(**args)
+    assert out.shape == (2, HIDDEN_SIZE) and out.dtype == torch.float64
+    (d_packed,) = torch.autograd.grad(out.sum(), (args["packed_latent"],))
+    assert d_packed.dtype == torch.float64
+
+    # Single timestep must not broadcast onto two packed tokens.
+    with pytest.raises(ValueError, match="one value per latent token"):
+        ref.forward(**(args | {"timesteps": torch.tensor([0.5], dtype=FP32)}))
+
+    # Single-position grid must not broadcast onto two packed tokens.
+    with pytest.raises(ValueError, match="grid_shapes describe 1 tokens, expected 2"):
+        ref.forward(**(args | {"grid_shapes": [(1, 1)]}))
+
+    # Out-of-bounds grid against the 4x4 table must fail closed.
+    with pytest.raises(ValueError, match="must fit within a 4 x 4 table"):
+        ref.forward(**(args | {"grid_shapes": [(5, 1)]}))
+
+    # Single-column pos_embed_table must not broadcast across HIDDEN_SIZE.
+    with pytest.raises(ValueError, match=f"pos_embed_table must have {HIDDEN_SIZE} columns"):
+        ref.forward(**(args | {"pos_embed_table": torch.zeros((4, 1), dtype=BF16)}))
+
+    # Linear bias/weight/input widths must match the BAGEL contract instead of broadcasting.
+    with pytest.raises(ValueError, match="vae2llm_bias must have shape"):
+        ref.forward(**(args | {"vae2llm_bias": torch.ones((1,), dtype=torch.float64)}))
+    with pytest.raises(ValueError, match="packed_latent must have shape"):
+        ref.forward(
+            **(
+                args
+                | {
+                    "packed_latent": torch.ones((2, 1), dtype=torch.float64),
+                    "vae2llm_weight": torch.zeros((HIDDEN_SIZE, 1), dtype=torch.float64),
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="fc1_weight must have shape"):
+        ref.forward(
+            **(
+                args
+                | {
+                    "fc1_weight": torch.zeros((1, FREQ_DIM), dtype=torch.float64),
+                    "fc1_bias": torch.zeros((1,), dtype=torch.float64),
+                    "fc2_weight": torch.zeros((HIDDEN_SIZE, 1), dtype=torch.float64),
+                }
+            )
+        )
+
+
+@requires_cuda_bf16
+def test_pack_unpack_triton_kernel_widens_program_id_before_multiply():
+    pytest.importorskip("triton")
+    from rl_engine.backends.shared.triton.model_specific.bagel.latent_pack_unpack import (
+        _permute_latents,
+    )
+
+    x = torch.randn((1, 16, 4, 4), device="cuda", dtype=BF16)
+    y = torch.empty((1, 4, 64), device="cuda", dtype=BF16)
+    compiled = _permute_latents[(1,)](x, y, x.numel(), 2, 2, 2, 16, False, 256)
+    ttir = compiled.asm["ttir"]
+    pid_line = next(line for line in ttir.splitlines() if "tt.get_program_id x" in line)
+    pid_var = pid_line.split("=")[0].strip()
+    ext_line = next(
+        line for line in ttir.splitlines() if f"arith.extsi {pid_var} : i32 to i64" in line
+    )
+    ext_var = ext_line.split("=")[0].strip()
+    assert any(f"arith.muli {ext_var}," in line and ": i64" in line for line in ttir.splitlines())

@@ -333,9 +333,7 @@ def _make_bagel_latent_embed_io_inputs(
         weight = _floating_tensor(
             (HIDDEN_SIZE, width), args, torch.float32, device, offset=2 * offset
         )
-        bias = _floating_tensor(
-            (HIDDEN_SIZE,), args, torch.float32, device, offset=2 * offset + 1
-        )
+        bias = _floating_tensor((HIDDEN_SIZE,), args, torch.float32, device, offset=2 * offset + 1)
         inputs[f"{name}_weight"] = (weight / sqrt(width)).to(dtype)
         inputs[f"{name}_bias"] = (bias / sqrt(width)).to(dtype)
     return inputs

@@ -10,6 +10,18 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from rl_engine.contracts.operators.bagel_latent_embed_io import (
+    FREQ_DIM,
+    HIDDEN_SIZE,
+    PATCH_DIM,
+    position_table_side,
+    validate_linear_params,
+    validate_matrix_rows,
+    validate_timesteps,
+)
+
+_REF_DTYPES = (torch.bfloat16, torch.float32, torch.float64)
+
 
 def pack_reference(latents: Tensor, patch_size: int = 2) -> Tensor:
     batch, channels, height, width = latents.shape
@@ -80,9 +92,51 @@ class BagelLatentEmbedIOReference:
         *,
         grid_shapes: Sequence[tuple[int, int]],
     ) -> Tensor:
-        ids = position_ids_reference(
-            grid_shapes, math.isqrt(pos_embed_table.shape[0]), pos_embed_table.device
+        device = packed_latent.device
+        validate_matrix_rows(packed_latent, PATCH_DIM, "packed_latent", allowed_dtypes=_REF_DTYPES)
+        token_count = packed_latent.shape[0]
+        validate_timesteps(timesteps, token_count)
+        side = position_table_side(pos_embed_table, None)
+        if pos_embed_table.shape[1] != HIDDEN_SIZE:
+            raise ValueError(f"pos_embed_table must have {HIDDEN_SIZE} columns")
+        if pos_embed_table.dtype not in _REF_DTYPES:
+            raise TypeError(
+                "pos_embed_table must have dtype in " + ", ".join(str(dt) for dt in _REF_DTYPES)
+            )
+        if pos_embed_table.device != device or timesteps.device != device:
+            raise ValueError("packed_latent, timesteps and pos_embed_table must share a device")
+        validate_linear_params(
+            vae2llm_weight,
+            vae2llm_bias,
+            PATCH_DIM,
+            HIDDEN_SIZE,
+            device,
+            "vae2llm",
+            allowed_dtypes=_REF_DTYPES,
         )
+        validate_linear_params(
+            fc1_weight, fc1_bias, FREQ_DIM, HIDDEN_SIZE, device, "fc1", allowed_dtypes=_REF_DTYPES
+        )
+        validate_linear_params(
+            fc2_weight,
+            fc2_bias,
+            HIDDEN_SIZE,
+            HIDDEN_SIZE,
+            device,
+            "fc2",
+            allowed_dtypes=_REF_DTYPES,
+        )
+        if not grid_shapes:
+            raise ValueError("grid_shapes must contain at least one (h, w) pair")
+        for grid in grid_shapes:
+            if len(grid) != 2:
+                raise ValueError("each grid shape must be an (h, w) pair")
+            h, w = grid
+            if type(h) is not int or type(w) is not int or not (0 < h <= side and 0 < w <= side):
+                raise ValueError(f"grid shape {grid} must fit within a {side} x {side} table")
+        ids = position_ids_reference(grid_shapes, side, pos_embed_table.device)
+        if ids.numel() != token_count:
+            raise ValueError(f"grid_shapes describe {ids.numel()} tokens, expected {token_count}")
         projected = linear_reference(packed_latent, vae2llm_weight, vae2llm_bias)
         time = timestep_embed_reference(timesteps, fc1_weight, fc1_bias, fc2_weight, fc2_bias)
         return (projected + time) + pos_embed_table.detach()[ids].double()

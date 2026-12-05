@@ -21,7 +21,7 @@ def _permute_latents(
     UNPACK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    packed = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    packed = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     token = packed // (P * P * C)
     batch = token // (H * W)
     patch_row = (token // W) % H * P + (packed // (P * C)) % P

@@ -36,6 +36,8 @@ from rl_engine.contracts.operators.bagel_latent_embed_io import (
     _timestep_features,
     build_bagel_position_ids,
     position_table_side,
+    validate_linear_params,
+    validate_matrix_rows,
     validate_position_ids,
     validate_timesteps,
 )
@@ -72,23 +74,35 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
     ):
         # Pinned fixed-tile no-split-K GEMM with FP32 accumulation (SM80+).
-        pid_m = tl.program_id(0).to(tl.int64)
-        pid_n = tl.program_id(1).to(tl.int64)
+        # 1D tile grid with 64-bit decoding avoids CUDA's 65,535 grid.y ceiling.
+        m_i64 = M.to(tl.int64)
+        n_i64 = N.to(tl.int64)
+        k_i64 = K.to(tl.int64)
+        tiles_n = tl.cdiv(n_i64, BLOCK_N)
+        pid = tl.program_id(0).to(tl.int64)
+        pid_m = pid // tiles_n
+        pid_n = pid - pid_m * tiles_n
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
         offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
         a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
         b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        a_k_step = tl.full((), BLOCK_K, tl.int64) * stride_ak
+        b_k_step = tl.full((), BLOCK_K, tl.int64) * stride_bk
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_rem = K - k * BLOCK_K
-            a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_rem), other=0.0)
-            b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < N), other=0.0)
+        for k in range(0, tl.cdiv(k_i64, BLOCK_K)):
+            k_rem = k_i64 - k.to(tl.int64) * BLOCK_K
+            a = tl.load(
+                a_ptrs, mask=(offs_m[:, None] < m_i64) & (offs_k[None, :] < k_rem), other=0.0
+            )
+            b = tl.load(
+                b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < n_i64), other=0.0
+            )
             acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_ptrs += a_k_step
+            b_ptrs += b_k_step
         c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
-        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        mask = (offs_m[:, None] < m_i64) & (offs_n[None, :] < n_i64)
         tl.store(c_ptrs, acc.to(tl.bfloat16), mask=mask)
 
     @triton.jit(do_not_specialize=["rows", "cols"])
@@ -106,7 +120,8 @@ if _TRITON_AVAILABLE:
         mask = offs_c < cols
         acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
         for r in range(0, rows):
-            val = tl.load(x_ptr + r * stride_row + offs_c * stride_col, mask=mask, other=0.0).to(
+            row_offset = r.to(tl.int64) * stride_row
+            val = tl.load(x_ptr + row_offset + offs_c * stride_col, mask=mask, other=0.0).to(
                 tl.float32
             )
             acc = acc + val
@@ -146,7 +161,7 @@ def _triton_bf16_mm(a: Tensor, b: Tensor) -> Tensor:
     if k_size == 0:
         out.zero_()
         return out
-    grid = (triton.cdiv(m_size, _TRITON_BLOCK_M), triton.cdiv(n_size, _TRITON_BLOCK_N))
+    grid = (triton.cdiv(m_size, _TRITON_BLOCK_M) * triton.cdiv(n_size, _TRITON_BLOCK_N),)
     _det_gemm_bf16_triton_kernel[grid](
         a,
         b,
@@ -266,19 +281,8 @@ def _require_cuda_bf16(x: Tensor) -> None:
         raise ValueError("BAGEL latent embedding requires an NVIDIA CUDA SM80+ GPU")
 
 
-def _validate_bf16(x: Tensor, shape: tuple[int, ...], device: torch.device, name: str) -> None:
-    if x.shape != shape:
-        raise ValueError(f"{name} must have shape {shape}, got {tuple(x.shape)}")
-    if x.dtype != torch.bfloat16:
-        raise TypeError(f"{name} must have dtype torch.bfloat16")
-    if x.device != device:
-        raise ValueError(f"{name} must be on {device}")
-
-
 def _validate_rows(x: Tensor, width: int, name: str) -> None:
-    if x.ndim != 2 or x.shape[0] == 0:
-        raise ValueError(f"{name} must be a nonempty [T, {width}] matrix")
-    _validate_bf16(x, (x.shape[0], width), x.device, name)
+    validate_matrix_rows(x, width, name)
 
 
 def _validate_linear(
@@ -289,8 +293,7 @@ def _validate_linear(
     device: torch.device,
     name: str,
 ) -> None:
-    _validate_bf16(weight, (out_features, in_features), device, f"{name}_weight")
-    _validate_bf16(bias, (out_features,), device, f"{name}_bias")
+    validate_linear_params(weight, bias, in_features, out_features, device, name)
 
 
 def _configure_strict_gemm(backend: str, device: torch.device) -> None:

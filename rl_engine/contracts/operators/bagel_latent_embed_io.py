@@ -19,6 +19,62 @@ MAX_LATENT_SIZE = 64
 GridShape = tuple[int, int]
 
 
+def validate_tensor_contract(
+    x: Tensor,
+    shape: tuple[int, ...],
+    device: torch.device,
+    name: str,
+    *,
+    allowed_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
+) -> None:
+    if x.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {tuple(x.shape)}")
+    if x.dtype not in allowed_dtypes:
+        if allowed_dtypes == (torch.bfloat16,):
+            raise TypeError(f"{name} must have dtype torch.bfloat16")
+        raise TypeError(f"{name} must have dtype in " + ", ".join(str(dt) for dt in allowed_dtypes))
+    if x.device != device:
+        raise ValueError(f"{name} must be on {device}")
+
+
+def validate_matrix_rows(
+    x: Tensor,
+    width: int,
+    name: str,
+    *,
+    allowed_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
+) -> None:
+    if x.ndim != 2 or x.shape[0] == 0:
+        raise ValueError(f"{name} must be a nonempty [T, {width}] matrix")
+    validate_tensor_contract(x, (x.shape[0], width), x.device, name, allowed_dtypes=allowed_dtypes)
+
+
+def validate_linear_params(
+    weight: Tensor,
+    bias: Tensor,
+    in_features: int,
+    out_features: int,
+    device: torch.device,
+    name: str,
+    *,
+    allowed_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
+) -> None:
+    validate_tensor_contract(
+        weight,
+        (out_features, in_features),
+        device,
+        f"{name}_weight",
+        allowed_dtypes=allowed_dtypes,
+    )
+    validate_tensor_contract(
+        bias,
+        (out_features,),
+        device,
+        f"{name}_bias",
+        allowed_dtypes=allowed_dtypes,
+    )
+
+
 def validate_timesteps(timesteps: Tensor, token_count: int | None = None) -> None:
     if timesteps.dtype != torch.float32:
         raise TypeError("timesteps must have dtype torch.float32")
