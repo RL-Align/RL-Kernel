@@ -5,9 +5,10 @@ embedding and projects the decoder hidden state back into a packed velocity
 field. The strict execution path supports NVIDIA CUDA SM80+ GPUs (Ampere/Ada/Hopper+)
 with BF16 activations, weights, and biases. On Hopper it reuses the deterministic
 GEMM and CUDA SiLU kernels; on non-SM90 SM80+ GPUs (such as A100) or when
-`RL_KERNEL_DET_GEMM_BACKEND=triton` is selected, it runs a self-contained Triton
-no-split-K GEMM, Triton SiLU, and Triton FP32 left-fold bias reduction with no
-`_C` extension requirement.
+`RL_KERNEL_BAGEL_GEMM_BACKEND=triton` is selected, it runs a self-contained
+Triton no-split-K GEMM, `libdevice.exp`-backed Triton SiLU (matching the CUDA
+multiplication order), and Triton FP32 left-fold bias reduction with no `_C`
+extension requirement.
 
 ## Packing and unpacking
 
@@ -77,17 +78,20 @@ velocity = bagel_latent_embed_out(
 
 ## Determinism and validation
 
-Pin `RL_KERNEL_DET_GEMM_BACKEND` to the same backend in rollout and training,
-and use the strict bridge in both. `sm90` rounds across its BF16 tile merge
-tree on Hopper. `cublaslt_nosplitk` uses an FP32 full-K accumulation on Hopper
-and requires `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` at
-process startup. `triton` (`rlkernel.det_gemm.triton_nosplitk_cuda.v1`) uses a pinned
-64x64x32 no-split-K FP32-accumulating Triton GEMM, Triton SiLU, and Triton
-FP32 left-fold bias gradient across all SM80+ CUDA GPUs; it is selected
-automatically on non-SM90 GPUs (such as A100) when `RL_KERNEL_DET_GEMM_BACKEND`
-is `auto` or unset, while explicitly requesting `sm90` or `cublaslt_nosplitk` on
-non-SM90 GPUs fails closed. The bridge disables reduced-precision reduction and
-Split-K after the base GEMM initializes and before the first GEMM runs.
+Pin the backend to the same profile in rollout and training, and use the strict
+bridge in both. On Hopper, `RL_KERNEL_DET_GEMM_BACKEND=sm90` rounds across its
+BF16 tile merge tree, and `cublaslt_nosplitk` uses FP32 full-K accumulation
+with `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` at process
+startup. For SM80+ CUDA GPUs (including A100), set
+`RL_KERNEL_BAGEL_GEMM_BACKEND=triton` (`rlkernel.det_gemm.triton_nosplitk_cuda.v1`)
+to select the pinned 64x64x32 no-split-K FP32-accumulating Triton GEMM,
+`libdevice.exp`-backed Triton SiLU, and Triton FP32 left-fold bias gradient
+without conflicting with the shared `det_gemm` resolver; it is selected
+automatically on non-SM90 SM80+ GPUs when both variables are unset (`auto`),
+while explicitly requesting `sm90`/`cublaslt_nosplitk` on non-SM90 GPUs or
+setting `RL_KERNEL_DET_GEMM_BACKEND=triton` fails closed. The bridge disables
+reduced-precision reduction and Split-K after the base GEMM initializes and
+before the first GEMM runs.
 
 Every linear layer adds its bias in FP32 after GEMM writes its BF16 result,
 then casts back to BF16. Backward uses deterministic GEMMs for activation

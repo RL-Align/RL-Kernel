@@ -23,6 +23,7 @@ class OperatorSpec:
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
     grad_output_mode: str = "unit"
+    gold_grad_dtype: torch.dtype | None = None
 
 
 def _load_object(path: str) -> Any:
@@ -182,7 +183,7 @@ OP_SPECS = {
             ),
             "cuda-sm90": (
                 "rl_engine.backends.cuda.model_specific.bagel.latent_embed_io."
-                "BagelLatentEmbedIOCudaOp"
+                "BagelLatentEmbedIOSm90Op"
             ),
         },
         grad_input_names=(
@@ -195,6 +196,7 @@ OP_SPECS = {
             "fc2_bias",
         ),
         grad_output_mode="token_mean",
+        gold_grad_dtype=torch.float64,
     ),
     "lm_head": OperatorSpec(
         name="lm_head",
@@ -395,6 +397,7 @@ def make_operator_case(
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
         grad_output_mode=spec.grad_output_mode,
+        gold_grad_dtype=spec.gold_grad_dtype,
     )
 
 

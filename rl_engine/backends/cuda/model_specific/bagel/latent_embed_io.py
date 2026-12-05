@@ -13,6 +13,7 @@ from torch import Tensor
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.cuda import libdevice
 
     _TRITON_AVAILABLE = True
 except ImportError:
@@ -27,7 +28,6 @@ from rl_engine.backends.cuda.gemm.det_gemm import (
     det_gemm_linear_weight_gradient,
 )
 from rl_engine.backends.extension import _C
-from rl_engine.backends.shared.triton.activation.swiglu import _launch_silu_bwd, _launch_silu_fwd
 from rl_engine.contracts.operators.bagel_latent_embed_io import (
     FREQ_DIM,
     HIDDEN_SIZE,
@@ -41,12 +41,15 @@ from rl_engine.contracts.operators.bagel_latent_embed_io import (
 )
 
 _SPLIT_K_LOCK = Lock()
+_BAGEL_BACKEND_ENV = "RL_KERNEL_BAGEL_GEMM_BACKEND"
+_SHARED_BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _TRITON_BACKEND = "triton"
 _TRITON_BACKEND_ID = "rlkernel.det_gemm.triton_nosplitk_cuda.v1"
 _TRITON_BLOCK_M = 64
 _TRITON_BLOCK_N = 64
 _TRITON_BLOCK_K = 32
 _TRITON_REDUCE_BLOCK = 256
+_TRITON_ACT_BLOCK = 1024
 
 if _TRITON_AVAILABLE:
 
@@ -109,6 +112,30 @@ if _TRITON_AVAILABLE:
             acc = acc + val
         tl.store(out_ptr + offs_c, acc, mask=mask)
 
+    @triton.jit(do_not_specialize=["n_elements"])
+    def _silu_fwd_triton_kernel(x_ptr, y_ptr, n_elements, BLOCK: tl.constexpr):
+        # Match csrc/cuda/activation/activation.cu::silu_forward_kernel.
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        s = tl.div_rn(1.0, 1.0 + libdevice.exp(-x))
+        y = x * s
+        tl.store(y_ptr + offs, y.to(tl.bfloat16), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_elements"])
+    def _silu_bwd_triton_kernel(dy_ptr, x_ptr, dx_ptr, n_elements, BLOCK: tl.constexpr):
+        # Match csrc/cuda/activation/activation.cu::silu_backward_kernel multiplication order.
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < n_elements
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        s = tl.div_rn(1.0, 1.0 + libdevice.exp(-x))
+        silu_grad = s * tl.fma(x, 1.0 - s, 1.0)
+        dx = dy * silu_grad
+        tl.store(dx_ptr + offs, dx.to(tl.bfloat16), mask=mask)
+
 
 def _triton_bf16_mm(a: Tensor, b: Tensor) -> Tensor:
     m_size, k_size = a.shape
@@ -163,15 +190,51 @@ def _triton_reduce_rows_fp32_left_fold(x: Tensor) -> Tensor:
     return out
 
 
+def _triton_silu_fwd(x: Tensor) -> Tensor:
+    x_c = x.contiguous()
+    y = torch.empty_like(x_c)
+    n = x_c.numel()
+    if n == 0:
+        return y
+    _silu_fwd_triton_kernel[(triton.cdiv(n, _TRITON_ACT_BLOCK),)](
+        x_c, y, n, BLOCK=_TRITON_ACT_BLOCK
+    )
+    return y
+
+
+def _triton_silu_bwd(dy: Tensor, x: Tensor) -> Tensor:
+    dy_c = dy.contiguous()
+    x_c = x.contiguous()
+    dx = torch.empty_like(x_c)
+    n = x_c.numel()
+    if n == 0:
+        return dx
+    _silu_bwd_triton_kernel[(triton.cdiv(n, _TRITON_ACT_BLOCK),)](
+        dy_c, x_c, dx, n, BLOCK=_TRITON_ACT_BLOCK
+    )
+    return dx
+
+
 def bagel_latent_backend(device: torch.device | None = None) -> str:
     """Resolve the active strict GEMM backend for CUDA SM80+ without silent fallback."""
-    requested = os.getenv("RL_KERNEL_DET_GEMM_BACKEND", "auto").strip().lower()
-    requested = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}.get(requested, requested)
-    if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
-        raise RuntimeError(
-            "RL_KERNEL_DET_GEMM_BACKEND must be 'auto', 'sm90', "
-            f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
-        )
+    aliases = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}
+    bagel_raw = os.getenv(_BAGEL_BACKEND_ENV, "").strip().lower()
+    if bagel_raw:
+        requested = aliases.get(bagel_raw, bagel_raw)
+        if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
+            raise RuntimeError(
+                f"{_BAGEL_BACKEND_ENV} must be 'auto', 'sm90', "
+                f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
+            )
+    else:
+        shared_raw = os.getenv(_SHARED_BACKEND_ENV, "auto").strip().lower()
+        requested = aliases.get(shared_raw, shared_raw)
+        if requested not in {"auto", "sm90", "cublaslt_nosplitk"}:
+            raise RuntimeError(
+                f"{_SHARED_BACKEND_ENV} must be 'auto', 'sm90', or 'cublaslt_nosplitk', "
+                f"got {requested!r}; set {_BAGEL_BACKEND_ENV}=triton to select the "
+                "BAGEL SM80+ Triton backend without conflicting with shared det_gemm"
+            )
     if requested == _TRITON_BACKEND:
         return _TRITON_BACKEND
     cc_major = torch.cuda.get_device_capability(device)[0]
@@ -179,7 +242,13 @@ def bagel_latent_backend(device: torch.device | None = None) -> str:
         return det_gemm_backend() if cc_major == 9 else _TRITON_BACKEND
     if cc_major != 9:
         raise RuntimeError(f"BAGEL latent embedding backend {requested!r} requires SM90")
-    return det_gemm_backend()
+    shared_backend = det_gemm_backend()
+    if bagel_raw and shared_backend != requested:
+        raise RuntimeError(
+            f"{_BAGEL_BACKEND_ENV}={requested!r} conflicts with shared det_gemm backend "
+            f"{shared_backend!r}; set {_SHARED_BACKEND_ENV}={requested!r} to pin a Hopper profile"
+        )
+    return shared_backend
 
 
 def bagel_latent_backend_id(device: torch.device | None = None) -> str:
@@ -299,7 +368,7 @@ class _TimestepSiLU(torch.autograd.Function):
         with torch.cuda.device(x.device):
             ctx.backend = bagel_latent_backend(x.device)
             if ctx.backend == _TRITON_BACKEND:
-                return _launch_silu_fwd(x)
+                return _triton_silu_fwd(x)
             return _C.silu_forward(x)
 
     @staticmethod
@@ -307,7 +376,7 @@ class _TimestepSiLU(torch.autograd.Function):
         (x,) = ctx.saved_tensors
         with torch.cuda.device(x.device):
             if ctx.backend == _TRITON_BACKEND:
-                return _launch_silu_bwd(grad_output, x)
+                return _triton_silu_bwd(grad_output, x)
             return _C.silu_backward(grad_output.contiguous(), x)
 
 
@@ -393,3 +462,19 @@ class BagelLatentEmbedIOCudaOp:
     """Registry entry for the strict input embedding."""
 
     __call__ = staticmethod(bagel_latent_embed_in)
+
+
+class BagelLatentEmbedIOSm90Op:
+    """Hopper (SM90)-only validation entry point that rejects non-SM90/Triton execution."""
+
+    def __call__(self, packed_latent: Tensor, *args, **kwargs) -> Tensor:
+        if not packed_latent.is_cuda or torch.version.hip is not None:
+            raise ValueError("cuda-sm90 candidate requires NVIDIA CUDA tensors")
+        if torch.cuda.get_device_capability(packed_latent.device)[0] != 9:
+            raise RuntimeError("cuda-sm90 candidate requires an NVIDIA Hopper (SM90) GPU")
+        if bagel_latent_backend(packed_latent.device) == _TRITON_BACKEND:
+            raise RuntimeError(
+                "cuda-sm90 candidate refuses the Triton backend; "
+                "use --candidate cuda or select an SM90 GEMM backend"
+            )
+        return bagel_latent_embed_in(packed_latent, *args, **kwargs)

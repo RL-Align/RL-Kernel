@@ -267,10 +267,14 @@ def test_independent_fp64_reference_autograd():
 
 
 def test_operator_registration():
+    from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import (
+        BagelLatentEmbedIOSm90Op,
+    )
+
     args = Namespace(
         op="bagel_latent_embed_io",
-        candidate="cuda-sm90",
-        arch_key="sm90",
+        candidate="cuda",
+        arch_key=None,
         seed=435,
         batch=1,
         seq=64,
@@ -279,6 +283,10 @@ def test_operator_registration():
     candidate = make_candidate(args)
     registered = kernel_registry.get_op(args.op, "cuda")
     assert type(registered) is type(candidate.fn)
+    sm90_candidate = make_candidate(
+        Namespace(op="bagel_latent_embed_io", candidate="cuda-sm90", arch_key="sm90")
+    )
+    assert isinstance(sm90_candidate.fn, BagelLatentEmbedIOSm90Op)
     assert OpBackend.CUDA_BAGEL_LATENT_EMBED_IO.name == "CUDA_BAGEL_LATENT_EMBED_IO"
     assert case.inputs["packed_latent"].shape == (64, PATCH_DIM)
     assert case.inputs["timesteps"].dtype == FP32
@@ -608,6 +616,7 @@ def test_linear_with_bias_scopes_device_for_backend_and_gemm(monkeypatch):
 @pytest.mark.parametrize("requested", ["sm90", "cublaslt_nosplitk"])
 def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
     x = torch.zeros(1, HIDDEN_SIZE, dtype=BF16, device="cuda")
     w = torch.zeros(PATCH_DIM, HIDDEN_SIZE, dtype=BF16, device="cuda")
@@ -617,11 +626,20 @@ def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
 
 
 @requires_cuda_bf16
-def test_explicit_triton_backend(monkeypatch, ws1):
+def test_explicit_triton_backend_and_shared_env_isolation(monkeypatch, ws1):
+    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
     from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import bagel_latent_backend
 
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
+    with pytest.raises(RuntimeError, match="RL_KERNEL_BAGEL_GEMM_BACKEND=triton"):
+        bagel_latent_backend()
+
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     assert bagel_latent_backend() == "triton"
+    assert det_gemm_backend() in {"sm90", "cublaslt_nosplitk"}
+
     generator = torch.Generator(device="cuda").manual_seed(435)
     args = _input_args([(8, 8)], generator)
     grad_names = (
@@ -640,3 +658,34 @@ def test_explicit_triton_backend(monkeypatch, ws1):
     expected = BagelLatentEmbedIOReference().forward(**ref_args)
     _check_accuracy(actual, expected, ws1)
     _compare_vjp(actual, expected, strict_vars, fp64_vars, _upstream(generator, actual), ws1)
+
+
+@requires_cuda_bf16
+def test_timestep_silu_backward_matches_cuda_multiply_order():
+    w1 = torch.zeros((HIDDEN_SIZE, FREQ_DIM), device="cuda", dtype=BF16)
+    b1 = torch.zeros((HIDDEN_SIZE,), device="cuda", dtype=BF16)
+    b1[0] = 0.0078125
+    b1.requires_grad_()
+    w2 = torch.zeros((HIDDEN_SIZE, HIDDEN_SIZE), device="cuda", dtype=BF16)
+    w2[0, 0] = 1.0
+    b2 = torch.zeros((HIDDEN_SIZE,), device="cuda", dtype=BF16)
+    y = bagel_timestep_embed(torch.zeros((1,), device="cuda", dtype=FP32), w1, b1, w2, b2)
+    dy = torch.zeros_like(y)
+    dy[0, 0] = 1.5
+    (db1,) = torch.autograd.grad(y, (b1,), dy)
+    assert db1[0].item() == 0.7578125
+
+
+@requires_cuda_bf16
+def test_sm90_candidate_rejects_non_sm90_and_triton(monkeypatch):
+    args = Namespace(op="bagel_latent_embed_io", candidate="cuda-sm90", arch_key="sm90")
+    candidate = make_candidate(args)
+    generator = torch.Generator(device="cuda").manual_seed(435)
+    inputs = _input_args([(2, 2)], generator)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    with pytest.raises(RuntimeError, match="requires an NVIDIA Hopper"):
+        candidate.fn(**inputs)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (9, 0))
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
+    with pytest.raises(RuntimeError, match="refuses the Triton backend"):
+        candidate.fn(**inputs)
