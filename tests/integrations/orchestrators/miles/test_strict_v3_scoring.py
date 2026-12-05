@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""INK-56 ARITH=v3: PaddedRows scoring through the fused LM head (CPU, Miles stubbed)."""
+"""INK-56 ARITH=v3: Miles scoring through the fused LM head, both layouts (CPU, Miles stubbed)."""
 
 import importlib
 import sys
@@ -102,7 +102,7 @@ def _setup(strict, dim=4, vocab=11):
 def test_scores_only_response_rows_and_scatters(strict):
     head, hidden, layout = _setup(strict)
     logp, entropy = strict._fused_score(
-        layout, hidden, with_entropy=False, entropy_requires_grad=False, tp_group=None
+        layout, hidden, with_entropy=False, entropy_requires_grad=False
     )
     assert entropy is None and logp.shape == (7,)
     rows = hidden[0, layout.row_index]
@@ -115,46 +115,22 @@ def test_scores_only_response_rows_and_scatters(strict):
     assert bool(hidden.grad[0, layout.row_index].abs().sum() > 0)
 
 
-def test_entropy_is_a_chunked_no_grad_metric(strict, monkeypatch):
-    head, hidden, layout = _setup(strict)
-    _, whole = strict._fused_score(
-        layout, hidden, with_entropy=True, entropy_requires_grad=False, tp_group=None
-    )
-    monkeypatch.setattr(strict, "ENTROPY_ROW_CHUNK", 3)
-    head.calls.clear()
-    _, chunked = strict._fused_score(
-        layout, hidden, with_entropy=True, entropy_requires_grad=False, tp_group=None
-    )
-    assert torch.equal(whole, chunked) and not chunked.requires_grad
-    assert head.calls == [(4, True, True), (3, False, False), (1, False, False)]
-    rows = hidden[0, layout.row_index].detach()
-    assert torch.allclose(
-        chunked[layout.row_index], _entropy(30 * torch.tanh(rows @ head.weight.t() / 30), None)
-    )
-    assert torch.equal(chunked[[0, 1, 4]], torch.zeros(3))
-
-
 def test_fails_closed(strict):
     head, hidden, layout = _setup(strict)
     with pytest.raises(RuntimeError, match="entropy gradient"):
-        strict._fused_score(
-            layout, hidden, with_entropy=True, entropy_requires_grad=True, tp_group=None
-        )
+        strict._fused_score(layout, hidden, with_entropy=True, entropy_requires_grad=True)
     with pytest.raises(RuntimeError, match="hidden rows"):
         strict._fused_score(
             layout,
             torch.zeros(1, 7, 11),
             with_entropy=False,
             entropy_requires_grad=False,
-            tp_group=None,
         )
     empty = types.SimpleNamespace(
         row_index=torch.zeros(0, dtype=torch.long), _targets=layout._targets
     )
     with pytest.raises(RuntimeError, match="without response rows"):
-        strict._fused_score(
-            empty, hidden, with_entropy=False, entropy_requires_grad=False, tp_group=None
-        )
+        strict._fused_score(empty, hidden, with_entropy=False, entropy_requires_grad=False)
     del head
     with pytest.raises(RuntimeError, match="is gone"):
         strict._fused_head()
@@ -172,16 +148,77 @@ def test_head_targets_need_v3(strict):
 
 def test_fused_entropy_comes_from_the_scoring_pass(strict):
     head, hidden, layout = _setup(strict)
-    plain, _ = strict._fused_score(
-        layout, hidden, with_entropy=False, entropy_requires_grad=False, tp_group=None
-    )
-    strict._FUSED_HEAD["entropy"] = True
+    plain, _ = strict._fused_score(layout, hidden, with_entropy=False, entropy_requires_grad=False)
     head.calls.clear()
     logp, entropy = strict._fused_score(
-        layout, hidden, with_entropy=True, entropy_requires_grad=False, tp_group=None
+        layout, hidden, with_entropy=True, entropy_requires_grad=False
     )
     assert head.calls == [(4, True, True)]  # no extra logits pass
     assert torch.equal(logp, plain) and logp.requires_grad and not entropy.requires_grad
     rows = hidden[0, layout.row_index].detach()
     assert torch.equal(entropy[layout.row_index], (rows**2).sum(-1))
     assert torch.equal(entropy[[0, 1, 4]], torch.zeros(3))
+
+
+def _packed_processors(strict, hidden, tp=1):
+    """Stub logit_processors: Miles' chunk iterator over two samples' response rows."""
+    spans = [(1, 3, torch.tensor([4, 9])), (4, 7, torch.tensor([1, 3, 0]))]
+
+    def _iter_response_chunks(logits, **kwargs):
+        assert kwargs["include_response_indices"] is False
+        for start, end, tokens in spans:
+            yield logits[0, start:end], tokens, ()
+
+    return (
+        types.SimpleNamespace(
+            _iter_response_chunks=_iter_response_chunks,
+            get_parallel_state=lambda: types.SimpleNamespace(tp=types.SimpleNamespace(size=tp)),
+        ),
+        spans,
+    )
+
+
+ARGS = types.SimpleNamespace(
+    true_on_policy_mode=False,
+    rollout_temperature=1.0,
+    use_sampling_support_replay=False,
+    loss_type="policy_loss",
+)
+LAYOUT = dict(unconcat_tokens=[], total_lengths=[], response_lengths=[], max_seq_lens=None)
+
+
+def test_packed_slices_score_a_microbatch_in_one_head_call(strict):
+    head, hidden, _ = _setup(strict)
+    processors, spans = _packed_processors(strict, hidden)
+    res = strict._fused_packed(
+        processors,
+        hidden,
+        args=ARGS,
+        with_entropy=True,
+        entropy_requires_grad=False,
+        rollout_sampling_mask=None,
+        **LAYOUT,
+    )
+    assert head.calls == [(5, True, True)]  # all samples' rows, one call
+    assert [x.shape[0] for x in res["log_probs"]] == [2, 3]
+    for logp, entropy, (start, end, tokens) in zip(res["log_probs"], res["entropy"], spans):
+        rows = hidden[0, start:end]
+        assert torch.equal(logp, -(rows * head.weight[tokens]).sum(-1).abs() - 1)
+        assert torch.equal(entropy, (rows.detach() ** 2).sum(-1)) and not entropy.requires_grad
+    torch.cat(res["log_probs"]).sum().backward()
+    assert torch.equal(hidden.grad[0, [0, 3]], torch.zeros(2, 4))
+
+
+def test_packed_slices_refuse_unsupported_options(strict):
+    head, hidden, _ = _setup(strict)
+    kwargs = dict(with_entropy=False, entropy_requires_grad=False, **LAYOUT)
+    processors, _ = _packed_processors(strict, hidden)
+    with pytest.raises(RuntimeError, match="unsupported scoring option"):
+        strict._fused_packed(processors, hidden, args=ARGS, rollout_sampling_mask=[1], **kwargs)
+    hot = types.SimpleNamespace(**{**vars(ARGS), "rollout_temperature": 0.7})
+    with pytest.raises(RuntimeError, match="temperature"):
+        strict._fused_packed(processors, hidden, args=hot, rollout_sampling_mask=None, **kwargs)
+    tp2, _ = _packed_processors(strict, hidden, tp=2)
+    with pytest.raises(RuntimeError, match="no TP"):
+        strict._fused_packed(tp2, hidden, args=ARGS, rollout_sampling_mask=None, **kwargs)
+    assert head.calls == []

@@ -12,12 +12,15 @@ state-dict adapter, weight sync); only forwards change:
   ``PackedSlices``) are re-pointed at INK-32 ``selected_logprob`` (the Triton
   batch-invariant logprob). Entropy stays Miles' own metric.
 * ``ARITH=v3``: the model forward returns the final hidden rows ``[1, T, H]``
-  (Miles' ``_skip_lm_head``), and ``PaddedRows.score`` calls ``model.lm_head``
-  with the response rows and their targets, which runs the fused
+  (Miles' ``_skip_lm_head``). Both layouts (``PaddedRows.score``; on CUDA
+  ``PackedSlices`` through ``_torch_log_probs_and_entropy``, which Miles calls
+  once per microbatch) gather the microbatch's response rows and call
+  ``model.lm_head`` once with them and their targets, which runs the fused
   ``lm_head_logprob_tc`` over the full stored table (no FP32 logits). Calling
   the head module keeps FSDP2's unshard / reduce-scatter of its weight, as
-  TorchTitan's ``ChunkedLossWrapper`` does. Only ``PaddedRows`` scores under v3;
-  entropy is a no-grad metric from the contract-GEMM logits of the response rows.
+  TorchTitan's ``ChunkedLossWrapper`` does; one call per microbatch keeps the
+  collectives aligned across ranks. Entropy is a no-grad metric from the same
+  kernel pass (``return_entropy``); every other logits consumer refuses.
 * every other operator group: ``strict_layers.bind_layers`` swaps in forwards
   that call the shared strict model operators
   (``rl_engine.models.inkling2.strict``). A group whose implementation is
@@ -64,9 +67,7 @@ HEAD_KERNEL = (
 LOGPROB_KERNEL = "rl_engine.lm_head_logprob.selected_logprob[triton.batch_invariant_logp]"
 # ARITH=v3: the fused head lm_head_logprob_tc fixes the softcap; the cap Miles' config must carry
 FUSED_HEAD_SOFTCAP = 30.0
-# rows per no-grad entropy chunk under v3 (bounds the [rows, V] FP32 logits; rows are independent)
-ENTROPY_ROW_CHUNK = 2048
-# ARITH=v3: the strict model whose head scores this process' PaddedRows (set at model build)
+# ARITH=v3: the strict model whose head scores this process' response rows (set at model build)
 _FUSED_HEAD: dict = {}
 
 
@@ -96,13 +97,8 @@ def _head_kernels() -> tuple[str, str]:
     kernel_id = importlib.import_module(
         "rl_engine.backends.shared.triton.inkling2_ws1.lm_head_tc"
     ).KERNEL_ID
-    entropy = (
-        "fused (return_entropy)"
-        if _FUSED_HEAD.get("entropy")
-        else "STRICT_OPS['dense_linear'] logits"
-    )
     return (
-        f"lm_head: fused into the logprob (no logits); entropy metric: {entropy}",
+        "lm_head: fused into the logprob (no logits); entropy metric: fused (return_entropy)",
         f"rl_engine.lm_head_logprob.lm_head_logprob_tc[{kernel_id}]",
     )
 
@@ -224,8 +220,13 @@ class StrictInkling2Model(Inkling2Model):
         self._forwards = 0
 
     def _bind_fused_head(self) -> None:
-        """ARITH=v3: forward returns the final hidden rows; PaddedRows.score calls the head."""
+        """ARITH=v3: forward returns the final hidden rows; the scoring layout calls the head."""
         fused = _lm_head_logprob_tc()  # fail at build time, not at the first score
+        if "return_entropy" not in inspect.signature(fused).parameters:
+            # Miles' old-logprob pass always asks for the entropy metric; computing it from
+            # extra head calls would make the number of FSDP2 all-gathers depend on each
+            # rank's row count, so only a head that returns it from the scoring pass will do
+            raise RuntimeError("ARITH=v3 needs lm_head_logprob_tc with return_entropy")
         if self.final_logit_softcapping != FUSED_HEAD_SOFTCAP:
             raise ValueError(
                 f"ARITH=v3: lm_head_logprob_tc fixes the softcap at {FUSED_HEAD_SOFTCAP}, "
@@ -236,8 +237,6 @@ class StrictInkling2Model(Inkling2Model):
             head=weakref.ref(self.lm_head),
             cap=float(self.final_logit_softcapping),
             dim=int(self.lm_head.weight.shape[1]),
-            # newer WS1 heads return the entropy metric from the same pass
-            entropy="return_entropy" in inspect.signature(fused).parameters,
         )
 
     def _forward_v3(self, tokens, positions):
@@ -384,56 +383,101 @@ def _check_scoring_args(args) -> None:
         raise RuntimeError("strict logprob does not support sampling-support replay")
 
 
-def _fused_score(layout, hidden, *, with_entropy, entropy_requires_grad, tp_group):
-    """ARITH=v3 ``PaddedRows.score``: the head scores only the response rows, scattered to [T].
+def _fused_rows(rows, targets, *, with_entropy, entropy_requires_grad):
+    """ARITH=v3: hidden rows ``[R, H]`` -> logprob ``[R]`` (and entropy ``[R]``), ONE head call.
 
-    Each row's logprob depends only on that row, so the response rows carry the same bits
-    as a full-[T] call; prompt rows get 0 (their loss mask is 0). dW sums over the scored
-    rows only, in the kernel's fixed order. Entropy (a no-grad metric) comes from the same
-    kernel pass when the head supports ``return_entropy``, else from the contract-GEMM logits.
+    One module call per microbatch on every rank: under FSDP2 each call all-gathers the head
+    (and its backward reduce-scatters), so the call count must not depend on a rank's rows.
+    Each row's logprob depends only on that row; dW sums over these rows in the kernel's
+    fixed order. The entropy (a no-grad metric) comes from the same kernel pass.
     """
-    head, cap, dim = _fused_head()
-    rows = hidden.squeeze(0)
+    head, _, dim = _fused_head()
     if rows.ndim != 2 or rows.size(-1) != dim:
         raise RuntimeError(
-            f"ARITH=v3: expected the strict model's hidden rows [1, T, {dim}], "
-            f"got {tuple(hidden.shape)}"
+            f"ARITH=v3: expected the strict model's hidden rows [R, {dim}], got {tuple(rows.shape)}"
         )
-    index = layout.row_index.to(rows.device, non_blocking=True)
-    if index.numel() == 0:
+    if rows.size(0) == 0:
         raise RuntimeError("ARITH=v3: a microbatch without response rows")
-    picked = rows.index_select(0, index)
-    targets = layout._targets.index_select(0, index).to(torch.int64)
     if with_entropy and entropy_requires_grad:
         raise RuntimeError("ARITH=v3 has no entropy gradient (entropy_coef must be 0)")
-    fused_entropy = with_entropy and _FUSED_HEAD.get("entropy", False)
-    if fused_entropy:
-        logp, values = head(picked, targets=targets, return_entropy=True)
-    else:
-        logp = head(picked, targets=targets)
+    targets = targets.to(device=rows.device, dtype=torch.int64)
+    if not with_entropy:
+        return head(rows, targets=targets), None
+    logp, entropy = head(rows, targets=targets, return_entropy=True)
+    return logp, entropy.detach()
+
+
+def _fused_score(layout, hidden, *, with_entropy, entropy_requires_grad):
+    """ARITH=v3 ``PaddedRows.score``: the head scores only the response rows, scattered to [T].
+
+    Prompt rows get 0 (their loss mask is 0); response rows carry the same bits as a full-[T]
+    call (row-independent logprob).
+    """
+    rows = hidden.squeeze(0)
+    if rows.ndim != 2:
+        raise RuntimeError(f"ARITH=v3: expected hidden rows [1, T, H], got {tuple(hidden.shape)}")
+    index = layout.row_index.to(rows.device, non_blocking=True)
+    logp, values = _fused_rows(
+        rows.index_select(0, index),
+        layout._targets.index_select(0, index),
+        with_entropy=with_entropy,
+        entropy_requires_grad=entropy_requires_grad,
+    )
     log_probs = logp.new_zeros(rows.size(0)).index_copy(0, index, logp)
     entropy = None
-    if fused_entropy:
-        entropy = values.detach().new_zeros(rows.size(0)).index_copy(0, index, values.detach())
-    elif with_entropy:
-        from miles.backends.training_utils.loss.hub import math_utils
-
-        parts = []
-        with torch.no_grad():
-            for chunk in picked.split(ENTROPY_ROW_CHUNK):
-                logits = head(chunk)
-                capped = cap * torch.tanh(logits / cap)
-                parts.append(math_utils.compute_entropy_from_logits(capped, tp_group))
-        values = torch.cat(parts)
+    if values is not None:
         entropy = values.new_zeros(rows.size(0)).index_copy(0, index, values)
     return log_probs, entropy
+
+
+def _fused_packed(logit_processors, hidden, *, args, with_entropy, entropy_requires_grad, **layout):
+    """ARITH=v3 ``_torch_log_probs_and_entropy`` (``PackedSlices``, the CUDA layout).
+
+    Miles scores each sample's response chunk separately; v3 gathers the chunks of the
+    microbatch (Miles' own ``_iter_response_chunks``), scores them in one head call and splits
+    the result back per sample.
+    """
+    _check_scoring_args(args)
+    if layout.get("rollout_sampling_mask") is not None or args.loss_type == "score_centering":
+        raise RuntimeError("ARITH=v3: unsupported scoring option (sampling mask, score centering)")
+    if logit_processors.get_parallel_state().tp.size != 1:
+        raise RuntimeError("ARITH=v3 needs the whole vocabulary on one rank (no TP)")
+    chunks = list(
+        logit_processors._iter_response_chunks(
+            hidden,
+            args=args,
+            unconcat_tokens=layout["unconcat_tokens"],
+            total_lengths=layout["total_lengths"],
+            response_lengths=layout["response_lengths"],
+            max_seq_lens=layout.get("max_seq_lens"),
+            include_response_indices=False,
+        )
+    )
+    if not chunks:
+        raise RuntimeError("ARITH=v3: a microbatch without response rows")
+    sizes = [chunk.size(0) for chunk, _, _ in chunks]
+    rows = torch.cat([chunk for chunk, _, _ in chunks])
+    targets = torch.cat([tokens for _, tokens, _ in chunks])
+    logp, entropy = _fused_rows(
+        rows, targets, with_entropy=with_entropy, entropy_requires_grad=entropy_requires_grad
+    )
+    res = {"log_probs": list(logp.split(sizes))}
+    if with_entropy:
+        res["entropy"] = list(entropy.split(sizes))
+    return res
 
 
 _INSTALLED = False
 
 
 def install_strict_logprob() -> None:
-    """Point Miles' two scoring layouts at the strict selected logprob (idempotent)."""
+    """Point Miles' two scoring layouts at the strict selected logprob (idempotent).
+
+    v1/v2: the model returns logits; ``PaddedRows.score`` and ``calculate_log_probs_and_entropy``
+    (``PackedSlices``, per sample) take the INK-32 selected logprob. v3: the model returns the
+    hidden rows; ``PaddedRows.score`` and ``_torch_log_probs_and_entropy`` (``PackedSlices``)
+    score them in one fused head call per microbatch, and every other logits consumer refuses.
+    """
     global _INSTALLED
     if _INSTALLED:
         return
@@ -445,11 +489,7 @@ def install_strict_logprob() -> None:
         _check_scoring_args(self.args)
         if _FUSED_HEAD:
             return _fused_score(
-                self,
-                logits,
-                with_entropy=with_entropy,
-                entropy_requires_grad=entropy_requires_grad,
-                tp_group=response_layout.get_parallel_state().tp.group,
+                self, logits, with_entropy=with_entropy, entropy_requires_grad=entropy_requires_grad
             )
         rows = logits.squeeze(0)
         log_probs = strict_selected_logprob(rows, self._targets)
@@ -465,7 +505,7 @@ def install_strict_logprob() -> None:
     def calculate_log_probs_and_entropy(logits, tokens, tp_group, with_entropy=False, **kwargs):
         if _FUSED_HEAD:
             raise RuntimeError(
-                "ARITH=v3 scores through PaddedRows only (the model returns hidden rows)"
+                "ARITH=v3 scores a microbatch in one head call (_torch_log_probs_and_entropy)"
             )
         if (
             kwargs.get("true_on_policy")
@@ -489,16 +529,26 @@ def install_strict_logprob() -> None:
                     entropy = math_utils.compute_entropy_from_logits(chunk.detach(), tp_group)
         return log_prob, entropy
 
-    native_map = response_layout.PaddedRows.map_logit_rows
+    native_torch = logit_processors._torch_log_probs_and_entropy
 
-    def map_logit_rows(self, logits, fn, side=None, *, side_fill=0):
+    def torch_log_probs_and_entropy(logits, **kwargs):
         if _FUSED_HEAD:
-            raise RuntimeError("ARITH=v3: the model returns hidden rows, not logits")
-        return native_map(self, logits, fn, side, side_fill=side_fill)
+            return _fused_packed(logit_processors, logits, **kwargs)
+        return native_torch(logits, **kwargs)
+
+    def refuse_on_v3(native):
+        def map_logit_rows(self, logits, fn, side=None, *, side_fill=0):
+            if _FUSED_HEAD:
+                raise RuntimeError("ARITH=v3: the model returns hidden rows, not logits")
+            return native(self, logits, fn, side, side_fill=side_fill)
+
+        return map_logit_rows
 
     calculate_log_probs_and_entropy.native = native_calculate  # type: ignore[attr-defined]
     response_layout.PaddedRows.score = padded_rows_score
-    response_layout.PaddedRows.map_logit_rows = map_logit_rows
+    for layout_type in (response_layout.PaddedRows, response_layout.PackedSlices):
+        layout_type.map_logit_rows = refuse_on_v3(layout_type.map_logit_rows)
+    logit_processors._torch_log_probs_and_entropy = torch_log_probs_and_entropy
     logit_processors.calculate_log_probs_and_entropy = calculate_log_probs_and_entropy
     _INSTALLED = True
     print("[rlk-inkling2] strict logprob installed", file=sys.stderr, flush=True)
