@@ -65,11 +65,12 @@ BWD_BLOCK_N = 64
 # Launch configs, fixed per GPU architecture (compute capability major): (num_warps,
 # num_stages) of the forward, dq and dk/dv kernels.  A config never depends on the batch.
 # SM100 values are measured on B200 (dq spills registers with 4 warps; dk/dv is fastest
-# with 4 warps / 1 stage; more forward stages or 8 forward warps are slower).  SM90 starts
-# from the same values: not yet tuned on H100 (the H100 handoff measures the candidates).
+# with 4 warps / 1 stage; more forward stages or 8 forward warps are slower).  SM90 values
+# are measured on H100 (Miles image, Triton 3.8): the forward keeps (4, 2); dq and dk/dv
+# are fastest with 4 warps / 2 stages (dq -29 %, dk/dv -14 % against the SM100 values).
 LAUNCH_CONFIGS = {
     10: {"fwd": (4, 2), "dq": (8, 3), "dkv": (4, 1)},
-    9: {"fwd": (4, 2), "dq": (8, 3), "dkv": (4, 1)},
+    9: {"fwd": (4, 2), "dq": (4, 2), "dkv": (4, 2)},
 }
 _DEFAULT_ARCH = 10
 
