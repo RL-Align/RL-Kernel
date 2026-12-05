@@ -1,11 +1,10 @@
 # Fixed-Input Ablation Harness
 
-Status: V0, stage 1 of 4 (roadmap [RL-Align/RL-Kernel#872](https://github.com/RL-Align/RL-Kernel/issues/872), task 11)
+Status: V0, stage 2 of 4 (roadmap [RL-Align/RL-Kernel#872](https://github.com/RL-Align/RL-Kernel/issues/872), task 11)
 
 Related work:
 
 - [Cross-Configuration Logprob Drift Contract](../contracts/cross_config_logprob_drift_contract.md)
-- [Consistency modes and operator groups](../integrations/orchestrators/areal/consistency-modes.md) (task 1, #893)
 
 ## Goal and boundary
 
@@ -27,10 +26,88 @@ It is a measurement device, not a conclusion:
 
 | Stage | Delivers | State |
 | --- | --- | --- |
-| 1. Fixed input | Sealed identity: checkpoint, tokens, masks, positions, probability definition, parallel layout | This page |
-| 2. Group selection | The per-unit configuration vector and the default matrix | follow-up PR |
+| 1. Fixed input | Sealed identity: checkpoint, tokens, masks, positions, probability definition, parallel layout | `rl_engine/validation/ablation/fixed_input.py`, `dumper.py` |
+| 2. Group selection | Dual-granularity G1-G5 / 3-unit configuration vector, coupling validation, env bridge, default matrices | `rl_engine/validation/ablation/selection.py` |
 | 3. Scoring and matrix runner | Both sides scored per configuration into sealed case attempts | follow-up PR |
 | 4. Report and CLI | One row per configuration, reproducibility check, `--fail-on-mismatch` gate | follow-up PR |
+
+## Operator-group configuration (`G1`–`G5`) and coupling rules
+
+`GroupSelection` in `rl_engine/validation/ablation/selection.py` treats the
+five dense operator groups (`G1`, `G2`, `G3`, `G4`, `G5`) as a first-class
+symmetric configuration axis (`granularity="group"`), while retaining legacy
+3-unit compatibility (`granularity="unit"` with `attention`, `ffn`, `logp`)
+through the polymorphic `Granularity` ABC (`GroupGranularity` and
+`UnitGranularity`, retrieved via `get_granularity()`).
+
+- **Symmetric per-group selection.** Every key is either `rl_kernel` or
+  `native` on both training and rollout sides. One-sided `R/P` and `P/R` cases
+  remain available via raw `RL_KERNEL_*_CASE` variables for engine-level
+  debugging and are outside this harness.
+- **Coupling invariant (`G5 => G2`).** Group `G5` depends on `G2` (`GROUP_DEPENDENCIES`).
+  Any selection enabling `G5` without `G2` (8 of the 32 dense subsets) raises
+  `GroupSelectionError("G5 requires G2")`, leaving 24 valid dense configurations.
+- **Single-GPU `G5` boundary.** When running on a single GPU (`TP=1`, `CP=1`),
+  communication reductions in `G5` are explicit no-ops; `GroupGranularity.is_no_op_unit("G5", entry)`
+  returns `True` only when `entry` explicitly reports `actual_backend == "none"`,
+  `call_count == 0`, `not fallback`, `tp_world == 1`, and `cp_world == 1`.
+  `build_default_matrix(granularity="group", include_g5=False)` provides a
+  10-case single-GPU matrix centered on the `dense-no-g5` preset (`{G1, G2, G3, G4}`).
+- **Upstream runtime adapters.** `selection.py` does not require runtime group
+  modules at import time:
+  - `GroupSelection.from_group_switch_plan()` reads `enabled_groups`, `preset`,
+    and `model_family` from a `GroupSwitchPlan`-like object.
+  - `GroupSelection.from_consistency_selection()` reads `ConsistencySelection`
+    attributes, explicitly translates backend states (`"production"` -> `"native"`,
+    `"rl_kernel"` -> `"rl_kernel"`, `"native"` -> `"native"`, supporting both
+    `Enum` and `str`), and validates `mode` (`off`, `observe`, `strict`, `relaxed`).
+  - `GroupSelection.to_group_switch_plan(plan_cls=None)` resolves against
+    `rl_engine.runtime.groups.GroupSwitchPlan` (or an injected `plan_cls`) via
+    `GroupSwitchPlan.resolve(mode, model_family=..., ...)`, passing `preset=...`
+    when set and `groups_override=self.enabled_groups()` only when
+    `mode == "relaxed"` and `preset is None`.
+
+## The default matrices
+
+### Default Dense `G1`–`G5` matrix (`build_default_matrix()`, 11 cases)
+
+| case_id | category | enabled groups | preset |
+| --- | --- | --- | --- |
+| `native` | native-baseline | `none` | - |
+| `strict` | strict | `G1, G2, G3, G4, G5` | - |
+| `only-G1` | single-group | `G1` | - |
+| `only-G2` | single-group | `G2` | - |
+| `only-G3` | single-group | `G3` | - |
+| `only-G4` | single-group | `G4` | - |
+| `strict-no-G1` | leave-one-out | `G2, G3, G4, G5` | - |
+| `strict-no-G3` | leave-one-out | `G1, G2, G4, G5` | - |
+| `strict-no-G4` | leave-one-out | `G1, G2, G3, G5` | - |
+| `strict-no-G5` | leave-one-out | `G1, G2, G3, G4` | `dense-no-g5` |
+| `no-G5-no-G2` | leave-one-out | `G1, G3, G4` | - |
+
+Because `only-G5` and `strict-no-G2` violate `G5 => G2`, `no-G5-no-G2` isolates
+`G2`'s contribution against `dense-no-g5` (`strict-no-G5`).
+
+### Single-GPU matrix (`build_default_matrix(include_g5=False)`, 10 cases)
+
+For single-GPU (`TP=1, CP=1`) validation, `include_g5=False` emits `native`,
+`dense-no-g5` (`category="custom"`, `preset="dense-no-g5"`), `only-G1..G4`, and
+`no-G5-no-G1..G4`.
+
+### Legacy 3-unit matrix (`build_default_matrix(granularity="unit")`, 8 cases)
+
+`native`, `strict`, `only-{attention,ffn,logp}`, and `strict-no-{attention,ffn,logp}`.
+
+### Runtime environment bridge
+
+`selection_runtime_env(selection)` exports `RL_KERNEL_MODE`, `VIME_RL_KERNEL_STRICT`,
+and the three summary `RL_KERNEL_{ATTENTION,FFN,LOGP}_CASE` variables (projected
+from `G3`, `G2`, `G4` when `granularity="group"`). For `group` granularity it also
+exports the full group environment (`RL_KERNEL_GROUPS`,
+`RL_KERNEL_GROUP_MODE`, `RL_KERNEL_MODEL_FAMILY`, `RL_KERNEL_GROUPS_VALIDATED`,
+and `RL_KERNEL_PRESET` when set). `selection_from_environment()` prioritizes the
+group environment variables (normalizing empty `RL_KERNEL_PRESET=""` to `None`)
+and falls back to `RL_KERNEL_*_CASE` when absent.
 
 ## The fixed input
 
