@@ -75,6 +75,31 @@ def test_invalid_combiner():
         ordered.reduce(x, 1, None)
 
 
+def test_column_order_and_tail():
+    order = "COLUMN_FOLD_256"
+    row = torch.zeros(513)
+    row[::256] = torch.tensor([1e8, -1e8, 1])
+    assert ordered.sum(row, reduction_ordering=order).item() == 1
+    # Five occupied columns: ((13 - 5) - 3) - (2 - 4) = 7.
+    assert ordered.reduce(torch.tensor([13, 2, 3, 4, 5]), 0, torch.sub, order).item() == 7
+    for length in (5, 255, 257, 513):
+        # A fabricated empty leaf would change this result.
+        assert (
+            ordered.reduce(torch.full((length,), 7.0), 0, lambda a, b: (a + b) / 2, order).item()
+            == 7
+        )
+
+
+def test_column_seeds_and_scalar():
+    x = torch.tensor(-0.0)
+    order = "COLUMN_FOLD_256"
+    assert not ordered.sum(x, reduction_ordering=order).signbit()
+    assert ordered.reduce(x, -1, lambda a, b: a + b, order).signbit()
+    assert ordered.reduce(x, 0, torch.mul, order).signbit()
+    with pytest.raises(ValueError):
+        ordered.sum(x, reduction_ordering="UNKNOWN")
+
+
 @pytest.mark.parametrize("combine", [None, torch.add, torch.mul, torch.sub])
 def test_empty_axis(combine):
     def run(x, axis, **kwargs):

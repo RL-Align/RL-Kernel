@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Apply the shared bitwise acceptance checks to compiled, single-program reductions."""
+
+import pytest
+import torch
+
+from rl_engine.reference.reduction import ordered as torch_ordered
+
+if torch.cuda.is_available():
+    import triton
+    import triton.language as tl
+
+    from benchmarks.operators.reduction.workload import torch_rows, triton_rows
+    from rl_engine.backends.shared.triton.reduction import ordered
+
+    @triton.jit
+    def _fused_sum(x, out, AXIS: tl.constexpr, ORDER: tl.constexpr):
+        tile = tl.reshape(tl.load(x + tl.arange(0, 32)), (2, 4, 4))
+        result = ordered.sum(tile * tile, axis=AXIS, reduction_ordering=ORDER)
+        if AXIS is None:
+            tl.store(out, result)
+        else:
+            tl.store(out + tl.arange(0, result.numel), tl.reshape(result, (result.numel,)))
+
+    @triton.jit
+    def _custom_add(a, b):
+        return a + b
+
+    @triton.jit
+    def _single_leaf(x, out, ORDER: tl.constexpr):
+        leaf = tl.load(x)
+        tl.store(out, ordered.reduce(leaf, 0, _custom_add, ORDER))
+        tl.store(out + 1, ordered.sum(leaf, reduction_ordering=ORDER))
+        tl.store(out + 2, ordered.reduce(leaf, -1, ordered.mul, ORDER))
+
+
+pytestmark = [
+    pytest.mark.ws1,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU"),
+]
+
+
+@pytest.mark.parametrize("operation", ["sum", "add", "mul", "sub"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("length", [1, 5, 255, 256, 257, 513])
+def test_row_conformance(order, check_row_results, operation, dtype, length):
+    width = 1 << (length - 1).bit_length()
+    stride_two = torch.full((3, 2 * width), torch.nan, device="cuda", dtype=dtype)[:, ::2]
+    stride_two.fill_(1 if operation == "mul" else 0)
+    samples = torch.randn((3, length), generator=torch.Generator().manual_seed(41))
+    values = 1 + samples.clamp(-1, 1) / 128 if operation == "mul" else samples
+    stride_two[:, :length] = values.to(torch.bfloat16)
+    if length == 513 and operation in ("sum", "add"):
+        stride_two[1].zero_()
+        stride_two[1, :513:256] = stride_two.new_tensor([1e8, -1e8, 1])
+    # Train on the middle row of a strided batch, infer on the compact row alone.
+    check_row_results(
+        stride_two,
+        reference=lambda x, **kw: torch_rows(x[1:2], operation, **kw),
+        training=lambda x, **kw: triton_rows(x, operation, split_load=True, **kw)[1:2],
+        inference=lambda x, **kw: triton_rows(x[1:2].contiguous(), operation, **kw),
+        reduction_ordering=order,
+    )
+
+
+@pytest.mark.parametrize("axis", [None, 0, 1, -1])
+def test_computed_tile_axes(order, axis):
+    x = torch.arange(32, device="cuda", dtype=torch.float32).reshape(2, 4, 4) / 5
+    expected = torch_ordered.sum(x * x, axis, order)
+    actual = torch.empty_like(expected)
+    _fused_sum[(1,)](x, actual, axis, order, enable_fp_fusion=False)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_single_leaf_and_empty_rows(order):
+    x = torch.tensor(-0.0, device="cuda")
+    actual = x.new_empty(3)
+    _single_leaf[(1,)](x, actual, order, enable_fp_fusion=False)
+    expected = torch.stack(
+        (
+            torch_ordered.reduce(x, 0, lambda a, b: a + b, order),
+            torch_ordered.sum(x, reduction_ordering=order),
+            torch_ordered.reduce(x, -1, torch.mul, order),
+        )
+    )
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    empty = x.new_empty((3, 0))
+    with pytest.raises(ValueError, match="empty_value"):
+        triton_rows(empty, reduction_ordering=order)
+    assert triton_rows(empty, reduction_ordering=order, empty_value=-0.0).signbit().all()
+    assert triton_rows(empty.T, reduction_ordering=order).shape == (0,)
+
+
+def test_backward_and_rollout(order, check_row_results):
+    class ScaleRows(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, weight):
+            ctx.save_for_backward(x)
+            return x * weight[:, None]
+
+        @staticmethod
+        def backward(ctx, grad_y):
+            (x,) = ctx.saved_tensors
+            return None, triton_rows(x * grad_y, reduction_ordering=order, split_load=True)
+
+    def weight_gradient(x, *, reduction_ordering):
+        weight = x.new_ones(x.shape[0], requires_grad=True)
+        return torch.autograd.grad(ScaleRows.apply(x, weight).sum(), weight)[0]
+
+    x = torch.tensor([[1e8, 1, -1e8, 1]], device="cuda")
+    check_row_results(
+        x,
+        reference=torch_rows,
+        training=weight_gradient,
+        inference=triton_rows,
+        reduction_ordering=order,
+    )
+    if order == "COLUMN_FOLD_256":
+        expected = torch_rows(x, reduction_ordering=order)
+        error = (expected.double() - x.double().sum(-1)).abs()
+        assert expected.item() == 2 and error.item() == 0

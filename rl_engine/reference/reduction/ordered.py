@@ -7,7 +7,36 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+
 Combine = Callable[[Tensor, Tensor], Tensor]
+
+
+def _combine_prefix(left: Tensor, right: Tensor, combine: Combine) -> Tensor:
+    """Merge occupied pairs, carrying any unpaired left values into the next round."""
+    count = right.shape[-1]
+    merged = combine(left[..., :count], right)
+    if left.shape[-1] == count:
+        return merged
+    return torch.cat((merged, left[..., count:]), dim=-1)
+
+
+def _column_fold_256(rows: Tensor, combine: Combine) -> Tensor:
+    columns = rows[..., :256]
+    # Built-in operations seed each column. A custom function starts at its first leaf.
+    if combine is torch.add:
+        if rows.dtype == torch.bool:
+            combine = torch.logical_xor
+        columns = combine(torch.zeros_like(columns), columns)
+    elif combine is torch.mul:
+        columns = combine(torch.ones_like(columns), columns)
+
+    for offset in range(256, rows.shape[-1], 256):
+        columns = _combine_prefix(columns, rows[..., offset : offset + 256], combine)
+    for distance in (128, 64, 32, 16, 8, 4, 2, 1):
+        if columns.shape[-1] > distance:
+            columns = _combine_prefix(columns[..., :distance], columns[..., distance:], combine)
+    return columns[..., 0]
 
 
 def reduce(
@@ -20,6 +49,11 @@ def reduce(
     """Reduce one axis with the supplied elementwise combiner."""
     if not callable(combine_fn):
         raise TypeError("combine_fn must be an elementwise binary callable")
+    order = (
+        ReductionOrdering.COLUMN_FOLD_256
+        if reduction_ordering is None
+        else ReductionOrdering(reduction_ordering)
+    )
     if input.numel() == 0:
         rows = input.reshape(-1) if axis is None else input.movedim(axis, -1)
         if rows.shape[-1] > 0:
@@ -30,8 +64,16 @@ def reduce(
         fill = input.new_full((*rows.shape[:-1], 1), empty_value)
         return torch.cat((rows, fill), dim=-1)[..., 0]
 
-    # TODO: Dispatch nonempty inputs when the first strategy lands.
-    raise NotImplementedError("No ordered reduction strategy is implemented yet")
+    values = input.reshape(1) if input.ndim == 0 else input
+    rows = values.reshape(-1) if axis is None else values.movedim(axis, -1)
+    if order is ReductionOrdering.COLUMN_FOLD_256:
+        # PyTorch shell unsigned dtypes lack some integer kernels. Same-width signed
+        # arithmetic has identical low bits for addition and multiplication.
+        signed = {torch.uint16: torch.int16, torch.uint32: torch.int32, torch.uint64: torch.int64}
+        if rows.dtype in signed and (combine_fn is torch.add or combine_fn is torch.mul):
+            return _column_fold_256(rows.view(signed[rows.dtype]), combine_fn).view(rows.dtype)
+        return _column_fold_256(rows, combine_fn)
+    raise NotImplementedError(f"Missing PyTorch reduction for {order.value}")
 
 
 def sum(

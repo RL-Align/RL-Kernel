@@ -23,10 +23,16 @@ same rule before launching its kernel.
 
 ## Adding a strategy
 
-The framework starts with an empty `ReductionOrdering` enum and a placeholder
-in each backend's `reduce` for nonempty inputs. Add one enum member in the
-same PR as its PyTorch and Triton implementations. The release default will be
-chosen after the strategies have been benchmarked.
+`COLUMN_FOLD_256` accumulates the values in each of 256 columns in input
+order. For example, a row of 513 terms gives column zero the indices 0, 256,
+and 512. The column totals are then combined at distances 128, 64, down to 1.
+Built-in addition starts each column at positive zero and multiplication at
+one. A custom function starts at its first occupied slot. Unpaired column
+totals carry forward. Padding in the caller's tile counts as input to the tree.
+
+Add each enum member alongside its PyTorch and Triton implementations.
+Omitting the ordering currently selects the only implemented strategy.
+Task 5 will choose the release default after comparing all strategies.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new
 member runs the CPU sum tests and gets a benchmark case for each backend.
@@ -45,6 +51,7 @@ and output bits on the same input.
 python -m pytest -q tests/ops/reduction tests/benchmarks/test_ordered_reduction.py
 python -m benchmarks.operators.reduction.benchmark_ordered_reduction --operation sum
 python -m benchmarks.operators.reduction.benchmark_ordered_reduction --list-inputs
+python -m benchmarks.operators.reduction.benchmark_ordered_reduction --measure --operation sum
 ```
 
 The benchmark CLI lists providers by default. Use `--list-inputs` to see the
@@ -61,6 +68,11 @@ For each input, bind all providers to the same prepared tensor `x` and call
 raw end-to-end samples in microseconds. For addition it runs native `tl.sum`
 and `torch.sum` once per workload, then measures the `triton` and `pytorch`
 providers for each registered ordering.
+
+On a GPU, `--measure` first compares both ordered outputs bit for bit for each
+input. It writes newline-delimited JSON with the GPU and software versions,
+followed by the median and individual end-to-end samples for each provider.
+Use `--operation add`, `mul`, or `sub` to exercise the general reduction.
 
 The [implementation plan](https://github.com/RL-Align/RL-Kernel/issues/728#user-content-implementation-plan)
 lists the per-strategy numerical acceptance cases and benchmark workloads.

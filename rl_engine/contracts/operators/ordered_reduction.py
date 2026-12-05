@@ -7,3 +7,5 @@ from enum import Enum
 
 class ReductionOrdering(str, Enum):
     """Each strategy PR adds its member alongside its PyTorch and Triton implementations."""
+
+    COLUMN_FOLD_256 = "COLUMN_FOLD_256"

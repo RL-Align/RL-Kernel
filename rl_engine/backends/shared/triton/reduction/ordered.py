@@ -5,6 +5,10 @@
 import triton
 import triton.language as tl
 
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+
+_COLUMN_FOLD_256: tl.constexpr = tl.constexpr(ReductionOrdering.COLUMN_FOLD_256.value)
+
 
 @triton.jit
 def add(left, right):
@@ -19,6 +23,52 @@ def mul(left, right):
 
 
 @triton.jit
+def _fold_columns(rows, combine_fn: tl.constexpr):
+    ROWS: tl.constexpr = rows.shape[0]
+    WIDTH: tl.constexpr = rows.shape[1]
+    COLS: tl.constexpr = min(256, WIDTH)
+    if WIDTH > 256:
+        offsets = tl.broadcast_to(tl.arange(0, COLS)[None, :], (ROWS, COLS))
+        columns = tl.gather(rows, offsets, axis=1)
+    else:
+        columns = rows
+    if combine_fn == add:
+        columns = add(tl.full((ROWS, COLS), 0, rows.dtype), columns)
+    elif combine_fn == mul:
+        columns = mul(tl.full((ROWS, COLS), 1, rows.dtype), columns)
+    if WIDTH > 256:
+        for block in tl.static_range(1, WIDTH // 256):
+            columns = combine_fn(columns, tl.gather(rows, offsets + block * 256, axis=1))
+
+    # Split the first and second halves on every round: (0, 128), then (0, 64), ...
+    for stage in tl.static_range(8):
+        if COLS > (128 >> stage):
+            halves = tl.reshape(columns, (ROWS, 2, columns.shape[1] // 2))
+            left, right = tl.split(tl.permute(halves, (0, 2, 1)))
+            columns = combine_fn(left, right)
+    return tl.reshape(columns, (ROWS,))
+
+
+@triton.jit
+def _column_fold_256(input, axis: tl.constexpr, combine_fn: tl.constexpr):
+    if axis is None or len(input.shape) == 0:
+        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
+        rows = tl.reshape(input, (1, input.numel))
+        return tl.reshape(_fold_columns(rows, combine_fn), ())
+    else:
+        RANK: tl.constexpr = len(input.shape)
+        tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
+        DIM: tl.constexpr = (axis + RANK) % RANK
+        axes = ()
+        for i in tl.static_range(RANK):
+            if i != DIM:
+                axes += (i,)
+        tile = tl.permute(input, axes + (DIM,))
+        rows = tl.reshape(tile, (input.numel // input.shape[DIM], input.shape[DIM]))
+        return tl.reshape(_fold_columns(rows, combine_fn), tile.shape[:-1])
+
+
+@triton.jit
 def reduce(
     input,
     axis: tl.constexpr,
@@ -27,8 +77,10 @@ def reduce(
     empty_value: tl.constexpr = None,
 ):
     """Reduce a loaded tile. The calling operator handles empty inputs before kernel launch."""
-    # TODO: Dispatch on reduction_ordering when the first strategy lands.
-    tl.static_assert(False, "No ordered reduction strategy is implemented yet")
+    if reduction_ordering is None or reduction_ordering == _COLUMN_FOLD_256:
+        return _column_fold_256(input, axis, combine_fn)
+    else:
+        tl.static_assert(False, "unknown reduction_ordering")
 
 
 @triton.jit
