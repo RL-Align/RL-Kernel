@@ -393,9 +393,41 @@ def test_fail_closed(causal, monkeypatch):
             gen_joint_attention(new_q, *inputs[1:], causal=causal)
     with pytest.raises(ValueError, match="Skv >= Sq"):
         gen_joint_attention(*_inputs(8, 7), causal=causal)
+    for bad_flag in ("False", "True", 1, 0):
+        with pytest.raises(TypeError, match="allow_fa4_fastmath must be a bool"):
+            gen_joint_attention(*inputs, causal=causal, backend=_FA4, allow_fa4_fastmath=bad_flag)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (7, 5))
     with pytest.raises(RuntimeError, match="SM80"):
         gen_joint_attention(*inputs, causal=causal)
+
+
+@_SM90
+def test_cuda_ref_backward_rejects_skv_exceeding_grid_y_limit(monkeypatch):
+    from rl_engine.backends.cuda.attention import gen_joint_attention as cuda_attn
+
+    inputs = _inputs(5, 12)
+    monkeypatch.setattr(cuda_attn, "_CUDA_REF_MAX_BWD_SKV", 8)
+    # Forward-only remains allowed; training path fails closed with a clear limit error.
+    with torch.no_grad():
+        out = gen_joint_attention(*inputs, backend=_CUDA_REF)
+        assert out.shape == inputs.q.shape
+    q_grad = inputs.q.detach().clone().requires_grad_()
+    with pytest.raises(ValueError, match="backward supports branch Skv <="):
+        gen_joint_attention(q_grad, *inputs[1:], backend=_CUDA_REF)
+
+
+@_SM80
+@pytest.mark.parametrize("backend", [_TRITON, pytest.param(_CUDA_REF, marks=_SM90)])
+def test_materializing_backends_reject_hq_exceeding_grid_z_limit(backend, monkeypatch):
+    from rl_engine.backends.cuda.attention import gen_joint_attention as cuda_attn
+
+    monkeypatch.setattr(cuda_attn, "_MATERIALIZING_MAX_HQ", 4)
+    at_limit = _inputs(4, 8, heads=(4, 2))
+    out = gen_joint_attention(*at_limit, backend=backend)
+    assert out.shape == at_limit.q.shape
+    over_limit = _inputs(4, 8, heads=(6, 2))
+    with pytest.raises(ValueError, match="supports Hq <="):
+        gen_joint_attention(*over_limit, backend=backend)
 
 
 @pytest.mark.skipif(not _CUDA or torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")

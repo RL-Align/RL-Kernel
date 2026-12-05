@@ -24,6 +24,10 @@ from rl_engine.ops.autograd.backward_runtime import record_backward
 _CUDA_REF = "cuda_det_varlen_ref"
 _TRITON = "triton_det_varlen"
 _FA4 = "fa4_cute_varlen"
+# deterministic_attention.cu backward launches grid.y = ceil(Skv / 16) (CUDA max 65,535).
+_CUDA_REF_MAX_BWD_SKV = 65535 * 16
+# Both cuda_det_varlen_ref and triton_det_varlen map B * Hq (B=1) to CUDA grid.z (max 65,535).
+_MATERIALIZING_MAX_HQ = 65535
 _BACKWARD_IDS = {
     _CUDA_REF: "rl_engine._C.deterministic_attention_backward",
     _TRITON: "triton.deterministic_attention_backward",
@@ -51,6 +55,10 @@ def _check_cuda(q: Tensor) -> None:
 def _resolve_backend(q: Tensor, backend: str, allow_fa4_fastmath: bool, sm90_only: bool) -> str:
     if backend not in ("auto", _CUDA_REF, _TRITON, _FA4):
         raise ValueError(f"unknown gen_joint_attention backend {backend!r}")
+    if not isinstance(allow_fa4_fastmath, bool):
+        raise TypeError(
+            f"allow_fa4_fastmath must be a bool, got {type(allow_fa4_fastmath).__name__}"
+        )
     if backend == _FA4 and not allow_fa4_fastmath:
         raise ValueError(
             "fa4_cute_varlen requires allow_fa4_fastmath=True because FA4 softmax uses "
@@ -311,6 +319,10 @@ class GenJointAttentionOp:
                     )
 
             else:
+                if q.size(1) > _MATERIALIZING_MAX_HQ:
+                    raise ValueError(
+                        f"{resolved} supports Hq <= {_MATERIALIZING_MAX_HQ}, got {q.size(1)}"
+                    )
                 op = _branch_op(resolved)
 
                 def run(q, k, v):
@@ -330,7 +342,17 @@ class GenJointAttentionOp:
                         lses.append(lse.squeeze(0).contiguous())
                     return torch.cat(outs, dim=0), torch.cat(lses, dim=1)
 
-            if torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)):
+            needs_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v))
+            if resolved == _CUDA_REF and needs_grad:
+                max_k_branch = max(
+                    end - start for start, end in zip(k_offsets[:-1], k_offsets[1:], strict=True)
+                )
+                if max_k_branch > _CUDA_REF_MAX_BWD_SKV:
+                    raise ValueError(
+                        f"{_CUDA_REF} backward supports branch Skv <= {_CUDA_REF_MAX_BWD_SKV}, "
+                        f"got {max_k_branch}"
+                    )
+            if needs_grad:
                 out, lse = _GuardedAttention.apply(q, k, v, run, resolved)
             else:
                 out, lse = run(q, k, v)

@@ -3,7 +3,8 @@
 `gen_joint_attention` implements BF16 grouped-query attention for BAGEL-7B-MoT
 generation and cached prefill. Each packed CFG branch attends to its own KV
 span. The canonical BAGEL geometry is 28 query heads, 4 KV heads, and head
-dimension 128. Other positive head counts with `Hq % Hkv == 0` are supported.
+dimension 128. Other positive head counts with `Hq % Hkv == 0` are supported
+(`Hq <= 65,535` on the strict materializing backends).
 
 ## Inputs and outputs
 
@@ -56,7 +57,11 @@ backend.
 The strict materializing profiles save FP32 probabilities for backward. At
 `Sq=4098` and prompt lengths `[128, 32, 0]`, this requires 5.32 GiB per layer.
 Use per-layer activation checkpointing or recomputation for 28-layer training
-with these profiles.
+with these profiles. Because both strict materializing backends map `Hq`
+to CUDA `grid.z` (limit 65,535), they validate `Hq <= 65,535` before launch.
+Because the native `cuda_det_varlen_ref` backward kernel maps `ceil(Skv / 16)`
+to CUDA `grid.y` (limit 65,535), its training path also validates
+`Skv <= 1,048,560` per branch before launch.
 
 ## Validation
 
@@ -67,6 +72,12 @@ use `atol=0.05, rtol=0.02`. FP32 LSE uses `atol=1e-4, rtol=1e-4`.
 Invariance compares raw integer bit patterns within a pinned backend across
 CFG packing and reordering, causal chunking, padding removal, and local TP2
 and TP4 head partitions. The local partitions require no distributed runtime.
+For CFG branch reordering, the bitwise gradient guarantee covers the packed
+`q`, `k`, `v` inputs and their corresponding packed `dQ`, `dK`, `dV` gradients;
+if multiple branches share a single trainable upstream prompt K/V leaf tensor,
+PyTorch autograd accumulates each branch's gradient onto that shared leaf in
+branch order, so callers training shared prompts should keep branch order fixed
+or accumulate externally in fixed FP32 order.
 
 ```bash
 pytest -v tests/ops/attention/test_gen_joint_attention.py
