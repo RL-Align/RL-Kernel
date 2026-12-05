@@ -177,3 +177,30 @@ def test_readback_missing_window_is_not_fallback_free(tmp_path):
     _, e2e = collect(tmp_path, IDENTITY, warmup=0, dump=dump, engines=1, readback=rb)
     row = e2e["step_metrics"][0]
     assert row["fallback_free"] is False and row["logical_visits"] == 0
+
+
+def test_readback_contract_must_agree_across_sides():
+    from rl_engine.validation.models.inkling2.miles_run_report import step_provenance
+
+    cuda = {
+        "TRITON_PTXAS_PATH": None,
+        "TRITON_PTXAS_BLACKWELL_PATH": {"path": "/p", "release": "13.0"},
+    }
+    base = {"complete": True, "fallback_free": True, "logical_visits": 48, "arith": "v3"}
+    lines = [
+        {**base, "t": 1.0, "side": "trainer", "ptxas": cuda},
+        {**base, "t": 1.5, "side": "sglang", "ptxas": cuda},
+        {**base, "t": 2.5, "side": "trainer", "ptxas": cuda},
+        {
+            **base,
+            "t": 2.6,
+            "side": "sglang",
+            "ptxas": {**cuda, "TRITON_PTXAS_BLACKWELL_PATH": None},
+        },
+        {**{k: v for k, v in base.items() if k != "arith"}, "t": 3.5, "side": "sglang"},
+    ]
+    out = step_provenance(lines, [1, 2, 3], {1: 0, 2: 2, 3: 3}, {1: 2, 2: 3, 3: 4})
+    assert out[1]["contract_agrees"] and out[1]["arith"] == ["v3"] and out[1]["ptxas"] == [cuda]
+    assert not out[2]["contract_agrees"] and len(out[2]["ptxas"]) == 2
+    assert not out[3]["contract_agrees"] and out[3]["arith"] == []
+    assert not step_provenance([], [1], {1: 0}, {1: 1})[1]["contract_agrees"]

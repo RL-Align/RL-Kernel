@@ -23,6 +23,9 @@ Field definitions:
   fallback_free      strict arm: every readback forward in the step window recorded 48 visits
                      with no fallback (False when the window has no readback line)
   logical_visits     strict arm: fewest visits any readback forward in the window recorded
+  contract_agrees    strict arm: every readback forward in the window (trainer and rollout)
+                     recorded ``arith`` and ``ptxas`` (``inkling2_strict_env.ptxas_record``),
+                     all with one value each; ``arith`` / ``ptxas`` list the values seen
 """
 
 import argparse
@@ -161,8 +164,21 @@ def step_provenance(lines, steps, start, end):
             "readback_forwards": len(inside),
             "readback_sides": sorted({x["side"] for x in inside}),
             "fallbacks": sorted({f for x in inside for f in x.get("fallbacks", ())}),
+            **_contract(inside),
         }
     return out
+
+
+def _contract(lines):
+    """One arithmetic contract and one ptxas choice across every forward of the window."""
+    arith = {x.get("arith") for x in lines}
+    ptxas = {json.dumps(x.get("ptxas"), sort_keys=True) for x in lines}
+    complete = bool(lines) and all("arith" in x and "ptxas" in x for x in lines)
+    return {
+        "contract_agrees": complete and len(arith) == 1 and len(ptxas) == 1,
+        "arith": sorted(a for a in arith if a is not None),
+        "ptxas": [json.loads(p) for p in sorted(ptxas)],
+    }
 
 
 def dump_step_metrics(dump: Path, steps, rows):
