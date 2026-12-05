@@ -44,9 +44,12 @@ def benchmark_cases(
     operation: str, orderings: Iterable[ReductionOrdering] = ReductionOrdering
 ) -> Iterator[tuple[str, str | None]]:
     """Yield each baseline once and both backends for every ordering."""
+    orderings = tuple(orderings)
     if operation in ("sum", "add"):
         yield "tl.sum", None
         yield "torch.sum", None
+    elif not orderings:
+        raise ValueError(f"No benchmark cases for {operation!r} without a reduction ordering.")
     for order in orderings:
         yield "triton", order.value
         yield "pytorch", order.value
@@ -98,5 +101,8 @@ if __name__ == "__main__":
         for length, x in benchmark_inputs(args.operation):
             print(x.shape[0], length, x.shape[1], x.dtype, x.stride(1))
     else:
-        for provider, order in benchmark_cases(args.operation):
-            print(provider, order or "-")
+        try:
+            for provider, order in benchmark_cases(args.operation):
+                print(provider, order or "-")
+        except ValueError as exc:
+            parser.error(str(exc))

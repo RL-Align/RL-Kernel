@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from benchmarks.operators.reduction.benchmark_ordered_reduction import (
+    benchmark_cases,
     benchmark_inputs,
     run_benchmark,
 )
@@ -41,10 +42,30 @@ def test_benchmark_inputs_share_values_across_layouts(operation, padding):
                     assert torch.equal(inputs[length, rows, dtype, stride], expected)
 
 
+@pytest.mark.parametrize("operation", ["sum", "add"])
+def test_empty_orderings_list_native_baselines(operation):
+    assert list(benchmark_cases(operation, ())) == [("tl.sum", None), ("torch.sum", None)]
+
+
+@pytest.mark.parametrize("operation", ["mul", "sub"])
+def test_benchmark_rejects_empty_case_list(operation):
+    with pytest.raises(ValueError, match=f"No benchmark cases for '{operation}'"):
+        run_benchmark(operation, {}, synchronize=Mock(), orderings=iter(()))
+
+
 @pytest.mark.parametrize("operation", ["sum", "add", "mul", "sub"])
 @pytest.mark.parametrize(
     ("options", "expected_orders"),
-    [({}, ReductionOrdering), ({"orderings": _ExampleOrdering}, _ExampleOrdering)],
+    [
+        pytest.param(
+            {},
+            ReductionOrdering,
+            marks=pytest.mark.skipif(
+                len(ReductionOrdering) == 0, reason="No registered strategies"
+            ),
+        ),
+        ({"orderings": _ExampleOrdering}, _ExampleOrdering),
+    ],
     ids=["registered", "injected"],
 )
 def test_benchmark_visits_both_backends_for_each_strategy(operation, options, expected_orders):

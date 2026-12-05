@@ -2,7 +2,9 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Check the shared API and any registered PyTorch orderings on CPU."""
 
-from inspect import signature
+import ast
+from importlib.resources import files
+from inspect import Parameter, Signature, signature
 from unittest.mock import Mock
 
 import pytest
@@ -12,22 +14,39 @@ from rl_engine.reference.reduction import ordered
 
 pytestmark = pytest.mark.unit
 
+_PUBLIC_SIGNATURES = {
+    "sum": "(input, axis=None, reduction_ordering=None)",
+    "reduce": "(input, axis, combine_fn, reduction_ordering=None)",
+}
 
-@pytest.mark.parametrize(
-    ("name", "params"),
-    [
-        ("sum", ("input", "axis", "reduction_ordering")),
-        ("reduce", ("input", "axis", "combine_fn", "reduction_ordering")),
-    ],
-)
-def test_public_signatures(name, params):
-    pytest.importorskip("triton.runtime.jit")
+
+def _call_signature(fn):
+    params = [p.replace(annotation=Parameter.empty) for p in signature(fn).parameters.values()]
+    return str(Signature(params))
+
+
+@pytest.mark.parametrize(("name", "expected"), _PUBLIC_SIGNATURES.items())
+def test_public_signatures(name, expected):
+    assert _call_signature(getattr(ordered, name)) == expected
+
+    # Check the kernel declaration even on hosts where Triton cannot be imported.
+    source = files("rl_engine").joinpath("backends/shared/triton/reduction/ordered.py")
+    module = ast.parse(source.read_text(encoding="utf-8"))
+    args = next(
+        node.args for node in module.body if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    for param in ast.walk(args):
+        if isinstance(param, ast.arg):
+            param.annotation = None
+    assert f"({ast.unparse(args)})" == expected
+
+
+@pytest.mark.parametrize(("name", "expected"), _PUBLIC_SIGNATURES.items())
+def test_triton_jit_signatures(name, expected):
+    pytest.importorskip("triton.runtime.jit", reason="Inspecting the JIT wrapper requires Triton")
     from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
 
-    reference = signature(getattr(ordered, name)).parameters
-    kernel = signature(getattr(triton_ordered, name).fn).parameters
-    assert tuple(reference) == tuple(kernel) == params
-    assert [p.default for p in reference.values()] == [p.default for p in kernel.values()]
+    assert _call_signature(getattr(triton_ordered, name).fn) == expected
 
 
 def test_registered_ordering(order):
