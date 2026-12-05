@@ -71,8 +71,10 @@ Exact integer-valued BF16 and FP32 inputs cover row lengths 1, 5, 255, 256,
 alone or as the middle row of a contiguous or strided batch, including in
 inference mode. Two-element rows exercise addition, multiplication and a custom
 subtraction combiner. For comparisons between backends, pass the reference,
-training and inference callables to `check_row_results`. It checks shape, dtype
-and output bits on the same input.
+training and inference callables to `check_row_results`. Each receives the
+original read-only input view, including its strides and storage offset. The
+fixture saves the reference shape, dtype and output bits before training, then
+checks each result before another call can reuse its buffer.
 
 ## Checking the framework
 

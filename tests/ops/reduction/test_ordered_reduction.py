@@ -89,27 +89,38 @@ def test_sum_row_boundaries(order, length, dtype):
     ("dtype", "magnitude", "bits"),
     [(torch.float32, 1e8, torch.int32), (torch.bfloat16, 1024, torch.int16)],
 )
-def test_cancellation_row(order, dtype, magnitude, bits):
+def test_cancellation_row(order, dtype, magnitude, bits, check_row_results):
     """Check the tree's expected rounding bits for one row alone, batched and strided."""
     row = torch.tensor([magnitude, 1, -magnitude, 1], dtype=dtype)
-    solo = ordered.sum(row, reduction_ordering=order)
-    assert solo.shape == () and solo.dtype == dtype
     # Both magnitudes are large enough to lose a unit term in the input dtype.
     rfc_sums = {"LEFT_FOLD": 1.0, "INNER_TREE": 0.0, "COLUMN_FOLD_256": 2.0}
     name = ReductionOrdering(order).name
     assert name in rfc_sums, f"Add the expected cancellation result for {name}"
     expected = row.new_tensor(rfc_sums[name])
-    assert torch.equal(solo.view(bits), expected.view(bits))
 
     batch = torch.stack((torch.ones_like(row), row, -torch.ones_like(row)))
     strided = torch.full((3, 8), torch.nan, dtype=row.dtype)[:, ::2]
     strided.copy_(batch)
+
+    def single_row_sum(rows, *, reduction_ordering):
+        """Check the standalone row against the RFC's expected output bits."""
+        value = ordered.sum(rows[1].contiguous(), reduction_ordering=reduction_ordering)
+        assert value.shape == () and value.dtype == dtype
+        assert torch.equal(value.view(bits), expected.view(bits))
+        return value
+
+    def batched_sum(rows, *, reduction_ordering):
+        """Reduce all rows in their original layout and select the middle output."""
+        return ordered.sum(rows, axis=-1, reduction_ordering=reduction_ordering)[1]
+
     for x in (batch, strided):
-        result = ordered.sum(x, axis=-1, reduction_ordering=order)
-        with torch.inference_mode():
-            inferred = ordered.sum(x, axis=-1, reduction_ordering=order)
-        assert torch.equal(result[1].view(bits), solo.view(bits))
-        assert torch.equal(inferred[1].view(bits), solo.view(bits))
+        check_row_results(
+            x,
+            reference=single_row_sum,
+            training=batched_sum,
+            inference=batched_sum,
+            reduction_ordering=order,
+        )
 
 
 @pytest.mark.parametrize(
@@ -169,3 +180,39 @@ def test_comparison_checks_each_path(check_row_results):
         calls[path] = Mock(return_value=torch.tensor([0.0]))
         with pytest.raises(AssertionError, match=path):
             check_row_results(x, **calls)
+
+
+def test_comparison_preserves_strided_input(check_row_results):
+    """Catch a write through the original offset view before another path reads it."""
+    x = torch.arange(6, dtype=torch.float32)[1::2]
+
+    def alias(values, *, reduction_ordering):
+        """Return a view of the original stride-two input."""
+        assert values.stride() == (2,) and values.storage_offset() == 1
+        return values[:]
+
+    def overwrite(values, *, reduction_ordering):
+        """Simulate a provider that writes into the reference's backing storage."""
+        return values.add_(1)
+
+    inference = Mock(side_effect=alias)
+    with pytest.raises(AssertionError, match="training modified the input values"):
+        check_row_results(x, reference=alias, training=overwrite, inference=inference)
+    inference.assert_not_called()
+
+
+def test_comparison_catches_reused_output(check_row_results):
+    """Catch incorrect training bits even if inference would overwrite the same buffer."""
+    x = torch.tensor([0.0])
+    buffer = torch.empty_like(x)
+
+    def copy_input(values, *, reduction_ordering):
+        """Write the expected result into the shared output buffer."""
+        return buffer.copy_(values)
+
+    def wrong_sign(values, *, reduction_ordering):
+        """Overwrite that buffer with the opposite sign of zero."""
+        return torch.neg(values, out=buffer)
+
+    with pytest.raises(AssertionError, match="training"):
+        check_row_results(x, reference=copy_input, training=wrong_sign, inference=copy_input)
