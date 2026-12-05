@@ -143,6 +143,29 @@ def test_status_keeps_failed_and_short_runs(tmp_path, run, rows, status):
     assert record["steps_completed"] == rows
 
 
+@pytest.mark.parametrize(
+    "run, status",
+    [
+        ({"returncode": None, "status": "running"}, "cancelled"),  # launcher killed with the run
+        ({"returncode": 0, "status": "exited"}, "incomplete"),  # stopped, but exit was recorded
+        ({"returncode": "timeout", "status": "timeout"}, "timeout"),
+    ],
+)
+def test_stop_note_marks_an_unfinalised_run_cancelled(tmp_path, run, status):
+    root = _write_run(tmp_path / "r", [_row(i, 10.0 * (i + 1)) for i in range(2)], run)
+    (root / "STOP.txt").write_text("cancelled at update 2/4: operator lane exit\nmore\n")
+    record = capture.capture(root)
+    assert record["status"] == status
+    assert record["stop_note"] == "cancelled at update 2/4: operator lane exit"
+
+
+def test_no_stop_note_without_stop_file(tmp_path):
+    root = _write_run(
+        tmp_path / "r", [_row(i, 10.0 * (i + 1)) for i in range(4)], {"returncode": 0}
+    )
+    assert capture.capture(root)["stop_note"] is None
+
+
 def test_eval_files_are_collected(tmp_path):
     root = _write_run(
         tmp_path / "r", [_row(i, 10.0 * (i + 1)) for i in range(4)], {"returncode": 0}

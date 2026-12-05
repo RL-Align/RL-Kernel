@@ -6,7 +6,9 @@
 Inputs (all optional except the stats): ``run_spec.json``, ``revisions.json``,
 ``launch/run.json``, ``launch/stats.jsonl`` (the per-step AReaL stats teed by the
 launcher) and ``eval/<set>/step_*.json``. A failed, timed-out or short run is captured
-too, with its status, so it stays in the report.
+too, with its status, so it stays in the report. ``STOP.txt`` is an operator's note that the
+run was stopped by hand: its first line is kept as ``stop_note``, and a run whose ``run.json``
+was never finalised (still ``running``) is captured as ``cancelled``.
 
 Clocks (seconds), per update ``n`` (``n = global_step + 1``):
 
@@ -243,14 +245,22 @@ def read_evals(eval_dir: Path) -> dict[str, list[dict[str, Any]]]:
     return evals
 
 
-def run_status(run: Mapping[str, Any] | None, steps_completed: int, steps_planned: int) -> str:
-    """completed | failed | timeout | incomplete | running | unknown."""
+def run_status(
+    run: Mapping[str, Any] | None, steps_completed: int, steps_planned: int, stopped: bool = False
+) -> str:
+    """completed | failed | timeout | incomplete | cancelled | running | unknown.
+
+    ``stopped``: an operator stopped the run by hand (``STOP.txt``). A launcher killed with
+    the run never writes its final status, so ``running`` then means ``cancelled``.
+    """
 
     if run is None:
         return "unknown" if steps_completed < steps_planned else "completed"
     status = run.get("status")
     if status == "timeout" or run.get("returncode") == "timeout":
         return "timeout"
+    if status == "running" and stopped:
+        return "cancelled"
     if status in ("running", "dry_run"):
         return str(status)
     returncode = run.get("returncode")
@@ -282,6 +292,8 @@ def capture(
     if n_gpus is None and spec.get("n_nodes") and spec.get("n_gpus_per_node"):
         n_gpus = int(spec["n_nodes"]) * int(spec["n_gpus_per_node"])
     revisions = run_dir / "revisions.json"
+    stop = run_dir / "STOP.txt"
+    stop_lines = stop.read_text(encoding="utf-8").splitlines() if stop.is_file() else []
     record = {
         "schema": SCHEMA,
         "run_id": spec.get("run_id", run_dir.name),
@@ -296,7 +308,8 @@ def capture(
             for key in ("n_nodes", "n_gpus_per_node", "train_tp", "train_cp", "rollout_tp",
                         "rollout_dp", "vllm_execution", "max_offpolicyness")
         },  # fmt: skip
-        "status": run_status(run, completed, planned),
+        "status": run_status(run, completed, planned, stopped=stop.is_file()),
+        "stop_note": (stop_lines[0].strip() if stop_lines else "") if stop.is_file() else None,
         "returncode": None if run is None else run.get("returncode"),
         "steps_planned": planned,
         "steps_completed": completed,

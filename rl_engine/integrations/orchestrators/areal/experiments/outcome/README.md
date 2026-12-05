@@ -17,7 +17,7 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `launcher.py`, `run_arm.py` | one run of (arm, phase, seed): AReaL config = prototype launcher + the protocol's `arm_overrides`, validated by AReaL's parser; revisions pinned; deviations (smoke, calibration) recorded |
 | `revisions.py` | AReaL / RL-Kernel / engines / model-config hashes per run, and a pins check |
 | `eval_heldout.py` | offline evaluation of the HF checkpoints with one native vLLM engine, outside the training clock |
-| `capture.py` | `run_record.json`: per-update stats, clocks, generated tokens, realized staleness, evaluations, status (failed and short runs too) |
+| `capture.py` | `run_record.json`: per-update stats, clocks, generated tokens, realized staleness, evaluations, status (failed, short and cancelled runs too) |
 | `report.py`, `figures.py` | targets, sustained time-to-target, margins, pilot decision, stability events, per-eval / per-step CSV, summary-table rows, curves |
 
 `run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
