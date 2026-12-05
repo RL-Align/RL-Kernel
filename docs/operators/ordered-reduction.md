@@ -5,8 +5,8 @@ The Triton and PyTorch entry points share two signatures. A fused kernel imports
 imports `ordered` from `rl_engine.reference.reduction`.
 
 ```python
-sum(input, axis=None, reduction_ordering=None, empty_value=None, axis_is_empty=False)
-reduce(input, axis, combine_fn, reduction_ordering=None, empty_value=None, axis_is_empty=False)
+sum(input, axis=None, reduction_ordering=None)
+reduce(input, axis, combine_fn, reduction_ordering=None)
 ```
 
 The API reduces the selected axis in the input dtype. Negative axes count from the
@@ -14,29 +14,23 @@ end and `axis=None` selects all elements in logical row-major order.
 `sum` passes its arguments to `reduce` with built-in addition. Triton's
 `ordered.add` and `ordered.mul` correspond to `torch.add` and `torch.mul`.
 
-A zero-length reduction axis requires a scalar `empty_value`. At `axis=1`,
-shape `(2, 0)` with `empty_value=7` returns `[7, 7]` in the input dtype.
-The PyTorch reference reads the tensor's shape and raises `ValueError` for a
-missing fill. Shape `(0, 3)` has zero output rows and returns shape `(0,)`.
-
-Inside a fused Triton kernel, a physical tile has positive width. If the
-logical row can be empty, pass a scalar predicate along with the tile. For
-example, a program processing one row can compute a sum of squares directly:
+Both entry points require a positive reduction-axis length. The caller handles
+logical empty rows and chooses the values for masked lanes. For example, a
+fused kernel can compute a sum of squares on a fixed-width tile.
 
 ```python
 offsets = tl.arange(0, BLOCK)  # BLOCK is at least 1
 x = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=0)
-total = ordered.sum(x * x, empty_value=7, axis_is_empty=(n_cols == 0))
+total = ordered.sum(x * x)
 ```
 
-An empty row produces 7. A row containing real zeros takes the selected
-reduction path and sums to zero. The predicate applies to the whole axis
-in this program. On a nonempty row every prepared lane participates,
-including caller-supplied padding. Call `ordered.sum(x)` for a known
-nonempty tile. A known empty axis without a fill fails Triton compilation.
-A runtime predicate also requires a fill because it can select the empty
-branch at execution time. The PyTorch reference accepts the same keyword
-when comparing padded tiles.
+When `n_cols == 0`, every lane holds zero and this sum returns zero. A caller
+that assigns 7 to a logical empty row can select `tl.where(n_cols == 0, 7.0, total)`
+in the same kernel. A row of real zeros still sums to zero.
+
+In PyTorch, reducing shape `(2, 0)` on axis 1 raises `ValueError`. The caller
+handles those two empty rows. Shape `(0, 3)` on the same axis has zero output
+rows and returns an empty tensor of shape `(0,)`.
 
 ## Adding a strategy
 

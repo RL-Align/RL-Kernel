@@ -2,6 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Check the shared API and any registered PyTorch orderings on CPU."""
 
+from inspect import signature
 from unittest.mock import Mock
 
 import pytest
@@ -10,6 +11,23 @@ import torch
 from rl_engine.reference.reduction import ordered
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [
+        ("sum", ("input", "axis", "reduction_ordering")),
+        ("reduce", ("input", "axis", "combine_fn", "reduction_ordering")),
+    ],
+)
+def test_public_signatures(name, params):
+    pytest.importorskip("triton.runtime.jit")
+    from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
+
+    reference = signature(getattr(ordered, name)).parameters
+    kernel = signature(getattr(triton_ordered, name).fn).parameters
+    assert tuple(reference) == tuple(kernel) == params
+    assert [p.default for p in reference.values()] == [p.default for p in kernel.values()]
 
 
 def test_registered_ordering(order):
@@ -63,13 +81,12 @@ def test_cancellation_row(order, dtype, magnitude, bits):
 )
 def test_nonempty_reduce(order, combine, expected):
     x = torch.tensor([[2, -3], [-4, 5], [0, 0]], dtype=torch.float32)
-    # A supplied empty value must also be ignored for the nonempty all-zero row.
-    result = ordered.reduce(x, -1, combine, reduction_ordering=order, empty_value=7)
+    result = ordered.reduce(x, -1, combine, reduction_ordering=order)
     torch.testing.assert_close(result, x.new_tensor(expected), rtol=0, atol=0)
 
 
 def test_invalid_combiner():
-    x = torch.empty(2, 0)
+    x = torch.ones(2, 1)
     with pytest.raises(TypeError, match="combine_fn"):
         ordered.reduce(x, 1, None)
 
@@ -99,44 +116,19 @@ def test_column_seeds_and_scalar():
         ordered.sum(x, reduction_ordering="UNKNOWN")
 
 
-@pytest.mark.parametrize("combine", [None, torch.add, torch.mul, torch.sub])
-def test_empty_axis(combine):
-    def run(x, axis, **kwargs):
-        if combine is None:
-            return ordered.sum(x, axis, **kwargs)
-        return ordered.reduce(x, axis, combine, **kwargs)
-
-    for shape, axis, out_shape in [
-        ((2, 0), -1, (2,)),
-        ((2, 0), None, ()),
-        ((0, 0), 1, (0,)),
-        ((2, 0, 3), -2, (2, 3)),
-    ]:
-        x = torch.empty(shape, dtype=torch.int64)
-        for kwargs in ({}, {"empty_value": None}):
-            with pytest.raises(ValueError, match="empty_value"):
-                run(x, axis, **kwargs)
-        for value in (0, 2**55 + 1):
-            result = run(x, axis, empty_value=value)
-            assert result.dtype == x.dtype
-            assert torch.equal(result, torch.full(out_shape, value, dtype=x.dtype))
-    assert run(torch.empty(0, 3), 1).shape == (0,)
+@pytest.mark.parametrize(("shape", "axis"), [((2, 0), -1), ((2, 0, 3), -2), ((0, 3), None)])
+def test_zero_length_axis_is_rejected(shape, axis):
+    x = torch.empty(shape)
+    with pytest.raises(ValueError, match="nonempty reduction axis"):
+        ordered.sum(x, axis)
+    with pytest.raises(ValueError, match="nonempty reduction axis"):
+        ordered.reduce(x, axis, torch.sub)
 
 
-def test_masked_tile_uses_the_empty_axis_rule():
-    x = torch.ones(2, 1, requires_grad=True)
-    with pytest.raises(ValueError, match="empty_value"):
-        ordered.sum(x, axis=1, axis_is_empty=True)
-    result = ordered.reduce(x, 1, torch.sub, empty_value=-0.0, axis_is_empty=True)
-    assert result.shape == (2,) and result.signbit().all()
-    result.sum().backward()
-    assert torch.equal(x.grad, torch.zeros_like(x))
-
-
-def test_empty_gradient_and_fill_sign():
-    x = torch.empty(2, 0, requires_grad=True)
-    result = ordered.sum(x, 1, empty_value=-0.0)
-    assert result.signbit().all()
+def test_empty_batch_with_nonempty_axis():
+    x = torch.empty(0, 3, requires_grad=True)
+    result = ordered.sum(x, axis=1)
+    assert result.shape == (0,) and result.dtype == x.dtype
     result.sum().backward()
     assert x.grad is not None and x.grad.shape == x.shape
 

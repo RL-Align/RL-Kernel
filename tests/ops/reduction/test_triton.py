@@ -35,6 +35,19 @@ if torch.cuda.is_available():
         tl.store(out + 1, ordered.sum(leaf, reduction_ordering=ORDER))
         tl.store(out + 2, ordered.reduce(leaf, -1, ordered.mul, ORDER))
 
+    @triton.jit
+    def _masked_rows(x, lengths, out, ORDER: tl.constexpr):
+        row = tl.program_id(0)
+        length = tl.load(lengths + row)
+        cols = tl.arange(0, 4)
+        valid = cols < length
+        values = tl.load(x + row * 4 + cols, mask=valid, other=0)
+        total = ordered.sum(values, reduction_ordering=ORDER)
+        product = ordered.reduce(tl.where(valid, values, 1.0), 0, ordered.mul, ORDER)
+        tl.store(out + 3 * row, total)
+        tl.store(out + 3 * row + 1, product)
+        tl.store(out + 3 * row + 2, tl.where(length == 0, 7.0, total))
+
 
 pytestmark = [
     pytest.mark.ws1,
@@ -77,7 +90,17 @@ def test_computed_tile_axes(order, shape, axis):
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-def test_single_leaf_and_empty_rows(order):
+def test_fused_caller_handles_masked_lanes(order):
+    x = torch.tensor([[9, 9, 9, 9], [0, 0, 0, 0], [2, 3, 9, 9]], device="cuda", dtype=torch.float32)
+    lengths = torch.tensor([0, 4, 2], device=x.device)
+    actual = x.new_empty((3, 3))
+    _masked_rows[(3,)](x, lengths, actual, order, enable_fp_fusion=False)
+    # The same sum is zero for the empty and all-zero rows. The caller selects 7 only for the first.
+    expected = x.new_tensor([[0, 1, 7], [0, 0, 0], [5, 6, 5]])
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_single_leaf(order):
     x = torch.tensor(-0.0, device="cuda")
     actual = x.new_empty(3)
     _single_leaf[(1,)](x, actual, order, enable_fp_fusion=False)
@@ -89,10 +112,12 @@ def test_single_leaf_and_empty_rows(order):
         )
     )
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
-    empty = x.new_empty((3, 0))
-    with pytest.raises(ValueError, match="empty_value"):
+
+
+def test_benchmark_row_shape(order):
+    empty = torch.empty(3, 0, device="cuda")
+    with pytest.raises(ValueError, match="positive power-of-two width"):
         triton_rows(empty, reduction_ordering=order)
-    assert triton_rows(empty, reduction_ordering=order, empty_value=-0.0).signbit().all()
     assert triton_rows(empty.T, reduction_ordering=order).shape == (0,)
 
 
