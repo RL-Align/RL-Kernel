@@ -43,13 +43,16 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
+from rl_engine.distributed.algorithms.collectives import DeterministicCollective
 from rl_engine.distributed.algorithms.hierarchical import tree_add
 
 CONTRACT = "h3-parallel-v2"
 # Column-parallel kernels: Q/K/V keep their row's ``h3-projection-gemm-v1``; gate/up runs its row's.
-KERNELS = {"projection": g.gemm, "fixed": fx.gemm}
+# Both run on quack where it gives the same bytes (``base_gemm``, ``h3-base-gemm-v1``).
+KERNELS = {"projection": bg.projection, "fixed": bg.gemm}
 
 
 def kernel_of(name: str):
@@ -125,10 +128,39 @@ def shard_gate_up(weight: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
     ).contiguous()
 
 
+# --- The TP all-reduce --------------------------------------------------------------------------
+
+# From this size on a fixed-tree all-reduce runs as reduce-scatter + all-gather (below it the
+# one-kernel all-reduce's latency wins).
+SPLIT_ALL_REDUCE_BYTES = 4 << 20
+
+
+def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
+    """The fixed-tree all-reduce of ``t`` over the TP ranks.
+
+    On the single-node CUDA collective a large tensor whose rows split evenly over the ranks runs
+    as ``reduce_scatter`` then ``all_gather``: every element is reduced by the same tree (the
+    reduce-scatter's element ``i`` is the all-reduce's), the all-gather is an exact copy, so the
+    bytes are the all-reduce's, with each rank reading ``1 / tp`` of the peers' data instead of
+    all of it. Other collectives, and small or unevenly split tensors, call ``all_reduce``.
+    """
+
+    world = getattr(collective, "world_size", 1)
+    if (
+        isinstance(collective, DeterministicCollective)
+        and collective._backend == "cuda"
+        and t.dim() > 0
+        and t.shape[0] % world == 0
+        and t.numel() * t.element_size() >= SPLIT_ALL_REDUCE_BYTES
+    ):
+        return collective.all_gather(collective.reduce_scatter(t.contiguous()))
+    return collective.all_reduce(t)
+
+
 # --- Row-parallel linear (reduction over the sharded axis) ---------------------------------------
 
 
-def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=fx.gemm) -> torch.Tensor:
+def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) -> torch.Tensor:
     """FP32 balanced-tree sum of this rank's ``8/tp`` K-units of ``x @ w.T``.
 
     ``kernel`` is the rows' ``fixed_fp32_gemm`` for the O / down base; the LoRA ``z = x A^T`` of
@@ -166,24 +198,32 @@ class _RowParallel(torch.autograd.Function):
         partial = _units_partial(x, w, tp)
         if tp > 1:
             partial = (
-                collective.reduce_scatter(partial) if scatter else collective.all_reduce(partial)
+                collective.reduce_scatter(partial) if scatter else all_reduce(collective, partial)
             )
         return partial.to(x.dtype)
 
     @staticmethod
     def backward(ctx, grad):
-        """``dX`` from this rank's weight shard; ``dW`` sweeps every CP rank's rows."""
+        """``dX`` from this rank's weight shard; ``dW`` sweeps every CP rank's rows.
+
+        A gradient autograd does not ask for (a frozen weight) is not computed, nor are the
+        rows gathered for it; the gradients it asks for are unchanged."""
         x, w = ctx.saved_tensors
+        need_x, need_w = ctx.needs_input_grad[:2]
         if ctx.scatter:  # sequence-parallel: the rows of dY are sharded; gather them (exact)
             grad = ctx.collective.all_gather(grad.contiguous())
         grad = grad.contiguous()
-        dx = fx.gemm(grad, w)  # reduction over N: independent of the shard
+        dx = bg.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
         # reduction over tokens: with CP the rows of every CP rank, so the token sweep is the
         # unsharded one (each CP rank computes the same dW; no partial sums are merged)
-        dw = fx.gemm(
-            _cp_rows(grad, ctx.cp_shard, ctx.cp_group),
-            _cp_rows(x, ctx.cp_shard, ctx.cp_group),
-            a_t=True,
+        dw = (
+            bg.gemm(
+                _cp_rows(grad, ctx.cp_shard, ctx.cp_group),
+                _cp_rows(x, ctx.cp_shard, ctx.cp_group),
+                a_t=True,
+            )
+            if need_w
+            else None
         )
         return dx, dw, None, None, None, None, None
 
@@ -244,13 +284,18 @@ class _ColumnParallel(torch.autograd.Function):
             partial = (
                 ctx.collective.reduce_scatter(partial)
                 if ctx.gather
-                else ctx.collective.all_reduce(partial)
+                else all_reduce(ctx.collective, partial)
             )
         dx = partial.to(x.dtype)
-        rows_x = _cp_rows(full_x, ctx.cp_shard, ctx.cp_group)
+        need_w = ctx.needs_input_grad[7:]  # frozen weights: no dW, no row gathers for it
+        rows_x = _cp_rows(full_x, ctx.cp_shard, ctx.cp_group) if any(need_w) else None
         dws = tuple(
-            ctx.kernel(_cp_rows(grad, ctx.cp_shard, ctx.cp_group), rows_x, a_t=True)
-            for grad in grads
+            (
+                ctx.kernel(_cp_rows(grad, ctx.cp_shard, ctx.cp_group), rows_x, a_t=True)
+                if need
+                else None
+            )
+            for grad, need in zip(grads, need_w)
         )
         return (dx, None, None, None, None, None, None, *dws)
 
@@ -630,16 +675,16 @@ class _SeqLinear(torch.autograd.Function):
     def forward(ctx, x, w, shard, group):
         ctx.save_for_backward(x, w)
         ctx.shard, ctx.group = shard, group
-        return g.gemm(x, w, b_t=True)
+        return bg.projection(x, w, b_t=True)
 
     @staticmethod
     def backward(ctx, grad):
         x, w = ctx.saved_tensors
         grad = grad.contiguous()
-        dx = g.gemm(grad, w)
+        dx = bg.projection(grad, w)
         full_x = gather_packed(x, ctx.shard, ctx.group)
         full_g = gather_packed(grad, ctx.shard, ctx.group)
-        return dx, g.gemm(full_g, full_x, a_t=True), None, None
+        return dx, bg.projection(full_g, full_x, a_t=True), None, None
 
 
 def seq_sharded_linear(x, w, shard: SeqShard, group=None):
