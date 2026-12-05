@@ -96,7 +96,7 @@ class TritonVideoInputProjectionFP32Op(VideoInputProjectionFP32Op):
             "forward_bias": "fp32_epilogue",
             "leaf_loop_bound": "max_logical_leaf_length",
             "split_k": "fixed_128_term_dx_dw_chunks",
-            "reduction": "fixed_128_chunks_balanced_fp32_merge",
+            "reduction": "fixed_128_chunks_in_order_compensated_fp32_merge",
             "dx_dw_chunk_k": 128,
             "dx_dw_chunk_accumulation": "two_64_term_halves",
             "dx_dw_merge_tile": 64,

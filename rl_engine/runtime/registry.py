@@ -432,7 +432,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
                 "strict_observable": True,
                 "training_mode": "eager",
                 "parameter_gradient_order": "logical_key",
-                "reduction": "fixed_128_chunks_balanced_fp32_merge",
+                "reduction": "fixed_128_chunks_in_order_compensated_fp32_merge",
                 "dx_dw_tile": (128, 32, 32),
                 "dx_dw_num_warps": 4,
                 "dx_dw_register_allocation": "compiler_default",

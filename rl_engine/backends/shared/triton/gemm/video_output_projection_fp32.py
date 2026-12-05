@@ -82,7 +82,7 @@ class TritonVideoOutputProjectionFP32Op(VideoOutputProjectionFP32Op):
             "family": self.family,
             "kernel": "_det_gemm_fp32_kernel / _det_gemm_fp32_chunk_merge_kernel",
             "chunk_k": 128,
-            "reduction": "fixed_128_chunks_balanced_fp32_merge",
+            "reduction": "fixed_128_chunks_in_order_compensated_fp32_merge",
             "projection_tile": [_PROJECTION_BLOCK_M, _PROJECTION_BLOCK_N, _BLOCK_K],
             "projection_num_warps": _PROJECTION_NUM_WARPS,
             "weight_gradient": "transposed_product_when_k_gt_96",
