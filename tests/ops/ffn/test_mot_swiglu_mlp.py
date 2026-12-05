@@ -211,22 +211,24 @@ def test_operator_validation_entry():
 @pytest.mark.cuda_only
 @CUDA_BF16
 def test_swiglu_single_cast_operation_order_and_double_rounding():
-    gate = torch.tensor([[0.78515625, 0.5]], dtype=BF16, device="cuda")
-    up = torch.tensor([[1.7421875, 0.75]], dtype=BF16, device="cuda")
+    gate = torch.tensor([[0.78515625, 0.5, -15.0]], dtype=BF16, device="cuda")
+    up = torch.tensor([[1.7421875, 0.75, 1.3671875]], dtype=BF16, device="cuda")
     packed = torch.cat((gate, up), dim=-1)
     explicit = ((gate.float() * (1.0 / (1.0 + (-gate.float()).exp()))) * up.float()).to(BF16)
-    expected = torch.tensor([[0.9375, 0.2333984375]], dtype=BF16, device="cuda")
+    expected = torch.tensor(
+        [[0.9375, 0.2333984375, -6.258487701416016e-06]], dtype=BF16, device="cuda"
+    )
     if mot_swiglu_mlp_backend() != "triton":
         _assert_same_bits(_C.swiglu_packed_forward(packed), explicit)
     _assert_same_bits(explicit, expected)
     assert (F.silu(gate.float()) * up.float()).to(BF16)[0, 0].item() == 0.94140625
     assert (F.silu(gate) * up)[0, 1].item() == 0.232421875
 
-    # The first input column supplies the two gate/up pairs, and identity down
+    # The first input column supplies the three gate/up pairs, and identity down
     # weights expose the actual activation through the public operator.
-    x = torch.tensor([[1.0, 0.0]], dtype=BF16, device="cuda")
-    gate_up = torch.cat((packed.t(), torch.zeros((4, 1), dtype=BF16, device="cuda")), dim=1)
-    down = torch.eye(2, dtype=BF16, device="cuda")
+    x = torch.tensor([[1.0, 0.0, 0.0]], dtype=BF16, device="cuda")
+    gate_up = torch.cat((packed.t(), torch.zeros((6, 2), dtype=BF16, device="cuda")), dim=1)
+    down = torch.eye(3, dtype=BF16, device="cuda")
     und = torch.tensor([0], device="cuda")
     gen = und[:0]
     op = KernelRegistry().get_op("mot_swiglu_mlp", x.device)
@@ -418,8 +420,11 @@ def test_backend_switch_between_forward_and_backward_fails_closed(small_operands
     und, gen = torch.arange(3, device="cuda").split((1, 2))
     y = mot_swiglu_mlp(*operands, und, gen)
     active = mot_swiglu_mlp_backend()
-    other = "sm90" if active != "sm90" else "triton"
-    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", other)
+    if active == "triton":
+        monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
+        monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
+    else:
+        monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     with pytest.raises(RuntimeError, match="same GEMM backend|requires SM90"):
         y.sum().backward()
 
@@ -431,6 +436,7 @@ def test_non_sm90_rejects_hopper_backends(small_operands, monkeypatch, requested
     operands = tuple(tensor.cuda() for tensor in small_operands)
     und, gen = torch.arange(3, device="cuda").split((1, 2))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
     with pytest.raises(RuntimeError, match="requires SM90"):
         mot_swiglu_mlp(*operands, und, gen)
@@ -438,9 +444,19 @@ def test_non_sm90_rejects_hopper_backends(small_operands, monkeypatch, requested
 
 @pytest.mark.cuda_only
 @CUDA_BF16
-def test_explicit_triton_backend(small_operands, monkeypatch):
+def test_explicit_triton_backend_and_shared_env_isolation(small_operands, monkeypatch):
+    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
+
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
+    with pytest.raises(RuntimeError, match="RL_KERNEL_BAGEL_GEMM_BACKEND=triton"):
+        mot_swiglu_mlp_backend()
+
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     assert mot_swiglu_mlp_backend() == "triton"
+    assert det_gemm_backend() in {"sm90", "cublaslt_nosplitk"}
+
     operands = tuple(tensor.cuda().requires_grad_() for tensor in small_operands)
     und, gen = torch.arange(3, device="cuda").split((1, 2))
     y = mot_swiglu_mlp(*operands, und, gen)
@@ -452,6 +468,40 @@ def test_explicit_triton_backend(small_operands, monkeypatch):
     torch.testing.assert_close(y.double(), y_ref, atol=5e-2, rtol=2e-2)
     for lhs, rhs in zip(grads, ref_grads, strict=True):
         torch.testing.assert_close(lhs.double(), rhs, atol=1e-1, rtol=2e-2)
+
+
+@pytest.mark.cuda_only
+@CUDA_BF16
+def test_down_only_backward_telemetry_omits_unexecuted_swiglu(small_operands):
+    from rl_engine.ops.autograd.backward_runtime import (
+        reset_backward_runtime,
+        snapshot_backward_runtime,
+    )
+
+    operands = [tensor.cuda().detach() for tensor in small_operands]
+    operands[2] = operands[2].requires_grad_()
+    und, gen = torch.arange(3, device="cuda").split((1, 2))
+    y = mot_swiglu_mlp(*operands, und, gen)
+    reset_backward_runtime()
+    torch.autograd.grad(y, (operands[2],), torch.ones_like(y))
+    snap = snapshot_backward_runtime()["mot_swiglu_mlp"]
+    assert "swiglu" not in snap["kernel_id"]
+
+
+@pytest.mark.cuda_only
+@CUDA_BF16
+def test_sm90_candidate_rejects_non_sm90_and_triton(small_operands, monkeypatch):
+    args = argparse.Namespace(op="mot_swiglu_mlp", candidate="cuda-sm90", arch_key="sm90")
+    candidate = make_candidate(args)
+    operands = tuple(tensor.cuda() for tensor in small_operands)
+    und, gen = torch.arange(3, device="cuda").split((1, 2))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    with pytest.raises(RuntimeError, match="requires an NVIDIA Hopper"):
+        candidate.fn(*operands, und, gen)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (9, 0))
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
+    with pytest.raises(RuntimeError, match="refuses the Triton backend"):
+        candidate.fn(*operands, und, gen)
 
 
 @pytest.mark.cuda_only

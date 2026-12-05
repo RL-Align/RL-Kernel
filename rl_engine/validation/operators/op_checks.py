@@ -30,6 +30,7 @@ class OperatorCase:
     gold_fn: Callable[..., Any]
     grad_input_names: tuple[str, ...] = ()
     grad_output_mode: str = "unit"
+    gold_grad_dtype: torch.dtype | None = None
 
 
 @dataclass(frozen=True)
@@ -218,7 +219,9 @@ def _run_case_backward(
         raise ValueError(f"case {case.name!r} does not declare gradient inputs")
 
     candidate_inputs = _clone_inputs_for_backward(case.inputs, case.grad_input_names)
-    gold_inputs = _clone_inputs_for_backward(case.inputs, case.grad_input_names)
+    gold_inputs = _clone_inputs_for_backward(
+        case.inputs, case.grad_input_names, grad_dtype=case.gold_grad_dtype
+    )
     candidate_outputs = _flatten_tensors(_call_candidate(candidate.fn, candidate_inputs))
     gold_outputs = _flatten_tensors(case.gold_fn(**gold_inputs))
     # Candidate and gold must use the same upstream gradients; otherwise we
@@ -400,6 +403,8 @@ def _call_candidate(candidate: Callable[..., Any] | Any, inputs: Mapping[str, An
 def _clone_inputs_for_backward(
     inputs: Mapping[str, Any],
     grad_input_names: tuple[str, ...],
+    *,
+    grad_dtype: torch.dtype | None = None,
 ) -> dict[str, Any]:
     grad_names = set(grad_input_names)
     cloned: dict[str, Any] = {}
@@ -409,6 +414,8 @@ def _clone_inputs_for_backward(
             if name in grad_names:
                 if not tensor.is_floating_point():
                     raise TypeError(f"gradient input {name!r} must be floating point")
+                if grad_dtype is not None:
+                    tensor = tensor.to(dtype=grad_dtype)
                 tensor.requires_grad_(True)
             cloned[name] = tensor
         else:
@@ -584,9 +591,10 @@ def _compare_output(
             message=f"shape mismatch: candidate={tuple(candidate.shape)} gold={tuple(gold.shape)}",
         )
 
-    candidate_fp32 = candidate.float()
-    gold_fp32 = gold.float()
-    abs_error = (candidate_fp32 - gold_fp32).abs()
+    compare_dtype = torch.float64 if gold.dtype == torch.float64 else torch.float32
+    candidate_ref = candidate.to(dtype=compare_dtype)
+    gold_ref = gold.to(dtype=compare_dtype)
+    abs_error = (candidate_ref - gold_ref).abs()
     if abs_error.numel() == 0:
         max_abs_error = 0.0
         mean_abs_error = 0.0
@@ -594,7 +602,7 @@ def _compare_output(
     else:
         max_abs_error = float(abs_error.max().item())
         mean_abs_error = float(abs_error.mean().item())
-        rel_error = abs_error / gold_fp32.abs().clamp_min(1e-12)
+        rel_error = abs_error / gold_ref.abs().clamp_min(1e-12)
         max_rel_error = float(rel_error.max().item())
 
     return OutputCheck(
@@ -607,7 +615,7 @@ def _compare_output(
         max_abs_error=max_abs_error,
         mean_abs_error=mean_abs_error,
         max_rel_error=max_rel_error,
-        passed=bool(torch.allclose(candidate_fp32, gold_fp32, atol=atol, rtol=rtol)),
+        passed=bool(torch.allclose(candidate_ref, gold_ref, atol=atol, rtol=rtol)),
         judgment=judgment,
         comparison_lhs_role=comparison_lhs_role,
         comparison_rhs_role=comparison_rhs_role,

@@ -11,6 +11,7 @@ from torch.autograd.function import once_differentiable
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.cuda import libdevice
 
     _TRITON_AVAILABLE = True
 except ImportError:
@@ -25,18 +26,17 @@ from rl_engine.backends.cuda.gemm.det_gemm import (
     det_gemm_linear_weight_gradient,
 )
 from rl_engine.backends.extension import _C
-from rl_engine.backends.shared.triton.activation.swiglu import (
-    _launch_swiglu_bwd,
-    _launch_swiglu_fwd,
-)
 from rl_engine.contracts.operators.mot_swiglu_mlp import validate_mot_swiglu_mlp_inputs
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
+_BAGEL_BACKEND_ENV = "RL_KERNEL_BAGEL_GEMM_BACKEND"
+_SHARED_BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _TRITON_BACKEND = "triton"
 _TRITON_BACKEND_ID = "rlkernel.det_gemm.triton_nosplitk_cuda.v1"
 _TRITON_BLOCK_M = 64
 _TRITON_BLOCK_N = 64
 _TRITON_BLOCK_K = 32
+_TRITON_ACT_BLOCK = 1024
 
 if _TRITON_AVAILABLE:
 
@@ -78,6 +78,55 @@ if _TRITON_AVAILABLE:
         mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
         tl.store(c_ptrs, acc.to(tl.bfloat16), mask=mask)
 
+    @triton.jit(do_not_specialize=["n_elements", "width"])
+    def _swiglu_packed_fwd_triton_kernel(
+        gate_up_ptr,
+        out_ptr,
+        n_elements,
+        width,
+        BLOCK: tl.constexpr,
+    ):
+        # Match csrc/cuda/activation/activation.cu (libdevice expf + single BF16 cast).
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < n_elements
+        row = offs // width
+        col = offs - row * width
+        gate_idx = row * (2 * width) + col
+        g = tl.load(gate_up_ptr + gate_idx, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gate_up_ptr + gate_idx + width, mask=mask, other=0.0).to(tl.float32)
+        s = tl.div_rn(1.0, 1.0 + libdevice.exp(-g))
+        y = (g * s) * u
+        tl.store(out_ptr + offs, y.to(tl.bfloat16), mask=mask)
+
+    @triton.jit(do_not_specialize=["n_elements", "width"])
+    def _swiglu_packed_bwd_triton_kernel(
+        dy_ptr,
+        gate_up_ptr,
+        d_gate_ptr,
+        d_up_ptr,
+        n_elements,
+        width,
+        BLOCK: tl.constexpr,
+    ):
+        # Match csrc/cuda/activation/activation.cu::swiglu_packed_backward_kernel.
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < n_elements
+        row = offs // width
+        col = offs - row * width
+        gate_idx = row * (2 * width) + col
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(gate_up_ptr + gate_idx, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gate_up_ptr + gate_idx + width, mask=mask, other=0.0).to(tl.float32)
+        s = tl.div_rn(1.0, 1.0 + libdevice.exp(-g))
+        silu_g = g * s
+        silu_grad = s * tl.fma(g, 1.0 - s, 1.0)
+        d_up = dy * silu_g
+        d_gate = (dy * u) * silu_grad
+        tl.store(d_gate_ptr + offs, d_gate.to(tl.bfloat16), mask=mask)
+        tl.store(d_up_ptr + offs, d_up.to(tl.bfloat16), mask=mask)
+
 
 def _triton_bf16_mm(a: Tensor, b: Tensor) -> Tensor:
     m_size, k_size = a.shape
@@ -113,13 +162,24 @@ def _triton_bf16_mm(a: Tensor, b: Tensor) -> Tensor:
 
 def mot_swiglu_mlp_backend(device: torch.device | None = None) -> str:
     """Resolve the active strict GEMM backend for CUDA SM80+ without silent fallback."""
-    requested = os.getenv("RL_KERNEL_DET_GEMM_BACKEND", "auto").strip().lower()
-    requested = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}.get(requested, requested)
-    if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
-        raise RuntimeError(
-            "RL_KERNEL_DET_GEMM_BACKEND must be 'auto', 'sm90', "
-            f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
-        )
+    aliases = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}
+    bagel_raw = os.getenv(_BAGEL_BACKEND_ENV, "").strip().lower()
+    if bagel_raw:
+        requested = aliases.get(bagel_raw, bagel_raw)
+        if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
+            raise RuntimeError(
+                f"{_BAGEL_BACKEND_ENV} must be 'auto', 'sm90', "
+                f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
+            )
+    else:
+        shared_raw = os.getenv(_SHARED_BACKEND_ENV, "auto").strip().lower()
+        requested = aliases.get(shared_raw, shared_raw)
+        if requested not in {"auto", "sm90", "cublaslt_nosplitk"}:
+            raise RuntimeError(
+                f"{_SHARED_BACKEND_ENV} must be 'auto', 'sm90', or 'cublaslt_nosplitk', "
+                f"got {requested!r}; set {_BAGEL_BACKEND_ENV}=triton to select the "
+                "BAGEL SM80+ Triton backend without conflicting with shared det_gemm"
+            )
     if requested == _TRITON_BACKEND:
         return _TRITON_BACKEND
     cc_major = torch.cuda.get_device_capability(device)[0]
@@ -127,7 +187,13 @@ def mot_swiglu_mlp_backend(device: torch.device | None = None) -> str:
         return det_gemm_backend() if cc_major == 9 else _TRITON_BACKEND
     if cc_major != 9:
         raise RuntimeError(f"mot_swiglu_mlp backend {requested!r} requires SM90")
-    return det_gemm_backend()
+    shared_backend = det_gemm_backend()
+    if bagel_raw and shared_backend != requested:
+        raise RuntimeError(
+            f"{_BAGEL_BACKEND_ENV}={requested!r} conflicts with shared det_gemm backend "
+            f"{shared_backend!r}; set {_SHARED_BACKEND_ENV}={requested!r} to pin a Hopper profile"
+        )
+    return shared_backend
 
 
 def mot_swiglu_mlp_backend_id(device: torch.device | None = None) -> str:
@@ -182,15 +248,37 @@ def _weight_gradient(a: Tensor, grad: Tensor, backend: str) -> Tensor:
 
 def _swiglu_packed_forward(gate_up: Tensor, backend: str) -> Tensor:
     if backend == _TRITON_BACKEND:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return _launch_swiglu_fwd(gate, up)
+        gate_up_c = gate_up.contiguous()
+        rows, two_width = gate_up_c.shape
+        width = two_width // 2
+        out = gate_up_c.new_empty((rows, width))
+        n = out.numel()
+        if n == 0:
+            return out
+        grid = (triton.cdiv(n, _TRITON_ACT_BLOCK),)
+        _swiglu_packed_fwd_triton_kernel[grid](
+            gate_up_c, out, n, width, BLOCK=_TRITON_ACT_BLOCK
+        )
+        return out
     return _C.swiglu_packed_forward(gate_up)
 
 
 def _swiglu_packed_backward(d_act: Tensor, gate_up: Tensor, backend: str) -> tuple[Tensor, Tensor]:
     if backend == _TRITON_BACKEND:
-        gate, up = gate_up.chunk(2, dim=-1)
-        return _launch_swiglu_bwd(d_act, gate, up)
+        d_act_c = d_act.contiguous()
+        gate_up_c = gate_up.contiguous()
+        rows, two_width = gate_up_c.shape
+        width = two_width // 2
+        d_gate = d_act_c.new_empty((rows, width))
+        d_up = d_act_c.new_empty((rows, width))
+        n = d_gate.numel()
+        if n == 0:
+            return d_gate, d_up
+        grid = (triton.cdiv(n, _TRITON_ACT_BLOCK),)
+        _swiglu_packed_bwd_triton_kernel[grid](
+            d_act_c, gate_up_c, d_gate, d_up, n, width, BLOCK=_TRITON_ACT_BLOCK
+        )
+        return d_gate, d_up
     return _C.swiglu_packed_backward(d_act, gate_up)
 
 
@@ -250,6 +338,8 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                     "mot_swiglu_mlp requires the same GEMM backend in forward and backward"
                 )
             _prepare_gemm(backend)
+            gemm_ran = False
+            swiglu_ran = False
             for expert, need_gate_up, need_down in (
                 (saved[:6], need_und_gate_up, need_und_down),
                 (saved[6:], need_gen_gate_up, need_gen_down),
@@ -259,8 +349,11 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                 if indices.numel():
                     grad_expert = grad_y.index_select(0, indices).contiguous()
                     if need_down:
+                        gemm_ran = True
                         d_down_weight = _weight_gradient(act, grad_expert, backend)
                     if need_x or need_gate_up:
+                        gemm_ran = True
+                        swiglu_ran = True
                         d_act = _input_gradient(grad_expert, down_weight, backend)
                         d_gate, d_up = _swiglu_packed_backward(d_act, gate_up, backend)
                         d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
@@ -278,15 +371,19 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                     if need_down:
                         d_down_weight = torch.zeros_like(down_weight)
                 weight_grads.extend((d_gate_up_weight, d_down_weight))
-            if grad_y.shape[0]:
-                swiglu_id = (
-                    "rl_engine.backends.shared.triton.activation.swiglu"
+            parts: list[str] = []
+            if gemm_ran:
+                parts.append(mot_swiglu_mlp_backend_id(grad_y.device))
+            if swiglu_ran:
+                parts.append(
+                    "triton.swiglu_packed_backward"
                     if backend == _TRITON_BACKEND
                     else "rl_engine._C.swiglu_packed_backward"
                 )
+            if parts:
                 record_backward(
                     "mot_swiglu_mlp",
-                    kernel_id=f"{mot_swiglu_mlp_backend_id(grad_y.device)}+{swiglu_id}",
+                    kernel_id="+".join(parts),
                     impl="cuda_mot_swiglu_mlp",
                     family="cuda",
                 )
@@ -332,3 +429,21 @@ class MotSwiGLUMLPCudaOp:
 
     op_class = "reduction"
     __call__ = staticmethod(mot_swiglu_mlp)
+
+
+class MotSwiGLUMLPSm90Op:
+    """Hopper (SM90)-only validation entry point that rejects non-SM90/Triton execution."""
+
+    op_class = "reduction"
+
+    def __call__(self, x: Tensor, *args, **kwargs) -> Tensor:
+        if not x.is_cuda or torch.version.hip is not None:
+            raise ValueError("cuda-sm90 candidate requires an NVIDIA CUDA tensor")
+        if torch.cuda.get_device_capability(x.device)[0] != 9:
+            raise RuntimeError("cuda-sm90 candidate requires an NVIDIA Hopper (SM90) GPU")
+        if mot_swiglu_mlp_backend(x.device) == _TRITON_BACKEND:
+            raise RuntimeError(
+                "cuda-sm90 candidate refuses the Triton backend; "
+                "use --candidate cuda or select an SM90 GEMM backend"
+            )
+        return mot_swiglu_mlp(x, *args, **kwargs)

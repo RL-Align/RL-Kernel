@@ -37,24 +37,28 @@ Freezing an expert's weights still allows gradients to flow to its input rows.
 
 ## Strict CUDA profiles
 
-Set the same `RL_KERNEL_DET_GEMM_BACKEND` in rollout and training before
-starting either process.
+Set the same backend in rollout and training before starting either process:
+use `RL_KERNEL_DET_GEMM_BACKEND` (`sm90` or `cublaslt_nosplitk`) on Hopper, or
+`RL_KERNEL_BAGEL_GEMM_BACKEND=triton` for the SM80+ Triton profile without
+conflicting with the shared `det_gemm` resolver.
 
 | Profile | GEMM arithmetic | Supported GPUs | Startup settings |
 | --- | --- | --- | --- |
 | `sm90` | Fixed-order SM90 GEMMs with BF16 merges of FP32 K-tile accumulations at BAGEL dimensions | Hopper (SM90) | SM90-enabled RL-Kernel extension |
 | `cublaslt_nosplitk` | Full-K FP32 accumulation with BF16 output | Hopper (SM90) | `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` |
-| `triton` | Pinned 64x64x32 no-split-K FP32 accumulation with BF16 output | CUDA SM80+ (A100, Hopper+) | None (pure Triton GEMM + Triton SwiGLU, no `_C` extension required) |
+| `triton` (`rlkernel.det_gemm.triton_nosplitk_cuda.v1`) | Pinned 64x64x32 no-split-K FP32 accumulation with BF16 output | CUDA SM80+ (A100, Hopper+) | `RL_KERNEL_BAGEL_GEMM_BACKEND=triton` (or `auto` on non-SM90 SM80+ GPUs; no `_C` extension required) |
 
-In `auto` mode, Hopper selects `cublaslt_nosplitk` when its startup environment
-variables are present and `sm90` otherwise; non-SM90 SM80+ CUDA GPUs (such as
-A100) select `triton`. Explicitly requesting `sm90` or `cublaslt_nosplitk` on
-non-SM90 GPUs fails closed without falling back.
+In `auto` mode (both variables unset), Hopper selects `cublaslt_nosplitk` when
+its startup environment variables are present and `sm90` otherwise; non-SM90
+SM80+ CUDA GPUs (such as A100) select `triton`. Explicitly requesting `sm90` or
+`cublaslt_nosplitk` on non-SM90 GPUs, or setting
+`RL_KERNEL_DET_GEMM_BACKEND=triton`, fails closed without falling back.
 
 The cuBLASLt profile disables BF16 and FP16 reduced-precision reduction and
 Split-K before the first GEMM. Route selection fails closed if the required
 kernels or device are unavailable. Both the compiled packed SwiGLU kernel (SM90)
-and the Triton SwiGLU kernel (`triton`) apply this operation order:
+and the CUDA `libdevice.exp`-backed Triton SwiGLU kernel (`triton`) apply this
+operation order:
 
 ```python
 act = ((gate.float() * (1.0 / (1.0 + (-gate.float()).exp()))) * up.float()).to(torch.bfloat16)
