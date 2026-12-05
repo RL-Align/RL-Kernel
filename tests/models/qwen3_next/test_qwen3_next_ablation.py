@@ -394,3 +394,49 @@ def test_logprob_only_drift_is_attributed_to_the_head(ablation_tool):
     )
     assert summary["first_drift"]["family"] == "lm_head_logprob"
     assert summary["first_drift"]["layer"] is None
+
+
+@pytest.mark.parametrize("row", [None, "A4", "A4b"])
+def test_vllm_gdn_rows_start_new_sequences_from_zero_in_the_cache(monkeypatch, row):
+    # vLLM's own GDN core reads the cache directly and treats a one-token first chunk as a
+    # decode, so under A4/A4b the reset slots are zeroed in the cache itself; the strict
+    # path zeroes them on a copy and leaves the cache to the write-back.
+    vllm_gdn = pytest.importorskip("rl_engine.integrations.engines.rollout.vllm.qwen3_next_vllm")
+    if row is not None:
+        ablation.activate(row, engine="vllm")
+    metadata = type("Metadata", (), {"num_actual_tokens": 3})()
+    monkeypatch.setattr(
+        vllm_gdn,
+        "get_forward_context",
+        lambda: type("Context", (), {"attn_metadata": {"layer": metadata}})(),
+    )
+    reset = torch.tensor([2])
+    monkeypatch.setattr(
+        vllm_gdn,
+        "metadata_sequences",
+        lambda value, tokens: (torch.tensor([1, 2]), torch.tensor([0, 2, 3]), reset),
+    )
+    monkeypatch.setattr(vllm_gdn, "is_conv_state_dim_first", lambda: True)
+    seen = {}
+
+    def forward(module, hidden, state, indices, cu):
+        seen.update(
+            conv_is_cache=state.convolution.data_ptr() == module.kv_cache[0].data_ptr(),
+            cache_reset=module.kv_cache[1][2].abs().sum().item(),
+            state_reset=state.recurrent[2].abs().sum().item(),
+            kept=state.recurrent[1].abs().sum().item(),
+        )
+        return hidden.clone(), state
+
+    monkeypatch.setattr(vllm_gdn.TP4GDN, "forward", forward)
+    layer = type("Layer", (), {})()
+    layer.prefix = "layer"
+    layer.kv_cache = (torch.ones(4, 6, 3), torch.ones(4, 2, 2, 2))
+    hidden = torch.randn(3, 8)
+    output = torch.empty_like(hidden)
+    vllm_gdn.SharedQwenGDN._forward_into(layer, hidden, output)
+    assert seen["state_reset"] == 0 and seen["kept"] > 0
+    if row is None:
+        assert not seen["conv_is_cache"] and seen["cache_reset"] > 0
+    else:
+        assert seen["conv_is_cache"] and seen["cache_reset"] == 0

@@ -182,15 +182,25 @@ class SharedQwenGDN(QwenGatedDeltaNetAttention):
         if not is_conv_state_dim_first():
             conv = conv.transpose(-1, -2)
         recurrent = self.kv_cache[1]
-        if reset.numel():
+        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+        gdn_ablation = ablation.active("gdn_core") or ablation.active("gdn_conv")
+        if reset.numel() and gdn_ablation:
+            # vLLM's core reads and writes the cache itself, and treats a one-token first
+            # chunk (the exact scheduler's chunked prefill) as a decode that keeps the
+            # slot's old state. Start those sequences from zero in the cache, as the
+            # strict path does on its copy; the cache is overwritten after the step anyway.
+            conv.index_fill_(0, reset.long(), 0)
+            recurrent.index_fill_(0, reset.long(), 0)
+            state = GDNState(conv, recurrent)
+        elif reset.numel():
             state = GDNState(conv.clone(), recurrent.clone())
             state.convolution.index_fill_(0, reset.long(), 0)
             state.recurrent.index_fill_(0, reset.long(), 0)
         else:
             state = GDNState(conv, recurrent)
-        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
 
-        if ablation.active("gdn_core") or ablation.active("gdn_conv"):
+        if gdn_ablation:
             from rl_engine.models.qwen3_next.qwen3_next_ablation_gdn import vllm_layer
 
             with vllm_layer(self, metadata):
