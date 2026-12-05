@@ -10,6 +10,7 @@ from torch import Tensor
 from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
 
 Combine = Callable[[Tensor, Tensor], Tensor]
+_SIGNED_STORAGE = {torch.uint16: torch.int16, torch.uint32: torch.int32, torch.uint64: torch.int64}
 
 
 def _combine_prefix(left: Tensor, right: Tensor, combine: Combine) -> Tensor:
@@ -22,6 +23,11 @@ def _combine_prefix(left: Tensor, right: Tensor, combine: Combine) -> Tensor:
 
 
 def _column_fold_256(rows: Tensor, combine: Combine) -> Tensor:
+    dtype = rows.dtype
+    # Same-width signed arithmetic preserves the low bits for unsigned add/mul,
+    # for which PyTorch lacks some device kernels.
+    if dtype in _SIGNED_STORAGE and (combine is torch.add or combine is torch.mul):
+        rows = rows.view(_SIGNED_STORAGE[dtype])
     columns = rows[..., :256]
     # Built-in operations seed each column. A custom function starts at its first leaf.
     if combine is torch.add:
@@ -36,7 +42,8 @@ def _column_fold_256(rows: Tensor, combine: Combine) -> Tensor:
     for distance in (128, 64, 32, 16, 8, 4, 2, 1):
         if columns.shape[-1] > distance:
             columns = _combine_prefix(columns[..., :distance], columns[..., distance:], combine)
-    return columns[..., 0]
+    result = columns[..., 0]
+    return result.view(dtype) if rows.dtype != dtype else result
 
 
 def reduce(
@@ -67,11 +74,6 @@ def reduce(
     values = input.reshape(1) if input.ndim == 0 else input
     rows = values.reshape(-1) if axis is None else values.movedim(axis, -1)
     if order is ReductionOrdering.COLUMN_FOLD_256:
-        # PyTorch shell unsigned dtypes lack some integer kernels. Same-width signed
-        # arithmetic has identical low bits for addition and multiplication.
-        signed = {torch.uint16: torch.int16, torch.uint32: torch.int32, torch.uint64: torch.int64}
-        if rows.dtype in signed and (combine_fn is torch.add or combine_fn is torch.mul):
-            return _column_fold_256(rows.view(signed[rows.dtype]), combine_fn).view(rows.dtype)
         return _column_fold_256(rows, combine_fn)
     raise NotImplementedError(f"Missing PyTorch reduction for {order.value}")
 

@@ -92,6 +92,19 @@ def test_single_leaf_and_empty_rows(order):
     assert triton_rows(empty.T, reduction_ordering=order).shape == (0,)
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.bool, torch.int8, torch.uint16, torch.uint32, torch.uint64]
+)
+def test_integer_columns(order, dtype):
+    # The first row overflows when added or multiplied in the input storage width.
+    high = True if dtype is torch.bool else torch.iinfo(dtype).max
+    x = torch.tensor([[high, high], [1, 0]], dtype=dtype, device="cuda")
+    for operation in ("sum", "mul"):
+        actual = triton_rows(x, operation, order)
+        expected = torch_rows(x, operation, order)
+        assert actual.dtype == dtype and torch.equal(actual, expected)
+
+
 def test_backward_and_rollout(order, check_row_results):
     class ScaleRows(torch.autograd.Function):
         @staticmethod
