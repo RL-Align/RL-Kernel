@@ -508,6 +508,7 @@ def test_split_k_guard_fails_closed(monkeypatch):
 @pytest.mark.parametrize("requested", ["sm90", "cublaslt_nosplitk"])
 def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
     with pytest.raises(RuntimeError, match="requires SM90"):
         mot_routed_gemm(**_random_inputs(1, 2))
@@ -515,9 +516,20 @@ def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
 
 @pytest.mark.ws1
 @requires_cuda_bf16
-def test_explicit_triton_backend(monkeypatch):
+def test_explicit_triton_backend_and_shared_env_isolation(monkeypatch):
+    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
+
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
+    with pytest.raises(RuntimeError, match="RL_KERNEL_BAGEL_GEMM_BACKEND=triton"):
+        mot_routed_gemm_backend()
+
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     assert mot_routed_gemm_backend() == "triton"
+    # Shared det_gemm resolver stays unaffected when BAGEL uses its dedicated env var.
+    assert det_gemm_backend() in {"sm90", "cublaslt_nosplitk"}
+
     inputs = _random_inputs(2, 17, k=128, n=96)
     dy = (torch.randn((19, 96), device="cuda") / 19).to(BF16)
     actual, grads = _vjp(inputs, dy)
@@ -529,6 +541,58 @@ def test_explicit_triton_backend(monkeypatch):
         torch.testing.assert_close(
             grads[name].double(), gold_grads[name], **_tolerance("gradient_accuracy")
         )
+
+
+@pytest.mark.ws1
+@requires_cuda_bf16
+def test_bias_only_backward_telemetry_omits_unexecuted_gemm():
+    from rl_engine.ops.autograd.backward_runtime import (
+        reset_backward_runtime,
+        snapshot_backward_runtime,
+    )
+
+    x = torch.ones((3, 4), device="cuda", dtype=BF16)
+    w = torch.ones((4, 4), device="cuda", dtype=BF16)
+    b = torch.ones((4,), device="cuda", dtype=BF16, requires_grad=True)
+    idx = torch.arange(3, device="cuda")
+    y = mot_routed_gemm(x, w, w, idx, idx[:0], b, b.detach())
+    reset_backward_runtime()
+    (db,) = torch.autograd.grad(y, (b,), torch.ones_like(y))
+    assert_bitwise_equal(db, torch.full_like(b, 3.0))
+    snap = snapshot_backward_runtime()["mot_routed_gemm"]
+    assert "det_gemm" not in snap["kernel_id"]
+    assert "reduce_rows_fp32_left_fold" in snap["kernel_id"]
+
+    # Output width N=0 launches neither GEMM nor bias reduction.
+    w_empty = torch.empty((0, 4), device="cuda", dtype=BF16)
+    b_empty = torch.empty((0,), device="cuda", dtype=BF16, requires_grad=True)
+    y_empty = mot_routed_gemm(x, w_empty, w_empty, idx, idx[:0], b_empty, b_empty.detach())
+    reset_backward_runtime()
+    (db_empty,) = torch.autograd.grad(y_empty, (b_empty,), torch.empty_like(y_empty))
+    assert db_empty.shape == (0,)
+    assert "mot_routed_gemm" not in snapshot_backward_runtime()
+
+
+@pytest.mark.unit
+def test_op_checks_preserves_fp64_gold_gradient_precision():
+    from rl_engine.validation.operators.op_checks import _clone_inputs_for_backward, _compare_output
+
+    two = torch.tensor([[1.0], [1.0 / 256.0]], dtype=BF16)
+    args = {
+        "x": torch.ones((1, 1), dtype=BF16),
+        "und_weight": torch.zeros_like(two),
+        "gen_weight": two,
+        "und_indices": torch.empty(0, dtype=torch.int64),
+        "gen_indices": torch.tensor([0], dtype=torch.int64),
+    }
+    gold_inputs = _clone_inputs_for_backward(args, ("x",), grad_dtype=torch.float64)
+    y = MotRoutedGemmReferenceOp()(**gold_inputs)
+    (dx,) = torch.autograd.grad(y, (gold_inputs["x"],), torch.ones_like(y))
+    assert dx.dtype == torch.float64
+    assert dx.item() == 1.00390625
+    bad = torch.full_like(args["x"], 0.8828125)
+    verdict = _compare_output(bad, dx, output_index=0, atol=0.1, rtol=0.02)
+    assert not verdict.passed
 
 
 @pytest.mark.unit

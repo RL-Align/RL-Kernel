@@ -26,20 +26,24 @@ scattering. Callers may pass strided tensors.
 
 ## Backend and rounding
 
-Pin `RL_KERNEL_DET_GEMM_BACKEND` to the same value in rollout and training.
-The operator supports two Hopper profiles via [deterministic GEMM](det-gemm.md)
-and a self-contained Triton BF16 profile for SM80+ CUDA GPUs (including A100):
+Pin the backend to the same value in rollout and training: use
+`RL_KERNEL_DET_GEMM_BACKEND` (`sm90` or `cublaslt_nosplitk`) for Hopper
+profiles via [deterministic GEMM](det-gemm.md), or
+`RL_KERNEL_BAGEL_GEMM_BACKEND=triton` for the self-contained Triton BF16
+profile on SM80+ CUDA GPUs (including A100) without conflicting with the shared
+`det_gemm` resolver:
 
-| Environment value | Profile ID | Supported GPUs | Reduction |
+| Environment setting | Profile ID | Supported GPUs | Reduction |
 | --- | --- | --- | --- |
-| `sm90` | `rlkernel.det_gemm.sm90.v1` | Hopper (SM90) | FP32 inside K tiles with BF16 rounding across tile merges for tiled GEMMs |
-| `cublaslt_nosplitk` | `rlkernel.det_gemm.cublaslt_nosplitk.v1` | Hopper (SM90) | FP32 full-K accumulation and BF16 output |
-| `triton` | `rlkernel.det_gemm.triton_nosplitk_cuda.v1` | CUDA SM80+ (A100, Hopper+) | Pinned 64x64x32 no-split-K FP32 accumulation and BF16 output (no `_C` extension required) |
+| `RL_KERNEL_DET_GEMM_BACKEND=sm90` | `rlkernel.det_gemm.sm90.v1` | Hopper (SM90) | FP32 inside K tiles with BF16 rounding across tile merges for tiled GEMMs |
+| `RL_KERNEL_DET_GEMM_BACKEND=cublaslt_nosplitk` | `rlkernel.det_gemm.cublaslt_nosplitk.v1` | Hopper (SM90) | FP32 full-K accumulation and BF16 output |
+| `RL_KERNEL_BAGEL_GEMM_BACKEND=triton` | `rlkernel.det_gemm.triton_nosplitk_cuda.v1` | CUDA SM80+ (A100, Hopper+) | Pinned 64x64x32 no-split-K FP32 accumulation and BF16 output (no `_C` extension required) |
 
-In `auto` mode, Hopper selects `cublaslt_nosplitk` when its startup environment
-variables are set and `sm90` otherwise; non-SM90 SM80+ CUDA GPUs (such as A100)
-select `triton`. Explicitly requesting `sm90` or `cublaslt_nosplitk` on a
-non-SM90 GPU fails closed instead of falling back.
+In `auto` mode (both variables unset), Hopper selects `cublaslt_nosplitk` when
+its startup environment variables are set and `sm90` otherwise; non-SM90 SM80+
+CUDA GPUs (such as A100) select `triton`. Explicitly requesting `sm90` or
+`cublaslt_nosplitk` on a non-SM90 GPU, or setting
+`RL_KERNEL_DET_GEMM_BACKEND=triton`, fails closed instead of falling back.
 
 For cuBLASLt, set `CUBLAS_WORKSPACE_CONFIG=:16:8` and
 `CUBLASLT_WORKSPACE_SIZE=1` before starting the process. The operator sets the

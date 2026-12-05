@@ -28,6 +28,8 @@ from rl_engine.backends.extension import _C
 from rl_engine.contracts.operators.mot_routed_gemm import validate_mot_routed_gemm
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
+_BAGEL_BACKEND_ENV = "RL_KERNEL_BAGEL_GEMM_BACKEND"
+_SHARED_BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _TRITON_BACKEND = "triton"
 _TRITON_BACKEND_ID = "rlkernel.det_gemm.triton_nosplitk_cuda.v1"
 _TRITON_BLOCK_M = 64
@@ -152,13 +154,24 @@ def _triton_reduce_rows_fp32_left_fold(x: torch.Tensor) -> torch.Tensor:
 
 def mot_routed_gemm_backend(device: torch.device | None = None) -> str:
     """Resolve the active strict GEMM backend for CUDA SM80+ without silent fallback."""
-    requested = os.getenv("RL_KERNEL_DET_GEMM_BACKEND", "auto").strip().lower()
-    requested = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}.get(requested, requested)
-    if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
-        raise RuntimeError(
-            "RL_KERNEL_DET_GEMM_BACKEND must be 'auto', 'sm90', "
-            f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
-        )
+    aliases = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}
+    bagel_raw = os.getenv(_BAGEL_BACKEND_ENV, "").strip().lower()
+    if bagel_raw:
+        requested = aliases.get(bagel_raw, bagel_raw)
+        if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
+            raise RuntimeError(
+                f"{_BAGEL_BACKEND_ENV} must be 'auto', 'sm90', "
+                f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
+            )
+    else:
+        shared_raw = os.getenv(_SHARED_BACKEND_ENV, "auto").strip().lower()
+        requested = aliases.get(shared_raw, shared_raw)
+        if requested not in {"auto", "sm90", "cublaslt_nosplitk"}:
+            raise RuntimeError(
+                f"{_SHARED_BACKEND_ENV} must be 'auto', 'sm90', or 'cublaslt_nosplitk', "
+                f"got {requested!r}; set {_BAGEL_BACKEND_ENV}=triton to select the "
+                "BAGEL SM80+ Triton backend without conflicting with shared det_gemm"
+            )
     if requested == _TRITON_BACKEND:
         return _TRITON_BACKEND
     cc_major = torch.cuda.get_device_capability(device)[0]
@@ -166,7 +179,13 @@ def mot_routed_gemm_backend(device: torch.device | None = None) -> str:
         return det_gemm_backend() if cc_major == 9 else _TRITON_BACKEND
     if cc_major != 9:
         raise RuntimeError(f"mot_routed_gemm backend {requested!r} requires SM90")
-    return det_gemm_backend()
+    shared_backend = det_gemm_backend()
+    if bagel_raw and shared_backend != requested:
+        raise RuntimeError(
+            f"{_BAGEL_BACKEND_ENV}={requested!r} conflicts with shared det_gemm backend "
+            f"{shared_backend!r}; set {_SHARED_BACKEND_ENV}={requested!r} to pin a Hopper profile"
+        )
+    return shared_backend
 
 
 def mot_routed_gemm_backend_id(device: torch.device | None = None) -> str:
@@ -229,7 +248,7 @@ def _project(rows, weight, bias, backend: str):
 
 
 def _bias_gradient(grad, bias, backend: str):
-    if grad.shape[0]:
+    if grad.numel():
         if backend == _TRITON_BACKEND:
             return _triton_reduce_rows_fp32_left_fold(grad).to(bias.dtype)
         return _C.reduce_rows_fp32_left_fold(grad.float()).to(bias.dtype)
@@ -271,23 +290,58 @@ class _MotRoutedGemmFn(torch.autograd.Function):
             grad_y = grad_y.to(x_gen.dtype).contiguous()
             g_und = grad_y.index_select(0, und).contiguous()
             g_gen = grad_y.index_select(0, gen).contiguous()
-            duw = _weight_gradient(x_und, g_und, ctx.backend) if need_uw else None
-            dgw = _weight_gradient(x_gen, g_gen, ctx.backend) if need_gw else None
-            dub = _bias_gradient(g_und, ub, ctx.backend) if need_ub else None
-            dgb = _bias_gradient(g_gen, gb, ctx.backend) if need_gb else None
-            dx_und = _input_gradient(g_und, uw, ctx.backend) if need_x else None
-            dx_gen = _input_gradient(g_gen, gw, ctx.backend) if need_x else None
+            gemm_ran = False
+            bias_ran = False
+            if need_uw:
+                if x_und.numel() and g_und.numel():
+                    gemm_ran = True
+                duw = _weight_gradient(x_und, g_und, ctx.backend)
+            else:
+                duw = None
+            if need_gw:
+                if x_gen.numel() and g_gen.numel():
+                    gemm_ran = True
+                dgw = _weight_gradient(x_gen, g_gen, ctx.backend)
+            else:
+                dgw = None
+            if need_ub:
+                if g_und.numel():
+                    bias_ran = True
+                dub = _bias_gradient(g_und, ub, ctx.backend)
+            else:
+                dub = None
+            if need_gb:
+                if g_gen.numel():
+                    bias_ran = True
+                dgb = _bias_gradient(g_gen, gb, ctx.backend)
+            else:
+                dgb = None
+            if need_x:
+                if (g_und.numel() and uw.numel()) or (g_gen.numel() and gw.numel()):
+                    gemm_ran = True
+                dx_und = _input_gradient(g_und, uw, ctx.backend)
+                dx_gen = _input_gradient(g_gen, gw, ctx.backend)
+            else:
+                dx_und = dx_gen = None
 
             da = db = None
             if hidden is not None and (need_x or need_a or need_b):
                 g_delta = (g_gen.float() * float(ctx.scale)).to(x_gen.dtype)
                 if need_b:
+                    if hidden.numel() and g_delta.numel():
+                        gemm_ran = True
                     db = _weight_gradient(hidden, g_delta, ctx.backend)
                 if need_x or need_a:
+                    if g_delta.numel() and b.numel():
+                        gemm_ran = True
                     g_hidden = _input_gradient(g_delta, b, ctx.backend)
                     if need_a:
+                        if x_gen.numel() and g_hidden.numel():
+                            gemm_ran = True
                         da = _weight_gradient(x_gen, g_hidden, ctx.backend)
                     if need_x:
+                        if g_hidden.numel() and a.numel():
+                            gemm_ran = True
                         dx_lora = _input_gradient(g_hidden, a, ctx.backend)
                         dx_gen = (dx_gen.float() + dx_lora.float()).to(x_gen.dtype)
             elif hidden is None:
@@ -302,16 +356,22 @@ class _MotRoutedGemmFn(torch.autograd.Function):
             if ctx.backend == "cublaslt_nosplitk":
                 _assert_split_k_disabled()
 
-            kernel_id = mot_routed_gemm_backend_id(x_gen.device)
+            parts: list[str] = []
+            if gemm_ran:
+                parts.append(mot_routed_gemm_backend_id(x_gen.device))
+            if bias_ran:
+                if ctx.backend == _TRITON_BACKEND:
+                    parts.append("triton.reduce_rows_fp32_left_fold")
+                else:
+                    parts.append("rl_engine._C.reduce_rows_fp32_left_fold")
 
-        if (need_ub and und.numel()) or (need_gb and gen.numel()):
-            if ctx.backend == _TRITON_BACKEND:
-                kernel_id += "+triton.reduce_rows_fp32_left_fold"
-            else:
-                kernel_id += "+rl_engine._C.reduce_rows_fp32_left_fold"
-        record_backward(
-            "mot_routed_gemm", kernel_id=kernel_id, impl="cuda_mot_routed_gemm", family="cuda"
-        )
+        if parts:
+            record_backward(
+                "mot_routed_gemm",
+                kernel_id="+".join(parts),
+                impl="cuda_mot_routed_gemm",
+                family="cuda",
+            )
         return dx, duw, dgw, None, None, dub, dgb, da, db, None, None
 
 

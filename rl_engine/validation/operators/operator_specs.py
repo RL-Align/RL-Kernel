@@ -23,6 +23,7 @@ class OperatorSpec:
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
     grad_output_mode: str = "unit"
+    gold_grad_dtype: torch.dtype | None = None
 
 
 def _load_object(path: str) -> Any:
@@ -209,6 +210,7 @@ OP_SPECS = {
         },
         grad_input_names=("x", "und_weight", "gen_weight", "und_bias", "gen_bias"),
         grad_output_mode="token_mean",
+        gold_grad_dtype=torch.float64,
     ),
     "rope": OperatorSpec(
         name="rope",
@@ -379,6 +381,7 @@ def make_operator_case(
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
         grad_output_mode=spec.grad_output_mode,
+        gold_grad_dtype=spec.gold_grad_dtype,
     )
 
 

@@ -120,6 +120,7 @@ def main():
         # Measure the native baseline before strict initialization can set process BLAS flags.
         env = os.environ.copy()
         for variable in (
+            "RL_KERNEL_BAGEL_GEMM_BACKEND",
             "RL_KERNEL_DET_GEMM_BACKEND",
             "CUBLAS_WORKSPACE_CONFIG",
             "CUBLASLT_WORKSPACE_SIZE",
