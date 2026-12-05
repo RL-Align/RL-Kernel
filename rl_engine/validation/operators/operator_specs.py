@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -306,17 +306,6 @@ OP_SPECS = {
 }
 
 
-def _comparison_output(op_name: str, run: Any) -> Any:
-    if op_name != "bagel_flow_sde_step_logp":
-        return run
-
-    def logp(**inputs) -> torch.Tensor:
-        # The sampled action is detached. The generic VJP check needs logp only.
-        return run(**inputs)[1]
-
-    return logp
-
-
 class GtestPackOp:
     """gtest view of NativePackOp: compare the packed rows, not cu_seqlens."""
 
@@ -385,9 +374,23 @@ def make_operator_case(
         op_class=spec.op_class,
         dtype=dtype,
         inputs=make_operator_inputs(args.op, args, dtype, device),
-        gold_fn=_comparison_output(args.op, gold_fn),
+        gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
     )
+
+
+def make_operator_cases(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> list[OperatorCase]:
+    case = make_operator_case(args, dtype, device)
+    if args.op != "bagel_flow_sde_step_logp":
+        return [case]
+    inputs = dict(case.inputs)
+    batch, tokens, _ = inputs["sample"].shape
+    # A fixed recorded action lets gold and candidate score the same observation.
+    inputs["observed_next"] = inputs.pop("noise")
+    inputs["valid_tokens"] = tuple(max(1, tokens - row - 1) for row in range(batch))
+    return [case, replace(case, name=f"{case.name}-padded-replay", inputs=inputs)]
 
 
 def make_candidate(args: argparse.Namespace) -> CandidateSpec:
@@ -402,7 +405,7 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
             name=f"{candidate_name}-{args.op}",
             backend=candidate_name,
             arch_key=args.arch_key,
-            fn=_comparison_output(args.op, candidate_op),
+            fn=candidate_op,
         )
 
     supported = sorted([*spec.candidate_paths, "native"])

@@ -8,6 +8,8 @@ from typing import Any
 
 import torch
 
+from rl_engine.contracts.operators.bagel_flow_sde import LATENT_WIDTH, BagelSDEStep
+
 DEFAULT_HIDDEN = 4096
 DEFAULT_N_HEADS = 32
 DEFAULT_N_KV_HEADS = 8
@@ -55,7 +57,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
     batch, seq = _batch_seq(args)
     vocab = _arg_int(args, "vocab", DEFAULT_VOCAB)
     names = {
-        "bagel_flow_sde_step_logp": f"{batch}x{seq}x64",
+        "bagel_flow_sde_step_logp": f"{batch}x{seq}x{LATENT_WIDTH}",
         "rms_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
         "qk_norm": f"{batch}x{seq}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}x"
         f"{_arg_int(args, 'head_dim', DEFAULT_HEAD_DIM)}",
@@ -86,8 +88,6 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
 def _make_bagel_flow_sde_step_logp_inputs(
     args: argparse.Namespace, dtype: torch.dtype, device: torch.device
 ) -> dict[str, Any]:
-    from rl_engine.contracts.operators.bagel_flow_sde import LATENT_WIDTH, BagelSDEStep
-
     batch, seq = _batch_seq(args)
     shape = (batch, seq, LATENT_WIDTH)
     return {

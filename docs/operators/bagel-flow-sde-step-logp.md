@@ -25,9 +25,9 @@ train_logp.sum().backward()
   `valid_tokens` supplies each request's valid prefix length. Padding adds
   zero to logp and returns zero action and gradients. CUDA Graph replay
   uses the prefix lengths captured with the graph.
-- CPU uses PyTorch. NVIDIA CUDA uses the native extension with first-order
-  gradients and raises when that backend is unavailable. Use
-  `backend="pytorch"` to run the diagnostic FP32 reference on CUDA.
+- CPU uses PyTorch. On NVIDIA CUDA, `backend="auto"` requires the native extension
+  to preserve the strict arithmetic profile. Use `backend="pytorch"` to run the
+  diagnostic reference explicitly. The CUDA extension provides first-order gradients.
 
 ## Numerical contract
 
@@ -63,5 +63,6 @@ python tools/validation/operators/check_operator.py --op bagel_flow_sde_step_log
 RL_KERNEL_LOG_STREAM=stderr python -m benchmarks.operators.diffusion.benchmark_bagel_flow_sde
 ```
 
-The benchmark reports median eager latency and extra allocated VRAM for matched
-CUDA and PyTorch inputs. These are synthetic single-device operator checks.
+The operator CLI checks sampling and padded replay, including actions, logp,
+and gradients. The benchmark reports median eager latency and extra allocated
+VRAM for matched CUDA and PyTorch inputs.
