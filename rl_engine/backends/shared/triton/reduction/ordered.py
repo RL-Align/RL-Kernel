@@ -44,12 +44,25 @@ def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr, initial=None
     RANK: tl.constexpr = len(input.shape)
     if axis is None or RANK == 0:
         tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
-        values = tl.reshape(input, (input.numel,))
-        DIM: tl.constexpr = 0
+        INPUT_AXIS: tl.constexpr = 0
+        WIDTH: tl.constexpr = input.numel
+        OUTPUT_SHAPE: tl.constexpr = ()
     else:
         tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
+        INPUT_AXIS: tl.constexpr = (axis + RANK) % RANK
+        WIDTH: tl.constexpr = input.shape[INPUT_AXIS]
+        OUTPUT_SHAPE: tl.constexpr = input.shape[:INPUT_AXIS] + input.shape[INPUT_AXIS + 1 :]
+
+    if RANK == 0:
+        values = tl.expand_dims(input, 0)
+        DIM: tl.constexpr = 0
+    elif WIDTH == input.numel:
+        # Gather on a 1-D row even when its enclosing tile has singleton batch dimensions.
+        values = tl.reshape(input, (WIDTH,))
+        DIM: tl.constexpr = 0
+    else:
         values = input
-        DIM: tl.constexpr = (axis + RANK) % RANK
+        DIM: tl.constexpr = INPUT_AXIS
 
     SHAPE: tl.constexpr = values.shape[:DIM] + (1,) + values.shape[DIM + 1 :]
     indices = tl.full(SHAPE, 0, tl.int32)
@@ -63,12 +76,13 @@ def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr, initial=None
             acc = first
         START: tl.constexpr = 1
     else:
-        acc = tl.reshape(initial, SHAPE)
+        # Triton 3.4 can expand a scalar accumulator to a block before reshaping it.
+        acc = tl.reshape(tl.expand_dims(initial, 0), SHAPE)
         START: tl.constexpr = 0
     # A loop-carried dependency preserves every rounding step without unrolling long rows.
-    for index in range(START, values.shape[DIM]):
+    for index in range(START, WIDTH):
         acc = combine_fn(acc, tl.gather(values, indices + index, DIM))
-    return tl.reshape(acc, values.shape[:DIM] + values.shape[DIM + 1 :])
+    return tl.reshape(acc, OUTPUT_SHAPE)
 
 
 @triton.jit
