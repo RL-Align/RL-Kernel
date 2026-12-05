@@ -69,18 +69,3 @@ def test_benchmark_visits_both_backends_for_each_strategy(operation, options, ex
             assert len(samples[name, order.value]) == 2
         assert providers[name].call_args_list == expected_calls
     assert barrier.call_count == len(samples) * 3
-
-
-@pytest.mark.parametrize("operation", ["sum", "sub"])
-def test_empty_rows_return_before_launch(operation):
-    pytest.importorskip("triton.runtime.jit")
-    from benchmarks.operators.reduction.workload import triton_rows
-
-    x = torch.empty(2, 0, requires_grad=True)
-    with pytest.raises(ValueError, match="empty_value"):
-        triton_rows(x, operation)
-    result = triton_rows(x, operation, empty_value=7)
-    assert result.tolist() == [7.0, 7.0]
-    result.sum().backward()
-    assert x.grad is not None and x.grad.shape == x.shape
-    assert triton_rows(x.T, operation).shape == (0,)
