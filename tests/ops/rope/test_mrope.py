@@ -25,6 +25,7 @@ from rl_engine.reference.rope.mrope import (
     QWEN4_ROTARY_DIM,
     QWEN4_THETA,
     NativeMRoPEOp,
+    _make_axis_indices,
     _should_bypass_tensor_cache,
     build_mrope_cos_sin_cache,
     interleave_mrope_axes,
@@ -61,7 +62,7 @@ def _assert_bitwise_equal(got: torch.Tensor, want: torch.Tensor, label: str = ""
     )
 
 
-def _independent_vllm_interleaved_mrope_ref(
+def _vllm_interleaved_mrope_ref(
     x: torch.Tensor,
     positions_3d: torch.Tensor,
     *,
@@ -69,8 +70,10 @@ def _independent_vllm_interleaved_mrope_ref(
     theta: float = QWEN4_THETA,
     mrope_section: tuple[int, int, int] = QWEN4_MROPE_SECTION,
 ) -> torch.Tensor:
-    """Independent reference mirroring vLLM MRotaryEmbedding + apply_interleaved_rope.
+    """Reference mirroring vLLM MRotaryEmbedding + apply_interleaved_rope.
 
+    The axis masks are copied from vLLM, so the hardcoded layouts in
+    test_interleave_pattern_matches_hardcoded_layout check the rule itself.
     Expects token-major x [T, H, D] and positions_3d [3, T].
     """
     half = rotary_dim // 2
@@ -106,27 +109,33 @@ def _make_vision_positions_3d(batch: int, seq: int, device: torch.device) -> tor
 
 
 class TestNativeMRoPEGolden:
-    def test_interleave_pattern_qwen4_section(self):
-        # Marker values 0, 1, 2 for T, H, W axes.
+    @pytest.mark.parametrize(
+        "section, expected",
+        [
+            ((11, 11, 10), [0, 1, 2] * 10 + [0, 1]),
+            # [13, 10, 9] puts the H bound (30) and the W bound (27) inside half = 32, so
+            # an off-by-one in either bound changes the layout. In [11, 11, 10] the H
+            # bound (33) is past the end.
+            ((13, 10, 9), [0, 1, 2] * 9 + [0, 1, 0, 0, 0]),
+        ],
+    )
+    def test_interleave_pattern_matches_hardcoded_layout(self, section, expected):
+        # Marker values 0, 1, 2 for T, H, W axes. The exported helper and the table
+        # the operator uses implement the rule separately, so check both.
         axes = torch.tensor([0, 1, 2], dtype=torch.int64).view(3, 1, 1).expand(3, 1, 32)
-        got = interleave_mrope_axes(axes, QWEN4_MROPE_SECTION, interleaved=True)[0].tolist()
-        assert len(got) == 32
-        assert got.count(0) == 11
-        assert got.count(1) == 11
-        assert got.count(2) == 10
-        # Exact [T, H, W, ..., T, H] interleaving for [11, 11, 10].
-        expected = [0, 1, 2] * 10 + [0, 1]
-        assert got == expected
+        assert interleave_mrope_axes(axes, section, interleaved=True)[0].tolist() == expected
+        assert _make_axis_indices(section, True, torch.device("cpu")).tolist() == expected
 
+    @pytest.mark.parametrize("section", [QWEN4_MROPE_SECTION, (13, 10, 9)])
     @pytest.mark.parametrize("dtype", DTYPES)
-    def test_matches_vllm_interleaved_reference_bitwise(self, dtype):
+    def test_matches_vllm_interleaved_reference_bitwise(self, dtype, section):
         gen = torch.Generator().manual_seed(42)
         x = torch.randn(19, 16, QWEN4_HEAD_DIM, generator=gen).to(dtype)
         pos = _make_vision_positions_3d(1, 19, torch.device("cpu"))[:, 0, :]
         op = NativeMRoPEOp()
-        got = op(x, pos)
-        ref = _independent_vllm_interleaved_mrope_ref(x, pos)
-        _assert_bitwise_equal(got, ref, f"cpu vllm ref {dtype}")
+        got = op(x, pos, mrope_section=section)
+        ref = _vllm_interleaved_mrope_ref(x, pos, mrope_section=section)
+        _assert_bitwise_equal(got, ref, f"cpu vllm ref {dtype} {section}")
 
     @pytest.mark.parametrize("dtype", DTYPES)
     def test_text_1d_matches_equal_3axis_positions(self, dtype):
@@ -308,7 +317,7 @@ class TestMRoPECudaCorrectness:
 
         out_4d = mrope_cuda(x_4d, pos_4d, cos_sin_cache=cache)
         out_3d = mrope_cuda(x_3d, pos_3d, cos_sin_cache=cache)
-        ref_3d = _independent_vllm_interleaved_mrope_ref(x_3d, pos_3d)
+        ref_3d = _vllm_interleaved_mrope_ref(x_3d, pos_3d)
 
         _assert_bitwise_equal(out_3d, ref_3d, f"3d vs vllm {dtype}")
         _assert_bitwise_equal(
