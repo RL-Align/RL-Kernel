@@ -195,11 +195,6 @@ def _make_inv_freq(half: int, theta: float, dev: torch.device) -> Tensor:
     return 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32, device=dev) / half))
 
 
-def _make_col_indices(half: int, dev: torch.device) -> tuple[Tensor, Tensor]:
-    col_cos = torch.arange(half, dtype=torch.long, device=dev)
-    return col_cos, col_cos + half
-
-
 # Small static geometry tables (half elements each; ~256 B for Qwen4). Clear
 # via `_cached_*.cache_clear()` if resetting a CUDA context in-process.
 @lru_cache(maxsize=64)
@@ -212,11 +207,6 @@ def _cached_axis_indices(
 @lru_cache(maxsize=64)
 def _cached_inv_freq(half: int, theta: float, device_str: str) -> Tensor:
     return _make_inv_freq(half, theta, torch.device(device_str))
-
-
-@lru_cache(maxsize=64)
-def _cached_col_indices(half: int, device_str: str) -> tuple[Tensor, Tensor]:
-    return _make_col_indices(half, torch.device(device_str))
 
 
 def _build_mrope_cos_sin_validated(
@@ -233,8 +223,9 @@ def _build_mrope_cos_sin_validated(
     """Return FP32 ``(cos, sin)`` tables of shape ``[table_len, rotary_dim // 2]``.
 
     Callers validate the config and take ``is_3axis`` from ``resolve_mrope_layout``.
-    With ``cos_sin_cache``, ``positions`` must be non-negative indices below
-    ``cos_sin_cache.shape[0]``; the bound is not checked, to avoid a GPU-to-CPU sync.
+    With ``cos_sin_cache``, ``positions`` must lie in ``[0, cos_sin_cache.shape[0])``.
+    ``gather`` rejects any other value (an error on CPU, a device-side assert on CUDA);
+    the range is not checked on the host, to avoid a GPU-to-CPU sync.
     """
     half = rotary_dim // 2
     dev = positions.device if device is None else device
@@ -265,24 +256,19 @@ def _build_mrope_cos_sin_validated(
                 if bypass_cache
                 else _cached_axis_indices(section, interleaved, dev_key)
             )
-            col_cos, col_sin = (
-                _make_col_indices(half, resolved_dev)
-                if bypass_cache
-                else _cached_col_indices(half, dev_key)
-            )
             sel_pos = (
                 pos_dev.reshape(3, -1)
                 .index_select(0, axis_idx)
                 .transpose(0, 1)
                 .to(dtype=torch.long)
             )
-            return (
-                cos_sin_cache[sel_pos, col_cos].contiguous(),
-                cos_sin_cache[sel_pos, col_sin].contiguous(),
-            )
-        cos_sin = cos_sin_cache[pos_dev.reshape(-1).to(dtype=torch.long)]
-        cos, sin = cos_sin.chunk(2, dim=-1)
-        return cos.contiguous(), sin.contiguous()
+        else:
+            sel_pos = pos_dev.reshape(-1, 1).to(dtype=torch.long).expand(-1, half)
+        # gather, unlike advanced indexing, rejects -1 instead of wrapping to the last row.
+        return (
+            cos_sin_cache[:, :half].gather(0, sel_pos).contiguous(),
+            cos_sin_cache[:, half:].gather(0, sel_pos).contiguous(),
+        )
 
     inv_freq = (
         _make_inv_freq(half, float(theta), resolved_dev)

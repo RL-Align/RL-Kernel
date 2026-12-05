@@ -157,6 +157,10 @@ class TestNativeMRoPEGolden:
         cache = build_mrope_cos_sin_cache(128)
         op = NativeMRoPEOp()
         _assert_bitwise_equal(op(x, pos), op(x, pos, cos_sin_cache=cache), "cache vs dynamic")
+        pos_1d = torch.arange(13)
+        _assert_bitwise_equal(
+            op(x, pos_1d), op(x, pos_1d, cos_sin_cache=cache), "1-D cache vs dynamic"
+        )
 
     def test_cos_sin_cache_on_another_device_is_rejected(self):
         # The cache is never copied per call, so a cache on another device must fail fast.
@@ -165,6 +169,16 @@ class TestNativeMRoPEGolden:
         cache = build_mrope_cos_sin_cache(128, device="meta")
         with pytest.raises(RuntimeError, match="not copied per call"):
             NativeMRoPEOp()(x, pos, cos_sin_cache=cache)
+
+    def test_cos_sin_cache_rejects_out_of_range_positions(self):
+        # Advanced indexing would wrap -1 to the last row; the gather must fail instead.
+        x = torch.randn(1, 2, 5, QWEN4_HEAD_DIM)
+        cache = build_mrope_cos_sin_cache(16)
+        for bad in (-1, 16):
+            pos_1d = torch.tensor([0, 1, 2, bad, 4])
+            for pos in (pos_1d, pos_1d.expand(3, 1, 5)):
+                with pytest.raises(RuntimeError, match="out of bounds"):
+                    NativeMRoPEOp()(x, pos, cos_sin_cache=cache)
 
     def test_validation_rejects_invalid_inputs(self):
         op = NativeMRoPEOp()
