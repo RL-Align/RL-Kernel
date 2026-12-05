@@ -13,13 +13,16 @@ from rl_engine.contracts.operators.bagel_flow_sde import BagelSDEStep, validate_
 
 
 def _cuda_latent(tensor: torch.Tensor, save: bool) -> torch.Tensor:
-    value = tensor.float().resolve_neg().contiguous()
+    value = tensor.resolve_neg().contiguous()
     return value.clone() if save and value.is_inference() else value
 
 
-def _device_lengths(lengths: tuple[int, ...] | None, device: torch.device) -> torch.Tensor | None:
+def _length_tensor(lengths: tuple[int, ...] | None, device: torch.device) -> torch.Tensor | None:
     if lengths is None:
         return None
+    if len(lengths) <= 8:
+        # The binding passes these lengths as kernel arguments, including in a graph.
+        return torch.tensor(lengths, dtype=torch.int32, device="cpu")
     with torch.cuda.device(device):
         if not torch.cuda.is_current_stream_capturing():
             return torch.tensor(lengths, dtype=torch.int32, device=device)
@@ -33,7 +36,9 @@ def _device_lengths(lengths: tuple[int, ...] | None, device: torch.device) -> to
 class _BagelFlowSDE(torch.autograd.Function):
     @staticmethod
     def forward(ctx, sample, velocity, data, lengths, t, next_t, eta, replay):
-        action, logp = _C.bagel_flow_sde_forward(sample, velocity, data, lengths, t, next_t, eta, replay)
+        action, logp = _C.bagel_flow_sde_forward(
+            sample, velocity, data, lengths, t, next_t, eta, replay
+        )
         ctx.save_for_backward(sample, velocity, action, lengths)
         ctx.params = (t, next_t, eta)
         ctx.mark_non_differentiable(action)
@@ -47,7 +52,13 @@ class _BagelFlowSDE(torch.autograd.Function):
             return (None,) * 8
         sample, velocity, action, lengths = ctx.saved_tensors
         dx, dv = _C.bagel_flow_sde_backward(
-            sample, velocity, action, grad_logp.resolve_neg().contiguous(), lengths, *ctx.params
+            sample,
+            velocity,
+            action,
+            grad_logp.resolve_neg().contiguous(),
+            lengths,
+            *ctx.params,
+            *ctx.needs_input_grad[:2],
         )
         return (dx, dv) + (None,) * 6
 
@@ -60,7 +71,9 @@ class BagelFlowSDECUDA:
 
     def __init__(self) -> None:
         if not hasattr(_C, "bagel_flow_sde_forward"):
-            raise RuntimeError("BAGEL SDE requires the NVIDIA CUDA extension with fast math disabled")
+            raise RuntimeError(
+                "BAGEL SDE requires the NVIDIA CUDA extension with fast math disabled"
+            )
 
     def __call__(
         self,
@@ -81,7 +94,7 @@ class BagelFlowSDECUDA:
             _cuda_latent(sample, needs_grad),
             _cuda_latent(velocity, needs_grad),
             data.resolve_neg().contiguous(),
-            _device_lengths(lengths, sample.device),
+            _length_tensor(lengths, sample.device),
             step.timestep,
             step.next_timestep,
             step.noise_level,

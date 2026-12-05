@@ -103,6 +103,8 @@ class TestBAGELCUDA:
     @pytest.mark.parametrize("tokens", [7, 17])
     def test_padding_and_batch_position_preserve_bits(self, tokens):
         sample, velocity, noise = _cuda_latents(1, tokens)
+        # An offset view exercises the unaligned loads with the same reduction order.
+        noise = torch.cat((noise.new_zeros(1), noise.flatten()))[1:].view_as(noise)
         sample.requires_grad_()
         velocity.requires_grad_()
         action, logp = bagel_flow_sde_step_logp(sample, velocity, REPLAY_STEP, noise=noise)
@@ -128,13 +130,13 @@ class TestBAGELCUDA:
 
     def test_inference_latents_can_be_replayed_with_gradients(self):
         with torch.inference_mode():
-            sample, velocity, noise = _cuda_latents(2, 17)
+            sample, velocity, noise = _cuda_latents(2, 17, torch.bfloat16)
             observed, rollout = bagel_flow_sde_step_logp(sample, velocity, REPLAY_STEP, noise=noise)
         velocity = velocity.clone().requires_grad_()
         _, logp = bagel_flow_sde_step_logp(sample, velocity, REPLAY_STEP, observed_next=observed)
         _bits_equal(logp, rollout)
         (grad,) = torch.autograd.grad(logp.sum(), velocity)
-        assert torch.isfinite(grad).all()
+        assert grad.dtype == velocity.dtype and torch.isfinite(grad).all()
 
     def test_near_zero_logp_for_full_image(self):
         schedule = bagel_shifted_schedule(50, 3.0).tolist()
@@ -149,10 +151,12 @@ class TestBAGELCUDA:
         _, golden = fp64_reference(sample, sample, step, observed_next=observed)
         torch.testing.assert_close(logp, golden.float(), atol=1e-3, rtol=5e-5)
 
-    def test_padded_graph_replay_matches_eager(self):
-        sample, velocity, noise = _cuda_latents(2, 23)
+    @pytest.mark.parametrize("batch", [2, 9])
+    def test_padded_graph_replay_matches_eager(self, batch):
+        sample, velocity, noise = _cuda_latents(batch, 23)
+        counts = tuple(17 - row for row in range(batch))
         run = partial(
-            bagel_flow_sde_step_logp, sample, velocity, REPLAY_STEP, noise=noise, valid_tokens=(17, 12)
+            bagel_flow_sde_step_logp, sample, velocity, REPLAY_STEP, noise=noise, valid_tokens=counts
         )
         run()
         graph = torch.cuda.CUDAGraph()

@@ -8,9 +8,10 @@
 std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     at::Tensor sample, at::Tensor velocity, at::Tensor data, std::optional<at::Tensor> lengths,
     float t, float next_t, float eta, bool replay);
-std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_backward(
+std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> bagel_flow_sde_backward(
     at::Tensor sample, at::Tensor velocity, at::Tensor action, at::Tensor grad_logp,
-    std::optional<at::Tensor> lengths, float t, float next_t, float eta);
+    std::optional<at::Tensor> lengths, float t, float next_t, float eta,
+    bool need_sample_grad, bool need_velocity_grad);
 #endif
 
 // Fused LogP Declarations
@@ -531,7 +532,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if defined(KERNEL_ALIGN_WITH_BAGEL_SDE)
     m.def("bagel_flow_sde_forward", &bagel_flow_sde_forward, "BAGEL SDE sample or replay");
-    m.def("bagel_flow_sde_backward", &bagel_flow_sde_backward, "BAGEL SDE logp VJP");
+    m.def("bagel_flow_sde_backward", &bagel_flow_sde_backward, "BAGEL SDE logp VJP",
+          py::arg("sample"), py::arg("velocity"), py::arg("action"), py::arg("grad_logp"),
+          py::arg("lengths"), py::arg("t"), py::arg("next_t"), py::arg("eta"),
+          py::arg("need_sample_grad") = true, py::arg("need_velocity_grad") = true);
 #endif
 
     m.def("fused_logp", &fused_logp_forward, "Fused logp forward fallback");

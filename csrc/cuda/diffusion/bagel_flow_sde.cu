@@ -8,16 +8,24 @@
 #include <cub/block/block_reduce.cuh>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <tuple>
+#include <type_traits>
 
 namespace {
 
 constexpr int kLatentWidth = 64;
 constexpr int kMaxTokens = 4096;
 constexpr int kThreads = 256;
-constexpr int kTile = kThreads * 4;
+constexpr int kBackwardThreads = 64;
+constexpr int kVectorWidth = 4;
+constexpr int kTile = kThreads * kVectorWidth;
+constexpr int kInlineLengths = 8;
+constexpr int kWarpSize = 32;
+constexpr int kMergeRows = 4;
 constexpr float kTwoPiE = 17.0794677734375f;
 constexpr float kTwoPiETail = 6.719096177221218e-7f;  // FP32 remainder of 2 * pi * e
 constexpr float kLogTwoPiE = 2.8378770664093453f;
@@ -30,6 +38,13 @@ struct StepCoefficients {
     float residual_scale;
     float unit_variance;
     float inv_unit_variance;
+};
+
+struct RequestLengths {
+    const int* device = nullptr;
+    // Four uint16 lengths per word when counts fit in launch parameters.
+    uint64_t packed[2] = {};
+    bool inline_counts = false;
 };
 
 StepCoefficients step_coefficients(float t, float next_t, float eta) {
@@ -58,7 +73,7 @@ float gaussian_log_center(float variance) {
         : std::log(variance) + kLogTwoPiE);
 }
 
-const int* check_inputs(
+RequestLengths check_inputs(
     const at::Tensor& sample, const at::Tensor& velocity, const at::Tensor& data,
     const std::optional<at::Tensor>& lengths) {
     TORCH_CHECK(sample.is_cuda() && sample.dim() == 3 && sample.size(2) == kLatentWidth &&
@@ -67,21 +82,65 @@ const int* check_inputs(
                 "expected CUDA latents [batch, tokens, 64] with at most 4096 tokens");
     for (const auto* tensor : {&sample, &velocity, &data}) {
         TORCH_CHECK(tensor->device() == sample.device() && tensor->sizes() == sample.sizes() &&
-                        tensor->scalar_type() == at::kFloat && tensor->is_contiguous(),
-                    "BAGEL SDE latents must be matching contiguous CUDA FP32 tensors");
+                        tensor->is_contiguous(),
+                    "BAGEL SDE latents must be matching contiguous CUDA tensors");
     }
     if (!lengths) {
-        return nullptr;
+        return {};
     }
-    TORCH_CHECK(lengths->device() == sample.device() && lengths->scalar_type() == at::kInt &&
-                    lengths->is_contiguous() && lengths->dim() == 1 &&
-                    lengths->size(0) == sample.size(0),
-                "BAGEL SDE lengths must be contiguous int32 [batch] on the sample device");
-    return lengths->data_ptr<int>();
+    TORCH_CHECK(lengths->scalar_type() == at::kInt && lengths->is_contiguous() &&
+                    lengths->dim() == 1 && lengths->size(0) == sample.size(0),
+                "BAGEL SDE lengths must be contiguous int32 [batch]");
+    RequestLengths result;
+    if (lengths->device() == sample.device()) {
+        result.device = lengths->data_ptr<int>();
+    } else {
+        TORCH_CHECK(lengths->device().is_cpu() && sample.size(0) <= kInlineLengths,
+                    "BAGEL SDE CPU lengths support up to eight requests");
+        result.inline_counts = true;
+        const auto* counts = lengths->data_ptr<int>();
+        for (int row = 0; row < sample.size(0); ++row) {
+            const int count = std::max(0, std::min(counts[row], int(sample.size(1))));
+            result.packed[row / 4] |= uint64_t(count) << (16 * (row % 4));
+        }
+    }
+    return result;
 }
 
-__device__ __forceinline__ int valid_elements(const int* lengths, int row, int width) {
-    return lengths == nullptr ? width : max(0, min(lengths[row], width / kLatentWidth)) * kLatentWidth;
+template <typename Launch>
+void dispatch_latent(const at::Tensor& tensor, Launch launch) {
+    switch (tensor.scalar_type()) {
+        case at::kFloat: return launch(tensor.data_ptr<float>());
+        case at::kHalf: return launch(tensor.data_ptr<at::Half>());
+        case at::kBFloat16: return launch(tensor.data_ptr<at::BFloat16>());
+        default: TORCH_CHECK(false, "BAGEL SDE latents must be FP32, FP16, or BF16");
+    }
+}
+
+template <typename T>
+struct alignas(sizeof(T) * kVectorWidth) Vector4 {
+    T values[kVectorWidth];
+};
+
+bool aligned_io(const void* x, const void* v, const void* data) {
+    const auto addresses = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(v) |
+                           reinterpret_cast<uintptr_t>(data);
+    return addresses % alignof(Vector4<float>) == 0;
+}
+
+template <typename T>
+__device__ __forceinline__ Vector4<T> load4(const T* ptr, bool aligned) {
+    if (aligned) return *reinterpret_cast<const Vector4<T>*>(ptr);
+    return {{ptr[0], ptr[1], ptr[2], ptr[3]}};
+}
+
+__device__ __forceinline__ int valid_elements(const RequestLengths& lengths, int row, int width) {
+    if (lengths.inline_counts) {
+        const uint64_t counts = row < 4 ? lengths.packed[0] : lengths.packed[1];
+        return int((counts >> (16 * (row % 4))) & 0xffff) * kLatentWidth;
+    }
+    return lengths.device == nullptr ? width
+        : max(0, min(lengths.device[row], width / kLatentWidth)) * kLatentWidth;
 }
 
 struct RequestTile {
@@ -91,10 +150,12 @@ struct RequestTile {
     int valid;
 };
 
-__device__ __forceinline__ RequestTile request_tile(const int* lengths, int width) {
-    const int start = blockIdx.x * kTile;
-    return {static_cast<int64_t>(blockIdx.y) * width, start + int(threadIdx.x),
-            min(start + kTile, width), valid_elements(lengths, blockIdx.y, width)};
+template <int Threads>
+__device__ __forceinline__ RequestTile request_tile(const RequestLengths& lengths, int width) {
+    constexpr int tile_width = Threads * kVectorWidth;
+    const int start = blockIdx.x * tile_width;
+    return {static_cast<int64_t>(blockIdx.y) * width, start + int(threadIdx.x) * kVectorWidth,
+            min(start + tile_width, width), valid_elements(lengths, blockIdx.y, width)};
 }
 
 __device__ __forceinline__ float mean_offset(float x, float v, const StepCoefficients& step) {
@@ -113,27 +174,34 @@ __device__ __forceinline__ float finish_logp(
                      __fmul_rn(-static_cast<float>(count), log_center));
 }
 
+template <typename Sample, typename Velocity>
 __global__ void sde_forward(
-    const float* __restrict__ sample, const float* __restrict__ velocity,
-    const float* __restrict__ data, const int* __restrict__ lengths,
+    const Sample* __restrict__ sample, const Velocity* __restrict__ velocity,
+    const float* __restrict__ data, RequestLengths lengths,
     float* __restrict__ action, float* __restrict__ partials, int width,
-    StepCoefficients step, float stddev, float log_center, bool replay) {
+    StepCoefficients step, float stddev, float log_center, bool replay, bool aligned) {
     __shared__ TileReduce::TempStorage storage;
-    const auto tile = request_tile(lengths, width);
+    const auto tile = request_tile<kThreads>(lengths, width);
     float lane_sum = 0.0f;
-    for (int i = tile.first; i < tile.end; i += kThreads) {
-        const int64_t index = tile.row_offset + i;
-        if (i >= tile.valid) {
-            action[index] = 0.0f;
-            continue;
+    if (tile.first < tile.end) {
+        const int64_t index = tile.row_offset + tile.first;
+        Vector4<float> next_latent{};
+        if (tile.first < tile.valid) {
+            const auto xs = load4(sample + index, aligned);
+            const auto vs = load4(velocity + index, aligned);
+            const auto ds = load4(data + index, aligned);
+#pragma unroll
+            for (int i = 0; i < kVectorWidth; ++i) {
+                const float x = static_cast<float>(xs.values[i]);
+                const float offset = mean_offset(x, static_cast<float>(vs.values[i]), step);
+                const float next = replay ? ds.values[i]
+                    : __fadd_rn(x, __fmaf_rn(ds.values[i], stddev, offset));
+                next_latent.values[i] = next;
+                const float r = scaled_residual(next, x, offset, step);
+                lane_sum = __fadd_rn(lane_sum, __fmaf_rn(r, r, -step.unit_variance));
+            }
         }
-        const float x = sample[index];
-        const float offset = mean_offset(x, velocity[index], step);
-        const float next =
-            replay ? data[index] : __fadd_rn(x, __fmaf_rn(data[index], stddev, offset));
-        action[index] = next;
-        const float r = scaled_residual(next, x, offset, step);
-        lane_sum = __fadd_rn(lane_sum, __fmaf_rn(r, r, -step.unit_variance));
+        *reinterpret_cast<Vector4<float>*>(action + index) = next_latent;
     }
 
     const float tile_sum = TileReduce(storage).Sum(lane_sum);
@@ -145,46 +213,73 @@ __global__ void sde_forward(
 }
 
 __global__ void sum_tiles(
-    const float* __restrict__ partials, const int* __restrict__ lengths,
+    const float* __restrict__ partials, RequestLengths lengths,
     float* __restrict__ logp, int batch, int width, int tiles,
     float inv_unit_variance, float log_center) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.x * kMergeRows + threadIdx.x / kWarpSize;
     if (row >= batch) {
         return;
     }
 
+    const int lane = threadIdx.x % kWarpSize;
     const int valid = valid_elements(lengths, row, width);
     const int active_tiles = (valid + kTile - 1) / kTile;
     const auto* request = partials + static_cast<int64_t>(row) * tiles;
-    float sum = request[0];
-    for (int tile = 1; tile < active_tiles; ++tile) {
+    float sum = 0.0f;
+    for (int tile = lane; tile < active_tiles; tile += kWarpSize) {
         sum = __fadd_rn(sum, request[tile]);
     }
-    logp[row] = finish_logp(sum, valid, inv_unit_variance, log_center);
+    // Use the same tree for the request regardless of the surrounding padding.
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, offset));
+    }
+    if (lane == 0) {
+        logp[row] = finish_logp(active_tiles <= 1 ? request[0] : sum, valid,
+                                inv_unit_variance, log_center);
+    }
 }
 
+template <typename T>
+__device__ __forceinline__ void store_gradient(
+    T* output, int64_t index, const Vector4<float>& d_mean, float scale) {
+    Vector4<T> grad;
+#pragma unroll
+    for (int i = 0; i < kVectorWidth; ++i) {
+        grad.values[i] = static_cast<T>(__fmul_rn(d_mean.values[i], scale));
+    }
+    *reinterpret_cast<Vector4<T>*>(output + index) = grad;
+}
+
+template <typename Sample, typename Velocity>
 __global__ void sde_backward(
-    const float* __restrict__ sample, const float* __restrict__ velocity,
+    const Sample* __restrict__ sample, const Velocity* __restrict__ velocity,
     const float* __restrict__ action, const float* __restrict__ grad_logp,
-    const int* __restrict__ lengths, float* __restrict__ dx, float* __restrict__ dv,
-    int width, StepCoefficients step) {
-    const auto tile = request_tile(lengths, width);
+    RequestLengths lengths, Sample* __restrict__ dx, Velocity* __restrict__ dv,
+    int width, StepCoefficients step, bool aligned) {
+    const auto tile = request_tile<kBackwardThreads>(lengths, width);
+    if (tile.first >= tile.end) return;
+    const int64_t index = tile.row_offset + tile.first;
+    if (tile.first >= tile.valid) {
+        if (dx) *reinterpret_cast<Vector4<Sample>*>(dx + index) = {};
+        if (dv) *reinterpret_cast<Vector4<Velocity>*>(dv + index) = {};
+        return;
+    }
+    const auto xs = load4(sample + index, aligned);
+    const auto vs = load4(velocity + index, aligned);
+    const auto next = load4(action + index, aligned);
     const float grad_scale = __fmul_rn(
         __fmul_rn(grad_logp[blockIdx.y], step.residual_scale), step.inv_unit_variance);
-    for (int i = tile.first; i < tile.end; i += kThreads) {
-        const int64_t index = tile.row_offset + i;
-        if (i >= tile.valid) {
-            dx[index] = 0.0f;
-            dv[index] = 0.0f;
-            continue;
-        }
-        const float x = sample[index];
-        const float offset = mean_offset(x, velocity[index], step);
-        const float r = scaled_residual(action[index], x, offset, step);
-        const float d_mean = __fmul_rn(r, grad_scale);
-        dx[index] = __fmul_rn(d_mean, __fsub_rn(1.0f, step.drift));
-        dv[index] = __fmul_rn(d_mean, step.velocity_scale);
+    Vector4<float> d_mean;
+#pragma unroll
+    for (int i = 0; i < kVectorWidth; ++i) {
+        const float x = static_cast<float>(xs.values[i]);
+        const float offset = mean_offset(x, static_cast<float>(vs.values[i]), step);
+        const float r = scaled_residual(next.values[i], x, offset, step);
+        d_mean.values[i] = __fmul_rn(r, grad_scale);
     }
+    if (dx) store_gradient(dx, index, d_mean, __fsub_rn(1.0f, step.drift));
+    if (dv) store_gradient(dv, index, d_mean, step.velocity_scale);
 }
 
 }  // namespace
@@ -192,7 +287,7 @@ __global__ void sde_backward(
 std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     at::Tensor sample, at::Tensor velocity, at::Tensor data, std::optional<at::Tensor> lengths,
     float t, float next_t, float eta, bool replay) {
-    const int* counts = check_inputs(sample, velocity, data, lengths);
+    const auto counts = check_inputs(sample, velocity, data, lengths);
     const auto step = step_coefficients(t, next_t, eta);
     const float log_center = gaussian_log_center(step.variance);
     const float stddev = replay ? 0.0f : std::sqrt(step.variance);
@@ -201,16 +296,23 @@ std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     const int batch = sample.size(0);
     const int width = sample.size(1) * kLatentWidth;
     const int tiles = (width + kTile - 1) / kTile;
-    auto action = at::empty_like(sample);
-    auto logp = at::empty({batch}, sample.options());
-    auto partials = tiles == 1 ? logp : at::empty({batch, tiles}, sample.options());
-    sde_forward<<<dim3(tiles, batch), kThreads, 0, stream>>>(
-        sample.data_ptr<float>(), velocity.data_ptr<float>(), data.data_ptr<float>(), counts,
-        action.data_ptr<float>(), partials.data_ptr<float>(), width, step, stddev, log_center, replay);
+    const auto options = sample.options().dtype(at::kFloat);
+    auto action = at::empty(sample.sizes(), options);
+    auto logp = at::empty({batch}, options);
+    auto partials = tiles == 1 ? logp : at::empty({batch, tiles}, options);
+    const auto* input = data.data_ptr<float>();
+    const bool aligned = aligned_io(sample.data_ptr(), velocity.data_ptr(), input);
+    dispatch_latent(sample, [&](auto* x) {
+        dispatch_latent(velocity, [&](auto* v) {
+            sde_forward<<<dim3(tiles, batch), kThreads, 0, stream>>>(
+                x, v, input, counts, action.data_ptr<float>(), partials.data_ptr<float>(),
+                width, step, stddev, log_center, replay, aligned);
+        });
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if (tiles > 1) {
-        sum_tiles<<<(batch + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        sum_tiles<<<(batch + kMergeRows - 1) / kMergeRows, kMergeRows * kWarpSize, 0, stream>>>(
             partials.data_ptr<float>(), counts, logp.data_ptr<float>(), batch, width, tiles,
             step.inv_unit_variance, log_center);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -218,10 +320,11 @@ std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_forward(
     return {action, logp};
 }
 
-std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_backward(
+std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>> bagel_flow_sde_backward(
     at::Tensor sample, at::Tensor velocity, at::Tensor action, at::Tensor grad_logp,
-    std::optional<at::Tensor> lengths, float t, float next_t, float eta) {
-    const int* counts = check_inputs(sample, velocity, action, lengths);
+    std::optional<at::Tensor> lengths, float t, float next_t, float eta,
+    bool need_sample_grad, bool need_velocity_grad) {
+    const auto counts = check_inputs(sample, velocity, action, lengths);
     const auto step = step_coefficients(t, next_t, eta);
     const int batch = sample.size(0);
     TORCH_CHECK(grad_logp.device() == sample.device() && grad_logp.scalar_type() == at::kFloat &&
@@ -231,12 +334,23 @@ std::tuple<at::Tensor, at::Tensor> bagel_flow_sde_backward(
     const c10::cuda::CUDAGuard guard(sample.device());
     const auto stream = at::cuda::getCurrentCUDAStream();
     const int width = sample.size(1) * kLatentWidth;
-    const dim3 grid((width + kTile - 1) / kTile, batch);
-    auto dx = at::empty_like(sample);
-    auto dv = at::empty_like(velocity);
-    sde_backward<<<grid, kThreads, 0, stream>>>(
-        sample.data_ptr<float>(), velocity.data_ptr<float>(), action.data_ptr<float>(),
-        grad_logp.data_ptr<float>(), counts, dx.data_ptr<float>(), dv.data_ptr<float>(), width, step);
+    constexpr int tile_width = kBackwardThreads * kVectorWidth;
+    const dim3 grid((width + tile_width - 1) / tile_width, batch);
+    auto dx = need_sample_grad ? std::make_optional(at::empty_like(sample)) : std::nullopt;
+    auto dv = need_velocity_grad ? std::make_optional(at::empty_like(velocity)) : std::nullopt;
+    if (!dx && !dv) return {};
+    const auto* observed = action.data_ptr<float>();
+    const bool aligned = aligned_io(sample.data_ptr(), velocity.data_ptr(), observed);
+    dispatch_latent(sample, [&](auto* x) {
+        using Sample = std::remove_pointer_t<decltype(x)>;
+        dispatch_latent(velocity, [&](auto* v) {
+            using Velocity = std::remove_pointer_t<decltype(v)>;
+            sde_backward<<<grid, kBackwardThreads, 0, stream>>>(
+                x, v, observed, grad_logp.data_ptr<float>(), counts,
+                dx ? dx->data_ptr<Sample>() : nullptr, dv ? dv->data_ptr<Velocity>() : nullptr,
+                width, step, aligned);
+        });
+    });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {dx, dv};
 }

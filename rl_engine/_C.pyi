@@ -22,7 +22,9 @@ def bagel_flow_sde_backward(
     t: float,
     next_t: float,
     eta: float,
-) -> tuple[torch.Tensor, torch.Tensor]: ...
+    need_sample_grad: bool = True,
+    need_velocity_grad: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]: ...
 def deterministic_collective_ipc_meta(
     tensor: torch.Tensor,
 ) -> tuple[list[int], int]: ...

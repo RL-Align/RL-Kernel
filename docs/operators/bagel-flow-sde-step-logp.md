@@ -42,9 +42,11 @@ element_logp = -0.5 * (residual**2 / variance + log(2*pi*variance))
 ```
 
 CUDA sums power-of-two-scaled centered squares in fixed 1024-element FP32 tiles
-and applies the normalizer once per request. The first-order VJP differentiates
-the latent and velocity with the action fixed. Tests compare against FP64 and
-check bitwise replay and batch/padding invariance on SM120.
+and merges their partials in a fixed warp reduction before applying the normalizer.
+Aligned I/O uses four-element vectors. CUDA converts BF16 and FP16 inputs in the
+kernel and writes only requested gradients in their input dtypes. The first-order
+VJP holds the action fixed. Tests compare against FP64 and check bitwise replay
+and batch/padding invariance on SM120.
 
 ## Reproduce
 
