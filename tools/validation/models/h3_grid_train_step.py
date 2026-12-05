@@ -143,7 +143,7 @@ def _schedule(actor, opt, args, cut, inject=None, schedule="serial") -> list[dic
             schedule=schedule,
         )
         losses = [float(loss) for loss in results]
-        if inject is not None and step == 0 and actor.rank == inject[1]:
+        if inject is not None and step == 0 and dist.get_rank() == inject[1]:
             g = actor.parameters()[actor.names.index(inject[0])].grad.view(-1)
             g[0] = g[0] * 1.0078125 + 2.0**-20
         actor.finish_grads()
@@ -180,7 +180,7 @@ def _inject_target(actor, spec: str, device) -> tuple[str, int]:
     """
 
     name, at = spec.rsplit(":", 1)
-    held = torch.tensor([int(actor.rank != int(at) or name in actor.names)], device=device)
+    held = torch.tensor([int(dist.get_rank() != int(at) or name in actor.names)], device=device)
     dist.all_reduce(held, op=dist.ReduceOp.MIN)
     if not held.item():
         raise SystemExit(f"--inject: rank {at} holds no LoRA tensor {name!r}")
