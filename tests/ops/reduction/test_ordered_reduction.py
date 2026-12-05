@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
 from rl_engine.reference.reduction import ordered
 
 pytestmark = pytest.mark.unit
@@ -80,7 +81,7 @@ def test_cancellation_row(order, dtype, magnitude, bits):
     assert solo.shape == () and solo.dtype == dtype
     # Both magnitudes are large enough to lose a unit term in the input dtype.
     rfc_sums = {"LEFT_FOLD": 1.0, "INNER_TREE": 0.0, "COLUMN_FOLD_256": 2.0}
-    expected = row.new_tensor(rfc_sums[order])
+    expected = row.new_tensor(rfc_sums[ReductionOrdering(order).name])
     assert torch.equal(solo.view(bits), expected.view(bits))
 
     batch = torch.stack((torch.ones_like(row), row, -torch.ones_like(row)))

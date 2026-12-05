@@ -3,6 +3,7 @@
 """Benchmark a prepared workload across ordered reductions and native sum baselines."""
 
 import argparse
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
 from time import perf_counter_ns
@@ -11,12 +12,14 @@ import torch
 
 from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
 
+_OPERATIONS = ("sum", "add", "mul", "sub")
+
 
 def benchmark_inputs(
     operation: str = "sum", *, device: str | torch.device = "cpu"
 ) -> Iterator[tuple[int, torch.Tensor]]:
     """Yield (source length, padded rows). Bind all providers to the same tensor before timing."""
-    if operation not in ("sum", "add", "mul", "sub"):
+    if operation not in _OPERATIONS:
         raise ValueError(f"No benchmark inputs defined for {operation!r}")
     generator = torch.Generator(device="cpu").manual_seed(0)
     batch_size = 32
@@ -89,20 +92,29 @@ def run_benchmark(
     return samples
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="List the benchmark cases for one workload.")
-    parser.add_argument("--operation", default="sum")
+    parser.add_argument("--operation", choices=_OPERATIONS, default="sum")
     parser.add_argument(
         "--list-inputs", action="store_true", help="Show the prepared input matrix."
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.list_inputs:
         print("rows source_length padded_width dtype column_stride")
         for length, x in benchmark_inputs(args.operation):
             print(x.shape[0], length, x.shape[1], x.dtype, x.stride(1))
-    else:
-        try:
-            for provider, order in benchmark_cases(args.operation):
-                print(provider, order or "-")
-        except ValueError as exc:
-            parser.error(str(exc))
+        return
+    try:
+        cases = list(benchmark_cases(args.operation))
+    except ValueError as exc:
+        parser.error(str(exc))
+    if all(order is None for _, order in cases):
+        print(
+            "No ordered strategies are registered. Listing native baselines only.", file=sys.stderr
+        )
+    for provider, order in cases:
+        print(provider, order or "-")
+
+
+if __name__ == "__main__":
+    main()

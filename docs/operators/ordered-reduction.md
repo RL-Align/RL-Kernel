@@ -59,9 +59,10 @@ python -m benchmarks.operators.reduction.benchmark_ordered_reduction --list-inpu
 ```
 
 The benchmark CLI lists providers by default. With an empty ordering registry,
-`sum` and `add` list the two native baselines. Listing or timing `mul` or `sub`
-reports an error until a strategy is available. Use `--list-inputs` to see the
-row count, source length, padded width, dtype and column stride of each input.
+`sum` and `add` print a notice that only the two native baselines are available.
+Listing or timing `mul` or `sub` reports an error until a strategy is available.
+Use `--list-inputs` to see the row count, source length, padded width, dtype and
+column stride of each input.
 `benchmark_inputs(operation, device=device)` yields `(source_length, x)` for
 1 and 32 rows of length 255, 256, 257, 513 and 4096. A fixed seed generates
 BF16 values and their exact FP32 casts. Contiguous and stride-two views contain
