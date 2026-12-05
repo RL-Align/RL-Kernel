@@ -13,6 +13,8 @@ class ReductionOrdering(str, Enum):
     Passing ``None`` requests the shared default once one is selected.
 
     Iterate over ``ReductionOrdering`` to discover the registered strategies.
-    The framework starts empty. Add a member together with its PyTorch and
-    Triton implementations so the shared tests and benchmarks collect it.
+    Add a member with its PyTorch and Triton implementations so the shared
+    tests and benchmarks collect it. ``LEFT_FOLD`` visits the axis in input order.
     """
+
+    LEFT_FOLD = "LEFT_FOLD"

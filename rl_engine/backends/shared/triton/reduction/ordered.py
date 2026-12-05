@@ -7,12 +7,15 @@ scope and call its helpers inside ``@triton.jit``. The caller prepares the tile,
 including its dtype and masked lanes. Every lane participates. A caller
 splitting a row across programs also merges their partial results.
 
-A reduction needs a registered strategy. While the registry is empty, compiling
-a call to ``sum`` or ``reduce`` raises a Triton static assertion.
+``LEFT_FOLD`` carries one accumulator per output through the input positions in order.
 """
 
 import triton
 import triton.language as tl
+
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+
+_LEFT_FOLD: tl.constexpr = tl.constexpr(ReductionOrdering.LEFT_FOLD.value)
 
 
 @triton.jit
@@ -36,6 +39,39 @@ def mul(left, right):
 
 
 @triton.jit
+def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr, initial=None):
+    """Fold a tile in input order, optionally continuing a preceding tile's accumulator."""
+    RANK: tl.constexpr = len(input.shape)
+    if axis is None or RANK == 0:
+        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
+        values = tl.reshape(input, (input.numel,))
+        DIM: tl.constexpr = 0
+    else:
+        tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
+        values = input
+        DIM: tl.constexpr = (axis + RANK) % RANK
+
+    SHAPE: tl.constexpr = values.shape[:DIM] + (1,) + values.shape[DIM + 1 :]
+    indices = tl.full(SHAPE, 0, tl.int32)
+    if initial is None:
+        first = tl.gather(values, indices, DIM)
+        if combine_fn == add:
+            acc = add(tl.full(SHAPE, 0, values.dtype), first)
+        elif combine_fn == mul:
+            acc = mul(tl.full(SHAPE, 1, values.dtype), first)
+        else:
+            acc = first
+        START: tl.constexpr = 1
+    else:
+        acc = tl.reshape(initial, SHAPE)
+        START: tl.constexpr = 0
+    # A loop-carried dependency preserves every rounding step without unrolling long rows.
+    for index in range(START, values.shape[DIM]):
+        acc = combine_fn(acc, tl.gather(values, indices + index, DIM))
+    return tl.reshape(acc, values.shape[:DIM] + values.shape[DIM + 1 :])
+
+
+@triton.jit
 def reduce(
     input,
     axis: tl.constexpr,
@@ -56,11 +92,13 @@ def reduce(
 
     The result has the input dtype and the remaining dimensions. For example,
     ``ordered.reduce(tile, -1, ordered.mul, ORDER)`` gives one product per row
-    of a two-dimensional tile. Compiling this call with an empty strategy
-    registry triggers a static assertion.
+    of a two-dimensional tile. For ``LEFT_FOLD``, built-in addition starts at
+    positive zero, multiplication at one, and a custom combiner at the first value.
     """
-    # TODO: Dispatch on reduction_ordering when the first strategy lands.
-    tl.static_assert(False, "No ordered reduction strategy is implemented yet")
+    if reduction_ordering is None or reduction_ordering == _LEFT_FOLD:
+        return _left_fold(input, axis, combine_fn)
+    else:
+        tl.static_assert(False, "unknown reduction_ordering")
 
 
 @triton.jit

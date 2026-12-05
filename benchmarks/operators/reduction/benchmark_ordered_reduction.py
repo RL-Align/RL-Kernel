@@ -4,13 +4,16 @@
 
 Use ``benchmark_inputs`` to create workloads and ``run_benchmark`` to time the
 callables supplied by the caller. Running this module as a CLI lists the
-providers for one operation. Pass ``--list-inputs`` to inspect its input shapes.
+providers for one operation. Pass ``--list-inputs`` to inspect its shapes or
+``--measure`` to compare output bits and time the providers on a GPU.
 """
 
 import argparse
+import json
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
+from statistics import median
 from time import perf_counter_ns
 
 import torch
@@ -136,23 +139,98 @@ def run_benchmark(
     return samples
 
 
+def measure(operation: str, device: str, warmup: int, repeats: int):
+    """Verify each ordered provider pair, then yield per-workload timings in microseconds."""
+    from benchmarks.operators.reduction.workload import torch_rows, triton_rows
+
+    for length, x in benchmark_inputs(operation, device=device):
+        providers = {
+            "tl.sum": partial(triton_rows, x, "native"),
+            "torch.sum": partial(torch.sum, x, dim=-1, dtype=x.dtype),
+            "triton": partial(triton_rows, x, operation),
+            "pytorch": partial(torch_rows, x, operation),
+        }
+        bits = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
+        for order in ReductionOrdering:
+            actual = providers["triton"](reduction_ordering=order.value)
+            expected = providers["pytorch"](reduction_ordering=order.value)
+            if (
+                actual.shape != expected.shape
+                or actual.dtype != x.dtype
+                or expected.dtype != x.dtype
+                or not torch.equal(actual.view(bits), expected.view(bits))
+            ):
+                raise ValueError(
+                    f"Bit mismatch for {operation}, {order.value}, {length=}, "
+                    f"shape={x.shape}, dtype={x.dtype}, strides={x.stride()}"
+                )
+        timings = run_benchmark(
+            operation,
+            providers,
+            synchronize=partial(torch.cuda.synchronize, x.device),
+            warmup=warmup,
+            repeats=repeats,
+        )
+        for (provider, order_name), times in timings.items():
+            yield dict(
+                operation=operation,
+                source_length=length,
+                width=x.shape[1],
+                rows=x.shape[0],
+                dtype=str(x.dtype),
+                stride=x.stride(1),
+                provider=provider,
+                ordering=order_name,
+                median_us=median(times),
+                samples_us=times,
+            )
+
+
 def main(argv: list[str] | None = None) -> None:
-    """List benchmark cases or input configurations for ``--operation`` on stdout.
+    """List benchmark cases or input shapes, or measure all configurations on a GPU.
 
     Pass ``--list-inputs`` for the input matrix. With an empty registry, the
     addition case listing identifies the native baselines on stderr.
     Omitting ``argv`` reads the command-line arguments.
     """
-    parser = argparse.ArgumentParser(description="List the benchmark cases for one workload.")
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--operation", choices=_OPERATIONS, default="sum")
-    parser.add_argument(
-        "--list-inputs", action="store_true", help="Show the prepared input matrix."
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list-inputs", action="store_true", help="Show the prepared input matrix.")
+    mode.add_argument(
+        "--measure",
+        action="store_true",
+        help="Verify outputs and emit timing samples as JSON lines.",
     )
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=10)
     args = parser.parse_args(argv)
     if args.list_inputs:
         print("rows source_length padded_width dtype column_stride")
         for length, x in benchmark_inputs(args.operation):
             print(x.shape[0], length, x.shape[1], x.dtype, x.stride(1))
+        return
+    if args.measure:
+        if min(args.warmup, args.repeats) < 1:
+            parser.error("warmup and repeats must be positive")
+        import triton
+
+        print(
+            json.dumps(
+                dict(
+                    gpu=torch.cuda.get_device_name(args.device),
+                    torch=torch.__version__,
+                    triton=triton.__version__,
+                    cuda=torch.version.cuda,
+                    hip=torch.version.hip,
+                    warmup=args.warmup,
+                    repeats=args.repeats,
+                )
+            )
+        )
+        for result in measure(args.operation, args.device, args.warmup, args.repeats):
+            print(json.dumps(result))
         return
     try:
         cases = list(benchmark_cases(args.operation))
