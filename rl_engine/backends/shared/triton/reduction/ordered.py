@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+from rl_engine.reference.reduction.ordered import reduce_if_empty as reduce_if_empty
 
 _COLUMN_FOLD_256: tl.constexpr = tl.constexpr(ReductionOrdering.COLUMN_FOLD_256.value)
 
@@ -93,7 +94,7 @@ def reduce(
     reduction_ordering: tl.constexpr = None,
     empty_value: tl.constexpr = None,
 ):
-    """Reduce a loaded tile. The calling operator handles empty inputs before kernel launch."""
+    """Reduce a loaded tile. Launchers call ordered.reduce_if_empty before building the tile."""
     if reduction_ordering is None or reduction_ordering == _COLUMN_FOLD_256:
         return _column_fold_256(input, axis, combine_fn)
     else:

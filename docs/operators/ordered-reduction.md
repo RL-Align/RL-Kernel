@@ -17,9 +17,18 @@ end and `axis=None` selects all elements in logical row-major order.
 A zero-length reduction axis requires a scalar `empty_value`. At `axis=1`,
 shape `(2, 0)` with `empty_value=7` returns `[7, 7]` in the input dtype.
 Omitting the value or passing `None` raises `ValueError`. Shape `(0, 3)` has
-zero output rows and returns shape `(0,)`. PyTorch handles empty inputs in
-its `reduce` entry point. Each operator using the Triton helper applies the
-same rule before launching its kernel.
+zero output rows and returns shape `(0,)`.
+
+PyTorch `reduce` and Triton launchers share `ordered.reduce_if_empty`.
+Before launching a Triton kernel, pass the tensor with the shape and dtype
+that the reduction will use. The helper returns the result on the input
+device for empty inputs and `None` for nonempty inputs, including rows of zeros.
+
+```python
+empty_output = ordered.reduce_if_empty(x, axis=-1, empty_value=empty_value)
+if empty_output is not None:
+    return empty_output
+```
 
 ## Adding a strategy
 

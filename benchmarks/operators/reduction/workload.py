@@ -51,12 +51,9 @@ def _row_kernel(
 
 def triton_rows(x, operation="sum", reduction_ordering=None, *, split_load=False, empty_value=None):
     rows, width = x.shape
-    if width == 0:
-        if empty_value is None:
-            raise ValueError("empty_value is required when the reduction axis has length zero")
-        return x.new_full((rows,), empty_value)
-    if rows == 0:
-        return x.new_empty((0,))
+    empty_output = ordered.reduce_if_empty(x, axis=1, empty_value=empty_value)
+    if empty_output is not None:
+        return empty_output
     if width & (width - 1):
         raise ValueError("prepare a power-of-two row before launching the benchmark kernel")
     with torch.cuda.device(x.device):
