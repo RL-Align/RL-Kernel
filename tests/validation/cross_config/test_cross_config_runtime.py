@@ -511,7 +511,7 @@ def test_operator_binding_selects_rollout_training_and_both_without_side_leakage
         "training": _requirements(target="training"),
     }
     assert requirements["rollout"].to_dict()["schema_version"] == (
-        "rlkernel.semantic_operator.requirements.v1"
+        "rlkernel.semantic_operator.requirements.v2"
     )
 
     for target, expected_targets in (
@@ -541,7 +541,7 @@ def test_operator_binding_selects_rollout_training_and_both_without_side_leakage
                 "rlkernel.semantic_operator.resolution.v1"
             )
             assert resolution.descriptor.to_dict()["schema_version"] == (
-                "rlkernel.semantic_operator.backend_descriptor.v1"
+                "rlkernel.semantic_operator.backend_descriptor.v2"
             )
             assert resolution.trace.to_dict()["schema_version"] == (
                 "rlkernel.semantic_operator.resolution_trace.v1"
