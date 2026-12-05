@@ -1,22 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Strict BAGEL input embedding and output projection on CUDA/Hopper."""
+"""Strict BAGEL input embedding and output projection on CUDA (SM80+ / Hopper)."""
 
+import os
 from collections.abc import Sequence
 from threading import Lock
 
 import torch
 from torch import Tensor
 
+try:
+    import triton
+    import triton.language as tl
+
+    _TRITON_AVAILABLE = True
+except ImportError:
+    _TRITON_AVAILABLE = False
+
 from rl_engine.backends.cuda.gemm.det_gemm import (
     DetGemmOp,
     det_gemm_backend,
+    det_gemm_backend_id,
     det_gemm_linear,
     det_gemm_linear_input_gradient,
     det_gemm_linear_weight_gradient,
 )
 from rl_engine.backends.extension import _C
+from rl_engine.backends.shared.triton.activation.swiglu import _launch_silu_bwd, _launch_silu_fwd
 from rl_engine.contracts.operators.bagel_latent_embed_io import (
     FREQ_DIM,
     HIDDEN_SIZE,
@@ -30,13 +41,160 @@ from rl_engine.contracts.operators.bagel_latent_embed_io import (
 )
 
 _SPLIT_K_LOCK = Lock()
+_TRITON_BACKEND = "triton"
+_TRITON_BACKEND_ID = "rlkernel.det_gemm.triton_nosplitk_cuda.v1"
+_TRITON_BLOCK_M = 64
+_TRITON_BLOCK_N = 64
+_TRITON_BLOCK_K = 32
+_TRITON_REDUCE_BLOCK = 256
+
+if _TRITON_AVAILABLE:
+
+    @triton.jit(do_not_specialize=["M", "N", "K"])
+    def _det_gemm_bf16_triton_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_cm,
+        stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        # Pinned fixed-tile no-split-K GEMM with FP32 accumulation (SM80+).
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1).to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            k_rem = K - k * BLOCK_K
+            a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_rem), other=0.0)
+            b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < N), other=0.0)
+            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        tl.store(c_ptrs, acc.to(tl.bfloat16), mask=mask)
+
+    @triton.jit(do_not_specialize=["rows", "cols"])
+    def _reduce_rows_fp32_left_fold_triton_kernel(
+        x_ptr,
+        out_ptr,
+        rows,
+        cols,
+        stride_row,
+        stride_col,
+        BLOCK_C: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        offs_c = pid * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        mask = offs_c < cols
+        acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        for r in range(0, rows):
+            val = tl.load(x_ptr + r * stride_row + offs_c * stride_col, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            acc = acc + val
+        tl.store(out_ptr + offs_c, acc, mask=mask)
 
 
-def _require_hopper(x: Tensor) -> None:
+def _triton_bf16_mm(a: Tensor, b: Tensor) -> Tensor:
+    m_size, k_size = a.shape
+    n_size = b.shape[1]
+    out = a.new_empty((m_size, n_size))
+    if m_size == 0 or n_size == 0:
+        return out
+    if k_size == 0:
+        out.zero_()
+        return out
+    grid = (triton.cdiv(m_size, _TRITON_BLOCK_M), triton.cdiv(n_size, _TRITON_BLOCK_N))
+    _det_gemm_bf16_triton_kernel[grid](
+        a,
+        b,
+        out,
+        m_size,
+        n_size,
+        k_size,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_M=_TRITON_BLOCK_M,
+        BLOCK_N=_TRITON_BLOCK_N,
+        BLOCK_K=_TRITON_BLOCK_K,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out
+
+
+def _triton_reduce_rows_fp32_left_fold(x: Tensor) -> Tensor:
+    rows, cols = x.shape
+    out = torch.empty((cols,), device=x.device, dtype=torch.float32)
+    if cols == 0:
+        return out
+    if rows == 0:
+        out.zero_()
+        return out
+    grid = (triton.cdiv(cols, _TRITON_REDUCE_BLOCK),)
+    _reduce_rows_fp32_left_fold_triton_kernel[grid](
+        x,
+        out,
+        rows,
+        cols,
+        x.stride(0),
+        x.stride(1),
+        BLOCK_C=_TRITON_REDUCE_BLOCK,
+    )
+    return out
+
+
+def bagel_latent_backend(device: torch.device | None = None) -> str:
+    """Resolve the active strict GEMM backend for CUDA SM80+ without silent fallback."""
+    requested = os.getenv("RL_KERNEL_DET_GEMM_BACKEND", "auto").strip().lower()
+    requested = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}.get(requested, requested)
+    if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
+        raise RuntimeError(
+            "RL_KERNEL_DET_GEMM_BACKEND must be 'auto', 'sm90', "
+            f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
+        )
+    if requested == _TRITON_BACKEND:
+        return _TRITON_BACKEND
+    cc_major = torch.cuda.get_device_capability(device)[0]
+    if requested == "auto":
+        return det_gemm_backend() if cc_major == 9 else _TRITON_BACKEND
+    if cc_major != 9:
+        raise RuntimeError(f"BAGEL latent embedding backend {requested!r} requires SM90")
+    return det_gemm_backend()
+
+
+def bagel_latent_backend_id(device: torch.device | None = None) -> str:
+    """Return the versioned identifier of the active strict GEMM backend."""
+    backend = bagel_latent_backend(device)
+    if backend == _TRITON_BACKEND:
+        return _TRITON_BACKEND_ID
+    return det_gemm_backend_id()
+
+
+def _require_cuda_bf16(x: Tensor) -> None:
     if not x.is_cuda or torch.version.hip is not None:
         raise ValueError("BAGEL latent embedding requires NVIDIA CUDA tensors")
-    if torch.cuda.get_device_capability(x.device)[0] != 9:
-        raise ValueError("BAGEL latent embedding requires a Hopper (SM90) GPU")
+    if torch.cuda.get_device_capability(x.device)[0] < 8:
+        raise ValueError("BAGEL latent embedding requires an NVIDIA CUDA SM80+ GPU")
 
 
 def _validate_bf16(x: Tensor, shape: tuple[int, ...], device: torch.device, name: str) -> None:
@@ -67,6 +225,10 @@ def _validate_linear(
 
 
 def _configure_strict_gemm(backend: str, device: torch.device) -> None:
+    if backend == _TRITON_BACKEND:
+        if not _TRITON_AVAILABLE:
+            raise RuntimeError("BAGEL latent embedding triton backend requires triton")
+        return
     if backend == "cublaslt_nosplitk":
         # Finish det_gemm's lazy initialization before overriding its Split-K defaults.
         with _SPLIT_K_LOCK, torch.cuda.device(device):
@@ -80,15 +242,33 @@ def _configure_strict_gemm(backend: str, device: torch.device) -> None:
                 raise RuntimeError("strict cublaslt_nosplitk requires BF16 Split-K disabled")
 
 
+def _linear(x: Tensor, weight: Tensor, backend: str) -> Tensor:
+    if backend == _TRITON_BACKEND:
+        return _triton_bf16_mm(x, weight.t())
+    return det_gemm_linear(x, weight)
+
+
+def _input_gradient(dy: Tensor, weight: Tensor, backend: str) -> Tensor:
+    if backend == _TRITON_BACKEND:
+        return _triton_bf16_mm(dy, weight)
+    return det_gemm_linear_input_gradient(dy, weight)
+
+
+def _weight_gradient(x: Tensor, dy: Tensor, backend: str) -> Tensor:
+    if backend == _TRITON_BACKEND:
+        return _triton_bf16_mm(dy.t(), x)
+    return det_gemm_linear_weight_gradient(x, dy)
+
+
 class _LinearWithBias(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         x, weight = x.contiguous(), weight.contiguous()
         ctx.save_for_backward(x, weight)
         with torch.cuda.device(x.device), torch.autocast(device_type="cuda", enabled=False):
-            ctx.backend = det_gemm_backend()
+            ctx.backend = bagel_latent_backend(x.device)
             _configure_strict_gemm(ctx.backend, x.device)
-            mm = det_gemm_linear(x, weight)
+            mm = _linear(x, weight, ctx.backend)
             return (mm.float() + bias.float()).to(x.dtype)
 
     @staticmethod
@@ -97,15 +277,18 @@ class _LinearWithBias(torch.autograd.Function):
         dy = grad_output.contiguous()
         dx = dw = db = None
         with torch.cuda.device(x.device), torch.autocast(device_type="cuda", enabled=False):
-            if det_gemm_backend() != ctx.backend:
+            if bagel_latent_backend(x.device) != ctx.backend:
                 raise RuntimeError("BAGEL latent embedding GEMM backend changed between passes")
             _configure_strict_gemm(ctx.backend, x.device)
             if ctx.needs_input_grad[0]:
-                dx = det_gemm_linear_input_gradient(dy, weight)
+                dx = _input_gradient(dy, weight, ctx.backend)
             if ctx.needs_input_grad[1]:
-                dw = det_gemm_linear_weight_gradient(x, dy)
+                dw = _weight_gradient(x, dy, ctx.backend)
             if ctx.needs_input_grad[2]:
-                db = _C.reduce_rows_fp32_left_fold(dy.float()).to(dy.dtype)
+                if ctx.backend == _TRITON_BACKEND:
+                    db = _triton_reduce_rows_fp32_left_fold(dy).to(dy.dtype)
+                else:
+                    db = _C.reduce_rows_fp32_left_fold(dy.float()).to(dy.dtype)
         return dx, dw, db
 
 
@@ -114,12 +297,17 @@ class _TimestepSiLU(torch.autograd.Function):
     def forward(ctx, x: Tensor) -> Tensor:
         ctx.save_for_backward(x)
         with torch.cuda.device(x.device):
+            ctx.backend = bagel_latent_backend(x.device)
+            if ctx.backend == _TRITON_BACKEND:
+                return _launch_silu_fwd(x)
             return _C.silu_forward(x)
 
     @staticmethod
     def backward(ctx, grad_output: Tensor) -> Tensor:
         (x,) = ctx.saved_tensors
         with torch.cuda.device(x.device):
+            if ctx.backend == _TRITON_BACKEND:
+                return _launch_silu_bwd(grad_output, x)
             return _C.silu_backward(grad_output.contiguous(), x)
 
 
@@ -146,7 +334,7 @@ def bagel_timestep_embed(
     if timesteps.numel() == 0:
         raise ValueError("timesteps must contain at least one value")
     _validate_time_mlp(timesteps, fc1_weight, fc1_bias, fc2_weight, fc2_bias)
-    _require_hopper(timesteps)
+    _require_cuda_bf16(timesteps)
     return _time_mlp(timesteps, fc1_weight, fc1_bias, fc2_weight, fc2_bias)
 
 
@@ -186,7 +374,7 @@ def bagel_latent_embed_in(
             raise ValueError("position_ids disagree with grid_shapes and position table stride")
     _validate_linear(vae2llm_weight, vae2llm_bias, PATCH_DIM, HIDDEN_SIZE, device, "vae2llm")
     _validate_time_mlp(timesteps, fc1_weight, fc1_bias, fc2_weight, fc2_bias)
-    _require_hopper(packed_latent)
+    _require_cuda_bf16(packed_latent)
 
     proj = _LinearWithBias.apply(packed_latent, vae2llm_weight, vae2llm_bias)
     t_emb = _time_mlp(timesteps, fc1_weight, fc1_bias, fc2_weight, fc2_bias)
@@ -197,7 +385,7 @@ def bagel_latent_embed_in(
 def project_latent_out(hidden: Tensor, llm2vae_weight: Tensor, llm2vae_bias: Tensor) -> Tensor:
     _validate_rows(hidden, HIDDEN_SIZE, "hidden")
     _validate_linear(llm2vae_weight, llm2vae_bias, HIDDEN_SIZE, PATCH_DIM, hidden.device, "llm2vae")
-    _require_hopper(hidden)
+    _require_cuda_bf16(hidden)
     return _LinearWithBias.apply(hidden, llm2vae_weight, llm2vae_bias)
 
 

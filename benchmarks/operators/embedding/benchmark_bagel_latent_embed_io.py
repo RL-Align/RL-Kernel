@@ -12,7 +12,7 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
-from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend_id
+from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import bagel_latent_backend_id
 from rl_engine.ops.packing.bagel_latent_io import (
     bagel_latent_embed_in,
     bagel_latent_embed_out,
@@ -116,13 +116,13 @@ def main() -> None:
     if (
         torch.version.hip is not None
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability()[0] != 9
+        or torch.cuda.get_device_capability()[0] < 8
     ):
-        parser.error("this benchmark requires an NVIDIA Hopper GPU")
+        parser.error("this benchmark requires an NVIDIA CUDA SM80+ GPU")
 
     print(
         f"GPU={torch.cuda.get_device_name()} capability={torch.cuda.get_device_capability()} "
-        f"torch={torch.__version__} backend={det_gemm_backend_id()} "
+        f"torch={torch.__version__} backend={bagel_latent_backend_id()} "
         f"warmup={args.warmup} iterations={args.iterations}",
         flush=True,
     )

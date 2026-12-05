@@ -2,8 +2,12 @@
 
 BAGEL's latent bridge packs VAE grids into tokens, creates the decoder input
 embedding and projects the decoder hidden state back into a packed velocity
-field. The strict execution path uses CUDA/Hopper and BF16 activations, weights,
-and biases. It reuses the deterministic GEMM and CUDA SiLU kernels.
+field. The strict execution path supports NVIDIA CUDA SM80+ GPUs (Ampere/Ada/Hopper+)
+with BF16 activations, weights, and biases. On Hopper it reuses the deterministic
+GEMM and CUDA SiLU kernels; on non-SM90 SM80+ GPUs (such as A100) or when
+`RL_KERNEL_DET_GEMM_BACKEND=triton` is selected, it runs a self-contained Triton
+no-split-K GEMM, Triton SiLU, and Triton FP32 left-fold bias reduction with no
+`_C` extension requirement.
 
 ## Packing and unpacking
 
@@ -75,10 +79,15 @@ velocity = bagel_latent_embed_out(
 
 Pin `RL_KERNEL_DET_GEMM_BACKEND` to the same backend in rollout and training,
 and use the strict bridge in both. `sm90` rounds across its BF16 tile merge
-tree. `cublaslt_nosplitk` uses an FP32 full-K accumulation and requires
-`CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` at process
-startup. The bridge disables reduced-precision reduction and Split-K after
-the base GEMM initializes and before the first GEMM runs.
+tree on Hopper. `cublaslt_nosplitk` uses an FP32 full-K accumulation on Hopper
+and requires `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` at
+process startup. `triton` (`rlkernel.det_gemm.triton_nosplitk_cuda.v1`) uses a pinned
+64x64x32 no-split-K FP32-accumulating Triton GEMM, Triton SiLU, and Triton
+FP32 left-fold bias gradient across all SM80+ CUDA GPUs; it is selected
+automatically on non-SM90 GPUs (such as A100) when `RL_KERNEL_DET_GEMM_BACKEND`
+is `auto` or unset, while explicitly requesting `sm90` or `cublaslt_nosplitk` on
+non-SM90 GPUs fails closed. The bridge disables reduced-precision reduction and
+Split-K after the base GEMM initializes and before the first GEMM runs.
 
 Every linear layer adds its bias in FP32 after GEMM writes its BF16 result,
 then casts back to BF16. Backward uses deterministic GEMMs for activation
@@ -105,7 +114,7 @@ Forward and input-gradient invariance use integer bit views across singleton,
 | `llm2vae` weight and bias | `[64, 3584]`, `[64]` | BF16 |
 
 All tensors for the strict embedding and projection must reside on the same
-Hopper GPU. The operator makes contiguous copies where the kernels require
+NVIDIA CUDA SM80+ GPU. The operator makes contiguous copies where the kernels require
 them. The runtime registry entry `bagel_latent_embed_io` resolves the input
 embedding on CUDA and raises on platforms without a registered backend.
 The public projection and packing functions dispatch directly to their kernels.

@@ -37,10 +37,18 @@ from rl_engine.validation.operators.operator_specs import make_candidate, make_o
 
 BF16 = torch.bfloat16
 FP32 = torch.float32
+CUDA_BF16 = (
+    torch.version.hip is None
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability()[0] >= 8
+)
 HOPPER = (
     torch.version.hip is None
     and torch.cuda.is_available()
     and torch.cuda.get_device_capability()[0] == 9
+)
+requires_cuda_bf16 = pytest.mark.skipif(
+    not CUDA_BF16, reason="requires an NVIDIA CUDA SM80+ GPU"
 )
 requires_hopper = pytest.mark.skipif(not HOPPER, reason="requires an NVIDIA Hopper GPU")
 
@@ -68,7 +76,7 @@ def _check_accuracy(actual, expected, profile, *, grad=False, op_class="reductio
         judgment="gradient_accuracy" if grad else "forward_accuracy",
         op_class=op_class,
         dtype=actual.dtype,
-        arch_key="sm90",
+        arch_key=None,
     )
     torch.testing.assert_close(actual.double(), expected, atol=tolerance.atol, rtol=tolerance.rtol)
 
@@ -176,7 +184,7 @@ def test_time_rejects_invalid_frequency_width(freq_dim):
         bagel_timestep_features(torch.zeros(3), freq_dim)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_hopper)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda_bf16)])
 def test_timestep_features_match_unscaled_cos_then_sin(device, ws1):
     steps = torch.tensor([0.0, 1e-4, 0.5, 1.0], device=device, dtype=FP32)
     actual = bagel_timestep_features(steps)
@@ -278,7 +286,7 @@ def test_operator_registration():
         kernel_registry.get_op(args.op, "cpu")
 
 
-@requires_hopper
+@requires_cuda_bf16
 @pytest.mark.parametrize("dtype", [BF16, FP32])
 def test_pack_layout_and_inverse_autograd(dtype):
     generator = torch.Generator(device="cuda").manual_seed(435)
@@ -304,7 +312,7 @@ def test_pack_layout_and_inverse_autograd(dtype):
     assert _bit_diffs(dtokens, pack_reference(x)) == 0
 
 
-@requires_hopper
+@requires_cuda_bf16
 def test_varlen_permutation_and_grad():
     inputs = [
         torch.randn(16, h * 2, w * 2, dtype=BF16, device="cuda", requires_grad=True)
@@ -329,7 +337,7 @@ def _compare_vjp(output, reference, strict_inputs, fp64_inputs, dy, ws1):
         _check_accuracy(actual, expected, ws1, grad=True)
 
 
-@requires_hopper
+@requires_cuda_bf16
 @pytest.mark.parametrize("side", [32, 64], ids=["512px", "1024px"])
 def test_input_and_output_fp64_accuracy_and_backward(side, ws1):
     generator = torch.Generator(device="cuda").manual_seed(435)
@@ -369,7 +377,7 @@ def test_input_and_output_fp64_accuracy_and_backward(side, ws1):
     _compare_vjp(actual, expected, strict_vars, fp64_vars, _upstream(generator, actual), ws1)
 
 
-@requires_hopper
+@requires_cuda_bf16
 def test_standalone_timestep_embedding_accuracy(ws1):
     generator = torch.Generator(device="cuda").manual_seed(435)
     args = _input_args([(32, 32)], generator)
@@ -384,7 +392,7 @@ def test_standalone_timestep_embedding_accuracy(ws1):
     _compare_vjp(actual, expected, params, reference_params, _upstream(generator, actual), ws1)
 
 
-@requires_hopper
+@requires_cuda_bf16
 def test_strict_left_associated_sum():
     generator = torch.Generator(device="cuda").manual_seed(435)
     args = _input_args([(1, 1)], generator)
@@ -402,9 +410,9 @@ def test_strict_left_associated_sum():
     assert native_sum[0].item() == 0.0
 
 
-@requires_hopper
+@requires_cuda_bf16
 def test_cancellation_separates_gemm_profiles():
-    from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
+    from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import bagel_latent_backend
 
     generator = torch.Generator(device="cuda").manual_seed(435)
     args = _input_args([(1, 1)], generator)
@@ -415,7 +423,7 @@ def test_cancellation_separates_gemm_profiles():
     args["vae2llm_weight"][:, 0] = 256
     args["vae2llm_weight"][:, 1] = 1
     args["vae2llm_weight"][:, 32] = -256
-    prebias = 0 if det_gemm_backend() == "sm90" else 1
+    prebias = 0 if bagel_latent_backend() == "sm90" else 1
     without_bias = bagel_latent_embed_in(**args)
     assert _bit_diffs(without_bias, torch.full_like(without_bias, prebias)) == 0
     args["vae2llm_bias"].fill_(1)
@@ -423,7 +431,7 @@ def test_cancellation_separates_gemm_profiles():
     assert _bit_diffs(with_bias, torch.full_like(with_bias, prebias + 1)) == 0
 
 
-@requires_hopper
+@requires_cuda_bf16
 def test_output_head_structured_vjp_and_bias_left_fold():
     def zeros(*shape):
         return torch.zeros(shape, dtype=BF16, device="cuda")
@@ -444,7 +452,7 @@ def test_output_head_structured_vjp_and_bias_left_fold():
     assert _bit_diffs(db, expected_db) == 0
 
 
-@requires_hopper
+@requires_cuda_bf16
 def test_batch_cfg_and_varlen_invariance():
     generator = torch.Generator(device="cuda").manual_seed(435)
     args = _input_args([(32, 32)], generator)
@@ -540,7 +548,7 @@ assert torch.equal(result.contiguous().view(torch.uint16), b[None].view(torch.ui
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@requires_hopper
+@requires_cuda_bf16
 def test_linear_with_bias_scopes_device_for_backend_and_gemm(monkeypatch):
     from rl_engine.backends.cuda.model_specific.bagel import latent_embed_io as cuda_io
 
@@ -576,18 +584,12 @@ def test_linear_with_bias_scopes_device_for_backend_and_gemm(monkeypatch):
         return inner
 
     monkeypatch.setattr(torch.cuda, "device", TrackedDevice)
-    monkeypatch.setattr(cuda_io, "det_gemm_backend", wrap("backend", cuda_io.det_gemm_backend))
-    monkeypatch.setattr(cuda_io, "det_gemm_linear", wrap("fwd", cuda_io.det_gemm_linear))
     monkeypatch.setattr(
-        cuda_io,
-        "det_gemm_linear_input_gradient",
-        wrap("dx", cuda_io.det_gemm_linear_input_gradient),
+        cuda_io, "bagel_latent_backend", wrap("backend", cuda_io.bagel_latent_backend)
     )
-    monkeypatch.setattr(
-        cuda_io,
-        "det_gemm_linear_weight_gradient",
-        wrap("dw", cuda_io.det_gemm_linear_weight_gradient),
-    )
+    monkeypatch.setattr(cuda_io, "_linear", wrap("fwd", cuda_io._linear))
+    monkeypatch.setattr(cuda_io, "_input_gradient", wrap("dx", cuda_io._input_gradient))
+    monkeypatch.setattr(cuda_io, "_weight_gradient", wrap("dw", cuda_io._weight_gradient))
 
     x = torch.randn(4, 3584, dtype=torch.bfloat16, device="cuda", requires_grad=True)
     w = torch.randn(64, 3584, dtype=torch.bfloat16, device="cuda", requires_grad=True)
@@ -600,3 +602,41 @@ def test_linear_with_bias_scopes_device_for_backend_and_gemm(monkeypatch):
     assert observed["fwd"] == [expected]
     assert observed["dx"] == [expected]
     assert observed["dw"] == [expected]
+
+
+@requires_cuda_bf16
+@pytest.mark.parametrize("requested", ["sm90", "cublaslt_nosplitk"])
+def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
+    x = torch.zeros(1, HIDDEN_SIZE, dtype=BF16, device="cuda")
+    w = torch.zeros(PATCH_DIM, HIDDEN_SIZE, dtype=BF16, device="cuda")
+    b = torch.zeros(PATCH_DIM, dtype=BF16, device="cuda")
+    with pytest.raises(RuntimeError, match="requires SM90"):
+        bagel_latent_embed_out(x, w, b)
+
+
+@requires_cuda_bf16
+def test_explicit_triton_backend(monkeypatch, ws1):
+    from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import bagel_latent_backend
+
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
+    assert bagel_latent_backend() == "triton"
+    generator = torch.Generator(device="cuda").manual_seed(435)
+    args = _input_args([(8, 8)], generator)
+    grad_names = (
+        "packed_latent",
+        "vae2llm_weight",
+        "vae2llm_bias",
+        "fc1_weight",
+        "fc1_bias",
+        "fc2_weight",
+        "fc2_bias",
+    )
+    strict_vars = [args[name].requires_grad_() for name in grad_names]
+    fp64_vars = [x.detach().double().requires_grad_() for x in strict_vars]
+    ref_args = args | dict(zip(grad_names, fp64_vars, strict=True))
+    actual = bagel_latent_embed_in(**args)
+    expected = BagelLatentEmbedIOReference().forward(**ref_args)
+    _check_accuracy(actual, expected, ws1)
+    _compare_vjp(actual, expected, strict_vars, fp64_vars, _upstream(generator, actual), ws1)
