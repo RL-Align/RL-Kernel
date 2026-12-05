@@ -1,0 +1,1008 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""vLLM-Ascend Qwen3 / Qwen3.6 MoE rollout model and operator integration.
+
+Implements issue #563 task 38 on top of PR #892's Ascend rollout hooks:
+- Discovers vLLM Qwen3 / Qwen3.6 MoE block, attention, and CausalLM classes.
+- Normalizes vLLM ``FusedMoE`` (``w13_weight``/``w2_weight``), PR #716 HF
+  (``gate_up_proj``/``down_proj``), and per-expert module weight layouts.
+- Executes deterministic TP=1/EP=1 MoE forward on Ascend using existing
+  ``DetGemmAscendOp`` and ``SwiGLUAscendOp`` (or a pluggable native MoE
+  backend once tasks 13-22 land), with FP32 stable tie-breaking routing,
+  fixed-slot FP32 reduction, and optional gated shared expert.
+- Publishes LM-head rollout context for MoE ``ForCausalLM.compute_logits`` so
+  ``VllmLogpOperator`` produces complete generated-token and logprob fields.
+"""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from rl_engine.integrations.common.linear_logp import publish_rollout_linear_logp_context
+from rl_engine.integrations.common.operators import _require_ffn_accelerator, _weight
+from rl_engine.integrations.engines.rollout.vllm.adapter import VllmIntegration
+from rl_engine.runtime.plan import Implementation
+
+ASCEND_MOE_BACKEND_ID = "rlkernel.ascend.qwen3_moe.deterministic.v1"
+_MOE_PATCH_MARKER = "__rl_kernel_original_vllm_moe_forward__"
+_MOE_LOGITS_PATCH_MARKER = "__rl_kernel_original_vllm_moe_compute_logits__"
+_MOE_ATTN_PATCH_MARKER = "__rl_kernel_original_vllm_moe_attn_init__"
+# Shared with vllm/runtime.py so marked MoE attention and LM-head projections
+# always hit UnquantizedLinearMethod / UnquantizedEmbeddingMethod strict GEMM.
+STRICT_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
+
+# Candidate vLLM model modules for Qwen3 / Qwen3.6 MoE variants.
+_MOE_BLOCK_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeSparseMoeBlock"),
+    ("vllm.model_executor.models.qwen3_next", "Qwen3NextSparseMoeBlock"),
+    ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeSparseMoeBlock"),
+    ("vllm.model_executor.models.qwen3_6_moe", "Qwen3_6MoeSparseMoeBlock"),
+)
+
+_MOE_CAUSAL_LM_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeForCausalLM"),
+    ("vllm.model_executor.models.qwen3_next", "Qwen3NextForCausalLM"),
+    ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeForCausalLM"),
+    ("vllm.model_executor.models.qwen3_6_moe", "Qwen3_6MoeForCausalLM"),
+)
+
+_MOE_ATTENTION_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeAttention"),
+    ("vllm.model_executor.models.qwen3_next", "Qwen3NextAttention"),
+    ("vllm.model_executor.models.qwen3_5_moe", "Qwen3_5MoeAttention"),
+    ("vllm.model_executor.models.qwen3_6_moe", "Qwen3_6MoeAttention"),
+)
+
+
+@dataclass(frozen=True)
+class Qwen3MoeRolloutWeights:
+    """Normalized weight view extracted from a vLLM MoE block."""
+
+    layout: str
+    router_weight: torch.Tensor
+    num_experts: int
+    top_k: int
+    renormalize: bool
+    scoring_func: str
+    # Logical per-expert weights indexed by expert id e in [0, num_experts):
+    # gate_weights[e]: [I, H], up_weights[e]: [I, H], down_weights[e]: [H, I]
+    expert_gate_weights: tuple[torch.Tensor, ...]
+    expert_up_weights: tuple[torch.Tensor, ...]
+    expert_down_weights: tuple[torch.Tensor, ...]
+    shared_gate_weight: torch.Tensor | None = None
+    shared_up_weight: torch.Tensor | None = None
+    shared_down_weight: torch.Tensor | None = None
+    shared_expert_gate_weight: torch.Tensor | None = None
+
+
+def _discover_classes(candidates: Iterable[tuple[str, str]]) -> tuple[type[Any], ...]:
+    resolved: list[type[Any]] = []
+    seen: set[type[Any]] = set()
+    for module_name, class_name in candidates:
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        cls = getattr(module, class_name, None)
+        if isinstance(cls, type) and cls not in seen:
+            seen.add(cls)
+            resolved.append(cls)
+    return tuple(resolved)
+
+
+def discover_qwen_moe_block_classes() -> tuple[type[Any], ...]:
+    """Return installed vLLM Qwen3 / Qwen3.6 MoE block classes."""
+
+    return _discover_classes(_MOE_BLOCK_CANDIDATES)
+
+
+def discover_qwen_moe_causal_lm_classes() -> tuple[type[Any], ...]:
+    """Return installed vLLM Qwen3 / Qwen3.6 MoE CausalLM classes."""
+
+    return _discover_classes(_MOE_CAUSAL_LM_CANDIDATES)
+
+
+def discover_qwen_moe_attention_classes() -> tuple[type[Any], ...]:
+    """Return installed vLLM Qwen3 / Qwen3.6 MoE attention classes."""
+
+    return _discover_classes(_MOE_ATTENTION_CANDIDATES)
+
+
+def _vllm_moe_parallel_world_sizes() -> tuple[int, int]:
+    """Return (tp_world_size, ep_world_size) from vLLM parallel state (fail-closed)."""
+
+    try:
+        import vllm.distributed as vllm_dist
+
+        tp_world = int(vllm_dist.get_tensor_model_parallel_world_size())
+    except Exception as exc:
+        raise RuntimeError(
+            "strict Ascend rollout MoE failed to query vLLM TP world size"
+        ) from exc
+
+    get_ep_group = getattr(vllm_dist, "get_ep_group", None)
+    if not callable(get_ep_group):
+        raise RuntimeError(
+            "strict Ascend rollout MoE requires vllm.distributed.get_ep_group to verify EP=1"
+        )
+    try:
+        ep_group = get_ep_group()
+        ep_world = int(ep_group.world_size)
+    except Exception as exc:
+        raise RuntimeError(
+            "strict Ascend rollout MoE failed to query vLLM EP world size"
+        ) from exc
+    return tp_world, ep_world
+
+
+def _split_gate_up_2d(weight: torch.Tensor, name: str) -> tuple[torch.Tensor, torch.Tensor]:
+    if weight.ndim != 2 or weight.size(0) % 2 != 0:
+        raise ValueError(f"{name} must be 2-D [2*I, H], got {tuple(weight.shape)}")
+    gate, up = weight.chunk(2, dim=0)
+    return gate.contiguous(), up.contiguous()
+
+
+def _extract_shared_expert_weights(
+    module: Any,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    shared = getattr(module, "shared_expert", None)
+    if shared is None:
+        shared = getattr(module, "shared_experts", None)
+    if shared is None:
+        return None, None, None, None
+
+    gate_up_proj = getattr(shared, "gate_up_proj", None)
+    if gate_up_proj is not None:
+        gate_w, up_w = _split_gate_up_2d(
+            _weight(gate_up_proj, "shared_expert.gate_up_proj"),
+            "shared_expert.gate_up_proj",
+        )
+    else:
+        gate_proj = getattr(shared, "gate_proj", None)
+        up_proj = getattr(shared, "up_proj", None)
+        if gate_proj is None or up_proj is None:
+            raise RuntimeError(
+                "strict Ascend MoE shared_expert must expose gate_up_proj or gate_proj/up_proj"
+            )
+        gate_w = _weight(gate_proj, "shared_expert.gate_proj").contiguous()
+        up_w = _weight(up_proj, "shared_expert.up_proj").contiguous()
+    down_proj = getattr(shared, "down_proj", None)
+    if down_proj is None:
+        raise RuntimeError("strict Ascend MoE shared_expert is missing down_proj")
+    down_w = _weight(down_proj, "shared_expert.down_proj").contiguous()
+
+    shared_gate_mod = getattr(module, "shared_expert_gate", None)
+    shared_gate_w = (
+        _weight(shared_gate_mod, "shared_expert_gate").contiguous()
+        if shared_gate_mod is not None
+        else None
+    )
+    return gate_w, up_w, down_w, shared_gate_w
+
+
+def _resolve_moe_config(module: Any, num_experts: int) -> tuple[int, bool, str]:
+    experts = getattr(module, "experts", None)
+    top_k = getattr(module, "top_k", None)
+    if top_k is None:
+        top_k = getattr(module, "num_experts_per_tok", None)
+    if top_k is None and experts is not None:
+        top_k = getattr(experts, "top_k", None)
+    if top_k is None:
+        raise RuntimeError("strict Ascend MoE block is missing top_k / num_experts_per_tok")
+    top_k_int = int(top_k)
+    if top_k_int < 1 or top_k_int > num_experts:
+        raise ValueError(f"invalid MoE top_k={top_k_int} for num_experts={num_experts}")
+
+    renormalize = getattr(module, "renormalize", None)
+    if renormalize is None:
+        renormalize = getattr(module, "norm_topk_prob", None)
+    if renormalize is None and experts is not None:
+        renormalize = getattr(experts, "renormalize", None)
+    renormalize_bool = True if renormalize is None else bool(renormalize)
+
+    scoring_func = getattr(module, "scoring_func", None)
+    if scoring_func is None and experts is not None:
+        scoring_func = getattr(experts, "scoring_func", None)
+    scoring_name = "softmax" if scoring_func is None else str(scoring_func).strip().lower()
+    if scoring_name not in {"softmax", "sigmoid"}:
+        raise RuntimeError(f"unsupported Ascend MoE scoring_func {scoring_name!r}")
+    return top_k_int, renormalize_bool, scoring_name
+
+
+def extract_qwen3_moe_weights(module: Any) -> Qwen3MoeRolloutWeights:
+    """Extract normalized router, routed-expert, and shared-expert weights."""
+
+    gate_module = getattr(module, "gate", None)
+    if gate_module is None:
+        raise RuntimeError("strict Ascend MoE block is missing router gate module")
+    router_weight = _weight(gate_module, "gate").contiguous()
+    if router_weight.ndim != 2:
+        raise ValueError(f"MoE router weight must be 2-D [E, H], got {tuple(router_weight.shape)}")
+    num_experts, hidden_size = int(router_weight.size(0)), int(router_weight.size(1))
+    top_k, renormalize, scoring_func = _resolve_moe_config(module, num_experts)
+
+    experts = getattr(module, "experts", None)
+    if experts is None:
+        raise RuntimeError("strict Ascend MoE block is missing experts container")
+
+    w13 = getattr(experts, "w13_weight", None)
+    w2 = getattr(experts, "w2_weight", None)
+    hf_gate_up = getattr(experts, "gate_up_proj", None)
+    hf_down = getattr(experts, "down_proj", None)
+
+    gate_list: list[torch.Tensor] = []
+    up_list: list[torch.Tensor] = []
+    down_list: list[torch.Tensor] = []
+
+    if isinstance(w13, torch.Tensor) and isinstance(w2, torch.Tensor):
+        # vLLM FusedMoE layout: w13 [E, 2*I, H], w2 [E, H, I]
+        if w13.ndim != 3 or w2.ndim != 3:
+            raise ValueError(
+                f"FusedMoE weights must be 3-D, got w13={tuple(w13.shape)} w2={tuple(w2.shape)}"
+            )
+        if int(w13.size(0)) != num_experts or int(w2.size(0)) != num_experts:
+            raise ValueError("FusedMoE expert count does not match router gate")
+        if int(w13.size(2)) != hidden_size or int(w2.size(1)) != hidden_size:
+            raise ValueError("FusedMoE hidden dimension does not match router gate")
+        layout = "vllm_fused_moe"
+        for idx in range(num_experts):
+            g_w, u_w = _split_gate_up_2d(w13[idx], f"experts.w13_weight[{idx}]")
+            gate_list.append(g_w)
+            up_list.append(u_w)
+            down_list.append(w2[idx].contiguous())
+    elif isinstance(hf_gate_up, torch.Tensor) and isinstance(hf_down, torch.Tensor):
+        # PR #716 / HF Qwen3.6 layout:
+        # gate_up_proj [E, H, 2*I], down_proj [E, I, H]
+        if hf_gate_up.ndim != 3 or hf_down.ndim != 3:
+            raise ValueError(
+                "HF MoE weights must be 3-D, got "
+                f"gate_up_proj={tuple(hf_gate_up.shape)} down_proj={tuple(hf_down.shape)}"
+            )
+        if int(hf_gate_up.size(0)) != num_experts or int(hf_down.size(0)) != num_experts:
+            raise ValueError("HF MoE expert count does not match router gate")
+        if int(hf_gate_up.size(1)) != hidden_size or int(hf_down.size(2)) != hidden_size:
+            raise ValueError("HF MoE hidden dimension does not match router gate")
+        layout = "qwen36_hf_transposed"
+        for idx in range(num_experts):
+            # Transpose [H, 2*I] -> [2*I, H] and [I, H] -> [H, I] for linear().
+            g_w, u_w = _split_gate_up_2d(
+                hf_gate_up[idx].t().contiguous(),
+                f"experts.gate_up_proj[{idx}]",
+            )
+            gate_list.append(g_w)
+            up_list.append(u_w)
+            down_list.append(hf_down[idx].t().contiguous())
+    elif isinstance(experts, Iterable):
+        expert_modules = list(experts)
+        if len(expert_modules) != num_experts:
+            raise ValueError(
+                f"MoE expert module count {len(expert_modules)} != router experts {num_experts}"
+            )
+        layout = "per_expert_modules"
+        for idx, expert in enumerate(expert_modules):
+            gate_up_mod = getattr(expert, "gate_up_proj", None)
+            if gate_up_mod is not None:
+                g_w, u_w = _split_gate_up_2d(
+                    _weight(gate_up_mod, f"experts[{idx}].gate_up_proj"),
+                    f"experts[{idx}].gate_up_proj",
+                )
+            else:
+                g_w = _weight(
+                    getattr(expert, "gate_proj"), f"experts[{idx}].gate_proj"
+                ).contiguous()
+                u_w = _weight(getattr(expert, "up_proj"), f"experts[{idx}].up_proj").contiguous()
+            d_w = _weight(getattr(expert, "down_proj"), f"experts[{idx}].down_proj").contiguous()
+            gate_list.append(g_w)
+            up_list.append(u_w)
+            down_list.append(d_w)
+    else:
+        raise RuntimeError(
+            "unsupported vLLM MoE experts layout; expected w13_weight/w2_weight, "
+            "gate_up_proj/down_proj, or iterable per-expert modules"
+        )
+
+    shared_gate_w, shared_up_w, shared_down_w, shared_expert_gate_w = (
+        _extract_shared_expert_weights(module)
+    )
+    return Qwen3MoeRolloutWeights(
+        layout=layout,
+        router_weight=router_weight,
+        num_experts=num_experts,
+        top_k=top_k,
+        renormalize=renormalize,
+        scoring_func=scoring_func,
+        expert_gate_weights=tuple(gate_list),
+        expert_up_weights=tuple(up_list),
+        expert_down_weights=tuple(down_list),
+        shared_gate_weight=shared_gate_w,
+        shared_up_weight=shared_up_w,
+        shared_down_weight=shared_down_w,
+        shared_expert_gate_weight=shared_expert_gate_w,
+    )
+
+
+def _fixed_pairwise_row_sum(values: torch.Tensor) -> torch.Tensor:
+    """Reduce ``[T, N]`` FP32 rows with an explicit adjacent pairwise tree.
+
+    For odd widths, pairs ``(0, 1), (2, 3), ...`` are summed and the trailing
+    element is carried to the next level. This matches a balanced binary tree
+    for power-of-two widths (e.g. Qwen3.6 ``E=256``, ``top_k=8``), and differs
+    from ``det_gemm``'s mid-split tree for non-power-of-two widths.
+    """
+
+    if values.ndim != 2:
+        raise ValueError(f"values must be 2-D [T, N], got {tuple(values.shape)}")
+    width = int(values.size(1))
+    if width < 1:
+        raise ValueError("values must have at least one column")
+    cur = values.to(dtype=torch.float32)
+    while int(cur.size(1)) > 1:
+        n = int(cur.size(1))
+        even = (n // 2) * 2
+        paired = cur[:, 0:even:2] + cur[:, 1:even:2]
+        if n % 2 == 1:
+            cur = torch.cat((paired, cur[:, -1:]), dim=1)
+        else:
+            cur = paired
+    return cur
+
+
+def _fixed_softmax_fp32(logits: torch.Tensor) -> torch.Tensor:
+    """Row-wise FP32 softmax with explicit max, exp, and pairwise sum tree."""
+
+    logits_fp32 = logits.to(dtype=torch.float32)
+    row_max = logits_fp32.amax(dim=-1, keepdim=True)
+    exp_vals = torch.exp(logits_fp32 - row_max)
+    denom = _fixed_pairwise_row_sum(exp_vals)
+    return exp_vals / denom
+
+
+def route_tokens_deterministic(
+    router_logits: torch.Tensor,
+    *,
+    top_k: int,
+    renormalize: bool = True,
+    scoring_func: str = "softmax",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute FP32 router weights and stable tie-breaking top-k indices.
+
+    Uses raw FP32 logits with stable descending ``argsort`` (smaller expert ID
+    wins ties) and explicit pairwise reduction trees for softmax/normalization
+    to prevent device reduction-order drift across batch sizes. Cross-platform
+    CPU-vs-NPU ``exp``/``logsigmoid`` rounding remains a tolerance boundary
+    until a dedicated Ascend router kernel (issue #563 task 13) is plugged in.
+    """
+
+    if router_logits.ndim != 2:
+        raise ValueError(f"router_logits must be 2-D [T, E], got {tuple(router_logits.shape)}")
+    logits_fp32 = router_logits.to(dtype=torch.float32)
+    if scoring_func == "softmax":
+        probs = _fixed_softmax_fp32(logits_fp32)
+    elif scoring_func == "sigmoid":
+        probs = torch.sigmoid(logits_fp32)
+    else:
+        raise RuntimeError(f"unsupported Ascend MoE scoring_func {scoring_func!r}")
+
+    # Stable descending argsort on raw FP32 logits (before softmax/sigmoid)
+    # avoids underflow/saturation ties in probs while breaking exact ties in
+    # favor of the smaller expert index.
+    order = torch.argsort(-logits_fp32, dim=-1, stable=True)
+    topk_indices = order[:, :top_k].contiguous()
+    if renormalize and scoring_func == "sigmoid":
+        # Compute sigmoid(x_i) / sum_j sigmoid(x_j) in log space with the same
+        # fixed pairwise softmax tree so negative logits do not underflow to NaN.
+        topk_logits = torch.gather(logits_fp32, dim=-1, index=topk_indices)
+        topk_weights = _fixed_softmax_fp32(F.logsigmoid(topk_logits))
+    else:
+        topk_weights = torch.gather(probs, dim=-1, index=topk_indices)
+        if renormalize:
+            denom = _fixed_pairwise_row_sum(topk_weights)
+            topk_weights = topk_weights / denom
+    return topk_weights, topk_indices
+
+
+def _validate_router_outputs(
+    topk_weights: Any,
+    topk_indices: Any,
+    *,
+    router_logits: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    check_values: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Contract validation for router outputs.
+
+    Metadata checks (type, shape, device, dtype) always run with zero host
+    synchronization. Expensive value checks (finite, bounds, uniqueness) run
+    only when ``check_values=True`` (custom router backends), using a single
+    combined device-side predicate so the happy path does at most one D2H sync.
+    """
+
+    if not isinstance(topk_weights, torch.Tensor) or not isinstance(topk_indices, torch.Tensor):
+        raise TypeError("router_backend must return a (topk_weights, topk_indices) tensor pair")
+    expected_shape = (int(router_logits.size(0)), top_k)
+    if tuple(topk_weights.shape) != expected_shape or tuple(topk_indices.shape) != expected_shape:
+        raise ValueError(
+            f"router outputs must have shape {expected_shape}, got "
+            f"weights={tuple(topk_weights.shape)} indices={tuple(topk_indices.shape)}"
+        )
+    if topk_weights.device != router_logits.device or topk_indices.device != router_logits.device:
+        raise ValueError(
+            f"router outputs must stay on {router_logits.device}, got "
+            f"weights={topk_weights.device} indices={topk_indices.device}"
+        )
+    if topk_indices.is_floating_point() or topk_indices.dtype == torch.bool:
+        raise TypeError(f"router topk_indices must be an integer tensor, got {topk_indices.dtype}")
+    if topk_weights.dtype != torch.float32:
+        raise TypeError(f"router topk_weights must be float32, got {topk_weights.dtype}")
+    if check_values and topk_weights.numel() > 0:
+        valid = torch.isfinite(topk_weights).all()
+        valid = valid & (topk_indices >= 0).all() & (topk_indices < num_experts).all()
+        if top_k > 1:
+            sorted_ids, _ = torch.sort(topk_indices, dim=-1)
+            valid = valid & ~(sorted_ids[:, 1:] == sorted_ids[:, :-1]).any()
+        if not bool(valid.item()):
+            if not bool(torch.isfinite(topk_weights).all().item()):
+                raise ValueError("router topk_weights must be finite")
+            min_id = int(topk_indices.min().item())
+            max_id = int(topk_indices.max().item())
+            if min_id < 0 or max_id >= num_experts:
+                raise ValueError(
+                    f"router topk_indices out of range [0, {num_experts}): "
+                    f"min={min_id}, max={max_id}"
+                )
+            raise ValueError("router topk_indices must not contain duplicate experts per token")
+    return topk_weights, topk_indices
+
+
+def pairwise_combine_slots(weighted_slots: torch.Tensor) -> torch.Tensor:
+    """Combine ``[T, K, H]`` FP32 slot contributions with a fixed pairwise tree.
+
+    Adjacent slots ``(0, 1), (2, 3), ...`` are summed at each level until one
+    tensor remains, matching the Task 31 MoE fixed-tree combine contract.
+    """
+
+    if weighted_slots.ndim != 3:
+        raise ValueError(
+            f"weighted_slots must be 3-D [T, K, H], got {tuple(weighted_slots.shape)}"
+        )
+    num_slots = int(weighted_slots.size(1))
+    if num_slots < 1:
+        raise ValueError("weighted_slots must have at least one slot")
+    level = [weighted_slots[:, slot, :].to(dtype=torch.float32) for slot in range(num_slots)]
+    while len(level) > 1:
+        next_level: list[torch.Tensor] = []
+        for idx in range(0, len(level), 2):
+            if idx + 1 < len(level):
+                next_level.append(level[idx] + level[idx + 1])
+            else:
+                next_level.append(level[idx])
+        level = next_level
+    return level[0]
+
+
+class VllmAscendMoEOperator:
+    """Deterministic vLLM-Ascend rollout operator for Qwen3 / Qwen3.6 MoE blocks.
+
+    Runs TP=1 / EP=1 rollout inference using ``DetGemmAscendOp`` and
+    ``SwiGLUAscendOp`` (or a pluggable ``moe_backend`` callable once native
+    Ascend MoE kernels from tasks 13-22 are available).
+    """
+
+    backend_id = ASCEND_MOE_BACKEND_ID
+    is_batch_invariant = True
+
+    def __init__(
+        self,
+        *,
+        gemm_factory: Callable[[], Any] | None = None,
+        swiglu_factory: Callable[[], Any] | None = None,
+        moe_backend: Callable[[torch.Tensor, Qwen3MoeRolloutWeights], torch.Tensor] | None = None,
+        router_backend: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> None:
+        self._gemm_factory = gemm_factory
+        self._swiglu_factory = swiglu_factory
+        self._moe_backend = moe_backend
+        self._router_backend = router_backend
+        self._gemm: Any | None = None
+        self._swiglu: Any | None = None
+        self._last_provenance: dict[str, Any] = {}
+
+    def _resolve_gemm(self) -> Any:
+        if self._gemm is None:
+            if self._gemm_factory is not None:
+                self._gemm = self._gemm_factory()
+            else:
+                from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+                self._gemm = DetGemmAscendOp()
+        return self._gemm
+
+    def _resolve_swiglu(self) -> Any:
+        if self._swiglu is None:
+            if self._swiglu_factory is not None:
+                self._swiglu = self._swiglu_factory()
+            else:
+                from rl_engine.backends.ascend.activation.swiglu import SwiGLUAscendOp
+
+                self._swiglu = SwiGLUAscendOp()
+        return self._swiglu
+
+    def _run_per_expert_baseline(
+        self,
+        hidden_2d: torch.Tensor,
+        weights: Qwen3MoeRolloutWeights,
+    ) -> torch.Tensor:
+        """Batch-invariant TP=1/EP=1 MoE forward over DetGemm + SwiGLU."""
+
+        gemm = self._resolve_gemm()
+        swiglu = self._resolve_swiglu()
+        num_tokens, hidden_size = int(hidden_2d.size(0)), int(hidden_2d.size(1))
+        if num_tokens == 0:
+            return hidden_2d.clone()
+
+        router_logits = gemm.linear(hidden_2d, weights.router_weight)
+        router_fn = (
+            self._router_backend
+            if self._router_backend is not None
+            else route_tokens_deterministic
+        )
+        raw_weights, raw_indices = router_fn(
+            router_logits,
+            top_k=weights.top_k,
+            renormalize=weights.renormalize,
+            scoring_func=weights.scoring_func,
+        )
+        check_router_values = (
+            self._router_backend is not None
+            and not bool(getattr(self._router_backend, "skip_runtime_value_checks", False))
+        )
+        topk_weights, topk_indices = _validate_router_outputs(
+            raw_weights,
+            raw_indices,
+            router_logits=router_logits,
+            num_experts=weights.num_experts,
+            top_k=weights.top_k,
+            check_values=check_router_values,
+        )
+
+        # Store per-slot expert outputs in [T, top_k, H], then reduce across
+        # slots with a fixed pairwise FP32 tree so the result matches Task 31
+        # and is invariant to batching and expert dispatch order.
+        slot_outputs = torch.zeros(
+            (num_tokens, weights.top_k, hidden_size),
+            dtype=torch.float32,
+            device=hidden_2d.device,
+        )
+        for expert_id in range(weights.num_experts):
+            matches = (topk_indices == expert_id).nonzero(as_tuple=False)
+            if matches.numel() == 0:
+                continue
+            token_ids = matches[:, 0]
+            slot_ids = matches[:, 1]
+            expert_in = hidden_2d.index_select(0, token_ids).contiguous()
+            gate_out = gemm.linear(expert_in, weights.expert_gate_weights[expert_id])
+            up_out = gemm.linear(expert_in, weights.expert_up_weights[expert_id])
+            activated = swiglu(gate_out, up_out)
+            expert_out = gemm.linear(activated, weights.expert_down_weights[expert_id])
+            slot_outputs[token_ids, slot_ids] = expert_out.to(dtype=torch.float32)
+
+        acc = pairwise_combine_slots(slot_outputs * topk_weights.unsqueeze(-1))
+
+        if weights.shared_gate_weight is not None:
+            assert weights.shared_up_weight is not None
+            assert weights.shared_down_weight is not None
+            s_gate = gemm.linear(hidden_2d, weights.shared_gate_weight)
+            s_up = gemm.linear(hidden_2d, weights.shared_up_weight)
+            s_act = swiglu(s_gate, s_up)
+            s_out = gemm.linear(s_act, weights.shared_down_weight).to(dtype=torch.float32)
+            if weights.shared_expert_gate_weight is not None:
+                gate_val = gemm.linear(hidden_2d, weights.shared_expert_gate_weight).to(
+                    dtype=torch.float32
+                )
+                s_out = s_out * torch.sigmoid(gate_val)
+            acc = acc + s_out
+
+        return acc.to(dtype=hidden_2d.dtype)
+
+    @property
+    def provenance(self) -> Mapping[str, Any]:
+        return {
+            "interface": "vllm.moe.forward",
+            "operator": self.backend_id,
+            "runtime_platform": "npu",
+            "fallback": False,
+            "execution": dict(self._last_provenance),
+        }
+
+    def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+        platform = _require_ffn_accelerator(hidden_states)
+        if platform != "npu":
+            raise RuntimeError(f"VllmAscendMoEOperator requires NPU tensors, got {platform}")
+        tp_world, ep_world = _vllm_moe_parallel_world_sizes()
+        if tp_world != 1 or ep_world != 1:
+            raise RuntimeError(
+                "strict Ascend rollout MoE requires TP=1 and EP=1, "
+                f"got TP={tp_world} EP={ep_world}"
+            )
+        weights = extract_qwen3_moe_weights(module)
+        input_shape = hidden_states.shape
+        hidden_2d = hidden_states.reshape(-1, input_shape[-1]).contiguous()
+        if self._moe_backend is not None:
+            out_2d = self._moe_backend(hidden_2d, weights)
+            actual_backend = getattr(self._moe_backend, "backend_id", self.backend_id)
+            gemm_backend_id = "delegated_to_moe_backend"
+            router_backend_id = "delegated_to_moe_backend"
+            router_cross_platform_exact_declared = False
+            router_runtime_value_checks = False
+            combine_order = "delegated_to_moe_backend"
+        else:
+            out_2d = self._run_per_expert_baseline(hidden_2d, weights)
+            actual_backend = self.backend_id
+            gemm_backend_id = "rlkernel.ascend.det_gemm"
+            router_backend_id = (
+                getattr(self._router_backend, "backend_id", "custom_router_backend")
+                if self._router_backend is not None
+                else "fp32_fixed_tree_stable_topk"
+            )
+            router_cross_platform_exact_declared = bool(
+                getattr(self._router_backend, "cross_platform_exact", False)
+                if self._router_backend is not None
+                else False
+            )
+            router_runtime_value_checks = (
+                self._router_backend is not None
+                and not bool(getattr(self._router_backend, "skip_runtime_value_checks", False))
+            )
+            combine_order = "fixed_slot_pairwise_fp32"
+
+        self._last_provenance = {
+            "framework_layout": "vllm_ascend_moe",
+            "weight_layout": weights.layout,
+            "tp_world_size": tp_world,
+            "ep_world_size": ep_world,
+            "num_experts": weights.num_experts,
+            "top_k": weights.top_k,
+            "renormalize": weights.renormalize,
+            "scoring_func": weights.scoring_func,
+            "has_shared_expert": weights.shared_gate_weight is not None,
+            "has_shared_expert_gate": weights.shared_expert_gate_weight is not None,
+            "runtime_platform": "npu",
+            "actual_backend": actual_backend,
+            "gemm_backend": gemm_backend_id,
+            "router_backend": router_backend_id,
+            "router_cross_platform_exact_declared": router_cross_platform_exact_declared,
+            "router_runtime_value_checks": router_runtime_value_checks,
+            "combine_order": combine_order,
+            "fallback": False,
+            "triton_used": False,
+        }
+        return out_2d.reshape(*input_shape)
+
+
+def _is_moe_module(module: Any) -> bool:
+    return hasattr(module, "gate") and hasattr(module, "experts")
+
+
+class _VllmAscendFFNDispatcher:
+    """Route dense FFN blocks and MoE blocks under one installed ``ffn`` slot."""
+
+    def __init__(
+        self,
+        *,
+        dense_operator: Any | None,
+        moe_operator: VllmAscendMoEOperator,
+    ) -> None:
+        self._dense_operator = dense_operator
+        self._moe_operator = moe_operator
+        self._last_selected: Any = moe_operator
+
+    @property
+    def backend_id(self) -> str:
+        return str(getattr(self._last_selected, "backend_id", ASCEND_MOE_BACKEND_ID))
+
+    @property
+    def provenance(self) -> Mapping[str, Any]:
+        return getattr(self._last_selected, "provenance", {})
+
+    def bind_packed_inference(self, module: Any) -> tuple[int, int]:
+        if self._dense_operator is None:
+            raise RuntimeError("dense FFN operator is not installed for packed inference binding")
+        return self._dense_operator.bind_packed_inference(module)
+
+    def __call__(self, module: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+        if _is_moe_module(module):
+            self._last_selected = self._moe_operator
+            return self._moe_operator(module, hidden_states)
+        if self._dense_operator is None:
+            raise RuntimeError("dense FFN module executed without a dense FFN operator")
+        self._last_selected = self._dense_operator
+        return self._dense_operator(module, hidden_states)
+
+
+def patch_qwen_moe_ffn(
+    integration: VllmIntegration,
+    *,
+    moe_classes: Iterable[type[Any]] | None = None,
+    moe_operator: VllmAscendMoEOperator | None = None,
+) -> tuple[str, ...]:
+    """Patch discovered Qwen3 / Qwen3.6 MoE blocks to route through ``integration``."""
+
+    resolved = tuple(
+        dict.fromkeys(
+            discover_qwen_moe_block_classes() if moe_classes is None else moe_classes
+        )
+    )
+    if not resolved:
+        return ()
+
+    if integration.plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL:
+        existing_ffn = integration._rl_kernel_operators.get("ffn")
+        operator = moe_operator if moe_operator is not None else VllmAscendMoEOperator()
+        if isinstance(existing_ffn, _VllmAscendFFNDispatcher):
+            existing_ffn._moe_operator = operator
+        else:
+            dispatcher = _VllmAscendFFNDispatcher(
+                dense_operator=existing_ffn,
+                moe_operator=operator,
+            )
+            integration.install_operator("ffn", dispatcher)
+
+    installed: list[str] = []
+    for cls in resolved:
+        if hasattr(cls, _MOE_PATCH_MARKER):
+            continue
+        original = cls.forward
+
+        def wrapped(
+            instance: Any,
+            hidden_states: Any,
+            *,
+            _original: Any = original,
+        ) -> Any:
+            def native(_module: Any, value: Any) -> Any:
+                return _original(instance, value)
+
+            return integration.execute("ffn", native, instance, hidden_states)
+
+        setattr(cls, _MOE_PATCH_MARKER, original)
+        setattr(cls, "forward", wrapped)
+        installed.append(f"{cls.__module__}.{cls.__name__}.forward")
+
+    if installed:
+        existing_hook = integration.readback()["installed_hooks"].get("ffn", "")
+        parts = [p for p in existing_hook.split(",") if p]
+        for hook in installed:
+            if hook not in parts:
+                parts.append(hook)
+        integration.record_installed_hook("ffn", ",".join(parts))
+    return tuple(installed)
+
+
+def patch_qwen_moe_compute_logits(
+    integration: VllmIntegration,
+    *,
+    causal_lm_classes: Iterable[type[Any]] | None = None,
+    get_pp_group_fn: Callable[[], Any] | None = None,
+    get_tp_group_fn: Callable[[], Any] | None = None,
+) -> tuple[str, ...]:
+    """Patch MoE CausalLM ``compute_logits`` to publish rollout linear-logp context."""
+
+    resolved = tuple(
+        dict.fromkeys(
+            discover_qwen_moe_causal_lm_classes()
+            if causal_lm_classes is None
+            else causal_lm_classes
+        )
+    )
+    if not resolved:
+        return ()
+
+    if get_pp_group_fn is None or get_tp_group_fn is None:
+        from vllm.distributed import get_pp_group, get_tp_group
+
+        if get_pp_group_fn is None:
+            get_pp_group_fn = get_pp_group
+        if get_tp_group_fn is None:
+            get_tp_group_fn = get_tp_group
+
+    installed: list[str] = []
+    for cls in resolved:
+        if hasattr(cls, _MOE_LOGITS_PATCH_MARKER):
+            continue
+        original = cls.compute_logits
+
+        def wrapped(
+            instance: Any,
+            hidden_states: Any,
+            *,
+            _original: Any = original,
+            _get_pp: Callable[[], Any] = get_pp_group_fn,
+            _get_tp: Callable[[], Any] = get_tp_group_fn,
+        ) -> Any:
+            lm_head = getattr(instance, "lm_head", None)
+            if lm_head is None:
+                raise RuntimeError("strict Ascend MoE rollout logp requires an LM-head")
+            setattr(lm_head, STRICT_PROJECTION_MARKER, "lm_head")
+            logits = _original(instance, hidden_states)
+            if not _get_pp().is_last_rank:
+                return logits
+            shard_indices = getattr(lm_head, "shard_indices", None)
+            weight = getattr(lm_head, "weight", None)
+            if shard_indices is None or not isinstance(weight, torch.Tensor):
+                raise RuntimeError("strict Ascend MoE rollout logp requires a real LM-head shard")
+            tp = _get_tp()
+            publish_rollout_linear_logp_context(
+                hidden_states,
+                weight,
+                getattr(lm_head, "bias", None),
+                tp_group=tp.device_group,
+                vocab_start_index=int(shard_indices.padded_org_vocab_start_index),
+                global_vocab_size=int(lm_head.num_embeddings_padded),
+                real_vocab_size=int(
+                    getattr(lm_head, "_rl_kernel_real_vocab_size", lm_head.org_vocab_size)
+                ),
+            )
+            return logits
+
+        setattr(cls, _MOE_LOGITS_PATCH_MARKER, original)
+        setattr(cls, "compute_logits", wrapped)
+        installed.append(f"{cls.__module__}.{cls.__name__}.compute_logits")
+
+    if installed:
+        existing_hook = integration.readback()["installed_hooks"].get("logp", "")
+        parts = [p for p in existing_hook.split(",") if p]
+        for hook in installed:
+            if hook not in parts:
+                parts.append(hook)
+        integration.record_installed_hook("logp", ",".join(parts))
+    return tuple(installed)
+
+
+def patch_qwen_moe_attention_projections(
+    *,
+    attention_classes: Iterable[type[Any]] | None = None,
+) -> tuple[str, ...]:
+    """Mark Qwen3 / Qwen3.6 MoE attention QKV and O projections for strict GEMM."""
+
+    resolved = tuple(
+        dict.fromkeys(
+            discover_qwen_moe_attention_classes()
+            if attention_classes is None
+            else attention_classes
+        )
+    )
+    if not resolved:
+        return ()
+
+    installed: list[str] = []
+    for cls in resolved:
+        if hasattr(cls, _MOE_ATTN_PATCH_MARKER):
+            continue
+        original_init = cls.__init__
+
+        def wrapped_init(
+            instance: Any,
+            *args: Any,
+            _original_init: Any = original_init,
+            **kwargs: Any,
+        ) -> None:
+            _original_init(instance, *args, **kwargs)
+            qkv_proj = getattr(instance, "qkv_proj", None)
+            if qkv_proj is not None:
+                setattr(qkv_proj, STRICT_PROJECTION_MARKER, "qkv")
+            o_proj = getattr(instance, "o_proj", None)
+            if o_proj is not None:
+                setattr(o_proj, STRICT_PROJECTION_MARKER, "o_proj")
+
+        setattr(cls, _MOE_ATTN_PATCH_MARKER, original_init)
+        setattr(cls, "__init__", wrapped_init)
+        installed.append(f"{cls.__module__}.{cls.__name__}.__init__")
+    return tuple(installed)
+
+
+def assert_qwen_moe_rollout_hooks_active(
+    integration: VllmIntegration,
+    *,
+    model: Any | None = None,
+    require_moe_ffn: bool = True,
+    require_attention_projections: bool = True,
+    require_lm_head: bool = True,
+) -> dict[str, Any]:
+    """Verify that MoE block, attention projection, and LM-head hooks actually hit.
+
+    Prevents silent fallback when a target vLLM-Ascend build renames Qwen3.6
+    model classes so dynamic discovery skips patching.
+    """
+
+    readback = integration.readback()
+    failures: list[str] = []
+    summary: dict[str, Any] = {
+        "moe_ffn_calls": 0,
+        "marked_qkv_projections": 0,
+        "marked_o_projections": 0,
+        "marked_lm_heads": 0,
+    }
+
+    if require_moe_ffn:
+        ffn_entry = readback["operators"].get("ffn")
+        if ffn_entry is None or int(ffn_entry.get("call_count", 0)) <= 0:
+            failures.append("MoE FFN hook recorded zero executions")
+        elif ffn_entry.get("backend_id") != ASCEND_MOE_BACKEND_ID:
+            failures.append(
+                f"FFN executed with unexpected backend {ffn_entry.get('backend_id')!r}, "
+                f"expected {ASCEND_MOE_BACKEND_ID!r}"
+            )
+        else:
+            summary["moe_ffn_calls"] = int(ffn_entry["call_count"])
+
+    if require_lm_head:
+        logp_hooks = readback["installed_hooks"].get("logp", "")
+        if "compute_logits" not in logp_hooks:
+            failures.append("no compute_logits hook installed for logp")
+        if integration.plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
+            logp_entry = readback["operators"].get("logp")
+            if logp_entry is None or int(logp_entry.get("call_count", 0)) <= 0:
+                failures.append("strict logp operator recorded zero executions")
+            else:
+                summary["logp_calls"] = int(logp_entry["call_count"])
+
+    if (
+        require_attention_projections
+        and integration.plan.implementation_for("attention", "rollout")
+        is Implementation.RL_KERNEL
+    ):
+        attn_entry = readback["operators"].get("attention")
+        if attn_entry is None or int(attn_entry.get("call_count", 0)) <= 0:
+            failures.append("strict attention operator recorded zero executions")
+        else:
+            summary["attention_calls"] = int(attn_entry["call_count"])
+
+    if model is not None:
+        modules = model.modules() if hasattr(model, "modules") else (model,)
+        for sub in modules:
+            marker = getattr(sub, STRICT_PROJECTION_MARKER, None)
+            if marker == "qkv":
+                summary["marked_qkv_projections"] += 1
+            elif marker == "o_proj":
+                summary["marked_o_projections"] += 1
+            elif marker == "lm_head":
+                summary["marked_lm_heads"] += 1
+        if require_attention_projections:
+            if summary["marked_qkv_projections"] == 0:
+                failures.append("model has zero qkv_proj modules marked for strict GEMM")
+            if summary["marked_o_projections"] == 0:
+                failures.append("model has zero o_proj modules marked for strict GEMM")
+        if require_lm_head and summary["marked_lm_heads"] == 0:
+            failures.append("model has zero lm_head modules marked for strict GEMM")
+
+    if failures:
+        raise RuntimeError(
+            "vLLM-Ascend MoE rollout hooks are incomplete: " + "; ".join(failures)
+        )
+    return summary
+
+
+__all__ = [
+    "ASCEND_MOE_BACKEND_ID",
+    "STRICT_PROJECTION_MARKER",
+    "Qwen3MoeRolloutWeights",
+    "VllmAscendMoEOperator",
+    "assert_qwen_moe_rollout_hooks_active",
+    "discover_qwen_moe_attention_classes",
+    "discover_qwen_moe_block_classes",
+    "discover_qwen_moe_causal_lm_classes",
+    "extract_qwen3_moe_weights",
+    "pairwise_combine_slots",
+    "patch_qwen_moe_attention_projections",
+    "patch_qwen_moe_compute_logits",
+    "patch_qwen_moe_ffn",
+    "route_tokens_deterministic",
+]
