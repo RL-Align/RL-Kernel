@@ -1,0 +1,63 @@
+# AReaL training-outcome experiments (RFC #872, tasks 17–21)
+
+Scripts that run and report the arms of the training-quality protocol
+(`configs/integrations/orchestrators/areal/protocol_v0.yaml`, task 16): data preparation,
+launch, held-out evaluation, run capture and reporting. Every number in a report is computed
+from run artefacts; nothing is typed in by hand. Decision rules are the protocol module's own
+functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
+`final_window_score`, `sustained_time_to_target`, `classify_pilot_outcome`).
+
+| module | does |
+|---|---|
+| `prepare_data.py` | DAPO-Math-17k (VIME converter, deduplicated, decontaminated against AIME 2024 and MATH500 with the protocol's stock-phrasing threshold), MATH500, AIME 2024 (Maxwell-Jia), GSM8K; plain-text DAPO answer-line prompts plus `data.prompt_suffix`; sha256 manifest with the removed rows |
+| `grader.py` | `dapo_answer_line_v1` (training reward +1/-1, strict) and `dapo_answer_line_math_verify_v1` (held-out score: strict OR math-verify 0.8.0 equivalence) |
+| `train_dapo.py` | AReaL entry point: `RLVRWorkflow`, plain-text prompts (no chat template), the pinned grader as reward |
+| `protocol_view.py` | typed read access to the protocol |
+| `arms.py`, `spec.py`, `configs/.../baseline_v0.yaml` | arm → launcher mapping; run spec; layout and engine settings shared by all arms |
+| `launcher.py`, `run_arm.py` | one run of (arm, phase, seed): AReaL config = prototype launcher + the protocol's `arm_overrides`, validated by AReaL's parser; revisions pinned; deviations (smoke, calibration) recorded |
+| `revisions.py` | AReaL / RL-Kernel / engines / model-config hashes per run, and a pins check |
+| `eval_heldout.py` | offline evaluation of the HF checkpoints with one native vLLM engine, outside the training clock |
+| `capture.py` | `run_record.json`: per-update stats, clocks, generated tokens, realized staleness, evaluations, status (failed, short and cancelled runs too) |
+| `report.py`, `figures.py` | targets, sustained time-to-target, margins, pilot decision, stability events, per-eval / per-step CSV, summary-table rows, curves |
+
+`run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
+`rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
+until the task 4 adapter replaces it; without it the run stops with that message. B2 is
+refused until a launcher implements relaxed presets.
+
+## Run one arm
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.prepare_data --out "$DATA" --download
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.run_arm \
+    --arm B0 --phase pilot_a --seed 1 --run-id pilot_a-B0-s1 --out "$RUNS" \
+    --model "$QWEN3_8B_BASE" --data "$DATA" --areal-root "$AREAL" [--pins pins.json]
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.eval_heldout \
+    --run-dir "$RUNS/pilot_a-B0-s1" --data "$DATA" --base-model "$QWEN3_8B_BASE" --shard 0/8
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.capture "$RUNS/pilot_a-B0-s1"
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.report --runs "$RUNS"/* --out "$REPORT"
+```
+
+## Definitions
+
+- **Updates** = optimizer steps. AReaL saves checkpoint `globalstep{g}` right after the PPO
+  update of step `g`, so it holds the weights after `g + 1` updates.
+- **Clock** (protocol `launch_to_step_end_minus_eval_and_save`): per-update wall time (time
+  between stats commits; the first update is the sum of its phases) without checkpoint save
+  and evaluation time, plus start-up (model load, vLLM start, graph capture). Start-up is
+  also reported on its own. **GPU-hours** = clock × all 8 GPUs.
+- **Generated tokens** = AReaL's `version_stats/n_valid_generated_tokens`, summed.
+- **Target** per benchmark = `targets.frozen_targets`, else `target_from_b0` on the B0 runs
+  of the same phase and mode (s0 = B0's step-0 score); a B0 gain below
+  `targets.min_b0_gain` makes it uninformative (no target).
+- **Time-to-target** = the first evaluation that starts `consecutive_evals` evaluations at
+  or above the target; a crossing not confirmed before the run ends is censored.
+- **Step time vs native** = steady-state mean per-update time (first update skipped) over
+  the B0 runs of the same group, 95 % bootstrap interval over updates.
+- **Realized staleness** = token-weighted lag distribution from AReaL's `version_stats`
+  (lag0, lag1, lag2+, mean, max); an arm whose lag0 fraction differs from B0's by more than
+  0.10 is flagged.
+- **Held-out score** = avg@n with `dapo_answer_line_math_verify_v1`: the last `Answer:` line,
+  correct if it matches the reference after DAPO normalisation or math-verify 0.8.0 finds it
+  equivalent; targets and margins use it. The strict `dapo_answer_line_v1` score (also the
+  training reward rule) is reported alongside as `score_strict`.
