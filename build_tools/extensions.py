@@ -275,6 +275,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/engram/dsv41_engram.cu")
             # DSv4 selected-token log-probability (dsv4-logprob-v1).
             cuda_sources.append("csrc/cuda/logprob/dsv4_logprob.cu")
+            # Per-row bitwise diff for the regression harness (bitwise-row-diff-v1).
+            cuda_sources.append("csrc/cuda/utils/bitwise_row_diff.cu")
             # DSv4 MoE router (top-6 / hash routing and its dX backward).
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
