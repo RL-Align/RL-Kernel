@@ -165,6 +165,49 @@ def _tuple(x):
     return x if isinstance(x, tuple) else (x,)
 
 
+def _difference(actual, expected):
+    assert actual.shape == expected.shape
+    diff = (actual.float() - expected.float()).abs()
+    differing = torch.count_nonzero(diff).item()
+    return dict(
+        elements=diff.numel(),
+        differing=differing,
+        fraction=differing / diff.numel(),
+        max_abs=diff.max().item(),
+    )
+
+
+def _repeat_row(row, size):
+    assert len(row) == 1
+    return row.expand(size, *row.shape[1:]).contiguous()
+
+
+def _check_singleton_batches(case, originals, batched, fixture, allow_gap):
+    layout = (
+        f" For {fixture}, repeat the singleton row inputs and upstream gradient to "
+        "16, 32 and 128 rows and compare row 0 to the singleton."
+    )
+    case["layout_check"] += layout
+    checks = {}
+    for size in (16, 32, 128):
+        checks[str(size)] = {
+            name: _difference(row[:1], originals[name]) for name, row in batched(size).items()
+        }
+        for name, metrics in checks[str(size)].items():
+            if metrics["differing"]:
+                assert allow_gap, (case["operator"], name, size, metrics)
+                case["batch_invariance"][name] = False
+                case["status"] = "qualified_with_gap"
+                if case["gap_details"] is None:
+                    case["gap_details"] = dict(
+                        property="batch_invariance", expected="torch.equal", observed={}
+                    )
+                case["gap_details"]["observed"][f"{fixture} {name} at batch {size}"] = metrics
+    if case["gap_details"]:
+        case["gap_details"]["reproducer"] = case["layout_check"]
+    case.setdefault("singleton_batches", {})[fixture] = checks
+
+
 def accuracy(got: Tensor, expected: Tensor, reference: str, tolerance: float) -> Case:
     """Relative L2 and absolute peak error over every element."""
     assert got.shape == expected.shape, (got.shape, expected.shape)
@@ -235,6 +278,7 @@ class Audit:
         allow_bi_gap=False,
         required_kernel=None,
         isolated_row=None,
+        singleton_batch=None,
         layout="Prepend the first row and reverse the original rows; restore output order.",
     ):
         case = self.case(op, shape, direction, profile)
@@ -251,7 +295,7 @@ class Audit:
         del repeated
         other = _tuple(variant())
         bi = {name: torch.equal(a, b) for name, a, b in zip(outputs, got, other, strict=True)}
-        failures = {
+        failures: Case = {
             n: (a.float() - b.float()).abs().max().item()
             for n, a, b in zip(outputs, got, other, strict=True)
             if not bi[n]
@@ -278,6 +322,10 @@ class Audit:
                 observed=failures,
                 reproducer=layout + (" Also compare the middle row alone." if isolated_row else ""),
             )
+        if singleton_batch is not None:
+            _check_singleton_batches(
+                case, dict(zip(outputs, got, strict=True)), singleton_batch, "seeded", allow_bi_gap
+            )
         del got, other
         names = _launches(strict)
         if required_kernel:
@@ -300,7 +348,21 @@ class Audit:
         self.cases.append(case)
         return case
 
-    def reject(self, op, shape, profile, call, exception, substring, control, invalid=False):
+    def reject(
+        self,
+        op,
+        shape,
+        profile,
+        call,
+        exception,
+        substring,
+        control,
+        invalid=False,
+        *,
+        direction="forward",
+        control_op=None,
+        control_direction="forward",
+    ):
         try:
             call()
             torch.cuda.synchronize()
@@ -311,7 +373,9 @@ class Audit:
             )
         else:
             raise AssertionError(f"{op} unexpectedly accepted {shape}")
-        case = self.case(op, shape, "forward", profile)
+        if control_op:
+            detail.update(control_operator=control_op, control_direction=control_direction)
+        case = self.case(op, shape, direction, profile)
         case.update(
             execution_ok=False,
             status="passed" if invalid else "fail_closed_unsupported",
@@ -319,15 +383,19 @@ class Audit:
             model_semantics_match=invalid,
         )
         self.cases.append(case)
+        return case
 
 
 def _gemm(audit):
     from rl_engine.backends.cuda.gemm.det_gemm import (
+        DetGemmOp,
         det_gemm_backend_id,
         det_gemm_linear,
         det_gemm_linear_input_gradient,
         det_gemm_linear_weight_gradient,
     )
+
+    from rl_engine.ops.gemm.canonical_linear import canonical_linear_fp32
 
     backend = det_gemm_backend_id()
     for k, n in (*PROJECTIONS, (H, 64)):
@@ -363,6 +431,11 @@ def _gemm(audit):
                 dy.double() @ w.double(),
                 lambda: det_gemm_linear_input_gradient(_expand(dy), w)[1:].flip((0,)),
                 isolated_row=(mid, lambda: det_gemm_linear_input_gradient(dy[mid : mid + 1], w)),
+                singleton_batch=(
+                    (lambda size: {"out": det_gemm_linear_input_gradient(_repeat_row(dy, size), w)})
+                    if m == 1
+                    else None
+                ),
                 allow_bi_gap="cublaslt" in backend,
             )
             case = audit.measure(
@@ -383,6 +456,32 @@ def _gemm(audit):
                 det_gemm_linear_weight_gradient(x, dy),
                 det_gemm_linear_weight_gradient(x.flip((0,)), dy.flip((0,))),
             )
+            if backend.endswith(".sm90.v1") and (m, k, n) == (16, H, 9216):
+                direct = DetGemmOp()
+                audit.measure(
+                    type(direct).__name__,
+                    shape,
+                    "forward",
+                    "BF16 linear passing control",
+                    lambda: direct.linear(x, w),
+                    lambda: F.linear(x, w),
+                    x.double() @ w.double().T,
+                    lambda: direct.linear(_expand(x), w)[1:].flip((0,)),
+                    required_kernel="det_gemm_sm90_kernel",
+                )
+                _canonical(
+                    audit,
+                    canonical_linear_fp32,
+                    shape,
+                    x,
+                    w,
+                    dy.float(),
+                    lambda x, w: F.linear(x.float(), w.float()),
+                    F.linear,
+                    family="cuda",
+                    parameter_id="qsa",
+                    missing_rowwise=("forward", type(direct).__name__, "forward"),
+                )
 
 
 def _expand(rows):
@@ -422,7 +521,7 @@ def _differentiable(
     """Hold upstream contributions fixed for parameter VJPs, reverse rows for token VJPs."""
     expanded = tuple(_expand(x) if i in row_args else x for i, x in enumerate(args))
     fp64 = tuple(x.double() if x.is_floating_point() else x for x in args)
-    case = audit.measure(
+    forward_case = audit.measure(
         name,
         shape,
         "forward",
@@ -434,6 +533,7 @@ def _differentiable(
         tolerance=tolerance,
         required_kernel=(required or {}).get("forward"),
     )
+    cases = {"forward": forward_case}
     for direction, indices, names in gradients:
         token_local = all(i in row_args for i in indices)
         if token_local:
@@ -448,6 +548,12 @@ def _differentiable(
                 torch.cat((x, x[:1])) if i in row_args else x for i, x in enumerate(args)
             )
             variant = _vjp(strict, padded, indices, torch.cat((dy, torch.zeros_like(dy[:1]))))
+
+        def singleton_batch(size):
+            batch = tuple(_repeat_row(x, size) if i in row_args else x for i, x in enumerate(args))
+            grads = _vjp(strict, batch, indices, _repeat_row(dy, size))()
+            return dict(zip(names, grads, strict=True))
+
         grad_case = audit.measure(
             name,
             shape,
@@ -466,7 +572,9 @@ def _differentiable(
                 else "Append the first input row with zero upstream gradient."
             ),
             allow_bi_gap=(allow_dx_gap and token_local) or (allow_dw_gap and not token_local),
+            singleton_batch=singleton_batch if token_local and shape.get("T") == 1 else None,
         )
+        cases[direction] = grad_case
         if not token_local:
             permuted = tuple(x.flip((0,)) if i in row_args else x for i, x in enumerate(args))
             ordered = _vjp(strict, args, indices, dy)()
@@ -474,11 +582,118 @@ def _differentiable(
             grad_case["permutation_invariance"] = all(
                 torch.equal(a, b) for a, b in zip(ordered, shuffled, strict=True)
             )
-    return case
+    return cases
+
+
+def _canonical(audit, entry, shape, x, w, dy, native, golden, *, missing_rowwise=None, **kwargs):
+    """Measure one keyed CUDA graph per invocation, including its session-owned weight VJP."""
+    from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+
+    name = f"{entry.__module__}:{entry.__name__}"
+    positions = torch.arange(len(x), device=x.device)
+    keys = torch.stack((torch.zeros_like(positions), positions), dim=1)
+    embedding = not x.is_floating_point()
+    order = positions[[0, 2, 1]] if embedding else positions.flip((0,))
+    indices = [1] if embedding else [0, 1]
+    outputs = ("dW",) if embedding else ("dX", "dW")
+    x64 = x if embedding else x.double()
+    profile = "logical-key CUDA session"
+
+    def run(rows, logical_keys, grad=None):
+        with canonical_backward_session() as session:
+
+            def op(a, b):
+                return entry(a, b, logical_keys=logical_keys, **kwargs)
+
+            if grad is None:
+                return op(rows, w)
+            result = _vjp(op, (rows, w), indices, grad)()
+            session.validate_complete()
+            return result
+
+    def reject_missing_binding(call):
+        direction, control_op, control_direction = missing_rowwise
+        message = "module 'rl_engine._C' has no attribute 'det_gemm_rowwise_fwd_fp32'"
+        case = audit.reject(
+            name,
+            shape,
+            profile,
+            call,
+            AttributeError,
+            message,
+            shape,
+            direction=direction,
+            control_op=control_op,
+            control_direction=control_direction,
+        )
+        rejection = case["rejection"]
+        assert rejection["message"] == message
+        rejection["cause"] = (
+            "On 93384d0f det_gemm_rowwise_fwd_fp32 is defined in "
+            "csrc/cuda/embedding/embedding_lm_head_sm90.cu:317 "
+            "and has no Python binding in csrc/bindings/ops.cpp."
+        )
+
+    if missing_rowwise and missing_rowwise[0] == "forward":
+        reject_missing_binding(lambda: run(x, keys))
+        return
+
+    padded_x = torch.cat((x[:1], x[order]))
+    padded_keys = torch.cat((torch.full_like(keys[:1], -1), keys[order]))
+    padded_dy = torch.cat((torch.zeros_like(dy[:1]), dy[order]))
+    inverse = order.argsort()
+    layout = "Reorder rows with their logical keys and prepend an inactive key with zero gradient."
+    audit.measure(
+        name,
+        shape,
+        "forward",
+        profile,
+        lambda: run(x, keys),
+        lambda: native(x, w),
+        golden(x64, w.double()),
+        lambda: run(padded_x, padded_keys)[1:][inverse],
+        tolerance=0 if embedding else 0.012,
+        layout=layout,
+    )
+
+    if missing_rowwise:
+        reject_missing_binding(lambda: run(x, keys, dy))
+        return
+
+    def variant():
+        grads = run(padded_x, padded_keys, padded_dy)
+        return grads if embedding else (grads[0][1:][inverse], grads[1])
+
+    case = audit.measure(
+        name,
+        shape,
+        "dW" if embedding else "backward",
+        profile,
+        lambda: run(x, keys, dy),
+        lambda: _vjp(native, (x, w), indices, dy)(),
+        _vjp(golden, (x64, w.double()), indices, dy.double())(),
+        variant,
+        outputs=outputs,
+        tolerance=0 if embedding else 0.012,
+        layout=layout,
+    )
+    case["latency"]["scope"] = "forward and backward, fresh graph for each sample"
+    original = run(x, keys, dy)[-1]
+    permuted = run(x[order], keys[order], dy[order])[-1]
+    case["permutation_invariance"] = torch.equal(original, permuted)
+    assert case["permutation_invariance"], (name, shape)
+    if embedding:
+        case["duplicate_id_permutation"] = dict(
+            upstream=dy[:, 0].tolist(),
+            logical_positions=positions.tolist(),
+            reordered_positions=order.tolist(),
+            observed=[original[0, 0].item(), permuted[0, 0].item()],
+        )
 
 
 def _embedding(audit):
     from rl_engine.backends.cuda.embedding.embedding import SM90EmbeddingOp
+    from rl_engine.ops.embedding.canonical_embedding import canonical_embedding
 
     op = SM90EmbeddingOp()
     name = type(op).__name__
@@ -550,10 +765,23 @@ def _embedding(audit):
             reproducer="ID 0 repeated; BF16 gradients [256,1,-256] vs [256,-256,1].",
         ),
     )
+    _canonical(
+        audit,
+        canonical_embedding,
+        case["shape"],
+        ids,
+        w,
+        dy,
+        F.embedding,
+        F.embedding,
+        forward_op=op,
+        family="cuda",
+    )
 
 
 def _lm_head(audit):
     from rl_engine.backends.cuda.embedding.lm_head import SM90LMHeadOp
+    from rl_engine.ops.embedding.canonical_lm_head import canonical_cuda_lm_head_fp32
 
     op = SM90LMHeadOp()
     w = rand(V, H, scale=H**-0.5)
@@ -573,6 +801,17 @@ def _lm_head(audit):
             allow_dw_gap=True,
             required={"dX": "det_gemm_naive"},
         )
+    _canonical(
+        audit,
+        canonical_cuda_lm_head_fp32,
+        dict(T=16, V=V, H=H),
+        rand(16, H),
+        w,
+        rand(16, V, scale=V**-0.5, dtype=torch.float32),
+        lambda x, w: F.linear(x.float(), w.float()),
+        F.linear,
+        missing_rowwise=("backward", type(op).__name__, "dX"),
+    )
 
 
 def _activation(audit):
@@ -602,6 +841,7 @@ def _activation(audit):
 
 def _rmsnorm(audit):
     from rl_engine.backends.cuda.norm.rmsnorm import RMSNormCudaOp
+    from rl_engine.ops.norm.canonical_rmsnorm import canonical_cuda_rmsnorm
 
     op = RMSNormCudaOp()
     for d in (2048, 256, 128):
@@ -620,7 +860,7 @@ def _rmsnorm(audit):
                 def native(x, w):
                     return F.rms_norm(x.float(), (x.shape[-1],), w.float(), eps=1e-6).to(x.dtype)
 
-                case = _differentiable(
+                cases = _differentiable(
                     audit,
                     type(op).__name__,
                     dict(T=t, D=d, eps=1e-6),
@@ -634,34 +874,57 @@ def _rmsnorm(audit):
                     dy,
                 )
                 if profile.startswith("BF16"):
-                    actual = op(x, weight)
-                    full = op(x, 1 + offset.float())
-                    diff = (actual.float() - full.float()).abs()
-                    count = int(torch.count_nonzero(diff))
-                    case["fp32_1_plus_w"] = dict(
-                        elements=diff.numel(),
-                        differing=count,
-                        fraction=count / diff.numel(),
-                        max_abs=diff.max().item(),
-                        max_bf16_ulps=(
-                            actual.view(torch.int16).int() - full.view(torch.int16).int()
+
+                    def evaluate(w):
+                        dx, dw = _vjp(op, (x, w), [0, 1], dy)()
+                        return {"forward": op(x, w), "dX": dx, "dW": dw}
+
+                    folded = evaluate(weight)
+                    full = evaluate(1 + offset.float())
+                    for direction, case in cases.items():
+                        actual, expected = folded[direction], full[direction]
+                        metrics = _difference(actual, expected)
+                        metrics.update(
+                            actual_dtype=str(actual.dtype), expected_dtype=str(expected.dtype)
                         )
-                        .abs()
-                        .max()
-                        .item(),
+                        if direction == "forward":
+                            # Both outputs use the same sign at each coordinate.
+                            metrics["max_bf16_ulps"] = (
+                                (actual.view(torch.int16).int() - expected.view(torch.int16).int())
+                                .abs()
+                                .max()
+                                .item()
+                            )
+                        if direction == "dW":
+                            metrics["equal_after_bf16_cast"] = torch.equal(
+                                actual, expected.to(BF16)
+                            )
+                        case["fp32_1_plus_w"] = metrics
+                        case["model_semantics_match"] = metrics["differing"] == 0
+                        if not case["model_semantics_match"]:
+                            case.update(
+                                status="qualified_with_gap",
+                                gap_details=dict(
+                                    property="FP32 effective 1+w",
+                                    expected="equal returned values",
+                                    observed=metrics,
+                                    reproducer=f"Compare {direction} from the same CUDA op with "
+                                    "BF16 pre-folded and FP32 effective weights, fixing x and dY.",
+                                ),
+                            )
+                if (t, d) == (16, H) and profile == "FP32 effective 1+w":
+                    _canonical(
+                        audit,
+                        canonical_cuda_rmsnorm,
+                        dict(T=t, D=d, eps=1e-6),
+                        x,
+                        weight,
+                        dy,
+                        native,
+                        golden,
+                        eps=1e-6,
+                        parameter_id="norm",
                     )
-                    case["model_semantics_match"] = count == 0
-                    if count:
-                        case.update(
-                            status="qualified_with_gap",
-                            gap_details=dict(
-                                property="FP32 (1+w) before final BF16 rounding",
-                                expected="byte equality",
-                                observed=case["fp32_1_plus_w"],
-                                reproducer="Compare BF16 pre-folded scale "
-                                "with the FP32 effective scale in the same CUDA operator.",
-                            ),
-                        )
 
 
 def _selected(z, ids):
@@ -819,7 +1082,7 @@ def _logprob(audit):
             (fused, type(fused).__name__),
             (frozen, "sm90_deterministic_linear_logp"),
         ):
-            _differentiable(
+            cases = _differentiable(
                 audit,
                 name,
                 dict(T=t, V=V, H=H),
@@ -842,6 +1105,15 @@ def _logprob(audit):
                 allow_dx_gap=True,
                 allow_dw_gap=True,
             )
+            if t == 1:
+
+                def boundary_target(size):
+                    args = (_repeat_row(x, size), w, ids.new_zeros(size))
+                    return {"dX": _vjp(linear, args, [0], dy.new_ones(size))()[0]}
+
+                _check_singleton_batches(
+                    cases["dX"], boundary_target(1), boundary_target, "target_id=0, dLP=1", True
+                )
         if t == 1:
             audit.reject(
                 type(fused).__name__,
@@ -943,6 +1215,10 @@ def _shared_expert(audit):
             total, mlp, gate, *weights = padded()
             return total[:-1], mlp[:-1], gate[:-1], *weights
 
+        def singleton_batch(size):
+            dx = backward(_repeat_row(x, size), _repeat_row(dy, size))()[:3]
+            return dict(zip(("dX", "dX_mlp", "dX_gate"), dx, strict=True))
+
         case = audit.measure(
             name,
             shape,
@@ -952,6 +1228,7 @@ def _shared_expert(audit):
             eager_backward(args, dy),
             eager_backward(fp64, dy.double())(),
             variant,
+            singleton_batch=singleton_batch if t == 1 else None,
             outputs=("dX", "dX_mlp", "dX_gate", "dW_fc1", "dW_fc2", "dW_gate"),
             tolerance=0.03,
             layout="Append the first input row with zero upstream gradient.",
@@ -1239,11 +1516,11 @@ def qualify(family: str) -> list[Case]:
     audit = Audit(family)
     RUNNERS[family](audit)
     expected_counts = dict(
-        embedding=12,
-        lm_head=12,
+        embedding=14,
+        lm_head=14,
         logprob=49,
-        rmsnorm=108,
-        gemm=324,
+        rmsnorm=110,
+        gemm=326 if audit.cases[0]["operator"] == "rlkernel.det_gemm.sm90.v1" else 324,
         activation=16,
         shared_expert=8,
         route_plan=6,
@@ -1254,10 +1531,12 @@ def qualify(family: str) -> list[Case]:
     for case in audit.cases:
         validate_case(case)
         if not case["execution_ok"]:
+            rejection = case["rejection"]
             assert any(
-                control["operator"] == case["operator"]
-                and control["shape"] == case["rejection"]["passing_control"]
-                and control["direction"] == "forward"
+                control["operator"] == rejection.get("control_operator", case["operator"])
+                and control["shape"] == rejection["passing_control"]
+                and control["direction"] == rejection.get("control_direction", "forward")
+                and control["execution_ok"]
                 and control["status"] == "passed"
                 for control in audit.cases
             ), (case, "missing passing control")

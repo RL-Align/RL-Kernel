@@ -50,15 +50,92 @@ def test_local_smoke():
     assert len(q.local_smoke()) == 4
 
 
+def test_cuda_guard(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="requires a CUDA SM90 device"):
+        q.qualify("logprob")
+
+
 @hopper
 @pytest.mark.parametrize("family", q.FAMILIES)
 def test_hopper_family(family, monkeypatch):
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
     cases = q.qualify(family)
     gaps = [c for c in cases if c["status"] == "qualified_with_gap"]
+    canonical = {
+        "embedding": "embedding.canonical_embedding:canonical_embedding",
+        "lm_head": "embedding.canonical_lm_head:canonical_cuda_lm_head_fp32",
+        "rmsnorm": "norm.canonical_rmsnorm:canonical_cuda_rmsnorm",
+        "gemm": "gemm.canonical_linear:canonical_linear_fp32",
+    }
+    records = {
+        c["direction"]: c
+        for c in cases
+        if c["operator"] == "rl_engine.ops." + canonical.get(family, "")
+    }
+    if family in canonical:
+        backward = "dW" if family == "embedding" else "backward"
+        assert set(records) == ({"forward"} if family == "gemm" else {"forward", backward})
+    if family in {"embedding", "lm_head", "rmsnorm"}:
+        kernel = {
+            "embedding": "embedding_sm90_forward",
+            "lm_head": "lm_head_sm90_forward",
+            "rmsnorm": "rmsnorm_fwd_kernel",
+        }[family]
+        assert records["forward"]["status"] == "passed"
+        assert any(kernel in launch for launch in records["forward"]["actual_kernel_launch"])
+    if family in {"gemm", "lm_head"}:
+        direction, direct, control_direction = (
+            ("forward", "DetGemmOp", "forward")
+            if family == "gemm"
+            else ("backward", "SM90LMHeadOp", "dX")
+        )
+        failed = records[direction]
+        assert failed["status"] == "fail_closed_unsupported"
+        assert failed["latency"] is None and failed["actual_kernel_launch"] is None
+        rejection = failed["rejection"]
+        assert rejection["exception_type"] == "AttributeError"
+        assert (
+            rejection["message"]
+            == "module 'rl_engine._C' has no attribute 'det_gemm_rowwise_fwd_fp32'"
+        )
+        assert (rejection["control_operator"], rejection["control_direction"]) == (
+            direct,
+            control_direction,
+        )
+        (control,) = (
+            c
+            for c in cases
+            if c["operator"] == direct
+            and c["direction"] == control_direction
+            and c["shape"] == rejection["passing_control"] == failed["shape"]
+        )
+        assert control["status"] == "passed" and control["actual_kernel_launch"]
+    if family in {"embedding", "rmsnorm"}:
+        backward = "dW" if family == "embedding" else "backward"
+        assert records[backward]["status"] == "passed"
+        assert records[backward]["permutation_invariance"]
+        assert records[backward]["batch_invariance"] == (
+            {"dW": True} if family == "embedding" else {"dX": True, "dW": True}
+        )
+        backward_launch = (
+            "warpMergeSort" if family == "embedding" else "reduce_rows_fp32_left_fold_kernel"
+        )
+        assert any(
+            backward_launch in launch for launch in records[backward]["actual_kernel_launch"]
+        )
+        if family == "embedding":
+            assert records[backward]["duplicate_id_permutation"] == {
+                "upstream": [256, 1, -256],
+                "logical_positions": [0, 1, 2],
+                "reordered_positions": [0, 2, 1],
+                "observed": [1, 1],
+            }
     if family == "gemm":
         shapes = {
-            (c["shape"]["M"], c["shape"]["K"], c["shape"]["N"], c["direction"]) for c in cases
+            (c["shape"]["M"], c["shape"]["K"], c["shape"]["N"], c["direction"])
+            for c in cases
+            if c["operator"] == "rlkernel.det_gemm.sm90.v1"
         }
         matrix = {
             (m, k, n, way)
@@ -69,22 +146,51 @@ def test_hopper_family(family, monkeypatch):
         controls = {(m, 2048, 64, way) for m in (1, 7, 128) for way in ("forward", "dX", "dW")}
         assert shapes == matrix | controls
     if family == "embedding":
-        assert [c["gap_details"]["observed"] for c in gaps] == [[0, 1]]
+        assert [(c["operator"], c["gap_details"]["observed"]) for c in gaps] == [
+            ("SM90EmbeddingOp", [0, 1])
+        ]
         assert any(c.get("rejection", {}).get("exception_type") == "RuntimeError" for c in cases)
     if family == "logprob":
-        assert any(
-            c["operator"] == "FusedLinearLogpSM90Op" and c["direction"] == "dX" for c in gaps
+        singleton = {
+            c["operator"]: c for c in gaps if c["direction"] == "dX" and c["shape"]["T"] == 1
+        }
+        assert set(singleton) == {"FusedLinearLogpSM90Op", "sm90_deterministic_linear_logp"}
+        for case in singleton.values():
+            assert case["batch_invariance"] == {"dX": False}
+            assert set(case["singleton_batches"]["seeded"]) == {"16", "32", "128"}
+        fast = singleton["FusedLinearLogpSM90Op"]["singleton_batches"]["seeded"]
+        for probe in fast.values():
+            assert probe["dX"]["elements"] == q.H
+            assert (probe["dX"]["differing"], probe["dX"]["max_abs"]) == (7, 0.000244140625)
+        frozen = singleton["sm90_deterministic_linear_logp"]["singleton_batches"][
+            "target_id=0, dLP=1"
+        ]
+        assert (frozen["128"]["dX"]["differing"], frozen["128"]["dX"]["max_abs"]) == (
+            2,
+            0.0001220703125,
         )
         assert any(
             c["status"] == "fail_closed_unsupported" and c["shape"]["label"] == -100 for c in cases
         )
     if family == "rmsnorm":
-        folded = [c for c in cases if "fp32_1_plus_w" in c]
-        assert len(folded) == 12
-        assert all(
-            c["fp32_1_plus_w"]["differing"] > 0 and c["status"] == "qualified_with_gap"
-            for c in folded
-        )
+        folded = {
+            (c["shape"]["T"], c["shape"]["D"], c["direction"]): c
+            for c in cases
+            if c["profile"] == "BF16 pre-folded 1+w"
+        }
+        assert set(folded) == {
+            (t, d, direction)
+            for t in (1, 16, 256, 2048)
+            for d in (128, 256, 2048)
+            for direction in ("forward", "dX", "dW")
+        }
+        for (_, _, direction), case in folded.items():
+            assert case["fp32_1_plus_w"]["differing"] > 0
+            assert not case["model_semantics_match"] and case["status"] == "qualified_with_gap"
+            if direction == "dW":
+                assert case["fp32_1_plus_w"]["equal_after_bf16_cast"]
+        dx = folded[16, 2048, "dX"]["fp32_1_plus_w"]
+        assert (dx["differing"], dx["elements"], dx["max_abs"]) == (8926, 32768, 0.03125)
     if family == "shared_expert":
         assert all(c["unfused_p5_byte_equal"] for c in cases if c["direction"] == "forward")
         for c in cases:

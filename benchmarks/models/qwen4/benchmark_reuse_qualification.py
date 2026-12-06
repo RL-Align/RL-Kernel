@@ -80,7 +80,11 @@ def report():
         shape = case["shape"]
         return shape["M"], shape["N"], shape["K"], case["direction"]
 
-    native = {key(c): c["latency"]["native_ms"] for c in result["cases"] if c["family"] == "gemm"}
+    native = {
+        key(c): c["latency"]["native_ms"]
+        for c in result["cases"]
+        if c["reported_backend_id"] == "rlkernel.det_gemm.sm90.v1"
+    }
     for case in lt["cases"]:
         timing = case["latency"]
         timing["native_ms"] = native[key(case)]

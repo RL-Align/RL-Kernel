@@ -7,8 +7,11 @@ projection layout `90d317c06a31765c1ab8326ac1afe60533be01a4`. The artifact conta
 extension SHA-256, exact profiler event names, errors and timings for each case.
 [H200 qualification JSON](../validation/qwen4-qw4-08-reuse-qualification-hopper.json)
 
-Across 870 operator/profile/shape/direction checks, **779 passed, 87 qualified with a gap and
-4 failed closed as unsupported**. The 779 includes the successful embedding bounds check.
+Across 878 operator/profile/shape/direction checks against the unmodified upstream `93384d0f`
+operators, **759 passed, 113 qualified with a gap and 6 failed closed as unsupported**.
+The 759 includes the successful embedding bounds check; the 6 fail-closed rejections comprise
+MoE `top_k=8`, dense attention `D=72` and `D=256`, fused linear logprob label `−100`, and the
+two canonical CUDA entries affected by the unbound `det_gemm_rowwise_fwd_fp32` symbol.
 
 ## RFC §5.1 coverage
 
@@ -40,11 +43,11 @@ the `top_k=20, top_p=0.95` support over the real vocabulary.
 
 | Row | Verdict on the specified profile | Observed launches and result |
 |---:|---|---|
-| 1 | `qualified_with_gap` | `embedding_sm90_forward_kernel` matches `F.embedding` exactly. Sorted-segment backward repeats exactly and preserves fixed contributions. Reordering duplicate IDs changes the BF16 sum. |
-| 2 | `qualified_with_gap` | `lm_head_sm90_forward_kernel` and scalar `det_gemm_naive` for `dX` preserve token rows. At T=64 the repeated `dW` is identical, but adding a zero-gradient row changes it. |
+| 1 | `qualified_with_gap` | `embedding_sm90_forward_kernel` matches `F.embedding` exactly. Sorted-segment backward repeats exactly and preserves fixed contributions. Reordering duplicate IDs changes the direct BF16 sum. The canonical embedding gives the FP64 sum in both orders. |
+| 2 | Direct `dW` qualifies with a gap, canonical backward fails closed | `lm_head_sm90_forward_kernel` and scalar `det_gemm_naive` for `dX` preserve token rows. At T=64 the repeated `dW` is identical, but adding a zero-gradient row changes it. |
 | 3 | Mixed | `batch_invariant_logp_sm90_kernel` and Triton `_batch_invariant_logp_bwd_kernel` pass, including ignored rows. FP32 `DeterministicLogpCUDAOp` passes forward and backward. WS2 tile stats and backward pass. Both linear-logprob profiles exhibit backward layout gaps. The fast entry rejects −100. |
 | 4 | `passed` for standard and FP32 effective weights, `qualified_with_gap` for BF16 pre-folding | `rmsnorm_fwd_kernel`, `rmsnorm_bwd_dx_kernel` and `reduce_rows_fp32_left_fold_kernel` preserve the specified batch layouts at all three widths. |
-| 5 | `qualified_with_gap` on SM90 `dW`, `passed` on cuBLASLt no-split-K | All 15 projections at M=1,7,16,64,128,512,2048 exercise forward, `dX` and `dW`. Row-position and singleton checks pass. Actual SM90 launches include `det_gemm_sm90_kernel`, `det_gemm_naive` and `det_gemm_db_small_k`. |
+| 5 | SM90 `dW` qualifies with a gap, cuBLASLt no-split-K passes, canonical CUDA linear fails closed | All 15 projections at M=1,7,16,64,128,512,2048 exercise forward, `dX` and `dW`. Row-position and singleton checks pass. Actual SM90 launches include `det_gemm_sm90_kernel`, `det_gemm_naive` and `det_gemm_db_small_k`. |
 | 6 | `passed` | `silu_forward_kernel`, `silu_backward_kernel`, `swiglu_forward_kernel` and `swiglu_backward_kernel` pass at widths 256 and 512. |
 | 7 | `qualified_with_gap` | BF16 P5 `fused_shared_expert_sm90` matches the unfused epilogue byte-for-byte. Full forward and both terms of `dX` pass. Appending a masked contributor changes the composed parameter VJPs at T=128 and 1024. |
 | 8 | `fail_closed_unsupported` at top-k 8 | The six-slot control launches `count_kernel`, `scan_kernel`, `scatter_kernel` and `slot_sum_kernel`. Dispatch gathers, combine and backward fan-in pass with E=256 and H=2048. |
@@ -54,8 +57,10 @@ the `top_k=20, top_p=0.95` support over the real vocabulary.
 ### Reproducing numerical and semantic gaps
 
 * **Embedding.** Use ID 0 three times with upstream BF16 values `[256,1,-256]` at each hidden
-  coordinate. The observed `dW[0]` is 0. Reordering to `[256,-256,1]` gives 1, the FP64 sum.
-  Appending the same ID with zero gradient preserves the original result.
+  coordinate. Direct `SM90EmbeddingOp` returns 0 in that order and 1 for `[256,-256,1]`.
+  With `canonical_embedding`, the second ordering carries logical positions `[0,2,1]`.
+  Its keyed FP32 reduction returns 1 at every coordinate of `dW[0]` in both orders, matching
+  the FP64 sum. Appending the same ID with zero gradient preserves each entry's result.
 * **SM90 weight gradients.** For each projection compare `dY.T @ X` with the result after
   appending `X[:1]` and an all-zero upstream row. The contraction length changes while all
   contributors keep their relative order. SM90 GEMM exposes discrepancies in 61 weight-gradient cases at M=64,128,512,2048.
@@ -72,11 +77,16 @@ the `top_k=20, top_p=0.95` support over the real vocabulary.
 * **Logprob.** The single-device WS2 simulation scans each logical TP2/4/8 shard on the H200,
   gathers the owning target logit, concatenates 64 tile partials (3880 columns each) in global
   order and checks exact selected logprob and LSE equality against TP1. For the fused linear
-  operator, prepend one row and reverse the original rows, then restore their order after the
+  operator at T>1, prepend one row and reverse the original rows, then restore their order after the
   VJP. The fast backward trace contains `fused_linear_logp_backward_dlogits_bf16_row_kernel`
   and library GEMM launches, including split-K reductions on this fast path. At T=8 and T=128,
   the maximum `dX` differences are 0.00048828125 and 0.0009765625. The comparison entry `sm90_deterministic_linear_logp` also shows
-  layout-sensitive gradients. Filter padding labels before calling the fused linear entry.
+  layout-sensitive gradients. For T=1, both entries qualify with a gap. Repeat the seeded
+  singleton inputs, label and upstream gradient to batches of 16, 32 and 128 and compare row 0
+  to the singleton. Each batch changes 7 of 2,048 fused `dX` elements (maximum 0.000244140625).
+  The comparison entry matches on that fixture. With the same hidden row and weight, target ID 0
+  and unit upstream gradient, its T=128 result changes 2 of 2,048 elements (maximum
+  0.0001220703125). Filter padding labels before calling the fused linear entry.
 * **Router.** With 513 equal scores, choosing 512 returns `[512,511,…,1]`. The golden ranks by
   descending `ordered_bits(score)` and descending local index. With 256 tied experts and
   top-k 8 it returns `[255,254,…,248]`. The maintainer contract requires `[0,1,…,7]`.
@@ -100,24 +110,53 @@ golden, dtype and threshold for each output. Norm weights use epsilon 1e−6. Bi
 latency and launch evidence. An unexpected exception aborts the run.
 
 Latency is the median of three CUDA-event samples following one warmup, including work issued
-by the Python operator entry point. Profiling takes place in a separate invocation. For backward,
-the forward tape is prepared before timing. The shared-expert measurement includes backward
+by the Python operator entry point. Profiling takes place in a separate invocation. Canonical backward
+samples time a fresh forward and backward for both the strict and native entries. Other backward
+samples use a forward tape prepared before timing. The shared-expert measurement includes backward
 rematerialization. Both GEMM ratios use the matching native PyTorch timing from the SM90
 process with default BLAS settings. Single-GPU TP simulations measure arithmetic and ownership
 only. The JSON retains full kernel event names with template arguments and helper launches.
 
+### Canonical CUDA entries
+
+The canonical embedding and RMSNorm fixtures check forward and backward against FP64,
+including a keyed row permutation and an inactive row with zero upstream gradient. At
+T=3, canonical embedding returns 1 in both duplicate-ID orders. At T=16 and D=2048,
+canonical RMSNorm uses the FP32 effective weight.
+
+| Canonical entry and direction | Qwen4 geometry | Qualification evidence |
+|---|---|---|
+| `canonical_embedding`, forward and backward | T=3, V=248320, H=2048 | SM90 embedding lookup, keyed sort and indexed reduction |
+| `canonical_cuda_rmsnorm`, forward and backward | T=16, D=2048 | RMSNorm forward, input gradient and FP32 left-fold weight reduction |
+| `canonical_cuda_lm_head_fp32`, forward | T=16, H=2048, V=248320 | `lm_head_sm90_forward_kernel<float, float>` |
+| `canonical_cuda_lm_head_fp32`, backward | Same untied LM head | Missing rowwise GEMM binding. The direct `SM90LMHeadOp` `dX` is the passing control. |
+| `canonical_linear_fp32(..., family="cuda")`, forward | M=16, 2048→9216 QSA projection | Missing rowwise GEMM binding. The control calls `DetGemmOp.linear` at the same shape. Forward rejection prevents a backward measurement. |
+
+On `93384d0f`, `csrc/cuda/embedding/embedding_lm_head_sm90.cu:317` defines
+`det_gemm_rowwise_fwd_fp32`. The Python bindings in `csrc/bindings/ops.cpp` omit it.
+The two affected calls raise `AttributeError: module 'rl_engine._C' has no attribute 'det_gemm_rowwise_fwd_fp32'`.
+The harness requires that exact exception and a measured passing control for each
+`fail_closed_unsupported` verdict.
+
 ### Effective RMSNorm weights
 
 At T=2048, the same CUDA op processed identical BF16 inputs twice. One call received
-`bf16(1 + w.float())`, the other received the FP32 effective weight. The largest change was one
+`bf16(1 + w.float())`, the other received the FP32 effective weight. The largest forward change was one
 BF16 ULP at each width. Standard weights and FP32 effective weights passed the independent FP64
 reference and fixed-contribution forward/backward checks across T=1,16,256,2048.
 
-| Width | Differing outputs / elements | Fraction | Max absolute difference |
+| Width | Differing forward outputs / elements | Fraction | Max absolute difference |
 |---:|---:|---:|---:|
 | 2048 | 1,101,882 / 4,194,304 | 26.27% | 0.03125 |
 | 256 | 147,701 / 524,288 | 28.17% | 0.03125 |
 | 128 | 65,014 / 262,144 | 24.80% | 0.03125 |
+
+All 12 pre-folded shapes differ from the FP32 effective-weight call in forward, `dX` and
+returned `dW`. At T=16, D=2048, pre-folding changes 8,926 of 32,768 `dX` elements
+(maximum 0.03125) with identical inputs and upstream gradients. The operator returns
+`dW` in its weight dtype. At that shape all 2,048 BF16 values differ from the FP32
+return (maximum 0.031219482421875). Casting the FP32 `dW` to BF16 gives exact equality
+at every shape. The JSON records both the raw comparison and this cast check.
 
 ### GEMM dispatch
 
@@ -137,24 +176,24 @@ respectively. All 324 cuBLASLt cases passed and their profiler traces contained 
 
 | Operator and workload | Strict ms | Native ms | Strict/native |
 |---|---:|---:|---:|
-| Embedding forward, T=128 | 0.266 | 0.091 | 2.91× |
-| Untied LM head forward, T=16 | 14.832 | 0.330 | 45.01× |
-| Untied LM head `dX`, T=16 | 37.185 | 0.372 | 100.03× |
-| Untied LM head `dW`, T=16 | 4.121 | 0.427 | 9.66× |
-| Batch-invariant selected logprob forward, T=32 | 0.253 | 0.301 | 0.84× |
-| WS2 selected logprob and LSE, T=32 | 2.223 | 0.594 | 3.74× |
-| Fused linear logprob forward, T=32 | 4.495 | 0.483 | 9.31× |
-| RMSNorm BF16 pre-folded forward, T=D=2048 | 0.155 | 0.197 | 0.79× |
-| TP1 Q+gate+KV, 2048→9216, M=128, SM90 | 0.230 | 0.115 | 2.01× |
-| TP1 Q+gate+KV, 2048→9216, M=128, cuBLASLt | 0.138 | 0.115 | 1.20× |
-| TP1 Q+gate+KV+indexer, 2048→9856, M=128, SM90 | 0.221 | 0.114 | 1.94× |
-| TP1 Q+gate+KV+indexer, 2048→9856, M=128, cuBLASLt | 0.138 | 0.114 | 1.21× |
-| SwiGLU forward, T=256, I=512 | 0.104 | 0.096 | 1.08× |
-| Shared-expert BF16 chain forward, T=128 | 0.465 | 0.390 | 1.19× |
-| Shared-expert composed backward, T=128 | 1.909 | 1.227 | 1.56× |
-| Six-slot combine, T=16 | 0.088 | 0.843 | 0.10× |
-| Stable top-512, 3 rows × 4096 columns | 0.097 | 1.809 | 0.05× |
-| Causal GQA D=128 control forward, B=2, S=8 | 0.173 | 0.231 | 0.75× |
+| Embedding forward, T=128 | 0.086 | 0.026 | 3.34× |
+| Untied LM head forward, T=16 | 14.755 | 0.267 | 55.22× |
+| Untied LM head `dX`, T=16 | 36.946 | 0.266 | 138.94× |
+| Untied LM head `dW`, T=16 | 3.981 | 0.322 | 12.38× |
+| Batch-invariant selected logprob forward, T=32 | 0.157 | 0.129 | 1.22× |
+| WS2 selected logprob and LSE, T=32 | 0.622 | 0.212 | 2.94× |
+| Fused linear logprob forward, T=32 | 4.180 | 0.403 | 10.37× |
+| RMSNorm BF16 pre-folded forward, T=D=2048 | 0.045 | 0.055 | 0.82× |
+| TP1 Q+gate+KV, 2048→9216, M=128, SM90 | 0.157 | 0.033 | 4.75× |
+| TP1 Q+gate+KV, 2048→9216, M=128, cuBLASLt | 0.037 | 0.033 | 1.13× |
+| TP1 Q+gate+KV+indexer, 2048→9856, M=128, SM90 | 0.156 | 0.033 | 4.70× |
+| TP1 Q+gate+KV+indexer, 2048→9856, M=128, cuBLASLt | 0.039 | 0.033 | 1.18× |
+| SwiGLU forward, T=256, I=512 | 0.026 | 0.026 | 0.98× |
+| Shared-expert BF16 chain forward, T=128 | 0.209 | 0.109 | 1.91× |
+| Shared-expert composed backward, T=128 | 0.512 | 0.332 | 1.54× |
+| Six-slot combine, T=16 | 0.025 | 0.234 | 0.11× |
+| Stable top-512, 3 rows × 4096 columns | 0.037 | 0.510 | 0.07× |
+| Causal GQA D=128 control forward, B=2, S=8 | 0.045 | 0.049 | 0.92× |
 
 ## Reproduce on Hopper (H100/H200)
 
@@ -168,8 +207,7 @@ mkdir -p "$TMPDIR" "$TRITON_CACHE_DIR"
 python -m pytest -v -rs --basetemp="${TMPDIR}/pytest" \
   tests/models/qwen4/test_reuse_shape_qualification.py
 
-python benchmarks/models/qwen4/benchmark_reuse_qualification.py \
-  --out docs/validation/qwen4-qw4-08-reuse-qualification-hopper.json
+python -m benchmarks.models.qwen4.benchmark_reuse_qualification --out docs/validation/qwen4-qw4-08-reuse-qualification-hopper.json
 ```
 
 The benchmark starts a fresh process per GEMM backend. The cuBLASLt worker sets
