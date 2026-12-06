@@ -13,6 +13,7 @@ GPU. Entry points live in `rl_engine.ops.linear_attn`; kernels live in
 | `causal_conv1d_sequence` | 21 | width-W depthwise causal conv with boundary state; forward and backward |
 | `gdn_gates`, `gdn_qk_l2norm` | 22 | decay/beta gates and Q/K L2 norm (`vllm_decode_v1` formulas) |
 | `gated_delta_rule_recurrent` | 23 | canonical fixed-order recurrence; same signature as `gated_delta_rule_sequence` |
+| `gated_delta_rule_decode_` | QW4-17 | one decode token per sequence, state bank updated in place; bitwise equal to the recurrence |
 
 All entry points take packed variable-length sequences: `cu_seqlens` is a CPU
 int vector, as in the Task 20 contract. Each sequence names its own state slot
@@ -247,6 +248,83 @@ Results on B200 (torch 2.14, Triton 3.8, vLLM 0.33), GDN layers 0, 1, 2, 4,
 
 [v71659]: https://github.com/vllm-project/vllm/pull/71659
 
+## Qwen4-35B-A3B recurrent decode (RFC #923 QW4-17)
+
+`gated_delta_rule_decode_(mixed_qkv, a, b, A_log, dt_bias, state, indices, *,
+contract, out=None, check_indices=False)` takes one token per sequence (`[B,
+...]`) and updates the `[blocks, HV, V, K]` bank in place at the named slots.
+Unlike `gated_delta_rule_recurrent`, it does not copy the bank. It does no
+host sync, and once its per-device offset cache covers `B` it allocates
+nothing, so it can be captured in a CUDA graph. Slot range and distinctness
+are the caller's precondition, as in vLLM's decode; `check_indices=True` checks
+them at the cost of a device sync.
+
+Decode launches the canonical recurrence kernel itself, with `cu_seqlens =
+arange(B + 1)` and FP32 `A_log`/`dt_bias`, so prefill and decode run one
+binary and the result is bitwise equal to the recurrence. Variants were
+measured on B200 (Triton 3.8) and rejected:
+
+- A one-token specialization of the same kernel kept the outputs but changed
+  about 1% of the FP32 state bits.
+- A 4-wide V tile, any multi-warp launch, and for BF16 state also 16- and
+  128-wide tiles, changed state or output bits.
+- An explicit FMA in the state update did not make the 4-wide tile agree.
+
+Both the state update and the K reductions depend on how the compiler
+schedules the whole kernel, so tile shape, warps and specialization stay
+pinned.
+
+Qwen4's config sets `mamba_ssm_dtype: float32`, and vLLM 0.33 takes the serving
+state dtype from it; BF16 state is the `--mamba-ssm-cache-dtype bfloat16`
+override. Both are supported, and they are a named profile difference: BF16
+state rounds after every token.
+
+`tools/validation/models/qwen4/qwen4_gdn_recurrent_decode_check.py` feeds real
+inputs: seeded hidden states through the layer's real projections and conv,
+with the real `A_log` and `dt_bias`. For FP32 and BF16 state it gates:
+
+- prefill of four prompts, then 64 in-place decode steps, bitwise equal to one
+  recurrent call (outputs and state);
+- a sequence decoded alone equals the same sequence in a batch of 64;
+- per-rank decode at TP 2/4/8 equals the slice of the full decode;
+- CUDA-graph replay equals eager;
+- FP32-state decode error within 4x the BF16 rounding of an FP64 recurrence.
+
+It reports BF16-state error, vLLM 0.33's packed decode over the same steps and
+timing.
+
+Results on B200 (torch 2.14, Triton 3.8, vLLM 0.33), GDN layers 0, 1, 2, 4,
+5, 6, 8, 9 and 10:
+
+- Every gate passes on every layer.
+- With FP32 state, decode output error against FP64 equals the BF16 rounding
+  of the FP64 output (1.63-1.66e-3); final state error is 1.1-1.9e-6.
+- With BF16 state, output error is 1.4-2.0e-2 and state error 1.5-1.9e-2,
+  about 10x FP32 state. Only 29-53% of its outputs are bit-equal to the
+  FP32-state outputs.
+- vLLM 0.33's `fused_recurrent_gated_delta_rule_packed_decode`, run from the
+  same prefill state, never matches the RL-Kernel state bit for bit. The
+  difference is about 1e-7 relative for FP32 state and 1e-4 for BF16 state.
+  Its outputs first differ at decode step 2 to 8. On Blackwell vLLM 0.33
+  narrows the V tile to 4 or 8 for K = V = 128; its FP32 state equals
+  RL-Kernel's kernel run with a 4-wide tile. A strict rollout must therefore
+  bind `gated_delta_rule_decode_` rather than vLLM's decode.
+
+Time for one decode step on a 513-slot bank, in ms:
+
+| State | B | `gated_delta_rule_decode_` | `gated_delta_rule_recurrent` | vLLM packed decode |
+| --- | --- | --- | --- | --- |
+| FP32 | 1 | 0.042 | 0.472 | 0.032 |
+| FP32 | 32 | 0.057 | 0.502 | 0.044 |
+| FP32 | 256 | 0.243 | 0.688 | 0.207 |
+| BF16 | 1 | 0.042 | 0.303 | 0.033 |
+| BF16 | 32 | 0.053 | 0.316 | 0.042 |
+| BF16 | 256 | 0.151 | 0.431 | 0.169 |
+
+The functional recurrence is dominated by copying the bank. At small `B` both
+decodes are launch-bound; the in-place op spends its extra ~0.01 ms on
+host-side validation.
+
 ## Validation
 
 ```bash
@@ -255,6 +333,8 @@ python -m pytest tests/ops/linear_attn tests/reference/linear_attn -q -rs
 python benchmarks/operators/linear_attn/gdn_prior_art.py --out gdn_prior_art.json
 python tools/validation/models/qwen4/qwen4_gdn_projection_conv_check.py \
     --weights <dir with config.json, index and the layer's shards> --layer 0 --out qwen4_gdn.json
+python tools/validation/models/qwen4/qwen4_gdn_recurrent_decode_check.py \
+    --weights <dir with config.json, index and the layer's shards> --layer 0 --out qwen4_gdn_decode.json
 ```
 
 CUDA tests skip without a GPU. The vLLM agreement test skips without vLLM
