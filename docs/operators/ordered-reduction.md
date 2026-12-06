@@ -2,8 +2,7 @@
 
 Use these helpers when a fused Triton kernel and an eager PyTorch reference
 need to combine the same values in the same order. They share two signatures.
-Computing a nonempty reduction requires a registered strategy. The framework
-PR provides the API and harness with an empty registry.
+Pass `ReductionOrdering.LEFT_FOLD.value` to visit values from left to right.
 
 ```python
 sum(input, axis=None, reduction_ordering=None)
@@ -14,6 +13,19 @@ The API reduces the selected axis in the input dtype. Negative axes count from t
 end and `axis=None` selects all elements in logical row-major order.
 `sum` passes its arguments to `reduce` with built-in addition. Triton's
 `ordered.add` and `ordered.mul` correspond to `torch.add` and `torch.mul`.
+
+### Left fold
+
+For a row `[a, b, c]`, built-in addition evaluates `((+0 + a) + b) + c`.
+Built-in multiplication starts at one. A custom combiner `f` evaluates
+`f(f(a, b), c)`, returning a single leaf directly. For a lone `-0.0`,
+built-in addition gives `+0.0`. Multiplication and a custom addition preserve
+`-0.0`. Each step rounds in the prepared dtype. On BF16 input `[256, 1, 1]`
+the result is 256. Casting the input to FP32 before the call gives 258.
+
+A single Triton program can load a row in two pieces. Use one accumulator in
+logical position order. In FP32 the row `[1e8, 1, -1e8, 1]` yields 1. Summing
+the halves independently and then adding their subtotals yields 0.
 
 For example, to compute one product per row, choose a `ReductionOrdering`
 member on the host. Pass its `.value` as the fused kernel's `ORDER` argument
@@ -60,8 +72,8 @@ rows and returns an empty tensor of shape `(0,)`.
 
 Import `ReductionOrdering` from `rl_engine.contracts.operators.ordered_reduction`.
 Add one enum member in the same PR as its PyTorch and Triton implementations.
-`reduction_ordering=None` requests the shared default. The release default
-will be chosen after the strategies have been benchmarked.
+`reduction_ordering=None` uses the available `LEFT_FOLD` on this branch.
+The release default will be chosen after the strategies have been benchmarked.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new
 member runs the CPU sum tests and gets a benchmark case for each backend.
@@ -82,11 +94,11 @@ checks each result before another call can reuse its buffer.
 python -m pytest -q tests/ops/reduction tests/benchmarks/test_ordered_reduction.py
 python -m benchmarks.operators.reduction.benchmark_ordered_reduction --operation sum
 python -m benchmarks.operators.reduction.benchmark_ordered_reduction --list-inputs
+python -m benchmarks.operators.reduction.benchmark_ordered_reduction --measure --operation sum --warmup 5 --repeats 20
 ```
 
-The benchmark CLI lists providers by default. With an empty ordering registry,
-`sum` and `add` print a notice that only the two native baselines are available.
-Listing or timing `mul` or `sub` reports an error until a strategy is available.
+The benchmark CLI lists providers by default. Pass `--measure` to compare the
+ordered outputs bit for bit and emit the synchronized GPU timings as JSON lines.
 Use `--list-inputs` to see the row count, source length, padded width, dtype and
 column stride of each input.
 `benchmark_inputs(operation, device=device)` yields `(source_length, x)` for

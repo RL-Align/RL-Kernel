@@ -4,9 +4,7 @@
 
 Import ``ordered`` from ``rl_engine.reference.reduction``. To compare the two
 backends, prepare the same values, dtype and padding, then pass the same axis
-and ordering. A nonempty input needs a registered strategy. While the registry
-is empty, the reference handles empty shapes and raises ``NotImplementedError``
-for inputs that require arithmetic.
+and ordering. ``LEFT_FOLD`` visits each element of the selected axis in order.
 """
 
 from collections.abc import Callable
@@ -14,8 +12,33 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+
 # A combiner takes two partial results and returns one tensor of the same shape and dtype.
 Combine = Callable[[Tensor, Tensor], Tensor]
+_SIGNED_STORAGE = {torch.uint16: torch.int16, torch.uint32: torch.int32, torch.uint64: torch.int64}
+
+
+def _left_fold(rows: Tensor, combine: Combine) -> Tensor:
+    """Fold the last axis from left to right, rounding each step in the input dtype."""
+    dtype = rows.dtype
+    if dtype in _SIGNED_STORAGE and (combine is torch.add or combine is torch.mul):
+        # Modular addition and multiplication have the same low bits in signed storage.
+        # PyTorch has limited kernel coverage for these unsigned types.
+        rows = rows.view(_SIGNED_STORAGE[dtype])
+
+    first = rows[..., 0]
+    if combine is torch.add:
+        if dtype == torch.bool:
+            combine = torch.logical_xor  # Addition at Triton's one-bit storage width.
+        acc = combine(torch.zeros_like(first), first)
+    elif combine is torch.mul:
+        acc = combine(torch.ones_like(first), first)
+    else:
+        acc = first
+    for index in range(1, rows.shape[-1]):
+        acc = combine(acc, rows[..., index])
+    return acc.view(dtype) if rows.dtype != dtype else acc
 
 
 def reduce(
@@ -39,19 +62,26 @@ def reduce(
     A non-callable combiner raises ``TypeError``. A zero-length reduction axis
     raises ``ValueError``. Along axis 1, shape ``(2, 0)`` has two empty rows
     and raises this error. Shape ``(0, 3)`` has no output rows and returns
-    shape ``(0,)``. Nonempty inputs raise ``NotImplementedError`` while the
-    strategy registry is empty.
+    shape ``(0,)``. For ``LEFT_FOLD``, built-in addition and multiplication start
+    from positive zero and one, respectively. A custom callable starts from the
+    first input value.
     """
     if not callable(combine_fn):
         raise TypeError("combine_fn must be an elementwise binary callable")
-    if input.numel() == 0:
-        rows = input.reshape(-1) if axis is None else input.movedim(axis, -1)
-        if rows.shape[-1] == 0:
-            raise ValueError("ordered reductions require a nonempty reduction axis")
+    values = input.reshape(1) if input.ndim == 0 else input
+    rows = values.reshape(-1) if axis is None else values.movedim(axis, -1)
+    if rows.shape[-1] == 0:
+        raise ValueError("ordered reductions require a nonempty reduction axis")
+    order = (
+        ReductionOrdering.LEFT_FOLD
+        if reduction_ordering is None
+        else ReductionOrdering(reduction_ordering)
+    )
+    if rows.numel() == 0:
         return rows[..., 0]  # The reduction axis has values, but there are no output rows.
-
-    # TODO: Dispatch nonempty inputs when the first strategy lands.
-    raise NotImplementedError("No ordered reduction strategy is implemented yet")
+    if order is ReductionOrdering.LEFT_FOLD:
+        return _left_fold(rows, combine_fn)
+    raise NotImplementedError(f"Missing PyTorch reduction for {order.value}")
 
 
 def sum(
