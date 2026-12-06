@@ -21,7 +21,7 @@ Contract (the fast MoE session replaces the reference behind this call)::
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 
@@ -112,7 +112,30 @@ def slot_order_merge(rows: torch.Tensor, route_weights: torch.Tensor) -> torch.T
     return acc.to(rows.dtype)
 
 
-def triton_moe(
+TRITON_KERNEL_ID = "rl_engine.triton.inkling2_moe[d6038218e,interleaved-w13]+ink28-slot-order-merge"
+
+
+def triton_moe_kernel_id() -> str:
+    """Kernel id of :func:`triton_moe`, following ``moe_triton.ARITHMETIC_CONTRACT``.
+
+    ``moe_triton`` reads its GEMM switches (e.g. ``torch._grouped_mm`` for the
+    BF16 expert GEMMs) at import and appends a tag to the Triton kernels'
+    contract; that tag is appended here, so the id says which GEMMs ran. Without
+    a tag the id is :data:`TRITON_KERNEL_ID`. A contract that does not extend the
+    kernels' one is recorded in full, never dropped.
+    """
+    from rl_engine.backends.shared.triton.moe import inkling2_moe as kernels
+    from rl_engine.models.inkling2 import moe_triton
+
+    contract, base = moe_triton.ARITHMETIC_CONTRACT, kernels.ARITHMETIC_CONTRACT
+    if contract == base:
+        return TRITON_KERNEL_ID
+    if contract.startswith(base):
+        return TRITON_KERNEL_ID + contract[len(base) :]
+    return f"{TRITON_KERNEL_ID}[contract={contract}]"
+
+
+def _triton_moe(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
     route_weights: torch.Tensor,
@@ -140,9 +163,20 @@ def triton_moe(
     )
 
 
-triton_moe.kernel_id = (  # type: ignore[attr-defined]
-    "rl_engine.triton.inkling2_moe[d6038218e,interleaved-w13]+ink28-slot-order-merge"
-)
+class _TritonMoE:
+    """:func:`_triton_moe` as a backend whose ``kernel_id`` is read when a forward starts."""
+
+    __name__ = "triton_moe"
+
+    def __call__(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return _triton_moe(*args, **kwargs)
+
+    @property
+    def kernel_id(self) -> str:
+        return triton_moe_kernel_id()
+
+
+triton_moe = _TritonMoE()
 
 _BACKENDS: dict[str, Callable[..., torch.Tensor]] = {
     "reference": reference_moe,
