@@ -3,7 +3,12 @@
 
 Backends (Inkling 2 Mini shapes: D=2304, F=1152, E=128, top-8):
 
-* ``triton``  - ``rl_engine.models.inkling2.moe_triton`` (row independent).
+* ``triton``  - ``rl_engine.models.inkling2.moe_triton`` (row independent), the
+                model's path: its BF16 expert GEMMs run on ``torch._grouped_mm``;
+                the gather, activation, router and combine on the INK-56 Triton
+                kernels.  ``triton_bwd_gemms_ms`` calls the Triton GEMM kernels
+                directly.  ``reuse_vs_triton_inkling2.py`` compares the model's
+                path with every GEMM on Triton.
 * ``torch``   - ``index_select`` + ``torch._grouped_mm`` + PyTorch activation
                 (TorchTitan native path; backward via autograd).
 * ``sglang``  - SGLang ``grouped_gemm_triton`` (forward GEMMs only).  Pass
