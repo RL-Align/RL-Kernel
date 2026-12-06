@@ -129,6 +129,37 @@ def test_reference_rows_come_from_the_timestep_table() -> None:
 # --- modes -------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("references", [(), ((32, 48),), ((32, 48), (64, 32))])
+def test_grid_layout_is_the_released_layout_read_back_from_the_call(references) -> None:
+    tags = torch.tensor([pl.TEXT_TAG, pl.IMAGE_TAG, pl.TEXT_TAG, pl.TEXT_TAG])
+    released = pl.build_layout(tags, list(references), (48, 64))
+    r = released.num_reference_rows
+    call = (
+        released.position_ids.clone(),
+        released.token_tags,
+        released.image_indices,
+        released.text_indices,
+    )
+    rebuilt = rt._grid_layout(*call, r)
+    pl.validate(rebuilt)
+    assert rebuilt.position_ids is not released.position_ids
+    for name in ("position_ids", "token_tags", "source_kind", "reference_index", "patch_coord"):
+        assert torch.equal(getattr(rebuilt, name), getattr(released, name)), name
+    assert rebuilt.reference_grids == released.reference_grids
+    assert rebuilt.target_grid == released.target_grid == (48, 64)
+    # what the loop's partial layout leaves empty
+    assert rt._layout(*call, r).source_kind.numel() == 0
+
+    moved = call[0].clone()
+    moved[-1, 2] += 0.25  # one patch off its grid
+    with pytest.raises(rt.AdapterError, match="patch grid|released layout"):
+        rt._grid_layout(moved, *call[1:], r)
+    with pytest.raises(rt.AdapterError, match="reference rows|released layout"):
+        rt._grid_layout(*call, r + 1)
+    with pytest.raises(rt.AdapterError, match="in order"):
+        rt._grid_layout(call[0], call[1], call[2].flip(0), call[3], r)
+
+
 @pytest.mark.parametrize("mode", ["off", "auto"])
 def test_off_and_auto_leave_the_pinned_pipeline_alone(mode) -> None:
     run, report, pipe = _bound(chain_tests.T2I, mode)

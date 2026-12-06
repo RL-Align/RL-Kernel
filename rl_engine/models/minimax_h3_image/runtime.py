@@ -43,6 +43,7 @@ call with an input that requires a gradient is refused (training is ``h3_image_t
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import importlib
 import inspect
@@ -138,6 +139,61 @@ def _layout(
         reference_grids=(),
         target_grid=(0, 0),
     )
+
+
+def _grid_layout(
+    position_ids: torch.Tensor,
+    token_tags: torch.Tensor,
+    image_indices: torch.Tensor,
+    text_indices: torch.Tensor,
+    num_reference_rows: int,
+) -> pl.PackedLayout:
+    """The complete packed layout of one transformer call, for a transformer on a grid.
+
+    A grid plans its geometry from each row's source (text, which reference, target), which the
+    loop does not pass. The released pipeline packs ``[text | references | target]`` and gives
+    each image its own rotary time, so the images and their grids are read back from the
+    position table; the canonical layout of those grids (``packed_layout.build_layout``) must
+    then reproduce the call's positions, tags, selections and reference rows exactly, or the
+    call is refused. The call's own position table is kept.
+    """
+
+    positions, tags = position_ids.cpu(), token_tags.cpu()
+    images, text = image_indices.cpu(), text_indices.cpu()
+    num_text, seq = int(text.numel()), int(positions.shape[0])
+    if not torch.equal(text, torch.arange(num_text)) or not torch.equal(
+        images, torch.arange(num_text, seq)
+    ):
+        raise AdapterError("a grid needs the rows packed as [text | image], in order")
+    _, patch_h, patch_w = pl.pg.DEFAULT_PATCH
+    grids: list[tuple[int, int]] = []
+    start = num_text
+    while start < seq:
+        same = (positions[start:, 0] == positions[start, 0]).to(torch.int64)
+        stop = start + int(same.cumprod(0).sum())
+        rows = int(torch.unique(positions[start:stop, 1]).numel())
+        cols = int(torch.unique(positions[start:stop, 2]).numel())
+        if rows * cols != stop - start:
+            raise AdapterError(f"rows {start}..{stop} are not one image's row-major patch grid")
+        grids.append((rows * patch_h, cols * patch_w))
+        start = stop
+    if not grids:
+        raise AdapterError("a transformer call needs at least one image row")
+    try:
+        layout = pl.build_layout(tags[:num_text], grids[:-1], grids[-1])
+    except ValueError as exc:
+        raise AdapterError(f"the call's rows are not a released layout: {exc}") from exc
+    if (
+        layout.sequence_length != seq
+        or not torch.equal(layout.position_ids, positions.to(layout.position_ids.dtype))
+        or not torch.equal(layout.token_tags, tags)
+        or layout.num_reference_rows != int(num_reference_rows)
+    ):
+        raise AdapterError(
+            "the call's positions, tags or reference rows are not the released layout of grids "
+            f"{grids}"
+        )
+    return dataclasses.replace(layout, position_ids=positions)
 
 
 def _readback_trace(digest_nodes: bool):
@@ -318,7 +374,9 @@ class H3ImageDiffusersAdapter:
             ):
                 raise AdapterError(f"pdd_step_index must be a Python int, got {type(step)}")
             r = reference_rows_from_table(a["timestep_indices"], a["image_indices"])
-            layout = _layout(
+            # a transformer on a grid (strict_transformer=) plans from the complete layout
+            make_layout = _layout if getattr(self.strict, "grid", None) is None else _grid_layout
+            layout = make_layout(
                 a["position_ids"], a["token_tags"], a["image_indices"], a["text_indices"], r
             )
             inputs = hs.StepInputs(
