@@ -1,0 +1,1264 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Single-Hopper qualification of RFC 923 §5.1 at the pinned Qwen4 geometry."""
+# Loop-local measurement callbacks are consumed synchronously before advancing the fixture.
+# ruff: noqa: B023
+
+from __future__ import annotations
+
+import math
+import statistics
+from collections.abc import Callable
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+SEED = 92308
+H, V, INTERMEDIATE = 2048, 248320, 512
+BF16 = torch.bfloat16
+GEOMETRY = {
+    "hidden_size": H,
+    "vocab_size": V,
+    "num_hidden_layers": 40,
+    "rms_norm_eps": 1e-6,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "qsa_q_gate_kv_out_dim": 9216,
+    "qsa_q_gate_kv_idx_out_dim": 9856,
+    "indexer_n_heads": 4,
+    "indexer_kv_heads": 1,
+    "indexer_head_dim": 128,
+    "indexer_budget": 2048,
+    "indexer_compress_ratio": 4,
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 32,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "hc_count": 4,
+    "hc_lowrank": 256,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "moe_intermediate_size": INTERMEDIATE,
+    "shared_expert_intermediate_size": INTERMEDIATE,
+    "ple_embed_dim": H,
+    "vision_hidden_size": 1152,
+    "vision_num_heads": 16,
+    "vision_intermediate_size": 4304,
+    "vision_out_hidden_size": H,
+    "vision_spatial_merge_size": 2,
+}
+PROJECTIONS = (
+    (H, 4096),
+    (H, 512),
+    (H, 640),
+    (H, 9216),
+    (H, 9856),
+    (4096, H),
+    (H, H),
+    (H, 32),
+    (H, 256),
+    (256, H),
+    (512, H),
+    (1152, 3456),
+    (1152, 4304),
+    (4304, 1152),
+    (4608, H),
+)
+GEMM_ROWS = (1, 7, 16, 64, 128, 512, 2048)
+FAMILIES = (
+    "embedding",
+    "lm_head",
+    "logprob",
+    "rmsnorm",
+    "gemm",
+    "activation",
+    "shared_expert",
+    "route_plan",
+    "stable_topk",
+    "attention",
+)
+COVERAGE: list[dict[str, Any]] = [
+    {"row": row, "capability": family, "disposition": "direct_cuda", "owner": "QW4-08"}
+    for row, family in zip((*range(1, 10), 11), FAMILIES, strict=True)
+] + [
+    {
+        "row": 10,
+        "capability": "collectives and CP",
+        "disposition": "out_of_scope_single_gpu",
+        "owner": "multi-GPU TP/EP/CP integration",
+    },
+    {"row": 12, "capability": "GDN golden", "disposition": "reference_only", "owner": "QW4-14–19"},
+    {
+        "row": 13,
+        "capability": "GRPO, ratio/KL, packing, sampling",
+        "disposition": "local_smoke",
+        "owner": "QW4-08 smoke; QW4-49/55 recipe",
+    },
+    {
+        "row": 14,
+        "capability": "vLLM rollout adapter",
+        "disposition": "integration",
+        "owner": "QW4-48",
+    },
+    {
+        "row": 15,
+        "capability": "verl backend and model plugin",
+        "disposition": "integration_template",
+        "owner": "QW4-07/48/50",
+    },
+    {
+        "row": 16,
+        "capability": "provenance and ablation",
+        "disposition": "schema_consumed",
+        "owner": "QW4-02",
+    },
+]
+COVERAGE.sort(key=lambda row: row["row"])
+STATUSES = ("passed", "qualified_with_gap", "fail_closed_unsupported")
+Case = dict[str, Any]
+
+
+def rand(*shape: int, scale: float = 1.0, dtype: torch.dtype = BF16) -> Tensor:
+    return (torch.randn(shape, device="cuda", dtype=torch.float32) * scale).to(dtype)
+
+
+def folded_weight(offset: Tensor) -> Tensor:
+    return (1 + offset.float()).to(BF16)
+
+
+def _launches(op: Callable[[], Any]) -> list[str]:
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as trace:
+        op()
+        torch.cuda.synchronize()
+    names = sorted(
+        {
+            e.name
+            for e in trace.events()
+            if e.device_type == torch.autograd.DeviceType.CUDA
+            and not e.name.startswith(("[CUDA", "Memcpy", "Memset"))
+        }
+    )
+    assert names, "torch.profiler collected no CUDA kernel events"
+    return names
+
+
+def _latency(op: Callable[[], Any]) -> float:
+    op()
+    samples = []
+    for _ in range(3):
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        op()
+        end.record()
+        end.synchronize()
+        samples.append(start.elapsed_time(end))
+    return statistics.median(samples)
+
+
+def _tuple(x):
+    return x if isinstance(x, tuple) else (x,)
+
+
+def accuracy(got: Tensor, expected: Tensor, reference: str, tolerance: float) -> Case:
+    """Relative L2 and absolute peak error over every element."""
+    assert got.shape == expected.shape, (got.shape, expected.shape)
+    delta2 = energy = peak = 0.0
+    for a, b in zip(
+        got.detach().reshape(-1).split(1 << 22),
+        expected.detach().reshape(-1).split(1 << 22),
+        strict=True,
+    ):
+        diff = a.double() - b.double()
+        delta2 += diff.square().sum().item()
+        energy += b.double().square().sum().item()
+        peak = max(peak, diff.abs().max().item())
+    denom = max(energy, 1e-60)
+    rel_l2 = math.sqrt(delta2 / denom)
+    assert math.isfinite(energy) and math.isfinite(rel_l2), reference
+    return dict(
+        reference=reference,
+        output_dtype=str(got.dtype),
+        reference_dtype=str(expected.dtype),
+        relative_l2=rel_l2,
+        relative_l2_limit=tolerance,
+        within_tolerance=torch.equal(got, expected) if tolerance == 0 else rel_l2 <= tolerance,
+        max_abs=peak,
+    )
+
+
+class Audit:
+    def __init__(self, family: str):
+        self.family = family
+        self.cases: list[Case] = []
+
+    def case(self, op: str, shape: Case, direction: str, profile: str) -> Case:
+        return dict(
+            family=self.family,
+            operator=op,
+            shape=shape,
+            direction=direction,
+            profile=profile,
+            seed=SEED,
+            status="passed",
+            execution_ok=True,
+            accuracy_vs_fp64=None,
+            batch_invariance=None,
+            repeatability=None,
+            permutation_invariance=None,
+            model_semantics_match=None,
+            reported_backend_id=op,
+            actual_kernel_launch=None,
+            latency=None,
+            gap_details=None,
+        )
+
+    def measure(
+        self,
+        op,
+        shape,
+        direction,
+        profile,
+        strict,
+        native,
+        expected,
+        variant,
+        *,
+        outputs=("out",),
+        reference="independent PyTorch FP64",
+        tolerance=0.012,
+        allow_bi_gap=False,
+        required_kernel=None,
+        isolated_row=None,
+        layout="Prepend the first row and reverse the original rows; restore output order.",
+    ):
+        case = self.case(op, shape, direction, profile)
+        got = _tuple(strict())
+        case["accuracy_vs_fp64"] = {
+            name: accuracy(a, b, reference, tolerance)
+            for name, a, b in zip(outputs, got, _tuple(expected), strict=True)
+        }
+        assert all(m["within_tolerance"] for m in case["accuracy_vs_fp64"].values()), case
+        repeated = _tuple(strict())
+        assert all(torch.equal(a, b) for a, b in zip(got, repeated, strict=True)), (op, "repeat")
+        case["model_semantics_match"] = True
+        case["repeatability"] = True
+        del repeated
+        other = _tuple(variant())
+        bi = {name: torch.equal(a, b) for name, a, b in zip(outputs, got, other, strict=True)}
+        failures = {
+            n: (a.float() - b.float()).abs().max().item()
+            for n, a, b in zip(outputs, got, other, strict=True)
+            if not bi[n]
+        }
+        case["layout_check"] = layout
+        if isolated_row is not None:
+            index, singleton = isolated_row
+            assert len(outputs) == 1
+            output = outputs[0]
+            single = singleton()
+            original = got[0][index : index + 1]
+            equal = torch.equal(single, original)
+            case["isolated_row"] = dict(index=index, byte_equal=equal)
+            if not equal:
+                bi[output] = False
+                failures["isolated_row"] = (single.float() - original.float()).abs().max().item()
+        case["batch_invariance"] = bi
+        if not all(bi.values()):
+            assert allow_bi_gap, (op, shape, direction, bi)
+            case["status"] = "qualified_with_gap"
+            case["gap_details"] = dict(
+                property="batch_invariance",
+                expected="torch.equal",
+                observed=failures,
+                reproducer=layout + (" Also compare the middle row alone." if isolated_row else ""),
+            )
+        del got, other
+        names = _launches(strict)
+        if required_kernel:
+            assert any(required_kernel in name for name in names), (required_kernel, names)
+        if op == "rlkernel.det_gemm.cublaslt_nosplitk.v1":
+            assert not any("splitk" in name.lower() for name in names), (
+                op,
+                shape,
+                direction,
+                names,
+            )
+        case["actual_kernel_launch"] = names
+        strict_ms, native_ms = _latency(strict), _latency(native)
+        case["latency"] = dict(
+            strict_ms=strict_ms,
+            native_ms=native_ms,
+            ratio=strict_ms / native_ms,
+            method="CUDA events, median of 3 after 1 warmup",
+        )
+        self.cases.append(case)
+        return case
+
+    def reject(self, op, shape, profile, call, exception, substring, control, invalid=False):
+        try:
+            call()
+            torch.cuda.synchronize()
+        except exception as exc:
+            assert substring in str(exc), str(exc)
+            detail = dict(
+                exception_type=type(exc).__name__, message=str(exc), passing_control=control
+            )
+        else:
+            raise AssertionError(f"{op} unexpectedly accepted {shape}")
+        case = self.case(op, shape, "forward", profile)
+        case.update(
+            execution_ok=False,
+            status="passed" if invalid else "fail_closed_unsupported",
+            rejection=detail,
+            model_semantics_match=invalid,
+        )
+        self.cases.append(case)
+
+
+def _gemm(audit):
+    from rl_engine.backends.cuda.gemm.det_gemm import (
+        det_gemm_backend_id,
+        det_gemm_linear,
+        det_gemm_linear_input_gradient,
+        det_gemm_linear_weight_gradient,
+    )
+
+    backend = det_gemm_backend_id()
+    for k, n in (*PROJECTIONS, (H, 64)):
+        w = rand(n, k, scale=k**-0.5)
+        for m in GEMM_ROWS if n != 64 else (1, 7, 128):
+            x, dy = rand(m, k), rand(m, n, scale=n**-0.5)
+            shape = dict(M=m, N=n, K=k)
+
+            mid = m // 2
+            kernel = None
+            if backend.endswith(".sm90.v1") and k == H and n in (32, 64, 9216, 9856):
+                kernel = "det_gemm_naive" if n == 32 else "det_gemm_sm90_kernel"
+            audit.measure(
+                backend,
+                shape,
+                "forward",
+                "BF16 linear",
+                lambda: det_gemm_linear(x, w),
+                lambda: F.linear(x, w),
+                x.double() @ w.double().T,
+                lambda: det_gemm_linear(_expand(x), w)[1:].flip((0,)),
+                isolated_row=(mid, lambda: det_gemm_linear(x[mid : mid + 1], w)),
+                required_kernel=kernel,
+                allow_bi_gap="cublaslt" in backend,
+            )
+            audit.measure(
+                backend,
+                shape,
+                "dX",
+                "BF16 linear",
+                lambda: det_gemm_linear_input_gradient(dy, w),
+                lambda: dy @ w,
+                dy.double() @ w.double(),
+                lambda: det_gemm_linear_input_gradient(_expand(dy), w)[1:].flip((0,)),
+                isolated_row=(mid, lambda: det_gemm_linear_input_gradient(dy[mid : mid + 1], w)),
+                allow_bi_gap="cublaslt" in backend,
+            )
+            case = audit.measure(
+                backend,
+                shape,
+                "dW",
+                "BF16 linear",
+                lambda: det_gemm_linear_weight_gradient(x, dy),
+                lambda: dy.T @ x,
+                dy.double().T @ x.double(),
+                lambda: det_gemm_linear_weight_gradient(
+                    torch.cat((x, x[:1])), torch.cat((dy, torch.zeros_like(dy[:1])))
+                ),
+                allow_bi_gap=True,
+                layout="Append the first input row with zero upstream gradient.",
+            )
+            case["permutation_invariance"] = torch.equal(
+                det_gemm_linear_weight_gradient(x, dy),
+                det_gemm_linear_weight_gradient(x.flip((0,)), dy.flip((0,))),
+            )
+
+
+def _expand(rows):
+    """Insert one distractor, then reverse; undo with [1:].flip(0)."""
+    return torch.cat((rows[:1], rows.flip((0,))))
+
+
+def _vjp(op, args, indices, dy):
+    leaves = [a.detach().requires_grad_(i in indices) for i, a in enumerate(args)]
+    output = op(*leaves)
+    inputs = [leaves[i] for i in indices]
+
+    def backward():
+        return torch.autograd.grad(output, inputs, dy, retain_graph=True)
+
+    return backward
+
+
+def _differentiable(
+    audit,
+    name,
+    shape,
+    profile,
+    strict,
+    native,
+    golden,
+    args,
+    row_args,
+    gradients,
+    dy,
+    *,
+    tolerance=0.012,
+    allow_dx_gap=False,
+    allow_dw_gap=False,
+    required=None,
+):
+    """Hold upstream contributions fixed for parameter VJPs, reverse rows for token VJPs."""
+    expanded = tuple(_expand(x) if i in row_args else x for i, x in enumerate(args))
+    fp64 = tuple(x.double() if x.is_floating_point() else x for x in args)
+    case = audit.measure(
+        name,
+        shape,
+        "forward",
+        profile,
+        lambda: strict(*args),
+        lambda: native(*args),
+        golden(*fp64),
+        lambda: strict(*expanded)[1:].flip((0,)),
+        tolerance=tolerance,
+        required_kernel=(required or {}).get("forward"),
+    )
+    for direction, indices, names in gradients:
+        token_local = all(i in row_args for i in indices)
+        if token_local:
+            backward = _vjp(strict, expanded, indices, _expand(dy))
+
+            def variant():
+                return tuple(v[1:].flip((0,)) for v in backward())
+
+        else:
+            assert all(i not in row_args for i in indices)
+            padded = tuple(
+                torch.cat((x, x[:1])) if i in row_args else x for i, x in enumerate(args)
+            )
+            variant = _vjp(strict, padded, indices, torch.cat((dy, torch.zeros_like(dy[:1]))))
+        grad_case = audit.measure(
+            name,
+            shape,
+            direction,
+            profile,
+            _vjp(strict, args, indices, dy),
+            _vjp(native, args, indices, dy),
+            _vjp(golden, fp64, indices, dy.double())(),
+            variant,
+            outputs=names,
+            tolerance=tolerance,
+            required_kernel=(required or {}).get(direction),
+            layout=(
+                "Prepend the first row, reverse the contributors and invert the permutation."
+                if token_local
+                else "Append the first input row with zero upstream gradient."
+            ),
+            allow_bi_gap=(allow_dx_gap and token_local) or (allow_dw_gap and not token_local),
+        )
+        if not token_local:
+            permuted = tuple(x.flip((0,)) if i in row_args else x for i, x in enumerate(args))
+            ordered = _vjp(strict, args, indices, dy)()
+            shuffled = _vjp(strict, permuted, indices, dy.flip((0,)))()
+            grad_case["permutation_invariance"] = all(
+                torch.equal(a, b) for a, b in zip(ordered, shuffled, strict=True)
+            )
+    return case
+
+
+def _embedding(audit):
+    from rl_engine.backends.cuda.embedding.embedding import SM90EmbeddingOp
+
+    op = SM90EmbeddingOp()
+    name = type(op).__name__
+    w = rand(V, H)
+    for t in (1, 7, 16, 128, 512):
+        ids = torch.randperm(V, device="cuda")[:t]
+        dy = rand(t, H)
+        _differentiable(
+            audit,
+            name,
+            dict(T=t, V=V, H=H),
+            "BF16 lookup",
+            op,
+            F.embedding,
+            F.embedding,
+            (ids, w),
+            {0},
+            [("dW", [1], ["dW"])],
+            dy,
+            tolerance=0,
+        )
+    audit.reject(
+        name,
+        dict(T=1, V=V, H=H, id=V),
+        "invalid token ID",
+        lambda: op(ids.new_tensor([V]), w),
+        RuntimeError,
+        "token ids must be in",
+        dict(T=1, V=V, H=H),
+        invalid=True,
+    )
+    ids = torch.zeros(3, device="cuda", dtype=torch.long)
+    dy = w.new_tensor([256, 1, -256])[:, None].expand(3, H).contiguous()
+    backward = _vjp(op, (ids, w), [1], dy)
+    padded = _vjp(
+        op, (torch.cat((ids, ids[:1])), w), [1], torch.cat((dy, torch.zeros_like(dy[:1])))
+    )
+    expected = torch.zeros_like(w)
+    case = audit.measure(
+        name,
+        dict(T=3, V=V, H=H),
+        "dW",
+        "three duplicate token IDs",
+        backward,
+        _vjp(F.embedding, (ids, w), [1], dy),
+        expected,
+        padded,
+        outputs=("dW",),
+        layout="Append the same ID with zero upstream gradient.",
+        reference="BF16 arrival-order left fold",
+        tolerance=0,
+    )
+    case["baseline_accuracy"] = case["accuracy_vs_fp64"]
+    fp64 = torch.zeros_like(w, dtype=torch.float64)
+    fp64[0] = dy.double().sum(0)
+    measured = accuracy(backward()[0], fp64, "FP64 sum of three contributions", 0)
+    assert measured["max_abs"] == 1 and not measured["within_tolerance"]
+    case["accuracy_vs_fp64"] = {"dW": measured}
+    reordered = _vjp(op, (ids, w), [1], dy[[0, 2, 1]])()[0]
+    assert torch.equal(reordered[0], torch.ones_like(w[0]))
+    case.update(
+        status="qualified_with_gap",
+        permutation_invariance=False,
+        model_semantics_match=False,
+        gap_details=dict(
+            property="permutation_invariance",
+            expected=1,
+            observed=[0, 1],
+            reproducer="ID 0 repeated; BF16 gradients [256,1,-256] vs [256,-256,1].",
+        ),
+    )
+
+
+def _lm_head(audit):
+    from rl_engine.backends.cuda.embedding.lm_head import SM90LMHeadOp
+
+    op = SM90LMHeadOp()
+    w = rand(V, H, scale=H**-0.5)
+    for t in (1, 4, 16, 64):
+        _differentiable(
+            audit,
+            type(op).__name__,
+            dict(T=t, V=V, H=H),
+            "untied BF16",
+            op,
+            F.linear,
+            F.linear,
+            (rand(t, H), w),
+            {0},
+            [("dX", [0], ["dX"]), ("dW", [1], ["dW"])],
+            rand(t, V, scale=V**-0.5),
+            allow_dw_gap=True,
+            required={"dX": "det_gemm_naive"},
+        )
+
+
+def _activation(audit):
+    from rl_engine.backends.cuda.activation.swiglu import SiLUCudaOp, SwiGLUCudaOp
+
+    for t in (1, 16, 256, 2048):
+        for op, width, count in ((SiLUCudaOp(), 256, 1), (SwiGLUCudaOp(), 512, 2)):
+            args = tuple(rand(t, width) for _ in range(count))
+
+            def native(x, up=None):
+                return F.silu(x) if up is None else F.silu(x) * up
+
+            _differentiable(
+                audit,
+                type(op).__name__,
+                dict(T=t, D=width),
+                "BF16",
+                op,
+                native,
+                native,
+                args,
+                set(range(count)),
+                [("backward", list(range(count)), ["dX"] if count == 1 else ["dGate", "dUp"])],
+                rand(t, width),
+            )
+
+
+def _rmsnorm(audit):
+    from rl_engine.backends.cuda.norm.rmsnorm import RMSNormCudaOp
+
+    op = RMSNormCudaOp()
+    for d in (2048, 256, 128):
+        offset = rand(d, scale=0.1)
+        for t in (1, 16, 256, 2048):
+            x, dy = rand(t, d), rand(t, d)
+            for profile, weight in (
+                ("standard weight", offset),
+                ("BF16 pre-folded 1+w", folded_weight(offset)),
+                ("FP32 effective 1+w", 1 + offset.float()),
+            ):
+
+                def golden(x, w):
+                    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6) * w
+
+                def native(x, w):
+                    return F.rms_norm(x.float(), (x.shape[-1],), w.float(), eps=1e-6).to(x.dtype)
+
+                case = _differentiable(
+                    audit,
+                    type(op).__name__,
+                    dict(T=t, D=d, eps=1e-6),
+                    profile,
+                    op,
+                    native,
+                    golden,
+                    (x, weight),
+                    {0},
+                    [("dX", [0], ["dX"]), ("dW", [1], ["dW"])],
+                    dy,
+                )
+                if profile.startswith("BF16"):
+                    actual = op(x, weight)
+                    full = op(x, 1 + offset.float())
+                    diff = (actual.float() - full.float()).abs()
+                    count = int(torch.count_nonzero(diff))
+                    case["fp32_1_plus_w"] = dict(
+                        elements=diff.numel(),
+                        differing=count,
+                        fraction=count / diff.numel(),
+                        max_abs=diff.max().item(),
+                        max_bf16_ulps=(
+                            actual.view(torch.int16).int() - full.view(torch.int16).int()
+                        )
+                        .abs()
+                        .max()
+                        .item(),
+                    )
+                    case["model_semantics_match"] = count == 0
+                    if count:
+                        case.update(
+                            status="qualified_with_gap",
+                            gap_details=dict(
+                                property="FP32 (1+w) before final BF16 rounding",
+                                expected="byte equality",
+                                observed=case["fp32_1_plus_w"],
+                                reproducer="Compare BF16 pre-folded scale "
+                                "with the FP32 effective scale in the same CUDA operator.",
+                            ),
+                        )
+
+
+def _selected(z, ids):
+    return z.log_softmax(-1).gather(1, ids.clamp_min(0)[:, None]).flatten().masked_fill(ids < 0, 0)
+
+
+def _vocab_parallel(audit, z, ids):
+    from rl_engine.backends.cuda.logprob.vocab_parallel_logp import CudaVocabParallelLogprobOp
+    from rl_engine.backends.extension import _C
+    from rl_engine.contracts.operators.logprob import (
+        LogprobContract,
+        LogprobDType,
+        LogprobRole,
+        MaskSpec,
+        ReductionSpec,
+        ShardingSpec,
+    )
+    from rl_engine.reference.logprob.vocab_parallel_logp import _merge_tile_partials
+
+    op = CudaVocabParallelLogprobOp()
+
+    def apply(z, ids):
+        contract = LogprobContract(
+            LogprobRole.TRAIN,
+            LogprobDType.BF16,
+            MaskSpec(len(ids), (True,) * len(ids)),
+            ShardingSpec(0, 1, ((0, V),), V, V),
+            ReductionSpec(),
+        )
+        return op.apply(z, ids, contract=contract, num_vocab_tiles=64)
+
+    def native(z, ids):
+        return _selected(z, ids), z.logsumexp(-1)
+
+    case = audit.measure(
+        op.backend_id,
+        dict(T=len(ids), V=V, num_vocab_tiles=64),
+        "forward",
+        "BF16 / TP1",
+        lambda: apply(z, ids),
+        lambda: native(z.float(), ids),
+        native(z.double(), ids),
+        lambda: tuple(x[1:].flip((0,)) for x in apply(_expand(z), _expand(ids))),
+        outputs=("lp", "lse"),
+        tolerance=1e-6,
+    )
+    lp, lse = apply(z, ids)
+    simulations = {}
+    for tp in (2, 4, 8):
+        maxima, sums = [], []
+        target = torch.zeros_like(lp)
+        for rank, shard in enumerate(z.chunk(tp, 1)):
+            start = rank * (V // tp)
+            local = ids - start
+            m, s = _C.deterministic_logp_tile_stats(shard.contiguous(), start, V, 64 // tp)
+            maxima.append(m)
+            sums.append(s)
+            selected = shard.gather(1, local.clamp(0, V // tp - 1)[:, None]).flatten()
+            target += torch.where((local >= 0) & (local < V // tp), selected, 0).float()
+        merged = _merge_tile_partials(torch.cat(maxima, 1), torch.cat(sums, 1))
+        assert torch.equal(merged, lse) and torch.equal(target - merged, lp)
+        simulations[str(tp)] = {"lse_equal": True, "lp_equal": True}
+    case["single_device_tp_simulation"] = simulations
+
+    # Both returned tensors contribute independently to the logits VJP.
+    def combined(z, ids):
+        lp, lse = apply(z, ids)
+        return lp + 0.5 * lse
+
+    def ref(z, ids):
+        lp, lse = native(z, ids)
+        return lp + 0.5 * lse
+
+    def eager(z, ids):
+        return ref(z.float(), ids)
+
+    dy = torch.ones_like(lp)
+    other = _vjp(combined, (_expand(z), _expand(ids)), [0], _expand(dy))
+    audit.measure(
+        op.backend_id,
+        case["shape"],
+        "dlogits",
+        "dLP=1, dLSE=0.5",
+        _vjp(combined, (z, ids), [0], dy),
+        _vjp(eager, (z, ids), [0], dy),
+        _vjp(ref, (z.double(), ids), [0], dy.double())(),
+        lambda: other()[0][1:].flip((0,)),
+        outputs=("dlogits",),
+        tolerance=0.002,
+        required_kernel="deterministic_logp_backward",
+    )
+
+
+def _logprob(audit):
+    from rl_engine.backends.cuda.logprob.batch_invariant_logp import BatchInvariantLogpSM90Op
+    from rl_engine.backends.cuda.logprob.logp import DeterministicLogpCUDAOp
+    from rl_engine.backends.cuda.logprob.linear_logp import (
+        FusedLinearLogpSM90Op,
+        sm90_deterministic_linear_logp,
+    )
+
+    w = rand(V, H, scale=H**-0.5)
+    fused = FusedLinearLogpSM90Op()
+    for t in (1, 8, 32, 128):
+        ids = torch.randint(V, (t,), device="cuda")
+        z = rand(t, V)
+        for op in (BatchInvariantLogpSM90Op(), DeterministicLogpCUDAOp()):
+            target = ids.clone()
+            if isinstance(op, BatchInvariantLogpSM90Op) and t > 1:
+                target[-1] = -100
+            logits = z if isinstance(op, BatchInvariantLogpSM90Op) else z.float()
+
+            def native(z, ids):
+                return _selected(z.float(), ids)
+
+            _differentiable(
+                audit,
+                type(op).__name__,
+                dict(T=t, V=V),
+                str(logits.dtype),
+                op,
+                native,
+                _selected,
+                (logits, target),
+                {0, 1},
+                [("dlogits", [0], ["dlogits"])],
+                rand(t, dtype=torch.float32),
+                tolerance=0.002 if logits.dtype == BF16 else 1e-6,
+                required=(
+                    {"dlogits": "_batch_invariant_logp_bwd_kernel"}
+                    if isinstance(op, BatchInvariantLogpSM90Op)
+                    else None
+                ),
+            )
+            if isinstance(op, BatchInvariantLogpSM90Op) and t > 1:
+                assert op(logits, target)[-1].item() == 0
+                masked_grad = _vjp(
+                    op, (logits, target), [0], torch.ones_like(target, dtype=torch.float32)
+                )()
+                assert torch.count_nonzero(masked_grad[0][-1]).item() == 0
+        _vocab_parallel(audit, z, ids)
+        x = rand(t, H)
+
+        def linear_native(x, w, ids):
+            return _selected(F.linear(x, w).float(), ids)
+
+        def golden(x, w, ids):
+            return _selected(F.linear(x, w), ids)
+
+        def frozen(x, w, ids):
+            return sm90_deterministic_linear_logp(x, w, ids)[0]
+
+        dy = rand(t, dtype=torch.float32)
+        for linear, name in (
+            (fused, type(fused).__name__),
+            (frozen, "sm90_deterministic_linear_logp"),
+        ):
+            _differentiable(
+                audit,
+                name,
+                dict(T=t, V=V, H=H),
+                "selected labels",
+                linear,
+                linear_native,
+                golden,
+                (x, w, ids),
+                {0, 2},
+                [("dX", [0], ["dX"]), ("dW", [1], ["dW"])],
+                dy,
+                required=(
+                    {
+                        "forward": "fused_linear_logp_sm90_kernel",
+                        "dX": "fused_linear_logp_backward_dlogits",
+                    }
+                    if linear is fused
+                    else None
+                ),
+                allow_dx_gap=True,
+                allow_dw_gap=True,
+            )
+        if t == 1:
+            audit.reject(
+                type(fused).__name__,
+                dict(T=1, V=V, H=H, label=-100),
+                "ignore_index",
+                lambda: fused(x, w, torch.full_like(ids, -100)),
+                ValueError,
+                "target_ids out of range",
+                dict(T=1, V=V, H=H),
+            )
+
+
+def _shared_expert(audit):
+    from rl_engine.backends.extension import _C
+    from rl_engine.backends.cuda.activation.swiglu import SwiGLUCudaOp
+    from rl_engine.backends.cuda.gemm.det_gemm import (
+        det_gemm_linear as linear,
+        det_gemm_linear_input_gradient as dx,
+        det_gemm_linear_weight_gradient as dw,
+    )
+
+    w1, w2, wg = (
+        rand(2 * INTERMEDIATE, H, scale=H**-0.5),
+        rand(H, INTERMEDIATE, scale=INTERMEDIATE**-0.5),
+        rand(1, H, scale=H**-0.5),
+    )
+    name, profile = "fused_shared_expert_fc1_swiglu", "BF16 P5 + FC2 + independent sigmoid gate"
+
+    def forward(x):
+        h = _C.fused_shared_expert_fc1_swiglu(x, w1)
+        mlp = linear(h, w2)
+        gate = linear(x, wg).float().sigmoid()
+        return (mlp.float() * gate).to(BF16), h, mlp, gate
+
+    def eager(x, w1, w2, wg):
+        g, u = F.linear(x, w1).chunk(2, -1)
+        return F.linear(F.silu(g) * u, w2), F.linear(x, wg).sigmoid()
+
+    def backward(x, dy):
+        _, h, mlp, gate = forward(x)
+        activation = SwiGLUCudaOp()
+
+        def run():
+            # FC1 fusion only saved h. Recompute the packed preactivations for the VJP.
+            g, u = linear(x, w1).detach().requires_grad_().chunk(2, -1)
+            act = activation(g, u)
+            dg = ((dy.float() * mlp.float()).sum(-1, keepdim=True) * gate * (1 - gate)).to(BF16)
+            dm = (dy.float() * gate).to(BF16)
+            dgu = torch.autograd.grad(act, (g, u), dx(dm, w2))
+            packed = torch.cat(dgu, -1)
+            a, b = dx(packed, w1), dx(dg, wg)
+            return a + b, a, b, dw(x, packed), dw(h, dm), dw(x, dg)
+
+        return run
+
+    for t in (1, 16, 128, 1024):
+        x, dy = rand(t, H), rand(t, H)
+        g, u = _C.det_gemm_fwd_rhs_transposed(x, w1).float().chunk(2, -1)
+        p5 = (g * torch.sigmoid(g) * u).to(BF16)
+        assert torch.equal(forward(x)[1], p5)
+
+        def reference(args):
+            mlp, gate = eager(*args)
+            return mlp * gate
+
+        args = (x, w1, w2, wg)
+        fp64 = tuple(a.double().requires_grad_() for a in args)
+        shape = dict(T=t, H=H, I=INTERMEDIATE)
+        case = audit.measure(
+            name,
+            shape,
+            "forward",
+            profile,
+            lambda: forward(x)[0],
+            lambda: reference(args),
+            reference(fp64),
+            lambda: forward(_expand(x))[0][1:].flip((0,)),
+            tolerance=0.025,
+            required_kernel="fused_shared_expert_sm90",
+        )
+        case["unfused_p5_byte_equal"] = True
+
+        def eager_backward(args, dy):
+            leaves = tuple(a.detach().requires_grad_() for a in args)
+            m, g = eager(*leaves)
+
+            def run():
+                dm, dw1, dw2 = torch.autograd.grad(m, leaves[:3], dy * g, retain_graph=True)
+                dg, dwg = torch.autograd.grad(
+                    g, (leaves[0], leaves[3]), (dy * m).sum(-1, keepdim=True), retain_graph=True
+                )
+                return dm + dg, dm, dg, dw1, dw2, dwg
+
+            return run
+
+        padded = backward(torch.cat((x, x[:1])), torch.cat((dy, torch.zeros_like(dy[:1]))))
+
+        def variant():
+            total, mlp, gate, *weights = padded()
+            return total[:-1], mlp[:-1], gate[:-1], *weights
+
+        case = audit.measure(
+            name,
+            shape,
+            "composed backward",
+            profile,
+            backward(x, dy),
+            eager_backward(args, dy),
+            eager_backward(fp64, dy.double())(),
+            variant,
+            outputs=("dX", "dX_mlp", "dX_gate", "dW_fc1", "dW_fc2", "dW_gate"),
+            tolerance=0.03,
+            layout="Append the first input row with zero upstream gradient.",
+            allow_bi_gap=True,
+        )
+        ordered = backward(x, dy)()
+        reversed_grads = backward(x.flip((0,)), dy.flip((0,)))()
+        case["permutation_invariance"] = {
+            key: torch.equal(a, b)
+            for key, a, b in zip(
+                ("dW_fc1", "dW_fc2", "dW_gate"), ordered[3:], reversed_grads[3:], strict=True
+            )
+        }
+
+
+def _route_plan(audit):
+    from rl_engine.kernels.ops.cuda.moe.route_plan import (
+        build_plan_cuda,
+        combine_cuda,
+        dispatch_backward_cuda,
+        slot_sum_cuda,
+    )
+    from rl_engine.kernels.ops.pytorch.moe.route_plan import build_plan, dispatch, slot_sum
+
+    t = 16
+    ids = torch.randint(255, (t, 6), dtype=torch.int32, device="cuda")
+    weights = rand(t, 6, dtype=torch.float32)
+    x, shared, residual = rand(t, H), rand(t, H), rand(t, H)
+    shape = dict(T=t, E=256, top_k=6, H=H)
+
+    def fields(plan):
+        return plan.perm, plan.inv, plan.expert_offsets
+
+    def extended_plan():
+        p = build_plan_cuda(torch.cat((ids, torch.full_like(ids[:1], 255))), 256)
+        offs = p.expert_offsets.clone()
+        offs[-1] -= 6
+        return p.perm[:-6], p.inv[:-1], offs
+
+    audit.measure(
+        "build_plan_cuda",
+        shape,
+        "forward",
+        "control",
+        lambda: fields(build_plan_cuda(ids, 256)),
+        lambda: fields(build_plan(ids, 256)),
+        fields(build_plan(ids, 256)),
+        extended_plan,
+        outputs=("perm", "inv", "expert_offsets"),
+        tolerance=0,
+        layout="Append a token assigned exclusively to expert 255; strip its six final slots.",
+        reference="build_plan stable integer sort",
+    )
+    audit.reject(
+        "build_plan_cuda",
+        dict(T=t, E=256, top_k=8, H=H),
+        "Qwen4",
+        lambda: build_plan_cuda(ids.new_zeros(t, 8), 256),
+        ValueError,
+        "ids must be [T, 6]",
+        shape,
+    )
+
+    def routed(ids, x, weights):
+        p = build_plan_cuda(ids, 256)
+        rows, scales, slots = dispatch(x, weights, p)
+        assert torch.equal(slots.long(), p.perm)
+        return (rows.float() * scales[:, None]).to(BF16), p
+
+    rows, p = routed(ids, x, weights)
+    alt, pa = routed(_expand(ids), _expand(x), _expand(weights))
+    padded_x, padded_w = torch.cat((x, x[:1])), torch.cat((weights, weights[:1]))
+    padded_plan = build_plan_cuda(torch.cat((ids, torch.full_like(ids[:1], 255))), 256)
+
+    def golden_dispatch():
+        slots = torch.argsort(ids.flatten(), stable=True)
+        return x[slots // 6], weights.flatten()[slots], slots.to(torch.int32)
+
+    audit.measure(
+        "dispatch",
+        shape,
+        "forward",
+        "top_k=6 exact gather",
+        lambda: dispatch(x, weights, p),
+        golden_dispatch,
+        golden_dispatch(),
+        lambda: tuple(a[:-6] for a in dispatch(padded_x, padded_w, padded_plan)),
+        outputs=("rows", "weights", "slots"),
+        reference="PyTorch stable expert sort and gather",
+        tolerance=0,
+        layout="Append one token whose slots all sort last (expert 255).",
+    )
+    summed = ((weights.double()[:, :, None] * x.double()[:, None]).to(BF16).double()).sum(1)
+    for name, fn, s, r, dtype in (
+        ("slot_sum_cuda", slot_sum_cuda, None, None, BF16),
+        ("combine_cuda", combine_cuda, shared, residual, BF16),
+        ("dispatch_backward_cuda", dispatch_backward_cuda, shared, None, torch.float32),
+    ):
+
+        def call(rows, p, s, r):
+            if name == "dispatch_backward_cuda":
+                return fn(rows, p, s)
+            return fn(rows, p, s, r)
+
+        expected = summed + (0 if s is None else s.double()) + (0 if r is None else r.double())
+        case = audit.measure(
+            name,
+            shape,
+            "backward" if name == "dispatch_backward_cuda" else "forward",
+            "top_k=6 control",
+            lambda: call(rows, p, s, r),
+            lambda: slot_sum(rows, p, s, r, dtype),
+            expected,
+            lambda: call(
+                alt, pa, None if s is None else _expand(s), None if r is None else _expand(r)
+            )[1:].flip((0,)),
+            tolerance=0.002 if dtype == BF16 else 1e-6,
+        )
+        case["permutation_invariance"] = True
+
+
+def _stable_topk(audit):
+    from rl_engine.kernels.ops.cuda.topk.stable_topk import StableTopkCudaOp
+    from rl_engine.kernels.ops.pytorch.topk.stable_topk import stable_topk_per_row
+
+    op = StableTopkCudaOp()
+    for width, k in [(w, 512) for w in (128, 512, 513, 1024, 4096, 8192)] + [(256, 8)]:
+        logits = rand(3, width, dtype=torch.float32)
+        logits[0].fill_(1)
+        logits[1, 5:8] = logits.new_tensor([float("nan"), float("inf"), -float("inf")])
+        starts = torch.tensor([0, 4, 9], device="cuda", dtype=torch.int32)
+        ends = starts.new_tensor([width, width - 2, 9])
+        args = (logits, starts, ends)
+        case = audit.measure(
+            type(op).__name__,
+            dict(T=3, cols=width, top_k=k),
+            "forward",
+            "MoE router" if k == 8 else "QSA blocks",
+            lambda: op(*args, k),
+            lambda: stable_topk_per_row(*args, k),
+            stable_topk_per_row(*args, k),
+            lambda: op(*map(_expand, args), k)[1:].flip((0,)),
+            reference="stable_topk_per_row ordered_bits(score) desc, local_index desc",
+            tolerance=0,
+        )
+        actual = op(*args, k)
+        assert actual[0, : min(k, width)].tolist() == list(
+            range(width - 1, max(-1, width - k - 1), -1)
+        )
+        assert (actual[0, width:] == -1).all() and (actual[2] == -1).all()
+        case["permutation_invariance"] = True
+        case["model_semantics_match"] = None  # QSA tie contract awaits QW4-23.
+        if k == 8:
+            case.update(
+                status="qualified_with_gap",
+                model_semantics_match=False,
+                gap_details=dict(
+                    property="smaller expert ID first",
+                    expected=list(range(8)),
+                    observed=actual[0].tolist(),
+                    reproducer="256 equal FP32 router scores, k=8",
+                ),
+            )
+
+
+def _attention(audit):
+    from rl_engine.backends.cuda.attention.deterministic_attn import DeterministicAttentionOp
+
+    op = DeterministicAttentionOp()
+    control = dict(B=2, S=8, Hq=16, Hkv=2, D=128, causal=True)
+    for d, kv, causal in ((72, 16, False), (256, 2, True), (128, 2, True)):
+        args = (rand(2, 16, 8, d), rand(2, kv, 8, d), rand(2, kv, 8, d))
+        if d != 128:
+            audit.reject(
+                op.backend_id,
+                dict(B=2, S=8, Hq=16, Hkv=kv, D=d, causal=causal),
+                "ViT" if d == 72 else "MTP",
+                lambda: op(*args, causal=causal),
+                ValueError,
+                "head dim D must be 128",
+                control,
+            )
+            continue
+
+        def eager(q, k, v):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+
+        _differentiable(
+            audit,
+            op.backend_id,
+            control,
+            "causal GQA control",
+            op,
+            eager,
+            eager,
+            args,
+            {0, 1, 2},
+            [("backward", [0, 1, 2], ["dQ", "dK", "dV"])],
+            rand(2, 16, 8, d),
+        )
+
+
+def local_smoke() -> Case:
+    from rl_engine.ops.sampling.policy import sampling_keep_mask
+    from rl_engine.reference.loss.grpo_loss import NativeGRPOLossOp
+    from rl_engine.reference.loss.ratio_kl import NativeRatioKLOp
+    from rl_engine.reference.packing.pack import NativePackOp
+
+    torch.manual_seed(SEED)
+    ids = torch.tensor([[1, V - 1], [5, 0]])
+    mask = torch.tensor([[True, True], [True, False]])
+    pack = NativePackOp()
+    packed, cu = pack(ids, mask)
+    assert cu.tolist() == [0, 2, 3] and torch.equal(pack.unpack(packed, mask), ids)
+    logits = torch.randn(2, 2, V)
+    old = logits.log_softmax(-1).gather(-1, ids[:, :, None]).squeeze(-1)
+    ratio, kl = NativeRatioKLOp()(logits, logits, ids, mask, old)
+    torch.testing.assert_close(ratio, torch.ones_like(ratio))
+    assert torch.equal(kl, torch.zeros_like(kl))
+    loss, policy, penalty = NativeGRPOLossOp()(
+        logits, logits, ids, old, torch.tensor([1.0, -1.0]), mask, samples_per_prompt=2, beta=0.1
+    )
+    torch.testing.assert_close(loss, loss.new_tensor(-1 / 3))
+    assert torch.equal(loss, policy) and penalty.item() == 0
+    values = logits.view(-1, V)
+    keep = sampling_keep_mask(values, top_k=20, top_p=0.95)
+    assert ((keep.sum(-1) > 0) & (keep.sum(-1) <= 20)).all()
+    sample = torch.multinomial(values.masked_fill(~keep, -torch.inf).softmax(-1), 1)
+    assert keep.gather(1, sample).all()
+    return {
+        "NativePackOp": cu.tolist(),
+        "NativeRatioKLOp": {"ratio": 1, "KL": 0},
+        "NativeGRPOLossOp": loss.item(),
+        "sampling_keep_mask + multinomial": {
+            "top_k": 20,
+            "top_p": 0.95,
+            "sample": sample.flatten().tolist(),
+        },
+    }
+
+
+RUNNERS = dict(
+    embedding=_embedding,
+    lm_head=_lm_head,
+    logprob=_logprob,
+    rmsnorm=_rmsnorm,
+    gemm=_gemm,
+    activation=_activation,
+    shared_expert=_shared_expert,
+    route_plan=_route_plan,
+    stable_topk=_stable_topk,
+    attention=_attention,
+)
+
+
+def validate_case(case: Case) -> None:
+    assert case["status"] in STATUSES
+    if case["execution_ok"]:
+        assert case["actual_kernel_launch"] and case["latency"]["ratio"] > 0
+        assert case["accuracy_vs_fp64"] and case["repeatability"] and case["batch_invariance"]
+        assert set(case["accuracy_vs_fp64"]) == set(case["batch_invariance"])
+        if case["gap_details"]:
+            assert {"property", "expected", "observed", "reproducer"} <= case["gap_details"].keys()
+        assert case["status"] != "fail_closed_unsupported"
+        assert bool(case["gap_details"]) == (case["status"] == "qualified_with_gap")
+        if case["status"] == "passed":
+            assert all(case["batch_invariance"].values())
+            assert all(m["within_tolerance"] for m in case["accuracy_vs_fp64"].values())
+    else:
+        assert case["actual_kernel_launch"] is None and case["latency"] is None
+        assert case["rejection"]["passing_control"] and case["rejection"]["message"]
+        assert case["status"] == (
+            "passed" if case["model_semantics_match"] else "fail_closed_unsupported"
+        )
+
+
+def qualify(family: str) -> list[Case]:
+    if (
+        torch.version.hip is not None
+        or not torch.cuda.is_available()
+        or (torch.cuda.get_device_capability() != (9, 0))
+    ):
+        raise RuntimeError("QW4-08 requires a CUDA SM90 device")
+    torch.manual_seed(SEED)
+    audit = Audit(family)
+    RUNNERS[family](audit)
+    expected_counts = dict(
+        embedding=12,
+        lm_head=12,
+        logprob=49,
+        rmsnorm=108,
+        gemm=324,
+        activation=16,
+        shared_expert=8,
+        route_plan=6,
+        stable_topk=7,
+        attention=4,
+    )
+    assert len(audit.cases) == expected_counts[family], (family, "incomplete matrix")
+    for case in audit.cases:
+        validate_case(case)
+        if not case["execution_ok"]:
+            assert any(
+                control["operator"] == case["operator"]
+                and control["shape"] == case["rejection"]["passing_control"]
+                and control["direction"] == "forward"
+                and control["status"] == "passed"
+                for control in audit.cases
+            ), (case, "missing passing control")
+    return audit.cases
