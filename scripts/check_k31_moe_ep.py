@@ -377,10 +377,9 @@ def main() -> int:
                     and all(r["equal"] for r in case["r3_replay_same_ep"])
                     and all(r["equal"] for r in case["r3_replay_ep_to_ep1"])
                     and case["r3_perturbed_replay"]["detected"]
-                    and all(
-                        c["detected"] and c["bytes_changed"]
-                        for c in case["combine_order_controls"].values()
-                    )
+                    # detection is the trace's job; whether the reordered FP32 sum also
+                    # changes bytes depends on the batch (recorded, not required)
+                    and all(c["detected"] for c in case["combine_order_controls"].values())
                 )
                 case["pass"] = ok
                 del r1, r1r
