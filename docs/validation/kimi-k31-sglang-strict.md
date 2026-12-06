@@ -42,9 +42,13 @@ and the rollout adds SGLang-only diagnostics
 | `RL_KERNEL_KIMI_K31_SGLANG_MODE=passthrough\|strict\|noop_control` | `passthrough`: package loaded, native model; `noop_control` (needs `STRICT=1`): the negative control (below) |
 | `RL_KERNEL_KIMI_K31_SGLANG_CAPTURE_DIR=<dir>`, `..._CAPTURE_LIMIT=<n>` | save input and output of the first `n` calls per seam and forward kind for the offline recompute |
 
-The router seam (`router_top16`) is not one of the contract's operator groups (the
-trainer keeps Megatron's router under `ARITH=v1`); it has one CUDA implementation and
-no override.
+The router seam (`router_top16`) is not one of the contract's operator groups: the
+trainer keeps Megatron's router under `ARITH=v1`. With Miles' routing replay
+(`--use-rollout-routing-replay`) the trainer takes the expert ids this seam captured,
+but recomputes the gate weights from Megatron's own router scores, so expert selection
+matches the rollout and the gate-weight arithmetic does not. A shared router group
+(named `router`) needs a trainer router seam and a new `ARITH` version. The rollout
+seam has one CUDA implementation and no override.
 
 Strict mode needs, in addition to Miles' flags:
 
