@@ -249,6 +249,7 @@ def get_extensions():
             # part of the ROCm extension.
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
             cuda_sources.append("csrc/cuda/integration/k31_miles_mode_switch.cu")
+            cuda_sources.append("csrc/cuda/integration/k31_miles_weight_sync_audit.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")

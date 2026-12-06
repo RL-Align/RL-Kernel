@@ -788,4 +788,12 @@ def k31_miles_logp_audit_compare(
     trainer_logp: torch.Tensor,
     rollout_logp: torch.Tensor,
     active_mask: torch.Tensor | None = None,
+def k31_miles_adapter_shard_audit(
+    cur_shard: torch.Tensor,
+    prev_shard: torch.Tensor | None = None,
+    salt: int = 0,
+) -> torch.Tensor: ...
+def k31_miles_base_weight_freeze_guard(
+    base_weight: torch.Tensor,
+    salt: int = 0,
 ) -> torch.Tensor: ...
