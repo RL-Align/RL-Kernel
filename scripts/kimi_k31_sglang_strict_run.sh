@@ -8,10 +8,11 @@
 #   RUN=<output dir> TP=2 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
 #
 # Steps: build rl_engine._C for this image's torch (in place, this checkout), write
-# the config-only fixture, run five SGLang servers on it (native, passthrough,
-# strict with CUDA graphs, strict eager with seam capture, noop_control eager with
-# seam capture), recompute every captured seam call in a separate process, and
-# aggregate the gates into $RUN/gates.json.
+# the config-only fixture, run SGLang servers on it (native twice for the noise
+# floor, passthrough, strict with CUDA graphs, strict eager with seam capture,
+# noop_control eager with seam capture, and strict / native eager for throughput),
+# recompute every captured seam call in a separate process, and aggregate the gates
+# into $RUN/gates.json.
 #
 # SKIP_BUILD=1 reuses an existing build; KEEP_CAPTURES=1 keeps the capture files
 # (tens of GB) after the recompute.

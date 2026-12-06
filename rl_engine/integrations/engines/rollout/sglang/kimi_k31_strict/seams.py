@@ -128,7 +128,7 @@ class SituSeam:
 
     seam = "situ_glu"
 
-    def __init__(self, op: nn.Module, ctx: SeamContext, label: str):
+    def __init__(self, op: Any, ctx: SeamContext, label: str):
         self.native_forward = op.forward
         self.ctx = ctx
         self.label = label
@@ -171,7 +171,7 @@ class GateSeam:
     would be frozen at CUDA graph capture and miss online weight updates.
     """
 
-    def __init__(self, gate: nn.Module, ctx: SeamContext):
+    def __init__(self, gate: Any, ctx: SeamContext):
         self.gate = gate
         self.native_forward = gate.forward
         self.ctx = ctx
@@ -189,7 +189,7 @@ class TopKSeam:
 
     seam = "router_top16"
 
-    def __init__(self, topk: nn.Module, gate: nn.Module, ctx: SeamContext, layer_id: int):
+    def __init__(self, topk: Any, gate: Any, ctx: SeamContext, layer_id: int):
         from rl_engine.contracts.operators.k31_router import K31RouterContract
 
         self.topk = topk

@@ -123,27 +123,53 @@ RUN=<output dir> TP=2 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
    `LAYERS` decoder layers (original widths, 896 experts, the KDA / DSA pattern:
    4 layers = dense KDA layer, two MoE KDA layers, one MoE DSA layer), BF16 experts;
    SGLang loads it with `--load-format dummy` (deterministic per-parameter values);
-3. servers with the same flags: `native`, `passthrough`, `strict` with decode
-   CUDA graphs, `strict` eager with capture, `noop_control` eager with capture.
-   Each scores 17 prompts (16 of 64-544 tokens and one of 3,000 tokens, which passes
-   the DSA top-2048 and is prefilled in 1,024-token chunks) one at a time and 16
-   concurrent, generates 8 greedy tokens each one at a time and 16 concurrent, runs
-   the Miles weight-update session (`pause_generation`, `flush_cache`,
-   `begin_weight_update`, one mixed-dtype `flattened_bucket` rewriting layer 1's router
-   gate, correction bias and shared-expert gate projection and layer 0's KDA
-   `A_log` / `dt_bias`, `end_weight_update`, `continue_generation`) and repeats,
-   and, on the servers without capture (plus one strict and one native eager server),
-   measures generation throughput (16 concurrent x 128 tokens);
+3. servers with the same flags: `native` (twice, for the native noise floor),
+   `passthrough`, `strict` with decode CUDA graphs, `strict` eager with capture,
+   `noop_control` eager with capture. Each server first receives a fixture-init weight
+   update (weight version 1: every norm weight 1 and bias 0, plus the DSA indexer
+   weights, which SGLang requires in the first update): with SGLang's dummy values
+   (norm weights around 1e-3) every logprob collapses to `-log(vocab)` and nothing
+   downstream is tested. It then scores 17 prompts (16 of 64-544 tokens and one of
+   3,000 tokens, which passes the DSA top-2048 and is prefilled in 1,024-token chunks)
+   one at a time and 16 concurrent, generates 8 greedy tokens each one at a time and
+   16 concurrent, runs the Miles weight-update session (`pause_generation`,
+   `flush_cache`, `begin_weight_update`, one mixed-dtype `flattened_bucket` rewriting
+   layer 1's router gate, correction bias and shared-expert gate projection and
+   layer 0's KDA `A_log` / `dt_bias`, `end_weight_update`, `continue_generation`;
+   weight version 2) and repeats. Throughput (16 concurrent x 128 tokens) runs on the
+   servers without capture, plus one strict and one native eager server: a capture
+   server writes every seam input and output to disk, which would dominate the timing;
 4. `recompute` per captured call; `gate` aggregates `gates.json`.
+
+Native SGLang is not bitwise reproducible for this model in two places, and the gates
+are scoped accordingly:
+
+* across concurrent batches: the same prompt scored alone and in a batch of 16
+  differs (batch-variant GEMMs and attention outside the bound seams), so the
+  comparisons between servers use the solo series; the concurrent series still feed
+  G3 / G5 through the captures;
+* past the DSA top-2048 window: two native servers with identical flags disagree on
+  scored positions after the indexer starts selecting (position 2,047 and later of the
+  3,000-token prompt; the indexer's FP8 scores and top-k are not run-to-run stable).
+  G1 and G6 gate the first 2,047 scored positions of each solo series and report the
+  full-series counts next to the native-vs-native repeat count, the noise floor.
 
 | Gate | Pass condition |
 | --- | --- |
-| G1 passthrough == native | solo prefill and generation series bitwise equal (logprobs and tokens), before and after the update |
+| G0 fixture is live | the test update changes the native and strict prefill logprobs (a fixture whose outputs ignore the weights cannot catch anything) |
+| G1 passthrough == native | solo prefill and generation series bitwise equal (logprobs and tokens) within the DSA window, before and after the update |
 | G2 ledger + provenance | every strict rank's last readback line: `ledger_verdict.ok`, graph and eager |
 | G3 strict seams bitwise | 0 mismatched calls; calls present for every seam in prefill and decode, before and after the update, and KDA chunked-prefill continuation |
-| G4 negative control | `noop_control` passes the ledger verdict, and its captures fail the recompute |
+| G4 negative control | `noop_control` passes the ledger verdict as if it were strict, and its captures fail the recompute |
 | G5 KDA state continuity | state entering each captured step == state the previous step of that layer and slot left |
-| G6 strict graph == eager | solo series bitwise equal |
+| G6 strict graph == eager | solo series bitwise equal within the DSA window |
+
+One trap the graph run caught: SGLang's merged MoE front keeps the router gate and the
+shared gate/up weights as views into one buffer, and a weight update re-merges into
+that same buffer so captured CUDA graphs keep valid pointers. Strict mode therefore
+only switches the fused front off (its eligibility flags) and leaves the buffer in
+place; dropping the buffer made the re-merge allocate a new one and the first decode
+replay after an update read freed memory.
 
 ## Results
 

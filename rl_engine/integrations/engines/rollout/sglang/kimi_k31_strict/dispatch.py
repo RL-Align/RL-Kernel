@@ -108,6 +108,11 @@ class SeamCapture:
             return False  # inside CUDA graph capture: no host copies
         return self.counts.get((seam, kind), 0) < self.limit
 
+    def _path(self, name: str) -> str:
+        if not self.directory:
+            raise RuntimeError("SeamCapture has no directory (capture is off)")
+        return os.path.join(self.directory, name)
+
     def save(self, seam: str, kind: str, payload: dict[str, Any]) -> None:
         key = (seam, kind)
         n = self.counts.get(key, 0)
@@ -117,13 +122,13 @@ class SeamCapture:
             for k, v in payload.items()
         }
         name = f"{seam}-{kind}-{os.getpid()}-{next(self._seq):06d}.pt"
-        torch.save({"seam": seam, "kind": kind, **cpu}, os.path.join(self.directory, name))
+        torch.save({"seam": seam, "kind": kind, **cpu}, self._path(name))
 
     def save_once(self, key: str, tensor: torch.Tensor) -> str:
         """Save a tensor shared by many calls (a weight) once per ``key``; returns its file."""
         if key not in self._aux:
             name = f"aux-{key}-{os.getpid()}.pt"
-            torch.save(tensor.detach().cpu().clone(), os.path.join(self.directory, name))
+            torch.save(tensor.detach().cpu().clone(), self._path(name))
             self._aux[key] = name
         return self._aux[key]
 

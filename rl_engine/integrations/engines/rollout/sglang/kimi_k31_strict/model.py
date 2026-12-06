@@ -124,6 +124,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         from .seams import disable_kda_fast_paths, install_mlp_seams
 
         ctx = self.rlk_ctx
+        assert ctx is not None
         install_mlp_seams(self, ctx, self.rlk_seams)
         kda_layers = disable_kda_fast_paths(self)
         if "kda" in self.rlk_seams:
@@ -162,6 +163,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         from .seams import PENDING_SEAMS, SEAMS
 
         ctx = self.rlk_ctx
+        assert ctx is not None and self._rlk_readback_dir
         snap = ctx.ledger.snapshot()
         line = {
             "t": time.time(),
