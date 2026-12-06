@@ -8,6 +8,7 @@ import pytest
 import torch
 from torch import Tensor
 
+from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
 from rl_engine.contracts.numerical import load_contract
 from rl_engine.contracts.operators.dsa_indexer import (
     BF16_PROFILE,
@@ -130,16 +131,35 @@ def test_bad_ranges(bounds):
         validate_row_ranges(starts, ends, rows=1, width=4, device=starts.device)
 
 
-def test_packed_causal_ranges():
-    bounds = torch.tensor([0, 2, 2, 5, 8])
-    starts, ends = packed_causal_ranges(
-        bounds, rows=5, width=8, query_start=2, device=bounds.device
-    )
+@pytest.mark.parametrize("default_device", ["cpu", "meta"])
+def test_packed_causal_ranges(default_device):
+    bounds = torch.tensor([0, 2, 2, 5, 8], device="cpu")
+    with torch.device(default_device):
+        starts, ends = packed_causal_ranges(
+            bounds, rows=5, width=8, query_start=2, device=bounds.device
+        )
     assert starts.dtype == ends.dtype == torch.int32
     assert starts.tolist() == [2, 2, 2, 5, 5]
     assert ends.tolist() == [3, 4, 5, 6, 7]
     with pytest.raises(ValueError, match="query slice"):
         packed_causal_ranges(bounds, rows=2, width=8, query_start=7, device=bounds.device)
+
+
+@HOPPER
+@pytest.mark.parametrize("boundaries_device", ["cpu", "cuda"])
+def test_packed_prefill_with_cuda_default_device(boundaries_device):
+    with torch.device("cuda"):
+        bounds = torch.tensor([0, 2], dtype=torch.int32, device=boundaries_device)
+        q = torch.ones((2, 32, 128), dtype=BF16, device="cuda")
+        k = torch.ones((2, 128), dtype=BF16, device="cuda")
+        weights = torch.ones((2, 32), device="cuda")
+        starts, ends = packed_causal_ranges(bounds, rows=2, width=2, device=q.device)
+        scores = ops.dsa_indexer_scores_prefill(q, k, weights, cu_seqlens=bounds)
+
+    assert starts.device == ends.device == q.device
+    assert starts.tolist() == [0, 0] and ends.tolist() == [1, 2]
+    expected = torch.tensor([[4096.0, -torch.inf], [4096.0, 4096.0]], device=q.device)
+    _bits(scores, expected)
 
 
 def test_handoff_cpu():
@@ -254,8 +274,7 @@ def test_lossless_fp8_head_gate_delta(device):
 
 
 @HOPPER
-def test_projection_accuracy_forward_only_and_bit_invariance(monkeypatch):
-    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
+def test_projection_accuracy_forward_only_and_bit_invariance():
     rng = torch.Generator(device="cuda").manual_seed(53)
     shapes = [(17, 1536), (17, 7168), (4096, 1536), (128, 7168), (128,), (128,), (32, 7168)]
     tensors = [(torch.randn(s, device="cuda", generator=rng) * 0.125).to(BF16) for s in shapes]
@@ -278,7 +297,6 @@ def test_projection_accuracy_forward_only_and_bit_invariance(monkeypatch):
         finally:
             torch.backends.cuda.matmul.allow_tf32 = tf32
         expected64 = dsa_indexer_project_fp64(*tensors)
-    # The existing SM90 GEMM accumulates each leaf in FP32 and merges in BF16.
     tolerance = load_contract()["accuracy"]["default"]["reduction"]["bfloat16"]
     atol, rtol = tolerance["atol"], tolerance["rtol"]
     for output, fp32, fp64 in zip(actual, (q32, key32, gate32), expected64, strict=True):
@@ -311,6 +329,101 @@ def test_projection_accuracy_forward_only_and_bit_invariance(monkeypatch):
         for single, output in zip(solo, batch, strict=True):
             _bits(output[5:6], single)
     _bits(ops.dsa_indexer_weights_bf16(actual[2]), actual[2].float() * (1 / 64))
+
+
+@HOPPER
+def test_projection_preserves_fp32_residual_across_k_tiles(monkeypatch):
+    q_lora = torch.zeros((1, 1536), dtype=BF16, device="cuda")
+    hidden = torch.zeros((1, 7168), dtype=BF16, device="cuda")
+    k_positions = [0, 32, 64]
+    q_lora[0, k_positions] = 1
+    hidden[0, k_positions] = 1
+    products = torch.tensor([1.0, 2**-10, -1.0], dtype=BF16, device="cuda")
+    wq_b = q_lora.new_zeros((4096, 1536))
+    wk = hidden.new_zeros((128, 7168))
+    weights_proj = hidden.new_zeros((32, 7168))
+    for weight in (wq_b, wk, weights_proj):
+        weight[0, k_positions] = products
+
+    norm_weight = hidden.new_ones(128)
+    norm_bias = hidden.new_zeros(128)
+    expected_raw = hidden.new_zeros((1, 128))
+    expected_raw[0, 0] = 2**-10
+    layer_norm = ops.cuda_op(hidden, "layer_norm")
+
+    def check_layer_norm_input(tensor, name):
+        assert name == "layer_norm"
+
+        def check(raw, weight, bias):
+            _bits(raw, expected_raw)
+            return layer_norm(raw, weight, bias)
+
+        return check
+
+    monkeypatch.setattr(ops, "cuda_op", check_layer_norm_input)
+    q, k, gate = ops.dsa_indexer_project(
+        q_lora, hidden, wq_b, wk, norm_weight, norm_bias, weights_proj
+    )
+    _bits(q[0, 0, :1], expected_raw[0, :1])
+    _bits(gate[0, :1], expected_raw[0, :1])
+    _bits(k, layer_norm_fp32_ref(expected_raw, norm_weight, norm_bias).to(BF16))
+
+
+@HOPPER
+@pytest.mark.parametrize("ambient_backend", [None, "auto", "cublaslt_nosplitk"])
+def test_projection_to_top2048_is_batch_invariant(monkeypatch, ambient_backend):
+    if ambient_backend is None:
+        monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", ambient_backend)
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8")
+    monkeypatch.setenv("CUBLASLT_WORKSPACE_SIZE", "1")
+    assert det_gemm_backend() == "cublaslt_nosplitk"
+
+    rng = torch.Generator(device="cuda").manual_seed(92415)
+    shapes = [(256, 1536), (256, 7168), (4096, 1536), (128, 7168), (128,), (128,), (32, 7168)]
+    q_lora, hidden, *params = [
+        (torch.randn(shape, device="cuda", generator=rng) * 0.125).to(BF16) for shape in shapes
+    ]
+    row = slice(26, 27)
+    batch_q, batch_k, batch_gate = ops.dsa_indexer_project(q_lora, hidden, *params)
+    solo_q, solo_k, solo_gate = ops.dsa_indexer_project(q_lora[row], hidden[row], *params)
+    for batch, solo in ((batch_q, solo_q), (batch_k, solo_k), (batch_gate, solo_gate)):
+        _bits(batch[row], solo)
+
+    history = torch.randn((4095, 128), dtype=BF16, device="cuda", generator=rng)
+    for contract in (A, B):
+        batch = _prepare(contract, batch_q, torch.cat((history, batch_k[row])), batch_gate)
+        solo = _prepare(contract, solo_q, torch.cat((history, solo_k)), solo_gate)
+        batch_starts, batch_ends = _bounds(256, 4096, device="cuda")
+        prefill_q, prefill_k, prefill_weights, prefill_scales = batch
+        decode_q, decode_k, decode_weights, decode_scales = solo
+        batch_scores = ops.dsa_indexer_scores_prefill(
+            prefill_q,
+            prefill_k,
+            prefill_weights,
+            batch_starts,
+            batch_ends,
+            contract=contract,
+            k_scale=prefill_scales,
+        )
+        solo_scores = ops.dsa_indexer_scores_prefill(
+            decode_q,
+            decode_k,
+            decode_weights,
+            batch_starts[row],
+            batch_ends[row],
+            contract=contract,
+            k_scale=decode_scales,
+        )
+        _bits(batch_scores[row], solo_scores)
+        batch_indices = ops.dsa_indexer_topk(
+            batch_scores, batch_starts, batch_ends, contract=contract
+        )
+        solo_indices = ops.dsa_indexer_topk(
+            solo_scores, batch_starts[row], batch_ends[row], contract=contract
+        )
+        assert torch.equal(batch_indices[row], solo_indices)
 
 
 def _prepare(contract, q, k, raw_gate):

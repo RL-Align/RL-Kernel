@@ -32,6 +32,14 @@ def cuda_op(tensor: Tensor, name: str) -> Callable[..., Any]:
     return op
 
 
+def linear_cuda(x: Tensor, weight: Tensor) -> Tensor:
+    """Run the indexer's fixed SM90 GEMM independently of ambient GEMM policy."""
+    from rl_engine.backends.shared.triton.attention.dsa_indexer import linear_fp32_accum
+
+    with torch.cuda.device(x.device):
+        return linear_fp32_accum(x, weight)
+
+
 @lru_cache(maxsize=2)
 def _report_route(profile: str) -> None:
     print(
