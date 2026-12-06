@@ -1,7 +1,7 @@
 # Kimi-K3.1 gated MLA validation on Hopper
 
 Measured December 6, 2026 on NVIDIA H100 NVL (SM90), node `cn273`,
-Slurm job `19711824`, step `44`. The environment used PyTorch 2.14.0+cu130
+Slurm job `19711824` (steps `36`, `44`, `50`). The environment used PyTorch 2.14.0+cu130
 and Triton 3.8.0. Both linear and per-head projections share one no-Split-K
 fixed-tile Triton GEMM (`triton_sm90_fixed_tile`) that retains FP32
 accumulation across the entire K dimension and uses 64-bit input and output
@@ -11,11 +11,12 @@ address offsets.
 
 | Check | Result |
 | --- | --- |
-| Hopper `pytest -q tests/ops/attention/test_gated_mla_k31.py` | 39 passed |
-| CPU-only run of the same file | 13 passed, 26 Hopper skips |
+| Hopper `pytest -q tests/ops/attention/test_gated_mla_k31.py` | 44 passed (step `50`) |
+| CPU-only run of the same file | 13 passed, 31 Hopper skips |
 | CPU canonical embedding regression suite (`test_canonical_lm_head_backward.py`) | 12 passed |
 | Public full-shape `1 + 2^-10 - 1` cancellation check (`q_lora[0, 0]`) | Exact raw-bit match (`0.30859375`, no mid-reduction BF16 rounding) |
-| Full-shape WS1 FP32 (TF32 disabled) and independent FP64, `T=5,17,64`, seeds `92414` and `92415` | 0 out-of-tolerance elements in all 4 outputs and all 10 gradients with unscaled unit-RMS cotangents and WS1 gradient tolerances `atol=0.1`, `rtol=0.02` |
+| Short-sequence full-shape WS1 FP32 (TF32 disabled) & independent FP64 (`T=5, 17, 64`, seeds `92414, 92415, 2026`, unscaled unit-RMS cotangents) | 0 out-of-tolerance elements in all 4 outputs and all 10 gradients under unmodified WS1 tolerances (`atol=0.1`, `rtol=0.02`) |
+| Long-sequence full-shape WS1 FP32 (TF32 disabled) & independent FP64 (`T=128, 512`, seed `92414`, test-side `1 / sqrt(T)` variance-normalized BF16 cotangents) | 0 out-of-tolerance elements in all 4 outputs and all 10 gradients under unmodified WS1 tolerances |
 | All four forward outputs vs `990f1d34` at the same shapes and seeds | BF16 with 0 raw-bit differences, with gradients enabled and disabled |
 | BF16 gate forward and ATen VJP vs native ATen | 0 raw-bit differences for 513 logits at each of three cotangents (`0.75`, `1.0`, `1.25`). The unit-cotangent gradients at logits `8` and `-0.375` are `0.0` and `0.2421875`. |
 | NoPE extra channels with distinct position IDs | 0 raw-bit differences in both 64-wide slices |

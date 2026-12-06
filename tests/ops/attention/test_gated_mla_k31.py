@@ -310,20 +310,28 @@ def test_head_matmul_offsets_beyond_int32():
 
 @hopper
 @pytest.mark.parametrize(
-    "c,tokens,seed",
-    [pytest.param(REDUCED, 17, 92414, id="reduced")]
+    "c,tokens,seed,cotangent_scale",
+    [pytest.param(REDUCED, 17, 92414, 1.0, id="reduced")]
     + [
-        pytest.param(FULL, tokens, seed, id=f"full-t{tokens}-seed{seed}")
+        pytest.param(FULL, tokens, seed, 1.0, id=f"full-t{tokens}-seed{seed}")
         for tokens in (5, 17, 64)
-        for seed in (92414, 92415)
+        for seed in (92414, 92415, 2026)
+    ]
+    + [
+        pytest.param(FULL, tokens, 92414, tokens**-0.5, id=f"full-t{tokens}-variance-normalized")
+        for tokens in (128, 512)
     ],
 )
-def test_forward_and_all_vjps_ws1_and_fp64(c, tokens, seed):
+def test_forward_and_all_vjps_ws1_and_fp64(c, tokens, seed, cotangent_scale):
     x, latent, weights, upstream = _inputs(c, tokens, "cuda", train_weights=True, seed=seed)
+    if cotangent_scale != 1.0:
+        upstream = tuple((grad.float() * cotangent_scale).bfloat16() for grad in upstream)
     if c == FULL:
         for grad in upstream:
             rms = grad.float().square().mean().sqrt()
-            torch.testing.assert_close(rms, torch.ones_like(rms), atol=0.05, rtol=0)
+            torch.testing.assert_close(
+                rms, torch.full_like(rms, cotangent_scale), atol=0, rtol=0.05
+            )
     strict = _evaluate(gated_mla_qkv_proj, gated_mla_output_gate_proj, x, latent, weights, c)
     assert all(output.dtype == torch.bfloat16 for output in strict)
     grads = torch.autograd.grad(strict, (x, latent, *weights), upstream)

@@ -72,5 +72,14 @@ applies canonical order within that call.
 The FP32 reference uses TF32-disabled projections. Use
 `fp32_reference_mode()` around the FP32 VJP as well. The independent FP64
 reference and native BF16 baseline are in `rl_engine.reference.attention.gated_mla`.
+
+## Accuracy and invariance acceptance boundary
+
+| Gate | Conditions | Criterion |
+| --- | --- | --- |
+| Short-sequence accuracy | Full geometry `T ∈ {5, 17, 64}`, seeds `92414 / 92415 / 2026`, unscaled unit-RMS BF16 cotangents (plus reduced `T=17`) | 0 out-of-tolerance elements across all 4 outputs and 10 gradients vs TF32-disabled FP32 and FP64 references under unmodified `ws1-c1-v2` tolerances |
+| Long-sequence accuracy | Full geometry `T ∈ {128, 512}`, seed `92414`, all 4 BF16 upstream cotangents scaled by `1 / sqrt(T)` (test-side variance normalization keeping summed row-contribution variance constant across `T`, distinct from a trainer's `1 / T` token-mean loss) | 0 out-of-tolerance elements across all 4 outputs and 10 gradients vs TF32-disabled FP32 and FP64 references under unmodified `ws1-c1-v2` tolerances |
+| Bitwise semantics & invariance | ATen BF16 gate sweep (`513 × 3`) + saturated `v=1, g=8, dout=1` (`dg=0.0`); identical logical tokens in singleton `T=1` vs `T ∈ {17, 64, 512, 2048}`, row permutation, and chunking with identical per-token cotangents | 0 raw-bit differences (`.view(torch.int16)` / `.view(torch.int32)`) across all contracted forward and backward tensors |
+
 See the [Hopper validation report](../assets/validation/kimi-k31-gated-mla/README.md)
 for the tested shapes and benchmark results.
