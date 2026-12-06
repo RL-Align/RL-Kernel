@@ -234,8 +234,9 @@ Results on B200 (torch 2.14, Triton 3.8, vLLM 0.33), GDN layers 0, 1, 2, 4,
 - vLLM's per-rank parameters are byte-equal to the RL-Kernel rows on all 15
   ranks of TP 1/2/4/8, for every layer.
 - Every conv gate passes. Forward error against FP64 is 2.35-2.37e-3, against
-  1.65e-3 for rounding the FP64 result to BF16. The BF16 `x` and `weight`
-  gradients are within 0.3% of their BF16 rounding error.
+  1.65e-3 for rounding the FP64 result to BF16. The BF16 gradient errors
+  exceed their BF16 rounding error by at most 0.14% for `x`, 0.6% for
+  `weight` and 2.7% for the conv state.
 - vLLM 0.33's `causal_conv1d_fn` prefill, its `causal_conv1d_update` decode and
   its final conv state are bitwise equal to `causal_conv1d_sequence` on every
   layer.
