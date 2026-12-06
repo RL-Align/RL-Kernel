@@ -50,6 +50,38 @@ def test_fa4_takes_the_ulysses_head_splits_of_the_h3_kernels():
         h3_tp.check_ulysses_heads(1, 7, attention="fa4", cp_mode="ulysses")
 
 
+def test_resolving_fa4_leaves_the_sdpa_backends_as_they_were(monkeypatch):
+    from rl_engine.backends.cuda.attention import flash_attn
+
+    class Core:
+        def __init__(self):  # what the first import of vLLM does to the process
+            torch.backends.cuda.enable_cudnn_sdp(False)
+            torch.backends.cuda.enable_flash_sdp(False)
+
+    before = fa4.sdpa_backends()
+    monkeypatch.setattr(fa4, "_CORE", None)
+    monkeypatch.setattr(flash_attn, "StrictFlashAttention4Core", Core)
+    try:
+        torch.backends.cuda.enable_cudnn_sdp(True)
+        torch.backends.cuda.enable_flash_sdp(True)
+        enabled = fa4.sdpa_backends()
+        assert isinstance(fa4.core(), Core)
+        assert fa4.sdpa_backends() == enabled
+
+        class Missing:
+            def __init__(self):
+                torch.backends.cuda.enable_cudnn_sdp(False)
+                raise flash_attn.StrictFlashAttentionUnavailable("no FA4")
+
+        monkeypatch.setattr(fa4, "_CORE", None)
+        monkeypatch.setattr(flash_attn, "StrictFlashAttention4Core", Missing)
+        with pytest.raises(flash_attn.StrictFlashAttentionUnavailable):
+            fa4.core()
+        assert fa4.sdpa_backends() == enabled
+    finally:
+        fa4._set_sdpa_backends(before)
+
+
 def test_fa4_attention_validates_its_inputs():
     q = torch.zeros(1, 4, 7, 128, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="BF16 CUDA"):

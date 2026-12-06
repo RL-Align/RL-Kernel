@@ -643,6 +643,7 @@ def _records(run: Any) -> list[dict[str, Any]]:
 
 
 def cmd_diffusers(args: argparse.Namespace) -> int:
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
     from rl_engine.models.minimax_h3_image import pdd_head as ph
     from rl_engine.validation.models import h3_image_training as tr
 
@@ -650,6 +651,9 @@ def cmd_diffusers(args: argparse.Namespace) -> int:
     names = _names(args, contract)
     out, bundles = args.out, args.bundles
     flags = _vae_release_flags()
+    # the P arms run the pipeline's own transformer, on PyTorch's SDPA: the strict transformer
+    # loaded beside it (FA4 through vLLM's build) must leave these backends as the process had them
+    sdpa = {"at_start": fa4_attention.sdpa_backends()}
     arms = DiffusersArms(args)
     arms.encode_texts(names)
     arms.load()
@@ -705,6 +709,10 @@ def cmd_diffusers(args: argparse.Namespace) -> int:
             keep(name, "R/R", repeat, arms.chain_arm)
             gc.collect()
             torch.cuda.empty_cache()
+    sdpa["at_end"] = fa4_attention.sdpa_backends()
+    if sdpa["at_end"] != sdpa["at_start"]:
+        print("the process's SDPA backends changed under the P arms:", sdpa, flush=True)
+        ok = False
     _write(
         out / "process.json",
         {
@@ -714,6 +722,7 @@ def cmd_diffusers(args: argparse.Namespace) -> int:
             "heads_released": arms.ctx.heads.digests == ph.released_digests(),
             "strict_bindings": arms.ctx.strict.bindings,
             "backend_flags": flags,
+            "sdpa_backends": sdpa,
             "fixtures": names,
             **arms.attention,
         },

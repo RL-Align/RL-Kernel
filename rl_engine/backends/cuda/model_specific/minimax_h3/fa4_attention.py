@@ -39,14 +39,44 @@ SCALE = 1.0 / math.sqrt(HEAD_DIM)
 _CORE: Any = None
 
 
+def sdpa_backends() -> dict[str, bool]:
+    """Which ``scaled_dot_product_attention`` backends PyTorch has enabled in this process."""
+
+    cuda = torch.backends.cuda
+    return {
+        "cudnn": bool(cuda.cudnn_sdp_enabled()),
+        "flash": bool(cuda.flash_sdp_enabled()),
+        "efficient": bool(cuda.mem_efficient_sdp_enabled()),
+        "math": bool(cuda.math_sdp_enabled()),
+    }
+
+
+def _set_sdpa_backends(enabled: dict[str, bool]) -> None:
+    cuda = torch.backends.cuda
+    cuda.enable_cudnn_sdp(enabled["cudnn"])
+    cuda.enable_flash_sdp(enabled["flash"])
+    cuda.enable_mem_efficient_sdp(enabled["efficient"])
+    cuda.enable_math_sdp(enabled["math"])
+
+
 def core():
-    """The process's strict FA4 core (resolved once; raises when FA4 is unavailable)."""
+    """The process's strict FA4 core (resolved once; raises when FA4 is unavailable).
+
+    Resolving it leaves the process's SDPA backends as they were. Where FA4 comes from vLLM's
+    bundled CuTe build, the first import of ``vllm`` turns cuDNN SDPA off for the whole process;
+    a provider transformer in the same process (the P arms of a Diffusers run) would then run
+    another attention backend than it does without FA4, with other bytes.
+    """
 
     global _CORE
     if _CORE is None:
         from rl_engine.backends.cuda.attention.flash_attn import StrictFlashAttention4Core
 
-        _CORE = StrictFlashAttention4Core()
+        enabled = sdpa_backends()
+        try:
+            _CORE = StrictFlashAttention4Core()
+        finally:
+            _set_sdpa_backends(enabled)
     return _CORE
 
 
