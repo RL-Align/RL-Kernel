@@ -283,6 +283,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
+            # Kimi-K3.1 KDA q/k/v short convolution (k31-kda-short-conv-v1, RFC #924 item 27).
+            cuda_sources.append("csrc/cuda/linear_attn/k31_kda_short_conv.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
