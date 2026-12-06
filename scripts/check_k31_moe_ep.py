@@ -277,7 +277,7 @@ def main() -> int:
             pert[0, 15] = next(e for e in range(K31_NUM_ROUTED_EXPERTS) if e not in chosen)
         r3_bad = model.forward(x, tgt, token_base=base, replay_ids=pert)
         controls = {
-            order: model.forward(x, tgt, token_base=base, combine_order=order)
+            order: model.forward(x, tgt, token_base=base, combine_order=order, dout=dout)
             for order in CONTROL_COMBINE_ORDERS
         }
 
@@ -285,7 +285,7 @@ def main() -> int:
         gb = _gather(_pack(b), rank, world)
         gr3 = _gather(_pack(r3), rank, world)
         gbad = _gather(_pack(r3_bad, False), rank, world)
-        gctl = {o: _gather(_pack(r, False), rank, world) for o, r in controls.items()}
+        gctl = {o: _gather(_pack(r), rank, world) for o, r in controls.items()}
 
         if rank == 0:
             assert ga is not None and gb is not None and gr3 is not None and gbad is not None
@@ -330,14 +330,16 @@ def main() -> int:
                     tr = validate_ep_traces([p["trace"] for p in parts], r1.ids16.cpu(), own)
                     ob = bitwise_report("out", _cat(parts, "out"), out_a)
                     lpb = bitwise_report("logp", _cat(parts, "logp"), logp_a)
+                    dxb = bitwise_report("dx", _cat(parts, "dx"), dx_a)
                     case["combine_order_controls"][order] = {
                         "trace_flags_order": not tr["combine_order_strict"],
                         "trace_flags_sequence": not tr["combine_seq_equal"],
                         "out": ob,
                         "logp": lpb,
+                        "dx": dxb,
+                        "bytes_changed": not (ob["equal"] and lpb["equal"] and dxb["equal"]),
                         "detected": (not tr["pass"]),
                     }
-                    case["combine_order_controls"][order]["bytes_changed"] = not ob["equal"]
                 ok = (
                     all(r["equal"] for r in case["vs_ep1"])
                     and case["trace_vs_ep1"]["pass"]

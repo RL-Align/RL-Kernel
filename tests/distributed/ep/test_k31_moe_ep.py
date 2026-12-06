@@ -125,8 +125,10 @@ def test_ep1_replay_and_controls(ep1):
         ep1.forward(x, t, token_base=100, replay_ids=dup)
     assert err.value.code == "replay_duplicate_expert"
     for order in M.CONTROL_COMBINE_ORDERS:
-        c = ep1.forward(x, t, token_base=100, combine_order=order)
-        assert not _same(c.out, a.out), order
+        c = ep1.forward(x, t, token_base=100, combine_order=order, dout=d)
+        # The forward combine is cast to BF16, which hides most FP32 reorderings; the FP32
+        # gradient fan-in (same order) does not.
+        assert not _same(c.dx, a.dx), order
         assert not M.validate_ep_traces([c.trace], a.ids16.cpu(), ep1.own)["pass"]
     with pytest.raises(M.K31EPError):
         ep1.forward(x, t, token_base=100, combine_order="reverse")
