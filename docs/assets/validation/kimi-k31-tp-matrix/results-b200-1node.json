@@ -766,7 +766,7 @@
    8
   ]
  },
- "measured_at": "1e4eb0eef (matrix), bbab71ccc (prior-art cases); arithmetic identical to the PR head",
+ "measured_at": "6baa3aea8 (csrc identical; strict, control and collective arithmetic identical, later code only adds the prior-art cases and labels; prior-art cases measured at the same arithmetic)",
  "nodes": 1,
  "rows": [
   {

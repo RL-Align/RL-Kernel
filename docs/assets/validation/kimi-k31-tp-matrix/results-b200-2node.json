@@ -15,7 +15,7 @@
   "python": "3.12.14",
   "torch": "2.13.0+cu130"
  },
- "measured_at": "68863c116",
+ "measured_at": "6baa3aea8 (runner differs only in type annotations; csrc and rl_engine identical)",
  "nodes": 2,
  "reference": "strict TP1, global rank 0 (node 0)",
  "rows": [
