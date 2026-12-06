@@ -72,13 +72,17 @@ def test_strict_profiles(backend, state, enabled, profile):
         ("qsa_indexer_dtype", "fp8", Profile.FP8_INDEXER),
     ],
 )
-def test_optional_profiles(axis, value, profile):
+@pytest.mark.parametrize("kv_enabled", [True, False])
+def test_optional_profiles(axis, value, profile, kv_enabled):
+    base = replace(BASE, kv_fp4=kv_enabled, kv_recipe_id=BASE.kv_recipe_id if kv_enabled else None)
     if axis == "rollout_expert_dtype":
-        p = pair(expert=value)
+        p = pair(base, base, expert=value)
     else:
-        endpoint = replace(BASE, **{axis: value})
+        endpoint = replace(base, **{axis: value})
         p = pair(endpoint, endpoint)
     assert p.profile == profile
+    kv = "ON" if kv_enabled else "OFF"
+    assert p.profile_id == f"{profile.value}_KV_FP4_{kv}_GDN_FLOAT32"
     assert p.policy.comparison_only
     assert p.from_dict(json.loads(json.dumps(p.to_dict()))) == p
     with pytest.raises(ContractResolveError, match=axis):

@@ -39,19 +39,19 @@ POLICIES = {
     Profile.MIXED_APPROX: COMPARISON,
 }
 
+# Native KV-FP4 is an independent on/off setting. These are optional deviations
+# from the native weight/indexer/PLE/expert dtypes; two deviations are MIXED_APPROX.
+LOW_PRECISION = {
+    "qsa_indexer_dtype": (Profile.FP8_INDEXER, ("fp8",)),
+    "ple_storage_dtype": (Profile.FP8_PLE, ("fp8",)),
+    "checkpoint_format": (Profile.FP8_CHECKPOINT, ("fp8",)),
+    "rollout_expert_dtype": (Profile.LOWBIT_ROLLOUT, ("mxfp8", "mxfp4")),
+}
 AXES = {
     "gdn_state_dtype": ("float32", "bfloat16"),
-    "qsa_indexer_dtype": ("bfloat16", "fp8"),
-    "ple_storage_dtype": ("bfloat16", "fp8"),
-    "checkpoint_format": ("bf16", "fp8"),
-}
-
-# Each row describes one isolated low-precision choice. Combinations are MIXED_APPROX.
-LOW_PRECISION = {
-    "qsa_indexer_dtype": Profile.FP8_INDEXER,
-    "ple_storage_dtype": Profile.FP8_PLE,
-    "checkpoint_format": Profile.FP8_CHECKPOINT,
-    "rollout_expert_dtype": Profile.LOWBIT_ROLLOUT,
+    "qsa_indexer_dtype": ("bfloat16", *LOW_PRECISION["qsa_indexer_dtype"][1]),
+    "ple_storage_dtype": ("bfloat16", *LOW_PRECISION["ple_storage_dtype"][1]),
+    "checkpoint_format": ("bf16", *LOW_PRECISION["checkpoint_format"][1]),
 }
 
 
@@ -103,7 +103,7 @@ class PrecisionPair:
             raise ContractResolveError("train and rollout must be effective endpoint settings")
         if self.backend not in ("cuda", "rocm"):
             raise ContractResolveError(f"backend: {self.backend!r}")
-        if self.rollout_expert_dtype not in ("bfloat16", "mxfp8", "mxfp4"):
+        if self.rollout_expert_dtype not in ("bfloat16", *LOW_PRECISION["rollout_expert_dtype"][1]):
             raise ContractResolveError(f"rollout_expert_dtype: {self.rollout_expert_dtype!r}")
         if self.monokernel not in ("disabled", "verified", "unverified"):
             raise ContractResolveError(f"monokernel: {self.monokernel!r}")
@@ -122,11 +122,14 @@ class PrecisionPair:
 
     def low_precision_axes(self) -> list[str]:
         axes = []
-        for axis in ("qsa_indexer_dtype", "ple_storage_dtype", "checkpoint_format"):
-            if "fp8" in (getattr(self.train, axis), getattr(self.rollout, axis)):
+        for axis, (_, low_dtypes) in LOW_PRECISION.items():
+            values: tuple[str, ...]
+            if axis == "rollout_expert_dtype":
+                values = (self.rollout_expert_dtype,)
+            else:
+                values = (getattr(self.train, axis), getattr(self.rollout, axis))
+            if any(value in low_dtypes for value in values):
                 axes.append(axis)
-        if self.rollout_expert_dtype != "bfloat16":
-            axes.append("rollout_expert_dtype")
         return axes
 
     @property
@@ -135,7 +138,7 @@ class PrecisionPair:
         if self.differences() or len(low) > 1 or self.monokernel == "unverified":
             return Profile.MIXED_APPROX
         if low:
-            return LOW_PRECISION[low[0]]
+            return LOW_PRECISION[low[0]][0]
         if self.train.kv_fp4:
             return Profile.BF16_KV_FP4
         return Profile.BF16_KV_FP4_OFF
@@ -146,7 +149,13 @@ class PrecisionPair:
         state = self.train.gdn_state_dtype
         if state != self.rollout.gdn_state_dtype:
             state = f"{state}_TO_{self.rollout.gdn_state_dtype}"
-        return f"{self.profile.value}_GDN_{state.upper()}"
+        name = self.profile.value
+        if self.policy.comparison_only:
+            kv = "ON" if self.train.kv_fp4 else "OFF"
+            if self.train.kv_fp4 != self.rollout.kv_fp4:
+                kv += "_TO_OFF" if self.train.kv_fp4 else "_TO_ON"
+            name += f"_KV_FP4_{kv}"
+        return f"{name}_GDN_{state.upper()}"
 
     @property
     def policy(self) -> GatePolicy:
