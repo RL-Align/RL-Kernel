@@ -323,7 +323,8 @@ Historical reports retain the earlier `candidate_dw_canonical_order` key for
 the same isolated measurement.
 
 The default needs Triton, not the native extension. `H3_BUILD_NATIVE=1` optionally
-builds the legacy comparison with fast math disabled; the runbook requires nvcc 12.4.
+builds the legacy comparison with fast math disabled; the runbook requires nvcc 12.4
+and exits 2 if nvcc is missing from `PATH` and `${CUDA_HOME:-/usr/local/cuda}/bin`.
 `--compare-vllm` is an explicit partial probe; use a separate Triton 3.4.0
 environment without replacing the primary profile. When requested, a failed or
 errored probe sets the overall report to `failed` and the CLI exits nonzero;

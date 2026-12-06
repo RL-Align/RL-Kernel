@@ -348,9 +348,9 @@ def run_tp_block_rows(
 
     q = ops.qk_norm(heads(q), w("attn.norm_q.weight"))
     k = ops.qk_norm(heads(k), w("attn.norm_k.weight"))
-    from rl_engine.validation.models import h3_provider as prov
-
-    q, k = prov.provider_apply_rotary(q, cos, sin), prov.provider_apply_rotary(k, cos, sin)
+    # the ``h3_mm_rope_3axis_partial`` row (#656), the one the one-block replay binds; forward
+    # bytes equal the Diffusers rotation, the input gradient is rounded once from FP32
+    q, k = ops.rope(q, cos, sin), ops.rope(k, cos, sin)
     if grid.attention == "h3_full":
         from rl_engine.backends.cuda.model_specific.minimax_h3 import ring_attention as ring
 
