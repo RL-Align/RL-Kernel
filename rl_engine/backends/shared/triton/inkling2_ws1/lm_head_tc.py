@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""INK-32 v2: fused tensor-core LM head + softcap + selected logprob (INK-56 O3).
+"""INK-32 fused tensor-core LM head + softcap + selected logprob (strict ARITH=v3).
 
 The FP32 ``[T, vocab]`` logits are never materialized.
 
@@ -10,8 +10,8 @@ Forward, one program per (row block, global vocab tile):
   its tile in ``BLOCK_N`` sub-tiles, in column order;
 * each sub-tile is ``hidden[rows] @ weight[cols].T`` with BF16 tensor-core
   MMA and FP32 accumulation over K in ``BLOCK_K`` steps, in order (the
-  arithmetic contract of the moe-kernels dense ``fast_linear``: no split-K, no
-  autotune, nothing chosen from the row count);
+  arithmetic of the moe-kernels dense GEMM that ``fast_linear`` runs for FP32
+  outputs: no split-K, no autotune, nothing chosen from the row count);
 * the softcap ``cap * tanh(raw / cap)`` uses the same rounded operations as
   PyTorch's eager expression; columns at or past the valid vocabulary are
   excluded;
