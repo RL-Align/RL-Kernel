@@ -303,3 +303,25 @@ def test_strict_trainer_gets_the_engine_nccl_settings():
     assert settings["NCCL_PROTO"] == "Simple" and settings["NCCL_MAX_NCHANNELS"] == "1"
     assert all(name.startswith("NCCL_") for name in settings)
     assert dict(os.environ) == before  # read from a scratch environment only
+
+
+def test_stock_engine_compiles_without_the_shared_aot_cache():
+    base = {"OMP_NUM_THREADS": "16", "VLLM_PLUGINS": ""}
+    for name, arm in cases.ARMS.items():
+        if arm["path"] == "strict":
+            continue
+        env = mitigation.rollout_environment(base, arm)
+        assert env["VLLM_USE_AOT_COMPILE"] == "0", name
+        assert env["CUDA_VISIBLE_DEVICES"] == mitigation.ROLLOUT_GPUS
+    assert "VLLM_USE_AOT_COMPILE" not in base
+
+
+def test_engine_startup_limit_leaves_room_for_a_normal_start():
+    # B200 engine startup measured 256-414 s; the limit must not cut a slow start short.
+    assert mitigation.ENGINE_STARTUP_LIMIT_S >= 4 * 414
+
+
+def test_fp16_loss_scale_starts_where_updates_can_land():
+    # 2**32 (Megatron's default) skipped every update of the B200 FP16 gate.
+    scale = mitigation.FP16_INITIAL_LOSS_SCALE
+    assert scale <= 2.0**16 and math.log2(scale).is_integer()

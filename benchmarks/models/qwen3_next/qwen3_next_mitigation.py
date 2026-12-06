@@ -66,6 +66,10 @@ from benchmarks.models.qwen3_next.stock_gap_cases import (  # noqa: E402
 )
 
 TRAIN_GPUS, ROLLOUT_GPUS = "0,1,2,3", "4,5,6,7"
+# The engine starts in about 7 minutes; a worker that dies while compiling leaves the
+# engine core waiting forever, so the run gives up on an engine that is not up by then.
+ENGINE_STARTUP_LIMIT_S = 1800
+FP16_INITIAL_LOSS_SCALE = 2.0**16
 LAYERS, TOPK, EXPERTS = 48, 10, 512
 KV_CACHE_BYTES = 8 << 30
 ENGINE_MAX_SEQS = 64
@@ -542,6 +546,9 @@ class Trainer:
         if fp16:
             # VIME skips an overflowed FP16 step only on this path; the other path asserts.
             policy["check_for_nan_in_loss_and_grad"] = False
+            # Megatron's dynamic scaler starts at 2**32 and halves only after repeated
+            # overflows, so the B200 gate skipped every update; start at PyTorch's 2**16.
+            policy["initial_loss_scale"] = FP16_INITIAL_LOSS_SCALE
         self.args, self.model, self.optimizer, self.scheduler = create_actor(
             self.options["checkpoint"],
             training=True,
@@ -800,6 +807,8 @@ class Trainer:
         loss = {key: float(value) for key, value in (loss or {}).items()}
         losses = _gather_on_zero(loss)
         record_extra["memory_gib"] = merge_memory(_gather_on_zero(memory))
+        if self.arm["dtype"] == "float16":
+            record_extra["loss_scale"] = float(self.optimizer.get_loss_scale())
         if self.rank != 0:
             return None
         return self._record(
@@ -846,6 +855,7 @@ class Trainer:
             "gap": gap,
             "timings": timings,
             "memory_gib": extra["memory_gib"],
+            **({"loss_scale": extra["loss_scale"]} if "loss_scale" in extra else {}),
         }
         if self.strict:
             record["strict_vllm_sampler_vs_provider"] = cases.gap_metrics(
@@ -1027,6 +1037,22 @@ def _environment(base, arm, gpus):
     return env
 
 
+def rollout_environment(base, arm):
+    """The rollout engine's environment.
+
+    With AOT compile on, vLLM points every tensor-parallel rank of a node at one shared
+    ``{hash}/inductor_cache``; on B200 one rank's autotune then failed to load a kernel
+    another rank was writing ("CUDA driver error: file not found"), on local disk as well
+    as on NFS. Without AOT compile each rank caches under its own ``rank_i_j`` directory.
+    The strict engine keeps its certified environment: batch-invariant mode already turns
+    AOT compile off in its workers.
+    """
+    env = _environment(base, arm, ROLLOUT_GPUS)
+    if arm["path"] != "strict":
+        env["VLLM_USE_AOT_COMPILE"] = "0"
+    return env
+
+
 def stop_process_group(process, grace=30):
     """SIGTERM, then SIGKILL, to the process group ``process`` leads, until it is gone."""
     import signal
@@ -1086,7 +1112,7 @@ def orchestrate(args):
     port = _free_port()
     common = ["--run", str(Path(args.run).resolve()), "--out", str(out), "--arm", args.arm]
     common += ["--socket", sock, "--seed", str(args.seed)]
-    rollout_env = _environment(base, arm, ROLLOUT_GPUS)
+    rollout_env = rollout_environment(base, arm)
     trainer_env = _environment(base, arm, TRAIN_GPUS)
     if not arm["path"] == "strict":
         # The stock actor arm keeps CUDA_DEVICE_MAX_CONNECTIONS (Megatron TP > 1 needs it).
@@ -1142,6 +1168,10 @@ def orchestrate(args):
                     break
                 if rollout.poll() not in (None, 0):
                     code = "rollout server failed"
+                    break
+                ready = Path(sock + ".ready").exists()
+                if not ready and time.time() - started > ENGINE_STARTUP_LIMIT_S:
+                    code = "rollout engine did not start"
                     break
                 time.sleep(10)
             if code == 0:  # the trainer sent shutdown; let the engine exit on its own
