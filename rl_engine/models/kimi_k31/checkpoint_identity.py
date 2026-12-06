@@ -53,6 +53,9 @@ _SAFETENSORS_DTYPE_BITS: dict[str, int] = {
     "I8": 8,
     "F8_E5M2": 8,
     "F8_E4M3": 8,
+    "F8_E8M0": 8,
+    "F8_E4M3FNUZ": 8,
+    "F8_E5M2FNUZ": 8,
     "I16": 16,
     "U16": 16,
     "F16": 16,
@@ -881,6 +884,48 @@ def parse_safetensors_header(
             )
         tensors[key] = entry
 
+    spans = sorted(
+        (
+            (entry["data_offsets"][0], entry["data_offsets"][1], name)
+            for name, entry in tensors.items()
+        ),
+        key=lambda item: (item[0], item[1], item[2]),
+    )
+    cursor = 0
+    for begin, end, name in spans:
+        if begin < cursor:
+            raise CheckpointIdentityError(
+                "safetensors_offset_overlap",
+                f"Tensor {name!r} in {p} has overlapping data_offsets [{begin}, {end}] "
+                f"(previous tensor ended at {cursor}).",
+                details={
+                    "path": str(p),
+                    "tensor": name,
+                    "data_offsets": [begin, end],
+                    "cursor": cursor,
+                },
+            )
+        if begin > cursor:
+            raise CheckpointIdentityError(
+                "safetensors_offset_gap",
+                f"Tensor {name!r} in {p} starts at offset {begin}, leaving an unreferenced "
+                f"gap after offset {cursor}.",
+                details={
+                    "path": str(p),
+                    "tensor": name,
+                    "data_offsets": [begin, end],
+                    "cursor": cursor,
+                },
+            )
+        cursor = end
+    if cursor != payload_size:
+        raise CheckpointIdentityError(
+            "safetensors_offset_gap",
+            f"Safetensors payload in {p} has {payload_size - cursor} trailing unreferenced "
+            f"bytes (tensors end at {cursor}, payload_size={payload_size}).",
+            details={"path": str(p), "cursor": cursor, "payload_size": payload_size},
+        )
+
     return tensors, header_len
 
 
@@ -1129,11 +1174,34 @@ def verify_checkpoint_dir(
     repo_id: str | None = None,
     commit_sha: str | None = None,
     allow_missing_optional: bool = False,
-    manifest: CheckpointIdentityManifest | None = None,
     max_header_bytes: int = MAX_SAFETENSORS_HEADER_BYTES,
 ) -> VerificationReport:
-    """Verify a local Kimi-K3.1-Pro checkpoint directory with fail-closed provenance."""
-    m = load_pinned_manifest() if manifest is None else manifest
+    """Verify a local Kimi-K3.1-Pro checkpoint directory against the packaged official manifest."""
+    return _verify_checkpoint_dir_with_manifest(
+        checkpoint_dir,
+        mode=mode,
+        verify_sha256=verify_sha256,
+        repo_id=repo_id,
+        commit_sha=commit_sha,
+        allow_missing_optional=allow_missing_optional,
+        manifest=load_pinned_manifest(),
+        max_header_bytes=max_header_bytes,
+    )
+
+
+def _verify_checkpoint_dir_with_manifest(
+    checkpoint_dir: pathlib.Path,
+    *,
+    manifest: CheckpointIdentityManifest,
+    mode: VerificationMode = "full",
+    verify_sha256: bool = True,
+    repo_id: str | None = None,
+    commit_sha: str | None = None,
+    allow_missing_optional: bool = False,
+    max_header_bytes: int = MAX_SAFETENSORS_HEADER_BYTES,
+) -> VerificationReport:
+    """Internal verifier parameterized by manifest for offline unit-test fixtures."""
+    m = manifest
     if mode not in ("full", "partial_shards", "metadata_only"):
         raise CheckpointIdentityError(
             "invalid_mode",
@@ -1516,7 +1584,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_id=args.repo_id,
             commit_sha=args.commit_sha,
             allow_missing_optional=args.allow_missing_optional,
-            manifest=manifest,
         )
         payload = report.to_dict()
         if hf_tree_audit is not None:

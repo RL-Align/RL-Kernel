@@ -34,6 +34,7 @@ from rl_engine.models.kimi_k31 import (
     verify_manifest_against_hf_tree,
     verify_shard_file,
 )
+from rl_engine.models.kimi_k31.checkpoint_identity import _verify_checkpoint_dir_with_manifest
 from rl_engine.models.kimi_k31.checkpoint_identity import main as cli_main
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -347,7 +348,7 @@ def test_declared_identity_per_field_status(
     expected_commit_status: str,
 ) -> None:
     ckpt, manifest, _ = _build_synthetic_checkpoint(tmp_path)
-    report = verify_checkpoint_dir(
+    report = _verify_checkpoint_dir_with_manifest(
         ckpt,
         mode="metadata_only",
         repo_id=repo_id,
@@ -407,9 +408,21 @@ def test_hf_tree_cross_check_passes_and_catches_swapped_shard_hashes(
 # ---------------------------------------------------------------------------
 
 
+def test_public_verify_checkpoint_dir_pins_packaged_manifest(tmp_path: pathlib.Path) -> None:
+    ckpt, manifest, _ = _build_synthetic_checkpoint(tmp_path)
+    # Public API MUST NOT accept a caller-supplied manifest override
+    with pytest.raises(TypeError):
+        verify_checkpoint_dir(ckpt, mode="full", manifest=manifest)  # type: ignore[call-arg]
+    # Passing a synthetic 2-shard directory to the public API MUST fail closed against the
+    # packaged official 96-shard Kimi-K3.1-Pro manifest
+    with pytest.raises(CheckpointIdentityError) as exc_info:
+        verify_checkpoint_dir(ckpt, mode="full")
+    assert exc_info.value.reason_code in ("missing_required_file", "artifact_size_mismatch")
+
+
 def test_full_mode_pass_and_forbids_skipping_sha256(tmp_path: pathlib.Path) -> None:
     ckpt, manifest, _ = _build_synthetic_checkpoint(tmp_path)
-    report = verify_checkpoint_dir(
+    report = _verify_checkpoint_dir_with_manifest(
         ckpt,
         mode="full",
         verify_sha256=True,
@@ -424,13 +437,15 @@ def test_full_mode_pass_and_forbids_skipping_sha256(tmp_path: pathlib.Path) -> N
     assert report.index_summary_checked["per_shard_tensor_counts_matched"] == 2
 
     with pytest.raises(CheckpointIdentityError) as exc_info:
-        verify_checkpoint_dir(ckpt, mode="full", verify_sha256=False, manifest=manifest)
+        _verify_checkpoint_dir_with_manifest(
+            ckpt, mode="full", verify_sha256=False, manifest=manifest
+        )
     assert exc_info.value.reason_code == "full_mode_requires_sha256"
 
     # Deleting 1 shard fails full mode
     (ckpt / "model-00002-of-000002.safetensors").unlink()
     with pytest.raises(CheckpointIdentityError) as exc_missing:
-        verify_checkpoint_dir(ckpt, mode="full", manifest=manifest)
+        _verify_checkpoint_dir_with_manifest(ckpt, mode="full", manifest=manifest)
     assert exc_missing.value.reason_code == "missing_shards"
 
 
@@ -438,7 +453,7 @@ def test_partial_shards_separates_verified_and_structure_checked(tmp_path: pathl
     ckpt, manifest, _ = _build_synthetic_checkpoint(tmp_path)
     (ckpt / "model-00001-of-000002.safetensors").unlink()
 
-    report_strict = verify_checkpoint_dir(
+    report_strict = _verify_checkpoint_dir_with_manifest(
         ckpt,
         mode="partial_shards",
         verify_sha256=True,
@@ -449,7 +464,7 @@ def test_partial_shards_separates_verified_and_structure_checked(tmp_path: pathl
     assert report_strict.structure_checked_shards == ()
     assert report_strict.unverified_shards == ("model-00001-of-000002.safetensors",)
 
-    report_fast = verify_checkpoint_dir(
+    report_fast = _verify_checkpoint_dir_with_manifest(
         ckpt,
         mode="partial_shards",
         verify_sha256=False,
@@ -462,7 +477,7 @@ def test_partial_shards_separates_verified_and_structure_checked(tmp_path: pathl
 
     (ckpt / "model-00002-of-000002.safetensors").unlink()
     with pytest.raises(CheckpointIdentityError) as exc_none:
-        verify_checkpoint_dir(ckpt, mode="partial_shards", manifest=manifest)
+        _verify_checkpoint_dir_with_manifest(ckpt, mode="partial_shards", manifest=manifest)
     assert exc_none.value.reason_code == "no_shards_present"
 
 
@@ -470,7 +485,7 @@ def test_optional_file_policy_across_missing_present_and_corrupted(tmp_path: pat
     ckpt, manifest, _ = _build_synthetic_checkpoint(tmp_path, include_optional=False)
 
     with pytest.raises(CheckpointIdentityError) as exc_strict:
-        verify_checkpoint_dir(
+        _verify_checkpoint_dir_with_manifest(
             ckpt,
             mode="metadata_only",
             allow_missing_optional=False,
@@ -478,7 +493,7 @@ def test_optional_file_policy_across_missing_present_and_corrupted(tmp_path: pat
         )
     assert exc_strict.value.reason_code == "missing_optional_file"
 
-    report = verify_checkpoint_dir(
+    report = _verify_checkpoint_dir_with_manifest(
         ckpt,
         mode="metadata_only",
         allow_missing_optional=True,
@@ -492,7 +507,7 @@ def test_optional_file_policy_across_missing_present_and_corrupted(tmp_path: pat
     readme_spec = manifest.artifact_map["README.md"]
     (ckpt / "README.md").write_bytes(b"X" * readme_spec.size_bytes)
     with pytest.raises(CheckpointIdentityError) as exc_corrupt:
-        verify_checkpoint_dir(
+        _verify_checkpoint_dir_with_manifest(
             ckpt,
             mode="metadata_only",
             allow_missing_optional=True,
@@ -516,7 +531,9 @@ def test_single_byte_payload_corruption_fails_closed(tmp_path: pathlib.Path) -> 
     # Full and partial_shards with verify_sha256=True MUST fail closed on sha256_mismatch
     for mode in ("full", "partial_shards"):
         with pytest.raises(CheckpointIdentityError) as exc_info:
-            verify_checkpoint_dir(ckpt, mode=mode, verify_sha256=True, manifest=manifest)
+            _verify_checkpoint_dir_with_manifest(
+                ckpt, mode=mode, verify_sha256=True, manifest=manifest
+            )
         assert exc_info.value.reason_code == "sha256_mismatch"
 
 
@@ -532,7 +549,9 @@ def test_swapped_per_shard_num_tensors_fails_against_index(tmp_path: pathlib.Pat
         ),
     )
     with pytest.raises(CheckpointIdentityError) as exc_info:
-        verify_checkpoint_dir(ckpt, mode="metadata_only", manifest=swapped_counts_manifest)
+        _verify_checkpoint_dir_with_manifest(
+            ckpt, mode="metadata_only", manifest=swapped_counts_manifest
+        )
     assert exc_info.value.reason_code == "index_shard_tensor_count_mismatch"
 
 
@@ -582,7 +601,7 @@ def test_fail_closed_on_missing_required_extra_shard_and_size_mismatch(
     stray = ckpt / "extra-stray.safetensors"
     stray.write_bytes(b"stray")
     with pytest.raises(CheckpointIdentityError) as exc_stray:
-        verify_checkpoint_dir(ckpt, mode="partial_shards", manifest=manifest)
+        _verify_checkpoint_dir_with_manifest(ckpt, mode="partial_shards", manifest=manifest)
     assert exc_stray.value.reason_code == "unexpected_shard_file"
     stray.unlink()
 
@@ -591,14 +610,14 @@ def test_fail_closed_on_missing_required_extra_shard_and_size_mismatch(
     orig_bytes = shard_path.read_bytes()
     shard_path.write_bytes(orig_bytes + b"\x00")
     with pytest.raises(CheckpointIdentityError) as exc_size:
-        verify_checkpoint_dir(ckpt, mode="partial_shards", manifest=manifest)
+        _verify_checkpoint_dir_with_manifest(ckpt, mode="partial_shards", manifest=manifest)
     assert exc_size.value.reason_code == "shard_size_mismatch"
     shard_path.write_bytes(orig_bytes)
 
     # Missing required artifact
     (ckpt / "config.json").unlink()
     with pytest.raises(CheckpointIdentityError) as exc_req:
-        verify_checkpoint_dir(ckpt, mode="metadata_only", manifest=manifest)
+        _verify_checkpoint_dir_with_manifest(ckpt, mode="metadata_only", manifest=manifest)
     assert exc_req.value.reason_code == "missing_required_file"
 
     # Shard tensor names disagree with index weight_map
@@ -630,7 +649,9 @@ def test_safetensors_header_checks_dtype_shape_byte_length(tmp_path: pathlib.Pat
 
     # Even fast structure-only partial_shards (verify_sha256=False) MUST fail closed!
     with pytest.raises(CheckpointIdentityError) as exc_fast:
-        verify_checkpoint_dir(ckpt, mode="partial_shards", verify_sha256=False, manifest=manifest)
+        _verify_checkpoint_dir_with_manifest(
+            ckpt, mode="partial_shards", verify_sha256=False, manifest=manifest
+        )
     assert exc_fast.value.reason_code == "safetensors_size_mismatch"
 
     # (b) Unknown dtype fails closed
@@ -643,6 +664,76 @@ def test_safetensors_header_checks_dtype_shape_byte_length(tmp_path: pathlib.Pat
     with pytest.raises(CheckpointIdentityError) as exc_dtype:
         parse_safetensors_header(bad_dtype)
     assert exc_dtype.value.reason_code == "safetensors_invalid_header"
+
+
+def test_safetensors_header_rejects_overlap_and_gap_and_allows_zero_len(
+    tmp_path: pathlib.Path,
+) -> None:
+    # (a) Shift tensor #2 offsets [8, 16] back by 1 byte to [7, 15] -> overlaps tensor #1 [0, 8]
+    #     while keeping exact file size, shape, and per-tensor byte length!
+    ckpt, manifest, _ = _build_synthetic_checkpoint(tmp_path)
+    shard_path = ckpt / "model-00001-of-000002.safetensors"
+    orig_bytes = shard_path.read_bytes()
+    mutated = orig_bytes.replace(b'"data_offsets":[8,16]', b'"data_offsets":[7,15]', 1)
+    assert mutated != orig_bytes and len(mutated) == len(orig_bytes)
+    shard_path.write_bytes(mutated)
+
+    with pytest.raises(CheckpointIdentityError) as exc_overlap:
+        parse_safetensors_header(shard_path)
+    assert exc_overlap.value.reason_code == "safetensors_offset_overlap"
+
+    with pytest.raises(CheckpointIdentityError) as exc_fast:
+        _verify_checkpoint_dir_with_manifest(
+            ckpt, mode="partial_shards", verify_sha256=False, manifest=manifest
+        )
+    assert exc_fast.value.reason_code == "safetensors_offset_overlap"
+
+    # (b) Unreferenced gap / trailing bytes in payload fails closed
+    gap_file = tmp_path / "gap.safetensors"
+    gap_hdr = json.dumps(
+        {
+            "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+            "b": {"dtype": "U8", "shape": [4], "data_offsets": [6, 10]},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    gap_file.write_bytes(struct.pack("<Q", len(gap_hdr)) + gap_hdr + b"\x00" * 10)
+    with pytest.raises(CheckpointIdentityError) as exc_gap:
+        parse_safetensors_header(gap_file)
+    assert exc_gap.value.reason_code == "safetensors_offset_gap"
+
+    trailing_file = tmp_path / "trailing.safetensors"
+    tr_hdr = json.dumps(
+        {"a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    trailing_file.write_bytes(struct.pack("<Q", len(tr_hdr)) + tr_hdr + b"\x00" * 8)
+    with pytest.raises(CheckpointIdentityError) as exc_tr:
+        parse_safetensors_header(trailing_file)
+    assert exc_tr.value.reason_code == "safetensors_offset_gap"
+
+    # (c) Zero-length tensors at valid boundaries pass cleanly
+    zero_file = tmp_path / "zero_len.safetensors"
+    _write_synthetic_safetensors(
+        zero_file,
+        {
+            "empty_start": ("BF16", [0, 4], b""),
+            "weights": ("BF16", [2, 2], b"\x01\x02" * 4),
+            "empty_end": ("F32", [0], b""),
+        },
+    )
+    tensors, _ = parse_safetensors_header(zero_file)
+    assert set(tensors.keys()) == {"empty_start", "weights", "empty_end"}
+
+
+@pytest.mark.parametrize("dtype_name", ["F8_E8M0", "F8_E4M3FNUZ", "F8_E5M2FNUZ"])
+def test_safetensors_header_supports_safetensors_080_fp8_dtypes(
+    tmp_path: pathlib.Path, dtype_name: str
+) -> None:
+    st_file = tmp_path / f"{dtype_name.lower()}.safetensors"
+    _write_synthetic_safetensors(st_file, {"scale_or_w": (dtype_name, [2, 4], b"\x7f" * 8)})
+    tensors, _ = parse_safetensors_header(st_file)
+    assert tensors["scale_or_w"]["dtype"] == dtype_name
 
 
 @pytest.mark.parametrize("bad_chunk_bytes", [0, -1, -1024, False, True])
