@@ -562,6 +562,9 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
                        torch::Tensor dout, torch::Tensor stats, torch::Tensor d_prefix,
                        torch::Tensor d_block, std::optional<torch::Tensor> dsw_rows);
 torch::Tensor attn_res_reduce_rows_cuda(torch::Tensor rows);
+// Fused strict AttnRes mix + RMSNorm forward (csrc/cuda/norm/attn_res_norm.cu)
+void attn_res_norm_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw,
+                            torch::Tensor nw, double eps_mix, double eps_norm, torch::Tensor y);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -726,6 +729,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("d_prefix"), py::arg("d_block"), py::arg("dsw_rows"));
     m.def("attn_res_reduce_rows", &attn_res_reduce_rows_cuda,
           "Left fold of FP32 rows over tokens (bit-identical to reduce_rows_fp32)");
+    m.def("attn_res_norm_fwd", &attn_res_norm_fwd_cuda,
+          "Fused strict AttnRes mix + RMSNorm forward (bit-identical to attn_res_fwd + rmsnorm)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("nw"), py::arg("eps_mix"),
+          py::arg("eps_norm"), py::arg("y"));
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
