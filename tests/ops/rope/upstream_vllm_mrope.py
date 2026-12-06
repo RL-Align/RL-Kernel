@@ -1,4 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright 2025 The vLLM team.
+# Copyright 2025 The Qwen Team.
+# Copyright 2025 The HuggingFace Inc. team.
 # Copyright (c) 2026 RL-Kernel Contributors
 """vLLM rollout mRoPE positions that the QW4-59 tests compare against, pinned.
 

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+# Copyright 2024-2025 Bytedance Ltd. and/or its affiliates
 # Copyright (c) 2026 RL-Kernel Contributors
 """Training-side mRoPE positions that the QW4-59 tests compare against, pinned.
 
