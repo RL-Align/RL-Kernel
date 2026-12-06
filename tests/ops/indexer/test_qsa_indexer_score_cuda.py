@@ -1,0 +1,307 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Native QSA scorer, compression, selection and graph replay on NVIDIA CUDA."""
+
+import pytest
+import torch
+
+from rl_engine.kernels.ops.cuda.indexer import (
+    QsaIndexerScoreCudaOp,
+    qsa_compress_keys_mean4_cuda,
+    qsa_compress_keys_mean4_step_cuda,
+    qsa_indexer_score_packed_cuda,
+    qsa_indexer_score_paged_cuda,
+    validate_qsa_paged_metadata,
+)
+from rl_engine.kernels.ops.cuda.topk import stable_topk_per_row_cuda
+from rl_engine.kernels.ops.pytorch.indexer import (
+    assert_fp32_bits_equal,
+    qsa_indexer_score_packed,
+    qsa_indexer_score_paged,
+    qsa_visible_blocks,
+)
+from rl_engine.kernels.ops.pytorch.topk import stable_topk_per_row
+
+from .test_qsa_indexer_score import check_chunks, empty_state, ints
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires NVIDIA CUDA",
+)
+PROFILES = [("bf16", torch.bfloat16), ("fp8", torch.float8_e4m3fn)]
+
+
+def meta(values):
+    return ints(values, "cuda")
+
+
+def inputs(t, b, dtype):
+    gen = torch.Generator(device="cuda").manual_seed(22)
+    q = (torch.randn(t, 4, 128, generator=gen, device="cuda") * 1.5).to(dtype)
+    k = (torch.randn(b, 1, 128, generator=gen, device="cuda") * 1.5).to(dtype)
+    return q, k, meta([0, t]), meta([0, b]), meta([b] * t)
+
+
+def test_all_fp8_bytes():
+    import rl_engine._C as ext
+
+    bits = torch.arange(256, device="cuda", dtype=torch.uint8)
+    expected = bits.view(torch.float8_e4m3fn).float()
+    actual = ext._qsa_decode_bytes(bits)
+    nan = expected.isnan()
+    assert torch.equal(actual.isnan(), nan)
+    assert nan.nonzero().flatten().tolist() == [127, 255]
+    assert_fp32_bits_equal(actual[~nan], expected[~nan])
+
+
+@pytest.mark.parametrize("t", [1, 3, 4, 5, 16, 128, 1024])
+@pytest.mark.parametrize("b", [0, 1, 17, 512, 1024, 4096])
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_packed_parity(t, b, profile, dtype):
+    q, k, qc, kc, vis = inputs(t, b, dtype)
+    vis[1::2] = torch.arange(t // 2, device=q.device, dtype=vis.dtype) % (b + 1)
+    args = q, k, qc, kc, vis
+    actual = qsa_indexer_score_packed_cuda(*args, profile=profile)
+    expected = qsa_indexer_score_packed(*args, profile=profile)
+    assert_fp32_bits_equal(actual, expected)
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_fp64_accuracy(profile, dtype):
+    q, k, qc, kc, vis = inputs(16, 513, dtype)
+    vis[::2] = 27
+    actual = qsa_indexer_score_packed_cuda(q, k, qc, kc, vis, profile=profile)
+    exact = torch.einsum("thd,bd->tbh", q.float().double(), k[:, 0].float().double())
+    exact = exact.relu().sum(-1)
+    live = torch.arange(len(k), device="cuda") < vis[:, None]
+    torch.testing.assert_close(actual[live].double(), exact[live], atol=1e-4, rtol=1e-4)
+    assert_fp32_bits_equal(actual[~live], torch.full_like(actual[~live], -torch.inf))
+
+
+@pytest.mark.parametrize("steps", [(3, 1), (1, 1, 1, 1)])
+@pytest.mark.parametrize("axes", [1, 3])
+def test_cuda_chunk_compression(steps, axes):
+    check_chunks(
+        "cuda", steps, axes, qsa_compress_keys_mean4_cuda, qsa_compress_keys_mean4_step_cuda
+    )
+
+
+@pytest.mark.parametrize("page_size", [16, 64])
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_layouts_batch_reorder_and_width(page_size, profile, dtype):
+    n = page_size + 3
+    q, keys, _, _, _ = inputs(8, n + 2, dtype)
+    # Three queries from request A and five from B split a four-warp tile.
+    qc, kc = meta([0, 3, 3, 8]), meta([0, n, n, n + 2])
+    seq = meta([0] * 3 + [2] * 5)
+    vis = meta([n, 0, n - 1, 1, 2, 0, 2, 1])
+    table = meta([[2, 0], [-1, -1], [1, -1]])
+    cache = keys.new_zeros(3, page_size, 1, 128)
+    cache[2] = keys[:page_size]
+    cache[0, :3] = keys[page_size:n]
+    cache[1, :2] = keys[n:]
+    counts = kc.diff()
+    width = n + 4
+    packed = qsa_indexer_score_packed_cuda(
+        q, keys, qc, kc, vis, logits_width=width, profile=profile
+    )
+    expected = qsa_indexer_score_packed(q, keys, qc, kc, vis, logits_width=width, profile=profile)
+    assert_fp32_bits_equal(packed, expected)
+    perm = meta([3, 1, 5, 2, 6, 7, 0, 4]).long()
+    # Byte views allow advanced indexing on E4M3FN tensors on older PyTorch.
+    shuffled = q.view(torch.uint8)[perm].view(dtype)
+    args = shuffled, cache, table, counts, seq[perm], vis[perm]
+    got = qsa_indexer_score_paged_cuda(*args, logits_width=width, profile=profile)
+    assert_fp32_bits_equal(got, packed[perm])
+    assert_fp32_bits_equal(qsa_indexer_score_paged(*args, logits_width=width, profile=profile), got)
+    for rows, blocks in [(slice(0, 3), slice(0, n)), (slice(3, 8), slice(n, n + 2))]:
+        subq, subk = q[rows], keys[blocks]
+        sub = qsa_indexer_score_packed_cuda(
+            subq, subk, meta([0, len(subq)]), meta([0, len(subk)]), vis[rows], profile=profile
+        )
+        assert_fp32_bits_equal(sub, packed[rows, : len(subk)])
+        assert torch.isneginf(packed[rows, len(subk) :]).all()
+    reverse = qsa_indexer_score_packed_cuda(
+        torch.cat((q[3:], q[:3])),
+        torch.cat((keys[n:], keys[:n])),
+        meta([0, 5, 8]),
+        meta([0, 2, n + 2]),
+        torch.cat((vis[3:], vis[:3])),
+        profile=profile,
+    )
+    assert_fp32_bits_equal(reverse, torch.cat((packed[3:, :n], packed[:3, :n])))
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_graph_snapshots(profile, dtype):
+    q, k, _, _, _ = inputs(7, 48, dtype)
+    cache = k.reshape(3, 16, 1, 128)
+    pages, counts, seq, vis = (
+        meta([[2], [0]]),
+        meta([8, 12]),
+        meta([0, 1, 0, 1, 1, 0, 1]),
+        meta([8] * 7),
+    )
+    args = q, cache, pages, counts, seq, vis
+    op = QsaIndexerScoreCudaOp()
+    assert op.provenance(profile)["actual_backend"] == "cuda"
+    width = validate_qsa_paged_metadata(*args, profile=profile)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = op.paged(*args, logits_width=width, validate=False, profile=profile)
+    for p, v in [(pages.clone(), vis.clone()), (meta([[1], [2]]), meta([0, 10, 4, 8, 11, 1, 2]))]:
+        snapshot = q, cache, p, counts, seq, v
+        validate_qsa_paged_metadata(*snapshot, logits_width=width, profile=profile)
+        expected = op.paged(*snapshot, logits_width=width, profile=profile)
+        assert_fp32_bits_equal(expected, qsa_indexer_score_paged(*snapshot, profile=profile))
+        pages.copy_(p)
+        vis.copy_(v)
+        graph.replay()
+        assert_fp32_bits_equal(result, expected)
+    with pytest.raises(ValueError):
+        validate_qsa_paged_metadata(
+            q,
+            cache,
+            pages,
+            counts,
+            seq,
+            vis.new_full(vis.shape, 13),
+            logits_width=width,
+            profile=profile,
+        )
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_top512_smoke(profile, dtype):
+    q, k, qc, kc, _ = inputs(3, 513, dtype)
+    q.zero_()
+    vis = qsa_visible_blocks(meta([0, 11, 2051]))
+    logits = qsa_indexer_score_packed_cuda(q, k, qc, kc, vis, profile=profile)
+    starts = torch.zeros_like(vis)
+    ids = stable_topk_per_row_cuda(logits, starts, vis, top_k=512)
+    assert torch.equal(ids, stable_topk_per_row(logits, starts, vis, 512))
+    assert ids[0].tolist() == [-1] * 512
+    assert ids[1].tolist() == [2, 1, 0] + [-1] * 509
+    assert ids[2].tolist() == list(range(512, 0, -1))
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_edge_bits(profile, dtype):
+    q = torch.ones(6, 4, 128, device="cuda")
+    k = torch.ones(5, 128, device="cuda")
+    q[0] = -0.0
+    q[1] = -1.0
+    k[1, 0] = torch.nan
+    if profile == "bf16":
+        k[2, 0] = torch.inf
+        k[3, 0] = -torch.inf
+        k[4, :2] = torch.finfo(dtype).max
+        q[2, :, :2] = 2  # finite BF16 product overflows
+        q[3, :, 0] = 2
+        q[3, :, 1] = -2  # opposite signs overflow at neighboring leaves
+        q[4, :, 2:] = 0
+        q[4, :, :2] = 2**-126
+        k[0, :2] = 2**-7  # subnormal FP32 products
+    else:
+        k[2, :2] = 448
+        k[3, :2] = -448
+        k[4, :2] = 2**-9
+    args = q.to(dtype), k.to(dtype), meta([0, 6]), meta([0, 5]), meta([5] * 6)
+    got = qsa_indexer_score_packed_cuda(*args, profile=profile)
+    assert_fp32_bits_equal(got, qsa_indexer_score_packed(*args, profile=profile))
+    assert got[0, 0].view(torch.int32) == got[1, 0].view(torch.int32) == 0
+    assert got[:, 1].isnan().all()
+    if profile == "bf16":
+        assert got[2, 4].isposinf() and got[3, 4].isnan()
+        assert got[4, 0] > 0
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_empty_and_strided(profile, dtype):
+    q, k, qc, kc, vis = inputs(8, 13, dtype)
+    for width in (0, 19):
+        out = qsa_indexer_score_packed_cuda(
+            q[:0],
+            k[:0],
+            meta([0]),
+            meta([0]),
+            vis[:0],
+            logits_width=width,
+            validate=False,
+            profile=profile,
+        )
+        assert out.shape == (0, width)
+    args = q[::2], k[::2], meta([0, 4]), meta([0, 7]), meta([0, 2, 3, 7])
+    assert_fp32_bits_equal(
+        qsa_indexer_score_packed_cuda(*args, profile=profile),
+        qsa_indexer_score_packed(*args, profile=profile),
+    )
+    with pytest.raises(ValueError):
+        qsa_indexer_score_packed_cuda(
+            q, k, qc, kc.cpu(), vis, logits_width=13, validate=False, profile=profile
+        )
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_chunked_packed_and_paged_pipeline(profile, dtype):
+    # Advance request A by three tokens and B by one. Swap their state slots
+    # before the next chunk completes two groups in B and one in A.
+    q, _, _, _, _ = inputs(2, 0, dtype)
+    raw = torch.randn(12, 1, 128, generator=torch.Generator().manual_seed(79)).bfloat16().cuda()
+    pos = torch.arange(36, device="cuda").reshape(12, 3) // 2
+
+    full, full_cu, first = qsa_compress_keys_mean4_cuda(raw, meta([0, 4, 12]), pos)
+    start = torch.cat((raw[:3], raw[4:5]))
+    start_pos = torch.cat((pos[:3], pos[4:5]))
+    pool, cu, _, state = qsa_compress_keys_mean4_step_cuda(
+        start, meta([0, 3, 4]), start_pos, empty_state(raw, pos, 2)
+    )
+    assert len(pool) == 0 and cu.tolist() == [0, 0, 0]
+    state = type(state)(
+        state.tail_keys.flip([0]), state.tail_len.flip([0]), state.tail_first_pos.flip([0])
+    )
+    finish = torch.cat((raw[5:], raw[3:4]))
+    finish_pos = torch.cat((pos[5:], pos[3:4]))
+    pool, cu, chunk_first, state = qsa_compress_keys_mean4_step_cuda(
+        finish, meta([0, 7, 8]), finish_pos, state
+    )
+    perm = torch.tensor([1, 2, 0], device="cuda")
+    assert torch.equal(pool.view(torch.int16), full[perm].view(torch.int16))
+    assert torch.equal(chunk_first, first[perm])
+    assert cu.tolist() == [0, 2, 3] and state.tail_len.tolist() == [0, 0]
+
+    vis = meta([1, 2])
+    qcu = meta([0, 1, 2])
+    expected = qsa_indexer_score_packed(q, full.to(dtype), qcu, full_cu, vis, profile=profile)
+    chunk = qsa_indexer_score_packed_cuda(
+        q.view(torch.uint8).flip([0]).view(dtype),
+        pool.to(dtype),
+        qcu,
+        cu,
+        vis.flip([0]),
+        profile=profile,
+    )
+    assert_fp32_bits_equal(chunk.flip([0]), expected)
+    pages = pool.new_zeros(2, 16, 1, 128)
+    pages[0, :2] = pool[:2]
+    pages[1, :1] = pool[2:]
+    paged = qsa_indexer_score_paged_cuda(
+        q, pages.to(dtype), meta([[1], [0]]), vis, meta([0, 1]), vis, profile=profile
+    )
+    assert_fp32_bits_equal(paged, expected)
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_unaligned_storage_offset(profile, dtype):
+    q, k, qc, kc, vis = inputs(8, 17, dtype)
+
+    def unaligned(x):
+        backing = x.new_empty(x.numel() + 1)
+        result = backing[1:].view_as(x)
+        return result.copy_(x)
+
+    args = unaligned(q), unaligned(k), qc, kc, vis
+    assert_fp32_bits_equal(
+        qsa_indexer_score_packed_cuda(*args, profile=profile),
+        qsa_indexer_score_packed(*args, profile=profile),
+    )
