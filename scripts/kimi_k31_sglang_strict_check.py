@@ -726,7 +726,7 @@ def cmd_gate(a: argparse.Namespace) -> None:
             "detail": cmp,
         }
     tput = {}
-    for name in ("native", "passthrough", "strict-graph", "strict-eager", "native-eager"):
+    for name in ("native", "passthrough", "strict-graph", "native-eager", "strict-eager-tput"):
         x = load(f"probe-{name}.json")
         if x and x.get("throughput"):
             tput[name] = x["throughput"]

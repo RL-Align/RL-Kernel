@@ -122,7 +122,7 @@ RUN=<output dir> TP=2 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
    `LAYERS` decoder layers (original widths, 896 experts, the KDA / DSA pattern:
    4 layers = dense KDA layer, two MoE KDA layers, one MoE DSA layer), BF16 experts;
    SGLang loads it with `--load-format dummy` (deterministic per-parameter values);
-3. five servers with the same flags: `native`, `passthrough`, `strict` with decode
+3. servers with the same flags: `native`, `passthrough`, `strict` with decode
    CUDA graphs, `strict` eager with capture, `noop_control` eager with capture.
    Each scores 17 prompts (16 of 64-544 tokens and one of 3,000 tokens, which passes
    the DSA top-2048 and is prefilled in 1,024-token chunks) one at a time and 16
@@ -131,7 +131,8 @@ RUN=<output dir> TP=2 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
    `begin_weight_update`, one mixed-dtype `flattened_bucket` rewriting layer 1's router
    gate, correction bias and shared-expert gate projection and layer 0's KDA
    `A_log` / `dt_bias`, `end_weight_update`, `continue_generation`) and repeats,
-   and measures generation throughput (16 concurrent x 128 tokens);
+   and, on the servers without capture (plus one strict and one native eager server),
+   measures generation throughput (16 concurrent x 128 tokens);
 4. `recompute` per captured call; `gate` aggregates `gates.json`.
 
 | Gate | Pass condition |

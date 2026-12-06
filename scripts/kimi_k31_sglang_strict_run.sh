@@ -67,10 +67,13 @@ probe() {  # name mode [probe flags...]
 probe native native --tput "$TPUT" --update
 probe passthrough passthrough --tput "$TPUT" --update
 probe strict-graph strict --tput "$TPUT" --update --readback "$RUN/readback-strict-graph"
-probe strict-eager strict --eager --tput "$TPUT" --update \
+# capture servers record every seam call: no throughput run there (its I/O would
+# dominate the timing and the 128-step batch alone is ~150 GB of KDA states)
+probe strict-eager strict --eager --update \
   --readback "$RUN/readback-strict-eager" --capture "$RUN/captures-strict"
 probe noop_control-eager noop_control --eager --update \
   --readback "$RUN/readback-noop_control-eager" --capture "$RUN/captures-noop_control"
+probe strict-eager-tput strict --eager --tput "$TPUT"
 probe native-eager native --eager --tput "$TPUT"
 
 for m in strict noop_control; do
