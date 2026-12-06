@@ -43,6 +43,9 @@ def fused_logp_backward(
     token_ids: torch.Tensor,
     grad_output: torch.Tensor,
 ) -> torch.Tensor: ...
+def bitwise_row_diff(
+    a: torch.Tensor, b: torch.Tensor, float_inf_abs: int
+) -> list[torch.Tensor]: ...
 def fused_logp_sm90(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor: ...
 def batch_invariant_logp_sm90(
     logits: torch.Tensor,
