@@ -244,26 +244,26 @@ bodies leave that to Task 46. The SGLang side is therefore defined here:
 - **Readback location.** Readbacks go to the `sglang/` subdirectory so they do not collide with
   Task 44's `<framework>-<target>-<pid>.json` audit records.
 
-## Results (B200, development; not Hopper evidence)
+## Results (B200 and H100, 4-layer slice)
 
 **Setup.**
 
 | Item | Value |
 | --- | --- |
-| Hardware | 2 × B200 (one node) |
+| Hardware | 2 × B200 (one node); the same 19 runs on 2 × H100 (one node), see "H100" below |
 | Container | miles image: torch 2.14.1+cu130, sglang-kernel 0.4.11 |
 | SGLang source | `sglang-miles` `297e54fd`, overlaid on the image's SGLang (source digest `8a300d05…`) |
 | Checkpoint | 4-layer slice of the pinned checkpoint: the first three GDN layers and one full-attention layer, plus the embedding, final norm, lm_head and the vision tower (SGLang builds it for this architecture; text requests never run it). All tensors are copied unchanged and verified against the manifest. `fixture.json` records the source shards, the config changes and the weights' sha256; `run` checks the checkpoint against it before the engine starts and copies it into `run.json`. |
 | Engine flags | `--disable-cuda-graph`; at TP2, all-reduce fusion off |
 | Workload | Four token-id prompts (lengths 11, 9, 15 and 2), 16 greedy tokens each. Run as a batch, then prompt 0 alone, then the batch again: 48 sampled forwards. On B200 the run counts 49 model forwards: SGLang's default MoE runner there is FlashInfer TRT-LLM, whose autotune runs one extra forward at startup. On H100 the default is Triton fused MoE, with no autotune, so the count is 48. |
 | GDN operators | The `partial+GDN` and `strict+GDN` runs overlay the Task 21–23 branch's `rl_engine.ops.linear_attn`. |
-| `_C` build | TP2 needs `rl_engine._C` for the TP capture. torch 2.14's headers need C++20 for host C++; `build_tools/extensions.py` now picks `-std=c++20` for torch 2.14 and later and keeps `-std=c++17` for older torch. The evidence above was built from a copy with the flag patched by hand. |
+| `_C` build | TP2 needs `rl_engine._C` for the TP capture. torch 2.14's headers need C++20 for host C++; `build_tools/extensions.py` now picks `-std=c++20` for torch 2.14 and later and keeps `-std=c++17` for older torch. The B200 runs and the first two H100 rounds were built from a copy with the flag patched by hand; the last H100 round built `_C` unpatched with this change. |
 
 This 4-layer slice is a development fixture until Task 8's fixture lands, never full-model
 acceptance. When Task 8 lands, `qwen3_5_moe_fixture.build` delegates to it and sets its own
 `source`; `load`, `run` and the evidence scripts stay as they are.
 
-**Per-run results.**
+**Per-run results, B200.**
 
 | Run | Readback (sites, all once per forward) | RoPE shadow vs SGLang fused (q / k / gate bitwise calls) | Capture = SGLang sampler (bitwise rows) | Capture, TP ranks identical | Request 0 alone = in batch (rows) | Batch rerun bitwise |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -273,7 +273,7 @@ acceptance. When Task 8 lands, `qwen3_5_moe_fixture.build` delegates to it and s
 | observe TP2 | clean (59) | – | 0/144 (max 0.030) | yes | **0/16** | 64/64 |
 | partial+GDN TP2 | clean (61) | 45/49, 49/49, 49/49 | 0/144 | yes | 0/16 | 64/64 |
 | strict, strict+GDN (TP1, TP2) | refused before serving; every rank names each unbound family and its owner task | | | | | |
-| observe on the image's own SGLang (`99f0be56`) | refused: source digest `17e5b35b…` is not a validated revision | | | | | |
+| observe on the image's own SGLang (`0.5.24.dev105+g6840aa6`) | refused: source digest `17e5b35b…` is not a validated revision | | | | | |
 
 Diagnostic variants (`--disable-overlap-schedule`, `--disable-radix-cache`, and SGLang's split
 decode projection path) give the same batch-invariance results as the runs above.
@@ -290,9 +290,10 @@ decode projection path) give the same batch-invariance results as the runs above
   because they use different arithmetic. SGLang uses a BF16 lm_head matmul, an FP32 cast and a
   log-softmax; the capture uses the FP32-accumulated fused linear-logprob. This is why the capture
   is independent and has a declared contract.
-- **Native SGLang at TP2 is not batch-invariant.** Request 0's logprobs differ alone vs in a batch
-  of four. At TP1 the native path happened to be invariant for this workload.
-- **With GDN bound at TP1, request 0 diverges from decode step 4.**
+- **Native SGLang is not batch-invariant.** On B200, request 0's logprobs differ alone vs in a
+  batch of four at TP2; at TP1 the native path happened to be invariant for this workload. On H100
+  it is the other way round (see below).
+- **On B200, with GDN bound at TP1, request 0 diverges from decode step 4.**
   - A per-request GDN trace (instrumented copy, not committed) localizes it. At layer 0, step 4,
     the `b` input differs between the two runs, while `mixed_qkv` and `a` are equal. The backend
     object and slot indices were verified correct.
@@ -304,3 +305,42 @@ decode projection path) give the same batch-invariance results as the runs above
     request 0.
   - The fix is the `projection` family (Task 12), which `strict` already refuses as unbound.
 - **Determinism.** Every run is bitwise identical run to run.
+
+**H100.** The same 19 runs on 2 × H100 in the same miles image, with one difference in the
+engine arguments: `attention_backend="triton"`. On SM90 SGLang defaults to FlashAttention-3,
+which the image's `sglang-kernel` 0.4.11 does not ship, so the engine does not start without it.
+Every run passes; the checks that do not depend on the board give the B200 results:
+
+- readback clean on every rank, the same sites and the same implementation counts as B200, the
+  full-attention backend `TritonAttnBackend` on every rank;
+- 48 model forwards per rank (49 on B200, see the workload row above);
+- strict and strict+GDN refused at TP1 and TP2 naming the same families; the image's own SGLang
+  refused by its source digest;
+- capture vs SGLang sampler 0/144 bitwise rows (max \|Δ\| 0.029–0.030); TP2 capture identical
+  across ranks; batch rerun 64/64; RoPE shadow vs SGLang's fused kernel equal in most calls,
+  max \|Δ\| 0.016.
+
+Batch invariance (request 0 alone vs in the batch of four, bitwise rows of 16) depends on the
+board:
+
+| Run | B200 | H100 |
+| --- | --- | --- |
+| observe TP1 | 16/16 | **0/16** |
+| partial TP1 (RoPE) | 16/16 | **0/16** |
+| partial+GDN TP1 | **4/16** | 16/16 |
+| observe TP2 | **0/16** | 16/16 |
+| partial+GDN TP2 | **0/16** | 16/16 |
+
+- On H100, SGLang runs its GDN extend path through `FlashInferGDNKernel` (`TritonGDNKernel` on
+  B200; SGLang's own choice per board). With the GDN families bound to RL-Kernel, TP1 becomes
+  invariant, so the native TP1 variance on H100 lies in the GDN families.
+- The `in_proj_ba` variance found on B200 does not show on H100 for this workload. The
+  `projection` family stays unbound on both boards and `strict` refuses it.
+- None of these rows is a proof of invariance for other batch shapes; only bound families carry
+  that contract.
+
+A later H100 round on the final adapter code (fixture entry point, C++20 build change, SGLang pin
+and `check-sglang`) built `_C` unpatched (host `-std=c++20`), ran the
+CPU and build tests (72 passed, 4 skipped), the SGLang pin check (the `297e54fd` overlay accepted,
+the image's SGLang refused) and the partial TP1 and TP2 runs again: every summary value equals the
+earlier H100 round.
