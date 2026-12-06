@@ -621,6 +621,13 @@ void dsv4_ds_mla_gather(torch::Tensor cache, int64_t block_size, torch::Tensor s
                         torch::Tensor out);
 void dsv4_save_states(torch::Tensor kv, torch::Tensor score, torch::Tensor ape,
                       torch::Tensor positions, torch::Tensor state, torch::Tensor slots);
+// Kimi-K3.1 unmerged all-linear & routed-expert LoRA (csrc/cuda/lora/k31_unmerged_lora.cu)
+torch::Tensor k31_lora_epilogue_add_cuda(torch::Tensor y_base, torch::Tensor delta, double scale);
+torch::Tensor k31_grouped_expert_lora_down_cuda(torch::Tensor x, torch::Tensor lora_a,
+                                                torch::Tensor expert_ids);
+torch::Tensor k31_grouped_expert_lora_up_add_cuda(torch::Tensor y_base, torch::Tensor h,
+                                                  torch::Tensor lora_b, torch::Tensor expert_ids,
+                                                  double scale);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -833,6 +840,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
           "Deterministic backward of the clamped SwiGLU");
+    m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
+          "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
+    m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
+          "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
+    m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
+          "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)

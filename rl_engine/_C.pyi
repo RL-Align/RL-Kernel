@@ -764,6 +764,19 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_lora_epilogue_add(
+    y_base: torch.Tensor, delta: torch.Tensor, scale: float
+) -> torch.Tensor: ...
+def k31_grouped_expert_lora_down(
+    x: torch.Tensor, lora_a: torch.Tensor, expert_ids: torch.Tensor
+) -> torch.Tensor: ...
+def k31_grouped_expert_lora_up_add(
+    y_base: torch.Tensor,
+    h: torch.Tensor,
+    lora_b: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scale: float,
+) -> torch.Tensor: ...
 def k31_fixture_synth_bf16(
     num_rows: int,
     cols: int,
