@@ -1232,6 +1232,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_fixture_checksum_u64",
         &k31_fixture_checksum_u64,
         "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
+#endif
 #if !defined(USE_ROCM)
     // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
     m.def(
@@ -1244,6 +1245,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_ep_token_ownership_map",
         &k31_ep_token_ownership_map,
         "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
+#endif
 #if !defined(USE_ROCM)
     // Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
     m.def(
