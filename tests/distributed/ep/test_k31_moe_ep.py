@@ -141,12 +141,14 @@ def test_ep1_empty_tokens(ep1):
 
 
 def _is_sm90() -> bool:
-    return torch.cuda.get_device_capability() == (9, 0)
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 
 
 def _has_sm90_moe() -> bool:
-    from rl_engine import _C
-
+    try:
+        from rl_engine import _C
+    except ImportError:
+        return False
     return hasattr(_C, "sm90_moe_fc1_swiglu_quant_forward") and hasattr(_C, "sm90_moe_bwd_dx")
 
 
