@@ -164,6 +164,36 @@ def test_cpu_golden(profile, dtype):
     assert p["profile"] == profile and p["fallback"] is False
 
 
+def test_cpu_fp8_neg_operands():
+    dtype = torch.float8_e4m3fn
+    q = torch.ones(1, 4, 128).to(dtype)
+    keys = torch.tensor([1.0, -1.0, 0.0, -0.0, torch.nan])[:, None].repeat(1, 128)
+    keys = torch._neg_view(keys.to(dtype))
+    cache = keys.reshape(1, 5, 1, 128)
+    vis = ints([5])
+    for query, first_scores in ((q, [0.0, 512.0]), (torch._neg_view(q), [512.0, 0.0])):
+        expected = torch.tensor([[*first_scores, 0.0, 0.0, torch.nan]])
+        packed = qsa_indexer_score_packed(
+            query, keys, ints([0, 1]), ints([0, 5]), vis, profile="fp8"
+        )
+        paged = qsa_indexer_score_paged(
+            query, cache, ints([[0]]), ints([5]), ints([0]), vis, profile="fp8"
+        )
+        assert_fp32_bits_equal(packed, expected)
+        assert_fp32_bits_equal(paged, expected)
+        direct_dots = pairwise_binary_tree_128(query[:, None, :, :], keys[None, :, None, :])
+        expected_dots = torch.tensor(
+            [[-128.0, 128.0, -0.0, 0.0, torch.nan]]
+            if not query.is_neg()
+            else [[128.0, -128.0, 0.0, -0.0, torch.nan]]
+        )[:, :, None].expand(-1, -1, 4)
+        nan = expected_dots.isnan()
+        assert torch.equal(direct_dots.isnan(), nan)
+        assert torch.equal(
+            direct_dots.view(torch.int32)[~nan], expected_dots.view(torch.int32)[~nan]
+        )
+
+
 @pytest.mark.parametrize("profile,dtype", [("fp8", torch.float8_e4m3fn), ("bf16", torch.bfloat16)])
 def test_paged_strided_elements(profile, dtype):
     gen = torch.Generator().manual_seed(22)

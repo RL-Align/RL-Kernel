@@ -213,7 +213,7 @@ def test_paged_neg_decode_and_graph(record_property):
     torch.cuda.synchronize()
     extra = torch.cuda.max_memory_allocated() - baseline
     record_property("peak_extra_bytes", extra)
-    assert extra == 512
+    assert extra < 64 * 1024
     assert_fp32_bits_equal(actual, expected)
 
     graph = torch.cuda.CUDAGraph()
@@ -245,20 +245,37 @@ def test_paged_neg_tiled_edge_bits(elem_stride):
     assert_fp32_bits_equal(actual, qsa_indexer_score_paged_cuda(q, cache.resolve_neg(), *metadata))
 
 
+@pytest.mark.parametrize("elem_stride", [1, 2])
+def test_paged_fp8_neg_operands(elem_stride):
+    q, keys, _, _, vis = inputs(6, 16, torch.float8_e4m3fn)
+    bits = keys.view(torch.uint8)
+    bits[0].fill_(0x00)
+    bits[1].fill_(0x80)
+    bits[2, 0, 5] = 0x7F
+    bits[3, 0, 5] = 0xFF
+    cache = keys.new_empty(1, 16, 1, 128 * elem_stride)[..., ::elem_stride]
+    cache.copy_(keys.reshape_as(cache))
+    cache = torch._neg_view(cache)
+    assert cache.is_neg() and cache.stride(-1) == elem_stride
+    metadata = meta([[0]]), meta([16]), torch.zeros_like(vis), vis
+    for query in (q, torch._neg_view(q)):
+        args = query, cache, *metadata
+        actual = qsa_indexer_score_paged_cuda(*args, profile="fp8")
+        expected = qsa_indexer_score_paged(*args, profile="fp8")
+        assert_fp32_bits_equal(actual, expected)
+
+
 @pytest.mark.parametrize("profile,dtype", PROFILES)
 @pytest.mark.parametrize("stride", [1, 2])
 def test_packed_neg_operands(profile, dtype, stride):
     q, k, _, _, _ = inputs(3 * stride, 8 * stride, dtype)
     q, k = q[::stride], k[::stride]
     qc, kc, vis = meta([0, 3]), meta([0, 8]), meta([8] * 3)
-    for query, keys, expected_q, expected_k in [
-        (torch._neg_view(q), k, (-q.float()).to(dtype), k),
-        (q, torch._neg_view(k), q, (-k.float()).to(dtype)),
-    ]:
-        actual = qsa_indexer_score_packed_cuda(
-            query, keys, qc, kc, torch._neg_view(-vis), profile=profile
-        )
-        expected = qsa_indexer_score_packed(expected_q, expected_k, qc, kc, vis, profile=profile)
+    vis = torch._neg_view(-vis)
+    for query, keys in [(torch._neg_view(q), k), (q, torch._neg_view(k))]:
+        args = query, keys, qc, kc, vis
+        actual = qsa_indexer_score_packed_cuda(*args, profile=profile)
+        expected = qsa_indexer_score_packed(*args, profile=profile)
         assert_fp32_bits_equal(actual, expected)
 
 

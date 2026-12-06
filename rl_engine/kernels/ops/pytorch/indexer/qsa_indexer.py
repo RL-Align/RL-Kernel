@@ -290,11 +290,18 @@ def validate_qsa_paged_metadata(
     )
 
 
+def _to_fp32(x: Tensor) -> Tensor:
+    if x.dtype == torch.float8_e4m3fn and x.is_neg():
+        # Decode the stored FP8 values before applying the lazy sign.
+        return -torch._neg_view(x).float()
+    return x.float()
+
+
 def pairwise_binary_tree_128(q: Tensor, k: Tensor) -> Tensor:
     """Dot products along the last dimension, pairing adjacent children at every level."""
     if q.shape[-1] != 128 or k.shape[-1] != 128:
         raise ValueError("the QSA reduction tree requires 128 leaves")
-    p = q.float() * k.float()
+    p = _to_fp32(q) * _to_fp32(k)
     for _ in range(7):
         p = p[..., 0::2] + p[..., 1::2]
     return p.squeeze(-1)
@@ -310,7 +317,7 @@ def _score(q, num_keys, vis, width, select_keys):
     out = torch.full((len(q), width), -torch.inf, device=q.device, dtype=torch.float32)
     if not out.numel() or not num_keys:
         return out
-    qf = q.float()
+    qf = _to_fp32(q)
     # Bound the temporary [rows, columns, heads, dim] product for long prefill.
     for c in range(0, width, 8192):
         cols = torch.arange(c, min(c + 8192, width), device=q.device)
@@ -349,7 +356,7 @@ def qsa_indexer_score_packed(
     starts = key_block_cu_seqlens[seq]
     keys = k_compressed.view(-1, 128)
     if width and len(q):
-        keys = keys.float()
+        keys = _to_fp32(keys)
 
     def select_keys(rows, cols):
         return keys[(starts[rows, None] + cols).clamp(0, len(keys) - 1)]
@@ -387,13 +394,17 @@ def qsa_indexer_score_paged(
 
     # Byte indexing also works on backends without advanced indexing for E4M3FN.
     keys = k_cache[:, :, 0, :]
+    negate_fp8 = keys.dtype == torch.float8_e4m3fn and keys.is_neg()
+    if negate_fp8:
+        keys = torch._neg_view(keys)
     if keys.dtype == torch.float8_e4m3fn:
         keys = keys.view(torch.uint8)
 
     def select_keys(rows, cols):
         slots = (cols // page_size).clamp_max(page_table.shape[1] - 1)
         physical = page_table[token_to_seq[rows, None].long(), slots].long()
-        return keys[physical.clamp(0, len(keys) - 1), cols % page_size].view(q.dtype)
+        selected = keys[physical.clamp(0, len(keys) - 1), cols % page_size].view(q.dtype)
+        return -selected.float() if negate_fp8 else selected
 
     return _score(q, len(keys), visible_blocks, width, select_keys)
 
