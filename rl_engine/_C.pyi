@@ -764,3 +764,21 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_lora_pack_expert_slice(
+    lora_a: torch.Tensor,
+    lora_b: torch.Tensor,
+    expert_ids: torch.Tensor,
+    seed: int,
+) -> list[torch.Tensor]: ...
+def k31_lora_unpack_verify_expert_slice(
+    packed_in: torch.Tensor,
+    expected_digests: torch.Tensor,
+    expert_ids: torch.Tensor,
+    dst_a: torch.Tensor,
+    dst_b: torch.Tensor,
+    seed: int,
+) -> list[torch.Tensor]: ...
+def k31_lora_delta_diff_stats(
+    train_out: torch.Tensor,
+    rollout_out: torch.Tensor,
+) -> list[torch.Tensor]: ...
