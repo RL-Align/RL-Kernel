@@ -2,9 +2,11 @@
 
 RFC #924 item 14 provides two first-order differentiable BF16 CUDA operators for
 NVIDIA Hopper SM90. Attention and cache management sit between the operators.
-The profile uses FP32 accumulation with deterministic GEMM, row-wise RMSNorm,
-and fixed-tile per-head Triton GEMM. Every head tile completes its K reduction
-in one CTA. `gated_mla_provenance()` identifies the execution and cast profiles.
+The profile uses row-wise CUDA RMSNorm and one fixed-tile Triton GEMM for
+linear and per-head projections. Every tile completes its K reduction in one
+CTA, keeps partial sums in FP32, and casts once at the store. Loads, output
+stores and K-loop pointer increments use 64-bit offsets.
+`gated_mla_provenance()` identifies the execution and cast profiles.
 
 ## Projection boundaries
 
@@ -24,8 +26,8 @@ checkpoint revision `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`.
 object. `from_config(cfg)` also accepts a container with `text_config`.
 `weight_shapes()` uses the checkpoint weight layout. Each head of
 `kv_b_proj` contains the NoPE key channels followed by the value channels.
-The CUDA implementation requires the repository extension built with
-`KERNEL_ALIGN_DET_GEMM_SM90=1` and Triton.
+The CUDA implementation requires Triton and the repository CUDA RMSNorm and
+FP32 row-fold extension.
 
 The profile requires `mla_use_nope=True` and `mla_use_output_gate=True`.
 The last 64 dimensions of absorbed Q and compressed KV are the unrotated
@@ -42,6 +44,12 @@ at logit 8 and gradient `0.2421875` at logit `-0.375` for unit input and
 cotangent.
 
 ## Parameter gradients
+
+The Q up-projection accumulates its input cotangent in FP32. It combines with
+the external `q_lora` cotangent in FP32 and stays in FP32 through the Q RMSNorm
+and into the Q down-projection VJP. Those GEMMs use IEEE FP32 arithmetic for
+the mixed-dtype products with the BF16 weights and activations. Returned
+input and parameter gradients are BF16.
 
 Both operators support an optional `logical_keys` tensor with shape
 `[T, 2]` or `[T, 3]` and dtype `int32` or `int64`. Keep the key width

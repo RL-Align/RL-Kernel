@@ -261,13 +261,61 @@ def test_nope_and_q_lora_handoff():
 
 
 @hopper
+def test_public_qkv_preserves_cancellation_across_k_tiles():
+    from rl_engine.backends.cuda.attention.gated_mla import matmul
+
+    x = torch.zeros((1, FULL.hidden_size), device="cuda", dtype=torch.bfloat16)
+    weights = [
+        torch.zeros(shape, device=x.device, dtype=x.dtype)
+        for shape in list(FULL.weight_shapes().values())[:6]
+    ]
+    qa, gamma_q = weights[:2]
+    # The first K tile contributes 1 + 2**-10, and the second contributes -1.
+    # Casting the first partial sum to BF16 would discard the residual.
+    x[0, [0, 1, 32]] = 1
+    qa[0, 0], qa[0, 1], qa[0, 32] = 1, 2**-10, -1
+    gamma_q.fill_(1)
+
+    _raw_equal(matmul(x, qa.t())[0, :1], x.new_tensor([2**-10]))
+    q_lora = gated_mla_qkv_proj(x, *weights).q_lora
+    _raw_equal(q_lora[0, :1], x.new_tensor([0.30859375]))
+
+
+@hopper
+def test_head_matmul_offsets_beyond_int32():
+    from rl_engine.backends.shared.triton.attention.gated_mla import head_matmul
+
+    # Individually INT32 strides produce an out-of-range element offset at index 2.
+    wide_stride = (1 << 30) + 32
+    storage_size = 2 * wide_stride + 33
+    if torch.cuda.mem_get_info()[0] < (5 << 30):
+        pytest.skip("large-offset GPU probe requires a 4 GiB BF16 allocation")
+    storage = torch.empty(storage_size, device="cuda", dtype=torch.bfloat16)
+    rows = storage.as_strided((3, 33), (wide_stride, 1))
+    values = (torch.arange(99, device="cuda").reshape(3, 33) % 7 - 3).bfloat16()
+    rows.copy_(values)
+    ones = storage.new_ones((3, 33, 1))
+    sums = values.float().sum(dim=1).bfloat16()
+
+    _raw_equal(head_matmul(rows.unsqueeze(0), ones[:1])[0, :, 0], sums)
+    _raw_equal(head_matmul(rows.unsqueeze(1), ones)[:, 0, 0], sums)
+    _raw_equal(head_matmul(ones[:1].transpose(1, 2), rows.t().unsqueeze(0))[0, 0], sums)
+
+    # One BLOCK_K advance now overflows int32 in both input pointers.
+    inner = storage.as_strided((33,), (wide_stride // 16,))
+    inner.copy_(values[0])
+    result = head_matmul(inner[None, None, :], inner[None, :, None])
+    _raw_equal(result.reshape(1), values[:1].float().square().sum(dim=1).bfloat16())
+
+
+@hopper
 @pytest.mark.parametrize("c,tokens", [(REDUCED, 17), (FULL, 5)], ids=("reduced", "full"))
 def test_forward_and_all_vjps_ws1_and_fp64(c, tokens):
     x, latent, weights, upstream = _inputs(c, tokens, "cuda", train_weights=True)
-    # Use scaled loss cotangents with approximately 1/8 RMS at full geometry.
-    # A power-of-two scale preserves the generated BF16 significands.
     if c == FULL:
-        upstream = tuple(grad / 8 for grad in upstream)
+        for grad in upstream:
+            rms = grad.float().square().mean().sqrt()
+            torch.testing.assert_close(rms, torch.ones_like(rms), atol=0.05, rtol=0)
     strict = _evaluate(gated_mla_qkv_proj, gated_mla_output_gate_proj, x, latent, weights, c)
     grads = torch.autograd.grad(strict, (x, latent, *weights), upstream)
     actual = tuple(tensor.detach() for tensor in (*strict, *grads))

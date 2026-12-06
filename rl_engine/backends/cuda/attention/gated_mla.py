@@ -11,7 +11,6 @@ import torch
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
-from rl_engine.backends.cuda.gemm.det_gemm import _require_sm90_backend
 from rl_engine.backends.extension import _C
 from rl_engine.backends.shared.triton.attention.gated_mla import head_matmul
 from rl_engine.ops.autograd.backward_runtime import record_backward
@@ -22,17 +21,13 @@ HEAD_KERNEL_ID = "rl_engine.backends.shared.triton.attention.gated_mla._head_mat
 
 
 def require_backend() -> None:
-    _require_sm90_backend()
     required = (
-        "det_gemm_fwd_rhs_transposed",
-        "det_gemm_da",
-        "det_gemm_db_transposed",
         "rmsnorm_forward",
         "rmsnorm_backward_dx",
         "reduce_rows_fp32_left_fold",
     )
     if any(not hasattr(_C, name) for name in required):
-        raise RuntimeError("gated MLA requires a rebuilt RL-Kernel SM90 CUDA extension")
+        raise RuntimeError("gated MLA requires the RL-Kernel CUDA RMSNorm extension")
 
 
 @dataclass(frozen=True)
@@ -63,15 +58,22 @@ class ParameterReduction:
         return self.session.submit_rows(self.parameter_id, self.slot, rows, reducer)
 
 
+def matmul(a: Tensor, b: Tensor, *, output_dtype: torch.dtype = torch.bfloat16) -> Tensor:
+    """Use the same stride-aware GEMM for an ordinary matrix product."""
+    return head_matmul(
+        a.unsqueeze(0), b.unsqueeze(0), token_major=False, output_dtype=output_dtype
+    )[0]
+
+
 class _Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, reduction):
-        ctx.save_for_backward(x, weight)
+    def forward(ctx, x, weight, reduction, fp32_vjp):
+        rows = x.to(torch.bfloat16)
+        ctx.save_for_backward(rows, weight)
+        ctx.input_dtype = x.dtype
         ctx.reduction = reduction
-        # Always use the pinned SM90 implementation, independent of the
-        # process-wide det_gemm backend selection. The extension handles strides.
-        with torch.cuda.device(x.device):
-            return _C.det_gemm_fwd_rhs_transposed(x, weight)
+        y = matmul(rows, weight.t())
+        return y.float() if fp32_vjp else y
 
     @staticmethod
     @once_differentiable
@@ -79,20 +81,20 @@ class _Linear(torch.autograd.Function):
         x, weight = ctx.saved_tensors
         reduction = ctx.reduction
         reduction.start_backward()
-        with torch.cuda.device(x.device):
-            dx = _C.det_gemm_da(dy, weight.t().contiguous()) if ctx.needs_input_grad[0] else None
-            dw = (
-                reduction.linear(x, dy, _C.det_gemm_db_transposed)
-                if ctx.needs_input_grad[1]
-                else None
-            )
-        return dx, dw, None
+        dx = matmul(dy, weight, output_dtype=ctx.input_dtype) if ctx.needs_input_grad[0] else None
+        dw = (
+            reduction.linear(x, dy, lambda rows, grads: matmul(grads.t(), rows))
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return dx, dw, None, None
 
 
 class _RMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps, reduction):
-        x = x.contiguous()
+        dtype = x.dtype
+        x = x.to(torch.bfloat16).contiguous()
         weight = weight.contiguous()
         if x.shape[0]:
             with torch.cuda.device(x.device):
@@ -101,7 +103,7 @@ class _RMSNorm(torch.autograd.Function):
             y, rstd = torch.empty_like(x), x.new_empty((0,), dtype=torch.float32)
         ctx.save_for_backward(x, weight, rstd)
         ctx.reduction = reduction
-        return y
+        return y.to(dtype)
 
     @staticmethod
     @once_differentiable
@@ -113,9 +115,9 @@ class _RMSNorm(torch.autograd.Function):
         with torch.cuda.device(x.device):
             if ctx.needs_input_grad[0]:
                 dx = (
-                    _C.rmsnorm_backward_dx(dy.contiguous(), x, weight, rstd)
+                    _C.rmsnorm_backward_dx(dy.contiguous(), x.to(dy.dtype), weight, rstd)
                     if x.shape[0]
-                    else torch.empty_like(x)
+                    else torch.empty_like(dy)
                 )
             if ctx.needs_input_grad[1]:
                 rows = rmsnorm_dweight_rows_fp32(x, dy, rstd=rstd)
@@ -181,8 +183,11 @@ class _OutputGate(torch.autograd.Function):
         return dv, dg
 
 
-def linear(x: Tensor, weight: Tensor, reduction: ParameterReduction) -> Tensor:
-    return _Linear.apply(x, weight, reduction)
+def linear(
+    x: Tensor, weight: Tensor, reduction: ParameterReduction, *, fp32_vjp: bool = False
+) -> Tensor:
+    """Project in BF16, optionally carrying its rounded values with an FP32 cotangent."""
+    return _Linear.apply(x, weight, reduction, fp32_vjp)
 
 
 def rmsnorm(x: Tensor, weight: Tensor, eps: float, reduction: ParameterReduction) -> Tensor:

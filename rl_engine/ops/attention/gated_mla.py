@@ -38,7 +38,7 @@ def gated_mla_provenance(
     return {
         "operator": "gated_mla_projection_rope",
         "backend": "cuda_sm90",
-        "linear": "rlkernel.det_gemm.sm90.v1",
+        "linear": "triton_sm90_fixed_tile",
         "head_matmul": "triton_sm90_fixed_tile",
         "rmsnorm": "cuda_rmsnorm",
         "cast_profile": contract.cast_profile,
@@ -123,7 +123,12 @@ def gated_mla_qkv_proj(
     weights["w_kc"] = weights.pop("kv_b_proj")
     reductions = _reductions(weights, keys)
 
-    q_a = cuda.linear(x, q_a_proj, reductions["q_a_proj"])
+    # Carry the rounded query down-projection and norm values with FP32
+    # cotangents. Rounding either cotangent before dW_qa magnifies cancellation.
+    fp32_q_vjp = torch.is_grad_enabled() and (
+        x.requires_grad or q_a_proj.requires_grad or q_a_layernorm.requires_grad
+    )
+    q_a = cuda.linear(x, q_a_proj, reductions["q_a_proj"], fp32_vjp=fp32_q_vjp)
     q_lora = cuda.rmsnorm(q_a, q_a_layernorm, contract.rms_norm_eps, reductions["q_a_layernorm"])
     q_full = cuda.linear(q_lora, q_b_proj, reductions["q_b_proj"]).reshape(
         x.shape[0], contract.num_attention_heads, contract.q_head_dim
@@ -142,6 +147,7 @@ def gated_mla_qkv_proj(
     q_latent = cuda.head_linear(q_nope, w_kc.transpose(1, 2), reductions["w_kc"])
     q_absorbed = torch.cat((q_latent, q_extra), dim=-1)
     kv_compressed = torch.cat((kv_norm, k_extra), dim=-1)
+    q_lora = q_lora.to(torch.bfloat16)
     if keys is not None and torch.is_grad_enabled():
         return GatedMLAQKV(*_CanonicalQKVOutputs.apply(q_lora, q_absorbed, kv_compressed))
     return GatedMLAQKV(q_lora, q_absorbed, kv_compressed)
