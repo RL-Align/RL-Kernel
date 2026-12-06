@@ -96,6 +96,7 @@ def compare(ref: dict[str, Any], cell: dict[str, Any]) -> dict[str, Any]:
     r_last, c_last = _last(ref), _last(cell)
     res: dict[str, Any] = {
         "name": cell["name"],
+        "layers": layers,
         "pp": j0["args"]["pp"],
         "schedule": j0["args"]["schedule"],
         "cuts": j0["stage_map"]["cuts"],
@@ -155,6 +156,12 @@ def compare(ref: dict[str, Any], cell: dict[str, Any]) -> dict[str, Any]:
         for ph in ("train",)
         if all(ph in j["phases"] and "peak_gib" in j["phases"][ph] for j in cell["json"])
     }
+    res["ref_timing"] = {
+        ph: v["seconds"] for ph, v in ref["json"][0]["phases"].items() if "seconds" in v
+    }
+    res["ref_peak_gib"] = {
+        ph: v["peak_gib"] for ph, v in ref["json"][0]["phases"].items() if "peak_gib" in v
+    }
     res["rl_engine_C"] = sorted({j.get("rl_engine_C", "?") for j in cell["json"]})
     return res
 
@@ -207,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     good = [r for r in rows if not r.get("missing")]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "summary.json").write_text(json.dumps(rows, indent=1, default=str))
+    (out / "summary.json").write_text(json.dumps(rows, indent=1, default=str) + "\n")
     (out / "summary.md").write_text(to_markdown(good))
     for r in good:
         verdict = "BITWISE" if bitwise(r) else "DIFF/REFUSED"

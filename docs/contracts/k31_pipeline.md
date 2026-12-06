@@ -3,7 +3,7 @@
 This contract covers [RFC #924][rfc] work item 33 (`pp2_pp4_pipeline`) for
 `moonshotai/Kimi-K3.1-Pro`: pipeline stage boundaries, the AttnRes state that crosses them,
 per-stage LoRA ownership and adapter-sync consistency, and the full 93-layer stage map. It is
-qualified on NVIDIA B200 (sm_100) on one node and across two nodes. It does not cover ROCm,
+qualified on NVIDIA B200 (sm_100) on one node; the two-node cells are queued. It does not cover ROCm,
 PP x TP / EP / CP (items 31, 32, 34) or the real checkpoint (items 27-29).
 
 ## What crosses a stage boundary
@@ -103,6 +103,20 @@ parameter name.
 The stand-ins do not weaken the pipeline claim. A boundary only sees what a layer hands on, and
 each stage runs the same layer code on the same shapes as the unsplit model. When items 27/28
 land, their layer replaces `K31PipelineFixture.layer`, and the same matrix re-qualifies it.
+
+## Evidence
+
+`docs/assets/validation/kimi-k31-pipeline/` holds the B200 matrix charts:
+
+- `k31pp-consistency.png`: every cell vs PP1, including the negative controls.
+- `k31pp-timing.png`: train-phase time and peak memory per cell. These are fixture timings, not
+  throughput.
+- `k31pp-wire.png`: AttnRes state bytes per token at each 93-layer boundary.
+- `k31pp-footprint.png`: checkpoint GiB per stage for PP2/4/8.
+- `full93_stage_maps.json`: the validated PP2/4/8 block-aligned and PP16 even-layer maps.
+
+To regenerate: run `ws2_k31_pp_matrix.py` per cell, then `ws2_k31_pp_compare.py --ref <pp1>`,
+then `ws2_k31_pp_plot.py --summary <cmp>/summary.json`.
 
 ## Tests
 

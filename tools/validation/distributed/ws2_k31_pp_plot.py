@@ -34,7 +34,7 @@ EXPECT = {  # what a negative control must produce
     "ctl_wire_dtype": "refused",
     "ctl_drop_state": "refused",
     "ctl_stage_hidden": "drift",
-    "ctl_stage_grad": "drift",
+    "ctl_stage_grad": "grad_drift",  # forward bitwise, gradients and update drift
 }
 
 
@@ -52,7 +52,7 @@ def _expected(ok: bool, expect: str | None) -> bool:
     """A normal cell must be bitwise; a drift control must differ; a refused one has no data."""
     if expect is None:
         return ok
-    return not ok if expect == "drift" else True
+    return not ok if expect in ("drift", "grad_drift") else True
 
 
 def _cell_texts(r: dict[str, Any]) -> list[tuple[str, bool]]:
@@ -68,7 +68,8 @@ def _cell_texts(r: dict[str, Any]) -> list[tuple[str, bool]]:
             continue
         ok = d["mismatched"] == 0
         txt = f"{d['mismatched']}/{d['tokens']}"
-        cols.append((txt, _expected(ok, expect)))
+        forward_only = expect == "grad_drift" and ph != "post"
+        cols.append((txt, ok if forward_only else _expected(ok, expect)))
     g = r.get("lora_grads")
     if g:
         ok = g["unequal"] == 0
@@ -97,11 +98,11 @@ def consistency_chart(rows: list[dict[str, Any]], path: Path) -> None:
              "LoRA grads", "adapter sync\ndigests", "handoff digests"]  # fmt: skip
     n = len(rows)
     fig, ax = plt.subplots(figsize=(15, 0.42 * n + 1.4))
-    ax.set_xlim(0, len(heads) + 2.2)
+    ax.set_xlim(0, len(heads) + 2.5)
     ax.set_ylim(n, -1)
     ax.axis("off")
     ax.text(0, -0.6, "cell (PP, cuts)", fontsize=8, color=INK2, va="center")
-    widths = [1, 1, 1, 1, 1, 1.8]
+    widths = [1, 1, 1, 1, 1, 2.1]
     xs = [2.2]
     for w in widths[:-1]:
         xs.append(xs[-1] + w)
@@ -116,8 +117,8 @@ def consistency_chart(rows: list[dict[str, Any]], path: Path) -> None:
             icon = "✓" if ok else "✗"
             ax.text(x + 0.05, i, f"{icon} {txt}", fontsize=6.8, color=INK, va="center")
     ax.set_title(
-        "Kimi-K3.1 13-layer fixture: every PP cell vs PP1 on B200 (✓ = as expected; "
-        "controls are expected to be refused or localized)",
+        "Kimi-K3.1 fixture (13 and 25 layers): every PP cell vs PP1 of the same depth on B200 "
+        "(✓ = as expected; controls must be refused or localized)",
         fontsize=9, color=INK, loc="left",
     )  # fmt: skip
     fig.tight_layout()
@@ -127,12 +128,26 @@ def consistency_chart(rows: list[dict[str, Any]], path: Path) -> None:
 
 def timing_chart(rows: list[dict[str, Any]], path: Path) -> None:
     rows = [r for r in rows if r.get("timing", {}).get("train") and not r["name"].startswith("ctl")]
-    fig, ax = plt.subplots(figsize=(8, 0.32 * len(rows) + 1.2))
-    names = [r["name"] for r in rows]
-    vals = [r["timing"]["train"] for r in rows]
-    ax.barh(names, vals, color=S1, height=0.6)
-    for y, v in enumerate(vals):
-        ax.text(v, y, f" {v:.1f} s", va="center", fontsize=7, color=INK)
+    bars: list[tuple[str, float, float | None, str]] = []
+    for layers in sorted({r.get("layers", 13) for r in rows}):
+        mine = [r for r in rows if r.get("layers", 13) == layers]
+        ref = mine[0].get("ref_timing", {}).get("train")
+        if ref:
+            bars.append((f"PP1 ({layers} layers)", ref,
+                         mine[0].get("ref_peak_gib", {}).get("train"), INK2))  # fmt: skip
+        color = S1 if layers == 13 else S2
+        bars += [(r["name"], r["timing"]["train"], r.get("peak_gib", {}).get("train"), color)
+                 for r in mine]  # fmt: skip
+    fig, ax = plt.subplots(figsize=(8, 0.32 * len(bars) + 1.4))
+    for y, (name, v, peak, color) in enumerate(bars):
+        ax.barh(y, v, color=color, height=0.6)
+        extra = f", peak {peak:.0f} GiB/GPU" if peak else ""
+        ax.text(v, y, f" {v:.1f} s{extra}", va="center", fontsize=7, color=INK)
+    ax.set_yticks(range(len(bars)), [b[0] for b in bars])
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in (INK2, S1, S2)]
+    ax.legend(handles, ["PP1 reference", "13-layer cells", "25-layer cells"], fontsize=7,
+              frameon=False, loc="upper right")  # fmt: skip
+    ax.set_xlim(0, max(b[1] for b in bars) * 1.6)
     ax.invert_yaxis()
     ax.set_xlabel("train phase wall time, 4 passes x 3072 tokens (s)", fontsize=8, color=INK2)
     _style(ax)
@@ -169,7 +184,7 @@ def full93_report(out: Path) -> dict[str, Any]:
         rep["wire_bytes_per_token"] = [b.wire_bytes_per_token(spec.hidden_size)
                                        for b in m.boundaries()]  # fmt: skip
         report[name] = rep
-    (out / "full93_stage_maps.json").write_text(json.dumps(report, indent=1))
+    (out / "full93_stage_maps.json").write_text(json.dumps(report, indent=1) + "\n")
 
     fig, ax = plt.subplots(figsize=(8, 3.6))
     from rl_engine.contracts.operators.attn_res import attn_res_layer_schedule
