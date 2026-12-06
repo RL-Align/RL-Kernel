@@ -42,8 +42,8 @@ _NO_HOPPER = (
 hopper = pytest.mark.skipif(_NO_HOPPER, reason="requires NVIDIA Hopper SM90")
 
 
-def _inputs(c, tokens, device, *, train_weights=False):
-    rng = torch.Generator(device=device).manual_seed(92414)
+def _inputs(c, tokens, device, *, train_weights=False, seed=92414):
+    rng = torch.Generator(device=device).manual_seed(seed)
 
     def rand(shape, fan_in=1):
         return (torch.randn(shape, generator=rng, device=device) / fan_in**0.5).bfloat16()
@@ -309,14 +309,23 @@ def test_head_matmul_offsets_beyond_int32():
 
 
 @hopper
-@pytest.mark.parametrize("c,tokens", [(REDUCED, 17), (FULL, 5)], ids=("reduced", "full"))
-def test_forward_and_all_vjps_ws1_and_fp64(c, tokens):
-    x, latent, weights, upstream = _inputs(c, tokens, "cuda", train_weights=True)
+@pytest.mark.parametrize(
+    "c,tokens,seed",
+    [pytest.param(REDUCED, 17, 92414, id="reduced")]
+    + [
+        pytest.param(FULL, tokens, seed, id=f"full-t{tokens}-seed{seed}")
+        for tokens in (5, 17, 64)
+        for seed in (92414, 92415)
+    ],
+)
+def test_forward_and_all_vjps_ws1_and_fp64(c, tokens, seed):
+    x, latent, weights, upstream = _inputs(c, tokens, "cuda", train_weights=True, seed=seed)
     if c == FULL:
         for grad in upstream:
             rms = grad.float().square().mean().sqrt()
             torch.testing.assert_close(rms, torch.ones_like(rms), atol=0.05, rtol=0)
     strict = _evaluate(gated_mla_qkv_proj, gated_mla_output_gate_proj, x, latent, weights, c)
+    assert all(output.dtype == torch.bfloat16 for output in strict)
     grads = torch.autograd.grad(strict, (x, latent, *weights), upstream)
     actual = tuple(tensor.detach() for tensor in (*strict, *grads))
     with fp32_reference_mode():
@@ -402,9 +411,13 @@ def test_hopper_full_raw_bits_singleton_vs_packed(tokens):
     per_head = weights[5].reshape(c.num_attention_heads, -1, c.kv_lora_rank)
     w_kc, w_vc = per_head.split((c.qk_nope_head_dim, c.v_head_dim), dim=1)
     dq_latent = upstream[1][..., : c.kv_lora_rank]
-    for data, weight in ((latent.detach(), w_vc), (dq_latent, w_kc)):
+    for data, weight, dtype in (
+        (latent.detach(), w_vc, torch.bfloat16),
+        (dq_latent, w_kc, torch.float32),
+    ):
         _raw_equal(
-            project_heads(data[sl], weight)[0], project_heads(data[order], weight)[packed_row]
+            project_heads(data[sl], weight, output_dtype=dtype)[0],
+            project_heads(data[order], weight, output_dtype=dtype)[packed_row],
         )
 
 

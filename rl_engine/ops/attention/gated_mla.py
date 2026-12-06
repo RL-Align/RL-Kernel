@@ -123,20 +123,33 @@ def gated_mla_qkv_proj(
     weights["w_kc"] = weights.pop("kv_b_proj")
     reductions = _reductions(weights, keys)
 
-    # Carry the rounded query down-projection and norm values with FP32
-    # cotangents. Rounding either cotangent before dW_qa magnifies cancellation.
-    fp32_q_vjp = torch.is_grad_enabled() and (
-        x.requires_grad or q_a_proj.requires_grad or q_a_layernorm.requires_grad
+    # The query VJPs use FP32 cotangents and saved rows before BF16 rounding.
+    # RMSNorm and the head projection still consume the rounded forward values.
+    grad_enabled = torch.is_grad_enabled()
+    train_qb = grad_enabled and q_b_proj.requires_grad
+    fp32_q_a = train_qb or (
+        grad_enabled and (x.requires_grad or q_a_proj.requires_grad or q_a_layernorm.requires_grad)
     )
-    q_a = cuda.linear(x, q_a_proj, reductions["q_a_proj"], fp32_vjp=fp32_q_vjp)
-    q_lora = cuda.rmsnorm(q_a, q_a_layernorm, contract.rms_norm_eps, reductions["q_a_layernorm"])
-    q_full = cuda.linear(q_lora, q_b_proj, reductions["q_b_proj"]).reshape(
-        x.shape[0], contract.num_attention_heads, contract.q_head_dim
+    fp32_q_full = fp32_q_a or (grad_enabled and kv_b_proj.requires_grad)
+    q_a = cuda.linear(x, q_a_proj, reductions["q_a_proj"], fp32_output=fp32_q_a)
+    q_lora, qb_weight_rows = cuda.rmsnorm(
+        q_a,
+        q_a_layernorm,
+        contract.rms_norm_eps,
+        reductions["q_a_layernorm"],
+        return_fp32_rows=train_qb,
     )
+    q_full = cuda.linear(
+        q_lora,
+        q_b_proj,
+        reductions["q_b_proj"],
+        fp32_output=fp32_q_full,
+        weight_rows=qb_weight_rows,
+    ).reshape(x.shape[0], contract.num_attention_heads, contract.q_head_dim)
     q_nope, q_extra = q_full.split((contract.qk_nope_head_dim, contract.qk_rope_head_dim), dim=-1)
     kv_a = cuda.linear(x, kv_a_proj_with_mqa, reductions["kv_a_proj_with_mqa"])
     kv_latent, k_extra = kv_a.split((contract.kv_lora_rank, contract.qk_rope_head_dim), dim=-1)
-    kv_norm = cuda.rmsnorm(
+    kv_norm, _ = cuda.rmsnorm(
         kv_latent, kv_a_layernorm, contract.rms_norm_eps, reductions["kv_a_layernorm"]
     )
     w_kc = kv_b_proj.reshape(
@@ -145,7 +158,7 @@ def gated_mla_qkv_proj(
         contract.kv_lora_rank,
     )[:, : contract.qk_nope_head_dim]
     q_latent = cuda.head_linear(q_nope, w_kc.transpose(1, 2), reductions["w_kc"])
-    q_absorbed = torch.cat((q_latent, q_extra), dim=-1)
+    q_absorbed = torch.cat((q_latent, q_extra.to(torch.bfloat16)), dim=-1)
     kv_compressed = torch.cat((kv_norm, k_extra), dim=-1)
     q_lora = q_lora.to(torch.bfloat16)
     if keys is not None and torch.is_grad_enabled():

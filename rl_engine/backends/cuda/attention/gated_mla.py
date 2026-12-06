@@ -67,47 +67,56 @@ def matmul(a: Tensor, b: Tensor, *, output_dtype: torch.dtype = torch.bfloat16) 
 
 class _Linear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, reduction, fp32_vjp):
+    def forward(ctx, x, weight, reduction, fp32_output, weight_rows):
         rows = x.to(torch.bfloat16)
-        ctx.save_for_backward(rows, weight)
+        ctx.save_for_backward(rows if weight_rows is None else weight_rows, weight)
         ctx.input_dtype = x.dtype
         ctx.reduction = reduction
-        y = matmul(rows, weight.t())
-        return y.float() if fp32_vjp else y
+        dtype = torch.float32 if fp32_output else torch.bfloat16
+        return matmul(rows, weight.t(), output_dtype=dtype)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        x, weight = ctx.saved_tensors
+        weight_rows, weight = ctx.saved_tensors
         reduction = ctx.reduction
         reduction.start_backward()
         dx = matmul(dy, weight, output_dtype=ctx.input_dtype) if ctx.needs_input_grad[0] else None
         dw = (
-            reduction.linear(x, dy, lambda rows, grads: matmul(grads.t(), rows))
+            reduction.linear(weight_rows, dy, lambda rows, grads: matmul(grads.t(), rows))
             if ctx.needs_input_grad[1]
             else None
         )
-        return dx, dw, None, None
+        return dx, dw, None, None, None
 
 
 class _RMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, eps, reduction):
-        dtype = x.dtype
-        x = x.to(torch.bfloat16).contiguous()
+    def forward(ctx, x, weight, eps, reduction, return_fp32_rows):
+        x = x.contiguous()
+        rounded = x.to(torch.bfloat16)
         weight = weight.contiguous()
+        fp32_rows = None
         if x.shape[0]:
             with torch.cuda.device(x.device):
-                y, rstd = _C.rmsnorm_forward(x, weight, eps)
+                y, rstd = _C.rmsnorm_forward(rounded, weight, eps)
+                if x.dtype == torch.float32:
+                    fp32_rows, rstd = _C.rmsnorm_forward(x, weight, eps)
         else:
-            y, rstd = torch.empty_like(x), x.new_empty((0,), dtype=torch.float32)
+            y, rstd = torch.empty_like(rounded), x.new_empty((0,), dtype=torch.float32)
+            if return_fp32_rows:
+                fp32_rows = torch.empty_like(x)
         ctx.save_for_backward(x, weight, rstd)
         ctx.reduction = reduction
-        return y.to(dtype)
+        if return_fp32_rows:
+            assert fp32_rows is not None
+            ctx.mark_non_differentiable(fp32_rows)
+            return y.to(x.dtype), fp32_rows
+        return y.to(x.dtype), None
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, dy):
+    def backward(ctx, dy, _d_fp32_rows):
         x, weight, rstd = ctx.saved_tensors
         reduction = ctx.reduction
         reduction.start_backward()
@@ -115,19 +124,23 @@ class _RMSNorm(torch.autograd.Function):
         with torch.cuda.device(x.device):
             if ctx.needs_input_grad[0]:
                 dx = (
-                    _C.rmsnorm_backward_dx(dy.contiguous(), x.to(dy.dtype), weight, rstd)
+                    _C.rmsnorm_backward_dx(dy.contiguous(), x, weight, rstd)
                     if x.shape[0]
                     else torch.empty_like(dy)
                 )
             if ctx.needs_input_grad[1]:
                 rows = rmsnorm_dweight_rows_fp32(x, dy, rstd=rstd)
                 dw = reduction.rmsnorm(rows, weight.dtype)
-        return dx, dw, None, None
+        return dx, dw, None, None, None
 
 
-def project_heads(x: Tensor, weight: Tensor) -> Tensor:
+def project_heads(
+    x: Tensor, weight: Tensor, *, output_dtype: torch.dtype = torch.bfloat16
+) -> Tensor:
     """Apply [heads, out, in] weights to [tokens, heads, in] activations."""
-    return head_matmul(x.transpose(0, 1), weight.transpose(1, 2)).transpose(0, 1)
+    return head_matmul(
+        x.transpose(0, 1), weight.transpose(1, 2), output_dtype=output_dtype
+    ).transpose(0, 1)
 
 
 class _HeadLinear(torch.autograd.Function):
@@ -135,7 +148,7 @@ class _HeadLinear(torch.autograd.Function):
     def forward(ctx, x, weight, reduction):
         ctx.save_for_backward(x, weight)
         ctx.reduction = reduction
-        return project_heads(x, weight)
+        return project_heads(x.to(torch.bfloat16), weight)
 
     @staticmethod
     @once_differentiable
@@ -143,7 +156,11 @@ class _HeadLinear(torch.autograd.Function):
         x, weight = ctx.saved_tensors
         reduction = ctx.reduction
         reduction.start_backward()
-        dx = project_heads(dy, weight.transpose(1, 2)) if ctx.needs_input_grad[0] else None
+        dx = (
+            project_heads(dy, weight.transpose(1, 2), output_dtype=x.dtype)
+            if ctx.needs_input_grad[0]
+            else None
+        )
         dw = None
         if ctx.needs_input_grad[1]:
             heads = weight.shape[0]
@@ -184,14 +201,27 @@ class _OutputGate(torch.autograd.Function):
 
 
 def linear(
-    x: Tensor, weight: Tensor, reduction: ParameterReduction, *, fp32_vjp: bool = False
+    x: Tensor,
+    weight: Tensor,
+    reduction: ParameterReduction,
+    *,
+    fp32_output: bool = False,
+    weight_rows: Tensor | None = None,
 ) -> Tensor:
-    """Project in BF16, optionally carrying its rounded values with an FP32 cotangent."""
-    return _Linear.apply(x, weight, reduction, fp32_vjp)
+    """Project BF16 rows, optionally retaining the FP32 result or inputs for the VJP."""
+    return _Linear.apply(x, weight, reduction, fp32_output, weight_rows)
 
 
-def rmsnorm(x: Tensor, weight: Tensor, eps: float, reduction: ParameterReduction) -> Tensor:
-    return _RMSNorm.apply(x, weight, eps, reduction)
+def rmsnorm(
+    x: Tensor,
+    weight: Tensor,
+    eps: float,
+    reduction: ParameterReduction,
+    *,
+    return_fp32_rows: bool = False,
+) -> tuple[Tensor, Tensor | None]:
+    """Normalize BF16 rows and optionally expose the FP32 rows for a weight VJP."""
+    return _RMSNorm.apply(x, weight, eps, reduction, return_fp32_rows)
 
 
 def head_linear(x: Tensor, weight: Tensor, reduction: ParameterReduction) -> Tensor:
