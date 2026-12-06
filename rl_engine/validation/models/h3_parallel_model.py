@@ -81,6 +81,16 @@ def rank_spans(tp: int, cp: int, length: int, sp: bool) -> list[tuple[int, int]]
     return spans
 
 
+def sp_divides(tp: int, cp: int, length: int) -> bool:
+    """Whether sequence parallelism applies to ``length`` packed rows: every CP rank's rows split
+    evenly over the TP ranks (``rank_spans`` refuses SP otherwise)."""
+
+    return tp > 1 and all(
+        (par.SeqShard(length, cp, c).hi - par.SeqShard(length, cp, c).lo) % tp == 0
+        for c in range(cp)
+    )
+
+
 def check_injection(spans: list[tuple[int, int]], row: int, rank: int) -> None:
     """Refuse a negative control whose perturbed row would not reach the assembled output.
 
@@ -149,7 +159,7 @@ class _RowsSlice(torch.autograd.Function):
 class ParallelState:
     """What a parallel run leaves behind: per-block weight-shard leaves (for their gradients)."""
 
-    def __init__(self, grid: h3_tp.Grid, sp: bool):
+    def __init__(self, grid: h3_tp.Grid, sp: bool | str):
         self.grid, self.sp = grid, sp
         self.leaves: dict[int, dict[str, torch.Tensor]] = {}
         self.calls = 0
@@ -165,6 +175,9 @@ class ParallelState:
         # ``grad_sink(block, name, grad)`` once it is accumulated and then freed; it takes
         # precedence over ``digest_leaf``. The sink owns ``grad`` (it may keep it).
         self.grad_sink: Callable[[int, str, torch.Tensor], None] | None = None
+        # With ``trainable`` set (training), only the shards ``trainable(block, name)`` accepts
+        # are gradient leaves; the others (a frozen base) get no gradient, not even computed.
+        self.trainable: Callable[[int, str], bool] | None = None
 
 
 def _digest_on_grad(state: ParallelState, key: str, name: str, leaf: torch.Tensor) -> None:
@@ -199,7 +212,7 @@ def _sink_on_grad(state: ParallelState, index: int, name: str, leaf: torch.Tenso
     leaf.register_post_accumulate_grad_hook(hook)
 
 
-def _block_forward(index: int, grid: h3_tp.Grid, sp: bool, ops, state: ParallelState):
+def _block_forward(index: int, grid: h3_tp.Grid, sp: bool | str, ops, state: ParallelState):
     def forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mask=None):
         """Block ``index`` on the grid for this rank's rows; the full rows are gathered back."""
         if attention_mask is not None:
@@ -208,7 +221,10 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool, ops, state: ParallelS
             raise ValueError("the parallel block takes one packed sequence (batch 1)")
         length = hidden_states.shape[1]
         rank = grid.rank
-        spans = rank_spans(grid.tp, grid.cp, length, sp)
+        # "auto": SP when this sequence's rows split evenly (a call's choice; SP and its absence
+        # give the same bytes by h3-parallel-v2)
+        block_sp = sp_divides(grid.tp, grid.cp, length) if sp == "auto" else bool(sp)
+        spans = rank_spans(grid.tp, grid.cp, length, block_sp)
         shard = grid.seq_shard(length)
         lo, hi = spans[rank]
         if state.inject is not None and state.inject[0] == index:
@@ -240,12 +256,17 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool, ops, state: ParallelS
             temb,
             ops,
             grid,
-            sp=sp,
+            sp=block_sp,
             shard=shard,
             leaves=leaves,
             shards=None if stored is None else stored["tensors"],
             lora=None if lora is None else lora["tensors"],
             lora_scale=2.0 if lora is None else lora["scale"],
+            trainable=(
+                None
+                if state.trainable is None
+                else (lambda name, _t=state.trainable: _t(index, name))
+            ),
         )
         if state.inject is not None and state.inject[0] == index and state.inject[2] == rank:
             row = state.inject[1]  # this rank holds it (check_injection)
@@ -268,7 +289,13 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool, ops, state: ParallelS
 
 @contextmanager
 def parallel_model_execution(
-    model, grid: h3_tp.Grid, *, sp: bool, trace, ops=None, strict_boundaries: bool = True
+    model,
+    grid: h3_tp.Grid,
+    *,
+    sp: bool | str,
+    trace,
+    ops=None,
+    strict_boundaries: bool = True,
 ):
     """Run the full model with every block on ``grid`` (``Grid(1, 1, 0, 0)`` is canonical).
 
@@ -413,7 +440,7 @@ def first_drift(
     return None
 
 
-def grid_readback(grid: h3_tp.Grid, *, sp: bool, ops) -> dict[str, Any]:
+def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
     """Runtime identity of this rank's layout: topology, rank order, collectives, kernels.
 
     It has no fallback field, because nothing here measures one. What the grid itself runs

@@ -394,7 +394,9 @@ class H3OmniModelBinding:
             pm.parallel_model_execution(
                 self.model,
                 self.grid,
-                sp=False,
+                # sequence parallelism for a request whose rows split evenly over the TP ranks
+                # (the reduce-scatter instead of the all-reduce; same bytes by h3-parallel-v2)
+                sp="auto",
                 trace=FullModelTrace(),
                 ops=self.ops,
                 strict_boundaries=self.strict_boundaries,
