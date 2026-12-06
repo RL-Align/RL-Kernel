@@ -9,6 +9,7 @@ GPU. Entry points live in `rl_engine.ops.linear_attn`; kernels live in
 | Entry point | Task | Purpose |
 | --- | --- | --- |
 | `GDNProjectionGeometry`, `reorder_qkv_channels`, `flat_qkv_tp_index`, `split_group_major_qkvz` | 21 | q/k/v projection and conv channel layouts |
+| `flat_qkvz_tp_index`, `ba_tp_index`, `split_flat_qkvz` | QW4-14 | per-rank fused `in_proj_qkvz` / `in_proj_ba` rows (vLLM, SGLang) |
 | `causal_conv1d_sequence` | 21 | width-W depthwise causal conv with boundary state; forward and backward |
 | `gdn_gates`, `gdn_qk_l2norm` | 22 | decay/beta gates and Q/K L2 norm (`vllm_decode_v1` formulas) |
 | `gated_delta_rule_recurrent` | 23 | canonical fixed-order recurrence; same signature as `gated_delta_rule_sequence` |
@@ -189,12 +190,71 @@ by the benchmark's `--plot` option.
 
 [rfc]: https://github.com/RL-Align/RL-Kernel/issues/642
 
+## Qwen4-35B-A3B (RFC #923 QW4-14)
+
+Qwen4-35B-A3B's 30 GDN layers (`layer_types`: three `linear_attention`, then
+one `full_attention`, ten times) have the Qwen3.6 tensors above: the same
+names, shapes and dtypes, 16 Q/K heads and 32 V heads of width 128, and a k=4
+`conv1d` without bias. `GDNProjectionGeometry.from_hf_config` reads them from
+the nested `text_config` of the `qwen4_moe` config. The checkpoint is pinned in
+`configs/models/qwen4_35b_a3b.json`: revision, config, index, every shard's
+SHA-256, and which shards hold each GDN layer.
+
+vLLM (`qwen4_exp`, which [vLLM #71659][v71659] aliases as `qwen4_moe`) loads
+the separate tensors through the Qwen3.5 weight mapper into two fused
+projections per TP rank. With `gqa_interleaved_layout=False` these are
+`in_proj_qkvz` = `[q_r | k_r | v_r | z_r]` and `in_proj_ba` = `[b_r | a_r]`, where
+`_r` is the rank's block of key heads (q, k) or value heads (v, z, b, a).
+`flat_qkvz_tp_index` and `ba_tp_index` return those rows as indices into
+`cat([in_proj_qkv, in_proj_z])` and `cat([in_proj_b, in_proj_a])`. The conv
+weight's rank rows are `flat_qkv_tp_index`.
+
+`tools/validation/models/qwen4/qwen4_gdn_projection_conv_check.py` checks
+this against vLLM itself. It builds vLLM's `QwenGatedDeltaNetAttention` for
+every rank at TP 1/2/4/8 on the CPU and loads the real tensors through vLLM's
+own mapper and weight loaders. Every rank's parameters must be byte-equal to
+the RL-Kernel rows; `A_log`, which vLLM keeps in FP32, must equal the exact
+widening. The tool then runs `causal_conv1d_sequence` on the real conv weight
+and the real projection of seeded hidden states, at 8192 channels and at each
+rank's width:
+
+- pre-activation bitwise against the CPU golden, with zero and carried state;
+- prefill then one-token decode, and chunked calls, equal to the unsplit call;
+- invariance to packing and slot choice;
+- every TP channel shard equal to the matching slice of the full conv, forward
+  and backward;
+- BF16 backward against FP64 autograd, deterministic run to run.
+
+The tool also reports vLLM's `causal_conv1d_fn` and `causal_conv1d_update` on
+the same inputs and times both implementations; neither is a gate.
+
+Results on B200 (torch 2.14, Triton 3.8, vLLM 0.33), GDN layers 0, 1, 2, 4,
+5, 6, 8, 9 and 10:
+
+- vLLM's per-rank parameters are byte-equal to the RL-Kernel rows on all 15
+  ranks of TP 1/2/4/8, for every layer.
+- Every conv gate passes. Forward error against FP64 is 2.35-2.37e-3, against
+  1.65e-3 for rounding the FP64 result to BF16. The BF16 `x` and `weight`
+  gradients are within 0.3% of their BF16 rounding error.
+- vLLM 0.33's `causal_conv1d_fn` prefill, its `causal_conv1d_update` decode and
+  its final conv state are bitwise equal to `causal_conv1d_sequence` on every
+  layer.
+- The forward kernel uses 32-channel tiles with 8 warps; tile shape does not
+  change any bit. Kernel time at 4096 tokens: 0.149 ms at 8192 channels and
+  0.036 ms at 2048. Each call also pays about 0.18 ms for validating
+  `indices` on the device, so vLLM's call is faster end to end at 8192 channels
+  (0.14-0.18 ms against 0.34 ms).
+
+[v71659]: https://github.com/vllm-project/vllm/pull/71659
+
 ## Validation
 
 ```bash
 OMP_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 python -m pytest tests/ops/linear_attn tests/reference/linear_attn -q -rs
 python benchmarks/operators/linear_attn/gdn_prior_art.py --out gdn_prior_art.json
+python tools/validation/models/qwen4/qwen4_gdn_projection_conv_check.py \
+    --weights <dir with config.json, index and the layer's shards> --layer 0 --out qwen4_gdn.json
 ```
 
 CUDA tests skip without a GPU. The vLLM agreement test skips without vLLM
