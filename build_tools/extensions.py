@@ -281,6 +281,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # Kimi-K3.1 operator trace deterministic GPU row fingerprint (RFC #924 item 06).
+            cuda_sources.append("csrc/cuda/utils/k31_row_fingerprint.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
