@@ -65,6 +65,7 @@ probe() {  # name mode [probe flags...]
   PORT=$((PORT + 1))
 }
 probe native native --tput "$TPUT" --update
+probe native-repeat native --update   # run-to-run noise floor of native SGLang
 probe passthrough passthrough --tput "$TPUT" --update
 probe strict-graph strict --tput "$TPUT" --update --readback "$RUN/readback-strict-graph"
 # capture servers record every seam call: no throughput run there (its I/O would

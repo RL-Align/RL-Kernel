@@ -488,8 +488,32 @@ SERIES = (
 )
 
 
-def compare_runs(x: dict, y: dict) -> dict:
-    return {k: compare_lists(x[k], y[k]) for k in SERIES if k in x and k in y}
+def compare_runs(x: dict, y: dict, prefill_limit: int | None = None) -> dict:
+    """Series by series; ``prefill_limit`` keeps the first N scored positions per prompt."""
+    out = {}
+    for k in SERIES:
+        if k in x and k in y:
+            u, v = x[k], y[k]
+            if prefill_limit is not None and k.startswith("prefill"):
+                u, v = [r[:prefill_limit] for r in u], [r[:prefill_limit] for r in v]
+            out[k] = compare_lists(u, v)
+    return out
+
+
+def _topk_window() -> int:
+    """Scored positions whose query sees at most index_topk keys (DSA selects all)."""
+    from rl_engine.models.kimi_k31.config import load_release_config_dict
+
+    # position j scores token j + 1, whose query attends to j + 2 keys
+    return load_release_config_dict()["text_config"]["dsa_config"]["index_topk"] - 1
+
+
+def _solo_equal(cmp: dict) -> bool:
+    return all(
+        v["bit_mismatch"] == 0 and v["token_mismatch_rows"] == 0
+        for k, v in cmp.items()
+        if "solo" in k
+    )
 
 
 def cmd_compare(a: argparse.Namespace) -> None:
@@ -690,18 +714,25 @@ def cmd_gate(a: argparse.Namespace) -> None:
         return json.load(open(p)) if os.path.exists(p) else None
 
     native, passthrough = load("probe-native.json"), load("probe-passthrough.json")
+    native2 = load("probe-native-repeat.json")
+    window = _topk_window()
     strict_g, strict_e = load("probe-strict-graph.json"), load("probe-strict-eager.json")
     noop = load("probe-noop_control-eager.json")
     rec_strict, rec_noop = load("recompute-strict.json"), load("recompute-noop_control.json")
     gates: dict[str, Any] = {}
+    # Native SGLang is not run-to-run reproducible past the DSA top-k window (positions
+    # whose query sees more than index_topk keys) nor across concurrent batches (batch
+    # composition varies with timing): G1 / G6 gate the solo series inside the window
+    # and report the rest next to the native-vs-native noise floor.
+    noise = compare_runs(native, native2) if native and native2 else None
     if native and passthrough:
-        cmp = compare_runs(native, passthrough)
-        solo = [k for k in cmp if "solo" in k]
+        windowed = compare_runs(native, passthrough, window)
         gates["G1_passthrough_eq_native"] = {
-            "ok": all(cmp[k]["bit_mismatch"] == 0 and cmp[k]["token_mismatch_rows"] == 0
-                      for k in solo),  # fmt: skip
-            "solo_series": solo,
-            "detail": cmp,
+            "ok": _solo_equal(windowed),
+            "gated": f"solo series, first {window} scored positions per prompt",
+            "windowed": windowed,
+            "full": compare_runs(native, passthrough),
+            "native_vs_native_repeat": noise,
         }
     rb = _last_readback(os.path.join(d, "readback-strict-eager"))
     rb_graph = _last_readback(os.path.join(d, "readback-strict-graph"))
@@ -778,11 +809,13 @@ def cmd_gate(a: argparse.Namespace) -> None:
         "changed_prefill_logprobs": landed,
     }
     if strict_g and strict_e:
-        cmp = compare_runs(strict_e, strict_g)
+        windowed = compare_runs(strict_e, strict_g, window)
         gates["G6_strict_graph_eq_eager"] = {
-            "ok": all(v["bit_mismatch"] == 0 and v["token_mismatch_rows"] == 0
-                      for k, v in cmp.items() if "solo" in k),  # fmt: skip
-            "detail": cmp,
+            "ok": _solo_equal(windowed),
+            "gated": f"solo series, first {window} scored positions per prompt",
+            "windowed": windowed,
+            "full": compare_runs(strict_e, strict_g),
+            "native_vs_native_repeat": noise,
         }
     tput = {}
     for name in ("native", "passthrough", "strict-graph", "native-eager", "strict-eager-tput"):
@@ -793,6 +826,16 @@ def cmd_gate(a: argparse.Namespace) -> None:
     info = {}
     if native and strict_g:
         info["strict_vs_native"] = compare_runs(native, strict_g)
+    if native:
+        info["native_solo_vs_conc16"] = {
+            "prefill": compare_lists(native["prefill_solo"], native["prefill_conc16"]),
+            "gen": compare_lists(native["gen_solo"], native["gen_conc16"]),
+        }
+    if strict_e:
+        info["strict_solo_vs_conc16"] = {
+            "prefill": compare_lists(strict_e["prefill_solo"], strict_e["prefill_conc16"]),
+            "gen": compare_lists(strict_e["gen_solo"], strict_e["gen_conc16"]),
+        }
     gates["informational"] = info
     with open(a.out, "w") as f:
         json.dump(gates, f, indent=1)

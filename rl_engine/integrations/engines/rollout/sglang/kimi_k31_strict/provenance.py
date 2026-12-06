@@ -98,6 +98,8 @@ def versions() -> dict[str, Any]:
         "rl_kernel": {
             "path": os.path.dirname(os.path.abspath(rl_engine.__file__)),
             "git": _git(os.path.dirname(os.path.abspath(rl_engine.__file__))),
+            # set by launchers that serve a frozen copy of a commit (no .git in the copy)
+            "source_commit": os.environ.get("RL_KERNEL_SOURCE_COMMIT"),
         },
     }
     return record
