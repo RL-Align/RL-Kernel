@@ -164,6 +164,18 @@ def test_cpu_golden(profile, dtype):
     assert p["profile"] == profile and p["fallback"] is False
 
 
+@pytest.mark.parametrize("profile,dtype", [("fp8", torch.float8_e4m3fn), ("bf16", torch.bfloat16)])
+def test_paged_strided_elements(profile, dtype):
+    gen = torch.Generator().manual_seed(22)
+    q = torch.randn(2, 4, 128, generator=gen).to(dtype)
+    backing = torch.randn(3, 16, 1, 256, generator=gen).to(dtype)
+    cache = backing[..., ::2]
+    assert cache.stride(-1) == 2
+    metadata = ints([[2, 0], [1, -1]]), ints([19, 4]), ints([0, 1]), ints([19, 3])
+    expected = qsa_indexer_score_paged(q, cache.contiguous(), *metadata, profile=profile)
+    assert_fp32_bits_equal(qsa_indexer_score_paged(q, cache, *metadata, profile=profile), expected)
+
+
 def packed_args():
     return [
         torch.ones(2, 4, 128, dtype=torch.bfloat16),

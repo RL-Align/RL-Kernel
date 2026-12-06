@@ -246,8 +246,8 @@ def _paged_width(q, k, pages, counts, seq, vis, width, profile, validate) -> int
     _check_inputs(q, k, vis, profile, width, validate)
     if k.ndim != 4 or k.shape[2:] != (1, 128) or k.shape[1] < 1:
         raise ValueError("k_cache must have shape [pages, positive page_size, 1, 128]")
-    if k.stride(-1) != 1 or k.stride(0) < 0 or k.stride(1) < 0:
-        raise ValueError("k_cache requires unit last stride and nonnegative page and block strides")
+    if k.stride(0) < 0 or k.stride(1) < 0 or k.stride(-1) < 0:
+        raise ValueError("k_cache requires nonnegative page, block, and element strides")
     if pages.ndim != 2:
         raise ValueError("page_table must have shape [num_seqs, max_pages]")
     _tensor(pages, "page_table", tuple(pages.shape), torch.int32, q.device)
@@ -306,20 +306,18 @@ def _sum_heads(dots: Tensor) -> Tensor:
     return torch.where(score.isnan(), float("nan"), score)
 
 
-def _score(q, keys, vis, width, key_indices):
+def _score(q, num_keys, vis, width, select_keys):
     out = torch.full((len(q), width), -torch.inf, device=q.device, dtype=torch.float32)
-    if not out.numel() or not keys.numel():
+    if not out.numel() or not num_keys:
         return out
     qf = q.float()
-    kf = keys.reshape(-1, 128).float()
     # Bound the temporary [rows, columns, heads, dim] product for long prefill.
     for c in range(0, width, 8192):
         cols = torch.arange(c, min(c + 8192, width), device=q.device)
         rows_per_tile = max(1, 65536 // len(cols))
         for i in range(0, len(q), rows_per_tile):
             rows = slice(i, min(i + rows_per_tile, len(q)))
-            indices = key_indices(rows, cols)
-            selected = kf[indices.clamp(0, len(kf) - 1)]
+            selected = select_keys(rows, cols)
             result = _sum_heads(pairwise_binary_tree_128(qf[rows, None], selected.unsqueeze(-2)))
             out[rows, c : c + len(cols)] = result.masked_fill(cols >= vis[rows, None], -torch.inf)
     return out
@@ -349,9 +347,14 @@ def qsa_indexer_score_packed(
     )
     seq = _packed_seq(query_cu_seqlens, len(q))
     starts = key_block_cu_seqlens[seq]
-    return _score(
-        q, k_compressed, visible_blocks, width, lambda rows, cols: starts[rows, None] + cols
-    )
+    keys = k_compressed.view(-1, 128)
+    if width and len(q):
+        keys = keys.float()
+
+    def select_keys(rows, cols):
+        return keys[(starts[rows, None] + cols).clamp(0, len(keys) - 1)]
+
+    return _score(q, len(keys), visible_blocks, width, select_keys)
 
 
 @torch.no_grad()
@@ -382,12 +385,17 @@ def qsa_indexer_score_paged(
     if page_table.shape[1] == 0:
         return q.new_full((len(q), width), -torch.inf, dtype=torch.float32)
 
-    def indices(rows, cols):
+    # Byte indexing also works on backends without advanced indexing for E4M3FN.
+    keys = k_cache[:, :, 0, :]
+    if keys.dtype == torch.float8_e4m3fn:
+        keys = keys.view(torch.uint8)
+
+    def select_keys(rows, cols):
         slots = (cols // page_size).clamp_max(page_table.shape[1] - 1)
         physical = page_table[token_to_seq[rows, None].long(), slots].long()
-        return physical * page_size + cols % page_size
+        return keys[physical.clamp(0, len(keys) - 1), cols % page_size].view(q.dtype)
 
-    return _score(q, k_cache, visible_blocks, width, indices)
+    return _score(q, len(keys), visible_blocks, width, select_keys)
 
 
 class QsaIndexerScoreOp:

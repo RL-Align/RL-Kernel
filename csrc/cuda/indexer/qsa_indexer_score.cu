@@ -50,12 +50,28 @@ struct Paged {
   }
 };
 
+struct StridedPaged : Paged {
+  int64_t elem_stride;
+};
+
 // A view can start at an odd offset, and padding can change alignment from block to block.
-template <typename T>
-__device__ __forceinline__ float4 load_key(const T* ptr) {
+template <typename T, typename Layout>
+__device__ __forceinline__ float4 load_key(const T* keys, const Layout& layout,
+                                           int seq, int b, int lane) {
+  const T* ptr = keys + layout.offset(seq, b) + lane * 4;
   if (uintptr_t(ptr) % (4 * sizeof(T)) == 0) return qsa::load_four(ptr);
   return make_float4(qsa::decode(ptr[0]), qsa::decode(ptr[1]),
                      qsa::decode(ptr[2]), qsa::decode(ptr[3]));
+}
+
+template <typename T>
+__device__ __forceinline__ float4 load_key(const T* keys, const StridedPaged& layout,
+                                           int seq, int b, int lane) {
+  const T* block = keys + layout.offset(seq, b);
+  const int d = lane * 4;
+  const int64_t stride = layout.elem_stride;
+  return make_float4(qsa::decode(block[d * stride]), qsa::decode(block[(d + 1) * stride]),
+                     qsa::decode(block[(d + 2) * stride]), qsa::decode(block[(d + 3) * stride]));
 }
 
 constexpr int kWarps = 4, kColumns = 16;
@@ -80,7 +96,7 @@ __global__ void score_tiled(const T* q, const T* keys, Layout layout, const int*
   const int64_t base = int64_t(blockIdx.x) * kColumns;
   const int tile_width = min(int64_t(kColumns), width - base);
   for (int i = warp; i < kColumns && base + i < count; i += kWarps)
-    tile[i][lane] = load_key(keys + layout.offset(shared_seq, base + i) + lane * 4);
+    tile[i][lane] = load_key(keys, layout, shared_seq, base + i, lane);
   __syncthreads();
   if (row < rows) {
     for (int i = 0; i < tile_width; ++i) {
@@ -88,7 +104,7 @@ __global__ void score_tiled(const T* q, const T* keys, Layout layout, const int*
       if (base + i < visible[row]) {
         // Request boundaries and interleaved paged rows may split a CTA.
         float4 key = seq == shared_seq ? tile[i][lane] :
-            load_key(keys + layout.offset(seq, base + i) + lane * 4);
+            load_key(keys, layout, seq, base + i, lane);
         s = qsa::score(query, key);
       }
       if (lane == 0) logits[row * width + base + i] = s;
@@ -109,7 +125,7 @@ __global__ void score_decode(const T* q, const T* keys, Layout layout, const int
 #pragma unroll
     for (int h = 0; h < 4; ++h)
       query[h] = qsa::load_four(q + (int64_t(row) * 4 + h) * 128 + lane * 4);
-    float4 key = load_key(keys + layout.offset(layout.sequence(row), b) + lane * 4);
+    float4 key = load_key(keys, layout, layout.sequence(row), b, lane);
     s = qsa::score(query, key);
   }
   if (lane == 0) logits[row * width + b] = s;
@@ -233,11 +249,13 @@ at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, a
               seq.dim() == 1 && seq.size(0) == q.size(0), "invalid QSA paged metadata");
   TORCH_CHECK(k_cache.device() == q.device() && k_cache.scalar_type() == q.scalar_type(),
               "k_cache must match the query device and dtype");
-  TORCH_CHECK_VALUE(k_cache.stride(-1) == 1 && k_cache.stride(0) >= 0 && k_cache.stride(1) >= 0,
-                    "k_cache requires unit last stride and nonnegative page and block strides");
+  const int64_t elem_stride = k_cache.stride(3);
+  TORCH_CHECK_VALUE(k_cache.stride(0) >= 0 && k_cache.stride(1) >= 0 && elem_stride >= 0,
+                    "k_cache requires nonnegative page, block, and element strides");
   Paged layout{pages.data_ptr<int>(), counts.data_ptr<int>(), seq.data_ptr<int>(),
                pages.size(1), k_cache.size(1), k_cache.stride(0), k_cache.stride(1)};
-  return launch(q, k_cache, layout, vis, width);
+  if (elem_stride == 1) return launch(q, k_cache, layout, vis, width);
+  return launch(q, k_cache, StridedPaged{layout, elem_stride}, vis, width);
 }
 
 std::vector<at::Tensor> qsa_compress_mean4(at::Tensor raw, at::Tensor cu, at::Tensor pos,

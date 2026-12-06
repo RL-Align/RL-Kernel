@@ -133,16 +133,27 @@ def test_layouts_batch_reorder_and_width(page_size, profile, dtype):
 
 
 @pytest.mark.parametrize("profile,dtype", PROFILES)
-def test_paged_strided_decode(profile, dtype, record_property):
+@pytest.mark.parametrize("elem_stride", [1, 2])
+def test_paged_strided_decode(profile, dtype, elem_stride, record_property):
     q, keys, _, _, vis = inputs(1, 32, dtype)
-    # Pad each page and each block. The sliced offset also misaligns some vector loads.
-    cache = keys.new_zeros(8192, 17, 1, 129)[:, :16, :, 1:]
+    if elem_stride == 1:
+        # Pad each page and each block and misalign some vector loads.
+        cache = keys.new_zeros(8192, 17, 1, 129)[:, :16, :, 1:]
+    else:
+        cache = keys.new_zeros(8192, 16, 1, 256)[..., ::2]
     assert cache.shape == (8192, 16, 1, 128) and not cache.is_contiguous()
+    assert cache.stride(-1) == elem_stride
     cache[-1].copy_(keys[:16])
     cache[3].copy_(keys[16:])
     metadata = meta([[8191, 3]]), meta([32]), meta([0]), vis
     kwargs = dict(profile=profile, logits_width=32, validate=False)
+    # The golden needs FP32 reduction temporaries only for the scored tile.
+    torch.cuda.reset_peak_memory_stats()
+    baseline = torch.cuda.memory_allocated()
     expected = qsa_indexer_score_paged(q, cache, *metadata, profile=profile)
+    golden_extra = torch.cuda.max_memory_allocated() - baseline
+    record_property("golden_peak_extra_bytes", golden_extra)
+    assert golden_extra <= 1024 * 1024
     contiguous = qsa_indexer_score_paged_cuda(q, cache.contiguous(), *metadata, **kwargs)
     assert_fp32_bits_equal(contiguous, expected)
 
@@ -166,21 +177,16 @@ def test_paged_strided_decode(profile, dtype, record_property):
     assert_fp32_bits_equal(captured, qsa_indexer_score_paged(q, cache, *metadata, profile=profile))
 
 
-@pytest.mark.parametrize("validate", [True, False])
-def test_paged_rejects_strided_head(validate):
-    q, keys, _, _, vis = inputs(1, 1, torch.bfloat16)
-    cache = keys.new_empty(1, 16, 1, 256)[..., ::2]
-    args = q, cache, meta([[0]]), meta([1]), meta([0]), vis
-    for score in (qsa_indexer_score_paged_cuda, qsa_indexer_score_paged):
-        with pytest.raises(ValueError, match="k_cache requires unit last stride"):
-            score(*args, logits_width=1, validate=validate)
-
-
 @pytest.mark.parametrize("profile,dtype", PROFILES)
-def test_graph_snapshots(profile, dtype):
+@pytest.mark.parametrize("elem_stride", [0, 1, 2])
+def test_graph_snapshots(profile, dtype, elem_stride):
     q, k, _, _, _ = inputs(7, 48, dtype)
-    cache = k.new_empty(3, 17, 1, 129)[:, :16, :, 1:]
-    cache.copy_(k.reshape(3, 16, 1, 128))
+    if elem_stride == 0:
+        cache = k[..., :1].reshape(3, 16, 1, 1).expand(-1, -1, -1, 128)
+    else:
+        cache = k.new_empty(3, 17, 1, 128 * elem_stride + 1)[:, :16, :, 1::elem_stride]
+        cache.copy_(k.reshape(3, 16, 1, 128))
+    assert cache.stride(-1) == elem_stride
     pages, counts, seq, vis = (
         meta([[2], [0]]),
         meta([8, 12]),
