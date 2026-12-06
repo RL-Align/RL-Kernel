@@ -44,6 +44,11 @@ from torch.autograd.function import once_differentiable
 
 BLOCK_T = 64
 BLOCK_C = 128
+# Forward tile width and warps. Each output element is computed on its own, so
+# these do not change any bit; 32 channels x 8 warps measured fastest on B200 at
+# Qwen4 widths (RFC #923 QW4-14: 4096 x 8192 BF16, 0.24 -> 0.15 ms).
+FWD_BLOCK_C = 32
+FWD_NUM_WARPS = 8
 _TL_DTYPES = {torch.float32: tl.float32, torch.bfloat16: tl.bfloat16, torch.float16: tl.float16}
 
 
@@ -505,7 +510,7 @@ class CausalConv1dSequenceFunction(torch.autograd.Function):
         grid_c = triton.cdiv(channels, BLOCK_C)
         common = (x.stride(0), conv_state.stride(0), conv_state.stride(1), channels)
         if tiles.shape[0] and channels:
-            _causal_conv1d_fwd_kernel[(tiles.shape[0], grid_c)](
+            _causal_conv1d_fwd_kernel[(tiles.shape[0], triton.cdiv(channels, FWD_BLOCK_C))](
                 x,
                 conv_state,
                 weight,
@@ -518,7 +523,8 @@ class CausalConv1dSequenceFunction(torch.autograd.Function):
                 HAS_BIAS=bias is not None,
                 SILU=silu,
                 BT=BLOCK_T,
-                BC=BLOCK_C,
+                BC=FWD_BLOCK_C,
+                num_warps=FWD_NUM_WARPS,
                 enable_fp_fusion=False,
                 **meta,
             )
