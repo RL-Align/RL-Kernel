@@ -1182,6 +1182,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_fixture_checksum_u64",
         &k31_fixture_checksum_u64,
         "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
+#endif
 #if !defined(USE_ROCM)
     // Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
     m.def(
@@ -1199,6 +1200,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_parallel_schedule_diff",
         &k31_parallel_schedule_diff,
         "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
+#endif
 #if !defined(USE_ROCM)
     // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
     m.def(
