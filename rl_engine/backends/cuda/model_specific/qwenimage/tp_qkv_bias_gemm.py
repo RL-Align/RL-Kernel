@@ -160,7 +160,11 @@ class QwenImageTPQKVBiasGemmCudaOp:
         if not torch.is_grad_enabled():
             return _C.qwenimage_det_linear_forward(x, weight, bias, 0, False)[0]
         session = active_session()
-        ordered = self.tp_world > 1 and x.requires_grad and session is not None
+        ordered = self.tp_world > 1 and x.requires_grad
+        if ordered and session is None:
+            raise RuntimeError(
+                "distributed QKV input gradients require a canonical backward session"
+            )
         previous = session.collective_tails.get(self.collective) if ordered else None
         output = _TPQKV.apply(
             x,
