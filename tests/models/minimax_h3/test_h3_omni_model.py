@@ -168,6 +168,32 @@ def _equal(a, b):
             assert a[k] == b[k], k
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_many_digests_at_once_are_the_single_ones(device):
+    """``tensor_digests`` moves the tensors in one buffer and hashes on threads: same digests."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    g = torch.Generator().manual_seed(0)
+    tensors = [
+        torch.randn(64, 37, generator=g).to(torch.bfloat16),
+        torch.randn(5, 64, generator=g).to(torch.bfloat16),
+        torch.randn(7, 9, generator=g),  # another dtype, between two of the first
+        torch.randn(6, 8, generator=g).to(torch.bfloat16).t(),  # not contiguous
+        torch.randn(4, 6, generator=g).to(torch.bfloat16)[:, 1::2],
+        torch.empty(0, 3, dtype=torch.bfloat16),
+        torch.full((3,), float("nan"), dtype=torch.bfloat16),
+        torch.tensor([-0.0, 0.0], dtype=torch.bfloat16),
+        torch.arange(11),
+    ]
+    tensors = [t.to(device) for t in tensors] + [
+        torch.randn(3, 3, generator=g)
+    ]  # one stays on the CPU
+    want = [om.tensor_digest(t) for t in tensors]
+    assert om.tensor_digests(tensors) == want
+    assert om.tensor_digests(tensors[:1]) == want[:1] and om.tensor_digests([]) == []
+    assert len(set(want)) == len(want)
+
+
 class TestConversion:
     @pytest.mark.parametrize("pad", [0, 5])
     def test_single_request_gives_the_diffusers_inputs_back(self, pad):

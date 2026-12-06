@@ -59,6 +59,7 @@ from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as p
 from rl_engine.integrations.engines.rollout.vllm.h3_omni_model import (
     sdpa_backends_enabled,
     tensor_digest,
+    tensor_digests,
     torch_default_sdpa,
 )
 from rl_engine.ops.norm.reproducible import clip_grad_norm_exact_
@@ -695,10 +696,13 @@ class H3GridActor:
         digests = self.digests()
         if cut is not None:  # the cut tensors' digests; the refiner's are the held ones
             digests = {k: v for k, v in digests.items() if k.startswith("refiner.")}
-            for index, by_target in enumerate(shards):
-                for target, parts in by_target.items():
-                    for part, t in parts.items():
-                        digests[f"{index}.{target}.{part}"] = tensor_digest(t)
+            named = {
+                f"{index}.{target}.{part}": t
+                for index, by_target in enumerate(shards)
+                for target, parts in by_target.items()
+                for part, t in parts.items()
+            }
+            digests.update(zip(named, tensor_digests(list(named.values()))))
         tp, tp_rank = (self.grid.tp, self.grid.tp_rank) if cut is None else cut
         state: dict[str, Any] = {
             "tp": tp,
