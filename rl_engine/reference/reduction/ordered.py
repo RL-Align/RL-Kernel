@@ -2,48 +2,15 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """PyTorch entry points for the ordered-reduction strategies in RFC #728."""
 
-from collections.abc import Callable
-
-import torch
 from torch import Tensor
 
 from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+from rl_engine.reference.reduction.order.column_fold_256 import _column_fold_256
+from rl_engine.reference.reduction.order.combiners import Combine, _prepare_operands, add, mul
 
-Combine = Callable[[Tensor, Tensor], Tensor]
-_SIGNED_STORAGE = {torch.uint16: torch.int16, torch.uint32: torch.int32, torch.uint64: torch.int64}
+__all__ = ["add", "mul", "reduce", "sum"]
 
-
-def _combine_prefix(left: Tensor, right: Tensor, combine: Combine) -> Tensor:
-    """Merge occupied pairs, carrying any unpaired left values into the next round."""
-    count = right.shape[-1]
-    merged = combine(left[..., :count], right)
-    if left.shape[-1] == count:
-        return merged
-    return torch.cat((merged, left[..., count:]), dim=-1)
-
-
-def _column_fold_256(rows: Tensor, combine: Combine) -> Tensor:
-    dtype = rows.dtype
-    # Same-width signed arithmetic preserves the low bits for unsigned add/mul,
-    # for which PyTorch lacks some device kernels.
-    if dtype in _SIGNED_STORAGE and (combine is torch.add or combine is torch.mul):
-        rows = rows.view(_SIGNED_STORAGE[dtype])
-    columns = rows[..., :256]
-    # Built-in operations seed each column. A custom function starts at its first leaf.
-    if combine is torch.add:
-        if rows.dtype == torch.bool:
-            combine = torch.logical_xor
-        columns = combine(torch.zeros_like(columns), columns)
-    elif combine is torch.mul:
-        columns = combine(torch.ones_like(columns), columns)
-
-    for offset in range(256, rows.shape[-1], 256):
-        columns = _combine_prefix(columns, rows[..., offset : offset + 256], combine)
-    for distance in (128, 64, 32, 16, 8, 4, 2, 1):
-        if columns.shape[-1] > distance:
-            columns = _combine_prefix(columns[..., :distance], columns[..., distance:], combine)
-    result = columns[..., 0]
-    return result.view(dtype) if rows.dtype != dtype else result
+_IMPLEMENTATIONS = {ReductionOrdering.COLUMN_FOLD_256: _column_fold_256}
 
 
 def reduce(
@@ -64,9 +31,14 @@ def reduce(
     rows = values.reshape(-1) if axis is None else values.movedim(axis, -1)
     if rows.shape[-1] == 0:
         raise ValueError("ordered reductions require a nonempty reduction axis")
-    if order is ReductionOrdering.COLUMN_FOLD_256:
-        return _column_fold_256(rows, combine_fn)
-    raise NotImplementedError(f"Missing PyTorch reduction for {order.value}")
+    implementation = _IMPLEMENTATIONS.get(order)
+    if implementation is None:
+        raise NotImplementedError(f"Missing PyTorch reduction for {order.value}")
+    operands, combine_fn = _prepare_operands(rows, combine_fn)
+    result = implementation(operands, combine_fn)
+    if operands.dtype != rows.dtype:
+        return result.view(rows.dtype)
+    return result
 
 
 def sum(
@@ -75,4 +47,4 @@ def sum(
     reduction_ordering: str | None = None,
 ) -> Tensor:
     """Sum using built-in addition. Cast the input before calling to change precision."""
-    return reduce(input, axis, torch.add, reduction_ordering)
+    return reduce(input, axis, add, reduction_ordering)

@@ -77,7 +77,7 @@ def test_cancellation_row(order, dtype, magnitude, bits):
 
 @pytest.mark.parametrize(
     ("combine", "expected"),
-    [(torch.add, [-1, 1, 0]), (torch.mul, [-6, -20, 0]), (torch.sub, [5, -9, 0])],
+    [(ordered.add, [-1, 1, 0]), (ordered.mul, [-6, -20, 0]), (torch.sub, [5, -9, 0])],
 )
 def test_nonempty_reduce(order, combine, expected):
     x = torch.tensor([[2, -3], [-4, 5], [0, 0]], dtype=torch.float32)
@@ -96,6 +96,9 @@ def test_column_order_and_tail():
     row = torch.zeros(513)
     row[::256] = torch.tensor([1e8, -1e8, 1])
     assert ordered.sum(row, reduction_ordering=order).item() == 1
+    negative_zeros = torch.full((513,), -0.0)
+    total = ordered.sum(negative_zeros, reduction_ordering=order)
+    assert torch.equal(total.view(torch.int32), negative_zeros[0].view(torch.int32))
     # Five occupied columns: ((13 - 5) - 3) - (2 - 4) = 7.
     assert ordered.reduce(torch.tensor([13, 2, 3, 4, 5]), 0, torch.sub, order).item() == 7
     for length in (5, 255, 257, 513):
@@ -106,14 +109,22 @@ def test_column_order_and_tail():
         )
 
 
-def test_column_seeds_and_scalar():
-    x = torch.tensor(-0.0)
+@pytest.mark.parametrize("bits", [-0x80000000, 0x7F800001], ids=["negative_zero", "signaling_nan"])
+def test_single_column_leaf_preserves_bits(bits):
+    x = torch.tensor(bits, dtype=torch.int32).view(torch.float32)
     order = "COLUMN_FOLD_256"
-    assert not ordered.sum(x, reduction_ordering=order).signbit()
-    assert ordered.reduce(x, -1, lambda a, b: a + b, order).signbit()
-    assert ordered.reduce(x, 0, torch.mul, order).signbit()
+    for result in (
+        ordered.sum(x, reduction_ordering=order),
+        ordered.reduce(x, 0, torch.add, order),
+        ordered.reduce(x, 0, torch.mul, order),
+        ordered.reduce(x, -1, lambda a, b: a + b, order),
+    ):
+        assert result.view(torch.int32).item() == bits
+
+
+def test_unknown_order():
     with pytest.raises(ValueError):
-        ordered.sum(x, reduction_ordering="UNKNOWN")
+        ordered.sum(torch.tensor(0.0), reduction_ordering="UNKNOWN")
 
 
 @pytest.mark.parametrize(("shape", "axis"), [((2, 0), -1), ((2, 0, 3), -2), ((0, 3), None)])

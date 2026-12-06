@@ -114,6 +114,12 @@ def test_single_leaf(order):
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
+def test_column_fold_negative_zero_across_blocks():
+    x = torch.full((1, 512), -0.0, dtype=torch.float32, device="cuda")
+    result = triton_rows(x, reduction_ordering="COLUMN_FOLD_256")
+    assert torch.equal(result.view(torch.int32), x[:, 0].view(torch.int32))
+
+
 def test_benchmark_row_shape(order):
     empty = torch.empty(3, 0, device="cuda")
     with pytest.raises(ValueError, match="positive power-of-two width"):

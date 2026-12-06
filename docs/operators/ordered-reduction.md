@@ -11,8 +11,9 @@ reduce(input, axis, combine_fn, reduction_ordering=None)
 
 The API reduces the selected axis in the input dtype. Negative axes count from the
 end and `axis=None` selects all elements in logical row-major order.
-`sum` passes its arguments to `reduce` with built-in addition. Triton's
-`ordered.add` and `ordered.mul` correspond to `torch.add` and `torch.mul`.
+`sum` passes its arguments to `reduce` with `ordered.add`. On either backend,
+use `ordered.reduce(x, -1, ordered.mul)` for a product. The PyTorch module
+exports `torch.add` and `torch.mul` directly as `ordered.add` and `ordered.mul`.
 
 Both entry points require a positive reduction-axis length. The caller handles
 logical empty rows and chooses the values for masked lanes. For example, a
@@ -32,18 +33,32 @@ In PyTorch, reducing shape `(2, 0)` on axis 1 raises `ValueError`. The caller
 handles those two empty rows. Shape `(0, 3)` on the same axis has zero output
 rows and returns an empty tensor of shape `(0,)`.
 
-## Adding a strategy
+## Column fold (`COLUMN_FOLD_256`)
 
-`COLUMN_FOLD_256` accumulates the values in each of 256 columns in input
-order. For example, a row of 513 terms gives column zero the indices 0, 256,
-and 512. The column totals are then combined at distances 128, 64, down to 1.
-Built-in addition starts each column at positive zero and multiplication at
-one. A custom function starts at its first occupied slot. Unpaired column
-totals carry forward. Padding in the caller's tile counts as input to the tree.
+`COLUMN_FOLD_256` uses the first input in each occupied column as its
+accumulator for every `combine_fn`. In a row of 513 values, column zero
+computes `combine_fn(combine_fn(x[0], x[256]), x[512])`. The column totals
+then merge at distances 128, 64, down to 1. Unpaired totals carry forward.
+A single input retains its exact bits, so summing `[-0.0]` returns `-0.0`.
+Padding in the caller's tile counts as input to the tree.
 Boolean addition wraps in one bit. Cast a mask to a wider integer before
 calling `sum` to count its true entries.
 
-Add each enum member alongside its PyTorch and Triton implementations.
+## Adding a strategy
+
+Each strategy decides which operands to pass to the supplied `combine_fn` and
+in what order. For example, an adjacent-pair tree reduces `[a, b, c]` as
+`combine_fn(combine_fn(a, b), c)`. A lone input is already its result.
+Use an explicit starting value when the algorithm being reproduced calls for one.
+
+Add the public member to `ReductionOrdering`. Put each strategy in a module
+of the same name under `rl_engine/backends/shared/triton/reduction/order/`
+and `rl_engine/reference/reduction/order/`, for example `column_fold_256.py`.
+Keep the built-in binary functions in each backend's `order/combiners.py`.
+Register each strategy in the public entry point, `reduction/ordered.py`.
+The PyTorch table uses the enum member as its key.
+The Triton table uses the member's string value and selects the function at
+compile time.
 Omitting the ordering currently selects the only implemented strategy.
 Task 5 will choose the release default after comparing all strategies.
 

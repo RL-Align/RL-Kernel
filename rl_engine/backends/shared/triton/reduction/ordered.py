@@ -2,87 +2,16 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Ordered reductions on a tile held by one Triton program."""
 
+import builtins
+
 import triton
 import triton.language as tl
 
-from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+from rl_engine.backends.shared.triton.reduction.order.column_fold_256 import _column_fold_256
+from rl_engine.backends.shared.triton.reduction.order.combiners import add, mul
+from rl_engine.contracts.operators import ordered_reduction as contract
 
-_COLUMN_FOLD_256: tl.constexpr = tl.constexpr(ReductionOrdering.COLUMN_FOLD_256.value)
-
-
-@triton.jit
-def add(left, right):
-    """Built-in addition, matching torch.add in the reference."""
-    return (left + right).to(left.dtype)
-
-
-@triton.jit
-def mul(left, right):
-    """Built-in multiplication, matching torch.mul in the reference."""
-    return (left * right).to(left.dtype)
-
-
-@triton.jit
-def _seed_columns(values, combine_fn: tl.constexpr):
-    if combine_fn == add:
-        return add(tl.full(values.shape, 0, values.dtype), values)
-    elif combine_fn == mul:
-        return mul(tl.full(values.shape, 1, values.dtype), values)
-    else:
-        return values
-
-
-@triton.jit
-def _fold_columns(rows, combine_fn: tl.constexpr):
-    ROWS: tl.constexpr = rows.shape[0]
-    WIDTH: tl.constexpr = rows.shape[1]
-    COLS: tl.constexpr = 256 if WIDTH > 256 else WIDTH
-    if WIDTH > 256:
-        BLOCKS: tl.constexpr = WIDTH // 256
-        blocks = tl.reshape(rows, (ROWS, BLOCKS, COLS))
-        block_indices = tl.full((ROWS, 1, COLS), 0, tl.int32)
-        first = tl.reshape(tl.gather(blocks, block_indices, 1), (ROWS, COLS))
-        columns = _seed_columns(first, combine_fn)
-        # Index the block dimension, keeping each value in its own column.
-        for block in range(1, BLOCKS):
-            terms = tl.reshape(tl.gather(blocks, block_indices + block, 1), (ROWS, COLS))
-            columns = combine_fn(columns, terms)
-    else:
-        columns = _seed_columns(rows, combine_fn)
-
-    # Split the first and second halves on every round: (0, 128), then (0, 64), ...
-    for stage in tl.static_range(8):
-        if COLS > (128 >> stage):
-            halves = tl.reshape(columns, (ROWS, 2, columns.shape[1] // 2))
-            left, right = tl.split(tl.permute(halves, (0, 2, 1)))
-            columns = combine_fn(left, right)
-    return tl.reshape(columns, (ROWS,))
-
-
-@triton.jit
-def _column_fold_256(input, axis: tl.constexpr, combine_fn: tl.constexpr):
-    if len(input.shape) == 0:
-        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
-        return _seed_columns(input, combine_fn)
-    elif axis is None:
-        rows = tl.reshape(input, (1, input.numel))
-        return tl.reshape(_fold_columns(rows, combine_fn), ())
-    else:
-        RANK: tl.constexpr = len(input.shape)
-        tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
-        DIM: tl.constexpr = (axis + RANK) % RANK
-        WIDTH: tl.constexpr = input.shape[DIM]
-        ROWS: tl.constexpr = input.numel // WIDTH
-        if DIM == RANK - 1:
-            rows = tl.reshape(input, (ROWS, WIDTH))
-        else:
-            # Collapse dimensions on either side of the axis before moving it last.
-            INNER: tl.constexpr = tl.block_type(input.dtype, input.shape[DIM + 1 :]).numel
-            tile = tl.reshape(input, (ROWS // INNER, WIDTH, INNER))
-            rows = tl.reshape(tl.permute(tile, (0, 2, 1)), (ROWS, WIDTH))
-        return tl.reshape(
-            _fold_columns(rows, combine_fn), input.shape[:DIM] + input.shape[DIM + 1 :]
-        )
+__all__ = ["add", "mul", "reduce", "sum"]
 
 
 @triton.jit
@@ -93,10 +22,16 @@ def reduce(
     reduction_ordering: tl.constexpr = None,
 ):
     """Reduce a prepared tile along the selected axis."""
-    if reduction_ordering is None or reduction_ordering == _COLUMN_FOLD_256:
-        return _column_fold_256(input, axis, combine_fn)
-    else:
-        tl.static_assert(False, "unknown reduction_ordering")
+    order: tl.constexpr = (
+        contract.ReductionOrdering.COLUMN_FOLD_256.value
+        if reduction_ordering is None
+        else reduction_ordering
+    )
+    # Referencing each JIT function here lets Triton track changes to its implementation.
+    implementations: tl.constexpr = builtins.dict(COLUMN_FOLD_256=_column_fold_256)
+    implementation: tl.constexpr = implementations.get(tl.constexpr(order).value)
+    tl.static_assert(implementation is not None, "unknown reduction_ordering")
+    return implementation(input, axis, combine_fn)
 
 
 @triton.jit
