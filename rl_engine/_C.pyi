@@ -793,3 +793,35 @@ def k31_fixture_synth_mxfp4(
     col_offset: int,
 ) -> list[torch.Tensor]: ...
 def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
+def k31_kda_state_scatter(
+    src_recurrent: torch.Tensor,
+    src_conv: torch.Tensor,
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_kda_state_gather(
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+    out_recurrent: torch.Tensor,
+    out_conv: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_scatter(
+    src_kv: torch.Tensor,
+    src_idx_k: torch.Tensor,
+    src_idx_s: torch.Tensor,
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_gather(
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+    out_kv: torch.Tensor,
+    out_idx_k: torch.Tensor,
+    out_idx_s: torch.Tensor,
+) -> None: ...
