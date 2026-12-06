@@ -1,0 +1,392 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""RL-Kernel strict operators behind the signatures of Miles' Kimi-K3.1 Megatron functions.
+
+Each factory returns a drop-in for one Miles function (same arguments, same return shape)
+that runs the RL-Kernel strict kernel and records the visit in a
+:class:`~.readback.Readback`. Nothing silently falls back: an input the strict kernel does
+not support raises (``mode == "strict"``). Miles' arithmetic is *not* reproduced bit for
+bit; the strict arm replaces it with one pinned RL-Kernel contract that the rollout
+binding (item 40) must select too.
+
+=====================  =============================================  ======================
+Miles function         RL-Kernel operator                             PR
+=====================  =============================================  ======================
+``situ_and_mul``       ``rl_engine.ops.activation.situ_glu``          #931 (item 23)
+``attn_res_aggregate`` ``rl_engine.ops.norm.attn_res.attn_res_mix``   #935 (item 24)
+``kda_recurrence``     ``rl_engine.ops.linear_attn.kda.kda_recurrent`` #930 (items 11-13)
+DSA ``topk_fn``        ``rl_engine.ops.attention.dsa_topk``           #932 (item 16)
+``KimiRMSNorm`` / TE   ``_C.rmsnorm_forward`` + fixed-order dW        main
+``compute_log_probs``  ``CudaVocabParallelLogprobOp`` (WS2)           main (item 26 reuse)
+=====================  =============================================  ======================
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import torch
+
+from rl_engine.integrations.common import kimi_k31_strict_env as env_contract
+
+from .readback import Readback
+
+
+class StrictBindingError(RuntimeError):
+    """A strict Kimi-K3.1 operator was asked for something it does not support."""
+
+
+def _profile(op: str, backend: str) -> str | None:
+    return env_contract.PROFILES.get((op, backend))
+
+
+# --------------------------------------------------------------------------- SiTU-GLU
+def make_situ_and_mul(backend: str, readback: Readback) -> Callable[..., torch.Tensor]:
+    """``situ_and_mul(x, beta=4.0, linear_beta=25.0)`` on the strict SiTU-GLU kernel."""
+    from rl_engine.ops.activation.situ_glu import situ_glu
+
+    profile = _profile("situ_glu", backend)
+
+    def situ_and_mul(x: torch.Tensor, beta: float = 4.0, linear_beta: float = 25.0) -> torch.Tensor:
+        if x.numel() == 0:
+            # an expert with no routed tokens: the empty result is exact either way
+            return x.new_empty(*x.shape[:-1], x.shape[-1] // 2) + x.sum() * 0
+        out = situ_glu(x.contiguous(), beta=beta, linear_beta=linear_beta, impl=backend)
+        readback.visit("situ_glu", backend, profile)
+        return out
+
+    situ_and_mul._rlk_strict = backend  # type: ignore[attr-defined]
+    return situ_and_mul
+
+
+# --------------------------------------------------------------------------- AttnRes
+def make_attn_res_aggregate(backend: str, readback: Readback) -> Callable[..., torch.Tensor]:
+    """``attn_res_aggregate(prefix_sum, block_residual, score_proj, score_norm, output_norm)``.
+
+    Miles shapes: ``prefix_sum [S, B, H]``, ``block_residual [S, B, k, H]``; the mix runs on
+    ``[S*B, H]`` / ``[S*B, k, H]`` and ``output_norm`` (TENorm or Identity) is applied after,
+    as in Miles.
+    """
+    from rl_engine.contracts.operators.attn_res import AttnResContract
+    from rl_engine.ops.norm.attn_res import attn_res_mix
+
+    profile = _profile("attn_res", backend)
+    contracts: dict[tuple[int, float], AttnResContract] = {}
+
+    def attn_res_aggregate(
+        prefix_sum: torch.Tensor,
+        block_residual: torch.Tensor,
+        score_proj: Any,
+        score_norm: Any,
+        output_norm: Any,
+    ) -> torch.Tensor:
+        hidden = prefix_sum.shape[-1]
+        k = block_residual.shape[-2]
+        if k == 0:
+            raise StrictBindingError("attn_res_aggregate called with an empty block bank")
+        eps = float(score_norm.eps)
+        key = (hidden, eps)
+        contract = contracts.get(key)
+        if contract is None:
+            contract = contracts[key] = AttnResContract(hidden=hidden, eps=eps)
+        lead = prefix_sum.shape[:-1]
+        mixed = attn_res_mix(
+            prefix_sum.reshape(-1, hidden).contiguous(),
+            block_residual.reshape(-1, k, hidden).contiguous(),
+            score_norm.weight.contiguous(),
+            score_proj.weight.reshape(hidden).contiguous(),
+            contract=contract,
+            impl=backend,
+        ).reshape(*lead, hidden)
+        readback.visit("attn_res", backend, profile)
+        return output_norm(mixed)
+
+    attn_res_aggregate._rlk_strict = backend  # type: ignore[attr-defined]
+    return attn_res_aggregate
+
+
+# --------------------------------------------------------------------------- KDA
+def make_kda_recurrence(backend: str, readback: Readback) -> Callable[..., torch.Tensor]:
+    """``kda_recurrence(q, k, v, beta_logits, decay, A_log, dt_bias, *, gate_lower_bound,
+    cu_seqlens, cp_context)`` on the strict KDA recurrence.
+
+    Miles feeds fla ``chunk_kda`` with ``use_qk_l2norm_in_kernel``, ``use_gate_in_kernel``,
+    ``safe_gate`` and ``lower_bound``; the strict contract is the same gate
+    (``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))``), L2 norm and sigmoid(beta), all
+    fused, on a token-serial recurrence. Context parallelism (KDA state hand-off, item 34)
+    is not bound: a CP context fails closed.
+    """
+    from rl_engine.contracts.operators.kda import KDAContract
+    from rl_engine.ops.linear_attn.kda import kda_profile, kda_recurrent
+
+    profile = kda_profile(backend)
+    contracts: dict[tuple[int, int, int, float], KDAContract] = {}
+
+    def kda_recurrence(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        beta_logits: torch.Tensor,
+        decay: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        *,
+        gate_lower_bound: float,
+        cu_seqlens: torch.Tensor | None,
+        cp_context: Any,
+    ) -> torch.Tensor:
+        if cp_context is not None:
+            raise StrictBindingError(
+                "strict KDA has no context-parallel state hand-off yet (RFC #924 item 34); "
+                "run the strict arm with CP=1"
+            )
+        if q.ndim != 4 or q.shape[0] != 1:
+            raise StrictBindingError(
+                f"strict KDA expects packed [1, T, H, K] inputs, got {tuple(q.shape)}"
+            )
+        _, tokens, heads, head_k = q.shape
+        head_v = v.shape[-1]
+        key = (heads, head_k, head_v, float(gate_lower_bound))
+        contract = contracts.get(key)
+        if contract is None:
+            contract = contracts[key] = KDAContract(
+                num_heads=heads,
+                num_v_heads=v.shape[2],
+                head_k_dim=head_k,
+                head_v_dim=head_v,
+                gate_mode="lower_bound_sigmoid",
+                lower_bound=float(gate_lower_bound),
+            )
+        if cu_seqlens is None:
+            cu = torch.tensor([0, tokens], dtype=torch.int32)
+        else:
+            bounds = [int(x) for x in cu_seqlens.tolist()]
+            if bounds[-1] < tokens:
+                # thd padding after the last sequence runs as its own segment; its rows are
+                # padding and never reach the loss
+                bounds.append(tokens)
+            cu = torch.tensor(bounds, dtype=torch.int32)
+        dtype = q.dtype
+        out = kda_recurrent(
+            q[0],
+            k[0],
+            v[0],
+            decay.reshape(tokens, v.shape[2], head_k).to(dtype),
+            beta_logits.reshape(tokens, v.shape[2]).to(dtype),
+            # exact widening; Miles keeps both FP32 already
+            A_log.float().reshape(-1),
+            dt_bias.float().reshape(-1),
+            cu,
+            contract=contract,
+            impl=backend,
+        )
+        readback.visit("kda", backend, profile)
+        return out.unsqueeze(0)
+
+    kda_recurrence._rlk_strict = backend  # type: ignore[attr-defined]
+    return kda_recurrence
+
+
+# --------------------------------------------------------------------------- DSA top-k
+def make_dsa_topk_fn(backend: str, readback: Readback) -> Callable[..., torch.Tensor]:
+    """Miles ``topk_fn(logits, topk, row_starts, row_ends)`` -> int32 column indices, -1 pad.
+
+    Miles' indices are columns of ``logits`` (global packed key positions), -1 where the score
+    is ``-inf``; the strict selection ranks ``[row_starts, row_ends)`` with the batch-invariant
+    ``stable_topk`` (ties: larger index wins) and maps its request-local indices back.
+    """
+    from rl_engine.contracts.operators.dsa_topk import DSATopKContract
+    from rl_engine.ops.attention.dsa_topk import dsa_topk_select
+
+    profile = _profile("dsa_topk", backend)
+    contracts: dict[int, DSATopKContract] = {}
+
+    def topk_fn(
+        logits: torch.Tensor,
+        topk: int,
+        row_starts: torch.Tensor | None = None,
+        row_ends: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if row_starts is None or row_ends is None:
+            raise StrictBindingError("strict DSA top-k needs explicit causal row ranges")
+        contract = contracts.get(topk)
+        if contract is None:
+            contract = contracts[topk] = DSATopKContract(top_k=int(topk))
+        lead = logits.shape[:-1]
+        scores = logits.reshape(-1, logits.shape[-1])
+        if scores.dtype != torch.float32:
+            raise StrictBindingError(f"strict DSA top-k ranks FP32 scores, got {scores.dtype}")
+        starts = row_starts.reshape(-1).to(torch.int32)
+        ends = row_ends.reshape(-1).to(torch.int32)
+        local = dsa_topk_select(
+            scores.contiguous(), starts, ends, contract=contract, impl=backend, check_ranges=False
+        )
+        valid = local >= 0
+        cols = torch.where(valid, local + starts.unsqueeze(1), torch.zeros_like(local))
+        picked = scores.gather(1, cols.long())
+        cols = cols.masked_fill(~valid | (picked == float("-inf")), -1).to(torch.int32)
+        readback.visit("dsa_topk", backend, profile)
+        return cols.reshape(*lead, topk)
+
+    topk_fn._rlk_strict = backend  # type: ignore[attr-defined]
+    return topk_fn
+
+
+# --------------------------------------------------------------------------- RMSNorm
+class _StrictRMSNorm(torch.autograd.Function):
+    """``y = x * rstd * w`` (FP32 math, one cast) on ``_C.rmsnorm_forward``; dW is the
+    fixed left fold of per-row partials, so it does not depend on batch composition."""
+
+    @staticmethod
+    def forward(ctx, x2d: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        from rl_engine.backends.extension import _C
+
+        y, rstd = _C.rmsnorm_forward(x2d, weight, float(eps))
+        ctx.save_for_backward(x2d, weight, rstd)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        from rl_engine.backends.extension import _C
+        from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
+
+        x2d, weight, rstd = ctx.saved_tensors
+        dy = dy.contiguous()
+        dx = _C.rmsnorm_backward_dx(dy, x2d, weight, rstd)
+        dw = None
+        if ctx.needs_input_grad[1]:
+            rows = dy.float() * x2d.float() * rstd.unsqueeze(-1)
+            dw = reduce_rows_fp32(rows).to(weight.dtype)
+        return dx, dw, None
+
+
+def strict_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    if not x.is_cuda:
+        raise StrictBindingError("strict RMSNorm runs on CUDA tensors")
+    hidden = x.shape[-1]
+    if weight.shape != (hidden,):
+        raise StrictBindingError(
+            f"strict RMSNorm weight must be [{hidden}], got {tuple(weight.shape)}"
+        )
+    y = _StrictRMSNorm.apply(x.reshape(-1, hidden).contiguous(), weight.contiguous(), eps)
+    return y.reshape(x.shape)
+
+
+def make_rms_norm_forward(backend: str, readback: Readback, *, te: bool) -> Callable[..., Any]:
+    """``forward(self, x)`` for Miles ``KimiRMSNorm`` (``te=False``) or TE ``RMSNorm``."""
+    profile = _profile("rmsnorm", backend)
+
+    def forward(
+        module: Any, hidden_states: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+        if args or kwargs:
+            raise StrictBindingError("strict RMSNorm takes no extra forward arguments")
+        if te and bool(getattr(module, "zero_centered_gamma", False)):
+            raise StrictBindingError("strict RMSNorm does not support zero-centered gamma")
+        eps = float(module.eps)
+        out = strict_rms_norm(hidden_states, module.weight, eps)
+        readback.visit("rmsnorm", backend, profile)
+        return out
+
+    forward._rlk_strict = backend  # type: ignore[attr-defined]
+    return forward
+
+
+# --------------------------------------------------------------------------- selected logp
+def make_compute_log_probs(
+    backend: str, readback: Readback, *, num_vocab_tiles: int
+) -> Callable[..., torch.Tensor]:
+    """``compute_log_probs(logits, tokens, process_group, ...)`` -> ``[R, 1]`` selected logp.
+
+    Miles calls it on the FP32 (temperature-scaled) response logits of each sample, vocab
+    sharded over the TP group. The strict path is the WS2 vocab-parallel selected-token
+    logprob: fixed ``num_vocab_tiles`` tile order, FP32 ``(max, sumexp)`` merge in global
+    shard order, owner-rank target gather, deterministic backward. It is recomputed from the
+    trainer's own logits, never copied from the rollout.
+    """
+    from rl_engine.backends.cuda.logprob.vocab_parallel_logp import CudaVocabParallelLogprobOp
+    from rl_engine.contracts.operators.logprob import (
+        LogprobContract,
+        LogprobDType,
+        LogprobRole,
+        MaskSpec,
+        ReductionSpec,
+        ShardingSpec,
+    )
+    from rl_engine.reference.logprob.vocab_parallel_logp import VocabParallelLogprobOp
+
+    op = CudaVocabParallelLogprobOp() if backend == "cuda" else VocabParallelLogprobOp()
+    profile = _profile("logp", backend)
+    dtypes = {
+        torch.bfloat16: LogprobDType.BF16,
+        torch.float16: LogprobDType.FP16,
+        torch.float32: LogprobDType.FP32,
+    }
+
+    def compute_log_probs(
+        logits: torch.Tensor,
+        tokens: torch.Tensor,
+        process_group: Any,
+        *,
+        true_on_policy_mode: bool = False,
+        vocab_size: int | None = None,
+        sampling_mask: torch.Tensor | None = None,
+        debug_unified_grad_fused_logprob: bool = False,
+    ) -> torch.Tensor:
+        del vocab_size, debug_unified_grad_fused_logprob
+        if true_on_policy_mode:
+            raise StrictBindingError("strict logp does not take --true-on-policy-mode")
+        if sampling_mask is not None:
+            raise StrictBindingError(
+                "strict logp has no validated sampling-mask (top-p/top-k replay) contract"
+            )
+        if logits.ndim != 2:
+            raise StrictBindingError(
+                f"strict logp expects [R, V_local] logits, got {tuple(logits.shape)}"
+            )
+        if process_group is None:
+            tp_rank, tp_world = 0, 1
+        else:
+            tp_rank, tp_world = int(process_group.rank()), int(process_group.size())
+        rows, local_vocab = logits.shape
+        padded = local_vocab * tp_world
+        contract = LogprobContract(
+            role=LogprobRole.TRAIN,
+            dtype=dtypes[logits.dtype],
+            mask=MaskSpec(num_tokens=rows, active_mask=(True,) * rows),
+            sharding=ShardingSpec(
+                tp_rank=tp_rank,
+                tp_world_size=tp_world,
+                vocab_shard_bounds=tuple(
+                    (r * local_vocab, (r + 1) * local_vocab) for r in range(tp_world)
+                ),
+                real_vocab_size=padded,
+                padded_vocab_size=padded,
+            ),
+            reduction=ReductionSpec(),
+        )
+        selected, _lse = op.apply(
+            logits,
+            tokens.reshape(-1).long(),
+            contract=contract,
+            tp_group=process_group if tp_world > 1 else None,
+            num_vocab_tiles=num_vocab_tiles,
+        )
+        readback.visit("logp", backend, profile)
+        return selected.unsqueeze(-1)
+
+    compute_log_probs._rlk_strict = backend  # type: ignore[attr-defined]
+    return compute_log_probs
+
+
+__all__ = [
+    "StrictBindingError",
+    "make_attn_res_aggregate",
+    "make_compute_log_probs",
+    "make_dsa_topk_fn",
+    "make_kda_recurrence",
+    "make_rms_norm_forward",
+    "make_situ_and_mul",
+    "strict_rms_norm",
+]

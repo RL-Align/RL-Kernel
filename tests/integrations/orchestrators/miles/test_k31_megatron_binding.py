@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""RFC #924 item 39: env contract, bootstrap and import-hook binding (CPU-only)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from rl_engine.integrations.common import kimi_k31_strict_env as env
+from rl_engine.integrations.orchestrators.miles.kimi_k31_megatron import binding, readback
+
+pytestmark = pytest.mark.unit
+
+BOOT = env.BOOTSTRAP_DIR / "sitecustomize.py"
+
+
+def _load_bootstrap_module():
+    spec = importlib.util.spec_from_file_location("_k31_sitecustomize_under_test", BOOT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    old = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(env.PREFIX)}
+    try:
+        spec.loader.exec_module(module)  # no variable set: installs nothing
+    finally:
+        os.environ.update(old)
+    return module
+
+
+# ------------------------------------------------------------------ env contract
+def test_defaults_are_native():
+    assert env.mode({}) == "off"
+    assert not env.strict_enabled({})
+    assert not env.requested({})
+    names = env.backend_names({})
+    assert names["arith"] == "v1" and names["overrides"] == []
+    assert {op: names[op] for op in env.OP_GROUPS} == env.ARITH_BACKENDS["v1"]
+
+
+def test_strict_switch_and_mode_agree():
+    assert env.mode({env.STRICT: "1"}) == "strict"
+    assert env.mode({env.STRICT: "1", env.MODE: "strict"}) == "strict"
+    assert env.mode({env.MODE: "audit"}) == "audit"
+    assert env.mode({env.MODE: "native"}) == "off"
+    with pytest.raises(ValueError, match="contradicts"):
+        env.mode({env.STRICT: "1", env.MODE: "audit"})
+    with pytest.raises(ValueError, match="needs"):
+        env.mode({env.MODE: "strict"})
+    with pytest.raises(ValueError):
+        env.strict_enabled({env.STRICT: "yes"})
+
+
+def test_overrides_are_recorded_and_validated():
+    names = env.backend_names({env.backend_env_var("kda"): "triton"})
+    assert names["kda"] == "triton" and names["overrides"] == ["kda=triton"]
+    # same value as the contract is not an override
+    assert env.backend_names({env.backend_env_var("kda"): "cuda"})["overrides"] == []
+    with pytest.raises(ValueError):
+        env.backend_names({env.backend_env_var("attn_res"): "triton"})
+    with pytest.raises(ValueError):
+        env.backend_env_var("router")
+
+
+def test_strict_launch_env_puts_bootstrap_first():
+    launch = env.strict_launch_env(readback="/x", base_pythonpath="/base")
+    assert launch[env.STRICT] == "1" and launch[env.MODE] == "strict"
+    assert launch[env.READBACK_DIR] == "/x"
+    paths = launch["PYTHONPATH"].split(os.pathsep)
+    assert paths[0] == str(env.BOOTSTRAP_DIR) and paths[-1] == "/base"
+    assert env.mode(launch) == "strict"
+    assert env.recorded({**launch, "OTHER": "1"}) == {
+        k: v for k, v in launch.items() if k.startswith(env.PREFIX)
+    }
+
+
+def test_every_backend_of_the_contract_has_a_profile():
+    for version, backends in env.ARITH_BACKENDS.items():
+        assert set(backends) == set(env.OP_GROUPS)
+        assert env.ARITH_PARAMS[version]["logp_num_vocab_tiles"] > 0
+        for op, name in backends.items():
+            assert name in env.ALLOWED_BACKENDS[op]
+            assert (op, name) in env.PROFILES
+
+
+# ------------------------------------------------------------------ bootstrap
+def test_bootstrap_mirrors_binding_targets_and_prefix():
+    module = _load_bootstrap_module()
+    assert module.PREFIX == env.PREFIX
+    assert module.STRICT_ENV == env.STRICT and module.MODE_ENV == env.MODE
+    assert tuple(module.BINDING_TARGETS) == binding.TARGETS
+    assert module.BINDING == binding.__name__
+
+
+def test_bootstrap_requested_only_by_the_contract_variables():
+    module = _load_bootstrap_module()
+    assert not module.requested({})
+    assert not module.requested({env.MODE: "off"})
+    assert module.requested({env.STRICT: "1"})
+    assert module.requested({env.MODE: "audit"})
+    assert module.requested({env.TRAIN_MODE: "passthrough"})
+
+
+def test_bootstrap_forwards_strict_env_into_ray_runtime_env(monkeypatch):
+    module = _load_bootstrap_module()
+    common = types.ModuleType("fake_common")
+    common.train_env_vars = lambda *a, **k: {"PYTHONPATH": "p"}
+    monkeypatch.setenv(env.STRICT, "1")
+    monkeypatch.setenv(env.READBACK_DIR, "/rb")
+    module.forward_strict_env(common)
+    module.forward_strict_env(common)  # idempotent
+    out = common.train_env_vars()
+    assert out == {"PYTHONPATH": "p", env.STRICT: "1", env.READBACK_DIR: "/rb"}
+
+
+def test_bootstrap_selects_sglang_package_only_when_present(tmp_path):
+    module = _load_bootstrap_module()
+    environ: dict[str, str] = {env.STRICT: "1"}
+    module.select_sglang_package(environ)
+    present = os.path.isfile(module._SGLANG_PACKAGE_INIT)
+    assert (module.SGLANG_PACKAGE_ENV in environ) == present
+    native: dict[str, str] = {}
+    module.select_sglang_package(native)
+    assert native == {}
+
+
+def _run_python(code: str, extra_env: dict[str, str]) -> subprocess.CompletedProcess:
+    root = str(env.RL_KERNEL_ROOT)
+    base = {k: v for k, v in os.environ.items() if not k.startswith(env.PREFIX)}
+    base["PYTHONPATH"] = os.pathsep.join([str(env.BOOTSTRAP_DIR), root])
+    base.update(extra_env)
+    return subprocess.run(
+        [sys.executable, "-c", code], env=base, capture_output=True, text=True, timeout=120
+    )
+
+
+def test_bootstrap_is_inert_without_variables():
+    code = (
+        "import sys; "
+        "print(any(type(f).__name__ == 'K31HookFinder' for f in sys.meta_path), "
+        "'torch' in sys.modules)"
+    )
+    proc = _run_python(code, {})
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == ["False", "False"]
+
+
+def test_bootstrap_hooks_a_target_module_at_import(tmp_path):
+    # a fake Miles package exposing the kimi_k3.ops seam
+    pkg = tmp_path / "miles_plugins" / "models" / "kimi_k3"
+    pkg.mkdir(parents=True)
+    for d in (tmp_path / "miles_plugins", tmp_path / "miles_plugins" / "models", pkg):
+        (d / "__init__.py").write_text("")
+    (pkg / "ops.py").write_text(
+        "def situ_and_mul(x, beta=4.0, linear_beta=25.0):\n    return 'native'\n"
+        "def attn_res_aggregate(*a):\n    return 'native'\n"
+        "class KimiRMSNorm:\n    def forward(self, x):\n        return 'native'\n"
+    )
+    code = (
+        "import sys; sys.path.insert(0, %r); "
+        "import miles_plugins.models.kimi_k3.ops as ops; "
+        "print(hasattr(ops.situ_and_mul, '_rlk_k31_native'), ops.situ_and_mul(1))"
+    ) % str(tmp_path)
+    proc = _run_python(code, {env.TRAIN_MODE: "passthrough"})
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1].split() == ["True", "native"]
+
+
+# ------------------------------------------------------------------ binding
+@pytest.fixture
+def fresh_state(monkeypatch, tmp_path):
+    for key in [k for k in os.environ if k.startswith(env.PREFIX)]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv(env.READBACK_DIR, str(tmp_path / "rb"))
+    binding.state.cache_clear()
+    yield tmp_path / "rb"
+    binding.state.cache_clear()
+
+
+def _fake(name: str, **attrs):
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+def test_passthrough_records_native_visits_and_keeps_results(monkeypatch, fresh_state):
+    monkeypatch.setenv(env.TRAIN_MODE, "passthrough")
+    linear_attn = _fake(binding.MILES_LINEAR_ATTN, kda_recurrence=lambda *a, **k: "kda-native")
+    model = _fake(binding.MILES_K3_MODEL, situ_and_mul=lambda x: "situ-native")
+    binding.on_import(binding.MILES_LINEAR_ATTN, linear_attn)
+    binding.on_import(binding.MILES_K3_MODEL, model)  # marks the process as K3.1
+    assert binding.k31_active()
+    assert linear_attn.kda_recurrence(1) == "kda-native"
+    assert model.situ_and_mul(1) == "situ-native"
+    snap = binding.state().readback.snapshot()
+    assert snap["ops"]["kda"]["visits_by_backend"] == {"native": 1}
+    assert snap["ops"]["situ_glu"]["visits_by_backend"] == {"native": 1}
+    assert snap["mode"] == "off/passthrough" and not snap["fallback_free"]
+    # idempotent: a second hook does not double-wrap
+    first = linear_attn.kda_recurrence
+    binding.on_import(binding.MILES_LINEAR_ATTN, linear_attn)
+    assert linear_attn.kda_recurrence is first
+
+
+def test_strict_rebinds_every_kimi_seam(monkeypatch, fresh_state):
+    monkeypatch.setenv(env.STRICT, "1")
+
+    class KimiRMSNorm:
+        def forward(self, x):
+            return "native"
+
+    ops = _fake(
+        binding.MILES_OPS,
+        situ_and_mul=lambda x: "native",
+        attn_res_aggregate=lambda *a: "native",
+        KimiRMSNorm=KimiRMSNorm,
+    )
+    model = _fake(binding.MILES_K3_MODEL, situ_and_mul=lambda x: "native")
+    layers = _fake(binding.MILES_K3_LAYERS, attn_res_aggregate=lambda *a: "native")
+    linear_attn = _fake(binding.MILES_LINEAR_ATTN, kda_recurrence=lambda *a, **k: "native")
+    k31 = _fake(binding.MILES_K31_MODEL, get_dsa_topk_fn=lambda name: "native")
+    for name, module in (
+        (binding.MILES_OPS, ops),
+        (binding.MILES_K3_MODEL, model),
+        (binding.MILES_K3_LAYERS, layers),
+        (binding.MILES_LINEAR_ATTN, linear_attn),
+        (binding.MILES_K31_MODEL, k31),
+    ):
+        binding.on_import(name, module)
+    assert ops.situ_and_mul._rlk_strict == "cuda"
+    assert model.situ_and_mul._rlk_strict == "cuda"
+    assert ops.attn_res_aggregate._rlk_strict == "cuda"
+    assert layers.attn_res_aggregate._rlk_strict == "cuda"
+    assert linear_attn.kda_recurrence._rlk_strict == "cuda"
+    assert KimiRMSNorm.forward._rlk_strict == "canonical"
+    assert k31.get_dsa_topk_fn("torch")._rlk_strict == "cuda"
+    assert len(binding.state().installed) >= 6
+
+
+def test_generic_logp_seam_stays_native_for_non_k31_models(monkeypatch, fresh_state):
+    monkeypatch.setenv(env.STRICT, "1")
+    math_utils = _fake(binding.MILES_MATH_UTILS, compute_log_probs=lambda *a, **k: "native")
+    binding.on_import(binding.MILES_MATH_UTILS, math_utils)
+    assert math_utils.compute_log_probs(None, None, None) == "native"
+    assert not binding.k31_active()
+
+
+def test_native_override_unbinds_one_group(monkeypatch, fresh_state):
+    monkeypatch.setenv(env.STRICT, "1")
+    monkeypatch.setenv(env.backend_env_var("kda"), "native")
+    linear_attn = _fake(binding.MILES_LINEAR_ATTN, kda_recurrence=lambda *a, **k: "kda-native")
+    binding.on_import(binding.MILES_K3_MODEL, _fake(binding.MILES_K3_MODEL, situ_and_mul=len))
+    binding.on_import(binding.MILES_LINEAR_ATTN, linear_attn)
+    assert linear_attn.kda_recurrence() == "kda-native"
+    snap = binding.state().readback.snapshot()
+    assert snap["overrides"] == ["kda=native"] and not snap["fallback_free"]
+
+
+# ------------------------------------------------------------------ readback
+def _rb(tmp_path, mode="strict", **backends):
+    names = {**env.backend_names({}), **backends}
+    return readback.Readback("trainer", mode=mode, backends=names, out_dir=tmp_path)
+
+
+def test_readback_gate(tmp_path):
+    rb = _rb(tmp_path)
+    for op in env.OP_GROUPS:
+        assert not rb.snapshot()["fallback_free"]
+        rb.visit(op, env.ARITH_BACKENDS["v1"][op], env.PROFILES[(op, env.ARITH_BACKENDS["v1"][op])])
+    snap = rb.snapshot()
+    assert snap["complete"] and snap["fallback_free"]
+    assert snap["unbound"] == []
+    rb.visit("kda", "triton")
+    assert not rb.snapshot()["fallback_free"]
+
+
+def test_readback_files_round_trip(tmp_path):
+    rb = _rb(tmp_path)
+    for op in env.OP_GROUPS:
+        rb.visit(op, env.ARITH_BACKENDS["v1"][op])
+    path = rb.flush()
+    assert path is not None and path.name.startswith("trainer-r")
+    other = readback.Readback(
+        "rollout", mode="strict", backends=env.backend_names({}), out_dir=tmp_path
+    )
+    other.flush()
+    records = readback.load(tmp_path)
+    assert {r["side"] for r in records} == {"trainer", "rollout"}
+    summary = readback.summarize(readback.load(tmp_path, side="trainer"))
+    assert summary["processes"] == 1 and summary["fallback_free"]
+    assert not readback.summarize(records)["fallback_free"]
+    json.dumps(summary)
+
+
+def test_readback_fallback_and_audit(tmp_path):
+    rb = _rb(tmp_path)
+    rb.audit("logp", tokens=4, mismatched=1, max_abs=0.5)
+    rb.audit("logp", unavailable="no kernel")
+    rb.fallback("kda", "rejected cp")
+    snap = rb.snapshot()
+    assert snap["audit"]["logp"]["calls"] == 2 and snap["audit"]["logp"]["mismatched"] == 1
+    assert snap["fallbacks"] == ["kda: rejected cp"] and not snap["fallback_free"]
+    assert readback.summarize([]) == {
+        "processes": 0,
+        "complete": False,
+        "fallback_free": False,
+        "ops": {},
+    }
+
+
+def test_bootstrap_dir_is_not_a_package():
+    assert not (Path(env.BOOTSTRAP_DIR) / "__init__.py").exists()
