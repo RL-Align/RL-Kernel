@@ -45,6 +45,8 @@ class QSABlockSelectContract:
 def qwen4_qsa_block_select_contract(config: Mapping[str, Any]) -> QSABlockSelectContract:
     """Build the contract from a Qwen4 HF ``config.json`` dict or its ``text_config``."""
     text_config = config.get("text_config", config)
+    if not isinstance(text_config, Mapping):
+        raise ValueError(f"Qwen4 text_config must be a mapping, got {type(text_config).__name__}")
     missing = [k for k in ("indexer_budget", "indexer_compress_ratio") if k not in text_config]
     if missing:
         raise ValueError(f"Qwen4 text_config is missing QSA fields {missing}")
