@@ -440,6 +440,48 @@ def routing_diagnostic(args, model, data_iterator, num_microbatches, rollout_dat
 # --------------------------------------------------------------------------- trainer
 
 
+def release_cached_memory():
+    """Return the caching allocator's free blocks to the driver.
+
+    NCCL allocates its communicator buffers with cudaMalloc, outside PyTorch's allocator. The
+    weight export and the old-logprob pass leave several GiB reserved but unused, and the
+    first gradient-norm all-reduce of the step then failed with a CUDA out-of-memory.
+    """
+    import gc
+
+    import torch
+
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def memory_mark(marks, phase):
+    """Peak allocated and reserved GiB since the last mark, and the device's free GiB."""
+    import torch
+
+    free, _total = torch.cuda.mem_get_info()
+    gib = 1 << 30
+    marks[phase] = {
+        "peak_allocated": torch.cuda.max_memory_allocated() / gib,
+        "peak_reserved": torch.cuda.max_memory_reserved() / gib,
+        "free": free / gib,
+    }
+    print(f"memory {phase}: {marks[phase]}", flush=True)
+    torch.cuda.reset_peak_memory_stats()
+
+
+def merge_memory(per_rank):
+    """Worst case over ranks: the largest peaks and the smallest free memory per phase."""
+    merged = {}
+    for marks in per_rank:
+        for phase, mark in marks.items():
+            into = merged.setdefault(phase, dict(mark))
+            for key in ("peak_allocated", "peak_reserved"):
+                into[key] = max(into[key], mark[key])
+            into["free"] = min(into["free"], mark["free"])
+    return merged
+
+
 def _gather_on_zero(value):
     import torch.distributed as dist
 
@@ -562,7 +604,9 @@ class Trainer:
         start = time.perf_counter()
         self.sync_engine.send_weights()
         dist.barrier()
-        return time.perf_counter() - start
+        seconds = time.perf_counter() - start
+        release_cached_memory()
+        return seconds
 
     def sync_identity(self):
         """Sending the unchanged weights must leave every engine parameter bit-identical."""
@@ -675,6 +719,8 @@ class Trainer:
         iterator = get_data_iterator(data)
         micro = data["num_microbatches"]
         record_extra = {}
+        memory = {}
+        memory_mark(memory, "before_step")
 
         torch.cuda.synchronize()
         start = time.perf_counter()
@@ -694,6 +740,8 @@ class Trainer:
             RoutingReplay.clear_all_forward()
         torch.cuda.synchronize()
         timings["old_logprob_s"] = time.perf_counter() - start
+        memory_mark(memory, "old_logprob")
+        release_cached_memory()
         data["log_probs"] = scored["log_probs"]
         trainer_lp = self._gather_logprobs(scored["log_probs"], data)
         compute_advantages_and_returns(self.args, data)
@@ -705,6 +753,8 @@ class Trainer:
 
         def timed(*a, **k):
             torch.cuda.synchronize()
+            memory_mark(memory, "forward_backward")
+            release_cached_memory()
             begin = time.perf_counter()
             result = original(*a, **k)
             torch.cuda.synchronize()
@@ -732,6 +782,7 @@ class Trainer:
             self.optimizer.step = original
         torch.cuda.synchronize()
         timings["train_s"] = time.perf_counter() - start
+        memory_mark(memory, "optimizer")
         timings["optimizer_s"] = optimizer_s[0] if optimizer_s else None
         if self.arm["r3"]:
             consumed = [
@@ -742,8 +793,10 @@ class Trainer:
                 raise RuntimeError("A routing replay was not consumed by the training forward")
             RoutingReplay.clear_all()
         timings["sync_s"] = self.sync()
+        memory_mark(memory, "weight_sync")
         loss = {key: float(value) for key, value in (loss or {}).items()}
         losses = _gather_on_zero(loss)
+        record_extra["memory_gib"] = merge_memory(_gather_on_zero(memory))
         if self.rank != 0:
             return None
         return self._record(
@@ -789,6 +842,7 @@ class Trainer:
             "vime_loss": loss,
             "gap": gap,
             "timings": timings,
+            "memory_gib": extra["memory_gib"],
         }
         if self.strict:
             record["strict_vllm_sampler_vs_provider"] = cases.gap_metrics(

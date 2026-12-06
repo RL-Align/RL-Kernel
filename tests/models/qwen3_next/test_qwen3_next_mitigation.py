@@ -282,3 +282,14 @@ def test_stop_process_group_reaps_children(tmp_path):
         os.killpg(leader.pid, 0)
     with pytest.raises(ProcessLookupError):
         os.kill(grandchild, 0)
+
+
+def test_merge_memory_takes_the_worst_rank():
+    ranks = [
+        {"optimizer": {"peak_allocated": 100.0, "peak_reserved": 120.0, "free": 40.0}},
+        {"optimizer": {"peak_allocated": 110.0, "peak_reserved": 115.0, "free": 30.0}},
+    ]
+    assert mitigation.merge_memory(ranks) == {
+        "optimizer": {"peak_allocated": 110.0, "peak_reserved": 120.0, "free": 30.0}
+    }
+    assert ranks[0]["optimizer"]["peak_allocated"] == 100.0  # inputs untouched
