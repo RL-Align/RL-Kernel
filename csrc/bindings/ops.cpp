@@ -340,6 +340,15 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+
+// Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
+    torch::Tensor tensor,
+    int64_t salt);
+std::vector<torch::Tensor> k31_ep_token_ownership_map(
+    torch::Tensor topk_ids,
+    int64_t num_experts,
+    int64_t ep_world);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -1089,6 +1098,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+    m.def(
+        "k31_rank_slice_provenance_hash",
+        &k31_rank_slice_provenance_hash,
+        "Kimi-K3.1 streaming order-sensitive rank-slice provenance hash + non-finite guard CUDA",
+        py::arg("tensor"),
+        py::arg("salt") = 0);
+    m.def(
+        "k31_ep_token_ownership_map",
+        &k31_ep_token_ownership_map,
+        "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
+#endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",
