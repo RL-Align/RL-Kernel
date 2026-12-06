@@ -87,6 +87,23 @@ def test_geometry_and_backend_rejections():
         module.collective_world(SimpleNamespace(world_size=2, rank=0, backend_id="nccl_all_reduce"))
 
 
+def test_distributed_input_gradients_require_backward_session_with_frozen_parameters(monkeypatch):
+    x = torch.empty(1, HIDDEN, requires_grad=True)
+    width = 3 * HIDDEN // 2
+    weight, bias = torch.empty(width, HIDDEN), torch.empty(width)
+    collective = SimpleNamespace(
+        world_size=2, rank=0, backend_id="cuda_ipc_fixed_tree", device=x.device
+    )
+    monkeypatch.setattr(module, "_require_qkv_extension", lambda: None)
+    monkeypatch.setattr(module, "require_device", lambda _: None)
+    monkeypatch.setattr(
+        module, "_C", SimpleNamespace(qwenimage_det_linear_forward=lambda *_: (bias[None],))
+    )
+    op = module.QwenImageTPQKVBiasGemmCudaOp(collective)
+    with pytest.raises(RuntimeError, match="distributed QKV input gradients require"):
+        op(x, weight, bias)
+
+
 def test_failed_native_forward_leaves_no_canonical_slots(monkeypatch):
     def fail(*args):
         raise RuntimeError("forward failed")
