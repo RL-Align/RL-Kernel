@@ -567,6 +567,13 @@ void compress_indexer_fp8_cuda(torch::Tensor state_cache, torch::Tensor block_ta
                                torch::Tensor cos_sin_cache, torch::Tensor k_cache,
                                int64_t k_block_size, torch::Tensor k_slots, int64_t ratio,
                                bool overlap);
+// Kimi-K3.1 fused FP32 epilogue + MXFP8 re-quant (csrc/cuda/quant/k31_mx_epilogue.cu)
+std::vector<torch::Tensor> k31_mx_epilogue_cuda(torch::Tensor acc,
+                                                std::optional<torch::Tensor> delta,
+                                                double lora_scale,
+                                                std::optional<torch::Tensor> row_scale,
+                                                std::optional<torch::Tensor> col_scale,
+                                                double out_scale, bool requant);
 void compress_main_ds_mla_cuda(torch::Tensor state_cache, torch::Tensor block_table,
                                torch::Tensor token_to_req, torch::Tensor positions,
                                torch::Tensor rms_weight, double eps,
@@ -722,6 +729,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
           "DSv4 indexer compressor: window softmax, RMSNorm, RoPE, FP8 entry into the K cache");
+    m.def("k31_mx_epilogue", &k31_mx_epilogue_cuda,
+          "Kimi-K3.1 deterministic fused FP32 epilogue (E8M0 pre-scales, FP32 LoRA add, output "
+          "scale, one BF16 rounding) with optional fused MXFP8 re-quant of the output",
+          py::arg("acc"), py::arg("delta") = py::none(), py::arg("lora_scale") = 1.0,
+          py::arg("row_scale") = py::none(), py::arg("col_scale") = py::none(),
+          py::arg("out_scale") = 1.0, py::arg("requant") = true);
     m.def("compress_main_ds_mla", &compress_main_ds_mla_cuda,
           "DSv4 main-KV compressor (C4/C128): fp8_ds_mla entries into the paged KV cache");
     m.def("dsv41_compress_main", &dsv41_compress_main,

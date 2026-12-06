@@ -1,0 +1,1962 @@
+{
+ "config": {
+  "hidden": 7168,
+  "moe_intermediate": 3072,
+  "dense_out": 2048,
+  "num_experts": 4,
+  "tokens": 96,
+  "lora_rank": 16,
+  "lora_alpha": 32.0,
+  "vocab": 2048,
+  "seed": 0,
+  "weight_tail_sigma": 1.0,
+  "weight_outlier_p": 0.001,
+  "act_tail_sigma": 1.0,
+  "act_outlier_p": 0.0005,
+  "chunks": [
+   5,
+   1,
+   7,
+   3,
+   11
+  ],
+  "alone_rows": 6,
+  "targets": [
+   "expert_mlp",
+   "dense_proj"
+  ]
+ },
+ "targets": {
+  "expert_mlp": {
+   "meta": {
+    "target": "expert_mlp",
+    "tokens": 96,
+    "hidden": 7168,
+    "moe_intermediate": 3072,
+    "experts_materialized": 4,
+    "tokens_per_expert": [
+     32,
+     14,
+     26,
+     24
+    ],
+    "lora_rank": 16,
+    "lora_scale": 2.0,
+    "layers": [
+     {
+      "name": "gate_up",
+      "N": 6144,
+      "K": 7168,
+      "weights": "MXFP4 [4,6144,7168]"
+     },
+     {
+      "name": "down",
+      "N": 7168,
+      "K": 3072,
+      "weights": "MXFP4 [4,7168,3072]"
+     }
+    ],
+    "weight_dequant_bf16_exact": true,
+    "act_saturation": {
+     "floor": {
+      "elem_frac": 0.008120582439005375,
+      "block_frac": 0.191359743475914,
+      "max_ratio": 510.0
+     },
+     "ceil": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 448.0
+     },
+     "nearest": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 362.0
+     }
+    },
+    "weight_saturation": {
+     "floor": {
+      "elem_frac": 0.02452057972550392,
+      "block_frac": 0.4154837429523468,
+      "max_ratio": 7.999998569488525
+     },
+     "ceil": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 5.999999523162842
+     },
+     "nearest": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 5.656854152679443
+     }
+    },
+    "act_amax_decades": 2.7961041927337646,
+    "tc_gemm_out_dtype_fp32": true
+   },
+   "rows": {
+    "A0": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": true,
+     "n_mismatch": 0,
+     "mismatch_frac": 0.0,
+     "first_divergent_token": null,
+     "max_abs": 0.0,
+     "mean_abs": 0.0,
+     "max_ulp": 0,
+     "median_ulp": 0.0,
+     "p99_ulp": 0.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       688128,
+       0,
+       0,
+       0,
+       0,
+       0
+      ]
+     },
+     "logp": {
+      "bitwise_equal": true,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "argmax_flips": 0,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 0,
+      "code_mismatch_frac": 0.0,
+      "scale_mismatch": 0,
+      "scale_mismatch_frac": 0.0,
+      "bitwise_equal": true
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": true,
+      "n_mismatch": 0,
+      "mismatch_frac": 0.0,
+      "first_divergent_token": null,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "max_ulp": 0,
+      "median_ulp": 0.0,
+      "p99_ulp": 0.0
+     },
+     "grad": {
+      "dtype": "float32",
+      "numel": 688128,
+      "bitwise_equal": true,
+      "n_mismatch": 0,
+      "mismatch_frac": 0.0,
+      "first_divergent_token": null,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "max_ulp": 0,
+      "median_ulp": 0.0,
+      "p99_ulp": 0.0,
+      "rel_hist": {
+       "labels": [
+        "0",
+        "(0,1e-3)",
+        "[1e-3,1e-2)",
+        "[1e-2,1e-1)",
+        "[1e-1,1)",
+        ">=1"
+       ],
+       "counts": [
+        688128,
+        0,
+        0,
+        0,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    "A1": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 452,
+     "mismatch_frac": 0.0006568545386904762,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 1623,
+      "ref": -5.71875,
+      "variant": -5.6875,
+      "rows_with_mismatch": 93
+     },
+     "max_abs": 8.0,
+     "mean_abs": 0.1461983323097229,
+     "max_ulp": 202,
+     "median_ulp": 1.0,
+     "p99_ulp": 8.97998046875,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       687676,
+       0,
+       431,
+       18,
+       3,
+       0
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.00142669677734375,
+      "mean_abs": 9.377797687193379e-05,
+      "argmax_flips": 0,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 28,
+      "code_mismatch_frac": 4.0690104166666664e-05,
+      "scale_mismatch": 0,
+      "scale_mismatch_frac": 0.0,
+      "bitwise_equal": false
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": false,
+      "n_mismatch": 48,
+      "mismatch_frac": 8.138020833333333e-05,
+      "first_divergent_token": {
+       "token": 1,
+       "element": 4847,
+       "ref": -0.000701904296875,
+       "variant": -0.000705718994140625,
+       "rows_with_mismatch": 40
+      },
+      "max_abs": 0.03125,
+      "mean_abs": 0.0025405611377209425,
+      "max_ulp": 2,
+      "median_ulp": 1.0,
+      "p99_ulp": 1.529998779296875
+     },
+     "contract": {
+      "gemm": "bf16_tc"
+     }
+    },
+    "A2": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 666258,
+     "mismatch_frac": 0.9682181222098214,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -63.75,
+      "variant": -62.0,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 2816.0,
+     "mean_abs": 6.3161540031433105,
+     "max_ulp": 33980,
+     "median_ulp": 10.0,
+     "p99_ulp": 32733.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       21870,
+       0,
+       55212,
+       406769,
+       193382,
+       10895
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 3.62493896484375,
+      "mean_abs": 0.21643291413784027,
+      "argmax_flips": 10,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 428229,
+      "code_mismatch_frac": 0.6223100934709821,
+      "scale_mismatch": 1053,
+      "scale_mismatch_frac": 0.04896763392857143,
+      "bitwise_equal": false
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": false,
+      "n_mismatch": 551723,
+      "mismatch_frac": 0.9354027642144097,
+      "first_divergent_token": {
+       "token": 0,
+       "element": 0,
+       "ref": -0.8671875,
+       "variant": -0.84765625,
+       "rows_with_mismatch": 96
+      },
+      "max_abs": 16.0,
+      "mean_abs": 0.16745205223560333,
+      "max_ulp": 32454,
+      "median_ulp": 6.0,
+      "p99_ulp": 559.8125
+     },
+     "contract": {
+      "act": "bf16"
+     }
+    },
+    "A3": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 544814,
+     "mismatch_frac": 0.7917335146949405,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -63.75,
+      "variant": -65.0,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 368.0,
+     "mean_abs": 1.2733306884765625,
+     "max_ulp": 33653,
+     "median_ulp": 2.0,
+     "p99_ulp": 155.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       143314,
+       0,
+       227344,
+       276117,
+       39182,
+       2171
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.35440826416015625,
+      "mean_abs": 0.024418026208877563,
+      "argmax_flips": 5,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 154661,
+      "code_mismatch_frac": 0.2247561500186012,
+      "scale_mismatch": 135,
+      "scale_mismatch_frac": 0.006277901785714286,
+      "bitwise_equal": false
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": false,
+      "n_mismatch": 170158,
+      "mismatch_frac": 0.2884894476996528,
+      "first_divergent_token": {
+       "token": 0,
+       "element": 0,
+       "ref": -0.8671875,
+       "variant": -0.87109375,
+       "rows_with_mismatch": 96
+      },
+      "max_abs": 2.0,
+      "mean_abs": 0.025482216849923134,
+      "max_ulp": 30784,
+      "median_ulp": 1.0,
+      "p99_ulp": 20.0
+     },
+     "contract": {
+      "epilogue": "bf16"
+     }
+    },
+    "A4a": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 653195,
+     "mismatch_frac": 0.9492347353980655,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -63.75,
+      "variant": -62.0,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 1664.0,
+     "mean_abs": 4.5338239669799805,
+     "max_ulp": 34013,
+     "median_ulp": 8.0,
+     "p99_ulp": 32422.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       34933,
+       0,
+       83578,
+       415032,
+       146552,
+       8033
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 1.5034599304199219,
+      "mean_abs": 0.1297810971736908,
+      "argmax_flips": 9,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 362296,
+      "code_mismatch_frac": 0.5264950706845238,
+      "scale_mismatch": 693,
+      "scale_mismatch_frac": 0.0322265625,
+      "bitwise_equal": false
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": false,
+      "n_mismatch": 482507,
+      "mismatch_frac": 0.8180525037977431,
+      "first_divergent_token": {
+       "token": 0,
+       "element": 0,
+       "ref": -0.8671875,
+       "variant": -0.671875,
+       "rows_with_mismatch": 96
+      },
+      "max_abs": 12.0,
+      "mean_abs": 0.08585848659276962,
+      "max_ulp": 32448,
+      "median_ulp": 3.0,
+      "p99_ulp": 198.0
+     },
+     "contract": {
+      "act_scale_rule": "ceil"
+     }
+    },
+    "A4b": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 653195,
+     "mismatch_frac": 0.9492347353980655,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -63.75,
+      "variant": -62.0,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 1664.0,
+     "mean_abs": 4.533811569213867,
+     "max_ulp": 34013,
+     "median_ulp": 8.0,
+     "p99_ulp": 32422.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       34933,
+       0,
+       83578,
+       415034,
+       146547,
+       8036
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 1.5039939880371094,
+      "mean_abs": 0.12978416681289673,
+      "argmax_flips": 9,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 362294,
+      "code_mismatch_frac": 0.5264921642485119,
+      "scale_mismatch": 693,
+      "scale_mismatch_frac": 0.0322265625,
+      "bitwise_equal": false
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": false,
+      "n_mismatch": 482507,
+      "mismatch_frac": 0.8180525037977431,
+      "first_divergent_token": {
+       "token": 0,
+       "element": 0,
+       "ref": -0.8671875,
+       "variant": -0.671875,
+       "rows_with_mismatch": 96
+      },
+      "max_abs": 12.0,
+      "mean_abs": 0.08585847914218903,
+      "max_ulp": 32448,
+      "median_ulp": 3.0,
+      "p99_ulp": 198.0
+     },
+     "contract": {
+      "act_scale_rule": "nearest"
+     }
+    },
+    "A4c": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 681623,
+     "mismatch_frac": 0.9905468168712798,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -63.75,
+      "variant": -51.75,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 11136.0,
+     "mean_abs": 20.50931739807129,
+     "max_ulp": 35396,
+     "median_ulp": 35.0,
+     "p99_ulp": 33562.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       6505,
+       0,
+       17161,
+       199711,
+       425565,
+       39186
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 5.791210174560547,
+      "mean_abs": 0.5456462502479553,
+      "argmax_flips": 32,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 599295,
+      "code_mismatch_frac": 0.8709062848772321,
+      "scale_mismatch": 3292,
+      "scale_mismatch_frac": 0.15308779761904762,
+      "bitwise_equal": false
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": false,
+      "n_mismatch": 574025,
+      "mismatch_frac": 0.9732140435112847,
+      "first_divergent_token": {
+       "token": 0,
+       "element": 0,
+       "ref": -0.8671875,
+       "variant": -1.6171875,
+       "rows_with_mismatch": 96
+      },
+      "max_abs": 162.0,
+      "mean_abs": 0.4915580749511719,
+      "max_ulp": 33759,
+      "median_ulp": 15.0,
+      "p99_ulp": 32084.0
+     },
+     "contract": {
+      "weight_scale_rule": "ceil"
+     }
+    },
+    "A5": {
+     "dtype": "bfloat16",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 443163,
+     "mismatch_frac": 0.644012451171875,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -63.75,
+      "variant": -64.0,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 256.0,
+     "mean_abs": 0.7949936389923096,
+     "max_ulp": 33151,
+     "median_ulp": 2.0,
+     "p99_ulp": 100.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       244965,
+       0,
+       243312,
+       177236,
+       21465,
+       1150
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.07407236099243164,
+      "mean_abs": 0.011811554431915283,
+      "argmax_flips": 4,
+      "tokens": 96,
+      "mean_logp": -11.189889907836914
+     },
+     "requant": {
+      "code_mismatch": 98074,
+      "code_mismatch_frac": 0.1425229027157738,
+      "scale_mismatch": 64,
+      "scale_mismatch_frac": 0.002976190476190476,
+      "bitwise_equal": false
+     },
+     "inter": {
+      "dtype": "bfloat16",
+      "numel": 589824,
+      "bitwise_equal": false,
+      "n_mismatch": 105996,
+      "mismatch_frac": 0.17970784505208334,
+      "first_divergent_token": {
+       "token": 0,
+       "element": 0,
+       "ref": -0.8671875,
+       "variant": -0.87109375,
+       "rows_with_mismatch": 96
+      },
+      "max_abs": 0.5,
+      "mean_abs": 0.014459523372352123,
+      "max_ulp": 30809,
+      "median_ulp": 1.0,
+      "p99_ulp": 30.0
+     },
+     "contract": {
+      "lora": "bf16_gemm"
+     }
+    },
+    "A6": {
+     "dtype": "float32",
+     "numel": 688128,
+     "bitwise_equal": false,
+     "n_mismatch": 688128,
+     "mismatch_frac": 1.0,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": 26.572736740112305,
+      "variant": 29.059707641601562,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 272.0560302734375,
+     "mean_abs": 2.527618408203125,
+     "max_ulp": 2228541957,
+     "median_ulp": 466751.0,
+     "p99_ulp": 2120839680.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       0,
+       11180,
+       99292,
+       419815,
+       148949,
+       8892
+      ]
+     },
+     "note": "dX of the MXFP8 forward with STE vs dX of the BF16-activation forward; the SwiGLU backward reads the forward gate/up values"
+    },
+    "C0": {
+     "n_mismatch": 0,
+     "max_abs": 0.0,
+     "max_ulp": 0,
+     "first_divergent_token": null,
+     "bitwise_equal": true,
+     "numel": 430080,
+     "mismatch_frac": 0.0,
+     "parts": {
+      "alone_rows_M1": {
+       "dtype": "bfloat16",
+       "numel": 43008,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         43008,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "half_batch": {
+       "dtype": "bfloat16",
+       "numel": 344064,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         344064,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "alone_rows_grad": {
+       "dtype": "float32",
+       "numel": 43008,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         43008,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    "C1": {
+     "n_mismatch": 0,
+     "max_abs": 0.0,
+     "max_ulp": 0,
+     "first_divergent_token": null,
+     "bitwise_equal": true,
+     "numel": 1376256,
+     "mismatch_frac": 0.0,
+     "parts": {
+      "permuted_rows": {
+       "dtype": "bfloat16",
+       "numel": 688128,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         688128,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "permuted_grad": {
+       "dtype": "float32",
+       "numel": 688128,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         688128,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    "C2": {
+     "n_mismatch": 0,
+     "max_abs": 0.0,
+     "max_ulp": 0,
+     "first_divergent_token": null,
+     "bitwise_equal": true,
+     "numel": 2064384,
+     "mismatch_frac": 0.0,
+     "parts": {
+      "forward_rerun0": {
+       "dtype": "bfloat16",
+       "numel": 688128,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         688128,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "forward_rerun1": {
+       "dtype": "bfloat16",
+       "numel": 688128,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         688128,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "backward_rerun": {
+       "dtype": "float32",
+       "numel": 688128,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         688128,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    }
+   },
+   "problems": {
+    "A0": [],
+    "A1": [],
+    "A2": [],
+    "A3": [],
+    "A4a": [],
+    "A4b": [],
+    "A4c": [],
+    "A5": [],
+    "A6": [],
+    "C0": [],
+    "C1": [],
+    "C2": []
+   }
+  },
+  "dense_proj": {
+   "meta": {
+    "target": "dense_proj",
+    "tokens": 96,
+    "hidden": 7168,
+    "moe_intermediate": 3072,
+    "experts_materialized": 1,
+    "tokens_per_expert": [
+     96
+    ],
+    "lora_rank": 16,
+    "lora_scale": 2.0,
+    "layers": [
+     {
+      "name": "dense",
+      "N": 2048,
+      "K": 7168,
+      "weights": "MXFP4 [1,2048,7168]"
+     }
+    ],
+    "weight_dequant_bf16_exact": true,
+    "act_saturation": {
+     "floor": {
+      "elem_frac": 0.0075363889336586,
+      "block_frac": 0.1804780513048172,
+      "max_ratio": 510.0
+     },
+     "ceil": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 448.0
+     },
+     "nearest": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 362.0
+     }
+    },
+    "weight_saturation": {
+     "floor": {
+      "elem_frac": 0.024471692740917206,
+      "block_frac": 0.4153856635093689,
+      "max_ratio": 7.999989986419678
+     },
+     "ceil": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 5.999995231628418
+     },
+     "nearest": {
+      "elem_frac": 0.0,
+      "block_frac": 0.0,
+      "max_ratio": 5.656842231750488
+     }
+    },
+    "act_amax_decades": 2.6047205924987793,
+    "tc_gemm_out_dtype_fp32": true
+   },
+   "rows": {
+    "A0": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": true,
+     "n_mismatch": 0,
+     "mismatch_frac": 0.0,
+     "first_divergent_token": null,
+     "max_abs": 0.0,
+     "mean_abs": 0.0,
+     "max_ulp": 0,
+     "median_ulp": 0.0,
+     "p99_ulp": 0.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       196608,
+       0,
+       0,
+       0,
+       0,
+       0
+      ]
+     },
+     "logp": {
+      "bitwise_equal": true,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "argmax_flips": 0,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 0,
+      "code_mismatch_frac": 0.0,
+      "scale_mismatch": 0,
+      "scale_mismatch_frac": 0.0,
+      "bitwise_equal": true
+     },
+     "grad": {
+      "dtype": "float32",
+      "numel": 688128,
+      "bitwise_equal": true,
+      "n_mismatch": 0,
+      "mismatch_frac": 0.0,
+      "first_divergent_token": null,
+      "max_abs": 0.0,
+      "mean_abs": 0.0,
+      "max_ulp": 0,
+      "median_ulp": 0.0,
+      "p99_ulp": 0.0,
+      "rel_hist": {
+       "labels": [
+        "0",
+        "(0,1e-3)",
+        "[1e-3,1e-2)",
+        "[1e-2,1e-1)",
+        "[1e-1,1)",
+        ">=1"
+       ],
+       "counts": [
+        688128,
+        0,
+        0,
+        0,
+        0,
+        0
+       ]
+      }
+     }
+    },
+    "A1": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": false,
+     "n_mismatch": 32,
+     "mismatch_frac": 0.00016276041666666666,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 723,
+      "ref": -0.083984375,
+      "variant": -0.08447265625,
+      "rows_with_mismatch": 30
+     },
+     "max_abs": 0.125,
+     "mean_abs": 0.01173369586467743,
+     "max_ulp": 3,
+     "median_ulp": 1.0,
+     "p99_ulp": 2.3800010681152344,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       196576,
+       0,
+       31,
+       1,
+       0,
+       0
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.0006327629089355469,
+      "mean_abs": 1.4275312423706055e-05,
+      "argmax_flips": 0,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 0,
+      "code_mismatch_frac": 0.0,
+      "scale_mismatch": 0,
+      "scale_mismatch_frac": 0.0,
+      "bitwise_equal": true
+     },
+     "contract": {
+      "gemm": "bf16_tc"
+     }
+    },
+    "A2": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": false,
+     "n_mismatch": 183824,
+     "mismatch_frac": 0.9349772135416666,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -3.09375,
+      "variant": -3.0625,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 32.0,
+     "mean_abs": 0.23842987418174744,
+     "max_ulp": 32637,
+     "median_ulp": 5.0,
+     "p99_ulp": 486.53125,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       12784,
+       0,
+       31174,
+       122395,
+       28659,
+       1596
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 1.2742233276367188,
+      "mean_abs": 0.10036721080541611,
+      "argmax_flips": 2,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 85995,
+      "code_mismatch_frac": 0.4373931884765625,
+      "scale_mismatch": 143,
+      "scale_mismatch_frac": 0.023274739583333332,
+      "bitwise_equal": false
+     },
+     "contract": {
+      "act": "bf16"
+     }
+    },
+    "A3": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": false,
+     "n_mismatch": 56910,
+     "mismatch_frac": 0.289459228515625,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 2,
+      "ref": 5.15625,
+      "variant": 5.1875,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 8.0,
+     "mean_abs": 0.036930982023477554,
+     "max_ulp": 30917,
+     "median_ulp": 1.0,
+     "p99_ulp": 21.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       139698,
+       0,
+       50332,
+       5970,
+       572,
+       36
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.1566619873046875,
+      "mean_abs": 0.00866820476949215,
+      "argmax_flips": 0,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 5924,
+      "code_mismatch_frac": 0.030131022135416668,
+      "scale_mismatch": 9,
+      "scale_mismatch_frac": 0.00146484375,
+      "bitwise_equal": false
+     },
+     "contract": {
+      "epilogue": "bf16"
+     }
+    },
+    "A4a": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": false,
+     "n_mismatch": 155616,
+     "mismatch_frac": 0.79150390625,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -3.09375,
+      "variant": -3.15625,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 16.0,
+     "mean_abs": 0.11118035018444061,
+     "max_ulp": 32305,
+     "median_ulp": 2.0,
+     "p99_ulp": 180.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       40992,
+       0,
+       61867,
+       80559,
+       12539,
+       651
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.2644672393798828,
+      "mean_abs": 0.03414180874824524,
+      "argmax_flips": 2,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 46513,
+      "code_mismatch_frac": 0.23657735188802084,
+      "scale_mismatch": 48,
+      "scale_mismatch_frac": 0.0078125,
+      "bitwise_equal": false
+     },
+     "contract": {
+      "act_scale_rule": "ceil"
+     }
+    },
+    "A4b": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": false,
+     "n_mismatch": 155616,
+     "mismatch_frac": 0.79150390625,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -3.09375,
+      "variant": -3.15625,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 16.0,
+     "mean_abs": 0.11118075996637344,
+     "max_ulp": 32305,
+     "median_ulp": 2.0,
+     "p99_ulp": 180.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       40992,
+       0,
+       61866,
+       80560,
+       12539,
+       651
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.2644672393798828,
+      "mean_abs": 0.03414301574230194,
+      "argmax_flips": 2,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 46513,
+      "code_mismatch_frac": 0.23657735188802084,
+      "scale_mismatch": 48,
+      "scale_mismatch_frac": 0.0078125,
+      "bitwise_equal": false
+     },
+     "contract": {
+      "act_scale_rule": "nearest"
+     }
+    },
+    "A4c": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": false,
+     "n_mismatch": 190965,
+     "mismatch_frac": 0.9712982177734375,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 0,
+      "ref": -3.09375,
+      "variant": -3.296875,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 93.5,
+     "mean_abs": 0.6833539009094238,
+     "max_ulp": 33799,
+     "median_ulp": 14.0,
+     "p99_ulp": 32198.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       5643,
+       0,
+       13743,
+       99329,
+       72804,
+       5089
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 1.230086326599121,
+      "mean_abs": 0.2577642500400543,
+      "argmax_flips": 15,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 134715,
+      "code_mismatch_frac": 0.6851959228515625,
+      "scale_mismatch": 391,
+      "scale_mismatch_frac": 0.06363932291666667,
+      "bitwise_equal": false
+     },
+     "contract": {
+      "weight_scale_rule": "ceil"
+     }
+    },
+    "A5": {
+     "dtype": "bfloat16",
+     "numel": 196608,
+     "bitwise_equal": false,
+     "n_mismatch": 36395,
+     "mismatch_frac": 0.18511454264322916,
+     "first_divergent_token": {
+      "token": 0,
+      "element": 11,
+      "ref": 2.703125,
+      "variant": 2.71875,
+      "rows_with_mismatch": 96
+     },
+     "max_abs": 0.25,
+     "mean_abs": 0.021136974915862083,
+     "max_ulp": 30678,
+     "median_ulp": 1.0,
+     "p99_ulp": 32.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       160213,
+       0,
+       30106,
+       5694,
+       561,
+       34
+      ]
+     },
+     "logp": {
+      "bitwise_equal": false,
+      "max_abs": 0.014965057373046875,
+      "mean_abs": 0.0034215401392430067,
+      "argmax_flips": 0,
+      "tokens": 96,
+      "mean_logp": -11.665514945983887
+     },
+     "requant": {
+      "code_mismatch": 4258,
+      "code_mismatch_frac": 0.021657307942708332,
+      "scale_mismatch": 0,
+      "scale_mismatch_frac": 0.0,
+      "bitwise_equal": false
+     },
+     "contract": {
+      "lora": "bf16_gemm"
+     }
+    },
+    "A6": {
+     "dtype": "float32",
+     "numel": 688128,
+     "bitwise_equal": true,
+     "n_mismatch": 0,
+     "mismatch_frac": 0.0,
+     "first_divergent_token": null,
+     "max_abs": 0.0,
+     "mean_abs": 0.0,
+     "max_ulp": 0,
+     "median_ulp": 0.0,
+     "p99_ulp": 0.0,
+     "rel_hist": {
+      "labels": [
+       "0",
+       "(0,1e-3)",
+       "[1e-3,1e-2)",
+       "[1e-2,1e-1)",
+       "[1e-1,1)",
+       ">=1"
+      ],
+      "counts": [
+       688128,
+       0,
+       0,
+       0,
+       0,
+       0
+      ]
+     },
+     "note": "dX of the MXFP8 forward with STE vs dX of the BF16-activation forward; a linear layer's input gradient does not depend on the forward activations"
+    },
+    "C0": {
+     "n_mismatch": 0,
+     "max_abs": 0.0,
+     "max_ulp": 0,
+     "first_divergent_token": null,
+     "bitwise_equal": true,
+     "numel": 153600,
+     "mismatch_frac": 0.0,
+     "parts": {
+      "alone_rows_M1": {
+       "dtype": "bfloat16",
+       "numel": 12288,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         12288,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "half_batch": {
+       "dtype": "bfloat16",
+       "numel": 98304,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         98304,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "alone_rows_grad": {
+       "dtype": "float32",
+       "numel": 43008,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         43008,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    "C1": {
+     "n_mismatch": 0,
+     "max_abs": 0.0,
+     "max_ulp": 0,
+     "first_divergent_token": null,
+     "bitwise_equal": true,
+     "numel": 884736,
+     "mismatch_frac": 0.0,
+     "parts": {
+      "permuted_rows": {
+       "dtype": "bfloat16",
+       "numel": 196608,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         196608,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "permuted_grad": {
+       "dtype": "float32",
+       "numel": 688128,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         688128,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    },
+    "C2": {
+     "n_mismatch": 0,
+     "max_abs": 0.0,
+     "max_ulp": 0,
+     "first_divergent_token": null,
+     "bitwise_equal": true,
+     "numel": 1081344,
+     "mismatch_frac": 0.0,
+     "parts": {
+      "forward_rerun0": {
+       "dtype": "bfloat16",
+       "numel": 196608,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         196608,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "forward_rerun1": {
+       "dtype": "bfloat16",
+       "numel": 196608,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         196608,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       },
+       "requant": {
+        "code_mismatch": 0,
+        "code_mismatch_frac": 0.0,
+        "scale_mismatch": 0,
+        "scale_mismatch_frac": 0.0,
+        "bitwise_equal": true
+       }
+      },
+      "backward_rerun": {
+       "dtype": "float32",
+       "numel": 688128,
+       "bitwise_equal": true,
+       "n_mismatch": 0,
+       "mismatch_frac": 0.0,
+       "first_divergent_token": null,
+       "max_abs": 0.0,
+       "mean_abs": 0.0,
+       "max_ulp": 0,
+       "median_ulp": 0.0,
+       "p99_ulp": 0.0,
+       "rel_hist": {
+        "labels": [
+         "0",
+         "(0,1e-3)",
+         "[1e-3,1e-2)",
+         "[1e-2,1e-1)",
+         "[1e-1,1)",
+         ">=1"
+        ],
+        "counts": [
+         688128,
+         0,
+         0,
+         0,
+         0,
+         0
+        ]
+       }
+      }
+     }
+    }
+   },
+   "problems": {
+    "A0": [],
+    "A1": [],
+    "A2": [],
+    "A3": [],
+    "A4a": [],
+    "A4b": [],
+    "A4c": [],
+    "A5": [],
+    "A6": [],
+    "C0": [],
+    "C1": [],
+    "C2": []
+   }
+  }
+ }
+}

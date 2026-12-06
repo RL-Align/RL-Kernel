@@ -471,6 +471,15 @@ def compress_indexer_fp8(
     ratio: int,
     overlap: bool,
 ) -> None: ...
+def k31_mx_epilogue(
+    acc: torch.Tensor,
+    delta: torch.Tensor | None = None,
+    lora_scale: float = 1.0,
+    row_scale: torch.Tensor | None = None,
+    col_scale: torch.Tensor | None = None,
+    out_scale: float = 1.0,
+    requant: bool = True,
+) -> list[torch.Tensor]: ...
 def compress_main_ds_mla(
     state_cache: torch.Tensor,
     block_table: torch.Tensor,
