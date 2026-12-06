@@ -146,6 +146,26 @@ class TestCuda:
             op(xi, w.detach()).backward(g[i : i + 1])
             assert _same(xi.grad, dx[i : i + 1])
 
+    def test_a_frozen_weight_gets_no_gradient_and_dx_is_unchanged(self):
+        """Under LoRA the Q/K norm weights are frozen: the backward returns the full backward's
+        ``dx`` and computes no weight gradient."""
+
+        op = _op()
+        g = _x((2, 7, 56, 128), seed=21, device="cuda")
+
+        def grads(frozen):
+            x = _x((2, 7, 56, 128), seed=20, device="cuda").requires_grad_(True)
+            w = _w(device="cuda").requires_grad_(not frozen)
+            out = op(x, w)
+            returned = out.grad_fn.apply(g)
+            out.backward(g)
+            return returned, x.grad, w.grad
+
+        (full_dx, full_dw, _), full_x_grad, _ = grads(False)
+        (dx, dw, _), x_grad, w_grad = grads(True)
+        assert full_dw is not None and dw is None and w_grad is None
+        assert _same(dx, full_dx) and _same(x_grad, full_x_grad)
+
     @pytest.mark.parametrize("seq", [3, 64, 257])
     def test_gradients_against_fp64(self, seq):
         op = _op()

@@ -8,6 +8,7 @@ from __future__ import annotations
 import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_row_gather import (
+    _check_repeats,
     _repeat_positions,
     _segment_tiles,
 )
@@ -45,16 +46,28 @@ class _H3GateResidualCuda(torch.autograd.Function):
     def backward(ctx, grad):
         y2, gate, index = ctx.saved_tensors
         g2 = grad.contiguous().view_as(y2)
+        # The cotangent has the output's shape, which is the residual's; the residual's VJP is that
+        # cotangent itself. reshape (not view) so a non-contiguous gradient is accepted. A residual
+        # that needs no gradient (a frozen skip path) gets none.
+        d_residual = grad.reshape(ctx.residual_shape) if ctx.needs_input_grad[0] else None
+        if not ctx.needs_input_grad[2]:
+            # the gate table needs no gradient (a frozen AdaLN projection): skip the sorted
+            # segment sum; dy is the same launch of the same kernel as below, so the same bytes
+            _check_repeats(index, y2.shape[0])  # the full backward's refusal
+            dy = _C.h3_gate_residual_backward_dy(g2, gate, index)
+            record_backward(
+                "adaln_gate_residual",
+                kernel_id="rl_engine._C.h3_gate_residual_backward_dy",
+                impl="row_local_dy",
+                family="cuda",
+            )
+            return d_residual, dy.view(ctx.y_shape), None, None
         positions = _repeat_positions(index, y2.shape[0])
         tiles = _segment_tiles(positions, gate.shape[0])
         dy, dgate = _C.h3_gate_residual_backward(g2, y2, gate, index, *tiles)
         record_backward(
             "adaln_gate_residual", kernel_id=BACKWARD_KERNEL_ID, impl=BACKWARD_IMPL, family="cuda"
         )
-        # The cotangent has the output's shape, which is the residual's; the residual's VJP is that
-        # cotangent itself. reshape (not view) so a non-contiguous gradient is accepted. A residual
-        # that needs no gradient (a frozen skip path) gets none.
-        d_residual = grad.reshape(ctx.residual_shape) if ctx.needs_input_grad[0] else None
         return d_residual, dy.view(ctx.y_shape), dgate, None
 
 
