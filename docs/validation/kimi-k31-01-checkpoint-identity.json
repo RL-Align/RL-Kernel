@@ -1,7 +1,7 @@
 {
   "schema_version": "kimi_k31.checkpoint_verification_report.v1",
   "mode": "partial_shards",
-  "checkpoint_dir": "/tmp/kimi_k31_01_real_check",
+  "checkpoint_dir": "<KIMI_K31_CHECKPOINT_DIR>",
   "manifest_digest": "28ba3c02780a72d305f4c9fa0c2290ac74b8a80832438f98481e23ddc2bc621b",
   "expected_identity": {
     "repo_id": "moonshotai/Kimi-K3.1-Pro",
@@ -49,6 +49,8 @@
       "vision_tower": 165
     }
   },
+  "all_shards_verified_locally": false,
+  "verification_scope_summary": "partial_shards: 1/96 shards byte-verified locally by SHA-256; 95/96 shards unverified locally (pinned via HF LFS metadata)",
   "shard_digests_verified": true,
   "verified_shards_count": 1,
   "verified_shards": [

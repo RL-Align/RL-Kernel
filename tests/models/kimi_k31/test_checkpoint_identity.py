@@ -434,6 +434,8 @@ def test_full_mode_pass_and_forbids_skipping_sha256(tmp_path: pathlib.Path) -> N
     assert len(report.verified_shards) == 2
     assert report.structure_checked_shards == ()
     assert report.unverified_shards == ()
+    assert report.to_dict()["all_shards_verified_locally"] is True
+    assert "2/2" in report.to_dict()["verification_scope_summary"]
     assert report.index_summary_checked["per_shard_tensor_counts_matched"] == 2
 
     with pytest.raises(CheckpointIdentityError) as exc_info:
@@ -463,6 +465,8 @@ def test_partial_shards_separates_verified_and_structure_checked(tmp_path: pathl
     assert report_strict.verified_shards == ("model-00002-of-000002.safetensors",)
     assert report_strict.structure_checked_shards == ()
     assert report_strict.unverified_shards == ("model-00001-of-000002.safetensors",)
+    assert report_strict.to_dict()["all_shards_verified_locally"] is False
+    assert "1/2 shards unverified locally" in report_strict.to_dict()["verification_scope_summary"]
 
     report_fast = _verify_checkpoint_dir_with_manifest(
         ckpt,
@@ -474,6 +478,7 @@ def test_partial_shards_separates_verified_and_structure_checked(tmp_path: pathl
     assert report_fast.verified_shards == ()
     assert report_fast.structure_checked_shards == ("model-00002-of-000002.safetensors",)
     assert report_fast.unverified_shards == ("model-00001-of-000002.safetensors",)
+    assert report_fast.to_dict()["all_shards_verified_locally"] is False
 
     (ckpt / "model-00002-of-000002.safetensors").unlink()
     with pytest.raises(CheckpointIdentityError) as exc_none:
@@ -782,6 +787,8 @@ def test_cli_end_to_end_offline_and_rejects_manifest_override(
         [
             "--checkpoint-dir",
             str(ckpt),
+            "--checkpoint-dir-label",
+            "<KIMI_K31_CHECKPOINT_DIR>",
             "--mode",
             "full",
             "--repo-id",
@@ -798,6 +805,8 @@ def test_cli_end_to_end_offline_and_rejects_manifest_override(
     raw = out_file.read_text(encoding="utf-8")
     assert raw.endswith("\n")
     report = json.loads(raw)
+    assert report["checkpoint_dir"] == "<KIMI_K31_CHECKPOINT_DIR>"
+    assert report["all_shards_verified_locally"] is True
     assert report["verified_shards_count"] == 2
     assert report["hf_tree_audit"]["shards_matched"] == 2
     assert report["manifest_digest"] == compute_manifest_digest(manifest)

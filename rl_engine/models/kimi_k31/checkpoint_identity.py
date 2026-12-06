@@ -295,6 +295,40 @@ class VerificationReport:
     hf_tree_audit: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        total_shards = (
+            len(self.verified_shards)
+            + len(self.structure_checked_shards)
+            + len(self.unverified_shards)
+        )
+        all_shards_verified_locally = bool(
+            self.shard_digests_verified
+            and len(self.verified_shards) == total_shards
+            and total_shards > 0
+            and len(self.unverified_shards) == 0
+            and len(self.structure_checked_shards) == 0
+        )
+        if all_shards_verified_locally:
+            scope_summary = f"full: {total_shards}/{total_shards} shards byte-verified locally"
+        elif self.mode == "partial_shards" and self.shard_digests_verified:
+            scope_summary = (
+                f"partial_shards: {len(self.verified_shards)}/{total_shards} shards "
+                f"byte-verified locally by SHA-256; "
+                f"{len(self.unverified_shards)}/{total_shards} shards unverified locally "
+                "(pinned via HF LFS metadata)"
+            )
+        elif self.mode == "partial_shards":
+            scope_summary = (
+                f"partial_shards (structure-only, no SHA-256): "
+                f"{len(self.structure_checked_shards)}/{total_shards} shards "
+                f"structure-checked locally; "
+                f"{len(self.unverified_shards)}/{total_shards} shards unverified locally"
+            )
+        else:
+            scope_summary = (
+                f"metadata_only: 0/{total_shards} shards verified locally "
+                f"({len(self.unverified_shards)}/{total_shards} shards unverified locally)"
+            )
+
         out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "mode": self.mode,
@@ -307,6 +341,8 @@ class VerificationReport:
             "missing_optional_files": list(self.missing_optional_files),
             "index_verified": self.index_verified,
             "index_summary_checked": dict(self.index_summary_checked),
+            "all_shards_verified_locally": all_shards_verified_locally,
+            "verification_scope_summary": scope_summary,
             "shard_digests_verified": self.shard_digests_verified,
             "verified_shards_count": len(self.verified_shards),
             "verified_shards": list(self.verified_shards),
@@ -314,11 +350,7 @@ class VerificationReport:
             "structure_checked_shards": list(self.structure_checked_shards),
             "unverified_shards_count": len(self.unverified_shards),
             "unverified_shards": list(self.unverified_shards),
-            "total_shards": (
-                len(self.verified_shards)
-                + len(self.structure_checked_shards)
-                + len(self.unverified_shards)
-            ),
+            "total_shards": total_shards,
             "shard_details": [dict(d) for d in self.shard_details],
         }
         if self.hf_tree_audit is not None:
@@ -1540,6 +1572,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Offline JSON snapshot of paginated HF tree API entries to verify per-path.",
     )
     parser.add_argument(
+        "--checkpoint-dir-label",
+        type=str,
+        default=None,
+        help=(
+            "Optional label written to report.checkpoint_dir instead of the local filesystem "
+            "path (e.g. '<KIMI_K31_CHECKPOINT_DIR>')."
+        ),
+    )
+    parser.add_argument(
         "--out",
         type=pathlib.Path,
         default=None,
@@ -1566,7 +1607,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.checkpoint_dir is None and not args.verify_hf_tree and args.hf_tree_json is None:
         parser.error("Provide --checkpoint-dir, --verify-hf-tree, or --hf-tree-json.")
 
-    # Validate declared repo_id / commit_sha upfront for ALL CLI modes (including hf_tree_only).
+    # Validate declared repo_id / commit_sha upfront across all verification modes.
     declared_identity = _resolve_declared_identity(args.repo_id, args.commit_sha, manifest)
 
     hf_tree_audit: dict[str, Any] | None = None
@@ -1588,6 +1629,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_missing_optional=args.allow_missing_optional,
         )
         payload = report.to_dict()
+        if args.checkpoint_dir_label is not None:
+            payload["checkpoint_dir"] = args.checkpoint_dir_label
         if hf_tree_audit is not None:
             payload["hf_tree_audit"] = hf_tree_audit
     else:
