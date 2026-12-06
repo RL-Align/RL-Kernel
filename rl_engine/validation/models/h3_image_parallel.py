@@ -84,22 +84,14 @@ class GridTraining:
     checkpoint_blocks: bool = False
 
 
-class _BlockLeaves(dict):
-    """The leaves ``run_tp_block_rows`` registers, with the frozen ones taken out of autograd.
+def _lora_leaf(name: str) -> bool:
+    """``run_tp_block_rows(trainable=)`` of a block outside ``train_blocks``: its base is frozen.
 
-    The block makes every projection shard and LoRA tensor a gradient leaf. A shard of a block
-    outside ``train_blocks`` is frozen: it stops requiring a gradient as it is registered, so
-    autograd keeps no gradient for it (the H3 backward still computes its product).
+    Only the LoRA tensors become gradient leaves; the projection shards stay constants, so the
+    H3 backward does not compute their weight gradients at all.
     """
 
-    def __init__(self, train_base: bool) -> None:
-        super().__init__()
-        self.train_base = train_base
-
-    def __setitem__(self, name: str, tensor: torch.Tensor) -> None:
-        if not self.train_base and not name.startswith("lora."):
-            tensor.requires_grad_(False)
-        super().__setitem__(name, tensor)
+    return name.startswith("lora.")
 
 
 def _sink_on_grad(sink: Callable[[int, str, torch.Tensor], None], block: int, name: str, leaf):
@@ -307,7 +299,7 @@ class ParallelImageTransformer:
 
         def block(index: int, h: torch.Tensor) -> torch.Tensor:
             lora = training.lora[index] if training.lora is not None else None
-            leaves = _BlockLeaves(index in training.train_blocks)
+            leaves: dict[str, torch.Tensor] = {}
             out = h3_tp.run_tp_block_rows(
                 strict._block_weights[index],
                 h,
@@ -322,13 +314,13 @@ class ParallelImageTransformer:
                 leaves=leaves,
                 lora=None if lora is None else lora["tensors"],
                 lora_scale=2.0 if lora is None else float(lora["scale"]),
+                trainable=None if index in training.train_blocks else _lora_leaf,
             )
             if training.grad_sink is not None:
                 # a recomputation under checkpointing registers its own leaves too; the sink
                 # refuses a second gradient of one tensor
                 for name, leaf in leaves.items():
-                    if leaf.requires_grad:
-                        _sink_on_grad(training.grad_sink, index, name, leaf)
+                    _sink_on_grad(training.grad_sink, index, name, leaf)
             return out
 
         for index in range(strict.num_layers):
