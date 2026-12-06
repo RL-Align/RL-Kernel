@@ -160,6 +160,30 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
         "rl_engine.backends.shared.triton.model_specific.qwenimage."
         "latent_pack_unpack.TritonLatentUnpackOp"
     )
+    CUDA_QWENIMAGE_TP_QKV_BIAS_GEMM = (
+        "rl_engine.backends.cuda.model_specific.qwenimage."
+        "tp_qkv_bias_gemm.QwenImageTPQKVBiasGemmCudaOp"
+    )
+    CUDA_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM = (
+        "rl_engine.backends.cuda.model_specific.qwenimage."
+        "tp_attn_out_bias_gemm.QwenImageTPAttnOutBiasGemmCudaOp"
+    )
+    CUDA_QWENIMAGE_TP_MLP_GEMM_GELU = (
+        "rl_engine.backends.cuda.model_specific.qwenimage."
+        "tp_mlp_gemm_gelu.QwenImageTPMlpGemmGeluCudaOp"
+    )
+    PYTORCH_QWENIMAGE_TP_MLP_GEMM_GELU = (
+        "rl_engine.reference.model_specific.qwenimage."
+        "tp_mlp_gemm_gelu.QwenImageTPMlpGemmGeluReference"
+    )
+    PYTORCH_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM = (
+        "rl_engine.reference.model_specific.qwenimage."
+        "tp_attn_out_bias_gemm.QwenImageTPAttnOutBiasGemmReference"
+    )
+    PYTORCH_QWENIMAGE_TP_QKV_BIAS_GEMM = (
+        "rl_engine.reference.model_specific.qwenimage."
+        "tp_qkv_bias_gemm.QwenImageTPQKVBiasGemmReference"
+    )
     # Batch-invariant deterministic GEMM (WS1 #146)
     CUDA_DET_GEMM = "rl_engine.kernels.ops.cuda.matmul.det_gemm.DetGemmOp"
     TRITON_DET_GEMM = "rl_engine.kernels.ops.triton.matmul.det_gemm.TritonDetGemmOp"
@@ -944,6 +968,30 @@ class KernelRegistry:
                 if platform == "cuda":
                     backends.insert(0, OpBackend[f"CUDA_LATENT_{direction}"])
                 ops[f"latent_{direction.lower()}"] = backends
+        for platform in ("rocm", "npu", "musa"):
+            self._priority_map[platform]["qwenimage_tp_qkv_bias_gemm"] = []
+        self._priority_map["cuda"]["qwenimage_tp_qkv_bias_gemm"] = [
+            OpBackend.CUDA_QWENIMAGE_TP_QKV_BIAS_GEMM
+        ]
+        self._priority_map["cpu"]["qwenimage_tp_qkv_bias_gemm"] = [
+            OpBackend.PYTORCH_QWENIMAGE_TP_QKV_BIAS_GEMM
+        ]
+        for platform in ("rocm", "npu", "musa"):
+            self._priority_map[platform]["qwenimage_tp_attn_out_bias_gemm"] = []
+        self._priority_map["cuda"]["qwenimage_tp_attn_out_bias_gemm"] = [
+            OpBackend.CUDA_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM
+        ]
+        self._priority_map["cpu"]["qwenimage_tp_attn_out_bias_gemm"] = [
+            OpBackend.PYTORCH_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM
+        ]
+        for platform in ("rocm", "npu", "musa"):
+            self._priority_map[platform]["qwenimage_tp_mlp_gemm_gelu"] = []
+        self._priority_map["cuda"]["qwenimage_tp_mlp_gemm_gelu"] = [
+            OpBackend.CUDA_QWENIMAGE_TP_MLP_GEMM_GELU
+        ]
+        self._priority_map["cpu"]["qwenimage_tp_mlp_gemm_gelu"] = [
+            OpBackend.PYTORCH_QWENIMAGE_TP_MLP_GEMM_GELU
+        ]
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
         self._adjust_priority_for_hardware()
         self._adjust_priority_from_env()
