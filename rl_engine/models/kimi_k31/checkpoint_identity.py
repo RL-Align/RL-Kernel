@@ -810,10 +810,12 @@ def parse_safetensors_header(
     tensors: dict[str, dict[str, Any]] = {}
     for key, entry in header_obj.items():
         if key == "__metadata__":
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or not all(
+                isinstance(mk, str) and isinstance(mv, str) for mk, mv in entry.items()
+            ):
                 raise CheckpointIdentityError(
                     "safetensors_invalid_header",
-                    f"__metadata__ in {p} must be a JSON object.",
+                    f"__metadata__ in {p} must be a JSON object mapping strings to strings.",
                     details={"path": str(p)},
                 )
             continue

@@ -665,6 +665,20 @@ def test_safetensors_header_checks_dtype_shape_byte_length(tmp_path: pathlib.Pat
         parse_safetensors_header(bad_dtype)
     assert exc_dtype.value.reason_code == "safetensors_invalid_header"
 
+    # (c) Non-string __metadata__ value (equal-length replacement "pt" -> 1234) fails closed
+    shard_path.write_bytes(orig_bytes)
+    bad_meta = orig_bytes.replace(b'"format":"pt"', b'"format":1234', 1)
+    assert bad_meta != orig_bytes and len(bad_meta) == len(orig_bytes)
+    shard_path.write_bytes(bad_meta)
+    with pytest.raises(CheckpointIdentityError) as exc_meta:
+        parse_safetensors_header(shard_path)
+    assert exc_meta.value.reason_code == "safetensors_invalid_header"
+    with pytest.raises(CheckpointIdentityError) as exc_meta_fast:
+        _verify_checkpoint_dir_with_manifest(
+            ckpt, mode="partial_shards", verify_sha256=False, manifest=manifest
+        )
+    assert exc_meta_fast.value.reason_code == "safetensors_invalid_header"
+
 
 def test_safetensors_header_rejects_overlap_and_gap_and_allows_zero_len(
     tmp_path: pathlib.Path,
