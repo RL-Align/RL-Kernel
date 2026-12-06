@@ -1,0 +1,31 @@
+{
+  "pin_id": "sglang_qwen3_6_rollout_v1",
+  "scope": "RFC #642 Task 46: Qwen/Qwen3.6-35B-A3B rollout through the RL-Kernel SGLang adapter (rl_engine.integrations.engines.rollout.sglang.qwen3_5_moe)",
+  "sglang": {
+    "repository": "https://github.com/sgl-project/sglang",
+    "branch": "sglang-miles",
+    "commit": "297e54fd105e974cdf401e5b4d20253a22c16f90",
+    "commit_date": "2026-10-28",
+    "python_package": "python/sglang",
+    "seam_files_digest": "8a300d058c58b82ce78bcc22d0e307a3b772057e2e3f050b0719b79eeab2aa59",
+    "why_this_commit": "The miles recipe pins no SGLang commit: its image takes the sglang-miles branch head at build time. 297e54fd is the last sglang-miles commit before the miles pin, and the commit the adapter was validated on."
+  },
+  "miles": {
+    "repository": "https://github.com/radixark/miles",
+    "commit": "65feb4a616bd935890cdac6ca06b1dca5cee28dd"
+  },
+  "runtime": {
+    "image": "radixark/miles:inkling-2-mini",
+    "image_sglang_dist_version": "0.5.24.dev105+g6840aa6",
+    "image_sglang_seam_files_digest": "17e5b35b",
+    "image_sglang_status": "refused by the adapter: not a validated revision",
+    "how": "Put <checkout>/python in front of the image's SGLang on PYTHONPATH. The checkout must be full (not sparse).",
+    "torch": "2.14.1+cu130",
+    "sglang_kernel": "0.4.11",
+    "notes": [
+      "sglang-kernel 0.4.11 has no FA3, so on SM90 pass attention_backend=\"triton\"; SGLang's SM90 default is FA3.",
+      "RL-Kernel's _C needs -std=c++20 for host C++ against torch 2.14 (build_tools/extensions.py picks it from the torch version)."
+    ]
+  },
+  "check": "python tools/validation/models/qwen3_5_moe_sglang_rollout.py check-sglang --root <checkout>/python/sglang"
+}

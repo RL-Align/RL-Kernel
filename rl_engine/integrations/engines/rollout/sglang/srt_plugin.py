@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""SGLang runtime (``sglang.srt``) plugin: the Qwen3.6 rollout adapter in every TP worker.
+
+SGLang loads the entry points of group ``sglang.srt.plugins`` in every scheduler / TP-worker
+process (``load_plugins()``; ``SGLANG_PLUGINS`` may whitelist names) and then applies the hooks
+they registered. RL-Kernel registers :func:`register_sglang_srt_plugin` as
+``rl_kernel_qwen3_5_moe`` (``pyproject.toml``). It does nothing, and writes nothing, unless
+:data:`MODE_ENV` names a mode. Then it hooks ``TpModelWorker.init_attention_backends`` (AFTER):
+the model's weights are loaded and its attention backends exist, and no CUDA graph has been
+captured yet. There :func:`install_in_model_runner`
+
+* builds the independent target-logprob capture on the worker's lm_head shard;
+* installs the adapter (``qwen3_5_moe.install_qwen3_5_moe_sglang``) on ``model_runner.model``
+  with the worker's server settings and TP size; any refusal stops the worker before it serves;
+* feeds the capture: the backbone's output (``model.model``) and every ``ModelRunner.sample``;
+* guards the model forward: after each one the readback must show every site ran once.
+
+Configuration crosses process boundaries as environment variables
+(:meth:`SGLangRolloutConfig.to_environment`): the orchestrator that starts SGLang engines
+(RFC #642 Task 44, miles) sets them in the engine actor's environment. Per-rank reports go to
+``<readback dir>/sglang/rank<r>.json`` and the captured logprobs to
+``<readback dir>/sglang/rank<r>-target-logprobs.jsonl``; the subdirectory keeps them apart from
+the ``<framework>-<target>-<pid>.json`` records of the shared integration readback.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from rl_engine.integrations.engines.rollout.sglang import qwen3_5_moe as adapter
+from rl_engine.integrations.engines.rollout.sglang.logprob_capture import TargetLogprobCapture
+
+PLUGIN_NAME = "rl_kernel_qwen3_5_moe"
+MODE_ENV = "RL_KERNEL_SGLANG_ROLLOUT"
+READBACK_ENV = "RL_KERNEL_SGLANG_READBACK_DIR"
+CAPTURE_ENV = "RL_KERNEL_SGLANG_CAPTURE_LOGPROBS"
+SHADOW_ENV = "RL_KERNEL_SGLANG_SHADOW"
+UNTESTED_ENV = "RL_KERNEL_SGLANG_ALLOW_UNTESTED"
+TARGET = "sglang.srt.managers.tp_worker.TpModelWorker.init_attention_backends"
+HANDLE = "rl_kernel_sglang_handle"
+_OFF = {"", "0", "off", "false", "no", "none"}
+_ON = {"1", "on", "true", "yes"}
+
+
+def _flag(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _ON:
+        return True
+    if value in _OFF:
+        return False
+    raise ValueError(f"{name}={raw!r}: expected one of {sorted(_ON | _OFF - {''})}")
+
+
+@dataclass(frozen=True)
+class SGLangRolloutConfig:
+    """What the plugin installs in each SGLang worker."""
+
+    mode: str
+    readback_dir: str | None = None
+    capture_logprobs: bool = True
+    shadow: bool = False
+    allow_untested: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode not in adapter.MODES:
+            raise ValueError(f"mode must be one of {adapter.MODES}, got {self.mode!r}")
+        if self.mode == "strict" and self.allow_untested:
+            raise ValueError("allow_untested is refused in strict mode")
+
+    @classmethod
+    def from_environment(cls, env: Mapping[str, str] | None = None) -> SGLangRolloutConfig | None:
+        """The config, or ``None`` when the adapter is disabled (no hook, no files)."""
+
+        env = os.environ if env is None else env
+        mode = env.get(MODE_ENV, "").strip().lower()
+        if mode in _OFF:
+            return None
+        readback = env.get(READBACK_ENV, "").strip() or None
+        return cls(
+            mode=mode,
+            readback_dir=readback,
+            capture_logprobs=_flag(env, CAPTURE_ENV, True),
+            shadow=_flag(env, SHADOW_ENV, False),
+            allow_untested=_flag(env, UNTESTED_ENV, False),
+        )
+
+    def to_environment(self) -> dict[str, str]:
+        """Environment for an SGLang engine process (set by the orchestrator, Task 44)."""
+
+        return {
+            MODE_ENV: self.mode,
+            READBACK_ENV: self.readback_dir or "",
+            CAPTURE_ENV: "1" if self.capture_logprobs else "0",
+            SHADOW_ENV: "1" if self.shadow else "0",
+            UNTESTED_ENV: "1" if self.allow_untested else "0",
+        }
+
+
+def register_sglang_srt_plugin() -> None:
+    """``sglang.srt.plugins`` entry point; inactive unless :data:`MODE_ENV` names a mode."""
+
+    config = SGLangRolloutConfig.from_environment()
+    if config is None:
+        return
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    def after_init_attention_backends(result, worker, *args, **kwargs):
+        install_in_model_runner(worker.model_runner, config)
+        return result
+
+    HookRegistry.register(TARGET, after_init_attention_backends, HookType.AFTER)
+
+
+def _rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def _engine_config(model_runner: Any) -> dict[str, Any]:
+    args = model_runner.server_args
+    backend = getattr(model_runner, "attn_backend", None)
+    linear = getattr(backend, "linear_attn_backend", None)
+    dispatcher = getattr(linear, "kernel_dispatcher", None)
+    names = (
+        "attention_backend",
+        "linear_attn_backend",
+        "moe_runner_backend",
+        "bf16_gemm_backend",
+        "sampling_backend",
+        "enable_deterministic_inference",
+        "disable_overlap_schedule",
+        "mamba_ssm_dtype",
+        "tp_size",
+    )
+    out: dict[str, Any] = {name: _plain(getattr(args, name, None)) for name in names}
+    out["attn_backend_class"] = type(backend).__name__ if backend is not None else None
+    out["full_attn_backend_class"] = type(getattr(backend, "full_attn_backend", None)).__name__
+    out["linear_attn_backend_class"] = type(linear).__name__ if linear is not None else None
+    for kind in ("decode_kernel", "extend_kernel"):
+        kernel = getattr(dispatcher, kind, None)
+        out[f"gdn_{kind}_class"] = type(kernel).__name__ if kernel is not None else None
+    return out
+
+
+def _plain(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def _tp_size(model_runner: Any) -> int:
+    return int(getattr(model_runner.server_args, "tp_size", 1) or 1)
+
+
+def _capture(model: Any, tp: int, directory: Path | None) -> TargetLogprobCapture:
+    lm_head = model.lm_head
+    vocab = int(getattr(lm_head, "org_vocab_size", None) or model.config.vocab_size)
+    group = None
+    start = 0
+    if tp > 1:
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        group = get_tp_group().device_group
+        start = int(lm_head.shard_indices.org_vocab_start_index)
+    path = None if directory is None else directory / f"rank{_rank()}-target-logprobs.jsonl"
+    return TargetLogprobCapture(
+        lm_head_weight=lm_head.weight,
+        vocab_size=vocab,
+        tp=tp,
+        tp_group=group,
+        vocab_start=start,
+        path=path,
+    )
+
+
+def install_in_model_runner(model_runner: Any, config: SGLangRolloutConfig | None = None):
+    """Install the adapter on one TP worker's model; refusals stop the worker."""
+
+    config = config or SGLangRolloutConfig.from_environment()
+    if config is None:
+        return None
+    model = model_runner.model
+    tp = _tp_size(model_runner)
+    directory = Path(config.readback_dir) / "sglang" if config.readback_dir else None
+    report_path = None if directory is None else directory / f"rank{_rank()}.json"
+    if directory is not None:
+        directory.mkdir(parents=True, exist_ok=True)
+    engine = _engine_config(model_runner)
+    try:
+        capture = _capture(model, tp, directory) if config.capture_logprobs else None
+        handle = adapter.install_qwen3_5_moe_sglang(
+            model,
+            mode=config.mode,
+            tp=tp,
+            server_args=model_runner.server_args,
+            allow_untested=config.allow_untested,
+            capture=capture,
+            shadow=config.shadow,
+            engine=engine,
+            linear_backend=getattr(
+                getattr(model_runner, "attn_backend", None), "linear_attn_backend", None
+            ),
+        )
+    except Exception as error:
+        if report_path is not None:
+            refused = {
+                "contract": adapter.CONTRACT,
+                "mode": config.mode,
+                "tp": tp,
+                "refused": str(error),
+                "sglang": adapter.sglang_identity(),
+                "engine_config": engine,
+            }
+            report_path.write_text(json.dumps(refused, indent=2) + "\n")
+        raise
+
+    def write() -> None:
+        if report_path is not None:
+            report_path.write_text(json.dumps(handle.report(), indent=2) + "\n")
+
+    def on_forward() -> None:
+        if handle.forwards <= 256 or handle.forwards % 64 == 0:
+            write()
+
+    if capture is not None:
+        backbone = model.model
+        backbone_forward = backbone.forward
+
+        def captured_backbone(*args, **kwargs):
+            out = backbone_forward(*args, **kwargs)
+            capture.on_hidden(out)
+            return out
+
+        handle._set(backbone, "forward", captured_backbone)
+        sample = model_runner.sample
+
+        def captured_sample(logits_output, forward_batch, *args, **kwargs):
+            next_ids = sample(logits_output, forward_batch, *args, **kwargs)
+            capture.on_sample(forward_batch, next_ids, logits_output)
+            return next_ids
+
+        handle._set(model_runner, "sample", captured_sample)
+        handle.overrides.append("model.model.forward + ModelRunner.sample: target-logprob capture")
+    adapter.guard_model_forward(handle, model, on_forward=on_forward)
+    handle._set(model_runner, HANDLE, handle)
+    write()
+    atexit.register(write)
+    return handle
