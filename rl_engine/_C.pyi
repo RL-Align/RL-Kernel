@@ -764,3 +764,22 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_dsa_sparse_fwd_recompute(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    topk_idx: torch.Tensor,
+    scale: float,
+    gate: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
+def k31_dsa_sparse_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    topk_idx: torch.Tensor,
+    pre_gate_o: torch.Tensor,
+    lse: torch.Tensor,
+    dy: torch.Tensor,
+    scale: float,
+    gate: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...

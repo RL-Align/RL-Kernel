@@ -281,6 +281,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # Kimi-K3.1 zero-atomic deterministic DSA sparse backward (RFC #924 item 18).
+            cuda_sources.append("csrc/cuda/attention/k31_dsa_sparse_bwd.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
