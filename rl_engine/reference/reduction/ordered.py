@@ -4,25 +4,25 @@
 
 Import ``ordered`` from ``rl_engine.reference.reduction``. To compare the two
 backends, prepare the same values, dtype and padding, then pass the same axis
-and ordering. A nonempty input needs a registered strategy. While the registry
-is empty, the reference handles empty shapes and raises ``NotImplementedError``
-for inputs that require arithmetic.
+and ordering. Omitting the ordering selects ``COLUMN_FOLD_256``.
 """
 
-from collections.abc import Callable
-
-import torch
 from torch import Tensor
 
-# A combiner takes two partial results and returns one tensor of the same shape and dtype.
-Combine = Callable[[Tensor, Tensor], Tensor]
+from rl_engine.reference.reduction import ReductionOrdering
+from rl_engine.reference.reduction.order.column_fold_256 import _column_fold_256
+from rl_engine.reference.reduction.order.combiners import Combine, add, mul
+
+__all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
+
+_IMPLEMENTATIONS = {ReductionOrdering.COLUMN_FOLD_256: _column_fold_256}
 
 
 def reduce(
     input: Tensor,
     axis: int | None,
     combine_fn: Combine,
-    reduction_ordering: str | None = None,
+    reduction_ordering: ReductionOrdering | None = None,
 ) -> Tensor:
     """Reduce a tensor along one axis with a pure elementwise binary callable.
 
@@ -31,39 +31,42 @@ def reduce(
     The result retains the input device and dtype and has the remaining
     dimensions. Reducing all elements gives a scalar tensor.
 
-    ``combine_fn(left, right)`` must return a tensor of the same dtype as its
-    operands. Use ``torch.add`` or ``torch.mul`` for the built-ins. Pass the
-    same enum member's ``.value`` as ``reduction_ordering`` on both backends to
-    fix the operand order, or ``None`` for the shared default.
+    The caller chooses the input dtype and an elementwise ``combine_fn(left, right)``
+    that preserves it. The strategy calls that function directly. To compare with
+    Triton, supply equivalent arithmetic on the same prepared values and pass the
+    same ``ReductionOrdering`` member, or ``None`` for the shared default.
 
     A non-callable combiner raises ``TypeError``. A zero-length reduction axis
     raises ``ValueError``. Along axis 1, shape ``(2, 0)`` has two empty rows
     and raises this error. Shape ``(0, 3)`` has no output rows and returns
-    shape ``(0,)``. Nonempty inputs raise ``NotImplementedError`` while the
-    strategy registry is empty.
+    shape ``(0,)``.
     """
     if not callable(combine_fn):
         raise TypeError("combine_fn must be an elementwise binary callable")
+    if reduction_ordering is None:
+        reduction_ordering = ReductionOrdering.COLUMN_FOLD_256
+    implementation = _IMPLEMENTATIONS.get(reduction_ordering)
+    if implementation is None:
+        if isinstance(reduction_ordering, ReductionOrdering):
+            raise NotImplementedError(f"Missing PyTorch reduction for {reduction_ordering.value}")
+        raise ValueError(f"Unknown reduction_ordering {reduction_ordering!r}")
     if input.numel() == 0:
-        rows = input.reshape(-1) if axis is None else input.movedim(axis, -1)
-        if rows.shape[-1] == 0:
+        if axis is None or input.size(axis) == 0:
             raise ValueError("ordered reductions require a nonempty reduction axis")
-        return rows[..., 0]  # The reduction axis has values, but there are no output rows.
-
-    # TODO: Dispatch nonempty inputs when the first strategy lands.
-    raise NotImplementedError("No ordered reduction strategy is implemented yet")
+        return input.select(axis, 0)  # No output rows need a combine.
+    return implementation(input, axis, combine_fn)
 
 
 def sum(
     input: Tensor,
     axis: int | None = None,
-    reduction_ordering: str | None = None,
+    reduction_ordering: ReductionOrdering | None = None,
 ) -> Tensor:
     """Sum in the input dtype using ``reduce(input, axis, torch.add, reduction_ordering)``.
 
     Omitting ``axis`` sums the whole tensor to a scalar. For one FP32 sum per
     matrix row, use ``ordered.sum(x.to(torch.float32), axis=-1)``. To reproduce
-    a particular Triton tree, pass its strategy's string value as
+    a particular Triton tree, pass its ``ReductionOrdering`` member as
     ``reduction_ordering``. The empty-axis rules are the same as for ``reduce``.
     """
-    return reduce(input, axis, torch.add, reduction_ordering)
+    return reduce(input, axis, add, reduction_ordering)
