@@ -38,10 +38,10 @@ requires_kernels = pytest.mark.skipif(
 )
 
 
-def _run(cuts, train=True, control=None):
+def _run(cuts, train=True, control=None, layers=LAYERS):
     torch.use_deterministic_algorithms(True)
     dims = kp.FixtureDims.tiny()
-    m = plan_stages(LAYERS, len(cuts) + 1, cuts=cuts or None)
+    m = plan_stages(layers, len(cuts) + 1, cuts=cuts or None)
     fixtures = [kp.K31PipelineFixture(dims, s, device="cuda") for s in m.stages]
     passes = kp.make_requests(SEQLENS, dims.vocab, "cuda")
     logp, reports, traces = kp.run_serial(fixtures, passes, train=train, control=control)
@@ -60,6 +60,13 @@ def reference():
     return _run(())
 
 
+@pytest.fixture(scope="module")
+def reference25():
+    if not _strict_kernels_available():
+        pytest.skip("needs CUDA and rl_engine._C with the K3.1 kernels")
+    return _run((), layers=25)
+
+
 @requires_kernels
 @pytest.mark.parametrize("cuts", [(12,), (6,), (3, 7, 12), (4, 8, 11), (2, 4, 6, 8, 10, 11, 12)])
 def test_split_is_bitwise(reference, cuts):
@@ -73,6 +80,23 @@ def test_split_is_bitwise(reference, cuts):
     for b in m.boundaries():
         rep = reports[b.dst]
         assert f"0|{b.layer}|block_residual" in rep["forward"]["received"]
+
+
+@requires_kernels
+@pytest.mark.parametrize("cuts", [(12, 24), (18,), (6, 13, 18, 24)])
+def test_25_layers_block_residual_gradient_crosses(reference25, cuts):
+    """Cuts inside block 1 hand back a partial ``block_residual`` gradient (k = 2)."""
+    _, ref_logp, _, _, ref_grads = reference25
+    m, logp, reports, _, grads = _run(cuts, layers=25)
+    assert all(torch.equal(a, b) for a, b in zip(ref_logp, logp))
+    assert set(grads) == set(ref_grads)
+    assert all(torch.equal(ref_grads[k], grads[k]) for k in grads)
+    assert kp.handoff_problems(reports, len(SEQLENS), train=True) == []
+    k2 = [b for b in m.boundaries() if b.entries >= 2]
+    assert k2
+    for b in k2:
+        assert f"0|{b.layer}|block_residual" in reports[b.dst]["backward"]["sent"]
+        assert f"0|{b.layer}|block_residual" in reports[b.src]["backward"]["received"]
 
 
 @requires_kernels

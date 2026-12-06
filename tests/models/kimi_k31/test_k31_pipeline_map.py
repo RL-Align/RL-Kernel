@@ -164,7 +164,7 @@ def test_footprint_per_stage_sums_to_checkpoint():
 
 def test_wire_and_handoff_problems():
     a = {"layer": 6, "hidden": "torch.bfloat16", "block_residual": "torch.bfloat16",
-         "entries": 1, "width": 7168}  # fmt: skip
+         "entries": 1, "width": 7168, "block_residual_grad": False}  # fmt: skip
     assert kp.wire_problems([(a, None), (None, a)]) == []
     bad = dict(a, hidden="torch.float32")
     assert "hidden" in kp.wire_problems([(bad, None), (None, a)])[0]
@@ -181,6 +181,15 @@ def test_wire_and_handoff_problems():
     assert kp.handoff_problems(good, 1, train=False) == []
     changed = [rep(0, 0, 6, fs=sent), rep(1, 6, 13, fr=dict(sent, **{"0|6|hidden": "z"}))]
     assert "arrived changed" in kp.handoff_problems(changed, 1, train=False)[0]
+
+
+def test_block_residual_gradient_rule():
+    # block start 0 is the frozen embedding output: no gradient crosses while k == 1
+    assert not kp.block_residual_needs_grad(1)
+    assert kp.block_residual_needs_grad(2)
+    assert kp.block_residual_needs_grad(1, embedding_trainable=True)
+    m = plan_stages(25, 3, cuts=(6, 18))
+    assert [b.entries for b in m.boundaries()] == [1, 2]
 
 
 def test_control_kinds():

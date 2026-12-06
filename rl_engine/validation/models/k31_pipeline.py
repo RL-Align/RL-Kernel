@@ -177,6 +177,16 @@ class FixtureDims:
         return dict(self.__dict__)
 
 
+def block_residual_needs_grad(entries: int, embedding_trainable: bool = False) -> bool:
+    """Whether ``block_residual [T, k, H]`` carries a gradient back over a boundary.
+
+    Block start 0 is the embedding output: with the embedding frozen (LoRA RL) it has no
+    gradient, so a boundary inside block 0 (``k == 1``) hands back the ``hidden`` gradient only.
+    Block starts ``1..`` depend on earlier layers' adapters.
+    """
+    return entries >= 2 or embedding_trainable
+
+
 def layer_kind(index: int) -> str:
     """``"kda"`` or ``"dsa"`` for 0-based layer ``index`` (pinned K3.1 schedule)."""
     return "dsa" if (index + 1) in DSA_LAYERS_1BASED else "kda"
@@ -550,6 +560,7 @@ class K31PipelineFixture:
             "block_residual": str(self.act_dtype),
             "entries": self.stage.entries_out,
             "width": self.dims.hidden,
+            "block_residual_grad": block_residual_needs_grad(self.stage.entries_out),
         }
 
     def wire_in(self) -> dict[str, Any] | None:
@@ -563,6 +574,7 @@ class K31PipelineFixture:
             "block_residual": dtype,
             "entries": self.stage.entries_in,
             "width": self.dims.hidden,
+            "block_residual_grad": block_residual_needs_grad(self.stage.entries_in),
         }
 
 
@@ -726,7 +738,7 @@ def wire_problems(specs: Sequence[tuple[dict | None, dict | None]]) -> list[str]
         if out is None or into is None:
             problems.append(f"boundary {s}->{s + 1}: a side declares no wire")
             continue
-        for key in ("layer", "hidden", "block_residual", "entries", "width"):
+        for key in ("layer", "hidden", "block_residual", "entries", "width", "block_residual_grad"):
             if out[key] != into[key]:
                 problems.append(
                     f"boundary {s}->{s + 1} (layer {into['layer']}): {key} sent {out[key]} "
@@ -751,7 +763,10 @@ def handoff_problems(reports: Sequence[dict[str, Any]], passes: int, train: bool
             for key in sorted(set(sent) & set(received)):
                 if sent[key] != received[key]:
                     problems.append(f"{direction} {s}<->{s + 1}: {key} arrived changed")
-            need = {f"{n}|{dst['lo']}|{w}" for n in range(passes) for w in WIRE}
+            # every pass hands both tensors forward; backward the hidden gradient always returns,
+            # the block_residual one only when it requires grad (both ends then agree above)
+            names = WIRE if direction == "forward" else ("hidden",)
+            need = {f"{n}|{dst['lo']}|{w}" for n in range(passes) for w in names}
             missing = need - set(sent)
             if missing:
                 problems.append(f"{direction} {s}<->{s + 1}: not handed over: {sorted(missing)}")
@@ -871,7 +886,11 @@ class Pipeline:
         def boundary(spec: dict) -> tuple[torch.Tensor, torch.Tensor]:
             return (
                 _meta((T, H), _DTYPES[spec["hidden"]], train),
-                _meta((T, spec["entries"], H), _DTYPES[spec["block_residual"]], train),
+                _meta(
+                    (T, spec["entries"], H),
+                    _DTYPES[spec["block_residual"]],
+                    train and spec["block_residual_grad"],
+                ),
             )
 
         # receive buffers from the stage that owns them (agreed in ``agree``), never a guess
@@ -916,7 +935,10 @@ def run_serial(
                 if s > 0:
                     if control is not None and control.kind == "drop_state" and control.boundary == mod.stage.lo:
                         carried = (carried[0], carried[1][:, :-1])  # fmt: skip
-                    recv = tuple(t.detach().clone().requires_grad_(train) for t in carried)
+                    recv = tuple(
+                        t.detach().clone().requires_grad_(train and t.requires_grad)
+                        for t in carried
+                    )
                     ends.append(recv)
                     carried = recv
                 out = mod(*carried)
@@ -930,7 +952,8 @@ def run_serial(
                 # ends = [out0, in1, out1, in2, ..., outLast]
                 for s in range(len(mods) - 2, -1, -1):
                     outs, ins = ends[2 * s], ends[2 * s + 1]
-                    torch.autograd.backward(list(outs), [t.grad for t in ins])
+                    pairs = [(o, i.grad) for o, i in zip(outs, ins) if i.grad is not None]
+                    torch.autograd.backward([o for o, _ in pairs], [g for _, g in pairs])
     reports = [m.report() for m in mods]
     return logps, reports, traces
 
@@ -973,6 +996,7 @@ __all__ = [
     "StageModule",
     "Trace",
     "WireSpecError",
+    "block_residual_needs_grad",
     "digest",
     "expected_lora_keys",
     "grad_norm_clip_",
