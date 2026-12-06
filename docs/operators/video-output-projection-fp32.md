@@ -137,6 +137,14 @@ reduction lowering, so Triton 3.7.1 and 3.8.0 give the same bytes. Chunking is
 part of the declared arithmetic and does not depend on physical row placement
 or occupancy.
 
+What Triton chooses inside `tl.dot` is still the compiler's. The evidence so far:
+for the forward shape (`4096 x 5376 x 96`, tile `128 x 32`, four warps), the
+SM90 chunk partials and merged output are bitwise equal between Triton 3.7.1 and
+3.8.0. `tools/validation/operators/triton_lowering_fingerprint.py` records, per
+kernel and target, the FP instruction sequence each Triton emits, so two
+environments can be compared without the target GPU; its `--execute` mode runs
+the target's PTX locally and compares output bytes.
+
 ### Projection and Video Selection
 
 The projection returns every mixed-sequence row. A composition test applies
