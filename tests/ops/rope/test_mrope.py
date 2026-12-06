@@ -62,18 +62,20 @@ def _assert_bitwise_equal(got: torch.Tensor, want: torch.Tensor, label: str = ""
     )
 
 
-def _vllm_interleaved_mrope_ref(
+def _vllm_mrope_ref(
     x: torch.Tensor,
     positions_3d: torch.Tensor,
     *,
     rotary_dim: int = QWEN4_ROTARY_DIM,
     theta: float = QWEN4_THETA,
     mrope_section: tuple[int, int, int] = QWEN4_MROPE_SECTION,
+    interleaved: bool = True,
 ) -> torch.Tensor:
     """Reference mirroring vLLM MRotaryEmbedding + apply_interleaved_rope.
 
     The axis masks are copied from vLLM, so the hardcoded layouts in
     test_interleave_pattern_matches_hardcoded_layout check the rule itself.
+    ``interleaved=False`` follows vLLM's split-and-concatenate layout instead.
     Expects token-major x [T, H, D] and positions_3d [3, T].
     """
     half = rotary_dim // 2
@@ -83,11 +85,16 @@ def _vllm_interleaved_mrope_ref(
     freqs = positions_3d.to(dtype=torch.float32, device=x.device).unsqueeze(-1) * inv_freq
     cos_3, sin_3 = freqs.cos(), freqs.sin()
 
-    ch = torch.arange(half, device=x.device)
-    is_h = (ch % 3 == 1) & (ch < mrope_section[1] * 3)
-    is_w = (ch % 3 == 2) & (ch < mrope_section[2] * 3)
-    cos = torch.where(is_w, cos_3[2], torch.where(is_h, cos_3[1], cos_3[0])).unsqueeze(1)
-    sin = torch.where(is_w, sin_3[2], torch.where(is_h, sin_3[1], sin_3[0])).unsqueeze(1)
+    if interleaved:
+        ch = torch.arange(half, device=x.device)
+        is_h = (ch % 3 == 1) & (ch < mrope_section[1] * 3)
+        is_w = (ch % 3 == 2) & (ch < mrope_section[2] * 3)
+        cos = torch.where(is_w, cos_3[2], torch.where(is_h, cos_3[1], cos_3[0]))
+        sin = torch.where(is_w, sin_3[2], torch.where(is_h, sin_3[1], sin_3[0]))
+    else:
+        cos = torch.cat([c[i] for i, c in enumerate(cos_3.split(mrope_section, dim=-1))], dim=-1)
+        sin = torch.cat([s[i] for i, s in enumerate(sin_3.split(mrope_section, dim=-1))], dim=-1)
+    cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
 
     x_rot = x[..., :rotary_dim].float()
     x1, x2 = x_rot[..., :half], x_rot[..., half:]
@@ -126,16 +133,22 @@ class TestNativeMRoPEGolden:
         assert interleave_mrope_axes(axes, section, interleaved=True)[0].tolist() == expected
         assert _make_axis_indices(section, True, torch.device("cpu")).tolist() == expected
 
+    def test_non_interleaved_layout_is_contiguous_axis_blocks(self):
+        assert _make_axis_indices((13, 10, 9), False, torch.device("cpu")).tolist() == (
+            [0] * 13 + [1] * 10 + [2] * 9
+        )
+
+    @pytest.mark.parametrize("interleaved", [True, False])
     @pytest.mark.parametrize("section", [QWEN4_MROPE_SECTION, (13, 10, 9)])
     @pytest.mark.parametrize("dtype", DTYPES)
-    def test_matches_vllm_interleaved_reference_bitwise(self, dtype, section):
+    def test_matches_vllm_reference_bitwise(self, dtype, section, interleaved):
         gen = torch.Generator().manual_seed(42)
         x = torch.randn(19, 16, QWEN4_HEAD_DIM, generator=gen).to(dtype)
         pos = _make_vision_positions_3d(1, 19, torch.device("cpu"))[:, 0, :]
         op = NativeMRoPEOp()
-        got = op(x, pos, mrope_section=section)
-        ref = _vllm_interleaved_mrope_ref(x, pos, mrope_section=section)
-        _assert_bitwise_equal(got, ref, f"cpu vllm ref {dtype} {section}")
+        got = op(x, pos, mrope_section=section, interleaved=interleaved)
+        ref = _vllm_mrope_ref(x, pos, mrope_section=section, interleaved=interleaved)
+        _assert_bitwise_equal(got, ref, f"cpu vllm ref {dtype} {section} {interleaved=}")
 
     @pytest.mark.parametrize("dtype", DTYPES)
     def test_text_1d_matches_equal_3axis_positions(self, dtype):
@@ -317,7 +330,7 @@ class TestMRoPECudaCorrectness:
 
         out_4d = mrope_cuda(x_4d, pos_4d, cos_sin_cache=cache)
         out_3d = mrope_cuda(x_3d, pos_3d, cos_sin_cache=cache)
-        ref_3d = _vllm_interleaved_mrope_ref(x_3d, pos_3d)
+        ref_3d = _vllm_mrope_ref(x_3d, pos_3d)
 
         _assert_bitwise_equal(out_3d, ref_3d, f"3d vs vllm {dtype}")
         _assert_bitwise_equal(
