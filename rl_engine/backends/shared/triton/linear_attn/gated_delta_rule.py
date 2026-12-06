@@ -199,3 +199,83 @@ def launch_gated_delta_rule_recurrent(
         num_stages=NUM_STAGES,
     )
     return out, new_state
+
+
+_DECODE_OFFSETS: dict[torch.device, torch.Tensor] = {}
+
+
+def _decode_offsets(sequences: int, device: torch.device) -> torch.Tensor:
+    """``arange(sequences + 1)`` int64 on ``device``, from a cache grown in powers of two."""
+    cached = _DECODE_OFFSETS.get(device)
+    if cached is None or cached.numel() <= sequences:
+        size = triton.next_power_of_2(sequences + 1)
+        cached = torch.arange(max(size, 1024), dtype=torch.int64, device=device)
+        _DECODE_OFFSETS[device] = cached
+    return cached[: sequences + 1]
+
+
+def launch_gated_delta_rule_decode_(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    indices: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    num_k_heads: int,
+    scale: float,
+    use_qk_l2norm: bool,
+) -> torch.Tensor:
+    """One token per sequence, ``state`` updated in place; fills and returns ``out``.
+
+    This launches the canonical kernel itself, with the same constexprs, tile
+    shape and warps, and ``cu_seqlens = arange(B + 1)`` from a per-device
+    cache, so decode runs the very binary the recurrence runs. A separate
+    one-token specialization was measured not to be safe: on B200 (Triton 3.8)
+    it kept the outputs but changed ~1 % of the FP32 state bits, as vLLM
+    0.33's packed decode does, because the compiler schedules the state update
+    and the K reductions differently. In place is safe: slots are distinct, so
+    no program reads a tile another program writes. No host sync and no
+    allocation once the cache covers ``B``, so the launch can be captured in a
+    CUDA graph.
+    """
+    sequences = mixed_qkv.shape[0]
+    _, hv, v_dim, k_dim = state.shape
+    if sequences == 0 or hv == 0:
+        return out
+    block_k = triton.next_power_of_2(k_dim)
+    block_v = min(triton.next_power_of_2(v_dim), BLOCK_V)
+    grid = (triton.cdiv(v_dim, block_v), sequences * hv)
+    _gated_delta_rule_recurrent_kernel[grid](
+        mixed_qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state,
+        state,
+        out,
+        _decode_offsets(sequences, mixed_qkv.device),
+        indices,
+        float(scale),
+        mixed_qkv.stride(0),
+        a.stride(0),
+        b.stride(0),
+        state.stride(0),
+        H=num_k_heads,
+        HV=hv,
+        K=k_dim,
+        V=v_dim,
+        BK=block_k,
+        BV=block_v,
+        USE_QK_L2NORM=bool(use_qk_l2norm),
+        ROUND_STATE=state.dtype != torch.float32,
+        ROUND_BETA=False,
+        SOFTPLUS_THRESHOLD=SOFTPLUS_THRESHOLD,
+        EPS=L2NORM_EPS,
+        num_warps=NUM_WARPS,
+        num_stages=NUM_STAGES,
+    )
+    return out

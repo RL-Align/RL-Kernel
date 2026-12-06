@@ -14,13 +14,17 @@ the CPU, as in the Task 20 contract) and an explicit state bank addressed by
 * :func:`gated_delta_rule_recurrent`: the canonical fixed-order recurrence
   (Task 23), same signature and semantics as
   :func:`rl_engine.reference.linear_attn.gated_delta_rule_sequence`;
+* :func:`gated_delta_rule_decode_`: one decode token per sequence with the
+  state bank updated in place, bitwise equal to the recurrence (RFC #923
+  QW4-17);
 * :mod:`.layout`: flat / group-major projection channel permutations (Task 21)
   and the per-rank fused ``in_proj_qkvz`` / ``in_proj_ba`` rows (RFC #923 QW4-14).
 
 The implementations are Triton kernels under
 ``rl_engine/backends/shared/triton/linear_attn``. They are CUDA-qualified only;
-other devices raise. No input is modified; state banks are returned as new
-tensors in which only the slots named by ``indices`` change. Slots are
+other devices raise. Except for :func:`gated_delta_rule_decode_`, no input is
+modified; state banks are returned as new tensors in which only the slots named
+by ``indices`` change. Slots are
 zero-based, unique and nonnegative; there is no null sentinel (Task 20 rule).
 """
 
@@ -48,6 +52,7 @@ __all__ = [
     "flat_qkv_tp_index",
     "flat_qkvz_tp_index",
     "flat_to_group_major_index",
+    "gated_delta_rule_decode_",
     "gated_delta_rule_recurrent",
     "gdn_gates",
     "gdn_qk_l2norm",
@@ -167,6 +172,98 @@ def gated_delta_rule_recurrent(
         scale=contract.scale,
         use_qk_l2norm=contract.use_qk_l2norm,
     )
+
+
+def gated_delta_rule_decode_(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    contract: GDNContract,
+    out: torch.Tensor | None = None,
+    check_indices: bool = False,
+) -> torch.Tensor:
+    """One decode token per sequence; updates ``state`` in place, returns ``[B, HV, V]``.
+
+    ``mixed_qkv`` is ``[B, 2*H*K + HV*V]`` (row ``i`` is sequence ``i``'s next
+    token), ``a``/``b`` ``[B, HV]``, ``state`` a contiguous ``[blocks, HV, V,
+    K]`` FP32 or BF16 bank and ``indices`` ``[B]`` its distinct slots, on the
+    device. The output and the new slot contents are bitwise equal to
+    :func:`gated_delta_rule_recurrent` with ``cu_seqlens = arange(B + 1)``
+    (same kernel and per-token expression order, ``vllm_decode_v1``); other
+    slots are not touched. ``out`` may be a preallocated contiguous ``[B, HV,
+    V]`` (or ``[B, 1, HV, V]``) buffer in the input dtype.
+
+    It launches the recurrence's own kernel (one binary for prefill and
+    decode). Validation is host-only (shapes, dtypes, devices), so the call can
+    be captured in a CUDA graph. Slot range and distinctness are the caller's
+    precondition, as in vLLM's decode; ``check_indices=True`` checks them at
+    the cost of a device sync. Forward only.
+    """
+    if not isinstance(contract, GDNContract):
+        raise ValueError("contract must be a GDNContract")
+    _require_cuda(mixed_qkv, a, b, A_log, dt_bias, state, indices)
+    h, hv, kd, vd = contract.num_k_heads, contract.num_v_heads, contract.key_dim, contract.value_dim
+    if mixed_qkv.ndim != 2 or mixed_qkv.shape[1] != 2 * h * kd + hv * vd:
+        raise ValueError("mixed_qkv must be [B, 2*H*K + HV*V]")
+    if mixed_qkv.dtype not in _FLOAT_DTYPES:
+        raise ValueError("mixed_qkv must be FP32, BF16 or FP16")
+    sequences = mixed_qkv.shape[0]
+    for name, t in (("a", a), ("b", b)):
+        if t.shape != (sequences, hv) or t.dtype != mixed_qkv.dtype or t.stride(-1) != 1:
+            raise ValueError(f"{name} must be [B, HV] in the mixed_qkv dtype, last dim contiguous")
+    for name, t in (("A_log", A_log), ("dt_bias", dt_bias)):
+        if t.shape != (hv,) or t.dtype not in (torch.float32, torch.bfloat16) or t.stride(0) != 1:
+            raise ValueError(f"{name} must be a contiguous FP32 or BF16 [HV] vector")
+    if (
+        state.ndim != 4
+        or state.shape[1:] != (hv, vd, kd)
+        or state.dtype not in (torch.float32, torch.bfloat16)
+        or not state.is_contiguous()
+    ):
+        raise ValueError("state must be a contiguous FP32/BF16 [blocks, HV, V, K] bank")
+    if indices.shape != (sequences,) or indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("indices must be int32/int64 [B] on the input device")
+    if check_indices:
+        _check_indices(indices, sequences, state.shape[0], mixed_qkv.device)
+    if out is None:
+        out = torch.empty((sequences, hv, vd), device=mixed_qkv.device, dtype=mixed_qkv.dtype)
+    elif (
+        out.dtype != mixed_qkv.dtype
+        or out.device != mixed_qkv.device
+        or out.shape not in ((sequences, hv, vd), (sequences, 1, hv, vd))
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must be a contiguous [B, HV, V] or [B, 1, HV, V] buffer")
+    if torch.is_grad_enabled() and any(
+        t.requires_grad for t in (mixed_qkv, a, b, A_log, dt_bias, state)
+    ):
+        raise NotImplementedError("gated_delta_rule_decode_ is forward only")
+    if mixed_qkv.stride(-1) != 1:
+        mixed_qkv = mixed_qkv.contiguous()
+    from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule import (
+        launch_gated_delta_rule_decode_,
+    )
+
+    # FP32 parameters, as the recurrence passes them: the same kernel specialization.
+    launch_gated_delta_rule_decode_(
+        mixed_qkv,
+        a,
+        b,
+        A_log.float(),
+        dt_bias.float(),
+        state,
+        indices,
+        out,
+        num_k_heads=h,
+        scale=contract.scale,
+        use_qk_l2norm=contract.use_qk_l2norm,
+    )
+    return out.view(sequences, hv, vd)
 
 
 def causal_conv1d_sequence(
