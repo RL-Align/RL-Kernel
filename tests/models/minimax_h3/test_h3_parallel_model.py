@@ -543,3 +543,28 @@ class TestRowsThrough:
         rows = state.enter_rows(hidden)
         assert torch.equal(rows, hidden) and torch.equal(state.leave_rows(rows, 5), hidden)
         assert state.spans(5) == (False, [(0, 5)])
+
+
+class TestIndexCheckedOncePerPass:
+    def test_the_same_index_is_checked_once_and_a_new_one_again(self, monkeypatch):
+        from rl_engine.validation.models import h3_tp
+
+        state = pm.ParallelState(h3_tp.Grid(1, 1, 0, 0), False)
+        index = torch.tensor([0, 4, 8, 3])
+        calls = []
+        real_any = torch.Tensor.any
+        monkeypatch.setattr(torch.Tensor, "any", lambda t, *a, **k: calls.append(1) or real_any(t))
+        assert state.index_in_range(index, 9) and state.index_in_range(index, 9)
+        assert len(calls) == 1  # the second block of the pass does not sync again
+        assert state.index_in_range(index.clone(), 9) and len(calls) == 2  # another pass
+        assert state.index_in_range(index, 12) and len(calls) == 3  # another table
+
+    @pytest.mark.parametrize("bad", [-1, 9])
+    def test_a_row_outside_the_table_is_refused_like_the_operators_do(self, bad):
+        from rl_engine.validation.models import h3_tp
+
+        state = pm.ParallelState(h3_tp.Grid(1, 1, 0, 0), False)
+        index = torch.tensor([0, bad, 8])
+        for _ in range(2):  # a refused index is not remembered as checked
+            with pytest.raises(IndexError, match=r"\[0, 9\)"):
+                state.index_in_range(index, 9)
