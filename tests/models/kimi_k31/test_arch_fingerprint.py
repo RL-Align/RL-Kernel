@@ -488,6 +488,201 @@ def test_verify_pinned_source_rejects_trailing_lf_config_and_wrong_shard_index(
     assert exc_txt.value.reason_code == "invalid_verification_options"
 
 
+def test_release_config_dict_mutation_does_not_poison_quantization_baseline() -> None:
+    from rl_engine.models.kimi_k31 import config as config_mod
+
+    mutated = load_release_config_dict()
+    mutated["text_config"]["quantization_config"]["config_groups"]["group_0"]["weights"][
+        "dynamic"
+    ] = True
+    mutated["text_config"]["num_hidden_layers"] = 4
+
+    # Even if quantization baseline cache is rebuilt after the caller mutates its dict,
+    # the private baseline and fresh release_config loads must remain pristine.
+    config_mod._pinned_quantization_canonical_json.cache_clear()
+    fresh = load_release_config_dict()
+    assert (
+        fresh["text_config"]["quantization_config"]["config_groups"]["group_0"]["weights"][
+            "dynamic"
+        ]
+        is False
+    )
+    assert fresh["text_config"]["num_hidden_layers"] == 93
+
+    official = KimiK31Config.from_release_config()
+    assert official.is_full_model is True
+    assert official.num_hidden_layers == 93
+
+    with pytest.raises(ArchFingerprintError) as exc_mut:
+        validate_k31_config(mutated, allow_reduced_fixture=True)
+    assert exc_mut.value.reason_code in {
+        "layer_schedule_mismatch",
+        "unsupported_quantization_config",
+    }
+
+    # Mutating only quantization dynamic=True on a valid 93-layer dict must still be rejected
+    bad_quant = load_release_config_dict()
+    bad_quant["text_config"]["quantization_config"]["config_groups"]["group_0"]["weights"][
+        "dynamic"
+    ] = True
+    with pytest.raises(ArchFingerprintError) as exc_q:
+        validate_k31_config(bad_quant)
+    assert exc_q.value.reason_code == "unsupported_quantization_config"
+
+
+def test_checkpoint_dir_requires_index_file_and_config_path_allows_config_only(
+    tmp_path: pathlib.Path,
+) -> None:
+    ckpt_dir = tmp_path / "ckpt_missing_index"
+    ckpt_dir.mkdir()
+    cfg_file = ckpt_dir / "config.json"
+    cfg_file.write_bytes((_PKG_DIR / "release_config.json").read_bytes())
+
+    with pytest.raises(ArchFingerprintError) as exc_api:
+        verify_architecture_fingerprint(checkpoint_dir=ckpt_dir)
+    assert exc_api.value.reason_code == "missing_index_file"
+
+    with pytest.raises(ArchFingerprintError) as exc_cli:
+        cli_main(["--checkpoint-dir", str(ckpt_dir)])
+    assert exc_cli.value.reason_code == "missing_index_file"
+
+    # Explicit --config-path without --index-path remains allowed for config-only checks
+    out_file = tmp_path / "config_only_report.json"
+    rc = cli_main(["--config-path", str(cfg_file), "--out", str(out_file)])
+    assert rc == 0
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["is_full_model"] is True
+    assert report["num_keys_verified"] is None
+    assert report["key_validation"] is None
+
+
+def test_cli_rejects_duplicate_keys_inside_index_json_file(tmp_path: pathlib.Path) -> None:
+    cfg_dict = _make_reduced_config(4)
+    cfg = KimiK31Config.from_dict(cfg_dict, allow_reduced_fixture=True)
+    text_keys = sorted(cfg.expected_parameter_keys(include_vision=False))
+    assert len(text_keys) == 16_239
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+
+    # Build raw JSON with one duplicated weight_map key pointing to a second shard (16,240 entries)
+    entries = [f'    {json.dumps(k)}: "model-00001-of-00001.safetensors"' for k in text_keys]
+    entries.append(f'    {json.dumps(text_keys[0])}: "model-00002-of-00002.safetensors"')
+    raw_dup_index = (
+        '{\n  "metadata": {"total_size": 0},\n  "weight_map": {\n'
+        + ",\n".join(entries)
+        + "\n  }\n}\n"
+    )
+    idx_path = tmp_path / "model.safetensors.index.json"
+    idx_path.write_text(raw_dup_index, encoding="utf-8")
+
+    with pytest.raises(ArchFingerprintError) as exc_api:
+        verify_architecture_fingerprint(
+            checkpoint_dir=tmp_path,
+            allow_reduced_fixture=True,
+            include_vision=False,
+        )
+    assert exc_api.value.reason_code == "duplicate_weight_map_keys"
+
+    with pytest.raises(ArchFingerprintError) as exc_cli:
+        cli_main(
+            [
+                "--checkpoint-dir",
+                str(tmp_path),
+                "--allow-reduced-fixture",
+                "--text-only",
+            ]
+        )
+    assert exc_cli.value.reason_code == "duplicate_weight_map_keys"
+
+
+def test_verify_architecture_fingerprint_reads_each_file_once(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    from types import SimpleNamespace
+
+    from rl_engine.models.kimi_k31 import arch_fingerprint as af_mod
+
+    cfg_dict = _make_reduced_config(4)
+    cfg = KimiK31Config.from_dict(cfg_dict, allow_reduced_fixture=True)
+    text_keys = sorted(cfg.expected_parameter_keys(include_vision=False))
+    cfg_path, idx_path = _write_fixture_files(tmp_path, cfg_dict, text_keys)
+
+    read_counts: dict[pathlib.Path, int] = {}
+    orig_read_bytes = pathlib.Path.read_bytes
+    orig_read_text = pathlib.Path.read_text
+
+    def _counting_read_bytes(self: pathlib.Path) -> bytes:
+        resolved = self.resolve()
+        read_counts[resolved] = read_counts.get(resolved, 0) + 1
+        return orig_read_bytes(self)
+
+    def _forbid_read_text(self: pathlib.Path, *args: Any, **kwargs: Any) -> str:
+        resolved = self.resolve()
+        if resolved in {cfg_path.resolve(), idx_path.resolve()}:
+            raise AssertionError(f"Unexpected second read via read_text on {resolved}")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", _counting_read_bytes)
+    monkeypatch.setattr(pathlib.Path, "read_text", _forbid_read_text)
+
+    # 1. Reduced fixture mode reads each file exactly once
+    report = verify_architecture_fingerprint(
+        checkpoint_dir=tmp_path,
+        allow_reduced_fixture=True,
+        include_vision=False,
+    )
+    assert report["num_keys_verified"] == 16_239
+    assert read_counts[cfg_path.resolve()] == 1
+    assert read_counts[idx_path.resolve()] == 1
+
+    # 2. verify_pinned_source=True mode ALSO reads config.json and index.json exactly once
+    full_dir = tmp_path / "full_pinned"
+    full_dir.mkdir()
+    full_cfg_bytes = (_PKG_DIR / "release_config.json").read_bytes().removesuffix(b"\n")
+    full_cfg_path = full_dir / "config.json"
+    full_cfg_path.write_bytes(full_cfg_bytes)
+
+    full_cfg_obj = KimiK31Config.from_release_config()
+    full_keys = sorted(full_cfg_obj.expected_parameter_keys(include_vision=True))
+    full_idx_path = full_dir / "model.safetensors.index.json"
+    full_idx_bytes = json.dumps(
+        {
+            "metadata": {"total_size": 0},
+            "weight_map": {k: "model-00001-of-00001.safetensors" for k in full_keys},
+        }
+    ).encode("utf-8")
+    full_idx_path.write_bytes(full_idx_bytes)
+
+    fake_manifest = SimpleNamespace(
+        repo_id="moonshotai/Kimi-K3.1-Pro",
+        commit_sha="80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+        artifact_map={
+            "config.json": SimpleNamespace(
+                size_bytes=len(full_cfg_bytes),
+                sha256=hashlib.sha256(full_cfg_bytes).hexdigest(),
+            ),
+            "model.safetensors.index.json": SimpleNamespace(
+                size_bytes=len(full_idx_bytes),
+                sha256=hashlib.sha256(full_idx_bytes).hexdigest(),
+            ),
+        },
+    )
+    monkeypatch.setattr(af_mod, "load_pinned_manifest", lambda: fake_manifest)
+    monkeypatch.setattr(af_mod, "compute_manifest_digest", lambda _m: "0" * 64)
+
+    read_counts.clear()
+    pinned_report = verify_architecture_fingerprint(
+        checkpoint_dir=full_dir,
+        verify_pinned_source=True,
+    )
+    assert pinned_report["num_keys_verified"] == 497_340
+    assert read_counts[full_cfg_path.resolve()] == 1
+    assert read_counts[full_idx_path.resolve()] == 1
+
+
 # ---------------------------------------------------------------------------
 # 6. Optional env-gated real-checkpoint full-release check
 # ---------------------------------------------------------------------------

@@ -257,9 +257,13 @@ def _canonical_json(obj: Any) -> str:
 
 
 @functools.lru_cache(maxsize=1)
+def _load_release_config_text() -> str:
+    return _RELEASE_CONFIG_PATH.read_text(encoding="utf-8")
+
+
 def load_release_config_dict() -> dict[str, Any]:
-    """Load the pinned ``release_config.json`` from the package directory."""
-    data = json.loads(_RELEASE_CONFIG_PATH.read_text(encoding="utf-8"))
+    """Load a fresh copy of the pinned ``release_config.json`` from the package directory."""
+    data = json.loads(_load_release_config_text())
     if not isinstance(data, dict):
         raise ArchFingerprintError(
             "invalid_config_json",
@@ -270,7 +274,7 @@ def load_release_config_dict() -> dict[str, Any]:
 
 @functools.lru_cache(maxsize=1)
 def _pinned_quantization_canonical_json() -> str:
-    release = load_release_config_dict()
+    release = json.loads(_load_release_config_text())
     return _canonical_json(release["text_config"]["quantization_config"])
 
 

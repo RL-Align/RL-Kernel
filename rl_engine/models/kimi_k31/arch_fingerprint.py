@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 from rl_engine.models.kimi_k31.checkpoint_identity import (
-    compute_file_sha256,
     compute_manifest_digest,
     load_pinned_manifest,
 )
@@ -312,16 +311,37 @@ def validate_weight_map_keys(
     }
 
 
+def _make_duplicate_key_rejector(reason_code: str, label: str) -> Any:
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            dup_count = len(pairs) - len(obj)
+            raise ArchFingerprintError(
+                reason_code,
+                f"Duplicate JSON object key(s) detected in {label}: {dup_count} duplicate(s).",
+                details={"duplicate_count": dup_count},
+            )
+        return obj
+
+    return _hook
+
+
 def verify_architecture_fingerprint(
-    checkpoint_dir: pathlib.Path | None = None,
+    checkpoint_dir: str | pathlib.Path | None = None,
     *,
-    config_path: pathlib.Path | None = None,
-    index_path: pathlib.Path | None = None,
+    config_path: str | pathlib.Path | None = None,
+    index_path: str | pathlib.Path | None = None,
     allow_reduced_fixture: bool = False,
     include_vision: bool = True,
     verify_pinned_source: bool = False,
 ) -> dict[str, Any]:
-    """Verify a Kimi-K3.1-Pro config (and optional weight index) end-to-end."""
+    """Verify a Kimi-K3.1-Pro config (and weight index) end-to-end.
+
+    When ``checkpoint_dir`` is given, both ``config.json`` and
+    ``model.safetensors.index.json`` are required (fail closed with
+    ``missing_index_file`` if the index is absent). For config-only checks,
+    pass ``config_path`` without ``checkpoint_dir`` or ``index_path``.
+    """
     if checkpoint_dir is not None:
         root = pathlib.Path(checkpoint_dir)
         if not root.is_dir():
@@ -331,10 +351,11 @@ def verify_architecture_fingerprint(
                 details={"checkpoint_dir": str(root)},
             )
         resolved_config = root / "config.json" if config_path is None else pathlib.Path(config_path)
-        if index_path is None and (root / "model.safetensors.index.json").is_file():
-            resolved_index: pathlib.Path | None = root / "model.safetensors.index.json"
-        else:
-            resolved_index = pathlib.Path(index_path) if index_path is not None else None
+        resolved_index: pathlib.Path | None = (
+            root / "model.safetensors.index.json"
+            if index_path is None
+            else pathlib.Path(index_path)
+        )
     else:
         if config_path is None:
             raise ArchFingerprintError(
@@ -357,7 +378,6 @@ def verify_architecture_fingerprint(
             details={"index_path": str(resolved_index)},
         )
 
-    pinned_source: dict[str, Any] | None = None
     if verify_pinned_source:
         if allow_reduced_fixture or not include_vision:
             raise ArchFingerprintError(
@@ -371,12 +391,35 @@ def verify_architecture_fingerprint(
                 "verify_pinned_source=True requires both config.json and "
                 "model.safetensors.index.json.",
             )
+
+    # Read each input file once so SHA-256 verification and JSON parsing operate
+    # on the exact same byte buffer (eliminating TOCTOU races and duplicate I/O).
+    try:
+        config_bytes = resolved_config.read_bytes()
+    except OSError as exc:
+        raise ArchFingerprintError(
+            "invalid_config_json",
+            f"Failed to read config JSON at {resolved_config}: {exc}",
+        ) from exc
+
+    index_bytes: bytes | None = None
+    if resolved_index is not None:
+        try:
+            index_bytes = resolved_index.read_bytes()
+        except OSError as exc:
+            raise ArchFingerprintError(
+                "invalid_index_json",
+                f"Failed to read index JSON at {resolved_index}: {exc}",
+            ) from exc
+
+    pinned_source: dict[str, Any] | None = None
+    if verify_pinned_source:
         manifest = load_pinned_manifest()
         cfg_spec = manifest.artifact_map["config.json"]
         idx_spec = manifest.artifact_map["model.safetensors.index.json"]
 
-        actual_cfg_size = resolved_config.stat().st_size
-        actual_cfg_sha = compute_file_sha256(resolved_config)
+        actual_cfg_size = len(config_bytes)
+        actual_cfg_sha = hashlib.sha256(config_bytes).hexdigest()
         if actual_cfg_size != cfg_spec.size_bytes or actual_cfg_sha != cfg_spec.sha256:
             raise ArchFingerprintError(
                 "pinned_source_digest_mismatch",
@@ -393,8 +436,13 @@ def verify_architecture_fingerprint(
                 },
             )
 
-        actual_idx_size = resolved_index.stat().st_size
-        actual_idx_sha = compute_file_sha256(resolved_index)
+        if index_bytes is None:  # pragma: no cover - guarded above
+            raise ArchFingerprintError(
+                "invalid_verification_options",
+                "verify_pinned_source=True requires model.safetensors.index.json.",
+            )
+        actual_idx_size = len(index_bytes)
+        actual_idx_sha = hashlib.sha256(index_bytes).hexdigest()
         if actual_idx_size != idx_spec.size_bytes or actual_idx_sha != idx_spec.sha256:
             raise ArchFingerprintError(
                 "pinned_source_digest_mismatch",
@@ -421,8 +469,11 @@ def verify_architecture_fingerprint(
         }
 
     try:
-        config_dict = json.loads(resolved_config.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        config_dict = json.loads(
+            config_bytes.decode("utf-8"),
+            object_pairs_hook=_make_duplicate_key_rejector("invalid_config_json", "config JSON"),
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ArchFingerprintError(
             "invalid_config_json",
             f"Failed to parse config JSON at {resolved_config}: {exc}",
@@ -433,10 +484,15 @@ def verify_architecture_fingerprint(
     fp_digest = compute_arch_fingerprint_digest(fingerprint)
 
     key_validation: dict[str, Any] | None = None
-    if resolved_index is not None:
+    if index_bytes is not None:
         try:
-            idx_obj = json.loads(resolved_index.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            idx_obj = json.loads(
+                index_bytes.decode("utf-8"),
+                object_pairs_hook=_make_duplicate_key_rejector(
+                    "duplicate_weight_map_keys", "weight index JSON"
+                ),
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ArchFingerprintError(
                 "invalid_index_json",
                 f"Failed to parse index JSON at {resolved_index}: {exc}",
@@ -479,7 +535,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--checkpoint-dir",
         type=pathlib.Path,
         default=None,
-        help="Directory containing config.json (and optional model.safetensors.index.json).",
+        help="Directory containing config.json and model.safetensors.index.json (both required).",
     )
     parser.add_argument(
         "--config-path",
