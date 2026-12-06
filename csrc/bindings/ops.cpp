@@ -597,6 +597,13 @@ void dsv4_ds_mla_gather(torch::Tensor cache, int64_t block_size, torch::Tensor s
                         torch::Tensor out);
 void dsv4_save_states(torch::Tensor kv, torch::Tensor score, torch::Tensor ape,
                       torch::Tensor positions, torch::Tensor state, torch::Tensor slots);
+// Kimi-K3.1 vision soft-token injection (csrc/cuda/multimodal/k31_vision_merge.cu)
+torch::Tensor k31_vision_merge_forward(torch::Tensor text_rows,
+                                       torch::Tensor vision_feats,
+                                       torch::Tensor src_map);
+std::vector<torch::Tensor> k31_vision_merge_backward(torch::Tensor grad_out,
+                                                     torch::Tensor inv_text,
+                                                     torch::Tensor inv_feat);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -731,6 +738,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4: dequantize fp8_ds_mla cache entries by slot into BF16 rows");
     m.def("dsv4_save_states", &dsv4_save_states,
           "DSv4 compressor: write [kv | score + ape] state rows by slot");
+    m.def("k31_vision_merge_forward", &k31_vision_merge_forward,
+          "Kimi-K3.1 deterministic vision soft-token injection forward (gather by int32 map)");
+    m.def("k31_vision_merge_backward", &k31_vision_merge_backward,
+          "Kimi-K3.1 vision soft-token injection backward (text / feature grad split)");
     m.def("dsv4_logprob_tile_stats", &dsv4_logprob_tile_stats,
           "DSv4 logprob (dsv4-logprob-v1): FP32 logits -> per-tile (max, sumexp) [n, tiles]");
     m.def("dsv4_logprob_merge", &dsv4_logprob_merge,

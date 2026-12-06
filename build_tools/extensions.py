@@ -265,6 +265,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/dsv4_qo.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_cache.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_attn_bwd.cu")
+            # Kimi-K3.1 vision soft-token injection (deterministic row gather).
+            cuda_sources.append("csrc/cuda/multimodal/k31_vision_merge.cu")
             # DSv4 manifold hyper-connections (dsv4-mhc-v1).
             cuda_sources.append("csrc/cuda/mhc/dsv4_mhc.cu")
             # DSv4.1 Engram gate (dsv41-engram-v1).
