@@ -120,9 +120,11 @@ def test_invalid_inputs_fail_closed():
         qwen4_qsa_block_select_contract({"indexer_budget": 2050, "indexer_compress_ratio": 4})
     with pytest.raises(ValueError, match="missing"):
         qwen4_qsa_block_select_contract({"indexer_budget": 2048})
-    for text_config in (None, ["indexer_budget", "indexer_compress_ratio"]):
-        with pytest.raises(ValueError, match="mapping"):
-            qwen4_qsa_block_select_contract({"text_config": text_config})
+    for bad_config in (None, ["indexer_budget", "indexer_compress_ratio"]):
+        with pytest.raises(ValueError, match="^Qwen4 config must be a mapping"):
+            qwen4_qsa_block_select_contract(bad_config)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="^Qwen4 text_config must be a mapping"):
+            qwen4_qsa_block_select_contract({"text_config": bad_config})
     too_wide = QSABlockSelectContract(block_topk=2049, compress_ratio=4)
     with pytest.raises(ValueError, match="top_k"):
         qsa_select_blocks(torch.zeros(1, 4), _i32(15), contract=too_wide, impl="golden")
