@@ -158,6 +158,13 @@ def test_rejects_invalid_arguments(make_ids, error, match):
         mrope_vision_positions_cuda(make_ids())
 
 
+def test_rejects_floating_grid_before_cast_to_long():
+    ids = torch.tensor([TEXT], device="cuda")
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.float32)
+    with pytest.raises(TypeError, match="integer dtype"):
+        mrope_vision_positions_cuda(ids, image_grid_thw=grid)
+
+
 def test_positions_rotate_alike_in_rollout_and_training_layouts():
     prompts = [SCENARIOS["image"](), SCENARIOS["video"](), SCENARIOS["text_only"]()]
     ids, cu_seqlens = pack(*prompts)

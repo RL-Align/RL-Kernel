@@ -81,6 +81,13 @@ class _MRoPEFunction(torch.autograd.Function):
         return grad_x, None, None, None, None, None, None
 
 
+def _require_same_cuda_device(name: str, tensor: Tensor, device: torch.device) -> None:
+    if not tensor.is_cuda or tensor.device != device:
+        raise RuntimeError(
+            f"{name} must be on the same CUDA device as x ({device}), got {tensor.device}"
+        )
+
+
 def mrope_cuda(
     x: Tensor,
     positions: Tensor,
@@ -95,6 +102,9 @@ def mrope_cuda(
     kernel = _require_cuda_mrope_kernel()
     if x.device.type != "cuda":
         raise RuntimeError(f"mrope_cuda requires a CUDA tensor, got device {x.device}")
+    _require_same_cuda_device("positions", positions, x.device)
+    if cos_sin_cache is not None:
+        _require_same_cuda_device("cos_sin_cache", cos_sin_cache, x.device)
     section = validate_mrope_config(
         x.shape[-1], rotary_dim, theta, mrope_section, interleaved=interleaved
     )

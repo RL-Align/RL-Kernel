@@ -496,6 +496,19 @@ class TestMRoPECudaBatchInvariance:
         with pytest.raises(RuntimeError, match="CUDA tensor"):
             mrope_cuda(torch.zeros(1, 2, 4, QWEN4_HEAD_DIM), torch.arange(4))
 
+    def test_rejects_positions_or_cache_on_another_device(self):
+        from rl_engine.backends.cuda.rope.mrope import mrope_cuda
+        from rl_engine.reference.rope.mrope import build_mrope_cos_sin_cache
+
+        device = torch.device("cuda")
+        x = torch.zeros(1, 2, 4, QWEN4_HEAD_DIM, device=device)
+        pos = torch.arange(4, dtype=torch.long, device=device)
+        with pytest.raises(RuntimeError, match="positions"):
+            mrope_cuda(x, torch.arange(4, dtype=torch.long))
+        cache = build_mrope_cos_sin_cache(32, device="cpu")
+        with pytest.raises(RuntimeError, match="cos_sin_cache"):
+            mrope_cuda(x, pos, cos_sin_cache=cache)
+
     def test_noncontiguous_forward_input_and_nn_parameter_bitwise(self):
         from rl_engine.backends.cuda.rope.mrope import mrope_cuda
 

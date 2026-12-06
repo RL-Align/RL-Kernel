@@ -410,6 +410,11 @@ def test_rejects_invalid_input(name):
             "no unmasked tokens",
         ),
         (dict(input_ids=_ids(TEXT), image_token_id=5, video_token_id=5), ValueError, "differ"),
+        (
+            dict(input_ids=_ids(TEXT), image_grid_thw=torch.tensor([[1, 4, 4]]).float()),
+            TypeError,
+            "integer dtype",
+        ),
     ],
 )
 def test_rejects_invalid_arguments(kwargs, error, match):
