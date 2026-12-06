@@ -140,6 +140,43 @@ def test_ep1_empty_tokens(ep1):
     assert r.out.shape == (0, M.K31_HIDDEN) and r.logp.shape == (0,) and r.dx.shape[0] == 0
 
 
+def _is_sm90() -> bool:
+    return torch.cuda.get_device_capability() == (9, 0)
+
+
+def _has_sm90_moe() -> bool:
+    from rl_engine import _C
+
+    return hasattr(_C, "sm90_moe_fc1_swiglu_quant_forward") and hasattr(_C, "sm90_moe_bwd_dx")
+
+
+@pytest.mark.skipif(_is_sm90(), reason="checks the fail-closed path off SM90")
+def test_sm90mx_experts_fail_closed_off_sm90():
+    with pytest.raises(M.K31EPError) as err:
+        M.K31Sm90MxExperts([0, 1], latent=M.K31_LATENT, ffn=256, seed=0, device="cuda")
+    assert err.value.code == "sm90_required"
+
+
+@pytest.mark.skipif(not _is_sm90() or not _has_sm90_moe(), reason="needs KERNEL_ALIGN_MOE_SM90=1")
+def test_sm90mx_ep1_layer_is_token_split_invariant():
+    dev = torch.device("cuda")
+    cfg = M.K31EPFixtureConfig(ffn=256, vocab=VOCAB)
+    m = M.K31LatentMoEEP(
+        cfg, M.K31ExpertOwnership.contiguous(1), 0, None, device=dev, expert_backend="sm90mx"
+    )
+    x, t, d = m.make_tokens(0, 48)
+    whole = m.forward(x, t, token_base=0, dout=d)
+    assert torch.isfinite(whole.dx).all()
+    outs = [
+        m.forward(
+            *m.make_tokens(lo, hi - lo)[:2], token_base=lo, dout=m.make_tokens(lo, hi - lo)[2]
+        )
+        for lo, hi in ((0, 5), (5, 48))
+    ]
+    for key in ("out", "logp", "dx", "ids16"):
+        assert _same(torch.cat([getattr(o, key) for o in outs]), getattr(whole, key)), key
+
+
 # --------------------------------------------------------------------------- multi-GPU
 
 
