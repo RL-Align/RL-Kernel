@@ -1,0 +1,135 @@
+# Kimi-K3.1 Miles Megatron trainer adapter (RFC #924 item 39)
+
+Binds RL-Kernel strict training-side kernels and an independently recomputed selected-token
+logprob into the Miles Megatron trainer for Kimi-K3.1. Miles keeps the optimizer, dataflow,
+reward, LoRA, weight sync and scheduling. No Miles file is edited: a `sitecustomize` on
+`PYTHONPATH` rebinds a fixed set of Miles functions at import time. The native and strict arms
+run the same recipe with the same arguments. Only `RL_KERNEL_KIMI_K31_*` differs.
+
+Primary Miles revision: Miles #4667 `e48b55133a` (stacked on #4666 `164fafb77c`), as pinned by
+item 02 (#981). In that revision, Kimi-K3.1 trains through Megatron:
+`--spec miles_plugins.models.kimi_k31 get_kimi_k31_spec`, `KimiK3TransformerLayer` with
+`KimiK31DSAAttention` on every MLA layer, `KimiDeltaAttention` on the KDA layers, latent MoE
+through Megatron `TEGroupedMLP` (frozen MXFP4 experts in the W4A16 LoRA recipes), and the logprob
+from `miles.backends.training_utils.loss.hub`.
+
+## Seams
+
+| Operator group | Miles function rebound (module) | RL-Kernel operator (`ARITH=v1`) | Source |
+| --- | --- | --- | --- |
+| `situ_glu` | `situ_and_mul` (`kimi_k3.ops`, `kimi_k3.model`, `mbridge.kimi_k3`); `configure_kimi_k3` copies it into `config.gated_activation_func` | `rl_engine.ops.activation.situ_glu`, `situ-glu-cuda-v1` | #931 (item 23) |
+| `attn_res` | `attn_res_aggregate` (`kimi_k3.ops`, `kimi_k3.layers`); the `output_norm` is still applied after the mix | `attn_res_mix`, `attn-res-cuda-v1` | #935 (item 24) |
+| `kda` | `kda_recurrence` (`miles_plugins.models.linear_attn`) | `kda_recurrent`, `kda-recurrent-cuda-v1` (same gate `lower_bound * sigmoid(exp(A_log)(g + dt_bias))`, L2 norm and sigmoid beta, fused) | #930 (items 11-13) |
+| `dsa_topk` | `get_dsa_topk_fn` (`kimi_k31.model`); the recipe's `--miles-dsa-topk-backend` is overridden | `dsa_topk_select` on the batch-invariant `stable_topk` (ties: larger index), mapped back to Miles' global column indices, `-1` padded | #932 (item 16) |
+| `rmsnorm` | `KimiRMSNorm.forward` (q/kv latent norms), Transformer Engine `RMSNorm.forward` (`TENorm`: input / pre-MLP / final norms) | `_C.rmsnorm_forward` / `rmsnorm_backward_dx`, dW = fixed left fold `reduce_rows_fp32` | main |
+| `logp` | `compute_log_probs` (`loss.hub.math_utils`), reached through `calculate_log_probs_and_entropy` / `get_log_probs_and_entropy` | WS2 `CudaVocabParallelLogprobOp`: fixed 64 vocab tiles, FP32 `(max, sumexp)` merge in global shard order, owner-rank target gather, deterministic backward | main (reuse for item 26) |
+
+The selected logprob is recomputed from the trainer's own logits on every forward. It is never
+copied from the rollout. (The recipes' `--use-rollout-logprobs` only replaces the *old* logprob
+of the importance ratio, and Miles still computes the current-policy logprob in the trainer.)
+#980's `k31_miles_independent_selected_logp` kernel reduces over one vocab shard only, so it
+cannot serve the TP trainer seam. Its comparator stays available for trainer-vs-rollout audits.
+
+Generic seams (TE `RMSNorm`, `compute_log_probs`) act only after a Kimi-K3/K3.1 model module has
+been imported in the process. Any other model keeps Miles' native path even with the variables
+set (#980's zero-regression rule).
+
+### Not bound (native in both arms, listed in every readback)
+
+- DSA indexer scores (`lighting_indexer`; item 15 #957 not bound) and sparse attention
+  (`sparse_attention`; item 17 open, item 18 #971 is backward only).
+- KDA short convolutions and the gated output norm (fla).
+- MLA / KDA projections, dense MLP, LoRA and LM-head GEMMs (TE / Megatron linear; items 09, 25).
+- MoE router and grouped experts (Megatron `TopKRouter`, `TEGroupedMLP`; items 20, 22). The
+  W4A16 recipes replay rollout routing (`--use-rollout-routing-replay`), so expert selection
+  is pinned by Miles R3, not by this adapter.
+- Entropy (metric only in the recipes).
+
+A `fallback_free` readback means "every bound group ran the requested kernel". It does not mean
+that every operator in the trainer is strict.
+
+## Environment contract
+
+Defined in `rl_engine/integrations/common/kimi_k31_strict_env.py` and shared with the item-40
+SGLang rollout binding:
+
+| Variable | Values | Meaning |
+| --- | --- | --- |
+| `RL_KERNEL_KIMI_K31_STRICT` | `0` / `1` | Master switch, read by trainer and rollout |
+| `RL_KERNEL_KIMI_K31_MODE` | `off` / `audit` / `strict` | Defaults from `STRICT`. A contradiction is an error |
+| `RL_KERNEL_KIMI_K31_ARITH` | `v1` | One backend per operator group, plus `logp_num_vocab_tiles=64` |
+| `RL_KERNEL_KIMI_K31_<OP>_BACKEND` | see `ALLOWED_BACKENDS` | Diagnostic override (`native` unbinds). Never a gate run |
+| `RL_KERNEL_KIMI_K31_READBACK_DIR` | path | Per-process provenance JSONL |
+| `RL_KERNEL_KIMI_K31_TRAIN_MODE` | `passthrough` / `strict` | Trainer diagnostic: `passthrough` hooks everything but stays native |
+
+Launch: prepend `rl_engine/integrations/orchestrators/miles/kimi_k31_megatron/bootstrap` and the
+RL-Kernel root to `PYTHONPATH` (Miles forwards `PYTHONPATH` to its Ray workers). The bootstrap also
+copies every `RL_KERNEL_KIMI_K31_*` variable into the Ray job's `runtime_env`
+(`miles.utils.external_utils.command_utils.common.train_env_vars`). `strict_launch_env()` returns
+the exact additions for a strict arm.
+
+## Modes
+
+- `strict`: the six groups run the strict kernels. Unsupported inputs raise instead of falling
+  back: context parallelism on KDA (state hand-off is item 34), non-FP32 DSA scores, a DSA call
+  without row ranges, `--true-on-policy-mode`, sampling-mask replay on the logprob, an empty
+  AttnRes bank, zero-centered-gamma TE norms.
+- `audit`: native kernels. The logprob is also recomputed by the strict WS2 operator (no grad),
+  and the token count, mismatches and max-abs drift go into the readback. Audit never blocks.
+- `passthrough` (`TRAIN_MODE`): every hook is installed and records a `native` visit, which
+  proves the seams are reached and inert (the outputs must be bitwise equal to a run without the
+  variables).
+
+## Readback
+
+Each process writes `<side>-r<rank>-p<pid>.jsonl` (cumulative; the last line is current) with
+the requested/actual backend, numeric profile and visit count per group, plus `unbound`,
+`overrides`, `fallbacks`, `audit`, `complete` and `fallback_free`.
+`readback.summarize(readback.load(dir, side="trainer"))` gives the gate over all ranks.
+
+## Validation
+
+- `tests/integrations/orchestrators/miles/test_k31_megatron_binding.py` (CPU): contract
+  parsing, bootstrap inertness, Ray env forwarding, import-time hooking of a fake Miles
+  package, strict/passthrough/override rebinding, the non-K3.1 guard, the readback gate.
+- `tests/integrations/orchestrators/miles/test_k31_megatron_strict_ops.py` (CUDA): each strict
+  wrapper against a mirror of the Miles function it replaces, at K3.1 shapes (hidden 7168,
+  SiTU 2x3072, latent norm 1536, vocab 163,840, DSA top-2048 on a 3072+1024 packed batch, KDA
+  head 128). Checks: same semantics within rounding, bitwise run-to-run determinism, row /
+  sub-batch invariance, finite gradients, fail-closed rejections, readback visit counts.
+- `rl_engine/validation/kimi_k31/miles_megatron_fixture.py`: Miles' own Megatron K3.1 decoder at
+  real layer shapes on the item-07 schedules (4L: KDA x3 + DSA, dense first layer, then MoE;
+  13L: DSA at 4/8/12, crossing the AttnRes block boundary), one packed batch with a
+  3072-token sequence (so DSA evicts keys), forward, Miles' `calculate_log_probs_and_entropy`,
+  backward. Arms differ only by environment. `... compare <a> <b>` reports bitwise equality and
+  drift between two arms.
+
+### SM90 (H100 / H200)
+
+None of the bound kernels has an SM90-only gate (`batch_invariant_logp`, which does, is not
+used). They run on B200 (SM100). Strict bits are per architecture and toolchain, so B200 results
+do not certify H100/H200. The RFC's controlled comparison (item 53) is on 32xH200. To repeat the
+fixture gates on SM90, run the same stage script on one H100 in the Miles Kimi-K3.1 image:
+
+```bash
+# in the image, RL-Kernel snapshot at $SNAP, Miles #4667 checkout at $MILES_SRC
+cd $SNAP && MAX_JOBS=32 python3 setup.py build_ext --inplace
+export PYTHONPATH=$SNAP/rl_engine/integrations/orchestrators/miles/kimi_k31_megatron/bootstrap:$MILES_SRC:$SNAP
+F="python3 -m rl_engine.validation.kimi_k31.miles_megatron_fixture --layers 4"
+$F --out out/native
+RL_KERNEL_KIMI_K31_TRAIN_MODE=passthrough RL_KERNEL_KIMI_K31_READBACK_DIR=out/pass/rb $F --out out/pass
+RL_KERNEL_KIMI_K31_STRICT=1 RL_KERNEL_KIMI_K31_READBACK_DIR=out/strict/rb $F --out out/strict
+RL_KERNEL_KIMI_K31_STRICT=1 RL_KERNEL_KIMI_K31_READBACK_DIR=out/strict2/rb $F --out out/strict2
+python3 -m rl_engine.validation.kimi_k31.miles_megatron_fixture compare out/native out/pass      # bitwise
+python3 -m rl_engine.validation.kimi_k31.miles_megatron_fixture compare out/strict out/strict2   # bitwise
+python3 -m pytest -q tests/integrations/orchestrators/miles/test_k31_megatron_strict_ops.py
+```
+
+### Pending gates
+
+- Real checkpoint (1.56 TB, 93 layers, MXFP4 experts): waits on item 03 (native Miles
+  baseline), which is unclaimed. The adapter needs no change for it, only the recipe run.
+- Multi-GPU layouts (TP/EP/PP): the bound operators take Megatron's local shards (the logprob
+  is vocab-parallel over the TP group, and KDA/SiTU/AttnRes/RMSNorm are per-rank). Qualifying
+  each layout belongs to items 31-33. CP fails closed until item 34.
+- Paired Miles run (native vs strict arm, rollout bound by item 40): items 40-42, then 53.
