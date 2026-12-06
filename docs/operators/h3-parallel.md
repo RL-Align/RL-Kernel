@@ -34,6 +34,13 @@ splits a tile. FP32 partials cross ranks (`DeterministicCollective` fixed tree o
 K reduction of the unsharded O/down GEMM rows (claimed by another contributor): it is the
 TP-invariant definition, and TP=1 is that definition, not the sweep.
 
+A rank's unit sum (a unit's pieces in order, then the tree over its units) and the LoRA epilogue
+`cast(base + scale * low)` each run as one CUDA kernel (`csrc/cuda/h3/fp32_fused.cu`,
+`parallel.unit_sum` / `parallel.scaled_add_cast`): the same FP32 additions and product in the same
+order, never contracted, and `Tensor.to`'s cast, so the bytes are those of the tensor expressions
+they replace (tests compare them bit for bit, special values included). Without the extension, or
+for other dtypes, the tensor expressions run.
+
 ### GEMM kernels (`h3-parallel-v2`)
 
 Each projection runs the kernel of its RFC row:
