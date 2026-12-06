@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""RFC #923 QW4-17: in-place GDN decode at Qwen4-35B-A3B shapes (16 QK / 32 V heads, d128).
+
+``gated_delta_rule_decode_`` must reproduce the canonical recurrence
+(``gated_delta_rule_recurrent``, profile ``vllm_decode_v1``) bit for bit with
+FP32 and BF16 state: one step, a prefill-then-decode chain, any batch or slot
+placement, and under CUDA-graph replay. Slots it does not name stay unchanged.
+"""
+
+import pytest
+import torch
+
+from rl_engine.contracts.operators.gdn import GDNContract
+from rl_engine.ops.linear_attn import gated_delta_rule_decode_, gated_delta_rule_recurrent
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+
+DEV = "cuda"
+H, HV, K, V = 16, 32, 128, 128  # Qwen4-35B-A3B linear_num_{key,value}_heads, head dims
+WIDTH = 2 * H * K + HV * V
+CONTRACT = GDNContract(H, HV, K, V, scale=K**-0.5, use_qk_l2norm=True)
+STATE_DTYPES = [torch.float32, torch.bfloat16]
+
+
+def _bits(t):
+    t = t.contiguous()
+    return t.view(torch.int16 if t.element_size() == 2 else torch.int32)
+
+
+def _same(a, b):
+    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(_bits(a), _bits(b))
+
+
+def _inputs(tokens, seed):
+    g = torch.Generator().manual_seed(seed)
+    qkv = torch.randn(tokens, WIDTH, generator=g).bfloat16()
+    a = torch.randn(tokens, HV, generator=g).bfloat16()
+    b = torch.randn(tokens, HV, generator=g).bfloat16()
+    return [t.to(DEV) for t in (qkv, a, b)]
+
+
+def _params(seed, dtype=torch.float32):
+    g = torch.Generator().manual_seed(seed)
+    A_log = torch.empty(HV).uniform_(0, 2.7, generator=g).to(dtype)
+    dt_bias = torch.randn(HV, generator=g).to(dtype)
+    return A_log.to(DEV), dt_bias.to(DEV)
+
+
+def _bank(blocks, dtype, seed):
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randn(blocks, HV, V, K, generator=g) * 0.1).to(dtype).to(DEV)
+
+
+def _recurrent(qkv, a, b, params, bank, slots, cu):
+    with torch.no_grad():
+        return gated_delta_rule_recurrent(qkv, a, b, *params, bank, slots, cu, contract=CONTRACT)
+
+
+def _decode(qkv, a, b, params, bank, slots, **kw):
+    with torch.no_grad():
+        return gated_delta_rule_decode_(qkv, a, b, *params, bank, slots, contract=CONTRACT, **kw)
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+@pytest.mark.parametrize("batch", [1, 3, 64])
+@pytest.mark.parametrize("param_dtype", [torch.float32, torch.bfloat16])
+def test_one_step_equals_recurrence_and_leaves_other_slots(state_dtype, batch, param_dtype):
+    qkv, a, b = _inputs(batch, seed=batch)
+    params = _params(1, param_dtype)
+    bank = _bank(batch + 5, state_dtype, seed=2)
+    slots = torch.randperm(batch + 5, generator=torch.Generator().manual_seed(3))[:batch]
+    slots = slots.to(DEV)  # may include slot 0: no null sentinel
+    want_out, want_bank = _recurrent(qkv, a, b, params, bank, slots, torch.arange(batch + 1))
+    live = bank.clone()
+    out = _decode(qkv, a, b, params, live, slots)
+    assert _same(out, want_out)
+    assert _same(live, want_bank)  # named slots updated, every other slot byte-identical
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+def test_prefill_then_decode_chain_equals_one_prefill(state_dtype):
+    prompt, steps = [7, 1, 12], 9
+    seqs = len(prompt)
+    params = _params(4)
+    bank = _bank(6, state_dtype, seed=5)
+    slots = torch.tensor([4, 0, 2], device=DEV)
+    total = [p + steps for p in prompt]
+    qkv, a, b = _inputs(sum(total), seed=6)
+    full_cu = torch.tensor([0, *torch.tensor(total).cumsum(0).tolist()])
+    want_out, want_bank = _recurrent(qkv, a, b, params, bank, slots, full_cu)
+
+    starts = full_cu[:-1].tolist()
+    pre_rows = torch.cat([torch.arange(s, s + p) for s, p in zip(starts, prompt, strict=True)])
+    pre_cu = torch.tensor([0, *torch.tensor(prompt).cumsum(0).tolist()])
+    pre_out, live = _recurrent(qkv[pre_rows], a[pre_rows], b[pre_rows], params, bank, slots, pre_cu)
+    got = torch.empty_like(want_out)
+    got[pre_rows.to(DEV)] = pre_out
+    for step in range(steps):
+        rows = torch.tensor([s + p + step for s, p in zip(starts, prompt, strict=True)])
+        got[rows.to(DEV)] = _decode(qkv[rows], a[rows], b[rows], params, live, slots)
+    assert seqs == len(slots)
+    assert _same(got, want_out)
+    assert _same(live, want_bank)
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+def test_decode_bits_do_not_depend_on_batch_or_slot(state_dtype):
+    batch = 64
+    qkv, a, b = _inputs(batch, seed=7)
+    params = _params(8)
+    bank = _bank(batch + 1, state_dtype, seed=9)
+    slots = torch.randperm(batch + 1, generator=torch.Generator().manual_seed(10))[:batch].to(DEV)
+    live = bank.clone()
+    batched = _decode(qkv, a, b, params, live, slots)
+    for row in (0, 17, batch - 1):
+        alone = torch.zeros(2, HV, V, K, dtype=state_dtype, device=DEV)
+        alone[1] = bank[slots[row]]
+        out = _decode(
+            qkv[row : row + 1],
+            a[row : row + 1],
+            b[row : row + 1],
+            params,
+            alone,
+            slots.new_tensor([1]),
+        )
+        assert _same(out[0], batched[row])
+        assert _same(alone[1], live[slots[row]])
+
+
+@pytest.mark.parametrize("state_dtype", STATE_DTYPES)
+def test_cuda_graph_replay_equals_eager_chain(state_dtype):
+    batch, steps = 8, 5
+    params = _params(11)
+    bank = _bank(batch + 2, state_dtype, seed=12)
+    slots = torch.arange(batch, device=DEV).flip(0)
+    feeds = [_inputs(batch, seed=100 + s) for s in range(steps)]
+
+    eager_bank = bank.clone()
+    eager = [_decode(*f, params, eager_bank, slots).clone() for f in feeds]
+
+    graph_bank = bank.clone()
+    static = [t.clone() for t in feeds[0]]
+    out = torch.empty(batch, 1, HV, V, dtype=torch.bfloat16, device=DEV)
+    warm = graph_bank.clone()
+    _decode(*static, params, warm, slots, out=out)  # compile outside capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _decode(*static, params, graph_bank, slots, out=out)
+    graph_bank.copy_(bank)
+    for f, want in zip(feeds, eager, strict=True):
+        for dst, src in zip(static, f, strict=True):
+            dst.copy_(src)
+        graph.replay()
+        assert _same(out[:, 0], want)
+    assert _same(graph_bank, eager_bank)
+
+
+def test_rejects_bad_inputs():
+    qkv, a, b = _inputs(2, seed=13)
+    params = _params(14)
+    bank = _bank(4, torch.float32, seed=15)
+    slots = torch.tensor([0, 1], device=DEV)
+    with pytest.raises(ValueError, match="state"):
+        _decode(qkv, a, b, params, bank.transpose(2, 3), slots)
+    with pytest.raises(ValueError, match="state"):
+        _decode(qkv, a, b, params, bank.half(), slots)
+    with pytest.raises(ValueError, match="mixed_qkv"):
+        _decode(qkv[:, :-1], a, b, params, bank, slots)
+    with pytest.raises(ValueError, match="indices"):
+        _decode(qkv, a, b, params, bank, slots.float())
+    with pytest.raises(ValueError, match="out"):
+        _decode(qkv, a, b, params, bank, slots, out=torch.empty(2, HV, V, device=DEV))
+    with pytest.raises(ValueError, match="slots"):
+        _decode(qkv, a, b, params, bank, torch.tensor([1, 1], device=DEV), check_indices=True)
+    with pytest.raises(ValueError, match="slots"):
+        _decode(qkv, a, b, params, bank, torch.tensor([0, 4], device=DEV), check_indices=True)
+    with pytest.raises(ValueError, match="CUDA"):
+        _decode(qkv, a, b, params, bank.cpu(), slots)
+    with pytest.raises(NotImplementedError):
+        gated_delta_rule_decode_(
+            qkv.requires_grad_(), a, b, *params, bank, slots, contract=CONTRACT
+        )
+
+
+def test_empty_batch_is_a_no_op():
+    params = _params(16)
+    bank = _bank(3, torch.float32, seed=17)
+    live = bank.clone()
+    qkv, a, b = (t[:0] for t in _inputs(1, seed=18))
+    out = _decode(qkv, a, b, params, live, torch.zeros(0, dtype=torch.int32, device=DEV))
+    assert out.shape == (0, HV, V)
+    assert _same(live, bank)
