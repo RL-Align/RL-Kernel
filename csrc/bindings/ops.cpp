@@ -629,6 +629,15 @@ torch::Tensor dsv4_mhc_head_backward(torch::Tensor dy, torch::Tensor res, torch:
                                      torch::Tensor ss, double rms_eps, double eps,
                                      std::optional<torch::Tensor> norm_weight, double norm_eps,
                                      bool bf16_out);
+// Kimi-K3.1 MoonViT vision glue (csrc/cuda/multimodal/k31_moonvit.cu)
+torch::Tensor k31_moonvit_patchify(torch::Tensor pix, torch::Tensor lut, torch::Tensor meta,
+                                   int64_t total_rows);
+torch::Tensor k31_moonvit_pos_add(torch::Tensor x, torch::Tensor table, torch::Tensor time_w,
+                                  torch::Tensor meta, bool align_corners);
+torch::Tensor k31_moonvit_rope2d(torch::Tensor qkv, torch::Tensor cos_x, torch::Tensor sin_x,
+                                 torch::Tensor cos_y, torch::Tensor sin_y, torch::Tensor meta,
+                                 int64_t heads, int64_t head_dim);
+torch::Tensor k31_moonvit_merge_pool(torch::Tensor h, torch::Tensor meta, int64_t total_out);
 // DSv4.1 mHC (dsv41-mhc-v1, same file)
 std::vector<torch::Tensor> dsv41_mhc_pre(torch::Tensor res, torch::Tensor pmix,
                                          torch::Tensor pss, torch::Tensor scale,
@@ -747,6 +756,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 mHC pre backward (frozen params) -> d_residual");
     m.def("dsv4_mhc_head_backward", &dsv4_mhc_head_backward,
           "DSv4 mHC head backward (frozen params) -> d_residual");
+    m.def("k31_moonvit_patchify", &k31_moonvit_patchify,
+          "Kimi-K3.1 MoonViT: uint8 pixels -> normalised bf16 14x14x3 patch rows (LUT gather)");
+    m.def("k31_moonvit_pos_add", &k31_moonvit_pos_add,
+          "Kimi-K3.1 MoonViT: bilinear-interpolated divided pos-emb (+time) add, bf16");
+    m.def("k31_moonvit_rope2d", &k31_moonvit_rope2d,
+          "Kimi-K3.1 MoonViT: 2D RoPE on packed qkv + per-image head-major repack");
+    m.def("k31_moonvit_merge_pool", &k31_moonvit_merge_pool,
+          "Kimi-K3.1 MoonViT: 2x2 spatial merge + temporal mean (sd2_tpool) gather");
     m.def("dsv41_mhc_pre", &dsv41_mhc_pre,
           "DSv4.1 mHC delayed pre (dsv41-mhc-v1): mix with pre_in (stream 0 if absent) -> "
           "(y, post, comb, pre_out, raw, ss)");
