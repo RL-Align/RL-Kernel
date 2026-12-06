@@ -3,7 +3,8 @@
 """Item 27: reduced 4-layer KDA+DSA+MoE chain on real Kimi-K3.1 tensors (H20, strict env).
 
 Needs the real-tensor cache (``K31_TEXT4L_CACHE`` or /root/autodl-tmp/work/k31_text4l), a CUDA SM90
-device, ``CUBLAS_WORKSPACE_CONFIG=:16:8`` and ``CUBLASLT_WORKSPACE_SIZE=1`` before the process starts.
+device, ``CUBLAS_WORKSPACE_CONFIG=:16:8`` and ``CUBLASLT_WORKSPACE_SIZE=1`` before the process
+starts.
 """
 
 import json
@@ -141,3 +142,65 @@ def test_restricted_router_never_selects_excluded_experts(matrix):
 def test_unknown_ablation_fails_closed(matrix):
     with pytest.raises(KeyError):
         matrix.ablation("A9")
+
+
+def test_strict_chain_calls_cuda_short_conv_kernel(matrix, monkeypatch):
+    """The strict chain routes q/k/v conv through the CUDA kernel and fails closed without it."""
+    from rl_engine.ops.linear_attn import k31_short_conv as kern
+    from rl_engine.validation.k31_chain import chain as C
+
+    assert C.StrictOps().meta("conv").profile == kern.K31_SHORT_CONV_PROFILE
+    calls = {"fwd": 0, "dec": 0}
+    real = kern._C
+
+    class Spy:
+        def __getattr__(self, n):
+            return getattr(real, n)
+
+        def k31_kda_short_conv_fwd(self, *a):
+            calls["fwd"] += 1
+            return real.k31_kda_short_conv_fwd(*a)
+
+        def k31_kda_short_conv_decode(self, *a):
+            calls["dec"] += 1
+            return real.k31_kda_short_conv_decode(*a)
+
+    monkeypatch.setattr(kern, "_C", Spy())
+    chain = C.K31Chain(matrix.w)
+    chain.run_train(matrix.fx, record=False)
+    assert calls["fwd"] == 9  # 3 KDA layers x q/k/v, one packed call each
+    chain.run_rollout(matrix.fx, record=False)
+    assert calls["fwd"] > 9 and calls["dec"] == 9 * 16  # 16 decode steps x 3 layers x q/k/v
+
+    class Missing:
+        def __getattr__(self, n):
+            if n.startswith("k31_kda_short_conv"):
+                raise AttributeError(n)
+            return getattr(real, n)
+
+    monkeypatch.setattr(kern, "_C", Missing())
+    with pytest.raises(RuntimeError, match="no silent fallback"):
+        C.K31Chain(matrix.w).run_train(matrix.fx, record=False)
+
+
+def test_cuda_short_conv_vs_torch_standin_on_real_conv_weights(matrix):
+    """Kernel vs the chain's former torch stand-in (real layer 0..2 conv weights).
+
+    NOT byte-equal by construction: the kernel's golden is the exp2-based SiLU while the stand-in
+    uses ``F.silu``. The final conv state is exactly equal, y differs in rare last-ulp elements.
+    """
+    from rl_engine.validation.k31_chain import chain as C
+
+    ops = C.StrictOps()
+    torch.manual_seed(1)
+    n = 700
+    for li in range(3):
+        for s in "qkv":
+            w = matrix.w.layers[li].t[f"self_attn.{s}_conv1d.weight"].reshape(-1, 4)
+            assert w.dtype == torch.float32 and w.is_contiguous()
+            x = (torch.randn(n, w.shape[0], device=w.device) * 3).bfloat16()
+            y_k, f_k = ops.conv_prefill(x, w, [0, 300, n])
+            y_t, f_t = kda_short_conv(x, w, [0, 300, n])
+            assert torch.equal(f_k, f_t.transpose(1, 2))
+            assert (y_k != y_t).float().mean().item() < 1e-3
+            assert (y_k.float() - y_t.float()).abs().max().item() <= 0.0079  # 1 bf16 ulp at |y|~1

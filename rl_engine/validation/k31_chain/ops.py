@@ -6,14 +6,16 @@ Everything here is a labelled stand-in for an operator owned by another work ite
 fixed-order FP32 PyTorch (elementwise IEEE ops only, reductions through :func:`tree_sum`), so every
 output row is a pure function of its own inputs:
 
-* ``kda_short_conv`` / ``kda_short_conv_step`` -- q/k/v causal short conv (kernel 4) + SiLU; a CUDA
-  kernel is being written elsewhere, this module defines the interface and the golden arithmetic;
+* ``kda_short_conv`` / ``kda_short_conv_step`` -- q/k/v causal short conv (kernel 4) + SiLU, the
+  torch stand-in kept as the pre-kernel golden and used by the HF reference path (the strict chain
+  calls the CUDA kernel ``rl_engine.ops.linear_attn.k31_short_conv``; state layout here is
+  ``[N, W - 1, C]``, the kernel's is ``[N, C, W - 1]``);
 * ``gated_rmsnorm_tree`` -- KDA ``o_norm`` (FusedRMSNormGated, sigmoid gate);
 * ``layernorm_tree`` -- DSA indexer ``k_norm`` (LayerNorm with bias);
 * ``indexer_quantize_*`` / ``sparse_attention_ref`` -- items 15/17/18 stand-ins (FP8 indexer
   payload as in the repo DeepGEMM path, fixed-order FP32 sparse attention from #961);
-* ``det_linear`` / ``strict_rmsnorm`` -- autograd wrappers over ``det_gemm`` and the row-wise RMSNorm
-  kernels (dX only, the checkpoint weights are frozen).
+* ``det_linear`` / ``strict_rmsnorm`` -- autograd wrappers over ``det_gemm`` and the row-wise
+  RMSNorm kernels (dX only, the checkpoint weights are frozen).
 """
 
 from __future__ import annotations

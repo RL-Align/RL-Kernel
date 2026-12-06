@@ -4,23 +4,26 @@
 
 One layer implementation runs in two modes over the same boundary store:
 
-* **train**: packed varlen prefill of whole requests (``KDA`` via ``kda_recurrent``, ``DSA`` over the
-  packed key table), optional autograd for the selected-token logp (``run_train_backward``);
-* **rollout**: per-request chunked prefill followed by token-by-token decode batched across requests,
-  KDA state in the #967 hybrid cache pools (``kda_decode_`` in place), DSA latent KV and FP8 indexer
-  keys in the #967 paged cache, q/k/v conv windows in chain-owned pools keyed by the same slots.
+* **train**: packed varlen prefill of whole requests (``KDA`` via ``kda_recurrent``, ``DSA`` over
+  the packed key table), optional autograd for the selected-token logp (``run_train_backward``);
+* **rollout**: per-request chunked prefill followed by token-by-token decode batched across
+  requests, KDA state in the #967 hybrid cache pools (``kda_decode_`` in place), DSA latent KV and
+  FP8 indexer keys in the #967 paged cache, q/k/v conv windows (CUDA ``k31_kda_short_conv``) in
+  chain-owned pools keyed by the same slots.
 
 Operators are injected through :class:`Ops`: :class:`StrictOps` is the contract; ablation rows
 subclass it and change exactly one operator; :class:`HFOps` is a plain transcription of the public
-Kimi-K3 text code (``modeling_kimi_linear.py``) used as the *reference contract* (never claimed equal).
+Kimi-K3 text code (``modeling_kimi_linear.py``) used as the *reference contract* (never claimed
+equal).
 
 Transcribed rules (file:line of ``modeling_kimi_linear.py`` in the public K3 repo):
 RMSNorm 226-239 (fp32 stats, ``weight * x.to(dtype)``), SituAndMul 64-85, MLA 335-474 (NoPE: no
 rotation, ``q_rot``/``k_rot`` concatenated; output gate ``sigmoid(g_proj(x))``), KDA 477-663,
 MoE gate 666-759 (fp32 gate GEMM, sigmoid scores, bias only for the choice, renormalise), sparse
-MoE block 762-838 (latent down/up + ``routed_expert_norm``, shared experts added), decoder layer with
-AttnRes 973-1046, ``_apply_attn_res`` 1075-1087, model forward 1138-1224. K3.1-only parts that are not
-public (DSA indexer, ``dsa`` layer wiring) are assumptions labelled ``ASSUMPTION`` below.
+MoE block 762-838 (latent down/up + ``routed_expert_norm``, shared experts added), decoder layer
+with AttnRes 973-1046, ``_apply_attn_res`` 1075-1087, model forward 1138-1224. K3.1-only parts
+that are not public (DSA indexer, ``dsa`` layer wiring) are assumptions labelled ``ASSUMPTION``
+below.
 """
 
 from __future__ import annotations
@@ -38,6 +41,9 @@ from torch import Tensor
 from rl_engine.ops.activation.situ_glu import situ_glu
 from rl_engine.ops.attention.dsa_topk import dsa_topk_select, packed_causal_ranges
 from rl_engine.ops.attention.k31_hybrid_cache import K31HybridCacheConfig, K31HybridStateCache
+from rl_engine.ops.linear_attn.k31_short_conv import K31_SHORT_CONV_PROFILE
+from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv as cuda_short_conv
+from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv_decode_
 from rl_engine.ops.linear_attn.kda import kda_decode_, kda_profile, kda_recurrent
 from rl_engine.ops.norm.attn_res import attn_res_mix
 from rl_engine.ops.router.k31_router import k31_gate_logits
@@ -54,8 +60,10 @@ from rl_engine.validation.k31_chain.ops import (
     gated_rmsnorm_tree,
     indexer_quantize_k,
     indexer_quantize_q,
-    kda_short_conv,
-    kda_short_conv_step,
+)
+from rl_engine.validation.k31_chain.ops import kda_short_conv as torch_short_conv
+from rl_engine.validation.k31_chain.ops import kda_short_conv_step as torch_short_conv_step
+from rl_engine.validation.k31_chain.ops import (
     layernorm_tree,
     sparse_attention_ref,
     sparse_attention_ref_autograd,
@@ -104,7 +112,7 @@ class StrictOps:
             "attn_res": ("attn_res_mix.cuda", "attn-res-cuda-v1"),
             "situ": ("situ_glu.cuda", "situ-glu-cuda-v1"),
             "kda": ("kda_recurrent.cuda", kda_profile("cuda")),
-            "conv": ("k31_chain.kda_short_conv", "kda-short-conv-fixed-fp32-v1"),
+            "conv": ("k31_kda_short_conv.cuda", K31_SHORT_CONV_PROFILE),
             "gnorm": ("k31_chain.gated_rmsnorm_tree", "gated-rmsnorm-tree-fp32-v1"),
             "router": ("k31_router.cuda", "k31-router-top16-v1"),
             "combine": ("k31_chain.combine_slot_order", "moe-combine-slot-order-fp32-v1"),
@@ -156,6 +164,17 @@ class StrictOps:
         return acc.to(out.dtype)
 
     # --- KDA ---------------------------------------------------------------------------------
+    def conv_prefill(self, x, w, cu, initial_state=None):
+        """q/k/v short conv, packed prefill: the CUDA kernel (fails closed without the symbol).
+
+        ``initial_state`` / the returned final state use the kernel layout ``[N, C, W - 1]``.
+        """
+        return cuda_short_conv(x, w, torch.tensor(cu, dtype=torch.int32), initial_state)
+
+    def conv_decode(self, x, w, pool, slots):
+        """One decode token per sequence; the chain owns the (unique, in-range) slots."""
+        return kda_short_conv_decode_(x, w, pool, slots, check_slots=False)
+
     def kda_train(self, q, k, v, g, beta, A_log, dt_bias, cu):
         cu_t = torch.tensor(cu, dtype=torch.int32, device=q.device)
         return kda_recurrent(
@@ -233,6 +252,15 @@ class HFOps(StrictOps):
 
     def combine(self, out, w, ids):  # modeling_kimi_linear.py:868-875
         return (out.float() * w.unsqueeze(-1)).sum(dim=1).to(out.dtype)
+
+    def conv_prefill(self, x, w, cu, initial_state=None):
+        """Torch stand-in (the golden before the CUDA kernel); state layout ``[N, C, W - 1]``."""
+        init = None if initial_state is None else initial_state.transpose(1, 2)
+        y, fin = torch_short_conv(x, w, cu, init)
+        return y, fin.transpose(1, 2).contiguous()
+
+    def conv_decode(self, x, w, pool, slots):
+        return torch_short_conv_step(x, w, pool.transpose(1, 2), slots)
 
     def kda_train(self, q, k, v, g, beta, A_log, dt_bias, cu):
         from rl_engine.reference.linear_attn.kda import kda_sequence_reference
@@ -440,6 +468,8 @@ class K31Chain:
         self.num_layers = weights.num_layers
         self.schedule = layer_schedule(self.num_layers)
         self._stop: Optional[tuple] = None
+        #: when a list, every op boundary appends ``((layer, group, name, op), cuda_event)``
+        self.timer: Optional[list] = None
         self._prep()
 
     def _prep(self):
@@ -453,6 +483,10 @@ class K31Chain:
 
     # ----------------------------------------------------------------------------- recording
     def _rec(self, store, seg, li, group, name, t, op):
+        if self.timer is not None:  # profiling: a CUDA event at every op boundary (no host sync)
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record()
+            self.timer.append(((li, group, name, op), ev))
         if store is not None:
             store.put(li, group, name, t, seg.pos, self.ops.meta(op))
 
@@ -515,13 +549,13 @@ class K31Chain:
             )
         for s in "qkv":
             if rt is None:
-                y, _ = kda_short_conv(raw[s], lw[f"conv_{s}"], seg.cu)
+                y, _ = ops.conv_prefill(raw[s], lw[f"conv_{s}"], seg.cu)
             else:
                 pool = rt.conv[li][s]
                 if all(n == 1 for n in seg.lengths):
-                    y = kda_short_conv_step(raw[s], lw[f"conv_{s}"], pool, slots)
+                    y = ops.conv_decode(raw[s], lw[f"conv_{s}"], pool, slots)
                 else:
-                    y, fin = kda_short_conv(raw[s], lw[f"conv_{s}"], seg.cu, pool[slots])
+                    y, fin = ops.conv_prefill(raw[s], lw[f"conv_{s}"], seg.cu, pool[slots])
                     pool[slots] = fin
             conv[s] = y
             rec("attention", f"{s}_conv", y, "conv")
@@ -574,7 +608,7 @@ class K31Chain:
         qi = ops.linear(q_an, W("indexer.wq_b")).view(T, D.idx_heads, D.idx_dim)
         rec("indexer_topk", "index_q", qi, "linear")
         ki = layernorm_tree(
-            ops.linear(x, W("indexer.wk")), W("indexer.k_norm"), lw["self_attn.indexer.k_norm.bias"],
+            ops.linear(x, W("indexer.wk")), W("indexer.k_norm"), lw["self_attn.indexer.k_norm.bias"],  # noqa: E501
             1e-6,
         )  # fmt: skip
         rec("indexer_topk", "index_k", ki, "gnorm")
@@ -633,7 +667,7 @@ class K31Chain:
                 h.token_slots(start, n, bs), dtype=torch.int64, device=q4.device
             )
             cache.write_dsa_tokens(
-                li, latent[sl], k8[sl].view(torch.uint8).unsqueeze(1), ksc[sl].unsqueeze(1), new_slots
+                li, latent[sl], k8[sl].view(torch.uint8).unsqueeze(1), ksc[sl].unsqueeze(1), new_slots  # noqa: E501
             )  # fmt: skip
             total = start + n
             hist_slots = torch.tensor(
@@ -686,13 +720,24 @@ class K31Chain:
         y_lat = ops.linear(x, lw["block_sparse_moe.routed_expert_down_proj.weight"])
         rec("moe_mlp", "down_latent", y_lat, "linear")
         out = torch.zeros(T, D.top_k, D.routed_hidden, dtype=torch.bfloat16, device=x.device)
+        # Dispatch plan on the host: ONE device->host copy of the routed ids instead of one
+        # nonzero() sync per expert. Same (token, slot) lists in the same row-major order.
+        ids_h = ids.cpu()
+        plan = []
         for e in lw.expert_ids:  # ascending expert id: dispatch order is fixed
-            tok, slot = (ids == e).nonzero(as_tuple=True)
-            if tok.numel() == 0:
-                continue
+            tok_h, slot_h = (ids_h == e).nonzero(as_tuple=True)
+            if tok_h.numel():
+                plan.append((e, tok_h, slot_h))
+        if plan:
+            flat = torch.cat([torch.stack([t, s]) for _, t, s in plan], dim=1).to(x.device)
+        off = 0
+        for e, tok_h, _ in plan:
+            n = tok_h.numel()
+            tok, slot = flat[0, off : off + n], flat[1, off : off + n]
+            off += n
             ew = lw.experts[e]
             _, _, _, o = self._mlp(y_lat[tok], ew["w1"], ew["w3"], ew["w2"])
-            out = out.index_put((tok, slot), o)
+            out.index_put_((tok, slot), o)  # in place: no [T, 16, C] copy per expert
         rec("moe_mlp", "expert_out", out, "linear")
         comb = ops.combine(out, w, ids)
         rec("moe_mlp", "moe_combine", comb, "combine")
@@ -805,7 +850,7 @@ class K31Chain:
             if lw.kind == "kda":
                 conv[li] = {
                     s: torch.zeros(
-                        nslots, D.conv_width - 1, D.heads * D.head_dim, dtype=torch.bfloat16,
+                        nslots, D.heads * D.head_dim, D.conv_width - 1, dtype=torch.bfloat16,
                         device=dev,
                     )
                     for s in "qkv"

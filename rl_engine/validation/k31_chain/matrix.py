@@ -4,8 +4,8 @@
 
 ``run_matrix`` runs every row against one fixture and returns a JSON-able dict; rows are computed
 lazily so tests / the benchmark can ask for a subset. A row is *bitwise zero* when every traced
-boundary row and the selected-token logp are identical; an ablation row is *detected* when it is not,
-and carries the first divergent (layer, op, token, element) plus the drift growth.
+boundary row and the selected-token logp are identical; an ablation row is *detected* when it is
+not, and carries the first divergent (layer, op, token, element) plus the drift growth.
 """
 
 from __future__ import annotations
@@ -17,11 +17,7 @@ import torch
 
 from rl_engine.contracts.diagnostics.k31_chain import expected_first_drift
 from rl_engine.runtime.k31_trace import compare_k31_traces
-from rl_engine.validation.k31_chain.boundaries import (
-    DriftReport,
-    compare_stores,
-    emit_trace,
-)
+from rl_engine.validation.k31_chain.boundaries import DriftReport, compare_stores, emit_trace
 from rl_engine.validation.k31_chain.chain import (
     ABLATIONS,
     Fixture,
@@ -172,7 +168,7 @@ class Matrix:
         return row
 
     def backward_rows(self) -> dict:
-        """B0-B2: gradient of the selected-token logp sum w.r.t. every layer input / hidden state."""
+        """B0-B2: grad of the selected-token logp sum w.r.t. every layer input and hidden state."""
         fx = self.fx
         base, gbase = self.strict.run_train_backward(fx)
         out = {"B2_run_to_run": None, "B0_composition": {}, "B1_reorder": None}
@@ -254,7 +250,7 @@ class Matrix:
         d["rows"] = int(diff.numel())
         d["note"] = (
             "different contracts (HF: default cuBLAS bf16, torch fp32 norm/softmax, token-serial "
-            "fp32 KDA reference, dense masked DSA with an ASSUMED indexer); reported, never claimed 0"
+            "fp32 KDA reference, dense masked DSA with an ASSUMED indexer); reported, not claimed 0"
         )
         d["reference_seconds"] = ref.seconds
         self.rows["HF"] = d
