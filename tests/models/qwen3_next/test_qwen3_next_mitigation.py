@@ -312,6 +312,7 @@ def test_stock_engine_compiles_without_the_shared_aot_cache():
             continue
         env = mitigation.rollout_environment(base, arm)
         assert env["VLLM_USE_AOT_COMPILE"] == "0", name
+        assert env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] == "0", name
         assert env["CUDA_VISIBLE_DEVICES"] == mitigation.ROLLOUT_GPUS
     assert "VLLM_USE_AOT_COMPILE" not in base
 

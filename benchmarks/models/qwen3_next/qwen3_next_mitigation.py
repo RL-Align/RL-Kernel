@@ -549,6 +549,10 @@ class Trainer:
             # Megatron's dynamic scaler starts at 2**32 and halves only after repeated
             # overflows, so the B200 gate skipped every update; start at PyTorch's 2**16.
             policy["initial_loss_scale"] = FP16_INITIAL_LOSS_SCALE
+            # Megatron turns on FP32 gradient accumulation and all-reduce by itself only for
+            # BF16; FP16 gradients then reach the precision-aware optimizer, whose clipping
+            # accepts FP32 or BF16 only. With it the FP16 arm differs from s0 in dtype only.
+            policy["accumulate_allreduce_grads_in_fp32"] = True
         self.args, self.model, self.optimizer, self.scheduler = create_actor(
             self.options["checkpoint"],
             training=True,
@@ -1044,12 +1048,19 @@ def rollout_environment(base, arm):
     ``{hash}/inductor_cache``; on B200 one rank's autotune then failed to load a kernel
     another rank was writing ("CUDA driver error: file not found"), on local disk as well
     as on NFS. Without AOT compile each rank caches under its own ``rank_i_j`` directory.
+
+    Per-rank caches alone did not stop it: the error comes from Inductor's static CUDA
+    launcher, which loads each Triton kernel's cubin back from a file path, and a rank
+    found that file gone. With the launcher off, Triton loads the kernel from memory. Both
+    settings change how kernels are compiled and loaded, not which kernels run.
+
     The strict engine keeps its certified environment: batch-invariant mode already turns
-    AOT compile off in its workers.
+    AOT compile off in its workers, and its gates passed.
     """
     env = _environment(base, arm, ROLLOUT_GPUS)
     if arm["path"] != "strict":
         env["VLLM_USE_AOT_COMPILE"] = "0"
+        env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] = "0"
     return env
 
 
