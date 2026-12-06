@@ -90,6 +90,31 @@ class TestOneGPU:
             e_ours, e_strict = _rel(o, r), _rel(s, r)
             assert e_ours <= 2 * e_strict, (name, e_ours, e_strict)
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("r", [64, 20])
+    @pytest.mark.parametrize("regime", ["recipe", "wide", "underflow"])
+    def test_low_rank_out_is_the_stored_layouts_product(self, dtype, r, regime):
+        """``z B^T`` from the contiguous FP32 ``B^T`` is bitwise the product from the stored
+        ``(N, r)`` rows, also where a partial sum underflows to -0 and ``r`` leaves a masked
+        tail in the last 32-step (``r = 20``), and for a ``z`` that is a strided column split."""
+
+        pytest.importorskip("triton")
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(11)
+        z_all = torch.randn(137, 2 * r, generator=gen)
+        b = torch.randn(203, r, generator=gen) * 0.02
+        if regime == "wide":
+            z_all = z_all * torch.exp(6 * torch.randn(z_all.shape, generator=gen))
+            b = b * torch.exp(6 * torch.randn(b.shape, generator=gen))
+        elif regime == "underflow":
+            z_all, b = z_all * 1e-23, b * 1e-21
+        z = z_all.cuda().split(r, dim=1)[1]  # as the column forward hands it over
+        b = b.to(dtype).cuda()
+        got, want = pl._low_rank_out(z, b), g.gemm_f32(z, b, b_t=True)
+        assert got.dtype == torch.float32 and got.is_contiguous()
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
     def test_bf16_adapters_round_their_gradients_once(self):
         """With BF16 A / B (the recipe's) the gradients are the FP32 ones rounded to BF16."""
 
