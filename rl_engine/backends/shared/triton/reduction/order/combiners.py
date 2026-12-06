@@ -8,11 +8,11 @@ import triton.language as tl  # noqa: F401 - Triton's interpreter looks up tl in
 
 @triton.jit
 def add(left, right):
-    """Built-in addition, matching torch.add in the reference."""
+    """Add two operands elementwise. Pass ``ordered.add`` to match ``torch.add``."""
     return left + right
 
 
 @triton.jit
 def mul(left, right):
-    """Built-in multiplication, matching torch.mul in the reference."""
+    """Multiply two operands elementwise. Pass ``ordered.mul`` to match ``torch.mul``."""
     return left * right

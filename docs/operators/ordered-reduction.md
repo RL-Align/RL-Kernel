@@ -1,8 +1,8 @@
 # Ordered reductions
 
-The Triton and PyTorch entry points share two signatures. A fused kernel imports
-`ordered` from `rl_engine.backends.shared.triton.reduction`. Its eager reference
-imports `ordered` from `rl_engine.reference.reduction`.
+Use these helpers when a fused Triton kernel and an eager PyTorch reference
+need to combine the same values in the same order. They share two signatures.
+The first registered strategy is `COLUMN_FOLD_256`.
 
 ```python
 sum(input, axis=None, reduction_ordering=None)
@@ -15,6 +15,29 @@ end and `axis=None` selects all elements in logical row-major order.
 use `ordered.reduce(x, -1, ordered.mul)` for a product. The PyTorch module
 exports `torch.add` and `torch.mul` directly as `ordered.add` and `ordered.mul`.
 
+For example, to compute one product per row, choose a `ReductionOrdering`
+member on the host. Pass its `.value` as the fused kernel's `ORDER` argument
+and use the same member in the eager reference. Both results have shape
+`(rows,)` for input of shape `(rows, columns)`.
+
+```python
+import torch
+import triton
+import triton.language as tl
+
+from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
+from rl_engine.reference.reduction import ordered as torch_ordered
+
+
+@triton.jit
+def row_products(tile, ORDER: tl.constexpr):
+    return triton_ordered.reduce(tile, -1, triton_ordered.mul, reduction_ordering=ORDER)
+
+
+def reference_row_products(x, member):
+    return torch_ordered.reduce(x, -1, torch.mul, reduction_ordering=member.value)
+```
+
 Both entry points require a positive reduction-axis length. The caller handles
 logical empty rows and chooses the values for masked lanes. For example, a
 fused kernel can compute a sum of squares on a fixed-width tile.
@@ -22,7 +45,7 @@ fused kernel can compute a sum of squares on a fixed-width tile.
 ```python
 offsets = tl.arange(0, BLOCK)  # BLOCK is at least 1
 x = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=0)
-total = ordered.sum(x * x)
+total = triton_ordered.sum(x * x)
 ```
 
 When `n_cols == 0`, every lane holds zero and this sum returns zero. A caller
@@ -51,7 +74,8 @@ in what order. For example, an adjacent-pair tree reduces `[a, b, c]` as
 `combine_fn(combine_fn(a, b), c)`. A lone input is already its result.
 Use an explicit starting value when the algorithm being reproduced calls for one.
 
-Add the public member to `ReductionOrdering`. Put each strategy in a module
+Import `ReductionOrdering` from `rl_engine.contracts.operators.ordered_reduction`.
+Add the member alongside both implementations. Put each strategy in a module
 of the same name under `rl_engine/backends/shared/triton/reduction/order/`
 and `rl_engine/reference/reduction/order/`, for example `column_fold_256.py`.
 Keep the built-in binary functions in each backend's `order/combiners.py`.
@@ -70,8 +94,10 @@ Exact integer-valued BF16 and FP32 inputs cover row lengths 1, 5, 255, 256,
 alone or as the middle row of a contiguous or strided batch, including in
 inference mode. Two-element rows exercise addition, multiplication and a custom
 subtraction combiner. For comparisons between backends, pass the reference,
-training and inference callables to `check_row_results`. It checks shape, dtype
-and output bits on the same input.
+training and inference callables to `check_row_results`. Each receives the
+original read-only input view, including its strides and storage offset. The
+fixture saves the reference shape, dtype and output bits before training, then
+checks each result before another call can reuse its buffer.
 
 ## Checking the framework
 
@@ -82,20 +108,57 @@ python -m benchmarks.operators.reduction.benchmark_ordered_reduction --list-inpu
 python -m benchmarks.operators.reduction.benchmark_ordered_reduction --measure --operation sum
 ```
 
-The benchmark CLI lists providers by default. Use `--list-inputs` to see the
-row count, source length, padded width, dtype and column stride of each input.
+The benchmark CLI lists providers by default. With an empty ordering registry,
+`sum` and `add` print a notice that only the two native baselines are available.
+Listing or timing `mul` or `sub` reports an error until a strategy is available.
+Use `--list-inputs` to see the row count, source length, padded width, dtype and
+column stride of each input.
 `benchmark_inputs(operation, device=device)` yields `(source_length, x)` for
-1 and 32 rows of length 255, 256, 257, 513 and 4096. A fixed seed generates
-BF16 values and their exact FP32 casts. Contiguous and stride-two views contain
-the same logical values. For example, source lengths 255, 256 and 257 use
+1 and 32 rows of length 255, 256, 257, 513 and 4096. A CPU generator seeded
+with 0 draws FP32 standard-normal samples. For multiplication, clamp each sample
+to `[-1, 1]`, divide by 128 and add 1 before casting to BF16. Each operation
+uses the BF16 values and their exact FP32 casts. Contiguous and stride-two
+views contain the same logical values. For example, lengths 255, 256 and 257 use
 padded widths 256, 256 and 512. Padding uses zero for sum, addition and
 subtraction, or one for multiplication.
 
-For each input, bind all providers to the same prepared tensor `x` and call
-`run_benchmark(operation, providers, synchronize=...)`. The harness collects
-raw end-to-end samples in microseconds. For addition it runs native `tl.sum`
-and `torch.sum` once per workload, then measures the `triton` and `pytorch`
-providers for each registered ordering.
+To time one input, bind all providers to the same tensor and axis. In the
+example below, the caller supplies `launch_native_sum` and `launch_ordered_sum`
+to launch the two Triton kernels, and `synchronize` to wait for `device`.
+Check the ordered pair on this input before timing it. Comparing integer
+views of the same width also checks signed zero. The two native sums serve
+as timing baselines and can use different reduction trees.
+
+```python
+from functools import partial
+
+from benchmarks.operators.reduction.benchmark_ordered_reduction import (
+    benchmark_inputs,
+    run_benchmark,
+)
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+
+source_length, x = next(benchmark_inputs("sum", device=device))
+providers = {
+    "tl.sum": partial(launch_native_sum, x, axis=-1),
+    "torch.sum": partial(torch.sum, x, dim=-1, dtype=x.dtype),
+    "triton": partial(launch_ordered_sum, x, axis=-1),
+    "pytorch": partial(torch_ordered.sum, x, axis=-1),
+}
+bits = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
+for member in ReductionOrdering:
+    actual = providers["triton"](reduction_ordering=member.value)
+    expected = providers["pytorch"](reduction_ordering=member.value)
+    if actual.dtype != x.dtype or expected.dtype != x.dtype:
+        raise ValueError(f"Expected {x.dtype} output for {member.value}")
+    torch.testing.assert_close(actual.view(bits), expected.view(bits), rtol=0, atol=0)
+
+samples = run_benchmark("sum", providers, synchronize=synchronize)
+```
+
+`samples["torch.sum", None]` contains the native PyTorch times in microseconds.
+For a registered `member`, `samples["triton", member.value]` and
+`samples["pytorch", member.value]` contain the two sets of ordered timings.
 
 On a GPU, `--measure` first compares both ordered outputs bit for bit for each
 input. It writes newline-delimited JSON with the GPU and software versions,

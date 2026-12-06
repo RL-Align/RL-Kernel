@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""PyTorch entry points for the ordered-reduction strategies in RFC #728."""
+"""Eager PyTorch references for the in-kernel Triton ordered reductions.
+
+Import ``ordered`` from ``rl_engine.reference.reduction``. To compare the two
+backends, prepare the same values, dtype and padding, then pass the same axis
+and ordering. Omitting the ordering selects ``COLUMN_FOLD_256``.
+"""
 
 from torch import Tensor
 
@@ -19,7 +24,23 @@ def reduce(
     combine_fn: Combine,
     reduction_ordering: str | None = None,
 ) -> Tensor:
-    """Reduce a nonempty axis with the supplied elementwise combiner."""
+    """Reduce a tensor along one axis with a pure elementwise binary callable.
+
+    ``axis`` selects the dimension to remove. Negative axes count from the end.
+    Pass ``None`` explicitly to reduce every element in logical row-major order.
+    The result retains the input device and dtype and has the remaining
+    dimensions. Reducing all elements gives a scalar tensor.
+
+    ``combine_fn(left, right)`` must return a tensor of the same dtype as its
+    operands. Use ``torch.add`` or ``torch.mul`` for the built-ins. Pass the
+    same enum member's ``.value`` as ``reduction_ordering`` on both backends to
+    fix the operand order, or ``None`` for the shared default.
+
+    A non-callable combiner raises ``TypeError``. A zero-length reduction axis
+    raises ``ValueError``. Along axis 1, shape ``(2, 0)`` has two empty rows
+    and raises this error. Shape ``(0, 3)`` has no output rows and returns
+    shape ``(0,)``.
+    """
     if not callable(combine_fn):
         raise TypeError("combine_fn must be an elementwise binary callable")
     order = (
@@ -46,5 +67,11 @@ def sum(
     axis: int | None = None,
     reduction_ordering: str | None = None,
 ) -> Tensor:
-    """Sum using built-in addition. Cast the input before calling to change precision."""
+    """Sum in the input dtype using ``reduce(input, axis, torch.add, reduction_ordering)``.
+
+    Omitting ``axis`` sums the whole tensor to a scalar. For one FP32 sum per
+    matrix row, use ``ordered.sum(x.to(torch.float32), axis=-1)``. To reproduce
+    a particular Triton tree, pass its strategy's string value as
+    ``reduction_ordering``. The empty-axis rules are the same as for ``reduce``.
+    """
     return reduce(input, axis, add, reduction_ordering)
