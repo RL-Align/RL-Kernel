@@ -141,6 +141,39 @@ class TestCuda:
         assert torch.equal(leaves[0].grad, ref[0].grad)
         assert torch.equal(leaves[1].grad, ref[1].grad)
 
+    def test_a_frozen_gate_table_gets_no_gradient_and_dy_is_unchanged(self, monkeypatch):
+        """Under LoRA the AdaLN table is frozen: the backward returns the full backward's ``dy``
+        and residual gradient, no table gradient, and never builds the sorted segment tiles."""
+
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import gate_residual as gr
+
+        table, residual, y, index = _case(1031, seed=9)
+        grad = torch.randn_like(residual)
+
+        def grads(table_needs_grad):
+            leaves = [
+                residual.detach().clone().requires_grad_(True),
+                y.detach().clone().requires_grad_(True),
+                table.detach().clone().requires_grad_(table_needs_grad),
+            ]
+            out = _cuda_op()(leaves[0], leaves[1], _gate(leaves[2]), index)
+            returned = out.grad_fn.apply(grad)
+            out.backward(grad)
+            return returned, leaves
+
+        (_, full_dy, full_dgate, _), full = grads(True)
+        assert full_dgate is not None
+
+        def no_tiles(*_a, **_k):
+            raise AssertionError("a frozen table needs no segment tiles")
+
+        monkeypatch.setattr(gr, "_segment_tiles", no_tiles)
+        (d_residual, dy, dgate, _), frozen = grads(False)
+        assert dgate is None and frozen[2].grad is None
+        assert torch.equal(dy, full_dy) and torch.equal(d_residual, grad)
+        assert torch.equal(frozen[0].grad, full[0].grad)
+        assert torch.equal(frozen[1].grad, full[1].grad)
+
     def test_no_residual_gradient_is_returned_for_a_residual_that_needs_none(self):
         """The backward node hands back ``None`` for a frozen residual, the cotangent otherwise."""
 
