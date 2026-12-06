@@ -184,3 +184,14 @@ def test_linear_ops_equal_fp32_gemm_then_cast(name, k, n, out):
     big = torch.randn(5000, n, device=DEV).to(out)
     xb, _ = _make(k, n, 5000, seed=18)
     assert torch.equal(ops.weight_grad(big, xb, BF16), dl.fast_gemm_fp32(big.t(), xb).to(BF16))
+
+
+@pytest.mark.parametrize("name,k,n,out", SHAPES, ids=IDS)
+@pytest.mark.parametrize("rows", [1, 513, 5000])
+def test_bf16_grouped_mm_reuse_matches_triton_kernel(name, k, n, out, rows):
+    """BF16 forward and dX run on torch._grouped_mm (one group): same bits as the
+    Triton kernel.  dW and FP32 outputs stay on the Triton kernel."""
+    x, w = _make(k, n, rows, seed=23)
+    grad = torch.randn(rows, n, device=DEV).to(out)
+    assert torch.equal(dl._forward(x, w, out), dl._triton_forward(x, w, out))
+    assert torch.equal(dl._input_grad(grad, w, BF16), dl._triton_input_grad(grad, w, BF16))

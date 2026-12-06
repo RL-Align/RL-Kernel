@@ -19,6 +19,11 @@ Row independence: each output row only depends on its own input row and the
 expert weights.  Tile sizes are pinned (see ``ARITHMETIC_CONTRACT``), there is
 no split-K and no configuration chosen from the row count.
 
+Reuse: the BF16 expert GEMMs (forward, dX, dW) run on ``torch._grouped_mm``,
+which gives the Triton kernels' bits.  The INK-56 kernels stay for what no
+library provides: the FP32 router (forward and backward), the softcapped
+SwiGLU and its backward, the route plan and FP16/FP32 expert operands.
+
 Weight layout of ``w13``: ``"stacked"`` is the TorchTitan ``[E, 2, F, D]``
 (gate rows, then up rows; a ``[E, 2F, D]`` view is accepted too) and
 ``"interleaved"`` is the SGLang/HF checkpoint ``[E, 2F, D]`` with gate/up rows
@@ -36,7 +41,8 @@ from rl_engine.backends.shared.triton.moe import inkling2_moe as _k
 from rl_engine.models.inkling2.router import RoutingResult, route_topk_sigmoid
 
 W13Layout = Literal["stacked", "interleaved"]
-ARITHMETIC_CONTRACT = _k.ARITHMETIC_CONTRACT
+# The Triton kernels' contract, then the library that runs the BF16 expert GEMMs.
+ARITHMETIC_CONTRACT = _k.ARITHMETIC_CONTRACT + "+bf16-experts=torch._grouped_mm[cutlass,no-split-k]"
 GATE_CAP = 4.0
 UP_CAP = 25.0
 
@@ -190,6 +196,58 @@ def route_tokens(
 # ---------------------------------------------------------------------------
 
 
+# BF16 expert GEMMs (forward, dX, dW) reuse ``torch._grouped_mm``: the CUTLASS
+# grouped GEMM never splits K, so it is batch invariant and gives the same bits
+# as the INK-56 Triton kernels on SM90 and SM100 (checked by
+# ``test_grouped_mm_reuse_matches_triton_kernels``).  FP16 or FP32 operands use
+# the Triton kernels (``torch._grouped_mm`` is BF16 only).
+
+
+def _use_grouped_mm(*tensors: torch.Tensor) -> bool:
+    return all(t.dtype == torch.bfloat16 for t in tensors)
+
+
+def _expert_forward(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    row_token: torch.Tensor | None,
+    offsets: torch.Tensor,
+    schedule: torch.Tensor,
+    rows: int,
+) -> torch.Tensor:
+    """``Y[r] = X[r] @ W[e(r)]^T``; ``w`` is ``[E, N, K]``."""
+    if _use_grouped_mm(x, w):
+        xs = _routed_rows(x, row_token)
+        if xs.shape[0] == 0:
+            return xs.new_empty((0, w.shape[1]))
+        return torch._grouped_mm(xs, w.transpose(1, 2), offs=offsets[1:].contiguous())
+    return _k.grouped_gemm(x, w, schedule, rows, row_index=row_token)
+
+
+def _expert_input_grad(
+    d: torch.Tensor,
+    w: torch.Tensor,
+    schedule: torch.Tensor,
+    dtype: torch.dtype,
+    offsets: torch.Tensor,
+) -> torch.Tensor:
+    """``dX[r] = dY[r] @ W[e(r)]``."""
+    if _use_grouped_mm(d, w) and dtype == torch.bfloat16:
+        if d.shape[0] == 0:
+            return d.new_empty((0, w.shape[2]))
+        return torch._grouped_mm(d, w, offs=offsets[1:].contiguous())
+    return _k.grouped_gemm(d, w, schedule, d.shape[0], weight_layout="kn", out_dtype=dtype)
+
+
+def _expert_weight_grad(
+    d: torch.Tensor, xs: torch.Tensor, offsets: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """``dW[e] = dY_e^T @ X_e`` in row order."""
+    if _use_grouped_mm(d, xs) and dtype == torch.bfloat16 and d.shape[0] > 0:
+        return torch._grouped_mm(d.t(), xs, offs=offsets[1:].contiguous())
+    return _k.grouped_wgrad(d, xs, offsets, out_dtype=dtype)
+
+
 def _routed_rows(x: torch.Tensor, row_token: torch.Tensor | None) -> torch.Tensor:
     # The weight gradient reads every routed row once per output tile; a
     # temporary gathered copy is faster than a TMA gather per tile (same bits).
@@ -225,7 +283,7 @@ class _GateUpActFunction(torch.autograd.Function):
         w = w13.view(experts, 2 * intermediate, w13.shape[-1])
         # BF16 gate/up in weight-row column order (the native rounding point),
         # then the FP32 activation.  ``pre`` is kept for backward.
-        pre = _k.grouped_gemm(x, w, schedule, num_rows, row_index=row_token)
+        pre = _expert_forward(x, w, row_token, expert_offsets, schedule, num_rows)
         hidden = _k.softcap_swiglu(
             pre,
             intermediate=intermediate,
@@ -269,21 +327,19 @@ class _GateUpActFunction(torch.autograd.Function):
         w = w13.view(experts, 2 * intermediate, w13.shape[-1])
         d_x = d_w13 = None
         if ctx.needs_input_grad[0]:
-            d_routed = _k.grouped_gemm(
-                d_pre, w, schedule, d_pre.shape[0], weight_layout="kn", out_dtype=x.dtype
-            )
+            d_routed = _expert_input_grad(d_pre, w, schedule, x.dtype, offsets)
             d_x = _input_grad(d_routed, source_to_routed, x.dtype)
         if ctx.needs_input_grad[1]:
-            d_w13 = _k.grouped_wgrad(
-                d_pre, _routed_rows(x, row_token), offsets, out_dtype=w13.dtype
-            ).view(w13.shape)
+            d_w13 = _expert_weight_grad(d_pre, _routed_rows(x, row_token), offsets, w13.dtype).view(
+                w13.shape
+            )
         return (d_x, d_w13) + (None,) * 10
 
 
 class _GroupedLinearFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, row_token, source_to_routed, expert_offsets, schedule, num_rows):
-        out = _k.grouped_gemm(x, weight, schedule, num_rows, row_index=row_token)
+        out = _expert_forward(x, weight, row_token, expert_offsets, schedule, num_rows)
         ctx.has_row_index = row_token is not None
         ctx.save_for_backward(
             x,
@@ -304,14 +360,10 @@ class _GroupedLinearFunction(torch.autograd.Function):
         d_out = d_out.contiguous()
         d_x = d_w = None
         if ctx.needs_input_grad[0]:
-            d_routed = _k.grouped_gemm(
-                d_out, weight, schedule, d_out.shape[0], weight_layout="kn", out_dtype=x.dtype
-            )
+            d_routed = _expert_input_grad(d_out, weight, schedule, x.dtype, offsets)
             d_x = _input_grad(d_routed, source_to_routed, x.dtype)
         if ctx.needs_input_grad[1]:
-            d_w = _k.grouped_wgrad(
-                d_out, _routed_rows(x, row_token), offsets, out_dtype=weight.dtype
-            )
+            d_w = _expert_weight_grad(d_out, _routed_rows(x, row_token), offsets, weight.dtype)
         return d_x, d_w, None, None, None, None, None
 
 

@@ -74,25 +74,6 @@ def test_routed_expert_mlp_matches_reference(shape):
     torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
 
 
-def test_forward_matches_torch_grouped_mm_bitwise():
-    x, w13, w2, ids = _make(**REAL, tokens=1024)
-    experts, _, inter, hidden = w13.shape
-    rows, plan = moe.routed_expert_mlp(x, ids, w13, w2)
-    xs = x[plan.row_token.long()]
-    offs = plan.expert_offsets[1:].contiguous()
-    gate_up = torch._grouped_mm(
-        xs, w13.reshape(experts, 2 * inter, hidden).transpose(1, 2), offs=offs
-    )
-    g, u = gate_up[:, :inter].float(), gate_up[:, inter:].float()
-    h = (4 * torch.tanh(g / 4) * torch.sigmoid(g) * (25 * torch.tanh(u / 25))).bfloat16()
-    ref = torch._grouped_mm(h, w2.transpose(1, 2), offs=offs)
-    if not torch.equal(rows, ref):
-        pytest.xfail(
-            "torch._grouped_mm differs from the Triton kernel on this stack "
-            f"(max abs {(rows.float() - ref.float()).abs().max().item():.3e})"
-        )
-
-
 @pytest.mark.parametrize("shape", [REAL, ODD], ids=["real", "odd"])
 def test_rows_are_batch_and_position_invariant(shape):
     dims = {k: shape[k] for k in ("experts", "hidden", "inter", "top_k")}
@@ -170,6 +151,28 @@ def test_backward_is_bitwise_reproducible(shape):
         again = _run_backward(x, ids, w13, w2, weights)
         for a, b in zip(first, again, strict=True):
             assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "shape,tokens,hot",
+    [(REAL, 1024, False), (REAL, 3000, True), (ODD, 640, False)],
+    ids=["real", "real-hot-expert", "odd"],
+)
+def test_grouped_mm_reuse_matches_triton_kernels(monkeypatch, shape, tokens, hot):
+    """The BF16 expert GEMMs run on torch._grouped_mm; forward, dX, dW13 and dW2
+    must equal the INK-56 Triton kernels bit for bit (also with one expert
+    holding every token, past the 2048-row expert size)."""
+    dims = {k: shape[k] for k in ("experts", "hidden", "inter", "top_k")}
+    x, w13, w2, ids = _make(**dims, tokens=tokens, seed=5)
+    if hot:  # expert 0 in every token's first slot
+        ids = torch.where(ids == 0, ids[:, :1], ids)
+        ids[:, 0] = 0
+    weights = torch.rand(ids.shape, device=DEV)
+    reuse = _run_backward(x, ids, w13, w2, weights)
+    monkeypatch.setattr(moe, "_use_grouped_mm", lambda *tensors: False)
+    triton = _run_backward(x, ids, w13, w2, weights)
+    for name, a, b in zip(("out", "dx", "dw13", "dw2"), reuse, triton, strict=True):
+        assert torch.equal(a, b), name
 
 
 @pytest.mark.parametrize("shape", [REAL, ODD], ids=["real", "odd"])
@@ -344,6 +347,7 @@ def test_sm90_code_path_gives_the_same_bits(monkeypatch):
     on this GPU; forward and backward must match the default branch bit for bit."""
     from rl_engine.backends.shared.triton.moe import inkling2_moe as kernels
 
+    monkeypatch.setattr(moe, "_use_grouped_mm", lambda *tensors: False)  # Triton GEMMs too
     x, w13, w2, ids = _make(**REAL, tokens=384, seed=29)
     weights = torch.rand(ids.shape, device=DEV)
     gate = w13[0, 0, :128].contiguous()
