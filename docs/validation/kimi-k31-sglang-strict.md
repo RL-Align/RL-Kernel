@@ -196,7 +196,44 @@ replay after an update read freed memory.
 
 ## Results
 
-Pending the B200 run (filled in below).
+B200 (SM100), TP2, 4-layer fixture, `radixark/miles:kimi-k31` (torch 2.14.1+cu130,
+Triton 3.8.0, SGLang 0.5.24.dev80 at `35708f76`, sgl-kernel 0.4.10, Miles 0.1.3),
+`rl_engine._C` built in the image; source commit `58e43eeef`. Unit tests in the image:
+38 passed. All gates pass:
+
+| Gate | Result |
+| --- | --- |
+| G0 fixture is live | the test update changes 7,384 (native), 7,375 (strict graph), 7,373 (strict eager) of 7,847 prefill logprobs |
+| G1 passthrough == native | solo series inside the DSA window: 0 / 6,895 prefill logprobs and 0 / 136 generated tokens differ, before and after the update |
+| G2 ledger + provenance | both TP ranks, eager (379 forwards) and graph (645 forwards): ledger verdict ok, `side: rollout`, `mode: strict`, `arith: v1`, no override or fallback; `kda` and `situ_glu` visited on `cuda` only |
+| G3 strict seams bitwise | 7,580 captured calls (KDA, router, SiTU; prefill, decode, chunked-prefill continuation; weight versions 1 and 2): 0 mismatched |
+| G4 negative control | `noop_control` passes the ledger verdict and the shared-field check; the recompute rejects 2,274 KDA, 2,274 router and 1,982 SiTU calls of 7,580 |
+| G5 KDA state continuity | 0 of 1,518 (layer, slot) step pairs per rank |
+| G6 strict graph == eager | solo series inside the DSA window: 0 mismatches |
+
+Native noise floor (two native servers, same flags): 128 of 7,847 solo prefill
+logprobs differ, all on the 3,000-token prompt past the DSA window; passthrough vs
+native shows 143 and strict graph vs eager 116 there. Concurrent series differ between
+any two servers (1,592 of 7,847 native vs native), as does solo vs concurrent on one
+server (3,087 native): SGLang's batch-variant kernels outside the bound seams.
+
+The shared fields read `complete: false`, `fallback_free: false` on every rank: the
+contract's `attn_res`, `dsa_topk`, `rmsnorm` and `logp` groups have no SGLang seam yet
+(item 39's `readback.summarize` reads these files and reports the same).
+
+Generation throughput, 16 concurrent requests x 128 tokens (tok/s):
+
+| Server | tok/s | vs native |
+| --- | ---: | ---: |
+| native, decode CUDA graphs | 2,917 | 1.00 |
+| passthrough, decode CUDA graphs | 2,919 | 1.00 |
+| strict, decode CUDA graphs | 2,544 | 0.87 |
+| native, eager | 1,582 | |
+| strict, eager | 1,458 | 0.92 of native eager |
+
+Strict vs native outputs differ (4,249 of 7,847 solo prefill logprobs, no token
+change): the strict operators round differently from SGLang's FLA / fused kernels.
+That is expected and is not a gate; the gate is the recompute (G3).
 
 ## H100 (SM90)
 
