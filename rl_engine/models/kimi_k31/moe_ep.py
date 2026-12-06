@@ -100,7 +100,9 @@ def _ext():
 
 
 def _sha256(t: Tensor) -> str:
-    return hashlib.sha256(t.detach().contiguous().cpu().numpy().tobytes()).hexdigest()
+    t = t.detach().contiguous().cpu()
+    raw = t if t.dtype == torch.bool else t.view(torch.uint8)
+    return hashlib.sha256(raw.numpy().tobytes()).hexdigest()
 
 
 # --------------------------------------------------------------------------- ownership
@@ -312,7 +314,7 @@ class K31ExpertCompute(Protocol):
         ...
 
     def backward(self, ctx: Any, dy_rows: Tensor) -> tuple[Tensor, Tensor]:
-        """``(dx_rows BF16 [M, D], dp_s FP32 [M])``."""
+        """``(dx_rows BF16 or FP32 [M, D], dp_s FP32 [M])``."""
         ...
 
 
@@ -391,6 +393,117 @@ class K31ReferenceExperts:
             h = situ_glu(zz, beta=self.beta, linear_beta=self.linear_beta, routing_weights=ww)
             dz, dp = torch.autograd.grad(h, (zz, ww), dh)
         return grouped_rows_matmul(dz.contiguous(), self.w1t, ids), dp.float()
+
+
+SM90_MX_EXPERT_KERNEL = "rlk_cuda_strict_p5_sm90_fused_mlp (DSv4 clamp-SwiGLU stand-in)"
+
+
+def synth_expert_mx(
+    experts: Sequence[int], n: int, k: int, seed: int, device: torch.device | str
+) -> Any:
+    """The MXFP4 weights :func:`synth_expert_weights` dequantizes, kept as an ``MXTensor``."""
+    from rl_engine.moe.mx_format import MXTensor
+    from rl_engine.validation.k31_capacity_fixture.fixtures import synth_mxfp4
+
+    experts = list(experts)
+    codes = torch.empty(len(experts), n, k // 2, dtype=torch.uint8, device=device)
+    scales = torch.empty(len(experts), n, k // 32, dtype=torch.uint8, device=device)
+    shift = _mx_shift(k)
+    for i, e in enumerate(experts):
+        c, sc = synth_mxfp4(1, n * k, seed, row_offset=e)
+        codes[i] = c.view(n, k // 2)
+        scales[i] = (sc - shift).view(n, k // 32)
+    return MXTensor(codes, scales, "e2m1", (len(experts), n, k))
+
+
+class K31Sm90MxExperts:
+    """SM90-only MXFP4 expert path for the H100 handoff (``Sm90FusedMoeMlp``, P5 profile).
+
+    Same synthesized MXFP4 weights as :class:`K31ReferenceExperts`, run by the repo's strict
+    MXFP8 x MXFP4 WGMMA kernel. Its activation is DSv4 clamp-SwiGLU, not SiTU-GLU, so this is
+    an EP qualification of the existing strict MXFP4 kernel family, not the item-22 kernel.
+    Needs an SM90 device and a ``KERNEL_ALIGN_MOE_SM90=1`` build; fails closed elsewhere.
+    """
+
+    kernel_id = SM90_MX_EXPERT_KERNEL
+
+    def __init__(
+        self,
+        experts: Sequence[int],
+        *,
+        latent: int,
+        ffn: int,
+        seed: int,
+        device: torch.device | str,
+        backward: bool = True,
+        weights: tuple[Any, Any] | None = None,
+    ) -> None:
+        from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
+
+        dev = torch.device(device)
+        if torch.cuda.get_device_capability(dev) != (9, 0):
+            raise K31EPError("sm90_required", "the P5 MXFP4 expert kernel is SM90-only")
+        self.experts = tuple(int(e) for e in experts)
+        self.latent, self.ffn = latent, ffn
+        if weights is None:
+            weights = (
+                synth_expert_mx(self.experts, 2 * ffn, latent, seed, dev),
+                synth_expert_mx(self.experts, latent, ffn, seed + 1, dev),
+            )
+        self.w1, self.w2 = weights
+        self.backend = Sm90FusedMoeMlp()
+
+    def subset(self, lo: int, hi: int) -> K31Sm90MxExperts:
+        from rl_engine.moe.mx_format import MXTensor
+
+        def cut(w: Any) -> Any:
+            return MXTensor(w.codes[lo:hi], w.scales[lo:hi], w.elem_format, (hi - lo, *w.shape[1:]))
+
+        sub = object.__new__(K31Sm90MxExperts)
+        sub.experts = self.experts[lo:hi]
+        sub.latent, sub.ffn = self.latent, self.ffn
+        sub.w1, sub.w2 = cut(self.w1), cut(self.w2)
+        sub.backend = self.backend
+        return sub
+
+    def _batch(self, x_rows: Tensor, local_ids: Tensor, p_s: Tensor) -> Any:
+        from rl_engine.moe.backends.sm90_fused_mlp import PROFILE
+        from rl_engine.moe.contract import ExpertBatch
+
+        bounds = torch.arange(len(self.experts) + 1, device=x_rows.device, dtype=local_ids.dtype)
+        offsets = torch.searchsorted(local_ids.contiguous(), bounds).to(torch.int32)
+        m = x_rows.shape[0]
+        return ExpertBatch(
+            x=x_rows,
+            expert_offsets=offsets,
+            p_s=p_s.float().contiguous(),
+            w1=self.w1,
+            w2=self.w2,
+            lora=None,
+            output_slot=torch.arange(m, device=x_rows.device, dtype=torch.int32),
+            numeric_profile=PROFILE,
+        )
+
+    def forward(self, x_rows: Tensor, local_ids: Tensor, p_s: Tensor) -> tuple[Tensor, Any]:
+        from rl_engine.kernels.ops.cuda.moe.mxfp8_act_quant import mxfp8_act_quant_fwd_cuda
+
+        if x_rows.shape[0] == 0:
+            return x_rows.new_empty(0, self.latent), None
+        batch = self._batch(x_rows, local_ids, p_s)
+        x_q = mxfp8_act_quant_fwd_cuda(x_rows)
+        return self.backend.forward(batch, x_q), (batch, x_q)
+
+    def backward(self, ctx: Any, dy_rows: Tensor) -> tuple[Tensor, Tensor]:
+        if ctx is None:
+            return dy_rows.new_empty(0, self.latent, dtype=torch.float32), dy_rows.new_empty(
+                0, dtype=torch.float32
+            )
+        batch, x_q = ctx
+        dx, dp = self.backend.backward(batch, x_q, dy_rows.to(torch.bfloat16))
+        return dx, dp.float()
+
+
+EXPERT_BACKENDS: dict[str, Any] = {"ref": K31ReferenceExperts, "sm90mx": K31Sm90MxExperts}
 
 
 # --------------------------------------------------------------------------- exchange
@@ -594,6 +707,7 @@ class K31EPResult:
     weights16: Tensor  # FP32 [T, 16]
     dx: Tensor | None  # FP32 [T, 7168]
     trace: K31EPRankTrace
+    lat_fp32: Tensor | None = None  # diagnostic: the latent combine in FP32, before the cast
 
 
 class K31LatentMoEEP:
@@ -609,8 +723,9 @@ class K31LatentMoEEP:
         layer_idx: int = 1,
         device: torch.device | str = "cuda",
         backward: bool = True,
-        experts: K31ReferenceExperts | None = None,
-        shared: K31ReferenceExperts | None = None,
+        experts: Any = None,
+        shared: Any = None,
+        expert_backend: str = "ref",
         replicated: dict[str, Tensor] | None = None,
     ) -> None:
         from rl_engine.contracts.operators.k31_router import K31RouterContract
@@ -623,8 +738,14 @@ class K31LatentMoEEP:
         self.replicated = replicated or self.build_replicated(cfg, self.device, backward)
         lo, hi = own.local_range(rank)
 
-        def build(ids: Sequence[int]) -> K31ReferenceExperts:
-            return K31ReferenceExperts(
+        if expert_backend not in EXPERT_BACKENDS:
+            raise K31EPError(
+                "unknown_expert_backend", f"{expert_backend!r}; use {list(EXPERT_BACKENDS)}"
+            )
+        expert_cls = EXPERT_BACKENDS[expert_backend]
+
+        def build(ids: Sequence[int]) -> Any:
+            return expert_cls(
                 ids,
                 latent=cfg.latent,
                 ffn=cfg.ffn,
@@ -742,6 +863,7 @@ class K31LatentMoEEP:
         replay_ids: Tensor | None = None,
         combine_order: str = STRICT_COMBINE_ORDER,
         dout: Tensor | None = None,
+        diag: bool = False,
     ) -> K31EPResult:
         """Forward (and with ``dout``, the backward to ``x``) of this rank's ``T`` tokens."""
         from rl_engine.backends.shared.triton.logprob.linear_logp import (
@@ -797,6 +919,11 @@ class K31LatentMoEEP:
             ).expand(t_n, -1)
             all_ids = torch.cat([ids16.int(), sh_glob], 1)
             lat_out = self._combine(all_rows, inv, all_ids, combine_order, torch.bfloat16)
+            lat_fp32 = (
+                self._combine(all_rows, inv, all_ids, combine_order, torch.float32)
+                if diag
+                else None
+            )
             out = dense_rows_matmul(lat_out, rep["up"])
             t0 = tick("combine_up", t0)
             if t_n:
@@ -816,6 +943,9 @@ class K31LatentMoEEP:
                 dx_sh, _ = self.shared.backward(
                     sh_ctx, d_lat.repeat_interleave(K31_NUM_SHARED_EXPERTS, 0)
                 )
+                if t_n and dx_sh.dtype != dx_pairs.dtype:
+                    dx_sh = dx_sh.float()
+                    dx_pairs = dx_pairs.float()
                 fan_rows = torch.cat([dx_pairs, dx_sh]) if t_n else dx_pairs
                 dx_lat = self._combine(fan_rows, inv, all_ids, combine_order, torch.float32)
                 dx = dense_rows_matmul(dx_lat.to(torch.bfloat16), rep["down_t"]).float()
@@ -859,7 +989,7 @@ class K31LatentMoEEP:
             routing_digest_u64=[] if own_map is None else list(own_map.rank_digests_u64),
             timings_ms=tm,
         )
-        return K31EPResult(out, logp, ids16, w16, dx, trace)
+        return K31EPResult(out, logp, ids16, w16, dx, trace, lat_fp32)
 
 
 # --------------------------------------------------------------------------- validation
@@ -978,6 +1108,8 @@ __all__ = [
     "K31ExpertOwnership",
     "K31LatentMoEEP",
     "K31ReferenceExperts",
+    "K31Sm90MxExperts",
+    "EXPERT_BACKENDS",
     "K31_EP_PROFILE",
     "KERNEL_IDS",
     "OWNERSHIP_PROFILE",

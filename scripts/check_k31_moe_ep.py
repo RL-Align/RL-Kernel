@@ -38,6 +38,7 @@ import torch.distributed as dist
 
 from rl_engine.models.kimi_k31.moe_ep import (
     CONTROL_COMBINE_ORDERS,
+    EXPERT_BACKENDS,
     K31_EP_PROFILE,
     K31_NUM_ROUTED_EXPERTS,
     K31_NUM_SHARED_EXPERTS,
@@ -49,7 +50,6 @@ from rl_engine.models.kimi_k31.moe_ep import (
     K31EPFixtureConfig,
     K31ExpertOwnership,
     K31LatentMoEEP,
-    K31ReferenceExperts,
     _sha256,
     bitwise_report,
     check_group_ownership,
@@ -185,6 +185,7 @@ def _pack(res, with_dx: bool = True) -> dict[str, Any]:
         "logp": res.logp.cpu(),
         "ids": res.ids16.int().cpu(),
         "dx": None if res.dx is None or not with_dx else res.dx.cpu(),
+        "lat": None if res.lat_fp32 is None else res.lat_fp32.cpu(),
         "trace": res.trace,
     }
 
@@ -200,6 +201,7 @@ def main() -> int:
     ap.add_argument("--vocab", type=int, default=32768)
     ap.add_argument("--tokens", type=int, default=2048, help="global tokens of the prefill case")
     ap.add_argument("--cases", default="all")
+    ap.add_argument("--experts", default="ref", choices=["ref", "sm90mx"])
     ap.add_argument("--no-reference", action="store_true", help="skip the in-process EP = 1 run")
     args = ap.parse_args()
 
@@ -223,12 +225,13 @@ def main() -> int:
     rep = K31LatentMoEEP.build_replicated(cfg, dev)
     lo, hi = own.local_range(rank)
     kw = dict(latent=cfg.latent, ffn=cfg.ffn, seed=cfg.seeds["experts"], device=dev)
-    shared = K31ReferenceExperts(
+    expert_cls = EXPERT_BACKENDS[args.experts]
+    shared = expert_cls(
         range(K31_NUM_ROUTED_EXPERTS, K31_NUM_ROUTED_EXPERTS + K31_NUM_SHARED_EXPERTS), **kw
     )
     ref = None
     if rank == 0 and not args.no_reference:
-        full = K31ReferenceExperts(range(K31_NUM_ROUTED_EXPERTS), **kw)
+        full = expert_cls(range(K31_NUM_ROUTED_EXPERTS), **kw)
         ref = K31LatentMoEEP(
             cfg,
             K31ExpertOwnership.contiguous(1),
@@ -241,7 +244,7 @@ def main() -> int:
         )
         local_experts = full.subset(lo, hi)  # views: rank 0's EP slice shares the bytes
     else:
-        local_experts = K31ReferenceExperts(range(lo, hi), **kw)
+        local_experts = expert_cls(range(lo, hi), **kw)
     model = K31LatentMoEEP(
         cfg, own, rank, None, device=dev, experts=local_experts, shared=shared, replicated=rep
     )
@@ -264,11 +267,11 @@ def main() -> int:
 
         dist.barrier()
         t1 = time.perf_counter()
-        a = model.forward(x, tgt, token_base=base, dout=dout)
+        a = model.forward(x, tgt, token_base=base, dout=dout, diag=True)
         torch.cuda.synchronize()
         dist.barrier()
         case["ep_wall_ms"] = (time.perf_counter() - t1) * 1e3
-        b = model.forward(x, tgt, token_base=base, dout=dout)
+        b = model.forward(x, tgt, token_base=base, dout=dout, diag=True)
         r3 = model.forward(x, tgt, token_base=base, dout=dout, replay_ids=a.ids16)
         # perturbed replay: global token 0's slot 15 gets an expert it did not select
         pert = a.ids16.clone()
@@ -277,7 +280,7 @@ def main() -> int:
             pert[0, 15] = next(e for e in range(K31_NUM_ROUTED_EXPERTS) if e not in chosen)
         r3_bad = model.forward(x, tgt, token_base=base, replay_ids=pert)
         controls = {
-            order: model.forward(x, tgt, token_base=base, combine_order=order, dout=dout)
+            order: model.forward(x, tgt, token_base=base, combine_order=order, dout=dout, diag=True)
             for order in CONTROL_COMBINE_ORDERS
         }
 
@@ -293,7 +296,8 @@ def main() -> int:
             traces = [p["trace"] for p in ga]
             case["per_rank"] = [tr.summary() for tr in traces]
             case["run_to_run"] = [
-                bitwise_report(k, _cat(gb, k), _cat(ga, k)) for k in ("out", "logp", "dx", "ids")
+                bitwise_report(k, _cat(gb, k), _cat(ga, k))
+                for k in ("out", "logp", "dx", "ids", "lat")
             ]
             case["r3_replay_same_ep"] = [
                 bitwise_report(k, _cat(gr3, k), _cat(ga, k)) for k in ("out", "logp", "dx", "ids")
@@ -301,12 +305,13 @@ def main() -> int:
             case["global_sha256"] = {k: _sha256(_cat(ga, k)) for k in ("out", "logp", "dx", "ids")}
             if ref is not None:
                 xg, tg, dg = model.make_tokens(0, total)
-                r1 = ref.forward(xg, tg, token_base=0, dout=dg)
+                r1 = ref.forward(xg, tg, token_base=0, dout=dg, diag=True)
                 case["vs_ep1"] = [
                     bitwise_report("out", out_a, r1.out.cpu()),
                     bitwise_report("logp", logp_a, r1.logp.cpu()),
                     bitwise_report("dx", dx_a, r1.dx.cpu()),
                     bitwise_report("ids", ids_a, r1.ids16.int().cpu()),
+                    bitwise_report("latent_combine_fp32", _cat(ga, "lat"), r1.lat_fp32.cpu()),
                 ]
                 case["trace_vs_ep1"] = validate_ep_traces(traces, r1.ids16.cpu(), own)
                 # R3 across EP sizes: EP = R recorded ids replayed at EP = 1
@@ -331,13 +336,17 @@ def main() -> int:
                     ob = bitwise_report("out", _cat(parts, "out"), out_a)
                     lpb = bitwise_report("logp", _cat(parts, "logp"), logp_a)
                     dxb = bitwise_report("dx", _cat(parts, "dx"), dx_a)
+                    latb = bitwise_report(
+                        "latent_combine_fp32", _cat(parts, "lat"), _cat(ga, "lat")
+                    )
                     case["combine_order_controls"][order] = {
                         "trace_flags_order": not tr["combine_order_strict"],
                         "trace_flags_sequence": not tr["combine_seq_equal"],
                         "out": ob,
                         "logp": lpb,
                         "dx": dxb,
-                        "bytes_changed": not (ob["equal"] and lpb["equal"] and dxb["equal"]),
+                        "latent_combine_fp32": latb,
+                        "bytes_changed": not latb["equal"],
                         "detected": (not tr["pass"]),
                     }
                 ok = (
@@ -347,7 +356,10 @@ def main() -> int:
                     and all(r["equal"] for r in case["r3_replay_same_ep"])
                     and all(r["equal"] for r in case["r3_replay_ep_to_ep1"])
                     and case["r3_perturbed_replay"]["detected"]
-                    and all(c["detected"] for c in case["combine_order_controls"].values())
+                    and all(
+                        c["detected"] and c["bytes_changed"]
+                        for c in case["combine_order_controls"].values()
+                    )
                 )
                 case["pass"] = ok
                 del r1, r1r

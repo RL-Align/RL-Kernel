@@ -16,6 +16,7 @@ from rl_engine.models.kimi_k31.moe_ep import (
     K31EPError,
     K31EPRankTrace,
     K31ExpertOwnership,
+    _sha256,
     bitwise_report,
     k31_ep_layer_role,
     reference_owner_rows,
@@ -189,3 +190,10 @@ def test_bitwise_report():
     assert not bitwise_report("x", a, b.double())["equal"]
     z = torch.zeros(0, 16, dtype=torch.int32)
     assert bitwise_report("ids", z, z.clone())["equal"]
+
+
+def test_sha256_takes_every_dtype():
+    for dt in (torch.bfloat16, torch.float32, torch.int32, torch.int64):
+        t = torch.arange(6).to(dt)
+        assert _sha256(t) == _sha256(t.clone())
+    assert _sha256(torch.zeros(0, dtype=torch.bfloat16)) == _sha256(torch.zeros(0))

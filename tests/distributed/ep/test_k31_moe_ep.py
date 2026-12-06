@@ -110,7 +110,7 @@ def test_ep1_layer_is_token_split_invariant(ep1):
 
 def test_ep1_replay_and_controls(ep1):
     x, t, d = ep1.make_tokens(100, 24)
-    a = ep1.forward(x, t, token_base=100, dout=d)
+    a = ep1.forward(x, t, token_base=100, dout=d, diag=True)
     r = ep1.forward(x, t, token_base=100, dout=d, replay_ids=a.ids16)
     for key in ("out", "logp", "dx", "ids16"):
         assert _same(getattr(r, key), getattr(a, key)), key
@@ -125,10 +125,10 @@ def test_ep1_replay_and_controls(ep1):
         ep1.forward(x, t, token_base=100, replay_ids=dup)
     assert err.value.code == "replay_duplicate_expert"
     for order in M.CONTROL_COMBINE_ORDERS:
-        c = ep1.forward(x, t, token_base=100, combine_order=order, dout=d)
-        # The forward combine is cast to BF16, which hides most FP32 reorderings; the FP32
-        # gradient fan-in (same order) does not.
-        assert not _same(c.dx, a.dx), order
+        c = ep1.forward(x, t, token_base=100, combine_order=order, diag=True)
+        # The combine output is cast to BF16, which hides most FP32 reorderings on a small
+        # batch; the FP32 sum itself changes.
+        assert not _same(c.lat_fp32, a.lat_fp32), order
         assert not M.validate_ep_traces([c.trace], a.ids16.cpu(), ep1.own)["pass"]
     with pytest.raises(M.K31EPError):
         ep1.forward(x, t, token_base=100, combine_order="reverse")
