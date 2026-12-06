@@ -711,6 +711,12 @@ void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
 void topk_divergence_out(torch::Tensor a, torch::Tensor b, torch::Tensor first_rank,
                          torch::Tensor a_only, torch::Tensor b_only, torch::Tensor summary,
                          int64_t key_bits);
+// Chunked strict top-k merge of per-chunk stable_topk candidates (csrc/cuda/topk/stable_topk_merge.cu)
+void stable_topk_merge_out(torch::Tensor cand_scores, torch::Tensor cand_idx, torch::Tensor out,
+                           int64_t top_k);
+void stable_topk_merge_step_out(torch::Tensor tile, torch::Tensor local, torch::Tensor lo,
+                                torch::Tensor shift, torch::Tensor acc, torch::Tensor out,
+                                int64_t top_k, bool first, bool finalize);
 // DSv4 shared-expert clamped SwiGLU (csrc/cuda/activation/silu_and_mul_clamp.cu)
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
@@ -827,6 +833,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "First differing rank and set-difference counts of two top-k index tensors",
           py::arg("a"), py::arg("b"), py::arg("first_rank"), py::arg("a_only"),
           py::arg("b_only"), py::arg("summary"), py::arg("key_bits") = 32);
+    m.def("stable_topk_merge_out", &stable_topk_merge_out,
+          "Merge per-chunk stable_topk candidate lists into the exact one-shot top-k",
+          py::arg("cand_scores"), py::arg("cand_idx"), py::arg("out"), py::arg("top_k"));
+    m.def("stable_topk_merge_step_out", &stable_topk_merge_step_out,
+          "Fold one chunk (tile + its stable_topk output) into a streaming top-k accumulator",
+          py::arg("tile"), py::arg("local"), py::arg("lo"), py::arg("shift"), py::arg("acc"),
+          py::arg("out"), py::arg("top_k"), py::arg("first"), py::arg("finalize"));
     m.def("silu_and_mul_clamp_quant_forward", &silu_and_mul_clamp_quant_forward,
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
