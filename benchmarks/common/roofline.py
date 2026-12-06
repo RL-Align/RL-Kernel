@@ -46,11 +46,25 @@ H100_SXM = DeviceRoofs(
 )
 
 
+# NVIDIA H20 96GB (HBM3) dense datasheet peaks.
+H20 = DeviceRoofs(
+    name="H20 96GB HBM3",
+    hbm_bytes_per_s=4.0e12,
+    compute_flops_per_s={
+        "FP32 (CUDA cores)": 44e12,
+        "TF32 tensor": 74e12,
+        "BF16 tensor": 148e12,
+    },
+)
+
+
 def device_roofs() -> DeviceRoofs:
-    """Roofs of the current device: the H100 SXM table for H100 80GB HBM3, else an error."""
+    """Roofs of the current device (H100 SXM 80GB HBM3 or H20), else an error."""
     name = torch.cuda.get_device_name()
     if "H100" in name and "HBM3" in name:
         return H100_SXM
+    if "H20" in name:
+        return H20
     raise RuntimeError(f"no roofline table for {name!r}; add one to benchmarks/common/roofline.py")
 
 
@@ -225,6 +239,7 @@ def plot_roofline(
 
 
 __all__ = [
+    "H20",
     "H100_SXM",
     "DeviceRoofs",
     "RooflinePoint",
