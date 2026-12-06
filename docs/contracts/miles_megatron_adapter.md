@@ -41,12 +41,20 @@ set (#980's zero-regression rule).
 - KDA short convolutions and the gated output norm (fla).
 - MLA / KDA projections, dense MLP, LoRA and LM-head GEMMs (TE / Megatron linear; items 09, 25).
 - MoE router and grouped experts (Megatron `TopKRouter`, `TEGroupedMLP`; items 20, 22). The
-  W4A16 recipes replay rollout routing (`--use-rollout-routing-replay`), so expert selection
-  is pinned by Miles R3, not by this adapter.
+  W4A16 recipes replay rollout routing (`--use-rollout-routing-replay`): Miles R3 replaces the
+  router's top-k with the rollout's indices and gathers the gate weights from the trainer's own
+  router scores. Expert *selection* therefore follows the rollout, but the gate *weights* use
+  Megatron's router arithmetic. The item-40 rollout binds a strict router, which is not covered
+  by `ARITH=v1` (`router` is not an operator group). A trainer router seam and a `router` group
+  belong with item 20 and would be a new `ARITH` version.
 - Entropy (metric only in the recipes).
 
 A `fallback_free` readback means "every bound group ran the requested kernel". It does not mean
 that every operator in the trainer is strict.
+
+With `--use-rollout-indexer-replay` (a Miles debug flag that the K3.1 recipes do not set),
+`KimiK31DSAAttention` returns the rollout's DSA indices without calling its top-k function. The
+`dsa_topk` group then has no visits, and the strict readback reports `complete=false`.
 
 ## Environment contract
 
