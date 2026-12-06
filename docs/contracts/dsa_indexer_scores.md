@@ -13,9 +13,11 @@ zero RoPE dimensions, and affine LayerNorm.
 
 `dsa_indexer_project(q_lora, hidden, wq_b, wk, k_norm_weight, k_norm_bias, weights_proj)`
 returns BF16 `(index_q, index_k, raw_gate)` with shapes `[T, 32, 128]`, `[T, 128]`, and
-`[T, 32]`. The input widths are 1536 and 7168. The three projections reuse deterministic
-BF16 linear GEMM. Its SM90 backend accumulates each reduction leaf in FP32 and merges
-partials in BF16, so projection accuracy uses the repository's BF16 reduction tolerance.
+`[T, 32]`. The input widths are 1536 and 7168. The three projections pin a
+Hopper Triton GEMM with fixed output tiles and no Split-K. Each tile traverses K
+in ascending order, keeps its tensor-core accumulator in FP32 across all K tiles,
+and rounds once to BF16 on store. Tensor offsets use 64-bit arithmetic. The process's
+`RL_KERNEL_DET_GEMM_BACKEND` setting does not select the indexer projection backend.
 Key LayerNorm reduces the mean and then the centered population
 variance in FP32 in ascending dimension order, applies `eps=1e-5`, normalizes by the FP32
 standard deviation, and applies both affine parameters before converting to BF16. Q and K

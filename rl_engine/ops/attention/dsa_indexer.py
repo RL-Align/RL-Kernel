@@ -10,8 +10,7 @@ from importlib import import_module
 import torch
 from torch import Tensor
 
-from rl_engine.backends.cuda.attention.dsa_indexer import cuda_op, scores_cuda
-from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear
+from rl_engine.backends.cuda.attention.dsa_indexer import cuda_op, linear_cuda, scores_cuda
 from rl_engine.contracts.operators.dsa_indexer import (
     FP8_CACHE_PROFILE,
     HEAD_DIM,
@@ -70,14 +69,12 @@ def dsa_indexer_project(
     q_input = q_lora.detach().contiguous()
     k_input = hidden.detach().contiguous()
     with torch.autocast(device_type="cuda", enabled=False):
-        index_q = det_gemm_linear(q_input, wq_b.detach().contiguous()).view(
-            tokens, NUM_HEADS, HEAD_DIM
-        )
-        k_raw = det_gemm_linear(k_input, wk.detach().contiguous())
+        index_q = linear_cuda(q_input, wq_b.detach().contiguous()).view(tokens, NUM_HEADS, HEAD_DIM)
+        k_raw = linear_cuda(k_input, wk.detach().contiguous())
         index_k = normalize(
             k_raw, k_norm_weight.detach().contiguous(), k_norm_bias.detach().contiguous()
         )
-        raw_gate = det_gemm_linear(k_input, weights_proj.detach().contiguous())
+        raw_gate = linear_cuda(k_input, weights_proj.detach().contiguous())
     return index_q, index_k, raw_gate
 
 

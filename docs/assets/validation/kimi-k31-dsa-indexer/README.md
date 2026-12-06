@@ -6,7 +6,24 @@ from the item 15 worktree and confirmed the five DSA indexer symbols. The SM90 a
 SM90a scorer disassembly contained FP32 multiply and add instructions and zero `FFMA`
 instructions.
 
-## Test results
+## Projection review follow-up
+
+The projection route uses fixed-tile SM90 Triton GEMM with FP32 accumulation across the
+full K dimension. The GPU regressions cover the `1 + 2^-10 - 1` residual in all three
+projections and the row-26 projection-to-top-2048 path at `T=1` and `T=256` with 4096
+keys. The latter runs with the ambient GEMM setting unset, set to `auto`, and set to
+`cublaslt_nosplitk`, with the cuBLASLt startup configuration present. Packed-range
+regressions exercise a CUDA default device with CPU and CUDA sequence boundaries.
+
+Offline SM90 compilation produced BF16 MMA with FP32 accumulators and a final BF16
+conversion for all three projection shapes. On NVIDIA H100 NVL (`cn273`, Slurm `19711824`),
+with `RL_KERNEL_DET_GEMM_BACKEND` unset, `tests/ops/attention/test_dsa_indexer_k31.py`
+passed **64 tests** (including the 3-projection `1 + 2^-10 - 1` cancellation check, the
+`T=1` vs `T=256` end-to-end top-2048 invariance checks across `None`/`auto`/`cublaslt_nosplitk`,
+and the `with torch.device("cuda"):` packed prefill checks), `tests/ops/indexer tests/ops/topk`
+passed **99 tests (2 skipped)**, and the CPU-only run passed **32 tests (32 Hopper skips)**.
+
+## Initial item 15 test results
 
 | Suite | Environment | Result |
 | --- | --- | --- |

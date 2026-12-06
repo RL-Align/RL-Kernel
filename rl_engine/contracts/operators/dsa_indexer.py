@@ -141,7 +141,9 @@ def packed_causal_ranges(
         raise ValueError("cu_seqlens must be nondecreasing and span all packed keys [0, W]")
     if type(query_start) is not int or not 0 <= query_start <= query_start + rows <= width:
         raise ValueError("packed query slice must lie within [0, W]")
-    positions = torch.arange(query_start, query_start + rows, dtype=boundaries.dtype)
+    positions = torch.arange(
+        query_start, query_start + rows, dtype=boundaries.dtype, device=boundaries.device
+    )
     sequence = torch.bucketize(positions, boundaries[1:].contiguous(), right=True)
     return (
         boundaries[sequence].to(device=device, dtype=torch.int32),
