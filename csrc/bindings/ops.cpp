@@ -1269,6 +1269,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Kimi-K3.1 frozen MXFP4/BF16 base weight digest + non-finite guard CUDA",
         py::arg("base_weight"),
         py::arg("salt") = 0);
+#endif
 #if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
     // Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07)
     m.def(
