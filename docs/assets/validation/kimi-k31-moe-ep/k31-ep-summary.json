@@ -1,0 +1,672 @@
+[
+ {
+  "ep": 2,
+  "nodes": 1,
+  "case": "prefill",
+  "global_tokens": 2048,
+  "tokens_per_rank": [
+   1024,
+   1024
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 14680064,
+   "logp": 2048,
+   "dx": 14680064,
+   "ids": 32768,
+   "latent_combine_fp32": 7340032
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 101,
+   "ep_rank_partials_fp32": 2293
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 2,
+  "nodes": 1,
+  "case": "uneven",
+  "global_tokens": 103,
+  "tokens_per_rank": [
+   103,
+   0
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 738304,
+   "logp": 103,
+   "dx": 738304,
+   "ids": 1648,
+   "latent_combine_fp32": 369152
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 3,
+   "ep_rank_partials_fp32": 104
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 2,
+  "nodes": 1,
+  "case": "decode",
+  "global_tokens": 2,
+  "tokens_per_rank": [
+   1,
+   1
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 14336,
+   "logp": 2,
+   "dx": 14336,
+   "ids": 32,
+   "latent_combine_fp32": 7168
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 4
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 2,
+  "nodes": 1,
+  "case": "one-rank",
+  "global_tokens": 128,
+  "tokens_per_rank": [
+   0,
+   128
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 917504,
+   "logp": 128,
+   "dx": 917504,
+   "ids": 2048,
+   "latent_combine_fp32": 458752
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 6,
+   "ep_rank_partials_fp32": 121
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 2,
+  "nodes": 1,
+  "case": "empty-first",
+  "global_tokens": 32,
+  "tokens_per_rank": [
+   0,
+   32
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 229376,
+   "logp": 32,
+   "dx": 229376,
+   "ids": 512,
+   "latent_combine_fp32": 114688
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 35
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 4,
+  "nodes": 1,
+  "case": "prefill",
+  "global_tokens": 2048,
+  "tokens_per_rank": [
+   512,
+   512,
+   512,
+   512
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 14680064,
+   "logp": 2048,
+   "dx": 14680064,
+   "ids": 32768,
+   "latent_combine_fp32": 7340032
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 101,
+   "ep_rank_partials_fp32": 2298
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 4,
+  "nodes": 1,
+  "case": "uneven",
+  "global_tokens": 82,
+  "tokens_per_rank": [
+   2,
+   11,
+   0,
+   69
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 587776,
+   "logp": 82,
+   "dx": 587776,
+   "ids": 1312,
+   "latent_combine_fp32": 293888
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 1,
+   "ep_rank_partials_fp32": 84
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 4,
+  "nodes": 1,
+  "case": "decode",
+  "global_tokens": 4,
+  "tokens_per_rank": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 28672,
+   "logp": 4,
+   "dx": 28672,
+   "ids": 64,
+   "latent_combine_fp32": 14336
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 6
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 4,
+  "nodes": 1,
+  "case": "one-rank",
+  "global_tokens": 128,
+  "tokens_per_rank": [
+   0,
+   0,
+   0,
+   128
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 917504,
+   "logp": 128,
+   "dx": 917504,
+   "ids": 2048,
+   "latent_combine_fp32": 458752
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 6,
+   "ep_rank_partials_fp32": 121
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 4,
+  "nodes": 1,
+  "case": "empty-first",
+  "global_tokens": 96,
+  "tokens_per_rank": [
+   0,
+   32,
+   32,
+   32
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 688128,
+   "logp": 96,
+   "dx": 688128,
+   "ids": 1536,
+   "latent_combine_fp32": 344064
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 2,
+   "ep_rank_partials_fp32": 93
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 8,
+  "nodes": 1,
+  "case": "prefill",
+  "global_tokens": 2048,
+  "tokens_per_rank": [
+   256,
+   256,
+   256,
+   256,
+   256,
+   256,
+   256,
+   256
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 14680064,
+   "logp": 2048,
+   "dx": 14680064,
+   "ids": 32768,
+   "latent_combine_fp32": 7340032
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 101,
+   "ep_rank_partials_fp32": 2288
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 8,
+  "nodes": 1,
+  "case": "uneven",
+  "global_tokens": 289,
+  "tokens_per_rank": [
+   24,
+   105,
+   17,
+   67,
+   0,
+   20,
+   0,
+   56
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 2071552,
+   "logp": 289,
+   "dx": 2071552,
+   "ids": 4624,
+   "latent_combine_fp32": 1035776
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 16,
+   "ep_rank_partials_fp32": 325
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 8,
+  "nodes": 1,
+  "case": "decode",
+  "global_tokens": 8,
+  "tokens_per_rank": [
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 57344,
+   "logp": 8,
+   "dx": 57344,
+   "ids": 128,
+   "latent_combine_fp32": 28672
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 10
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 8,
+  "nodes": 1,
+  "case": "one-rank",
+  "global_tokens": 128,
+  "tokens_per_rank": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   128
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 917504,
+   "logp": 128,
+   "dx": 917504,
+   "ids": 2048,
+   "latent_combine_fp32": 458752
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 6,
+   "ep_rank_partials_fp32": 123
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ },
+ {
+  "ep": 8,
+  "nodes": 1,
+  "case": "empty-first",
+  "global_tokens": 224,
+  "tokens_per_rank": [
+   0,
+   32,
+   32,
+   32,
+   32,
+   32,
+   32,
+   32
+  ],
+  "vs_ep1_equal": {
+   "out": true,
+   "logp": true,
+   "dx": true,
+   "ids": true,
+   "latent_combine_fp32": true
+  },
+  "vs_ep1_elements": {
+   "out": 1605632,
+   "logp": 224,
+   "dx": 1605632,
+   "ids": 3584,
+   "latent_combine_fp32": 802816
+  },
+  "trace_vs_ep1": true,
+  "run_to_run": true,
+  "r3_same_ep": true,
+  "r3_ep_to_ep1": true,
+  "r3_perturbed_detected": true,
+  "controls_detected": {
+   "expert_id_asc_fp32": true,
+   "ep_rank_partials_fp32": true
+  },
+  "controls_fp32_changed": {
+   "expert_id_asc_fp32": 10,
+   "ep_rank_partials_fp32": 249
+  },
+  "controls_out_changed": {
+   "expert_id_asc_fp32": 0,
+   "ep_rank_partials_fp32": 0
+  },
+  "pass": true
+ }
+]
