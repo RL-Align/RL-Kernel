@@ -17,13 +17,19 @@ runs are ``tools/validation/models/h3_image_final_e2e.py``. Pins:
 * the pinned scheduler as a sampler is the stack's update bit for bit, on the stack's grid;
 * the gate passes a consistent run and fails, naming the place, on each of: a missing bucket,
   a non-finite metric, five calls, a failed arm, mismatched inputs, an R/R that differs across
-  runtimes, a P/R without its replay, a repeat that differs; the seal refuses any change.
+  runtimes, a P/R without its replay, a repeat that differs; the seal refuses any change;
+* the strict transformer for ``h3_full`` is the bare one and for ``fa4`` the ``Grid(1, 1)``
+  wrapper with its heads and name; the SGLang worker builds it from its environment switch and
+  reports it; the tool takes ``--attention`` on the four strict stages, a replay runs its arm's
+  attention and refuses another; the gate wants one attention over strict arms and replays,
+  and reads a record from before the field as ``h3_full``.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import importlib.metadata
 import json
 import math
@@ -895,6 +901,214 @@ def test_gate_default_profile_report_is_unchanged_and_unknown_profile_refused():
         e2e.gate(arms, bundles, fixtures=["t2i"], profile="h200")
 
 
+# --- attention -------------------------------------------------------------------------------
+
+
+class _Strict(_Toy):
+    """The toy with what ``ParallelImageTransformer`` reads off a strict transformer."""
+
+    bindings = {
+        "block.attention": {"rfc_row": "h3_full_attention", "status": "row", "backend": "toy"}
+    }
+
+
+FA4_BUILD = {"contract": "h3-fa4-deterministic-v1", "api_source": "toy", "package_version": "0"}
+
+
+def test_strict_transformer_for_is_bare_for_h3_full_and_the_grid_wrapper_for_fa4(monkeypatch):
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+    from rl_engine.validation.models import h3_image_parallel as hp
+
+    strict = _Strict(_heads())
+    assert hp.strict_transformer_for(strict) is strict
+    assert hp.strict_transformer_for(strict, "h3_full") is strict
+    assert hp.attention_record(strict) == {"attention": "h3_full"}
+    wrapped = hp.strict_transformer_for(strict, "fa4")
+    assert isinstance(wrapped, hp.ParallelImageTransformer)
+    assert wrapped.strict is strict and wrapped.grid == hp.canonical_grid("fa4")
+    # what the runtimes read off the strict transformer
+    assert wrapped.heads is strict.heads and wrapped.device == strict.device
+    assert wrapped.backend_id == "rl-kernel:ParallelImageTransformer(tp=1, cp=1, attention=fa4)"
+    assert "attention fa4" in wrapped.bindings["block.attention"]["grid"]
+    assert wrapped.bindings["velocity"]["status"] == "row"
+    monkeypatch.setattr(fa4_attention, "readback", lambda: dict(FA4_BUILD))
+    assert hp.attention_record(wrapped) == {"attention": "fa4", "attention_readback": FA4_BUILD}
+    with pytest.raises(ValueError, match="unknown attention 'sdpa'"):
+        hp.strict_transformer_for(strict, "sdpa")
+
+
+@pytest.mark.parametrize("attention", ["h3_full", "fa4"])
+def test_sglang_worker_builds_the_attention_of_its_environment(tmp_path, monkeypatch, attention):
+    """``RL_KERNEL_SGLANG_H3_IMAGE_ATTENTION`` picks the worker's strict transformer; FA4 is
+    resolved before SGLang's DiT is released, and the worker's report says what ran."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+    from rl_engine.integrations.engines.rollout.sglang import h3_image as si
+    from rl_engine.integrations.engines.rollout.sglang import plugin
+    from rl_engine.validation.models import h3_image_parallel as hp
+
+    class MiniMaxH3DiTModel:
+        pass
+
+    strict = _Strict(_heads())
+    order: list[str] = []
+    monkeypatch.setenv(plugin.IMAGE_ATTENTION, attention)
+    monkeypatch.setattr(si, "version_refusal", lambda: None)
+    monkeypatch.setattr(si, "server_args_refusals", lambda server_args: [])
+    monkeypatch.setattr(
+        si, "install_h3_image_sglang", lambda binding, **kw: si.H3ImageSGLangHandle(binding)
+    )
+    monkeypatch.setattr(si, "release_engine_dit", lambda model: order.append("release") or 7)
+    monkeypatch.setattr(si, "strict_denoiser", lambda root: strict)
+    monkeypatch.setattr(fa4_attention, "core", lambda: order.append("fa4"))
+    monkeypatch.setattr(fa4_attention, "readback", lambda: dict(FA4_BUILD))
+    handle = plugin.install_image_in_worker(
+        MiniMaxH3DiTModel(), types.SimpleNamespace(model_path="m"), capture_dir=str(tmp_path)
+    )
+    report = tmp_path / "image-rank0.json"
+    assert "attention" not in json.loads(report.read_text())  # nothing is loaded yet
+    denoiser = handle.binding.denoiser_factory()
+    handle.binding.on_request(types.SimpleNamespace(readback=lambda: {}, tensors={}))
+    said = json.loads(report.read_text())
+    if attention == "h3_full":
+        assert denoiser is strict and order == ["release"]
+        assert said["attention"] == "h3_full" and "attention_readback" not in said
+    else:
+        assert isinstance(denoiser, hp.ParallelImageTransformer) and denoiser.strict is strict
+        assert denoiser.grid == hp.canonical_grid("fa4") and denoiser.heads is strict.heads
+        assert order == ["fa4", "release"]
+        assert said["attention"] == "fa4" and said["attention_readback"] == FA4_BUILD
+    assert said["released_engine_dit_bytes"] == 7
+
+
+def test_sglang_attention_switch_defaults_to_h3_full_and_refuses_another(monkeypatch):
+    from rl_engine.integrations.engines.rollout.sglang import plugin
+
+    monkeypatch.delenv(plugin.IMAGE_ATTENTION, raising=False)
+    assert plugin.image_attention() == "h3_full"
+    monkeypatch.setenv(plugin.IMAGE_ATTENTION, " FA4 ")
+    assert plugin.image_attention() == "fa4"
+    monkeypatch.setenv(plugin.IMAGE_ATTENTION, "sdpa")
+    with pytest.raises(ValueError, match=plugin.IMAGE_ATTENTION):
+        plugin.image_attention()
+
+
+@functools.lru_cache(maxsize=1)
+def _run_once():
+    return _run()
+
+
+def _declare(arms, replays, attention):
+    for a in arms:
+        if a["arm"] in e2e.STRICT_ARMS:
+            a["attention"] = attention
+    for rep in replays.values():
+        rep["attention"] = attention
+
+
+def _declared_run(attention=None):
+    """A copy of the consistent run; with ``attention``, every strict arm and replay declares
+    it (without, no record has the field, as before it existed)."""
+
+    arms, bundles, replays = copy.deepcopy(_run_once())
+    if attention is not None:
+        _declare(arms, replays, attention)
+    return arms, bundles, replays
+
+
+def test_arm_record_names_the_attention_of_a_strict_arm_only():
+    assert "attention" not in _arm("sglang", "P/P", "t2i", "t2i")
+    base = _arm("sglang", "P/R", "t2i", "t2i")
+    rec = e2e.arm_record(
+        **{k: base[k] for k in ("runtime", "arm", "fixture", "repeat", "inputs", "calls")},
+        step_records=base["step_records"],
+        heads=base["heads"],
+        final_rows_sha256=base["final_rows_sha256"],
+        decoded=base["decoded"],
+        timing=base["timing"],
+        provenance=base["provenance"],
+        attention="fa4",
+        attention_readback=FA4_BUILD,
+    )
+    assert rec["attention"] == "fa4" and rec["attention_readback"] == FA4_BUILD
+    assert {k: v for k, v in rec.items() if not k.startswith("attention")} == base
+    assert e2e.check_arm(rec)["ok"]
+
+
+def test_gate_reads_records_without_the_field_as_h3_full():
+    arms, bundles, replays = _declared_run()
+    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
+    entry = report["attention"]
+    assert report["ok"] and entry["ok"] and entry["attention"] == "h3_full"
+    # 3 runtimes x 2 fixtures x 2 strict arms x 2 repeats, and the 8 replays; no observe arm
+    assert len(entry["records"]["h3_full"]) == 32 and entry["undeclared"] == []
+    assert "sglang/edit/P/R/r1" in entry["records"]["h3_full"]
+    assert "replay sglang/edit/P/R" in entry["records"]["h3_full"]
+    assert not any("P/P" in k or "R/P" in k for k in entry["records"]["h3_full"])
+    # the same run with the field written is the same entry
+    _declare(arms, replays, "h3_full")
+    again = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
+    assert again["attention"] == entry
+
+
+def test_gate_passes_one_attention_and_counts_topology_arms():
+    arms, bundles, replays = _declared_run()
+    tp4 = {**_arm("vllm_omni", "P/R", "t2i", "t2i"), "topology_arm": "vllm_omni_tp4"}
+    replays["vllm_omni_tp4/t2i/P/R"] = {"equal": True}
+    _declare([*arms, tp4], replays, "fa4")
+    kw = dict(fixtures=["t2i", "edit"], replays=replays, topology_arms=[tp4])
+    report = e2e.gate(arms, bundles, **kw)
+    entry = report["attention"]
+    assert report["ok"] and entry["ok"] and entry["attention"] == "fa4"
+    assert list(entry["records"]) == ["fa4"] and len(entry["records"]["fa4"]) == 34
+    assert "vllm_omni_tp4/t2i/P/R/r0" in entry["records"]["fa4"]
+    tp4["attention"] = "h3_full"
+    report = e2e.gate(arms, bundles, **kw)
+    assert not report["ok"] and not report["attention"]["ok"]
+    assert report["attention"]["records"]["h3_full"] == ["vllm_omni_tp4/t2i/P/R/r0"]
+
+
+@pytest.mark.parametrize("what", ["arm", "legacy_arm", "replay", "legacy_replay", "undeclared"])
+def test_gate_fails_a_run_of_mixed_attention(what):
+    arms, bundles, replays = _declared_run("fa4")
+    arm = next(a for a in arms if _key_of(a) == ("sglang", "edit", "R/R", 1))
+    if what == "arm":
+        arm["attention"] = "h3_full"
+    if what == "legacy_arm":
+        del arm["attention"]
+    if what == "replay":
+        replays["sglang/edit/P/R"]["attention"] = "h3_full"
+    if what == "legacy_replay":
+        del replays["sglang/edit/P/R"]["attention"]
+    if what == "undeclared":
+        arm["attention"] = None
+    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
+    entry = report["attention"]
+    assert not report["ok"] and not entry["ok"] and entry["attention"] is None
+    # nothing else broke: every fixture and arm check still passes
+    assert all(f["ok"] for f in report["fixtures"].values())
+    assert all(c["ok"] for c in report["arms"].values())
+    where = "replay sglang/edit/P/R" if "replay" in what else "sglang/edit/R/R/r1"
+    if what == "undeclared":
+        assert entry["undeclared"] == [where] and list(entry["records"]) == ["fa4"]
+    else:
+        assert entry["records"]["h3_full"] == [where] and len(entry["records"]["fa4"]) == 31
+
+
+def test_gate_attention_skips_arms_and_replays_that_did_not_run():
+    arms, bundles, replays = _declared_run("fa4")
+    arms = [a for a in arms if _key_of(a) != ("sglang", "t2i", "P/R", 0)]
+    arms.append(e2e.failed_arm(runtime="sglang", arm="P/R", fixture="t2i", repeat=0, error="x"))
+    replays["sglang/t2i/P/R"] = {"equal": False, "error": "arm failed or has no start"}
+    report = e2e.gate(arms, bundles, fixtures=["t2i", "edit"], replays=replays)
+    assert not report["ok"] and report["attention"]["ok"]
+    assert len(report["attention"]["records"]["fa4"]) == 30
+
+
+def _key_of(rec) -> tuple:
+    return (rec["runtime"], rec["fixture"], rec["arm"], rec["repeat"])
+
+
 def _final_e2e_tool():
     import importlib.util
 
@@ -917,6 +1131,106 @@ def test_arm_files_keep_each_repeat_and_every_arm_repeats(tmp_path):
     assert tool._plan_arms("strict", "R/R", 2, 1) == [("R/R", 1)]
     with pytest.raises(SystemExit, match="repeat-index"):
         tool._plan_arms("strict", "R/R", 2, 2)
+
+
+REPLAY_ARGV = ["--root", "r", "--dirs", "sglang", "--loader", "stack", "--tag", "t"]
+
+
+def test_tool_takes_attention_on_the_four_strict_stages(monkeypatch, tmp_path):
+    tool = _final_e2e_tool()
+    seen: dict[str, str | None] = {}
+    out = ["--out", str(tmp_path)]
+    stages = {
+        "diffusers": ["--root", "r", "--text-encoder-root", "t", "--bundles", "b", *out],
+        "vllm": ["--root", "r", "--bundles", "b", "--mode", "strict", *out],
+        "sglang": ["--model-path", "m", "--root", "r", "--bundles", "b", "--mode", "strict", *out],
+        "replay": [*REPLAY_ARGV, *out],
+    }
+    for stage in stages:
+        monkeypatch.setattr(
+            tool, f"cmd_{stage}", lambda args, s=stage: seen.update({s: args.attention}) or 0
+        )
+    for stage, argv in stages.items():
+        assert tool.main([stage, *argv]) == 0
+    # a replay runs its arm's attention unless it is told which one to expect
+    assert seen == {"diffusers": "h3_full", "vllm": "h3_full", "sglang": "h3_full", "replay": None}
+    for stage, argv in stages.items():
+        assert tool.main([stage, *argv, "--attention", "fa4"]) == 0
+    assert set(seen.values()) == {"fa4"}
+    with pytest.raises(SystemExit):
+        tool.main(["diffusers", *stages["diffusers"], "--attention", "sdpa"])
+    with pytest.raises(SystemExit):  # the CPU stages have no strict transformer
+        tool.main(["merge", *out, "--attention", "fa4"])
+
+
+def test_replay_runs_the_arms_attention_and_refuses_another(tmp_path, capsys):
+    tool = _final_e2e_tool()
+    fa4 = {**_arm("sglang", "P/R", "t2i", "t2i"), "attention": "fa4"}
+    legacy = _arm("sglang", "R/R", "t2i", "t2i")
+    failed = e2e.failed_arm(runtime="sglang", arm="P/R", fixture="edit", repeat=0, error="x")
+    for record in (fa4, legacy, failed):
+        tool._save_arm(tmp_path / "sglang", record, None, None)
+    names = ["t2i", "edit"]
+    found = tool._replay_attentions(tmp_path, ["sglang", "vllm_omni"], names, None)
+    assert found == {"sglang/t2i/P/R": "fa4", "sglang/t2i/R/R": "h3_full"}
+    assert tool._replay_attentions(tmp_path, ["sglang"], ["edit"], "fa4") == {}
+    with pytest.raises(SystemExit, match="sglang/t2i/P/R ran attention fa4: refusing"):
+        tool._replay_attentions(tmp_path, ["sglang"], names, "h3_full")
+    with pytest.raises(SystemExit, match="sglang/t2i/R/R ran attention h3_full: refusing"):
+        tool._replay_attentions(tmp_path, ["sglang"], names, "fa4")
+    # the stage refuses before it touches a GPU or loads the transformer
+    argv = ["replay", *REPLAY_ARGV, "--out", str(tmp_path), "--fixtures", "t2i"]
+    with pytest.raises(SystemExit, match="refusing to replay it with --attention h3_full"):
+        tool.main([*argv, "--attention", "h3_full"])
+    assert not (tmp_path / "replay-t.json").exists()
+    tool._save_arm(tmp_path / "sglang", {**legacy, "attention": "sdpa"}, None, None)
+    with pytest.raises(SystemExit, match="records attention 'sdpa'"):
+        tool._replay_attentions(tmp_path, ["sglang"], names, None)
+
+
+def test_engine_arms_record_the_attention_their_worker_read_back():
+    tool = _final_e2e_tool()
+    bare = {"grid": "single GPU", "contract": "c"}  # the one-GPU strict transformer's readback
+    grid = {"tp": 4, "attention": "fa4", "attention_readback": FA4_BUILD}
+    assert tool._reported_attention(bare) == {"attention": "h3_full"}
+    assert tool._reported_attention(None) == {"attention": "h3_full"}
+    assert tool._reported_attention({"attention": "h3_full", "attention_readback": None}) == {
+        "attention": "h3_full"
+    }
+    assert tool._strict_attention(grid, "fa4") == {
+        "attention": "fa4",
+        "attention_readback": FA4_BUILD,
+    }
+    with pytest.raises(RuntimeError, match="ran attention 'h3_full', not --attention fa4"):
+        tool._strict_attention(bare, "fa4")
+    name = "RL-Kernel StrictImageTransformer"
+    assert tool._strict_name(name, "h3_full") == name
+    assert tool._strict_name(name, "fa4") == f"{name} on Grid(1, 1), attention fa4"
+
+
+def test_verify_recomputes_the_gate_of_a_run_sealed_before_the_attention_entry(tmp_path):
+    tool = _final_e2e_tool()
+    contract = e2e.load_contract(ROOT / e2e.CONTRACT)
+    gate = e2e.gate([], {}, fixtures=e2e.contract_fixtures(contract))
+    assert gate["attention"] == {"ok": True, "attention": None, "records": {}, "undeclared": []}
+    body = {
+        "schema": e2e.SCHEMA,
+        "contract": contract,
+        "arms": [],
+        "topology_arms": [],
+        "bundles": {},
+        "builds": {},
+        "replay": {"replays": {}},
+    }
+    for sub, sealed in (
+        ("new", gate),
+        ("old", {k: v for k, v in gate.items() if k != "attention"}),
+    ):
+        (tmp_path / sub).mkdir()
+        run = e2e.seal({**body, "gate": sealed})
+        (tmp_path / sub / "final.json").write_text(json.dumps(run))
+        tool.cmd_verify(types.SimpleNamespace(out=tmp_path / sub))
+        assert json.loads((tmp_path / sub / "verify.json").read_text())["gate_recomputed_equal"]
 
 
 def test_builds_are_one_per_runtime():

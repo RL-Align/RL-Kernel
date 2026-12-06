@@ -49,6 +49,11 @@ derived and says so (``notes``).
    reference rows fixed;
 6. the timing split complete in every arm.
 
+The strict arms and replays of one run also declare one attention (:func:`attention_gate`):
+``h3_full``, the strict transformer on its own, or ``fa4``, its blocks on ``Grid(1, 1)`` with
+FlashAttention 4 (``h3_image_parallel.strict_transformer_for``). The two differ in bytes, so a
+run that mixes them compares nothing.
+
 Distances between arms, first drift, decoded PSNR and the times are reported, not gated. One
 seed per fixture: the claims are exact replay, not image quality.
 """
@@ -103,6 +108,11 @@ PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 DEFAULT_PROFILE = "one-gpu"
+# The attentions a run's strict transformer can declare (``h3_image_parallel``): ``h3_full``, the
+# strict transformer on its own, and ``fa4``, its blocks on ``Grid(1, 1)`` with FlashAttention 4.
+# The default is also what a strict arm or a replay recorded before the ``attention`` field ran.
+ATTENTIONS = ("h3_full", "fa4")
+DEFAULT_ATTENTION = ATTENTIONS[0]
 BUCKETS = (
     "text_encode",
     "vae_encode",
@@ -654,8 +664,14 @@ def arm_record(
     provenance: Mapping[str, Any],
     readback: Mapping[str, Any] | None = None,
     error: str | None = None,
+    attention: str | None = None,
+    attention_readback: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """One arm of one fixture in one runtime, in the common form."""
+    """One arm of one fixture in one runtime, in the common form.
+
+    A strict arm names the ``attention`` its transformer ran and, for ``fa4``, the FA4 build
+    (``h3_image_parallel.attention_record``); an observe arm has neither field.
+    """
 
     if runtime not in RUNTIMES:
         raise E2EError(f"unknown runtime {runtime!r}")
@@ -663,6 +679,11 @@ def arm_record(
     records = [
         {"index": int(s["index"]), **{k: s[k] for k in ht.RECORD_KEYS}} for s in step_records
     ]
+    declared: dict[str, Any] = {}
+    if attention is not None:
+        declared["attention"] = attention
+    if attention_readback is not None:
+        declared["attention_readback"] = dict(attention_readback)
     return {
         "schema": ARM_SCHEMA,
         "runtime": runtime,
@@ -679,6 +700,7 @@ def arm_record(
         "provenance": dict(provenance),
         "readback": dict(readback) if readback is not None else {},
         "error": error,
+        **declared,
     }
 
 
@@ -838,6 +860,51 @@ def _replay(replays: Mapping[str, Mapping[str, Any]], key: str) -> dict[str, Any
     return dict(rep) if rep is not None else {"equal": False, "missing": True}
 
 
+def record_attention(rec: Mapping[str, Any]) -> str | None:
+    """The attention a strict arm or a replay declares.
+
+    A record without the field predates it and ran :data:`DEFAULT_ATTENTION`; a field that names
+    no attention is ``None``.
+    """
+
+    value = rec.get("attention", DEFAULT_ATTENTION)
+    return value if isinstance(value, str) and value else None
+
+
+def attention_gate(
+    arms: Sequence[Mapping[str, Any]], replays: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """One attention for every strict transformer of a run.
+
+    ``arms`` are the arms of every directory (matched and topology); the strict ones that ran
+    and every replay that ran are counted, under :func:`record_attention`. ``records`` lists
+    them by attention; ``ok`` is false when they name more than one, or when one names none
+    (``undeclared``).
+    """
+
+    declared: dict[str, str | None] = {}
+    for a in arms:
+        if a["arm"] in STRICT_ARMS and a.get("error") is None:
+            where = a.get("topology_arm") or a["runtime"]
+            key = f"{where}/{a['fixture']}/{a['arm']}/r{int(a['repeat'])}"
+            declared[key] = record_attention(a)
+    for key, rep in replays.items():
+        if not rep.get("error"):
+            declared[f"replay {key}"] = record_attention(rep)
+    records: dict[str, list[str]] = {}
+    for key, value in declared.items():
+        if value is not None:
+            records.setdefault(value, []).append(key)
+    undeclared = sorted(k for k, v in declared.items() if v is None)
+    ok = len(records) <= 1 and not undeclared
+    return {
+        "ok": ok,
+        "attention": next(iter(records)) if ok and records else None,
+        "records": {k: sorted(v) for k, v in sorted(records.items())},
+        "undeclared": undeclared,
+    }
+
+
 def gate(
     arms: Sequence[Mapping[str, Any]],
     bundles: Mapping[str, Mapping[str, Any]],
@@ -865,6 +932,8 @@ def gate(
       Every strict arm's repeat is bitwise.
     * ``topology_arms`` (the communication arm): :func:`check_arm`, and every strict arm equals
       its ``Grid(1, 1)`` replay.
+    * One attention: every strict arm and replay declares the same one (``report["attention"]``,
+      :func:`attention_gate`); a record from before the field is ``h3_full``.
 
     Repeats of the observe arms (``P/P``, ``R/P``) are reported, not gated.
 
@@ -990,6 +1059,8 @@ def gate(
             rep = _replay(replays, key)
             report["topology_replays"][key] = rep
             ok &= bool(rep["equal"])
+    report["attention"] = attention_gate([*arms, *topology_arms], replays)
+    ok &= report["attention"]["ok"]
     report["ok"] = bool(ok)
     return report
 
@@ -1076,9 +1147,11 @@ def verify_seal(run: Mapping[str, Any]) -> None:
 __all__ = [
     "ARMS",
     "ARM_SCHEMA",
+    "ATTENTIONS",
     "BUCKETS",
     "BUNDLE_SCHEMA",
     "CONTRACT",
+    "DEFAULT_ATTENTION",
     "DEFAULT_PROFILE",
     "E2EError",
     "PROFILES",
@@ -1094,6 +1167,7 @@ __all__ = [
     "TimedCallable",
     "arm_record",
     "arm_tag",
+    "attention_gate",
     "bundle_from_provider",
     "chain_identity",
     "chain_step_tensors",
@@ -1116,6 +1190,7 @@ __all__ = [
     "patched",
     "pinned_grid_equal",
     "pinned_sampler",
+    "record_attention",
     "rehash_records",
     "released_schedule_records",
     "save_bundle",

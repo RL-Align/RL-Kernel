@@ -34,6 +34,21 @@
     python tools/validation/models/h3_image_final_e2e.py verify --out <DIR>
     python tools/validation/models/h3_image_final_e2e.py chart --out <DIR>
 
+``--attention fa4`` (``diffusers``, ``vllm``, ``sglang``) runs every strict arm and the R bundle's
+chain on ``Grid(1, 1)`` with FlashAttention 4 (``h3_image_parallel.strict_transformer_for``)
+instead of the strict transformer on its own (``h3_full``, the default, unchanged). The two differ
+in bytes: give every stage of one run the same attention, in a directory of its own. A replay
+runs the attention its arm recorded; ``--attention`` there only refuses an arm that ran another.
+Every strict arm, replay and process record names its attention (with ``fa4``, the FA4 build),
+and the gate requires one per run.
+
+    python tools/validation/models/h3_image_final_e2e.py diffusers --attention fa4 \\
+        --root <MiniMax-H3-Image> --text-encoder-root <MiniMax-H3> --out <DIR>/diffusers ...
+    python tools/validation/models/h3_image_final_e2e.py vllm --mode strict --attention fa4 ...
+    python tools/validation/models/h3_image_final_e2e.py sglang --mode strict --attention fa4 ...
+    python tools/validation/models/h3_image_final_e2e.py replay --root <MiniMax-H3-Image> \\
+        --out <DIR> --dirs sglang --loader stack --tag stack --attention fa4
+
 On 93.6 GiB cards (H100) vLLM-Omni's engine and the strict transformer do not fit one GPU, and
 SGLang (which then offloads to the CPU) runs out of memory on its second strict request. The
 ``vllm-omni-tp4`` gate profile (``h3_image_e2e.PROFILES``) covers that layout:
@@ -208,6 +223,38 @@ def _start(rows: torch.Tensor, embeds: torch.Tensor, tags: torch.Tensor) -> dict
     }
 
 
+def _strict_name(name: str, attention: str) -> str:
+    """A record's name for the strict transformer: ``name`` for ``h3_full`` (as before); for
+    another attention it also says where the blocks run."""
+
+    if attention == e2e.DEFAULT_ATTENTION:
+        return name
+    return f"{name} on Grid(1, 1), attention {attention}"
+
+
+def _reported_attention(reported: Any) -> dict[str, Any]:
+    """The attention fields of an engine worker's readback: ``attention`` and, with ``fa4``,
+    ``attention_readback`` (the FA4 build). A strict worker that reports no attention ran the
+    strict transformer on its own (``h3_full``)."""
+
+    reported = reported if isinstance(reported, dict) else {}
+    out: dict[str, Any] = {"attention": reported.get("attention", e2e.DEFAULT_ATTENTION)}
+    if reported.get("attention_readback") is not None:
+        out["attention_readback"] = reported["attention_readback"]
+    return out
+
+
+def _strict_attention(reported: Any, wanted: str) -> dict[str, Any]:
+    """Those fields for a strict arm's record; the worker must have run ``--attention``."""
+
+    out = _reported_attention(reported)
+    if out["attention"] != wanted:
+        raise RuntimeError(
+            f"the strict transformer ran attention {out['attention']!r}, not --attention {wanted}"
+        )
+    return out
+
+
 def _plan_arms(
     mode: str, arms: str | None, repeats: int, only: int | None = None
 ) -> list[tuple[str, int]]:
@@ -311,8 +358,22 @@ class DiffusersArms:
         torch.cuda.empty_cache()
 
     def load(self) -> None:
+        from rl_engine.validation.models import h3_image_parallel as hp
+
         self.ctx = self.ra._Context(self.args)
+        bare = self.ctx.strict
+        # R/R and the R bundle's chain run this transformer: the bare one for h3_full
+        self.ctx.strict = hp.strict_transformer_for(bare, self.args.attention)
+        # P/R: with h3_full the adapter builds the strict transformer itself, as before; with
+        # another attention it binds the one R/R runs
+        self.adapter_strict = None if self.ctx.strict is bare else self.ctx.strict
+        self.attention = hp.attention_record(self.ctx.strict)  # fa4: raises if FA4 is missing
         self.env = _environment("diffusers")
+
+    def _declared(self, arm: str) -> dict[str, Any]:
+        """The attention fields of a strict arm's record (an observe arm has none)."""
+
+        return self.attention if arm in e2e.STRICT_ARMS else {}
 
     def _timer(self, name: str, side: str) -> e2e.BucketTimer:
         timer = e2e.BucketTimer()
@@ -356,6 +417,8 @@ class DiffusersArms:
                 "cuda",
             )
         counting = _Counting(denoiser)
+        if arm == "R/R":
+            counting.backend_id = _strict_name(counting.backend_id, self.args.attention)
         t0 = time.perf_counter()
         with e2e.patched(cv, "resize_output", e2e.timed(timer, "output_resize")):
             run = fc.run_chain(
@@ -408,6 +471,7 @@ class DiffusersArms:
                 "heads_released": bank.digests == ph.released_digests(),
             },
             readback=readback,
+            **self._declared(arm),
         )
         return run, record
 
@@ -422,7 +486,9 @@ class DiffusersArms:
         text = self.texts[name]["P"]
         timer = self._timer(name, "P")
         pipe = ctx.pipe()
-        adapter = rt.H3ImageDiffusersAdapter(pipe, "strict" if arm == "P/R" else "off")
+        adapter = rt.H3ImageDiffusersAdapter(
+            pipe, "strict" if arm == "P/R" else "off", strict_transformer=self.adapter_strict
+        )
         steps_seconds: list[float] = []
         decode_seconds: list[float] = []
         step_cls = dec.MiniMaxH3ImageDecodeStep
@@ -529,7 +595,10 @@ class DiffusersArms:
                 "environment": self.env,
                 "preprocessing": "pinned Diffusers modular pipeline (text step, VAE, layout)",
                 "transformer": (
-                    "RL-Kernel StrictImageTransformer (H3ImageDiffusersAdapter)"
+                    _strict_name(
+                        "RL-Kernel StrictImageTransformer (H3ImageDiffusersAdapter)",
+                        self.args.attention,
+                    )
                     if arm == "P/R"
                     else "diffusers:MiniMaxH3ImageTransformer2DModel"
                 ),
@@ -542,6 +611,7 @@ class DiffusersArms:
                 "artifact_sha256": run.artifact["artifact_sha256"],
             },
             readback=readback,
+            **self._declared(arm),
         )
         return run, record
 
@@ -645,6 +715,7 @@ def cmd_diffusers(args: argparse.Namespace) -> int:
             "strict_bindings": arms.ctx.strict.bindings,
             "backend_flags": flags,
             "fixtures": names,
+            **arms.attention,
         },
     )
     print("ok", ok)
@@ -681,6 +752,7 @@ async def _vllm(args: argparse.Namespace) -> int:
                 release_weights=args.mode == "strict",
                 keep_tensors=True,
                 keep_steps=True,
+                attention=args.attention,
             ),
         )
         e2e_install = await vt._rpc(
@@ -762,6 +834,12 @@ async def _vllm(args: argparse.Namespace) -> int:
             "install": install,
             "e2e_install": e2e_install,
             "binding": {k: v for k, v in lead.items() if k != "requests"},
+            # the strict transformer's, as the worker read it back; an observe engine has none
+            **(
+                _reported_attention(lead.get("grid"))
+                if args.mode == "strict"
+                else {"attention": None}
+            ),
         },
     )
     print("ok", ok)
@@ -800,6 +878,7 @@ def _vllm_arm(args, name, arm, rep, req, tim, blob, served, lead, env, ranks, in
     timing.setdefault("extra", {})["collective_kernels"] = tim.get("collective_kernels", {})
     timing["request_total_client"] = round(served["seconds"], 3)
     same_ranks = all(rank["requests"][j]["step_records"] == req["step_records"] for rank in ranks)
+    declared = _strict_attention(lead.get("grid"), args.attention) if arm in e2e.STRICT_ARMS else {}
     record = e2e.arm_record(
         runtime="vllm_omni",
         arm=arm,
@@ -836,6 +915,7 @@ def _vllm_arm(args, name, arm, rep, req, tim, blob, served, lead, env, ranks, in
             "ranks_equal": same_ranks,
             "six_in_order": req["six_in_order"],
         },
+        **declared,
     )
     return record, steps, start
 
@@ -868,6 +948,7 @@ def cmd_sglang(args: argparse.Namespace) -> int:
     os.environ[plugin.IMAGE_CAPTURE_DIR] = str(capture)
     os.environ[plugin.IMAGE_KEEP_STEPS] = "1"
     os.environ[plugin.IMAGE_ROOT] = str(args.root)
+    os.environ[plugin.IMAGE_ATTENTION] = args.attention
     os.environ[es.ENV_DIR] = str(e2e_dir)
     os.environ[es.ENV_BUNDLES] = str(args.bundles)
     from sglang.multimodal_gen import DiffGenerator
@@ -958,6 +1039,8 @@ def cmd_sglang(args: argparse.Namespace) -> int:
             "contract_sha256": contract["contract_sha256"],
             "environment": env,
             "binding": {k: v for k, v in report.items() if k != "requests"},
+            # the strict transformer's, as the worker read it back; an observe generator has none
+            **(_reported_attention(report) if args.mode == "strict" else {"attention": None}),
         },
     )
     print("ok", ok)
@@ -1017,6 +1100,7 @@ def _sglang_arm(args, name, arm, rep, capture, e2e_dir, j, served, run_dir, repo
     timing = dict(tim["timing"])
     timing["request_total_client"] = round(served["seconds"], 3)
     timing.setdefault("extra", {})["hooks_fired"] = tim.get("hooks_fired")
+    declared = _strict_attention(report, args.attention) if arm in e2e.STRICT_ARMS else {}
     record = e2e.arm_record(
         runtime="sglang",
         arm=arm,
@@ -1034,7 +1118,7 @@ def _sglang_arm(args, name, arm, rep, capture, e2e_dir, j, served, run_dir, repo
             "engine": "sglang 7716b0de MiniMaxH3ImagePipeline",
             "mode": args.mode,
             "transformer": (
-                "RL-Kernel StrictImageTransformer"
+                _strict_name("RL-Kernel StrictImageTransformer", args.attention)
                 if arm in e2e.STRICT_ARMS
                 else "sglang:MiniMaxH3DiTModel"
             ),
@@ -1049,6 +1133,7 @@ def _sglang_arm(args, name, arm, rep, capture, e2e_dir, j, served, run_dir, repo
             "complete": readback["complete"],
             "problems": readback["engine"].get("problems", []),
         },
+        **declared,
     )
     return record, steps, start
 
@@ -1069,6 +1154,42 @@ def _load_arm(directory: Path, fixture: str, arm: str, repeat: int):
 REPLAY_ARMS = ("P/R", "R/R")
 
 
+def _replay_attentions(
+    root: Path, dirs: list[str], names: list[str], wanted: str | None
+) -> dict[str, str]:
+    """``"<dir>/<fixture>/<arm>"`` -> the attention of every strict arm a replay will run.
+
+    It is the arm record's (``h3_full`` for a record from before the field), read before
+    anything loads: a replay runs its arm's attention. ``wanted`` (``--attention``) refuses an
+    arm that ran another one. Failed arms are left to the replay loop.
+    """
+
+    found: dict[str, str] = {}
+    for sub in dirs:
+        for name in names:
+            for arm in REPLAY_ARMS:
+                path = _arm_paths(root / sub, name, arm, 0)[0]
+                if not path.exists():
+                    continue
+                record = json.loads(path.read_text())
+                if record.get("error"):
+                    continue
+                key = f"{sub}/{name}/{arm}"
+                recorded = e2e.record_attention(record)
+                if recorded not in e2e.ATTENTIONS:
+                    raise SystemExit(
+                        f"{key} records attention {record.get('attention')!r}, "
+                        f"not one of {e2e.ATTENTIONS}"
+                    )
+                if wanted is not None and wanted != recorded:
+                    raise SystemExit(
+                        f"{key} ran attention {recorded}: refusing to replay it with "
+                        f"--attention {wanted} (a replay runs its arm's attention)"
+                    )
+                found[key] = recorded
+    return found
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     """``run_loop`` replay of the strict arms (``P/R``, ``R/R``, repeat 0) of the given runtime
     directories, from each arm's own start rows, in a process of its own on one GPU.
@@ -1076,14 +1197,18 @@ def cmd_replay(args: argparse.Namespace) -> int:
     The replay runs in the runtime's own torch build (``--loader vllm`` in the vLLM-Omni venv:
     #884's ``load_strict`` and Triton update; ``--loader stack`` in a torch 2.13 venv: the
     stack's ``StrictImageTransformer`` and its update). A multi-rank arm is replayed on
-    ``Grid(1, 1)`` (``--grid canonical``), its #878 reference. Writes ``replay-<tag>.json``.
+    ``Grid(1, 1)`` (``--grid canonical``), its #878 reference. Each arm is replayed with the
+    attention its record names (``_replay_attentions``; with ``fa4`` both grids are
+    ``Grid(1, 1)``). Writes ``replay-<tag>.json``.
     """
 
     from rl_engine.models.minimax_h3_image import packed_layout as pl
+    from rl_engine.validation.models import h3_image_parallel as hp
     from rl_engine.validation.models import h3_image_trajectory as ht
 
     contract = _contract()
     names = _names(args, contract)
+    attentions = _replay_attentions(args.out, args.dirs.split(","), names, args.attention)
     device = torch.device("cuda")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -1098,11 +1223,17 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
         strict = si.strict_denoiser(str(args.root), device)
         sampler = si.velocity_sampler
-    denoiser: Any = strict
-    if args.grid == "canonical":
-        from rl_engine.validation.models import h3_image_parallel as hp
-
-        denoiser = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    # one transformer per attention the arms name, on the weights loaded once; h3_full on
+    # ``--grid ws1`` is ``strict`` itself
+    denoisers: dict[str, tuple[Any, dict[str, Any]]] = {}
+    for attention in sorted(set(attentions.values())):
+        denoiser: Any = (
+            hp.ParallelImageTransformer(strict, hp.canonical_grid(attention))
+            if args.grid == "canonical"
+            else hp.strict_transformer_for(strict, attention)
+        )
+        # fa4: raises here, before any replay, when FA4 is unavailable
+        denoisers[attention] = (denoiser, hp.attention_record(denoiser))
     out: dict[str, Any] = {
         "stage": "replay",
         "loader": args.loader,
@@ -1133,6 +1264,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     start["prompt_embeds"][None].to(device),
                     layout,
                 )
+                denoiser, declared = denoisers[attentions[key]]
                 t0 = time.perf_counter()
                 loop = ht.run_loop(denoiser, run_start, sampler=sampler, keep_inputs=False)
                 torch.cuda.synchronize()
@@ -1147,6 +1279,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
                     "loader": args.loader,
                     "grid": args.grid,
                     "torch": torch.__version__,
+                    **declared,
                 }
                 out["replays"][key] = res
                 ok &= res["equal"]
@@ -1370,6 +1503,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
         builds=run["builds"],
         profile=run.get("profile", e2e.DEFAULT_PROFILE),
     )
+    if "attention" not in run["gate"]:
+        # sealed before the gate's attention entry: its records declare none (h3_full)
+        again.pop("attention", None)
     out: dict[str, Any] = {
         "seal_sha256": run["seal_sha256"],
         "seal_ok": True,
@@ -1499,6 +1635,10 @@ def cmd_chart(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
+    att = (
+        "the strict transformer of every strict arm: h3_full, on its own (the default); fa4, "
+        "its blocks on Grid(1, 1) with FlashAttention 4. One attention per run."
+    )
 
     d = sub.add_parser("diffusers")
     d.add_argument("--root", required=True, type=Path)
@@ -1507,6 +1647,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--bundles", required=True, type=Path)
     d.add_argument("--fixtures", default=None)
     d.add_argument("--repeats", type=int, default=2)
+    d.add_argument("--attention", choices=e2e.ATTENTIONS, default=e2e.DEFAULT_ATTENTION, help=att)
 
     v = sub.add_parser("vllm")
     v.add_argument("--root", required=True, type=Path)
@@ -1521,6 +1662,7 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--ring", type=int, default=1)
     v.add_argument("--text-encoder-tp", type=int, default=1)
     v.add_argument("--init-timeout", type=int, default=1800)
+    v.add_argument("--attention", choices=e2e.ATTENTIONS, default=e2e.DEFAULT_ATTENTION, help=att)
 
     s = sub.add_parser("sglang")
     s.add_argument("--model-path", required=True, type=Path)
@@ -1539,6 +1681,7 @@ def main(argv: list[str] | None = None) -> int:
         help="serve only this repeat (one request per process with one fixture and one arm)",
     )
     s.add_argument("--tag", default="", help="names this process's serve folder and record")
+    s.add_argument("--attention", choices=e2e.ATTENTIONS, default=e2e.DEFAULT_ATTENTION, help=att)
     s.add_argument(
         "--master-port",
         type=int,
@@ -1556,6 +1699,12 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--loader", choices=("stack", "vllm"), required=True)
     r.add_argument("--grid", choices=("ws1", "canonical"), default="ws1")
     r.add_argument("--tag", required=True)
+    r.add_argument(
+        "--attention",
+        choices=e2e.ATTENTIONS,
+        default=None,
+        help="refuse an arm that ran another attention (a replay always runs its arm's own)",
+    )
     dc = sub.add_parser("decode")
     dc.add_argument("--root", required=True, type=Path)
     dc.add_argument("--out", required=True, type=Path)
