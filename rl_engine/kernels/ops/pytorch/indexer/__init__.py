@@ -2,9 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 from .indexer_q import IndexerQRopeFp8Op, indexer_q_rope_fp8
-
 from .qsa_indexer import (
-    QSAIndexerProfile,
     QSA_INDEXER_BLOCK_TOPK,
     QSA_INDEXER_COMPRESS_RATIO,
     QSA_INDEXER_HEAD_DIM,
@@ -13,6 +11,7 @@ from .qsa_indexer import (
     QSA_INDEXER_TOKEN_BUDGET,
     QSA_INDEXER_VLLM_PR_COMMIT,
     QsaCompressState,
+    QSAIndexerProfile,
     QsaIndexerScoreOp,
     assert_fp32_bits_equal,
     pairwise_binary_tree_128,

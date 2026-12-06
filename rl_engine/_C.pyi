@@ -449,6 +449,34 @@ def deterministic_collective_rocm_ipc_all_gather_input(
 ) -> None: ...
 def fp8_group_quant_forward(x: torch.Tensor, scale_ue8m0: bool) -> list[torch.Tensor]: ...
 def fp8_group_quant_tokens_forward(x: torch.Tensor, scale_ue8m0: bool) -> list[torch.Tensor]: ...
+def qsa_score_packed(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    qcu: torch.Tensor,
+    kcu: torch.Tensor,
+    vis: torch.Tensor,
+    width: int,
+) -> torch.Tensor: ...
+def qsa_score_paged(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    pages: torch.Tensor,
+    counts: torch.Tensor,
+    seq: torch.Tensor,
+    vis: torch.Tensor,
+    width: int,
+) -> torch.Tensor: ...
+def qsa_compress_mean4(
+    raw: torch.Tensor,
+    cu: torch.Tensor,
+    pos: torch.Tensor,
+    old: torch.Tensor,
+    lens: torch.Tensor,
+    old_pos: torch.Tensor,
+    bcu: torch.Tensor,
+    blocks: int,
+) -> list[torch.Tensor]: ...
+def _qsa_decode_bytes(bits: torch.Tensor) -> torch.Tensor: ...
 def indexer_q_rope_fp8_forward(
     q: torch.Tensor,
     positions: torch.Tensor,

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -56,7 +55,10 @@ def qsa_visible_blocks(positions: Tensor, compress_ratio: int = 4) -> Tensor:
     ):
         raise ValueError("expected 1D integer logical positions and compress_ratio=4")
     # Avoid overflow at the largest representable position.
-    return (positions // 4 + (positions % 4 == 3)).clamp_min(0).int()
+    counts = (positions // 4 + (positions % 4 == 3)).clamp_min(0)
+    if positions.dtype == torch.int64 and (counts > torch.iinfo(torch.int32).max).any():
+        raise ValueError("visible block count exceeds int32 capacity")
+    return counts.int()
 
 
 @dataclass
@@ -83,13 +85,12 @@ def _mean4(groups: Tensor) -> Tensor:
     return ((((a + b) + c) + d) * 0.25).bfloat16()
 
 
-def _compress(
+def _prepare_compression(
     raw: Tensor,
     cu: Tensor,
     positions: Tensor | None,
     state: QsaCompressState | None,
-    pool: Callable[[Tensor], Tensor],
-) -> tuple[Tensor, Tensor, Tensor, QsaCompressState]:
+) -> tuple[Tensor, list[int], list[int]]:
     if raw.ndim != 3 or raw.shape[1:] != (1, 128) or raw.dtype != torch.bfloat16:
         raise ValueError("raw_keys must be BF16 [tokens, 1, 128]")
     if cu.ndim != 1 or cu.numel() < 1:
@@ -108,8 +109,6 @@ def _compress(
         raise ValueError("positions must have shape [tokens] or [tokens, 3]")
     _tensor(positions, "positions", tuple(positions.shape), torch.int64, dev)
     pos_shape = (n, *positions.shape[1:])
-    next_keys = raw.new_zeros((n, 3, 1, 128))
-    next_pos = positions.new_zeros(pos_shape)
     lengths = [0] * n
     if state is not None:
         _tensor(state.tail_keys, "tail_keys", (n, 3, 1, 128), raw.dtype, dev)
@@ -119,6 +118,15 @@ def _compress(
         if any(v < 0 or v > 3 for v in lengths):
             raise ValueError("tail_len must be in [0, 3]")
 
+    return positions, offsets, lengths
+
+
+def _compress(
+    raw: Tensor, cu: Tensor, positions: Tensor | None, state: QsaCompressState | None
+) -> tuple[Tensor, Tensor, Tensor, QsaCompressState]:
+    positions, offsets, lengths = _prepare_compression(raw, cu, positions, state)
+    next_keys = raw.new_zeros((len(lengths), 3, 1, 128))
+    next_pos = positions.new_zeros((len(lengths), *positions.shape[1:]))
     groups, first_positions = [], []
     block_offsets, next_lengths = [0], []
     for seq_id, pending in enumerate(lengths):
@@ -142,7 +150,7 @@ def _compress(
             next_pos[seq_id] = pos[count * 4]
         block_offsets.append(block_offsets[-1] + count)
         next_lengths.append(tail)
-    pooled = pool(torch.cat(groups)) if groups else raw[:0]
+    pooled = _mean4(torch.cat(groups)) if groups else raw[:0]
     first = torch.cat(first_positions) if first_positions else positions[:0]
     return (
         pooled,
@@ -155,13 +163,15 @@ def _compress(
 def qsa_compress_keys_mean4(
     raw_keys: Tensor, token_cu_seqlens: Tensor, positions: Tensor | None = None
 ) -> tuple[Tensor, Tensor, Tensor]:
-    return _compress(raw_keys, token_cu_seqlens, positions, None, _mean4)[:3]
+    return _compress(raw_keys, token_cu_seqlens, positions, None)[:3]
 
 
 def qsa_compress_keys_mean4_step(
     raw_keys: Tensor, token_cu_seqlens: Tensor, positions: Tensor, state: QsaCompressState
 ) -> tuple[Tensor, Tensor, Tensor, QsaCompressState]:
-    return _compress(raw_keys, token_cu_seqlens, positions, state, _mean4)
+    if state is None:
+        raise ValueError("chunked compression requires a QsaCompressState")
+    return _compress(raw_keys, token_cu_seqlens, positions, state)
 
 
 def _check_inputs(q, k, vis, profile, width, validate):
@@ -279,11 +289,16 @@ def validate_qsa_paged_metadata(
 
 
 def pairwise_binary_tree_128(q: Tensor, k: Tensor) -> Tensor:
-    """Adjacent FP32 products are paired from leaves to root, then heads 0..3."""
-    p = q * k
+    """Dot products along the last dimension, pairing adjacent children at every level."""
+    if q.shape[-1] != 128 or k.shape[-1] != 128:
+        raise ValueError("the QSA reduction tree requires 128 leaves")
+    p = q.float() * k.float()
     for _ in range(7):
         p = p[..., 0::2] + p[..., 1::2]
-    dots = p.squeeze(-1)
+    return p.squeeze(-1)
+
+
+def _sum_heads(dots: Tensor) -> Tensor:
     r = torch.where(dots <= 0, 0.0, dots)
     score = ((r[..., 0] + r[..., 1]) + r[..., 2]) + r[..., 3]
     return torch.where(score.isnan(), float("nan"), score)
@@ -303,7 +318,7 @@ def _score(q, keys, vis, width, key_indices):
             rows = slice(i, min(i + rows_per_tile, len(q)))
             indices = key_indices(rows, cols)
             selected = kf[indices.clamp(0, len(kf) - 1)]
-            result = pairwise_binary_tree_128(qf[rows, None], selected.unsqueeze(-2))
+            result = _sum_heads(pairwise_binary_tree_128(qf[rows, None], selected.unsqueeze(-2)))
             out[rows, c : c + len(cols)] = result.masked_fill(cols >= vis[rows, None], -torch.inf)
     return out
 
