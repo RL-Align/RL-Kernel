@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -162,9 +163,8 @@ __device__ __forceinline__ float mean_offset(float x, float v, const StepCoeffic
     return __fmaf_rn(-step.drift, x, __fmul_rn(v, step.velocity_scale));
 }
 
-__device__ __forceinline__ float scaled_residual(
-    float next, float x, float offset, const StepCoefficients& step) {
-    return __fmul_rn(__fsub_rn(__fsub_rn(next, x), offset), step.residual_scale);
+__device__ __forceinline__ float transition_residual(float next, float x, float offset) {
+    return __fsub_rn(__fsub_rn(next, x), offset);
 }
 
 __device__ __forceinline__ float finish_logp(
@@ -197,7 +197,7 @@ __global__ void sde_forward(
                 const float next = replay ? ds.values[i]
                     : __fadd_rn(x, __fmaf_rn(ds.values[i], stddev, offset));
                 next_latent.values[i] = next;
-                const float r = scaled_residual(next, x, offset, step);
+                const float r = __fmul_rn(transition_residual(next, x, offset), step.residual_scale);
                 lane_sum = __fadd_rn(lane_sum, __fmaf_rn(r, r, -step.unit_variance));
             }
         }
@@ -251,6 +251,27 @@ __device__ __forceinline__ void store_gradient(
     *reinterpret_cast<Vector4<T>*>(output + index) = grad;
 }
 
+template <typename T>
+__device__ __noinline__ void store_rescaled_gradient(
+    T* output, int64_t index, Vector4<float> residuals, float upstream, float scale,
+    float residual_scale, float inv_unit_variance) {
+    // Multiply FP32 fractions first, then apply the combined power of two once.
+    int upstream_exp, scale_exp;
+    const float upstream_frac = frexpf(upstream, &upstream_exp);
+    const float scale_frac = frexpf(scale, &scale_exp);
+    const float factor = __fmul_rn(__fmul_rn(upstream_frac, scale_frac), inv_unit_variance);
+    const int exponent = upstream_exp + scale_exp + 2 * ilogbf(residual_scale);
+    Vector4<T> grad;
+#pragma unroll
+    for (int i = 0; i < kVectorWidth; ++i) {
+        const float residual = residuals.values[i];
+        int residual_exp = 0;
+        const float fraction = isfinite(residual) ? frexpf(residual, &residual_exp) : residual;
+        grad.values[i] = static_cast<T>(ldexpf(__fmul_rn(fraction, factor), exponent + residual_exp));
+    }
+    *reinterpret_cast<Vector4<T>*>(output + index) = grad;
+}
+
 template <typename Sample, typename Velocity>
 __global__ void sde_backward(
     const Sample* __restrict__ sample, const Velocity* __restrict__ velocity,
@@ -268,18 +289,32 @@ __global__ void sde_backward(
     const auto xs = load4(sample + index, aligned);
     const auto vs = load4(velocity + index, aligned);
     const auto next = load4(action + index, aligned);
-    const float grad_scale = __fmul_rn(
-        __fmul_rn(grad_logp[blockIdx.y], step.residual_scale), step.inv_unit_variance);
-    Vector4<float> d_mean;
+    const float upstream = grad_logp[blockIdx.y];
+    const float scaled_upstream = __fmul_rn(upstream, step.residual_scale);
+    const float grad_scale = __fmul_rn(scaled_upstream, step.inv_unit_variance);
+    const float sample_scale = __fsub_rn(1.0f, step.drift);
+    // A finite score bounds each scaled residual below 2^64. Very large upstream
+    // factors can still overflow before the final input scale attenuates them.
+    const bool rescale = isfinite(upstream) && upstream != 0.0f &&
+        (fabsf(grad_scale) >= 0x1p63f || fabsf(scaled_upstream) < FLT_MIN ||
+         fabsf(sample_scale) > 1.0f || fabsf(step.velocity_scale) > 1.0f);
+    Vector4<float> values;
 #pragma unroll
     for (int i = 0; i < kVectorWidth; ++i) {
         const float x = static_cast<float>(xs.values[i]);
         const float offset = mean_offset(x, static_cast<float>(vs.values[i]), step);
-        const float r = scaled_residual(next.values[i], x, offset, step);
-        d_mean.values[i] = __fmul_rn(r, grad_scale);
+        const float r = transition_residual(next.values[i], x, offset);
+        values.values[i] = rescale ? r : __fmul_rn(__fmul_rn(r, step.residual_scale), grad_scale);
     }
-    if (dx) store_gradient(dx, index, d_mean, __fsub_rn(1.0f, step.drift));
-    if (dv) store_gradient(dv, index, d_mean, step.velocity_scale);
+    if (rescale) {
+        if (dx) store_rescaled_gradient(dx, index, values, upstream, sample_scale,
+                                        step.residual_scale, step.inv_unit_variance);
+        if (dv) store_rescaled_gradient(dv, index, values, upstream, step.velocity_scale,
+                                        step.residual_scale, step.inv_unit_variance);
+    } else {
+        if (dx) store_gradient(dx, index, values, sample_scale);
+        if (dv) store_gradient(dv, index, values, step.velocity_scale);
+    }
 }
 
 }  // namespace

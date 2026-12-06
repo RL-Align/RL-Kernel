@@ -45,8 +45,10 @@ CUDA sums power-of-two-scaled centered squares in fixed 1024-element FP32 tiles
 and merges their partials in a fixed warp reduction before applying the normalizer.
 Aligned I/O uses four-element vectors. CUDA converts BF16 and FP16 inputs in the
 kernel and writes only requested gradients in their input dtypes. The first-order
-VJP holds the action fixed. Tests compare against FP64 and check bitwise replay
-and batch/padding invariance on SM120.
+VJP holds the action fixed. For extreme gradient scales, the VJP combines FP32
+fractions before applying their power-of-two exponents to preserve representable
+gradients. Tests compare against FP64 and check bitwise replay and batch/padding
+invariance on SM120.
 
 ## Reproduce
 

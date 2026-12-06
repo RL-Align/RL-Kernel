@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -359,11 +360,14 @@ class _LogpSM90CandidateAdapter:
         return self._candidate(logits_2d, labels_1d).view(orig_shape)
 
 
-def _bagel_logp(op):
+def _bagel_logp(
+    op: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+) -> Callable[..., torch.Tensor]:
     """Expose the differentiable score to the operator checker."""
 
     def score(**inputs) -> torch.Tensor:
-        return op(**inputs)[1]
+        _, logp = op(**inputs)
+        return logp
 
     return score
 
