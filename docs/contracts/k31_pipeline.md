@@ -69,6 +69,8 @@ each stage's part and adding the sums afterwards would give a different BF16 sum
 - **NCCL.** For `pp > 1`, `set_nccl_env` sets `NCCL_RUNTIME_CONNECT=0` unless the caller already
   set it. Lazy point-to-point connect with PXN deadlocks cross-node columns of more than two
   ranks (#874).
+  The bootstrap interface (`NCCL_SOCKET_IFNAME`) is site configuration and is left to the
+  launcher. Hosts with an interface that has no route to the other nodes need it pinned.
 
 ## LoRA ownership and sync
 
