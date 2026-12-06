@@ -52,6 +52,7 @@ struct Paged {
 
 struct StridedPaged : Paged {
   int64_t elem_stride;
+  bool negate;
 };
 
 // A view can start at an odd offset, and padding can change alignment from block to block.
@@ -70,8 +71,10 @@ __device__ __forceinline__ float4 load_key(const T* keys, const StridedPaged& la
   const T* block = keys + layout.offset(seq, b);
   const int d = lane * 4;
   const int64_t stride = layout.elem_stride;
-  return make_float4(qsa::decode(block[d * stride]), qsa::decode(block[(d + 1) * stride]),
-                     qsa::decode(block[(d + 2) * stride]), qsa::decode(block[(d + 3) * stride]));
+  const float4 v = make_float4(
+      qsa::decode(block[d * stride]), qsa::decode(block[(d + 1) * stride]),
+      qsa::decode(block[(d + 2) * stride]), qsa::decode(block[(d + 3) * stride]));
+  return layout.negate ? make_float4(-v.x, -v.y, -v.z, -v.w) : v;
 }
 
 constexpr int kWarps = 4, kColumns = 16;
@@ -131,17 +134,25 @@ __global__ void score_decode(const T* q, const T* keys, Layout layout, const int
   if (lane == 0) logits[row * width + b] = s;
 }
 
-void check_tensor(const at::Tensor& t, const at::Tensor& q, at::ScalarType dtype) {
-  TORCH_CHECK(t.device() == q.device() && t.is_contiguous() && t.scalar_type() == dtype,
-              "QSA requires contiguous operands of the expected dtype on the same CUDA device");
+void prepare_operand(at::Tensor& t, const at::Tensor& q, at::ScalarType dtype) {
+  TORCH_CHECK(t.device() == q.device() && t.scalar_type() == dtype,
+              "QSA requires operands of the expected dtype on the same CUDA device");
+  if (!t.is_neg() && t.is_contiguous()) return;
+  if (t.is_neg() && dtype == at::kFloat8_e4m3fn) {
+    // CUDA negation is unavailable for E4M3FN. Its high bit encodes the sign.
+    t = t._neg_view().view(at::kByte).bitwise_xor(0x80).view(dtype);
+  }
+  // contiguous() can return the original lazy negative view.
+  t = t.contiguous().resolve_neg();
 }
 
 template <typename Layout>
 at::Tensor launch(at::Tensor q, at::Tensor k, Layout layout, at::Tensor vis, int64_t width) {
   TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(1) == 4 && q.size(2) == 128 &&
-              q.is_contiguous() && (q.scalar_type() == at::kBFloat16 ||
+              (q.scalar_type() == at::kBFloat16 ||
               q.scalar_type() == at::kFloat8_e4m3fn), "invalid QSA query");
-  check_tensor(vis, q, at::kInt);
+  prepare_operand(q, q, q.scalar_type());
+  prepare_operand(vis, q, at::kInt);
   TORCH_CHECK(vis.dim() == 1 && vis.size(0) == q.size(0) && width >= 0, "invalid QSA output shape");
   const c10::cuda::CUDAGuard guard(q.device());
   auto out = at::empty({q.size(0), width}, q.options().dtype(at::kFloat));
@@ -228,9 +239,9 @@ __global__ void decode_bytes(const uint8_t* bits, float* out, int64_t n) {
 
 at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tensor kcu,
                             at::Tensor vis, int64_t width) {
-  check_tensor(k, q, q.scalar_type());
-  check_tensor(qcu, q, at::kInt);
-  check_tensor(kcu, q, at::kInt);
+  prepare_operand(k, q, q.scalar_type());
+  prepare_operand(qcu, q, at::kInt);
+  prepare_operand(kcu, q, at::kInt);
   TORCH_CHECK(qcu.dim() == 1 && qcu.numel() > 0 && qcu.sizes() == kcu.sizes() &&
               (k.dim() == 2 || (k.dim() == 3 && k.size(1) == 1)) && k.size(-1) == 128,
               "invalid QSA packed metadata");
@@ -241,9 +252,9 @@ at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tens
 
 at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, at::Tensor counts,
                            at::Tensor seq, at::Tensor vis, int64_t width) {
-  check_tensor(pages, q, at::kInt);
-  check_tensor(counts, q, at::kInt);
-  check_tensor(seq, q, at::kInt);
+  prepare_operand(pages, q, at::kInt);
+  prepare_operand(counts, q, at::kInt);
+  prepare_operand(seq, q, at::kInt);
   TORCH_CHECK(k_cache.dim() == 4 && k_cache.size(1) > 0 && k_cache.size(2) == 1 && k_cache.size(3) == 128 &&
               pages.dim() == 2 && counts.dim() == 1 && counts.size(0) == pages.size(0) &&
               seq.dim() == 1 && seq.size(0) == q.size(0), "invalid QSA paged metadata");
@@ -254,8 +265,9 @@ at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, a
                     "k_cache requires nonnegative page, block, and element strides");
   Paged layout{pages.data_ptr<int>(), counts.data_ptr<int>(), seq.data_ptr<int>(),
                pages.size(1), k_cache.size(1), k_cache.stride(0), k_cache.stride(1)};
-  if (elem_stride == 1) return launch(q, k_cache, layout, vis, width);
-  return launch(q, k_cache, StridedPaged{layout, elem_stride}, vis, width);
+  const bool negate = k_cache.is_neg();
+  if (!negate && elem_stride == 1) return launch(q, k_cache, layout, vis, width);
+  return launch(q, k_cache, StridedPaged{layout, elem_stride, negate}, vis, width);
 }
 
 std::vector<at::Tensor> qsa_compress_mean4(at::Tensor raw, at::Tensor cu, at::Tensor pos,
@@ -263,13 +275,13 @@ std::vector<at::Tensor> qsa_compress_mean4(at::Tensor raw, at::Tensor cu, at::Te
                                            at::Tensor bcu, int64_t blocks) {
   TORCH_CHECK(raw.is_cuda() && raw.dim() == 3 && raw.size(1) == 1 && raw.size(2) == 128,
               "expected raw CUDA keys [T, 1, 128]");
-  check_tensor(raw, raw, at::kBFloat16);
-  check_tensor(old, raw, at::kBFloat16);
-  check_tensor(cu, raw, at::kInt);
-  check_tensor(bcu, raw, at::kInt);
-  check_tensor(lens, raw, at::kInt);
-  check_tensor(pos, raw, at::kLong);
-  check_tensor(old_pos, raw, at::kLong);
+  prepare_operand(raw, raw, at::kBFloat16);
+  prepare_operand(old, raw, at::kBFloat16);
+  prepare_operand(cu, raw, at::kInt);
+  prepare_operand(bcu, raw, at::kInt);
+  prepare_operand(lens, raw, at::kInt);
+  prepare_operand(pos, raw, at::kLong);
+  prepare_operand(old_pos, raw, at::kLong);
   const int64_t n = lens.numel();
   TORCH_CHECK(lens.dim() == 1 && cu.dim() == 1 && cu.numel() == n + 1 && cu.sizes() == bcu.sizes()
               && old.sizes() == at::IntArrayRef({n, 3, 1, 128}) && blocks >= 0 &&

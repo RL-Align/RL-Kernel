@@ -177,6 +177,107 @@ def test_paged_strided_decode(profile, dtype, elem_stride, record_property):
     assert_fp32_bits_equal(captured, qsa_indexer_score_paged(q, cache, *metadata, profile=profile))
 
 
+def conjugate_imag_cache(pages):
+    shape = (pages, 16, 1, 128)
+    if hasattr(torch, "bcomplex32"):
+        z = torch.empty(shape, device="cuda", dtype=torch.bcomplex32)
+        cache = z.conj().imag
+    else:
+        # Same interleaved storage and negative bit on older PyTorch releases.
+        pairs = torch.empty((*shape, 2), device="cuda", dtype=torch.bfloat16)
+        cache = torch._neg_view(pairs[..., 1])
+    assert cache.dtype == torch.bfloat16 and cache.is_neg() and cache.stride(-1) == 2
+    return cache
+
+
+def test_paged_neg_decode_and_graph(record_property):
+    cache = conjugate_imag_cache(8192)
+    page = cache[-1:]
+    page.fill_(-1)
+    q = torch.ones((1, 4, 128), device="cuda", dtype=cache.dtype)
+    metadata = meta([[8191]]), meta([1]), meta([0]), meta([1])
+    # Only the last physical page is live. Resolve just that page for the reference.
+    small_metadata = meta([[0]]), *metadata[1:]
+    expected = qsa_indexer_score_paged(q, page, *small_metadata)
+    assert_fp32_bits_equal(expected, torch.zeros_like(expected))
+    assert_fp32_bits_equal(
+        qsa_indexer_score_paged_cuda(q, page.resolve_neg(), *small_metadata), expected
+    )
+    assert_fp32_bits_equal(qsa_indexer_score_paged_cuda(q, cache, *metadata), expected)
+
+    kwargs = dict(logits_width=1, validate=False)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    baseline = torch.cuda.memory_allocated()
+    actual = qsa_indexer_score_paged_cuda(q, cache, *metadata, **kwargs)
+    torch.cuda.synchronize()
+    extra = torch.cuda.max_memory_allocated() - baseline
+    record_property("peak_extra_bytes", extra)
+    assert extra == 512
+    assert_fp32_bits_equal(actual, expected)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = qsa_indexer_score_paged_cuda(q, cache, *metadata, **kwargs)
+    graph.replay()
+    assert_fp32_bits_equal(captured, expected)
+    page.fill_(1)
+    graph.replay()
+    assert_fp32_bits_equal(captured, torch.full_like(expected, 512.0))
+
+
+@pytest.mark.parametrize("elem_stride", [1, 2])
+def test_paged_neg_tiled_edge_bits(elem_stride):
+    q, keys, _, _, vis = inputs(6, 16, torch.bfloat16)
+    keys[0].fill_(0.0)
+    keys[1].fill_(-0.0)
+    keys[2, 0, 5] = torch.nan
+    if elem_stride == 1:
+        cache = torch._neg_view(keys.reshape(1, 16, 1, 128))
+    else:
+        cache = conjugate_imag_cache(1)
+        torch._neg_view(cache).copy_(keys.reshape_as(cache))
+    assert cache.is_neg() and cache.stride(-1) == elem_stride
+    metadata = meta([[0]]), meta([16]), torch.zeros_like(vis), vis
+    expected = qsa_indexer_score_paged(q, cache, *metadata)
+    actual = qsa_indexer_score_paged_cuda(q, cache, *metadata)
+    assert_fp32_bits_equal(actual, expected)
+    assert_fp32_bits_equal(actual, qsa_indexer_score_paged_cuda(q, cache.resolve_neg(), *metadata))
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
+@pytest.mark.parametrize("stride", [1, 2])
+def test_packed_neg_operands(profile, dtype, stride):
+    q, k, _, _, _ = inputs(3 * stride, 8 * stride, dtype)
+    q, k = q[::stride], k[::stride]
+    qc, kc, vis = meta([0, 3]), meta([0, 8]), meta([8] * 3)
+    for query, keys, expected_q, expected_k in [
+        (torch._neg_view(q), k, (-q.float()).to(dtype), k),
+        (q, torch._neg_view(k), q, (-k.float()).to(dtype)),
+    ]:
+        actual = qsa_indexer_score_packed_cuda(
+            query, keys, qc, kc, torch._neg_view(-vis), profile=profile
+        )
+        expected = qsa_indexer_score_packed(expected_q, expected_k, qc, kc, vis, profile=profile)
+        assert_fp32_bits_equal(actual, expected)
+
+
+def test_compress_contiguous_neg_operands():
+    raw = torch.ones((4, 1, 128), device="cuda", dtype=torch.bfloat16)
+    pos = torch.arange(4, device="cuda")
+    state = empty_state(raw, pos, 1)
+    state.tail_keys = torch._neg_view(torch.full_like(state.tail_keys, 5))
+    state.tail_len = torch._neg_view(meta([-1]))
+    state.tail_first_pos = torch._neg_view(pos.new_tensor([7]))
+    pooled, cu, first, tail = qsa_compress_keys_mean4_step_cuda(
+        torch._neg_view(raw), meta([0, 4]), torch._neg_view(pos), state
+    )
+    assert cu.tolist() == [0, 1] and first.tolist() == [-7]
+    assert (pooled == -2).all()
+    assert tail.tail_len.tolist() == [1] and tail.tail_first_pos.tolist() == [-3]
+    assert (tail.tail_keys[0, 0] == -1).all()
+
+
 @pytest.mark.parametrize("profile,dtype", PROFILES)
 @pytest.mark.parametrize("elem_stride", [0, 1, 2])
 def test_graph_snapshots(profile, dtype, elem_stride):

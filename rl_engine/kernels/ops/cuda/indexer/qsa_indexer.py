@@ -63,12 +63,12 @@ def _compress_cuda(
         next_lengths.append(remainder)
     bcu = cu.new_tensor(block_offsets)
     pooled, first, next_keys, next_pos = _extension().qsa_compress_mean4(
-        raw.contiguous(),
-        cu.contiguous(),
-        positions.contiguous(),
-        state.tail_keys.contiguous(),
-        state.tail_len.contiguous(),
-        state.tail_first_pos.contiguous(),
+        raw,
+        cu,
+        positions,
+        state.tail_keys,
+        state.tail_len,
+        state.tail_first_pos,
         bcu,
         block_offsets[-1],
     )
@@ -112,11 +112,11 @@ def qsa_indexer_score_packed_cuda(
         validate,
     )
     return _extension().qsa_score_packed(
-        q.contiguous(),
-        k_compressed.contiguous(),
-        query_cu_seqlens.contiguous(),
-        key_block_cu_seqlens.contiguous(),
-        visible_blocks.contiguous(),
+        q,
+        k_compressed,
+        query_cu_seqlens,
+        key_block_cu_seqlens,
+        visible_blocks,
         width,
     )
 
@@ -146,12 +146,12 @@ def qsa_indexer_score_paged_cuda(
         validate,
     )
     return _extension().qsa_score_paged(
-        q.contiguous(),
+        q,
         k_cache,
-        page_table.contiguous(),
-        seq_num_blocks.contiguous(),
-        token_to_seq.contiguous(),
-        visible_blocks.contiguous(),
+        page_table,
+        seq_num_blocks,
+        token_to_seq,
+        visible_blocks,
         width,
     )
 
