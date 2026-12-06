@@ -340,6 +340,15 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+
+// Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
+std::vector<torch::Tensor> k31_miles_independent_selected_logp(
+    torch::Tensor logits,
+    torch::Tensor token_ids);
+torch::Tensor k31_miles_logp_audit_compare(
+    torch::Tensor trainer_logp,
+    torch::Tensor rollout_logp,
+    c10::optional<torch::Tensor> active_mask);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -1089,6 +1098,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
+    m.def(
+        "k31_miles_independent_selected_logp",
+        &k31_miles_independent_selected_logp,
+        "Kimi-K3.1 batch-invariant single-pass selected-token logp recompute CUDA");
+    m.def(
+        "k31_miles_logp_audit_compare",
+        &k31_miles_logp_audit_compare,
+        "Kimi-K3.1 trainer-vs-rollout independent selected-logp drift audit CUDA",
+        py::arg("trainer_logp"),
+        py::arg("rollout_logp"),
+        py::arg("active_mask") = py::none());
+#endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",
