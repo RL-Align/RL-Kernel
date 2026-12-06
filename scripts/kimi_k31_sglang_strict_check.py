@@ -563,7 +563,10 @@ def kda_continuity(records: list[tuple[str, dict]]) -> dict:
     chains: dict[tuple, Any] = {}
     checked = mismatched = 0
     for _, rec in records:
-        layer = hashlib.sha1(rec["A_log"].numpy().tobytes()).hexdigest()[:12]
+        # KDA layer ordinal within the forward (dummy weights make layers' A_log equal)
+        layer = rec.get("kda_layer")
+        if layer is None:
+            layer = hashlib.sha1(rec["A_log"].numpy().tobytes()).hexdigest()[:12]
         prefix = rec.get("prefix_lens")
         for row, slot in enumerate(rec["slots"].tolist()):
             key = (layer, slot)
@@ -601,7 +604,8 @@ def cmd_recompute(a: argparse.Namespace) -> None:
         if seam == "kda":
             pid = os.path.basename(path).split("-")[-2]
             seq = int(os.path.basename(path).split("-")[-1].split(".")[0])
-            keep = ("A_log", "kind", "slots", "prefix_lens", "state_before", "state_after")
+            keep = ("A_log", "kda_layer", "kind", "slots", "prefix_lens", "state_before",
+                    "state_after")  # fmt: skip
             kda_by_pid[pid].append((seq, {k: rec[k] for k in keep}))
     continuity = {}
     for pid, recs in kda_by_pid.items():

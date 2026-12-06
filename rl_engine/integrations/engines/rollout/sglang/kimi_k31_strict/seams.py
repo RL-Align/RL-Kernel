@@ -89,6 +89,17 @@ class SeamContext:
         self.capture = capture
         self.forward_batch: Any | None = None
         self.weight_version = 0
+        # KDA calls so far in this forward = the KDA layer ordinal (layers run in order)
+        self.kda_calls_in_forward = 0
+
+    def begin_forward(self, forward_batch: Any) -> None:
+        self.forward_batch = forward_batch
+        self.kda_calls_in_forward = 0
+
+    def next_kda_layer(self) -> int:
+        ordinal = self.kda_calls_in_forward
+        self.kda_calls_in_forward += 1
+        return ordinal
 
     @property
     def strict(self) -> bool:
@@ -338,7 +349,7 @@ class StrictKDADispatcher:
         return out.unsqueeze(0), (q3, k3, v3, g3, b2)
 
     def _capture(self, kind, inputs, A_log, dt_bias, lower_bound, cu, idx, before, after, out,
-                 layer_id=None, prefix_lens=None):  # fmt: skip
+                 layer_id=None, prefix_lens=None, kda_layer=None):  # fmt: skip
         ctx = self.ctx
         if not ctx.capture.wants(self.seam, kind):
             return
@@ -361,6 +372,7 @@ class StrictKDADispatcher:
                 "state_after": after,
                 "out": out,
                 "layer_id": layer_id,
+                "kda_layer": kda_layer,  # ordinal among the KDA layers of this forward
                 # per row; 0 = the request's first extend (zero initial state); None = decode
                 "prefix_lens": prefix_lens,
                 "impl": ctx.impl,
@@ -371,6 +383,7 @@ class StrictKDADispatcher:
     def decode(self, q, k, v, a, b, *, A_log, dt_bias, ssm_states, cache_indices,
                query_start_loc, lower_bound=None, **kwargs):  # fmt: skip
         ctx = self.ctx
+        kda_layer = ctx.next_kda_layer()
         kind = ctx.kind()
         want = ctx.capture.wants(self.seam, kind)
         idx = cache_indices.to(torch.int64)
@@ -392,7 +405,10 @@ class StrictKDADispatcher:
                 inputs = self._inputs_for_capture(q, k, v, a, b, lower_bound)
             cu = torch.arange(idx.numel() + 1, dtype=torch.int64)
             after = ssm_states.index_select(0, idx)
-            self._capture(kind, inputs, A_log, dt_bias, lower_bound, cu, idx, before, after, out)
+            self._capture(
+                kind, inputs, A_log, dt_bias, lower_bound, cu, idx, before, after, out,
+                kda_layer=kda_layer,
+            )  # fmt: skip
         return out
 
     def _inputs_for_capture(self, q, k, v, a, b, lower_bound):
@@ -431,6 +447,7 @@ class StrictKDADispatcher:
             raise RuntimeError("strict KDA extend needs extend_seq_lens_cpu / extend_prefix_lens")
         cu = torch.zeros(len(seq_cpu) + 1, dtype=torch.int64)
         cu[1:] = torch.cumsum(torch.as_tensor([int(n) for n in seq_cpu], dtype=torch.int64), 0)
+        kda_layer = ctx.next_kda_layer()
         kind = ctx.kind()
         want = ctx.capture.wants(self.seam, kind)
         idx = cache_indices[: len(seq_cpu)].to(torch.int64)
@@ -458,6 +475,7 @@ class StrictKDADispatcher:
             self._capture(
                 kind, inputs, A_log, dt_bias, lower_bound, cu, idx, before, after, out,
                 layer_id=kwargs.get("layer_id"), prefix_lens=prefix[: len(seq_cpu)],
+                kda_layer=kda_layer,
             )  # fmt: skip
         return out
 

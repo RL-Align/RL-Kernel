@@ -391,6 +391,14 @@ def test_probe_kda_continuity():
     # a new request on the slot starts a new chain
     fresh = [ok[0], ("1", rec("extend_cached-w0", [5], [s0], [s2], torch.tensor([0])))]
     assert probe.kda_continuity(fresh) == {"pairs_checked": 0, "pairs_mismatched": 0}
+    # layers keyed by their ordinal in the forward, not by A_log (equal under dummy weights)
+    l0, l1 = rec("prefill-w0", [5], [s0], [s1], torch.tensor([0])), rec(
+        "prefill-w0", [5], [s0], [s2], torch.tensor([0]))  # fmt: skip
+    d0, d1 = rec("decode-w0", [5], [s1], [s0]), rec("decode-w0", [5], [s2], [s0])
+    for r, k in ((l0, 0), (l1, 1), (d0, 0), (d1, 1)):
+        r["kda_layer"] = k
+    layered = [("0", l0), ("1", l1), ("2", d0), ("3", d1)]
+    assert probe.kda_continuity(layered) == {"pairs_checked": 2, "pairs_mismatched": 0}
 
 
 def test_probe_fixture_keeps_k31_geometry():

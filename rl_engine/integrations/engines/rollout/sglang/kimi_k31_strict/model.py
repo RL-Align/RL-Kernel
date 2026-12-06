@@ -146,7 +146,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         name = getattr(forward_batch.forward_mode, "name", "")
         if "VERIFY" in name or "DRAFT" in name:
             raise RuntimeError(f"strict Kimi-K3.1 serves no speculative decoding ({name})")
-        ctx.forward_batch = forward_batch
+        ctx.begin_forward(forward_batch)
         ctx.ledger.bump_forward()
         try:
             return super().forward(input_ids, positions, forward_batch, *args, **kwargs)
