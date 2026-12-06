@@ -348,6 +348,14 @@ torch::Tensor k31_det_fixed_order_reduce(
     int64_t schedule_mode);
 torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map);
 std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b);
+// Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
+    torch::Tensor tensor,
+    int64_t salt);
+std::vector<torch::Tensor> k31_ep_token_ownership_map(
+    torch::Tensor topk_ids,
+    int64_t num_experts,
+    int64_t ep_world);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -1191,6 +1199,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_parallel_schedule_diff",
         &k31_parallel_schedule_diff,
         "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+    m.def(
+        "k31_rank_slice_provenance_hash",
+        &k31_rank_slice_provenance_hash,
+        "Kimi-K3.1 streaming order-sensitive rank-slice provenance hash + non-finite guard CUDA",
+        py::arg("tensor"),
+        py::arg("salt") = 0);
+    m.def(
+        "k31_ep_token_ownership_map",
+        &k31_ep_token_ownership_map,
+        "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
