@@ -144,6 +144,34 @@ def _time_reference(samples: int, warmup: int, *, device) -> dict[str, dict]:
     return results
 
 
+def _gate_mismatch(actual, expected) -> str | None:
+    """Name every gated field where Triton differs from the reference, or None.
+
+    sigmas and timesteps are compared bitwise; a length difference is reported
+    with both lengths, since one list may be a bit-equal prefix of the other.
+    """
+
+    problems = []
+    for field in ("sigmas", "timesteps"):
+        got = _int32_bits(getattr(actual, field).cpu())
+        want = _int32_bits(getattr(expected, field))
+        if got != want:
+            first = next(
+                (idx for idx, (a, e) in enumerate(zip(got, want)) if a != e),
+                min(len(got), len(want)),
+            )
+            problems.append(
+                f"{field}: length {len(got)} (triton) vs {len(want)} (reference), "
+                f"first mismatching index {first}"
+            )
+    if actual.num_model_evals != expected.num_model_evals:
+        problems.append(
+            f"num_model_evals: {actual.num_model_evals} (triton) vs "
+            f"{expected.num_model_evals} (reference)"
+        )
+    return "; ".join(problems) if problems else None
+
+
 def _verify_triton_matches_reference() -> float:
     """Bitwise gate: path C must equal path A before any timing happens.
 
@@ -164,25 +192,11 @@ def _verify_triton_matches_reference() -> float:
         for shift in _SHIFTS:
             expected = cpu_op(n, shift=shift)
             actual = gpu_op(n, shift=shift)
-            if (
-                _int32_bits(actual.sigmas.cpu()) != _int32_bits(expected.sigmas)
-                or _int32_bits(actual.timesteps.cpu()) != _int32_bits(expected.timesteps)
-                or actual.num_model_evals != expected.num_model_evals
-            ):
-                first_sigma = next(
-                    (
-                        idx
-                        for idx, (a, e) in enumerate(
-                            zip(_int32_bits(actual.sigmas.cpu()), _int32_bits(expected.sigmas))
-                        )
-                        if a != e
-                    ),
-                    None,
-                )
+            mismatch = _gate_mismatch(actual, expected)
+            if mismatch is not None:
                 print(
                     f"correctness gate FAILED at N={n}, shift={shift}: Triton result "
-                    f"differs from the CPU reference (first mismatching sigma index: "
-                    f"{first_sigma}); refusing to benchmark"
+                    f"differs from the CPU reference ({mismatch}); refusing to benchmark"
                 )
                 sys.exit(2)  # documented gate exit code; SystemExit(str) would exit 1
     return (time.perf_counter() - start) * 1e3
@@ -342,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"speedup B/C {key:>20s}: {case['speedup_b_over_c_median']:.2f}x ({note})")
 
     if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)
         print(f"wrote {args.json}")

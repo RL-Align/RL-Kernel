@@ -77,15 +77,19 @@ def test_head_shard_invariance():
     q, k, v = _qkv(1, 77)
     grad = torch.randn(1, 77, H, D, device="cuda", dtype=torch.bfloat16)
     full = _run(q, k, v, grad)
-    # emulate a head-sharded layout: run the same kernel on a contiguous 14-head slice
-    # (head-independent kernel: shards must reproduce the same bytes padded back to 56 heads)
-    sub = []
-    for x in (q, k, v, grad):
-        pad = torch.zeros_like(x)
-        pad[:, :, :14] = x[:, :, :14]
-        sub.append(pad)
-    shard = _run(*sub)
-    assert all(torch.equal(f[:, :, :14], s_[:, :, :14]) for f, s_ in zip(full, shard))
+    # Emulate the TP-4 head shards. The kernel takes exactly 56 heads (test_fail_closed), so
+    # each shard's 14 heads (14r..14r+13) move to heads 0..13 of a zero-padded input: the
+    # bytes must depend neither on the head index nor on the other heads.
+    for r in range(H // 14):
+        sub = []
+        for x in (q, k, v, grad):
+            pad = torch.zeros_like(x)
+            pad[:, :, :14] = x[:, :, 14 * r : 14 * r + 14]
+            sub.append(pad)
+        shard = _run(*sub)
+        assert all(
+            torch.equal(f[:, :, 14 * r : 14 * r + 14], s_[:, :, :14]) for f, s_ in zip(full, shard)
+        ), r
 
 
 def test_fail_closed():
@@ -114,6 +118,9 @@ def test_delta_uses_fp32_output():
 
 def test_rejects_int32_offset_overflow():
     seq = 2**31 // (H * D) + 1  # first length whose BF16 tensor reaches 2**31 elements
+    need = seq * H * D * 2  # bytes of the one BF16 tensor (about 4 GiB)
+    if torch.cuda.mem_get_info()[0] < need + (512 << 20):
+        pytest.skip("needs about 4.5 GiB of free GPU memory for a 2**31-element tensor")
     q = torch.empty(1, seq, H, D, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="2\\*\\*31"):
         hf._validate(q, q, q)
