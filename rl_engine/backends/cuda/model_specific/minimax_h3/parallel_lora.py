@@ -445,6 +445,19 @@ def shard_lora(target: str, a: torch.Tensor, b: torch.Tensor, tp: int, rank: int
     return {"A": a.contiguous(), "B": par.shard_rows(b, tp, rank)}
 
 
+def reshard_lora(target: str, parts: dict[str, torch.Tensor], tp: int, rank: int) -> dict:
+    """The ``(tp, rank)`` cut of ``target``'s LoRA from the tensors a ``tp=1`` rank holds
+    (``shard_lora(target, a, b, 1, 0)``): the tensors ``shard_lora(target, a, b, tp, rank)``
+    returns, by the same slices."""
+
+    if TARGETS[target] == "row":
+        return {"A": par.shard_cols(parts["A"], tp, rank), "B": parts["B"].contiguous()}
+    return {
+        part: t.contiguous() if part == "A" else par.shard_rows(t, tp, rank)
+        for part, t in parts.items()
+    }
+
+
 def lora_counted(target: str, part: str, tp_rank: int, cp_rank: int) -> bool:
     """Whether this rank counts LoRA tensor ``part`` ("A" / "B...") of ``target`` in a norm.
 

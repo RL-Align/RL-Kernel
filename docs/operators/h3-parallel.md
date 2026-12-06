@@ -264,6 +264,12 @@ Losses and outputs of every pass are gathered to every replica. `export` writes 
 LoRA to `cp<r * cp + c>/` (one rollout replica per (DP replica, CP rank)) and checks that all replicas hold
 the same tensors. `h3_grid_train_step.py --dp D` is G5 with data parallelism.
 
+The rollout replicas of a `tp=1` grid may run a larger TP size `T` (`export(rollout_tp=T)`, `dp` a multiple
+of `T`). A whole DiT and text encoder per GPU for the rollout does not fit next to a TP1 actor on one GPU, a
+TP2 or TP4 rollout rank does. Every actor replica holds the whole LoRA, so replica `d` writes the cut of
+the rollout TP rank it shares a GPU with: `cp<d // T>/rank<d % T>.pt`, the same slices `shard_lora` takes for
+`(T, d % T)`, with the digests of the cut tensors.
+
 On B200 (G6 workload, actor TP4 with FA4 and Ulysses, `lora_gemm="fast"`), TP4 x DP2 against TP4 x CP2 on the
 same 8 GPUs: `update_actor` 52.7 -> 28.9 s and `old_log_prob` 11.2 -> 7.1 s per step, the step 98.3 -> 70.3 s,
 the R/R gate 0 on every step (measured with the first exchange, which all-gathered every replica's

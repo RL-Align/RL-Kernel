@@ -27,6 +27,9 @@
 * **Export.** ``export`` writes this rank's shards as ``<dir>/cp<c>/rank<t>.pt`` in the format
   the rollout's ``rlk_h3_load_lora`` installs (one-to-one, rollout TP rank ``t`` takes actor TP
   rank ``t``'s file), and checks that both CP replicas of every TP rank hold the same digests.
+  DP replicas of a ``tp=1`` grid can feed rollout replicas of a larger TP size
+  (``export(rollout_tp=T)``): every rank holds the whole LoRA and writes the cut of the rollout
+  TP rank it shares a GPU with.
 
 ``Grid(1, 1)`` with a ``tp=1`` model is the canonical single-GPU run that every grid must equal.
 
@@ -657,16 +660,26 @@ class H3GridActor:
 
         return h3_lora.lora_digests(self.model)
 
-    def lora_state(self) -> dict[str, Any]:
+    def lora_state(self, cut: tuple[int, int] | None = None) -> dict[str, Any]:
         """This rank's LoRA on the CPU, in the rollout's file format (on a pipeline: its stage's
-        blocks, starting at ``first_block``)."""
+        blocks, starting at ``first_block``).
+
+        ``cut = (tp, tp_rank)`` (a ``tp=1`` actor only) gives that TP rank's cut of the block
+        LoRA instead (``parallel_lora.reshard_lora``; the refiner's stays whole), with its own
+        digests: the file of a rollout replica whose TP size is not the actor's."""
 
         def cpu(t: torch.Tensor) -> torch.Tensor:
             return t.detach().to("cpu", copy=True)
 
+        if cut is not None and (self.grid.tp != 1 or self.stage is not None):
+            raise ValueError("only a tp=1 actor without a pipeline holds every cut of its LoRA")
+
+        def held(target: str, parts: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            return parts if cut is None else pl.reshard_lora(target, parts, *cut)
+
         shards = [
             {
-                t: {p: cpu(v) for p, v in parts.items()}
+                t: {p: cpu(v) for p, v in held(t, parts).items()}
                 for t, parts in b.__dict__[pm.LORA_ATTR]["tensors"].items()
             }
             for i, b in enumerate(self.model.transformer_blocks)
@@ -679,11 +692,19 @@ class H3GridActor:
             )
             if lo is not None
         ]
+        digests = self.digests()
+        if cut is not None:  # the cut tensors' digests; the refiner's are the held ones
+            digests = {k: v for k, v in digests.items() if k.startswith("refiner.")}
+            for index, by_target in enumerate(shards):
+                for target, parts in by_target.items():
+                    for part, t in parts.items():
+                        digests[f"{index}.{target}.{part}"] = tensor_digest(t)
+        tp, tp_rank = (self.grid.tp, self.grid.tp_rank) if cut is None else cut
         state: dict[str, Any] = {
-            "tp": self.grid.tp,
-            "tp_rank": self.grid.tp_rank,
+            "tp": tp,
+            "tp_rank": tp_rank,
             "shards": shards,
-            "digests": self.digests(),
+            "digests": digests,
             # alpha / r: the rollout's rlk_h3_load_lora refuses a file whose scale is not the one
             # it is asked to apply (the digests cover the tensors only)
             "scale": self.scale,
@@ -727,10 +748,33 @@ class H3GridActor:
         if self.digests() != state["digests"]:
             raise RuntimeError("the LoRA after loading differs from the saved digests")
 
-    def export(self, directory: str) -> dict[str, Any]:
+    def rollout_position(self, rollout_tp: int | None = None) -> tuple[int, int, int]:
+        """``(tp, replica, tp_rank)`` of the rollout replica this rank's export feeds.
+
+        By default the rollout runs the actor's TP size: one replica per (DP replica, CP rank).
+        With another ``rollout_tp`` (DP replicas of a ``tp=1`` grid only, ``dp`` a multiple of
+        it), ``rollout_tp`` consecutive actor replicas feed one rollout replica, each the TP rank
+        it shares a GPU with: actor replica ``d`` is rank ``d % rollout_tp`` of rollout replica
+        ``d // rollout_tp``."""
+
+        if rollout_tp is None or rollout_tp == self.grid.tp:
+            return self.grid.tp, self.replica, self.grid.tp_rank
+        if self.grid.tp != 1 or self.grid.cp != 1 or self.pipeline is not None:
+            raise ValueError(
+                f"rollout TP {rollout_tp} differs from the actor's TP {self.grid.tp}: only DP "
+                "replicas of a tp=1, cp=1 grid hold every cut of the LoRA"
+            )
+        if rollout_tp < 1 or self.dp % rollout_tp:
+            raise ValueError(
+                f"{self.dp} actor replicas do not fill rollout replicas of TP {rollout_tp}"
+            )
+        return rollout_tp, self.dp_rank // rollout_tp, self.dp_rank % rollout_tp
+
+    def export(self, directory: str, *, rollout_tp: int | None = None) -> dict[str, Any]:
         """Write this rank's LoRA to ``<directory>/cp<c>/rank<t>.pt`` (atomically) and check that
         every TP rank's CP (and DP) replicas hold the same digests and every rank the same refiner
-        LoRA.
+        LoRA. ``rollout_tp``: the rollout replicas' TP size when it is not the actor's
+        (``rollout_position``); the file then holds that TP rank's cut.
 
         The rollout engine fed by CP group ``c`` loads ``<directory>/cp<c>/rank{rank}.pt``; with
         ``dp > 1`` there is one such group per (DP replica, CP rank), ``c = dp_rank * cp + cp_rank``
@@ -738,15 +782,17 @@ class H3GridActor:
         (``_export_pipeline``).
         """
 
+        tp, replica, tp_rank = self.rollout_position(rollout_tp)
         if self.pipeline is not None and self.pipeline.stage.pp > 1:
             return self._export_pipeline(directory)
-        folder = os.path.join(directory, f"cp{self.replica}")
-        path = os.path.join(folder, f"rank{self.grid.tp_rank}.pt")
+        cut = None if tp == self.grid.tp else (tp, tp_rank)
+        folder = os.path.join(directory, f"cp{replica}")
+        path = os.path.join(folder, f"rank{tp_rank}.pt")
         # A rank whose write fails still joins the gather below, so every rank learns of it and
         # raises, instead of the others waiting in the collective for a rank that left.
         error = None
         try:
-            state = self.lora_state()
+            state = self.lora_state(cut)
             os.makedirs(folder, exist_ok=True)
             torch.save(state, path + ".tmp")
             os.replace(path + ".tmp", path)
@@ -754,7 +800,7 @@ class H3GridActor:
         except Exception as exc:  # reported to every rank, then raised there
             error = f"{type(exc).__name__}: {exc}"
             digests_here = {}
-        mine = (self.grid.tp_rank, digests_here, error)
+        mine = (tp_rank, digests_here, error)
         everyone: list[Any] = [mine]
         # with DP the agreement spans every replica: the whole world
         group, world = (None, dist.get_world_size()) if self.dp > 1 else (self.group, self.world)
