@@ -29,6 +29,12 @@ if torch.cuda.is_available():
         return a + b
 
     @triton.jit
+    def _column_sum(x, out):
+        row = tl.load(x + tl.arange(0, 512))
+        total = ordered.sum(row, reduction_ordering=ordered.ReductionOrdering.COLUMN_FOLD_256)
+        tl.store(out, total)
+
+    @triton.jit
     def _single_leaf(x, out, ORDER: tl.constexpr):
         leaf = tl.load(x)
         tl.store(out, ordered.reduce(leaf, 0, _custom_add, ORDER))
@@ -116,7 +122,8 @@ def test_single_leaf(order):
 
 def test_column_fold_negative_zero_across_blocks():
     x = torch.full((1, 512), -0.0, dtype=torch.float32, device="cuda")
-    result = triton_rows(x, reduction_ordering="COLUMN_FOLD_256")
+    result = x.new_empty(1)
+    _column_sum[(1,)](x, result, enable_fp_fusion=False)
     assert torch.equal(result.view(torch.int32), x[:, 0].view(torch.int32))
 
 
@@ -128,16 +135,24 @@ def test_benchmark_row_shape(order):
 
 
 @pytest.mark.parametrize(
-    "dtype", [torch.bool, torch.int8, torch.uint16, torch.uint32, torch.uint64]
+    ("source_dtype", "operand_dtype", "value"),
+    [
+        (torch.bool, torch.int32, True),
+        (torch.int8, torch.int8, 127),
+        (torch.uint8, torch.uint8, 255),
+        (torch.uint16, torch.int32, 32768),
+        (torch.uint32, torch.int64, 2**31),
+        (torch.uint64, torch.int64, 2**31 - 1),
+    ],
 )
-def test_integer_columns(order, dtype):
-    # The first row overflows when added or multiplied in the input storage width.
-    high = True if dtype is torch.bool else torch.iinfo(dtype).max
-    x = torch.tensor([[high, high], [1, 0]], dtype=dtype, device="cuda")
+def test_integer_columns(order, source_dtype, operand_dtype, value):
+    """Compare native add and mul on the same caller-prepared integer operands."""
+    source = torch.tensor([[value, value], [1, 0]], dtype=source_dtype, device="cuda")
+    x = source.to(operand_dtype)
     for operation in ("sum", "mul"):
         actual = triton_rows(x, operation, order)
         expected = torch_rows(x, operation, order)
-        assert actual.dtype == dtype and torch.equal(actual, expected)
+        assert actual.dtype == expected.dtype == operand_dtype and torch.equal(actual, expected)
 
 
 def test_backward_and_rollout(order, check_row_results):
@@ -164,7 +179,7 @@ def test_backward_and_rollout(order, check_row_results):
         inference=triton_rows,
         reduction_ordering=order,
     )
-    if order == "COLUMN_FOLD_256":
+    if order is torch_ordered.ReductionOrdering.COLUMN_FOLD_256:
         expected = torch_rows(x, reduction_ordering=order)
         error = (expected.double() - x.double().sum(-1)).abs()
         assert expected.item() == 2 and error.item() == 0

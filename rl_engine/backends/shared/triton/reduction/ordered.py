@@ -15,11 +15,12 @@ import builtins
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.reduction import ReductionOrdering
 from rl_engine.backends.shared.triton.reduction.order.column_fold_256 import _column_fold_256
 from rl_engine.backends.shared.triton.reduction.order.combiners import add, mul
 from rl_engine.contracts.operators import ordered_reduction as contract
 
-__all__ = ["add", "mul", "reduce", "sum"]
+__all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
 
 
 @triton.jit
@@ -38,21 +39,22 @@ def reduce(
 
     ``combine_fn(left, right)`` must be a pure, elementwise ``@triton.jit``
     function that preserves the input dtype. ``reduction_ordering`` selects which
-    values it receives as left and right operands. Pass a registered member's
-    string value as a compile-time constant, or ``None`` for the shared default.
+    values it receives as left and right operands. Pass a ``ReductionOrdering``
+    member as a compile-time constant, or ``None`` for the shared default.
 
     The result has the input dtype and the remaining dimensions. For example,
     ``ordered.reduce(tile, -1, ordered.mul, ORDER)`` gives one product per row
     of a two-dimensional tile. An unknown ordering triggers a static assertion.
     """
     order: tl.constexpr = (
-        contract.ReductionOrdering.COLUMN_FOLD_256.value
+        contract.ReductionOrdering.COLUMN_FOLD_256
         if reduction_ordering is None
         else reduction_ordering
     )
     # Referencing each JIT function here lets Triton track changes to its implementation.
-    implementations: tl.constexpr = builtins.dict(COLUMN_FOLD_256=_column_fold_256)
-    implementation: tl.constexpr = implementations.get(tl.constexpr(order).value)
+    implementations: tl.constexpr = builtins.dict()
+    implementations.setdefault(contract.ReductionOrdering.COLUMN_FOLD_256, _column_fold_256)
+    implementation: tl.constexpr = implementations.get(order)
     tl.static_assert(implementation is not None, "unknown reduction_ordering")
     return implementation(input, axis, combine_fn)
 
@@ -67,7 +69,7 @@ def sum(
 
     With ``axis=None`` the result is a scalar. For one FP32 sum per row of a
     matrix, use ``ordered.sum(tile.to(tl.float32), axis=-1)``. Each addition
-    uses the prepared dtype. Pass a registered ordering's string value for
+    uses the prepared dtype. Pass a ``ReductionOrdering`` member for
     ``reduction_ordering`` to select the same tree as the PyTorch reference.
     """
     return reduce(input, axis, add, reduction_ordering)

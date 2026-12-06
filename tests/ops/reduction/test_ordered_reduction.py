@@ -14,8 +14,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
-from rl_engine.reference.reduction import ordered
+from rl_engine.reference.reduction import ReductionOrdering, ordered
 
 pytestmark = pytest.mark.unit
 
@@ -35,7 +34,9 @@ def _call_signature(fn):
 @pytest.mark.parametrize(("name", "expected"), _PUBLIC_SIGNATURES.items())
 def test_public_signatures(name, expected):
     """Check the eager callable and the Triton source declaration on any CPU installation."""
-    assert _call_signature(getattr(ordered, name)) == expected
+    fn = getattr(ordered, name)
+    assert _call_signature(fn) == expected
+    assert signature(fn).parameters["reduction_ordering"].annotation == ReductionOrdering | None
 
     # Check the kernel declaration even on hosts where Triton cannot be imported.
     source = files("rl_engine").joinpath("backends/shared/triton/reduction/ordered.py")
@@ -59,11 +60,12 @@ def test_triton_jit_signatures(name, expected):
     pytest.importorskip("triton.runtime.jit", reason="Inspecting the JIT wrapper requires Triton")
     from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
 
+    assert ordered.ReductionOrdering is triton_ordered.ReductionOrdering is ReductionOrdering
     assert _call_signature(getattr(triton_ordered, name).fn) == expected
 
 
 def test_registered_ordering(order):
-    """Select a strategy by its public string value and check one result per row."""
+    """Select a strategy by its enum member and check one result per row."""
     x = torch.tensor([[1, 2], [3, 4]], dtype=torch.float32)
     expected = torch.tensor([3, 7], dtype=x.dtype)
     result = ordered.sum(x, axis=1, reduction_ordering=order)
@@ -94,7 +96,7 @@ def test_cancellation_row(order, dtype, magnitude, bits, check_row_results):
     row = torch.tensor([magnitude, 1, -magnitude, 1], dtype=dtype)
     # Both magnitudes are large enough to lose a unit term in the input dtype.
     rfc_sums = {"LEFT_FOLD": 1.0, "INNER_TREE": 0.0, "COLUMN_FOLD_256": 2.0}
-    name = ReductionOrdering(order).name
+    name = order.name
     assert name in rfc_sums, f"Add the expected cancellation result for {name}"
     expected = row.new_tensor(rfc_sums[name])
 
@@ -134,6 +136,21 @@ def test_nonempty_reduce(order, combine, expected):
     torch.testing.assert_close(result, x.new_tensor(expected), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint16, torch.uint32, torch.uint64])
+@pytest.mark.parametrize("combine_fn", [torch.add, torch.mul])
+def test_integer_combiner_uses_native_torch_arithmetic(order, dtype, combine_fn):
+    """One pair produces the supplied PyTorch operation's result or its native error."""
+    x = torch.tensor([1, 1], dtype=dtype)
+    try:
+        expected = combine_fn(x[:1], x[1:])
+    except RuntimeError as error:
+        with pytest.raises(type(error)):
+            ordered.reduce(x, 0, combine_fn, order)
+    else:
+        result = ordered.reduce(x, 0, combine_fn, order)
+        assert result.dtype == expected.dtype and torch.equal(result, expected[0])
+
+
 def test_invalid_combiner():
     """Reject a non-callable combiner before attempting to select a strategy."""
     x = torch.ones(2, 1)
@@ -142,7 +159,7 @@ def test_invalid_combiner():
 
 
 def test_column_order_and_tail():
-    order = "COLUMN_FOLD_256"
+    order = ReductionOrdering.COLUMN_FOLD_256
     row = torch.zeros(513)
     row[::256] = torch.tensor([1e8, -1e8, 1])
     assert ordered.sum(row, reduction_ordering=order).item() == 1
@@ -161,15 +178,26 @@ def test_column_order_and_tail():
 
 @pytest.mark.parametrize("bits", [-0x80000000, 0x7F800001], ids=["negative_zero", "signaling_nan"])
 def test_single_column_leaf_preserves_bits(bits):
+    """A scalar keeps its shape and bits without calling the combiner."""
     x = torch.tensor(bits, dtype=torch.int32).view(torch.float32)
-    order = "COLUMN_FOLD_256"
+    order = ReductionOrdering.COLUMN_FOLD_256
+    combine = Mock()
     for result in (
         ordered.sum(x, reduction_ordering=order),
         ordered.reduce(x, 0, torch.add, order),
         ordered.reduce(x, 0, torch.mul, order),
-        ordered.reduce(x, -1, lambda a, b: a + b, order),
+        ordered.reduce(x, -1, combine, order),
     ):
+        assert result.shape == ()
         assert result.view(torch.int32).item() == bits
+    combine.assert_not_called()
+
+
+@pytest.mark.parametrize("axis", [-2, 1])
+def test_scalar_axis_out_of_range(axis):
+    """A scalar still rejects an invalid axis before returning its value."""
+    with pytest.raises(IndexError):
+        ordered.sum(torch.tensor(5.0), axis=axis)
 
 
 def test_unknown_order():
@@ -190,7 +218,9 @@ def test_zero_length_axis_is_rejected(shape, axis):
 def test_empty_batch_with_nonempty_axis():
     """Preserve the output shape, dtype and gradient connection when there are zero rows."""
     x = torch.empty(0, 3, requires_grad=True)
-    result = ordered.sum(x, axis=1)
+    combine = Mock()
+    result = ordered.reduce(x, 1, combine)
+    combine.assert_not_called()
     assert result.shape == (0,) and result.dtype == x.dtype
     result.sum().backward()
     assert x.grad is not None and x.grad.shape == x.shape

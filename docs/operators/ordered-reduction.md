@@ -14,11 +14,24 @@ end and `axis=None` selects all elements in logical row-major order.
 `sum` passes its arguments to `reduce` with `ordered.add`. On either backend,
 use `ordered.reduce(x, -1, ordered.mul)` for a product. The PyTorch module
 exports `torch.add` and `torch.mul` directly as `ordered.add` and `ordered.mul`.
+The strategy controls which operands are combined and in what order. The caller
+chooses the operand dtype and a binary function supported for that dtype on each
+backend. Matching results across backends requires matching arithmetic as well
+as matching input values, padding and order. For example, to count true entries,
+pass `mask.to(torch.int32)` to the PyTorch sum and `mask.to(tl.int32)` to the Triton sum.
 
-For example, to compute one product per row, choose a `ReductionOrdering`
-member on the host. Pass its `.value` as the fused kernel's `ORDER` argument
-and use the same member in the eager reference. Both results have shape
-`(rows,)` for input of shape `(rows, columns)`.
+Both reduction packages export the same `ReductionOrdering` enum alongside `ordered`.
+Omit the ordering to use the default, or pass a member explicitly.
+
+```python
+from rl_engine.reference.reduction import ReductionOrdering, ordered
+
+total = ordered.sum(x, reduction_ordering=ReductionOrdering.COLUMN_FOLD_256)
+```
+
+For one product per row, pass the same enum member to the fused kernel and the
+eager reference. Within the kernel, `ORDER` is a compile-time constant. A kernel
+can also name a fixed member directly as `triton_ordered.ReductionOrdering.COLUMN_FOLD_256`.
 
 ```python
 import torch
@@ -35,7 +48,7 @@ def row_products(tile, ORDER: tl.constexpr):
 
 
 def reference_row_products(x, member):
-    return torch_ordered.reduce(x, -1, torch.mul, reduction_ordering=member.value)
+    return torch_ordered.reduce(x, -1, torch.mul, reduction_ordering=member)
 ```
 
 Both entry points require a positive reduction-axis length. The caller handles
@@ -64,8 +77,6 @@ computes `combine_fn(combine_fn(x[0], x[256]), x[512])`. The column totals
 then merge at distances 128, 64, down to 1. Unpaired totals carry forward.
 A single input retains its exact bits, so summing `[-0.0]` returns `-0.0`.
 Padding in the caller's tile counts as input to the tree.
-Boolean addition wraps in one bit. Cast a mask to a wider integer before
-calling `sum` to count its true entries.
 
 ## Adding a strategy
 
@@ -80,9 +91,9 @@ of the same name under `rl_engine/backends/shared/triton/reduction/order/`
 and `rl_engine/reference/reduction/order/`, for example `column_fold_256.py`.
 Keep the built-in binary functions in each backend's `order/combiners.py`.
 Register each strategy in the public entry point, `reduction/ordered.py`.
-The PyTorch table uses the enum member as its key.
-The Triton table uses the member's string value and selects the function at
-compile time.
+Both backends pass `(input, axis, combine_fn)` to the strategy with the original
+tensor shape. The strategy arranges the selected axis for its own computation.
+Both tables use the enum member as the key. Triton selects the function at compile time.
 Omitting the ordering currently selects the only implemented strategy.
 Task 5 will choose the release default after comparing all strategies.
 
@@ -147,8 +158,8 @@ providers = {
 }
 bits = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
 for member in ReductionOrdering:
-    actual = providers["triton"](reduction_ordering=member.value)
-    expected = providers["pytorch"](reduction_ordering=member.value)
+    actual = providers["triton"](reduction_ordering=member)
+    expected = providers["pytorch"](reduction_ordering=member)
     if actual.dtype != x.dtype or expected.dtype != x.dtype:
         raise ValueError(f"Expected {x.dtype} output for {member.value}")
     torch.testing.assert_close(actual.view(bits), expected.view(bits), rtol=0, atol=0)

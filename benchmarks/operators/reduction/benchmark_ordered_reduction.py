@@ -66,8 +66,8 @@ def benchmark_inputs(
 
 def benchmark_cases(
     operation: str, orderings: Iterable[ReductionOrdering] = ReductionOrdering
-) -> Iterator[tuple[str, str | None]]:
-    """Yield ``(provider_name, ordering_value)`` keys for one operation.
+) -> Iterator[tuple[str, ReductionOrdering | None]]:
+    """Yield ``(provider_name, ordering_member)`` pairs for one operation.
 
     Pass an iterable of enum members to select strategies. The default
     visits all registered members and yields ``triton`` and ``pytorch`` for
@@ -85,8 +85,8 @@ def benchmark_cases(
     elif not orderings:
         raise ValueError(f"No benchmark cases for {operation!r} without a reduction ordering.")
     for order in orderings:
-        yield "triton", order.value
-        yield "pytorch", order.value
+        yield "triton", order
+        yield "pytorch", order
 
 
 def run_benchmark(
@@ -104,7 +104,7 @@ def run_benchmark(
     Map each selected provider name to a host callable in ``providers``. Bind
     the input, axis, combiner and any launch arguments in advance. Native
     baselines take no arguments. The ``triton`` and ``pytorch`` callables accept
-    the keyword ``reduction_ordering``. The ``tl.sum`` provider launches the
+    an ordering member as ``reduction_ordering``. The ``tl.sum`` provider launches the
     caller's native Triton kernel.
 
     Before timing a new workload, compare the two ordered outputs for each
@@ -135,7 +135,7 @@ def run_benchmark(
             call()
             synchronize()
             times.append((perf_counter_ns() - start) / 1000)
-        samples[provider, order] = times
+        samples[provider, order.value if order is not None else None] = times
     return samples
 
 
@@ -150,8 +150,8 @@ def measure(operation, device, warmup, repeats):
             "pytorch": partial(torch_rows, x, operation),
         }
         for order in ReductionOrdering:
-            actual = providers["triton"](reduction_ordering=order.value)
-            expected = providers["pytorch"](reduction_ordering=order.value)
+            actual = providers["triton"](reduction_ordering=order)
+            expected = providers["pytorch"](reduction_ordering=order)
             if (
                 actual.dtype != expected.dtype
                 or actual.shape != expected.shape
@@ -236,7 +236,7 @@ def main(argv: list[str] | None = None) -> None:
             "No ordered strategies are registered. Listing native baselines only.", file=sys.stderr
         )
     for provider, order in cases:
-        print(provider, order or "-")
+        print(provider, order.value if order is not None else "-")
 
 
 if __name__ == "__main__":
