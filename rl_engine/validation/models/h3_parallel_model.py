@@ -188,6 +188,23 @@ class ParallelState:
         self.trainable: Callable[[int, str], bool] | None = None
         # Keep this rank's rows between blocks (``parallel_model_execution(rows_through=True)``).
         self.rows_through = False
+        # The AdaLN index tensor last range-checked, and the table rows it was checked against.
+        self._checked_index: tuple[torch.Tensor, int] | None = None
+
+    def index_in_range(self, index: torch.Tensor, table_rows: int) -> bool:
+        """Range-check a pass's AdaLN index against a table of ``table_rows`` rows, once.
+
+        Every block of a pass (and its checkpoint recomputation) gets the same index tensor, and
+        the check is a host sync, so it runs for the first block only: ``IndexError`` as the
+        operators raise it, on every rank alike (each checks the whole index), else ``True``.
+        The tensor is kept, so another one can never pass for it."""
+
+        seen = self._checked_index
+        if seen is None or seen[0] is not index or seen[1] != table_rows:
+            if bool(((index < 0) | (index >= table_rows)).any()):
+                raise IndexError(f"index must lie in [0, {table_rows})")
+            self._checked_index = (index, table_rows)
+        return True
 
     def through(self) -> bool:
         """Whether the blocks hand this rank's rows to each other. A negative control perturbs
@@ -318,6 +335,7 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool | str, ops, state: Par
                 if state.trainable is None
                 else (lambda name, _t=state.trainable: _t(index, name))
             ),
+            index_checked=lambda table_rows: state.index_in_range(adaln_indices, table_rows),
         )
         if state.inject is not None and state.inject[0] == index and state.inject[2] == rank:
             row = state.inject[1]  # this rank holds it (check_injection)

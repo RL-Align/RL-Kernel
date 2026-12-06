@@ -331,6 +331,7 @@ def run_tp_block_rows(
     lora_scale: float = 2.0,
     trainable: Callable[[str], bool] | None = None,
     table: tuple[torch.Tensor, ...] | None = None,
+    index_checked: Callable[[int], bool] | None = None,
 ) -> torch.Tensor:
     """The block body for rows this rank already holds (what a chained model hands each block).
 
@@ -352,6 +353,10 @@ def run_tp_block_rows(
     ``table`` is this block's AdaLN table when the caller already holds it for this ``temb``
     (:func:`block_adaln_table`; a constant, it carries no gradient): the block then reads it
     instead of computing it. ``None``: the block computes it.
+
+    ``index_checked(table_rows)`` (a chained model's): whether the caller has range-checked the
+    AdaLN index against a table of ``table_rows`` rows. The two norms and the two gates then skip
+    their own check, which is a host sync each; the kernels still stop on a row outside the table.
     """
 
     par.require_rows_on_every_rank(shard)  # the chained model enters here, not through run_tp_block
@@ -369,6 +374,7 @@ def run_tp_block_rows(
 
     if table is None:
         table = block_adaln_table(weights, temb, ops, grid, shards)
+    check_range = index_checked is None or not index_checked(table[0].shape[0])
 
     cp_shard = shard if grid.cp > 1 else None  # dW sweeps every CP rank's rows
     cp_args = dict(cp_shard=cp_shard, cp_group=grid.cp_group)
@@ -416,7 +422,9 @@ def run_tp_block_rows(
             **cp_args,
         )
 
-    x = ops.norm.forward_modulated(h_res, w("norm1.weight"), table[0], table[1], idx_res)
+    x = ops.norm.forward_modulated(
+        h_res, w("norm1.weight"), table[0], table[1], idx_res, check_range=check_range
+    )
     q, k, v = proj_in(
         x,
         [
@@ -466,8 +474,10 @@ def run_tp_block_rows(
         ),
         "attn.to_out.0",
     )
-    h1 = ops.gate(h_res, o.view(1, -1, HIDDEN), table[2], idx_res)
-    x2 = ops.norm.forward_modulated(h1, w("norm2.weight"), table[3], table[4], idx_res)
+    h1 = ops.gate(h_res, o.view(1, -1, HIDDEN), table[2], idx_res, check_range=check_range)
+    x2 = ops.norm.forward_modulated(
+        h1, w("norm2.weight"), table[3], table[4], idx_res, check_range=check_range
+    )
     fused = w("ff.net.0.proj.weight")
     half = fused.shape[0] // 2
     hid, gate = proj_in(
@@ -495,7 +505,7 @@ def run_tp_block_rows(
         sharded("ff.net.2.weight", lambda: par.shard_cols(w("ff.net.2.weight"), tp, grid.tp_rank)),
         "ff.net.2",
     )
-    return ops.gate(h1, down.view(1, -1, HIDDEN), table[5], idx_res)
+    return ops.gate(h1, down.view(1, -1, HIDDEN), table[5], idx_res, check_range=check_range)
 
 
 def block_target(

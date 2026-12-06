@@ -90,8 +90,8 @@ class H3GateResidualCudaOp:
                 "rl_engine._C lacks h3_gate_residual_*; rebuild with csrc/cuda/h3/gate_residual.cu"
             )
 
-    def __call__(self, residual, y, gate, index):
-        return self.forward(residual, y, gate, index)
+    def __call__(self, residual, y, gate, index, *, check_range: bool = True):
+        return self.forward(residual, y, gate, index, check_range=check_range)
 
     def forward(self, residual, y, gate, index, *, check_range: bool = True):
         validate_h3_gate_residual(residual, y, gate, index, check_range=check_range)
