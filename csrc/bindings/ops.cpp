@@ -349,6 +349,13 @@ std::vector<torch::Tensor> k31_ep_token_ownership_map(
     torch::Tensor topk_ids,
     int64_t num_experts,
     int64_t ep_world);
+// Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
+torch::Tensor k31_det_fixed_order_reduce(
+    torch::Tensor partials,
+    c10::optional<torch::Tensor> rank_order,
+    int64_t schedule_mode);
+torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map);
+std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -1230,6 +1237,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_ep_token_ownership_map",
         &k31_ep_token_ownership_map,
         "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
+    m.def(
+        "k31_det_fixed_order_reduce",
+        &k31_det_fixed_order_reduce,
+        "Kimi-K3.1 deterministic fixed-order / schedule-variant reduction CUDA",
+        py::arg("partials"),
+        py::arg("rank_order") = py::none(),
+        py::arg("schedule_mode") = 0);
+    m.def(
+        "k31_pack_unpack_reorder",
+        &k31_pack_unpack_reorder,
+        "Kimi-K3.1 vectorized pack/unpack/batch-reorder CUDA");
+    m.def(
+        "k31_parallel_schedule_diff",
+        &k31_parallel_schedule_diff,
+        "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
