@@ -98,15 +98,17 @@ def test_tokenizer_drift(key, value):
         validate_architecture(json.loads(CONFIG), tokenizer, trust_remote_code=True)
 
 
-@pytest.mark.parametrize("new_id", ["248048", "248320"])
-def test_token_id_drift(new_id):
+def test_missing_expected_eos_id():
     tokenizer = json.loads(TOKENIZER)
-    decoder = tokenizer["added_tokens_decoder"]
-    if new_id == "248320":
-        decoder[new_id] = decoder["248044"]
-    else:
-        decoder[new_id] = decoder.pop("248046")
-    with pytest.raises(ValueError, match="added_tokens_decoder"):
+    del tokenizer["added_tokens_decoder"]["248046"]
+    with pytest.raises(ValueError, match=r"added_tokens_decoder\.248046: missing"):
+        validate_architecture(json.loads(CONFIG), tokenizer, trust_remote_code=True)
+
+
+def test_added_token_outside_vocabulary():
+    tokenizer = json.loads(TOKENIZER)
+    tokenizer["added_tokens_decoder"]["248320"] = tokenizer["added_tokens_decoder"]["248044"]
+    with pytest.raises(ValueError, match="out-of-vocabulary ID '248320'"):
         validate_architecture(json.loads(CONFIG), tokenizer, trust_remote_code=True)
 
 
@@ -140,10 +142,29 @@ def test_metadata_rejected(source, revision, config, tokenizer, trust, error):
 
 
 def test_text_output_contract():
-    validate_text_semantics(TEXT_SEMANTICS)
-    assert TEXT_SEMANTICS["lm_head_weight_shape"] == [248320, 2048]
-    assert TEXT_SEMANTICS["output"] == "raw_logits"
-    assert TEXT_SEMANTICS["indexer_budget_blocks"] == 512
+    expected = {
+        "qk_norm": True,
+        "rotary_dim": 64,
+        "indexer_budget_blocks": 512,
+        "include_current_partial_block": True,
+        "kv_cache_dtype": "fp4",
+        "kv_scale_dtype": "e4m3",
+        "kv_scale_group_size": 16,
+        "kv_quantize_after": "qk_norm_and_rope",
+        "hc_sublayers": ["attention", "moe"],
+        "router": "softmax",
+        "num_shared_experts": 1,
+        "shared_expert_gate": "sigmoid",
+        "expert_activation": "swiglu",
+        "lm_head_weight_shape": [248320, 2048],
+        "lm_head_tied": False,
+        "output": "raw_logits",
+        "logits_last_dim": 248320,
+        "selected_token_logprob": "gather_log_softmax_over_vocab",
+        "output_pipeline": ["hc_reduce", "final_rms_norm", "lm_head"],
+    }
+    assert TEXT_SEMANTICS == expected
+    validate_text_semantics(expected)
 
 
 @pytest.mark.parametrize(

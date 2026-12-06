@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from hashlib import sha256
-
+from typing import Any
 
 MODEL_ID = "Qwen/Qwen4-35B-A3B"
 REVISIONS = {
@@ -18,7 +18,7 @@ CONFIG_SHA256 = "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1b
 TOKENIZER_SHA256 = "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
 
 LAYER_TYPES = ("linear_attention", "linear_attention", "linear_attention", "full_attention") * 10
-OFFICIAL_FINGERPRINT = {
+OFFICIAL_FINGERPRINT: dict[str, Any] = {
     "model_type": "qwen4_moe_text",
     "hidden_size": 2048,
     "num_hidden_layers": 40,
@@ -74,14 +74,14 @@ OFFICIAL_FINGERPRINT = {
 }
 
 # Optional profiles describe the checkpoint; neither participates in the text-only pass.
-MTP_PROFILE = {
+MTP_PROFILE: dict[str, Any] = {
     "num_hidden_layers": 1,
     "hybrid": True,
     "layer_types": ["full_attention"],
     "rope_theta": 10000000,
     "mtp_use_hidden_state_from_layer": None,
 }
-VISION_PROFILE = {
+VISION_PROFILE: dict[str, Any] = {
     "model_type": "qwen4_moe_vision",
     "depth": 27,
     "hidden_size": 1152,
@@ -97,7 +97,7 @@ VISION_PROFILE = {
 }
 
 # RFC #923 §2 semantics that a text runtime must preserve. These are not HF config keys.
-TEXT_SEMANTICS = {
+TEXT_SEMANTICS: dict[str, Any] = {
     "qk_norm": True,
     "rotary_dim": 64,
     "indexer_budget_blocks": 512,
@@ -118,7 +118,7 @@ TEXT_SEMANTICS = {
     "selected_token_logprob": "gather_log_softmax_over_vocab",
     "output_pipeline": ["hc_reduce", "final_rms_norm", "lm_head"],
 }
-TOKENIZER_FINGERPRINT = {
+TOKENIZER_FINGERPRINT: dict[str, Any] = {
     "tokenizer_class": "Qwen4Tokenizer",
     "auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]},
     "model_max_length": 1048576,
@@ -131,7 +131,7 @@ TOKENIZER_FINGERPRINT = {
 }
 
 
-def _check(actual: object, expected: object, path: str) -> None:
+def _check(actual: Any, expected: Any, path: str) -> None:
     """Match required JSON fields, including types, explicit nulls and array order."""
     if type(actual) is not type(expected):
         raise ValueError(f"{path}: expected {type(expected).__name__}, got {type(actual).__name__}")
@@ -178,8 +178,9 @@ def validate_architecture(config: dict, tokenizer: dict, *, trust_remote_code: b
         "config.text_config",
     )
     _check(tokenizer, TOKENIZER_FINGERPRINT, "tokenizer")
+    vocab_size = OFFICIAL_FINGERPRINT["vocab_size"]
     for token_id in tokenizer["added_tokens_decoder"]:
-        if not token_id.isascii() or not token_id.isdecimal() or int(token_id) >= 248320:
+        if not token_id.isascii() or not token_id.isdecimal() or int(token_id) >= vocab_size:
             raise ValueError(f"tokenizer.added_tokens_decoder: out-of-vocabulary ID {token_id!r}")
 
 
