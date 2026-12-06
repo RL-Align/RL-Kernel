@@ -327,6 +327,7 @@ def main() -> int:
             if ref is not None:
                 xg, tg, dg = model.make_tokens(0, total)
                 r1 = ref.forward(xg, tg, token_base=0, dout=dg, diag=True)
+                assert r1.dx is not None and r1.lat_fp32 is not None
                 case["vs_ep1"] = [
                     bitwise_report("out", out_a, r1.out.cpu()),
                     bitwise_report("logp", logp_a, r1.logp.cpu()),
@@ -337,6 +338,7 @@ def main() -> int:
                 case["trace_vs_ep1"] = validate_ep_traces(traces, r1.ids16.cpu(), own)
                 # R3 across EP sizes: EP = R recorded ids replayed at EP = 1
                 r1r = ref.forward(xg, tg, token_base=0, dout=dg, replay_ids=ids_a.to(dev))
+                assert r1r.dx is not None
                 case["r3_replay_ep_to_ep1"] = [
                     bitwise_report("out", r1r.out.cpu(), out_a),
                     bitwise_report("logp", r1r.logp.cpu(), logp_a),

@@ -237,7 +237,7 @@ def _worker(rank: int, world: int, port: int, queue) -> None:
             )
             xg, tg, dg = ref.make_tokens(0, sum(counts))
             r1 = ref.forward(xg, tg, token_base=0, dout=dg)
-            out = {
+            out: dict[str, object] = {
                 k: _same(torch.cat([p[k] for p in parts]), getattr(r1, k).cpu())
                 for k in ("out", "logp", "dx", "ids16")
             }
