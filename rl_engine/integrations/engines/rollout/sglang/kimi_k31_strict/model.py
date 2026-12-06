@@ -13,9 +13,10 @@ Miles' flags and is bitwise neutral).
 scheduling, paging, the KDA convolution, the state-slot allocator and sampling;
 the seams of ``seams.py`` run the RL-Kernel operators on SGLang's tensors.
 
-``noop_control``: the same seams are installed but keep calling SGLang's ops: a
-negative control whose ledger looks bound but whose outputs are native. The
-offline recompute must reject it.
+``noop_control``: the same seams are installed but keep calling SGLang's ops while
+reporting strict dispatch and the strict implementation IDs: a counterfeit binding
+whose ledger passes but whose outputs are native. The offline recompute must reject
+it (its readback ``plugin.mode`` still says ``noop_control``).
 """
 
 from __future__ import annotations
@@ -91,7 +92,8 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         device = torch.device("cuda", torch.cuda.current_device())
         ledger = DispatchLedger(self.rlk_seams, device)
         for seam in self.rlk_seams:
-            ledger.impl_ids[seam] = IMPL_IDS[seam][impl] if self.rlk_mode == "strict" else "native"
+            # noop_control claims the strict IDs too (see SeamContext.path)
+            ledger.impl_ids[seam] = IMPL_IDS[seam][impl]
         capture = SeamCapture(os.environ.get(env.SGLANG_CAPTURE_DIR), env.capture_limit())
         self.rlk_ctx = SeamContext(self.rlk_mode, impl, ledger, capture)
         self._rlk_readback_dir = os.environ.get(env.READBACK_DIR)

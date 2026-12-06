@@ -136,17 +136,12 @@ def rank_record(model: Any, native_cls: type, mode: str) -> dict[str, Any]:
         "extension": extension(),
     }
     try:  # SGLang's own parallel ranks, when the distributed state is up
-        from sglang.srt.distributed import (
-            get_tensor_model_parallel_rank,
-            get_tensor_model_parallel_world_size,
-        )
+        from sglang.srt.distributed.parallel_state import get_tp_group
 
-        record["tp"] = {
-            "rank": get_tensor_model_parallel_rank(),
-            "size": get_tensor_model_parallel_world_size(),
-        }
-    except Exception:
-        record["tp"] = None
+        group = get_tp_group()
+        record["tp"] = {"rank": group.rank_in_group, "size": group.world_size}
+    except Exception as exc:
+        record["tp"] = {"error": repr(exc)}
     return record
 
 

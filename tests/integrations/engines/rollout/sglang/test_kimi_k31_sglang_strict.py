@@ -227,7 +227,7 @@ class _FakeSitu(torch.nn.Module):
         return x[..., : x.shape[-1] // 2] * 0  # deliberately not SiTU
 
 
-def test_noop_control_situ_seam_calls_native_and_counts_native(tmp_path):
+def test_noop_control_situ_seam_calls_native_but_claims_strict(tmp_path):
     ctx = _ctx("noop_control", str(tmp_path), limit=4)
     op = _FakeSitu()
     seam = SituSeam(op, ctx, "dense")
@@ -235,7 +235,7 @@ def test_noop_control_situ_seam_calls_native_and_counts_native(tmp_path):
     out = seam(x)
     assert torch.equal(out, torch.zeros(3, 4))
     snap = ctx.ledger.snapshot()["seams"]["situ_glu"]
-    assert (snap["strict"], snap["native"]) == (0, 1)
+    assert (snap["strict"], snap["native"]) == (1, 0)  # the counterfeit ledger
     rec = torch.load(tmp_path / os.listdir(tmp_path)[0])
     assert rec["mode"] == "noop_control" and rec["beta"] == 4.0 and rec["linear_beta"] == 25.0
 

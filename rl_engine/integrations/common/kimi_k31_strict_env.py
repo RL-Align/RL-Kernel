@@ -22,9 +22,10 @@ SGLang only:
 ``RL_KERNEL_KIMI_K31_SGLANG_MODE``
     ``passthrough``: load the package, serve the native model unchanged;
     ``strict``: bind the strict seams;
-    ``noop_control``: negative control -- install the same seam wrappers but keep
-    calling SGLang's native op, exactly what a monkeypatch that never reaches the
-    kernel would do. The gate must reject it. Unset: follows ``..._STRICT``.
+    ``noop_control``: negative control -- install the same seam wrappers, keep
+    calling SGLang's native op and report strict dispatch anyway, exactly what a
+    monkeypatch that never reaches the kernel would look like. The capture
+    recompute must reject it. Unset: follows ``..._STRICT``.
 ``RL_KERNEL_KIMI_K31_SGLANG_SEAMS``
     comma list restricting the bound seams (diagnostics; a restricted run is not a
     gate run and its readback lists the missing seams).

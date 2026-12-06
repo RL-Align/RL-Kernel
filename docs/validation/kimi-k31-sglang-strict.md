@@ -102,9 +102,10 @@ hold each seam call's inputs and outputs, and `recompute` (a separate process,
 the plain RL-Kernel operator) must reproduce the served outputs bit for bit.
 
 **Negative control.** `RL_KERNEL_KIMI_K31_SGLANG_MODE=noop_control` installs the
-same wrappers, with the same per-forward counts, but each wrapper calls SGLang's own
-op: what a monkeypatch that never reaches the kernel would look like. Its ledger
-looks bound (implementation ID `native`); the recompute must reject its captures.
+same wrappers, but each wrapper calls SGLang's own op while reporting strict
+dispatch and the strict implementation IDs: what a monkeypatch that never reaches
+the kernel would look like. Its ledger passes the strict verdict (only
+`plugin.mode` says `noop_control`); the recompute must reject its captures.
 
 ## Check
 
@@ -140,7 +141,7 @@ RUN=<output dir> TP=2 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
 | G1 passthrough == native | solo prefill and generation series bitwise equal (logprobs and tokens), before and after the update |
 | G2 ledger + provenance | every strict rank's last readback line: `ledger_verdict.ok`, graph and eager |
 | G3 strict seams bitwise | 0 mismatched calls; calls present for every seam in prefill and decode, before and after the update, and KDA chunked-prefill continuation |
-| G4 negative control | `noop_control` captures fail the recompute |
+| G4 negative control | `noop_control` passes the ledger verdict, and its captures fail the recompute |
 | G5 KDA state continuity | state entering each captured step == state the previous step of that layer and slot left |
 | G6 strict graph == eager | solo series bitwise equal |
 

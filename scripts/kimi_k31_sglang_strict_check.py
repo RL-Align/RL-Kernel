@@ -625,6 +625,14 @@ def cmd_recompute(a: argparse.Namespace) -> None:
 
 
 # ------------------------------------------------------------------------------- gate
+def ledger_verdict(snapshot: dict, mode: str) -> dict:
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.dispatch import (
+        ledger_verdict as verdict,
+    )
+
+    return verdict(snapshot, mode)
+
+
 def _last_readback(directory: str) -> dict[str, dict]:
     lines = {}
     for path in sorted(glob.glob(os.path.join(directory, "sglang-gpu*.jsonl"))):
@@ -711,8 +719,11 @@ def cmd_gate(a: argparse.Namespace) -> None:
             s: sum(g["mismatched_calls"] for g in x.values())
             for s, x in rec_noop["per_seam"].items()
         }
+        # the counterfeit passes the self-reported ledger check; the recompute must not
+        noop_verdicts = [ledger_verdict(x["ledger"], "strict") for x in rb_noop.values()]
         gates["G4_noop_control_detected"] = {
             "ok": rec_noop["mismatched_calls"] > 0,
+            "ledger_verdict_as_strict": noop_verdicts,
             "mismatched_calls_per_seam": per,
             "calls": rec_noop["calls"],
             "ledger_looked_bound": [x["ledger"] for x in rb_noop.values()],

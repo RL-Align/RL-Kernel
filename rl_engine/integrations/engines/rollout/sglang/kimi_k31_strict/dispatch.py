@@ -18,9 +18,10 @@ RL-Kernel operator (``seams.py``). The ledger keeps, per process:
 The ledger is self-reported by the wrappers. The decisive evidence is
 independent: with ``RL_KERNEL_KIMI_K31_SGLANG_CAPTURE_DIR`` each seam call saves
 its input and output, and the offline recompute (another process, the plain
-RL-Kernel operator) must reproduce the served output bit for bit and must differ
-from SGLang's native op on the same input. A wrapper that never reaches the
-kernel (``noop_control``) fails that check whatever its counters say.
+RL-Kernel operator) must reproduce the served output bit for bit. A wrapper that
+never reaches the kernel fails that check whatever its counters say: the
+``noop_control`` mode is exactly such a wrapper, with counters that claim strict
+dispatch.
 """
 
 from __future__ import annotations

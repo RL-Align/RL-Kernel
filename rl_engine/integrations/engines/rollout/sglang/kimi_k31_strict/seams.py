@@ -98,7 +98,13 @@ class SeamContext:
         return f"{_forward_kind(self.forward_batch)}-w{self.weight_version}"
 
     def path(self) -> str:
-        return "strict" if self.strict else "native"
+        """Ledger path a wrapper reports.
+
+        ``noop_control`` reports ``strict`` although it ran SGLang's op: it is the
+        counterfeit a patch that never reaches the kernel would produce, so its
+        ledger passes and only the independent recompute can reject it.
+        """
+        return "strict"
 
 
 # ---------------------------------------------------------------------------- SiTU-GLU
