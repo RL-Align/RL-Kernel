@@ -25,6 +25,7 @@ import argparse
 import collections
 import hashlib
 import json
+import math
 import pathlib
 import re
 import struct
@@ -42,6 +43,28 @@ SHA256_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB streaming hash chunks
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+# Official Safetensors dtype bit-widths (https://github.com/huggingface/safetensors)
+_SAFETENSORS_DTYPE_BITS: dict[str, int] = {
+    "BOOL": 8,
+    "F4": 4,
+    "F6_E2M3": 6,
+    "F6_E3M2": 6,
+    "U8": 8,
+    "I8": 8,
+    "F8_E5M2": 8,
+    "F8_E4M3": 8,
+    "I16": 16,
+    "U16": 16,
+    "F16": 16,
+    "BF16": 16,
+    "I32": 32,
+    "U32": 32,
+    "F32": 32,
+    "C64": 64,
+    "I64": 64,
+    "U64": 64,
+    "F64": 64,
+}
 _PACKAGE_DIR = pathlib.Path(__file__).resolve().parent
 _DEFAULT_MANIFEST_PATH = _PACKAGE_DIR / "checkpoint_manifest.json"
 
@@ -675,6 +698,12 @@ def validate_commit_sha(
 
 def compute_file_sha256(path: pathlib.Path, *, chunk_bytes: int = SHA256_CHUNK_BYTES) -> str:
     """Compute SHA-256 hex digest of a file using fixed-size streaming reads."""
+    if not _is_strict_int(chunk_bytes) or chunk_bytes <= 0:
+        raise CheckpointIdentityError(
+            "invalid_argument",
+            f"chunk_bytes must be a positive integer, got {chunk_bytes!r}.",
+            details={"chunk_bytes": chunk_bytes},
+        )
     digest = hashlib.sha256()
     with pathlib.Path(path).open("rb") as fh:
         while True:
@@ -794,11 +823,11 @@ def parse_safetensors_header(
         dtype = entry.get("dtype")
         shape = entry.get("shape")
         offsets = entry.get("data_offsets")
-        if not isinstance(dtype, str) or not dtype:
+        if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPE_BITS:
             raise CheckpointIdentityError(
                 "safetensors_invalid_header",
-                f"Tensor {key!r} in {p} has invalid dtype {dtype!r}.",
-                details={"path": str(p), "tensor": key},
+                f"Tensor {key!r} in {p} has unsupported or invalid dtype {dtype!r}.",
+                details={"path": str(p), "tensor": key, "dtype": dtype},
             )
         if not isinstance(shape, list) or not all(_is_strict_int(d) and d >= 0 for d in shape):
             raise CheckpointIdentityError(
@@ -831,6 +860,23 @@ def parse_safetensors_header(
                     "payload_size": payload_size,
                     "file_size": file_size,
                     "header_len": header_len,
+                },
+            )
+        total_bits = math.prod(shape) * _SAFETENSORS_DTYPE_BITS[dtype]
+        if total_bits % 8 != 0 or (end - begin) != total_bits // 8:
+            raise CheckpointIdentityError(
+                "safetensors_size_mismatch",
+                f"Tensor {key!r} in {p} has dtype={dtype} shape={shape} requiring "
+                f"{total_bits} bits, but data_offsets [{begin}, {end}] spans "
+                f"{end - begin} bytes.",
+                details={
+                    "path": str(p),
+                    "tensor": key,
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [begin, end],
+                    "expected_bits": total_bits,
+                    "actual_bytes": end - begin,
                 },
             )
         tensors[key] = entry
@@ -1055,6 +1101,26 @@ def _verify_index_file(
     return dict(shard_to_tensors), summary
 
 
+def _resolve_declared_identity(
+    repo_id: str | None,
+    commit_sha: str | None,
+    manifest: CheckpointIdentityManifest,
+) -> dict[str, dict[str, Any]]:
+    declared_identity: dict[str, dict[str, Any]] = {}
+    if repo_id is not None:
+        validate_repo_id(repo_id, manifest)
+        declared_identity["repo_id"] = {"value": repo_id, "status": "matched"}
+    else:
+        declared_identity["repo_id"] = {"value": None, "status": "not_provided"}
+
+    if commit_sha is not None:
+        validate_commit_sha(commit_sha, manifest)
+        declared_identity["commit_sha"] = {"value": commit_sha, "status": "matched"}
+    else:
+        declared_identity["commit_sha"] = {"value": None, "status": "not_provided"}
+    return declared_identity
+
+
 def verify_checkpoint_dir(
     checkpoint_dir: pathlib.Path,
     *,
@@ -1082,18 +1148,7 @@ def verify_checkpoint_dir(
             "cryptographically verify every shard SHA-256.",
         )
 
-    declared_identity: dict[str, dict[str, Any]] = {}
-    if repo_id is not None:
-        validate_repo_id(repo_id, m)
-        declared_identity["repo_id"] = {"value": repo_id, "status": "matched"}
-    else:
-        declared_identity["repo_id"] = {"value": None, "status": "not_provided"}
-
-    if commit_sha is not None:
-        validate_commit_sha(commit_sha, m)
-        declared_identity["commit_sha"] = {"value": commit_sha, "status": "matched"}
-    else:
-        declared_identity["commit_sha"] = {"value": None, "status": "not_provided"}
+    declared_identity = _resolve_declared_identity(repo_id, commit_sha, m)
 
     root = pathlib.Path(checkpoint_dir)
     if not root.is_dir():
@@ -1415,12 +1470,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Offline JSON snapshot of paginated HF tree API entries to verify per-path.",
     )
     parser.add_argument(
-        "--manifest",
-        type=pathlib.Path,
-        default=None,
-        help="Optional override path to checkpoint_manifest.json.",
-    )
-    parser.add_argument(
         "--out",
         type=pathlib.Path,
         default=None,
@@ -1437,7 +1486,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
-    manifest = load_pinned_manifest(args.manifest)
+    # Production CLI trusts ONLY the packaged official Kimi-K3.1-Pro manifest.
+    manifest = load_pinned_manifest()
 
     if args.print_manifest_digest:
         print(compute_manifest_digest(manifest))
@@ -1445,6 +1495,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.checkpoint_dir is None and not args.verify_hf_tree and args.hf_tree_json is None:
         parser.error("Provide --checkpoint-dir, --verify-hf-tree, or --hf-tree-json.")
+
+    # Validate declared repo_id / commit_sha upfront for ALL CLI modes (including hf_tree_only).
+    declared_identity = _resolve_declared_identity(args.repo_id, args.commit_sha, manifest)
 
     hf_tree_audit: dict[str, Any] | None = None
     if args.hf_tree_json is not None:
@@ -1478,6 +1531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "repo_id": manifest.repo_id,
                 "commit_sha": manifest.commit_sha,
             },
+            "declared_identity": declared_identity,
             "hf_tree_audit": hf_tree_audit,
         }
 

@@ -20,6 +20,9 @@ from rl_engine.models.kimi_k31 import (
     MANIFEST_SCHEMA_VERSION,
     CheckpointIdentityError,
     CheckpointIdentityManifest,
+)
+from rl_engine.models.kimi_k31 import checkpoint_identity as ci_mod
+from rl_engine.models.kimi_k31 import (
     compute_file_sha256,
     compute_manifest_digest,
     load_pinned_manifest,
@@ -610,12 +613,65 @@ def test_fail_closed_on_missing_required_extra_shard_and_size_mismatch(
     assert exc_names.value.reason_code == "shard_tensor_names_mismatch"
 
 
-def test_cli_end_to_end_offline(tmp_path: pathlib.Path) -> None:
+def test_safetensors_header_checks_dtype_shape_byte_length(tmp_path: pathlib.Path) -> None:
+    # (a) Change a BF16 [2, 2] tensor shape to [3, 2] (needs 12 bytes) while keeping the
+    #     exact same 8-byte data_offsets and identical total file size -> MUST fail closed!
+    ckpt, manifest, _ = _build_synthetic_checkpoint(tmp_path)
+    shard_path = ckpt / "model-00001-of-000002.safetensors"
+    orig_bytes = shard_path.read_bytes()
+    mutated = orig_bytes.replace(b'"shape":[2,2]', b'"shape":[3,2]', 1)
+    assert mutated != orig_bytes
+    assert len(mutated) == len(orig_bytes)
+    shard_path.write_bytes(mutated)
+
+    with pytest.raises(CheckpointIdentityError) as exc_hdr:
+        parse_safetensors_header(shard_path)
+    assert exc_hdr.value.reason_code == "safetensors_size_mismatch"
+
+    # Even fast structure-only partial_shards (verify_sha256=False) MUST fail closed!
+    with pytest.raises(CheckpointIdentityError) as exc_fast:
+        verify_checkpoint_dir(ckpt, mode="partial_shards", verify_sha256=False, manifest=manifest)
+    assert exc_fast.value.reason_code == "safetensors_size_mismatch"
+
+    # (b) Unknown dtype fails closed
+    bad_dtype = tmp_path / "bad_dtype.safetensors"
+    hdr = json.dumps(
+        {"t": {"dtype": "BOGUS_DTYPE", "shape": [2], "data_offsets": [0, 4]}},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    bad_dtype.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 4)
+    with pytest.raises(CheckpointIdentityError) as exc_dtype:
+        parse_safetensors_header(bad_dtype)
+    assert exc_dtype.value.reason_code == "safetensors_invalid_header"
+
+
+@pytest.mark.parametrize("bad_chunk_bytes", [0, -1, -1024, False, True])
+def test_compute_file_sha256_rejects_invalid_chunk_bytes(
+    tmp_path: pathlib.Path, bad_chunk_bytes: Any
+) -> None:
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"non-empty-payload")
+    with pytest.raises(CheckpointIdentityError) as exc_info:
+        compute_file_sha256(sample, chunk_bytes=bad_chunk_bytes)
+    assert exc_info.value.reason_code == "invalid_argument"
+
+
+def test_cli_end_to_end_offline_and_rejects_manifest_override(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ckpt, manifest, tree_entries = _build_synthetic_checkpoint(tmp_path)
     manifest_file = tmp_path / "synthetic_manifest.json"
     tree_file = tmp_path / "tree.json"
     out_file = tmp_path / "report.json"
     tree_file.write_text(json.dumps(tree_entries), encoding="utf-8")
+
+    # Production CLI MUST reject --manifest override so synthetic fixtures cannot forge official IDs
+    with pytest.raises(SystemExit) as exc_arg:
+        cli_main(["--manifest", str(manifest_file), "--print-manifest-digest"])
+    assert exc_arg.value.code == 2
+
+    # Fixture injection stays strictly in the test layer via monkeypatch
+    monkeypatch.setattr(ci_mod, "load_pinned_manifest", lambda *_a, **_kw: manifest)
 
     rc = cli_main(
         [
@@ -627,8 +683,6 @@ def test_cli_end_to_end_offline(tmp_path: pathlib.Path) -> None:
             CANONICAL_REPO_ID,
             "--commit-sha",
             CANONICAL_COMMIT_SHA,
-            "--manifest",
-            str(manifest_file),
             "--hf-tree-json",
             str(tree_file),
             "--out",
@@ -643,6 +697,46 @@ def test_cli_end_to_end_offline(tmp_path: pathlib.Path) -> None:
     assert report["hf_tree_audit"]["shards_matched"] == 2
     assert report["manifest_digest"] == compute_manifest_digest(manifest)
     assert compute_file_sha256(out_file) == hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def test_cli_hf_tree_only_validates_declared_identity(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, manifest, tree_entries = _build_synthetic_checkpoint(tmp_path)
+    tree_file = tmp_path / "tree.json"
+    out_file = tmp_path / "tree_report.json"
+    tree_file.write_text(json.dumps(tree_entries), encoding="utf-8")
+    monkeypatch.setattr(ci_mod, "load_pinned_manifest", lambda *_a, **_kw: manifest)
+
+    # Wrong Miles alias MUST fail closed even in hf_tree_only mode
+    with pytest.raises(CheckpointIdentityError) as exc_alias:
+        cli_main(["--hf-tree-json", str(tree_file), "--repo-id", "moonshotai/Kimi-K3.1"])
+    assert exc_alias.value.reason_code == "rejected_repo_alias"
+
+    # Wrong commit SHA MUST fail closed even in hf_tree_only mode
+    with pytest.raises(CheckpointIdentityError) as exc_commit:
+        cli_main(["--hf-tree-json", str(tree_file), "--commit-sha", "0" * 40])
+    assert exc_commit.value.reason_code == "commit_sha_mismatch"
+
+    # Valid partial declaration (repo_id only) passes and records per-field declared_identity
+    rc = cli_main(
+        [
+            "--hf-tree-json",
+            str(tree_file),
+            "--repo-id",
+            CANONICAL_REPO_ID,
+            "--out",
+            str(out_file),
+        ]
+    )
+    assert rc == 0
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["mode"] == "hf_tree_only"
+    assert report["declared_identity"] == {
+        "repo_id": {"value": CANONICAL_REPO_ID, "status": "matched"},
+        "commit_sha": {"value": None, "status": "not_provided"},
+    }
+    assert report["hf_tree_audit"]["shards_matched"] == 2
 
 
 # ---------------------------------------------------------------------------
