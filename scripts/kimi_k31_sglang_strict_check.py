@@ -269,8 +269,68 @@ def run_many(fn, args: list, workers: int) -> list:
         return list(ex.map(lambda x: fn(*x), args))
 
 
+def _rand(shape, seed: int, lo: float, hi: float, dtype):
+    import torch
+
+    g = torch.Generator().manual_seed(seed)
+    return (torch.rand(shape, generator=g, dtype=torch.float64) * (hi - lo) + lo).to(dtype)
+
+
+def fixture_init_tensors(layers: int) -> list[tuple[str, Any]]:
+    """The first load every server receives (weights version 1), identical in every mode.
+
+    SGLang's dummy loader draws every parameter from U(-1e-3, 1e-3), norm weights
+    included, which leaves each logprob within ~1e-5 of -log(vocab): outputs would
+    not react to the layers. Setting every norm weight to 1 (biases 0) makes them
+    react. The DSA indexer weights ride along because SGLang's K3.1 ``load_weights``
+    requires all of them in the first ``load_weights`` call.
+    """
+    import torch
+
+    from rl_engine.models.kimi_k31.config import load_release_config_dict
+
+    text = load_release_config_dict()["text_config"]
+    hidden = text["hidden_size"]
+    dsa = text["dsa_config"]
+    idx_heads, idx_dim = dsa["index_num_heads"], dsa["index_head_dim"]
+    lin = text["linear_attn_config"]
+    bf16, fp32 = torch.bfloat16, torch.float32
+    out: list[tuple[str, Any]] = []
+    root = "language_model.model"
+    for i in range(layers):
+        layer = f"{root}.layers.{i}"
+        names = ["input_layernorm", "post_attention_layernorm", "mlp_res_norm",
+                 "self_attention_res_norm"]  # fmt: skip
+        out += [(f"{layer}.{n}.weight", torch.ones(hidden, dtype=bf16)) for n in names]
+        if i + 1 in dsa["dsa_layers"]:
+            att = f"{layer}.self_attn"
+            out += [
+                (f"{att}.q_a_layernorm.weight", torch.ones(text["q_lora_rank"], dtype=bf16)),
+                (f"{att}.kv_a_layernorm.weight", torch.ones(text["kv_lora_rank"], dtype=bf16)),
+                (f"{att}.indexer.k_norm.weight", torch.ones(idx_dim, dtype=fp32)),
+                (f"{att}.indexer.k_norm.bias", torch.zeros(idx_dim, dtype=fp32)),
+                (f"{att}.indexer.wq_b.weight",
+                 _rand((idx_heads * idx_dim, text["q_lora_rank"]), 100 + i, -1e-3, 1e-3, bf16)),
+                (f"{att}.indexer.wk.weight", _rand((idx_dim, hidden), 200 + i, -1e-3, 1e-3, bf16)),
+                (f"{att}.indexer.weights_proj.weight",
+                 _rand((idx_heads, hidden), 300 + i, -1e-3, 1e-3, bf16)),
+            ]  # fmt: skip
+        else:
+            out.append(
+                (f"{layer}.self_attn.o_norm.weight", torch.ones(lin["head_dim"], dtype=bf16))
+            )
+        if i >= text["first_k_dense_replace"]:
+            out.append((
+                f"{layer}.block_sparse_moe.routed_expert_norm.weight",
+                torch.ones(text["routed_expert_hidden_size"], dtype=bf16),
+            ))  # fmt: skip
+    out += [(f"{root}.norm.weight", torch.ones(hidden, dtype=bf16)),
+            (f"{root}.output_attn_res_norm.weight", torch.ones(hidden, dtype=bf16))]  # fmt: skip
+    return out
+
+
 def update_tensors() -> list[tuple[str, Any]]:
-    """Deterministic replacement values (same bits in every run, every mode)."""
+    """The online update under test (weights version 2): same bits in every run and mode."""
     import torch
 
     from rl_engine.models.kimi_k31.config import load_release_config_dict
@@ -282,42 +342,17 @@ def update_tensors() -> list[tuple[str, Any]]:
     head_dim = text["linear_attn_config"]["head_dim"]
     moe = f"language_model.model.layers.{UPDATE_LAYER_MOE}.block_sparse_moe"
     kda = f"language_model.model.layers.{UPDATE_LAYER_KDA}.self_attn"
-
-    def rand(shape, seed, lo, hi, dtype):
-        g = torch.Generator().manual_seed(seed)
-        return (torch.rand(shape, generator=g, dtype=torch.float64) * (hi - lo) + lo).to(dtype)
-
-    dsa = text["dsa_config"]
-    idx_heads, idx_dim = dsa["index_num_heads"], dsa["index_head_dim"]
-    first_dsa = min(dsa["dsa_layers"]) - 1  # 1-based in the config
-    indexer = f"language_model.model.layers.{first_dsa}.self_attn.indexer"
     bf16, fp32 = torch.bfloat16, torch.float32
-    # SGLang's K3.1 load_weights requires every DSA indexer weight in the first
-    # load_weights call (a dummy-loaded fixture never had one): re-send them with
-    # dummy-like values
-    indexer_tensors = [
-        (
-            f"{indexer}.wq_b.weight",
-            rand((idx_heads * idx_dim, text["q_lora_rank"]), 16, -1e-3, 1e-3, bf16),
-        ),  # fmt: skip
-        (f"{indexer}.wk.weight", rand((idx_dim, hidden), 17, -1e-3, 1e-3, bf16)),
-        (f"{indexer}.weights_proj.weight", rand((idx_heads, hidden), 18, -1e-3, 1e-3, bf16)),
-        (f"{indexer}.k_norm.weight", rand((idx_dim,), 19, -1e-3, 1e-3, fp32)),
-        (f"{indexer}.k_norm.bias", rand((idx_dim,), 20, -1e-3, 1e-3, fp32)),
-    ]
-    return indexer_tensors + [
-        (f"{moe}.gate.weight", rand((experts, hidden), 11, -0.05, 0.05, torch.bfloat16)),
-        (
-            f"{moe}.shared_experts.gate_proj.weight",
-            rand((shared, hidden), 12, -0.02, 0.02, torch.bfloat16),
-        ),  # fmt: skip
-        (f"{moe}.gate.e_score_correction_bias", rand((experts,), 13, -0.01, 0.01, torch.float32)),
-        (f"{kda}.A_log", rand((heads,), 14, -0.5, 0.5, torch.float32)),
-        (f"{kda}.dt_bias", rand((heads * head_dim,), 15, -0.5, 0.5, torch.float32)),
+    return [
+        (f"{moe}.gate.weight", _rand((experts, hidden), 11, -0.05, 0.05, bf16)),
+        (f"{moe}.shared_experts.gate_proj.weight", _rand((shared, hidden), 12, -0.02, 0.02, bf16)),
+        (f"{moe}.gate.e_score_correction_bias", _rand((experts,), 13, -0.01, 0.01, fp32)),
+        (f"{kda}.A_log", _rand((heads,), 14, -0.5, 0.5, fp32)),
+        (f"{kda}.dt_bias", _rand((heads * head_dim,), 15, -0.5, 0.5, fp32)),
     ]
 
 
-def weight_update(server: Server, tp: int) -> dict:
+def weight_update(server: Server, tp: int, named: list[tuple[str, Any]]) -> dict:
     """The Miles weight-update session with one ``flattened_bucket`` (mixed dtypes)."""
     import torch
     from sglang.srt.utils import MultiprocessingSerializer
@@ -327,7 +362,6 @@ def weight_update(server: Server, tp: int) -> dict:
     except ImportError:  # older layout
         from sglang.srt.model_executor.model_runner import FlattenedTensorBucket
 
-    named = update_tensors()
     results = [server.post("/pause_generation", {"mode": "retract"})]
     results.append(server.get("/flush_cache"))
     results.append(server.post("/begin_weight_update", {"selector": "all", "sync_base": True}))
@@ -384,6 +418,7 @@ def cmd_probe(a: argparse.Namespace) -> None:
             timing[key + suffix] = time.time() - t0
 
     try:
+        res["fixture_init"] = weight_update(server, a.tp, fixture_init_tensors(a.layers))
         block("")
         if a.tput:
             short = ps[:16]
@@ -401,7 +436,7 @@ def cmd_probe(a: argparse.Namespace) -> None:
                 "tokens_per_s": ntok / dt,
             }
         if a.update:
-            res["weight_update"] = weight_update(server, a.tp)
+            res["weight_update"] = weight_update(server, a.tp, update_tensors())
             block("_upd")
     finally:
         server.close()
@@ -594,7 +629,7 @@ def cmd_recompute(a: argparse.Namespace) -> None:
         modes.add(rec["mode"])
         seam = rec["seam"]
         kind = rec["kind"]
-        group = kind.split("-")[0] + ("-w0" if kind.split("-")[1] == "w0" else "-wN")
+        group = "-".join(kind.split("-")[:2])  # forward kind + weights version
         row = RECOMPUTE[seam](rec)
         agg = summary[seam][group]
         agg["calls"] = agg.get("calls", 0) + 1
@@ -700,9 +735,10 @@ def cmd_gate(a: argparse.Namespace) -> None:
     }
     if rec_strict:
         groups = {f"{s}/{g}": v for s, x in rec_strict["per_seam"].items() for g, v in x.items()}
+        # w1 = the fixture-init load, w2 = after the online update under test
         needed = [f"{s}/{k}-{w}" for s in ("kda", "router_top16", "situ_glu")
-                  for k in ("prefill", "decode") for w in ("w0", "wN")]  # fmt: skip
-        needed += ["kda/extend_cached-w0"]
+                  for k in ("prefill", "decode") for w in ("w1", "w2")]  # fmt: skip
+        needed += ["kda/extend_cached-w1"]
         gates["G3_strict_seams_bitwise"] = {
             "ok": rec_strict["mismatched_calls"] == 0
             and all(groups.get(n, {}).get("calls", 0) > 0 for n in needed),
@@ -733,6 +769,14 @@ def cmd_gate(a: argparse.Namespace) -> None:
             "ledger_looked_bound": [x["ledger"] for x in rb_noop.values()],
             "probe_completed": noop is not None,
         }
+    landed = {}
+    for name, x in (("native", native), ("strict-graph", strict_g), ("strict-eager", strict_e)):
+        if x and "prefill_solo_upd" in x:
+            landed[name] = compare_lists(x["prefill_solo"], x["prefill_solo_upd"])["bit_mismatch"]
+    gates["G0_outputs_react_to_update"] = {
+        "ok": bool(landed) and all(v > 0 for v in landed.values()),
+        "changed_prefill_logprobs": landed,
+    }
     if strict_g and strict_e:
         cmp = compare_runs(strict_e, strict_g)
         gates["G6_strict_graph_eq_eager"] = {
@@ -776,6 +820,7 @@ def main() -> None:
     pr.add_argument("--tput-tokens", type=int, default=128)
     pr.add_argument("--max-new-tokens", type=int, default=8)
     pr.add_argument("--long-len", type=int, default=3000)
+    pr.add_argument("--layers", type=int, default=4, help="decoder layers of the fixture")
     pr.add_argument("--readback", default=None)
     pr.add_argument("--capture", default=None)
     pr.add_argument("--capture-limit", type=int, default=100000)

@@ -60,7 +60,7 @@ probe() {  # name mode [probe flags...]
   local name=$1 mode=$2; shift 2
   echo "=== probe $name ($(date +%T))"
   "$PY" scripts/kimi_k31_sglang_strict_check.py probe --model "$MODEL" --mode "$mode" \
-    --tp "$TP" --port "$PORT" --out "$RUN/probe-$name.json" --log "$RUN/server-$name.log" "$@" \
+    --tp "$TP" --layers "$LAYERS" --port "$PORT" --out "$RUN/probe-$name.json" --log "$RUN/server-$name.log" "$@" \
     || echo "probe $name failed rc=$?"
   PORT=$((PORT + 1))
 }
