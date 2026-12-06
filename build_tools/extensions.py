@@ -257,6 +257,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
             # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
             cuda_sources.append("csrc/cuda/activation/silu_and_mul_clamp.cu")
+            # Strict SiTU-GLU activation (Kimi-K3.1, RFC #924 item 23).
+            cuda_sources.append("csrc/cuda/activation/situ_glu.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
