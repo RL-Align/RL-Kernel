@@ -47,6 +47,12 @@ print(json.dumps({
 }))
 EOF
 
+# unit tests incl. the CUDA seam == operator checks, against this image's torch
+"$PY" -m pytest --version >/dev/null 2>&1 || "$PY" -m pip install -q pytest
+"$PY" -m pytest -q -p no:cacheprovider tests/integrations/engines/rollout/sglang \
+  > "$RUN/pytest.log" 2>&1 || echo "pytest failed (see $RUN/pytest.log)"
+tail -1 "$RUN/pytest.log"
+
 MODEL=$RUN/model-${LAYERS}l
 "$PY" scripts/kimi_k31_sglang_strict_check.py fixture --layers "$LAYERS" --out "$MODEL"
 
