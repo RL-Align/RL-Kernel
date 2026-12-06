@@ -251,6 +251,8 @@ def get_extensions():
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
+            # Kimi-K3.1 fused FP32 epilogue + MXFP8 re-quant (uses cuda_fp8.h).
+            cuda_sources.append("csrc/cuda/quant/k31_mx_epilogue.cu")
             # DSv4 FP8 activation quantization for DeepGEMM (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
             # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
@@ -281,6 +283,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
+            cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
