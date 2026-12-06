@@ -5,6 +5,7 @@
 
 import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -219,6 +220,12 @@ def test_each_step_gets_its_own_vllm_compile_cache(tmp_path):
     assert first["VLLM_CACHE_ROOT"] != second["VLLM_CACHE_ROOT"]
     assert first["VLLM_CACHE_ROOT"].startswith(str(tmp_path))
     assert base["VLLM_CACHE_ROOT"] == "/home/shared"
+
+
+def test_vllm_cache_option_is_optional():
+    assert gap.parse_args(["--run", "r", "--out", "o"]).vllm_cache is None
+    args = gap.parse_args(["--run", "r", "--out", "o", "--vllm-cache", "/tmp/x"])
+    assert args.vllm_cache == Path("/tmp/x")
 
 
 def test_engine_is_the_speed_tests_stock_graph_engine_at_this_length():

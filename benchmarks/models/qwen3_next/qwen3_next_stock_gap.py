@@ -374,16 +374,18 @@ def worker_main(args):
     return 0
 
 
-def step_environment(base_env, out, step, workload):
+def step_environment(base_env, cache_root, step, workload):
     """The arm's environment with a fresh vLLM compile cache for this step.
 
-    vLLM's default cache (``~/.cache/vllm``) is shared by every job. When one TP rank
-    fails to load its cached graph it recompiles and waits in a collective that the ranks
-    which loaded theirs never enter, and the engine hangs. A cache per step keeps every
-    rank on the same path.
+    When one TP rank fails to load its cached graph it recompiles and waits in a collective
+    that the ranks which loaded theirs never enter, and the engine hangs. Two things cause
+    that: vLLM's default cache (``~/.cache/vllm``) is shared by every job, and on a shared
+    filesystem one rank may not yet see a file that another rank on the node is writing.
+    Each step gets an empty cache under ``cache_root``, which should be on node-local disk
+    (``--vllm-cache``).
     """
     env = arm_environment(base_env, STEPS[step][1])
-    env["VLLM_CACHE_ROOT"] = str(out / "cache" / "vllm" / f"{step}-{workload}")
+    env["VLLM_CACHE_ROOT"] = str(Path(cache_root) / f"{step}-{workload}")
     return env
 
 
@@ -413,7 +415,9 @@ def run_step(manifest, base_env, script, out, step, workload, inputs, args):
         code = subprocess.run(
             command,
             cwd=manifest["source"],
-            env=step_environment(base_env, out, step, workload),
+            env=step_environment(
+                base_env, args.vllm_cache or out / "cache" / "vllm", step, workload
+            ),
             stdout=handle,
             stderr=subprocess.STDOUT,
             timeout=args.timeout,
@@ -562,6 +566,11 @@ def parse_args(argv=None):
     parser.add_argument("--workloads", type=lambda v: v.split(","), default=list(GAP_WORKLOADS))
     parser.add_argument("--micro-batch", type=int, default=16)
     parser.add_argument("--timeout", type=int, default=3 * 3600)
+    parser.add_argument(
+        "--vllm-cache",
+        type=Path,
+        help="node-local directory for the per-step vLLM compile caches (default: OUT/cache/vllm)",
+    )
     parser.add_argument("--step", choices=tuple(STEPS))
     parser.add_argument("--workload", choices=tuple(GAP_WORKLOADS))
     parser.add_argument("--inputs", type=Path)
