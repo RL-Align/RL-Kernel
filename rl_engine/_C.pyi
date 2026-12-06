@@ -774,3 +774,12 @@ def mrope_apply_cuda(
     token_major: bool,
     sin_sign: float,
 ) -> torch.Tensor: ...
+def mrope_vision_positions_cuda(
+    input_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    image_grid_thw: torch.Tensor,
+    video_grid_thw: torch.Tensor,
+    image_token_id: int,
+    video_token_id: int,
+    spatial_merge_size: int,
+) -> list[torch.Tensor]: ...
