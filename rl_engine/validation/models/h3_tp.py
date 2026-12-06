@@ -101,6 +101,7 @@ def make_grid(
     pp: int = 1,
     lora_gemm: str = "ieee",
     dp: int = 1,
+    collective_bytes: int | None = None,
 ) -> Grid:
     """Rank ``r`` is ``(cp_rank, tp_rank) = divmod(r, tp)``; TP groups are consecutive ranks.
 
@@ -114,6 +115,10 @@ def make_grid(
 
     ``local_size`` (ranks per node) selects the cross-node collective when the TP group spans
     nodes; ``None`` means the TP group is on one node (CUDA IPC fixed tree).
+
+    ``collective_bytes`` is the TP collective's capacity (default ``par.GRID_COLLECTIVE_BYTES``).
+    A tensor above it crosses in column slices (``ws2_comm.by_columns``), the same bytes; a small
+    value exercises that path at any sequence length.
     """
 
     from rl_engine.distributed.algorithms.collectives import DeterministicCollective
@@ -148,6 +153,7 @@ def make_grid(
     grids = [dist.new_group(list(range(b, b + size))) for b in bases] if several else [None]
     dp_groups = [dist.new_group([b + q for b in bases]) for q in range(size)] if dp > 1 else None
     collective: DeterministicCollective | HierarchicalCollective | None = None
+    capacity = par.GRID_COLLECTIVE_BYTES if collective_bytes is None else collective_bytes
     if tp > 1:
         mine = tp_groups[stage * cp + cp_rank]
         if local_size is not None and local_size < tp:
@@ -155,12 +161,12 @@ def make_grid(
                 local_size,
                 mine,
                 torch.cuda.current_device(),
-                max_size_bytes=par.GRID_COLLECTIVE_BYTES,
+                max_size_bytes=capacity,
                 group_ranks=tp_ranks,  # every rank creates all TP groups' subgroups
             )
         else:
             collective = DeterministicCollective(
-                mine, torch.cuda.current_device(), max_size_bytes=par.GRID_COLLECTIVE_BYTES
+                mine, torch.cuda.current_device(), max_size_bytes=capacity
             )
     return Grid(
         tp,

@@ -46,6 +46,11 @@ import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import (
+    all_gather,
+    by_columns,
+    reduce_scatter,
+)
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.collectives import DeterministicCollective
@@ -160,8 +165,8 @@ def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
         and t.shape[0] % world == 0
         and t.numel() * t.element_size() >= SPLIT_ALL_REDUCE_BYTES
     ):
-        return collective.all_gather(collective.reduce_scatter(t.contiguous()))
-    return collective.all_reduce(t)
+        return all_gather(collective, reduce_scatter(collective, t.contiguous()))
+    return by_columns(collective, t, collective.all_reduce)
 
 
 # --- FP32 passes around the GEMMs, one kernel each ------------------------------------------------
@@ -265,7 +270,7 @@ class _RowParallel(torch.autograd.Function):
         partial = _units_partial(x, w, tp)
         if tp > 1:
             partial = (
-                collective.reduce_scatter(partial) if scatter else all_reduce(collective, partial)
+                reduce_scatter(collective, partial) if scatter else all_reduce(collective, partial)
             )
         return partial.to(x.dtype)
 
@@ -278,7 +283,7 @@ class _RowParallel(torch.autograd.Function):
         x, w = ctx.saved_tensors
         need_x, need_w = ctx.needs_input_grad[:2]
         if ctx.scatter:  # sequence-parallel: the rows of dY are sharded; gather them (exact)
-            grad = ctx.collective.all_gather(grad.contiguous())
+            grad = all_gather(ctx.collective, grad.contiguous())
         grad = grad.contiguous()
         dx = bg.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
         # reduction over tokens: with CP the rows of every CP rank, so the token sweep is the
@@ -341,7 +346,7 @@ class _ColumnParallel(torch.autograd.Function):
         ctx.save_for_backward(x, *weights)
         ctx.collective, ctx.tp, ctx.gather = collective, tp, gather
         ctx.cp_shard, ctx.cp_group, ctx.kernel = cp_shard, cp_group, kernel
-        full_x = collective.all_gather(x) if gather else x
+        full_x = all_gather(collective, x) if gather else x
         ctx.full_x = full_x if gather else None
         return tuple(kernel(full_x, w, b_t=True) for w in weights)
 
@@ -356,7 +361,7 @@ class _ColumnParallel(torch.autograd.Function):
         partial = unit_sum(column_dx_pieces(grads, weights, local, product))
         if ctx.tp > 1:
             partial = (
-                ctx.collective.reduce_scatter(partial)
+                reduce_scatter(ctx.collective, partial)
                 if ctx.gather
                 else all_reduce(ctx.collective, partial)
             )

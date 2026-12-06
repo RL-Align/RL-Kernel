@@ -136,7 +136,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         """``tensors`` = the weight shards, then per group its ``A`` and its ``B`` shards."""
         n_w = layout[0]
         weights, groups = tensors[:n_w], _groups(tensors[n_w:], layout)
-        full_x = collective.all_gather(x) if gather else x
+        full_x = par.all_gather(collective, x) if gather else x
         # one z = x A^T for every A (Q, K, V): an output column's program is the one a call per
         # A runs (same rows of x, same K order), so each z is bitwise its own call's
         a_all = groups[0][0] if len(groups) == 1 else torch.cat([a for a, _ in groups])
@@ -186,11 +186,11 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         dz_all = torch.cat(dz_parts, dim=1)
         if tp > 1:
             base_partial = (
-                collective.reduce_scatter(base_partial)
+                par.reduce_scatter(collective, base_partial)
                 if gather
                 else par.all_reduce(collective, base_partial)
             )
-            dz_all = collective.all_reduce(dz_all)
+            dz_all = par.by_columns(collective, dz_all, collective.all_reduce)
         dz_all = dz_all * scale
         widths = [a.shape[0] for a, _ in groups]
         dzs = dz_all.split(widths, dim=1)
@@ -325,8 +325,12 @@ class _RowParallelLoRA(torch.autograd.Function):
         base = par._units_partial(x, w, tp)  # the rows' kernel (O / down)
         z = par._units_partial(x, a, tp, kernel=functools.partial(_bf16_product, gemm=gemm))
         if tp > 1:
-            base = collective.reduce_scatter(base) if scatter else par.all_reduce(collective, base)
-            z = collective.all_reduce(z)
+            base = (
+                par.reduce_scatter(collective, base)
+                if scatter
+                else par.all_reduce(collective, base)
+            )
+            z = par.by_columns(collective, z, collective.all_reduce)
         z_rows = _rows_of(z, tp, rank) if scatter else z
         y = par.scaled_add_cast(base, _low_rank_out(z_rows, b), scale, x.dtype)
         ctx.save_for_backward(x, w, a, b, z)
@@ -339,7 +343,7 @@ class _RowParallelLoRA(torch.autograd.Function):
         collective, tp, scatter, cp_shard, cp_group, scale, gemm = ctx.meta
         need_x, need_w, need_a, need_b = ctx.needs_input_grad[:4]
         if scatter:
-            grad = collective.all_gather(grad.contiguous())
+            grad = par.all_gather(collective, grad.contiguous())
         grad = grad.contiguous()
         dz = _bf16_product(grad, b, gemm) * scale  # (T, r): reduction over N, not sharded
         dx = (

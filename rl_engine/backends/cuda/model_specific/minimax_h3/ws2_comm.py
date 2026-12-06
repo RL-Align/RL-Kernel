@@ -22,6 +22,43 @@ _SINGLE_BLOCK_GATHER_MAX_BYTES = 256 * 1024
 _PAD_ABOVE_BYTES = 8 * 1024
 
 
+def by_columns(collective, t: torch.Tensor, op) -> torch.Tensor:
+    """``op(t)`` for a collective ``op`` that works along dimension 0 and treats every element
+    alone (``all_gather``, ``reduce_scatter``, ``all_reduce``), within the collective's capacity.
+
+    A tensor above ``collective.max_size_bytes`` goes through ``op`` in slices of its last
+    dimension, each within the capacity, and the results are joined: the same bytes, since no
+    element's result depends on another column. A tensor within the capacity, a one-dimensional
+    one and a collective without a capacity take the one call.
+    """
+
+    limit = getattr(collective, "max_size_bytes", None)
+    size = t.numel() * t.element_size()
+    if limit is None or size <= limit or t.dim() < 2:
+        return op(t)
+    columns = t.shape[-1]
+    step = columns * limit // size
+    if step < 1:
+        raise ValueError(
+            f"one column of a {tuple(t.shape)} {t.dtype} tensor exceeds the collective's "
+            f"{limit} bytes"
+        )
+    pieces = [op(t[..., lo : lo + step].contiguous()) for lo in range(0, columns, step)]
+    return torch.cat(pieces, dim=-1)
+
+
+def all_gather(collective, t: torch.Tensor) -> torch.Tensor:
+    """``collective.all_gather(t)`` within its capacity (``by_columns``)."""
+
+    return by_columns(collective, t, collective.all_gather)
+
+
+def reduce_scatter(collective, t: torch.Tensor) -> torch.Tensor:
+    """``collective.reduce_scatter(t)`` within its capacity (``by_columns``)."""
+
+    return by_columns(collective, t, collective.reduce_scatter)
+
+
 def gather_rows(collective, shard: torch.Tensor) -> torch.Tensor:
     """``(world * rows, ...)``: every rank's ``(rows, ...)`` shard, in rank order."""
 
@@ -33,8 +70,8 @@ def gather_rows(collective, shard: torch.Tensor) -> torch.Tensor:
     if row_bytes == 0 or world * rows * row_bytes <= _PAD_ABOVE_BYTES:
         return collective.all_gather(shard)
     padded = max(rows, _SINGLE_BLOCK_GATHER_MAX_BYTES // (world * row_bytes) + 1)
-    if padded == rows:
-        return collective.all_gather(shard)
+    if padded == rows:  # a large shard: no padding, and split if it exceeds the capacity
+        return all_gather(collective, shard)
     staged = torch.cat([shard, shard.new_zeros((padded - rows, *shard.shape[1:]))])
     out = collective.all_gather(staged).view(world, padded, *shard.shape[1:])
     return out[:, :rows].reshape(world * rows, *shard.shape[1:])

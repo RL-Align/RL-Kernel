@@ -638,3 +638,71 @@ def test_adaln_table_refuses_a_trainable_projection_under_tp():
     with torch.no_grad(), pytest.raises(Exception) as info:  # no gradient: not refused for that
         h3_tp.adaln_table(torch.zeros(1, 4), weight, torch.zeros(18 * 64), None, grid)
     assert "frozen" not in str(info.value)
+
+
+class _CappedCollective:
+    """Dimension-0 collectives of ``world`` ranks that all hold this rank's tensor, with a
+    capacity: every call's input is recorded and refused above it."""
+
+    def __init__(self, world, max_size_bytes=None):
+        self.world_size, self.calls = world, []
+        if max_size_bytes is not None:
+            self.max_size_bytes = max_size_bytes
+
+    def _take(self, t):
+        size = t.numel() * t.element_size()
+        assert t.is_contiguous()
+        assert size <= getattr(self, "max_size_bytes", size), "above the collective's capacity"
+        self.calls.append(size)
+
+    def all_gather(self, t):
+        self._take(t)
+        return torch.cat([t + r for r in range(self.world_size)])
+
+    def all_reduce(self, t):
+        self._take(t)
+        return t * self.world_size
+
+    def reduce_scatter(self, t):
+        self._take(t)
+        return (t * self.world_size)[: t.shape[0] // self.world_size]
+
+
+class TestCollectiveCapacity:
+    """A tensor above the collective's capacity goes through it in column slices: the same
+    result, every call within the capacity."""
+
+    @pytest.mark.parametrize("op", ["all_gather", "reduce_scatter", "all_reduce"])
+    @pytest.mark.parametrize("shape", [(8, 37), (8, 5, 37), (4, 1)])
+    def test_an_oversized_tensor_is_split_by_columns(self, op, shape):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        t = torch.randn(shape)
+        whole, capped = _CappedCollective(4), _CappedCollective(4, max_size_bytes=t.numel() + 12)
+        call = {"all_gather": ws2_comm.all_gather, "reduce_scatter": ws2_comm.reduce_scatter}.get(
+            op, par.all_reduce
+        )
+        got = call(capped, t)
+        assert torch.equal(got, getattr(whole, op)(t))
+        if shape[-1] > 1:
+            assert len(capped.calls) > 1 and sum(capped.calls) == t.numel() * 4
+        assert call(_CappedCollective(4, max_size_bytes=1 << 20), t).shape == got.shape
+
+    def test_within_the_capacity_is_one_call_and_one_column_too_many_is_refused(self):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        t = torch.randn(8, 16)
+        fits = _CappedCollective(2, max_size_bytes=t.numel() * 4)
+        ws2_comm.all_gather(fits, t)
+        assert fits.calls == [t.numel() * 4]
+        with pytest.raises(ValueError, match="one column"):
+            ws2_comm.all_gather(_CappedCollective(2, max_size_bytes=8), t)
+
+    def test_gather_rows_splits_a_shard_above_the_capacity(self):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        shard = torch.randn(4096, 64)  # 1 MiB: above the padding range
+        capped = _CappedCollective(2, max_size_bytes=shard.numel() * 4 // 3)
+        got = ws2_comm.gather_rows(capped, shard)
+        assert torch.equal(got, _CappedCollective(2).all_gather(shard))
+        assert len(capped.calls) == 4

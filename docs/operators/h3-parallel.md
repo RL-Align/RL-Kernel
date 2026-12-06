@@ -423,6 +423,10 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
   `h3_qk_rmsnorm_d128` and Q/K RoPE is `h3_mm_rope_3axis_partial` (the rows the one-block replay
   binds); the parallel rows only require them to be row/head independent, which the bitwise results
   confirm.
+- The TP collective moves at most 256 MiB per call (`parallel.GRID_COLLECTIVE_BYTES`). A larger tensor (the
+  FP32 partial of a sequence above 12,483 rows, 768p for one) crosses it in column slices
+  (`ws2_comm.by_columns`): the same bytes, since the gathers and fixed-tree reductions treat every element
+  alone. `h3_grid_train_step.py --collective-mib N` runs G5 with a small capacity to exercise that path.
 - Data-parallel replicas (`make_grid(dp=...)`) do not combine with pipeline stages. A round with fewer
   passes than replicas leaves the remaining replicas idle until `exchange`.
 - Pipeline stages (`h3-pipeline-v1`) cover the actor's forward and backward. The vLLM-Omni rollout
