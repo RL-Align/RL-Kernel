@@ -78,13 +78,15 @@ def _forward_kind(forward_batch: Any | None) -> str:
 
 
 class SeamContext:
-    """What every wrapper shares: mode, implementation, ledger, capture, forward state."""
+    """What every wrapper shares: mode, backend per seam, ledger, capture, forward state."""
 
-    def __init__(self, mode: str, impl: str, ledger: DispatchLedger, capture: SeamCapture):
+    def __init__(
+        self, mode: str, impls: dict[str, str], ledger: DispatchLedger, capture: SeamCapture
+    ):
         if mode not in ("strict", "noop_control"):
             raise ValueError(f"seams are installed only in strict / noop_control, not {mode}")
         self.mode = mode
-        self.impl = impl
+        self.impls = dict(impls)  # seam -> backend (cuda / triton), from the contract
         self.ledger = ledger
         self.capture = capture
         self.forward_batch: Any | None = None
@@ -141,7 +143,10 @@ class SituSeam:
             from rl_engine.ops.activation.situ_glu import situ_glu
 
             out = situ_glu(
-                x.contiguous(), beta=self.beta, linear_beta=self.linear_beta, impl=ctx.impl
+                x.contiguous(),
+                beta=self.beta,
+                linear_beta=self.linear_beta,
+                impl=ctx.impls[self.seam],
             )
         else:
             out = self.native_forward(x)
@@ -156,7 +161,7 @@ class SituSeam:
                     "out": out,
                     "beta": self.beta,
                     "linear_beta": self.linear_beta,
-                    "impl": ctx.impl,
+                    "impl": ctx.impls[self.seam],
                     "mode": ctx.mode,
                 },
             )
@@ -341,7 +346,7 @@ class StrictKDADispatcher:
             ssm_states,
             cache_indices.to(torch.int64),
             contract=contract,
-            impl=self.ctx.impl,
+            impl=self.ctx.impls["kda"],
             cu_seqlens=cu_host,
             out_dtype=v.dtype,
             check_indices=False,
@@ -375,7 +380,7 @@ class StrictKDADispatcher:
                 "kda_layer": kda_layer,  # ordinal among the KDA layers of this forward
                 # per row; 0 = the request's first extend (zero initial state); None = decode
                 "prefix_lens": prefix_lens,
-                "impl": ctx.impl,
+                "impl": ctx.impls["kda"],
                 "mode": ctx.mode,
             },
         )

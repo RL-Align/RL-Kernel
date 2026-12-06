@@ -18,7 +18,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.integrations.common import kimi_k31_strict_env as kenv
+from rl_engine.integrations.common import kimi_k31_strict_env as contract
+from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict import rollout_env as renv
 from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.dispatch import (
     DispatchLedger,
     SeamCapture,
@@ -33,6 +34,7 @@ from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.seams import 
     TopKSeam,
 )
 
+IMPLS = {"kda": "cuda", "situ_glu": "cuda", "router_top16": "cuda"}
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))))  # fmt: skip
 
@@ -48,70 +50,70 @@ def _has_ext(*symbols: str) -> bool:
 
 
 # ------------------------------------------------------------------------ env contract
-def test_env_names_share_prefix():
-    for name in (
-        kenv.STRICT,
-        kenv.READBACK_DIR,
-        kenv.IMPL,
-        kenv.SGLANG_MODE,
-        kenv.SGLANG_SEAMS,
-        kenv.SGLANG_CAPTURE_DIR,
-        kenv.SGLANG_CAPTURE_LIMIT,
-    ):
-        assert name.startswith("RL_KERNEL_KIMI_K31_")
+# The shared names and their parsing are item 39's (kimi_k31_strict_env); here only
+# how the rollout reads them and the SGLang-side diagnostics.
+def test_rollout_names_share_the_contract_prefix():
+    for name in (renv.SGLANG_MODE, renv.SGLANG_CAPTURE_DIR, renv.SGLANG_CAPTURE_LIMIT):
+        assert name.startswith(contract.PREFIX)
+        assert name not in (contract.STRICT, contract.MODE, contract.ARITH, contract.READBACK_DIR)
 
 
-def test_strict_flag_parsing():
-    assert kenv.strict_enabled({}) is False
-    assert kenv.strict_enabled({kenv.STRICT: "1"}) is True
+def test_sglang_mode_follows_the_contract_mode():
+    assert renv.sglang_mode({}) == "passthrough"
+    assert renv.sglang_mode({contract.MODE: "audit"}) == "passthrough"
+    assert renv.sglang_mode({contract.STRICT: "1"}) == "strict"
+    assert (
+        renv.sglang_mode({contract.STRICT: "1", renv.SGLANG_MODE: "noop_control"}) == "noop_control"
+    )
+    with pytest.raises(ValueError):  # the counterfeit needs the strict switch
+        renv.sglang_mode({renv.SGLANG_MODE: "noop_control"})
     with pytest.raises(ValueError):
-        kenv.strict_enabled({kenv.STRICT: "true"})
+        renv.sglang_mode({contract.STRICT: "1", renv.SGLANG_MODE: "native"})
+    with pytest.raises(ValueError):  # contract contradiction surfaces here too
+        renv.sglang_mode({contract.STRICT: "1", contract.MODE: "audit"})
 
 
-def test_sglang_mode_follows_strict_unless_set():
-    assert kenv.sglang_mode({}) == "passthrough"
-    assert kenv.sglang_mode({kenv.STRICT: "1"}) == "strict"
-    assert kenv.sglang_mode({kenv.STRICT: "1", kenv.SGLANG_MODE: "noop_control"}) == "noop_control"
-    with pytest.raises(ValueError):
-        kenv.sglang_mode({kenv.SGLANG_MODE: "native"})
-
-
-def test_impl_and_seam_selection():
-    assert kenv.impl({}) == "cuda"
-    assert kenv.impl({kenv.IMPL: "triton"}) == "triton"
-    with pytest.raises(ValueError):
-        kenv.impl({kenv.IMPL: "torch"})
-    assert kenv.selected_seams(SEAMS, {}) == SEAMS
-    assert kenv.selected_seams(SEAMS, {kenv.SGLANG_SEAMS: "situ_glu, kda"}) == ("kda", "situ_glu")
-    with pytest.raises(ValueError):
-        kenv.selected_seams(SEAMS, {kenv.SGLANG_SEAMS: "kda,lm_head"})
+def test_bound_seams_follow_arith_and_overrides():
+    assert renv.bound_seams(contract.backend_names({})) == {
+        "kda": "cuda",
+        "situ_glu": "cuda",
+        "router_top16": "cuda",
+    }
+    names = contract.backend_names({contract.backend_env_var("kda"): "triton"})
+    assert names["overrides"] == ["kda=triton"]
+    assert renv.bound_seams(names)["kda"] == "triton"
+    names = contract.backend_names({contract.backend_env_var("situ_glu"): "native"})
+    assert "situ_glu" not in renv.bound_seams(names)
 
 
 def test_capture_limit():
-    assert kenv.capture_limit({}) == kenv.DEFAULT_CAPTURE_LIMIT
-    assert kenv.capture_limit({kenv.SGLANG_CAPTURE_LIMIT: "3"}) == 3
+    assert renv.capture_limit({}) == renv.DEFAULT_CAPTURE_LIMIT
+    assert renv.capture_limit({renv.SGLANG_CAPTURE_LIMIT: "3"}) == 3
     with pytest.raises(ValueError):
-        kenv.capture_limit({kenv.SGLANG_CAPTURE_LIMIT: "-1"})
+        renv.capture_limit({renv.SGLANG_CAPTURE_LIMIT: "-1"})
 
 
 @pytest.mark.parametrize("mode", ["passthrough", "strict", "noop_control"])
 def test_server_env_loads_package(mode):
-    env = kenv.server_env(mode, {"X": "1"})
-    assert env["SGLANG_EXTERNAL_MODEL_PACKAGE"] == kenv.SGLANG_PACKAGE
-    assert env[kenv.SGLANG_MODE] == mode
-    assert env[kenv.STRICT] == ("0" if mode == "passthrough" else "1")
-    assert kenv.sglang_mode(env) == mode
+    env = renv.server_env(mode, {"X": "1"})
+    assert env["SGLANG_EXTERNAL_MODEL_PACKAGE"] == renv.SGLANG_PACKAGE
+    assert env[renv.SGLANG_MODE] == mode
+    assert env[contract.STRICT] == ("0" if mode == "passthrough" else "1")
+    assert contract.mode(env) == ("off" if mode == "passthrough" else "strict")
+    assert renv.sglang_mode(env) == mode
     assert env["X"] == "1"
 
 
 def test_server_env_native_adds_nothing():
-    assert kenv.server_env("native", {"X": "1"}) == {"X": "1"}
+    assert renv.server_env("native", {"X": "1"}) == {"X": "1"}
     with pytest.raises(ValueError):
-        kenv.server_env("strict-ish", {})
+        renv.server_env("strict-ish", {})
 
 
 def test_package_constant_names_this_package():
-    assert importlib.util.find_spec(kenv.SGLANG_PACKAGE) is not None
+    assert importlib.util.find_spec(renv.SGLANG_PACKAGE) is not None
+    # item 39's bootstrap sets SGLANG_EXTERNAL_MODEL_PACKAGE when this file exists
+    assert os.path.exists(os.path.join(REPO, *renv.SGLANG_PACKAGE.split("."), "__init__.py"))
 
 
 # ------------------------------------------------------------------------------ ledger
@@ -192,7 +194,7 @@ def test_capture_disabled_without_directory():
 # ------------------------------------------------------------------------------- seams
 def _ctx(mode="strict", tmp=None, limit=0):
     ledger = DispatchLedger(SEAMS, torch.device("cpu"))
-    return SeamContext(mode, "cuda", ledger, SeamCapture(tmp, limit))
+    return SeamContext(mode, IMPLS, ledger, SeamCapture(tmp, limit))
 
 
 def test_seam_context_rejects_passthrough():
@@ -418,7 +420,7 @@ def test_probe_fixture_keeps_k31_geometry():
 def test_strict_situ_seam_is_the_operator():
     from rl_engine.ops.activation.situ_glu import situ_glu
 
-    ctx = SeamContext("strict", "cuda", DispatchLedger(SEAMS, torch.device("cuda")),
+    ctx = SeamContext("strict", IMPLS, DispatchLedger(SEAMS, torch.device("cuda")),
                       SeamCapture(None, 0))  # fmt: skip
     seam = SituSeam(_FakeSitu(), ctx, "shared")
     x = torch.randn(37, 2 * 3072, device="cuda", dtype=torch.bfloat16)
@@ -437,7 +439,7 @@ def test_strict_kda_seam_decode_and_chunked_extend_equal_the_operator():
     torch.manual_seed(0)
     H, K, V, T, slots = 4, 128, 128, 9, 6
     dev = "cuda"
-    ctx = SeamContext("strict", "cuda", DispatchLedger(SEAMS, torch.device(dev)),
+    ctx = SeamContext("strict", IMPLS, DispatchLedger(SEAMS, torch.device(dev)),
                       SeamCapture(None, 0))  # fmt: skip
     disp = StrictKDADispatcher(SimpleNamespace(), ctx)
     q = torch.randn(1, T + 1, H, K, device=dev, dtype=torch.bfloat16)
@@ -474,3 +476,52 @@ def test_strict_kda_seam_decode_and_chunked_extend_equal_the_operator():
     assert torch.equal(served.view(torch.int16), ref.view(torch.int16))
     assert torch.equal(pool[3].view(torch.int32), ref_pool[0].view(torch.int32))
     assert ctx.ledger.snapshot()["seams"]["kda"]["strict"] == 3
+
+
+# ------------------------------------------------------------- shared readback schema
+def _snap(strict=4, native=0):
+    seam = {"impl_id": "x", "installed_modules": 1, "expected_per_forward": 1,
+            "strict": strict, "native": native}  # fmt: skip
+    return {
+        "forwards": 4,
+        "seams": {"kda": seam, "situ_glu": dict(seam), "router_top16": dict(seam)},
+    }
+
+
+def test_contract_record_matches_item39_schema():
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.readback import (
+        SCHEMA,
+        contract_record,
+    )
+
+    rec = contract_record(_snap(), contract.backend_names({}), "strict", rank=1)
+    assert SCHEMA == "rlkernel.k31.miles_binding_readback.v1"
+    shared = "schema t side rank pid mode arith ops bound unbound overrides fallbacks audit"
+    for key in shared.split() + ["complete", "fallback_free"]:
+        assert key in rec
+    assert (rec["side"], rec["rank"], rec["mode"], rec["arith"]) == ("rollout", 1, "strict", "v1")
+    assert set(rec["ops"]) == set(contract.OP_GROUPS)
+    kda = rec["ops"]["kda"]
+    assert (kda["requested"], kda["actual"], kda["visits"]) == ("cuda", ["cuda"], 4)
+    assert kda["profile"] == "kda-recurrent-cuda-v1"
+    # groups without an SGLang seam stay requested and unvisited: never complete yet
+    assert rec["ops"]["logp"]["visits"] == 0
+    assert rec["complete"] is False and rec["fallback_free"] is False
+    assert any(u.startswith("logp") for u in rec["unbound"])
+    assert not rec["fallbacks"]
+
+
+def test_contract_record_flags_native_visits_and_overrides():
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.readback import (
+        contract_record,
+    )
+
+    rec = contract_record(_snap(native=2), contract.backend_names({}), "strict", rank=0)
+    assert rec["ops"]["kda"]["actual"] == ["cuda", "native"]
+    assert "kda: ran a non-requested backend" in rec["fallbacks"]
+    names = contract.backend_names({contract.backend_env_var("kda"): "triton"})
+    rec = contract_record(_snap(), names, "strict", rank=0)
+    assert rec["overrides"] == ["kda=triton"] and rec["ops"]["kda"]["actual"] == ["triton"]
+    # the counterfeit reports the shared strict mode; only sglang_mode tells
+    rec = contract_record(_snap(), contract.backend_names({}), "noop_control", rank=0)
+    assert (rec["mode"], rec["sglang_mode"]) == ("strict", "noop_control")

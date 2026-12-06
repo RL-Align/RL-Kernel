@@ -159,17 +159,18 @@ def prompts(long_len: int) -> list[list[int]]:
 # ----------------------------------------------------------------------------- server
 class Server:
     def __init__(self, a: argparse.Namespace, log: str):
-        from rl_engine.integrations.common import kimi_k31_strict_env as kenv
+        from rl_engine.integrations.common import kimi_k31_strict_env as contract
+        from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict import rollout_env
 
-        env = dict(os.environ)
-        env = kenv.server_env(a.mode, env)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(contract.PREFIX)}
+        env = rollout_env.server_env(a.mode, env)
         env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
         if a.mode != "native":
             if a.readback:
-                env[kenv.READBACK_DIR] = a.readback
+                env[contract.READBACK_DIR] = a.readback
             if a.capture:
-                env[kenv.SGLANG_CAPTURE_DIR] = a.capture
-                env[kenv.SGLANG_CAPTURE_LIMIT] = str(a.capture_limit)
+                env[rollout_env.SGLANG_CAPTURE_DIR] = a.capture
+                env[rollout_env.SGLANG_CAPTURE_LIMIT] = str(a.capture_limit)
         cmd = [
             sys.executable,
             "-m",
@@ -698,7 +699,7 @@ def ledger_verdict(snapshot: dict, mode: str) -> dict:
 
 def _last_readback(directory: str) -> dict[str, dict]:
     lines = {}
-    for path in sorted(glob.glob(os.path.join(directory, "sglang-gpu*.jsonl"))):
+    for path in sorted(glob.glob(os.path.join(directory, "rollout-r*-p*.jsonl"))):
         with open(path) as f:
             rows = [json.loads(x) for x in f if x.strip()]
         if rows:
@@ -742,6 +743,17 @@ def cmd_gate(a: argparse.Namespace) -> None:
         return [
             {
                 "file": name,
+                "side": x["side"],
+                "rank": x["rank"],
+                "mode": x["mode"],
+                "sglang_mode": x["sglang_mode"],
+                "arith": x["arith"],
+                "ops": {op: {k: v[k] for k in ("requested", "actual", "profile", "visits")}
+                        for op, v in x["ops"].items()},  # fmt: skip
+                "overrides": x["overrides"],
+                "fallbacks": x["fallbacks"],
+                "complete": x["complete"],
+                "fallback_free": x["fallback_free"],
                 "tp": x.get("tp"),
                 "device": x["device"],
                 "plugin": x["plugin"],
@@ -755,11 +767,26 @@ def cmd_gate(a: argparse.Namespace) -> None:
             for name, x in lines.items()
         ]
 
+    def contract_ok(x: dict) -> bool:
+        """Shared-schema fields: rollout side, strict, no override, bound groups ran their
+        requested backend only (``complete`` stays false until every group has a seam)."""
+        bound = [op for op in ("kda", "situ_glu") if x["ops"][op]["requested"] != "native"]
+        return (
+            x["side"] == "rollout"
+            and x["mode"] == "strict"
+            and not x["overrides"]
+            and not x["fallbacks"]
+            and all(
+                x["ops"][op]["visits"] > 0 and x["ops"][op]["actual"] == [x["ops"][op]["requested"]]
+                for op in bound
+            )
+        )
+
     gates["G2_ledger_and_provenance"] = {
         "ok": bool(rb)
-        and all(x["ledger_verdict"]["ok"] for x in rb.values())
+        and all(x["ledger_verdict"]["ok"] and contract_ok(x) for x in rb.values())
         and bool(rb_graph)
-        and all(x["ledger_verdict"]["ok"] for x in rb_graph.values()),
+        and all(x["ledger_verdict"]["ok"] and contract_ok(x) for x in rb_graph.values()),
         "strict_eager_ranks": ranks(rb),
         "strict_graph_ranks": ranks(rb_graph),
         "noop_control_ranks": ranks(rb_noop),
@@ -792,8 +819,12 @@ def cmd_gate(a: argparse.Namespace) -> None:
         }
         # the counterfeit passes the self-reported ledger check; the recompute must not
         noop_verdicts = [ledger_verdict(x["ledger"], "strict") for x in rb_noop.values()]
+        looked_bound = bool(rb_noop) and all(
+            v["ok"] and contract_ok(x) for v, x in zip(noop_verdicts, rb_noop.values())
+        )
         gates["G4_noop_control_detected"] = {
-            "ok": rec_noop["mismatched_calls"] > 0,
+            "ok": looked_bound and rec_noop["mismatched_calls"] > 0,
+            "readback_looked_strict": looked_bound,
             "ledger_verdict_as_strict": noop_verdicts,
             "mismatched_calls_per_seam": per,
             "calls": rec_noop["calls"],

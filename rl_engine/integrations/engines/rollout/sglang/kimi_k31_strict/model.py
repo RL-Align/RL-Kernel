@@ -24,27 +24,28 @@ from __future__ import annotations
 import json
 import logging
 import os
-import time
 from typing import Any
 
 import torch
 from sglang.srt.models.kimi_k3 import KimiK31ForConditionalGeneration as _NativeKimiK31
 
-from rl_engine.integrations.common import kimi_k31_strict_env as env
+from rl_engine.integrations.common import kimi_k31_strict_env as contract
+
+from . import rollout_env
 
 logger = logging.getLogger(__name__)
 
-# profile each seam dispatches to, per RL_KERNEL_KIMI_K31_IMPL
-IMPL_IDS: dict[str, dict[str, str]] = {
-    "kda": {"cuda": "kda-recurrent-cuda-v1", "triton": "kda-recurrent-triton-v1"},
-    "situ_glu": {"cuda": "situ-glu-cuda-v1", "triton": "situ-glu-triton-v1"},
-    # the router has one implementation (CUDA); both families use it
-    "router_top16": {
-        "cuda": "k31-router-sigmoid-top16-v1+k31-gate-gemm-fp32-v1",
-        "triton": "k31-router-sigmoid-top16-v1+k31-gate-gemm-fp32-v1",
-    },
-}
-# rl_engine._C symbols each seam needs in strict mode with impl=cuda (no JIT fallback)
+ROUTER_PROFILE = "k31-router-sigmoid-top16-v1+k31-gate-gemm-fp32-v1"
+
+
+def impl_id(seam: str, backend: str) -> str:
+    """Numeric profile a seam dispatches to (the contract's ``PROFILES`` for its groups)."""
+    if seam == "router_top16":
+        return ROUTER_PROFILE
+    return contract.PROFILES[(seam, backend)]
+
+
+# rl_engine._C symbols each seam needs on its CUDA backend (no JIT fallback)
 REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "kda": ("kda_recurrent_fwd",),
     "situ_glu": ("situ_glu_fwd",),
@@ -52,7 +53,7 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
 }
 
 
-def check_extension(seams: tuple[str, ...], impl: str) -> dict[str, Any]:
+def check_extension(seams: dict[str, str]) -> dict[str, Any]:
     """Fail closed unless ``rl_engine._C`` exports every symbol the bound seams use."""
     from . import provenance
 
@@ -62,8 +63,8 @@ def check_extension(seams: tuple[str, ...], impl: str) -> dict[str, Any]:
     from rl_engine import _C
 
     missing = []
-    for seam in seams:
-        if seam == "router_top16" or impl == "cuda":
+    for seam, backend in seams.items():
+        if backend == "cuda":
             missing += [s for s in REQUIRED_SYMBOLS[seam] if not hasattr(_C, s)]
     if missing:
         raise RuntimeError(f"rl_engine._C ({ext['path']}) lacks {missing}; rebuild it")
@@ -75,34 +76,38 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
 
     def __init__(self, config, quant_config=None, prefix: str = "", **kwargs):
         super().__init__(config, quant_config=quant_config, prefix=prefix, **kwargs)
-        self.rlk_mode = env.sglang_mode()
+        self.rlk_mode = rollout_env.sglang_mode()
         self.rlk_ctx = None
         self.rlk_kda_backends = 0
         logger.info("RL-Kernel Kimi-K3.1 SGLang model package active, mode=%s", self.rlk_mode)
         if self.rlk_mode == "passthrough":
             return
         from .dispatch import DispatchLedger, SeamCapture
-        from .seams import SEAMS, SeamContext
+        from .seams import SeamContext
 
-        impl = env.impl()
-        self.rlk_seams = env.selected_seams(SEAMS)
-        self.rlk_extension = check_extension(self.rlk_seams, impl)
+        # one backend per operator group from the shared contract (ARITH + overrides)
+        self.rlk_backends = contract.backend_names()
+        backends = rollout_env.bound_seams(self.rlk_backends)
+        self.rlk_seams = tuple(backends)
+        self.rlk_extension = check_extension(backends)
         # the strict ops must not be JIT-built from this tree's sources behind our back
         os.environ.setdefault("RL_KERNEL_REQUIRE_EXT", "1")
         device = torch.device("cuda", torch.cuda.current_device())
         ledger = DispatchLedger(self.rlk_seams, device)
-        for seam in self.rlk_seams:
+        for seam, backend in backends.items():
             # noop_control claims the strict IDs too (see SeamContext.path)
-            ledger.impl_ids[seam] = IMPL_IDS[seam][impl]
-        capture = SeamCapture(os.environ.get(env.SGLANG_CAPTURE_DIR), env.capture_limit())
-        self.rlk_ctx = SeamContext(self.rlk_mode, impl, ledger, capture)
-        self._rlk_readback_dir = os.environ.get(env.READBACK_DIR)
+            ledger.impl_ids[seam] = impl_id(seam, backend)
+        capture = SeamCapture(
+            os.environ.get(rollout_env.SGLANG_CAPTURE_DIR), rollout_env.capture_limit()
+        )
+        self.rlk_ctx = SeamContext(self.rlk_mode, backends, ledger, capture)
+        self._rlk_readback_dir = contract.readback_dir()
         if self._rlk_readback_dir:
             os.makedirs(self._rlk_readback_dir, exist_ok=True)
         logger.info(
-            "strict Kimi-K3.1: seams=%s impl=%s extension=%s",
-            ",".join(self.rlk_seams),
-            impl,
+            "strict Kimi-K3.1: seams=%s arith=%s extension=%s",
+            json.dumps(backends),
+            self.rlk_backends["arith"],
             json.dumps(self.rlk_extension),
         )
 
@@ -157,33 +162,40 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
                 self._rlk_readback(forward_batch)
 
     def _rlk_readback(self, forward_batch) -> None:
-        """One JSON line per eager forward: provenance, cumulative ledger, verdict."""
+        """One JSON line per eager forward in the shared trainer / rollout schema.
+
+        ``ops`` / ``complete`` / ``fallback_free`` follow item 39's readback (one
+        comparator reads both sides); the SGLang ledger, its verdict and the
+        provenance ride along in the same line.
+        """
         from . import provenance
         from .dispatch import ledger_verdict
+        from .readback import contract_record
         from .seams import PENDING_SEAMS, SEAMS
 
         ctx = self.rlk_ctx
         assert ctx is not None and self._rlk_readback_dir
         snap = ctx.ledger.snapshot()
+        header = provenance.rank_record(self, _NativeKimiK31, ctx.mode)
+        tp = header.get("tp") or {}
+        rank = int(tp.get("rank", 0)) if "rank" in tp else 0
         line = {
-            "t": time.time(),
-            "side": "sglang",
+            **contract_record(snap, self.rlk_backends, ctx.mode, rank),
             "forward_mode": forward_batch.forward_mode.name,
             "tokens": int(forward_batch.input_ids.shape[0]),
             "weight_version": ctx.weight_version,
-            "impl": ctx.impl,
+            "seam_backends": dict(ctx.impls),
             "bound_seams": list(self.rlk_seams),
             "unbound_seams": [s for s in SEAMS if s not in self.rlk_seams],
             "pending_seams": sorted(PENDING_SEAMS),
             "kda_backends": self.rlk_kda_backends,
             "ledger": snap,
             "ledger_verdict": ledger_verdict(snap, ctx.mode),
-            **provenance.rank_record(self, _NativeKimiK31, ctx.mode),
+            **header,
         }
-        device = torch.cuda.current_device()
-        path = os.path.join(self._rlk_readback_dir, f"sglang-gpu{device}-{os.getpid()}.jsonl")
-        with open(path, "a") as f:
-            f.write(json.dumps(line) + "\n")
+        name = f"rollout-r{rank}-p{os.getpid()}.jsonl"
+        with open(os.path.join(self._rlk_readback_dir, name), "a") as f:
+            f.write(json.dumps(line, sort_keys=True) + "\n")
 
 
 EntryClass = [KimiK31ForConditionalGeneration]

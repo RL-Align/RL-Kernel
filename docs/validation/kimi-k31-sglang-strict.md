@@ -17,18 +17,34 @@ export RL_KERNEL_KIMI_K31_STRICT=1   # unset or 0: the package serves the native
 
 SGLang imports every module of the package and registers each `EntryClass` by class
 name, after its own models, so the package's `KimiK31ForConditionalGeneration`
-replaces SGLang's. All `RL_KERNEL_KIMI_K31_*` names are defined once in
-`rl_engine/integrations/common/kimi_k31_strict_env.py` (shared with the trainer
-binding, item 39):
+replaces SGLang's. Under Miles, item 39's bootstrap (`sitecustomize`) forwards every
+`RL_KERNEL_KIMI_K31_*` variable into the Ray job and, with `STRICT=1`, sets
+`SGLANG_EXTERNAL_MODEL_PACKAGE` to this package; the two lines above are only needed
+for a standalone server.
+
+The shared variables are item 39's contract
+(`rl_engine/integrations/common/kimi_k31_strict_env.py`), read by the trainer and the
+rollout alike:
+
+| Variable | Rollout effect |
+| --- | --- |
+| `RL_KERNEL_KIMI_K31_STRICT=0\|1` | `1`: strict seams; `0`/unset: native model |
+| `RL_KERNEL_KIMI_K31_MODE=off\|audit\|strict` | defaults from `STRICT`; `off` / `audit` serve the native model |
+| `RL_KERNEL_KIMI_K31_ARITH=v1` | one backend per operator group, shared with the trainer: `kda=cuda` (`kda-recurrent-cuda-v1`), `situ_glu=cuda` (`situ-glu-cuda-v1`), ... |
+| `RL_KERNEL_KIMI_K31_<OP>_BACKEND` | diagnostic override (`KDA` / `SITU_GLU`: `cuda`, `triton`, `native` = unbind); recorded as an override, never `fallback_free` |
+| `RL_KERNEL_KIMI_K31_READBACK_DIR=<dir>` | one JSON line per eager forward in `rollout-r<rank>-p<pid>.jsonl`, item 39's schema (below) |
+
+and the rollout adds SGLang-only diagnostics
+(`kimi_k31_strict/rollout_env.py`):
 
 | Variable | Effect |
 | --- | --- |
-| `RL_KERNEL_KIMI_K31_STRICT=0\|1` | `1`: strict seams (default mode `strict`); `0`/unset: native model |
-| `RL_KERNEL_KIMI_K31_IMPL=cuda\|triton` | operator family for KDA and SiTU (default `cuda`; the router has one CUDA profile); must match the trainer |
-| `RL_KERNEL_KIMI_K31_READBACK_DIR=<dir>` | one JSON line per eager forward and rank in `sglang-gpu<device>-<pid>.jsonl` (below) |
-| `RL_KERNEL_KIMI_K31_SGLANG_MODE=passthrough\|strict\|noop_control` | `passthrough`: package loaded, native model; `noop_control`: the negative control (below) |
-| `RL_KERNEL_KIMI_K31_SGLANG_SEAMS=kda,router_top16,situ_glu` | diagnostic subset; a restricted run is not a gate run |
+| `RL_KERNEL_KIMI_K31_SGLANG_MODE=passthrough\|strict\|noop_control` | `passthrough`: package loaded, native model; `noop_control` (needs `STRICT=1`): the negative control (below) |
 | `RL_KERNEL_KIMI_K31_SGLANG_CAPTURE_DIR=<dir>`, `..._CAPTURE_LIMIT=<n>` | save input and output of the first `n` calls per seam and forward kind for the offline recompute |
+
+The router seam (`router_top16`) is not one of the contract's operator groups (the
+trainer keeps Megatron's router under `ARITH=v1`); it has one CUDA implementation and
+no override.
 
 Strict mode needs, in addition to Miles' flags:
 
@@ -81,7 +97,13 @@ pending operators and the strict K3.1 model assembly (item 27) exist.
 
 ## Evidence per forward
 
-A readback line (`RL_KERNEL_KIMI_K31_READBACK_DIR`) holds, for the rank that wrote it:
+A readback line (`RL_KERNEL_KIMI_K31_READBACK_DIR`) carries item 39's fields with
+`side: rollout`: `mode`, `arith`, `ops` (per contract group: requested backend, the
+backends that ran, profile, visits), `unbound`, `overrides`, `fallbacks`, `complete`,
+`fallback_free`. Visits come from the dispatch ledger below. The groups without an
+SGLang seam yet (`attn_res`, `dsa_topk`, `rmsnorm`, `logp`) stay requested with zero
+visits, so rollout lines are not `complete` until they are bound. Next to those, for
+the rank that wrote it:
 
 * `plugin`: `SGLANG_EXTERNAL_MODEL_PACKAGE`, the class SGLang instantiated, the
   native class it overrides, the mode;
@@ -104,8 +126,9 @@ the plain RL-Kernel operator) must reproduce the served outputs bit for bit.
 **Negative control.** `RL_KERNEL_KIMI_K31_SGLANG_MODE=noop_control` installs the
 same wrappers, but each wrapper calls SGLang's own op while reporting strict
 dispatch and the strict implementation IDs: what a monkeypatch that never reaches
-the kernel would look like. Its ledger passes the strict verdict (only
-`plugin.mode` says `noop_control`); the recompute must reject its captures.
+the kernel would look like. Its ledger passes the strict verdict and its shared
+fields read `mode: strict` with strict visits (only `sglang_mode` / `plugin.mode` say
+`noop_control`); the recompute must reject its captures.
 
 ## Check
 
@@ -158,9 +181,9 @@ are scoped accordingly:
 | --- | --- |
 | G0 fixture is live | the test update changes the native and strict prefill logprobs (a fixture whose outputs ignore the weights cannot catch anything) |
 | G1 passthrough == native | solo prefill and generation series bitwise equal (logprobs and tokens) within the DSA window, before and after the update |
-| G2 ledger + provenance | every strict rank's last readback line: `ledger_verdict.ok`, graph and eager |
+| G2 ledger + provenance | every strict rank's last readback line, graph and eager: `ledger_verdict.ok`; shared fields `side: rollout`, `mode: strict`, no override or fallback, `kda` / `situ_glu` visited on their requested backend only |
 | G3 strict seams bitwise | 0 mismatched calls; calls present for every seam in prefill and decode, before and after the update, and KDA chunked-prefill continuation |
-| G4 negative control | `noop_control` passes the ledger verdict as if it were strict, and its captures fail the recompute |
+| G4 negative control | `noop_control` passes the ledger verdict and the shared-field check as if it were strict, and its captures fail the recompute |
 | G5 KDA state continuity | state entering each captured step == state the previous step of that layer and slot left |
 | G6 strict graph == eager | solo series bitwise equal within the DSA window |
 
