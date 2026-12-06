@@ -764,3 +764,12 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_miles_adapter_shard_audit(
+    cur_shard: torch.Tensor,
+    prev_shard: torch.Tensor | None = None,
+    salt: int = 0,
+) -> torch.Tensor: ...
+def k31_miles_base_weight_freeze_guard(
+    base_weight: torch.Tensor,
+    salt: int = 0,
+) -> torch.Tensor: ...
