@@ -133,9 +133,54 @@ def test_layouts_batch_reorder_and_width(page_size, profile, dtype):
 
 
 @pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_paged_strided_decode(profile, dtype, record_property):
+    q, keys, _, _, vis = inputs(1, 32, dtype)
+    # Pad each page and each block. The sliced offset also misaligns some vector loads.
+    cache = keys.new_zeros(8192, 17, 1, 129)[:, :16, :, 1:]
+    assert cache.shape == (8192, 16, 1, 128) and not cache.is_contiguous()
+    cache[-1].copy_(keys[:16])
+    cache[3].copy_(keys[16:])
+    metadata = meta([[8191, 3]]), meta([32]), meta([0]), vis
+    kwargs = dict(profile=profile, logits_width=32, validate=False)
+    expected = qsa_indexer_score_paged(q, cache, *metadata, profile=profile)
+    contiguous = qsa_indexer_score_paged_cuda(q, cache.contiguous(), *metadata, **kwargs)
+    assert_fp32_bits_equal(contiguous, expected)
+
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    baseline = torch.cuda.memory_allocated()
+    result = qsa_indexer_score_paged_cuda(q, cache, *metadata, **kwargs)
+    torch.cuda.synchronize()
+    extra = torch.cuda.max_memory_allocated() - baseline
+    record_property("peak_extra_bytes", extra)
+    assert extra < 64 * 1024
+    assert_fp32_bits_equal(result, expected)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = qsa_indexer_score_paged_cuda(q, cache, *metadata, **kwargs)
+    graph.replay()
+    assert_fp32_bits_equal(captured, expected)
+    cache[-1].copy_(keys[16:])
+    graph.replay()
+    assert_fp32_bits_equal(captured, qsa_indexer_score_paged(q, cache, *metadata, profile=profile))
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_paged_rejects_strided_head(validate):
+    q, keys, _, _, vis = inputs(1, 1, torch.bfloat16)
+    cache = keys.new_empty(1, 16, 1, 256)[..., ::2]
+    args = q, cache, meta([[0]]), meta([1]), meta([0]), vis
+    for score in (qsa_indexer_score_paged_cuda, qsa_indexer_score_paged):
+        with pytest.raises(ValueError, match="k_cache requires unit last stride"):
+            score(*args, logits_width=1, validate=validate)
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
 def test_graph_snapshots(profile, dtype):
     q, k, _, _, _ = inputs(7, 48, dtype)
-    cache = k.reshape(3, 16, 1, 128)
+    cache = k.new_empty(3, 17, 1, 129)[:, :16, :, 1:]
+    cache.copy_(k.reshape(3, 16, 1, 128))
     pages, counts, seq, vis = (
         meta([[2], [0]]),
         meta([8, 12]),

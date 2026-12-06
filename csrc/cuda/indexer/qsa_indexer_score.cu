@@ -15,7 +15,7 @@ struct SingleRequest {
   int blocks;
   __device__ int sequence(int) const { return 0; }
   __device__ int count(int) const { return blocks; }
-  __device__ int64_t block(int, int b) const { return b; }
+  __device__ int64_t offset(int, int b) const { return int64_t(b) * 128; }
 };
 
 struct Packed {
@@ -33,21 +33,30 @@ struct Packed {
     return lo;
   }
   __device__ int count(int s) const { return key_cu[s + 1] - key_cu[s]; }
-  __device__ int64_t block(int s, int b) const { return int64_t(key_cu[s]) + b; }
+  __device__ int64_t offset(int s, int b) const { return (int64_t(key_cu[s]) + b) * 128; }
 };
 
 struct Paged {
   const int* table;
   const int* counts;
   const int* seq;
-  int64_t slots, page_size;
+  int64_t slots, page_size, page_stride, block_stride;
 
   __device__ int sequence(int row) const { return seq[row]; }
   __device__ int count(int s) const { return counts[s]; }
-  __device__ int64_t block(int s, int b) const {
-    return int64_t(table[s * slots + b / page_size]) * page_size + b % page_size;
+  __device__ int64_t offset(int s, int b) const {
+    const int page = table[s * slots + b / page_size];
+    return page * page_stride + (b % page_size) * block_stride;
   }
 };
+
+// A view can start at an odd offset, and padding can change alignment from block to block.
+template <typename T>
+__device__ __forceinline__ float4 load_key(const T* ptr) {
+  if (uintptr_t(ptr) % (4 * sizeof(T)) == 0) return qsa::load_four(ptr);
+  return make_float4(qsa::decode(ptr[0]), qsa::decode(ptr[1]),
+                     qsa::decode(ptr[2]), qsa::decode(ptr[3]));
+}
 
 constexpr int kWarps = 4, kColumns = 16;
 
@@ -71,7 +80,7 @@ __global__ void score_tiled(const T* q, const T* keys, Layout layout, const int*
   const int64_t base = int64_t(blockIdx.x) * kColumns;
   const int tile_width = min(int64_t(kColumns), width - base);
   for (int i = warp; i < kColumns && base + i < count; i += kWarps)
-    tile[i][lane] = qsa::load_four(keys + layout.block(shared_seq, base + i) * 128 + lane * 4);
+    tile[i][lane] = load_key(keys + layout.offset(shared_seq, base + i) + lane * 4);
   __syncthreads();
   if (row < rows) {
     for (int i = 0; i < tile_width; ++i) {
@@ -79,7 +88,7 @@ __global__ void score_tiled(const T* q, const T* keys, Layout layout, const int*
       if (base + i < visible[row]) {
         // Request boundaries and interleaved paged rows may split a CTA.
         float4 key = seq == shared_seq ? tile[i][lane] :
-            qsa::load_four(keys + layout.block(seq, base + i) * 128 + lane * 4);
+            load_key(keys + layout.offset(seq, base + i) + lane * 4);
         s = qsa::score(query, key);
       }
       if (lane == 0) logits[row * width + base + i] = s;
@@ -100,7 +109,7 @@ __global__ void score_decode(const T* q, const T* keys, Layout layout, const int
 #pragma unroll
     for (int h = 0; h < 4; ++h)
       query[h] = qsa::load_four(q + (int64_t(row) * 4 + h) * 128 + lane * 4);
-    float4 key = qsa::load_four(keys + layout.block(layout.sequence(row), b) * 128 + lane * 4);
+    float4 key = load_key(keys + layout.offset(layout.sequence(row), b) + lane * 4);
     s = qsa::score(query, key);
   }
   if (lane == 0) logits[row * width + b] = s;
@@ -116,16 +125,13 @@ at::Tensor launch(at::Tensor q, at::Tensor k, Layout layout, at::Tensor vis, int
   TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(1) == 4 && q.size(2) == 128 &&
               q.is_contiguous() && (q.scalar_type() == at::kBFloat16 ||
               q.scalar_type() == at::kFloat8_e4m3fn), "invalid QSA query");
-  check_tensor(k, q, q.scalar_type());
   check_tensor(vis, q, at::kInt);
   TORCH_CHECK(vis.dim() == 1 && vis.size(0) == q.size(0) && width >= 0, "invalid QSA output shape");
   const c10::cuda::CUDAGuard guard(q.device());
   auto out = at::empty({q.size(0), width}, q.options().dtype(at::kFloat));
   if (!out.numel()) return out;
-  // A contiguous view can start at an odd storage offset. Vector loads need
-  // four-element alignment. Only these unusual views need an aligned copy.
+  // Query heads use aligned vector loads.
   if (uintptr_t(q.data_ptr()) % (4 * q.element_size())) q = q.clone();
-  if (uintptr_t(k.data_ptr()) % (4 * k.element_size())) k = k.clone();
   auto stream = at::cuda::getCurrentCUDAStream();
   auto run = [&](auto* query) {
     using T = std::remove_pointer_t<decltype(query)>;
@@ -206,6 +212,7 @@ __global__ void decode_bytes(const uint8_t* bits, float* out, int64_t n) {
 
 at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tensor kcu,
                             at::Tensor vis, int64_t width) {
+  check_tensor(k, q, q.scalar_type());
   check_tensor(qcu, q, at::kInt);
   check_tensor(kcu, q, at::kInt);
   TORCH_CHECK(qcu.dim() == 1 && qcu.numel() > 0 && qcu.sizes() == kcu.sizes() &&
@@ -216,17 +223,21 @@ at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tens
   return launch(q, k, layout, vis, width);
 }
 
-at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k, at::Tensor pages, at::Tensor counts,
+at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, at::Tensor counts,
                            at::Tensor seq, at::Tensor vis, int64_t width) {
   check_tensor(pages, q, at::kInt);
   check_tensor(counts, q, at::kInt);
   check_tensor(seq, q, at::kInt);
-  TORCH_CHECK(k.dim() == 4 && k.size(1) > 0 && k.size(2) == 1 && k.size(3) == 128 &&
+  TORCH_CHECK(k_cache.dim() == 4 && k_cache.size(1) > 0 && k_cache.size(2) == 1 && k_cache.size(3) == 128 &&
               pages.dim() == 2 && counts.dim() == 1 && counts.size(0) == pages.size(0) &&
               seq.dim() == 1 && seq.size(0) == q.size(0), "invalid QSA paged metadata");
+  TORCH_CHECK(k_cache.device() == q.device() && k_cache.scalar_type() == q.scalar_type(),
+              "k_cache must match the query device and dtype");
+  TORCH_CHECK_VALUE(k_cache.stride(-1) == 1 && k_cache.stride(0) >= 0 && k_cache.stride(1) >= 0,
+                    "k_cache requires unit last stride and nonnegative page and block strides");
   Paged layout{pages.data_ptr<int>(), counts.data_ptr<int>(), seq.data_ptr<int>(),
-               pages.size(1), k.size(1)};
-  return launch(q, k, layout, vis, width);
+               pages.size(1), k_cache.size(1), k_cache.stride(0), k_cache.stride(1)};
+  return launch(q, k_cache, layout, vis, width);
 }
 
 std::vector<at::Tensor> qsa_compress_mean4(at::Tensor raw, at::Tensor cu, at::Tensor pos,

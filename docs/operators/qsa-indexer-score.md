@@ -9,7 +9,7 @@ Import the golden functions from `rl_engine.kernels.ops.pytorch.indexer` and the
 - `qsa_compress_keys_mean4(raw_keys, token_cu_seqlens, positions=None)` takes packed BF16 keys shaped `[T, 1, 128]`. In each complete group, it adds keys in token order in FP32, multiplies by 0.25, and rounds once to BF16. It returns pooled keys, int32 cumulative block counts, and the supplied int64 coordinates of each group's first token. Omitted positions start at zero for each request.
 - `qsa_compress_keys_mean4_step(raw_keys, token_cu_seqlens, positions, state)` also returns the next `QsaCompressState`. Supply absolute positions shaped `[T]` or `[T, 3]` on every step. State holds BF16 `tail_keys[S, 3, 1, 128]`, int32 `tail_len[S]`, and int64 `tail_first_pos[S]` or `[S, 3]`. Initialize lengths to zero, reorder all three tensors with request identity, and reset reused slots. Each call's block offsets count completions in that call. The open group's tokens remain in the causal tail.
 - The caller applies GemmaRMSNorm with the `1 + w` convention and epsilon `1e-6`, applies the model's rotary transform using the query or first-key coordinates, then casts to the selected profile. Both scoring operands use BF16 for `profile="bf16"` or scale-free E4M3FN for `profile="fp8"`.
-- Packed scoring takes `q[T,4,128]`, `k[B,1,128]` (also `[B,128]`), query and key cumulative offsets `[S+1]`, and visible counts `[T]`. Paged scoring takes the same Q, `k_cache[P,page_size,1,128]`, `page_table[S,max_pages]`, **`seq_num_blocks[S]`**, `token_to_seq[T]`, and visible counts. All scoring metadata is int32 on the operands' device. Live page IDs identify physical pages. Unused table slots can hold sentinels. A request with one logical block in a 16-block page can expose at most one block.
+- Packed scoring takes `q[T,4,128]`, `k[B,1,128]` (also `[B,128]`), query and key cumulative offsets `[S+1]`, and visible counts `[T]`. Paged scoring takes the same Q, `k_cache[P,page_size,1,128]`, `page_table[S,max_pages]`, **`seq_num_blocks[S]`**, `token_to_seq[T]`, and visible counts. The cache requires a unit stride along the head dimension and nonnegative page and block strides. CUDA reads padded cache views directly. All scoring metadata is int32 on the operands' device. Live page IDs identify physical pages. Unused table slots can hold sentinels. A request with one logical block in a 16-block page can expose at most one block.
 
 `qsa_visible_blocks` uses the one-dimensional logical token index. Index 3 exposes the first block, index 7 the second, and padding at −1 exposes zero. Rotary coordinates may repeat in multimodal input. Eager validation defaults the output width to the largest logical block count, or zero for an empty batch. An explicit width may be smaller if every visible prefix fits.
 
@@ -111,9 +111,9 @@ KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_SM90=1 \
   python setup.py build_ext --inplace --build-temp "${TMPDIR}/build"
 
 python -m pytest -v -rs --basetemp="${TMPDIR}/pytest" tests/ops/indexer/
-python benchmarks/benchmark_qsa_indexer_score.py
+python -m benchmarks.benchmark_qsa_indexer_score
 # In an environment with vLLM at the pinned revision:
-# python benchmarks/benchmark_qsa_indexer_score.py --vllm
+# python -m benchmarks.benchmark_qsa_indexer_score --vllm
 ```
 
-The H200 verification run compiled the updated bindings and QSA source with C++20 for SM90a and linked against the `93384d0f` base objects. The incremental CUDA build used `--fmad=false`. The full-build source uses explicit `__fmul_rn` and `__fadd_rn` at every arithmetic edge and rejects fast math.
+The H200 verification run compiled the updated bindings and QSA source with the full-build C++20 flags for SM90a and linked against the `93384d0f` base objects. The scorer uses explicit `__fmul_rn` and `__fadd_rn` at every arithmetic edge and rejects fast math.

@@ -459,7 +459,7 @@ def qsa_score_packed(
 ) -> torch.Tensor: ...
 def qsa_score_paged(
     q: torch.Tensor,
-    k: torch.Tensor,
+    k_cache: torch.Tensor,
     pages: torch.Tensor,
     counts: torch.Tensor,
     seq: torch.Tensor,

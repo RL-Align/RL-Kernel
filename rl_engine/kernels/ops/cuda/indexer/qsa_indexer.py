@@ -147,7 +147,7 @@ def qsa_indexer_score_paged_cuda(
     )
     return _extension().qsa_score_paged(
         q.contiguous(),
-        k_cache.contiguous(),
+        k_cache,
         page_table.contiguous(),
         seq_num_blocks.contiguous(),
         token_to_seq.contiguous(),

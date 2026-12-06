@@ -558,7 +558,7 @@ std::vector<torch::Tensor> fp8_group_quant_tokens_forward(torch::Tensor x, bool 
 // Qwen4 strict QSA indexer (csrc/cuda/indexer/qsa_indexer_score.cu).
 at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tensor kcu,
                             at::Tensor vis, int64_t width);
-at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k, at::Tensor pages, at::Tensor counts,
+at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, at::Tensor counts,
                            at::Tensor seq, at::Tensor vis, int64_t width);
 std::vector<at::Tensor> qsa_compress_mean4(at::Tensor raw, at::Tensor cu, at::Tensor pos,
                                            at::Tensor old, at::Tensor lens, at::Tensor old_pos,

@@ -246,6 +246,8 @@ def _paged_width(q, k, pages, counts, seq, vis, width, profile, validate) -> int
     _check_inputs(q, k, vis, profile, width, validate)
     if k.ndim != 4 or k.shape[2:] != (1, 128) or k.shape[1] < 1:
         raise ValueError("k_cache must have shape [pages, positive page_size, 1, 128]")
+    if k.stride(-1) != 1 or k.stride(0) < 0 or k.stride(1) < 0:
+        raise ValueError("k_cache requires unit last stride and nonnegative page and block strides")
     if pages.ndim != 2:
         raise ValueError("page_table must have shape [num_seqs, max_pages]")
     _tensor(pages, "page_table", tuple(pages.shape), torch.int32, q.device)
