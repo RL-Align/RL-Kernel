@@ -226,6 +226,22 @@ def test_verl_sample_matches_padded_golden():
     assert deltas.tolist() == [_vllm_prompt_positions(prompt)[1]]
 
 
+def test_left_padded_delta_counts_unmasked_tokens():
+    # transformers decodes at attention_mask.cumsum(-1) - 1 + delta, so the
+    # first generated token's index is the number of unmasked prompt tokens,
+    # not the padded width.
+    prompt = SCENARIOS["image_video_image"]()
+    n, left = len(prompt.ids), 5
+    ids = torch.tensor([[PAD] * left + prompt.ids])
+    mask = torch.ones_like(ids)
+    mask[0, :left] = 0
+    _, deltas = mrope_vision_positions(ids, *grids(prompt), attention_mask=mask)
+
+    _, delta = _vllm_prompt_positions(prompt)
+    decoded = vllm.MRotaryEmbedding.get_next_input_positions(delta, n, n + 1)
+    assert int(mask.sum()) + int(deltas[0]) == decoded[0][0]
+
+
 def test_verl_packed_batch_matches_packed_golden():
     prompts = [SCENARIOS["image"](), SCENARIOS["text_only"](), SCENARIOS["video"]()]
     width = max(len(p.ids) for p in prompts) + 1

@@ -171,8 +171,10 @@ def mrope_vision_positions(
     ``[3, T]`` or ``[3, B, S]`` (rows T, H, W; padding gets 0, as in
     transformers), the layouts ``NativeMRoPEOp`` and ``mrope_cuda`` take.
     ``deltas`` is int64 ``[B]``: a token generated at ``index`` of sequence
-    ``b`` sits at ``index + deltas[b]``. Image rows and video frames are
-    consumed in reading order across the batch.
+    ``b`` sits at ``index + deltas[b]``, where ``index`` counts the unmasked
+    tokens before it, as transformers' ``attention_mask.cumsum(-1) - 1`` and
+    vLLM's request-local index do. Padding, left or right, does not shift it.
+    Image rows and video frames are consumed in reading order across the batch.
     """
     _check_index_tensor("input_ids", input_ids, (1, 2))
     _validate_token_ids(image_token_id, video_token_id, spatial_merge_size)
