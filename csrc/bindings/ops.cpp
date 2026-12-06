@@ -577,6 +577,20 @@ std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Te
                                                       torch::Tensor cos_sin_cache,
                                                       torch::Tensor weights, double softmax_scale,
                                                       double head_scale);
+// Kimi-K3.1 DSA indexer (csrc/cuda/indexer/dsa_indexer_scores.cu)
+torch::Tensor dsa_indexer_layer_norm_cuda(const torch::Tensor& raw, const torch::Tensor& weight,
+                                         const torch::Tensor& bias);
+std::vector<torch::Tensor> dsa_indexer_quantize_q_cuda(const torch::Tensor& q,
+                                                      const torch::Tensor& gate);
+std::vector<torch::Tensor> dsa_indexer_quantize_k_cuda(const torch::Tensor& k);
+void dsa_indexer_store_k_cuda(const torch::Tensor& k, torch::Tensor cache,
+                             const torch::Tensor& slots, int64_t page_size);
+torch::Tensor dsa_indexer_scores_cuda(const torch::Tensor& q, const torch::Tensor& keys,
+                                     const torch::Tensor& weights,
+                                     const std::optional<torch::Tensor>& scales,
+                                     const torch::Tensor& starts, const torch::Tensor& ends,
+                                     int64_t width, const std::optional<torch::Tensor>& table,
+                                     int64_t page_size);
 // DSv4 indexer compressor (csrc/cuda/compressor/compress_fp8.cu)
 void compress_indexer_fp8_cuda(torch::Tensor state_cache, torch::Tensor block_table,
                                torch::Tensor token_to_req, torch::Tensor positions,
@@ -748,6 +762,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Token-direction 128-group FP8 quantization of x.T for wgrad");
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
+    m.def("dsa_indexer_layer_norm", &dsa_indexer_layer_norm_cuda,
+          "Kimi-K3.1 DSA key LayerNorm with sequential FP32 reductions");
+    m.def("dsa_indexer_quantize_q", &dsa_indexer_quantize_q_cuda,
+          "Kimi-K3.1 DSA E4M3FN query quantization and rounded head-gate weights");
+    m.def("dsa_indexer_quantize_k", &dsa_indexer_quantize_k_cuda,
+          "Kimi-K3.1 DSA E4M3FN key quantization and FP32 scales");
+    m.def("dsa_indexer_store_k", &dsa_indexer_store_k_cuda,
+          "Kimi-K3.1 DSA fused BF16 to SGLang SoA FP8 key cache");
+    m.def("dsa_indexer_scores", &dsa_indexer_scores_cuda,
+          "Kimi-K3.1 DSA sequential non-FMA BF16 or FP8 scores");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
           "DSv4 indexer compressor: window softmax, RMSNorm, RoPE, FP8 entry into the K cache");
     m.def("compress_main_ds_mla", &compress_main_ds_mla_cuda,
