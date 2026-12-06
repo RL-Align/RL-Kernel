@@ -486,11 +486,19 @@ def install_mlp_seams(model: nn.Module, ctx: SeamContext, seams: tuple[str, ...]
                 if not hasattr(module.topk, "_rlk_seam"):
                     _bind(module.topk, TopKSeam(module.topk, module.gate, ctx, module.layer_idx))
                 router += 1
-            # the merged-front fast paths compute the router (and the shared gate_up)
-            # inside one fused GEMM and would bypass both seams
-            module._front_w = None
-            module._front_sizes = None
-            for prop in ("_eligible_for_fused_front", "_routing_contract_ok", "_ep_front_eligible"):
+            # The merged-front fast paths compute the router (and the shared gate_up)
+            # inside one fused GEMM and would bypass both seams: switch them off through
+            # their cached-property gates (SGLang pops these on every re-merge, so this
+            # runs after each load). ``_front_w`` itself stays: the gate, shared gate_up
+            # and latent down weights are views into it, and SGLang re-merges into the
+            # same buffer on online updates, which keeps the pointers captured in CUDA
+            # graphs valid; dropping it makes the re-merge allocate a new buffer.
+            for prop in (
+                "_eligible_for_fused_front",
+                "_front_fp32",
+                "_routing_contract_ok",
+                "_ep_front_eligible",
+            ):
                 module.__dict__[prop] = False
             if getattr(module, "_use_mega_moe", False):
                 raise RuntimeError("strict Kimi-K3.1 does not run MegaMoE")

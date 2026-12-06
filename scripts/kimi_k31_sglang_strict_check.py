@@ -296,8 +296,10 @@ def update_tensors() -> list[tuple[str, Any]]:
     # load_weights call (a dummy-loaded fixture never had one): re-send them with
     # dummy-like values
     indexer_tensors = [
-        (f"{indexer}.wq_b.weight", rand((idx_heads * idx_dim, text["q_lora_rank"]), 16,
-                                        -1e-3, 1e-3, bf16)),  # fmt: skip
+        (
+            f"{indexer}.wq_b.weight",
+            rand((idx_heads * idx_dim, text["q_lora_rank"]), 16, -1e-3, 1e-3, bf16),
+        ),  # fmt: skip
         (f"{indexer}.wk.weight", rand((idx_dim, hidden), 17, -1e-3, 1e-3, bf16)),
         (f"{indexer}.weights_proj.weight", rand((idx_heads, hidden), 18, -1e-3, 1e-3, bf16)),
         (f"{indexer}.k_norm.weight", rand((idx_dim,), 19, -1e-3, 1e-3, fp32)),
