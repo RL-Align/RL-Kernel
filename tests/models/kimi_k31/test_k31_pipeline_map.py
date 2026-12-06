@@ -80,9 +80,7 @@ def test_wire_bytes_per_token():
     assert b.wire_shapes(16, 7168) == {"hidden": (16, 7168), "block_residual": (16, 7, 7168)}
 
 
-@pytest.mark.parametrize(
-    "cuts", [(0,), (13,), (5, 5), (7, 3)]
-)
+@pytest.mark.parametrize("cuts", [(0,), (13,), (5, 5), (7, 3)])
 def test_bad_cuts_refused(cuts):
     with pytest.raises(StageMapError):
         plan_stages(13, len(cuts) + 1, cuts=cuts)
@@ -122,9 +120,7 @@ def test_every_lora_key_on_exactly_one_stage():
         owners = {k: m.owner(k) for k in keys}
         for s in m.stages:
             mine = sorted(k for k, o in owners.items() if o == s.pp_rank)
-            expect = sorted(
-                k for k in keys if s.lo <= int(k.split(".")[1]) < s.hi
-            )
+            expect = sorted(k for k in keys if s.lo <= int(k.split(".")[1]) < s.hi)
             assert mine == expect
 
 

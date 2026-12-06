@@ -75,9 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.pp > 1:
         import torch.distributed as dist
 
-        dist.init_process_group(
-            "nccl", device_id=device, timeout=datetime.timedelta(minutes=20)
-        )
+        dist.init_process_group("nccl", device_id=device, timeout=datetime.timedelta(minutes=20))
 
     cuts = tuple(int(c) for c in args.cuts.split(",") if c)
     stage_map = plan_stages(args.layers, args.pp, policy=args.policy, cuts=cuts or None)
@@ -154,9 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         ok = phase("train", True)
     if ok:
         saved["grads"] = {k: p.grad.detach().cpu().clone() for k, p in named if p.grad is not None}
-        summary["grad_digests"] = {
-            k: kp.digest(p.grad) for k, p in named if p.grad is not None
-        }
+        summary["grad_digests"] = {k: kp.digest(p.grad) for k, p in named if p.grad is not None}
 
         def gathered(value):
             return pipe._gather(value)
@@ -174,9 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             "grad_norm": norm,
             "clip_coef": coef,
             "sync_digests": sync,
-            "sync_roundtrip_equal": all(
-                torch.equal(exported[k], roundtrip[k]) for k in exported
-            )
+            "sync_roundtrip_equal": all(torch.equal(exported[k], roundtrip[k]) for k in exported)
             and set(exported) == set(roundtrip),
             "sync_bytes": int(sum(v.numel() * v.element_size() for v in exported.values())),
         }

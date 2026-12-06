@@ -57,19 +57,16 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.contracts.operators.attn_res import AttnResContract
-from rl_engine.models.kimi_k31.lora import (
-    K31LayerLoraBundle,
-    K31LoraAdapter,
-)
+from rl_engine.models.kimi_k31.lora import K31LayerLoraBundle, K31LoraAdapter
 from rl_engine.models.kimi_k31.pipeline_map import K31Stage, K31StageMap
+from rl_engine.validation.k31_capacity_fixture.capacity import KIMI_K31_OFFICIAL_DSA_LAYERS_1BASED
 
 CONTRACT = "k31-pipeline-v1"
 SCHEDULES = ("serial", "gpipe", "1f1b")
 CONTROLS = ("wire_hidden", "stage_hidden", "wire_grad", "stage_grad", "wire_dtype", "drop_state")
 WIRE = ("hidden", "block_residual")
 # 1-based Gated-DSA layers of the pinned config (``linear_attn_config.full_attn_layers``).
-DSA_LAYERS_1BASED = (4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80)
-DSA_LAYERS_1BASED += (84, 88, 92, 93)
+DSA_LAYERS_1BASED: tuple[int, ...] = KIMI_K31_OFFICIAL_DSA_LAYERS_1BASED
 _PREFIX = "language_model.model."
 
 # See ``rl_engine.validation.models.h3_pipeline`` (#874): NCCL's lazy point-to-point connect with
@@ -202,13 +199,13 @@ def lora_targets(index: int, dims: FixtureDims) -> dict[str, dict[str, tuple[int
         attn = {"q_a_proj": (H, dims.q_lora_rank), "o_proj": (dims.q_lora_rank, H)}
     out: dict[str, dict[str, tuple[int, int]]] = {"attention": attn}
     if index < dims.first_k_dense:
-        I = dims.dense_inter
-        out["dense_mlp"] = {"gate_proj": (H, I), "up_proj": (H, I), "down_proj": (I, H)}
+        inter = dims.dense_inter
+        out["dense_mlp"] = {"gate_proj": (H, inter), "up_proj": (H, inter), "down_proj": (inter, H)}
     else:
-        I = dims.shared_inter
+        inter = dims.shared_inter
         out["shared_experts"] = {
-            "shared_gate_up_proj": (H, 2 * I),
-            "shared_down_proj": (I, H),
+            "shared_gate_up_proj": (H, 2 * inter),
+            "shared_down_proj": (inter, H),
         }
     return out
 
@@ -344,15 +341,15 @@ class K31PipelineFixture:
                 self._w(p + "self_attn.q_a_proj.weight", dims.q_lora_rank, H)
                 self._w(p + "self_attn.o_proj.weight", H, dims.q_lora_rank)
             if i < dims.first_k_dense:
-                I = dims.dense_inter
-                self._w(p + "mlp.gate_proj.weight", I, H)
-                self._w(p + "mlp.up_proj.weight", I, H)
-                self._w(p + "mlp.down_proj.weight", H, I)
+                inter = dims.dense_inter
+                self._w(p + "mlp.gate_proj.weight", inter, H)
+                self._w(p + "mlp.up_proj.weight", inter, H)
+                self._w(p + "mlp.down_proj.weight", H, inter)
             else:
-                I, q = dims.shared_inter, p + "block_sparse_moe.shared_experts."
-                self._w(q + "gate_proj.weight", I, H)
-                self._w(q + "up_proj.weight", I, H)
-                self._w(q + "down_proj.weight", H, I)
+                inter, q = dims.shared_inter, p + "block_sparse_moe.shared_experts."
+                self._w(q + "gate_proj.weight", inter, H)
+                self._w(q + "up_proj.weight", inter, H)
+                self._w(q + "down_proj.weight", H, inter)
             self.lora[i] = self._make_lora(i, lora_seed)
         if stage.last:
             self._norm("norm.weight")
@@ -511,7 +508,10 @@ class K31PipelineFixture:
             return self._linear_lora(i, "dense_mlp", "down_proj", act, p + "down_proj.weight")
         p = f"layers.{i}.block_sparse_moe.shared_experts."
         base = torch.cat(
-            (F.linear(x, self.w(p + "gate_proj.weight")), F.linear(x, self.w(p + "up_proj.weight"))),
+            (
+                F.linear(x, self.w(p + "gate_proj.weight")),
+                F.linear(x, self.w(p + "up_proj.weight")),
+            ),
             -1,
         )
         gu = self._lora(i, "shared_experts", "shared_gate_up_proj", base, x)
@@ -933,7 +933,11 @@ def run_serial(
             ends = []
             for s, mod in enumerate(mods):
                 if s > 0:
-                    if control is not None and control.kind == "drop_state" and control.boundary == mod.stage.lo:
+                    if (
+                        control is not None
+                        and control.kind == "drop_state"
+                        and control.boundary == mod.stage.lo
+                    ):
                         carried = (carried[0], carried[1][:, :-1])  # fmt: skip
                     recv = tuple(
                         t.detach().clone().requires_grad_(train and t.requires_grad)
@@ -1009,4 +1013,3 @@ __all__ = [
     "set_nccl_env",
     "wire_problems",
 ]
-

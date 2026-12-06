@@ -310,7 +310,9 @@ def validate_stage_map(stage_map: K31StageMap, config: Any = None) -> dict[str, 
                 f"schedule has {schedule[s.lo].entries_in}"
             )
         if s.entries_out != schedule[s.hi - 1].entries_out:
-            raise StageMapError(f"stage {i} hands on {s.entries_out} block entries, schedule differs")
+            raise StageMapError(
+                f"stage {i} hands on {s.entries_out} block entries, schedule differs"
+            )
         if i > 0 and stages[i - 1].entries_out != s.entries_in:
             raise StageMapError(
                 f"boundary {s.lo}: stage {i - 1} sends {stages[i - 1].entries_out} entries, "

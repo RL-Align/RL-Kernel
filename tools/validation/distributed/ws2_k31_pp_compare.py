@@ -131,8 +131,14 @@ def compare(ref: dict[str, Any], cell: dict[str, Any]) -> dict[str, Any]:
             g = tensor_map_diff(
                 {k: v for k, v in _merged(ref, "grads").items() if k in pt["grads"]}, pt["grads"]
             )
-            per_stage.append({"stage": j["stage"]["pp_rank"], "layers": [j["stage"]["lo"],
-                              j["stage"]["hi"]], "lora_keys": g["keys"], "unequal": g["unequal"]})  # fmt: skip
+            per_stage.append(
+                {
+                    "stage": j["stage"]["pp_rank"],
+                    "layers": [j["stage"]["lo"], j["stage"]["hi"]],
+                    "lora_keys": g["keys"],
+                    "unequal": g["unequal"],
+                }
+            )
         res["per_stage_lora"] = per_stage
     for ph in ("eval", "train"):
         rt = _merged(ref, f"trace_{ph}")
@@ -168,6 +174,7 @@ def to_markdown(rows: list[dict[str, Any]]) -> str:
     )
     lines = []
     for r in rows:
+
         def m(ph):
             d = r[f"logp_{ph}"]
             return f"{d['mismatched']}/{d['tokens']}" if d.get("tokens") else "-"

@@ -172,13 +172,21 @@ def full93_report(out: Path) -> dict[str, Any]:
     (out / "full93_stage_maps.json").write_text(json.dumps(report, indent=1))
 
     fig, ax = plt.subplots(figsize=(8, 3.6))
-    for (name, color, marker) in (("pp8_block_aligned", S1, "o"), ("pp16_even_layers", S2, "s")):
+    from rl_engine.contracts.operators.attn_res import attn_res_layer_schedule
+
+    sched = attn_res_layer_schedule(93)
+    every = [(c, (sched[c].entries_in + 1) * spec.hidden_size * 2 / 1024) for c in range(1, 93)]
+    ax.step([c for c, _ in every], [w for _, w in every], where="post", color=AXIS, lw=1.2,
+            label="any cut layer")  # fmt: skip
+    styles = (
+        ("pp16_even_layers", dict(marker="s", ms=7, color=S2, mec="white", mew=1.5)),
+        ("pp8_block_aligned", dict(marker="o", ms=12, mfc="none", mec=S1, mew=2)),
+    )
+    for name, style in styles:
         bs = report[name]["boundaries"]
         xs = [b["layer"] for b in bs]
         ys = [w / 1024 for w in report[name]["wire_bytes_per_token"]]
-        ax.plot(xs, ys, color=color, lw=2, marker=marker, ms=6, label=name.replace("_", " "))
-        ax.annotate(name.replace("_", " "), (xs[-1], ys[-1]), xytext=(4, 0),
-                    textcoords="offset points", fontsize=7, color=INK, va="center")  # fmt: skip
+        ax.plot(xs, ys, ls="none", label=name.replace("_", " ") + " cuts", **style)
     ax.set_xlabel("boundary = first layer of the receiving stage", fontsize=8, color=INK2)
     ax.set_ylabel("KiB per token, one direction", fontsize=8, color=INK2)
     ax.set_ylim(0, None)
@@ -206,7 +214,7 @@ def full93_report(out: Path) -> dict[str, Any]:
             ax.text(xi, t, f"{t:.0f}", ha="center", va="bottom", fontsize=6.5, color=INK)
         ax.set_xticks(x)
         ax.set_xticklabels([f"s{i}" for i in x], fontsize=7)
-        ax.set_title(name.replace("_", " "), fontsize=8.5, color=INK, loc="left")
+        ax.set_title(name.replace("_", " "), fontsize=8.5, color=INK, loc="left", pad=14)
         _style(ax)
     axes[0].set_ylabel("checkpoint GiB per stage", fontsize=8, color=INK2)
     axes[0].legend(fontsize=6.5, frameon=False, loc="lower left")
