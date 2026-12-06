@@ -259,6 +259,10 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
+            # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
+            cuda_sources.append("csrc/cuda/norm/attn_res.cu")
+            # Fused strict AttnRes output mix + RMSNorm (RFC #924 item 51).
+            cuda_sources.append("csrc/cuda/norm/attn_res_norm.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
             # DSv4 attention query / output side.
