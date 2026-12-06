@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -94,6 +95,8 @@ def report():
     )
     result["backend_environments"] = environments
     result["cases"].extend(lt["cases"])
+    result["status_counts"] = dict(Counter(c["status"] for c in result["cases"]))
+    print("Qualification verdicts", json.dumps(result["status_counts"]))
     print("family          cases  median strict/native (executable cases)")
     for family in dict.fromkeys(c["family"] for c in result["cases"]):
         cases = [c for c in result["cases"] if c["family"] == family]

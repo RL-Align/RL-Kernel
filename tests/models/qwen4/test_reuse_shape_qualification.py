@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+from collections import Counter
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -27,7 +30,12 @@ def test_shape_catalog():
         q.FAMILIES
     )
     assert all(row["owner"] for row in q.COVERAGE)
-    assert set(q.STATUSES) == {"passed", "qualified_with_gap", "fail_closed_unsupported"}
+    assert set(q.STATUSES) == {
+        "passed",
+        "qualified_with_gap",
+        "fail_closed_unsupported",
+        "missing_binding",
+    }
 
 
 def test_folding_rounds_before_multiply():
@@ -44,6 +52,30 @@ def test_verdict_requires_evidence():
     case.update(status="unknown")
     with pytest.raises(AssertionError):
         q.validate_case(case)
+
+
+def test_hopper_report_status_counts():
+    artifact = Path(__file__).resolve().parents[3] / (
+        "docs/validation/qwen4-qw4-08-reuse-qualification-hopper.json"
+    )
+    report = json.loads(artifact.read_text())
+    counts = Counter(case["status"] for case in report["cases"])
+    assert report["status_counts"] == counts
+    assert set(counts) == set(q.STATUSES)
+    assert counts["missing_binding"] == 2 and counts["fail_closed_unsupported"] == 4
+    for case in report["cases"]:
+        q.validate_case(case)
+        if case["execution_ok"] and case["shape"].get("T", 0) > 1:
+            token_grads = set(case["batch_invariance"]) & {
+                "dX",
+                "dX_mlp",
+                "dX_gate",
+                "dlogits",
+                "dGate",
+                "dUp",
+            }
+            if token_grads:
+                assert set(case["isolated_row"]["outputs"]) == token_grads
 
 
 def test_local_smoke():
@@ -91,7 +123,7 @@ def test_hopper_family(family, monkeypatch):
             else ("backward", "SM90LMHeadOp", "dX")
         )
         failed = records[direction]
-        assert failed["status"] == "fail_closed_unsupported"
+        assert failed["status"] == "missing_binding"
         assert failed["latency"] is None and failed["actual_kernel_launch"] is None
         rejection = failed["rejection"]
         assert rejection["exception_type"] == "AttributeError"
@@ -151,6 +183,24 @@ def test_hopper_family(family, monkeypatch):
         ]
         assert any(c.get("rejection", {}).get("exception_type") == "RuntimeError" for c in cases)
     if family == "logprob":
+        batched = {
+            (c["operator"], c["shape"]["T"]): c
+            for c in cases
+            if c["direction"] == "dX" and c["shape"]["T"] > 1
+        }
+        assert set(batched) == {
+            (op, t)
+            for op in ("FusedLinearLogpSM90Op", "sm90_deterministic_linear_logp")
+            for t in (8, 32, 128)
+        }
+        for case in batched.values():
+            assert case["isolated_row"]["index"] == 1
+            assert case["isolated_row"]["outputs"]["dX"]["elements"] == q.H
+        fused = batched["FusedLinearLogpSM90Op", 32]
+        assert fused["status"] == "qualified_with_gap" and not fused["batch_invariance"]["dX"]
+        observed = fused["gap_details"]["observed"]["isolated row 1 dX"]
+        assert observed == fused["isolated_row"]["outputs"]["dX"]
+        assert (observed["differing"], observed["max_abs"]) == (20, 0.0001220703125)
         singleton = {
             c["operator"]: c for c in gaps if c["direction"] == "dX" and c["shape"]["T"] == 1
         }
@@ -185,10 +235,16 @@ def test_hopper_family(family, monkeypatch):
             for direction in ("forward", "dX", "dW")
         }
         for (_, _, direction), case in folded.items():
-            assert case["fp32_1_plus_w"]["differing"] > 0
-            assert not case["model_semantics_match"] and case["status"] == "qualified_with_gap"
+            metrics = case["fp32_1_plus_w"]
             if direction == "dW":
-                assert case["fp32_1_plus_w"]["equal_after_bf16_cast"]
+                assert case["model_semantics_match"] and case["status"] == "passed"
+                assert metrics["actual_dtype"] == metrics["expected_dtype"] == "torch.bfloat16"
+                assert metrics["differing"] == metrics["max_abs"] == 0
+                precision = metrics["effective_weight_gradient"]
+                assert precision["differing"] > 0 and precision["equal_after_bf16_cast"]
+            else:
+                assert metrics["differing"] > 0
+                assert not case["model_semantics_match"] and case["status"] == "qualified_with_gap"
         dx = folded[16, 2048, "dX"]["fp32_1_plus_w"]
         assert (dx["differing"], dx["elements"], dx["max_abs"]) == (8926, 32768, 0.03125)
     if family == "shared_expert":

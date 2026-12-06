@@ -117,7 +117,7 @@ COVERAGE: list[dict[str, Any]] = [
     },
 ]
 COVERAGE.sort(key=lambda row: row["row"])
-STATUSES = ("passed", "qualified_with_gap", "fail_closed_unsupported")
+STATUSES = ("passed", "qualified_with_gap", "fail_closed_unsupported", "missing_binding")
 Case = dict[str, Any]
 
 
@@ -303,15 +303,26 @@ class Audit:
         case["layout_check"] = layout
         if isolated_row is not None:
             index, singleton = isolated_row
-            assert len(outputs) == 1
-            output = outputs[0]
-            single = singleton()
-            original = got[0][index : index + 1]
-            equal = torch.equal(single, original)
-            case["isolated_row"] = dict(index=index, byte_equal=equal)
-            if not equal:
-                bi[output] = False
-                failures["isolated_row"] = (single.float() - original.float()).abs().max().item()
+            originals = dict(zip(outputs, got, strict=True))
+            singles = singleton()
+            if not isinstance(singles, dict):
+                singles = dict(zip(outputs, _tuple(singles), strict=True))
+            differences = {}
+            for name, single in singles.items():
+                original = originals[name][index : index + 1]
+                differences[name] = _difference(single, original)
+                if not torch.equal(single, original):
+                    bi[name] = False
+                    failures[f"isolated row {index} {name}"] = differences[name]
+            case["isolated_row"] = dict(
+                index=index,
+                byte_equal=all(m["differing"] == 0 for m in differences.values()),
+                outputs=differences,
+            )
+            case["layout_check"] += (
+                f" Run row {index} of the seeded fixture alone, slicing its row inputs and any "
+                "upstream gradient together. Compare with the matching original batch row."
+            )
         case["batch_invariance"] = bi
         if not all(bi.values()):
             assert allow_bi_gap, (op, shape, direction, bi)
@@ -320,7 +331,7 @@ class Audit:
                 property="batch_invariance",
                 expected="torch.equal",
                 observed=failures,
-                reproducer=layout + (" Also compare the middle row alone." if isolated_row else ""),
+                reproducer=case["layout_check"],
             )
         if singleton_batch is not None:
             _check_singleton_batches(
@@ -357,8 +368,8 @@ class Audit:
         exception,
         substring,
         control,
-        invalid=False,
         *,
+        status="fail_closed_unsupported",
         direction="forward",
         control_op=None,
         control_direction="forward",
@@ -378,9 +389,9 @@ class Audit:
         case = self.case(op, shape, direction, profile)
         case.update(
             execution_ok=False,
-            status="passed" if invalid else "fail_closed_unsupported",
+            status=status,
             rejection=detail,
-            model_semantics_match=invalid,
+            model_semantics_match=status == "passed",
         )
         self.cases.append(case)
         return case
@@ -521,6 +532,10 @@ def _differentiable(
     """Hold upstream contributions fixed for parameter VJPs, reverse rows for token VJPs."""
     expanded = tuple(_expand(x) if i in row_args else x for i, x in enumerate(args))
     fp64 = tuple(x.double() if x.is_floating_point() else x for x in args)
+    isolate = shape.get("T", 0) > 1
+    if isolate:
+        # Keep the exact row's inputs (including labels) and upstream contribution together.
+        single = tuple(x[1:2] if i in row_args else x for i, x in enumerate(args))
     forward_case = audit.measure(
         name,
         shape,
@@ -530,6 +545,7 @@ def _differentiable(
         lambda: native(*args),
         golden(*fp64),
         lambda: strict(*expanded)[1:].flip((0,)),
+        isolated_row=(1, lambda: strict(*single)) if isolate else None,
         tolerance=tolerance,
         required_kernel=(required or {}).get("forward"),
     )
@@ -573,6 +589,11 @@ def _differentiable(
             ),
             allow_bi_gap=(allow_dx_gap and token_local) or (allow_dw_gap and not token_local),
             singleton_batch=singleton_batch if token_local and shape.get("T") == 1 else None,
+            isolated_row=(
+                (1, lambda: _vjp(strict, single, indices, dy[1:2])())
+                if token_local and isolate
+                else None
+            ),
         )
         cases[direction] = grad_case
         if not token_local:
@@ -622,6 +643,7 @@ def _canonical(audit, entry, shape, x, w, dy, native, golden, *, missing_rowwise
             AttributeError,
             message,
             shape,
+            status="missing_binding",
             direction=direction,
             control_op=control_op,
             control_direction=control_direction,
@@ -652,6 +674,7 @@ def _canonical(audit, entry, shape, x, w, dy, native, golden, *, missing_rowwise
         lambda: native(x, w),
         golden(x64, w.double()),
         lambda: run(padded_x, padded_keys)[1:][inverse],
+        isolated_row=(1, lambda: run(x[1:2], keys[1:2])),
         tolerance=0 if embedding else 0.012,
         layout=layout,
     )
@@ -674,6 +697,9 @@ def _canonical(audit, entry, shape, x, w, dy, native, golden, *, missing_rowwise
         _vjp(golden, (x64, w.double()), indices, dy.double())(),
         variant,
         outputs=outputs,
+        isolated_row=(
+            (1, lambda: {"dX": run(x[1:2], keys[1:2], dy[1:2])[0]}) if not embedding else None
+        ),
         tolerance=0 if embedding else 0.012,
         layout=layout,
     )
@@ -723,7 +749,7 @@ def _embedding(audit):
         RuntimeError,
         "token ids must be in",
         dict(T=1, V=V, H=H),
-        invalid=True,
+        status="passed",
     )
     ids = torch.zeros(3, device="cuda", dtype=torch.long)
     dy = w.new_tensor([256, 1, -256])[:, None].expand(3, H).contiguous()
@@ -875,12 +901,18 @@ def _rmsnorm(audit):
                 )
                 if profile.startswith("BF16"):
 
-                    def evaluate(w):
-                        dx, dw = _vjp(op, (x, w), [0, 1], dy)()
-                        return {"forward": op(x, w), "dX": dx, "dW": dw}
+                    parameter = offset.detach().requires_grad_()
+                    rows = x.detach().requires_grad_()
 
-                    folded = evaluate(weight)
-                    full = evaluate(1 + offset.float())
+                    def evaluate(effective):
+                        y = op(rows, effective)
+                        dx, dw, deffective = torch.autograd.grad(
+                            y, (rows, parameter, effective), dy
+                        )
+                        return {"forward": y.detach(), "dX": dx, "dW": dw}, deffective
+
+                    folded, folded_dw = evaluate(folded_weight(parameter))
+                    full, full_dw = evaluate(1 + parameter.float())
                     for direction, case in cases.items():
                         actual, expected = folded[direction], full[direction]
                         metrics = _difference(actual, expected)
@@ -896,8 +928,11 @@ def _rmsnorm(audit):
                                 .item()
                             )
                         if direction == "dW":
-                            metrics["equal_after_bf16_cast"] = torch.equal(
-                                actual, expected.to(BF16)
+                            metrics["effective_weight_gradient"] = dict(
+                                **_difference(folded_dw, full_dw),
+                                actual_dtype=str(folded_dw.dtype),
+                                expected_dtype=str(full_dw.dtype),
+                                equal_after_bf16_cast=torch.equal(folded_dw, full_dw.to(BF16)),
                             )
                         case["fp32_1_plus_w"] = metrics
                         case["model_semantics_match"] = metrics["differing"] == 0
@@ -969,6 +1004,7 @@ def _vocab_parallel(audit, z, ids):
         native(z.double(), ids),
         lambda: tuple(x[1:].flip((0,)) for x in apply(_expand(z), _expand(ids))),
         outputs=("lp", "lse"),
+        isolated_row=(1, lambda: apply(z[1:2], ids[1:2])) if len(ids) > 1 else None,
         tolerance=1e-6,
     )
     lp, lse = apply(z, ids)
@@ -1013,6 +1049,11 @@ def _vocab_parallel(audit, z, ids):
         _vjp(ref, (z.double(), ids), [0], dy.double())(),
         lambda: other()[0][1:].flip((0,)),
         outputs=("dlogits",),
+        isolated_row=(
+            (1, lambda: _vjp(combined, (z[1:2], ids[1:2]), [0], dy[1:2])())
+            if len(ids) > 1
+            else None
+        ),
         tolerance=0.002,
         required_kernel="deterministic_logp_backward",
     )
@@ -1191,6 +1232,7 @@ def _shared_expert(audit):
             lambda: reference(args),
             reference(fp64),
             lambda: forward(_expand(x))[0][1:].flip((0,)),
+            isolated_row=(1, lambda: forward(x[1:2])[0]) if t > 1 else None,
             tolerance=0.025,
             required_kernel="fused_shared_expert_sm90",
         )
@@ -1219,6 +1261,10 @@ def _shared_expert(audit):
             dx = backward(_repeat_row(x, size), _repeat_row(dy, size))()[:3]
             return dict(zip(("dX", "dX_mlp", "dX_gate"), dx, strict=True))
 
+        def isolated_gradients():
+            dx = backward(x[1:2], dy[1:2])()[:3]
+            return dict(zip(("dX", "dX_mlp", "dX_gate"), dx, strict=True))
+
         case = audit.measure(
             name,
             shape,
@@ -1229,6 +1275,7 @@ def _shared_expert(audit):
             eager_backward(fp64, dy.double())(),
             variant,
             singleton_batch=singleton_batch if t == 1 else None,
+            isolated_row=(1, isolated_gradients) if t > 1 else None,
             outputs=("dX", "dX_mlp", "dX_gate", "dW_fc1", "dW_fc2", "dW_gate"),
             tolerance=0.03,
             layout="Append the first input row with zero upstream gradient.",
@@ -1299,6 +1346,7 @@ def _route_plan(audit):
         return (rows.float() * scales[:, None]).to(BF16), p
 
     rows, p = routed(ids, x, weights)
+    single_rows, single_plan = routed(ids[1:2], x[1:2], weights[1:2])
     alt, pa = routed(_expand(ids), _expand(x), _expand(weights))
     padded_x, padded_w = torch.cat((x, x[:1])), torch.cat((weights, weights[:1]))
     padded_plan = build_plan_cuda(torch.cat((ids, torch.full_like(ids[:1], 255))), 256)
@@ -1345,6 +1393,15 @@ def _route_plan(audit):
             lambda: call(
                 alt, pa, None if s is None else _expand(s), None if r is None else _expand(r)
             )[1:].flip((0,)),
+            isolated_row=(
+                1,
+                lambda: call(
+                    single_rows,
+                    single_plan,
+                    None if s is None else s[1:2],
+                    None if r is None else r[1:2],
+                ),
+            ),
             tolerance=0.002 if dtype == BF16 else 1e-6,
         )
         case["permutation_invariance"] = True
@@ -1371,6 +1428,7 @@ def _stable_topk(audit):
             lambda: stable_topk_per_row(*args, k),
             stable_topk_per_row(*args, k),
             lambda: op(*map(_expand, args), k)[1:].flip((0,)),
+            isolated_row=(1, lambda: op(*(a[1:2] for a in args), k)),
             reference="stable_topk_per_row ordered_bits(score) desc, local_index desc",
             tolerance=0,
         )
@@ -1492,7 +1550,7 @@ def validate_case(case: Case) -> None:
         assert set(case["accuracy_vs_fp64"]) == set(case["batch_invariance"])
         if case["gap_details"]:
             assert {"property", "expected", "observed", "reproducer"} <= case["gap_details"].keys()
-        assert case["status"] != "fail_closed_unsupported"
+        assert case["status"] in {"passed", "qualified_with_gap"}
         assert bool(case["gap_details"]) == (case["status"] == "qualified_with_gap")
         if case["status"] == "passed":
             assert all(case["batch_invariance"].values())
@@ -1500,9 +1558,13 @@ def validate_case(case: Case) -> None:
     else:
         assert case["actual_kernel_launch"] is None and case["latency"] is None
         assert case["rejection"]["passing_control"] and case["rejection"]["message"]
-        assert case["status"] == (
-            "passed" if case["model_semantics_match"] else "fail_closed_unsupported"
-        )
+        if case["rejection"]["exception_type"] == "AttributeError":
+            assert case["status"] == "missing_binding" and not case["model_semantics_match"]
+        else:
+            assert case["rejection"]["exception_type"] in {"ValueError", "RuntimeError"}
+            assert case["status"] == (
+                "passed" if case["model_semantics_match"] else "fail_closed_unsupported"
+            )
 
 
 def qualify(family: str) -> list[Case]:
