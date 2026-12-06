@@ -202,6 +202,7 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=2048, help="global tokens of the prefill case")
     ap.add_argument("--cases", default="all")
     ap.add_argument("--experts", default="ref", choices=["ref", "sm90mx"])
+    ap.add_argument("--timing-iters", type=int, default=5, help="timed prefill repeats")
     ap.add_argument("--no-reference", action="store_true", help="skip the in-process EP = 1 run")
     args = ap.parse_args()
 
@@ -284,6 +285,24 @@ def main() -> int:
             for order in CONTROL_COMBINE_ORDERS
         }
 
+        timing = None
+        if name == "prefill" and args.timing_iters > 0:
+            stages: dict[str, list[float]] = {}
+            walls = []
+            for _ in range(args.timing_iters):
+                dist.barrier()
+                t2 = time.perf_counter()
+                tr_t = model.forward(x, tgt, token_base=base, dout=dout).trace
+                torch.cuda.synchronize()
+                dist.barrier()
+                walls.append((time.perf_counter() - t2) * 1e3)
+                for k, v in tr_t.timings_ms.items():
+                    stages.setdefault(k, []).append(v)
+            timing = {
+                "wall_ms_median": sorted(walls)[len(walls) // 2],
+                "stage_ms_median": {k: sorted(v)[len(v) // 2] for k, v in stages.items()},
+            }
+        gtime = _gather(timing, rank, world)
         ga = _gather(_pack(a), rank, world)
         gb = _gather(_pack(b), rank, world)
         gr3 = _gather(_pack(r3), rank, world)
@@ -295,6 +314,8 @@ def main() -> int:
             out_a, logp_a, ids_a, dx_a = (_cat(ga, k) for k in ("out", "logp", "ids", "dx"))
             traces = [p["trace"] for p in ga]
             case["per_rank"] = [tr.summary() for tr in traces]
+            if gtime is not None and gtime[0] is not None:
+                case["timing"] = {"iters": args.timing_iters, "per_rank": gtime}
             case["run_to_run"] = [
                 bitwise_report(k, _cat(gb, k), _cat(ga, k))
                 for k in ("out", "logp", "dx", "ids", "lat")
