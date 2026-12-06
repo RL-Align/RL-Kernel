@@ -3,7 +3,7 @@
 This contract covers [RFC #924][rfc] work item 33 (`pp2_pp4_pipeline`) for
 `moonshotai/Kimi-K3.1-Pro`: pipeline stage boundaries, the AttnRes state that crosses them,
 per-stage LoRA ownership and adapter-sync consistency, and the full 93-layer stage map. It is
-qualified on NVIDIA B200 (sm_100) on one node; the two-node cells are queued. It does not cover ROCm,
+qualified on NVIDIA B200 (sm_100) on one node and across two nodes. It does not cover ROCm,
 PP x TP / EP / CP (items 31, 32, 34) or the real checkpoint (items 27-29).
 
 ## What crosses a stage boundary
