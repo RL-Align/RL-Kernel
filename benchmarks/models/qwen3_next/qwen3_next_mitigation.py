@@ -98,6 +98,9 @@ def stock_engine_arguments(manifest, dtype, r3):
         enable_return_routed_experts=r3,
         weight_transfer_config={"backend": "nccl"},
         worker_cls="benchmarks.models.qwen3_next.mitigation_workers.StockFingerprintWorker",
+        # vLLM's automatic choice on B200 is the FlashInfer TRT-LLM MoE kernel, which takes
+        # BF16 weights only and fails at load for FP16; Triton's fused MoE runs FP16.
+        **({"moe_backend": "triton"} if dtype == "float16" else {}),
     )
 
 
@@ -1046,6 +1049,24 @@ def stop_process_group(process, grace=30):
     process.wait()
 
 
+def engine_nccl_settings():
+    """The NCCL settings vLLM's batch-invariant mode puts into the strict engine's workers.
+
+    The weight-transfer communicator joins trainer rank 0 with those workers, and NCCL hangs
+    when the ranks of one communicator disagree on protocol, algorithm or channel count (the
+    strict gate's first sync hung for the full 90-minute timeout). The strict trainer runs
+    with the same NCCL settings; its numerics use no NCCL reduction, which the zero-gap
+    gate checks.
+    """
+    from unittest import mock
+
+    from vllm.model_executor.determinism.batch_invariant import override_envs_for_invariance
+
+    with mock.patch.dict(os.environ, {}, clear=True):
+        override_envs_for_invariance()
+        return {name: value for name, value in os.environ.items() if name.startswith("NCCL_")}
+
+
 def orchestrate(args):
     from qwen3_next_run import stage_environment
 
@@ -1071,6 +1092,8 @@ def orchestrate(args):
         # The stock actor arm keeps CUDA_DEVICE_MAX_CONNECTIONS (Megatron TP > 1 needs it).
         trainer_env = arm_environment(base, "native")
         trainer_env["CUDA_VISIBLE_DEVICES"] = TRAIN_GPUS
+    else:
+        trainer_env.update(engine_nccl_settings())
     if arm["r3"]:
         trainer_env["ENABLE_ROUTING_REPLAY"] = "1"
         trainer_env["ROUTING_REPLAY_STAGE"] = "fallthrough"

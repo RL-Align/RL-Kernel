@@ -232,6 +232,7 @@ def test_stock_engine_returns_routing_only_for_r3_and_syncs_over_nccl():
     assert r3["dtype"] == "float16" and plain["weight_transfer_config"] == {"backend": "nccl"}
     assert not plain["enforce_eager"] and plain["tensor_parallel_size"] == 4
     assert plain["worker_cls"].endswith("mitigation_workers.StockFingerprintWorker")
+    assert "moe_backend" not in plain and r3["moe_backend"] == "triton"
 
 
 def test_cli_roles():
@@ -293,3 +294,12 @@ def test_merge_memory_takes_the_worst_rank():
         "optimizer": {"peak_allocated": 110.0, "peak_reserved": 120.0, "free": 30.0}
     }
     assert ranks[0]["optimizer"]["peak_allocated"] == 100.0  # inputs untouched
+
+
+def test_strict_trainer_gets_the_engine_nccl_settings():
+    pytest.importorskip("vllm")
+    before = dict(os.environ)
+    settings = mitigation.engine_nccl_settings()
+    assert settings["NCCL_PROTO"] == "Simple" and settings["NCCL_MAX_NCHANNELS"] == "1"
+    assert all(name.startswith("NCCL_") for name in settings)
+    assert dict(os.environ) == before  # read from a scratch environment only
