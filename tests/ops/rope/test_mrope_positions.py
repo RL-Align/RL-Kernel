@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from rl_engine.backends.cuda.rope import mrope_vision_positions_cuda
 from rl_engine.reference.rope import (
     QWEN4_IMAGE_TOKEN_ID,
     QWEN4_VIDEO_TOKEN_ID,
@@ -346,6 +347,31 @@ INVALID_INPUTS = {
         dict(input_ids=_ids(TEXT, TEXT), cu_seqlens=_ids(0, 1)),
         "cu_seqlens must",
     ),
+    # The kernel clamps these to the token range before it reads input_ids.
+    "cu_seqlens_past_tokens": (
+        dict(input_ids=_ids(TEXT, TEXT), cu_seqlens=_ids(0, 3)),
+        "cu_seqlens must",
+    ),
+    "cu_seqlens_negative": (
+        dict(input_ids=_ids(TEXT, TEXT), cu_seqlens=_ids(-1, 2)),
+        "cu_seqlens must",
+    ),
+    "cu_seqlens_decreasing": (
+        dict(input_ids=_ids(TEXT, TEXT), cu_seqlens=_ids(0, 2, 1, 2)),
+        "at least one token",
+    ),
+    "cu_seqlens_without_sequence": (
+        dict(input_ids=_ids(TEXT), cu_seqlens=_ids(0)),
+        "at least one sequence",
+    ),
+    "image_grid_two_columns": (
+        dict(input_ids=_ids(TEXT), image_grid_thw=torch.tensor([[4, 4]])),
+        r"shape \[N, 3\]",
+    ),
+    "video_grid_two_columns": (
+        dict(input_ids=_ids(TEXT), video_grid_thw=torch.tensor([[4, 4]])),
+        r"shape \[N, 3\]",
+    ),
 }
 
 
@@ -373,3 +399,12 @@ def test_rejects_invalid_input(name):
 def test_rejects_invalid_arguments(kwargs, error, match):
     with pytest.raises(error, match=match):
         mrope_vision_positions(**kwargs)
+
+
+@pytest.mark.skipif(
+    torch.cuda.is_available() and torch.version.hip is None,
+    reason="the CUDA wrapper only refuses to run without NVIDIA CUDA",
+)
+def test_cuda_wrapper_requires_nvidia_cuda():
+    with pytest.raises(RuntimeError, match="requires NVIDIA CUDA"):
+        mrope_vision_positions_cuda(_ids(TEXT))

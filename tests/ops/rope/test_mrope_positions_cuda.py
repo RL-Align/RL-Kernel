@@ -123,6 +123,19 @@ def test_int32_inputs_and_host_tensors():
     assert all(torch.equal(g, w) for g, w in zip(got, want, strict=True))
 
 
+@pytest.mark.parametrize("merge", [1, 3])
+def test_other_token_ids_and_merge_sizes_match_golden(merge):
+    # Image grid (1, 2m, 3m) merges to 2 x 3 and each video frame (m, 2m) to 1 x 2.
+    image_id, video_id = 7, 8
+    ids = torch.tensor([TEXT, *[image_id] * 6, TEXT, *[video_id] * 2, TEXT, *[video_id] * 2])
+    image_grid = torch.tensor([[1, 2 * merge, 3 * merge]])
+    video_grid = torch.tensor([[2, merge, 2 * merge]])
+    kwargs = dict(image_token_id=image_id, video_token_id=video_id, spatial_merge_size=merge)
+    want = mrope_vision_positions(ids, image_grid, video_grid, **kwargs)
+    got = mrope_vision_positions_cuda(ids.cuda(), image_grid, video_grid, **kwargs)
+    assert all(torch.equal(g.cpu(), w) for g, w in zip(got, want, strict=True))
+
+
 @pytest.mark.parametrize("name", INVALID_INPUTS)
 def test_rejects_what_the_golden_rejects(name):
     kwargs, match = INVALID_INPUTS[name]
