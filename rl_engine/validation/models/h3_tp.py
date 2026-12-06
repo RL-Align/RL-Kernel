@@ -155,12 +155,12 @@ def make_grid(
                 local_size,
                 mine,
                 torch.cuda.current_device(),
-                max_size_bytes=256 << 20,
+                max_size_bytes=par.GRID_COLLECTIVE_BYTES,
                 group_ranks=tp_ranks,  # every rank creates all TP groups' subgroups
             )
         else:
             collective = DeterministicCollective(
-                mine, torch.cuda.current_device(), max_size_bytes=256 << 20
+                mine, torch.cuda.current_device(), max_size_bytes=par.GRID_COLLECTIVE_BYTES
             )
     return Grid(
         tp,

@@ -958,11 +958,12 @@ class TestInstallLifecycle:
             assert "forward" not in dit.__dict__ and len(ext.rlk_h3_install("ckpt")) == 4
 
     def test_the_grid_collective_staging_is_what_it_allocates(self):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
         from rl_engine.distributed.algorithms import collectives as col
         from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
 
         assert om.grid_collective_staging_bytes(1) == 0
-        per_frame = om.GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
+        per_frame = par.GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
         assert om.grid_collective_staging_bytes(4) == col._COLLECTIVE_STAGING_FRAMES * per_frame
 
     def test_bound_engine_refuses_request_lora_and_remove_after_release(self, monkeypatch):

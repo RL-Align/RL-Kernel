@@ -641,9 +641,6 @@ def install_h3_omni_model(
     return handle
 
 
-GRID_COLLECTIVE_BYTES = 256 << 20  # capacity of the rollout grid's DeterministicCollective
-
-
 def grid_collective_staging_bytes(tp: int) -> int:
     """Device bytes the rollout grid's collective allocates on each rank (0 at TP = 1).
 
@@ -652,12 +649,13 @@ def grid_collective_staging_bytes(tp: int) -> int:
     this much once in a gathered phase first.
     """
 
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
     from rl_engine.distributed.algorithms import collectives as col
 
     if tp == 1:
         return 0
     return col._COLLECTIVE_STAGING_FRAMES * (
-        GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
+        par.GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
     )
 
 
@@ -679,6 +677,7 @@ def tp_grid_from_group(
         raise ValueError(
             f"rollout attention must be one of {ROLLOUT_ATTENTIONS}, got {attention!r}"
         )
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
     from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
 
     pl.check_gemm(lora_gemm)
@@ -689,6 +688,8 @@ def tp_grid_from_group(
     collective = None
     if tp > 1:
         device = torch.cuda.current_device() if device is None else device
-        collective = DeterministicCollective(group, device, max_size_bytes=GRID_COLLECTIVE_BYTES)
+        collective = DeterministicCollective(
+            group, device, max_size_bytes=par.GRID_COLLECTIVE_BYTES
+        )
     cp_mode = "ring" if attention == "h3_full" else "ulysses"  # cp == 1: no CP exchange either way
     return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, attention, cp_mode, lora_gemm=lora_gemm)

@@ -137,6 +137,11 @@ def shard_gate_up(weight: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
 SPLIT_ALL_REDUCE_BYTES = 4 << 20
 
 
+# Capacity of an H3 grid's DeterministicCollective (the actor's and the rollout's): the largest
+# tensor one collective call moves.
+GRID_COLLECTIVE_BYTES = 256 << 20
+
+
 def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
     """The fixed-tree all-reduce of ``t`` over the TP ranks.
 
