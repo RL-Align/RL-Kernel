@@ -486,6 +486,23 @@ std::vector<torch::Tensor> swiglu_packed_backward(
   return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+torch::Tensor k31_fixture_synth_bf16(
+    int64_t num_rows,
+    int64_t cols,
+    int64_t seed,
+    int64_t row_offset,
+    int64_t col_offset,
+    double scale);
+std::vector<torch::Tensor> k31_fixture_synth_mxfp4(
+    int64_t num_rows,
+    int64_t cols,
+    int64_t seed,
+    int64_t row_offset,
+    int64_t col_offset);
+torch::Tensor k31_fixture_checksum_u64(torch::Tensor input, int64_t seed);
+#endif
+
 // Deterministic standard-softmax attention (issue #147)
 std::vector<torch::Tensor> deterministic_attention_forward(
     torch::Tensor q,
@@ -1156,6 +1173,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Kimi-K3.1 frozen MXFP4/BF16 base weight digest + non-finite guard CUDA",
         py::arg("base_weight"),
         py::arg("salt") = 0);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    // Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07)
+    m.def(
+        "k31_fixture_synth_bf16",
+        &k31_fixture_synth_bf16,
+        "Deterministic shard-invariant BF16 fixture synthesis CUDA kernel");
+    m.def(
+        "k31_fixture_synth_mxfp4",
+        &k31_fixture_synth_mxfp4,
+        "Deterministic shard-invariant MXFP4 (codes, scales) fixture synthesis CUDA kernel");
+    m.def(
+        "k31_fixture_checksum_u64",
+        &k31_fixture_checksum_u64,
+        "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
