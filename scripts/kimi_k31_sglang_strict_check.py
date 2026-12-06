@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""RFC #924 item 40: SGLang probe for the strict Kimi-K3.1 rollout binding.
+
+Runs inside the Miles Kimi-K3.1 image (SGLang + Miles) on a B200 / H100 node.
+
+``fixture``
+    Writes a config-only Kimi-K3.1 checkpoint directory: the pinned release config
+    truncated to ``--layers`` decoder layers (original widths, 896 experts, top-16,
+    KDA / DSA layer pattern kept), with the MXFP4 ``quantization_config`` dropped so
+    SGLang's ``--load-format dummy`` builds BF16 experts with deterministic values.
+
+``probe``
+    Starts one SGLang server (``--mode native | passthrough | strict | noop_control``)
+    with the flags of Miles' 4-layer K3.1 recipe and records, on deterministic token
+    prompts (16 short ones, 64..512 tokens, and one of ``--long-len`` tokens that
+    passes the DSA top-2048 and is chunk-prefilled):
+
+    * prefill scores, one request at a time and 16 concurrent;
+    * greedy generations with their logprobs, one at a time and 16 concurrent;
+    * optionally (``--update``) the same after the Miles weight-update session
+      (``update_weights_from_tensor`` with ``flattened_bucket``) that rewrites a
+      router gate, its correction bias, a shared-expert projection and a KDA
+      layer's ``A_log`` / ``dt_bias``;
+    * optionally (``--tput N``) generation throughput of N concurrent requests.
+
+    ``native`` runs stock SGLang; the other modes load
+    ``rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict`` through
+    ``SGLANG_EXTERNAL_MODEL_PACKAGE``. Every mode uses the same flags.
+
+``recompute``
+    Independent process: re-runs the RL-Kernel operator of every captured seam
+    call (``RL_KERNEL_KIMI_K31_SGLANG_CAPTURE_DIR``) from its saved inputs and
+    compares the result with what the server produced, bit for bit (KDA: output
+    and the slot states after the step; router: logits, weights, ids; SiTU:
+    output). It also checks KDA state continuity: a slot's state entering a step
+    equals the state the previous captured step of the same layer left there.
+
+``compare a.json b.json``
+    FP32 bit mismatches and token mismatches between two probe outputs, key by key.
+
+``gate``
+    Aggregates a run directory into the gate verdicts of the validation doc.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import glob
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from typing import Any
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+
+KEY = "local-k31-40"
+MODES = ("native", "passthrough", "strict", "noop_control")
+
+# Miles' 4-layer Kimi-K3.1 rollout flags (scripts/run_kimi_k3.py, rollout_bf16), plus
+# what a dummy, tokenizer-less fixture needs and what strict KDA requires (no radix
+# track snapshots: --disable-radix-cache).
+SERVER_FLAGS = [
+    "--load-format",
+    "dummy",
+    "--skip-tokenizer-init",
+    "--language-model-only",
+    "--random-seed",
+    "1234",
+    "--skip-server-warmup",
+    "--moe-runner-backend",
+    "triton",
+    "--mem-fraction-static",
+    "0.7",
+    "--disable-shared-experts-fusion",
+    "--max-running-requests",
+    "16",
+    "--max-mamba-cache-size",
+    "32",
+    "--disable-radix-cache",
+    "--chunked-prefill-size",
+    "1024",
+    "--context-length",
+    "8192",
+]
+GRAPH_FLAGS = ["--cuda-graph-bs-decode", "1", "2", "4", "8", "16"]
+EAGER_FLAGS = ["--disable-cuda-graph"]
+
+# HF names rewritten by the weight-update session (4-layer fixture: layer 0 is the
+# dense KDA layer, layer 1 the first MoE layer).
+UPDATE_LAYER_MOE = 1
+UPDATE_LAYER_KDA = 0
+
+
+# ---------------------------------------------------------------------------- fixture
+def fixture_config(layers: int) -> dict[str, Any]:
+    from rl_engine.models.kimi_k31.config import load_release_config_dict
+
+    cfg = load_release_config_dict()
+    text = cfg["text_config"]
+    text["num_hidden_layers"] = layers
+    dsa = text["dsa_config"]
+    dsa["dsa_layers"] = [i for i in dsa["dsa_layers"] if i <= layers]
+    lin = text["linear_attn_config"]
+    lin["full_attn_layers"] = [i for i in lin["full_attn_layers"] if i <= layers]
+    lin["kda_layers"] = [i for i in lin["kda_layers"] if i <= layers]
+    # BF16 experts: dummy weights are well defined for floating-point tensors only
+    text.pop("quantization_config", None)
+    cfg.pop("quantization_config", None)
+    return cfg
+
+
+def cmd_fixture(a: argparse.Namespace) -> None:
+    os.makedirs(a.out, exist_ok=True)
+    cfg = fixture_config(a.layers)
+    with open(os.path.join(a.out, "config.json"), "w") as f:
+        json.dump(cfg, f, indent=2)
+    with open(os.path.join(a.out, "generation_config.json"), "w") as f:
+        json.dump({"bos_token_id": cfg["bos_token_id"], "eos_token_id": cfg["eos_token_id"]}, f)
+    text = cfg["text_config"]
+    print(
+        json.dumps(
+            {
+                "out": a.out,
+                "layers": a.layers,
+                "kda_layers": text["linear_attn_config"]["kda_layers"],
+                "dsa_layers": text["dsa_config"]["dsa_layers"],
+                "experts": text["num_experts"],
+            }
+        )
+    )
+
+
+# ---------------------------------------------------------------------------- prompts
+def prompts(long_len: int) -> list[list[int]]:
+    import torch
+
+    g = torch.Generator().manual_seed(0)
+    out = []
+    for i in range(16):
+        n = 64 + 32 * i  # 64 .. 544
+        out.append(torch.randint(1000, 160000, (n,), generator=g).tolist())
+    out.append(torch.randint(1000, 160000, (long_len,), generator=g).tolist())
+    return out
+
+
+# ----------------------------------------------------------------------------- server
+class Server:
+    def __init__(self, a: argparse.Namespace, log: str):
+        from rl_engine.integrations.common import kimi_k31_strict_env as kenv
+
+        env = dict(os.environ)
+        env = kenv.server_env(a.mode, env)
+        env["PYTHONPATH"] = REPO + os.pathsep + env.get("PYTHONPATH", "")
+        if a.mode != "native":
+            if a.readback:
+                env[kenv.READBACK_DIR] = a.readback
+            if a.capture:
+                env[kenv.SGLANG_CAPTURE_DIR] = a.capture
+                env[kenv.SGLANG_CAPTURE_LIMIT] = str(a.capture_limit)
+        cmd = [
+            sys.executable,
+            "-m",
+            "sglang.launch_server",
+            "--model-path",
+            a.model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(a.port),
+            "--admin-api-key",
+            KEY,
+            "--tp-size",
+            str(a.tp),
+            *SERVER_FLAGS,
+            *(EAGER_FLAGS if a.eager else GRAPH_FLAGS),
+            *a.extra,
+        ]
+        self.port = a.port
+        self.cmd = cmd
+        self.proc = subprocess.Popen(cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env)
+        t0 = time.time()
+        while True:
+            if self.proc.poll() is not None:
+                raise SystemExit(f"server died, see {log}")
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{a.port}/health", timeout=5)
+                self.startup_s = time.time() - t0
+                return
+            except Exception:
+                if time.time() - t0 > 2400:
+                    raise SystemExit("server start timeout")
+                time.sleep(5)
+
+    def post(self, path: str, obj: dict, timeout: int = 3600) -> dict:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(obj).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read().decode()
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"{path}: HTTP {exc.code}: {exc.read().decode()[:2000]}") from exc
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            return {"text": body[:200]}
+
+    def get(self, path: str) -> dict:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", headers={"Authorization": f"Bearer {KEY}"}
+        )
+        with urllib.request.urlopen(req, timeout=600) as r:
+            return {"status": r.status, "body": r.read().decode()[:200]}
+
+    def close(self) -> None:
+        self.proc.terminate()
+        try:
+            self.proc.wait(120)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def score(server: Server, ids: list[int]) -> list[float]:
+    """Prefill logprobs of every prompt token after the first."""
+    out = server.post(
+        "/generate",
+        {
+            "input_ids": ids,
+            "return_logprob": True,
+            "logprob_start_len": 0,
+            "sampling_params": {"max_new_tokens": 0, "temperature": 0},
+        },
+    )
+    return [x[0] for x in out["meta_info"]["input_token_logprobs"]][1:]
+
+
+def generate(server: Server, ids: list[int], n: int) -> dict:
+    out = server.post(
+        "/generate",
+        {
+            "input_ids": ids,
+            "return_logprob": True,
+            "sampling_params": {"max_new_tokens": n, "temperature": 0, "ignore_eos": True},
+        },
+    )
+    rows = out["meta_info"]["output_token_logprobs"]
+    return {"tokens": [t for _, t, _ in rows], "logprobs": [lp for lp, _, _ in rows]}
+
+
+def run_many(fn, args: list, workers: int) -> list:
+    if workers == 1:
+        return [fn(*x) for x in args]
+    with cf.ThreadPoolExecutor(workers) as ex:
+        return list(ex.map(lambda x: fn(*x), args))
+
+
+def update_tensors() -> list[tuple[str, Any]]:
+    """Deterministic replacement values (same bits in every run, every mode)."""
+    import torch
+
+    from rl_engine.models.kimi_k31.config import load_release_config_dict
+
+    text = load_release_config_dict()["text_config"]
+    hidden, experts = text["hidden_size"], text["num_experts"]
+    shared = text["moe_intermediate_size"] * text["num_shared_experts"]
+    heads = text["linear_attn_config"]["num_heads"]
+    head_dim = text["linear_attn_config"]["head_dim"]
+    moe = f"language_model.model.layers.{UPDATE_LAYER_MOE}.block_sparse_moe"
+    kda = f"language_model.model.layers.{UPDATE_LAYER_KDA}.self_attn"
+
+    def rand(shape, seed, lo, hi, dtype):
+        g = torch.Generator().manual_seed(seed)
+        return (torch.rand(shape, generator=g, dtype=torch.float64) * (hi - lo) + lo).to(dtype)
+
+    return [
+        (f"{moe}.gate.weight", rand((experts, hidden), 11, -0.05, 0.05, torch.bfloat16)),
+        (
+            f"{moe}.shared_experts.gate_proj.weight",
+            rand((shared, hidden), 12, -0.02, 0.02, torch.bfloat16),
+        ),  # fmt: skip
+        (f"{moe}.gate.e_score_correction_bias", rand((experts,), 13, -0.01, 0.01, torch.float32)),
+        (f"{kda}.A_log", rand((heads,), 14, -0.5, 0.5, torch.float32)),
+        (f"{kda}.dt_bias", rand((heads * head_dim,), 15, -0.5, 0.5, torch.float32)),
+    ]
+
+
+def weight_update(server: Server, tp: int) -> dict:
+    """The Miles weight-update session, one ``flattened_bucket`` per dtype."""
+    import torch
+    from sglang.srt.utils import MultiprocessingSerializer
+
+    try:
+        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+    except ImportError:  # older layout
+        from sglang.srt.model_executor.model_runner import FlattenedTensorBucket
+
+    named = update_tensors()
+    results = [server.post("/pause_generation", {"mode": "retract"})]
+    results.append(server.get("/flush_cache"))
+    results.append(server.post("/begin_weight_update", {"selector": "all", "sync_base": True}))
+    for dtype in (torch.bfloat16, torch.float32):
+        group = [(n, t.cuda()) for n, t in named if t.dtype == dtype]
+        bucket = FlattenedTensorBucket(named_tensors=group)
+        data = {
+            "flattened_tensor": bucket.get_flattened_tensor(),
+            "metadata": bucket.get_metadata(),
+        }
+        torch.cuda.synchronize()
+        blob = MultiprocessingSerializer.serialize(data, output_str=True)
+        results.append(
+            server.post(
+                "/update_weights_from_tensor",
+                {
+                    "serialized_named_tensors": [blob] * tp,
+                    "load_format": "flattened_bucket",
+                    "selector": "all",
+                },
+            )
+        )
+        del group, bucket, data
+        torch.cuda.empty_cache()
+    results.append(server.post("/end_weight_update", {"expected_lora_checksums": None}))
+    results.append(server.post("/continue_generation", {}))
+    return {"updated": [n for n, _ in named], "responses": results}
+
+
+def cmd_probe(a: argparse.Namespace) -> None:
+    ps = prompts(a.long_len)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    server = Server(a, a.log)
+    res: dict[str, Any] = {
+        "mode": a.mode,
+        "eager": a.eager,
+        "tp": a.tp,
+        "prompt_lens": [len(p) for p in ps],
+        "max_new_tokens": a.max_new_tokens,
+        "startup_s": server.startup_s,
+        "flags": server.cmd[3:],
+    }
+    gen_args = [(server, p, a.max_new_tokens) for p in ps]
+    timing = res["seconds"] = {}
+
+    def block(suffix: str) -> None:
+        for key, fn, args, workers in (
+            ("prefill_solo", score, [(server, p) for p in ps], 1),
+            ("prefill_conc16", score, [(server, p) for p in ps], 16),
+            ("gen_solo", generate, gen_args, 1),
+            ("gen_conc16", generate, gen_args, 16),
+        ):
+            t0 = time.time()
+            res[key + suffix] = run_many(fn, args, workers)
+            timing[key + suffix] = time.time() - t0
+
+    try:
+        block("")
+        if a.tput:
+            short = ps[:16]
+            args = [(server, short[i % 16], a.tput_tokens) for i in range(a.tput)]
+            run_many(generate, args[: min(4, a.tput)], min(4, a.tput))  # warm the graphs
+            t0 = time.time()
+            out = run_many(generate, args, a.tput)
+            dt = time.time() - t0
+            ntok = sum(len(g["tokens"]) for g in out)
+            res["throughput"] = {
+                "requests": a.tput,
+                "new_tokens_per_request": a.tput_tokens,
+                "tokens": ntok,
+                "seconds": dt,
+                "tokens_per_s": ntok / dt,
+            }
+        if a.update:
+            res["weight_update"] = weight_update(server, a.tp)
+            block("_upd")
+    finally:
+        server.close()
+        with open(a.out, "w") as f:
+            json.dump(res, f)
+    print(json.dumps({"out": a.out, "throughput": res.get("throughput")}, indent=1))
+
+
+# ---------------------------------------------------------------------------- compare
+def _bits(values: list):
+    import torch
+
+    return torch.tensor(
+        [float("nan") if v is None else v for v in values], dtype=torch.float32
+    ).view(torch.int32)
+
+
+def compare_lists(x: list, y: list) -> dict:
+    out: dict[str, Any] = {"rows": len(x), "values": 0, "bit_mismatch": 0, "token_mismatch_rows": 0}
+    for u, v in zip(x, y, strict=True):
+        if isinstance(u, dict):
+            if u["tokens"] != v["tokens"]:
+                out["token_mismatch_rows"] += 1
+                # first divergence: logprobs before it are still comparable
+                k = next(i for i, (s, t) in enumerate(zip(u["tokens"], v["tokens"])) if s != t)
+                u, v = u["logprobs"][: k + 1], v["logprobs"][: k + 1]
+            else:
+                u, v = u["logprobs"], v["logprobs"]
+        out["values"] += len(u)
+        bu, bv = _bits(u), _bits(v)
+        out["bit_mismatch"] += int((bu != bv).sum())
+        if u:
+            import torch
+
+            d = (bu.view(torch.float32) - bv.view(torch.float32)).abs()
+            out["max_abs"] = max(out.get("max_abs", 0.0), float(d.max()))
+    return out
+
+
+SERIES = (
+    "prefill_solo",
+    "prefill_conc16",
+    "gen_solo",
+    "gen_conc16",
+    "prefill_solo_upd",
+    "prefill_conc16_upd",
+    "gen_solo_upd",
+    "gen_conc16_upd",
+)
+
+
+def compare_runs(x: dict, y: dict) -> dict:
+    return {k: compare_lists(x[k], y[k]) for k in SERIES if k in x and k in y}
+
+
+def cmd_compare(a: argparse.Namespace) -> None:
+    x, y = (json.load(open(p)) for p in (a.a, a.b))
+    print(json.dumps(compare_runs(x, y), indent=1))
+
+
+# -------------------------------------------------------------------------- recompute
+def _eq(a, b) -> int:
+    """Number of differing elements, bitwise (shape mismatch counts every element)."""
+    import torch
+
+    if a is None or b is None:
+        return 0 if a is None and b is None else -1
+    if a.shape != b.shape:
+        return max(a.numel(), b.numel())
+    if a.dtype.is_floating_point:
+        width = {2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
+        return int((a.contiguous().view(width) != b.to(a.dtype).contiguous().view(width)).sum())
+    return int((a != b.to(a.dtype)).sum())
+
+
+def recompute_kda(rec: dict) -> dict:
+    import torch
+
+    from rl_engine.contracts.operators.kda import KDAContract
+    from rl_engine.ops.linear_attn.kda import kda_decode_
+
+    q, k, v = rec["q"].cuda(), rec["k"].cuda(), rec["v"].cuda()
+    lb = rec["lower_bound"]
+    contract = KDAContract(
+        num_heads=q.shape[1],
+        num_v_heads=v.shape[1],
+        head_k_dim=q.shape[2],
+        head_v_dim=v.shape[2],
+        gate_mode="softplus" if lb is None else "lower_bound_sigmoid",
+        lower_bound=None if lb is None else float(lb),
+    )
+    pool = rec["state_before"].cuda().clone()
+    idx = torch.arange(pool.shape[0], dtype=torch.int64, device="cuda")
+    out = kda_decode_(
+        q, k, v, rec["g"].cuda(), rec["beta"].cuda(), rec["A_log"].cuda(), rec["dt_bias"].cuda(),
+        pool, idx, contract=contract, impl=rec["impl"], cu_seqlens=rec["cu_seqlens"],
+        out_dtype=v.dtype,
+    )  # fmt: skip
+    served = rec["out"].cuda().reshape(out.shape)
+    return {
+        "out_mismatch": _eq(out, served),
+        "state_mismatch": _eq(pool, rec["state_after"].cuda()),
+        "elements": out.numel() + pool.numel(),
+    }
+
+
+_AUX: dict[str, Any] = {}
+
+
+def recompute_router(rec: dict) -> dict:
+    import torch
+
+    from rl_engine.kernels.ops.cuda.router.k31_router import k31_route_topk_cuda
+    from rl_engine.ops.router.k31_router import k31_gate_logits
+
+    path = os.path.join(rec["_dir"], rec["gate_weight_file"])
+    if path not in _AUX:
+        _AUX[path] = torch.load(path).cuda()
+    hidden, w = rec["hidden"].cuda(), _AUX[path]
+    logits = k31_gate_logits(hidden.contiguous(), w.float().contiguous())
+    served_logits = rec["logits"].cuda()
+    # top-k from the served logits isolates the top-k kernel from the GEMM
+    weights, ids = k31_route_topk_cuda(
+        served_logits.float().contiguous(),
+        rec["bias"].cuda().float().contiguous(),
+        rec["routed_scaling_factor"],
+    )
+    return {
+        "logits_mismatch": _eq(logits, served_logits),
+        "weights_mismatch": _eq(weights, rec["weights"].cuda()),
+        "ids_mismatch": _eq(ids, rec["ids"].cuda()),
+        "elements": logits.numel() + 2 * weights.numel(),
+    }
+
+
+def recompute_situ(rec: dict) -> dict:
+    from rl_engine.ops.activation.situ_glu import situ_glu
+
+    x = rec["x"].cuda()
+    out = situ_glu(x, beta=rec["beta"], linear_beta=rec["linear_beta"], impl=rec["impl"])
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+RECOMPUTE = {"kda": recompute_kda, "router_top16": recompute_router, "situ_glu": recompute_situ}
+
+
+def _mismatches(row: dict) -> int:
+    """Differing elements of one call (a missing tensor on one side counts as 1)."""
+    return sum(v if v >= 0 else 1 for k, v in row.items() if k.endswith("_mismatch"))
+
+
+def kda_continuity(records: list[tuple[str, dict]]) -> dict:
+    """Pairs (step i, step i+1) of one layer and slot: state in == state the last step left.
+
+    Valid for an eager server whose capture limit covered every step of the run
+    (the probe's capture server). A row whose request starts here (prefix 0, state
+    zeroed) starts a new chain.
+    """
+    chains: dict[tuple, Any] = {}
+    checked = mismatched = 0
+    for _, rec in records:
+        layer = hashlib.sha1(rec["A_log"].numpy().tobytes()).hexdigest()[:12]
+        prefix = rec.get("prefix_lens")
+        for row, slot in enumerate(rec["slots"].tolist()):
+            key = (layer, slot)
+            fresh = prefix is not None and int(prefix[row]) == 0
+            if not fresh and key in chains:
+                checked += 1
+                mismatched += int(_eq(rec["state_before"][row], chains[key]) != 0)
+            chains[key] = rec["state_after"][row]
+    return {"pairs_checked": checked, "pairs_mismatched": mismatched}
+
+
+def cmd_recompute(a: argparse.Namespace) -> None:
+    import torch
+
+    files = sorted(
+        p for p in glob.glob(os.path.join(a.captures, "*.pt"))
+        if not os.path.basename(p).startswith("aux-")
+    )  # fmt: skip
+    summary: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
+    kda_by_pid: dict[str, list] = defaultdict(list)
+    modes = set()
+    for path in files:
+        rec = torch.load(path, weights_only=False)
+        rec["_dir"] = a.captures
+        modes.add(rec["mode"])
+        seam = rec["seam"]
+        kind = rec["kind"]
+        group = kind.split("-")[0] + ("-w0" if kind.split("-")[1] == "w0" else "-wN")
+        row = RECOMPUTE[seam](rec)
+        agg = summary[seam][group]
+        agg["calls"] = agg.get("calls", 0) + 1
+        agg["mismatched_calls"] = agg.get("mismatched_calls", 0) + int(_mismatches(row) > 0)
+        agg["mismatched_elements"] = agg.get("mismatched_elements", 0) + _mismatches(row)
+        agg["elements"] = agg.get("elements", 0) + row["elements"]
+        if seam == "kda":
+            pid = os.path.basename(path).split("-")[-2]
+            seq = int(os.path.basename(path).split("-")[-1].split(".")[0])
+            keep = ("A_log", "kind", "slots", "prefix_lens", "state_before", "state_after")
+            kda_by_pid[pid].append((seq, {k: rec[k] for k in keep}))
+    continuity = {}
+    for pid, recs in kda_by_pid.items():
+        recs.sort(key=lambda x: x[0])
+        continuity[pid] = kda_continuity([(str(s), r) for s, r in recs])
+    total_bad = sum(g["mismatched_calls"] for s in summary.values() for g in s.values())
+    total = sum(g["calls"] for s in summary.values() for g in s.values())
+    out = {
+        "captures": a.captures,
+        "files": len(files),
+        "modes": sorted(modes),
+        "calls": total,
+        "mismatched_calls": total_bad,
+        "per_seam": {s: dict(g) for s, g in summary.items()},
+        "kda_continuity": continuity,
+        "device": torch.cuda.get_device_name(),
+    }
+    with open(a.out, "w") as f:
+        json.dump(out, f, indent=1)
+    print(json.dumps(out, indent=1))
+
+
+# ------------------------------------------------------------------------------- gate
+def _last_readback(directory: str) -> dict[str, dict]:
+    lines = {}
+    for path in sorted(glob.glob(os.path.join(directory, "sglang-gpu*.jsonl"))):
+        with open(path) as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        if rows:
+            lines[os.path.basename(path)] = rows[-1]
+    return lines
+
+
+def cmd_gate(a: argparse.Namespace) -> None:
+    d = a.run_dir
+
+    def load(name: str) -> dict | None:
+        p = os.path.join(d, name)
+        return json.load(open(p)) if os.path.exists(p) else None
+
+    native, passthrough = load("probe-native.json"), load("probe-passthrough.json")
+    strict_g, strict_e = load("probe-strict-graph.json"), load("probe-strict-eager.json")
+    noop = load("probe-noop_control-eager.json")
+    rec_strict, rec_noop = load("recompute-strict.json"), load("recompute-noop_control.json")
+    gates: dict[str, Any] = {}
+    if native and passthrough:
+        cmp = compare_runs(native, passthrough)
+        solo = [k for k in cmp if "solo" in k]
+        gates["G1_passthrough_eq_native"] = {
+            "ok": all(cmp[k]["bit_mismatch"] == 0 and cmp[k]["token_mismatch_rows"] == 0
+                      for k in solo),  # fmt: skip
+            "solo_series": solo,
+            "detail": cmp,
+        }
+    rb = _last_readback(os.path.join(d, "readback-strict-eager"))
+    rb_graph = _last_readback(os.path.join(d, "readback-strict-graph"))
+    rb_noop = _last_readback(os.path.join(d, "readback-noop_control-eager"))
+
+    def ranks(lines: dict) -> list[dict]:
+        return [
+            {
+                "file": name,
+                "tp": x.get("tp"),
+                "device": x["device"],
+                "plugin": x["plugin"],
+                "impl_ids": {s: r["impl_id"] for s, r in x["ledger"]["seams"].items()},
+                "ledger": x["ledger"],
+                "ledger_verdict": x["ledger_verdict"],
+                "extension": x["extension"],
+                "versions": x["versions"],
+                "pending_seams": x["pending_seams"],
+            }
+            for name, x in lines.items()
+        ]
+
+    gates["G2_ledger_and_provenance"] = {
+        "ok": bool(rb)
+        and all(x["ledger_verdict"]["ok"] for x in rb.values())
+        and bool(rb_graph)
+        and all(x["ledger_verdict"]["ok"] for x in rb_graph.values()),
+        "strict_eager_ranks": ranks(rb),
+        "strict_graph_ranks": ranks(rb_graph),
+        "noop_control_ranks": ranks(rb_noop),
+    }
+    if rec_strict:
+        groups = {f"{s}/{g}": v for s, x in rec_strict["per_seam"].items() for g, v in x.items()}
+        needed = [f"{s}/{k}-{w}" for s in ("kda", "router_top16", "situ_glu")
+                  for k in ("prefill", "decode") for w in ("w0", "wN")]  # fmt: skip
+        needed += ["kda/extend_cached-w0"]
+        gates["G3_strict_seams_bitwise"] = {
+            "ok": rec_strict["mismatched_calls"] == 0
+            and all(groups.get(n, {}).get("calls", 0) > 0 for n in needed),
+            "required_groups": needed,
+            "missing_groups": [n for n in needed if groups.get(n, {}).get("calls", 0) == 0],
+            "calls": rec_strict["calls"],
+            "mismatched_calls": rec_strict["mismatched_calls"],
+            "per_seam": rec_strict["per_seam"],
+        }
+        cont = rec_strict["kda_continuity"]
+        gates["G5_kda_state_continuity"] = {
+            "ok": all(c["pairs_mismatched"] == 0 for c in cont.values())
+            and sum(c["pairs_checked"] for c in cont.values()) > 0,
+            "per_rank": cont,
+        }
+    if rec_noop:
+        per = {
+            s: sum(g["mismatched_calls"] for g in x.values())
+            for s, x in rec_noop["per_seam"].items()
+        }
+        gates["G4_noop_control_detected"] = {
+            "ok": rec_noop["mismatched_calls"] > 0,
+            "mismatched_calls_per_seam": per,
+            "calls": rec_noop["calls"],
+            "ledger_looked_bound": [x["ledger"] for x in rb_noop.values()],
+            "probe_completed": noop is not None,
+        }
+    if strict_g and strict_e:
+        cmp = compare_runs(strict_e, strict_g)
+        gates["G6_strict_graph_eq_eager"] = {
+            "ok": all(v["bit_mismatch"] == 0 and v["token_mismatch_rows"] == 0
+                      for k, v in cmp.items() if "solo" in k),  # fmt: skip
+            "detail": cmp,
+        }
+    tput = {}
+    for name in ("native", "passthrough", "strict-graph", "strict-eager", "native-eager"):
+        x = load(f"probe-{name}.json")
+        if x and x.get("throughput"):
+            tput[name] = x["throughput"]
+    gates["throughput"] = tput
+    info = {}
+    if native and strict_g:
+        info["strict_vs_native"] = compare_runs(native, strict_g)
+    gates["informational"] = info
+    with open(a.out, "w") as f:
+        json.dump(gates, f, indent=1)
+    verdict = {k: v.get("ok") for k, v in gates.items() if isinstance(v, dict) and "ok" in v}
+    print(json.dumps({"out": a.out, "verdicts": verdict, "throughput": tput}, indent=1))
+
+
+# ------------------------------------------------------------------------------- main
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("fixture")
+    f.add_argument("--layers", type=int, default=4)
+    f.add_argument("--out", required=True)
+    pr = sub.add_parser("probe")
+    pr.add_argument("--model", required=True)
+    pr.add_argument("--mode", choices=MODES, required=True)
+    pr.add_argument("--out", required=True)
+    pr.add_argument("--log", required=True)
+    pr.add_argument("--tp", type=int, default=2)
+    pr.add_argument("--port", type=int, default=int(os.environ.get("K31_PORT", "31400")))
+    pr.add_argument("--eager", action="store_true", help="--disable-cuda-graph")
+    pr.add_argument("--update", action="store_true", help="run the weight-update session")
+    pr.add_argument("--tput", type=int, default=0, help="concurrent requests for tok/s")
+    pr.add_argument("--tput-tokens", type=int, default=128)
+    pr.add_argument("--max-new-tokens", type=int, default=8)
+    pr.add_argument("--long-len", type=int, default=3000)
+    pr.add_argument("--readback", default=None)
+    pr.add_argument("--capture", default=None)
+    pr.add_argument("--capture-limit", type=int, default=100000)
+    pr.add_argument("extra", nargs="*", help="extra SGLang flags after --")
+    rc = sub.add_parser("recompute")
+    rc.add_argument("--captures", required=True)
+    rc.add_argument("--out", required=True)
+    c = sub.add_parser("compare")
+    c.add_argument("a")
+    c.add_argument("b")
+    g = sub.add_parser("gate")
+    g.add_argument("--run-dir", required=True)
+    g.add_argument("--out", required=True)
+    a = p.parse_args()
+    {
+        "fixture": cmd_fixture,
+        "probe": cmd_probe,
+        "recompute": cmd_recompute,
+        "compare": cmd_compare,
+        "gate": cmd_gate,
+    }[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()
