@@ -777,3 +777,19 @@ def k31_grouped_expert_lora_up_add(
     expert_ids: torch.Tensor,
     scale: float,
 ) -> torch.Tensor: ...
+def k31_fixture_synth_bf16(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+    scale: float,
+) -> torch.Tensor: ...
+def k31_fixture_synth_mxfp4(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+) -> list[torch.Tensor]: ...
+def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
