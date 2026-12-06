@@ -11,6 +11,11 @@ rank owns (CP rows, or their TP share with sequence parallelism), runs the paral
 all-gathers the rows back, so the next block and the heads see the same packed tensor on every rank.
 Slicing and gathering are exact data movement with exact adjoints (a gather's backward is a slice,
 a slice's backward is a gather of disjoint rows), so no rounding is introduced between blocks.
+A gather followed by the next block's slice hands a rank its own rows back (and their gradients
+in the backward), so ``rows_through=True`` drops both between blocks: the rows are sliced once
+before the first block and gathered once after the last (``h3_packed_forward.run_blocks``). The
+bytes are the same; a block's output is then this rank's rows, so runs that snapshot every block
+(the first-drift report) keep the default.
 
 The canonical reference is the same model with ``Grid(1, 1, 0, 0)``: every other layout must equal
 it bit for bit, block by block. :func:`first_drift` names the first block and logical row that
@@ -37,6 +42,7 @@ import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.validation.models import h3_block as hb
+from rl_engine.validation.models import h3_packed_forward as hpf
 from rl_engine.validation.models import h3_tp
 from rl_engine.validation.models.h3_full_model import full_model_execution
 
@@ -180,6 +186,41 @@ class ParallelState:
         # With ``trainable`` set (training), only the shards ``trainable(block, name)`` accepts
         # are gradient leaves; the others (a frozen base) get no gradient, not even computed.
         self.trainable: Callable[[int, str], bool] | None = None
+        # Keep this rank's rows between blocks (``parallel_model_execution(rows_through=True)``).
+        self.rows_through = False
+
+    def through(self) -> bool:
+        """Whether the blocks hand this rank's rows to each other. A negative control perturbs
+        one rank's copy of a block's output, which only the per-block gather spreads, so a run
+        with ``inject`` set gathers after every block."""
+
+        return self.rows_through and self.inject is None
+
+    def spans(self, length: int) -> tuple[bool, list[tuple[int, int]]]:
+        """``(sp, rank_spans)`` of a packed sequence of ``length`` rows on this run's grid.
+
+        ``sp="auto"``: SP when the rows split evenly (a call's choice; SP and its absence give
+        the same bytes by h3-parallel-v2)."""
+
+        grid = self.grid
+        sp = sp_divides(grid.tp, grid.cp, length) if self.sp == "auto" else bool(self.sp)
+        return sp, rank_spans(grid.tp, grid.cp, length, sp)
+
+    def enter_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Before the first block: this rank's rows of the packed sequence."""
+
+        if not self.through():
+            return hidden_states
+        _, spans = self.spans(hidden_states.shape[1])
+        return _RowsSlice.apply(hidden_states, spans, self.grid.rank, self.grid.group)
+
+    def leave_rows(self, rows: torch.Tensor, length: int) -> torch.Tensor:
+        """After the last block: the packed sequence of ``length`` rows on every rank."""
+
+        if not self.through():
+            return rows
+        _, spans = self.spans(length)
+        return _RowsGather.apply(rows, spans, self.grid.rank, length, self.grid.group)
 
 
 def _digest_on_grad(state: ParallelState, key: str, name: str, leaf: torch.Tensor) -> None:
@@ -216,22 +257,30 @@ def _sink_on_grad(state: ParallelState, index: int, name: str, leaf: torch.Tenso
 
 def _block_forward(index: int, grid: h3_tp.Grid, sp: bool | str, ops, state: ParallelState):
     def forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mask=None):
-        """Block ``index`` on the grid for this rank's rows; the full rows are gathered back."""
+        """Block ``index`` on the grid for this rank's rows; the full rows are gathered back
+        (with ``state.through()`` the block takes and returns this rank's rows)."""
         if attention_mask is not None:
             raise ValueError("the parallel H3 block requires an unmasked packed sequence")
         if hidden_states.shape[0] != 1:
             raise ValueError("the parallel block takes one packed sequence (batch 1)")
-        length = hidden_states.shape[1]
+        through = state.through()
+        # the AdaLN index has one entry per packed row on every rank
+        length = adaln_indices.shape[0] if through else hidden_states.shape[1]
         rank = grid.rank
-        # "auto": SP when this sequence's rows split evenly (a call's choice; SP and its absence
-        # give the same bytes by h3-parallel-v2)
-        block_sp = sp_divides(grid.tp, grid.cp, length) if sp == "auto" else bool(sp)
-        spans = rank_spans(grid.tp, grid.cp, length, block_sp)
+        block_sp, spans = state.spans(length)
         shard = grid.seq_shard(length)
         lo, hi = spans[rank]
         if state.inject is not None and state.inject[0] == index:
             check_injection(spans, state.inject[1], state.inject[2])  # before any collective
-        h_res = _RowsSlice.apply(hidden_states, spans, rank, grid.group)
+        if through:
+            if hidden_states.shape[1] != hi - lo:
+                raise ValueError(
+                    f"block {index} got {hidden_states.shape[1]} rows, rank {rank} holds "
+                    f"{hi - lo} of the {length} packed rows"
+                )
+            h_res = hidden_states
+        else:
+            h_res = _RowsSlice.apply(hidden_states, spans, rank, grid.group)
         cos, sin = par.coshard(shard, rotary_emb[0], rotary_emb[1], dim=0)
         idx = par.coshard(shard, adaln_indices, dim=0)[0]
         idx_res = idx[lo - shard.lo : hi - shard.lo].contiguous()
@@ -284,7 +333,7 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool | str, ops, state: Par
         elif leaves is not None:
             state.leaves[index] = leaves  # a recomputation (checkpointing) replaces the entry
         state.calls += 1
-        return _RowsGather.apply(out, spans, rank, length, grid.group)
+        return out if through else _RowsGather.apply(out, spans, rank, length, grid.group)
 
     return forward
 
@@ -298,8 +347,12 @@ def parallel_model_execution(
     trace,
     ops=None,
     strict_boundaries: bool = True,
+    rows_through: bool = False,
 ):
     """Run the full model with every block on ``grid`` (``Grid(1, 1, 0, 0)`` is canonical).
+
+    ``rows_through=True`` keeps each rank's rows between the blocks (module doc): the same bytes
+    without the gather and slice around every block. A block's output is then this rank's rows.
 
     ``strict_boundaries=False`` leaves the boundary modules (patch and audio projections, heads,
     time embedder, final norm) on the provider. That is for hardware the strict boundary rows do
@@ -310,6 +363,7 @@ def parallel_model_execution(
 
     ops = ops or hb.CandidateOps()
     state = ParallelState(grid, sp)
+    state.rows_through = rows_through
     with (
         full_model_execution(
             model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
@@ -320,8 +374,12 @@ def parallel_model_execution(
         try:
             for i, block in enumerate(model.transformer_blocks):
                 block.forward = MethodType(_block_forward(i, grid, sp, ops, state), block)
+            if rows_through:
+                setattr(model, hpf.ROWS_ATTR, state)
             yield state
         finally:
+            if rows_through:
+                delattr(model, hpf.ROWS_ATTR)
             for block, forward in saved:
                 block.forward = forward
 

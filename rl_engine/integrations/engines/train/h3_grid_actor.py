@@ -286,6 +286,7 @@ class H3GridActor:
             trace=FullModelTrace(),
             ops=self.ops,
             strict_boundaries=self.strict_boundaries,
+            rows_through=True,
         )
 
     def forward(self, inputs: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:

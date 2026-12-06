@@ -404,6 +404,7 @@ class H3OmniModelBinding:
                 trace=FullModelTrace(),
                 ops=self.ops,
                 strict_boundaries=self.strict_boundaries,
+                rows_through=True,
             ),
         ):
             for request in requests:
