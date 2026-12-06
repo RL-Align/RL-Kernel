@@ -402,6 +402,7 @@ def test_probe_fixture_keeps_k31_geometry():
     assert text["linear_attn_config"]["kda_layers"] == [1, 2, 3]
     assert text["dsa_config"]["dsa_layers"] == [4]
     assert "quantization_config" not in text
+    assert cfg["language_model_only"] is True
 
 
 # ------------------------------------------------------------------- CUDA: seam == op

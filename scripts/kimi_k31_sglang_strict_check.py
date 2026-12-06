@@ -73,7 +73,6 @@ SERVER_FLAGS = [
     "--load-format",
     "dummy",
     "--skip-tokenizer-init",
-    "--language-model-only",
     "--random-seed",
     "1234",
     "--skip-server-warmup",
@@ -116,6 +115,10 @@ def fixture_config(layers: int) -> dict[str, Any]:
     # BF16 experts: dummy weights are well defined for floating-point tensors only
     text.pop("quantization_config", None)
     cfg.pop("quantization_config", None)
+    # no tokenizer / image processor files: SGLang's ModelConfig reads this flag and
+    # skips the multimodal processor (the CLI's --language-model-only is limited to
+    # other architectures); the vision tower is still built, and never called
+    cfg["language_model_only"] = True
     return cfg
 
 
