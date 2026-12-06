@@ -1,0 +1,229 @@
+{
+  "schema": "rlkernel.k31.tp_sm90_probe.v1",
+  "gpu": "NVIDIA B200",
+  "capability": [
+    10,
+    0
+  ],
+  "det_gemm": {
+    "det_gemm_tma_compiled": true,
+    "cells": [
+      {
+        "op": "kda.o_proj",
+        "k": 12288,
+        "tp": 2,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "kda.o_proj",
+        "k": 12288,
+        "tp": 4,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "kda.o_proj",
+        "k": 12288,
+        "tp": 8,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "dsa.o_proj",
+        "k": 12288,
+        "tp": 2,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "dsa.o_proj",
+        "k": 12288,
+        "tp": 4,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "dsa.o_proj",
+        "k": 12288,
+        "tp": 8,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "dense.down_proj",
+        "k": 33792,
+        "tp": 2,
+        "tp1_k_chunks": 2,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 2755445,
+          "max_abs_diff": 0.03125,
+          "bitwise_equal": false
+        }
+      },
+      {
+        "op": "dense.down_proj",
+        "k": 33792,
+        "tp": 4,
+        "tp1_k_chunks": 2,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 2755445,
+          "max_abs_diff": 0.03125,
+          "bitwise_equal": false
+        }
+      },
+      {
+        "op": "dense.down_proj",
+        "k": 33792,
+        "tp": 8,
+        "tp1_k_chunks": 2,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 2755445,
+          "max_abs_diff": 0.03125,
+          "bitwise_equal": false
+        }
+      },
+      {
+        "op": "shared.down_proj",
+        "k": 6144,
+        "tp": 2,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "shared.down_proj",
+        "k": 6144,
+        "tp": 4,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      },
+      {
+        "op": "shared.down_proj",
+        "k": 6144,
+        "tp": 8,
+        "tp1_k_chunks": 1,
+        "P4_tma_tree": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        },
+        "P4_vs_unchunked_tp1": {
+          "elements": 3670016,
+          "mismatched": 0,
+          "max_abs_diff": 0.0,
+          "bitwise_equal": true
+        }
+      }
+    ]
+  }
+}
