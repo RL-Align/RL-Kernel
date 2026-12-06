@@ -20,6 +20,14 @@ layout                    channel order of the q/k/v projection and conv
                           HF Qwen3-Next fused ``in_proj_qkvz``
 ========================= =================================================
 
+Under tensor parallelism vLLM (Qwen3.5/3.6/Qwen4 ``in_proj_qkvz`` and
+``in_proj_ba``, ``gqa_interleaved_layout=False``) and SGLang fuse the separate
+checkpoint projections per rank: rank r's ``in_proj_qkvz`` rows are
+``[q_r | k_r | v_r | z_r]`` and its ``in_proj_ba`` rows ``[b_r | a_r]``, where
+``_r`` is the rank's contiguous block of key heads (q, k) or value heads
+(v, z, b, a). :func:`flat_qkvz_tp_index` and :func:`ba_tp_index` give those
+rows as indices into the concatenated checkpoint tensors.
+
 Every conversion is a channel permutation, returned as an index vector so the
 same mapping is applied to projection weight rows, activations, the conv
 weight and the conv state channel axis. A permutation moves values without
@@ -168,3 +176,34 @@ def flat_qkv_tp_index(geom: GDNProjectionGeometry, rank: int, tp_size: int) -> t
     q, k, v = _flat_sections(geom)
     heads = slice(rank * local.num_k_heads, (rank + 1) * local.num_k_heads)
     return torch.cat((q[heads].reshape(-1), k[heads].reshape(-1), v[heads].reshape(-1)))
+
+
+def flat_qkvz_tp_index(geom: GDNProjectionGeometry, rank: int, tp_size: int) -> torch.Tensor:
+    """Rows of ``cat([in_proj_qkv, in_proj_z])`` forming ``rank``'s fused ``in_proj_qkvz``.
+
+    The result is ``[q_r | k_r | v_r | z_r]``: :func:`flat_qkv_tp_index`
+    followed by the z rows of the rank's value heads (offset by ``qkv_dim``).
+    """
+    local = geom.local(tp_size)
+    qkv = flat_qkv_tp_index(geom, rank, tp_size)
+    z = geom.qkv_dim + rank * local.value_dim + torch.arange(local.value_dim)
+    return torch.cat((qkv, z))
+
+
+def ba_tp_index(geom: GDNProjectionGeometry, rank: int, tp_size: int) -> torch.Tensor:
+    """Rows of ``cat([in_proj_b, in_proj_a])`` forming ``rank``'s fused ``in_proj_ba``."""
+    local = geom.local(tp_size)
+    if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < tp_size:
+        raise ValueError("rank must be in [0, tp_size)")
+    heads = rank * local.num_v_heads + torch.arange(local.num_v_heads)
+    return torch.cat((heads, geom.num_v_heads + heads))
+
+
+def split_flat_qkvz(
+    tensor: torch.Tensor, geom: GDNProjectionGeometry, *, dim: int = -1
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``[q|k|v|z]`` channels (one rank, ``geom`` local) -> (flat q|k|v, z) views."""
+    if tensor.shape[dim] != geom.qkv_dim + geom.value_dim:
+        raise ValueError(f"axis {dim} must have {geom.qkv_dim + geom.value_dim} q/k/v/z channels")
+    qkv, z = tensor.split((geom.qkv_dim, geom.value_dim), dim=dim)
+    return qkv, z

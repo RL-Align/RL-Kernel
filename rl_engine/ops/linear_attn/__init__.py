@@ -14,7 +14,8 @@ the CPU, as in the Task 20 contract) and an explicit state bank addressed by
 * :func:`gated_delta_rule_recurrent`: the canonical fixed-order recurrence
   (Task 23), same signature and semantics as
   :func:`rl_engine.reference.linear_attn.gated_delta_rule_sequence`;
-* :mod:`.layout`: flat / group-major projection channel permutations (Task 21).
+* :mod:`.layout`: flat / group-major projection channel permutations (Task 21)
+  and the per-rank fused ``in_proj_qkvz`` / ``in_proj_ba`` rows (RFC #923 QW4-14).
 
 The implementations are Triton kernels under
 ``rl_engine/backends/shared/triton/linear_attn``. They are CUDA-qualified only;
@@ -30,23 +31,29 @@ import torch
 from rl_engine.contracts.operators.gdn import GDNContract
 from rl_engine.ops.linear_attn.layout import (
     GDNProjectionGeometry,
+    ba_tp_index,
     flat_qkv_tp_index,
+    flat_qkvz_tp_index,
     flat_to_group_major_index,
     group_major_to_flat_index,
     reorder_qkv_channels,
+    split_flat_qkvz,
     split_group_major_qkvz,
 )
 
 __all__ = [
     "GDNProjectionGeometry",
+    "ba_tp_index",
     "causal_conv1d_sequence",
     "flat_qkv_tp_index",
+    "flat_qkvz_tp_index",
     "flat_to_group_major_index",
     "gated_delta_rule_recurrent",
     "gdn_gates",
     "gdn_qk_l2norm",
     "group_major_to_flat_index",
     "reorder_qkv_channels",
+    "split_flat_qkvz",
     "split_group_major_qkvz",
 ]
 
