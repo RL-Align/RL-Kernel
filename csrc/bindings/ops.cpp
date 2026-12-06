@@ -578,6 +578,9 @@ torch::Tensor h3_rmsnorm_backward_dx(torch::Tensor grad, torch::Tensor x, torch:
                                      c10::optional<torch::Tensor> index);
 torch::Tensor h3_gate_residual_backward_dy(torch::Tensor grad, torch::Tensor gate,
                                            torch::Tensor index);
+torch::Tensor h3_fp32_unit_sum(std::vector<torch::Tensor> parts, int64_t groups);
+torch::Tensor h3_fp32_scaled_add_cast(torch::Tensor base, torch::Tensor low, double scale,
+                                      c10::ScalarType dtype);
 #endif
 
 // PyBind11 Module Registration
@@ -925,5 +928,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("h3_gate_residual_backward_dy", &h3_gate_residual_backward_dy,
           "Row-local d_y = grad * gate[index] of the WS1 gated-residual backward",
           py::arg("grad"), py::arg("gate"), py::arg("index"));
+    m.def("h3_fp32_unit_sum", &h3_fp32_unit_sum,
+          "FP32 canonical-unit sum: pieces of a unit in order, units by the balanced tree",
+          py::arg("parts"), py::arg("groups"));
+    m.def("h3_fp32_scaled_add_cast", &h3_fp32_scaled_add_cast,
+          "cast(base + scale * low) for FP32 base and low, one kernel", py::arg("base"),
+          py::arg("low"), py::arg("scale"), py::arg("dtype"));
 #endif
 }

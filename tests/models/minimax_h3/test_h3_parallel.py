@@ -163,6 +163,94 @@ class TestCanonicalReduction:
 
 
 @needs_gpu
+def _eager_unit_sum(units):
+    sums = []
+    for unit in units:
+        acc = unit[0]
+        for piece in unit[1:]:
+            acc = acc + piece
+        sums.append(acc)
+    return tree_add(sums)
+
+
+def _fp32_values(shape, generator, device):
+    """FP32 values over a wide exponent range (so sums and casts round), with special values."""
+
+    exponent = torch.randint(-30, 30, shape, generator=generator, device=device).float()
+    t = torch.randn(shape, generator=generator, device=device) * torch.exp2(exponent)
+    flat = t.view(-1)
+    if flat.numel() >= 64:
+        special = torch.tensor(
+            [0.0, -0.0, float("inf"), -float("inf"), float("nan"), 1e-45, 3.4028235e38]
+            + [-3.4028235e38, 1.1754942e-38, 1.0039062, 1.0117188, 3.3895314e38, 65504.0],
+            device=device,
+        )
+        at = torch.randint(0, flat.numel(), (special.numel(),), generator=generator, device=device)
+        flat[at] = special
+    return t
+
+
+def _same_bits(a, b):
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    if a.dtype == torch.float32:  # an FP32 NaN's payload is not part of the contract
+        return torch.equal(a.isnan(), b.isnan()) and torch.equal(
+            a.nan_to_num(nan=0.0).view(torch.int32), b.nan_to_num(nan=0.0).view(torch.int32)
+        )
+    return torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+class TestFusedFP32:
+    """``unit_sum`` / ``scaled_add_cast`` are the eager expressions bit for bit, on the kernel and
+    on the fallback."""
+
+    @needs_gpu
+    @pytest.mark.parametrize("shape", [(1,), (3,), (5, 7), (257, 129), (1031, 64)])
+    @pytest.mark.parametrize("groups", [1, 2, 4, 8])
+    @pytest.mark.parametrize("width", [1, 2, 3, 4])
+    def test_unit_sum_is_the_eager_sum_bitwise(self, shape, groups, width):
+        gen = torch.Generator(device="cuda").manual_seed(groups * 10 + width)
+        units = [[_fp32_values(shape, gen, "cuda") for _ in range(width)] for _ in range(groups)]
+        got = par.unit_sum(units)
+        if groups * width == 1:
+            assert got is units[0][0]
+        else:
+            assert _same_bits(got, _eager_unit_sum(units))
+
+    @needs_gpu
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("scale", [2.0, 1.0, 0.3, -1.7, 1e-3])
+    @pytest.mark.parametrize("offset", [0, 1])  # 1: not 16-byte aligned, the scalar path
+    def test_scaled_add_cast_is_the_eager_expression_bitwise(self, dtype, scale, offset):
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        n = 257 * 129
+        base = _fp32_values((n + 1,), gen, "cuda")[offset : offset + n]
+        low = _fp32_values((n + 1,), gen, "cuda")[offset : offset + n]
+        eager = (base + low).to(dtype) if scale == 1.0 else (base + scale * low).to(dtype)
+        assert _same_bits(par.scaled_add_cast(base, low, scale, dtype), eager)
+
+    def test_the_fallback_is_the_eager_expression(self):
+        gen = torch.Generator().manual_seed(3)
+        units = [[_fp32_values((33, 5), gen, "cpu") for _ in range(3)] for _ in range(4)]
+        assert _same_bits(par.unit_sum(units), _eager_unit_sum(units))
+        base, low = units[0][0], units[0][1]
+        got = par.scaled_add_cast(base, low, 2.0, torch.bfloat16)
+        assert _same_bits(got, (base + 2.0 * low).to(torch.bfloat16))
+        # FP64 pieces (a reference run) and other part counts stay on the eager path
+        double = [[t.double() for t in unit] for unit in units]
+        got, want = par.unit_sum(double), _eager_unit_sum(double)
+        assert got.dtype == torch.float64 and torch.equal(got.nan_to_num(), want.nan_to_num())
+
+    def test_unit_sum_refuses_ragged_or_non_power_of_two_units(self):
+        t = torch.zeros(4)
+        with pytest.raises(ValueError):
+            par.unit_sum([[t, t], [t]])
+        with pytest.raises(ValueError):
+            par.unit_sum([[t], [t], [t]])
+        with pytest.raises(ValueError):
+            par.unit_sum([])
+
+
 class TestPackedIO:
     @pytest.mark.parametrize("length", [1, 5, 261])
     def test_scatter_then_gather_is_identity_single_rank(self, length):

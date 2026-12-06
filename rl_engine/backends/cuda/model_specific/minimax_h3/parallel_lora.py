@@ -63,7 +63,6 @@ import torch
 from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
-from rl_engine.distributed.algorithms.hierarchical import tree_add
 
 CONTRACT = "h3-parallel-lora-v2"
 GEMMS = {"ieee": CONTRACT, "fast": "h3-parallel-lora-fast-v1"}  # gemm -> its contract
@@ -148,7 +147,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             for b in bs:
                 base = kernel(full_x, weights[w_index], b_t=True, out_dtype=F32)
                 low = _low_rank_out(z, b)
-                outs.append((base + scale * low).to(x.dtype))
+                outs.append(par.scaled_add_cast(base, low, scale, x.dtype))
                 w_index += 1
         ctx.save_for_backward(x, full_x if gather else x, *tensors, z_all)
         ctx.meta = (collective, tp, rank, gather, cp_shard, cp_group, scale, layout)
@@ -171,37 +170,18 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         local = par.UNITS // tp
 
         # base dX: the h3-parallel-v2 units (output block j of every weight, in order)
-        units = []
-        for j in range(local):
-            acc = None
-            for grad, w in zip(grads, weights):
-                width = grad.shape[1] // local
-                piece = ctx.kernel(
-                    grad[:, j * width : (j + 1) * width],
-                    w[j * width : (j + 1) * width],
-                    out_dtype=F32,
-                )
-                acc = piece if acc is None else acc + piece
-            units.append(acc)
-        base_partial = tree_add(units)
+        base_partial = par.unit_sum(
+            par.column_dx_pieces(
+                grads, weights, local, functools.partial(ctx.kernel, out_dtype=F32)
+            )
+        )
 
         # dz per A: the same units over the weights that A serves, then one all-reduce for all
         dz_parts, w_index = [], 0
+        dz_product = functools.partial(_bf16_product, gemm=ctx.gemm)
         for _, bs in groups:
-            units = []
-            for j in range(local):
-                acc = None
-                for k, b in enumerate(bs):
-                    grad = grads[w_index + k]
-                    width = grad.shape[1] // local
-                    piece = _bf16_product(
-                        grad[:, j * width : (j + 1) * width],
-                        b[j * width : (j + 1) * width],
-                        ctx.gemm,
-                    )
-                    acc = piece if acc is None else acc + piece
-                units.append(acc)
-            dz_parts.append(tree_add(units))
+            served = grads[w_index : w_index + len(bs)]
+            dz_parts.append(par.unit_sum(par.column_dx_pieces(served, bs, local, dz_product)))
             w_index += len(bs)
         dz_all = torch.cat(dz_parts, dim=1)
         if tp > 1:
@@ -222,7 +202,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             low = term if low is None else low + term
         if gather:
             low = _rows_of(low, tp, rank)
-        dx = (base_partial + low).to(x.dtype)
+        dx = par.scaled_add_cast(base_partial, low, 1.0, x.dtype)
 
         # token sums over every CP rank's rows, each row tensor gathered once: the BF16 grads
         # (for dW and dB), x (for dW and dA), z and dz of all groups in one tensor each
@@ -348,7 +328,7 @@ class _RowParallelLoRA(torch.autograd.Function):
             base = collective.reduce_scatter(base) if scatter else par.all_reduce(collective, base)
             z = collective.all_reduce(z)
         z_rows = _rows_of(z, tp, rank) if scatter else z
-        y = (base + scale * _low_rank_out(z_rows, b)).to(x.dtype)
+        y = par.scaled_add_cast(base, _low_rank_out(z_rows, b), scale, x.dtype)
         ctx.save_for_backward(x, w, a, b, z)
         ctx.meta = (collective, tp, scatter, cp_shard, cp_group, scale, gemm)
         return y
@@ -363,7 +343,9 @@ class _RowParallelLoRA(torch.autograd.Function):
         grad = grad.contiguous()
         dz = _bf16_product(grad, b, gemm) * scale  # (T, r): reduction over N, not sharded
         dx = (
-            (bg.gemm(grad, w, out_dtype=F32) + g.gemm_f32(dz, a.float())).to(x.dtype)
+            par.scaled_add_cast(
+                bg.gemm(grad, w, out_dtype=F32), g.gemm_f32(dz, a.float()), 1.0, x.dtype
+            )
             if need_x
             else None
         )
