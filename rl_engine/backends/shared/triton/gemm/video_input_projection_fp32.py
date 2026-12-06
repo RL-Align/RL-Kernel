@@ -89,7 +89,7 @@ class TritonVideoInputProjectionFP32Op(VideoInputProjectionFP32Op):
             "forward_aligned_tiles": True,
             "canonical_rows": "live_strict_order_proof_or_stable_sort",
             "tf32": False,
-            "direct_gemm_fp_fusion": "compiler_default",
+            "direct_gemm_fp_fusion": False,
             "chunked_gemm_fp_fusion": False,
             "tree_gemm_fp_fusion": False,
             "dot_arithmetic": "ieee_fp32_simt_fma",

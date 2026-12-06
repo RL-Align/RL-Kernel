@@ -1015,6 +1015,18 @@ def _merge_fp32_chunks(
     return out
 
 
+def _nvidia_no_fp_fusion() -> dict[str, bool]:
+    """``enable_fp_fusion=False`` for an NVIDIA launch; nothing on ROCm.
+
+    The full-K FP32 and H3 projection kernels have no multiply outside ``tl.dot``, so on NVIDIA
+    (where the dot is an explicit FMA chain or a tensor-core instruction) the flag changes no
+    instruction; it keeps a later edit from being contracted unnoticed. On ROCm the same flag
+    would change how the dot itself is contracted, so those launches stay as they are.
+    """
+
+    return {} if torch.version.hip is not None else {"enable_fp_fusion": False}
+
+
 def _triton_gemm_fp32(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1078,6 +1090,7 @@ def _triton_gemm_fp32(
         EVEN_N=aligned_tiles and N % _BLOCK_N == 0,
         TF32_MMA=tf32_mma,
         **index_options,
+        **_nvidia_no_fp_fusion(),
     )
     return c
 

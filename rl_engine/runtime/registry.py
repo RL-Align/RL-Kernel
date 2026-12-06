@@ -420,7 +420,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             determinism_or_alignment_properties={
                 "algorithm": "fixed_fp32_gemm_canonical_parameter_vjp",
                 "forward_bias": "fp32_epilogue",
-                "direct_gemm_fp_fusion": "compiler_default",
+                "direct_gemm_fp_fusion": False,
                 "chunked_gemm_fp_fusion": False,
                 "tree_gemm_fp_fusion": False,
                 "leaf_loop_bound": "max_logical_leaf_length",

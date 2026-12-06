@@ -133,8 +133,9 @@ output rows. The retained midpoint helper also supports output-column chunking
 when one complete row exceeds its budget. Existing BF16 callers retain their
 dtype and schedule.
 TF32 remains disabled. The shared direct FP32 GEMM, including the H3 forward,
-uses the compiler's default multiply-add fusion setting. The chunked VJP and
-midpoint reduction kernels explicitly disable compiler multiply-add fusion.
+the chunked VJP and the midpoint reduction kernels all disable compiler
+multiply-add fusion on NVIDIA. For the direct GEMM the flag changes no
+instruction (it has no multiply outside the dot); it guards later edits.
 The reused Triton `tl.dot` lowers its IEEE FP32 inner products to fixed SIMT
 `fma.rn.f32` instructions. The compiler fusion flag controls surrounding
 expressions; it does not remove the intrinsic dot's FMA instructions. This
