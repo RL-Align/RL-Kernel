@@ -29,9 +29,14 @@ ICEPOP = "vime.backends.megatron_utils.loss.icepop_function"
 # Policy settings every arm shares, applied over the pinned VIME policy profile. Old logprobs
 # are the trainer's own recompute (VIME's default), so the rollout logprobs enter only through
 # the mismatch metrics and the corrections below.
+# The batch shape is the real one: VIME sizes Megatron's LR schedule as
+# num_rollout * rollout_batch_size * n_samples_per_prompt // global_batch_size steps, which
+# must be positive even with the constant schedule.
 BASE_POLICY = {
     "use_rollout_logprobs": False,
     "global_batch_size": PROMPTS_PER_STEP * SAMPLES_PER_PROMPT,
+    "rollout_batch_size": PROMPTS_PER_STEP,
+    "n_samples_per_prompt": SAMPLES_PER_PROMPT,
 }
 
 ARMS = {

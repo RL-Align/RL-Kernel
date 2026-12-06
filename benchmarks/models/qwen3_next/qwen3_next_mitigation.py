@@ -970,6 +970,28 @@ def _environment(base, arm, gpus):
     return env
 
 
+def stop_process_group(process, grace=30):
+    """SIGTERM, then SIGKILL, to the process group ``process`` leads, until it is gone."""
+    import signal
+
+    def group_alive():
+        process.poll()  # reap the leader, so a zombie does not count
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not group_alive():
+            break
+        os.killpg(process.pid, sig)
+        deadline = time.time() + grace
+        while time.time() < deadline and group_alive():
+            time.sleep(0.5)
+    process.wait()
+
+
 def orchestrate(args):
     from qwen3_next_run import stage_environment
 
@@ -1004,12 +1026,15 @@ def orchestrate(args):
         (out / "logs" / "rollout.log").open("w") as rlog,
         (out / "logs" / "trainer.log").open("w") as tlog,
     ):
+        # Each side in its own process group: killing only the parent would leave vLLM's
+        # engine core and workers (or the spawned trainer ranks) holding the GPUs.
         rollout = subprocess.Popen(
             [manifest["python"], str(script), "rollout-server", *common],
             cwd=manifest["source"],
             env=rollout_env,
             stdout=rlog,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
         trainer = subprocess.Popen(
             [
@@ -1031,20 +1056,25 @@ def orchestrate(args):
             env=trainer_env,
             stdout=tlog,
             stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        while True:
-            code = trainer.poll()
-            if code is not None:
-                break
-            if rollout.poll() not in (None, 0):
-                trainer.kill()
-                code = "rollout server failed"
-                break
-            time.sleep(10)
         try:
-            rollout.wait(timeout=600)
-        except subprocess.TimeoutExpired:
-            rollout.kill()
+            while True:
+                code = trainer.poll()
+                if code is not None:
+                    break
+                if rollout.poll() not in (None, 0):
+                    code = "rollout server failed"
+                    break
+                time.sleep(10)
+            if code == 0:  # the trainer sent shutdown; let the engine exit on its own
+                try:
+                    rollout.wait(timeout=600)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            for process in (trainer, rollout):
+                stop_process_group(process)
     steps = [json.loads(path.read_text()) for path in sorted((out / "steps").glob("step-*.json"))]
     report = {
         "schema_version": 1,

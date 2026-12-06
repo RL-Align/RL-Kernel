@@ -5,7 +5,11 @@
 
 import json
 import math
+import os
 import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -22,6 +26,9 @@ def test_every_arm_shares_the_loop_and_changes_only_its_switches():
         policy = cases.arm_policy(name)
         assert policy["use_rollout_logprobs"] is False
         assert policy["global_batch_size"] == cases.PROMPTS_PER_STEP * cases.SAMPLES_PER_PROMPT
+        # VIME sizes the LR schedule from these (num_rollout is 3 in the training profile).
+        size = 3 * policy["rollout_batch_size"] * policy["n_samples_per_prompt"]
+        assert size // policy["global_batch_size"] > 0
     assert cases.arm_policy("s0") == cases.BASE_POLICY
     assert cases.arm_policy("s1_tis")["use_tis"] and cases.arm_policy("s1_tis")["tis_clip"] == 2
     icepop = cases.arm_policy("s2_icepop")
@@ -252,3 +259,26 @@ def test_fingerprint_sees_every_bit():
     swapped = value.clone()
     swapped[[1, 2]] = swapped[[2, 1]]
     assert workers.tensor_fingerprint(swapped)[1] != first[1]  # order-sensitive part
+
+
+def test_stop_process_group_reaps_children(tmp_path):
+    """A failed run must not leave grandchildren (vLLM engine core, workers) on the GPUs."""
+    pid_file = tmp_path / "child.pid"
+    child = (
+        "import subprocess, sys, time;"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']);"
+        f"open({str(pid_file)!r}, 'w').write(str(c.pid));"
+        "time.sleep(600)"
+    )
+    leader = subprocess.Popen([sys.executable, "-c", child], start_new_session=True)
+    for _ in range(200):
+        if pid_file.exists() and pid_file.read_text():
+            break
+        time.sleep(0.05)
+    grandchild = int(pid_file.read_text())
+    mitigation.stop_process_group(leader, grace=5)
+    assert leader.returncode is not None
+    with pytest.raises(ProcessLookupError):
+        os.killpg(leader.pid, 0)
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild, 0)
