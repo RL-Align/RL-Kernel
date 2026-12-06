@@ -287,7 +287,23 @@ def update_tensors() -> list[tuple[str, Any]]:
         g = torch.Generator().manual_seed(seed)
         return (torch.rand(shape, generator=g, dtype=torch.float64) * (hi - lo) + lo).to(dtype)
 
-    return [
+    dsa = text["dsa_config"]
+    idx_heads, idx_dim = dsa["index_num_heads"], dsa["index_head_dim"]
+    first_dsa = min(dsa["dsa_layers"]) - 1  # 1-based in the config
+    indexer = f"language_model.model.layers.{first_dsa}.self_attn.indexer"
+    bf16, fp32 = torch.bfloat16, torch.float32
+    # SGLang's K3.1 load_weights requires every DSA indexer weight in the first
+    # load_weights call (a dummy-loaded fixture never had one): re-send them with
+    # dummy-like values
+    indexer_tensors = [
+        (f"{indexer}.wq_b.weight", rand((idx_heads * idx_dim, text["q_lora_rank"]), 16,
+                                        -1e-3, 1e-3, bf16)),  # fmt: skip
+        (f"{indexer}.wk.weight", rand((idx_dim, hidden), 17, -1e-3, 1e-3, bf16)),
+        (f"{indexer}.weights_proj.weight", rand((idx_heads, hidden), 18, -1e-3, 1e-3, bf16)),
+        (f"{indexer}.k_norm.weight", rand((idx_dim,), 19, -1e-3, 1e-3, fp32)),
+        (f"{indexer}.k_norm.bias", rand((idx_dim,), 20, -1e-3, 1e-3, fp32)),
+    ]
+    return indexer_tensors + [
         (f"{moe}.gate.weight", rand((experts, hidden), 11, -0.05, 0.05, torch.bfloat16)),
         (
             f"{moe}.shared_experts.gate_proj.weight",
@@ -300,7 +316,7 @@ def update_tensors() -> list[tuple[str, Any]]:
 
 
 def weight_update(server: Server, tp: int) -> dict:
-    """The Miles weight-update session, one ``flattened_bucket`` per dtype."""
+    """The Miles weight-update session with one ``flattened_bucket`` (mixed dtypes)."""
     import torch
     from sglang.srt.utils import MultiprocessingSerializer
 
@@ -313,8 +329,7 @@ def weight_update(server: Server, tp: int) -> dict:
     results = [server.post("/pause_generation", {"mode": "retract"})]
     results.append(server.get("/flush_cache"))
     results.append(server.post("/begin_weight_update", {"selector": "all", "sync_base": True}))
-    for dtype in (torch.bfloat16, torch.float32):
-        group = [(n, t.cuda()) for n, t in named if t.dtype == dtype]
+    for group in ([(n, t.cuda()) for n, t in named],):
         bucket = FlattenedTensorBucket(named_tensors=group)
         data = {
             "flattened_tensor": bucket.get_flattened_tensor(),

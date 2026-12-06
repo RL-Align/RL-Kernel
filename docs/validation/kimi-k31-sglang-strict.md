@@ -128,7 +128,7 @@ RUN=<output dir> TP=2 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
    the DSA top-2048 and is prefilled in 1,024-token chunks) one at a time and 16
    concurrent, generates 8 greedy tokens each one at a time and 16 concurrent, runs
    the Miles weight-update session (`pause_generation`, `flush_cache`,
-   `begin_weight_update`, two `flattened_bucket` updates rewriting layer 1's router
+   `begin_weight_update`, one mixed-dtype `flattened_bucket` rewriting layer 1's router
    gate, correction bias and shared-expert gate projection and layer 0's KDA
    `A_log` / `dt_bias`, `end_weight_update`, `continue_generation`) and repeats,
    and measures generation throughput (16 concurrent x 128 tokens);
