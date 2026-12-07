@@ -9,11 +9,15 @@ sum(input, axis=None, reduction_ordering=None)
 reduce(input, axis, combine_fn, reduction_ordering=None)
 ```
 
-The API reduces the selected axis in the input dtype. Negative axes count from the
-end and `axis=None` selects all elements in logical row-major order.
+The API reduces the selected axis in the input dtype. For a tensor of rank
+`r > 0`, an explicit axis must satisfy `-r <= axis < r`. Negative axes count
+from the end, and `axis=None` selects all elements in logical row-major order.
+A scalar accepts `None`, `0`, or `-1` and returns its input. An invalid axis
+raises `IndexError("axis out of range")` in PyTorch and triggers a Triton
+compile-time assertion with the same message.
 `sum` passes its arguments to `reduce` with `ordered.add`. On either backend,
-use `ordered.reduce(x, -1, ordered.mul)` for a product. The PyTorch module
-exports `torch.add` and `torch.mul` directly as `ordered.add` and `ordered.mul`.
+`ordered.add(left, right)` and `ordered.mul(left, right)` use elementwise
+addition and multiplication. Use `ordered.reduce(x, -1, ordered.mul)` for a product.
 The strategy controls which operands are combined and in what order. The caller
 chooses the operand dtype and a binary function supported for that dtype on each
 backend. Matching results across backends requires matching arithmetic as well
@@ -30,11 +34,12 @@ total = ordered.sum(x, reduction_ordering=ReductionOrdering.COLUMN_FOLD_256)
 ```
 
 For one product per row, pass the same enum member to the fused kernel and the
-eager reference. Within the kernel, `ORDER` is a compile-time constant. A kernel
-can also name a fixed member directly as `triton_ordered.ReductionOrdering.COLUMN_FOLD_256`.
+eager reference. Within the kernel, `ORDER` is a compile-time constant. To fix a
+strategy inside the kernel, bind `order: tl.constexpr = triton_ordered.ReductionOrdering.COLUMN_FOLD_256`
+and pass `order` to the reducer. This annotation also works with Triton 3.4,
+which requires the enum to be wrapped before it crosses a JIT function call.
 
 ```python
-import torch
 import triton
 import triton.language as tl
 
@@ -48,12 +53,12 @@ def row_products(tile, ORDER: tl.constexpr):
 
 
 def reference_row_products(x, member):
-    return torch_ordered.reduce(x, -1, torch.mul, reduction_ordering=member)
+    return torch_ordered.reduce(x, -1, torch_ordered.mul, reduction_ordering=member)
 ```
 
-Both entry points require a positive reduction-axis length. The caller handles
-logical empty rows and chooses the values for masked lanes. For example, a
-fused kernel can compute a sum of squares on a fixed-width tile.
+Both backends take a prepared tile with a positive, power-of-two reduction
+width. The caller pads the final terms to that width and handles logical empty
+rows. For example, a fused kernel can compute a sum of squares on a fixed-width tile.
 
 ```python
 offsets = tl.arange(0, BLOCK)  # BLOCK is at least 1
@@ -65,18 +70,20 @@ When `n_cols == 0`, every lane holds zero and this sum returns zero. A caller
 that assigns 7 to a logical empty row can select `tl.where(n_cols == 0, 7.0, total)`
 in the same kernel. A row of real zeros still sums to zero.
 
-In PyTorch, reducing shape `(2, 0)` on axis 1 raises `ValueError`. The caller
-handles those two empty rows. Shape `(0, 3)` on the same axis has zero output
-rows and returns an empty tensor of shape `(0,)`.
+For shape `(2, 0)` along axis 1, the caller chooses the two empty-row results
+before calling either reducer. Shape `(0, 3)` along that axis has zero output
+rows, so the caller can return an empty tensor of shape `(0,)`.
 
 ## Column fold (`COLUMN_FOLD_256`)
 
-`COLUMN_FOLD_256` uses the first input in each occupied column as its
-accumulator for every `combine_fn`. In a row of 513 values, column zero
-computes `combine_fn(combine_fn(x[0], x[256]), x[512])`. The column totals
-then merge at distances 128, 64, down to 1. Unpaired totals carry forward.
-A single input retains its exact bits, so summing `[-0.0]` returns `-0.0`.
-Padding in the caller's tile counts as input to the tree.
+For widths up to 256, the prepared row provides the initial column values.
+For larger widths, split the row into blocks of 256. Start each column at
+its value in block zero, then combine the same column from each later block
+in order. For 513 source values padded to 1,024 lanes, column zero combines
+`x[0]`, `x[256]`, `x[512]`, and the caller's padding at `x[768]`.
+Merge the first and second halves of the column totals until one value remains.
+With 256 columns, the pairing distances are 128, 64, 32, 16, 8, 4, 2 and 1.
+A single input retains its exact bits.
 
 ## Adding a strategy
 
@@ -99,8 +106,9 @@ Task 5 will choose the release default after comparing all strategies.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new
 member runs the CPU sum tests and gets a benchmark case for each backend.
-Exact integer-valued BF16 and FP32 inputs cover row lengths 1, 5, 255, 256,
-257 and 513. The row `[M, 1, -M, 1]` distinguishes the three RFC trees with
+Exact integer-valued BF16 and FP32 inputs cover source lengths 1, 5, 255, 256,
+257 and 513, padded to the same widths as the Triton tiles. The row
+`[M, 1, -M, 1]` distinguishes the three RFC trees with
 `M=1e8` in FP32 and `M=1024` in BF16. Its output bits must match when run
 alone or as the middle row of a contiguous or strided batch, including in
 inference mode. Two-element rows exercise addition, multiplication and a custom

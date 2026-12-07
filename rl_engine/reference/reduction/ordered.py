@@ -24,36 +24,24 @@ def reduce(
     combine_fn: Combine,
     reduction_ordering: ReductionOrdering | None = None,
 ) -> Tensor:
-    """Reduce a tensor along one axis with a pure elementwise binary callable.
+    """Reduce a prepared tensor along one axis with a pure elementwise binary callable.
 
     ``axis`` selects the dimension to remove. Negative axes count from the end.
     Pass ``None`` explicitly to reduce every element in logical row-major order.
-    The result retains the input device and dtype and has the remaining
-    dimensions. Reducing all elements gives a scalar tensor.
+    The caller supplies the same prepared tile as Triton, including the
+    power-of-two reduction width and values for masked lanes. The result retains
+    the input device and dtype and has the remaining dimensions. Reducing all
+    elements gives a scalar tensor.
 
     The caller chooses the input dtype and an elementwise ``combine_fn(left, right)``
     that preserves it. The strategy calls that function directly. To compare with
     Triton, supply equivalent arithmetic on the same prepared values and pass the
     same ``ReductionOrdering`` member, or ``None`` for the shared default.
-
-    A non-callable combiner raises ``TypeError``. A zero-length reduction axis
-    raises ``ValueError``. Along axis 1, shape ``(2, 0)`` has two empty rows
-    and raises this error. Shape ``(0, 3)`` has no output rows and returns
-    shape ``(0,)``.
     """
-    if not callable(combine_fn):
-        raise TypeError("combine_fn must be an elementwise binary callable")
-    if reduction_ordering is None:
-        reduction_ordering = ReductionOrdering.COLUMN_FOLD_256
-    implementation = _IMPLEMENTATIONS.get(reduction_ordering)
+    order = ReductionOrdering.COLUMN_FOLD_256 if reduction_ordering is None else reduction_ordering
+    implementation = _IMPLEMENTATIONS.get(order)
     if implementation is None:
-        if isinstance(reduction_ordering, ReductionOrdering):
-            raise NotImplementedError(f"Missing PyTorch reduction for {reduction_ordering.value}")
-        raise ValueError(f"Unknown reduction_ordering {reduction_ordering!r}")
-    if input.numel() == 0:
-        if axis is None or input.size(axis) == 0:
-            raise ValueError("ordered reductions require a nonempty reduction axis")
-        return input.select(axis, 0)  # No output rows need a combine.
+        raise ValueError("unknown reduction_ordering")
     return implementation(input, axis, combine_fn)
 
 
@@ -62,11 +50,11 @@ def sum(
     axis: int | None = None,
     reduction_ordering: ReductionOrdering | None = None,
 ) -> Tensor:
-    """Sum in the input dtype using ``reduce(input, axis, torch.add, reduction_ordering)``.
+    """Sum a prepared tile using ``reduce(input, axis, add, reduction_ordering)``.
 
     Omitting ``axis`` sums the whole tensor to a scalar. For one FP32 sum per
     matrix row, use ``ordered.sum(x.to(torch.float32), axis=-1)``. To reproduce
     a particular Triton tree, pass its ``ReductionOrdering`` member as
-    ``reduction_ordering``. The empty-axis rules are the same as for ``reduce``.
+    ``reduction_ordering``.
     """
     return reduce(input, axis, add, reduction_ordering)

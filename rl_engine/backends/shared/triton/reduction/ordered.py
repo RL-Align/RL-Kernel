@@ -54,7 +54,8 @@ def reduce(
     # Referencing each JIT function here lets Triton track changes to its implementation.
     implementations: tl.constexpr = builtins.dict()
     implementations.setdefault(contract.ReductionOrdering.COLUMN_FOLD_256, _column_fold_256)
-    implementation: tl.constexpr = implementations.get(order)
+    # Look up the enum itself. Triton 3.4's constexpr wrapper is unhashable.
+    implementation: tl.constexpr = implementations.get(tl.constexpr(order).value)
     tl.static_assert(implementation is not None, "unknown reduction_ordering")
     return implementation(input, axis, combine_fn)
 

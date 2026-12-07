@@ -31,7 +31,8 @@ if torch.cuda.is_available():
     @triton.jit
     def _column_sum(x, out):
         row = tl.load(x + tl.arange(0, 512))
-        total = ordered.sum(row, reduction_ordering=ordered.ReductionOrdering.COLUMN_FOLD_256)
+        order: tl.constexpr = ordered.ReductionOrdering.COLUMN_FOLD_256
+        total = ordered.sum(row, reduction_ordering=order)
         tl.store(out, total)
 
     @triton.jit
