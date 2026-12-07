@@ -811,3 +811,35 @@ def k31_pack_unpack_reorder(src: torch.Tensor, row_map: torch.Tensor) -> torch.T
 def k31_parallel_schedule_diff(a: torch.Tensor, b: torch.Tensor) -> list[torch.Tensor]: ...
 def k31_row_fingerprint(x: torch.Tensor) -> torch.Tensor: ...
 def k31_row_fingerprint_diff(hash_a: torch.Tensor, hash_b: torch.Tensor) -> torch.Tensor: ...
+def k31_kda_state_scatter(
+    src_recurrent: torch.Tensor,
+    src_conv: torch.Tensor,
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_kda_state_gather(
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+    out_recurrent: torch.Tensor,
+    out_conv: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_scatter(
+    src_kv: torch.Tensor,
+    src_idx_k: torch.Tensor,
+    src_idx_s: torch.Tensor,
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_gather(
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+    out_kv: torch.Tensor,
+    out_idx_k: torch.Tensor,
+    out_idx_s: torch.Tensor,
+) -> None: ...
