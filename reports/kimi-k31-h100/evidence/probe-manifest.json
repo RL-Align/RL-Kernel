@@ -1,0 +1,83 @@
+{
+  "schema": "kimi-k31.cuda-probe-bundle.v1",
+  "rlk_revision": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+  "artifacts": {
+    "reports/kimi-k31-h100/baseline/h100.log": {
+      "sha256": "75f50cdb1b741ed8ec7d96baa3c7a26906dbef136397a672e117e1eec1f25149",
+      "bytes": 74
+    },
+    "reports/kimi-k31-h100/comparison/h100.log": {
+      "sha256": "e586df0a2b25068f7f5ab29bde55e34469cc5cae4b418281420b855792ce5e2d",
+      "bytes": 161
+    },
+    "reports/kimi-k31-h100/consistency/h100.png": {
+      "sha256": "c3ac47a663173ca95d76800cd28ed99ecf3f57b6cc5299b249cc3bc3ed064fe5",
+      "bytes": 96408
+    },
+    "reports/kimi-k31-h100/consistency/step-0-native.jsonl": {
+      "sha256": "dc319b7dbf111694780d08b2ff04ef4399f54aad2d710415e0859767c361a9f8",
+      "bytes": 4468
+    },
+    "reports/kimi-k31-h100/consistency/step-0-rollout.jsonl": {
+      "sha256": "0b1eb0bda1d713ce6e1ff594be2bbd07356481cf64c94f293f6469745088d79b",
+      "bytes": 4692
+    },
+    "reports/kimi-k31-h100/consistency/step-0-trainer.jsonl": {
+      "sha256": "bc3958b5176570352308581f74e202a9ff60171bd58a0684f92abb39cf034584",
+      "bytes": 4676
+    },
+    "reports/kimi-k31-h100/consistency/step-1-native.jsonl": {
+      "sha256": "d30869e80231ad5b9cec5a8d88cbf6214a81fccea3496ae5041e9b63368ac1f5",
+      "bytes": 4468
+    },
+    "reports/kimi-k31-h100/consistency/step-1-rollout.jsonl": {
+      "sha256": "a2223f59ae3a5dd418e88ccda9973b4b09a2a7b5ba6e5c6432ba55e8ccb010d2",
+      "bytes": 4692
+    },
+    "reports/kimi-k31-h100/consistency/step-1-trainer.jsonl": {
+      "sha256": "8c323141bdf3f17807bfaf27752c82954b7d16faab1633b8e9fbb86ae5c7eebe",
+      "bytes": 4676
+    },
+    "reports/kimi-k31-h100/consistency/step-2-native.jsonl": {
+      "sha256": "99734c976e314d2231ab28a7a13ba87d9f0f0ddd4f1f90ac59e2c11af39db551",
+      "bytes": 4468
+    },
+    "reports/kimi-k31-h100/consistency/step-2-rollout.jsonl": {
+      "sha256": "62d457712931420604a5947bc0f367bd34a9bbeee73d390f73a86549bea5a490",
+      "bytes": 4692
+    },
+    "reports/kimi-k31-h100/consistency/step-2-trainer.jsonl": {
+      "sha256": "8e89d9a6097fe599cb5e0c0d2b67feb0e917cdd12245689b8a0fc150a04e7d9d",
+      "bytes": 4676
+    },
+    "reports/kimi-k31-h100/consistency/step-3-native.jsonl": {
+      "sha256": "52f256b3180bd3c1d1c5163f5f8729901716895e001f59bd387bd2bf21350c40",
+      "bytes": 4468
+    },
+    "reports/kimi-k31-h100/consistency/step-3-rollout.jsonl": {
+      "sha256": "56ffd2408314ea079600cc39d0324ce9556527aad54090b7bdb011f6b1796489",
+      "bytes": 4692
+    },
+    "reports/kimi-k31-h100/consistency/step-3-trainer.jsonl": {
+      "sha256": "3a1072ad9f45e3a3f6a509f9a76d48cefd14536b93d95b0c618c140cdcdb2f44",
+      "bytes": 4676
+    },
+    "reports/kimi-k31-h100/consistency/steps.json": {
+      "sha256": "a14f5ec8fce21e94eed6e845c93471bc71506c59cbf13b19596ac6ff084f0f71",
+      "bytes": 2576
+    },
+    "reports/kimi-k31-h100/consistency/summary.json": {
+      "sha256": "10349e3b003d4eed5d7f1e03cc2999de9c1d082dc8184c3341aef149b25e14e9",
+      "bytes": 2750
+    },
+    "reports/kimi-k31-h100/performance/h100.png": {
+      "sha256": "707ecc2dd0f216e340710418f0bf10d3e69ea61c176929118d024f854c36b349",
+      "bytes": 123455
+    },
+    "reports/kimi-k31-h100/performance/raw.json": {
+      "sha256": "b7ea8154dbffa7aa7a998ef3ab17d607d28f26358756b40a797fc469cba2fccd",
+      "bytes": 7269
+    }
+  },
+  "scope": "single-device probe artifact integrity"
+}
