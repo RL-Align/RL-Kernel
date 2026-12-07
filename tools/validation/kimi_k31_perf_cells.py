@@ -207,22 +207,31 @@ def charts(result: dict[str, Any], out_dir: Path) -> list[Path]:
             ax.set_title(title, loc="left", fontsize=10)
             ax.set_ylabel(unit)
         topo = cell["topology"]
-        fig.suptitle(
+        title = (
             f"Kimi-K3.1 fixture | Miles W4A16 LoRA | {cell['cell']} | "
             f"{topo['nodes']}x8 {topo['gpu']} | "
-            f"medians of {cell['steps'] - cell['warmup']} measured steps",
-            fontsize=11, x=0.01, ha="left",
-        )  # fmt: skip
+            f"medians of {cell['steps'] - cell['warmup']} measured steps"
+        )
+        provenance = cell.get("strict_provenance") or {}
+        if provenance.get("accepted") is False:
+            title += (
+                "\nstrict arm: #992 strict provenance not accepted ("
+                + "; ".join(provenance.get("failures", []))
+                + ")"
+            )
+        fig.suptitle(title, fontsize=11, x=0.01, ha="left")
         path = out_dir / f"perf-{cell['cell']}.png"
         fig.savefig(path, dpi=170)
         plt.close(fig)
         written.append(path)
 
     if len(cells) > 1:
-        fig, axes = plt.subplots(1, 2, figsize=(11, 3.8), constrained_layout=True)
+        fig, axes = plt.subplots(1, 3, figsize=(14, 3.8), constrained_layout=True)
         for ax, (key, title, unit, fmt) in zip(
             axes, (("median_step_s", "E2E step (median), strict / native", "ratio", "%.2fx"),
                    ("generated_tokens_per_e2e_s", "Generated tokens / s, strict / native",
+                    "ratio", "%.3fx"),
+                   ("peak_hbm_gib_per_rank", "Peak HBM per GPU, strict / native",
                     "ratio", "%.2fx"))
         ):  # fmt: skip
             labels = [c["cell"] for c in cells]
@@ -239,8 +248,8 @@ def charts(result: dict[str, Any], out_dir: Path) -> list[Path]:
     seams = result.get("kernel_latency")
     if seams:
         rows = seams["rows"]
-        labels = [f"{r['op']}\n{r['case']}" for r in rows]
-        fig, axes = plt.subplots(1, 2, figsize=(13, 4), constrained_layout=True)
+        labels = [f"{r['op']}\n{r['case'].replace('_', ' ')}" for r in rows]
+        fig, axes = plt.subplots(2, 1, figsize=(12, 7.5), constrained_layout=True)
         for ax, (suffix, title) in zip(
             axes, (("fwd", "Forward"), ("fwdbwd", "Forward + backward"))
         ):
