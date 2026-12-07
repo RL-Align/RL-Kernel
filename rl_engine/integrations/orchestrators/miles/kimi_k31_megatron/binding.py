@@ -44,6 +44,14 @@ MILES_K3_BRIDGE = "miles_plugins.mbridge.kimi_k3"
 MILES_LINEAR_ATTN = "miles_plugins.models.linear_attn"
 MILES_K31_MODEL = "miles_plugins.models.kimi_k31.model"
 MILES_MATH_UTILS = "miles.backends.training_utils.loss.hub.math_utils"
+_LOSS_HUB = "miles.backends.training_utils.loss.hub"
+MILES_SC_SELECTED = f"{_LOSS_HUB}.score_centering.selected_log_probs"
+MILES_SC_PACKAGE = f"{_LOSS_HUB}.score_centering"
+MILES_SC_LOSS = f"{_LOSS_HUB}.score_centering_loss"
+MILES_LOGIT_PROCESSORS = f"{_LOSS_HUB}.logit_processors"
+MILES_RESPONSE_LAYOUT = f"{_LOSS_HUB}.response_layout"
+MILES_FUSED_LOGP = f"{_LOSS_HUB}.fused_log_probs"
+MILES_ROW_LOGP = f"{_LOSS_HUB}.row_log_prob"
 TE_RMSNORM = "transformer_engine.pytorch.module.rmsnorm"
 
 #: Modules whose import triggers a hook, in the order hooks are documented.
@@ -55,8 +63,44 @@ TARGETS = (
     MILES_LINEAR_ATTN,
     MILES_K31_MODEL,
     MILES_MATH_UTILS,
+    MILES_SC_SELECTED,
+    MILES_SC_PACKAGE,
+    MILES_SC_LOSS,
+    MILES_LOGIT_PROCESSORS,
+    MILES_RESPONSE_LAYOUT,
+    MILES_FUSED_LOGP,
+    MILES_ROW_LOGP,
     TE_RMSNORM,
 )
+
+#: Every Miles trainer function that computes the selected-token logprob, by module.
+#: ``bound``: runs the strict WS2 operator (readback entry in parentheses);
+#: ``rejected``: no strict contract, raises in strict mode (fail closed).
+LOGP_PATHS = {
+    MILES_MATH_UTILS: {
+        "compute_log_probs": "bound (compute_log_probs): policy_loss, sft_loss, forward-only "
+        "log-probs with --log-probs-backend torch",
+        "_calculate_log_probs_and_entropy_true_on_policy": "rejected: --true-on-policy-mode",
+        "true_on_policy_full_log_probs": "rejected: --true-on-policy-mode diagnostics",
+    },
+    MILES_SC_SELECTED: {
+        "selected_log_probs_and_entropy": "bound (selected_log_probs_and_entropy): "
+        "--loss-type score_centering",
+    },
+    MILES_SC_PACKAGE: {"selected_log_probs_and_entropy": "bound (re-export)"},
+    MILES_SC_LOSS: {"selected_log_probs_and_entropy": "bound (score_candidates)"},
+    MILES_LOGIT_PROCESSORS: {
+        "selected_log_probs_and_entropy": "bound (score_centering forward-only log-probs)",
+        "true_on_policy_full_log_probs": "rejected: --true-on-policy-mode diagnostics",
+    },
+    MILES_FUSED_LOGP: {
+        "fused_log_probs_and_entropy": "rejected: --log-probs-backend fused",
+        "fused_lm_head_log_probs_and_entropy": "rejected: --log-probs-backend fused_lm_head",
+    },
+    MILES_ROW_LOGP: {"RowLogProb": "rejected: static-shape padded-row log-probs"},
+    MILES_RESPONSE_LAYOUT: {"RowLogProb": "rejected: static-shape padded-row log-probs"},
+}
+
 #: Importing one of these marks the process as a Kimi-K3/K3.1 trainer.
 _K31_MARKERS = (MILES_K3_MODEL, MILES_K31_MODEL, MILES_K3_BRIDGE)
 
@@ -95,14 +139,16 @@ def k31_active() -> bool:
     return state().k31_active
 
 
-def _native_visit(op: str, native: Callable[..., Any]) -> Callable[..., Any]:
+def _native_visit(
+    op: str, native: Callable[..., Any], *, entry: str | None = None
+) -> Callable[..., Any]:
     """Call ``native`` and count a ``native`` visit (passthrough / unbound groups)."""
 
     @functools.wraps(native)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         out = native(*args, **kwargs)
         if state().k31_active:
-            state().readback.visit(op, "native")
+            state().readback.visit(op, "native", entry=entry)
         return out
 
     setattr(wrapped, _PATCHED, native)
@@ -203,9 +249,75 @@ def _hook_math_utils(module: Any) -> None:
             )
         if st.mode == "audit":
             return _gated("logp", native, _make_logp_audit(native, st, tiles))
-        return _native_visit("logp", native)
+        return _native_visit("logp", native, entry=strict_ops.LOGP_ENTRY_POLICY)
 
     _rebind(module, "compute_log_probs", make)
+    for name in (
+        "_calculate_log_probs_and_entropy_true_on_policy",
+        "true_on_policy_full_log_probs",
+    ):
+        _reject_logp_path(module, name)
+
+
+def _reject_logp_path(module: Any, name: str) -> None:
+    """Strict: ``module.name`` computes a logprob outside the strict operator, so it raises.
+
+    Passthrough / audit: it stays native and counts a ``native`` visit under its own entry,
+    which shows the path was reached.
+    """
+    if not hasattr(module, name):
+        return
+    st = state()
+    entry = f"{module.__name__.rsplit('.', 1)[-1]}.{name}"
+    if st.backend("logp") == "native":
+        if isinstance(getattr(module, name), type):
+            return
+        _rebind(module, name, lambda native: _native_visit("logp", native, entry=entry))
+        return
+    rejected = strict_ops.make_unbound_logp_path(entry, st.readback)
+    if isinstance(getattr(module, name), type):
+        native_cls = getattr(module, name)
+
+        class _Rejected:
+            """Fail-closed stand-in for an autograd Function with no strict contract."""
+
+            @staticmethod
+            def apply(*args: Any, **kwargs: Any) -> Any:
+                if state().k31_active:
+                    return rejected(*args, **kwargs)
+                return native_cls.apply(*args, **kwargs)
+
+        _Rejected.__name__ = _Rejected.__qualname__ = name
+        _rebind(module, name, lambda native: _Rejected)
+        return
+    _rebind(module, name, lambda native: _gated("logp", native, rejected))
+
+
+def _hook_selected_log_probs(module: Any) -> None:
+    """Score centering: ``selected_log_probs_and_entropy`` wherever Miles binds the name."""
+    st = state()
+    backend = st.backend("logp")
+    tiles = int(st.params["logp_num_vocab_tiles"])
+    entry = strict_ops.LOGP_ENTRY_SCORE_CENTERING
+
+    def make(native: Callable[..., Any]) -> Callable[..., Any]:
+        if backend != "native":
+            strict = strict_ops.make_selected_log_probs_and_entropy(
+                backend, st.readback, num_vocab_tiles=tiles
+            )
+            return _gated("logp", native, strict)
+        if st.mode == "audit":
+            return _gated("logp", native, _make_selected_logp_audit(native, st, tiles))
+        return _native_visit("logp", native, entry=entry)
+
+    if hasattr(module, "selected_log_probs_and_entropy"):
+        _rebind(module, "selected_log_probs_and_entropy", make)
+    _reject_logp_path(module, "true_on_policy_full_log_probs")
+
+
+def _hook_unbound_logp(module: Any) -> None:
+    for name in LOGP_PATHS.get(module.__name__, {}):
+        _reject_logp_path(module, name)
 
 
 def _hook_te_rmsnorm(module: Any) -> None:
@@ -255,6 +367,38 @@ def _make_logp_audit(native: Callable[..., Any], st: _State, tiles: int) -> Call
     return audited
 
 
+def _make_selected_logp_audit(
+    native: Callable[..., Any], st: _State, tiles: int
+) -> Callable[..., Any]:
+    """Audit for score centering: native result returned, strict recompute recorded."""
+    import torch
+
+    strict = strict_ops.make_selected_log_probs_and_entropy(
+        "cuda", st.readback, num_vocab_tiles=tiles
+    )
+
+    def audited(logits, token_ids, **kwargs):
+        logits_copy = logits.detach().clone()
+        out = native(logits, token_ids, **kwargs)
+        try:
+            with torch.no_grad():
+                independent = strict(logits_copy, token_ids, **kwargs)[0]
+            valid = token_ids >= 0
+            ours, theirs = independent.float()[valid], out[0].detach().float()[valid]
+            diff = (ours - theirs).abs()
+            st.readback.audit(
+                "logp",
+                tokens=int(diff.numel()),
+                mismatched=int((ours != theirs).sum()),
+                max_abs=float(diff.max()) if diff.numel() else 0.0,
+            )
+        except strict_ops.StrictBindingError as exc:
+            st.readback.audit("logp", unavailable=str(exc))
+        return out
+
+    return audited
+
+
 HOOKS: dict[str, Callable[[Any], None]] = {
     MILES_OPS: _hook_ops,
     MILES_K3_MODEL: _hook_k3_model,
@@ -263,6 +407,13 @@ HOOKS: dict[str, Callable[[Any], None]] = {
     MILES_LINEAR_ATTN: _hook_linear_attn,
     MILES_K31_MODEL: _hook_k31_model,
     MILES_MATH_UTILS: _hook_math_utils,
+    MILES_SC_SELECTED: _hook_selected_log_probs,
+    MILES_SC_PACKAGE: _hook_selected_log_probs,
+    MILES_SC_LOSS: _hook_selected_log_probs,
+    MILES_LOGIT_PROCESSORS: _hook_selected_log_probs,
+    MILES_RESPONSE_LAYOUT: _hook_unbound_logp,
+    MILES_FUSED_LOGP: _hook_unbound_logp,
+    MILES_ROW_LOGP: _hook_unbound_logp,
     TE_RMSNORM: _hook_te_rmsnorm,
 }
 
@@ -293,4 +444,12 @@ def install_into_loaded_modules() -> None:
             on_import(name, sys.modules[name])
 
 
-__all__ = ["HOOKS", "TARGETS", "install_into_loaded_modules", "k31_active", "on_import", "state"]
+__all__ = [
+    "HOOKS",
+    "LOGP_PATHS",
+    "TARGETS",
+    "install_into_loaded_modules",
+    "k31_active",
+    "on_import",
+    "state",
+]

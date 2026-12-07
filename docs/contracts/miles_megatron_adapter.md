@@ -22,15 +22,35 @@ from `miles.backends.training_utils.loss.hub`.
 | `kda` | `kda_recurrence` (`miles_plugins.models.linear_attn`) | `kda_recurrent`, `kda-recurrent-cuda-v1` (same gate `lower_bound * sigmoid(exp(A_log)(g + dt_bias))`, L2 norm and sigmoid beta, fused) | #930 (items 11-13) |
 | `dsa_topk` | `get_dsa_topk_fn` (`kimi_k31.model`); the recipe's `--miles-dsa-topk-backend` is overridden | `dsa_topk_select` on the batch-invariant `stable_topk` (ties: larger index), mapped back to Miles' global column indices, `-1` padded | #932 (item 16) |
 | `rmsnorm` | `KimiRMSNorm.forward` (q/kv latent norms), Transformer Engine `RMSNorm.forward` (`TENorm`: input / pre-MLP / final norms) | `_C.rmsnorm_forward` / `rmsnorm_backward_dx`, dW = fixed left fold `reduce_rows_fp32` | main |
-| `logp` | `compute_log_probs` (`loss.hub.math_utils`), reached through `calculate_log_probs_and_entropy` / `get_log_probs_and_entropy` | WS2 `CudaVocabParallelLogprobOp`: fixed 64 vocab tiles, FP32 `(max, sumexp)` merge in global shard order, owner-rank target gather, deterministic backward | main (reuse for item 26) |
+| `logp` | `compute_log_probs` (`loss.hub.math_utils`, policy / SFT losses) and score centering's `selected_log_probs_and_entropy`; every other logprob path raises (see below) | WS2 `CudaVocabParallelLogprobOp`: fixed 64 vocab tiles, FP32 `(max, sumexp)` merge in global shard order, owner-rank target gather, deterministic backward | main (reuse for item 26) |
 
-The selected logprob is recomputed from the trainer's own logits on every forward. It is never
-copied from the rollout. (The recipes' `--use-rollout-logprobs` only replaces the *old* logprob
+### Selected-logprob paths, per loss type
+
+Miles computes the trainer's selected-token logprob in more than one function. Every one is
+listed in `binding.LOGP_PATHS`, and in strict mode each one either runs the strict WS2 operator
+or raises:
+
+| Miles function (module) | Reached by | Strict arm | Readback entry |
+| --- | --- | --- | --- |
+| `compute_log_probs` (`math_utils`) | `--loss-type policy_loss` / `sft_loss`, forward-only log-probs with `--log-probs-backend torch` | WS2 selected logp | `compute_log_probs` |
+| `selected_log_probs_and_entropy` (`score_centering.selected_log_probs`, re-exported by `score_centering`, imported by `score_centering_loss` and `logit_processors`) | `--loss-type score_centering` (the K3.1 W4A16 recipes): `score_candidates` scores the sampled token plus the rollout's top-128 candidates; forward-only log-probs under the same loss type | WS2 logsumexp over the true vocabulary + exact owner-rank gather of the `[T, 1 + K]` ids (`-1` gives 0) | `selected_log_probs_and_entropy` |
+| `_calculate_log_probs_and_entropy_true_on_policy`, `true_on_policy_full_log_probs` | `--true-on-policy-mode` | raises | - |
+| `fused_log_probs_and_entropy`, `fused_lm_head_log_probs_and_entropy` (`fused_log_probs`) | `--log-probs-backend fused` / `fused_lm_head` | raises | - |
+| `RowLogProb` (`row_log_prob`, `response_layout`) | static-shape padded-row log-probs | raises | - |
+
+A rejected path records `rejected <path>` in `fallbacks`, so its process is never
+`fallback_free`. Sampling-support replay (`--rollout-top-p` below 1 or a positive
+`--rollout-top-k`) is rejected on both bound paths. `rl_engine.validation.kimi_k31.miles_logp_paths_probe`
+checks against the Miles source that every listed function exists, is hooked, and (if rejected)
+raises.
+
+The selected logprob is recomputed from the trainer's own logits on every forward through one
+of the two bound paths. It is never copied from the rollout. (The recipes' `--use-rollout-logprobs` only replaces the *old* logprob
 of the importance ratio, and Miles still computes the current-policy logprob in the trainer.)
 #980's `k31_miles_independent_selected_logp` kernel reduces over one vocab shard only, so it
 cannot serve the TP trainer seam. Its comparator stays available for trainer-vs-rollout audits.
 
-Generic seams (TE `RMSNorm`, `compute_log_probs`) act only after a Kimi-K3/K3.1 model module has
+Generic seams (TE `RMSNorm`, the logprob paths above) act only after a Kimi-K3/K3.1 model module has
 been imported in the process. Any other model keeps Miles' native path even with the variables
 set (#980's zero-regression rule).
 
@@ -80,9 +100,11 @@ the exact additions for a strict arm.
 
 - `strict`: the six groups run the strict kernels. Unsupported inputs raise instead of falling
   back: context parallelism on KDA (state hand-off is item 34), non-FP32 DSA scores, a DSA call
-  without row ranges, `--true-on-policy-mode`, sampling-mask replay on the logprob, an empty
-  AttnRes bank, zero-centered-gamma TE norms.
-- `audit`: native kernels. The logprob is also recomputed by the strict WS2 operator (no grad),
+  without row ranges, `--true-on-policy-mode`, sampling-mask / sampling-support replay on the
+  logprob, the fused / fused-LM-head / static-shape logprob paths, an empty AttnRes bank,
+  zero-centered-gamma TE norms.
+- `audit`: native kernels. The logprob (both bound paths) is also recomputed by the strict WS2
+  operator (no grad),
   and the token count, mismatches and max-abs drift go into the readback. Audit never blocks.
 - `passthrough` (`TRAIN_MODE`): every hook is installed and records a `native` visit, which
   proves the seams are reached and inert (the outputs must be bitwise equal to a run without the
@@ -91,7 +113,8 @@ the exact additions for a strict arm.
 ## Readback
 
 Each process writes `<side>-r<rank>-p<pid>.jsonl` (cumulative; the last line is current) with
-the requested/actual backend, numeric profile and visit count per group, plus `unbound`,
+the requested/actual backend, numeric profile and visit count per group (the logprob group also
+counts visits per Miles entry point, `entries`, one per loss path), plus `unbound`,
 `overrides`, `fallbacks`, `audit`, `complete` and `fallback_free`.
 `readback.summarize(readback.load(dir, side="trainer"))` gives the gate over all ranks.
 
@@ -99,18 +122,27 @@ the requested/actual backend, numeric profile and visit count per group, plus `u
 
 - `tests/integrations/orchestrators/miles/test_k31_megatron_binding.py` (CPU): contract
   parsing, bootstrap inertness, Ray env forwarding, import-time hooking of a fake Miles
-  package, strict/passthrough/override rebinding, the non-K3.1 guard, the readback gate.
+  package, strict/passthrough/override rebinding, the non-K3.1 guard, the readback gate; per
+  loss type: the score-centering seam bound in all four modules that bind the name, and a
+  negative control per rejected logprob path (raises in strict mode, stays native without a
+  K3.1 model).
 - `tests/integrations/orchestrators/miles/test_k31_megatron_strict_ops.py` (CUDA): each strict
   wrapper against a mirror of the Miles function it replaces, at K3.1 shapes (hidden 7168,
   SiTU 2x3072, latent norm 1536, vocab 163,840, DSA top-2048 on a 3072+1024 packed batch, KDA
-  head 128). Checks: same semantics within rounding, bitwise run-to-run determinism, row /
-  sub-batch invariance, finite gradients, fail-closed rejections, readback visit counts.
+  head 128; score centering: 1 + 128 ids per row with `-1` padding and a true vocabulary
+  smaller than the padded one). Checks: same semantics within rounding, bitwise run-to-run
+  determinism, row / sub-batch / chunk invariance, gradients, fail-closed rejections, readback
+  visit counts.
 - `rl_engine/validation/kimi_k31/miles_megatron_fixture.py`: Miles' own Megatron K3.1 decoder at
   real layer shapes on the item-07 schedules (4L: KDA x3 + DSA, dense first layer, then MoE;
   13L: DSA at 4/8/12, crossing the AttnRes block boundary), one packed batch with a
-  3072-token sequence (so DSA evicts keys), forward, Miles' `calculate_log_probs_and_entropy`,
-  backward. Arms differ only by environment. `... compare <a> <b>` reports bitwise equality and
-  drift between two arms.
+  3072-token sequence (so DSA evicts keys), forward, the loss, backward. `--loss policy` uses
+  Miles' `calculate_log_probs_and_entropy`; `--loss score_centering` uses Miles'
+  `score_candidates` and `score_centering_objective` with the K3.1 recipe settings (128
+  candidates, chunk 512, `--score-centering-is none`). Arms differ only by environment.
+  `... compare <a> <b>` reports bitwise equality and drift between two arms.
+- `rl_engine/validation/kimi_k31/miles_logp_paths_probe.py`: run under `STRICT=1` against the
+  Miles source; every `LOGP_PATHS` function exists, is hooked, and every rejected one raises.
 
 ### SM90 (H100 / H200)
 

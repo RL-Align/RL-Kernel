@@ -51,6 +51,13 @@ BINDING_TARGETS = (
     "miles_plugins.models.linear_attn",
     "miles_plugins.models.kimi_k31.model",
     "miles.backends.training_utils.loss.hub.math_utils",
+    "miles.backends.training_utils.loss.hub.score_centering.selected_log_probs",
+    "miles.backends.training_utils.loss.hub.score_centering",
+    "miles.backends.training_utils.loss.hub.score_centering_loss",
+    "miles.backends.training_utils.loss.hub.logit_processors",
+    "miles.backends.training_utils.loss.hub.response_layout",
+    "miles.backends.training_utils.loss.hub.fused_log_probs",
+    "miles.backends.training_utils.loss.hub.row_log_prob",
     "transformer_engine.pytorch.module.rmsnorm",
 )
 _HERE = os.path.dirname(os.path.abspath(__file__))

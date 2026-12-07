@@ -263,6 +263,136 @@ def test_native_override_unbinds_one_group(monkeypatch, fresh_state):
     assert snap["overrides"] == ["kda=native"] and not snap["fallback_free"]
 
 
+# ------------------------------------------------------------------ logp per loss type
+def _logp_modules():
+    """Fake Miles loss-hub modules exposing every trainer logprob seam of ``LOGP_PATHS``."""
+
+    def native(tag):
+        def fn(*args, **kwargs):
+            return tag
+
+        return fn
+
+    class RowLogProb:
+        @staticmethod
+        def apply(*args):
+            return "row-native"
+
+    modules = {}
+    for name, paths in binding.LOGP_PATHS.items():
+        attrs = {}
+        for attr in paths:
+            attrs[attr] = RowLogProb if attr == "RowLogProb" else native(f"{attr}-native")
+        modules[name] = _fake(name, **attrs)
+    return modules
+
+
+def _mirror_selected(logits, ids, vocab, temperature=1.0):
+    import torch
+
+    logp = torch.log_softmax(logits.float()[:, :vocab] / temperature, dim=-1)
+    out = logp.gather(-1, ids.clamp_min(0))
+    return torch.where(ids >= 0, out, 0.0)
+
+
+def test_every_logp_module_is_a_hook_target():
+    assert set(binding.LOGP_PATHS) <= set(binding.TARGETS)
+    assert set(binding.LOGP_PATHS) <= set(binding.HOOKS)
+
+
+def test_strict_binds_score_centering_logp(monkeypatch, fresh_state):
+    """--loss-type score_centering: the strict WS2 operator runs (reference backend on CPU)."""
+    import torch
+
+    monkeypatch.setenv(env.STRICT, "1")
+    monkeypatch.setenv(env.backend_env_var("logp"), "reference")
+    modules = _logp_modules()
+    binding.on_import(binding.MILES_K31_MODEL, _fake(binding.MILES_K31_MODEL, get_dsa_topk_fn=len))
+    for name, module in modules.items():
+        binding.on_import(name, module)
+    g = torch.Generator().manual_seed(0)
+    width, vocab = 1024, 1000
+    logits = (torch.randn(33, width, generator=g) * 3).requires_grad_()
+    ids = torch.randint(0, vocab, (33, 9), generator=g)
+    ids[:5, -3:] = -1
+    for name in (
+        binding.MILES_SC_SELECTED,
+        binding.MILES_SC_PACKAGE,
+        binding.MILES_SC_LOSS,
+        binding.MILES_LOGIT_PROCESSORS,
+    ):
+        fn = modules[name].selected_log_probs_and_entropy
+        logp, entropy = fn(logits, ids, vocab_size=vocab, temperature=0.8, chunk_size=8)
+        assert logp.shape == (33, 9) and entropy.shape == (33,)
+        torch.testing.assert_close(
+            logp.detach(), _mirror_selected(logits.detach(), ids, vocab, 0.8), rtol=1e-5, atol=1e-5
+        )
+        assert bool((logp.detach()[:5, -3:] == 0).all())
+    logp.sum().backward()
+    assert logits.grad is not None and bool(torch.isfinite(logits.grad).all())
+    assert bool((logits.grad[:, vocab:] == 0).all())  # padded columns take no gradient
+    snap = binding.state().readback.snapshot()
+    entries = snap["ops"]["logp"]["entries"]
+    assert entries == {"selected_log_probs_and_entropy": {"reference": 4}}
+    with pytest.raises(binding.strict_ops.StrictBindingError):
+        modules[binding.MILES_SC_LOSS].selected_log_probs_and_entropy(
+            logits, ids, vocab_size=vocab, sampling_support=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("module_name", "attr"),
+    [
+        (module_name, attr)
+        for module_name, paths in binding.LOGP_PATHS.items()
+        for attr, role in paths.items()
+        if role.startswith("rejected")
+    ],
+)
+def test_strict_rejects_every_unbound_logp_path(monkeypatch, fresh_state, module_name, attr):
+    """Negative control: a trainer logprob path without a strict contract raises."""
+    monkeypatch.setenv(env.STRICT, "1")
+    modules = _logp_modules()
+    binding.on_import(binding.MILES_K31_MODEL, _fake(binding.MILES_K31_MODEL, get_dsa_topk_fn=len))
+    binding.on_import(module_name, modules[module_name])
+    target = getattr(modules[module_name], attr)
+    call = target.apply if attr == "RowLogProb" else target
+    with pytest.raises(binding.strict_ops.StrictBindingError, match="without the strict WS2"):
+        call(None, None)
+    snap = binding.state().readback.snapshot()
+    assert any("rejected" in f for f in snap["fallbacks"]) and not snap["fallback_free"]
+
+
+def test_unbound_logp_paths_stay_native_for_non_k31_models(monkeypatch, fresh_state):
+    monkeypatch.setenv(env.STRICT, "1")
+    modules = _logp_modules()
+    for name, module in modules.items():
+        binding.on_import(name, module)
+    assert not binding.k31_active()
+    fused = modules[binding.MILES_FUSED_LOGP]
+    assert fused.fused_log_probs_and_entropy() == "fused_log_probs_and_entropy-native"
+    assert modules[binding.MILES_ROW_LOGP].RowLogProb.apply() == "row-native"
+    sc = modules[binding.MILES_SC_LOSS]
+    assert sc.selected_log_probs_and_entropy() == "selected_log_probs_and_entropy-native"
+
+
+def test_passthrough_counts_each_logp_entry(monkeypatch, fresh_state):
+    monkeypatch.setenv(env.TRAIN_MODE, "passthrough")
+    modules = _logp_modules()
+    binding.on_import(binding.MILES_K31_MODEL, _fake(binding.MILES_K31_MODEL, get_dsa_topk_fn=len))
+    for name, module in modules.items():
+        binding.on_import(name, module)
+    assert modules[binding.MILES_MATH_UTILS].compute_log_probs() == "compute_log_probs-native"
+    sc = modules[binding.MILES_SC_LOSS]
+    assert sc.selected_log_probs_and_entropy() == "selected_log_probs_and_entropy-native"
+    fused = modules[binding.MILES_FUSED_LOGP]
+    assert fused.fused_log_probs_and_entropy() == "fused_log_probs_and_entropy-native"
+    entries = binding.state().readback.snapshot()["ops"]["logp"]["entries"]
+    assert entries["compute_log_probs"] == {"native": 1}
+    assert entries["selected_log_probs_and_entropy"] == {"native": 1}
+    assert entries["fused_log_probs.fused_log_probs_and_entropy"] == {"native": 1}
+
+
 # ------------------------------------------------------------------ readback
 def _rb(tmp_path, mode="strict", **backends):
     names = {**env.backend_names({}), **backends}
