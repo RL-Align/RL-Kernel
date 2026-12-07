@@ -40,8 +40,11 @@ B200 and the reduced fixtures.
    forward+backward of each item 39 seam on one GPU. It runs the Miles/Megatron native callable
    against the RL-Kernel strict callable at the fixture's shapes and writes `seam-latency.json`.
 6. **Bundle (row 57).** #995's `create` needs `strict/consistency.json` and a #994
-   `performance.json`, and #994 needs a `comparison-check.v1`. The B200 cells are therefore packed
-   with `create-probe` and checked with `verify`.
+   `performance.json`, and #994 needs a `comparison-check.v1`. A cell with a comparison check gets
+   `performance.json` from `python tools/validation/kimi_k31_perf_report.py --conditions
+   comparison.json --native native/perf.jsonl --strict strict/perf.jsonl --out performance.json`.
+   Without row 54's consistency report the cells are packed with `create-probe` and checked with
+   `verify`.
 
 ## Measurement notes
 
@@ -72,10 +75,16 @@ chart title.
 
 ## What a B200 cell does not show
 
-- **Independent trainer logp (item 39 gap).** The recipe's `score_centering` loss computes logp
-  through `score_centering.selected_log_probs_and_entropy`, not `compute_log_probs`. Item 39's
-  `logp` operator therefore records 0 visits, and #992 rejects strict provenance with
-  `independent_logp is not true`.
+- **Independent trainer logp before #1003 `8cd0b3d32`.** The recipe's `score_centering` loss
+  computes logp through `score_centering.selected_log_probs_and_entropy`, not
+  `compute_log_probs`. Before `8cd0b3d32`, item 39 bound only the latter, so its `logp` operator
+  recorded 0 visits and #992 rejected strict provenance with `independent_logp is not true`; such
+  a cell is a conditions-only record. From `8cd0b3d32` on, the strict arm records `logp:cuda` and
+  #992 accepts the cell in the labelled scope mode (`comparison-check.v1`), which #994's
+  `perf_report` then reads.
+- **Row 54 consistency.** #995's `create` also needs `strict/consistency.json`, a
+  `kimi-k31.multiupdate-report.v1` for the same strict run ID. Row 55 does not produce it, so a
+  cell is packed with `create-probe` and `verify` until row 54's checker runs on that strict run.
 - **Pending rollout seams (item 40).** Only `kda`, `router_top16` and `situ_glu` are bound and
   strict in SGLang. `attn_res`, `dense_projections`, `dsa_indexer_topk`, `dsa_sparse_attention`,
   `gated_mla_projections`, `lm_head_selected_logp` and `routed_experts_mxfp4` are still native.
