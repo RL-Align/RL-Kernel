@@ -1,23 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Kimi-K3.1 embedding / RMSNorm: train/rollout consistency ablation + performance.
+"""Kimi-K3.1 embedding / RMSNorm: train/rollout consistency, ablations and performance.
 
 RFC #924 work item 08 (``embedding_norm_contract``).
 
-Part A feeds the same BF16 activations to every RMSNorm arm, for each K3.1 norm width:
+RMSNorm arms, all fed the same BF16 activations for each K3.1 norm width:
 
 * ``native_train``: NeMo AutoModel ``KimiRMSNorm`` eager formula, ``w * bf16(x * rstd)``.
-* ``native_rollout``: SGLang ``RMSNorm`` default (``cast_x_before_out_mul=False``), i.e. one FP32
-  epilogue ``bf16(x * rstd * w)``. Uses ``sgl_kernel.rmsnorm`` when importable, else the same
-  order in PyTorch (labelled ``emulated``).
-* ``strict``: ``contract_rms_norm(impl="cuda")`` with one cast order in both roles.
+* ``native_rollout``: SGLang ``RMSNorm`` default order, one FP32 epilogue ``bf16(x * rstd * w)``.
+  ``sgl_kernel.rmsnorm`` when importable, else the same order in PyTorch (``emulated``).
+* ``row_tree``: the existing ``_C.rmsnorm_forward`` kernel (``rmsnorm-row-tree-v1``), the
+  stand-in the item 27/28 chains use today.
+* ``k31_fp32e`` / ``k31_rtw``: the ``k31-rmsnorm-v1`` kernel in either cast order.
 
-It reports element / row mismatch between the trainer and rollout outputs, decode-vs-prefill
-batch invariance, the effect of the MLA norm eps (1e-6 in the reference vs ``rms_norm_eps``),
-and accuracy against FP64. Part B times forward and forward+backward, plus the embedding
-gather and its deterministic weight gradient. Part C writes JSON and a markdown summary
-(and PNGs when matplotlib is available).
+Part A: trainer vs rollout mismatch, decode vs prefill, accuracy vs FP64, kernel vs bit-exact
+golden, the MLA eps sweep and ablation rows A1-A5. Part B: latency of forward and forward + dx
+(the LoRA path) and forward + dx + dW, effective bandwidth against a measured device copy, and the
+embedding gather and weight gradient on a Zipf token distribution. Part C: JSON, summary.md and
+PNGs. ``--plot-only`` redraws the PNGs from the JSON without a GPU.
 
 Run from the repo root: ``PYTHONPATH=. python benchmarks/benchmark_kimi_k31_embedding_norm.py``.
 """
@@ -45,9 +46,16 @@ SITES = {  # name: (width, reference eps, config rms_norm_eps)
     "kv_a_layernorm": (512, 1e-6, 1e-5),
     "routed_expert_norm": (3584, 1e-5, 1e-5),
 }
-ORDERS = ("round_then_weight", "fp32_epilogue")
 VOCAB, HIDDEN, PAD = 163840, 7168, 163839
 EPS_SWEEP_RMS = (1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 1.0)
+STRICT_ARMS = ("row_tree", "k31_fp32e", "k31_rtw")
+LABELS = {
+    "native_train": "native trainer (NeMo order)",
+    "native_rollout": "native rollout (SGLang order)",
+    "row_tree": "row-tree kernel (chain stand-in)",
+    "k31_fp32e": "k31 fp32_epilogue",
+    "k31_rtw": "k31 round_then_weight",
+}
 
 
 # --------------------------------------------------------------------------- arms
@@ -79,12 +87,27 @@ def native_rollout(x, w, eps):
     return (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps) * w.float()).to(x.dtype)
 
 
-def strict(order):
+def strict(arm, *, golden=False):
+    impl, order = {
+        "row_tree": ("cuda", "fp32_epilogue"),
+        "k31_fp32e": ("k31", "fp32_epilogue"),
+        "k31_rtw": ("k31", "round_then_weight"),
+    }[arm]
+    if golden:
+        impl = "k31_golden"
+
     def run(x, w, eps):
         c = RMSNormContract(hidden=x.shape[-1], eps=eps, cast_order=order)
-        return contract_rms_norm(x, w, contract=c, impl="cuda")
+        return contract_rms_norm(x, w, contract=c, impl=impl)
 
     return run
+
+
+ARMS = {
+    "native_train": native_train,
+    "native_rollout": native_rollout,
+    **{a: strict(a) for a in STRICT_ARMS},
+}
 
 
 # --------------------------------------------------------------------------- helpers
@@ -109,7 +132,7 @@ def diff_stats(a, b):
     return {
         "elem_pct": 100.0 * float((d > 0).float().mean()),
         "row_pct": 100.0 * float(rows.float().mean()),
-        "max_ulp": int(d.max()),
+        "max_ulp": int(d.max()) if d.numel() else 0,
     }
 
 
@@ -142,6 +165,24 @@ def bench_ms(fn, iters=50, warmup=10):
     return times[len(times) // 2]
 
 
+def copy_bandwidth_gbs(nbytes=1 << 30):
+    """Measured device-to-device copy bandwidth (read + write bytes per second), GB/s."""
+    src = torch.empty(nbytes // 2, dtype=torch.bfloat16, device=DEV)
+    dst = torch.empty_like(src)
+    ms = bench_ms(lambda: dst.copy_(src), iters=20, warmup=5)
+    return 2 * nbytes / (ms * 1e-3) / 1e9
+
+
+def zipf_ids(n, vocab, seed, s=1.1):
+    """Token ids with a Zipf rank distribution (a few ids occur hundreds of times)."""
+    gen = torch.Generator(device=DEV).manual_seed(seed)
+    ranks = torch.arange(1, vocab + 1, device=DEV, dtype=torch.float64)
+    probs = ranks.pow(-s)
+    ids = torch.multinomial(probs / probs.sum(), n, replacement=True, generator=gen)
+    perm = torch.randperm(vocab, device=DEV, generator=gen)  # spread hot ids over the table
+    return perm[ids]
+
+
 # --------------------------------------------------------------------------- part A
 
 
@@ -149,49 +190,70 @@ def run_ablation(rows):
     out = {
         "rollout_impl": ROLLOUT_LABEL,
         "rows": rows,
-        "device": torch.cuda.get_device_name() if DEV == "cuda" else DEV,
+        "device": torch.cuda.get_device_name(),
         "sites": {},
     }
     for site, (hidden, eps, cfg_eps) in SITES.items():
         x, w = make_inputs(rows, hidden, seed=hidden)
-        nt, nr = native_train(x, w, eps), native_rollout(x, w, eps)
+        outs = {name: fn(x, w, eps) for name, fn in ARMS.items()}
         r = ref64(x, w, eps)
         entry = {
             "hidden": hidden,
             "eps": eps,
-            "native_train_vs_native_rollout": diff_stats(nt, nr),
-            "native_train_batch_invariance": decode_vs_prefill(native_train, x, w, eps),
-            "native_rollout_batch_invariance": decode_vs_prefill(native_rollout, x, w, eps),
-            "accuracy_vs_fp64": {
-                "native_train": diff_stats(nt, r),
-                "native_rollout": diff_stats(nr, r),
+            "native_train_vs_native_rollout": diff_stats(
+                outs["native_train"], outs["native_rollout"]
+            ),
+            "batch_invariance": {
+                name: decode_vs_prefill(fn, x, w, eps)
+                for name, fn in ARMS.items()
+                if name != "native_rollout" or SGL_RMSNORM is None
+            },
+            "accuracy_vs_fp64": {name: diff_stats(o, r) for name, o in outs.items()},
+            "strict_train_vs_rollout": {
+                a: diff_stats(outs[a], ARMS[a](x, w, eps)) for a in STRICT_ARMS
+            },
+            "k31_equals_golden": {
+                a: bool(torch.equal(outs[a], strict(a, golden=True)(x, w, eps)))
+                for a in ("k31_fp32e", "k31_rtw")
+            },
+            "ablations": {
+                "A1_cast_order": diff_stats(outs["k31_fp32e"], outs["k31_rtw"]),
+                "A2_torch_mean_statistic": diff_stats(outs["k31_fp32e"], outs["native_rollout"]),
+                "A4_profile_mismatch": diff_stats(outs["k31_fp32e"], outs["row_tree"]),
             },
         }
-        for order in ORDERS:
-            s = strict(order)
-            a, b = s(x, w, eps), s(x, w, eps)
-            entry[f"strict_{order}"] = {
-                "train_vs_rollout": diff_stats(a, b),
-                "batch_invariance": decode_vs_prefill(s, x, w, eps),
-                "vs_native_train": diff_stats(a, nt),
-                "vs_native_rollout": diff_stats(a, nr),
-                "accuracy_vs_fp64": diff_stats(a, r),
-            }
         if cfg_eps != eps:
             # eps only matters when mean(x^2) is comparable to it, so sweep the input RMS.
             x_rms = x.float().square().mean(-1, keepdim=True).sqrt()
+            k31 = strict("k31_fp32e")
             sweep = []
             for target in EPS_SWEEP_RMS:
                 xs = (x.float() / x_rms * target).to(torch.bfloat16)
                 sweep.append(
-                    {
-                        "input_rms": target,
-                        "diff": diff_stats(native_train(xs, w, eps), native_train(xs, w, cfg_eps)),
-                    }
+                    {"input_rms": target, "diff": diff_stats(k31(xs, w, eps), k31(xs, w, cfg_eps))}
                 )
             entry["eps_mismatch"] = {"eps_reference": eps, "eps_config": cfg_eps, "sweep": sweep}
+            entry["ablations"]["A3_mla_eps_rms0.03"] = sweep[EPS_SWEEP_RMS.index(3e-2)]["diff"]
         out["sites"][site] = entry
+    out["A5_embedding_pad_row"] = _pad_row_ablation()
     return out
+
+
+def _pad_row_ablation():
+    vocab, hidden = 4096, 256
+    gen = torch.Generator(device=DEV).manual_seed(5)
+    w = (torch.randn(vocab, hidden, device=DEV, generator=gen) * 0.02).to(torch.bfloat16)
+    ids = torch.randint(0, vocab, (2048,), device=DEV, generator=gen)
+    ids[::5] = vocab - 1  # right padding
+    dy = torch.randn(2048, hidden, device=DEV, generator=gen).to(torch.bfloat16)
+    grads = []
+    for pad in (vocab - 1, None):
+        c = EmbeddingContract(vocab_size=vocab, hidden=hidden, padding_idx=pad)
+        wr = w.clone().requires_grad_()
+        (g,) = torch.autograd.grad(contract_embedding(ids, wr, contract=c), wr, dy)
+        grads.append(g)
+    differing = (grads[0] != grads[1]).any(-1)
+    return {"rows_differing": int(differing.sum()), "pad_row_differs": bool(differing[-1])}
 
 
 # --------------------------------------------------------------------------- part B
@@ -199,39 +261,51 @@ def run_ablation(rows):
 
 def run_perf(quick):
     tokens = (1, 64, 1024) if quick else (1, 16, 128, 1024, 4096, 16384)
-    perf = {"norm": [], "embedding": []}
+    perf = {"copy_gbs": copy_bandwidth_gbs(), "norm": [], "embedding": []}
     for site, (hidden, eps, _) in SITES.items():
         for t in tokens:
             x, w = make_inputs(t, hidden, seed=t)
+            dy = torch.randn_like(x)
             row = {"site": site, "hidden": hidden, "tokens": t}
-            arms = {"native_train": native_train, "native_rollout": native_rollout}
-            arms.update({f"strict_{o}": strict(o) for o in ORDERS})
-            for name, fn in arms.items():
+            for name, fn in ARMS.items():
                 row[f"{name}_fwd_ms"] = bench_ms(lambda fn=fn, x=x, w=w, e=eps: fn(x, w, e))
                 if name == "native_rollout":
                     continue  # rollout arm: forward only
-                xg, wg = x.clone().requires_grad_(), w.clone().requires_grad_()
-                dy = torch.randn_like(x)
-                # Frozen norm weight (LoRA RL, Phase A): forward + dx only.
+                xg = x.clone().requires_grad_()
                 row[f"{name}_fwd_dx_ms"] = bench_ms(
                     lambda fn=fn, xg=xg, w=w, dy=dy, e=eps: torch.autograd.grad(
                         fn(xg, w, e), xg, dy
                     )
                 )
-                # Trainable weight: forward + dx + deterministic FP32 dW row fold.
-                row[f"{name}_fwd_bwd_ms"] = bench_ms(
-                    lambda fn=fn, xg=xg, wg=wg, dy=dy, e=eps: torch.autograd.grad(
-                        fn(xg, wg, e), (xg, wg), dy
+                if name in ("native_train", "k31_fp32e"):
+                    wg = w.clone().requires_grad_()
+                    row[f"{name}_fwd_bwd_ms"] = bench_ms(
+                        lambda fn=fn, xg=xg, wg=wg, dy=dy, e=eps: torch.autograd.grad(
+                            fn(xg, wg, e), (xg, wg), dy
+                        )
                     )
-                )
+            # Ideal HBM traffic: forward reads x and writes y; forward + dx also reads dy and x
+            # again and writes dx (weights and rstd are negligible).
+            elems = t * hidden
+            for name in ("row_tree", "k31_fp32e", "k31_rtw"):
+                for mode, nbytes in (("fwd", 4 * elems), ("fwd_dx", 10 * elems)):
+                    gbs = nbytes / (row[f"{name}_{mode}_ms"] * 1e-3) / 1e9
+                    row[f"{name}_{mode}_pct_copy"] = 100.0 * gbs / perf["copy_gbs"]
             perf["norm"].append(row)
+    perf["embedding"] = _embedding_perf(tokens)
+    return perf
+
+
+def _embedding_perf(tokens):
     c = EmbeddingContract(vocab_size=VOCAB, hidden=HIDDEN, padding_idx=PAD)
     gen = torch.Generator(device=DEV).manual_seed(0)
     table = (torch.randn(VOCAB, HIDDEN, device=DEV, generator=gen) * 0.02).to(torch.bfloat16)
     sm90 = torch.cuda.get_device_capability()[0] == 9
+    rows = []
     for t in tokens:
-        ids = torch.randint(0, VOCAB, (t,), device=DEV, generator=gen)
-        row = {"tokens": t}
+        ids = zipf_ids(t, VOCAB, seed=t)
+        uniq, counts = torch.unique(ids, return_counts=True)
+        row = {"tokens": t, "unique_ids": int(uniq.numel()), "max_count": int(counts.max())}
         row["torch_gather_ms"] = bench_ms(
             lambda ids=ids: contract_embedding(ids, table, contract=c, check_ids=False)
         )
@@ -241,30 +315,36 @@ def run_perf(quick):
                     ids, table, contract=c, impl="sm90", check_ids=False
                 )
             )
-        if t <= 4096:  # the FP32 dW table is ~4.7 GB; time a few iterations only
-            wg = table.clone().requires_grad_()
-            dy = torch.randn(t, HIDDEN, device=DEV, dtype=torch.bfloat16)
-            row["deterministic_dw_ms"] = bench_ms(
-                lambda ids=ids, wg=wg, dy=dy: torch.autograd.grad(
-                    contract_embedding(ids, wg, contract=c, check_ids=False), wg, dy
-                ),
-                iters=5,
-                warmup=1,
-            )
-            del wg
-        perf["embedding"].append(row)
-    return perf
+        dy = torch.randn(t, HIDDEN, device=DEV, generator=gen).to(torch.bfloat16)
+        wg = table.clone().requires_grad_()
+
+        def dw(impl, ids=ids, dy=dy, wg=wg):
+            out = contract_embedding(ids, wg, contract=c, check_ids=False, dw_impl=impl)
+            return torch.autograd.grad(out, wg, dy)[0]
+
+        row["fold_dw_ms"] = bench_ms(lambda: dw("fold"), iters=10, warmup=2)
+        # Reference reducer: padded [unique, max_count, H] FP32 + an FP32 [vocab, H] table.
+        ref_gb = (row["unique_ids"] * row["max_count"] * HIDDEN + VOCAB * HIDDEN) * 4 / 1e9
+        row["reference_dw_est_gb"] = ref_gb
+        free_gb = torch.cuda.mem_get_info()[0] / 1e9
+        if ref_gb < 0.5 * free_gb:
+            row["reference_dw_ms"] = bench_ms(lambda: dw("reference"), iters=5, warmup=1)
+            row["fold_equals_reference"] = bool(torch.equal(dw("fold"), dw("reference")))
+        del wg
+        torch.cuda.empty_cache()
+        rows.append(row)
+    return rows
 
 
 # --------------------------------------------------------------------------- part C
 
 
 def _fmt(s):
-    return f"{s['elem_pct']:.2f}% / {s['row_pct']:.1f}% / {s['max_ulp']}"
+    return f"{s['elem_pct']:.2f}% / {s['row_pct']:.2f}% / {s['max_ulp']}"
 
 
 def write_summary(abl, perf, path):
-    dev = torch.cuda.get_device_name()
+    dev = (abl or {}).get("device") or torch.cuda.get_device_name()
     lines = [
         f"### Kimi-K3.1 embedding / RMSNorm ({dev})",
         "",
@@ -273,35 +353,69 @@ def write_summary(abl, perf, path):
         "",
     ]
     if abl:
+        sites = abl["sites"]
         lines += [
-            "| site | native train vs rollout | strict rtw train vs rollout | "
-            "strict fp32e train vs rollout | native train decode vs prefill | "
-            "strict decode vs prefill |",
-            "|---|---|---|---|---|---|",
+            "Trainer vs rollout on the same inputs (strict arms: two independent calls):",
+            "",
+            "| site | native trainer vs rollout | "
+            + " | ".join(LABELS[a] for a in STRICT_ARMS)
+            + " | k31 == bit-exact golden |",
+            "|---|---|" + "---|" * len(STRICT_ARMS) + "---|",
         ]
-        for site, e in abl["sites"].items():
+        for site, e in sites.items():
+            cells = " | ".join(_fmt(e["strict_train_vs_rollout"][a]) for a in STRICT_ARMS)
+            eq = "yes" if all(e["k31_equals_golden"].values()) else "NO"
             lines.append(
-                f"| {site} | {_fmt(e['native_train_vs_native_rollout'])} | "
-                f"{_fmt(e['strict_round_then_weight']['train_vs_rollout'])} | "
-                f"{_fmt(e['strict_fp32_epilogue']['train_vs_rollout'])} | "
-                f"{_fmt(e['native_train_batch_invariance'])} | "
-                f"{_fmt(e['strict_round_then_weight']['batch_invariance'])} |"
+                f"| {site} | {_fmt(e['native_train_vs_native_rollout'])} | {cells} | {eq} |"
             )
+        names = list(next(iter(sites.values()))["batch_invariance"])
+        lines += [
+            "",
+            "Decode (one row at a time) vs prefill (all rows), same tokens:",
+            "",
+            "| site | " + " | ".join(LABELS[n] for n in names) + " |",
+            "|---|" + "---|" * len(names),
+        ]
+        for site, e in sites.items():
+            cells = " | ".join(_fmt(e["batch_invariance"][n]) for n in names)
+            lines.append(f"| {site} | {cells} |")
+        names = list(ARMS)
         lines += [
             "",
             "Accuracy against the correctly rounded FP64 result:",
             "",
-            "| site | native train | native rollout | strict rtw | strict fp32e |",
-            "|---|---|---|---|---|",
+            "| site | " + " | ".join(LABELS[n] for n in names) + " |",
+            "|---|" + "---|" * len(names),
         ]
-        for site, e in abl["sites"].items():
-            acc = e["accuracy_vs_fp64"]
-            lines.append(
-                f"| {site} | {_fmt(acc['native_train'])} | {_fmt(acc['native_rollout'])} | "
-                f"{_fmt(e['strict_round_then_weight']['accuracy_vs_fp64'])} | "
-                f"{_fmt(e['strict_fp32_epilogue']['accuracy_vs_fp64'])} |"
+        for site, e in sites.items():
+            cells = " | ".join(_fmt(e["accuracy_vs_fp64"][n]) for n in names)
+            lines.append(f"| {site} | {cells} |")
+        lines += [
+            "",
+            "Ablations (one factor changed between trainer and rollout; strict k31 fp32_epilogue "
+            "otherwise):",
+            "",
+            "| row | factor | " + " | ".join(SHORT.get(s, s) for s in sites) + " |",
+            "|---|---|" + "---|" * len(sites),
+        ]
+        factors = {
+            "A1_cast_order": "rollout uses round_then_weight",
+            "A2_torch_mean_statistic": "rollout uses the torch.mean statistic (same cast order)",
+            "A3_mla_eps_rms0.03": "MLA norm eps 1e-5 instead of 1e-6 (input RMS 0.03)",
+            "A4_profile_mismatch": "rollout uses the row-tree kernel",
+        }
+        for key, text in factors.items():
+            cells = " | ".join(
+                _fmt(e["ablations"][key]) if key in e["ablations"] else "n/a"
+                for e in sites.values()
             )
-        eps_rows = [(s, e["eps_mismatch"]) for s, e in abl["sites"].items() if "eps_mismatch" in e]
+            lines.append(f"| {key.split('_')[0]} | {text} | {cells} |")
+        a5 = abl["A5_embedding_pad_row"]
+        lines.append(
+            f"| A5 | embedding dW without padding_idx | {a5['rows_differing']} dW row(s) differ "
+            f"(pad row: {a5['pad_row_differs']}) |" + " |" * (len(sites) - 1)
+        )
+        eps_rows = [(s, e["eps_mismatch"]) for s, e in sites.items() if "eps_mismatch" in e]
         if eps_rows:
             lines += [
                 "",
@@ -311,26 +425,61 @@ def write_summary(abl, perf, path):
                 "|---|" + "---|" * len(EPS_SWEEP_RMS),
             ]
             for s, m in eps_rows:
-                cells = " | ".join(_fmt(p["diff"]) for p in m["sweep"])
-                lines.append(f"| {s} | {cells} |")
+                lines.append(f"| {s} | " + " | ".join(_fmt(p["diff"]) for p in m["sweep"]) + " |")
     if perf:
         lines += [
             "",
-            "RMSNorm latency (ms, median). `fwd_dx`: frozen weight (the LoRA RL path); "
-            "`fwd_bwd`: adds the deterministic FP32 dW row fold.",
+            f"Measured device copy bandwidth: {perf['copy_gbs']:.0f} GB/s.",
+            "",
+            "RMSNorm latency (ms, median). `fwd_dx`: frozen weight (the LoRA RL path); `fwd_bwd`: "
+            "adds the deterministic FP32 dW row fold. `% copy`: ideal-traffic bandwidth as a "
+            "share of the measured copy.",
             "",
         ]
-        keys = [k for k in perf["norm"][0] if k.endswith("_ms")]
-        lines += ["| site | T | " + " | ".join(keys) + " |", "|---|---|" + "---|" * len(keys)]
+        cols = [
+            ("native_train_fwd_dx_ms", "native fwd+dx"),
+            ("row_tree_fwd_dx_ms", "row-tree fwd+dx"),
+            ("k31_fp32e_fwd_dx_ms", "k31 fp32e fwd+dx"),
+            ("k31_rtw_fwd_dx_ms", "k31 rtw fwd+dx"),
+            ("row_tree_fwd_ms", "row-tree fwd"),
+            ("k31_fp32e_fwd_ms", "k31 fp32e fwd"),
+            ("row_tree_fwd_pct_copy", "row-tree fwd % copy"),
+            ("k31_fp32e_fwd_pct_copy", "k31 fwd % copy"),
+            ("k31_fp32e_fwd_dx_pct_copy", "k31 fwd+dx % copy"),
+            ("native_train_fwd_bwd_ms", "native +dW"),
+            ("k31_fp32e_fwd_bwd_ms", "k31 +dW"),
+        ]
+        lines += [
+            "| site | T | " + " | ".join(c[1] for c in cols) + " |",
+            "|---|---|" + "---|" * len(cols),
+        ]
         for r in perf["norm"]:
-            cells = " | ".join(f"{r[k]:.4f}" if k in r else "-" for k in keys)
-            lines.append(f"| {r['site']} | {r['tokens']} | {cells} |")
-        lines += ["", "Embedding (ms, median):", ""]
-        ekeys = sorted({k for r in perf["embedding"] for k in r if k.endswith("_ms")})
-        lines += ["| T | " + " | ".join(ekeys) + " |", "|---|" + "---|" * len(ekeys)]
+            cells = " | ".join(
+                (f"{r[k]:.1f}%" if k.endswith("pct_copy") else f"{r[k]:.4f}") if k in r else "-"
+                for k, _ in cols
+            )
+            lines.append(f"| {SHORT.get(r['site'], r['site'])} | {r['tokens']} | {cells} |")
+        lines += [
+            "",
+            "Embedding, Zipf(1.1) token ids (ms, median; reference dW skipped when its padded "
+            "FP32 buffer would not fit):",
+            "",
+            "| T | unique ids | max count | gather (torch) | gather (sm90) | dW fold "
+            "| dW reference | reference buffer | fold == reference |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
         for r in perf["embedding"]:
-            cells = " | ".join(f"{r[k]:.4f}" if k in r else "-" for k in ekeys)
-            lines.append(f"| {r['tokens']} | {cells} |")
+
+            def f(key, r=r):
+                return f"{r[key]:.3f}" if key in r else "-"
+
+            eq = r.get("fold_equals_reference")
+            lines.append(
+                f"| {r['tokens']} | {r['unique_ids']} | {r['max_count']} | "
+                f"{f('torch_gather_ms')} | {f('sm90_gather_ms')} | {f('fold_dw_ms')} | "
+                f"{f('reference_dw_ms')} | "
+                f"{r['reference_dw_est_gb']:.1f} GB | {'-' if eq is None else eq} |"
+            )
     Path(path).write_text("\n".join(lines) + "\n")
 
 
@@ -340,7 +489,13 @@ SHORT = {
     "kv_a_layernorm": "kv_a 512",
     "routed_expert_norm": "routed_expert 3584",
 }
-COLORS = {"native": "#d1495b", "rtw": "#edae49", "fp32e": "#00798c"}
+COLORS = {
+    "native_train": "#d1495b",
+    "native_rollout": "#8d96a3",
+    "row_tree": "#66a182",
+    "k31_fp32e": "#00798c",
+    "k31_rtw": "#edae49",
+}
 
 
 def _pyplot():
@@ -354,73 +509,45 @@ def _pyplot():
     return plt
 
 
-def _bars(ax, groups, arms, metric, ymax=118.0, digits=1):
+def _bars(ax, groups, arms, ymax, digits):
     width = 0.8 / len(arms)
     for i, (label, color, get) in enumerate(arms):
         xs = [j + (i - (len(arms) - 1) / 2) * width for j in range(len(groups))]
         stats = [get(g) for g in groups]
-        vals = [s[metric] for s in stats]
+        vals = [s["row_pct"] for s in stats]
         ax.bar(xs, vals, width, label=label, color=color)
         for x, v, s in zip(xs, vals, stats, strict=True):
             text = "0" if s["max_ulp"] == 0 else f"{v:.{digits}f}%\n{s['max_ulp']} ulp"
-            ax.text(x, v + ymax * 0.012, text, ha="center", va="bottom", fontsize=7)
+            ax.text(x, v + ymax * 0.012, text, ha="center", va="bottom", fontsize=6.5)
     ax.set_xticks(range(len(groups)), [SHORT.get(g, g) for g in groups], fontsize=8)
     ax.set_ylim(0, ymax)
-    ax.legend(fontsize=7, loc="upper center", bbox_to_anchor=(0.5, -0.1), ncol=len(arms))
+    ax.legend(fontsize=7, loc="upper center", bbox_to_anchor=(0.5, -0.1), ncol=2)
 
 
 def plot_consistency(abl, path, plt):
     sites = list(abl["sites"])
     e = abl["sites"]
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.2))
-    _bars(
-        a1,
-        sites,
-        [
-            (
-                "native trainer vs native rollout",
-                COLORS["native"],
-                lambda s: e[s]["native_train_vs_native_rollout"],
-            ),
-            (
-                "strict round_then_weight",
-                COLORS["rtw"],
-                lambda s: e[s]["strict_round_then_weight"]["train_vs_rollout"],
-            ),
-            (
-                "strict fp32_epilogue",
-                COLORS["fp32e"],
-                lambda s: e[s]["strict_fp32_epilogue"]["train_vs_rollout"],
-            ),
-        ],
-        "row_pct",
-    )
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(14, 4.8))
+    arms1 = [
+        (
+            "native trainer vs native rollout",
+            COLORS["native_train"],
+            lambda s: e[s]["native_train_vs_native_rollout"],
+        )
+    ] + [
+        (LABELS[a], COLORS[a], lambda s, a=a: e[s]["strict_train_vs_rollout"][a])
+        for a in STRICT_ARMS
+    ]
+    _bars(a1, sites, arms1, 118.0, 1)
     a1.set_ylabel("rows with any differing element (%)")
     a1.set_title("Trainer vs rollout, same inputs", fontsize=10)
-    _bars(
-        a2,
-        sites,
-        [
-            (
-                "native trainer formula",
-                COLORS["native"],
-                lambda s: e[s]["native_train_batch_invariance"],
-            ),
-            (
-                "strict round_then_weight",
-                COLORS["rtw"],
-                lambda s: e[s]["strict_round_then_weight"]["batch_invariance"],
-            ),
-            (
-                "strict fp32_epilogue",
-                COLORS["fp32e"],
-                lambda s: e[s]["strict_fp32_epilogue"]["batch_invariance"],
-            ),
-        ],
-        "row_pct",
-        ymax=0.3,
-        digits=2,
-    )
+    names = list(e[sites[0]]["batch_invariance"])
+    arms2 = [
+        (LABELS[n], COLORS[n], lambda s, n=n: e[s]["batch_invariance"][n])
+        for n in names
+        if n != "native_rollout"
+    ]
+    _bars(a2, sites, arms2, 0.3, 2)
     a2.set_ylabel("rows differing (%)")
     a2.set_title("Decode (1 row) vs prefill (all rows), same tokens", fontsize=10)
     fig.suptitle(f"K3.1 RMSNorm consistency ({abl.get('device', '')})", fontsize=11)
@@ -434,7 +561,7 @@ def plot_eps(abl, path, plt):
     if not rows:
         return
     fig, ax = plt.subplots(figsize=(7, 4))
-    for (site, m), color in zip(rows, (COLORS["native"], COLORS["fp32e"]), strict=False):
+    for (site, m), color in zip(rows, ("#d1495b", "#00798c"), strict=False):
         xs = [p["input_rms"] for p in m["sweep"]]
         ys = [p["diff"]["elem_pct"] for p in m["sweep"]]
         ax.plot(xs, ys, "o-", color=color, label=SHORT.get(site, site))
@@ -460,33 +587,48 @@ def plot_eps(abl, path, plt):
 
 def plot_perf(perf, path, plt, device=""):
     sites = list(dict.fromkeys(r["site"] for r in perf["norm"]))
-    fig, axes = plt.subplots(1, len(sites), figsize=(4 * len(sites), 3.8), sharey=True)
-    arms = [
-        ("native_train_fwd_dx_ms", "native trainer, fwd+dx", COLORS["native"], "-"),
-        ("strict_round_then_weight_fwd_dx_ms", "strict rtw, fwd+dx", COLORS["rtw"], "-"),
-        ("strict_fp32_epilogue_fwd_dx_ms", "strict fp32e, fwd+dx", COLORS["fp32e"], "-"),
-        ("native_train_fwd_bwd_ms", "native trainer, +dW", COLORS["native"], ":"),
-        (
-            "strict_fp32_epilogue_fwd_bwd_ms",
-            "strict fp32e, +dW (FP32 row fold)",
-            COLORS["fp32e"],
-            ":",
-        ),
+    fig, axes = plt.subplots(2, len(sites), figsize=(4 * len(sites), 7.2), sharex=True)
+    lat = [
+        ("native_train_fwd_dx_ms", "native trainer", "native_train", "-"),
+        ("row_tree_fwd_dx_ms", "row-tree kernel", "row_tree", "-"),
+        ("k31_fp32e_fwd_dx_ms", "k31 fp32e", "k31_fp32e", "-"),
+        ("k31_rtw_fwd_dx_ms", "k31 rtw", "k31_rtw", "--"),
+        ("k31_fp32e_fwd_bwd_ms", "k31 fp32e +dW", "k31_fp32e", ":"),
     ]
-    for ax, site in zip(axes, sites, strict=True):
+    bw = [
+        ("row_tree_fwd_pct_copy", "row-tree fwd", "row_tree", "-"),
+        ("k31_fp32e_fwd_pct_copy", "k31 fwd", "k31_fp32e", "-"),
+        ("row_tree_fwd_dx_pct_copy", "row-tree fwd+dx", "row_tree", "--"),
+        ("k31_fp32e_fwd_dx_pct_copy", "k31 fwd+dx", "k31_fp32e", "--"),
+    ]
+    for col, site in enumerate(sites):
         rows = [r for r in perf["norm"] if r["site"] == site]
         ts = [r["tokens"] for r in rows]
-        for key, label, color, style in arms:
-            ax.plot(
-                ts, [r[key] for r in rows], marker="o", ms=3, ls=style, color=color, label=label
-            )
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        ax.set_title(SHORT.get(site, site), fontsize=10)
-        ax.set_xlabel("tokens")
-    axes[0].set_ylabel("ms (median)")
-    axes[0].legend(fontsize=7)
-    fig.suptitle(f"K3.1 RMSNorm latency ({device}); solid = frozen weight (LoRA path)", fontsize=11)
+        for ax, series, log in ((axes[0][col], lat, True), (axes[1][col], bw, False)):
+            for key, label, color, style in series:
+                if key in rows[0]:
+                    ax.plot(
+                        ts,
+                        [r[key] for r in rows],
+                        marker="o",
+                        ms=3,
+                        ls=style,
+                        color=COLORS[color],
+                        label=label,
+                    )
+            ax.set_xscale("log")
+            if log:
+                ax.set_yscale("log")
+        axes[0][col].set_title(SHORT.get(site, site), fontsize=10)
+        axes[1][col].set_xlabel("tokens")
+        axes[1][col].set_ylim(0, 105)
+    axes[0][0].set_ylabel("fwd + dx latency, ms (median)")
+    axes[1][0].set_ylabel("% of measured copy bandwidth")
+    axes[0][0].legend(fontsize=7)
+    axes[1][0].legend(fontsize=7)
+    fig.suptitle(
+        f"K3.1 RMSNorm performance ({device}); copy = {perf['copy_gbs']:.0f} GB/s", fontsize=11
+    )
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
