@@ -278,7 +278,14 @@ def test_golden_round_then_weight_backward_is_fp32_product_sum():
 
 
 def _nemo_kimi_rmsnorm_with_rstd(x, w, c):
-    """NeMo formula with the contract's shape-invariant FP32 statistic."""
+    """NeMo formula with the contract's shape-invariant FP32 statistic.
+
+    The statistic is shared with ``impl="golden"`` on purpose: this isolates the cast-order
+    algebra (``bf16(w.float() * n.float())`` vs NeMo's BF16 ``w * n``). The statistic itself is
+    checked independently by ``test_golden_round_then_weight_matches_nemo_reference`` (verbatim
+    NeMo with ``torch.mean``) and ``test_golden_accuracy_vs_fp64``.
+    """
+    # Pre-existing module (rl_engine/reference/norm/rms_norm.py), not part of this change.
     from rl_engine.reference.norm.rms_norm import shape_invariant_rstd
 
     x32 = x.float()
@@ -325,10 +332,11 @@ def test_k31_kernel_is_byte_equal_to_its_golden(site, order, rows):
     gpu_golden = _fwd_bwd(x, w, dy, c, "k31_golden")
     for name, a, b in zip(("y", "dx", "dw"), got, gpu_golden, strict=True):
         assert torch.equal(a, b), f"{name} differs from the GPU golden"
-    if rows <= 257:
-        cpu_golden = _fwd_bwd(x.cpu(), w.cpu(), dy.cpu(), c, "k31_golden")
-        for name, a, b in zip(("y", "dx", "dw"), got, cpu_golden, strict=True):
-            assert torch.equal(a.cpu(), b), f"{name} differs from the CPU golden"
+    # The golden is a standalone PyTorch replay (no _C call); check it on the CPU as well, at
+    # every row count including the 4096-row K3.1 shapes.
+    cpu_golden = _fwd_bwd(x.cpu(), w.cpu(), dy.cpu(), c, "k31_golden")
+    for name, a, b in zip(("y", "dx", "dw"), got, cpu_golden, strict=True):
+        assert torch.equal(a.cpu(), b), f"{name} differs from the CPU golden"
 
 
 @needs_k31
