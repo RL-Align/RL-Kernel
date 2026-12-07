@@ -114,7 +114,13 @@ def _g(dy: Tensor, weight: Tensor, round_then_weight: bool) -> Tensor:
 def backward_dx(
     dy: Tensor, x: Tensor, weight: Tensor, r: Tensor, round_then_weight: bool
 ) -> Tensor:
-    """``dx`` byte-equal to ``k31_rmsnorm_backward_dx``."""
+    """``dx`` byte-equal to ``k31_rmsnorm_backward_dx``.
+
+    ``xh`` is the unrounded ``x * rstd`` in both orders, on purpose: ``round_then_weight``
+    rounds ``n = bf16(x * rstd)`` in the forward, and the gradient treats that rounding as the
+    identity, so ``dx`` is the derivative of ``x * rstd`` itself. ``weight_grad_rows`` differs
+    because ``dW = sum(dy * n)`` uses the value of ``n`` the forward actually multiplied by ``w``.
+    """
     g = _g(dy, weight, round_then_weight)
     xh = x.float() * r.unsqueeze(-1)
     c = _div_rn(tree_sum(g * xh), float(x.shape[-1]))

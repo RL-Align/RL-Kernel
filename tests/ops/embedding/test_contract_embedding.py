@@ -147,6 +147,54 @@ def _repeated_ids(n, vocab, *, hot, repeats, device):
     return ids[torch.randperm(n, generator=gen)].to(device)
 
 
+def test_weight_grad_fails_closed_on_out_of_range_ids():
+    """The public dW entry point checks ids itself; check_ids=False in the forward is not a hole."""
+    from rl_engine.ops.embedding.contract_embedding import embedding_grad_weight
+
+    for bad in (VOCAB, -1):
+        with pytest.raises(ValueError, match="token ids must lie"):
+            embedding_grad_weight(
+                torch.tensor([0, bad]), _grad(2), contract=C, weight_dtype=torch.bfloat16
+            )
+    for impl in ("reference", "auto"):
+        with pytest.raises(ValueError, match="token ids must lie"):
+            embedding_grad_weight(
+                torch.tensor([VOCAB]),
+                _grad(1),
+                contract=C,
+                weight_dtype=torch.bfloat16,
+                dw_impl=impl,
+            )
+
+
+@pytest.mark.skipif(not _has_fold_kernel(), reason="needs CUDA + k31_embedding_dw_fold")
+def test_fold_binding_ignores_malformed_groups():
+    """Direct calls with bad groups write nothing out of bounds (the binding is exported)."""
+    from rl_engine.backends.extension import _C
+
+    hidden, vocab, tokens = 256, 16, 4
+    grad = torch.ones(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+    out = torch.zeros(vocab, hidden, dtype=torch.bfloat16, device="cuda")
+    canary = torch.zeros(vocab + 8, hidden, dtype=torch.bfloat16, device="cuda")
+    out = canary[:vocab]
+
+    def i64(*v):
+        return torch.tensor(v, dtype=torch.long, device="cuda")
+
+    _C.k31_embedding_dw_fold(
+        grad,
+        i64(0, 1, 99),  # order with an out-of-range position
+        i64(0, 1, 0, 2, 0),  # starts
+        i64(1, 0, 3, 1, 1),  # counts: valid, zero, past the end, bad position, valid
+        i64(2, 3, 4, 5, 999),  # ids: the last one is out of range
+        out,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out[2], torch.ones(hidden, dtype=torch.bfloat16, device="cuda"))
+    others = torch.cat([out[:2], out[3:]])
+    assert not others.any() and not canary[vocab:].any()
+
+
 @pytest.mark.skipif(not _has_fold_kernel(), reason="needs CUDA + k31_embedding_dw_fold")
 @pytest.mark.parametrize(
     "vocab, hidden, n, hot, repeats",

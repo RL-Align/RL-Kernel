@@ -77,6 +77,30 @@ def test_contract_from_pinned_config():
     assert KIMI_RMSNORM_DEFAULT_EPS == 1e-6
 
 
+def test_sites_carry_the_checkpoint_layer_indices():
+    """Layer indices match model.safetensors.index.json of the pinned checkpoint (0-based)."""
+    from rl_engine.contracts.operators.embedding_norm import K31_TEXT_PREFIX
+
+    c = kimi_k31_embedding_norm_contract(K31_CONFIG)
+    dsa = [4 * i - 1 for i in range(1, 24)] + [92]  # 1-based [4, 8, ..., 92, 93] in the config
+    assert list(c.norms["q_a_layernorm"].layers) == dsa
+    assert list(c.norms["kv_a_layernorm"].layers) == dsa
+    assert list(c.norms["routed_expert_norm"].layers) == list(range(1, 93))
+    assert list(c.norms["input_layernorm"].layers) == list(range(93))
+    assert c.norms["q_a_layernorm"].keys(K31_TEXT_PREFIX)[:2] == (
+        "language_model.model.layers.3.self_attn.q_a_layernorm.weight",
+        "language_model.model.layers.7.self_attn.q_a_layernorm.weight",
+    )
+    assert c.norms["final_norm"].keys(K31_TEXT_PREFIX) == ("language_model.model.norm.weight",)
+    for site in c.norms.values():
+        assert len(site.keys()) == site.count
+
+
+def test_contract_rejects_zero_based_full_attn_layers():
+    with pytest.raises(ValueError, match="1-based"):
+        kimi_k31_embedding_norm_contract(_cfg(linear_attn_config={"full_attn_layers": [0, 4]}))
+
+
 def test_contract_accepts_text_config_directly_and_round_then_weight():
     c = kimi_k31_embedding_norm_contract(K31_CONFIG["text_config"], cast_order="round_then_weight")
     assert c.embedding.padding_idx == 163839

@@ -90,6 +90,12 @@ def embedding_grad_weight(
     if dw_impl not in DW_IMPLS:
         raise ValueError(f"dw_impl must be one of {DW_IMPLS}")
     ids = token_ids.reshape(-1).to(dtype=torch.long)
+    if ids.numel():
+        # Fail closed on this public entry point too (the forward may have run with
+        # check_ids=False): never drop, clamp or scatter an id outside [0, vocab).
+        lo, hi = torch.aminmax(ids)
+        if int(lo) < 0 or int(hi) >= contract.vocab_size:
+            raise ValueError(f"token ids must lie in [0, {contract.vocab_size})")
     grad2d = grad_output.reshape(ids.numel(), contract.hidden)
     use_fold = dw_impl == "fold" or (dw_impl == "auto" and _fold_available(grad2d, weight_dtype))
     if use_fold:

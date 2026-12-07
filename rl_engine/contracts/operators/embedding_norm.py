@@ -29,6 +29,8 @@ KIMI_RMSNORM_DEFAULT_EPS = 1e-6
 K31_CHECKPOINT = "moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16"
 NEMO_REFERENCE = "NVIDIA-NeMo/Automodel@6797b5e9579a:nemo_automodel/components/models/kimi_k3"
 SGLANG_REFERENCE = "sgl-project/sglang@9e29fd260f8b:python/sglang/srt/models/kimi_k3.py"
+# Prefix of the text-decoder keys in model.safetensors.index.json.
+K31_TEXT_PREFIX = "language_model."
 
 # Config keys that would mean an embedding multiplier. K3.1 has none; their presence means the
 # checkpoint is not the one this contract was qualified for.
@@ -152,13 +154,33 @@ class EmbeddingContract:
 
 @dataclass(frozen=True)
 class NormSite:
-    """One RMSNorm role in the checkpoint: its contract, weight key pattern and instance count."""
+    """One RMSNorm role in the checkpoint: its contract, weight key pattern and layer indices.
+
+    ``layers`` are the 0-based decoder layer indices that substitute ``{i}`` in ``weight_key``
+    (empty for a key without ``{i}``, such as the final norm). They are not ``range(count)``:
+    the MLA norms exist only on the DSA layers and the latent-MoE norm starts after the dense
+    layers. Keys are relative to the text decoder (``K31_TEXT_PREFIX`` in the checkpoint).
+    """
 
     name: str
     weight_key: str
     count: int
     contract: RMSNormContract
     note: str = ""
+    layers: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        templated = "{i}" in self.weight_key
+        if templated and len(self.layers) != self.count:
+            raise ValueError(f"{self.name}: {self.count} instances but {len(self.layers)} layers")
+        if not templated and (self.layers or self.count != 1):
+            raise ValueError(f"{self.name}: a key without {{i}} is a single instance")
+
+    def keys(self, prefix: str = "") -> tuple[str, ...]:
+        """Concrete checkpoint keys, in layer order."""
+        if "{i}" not in self.weight_key:
+            return (prefix + self.weight_key,)
+        return tuple(prefix + self.weight_key.format(i=i) for i in self.layers)
 
 
 @dataclass(frozen=True)
@@ -228,30 +250,38 @@ def kimi_k31_embedding_norm_contract(
         padding_idx=None if pad is None else int(pad),
     )
 
-    def site(name, key, count, width, site_eps, note=""):
+    def site(name, key, idx, width, site_eps, note=""):
+        idx = tuple(idx)
         return name, NormSite(
             name=name,
             weight_key=key,
-            count=count,
+            count=len(idx) if "{i}" in key else 1,
             contract=RMSNormContract(hidden=width, eps=site_eps, cast_order=cast_order),
             note=note,
+            layers=idx,
         )
 
+    # ``full_attn_layers`` / ``dsa_layers`` are 1-based in the K3.1 config ([4, 8, ..., 92, 93]);
+    # the checkpoint keys are 0-based (layers 3, 7, ..., 91, 92 carry the MLA norms).
     full_attn = tc.get("linear_attn_config", {}).get("full_attn_layers")
     if full_attn is None:
         full_attn = tc.get("dsa_config", {}).get("dsa_layers", [])
-    mla_layers = len(full_attn)
+    if any(not 1 <= int(i) <= layers for i in full_attn):
+        raise ValueError(f"full_attn_layers must be 1-based layer numbers in [1, {layers}]")
+    mla_idx = sorted(int(i) - 1 for i in full_attn)
+    all_idx = range(layers)
     sites = [
-        site("input_layernorm", "model.layers.{i}.input_layernorm.weight", layers, hidden, eps),
+        site("input_layernorm", "model.layers.{i}.input_layernorm.weight", all_idx, hidden, eps),
         site(
             "post_attention_layernorm",
             "model.layers.{i}.post_attention_layernorm.weight",
-            layers,
+            all_idx,
             hidden,
             eps,
         ),
-        site("final_norm", "model.norm.weight", 1, hidden, eps),
+        site("final_norm", "model.norm.weight", (), hidden, eps),
     ]
+    mla_layers = len(mla_idx)
     if mla_layers:
         mla_note = "built without eps in the reference model: KimiRMSNorm default 1e-6"
         if tc.get("q_lora_rank"):
@@ -259,7 +289,7 @@ def kimi_k31_embedding_norm_contract(
                 site(
                     "q_a_layernorm",
                     "model.layers.{i}.self_attn.q_a_layernorm.weight",
-                    mla_layers,
+                    mla_idx,
                     int(tc["q_lora_rank"]),
                     KIMI_RMSNORM_DEFAULT_EPS,
                     mla_note,
@@ -269,7 +299,7 @@ def kimi_k31_embedding_norm_contract(
             site(
                 "kv_a_layernorm",
                 "model.layers.{i}.self_attn.kv_a_layernorm.weight",
-                mla_layers,
+                mla_idx,
                 int(tc["kv_lora_rank"]),
                 KIMI_RMSNORM_DEFAULT_EPS,
                 mla_note,
@@ -278,12 +308,12 @@ def kimi_k31_embedding_norm_contract(
     if tc.get("latent_moe_use_norm"):
         if int(tc.get("moe_layer_freq", 1)) != 1:
             raise ValueError("moe_layer_freq != 1 is unqualified")
-        moe_layers = layers - int(tc.get("first_k_dense_replace", 0))
+        first_moe = int(tc.get("first_k_dense_replace", 0))
         sites.append(
             site(
                 "routed_expert_norm",
                 "model.layers.{i}.block_sparse_moe.routed_expert_norm.weight",
-                moe_layers,
+                range(first_moe, layers),
                 int(tc["routed_expert_hidden_size"]),
                 eps,
                 "latent MoE norm on the routed-expert latent (latent_moe_use_norm)",
@@ -304,6 +334,7 @@ __all__ = [
     "K31EmbeddingNormContract",
     "K31_CHECKPOINT",
     "K31_EXCLUDED_NORM_SITES",
+    "K31_TEXT_PREFIX",
     "KIMI_RMSNORM_DEFAULT_EPS",
     "NormSite",
     "RMSNormContract",
