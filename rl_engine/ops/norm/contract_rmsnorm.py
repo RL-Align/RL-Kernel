@@ -83,11 +83,16 @@ class _ContractRMSNormCuda(torch.autograd.Function):
 
 
 def _golden(x: Tensor, weight: Tensor, eps: float, cast_order: str) -> Tensor:
+    if x.numel() == 0:
+        return (x.float() * weight.float()).to(x.dtype)  # empty, keeps the autograd graph
     x32 = x.float()
     rstd = shape_invariant_rstd(x32, eps).unsqueeze(-1)
     if cast_order == "fp32_epilogue":
         return (x32 * rstd * weight.float()).to(x.dtype)
-    return weight * (x32 * rstd).to(x.dtype)
+    normed = (x32 * rstd).to(x.dtype)
+    # A BF16 x BF16 product is exact in FP32, so this is byte-equal to ``weight * normed`` in
+    # BF16, while autograd keeps the weight gradient in FP32 (the contract's dW definition).
+    return (weight.float() * normed.float()).to(x.dtype)
 
 
 def contract_rms_norm(
@@ -119,7 +124,7 @@ def contract_rms_norm(
     shape = x.shape
     x2d = x.reshape(-1, contract.hidden).contiguous()
     if x2d.shape[0] == 0:
-        return _golden(x, weight, eps, order)  # empty: no kernel launch, keeps autograd
+        return _golden(x, weight, eps, order)  # empty: no kernel launch
     y = _ContractRMSNormCuda.apply(x2d, weight, eps, order)
     return y.reshape(shape)
 

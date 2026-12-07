@@ -77,8 +77,12 @@ orders are separate profiles and are never claimed to match each other.
 Backward. `dx` is row-local (`_C.rmsnorm_backward_dx`, FP32 math). `dw` is an FP32 left fold
 over rows in flattened token order (`reduce_rows_fp32`), cast once. Padding rows carry zero
 upstream gradient and leave the fold unchanged, so packed and padded layouts give identical
-`dw` bytes. For `round_then_weight` the upstream gradient of the normalised row is
-`bf16(dy * w)`, as autograd of the reference formula produces.
+`dw` bytes. For `round_then_weight`, `dw = sum_f32(dy * bf16(x * rstd))`: the products are
+exact in FP32 and are summed in FP32. Native autograd of the reference formula `w * n` (both
+BF16) instead rounds every product to BF16 before summing, which on the K3.1 hidden width loses
+up to several BF16 ulps where rows cancel; the contract does not reproduce that. The upstream
+gradient of the normalised row is `bf16(dy * w)`. For LoRA RL the norm weights are frozen, so
+`dw` is not on the Phase A path.
 
 **Embedding rule.** Forward is `weight[ids]` in the table dtype, no multiplier (K3.1 has none;
 the builder rejects multiplier keys and tied embeddings). Ids outside `[0, vocab)` raise

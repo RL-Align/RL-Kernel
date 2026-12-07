@@ -232,7 +232,47 @@ def test_cuda_weight_grad_deterministic_and_padding_invariant(order):
     assert torch.equal(ref, dw(xs, dys))
     g = w.clone().requires_grad_()
     contract_rms_norm(x, g, contract=c, impl="golden").backward(dy)
-    torch.testing.assert_close(ref.float(), g.grad.float(), rtol=1e-2, atol=1e-2)
+    # Both sum FP32 products and round once; only the FP32 summation order differs.
+    torch.testing.assert_close(ref.float(), g.grad.float(), rtol=8e-3, atol=1e-3)
+    # FP64 definition: sum(dy * n), n = x * rstd (fp32_epilogue) or bf16(x * rstd).
+    x64 = x.double()
+    n = x64 * torch.rsqrt(x64.square().mean(-1, keepdim=True) + eps)
+    if order == "round_then_weight":
+        n = n.to(torch.bfloat16).double()
+    expected = (dy.double() * n).sum(0)
+    torch.testing.assert_close(ref.double(), expected, rtol=8e-3, atol=1e-3)
+
+
+def test_golden_round_then_weight_backward_is_fp32_product_sum():
+    """The golden dW is an FP32 sum of products, not a sum of BF16-rounded products."""
+    c = _contract(512, 1e-6, "round_then_weight")
+    x, w = _inputs(64, 512, seed=14)
+    dy, _ = _inputs(64, 512, seed=15, outliers=False)
+    g = w.clone().requires_grad_()
+    y = contract_rms_norm(x, g, contract=c, impl="golden")
+    assert torch.equal(y, _nemo_kimi_rmsnorm_with_rstd(x, w, c))  # forward bytes unchanged
+    y.backward(dy)
+    x32 = x.float()
+    rstd = x32.square().reshape(64, -1, 32).sum(-1).sum(-1, keepdim=True) / 512
+    n = (x32 * torch.rsqrt(rstd + 1e-6)).to(torch.bfloat16)
+    expected = (dy.double() * n.double()).sum(0)
+    torch.testing.assert_close(g.grad.double(), expected, rtol=8e-3, atol=1e-4)
+
+
+def _nemo_kimi_rmsnorm_with_rstd(x, w, c):
+    """NeMo formula with the contract's shape-invariant FP32 statistic."""
+    from rl_engine.reference.norm.rms_norm import shape_invariant_rstd
+
+    x32 = x.float()
+    n = (x32 * shape_invariant_rstd(x32, c.eps).unsqueeze(-1)).to(x.dtype)
+    return w * n
+
+
+def test_golden_empty_input():
+    c = _contract(512, 1e-6, "round_then_weight")
+    x = torch.empty(0, 512, dtype=torch.bfloat16)
+    w = torch.ones(512, dtype=torch.bfloat16)
+    assert contract_rms_norm(x, w, contract=c, impl="golden").shape == (0, 512)
 
 
 @needs_cuda
