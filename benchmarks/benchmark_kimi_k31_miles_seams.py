@@ -202,15 +202,20 @@ def cases(rb: Any) -> list[dict[str, Any]]:
         "cuda", rb, num_vocab_tiles=env.ARITH_PARAMS["v1"]["logp_num_vocab_tiles"]
     )
 
+    # one-rank TP group (the local shard of a TP8 vocab): both arms run their collectives over it
+    import torch.distributed as dist
+
+    group = dist.group.WORLD if dist.is_initialized() else None
+
     def native_logp_call() -> torch.Tensor:
         if native_logp is not None:
-            return native_logp(lg, tokens, None)
+            return native_logp(lg, tokens, group)
         return torch.log_softmax(lg, dim=-1).gather(-1, tokens.unsqueeze(-1))
 
     out.append(
         dict(op="logp", case="tp8_vocab_shard", shape=[TOKENS, vocab_shard], native_impl=logp_impl,
              strict_impl="cuda-vocab-parallel-logp-ws2", native=native_logp_call,
-             strict=lambda: strict_logp(lg, tokens, None), leaves=[lg])  # fmt: skip
+             strict=lambda: strict_logp(lg, tokens, group), leaves=[lg])  # fmt: skip
     )
 
     # KDA --------------------------------------------------------------------
@@ -218,9 +223,10 @@ def cases(rb: Any) -> list[dict[str, Any]]:
         from miles_plugins.models.linear_attn import kda_recurrence as native_kda
 
         kda_impl = "miles_plugins.models.linear_attn.kda_recurrence (fla chunk_kda)"
-    except Exception:  # pragma: no cover
+    except Exception as exc:  # pragma: no cover
         native_kda = None
         kda_impl = "unavailable"
+        SKIPPED.append({"op": "kda", "reason": f"native import: {type(exc).__name__}: {exc}"})
     heads, dim = 96 // TP, 128
     g = _gen(8)
 
@@ -245,6 +251,9 @@ def cases(rb: Any) -> list[dict[str, Any]]:
                  leaves=[q, k, v])  # fmt: skip
         )
     return out
+
+
+SKIPPED: list[dict[str, str]] = []
 
 
 def _kimi_impl() -> str:
@@ -311,6 +320,7 @@ def run(warmup: int, iters: int) -> dict[str, Any]:
         "tp": TP,
         "timing": "CUDA events per call, median of timed calls; forward under no_grad",
         "rows": rows,
+        "skipped": SKIPPED,
     }
 
 
@@ -322,7 +332,18 @@ def main() -> None:
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iters", type=int, default=50)
     a = p.parse_args()
+    import os
+
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        # Miles' vocab-parallel logp all-reduces over the default group even on one rank
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", "29531")
+        torch.cuda.set_device(0)
+        dist.init_process_group("nccl", rank=0, world_size=1)
     report = run(a.warmup, a.iters)
+    dist.destroy_process_group()
     a.out.write_text(json.dumps(report, indent=1) + "\n")
 
 
