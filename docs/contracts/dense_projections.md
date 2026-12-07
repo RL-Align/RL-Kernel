@@ -28,8 +28,9 @@ References read for the native behaviour:
    rows, and the input gradient on 13 of 18 (`mlp.down_proj`: 78 % of elements).
 2. **The rollout fuses projections the trainer runs separately.** SGLang runs one GEMM over
    `cat(q, k, v, g)`, `cat(gate, up)` and `cat(q_a, kv_a)`. With native cuBLAS the
-   `mla.fused_qkv_a_proj_with_mqa` slice differs from the split `q_a_proj` / `kv_a_proj_with_mqa`
-   GEMMs on every row (the other four fused forms happen to agree on this GPU).
+   `mla.fused_qkv_a_proj_with_mqa` result differs from the split GEMMs on every row: its `q_a`
+   slice agrees, its `kv_a` slice differs on 39 % of the elements (the other four fused forms
+   agree on this GPU).
 3. **The existing tree profile silently changes kernel per shape.** `det_gemm` runs its SM90 TMA
    kernel only when `N % 64 == 0`, `K % 32 == 0` and `K / 32 <= 1024`; otherwise it falls back to
    a scalar kernel whose leaves are 16-28 wide instead of 32, so the bytes differ and it is orders
@@ -96,9 +97,12 @@ route for every GEMM.
   profile the item 27/28 chains (#983, #998) use for every projection. Its row-count invariance
   rests on cuBLASLt's kernel selection, which is version dependent: `NOSPLITK_PAD_OUT` lists the
   shapes whose forward must be zero-padded to stay invariant (`[96, 7168] -> 128`, measured on
-  H200 with CUDA 13.0 / torch cu130), and `projection_provenance` reports it. A different cuBLAS
-  build must be re-qualified with `test_nosplitk_narrow_outputs_are_invariant_at_every_row_count`
-  and the row-invariance tests.
+  H200 with CUDA 13.0 / torch cu130), and `projection_provenance` reports it. Fused-slice
+  equality under this profile is likewise a measured property of that build (all five fused
+  forms on H200), not a guarantee: cuBLASLt may choose a different kernel for the fused N. A
+  different cuBLAS build must be re-qualified with
+  `test_nosplitk_narrow_outputs_are_invariant_at_every_row_count`, the row-invariance tests and
+  the fused-vs-split tests.
 
 ## Changes to the existing kernel (bytes unchanged)
 
@@ -115,6 +119,8 @@ split against serial on every shape at 1, 7, 129 and 1024 rows.
    starting at `lo`. When there are fewer output tiles than SMs (decode, narrow outputs), the top
    `levels` of the tree (up to 4, i.e. 16 subtrees) run on `blockIdx.z` into a BF16 workspace,
    and a merge kernel adds the subtree results pairwise in tree order with the same BF16 add.
+   Shapes the SM90 kernel declines (`K / 32 > 1024`) are never split, so no workspace is
+   allocated for a launch that falls back to the scalar kernel.
    The result is the serial tree bit for bit whatever `levels` is, so the choice may depend on
    M without breaking row-count invariance. `RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT=0` disables it.
    The route table is unchanged (`K / 32 <= 1024` is still required for the SM90 path), so no
@@ -169,9 +175,21 @@ one at a time vs the same rows in a 1024-row batch):
 | fused vs split | `mla.fused_qkv_a_proj_with_mqa` differs on 100 % of rows | 0 on all 5 |
 | relative L2 vs FP64 | 1.7e-3 (2.3e-3 for N <= 576) | 3.0e-3 .. 6.2e-3 (5.3e-3 typical) |
 
-Ablations (strict tree trainer, one factor changed in the rollout, `[12288, 7168]`): native
-decode, native fused `qkvg`, tree route change (`b_proj` fused) and native prefill all differ on
-100 % of rows.
+Ablations (`[12288, 7168]` unless named). Each A row changes one factor within one backend; the
+backend difference is reported once as B0, so it does not dominate the other rows:
+
+| row | factor | elements / rows / max ulp |
+| --- | --- | --- |
+| B0 | backend only: native cuBLAS vs tree, same 1024-row batch | 69.86 % / 100 % / 30861 |
+| A1 | row count only: native decode (1 row/call) vs native prefill | 0.40 % / 100 % / 164 |
+| A2a | fusion only: native fused `qkvg` slice vs native split `q_proj` | 0 |
+| A2b | fusion only: native fused `qkv_a` slice vs split `q_a_proj` | 0 |
+| A2c | fusion only: native fused `qkv_a` slice vs split `kv_a_proj_with_mqa` | 39.18 % / 100 % / 30405 |
+| A3 | tree route only: `b_proj` alone (scalar) vs inside a 64-aligned GEMM (SM90) | 70.47 % / 100 % / 30848 |
+| A4 | control: tree split-K on vs off at decode | 0 |
+
+On H200 the benchmark adds A5 (plain cuBLASLt `b_proj`, decode vs prefill: the drift
+`NOSPLITK_PAD_OUT` removes) and B1 (nosplitk vs tree backend baseline).
 
 ![consistency](../assets/validation/kimi-k31-dense-projections/dense-projections-consistency.png)
 
@@ -180,22 +198,25 @@ Performance (forward, median of CUDA events with a cold L2; read bandwidth 1150 
 
 | shape (family) | tree route | M = 1: native / tree | M = 128: native / tree | M = 4096: native / tree (TFLOP/s) |
 | --- | --- | --- | --- | --- |
-| `[128, 7168]` (kda.f_a, indexer.wk) | sm90 + split | 0.019 / 0.039 | 0.019 / 0.039 | 0.153 / 0.376 (20) |
-| `[576, 7168]` (mla.kv_a_proj_with_mqa) | sm90 + split | 0.019 / 0.063 | 0.024 / 0.063 | 0.311 / 0.766 (44) |
-| `[1536, 7168]` (mla.q_a_proj) | sm90 + split | 0.031 / 0.102 | 0.036 / 0.102 | 0.503 / 1.83 (49) |
-| `[12288, 7168]` (KDA q/k/v/g, MLA g) | sm90 | 0.169 / 0.543 | 0.257 / 0.545 | 3.23 / 14.5 (50) |
-| `[7168, 12288]` (o_proj) | sm90 | 0.169 / 0.860 | 0.281 / 0.861 | 3.60 / 14.5 (50) |
-| `[24576, 512]` (mla.kv_b_proj) | sm90 | 0.030 / 0.121 | 0.041 / 0.119 | 0.508 / 1.97 (52) |
-| `[33792, 7168]` (mlp.gate/up) | sm90 | 0.431 / 1.18 | 0.566 / 1.23 | 9.51 / 40.1 (50) |
-| `[163840, 7168]` (lm_head) | sm90 | 1.97 / 5.18 | 2.13 / 6.16 | 45.7 / 194 (50) |
-| `[96, 7168]` (kda.b_proj) | scalar | 0.013 / 0.324 | 0.019 / 0.358 | 0.151 / not timed |
-| `[32, 7168]` (indexer.weights_proj) | scalar | 0.013 / 0.309 | 0.015 / 0.350 | 0.160 / not timed |
-| `[7168, 33792]` (mlp.down_proj) | scalar | 0.437 / 5.74 | 0.502 / 28.0 | 10.2 / not timed |
+| `[128, 7168]` (kda.f_a, indexer.wk) | sm90 + split | 0.018 / 0.038 | 0.015 / 0.035 | 0.072 / 0.281 (27) |
+| `[576, 7168]` (mla.kv_a_proj_with_mqa) | sm90 + split | 0.018 / 0.063 | 0.020 / 0.061 | 0.221 / 0.670 (51) |
+| `[1536, 7168]` (mla.q_a_proj) | sm90 + split | 0.029 / 0.102 | 0.033 / 0.102 | 0.408 / 1.74 (52) |
+| `[12288, 7168]` (KDA q/k/v/g, MLA g) | sm90 | 0.169 / 0.542 | 0.268 / 0.541 | 3.30 / 14.6 (50) |
+| `[7168, 12288]` (o_proj) | sm90 | 0.168 / 0.856 | 0.279 / 0.856 | 3.47 / 14.5 (50) |
+| `[24576, 512]` (mla.kv_b_proj) | sm90 | 0.029 / 0.120 | 0.039 / 0.121 | 0.506 / 1.97 (52) |
+| `[33792, 7168]` (mlp.gate/up) | sm90 | 0.430 / 1.24 | 0.559 / 1.21 | 9.42 / 40.2 (49) |
+| `[163840, 7168]` (lm_head) | sm90 | 1.97 / 5.27 | 2.13 / 6.19 | 45.6 / 195 (49) |
+| `[96, 7168]` (kda.b_proj) | scalar | 0.012 / 0.395 | 0.016 / 0.414 | 0.072 / not timed |
+| `[32, 7168]` (indexer.weights_proj) | scalar | 0.012 / 0.387 | 0.012 / 0.414 | 0.088 / not timed |
+| `[7168, 33792]` (mlp.down_proj) | scalar | 0.440 / 5.78 | 0.500 / 28.7 | 9.83 / not timed |
+
+Native columns time `F.linear` on the input itself (an earlier revision of the benchmark cloned
+the input inside the timed call, which inflated small and narrow shapes).
 
 - Narrow outputs at decode are now within 2-3.5x of native (they were 20x); wide outputs remain
   3-5x slower at decode and about 4x slower at large M (the tree profile plateaus near 50
-  TFLOP/s, native at 205-217).
-- The scalar route is still unusable for prefill (`mlp.down_proj`: 28 ms at 128 rows, native
+  TFLOP/s, native at 202-221).
+- The scalar route is still unusable for prefill (`mlp.down_proj`: 28.7 ms at 128 rows, native
   0.5 ms).
 
 ![perf](../assets/validation/kimi-k31-dense-projections/dense-projections-perf.png)

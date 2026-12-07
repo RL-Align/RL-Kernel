@@ -104,7 +104,11 @@ def test_rows_are_batch_invariant(shape, names, profile):
 @pytest.mark.parametrize("profile", PROFILES)
 @pytest.mark.parametrize("name", sorted(CONTRACT.fused))
 def test_fused_rollout_projection_equals_split_projections(name, profile):
-    """SGLang's fused GEMM, sliced per part, equals the trainer's split GEMMs byte for byte."""
+    """SGLang's fused GEMM, sliced per part, equals the trainer's split GEMMs byte for byte.
+
+    For ``tree`` this holds by construction (same route). For ``nosplitk`` it is a measured
+    qualification of the cuBLASLt build (H200, CUDA 13.0: all five forms), like
+    ``NOSPLITK_PAD_OUT``; a failure on another build means that build is not qualified."""
     from rl_engine.ops.gemm.k31_projection import k31_fused_projection, k31_projection
 
     fused = CONTRACT.fused[name]

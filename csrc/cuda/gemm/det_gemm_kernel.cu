@@ -628,8 +628,11 @@ torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
     if (reinterpret_cast<std::uintptr_t>(bt.data_ptr()) % 16 != 0)
       bt = bt.clone();
     // Tree-aligned split-K for the row-major output (forward and dx); bytes are unchanged.
-    const int levels =
-        transpose_output ? 0 : tree_split_levels(cdiv(N, BN) * (Mp / BM), K / BK);
+    // No split (and no workspace) when launch_sm90 will decline the shape anyway.
+    const bool sm90_tree_fits = K / BK <= (1 << TREE_DEPTH);
+    const int levels = (transpose_output || !sm90_tree_fits)
+        ? 0
+        : tree_split_levels(cdiv(N, BN) * (Mp / BM), K / BK);
     torch::Tensor workspace;
     if (levels > 0)
       workspace = torch::empty({1 << levels, Mp, N}, a.options().dtype(torch::kBFloat16));

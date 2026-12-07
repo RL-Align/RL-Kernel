@@ -51,8 +51,9 @@ SM90_MAX_LEAVES = 1 << 10  # TREE_DEPTH = 10
 # H200 (sm_90, CUDA 13.0, torch cu130) with CUBLAS_WORKSPACE_CONFIG=:16:8 and
 # CUBLASLT_WORKSPACE_SIZE=1: [96, 7168] (kda.b_proj) differs at M = 1 (decode) from every larger
 # M on 1 % of the elements (max 2.4e-4); [128, 7168] is invariant for M = 1..4096. Its input
-# gradient is invariant without padding. cuBLASLt heuristics are version dependent, so this table
-# is part of the profile's qualification, not a property of the shape.
+# gradient is invariant without padding. On the same build every fused form's slices equal the
+# split GEMMs. cuBLASLt heuristics are version dependent, so this table and the fused-slice result
+# are part of the profile's qualification, not properties of the shapes.
 NOSPLITK_PAD_OUT = MappingProxyType({(96, 7168): 128})
 
 GROUPS = (

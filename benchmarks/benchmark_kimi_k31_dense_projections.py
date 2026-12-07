@@ -69,7 +69,8 @@ def run(arm, x, w, *, grad=False, dy=None):
     """Forward (and optionally dx) of ``x @ w.T`` under one arm."""
     from rl_engine.ops.gemm.k31_projection import _run
 
-    xg = x.clone().requires_grad_(grad)
+    # Only clone when a gradient is needed, so timed forwards measure the GEMM alone.
+    xg = x.clone().requires_grad_() if grad else x
     if arm == "native":
         y = F.linear(xg, w)
     else:
@@ -216,29 +217,68 @@ def run_consistency(rows):
     return out
 
 
+def _decode(arm, x, w):
+    return torch.cat([run(arm, x[i : i + 1], w)[0] for i in range(DECODE_ROWS)])
+
+
 def run_ablations(rows):
-    """One factor changed between a strict trainer (tree) and the rollout."""
+    """Each row changes exactly one factor and compares within one backend.
+
+    ``B0`` is the backend baseline (strict tree vs native cuBLAS on the same batch), reported
+    once; the ``A`` rows isolate row count, fusion, the tree route and split-K, so the backend
+    difference never dominates them.
+    """
+    import os
+
     from rl_engine.backends.extension import _C
 
     x = rand(rows, 7168, 21)
     w = weight(12288, 7168, 22)
-    train, _ = run("tree", x, w)
     res = {}
-    # A1: rollout decodes with native cuBLAS (one row per call).
-    dec = torch.cat([run("native", x[i : i + 1], w)[0] for i in range(DECODE_ROWS)])
-    res["A1_native_decode"] = diff_stats(dec, train[:DECODE_ROWS])
-    # A2: rollout runs native cuBLAS on the fused q/k/v/g GEMM.
-    wf = torch.cat([w, weight(12288, 7168, 23), weight(12288, 7168, 24), weight(12288, 7168, 25)])
-    res["A2_native_fused_qkvg"] = diff_stats(run("native", x, wf)[0][:, :12288], train)
-    # A3: tree route change - b_proj (N = 96, scalar) fused into a 64-aligned GEMM (SM90).
+    # B0: backend only - tree vs native cuBLAS, same 1024-row batch.
+    res["B0_backend_native_vs_tree"] = diff_stats(run("native", x, w)[0], run("tree", x, w)[0])
+    # A1: row count only - native decode (1 row/call) vs native prefill.
+    res["A1_native_decode_vs_prefill"] = diff_stats(
+        _decode("native", x, w), run("native", x, w)[0][:DECODE_ROWS]
+    )
+    # A2: fusion only - native fused GEMM slice vs native split GEMMs.
+    ws = [w, weight(12288, 7168, 23), weight(12288, 7168, 24), weight(12288, 7168, 25)]
+    res["A2a_native_fused_qkvg_vs_split"] = diff_stats(
+        run("native", x, torch.cat(ws))[0][:, :12288], run("native", x, w)[0]
+    )
+    qa, kva = weight(1536, 7168, 28), weight(576, 7168, 29)
+    fused_qkv_a = run("native", x, torch.cat([qa, kva]))[0]
+    res["A2b_native_fused_qkv_a_vs_split_q_a"] = diff_stats(
+        fused_qkv_a[:, :1536], run("native", x, qa)[0]
+    )
+    res["A2c_native_fused_qkv_a_vs_split_kv_a"] = diff_stats(
+        fused_qkv_a[:, 1536:], run("native", x, kva)[0]
+    )
+    # A3: tree route only - b_proj (N = 96, scalar) fused into a 64-aligned GEMM (SM90).
     b, pad = weight(96, 7168, 26), weight(32, 7168, 27)
     split = _C.det_gemm_fwd_rhs_transposed(x, b)
     fused = _C.det_gemm_fwd_rhs_transposed(x, torch.cat([b, pad]))[:, :96]
     res["A3_tree_route_change_b_proj"] = diff_stats(fused, split)
-    # A4: profile mismatch - rollout uses native cuBLAS for the full batch.
-    res["A4_native_prefill"] = diff_stats(run("native", x, w)[0], train)
+    # A4 (control, expected 0): tree split-K on vs off at decode.
+    f = weight(128, 7168, 30)
+    prev = os.environ.get("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT")
+    os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = "0"
+    serial = _C.det_gemm_fwd_rhs_transposed(x[:1], f)
+    os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = "4"
+    res["A4_control_tree_split_k"] = diff_stats(_C.det_gemm_fwd_rhs_transposed(x[:1], f), serial)
+    if prev is None:
+        os.environ.pop("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT")
+    else:
+        os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = prev
     if nosplitk_ready():
-        res["A5_tree_vs_nosplitk"] = diff_stats(run("nosplitk", x, w)[0], train)
+        # A5: plain cuBLASLt on kda.b_proj, decode vs prefill (what NOSPLITK_PAD_OUT fixes).
+        plain = torch.cat([torch.mm(x[i : i + 1], b.t()) for i in range(DECODE_ROWS)])
+        res["A5_nosplitk_unpadded_b_proj_decode"] = diff_stats(
+            plain, torch.mm(x, b.t())[:DECODE_ROWS]
+        )
+        res["B1_backend_nosplitk_vs_tree"] = diff_stats(
+            run("nosplitk", x, w)[0], run("tree", x, w)[0]
+        )
     return res
 
 
@@ -335,7 +375,12 @@ def write_summary(abl, perf, path):
             lines.append(
                 f"| {shape} | " + " | ".join(f"{e[x]['rel_l2_vs_fp64']:.2e}" for x in a) + " |"
             )
-        lines += ["", "Ablations (strict tree trainer, one factor changed in the rollout):", ""]
+        lines += [
+            "",
+            "Ablations (`[12288, 7168]` unless named; B rows: backend baseline; A rows: one "
+            "factor, same backend):",
+            "",
+        ]
         lines += ["| row | result |", "|---|---|"]
         lines += [f"| {k} | {_fmt(v)} |" for k, v in abl["ablations"].items()]
     if perf:
