@@ -3,15 +3,20 @@
 """RFC #924 rows 53/55: one arm of a matched Miles Kimi-K3.1 run on a reduced fixture.
 
 Runs inside the Miles Kimi-K3.1 image with the pinned Miles checkout importable. It drives Miles'
-own W4A16 single-LoRA recipe (``scripts/kimi_k31_w4a16_lora_common.py``: score-centering loss,
-rollout logprobs, routing replay, MXFP4 experts in the trainer and on Marlin in SGLang) through
-Miles' ``scripts/run_kimi_k3._train`` on a fixture checkpoint built by
-``tools/validation/kimi_k31_fixture_checkpoint.py``. Changes against the 32xH200 recipe, the same
+own W4A16 single-LoRA recipe (``scripts/kimi_k31_w4a16_lora_common.py``: score-centering loss
+over the sampler's top-128 candidates, routing replay, MXFP4 experts in the trainer and on Marlin
+in SGLang) through Miles' ``scripts/run_kimi_k3._train`` on a reduced release-schema fixture (row
+54's ``kimi-k31.hf-fixture.v1``: the K3.1-Pro tensor names, dtypes and shapes at 4 or 13 layers,
+896 MXFP4 routed experts, seeded synthetic weights). Changes against the 32xH200 recipe, the same
 in both arms and recorded in ``launch.json``:
 
-* model: the 4- or 13-layer 64-expert fixture (registered into Miles' launcher tables in this
-  process only; the 13-layer Megatron args are Miles' ``kimi-k31`` args with
-  ``MODEL_ARGS_NUM_LAYERS=13`` and ``--num-experts 64``);
+* model: the fixture, registered into Miles' launcher tables in this process only (Megatron args:
+  Miles' ``kimi-k31`` args with ``MODEL_ARGS_NUM_LAYERS``);
+* ``--use-rollout-logprobs`` dropped: the trainer recomputes every rollout's logprobs (the
+  independent logp #992 requires of the strict arm, and row 54's recompute); ``--ci-test`` and its
+  ``--ci-disable-*`` switches dropped (their checks are fixed to the released model's numbers);
+* ``--use-miles-router``: the image's sgl-router (0.3.2) does not forward SGLang's flat base64
+  top-k logprobs that Miles e48b551 requests; Miles' router forwards bodies unchanged;
 * hardware / layout: B200, ``--num-nodes`` x 8 GPUs, Miles' derived reduced-layer layout;
 * reward: ``deterministic_random`` (the pruned model scores 0 on dapo-math, which zeroes every
   advantage; Miles' own K3.1 4-layer CI makes the same substitution);
@@ -33,10 +38,21 @@ import sys
 from pathlib import Path
 from typing import Any
 
-FIXTURES = {
-    4: ("Kimi-K3.1-4layer-64experts-fixture", "kimi-k31-4layer-64experts", None),
-    13: ("Kimi-K3.1-13layer-64experts-fixture", "kimi-k31", 13),
-}
+LAYERS = (4, 13)
+DROPPED_FROM_RECIPE = (
+    "--use-rollout-logprobs",
+    "--ci-test",
+    "--ci-disable-logprobs-checker",
+    "--ci-disable-weight-update-checker",
+)
+
+
+def drop_flags(train_args: str, flags: tuple[str, ...] = DROPPED_FROM_RECIPE) -> str:
+    """Remove bare (value-less) recipe switches from Miles' resolved argument string."""
+    import shlex
+
+    tokens = shlex.split(train_args)
+    return " ".join(shlex.quote(t) for t in tokens if t not in flags)
 
 
 def _plain(value: Any) -> Any:
@@ -53,7 +69,7 @@ def main() -> None:
     )
     p.add_argument("--miles-src", type=Path, required=True)
     p.add_argument("--model", type=Path, required=True, help="fixture checkpoint directory")
-    p.add_argument("--layers", type=int, choices=sorted(FIXTURES), required=True)
+    p.add_argument("--layers", type=int, choices=LAYERS, required=True)
     p.add_argument(
         "--data-dir", type=Path, required=True, help="holds dapo-math-17k/dapo-math-17k.jsonl"
     )
@@ -80,18 +96,21 @@ def main() -> None:
     import scripts.run_kimi_k3 as k3
     from scripts.kimi_k31_w4a16_lora_common import W4A16LoraArgs, train_w4a16_lora
 
-    name, megatron_type, nlayers_env = FIXTURES[a.layers]
-    experts = json.loads((a.model / "config.json").read_text())["text_config"]["num_experts"]
-    k3._DEFAULT_MODEL_ORG.setdefault(name, "")
-    k3._MEGATRON_MODEL_TYPE.setdefault(name, megatron_type)
-    k3._NUM_LAYERS.setdefault(name, a.layers)
-    k3._NUM_EXPERTS.setdefault(name, experts)
-    if nlayers_env is not None:
-        os.environ["MODEL_ARGS_NUM_LAYERS"] = str(nlayers_env)
+    text = json.loads((a.model / "config.json").read_text())["text_config"]
+    if int(text["num_hidden_layers"]) != a.layers:
+        raise SystemExit(f"--layers {a.layers} but the fixture has {text['num_hidden_layers']}")
+    experts = int(text["num_experts"])
+    name = f"Kimi-K3.1-{a.layers}layer-{experts}e-fixture"
+    k3._DEFAULT_MODEL_ORG[name] = ""
+    k3._MEGATRON_MODEL_TYPE[name] = "kimi-k31"  # K3 args + K3.1 spec; layers from the env
+    k3._NUM_LAYERS[name] = a.layers
+    k3._NUM_EXPERTS[name] = experts
+    os.environ["MODEL_ARGS_NUM_LAYERS"] = str(a.layers)
 
     extra = (
         f"--seed {a.seed} --rollout-seed {a.seed} --sglang-disable-radix-cache "
-        f"{'--num-experts ' + str(experts) + ' ' if nlayers_env is not None else ''}"
+        "--use-miles-router "
+        f"{'--num-experts ' + str(experts) + ' ' if experts != 896 else ''}"
         f"{a.extra_args}"
     )
     args = W4A16LoraArgs(
@@ -122,7 +141,11 @@ def main() -> None:
     native_inner = ray_backend.RayCommandBackend._execute_train_inner
 
     def execute_train_inner(self: Any, *, request: Any, config: Any, guard: Any) -> None:
+        captured["recipe_train_args"] = request.train_args
+        # ExecuteTrainRequest is a frozen pydantic model
+        request = request.model_copy(update={"train_args": drop_flags(request.train_args)})
         captured["train_args"] = request.train_args
+        captured["dropped_from_recipe"] = list(DROPPED_FROM_RECIPE)
         captured["megatron_model_type"] = request.megatron_model_type
         captured["extra_env_vars"] = dict(request.extra_env_vars)
         captured["config_extra_env_vars"] = config.extra_env_vars

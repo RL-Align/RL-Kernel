@@ -8,12 +8,14 @@ Everything comes from what the run resolved and recorded, not from the requested
   exact ``train.py`` argument string, the derived trainer / rollout layout, the arm environment;
 * ``env.json`` / ``revisions.json`` (the job's in-image probe): ``rl_engine._C`` digest, torch,
   Triton, SGLang, and the full Megatron-LM / SGLang commits of the image;
-* the fixture's ``FIXTURE.json`` and the dataset file (SHA-256);
+* the fixture's ``fixture_manifest.json`` (row 54's ``kimi-k31.hf-fixture.v1``) and the dataset
+  file (SHA-256);
 * for the strict arm, the item-39 / item-40 readback directory (actual backends per operator
   group, fallbacks, overrides; rollout ledger implementation IDs).
 
-``model_revision`` is the fixture digest (``fixture:<sha256>``), not the Kimi-K3.1 Hub revision:
-the full checkpoint is item 03. ``rlk_revision`` is the RL-Kernel commit the job ran.
+``model_revision`` is the fixture's weight digest (``fixture:<weights_sha256>``), not the
+Kimi-K3.1 Hub revision: the full checkpoint is item 03. ``rlk_revision`` is the RL-Kernel commit
+the job ran.
 """
 
 from __future__ import annotations
@@ -167,24 +169,19 @@ def build(
 ) -> dict[str, Any]:
     launch = json.loads((arm_dir / "launch.json").read_text())
     revisions = json.loads((run_root / "revisions.json").read_text())
+    if revisions.get("miles_dirty"):
+        raise ValueError("the Miles checkout had local changes; it is not the recorded revision")
     env = json.loads((run_root / "env.json").read_text())
     fixture = json.loads(
-        (Path(launch["script_args"]["hf_checkpoint"]) / "FIXTURE.json").read_text()
+        (Path(launch["script_args"]["hf_checkpoint"]) / "fixture_manifest.json").read_text()
     )
+    if fixture.get("schema") != "kimi-k31.hf-fixture.v1":
+        raise ValueError("expected a kimi-k31.hf-fixture.v1 fixture manifest")
     workload, sampling, topology = workload_and_sampling(launch)
     flags = parse_flags(launch["train_args"])
     match = {
-        "model_revision": f"fixture:{fixture['fixture_sha256']}",
+        "model_revision": f"fixture:{fixture['weights_sha256']}",
         "miles_revision": revisions["miles"],
-        # e48b551 + the recorded image-compat patch (see kimi_k31_comparison_b200), when used
-        **{
-            k: revisions[r]
-            for k, r in (
-                ("miles_base_revision", "miles_base"),
-                ("miles_compat_patch_sha256", "miles_compat_patch_sha256"),
-            )
-            if r in revisions
-        },
         "megatron_revision": revisions["megatron"],
         "sglang_revision": revisions["sglang"],
         "image_digest": image_digest,
@@ -218,9 +215,12 @@ def build(
         "match": match,
         "provenance": provenance,
         "fixture": {
-            k: fixture[k]
-            for k in ("fixture", "source_repo", "source_revision", "synthesized_tensors")
-        },
+            k: fixture.get(k)
+            for k in (
+                "schema", "layers", "seed", "roles", "num_tensors", "total_bytes",
+                "keyset_sha256", "weights_sha256",
+            )
+        },  # fmt: skip
     }
 
 

@@ -107,28 +107,6 @@ def test_992_strict_provenance_and_pins_still_apply():
         b200.compare(native, strict)
 
 
-def test_recorded_miles_compat_patch_is_substituted_and_labelled():
-    native, strict = b200_pair()
-    for run in (native, strict):
-        run["match"].update(
-            miles_revision="9" * 40,
-            miles_base_revision=upstream.MILES_REV,
-            miles_compat_patch_sha256="1" * 64,
-        )
-    report = b200.compare(native, strict)
-    assert "miles_revision" in report["substituted_fields"]
-    assert report["miles_compat_patch"]["patch_sha256"] == "1" * 64
-    assert report["match"]["miles_revision"] == "9" * 40
-    # a different patch per arm, or a patch over another base, is rejected
-    strict["match"]["miles_compat_patch_sha256"] = "2" * 64
-    with pytest.raises(ValueError, match="compat patch"):
-        b200.compare(native, strict)
-    for run in (native, strict):
-        run["match"].update(miles_base_revision="0" * 40, miles_compat_patch_sha256="1" * 64)
-    with pytest.raises(ValueError, match="recorded patch"):
-        b200.compare(native, strict)
-
-
 def test_cli_writes_a_labelled_rejection(tmp_path):
     import json
     import subprocess
