@@ -70,9 +70,12 @@ When `n_cols == 0`, every lane holds zero and this sum returns zero. A caller
 that assigns 7 to a logical empty row can select `tl.where(n_cols == 0, 7.0, total)`
 in the same kernel. A row of real zeros still sums to zero.
 
-For shape `(2, 0)` along axis 1, the caller chooses the two empty-row results
-before calling either reducer. Shape `(0, 3)` along that axis has zero output
-rows, so the caller can return an empty tensor of shape `(0,)`.
+Handle a physically zero-width reduction axis before invoking either reducer.
+For shape `(2, 0)` along axis 1, the caller chooses a value for each of the two
+empty rows or raises an error. With a positive width and zero output positions,
+the caller can return the empty output immediately. For example, `(2, 3, 0)`
+along axis 0 gives shape `(3, 0)`. The PyTorch reference preserves this shape
+and its gradient connection when called directly.
 
 ## Column fold (`COLUMN_FOLD_256`)
 

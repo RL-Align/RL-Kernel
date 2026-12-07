@@ -28,10 +28,10 @@ def reduce(
 
     ``axis`` selects the dimension to remove. Negative axes count from the end.
     Pass ``None`` explicitly to reduce every element in logical row-major order.
-    The caller supplies the same prepared tile as Triton, including the
-    power-of-two reduction width and values for masked lanes. The result retains
-    the input device and dtype and has the remaining dimensions. Reducing all
-    elements gives a scalar tensor.
+    The caller handles an empty reduction axis and supplies the same prepared
+    tile as Triton, with a positive power-of-two reduction width and values for
+    masked lanes. The result retains the input device and dtype and has the
+    remaining dimensions. Reducing all elements gives a scalar tensor.
 
     The caller chooses the input dtype and an elementwise ``combine_fn(left, right)``
     that preserves it. The strategy calls that function directly. To compare with
@@ -52,7 +52,8 @@ def sum(
 ) -> Tensor:
     """Sum a prepared tile using ``reduce(input, axis, add, reduction_ordering)``.
 
-    Omitting ``axis`` sums the whole tensor to a scalar. For one FP32 sum per
+    Supply a tile with a positive power-of-two reduction width. Omitting
+    ``axis`` sums the whole tensor to a scalar. For one FP32 sum per
     matrix row, use ``ordered.sum(x.to(torch.float32), axis=-1)``. To reproduce
     a particular Triton tree, pass its ``ReductionOrdering`` member as
     ``reduction_ordering``.

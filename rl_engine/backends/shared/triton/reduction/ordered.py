@@ -34,8 +34,8 @@ def reduce(
 
     ``axis`` selects the dimension to remove. Negative axes count from the end.
     Pass ``None`` explicitly to reduce all elements in logical row-major order.
-    The reduction axis must have positive length. For masked lanes, prepare the
-    values that should enter the reduction after any elementwise computation.
+    The reduction width must be a positive power of two. The caller pads the
+    final terms after any elementwise computation and handles empty inputs.
 
     ``combine_fn(left, right)`` must be a pure, elementwise ``@triton.jit``
     function that preserves the input dtype. ``reduction_ordering`` selects which
@@ -68,7 +68,8 @@ def sum(
 ):
     """Sum a prepared tile using ``reduce(input, axis, add, reduction_ordering)``.
 
-    With ``axis=None`` the result is a scalar. For one FP32 sum per row of a
+    Supply a tile with a positive power-of-two reduction width. With
+    ``axis=None`` the result is a scalar. For one FP32 sum per row of a
     matrix, use ``ordered.sum(tile.to(tl.float32), axis=-1)``. Each addition
     uses the prepared dtype. Pass a ``ReductionOrdering`` member for
     ``reduction_ordering`` to select the same tree as the PyTorch reference.
