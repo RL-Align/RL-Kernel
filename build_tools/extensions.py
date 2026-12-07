@@ -250,6 +250,7 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
             cuda_sources.append("csrc/cuda/ablation/k31_parallel_batch_ablation.cu")
+            cuda_sources.append("csrc/cuda/distributed/k31_cp_dsa_indices.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
