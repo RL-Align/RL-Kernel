@@ -38,7 +38,8 @@ def float_from_bits(bits):
 def identity(row, digest, source):
     if row.get("source") != source or row.get("policy_digest") != digest:
         raise ValueError("Unexpected source or stale policy")
-    if row.get("fallback") is not False or not row.get("backend_id"):
+    backend = row.get("backend_id")
+    if row.get("fallback") is not False or not isinstance(backend, str) or not backend.strip():
         raise ValueError("Missing strict backend or fallback detected")
     if source == "trainer" and row.get("independent_recompute") is not True:
         raise ValueError("Trainer must independently recompute logprob")
@@ -100,8 +101,9 @@ def check_run(root, manifest, minimum_updates):
     summaries = []
     seen = set()
     expected = None
+    frozen_base = None
     for index, step in enumerate(steps):
-        if step["step"] != index:
+        if type(step["step"]) is not int or step["step"] != index:
             raise ValueError("Rollouts must be contiguous from zero")
         policy = require_sha(step["policy_digest"])
         if expected is not None and policy != expected:
@@ -127,9 +129,10 @@ def check_run(root, manifest, minimum_updates):
                 raise ValueError("Optimizer update did not change policy")
             if update.get("rollout_ack_digest") != expected:
                 raise ValueError("Rollout did not acknowledge the new adapter")
-            if update.get("base_before_digest") != update.get("base_after_digest"):
+            base = require_sha(update.get("base_before_digest"))
+            if base != update.get("base_after_digest") or (frozen_base is not None and base != frozen_base):
                 raise ValueError("Frozen base changed")
-            require_sha(update.get("base_before_digest"))
+            frozen_base = base
         elif step.get("update") is not None:
             raise ValueError("Final rollout must verify the last update without another update")
     mismatch = sum(s["mismatched_tokens"] for s in summaries)

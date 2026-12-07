@@ -7,3 +7,16 @@ The manifest schema kimi-k31.multiupdate.v1 contains run_id and rollouts, each w
     python -m tools.validation.kimi_k31_multiupdate --manifest strict/steps.json --updates 3 --out strict/consistency.json
 
 Three effective updates require four rollouts, including one final post-update rollout. The 10 and 100 update modes use the same rule. Exact raw bits, including signed zero, are checked; a float comparison alone is insufficient. A missing capture or stale adapter is an error. The report includes first differing token, exact count and mean/max absolute difference. No training loop or GPU result is claimed here. The CPU fixture is synthetic and must never be used as experimental evidence.
+
+The single-H100 projection probe runs a rank-8 adapter with three real
+SGD steps on a generated FP32 fixture and scores in BF16. It independently
+scores the same rows as one 16-row training batch and as reversed 5/5/5/1
+rollout batches using a separately copied adapter. It also records a native
+projection for each policy. This is a local tensor copy and projected-token
+loss, scoped to one operator.
+
+    python -m tools.validation.kimi_k31_h100_consistency reports/kimi-k31-h100/consistency-new
+
+[Raw captures and update digests](../../reports/kimi-k31-h100/consistency)
+and the [consistency figure](../../reports/kimi-k31-h100/consistency/h100.png)
+were recorded on an NVIDIA H100 80 GB.

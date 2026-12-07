@@ -23,7 +23,7 @@ def test_exact_bits_and_signed_zero():
 
 
 @pytest.mark.parametrize("change", [
-    {"independent_recompute": False}, {"fallback": True},
+    {"independent_recompute": False}, {"fallback": True}, {"backend_id": ["strict"]},
     {"policy_digest": "b" * 64}, {"logp_bits": "7fc00000"},
     {"position": 1},
 ])
@@ -32,7 +32,8 @@ def test_bad_capture(change):
         compare_tokens([token("trainer", **change)], [token("rollout")], D)
 
 
-def test_full_update_chain(tmp_path):
+@pytest.mark.parametrize("failure", ["acknowledge", "Frozen base changed"])
+def test_full_update_chain(tmp_path, failure):
     steps = []
     for i in range(4):
         d = f"{i:064x}"
@@ -49,6 +50,9 @@ def test_full_update_chain(tmp_path):
         steps.append(record)
     manifest = {"schema": "kimi-k31.multiupdate.v1", "run_id": "strict", "rollouts": steps}
     assert check_run(tmp_path, manifest, 3)["pass"]
-    steps[1]["update"]["rollout_ack_digest"] = D
-    with pytest.raises(ValueError, match="acknowledge"):
+    if failure == "acknowledge":
+        steps[1]["update"]["rollout_ack_digest"] = D
+    else:
+        steps[1]["update"].update(base_before_digest="b" * 64, base_after_digest="b" * 64)
+    with pytest.raises(ValueError, match=failure):
         check_run(tmp_path, manifest, 3)
