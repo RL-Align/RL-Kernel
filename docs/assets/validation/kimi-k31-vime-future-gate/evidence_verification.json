@@ -1,0 +1,312 @@
+{
+  "snapshot_root_layout": "<owner>__<repo>/<sha>/<path>",
+  "vime_main_sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+  "vime_main_tree_sha": "2479a14af4db3717e47a88638f397cbe4ba0217e",
+  "vime_companion_base_sha": "c80200e7aef08edc918e50a3998ea981bd689934",
+  "vime_companion_tested_sha": "4a25438f5172aa75a076a51574a0564937757aa1",
+  "total": 43,
+  "passed": 43,
+  "entries": [
+    {
+      "requirement": "V01",
+      "index": 0,
+      "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 547 files"
+    },
+    {
+      "requirement": "V01",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:30",
+      "ok": true,
+      "detail": "--multi-latent-attention"
+    },
+    {
+      "requirement": "V01",
+      "index": 2,
+      "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:45",
+      "ok": true,
+      "detail": "--num-experts 384"
+    },
+    {
+      "requirement": "V01",
+      "index": 3,
+      "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/__init__.py:12",
+      "ok": true,
+      "detail": "__all__ = ["
+    },
+    {
+      "requirement": "V02",
+      "index": 0,
+      "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:34",
+      "ok": true,
+      "detail": "def _convert_to_hf_core(args, model_name, name, param):"
+    },
+    {
+      "requirement": "V02",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:62",
+      "ok": true,
+      "detail": "raise ValueError(f\"Unsupported model: {model_name}\")"
+    },
+    {
+      "requirement": "V02",
+      "index": 2,
+      "citation": "absent: searched patterns ['kimi', 'kda', 'moonshot'] (paths) in <tree listing> of ISEEKYAN/mbridge tree SHA 89eb10887887bc74853f89a4de258c0702932a1c",
+      "ok": true,
+      "detail": "0 hits in 145 paths"
+    },
+    {
+      "requirement": "V02",
+      "index": 3,
+      "citation": "radixark/Megatron-Bridge@07d61e15:src/megatron/bridge/models/kimi/kimi_bridge.py:36",
+      "ok": true,
+      "detail": "source=\"KimiK2ForCausalLM\","
+    },
+    {
+      "requirement": "V03",
+      "index": 0,
+      "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'kimidelta', 'kimi_delta', 'KimiDeltaAttention', 'kda_'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 547 files"
+    },
+    {
+      "requirement": "V03",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen3_next.py:25",
+      "ok": true,
+      "detail": "class Qwen3NextGatedDeltaNet(nn.Module):"
+    },
+    {
+      "requirement": "V03",
+      "index": 2,
+      "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen_gdn_backend.py:28",
+      "ok": true,
+      "detail": "def get_chunk_gated_delta_rule(backend: str):"
+    },
+    {
+      "requirement": "V03",
+      "index": 3,
+      "citation": "absent: searched patterns ['megatron/core/.*(kda|kimi)'] (paths) in megatron/core/** of NVIDIA/Megatron-LM tree SHA 1dcf0dafa884ad52ffb243625717a3471643e087",
+      "ok": true,
+      "detail": "0 hits in 2710 paths"
+    },
+    {
+      "requirement": "V04",
+      "index": 0,
+      "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/deepseek_v32.py:8",
+      "ok": true,
+      "detail": "class DeepseekV32Bridge(DeepseekV3Bridge):"
+    },
+    {
+      "requirement": "V04",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:75",
+      "ok": true,
+      "detail": "class DSAMultiLatentAttention(Attention):"
+    },
+    {
+      "requirement": "V04",
+      "index": 2,
+      "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:29",
+      "ok": true,
+      "detail": "from .ops.indexer import generate_varlen_mask_params, lighting_indexer"
+    },
+    {
+      "requirement": "V04",
+      "index": 3,
+      "citation": "absent: searched patterns ['gated_dsa', 'dsa_gate', 'gated[_-]sparse'] (content) in vime vime_plugins scripts docs of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 327 files"
+    },
+    {
+      "requirement": "V05",
+      "index": 0,
+      "citation": "absent: searched patterns ['attn_?res', 'attention_?residual', 'AttnRes'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 547 files"
+    },
+    {
+      "requirement": "V05",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:1",
+      "ok": true,
+      "detail": "NLAYERS=61"
+    },
+    {
+      "requirement": "V06",
+      "index": 0,
+      "citation": "absent: searched patterns ['situ[_-]?glu', 'situglu'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 547 files"
+    },
+    {
+      "requirement": "V06",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:26",
+      "ok": true,
+      "detail": "--swiglu"
+    },
+    {
+      "requirement": "V07",
+      "index": 0,
+      "citation": "absent: searched patterns ['latent_moe', 'moe_latent', 'latent_expert', 'moe-latent', 'latent-moe', 'num-latent'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 547 files"
+    },
+    {
+      "requirement": "V07",
+      "index": 1,
+      "citation": "absent: searched patterns ['num-experts (89|9[0-9]|[0-9]{4})'] (content) in scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 75 files"
+    },
+    {
+      "requirement": "V07",
+      "index": 2,
+      "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/deepseekv3.py:131",
+      "ok": true,
+      "detail": "return [(f\"model.layers.{layer_idx}.mlp.gate.e_score_correction_bias\", param)]"
+    },
+    {
+      "requirement": "V08",
+      "index": 0,
+      "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:14",
+      "ok": true,
+      "detail": "# only int4 at the moment."
+    },
+    {
+      "requirement": "V08",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:17",
+      "ok": true,
+      "detail": "# Unknown quant method (e.g. mxfp4) \u2014 pass through BF16 params as-is"
+    },
+    {
+      "requirement": "V08",
+      "index": 2,
+      "citation": "RL-Align/vime@b9ecdf5d:tools/preprocess_gpt_oss.py:26",
+      "ok": true,
+      "detail": "def dequantize_mxfp4("
+    },
+    {
+      "requirement": "V08",
+      "index": 3,
+      "citation": "absent: searched patterns ['mxfp4_dequant', 'quantize_params_mxfp4', 'mxfp4.*quant', 'e2m1'] (content) in vime vime_plugins scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 252 files"
+    },
+    {
+      "requirement": "V09",
+      "index": 0,
+      "citation": "absent: searched patterns ['\\\\blora_(rank|alpha|adapter)', 'enable_lora', '--lora\\\\b', '\\\\bpeft\\\\b', 'LoraConfig', 'LoRARequest', 'adapter[_-]only'] (content) in vime vime_plugins scripts train.py train_async.py of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 254 files"
+    },
+    {
+      "requirement": "V09",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/update_weight/update_weight_from_tensor.py:106",
+      "ok": true,
+      "detail": "class UpdateWeightFromTensor:"
+    },
+    {
+      "requirement": "V10",
+      "index": 0,
+      "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile:1",
+      "ok": true,
+      "detail": "ARG BASE_IMAGE=vllm/vllm-openai:v0.25.1-ubuntu2404"
+    },
+    {
+      "requirement": "V10",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile.rocm:157",
+      "ok": true,
+      "detail": "ARG VLLM_TAG=\"43914dd74\""
+    },
+    {
+      "requirement": "V10",
+      "index": 2,
+      "citation": "RL-Align/vime@b9ecdf5d:vime/backends/vllm_utils/vllm_engine.py:124",
+      "ok": true,
+      "detail": "class VLLMEngine(RayActor):"
+    },
+    {
+      "requirement": "V10",
+      "index": 3,
+      "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 752a3a504485790a2e8491cacbb35c137339ad34",
+      "ok": true,
+      "detail": "0 hits in 1 files"
+    },
+    {
+      "requirement": "V10",
+      "index": 4,
+      "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 43914dd743ab0500abcd69fe072e02465c944dcf",
+      "ok": true,
+      "detail": "0 hits in 1 files"
+    },
+    {
+      "requirement": "V10",
+      "index": 5,
+      "citation": "vllm-project/vllm@62d4bc3c:vllm/model_executor/models/registry.py:493",
+      "ok": true,
+      "detail": "\"KimiK31ForConditionalGeneration\": ("
+    },
+    {
+      "requirement": "V11",
+      "index": 0,
+      "citation": "absent: searched patterns ['moonvit', 'moon_vit', 'moon-vit'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 547 files"
+    },
+    {
+      "requirement": "V11",
+      "index": 1,
+      "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/megatron_bridge/glm4v_moe.py:173",
+      "ok": true,
+      "detail": "class Glm4vMoeVLModel(MegatronModule):"
+    },
+    {
+      "requirement": "V12",
+      "index": 0,
+      "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/logp.py:190",
+      "ok": true,
+      "detail": "def provider(request: Any) -> ProviderResult:"
+    },
+    {
+      "requirement": "V12",
+      "index": 1,
+      "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/attention.py:40",
+      "ok": true,
+      "detail": "from rl_engine.backends.rocm.attention.flash_attn import BACKEND_ID"
+    },
+    {
+      "requirement": "V12",
+      "index": 2,
+      "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'attnres', 'situ_?glu', 'moonvit', 'mxfp4', 'latent'] (content) in rl_engine/integrations/orchestrators/vime of RL-Align/RL-Kernel tree SHA 8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+      "ok": true,
+      "detail": "0 hits in 53 files"
+    },
+    {
+      "requirement": "V13",
+      "index": 0,
+      "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:4",
+      "ok": true,
+      "detail": "\"base\": \"c80200e7aef08edc918e50a3998ea981bd689934\","
+    },
+    {
+      "requirement": "V13",
+      "index": 1,
+      "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:5",
+      "ok": true,
+      "detail": "\"tested_commit\": \"4a25438f5172aa75a076a51574a0564937757aa1\","
+    },
+    {
+      "requirement": "V13",
+      "index": 2,
+      "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in scripts examples of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "ok": true,
+      "detail": "0 hits in 132 files"
+    }
+  ]
+}

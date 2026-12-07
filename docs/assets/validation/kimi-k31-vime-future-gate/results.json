@@ -1,0 +1,3223 @@
+{
+  "gate": {
+    "schema_version": "rlkernel.k31.vime_future_gate.v1",
+    "status": "BLOCKED",
+    "baseline_claim_allowed": false,
+    "smoke_supplied": false,
+    "smoke_valid": false,
+    "smoke_errors": [],
+    "unmet_requirements": [
+      {
+        "id": "V01",
+        "area": "model registry / Megatron model provider",
+        "status": "missing",
+        "vime_gap": "No Kimi-K3.1 (or kimi_linear / kimi_k3) entry anywhere in Vime's model scripts, mbridge plugins or Megatron model providers. The only Kimi recipes are the K2 MLA/DeepSeek-V3-style scripts (61 layers, 384 experts, top-8), which cannot describe the 93-layer 69 KDA + 24 Gated DSA K3.1 schedule.",
+        "evidence": [
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": ".",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "kimi[_-]?k3",
+              "kimik3",
+              "kimi_linear",
+              "KimiLinear",
+              "k3\\.1",
+              "\\bk31\\b"
+            ],
+            "search": "content",
+            "note": "whole tree, file contents",
+            "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "scripts/models/kimi-k2-thinking.sh",
+            "line": 30,
+            "excerpt": "--multi-latent-attention",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:30"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "scripts/models/kimi-k2-thinking.sh",
+            "line": 45,
+            "excerpt": "--num-experts 384",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:45"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime_plugins/mbridge/__init__.py",
+            "line": 12,
+            "excerpt": "__all__ = [",
+            "patterns": [],
+            "search": "content",
+            "note": "exports 10 bridges, none Kimi",
+            "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/__init__.py:12"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add a Kimi-K3.1 Megatron provider and scripts/models/kimi-k3.1.sh recipe",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add a Kimi-K3.1 Megatron provider and scripts/models/kimi-k3.1.sh recipe"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "pin the exact K3.1 checkpoint revision the Vime recipe will load",
+            "rfc_item": 1,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 01, no PR yet (open): pin the exact K3.1 checkpoint revision the Vime recipe will load"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "93-layer schedule fingerprint the Vime provider must reproduce",
+            "rfc_item": 5,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 05, no PR yet (open): 93-layer schedule fingerprint the Vime provider must reproduce"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "4-layer and 13-layer fixtures for provider bring-up",
+            "rfc_item": 7,
+            "pr_number": 970,
+            "state": "in_review",
+            "label": "[rl_kernel] item 07, PR #970 (in_review): 4-layer and 13-layer fixtures for provider bring-up"
+          }
+        ]
+      },
+      {
+        "id": "V02",
+        "area": "HF<->Megatron weight converter",
+        "status": "missing",
+        "vime_gap": "convert_to_hf dispatches on a fixed list of model names and raises 'Unsupported model' for everything else; no K3.1 converter or mbridge bridge exists, so Vime's weight sync cannot export K3.1 tensors. Miles ships one (miles_plugins/mbridge/kimi_k31.py, PR #4666) that Vime could port.",
+        "evidence": [
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime/backends/megatron_utils/megatron_to_hf/__init__.py",
+            "line": 34,
+            "excerpt": "def _convert_to_hf_core",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:34"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime/backends/megatron_utils/megatron_to_hf/__init__.py",
+            "line": 62,
+            "excerpt": "raise ValueError(f\"Unsupported model: {model_name}\")",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:62"
+          },
+          {
+            "kind": "absent",
+            "repo": "ISEEKYAN/mbridge",
+            "sha": "89eb10887887bc74853f89a4de258c0702932a1c",
+            "scope": "<tree listing>",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "kimi",
+              "kda",
+              "moonshot"
+            ],
+            "search": "paths",
+            "note": "Vime pins this mbridge in docker/Dockerfile:52",
+            "citation": "absent: searched patterns ['kimi', 'kda', 'moonshot'] (paths) in <tree listing> of ISEEKYAN/mbridge tree SHA 89eb10887887bc74853f89a4de258c0702932a1c"
+          },
+          {
+            "kind": "present",
+            "repo": "radixark/Megatron-Bridge",
+            "sha": "07d61e1547a8356cc34928f7eb20226d2f9db3fa",
+            "scope": "",
+            "path": "src/megatron/bridge/models/kimi/kimi_bridge.py",
+            "line": 36,
+            "excerpt": "source=\"KimiK2ForCausalLM\"",
+            "patterns": [],
+            "search": "content",
+            "note": "the pinned Megatron-Bridge only knows K2, not K3.1",
+            "citation": "radixark/Megatron-Bridge@07d61e15:src/megatron/bridge/models/kimi/kimi_bridge.py:36"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add a K3.1 mbridge bridge and a megatron_to_hf converter (+ dispatch entry)",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add a K3.1 mbridge bridge and a megatron_to_hf converter (+ dispatch entry)"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "arch fingerprint used to reject stale K3 layouts during conversion",
+            "rfc_item": 5,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 05, no PR yet (open): arch fingerprint used to reject stale K3 layouts during conversion"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "adapter-only streaming, expert shard/rank checksum and policy version audit",
+            "rfc_item": 41,
+            "pr_number": 979,
+            "state": "in_review",
+            "label": "[rl_kernel] item 41, PR #979 (in_review): adapter-only streaming, expert shard/rank checksum and policy version audit"
+          }
+        ]
+      },
+      {
+        "id": "V03",
+        "area": "KDA linear attention with conv state",
+        "status": "missing",
+        "vime_gap": "No KDA (Kimi Delta Attention) module. The nearest Vime code is the Qwen Gated-DeltaNet wrapper, which is a different recurrence (scalar vs channel-wise gate) with a different conv/state layout. The pinned Megatron-LM has gated_delta_net.py but no KDA.",
+        "evidence": [
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": ".",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "\\bkda\\b",
+              "kimidelta",
+              "kimi_delta",
+              "KimiDeltaAttention",
+              "kda_"
+            ],
+            "search": "content",
+            "note": "",
+            "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'kimidelta', 'kimi_delta', 'KimiDeltaAttention', 'kda_'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime_plugins/models/qwen3_next.py",
+            "line": 25,
+            "excerpt": "class Qwen3NextGatedDeltaNet",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen3_next.py:25"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime_plugins/models/qwen_gdn_backend.py",
+            "line": 28,
+            "excerpt": "def get_chunk_gated_delta_rule",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen_gdn_backend.py:28"
+          },
+          {
+            "kind": "absent",
+            "repo": "NVIDIA/Megatron-LM",
+            "sha": "1dcf0dafa884ad52ffb243625717a3471643e087",
+            "scope": "megatron/core/**",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "megatron/core/.*(kda|kimi)"
+            ],
+            "search": "paths",
+            "note": "pinned Megatron-LM has megatron/core/ssm/gated_delta_net.py only",
+            "citation": "absent: searched patterns ['megatron/core/.*(kda|kimi)'] (paths) in megatron/core/** of NVIDIA/Megatron-LM tree SHA 1dcf0dafa884ad52ffb243625717a3471643e087"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add KDA layer spec (conv state + recurrent state) to Vime's Megatron plugins",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add KDA layer spec (conv state + recurrent state) to Vime's Megatron plugins"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "KDA chunk scan / recurrent state update (stricter arithmetic)",
+            "rfc_item": 11,
+            "pr_number": 930,
+            "state": "in_review",
+            "label": "[rl_kernel] item 11, PR #930 (in_review): KDA chunk scan / recurrent state update (stricter arithmetic)"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "KDA chunked prefill vs token decode parity",
+            "rfc_item": 12,
+            "pr_number": 930,
+            "state": "in_review",
+            "label": "[rl_kernel] item 12, PR #930 (in_review): KDA chunked prefill vs token decode parity"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "KDA backward for the LoRA trainer",
+            "rfc_item": 13,
+            "pr_number": 930,
+            "state": "in_review",
+            "label": "[rl_kernel] item 13, PR #930 (in_review): KDA backward for the LoRA trainer"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "hybrid KDA state + DSA cache layout, prefill/decode handoff",
+            "rfc_item": 19,
+            "pr_number": 967,
+            "state": "in_review",
+            "label": "[rl_kernel] item 19, PR #967 (in_review): hybrid KDA state + DSA cache layout, prefill/decode handoff"
+          }
+        ]
+      },
+      {
+        "id": "V04",
+        "area": "Gated DSA + 32x128 indexer, top-2048",
+        "status": "partial",
+        "vime_gap": "Vime has a DeepSeek-V3.2/GLM-5 DSA path (tilelang indexer + sparse MLA) and the deepseek_v32 bridge, but no output-gated DSA and no K3.1 indexer contract (32 x 128-dim heads, 2048 keys). It is an analogue to extend, not K3.1 support.",
+        "evidence": [
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime_plugins/mbridge/deepseek_v32.py",
+            "line": 8,
+            "excerpt": "class DeepseekV32Bridge",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/deepseek_v32.py:8"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime_plugins/models/glm5/glm5.py",
+            "line": 75,
+            "excerpt": "class DSAMultiLatentAttention",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:75"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime_plugins/models/glm5/glm5.py",
+            "line": 29,
+            "excerpt": "lighting_indexer",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:29"
+          },
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "vime vime_plugins scripts docs",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "gated_dsa",
+              "dsa_gate",
+              "gated[_-]sparse"
+            ],
+            "search": "content",
+            "note": "no output-gated DSA variant",
+            "citation": "absent: searched patterns ['gated_dsa', 'dsa_gate', 'gated[_-]sparse'] (content) in vime vime_plugins scripts docs of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add Gated-DSA attention spec reusing the GLM-5 indexer scaffolding",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add Gated-DSA attention spec reusing the GLM-5 indexer scaffolding"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "gated MLA projections / RoPE",
+            "rfc_item": 14,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 14, no PR yet (open): gated MLA projections / RoPE"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "32-head DSA indexer scores",
+            "rfc_item": 15,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 15, no PR yet (open): 32-head DSA indexer scores"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "deterministic top-2048 selection",
+            "rfc_item": 16,
+            "pr_number": 932,
+            "state": "in_review",
+            "label": "[rl_kernel] item 16, PR #932 (in_review): deterministic top-2048 selection"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "sparse attention forward",
+            "rfc_item": 17,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 17, no PR yet (open): sparse attention forward"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "sparse attention backward",
+            "rfc_item": 18,
+            "pr_number": 971,
+            "state": "in_review",
+            "label": "[rl_kernel] item 18, PR #971 (in_review): sparse attention backward"
+          }
+        ]
+      },
+      {
+        "id": "V05",
+        "area": "AttnRes residual",
+        "status": "missing",
+        "vime_gap": "No attention-residual (AttnRes, block-of-12) implementation or recipe flag.",
+        "evidence": [
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": ".",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "attn_?res",
+              "attention_?residual",
+              "AttnRes"
+            ],
+            "search": "content",
+            "note": "",
+            "citation": "absent: searched patterns ['attn_?res', 'attention_?residual', 'AttnRes'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "scripts/models/kimi-k2-thinking.sh",
+            "line": 1,
+            "excerpt": "NLAYERS=61",
+            "patterns": [],
+            "search": "content",
+            "note": "plain layer loop only",
+            "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:1"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add AttnRes decoder-block spec to Vime's Megatron plugins",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add AttnRes decoder-block spec to Vime's Megatron plugins"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "AttnRes block-of-12 contract incl. backward",
+            "rfc_item": 24,
+            "pr_number": 935,
+            "state": "in_review",
+            "label": "[rl_kernel] item 24, PR #935 (in_review): AttnRes block-of-12 contract incl. backward"
+          }
+        ]
+      },
+      {
+        "id": "V06",
+        "area": "SiTU-GLU activation",
+        "status": "missing",
+        "vime_gap": "No SiTU-GLU activation; Vime's recipes only expose --swiglu.",
+        "evidence": [
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": ".",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "situ[_-]?glu",
+              "situglu"
+            ],
+            "search": "content",
+            "note": "",
+            "citation": "absent: searched patterns ['situ[_-]?glu', 'situglu'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "scripts/models/kimi-k2-thinking.sh",
+            "line": 26,
+            "excerpt": "--swiglu",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:26"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add a SiTU-GLU activation hook for the K3.1 MLP / experts",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add a SiTU-GLU activation hook for the K3.1 MLP / experts"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "SiTU-GLU forward/backward (beta / linear-beta)",
+            "rfc_item": 23,
+            "pr_number": 931,
+            "state": "in_review",
+            "label": "[rl_kernel] item 23, PR #931 (in_review): SiTU-GLU forward/backward (beta / linear-beta)"
+          }
+        ]
+      },
+      {
+        "id": "V07",
+        "area": "latent MoE: 896 experts, top-16, sigmoid router with e_score_correction_bias",
+        "status": "partial",
+        "vime_gap": "No latent-MoE layer. The largest recipe is 512 experts (qwen3-next, top-10); K3.1 needs 896 routed experts, top-16, 2 shared experts. The router-bias key e_score_correction_bias is already mapped by other converters, so the router export is a partial analogue; the latent dimensions are not.",
+        "evidence": [
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": ".",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "latent_moe",
+              "moe_latent",
+              "latent_expert",
+              "moe-latent",
+              "latent-moe",
+              "num-latent"
+            ],
+            "search": "content",
+            "note": "",
+            "citation": "absent: searched patterns ['latent_moe', 'moe_latent', 'latent_expert', 'moe-latent', 'latent-moe', 'num-latent'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "scripts",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "num-experts (89|9[0-9]|[0-9]{4})"
+            ],
+            "search": "content",
+            "note": "no recipe >= 890",
+            "citation": "absent: searched patterns ['num-experts (89|9[0-9]|[0-9]{4})'] (content) in scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime/backends/megatron_utils/megatron_to_hf/deepseekv3.py",
+            "line": 131,
+            "excerpt": "e_score_correction_bias",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/deepseekv3.py:131"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add latent-MoE layer spec + K3.1 router/expert export to the converter",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add latent-MoE layer spec + K3.1 router/expert export to the converter"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "896-expert sigmoid router, stable top-16",
+            "rfc_item": 20,
+            "pr_number": 958,
+            "state": "in_review",
+            "label": "[rl_kernel] item 20, PR #958 (in_review): 896-expert sigmoid router, stable top-16"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "latent expert dimensions, shared experts, dense-first-layer",
+            "rfc_item": 21,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 21, no PR yet (open): latent expert dimensions, shared experts, dense-first-layer"
+          }
+        ]
+      },
+      {
+        "id": "V08",
+        "area": "MXFP4 compressed-tensors expert format",
+        "status": "missing",
+        "vime_gap": "quantize_params handles fp8 and int4 compressed-tensors only; any other quant_method (e.g. mxfp4) silently passes BF16 params through. That is exactly the silent BF16 substitution RFC #924 item 10 forbids. MXFP4 appears only in an offline GPT-OSS dequant tool.",
+        "evidence": [
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py",
+            "line": 14,
+            "excerpt": "only int4 at the moment",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:14"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py",
+            "line": 17,
+            "excerpt": "pass through BF16 params as-is",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:17"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "tools/preprocess_gpt_oss.py",
+            "line": 26,
+            "excerpt": "def dequantize_mxfp4",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:tools/preprocess_gpt_oss.py:26"
+          },
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "vime vime_plugins scripts",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "mxfp4_dequant",
+              "quantize_params_mxfp4",
+              "mxfp4.*quant",
+              "e2m1"
+            ],
+            "search": "content",
+            "note": "",
+            "citation": "absent: searched patterns ['mxfp4_dequant', 'quantize_params_mxfp4', 'mxfp4.*quant', 'e2m1'] (content) in vime vime_plugins scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add an MXFP4 quantizer/loader and fail closed on unknown quant methods",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add an MXFP4 quantizer/loader and fail closed on unknown quant methods"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "MXFP4 packed weights/scales dequant with reproducible epilogues",
+            "rfc_item": 10,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 10, no PR yet (open): MXFP4 packed weights/scales dequant with reproducible epilogues"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "MXFP4 grouped expert GEMM, deterministic EP combine",
+            "rfc_item": 22,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 22, no PR yet (open): MXFP4 grouped expert GEMM, deterministic EP combine"
+          }
+        ]
+      },
+      {
+        "id": "V09",
+        "area": "routed-expert LoRA and adapter-only weight sync",
+        "status": "missing",
+        "vime_gap": "Vime has no LoRA/PEFT support at all (only MLA q_lora_rank / kv_lora_rank flags) and its weight update streams full HF tensors, so neither routed-expert LoRA nor adapter-only sync exists. Miles has both (PR #4667).",
+        "evidence": [
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "vime vime_plugins scripts train.py train_async.py",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "\\blora_(rank|alpha|adapter)",
+              "enable_lora",
+              "--lora\\b",
+              "\\bpeft\\b",
+              "LoraConfig",
+              "LoRARequest",
+              "adapter[_-]only"
+            ],
+            "search": "content",
+            "note": "",
+            "citation": "absent: searched patterns ['\\\\blora_(rank|alpha|adapter)', 'enable_lora', '--lora\\\\b', '\\\\bpeft\\\\b', 'LoraConfig', 'LoRARequest', 'adapter[_-]only'] (content) in vime vime_plugins scripts train.py train_async.py of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime/backends/megatron_utils/update_weight/update_weight_from_tensor.py",
+            "line": 106,
+            "excerpt": "class UpdateWeightFromTensor",
+            "patterns": [],
+            "search": "content",
+            "note": "full-tensor update path",
+            "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/update_weight/update_weight_from_tensor.py:106"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add LoRA training + adapter-only weight sync + vLLM LoRA loading to Vime",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add LoRA training + adapter-only weight sync + vLLM LoRA loading to Vime"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "all-linear/expert LoRA arithmetic epilogues, no base merge",
+            "rfc_item": 25,
+            "pr_number": 968,
+            "state": "in_review",
+            "label": "[rl_kernel] item 25, PR #968 (in_review): all-linear/expert LoRA arithmetic epilogues, no base merge"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "adapter-only streaming, expert shard checksum, policy version",
+            "rfc_item": 41,
+            "pr_number": 979,
+            "state": "in_review",
+            "label": "[rl_kernel] item 41, PR #979 (in_review): adapter-only streaming, expert shard checksum, policy version"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "same-version vs stale adapter ablation",
+            "rfc_item": 50,
+            "pr_number": 972,
+            "state": "in_review",
+            "label": "[rl_kernel] item 50, PR #972 (in_review): same-version vs stale adapter ablation"
+          }
+        ]
+      },
+      {
+        "id": "V10",
+        "area": "rollout engine K3.1 support",
+        "status": "missing",
+        "vime_gap": "Vime's only rollout backend is vLLM (vime/backends has megatron_utils and vllm_utils; SGLang is mentioned only in comments). Its CUDA base image pins vLLM v0.25.1 and its ROCm build pins vLLM 43914dd74; neither registers KimiK3/KimiK31 (they only know KimiLinear, KimiVL, KimiK25). vLLM v0.34.0 does register KimiK31ForConditionalGeneration, so the pin must move (and Vime's docker/patch/*/vllm.patch be rebased).",
+        "evidence": [
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "docker/Dockerfile",
+            "line": 1,
+            "excerpt": "vllm/vllm-openai:v0.25.1",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile:1"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "docker/Dockerfile.rocm",
+            "line": 157,
+            "excerpt": "VLLM_TAG=\"43914dd74\"",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile.rocm:157"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime/backends/vllm_utils/vllm_engine.py",
+            "line": 124,
+            "excerpt": "class VLLMEngine",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime/backends/vllm_utils/vllm_engine.py:124"
+          },
+          {
+            "kind": "absent",
+            "repo": "vllm-project/vllm",
+            "sha": "752a3a504485790a2e8491cacbb35c137339ad34",
+            "scope": "vllm/model_executor/models/registry.py",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "KimiK3"
+            ],
+            "search": "content",
+            "note": "Vime CUDA base image tag v0.25.1",
+            "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 752a3a504485790a2e8491cacbb35c137339ad34"
+          },
+          {
+            "kind": "absent",
+            "repo": "vllm-project/vllm",
+            "sha": "43914dd743ab0500abcd69fe072e02465c944dcf",
+            "scope": "vllm/model_executor/models/registry.py",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "KimiK3"
+            ],
+            "search": "content",
+            "note": "Vime ROCm VLLM_TAG",
+            "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 43914dd743ab0500abcd69fe072e02465c944dcf"
+          },
+          {
+            "kind": "present",
+            "repo": "vllm-project/vllm",
+            "sha": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+            "scope": "",
+            "path": "vllm/model_executor/models/registry.py",
+            "line": 493,
+            "excerpt": "\"KimiK31ForConditionalGeneration\"",
+            "patterns": [],
+            "search": "content",
+            "note": "first audited tag that registers K3.1; earlier tags not bisected",
+            "citation": "vllm-project/vllm@62d4bc3c:vllm/model_executor/models/registry.py:493"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Bump Vime's CUDA/ROCm vLLM pins to a K3.1-capable release; rebase vllm.patch",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Bump Vime's CUDA/ROCm vLLM pins to a K3.1-capable release; rebase vllm.patch"
+          },
+          {
+            "side": "rollout_engine",
+            "repo": "vllm-project/vllm",
+            "summary": "K3.1 architecture registered (present in v0.34.0; no Vime-side change needed)",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[rollout_engine] no RFC item, no PR yet (not_started): K3.1 architecture registered (present in v0.34.0; no Vime-side change needed)"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "strict vLLM ROCm DSA/KDA/MXFP4/LoRA rollout adapter (ROCm side)",
+            "rfc_item": 44,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 44, no PR yet (open): strict vLLM ROCm DSA/KDA/MXFP4/LoRA rollout adapter (ROCm side)"
+          }
+        ]
+      },
+      {
+        "id": "V11",
+        "area": "MoonViT-V2 multimodal path",
+        "status": "missing",
+        "vime_gap": "No MoonViT / Kimi vision path. Vime's VLM support is Qwen3-VL and GLM-4V-MoE through Megatron-Bridge; nothing builds Kimi image tokens. Phase B (optional).",
+        "evidence": [
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": ".",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "moonvit",
+              "moon_vit",
+              "moon-vit"
+            ],
+            "search": "content",
+            "note": "",
+            "citation": "absent: searched patterns ['moonvit', 'moon_vit', 'moon-vit'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "",
+            "path": "vime_plugins/megatron_bridge/glm4v_moe.py",
+            "line": 173,
+            "excerpt": "class Glm4vMoeVLModel",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/megatron_bridge/glm4v_moe.py:173"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "Add a Kimi-K3.1 VLM bridge (MoonViT-V2 encoder + soft-token merge)",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): Add a Kimi-K3.1 VLM bridge (MoonViT-V2 encoder + soft-token merge)"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "MoonViT-V2 image encoder / visual-token trace",
+            "rfc_item": 58,
+            "pr_number": 973,
+            "state": "in_review",
+            "label": "[rl_kernel] item 58, PR #973 (in_review): MoonViT-V2 image encoder / visual-token trace"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "deterministic soft-token injection and masks",
+            "rfc_item": 59,
+            "pr_number": 969,
+            "state": "in_review",
+            "label": "[rl_kernel] item 59, PR #969 (in_review): deterministic soft-token injection and masks"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "multimodal full-chain RL gate",
+            "rfc_item": 60,
+            "pr_number": null,
+            "state": "in_progress",
+            "label": "[rl_kernel] item 60, no PR yet (in_progress): multimodal full-chain RL gate"
+          }
+        ]
+      },
+      {
+        "id": "V12",
+        "area": "RL-Kernel Vime providers bind only selected-logp and ROCm attention",
+        "status": "partial",
+        "vime_gap": "The RL-Kernel side of Vime exposes exactly two provider families: selected logprob (CUDA: PyTorch tile reference or SM90 linear_logp; ROCm: native tile kernel) and a ROCm-only strict attention provider. No provider exists for KDA, Gated DSA, AttnRes, SiTU-GLU, latent MoE / MXFP4 or MoonViT, and the attention provider has no CUDA path. K3.1 logp at vocab 163840 is covered by item 26 (still open) plus this item's CUDA evidence.",
+        "evidence": [
+          {
+            "kind": "present",
+            "repo": "RL-Align/RL-Kernel",
+            "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+            "scope": "",
+            "path": "rl_engine/integrations/orchestrators/vime/providers/logp.py",
+            "line": 190,
+            "excerpt": "def provider(request: Any) -> ProviderResult:",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/logp.py:190"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/RL-Kernel",
+            "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+            "scope": "",
+            "path": "rl_engine/integrations/orchestrators/vime/providers/attention.py",
+            "line": 40,
+            "excerpt": "from rl_engine.backends.rocm.attention.flash_attn import BACKEND_ID",
+            "patterns": [],
+            "search": "content",
+            "note": "attention provider imports the ROCm backend only",
+            "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/attention.py:40"
+          },
+          {
+            "kind": "absent",
+            "repo": "RL-Align/RL-Kernel",
+            "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+            "scope": "rl_engine/integrations/orchestrators/vime",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "\\bkda\\b",
+              "attnres",
+              "situ_?glu",
+              "moonvit",
+              "mxfp4",
+              "latent"
+            ],
+            "search": "content",
+            "note": "no K3.1 provider modules in the Vime integration directory",
+            "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'attnres', 'situ_?glu', 'moonvit', 'mxfp4', 'latent'] (content) in rl_engine/integrations/orchestrators/vime of RL-Align/RL-Kernel tree SHA 8990c226ddc7a0d906a0defd41d5bd9566f8fd05"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "LM-head selected logp (K3.1 vocab 163840) - Vime logp provider binding",
+            "rfc_item": 26,
+            "pr_number": null,
+            "state": "open",
+            "label": "[rl_kernel] item 26, no PR yet (open): LM-head selected logp (K3.1 vocab 163840) - Vime logp provider binding"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "Off/Audit/Strict mode switch pattern to reuse for a Vime K3.1 mode",
+            "rfc_item": 42,
+            "pr_number": 980,
+            "state": "in_review",
+            "label": "[rl_kernel] item 42, PR #980 (in_review): Off/Audit/Strict mode switch pattern to reuse for a Vime K3.1 mode"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "per-layer operator trace the smoke's recompute provenance should reuse",
+            "rfc_item": 6,
+            "pr_number": 966,
+            "state": "in_review",
+            "label": "[rl_kernel] item 06, PR #966 (in_review): per-layer operator trace the smoke's recompute provenance should reuse"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "Vime provider entry points for KDA/DSA/AttnRes/SiTU-GLU/MoE/MXFP4 (new RL-Kernel PR, after the ops above merge)",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[rl_kernel] no RFC item, no PR yet (not_started): Vime provider entry points for KDA/DSA/AttnRes/SiTU-GLU/MoE/MXFP4 (new RL-Kernel PR, after the ops above merge)"
+          }
+        ]
+      },
+      {
+        "id": "V13",
+        "area": "K3.1 recipe and independent full train+rollout smoke",
+        "status": "missing",
+        "vime_gap": "There is no K3.1 recipe, no checkpoint pin and no Vime run that trains and rolls out K3.1. The only Vime evidence in RL-Kernel is the Qwen3-8B TP4/CP2 companion patch; its tested commit (4a25438f) cannot be fetched from GitHub and the patch touches no model, converter or rollout-engine file.",
+        "evidence": [
+          {
+            "kind": "present",
+            "repo": "RL-Align/RL-Kernel",
+            "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+            "scope": "",
+            "path": "examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json",
+            "line": 4,
+            "excerpt": "\"base\": \"c80200e7aef08edc918e50a3998ea981bd689934\"",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:4"
+          },
+          {
+            "kind": "present",
+            "repo": "RL-Align/RL-Kernel",
+            "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+            "scope": "",
+            "path": "examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json",
+            "line": 5,
+            "excerpt": "\"tested_commit\": \"4a25438f5172aa75a076a51574a0564937757aa1\"",
+            "patterns": [],
+            "search": "content",
+            "note": "",
+            "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:5"
+          },
+          {
+            "kind": "absent",
+            "repo": "RL-Align/vime",
+            "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+            "scope": "scripts examples",
+            "path": "",
+            "line": 0,
+            "excerpt": "",
+            "patterns": [
+              "kimi[_-]?k3",
+              "kimik3",
+              "kimi_linear",
+              "KimiLinear",
+              "k3\\.1",
+              "\\bk31\\b"
+            ],
+            "search": "content",
+            "note": "no K3.1 recipe or example",
+            "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in scripts examples of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+          }
+        ],
+        "required_prs": [
+          {
+            "side": "vime",
+            "repo": "RL-Align/vime",
+            "summary": "K3.1 recipe + CI smoke producing the artifact validated by this gate",
+            "rfc_item": null,
+            "pr_number": null,
+            "state": "not_started",
+            "label": "[vime] no RFC item, no PR yet (not_started): K3.1 recipe + CI smoke producing the artifact validated by this gate"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "native Miles baseline: the real-update + adapter-sync procedure to mirror",
+            "rfc_item": 3,
+            "pr_number": 986,
+            "state": "draft",
+            "label": "[rl_kernel] item 03, PR #986 (draft): native Miles baseline: the real-update + adapter-sync procedure to mirror"
+          },
+          {
+            "side": "rl_kernel",
+            "repo": "RL-Align/RL-Kernel",
+            "summary": "Strict/Audit mode with independently recomputed logprobs",
+            "rfc_item": 42,
+            "pr_number": 980,
+            "state": "in_review",
+            "label": "[rl_kernel] item 42, PR #980 (in_review): Strict/Audit mode with independently recomputed logprobs"
+          }
+        ]
+      }
+    ],
+    "unmet_requirement_ids": [
+      "V01",
+      "V02",
+      "V03",
+      "V04",
+      "V05",
+      "V06",
+      "V07",
+      "V08",
+      "V09",
+      "V10",
+      "V11",
+      "V12",
+      "V13"
+    ],
+    "framework_gate_consistent": true,
+    "framework_gate_errors": [],
+    "framework_gate_update_required": false,
+    "audited": {
+      "vime_main_sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+      "vime_main_tree_sha": "2479a14af4db3717e47a88638f397cbe4ba0217e",
+      "vime_companion_base_sha": "c80200e7aef08edc918e50a3998ea981bd689934",
+      "vime_companion_tested_sha": "4a25438f5172aa75a076a51574a0564937757aa1",
+      "date": "2026-12-07"
+    }
+  },
+  "requirements": [
+    {
+      "id": "V01",
+      "area": "model registry / Megatron model provider",
+      "status": "missing",
+      "vime_gap": "No Kimi-K3.1 (or kimi_linear / kimi_k3) entry anywhere in Vime's model scripts, mbridge plugins or Megatron model providers. The only Kimi recipes are the K2 MLA/DeepSeek-V3-style scripts (61 layers, 384 experts, top-8), which cannot describe the 93-layer 69 KDA + 24 Gated DSA K3.1 schedule.",
+      "evidence": [
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": ".",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "kimi[_-]?k3",
+            "kimik3",
+            "kimi_linear",
+            "KimiLinear",
+            "k3\\.1",
+            "\\bk31\\b"
+          ],
+          "search": "content",
+          "note": "whole tree, file contents",
+          "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "scripts/models/kimi-k2-thinking.sh",
+          "line": 30,
+          "excerpt": "--multi-latent-attention",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:30"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "scripts/models/kimi-k2-thinking.sh",
+          "line": 45,
+          "excerpt": "--num-experts 384",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:45"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime_plugins/mbridge/__init__.py",
+          "line": 12,
+          "excerpt": "__all__ = [",
+          "patterns": [],
+          "search": "content",
+          "note": "exports 10 bridges, none Kimi",
+          "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/__init__.py:12"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add a Kimi-K3.1 Megatron provider and scripts/models/kimi-k3.1.sh recipe",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add a Kimi-K3.1 Megatron provider and scripts/models/kimi-k3.1.sh recipe"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "pin the exact K3.1 checkpoint revision the Vime recipe will load",
+          "rfc_item": 1,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 01, no PR yet (open): pin the exact K3.1 checkpoint revision the Vime recipe will load"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "93-layer schedule fingerprint the Vime provider must reproduce",
+          "rfc_item": 5,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 05, no PR yet (open): 93-layer schedule fingerprint the Vime provider must reproduce"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "4-layer and 13-layer fixtures for provider bring-up",
+          "rfc_item": 7,
+          "pr_number": 970,
+          "state": "in_review",
+          "label": "[rl_kernel] item 07, PR #970 (in_review): 4-layer and 13-layer fixtures for provider bring-up"
+        }
+      ]
+    },
+    {
+      "id": "V02",
+      "area": "HF<->Megatron weight converter",
+      "status": "missing",
+      "vime_gap": "convert_to_hf dispatches on a fixed list of model names and raises 'Unsupported model' for everything else; no K3.1 converter or mbridge bridge exists, so Vime's weight sync cannot export K3.1 tensors. Miles ships one (miles_plugins/mbridge/kimi_k31.py, PR #4666) that Vime could port.",
+      "evidence": [
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime/backends/megatron_utils/megatron_to_hf/__init__.py",
+          "line": 34,
+          "excerpt": "def _convert_to_hf_core",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:34"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime/backends/megatron_utils/megatron_to_hf/__init__.py",
+          "line": 62,
+          "excerpt": "raise ValueError(f\"Unsupported model: {model_name}\")",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:62"
+        },
+        {
+          "kind": "absent",
+          "repo": "ISEEKYAN/mbridge",
+          "sha": "89eb10887887bc74853f89a4de258c0702932a1c",
+          "scope": "<tree listing>",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "kimi",
+            "kda",
+            "moonshot"
+          ],
+          "search": "paths",
+          "note": "Vime pins this mbridge in docker/Dockerfile:52",
+          "citation": "absent: searched patterns ['kimi', 'kda', 'moonshot'] (paths) in <tree listing> of ISEEKYAN/mbridge tree SHA 89eb10887887bc74853f89a4de258c0702932a1c"
+        },
+        {
+          "kind": "present",
+          "repo": "radixark/Megatron-Bridge",
+          "sha": "07d61e1547a8356cc34928f7eb20226d2f9db3fa",
+          "scope": "",
+          "path": "src/megatron/bridge/models/kimi/kimi_bridge.py",
+          "line": 36,
+          "excerpt": "source=\"KimiK2ForCausalLM\"",
+          "patterns": [],
+          "search": "content",
+          "note": "the pinned Megatron-Bridge only knows K2, not K3.1",
+          "citation": "radixark/Megatron-Bridge@07d61e15:src/megatron/bridge/models/kimi/kimi_bridge.py:36"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add a K3.1 mbridge bridge and a megatron_to_hf converter (+ dispatch entry)",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add a K3.1 mbridge bridge and a megatron_to_hf converter (+ dispatch entry)"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "arch fingerprint used to reject stale K3 layouts during conversion",
+          "rfc_item": 5,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 05, no PR yet (open): arch fingerprint used to reject stale K3 layouts during conversion"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "adapter-only streaming, expert shard/rank checksum and policy version audit",
+          "rfc_item": 41,
+          "pr_number": 979,
+          "state": "in_review",
+          "label": "[rl_kernel] item 41, PR #979 (in_review): adapter-only streaming, expert shard/rank checksum and policy version audit"
+        }
+      ]
+    },
+    {
+      "id": "V03",
+      "area": "KDA linear attention with conv state",
+      "status": "missing",
+      "vime_gap": "No KDA (Kimi Delta Attention) module. The nearest Vime code is the Qwen Gated-DeltaNet wrapper, which is a different recurrence (scalar vs channel-wise gate) with a different conv/state layout. The pinned Megatron-LM has gated_delta_net.py but no KDA.",
+      "evidence": [
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": ".",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "\\bkda\\b",
+            "kimidelta",
+            "kimi_delta",
+            "KimiDeltaAttention",
+            "kda_"
+          ],
+          "search": "content",
+          "note": "",
+          "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'kimidelta', 'kimi_delta', 'KimiDeltaAttention', 'kda_'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime_plugins/models/qwen3_next.py",
+          "line": 25,
+          "excerpt": "class Qwen3NextGatedDeltaNet",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen3_next.py:25"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime_plugins/models/qwen_gdn_backend.py",
+          "line": 28,
+          "excerpt": "def get_chunk_gated_delta_rule",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen_gdn_backend.py:28"
+        },
+        {
+          "kind": "absent",
+          "repo": "NVIDIA/Megatron-LM",
+          "sha": "1dcf0dafa884ad52ffb243625717a3471643e087",
+          "scope": "megatron/core/**",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "megatron/core/.*(kda|kimi)"
+          ],
+          "search": "paths",
+          "note": "pinned Megatron-LM has megatron/core/ssm/gated_delta_net.py only",
+          "citation": "absent: searched patterns ['megatron/core/.*(kda|kimi)'] (paths) in megatron/core/** of NVIDIA/Megatron-LM tree SHA 1dcf0dafa884ad52ffb243625717a3471643e087"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add KDA layer spec (conv state + recurrent state) to Vime's Megatron plugins",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add KDA layer spec (conv state + recurrent state) to Vime's Megatron plugins"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "KDA chunk scan / recurrent state update (stricter arithmetic)",
+          "rfc_item": 11,
+          "pr_number": 930,
+          "state": "in_review",
+          "label": "[rl_kernel] item 11, PR #930 (in_review): KDA chunk scan / recurrent state update (stricter arithmetic)"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "KDA chunked prefill vs token decode parity",
+          "rfc_item": 12,
+          "pr_number": 930,
+          "state": "in_review",
+          "label": "[rl_kernel] item 12, PR #930 (in_review): KDA chunked prefill vs token decode parity"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "KDA backward for the LoRA trainer",
+          "rfc_item": 13,
+          "pr_number": 930,
+          "state": "in_review",
+          "label": "[rl_kernel] item 13, PR #930 (in_review): KDA backward for the LoRA trainer"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "hybrid KDA state + DSA cache layout, prefill/decode handoff",
+          "rfc_item": 19,
+          "pr_number": 967,
+          "state": "in_review",
+          "label": "[rl_kernel] item 19, PR #967 (in_review): hybrid KDA state + DSA cache layout, prefill/decode handoff"
+        }
+      ]
+    },
+    {
+      "id": "V04",
+      "area": "Gated DSA + 32x128 indexer, top-2048",
+      "status": "partial",
+      "vime_gap": "Vime has a DeepSeek-V3.2/GLM-5 DSA path (tilelang indexer + sparse MLA) and the deepseek_v32 bridge, but no output-gated DSA and no K3.1 indexer contract (32 x 128-dim heads, 2048 keys). It is an analogue to extend, not K3.1 support.",
+      "evidence": [
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime_plugins/mbridge/deepseek_v32.py",
+          "line": 8,
+          "excerpt": "class DeepseekV32Bridge",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/deepseek_v32.py:8"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime_plugins/models/glm5/glm5.py",
+          "line": 75,
+          "excerpt": "class DSAMultiLatentAttention",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:75"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime_plugins/models/glm5/glm5.py",
+          "line": 29,
+          "excerpt": "lighting_indexer",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:29"
+        },
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "vime vime_plugins scripts docs",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "gated_dsa",
+            "dsa_gate",
+            "gated[_-]sparse"
+          ],
+          "search": "content",
+          "note": "no output-gated DSA variant",
+          "citation": "absent: searched patterns ['gated_dsa', 'dsa_gate', 'gated[_-]sparse'] (content) in vime vime_plugins scripts docs of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add Gated-DSA attention spec reusing the GLM-5 indexer scaffolding",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add Gated-DSA attention spec reusing the GLM-5 indexer scaffolding"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "gated MLA projections / RoPE",
+          "rfc_item": 14,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 14, no PR yet (open): gated MLA projections / RoPE"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "32-head DSA indexer scores",
+          "rfc_item": 15,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 15, no PR yet (open): 32-head DSA indexer scores"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "deterministic top-2048 selection",
+          "rfc_item": 16,
+          "pr_number": 932,
+          "state": "in_review",
+          "label": "[rl_kernel] item 16, PR #932 (in_review): deterministic top-2048 selection"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "sparse attention forward",
+          "rfc_item": 17,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 17, no PR yet (open): sparse attention forward"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "sparse attention backward",
+          "rfc_item": 18,
+          "pr_number": 971,
+          "state": "in_review",
+          "label": "[rl_kernel] item 18, PR #971 (in_review): sparse attention backward"
+        }
+      ]
+    },
+    {
+      "id": "V05",
+      "area": "AttnRes residual",
+      "status": "missing",
+      "vime_gap": "No attention-residual (AttnRes, block-of-12) implementation or recipe flag.",
+      "evidence": [
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": ".",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "attn_?res",
+            "attention_?residual",
+            "AttnRes"
+          ],
+          "search": "content",
+          "note": "",
+          "citation": "absent: searched patterns ['attn_?res', 'attention_?residual', 'AttnRes'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "scripts/models/kimi-k2-thinking.sh",
+          "line": 1,
+          "excerpt": "NLAYERS=61",
+          "patterns": [],
+          "search": "content",
+          "note": "plain layer loop only",
+          "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:1"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add AttnRes decoder-block spec to Vime's Megatron plugins",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add AttnRes decoder-block spec to Vime's Megatron plugins"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "AttnRes block-of-12 contract incl. backward",
+          "rfc_item": 24,
+          "pr_number": 935,
+          "state": "in_review",
+          "label": "[rl_kernel] item 24, PR #935 (in_review): AttnRes block-of-12 contract incl. backward"
+        }
+      ]
+    },
+    {
+      "id": "V06",
+      "area": "SiTU-GLU activation",
+      "status": "missing",
+      "vime_gap": "No SiTU-GLU activation; Vime's recipes only expose --swiglu.",
+      "evidence": [
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": ".",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "situ[_-]?glu",
+            "situglu"
+          ],
+          "search": "content",
+          "note": "",
+          "citation": "absent: searched patterns ['situ[_-]?glu', 'situglu'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "scripts/models/kimi-k2-thinking.sh",
+          "line": 26,
+          "excerpt": "--swiglu",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:26"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add a SiTU-GLU activation hook for the K3.1 MLP / experts",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add a SiTU-GLU activation hook for the K3.1 MLP / experts"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "SiTU-GLU forward/backward (beta / linear-beta)",
+          "rfc_item": 23,
+          "pr_number": 931,
+          "state": "in_review",
+          "label": "[rl_kernel] item 23, PR #931 (in_review): SiTU-GLU forward/backward (beta / linear-beta)"
+        }
+      ]
+    },
+    {
+      "id": "V07",
+      "area": "latent MoE: 896 experts, top-16, sigmoid router with e_score_correction_bias",
+      "status": "partial",
+      "vime_gap": "No latent-MoE layer. The largest recipe is 512 experts (qwen3-next, top-10); K3.1 needs 896 routed experts, top-16, 2 shared experts. The router-bias key e_score_correction_bias is already mapped by other converters, so the router export is a partial analogue; the latent dimensions are not.",
+      "evidence": [
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": ".",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "latent_moe",
+            "moe_latent",
+            "latent_expert",
+            "moe-latent",
+            "latent-moe",
+            "num-latent"
+          ],
+          "search": "content",
+          "note": "",
+          "citation": "absent: searched patterns ['latent_moe', 'moe_latent', 'latent_expert', 'moe-latent', 'latent-moe', 'num-latent'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "scripts",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "num-experts (89|9[0-9]|[0-9]{4})"
+          ],
+          "search": "content",
+          "note": "no recipe >= 890",
+          "citation": "absent: searched patterns ['num-experts (89|9[0-9]|[0-9]{4})'] (content) in scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime/backends/megatron_utils/megatron_to_hf/deepseekv3.py",
+          "line": 131,
+          "excerpt": "e_score_correction_bias",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/deepseekv3.py:131"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add latent-MoE layer spec + K3.1 router/expert export to the converter",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add latent-MoE layer spec + K3.1 router/expert export to the converter"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "896-expert sigmoid router, stable top-16",
+          "rfc_item": 20,
+          "pr_number": 958,
+          "state": "in_review",
+          "label": "[rl_kernel] item 20, PR #958 (in_review): 896-expert sigmoid router, stable top-16"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "latent expert dimensions, shared experts, dense-first-layer",
+          "rfc_item": 21,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 21, no PR yet (open): latent expert dimensions, shared experts, dense-first-layer"
+        }
+      ]
+    },
+    {
+      "id": "V08",
+      "area": "MXFP4 compressed-tensors expert format",
+      "status": "missing",
+      "vime_gap": "quantize_params handles fp8 and int4 compressed-tensors only; any other quant_method (e.g. mxfp4) silently passes BF16 params through. That is exactly the silent BF16 substitution RFC #924 item 10 forbids. MXFP4 appears only in an offline GPT-OSS dequant tool.",
+      "evidence": [
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py",
+          "line": 14,
+          "excerpt": "only int4 at the moment",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:14"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py",
+          "line": 17,
+          "excerpt": "pass through BF16 params as-is",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:17"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "tools/preprocess_gpt_oss.py",
+          "line": 26,
+          "excerpt": "def dequantize_mxfp4",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:tools/preprocess_gpt_oss.py:26"
+        },
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "vime vime_plugins scripts",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "mxfp4_dequant",
+            "quantize_params_mxfp4",
+            "mxfp4.*quant",
+            "e2m1"
+          ],
+          "search": "content",
+          "note": "",
+          "citation": "absent: searched patterns ['mxfp4_dequant', 'quantize_params_mxfp4', 'mxfp4.*quant', 'e2m1'] (content) in vime vime_plugins scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add an MXFP4 quantizer/loader and fail closed on unknown quant methods",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add an MXFP4 quantizer/loader and fail closed on unknown quant methods"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "MXFP4 packed weights/scales dequant with reproducible epilogues",
+          "rfc_item": 10,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 10, no PR yet (open): MXFP4 packed weights/scales dequant with reproducible epilogues"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "MXFP4 grouped expert GEMM, deterministic EP combine",
+          "rfc_item": 22,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 22, no PR yet (open): MXFP4 grouped expert GEMM, deterministic EP combine"
+        }
+      ]
+    },
+    {
+      "id": "V09",
+      "area": "routed-expert LoRA and adapter-only weight sync",
+      "status": "missing",
+      "vime_gap": "Vime has no LoRA/PEFT support at all (only MLA q_lora_rank / kv_lora_rank flags) and its weight update streams full HF tensors, so neither routed-expert LoRA nor adapter-only sync exists. Miles has both (PR #4667).",
+      "evidence": [
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "vime vime_plugins scripts train.py train_async.py",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "\\blora_(rank|alpha|adapter)",
+            "enable_lora",
+            "--lora\\b",
+            "\\bpeft\\b",
+            "LoraConfig",
+            "LoRARequest",
+            "adapter[_-]only"
+          ],
+          "search": "content",
+          "note": "",
+          "citation": "absent: searched patterns ['\\\\blora_(rank|alpha|adapter)', 'enable_lora', '--lora\\\\b', '\\\\bpeft\\\\b', 'LoraConfig', 'LoRARequest', 'adapter[_-]only'] (content) in vime vime_plugins scripts train.py train_async.py of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime/backends/megatron_utils/update_weight/update_weight_from_tensor.py",
+          "line": 106,
+          "excerpt": "class UpdateWeightFromTensor",
+          "patterns": [],
+          "search": "content",
+          "note": "full-tensor update path",
+          "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/update_weight/update_weight_from_tensor.py:106"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add LoRA training + adapter-only weight sync + vLLM LoRA loading to Vime",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add LoRA training + adapter-only weight sync + vLLM LoRA loading to Vime"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "all-linear/expert LoRA arithmetic epilogues, no base merge",
+          "rfc_item": 25,
+          "pr_number": 968,
+          "state": "in_review",
+          "label": "[rl_kernel] item 25, PR #968 (in_review): all-linear/expert LoRA arithmetic epilogues, no base merge"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "adapter-only streaming, expert shard checksum, policy version",
+          "rfc_item": 41,
+          "pr_number": 979,
+          "state": "in_review",
+          "label": "[rl_kernel] item 41, PR #979 (in_review): adapter-only streaming, expert shard checksum, policy version"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "same-version vs stale adapter ablation",
+          "rfc_item": 50,
+          "pr_number": 972,
+          "state": "in_review",
+          "label": "[rl_kernel] item 50, PR #972 (in_review): same-version vs stale adapter ablation"
+        }
+      ]
+    },
+    {
+      "id": "V10",
+      "area": "rollout engine K3.1 support",
+      "status": "missing",
+      "vime_gap": "Vime's only rollout backend is vLLM (vime/backends has megatron_utils and vllm_utils; SGLang is mentioned only in comments). Its CUDA base image pins vLLM v0.25.1 and its ROCm build pins vLLM 43914dd74; neither registers KimiK3/KimiK31 (they only know KimiLinear, KimiVL, KimiK25). vLLM v0.34.0 does register KimiK31ForConditionalGeneration, so the pin must move (and Vime's docker/patch/*/vllm.patch be rebased).",
+      "evidence": [
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "docker/Dockerfile",
+          "line": 1,
+          "excerpt": "vllm/vllm-openai:v0.25.1",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile:1"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "docker/Dockerfile.rocm",
+          "line": 157,
+          "excerpt": "VLLM_TAG=\"43914dd74\"",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile.rocm:157"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime/backends/vllm_utils/vllm_engine.py",
+          "line": 124,
+          "excerpt": "class VLLMEngine",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime/backends/vllm_utils/vllm_engine.py:124"
+        },
+        {
+          "kind": "absent",
+          "repo": "vllm-project/vllm",
+          "sha": "752a3a504485790a2e8491cacbb35c137339ad34",
+          "scope": "vllm/model_executor/models/registry.py",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "KimiK3"
+          ],
+          "search": "content",
+          "note": "Vime CUDA base image tag v0.25.1",
+          "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 752a3a504485790a2e8491cacbb35c137339ad34"
+        },
+        {
+          "kind": "absent",
+          "repo": "vllm-project/vllm",
+          "sha": "43914dd743ab0500abcd69fe072e02465c944dcf",
+          "scope": "vllm/model_executor/models/registry.py",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "KimiK3"
+          ],
+          "search": "content",
+          "note": "Vime ROCm VLLM_TAG",
+          "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 43914dd743ab0500abcd69fe072e02465c944dcf"
+        },
+        {
+          "kind": "present",
+          "repo": "vllm-project/vllm",
+          "sha": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+          "scope": "",
+          "path": "vllm/model_executor/models/registry.py",
+          "line": 493,
+          "excerpt": "\"KimiK31ForConditionalGeneration\"",
+          "patterns": [],
+          "search": "content",
+          "note": "first audited tag that registers K3.1; earlier tags not bisected",
+          "citation": "vllm-project/vllm@62d4bc3c:vllm/model_executor/models/registry.py:493"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Bump Vime's CUDA/ROCm vLLM pins to a K3.1-capable release; rebase vllm.patch",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Bump Vime's CUDA/ROCm vLLM pins to a K3.1-capable release; rebase vllm.patch"
+        },
+        {
+          "side": "rollout_engine",
+          "repo": "vllm-project/vllm",
+          "summary": "K3.1 architecture registered (present in v0.34.0; no Vime-side change needed)",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[rollout_engine] no RFC item, no PR yet (not_started): K3.1 architecture registered (present in v0.34.0; no Vime-side change needed)"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "strict vLLM ROCm DSA/KDA/MXFP4/LoRA rollout adapter (ROCm side)",
+          "rfc_item": 44,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 44, no PR yet (open): strict vLLM ROCm DSA/KDA/MXFP4/LoRA rollout adapter (ROCm side)"
+        }
+      ]
+    },
+    {
+      "id": "V11",
+      "area": "MoonViT-V2 multimodal path",
+      "status": "missing",
+      "vime_gap": "No MoonViT / Kimi vision path. Vime's VLM support is Qwen3-VL and GLM-4V-MoE through Megatron-Bridge; nothing builds Kimi image tokens. Phase B (optional).",
+      "evidence": [
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": ".",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "moonvit",
+            "moon_vit",
+            "moon-vit"
+          ],
+          "search": "content",
+          "note": "",
+          "citation": "absent: searched patterns ['moonvit', 'moon_vit', 'moon-vit'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "",
+          "path": "vime_plugins/megatron_bridge/glm4v_moe.py",
+          "line": 173,
+          "excerpt": "class Glm4vMoeVLModel",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/megatron_bridge/glm4v_moe.py:173"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "Add a Kimi-K3.1 VLM bridge (MoonViT-V2 encoder + soft-token merge)",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): Add a Kimi-K3.1 VLM bridge (MoonViT-V2 encoder + soft-token merge)"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "MoonViT-V2 image encoder / visual-token trace",
+          "rfc_item": 58,
+          "pr_number": 973,
+          "state": "in_review",
+          "label": "[rl_kernel] item 58, PR #973 (in_review): MoonViT-V2 image encoder / visual-token trace"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "deterministic soft-token injection and masks",
+          "rfc_item": 59,
+          "pr_number": 969,
+          "state": "in_review",
+          "label": "[rl_kernel] item 59, PR #969 (in_review): deterministic soft-token injection and masks"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "multimodal full-chain RL gate",
+          "rfc_item": 60,
+          "pr_number": null,
+          "state": "in_progress",
+          "label": "[rl_kernel] item 60, no PR yet (in_progress): multimodal full-chain RL gate"
+        }
+      ]
+    },
+    {
+      "id": "V12",
+      "area": "RL-Kernel Vime providers bind only selected-logp and ROCm attention",
+      "status": "partial",
+      "vime_gap": "The RL-Kernel side of Vime exposes exactly two provider families: selected logprob (CUDA: PyTorch tile reference or SM90 linear_logp; ROCm: native tile kernel) and a ROCm-only strict attention provider. No provider exists for KDA, Gated DSA, AttnRes, SiTU-GLU, latent MoE / MXFP4 or MoonViT, and the attention provider has no CUDA path. K3.1 logp at vocab 163840 is covered by item 26 (still open) plus this item's CUDA evidence.",
+      "evidence": [
+        {
+          "kind": "present",
+          "repo": "RL-Align/RL-Kernel",
+          "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+          "scope": "",
+          "path": "rl_engine/integrations/orchestrators/vime/providers/logp.py",
+          "line": 190,
+          "excerpt": "def provider(request: Any) -> ProviderResult:",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/logp.py:190"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/RL-Kernel",
+          "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+          "scope": "",
+          "path": "rl_engine/integrations/orchestrators/vime/providers/attention.py",
+          "line": 40,
+          "excerpt": "from rl_engine.backends.rocm.attention.flash_attn import BACKEND_ID",
+          "patterns": [],
+          "search": "content",
+          "note": "attention provider imports the ROCm backend only",
+          "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/attention.py:40"
+        },
+        {
+          "kind": "absent",
+          "repo": "RL-Align/RL-Kernel",
+          "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+          "scope": "rl_engine/integrations/orchestrators/vime",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "\\bkda\\b",
+            "attnres",
+            "situ_?glu",
+            "moonvit",
+            "mxfp4",
+            "latent"
+          ],
+          "search": "content",
+          "note": "no K3.1 provider modules in the Vime integration directory",
+          "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'attnres', 'situ_?glu', 'moonvit', 'mxfp4', 'latent'] (content) in rl_engine/integrations/orchestrators/vime of RL-Align/RL-Kernel tree SHA 8990c226ddc7a0d906a0defd41d5bd9566f8fd05"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "LM-head selected logp (K3.1 vocab 163840) - Vime logp provider binding",
+          "rfc_item": 26,
+          "pr_number": null,
+          "state": "open",
+          "label": "[rl_kernel] item 26, no PR yet (open): LM-head selected logp (K3.1 vocab 163840) - Vime logp provider binding"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "Off/Audit/Strict mode switch pattern to reuse for a Vime K3.1 mode",
+          "rfc_item": 42,
+          "pr_number": 980,
+          "state": "in_review",
+          "label": "[rl_kernel] item 42, PR #980 (in_review): Off/Audit/Strict mode switch pattern to reuse for a Vime K3.1 mode"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "per-layer operator trace the smoke's recompute provenance should reuse",
+          "rfc_item": 6,
+          "pr_number": 966,
+          "state": "in_review",
+          "label": "[rl_kernel] item 06, PR #966 (in_review): per-layer operator trace the smoke's recompute provenance should reuse"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "Vime provider entry points for KDA/DSA/AttnRes/SiTU-GLU/MoE/MXFP4 (new RL-Kernel PR, after the ops above merge)",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[rl_kernel] no RFC item, no PR yet (not_started): Vime provider entry points for KDA/DSA/AttnRes/SiTU-GLU/MoE/MXFP4 (new RL-Kernel PR, after the ops above merge)"
+        }
+      ]
+    },
+    {
+      "id": "V13",
+      "area": "K3.1 recipe and independent full train+rollout smoke",
+      "status": "missing",
+      "vime_gap": "There is no K3.1 recipe, no checkpoint pin and no Vime run that trains and rolls out K3.1. The only Vime evidence in RL-Kernel is the Qwen3-8B TP4/CP2 companion patch; its tested commit (4a25438f) cannot be fetched from GitHub and the patch touches no model, converter or rollout-engine file.",
+      "evidence": [
+        {
+          "kind": "present",
+          "repo": "RL-Align/RL-Kernel",
+          "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+          "scope": "",
+          "path": "examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json",
+          "line": 4,
+          "excerpt": "\"base\": \"c80200e7aef08edc918e50a3998ea981bd689934\"",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:4"
+        },
+        {
+          "kind": "present",
+          "repo": "RL-Align/RL-Kernel",
+          "sha": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+          "scope": "",
+          "path": "examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json",
+          "line": 5,
+          "excerpt": "\"tested_commit\": \"4a25438f5172aa75a076a51574a0564937757aa1\"",
+          "patterns": [],
+          "search": "content",
+          "note": "",
+          "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:5"
+        },
+        {
+          "kind": "absent",
+          "repo": "RL-Align/vime",
+          "sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+          "scope": "scripts examples",
+          "path": "",
+          "line": 0,
+          "excerpt": "",
+          "patterns": [
+            "kimi[_-]?k3",
+            "kimik3",
+            "kimi_linear",
+            "KimiLinear",
+            "k3\\.1",
+            "\\bk31\\b"
+          ],
+          "search": "content",
+          "note": "no K3.1 recipe or example",
+          "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in scripts examples of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716"
+        }
+      ],
+      "required_prs": [
+        {
+          "side": "vime",
+          "repo": "RL-Align/vime",
+          "summary": "K3.1 recipe + CI smoke producing the artifact validated by this gate",
+          "rfc_item": null,
+          "pr_number": null,
+          "state": "not_started",
+          "label": "[vime] no RFC item, no PR yet (not_started): K3.1 recipe + CI smoke producing the artifact validated by this gate"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "native Miles baseline: the real-update + adapter-sync procedure to mirror",
+          "rfc_item": 3,
+          "pr_number": 986,
+          "state": "draft",
+          "label": "[rl_kernel] item 03, PR #986 (draft): native Miles baseline: the real-update + adapter-sync procedure to mirror"
+        },
+        {
+          "side": "rl_kernel",
+          "repo": "RL-Align/RL-Kernel",
+          "summary": "Strict/Audit mode with independently recomputed logprobs",
+          "rfc_item": 42,
+          "pr_number": 980,
+          "state": "in_review",
+          "label": "[rl_kernel] item 42, PR #980 (in_review): Strict/Audit mode with independently recomputed logprobs"
+        }
+      ]
+    }
+  ],
+  "provider_matrix": [
+    {
+      "op": "selected logprob (LM head, vocab 163840)",
+      "rfc_items": [
+        26
+      ],
+      "rlk_prs": [
+        "26 lm_head_selected_logp: open"
+      ],
+      "vime_provider": "present",
+      "provider_path": "rl_engine/integrations/orchestrators/vime/providers/logp.py + linear_logp_provider.py",
+      "note": "binds; K3.1-shape evidence in this item's CUDA run"
+    },
+    {
+      "op": "dense attention core (post-RoPE Q/K/V)",
+      "rfc_items": [
+        14
+      ],
+      "rlk_prs": [
+        "14 gated_mla_projection_rope: open"
+      ],
+      "vime_provider": "present",
+      "provider_path": "rl_engine/integrations/orchestrators/vime/providers/attention.py",
+      "note": "ROCm AITER strict runtime only; no CUDA path, not K3.1 (gated MLA) arithmetic"
+    },
+    {
+      "op": "KDA scan / decode / backward",
+      "rfc_items": [
+        11,
+        12,
+        13,
+        19
+      ],
+      "rlk_prs": [
+        "11 kda_prefill_state: PR #930",
+        "12 kda_prefill_decode_parity: PR #930",
+        "13 kda_backward: PR #930",
+        "19 hybrid_state_cache: PR #967"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": ""
+    },
+    {
+      "op": "Gated DSA indexer + top-2048 + sparse attention",
+      "rfc_items": [
+        15,
+        16,
+        17,
+        18
+      ],
+      "rlk_prs": [
+        "15 dsa_indexer_scores: open",
+        "16 dsa_topk_exact: PR #932",
+        "17 dsa_sparse_attention_fwd: open",
+        "18 dsa_sparse_attention_bwd: PR #971"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": ""
+    },
+    {
+      "op": "AttnRes residual",
+      "rfc_items": [
+        24
+      ],
+      "rlk_prs": [
+        "24 attnres_residual: PR #935"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": ""
+    },
+    {
+      "op": "SiTU-GLU",
+      "rfc_items": [
+        23
+      ],
+      "rlk_prs": [
+        "23 situ_glu_activation: PR #931"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": ""
+    },
+    {
+      "op": "latent MoE router / expert mapping",
+      "rfc_items": [
+        20,
+        21
+      ],
+      "rlk_prs": [
+        "20 moe_router_top16: PR #958",
+        "21 latent_expert_mapping: open"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": ""
+    },
+    {
+      "op": "MXFP4 dequant / grouped expert GEMM",
+      "rfc_items": [
+        10,
+        22
+      ],
+      "rlk_prs": [
+        "10 mxfp4_weight_dequant: open",
+        "22 mxfp4_grouped_expert_gemm: open"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": ""
+    },
+    {
+      "op": "expert / all-linear LoRA epilogues",
+      "rfc_items": [
+        25
+      ],
+      "rlk_prs": [
+        "25 all_linear_expert_lora: PR #968"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": ""
+    },
+    {
+      "op": "MoonViT-V2 vision encoder + merge",
+      "rfc_items": [
+        58,
+        59
+      ],
+      "rlk_prs": [
+        "58 moonvit_vision_trace: PR #973",
+        "59 vision_merge_mask: PR #969"
+      ],
+      "vime_provider": "MISSING",
+      "provider_path": "",
+      "note": "Phase B"
+    }
+  ],
+  "evidence_verification": {
+    "snapshot_root_layout": "<owner>__<repo>/<sha>/<path>",
+    "vime_main_sha": "b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+    "vime_main_tree_sha": "2479a14af4db3717e47a88638f397cbe4ba0217e",
+    "vime_companion_base_sha": "c80200e7aef08edc918e50a3998ea981bd689934",
+    "vime_companion_tested_sha": "4a25438f5172aa75a076a51574a0564937757aa1",
+    "total": 43,
+    "passed": 43,
+    "entries": [
+      {
+        "requirement": "V01",
+        "index": 0,
+        "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 547 files"
+      },
+      {
+        "requirement": "V01",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:30",
+        "ok": true,
+        "detail": "--multi-latent-attention"
+      },
+      {
+        "requirement": "V01",
+        "index": 2,
+        "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:45",
+        "ok": true,
+        "detail": "--num-experts 384"
+      },
+      {
+        "requirement": "V01",
+        "index": 3,
+        "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/__init__.py:12",
+        "ok": true,
+        "detail": "__all__ = ["
+      },
+      {
+        "requirement": "V02",
+        "index": 0,
+        "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:34",
+        "ok": true,
+        "detail": "def _convert_to_hf_core(args, model_name, name, param):"
+      },
+      {
+        "requirement": "V02",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/__init__.py:62",
+        "ok": true,
+        "detail": "raise ValueError(f\"Unsupported model: {model_name}\")"
+      },
+      {
+        "requirement": "V02",
+        "index": 2,
+        "citation": "absent: searched patterns ['kimi', 'kda', 'moonshot'] (paths) in <tree listing> of ISEEKYAN/mbridge tree SHA 89eb10887887bc74853f89a4de258c0702932a1c",
+        "ok": true,
+        "detail": "0 hits in 145 paths"
+      },
+      {
+        "requirement": "V02",
+        "index": 3,
+        "citation": "radixark/Megatron-Bridge@07d61e15:src/megatron/bridge/models/kimi/kimi_bridge.py:36",
+        "ok": true,
+        "detail": "source=\"KimiK2ForCausalLM\","
+      },
+      {
+        "requirement": "V03",
+        "index": 0,
+        "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'kimidelta', 'kimi_delta', 'KimiDeltaAttention', 'kda_'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 547 files"
+      },
+      {
+        "requirement": "V03",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen3_next.py:25",
+        "ok": true,
+        "detail": "class Qwen3NextGatedDeltaNet(nn.Module):"
+      },
+      {
+        "requirement": "V03",
+        "index": 2,
+        "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/qwen_gdn_backend.py:28",
+        "ok": true,
+        "detail": "def get_chunk_gated_delta_rule(backend: str):"
+      },
+      {
+        "requirement": "V03",
+        "index": 3,
+        "citation": "absent: searched patterns ['megatron/core/.*(kda|kimi)'] (paths) in megatron/core/** of NVIDIA/Megatron-LM tree SHA 1dcf0dafa884ad52ffb243625717a3471643e087",
+        "ok": true,
+        "detail": "0 hits in 2710 paths"
+      },
+      {
+        "requirement": "V04",
+        "index": 0,
+        "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/mbridge/deepseek_v32.py:8",
+        "ok": true,
+        "detail": "class DeepseekV32Bridge(DeepseekV3Bridge):"
+      },
+      {
+        "requirement": "V04",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:75",
+        "ok": true,
+        "detail": "class DSAMultiLatentAttention(Attention):"
+      },
+      {
+        "requirement": "V04",
+        "index": 2,
+        "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/models/glm5/glm5.py:29",
+        "ok": true,
+        "detail": "from .ops.indexer import generate_varlen_mask_params, lighting_indexer"
+      },
+      {
+        "requirement": "V04",
+        "index": 3,
+        "citation": "absent: searched patterns ['gated_dsa', 'dsa_gate', 'gated[_-]sparse'] (content) in vime vime_plugins scripts docs of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 327 files"
+      },
+      {
+        "requirement": "V05",
+        "index": 0,
+        "citation": "absent: searched patterns ['attn_?res', 'attention_?residual', 'AttnRes'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 547 files"
+      },
+      {
+        "requirement": "V05",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:1",
+        "ok": true,
+        "detail": "NLAYERS=61"
+      },
+      {
+        "requirement": "V06",
+        "index": 0,
+        "citation": "absent: searched patterns ['situ[_-]?glu', 'situglu'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 547 files"
+      },
+      {
+        "requirement": "V06",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:scripts/models/kimi-k2-thinking.sh:26",
+        "ok": true,
+        "detail": "--swiglu"
+      },
+      {
+        "requirement": "V07",
+        "index": 0,
+        "citation": "absent: searched patterns ['latent_moe', 'moe_latent', 'latent_expert', 'moe-latent', 'latent-moe', 'num-latent'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 547 files"
+      },
+      {
+        "requirement": "V07",
+        "index": 1,
+        "citation": "absent: searched patterns ['num-experts (89|9[0-9]|[0-9]{4})'] (content) in scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 75 files"
+      },
+      {
+        "requirement": "V07",
+        "index": 2,
+        "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/deepseekv3.py:131",
+        "ok": true,
+        "detail": "return [(f\"model.layers.{layer_idx}.mlp.gate.e_score_correction_bias\", param)]"
+      },
+      {
+        "requirement": "V08",
+        "index": 0,
+        "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:14",
+        "ok": true,
+        "detail": "# only int4 at the moment."
+      },
+      {
+        "requirement": "V08",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/megatron_to_hf/processors/__init__.py:17",
+        "ok": true,
+        "detail": "# Unknown quant method (e.g. mxfp4) \u2014 pass through BF16 params as-is"
+      },
+      {
+        "requirement": "V08",
+        "index": 2,
+        "citation": "RL-Align/vime@b9ecdf5d:tools/preprocess_gpt_oss.py:26",
+        "ok": true,
+        "detail": "def dequantize_mxfp4("
+      },
+      {
+        "requirement": "V08",
+        "index": 3,
+        "citation": "absent: searched patterns ['mxfp4_dequant', 'quantize_params_mxfp4', 'mxfp4.*quant', 'e2m1'] (content) in vime vime_plugins scripts of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 252 files"
+      },
+      {
+        "requirement": "V09",
+        "index": 0,
+        "citation": "absent: searched patterns ['\\\\blora_(rank|alpha|adapter)', 'enable_lora', '--lora\\\\b', '\\\\bpeft\\\\b', 'LoraConfig', 'LoRARequest', 'adapter[_-]only'] (content) in vime vime_plugins scripts train.py train_async.py of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 254 files"
+      },
+      {
+        "requirement": "V09",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:vime/backends/megatron_utils/update_weight/update_weight_from_tensor.py:106",
+        "ok": true,
+        "detail": "class UpdateWeightFromTensor:"
+      },
+      {
+        "requirement": "V10",
+        "index": 0,
+        "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile:1",
+        "ok": true,
+        "detail": "ARG BASE_IMAGE=vllm/vllm-openai:v0.25.1-ubuntu2404"
+      },
+      {
+        "requirement": "V10",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:docker/Dockerfile.rocm:157",
+        "ok": true,
+        "detail": "ARG VLLM_TAG=\"43914dd74\""
+      },
+      {
+        "requirement": "V10",
+        "index": 2,
+        "citation": "RL-Align/vime@b9ecdf5d:vime/backends/vllm_utils/vllm_engine.py:124",
+        "ok": true,
+        "detail": "class VLLMEngine(RayActor):"
+      },
+      {
+        "requirement": "V10",
+        "index": 3,
+        "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 752a3a504485790a2e8491cacbb35c137339ad34",
+        "ok": true,
+        "detail": "0 hits in 1 files"
+      },
+      {
+        "requirement": "V10",
+        "index": 4,
+        "citation": "absent: searched patterns ['KimiK3'] (content) in vllm/model_executor/models/registry.py of vllm-project/vllm tree SHA 43914dd743ab0500abcd69fe072e02465c944dcf",
+        "ok": true,
+        "detail": "0 hits in 1 files"
+      },
+      {
+        "requirement": "V10",
+        "index": 5,
+        "citation": "vllm-project/vllm@62d4bc3c:vllm/model_executor/models/registry.py:493",
+        "ok": true,
+        "detail": "\"KimiK31ForConditionalGeneration\": ("
+      },
+      {
+        "requirement": "V11",
+        "index": 0,
+        "citation": "absent: searched patterns ['moonvit', 'moon_vit', 'moon-vit'] (content) in . of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 547 files"
+      },
+      {
+        "requirement": "V11",
+        "index": 1,
+        "citation": "RL-Align/vime@b9ecdf5d:vime_plugins/megatron_bridge/glm4v_moe.py:173",
+        "ok": true,
+        "detail": "class Glm4vMoeVLModel(MegatronModule):"
+      },
+      {
+        "requirement": "V12",
+        "index": 0,
+        "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/logp.py:190",
+        "ok": true,
+        "detail": "def provider(request: Any) -> ProviderResult:"
+      },
+      {
+        "requirement": "V12",
+        "index": 1,
+        "citation": "RL-Align/RL-Kernel@8990c226:rl_engine/integrations/orchestrators/vime/providers/attention.py:40",
+        "ok": true,
+        "detail": "from rl_engine.backends.rocm.attention.flash_attn import BACKEND_ID"
+      },
+      {
+        "requirement": "V12",
+        "index": 2,
+        "citation": "absent: searched patterns ['\\\\bkda\\\\b', 'attnres', 'situ_?glu', 'moonvit', 'mxfp4', 'latent'] (content) in rl_engine/integrations/orchestrators/vime of RL-Align/RL-Kernel tree SHA 8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+        "ok": true,
+        "detail": "0 hits in 53 files"
+      },
+      {
+        "requirement": "V13",
+        "index": 0,
+        "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:4",
+        "ok": true,
+        "detail": "\"base\": \"c80200e7aef08edc918e50a3998ea981bd689934\","
+      },
+      {
+        "requirement": "V13",
+        "index": 1,
+        "citation": "RL-Align/RL-Kernel@8990c226:examples/vime_qwen3_8b_tp4_cp2_200/companion_patches/sources.json:5",
+        "ok": true,
+        "detail": "\"tested_commit\": \"4a25438f5172aa75a076a51574a0564937757aa1\","
+      },
+      {
+        "requirement": "V13",
+        "index": 2,
+        "citation": "absent: searched patterns ['kimi[_-]?k3', 'kimik3', 'kimi_linear', 'KimiLinear', 'k3\\\\.1', '\\\\bk31\\\\b'] (content) in scripts examples of RL-Align/vime tree SHA b9ecdf5d6b359e9421aabc9a90ffb6bb666f6716",
+        "ok": true,
+        "detail": "0 hits in 132 files"
+      }
+    ]
+  },
+  "cuda": {
+    "device": "NVIDIA H20",
+    "torch": "2.8.0+cu128",
+    "cuda": "12.8",
+    "roofs": {
+      "name": "H20 96GB HBM3",
+      "hbm_bytes_per_s": 4000000000000.0,
+      "compute_flops_per_s": {
+        "FP32 (CUDA cores)": 44000000000000.0,
+        "TF32 tensor": 74000000000000.0,
+        "BF16 tensor": 148000000000000.0
+      }
+    },
+    "measured_copy_bytes_per_s": 3145858227070.614,
+    "rows": [
+      {
+        "path": "logp_provider",
+        "tokens": 1,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "pytorch-vocab-parallel-logp-ws2",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 0.0,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0
+        ],
+        "ms_provider": 5.208384037017822,
+        "ms_torch": 0.04540799930691719,
+        "speedup_vs_torch": 0.008718250993818144,
+        "flops": 655360.0,
+        "bytes": 327688.0,
+        "status": "ok"
+      },
+      {
+        "path": "logp_provider",
+        "tokens": 64,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "pytorch-vocab-parallel-logp-ws2",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 1.9073486328125e-06,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          32,
+          63
+        ],
+        "ms_provider": 5.756608009338379,
+        "ms_torch": 0.12614400684833527,
+        "speedup_vs_torch": 0.021912905419945956,
+        "flops": 41943040.0,
+        "bytes": 20972032.0,
+        "status": "ok"
+      },
+      {
+        "path": "logp_provider",
+        "tokens": 1024,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "pytorch-vocab-parallel-logp-ws2",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 1.9073486328125e-06,
+        "row_alone_max_abs": 1.9073486328125e-06,
+        "row_alone_bitwise": false,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          512,
+          1023
+        ],
+        "ms_provider": 6.375840187072754,
+        "ms_torch": 1.5756160020828247,
+        "speedup_vs_torch": 0.24712288198149054,
+        "flops": 671088640.0,
+        "bytes": 335552512.0,
+        "status": "ok"
+      },
+      {
+        "path": "logp_provider",
+        "tokens": 4096,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "pytorch-vocab-parallel-logp-ws2",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 1.9073486328125e-06,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          2048,
+          4095
+        ],
+        "ms_provider": 15.865823745727539,
+        "ms_torch": 6.1941118240356445,
+        "speedup_vs_torch": 0.3904059394145002,
+        "flops": 2684354560.0,
+        "bytes": 1342210048.0,
+        "status": "ok"
+      },
+      {
+        "path": "local_logits_sm90",
+        "tokens": 1,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_logp_from_local_logits_tp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 0.0,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0
+        ],
+        "ms_provider": 0.3895359933376312,
+        "ms_torch": 0.0453759990632534,
+        "speedup_vs_torch": 0.11648730756421692,
+        "flops": 655360.0,
+        "bytes": 327688.0,
+        "status": "ok"
+      },
+      {
+        "path": "local_logits_sm90",
+        "tokens": 64,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_logp_from_local_logits_tp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 1.9073486328125e-06,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          32,
+          63
+        ],
+        "ms_provider": 0.40299199521541595,
+        "ms_torch": 0.12830399721860886,
+        "speedup_vs_torch": 0.31837852548417256,
+        "flops": 41943040.0,
+        "bytes": 20972032.0,
+        "status": "ok"
+      },
+      {
+        "path": "local_logits_sm90",
+        "tokens": 1024,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_logp_from_local_logits_tp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 1.9073486328125e-06,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          512,
+          1023
+        ],
+        "ms_provider": 1.0533920526504517,
+        "ms_torch": 1.5766719579696655,
+        "speedup_vs_torch": 1.496757027929519,
+        "flops": 671088640.0,
+        "bytes": 335552512.0,
+        "status": "ok"
+      },
+      {
+        "path": "local_logits_sm90",
+        "tokens": 4096,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_logp_from_local_logits_tp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 1.9073486328125e-06,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          2048,
+          4095
+        ],
+        "ms_provider": 3.6075199842453003,
+        "ms_torch": 6.1932477951049805,
+        "speedup_vs_torch": 1.7167604953408508,
+        "flops": 2684354560.0,
+        "bytes": 1342210048.0,
+        "status": "ok"
+      },
+      {
+        "path": "fused_linear_logp_sm90",
+        "tokens": 1,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_linear_logp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 5.245208740234375e-05,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0
+        ],
+        "ms_provider": 13.852895736694336,
+        "ms_torch": 0.6815040111541748,
+        "speedup_vs_torch": 0.049195780009299306,
+        "flops": 2349465600.0,
+        "bytes": 2348824584.0,
+        "status": "ok"
+      },
+      {
+        "path": "fused_linear_logp_sm90",
+        "tokens": 64,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_linear_logp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 0.0035266876220703125,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          32,
+          63
+        ],
+        "ms_provider": 13.902336120605469,
+        "ms_torch": 1.1904640197753906,
+        "speedup_vs_torch": 0.08563050191333915,
+        "flops": 150365798400.0,
+        "bytes": 2349728256.0,
+        "status": "ok"
+      },
+      {
+        "path": "fused_linear_logp_sm90",
+        "tokens": 1024,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_linear_logp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 0.007686614990234375,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          512,
+          1023
+        ],
+        "ms_provider": 33.34601593017578,
+        "ms_torch": 18.566495895385742,
+        "speedup_vs_torch": 0.5567830332194011,
+        "flops": 2405852774400.0,
+        "bytes": 2363498496.0,
+        "status": "ok"
+      },
+      {
+        "path": "fused_linear_logp_sm90",
+        "tokens": 4096,
+        "hidden": 7168,
+        "vocab": 163840,
+        "kernel": "sm90_deterministic_linear_logp",
+        "run_to_run_bitwise": true,
+        "max_abs_vs_torch": 0.0077972412109375,
+        "row_alone_max_abs": 0.0,
+        "row_alone_bitwise": true,
+        "reversed_batch_bitwise": true,
+        "rows_checked_alone": [
+          0,
+          2048,
+          4095
+        ],
+        "ms_provider": 116.89167785644531,
+        "ms_torch": 73.64300537109375,
+        "speedup_vs_torch": 0.6300106793020349,
+        "flops": 9623411097600.0,
+        "bytes": 2407563264.0,
+        "status": "ok"
+      }
+    ],
+    "attention_provider": {
+      "path": "attention_provider",
+      "kernel": "ROCm AITER strict runtime",
+      "hip": false,
+      "status": "not_runnable_on_cuda",
+      "error": "RuntimeError: No attention backend supports the requested WS2 contract on cuda: role=train, mode=prefill, dtype=bf16, TP=1, CP=1. Rejections: PYTORCH_CP_ATTENTION: backend_id=pytorch-deterministic-cp-attention-reference does not match requested_backend=aiter.rocm.ck_dense_mha | CUDA_DETERMINISTIC_ATTENTION: no AttentionBackendCapability declared | PYTORCH_NATIVE_ATTENTION: attention-domain LSE exp"
+    }
+  },
+  "roofline": [
+    {
+      "label": "logp_provider T=64",
+      "flop_per_byte": 1.9999511730670638,
+      "gflop_per_s": 7.286068450719578,
+      "gb_per_s": 3.6431231666250565,
+      "bound": "memory",
+      "pct_of_roof": 0.09107807916562642,
+      "pct_of_measured_roof": 0.11580697233191879
+    },
+    {
+      "label": "logp_provider T=1024",
+      "flop_per_byte": 1.9999511730670638,
+      "gflop_per_s": 105.25493430036977,
+      "gb_per_s": 52.628752000457105,
+      "bound": "memory",
+      "pct_of_roof": 1.3157188000114277,
+      "pct_of_measured_roof": 1.672953712522016
+    },
+    {
+      "label": "logp_provider T=4096",
+      "flop_per_byte": 1.9999511730670638,
+      "gflop_per_s": 169.1909984013822,
+      "gb_per_s": 84.59756452049581,
+      "bound": "memory",
+      "pct_of_roof": 2.114939113012395,
+      "pct_of_measured_roof": 2.689172823890162
+    },
+    {
+      "label": "local_logits_sm90 T=64",
+      "flop_per_byte": 1.9999511730670638,
+      "gflop_per_s": 104.07908965432355,
+      "gb_per_s": 52.04081532386166,
+      "bound": "memory",
+      "pct_of_roof": 1.3010203830965414,
+      "pct_of_measured_roof": 1.6542644826153357
+    },
+    {
+      "label": "local_logits_sm90 T=1024",
+      "flop_per_byte": 1.9999511730670638,
+      "gflop_per_s": 637.073953910575,
+      "gb_per_s": 318.5447537369515,
+      "bound": "memory",
+      "pct_of_roof": 7.963618843423787,
+      "pct_of_measured_roof": 10.125845818346894
+    },
+    {
+      "label": "local_logits_sm90 T=4096",
+      "flop_per_byte": 1.9999511730670638,
+      "gflop_per_s": 744.0997060925698,
+      "gb_per_s": 372.05893629465027,
+      "bound": "memory",
+      "pct_of_roof": 9.301473407366258,
+      "pct_of_measured_roof": 11.82694544506245
+    },
+    {
+      "label": "fused_linear_logp_sm90 T=64",
+      "flop_per_byte": 63.99284598805965,
+      "gflop_per_s": 10815.86555637466,
+      "gb_per_s": 169.01679225819677,
+      "bound": "compute",
+      "pct_of_roof": 7.308017267820716,
+      "pct_of_measured_roof": 7.308017267820716
+    },
+    {
+      "label": "fused_linear_logp_sm90 T=1024",
+      "flop_per_byte": 1017.9201630429131,
+      "gflop_per_s": 72148.13246169158,
+      "gb_per_s": 70.87798737183476,
+      "bound": "compute",
+      "pct_of_roof": 48.748738149791606,
+      "pct_of_measured_roof": 48.748738149791606
+    },
+    {
+      "label": "fused_linear_logp_sm90 T=4096",
+      "flop_per_byte": 3997.158139724797,
+      "gflop_per_s": 82327.59828649659,
+      "gb_per_s": 20.59653268863784,
+      "bound": "compute",
+      "pct_of_roof": 55.62675559898418,
+      "pct_of_measured_roof": 55.62675559898418
+    }
+  ],
+  "scope": "single H20; no multi-GPU/NCCL (TP=1 world-size-1 group); ROCm not run"
+}
