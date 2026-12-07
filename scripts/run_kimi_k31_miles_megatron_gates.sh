@@ -95,7 +95,8 @@ for rb in sorted(out.glob("*/rb")):
     visits = {op: v["visits"] for op, v in s["ops"].items()}
     print(f"{rb.parent.name:16s} complete={s['complete']} fallback_free={s['fallback_free']} {visits}"
           f" logp_entries={s['ops']['logp'].get('entries')}")
-probe = json.loads((out / "logp_paths_probe.json").read_text() or "{}")
+text = (out / "logp_paths_probe.json").read_text()
+probe = json.loads(text[text.index("{"):]) if "{" in text else {}
 print("logp_paths_probe ok =", probe.get("ok"))
 for module, paths in sorted(probe.get("paths", {}).items()):
     for attr, e in sorted(paths.items()):
