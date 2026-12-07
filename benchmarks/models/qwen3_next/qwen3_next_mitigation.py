@@ -512,6 +512,39 @@ class PrepareGradsOnce:
         return False
 
 
+# Transformer Engine's tensor table holds 20321 NVTETensors; one multi_tensor call must
+# stay below it.
+MULTI_TENSOR_LIMIT = 8192
+
+
+def install_chunked_grad_clipping(limit=MULTI_TENSOR_LIMIT):
+    """Clip gradients in chunks that fit Transformer Engine's tensor table.
+
+    Megatron's ``clip_grad_by_total_norm_fp32`` scales every gradient in one
+    ``multi_tensor_scale`` call over ``[grads, grads]``. With the stock layout's grouped
+    experts each rank holds more than 10k gradient tensors, so the first step whose grad
+    norm passed ``clip_grad`` failed with "Maximum number of tensors reached: 20321". The
+    norm itself (one list) fits. Scaling is per tensor, so chunking gives the same bits.
+    """
+    from megatron.core.optimizer import clip_grads
+
+    applier = clip_grads.multi_tensor_applier
+    if getattr(applier, "chunked", False):
+        return applier
+
+    def chunked(op, noop_flag, tensor_lists, *args):
+        if op is not clip_grads.multi_tensor_scale_impl:
+            return applier(op, noop_flag, tensor_lists, *args)
+        step = max(1, limit // len(tensor_lists))
+        for start in range(0, len(tensor_lists[0]), step):
+            applier(op, noop_flag, [part[start : start + step] for part in tensor_lists], *args)
+        return None
+
+    chunked.chunked = True
+    clip_grads.multi_tensor_applier = chunked
+    return chunked
+
+
 def merge_memory(per_rank):
     """Worst case over ranks: the largest peaks and the smallest free memory per phase."""
     merged = {}
@@ -588,6 +621,7 @@ class Trainer:
             # BF16; FP16 gradients then reach the precision-aware optimizer, whose clipping
             # accepts FP32 or BF16 only. With it the FP16 arm differs from s0 in dtype only.
             policy["accumulate_allreduce_grads_in_fp32"] = True
+        install_chunked_grad_clipping()
         self.args, self.model, self.optimizer, self.scheduler = create_actor(
             self.options["checkpoint"],
             training=True,
@@ -1174,6 +1208,9 @@ def orchestrate(args):
     if arm["r3"]:
         trainer_env["ENABLE_ROUTING_REPLAY"] = "1"
         trainer_env["ROUTING_REPLAY_STAGE"] = "fallthrough"
+    # Megatron's torch.compile'd fusions (bias SwiGLU) hit the same missing-cubin failure as
+    # the stock engine (see rollout_environment); every trainer loads kernels from memory.
+    trainer_env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] = "0"
     rollout_env["MITIGATION_AUTHKEY"] = trainer_env["MITIGATION_AUTHKEY"] = key
     started = time.time()
     with (

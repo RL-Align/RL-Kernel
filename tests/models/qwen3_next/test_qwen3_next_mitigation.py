@@ -367,3 +367,38 @@ def test_fp16_overflow_still_skips_the_step():
     with mitigation.PrepareGradsOnce(skipped) as once:
         assert _vime_fp16_step(skipped) is None
     assert (once.calls, skipped.updates) == (1, 1)
+
+
+def test_grad_clipping_is_chunked_below_the_tensor_table(monkeypatch):
+    import types
+
+    calls = []
+
+    def scale(noop, lists, coeff):
+        assert sum(len(part) for part in lists) <= 100
+        for src, dst in zip(*lists, strict=True):
+            dst[0] = src[0] * coeff
+
+    def l2norm(noop, lists):
+        return "norm"
+
+    def applier(op, noop, lists, *args):
+        calls.append(len(lists[0]))
+        return op(noop, lists, *args)
+
+    clip_grads = types.SimpleNamespace(multi_tensor_applier=applier, multi_tensor_scale_impl=scale)
+    optimizer = types.ModuleType("megatron.core.optimizer")
+    optimizer.clip_grads = clip_grads
+    monkeypatch.setitem(sys.modules, "megatron.core.optimizer", optimizer)
+    chunked = mitigation.install_chunked_grad_clipping(limit=100)
+    assert mitigation.install_chunked_grad_clipping(limit=100) is chunked  # once only
+    grads = [[float(i)] for i in range(257)]
+    clip_grads.multi_tensor_applier(scale, None, [grads, grads], 0.5)
+    assert calls == [50] * 5 + [7]
+    assert grads == [[i * 0.5] for i in range(257)]
+    assert clip_grads.multi_tensor_applier(l2norm, None, [grads]) == "norm"  # not chunked
+
+
+def test_every_trainer_loads_kernels_from_memory():
+    source = Path(mitigation.__file__).read_text()
+    assert 'trainer_env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] = "0"' in source
