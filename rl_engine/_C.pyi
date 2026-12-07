@@ -742,6 +742,15 @@ def dsv41_engram_gate_backward(
     clamp: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
+def k31_mm_rl_grpo_loss(
+    logp: torch.Tensor,
+    old_logp: torch.Tensor,
+    labels: torch.Tensor,
+    cu: torch.Tensor,
+    adv: torch.Tensor,
+    clip_lo: float,
+    clip_hi: float,
+) -> list[torch.Tensor]: ...
 def dsv4_router_topk(
     logits: torch.Tensor,
     bias: torch.Tensor | None,

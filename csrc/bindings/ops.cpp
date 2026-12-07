@@ -731,6 +731,11 @@ torch::Tensor dsv41_engram_gate_backward(torch::Tensor dout, torch::Tensor x, to
                                          torch::Tensor qw, torch::Tensor kw,
                                          std::optional<torch::Tensor> mask, double eps,
                                          double clamp, bool bf16_out);
+// Kimi-K3.1 multimodal RL fused loss mask + clipped-PG loss + backward (csrc/cuda/loss/k31_mm_rl_loss.cu)
+std::vector<torch::Tensor> k31_mm_rl_grpo_loss_cuda(torch::Tensor logp, torch::Tensor old_logp,
+                                                    torch::Tensor labels, torch::Tensor cu,
+                                                    torch::Tensor adv, double clip_lo,
+                                                    double clip_hi);
 // DSv4 MoE router (csrc/cuda/router/dsv4_router.cu)
 void dsv4_router_topk(torch::Tensor logits, std::optional<torch::Tensor> bias,
                       std::optional<torch::Tensor> input_ids, std::optional<torch::Tensor> tid2eid,
@@ -891,6 +896,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4.1 Engram gate (dsv41-engram-v1): streams + wkv rows -> (out, gate)");
     m.def("dsv41_engram_gate_backward", &dsv41_engram_gate_backward,
           "DSv4.1 Engram gate backward (frozen tables / wkv / q / k) -> dX");
+    m.def("k31_mm_rl_grpo_loss", &k31_mm_rl_grpo_loss_cuda,
+          "Kimi-K3.1 multimodal RL fused loss mask + clipped-PG loss + dlogp (k31-mmrl-grpo-loss-v2)",
+          py::arg("logp"), py::arg("old_logp"), py::arg("labels"), py::arg("cu"), py::arg("adv"),
+          py::arg("clip_lo"), py::arg("clip_hi"));
     m.def("dsv4_router_topk", &dsv4_router_topk,
           "DSv4 router: sqrt-softplus, top-6 (or hash) routing and scaled weights",
           py::arg("logits"), py::arg("bias"), py::arg("input_ids"), py::arg("tid2eid"),
