@@ -13,7 +13,10 @@ then runs this file at startup (Miles forwards ``PYTHONPATH`` to its Ray workers
   ``RL_KERNEL_KIMI_K31_*`` variable into the Ray job's runtime_env (so trainer actors and
   SGLang engines on every node see the switch however Ray was started);
 * when ``RL_KERNEL_KIMI_K31_STRICT=1`` and the checkout has the strict SGLang package
-  (item 40), sets SGLang's ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``).
+  (item 40), sets SGLang's ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``);
+* when ``RL_KERNEL_KIMI_K31_PERF_DIR`` is set (row 55, either arm), hooks Miles' timer, the
+  driver's weight sync and the rollout metrics with the timing / token probe of
+  ``perf_probe`` (no operator changes) and forwards the variables to the Ray job as above.
 
 The launch command and recipe stay byte-identical to the native arm; no Miles file is
 changed. Without the variables nothing is patched. This file runs at every interpreter
@@ -27,12 +30,13 @@ import importlib.machinery
 import importlib.util
 import os
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 PREFIX = "RL_KERNEL_KIMI_K31_"
 STRICT_ENV = PREFIX + "STRICT"
 MODE_ENV = PREFIX + "MODE"
 TRAIN_MODE_ENV = PREFIX + "TRAIN_MODE"
+PERF_DIR_ENV = PREFIX + "PERF_DIR"
 BINDING = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.binding"
 # Miles builds the Ray job's runtime_env from this module's train_env_vars()
 ENV_TARGET = "miles.utils.external_utils.command_utils.common"
@@ -46,6 +50,13 @@ BINDING_TARGETS = (
     "miles_plugins.models.kimi_k31.model",
     "miles.backends.training_utils.loss.hub.math_utils",
     "transformer_engine.pytorch.module.rmsnorm",
+)
+PERF_PROBE = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.perf_probe"
+# Mirrors perf_probe.TARGETS (checked by tests).
+PERF_TARGETS = (
+    "miles.utils.timer",
+    "miles.ray.placement_group",
+    "miles.ray.rollout.metrics",
 )
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # <RLK>/rl_engine/integrations, found from this file
@@ -86,6 +97,35 @@ def _binding_hook(name: str) -> Callable[[Any], None]:
     return hook
 
 
+def _perf_hook(name: str) -> Callable[[Any], None]:
+    def hook(module: Any) -> None:
+        importlib.import_module(PERF_PROBE).on_import(name, module)
+
+    return hook
+
+
+def _chain(*hooks: Callable[[Any], None]) -> Callable[[Any], None]:
+    def hook(module: Any) -> None:
+        for each in hooks:
+            each(module)
+
+    return hook
+
+
+def build_hooks(env: Any = os.environ) -> dict:
+    """Import hooks for this process: the strict binding and / or the row-55 perf probe."""
+    hooks: dict = {}
+    if requested(env):
+        hooks[ENV_TARGET] = forward_strict_env
+        hooks.update({name: _binding_hook(name) for name in BINDING_TARGETS})
+    if env.get(PERF_DIR_ENV):
+        hooks[ENV_TARGET] = forward_strict_env
+        for name in PERF_TARGETS:
+            perf = _perf_hook(name)
+            hooks[name] = _chain(hooks[name], perf) if name in hooks else perf
+    return hooks
+
+
 HOOKS: dict = {ENV_TARGET: forward_strict_env}
 HOOKS.update({name: _binding_hook(name) for name in BINDING_TARGETS})
 
@@ -120,7 +160,10 @@ class K31HookFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-def install() -> None:
+def install(hooks: Optional[dict] = None) -> None:
+    if hooks is not None:
+        HOOKS.clear()
+        HOOKS.update(hooks)
     if any(isinstance(f, K31HookFinder) for f in sys.meta_path):
         return
     for name, hook in HOOKS.items():
@@ -151,6 +194,6 @@ def requested(env: Any = os.environ) -> bool:
 
 
 _run_shadowed_sitecustomize()
-if requested():
-    install()
+if requested() or os.environ.get(PERF_DIR_ENV):
+    install(build_hooks())
 select_sglang_package()

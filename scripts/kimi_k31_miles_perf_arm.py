@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""RFC #924 rows 53/55: one arm of a matched Miles Kimi-K3.1 run on a reduced fixture.
+
+Runs inside the Miles Kimi-K3.1 image with the pinned Miles checkout importable. It drives Miles'
+own W4A16 single-LoRA recipe (``scripts/kimi_k31_w4a16_lora_common.py``: score-centering loss,
+rollout logprobs, routing replay, MXFP4 experts in the trainer and on Marlin in SGLang) through
+Miles' ``scripts/run_kimi_k3._train`` on a fixture checkpoint built by
+``tools/validation/kimi_k31_fixture_checkpoint.py``. Changes against the 32xH200 recipe, the same
+in both arms and recorded in ``launch.json``:
+
+* model: the 4- or 13-layer 64-expert fixture (registered into Miles' launcher tables in this
+  process only; the 13-layer Megatron args are Miles' ``kimi-k31`` args with
+  ``MODEL_ARGS_NUM_LAYERS=13`` and ``--num-experts 64``);
+* hardware / layout: B200, ``--num-nodes`` x 8 GPUs, Miles' derived reduced-layer layout;
+* reward: ``deterministic_random`` (the pruned model scores 0 on dapo-math, which zeroes every
+  advantage; Miles' own K3.1 4-layer CI makes the same substitution);
+* small batch (``--rollout-batch-size`` prompts x ``--n-samples``) and ``--num-rollout`` steps;
+* ``--sglang-disable-radix-cache`` (the strict SGLang KDA seam does not write radix snapshots);
+* fixed ``--seed`` / ``--rollout-seed``; no checkpoint saving.
+
+The arm is chosen *only* by the environment the caller exports (``RL_KERNEL_KIMI_K31_STRICT=1``
+for strict); ``RL_KERNEL_KIMI_K31_PERF_DIR`` turns the row-55 probe on in both arms.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+FIXTURES = {
+    4: ("Kimi-K3.1-4layer-64experts-fixture", "kimi-k31-4layer-64experts", None),
+    13: ("Kimi-K3.1-13layer-64experts-fixture", "kimi-k31", 13),
+}
+
+
+def _plain(value: Any) -> Any:
+    try:
+        json.dumps(value)
+        return value
+    except TypeError:
+        return str(value)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument("--miles-src", type=Path, required=True)
+    p.add_argument("--model", type=Path, required=True, help="fixture checkpoint directory")
+    p.add_argument("--layers", type=int, choices=sorted(FIXTURES), required=True)
+    p.add_argument(
+        "--data-dir", type=Path, required=True, help="holds dapo-math-17k/dapo-math-17k.jsonl"
+    )
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--num-nodes", type=int, default=1)
+    p.add_argument("--num-rollout", type=int, default=6)
+    p.add_argument("--rollout-batch-size", type=int, default=8)
+    p.add_argument("--n-samples", type=int, default=8)
+    p.add_argument("--max-response-len", type=int, default=3072)
+    p.add_argument("--seed", type=int, default=1234)
+    p.add_argument(
+        "--extra-args",
+        default="",
+        help="appended Miles flags; only for a separately labelled arm "
+        "(e.g. an already-aligned mode), "
+        "never for the native / strict pair",
+    )
+    p.add_argument("--dry-run", action="store_true", help="write launch.json and stop")
+    a = p.parse_args()
+
+    sys.path.insert(0, str(a.miles_src))
+    os.chdir(a.miles_src)
+    import scripts.run_kimi_k3 as k3
+    from scripts.kimi_k31_w4a16_lora_common import W4A16LoraArgs, train_w4a16_lora
+
+    name, megatron_type, nlayers_env = FIXTURES[a.layers]
+    experts = json.loads((a.model / "config.json").read_text())["text_config"]["num_experts"]
+    k3._DEFAULT_MODEL_ORG.setdefault(name, "")
+    k3._MEGATRON_MODEL_TYPE.setdefault(name, megatron_type)
+    k3._NUM_LAYERS.setdefault(name, a.layers)
+    k3._NUM_EXPERTS.setdefault(name, experts)
+    if nlayers_env is not None:
+        os.environ["MODEL_ARGS_NUM_LAYERS"] = str(nlayers_env)
+
+    extra = (
+        f"--seed {a.seed} --rollout-seed {a.seed} --sglang-disable-radix-cache "
+        f"{'--num-experts ' + str(experts) + ' ' if nlayers_env is not None else ''}"
+        f"{a.extra_args}"
+    )
+    args = W4A16LoraArgs(
+        model_name=name,  # type: ignore[arg-type]
+        hardware="B200",
+        num_nodes=a.num_nodes,
+        num_gpus_per_node=8,
+        hf_checkpoint=str(a.model),
+        data_dir=str(a.data_dir),
+        model_dir=str(a.model.parent),
+        save_dir=str(a.out / "save"),
+        output_dir=str(a.out / "miles-output"),
+        run_id=a.run_id,
+        reward_model="deterministic_random",
+        num_rollout=a.num_rollout,
+        rollout_batch_size=a.rollout_batch_size,
+        n_samples_per_prompt=a.n_samples,
+        global_batch_size=a.rollout_batch_size * a.n_samples,
+        rollout_max_response_len=a.max_response_len,
+        rollout_max_concurrency=a.rollout_batch_size * a.n_samples,
+        skip_saving=True,
+        extra_args=extra,
+    )
+
+    captured: dict[str, Any] = {}
+    from miles.utils.external_utils.command_utils.ray_backend import backend as ray_backend
+
+    native_inner = ray_backend.RayCommandBackend._execute_train_inner
+
+    def execute_train_inner(self: Any, *, request: Any, config: Any, guard: Any) -> None:
+        captured["train_args"] = request.train_args
+        captured["megatron_model_type"] = request.megatron_model_type
+        captured["extra_env_vars"] = dict(request.extra_env_vars)
+        captured["config_extra_env_vars"] = config.extra_env_vars
+        _write_launch(a, args, captured)
+        if not a.dry_run:
+            native_inner(self, request=request, config=config, guard=guard)
+
+    backend_cls: Any = ray_backend.RayCommandBackend
+    backend_cls._execute_train_inner = execute_train_inner
+    a.out.mkdir(parents=True, exist_ok=True)
+    train_w4a16_lora(args)
+
+
+def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) -> None:
+    launch = {
+        "schema": "kimi-k31.miles-arm-launch.v1",
+        "run_id": a.run_id,
+        "layers": a.layers,
+        "num_nodes": a.num_nodes,
+        "arm_extra_args": a.extra_args,
+        "script_args": {f.name: _plain(getattr(args, f.name)) for f in dataclasses.fields(args)},
+        "derived": {
+            "tensor_parallel_size": args.tensor_parallel_size,
+            "expert_parallel_size": args.expert_parallel_size,
+            "pipeline_parallel_size": args.pipeline_parallel_size,
+            "context_parallel_size": args.context_parallel_size,
+            "rollout_tp_size": args.rollout_tp_size,
+            "rollout_ep_size": args.rollout_ep_size,
+            "rollout_attn_dp_size": args.rollout_attn_dp_size,
+            "num_gpus": args.num_gpus,
+        },
+        "arm_env": {
+            k: v for k, v in sorted(os.environ.items()) if k.startswith("RL_KERNEL_KIMI_K31_")
+        },
+        **captured,
+    }
+    (a.out / "launch.json").write_text(json.dumps(launch, indent=2, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()
