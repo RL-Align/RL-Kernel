@@ -41,7 +41,8 @@ print(json.dumps({
     "symbols": {s: hasattr(_C, s) for s in
                 ("kda_recurrent_fwd", "situ_glu_fwd", "k31_gate_gemm", "k31_router_topk",
                  "attn_res_fwd", "rmsnorm_forward", "stable_topk_per_row_out",
-                 "deterministic_logp_tile_stats")},
+                 "deterministic_logp_tile_stats", "k31_kda_short_conv_fwd",
+                 "k31_kda_short_conv_decode", "rmsnorm_gated_forward")},
     "torch": torch.__version__, "cuda": torch.version.cuda,
     "sglang": getattr(sglang, "__version__", None),
     "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],

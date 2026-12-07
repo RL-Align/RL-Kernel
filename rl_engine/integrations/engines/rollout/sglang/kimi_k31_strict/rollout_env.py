@@ -45,6 +45,8 @@ SEAM_OF_GROUP = {
     "dsa_topk": "dsa_topk",
     "rmsnorm": "rmsnorm",
     "logp": "logp",
+    "kda_conv": "kda_conv",
+    "kda_norm": "kda_norm",
 }
 #: Bound in strict mode but outside the contract's operator groups (no trainer
 #: counterpart under ``ARITH=v1``): one CUDA implementation, no override.

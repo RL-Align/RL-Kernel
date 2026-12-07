@@ -10,8 +10,9 @@ package is loaded through ``SGLANG_EXTERNAL_MODEL_PACKAGE``.
 Miles' flags and is bitwise neutral).
 
 ``strict``: SGLang still builds, loads and updates its own parameters and owns
-scheduling, paging, the KDA convolution, the state-slot allocator and sampling;
-the seams of ``seams.py`` run the RL-Kernel operators on SGLang's tensors.
+scheduling, paging, the KDA state and conv-state pools, the state-slot allocator and
+token sampling; the seams of ``seams.py``, ``contract_seams.py`` and
+``kda_contract_seams.py`` run the RL-Kernel operators on SGLang's tensors.
 
 ``noop_control``: the same seams are installed but keep calling SGLang's ops while
 reporting strict dispatch and the strict implementation IDs: a counterfeit binding
@@ -54,6 +55,8 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "rmsnorm": ("rmsnorm_forward",),
     "dsa_topk": ("stable_topk_per_row_out",),
     "logp": ("deterministic_logp_tile_stats",),
+    "kda_conv": ("k31_kda_short_conv_fwd", "k31_kda_short_conv_decode"),
+    "kda_norm": ("rmsnorm_gated_forward",),
 }
 #: backends that run an ``rl_engine._C`` kernel (``golden`` / ``reference`` are PyTorch)
 EXTENSION_BACKENDS = ("cuda", "canonical")
@@ -107,10 +110,13 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             os.environ.get(rollout_env.SGLANG_CAPTURE_DIR), rollout_env.capture_limit()
         )
         self.rlk_ctx = SeamContext(self.rlk_mode, backends, ledger, capture)
-        from . import contract_seams
+        from . import contract_seams, kda_contract_seams
 
-        # AttnRes / DSA top-k / logp hook SGLang classes; they act for this model only
+        # AttnRes / DSA top-k / logp / KDA conv hook SGLang classes; they act for this
+        # model only
+        kda_contract_seams.check_backends(backends)
         contract_seams.install_class_hooks()
+        kda_contract_seams.install_class_hooks()
         contract_seams.activate(self.rlk_ctx)
         if "dsa_topk" in backends:
             # before the attention backend is built (it reads the switch at init)
@@ -140,7 +146,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             self._rlk_install()
 
     def _rlk_install(self) -> None:
-        from . import contract_seams
+        from . import contract_seams, kda_contract_seams
         from .seams import disable_kda_fast_paths, install_mlp_seams
 
         ctx = self.rlk_ctx
@@ -150,6 +156,18 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         if "kda" in self.rlk_seams:
             ctx.ledger.installed["kda"] = kda_layers
             ctx.ledger.per_forward["kda"] = kda_layers
+        if "kda_conv" in self.rlk_seams:
+            # one packed q/k/v conv per KDA layer (prefill or decode)
+            ctx.ledger.installed["kda_conv"] = kda_layers
+            ctx.ledger.per_forward["kda_conv"] = kda_layers
+        if "kda_norm" in self.rlk_seams:
+            norms = kda_contract_seams.install_kda_norm_seams(self, ctx)
+            if norms != kda_layers:
+                raise RuntimeError(
+                    f"strict Kimi-K3.1: {norms} KDA o_norm modules, {kda_layers} layers"
+                )
+            ctx.ledger.installed["kda_norm"] = norms
+            ctx.ledger.per_forward["kda_norm"] = norms
         contract_seams.disable_fused_norm_paths(self)
         if "rmsnorm" in self.rlk_seams:
             # every bound norm runs once per forward

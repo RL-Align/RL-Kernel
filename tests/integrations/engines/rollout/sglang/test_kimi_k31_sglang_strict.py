@@ -81,6 +81,8 @@ def test_bound_seams_follow_arith_and_overrides():
         "dsa_topk": "cuda",
         "rmsnorm": "canonical",
         "logp": "cuda",
+        "kda_conv": "cuda",
+        "kda_norm": "cuda",
         "router_top16": "cuda",
     }
     names = contract.backend_names({contract.backend_env_var("kda"): "triton"})
@@ -487,7 +489,7 @@ def _snap(strict=4, native=0, seams=None):
     seam = {"impl_id": "x", "installed_modules": 1, "expected_per_forward": 1,
             "strict": strict, "native": native}  # fmt: skip
     names = seams or ("kda", "situ_glu", "router_top16", "attn_res", "rmsnorm", "dsa_topk",
-                      "logp")  # fmt: skip
+                      "logp", "kda_conv", "kda_norm")  # fmt: skip
     return {"forwards": 4, "seams": {name: dict(seam) for name in names}}
 
 
@@ -502,7 +504,7 @@ def test_contract_record_matches_item39_schema():
     shared = "schema t side rank pid mode arith ops bound unbound overrides fallbacks audit"
     for key in shared.split() + ["complete", "fallback_free"]:
         assert key in rec
-    assert (rec["side"], rec["rank"], rec["mode"], rec["arith"]) == ("rollout", 1, "strict", "v1")
+    assert (rec["side"], rec["rank"], rec["mode"], rec["arith"]) == ("rollout", 1, "strict", "v2")
     assert set(rec["ops"]) == set(contract.OP_GROUPS)
     kda = rec["ops"]["kda"]
     assert (kda["requested"], kda["actual"], kda["visits"]) == ("cuda", ["cuda"], 4)

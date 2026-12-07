@@ -42,6 +42,8 @@ IMPLS = {
     "rmsnorm": "canonical",
     "dsa_topk": "cuda",
     "logp": "cuda",
+    "kda_conv": "cuda",
+    "kda_norm": "cuda",
 }
 NATIVE_NAMES = ("attn_res_forward", "forward_sp_all_gather", "forward_sp_reduce_scatter",
                 "topk_func", "sampler_forward", "input_logprob_forward")  # fmt: skip
@@ -84,8 +86,12 @@ def test_every_contract_group_has_a_rollout_seam():
     assert set(renv.SEAM_OF_GROUP) == set(contract.OP_GROUPS)
     assert set(renv.SEAM_OF_GROUP.values()) <= set(SEAMS)
     bound = renv.bound_seams(contract.backend_names({}))
-    assert bound == {**{g: contract.ARITH_BACKENDS["v1"][g] for g in contract.OP_GROUPS},
-                     "router_top16": "cuda"}  # fmt: skip
+    default = contract.ARITH_BACKENDS[contract.DEFAULT_ARITH]
+    assert bound == {**{g: default[g] for g in contract.OP_GROUPS}, "router_top16": "cuda"}
+    assert bound["kda_conv"] == bound["kda_norm"] == "cuda"
+    # ARITH v1 leaves the KDA conv and gated norm native: their seams are not installed
+    v1 = renv.bound_seams(contract.backend_names({contract.ARITH: "v1"}))
+    assert "kda_conv" not in v1 and "kda_norm" not in v1 and v1["logp"] == "cuda"
     names = contract.backend_names({contract.backend_env_var("logp"): "native"})
     assert "logp" not in renv.bound_seams(names)
 
@@ -709,3 +715,178 @@ def test_ws2_tile_order_tp_shards_equal_finer_tiles():
     m1, s1 = _CudaKernels.tile_stats(z.contiguous(), 0, z.shape[1], n * world)
     assert torch.equal(m, m1) and torch.equal(s, s1)
     assert torch.equal(_merge_tile_partials(m, s), _merge_tile_partials(m1, s1))
+
+
+# ------------------------------------------------------- KDA short conv / gated norm (v2)
+from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict import (  # noqa: E402
+    kda_contract_seams as ks,
+)
+
+
+@pytest.fixture
+def kda_natives(monkeypatch):
+    calls = []
+
+    def prefill(self, layer, fb, x, pool, idx):
+        calls.append("prefill")
+        return x * 2
+
+    def update(x, pool, w, b=None, activation=None, conv_state_indices=None, **kw):
+        calls.append("decode")
+        return x * 3
+
+    monkeypatch.setattr(
+        ks, "_NATIVE", {"convolve_prefill": prefill, "causal_conv1d_update": update}
+    )
+    return calls
+
+
+def _layer(dtype=torch.float32, bias=None, channels=16):
+    return SimpleNamespace(conv_weights=torch.randn(channels, 4, dtype=dtype), bias=bias)
+
+
+def _pool(slots=6, channels=16, dtype=torch.bfloat16):
+    # SGLang's KDA conv pool is [slots, K - 1, C]; the conv sees its [slots, C, K - 1] view
+    return torch.randn(slots, 3, channels).to(dtype).transpose(-1, -2)
+
+
+def _extend_batch(seq_lens, prefix_lens):
+    return SimpleNamespace(extend_seq_lens_cpu=list(seq_lens),
+                           extend_prefix_lens=torch.tensor(prefix_lens))  # fmt: skip
+
+
+def test_kda_conv_noop_control_runs_native_and_zeroes_fresh_rows(kda_natives, tmp_path):
+    ctx = _ctx("noop_control", capture=str(tmp_path))
+    cs.activate(ctx)
+    pool = _pool()
+    x = torch.randn(7, 16).to(torch.bfloat16)
+    fb = _extend_batch([3, 4], [0, 5])
+    y = ks._convolve_prefill(None, _layer(), fb, x, pool, torch.tensor([4, 1]))
+    assert torch.equal(y, x * 2) and kda_natives == ["prefill"]
+    assert _count(ctx, "kda_conv") == 1
+    saved = torch.load(next(tmp_path.glob("kda_conv-*.pt")), weights_only=False)
+    assert saved["seq_lens"] == [3, 4] and saved["impl"] == "cuda"
+    assert not saved["state_before"][0].any()  # no prefix: zero initial state
+    assert torch.equal(saved["state_before"][1], pool[1])
+
+
+def test_kda_conv_strict_fails_closed(kda_natives):
+    cs.activate(_ctx("strict"))
+    x, fb, idx = torch.randn(3, 16).to(torch.bfloat16), _extend_batch([3], [0]), torch.tensor([0])
+    with pytest.raises(cs.StrictSeamError, match="FP32 checkpoint"):
+        ks._convolve_prefill(None, _layer(torch.bfloat16), fb, x, _pool(), idx)
+    with pytest.raises(cs.StrictSeamError, match="no bias"):
+        ks._convolve_prefill(None, _layer(bias=torch.zeros(16)), fb, x, _pool(), idx)
+    with pytest.raises(cs.StrictSeamError, match="BF16 conv states"):
+        ks._convolve_prefill(None, _layer(), fb, x, _pool(dtype=torch.float32), idx)
+    with pytest.raises(cs.StrictSeamError, match="SiLU"):
+        ks._conv_update(x, _pool(), _layer().conv_weights, None, activation=None,
+                        conv_state_indices=torch.tensor([0, 1, 2]))  # fmt: skip
+    assert kda_natives == []
+
+
+def test_kda_conv_unbound_stays_native(kda_natives):
+    impls = {k: v for k, v in IMPLS.items() if k != "kda_conv"}  # ARITH v1 / native override
+    cs.activate(_ctx("strict", impls))
+    x = torch.randn(2, 16)
+    assert torch.equal(ks._conv_update(x, _pool(), _layer().conv_weights,
+                                       conv_state_indices=torch.tensor([0, 1])), x * 3)  # fmt: skip
+    assert kda_natives == ["decode"]
+
+
+class _GatedNorm:
+    def __init__(self, activation="sigmoid", hidden=8):
+        self.activation, self.eps = activation, 1e-6
+        self.weight, self.bias = torch.rand(hidden) + 0.5, None
+        self.native_calls = 0
+
+    def forward(self, x, g, residual=None, prenorm=False, residual_in_fp32=False):
+        self.native_calls += 1
+        return x * torch.sigmoid(g)
+
+
+def test_kda_norm_seam_noop_refusals_and_install():
+    with pytest.raises(cs.StrictSeamError, match="sigmoid"):
+        ks.KDANormSeam(_GatedNorm("swish"), _ctx("strict"), "o_norm")
+    ctx = _ctx("noop_control", {**IMPLS, "kda_norm": "cuda"})
+    norm = _GatedNorm()
+    seam = ks.KDANormSeam(norm, ctx, "o_norm")
+    x, g = torch.randn(1, 3, 2, 8), torch.randn(3, 2, 8)
+    assert torch.equal(seam(x, g), x * torch.sigmoid(g)) and _count(ctx, "kda_norm") == 1
+    strict = ks.KDANormSeam(_GatedNorm(), _ctx("strict"), "o_norm")
+    with pytest.raises(cs.StrictSeamError, match="residual"):
+        strict(x, g, residual=x)
+    with pytest.raises(cs.StrictSeamError, match="cuda only"):
+        ks.check_backends({**IMPLS, "kda_norm": "golden"})
+    ks.check_backends({**IMPLS, "kda_conv": "cuda", "kda_norm": "cuda"})
+
+
+def test_kda_norm_install_binds_o_norm_only(monkeypatch):
+    FusedRMSNormGated = type("FusedRMSNormGated", (torch.nn.Module,), {
+        "__init__": lambda self: (torch.nn.Module.__init__(self), _GatedNorm.__init__(self))[0],
+        "forward": _GatedNorm.forward,
+    })  # fmt: skip
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(2)])
+    for layer in model.layers:
+        layer.self_attn = torch.nn.Module()
+        layer.self_attn.o_norm = FusedRMSNormGated()
+        layer.self_attn.other = FusedRMSNormGated()
+    ctx = _ctx("strict", {**IMPLS, "kda_norm": "cuda"})
+    assert ks.install_kda_norm_seams(model, ctx) == 2
+    assert ks.install_kda_norm_seams(model, ctx) == 2  # idempotent
+    assert isinstance(model.layers[0].self_attn.o_norm.forward, ks.KDANormSeam)
+    assert not isinstance(model.layers[0].self_attn.other.forward, ks.KDANormSeam)
+
+
+def _conv_ext():
+    return _has_ext("k31_kda_short_conv_fwd", "k31_kda_short_conv_decode")
+
+
+@pytest.mark.skipif(not _conv_ext(), reason="needs CUDA and rl_engine._C with #983's conv")
+def test_strict_kda_conv_chunked_prefill_and_decode_equal_one_shot(tmp_path):
+    """The trainer's one-shot conv over a whole sequence == the rollout's prefill chunk,
+    continuation chunk (initial state from SGLang's pool) and decode steps, bit for bit."""
+    from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv
+
+    ctx = _ctx("strict", {**IMPLS, "kda_conv": "cuda"}, capture=str(tmp_path), device="cuda")
+    cs.activate(ctx)
+    C, slot = 3 * 256, 2
+    w = torch.randn(C, 4, device="cuda")
+    layer = SimpleNamespace(conv_weights=w, bias=None)
+    pool_raw = torch.randn(5, 3, C, device="cuda").to(torch.bfloat16)  # [slots + spare, K-1, C]
+    pool = pool_raw.transpose(-1, -2)
+    seq = torch.randn(23, C, device="cuda").to(torch.bfloat16)
+    one_shot, _ = kda_short_conv(seq, w, torch.tensor([0, 23], dtype=torch.int32))
+    idx = torch.tensor([slot], device="cuda", dtype=torch.int32)
+    y1 = ks._convolve_prefill(None, layer, _extend_batch([9], [0]), seq[:9], pool, idx)
+    y2 = ks._convolve_prefill(None, layer, _extend_batch([11], [9]), seq[9:20], pool, idx)
+    # decode with a CUDA-graph pad row (slot -1 -> SGLang's spare last row)
+    ys = []
+    rows = torch.tensor([slot, -1], device="cuda")
+    for t in range(20, 23):
+        x = torch.stack([seq[t], torch.randn(C, device="cuda").to(torch.bfloat16)])
+        ys.append(ks._conv_update(x, pool, w, None, activation="silu", conv_state_indices=rows)[0])
+    assert torch.equal(torch.cat([y1, y2, torch.stack(ys)]), one_shot)
+    assert _count(ctx, "kda_conv") == 5
+    for path in sorted(tmp_path.glob("kda_conv-*.pt")):
+        _recompute_accepts_and_rejects("kda_conv", torch.load(path, weights_only=False))
+
+
+@pytest.mark.skipif(not _has_ext("rmsnorm_gated_forward"), reason="needs CUDA and rl_engine._C")
+def test_strict_kda_norm_seam_is_the_trainers_operator(tmp_path):
+    from rl_engine.backends.cuda.norm.rmsnorm import rmsnorm_gated_cuda
+
+    ctx = _ctx("strict", {**IMPLS, "kda_norm": "cuda"}, capture=str(tmp_path), device="cuda")
+    norm = _GatedNorm(hidden=128)
+    norm.weight = norm.weight.cuda().to(torch.bfloat16)
+    seam = ks.KDANormSeam(norm, ctx, "o_norm")
+    x = torch.randn(1, 37, 8, 128, device="cuda").to(torch.bfloat16)
+    g = torch.randn(37, 8, 128, device="cuda").to(torch.bfloat16)
+    out = seam(x, g)
+    ref = rmsnorm_gated_cuda(x.reshape(-1, 128).contiguous(), norm.weight, g.reshape(-1, 128),
+                             eps=1e-6, activation="sigmoid")  # fmt: skip
+    assert torch.equal(out, ref.reshape(x.shape)) and norm.native_calls == 0
+    _recompute_accepts_and_rejects(
+        "kda_norm", torch.load(next(tmp_path.glob("kda_norm-*.pt")), weights_only=False)
+    )

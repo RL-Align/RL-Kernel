@@ -689,6 +689,43 @@ def recompute_logp(rec: dict) -> dict:
     return {"out_mismatch": _eq(out, served.float()), "elements": out.numel()}
 
 
+def recompute_kda_conv(rec: dict) -> dict:
+    """#983's short conv on the captured input and conv state (the rows of live slots)."""
+    import torch
+
+    from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv, kda_short_conv_decode_
+
+    x, w = rec["x"].cuda().contiguous(), rec["weight"].cuda().contiguous()
+    before = rec["state_before"].cuda().contiguous()
+    if "seq_lens" in rec:  # extend: packed sequences, zero state where there is no prefix
+        cu = torch.tensor([0, *torch.tensor(rec["seq_lens"]).cumsum(0).tolist()],
+                          dtype=torch.int32)  # fmt: skip
+        out, after = kda_short_conv(x, w, cu, before)
+        live = slice(None)
+        out_live = out
+        served_out = rec["out"].cuda()
+    else:  # decode: one token per row; CUDA-graph pad rows (slot -1) are not compared
+        after = before.clone()
+        rows = torch.arange(x.shape[0], dtype=torch.int64, device=x.device)
+        out = kda_short_conv_decode_(x, w, after, rows, check_slots=False)
+        live = rec["slots"].cuda() >= 0
+        out_live, served_out = out[live], rec["out"].cuda()[live]
+    return {
+        "out_mismatch": _eq(out_live, served_out),
+        "state_mismatch": _eq(after[live], rec["state_after"].cuda()[live]),
+        "elements": out_live.numel(),
+    }
+
+
+def recompute_kda_norm(rec: dict) -> dict:
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.kda_contract_seams import (
+        gated_norm,
+    )
+
+    out = gated_norm(rec["x"].cuda(), rec["gate"].cuda(), rec["weight"].cuda(), rec["eps"])
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
 RECOMPUTE = {
     "kda": recompute_kda,
     "router_top16": recompute_router,
@@ -697,6 +734,8 @@ RECOMPUTE = {
     "attn_res": recompute_attn_res,
     "dsa_topk": recompute_dsa_topk,
     "logp": recompute_logp,
+    "kda_conv": recompute_kda_conv,
+    "kda_norm": recompute_kda_norm,
 }
 
 
@@ -889,10 +928,12 @@ def cmd_gate(a: argparse.Namespace) -> None:
     if rec_strict:
         groups = {f"{s}/{g}": v for s, x in rec_strict["per_seam"].items() for g, v in x.items()}
         # w1 = the fixture-init load, w2 = after the online update under test
-        forward_seams = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "dsa_topk")
+        forward_seams = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "dsa_topk",
+                         "kda_conv", "kda_norm")  # fmt: skip
         needed = [f"{s}/{k}-{w}" for s in forward_seams
                   for k in ("prefill", "decode") for w in ("w1", "w2")]  # fmt: skip
-        needed += ["kda/extend_cached-w1"]
+        # chunked-prefill continuation: recurrence and conv start from the slot's state
+        needed += ["kda/extend_cached-w1", "kda_conv/extend_cached-w1"]
         # returned logprobs: sampled output tokens and prompt tokens
         needed += [f"logp/{k}-{w}" for k in ("sample", "prompt") for w in ("w1", "w2")]
         gates["G3_strict_seams_bitwise"] = {

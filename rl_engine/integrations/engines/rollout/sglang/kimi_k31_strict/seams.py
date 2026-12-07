@@ -48,11 +48,22 @@ from .dispatch import DispatchLedger, SeamCapture
 
 logger = logging.getLogger(__name__)
 
-SEAMS = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "dsa_topk", "logp")
+SEAMS = (
+    "kda",
+    "router_top16",
+    "situ_glu",
+    "attn_res",
+    "rmsnorm",
+    "dsa_topk",
+    "logp",
+    "kda_conv",
+    "kda_norm",
+)
 
 #: SGLang call sites that still run SGLang's own kernels under the strict binding, with
 #: the RFC #924 row that owns their strict operator. ``contract_seams`` binds the
-#: AttnRes, RMSNorm, DSA top-k and selected-logprob groups.
+#: AttnRes, RMSNorm, DSA top-k and selected-logprob groups, ``kda_contract_seams`` the
+#: KDA short conv and gated output norm (``ARITH=v2``).
 PENDING_SEAMS: dict[str, str] = {
     "dense_projections": "deterministic dense GEMMs (row 09) are not qualified for K3.1 yet",
     "routed_experts_mxfp4": "deterministic MXFP4 grouped expert GEMM (rows 10 / 22)",
@@ -66,8 +77,6 @@ PENDING_SEAMS: dict[str, str] = {
         "the vocab-parallel lm_head GEMM (row 26); the selected-token logprob over its "
         "logits is bound (logp)"
     ),
-    "kda_short_conv": "the KDA short convolution has no contract group in ARITH v1 yet",
-    "kda_gated_norm": "the KDA gated output norm has no contract group in ARITH v1 yet",
 }
 
 
