@@ -1,0 +1,442 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""RMSNorm / QK-Norm Ascend C forward+backward: task-card 02 validation.
+
+Target model dimensions (task card 02): text hidden ``H=2048``, QK-Norm
+``head_dim=256``, BF16 execution, ``eps=1e-6``. Shapes ``T=1, 7, 128`` are the
+card's required batch sweep; larger/multi-tile hidden sizes are kept as
+supplementary tiling coverage.
+
+The suite covers the repository's four judgments separately:
+
+- ``forward_accuracy`` / ``gradient_accuracy``: candidate vs an independent
+  float64 reference, at the contract tolerances resolved for
+  ``op_class=reduction`` (fp32 ``atol=rtol=1e-4``; bf16 forward
+  ``atol=0.05, rtol=0.02``, bf16 gradient ``atol=0.1, rtol=0.02``). fp16 is
+  optional in the contract and is reported separately.
+- ``forward_invariance`` / ``gradient_invariance``: the same logical row in
+  different batch/chunk/position layouts must match on raw bits
+  (``mismatch_count == 0``); the tests compute and assert that count rather
+  than relying on ``allclose``.
+
+The fused kernel is reached through the production wrapper
+(``_rms_norm_backward_rows`` / ``_rms_norm_backward``); the portable formula
+stays as the baseline and is asserted bitwise against the fused per-row
+contributions.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+try:  # torch_npu registers the npu device on import
+    import torch_npu  # noqa: F401
+
+    _HAS_NPU = torch.npu.is_available()
+except ImportError:  # pragma: no cover - CPU-only hosts
+    _HAS_NPU = False
+
+pytestmark = pytest.mark.skipif(not _HAS_NPU, reason="NPU is unavailable")
+
+if _HAS_NPU:
+    from rl_engine.backends.ascend.norm import rmsnorm as ascend_rms
+    from rl_engine.backends.ascend.norm.rmsnorm import (
+        RMSNormAscendOp,
+        _fixed_rstd,
+        _rms_norm_backward,
+        _rms_norm_backward_rows,
+    )
+
+_EPS = 1e-6  # task card 02
+
+# Task card 02 target dimensions: text hidden 2048 and QK-Norm head_dim 256.
+_TARGET_SHAPES = (
+    (1, 2048),
+    (7, 2048),
+    (128, 2048),
+    (1, 256),
+    (7, 256),
+    (128, 256),
+)
+# Supplementary tiling / unaligned coverage.
+_EXTRA_SHAPES = (
+    (140, 5120),  # multi-tile hidden
+    (33, 12288),  # three-tile hidden
+    (137, 4095),  # unaligned hidden tail
+    (33, 100),  # small unaligned hidden
+)
+# Resolved from rl_engine.contracts.numerical for op_class="reduction".
+_FWD_TOL = {
+    torch.float32: (1e-4, 1e-4),
+    torch.bfloat16: (0.05, 0.02),
+}
+_GRAD_TOL = {
+    torch.float32: (1e-4, 1e-4),
+    torch.bfloat16: (0.1, 0.02),
+}
+_FP16_TOL = (1e-3, 1e-3)  # optional dtype
+
+
+def _make_inputs(rows: int, hidden: int, seed: int):
+    gen = torch.Generator().manual_seed(seed)
+    x_cpu = torch.randn(rows, hidden, generator=gen)
+    w_cpu = torch.randn(hidden, generator=gen)
+    dy_cpu = torch.randn(rows, hidden, generator=gen)
+    return x_cpu, w_cpu, dy_cpu
+
+
+def _reference_forward(x_cpu: torch.Tensor, w_cpu: torch.Tensor, eps: float = _EPS):
+    """Independent float64 RMSNorm definition."""
+    x_ref = x_cpu.double()
+    w_ref = w_cpu.double()
+    return x_ref * torch.rsqrt(x_ref.square().mean(-1, keepdim=True) + eps) * w_ref
+
+
+def _reference_backward(
+    x_cpu: torch.Tensor,
+    w_cpu: torch.Tensor,
+    dy_cpu: torch.Tensor,
+    eps: float = _EPS,
+):
+    """Independent float64 autograd of the RMSNorm definition."""
+    x_ref = x_cpu.double().requires_grad_()
+    w_ref = w_cpu.double().requires_grad_()
+    y_ref = x_ref * torch.rsqrt(x_ref.square().mean(-1, keepdim=True) + eps) * w_ref
+    return torch.autograd.grad(y_ref, (x_ref, w_ref), dy_cpu.double())
+
+
+def _bits(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.int32 if tensor.dtype == torch.float32 else torch.int16)
+
+
+def _mismatch(lhs: torch.Tensor, rhs: torch.Tensor) -> int:
+    return int((_bits(lhs) != _bits(rhs)).sum().item())
+
+
+def _max_abs_rel(actual: torch.Tensor, expected: torch.Tensor) -> tuple[float, float]:
+    diff = (actual.float() - expected.float()).abs()
+    scale = expected.float().abs().clamp_min(torch.finfo(torch.float32).tiny)
+    return float(diff.max().item()), float((diff / scale).max().item())
+
+
+@pytest.fixture(autouse=True)
+def _require_fused_backward():
+    """Fail loudly instead of silently exercising the portable fallback."""
+    assert ascend_rms._npu_backward_available(), (
+        "rmsnorm_ascend_backward is not compiled in; build the Ascend extension "
+        "with KERNEL_ALIGN_FORCE_ASCEND=1 before running the fused-backward tests"
+    )
+
+
+@pytest.mark.parametrize(("rows", "hidden"), _TARGET_SHAPES)
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_forward_accuracy_matches_float64(rows, hidden, dtype):
+    """forward_accuracy: output vs the independent float64 definition."""
+    atol, rtol = _FWD_TOL[dtype]
+    x_cpu, w_cpu, _ = _make_inputs(rows, hidden, seed=rows * 3 + hidden)
+    x_cpu = x_cpu.to(dtype).float()
+    w_cpu = w_cpu.to(dtype).float()
+    expected = _reference_forward(x_cpu, w_cpu)
+
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    y = RMSNormAscendOp()(x, weight, eps=_EPS)
+
+    actual = y.float().cpu()
+    max_abs, max_rel = _max_abs_rel(actual, expected)
+    assert max_abs <= atol + rtol * float(expected.abs().max()), (max_abs, max_rel)
+    torch.testing.assert_close(actual, expected.float(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize(("rows", "hidden"), _TARGET_SHAPES + _EXTRA_SHAPES)
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+@pytest.mark.parametrize("seed", (0, 1))
+def test_backward_accuracy_matches_float64(rows, hidden, dtype, seed):
+    """gradient_accuracy: dX and dWeight vs the independent float64 VJP."""
+    atol, rtol = _GRAD_TOL[dtype]
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed)
+    # The op consumes dtype-quantized inputs, so the reference must too.
+    x_cpu = x_cpu.to(dtype).float()
+    w_cpu = w_cpu.to(dtype).float()
+    dy_cpu = dy_cpu.to(dtype).float()
+    dx_ref, dw_ref = _reference_backward(x_cpu, w_cpu, dy_cpu)
+
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    dx, dw = _rms_norm_backward(x, weight, rstd, dy)
+
+    torch.testing.assert_close(dx.float().cpu(), dx_ref.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(dw.float().cpu(), dw_ref.float(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_backward_zero_and_large_finite_values(dtype):
+    """Card 02: zero rows and small/large finite values stay accurate."""
+    rows, hidden = 8, 2048
+    atol, rtol = _GRAD_TOL[dtype]
+    gen = torch.Generator().manual_seed(20261206)
+    x_cpu = torch.randn(rows, hidden, generator=gen)
+    x_cpu[0].zero_()
+    x_cpu[1, 0] = 1.0e4
+    x_cpu[1, -1] = -1.0e4
+    x_cpu[2].fill_(1.0e-4)
+    x_cpu[3].fill_(-1.0e4)
+    w_cpu = torch.randn(hidden, generator=gen)
+    dy_cpu = torch.randn(rows, hidden, generator=gen)
+    x_cpu = x_cpu.to(dtype).float()
+    w_cpu = w_cpu.to(dtype).float()
+    dy_cpu = dy_cpu.to(dtype).float()
+    dx_ref, dw_ref = _reference_backward(x_cpu, w_cpu, dy_cpu)
+
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    dx, dw = _rms_norm_backward(x, weight, _fixed_rstd(x.float(), _EPS), dy)
+
+    torch.testing.assert_close(dx.float().cpu(), dx_ref.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(dw.float().cpu(), dw_ref.float(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("hidden", (2048, 256))
+def test_backward_noncontiguous_inputs(hidden):
+    """Card 02: applicable non-contiguous layouts produce the same bits."""
+    rows = 128
+    gen = torch.Generator().manual_seed(77)
+    x_base = torch.randn(rows, hidden * 2, generator=gen).to("npu", torch.bfloat16)
+    dy_base = torch.randn(rows, hidden * 2, generator=gen).to("npu", torch.bfloat16)
+    weight = torch.randn(hidden, generator=gen).to("npu", torch.bfloat16)
+    x = x_base[:, ::2]
+    dy = dy_base[:, ::2]
+    assert not x.is_contiguous() and not dy.is_contiguous()
+
+    dx_nc, dw_nc = _rms_norm_backward(x, weight, _fixed_rstd(x.contiguous().float(), _EPS), dy)
+    dx_c, dw_c = _rms_norm_backward(
+        x.contiguous(), weight, _fixed_rstd(x.contiguous().float(), _EPS), dy.contiguous()
+    )
+    assert _mismatch(dx_nc, dx_c) == 0
+    assert _mismatch(dw_nc, dw_c) == 0
+
+
+@pytest.mark.parametrize("hidden", (2048, 256))
+@pytest.mark.parametrize("eps", (1e-6, 1e-5, 1e-8))
+def test_backward_epsilon_sweep(hidden, eps):
+    """Card 02: the saved rstd must carry the requested eps."""
+    x_cpu, w_cpu, dy_cpu = _make_inputs(83, hidden, seed=hidden + 7)
+    dx_ref, dw_ref = _reference_backward(x_cpu, w_cpu, dy_cpu, eps=eps)
+
+    x = x_cpu.to("npu")
+    weight = w_cpu.to("npu")
+    dy = dy_cpu.to("npu")
+    rstd = _fixed_rstd(x, eps)
+    dx, dw = _rms_norm_backward(x, weight, rstd, dy)
+
+    atol, rtol = _GRAD_TOL[torch.float32]
+    torch.testing.assert_close(dx.cpu(), dx_ref.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(dw.cpu(), dw_ref.float(), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("hidden", (2048, 256))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
+def test_forward_bitwise_invariant_to_batch_layout(hidden, dtype):
+    """forward_invariance: a row's output is layout-independent (raw bits)."""
+    rows = 128
+    x_cpu, w_cpu, _ = _make_inputs(rows, hidden, seed=rows + hidden)
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    op = RMSNormAscendOp()
+
+    y_full = op(x, weight, eps=_EPS)
+    y_slice = op(x[:7].clone(), weight, eps=_EPS)
+    y_single = op(x[13:14].clone(), weight, eps=_EPS)
+    permutation = torch.randperm(rows).to("npu")
+    y_perm = op(x[permutation].clone(), weight, eps=_EPS)
+
+    assert _mismatch(y_full[:7], y_slice) == 0
+    assert _mismatch(y_full[13:14], y_single) == 0
+    assert _mismatch(y_perm[torch.argsort(permutation)], y_full) == 0
+
+
+@pytest.mark.parametrize("hidden", (2048, 256))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
+def test_gradient_bitwise_invariant_to_chunking(hidden, dtype):
+    """gradient_invariance: dX and dWeight across chunk/permutation layouts."""
+    rows = 128
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=rows * 7 + hidden)
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    rstd = _fixed_rstd(x.float(), _EPS)
+
+    dx_full, dw_full = _rms_norm_backward(x, weight, rstd, dy)
+
+    # Chunked calls in a permuted order: every logical row must reproduce the
+    # full-batch dx bit for bit, regardless of which chunk it came from.
+    generator = torch.Generator().manual_seed(rows + hidden)
+    permutation = torch.randperm(rows, generator=generator)
+    offsets = [0, 1, 5, 16, 64, 127, rows]
+    dx_chunked = torch.empty_like(dx_full)
+    for start, end in zip(offsets[:-1], offsets[1:], strict=True):
+        if start == end:
+            continue
+        selection = permutation[start:end].to("npu")
+        dx_chunk, _ = _rms_norm_backward_rows(
+            x[selection].reshape(-1, hidden),
+            weight,
+            rstd[selection],
+            dy[selection].reshape(-1, hidden),
+        )
+        dx_chunked[selection] = dx_chunk
+    assert _mismatch(dx_chunked, dx_full) == 0
+
+    # dgamma keeps the exact fp32 left fold of the per-row contributions in
+    # row order; compare the production fold against that baseline bit for bit.
+    _, rows_fp32 = _rms_norm_backward_rows(x, weight, rstd, dy)
+    acc = torch.zeros((hidden,), device="npu", dtype=torch.float32)
+    for index in range(rows):
+        acc = acc + rows_fp32[index]
+    assert _mismatch(dw_full, acc.to(weight.dtype)) == 0
+
+
+@pytest.mark.parametrize("hidden", (2048, 256))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_gradient_parameter_accumulation_in_global_row_order(dtype, hidden):
+    """gradient_invariance: chunked dWeight matches the full-batch fold."""
+    rows = 128
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=rows * 5 + hidden)
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    _, dw_full = _rms_norm_backward(x, weight, rstd, dy)
+
+    generator = torch.Generator().manual_seed(rows * 3 + hidden)
+    permutation = torch.randperm(rows, generator=generator)
+    contributions = torch.empty((rows, hidden), device="npu", dtype=torch.float32)
+    offsets = [0, 7, 64, rows]
+    for start, end in zip(offsets[:-1], offsets[1:], strict=True):
+        selection = permutation[start:end].to("npu")
+        _, chunk_rows = _rms_norm_backward_rows(
+            x[selection].reshape(-1, hidden),
+            weight,
+            rstd[selection],
+            dy[selection].reshape(-1, hidden),
+        )
+        contributions[selection] = chunk_rows
+
+    acc = torch.zeros((hidden,), device="npu", dtype=torch.float32)
+    for index in range(rows):
+        acc = acc + contributions[index]
+    assert _mismatch(dw_full, acc.to(weight.dtype)) == 0
+
+
+@pytest.mark.parametrize("hidden", (2048, 256))
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16, torch.float16))
+def test_repeated_runs_are_bitwise_identical(hidden, dtype):
+    """Determinism: 100 repeats of forward and backward match on raw bits."""
+    rows = 128
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=11)
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    rstd = _fixed_rstd(x.float(), _EPS)
+    op = RMSNormAscendOp()
+
+    y0 = op(x, weight, eps=_EPS)
+    dx0, dw0 = _rms_norm_backward(x, weight, rstd, dy)
+    for _ in range(99):
+        y = op(x, weight, eps=_EPS)
+        dx, dw = _rms_norm_backward(x, weight, rstd, dy)
+        assert _mismatch(y, y0) == 0
+        assert _mismatch(dx, dx0) == 0
+        assert _mismatch(dw, dw0) == 0
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16))
+def test_backward_dx_cast_is_round_to_nearest_even(dtype):
+    """Card 02 cast: CAST_RINT equals torch's round-to-nearest ``.to(dtype)``.
+
+    With ``x == 0`` the reduction term is exactly zero, so dx collapses to the
+    elementwise ``(dy * w) * rstd`` fp32 product and the only remaining
+    difference is the output cast.
+    """
+    rows, hidden = 19, 256
+    gen = torch.Generator().manual_seed(31)
+    dy_cpu = torch.randn(rows, hidden, generator=gen).to(dtype).float()
+    w_cpu = torch.randn(hidden, generator=gen).to(dtype).float()
+    x_cpu = torch.zeros(rows, hidden)
+
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    dx, _ = _rms_norm_backward(x, weight, _fixed_rstd(x.float(), _EPS), dy)
+    dx_ref = ((dy_cpu * w_cpu) * _fixed_rstd(x_cpu, _EPS).cpu().unsqueeze(-1)).to(dtype)
+
+    assert _mismatch(dx.cpu(), dx_ref) == 0
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_backward_rows_keep_the_portable_baseline(dtype):
+    """The fused rows equal the portable VJP's fp32 row contributions."""
+    rows, hidden = 128, 2048
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=23)
+    x = x_cpu.to("npu", dtype)
+    weight = w_cpu.to("npu", dtype)
+    dy = dy_cpu.to("npu", dtype)
+    rstd = _fixed_rstd(x.float(), _EPS)
+
+    _, fused_rows = _rms_norm_backward_rows(x, weight, rstd, dy)
+
+    original = ascend_rms._npu_backward_available
+    ascend_rms._npu_backward_available = lambda: False
+    try:
+        _, portable_rows = _rms_norm_backward_rows(x, weight, rstd, dy)
+    finally:
+        ascend_rms._npu_backward_available = original
+
+    assert _mismatch(fused_rows, portable_rows) == 0
+
+
+def test_backward_empty_and_invalid_inputs():
+    """Card 02: empty input works; invalid shapes raise explicitly."""
+    hidden = 2048
+    w_cpu = torch.randn(hidden)
+    weight = w_cpu.to("npu")
+    z = torch.zeros(0, hidden, device="npu")
+    rstd = _fixed_rstd(z, _EPS)
+
+    dx, dw = _rms_norm_backward(z, weight, rstd, z)
+    assert dx.shape == (0, hidden)
+    assert dw.shape == (hidden,)
+    assert torch.equal(dw, torch.zeros_like(dw))
+
+    with pytest.raises(RuntimeError):
+        _C_npu_backward(z, weight[:-1], rstd, z)
+
+
+def _C_npu_backward(x, weight, rstd, dy):
+    from rl_engine import _C_npu
+
+    return _C_npu.rmsnorm_ascend_backward(x, weight, rstd, dy)
+
+
+def test_backward_fp16_optional_accuracy():
+    """fp16 is optional in the contract; report it separately, no relaxing."""
+    rows, hidden = 128, 2048
+    atol, rtol = _FP16_TOL
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=41)
+    x_cpu = x_cpu.to(torch.float16).float()
+    w_cpu = w_cpu.to(torch.float16).float()
+    dy_cpu = dy_cpu.to(torch.float16).float()
+    dx_ref, dw_ref = _reference_backward(x_cpu, w_cpu, dy_cpu)
+
+    x = x_cpu.to("npu", torch.float16)
+    weight = w_cpu.to("npu", torch.float16)
+    dy = dy_cpu.to("npu", torch.float16)
+    dx, dw = _rms_norm_backward(x, weight, _fixed_rstd(x.float(), _EPS), dy)
+
+    torch.testing.assert_close(dx.float().cpu(), dx_ref.float(), atol=atol, rtol=rtol)
+    torch.testing.assert_close(dw.float().cpu(), dw_ref.float(), atol=atol, rtol=rtol)
