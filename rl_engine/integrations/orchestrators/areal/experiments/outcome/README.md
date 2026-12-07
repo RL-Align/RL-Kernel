@@ -24,6 +24,8 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `pilot_a.py` | one pilot-a arm (task 18): matched-controls preflight against B0, `run_arm`, then the gate and the matched check of the launched run |
 | `pilot_a_report.py` | pilot-a report: B0 vs B1 curves, time-to-target, step-time breakdown, realized staleness, consistency, task 13's `same_version_ratio_abs_dev` / `stale_ratio_abs_dev` side by side (never subtracted), the partial pilot-decision row |
 | `pilot_summary.py`, `summary_figures.py` | pilot summary (task 19): B0, B1 (pilot a) and B2 (pilot b) of one seed joined into one comparison; the #872 summary table, the protocol's pilot decision and what to confirm next; per-arm matched controls, same-version consistency, B2 preset identity and adherence, step-time breakdown; a draft summary comment and charts |
+| `cost_quality.py`, `cost_quality_stats.py`, `cost_quality_render.py`, `cost_quality_figures.py` | task 21: the full comparison over seeds, paired against B0 (t intervals, censored runs as bounds, failed/cancelled attempts listed), the protocol's success criterion as a verdict, a recommendation per mode, the #872 summary table ([method](../../../../../../docs/integrations/orchestrators/areal/cost_quality_report.md)) |
+| `publication_manifest.py` | task 21: configs, seeds, revisions and logs per run with sha256, revision mismatches within a group, redaction scan |
 
 `run_arm` needs the prototype launcher (`launch`, `run_trainer`, `worker` under
 `rl_engine/integrations/orchestrators/areal/`, hihaluemen/RL-Kernel#1) on the import path
@@ -41,6 +43,13 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.eval_he
     --run-dir "$RUNS/pilot_a-B0-s1" --data "$DATA" --base-model "$QWEN3_8B_BASE" --shard 0/8
 python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.capture "$RUNS/pilot_a-B0-s1"
 python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.report --runs "$RUNS"/* --out "$REPORT"
+```
+
+Full comparison (task 20 runs under one root, optional `comparison.json`):
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.cost_quality \
+    --runs "$ROOT" --out "$REPORT" [--pilot-runs "$RUNS/pilot_a-B0-s1"] [--redact-pattern REGEX]
 ```
 
 ## Definitions
