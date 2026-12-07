@@ -1461,3 +1461,64 @@ def test_hybrid_qwen36_multi_attention_groups_selects_full_attention_over_gdn():
         run_vllm_ordinary_moe_decode_baseline(
             llm_gdn_only, cfg, [(1, 4, 7)], sampling_params_factory=_make_dict_params
         )
+
+
+def test_plan_aware_verification_allows_ffn_r_with_production_attention_and_logp(monkeypatch):
+    monkeypatch.setattr(vllm_moe, "_require_ffn_accelerator", lambda _: "npu")
+    monkeypatch.setattr(vllm_moe, "_vllm_moe_parallel_world_sizes", lambda: (1, 1))
+
+    class _MiniMoe:
+        def __init__(self) -> None:
+            self.top_k = 2
+            self.renormalize = True
+            self.scoring_func = "softmax"
+            self.gate = SimpleNamespace(weight=torch.ones(4, 8, dtype=torch.bfloat16) * 0.1)
+            self.experts = SimpleNamespace(
+                w13_weight=torch.ones(4, 12, 8, dtype=torch.bfloat16) * 0.1,
+                w2_weight=torch.ones(4, 8, 6, dtype=torch.bfloat16) * 0.1,
+            )
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            raise AssertionError("native MoE forward must not run on FFN=R")
+
+    # Matches Task 38's A3 real-model validation plan: FFN=R, Attention=P, LogP=P.
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    integration = VllmIntegration(plan, rl_kernel_operators={})
+    moe_op = VllmAscendMoEOperator(gemm_factory=_FakeDetGemm, swiglu_factory=_FakeSwiGLU)
+    patch_qwen_moe_ffn(integration, moe_classes=(_MiniMoe,), moe_operator=moe_op)
+
+    moe_block = _MiniMoe()
+    fake_model = SimpleNamespace(modules=lambda: [moe_block])
+    cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B-4L", max_new_tokens=2, block_size=4)
+
+    def step_fn(phase: str, step_idx: int, step_inputs):
+        seq_len = len(step_inputs[0]) if phase == "prefill" else 3
+        _ = moe_block.forward(torch.ones(len(step_inputs[0]), 8, dtype=torch.bfloat16))
+        kv = PagedKVStepState(
+            phase=phase,
+            block_tables=torch.tensor([[0]], dtype=torch.int32),
+            actual_seq_lens=(seq_len,),
+            query_lens=(len(step_inputs[0]),),
+            cache_positions=(seq_len - 1,),
+            block_size=4,
+            num_blocks=2,
+            request_ids=("req-0",),
+        )
+        return DecodeStepOutput((5 + step_idx,), (-0.25,), kv)
+
+    report = run_ordinary_moe_decode_baseline(
+        cfg,
+        [(1, 2)],
+        step_fn,
+        integration=integration,
+        model=fake_model,
+    )
+    routing = report.operator_routing
+    assert routing["ffn"]["requested"] == "rl_kernel"
+    assert routing["ffn"]["actual"] == vllm_moe.ASCEND_MOE_BACKEND_ID
+    assert routing["ffn"]["call_count"] == 2
+    assert routing["ffn"]["router_backend"] == "fp32_fixed_tree_stable_topk"
+    assert routing["ffn"]["router_runtime_value_checks"] is False
+    assert routing["attention"]["requested"] == "production"
+    assert routing["logp"]["requested"] == "production"
+    assert "operator_routing" in report.to_dict()
