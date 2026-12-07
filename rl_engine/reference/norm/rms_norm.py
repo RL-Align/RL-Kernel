@@ -97,6 +97,12 @@ def shape_invariant_rstd(x_f: torch.Tensor, eps: float) -> torch.Tensor:
     result is bitwise identical for every layout on every device.
     """
     hidden = x_f.shape[-1]
+    if x_f.numel() == 0:
+        # No rows: keep the empty lead shape instead of asking reshape to
+        # infer a -1 dimension from zero elements (ambiguous for M=0).
+        return torch.rsqrt(
+            torch.zeros(x_f.shape[:-1], device=x_f.device, dtype=x_f.dtype) + float(eps)
+        )
     if hidden % 32 != 0:
         var = x_f.pow(2).mean(dim=-1)
         return torch.rsqrt(var + float(eps))
