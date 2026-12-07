@@ -33,6 +33,8 @@ TOKENS = 4096
 SEQLENS = (3072, 1024)
 HIDDEN = 7168
 TP = 8
+CONV_K = 4  # linear_attn_config.short_conv_kernel_size
+NORM_EPS = 1e-5  # text_config.rms_norm_eps
 
 
 def _gen(seed: int) -> torch.Generator:
@@ -249,6 +251,48 @@ def cases(rb: Any) -> list[dict[str, Any]]:
                  native=lambda: native_kda(q, k, v, beta_logits, decay, a_log, dt_bias, **kw),
                  strict=lambda: strict_kda(q, k, v, beta_logits, decay, a_log, dt_bias, **kw),
                  leaves=[q, k, v])  # fmt: skip
+        )
+
+    # KDA short conv (one of q / k / v per call) and gated output norm (item 39, ARITH v2) -----
+    try:
+        from miles_plugins.models.linear_attn import causal_short_conv as native_conv
+        from miles_plugins.models.linear_attn import short_conv_backend
+
+        conv_backend = short_conv_backend()
+        conv_impl = f"miles_plugins.models.linear_attn.causal_short_conv (fla, {conv_backend})"
+    except Exception as exc:  # pragma: no cover - outside the image
+        native_conv = None
+        SKIPPED.append({"op": "kda_conv", "reason": f"native import: {type(exc).__name__}: {exc}"})
+    if hasattr(strict_ops, "make_causal_short_conv") and native_conv is not None:
+        channels = heads * dim
+        xc = rnd(1, TOKENS, channels).requires_grad_()
+        wc = (torch.randn(channels, CONV_K, device="cuda", generator=g) * 0.5).requires_grad_()
+        strict_conv = strict_ops.make_causal_short_conv("cuda", rb)
+        out.append(
+            dict(op="kda_conv", case=f"{channels}ch_k{CONV_K}", shape=[TOKENS, channels, CONV_K],
+                 native_impl=conv_impl, strict_impl="k31-kda-short-conv-v1",
+                 native=lambda: native_conv(xc, wc, "silu", conv_backend, cu, None),
+                 strict=lambda: strict_conv(xc, wc, "silu", None, cu, None),
+                 leaves=[xc, wc])  # fmt: skip
+        )
+    try:
+        from fla.modules.fused_norm_gate import rms_norm_gated as native_norm_gated
+
+        norm_impl = "fla.modules.fused_norm_gate.rms_norm_gated (sigmoid)"
+    except Exception as exc:  # pragma: no cover
+        native_norm_gated = None
+        SKIPPED.append({"op": "kda_norm", "reason": f"native import: {type(exc).__name__}: {exc}"})
+    if hasattr(strict_ops, "make_rms_norm_gated") and native_norm_gated is not None:
+        xn = rnd(TOKENS * heads, dim).requires_grad_()
+        gn = rnd(TOKENS * heads, dim).requires_grad_()
+        wn = (1 + 0.1 * torch.randn(dim, device="cuda", generator=g)).requires_grad_()
+        strict_norm = strict_ops.make_rms_norm_gated("cuda", rb)
+        out.append(
+            dict(op="kda_norm", case=f"{heads}h_x_{dim}", shape=[TOKENS * heads, dim],
+                 native_impl=norm_impl, strict_impl="rmsnorm-gated-sigmoid-cuda-v1",
+                 native=lambda: native_norm_gated(xn, gn, wn, None, "sigmoid", eps=NORM_EPS),
+                 strict=lambda: strict_norm(xn, gn, wn, None, "sigmoid", eps=NORM_EPS),
+                 leaves=[xn, gn, wn])  # fmt: skip
         )
     return out
 
