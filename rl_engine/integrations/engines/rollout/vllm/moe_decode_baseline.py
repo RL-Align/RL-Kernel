@@ -36,6 +36,7 @@ from rl_engine.integrations.engines.rollout.vllm.moe import (
     STRICT_PROJECTION_MARKER,
     assert_qwen_moe_rollout_hooks_active,
 )
+from rl_engine.runtime.plan import Implementation
 
 BASELINE_SCHEMA_VERSION = "ascend-ordinary-moe-decode-baseline-v1"
 _SUPPORTED_GRAPH_MODES = frozenset({"eager", "acl_graph_static_pad"})
@@ -237,6 +238,7 @@ class OrdinaryMoEDecodeBaselineReport:
     performance: BaselinePerformanceRecord
     projection_counts: Mapping[str, int] = field(default_factory=dict)
     hook_summary: Mapping[str, Any] = field(default_factory=dict)
+    operator_routing: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     request_ids: tuple[str, ...] = ()
     worker_request_ids: tuple[str, ...] = ()
     kv_cache_group_id: int | None = None
@@ -257,6 +259,7 @@ class OrdinaryMoEDecodeBaselineReport:
             "performance": self.performance.to_dict(),
             "projection_counts": dict(self.projection_counts),
             "hook_summary": dict(self.hook_summary),
+            "operator_routing": {k: dict(v) for k, v in self.operator_routing.items()},
         }
 
 
@@ -788,6 +791,73 @@ def _worker_npu_device_hooks() -> tuple[
     )
 
 
+def _verify_integration_and_projections(
+    *,
+    integration: VllmIntegration | None,
+    model: Any | None,
+    projection_counter: ProjectionExecutionCounter | None,
+) -> tuple[dict[str, Any], dict[str, int], dict[str, dict[str, Any]]]:
+    """Verify hooks and projection counts according to the active IntegrationPlan."""
+
+    hook_summary: dict[str, Any] = {}
+    operator_routing: dict[str, dict[str, Any]] = {}
+    require_attn_proj = True
+    require_lm_head = True
+
+    if integration is not None:
+        plan = integration.plan
+        require_moe_ffn = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
+        require_attn_proj = (
+            plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+        )
+        require_lm_head = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
+        hook_summary = assert_qwen_moe_rollout_hooks_active(
+            integration,
+            model=model,
+            require_moe_ffn=require_moe_ffn,
+            require_attention_projections=require_attn_proj,
+            require_lm_head=require_lm_head,
+        )
+        readback = integration.readback()
+        operators_rb = readback.get("operators", {})
+        for mod in ("ffn", "attention", "logp"):
+            req_impl = plan.implementation_for(mod, "rollout").value
+            entry = operators_rb.get(mod)
+            if isinstance(entry, Mapping):
+                prov = entry.get("provenance", {})
+                exec_prov = prov.get("execution", {}) if isinstance(prov, Mapping) else {}
+                row: dict[str, Any] = {
+                    "requested": req_impl,
+                    "actual": entry.get("backend_id"),
+                    "call_count": int(entry.get("call_count", 0)),
+                }
+                if mod == "ffn" and isinstance(exec_prov, Mapping):
+                    for key in (
+                        "router_backend",
+                        "router_runtime_value_checks",
+                        "router_cross_platform_exact_declared",
+                        "combine_order",
+                    ):
+                        if key in exec_prov:
+                            row[key] = exec_prov[key]
+                operator_routing[mod] = row
+            else:
+                operator_routing[mod] = {
+                    "requested": req_impl,
+                    "actual": None,
+                    "call_count": 0,
+                }
+
+    projection_counts: dict[str, int] = {}
+    if projection_counter is not None:
+        projection_counts = projection_counter.assert_executed(
+            require_qkv=require_attn_proj,
+            require_o_proj=require_attn_proj,
+            require_lm_head=require_lm_head,
+        )
+    return hook_summary, projection_counts, operator_routing
+
+
 def run_ordinary_moe_decode_baseline(
     config: OrdinaryMoEDecodeConfig,
     prompt_token_ids: Sequence[Sequence[int]],
@@ -909,13 +979,11 @@ def run_ordinary_moe_decode_baseline(
         )
         current_inputs = tuple(next_inputs)
 
-    hook_summary: dict[str, Any] = {}
-    if integration is not None:
-        hook_summary = assert_qwen_moe_rollout_hooks_active(integration, model=model)
-
-    projection_counts: dict[str, int] = {}
-    if projection_counter is not None:
-        projection_counts = projection_counter.assert_executed()
+    hook_summary, projection_counts, operator_routing = _verify_integration_and_projections(
+        integration=integration,
+        model=model,
+        projection_counter=projection_counter,
+    )
 
     peak_mem, mem_source, device_verified = active_probe()
 
@@ -955,6 +1023,7 @@ def run_ordinary_moe_decode_baseline(
         performance=perf,
         projection_counts=projection_counts,
         hook_summary=hook_summary,
+        operator_routing=operator_routing,
         request_ids=tracked_request_ids,
         worker_request_ids=tracked_request_ids,
         kv_cache_group_id=records[0].kv_cache_group_id if records else None,
@@ -2696,13 +2765,11 @@ def run_vllm_ordinary_moe_decode_baseline(
             )
         )
 
-    hook_summary: dict[str, Any] = {}
-    if integration is not None:
-        hook_summary = assert_qwen_moe_rollout_hooks_active(integration, model=model)
-
-    projection_counts: dict[str, int] = {}
-    if projection_counter is not None:
-        projection_counts = projection_counter.assert_executed()
+    hook_summary, projection_counts, operator_routing = _verify_integration_and_projections(
+        integration=integration,
+        model=model,
+        projection_counter=projection_counter,
+    )
 
     worker_mem = _deserialize_worker_memory(worker_result.get("memory"))
     if memory_probe is not None:
@@ -2760,6 +2827,7 @@ def run_vllm_ordinary_moe_decode_baseline(
         performance=perf,
         projection_counts=projection_counts,
         hook_summary=hook_summary,
+        operator_routing=operator_routing,
         request_ids=expected_external_ids,
         worker_request_ids=expected_worker_ids,
         kv_cache_group_id=verified_group_id,
