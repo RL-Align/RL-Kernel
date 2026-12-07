@@ -163,17 +163,24 @@ def native_bf16(hidden, weight, target, **_):
         return torch.log_softmax(z.float(), -1).gather(1, target[:, None]).squeeze(1)
 
 
-def fp64_vjp(hidden, weight, target, upstream, *, preserve_bf16_stores=True):
-    """FP64 projection/normalization around the model's explicit BF16 stores."""
-    h = hidden.detach().double().requires_grad_()
-    w = weight.detach().double().requires_grad_()
-    logits = h @ w.T
+def fp64_vjp(hidden, weight, target, upstream, *, preserve_bf16_stores=True, vocab_chunk=8192):
+    """Keep the full log-odds reduction, but only promote one weight slice at a time."""
+    if vocab_chunk <= 0:
+        raise ValueError("vocab_chunk must be positive")
+    h = hidden.detach().double()
+    w = weight.detach()
+    # Only three rows at full Muse shape. Keeping their scores together preserves
+    # the dense normalization and the autograd VJP through all five BF16 stores.
+    logits = h.new_empty((h.size(0), w.size(0)))
+    for start in range(0, w.size(0), vocab_chunk):
+        cols = slice(start, start + vocab_chunk)
+        torch.mm(h, w[cols].double().T, out=logits[:, cols])
+    logits.requires_grad_()
     if preserve_bf16_stores:
-        logits = logits.to(torch.bfloat16)
-        logits = logits * MULTIPLIER
-        logits = logits / CAP
-        logits = torch.tanh(logits)
-        z = (logits * CAP).double()
+        projected = logits.to(torch.bfloat16)
+        scaled = projected * MULTIPLIER
+        normalized = scaled / CAP
+        z = (torch.tanh(normalized) * CAP).double()
     else:
         z = CAP * torch.tanh((logits * MULTIPLIER) / CAP)
     target_col = target[:, None]
@@ -185,7 +192,16 @@ def fp64_vjp(hidden, weight, target, upstream, *, preserve_bf16_stores=True):
         others = z.scatter(1, target_col, float("-inf"))
         log_odds = torch.logsumexp(others, dim=-1) - selected
         out = -torch.logaddexp(torch.zeros_like(log_odds), log_odds)
-    dh, dw = torch.autograd.grad(out, (h, w), upstream.double())
+    (dlogits,) = torch.autograd.grad(out, logits, upstream.double())
+
+    # For logits = h @ w.T, each vocabulary slice owns its dW rows and contributes to dH.
+    dh = torch.zeros_like(h)
+    dw = h.new_empty(w.shape)
+    for start in range(0, w.size(0), vocab_chunk):
+        cols = slice(start, start + vocab_chunk)
+        grad = dlogits[:, cols]
+        dh.addmm_(grad, w[cols].double())
+        torch.mm(grad.T, h, out=dw[cols])
     return out.detach(), dh, dw
 
 
@@ -560,18 +576,20 @@ def run(args, report):
     check_platform(args.profile, available, torch.version.hip, capability)
     import triton
 
-    from rl_engine.backends.cuda.logprob.softcap_linear_logp import (
-        CudaSoftcapLinearLogpOp,
-        _reject_fast_math,
-    )
     from rl_engine.backends.shared.triton.logprob.softcap_linear_logp import (
         TritonSoftcapLinearLogpOp,
     )
 
-    _reject_fast_math()
+    require(
+        os.getenv("KERNEL_ALIGN_USE_FAST_MATH", "").strip().lower()
+        not in {"1", "true", "yes", "on"},
+        "strict softcap validation requires KERNEL_ALIGN_USE_FAST_MATH disabled",
+    )
     torch.backends.cuda.matmul.allow_tf32 = False
     ops = {"triton": TritonSoftcapLinearLogpOp()}
     if args.profile == "h100":
+        from rl_engine.backends.cuda.logprob.softcap_linear_logp import CudaSoftcapLinearLogpOp
+
         ops["cuda"] = CudaSoftcapLinearLogpOp()
     report["environment"] = {
         **report["environment"],

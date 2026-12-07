@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import gc
 import json
+import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tools.validation.operators.check_lm_head_softcap_logprob import (
+    CAP,
+    MULTIPLIER,
     check_platform,
     error_metrics,
     fp64_vjp,
@@ -201,6 +206,59 @@ def test_metrics_detect_error_and_nonfinite():
         error_metrics(torch.full((3,), float("nan")), expected)
 
 
+def _dense_fp64_vjp(hidden, weight, target, upstream, preserve_bf16_stores):
+    h = hidden.detach().double().requires_grad_()
+    w = weight.detach().double().requires_grad_()
+    projected = h @ w.T
+    if preserve_bf16_stores:
+        projected = projected.bfloat16()
+    scores = (CAP * torch.tanh((projected * MULTIPLIER) / CAP)).double()
+    selected = scores.gather(1, target[:, None]).squeeze(1)
+    if scores.size(1) == 1:
+        out = selected * 0
+    else:
+        others = scores.scatter(1, target[:, None], float("-inf"))
+        odds = torch.logsumexp(others, dim=1) - selected
+        out = -torch.logaddexp(torch.zeros_like(odds), odds)
+    return out.detach(), *torch.autograd.grad(out, (h, w), upstream.double())
+
+
+@pytest.mark.parametrize("preserve_bf16_stores", [True, False])
+@pytest.mark.parametrize("vocab,chunk", [(1, 4), (11, 1), (11, 4), (11, 16)])
+def test_chunked_fp64_vjp_matches_dense(vocab, chunk, preserve_bf16_stores):
+    rng = torch.Generator().manual_seed(937)
+    h = torch.randn(3, 7, generator=rng, dtype=torch.bfloat16)
+    w = torch.randn(7, vocab, generator=rng, dtype=torch.bfloat16).T
+    target = torch.tensor([0, vocab // 2, vocab - 1])
+    upstream = torch.tensor([-0.75, 0.25, 1.0])
+    actual = fp64_vjp(
+        h, w, target, upstream, preserve_bf16_stores=preserve_bf16_stores, vocab_chunk=chunk
+    )
+    expected = _dense_fp64_vjp(h, w, target, upstream, preserve_bf16_stores)
+    for got, want in zip(actual, expected, strict=True):
+        assert got.dtype == torch.float64
+        torch.testing.assert_close(got, want, atol=1e-12, rtol=1e-12)
+
+
+def test_fp64_oracle_bounds_weight_promotions():
+    h = torch.ones(3, 7, dtype=torch.bfloat16)
+    w = torch.ones(13, 7, dtype=torch.bfloat16)
+    rows_promoted = []
+
+    class TrackWeightCasts(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if func == torch.ops.aten._to_copy.default and kwargs.get("dtype") == torch.float64:
+                source = args[0]
+                if source.untyped_storage().data_ptr() == w.untyped_storage().data_ptr():
+                    rows_promoted.append(source.size(0))
+            return func(*args, **kwargs)
+
+    with TrackWeightCasts():
+        fp64_vjp(h, w, torch.tensor([0, 6, 12]), torch.ones(3), vocab_chunk=4)
+    assert rows_promoted and max(rows_promoted) <= 4
+
+
 def test_model_semantic_and_unrounded_oracles_are_distinct():
     h = torch.tensor([[20.0]], dtype=torch.bfloat16)
     w = torch.tensor([[14.0], [15.0], [16.0]], dtype=torch.bfloat16)
@@ -210,6 +268,39 @@ def test_model_semantic_and_unrounded_oracles_are_distinct():
     assert (semantic[0] - mathematical[0]).abs().max() > 1e-3
     assert not torch.equal(semantic[1], mathematical[1])
     assert all(torch.isfinite(x).all() for x in (*semantic, *mathematical))
+
+
+def test_a100_runner_loads_triton_without_importing_sm90(tmp_path, monkeypatch):
+    from tools.validation.operators import check_lm_head_softcap_logprob as runner
+
+    monkeypatch.setitem(sys.modules, "rl_engine.backends.cuda.logprob.softcap_linear_logp", None)
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="test"))
+    monkeypatch.setitem(
+        sys.modules,
+        "rl_engine.backends.shared.triton.logprob.softcap_linear_logp",
+        SimpleNamespace(TritonSoftcapLinearLogpOp=object),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "A100")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(total_memory=40 << 30)
+    )
+    monkeypatch.setattr(torch.backends.cuda, "matmul", SimpleNamespace(allow_tf32=False))
+    monkeypatch.setattr(runner, "source_identity", lambda: {})
+    monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
+
+    def stop_at_pytest(command, **kwargs):
+        assert command[1:3] == ["-m", "pytest"]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner.subprocess, "run", stop_at_pytest)
+    output = tmp_path / "a100"
+    assert runner.main(["--profile", "a100", "--output", str(output)]) == 130
+    report = json.loads((output / "report.json").read_text())
+    assert report["stage"] == "pytest" and "extension" not in report["environment"]
 
 
 def test_cli_records_failed_preflight_without_gpu(tmp_path, monkeypatch):

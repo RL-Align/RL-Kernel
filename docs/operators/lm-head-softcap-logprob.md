@@ -72,8 +72,15 @@ For 128 positions, median forward plus backward took 14.965 ms on CUDA,
 11.926 ms on Triton and 6.138 ms on native BF16 (2.44× and 1.94× the native
 latency, respectively).
 Forward peak allocation above the live inputs was 2.31 MiB on CUDA,
-2.31 MiB on Triton and 295.97 MiB on native BF16. SM80 Triton and ROCm
-remain unverified.
+2.31 MiB on Triton and 295.97 MiB on native BF16.
+
+On one NVIDIA A100 PCIe 40GB (SM80), the Triton profile completed the full
+Muse shape check with the chunked FP64 reference. Of the operator tests,
+114 passed and 28 SM90-only cases were skipped. The forward maximum absolute
+error was 7.39e-6. The normalized gradient errors were 0.001670 for hidden
+states and 0.001678 for weights. At 128 positions, median forward plus
+backward took 18.512 ms on Triton and 9.913 ms on native BF16. ROCm remains
+unverified.
 
 ## Reproduce
 
@@ -89,8 +96,7 @@ bash tools/validation/operators/run_lm_head_softcap_logprob.sh a100 artifacts/lm
 ```
 
 Use Linux with CUDA-enabled PyTorch and its matching Triton package.
-Building the SM90 extension requires `nvcc`. The full-vocabulary FP64
-gradient check has run on an 80 GB card. Use a fresh results directory.
+Building the SM90 extension requires `nvcc`. Use a fresh results directory.
 The script writes `report.md`, `report.json`, pytest results and GPU traces.
 The JSON includes individual timing samples, peak allocations and the
 tested source digest.
