@@ -120,8 +120,36 @@ CUDA (same files, skipped without a GPU and the compiled extension): per-width C
 padded byte-equality of `y` and `dx`; `dw` run-to-run and padding invariance; SM90 gather equal to
 `F.embedding` at `[163840, 7168]`.
 
-GPU results (H100) and the benchmark tables are to be added to
-`docs/assets/validation/kimi-k31-embedding-norm/summary.md`.
+### Results on RTX PRO 5000 72GB Blackwell (sm_120, CUDA 12.8)
+
+Tests: 67 passed, 1 skipped (`test_sm90_kernel_is_byte_equal_to_gather_at_k31_shape`, Hopper
+only). The existing `tests/ops/norm/test_rms_norm.py::test_registry_dispatches_rms_norm` fails on
+the base branch independently of this item: the CUDA priority map registers only the PyTorch
+native `rms_norm` backend.
+
+Benchmark (`benchmarks/benchmark_kimi_k31_embedding_norm.py`, 4096 rows per site, same BF16
+inputs for every arm; full tables in
+`docs/assets/validation/kimi-k31-embedding-norm/summary.md`):
+
+| site | native trainer vs rollout | strict trainer vs rollout (either order) | native trainer decode vs prefill | strict decode vs prefill |
+| --- | --- | --- | --- | --- |
+| hidden 7168 | 25.80 % elements, 100 % rows, 1 ulp | 0 | 0.2 % rows, up to 2 ulp | 0 |
+| q_a 1536 | 25.73 %, 100 %, 1 ulp | 0 | 0 % rows (max 1 ulp) | 0 |
+| kv_a 512 | 25.90 %, 100 %, 1 ulp | 0 | 0 % rows (max 1 ulp) | 0 |
+| routed_expert 3584 | 25.80 %, 100 %, 1 ulp | 0 | 0 % rows (max 1 ulp) | 0 |
+
+- Every row differs between the native trainer (NeMo order) and the native rollout (SGLang order),
+  even though each element is off by at most one ulp.
+- The native trainer formula is itself not batch-invariant on the GPU: `torch.mean` picks a
+  shape-dependent reduction, so the same token changes by up to 2 ulp between decode and prefill
+  at the hidden width. The strict path is byte-identical across layouts.
+- The rollout arm here emulates SGLang's FP32-epilogue order in PyTorch (`sgl_kernel` was not
+  installed); a run with the real kernel is still to be done.
+- Forward latency: strict is ~2x faster than the native PyTorch formula at decode sizes and up to
+  ~7x at 16K tokens (hidden width), since it is one kernel instead of several elementwise ops.
+  With a trainable weight, the deterministic FP32 dW row fold makes forward+backward slower than
+  native for narrow widths at 16K tokens (512: 2.6 ms vs 0.6 ms); with a frozen weight (LoRA)
+  that fold is not run (`fwd_dx` column).
 
 ## Open items
 
