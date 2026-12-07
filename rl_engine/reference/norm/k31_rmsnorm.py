@@ -4,10 +4,13 @@
 """Bit-exact PyTorch golden of the ``k31-rmsnorm-v1`` CUDA kernel (csrc/cuda/norm/k31_rmsnorm.cu).
 
 The kernel's FP32 reduction order depends only on the row width H, and it uses only correctly
-rounded operations (``__fadd_rn``, ``__fmul_rn``, ``__fsqrt_rn``, ``__fdiv_rn``). Elementwise FP32
-tensor ops in PyTorch are correctly rounded as well, so replaying the same operations in the same
-order reproduces the kernel's bytes on CPU or GPU. This file is that replay; it is deliberately
-written step by step and is not fast.
+rounded operations (``__fadd_rn``, ``__fmul_rn``, ``__fsqrt_rn``, ``__fdiv_rn``). FP32 add and
+multiply in PyTorch are correctly rounded on every backend, so the reductions and elementwise
+products are replayed in FP32. ``torch.sqrt`` on FP32 is not (the x86 CPU kernel is off by one ulp
+on some inputs), so the per-row scalar steps (``/ H``, ``+ eps``, ``sqrt``, ``1 / s``) are computed
+in FP64 and rounded once to FP32: for these operations FP64 has more than 2p + 2 bits, so the
+double rounding equals the correctly rounded FP32 result. This file is that replay; it is
+deliberately written step by step and is not fast.
 """
 
 from __future__ import annotations
@@ -72,16 +75,24 @@ def tree_sum(values: Tensor) -> Tensor:
     return total
 
 
-def _f32(value: float, like: Tensor) -> Tensor:
-    return torch.tensor(value, dtype=torch.float32, device=like.device)
+def _rn(value: Tensor) -> Tensor:
+    """Round an FP64 result of one correctly rounded FP64 op to FP32."""
+    return value.to(torch.float32)
+
+
+def _div_rn(a: Tensor, b: float) -> Tensor:
+    """Correctly rounded FP32 ``a / b`` (``__fdiv_rn``) for FP32 ``a`` and an FP32-exact ``b``."""
+    return _rn(a.double() / b)
 
 
 def rstd(x: Tensor, eps: float) -> Tensor:
     """``1 / sqrt(sum(x^2) / H + eps)`` per row of BF16 ``x [R, H]``, FP32 ``[R]``."""
     x32 = x.float()
     total = tree_sum(x32 * x32)
-    var = total / _f32(float(x.shape[-1]), x) + _f32(eps, x)
-    return _f32(1.0, x) / torch.sqrt(var)
+    eps32 = float(torch.tensor(eps, dtype=torch.float32))  # the kernel's (float)eps
+    var = _rn(_div_rn(total, float(x.shape[-1])).double() + eps32)  # __fadd_rn
+    root = _rn(var.double().sqrt())  # __fsqrt_rn
+    return _rn(1.0 / root.double())  # __fdiv_rn(1, root)
 
 
 def forward(
@@ -106,7 +117,7 @@ def backward_dx(
     """``dx`` byte-equal to ``k31_rmsnorm_backward_dx``."""
     g = _g(dy, weight, round_then_weight)
     xh = x.float() * r.unsqueeze(-1)
-    c = tree_sum(g * xh) / _f32(float(x.shape[-1]), x)
+    c = _div_rn(tree_sum(g * xh), float(x.shape[-1]))
     return ((g - xh * c.unsqueeze(-1)) * r.unsqueeze(-1)).to(torch.bfloat16)
 
 
