@@ -155,6 +155,12 @@ Tests (`tests/contracts/operators/test_embedding_norm_contract.py`,
   (including ids repeated 600 times and the `[163840, 7168]` table), SM90 gather equal to
   `F.embedding` at the K3.1 shape (Hopper only).
 
+### Results on NVIDIA H200 (sm_90, CUDA 13.0, torch cu130)
+
+Built with `KERNEL_ALIGN_FORCE_SM90=1`. Tests: 154 passed, 0 skipped, including the SM90 gather
+byte-equal to `F.embedding` at `[163840, 7168]` and `k31-rmsnorm-v1` byte-equal to its golden. The
+GPU was shared with a running inference service, so no performance numbers were taken on it.
+
 ### Results on RTX PRO 5000 72GB Blackwell (sm_120, CUDA 12.8, torch cu128)
 
 Tests: 153 passed, 1 skipped (the Hopper-only SM90 gather). The pre-existing
