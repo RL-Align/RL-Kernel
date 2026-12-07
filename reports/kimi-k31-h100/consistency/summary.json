@@ -1,0 +1,116 @@
+{
+  "scope": "projection-only CUDA SGD and local tensor copy; no model or RL loop",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "torch": "2.8.0+cu129",
+  "cuda": "12.9",
+  "triton": "3.4.0",
+  "seed": 924,
+  "dtype": "bfloat16",
+  "base_revision": "8990c226ddc7a0d906a0defd41d5bd9566f8fd05",
+  "shape": [
+    16,
+    128,
+    4096
+  ],
+  "rank": 8,
+  "train_rows": 16,
+  "rollout_rows_per_call": [
+    5,
+    5,
+    5,
+    1
+  ],
+  "strict": {
+    "schema": "kimi-k31.multiupdate-report.v1",
+    "run_id": "h100-projection",
+    "updates": 3,
+    "rollouts": [
+      {
+        "tokens": 16,
+        "mismatched_tokens": 0,
+        "mean_abs_diff": 0.0,
+        "max_abs_diff": 0.0,
+        "first_mismatch": null,
+        "step": 0,
+        "policy_digest": "fa43239bcee7b97ca62f007cc68487560a39e19f74f3dde7486db3f98df8e471"
+      },
+      {
+        "tokens": 16,
+        "mismatched_tokens": 0,
+        "mean_abs_diff": 0.0,
+        "max_abs_diff": 0.0,
+        "first_mismatch": null,
+        "step": 1,
+        "policy_digest": "e26b6367f5eea1bb6b2c201d7b4f301b94eba4afc199b2a5d1ab33fee88abf74"
+      },
+      {
+        "tokens": 16,
+        "mismatched_tokens": 0,
+        "mean_abs_diff": 0.0,
+        "max_abs_diff": 0.0,
+        "first_mismatch": null,
+        "step": 2,
+        "policy_digest": "9084e9b240ed08559813dd5b87334f4671f8f17f293460510c0c3578dd0b921c"
+      },
+      {
+        "tokens": 16,
+        "mismatched_tokens": 0,
+        "mean_abs_diff": 0.0,
+        "max_abs_diff": 0.0,
+        "first_mismatch": null,
+        "step": 3,
+        "policy_digest": "9160ba07f0a43d015ad439db66e8c40b3417fae1d7e6463e22130a3f955111e9"
+      }
+    ],
+    "tokens": 64,
+    "mismatched_tokens": 0,
+    "pass": true,
+    "scope": "provided token captures and policy-update evidence"
+  },
+  "native_vs_strict": [
+    {
+      "tokens": 16,
+      "mismatched_tokens": 16,
+      "mean_abs_diff": 0.0009199678897857666,
+      "max_abs_diff": 0.00200653076171875,
+      "first_mismatch": [
+        "projection",
+        0,
+        3924
+      ]
+    },
+    {
+      "tokens": 16,
+      "mismatched_tokens": 16,
+      "mean_abs_diff": 0.001561284065246582,
+      "max_abs_diff": 0.0049877166748046875,
+      "first_mismatch": [
+        "projection",
+        0,
+        3924
+      ]
+    },
+    {
+      "tokens": 16,
+      "mismatched_tokens": 16,
+      "mean_abs_diff": 0.0016203820705413818,
+      "max_abs_diff": 0.004048824310302734,
+      "first_mismatch": [
+        "projection",
+        0,
+        3924
+      ]
+    },
+    {
+      "tokens": 16,
+      "mismatched_tokens": 16,
+      "mean_abs_diff": 0.0016596317291259766,
+      "max_abs_diff": 0.003459453582763672,
+      "first_mismatch": [
+        "projection",
+        0,
+        3924
+      ]
+    }
+  ]
+}
