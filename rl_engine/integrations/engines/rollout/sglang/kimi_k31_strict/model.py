@@ -50,7 +50,13 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "kda": ("kda_recurrent_fwd",),
     "situ_glu": ("situ_glu_fwd",),
     "router_top16": ("k31_gate_gemm", "k31_router_topk"),
+    "attn_res": ("attn_res_fwd",),
+    "rmsnorm": ("rmsnorm_forward",),
+    "dsa_topk": ("stable_topk_per_row_out",),
+    "logp": ("deterministic_logp_tile_stats",),
 }
+#: backends that run an ``rl_engine._C`` kernel (``golden`` / ``reference`` are PyTorch)
+EXTENSION_BACKENDS = ("cuda", "canonical")
 
 
 def check_extension(seams: dict[str, str]) -> dict[str, Any]:
@@ -64,7 +70,7 @@ def check_extension(seams: dict[str, str]) -> dict[str, Any]:
 
     missing = []
     for seam, backend in seams.items():
-        if backend == "cuda":
+        if backend in EXTENSION_BACKENDS:
             missing += [s for s in REQUIRED_SYMBOLS[seam] if not hasattr(_C, s)]
     if missing:
         raise RuntimeError(f"rl_engine._C ({ext['path']}) lacks {missing}; rebuild it")
@@ -101,6 +107,14 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             os.environ.get(rollout_env.SGLANG_CAPTURE_DIR), rollout_env.capture_limit()
         )
         self.rlk_ctx = SeamContext(self.rlk_mode, backends, ledger, capture)
+        from . import contract_seams
+
+        # AttnRes / DSA top-k / logp hook SGLang classes; they act for this model only
+        contract_seams.install_class_hooks()
+        contract_seams.activate(self.rlk_ctx)
+        if "dsa_topk" in backends:
+            # before the attention backend is built (it reads the switch at init)
+            contract_seams.unfuse_dsa_topk()
         self._rlk_readback_dir = contract.readback_dir()
         if self._rlk_readback_dir:
             os.makedirs(self._rlk_readback_dir, exist_ok=True)
@@ -126,6 +140,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             self._rlk_install()
 
     def _rlk_install(self) -> None:
+        from . import contract_seams
         from .seams import disable_kda_fast_paths, install_mlp_seams
 
         ctx = self.rlk_ctx
@@ -135,6 +150,19 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         if "kda" in self.rlk_seams:
             ctx.ledger.installed["kda"] = kda_layers
             ctx.ledger.per_forward["kda"] = kda_layers
+        contract_seams.disable_fused_norm_paths(self)
+        if "rmsnorm" in self.rlk_seams:
+            # every bound norm runs once per forward
+            norms = contract_seams.install_rmsnorm_seams(self, ctx)
+            ctx.ledger.installed["rmsnorm"] = norms
+            ctx.ledger.per_forward["rmsnorm"] = norms
+        if "attn_res" in self.rlk_seams:
+            # two bank reads per layer plus the stack's output read, minus layer 0's
+            # attention read (nothing banked yet: its output norm alone)
+            stack = self.language_model.model
+            layers = int(stack.end_layer - stack.start_layer)
+            ctx.ledger.installed["attn_res"] = layers
+            ctx.ledger.per_forward["attn_res"] = 2 * layers
 
     # ------------------------------------------------------------------ forward
     def forward(self, input_ids, positions, forward_batch, *args, **kwargs):

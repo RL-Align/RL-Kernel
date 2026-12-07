@@ -19,6 +19,7 @@ Runs inside the Miles Kimi-K3.1 image (SGLang + Miles) on a B200 / H100 node.
 
     * prefill scores, one request at a time and 16 concurrent;
     * greedy generations with their logprobs, one at a time and 16 concurrent;
+    * a few temperature-0.8 generations (the sampled-logprob path; not compared);
     * optionally (``--update``) the same after the Miles weight-update session
       (``update_weights_from_tensor`` with ``flattened_bucket``) that rewrites a
       router gate, its correction bias, a shared-expert projection and a KDA
@@ -33,7 +34,8 @@ Runs inside the Miles Kimi-K3.1 image (SGLang + Miles) on a B200 / H100 node.
     Independent process: re-runs the RL-Kernel operator of every captured seam
     call (``RL_KERNEL_KIMI_K31_SGLANG_CAPTURE_DIR``) from its saved inputs and
     compares the result with what the server produced, bit for bit (KDA: output
-    and the slot states after the step; router: logits, weights, ids; SiTU:
+    and the slot states after the step; router: logits, weights, ids; SiTU,
+    RMSNorm, AttnRes mix, DSA top-k and the returned selected-token logprobs:
     output). It also checks KDA state continuity: a slot's state entering a step
     equals the state the previous captured step of the same layer left there.
 
@@ -263,6 +265,21 @@ def generate(server: Server, ids: list[int], n: int) -> dict:
     return {"tokens": [t for _, t, _ in rows], "logprobs": [lp for lp, _, _ in rows]}
 
 
+def generate_sampled(server: Server, ids: list[int], n: int) -> dict:
+    """Temperature 0.8 sampling: the returned logprobs are of ``logits / temperature``
+    (not compared across servers: the tokens are random; the capture recompute checks them)."""
+    out = server.post(
+        "/generate",
+        {
+            "input_ids": ids,
+            "return_logprob": True,
+            "sampling_params": {"max_new_tokens": n, "temperature": 0.8, "ignore_eos": True},
+        },
+    )
+    rows = out["meta_info"]["output_token_logprobs"]
+    return {"tokens": [t for _, t, _ in rows], "logprobs": [lp for lp, _, _ in rows]}
+
+
 def run_many(fn, args: list, workers: int) -> list:
     if workers == 1:
         return [fn(*x) for x in args]
@@ -413,6 +430,7 @@ def cmd_probe(a: argparse.Namespace) -> None:
             ("prefill_conc16", score, [(server, p) for p in ps], 16),
             ("gen_solo", generate, gen_args, 1),
             ("gen_conc16", generate, gen_args, 16),
+            ("gen_sampled", generate_sampled, [(server, p, 8) for p in ps[:4]], 4),
         ):
             t0 = time.time()
             res[key + suffix] = run_many(fn, args, workers)
@@ -605,7 +623,81 @@ def recompute_situ(rec: dict) -> dict:
     return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
 
 
-RECOMPUTE = {"kda": recompute_kda, "router_top16": recompute_router, "situ_glu": recompute_situ}
+def recompute_rmsnorm(rec: dict) -> dict:
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.contract_seams import (
+        rms_norm,
+    )
+
+    out = rms_norm(rec["x"].cuda(), rec["weight"].cuda(), rec["eps"])
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+def recompute_attn_res(rec: dict) -> dict:
+    from rl_engine.contracts.operators.attn_res import AttnResContract
+    from rl_engine.ops.norm.attn_res import attn_res_mix
+
+    prefix = rec["prefix"].cuda()
+    out = attn_res_mix(
+        prefix, rec["bank"].cuda(), rec["norm_weight"].cuda(), rec["proj_weight"].cuda(),
+        contract=AttnResContract(hidden=prefix.shape[-1], eps=rec["eps"]), impl=rec["impl"],
+    )  # fmt: skip
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+def recompute_dsa_topk(rec: dict) -> dict:
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.contract_seams import (
+        dsa_topk,
+    )
+
+    out = dsa_topk(
+        rec["score"].cuda(), rec["starts"].cuda(), rec["ends"].cuda(), rec["topk"], rec["impl"]
+    )
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+def recompute_logp(rec: dict) -> dict:
+    """WS2 at TP ``t`` with ``n`` tiles per shard == TP 1 with ``n * t`` tiles: the same
+    tile partition, each tile reduced on its own, merged in the same global order."""
+    from rl_engine.contracts.operators.logprob import (
+        LogprobContract,
+        LogprobDType,
+        LogprobRole,
+        MaskSpec,
+        ReductionSpec,
+        ShardingSpec,
+    )
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.contract_seams import (
+        _logp_op,
+    )
+
+    z, ids = rec["z"].cuda(), rec["ids"].cuda().reshape(-1).long()
+    rows, vocab = z.shape
+    spec = LogprobContract(
+        role=LogprobRole.INFER,
+        dtype=LogprobDType.FP32,
+        mask=MaskSpec(num_tokens=rows, active_mask=(True,) * rows),
+        sharding=ShardingSpec(
+            tp_rank=0, tp_world_size=1, vocab_shard_bounds=((0, vocab),),
+            real_vocab_size=vocab, padded_vocab_size=vocab,
+        ),
+        reduction=ReductionSpec(),
+    )  # fmt: skip
+    out, _ = _logp_op(rec["impl"]).apply(
+        z, ids, contract=spec, num_vocab_tiles=rec["num_vocab_tiles"] * rec["tp_world"]
+    )
+    served = rec["out"].cuda().reshape(-1)
+    return {"out_mismatch": _eq(out, served.float()), "elements": out.numel()}
+
+
+RECOMPUTE = {
+    "kda": recompute_kda,
+    "router_top16": recompute_router,
+    "situ_glu": recompute_situ,
+    "rmsnorm": recompute_rmsnorm,
+    "attn_res": recompute_attn_res,
+    "dsa_topk": recompute_dsa_topk,
+    "logp": recompute_logp,
+}
 
 
 def _mismatches(row: dict) -> int:
@@ -768,9 +860,11 @@ def cmd_gate(a: argparse.Namespace) -> None:
         ]
 
     def contract_ok(x: dict) -> bool:
-        """Shared-schema fields: rollout side, strict, no override, bound groups ran their
-        requested backend only (``complete`` stays false until every group has a seam)."""
-        bound = [op for op in ("kda", "situ_glu") if x["ops"][op]["requested"] != "native"]
+        """Shared-schema fields: rollout side, strict, no override, every contract group
+        bound and visited on its requested backend only (``complete``)."""
+        from rl_engine.integrations.common import kimi_k31_strict_env as contract
+
+        bound = [op for op in contract.OP_GROUPS if x["ops"][op]["requested"] != "native"]
         return (
             x["side"] == "rollout"
             and x["mode"] == "strict"
@@ -780,6 +874,7 @@ def cmd_gate(a: argparse.Namespace) -> None:
                 x["ops"][op]["visits"] > 0 and x["ops"][op]["actual"] == [x["ops"][op]["requested"]]
                 for op in bound
             )
+            and x["complete"]
         )
 
     gates["G2_ledger_and_provenance"] = {
@@ -794,9 +889,12 @@ def cmd_gate(a: argparse.Namespace) -> None:
     if rec_strict:
         groups = {f"{s}/{g}": v for s, x in rec_strict["per_seam"].items() for g, v in x.items()}
         # w1 = the fixture-init load, w2 = after the online update under test
-        needed = [f"{s}/{k}-{w}" for s in ("kda", "router_top16", "situ_glu")
+        forward_seams = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "dsa_topk")
+        needed = [f"{s}/{k}-{w}" for s in forward_seams
                   for k in ("prefill", "decode") for w in ("w1", "w2")]  # fmt: skip
         needed += ["kda/extend_cached-w1"]
+        # returned logprobs: sampled output tokens and prompt tokens
+        needed += [f"logp/{k}-{w}" for k in ("sample", "prompt") for w in ("w1", "w2")]
         gates["G3_strict_seams_bitwise"] = {
             "ok": rec_strict["mismatched_calls"] == 0
             and all(groups.get(n, {}).get("calls", 0) > 0 for n in needed),
@@ -827,6 +925,7 @@ def cmd_gate(a: argparse.Namespace) -> None:
             "readback_looked_strict": looked_bound,
             "ledger_verdict_as_strict": noop_verdicts,
             "mismatched_calls_per_seam": per,
+            "seams_not_rejected": sorted(s for s, n in per.items() if n == 0),
             "calls": rec_noop["calls"],
             "ledger_looked_bound": [x["ledger"] for x in rb_noop.values()],
             "probe_completed": noop is not None,

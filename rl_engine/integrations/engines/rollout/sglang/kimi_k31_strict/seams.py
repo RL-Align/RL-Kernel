@@ -28,9 +28,12 @@ Strict mode also switches off the SGLang fast paths that would bypass a wrapper
 (the merged MoE front GEMM, the fused KDA decode and packed decode); the ledger's
 per-forward counts catch any path that still does.
 
-Seams that are *not* bound yet are listed in :data:`PENDING_SEAMS` with the
-reason; a readback line reports them so a partial binding is never mistaken for
-a complete one.
+``attn_res``, ``rmsnorm``, ``dsa_topk`` and ``logp`` (the contract groups item 39
+binds on the trainer) live in :mod:`.contract_seams`.
+
+SGLang call sites that are *not* bound are listed in :data:`PENDING_SEAMS` with
+the row that owns them; a readback line reports them so a partial binding is
+never mistaken for a complete one.
 """
 
 from __future__ import annotations
@@ -45,23 +48,26 @@ from .dispatch import DispatchLedger, SeamCapture
 
 logger = logging.getLogger(__name__)
 
-SEAMS = ("kda", "router_top16", "situ_glu")
+SEAMS = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "dsa_topk", "logp")
 
+#: SGLang call sites that still run SGLang's own kernels under the strict binding, with
+#: the RFC #924 row that owns their strict operator. ``contract_seams`` binds the
+#: AttnRes, RMSNorm, DSA top-k and selected-logprob groups.
 PENDING_SEAMS: dict[str, str] = {
-    "dsa_indexer_topk": (
-        "SGLang fuses the DSA top-2048 with its page-table transform "
-        "(metadata.topk_transform) and scores with the FP8 deep_gemm indexer; binding "
-        "needs the strict indexer scores (item 15) and the slot mapping of item 19"
+    "dense_projections": "deterministic dense GEMMs (row 09) are not qualified for K3.1 yet",
+    "routed_experts_mxfp4": "deterministic MXFP4 grouped expert GEMM (rows 10 / 22)",
+    "gated_mla_projections": "strict MLA projections (row 14) are not wired into SGLang yet",
+    "dsa_indexer_scores": (
+        "the DSA indexer's FP8 score GEMM (rows 15 / 17 / 19); the top-2048 over its "
+        "scores is bound (dsa_topk)"
     ),
-    "dsa_sparse_attention": "strict sparse MLA forward (item 17) has no PR yet",
-    "gated_mla_projections": "item 14 (#956) ops are not wired into SGLang's MLA layer yet",
-    "attn_res": (
-        "SGLang's AttnRes runs inside the layer-boundary bank (fused score/softmax/mix/norm); "
-        "item 24 (#935) mixes without the output norm, so the seam needs a bank adapter"
+    "dsa_sparse_attention": "strict sparse MLA attention (rows 15 / 17 / 19)",
+    "lm_head": (
+        "the vocab-parallel lm_head GEMM (row 26); the selected-token logprob over its "
+        "logits is bound (logp)"
     ),
-    "routed_experts_mxfp4": "deterministic MXFP4 grouped expert GEMM (items 10/22) has no PR yet",
-    "dense_projections": "deterministic dense GEMMs (item 09) not qualified for K3.1 yet",
-    "lm_head_selected_logp": "item 26 (vocab-parallel selected logp) has no PR yet",
+    "kda_short_conv": "the KDA short convolution has no contract group in ARITH v1 yet",
+    "kda_gated_norm": "the KDA gated output norm has no contract group in ARITH v1 yet",
 }
 
 

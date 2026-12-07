@@ -39,7 +39,9 @@ import sglang
 print(json.dumps({
     "C": os.path.realpath(_C.__file__),
     "symbols": {s: hasattr(_C, s) for s in
-                ("kda_recurrent_fwd", "situ_glu_fwd", "k31_gate_gemm", "k31_router_topk")},
+                ("kda_recurrent_fwd", "situ_glu_fwd", "k31_gate_gemm", "k31_router_topk",
+                 "attn_res_fwd", "rmsnorm_forward", "stable_topk_per_row_out",
+                 "deterministic_logp_tile_stats")},
     "torch": torch.__version__, "cuda": torch.version.cuda,
     "sglang": getattr(sglang, "__version__", None),
     "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],

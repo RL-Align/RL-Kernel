@@ -77,6 +77,10 @@ def test_bound_seams_follow_arith_and_overrides():
     assert renv.bound_seams(contract.backend_names({})) == {
         "kda": "cuda",
         "situ_glu": "cuda",
+        "attn_res": "cuda",
+        "dsa_topk": "cuda",
+        "rmsnorm": "canonical",
+        "logp": "cuda",
         "router_top16": "cuda",
     }
     names = contract.backend_names({contract.backend_env_var("kda"): "triton"})
@@ -479,13 +483,12 @@ def test_strict_kda_seam_decode_and_chunked_extend_equal_the_operator():
 
 
 # ------------------------------------------------------------- shared readback schema
-def _snap(strict=4, native=0):
+def _snap(strict=4, native=0, seams=None):
     seam = {"impl_id": "x", "installed_modules": 1, "expected_per_forward": 1,
             "strict": strict, "native": native}  # fmt: skip
-    return {
-        "forwards": 4,
-        "seams": {"kda": seam, "situ_glu": dict(seam), "router_top16": dict(seam)},
-    }
+    names = seams or ("kda", "situ_glu", "router_top16", "attn_res", "rmsnorm", "dsa_topk",
+                      "logp")  # fmt: skip
+    return {"forwards": 4, "seams": {name: dict(seam) for name in names}}
 
 
 def test_contract_record_matches_item39_schema():
@@ -504,11 +507,14 @@ def test_contract_record_matches_item39_schema():
     kda = rec["ops"]["kda"]
     assert (kda["requested"], kda["actual"], kda["visits"]) == ("cuda", ["cuda"], 4)
     assert kda["profile"] == "kda-recurrent-cuda-v1"
-    # groups without an SGLang seam stay requested and unvisited: never complete yet
+    assert rec["ops"]["rmsnorm"]["actual"] == ["canonical"]
+    assert rec["complete"] is True and rec["fallback_free"] is True
+    assert not rec["fallbacks"]
+    # a group whose seam never ran stays requested and unvisited: not complete
+    rec = contract_record(_snap(seams=("kda", "situ_glu", "router_top16")),
+                          contract.backend_names({}), "strict", rank=1)  # fmt: skip
     assert rec["ops"]["logp"]["visits"] == 0
     assert rec["complete"] is False and rec["fallback_free"] is False
-    assert any(u.startswith("logp") for u in rec["unbound"])
-    assert not rec["fallbacks"]
 
 
 def test_contract_record_flags_native_visits_and_overrides():
