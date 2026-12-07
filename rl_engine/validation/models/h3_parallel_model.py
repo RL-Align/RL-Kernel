@@ -19,8 +19,10 @@ first-drift tooling across rank boundaries.
 
 By default every rank keeps the full weights of the model and slices the shards of the
 projections out of them on each call. A model loaded by ``h3_sharded_load.load_sharded_model``
-holds only this rank's shards of those projections (the full weights stay on the ``meta`` device),
-and each block then uses the stored shards: the same bytes, so the same results.
+holds only this rank's shards of those projections and its rows of each AdaLN projection (the full
+weights stay on the ``meta`` device), and each block then uses the stored shards: the same bytes,
+so the same results. With ``tp > 1`` the AdaLN table is ``tp_adaln_3mod`` either way
+(``h3_tp.adaln_table``), byte-equal to the single-GPU projection.
 """
 
 from __future__ import annotations
@@ -304,10 +306,15 @@ def parallel_model_execution(
     not support (the video projections need SM90); the blocks run on ``grid`` either way.
     """
 
+    from rl_engine.validation.models import h3_lora
+
     ops = ops or hb.CandidateOps()
     state = ParallelState(grid, sp)
-    with full_model_execution(
-        model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
+    with (
+        full_model_execution(
+            model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
+        ),
+        h3_lora.refiner_lora_gemm(model, grid.lora_gemm),
     ):
         saved = [(block, block.forward) for block in model.transformer_blocks]
         try:
@@ -440,6 +447,44 @@ def first_drift(
     return None
 
 
+def _attention_readback(attention: str) -> dict[str, Any] | None:
+    """The FA4 build ``attention="fa4"`` runs (source, version, fixed knobs); ``None`` otherwise."""
+
+    if attention != "fa4":
+        return None
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+    return fa4_attention.readback()
+
+
+def _adaln_readback(grid: h3_tp.Grid) -> dict[str, Any]:
+    """Which binding computes the blocks' AdaLN table (``h3_tp.adaln_table``): the WS1 row on one
+    TP rank, ``tp_adaln_3mod`` (this rank's rows, rank-ordered all-gather) on more."""
+
+    if grid.tp == 1:
+        return {"op": "adaln_projection_3mod", "columns": "all"}
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import tp_adaln_projection as tpa
+
+    own = tpa.adaln_column_shard(18 * hb.HIDDEN, grid.tp, grid.tp_rank)
+    return {
+        "op": "tp_adaln_3mod",
+        "kernel_id": tpa.KERNEL_ID,
+        "backward_kernel_id": tpa.BACKWARD_KERNEL_ID,
+        "collective_ops": ["all_gather"],
+        "columns": [own.begin, own.end],
+    }
+
+
+def _base_gemm_readback() -> dict[str, Any] | None:
+    """The backend of the grid's base GEMMs (``base_gemm``: quack or Triton, the same bytes)."""
+
+    if not torch.cuda.is_available():
+        return None
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm
+
+    return base_gemm.readback()
+
+
 def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
     """Runtime identity of this rank's layout: topology, rank order, collectives, kernels.
 
@@ -459,6 +504,7 @@ def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
         "tp": grid.tp,
         "cp": grid.cp,
         "sp": sp,
+        "lora_gemm": grid.lora_gemm,
         "tp_rank": grid.tp_rank,
         "cp_rank": grid.cp_rank,
         "first_rank": grid.first_rank,
@@ -485,5 +531,8 @@ def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
             None if grid.cp == 1 else "h3-ring-cp-v1" if grid.cp_mode == "ring" else "ulysses"
         ),
         "attention": grid.attention,
+        "attention_readback": _attention_readback(grid.attention),
+        "adaln_projection": _adaln_readback(grid),
+        "base_gemm": _base_gemm_readback(),
         "kernels": ops.backends(),
     }

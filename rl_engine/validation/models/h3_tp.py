@@ -37,13 +37,23 @@ class Grid:
     cp_group: Any = None
     # "interim": the block's DeterministicAttentionOp (Ulysses only; its dK/dV is one GEMM, not a
     # chain a ring could continue). "h3_full": the H3 full-attention kernels (#553), which both
-    # Ulysses and the ring (``cp_mode="ring"``, any CP size) reproduce bitwise.
+    # Ulysses and the ring (``cp_mode="ring"``, any CP size) reproduce bitwise. "fa4":
+    # FlashAttention 4 with its deterministic backward (``fa4_attention``; Ulysses only, fast).
     attention: str = "interim"
     cp_mode: str = "ulysses"
     # The ranks of this grid when it is not the whole world (one pipeline stage; ``None``: the
     # world, or a single GPU), and the global rank of its first member.
     group: Any = None
     first_rank: int = 0
+    # The LoRA products' program (``parallel_lora``): "ieee" (``h3-parallel-lora-v2``) or "fast"
+    # (``h3-parallel-lora-fast-v1``: BF16-valued products on the base GEMM's tensor-core program).
+    lora_gemm: str = "ieee"
+    # Data parallelism (``make_grid(dp=...)``): ``dp`` replicas of this grid, this rank's replica,
+    # and the group of the ``dp`` ranks that hold this rank's position in every replica (``None``
+    # at ``dp=1``). ``group`` and ``first_rank`` are then those of this rank's replica.
+    dp: int = 1
+    dp_rank: int = 0
+    dp_group: Any = None
 
     @property
     def rank(self) -> int:
@@ -53,6 +63,9 @@ class Grid:
 
     def seq_shard(self, length: int) -> par.SeqShard:
         return par.SeqShard(length, self.cp, self.cp_rank)
+
+
+ATTENTIONS = ("interim", "h3_full", "fa4")
 
 
 def check_ulysses_heads(tp: int, cp: int, *, attention: str, cp_mode: str) -> None:
@@ -66,7 +79,7 @@ def check_ulysses_heads(tp: int, cp: int, *, attention: str, cp_mode: str) -> No
     if cp == 1 or cp_mode != "ulysses":
         return
     local = par.HEADS // tp
-    if attention == "h3_full":
+    if attention in ("h3_full", "fa4"):
         from rl_engine.backends.cuda.model_specific.minimax_h3.ring_attention import LEGAL_HEADS
 
         if local % cp or local // cp not in LEGAL_HEADS:
@@ -86,12 +99,18 @@ def make_grid(
     attention: str = "interim",
     cp_mode: str = "ulysses",
     pp: int = 1,
+    lora_gemm: str = "ieee",
+    dp: int = 1,
 ) -> Grid:
     """Rank ``r`` is ``(cp_rank, tp_rank) = divmod(r, tp)``; TP groups are consecutive ranks.
 
     With ``pp > 1`` the world is ``pp`` such grids of ``tp * cp`` consecutive ranks each (one per
     pipeline stage, ``h3_pipeline``), and the rank's own one is returned. Every rank creates the
     groups of every grid, in one order.
+
+    With ``dp > 1`` the world is ``dp`` such grids, each a whole replica of the model (data
+    parallelism, ``H3GridActor``'s pass split); ``Grid.dp_group`` then joins the ranks that hold the
+    same position in every replica. ``pp`` and ``dp`` do not combine.
 
     ``local_size`` (ranks per node) selects the cross-node collective when the TP group spans
     nodes; ``None`` means the TP group is on one node (CUDA IPC fixed tree).
@@ -100,22 +119,34 @@ def make_grid(
     from rl_engine.distributed.algorithms.collectives import DeterministicCollective
     from rl_engine.distributed.algorithms.hierarchical import HierarchicalCollective
 
-    if attention not in ("interim", "h3_full") or cp_mode not in ("ulysses", "ring"):
+    if attention not in ATTENTIONS or cp_mode not in ("ulysses", "ring"):
         raise ValueError(f"unknown attention {attention!r} or cp_mode {cp_mode!r}")
     if cp_mode == "ring" and attention != "h3_full":
-        raise ValueError("the ring continues the H3 kernels' dK/dV chain: use attention='h3_full'")
+        raise ValueError(
+            "the ring continues the H3 kernels' dK/dV chain: use attention='h3_full' "
+            "(attention='fa4' runs with cp_mode='ulysses')"
+        )
     check_ulysses_heads(tp, cp, attention=attention, cp_mode=cp_mode)
+    pl.check_gemm(lora_gemm)
     world, rank = dist.get_world_size(), dist.get_rank()
     size = tp * cp
-    if pp < 1 or world != size * pp:
-        raise ValueError(f"world {world} != tp {tp} x cp {cp}" + (f" x pp {pp}" if pp != 1 else ""))
-    stage, in_stage = divmod(rank, size)
+    if pp < 1 or dp < 1 or (pp > 1 and dp > 1):
+        raise ValueError(f"pp {pp} and dp {dp} must be at least 1, and not both above 1")
+    if world != size * pp * dp:
+        raise ValueError(
+            f"world {world} != tp {tp} x cp {cp}"
+            + (f" x pp {pp}" if pp != 1 else "")
+            + (f" x dp {dp}" if dp != 1 else "")
+        )
+    stage, in_stage = divmod(rank, size)  # the pipeline stage, or the DP replica
     cp_rank, tp_rank = divmod(in_stage, tp)
     bases = range(0, world, size)
     tp_ranks = [list(range(b + c * tp, b + (c + 1) * tp)) for b in bases for c in range(cp)]
     tp_groups = [dist.new_group(ranks) for ranks in tp_ranks]
     cp_groups = [dist.new_group(list(range(b + t, b + size, tp))) for b in bases for t in range(tp)]
-    grids = [dist.new_group(list(range(b, b + size))) for b in bases] if pp > 1 else [None]
+    several = pp > 1 or dp > 1
+    grids = [dist.new_group(list(range(b, b + size))) for b in bases] if several else [None]
+    dp_groups = [dist.new_group([b + q for b in bases]) for q in range(size)] if dp > 1 else None
     collective: DeterministicCollective | HierarchicalCollective | None = None
     if tp > 1:
         mine = tp_groups[stage * cp + cp_rank]
@@ -142,6 +173,10 @@ def make_grid(
         cp_mode,
         grids[stage],
         stage * size,
+        lora_gemm=lora_gemm,
+        dp=dp,
+        dp_rank=stage if dp > 1 else 0,
+        dp_group=dp_groups[in_stage] if dp_groups is not None else None,
     )
 
 
@@ -230,6 +265,43 @@ def shard_leaf(
     return tensor
 
 
+ADALN_WEIGHT, ADALN_BIAS = "adaln_proj.linear.weight", "adaln_proj.linear.bias"
+
+
+def adaln_table(
+    temb: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, ops: hb.CandidateOps, grid: Grid
+) -> tuple[torch.Tensor, ...]:
+    """The block's six AdaLN tensors from ``temb`` and this rank's rows of the projection.
+
+    ``tp=1``: ``weight`` / ``bias`` are the whole projection and ``ops.projection`` (the WS1
+    ``adaln_projection_3mod`` row) computes the table. ``tp>1``: they are this rank's rows
+    (``tp_adaln_projection.shard_adaln_projection``) and ``tp_adaln_3mod`` computes its columns
+    with the same kernel and all-gathers them in rank order over ``grid.tp_collective``, so every
+    rank holds the WS1 bytes (and, for a ``temb`` that requires a gradient, the WS1 ``d_temb``:
+    its backward folds the rank-ordered chunk partials in WS1's order). Its backward expects the
+    same table gradient on every TP rank, which holds without sequence parallelism; under SP or
+    CP a rank's ``d_temb`` is partial with either binding, which is why the full-model tool
+    refuses ``--train-time-embedder`` there.
+
+    The projection is frozen on the grid (it is not a gradient leaf): a ``tp>1`` call that would
+    build its weight gradient is refused instead of dropping it.
+    """
+
+    if grid.tp == 1:
+        return ops.projection(temb, weight, bias)
+    if torch.is_grad_enabled() and (weight.requires_grad or bias.requires_grad):
+        raise ValueError(
+            "the grid's AdaLN projection is frozen; its tp>1 binding (tp_adaln_3mod) computes no "
+            "weight gradient on the grid: freeze adaln_proj.linear"
+        )
+    from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+        H3TPAdaLNProjectionCudaOp,
+    )
+
+    op = H3TPAdaLNProjectionCudaOp(grid.tp_collective, weight.shape[0] * grid.tp)
+    return op(temb, weight, bias)
+
+
 def run_tp_block_rows(
     weights: dict[str, torch.Tensor],
     h_res: torch.Tensor,
@@ -254,8 +326,9 @@ def run_tp_block_rows(
     with ``sp``), ``cos`` / ``sin`` the rotary tables of its CP rows. Returns the residual rows.
 
     ``shards`` holds this rank's shards of the sharded projections, keyed like
-    ``h3_parallel_model.SHARDED_WEIGHTS`` (a weight-sharded model loads only those); without it
-    each shard is cut from the full weight in ``weights``. The two give the same bytes.
+    ``h3_parallel_model.SHARDED_WEIGHTS`` (a weight-sharded model loads only those), and of the
+    AdaLN projection (``adaln_proj.linear.weight`` / ``.bias``, see :func:`adaln_table`); without
+    it each shard is cut from the full weight in ``weights``. The two give the same bytes.
 
     ``lora`` holds this rank's LoRA shards of the six targets (``h3_lora.shard_block_lora``);
     the projections then run ``h3-parallel-lora-v2`` with ``lora_scale``, and the shards are
@@ -278,7 +351,17 @@ def run_tp_block_rows(
         """Shard ``name``: the stored one when the model holds shards, else ``cut()``."""
         return leaf(name, shards[name] if shards is not None else cut())
 
-    table = ops.projection(temb, w("adaln_proj.linear.weight"), w("adaln_proj.linear.bias"))
+    if shards is not None and ADALN_WEIGHT in shards:
+        adaln = shards[ADALN_WEIGHT], shards[ADALN_BIAS]
+    elif tp > 1:
+        from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+            shard_adaln_projection,
+        )
+
+        adaln = shard_adaln_projection(w(ADALN_WEIGHT), w(ADALN_BIAS), tp, grid.tp_rank)
+    else:
+        adaln = w(ADALN_WEIGHT), w(ADALN_BIAS)
+    table = adaln_table(temb, *adaln, ops, grid)
 
     cp_shard = shard if grid.cp > 1 else None  # dW sweeps every CP rank's rows
     cp_args = dict(cp_shard=cp_shard, cp_group=grid.cp_group)
@@ -305,6 +388,7 @@ def run_tp_block_rows(
             grid.tp_rank,
             gather,
             kernel=kernel,
+            gemm=grid.lora_gemm,
             **cp_args,
         )
 
@@ -321,6 +405,7 @@ def run_tp_block_rows(
             tp,
             grid.tp_rank,
             sp,
+            gemm=grid.lora_gemm,
             **cp_args,
         )
 
@@ -351,7 +436,13 @@ def run_tp_block_rows(
     # the ``h3_mm_rope_3axis_partial`` row (#656), the one the one-block replay binds; forward
     # bytes equal the Diffusers rotation, the input gradient is rounded once from FP32
     q, k = ops.rope(q, cos, sin), ops.rope(k, cos, sin)
-    if grid.attention == "h3_full":
+    if grid.attention == "fa4":
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention as fa4
+
+        if grid.cp > 1 and grid.cp_mode != "ulysses":
+            raise ValueError("attention='fa4' runs with cp_mode='ulysses'")
+        attn = par.ulysses_attention(q, k, heads(v), fa4.attention, shard, grid.cp_group)
+    elif grid.attention == "h3_full":
         from rl_engine.backends.cuda.model_specific.minimax_h3 import ring_attention as ring
 
         if grid.cp_mode == "ring":
@@ -417,6 +508,8 @@ def block_target(
     lora_rank: int = 0,
     lora_seed: int = 0,
     lora_b_zero: bool = False,
+    lora_gemm: str = "ieee",
+    temb_grad: bool = False,
 ):
     """``run_world`` target: this rank's rows of the parallel block (and gradients) for one case."""
 
@@ -429,6 +522,7 @@ def block_target(
         local_size=local_size if local_size > 0 else None,
         attention=attention,
         cp_mode=cp_mode,
+        lora_gemm=lora_gemm,
     )
     return block_case(
         load_h3_block_weights("cuda"),
@@ -441,6 +535,7 @@ def block_target(
         lora_rank=lora_rank,
         lora_seed=lora_seed,
         lora_b_zero=lora_b_zero,
+        temb_grad=temb_grad,
     )
 
 
@@ -456,11 +551,14 @@ def block_case(
     lora_rank: int = 0,
     lora_seed: int = 0,
     lora_b_zero: bool = False,
+    temb_grad: bool = False,
 ):
     """Run block 0 on ``grid``; the global rows this rank returns are in ``rows``.
 
     ``lora_rank > 0`` puts a seeded LoRA on the six targets (``h3_lora.make_block_lora``,
     scale ``2``), cut for this rank; its gradients are returned as ``dw.lora.<target>.<part>``.
+    ``temb_grad`` (with ``backward``) also returns ``temb``'s gradient as ``dtemb`` (a trained
+    time embedder's input; whole on every rank without SP / CP).
     """
 
     lora = None
@@ -479,11 +577,12 @@ def block_case(
     rope = (ctx["rope"][0][:n], ctx["rope"][1][:n])
     ops = hb.CandidateOps()
     leaves: dict[str, torch.Tensor] | None = {} if backward else None
+    temb = ctx["temb"].clone().requires_grad_(backward and temb_grad)
     with torch.set_grad_enabled(backward):
         out = run_tp_block(
             weights,
             hidden,
-            ctx["temb"],
+            temb,
             index,
             rope,
             ops,
@@ -504,6 +603,9 @@ def block_case(
         full_grad = torch.randn(1, n, HIDDEN, generator=gen).to(out.dtype).cuda()
         out.backward(full_grad[:, lo:hi])
         result["dx"] = hidden.grad[:, lo:hi].detach()
+        if temb_grad:
+            assert temb.grad is not None
+            result["dtemb"] = temb.grad.detach()
         assert leaves is not None
         for name, tensor in leaves.items():
             result["dw." + name] = tensor.grad.detach()

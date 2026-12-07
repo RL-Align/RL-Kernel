@@ -56,6 +56,19 @@ shard shape and on any CUDA device. Against those operators on the same rows in 
 `v1 -> v2` changed only gate/up, O and down, from `h3-projection-gemm-v1` to this kernel; Q/K/V and
 every collective are unchanged. The LoRA products stay on `h3-projection-gemm-v1` (FP32 operands).
 
+**quack (`h3-base-gemm-v1`).** Both kernels give the same bytes as quack's CuTe-DSL GEMM
+(`quack.gemm_interface.gemm`, `tuned=False`, `split_k=1`) on SM100: each output element is the FP32
+sum of the exact BF16 products in ascending `K` order, whatever the tile. `base_gemm` therefore runs
+every base GEMM of the grid (forwards, `dX`, `dW`, the row-parallel K-units) on quack when it applies
+and on the kernel above otherwise; the choice changes no byte (`test_h3_base_gemm.py` checks every
+transpose, a strided K-unit view and both output dtypes at the grid's shapes and odd ones). quack
+applies to BF16 operands without a bias in its TMA layout (one unit stride, the other a multiple of 8
+elements, 16-byte aligned start); a transposed `A` with `M` not a multiple of 8, a bias or FP32
+operands run the kernel above. `RL_KERNEL_H3_BASE_GEMM`: `auto` (default; quack on SM100 when it
+imports), `quack` (refuse without it) or `triton`. Other architectures stay on Triton under `auto`
+until the same check has run there. At the G6 actor's shapes quack is 3.0-3.7x faster than the
+64x64 launch; the grid report records the backend (`base_gemm`).
+
 ## Cross-node collective
 
 `DeterministicCollective` is CUDA IPC and therefore single node. `HierarchicalCollective(local_size)`
@@ -84,6 +97,18 @@ two nodes.
   ascending row order, so each rounding is the unsharded one for any shard sizes. The backward is
   serial over the ranks by construction and each rank holds one full K/V: exactness, not speed or
   memory. It needs `attention="h3_full"` (the #553 kernels); the interim attention is Ulysses only.
+- `attention="fa4"` (`h3-fa4-deterministic-v1`, `fa4_attention.py`): FlashAttention 4's CuTe
+  kernels through the repo's strict FA4 core (no split-KV, `deterministic=True`). Each head is its
+  own program and a row depends only on its own query and all keys in a fixed order, so the bytes
+  repeat and do not depend on the batch or on the head count of the launch (56 / 28 / 14 / 7):
+  TP, Ulysses CP and the single-GPU run agree bitwise. Ulysses only (FA4 has no entry that
+  continues another rank's dK / dV accumulators). It rounds the softmax probabilities to BF16
+  before `P @ V`, like SDPA, so its error against FP64 is the provider's (2.3e-3 relative L2 at
+  4,296 rows), about 1.4x #553's (1.66e-3); #553 and FA4 are each deterministic, not equal to each
+  other, so a grid and its canonical run use the same one. At 4,296 rows on B200, forward +
+  backward of 7 heads takes 0.72 ms against #553's 44.5 ms. The rollout (`h3_omni_model`) takes the
+  actor's attention (`rlk_h3_install(attention=...)`), and the grid report names the FA4 source and
+  version (`attention_readback`).
 - `scatter_packed` / `gather_packed`: exact packed IO, ragged gather by padding: `distributed_packed_io`.
   `scatter_from_root` (only one rank holds the packed input; point-to-point row ranges),
   `gather_selected` (only the selected rows travel, e.g. `video_indices`, with an adjoint that
@@ -125,8 +150,16 @@ seven sharded projections per block (Q / K / V, the attention output, the hidden
 The shards are stored on the block (`SHARDS_ATTR`) with the `(tp, tp_rank)` they were cut for, and
 the block refuses another grid. Called outside `parallel_model_execution`, the projections whose
 weights are on `meta` raise (a forward pre-hook), since `F.linear` would return a `meta` tensor. They are the bytes `parallel.shard_rows` / `shard_cols` cut from the
-full weight, so the run is compared against the same canonical run. Everything else (embedders,
-refiner, norms, `adaln_proj`, boundary projections) is still held in full on every rank.
+full weight, so the run is compared against the same canonical run. Each block's AdaLN projection
+(`adaln_proj.linear`, the largest weight of a block: 24.2 GiB over the 50 blocks) is stored the same
+way, as this rank's rows of the `3 x 6 x H` table (`tp_adaln_projection.adaln_column_shard`, the
+whole weight at `tp=1`). With `tp > 1` the grid computes the table with `tp_adaln_3mod`
+(`h3_tp.adaln_table`): every rank runs the WS1 `det_linear` kernel on its rows and the columns are
+all-gathered in rank order, so every rank holds the single-GPU bytes, and a trained time embedder's
+`d_temb` is the single-GPU one. The projection is frozen on the grid: a `tp > 1` call that would
+build its weight gradient is refused. The grid report names the binding (`adaln_projection`).
+Everything else (embedders, refiner, norms, boundary projections) is still held in full on every
+rank.
 `--provider-boundaries` (`parallel_model_execution(..., strict_boundaries=False)`) leaves the
 boundary modules on the provider in both runs, for GPUs the strict boundary rows do not support.
 
@@ -197,8 +230,30 @@ of a column of more than two ranks is relayed through a third rank of the column
 and PP8 over two nodes hung on B200 and H100, PP2 x TP4 did not. Connecting every pair at init (or
 `NCCL_PXN_DISABLE=1`) runs them, bitwise.
 
-Weights resident on the fullest rank, 8 GPUs (GiB, from the checkpoint): TP8 30.3, TP4 x PP2 18.2, TP2 x PP4
-12.5, PP8 10.0. TP keeps `adaln_proj.linear` (about 0.5 GiB per block) whole on every rank; stages split it.
+Weights resident on the fullest rank, 8 GPUs (GiB, from the checkpoint): TP8 9.1, TP4 x PP2 9.1, TP2 x PP4
+9.4, PP8 10.0. TP shards `adaln_proj.linear` (about 0.5 GiB per block) by rows and stages split it; while TP
+held it whole on every rank, these were TP8 30.3, TP4 x PP2 18.2, TP2 x PP4 12.5.
+
+## Data-parallel replicas of the grid
+
+`make_grid(..., dp=D)` builds `D` whole replicas of a `tp x cp` grid on `D * tp * cp` ranks (replica `r`
+holds ranks `r * tp * cp ...`); `Grid.dp_rank` is this rank's replica and `Grid.dp_group` joins the `D` ranks
+that hold the same position in every replica. `pp` and `dp` do not combine.
+
+`H3GridActor` on such a grid splits the passes of an optimizer step: replica `r` runs passes `r, r + D, ...`,
+and after each round of `D` passes `exchange()` all-gathers every replica's gradient contributions over
+`dp_group` and adds them in global pass order (within a pass, in the order they arrived). During its pass a
+replica records the contributions instead of adding them: the block LoRA shards' through the actor's sink,
+the token-refiner LoRA's through a tensor hook (autograd's own accumulation is discarded). So every rank's
+`.grad` holds the bytes of one replica running every pass in order, which is the single-GPU run's; an
+all-reduce of per-replica sums would be deterministic but not those bytes, since BF16 addition is not
+associative. Losses and outputs of every pass are gathered to every replica. `export` writes replica `r`'s
+LoRA to `cp<r * cp + c>/` (one rollout replica per (DP replica, CP rank)) and checks that all replicas hold
+the same tensors. `h3_grid_train_step.py --dp D` is G5 with data parallelism.
+
+On B200 (G6 workload, actor TP4 with FA4 and Ulysses, `lora_gemm="fast"`), TP4 x DP2 against TP4 x CP2 on the
+same 8 GPUs: `update_actor` 52.7 -> 28.9 s and `old_log_prob` 11.2 -> 7.1 s per step, the step 98.3 -> 70.3 s,
+the R/R gate 0 on every step. The exchange moves each pass's LoRA gradient shard once per round.
 
 ## LoRA on the grid (`h3-parallel-lora-v2`)
 
@@ -229,6 +284,31 @@ zero), cut for each run's grid, and every LoRA shard's gradient is compared too
 (`lora_gradients_bitwise`). With `B = 0` the outputs are the projections without LoRA (values; bytes
 up to the sign of a zero). The two token-refiner blocks are not on the grid and carry no LoRA in the
 runner; on every rank they would run `strict_lora_linear` alike.
+
+### Tensor-core LoRA products (`lora_gemm="fast"`, `h3-parallel-lora-fast-v1`)
+
+An opt-in grid option (`h3_tp.Grid.lora_gemm`, `make_grid(lora_gemm=...)`, `--lora-gemm` on the
+runners, the rollout's `rlk_h3_install(lora_gemm=...)`); the default `"ieee"` is the contract above.
+With `"fast"`, the four LoRA products whose operands are BF16 values run the grid's base GEMM program
+(`base_gemm.gemm`: BF16 tensor cores, FP32 accumulate, quack on SM100) with FP32 output:
+
+| Product | Operands | `"fast"` |
+|---|---|---|
+| `z = x A^T`, column targets (one GEMM for Q, K, V) | `x`, `A` | base GEMM |
+| `z = sum_K x A^T`, row targets, per K-unit | `x`, `A` shard | base GEMM, same units and tree |
+| `dz = s * sum_N dy B`, column targets, per output unit | `dy`, `B` shard | base GEMM, same units and tree |
+| `dz = s * dy B`, row targets | `dy`, `B` | base GEMM |
+| `z B^T`, `dz A`, `dA = dz^T x`, `dB = dy^T z` | one FP32 operand (`K` or `N` = `r`) | `ieee`, as in `"ieee"` |
+
+The products are exact in both programs; only the order of the FP32 additions inside a tile differs,
+so the bytes differ from `"ieee"`. At the recipe's shapes the moved products run 5-12x faster
+(B200 survey of RFC #420 `cuda_perf_closeout`, step 3), with an error to FP64 of ~6e-6 rel. L2 against ~7e-7 for `ieee`,
+both far below one BF16 rounding (3.9e-3). The base GEMM is row- and column-invariant and each unit
+keeps its shape for every `tp`, so with `"fast"` every layout still equals the canonical
+`Grid(1, 1, lora_gemm="fast")` run bit for bit (`test_h3_parallel_lora.py`'s grid test runs both
+settings). FP32 adapters run `ieee` in both settings. Actor, rollout, the canonical replays and the
+token-refiner LoRA (`h3_lora.refiner_lora_gemm`, set by `parallel_model_execution`) take the grid's
+setting, which the grid report records (`lora_gemm`; the actor's `parallel_lora` names the contract).
 
 ## Rollout on the grid (`h3-omni-rollout-v1`)
 
@@ -262,7 +342,13 @@ and block hooks. What would change the result is refused before anything changes
 cache, control hints, PDD steps, FastH3 sparse (VSA) attention, VDN attention, sequence / CFG / pipeline
 parallelism, another TP size, cache backends, quantization, an engine LoRA (`lora_path`),
 full-graph compile without `enforce_eager`, and a DiT whose instance `forward` is already replaced.
-`release_weights=True` moves the engine's own DiT parameters to `meta`.
+`release_weights=True` moves the engine's own DiT parameters to `meta`. With vLLM's sleep mode on, the
+engine's weights live in `CuMemAllocator`'s `"weights"` pool, whose freed segments
+`torch.cuda.empty_cache()` does not return (pytorch/pytorch#145168), so the release is followed by
+`return_released_pool_memory()`: vLLM's own `CuMemAllocator._trim` on the weights pools, which are no
+longer allocated from after loading, before the bound model loads. On the G6 rollout (TP4) it gave back
+12.5 of the released DiT's 15.5 GiB per rank (the rest shares segments with the text encoder and VAE,
+which stay); the install report records `sleep_pool_bytes_returned`. Without sleep mode it does nothing.
 
 `h3_omni_worker.H3OmniWorkerExtension` is a vLLM-Omni `worker_extension_cls`; through
 `collective_rpc` it installs the binding on every worker (`rlk_h3_install`), puts a LoRA on it
@@ -317,10 +403,14 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
 
 ## Limits
 
-- Attention and SwiGLU inside the block are the repo's interim operators, the QK norm is
+- Attention inside the block is the grid's `attention`: the #553 kernels (`h3_full`, the default
+  of the tools, the actor and the rollout), FA4 deterministic (`fa4`) or the repo's interim
+  operator (`interim`, tests only). SwiGLU is the interim operator, the QK norm is
   `h3_qk_rmsnorm_d128` and Q/K RoPE is `h3_mm_rope_3axis_partial` (the rows the one-block replay
   binds); the parallel rows only require them to be row/head independent, which the bitwise results
   confirm.
+- Data-parallel replicas (`make_grid(dp=...)`) do not combine with pipeline stages. A round with fewer
+  passes than replicas leaves the remaining replicas idle until `exchange`.
 - Pipeline stages (`h3-pipeline-v1`) cover the actor's forward and backward. The vLLM-Omni rollout
   still refuses pipeline parallelism (`h3_omni_model`).
 - A stage that raises in the middle of a pass leaves the other stages waiting until the process
@@ -331,17 +421,18 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
   single-GPU block's. The gather makes every rank hold all rows of the GEMM operands for the
   backward.
 - Only the sharded projection weights get exact gradients. The block's unsharded parameters
-  (`norm1` / `norm2` / `attn.norm_q` / `attn.norm_k` weights, `adaln_proj.linear`) are applied to
-  the rows or heads this rank holds and their gradients are not reduced across ranks: under CP, SP
-  or (for the QK norms) TP each rank holds a partial gradient. The full-model runner freezes them
-  and compares the 350 shard gradients only; training them on a grid needs a reduction that is not
-  part of `h3-parallel-v2`.
+  (`norm1` / `norm2` / `attn.norm_q` / `attn.norm_k` weights, and `adaln_proj.linear` at `tp=1`)
+  are applied to the rows or heads this rank holds and their gradients are not reduced across
+  ranks: under CP, SP or (for the QK norms) TP each rank holds a partial gradient. The full-model
+  runner freezes them and compares the 350 shard gradients only; training them on a grid needs a
+  reduction that is not part of `h3-parallel-v2`. At `tp > 1` the AdaLN projection is not a
+  gradient leaf at all (`tp_adaln_3mod` computes no weight gradient; asking for one is refused).
 - The compute paths (`seq_sharded_linear`, `run_tp_block`, `run_tp_block_rows`, hence the full
   model) need at least one row on every CP rank; the ring and the packed IO themselves accept ranks
   that hold no rows.
 - The full-model runner keeps the whole 33B checkpoint on every rank for the canonical run. With
-  `--sharded` the grid run holds only the 350 projection shards of its TP rank; the other block
-  parameters (`adaln_proj.linear` above all, about 0.5 GB per block) stay replicated.
+  `--sharded` the grid run holds only the 350 projection shards and the 50 AdaLN row shards of its
+  TP rank; the other block parameters (norm weights, about 20 KB per block) stay replicated.
 - `HierarchicalCollective` assumes ranks are packed node-major and node counts of 1/2/4/8.
   With several TP groups (CP > 1) it is given every TP group's ranks (`group_ranks`, as
   `make_grid` does) and every rank creates all their subgroups in one order, as

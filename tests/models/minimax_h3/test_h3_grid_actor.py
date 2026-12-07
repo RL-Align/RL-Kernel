@@ -571,9 +571,9 @@ class TestG5InjectTarget:
                 t.zero_()
 
         monkeypatch.setattr(g5.dist, "all_reduce", all_reduce)
-        actor = SimpleNamespace(
-            rank=rank, names=["30.attn.to_v.A"] if rank >= 4 else ["3.attn.to_v.A"]
-        )
+        # The injected rank is global: a DP actor's own rank is its replica's.
+        monkeypatch.setattr(g5.dist, "get_rank", lambda group=None: rank)
+        actor = SimpleNamespace(names=["30.attn.to_v.A"] if rank >= 4 else ["3.attn.to_v.A"])
         return g5._inject_target(actor, spec, "cpu")
 
     def test_a_rank_of_another_stage_accepts_a_tensor_it_does_not_hold(self, monkeypatch):
@@ -946,3 +946,184 @@ class TestG5Pipeline:
         for bad in ("30.attn.to_v.A:1", "3.attn.to_v.A:2", "3.attn.to_v.A:4"):
             with pytest.raises(SystemExit):
                 _check_args(argparse.ArgumentParser(), argparse.Namespace(**args, inject=bad))
+
+
+# --- data parallelism: replicas split the passes, the gradients are one replica's ---------------
+
+
+class _FakeDP:
+    """``all_gather_object`` / ``all_gather`` over ``dp`` threads, one per replica."""
+
+    def __init__(self, dp):
+        import threading
+
+        self.dp, self.local = dp, threading.local()
+        self.slots: list = [None] * dp
+        self.barrier = threading.Barrier(dp)
+
+    def _gather(self, value):
+        self.slots[self.local.rank] = value
+        self.barrier.wait()
+        got = list(self.slots)
+        self.barrier.wait()
+        return got
+
+    def all_gather_object(self, out, obj, group=None):
+        out[:] = self._gather(obj)
+
+    def all_gather(self, out, tensor, group=None):
+        for o, t in zip(out, self._gather(tensor.clone())):
+            o.copy_(t)
+
+    def run(self, fns):
+        import threading
+
+        errors = []
+
+        def go(rank, fn):
+            self.local.rank = rank
+            try:
+                fn()
+            except BaseException as exc:  # reported by the main thread
+                errors.append(exc)
+                self.barrier.abort()
+
+        threads = [threading.Thread(target=go, args=(r, f)) for r, f in enumerate(fns)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+
+
+def _dp_actor(dp_rank, dp=2, **grid):
+    g = _grid(**grid)
+    g.dp, g.dp_rank, g.dp_group, g.group = dp, dp_rank, f"column{g.rank}", "replica"
+    return ga.H3GridActor(_model(), g, sp=True, strict_boundaries=False)
+
+
+def _bf16(value, like):
+    return torch.full_like(like, value, dtype=torch.bfloat16)
+
+
+# Pass n's contribution to every block shard and refiner tensor. BF16 addition does not associate:
+# 2^-8 + 2^-8 + 1 in this order is 1 + 2^-7, while adding each replica's own sum (passes 0 and 2:
+# 2^-8 + 1 = 1; pass 1: 2^-8) gives 1. Only the pass order reproduces the one-replica bytes.
+PASS_VALUES = (2.0**-8, 2.0**-8, 1.0)
+
+
+def _deferred_pass(actor, n):
+    """What a deferred pass records: each block shard's sink, then each refiner contribution."""
+
+    actor._capture = []
+    for (index, name), p in actor._by_leaf.items():
+        actor._sink(index, name, _bf16(PASS_VALUES[n], p))
+    for i, p in enumerate(actor._refiner):
+        actor._refiner_hook(i, _bf16(PASS_VALUES[n], p))
+    actor._pending.append((n, actor._capture))
+    actor._capture = None
+
+
+class TestDataParallel:
+    def test_the_replicas_add_every_pass_in_pass_order(self, monkeypatch):
+        fake = _FakeDP(2)
+        monkeypatch.setattr(ga.dist, "all_gather_object", fake.all_gather_object)
+        monkeypatch.setattr(ga.dist, "all_gather", fake.all_gather)
+        reference = _actor()
+        for value in PASS_VALUES:  # one replica, every pass in order
+            for (index, name), p in reference._by_leaf.items():
+                reference._sink(index, name, _bf16(value, p).to(p.dtype))
+            for p in reference._refiner:
+                reference._accumulate(p, _bf16(value, p).to(p.dtype))
+        replicas = [_dp_actor(0), _dp_actor(1)]
+        for a in replicas:
+            for p in a.parameters():
+                p.data = p.data.to(torch.bfloat16)
+        for p in reference.parameters():
+            p.grad = p.grad.to(torch.bfloat16)
+
+        def replica(r):
+            def run():
+                a = replicas[r]
+                for first in range(0, len(PASS_VALUES), 2):
+                    if first + r < len(PASS_VALUES):
+                        _deferred_pass(a, first + r)
+                    a.exchange()
+
+            return run
+
+        fake.run([replica(0), replica(1)])
+        one_replica_sum = torch.tensor(2.0**-8, dtype=torch.bfloat16) + 1.0
+        for a in replicas:
+            assert a._pending == []
+            for name, p, q in zip(a.names, a.parameters(), reference.parameters()):
+                assert torch.equal(p.grad, q.grad), name
+                assert float(p.grad.flatten()[0]) == 1.0 + 2.0**-7
+                assert float(p.grad.flatten()[0]) != float(one_replica_sum + 2.0**-8)
+
+    def test_a_pass_that_ran_twice_is_refused(self, monkeypatch):
+        fake = _FakeDP(2)
+        monkeypatch.setattr(ga.dist, "all_gather_object", fake.all_gather_object)
+        monkeypatch.setattr(ga.dist, "all_gather", fake.all_gather)
+        replicas = [_dp_actor(0), _dp_actor(1)]
+        for a in replicas:
+            for p in a.parameters():
+                p.data = p.data.to(torch.bfloat16)
+
+        def both_run_pass_0(a):
+            def run():
+                _deferred_pass(a, 0)
+                a.exchange()
+
+            return run
+
+        with pytest.raises(RuntimeError, match="more than one replica"):
+            fake.run([both_run_pass_0(a) for a in replicas])
+
+    def test_a_dp_actor_defers_every_pass(self):
+        actor = _dp_actor(0)
+        with pytest.raises(RuntimeError, match="deferred"):
+            actor.forward_backward({}, lambda v, a: v.sum())
+
+    def test_a_deferred_pass_keeps_the_refiner_gradients_it_found(self, monkeypatch):
+        actor = _dp_actor(1)
+        before = [torch.full_like(p, 3.0) for p in actor._refiner]
+        for p, g in zip(actor._refiner, before):
+            p.grad = g
+
+        def fake_pass(inputs, loss_fn):
+            for i, p in enumerate(actor._refiner):
+                actor._refiner_hook(i, torch.ones_like(p))
+                p.grad = torch.ones_like(p)  # what autograd would accumulate
+            return torch.tensor(0.0), (torch.zeros(1), torch.zeros(1))
+
+        monkeypatch.setattr(actor, "_pass", fake_pass)
+        actor.forward_backward({}, None, defer=1)
+        assert all(p.grad is g for p, g in zip(actor._refiner, before))
+        ((n, entries),) = actor._pending
+        assert n == 1 and [k for k, _ in entries] == [("refiner", i) for i in range(len(before))]
+        with pytest.raises(ValueError, match="already pending"):
+            actor.forward_backward({}, None, defer=1)
+
+    def test_each_replica_exports_to_its_own_rollout_folder(self):
+        """Rollout replica ``dp_rank * cp + cp_rank`` loads ``cp<that>/``."""
+        assert _dp_actor(1, cp=2, cp_rank=1).replica == 3
+        assert _dp_actor(0, cp=2, cp_rank=1).replica == 1
+        assert _actor(cp=2, cp_rank=1).replica == 1
+
+    def test_dp_and_a_pipeline_or_a_foreign_group_are_refused(self):
+        g = _grid()
+        g.dp, g.dp_rank, g.group = 2, 0, "replica"
+        with pytest.raises(ValueError, match="replica group"):
+            ga.H3GridActor(_model(), g, sp=True, strict_boundaries=False, group="world")
+
+    def test_the_g5_tool_refuses_dp_with_pp(self):
+        import argparse
+
+        from tools.validation.models.h3_grid_train_step import _check_args
+
+        args = dict(optimizer_steps=2, passes=3, tp=2, cp=1, inject=None)
+        _check_args(argparse.ArgumentParser(), argparse.Namespace(**args, pp=1, dp=2))
+        with pytest.raises(SystemExit):
+            _check_args(argparse.ArgumentParser(), argparse.Namespace(**args, pp=2, dp=2))

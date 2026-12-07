@@ -43,6 +43,7 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.collectives import DeterministicCollective
@@ -50,7 +51,8 @@ from rl_engine.distributed.algorithms.hierarchical import tree_add
 
 CONTRACT = "h3-parallel-v2"
 # Column-parallel kernels: Q/K/V keep their row's ``h3-projection-gemm-v1``; gate/up runs its row's.
-KERNELS = {"projection": g.gemm, "fixed": fx.gemm}
+# Both run on quack where it gives the same bytes (``base_gemm``, ``h3-base-gemm-v1``).
+KERNELS = {"projection": bg.projection, "fixed": bg.gemm}
 
 
 def kernel_of(name: str):
@@ -158,7 +160,7 @@ def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
 # --- Row-parallel linear (reduction over the sharded axis) ---------------------------------------
 
 
-def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=fx.gemm) -> torch.Tensor:
+def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) -> torch.Tensor:
     """FP32 balanced-tree sum of this rank's ``8/tp`` K-units of ``x @ w.T``.
 
     ``kernel`` is the rows' ``fixed_fp32_gemm`` for the O / down base; the LoRA ``z = x A^T`` of
@@ -211,11 +213,11 @@ class _RowParallel(torch.autograd.Function):
         if ctx.scatter:  # sequence-parallel: the rows of dY are sharded; gather them (exact)
             grad = ctx.collective.all_gather(grad.contiguous())
         grad = grad.contiguous()
-        dx = fx.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
+        dx = bg.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
         # reduction over tokens: with CP the rows of every CP rank, so the token sweep is the
         # unsharded one (each CP rank computes the same dW; no partial sums are merged)
         dw = (
-            fx.gemm(
+            bg.gemm(
                 _cp_rows(grad, ctx.cp_shard, ctx.cp_group),
                 _cp_rows(x, ctx.cp_shard, ctx.cp_group),
                 a_t=True,
@@ -673,16 +675,16 @@ class _SeqLinear(torch.autograd.Function):
     def forward(ctx, x, w, shard, group):
         ctx.save_for_backward(x, w)
         ctx.shard, ctx.group = shard, group
-        return g.gemm(x, w, b_t=True)
+        return bg.projection(x, w, b_t=True)
 
     @staticmethod
     def backward(ctx, grad):
         x, w = ctx.saved_tensors
         grad = grad.contiguous()
-        dx = g.gemm(grad, w)
+        dx = bg.projection(grad, w)
         full_x = gather_packed(x, ctx.shard, ctx.group)
         full_g = gather_packed(grad, ctx.shard, ctx.group)
-        return dx, g.gemm(full_g, full_x, a_t=True), None, None
+        return dx, bg.projection(full_g, full_x, a_t=True), None, None
 
 
 def seq_sharded_linear(x, w, shard: SeqShard, group=None):
