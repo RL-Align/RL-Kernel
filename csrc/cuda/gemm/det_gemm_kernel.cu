@@ -477,10 +477,15 @@ bool launch_sm90(const nv_bf16* A, const nv_bf16* Bt, output_t* C,
 }
 #endif  // RL_KERNEL_ENABLE_SM90
 
+// Called on every GEMM. cudaGetDeviceProperties queries every property and costs about a
+// millisecond of host time, which the GPU spends idle at decode sizes; a single attribute query
+// is cheap. The value only selects the kernel, so the bytes are unchanged.
 int sm_major() {
-  int dev = 0; cudaGetDevice(&dev);
-  cudaDeviceProp p{}; cudaGetDeviceProperties(&p, dev);
-  return p.major;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  int major = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+  return major;
 }
 inline const nv_bf16* bf16(const torch::Tensor& t) {
   return reinterpret_cast<const nv_bf16*>(t.data_ptr<at::BFloat16>());

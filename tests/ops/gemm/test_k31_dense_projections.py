@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Kimi-K3.1 dense projections (RFC #924 item 09): strict GEMM profiles on every K3.1 shape.
+
+For each projection family and each available strict profile:
+
+* forward and input-gradient rows are byte-identical whether a token is computed alone
+  (decode), in a small batch or in the full batch (prefill);
+* every rollout-side fused projection, sliced to a part, equals that part's split projection;
+* the tree profile's scalar fallback is reported and fails closed unless allowed.
+
+``tree`` needs the compiled det_gemm kernels; ``nosplitk`` needs SM90 and the cuBLASLt startup
+contract (``CUBLAS_WORKSPACE_CONFIG=:16:8 CUBLASLT_WORKSPACE_SIZE=1``).
+"""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+import torch
+
+from rl_engine.contracts.operators.dense_projections import kimi_k31_dense_projection_contract
+from tests.contracts.operators.test_dense_projections_contract import K31_CONFIG
+
+CONTRACT = kimi_k31_dense_projection_contract(K31_CONFIG)
+T = 129  # not a multiple of the 128-row SM90 tile, so full-batch rows are padded
+SUBSETS = ((0, 1), (5, 12), (64, 129))
+
+
+def _has_tree() -> bool:
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        return False
+    from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+
+    return _EXT_AVAILABLE and hasattr(_C, "det_gemm_fwd_rhs_transposed")
+
+
+def _has_nosplitk() -> bool:
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] == 9
+        and os.getenv("CUBLAS_WORKSPACE_CONFIG", "") == ":16:8"
+        and os.getenv("CUBLASLT_WORKSPACE_SIZE", "") == "1"
+    )
+
+
+def _sm90_tree_compiled() -> bool:
+    if not _has_tree():
+        return False
+    from rl_engine.backends.extension import _C
+
+    return bool(_C.det_gemm_sm90_compiled()) and torch.cuda.get_device_capability()[0] >= 9
+
+
+PROFILES = [
+    pytest.param("tree", marks=pytest.mark.skipif(not _has_tree(), reason="needs det_gemm")),
+    pytest.param(
+        "nosplitk",
+        marks=pytest.mark.skipif(not _has_nosplitk(), reason="needs SM90 + cuBLASLt contract"),
+    ),
+]
+SHAPES = sorted(CONTRACT.shape_families().items())  # one representative family per shape
+
+
+def _weight(out_f, in_f, seed):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    return (torch.randn(out_f, in_f, device="cuda", generator=gen) * in_f**-0.5).to(torch.bfloat16)
+
+
+def _x(rows, in_f, seed):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    return torch.randn(rows, in_f, device="cuda", generator=gen).to(torch.bfloat16)
+
+
+def _fwd_dx(x, w, dy, family, profile):
+    from rl_engine.ops.gemm.k31_projection import k31_projection
+
+    xg = x.clone().requires_grad_()
+    y = k31_projection(xg, w, family=family, profile=profile, allow_scalar=True)
+    (dx,) = torch.autograd.grad(y, xg, dy)
+    return y.detach(), dx
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("shape, names", SHAPES, ids=[n[0] for _, n in SHAPES])
+def test_rows_are_batch_invariant(shape, names, profile):
+    """Decode (1 row), small batches and the full batch give the same bytes per token."""
+    family = CONTRACT.families[names[0]]
+    out_f, in_f = shape
+    w = _weight(out_f, in_f, seed=out_f + in_f)
+    x = _x(T, in_f, seed=1)
+    dy = _x(T, out_f, seed=2)
+    y_full, dx_full = _fwd_dx(x, w, dy, family, profile)
+    assert y_full.shape == (T, out_f) and dx_full.shape == (T, in_f)
+    for lo, hi in SUBSETS:
+        y, dx = _fwd_dx(x[lo:hi], w, dy[lo:hi], family, profile)
+        assert torch.equal(y, y_full[lo:hi]), f"forward rows {lo}:{hi} differ"
+        assert torch.equal(dx, dx_full[lo:hi]), f"dx rows {lo}:{hi} differ"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("name", sorted(CONTRACT.fused))
+def test_fused_rollout_projection_equals_split_projections(name, profile):
+    """SGLang's fused GEMM, sliced per part, equals the trainer's split GEMMs byte for byte."""
+    from rl_engine.ops.gemm.k31_projection import k31_fused_projection, k31_projection
+
+    fused = CONTRACT.fused[name]
+    parts = [CONTRACT.families[p] for p in fused.parts]
+    weights = [_weight(*p.shape, seed=10 + i) for i, p in enumerate(parts)]
+    x = _x(T, fused.in_features, seed=3)
+    with torch.no_grad():
+        got = k31_fused_projection(x, weights, fused=fused, profile=profile, allow_scalar=True)
+        for part, w, y in zip(parts, weights, got, strict=True):
+            ref = k31_projection(x, w, family=part, profile=profile, allow_scalar=True)
+            assert torch.equal(y, ref), f"{part.name} slice of {name} differs"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_weight_gradient_is_deterministic(profile):
+    from rl_engine.ops.gemm.k31_projection import k31_projection
+
+    family = CONTRACT.families["mla.q_a_proj"]
+    w = _weight(*family.shape, seed=5)
+    x, dy = _x(T, family.in_features, 6), _x(T, family.out_features, 7)
+
+    def dw():
+        wg = w.clone().requires_grad_()
+        y = k31_projection(x, wg, family=family, profile=profile)
+        return torch.autograd.grad(y, wg, dy)[0]
+
+    a, b = dw(), dw()
+    assert a.shape == family.shape and a.dtype == torch.bfloat16
+    assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("name", ["kda.q_proj", "mla.kv_b_proj", "mlp.down_proj"])
+def test_accuracy_vs_fp64(name, profile):
+    from rl_engine.ops.gemm.k31_projection import k31_projection
+
+    family = CONTRACT.families[name]
+    w = _weight(*family.shape, seed=8)
+    x = _x(64, family.in_features, seed=9)
+    with torch.no_grad():
+        y = k31_projection(x, w, family=family, profile=profile, allow_scalar=True)
+    ref = x.double() @ w.double().t()
+    rel = float((y.double() - ref).norm() / ref.norm())
+    # One BF16 rounding is ~2e-3 relative L2; the tree adds one rounding per level.
+    assert rel < (4e-3 if profile == "nosplitk" else 1.5e-2), rel
+
+
+@pytest.mark.skipif(not _has_tree(), reason="needs det_gemm")
+def test_tree_scalar_fallback_fails_closed_and_is_reported():
+    from rl_engine.ops.gemm.k31_projection import k31_projection, projection_provenance
+
+    family = CONTRACT.families["kda.b_proj"]  # N = 96: never the SM90 path
+    w = _weight(*family.shape, seed=11)
+    x = _x(4, family.in_features, seed=12)
+    with pytest.raises(RuntimeError, match="scalar kernel"):
+        k31_projection(x, w, family=family, profile="tree")
+    info = projection_provenance(*family.shape, profile="tree")
+    assert info["routes"]["fwd"] == "scalar" and info["scalar_leaf_widths"]["fwd"] == [28]
+    assert k31_projection(x, w, family=family, profile="tree", allow_scalar=True).shape == (4, 96)
+
+
+@pytest.mark.skipif(not _sm90_tree_compiled(), reason="needs the SM90 det_gemm kernel")
+def test_tree_column_slice_breaks_when_the_route_changes():
+    """A part whose split GEMM takes the scalar route differs from its slice of a fused GEMM
+    that takes the SM90 route (different leaf widths): fusing must not change the route."""
+    from rl_engine.ops.gemm.k31_projection import projection_provenance
+
+    from rl_engine.backends.extension import _C
+
+    b = _weight(96, 7168, seed=13)  # kda.b_proj
+    pad = _weight(32, 7168, seed=14)  # make the fused N a multiple of 64
+    x = _x(T, 7168, seed=15)
+    split = _C.det_gemm_fwd_rhs_transposed(x, b)
+    fused = _C.det_gemm_fwd_rhs_transposed(x, torch.cat([b, pad]))[:, :96]
+    assert projection_provenance(96, 7168, profile="tree")["routes"]["fwd"] == "scalar"
+    assert projection_provenance(128, 7168, profile="tree")["routes"]["fwd"] == "sm90"
+    assert not torch.equal(split, fused)
+
+
+def test_profile_and_shape_validation():
+    from rl_engine.ops.gemm.k31_projection import k31_projection
+
+    family = CONTRACT.families["kda.f_a_proj"]
+    w = torch.zeros(family.shape, dtype=torch.bfloat16)
+    x = torch.zeros(2, family.in_features, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="CUDA"):
+        k31_projection(x, w, family=family, profile="tree")
+    with pytest.raises(ValueError, match=r"weight must be \[128, 7168\]"):
+        k31_projection(x, w[:64], family=family, profile="tree")
+    with pytest.raises(ValueError, match="BF16"):
+        k31_projection(x.float(), w, family=family, profile="tree")
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError, match="profile"):
+            k31_projection(x.cuda(), w.cuda(), family=family, profile="cublas")
