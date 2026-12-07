@@ -55,6 +55,37 @@ def drop_flags(train_args: str, flags: tuple[str, ...] = DROPPED_FROM_RECIPE) ->
     return " ".join(shlex.quote(t) for t in tokens if t not in flags)
 
 
+# --loss policy: the recipe's score-centering switches -> Miles' GRPO policy loss (row 54's
+# ``--loss policy``). Its logprob goes through ``math_utils.compute_log_probs`` (item 39's ``logp``
+# seam); score-centering's ``selected_log_probs_and_entropy`` is not bound by item 39.
+LOSS_SWAP = {"--loss-type": "policy_loss"}
+LOSS_DROPPED = ("--rollout-top-logprobs-num", "--score-centering-is")
+
+
+def swap_loss(train_args: str) -> str:
+    """Replace the recipe's score-centering loss by ``policy_loss`` in Miles' argument string."""
+    import shlex
+
+    tokens, out, i = shlex.split(train_args), [], 0
+    seen = set()
+    while i < len(tokens):
+        t = tokens[i]
+        if t in LOSS_SWAP:
+            out += [t, LOSS_SWAP[t]]
+            seen.add(t)
+            i += 2
+        elif t in LOSS_DROPPED:
+            seen.add(t)
+            i += 2
+        else:
+            out.append(t)
+            i += 1
+    missing = set(LOSS_SWAP) - seen
+    if missing:
+        raise ValueError(f"recipe has no {sorted(missing)}")
+    return " ".join(shlex.quote(t) for t in out)
+
+
 def _plain(value: Any) -> Any:
     try:
         json.dumps(value)
@@ -87,6 +118,13 @@ def main() -> None:
         help="appended Miles flags; only for a separately labelled arm "
         "(e.g. an already-aligned mode), "
         "never for the native / strict pair",
+    )
+    p.add_argument(
+        "--loss",
+        choices=("recipe", "policy"),
+        default="recipe",
+        help="policy: Miles' GRPO policy_loss instead of the recipe's score_centering "
+        "(same in both arms; a separately labelled cell)",
     )
     p.add_argument("--dry-run", action="store_true", help="write launch.json and stop")
     a = p.parse_args()
@@ -143,9 +181,15 @@ def main() -> None:
     def execute_train_inner(self: Any, *, request: Any, config: Any, guard: Any) -> None:
         captured["recipe_train_args"] = request.train_args
         # ExecuteTrainRequest is a frozen pydantic model
-        request = request.model_copy(update={"train_args": drop_flags(request.train_args)})
+        train_args = drop_flags(request.train_args)
+        if a.loss == "policy":
+            train_args = swap_loss(train_args)
+        request = request.model_copy(update={"train_args": train_args})
         captured["train_args"] = request.train_args
         captured["dropped_from_recipe"] = list(DROPPED_FROM_RECIPE)
+        captured["loss"] = a.loss
+        if a.loss == "policy":
+            captured["loss_swap"] = {"replaced": LOSS_SWAP, "dropped": list(LOSS_DROPPED)}
         captured["megatron_model_type"] = request.megatron_model_type
         captured["extra_env_vars"] = dict(request.extra_env_vars)
         captured["config_extra_env_vars"] = config.extra_env_vars

@@ -139,9 +139,11 @@ def build_cell(spec: dict[str, str], warmup: int) -> dict[str, Any]:
     return {
         "cell": spec["label"],
         "checker_mode": conditions.get("checker_mode", "upstream"),
+        "substituted_fields": conditions.get("substituted_fields", []),
         "conditions_schema": conditions["schema"],
         # set when #992 rejected only the strict arm's provenance (conditions-only record)
         "strict_provenance": conditions.get("strict_provenance", {"accepted": True}),
+        "algorithm": conditions["match"]["algorithm"],
         "topology": topo,
         "workload": {k: conditions["match"]["workload"].get(k) for k in WORKLOAD_KEYS},
         "steps": steps,
@@ -208,10 +210,16 @@ def charts(result: dict[str, Any], out_dir: Path) -> list[Path]:
             ax.set_ylabel(unit)
         topo = cell["topology"]
         title = (
-            f"Kimi-K3.1 fixture | Miles W4A16 LoRA | {cell['cell']} | "
+            f"Kimi-K3.1 fixture | Miles W4A16 LoRA, {cell.get('algorithm', 'score_centering')} "
+            f"| {cell['cell']} | "
             f"{topo['nodes']}x8 {topo['gpu']} | "
             f"medians of {cell['steps'] - cell['warmup']} measured steps"
         )
+        if "algorithm" in cell.get("substituted_fields", []):
+            title += (
+                f"\nloss substituted for #992's pinned score_centering ({cell['checker_mode']}); "
+                "conditions only"
+            )
         provenance = cell.get("strict_provenance") or {}
         if provenance.get("accepted") is False:
             title += (

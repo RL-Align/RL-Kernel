@@ -36,3 +36,20 @@ def test_drop_flags_removes_only_the_listed_switches():
 def test_drop_flags_is_identity_without_the_switches():
     recipe = "--loss-type score_centering --seed 1"
     assert shlex.split(arm.drop_flags(recipe)) == shlex.split(recipe)
+
+
+def test_swap_loss_replaces_score_centering_by_policy_loss():
+    recipe = (
+        "--sglang-chunked-prefill-size 4096 --loss-type score_centering "
+        "--rollout-top-logprobs-num 128 --score-centering-is none "
+        "--disable-grpo-std-normalization --seed 1234"
+    )
+    assert shlex.split(arm.swap_loss(recipe)) == [
+        "--sglang-chunked-prefill-size", "4096", "--loss-type", "policy_loss",
+        "--disable-grpo-std-normalization", "--seed", "1234",
+    ]  # fmt: skip
+
+
+def test_swap_loss_refuses_a_recipe_without_a_loss_type():
+    with pytest.raises(ValueError, match="--loss-type"):
+        arm.swap_loss("--seed 1")

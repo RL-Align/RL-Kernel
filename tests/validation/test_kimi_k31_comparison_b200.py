@@ -107,7 +107,7 @@ def test_992_strict_provenance_and_pins_still_apply():
         b200.compare(native, strict)
 
 
-def _cli(tmp_path, native, strict):
+def _cli(tmp_path, native, strict, *extra):
     import json
     import subprocess
     import sys
@@ -120,7 +120,7 @@ def _cli(tmp_path, native, strict):
     proc = subprocess.run(
         [sys.executable, "-m", "tools.validation.kimi_k31_comparison_b200",
          "--native", str(tmp_path / "n.json"), "--strict", str(tmp_path / "s.json"),
-         "--out", str(out)],
+         "--out", str(out), *extra],
         capture_output=True,
     )  # fmt: skip
     return proc.returncode, json.loads(out.read_text())
@@ -156,3 +156,57 @@ def test_other_mismatches_still_give_a_rejection_even_with_bad_provenance(tmp_pa
 def test_a_passing_pair_gives_a_comparison_check(tmp_path):
     rc, record = _cli(tmp_path, *b200_pair())
     assert rc == 0 and record["schema"] == "kimi-k31.comparison-check.v1"
+
+
+def _policy_pair():
+    native, strict = b200_pair()
+    for run in (native, strict):
+        run["match"]["algorithm"] = "policy_loss"
+    return native, strict
+
+
+def test_policy_loss_cell_is_rejected_without_the_loss_mode(tmp_path):
+    rc, record = _cli(tmp_path, *_policy_pair())
+    assert rc == 1
+    assert "Do not substitute a different native workload" in record["reason"]
+
+
+def test_loss_mode_never_gives_a_comparison_check(tmp_path):
+    native, strict = _policy_pair()
+    rc, record = _cli(tmp_path, native, strict, "--substitute-loss")
+    assert rc == 2
+    assert record["schema"] == b200.CONDITIONS_ONLY
+    assert record["checker_mode"] == b200.LOSS_MODE
+    assert "algorithm" in record["substituted_fields"]
+    assert record["substituted_values"]["algorithm"] == "policy_loss"
+    assert record["match"]["algorithm"] == "policy_loss"
+    assert record["strict_provenance"] == {
+        "accepted": True, "failures": [], "observed": strict["provenance"],
+    }  # fmt: skip
+
+
+def test_loss_mode_still_reports_provenance_failures(tmp_path):
+    native, strict = _policy_pair()
+    strict["provenance"]["fallback_count"] = 2
+    rc, record = _cli(tmp_path, native, strict, "--substitute-loss")
+    assert rc == 2
+    assert record["strict_provenance"]["accepted"] is False
+    assert record["strict_provenance"]["failures"] == ["fallback_count=2"]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda n, s: s["match"].update(algorithm="score_centering"),  # arms differ
+        lambda n, s: (n["match"].update(algorithm="score_centering"),
+                      s["match"].update(algorithm="score_centering")),  # nothing to substitute
+        lambda n, s: s["match"].update(precision="BF16"),  # other #992 pins still apply
+    ],
+)  # fmt: skip
+def test_loss_mode_rejections(tmp_path, mutate):
+    native, strict = _policy_pair()
+    mutate(native, strict)
+    rc, record = _cli(tmp_path, native, strict, "--substitute-loss")
+    assert rc == 1
+    assert record["schema"] == "kimi-k31.comparison-rejection.v1"
+    assert record["checker_mode"] == b200.LOSS_MODE

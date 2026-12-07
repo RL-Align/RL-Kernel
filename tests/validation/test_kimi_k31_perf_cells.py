@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 
@@ -41,7 +42,8 @@ def _conditions(tmp_path) -> str:
         "native_run_id": "n", "strict_run_id": "s",
         "checker_mode": "b200-reduced-fixture-scope-substituted",
         "match": {"steps": 3, "topology": {"gpu": "B200", "nodes": 1, "gpus_per_node": 8},
-                  "workload": {"model": "fixture", "layers": 4}},
+                  "workload": {"model": "fixture", "layers": 4},
+                  "algorithm": "score_centering"},
     }  # fmt: skip
     path = tmp_path / "comparison.json"
     path.write_text(json.dumps(report))
@@ -130,3 +132,26 @@ def test_conditions_only_record_is_accepted_and_labelled_rejection_is_not(tmp_pa
     )
     with pytest.raises(ValueError, match="matched conditions"):
         cells.build_cell(spec, warmup=1)
+
+
+def test_loss_substituted_cell_keeps_its_algorithm_and_mode(tmp_path):
+    path = Path(_conditions(tmp_path))
+    record = json.loads(path.read_text())
+    record["schema"] = "kimi-k31.comparison-conditions-only.v1"
+    record["checker_mode"] = "b200-reduced-fixture-scope-and-loss-substituted"
+    record["substituted_fields"] = ["model_revision", "algorithm"]
+    record["match"]["algorithm"] = "policy_loss"
+    record["strict_provenance"] = {"accepted": True, "failures": []}
+    path.write_text(json.dumps(record))
+    spec = cells.parse_cell(
+        f"label=4L-1node-policy,conditions={path},"
+        f"native={_write(tmp_path, 'n.jsonl', _rows('n', 10.0, 1000))},"
+        f"strict={_write(tmp_path, 's.jsonl', _rows('s', 12.0, 1000))}"
+    )
+    cell = cells.build_cell(spec, warmup=1)
+    assert cell["algorithm"] == "policy_loss"
+    assert "algorithm" in cell["substituted_fields"]
+    assert cell["strict_provenance"]["accepted"] is True
+    if importlib.util.find_spec("matplotlib"):
+        written = cells.charts({"cells": [cell]}, tmp_path / "c")
+        assert {p.name for p in written} >= {"perf-4L-1node-policy.png"}

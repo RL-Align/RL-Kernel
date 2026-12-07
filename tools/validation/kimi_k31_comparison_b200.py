@@ -23,6 +23,13 @@ condition verified (with a passing provenance stub in a copy), plus the list of 
 that failed and the observed provenance. #994 and #995 do not accept that schema; row 55's cell
 report does, labelled.
 
+Loss substitution (``--substitute-loss``): #992 also pins ``algorithm == score_centering``.
+Item 39 does not bind that loss's selected logprob, so a strict arm cannot show independent logp
+with it. A cell that runs Miles' GRPO ``policy_loss`` instead (both arms identical) is checked with
+``algorithm`` substituted too, under ``checker_mode`` ``b200-reduced-fixture-scope-and-loss-
+substituted``. Its result is always a conditions-only record, never a comparison check, and
+``strict_provenance.accepted`` reports whether the real strict provenance passes.
+
 The report keeps #992's schema and fields (so #994's report and #995's bundle accept it) with the
 *real* match block, and adds ``checker_mode``, ``substituted_fields``, ``substituted_values`` and
 ``upstream_checker``. It is a B200 cell, never a 32xH200 result.
@@ -40,6 +47,10 @@ from typing import Any
 from tools.validation import kimi_k31_comparison as upstream
 
 MODE = "b200-reduced-fixture-scope-substituted"
+# Separate label: #992 also pins algorithm == score_centering ("Do not substitute a different
+# native workload"). A loss-substituted cell is never written as a comparison check.
+LOSS_MODE = "b200-reduced-fixture-scope-and-loss-substituted"
+PINNED_ALGORITHM = "score_centering"
 SCOPE_TOPOLOGY = {
     "gpu": "H200",
     "nodes": 4,
@@ -75,6 +86,8 @@ def _set(match: dict[str, Any], dotted: str, value: Any) -> None:
 def _scope_value(dotted: str) -> Any:
     if dotted == "model_revision":
         return upstream.MODEL_REV
+    if dotted == "algorithm":
+        return PINNED_ALGORITHM
     return copy.deepcopy(_get({"topology": SCOPE_TOPOLOGY}, dotted))
 
 
@@ -109,27 +122,46 @@ def strict_provenance_failures(strict: dict[str, Any]) -> list[str]:
     return failures
 
 
-def conditions_only(native: dict[str, Any], strict: dict[str, Any]) -> dict[str, Any]:
-    """#992 with the strict provenance stubbed in a copy; only when provenance alone fails."""
+def conditions_only(
+    native: dict[str, Any], strict: dict[str, Any], substitute_loss: bool = False
+) -> dict[str, Any]:
+    """#992 with the strict provenance stubbed in a copy.
+
+    Without ``substitute_loss``: only when provenance alone fails. With it, always (a
+    loss-substituted cell is never a comparison check); ``strict_provenance.accepted`` then says
+    whether the real strict provenance passes #992's checks.
+    """
     failures = strict_provenance_failures(strict)
-    if not failures:
+    if not failures and not substitute_loss:
         raise ValueError("strict provenance passes; use compare()")
     stubbed = copy.deepcopy(strict)
     stubbed["provenance"] = {**stubbed.get("provenance", {}), **_PASSING_STRICT_PROVENANCE}
-    report = compare(native, stubbed)  # raises on any other condition
+    report = compare(native, stubbed, substitute_loss)  # raises on any other condition
     report["schema"] = CONDITIONS_ONLY
     report["strict_provenance"] = {
-        "accepted": False,
+        "accepted": not failures,
         "failures": failures,
         "observed": copy.deepcopy(strict.get("provenance")),
     }
-    report["acceptance"] = (
-        "conditions only (every #992 check except strict provenance); NOT a #992 comparison check"
-    )
+    if substitute_loss:
+        report["acceptance"] = (
+            f"conditions only (every #992 check, with algorithm {native['match']['algorithm']!r} "
+            f"substituted for the pinned {PINNED_ALGORITHM!r}); NOT a #992 comparison check"
+        )
+    else:
+        report["acceptance"] = (
+            "conditions only (every #992 check except strict provenance); "
+            "NOT a #992 comparison check"
+        )
     return report
 
 
-def compare(native: dict[str, Any], strict: dict[str, Any]) -> dict[str, Any]:
+def compare(
+    native: dict[str, Any], strict: dict[str, Any], substitute_loss: bool = False
+) -> dict[str, Any]:
+    fields = SCOPE_FIELDS + (("algorithm",) if substitute_loss else ())
+    if substitute_loss and native["match"].get("algorithm") == PINNED_ALGORITHM:
+        raise ValueError(f"--substitute-loss on a {PINNED_ALGORITHM} cell")
     try:
         verdict = upstream.compare(copy.deepcopy(native), copy.deepcopy(strict))
         upstream_result = {"result": "accepted", "report": verdict}
@@ -137,19 +169,19 @@ def compare(native: dict[str, Any], strict: dict[str, Any]) -> dict[str, Any]:
         upstream_result = {"result": "rejected", "reason": f"{type(exc).__name__}: {exc}"}
 
     substituted: dict[str, Any] = {}
-    for dotted in SCOPE_FIELDS:
+    for dotted in fields:
         a, b = _get(native["match"], dotted), _get(strict["match"], dotted)
         if json.dumps(a, sort_keys=True) != json.dumps(b, sort_keys=True):
             raise ValueError(f"Unmatched scope field between arms: {dotted}")
         substituted[dotted] = a
     native_s, strict_s = copy.deepcopy(native), copy.deepcopy(strict)
     for run in (native_s, strict_s):
-        for dotted in SCOPE_FIELDS:
+        for dotted in fields:
             _set(run["match"], dotted, _scope_value(dotted))
-    report = upstream.compare(native_s, strict_s)  # raises on any non-scope condition
+    report = upstream.compare(native_s, strict_s)  # raises on any non-substituted condition
     report["match"] = copy.deepcopy(native["match"])
-    report["checker_mode"] = MODE
-    report["substituted_fields"] = list(SCOPE_FIELDS)
+    report["checker_mode"] = LOSS_MODE if substitute_loss else MODE
+    report["substituted_fields"] = list(fields)
     report["substituted_values"] = substituted
     report["upstream_checker"] = upstream_result
     report["acceptance"] = (
@@ -159,8 +191,19 @@ def compare(native: dict[str, Any], strict: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
-def check(native: dict[str, Any], strict: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """(record, exit code): 0 comparison check, 2 conditions-only, 1 labelled rejection."""
+def check(
+    native: dict[str, Any], strict: dict[str, Any], substitute_loss: bool = False
+) -> tuple[dict[str, Any], int]:
+    """(record, exit code): 0 comparison check, 2 conditions-only, 1 labelled rejection.
+
+    With ``substitute_loss`` the result is never a comparison check (exit 2 or 1).
+    """
+    if substitute_loss:
+        try:
+            return conditions_only(native, strict, substitute_loss=True), 2
+        except (ValueError, KeyError, TypeError) as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+        return _rejection(native, strict, reason, LOSS_MODE), 1
     try:
         return compare(native, strict), 0
     except (ValueError, KeyError, TypeError) as exc:
@@ -172,15 +215,21 @@ def check(native: dict[str, Any], strict: dict[str, Any]) -> tuple[dict[str, Any
             return record, 2
         except (ValueError, KeyError, TypeError) as exc:
             reason = f"{type(exc).__name__}: {exc}"
+    return _rejection(native, strict, reason, MODE), 1
+
+
+def _rejection(
+    native: dict[str, Any], strict: dict[str, Any], reason: str, mode: str
+) -> dict[str, Any]:
     # a labelled rejection record, not a comparison-check: #994 / #995 must not accept it
     return {
         "schema": "kimi-k31.comparison-rejection.v1",
-        "checker_mode": MODE,
+        "checker_mode": mode,
         "native_run_id": native.get("run_id"),
         "strict_run_id": strict.get("run_id"),
         "conditions_match": False,
         "reason": reason,
-    }, 1
+    }
 
 
 def main() -> None:
@@ -190,9 +239,15 @@ def main() -> None:
     p.add_argument("--native", type=Path, required=True)
     p.add_argument("--strict", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument(
+        "--substitute-loss",
+        action="store_true",
+        help=f"cell runs a loss other than the pinned {PINNED_ALGORITHM}: also substitute "
+        f"'algorithm' ({LOSS_MODE}); always a conditions-only record, never a comparison check",
+    )
     args = p.parse_args()
     native, strict = json.loads(args.native.read_text()), json.loads(args.strict.read_text())
-    report, rc = check(native, strict)
+    report, rc = check(native, strict, args.substitute_loss)
     with args.out.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
