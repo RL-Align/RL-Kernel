@@ -17,3 +17,10 @@ Plan without allocating GPUs:
 After the operator verifies all nodes, repeat with --execute --confirm-h200-cluster. The full check hashes all official shards and can take substantial storage I/O; run staging before paid GPU allocation where possible. No new GPU instance is created by the script. A zero exit code only means the launcher exited normally.
 
 Acceptance: record resolved trainer and rollout configuration, actual runtime versions, at least one effective update, then a new rollout using the refreshed adapter. Export independently recomputed token logprob evidence for later comparison; reusing the rollout logprob in the loss is not a parity measurement. The native launcher, exact checkpoint, and 32-GPU execution are not yet validated by RL-Kernel. No measured results in this PR.
+
+Single-H100 validation used PyTorch CUDA to enumerate and exercise the local
+device and passed its actual GPU count to the same resource-count check used
+by execution preflight. The check rejected the one-device inventory.
+See [the H100 log](../../reports/kimi-k31-h100/baseline/h100.log).
+The pinned launcher was inspected statically. Ray and the full checkpoint
+preflight require the declared cluster and staged dependencies.
