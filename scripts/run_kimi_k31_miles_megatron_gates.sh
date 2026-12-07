@@ -103,7 +103,9 @@ for rb in sorted(out.glob("*/rb")):
           f" logp_entries={s['ops']['logp'].get('entries')}")
     for op in ("kda_conv", "kda_norm"):  # actual == ["cuda"]: no native (fla) call
         if op in s["ops"]:
-            print(f"{'':16s} {op}: requested={s['ops'][op]['requested']} actual={s['ops'][op]['actual']}")
+            o = s["ops"][op]
+            print(f"{'':16s} {op}: requested={o['requested']} actual={o['actual']}"
+                  f" entries={o.get('entries')}")
 text = (out / "logp_paths_probe.json").read_text()
 probe = json.loads(text[text.index("{"):]) if "{" in text else {}
 print("logp_paths_probe ok =", probe.get("ok"))

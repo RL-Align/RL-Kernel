@@ -243,6 +243,11 @@ def main(argv: list[str] | None = None) -> int:
     config = _config(args.layers, args.experts)
     spec = build_kimi_k3_spec(config, mla_attention=KimiK31DSAAttention)
     block = TransformerBlock(config, spec, post_process=True).cuda()
+    # as Miles' get_model does: re-cast the parameters the model marks (the KDA conv weights
+    # train in FP32, as Kimi's checkpoints store them)
+    from miles.backends.megatron_utils.fp32_param_utils import enforce_marked_param_dtypes
+
+    forced = enforce_marked_param_dtypes([block])
     lm_head = torch.randn(VOCAB, config.hidden_size, device="cuda", dtype=torch.bfloat16) * 0.02
     weights = _weights_digest(block)
 
@@ -296,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     picked = [n for n in GRAD_PARAMS if n in with_grad] or with_grad[:: max(1, len(with_grad) // 8)]
     grads = {n: _sha(named[n].grad) for n in picked}
     result = {
+        "forced_param_dtypes": {n: str(named[n].dtype) for n in sorted(forced)},
         "layers": args.layers,
         "experts": args.experts,
         "loss_type": args.loss,

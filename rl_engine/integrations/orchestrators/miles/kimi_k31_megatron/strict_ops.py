@@ -268,7 +268,10 @@ def make_causal_short_conv(backend: str, readback: Readback) -> Callable[..., to
             y, _ = kda_short_conv(x2d, weight.contiguous(), cu)
         else:
             y = _GoldenShortConv.apply(x2d, weight.contiguous(), cu.to(torch.int64).cpu())
-        readback.visit("kda_conv", backend_name, profile)
+        # the entry records the weight dtype (Miles trains the KDA conv weights in FP32)
+        readback.visit(
+            "kda_conv", backend_name, profile, entry=f"weight_{str(weight.dtype).split('.')[-1]}"
+        )
         return y.reshape(batch, seq_len, channels)
 
     causal_short_conv._rlk_strict = backend  # type: ignore[attr-defined]

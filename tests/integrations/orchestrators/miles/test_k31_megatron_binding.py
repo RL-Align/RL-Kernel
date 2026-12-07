@@ -368,6 +368,7 @@ def test_strict_binds_kda_short_conv_and_gated_norm(monkeypatch, fresh_state):
 
     snap = binding.state().readback.snapshot()
     assert snap["ops"]["kda_conv"]["visits_by_backend"] == {"golden": 3}
+    assert snap["ops"]["kda_conv"]["entries"] == {"weight_float32": {"golden": 3}}
     assert snap["ops"]["kda_norm"]["visits_by_backend"] == {"golden": 2}
     assert not any("kda_short_conv" in u or "gated_output_norm" in u for u in snap["unbound"])
 
