@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <limits>
 
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
@@ -323,6 +324,26 @@ void rmsnorm_backward_dx_cuda(
   torch::Tensor rstd,
   torch::Tensor dx);
 
+void rmsnorm_gated_forward_cuda(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor y,
+  torch::Tensor rstd,
+  double eps,
+  double weight_offset,
+  int64_t activation);
+
+void rmsnorm_gated_backward_dx_cuda(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  torch::Tensor dx,
+  double weight_offset,
+  int64_t activation);
+
 void rmsnorm_backward_partial_dw_cuda(
   torch::Tensor dy,
   torch::Tensor x,
@@ -362,6 +383,27 @@ torch::Tensor k31_miles_base_weight_freeze_guard(
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_cuda(), name, " must be a CUDA tensor");
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
+}
+
+static void rmsnorm_check_weight(const torch::Tensor& x, const torch::Tensor& weight) {
+  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D with positive hidden size");
+  // The kernels address rows as int row * H.
+  TORCH_CHECK(x.numel() <= std::numeric_limits<int>::max(),
+              "x must have at most INT_MAX elements (32-bit row offsets)");
+  TORCH_CHECK(x.scalar_type() == torch::kFloat32 || x.scalar_type() == torch::kFloat16 ||
+              x.scalar_type() == torch::kBFloat16, "x must be float32, float16 or bfloat16");
+  TORCH_CHECK(weight.dim() == 1 && weight.size(0) == x.size(1), "weight must be [H]");
+  TORCH_CHECK(weight.device() == x.device(), "weight must be on the same device as x");
+  TORCH_CHECK(weight.scalar_type() == x.scalar_type() || weight.scalar_type() == torch::kFloat32,
+              "weight must have x dtype or float32");
+}
+
+static void rmsnorm_check_backward(const torch::Tensor& dy, const torch::Tensor& x,
+                                   const torch::Tensor& rstd) {
+  TORCH_CHECK(dy.device() == x.device() && rstd.device() == x.device(),
+              "dy and rstd must be on the same device as x");
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy must have the same dtype as x");
+  TORCH_CHECK(rstd.scalar_type() == torch::kFloat32, "rstd must be float32");
 }
 
 std::vector<torch::Tensor> rmsnorm_forward(
@@ -409,6 +451,72 @@ torch::Tensor rmsnorm_backward_dx(
   return dx;
 }
 
+static void rmsnorm_gated_check(
+  const torch::Tensor& x,
+  const torch::Tensor& weight,
+  const torch::Tensor& gate,
+  int64_t activation)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_weight(x, weight);
+  rmsnorm_check_input(gate, "gate");
+  TORCH_CHECK(gate.device() == x.device(), "gate must be on the same device as x");
+  TORCH_CHECK(gate.sizes() == x.sizes(), "gate must have the same shape as x");
+  TORCH_CHECK(
+    gate.scalar_type() == x.scalar_type(),
+    "gate must have the same dtype as x");
+  // 0 = silu/swish, 1 = sigmoid. Anything else fails closed rather than
+  // silently computing a different activation (RFC #428 section 6, item 7).
+  TORCH_CHECK(
+    activation == 0 || activation == 1,
+    "activation must be 0 (silu) or 1 (sigmoid), got ", activation);
+}
+
+std::vector<torch::Tensor> rmsnorm_gated_forward(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  double eps,
+  double weight_offset,
+  int64_t activation)
+{
+  rmsnorm_gated_check(x, weight, gate, activation);
+
+  auto T = x.size(0);
+  auto y = torch::empty_like(x);
+  auto rstd = torch::empty({T}, x.options().dtype(torch::kFloat32));
+
+  rmsnorm_gated_forward_cuda(x, weight, gate, y, rstd, eps, weight_offset, activation);
+
+  return {y, rstd};
+}
+
+torch::Tensor rmsnorm_gated_backward_dx(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  double weight_offset,
+  int64_t activation)
+{
+  rmsnorm_gated_check(x, weight, gate, activation);
+  rmsnorm_check_input(dy, "dy");
+  rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_backward(dy, x, rstd);
+
+  TORCH_CHECK(dy.sizes() == x.sizes(), "dy must have the same shape as x");
+  TORCH_CHECK(rstd.dim() == 1 && rstd.size(0) == x.size(0), "rstd must be [T]");
+
+  auto dx = torch::empty_like(x);
+
+  rmsnorm_gated_backward_dx_cuda(
+    dy, x, weight, gate, rstd, dx, weight_offset, activation);
+
+  return dx;
+}
+
 torch::Tensor rmsnorm_backward_dw(
   torch::Tensor dy,
   torch::Tensor x,
@@ -418,6 +526,7 @@ torch::Tensor rmsnorm_backward_dw(
   rmsnorm_check_input(dy, "dy");
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_backward(dy, x, rstd);
   rmsnorm_check_input(mask, "mask");
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
@@ -425,8 +534,12 @@ torch::Tensor rmsnorm_backward_dw(
   TORCH_CHECK(rstd.dim() == 1, "rstd must be 1D [T]");
   TORCH_CHECK(mask.dim() == 1, "mask must be 1D [T]");
   TORCH_CHECK(mask.scalar_type() == torch::kBool, "mask must be bool");
+  TORCH_CHECK(mask.device() == x.device(), "mask must be on the same device as x");
+  TORCH_CHECK(x.size(1) > 0, "hidden size must be positive");
   TORCH_CHECK(rstd.size(0) == x.size(0), "rstd.size(0) must equal x.size(0)");
   TORCH_CHECK(mask.size(0) == x.size(0), "mask.size(0) must equal x.size(0)");
+  TORCH_CHECK(x.numel() <= std::numeric_limits<int>::max(),
+              "x must have at most INT_MAX elements (32-bit row offsets)");
 
   auto T = x.size(0);
   auto H = x.size(1);
@@ -677,6 +790,15 @@ std::vector<torch::Tensor> dsv4_logprob_merge(torch::Tensor m, torch::Tensor s, 
                                               double temperature);
 torch::Tensor dsv4_logprob_backward(torch::Tensor z, torch::Tensor targets, torch::Tensor lse,
                                     torch::Tensor grad, double temperature, int64_t col_offset);
+// Kimi-K3.1 KDA q/k/v short convolution (csrc/cuda/linear_attn/k31_kda_short_conv.cu)
+void k31_kda_short_conv_fwd_cuda(torch::Tensor x, torch::Tensor w, torch::Tensor cu_seqlens,
+                                 std::optional<torch::Tensor> initial_state, torch::Tensor y,
+                                 std::optional<torch::Tensor> final_state);
+void k31_kda_short_conv_decode_cuda(torch::Tensor x, torch::Tensor w, torch::Tensor state_pool,
+                                    torch::Tensor slots, torch::Tensor y);
+std::vector<torch::Tensor> k31_kda_short_conv_bwd_cuda(
+    torch::Tensor x, torch::Tensor w, torch::Tensor cu_seqlens,
+    std::optional<torch::Tensor> initial_state, torch::Tensor dy, bool need_dx, bool need_dw);
 // DSv4 mHC (csrc/cuda/mhc/dsv4_mhc.cu)
 std::vector<torch::Tensor> dsv4_mhc_pre(torch::Tensor res, torch::Tensor pmix, torch::Tensor pss,
                                         torch::Tensor scale, torch::Tensor base, double rms_eps,
@@ -859,6 +981,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 logprob: 64 tile partials + target logits -> (logp, lse)");
     m.def("dsv4_logprob_backward", &dsv4_logprob_backward,
           "DSv4 logprob backward: dL/dlogits as BF16 from (logits, targets, lse, dL/dlogp)");
+    m.def("k31_kda_short_conv_fwd", &k31_kda_short_conv_fwd_cuda,
+          "Kimi-K3.1 KDA short conv prefill (k31-kda-short-conv-v1): packed causal conv + SiLU");
+    m.def("k31_kda_short_conv_decode", &k31_kda_short_conv_decode_cuda,
+          "Kimi-K3.1 KDA short conv decode: one token per sequence, in-place state pool");
+    m.def("k31_kda_short_conv_bwd", &k31_kda_short_conv_bwd_cuda,
+          "Kimi-K3.1 KDA short conv backward -> (dx, dw), deterministic");
     m.def("dsv4_mhc_pre", &dsv4_mhc_pre,
           "DSv4 mHC pre (dsv4-mhc-v1): residual + GEMM partials -> (y, post, comb, raw, ss)");
     m.def("dsv4_mhc_head", &dsv4_mhc_head, "DSv4 mHC head: residual + GEMM partials -> (y, raw, ss)");
@@ -1181,6 +1309,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
     m.def("rmsnorm_backward_dw", &rmsnorm_backward_dw, "Deterministic RMSNorm backward dweight CUDA");
+    m.def("rmsnorm_gated_forward", &rmsnorm_gated_forward,
+          "Batch-invariant gated RMSNorm forward CUDA",
+          py::arg("x"), py::arg("weight"), py::arg("gate"), py::arg("eps"),
+          py::arg("weight_offset") = 0.0, py::arg("activation") = 0);
+    m.def("rmsnorm_gated_backward_dx", &rmsnorm_gated_backward_dx,
+          "Batch-invariant gated RMSNorm backward dx CUDA",
+          py::arg("dy"), py::arg("x"), py::arg("weight"), py::arg("gate"),
+          py::arg("rstd"), py::arg("weight_offset") = 0.0,
+          py::arg("activation") = 0);
 #if !defined(USE_ROCM)
     m.def(
         "reduce_rows_fp32_left_fold",

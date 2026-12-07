@@ -33,7 +33,7 @@ from typing import Any
 from rl_engine.integrations.common import kimi_k31_strict_env as env_contract
 
 from . import strict_ops
-from .readback import TRAINER_UNBOUND, Readback
+from .readback import Readback, trainer_unbound
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,16 @@ LOGP_PATHS = {
     MILES_RESPONSE_LAYOUT: {"RowLogProb": "rejected: static-shape padded-row log-probs"},
 }
 
+#: The KDA functions of Miles' linear-attention module that the strict arm replaces
+#: (checked against the Miles source by ``miles_logp_paths_probe``).
+KDA_PATHS = {
+    MILES_LINEAR_ATTN: {
+        "kda_recurrence": "bound (kda)",
+        "causal_short_conv": "bound (kda_conv, ARITH v2)",
+        "rms_norm_gated": "bound (kda_norm, ARITH v2)",
+    },
+}
+
 #: Importing one of these marks the process as a Kimi-K3/K3.1 trainer.
 _K31_MARKERS = (MILES_K3_MODEL, MILES_K31_MODEL, MILES_K3_BRIDGE)
 
@@ -119,7 +129,7 @@ class _State:
             mode=self.mode if self.train_mode == "strict" else f"{self.mode}/passthrough",
             backends=self.backends,
             out_dir=env_contract.readback_dir(),
-            unbound=TRAINER_UNBOUND,
+            unbound=trainer_unbound(self.backends),
         )
         self.installed: list[str] = []
 
@@ -193,6 +203,16 @@ def _op_factory(op: str, factory: Callable[..., Callable[..., Any]], **kwargs: A
     return lambda native: strict
 
 
+def _gated_op_factory(op: str, factory: Callable[..., Callable[..., Any]]):
+    """:func:`_op_factory` for a generic seam: strict (or a native visit) for K3.1 models only."""
+    st = state()
+    backend = st.backend(op)
+    if backend == "native":
+        return lambda native: _native_visit(op, native)
+    strict = factory(backend, st.readback)
+    return lambda native: _gated(op, native, strict)
+
+
 # ------------------------------------------------------------------------- hooks
 def _hook_ops(module: Any) -> None:
     _rebind(module, "situ_and_mul", _op_factory("situ_glu", strict_ops.make_situ_and_mul))
@@ -215,6 +235,14 @@ def _hook_k3_layers(module: Any) -> None:
 
 def _hook_linear_attn(module: Any) -> None:
     _rebind(module, "kda_recurrence", _op_factory("kda", strict_ops.make_kda_recurrence))
+    # The short conv and the gated output norm are shared with Miles' GDN layers: they act
+    # only once a Kimi-K3/K3.1 model module is loaded (generic-seam rule), like TE RMSNorm.
+    for name, op, factory in (
+        ("causal_short_conv", "kda_conv", strict_ops.make_causal_short_conv),
+        ("rms_norm_gated", "kda_norm", strict_ops.make_rms_norm_gated),
+    ):
+        if hasattr(module, name):  # rms_norm_gated is absent when fla is not installed
+            _rebind(module, name, _gated_op_factory(op, factory))
 
 
 def _hook_k31_model(module: Any) -> None:
@@ -445,6 +473,7 @@ def install_into_loaded_modules() -> None:
 
 
 __all__ = [
+    "KDA_PATHS",
     "HOOKS",
     "LOGP_PATHS",
     "TARGETS",

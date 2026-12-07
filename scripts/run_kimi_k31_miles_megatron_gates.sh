@@ -10,7 +10,8 @@
 # Builds rl_engine._C in place (in-image torch, visible GPU arch), runs the GPU op tests and the
 # logprob-path probe against the Miles source, then the fixture arms for both Miles loss paths
 # (policy: native x2, passthrough, strict x2 on 4 layers, native + strict x2 on 13 layers;
-# score_centering, the K3.1 recipe's loss: native, passthrough, strict x2 on 4 and 13 layers),
+# score_centering, the K3.1 recipe's loss: native, passthrough, strict x2 on 4 and 13 layers;
+# one 4-layer strict arm under the previous contract ARITH=v1),
 # then prints the comparisons. Arms differ only by RL_KERNEL_KIMI_K31_* variables.
 set -u
 RLK=$(pwd)
@@ -51,6 +52,9 @@ for arm in strict-a strict-b; do
   run l4-$arm "${S[@]}" RL_KERNEL_KIMI_K31_READBACK_DIR="$OUT/l4-$arm/rb" "${F4[@]}" --out "$OUT/l4-$arm"
 done
 run l4-native-b "${F4[@]}" --out "$OUT/l4-native-b"
+# the previous contract (KDA short conv + gated norm native): shows what ARITH v2 changes
+run l4-strict-v1 "${S[@]}" RL_KERNEL_KIMI_K31_ARITH=v1 RL_KERNEL_KIMI_K31_READBACK_DIR="$OUT/l4-strict-v1/rb" \
+  "${F4[@]}" --out "$OUT/l4-strict-v1"
 F13=(python3 -m $M --layers 13 --experts "${EXPERTS13:-32}")
 run l13-native "${F13[@]}" --out "$OUT/l13-native"
 for arm in strict-a strict-b; do
@@ -72,7 +76,8 @@ done
 
 C=(python3 -m $M compare)
 for pair in "l4-native l4-pass" "l4-strict-a l4-strict-b" "l4-native l4-native-b" \
-            "l4-native l4-strict-a" "l13-strict-a l13-strict-b" "l13-native l13-strict-a" \
+            "l4-native l4-strict-a" "l4-strict-v1 l4-strict-a" \
+            "l13-strict-a l13-strict-b" "l13-native l13-strict-a" \
             "sc-l4-native sc-l4-pass" "sc-l4-strict-a sc-l4-strict-b" "sc-l4-native sc-l4-strict-a" \
             "sc-l13-strict-a sc-l13-strict-b" "sc-l13-native sc-l13-strict-a"; do
   set -- $pair
@@ -93,11 +98,20 @@ for f in sorted(out.glob("cmp-*.json")):
 for rb in sorted(out.glob("*/rb")):
     s = readback.summarize(readback.load(rb, side="trainer"))
     visits = {op: v["visits"] for op, v in s["ops"].items()}
-    print(f"{rb.parent.name:16s} complete={s['complete']} fallback_free={s['fallback_free']} {visits}"
+    print(f"{rb.parent.name:16s} arith={s['arith']} complete={s['complete']}"
+          f" fallback_free={s['fallback_free']} {visits}"
           f" logp_entries={s['ops']['logp'].get('entries')}")
+    for op in ("kda_conv", "kda_norm"):  # actual == ["cuda"]: no native (fla) call
+        if op in s["ops"]:
+            o = s["ops"][op]
+            print(f"{'':16s} {op}: requested={o['requested']} actual={o['actual']}"
+                  f" entries={o.get('entries')}")
 text = (out / "logp_paths_probe.json").read_text()
 probe = json.loads(text[text.index("{"):]) if "{" in text else {}
 print("logp_paths_probe ok =", probe.get("ok"))
+for module, paths in sorted(probe.get("kda_paths", {}).items()):
+    for attr, e in sorted(paths.items()):
+        print(f"  {module.rsplit('.', 1)[-1]}.{attr}: exists={e['exists']} hooked={e['hooked']}")
 for module, paths in sorted(probe.get("paths", {}).items()):
     for attr, e in sorted(paths.items()):
         print(f"  {module.rsplit('.', 1)[-1]}.{attr}: exists={e['exists']} hooked={e['hooked']}"

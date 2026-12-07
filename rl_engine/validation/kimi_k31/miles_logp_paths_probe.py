@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""RFC #924 item 39: probe every Miles trainer logprob path against the pinned Miles source.
+"""RFC #924 item 39: probe the Miles trainer logprob and KDA paths against the pinned source.
 
 Run with the item-39 bootstrap on ``PYTHONPATH`` and ``RL_KERNEL_KIMI_K31_STRICT=1``. For each
 module and function of ``binding.LOGP_PATHS`` it checks that:
@@ -10,6 +10,9 @@ module and function of ``binding.LOGP_PATHS`` it checks that:
   fail-closed stand-in);
 * every rejected path raises ``StrictBindingError`` once a Kimi-K3.1 model module is loaded
   (the negative control: nothing computes a trainer logprob outside the strict operator).
+
+For each function of ``binding.KDA_PATHS`` (KDA recurrence, short conv, gated output norm) it
+checks that the function exists and that the import hook replaced it.
 
 Prints one JSON report and exits non-zero when a check fails.
 """
@@ -48,7 +51,20 @@ def main() -> int:
                 ok = ok and entry["raises"] is True
             ok = ok and bool(entry["exists"]) and bool(entry["hooked"])
             report.setdefault(module_name, {})[attr] = entry
+    kda: dict[str, dict[str, dict[str, object]]] = {}
+    for module_name, paths in binding.KDA_PATHS.items():
+        module = importlib.import_module(module_name)
+        for attr, role in paths.items():
+            target = getattr(module, attr, None)
+            hooked = target is not None and hasattr(target, binding._PATCHED)
+            kda.setdefault(module_name, {})[attr] = {
+                "role": role,
+                "exists": target is not None,
+                "hooked": hooked,
+            }
+            ok = ok and hooked
     out = {
+        "kda_paths": kda,
         "k31_active": binding.k31_active(),
         "mode": binding.state().mode,
         "logp_backend": binding.state().backend("logp"),
