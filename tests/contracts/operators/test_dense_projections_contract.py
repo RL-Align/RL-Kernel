@@ -198,6 +198,15 @@ def test_tree_route_mirrors_the_kernel_dispatch():
     assert det_gemm_tree_route(12288, 7168, sm90_compiled=True, sm_major=8) == "scalar"
 
 
+def test_nosplitk_padding_table_covers_only_known_shapes():
+    from rl_engine.contracts.operators.dense_projections import NOSPLITK_PAD_OUT
+
+    shapes = kimi_k31_dense_projection_contract(K31_CONFIG).shape_families()
+    assert dict(NOSPLITK_PAD_OUT) == {(96, 7168): 128}
+    for shape, pad in NOSPLITK_PAD_OUT.items():
+        assert shape in shapes and pad > shape[0]
+
+
 def test_scalar_leaf_widths():
     assert set(scalar_leaf_widths(7168)) == {28}  # not the SM90 path's 32
     assert set(scalar_leaf_widths(4096)) == {32}

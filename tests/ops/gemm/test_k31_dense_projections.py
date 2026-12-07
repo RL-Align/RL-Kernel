@@ -205,6 +205,25 @@ def test_tree_split_k_is_byte_identical(shape, names, rows, monkeypatch):
             assert torch.equal(a, b), f"{name} differs with {levels} split levels"
 
 
+@pytest.mark.skipif(not _has_nosplitk(), reason="needs SM90 + cuBLASLt contract")
+@pytest.mark.parametrize("name", ["kda.b_proj", "dsa.indexer.weights_proj", "kda.f_a_proj"])
+def test_nosplitk_narrow_outputs_are_invariant_at_every_row_count(name):
+    """Decode (M = 1) included: plain cuBLASLt [96, 7168] fails at M = 1; the padded forward
+    the contract prescribes must not."""
+    from rl_engine.ops.gemm.k31_projection import k31_projection, projection_provenance
+
+    family = CONTRACT.families[name]
+    w = _weight(*family.shape, seed=41)
+    x = _x(4096, family.in_features, seed=42)
+    with torch.no_grad():
+        ref = k31_projection(x, w, family=family, profile="nosplitk")
+        for m in (1, 2, 3, 7, 8, 16, 31, 64, 127, 128, 129, 512, 2048):
+            y = k31_projection(x[:m], w, family=family, profile="nosplitk")
+            assert torch.equal(y, ref[:m]), f"M = {m} differs"
+    info = projection_provenance(*family.shape, profile="nosplitk")
+    assert info["forward_padded_to"] == (128 if name == "kda.b_proj" else None)
+
+
 def test_profile_and_shape_validation():
     from rl_engine.ops.gemm.k31_projection import k31_projection
 

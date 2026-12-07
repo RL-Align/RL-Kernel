@@ -15,7 +15,10 @@ No new kernel. Two existing strict profiles, chosen explicitly by the caller:
 * ``profile="nosplitk"`` (``det-gemm-nosplitk-bf16``): cuBLASLt without split-K, FP32
   accumulation and one BF16 rounding (``torch.mm`` under the startup contract
   ``CUBLAS_WORKSPACE_CONFIG=:16:8``, ``CUBLASLT_WORKSPACE_SIZE=1``), validated on SM90 only.
-  This is the profile the item 27/28 chains (#983, #998) use for every projection.
+  This is the profile the item 27/28 chains (#983, #998) use for every projection. On H200 it is
+  row-count invariant for every K3.1 shape except ``[96, 7168]`` (``kda.b_proj``), whose decode
+  row (M = 1) differs; that shape's forward runs with the weight zero-padded to 128 outputs
+  (``NOSPLITK_PAD_OUT``), which is invariant, and the padding is sliced off.
 
 ``k31_fused_projection`` runs a rollout-side fused GEMM (e.g. SGLang's ``fused_qkvg_proj``) and
 returns the per-part column blocks, so callers and tests can check that they equal the
@@ -30,6 +33,7 @@ import torch
 from torch import Tensor
 
 from rl_engine.contracts.operators.dense_projections import (
+    NOSPLITK_PAD_OUT,
     NOSPLITK_PROFILE,
     TREE_PROFILE,
     FusedProjection,
@@ -78,6 +82,8 @@ def projection_provenance(
         }
         info["dw"] = "tree over the token count (depends on the number of rows)"
     else:
+        pad = NOSPLITK_PAD_OUT.get((out_features, in_features))
+        info["forward_padded_to"] = pad  # None: run as is
         info["dw"] = "cuBLASLt no-split-K over the token count"
     return info
 
@@ -99,6 +105,15 @@ def _configure_nosplitk(x: Tensor) -> None:
     _configure_cublaslt_nosplitk(x)
 
 
+def _nosplitk_forward(x2d: Tensor, weight: Tensor) -> Tensor:
+    out_features = weight.shape[0]
+    pad = NOSPLITK_PAD_OUT.get(tuple(weight.shape))
+    if pad is None:
+        return torch.mm(x2d, weight.t())
+    padded = torch.cat([weight, weight.new_zeros(pad - out_features, weight.shape[1])])
+    return torch.mm(x2d, padded.t())[:, :out_features].contiguous()
+
+
 class _Projection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x2d: Tensor, weight: Tensor, profile: str):
@@ -106,7 +121,7 @@ class _Projection(torch.autograd.Function):
         ctx.save_for_backward(x2d, weight)
         if profile == "tree":
             return _ext().det_gemm_fwd_rhs_transposed(x2d, weight)
-        return torch.mm(x2d, weight.t())
+        return _nosplitk_forward(x2d, weight)
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):

@@ -46,6 +46,15 @@ TREE_LEAF = 32  # BK, and the scalar path's maximum leaf width
 SM90_BN = 64
 SM90_MAX_LEAVES = 1 << 10  # TREE_DEPTH = 10
 
+# Shapes whose cuBLASLt no-split-K forward is NOT row-count invariant, and the output width the
+# nosplitk profile pads the weight to (zero rows, sliced off) so that it is. Measured on an NVIDIA
+# H200 (sm_90, CUDA 13.0, torch cu130) with CUBLAS_WORKSPACE_CONFIG=:16:8 and
+# CUBLASLT_WORKSPACE_SIZE=1: [96, 7168] (kda.b_proj) differs at M = 1 (decode) from every larger
+# M on 1 % of the elements (max 2.4e-4); [128, 7168] is invariant for M = 1..4096. Its input
+# gradient is invariant without padding. cuBLASLt heuristics are version dependent, so this table
+# is part of the profile's qualification, not a property of the shape.
+NOSPLITK_PAD_OUT = MappingProxyType({(96, 7168): 128})
+
 GROUPS = (
     "kda_attention",
     "mla_attention",
@@ -433,6 +442,7 @@ __all__ = [
     "K31_CHECKPOINT",
     "K31_EXCLUDED_PROJECTIONS",
     "K31_TEXT_PREFIX",
+    "NOSPLITK_PAD_OUT",
     "NOSPLITK_PROFILE",
     "ProjectionFamily",
     "SM90_BN",
