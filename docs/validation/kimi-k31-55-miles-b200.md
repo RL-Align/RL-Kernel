@@ -64,7 +64,9 @@ B200 and the reduced fixtures.
   (`TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `XDG_CACHE_HOME`). With a shared cache the
   second arm starts with the first arm's compiled kernels: in one 4L cell the first arm compiled
   140 Triton kernels during measured steps (106 in a single step) and the second arm none. That
-  inflates the second arm's window throughput; median step time is much less affected.
+  inflates the second arm's window throughput; median step time is much less affected. Such a
+  cell is passed to `kimi_k31_perf_cells` with `perf_note=<reason>`: its conditions and
+  provenance stay, its per-arm numbers are labelled not comparable, and it gets no deltas.
 
 ## policy_loss cell
 

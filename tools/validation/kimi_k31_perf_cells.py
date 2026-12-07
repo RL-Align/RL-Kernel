@@ -18,7 +18,12 @@ per-node host peaks). This tool adds what row 55 asks on top:
   seam latency.
 
 Cell spec (``--cell``, repeatable): ``label=<name>,conditions=<json>,native=<jsonl>,strict=<jsonl>
-[,aligned-<name>=<jsonl>...]``.
+[,aligned-<name>=<jsonl>...][,perf_note=<reason>]``.
+
+``perf_note`` marks a cell whose arms were not measured under comparable conditions (for example
+a JIT cache shared between arms that run one after the other). Its conditions and provenance are
+reported as usual and its per-arm numbers are kept, labelled, but it gets no deltas, its chart says
+"not comparable" and it is left out of the ratio chart.
 """
 
 from __future__ import annotations
@@ -119,7 +124,7 @@ def build_cell(spec: dict[str, str], warmup: int) -> dict[str, Any]:
     steps = int(conditions["match"]["steps"])
     arms: dict[str, Any] = {}
     for arm, path in spec.items():
-        if arm in ("label", "conditions"):
+        if arm in ("label", "conditions", "perf_note"):
             continue
         rows = report994.read_rows(Path(path))
         if len(rows) != steps:
@@ -131,8 +136,9 @@ def build_cell(spec: dict[str, str], warmup: int) -> dict[str, Any]:
         else:
             raise ValueError(f"unknown arm {arm!r}")
         arms[arm] = summarize_arm(rows, run_id, gpus, nodes, warmup)
-    deltas = {"strict_vs_native": delta(arms["native"], arms["strict"])}
-    for arm in arms:
+    perf_note = spec.get("perf_note")
+    deltas = {} if perf_note else {"strict_vs_native": delta(arms["native"], arms["strict"])}
+    for arm in arms if not perf_note else ():
         if arm.startswith("aligned-"):
             deltas[f"{arm}_vs_native"] = delta(arms["native"], arms[arm])
             deltas[f"strict_vs_{arm}"] = delta(arms[arm], arms["strict"])
@@ -149,6 +155,8 @@ def build_cell(spec: dict[str, str], warmup: int) -> dict[str, Any]:
         "steps": steps,
         "warmup": warmup,
         "arms": arms,
+        "perf_comparable": not perf_note,
+        "perf_note": perf_note,
         "deltas": deltas,
     }  # fmt: skip
 
@@ -227,13 +235,16 @@ def charts(result: dict[str, Any], out_dir: Path) -> list[Path]:
                 + "; ".join(provenance.get("failures", []))
                 + ")"
             )
+        if cell.get("perf_comparable") is False:
+            title += f"\nPERF NOT COMPARABLE ({cell['perf_note']}): conditions / provenance only"
         fig.suptitle(title, fontsize=11, x=0.01, ha="left")
         path = out_dir / f"perf-{cell['cell']}.png"
         fig.savefig(path, dpi=170)
         plt.close(fig)
         written.append(path)
 
-    if len(cells) > 1:
+    comparable = [c for c in cells if c.get("perf_comparable", True)]
+    if comparable and len(cells) > 1:
         fig, axes = plt.subplots(1, 3, figsize=(14, 3.8), constrained_layout=True)
         for ax, (key, title, unit, fmt) in zip(
             axes, (("median_step_s", "E2E step (median), strict / native", "ratio", "%.2fx"),
@@ -242,9 +253,9 @@ def charts(result: dict[str, Any], out_dir: Path) -> list[Path]:
                    ("peak_hbm_gib_per_rank", "Peak HBM per GPU, strict / native",
                     "ratio", "%.2fx"))
         ):  # fmt: skip
-            labels = [c["cell"] for c in cells]
-            vals = [c["deltas"]["strict_vs_native"][key]["ratio"] for c in cells]
-            bars(ax, labels, vals, ["strict"] * len(cells), fmt)
+            labels = [c["cell"] for c in comparable]
+            vals = [c["deltas"]["strict_vs_native"][key]["ratio"] for c in comparable]
+            bars(ax, labels, vals, ["strict"] * len(comparable), fmt)
             ax.axhline(1.0, color="#9c9c9c", linewidth=1)
             ax.set_title(title, loc="left", fontsize=10)
             ax.set_ylabel(unit)

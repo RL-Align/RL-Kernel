@@ -155,3 +155,27 @@ def test_loss_substituted_cell_keeps_its_algorithm_and_mode(tmp_path):
     if importlib.util.find_spec("matplotlib"):
         written = cells.charts({"cells": [cell]}, tmp_path / "c")
         assert {p.name for p in written} >= {"perf-4L-1node-policy.png"}
+
+
+def test_not_comparable_cell_keeps_arms_but_has_no_deltas(tmp_path):
+    cond = _conditions(tmp_path)
+    native = _write(tmp_path, "n.jsonl", _rows("n", 10.0, 1000))
+    strict = _write(tmp_path, "s.jsonl", _rows("s", 12.0, 1000))
+    spec = cells.parse_cell(
+        f"label=4L-2node,conditions={cond},native={native},strict={strict},"
+        "perf_note=shared JIT cache between arms"
+    )
+    cell = cells.build_cell(spec, warmup=1)
+    assert cell["perf_comparable"] is False
+    assert cell["perf_note"] == "shared JIT cache between arms"
+    assert cell["deltas"] == {}
+    assert set(cell["arms"]) == {"native", "strict"}
+    ok = cells.build_cell(
+        cells.parse_cell(f"label=4L-1node,conditions={cond},native={native},strict={strict}"), 1
+    )
+    assert ok["perf_comparable"] is True and ok["deltas"]["strict_vs_native"]
+    if importlib.util.find_spec("matplotlib"):
+        names = {p.name for p in cells.charts({"cells": [cell, ok]}, tmp_path / "c")}
+        assert names == {"perf-4L-2node.png", "perf-4L-1node.png", "perf-cells-ratio.png"}
+        names = {p.name for p in cells.charts({"cells": [cell, cell]}, tmp_path / "d")}
+        assert "perf-cells-ratio.png" not in names
