@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Kimi-K3.1 embedding contract (RFC #924 item 08): exact gather, pad row, deterministic dW."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from rl_engine.contracts.operators.embedding_norm import EmbeddingContract
+from rl_engine.ops.embedding.contract_embedding import contract_embedding
+
+VOCAB, HIDDEN, PAD = 1024, 256, 1023
+C = EmbeddingContract(vocab_size=VOCAB, hidden=HIDDEN, padding_idx=PAD)
+
+
+def _table(vocab=VOCAB, hidden=HIDDEN, device="cpu", seed=0):
+    gen = torch.Generator().manual_seed(seed)
+    return (torch.randn(vocab, hidden, generator=gen) * 0.02).to(torch.bfloat16).to(device)
+
+
+def _ids(n, *, seed=1, vocab=VOCAB, hot=8, device="cpu"):
+    """Token ids with a few very frequent tokens (many updates to the same row)."""
+    gen = torch.Generator().manual_seed(seed)
+    ids = torch.randint(0, vocab - 1, (n,), generator=gen)
+    ids[torch.rand(n, generator=gen) < 0.3] = torch.randint(0, hot, (1,), generator=gen)
+    return ids.to(device)
+
+
+def _grad(n, hidden=HIDDEN, seed=2, device="cpu"):
+    gen = torch.Generator().manual_seed(seed)
+    return torch.randn(n, hidden, generator=gen).to(torch.bfloat16).to(device)
+
+
+def _dw(ids, dy, weight, impl="torch"):
+    w = weight.clone().requires_grad_()
+    out = contract_embedding(ids, w, contract=C, impl=impl)
+    (g,) = torch.autograd.grad(out, w, dy.view_as(out))
+    return g
+
+
+def test_forward_is_exact_gather_without_scale():
+    w = _table()
+    ids = _ids(300).view(3, 100)
+    y = contract_embedding(ids, w, contract=C)
+    assert y.dtype == torch.bfloat16 and y.shape == (3, 100, HIDDEN)
+    assert torch.equal(y, w[ids])
+    assert torch.equal(contract_embedding(ids.int(), w, contract=C), y)
+
+
+def test_out_of_range_ids_fail_closed():
+    w = _table()
+    for bad in (VOCAB, -1):
+        with pytest.raises(ValueError, match="token ids must lie"):
+            contract_embedding(torch.tensor([0, bad]), w, contract=C)
+    with pytest.raises(ValueError, match="impl"):
+        contract_embedding(torch.tensor([0]), w, contract=C, impl="triton")
+    with pytest.raises(RuntimeError, match="Hopper"):
+        contract_embedding(torch.tensor([0]), w, contract=C, impl="sm90")
+
+
+def test_weight_grad_matches_fp64_and_skips_padding_row():
+    w = _table()
+    ids = _ids(2000)
+    ids[::7] = PAD
+    dy = _grad(2000)
+    g = _dw(ids, dy, w)
+    assert g.dtype == torch.bfloat16
+    assert not g[PAD].any()  # nn.Embedding(padding_idx=PAD) semantics
+    ref = torch.zeros(VOCAB, HIDDEN, dtype=torch.float64)
+    keep = ids != PAD
+    ref.index_add_(0, ids[keep], dy[keep].double())
+    # One FP32 fold then a single BF16 rounding: within one BF16 ulp-ish of the FP64 sum.
+    torch.testing.assert_close(g.double(), ref.to(torch.bfloat16).double(), rtol=8e-3, atol=1e-6)
+    untouched = torch.ones(VOCAB, dtype=torch.bool)
+    untouched[ids] = False
+    assert not g[untouched].any()
+
+
+def test_weight_grad_matches_torch_embedding_with_padding_idx():
+    w = _table()
+    ids = _ids(512, seed=3)
+    ids[:5] = PAD
+    dy = _grad(512, seed=4)
+    ref_w = w.float().clone().requires_grad_()
+    torch.nn.functional.embedding(ids, ref_w, padding_idx=PAD).backward(dy.float())
+    torch.testing.assert_close(_dw(ids, dy, w).float(), ref_w.grad, rtol=8e-3, atol=1e-6)
+
+
+def test_weight_grad_is_layout_invariant():
+    """Packed vs right-padded (pad token) layouts of the same documents: identical dW bytes."""
+    w = _table()
+    docs = [_ids(n, seed=10 + n) for n in (37, 64, 5)]
+    grads = [_grad(n, seed=20 + n) for n in (37, 64, 5)]
+    packed = _dw(torch.cat(docs), torch.cat(grads), w)
+    width = 64
+    ids_pad = torch.full((3, width), PAD)
+    dy_pad = _grad(3 * width, seed=99).view(3, width, HIDDEN)  # garbage grads on pad positions
+    for i, (d, g) in enumerate(zip(docs, grads, strict=True)):
+        ids_pad[i, : d.numel()] = d
+        dy_pad[i, : d.numel()] = g
+    assert torch.equal(packed, _dw(ids_pad, dy_pad, w))
+    assert torch.equal(packed, _dw(torch.cat(docs), torch.cat(grads), w))  # run-to-run
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_gather_and_grad():
+    w = _table(device="cuda")
+    ids = _ids(4096, device="cuda")
+    y = contract_embedding(ids, w, contract=C)
+    assert torch.equal(y, w[ids])
+    dy = _grad(4096, device="cuda")
+    g1, g2 = _dw(ids, dy, w), _dw(ids, dy, w)
+    assert torch.equal(g1, g2)
+    assert torch.equal(g1.cpu(), _dw(ids.cpu(), dy.cpu(), w.cpu()))  # device-independent bytes
+
+
+def _is_hopper_with_kernel():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        return False
+    from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+
+    return _EXT_AVAILABLE and hasattr(_C, "embedding_sm90_forward")
+
+
+@pytest.mark.skipif(not _is_hopper_with_kernel(), reason="needs Hopper + embedding_sm90_forward")
+def test_sm90_kernel_is_byte_equal_to_gather_at_k31_shape():
+    c = EmbeddingContract(vocab_size=163840, hidden=7168, padding_idx=163839)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    w = torch.randn(163840, 7168, device="cuda", generator=gen).to(torch.bfloat16)
+    ids = torch.randint(0, 163840, (8192,), device="cuda", generator=gen)
+    ids[:4] = torch.tensor([0, 163839, 163838, 1], device="cuda")
+    a = contract_embedding(ids, w, contract=c, impl="sm90")
+    b = contract_embedding(ids, w, contract=c, impl="torch")
+    assert torch.equal(a, b)

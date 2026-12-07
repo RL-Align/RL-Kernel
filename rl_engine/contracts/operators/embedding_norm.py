@@ -1,0 +1,311 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Kimi-K3.1 embedding and RMSNorm contract; see docs/contracts/embedding_norm.md."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+
+import torch
+
+EMBEDDING_NORM_PROFILE = "k31-embedding-norm-v1"
+
+# ``round_then_weight``: y = w * bf16(x_f32 * rstd)   (HF / NeMo ``KimiRMSNorm`` order)
+# ``fp32_epilogue``:     y = bf16(x_f32 * rstd * w_f32) (single rounding; SGLang default order)
+CAST_ORDERS = ("round_then_weight", "fp32_epilogue")
+# Strict default: correctly rounded (one rounding), the existing CUDA kernel's native order and the
+# SGLang rollout default. ``round_then_weight`` is kept for parity with the NeMo / HF trainer.
+DEFAULT_CAST_ORDER = "fp32_epilogue"
+
+# ``KimiRMSNorm.__init__`` default. The MLA ``q_a_layernorm`` / ``kv_a_layernorm`` are built
+# without an explicit eps in the NeMo AutoModel K3 model (and in the HF Kimi-Linear
+# predecessor), so they use 1e-6 while every other K3.1 norm uses ``rms_norm_eps`` (1e-5).
+KIMI_RMSNORM_DEFAULT_EPS = 1e-6
+
+# Pinned upstream revisions the contract was derived from.
+K31_CHECKPOINT = "moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16"
+NEMO_REFERENCE = "NVIDIA-NeMo/Automodel@6797b5e9579a:nemo_automodel/components/models/kimi_k3"
+SGLANG_REFERENCE = "sgl-project/sglang@9e29fd260f8b:python/sglang/srt/models/kimi_k3.py"
+
+# Config keys that would mean an embedding multiplier. K3.1 has none; their presence means the
+# checkpoint is not the one this contract was qualified for.
+_EMBEDDING_SCALE_KEYS = (
+    "embedding_multiplier",
+    "embedding_scale",
+    "scale_emb",
+    "emb_scale",
+    "mup_embedding_multiplier",
+    "normalize_embedding",
+)
+
+_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _check_positive_int(name: str, value) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+@dataclass(frozen=True)
+class RMSNormContract:
+    """Row-wise RMSNorm with a fixed FP32 statistic and a declared output cast order.
+
+    ``rstd = rsqrt(mean_f32(x^2) + eps)`` per row; the row is never split across blocks, so the
+    bytes of a row do not depend on the other rows, the batch size or the packed offset.
+    ``cast_order`` selects where the single BF16 rounding of ``x * rstd`` happens relative to
+    the weight multiply (see ``CAST_ORDERS``). The two orders differ by up to one BF16 ulp and
+    are separate profiles: a run must use one order on both the trainer and the rollout.
+    """
+
+    hidden: int
+    eps: float
+    cast_order: str = DEFAULT_CAST_ORDER
+    act_dtype: torch.dtype = torch.bfloat16
+    weight_dtype: torch.dtype = torch.bfloat16
+    profile: str = EMBEDDING_NORM_PROFILE
+
+    def __post_init__(self) -> None:
+        _check_positive_int("hidden", self.hidden)
+        if isinstance(self.eps, bool) or not isinstance(self.eps, (int, float)):
+            raise ValueError(f"eps must be a float, got {self.eps!r}")
+        if not 0.0 < float(self.eps) < 1.0:
+            raise ValueError(f"eps must be in (0, 1), got {self.eps}")
+        if self.cast_order not in CAST_ORDERS:
+            raise ValueError(f"cast_order must be one of {CAST_ORDERS}, got {self.cast_order!r}")
+        if self.act_dtype not in _FLOAT_DTYPES or self.weight_dtype not in _FLOAT_DTYPES:
+            raise ValueError("act_dtype and weight_dtype must be bf16, fp16 or fp32")
+        if self.cast_order == "round_then_weight" and self.weight_dtype != self.act_dtype:
+            # ``w * x.to(act_dtype)`` would type-promote to the weight dtype; that is a different
+            # contract (e.g. the FP32-weight KDA ``o_norm``), not this one.
+            raise ValueError("round_then_weight requires weight_dtype == act_dtype")
+        if self.profile != EMBEDDING_NORM_PROFILE:
+            raise ValueError(f"profile must be {EMBEDDING_NORM_PROFILE!r}")
+
+    def validate(self, x: torch.Tensor, weight: torch.Tensor) -> None:
+        """Check shape, dtype and device of the activation and the weight."""
+        if x.ndim < 1 or x.shape[-1] != self.hidden:
+            raise ValueError(f"x must end in hidden={self.hidden}, got {tuple(x.shape)}")
+        if x.dtype != self.act_dtype:
+            raise ValueError(f"x must be {self.act_dtype}, got {x.dtype}")
+        if weight.shape != (self.hidden,):
+            raise ValueError(f"weight must be [{self.hidden}], got {tuple(weight.shape)}")
+        if weight.dtype != self.weight_dtype:
+            raise ValueError(f"weight must be {self.weight_dtype}, got {weight.dtype}")
+        if weight.device != x.device:
+            raise ValueError(f"weight must be on {x.device}, got {weight.device}")
+
+
+@dataclass(frozen=True)
+class EmbeddingContract:
+    """Exact row gather with no multiplier; deterministic FP32 weight gradient.
+
+    Forward is a pure copy of ``weight[ids]`` in the table dtype (bitwise exact on every
+    backend). Ids outside ``[0, vocab_size)`` fail closed instead of being dropped or clamped.
+    Backward accumulates each vocabulary row in FP32 as a left fold over its occurrences in
+    flattened token order, then casts once; ``padding_idx`` receives no gradient, matching
+    ``torch.nn.Embedding(padding_idx=...)`` used by the NeMo / HF reference.
+    """
+
+    vocab_size: int
+    hidden: int
+    padding_idx: int | None
+    scale: float = 1.0
+    dtype: torch.dtype = torch.bfloat16
+    profile: str = EMBEDDING_NORM_PROFILE
+
+    def __post_init__(self) -> None:
+        _check_positive_int("vocab_size", self.vocab_size)
+        _check_positive_int("hidden", self.hidden)
+        if self.padding_idx is not None:
+            if isinstance(self.padding_idx, bool) or not isinstance(self.padding_idx, int):
+                raise ValueError("padding_idx must be an integer or None")
+            if not 0 <= self.padding_idx < self.vocab_size:
+                raise ValueError(f"padding_idx must be in [0, {self.vocab_size})")
+        if self.scale != 1.0:
+            raise ValueError("embedding scale != 1.0 is unqualified for this contract")
+        if self.dtype not in _FLOAT_DTYPES:
+            raise ValueError("dtype must be bf16, fp16 or fp32")
+        if self.profile != EMBEDDING_NORM_PROFILE:
+            raise ValueError(f"profile must be {EMBEDDING_NORM_PROFILE!r}")
+
+    def validate(
+        self, token_ids: torch.Tensor, weight: torch.Tensor, *, check_ids: bool = True
+    ) -> None:
+        """Check ids/weight dtype, shape and device; ``check_ids`` range-checks (device sync)."""
+        if token_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"token_ids must be int32/int64, got {token_ids.dtype}")
+        if weight.shape != (self.vocab_size, self.hidden):
+            raise ValueError(
+                f"weight must be [{self.vocab_size}, {self.hidden}], got {tuple(weight.shape)}"
+            )
+        if weight.dtype != self.dtype:
+            raise ValueError(f"weight must be {self.dtype}, got {weight.dtype}")
+        if token_ids.device != weight.device:
+            raise ValueError(f"token_ids must be on {weight.device}, got {token_ids.device}")
+        if check_ids and token_ids.numel():
+            if bool(((token_ids < 0) | (token_ids >= self.vocab_size)).any()):
+                raise ValueError(f"token ids must lie in [0, {self.vocab_size})")
+
+
+@dataclass(frozen=True)
+class NormSite:
+    """One RMSNorm role in the checkpoint: its contract, weight key pattern and instance count."""
+
+    name: str
+    weight_key: str
+    count: int
+    contract: RMSNormContract
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class K31EmbeddingNormContract:
+    """Item 08 contract for the whole text decoder: embedding plus every in-scope RMSNorm site."""
+
+    embedding: EmbeddingContract
+    norms: Mapping[str, NormSite]
+    excluded: Mapping[str, str] = field(default_factory=dict)
+    checkpoint: str = K31_CHECKPOINT
+
+    def norm(self, site: str) -> RMSNormContract:
+        if site in self.excluded:
+            raise KeyError(f"norm site {site!r} is not covered by item 08: {self.excluded[site]}")
+        return self.norms[site].contract
+
+
+# Norms in the K3.1 checkpoint owned by other RFC #924 items; listed so a caller cannot
+# silently bind them to this contract.
+K31_EXCLUDED_NORM_SITES = MappingProxyType(
+    {
+        "kda_o_norm": (
+            "self_attn.o_norm: gated RMSNorm with an FP32 [128] weight inside KDA (items 11-13)"
+        ),
+        "attn_res_norm": (
+            "self_attention_res_norm / mlp_res_norm / output_attn_res_norm: AttnRes (item 24)"
+        ),
+        "dsa_indexer_k_norm": (
+            "self_attn.indexer.k_norm: biased LayerNorm in the DSA indexer (item 15)"
+        ),
+    }
+)
+
+
+def _text_config(config: Mapping) -> Mapping:
+    return config["text_config"] if "text_config" in config else config
+
+
+def kimi_k31_embedding_norm_contract(
+    config: Mapping, *, cast_order: str = DEFAULT_CAST_ORDER
+) -> K31EmbeddingNormContract:
+    """Build the contract from the pinned K3.1 ``config.json`` (top level or ``text_config``).
+
+    Fails closed on anything the qualification did not cover: tied embeddings, an embedding
+    multiplier, a missing ``rms_norm_eps`` (the config class default 1e-6 differs from the
+    pinned 1e-5) or a non-BF16 checkpoint.
+    """
+    tc = _text_config(config)
+    if tc.get("tie_word_embeddings", config.get("tie_word_embeddings", False)):
+        raise ValueError("tied embeddings are unqualified: K3.1 has an independent lm_head")
+    present = [k for k in _EMBEDDING_SCALE_KEYS if tc.get(k) not in (None, 1, 1.0, False)]
+    if present:
+        raise ValueError(f"embedding multiplier keys {present} are unqualified for K3.1")
+    if "rms_norm_eps" not in tc:
+        raise ValueError("rms_norm_eps must be pinned in the config; refusing the class default")
+    dtype_name = str(tc.get("dtype", tc.get("torch_dtype", "bfloat16")))
+    if dtype_name not in ("bfloat16", "torch.bfloat16"):
+        raise ValueError(f"only bfloat16 checkpoints are qualified, got {dtype_name}")
+
+    hidden = int(tc["hidden_size"])
+    eps = float(tc["rms_norm_eps"])
+    layers = int(tc["num_hidden_layers"])
+    pad = tc.get("pad_token_id", config.get("pad_token_id"))
+    embedding = EmbeddingContract(
+        vocab_size=int(tc["vocab_size"]),
+        hidden=hidden,
+        padding_idx=None if pad is None else int(pad),
+    )
+
+    def site(name, key, count, width, site_eps, note=""):
+        return name, NormSite(
+            name=name,
+            weight_key=key,
+            count=count,
+            contract=RMSNormContract(hidden=width, eps=site_eps, cast_order=cast_order),
+            note=note,
+        )
+
+    full_attn = tc.get("linear_attn_config", {}).get("full_attn_layers")
+    if full_attn is None:
+        full_attn = tc.get("dsa_config", {}).get("dsa_layers", [])
+    mla_layers = len(full_attn)
+    sites = [
+        site("input_layernorm", "model.layers.{i}.input_layernorm.weight", layers, hidden, eps),
+        site(
+            "post_attention_layernorm",
+            "model.layers.{i}.post_attention_layernorm.weight",
+            layers,
+            hidden,
+            eps,
+        ),
+        site("final_norm", "model.norm.weight", 1, hidden, eps),
+    ]
+    if mla_layers:
+        mla_note = "built without eps in the reference model: KimiRMSNorm default 1e-6"
+        if tc.get("q_lora_rank"):
+            sites.append(
+                site(
+                    "q_a_layernorm",
+                    "model.layers.{i}.self_attn.q_a_layernorm.weight",
+                    mla_layers,
+                    int(tc["q_lora_rank"]),
+                    KIMI_RMSNORM_DEFAULT_EPS,
+                    mla_note,
+                )
+            )
+        sites.append(
+            site(
+                "kv_a_layernorm",
+                "model.layers.{i}.self_attn.kv_a_layernorm.weight",
+                mla_layers,
+                int(tc["kv_lora_rank"]),
+                KIMI_RMSNORM_DEFAULT_EPS,
+                mla_note,
+            )
+        )
+    if tc.get("latent_moe_use_norm"):
+        if int(tc.get("moe_layer_freq", 1)) != 1:
+            raise ValueError("moe_layer_freq != 1 is unqualified")
+        moe_layers = layers - int(tc.get("first_k_dense_replace", 0))
+        sites.append(
+            site(
+                "routed_expert_norm",
+                "model.layers.{i}.block_sparse_moe.routed_expert_norm.weight",
+                moe_layers,
+                int(tc["routed_expert_hidden_size"]),
+                eps,
+                "latent MoE norm on the routed-expert latent (latent_moe_use_norm)",
+            )
+        )
+    return K31EmbeddingNormContract(
+        embedding=embedding,
+        norms=MappingProxyType(dict(sites)),
+        excluded=K31_EXCLUDED_NORM_SITES,
+    )
+
+
+__all__ = [
+    "CAST_ORDERS",
+    "DEFAULT_CAST_ORDER",
+    "EMBEDDING_NORM_PROFILE",
+    "EmbeddingContract",
+    "K31EmbeddingNormContract",
+    "K31_CHECKPOINT",
+    "K31_EXCLUDED_NORM_SITES",
+    "KIMI_RMSNORM_DEFAULT_EPS",
+    "NormSite",
+    "RMSNormContract",
+    "kimi_k31_embedding_norm_contract",
+]
