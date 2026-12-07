@@ -2,8 +2,9 @@
 
 RFC #428 baseline A: how far stock vLLM's rollout logprobs are from stock VIME's training logprobs for the same tokens, with the strict path as the reference.
 
-<!-- TODO before publishing: upload the chart and the raw-results ZIP, then fill both links below. -->
-[Download raw results (ZIP)](TODO).
+[Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-stock-gap-b200.zip).
+
+ZIP SHA-256: `2ee51c0d2df016b3ce7f05d9cc6e0d48ec99c3383f8bb0c65ee3f2b7262cb4c6`.
 
 Commit `f763746c`, `tracked_tree_dirty: false`. The same job first passed the TP4 chain (`preflight` → `l2`) at this commit, so the strict side is the certified one.
 
@@ -37,7 +38,7 @@ Two workloads:
 
 The stock rollout runs with `VLLM_USE_AOT_COMPILE=0` and `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=0`, recorded in the report. With the static launcher on, one TP rank sometimes failed to load a compiled Triton kernel ("CUDA driver error: file not found") and the engine hung. Both settings change how kernels are compiled and loaded, not which kernels run.
 
-![B200](TODO)
+![B200](https://github.com/fusheng-ji/RL-Kernel/blob/74f1d34cec069999a4d703a02d24d99bd3be5e61/pending/qwen3-next-stock-gap/qwen3-next-stock-gap-b200.png?raw=1)
 
 ## Results, pooled per workload
 
