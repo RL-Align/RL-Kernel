@@ -32,6 +32,8 @@ MATCH, DRIFT, NEUTRAL = "#eef3ea", "#f6d5d5", "#f2f2f2"
 FIX_LABEL = {
     "k31_4layer_kda_dsa_moe": "4L KDA+DSA+MoE",
     "k31_13layer_attnres_boundary_moe": "13L AttnRes boundary+MoE",
+    "k31_4layer_kda_dsa": "4L KDA+DSA (SP set)",
+    "k31_13layer_attnres_boundary": "13L AttnRes boundary (SP set)",
     "reduced_4layer_moe": "reduced 4L",
     "reduced_13layer_moe": "reduced 13L",
 }
@@ -48,6 +50,8 @@ def _style(ax) -> None:
 def _row_label(c: dict) -> str:
     inter = [k.upper() for k, v in (c.get("info") or {}).get("inter_node", {}).items() if v]
     label = f"{c['layout_name']}  {c['placement']}"
+    if c.get("case") == "item35_tp1_reference":
+        label += "  (item 35 TP1 chain)"
     if inter:
         label += "  [" + "+".join(inter) + " across nodes]"
     return label
@@ -59,7 +63,7 @@ def _cell_text(c: dict) -> tuple[str, str]:
         return f"{c['status']}: {code}", NEUTRAL
     if c.get("bitwise_equal_all"):
         n = len(c.get("replicas", []))
-        return f"0 bits ({n} runs)", MATCH
+        return f"0 bits ({n} run{'s' if n != 1 else ''})", MATCH
     d = c.get("first_drift") or {}
     return f"{c.get('max_logp_mismatch')} tok, {d.get('op', '?')}"[:48], DRIFT
 
@@ -67,13 +71,18 @@ def _cell_text(c: dict) -> tuple[str, str]:
 def consistency(summaries: list[dict], out: Path) -> None:
     panels = []
     for s in summaries:
-        rows = [c for c in s["cells"] if c["strict"]]
+        # SP cells (item 35 chain, SP fixture set) after the composite-chain cells.
+        rows = sorted(
+            (c for c in s["cells"] if c["strict"]), key=lambda c: c.get("chain") == "item35"
+        )
         fixtures = list(dict.fromkeys(c["fixture"] for c in rows))
         labels = list(dict.fromkeys(_row_label(c) for c in rows))
         panels.append((s, rows, fixtures, labels))
-    heights = [max(2.0, 0.26 * len(p[3]) + 0.9) for p in panels]
+    row_in, head_in = 0.27, 0.75  # inches per row, per panel header
+    heights = [row_in * len(p[3]) + head_in for p in panels]
+    total = sum(heights) + 0.2
     fig, axes = plt.subplots(
-        len(panels), 1, figsize=(12, sum(heights)), gridspec_kw={"height_ratios": heights}
+        len(panels), 1, figsize=(13, total), gridspec_kw={"height_ratios": heights}
     )
     axes = [axes] if len(panels) == 1 else list(axes)
     for ax, (s, rows, fixtures, labels) in zip(axes, panels):
@@ -96,9 +105,11 @@ def consistency(summaries: list[dict], out: Path) -> None:
             f"{s['nodes']} node(s) x 8 B200 = {s['world_size']} ranks: "
             f"{sum(c['status'] == 'ran' for c in rows)} strict cells vs the single-node "
             f"reference, all bitwise equal: {ok}",
-            loc="left", fontsize=10, color=TEXT, pad=22,
+            loc="left", fontsize=10, color=TEXT, pad=24,
         )  # fmt: skip
-    fig.subplots_adjust(left=0.42, right=0.99, top=0.97, bottom=0.02, hspace=0.5)
+    mean_h = total / len(panels)
+    fig.subplots_adjust(left=0.36, right=0.99, top=1 - head_in / total, bottom=0.1 / total,
+                        hspace=head_in / mean_h)  # fmt: skip
     fig.savefig(out / "multinode-consistency.png", dpi=150, facecolor=SURFACE)
     plt.close(fig)
 
@@ -151,9 +162,17 @@ def latency(summaries: list[dict], out: Path) -> None:
             panels.append((s, rows))
     if not panels:
         return
-    fig, axes = plt.subplots(1, len(panels), figsize=(5.2 * len(panels), 5.5), squeeze=False)
+    tall = max(len(rows) for _, rows in panels)
+    fig, axes = plt.subplots(
+        1, len(panels), figsize=(6.4 * len(panels), 0.2 * tall + 1.4), squeeze=False
+    )
     for ax, (s, rows) in zip(axes[0], panels):
-        labels = [f"{c['layout_name']} {c['placement'][:8]}" for c in rows]
+        labels = [
+            f"{c['layout_name']} {c['placement']}"
+            + ("" if c["fixture"].endswith("_moe") else " [SP set]")
+            + (" item35 TP1" if c.get("case") == "item35_tp1_reference" else "")
+            for c in rows
+        ]
         vals = [c["seconds_median"] for c in rows]
         ax.barh(range(len(rows)), vals, color=SERIES[0], height=0.6)
         ax.set_yticks(range(len(rows)), labels, fontsize=7)
@@ -162,7 +181,8 @@ def latency(summaries: list[dict], out: Path) -> None:
         ax.grid(axis="x", color=GRID, lw=0.6)
         ax.set_axisbelow(True)
         _style(ax)
-        ax.set_title(f"13L strict, {s['nodes']} node(s)", loc="left", fontsize=10, color=TEXT)
+        ax.set_title(f"13-layer strict cells, {s['nodes']} node(s)", loc="left", fontsize=10,
+                     color=TEXT)  # fmt: skip
     fig.tight_layout()
     fig.savefig(out / "multinode-latency.png", dpi=150, facecolor=SURFACE)
     plt.close(fig)

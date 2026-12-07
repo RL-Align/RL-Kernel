@@ -20,6 +20,7 @@ full K3.1 widths. Their MoE layers also run the routed experts:
 |---|---|---|
 | `k31_4layer_kda_dsa_moe` | 4 | KDA x3, DSA (layer 4), dense layer 0, MoE layers 1-3 |
 | `k31_13layer_attnres_boundary_moe` | 13 | adds the AttnRes block boundary at layer 12 and DSA at 8, 12 |
+| `k31_4layer_kda_dsa`, `k31_13layer_attnres_boundary` | 4, 13 | the item 31 fixtures without routed experts: the SP set |
 
 The MoE MLP is `BF16(shared + routed)`:
 
@@ -43,7 +44,7 @@ cp, dp, pp. EP groups are contiguous blocks of one pipeline stage.
 | PP | 1, 2, 4, 8 | item 33 stage map (NeMo block-aligned if it exists, else even layers); `(hidden, block_residual)` handed over by NCCL P2P |
 | CP | 1, 2, 4, 8 | #976 zigzag map; KDA state relay; short conv and DSA on the CP-gathered sequence; #976 per-shard top-2048 candidates + exact merge |
 | EP | 1, 2, 4, 8, 16, 32 | item 32 dispatch / combine; ownership by group rank |
-| SP | 1 | SP > 1 is pending item 35 and rejected (`sp_pending_item35`) |
+| SP | 1, 2, 4, 8 (`sp = tp`) | item 35: SP on the TP group; its chain runs on this matrix's meshes |
 
 ### CP details
 
@@ -65,6 +66,31 @@ cp, dp, pp. EP groups are contiguous blocks of one pipeline stage.
   The selected set must equal the single-node `dsa_topk_prefill` set; it is recorded
   sorted. Query-sharded DSA attention needs an M-invariant attention kernel. The strict
   #956/#957 kernels are SM90-only, so that cell is pending (H100 runbook).
+
+### SP details
+
+`sp = tp` cells run item 35's `run_sp_chain` unchanged:
+
+* the residual stream (hidden, prefix, AttnRes blocks) is token-sharded between TP
+  regions;
+* region entry is a rank-ordered all-gather; region exit is a reduce-scatter built
+  from an NCCL all-to-all plus item 31's rank-ascending fixed tree;
+* PP stages hand over the SP shard between equal SP ranks.
+
+None of this uses CUDA IPC, so an SP group may span nodes (item 35 itself keeps the
+group inside one node). The SP group is the mesh's TP group in canonical order, and
+the stage hand-off peers come from the placement.
+
+Item 35's chain has no routed-expert term. SP cells therefore use the SP fixture set.
+Two references, both from the single-node run:
+
+* selected logp and LSE: this matrix's TP1 reference of the same fixture;
+* boundaries: item 35's TP1 chain on physical rank 0 (`item35_tp1_reference`). Its
+  boundary set adds two norm boundaries, so it is not compared with this chain's
+  boundaries. Its logp and LSE must equal this matrix's TP1 reference.
+
+The first drift is localized to the SP rank owning the row, then to its logical rank,
+physical rank and node.
 
 ## Placement
 
@@ -124,6 +150,7 @@ fixture). If the ranks disagree, the cell is rejected.
 | top exponent bit of one element of the hidden received by stage 1 | drift at stage 1's first boundary; PP hand-off digests differ |
 | KDA relay dropped (`zero_init`: every chunk starts from zero) | drift at the first KDA recurrence |
 | one rank announces a different layout | rejected before any data moves |
+| item 35's one-bit fault in one reduce-scatter row (last SP rank; SP group across nodes on 2 nodes) | drift at that layer's KDA `o_proj`, localized to the SP rank and node |
 
 A flip of the lowest mantissa bit of one received element was not detected in the
 reduced smoke run: the stage-1 AttnRes mix rounded it away. The control therefore flips
@@ -136,7 +163,8 @@ The runner lists them in `summary.json` (`rejected_layouts`):
 * TP 3/16; EP 3/64; CP 3/16;
 * PP 8 on 4 layers; PP 2 with `block_aligned` on 4 layers (one AttnRes block);
 * EP that spans pipeline stages;
-* SP > 1 (pending item 35);
+* `sp != tp`, SP x CP (item 35 fails it closed), SP with routed experts or EP > 1
+  (item 35's EP family is a different MoE layer; see Not covered);
 * EP on a fixture without routed experts;
 * `tp*pp*cp` that does not divide the world;
 * IPC fixed tree across nodes;
@@ -159,10 +187,55 @@ The runner lists them in `summary.json` (`rejected_layouts`):
   `S_t = (I - b k k^T) diag(a_t) S_{t-1} + b k v^T` has a dense chunk transition, so
   a diagonal decay cannot reproduce it. Item 37 relays the exact FP32 state instead.
 
+## B200 results
+
+Measured at `265891fea` on homogeneous 8x B200 nodes (sm_100a det_gemm TMA, torch
+2.13.0+cu130, NCCL 2.29.7). One runner invocation per node count; the 2- and 4-node
+runs load the 1-node reference files. Results: `docs/assets/validation/kimi-k31-multinode/`.
+
+| Nodes | Strict cells | Replica runs | of which SP cells / runs | Cells with a group across nodes (TP / CP / EP / PP) | All bitwise |
+|---|---:|---:|---:|---|---|
+| 1 | 69 | 229 | 20 / 42 | - | yes |
+| 2 | 44 | 294 | 10 / 44 | 12 / 6 / 12 / 14 | yes |
+| 4 | 30 | 432 | 8 / 74 | 8 / 6 / 10 / 14 | yes |
+
+Every strict cell also passed its provenance checks:
+
+* PP hand-off digests are equal at both ends;
+* EP rows are conserved per layer;
+* for every non-contiguous placement, the #977 trace of every logical rank aligns with
+  the contiguous placement (30 cells).
+
+The item 35 TP1 chain (the SP boundary reference) equals this chain's TP1 reference in
+logp and LSE.
+
+Negative controls (all detected or rejected):
+
+| Nodes | Control | Logp tokens | First drift | Owner |
+|---|---|---:|---|---|
+| 1 | weight bit flip, TP4 x PP2 | 1265 | layer 2 `o_proj.weight_t` | node 0, logical 7 (pp1 tp3) |
+| 1 | NCCL all-reduce, TP8 | 2929 | layer 0 `kda.o_proj_reduced` | node 0 |
+| 1 | PP wire corruption, PP2 | 2381 | layer 2 `attn_res.attn_mix` (hand-off digests differ) | node 0, logical 4 (pp1) |
+| 1 | KDA relay dropped, CP2 | 2147 | layer 0 `kda.recurrence` | node 0, logical 1 (cp1) |
+| 1 | SP reduce-scatter row fault, SP8 | 0 | layer 1 `kda.o_proj_reduced` | node 0, SP rank 7 |
+| 1 | layout disagreement | - | rejected before any data moved | - |
+| 2 | weight bit flip, TP8 x PP2 | 1939 | layer 2 `o_proj.weight_t` | node 1, logical 15 (pp1 tp7) |
+| 2 | NCCL all-reduce, TP8 across nodes | 2931 | layer 0 `kda.o_proj_reduced` | node 0 |
+| 2 | PP wire corruption, TP8 x PP2 (stage boundary = node boundary) | 2381 | layer 2 `attn_res.attn_mix` | node 1, logical 8 (pp1) |
+| 2 | KDA relay dropped, CP8 across nodes | 2692 | layer 0 `kda.recurrence` | node 1, logical 1 (cp1) |
+| 2 | SP reduce-scatter row fault, SP8 across nodes | 0 | layer 1 `kda.o_proj_reduced` | node 1, SP rank 7 (physical 11) |
+| 4 | weight bit flip, TP8 x PP4 | 3 | layer 3 `o_proj.weight_t` | node 3, logical 29 (pp3 tp5) |
+
+The SP row fault flips the lowest bit of one element. The output rounds it away (0
+logp tokens), and only the boundary fingerprints catch it. That is why every cell
+compares boundaries, not only logp.
+
 ## Not covered
 
 * 93-layer real-checkpoint cells (item 29, unclaimed).
-* SP (item 35).
+* SP x routed EP: item 35's EP family (#984's latent MoE layer on the SP group) is
+  qualified by item 35 on 1-2 nodes, not composed with this chain's shared + routed
+  MLP.
 * Backward and optimizer steps (items 31/32/33 cover them per axis).
 * Query-sharded CP DSA.
 * SM90 strict kernels (H100 runbook).
