@@ -7,8 +7,9 @@
 ``B (N, r)``, FP32 accumulate and one rounding to the activation dtype. The base products run the
 kernel of the projection's row, as in ``h3-parallel-v2`` (``h3-projection-gemm-v1`` for Q/K/V,
 ``fixed_fp32_gemm`` for gate/up, O and down); every LoRA product is a ``h3-projection-gemm-v1``
-GEMM with FP32 operands (``ieee``). ``A`` and ``B`` may be stored in BF16;
-they are read as FP32, and their gradients are rounded once to their dtype.
+GEMM in FP32 arithmetic (``ieee``, ``gemm_f32``). ``A``, ``B``, activations and gradients may
+be stored in BF16; they are widened to FP32 in the kernel (no FP32 copies), and the LoRA
+gradients are rounded once to their dtype.
 
 Every reduction that crosses ranks uses the **8 canonical units** of ``h3-parallel-v2``, so the
 result is the same for TP 1/2/4/8, and ``tp=1`` (``Grid(1, 1)``) is the canonical run:
@@ -31,25 +32,65 @@ A Q/K/V column-parallel forward is bitwise ``strict_lora_linear`` (#574), whose 
 uses too.
 
 v1 -> v2: the base GEMMs of gate/up, O and down moved to their rows' kernel.
+
+``gemm="fast"`` (``h3-parallel-lora-fast-v1``, opt-in; the default ``"ieee"`` is the contract
+above): the four LoRA products whose operands are BF16 values (``z = x A^T`` of the column and
+row targets, and ``dy B`` of both, the products that carry the ``K = 5376..14336`` or
+``N``-sized sums) run the grid's base GEMM program (``base_gemm.gemm``: BF16 tensor cores, FP32
+accumulate, quack on SM100), 5-12x faster than ``ieee`` at the recipe's shapes. The products
+are exact either way; only the order of the FP32 additions inside a tile changes, so the bytes
+differ from ``"ieee"`` (rel. L2 to FP64 ~6e-6 against ~7e-7, both far below a BF16 rounding).
+That program is row- and column-invariant and each unit keeps its shape for every ``tp``, so
+every invariance above holds for ``"fast"`` as well: ``Grid(1, 1)`` with ``"fast"`` is the
+canonical run of a ``"fast"`` grid. Products with an FP32 operand (``z B^T``, ``dz A``,
+``dz^T x``, ``dy^T z``; ``K`` or ``N`` = ``r``) and FP32 adapters stay ``ieee`` in both.
+
+Work that does not change a byte: one ``z`` GEMM for all ``A`` of a column projection (each
+output column is the program a call per ``A`` runs); gradients autograd does not ask for (the
+frozen base weights) are not computed and their rows are not gathered; each row tensor of a
+token sum is gathered once over CP; the ``dA`` of all ``A`` of a column projection is one GEMM
+(each element sums the tokens in the same order as a call per ``A``).
 """
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
 import torch
 
-from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
+from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.hierarchical import tree_add
 
 CONTRACT = "h3-parallel-lora-v2"
+GEMMS = {"ieee": CONTRACT, "fast": "h3-parallel-lora-fast-v1"}  # gemm -> its contract
 F32 = torch.float32
 
 
-def _f32(t: torch.Tensor) -> torch.Tensor:
-    return t.float().contiguous()
+def check_gemm(gemm: str) -> None:
+    if gemm not in GEMMS:
+        raise ValueError(f"unknown LoRA gemm {gemm!r}; expected one of {tuple(GEMMS)}")
+
+
+def _bf16_product(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    gemm: str,
+    *,
+    a_t: bool = False,
+    b_t: bool = False,
+    out_dtype: torch.dtype = F32,
+) -> torch.Tensor:
+    """A LoRA product whose operands are BF16 values, FP32 out: the base GEMM program on
+    ``gemm="fast"`` (when both are stored BF16), ``ieee`` otherwise."""
+
+    if out_dtype != F32:
+        raise ValueError("LoRA products accumulate to FP32")
+    if gemm == "fast" and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
+        return bg.gemm(a, b, out_dtype=F32, a_t=a_t, b_t=b_t)
+    return g.gemm_f32(a, b, a_t=a_t, b_t=b_t)
 
 
 def _rows_of(t: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
@@ -65,45 +106,54 @@ def _rows_of(t: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
 class _ColumnParallelLoRA(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, x, collective, tp, rank, gather, cp_shard, cp_group, scale, layout, kernel, *tensors
+        ctx,
+        x,
+        collective,
+        tp,
+        rank,
+        gather,
+        cp_shard,
+        cp_group,
+        scale,
+        layout,
+        kernel,
+        gemm,
+        *tensors,
     ):
         """``tensors`` = the weight shards, then per group its ``A`` and its ``B`` shards."""
         n_w = layout[0]
-        weights, rest = tensors[:n_w], tensors[n_w:]
-        groups, i = [], 0
-        for count in layout[1:]:
-            groups.append((rest[i], rest[i + 1 : i + 1 + count]))
-            i += 1 + count
+        weights, groups = tensors[:n_w], _groups(tensors[n_w:], layout)
         full_x = collective.all_gather(x) if gather else x
-        x32 = _f32(full_x)
-        zs = [g.gemm(x32, _f32(a), b_t=True) for a, _ in groups]  # (T, r), one per A
+        # one z = x A^T for every A (Q, K, V): an output column's program is the one a call per
+        # A runs (same rows of x, same K order), so each z is bitwise its own call's
+        a_all = groups[0][0] if len(groups) == 1 else torch.cat([a for a, _ in groups])
+        z_all = _bf16_product(full_x, a_all, gemm, b_t=True)  # (T, sum r)
+        zs = z_all.split([a.shape[0] for a, _ in groups], dim=1)
         outs, w_index = [], 0
         for z, (_, bs) in zip(zs, groups):
             for b in bs:
                 base = kernel(full_x, weights[w_index], b_t=True, out_dtype=F32)
-                low = g.gemm(z, _f32(b), b_t=True)
+                low = g.gemm_f32(z, b, b_t=True)
                 outs.append((base + scale * low).to(x.dtype))
                 w_index += 1
-        ctx.save_for_backward(x, full_x if gather else x, *tensors, *zs)
+        ctx.save_for_backward(x, full_x if gather else x, *tensors, z_all)
         ctx.meta = (collective, tp, rank, gather, cp_shard, cp_group, scale, layout)
-        ctx.kernel = kernel
+        ctx.kernel, ctx.gemm = kernel, gemm
         return tuple(outs)
 
     @staticmethod
     def backward(ctx, *grads):
         collective, tp, rank, gather, cp_shard, cp_group, scale, layout = ctx.meta
         saved = ctx.saved_tensors
-        x, full_x = saved[0], saved[1]
+        x, full_x, z_all = saved[0], saved[1], saved[-1]
         n_w = layout[0]
         weights = saved[2 : 2 + n_w]
-        rest = saved[2 + n_w : len(saved) - (len(layout) - 1)]
-        zs = saved[len(saved) - (len(layout) - 1) :]
-        groups, i = [], 0
-        for count in layout[1:]:
-            groups.append((rest[i], rest[i + 1 : i + 1 + count]))
-            i += 1 + count
+        groups = _groups(saved[2 + n_w : -1], layout)
+        # what autograd asks for (inputs: x, 10 non-tensors, the weights, then per group A, Bs)
+        need = ctx.needs_input_grad
+        need_w = need[11 : 11 + n_w]
+        need_lora = need[11 + n_w :]
         grads = [t.contiguous() for t in grads]
-        g32 = [t.float() for t in grads]
         local = par.UNITS // tp
 
         # base dX: the h3-parallel-v2 units (output block j of every weight, in order)
@@ -128,11 +178,12 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             for j in range(local):
                 acc = None
                 for k, b in enumerate(bs):
-                    grad = g32[w_index + k]
+                    grad = grads[w_index + k]
                     width = grad.shape[1] // local
-                    piece = g.gemm(
+                    piece = _bf16_product(
                         grad[:, j * width : (j + 1) * width],
-                        _f32(b)[j * width : (j + 1) * width],
+                        b[j * width : (j + 1) * width],
+                        ctx.gemm,
                     )
                     acc = piece if acc is None else acc + piece
                 units.append(acc)
@@ -143,36 +194,78 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             base_partial = (
                 collective.reduce_scatter(base_partial)
                 if gather
-                else collective.all_reduce(base_partial)
+                else par.all_reduce(collective, base_partial)
             )
             dz_all = collective.all_reduce(dz_all)
         dz_all = dz_all * scale
-        dzs = dz_all.split([a.shape[0] for a, _ in groups], dim=1)
+        widths = [a.shape[0] for a, _ in groups]
+        dzs = dz_all.split(widths, dim=1)
 
         # dX = base + sum over A of dz A (in group order), one rounding
         low = None
         for dz, (a, _) in zip(dzs, groups):
-            term = g.gemm(dz.contiguous(), _f32(a))
+            term = g.gemm_f32(dz.contiguous(), a.float())  # A is small: a copy beats widening
             low = term if low is None else low + term
         if gather:
             low = _rows_of(low, tp, rank)
         dx = (base_partial + low).to(x.dtype)
 
-        rows_x = par._cp_rows(full_x, cp_shard, cp_group)
-        rows_x32 = _f32(rows_x)
-        dws = [
-            ctx.kernel(par._cp_rows(grad, cp_shard, cp_group), rows_x, a_t=True) for grad in grads
+        # token sums over every CP rank's rows, each row tensor gathered once: the BF16 grads
+        # (for dW and dB), x (for dW and dA), z and dz of all groups in one tensor each
+        need_a = [need_lora[i] for i in _a_slots(layout)]
+        need_b = [need_lora[i] for i in _b_slots(layout)]
+        rows_x = par._cp_rows(full_x, cp_shard, cp_group) if any(need_w) or any(need_a) else None
+        rows_g = [
+            par._cp_rows(grad, cp_shard, cp_group) if nw or nb else None
+            for grad, nw, nb in zip(grads, need_w, need_b)
         ]
+        dws = [ctx.kernel(rg, rows_x, a_t=True) if nw else None for rg, nw in zip(rows_g, need_w)]
+        rows_z = das = None
+        if any(need_a):
+            # dA of every A in one GEMM (dz_all^T x): each element sums the tokens in ascending
+            # order as one call per A does; x's rows widened once (faster than in the kernel)
+            rows_dz_all = par._cp_rows(dz_all, cp_shard, cp_group)
+            da_all = g.gemm_f32(rows_dz_all, rows_x.float(), a_t=True)  # (sum r, K)
+            das = da_all.split(widths, dim=0)
+        if any(need_b):
+            rows_z = par._cp_rows(z_all, cp_shard, cp_group).split(widths, dim=1)
         lora_grads, w_index = [], 0
-        for dz, z, (a, bs) in zip(dzs, zs, groups):
-            rows_dz = par._cp_rows(dz.contiguous(), cp_shard, cp_group)
-            lora_grads.append(g.gemm(rows_dz, rows_x32, a_t=True).to(a.dtype))  # dA (r, K)
-            rows_z = par._cp_rows(z, cp_shard, cp_group)
+        for i, (a, bs) in enumerate(groups):
+            lora_grads.append(das[i].to(a.dtype) if need_a[i] else None)  # dA (r, K)
             for b in bs:
-                rows_g = par._cp_rows(g32[w_index], cp_shard, cp_group)
-                lora_grads.append((g.gemm(rows_g, rows_z, a_t=True) * scale).to(b.dtype))
+                lora_grads.append(
+                    (g.gemm_f32(rows_g[w_index], rows_z[i], a_t=True) * scale).to(b.dtype)
+                    if need_b[w_index]
+                    else None
+                )
                 w_index += 1
-        return (dx, None, None, None, None, None, None, None, None, None, *dws, *lora_grads)
+        return (dx, *(None,) * 10, *dws, *lora_grads)
+
+
+def _groups(flat: Sequence, layout: tuple) -> list:
+    """``[(A, (B, ...)), ...]`` from the flat ``A, B..., A, B...`` tensors of ``layout``."""
+
+    groups, i = [], 0
+    for count in layout[1:]:
+        groups.append((flat[i], tuple(flat[i + 1 : i + 1 + count])))
+        i += 1 + count
+    return groups
+
+
+def _a_slots(layout: tuple) -> list[int]:
+    """Positions of the ``A`` tensors in the flat LoRA tensors of ``layout``."""
+
+    slots, i = [], 0
+    for count in layout[1:]:
+        slots.append(i)
+        i += 1 + count
+    return slots
+
+
+def _b_slots(layout: tuple) -> list[int]:
+    """Positions of the ``B`` tensors (in weight order) in the flat LoRA tensors."""
+
+    return [a + 1 + k for a, count in zip(_a_slots(layout), layout[1:]) for k in range(count)]
 
 
 def column_parallel_lora_linear(
@@ -187,11 +280,12 @@ def column_parallel_lora_linear(
     cp_shard=None,
     cp_group=None,
     kernel: str = "projection",
+    gemm: str = "ieee",
 ):
     """``column_parallel_linear`` with LoRA: ``groups`` = ``[(A, [B shard per weight]), ...]``.
 
     ``kernel`` picks the base GEMM as in ``parallel.column_parallel_linear`` (``"fixed"`` for
-    gate/up).
+    gate/up); ``gemm`` the LoRA products' program (``"ieee"`` or ``"fast"``, module doc).
 
     The ``B`` shards of all groups, in order, line up with ``weights``; an ``A`` serves the
     weights of its group (Q, K and V one each; the hidden and gate halves of the FFN-in share
@@ -207,6 +301,7 @@ def column_parallel_lora_linear(
         if b.shape[0] != w.shape[0]:
             raise ValueError(f"B shard rows {b.shape[0]} differ from the weight's {w.shape[0]}")
     par.check_column_widths(weights, tp)
+    check_gemm(gemm)
     gather = gather and tp > 1  # one rank holds every row already
     layout = (len(weights),) + tuple(len(bs) for _, bs in groups)
     flat = [t for a, bs in groups for t in (a, *bs)]
@@ -221,6 +316,7 @@ def column_parallel_lora_linear(
         scale,
         layout,
         par.kernel_of(kernel),
+        gemm,
         *weights,
         *flat,
     )
@@ -231,35 +327,47 @@ def column_parallel_lora_linear(
 
 class _RowParallelLoRA(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w, a, b, collective, tp, rank, scatter, cp_shard, cp_group, scale):
+    def forward(ctx, x, w, a, b, collective, tp, rank, scatter, cp_shard, cp_group, scale, gemm):
         base = par._units_partial(x, w, tp)  # the rows' kernel (O / down)
-        z = par._units_partial(_f32(x), _f32(a), tp, kernel=g.gemm)  # (T, r), FP32 operands
+        z = par._units_partial(x, a, tp, kernel=functools.partial(_bf16_product, gemm=gemm))
         if tp > 1:
-            base = collective.reduce_scatter(base) if scatter else collective.all_reduce(base)
+            base = collective.reduce_scatter(base) if scatter else par.all_reduce(collective, base)
             z = collective.all_reduce(z)
         z_rows = _rows_of(z, tp, rank) if scatter else z
-        y = (base + scale * g.gemm(z_rows.contiguous(), _f32(b), b_t=True)).to(x.dtype)
+        y = (base + scale * g.gemm_f32(z_rows, b, b_t=True)).to(x.dtype)
         ctx.save_for_backward(x, w, a, b, z)
-        ctx.meta = (collective, tp, scatter, cp_shard, cp_group, scale)
+        ctx.meta = (collective, tp, scatter, cp_shard, cp_group, scale, gemm)
         return y
 
     @staticmethod
     def backward(ctx, grad):
         x, w, a, b, z = ctx.saved_tensors
-        collective, tp, scatter, cp_shard, cp_group, scale = ctx.meta
+        collective, tp, scatter, cp_shard, cp_group, scale, gemm = ctx.meta
+        need_x, need_w, need_a, need_b = ctx.needs_input_grad[:4]
         if scatter:
             grad = collective.all_gather(grad.contiguous())
         grad = grad.contiguous()
-        g32 = grad.float()
-        dz = g.gemm(g32, _f32(b)) * scale  # (T, r): reduction over N, not sharded
-        dx = (fx.gemm(grad, w, out_dtype=F32) + g.gemm(dz, _f32(a))).to(x.dtype)
-        rows_g = par._cp_rows(grad, cp_shard, cp_group)
-        rows_x = par._cp_rows(x, cp_shard, cp_group)
-        dw = fx.gemm(rows_g, rows_x, a_t=True)
-        rows_g32 = par._cp_rows(g32, cp_shard, cp_group)
-        da = g.gemm(par._cp_rows(dz, cp_shard, cp_group), _f32(rows_x), a_t=True).to(a.dtype)
-        db = (g.gemm(rows_g32, par._cp_rows(z, cp_shard, cp_group), a_t=True) * scale).to(b.dtype)
-        return dx, dw, da, db, None, None, None, None, None, None, None
+        dz = _bf16_product(grad, b, gemm) * scale  # (T, r): reduction over N, not sharded
+        dx = (
+            (bg.gemm(grad, w, out_dtype=F32) + g.gemm_f32(dz, a.float())).to(x.dtype)
+            if need_x
+            else None
+        )
+        # token sums over every CP rank's rows; the BF16 grad rows serve dW and dB
+        rows_g = par._cp_rows(grad, cp_shard, cp_group) if need_w or need_b else None
+        rows_x = par._cp_rows(x, cp_shard, cp_group) if need_w or need_a else None
+        dw = bg.gemm(rows_g, rows_x, a_t=True) if need_w else None
+        da = (
+            g.gemm_f32(par._cp_rows(dz, cp_shard, cp_group), rows_x.float(), a_t=True).to(a.dtype)
+            if need_a
+            else None
+        )
+        db = (
+            (g.gemm_f32(rows_g, par._cp_rows(z, cp_shard, cp_group), a_t=True) * scale).to(b.dtype)
+            if need_b
+            else None
+        )
+        return dx, dw, da, db, *(None,) * 8
 
 
 def row_parallel_lora_linear(
@@ -274,9 +382,10 @@ def row_parallel_lora_linear(
     scatter: bool = False,
     cp_shard=None,
     cp_group=None,
+    gemm: str = "ieee",
 ):
     """``row_parallel_linear`` with LoRA: ``a_shard (r, K/tp)`` cut like ``w_shard``; ``b (N, r)``
-    held whole."""
+    held whole; ``gemm`` as in ``column_parallel_lora_linear``."""
 
     if x.dim() != 2 or x.shape[1] != w_shard.shape[1] or a_shard.shape[1] != w_shard.shape[1]:
         raise ValueError("row_parallel_lora_linear needs x, w_shard and a_shard with K/tp columns")
@@ -284,6 +393,7 @@ def row_parallel_lora_linear(
         raise ValueError("B must be (N, r) for w_shard (N, K/tp) and a_shard (r, K/tp)")
     if tp > 1 and collective is None:
         raise ValueError("tp > 1 needs a collective")
+    check_gemm(gemm)
     scatter = scatter and tp > 1  # one rank holds every row already
     return _RowParallelLoRA.apply(
         x.contiguous(),
@@ -297,6 +407,7 @@ def row_parallel_lora_linear(
         cp_shard,
         cp_group,
         scale,
+        gemm,
     )
 
 

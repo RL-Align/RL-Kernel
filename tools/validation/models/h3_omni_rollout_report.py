@@ -234,6 +234,8 @@ async def _engine(args) -> dict[str, Any]:
             kwargs=dict(
                 transformer_dir=str(args.checkpoint / "transformer"),
                 strict_boundaries=args.strict_boundaries,
+                attention=args.attention,
+                lora_gemm=args.lora_gemm,
                 release_weights=args.release_weights,
                 record_dir=str(calls_dir),
                 record_calls=tuple(range(args.record_calls)),
@@ -442,6 +444,43 @@ def _flat(results: Any) -> list:
     return out
 
 
+def canonical_settings(
+    engine: dict[str, Any], attention: str | None, strict_boundaries: bool
+) -> tuple[str, bool]:
+    """The attention and boundaries the canonical replay runs: those the engine run installed
+    (its install record in ``engine.json``), so a flag not repeated here cannot make the replay
+    differ from the rollout. ``--attention`` given to this stage must agree with the record;
+    records written before the option existed ran ``h3_full``."""
+
+    installed = _flat(engine.get("install") or [])
+    if not installed:
+        return attention or "h3_full", strict_boundaries
+    recorded = installed[0].get("attention", "h3_full")
+    if attention is not None and attention != recorded:
+        raise ValueError(
+            f"--attention {attention!r} differs from the engine run's {recorded!r}: "
+            "the canonical replay runs the rollout's attention"
+        )
+    return recorded, bool(installed[0]["strict_boundaries"])
+
+
+def canonical_lora_gemm(engine: dict[str, Any], lora_gemm: str | None) -> str:
+    """The LoRA products' program the canonical replay runs: the one the engine run installed,
+    as ``canonical_settings``; ``--lora-gemm`` given to this stage must agree with the record.
+    Records written before the option existed ran ``ieee``."""
+
+    installed = _flat(engine.get("install") or [])
+    if not installed:
+        return lora_gemm or "ieee"
+    recorded = installed[0].get("lora_gemm", "ieee")
+    if lora_gemm is not None and lora_gemm != recorded:
+        raise ValueError(
+            f"--lora-gemm {lora_gemm!r} differs from the engine run's {recorded!r}: "
+            "the canonical replay runs the rollout's LoRA products"
+        )
+    return recorded
+
+
 # --- native (acceptance 6: reported, not a gate) ---------------------------------------------
 
 
@@ -517,9 +556,19 @@ def _canonical(args) -> dict[str, Any]:
             seed=lora["seed"],
             b_zero=lora["b_zero"],
         )
-    grid = h3_tp.Grid(1, 1, 0, 0, None, None, "h3_full", "ring")
-    installed = _flat(engine.get("install") or [])
-    strict = bool(installed[0]["strict_boundaries"]) if installed else args.strict_boundaries
+    attention, strict = canonical_settings(engine, args.attention, args.strict_boundaries)
+    lora_gemm = canonical_lora_gemm(engine, args.lora_gemm)
+    grid = h3_tp.Grid(
+        1,
+        1,
+        0,
+        0,
+        None,
+        None,
+        attention,
+        "ring" if attention == "h3_full" else "ulysses",
+        lora_gemm=lora_gemm,
+    )
     rows = []
     for path, rec in _listed_captures(args, engine):
         inputs = {
@@ -548,6 +597,8 @@ def _canonical(args) -> dict[str, Any]:
         print(json.dumps(rows[-1]))
     return {
         "grid": "Grid(1, 1), one GPU",
+        "attention": attention,
+        "lora_gemm": lora_gemm,
         "strict_boundaries": strict,
         "lora": lora,
         "calls": rows,
@@ -654,6 +705,16 @@ def main() -> None:
     ap.add_argument("--max-num-seqs", type=int, default=2)  # 1 would never batch A with B
     ap.add_argument("--record-calls", type=int, default=2)
     ap.add_argument("--strict-boundaries", action="store_true")
+    ap.add_argument(
+        "--attention",
+        choices=("h3_full", "fa4"),
+        help="default h3_full; canonical replays the engine run's recorded attention",
+    )
+    ap.add_argument(
+        "--lora-gemm",
+        choices=("ieee", "fast"),
+        help="default ieee; canonical replays the engine run's recorded LoRA products",
+    )
     ap.add_argument("--release-weights", action="store_true")
     ap.add_argument("--lora-rank", type=int, default=0)
     ap.add_argument("--lora-alpha", type=float, default=128.0)
@@ -668,6 +729,10 @@ def main() -> None:
     )
     args = ap.parse_args()
     check_args(ap, args)
+    if args.stage != "canonical" and args.attention is None:
+        args.attention = "h3_full"
+    if args.stage != "canonical" and args.lora_gemm is None:
+        args.lora_gemm = "ieee"
     args.out.mkdir(parents=True, exist_ok=True)
     if args.stage == "engine":
         report = asyncio.run(_engine(args))
