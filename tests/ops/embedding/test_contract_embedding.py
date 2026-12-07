@@ -195,6 +195,22 @@ def test_fold_binding_ignores_malformed_groups():
     assert not others.any() and not canary[vocab:].any()
 
 
+@pytest.mark.skipif(
+    not _has_fold_kernel() or torch.cuda.device_count() < 2, reason="needs two GPUs + fold kernel"
+)
+def test_fold_binding_rejects_cross_device_tensors():
+    from rl_engine.backends.extension import _C
+
+    grad = torch.ones(2, 256, dtype=torch.bfloat16, device="cuda:0")
+    idx = torch.zeros(1, dtype=torch.long, device="cuda:0")
+    one = torch.ones(1, dtype=torch.long, device="cuda:0")
+    out = torch.zeros(4, 256, dtype=torch.bfloat16, device="cuda:0")
+    with pytest.raises(RuntimeError, match="out must be on the device of grad"):
+        _C.k31_embedding_dw_fold(grad, idx, idx, one, idx, out.to("cuda:1"))
+    with pytest.raises(RuntimeError, match="index tensors must be on the device of grad"):
+        _C.k31_embedding_dw_fold(grad, idx.to("cuda:1"), idx, one, idx, out)
+
+
 @pytest.mark.skipif(not _has_fold_kernel(), reason="needs CUDA + k31_embedding_dw_fold")
 @pytest.mark.parametrize(
     "vocab, hidden, n, hot, repeats",

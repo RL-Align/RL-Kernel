@@ -305,6 +305,8 @@ torch::Tensor k31_rmsnorm_backward_dx_cuda(torch::Tensor dy, torch::Tensor x, to
   const int64_t nvec = check_rows(x, weight);
   check_bf16(dy, "dy");
   TORCH_CHECK(dy.sizes() == x.sizes(), "k31_rmsnorm: dy must have the shape of x");
+  TORCH_CHECK(dy.device() == x.device() && rstd.device() == x.device(),
+              "k31_rmsnorm: dy and rstd must be on the device of x");
   TORCH_CHECK(rstd.is_cuda() && rstd.is_contiguous() && rstd.scalar_type() == at::kFloat &&
                   rstd.dim() == 1 && rstd.size(0) == x.size(0),
               "k31_rmsnorm: rstd must be a contiguous CUDA float32 [rows] tensor");
@@ -331,9 +333,14 @@ void k31_embedding_dw_fold_cuda(torch::Tensor grad, torch::Tensor order, torch::
   TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == at::kBFloat16 &&
                   out.dim() == 2 && out.size(1) == grad.size(1),
               "k31_embedding_dw_fold: out must be a contiguous CUDA bfloat16 [vocab, H] tensor");
+  TORCH_CHECK(out.device() == grad.device(),
+              "k31_embedding_dw_fold: out must be on the device of grad");
   for (const auto* t : {&order, &starts, &counts, &ids}) {
-    TORCH_CHECK(t->is_cuda() && t->is_contiguous() && t->scalar_type() == at::kLong && t->dim() == 1,
-                "k31_embedding_dw_fold: index tensors must be contiguous CUDA int64 vectors");
+    TORCH_CHECK(
+        t->is_cuda() && t->is_contiguous() && t->scalar_type() == at::kLong && t->dim() == 1,
+        "k31_embedding_dw_fold: index tensors must be contiguous CUDA int64 vectors");
+    TORCH_CHECK(t->device() == grad.device(),
+                "k31_embedding_dw_fold: index tensors must be on the device of grad");
   }
   const int64_t unique = ids.size(0);
   TORCH_CHECK(starts.size(0) == unique && counts.size(0) == unique,
@@ -341,7 +348,8 @@ void k31_embedding_dw_fold_cuda(torch::Tensor grad, torch::Tensor order, torch::
   if (unique == 0) return;
   const int64_t hidden = grad.size(1);
   const c10::cuda::CUDAGuard guard(grad.device());
-  const dim3 grid(static_cast<unsigned>(unique), static_cast<unsigned>((hidden + kBlock - 1) / kBlock));
+  const dim3 grid(static_cast<unsigned>(unique),
+                  static_cast<unsigned>((hidden + kBlock - 1) / kBlock));
   TORCH_CHECK(grid.y <= 65535, "k31_embedding_dw_fold: H too large");
   embedding_dw_fold_kernel<<<grid, kBlock, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(grad.data_ptr()), order.data_ptr<int64_t>(),

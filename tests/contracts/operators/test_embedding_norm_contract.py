@@ -133,6 +133,27 @@ def test_contract_rejects_unqualified_configs(overrides, match):
         kimi_k31_embedding_norm_contract(cfg)
 
 
+@pytest.mark.parametrize(
+    "key, value, rejected",
+    [
+        ("normalize_embedding", True, True),  # True == 1 must not read as a unit scale
+        ("normalize_embedding", False, False),
+        ("embedding_multiplier", 1, False),
+        ("embedding_multiplier", 1.0, False),
+        ("embedding_multiplier", 12.0, True),
+        ("scale_emb", "sqrt", True),
+        ("scale_emb", None, False),
+    ],
+)
+def test_embedding_scaling_keys(key, value, rejected):
+    cfg = _cfg(**{key: value}) if value is not None else _cfg()
+    if rejected:
+        with pytest.raises(ValueError, match="multiplier"):
+            kimi_k31_embedding_norm_contract(cfg)
+    else:
+        assert kimi_k31_embedding_norm_contract(cfg).embedding.scale == 1.0
+
+
 def test_contract_without_latent_norm_or_mla():
     c = kimi_k31_embedding_norm_contract(_cfg(latent_moe_use_norm=False, q_lora_rank=0))
     assert "routed_expert_norm" not in c.norms and "q_a_layernorm" not in c.norms
