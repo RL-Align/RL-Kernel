@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -108,3 +109,24 @@ def test_charts_render(tmp_path):
     )
     expected = {"perf-4L-1node.png", "perf-13L.png", "perf-cells-ratio.png", "seam-latency.png"}
     assert {p.name for p in written} == expected
+
+
+def test_conditions_only_record_is_accepted_and_labelled_rejection_is_not(tmp_path):
+    path = Path(_conditions(tmp_path))
+    record = json.loads(path.read_text())
+    record["schema"] = "kimi-k31.comparison-conditions-only.v1"
+    record["strict_provenance"] = {"accepted": False, "failures": ["independent_logp is not true"]}
+    path.write_text(json.dumps(record))
+    spec = cells.parse_cell(
+        f"label=x,conditions={path},"
+        f"native={_write(tmp_path, 'n.jsonl', _rows('n', 10.0, 1000))},"
+        f"strict={_write(tmp_path, 's.jsonl', _rows('s', 12.0, 1000))}"
+    )
+    cell = cells.build_cell(spec, warmup=1)
+    assert cell["strict_provenance"]["accepted"] is False
+    assert cell["conditions_schema"] == "kimi-k31.comparison-conditions-only.v1"
+    path.write_text(
+        json.dumps({"schema": "kimi-k31.comparison-rejection.v1", "conditions_match": False})
+    )
+    with pytest.raises(ValueError, match="matched conditions"):
+        cells.build_cell(spec, warmup=1)

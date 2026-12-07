@@ -16,6 +16,13 @@ a reduced fixture cannot meet those pins by construction. This wrapper does not 
    sampling, ``W4A16``, ``score_centering``, at least two steps, strict backend provenance with zero
    fallbacks and independent logp, two run IDs, one RL-Kernel revision, every match key equal.
 
+Strict provenance: when #992 rejects *only* the strict arm's provenance (strict mode, zero
+fallbacks, train / rollout backend IDs, independent logp), the CLI writes a
+``kimi-k31.comparison-conditions-only.v1`` record instead of a comparison check: every other #992
+condition verified (with a passing provenance stub in a copy), plus the list of provenance checks
+that failed and the observed provenance. #994 and #995 do not accept that schema; row 55's cell
+report does, labelled.
+
 The report keeps #992's schema and fields (so #994's report and #995's bundle accept it) with the
 *real* match block, and adds ``checker_mode``, ``substituted_fields``, ``substituted_values`` and
 ``upstream_checker``. It is a B200 cell, never a 32xH200 result.
@@ -71,6 +78,57 @@ def _scope_value(dotted: str) -> Any:
     return copy.deepcopy(_get({"topology": SCOPE_TOPOLOGY}, dotted))
 
 
+CONDITIONS_ONLY = "kimi-k31.comparison-conditions-only.v1"
+_PASSING_STRICT_PROVENANCE = {
+    "actual_mode": "strict",
+    "fallback_count": 0,
+    "train_backend_ids": ["stub"],
+    "rollout_backend_ids": ["stub"],
+    "independent_logp": True,
+}
+
+
+def strict_provenance_failures(strict: dict[str, Any]) -> list[str]:
+    """Every #992 strict-provenance check the strict manifest fails (#992 stops at the first)."""
+    p = strict.get("provenance") or {}
+    failures = []
+    if p.get("actual_mode") != "strict":
+        failures.append(f"actual_mode={p.get('actual_mode')!r}")
+    if type(p.get("fallback_count")) is not int or p.get("fallback_count") != 0:
+        failures.append(f"fallback_count={p.get('fallback_count')!r}")
+    for key in ("train_backend_ids", "rollout_backend_ids"):
+        ids = p.get(key)
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or any(not isinstance(x, str) or not x for x in ids)
+        ):
+            failures.append(f"{key} empty")
+    if p.get("independent_logp") is not True:
+        failures.append("independent_logp is not true")
+    return failures
+
+
+def conditions_only(native: dict[str, Any], strict: dict[str, Any]) -> dict[str, Any]:
+    """#992 with the strict provenance stubbed in a copy; only when provenance alone fails."""
+    failures = strict_provenance_failures(strict)
+    if not failures:
+        raise ValueError("strict provenance passes; use compare()")
+    stubbed = copy.deepcopy(strict)
+    stubbed["provenance"] = {**stubbed.get("provenance", {}), **_PASSING_STRICT_PROVENANCE}
+    report = compare(native, stubbed)  # raises on any other condition
+    report["schema"] = CONDITIONS_ONLY
+    report["strict_provenance"] = {
+        "accepted": False,
+        "failures": failures,
+        "observed": copy.deepcopy(strict.get("provenance")),
+    }
+    report["acceptance"] = (
+        "conditions only (every #992 check except strict provenance); NOT a #992 comparison check"
+    )
+    return report
+
+
 def compare(native: dict[str, Any], strict: dict[str, Any]) -> dict[str, Any]:
     try:
         verdict = upstream.compare(copy.deepcopy(native), copy.deepcopy(strict))
@@ -101,6 +159,30 @@ def compare(native: dict[str, Any], strict: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+def check(native: dict[str, Any], strict: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """(record, exit code): 0 comparison check, 2 conditions-only, 1 labelled rejection."""
+    try:
+        return compare(native, strict), 0
+    except (ValueError, KeyError, TypeError) as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+    if strict_provenance_failures(strict):
+        try:
+            record = conditions_only(native, strict)
+            record["upstream_rejection"] = reason
+            return record, 2
+        except (ValueError, KeyError, TypeError) as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+    # a labelled rejection record, not a comparison-check: #994 / #995 must not accept it
+    return {
+        "schema": "kimi-k31.comparison-rejection.v1",
+        "checker_mode": MODE,
+        "native_run_id": native.get("run_id"),
+        "strict_run_id": strict.get("run_id"),
+        "conditions_match": False,
+        "reason": reason,
+    }, 1
+
+
 def main() -> None:
     p = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -110,20 +192,7 @@ def main() -> None:
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
     native, strict = json.loads(args.native.read_text()), json.loads(args.strict.read_text())
-    try:
-        report = compare(native, strict)
-        rc = 0
-    except (ValueError, KeyError, TypeError) as exc:
-        # a labelled rejection record, not a comparison-check: #994 / #995 must not accept it
-        report = {
-            "schema": "kimi-k31.comparison-rejection.v1",
-            "checker_mode": MODE,
-            "native_run_id": native.get("run_id"),
-            "strict_run_id": strict.get("run_id"),
-            "conditions_match": False,
-            "reason": f"{type(exc).__name__}: {exc}",
-        }
-        rc = 1
+    report, rc = check(native, strict)
     with args.out.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")

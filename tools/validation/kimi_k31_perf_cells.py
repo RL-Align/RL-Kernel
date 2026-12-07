@@ -48,6 +48,10 @@ WORKLOAD_KEYS = (
     "n-samples-per-prompt",
     "rollout-max-response-len",
 )
+CONDITION_SCHEMAS = (
+    "kimi-k31.comparison-check.v1",  # #992 accepted (upstream or labelled B200 scope mode)
+    "kimi-k31.comparison-conditions-only.v1",  # #992 rejected the strict provenance only
+)
 COLORS = {"native": "#257de0", "strict": "#f47230", "aligned": "#00b894"}
 
 
@@ -106,7 +110,7 @@ def delta(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
 def build_cell(spec: dict[str, str], warmup: int) -> dict[str, Any]:
     conditions = json.loads(Path(spec["conditions"]).read_text())
     if (
-        conditions.get("schema") != "kimi-k31.comparison-check.v1"
+        conditions.get("schema") not in CONDITION_SCHEMAS
         or conditions.get("conditions_match") is not True
     ):
         raise ValueError(f"{spec['label']}: matched conditions report required")
@@ -135,6 +139,9 @@ def build_cell(spec: dict[str, str], warmup: int) -> dict[str, Any]:
     return {
         "cell": spec["label"],
         "checker_mode": conditions.get("checker_mode", "upstream"),
+        "conditions_schema": conditions["schema"],
+        # set when #992 rejected only the strict arm's provenance (conditions-only record)
+        "strict_provenance": conditions.get("strict_provenance", {"accepted": True}),
         "topology": topo,
         "workload": {k: conditions["match"]["workload"].get(k) for k in WORKLOAD_KEYS},
         "steps": steps,

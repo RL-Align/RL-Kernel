@@ -134,11 +134,17 @@ def strict_provenance(readback_dir: Path) -> dict[str, Any]:
     )
     rollout_ids: set[str] = set()
     native_calls = 0
+    # item 40 ledger: {"forwards": N, "seams": {seam: {"impl_id", "strict", "native", ...}}};
+    # counters are cumulative per process, so the last record of each process counts
+    last: dict[Any, Mapping[str, Any]] = {}
     for record in rollout_records:
-        for seam, info in (record.get("ledger") or {}).items():
+        last[(record.get("pid"), record.get("rank"))] = record
+    for record in last.values():
+        seams = (record.get("ledger") or {}).get("seams") or {}
+        for seam, info in seams.items():
             if not isinstance(info, dict):
                 continue
-            impl = info.get("implementation_id") or info.get("impl")
+            impl = info.get("impl_id")
             if impl and int(info.get("strict", 0) or 0) > 0:
                 rollout_ids.add(f"{seam}:{impl}")
             native_calls += int(info.get("native", 0) or 0)
@@ -161,6 +167,15 @@ def strict_provenance(readback_dir: Path) -> dict[str, Any]:
         },
         "rollout_native_calls_on_bound_seams": native_calls,
         "unbound": sorted(set(trainer.get("unbound", []))),
+        "rollout_bound_seams": sorted(
+            {s for r in last.values() for s in r.get("bound_seams") or []}
+        ),
+        "rollout_pending_seams": sorted(
+            {str(s) for r in last.values() for s in r.get("pending_seams") or []}
+        ),
+        "rollout_unbound_seams": sorted(
+            {str(s) for r in last.values() for s in r.get("unbound_seams") or []}
+        ),
     }
 
 

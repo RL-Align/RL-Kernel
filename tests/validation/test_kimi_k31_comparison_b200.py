@@ -107,23 +107,52 @@ def test_992_strict_provenance_and_pins_still_apply():
         b200.compare(native, strict)
 
 
-def test_cli_writes_a_labelled_rejection(tmp_path):
+def _cli(tmp_path, native, strict):
     import json
     import subprocess
     import sys
 
-    native, strict = b200_pair()
-    strict["provenance"]["fallback_count"] = 3
     (tmp_path / "n.json").write_text(json.dumps(native))
     (tmp_path / "s.json").write_text(json.dumps(strict))
     out = tmp_path / "c.json"
+    if out.exists():
+        out.unlink()
     proc = subprocess.run(
         [sys.executable, "-m", "tools.validation.kimi_k31_comparison_b200",
          "--native", str(tmp_path / "n.json"), "--strict", str(tmp_path / "s.json"),
          "--out", str(out)],
         capture_output=True,
     )  # fmt: skip
-    assert proc.returncode == 1
-    record = json.loads(out.read_text())
+    return proc.returncode, json.loads(out.read_text())
+
+
+def test_strict_provenance_only_failure_gives_a_labelled_conditions_only_record(tmp_path):
+    native, strict = b200_pair()
+    strict["provenance"].update(independent_logp=False, rollout_backend_ids=[])
+    rc, record = _cli(tmp_path, native, strict)
+    assert rc == 2
+    assert record["schema"] == b200.CONDITIONS_ONLY != "kimi-k31.comparison-check.v1"
+    assert record["strict_provenance"]["accepted"] is False
+    assert record["strict_provenance"]["failures"] == [
+        "rollout_backend_ids empty",
+        "independent_logp is not true",
+    ]
+    assert "Missing rollout_backend_ids" in record["upstream_rejection"]
+    # the observed provenance is kept, not the stub
+    assert record["strict_provenance"]["observed"]["independent_logp"] is False
+    assert record["match"] == native["match"]
+
+
+def test_other_mismatches_still_give_a_rejection_even_with_bad_provenance(tmp_path):
+    native, strict = b200_pair()
+    strict["provenance"]["independent_logp"] = False
+    strict["match"]["seed"] = 7
+    rc, record = _cli(tmp_path, native, strict)
+    assert rc == 1
     assert record["schema"] == "kimi-k31.comparison-rejection.v1"
-    assert "Strict path" in record["reason"]
+    assert "Unmatched conditions: seed" in record["reason"]
+
+
+def test_a_passing_pair_gives_a_comparison_check(tmp_path):
+    rc, record = _cli(tmp_path, *b200_pair())
+    assert rc == 0 and record["schema"] == "kimi-k31.comparison-check.v1"
