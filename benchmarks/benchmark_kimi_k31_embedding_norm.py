@@ -146,7 +146,12 @@ def bench_ms(fn, iters=50, warmup=10):
 
 
 def run_ablation(rows):
-    out = {"rollout_impl": ROLLOUT_LABEL, "rows": rows, "sites": {}}
+    out = {
+        "rollout_impl": ROLLOUT_LABEL,
+        "rows": rows,
+        "device": torch.cuda.get_device_name() if DEV == "cuda" else DEV,
+        "sites": {},
+    }
     for site, (hidden, eps, cfg_eps) in SITES.items():
         x, w = make_inputs(rows, hidden, seed=hidden)
         nt, nr = native_train(x, w, eps), native_rollout(x, w, eps)
@@ -329,32 +334,173 @@ def write_summary(abl, perf, path):
     Path(path).write_text("\n".join(lines) + "\n")
 
 
-def plot(abl, path):
+SHORT = {
+    "hidden (input/post_attention/final)": "hidden 7168",
+    "q_a_layernorm": "q_a 1536",
+    "kv_a_layernorm": "kv_a 512",
+    "routed_expert_norm": "routed_expert 3584",
+}
+COLORS = {"native": "#d1495b", "rtw": "#edae49", "fp32e": "#00798c"}
+
+
+def _pyplot():
     try:
         import matplotlib
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
-        return False
-    sites = list(abl["sites"])
-    arms = [
-        ("native train vs rollout", lambda e: e["native_train_vs_native_rollout"]),
-        ("strict rtw", lambda e: e["strict_round_then_weight"]["train_vs_rollout"]),
-        ("strict fp32e", lambda e: e["strict_fp32_epilogue"]["train_vs_rollout"]),
-    ]
-    fig, ax = plt.subplots(figsize=(9, 4))
+        return None
+    return plt
+
+
+def _bars(ax, groups, arms, metric, ymax=118.0, digits=1):
     width = 0.8 / len(arms)
-    for i, (label, get) in enumerate(arms):
-        vals = [get(abl["sites"][s])["elem_pct"] for s in sites]
-        ax.bar([j + i * width for j in range(len(sites))], vals, width, label=label)
-    ax.set_xticks([j + width for j in range(len(sites))], sites, rotation=10, fontsize=8)
-    ax.set_ylabel("elements differing (%)")
-    ax.set_title("K3.1 RMSNorm: trainer vs rollout output mismatch")
-    ax.legend()
+    for i, (label, color, get) in enumerate(arms):
+        xs = [j + (i - (len(arms) - 1) / 2) * width for j in range(len(groups))]
+        stats = [get(g) for g in groups]
+        vals = [s[metric] for s in stats]
+        ax.bar(xs, vals, width, label=label, color=color)
+        for x, v, s in zip(xs, vals, stats, strict=True):
+            text = "0" if s["max_ulp"] == 0 else f"{v:.{digits}f}%\n{s['max_ulp']} ulp"
+            ax.text(x, v + ymax * 0.012, text, ha="center", va="bottom", fontsize=7)
+    ax.set_xticks(range(len(groups)), [SHORT.get(g, g) for g in groups], fontsize=8)
+    ax.set_ylim(0, ymax)
+    ax.legend(fontsize=7, loc="upper center", bbox_to_anchor=(0.5, -0.1), ncol=len(arms))
+
+
+def plot_consistency(abl, path, plt):
+    sites = list(abl["sites"])
+    e = abl["sites"]
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.2))
+    _bars(
+        a1,
+        sites,
+        [
+            (
+                "native trainer vs native rollout",
+                COLORS["native"],
+                lambda s: e[s]["native_train_vs_native_rollout"],
+            ),
+            (
+                "strict round_then_weight",
+                COLORS["rtw"],
+                lambda s: e[s]["strict_round_then_weight"]["train_vs_rollout"],
+            ),
+            (
+                "strict fp32_epilogue",
+                COLORS["fp32e"],
+                lambda s: e[s]["strict_fp32_epilogue"]["train_vs_rollout"],
+            ),
+        ],
+        "row_pct",
+    )
+    a1.set_ylabel("rows with any differing element (%)")
+    a1.set_title("Trainer vs rollout, same inputs", fontsize=10)
+    _bars(
+        a2,
+        sites,
+        [
+            (
+                "native trainer formula",
+                COLORS["native"],
+                lambda s: e[s]["native_train_batch_invariance"],
+            ),
+            (
+                "strict round_then_weight",
+                COLORS["rtw"],
+                lambda s: e[s]["strict_round_then_weight"]["batch_invariance"],
+            ),
+            (
+                "strict fp32_epilogue",
+                COLORS["fp32e"],
+                lambda s: e[s]["strict_fp32_epilogue"]["batch_invariance"],
+            ),
+        ],
+        "row_pct",
+        ymax=0.3,
+        digits=2,
+    )
+    a2.set_ylabel("rows differing (%)")
+    a2.set_title("Decode (1 row) vs prefill (all rows), same tokens", fontsize=10)
+    fig.suptitle(f"K3.1 RMSNorm consistency ({abl.get('device', '')})", fontsize=11)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
-    return True
+    plt.close(fig)
+
+
+def plot_eps(abl, path, plt):
+    rows = [(s, e["eps_mismatch"]) for s, e in abl["sites"].items() if "eps_mismatch" in e]
+    if not rows:
+        return
+    fig, ax = plt.subplots(figsize=(7, 4))
+    for (site, m), color in zip(rows, (COLORS["native"], COLORS["fp32e"]), strict=False):
+        xs = [p["input_rms"] for p in m["sweep"]]
+        ys = [p["diff"]["elem_pct"] for p in m["sweep"]]
+        ax.plot(xs, ys, "o-", color=color, label=SHORT.get(site, site))
+        for x, y, p in zip(xs, ys, m["sweep"], strict=True):
+            ax.annotate(
+                f"{p['diff']['max_ulp']} ulp",
+                (x, y),
+                textcoords="offset points",
+                xytext=(0, 6),
+                ha="center",
+                fontsize=7,
+            )
+    ax.set_xscale("log")
+    ax.set_ylim(-5, 112)
+    ax.set_xlabel("input RMS of the normalized row")
+    ax.set_ylabel("elements differing (%)")
+    ax.set_title("MLA norm: eps 1e-6 (reference) vs rms_norm_eps 1e-5", fontsize=10)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_perf(perf, path, plt, device=""):
+    sites = list(dict.fromkeys(r["site"] for r in perf["norm"]))
+    fig, axes = plt.subplots(1, len(sites), figsize=(4 * len(sites), 3.8), sharey=True)
+    arms = [
+        ("native_train_fwd_dx_ms", "native trainer, fwd+dx", COLORS["native"], "-"),
+        ("strict_round_then_weight_fwd_dx_ms", "strict rtw, fwd+dx", COLORS["rtw"], "-"),
+        ("strict_fp32_epilogue_fwd_dx_ms", "strict fp32e, fwd+dx", COLORS["fp32e"], "-"),
+        ("native_train_fwd_bwd_ms", "native trainer, +dW", COLORS["native"], ":"),
+        (
+            "strict_fp32_epilogue_fwd_bwd_ms",
+            "strict fp32e, +dW (FP32 row fold)",
+            COLORS["fp32e"],
+            ":",
+        ),
+    ]
+    for ax, site in zip(axes, sites, strict=True):
+        rows = [r for r in perf["norm"] if r["site"] == site]
+        ts = [r["tokens"] for r in rows]
+        for key, label, color, style in arms:
+            ax.plot(
+                ts, [r[key] for r in rows], marker="o", ms=3, ls=style, color=color, label=label
+            )
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_title(SHORT.get(site, site), fontsize=10)
+        ax.set_xlabel("tokens")
+    axes[0].set_ylabel("ms (median)")
+    axes[0].legend(fontsize=7)
+    fig.suptitle(f"K3.1 RMSNorm latency ({device}); solid = frozen weight (LoRA path)", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_all(abl, perf, out):
+    plt = _pyplot()
+    if plt is None:
+        return
+    if abl:
+        plot_consistency(abl, out / "embedding-norm-consistency.png", plt)
+        plot_eps(abl, out / "embedding-norm-eps.png", plt)
+    if perf:
+        plot_perf(perf, out / "embedding-norm-perf.png", plt, (abl or {}).get("device", ""))
 
 
 def main():
@@ -364,19 +510,28 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--skip-perf", action="store_true")
     ap.add_argument("--skip-ablation", action="store_true")
+    ap.add_argument("--plot-only", action="store_true", help="redraw PNGs from existing JSON")
+    ap.add_argument("--device-name", default=None, help="label for --plot-only figures")
     args = ap.parse_args()
+    out = Path(args.out_dir)
+    if args.plot_only:
+        abl = json.loads((out / "ablation.json").read_text())
+        perf = json.loads((out / "perf.json").read_text())
+        if args.device_name:
+            abl["device"] = args.device_name
+        plot_all(abl, perf, out)
+        return
     if not torch.cuda.is_available():
         raise SystemExit("needs a CUDA GPU")
-    out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     abl = perf = None
     if not args.skip_ablation:
         abl = run_ablation(256 if args.quick else args.rows)
         (out / "ablation.json").write_text(json.dumps(abl, indent=1))
-        plot(abl, out / "embedding-norm-consistency.png")
     if not args.skip_perf:
         perf = run_perf(args.quick)
         (out / "perf.json").write_text(json.dumps(perf, indent=1))
+    plot_all(abl, perf, out)
     write_summary(abl, perf, out / "summary.md")
     print((out / "summary.md").read_text())
 
