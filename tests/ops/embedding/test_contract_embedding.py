@@ -166,6 +166,40 @@ def _repeated_ids(n, vocab, *, hot, repeats, device):
     return ids[torch.randperm(n, generator=gen)].to(device)
 
 
+def test_all_padding_batch_gives_a_zero_gradient():
+    from rl_engine.ops.embedding.contract_embedding import embedding_grad_weight
+
+    ids = torch.full((7,), PAD)
+    g = embedding_grad_weight(
+        ids, _grad(7), contract=C, weight_dtype=torch.bfloat16, dw_impl="reference"
+    )
+    assert g.shape == (VOCAB, HIDDEN) and g.dtype == torch.bfloat16 and not g.any()
+    if _has_fold_kernel():
+        f = embedding_grad_weight(
+            ids.cuda(),
+            _grad(7, device="cuda"),
+            contract=C,
+            weight_dtype=torch.bfloat16,
+            dw_impl="fold",
+        )
+        assert torch.equal(f.cpu(), g)
+
+
+def test_backward_range_check_only_when_forward_skipped_it(monkeypatch):
+    """No second device sync when the forward already validated the ids."""
+    calls = []
+    real = torch.aminmax
+    monkeypatch.setattr(torch, "aminmax", lambda t: calls.append(1) or real(t))
+    w = _table()
+    ids, dy = _ids(32), _grad(32)
+    for check, expected in ((True, 0), (False, 1)):
+        calls.clear()
+        wr = w.clone().requires_grad_()
+        contract_embedding(ids, wr, contract=C, check_ids=check).backward(dy)
+        assert len(calls) == expected, (check, len(calls))
+        assert torch.equal(wr.grad, _fold_oracle(ids, dy))
+
+
 def test_weight_grad_fails_closed_on_out_of_range_ids():
     """The public dW entry point checks ids itself; check_ids=False in the forward is not a hole."""
     from rl_engine.ops.embedding.contract_embedding import embedding_grad_weight
@@ -213,6 +247,24 @@ def test_fold_binding_ignores_malformed_groups():
     assert not others.any() and not canary[vocab:].any()
 
 
+@pytest.mark.skipif(not _has_fold_kernel(), reason="needs CUDA + k31_embedding_dw_fold")
+def test_fold_binding_rejects_cpu_and_empty_hidden_tensors():
+    """Single-GPU coverage of the binding's tensor guards."""
+    from rl_engine.backends.extension import _C
+
+    grad = torch.ones(2, 256, dtype=torch.bfloat16, device="cuda")
+    idx = torch.zeros(1, dtype=torch.long, device="cuda")
+    one = torch.ones(1, dtype=torch.long, device="cuda")
+    out = torch.zeros(4, 256, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="k31_embedding_dw_fold"):
+        _C.k31_embedding_dw_fold(grad, idx, idx, one, idx, out.cpu())
+    with pytest.raises(RuntimeError, match="k31_embedding_dw_fold"):
+        _C.k31_embedding_dw_fold(grad, idx.cpu(), idx, one, idx, out)
+    empty = torch.ones(2, 0, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="H must be positive"):
+        _C.k31_embedding_dw_fold(empty, idx, idx, one, idx, out[:, :0].contiguous())
+
+
 @pytest.mark.skipif(
     not _has_fold_kernel() or torch.cuda.device_count() < 2, reason="needs two GPUs + fold kernel"
 )
@@ -223,9 +275,9 @@ def test_fold_binding_rejects_cross_device_tensors():
     idx = torch.zeros(1, dtype=torch.long, device="cuda:0")
     one = torch.ones(1, dtype=torch.long, device="cuda:0")
     out = torch.zeros(4, 256, dtype=torch.bfloat16, device="cuda:0")
-    with pytest.raises(RuntimeError, match="out must be on the device of grad"):
+    with pytest.raises(RuntimeError, match="device of grad"):
         _C.k31_embedding_dw_fold(grad, idx, idx, one, idx, out.to("cuda:1"))
-    with pytest.raises(RuntimeError, match="index tensors must be on the device of grad"):
+    with pytest.raises(RuntimeError, match="device of grad"):
         _C.k31_embedding_dw_fold(grad, idx.to("cuda:1"), idx, one, idx, out)
 
 
@@ -234,6 +286,7 @@ def test_fold_binding_rejects_cross_device_tensors():
     "vocab, hidden, n, hot, repeats",
     [
         (1024, 256, 4096, 4, 600),  # very hot ids, small table
+        (32768, 7168, 2048, 16, 40),  # K3.1 hidden width and long segments; fits small CI GPUs
         (163840, 7168, 4096, 16, 40),  # K3.1 table; the reference pads to [unique, 40, 7168] FP32
     ],
 )
@@ -278,3 +331,8 @@ def test_sm90_kernel_is_byte_equal_to_gather_at_k31_shape():
     a = contract_embedding(ids, w, contract=c, impl="sm90")
     b = contract_embedding(ids, w, contract=c, impl="torch")
     assert torch.equal(a, b)
+    # The binding normalises ids itself (reshape + to(int64) + contiguous).
+    assert torch.equal(contract_embedding(ids.int(), w, contract=c, impl="sm90"), b)
+    strided = torch.stack([ids, ids], dim=1)[:, 0]
+    assert not strided.is_contiguous()
+    assert torch.equal(contract_embedding(strided, w, contract=c, impl="sm90"), b)

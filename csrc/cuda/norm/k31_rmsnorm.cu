@@ -347,6 +347,7 @@ void k31_embedding_dw_fold_cuda(torch::Tensor grad, torch::Tensor order, torch::
               "k31_embedding_dw_fold: starts/counts/ids length mismatch");
   if (unique == 0) return;
   const int64_t hidden = grad.size(1);
+  TORCH_CHECK(hidden > 0, "k31_embedding_dw_fold: H must be positive");
   const c10::cuda::CUDAGuard guard(grad.device());
   const dim3 grid(static_cast<unsigned>(unique),
                   static_cast<unsigned>((hidden + kBlock - 1) / kBlock));
