@@ -184,6 +184,27 @@ def test_tree_column_slice_breaks_when_the_route_changes():
     assert not torch.equal(split, fused)
 
 
+@pytest.mark.skipif(not _sm90_tree_compiled(), reason="needs the SM90 det_gemm kernel")
+@pytest.mark.parametrize("rows", [1, 7, 129, 1024])
+@pytest.mark.parametrize("shape, names", SHAPES, ids=[n[0] for _, n in SHAPES])
+def test_tree_split_k_is_byte_identical(shape, names, rows, monkeypatch):
+    """Splitting the top of the K tree across CTAs (decode / narrow N) changes no byte."""
+    from rl_engine.backends.extension import _C
+
+    out_f, in_f = shape
+    w = _weight(out_f, in_f, seed=out_f + 3)
+    x, dy = _x(rows, in_f, seed=31), _x(rows, out_f, seed=32)
+
+    def run(levels):
+        monkeypatch.setenv("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT", str(levels))
+        return _C.det_gemm_fwd_rhs_transposed(x, w), _C.det_gemm_fwd(dy, w)
+
+    serial = run(0)
+    for levels in (1, 4):
+        for name, a, b in zip(("forward", "dx"), run(levels), serial, strict=True):
+            assert torch.equal(a, b), f"{name} differs with {levels} split levels"
+
+
 def test_profile_and_shape_validation():
     from rl_engine.ops.gemm.k31_projection import k31_projection
 

@@ -3,8 +3,8 @@
 This contract covers [RFC #924][rfc] work item 09 (`deterministic_dense_projections`) for
 `moonshotai/Kimi-K3.1-Pro` @ `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`: every non-quantized
 BF16 `nn.Linear` of the text decoder, its forward, input gradient and weight gradient, under the
-existing strict deterministic GEMM profiles. No new GEMM kernel is written; one host-side
-overhead in the existing kernel is fixed (bytes unchanged). It does not cover ROCm, TP/EP
+existing strict deterministic GEMM profiles. No new GEMM profile is introduced; the existing tree
+kernel gets two byte-preserving speedups (a host-side overhead fix and tree-aligned split-K). It does not cover ROCm, TP/EP
 sharding (WS2 items 31/32), the MXFP4 routed experts (items 10/22), the FP32 router GEMM
 (item 20), the AttnRes projections (item 24), LoRA adapters (item 25) or the fused selected-token
 logp over `lm_head` (item 26). Evidence is produced by
@@ -89,16 +89,35 @@ route for every GEMM.
   profile the item 27/28 chains (#983, #998) use for every projection. Its row-count invariance
   rests on cuBLASLt's kernel selection and must be measured on Hopper.
 
-## Change to the existing kernel
+## Changes to the existing kernel (bytes unchanged)
 
-`sm_major()` in `csrc/cuda/gemm/det_gemm_kernel.cu` ran on every GEMM and called
-`cudaGetDeviceProperties`, about a millisecond of host time during which the GPU idles. It now
-reads the single attribute with `cudaDeviceGetAttribute`. It only selects the kernel, so the
-output bytes are unchanged (the existing `tests/ops/gemm/test_det_gemm.py` and this item's tests
-pass before and after). At decode size the tree forward drops from 2.1 to 0.37 ms for
-`[128, 7168]` and from 1.8 to 0.51 ms for `[12288, 7168]`. The remaining decode floor is the
-kernel itself: one row is padded to a 128-row tile and, without split-K, each of the few CTAs
-walks all K tiles serially.
+Both changes are in `csrc/cuda/gemm/det_gemm_kernel.cu`. A snapshot of forward, dx and dW for all
+18 shapes at 1, 7 and 129 rows (54 cases) taken with the unmodified kernel is byte-equal to the
+modified kernel with split-K disabled and enabled; `test_tree_split_k_is_byte_identical` checks
+split against serial on every shape at 1, 7, 129 and 1024 rows.
+
+1. **Host overhead.** `sm_major()` ran on every GEMM and called `cudaGetDeviceProperties`,
+   about 1.5 ms of host time during which the GPU idles. It now reads one attribute with
+   `cudaDeviceGetAttribute`. It only selects the kernel.
+2. **Tree-aligned split-K.** The K reduction is a mid-split tree over the 32-wide leaf tiles,
+   so the subtree over tiles `[lo, lo + n)` is exactly the tree the kernel builds for `n` tiles
+   starting at `lo`. When there are fewer output tiles than SMs (decode, narrow outputs), the top
+   `levels` of the tree (up to 4, i.e. 16 subtrees) run on `blockIdx.z` into a BF16 workspace,
+   and a merge kernel adds the subtree results pairwise in tree order with the same BF16 add.
+   The result is the serial tree bit for bit whatever `levels` is, so the choice may depend on
+   M without breaking row-count invariance. `RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT=0` disables it.
+   The route table is unchanged (`K / 32 <= 1024` is still required for the SM90 path), so no
+   existing shape changes bytes.
+
+Decode (one row) effect on `[128, 7168]`: 2.1 ms -> 0.37 ms (host fix) -> 0.039 ms (split-K);
+native cuBLAS takes 0.019 ms.
+
+Not addressed: large-M throughput stays near 50 TFLOP/s. Raising the pipeline from 2 to 4 stages
+(byte-identical) changed nothing; `ptxas -v` shows the per-thread tree stack
+(`tree_stk[10][2][8][2]`) in a 1312-byte local-memory frame touched every 32 K, and the
+unswizzled tiles make `ldmatrix` bank-conflict. Fixing that without changing bytes needs a
+kernel rewrite (larger tiles, swizzled shared memory, a different home for the pending tree
+nodes) and is left as follow-up work.
 
 ## Evidence
 
@@ -136,28 +155,27 @@ decode, native fused `qkvg`, tree route change (`b_proj` fused) and native prefi
 ![consistency](../assets/validation/kimi-k31-dense-projections/dense-projections-consistency.png)
 
 Performance (forward, median of CUDA events with a cold L2; read bandwidth 1150 GB/s, copy
-1108 GB/s, measured dense BF16 232 TFLOP/s), ms (TFLOP/s):
+1108 GB/s, measured dense BF16 232 TFLOP/s), ms, after both kernel changes:
 
-| shape (family) | tree route | M = 1: native / tree | M = 128: native / tree | M = 4096: native / tree |
+| shape (family) | tree route | M = 1: native / tree | M = 128: native / tree | M = 4096: native / tree (TFLOP/s) |
 | --- | --- | --- | --- | --- |
-| `[12288, 7168]` (KDA q/k/v/g, MLA g) | sm90 | 0.169 / 0.531 | 0.257 / 0.530 | 3.33 (217) / 14.1 (51) |
-| `[7168, 12288]` (o_proj) | sm90 | 0.169 / 0.831 | 0.279 / 0.831 | 3.50 (206) / 13.9 (52) |
-| `[24576, 512]` (mla.kv_b_proj) | sm90 | 0.031 / 0.123 | 0.040 / 0.121 | 0.50 (205) / 1.94 (53) |
-| `[33792, 7168]` (mlp.gate/up) | sm90 | 0.431 / 1.22 | 0.565 / 1.27 | 9.50 (209) / 38.8 (51) |
-| `[163840, 7168]` (lm_head) | sm90 | 1.97 / 5.10 | 2.13 / 5.96 | 45.6 (211) / 188 (51) |
-| `[128, 7168]` (kda.f_a, indexer.wk) | sm90 | 0.019 / 0.371 | 0.019 / 0.369 | 0.151 / 0.489 |
+| `[128, 7168]` (kda.f_a, indexer.wk) | sm90 + split | 0.019 / 0.039 | 0.019 / 0.039 | 0.153 / 0.376 (20) |
+| `[576, 7168]` (mla.kv_a_proj_with_mqa) | sm90 + split | 0.019 / 0.063 | 0.024 / 0.063 | 0.311 / 0.766 (44) |
+| `[1536, 7168]` (mla.q_a_proj) | sm90 + split | 0.031 / 0.102 | 0.036 / 0.102 | 0.503 / 1.83 (49) |
+| `[12288, 7168]` (KDA q/k/v/g, MLA g) | sm90 | 0.169 / 0.543 | 0.257 / 0.545 | 3.23 / 14.5 (50) |
+| `[7168, 12288]` (o_proj) | sm90 | 0.169 / 0.860 | 0.281 / 0.861 | 3.60 / 14.5 (50) |
+| `[24576, 512]` (mla.kv_b_proj) | sm90 | 0.030 / 0.121 | 0.041 / 0.119 | 0.508 / 1.97 (52) |
+| `[33792, 7168]` (mlp.gate/up) | sm90 | 0.431 / 1.18 | 0.566 / 1.23 | 9.51 / 40.1 (50) |
+| `[163840, 7168]` (lm_head) | sm90 | 1.97 / 5.18 | 2.13 / 6.16 | 45.7 / 194 (50) |
 | `[96, 7168]` (kda.b_proj) | scalar | 0.013 / 0.324 | 0.019 / 0.358 | 0.151 / not timed |
 | `[32, 7168]` (indexer.weights_proj) | scalar | 0.013 / 0.309 | 0.015 / 0.350 | 0.160 / not timed |
-| `[7168, 33792]` (mlp.down_proj) | scalar | 0.438 / 5.73 | 0.500 / 27.9 | 10.3 (193) / not timed |
+| `[7168, 33792]` (mlp.down_proj) | scalar | 0.437 / 5.74 | 0.502 / 28.0 | 10.2 / not timed |
 
-- Large M: the tree profile plateaus at about 51 TFLOP/s (22 % of the measured BF16 peak),
-  native cuBLAS at 205-217 TFLOP/s, so strict costs about 4x on prefill and training GEMMs.
-- Decode: the tree profile is 1.3-28x slower than native; narrow outputs are worst because a
-  few CTAs walk all K tiles serially (no split-K by contract).
-- The scalar route is unusable for prefill: `mlp.down_proj` takes 27.9 ms at 128 rows (native
-  0.5 ms); at 4096 rows it was not timed.
-- These numbers are after the `sm_major()` fix; before it, every tree call paid about 1.5 ms of
-  host time (decode `[128, 7168]` 2.1 ms, scalar `[32, 7168]` 17.6 ms).
+- Narrow outputs at decode are now within 2-3.5x of native (they were 20x); wide outputs remain
+  3-5x slower at decode and about 4x slower at large M (the tree profile plateaus near 50
+  TFLOP/s, native at 205-217).
+- The scalar route is still unusable for prefill (`mlp.down_proj`: 28 ms at 128 rows, native
+  0.5 ms).
 
 ![perf](../assets/validation/kimi-k31-dense-projections/dense-projections-perf.png)
 
