@@ -13,8 +13,10 @@ both arms. Every ``--interval`` seconds it appends one JSON line to
 * GPU: ``nvmlDeviceGetMemoryInfo(handle).used`` (device-wide, every process on the GPU:
   trainer and colocated SGLang engines alike). With pynvml missing it falls back to
   ``nvidia-smi --query-gpu=memory.used`` (MiB resolution).
-* Host: ``MemTotal - MemAvailable`` from ``/proc/meminfo`` (node-wide) and, when present, the job
-  cgroup's ``memory.current`` (cgroup v2) or ``memory.usage_in_bytes`` (v1).
+* Host: ``MemTotal - MemAvailable`` from ``/proc/meminfo`` (node-wide; the number the report
+  uses) and, when present, the ``memory.current`` (cgroup v2) / ``memory.usage_in_bytes`` (v1) of
+  the cgroup ``/proc/self/cgroup`` names, as a raw diagnostic only: inside the Pyxis container that
+  is the node's root memory cgroup, and its v1 usage is mostly page cache.
 
 The sampler records the method it used in the first line (``kind: "header"``).
 :mod:`tools.validation.kimi_k31_perf_steps` takes the per-step maximum of these samples.

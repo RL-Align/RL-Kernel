@@ -20,8 +20,13 @@ trainer ranks' ``train`` timers (earliest start to latest end; ``train`` include
 ``log_rollout_data`` (global, not per rank). ``peak_hbm_bytes_by_rank`` is the maximum NVML
 ``used`` of each GPU inside the step window, in node order then NVML order;
 ``peak_host_bytes_by_node``
-the maximum cgroup (else node-wide) host memory. The writer also adds the trainer processes'
-cumulative CUDA allocator peaks (``trainer_allocator_peak_bytes``) as a non-required field.
+the maximum node-wide ``MemTotal - MemAvailable``. The sampler's cgroup counter is not used: inside
+the Pyxis container ``/proc/self/cgroup`` resolves to the node's root memory cgroup, whose v1
+``usage_in_bytes`` is dominated by page cache (about 1.6 TB on an idle B200 node), so it measures
+neither the job nor its resident memory. Node-wide memory includes other tenants; the launcher
+records the co-tenant job count per node next to the run. The writer also adds the trainer
+processes' cumulative CUDA allocator peaks (``trainer_allocator_peak_bytes``) as a non-required
+field.
 
 Writes ``<out>`` (JSONL, the schema of ``tools.validation.kimi_k31_perf_report``) and
 ``<out>.meta.json`` (methods, node count, GPUs, phase counts). Host names are not written.
@@ -152,12 +157,7 @@ def build_rows(
                 raise ValueError(f"step {step}: no memory sample inside the window on a node")
             for gpu in range(gpus_per_node[host]):
                 hbm.append(max(int(s["gpu_used_bytes"][gpu]) for s in window))
-            host_peak.append(
-                max(
-                    int(s["cgroup_bytes"] if s.get("cgroup_bytes") else s["host_used_bytes"])
-                    for s in window
-                )
-            )
+            host_peak.append(max(int(s["host_used_bytes"]) for s in window))
         alloc = [
             e["cuda"]["max_allocated"]
             for e in train_events
@@ -223,8 +223,11 @@ def main() -> None:
         with header_path.open() as stream:
             first = json.loads(stream.readline())
         meta.setdefault("memory_methods", []).append(
-            {k: first.get(k) for k in ("gpu_method", "host_method", "cgroup_file", "interval_s")}
+            {k: first.get(k) for k in ("gpu_method", "host_method", "interval_s")}
         )
+    meta["host_peak_method"] = (
+        "node-wide /proc/meminfo MemTotal-MemAvailable (cgroup counter unused)"
+    )
     with args.out.open("x") as stream:
         for row in rows:
             stream.write(json.dumps(row, sort_keys=True) + "\n")

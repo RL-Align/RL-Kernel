@@ -148,3 +148,12 @@ def test_two_rollout_managers_are_rejected():
     ]
     with pytest.raises(ValueError, match="one rollout-manager"):
         steps.build_rows(probe, _mem(), "r", 3)
+
+
+def test_host_peak_is_node_wide_and_ignores_the_cgroup_counter():
+    mem = _mem()
+    for sample in mem["a"]:
+        sample["cgroup_bytes"] = 1600 * GIB  # root cgroup page cache inside the container
+    rows, _ = steps.build_rows(_probe(), mem, "r", 3)
+    # step 0 window is [t1 of the initial sync, 7.0 + 0.5]; host_used grows with t
+    assert all(r["peak_host_bytes_by_node"][0] < 200 * GIB for r in rows)
