@@ -395,6 +395,27 @@ def rmsnorm_backward_dw(
     rstd: torch.Tensor,
     mask: torch.Tensor,
 ) -> torch.Tensor: ...
+def k31_rmsnorm_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    round_then_weight: bool,
+) -> list[torch.Tensor]: ...
+def k31_rmsnorm_backward_dx(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    round_then_weight: bool,
+) -> torch.Tensor: ...
+def k31_embedding_dw_fold(
+    grad: torch.Tensor,
+    order: torch.Tensor,
+    starts: torch.Tensor,
+    counts: torch.Tensor,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+) -> None: ...
 def deterministic_collective_rocm_ipc_allocate(size_bytes: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_meta(tensor: torch.Tensor) -> tuple[list[int], int]: ...
 def deterministic_collective_rocm_ipc_create(
