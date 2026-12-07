@@ -19,6 +19,13 @@ DSA ``topk_fn``        ``rl_engine.ops.attention.dsa_topk``           #932 (item
 ``KimiRMSNorm`` / TE   ``_C.rmsnorm_forward`` + fixed-order dW        main
 ``compute_log_probs``  ``CudaVocabParallelLogprobOp`` (WS2)           main (item 26 reuse)
 =====================  =============================================  ======================
+
+Score centering's ``selected_log_probs_and_entropy`` (``[T, 1 + K]`` ids per row) runs on the
+same WS2 operator: its logsumexp, plus an exact owner-rank gather of each id's logit.
+
+Every other Miles trainer logprob path (true-on-policy, the fused / fused-LM-head Triton
+backends, the static-shape ``RowLogProb``) has no strict contract and raises
+(:func:`make_unbound_logp_path`).
 """
 
 from __future__ import annotations
@@ -373,17 +380,203 @@ def make_compute_log_probs(
             tp_group=process_group if tp_world > 1 else None,
             num_vocab_tiles=num_vocab_tiles,
         )
-        readback.visit("logp", backend, profile)
+        readback.visit("logp", backend, profile, entry=LOGP_ENTRY_POLICY)
         return selected.unsqueeze(-1)
 
     compute_log_probs._rlk_strict = backend  # type: ignore[attr-defined]
     return compute_log_probs
 
 
+#: Readback entry names of the selected-logp group, one per Miles trainer seam.
+LOGP_ENTRY_POLICY = "compute_log_probs"
+LOGP_ENTRY_SCORE_CENTERING = "selected_log_probs_and_entropy"
+
+
+class _OwnerRankGather(torch.autograd.Function):
+    """``[N, K]`` logits at global vocab ids from vocab-sharded ``[N, V/TP]`` logits.
+
+    Each id has exactly one owner rank; the others contribute an exact ``0.0``, so the TP
+    all-reduce is order-independent. ``-1`` ids give ``0`` with zero gradient. Backward
+    scatters one column at a time (one index per row per call, so no atomics collide) in
+    a fixed column order, and does not reduce over TP: the loss is replicated on the TP
+    ranks, as in Miles' own ``_SelectedLogProbs``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any, z: torch.Tensor, ids: torch.Tensor, rank: int, group: Any
+    ) -> torch.Tensor:
+        width = z.size(-1)
+        local_ids = ids - rank * width
+        local = (ids >= 0) & (local_ids >= 0) & (local_ids < width)
+        local_ids = local_ids.clamp(0, width - 1)
+        picked = torch.where(
+            local, z.gather(-1, local_ids), torch.zeros((), dtype=z.dtype, device=z.device)
+        )
+        if group is not None:
+            import torch.distributed as dist
+
+            dist.all_reduce(picked, group=group)
+        ctx.save_for_backward(local_ids, local)
+        ctx.z_shape = z.shape
+        return picked
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor):  # type: ignore[override]
+        local_ids, local = ctx.saved_tensors
+        grad = grad.masked_fill(~local, 0.0)
+        grad_z = grad.new_zeros(ctx.z_shape)
+        for k in range(local_ids.size(-1)):
+            grad_z.scatter_add_(-1, local_ids[:, k : k + 1], grad[:, k : k + 1])
+        return grad_z, None, None, None
+
+
+def make_selected_log_probs_and_entropy(
+    backend: str, readback: Readback, *, num_vocab_tiles: int
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+    """Miles' ``score_centering.selected_log_probs_and_entropy`` on the strict WS2 operator.
+
+    The score-centering loss (the K3.1 W4A16 recipes' ``--loss-type score_centering``) scores
+    ``[T, 1 + K]`` ids per row: the sampled token, then the rollout's top-K candidates
+    (``-1`` padded). The normalizer is the WS2 vocab-parallel logsumexp over the true
+    vocabulary (fixed ``num_vocab_tiles`` tile order, FP32 ``(max, sumexp)`` merge in global
+    shard order, deterministic backward); every id's logit is gathered exactly from its owner
+    rank. ``logp[t, k] = z[t, id] - lse[t]`` on ``z = logits.float() / temperature``, as in
+    Miles. Sampling-support replay and FP64 logits are rejected (no validated contract).
+    """
+    from rl_engine.backends.cuda.logprob.vocab_parallel_logp import CudaVocabParallelLogprobOp
+    from rl_engine.contracts.operators.logprob import (
+        LogprobContract,
+        LogprobDType,
+        LogprobRole,
+        MaskSpec,
+        ReductionSpec,
+        ShardingSpec,
+    )
+    from rl_engine.reference.logprob.vocab_parallel_logp import VocabParallelLogprobOp
+
+    op = CudaVocabParallelLogprobOp() if backend == "cuda" else VocabParallelLogprobOp()
+    profile = _profile("logp", backend)
+
+    def _rows(
+        z: torch.Tensor,
+        ids: torch.Tensor,
+        group: Any,
+        rank: int,
+        world: int,
+        vocab: int,
+        entropy: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows, width = z.shape
+        contract = LogprobContract(
+            role=LogprobRole.TRAIN,
+            dtype=LogprobDType.FP32,
+            mask=MaskSpec(num_tokens=rows, active_mask=(True,) * rows),
+            sharding=ShardingSpec(
+                tp_rank=rank,
+                tp_world_size=world,
+                vocab_shard_bounds=tuple((r * width, (r + 1) * width) for r in range(world)),
+                real_vocab_size=vocab,
+                padded_vocab_size=width * world,
+            ),
+            reduction=ReductionSpec(),
+        )
+        # only the LSE (and entropy) of the WS2 op is used; the target just has to be valid
+        target = ids[:, 0].clamp(0, vocab - 1)
+        if entropy:
+            _, lse, ent = op.apply_with_entropy(
+                z, target, contract=contract, tp_group=group, num_vocab_tiles=num_vocab_tiles
+            )
+        else:
+            _, lse = op.apply(
+                z, target, contract=contract, tp_group=group, num_vocab_tiles=num_vocab_tiles
+            )
+            ent = z.new_zeros(rows)
+        picked = _OwnerRankGather.apply(z, ids, rank, group)
+        logp = torch.where(ids >= 0, picked - lse.unsqueeze(-1), torch.zeros((), device=z.device))
+        return logp, ent
+
+    def selected_log_probs_and_entropy(
+        logits: torch.Tensor,
+        token_ids: torch.Tensor,
+        *,
+        group: Any = None,
+        vocab_size: int | None = None,
+        temperature: float = 1.0,
+        chunk_size: int = -1,
+        with_entropy: bool = False,
+        sampling_support: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if sampling_support:
+            raise StrictBindingError(
+                "strict score-centering logp has no validated sampling-support replay contract"
+            )
+        if logits.dtype == torch.float64:
+            raise StrictBindingError(
+                "strict score-centering logp takes FP32/BF16/FP16 logits, not FP64"
+            )
+        if group is None:
+            rank, world = 0, 1
+        else:
+            rank, world = int(group.rank()), int(group.size())
+        vocab = vocab_size if vocab_size is not None else logits.size(-1) * world
+        # Miles' own argument checks, unchanged
+        if temperature <= 0 or not 0 < vocab <= logits.size(-1) * world:
+            raise ValueError(
+                "Score centering needs a positive temperature and valid vocabulary size"
+            )
+        if token_ids.ndim != 2 or logits.ndim != 2 or logits.size(0) != token_ids.size(0):
+            raise ValueError("Expected logits [T, V/TP] and selected token IDs [T, K]")
+        if ((token_ids < -1) | (token_ids >= vocab)).any():
+            raise ValueError("Score-centering token ID is outside the model vocabulary")
+        readback.visit("logp", backend, profile, entry=LOGP_ENTRY_SCORE_CENTERING)
+        if logits.size(0) == 0:
+            empty = logits.float()
+            return empty.sum(-1, keepdim=True).expand_as(token_ids), empty.sum(-1)
+        step = chunk_size if chunk_size > 0 else logits.size(0)
+        tp_group = group if world > 1 else None
+        outs = [
+            _rows(
+                chunk.float() / temperature,
+                ids.long(),
+                tp_group,
+                rank,
+                world,
+                vocab,
+                with_entropy,
+            )
+            for chunk, ids in zip(logits.split(step), token_ids.split(step), strict=True)
+        ]
+        return torch.cat([o[0] for o in outs]), torch.cat([o[1] for o in outs])
+
+    selected_log_probs_and_entropy._rlk_strict = backend  # type: ignore[attr-defined]
+    return selected_log_probs_and_entropy
+
+
+def make_unbound_logp_path(name: str, readback: Readback) -> Callable[..., Any]:
+    """A Miles trainer logprob path with no strict contract: raises (fail closed)."""
+
+    def unbound(*args: Any, **kwargs: Any) -> Any:
+        reason = (
+            f"{name} computes the trainer's selected logprob without the strict WS2 operator; "
+            "it has no validated strict contract (RFC #924 item 39 binds compute_log_probs and "
+            "score_centering.selected_log_probs_and_entropy only)"
+        )
+        readback.fallback("logp", f"rejected {name}")
+        raise StrictBindingError(reason)
+
+    unbound._rlk_strict = "rejected"  # type: ignore[attr-defined]
+    return unbound
+
+
 __all__ = [
+    "LOGP_ENTRY_POLICY",
+    "LOGP_ENTRY_SCORE_CENTERING",
     "StrictBindingError",
     "make_attn_res_aggregate",
     "make_compute_log_probs",
+    "make_selected_log_probs_and_entropy",
+    "make_unbound_logp_path",
     "make_dsa_topk_fn",
     "make_kda_recurrence",
     "make_rms_norm_forward",
