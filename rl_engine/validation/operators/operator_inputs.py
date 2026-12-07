@@ -35,6 +35,7 @@ def make_operator_inputs(
         "adaln_modulation": _make_adaln_modulation_inputs,
         "qwenimage_adaln_mod_projection": _make_qwenimage_projection_inputs,
         "qwenimage_final_adaln_out": _make_qwenimage_final_inputs,
+        "timestep_embed_mlp": _make_timestep_embed_mlp_inputs,
         "rms_norm": _make_rms_norm_inputs,
         "qk_norm": _make_qk_norm_inputs,
         "pack": _make_pack_inputs,
@@ -72,6 +73,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "adaln_modulation": f"{batch}x{seq}x{_normalized_dim(args)}",
         "qwenimage_adaln_mod_projection": f"{batch}x3072x18432",
         "qwenimage_final_adaln_out": f"{batch}x{seq}x3072",
+        "timestep_embed_mlp": f"{batch * seq}x256x3072",
         "rms_norm": f"{batch}x{seq}x{_normalized_dim(args)}",
         "qk_norm": f"{batch}x{seq}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}x"
         f"{_arg_int(args, 'head_dim', DEFAULT_HEAD_DIM)}",
@@ -522,4 +524,16 @@ def _make_txt_in_rmsnorm_linear_inputs(
             (DEFAULT_TXT_IN_OUT, DEFAULT_TXT_IN_HIDDEN), args, dtype, device, offset=2
         ),
         "bias": _floating_tensor((DEFAULT_TXT_IN_OUT,), args, dtype, device, offset=3),
+    }
+
+
+def _make_timestep_embed_mlp_inputs(args, dtype, device):
+    """Production Qwen-Image dimensions; FP32 module-boundary timesteps."""
+    batch, seq = _batch_seq(args)
+    return {
+        "timestep": _floating_tensor((batch * seq,), args, torch.float32, device, 0),
+        "weight1": _floating_tensor((3072, 256), args, dtype, device, 1) / 16,
+        "bias1": _floating_tensor((3072,), args, dtype, device, 2) / 16,
+        "weight2": _floating_tensor((3072, 3072), args, dtype, device, 3) / (3072**0.5),
+        "bias2": _floating_tensor((3072,), args, dtype, device, 4) / (3072**0.5),
     }
