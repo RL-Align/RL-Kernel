@@ -243,6 +243,7 @@ def normalize_full_comparison(data: Mapping[str, Any]) -> dict[str, Any]:
         "protocol": data.get("protocol"),
         "protocol_sha256": data.get("protocol_sha256"),
         "frozen_targets": data.get("frozen_targets") or {},
+        "frozen_targets_source": data.get("frozen_targets_source"),
         "selected_arms": selection.get("arms"),
         "selected_by": selection.get("outcome") or selection.get("reason"),
         "seeds": sorted(int(seed) for seed in seeds),
@@ -481,7 +482,14 @@ def resolve_group_targets(
     frozen = (comparison or {}).get("frozen_targets") or {}
     if frozen:
         targets = {b: (float(frozen[b]) if b in frozen else None) for b in view.scored_benchmarks}
-        return targets, {b: "frozen (comparison.json)" for b in targets}, "frozen_comparison"
+        origin = (comparison or {}).get("frozen_targets_source") or {}
+        note = "frozen (comparison.json"
+        if origin.get("source"):
+            note += f", from {origin['source']}"
+            if origin.get("run_id"):
+                note += f" {origin['run_id']}"
+        note += ")"
+        return targets, {b: note for b in targets}, "frozen_comparison"
     pilot_b0 = [r for r in pilot_records if r.get("arm") == view.baseline_arm]
     if pilot_b0:
         summaries = [report.summarize_run(r, view, {}) for r in pilot_b0]

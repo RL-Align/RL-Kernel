@@ -467,6 +467,7 @@ def _task20_comparison(arms, primaries, outcomes):
         "schema": CQ.FULL_COMPARISON_SCHEMA,
         "protocol": "areal-dense-v0 0.1.0",
         "frozen_targets": {"math500": 0.66, "aime2024": 0.19},
+        "frozen_targets_source": {"source": "pilot_a_b0", "run_id": "pilot_a-B0-s1"},
         "selection": {"arms": ["B2"], "outcome": "confirm_arm"},
         "phases": phases,
     }
@@ -493,6 +494,11 @@ def test_task20_comparison_format_and_queue_primary(tmp_path, view):
     assert "queue outcome failed" in roles[failed.run_id]["reason"]
     # The queue reports an exhausted cell's failed run; it is analysed but incomplete.
     assert roles[exhausted.run_id]["role"] == "analysis"
+    group = built["groups"][0]
+    assert group["target_source"] == "frozen_comparison" and group["confirmatory"]
+    assert group["target_notes"]["math500"] == (
+        "frozen (comparison.json, from pilot_a_b0 pilot_a-B0-s1)"
+    )
     row = _row(built, "B2")
     assert row["vs_native"]["arm_incomplete_seeds"] == [3]
     assert row["verdict"]["verdict"] in ("inconclusive", "not_worthwhile")
