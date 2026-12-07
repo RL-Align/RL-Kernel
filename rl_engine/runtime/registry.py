@@ -101,6 +101,15 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     )
     TRITON_LINEAR_LOGP = "rl_engine.kernels.ops.triton.loss.linear_logp.TritonLinearLogpOp"
     PYTORCH_LINEAR_LOGP = "rl_engine.kernels.ops.pytorch.loss.linear_logp.NativeLinearLogpOp"
+    CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90 = (
+        "rl_engine.backends.cuda.logprob.softcap_linear_logp.RegisteredCudaSoftcapLinearLogpOp"
+    )
+    TRITON_SOFTCAP_LINEAR_LOGP = (
+        "rl_engine.backends.shared.triton.logprob.softcap_linear_logp.TritonSoftcapLinearLogpOp"
+    )
+    PYTORCH_SOFTCAP_LINEAR_LOGP = (
+        "rl_engine.reference.logprob.softcap_linear_logp.SoftcapLinearLogpOp"
+    )
     # Fused policy-ratio + KL-penalty front-end (PPO/GRPO), logits -> (ratio, kl)
     TRITON_RATIO_KL = "rl_engine.kernels.ops.triton.loss.ratio_kl.TritonRatioKLOp"
     PYTORCH_RATIO_KL = "rl_engine.kernels.ops.pytorch.loss.ratio_kl.NativeRatioKLOp"
@@ -588,6 +597,10 @@ class KernelRegistry:
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
                 ],
+                "softcap_linear_logp": [
+                    OpBackend.TRITON_SOFTCAP_LINEAR_LOGP,
+                    OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP,
+                ],
                 "ratio_kl": [OpBackend.TRITON_RATIO_KL, OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.CUDA_DET_GEMM, OpBackend.TRITON_DET_GEMM],
@@ -647,6 +660,10 @@ class KernelRegistry:
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
                 ],
+                "softcap_linear_logp": [
+                    OpBackend.TRITON_SOFTCAP_LINEAR_LOGP,
+                    OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP,
+                ],
                 "ratio_kl": [OpBackend.TRITON_RATIO_KL, OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.TRITON_DET_GEMM],
@@ -693,6 +710,7 @@ class KernelRegistry:
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
                 ],
+                "softcap_linear_logp": [OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.TRITON_RATIO_KL, OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.TRITON_DET_GEMM],
@@ -729,6 +747,7 @@ class KernelRegistry:
                 "grpo_loss": [OpBackend.PYTORCH_GRPO_LOSS],
                 "rope": [OpBackend.PYTORCH_NATIVE_ROPE],
                 "linear_logp": [OpBackend.PYTORCH_LINEAR_LOGP],
+                "softcap_linear_logp": [OpBackend.PYTORCH_SOFTCAP_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
                 "batch_invariant_logp": [OpBackend.PYTORCH_BATCH_INVARIANT_LOGP],
@@ -805,6 +824,10 @@ class KernelRegistry:
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
         self._adjust_priority_for_hardware()
         self._adjust_priority_from_env()
+
+        # RFC #501 names the same operator by its model-facing role.
+        for ops in self._priority_map.values():
+            ops["lm_head_softcap_logprob"] = ops["softcap_linear_logp"]
 
         # WS2 dispatch owns its candidate list, seeded from the legacy
         # batch_invariant_logp priority but decoupled afterwards: neither
@@ -1025,6 +1048,18 @@ class KernelRegistry:
                 ll_list = self._priority_map["cuda"]["linear_logp"]
                 if OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90 not in ll_list:
                     ll_list.insert(0, OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90)
+
+            softcap_logp_compiled = _EXT_AVAILABLE and hasattr(_C, "fused_softcap_linear_logp_sm90")
+            if softcap_logp_compiled and (
+                cc_major == 9
+                or any(
+                    torch.cuda.get_device_capability(i)[0] == 9
+                    for i in range(torch.cuda.device_count())
+                )
+            ):
+                sl_list = self._priority_map["cuda"]["softcap_linear_logp"]
+                if OpBackend.CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90 not in sl_list:
+                    sl_list.insert(0, OpBackend.CUDA_FUSED_SOFTCAP_LINEAR_LOGP_SM90)
 
             # Batch-invariant logp SM90 kernel: same sm_90a TMA gating (Hopper only).
             batch_inv_compiled = _EXT_AVAILABLE and hasattr(_C, "batch_invariant_logp_sm90")
