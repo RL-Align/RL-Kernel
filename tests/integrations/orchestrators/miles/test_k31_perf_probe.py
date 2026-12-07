@@ -37,7 +37,7 @@ def _load_bootstrap_module():
 
 
 def _records(out_dir: Path) -> list[dict]:
-    rows = []
+    rows: list[dict] = []
     for path in sorted(out_dir.glob("perf-*.jsonl")):
         rows.extend(json.loads(line) for line in path.read_text().splitlines())
     return rows
