@@ -25,6 +25,14 @@ parallel axis has work to shard:
   every token sees the CP1 state sequence. The short convolution and the DSA
   layer run on the CP-gathered sequence; the DSA top-2048 of the local queries is
   the #976 per-shard candidates + exact merge on real NCCL ranks.
+* **SP** (item 35): ``sp = tp`` cells run item 35's ``run_sp_chain`` (sequence
+  parallelism on the TP group: token-sharded residual stream, rank-ordered
+  all-gather at TP-region entry, all-to-all + item 31's fixed tree as the
+  reduce-scatter at exit) on this matrix's meshes and placements, so SP groups and
+  SP stage hand-offs can span nodes. Item 35's chain has no routed-expert term, so
+  SP cells use the item 31 fixtures without routed experts; selected logp and LSE
+  are compared with this matrix's single-node reference of the same fixture, and
+  boundaries with item 35's TP1 chain on the reference rank.
 
 Rank placement: a layout fixes the *logical* rank of every (pp, dp, cp, tp)
 coordinate, with #977's canonical decomposition (tp fastest, then cp, dp, pp;
@@ -55,6 +63,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from rl_engine.validation.distributed import k31_sp_matrix as spm
 from rl_engine.validation.distributed import k31_tp_matrix as tpm
 
 MULTINODE_MATRIX_SCHEMA_VERSION = "rlkernel.k31.multinode_matrix.v1"
@@ -64,8 +73,8 @@ SUPPORTED_TP = (1, 2, 4, 8)
 SUPPORTED_PP = (1, 2, 4, 8)
 SUPPORTED_CP = (1, 2, 4, 8)
 SUPPORTED_EP = (1, 2, 4, 8, 16, 32)
-#: SP (item 35) runs in its own branch; cells with sp > 1 are listed as pending.
-SUPPORTED_SP = (1,)
+#: SP (item 35) is sequence parallelism on the TP group: ``sp`` is 1 or equal to ``tp``.
+SUPPORTED_SP = (1, 2, 4, 8)
 NUM_ROUTED_EXPERTS = 896
 TOP_K = 16
 PLACEMENTS = ("contiguous", "reverse_local", "node_reversed", "round_robin_nodes", "shuffled")
@@ -84,6 +93,7 @@ FIXTURES: dict[str, dict[str, Any]] = {
     },
     # Item 31 chain without routed experts (cross-check against item 31 bits).
     "k31_4layer_kda_dsa": {"base": "k31_4layer_kda_dsa", "routed_ffn": 0},
+    "k31_13layer_attnres_boundary": {"base": "k31_13layer_attnres_boundary", "routed_ffn": 0},
     "reduced_4layer_moe": {"base": "reduced_4layer", "routed_ffn": 64},
     "reduced_13layer_moe": {"base": "reduced_13layer", "routed_ffn": 64},
     "reduced_4layer": {"base": "reduced_4layer", "routed_ffn": 0},
@@ -353,9 +363,21 @@ def validate_layout(
         if value not in allowed:
             raise MeshError(f"{axis}_unsupported", f"{axis}={value} not in {allowed}")
     if layout.sp not in SUPPORTED_SP:
-        raise MeshError(
-            "sp_pending_item35", "SP cells wait for the item 35 branch (not validated here)"
-        )
+        raise MeshError("sp_unsupported", f"sp={layout.sp} not in {SUPPORTED_SP}")
+    if layout.sp > 1:
+        if layout.sp != layout.tp:
+            raise MeshError("sp_must_equal_tp", "item 35 runs SP on the TP group (sp = tp)")
+        if layout.cp > 1:
+            raise MeshError(
+                "sp_with_cp_not_qualified",
+                "item 35 fails SP x CP closed: #976 provides CP kernels, not an SP x CP chain",
+            )
+        if layout.ep > 1 or spec["routed_ffn"]:
+            raise MeshError(
+                "sp_with_routed_experts_not_composed",
+                "item 35's SP chain has no routed-expert term; its EP family runs #984's "
+                "latent MoE layer on the SP group and is qualified by item 35 alone",
+            )
     if len(placement.logical_to_physical) != world:
         raise MeshError("placement_world_mismatch", f"placement for {world} ranks")
     if world % layout.model_ranks:
@@ -384,9 +406,23 @@ def validate_layout(
     stage_map = resolve_stage_map(layout, spec["num_layers"])
     groups = mesh_groups(layout, world, placement)
     tp_inter = any(spans_nodes(g, local_world) for g in groups.tp)
-    if tp_transport == "auto":
+    sp_info: dict[str, Any] = {}
+    if layout.sp > 1:
+        try:
+            # No local_world: item 35's reduce-scatter (all-to-all + fixed tree) and
+            # all-gather are NCCL collectives, so an SP group may span nodes here.
+            sp_info = spm.validate_sp_layout(
+                geometry, tokens=tokens, num_layers=spec["num_layers"], tp=layout.tp,
+                sp=True, pp=layout.pp,
+            )  # fmt: skip
+        except spm.SPLayoutError as exc:
+            raise MeshError(f"sp_{exc.code}", str(exc)) from exc
+        if tp_transport not in ("auto", "sp_all_to_all_tree"):
+            raise MeshError("sp_transport", "SP reduces with item 35's all-to-all + fixed tree")
+        tp_transport = "sp_all_to_all_tree"
+    elif tp_transport == "auto":
         tp_transport = "nccl_gather" if tp_inter else "ipc"
-    if tp_transport not in TP_TRANSPORTS:
+    if tp_transport not in TP_TRANSPORTS and layout.sp == 1:
         raise MeshError("unknown_tp_transport", f"{tp_transport!r}")
     if tp_transport == "ipc" and tp_inter:
         raise MeshError(
@@ -416,6 +452,7 @@ def validate_layout(
             "pp": pp_inter,
         },
         "routed_ffn": spec["routed_ffn"],
+        "sp_rows_per_rank": sp_info.get("sp_rows_per_rank"),
     }
 
 
@@ -447,6 +484,10 @@ class CellCase:
     cp_kda: str = "relay"
     fault: FaultSpec | None = None
     pp_wire_flip: bool = False  # flip one bit of the hidden received by stage 1
+    #: ``item35`` runs item 35's SP chain (always for ``sp > 1``; at TP1 it is the
+    #: boundary reference of the SP cells).
+    chain: str = "item37"
+    sp_case: str = "strict"  # an item 35 SP case (``spm.ALL_SP_CASES``)
 
     @property
     def strict(self) -> bool:
@@ -455,6 +496,7 @@ class CellCase:
             and self.cp_kda == "relay"
             and self.fault is None
             and not self.pp_wire_flip
+            and self.sp_case == "strict"
         )
 
 
@@ -1308,6 +1350,72 @@ def _trace_event(tracer: Any, c: ChainCtx, layer: int, lp: Any, h: torch.Tensor)
 # ---------------------------------------------------------------------------
 
 
+def run_sp_layout_chain(
+    fixture: str,
+    mesh: RankMesh,
+    *,
+    base_seed: int = tpm.DEFAULT_BASE_SEED,
+    tracer: Any = None,
+) -> StageResult:
+    """Item 35's SP chain on this rank of an item 37 mesh (any placement, any node span).
+
+    ``sp = tp``: the SP group is the mesh's TP group (canonical order = group rank).
+    ``sp = 1`` with ``case.chain == "item35"`` is item 35's TP chain without SP: the
+    boundary reference of the SP cells. Stages and the hand-off peers come from the
+    mesh, so a stage hand-off may cross nodes.
+    """
+
+    spec = fixture_spec(fixture)
+    if spec["routed_ffn"]:
+        raise MeshError("sp_with_routed_experts_not_composed", f"{fixture} has routed experts")
+    layout, c = mesh.layout, mesh.coords
+    if layout.cp > 1 or layout.ep > 1:
+        raise MeshError("sp_with_cp_not_qualified", "item 35's chain has no CP / routed EP")
+    ctx = spm.SPContext(
+        tp_size=layout.tp,
+        tp_rank=c.tp,
+        group=mesh.tp.group,
+        case=tpm.TPCase(name=mesh.case.name),
+        sequence_parallel=layout.sp > 1,
+        sp_case=spm.ALL_SP_CASES[mesh.case.sp_case],
+    )
+    stage = mesh.stage
+    link = None
+    if layout.pp > 1:
+        link = spm.PPLink(
+            prev_rank=mesh.peer(pp=c.pp - 1) if c.pp > 0 else None,
+            next_rank=mesh.peer(pp=c.pp + 1) if c.pp < layout.pp - 1 else None,
+            entries_in=stage.entries_in,
+            entries_out=stage.entries_out,
+        )
+    result = spm.run_sp_chain(
+        spec["base"], ctx, base_seed=base_seed, tracer=tracer,
+        stage=(stage.lo, stage.hi) if layout.pp > 1 else None, link=link,
+    )  # fmt: skip
+    provenance: dict[str, Any] = {"rs_calls": result.rs_calls}
+    if link is not None and link.next_rank is not None:
+        provenance["pp_send"] = {"to_physical": link.next_rank, "hidden": link.sent_digest,
+                                 "blocks": "", "entries": link.entries_out}  # fmt: skip
+    if link is not None and link.prev_rank is not None:
+        provenance["pp_recv"] = {"from_physical": link.prev_rank, "hidden": link.recv_digest,
+                                 "blocks": "", "entries": link.entries_in}  # fmt: skip
+    trace = []
+    if tracer is not None:
+        order = spm.COMM_ORDER["reduce_scatter"] if layout.sp > 1 else COMM_ORDERS["local"]
+        for ev in tracer.events:
+            d = ev.to_dict()
+            d["comm_orders"] = [order]
+            trace.append(d)
+    return StageResult(
+        records=result.boundaries,
+        selected_logp=result.selected_logp,
+        lse=result.lse,
+        seconds=result.seconds,
+        provenance=provenance,
+        trace=trace,
+    )
+
+
 def make_tracer(layout: K31Layout, world: int, logical: int, stage_map: Any, strict: bool):
     """#977 tracer keyed by the *logical* rank, owning the fixture stage's layers.
 
@@ -1330,6 +1438,7 @@ def make_tracer(layout: K31Layout, world: int, logical: int, stage_map: Any, str
         pp_size=layout.pp,
         ep_size=layout.ep,
         cp_size=layout.cp,
+        sequence_parallel=layout.sp > 1,
         mode="audit",
     )
     tracer = DistributedOwnershipTracer(topology=topo, global_rank=logical)
@@ -1380,10 +1489,18 @@ def first_drift(
     stage_map: Any,
     cu: Sequence[int],
     replica: int = 0,
+    sp_rows: int | None = None,
 ) -> dict[str, Any] | None:
-    """Item 31's first drift, localized to the owning rank of this layout x placement."""
+    """Item 31's first drift, localized to the owning rank of this layout x placement.
 
-    drift = tpm.first_drift(reference, candidate, layout.tp)
+    With ``sp_rows`` (SP cells) a token-sharded row is owned by the SP rank holding it
+    (item 35's ``sp_first_drift``).
+    """
+
+    if sp_rows:
+        drift = spm.sp_first_drift(reference, candidate, layout.tp, sp_rows)
+    else:
+        drift = tpm.first_drift(reference, candidate, layout.tp)
     if drift is None or drift.get("kind") != "value_drift":
         return drift
     layer = drift["layer"]
@@ -1395,7 +1512,7 @@ def first_drift(
     row = drift.get("first_row", 0)
     token_rows = not reference[drift["index"]].op.endswith("weight_t")
     cp_rank = token_owner(cu, layout.cp, row) if token_rows else 0
-    tp_rank = drift.get("owner_tp_rank", 0)
+    tp_rank = drift.get("owner_sp_rank", drift.get("owner_tp_rank", 0))
     logical = logical_rank(layout, world, tp=tp_rank, cp=cp_rank, dp=replica, pp=pp)
     physical = placement.logical_to_physical[logical]
     drift["owner"] = {
@@ -1412,13 +1529,21 @@ def first_drift(
 
 
 def compare_cell(
-    reference: dict[str, Any], candidate: dict[str, Any], **localize: Any
+    reference: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    boundary_reference: dict[str, Any] | None = None,
+    **localize: Any,
 ) -> dict[str, Any]:
+    """Logp / LSE bits vs ``reference``; boundaries vs ``boundary_reference`` (SP cells:
+    item 35's TP1 chain, whose boundary set differs from this chain's) or ``reference``."""
+
     ref_logp, got_logp = reference["selected_logp"], candidate["selected_logp"]
     mism = int((ref_logp.view(torch.int32) != got_logp.view(torch.int32)).sum())
     lse_mism = int((reference["lse"].view(torch.int32) != candidate["lse"].view(torch.int32)).sum())
     diff = (ref_logp - got_logp).abs()
-    drift = first_drift(reference["boundaries"], candidate["boundaries"], **localize)
+    bref = boundary_reference if boundary_reference is not None else reference
+    drift = first_drift(bref["boundaries"], candidate["boundaries"], **localize)
     return {
         "tokens": int(ref_logp.numel()),
         "logp_mismatched_tokens": mism,
@@ -1452,6 +1577,11 @@ def payload_digests(payload: dict[str, Any]) -> dict[str, Any]:
 
 FIXTURE_4L = "k31_4layer_kda_dsa_moe"
 FIXTURE_13L = "k31_13layer_attnres_boundary_moe"
+#: SP cells: the item 31 fixtures without routed experts (item 35's chain has none).
+SP_FIXTURE_4L = "k31_4layer_kda_dsa"
+SP_FIXTURE_13L = "k31_13layer_attnres_boundary"
+#: Item 35's TP1 chain on the reference rank: the boundary reference of the SP cells.
+ITEM35_REFERENCE_CASE = CellCase("item35_tp1_reference", chain="item35")
 
 
 @dataclass(frozen=True)
@@ -1475,6 +1605,10 @@ class CellSpec:
     def strict(self) -> bool:
         return self.case.strict and not self.disagree
 
+    @property
+    def chain(self) -> str:
+        return "item35" if self.layout.sp > 1 else self.case.chain
+
 
 REFERENCE_LAYOUT = K31Layout()
 
@@ -1496,6 +1630,27 @@ def default_cells(world: int, local_world: int) -> list[CellSpec]:
                 cells.append(CellSpec(fixture, layout, **kw))
 
     add([REFERENCE_LAYOUT], repeats=2)
+    sp_both = (SP_FIXTURE_4L, SP_FIXTURE_13L)
+    add([REFERENCE_LAYOUT], fixtures=sp_both, repeats=2)
+    add([REFERENCE_LAYOUT], fixtures=sp_both, case=ITEM35_REFERENCE_CASE)
+    sp_fault = CellCase("nc_sp_fault_rs_row", chain="item35", sp_case="nc_fault_rs_row")
+    if nodes == 1:
+        add([_L(tp=2, sp=2), _L(tp=4, sp=4), _L(tp=8, sp=8), _L(tp=4, pp=2, sp=4),
+             _L(tp=2, pp=4, sp=2)], fixtures=sp_both)  # fmt: skip
+        for placement in ("reverse_local", "shuffled"):
+            add([_L(tp=8, sp=8), _L(tp=4, pp=2, sp=4)], fixtures=sp_both, placement=placement)
+        cells.append(CellSpec(SP_FIXTURE_4L, _L(tp=8, sp=8), case=sp_fault))
+    elif nodes == 2:
+        add([_L(tp=8, pp=2, sp=8)], fixtures=sp_both)
+        add([_L(tp=8, sp=8), _L(tp=4, pp=2, sp=4)], fixtures=sp_both,
+            placement="round_robin_nodes")  # fmt: skip
+        add([_L(tp=8, pp=2, sp=8)], fixtures=sp_both, placement="node_reversed")
+        cells.append(CellSpec(SP_FIXTURE_4L, _L(tp=8, sp=8), placement="round_robin_nodes",
+                              case=sp_fault))  # fmt: skip
+    else:
+        add([_L(tp=8, pp=4, sp=8)], fixtures=sp_both)
+        add([_L(tp=8, pp=2, sp=8)], fixtures=sp_both, placement="round_robin_nodes")
+        add([_L(tp=4, pp=4, sp=4)], fixtures=sp_both, placement="shuffled")
     if nodes == 1:
         add([_L(tp=2), _L(tp=4), _L(tp=8)])
         add([_L(pp=2), _L(pp=4)])
@@ -1575,6 +1730,8 @@ def rejected_layouts(world: int, local_world: int) -> list[dict[str, Any]]:
         (FIXTURE_4L, K31Layout(pp=2, pp_policy="block_aligned"), "contiguous", "auto"),
         (FIXTURE_4L, _L(pp=2, ep=world), "contiguous", "auto"),
         (FIXTURE_4L, _L(tp=2, sp=2), "contiguous", "auto"),
+        (SP_FIXTURE_4L, _L(tp=4, sp=2), "contiguous", "auto"),
+        (SP_FIXTURE_4L, _L(tp=2, cp=2, sp=2), "contiguous", "auto"),
         ("k31_4layer_kda_dsa", _L(ep=2), "contiguous", "auto"),
         (
             (FIXTURE_4L, _L(tp=8, pp=4), "contiguous", "auto")
@@ -1625,7 +1782,9 @@ def manifest() -> dict[str, Any]:
         "fixtures": {k: dict(v) for k, v in FIXTURES.items()},
         "stage_map_vs_977_93_layers": [stage_map_vs_977(pp) for pp in (2, 4, 8)],
         "pending": {
-            "sp": "item 35 branch; SP cells are listed, not validated",
+            "sp_x_routed_ep": "item 35's EP family (#984 latent MoE layer on the SP group) is "
+            "qualified by item 35 on 1-2 nodes; it is not composed with this chain's shared + "
+            "routed MLP (rejected: sp_with_routed_experts_not_composed)",
             "full_checkpoint": "93-layer real-checkpoint cells follow item 29 (unclaimed)",
             "cp_query_sharded_dsa": "needs an M-invariant DSA attention; strict #956/#957 are "
             "SM90-only (H100 runbook)",
@@ -1675,6 +1834,7 @@ __all__ = [
     "relay_schedule",
     "resolve_stage_map",
     "run_layout_chain",
+    "run_sp_layout_chain",
     "spans_nodes",
     "stage_map_vs_977",
     "token_owner",

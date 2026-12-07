@@ -112,8 +112,40 @@ def test_default_plan_validates(world):
         p = mm.make_placement(c.placement, world, 8, layout=c.layout)
         info = mm.validate_layout(c.layout, c.fixture, world, 8, p, tp_transport=c.tp_transport)
         assert info["dp"] * c.layout.model_ranks == world
-    refs = [c for c in cells if c.layout == mm.REFERENCE_LAYOUT]
-    assert {c.fixture for c in refs} == {mm.FIXTURE_4L, mm.FIXTURE_13L}
+    refs = [c for c in cells if c.layout == mm.REFERENCE_LAYOUT and c.chain == "item37"]
+    sp_fixtures = {mm.SP_FIXTURE_4L, mm.SP_FIXTURE_13L}
+    assert {c.fixture for c in refs} == {mm.FIXTURE_4L, mm.FIXTURE_13L} | sp_fixtures
+    item35_refs = [c for c in cells if c.case == mm.ITEM35_REFERENCE_CASE]
+    assert {c.fixture for c in item35_refs} == sp_fixtures
+    sp = [c for c in cells if c.layout.sp > 1]
+    assert sp and all(c.chain == "item35" and c.fixture in sp_fixtures for c in sp)
+
+
+@pytest.mark.parametrize("world", (16, 32))
+def test_sp_groups_span_nodes(world):
+    crossing = []
+    for c in mm.default_cells(world, 8):
+        if c.layout.sp == 1:
+            continue
+        p = mm.make_placement(c.placement, world, 8, layout=c.layout)
+        info = mm.validate_layout(c.layout, c.fixture, world, 8, p)
+        assert info["tp_transport"] == "sp_all_to_all_tree"
+        assert info["sp_rows_per_rank"] * c.layout.tp == 3072
+        if info["inter_node"]["tp"]:
+            crossing.append(c.cell_id)
+    assert crossing
+
+
+def test_sp_rules_fail_closed():
+    p = mm.make_placement("contiguous", 8, 8)
+    for layout, fixture, code in (
+        (mm.K31Layout(tp=4, sp=2), mm.SP_FIXTURE_4L, "sp_must_equal_tp"),
+        (mm.K31Layout(sp=2), mm.SP_FIXTURE_4L, "sp_must_equal_tp"),
+        (mm.K31Layout(tp=2, cp=2, sp=2), mm.SP_FIXTURE_4L, "sp_with_cp_not_qualified"),
+        (mm.K31Layout(tp=2, sp=2), mm.FIXTURE_4L, "sp_with_routed_experts_not_composed"),
+    ):
+        with pytest.raises(mm.MeshError, match=code):
+            mm.validate_layout(layout, fixture, 8, 8, p)
 
 
 def test_multinode_plan_crosses_nodes():
@@ -136,7 +168,9 @@ def test_rejected_layouts_fail_closed(world):
         "tp_unsupported",
         "ep_unsupported",
         "cp_unsupported",
-        "sp_pending_item35",
+        "sp_with_routed_experts_not_composed",
+        "sp_must_equal_tp",
+        "sp_with_cp_not_qualified",
         "ep_spans_pp_stages",
         "ep_without_routed_experts",
         "pp_block_aligned_refused",
@@ -276,7 +310,7 @@ def test_first_drift_token_row_owner_under_cp():
 
 def test_manifest_lists_pending():
     man = mm.manifest()
-    assert "sp" in man["pending"] and man["supported"]["sp"] == [1]
+    assert "sp_x_routed_ep" in man["pending"] and man["supported"]["sp"] == [1, 2, 4, 8]
     assert man["comm_orders"]["ep_combine"] == "ep_slot_asc_fp32_home_rank"
 
 
@@ -356,3 +390,14 @@ def test_kda_relay_equals_unsharded_recurrence(cp):
         )  # fmt: skip
         out.index_copy_(0, idx, o)
     assert torch.equal(out.view(torch.int16), full.view(torch.int16))
+
+
+@gpu
+def test_item35_tp1_chain_matches_item37_reference_bits():
+    """The SP cells' two references agree: item 35's TP1 chain = item 37's TP1 chain."""
+
+    torch.cuda.set_device(0)
+    a = mm.run_layout_chain("reduced_4layer", _single_mesh("reduced_4layer"))
+    b = mm.run_sp_layout_chain("reduced_4layer", _single_mesh("reduced_4layer"))
+    assert torch.equal(a.selected_logp.view(torch.int32), b.selected_logp.view(torch.int32))
+    assert torch.equal(a.lse.view(torch.int32), b.lse.view(torch.int32))

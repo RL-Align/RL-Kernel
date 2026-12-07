@@ -175,7 +175,10 @@ def _run_cell(
             spec.layout, world, mesh.coords.logical, mesh.stage_map, strict=spec.strict
         )
         dist.barrier()
-        result = mm.run_layout_chain(spec.fixture, mesh, base_seed=args.seed, tracer=tracer)
+        if spec.chain == "item35":
+            result = mm.run_sp_layout_chain(spec.fixture, mesh, base_seed=args.seed, tracer=tracer)
+        else:
+            result = mm.run_layout_chain(spec.fixture, mesh, base_seed=args.seed, tracer=tracer)
         c = mesh.coords
         if c.tp == 0 and c.cp == 0:
             part = {
@@ -368,21 +371,27 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
         "cells": [],
     }
     references: dict[str, Any] = {}
+    item35_refs: dict[str, Any] = {}
     for fixture in sorted({c.fixture for c in cells}):
-        ref_id = mm.CellSpec(fixture, mm.REFERENCE_LAYOUT, repeats=2).cell_id
-        if reports.get(ref_id, {}).get("status") != "ran":
-            continue
-        in_run = _assemble(out / "cells" / ref_id, 0, 1, 0)
-        if args.reference:
-            ref_path = Path(args.reference) / "reference" / f"{fixture}.pt"
-            references[fixture] = torch.load(ref_path, weights_only=False)
-            references[fixture]["source"] = "single_node_file"
-        else:
-            references[fixture] = dict(in_run, source="this_run_physical_rank0")
-            torch.save(in_run, out / "reference" / f"{fixture}.pt")
-            (out / "reference" / f"{fixture}.json").write_text(
-                mm.stable_json(mm.payload_digests(in_run) | {"environment": env})
-            )
+        for store, case, name in (
+            (references, mm.STRICT, fixture),
+            (item35_refs, mm.ITEM35_REFERENCE_CASE, f"{fixture}__item35_tp1"),
+        ):
+            ref_spec = mm.CellSpec(fixture, mm.REFERENCE_LAYOUT, case=case,
+                                   repeats=2 if case is mm.STRICT else 1)  # fmt: skip
+            if reports.get(ref_spec.cell_id, {}).get("status") != "ran":
+                continue
+            in_run = _assemble(out / "cells" / ref_spec.cell_id, 0, 1, 0)
+            if args.reference:
+                ref_path = Path(args.reference) / "reference" / f"{name}.pt"
+                store[fixture] = torch.load(ref_path, weights_only=False)
+                store[fixture]["source"] = "single_node_file"
+            else:
+                store[fixture] = dict(in_run, source="this_run_physical_rank0")
+                torch.save(in_run, out / "reference" / f"{name}.pt")
+                (out / "reference" / f"{name}.json").write_text(
+                    mm.stable_json(mm.payload_digests(in_run) | {"environment": env})
+                )
     traces_by_layout: dict[tuple, dict[int, list]] = {}
     for spec in cells:
         rep = reports.get(spec.cell_id)
@@ -390,6 +399,7 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
             continue
         row: dict[str, Any] = {
             "cell_id": spec.cell_id,
+            "chain": spec.chain,
             "fixture": spec.fixture,
             "layout": dataclasses.asdict(spec.layout),
             "layout_name": spec.layout.name,
@@ -401,7 +411,11 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
             "info": rep["info"],
             "wall_s": rep["wall_s"],
         }
-        if rep["status"] != "ran" or spec.fixture not in references:
+        if (
+            rep["status"] != "ran"
+            or spec.fixture not in references
+            or (spec.chain == "item35" and spec.fixture not in item35_refs)
+        ):
             summary["cells"].append(row)
             continue
         info = rep["info"]
@@ -415,10 +429,15 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
         for d in range(info["dp"]):
             for r in range(spec.repeats):
                 cand = _assemble(out / "cells" / spec.cell_id, d, spec.layout.pp, r)
+                extra: dict[str, Any] = {}
+                if spec.chain == "item35":
+                    # Logp / LSE vs this matrix's reference, boundaries vs item 35's TP1.
+                    extra = {"boundary_reference": item35_refs[spec.fixture],
+                             "sp_rows": info.get("sp_rows_per_rank")}  # fmt: skip
                 cmp = mm.compare_cell(
                     references[spec.fixture], cand, layout=spec.layout, world=world,
                     local_world=local_world, placement=placement, stage_map=stage_map, cu=cu,
-                    replica=d,
+                    replica=d, **extra,
                 )  # fmt: skip
                 replicas.append({"replica": d, "repeat": r, "seconds": cand["seconds"]} | cmp)
         row["replicas"] = replicas
