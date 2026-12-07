@@ -26,7 +26,7 @@ def _length_tensor(lengths: tuple[int, ...] | None, device: torch.device) -> tor
     with torch.cuda.device(device):
         if not torch.cuda.is_current_stream_capturing():
             return torch.tensor(lengths, dtype=torch.int32, device=device)
-        # Capture scalar fills instead of a host transfer. Lengths are fixed for this graph.
+        # Capture fills on the SDE stream so replay rewrites counts before the kernels read them.
         counts = torch.empty(len(lengths), dtype=torch.int32, device=device)
         for row, length in enumerate(lengths):
             counts[row].fill_(length)

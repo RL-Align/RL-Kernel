@@ -86,6 +86,7 @@ RequestLengths check_inputs(
                         tensor->is_contiguous(),
                     "BAGEL SDE latents must be matching contiguous CUDA tensors");
     }
+    TORCH_CHECK(data.scalar_type() == at::kFloat, "BAGEL SDE noise and observed actions must be FP32");
     if (!lengths) {
         return {};
     }
@@ -176,7 +177,7 @@ __device__ __forceinline__ float finish_logp(
 
 template <typename Sample, typename Velocity>
 __global__ void sde_forward(
-    const Sample* __restrict__ sample, const Velocity* __restrict__ velocity,
+    const Sample* sample, const Velocity* velocity,
     const float* __restrict__ data, RequestLengths lengths,
     float* __restrict__ action, float* __restrict__ partials, int width,
     StepCoefficients step, float stddev, float log_center, bool replay, bool aligned) {
@@ -274,7 +275,7 @@ __device__ __noinline__ void store_rescaled_gradient(
 
 template <typename Sample, typename Velocity>
 __global__ void sde_backward(
-    const Sample* __restrict__ sample, const Velocity* __restrict__ velocity,
+    const Sample* sample, const Velocity* velocity,
     const float* __restrict__ action, const float* __restrict__ grad_logp,
     RequestLengths lengths, Sample* __restrict__ dx, Velocity* __restrict__ dv,
     int width, StepCoefficients step, bool aligned) {

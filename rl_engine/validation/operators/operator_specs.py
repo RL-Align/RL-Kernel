@@ -366,7 +366,10 @@ def _bagel_logp(
     """Expose the differentiable score to the operator checker."""
 
     def score(**inputs) -> torch.Tensor:
-        _, logp = op(**inputs)
+        outputs = op(**inputs)
+        if not isinstance(outputs, tuple):
+            raise TypeError("BAGEL SDE must return an (action, logp) tuple")
+        _, logp = outputs
         return logp
 
     return score
