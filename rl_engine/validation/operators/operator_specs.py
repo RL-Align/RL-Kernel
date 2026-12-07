@@ -22,6 +22,8 @@ class OperatorSpec:
     gold_method: str
     candidate_paths: dict[str, str]
     grad_input_names: tuple[str, ...] = ()
+    grad_output_mode: str = "unit"
+    gold_grad_dtype: torch.dtype | None = None
 
 
 def _load_object(path: str) -> Any:
@@ -197,6 +199,19 @@ OP_SPECS = {
         },
         grad_input_names=("a", "b"),
     ),
+    "mot_routed_gemm": OperatorSpec(
+        name="mot_routed_gemm",
+        op_class="reduction",
+        gold_path="rl_engine.reference.gemm.mot_routed_gemm.MotRoutedGemmReferenceOp",
+        gold_method="__call__",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.gemm.mot_routed_gemm.NativeMotRoutedGemmOp",
+            "cuda": "rl_engine.backends.cuda.gemm.mot_routed_gemm.MotRoutedGemmCudaOp",
+        },
+        grad_input_names=("x", "und_weight", "gen_weight", "und_bias", "gen_bias"),
+        grad_output_mode="token_mean",
+        gold_grad_dtype=torch.float64,
+    ),
     "rope": OperatorSpec(
         name="rope",
         op_class="elementwise",
@@ -365,6 +380,8 @@ def make_operator_case(
         inputs=make_operator_inputs(args.op, args, dtype, device),
         gold_fn=gold_fn,
         grad_input_names=spec.grad_input_names,
+        grad_output_mode=spec.grad_output_mode,
+        gold_grad_dtype=spec.gold_grad_dtype,
     )
 
 
