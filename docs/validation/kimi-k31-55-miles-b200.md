@@ -60,6 +60,11 @@ B200 and the reduced fixtures.
 - HBM is NVML `used` per GPU, so it covers both SGLang's static pool and the trainer.
   `trainer_allocator_peak_bytes` is the PyTorch allocator peak of the trainer processes.
 - GPU-hours are measured-window GPU-hours, not billed hours.
+- The arms of a cell run one after the other. Each arm needs its own JIT caches
+  (`TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `XDG_CACHE_HOME`). With a shared cache the
+  second arm starts with the first arm's compiled kernels: in one 4L cell the first arm compiled
+  140 Triton kernels during measured steps (106 in a single step) and the second arm none. That
+  inflates the second arm's window throughput; median step time is much less affected.
 
 ## policy_loss cell
 
