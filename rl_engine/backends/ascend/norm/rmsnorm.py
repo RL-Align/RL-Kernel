@@ -228,11 +228,7 @@ def _fused_rstd_supported(hidden: int) -> bool:
     if not _npu_fused_available():
         return False
     chunks = hidden // 32
-    return (
-        hidden % 32 == 0
-        and 0 < chunks <= _FUSED_CHUNK_LIMIT
-        and (chunks & (chunks - 1)) == 0
-    )
+    return hidden % 32 == 0 and 0 < chunks <= _FUSED_CHUNK_LIMIT and (chunks & (chunks - 1)) == 0
 
 
 class _RMSNormAscendFunction(torch.autograd.Function):

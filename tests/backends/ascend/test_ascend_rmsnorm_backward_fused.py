@@ -122,12 +122,19 @@ def _max_abs_rel(actual: torch.Tensor, expected: torch.Tensor) -> tuple[float, f
 
 
 @pytest.fixture(autouse=True)
-def _require_fused_backward():
-    """Fail loudly instead of silently exercising the portable fallback."""
-    assert ascend_rms._npu_backward_available(), (
-        "rmsnorm_ascend_backward is not compiled in; build the Ascend extension "
-        "with KERNEL_ALIGN_FORCE_ASCEND=1 before running the fused-backward tests"
+def _require_fused_ops():
+    """Fail loudly instead of silently exercising a fallback path."""
+    ext = ascend_rms._npu_ext()
+    assert ext is not None, (
+        "Ascend extension is unavailable; build it with "
+        "KERNEL_ALIGN_FORCE_ASCEND=1 before running the fused tests"
     )
+    for name in (
+        "rmsnorm_ascend_forward_fused",
+        "rmsnorm_ascend_backward_fused",
+        "rmsnorm_ascend_backward",
+    ):
+        assert hasattr(ext, name), f"{name} is not compiled into the extension"
 
 
 @pytest.mark.parametrize(("rows", "hidden"), _TARGET_SHAPES)
@@ -440,3 +447,70 @@ def test_backward_fp16_optional_accuracy():
 
     torch.testing.assert_close(dx.float().cpu(), dx_ref.float(), atol=atol, rtol=rtol)
     torch.testing.assert_close(dw.float().cpu(), dw_ref.float(), atol=atol, rtol=rtol)
+
+
+def test_fused_ops_are_selected_for_target_shapes():
+    """Target shapes must route to the fused forward and backward kernels."""
+    assert ascend_rms._fused_rstd_supported(2048)
+    assert ascend_rms._fused_rstd_supported(256)
+    x = torch.randn(7, 2048, device="npu", dtype=torch.float32)
+    weight = torch.randn(2048, device="npu", dtype=torch.float32)
+    dy = torch.randn_like(x)
+    assert ascend_rms._fused_backward_ready(x, weight, _fixed_rstd(x, _EPS), dy)
+
+
+@pytest.mark.parametrize(("need_x", "need_weight"), [(True, False), (False, True)])
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+def test_backward_needs_input_grad_combinations(need_x, need_weight, dtype):
+    """dx-only and dW-only paths match the independent float64 VJP."""
+    rows, hidden = 32, 2048
+    atol, rtol = _GRAD_TOL[dtype]
+    x_cpu, w_cpu, dy_cpu = _make_inputs(rows, hidden, seed=17)
+    x_cpu = x_cpu.to(dtype).float()
+    w_cpu = w_cpu.to(dtype).float()
+    dy_cpu = dy_cpu.to(dtype).float()
+    dx_ref, dw_ref = _reference_backward(x_cpu, w_cpu, dy_cpu)
+
+    x = x_cpu.to("npu", dtype).requires_grad_(need_x)
+    weight = w_cpu.to("npu", dtype).requires_grad_(need_weight)
+    dy = dy_cpu.to("npu", dtype)
+    y = RMSNormAscendOp()(x, weight, eps=_EPS)
+
+    inputs = (x,) if need_x else (weight,)
+    (grad,) = torch.autograd.grad(y, inputs, dy)
+    expected = dx_ref if need_x else dw_ref
+    torch.testing.assert_close(grad.float().cpu(), expected.float(), atol=atol, rtol=rtol)
+
+
+def test_no_grad_inputs_create_no_graph():
+    """(False, False): forward must not build an autograd node."""
+    x = torch.randn(7, 2048, device="npu", dtype=torch.float32)
+    weight = torch.randn(2048, device="npu", dtype=torch.float32)
+    y = RMSNormAscendOp()(x, weight, eps=_EPS)
+    assert not y.requires_grad
+
+
+def test_autograd_path_uses_fused_kernels(monkeypatch):
+    """The wrapper must actually hit both fused extension symbols."""
+    ext = ascend_rms._npu_ext()
+    calls = {"forward": 0, "backward": 0}
+    orig_forward = ext.rmsnorm_ascend_forward_fused
+    orig_backward = ext.rmsnorm_ascend_backward_fused
+
+    def forward_fused(*args, **kwargs):
+        calls["forward"] += 1
+        return orig_forward(*args, **kwargs)
+
+    def backward_fused(*args, **kwargs):
+        calls["backward"] += 1
+        return orig_backward(*args, **kwargs)
+
+    monkeypatch.setattr(ext, "rmsnorm_ascend_forward_fused", forward_fused)
+    monkeypatch.setattr(ext, "rmsnorm_ascend_backward_fused", backward_fused)
+
+    x = torch.randn(7, 2048, device="npu", dtype=torch.float32).requires_grad_(True)
+    weight = torch.randn(2048, device="npu", dtype=torch.float32).requires_grad_(True)
+    dy = torch.randn_like(x)
+    y = RMSNormAscendOp()(x, weight, eps=_EPS)
+    torch.autograd.grad(y, (x, weight), dy)
+    assert calls == {"forward": 1, "backward": 1}
