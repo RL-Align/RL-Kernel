@@ -43,7 +43,8 @@ def revision(path):
 
 
 def build_plan(args):
-    if not SAFE.fullmatch(args.run_id) or "/" in args.run_id or args.run_id in (".", ".."):
+    if (not SAFE.fullmatch(args.run_id) or "/" in args.run_id
+            or args.run_id.startswith("-") or args.run_id in (".", "..")):
         raise ValueError("run-id must be a single safe path component")
     if args.steps < 2:
         raise ValueError("Require >=2 rollouts to observe a post-update rollout")
@@ -91,6 +92,17 @@ def build_plan(args):
     }
 
 
+def require_cluster_resources(nodes, cluster_resources):
+    gpu_counts = [
+        node["Resources"]["GPU"] for node in nodes
+        if node["Alive"] and node["Resources"].get("GPU", 0)
+    ]
+    if gpu_counts != [8] * 4:
+        raise ValueError("Full recipe requires four live 8-GPU nodes")
+    if cluster_resources.get("GPU") != 32:
+        raise ValueError("Expected exactly 32 GPUs")
+
+
 def preflight(args, plan, output):
     for path, expected in (
         (args.miles_dir, MILES_REV),
@@ -112,11 +124,7 @@ def preflight(args, plan, output):
     import ray
     ray.init(address="auto")
     try:
-        nodes = [n for n in ray.nodes() if n["Alive"] and n["Resources"].get("GPU", 0)]
-        if len(nodes) != 4 or any(n["Resources"]["GPU"] != 8 for n in nodes):
-            raise ValueError("Full recipe requires four live 8-GPU nodes")
-        if ray.cluster_resources().get("GPU") != 32:
-            raise ValueError("Expected exactly 32 GPUs")
+        require_cluster_resources(ray.nodes(), ray.cluster_resources())
     finally:
         ray.shutdown()
     if not args.confirm_h200_cluster:

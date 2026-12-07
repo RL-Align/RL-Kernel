@@ -30,8 +30,39 @@ def test_pinned_native_plan():
 
 @pytest.mark.parametrize("updates", [
     {"steps": 1}, {"image_digest": "latest"}, {"sglang_revision": "abc"},
-    {"run_id": "../escape"}, {"checkpoint": "/tmp/a;bad"}, {"seed": -1},
+    {"run_id": "../escape"}, {"run_id": "-native"}, {"checkpoint": "/tmp/a;bad"}, {"seed": -1},
 ])
 def test_invalid_plan(updates):
     with pytest.raises(ValueError):
         build_plan(args(**updates))
+
+
+def resources(count):
+    return {"Alive": True, "Resources": {"GPU": count}}
+
+
+@pytest.mark.parametrize("counts,total", [([1], 1), ([8] * 4, 33), ([8, 8, 8, 7], 32)])
+def test_wrong_cluster_resources(counts, total):
+    from tools.validation.kimi_k31_native_baseline import require_cluster_resources
+
+    with pytest.raises(ValueError):
+        require_cluster_resources([resources(count) for count in counts], {"GPU": total})
+
+
+def test_expected_cluster_resources():
+    from tools.validation.kimi_k31_native_baseline import require_cluster_resources
+
+    require_cluster_resources([resources(0), *[resources(8)] * 4], {"GPU": 32})
+
+
+def test_local_cuda_inventory_rejected_for_cluster_recipe():
+    torch = pytest.importorskip("torch")
+    if not torch.version.cuda or not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        pytest.skip("requires one visible NVIDIA CUDA device")
+    from tools.validation.kimi_k31_native_baseline import require_cluster_resources
+
+    assert torch.ones(1, device="cuda").item() == 1
+    print(torch.cuda.get_device_name(), torch.__version__, torch.version.cuda)
+    count = torch.cuda.device_count()
+    with pytest.raises(ValueError, match="four live 8-GPU nodes"):
+        require_cluster_resources([resources(count)], {"GPU": count})
