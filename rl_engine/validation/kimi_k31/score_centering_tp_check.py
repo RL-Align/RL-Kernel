@@ -34,7 +34,10 @@ CHUNK = 512
 
 
 def main() -> int:
-    from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs as miles
+    # the module path, not the package: the package re-exports a function of the same name
+    from miles.backends.training_utils.loss.hub.score_centering.selected_log_probs import (
+        selected_log_probs_and_entropy as miles_selected_logp,
+    )
 
     from rl_engine.integrations.common import kimi_k31_strict_env as env
     from rl_engine.integrations.orchestrators.miles.kimi_k31_megatron import strict_ops
@@ -72,7 +75,7 @@ def main() -> int:
 
     s_out, s_grad = run(strict)
     s2_out, s2_grad = run(strict)
-    m_out, m_grad = run(miles.selected_log_probs_and_entropy)
+    m_out, m_grad = run(miles_selected_logp)
     one_out, one_grad = run(strict, tensor_parallel=False)  # TP 1 on the full vocabulary
 
     gathered = [torch.empty_like(s_grad) for _ in range(world)]
