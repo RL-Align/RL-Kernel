@@ -1,0 +1,555 @@
+{
+ "collective_tree_check_all_equal": true,
+ "collective_tree_check_groups": 30,
+ "environment": {
+  "capability": [
+   10,
+   0
+  ],
+  "cuda": "13.0",
+  "det_gemm_tma_compiled": true,
+  "ext_file": "_C.cpython-312-x86_64-linux-gnu.so",
+  "gpu": "NVIDIA B200",
+  "local_world_size": 8,
+  "nccl": "2.29.7",
+  "python": "3.12.14",
+  "torch": "2.13.0+cu130"
+ },
+ "measured_at": "6baa3aea8 (runner differs only in type annotations; csrc and rl_engine identical)",
+ "nodes": 2,
+ "reference": "strict TP1, global rank 0 (node 0)",
+ "rows": [
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 16,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 8,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 4,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 2,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 16,
+   "case": "nc_fault_oproj",
+   "cells": 16,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_fault_oproj",
+   "cells": 8,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_fault_oproj",
+   "cells": 4,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_fault_oproj",
+   "cells": 2,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 16,
+   "case": "nc_nccl_reduce",
+   "cells": 16,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 8,
+   "case": "nc_nccl_reduce",
+   "cells": 8,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_nccl_reduce",
+   "cells": 4,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_nccl_reduce",
+   "cells": 2,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 16,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 8,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 4,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 2,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_route_switch",
+   "cells": 16,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 8,
+   "case": "nc_route_switch",
+   "cells": 8,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 4,
+   "case": "nc_route_switch",
+   "cells": 4,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 2,
+   "case": "nc_route_switch",
+   "cells": 2,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 32,
+   "case": "strict",
+   "cells": 32,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 16,
+   "case": "strict",
+   "cells": 16,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 8,
+   "case": "strict",
+   "cells": 8,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 4,
+   "case": "strict",
+   "cells": 4,
+   "fixture": "k31_13layer_attnres_boundary",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 16,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 8,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 4,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_cublas_gemm",
+   "cells": 2,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 16,
+   "case": "nc_fault_oproj",
+   "cells": 16,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_fault_oproj",
+   "cells": 8,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_fault_oproj",
+   "cells": 4,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_fault_oproj",
+   "cells": 2,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 16,
+   "case": "nc_nccl_reduce",
+   "cells": 16,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 8,
+   "case": "nc_nccl_reduce",
+   "cells": 8,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_nccl_reduce",
+   "cells": 4,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_nccl_reduce",
+   "cells": 2,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 16,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 8,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 4,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_rank_lse",
+   "cells": 2,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 0,
+   "case": "nc_route_switch",
+   "cells": 16,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 8,
+   "case": "nc_route_switch",
+   "cells": 8,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 4,
+   "case": "nc_route_switch",
+   "cells": 4,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 2,
+   "case": "nc_route_switch",
+   "cells": 2,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  },
+  {
+   "bitwise_vs_strict_tp1": 32,
+   "case": "strict",
+   "cells": 32,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 1
+  },
+  {
+   "bitwise_vs_strict_tp1": 16,
+   "case": "strict",
+   "cells": 16,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 2
+  },
+  {
+   "bitwise_vs_strict_tp1": 8,
+   "case": "strict",
+   "cells": 8,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 4
+  },
+  {
+   "bitwise_vs_strict_tp1": 4,
+   "case": "strict",
+   "cells": 4,
+   "fixture": "k31_4layer_kda_dsa",
+   "node_indices": [
+    0,
+    1
+   ],
+   "tp": 8
+  }
+ ],
+ "schema": "rlkernel.k31.tp_matrix.results.v1",
+ "strict_all_bitwise": true,
+ "strict_cells": 120,
+ "world_size": 16
+}
