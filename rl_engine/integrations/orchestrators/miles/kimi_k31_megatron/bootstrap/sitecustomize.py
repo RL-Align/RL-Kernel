@@ -12,6 +12,10 @@ then runs this file at startup (Miles forwards ``PYTHONPATH`` to its Ray workers
   binding's hook runs right after each module executes, and makes Miles copy every
   ``RL_KERNEL_KIMI_K31_*`` variable into the Ray job's runtime_env (so trainer actors and
   SGLang engines on every node see the switch however Ray was started);
+* when ``RL_KERNEL_KIMI_K31_MULTIUPDATE_DIR`` is set (row 54, either arm), wraps the
+  Miles trainer / SGLang weight-updater modules of
+  ``...kimi_k31_megatron.multiupdate_observer.TARGETS`` so the observer records every
+  optimizer step, weight sync and rollout (and forwards the variables the same way);
 * when ``RL_KERNEL_KIMI_K31_STRICT=1`` and the checkout has the strict SGLang package
   (item 40), sets SGLang's ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``).
 
@@ -33,7 +37,9 @@ PREFIX = "RL_KERNEL_KIMI_K31_"
 STRICT_ENV = PREFIX + "STRICT"
 MODE_ENV = PREFIX + "MODE"
 TRAIN_MODE_ENV = PREFIX + "TRAIN_MODE"
+MULTIUPDATE_ENV = PREFIX + "MULTIUPDATE_DIR"
 BINDING = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.binding"
+OBSERVER = "rl_engine.integrations.orchestrators.miles.kimi_k31_megatron.multiupdate_observer"
 # Miles builds the Ray job's runtime_env from this module's train_env_vars()
 ENV_TARGET = "miles.utils.external_utils.command_utils.common"
 # Mirrors binding.TARGETS (checked by tests); importing binding here would import torch.
@@ -48,6 +54,13 @@ BINDING_TARGETS = (
     "transformer_engine.pytorch.module.rmsnorm",
 )
 _HERE = os.path.dirname(os.path.abspath(__file__))
+# Mirrors multiupdate_observer.TARGETS (checked by tests).
+OBSERVER_TARGETS = (
+    "miles.backends.megatron_utils.model",
+    "miles.backends.megatron_utils.actor",
+    "miles.backends.training_utils.weight_update.updater",
+    "sglang.srt.managers.scheduler_components.weight_updater",
+)
 # <RLK>/rl_engine/integrations, found from this file
 _INTEGRATIONS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_HERE))))
 
@@ -86,8 +99,25 @@ def _binding_hook(name: str) -> Callable[[Any], None]:
     return hook
 
 
+def _observer_hook(name: str) -> Callable[[Any], None]:
+    def hook(module: Any) -> None:
+        importlib.import_module(OBSERVER).on_import(name, module)
+
+    return hook
+
+
+def _chain(*hooks: Callable[[Any], None]) -> Callable[[Any], None]:
+    def hook(module: Any) -> None:
+        for h in hooks:
+            h(module)
+
+    return hook
+
+
 HOOKS: dict = {ENV_TARGET: forward_strict_env}
 HOOKS.update({name: _binding_hook(name) for name in BINDING_TARGETS})
+OBSERVER_HOOKS: dict = {ENV_TARGET: forward_strict_env}
+OBSERVER_HOOKS.update({name: _observer_hook(name) for name in OBSERVER_TARGETS})
 
 
 class _PatchingLoader(importlib.abc.Loader):
@@ -120,9 +150,14 @@ class K31HookFinder(importlib.abc.MetaPathFinder):
         return None
 
 
-def install() -> None:
+def install(observe: bool = False) -> None:
     if any(isinstance(f, K31HookFinder) for f in sys.meta_path):
         return
+    if observe:
+        for name, hook in OBSERVER_HOOKS.items():
+            if name == ENV_TARGET:
+                continue
+            HOOKS[name] = _chain(HOOKS[name], hook) if name in HOOKS else hook
     for name, hook in HOOKS.items():
         if name in sys.modules:
             hook(sys.modules[name])
@@ -150,7 +185,15 @@ def requested(env: Any = os.environ) -> bool:
     )
 
 
+def observing(env: Any = os.environ) -> bool:
+    return bool(env.get(MULTIUPDATE_ENV))
+
+
 _run_shadowed_sitecustomize()
-if requested():
-    install()
+if requested() or observing():
+    if not requested():
+        # observer only (native arm): no binding hooks, only the env forwarding
+        for _name in BINDING_TARGETS:
+            HOOKS.pop(_name, None)
+    install(observe=observing())
 select_sglang_package()
