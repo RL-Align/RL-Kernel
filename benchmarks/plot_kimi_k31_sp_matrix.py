@@ -100,12 +100,18 @@ def _grid(ax, rows, cols, cell_text, title) -> None:
 def consistency(cells: list[dict], env: dict, out: Path) -> None:
     strict = [c for c in cells if c["case"] == "strict"]
     worst = _worst(strict)
-    rows = list(
-        dict.fromkeys(
-            k[0]
-            for k in sorted(worst, key=lambda k: (k[0].startswith("EP"), "nodes" in k[0], k[0]))
+    order = {}
+    for c in strict:
+        order[_layout(c)] = (
+            c["family"] == "ep",
+            len(c["nodes"]),
+            c["pp"] > 1,
+            c["pp"],
+            c["tp"],
+            c["sp"],
+            c["pp_policy"],
         )
-    )
+    rows = sorted(order, key=order.get)
     fixtures = list(dict.fromkeys(c["fixture"] for c in strict))
 
     def text(i, j):
@@ -141,7 +147,10 @@ def controls(cells: list[dict], out: Path) -> None:
     if not nc:
         return
     cases = [k for k in CASE_LABEL if any(c["case"] == k for c in nc)]
-    cols = sorted({(c["fixture"], c["tp"]) for c in nc})
+    fix_order = list(FIX_LABEL)
+    cols = sorted(
+        {(c["fixture"], c["tp"]) for c in nc}, key=lambda k: (fix_order.index(k[0]), k[1])
+    )
     by = {(c["case"], c["fixture"], c["tp"]): c for c in nc}
 
     def text(i, j):
@@ -150,13 +159,17 @@ def controls(cells: list[dict], out: Path) -> None:
             return None
         d = c["first_drift"]
         if c["bitwise_equal"]:
-            return "0 bits (not caught)", None
+            note = "2 operands commute" if c["tp"] == 2 else "not caught"
+            return f"0 bits ({note})", None
         where = f"L{d['layer']} {d['op']}"
         if "owner_sp_rank" in d:
             where += f"\nrow {d['first_row']} -> sp_rank {d['owner_sp_rank']}"
         elif "owner_tp_rank" in d:
             where += f"\nchunk {d['first_chunk']} -> tp_rank {d['owner_tp_rank']}"
-        return f"{c['logp_mismatched_tokens']}/{c['tokens']}\n{where}", False
+        logp = f"{c['logp_mismatched_tokens']}/{c['tokens']} logp tokens"
+        if c["logp_mismatched_tokens"] == 0:
+            logp = "logp equal, boundary caught"
+        return f"{logp}\n{where}", False
 
     labels = [f"{FIX_LABEL.get(f, f)}\nSP{t}" for f, t in cols]
     fig, ax = plt.subplots(figsize=(2.6 * len(cols) + 3.8, 0.85 * len(cases) + 1.4))
@@ -166,7 +179,7 @@ def controls(cells: list[dict], out: Path) -> None:
         [CASE_LABEL[c] for c in cases],
         labels,
         text,
-        "Kimi-K3.1 SP controls: logp tokens that differ, first drifted boundary and owner",
+        "Kimi-K3.1 SP controls vs the TP1 reference: first drifted boundary and its SP owner",
     )
     fig.tight_layout()
     fig.savefig(out / "sp-matrix-controls.png", dpi=160)
