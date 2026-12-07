@@ -38,7 +38,14 @@ References read for the native behaviour:
    the forward of `kda.b_proj` (N = 96), `dsa.indexer.weights_proj` (N = 32) and `mlp.down_proj`
    (K = 33792), and the input gradient of `mlp.gate_proj` / `mlp.up_proj` (K = 33792), `lm_head`
    (K = 163840) and the three fused forms.
-4. **Fusing can switch the route.** `kda.b_proj` alone takes the scalar route; inside a 64-aligned
+4. **cuBLASLt no-split-K is not row-count invariant for `kda.b_proj`.** The profile the item
+   27/28 chains use for every projection is invariant on H200 for 17 of 18 shapes, but for
+   `[96, 7168]` it selects another kernel at M = 1: the decode row differs from every larger M
+   on 1 % of the elements (max 2.4e-4), so each decode step's KDA beta gate (69 layers) differs
+   from training. M = 2..2048 match; `[32, 7168]`, `[128, 7168]` and `b_proj`'s input gradient
+   are invariant. The contract runs that forward with the weight zero-padded to 128 outputs
+   (invariant for M = 1..4096) and slices the padding off.
+5. **Fusing can switch the route.** `kda.b_proj` alone takes the scalar route; inside a 64-aligned
    fused GEMM it takes the SM90 route, and its slice then differs on 100 % of rows. A rollout
    that fuses `b_proj` (SGLang's ROCm path does below a token threshold) cannot match a strict
    trainer that does not.
@@ -87,7 +94,11 @@ route for every GEMM.
 - `det-gemm-nosplitk-bf16` (cuBLASLt, no split-K, FP32 accumulation, one BF16 rounding, startup
   contract `CUBLAS_WORKSPACE_CONFIG=:16:8 CUBLASLT_WORKSPACE_SIZE=1`, SM90 only). This is the
   profile the item 27/28 chains (#983, #998) use for every projection. Its row-count invariance
-  rests on cuBLASLt's kernel selection and must be measured on Hopper.
+  rests on cuBLASLt's kernel selection, which is version dependent: `NOSPLITK_PAD_OUT` lists the
+  shapes whose forward must be zero-padded to stay invariant (`[96, 7168] -> 128`, measured on
+  H200 with CUDA 13.0 / torch cu130), and `projection_provenance` reports it. A different cuBLAS
+  build must be re-qualified with `test_nosplitk_narrow_outputs_are_invariant_at_every_row_count`
+  and the row-invariance tests.
 
 ## Changes to the existing kernel (bytes unchanged)
 
@@ -130,6 +141,16 @@ Tests:
   byte-identical for 1 row, 7 rows and 65 rows vs the 129-row batch on all 18 shapes; every
   fused form sliced equals its split GEMMs; dW run-to-run; accuracy vs FP64; scalar fallback
   fails closed and is reported; a route change breaks the slice equality.
+
+### Results on NVIDIA H200 (sm_90, CUDA 13.0, torch cu130)
+
+Built with `KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_SM90=1`, run with
+`CUBLAS_WORKSPACE_CONFIG=:16:8 CUBLASLT_WORKSPACE_SIZE=1`: 148 passed, 0 skipped (both profiles on
+all 18 shapes and 5 fused forms, split-K byte identity on all 18 shapes at 1/7/129/1024 rows, the
+nosplitk narrow-output sweep at M = 1..2048). Before the `b_proj` padding,
+`test_rows_are_batch_invariant[kda.b_proj-nosplitk]` failed at the 1-row subset; a sweep showed
+only M = 1 differs. The two `test_det_gemm.py` tolerance tests that fail on sm_120a pass here.
+The GPU was shared with a running inference service, so no performance numbers were taken on it.
 
 ### Results on RTX PRO 5000 72GB Blackwell (sm_120, CUDA 12.8; SM90 det-GEMM built for sm_120a)
 
@@ -186,8 +207,10 @@ Figures and `summary.md` can be regenerated from the JSON without a GPU:
 
 ## Open items
 
-- Qualify `det-gemm-nosplitk-bf16` on Hopper: decode vs prefill and fused vs split on all 18
-  shapes. It is the profile the chains already use.
+- The item 27/28 chains call cuBLASLt directly for `b_proj`; they should route projections
+  through `k31_projection(profile="nosplitk")` (or apply the same padding) to keep decode
+  consistent.
+- Performance of both profiles on an idle Hopper GPU.
 - Extend the SM90 tree kernel to `N % 64 != 0` and `K / 32 > 1024` (a deeper tree stack), so no
   K3.1 GEMM takes the scalar route. This changes the bytes of every existing shape that takes
   the scalar route today (for example Qwen3's `lm_head` input gradient), so it needs maintainer
