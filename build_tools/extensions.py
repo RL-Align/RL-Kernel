@@ -299,6 +299,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/utils/k31_row_fingerprint.cu")
             # Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07).
             cuda_sources.append("csrc/cuda/utils/k31_fixture_synth.cu")
+            # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
+            cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
