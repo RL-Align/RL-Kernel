@@ -25,6 +25,7 @@ def test_weighted_throughput():
 @pytest.mark.parametrize("change", [
     {"step_s": float("nan")}, {"peak_hbm_bytes_by_rank": [1]},
     {"run_id": "other"}, {"generated_tokens": 0}, {"clock": "unsynced"},
+    {"step": False}, {"peak_host_bytes_by_node": [1.5]},
 ])
 def test_invalid_record(change):
     with pytest.raises(ValueError):

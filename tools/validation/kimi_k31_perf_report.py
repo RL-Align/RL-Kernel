@@ -23,9 +23,9 @@ def summarize(rows, run_id, gpus, nodes, warmup):
         raise ValueError("Invalid warmup count")
     if len(rows) <= warmup:
         raise ValueError("No measured steps after warmup")
-    if [r["step"] for r in rows] != list(range(len(rows))):
-        raise ValueError("Steps must be contiguous")
-    for row in rows:
+    for step, row in enumerate(rows):
+        if type(row["step"]) is not int or row["step"] != step:
+            raise ValueError("Steps must be contiguous integers")
         if row.get("schema") != "kimi-k31.perf-step.v1" or row["run_id"] != run_id:
             raise ValueError("Mixed or unknown run")
         if row.get("clock") != "synchronized_wall":
@@ -40,7 +40,8 @@ def summarize(rows, run_id, gpus, nodes, warmup):
         if len(row["peak_hbm_bytes_by_rank"]) != gpus or len(row["peak_host_bytes_by_node"]) != nodes:
             raise ValueError("Missing rank/node memory measurements")
         for value in row["peak_hbm_bytes_by_rank"] + row["peak_host_bytes_by_node"]:
-            positive(value, "memory bytes")
+            if type(value) is not int or value <= 0:
+                raise ValueError("Memory measurements must be positive integer bytes")
     selected = rows[warmup:]
     wall = sum(r["step_s"] for r in selected)
     return {
