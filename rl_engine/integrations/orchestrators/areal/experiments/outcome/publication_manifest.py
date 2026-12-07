@@ -37,6 +37,14 @@ RUN_FILES = (
     "launch/stats.jsonl",
     "launch/trainer.tail.log",
     "STOP.txt",
+    # task 18-20 run files: queue manifest, arm, consistency gate, matched controls, B2 preset
+    "manifest.json",
+    "arm.json",
+    "consistency.json",
+    "matching-preflight.json",
+    "matching.json",
+    "preset_selection.json",
+    "preset_evidence.json",
 )
 EVAL_GLOB = "eval/*/step_*.json"
 DEFAULT_PATTERNS = {

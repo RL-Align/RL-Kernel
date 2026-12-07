@@ -239,7 +239,9 @@ manifest lists, per run: run id, arm, phase, mode, seed, attempt, status,
 steps; RL-Kernel commit and `_C` hash, AReaL and engine versions, model
 config hashes; sha256 and size of `run_spec.json`, `launch/config.yaml`,
 `revisions.json`, `run_record.json`, `launch/stats.jsonl`, the trainer log
-tail and every evaluation file; the evaluation grader hashes. Across the runs
+tail, every evaluation file, and the task 18–20 run files when present
+(`manifest.json`, `arm.json`, `consistency.json`, `matching*.json`, B2's
+preset files); the evaluation grader hashes. Across the runs
 of a group it flags revision fields that differ (matched control "software
 revisions").
 

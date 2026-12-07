@@ -342,6 +342,7 @@ def test_write_outputs_and_manifest(tmp_path, view):
         rl_kernel_commit="f" * 40,
     )
     built = _build(tmp_path / "runs", view, arms)
+    (tmp_path / "runs" / "full_async-B2-s1" / "consistency.json").write_text("{}")
     out = tmp_path / "report"
     CQ.write(built, view, out, figures=False, redact_patterns=[r"node-[ab]"], code_revision="abc")
     for name in (
@@ -370,6 +371,7 @@ def test_write_outputs_and_manifest(tmp_path, view):
     entry = next(e for e in manifest["runs"] if e["run_id"] == "full_async-B2-s1")
     assert entry["redaction_hits"]["launch/config.yaml"] == {"absolute_path": 1, "email": 1}
     assert any(f["path"] == "eval/math500/step_00300.json" for f in entry["files"])
+    assert any(f["path"] == "consistency.json" for f in entry["files"])
     mismatch = [m for m in manifest["revision_mismatches"] if m["field"] == "rl_kernel.git.commit"]
     assert mismatch and mismatch[0]["values"]["full_async-B2-s1"] == "f" * 40
     text = (out / "MANIFEST.md").read_text()
