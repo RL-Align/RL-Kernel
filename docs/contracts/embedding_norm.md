@@ -133,23 +133,52 @@ inputs for every arm; full tables in
 
 | site | native trainer vs rollout | strict trainer vs rollout (either order) | native trainer decode vs prefill | strict decode vs prefill |
 | --- | --- | --- | --- | --- |
-| hidden 7168 | 25.80 % elements, 100 % rows, 1 ulp | 0 | 0.2 % rows, up to 2 ulp | 0 |
-| q_a 1536 | 25.73 %, 100 %, 1 ulp | 0 | 0 % rows (max 1 ulp) | 0 |
-| kv_a 512 | 25.90 %, 100 %, 1 ulp | 0 | 0 % rows (max 1 ulp) | 0 |
-| routed_expert 3584 | 25.80 %, 100 %, 1 ulp | 0 | 0 % rows (max 1 ulp) | 0 |
+| hidden 7168 | 25.80 % elements, 100 % rows, 1 ulp | 0 | 0.17 % rows, up to 2 ulp | 0 |
+| q_a 1536 | 25.73 %, 100 %, 1 ulp | 0 | 0.02 % rows, 1 ulp | 0 |
+| kv_a 512 | 25.90 %, 100 %, 1 ulp | 0 | 0.05 % rows, 1 ulp | 0 |
+| routed_expert 3584 | 25.80 %, 100 %, 1 ulp | 0 | 0.02 % rows, 1 ulp | 0 |
+
+![consistency](../assets/validation/kimi-k31-embedding-norm/embedding-norm-consistency.png)
 
 - Every row differs between the native trainer (NeMo order) and the native rollout (SGLang order),
   even though each element is off by at most one ulp.
 - The native trainer formula is itself not batch-invariant on the GPU: `torch.mean` picks a
-  shape-dependent reduction, so the same token changes by up to 2 ulp between decode and prefill
-  at the hidden width. The strict path is byte-identical across layouts.
-- The rollout arm here emulates SGLang's FP32-epilogue order in PyTorch (`sgl_kernel` was not
+  shape-dependent reduction, so the same token changes by up to 2 ulp between decode and prefill.
+  The strict path is byte-identical across layouts.
+- Accuracy against the correctly rounded FP64 result: `fp32_epilogue` 0.00 % of elements
+  (a few rows at 1 ulp from the FP32 `rstd`), `round_then_weight` and the native trainer 25.8 %.
+- The rollout arm emulates SGLang's FP32-epilogue order in PyTorch (`sgl_kernel` was not
   installed); a run with the real kernel is still to be done.
-- Forward latency: strict is ~2x faster than the native PyTorch formula at decode sizes and up to
-  ~7x at 16K tokens (hidden width), since it is one kernel instead of several elementwise ops.
-  With a trainable weight, the deterministic FP32 dW row fold makes forward+backward slower than
-  native for narrow widths at 16K tokens (512: 2.6 ms vs 0.6 ms); with a frozen weight (LoRA)
-  that fold is not run (`fwd_dx` column).
+
+MLA norm eps. Whether `1e-6` vs `1e-5` matters depends on the RMS of the `q_a_proj` /
+`kv_a_proj` output, which needs real checkpoint activations (item 07):
+
+| input RMS | 0.001 | 0.003 | 0.01 | 0.03 | 0.1 | 1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| elements differing (q_a and kv_a) | 100 % (167 ulp) | 100 % (72 ulp) | 100 % (13 ulp) | 78 % (3 ulp) | 7 % (2 ulp) | 0 % (1 ulp, 0.1 % rows) |
+
+![eps](../assets/validation/kimi-k31-embedding-norm/embedding-norm-eps.png)
+
+Latency (median, ms). With a frozen weight (the LoRA RL path, forward + dx) strict is faster at
+every size; `fp32_epilogue` vs native trainer:
+
+| site | T=1 | T=1024 | T=16384 |
+| --- | --- | --- | --- |
+| hidden 7168 | 0.116 vs 0.275 | 0.117 vs 0.463 | 1.20 vs 12.56 (10.4x) |
+| q_a 1536 | 0.121 vs 0.304 | 0.116 vs 0.275 | 0.33 vs 2.53 (7.7x) |
+| kv_a 512 | 0.115 vs 0.275 | 0.114 vs 0.272 | 0.19 vs 0.52 (2.8x) |
+| routed_expert 3584 | 0.115 vs 0.274 | 0.116 vs 0.274 | 0.63 vs 6.26 (10.0x) |
+
+`round_then_weight` costs one extra elementwise pass (hidden, 16K: 2.08 ms). With a trainable
+weight, the deterministic FP32 dW row fold is a sequential left fold over rows, so at 16K tokens
+it is slower than native for the narrow widths (kv_a: 2.62 vs 0.56 ms; q_a: 6.61 vs 2.65 ms;
+hidden: 10.14 vs 13.36 ms). The embedding dW costs ~10.6 ms regardless of token count, dominated
+by materialising the FP32 `[163840, 7168]` table. Neither runs in Phase A LoRA RL.
+
+![perf](../assets/validation/kimi-k31-embedding-norm/embedding-norm-perf.png)
+
+Figures can be redrawn from the JSON without a GPU:
+`python benchmarks/benchmark_kimi_k31_embedding_norm.py --plot-only --device-name "..."`.
 
 ## Open items
 
