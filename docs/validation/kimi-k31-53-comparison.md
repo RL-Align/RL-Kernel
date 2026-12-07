@@ -1,0 +1,11 @@
+# Task 53 — matched CUDA experiment
+
+C0: pinned native Miles W4A16 LoRA (task 03). C1: same image, workload, score-centering loss, seeds, model, engines and 32 H200 topology, with RL-Kernel Strict bound on the actual trainer and rollout paths. Preserve sampling settings and R3 behavior in both arms. Independent same-policy scoring is an observation in both arms, not a change to the optimization objective. Do not force generated token sequences to match after the policies diverge.
+
+Task 29 (full text chain), task 38 (full distributed closeout), and tasks 39–42 (runtime adapters) must be available before starting C1. A strict mode environment variable alone is not a working adapter. This PR does not launch C1 or claim those hooks are merged.
+
+Export separate JSON manifests from the resolved runtime configuration and raw logs, schema kimi-k31.comparison-run.v1. Required root fields: run_id, arm (native/strict), state (observed), rlk_revision (full SHA), match, provenance. See validate_run and the CPU test fixture for the exact format. Populate match with actual engine/image/dataset identities, topology, workload, sampling, precision, seed, steps and algorithm. Workload and sampling dictionaries must contain all effective settings (prompt/sample counts, response cap, LoRA parameters, reward, filters, seed, temperature/top-p etc.), not only overrides. A manifest is operator-recorded evidence; the guard does not attest that a declaration is true. Store resolved worker logs separately. Strict provenance includes actual mode, zero fallback count, actual train/rollout backend IDs and independent_logp. Verify these against the runtime trace.
+
+    python -m tools.validation.kimi_k31_comparison --native native/run.json --strict strict/run.json --out comparison.json
+
+Pass means the reported conditions match, not zero mismatch or a speedup. Use task 54 for numerical/update evidence and task 55 for timing. Start with a short matched pilot, then 10/100 steps if both paths fit. The 32 H200 cell is the initial scope; additional layouts are separate comparison cells, not silently mixed.
