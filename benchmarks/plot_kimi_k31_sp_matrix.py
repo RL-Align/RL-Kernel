@@ -134,8 +134,8 @@ def consistency(cells: list[dict], env: dict, out: Path) -> None:
         rows,
         [FIX_LABEL.get(f, f) for f in fixtures],
         text,
-        f"Kimi-K3.1 SP: strict cells vs the TP1 non-SP reference ({env.get('gpu', '')}, "
-        "logp + LSE + every boundary, worst run)",
+        f"Kimi-K3.1 SP vs TP1 non-SP ({env.get('gpu', '')}):\n"
+        "logp + LSE + every boundary, worst run",
     )
     fig.tight_layout()
     fig.savefig(out / "sp-matrix-consistency.png", dpi=160)
