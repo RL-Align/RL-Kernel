@@ -176,6 +176,15 @@ def build(
     match = {
         "model_revision": f"fixture:{fixture['fixture_sha256']}",
         "miles_revision": revisions["miles"],
+        # e48b551 + the recorded image-compat patch (see kimi_k31_comparison_b200), when used
+        **{
+            k: revisions[r]
+            for k, r in (
+                ("miles_base_revision", "miles_base"),
+                ("miles_compat_patch_sha256", "miles_compat_patch_sha256"),
+            )
+            if r in revisions
+        },
         "megatron_revision": revisions["megatron"],
         "sglang_revision": revisions["sglang"],
         "image_digest": image_digest,
