@@ -654,6 +654,13 @@ void dsv4_save_states(torch::Tensor kv, torch::Tensor score, torch::Tensor ape,
 // Kimi-K3.1 operator trace deterministic GPU row fingerprint (csrc/cuda/utils/k31_row_fingerprint.cu)
 torch::Tensor k31_row_fingerprint_cuda(torch::Tensor x);
 torch::Tensor k31_row_fingerprint_diff_cuda(torch::Tensor hash_a, torch::Tensor hash_b);
+// Kimi-K3.1 unmerged all-linear & routed-expert LoRA (csrc/cuda/lora/k31_unmerged_lora.cu)
+torch::Tensor k31_lora_epilogue_add_cuda(torch::Tensor y_base, torch::Tensor delta, double scale);
+torch::Tensor k31_grouped_expert_lora_down_cuda(torch::Tensor x, torch::Tensor lora_a,
+                                                torch::Tensor expert_ids);
+torch::Tensor k31_grouped_expert_lora_up_add_cuda(torch::Tensor y_base, torch::Tensor h,
+                                                  torch::Tensor lora_b, torch::Tensor expert_ids,
+                                                  double scale);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -767,6 +774,8 @@ std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
+// Kimi-K3.1 MoE combine / fan-in, any slot count <= 32 (csrc/cuda/moe/k31_moe_combine.cu)
+void k31_moe_combine(torch::Tensor rows, torch::Tensor inv, torch::Tensor out);
 // DSv4 indexer stable per-row top-k (csrc/cuda/topk/stable_topk.cu)
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
@@ -913,6 +922,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 MoE combine / dX fan-in: slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
           py::arg("out"));
+    m.def("k31_moe_combine", &k31_moe_combine,
+          "Kimi-K3.1 MoE combine / dX fan-in: fixed slot-order FP32 sum of S dispatched rows",
+          py::arg("rows"), py::arg("inv"), py::arg("out"));
     m.def("stable_topk_per_row_out", &stable_topk_per_row_out,
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
@@ -930,6 +942,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Kimi-K3.1 bit-exact batch-invariant 64-bit per-row fingerprint (CUDA)");
     m.def("k31_row_fingerprint_diff", &k31_row_fingerprint_diff_cuda,
           "Kimi-K3.1 GPU row fingerprint diff: returns int64[2] = [mismatch_count, first_row]");
+    m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
+          "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
+    m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
+          "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
+    m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
+          "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)

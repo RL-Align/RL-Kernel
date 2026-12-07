@@ -282,12 +282,16 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
+            # Kimi-K3.1 MoE combine / fan-in (16 routed + shared rows, fixed slot order).
+            cuda_sources.append("csrc/cuda/moe/k31_moe_combine.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
+            cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
             # Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07).
             cuda_sources.append("csrc/cuda/utils/k31_fixture_synth.cu")
             # Kimi-K3.1 strict KDA recurrence (kda-recurrent-cuda-v1).
