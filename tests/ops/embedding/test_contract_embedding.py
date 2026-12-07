@@ -138,13 +138,28 @@ def test_dw_impl_selection():
     assert torch.equal(wa.grad, _dw(ids, dy, w))
 
 
+def _repeated_ids(n, vocab, *, hot, repeats, device):
+    """Uniform ids plus ``hot`` ids repeated ``repeats`` times each, shuffled."""
+    gen = torch.Generator().manual_seed(7)
+    ids = torch.randint(0, vocab - 1, (n,), generator=gen)
+    hot_ids = torch.randint(0, vocab - 1, (hot,), generator=gen)
+    ids[: hot * repeats] = hot_ids.repeat_interleave(repeats)
+    return ids[torch.randperm(n, generator=gen)].to(device)
+
+
 @pytest.mark.skipif(not _has_fold_kernel(), reason="needs CUDA + k31_embedding_dw_fold")
-@pytest.mark.parametrize("vocab, hidden, n", [(1024, 256, 4096), (163840, 7168, 4096)])
-def test_fold_kernel_is_byte_equal_to_reference(vocab, hidden, n):
-    """Hot tokens (hundreds of occurrences), pad tokens and untouched rows; same bytes."""
+@pytest.mark.parametrize(
+    "vocab, hidden, n, hot, repeats",
+    [
+        (1024, 256, 4096, 4, 600),  # very hot ids, small table
+        (163840, 7168, 4096, 16, 40),  # K3.1 table; the reference pads to [unique, 40, 7168] FP32
+    ],
+)
+def test_fold_kernel_is_byte_equal_to_reference(vocab, hidden, n, hot, repeats):
+    """Repeated ids, pad tokens and untouched rows give the same bytes as the reference."""
     c = EmbeddingContract(vocab_size=vocab, hidden=hidden, padding_idx=vocab - 1)
     w = _table(vocab, hidden, device="cuda")
-    ids = _ids(n, vocab=vocab, device="cuda")
+    ids = _repeated_ids(n, vocab, hot=hot, repeats=repeats, device="cuda")
     ids[::9] = vocab - 1
     dy = _grad(n, hidden, device="cuda")
 
