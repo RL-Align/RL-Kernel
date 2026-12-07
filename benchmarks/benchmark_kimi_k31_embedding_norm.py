@@ -200,6 +200,48 @@ def zipf_ids(n, vocab, seed, s=1.1):
 
 # --------------------------------------------------------------------------- part A
 
+ULP_BINS = 8  # 0, 1, ..., 6, >= 7
+GRAD_ARMS = ("native_train", "row_tree", "k31_fp32e", "k31_rtw")
+
+
+def ulp_distance(a, b):
+    return (_ordered(a) - _ordered(b)).abs()
+
+
+def ulp_hist(a, b):
+    d = ulp_distance(a, b).clamp(max=ULP_BINS - 1).flatten()
+    return torch.bincount(d, minlength=ULP_BINS).tolist()
+
+
+def row_max_ulp(a, b):
+    return ulp_distance(a, b).view(-1, a.shape[-1]).amax(-1).tolist()
+
+
+def fwd_bwd(fn, x, w, dy, eps):
+    xg, wg = x.clone().requires_grad_(), w.clone().requires_grad_()
+    y = fn(xg, wg, eps)
+    dx, dw = torch.autograd.grad(y, (xg, wg), dy)
+    return y.detach(), dx, dw
+
+
+def ref64_fwd_bwd(x, w, dy, eps):
+    xg, wg = x.double().requires_grad_(), w.double().requires_grad_()
+    y = xg * torch.rsqrt(xg.square().mean(-1, keepdim=True) + eps) * wg
+    dx, dw = torch.autograd.grad(y, (xg, wg), dy.double())
+    return y.detach(), dx, dw
+
+
+def rel_l2(a, ref):
+    return float((a.double() - ref).norm() / ref.norm().clamp_min(1e-300))
+
+
+def dx_decode_vs_prefill(fn, x, w, dy, eps, rows=512):
+    """dx of rows run one at a time vs the same rows inside the full batch."""
+    rows = min(rows, x.shape[0])
+    _, full, _ = fwd_bwd(fn, x, w, dy, eps)
+    single = torch.cat([fwd_bwd(fn, x[i : i + 1], w, dy[i : i + 1], eps)[1] for i in range(rows)])
+    return diff_stats(full[:rows], single)
+
 
 def run_ablation(rows):
     out = {
@@ -249,6 +291,30 @@ def run_ablation(rows):
                 )
             entry["eps_mismatch"] = {"eps_reference": eps, "eps_config": cfg_eps, "sweep": sweep}
             entry["ablations"]["A3_mla_eps_rms0.03"] = sweep[EPS_SWEEP_RMS.index(3e-2)]["diff"]
+        # ULP distance distributions and per-row maxima (trainer vs rollout).
+        entry["ulp_hist"] = {
+            "native": ulp_hist(outs["native_train"], outs["native_rollout"]),
+            **{a: ulp_hist(outs[a], ARMS[a](x, w, eps)) for a in STRICT_ARMS},
+        }
+        entry["row_max_ulp"] = {
+            "native": row_max_ulp(outs["native_train"], outs["native_rollout"]),
+            "k31_fp32e": row_max_ulp(outs["k31_fp32e"], ARMS["k31_fp32e"](x, w, eps)),
+        }
+        # Backward: dx batch invariance and relative L2 error of y / dx / dW against FP64.
+        gen = torch.Generator(device=DEV).manual_seed(hidden + 1)
+        dy = torch.randn(rows, hidden, device=DEV, generator=gen).to(torch.bfloat16)
+        entry["dx_batch_invariance"] = {
+            a: dx_decode_vs_prefill(ARMS[a], x, w, dy, eps) for a in GRAD_ARMS
+        }
+        y64, dx64, dw64 = ref64_fwd_bwd(x, w, dy, eps)
+        entry["rel_l2_vs_fp64"] = {}
+        for a in GRAD_ARMS:
+            y, dx, dw = fwd_bwd(ARMS[a], x, w, dy, eps)
+            entry["rel_l2_vs_fp64"][a] = {
+                "y": rel_l2(y, y64),
+                "dx": rel_l2(dx, dx64),
+                "dw": rel_l2(dw, dw64),
+            }
         out["sites"][site] = entry
     out["A5_embedding_pad_row"] = _pad_row_ablation()
     return out
@@ -436,6 +502,21 @@ def write_summary(abl, perf, path):
             f"| A5 | embedding dW without padding_idx | {a5['rows_differing']} dW row(s) differ "
             f"(pad row: {a5['pad_row_differs']}) |" + " |" * (len(sites) - 1)
         )
+        if "rel_l2_vs_fp64" in next(iter(sites.values())):
+            lines += [
+                "",
+                "Relative L2 error vs FP64 autograd (out / dx / dW), and dx decode vs prefill:",
+                "",
+                "| site | " + " | ".join(LABELS[a] for a in GRAD_ARMS) + " |",
+                "|---|" + "---|" * len(GRAD_ARMS),
+            ]
+            for site, e in sites.items():
+                cells = " | ".join(
+                    f"{e['rel_l2_vs_fp64'][a]['y']:.2e} / {e['rel_l2_vs_fp64'][a]['dx']:.2e} / "
+                    f"{e['rel_l2_vs_fp64'][a]['dw']:.2e}; dx {_fmt(e['dx_batch_invariance'][a])}"
+                    for a in GRAD_ARMS
+                )
+                lines.append(f"| {site} | {cells} |")
         eps_rows = [(s, e["eps_mismatch"]) for s, e in sites.items() if "eps_mismatch" in e]
         if eps_rows:
             lines += [
@@ -482,6 +563,24 @@ def write_summary(abl, perf, path):
                 for k, _ in cols
             )
             lines.append(f"| {SHORT.get(r['site'], r['site'])} | {r['tokens']} | {cells} |")
+        pts = roofline_points(perf)
+        lines += [
+            "",
+            f"Roofline at T = {pts[0]['tokens']} (memory roof = measured copy; FLOP and compulsory "
+            "bytes per element: forward 4 / 4, forward + dx 11 / 8):",
+            "",
+            "| site | mode | " + " | ".join(LABELS[a] for a, _ in ROOF_ARMS) + " |",
+            "|---|---|" + "---|" * len(ROOF_ARMS),
+        ]
+        for site in dict.fromkeys(p["site"] for p in pts):
+            for mode in ROOF_MODES:
+                cells = []
+                for a, _ in ROOF_ARMS:
+                    m = [
+                        p for p in pts if p["site"] == site and p["mode"] == mode and p["arm"] == a
+                    ]
+                    cells.append(f"{m[0]['pct_roof']:.0f}% of roof" if m else "-")
+                lines.append(f"| {SHORT.get(site, site)} | {mode} | " + " | ".join(cells) + " |")
         lines += [
             "",
             "Embedding, Zipf(1.1) token ids (ms, median; reference dW skipped when its padded "
@@ -510,7 +609,7 @@ SHORT = {
     "hidden (input/post_attention/final)": "hidden 7168",
     "q_a_layernorm": "q_a 1536",
     "kv_a_layernorm": "kv_a 512",
-    "routed_expert_norm": "routed_expert 3584",
+    "routed_expert_norm": "routed 3584",
 }
 COLORS = {
     "native_train": "#d1495b",
@@ -548,9 +647,14 @@ def _bars(ax, groups, arms, ymax, digits):
 
 
 def plot_consistency(abl, path, plt):
+    """Four panels in the style of the other K3.1 items (#930-#998)."""
     sites = list(abl["sites"])
     e = abl["sites"]
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(14, 4.8))
+    hid = sites[0]
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9.5))
+    a1, a2, a3, a4 = axes[0][0], axes[0][1], axes[1][0], axes[1][1]
+
+    # (a) trainer vs rollout, rows differing, every site.
     arms1 = [
         (
             "native trainer vs native rollout",
@@ -563,17 +667,328 @@ def plot_consistency(abl, path, plt):
     ]
     _bars(a1, sites, arms1, 118.0, 1)
     a1.set_ylabel("rows with any differing element (%)")
-    a1.set_title("Trainer vs rollout, same inputs", fontsize=10)
-    names = list(e[sites[0]]["batch_invariance"])
-    arms2 = [
-        (LABELS[n], COLORS[n], lambda s, n=n: e[s]["batch_invariance"][n])
-        for n in names
-        if n != "native_rollout"
+    a1.set_title("(a) trainer vs rollout, same inputs", fontsize=10)
+
+    # (b) per-row max ulp, trainer vs rollout, hidden width.
+    floor = 0.3
+    rows = e[hid]["row_max_ulp"]
+    nat = rows["native"]
+    a2.scatter(
+        range(len(nat)),
+        [v if v else floor for v in nat],
+        s=3,
+        color=COLORS["native_train"],
+        label=f"native trainer vs rollout: {sum(1 for v in nat if v)} / {len(nat)} rows differ",
+    )
+    a2.axhline(
+        floor,
+        color=COLORS["k31_fp32e"],
+        lw=2.5,
+        ls="--",
+        label="strict (all profiles): 0 (bitwise equal)",
+    )
+    a2.set_yscale("log")
+    a2.set_ylim(0.2, 8)
+    a2.set_yticks([1, 2, 4], ["1", "2", "4"])
+    a2.yaxis.set_minor_formatter(plt.NullFormatter())
+    a2.set_xlabel("row (token) index")
+    a2.set_ylabel("per-row max |trainer - rollout| (BF16 ulp)")
+    a2.set_title(f"(b) per-row difference, {SHORT.get(hid, hid)}", fontsize=10)
+    a2.legend(fontsize=7, loc="upper right")
+
+    # (c) batch invariance of y and dx, every site (worst over sites).
+    names = [n for n in ("native_train", "row_tree", "k31_fp32e", "k31_rtw")]
+    groups = ("y", "dx")
+    width = 0.8 / len(names)
+    for k, n in enumerate(names):
+        vals, ulps = [], []
+        for g in groups:
+            key = "batch_invariance" if g == "y" else "dx_batch_invariance"
+            st = [e[s][key][n] for s in sites if n in e[s].get(key, {})]
+            vals.append(max((x["row_pct"] for x in st), default=0.0))
+            ulps.append(max((x["max_ulp"] for x in st), default=0))
+        xs = [j + (k - (len(names) - 1) / 2) * width for j in range(len(groups))]
+        a3.bar(xs, [v if v else 1e-3 for v in vals], width, color=COLORS[n], label=LABELS[n])
+        for x, v, u in zip(xs, vals, ulps, strict=True):
+            a3.text(
+                x,
+                (v if v else 1e-3) * 1.15,
+                "0" if not u else f"{v:.2f}%\n{u} ulp",
+                ha="center",
+                va="bottom",
+                fontsize=7,
+            )
+    a3.set_yscale("log")
+    a3.set_ylim(5e-4, 20)
+    a3.set_xticks(range(len(groups)), ["forward y", "backward dx"])
+    a3.set_ylabel("rows differing, decode vs prefill (%; worst site)")
+    a3.set_title("(c) batch invariance (1 row at a time vs full batch)", fontsize=10)
+    a3.legend(fontsize=7, loc="upper left")
+
+    # (d) ulp distance histogram, trainer vs rollout, all sites pooled.
+    hist = [sum(e[s]["ulp_hist"]["native"][b] for s in sites) for b in range(ULP_BINS)]
+    strict_hist = [sum(e[s]["ulp_hist"]["k31_fp32e"][b] for s in sites) for b in range(ULP_BINS)]
+    bx = range(ULP_BINS)
+    a4.bar(
+        [b - 0.2 for b in bx],
+        [h if h else 0.5 for h in hist],
+        0.4,
+        color=COLORS["native_train"],
+        label="native trainer vs rollout",
+    )
+    a4.bar(
+        [b + 0.2 for b in bx],
+        [h if h else 0.5 for h in strict_hist],
+        0.4,
+        color=COLORS["k31_fp32e"],
+        label="k31 trainer vs rollout",
+    )
+    for b in bx:
+        for off, h in ((-0.2, hist[b]), (0.2, strict_hist[b])):
+            if not h:
+                a4.text(b + off, 0.6, "0", ha="center", va="bottom", fontsize=7)
+    a4.set_yscale("log")
+    a4.set_xticks(list(bx), [str(b) for b in range(ULP_BINS - 1)] + [f">={ULP_BINS - 1}"])
+    a4.set_xlabel("BF16 ulp distance")
+    a4.set_ylabel("output elements (all sites)")
+    a4.set_title("(d) ulp distance, trainer vs rollout", fontsize=10)
+    a4.legend(fontsize=7)
+
+    fig.suptitle(
+        f"K3.1 RMSNorm consistency ({abl.get('device', '')}, {abl.get('rows', '')} rows per site)."
+        " Bars annotated 0 are exactly zero, drawn at the plotting floor.",
+        fontsize=10,
+    )
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_accuracy(abl, path, plt):
+    sites = list(abl["sites"])
+    fig, axes = plt.subplots(1, len(sites), figsize=(4.2 * len(sites), 4), sharey=True)
+    qs = ("y", "dx", "dw")
+    width = 0.8 / len(GRAD_ARMS)
+    for ax, site in zip(axes, sites, strict=True):
+        acc = abl["sites"][site]["rel_l2_vs_fp64"]
+        for k, a in enumerate(GRAD_ARMS):
+            xs = [j + (k - (len(GRAD_ARMS) - 1) / 2) * width for j in range(len(qs))]
+            ax.bar(xs, [acc[a][q] for q in qs], width, color=COLORS[a], label=LABELS[a])
+        ax.set_yscale("log")
+        ax.set_xticks(range(len(qs)), ["out", "dx", "dW"])
+        ax.set_title(SHORT.get(site, site), fontsize=10)
+    axes[0].set_ylabel("relative L2 error vs FP64")
+    axes[0].legend(fontsize=7)
+    fig.suptitle(f"K3.1 RMSNorm accuracy, BF16 inputs ({abl.get('device', '')})", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+# FLOPs and compulsory HBM bytes per element: forward reads x, writes y (x*x, +, *rstd, *w);
+# forward + dx also reads dy and writes dx (dy*w, x*rstd, g*xh, +, xh*c, -, *rstd).
+ROOF_MODES = {"fwd": (4.0, 4.0), "fwd_dx": (11.0, 8.0)}
+ROOF_ARMS = (("native_train", "o"), ("row_tree", "s"), ("k31_fp32e", "D"))
+SITE_COLORS = ("#0072b2", "#e69f00", "#009e73", "#cc79a7")
+
+
+def roofline_points(perf):
+    t_max = max(r["tokens"] for r in perf["norm"])
+    pts = []
+    for r in perf["norm"]:
+        if r["tokens"] != t_max:
+            continue
+        elems = r["tokens"] * r["hidden"]
+        for mode, (flop, byte) in ROOF_MODES.items():
+            for arm, _ in ROOF_ARMS:
+                ms = r.get(f"{arm}_{mode}_ms")
+                if ms is None:
+                    continue
+                ai = flop / byte
+                achieved = flop * elems / (ms * 1e-3)
+                roof = perf["copy_gbs"] * 1e9 * ai
+                pts.append(
+                    {
+                        "site": r["site"],
+                        "mode": mode,
+                        "arm": arm,
+                        "tokens": t_max,
+                        "ai": ai,
+                        "flops": achieved,
+                        "pct_roof": 100.0 * achieved / roof,
+                    }
+                )
+    return pts
+
+
+def plot_roofline(perf, path, plt, device=""):
+    """Left: classic roofline at the true intensities. Right: share of the roof per point."""
+    pts = roofline_points(perf)
+    sites = list(dict.fromkeys(p["site"] for p in pts))
+    arms = [a for a, _ in ROOF_ARMS]
+    bw = perf["copy_gbs"] * 1e9
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(14, 5.2), gridspec_kw={"width_ratios": [1, 1.25]})
+    ais = [0.3, 5.0]
+    a1.plot(ais, [bw * a for a in ais], "--", color="gray")
+    for p in pts:
+        a1.scatter(
+            p["ai"],
+            p["flops"],
+            marker=dict(ROOF_ARMS)[p["arm"]],
+            facecolors=SITE_COLORS[sites.index(p["site"])] if p["mode"] == "fwd" else "none",
+            edgecolors=SITE_COLORS[sites.index(p["site"])],
+            s=55,
+            zorder=3,
+        )
+    a1.set_xscale("log")
+    a1.set_yscale("log")
+    a1.set_xlim(*ais)
+    a1.set_xticks([0.3, 0.5, 1.0, 1.375, 2.0, 4.0], ["0.3", "0.5", "1.0", "1.375", "2.0", "4.0"])
+    a1.xaxis.set_minor_formatter(plt.NullFormatter())
+    a1.grid(True, which="both", alpha=0.3)
+    a1.set_xlabel("arithmetic intensity (FLOP / byte of compulsory HBM traffic)")
+    a1.set_ylabel("achieved FLOP/s")
+    a1.set_title(
+        f"roofline, T = {pts[0]['tokens']} (filled: forward at 1.0; open: forward + dx at 1.375)",
+        fontsize=9,
+    )
+    handles = [plt.Line2D([], [], ls="--", color="gray", label="measured copy roof")]
+    handles += [
+        plt.Line2D([], [], ls="", marker=m, color="black", label=LABELS[a]) for a, m in ROOF_ARMS
     ]
-    _bars(a2, sites, arms2, 0.3, 2)
-    a2.set_ylabel("rows differing (%)")
-    a2.set_title("Decode (1 row) vs prefill (all rows), same tokens", fontsize=10)
-    fig.suptitle(f"K3.1 RMSNorm consistency ({abl.get('device', '')})", fontsize=11)
+    handles += [
+        plt.Line2D([], [], ls="", marker="o", color=SITE_COLORS[i], label=SHORT.get(s, s))
+        for i, s in enumerate(sites)
+    ]
+    a1.legend(handles=handles, fontsize=7, loc="lower right")
+
+    groups = [(s, m) for s in sites for m in ROOF_MODES]
+    width = 0.8 / len(arms)
+    for k, a in enumerate(arms):
+        xs = [j + (k - (len(arms) - 1) / 2) * width for j in range(len(groups))]
+        vals = []
+        for s, m in groups:
+            hit = [p for p in pts if p["site"] == s and p["mode"] == m and p["arm"] == a]
+            vals.append(hit[0]["pct_roof"] if hit else 0.0)
+        a2.bar(xs, vals, width, color=COLORS[a], label=LABELS[a])
+        for x, v in zip(xs, vals, strict=True):
+            a2.text(x, v + 1.5, f"{v:.0f}", ha="center", fontsize=6.5)
+    a2.axhline(100, color="gray", ls="--", lw=1)
+    a2.set_xticks(
+        range(len(groups)),
+        [f"{SHORT.get(s, s)}\n{'fwd' if m == 'fwd' else 'fwd+dx'}" for s, m in groups],
+        fontsize=7,
+    )
+    a2.set_ylim(0, 112)
+    a2.set_ylabel("% of the measured copy roof")
+    a2.set_title("share of the roof per point", fontsize=9)
+    a2.legend(fontsize=7, loc="upper right", ncol=3)
+    fig.suptitle(
+        f"K3.1 RMSNorm roofline ({device}); memory-bound at about 1 FLOP/byte, "
+        "the compute roof is far above the plot",
+        fontsize=10,
+    )
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_ablation(abl, path, plt):
+    sites = list(abl["sites"])
+    keys = ("A1_cast_order", "A2_torch_mean_statistic", "A3_mla_eps_rms0.03", "A4_profile_mismatch")
+    labels = (
+        "A1 cast order",
+        "A2 torch.mean statistic",
+        "A3 MLA eps (RMS 0.03)",
+        "A4 row-tree vs k31",
+    )
+    fig, ax = plt.subplots(figsize=(11, 4.4))
+    width = 0.8 / len(sites)
+    for k, s in enumerate(sites):
+        ab = abl["sites"][s]["ablations"]
+        xs = [j + (k - (len(sites) - 1) / 2) * width for j in range(len(keys))]
+        vals = [ab[key]["row_pct"] if key in ab else 0.0 for key in keys]
+        ax.bar(
+            xs, [v if v else 1e-2 for v in vals], width, color=SITE_COLORS[k], label=SHORT.get(s, s)
+        )
+        for x, v, key in zip(xs, vals, keys, strict=True):
+            if key not in ab:
+                ax.text(x, 1.2e-2, "n/a", ha="center", fontsize=6.5)
+            else:
+                ax.text(x, v * 1.1, f"{ab[key]['max_ulp']} ulp", ha="center", fontsize=6.5)
+    a5 = abl.get("A5_embedding_pad_row", {})
+    ax.set_yscale("log")
+    ax.set_ylim(8e-3, 300)
+    ax.set_xticks(range(len(keys)), labels)
+    ax.set_ylabel("rows differing from the strict trainer (%)")
+    ax.set_title(
+        "Ablations: one factor changed in the rollout, strict k31 fp32_epilogue trainer "
+        f"(A5 embedding pad row: {a5.get('rows_differing', '?')} dW row differs)",
+        fontsize=10,
+    )
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+def plot_embedding(perf, path, plt, device=""):
+    rows = perf["embedding"]
+    ts = [r["tokens"] for r in rows]
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 4.4))
+    a1.plot(
+        ts,
+        [r["fold_dw_ms"] for r in rows],
+        "o-",
+        color=COLORS["k31_fp32e"],
+        label="fold kernel (this PR)",
+    )
+    ref = [(r["tokens"], r["reference_dw_ms"]) for r in rows if "reference_dw_ms" in r]
+    a1.plot(
+        [t for t, _ in ref],
+        [m for _, m in ref],
+        "s-",
+        color=COLORS["native_train"],
+        label="existing reference reducer",
+    )
+    for r in rows:
+        if "reference_dw_ms" not in r:
+            a1.annotate(
+                f"reference: needs {r['reference_dw_est_gb']:.0f} GB",
+                (r["tokens"], r["fold_dw_ms"]),
+                xytext=(-120, 40),
+                textcoords="offset points",
+                fontsize=8,
+                arrowprops={"arrowstyle": "->", "color": "gray"},
+            )
+    a1.set_xscale("log")
+    a1.set_yscale("log")
+    a1.set_xlabel("tokens (Zipf 1.1 ids)")
+    a1.set_ylabel("embedding dW, ms (median)")
+    a1.set_title("dW time, K3.1 table [163840, 7168]", fontsize=10)
+    a1.legend(fontsize=8)
+    a2.plot(
+        ts,
+        [r["reference_dw_est_gb"] for r in rows],
+        "s-",
+        color=COLORS["native_train"],
+        label="reference: padded FP32 buffer + FP32 table",
+    )
+    a2.plot(
+        ts,
+        [163840 * 7168 * 2 / 1e9] * len(ts),
+        "o-",
+        color=COLORS["k31_fp32e"],
+        label="fold: BF16 output table only",
+    )
+    a2.axhline(80, color="gray", ls=":", label="80 GB (one H100)")
+    a2.set_xscale("log")
+    a2.set_yscale("log")
+    a2.set_xlabel("tokens (Zipf 1.1 ids)")
+    a2.set_ylabel("dW working memory, GB")
+    a2.set_title("dW memory", fontsize=10)
+    a2.legend(fontsize=8)
+    fig.suptitle(f"K3.1 embedding weight gradient ({device})", fontsize=11)
     fig.tight_layout()
     fig.savefig(path, dpi=150)
     plt.close(fig)
@@ -660,11 +1075,17 @@ def plot_all(abl, perf, out):
     plt = _pyplot()
     if plt is None:
         return
+    device = (abl or {}).get("device", "")
     if abl:
         plot_consistency(abl, out / "embedding-norm-consistency.png", plt)
         plot_eps(abl, out / "embedding-norm-eps.png", plt)
+        plot_ablation(abl, out / "embedding-norm-ablation.png", plt)
+        if "rel_l2_vs_fp64" in next(iter(abl["sites"].values())):
+            plot_accuracy(abl, out / "embedding-norm-accuracy.png", plt)
     if perf:
-        plot_perf(perf, out / "embedding-norm-perf.png", plt, (abl or {}).get("device", ""))
+        plot_perf(perf, out / "embedding-norm-perf.png", plt, device)
+        plot_roofline(perf, out / "embedding-norm-roofline.png", plt, device)
+        plot_embedding(perf, out / "embedding-norm-embedding-dw.png", plt, device)
 
 
 def main():
