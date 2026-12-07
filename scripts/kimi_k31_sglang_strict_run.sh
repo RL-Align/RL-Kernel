@@ -15,7 +15,7 @@
 # into $RUN/gates.json.
 #
 # SKIP_BUILD=1 reuses an existing build; KEEP_CAPTURES=1 keeps the capture files
-# (tens of GB) after the recompute.
+# (tens of GB) after the recompute; SGLANG_EXTRA appends SGLang flags to every server.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 : "${RUN:?set RUN to an output directory}"
@@ -60,8 +60,12 @@ MODEL=$RUN/model-${LAYERS}l
 probe() {  # name mode [probe flags...]
   local name=$1 mode=$2; shift 2
   echo "=== probe $name ($(date +%T))"
+  # SGLANG_EXTRA: extra SGLang flags for every server (e.g. "--mem-fraction-static 0.62"
+  # on 80 GB cards); they come last, so they override the probe's defaults
+  # shellcheck disable=SC2086
   "$PY" scripts/kimi_k31_sglang_strict_check.py probe --model "$MODEL" --mode "$mode" \
     --tp "$TP" --layers "$LAYERS" --port "$PORT" --out "$RUN/probe-$name.json" --log "$RUN/server-$name.log" "$@" \
+    ${SGLANG_EXTRA:+-- $SGLANG_EXTRA} \
     || echo "probe $name failed rc=$?"
   PORT=$((PORT + 1))
 }
