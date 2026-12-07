@@ -222,6 +222,17 @@ def test_each_step_gets_its_own_vllm_compile_cache(tmp_path):
     assert base["VLLM_CACHE_ROOT"] == "/home/shared"
 
 
+def test_only_rollout_steps_turn_off_the_static_launcher_and_aot_compile(tmp_path):
+    base = {"PATH": "/bin"}
+    for step in ("rollout-primary", "rollout-repeat"):
+        env = gap.step_environment(base, tmp_path, step, "gsm8k")
+        assert env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] == "0"
+        assert env["VLLM_USE_AOT_COMPILE"] == "0"
+    env = gap.step_environment(base, tmp_path, "replay-native", "gsm8k")
+    assert "TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER" not in env
+    assert "VLLM_USE_AOT_COMPILE" not in env
+
+
 def test_vllm_cache_option_is_optional():
     assert gap.parse_args(["--run", "r", "--out", "o"]).vllm_cache is None
     args = gap.parse_args(["--run", "r", "--out", "o", "--vllm-cache", "/tmp/x"])
