@@ -650,6 +650,27 @@ def dsv4_mhc_head_backward(
     norm_eps: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
+def k31_moonvit_patchify(
+    pix: torch.Tensor, lut: torch.Tensor, meta: torch.Tensor, total_rows: int
+) -> torch.Tensor: ...
+def k31_moonvit_pos_add(
+    x: torch.Tensor,
+    table: torch.Tensor,
+    time_w: torch.Tensor,
+    meta: torch.Tensor,
+    align_corners: bool,
+) -> torch.Tensor: ...
+def k31_moonvit_rope2d(
+    qkv: torch.Tensor,
+    cos_x: torch.Tensor,
+    sin_x: torch.Tensor,
+    cos_y: torch.Tensor,
+    sin_y: torch.Tensor,
+    meta: torch.Tensor,
+    heads: int,
+    head_dim: int,
+) -> torch.Tensor: ...
+def k31_moonvit_merge_pool(h: torch.Tensor, meta: torch.Tensor, total_out: int) -> torch.Tensor: ...
 def dsv41_mhc_pre(
     res: torch.Tensor,
     pmix: torch.Tensor,
