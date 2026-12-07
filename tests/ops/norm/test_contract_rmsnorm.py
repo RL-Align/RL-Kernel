@@ -357,6 +357,20 @@ def test_k31_kernel_within_one_ulp_of_row_tree(order):
 
 
 @needs_k31
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_k31_backward_rejects_cross_device_inputs():
+    from rl_engine.backends.extension import _C
+
+    x = torch.zeros(4, 512, dtype=torch.bfloat16, device="cuda:0")
+    w = torch.ones(512, dtype=torch.bfloat16, device="cuda:0")
+    _, rstd = _C.k31_rmsnorm_forward(x, w, 1e-6, False)
+    with pytest.raises(RuntimeError, match="device of x"):
+        _C.k31_rmsnorm_backward_dx(x.to("cuda:1"), x, w, rstd, False)
+    with pytest.raises(RuntimeError, match="device of x"):
+        _C.k31_rmsnorm_backward_dx(x, x, w, rstd.to("cuda:1"), False)
+
+
+@needs_k31
 @pytest.mark.parametrize("order", ORDERS)
 def test_k31_inference_fast_path_is_byte_equal(order):
     """No-grad (rollout) calls skip autograd but run the same kernel."""

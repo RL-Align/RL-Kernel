@@ -215,6 +215,22 @@ K31_EXCLUDED_NORM_SITES = MappingProxyType(
 )
 
 
+def _is_embedding_scaling(value) -> bool:
+    """True if a config value enables an embedding multiplier or normalisation.
+
+    Booleans are handled before the numeric test because ``True == 1`` in Python: a boolean
+    switch such as ``normalize_embedding: true`` must count as enabled, not as a unit scale.
+    """
+    if value is None or value is False:
+        return False
+    if isinstance(value, bool):
+        return True
+    try:
+        return float(value) != 1.0
+    except (TypeError, ValueError):
+        return True  # an unrecognised value is not qualified
+
+
 def _text_config(config: Mapping) -> Mapping:
     return config["text_config"] if "text_config" in config else config
 
@@ -231,7 +247,7 @@ def kimi_k31_embedding_norm_contract(
     tc = _text_config(config)
     if tc.get("tie_word_embeddings", config.get("tie_word_embeddings", False)):
         raise ValueError("tied embeddings are unqualified: K3.1 has an independent lm_head")
-    present = [k for k in _EMBEDDING_SCALE_KEYS if tc.get(k) not in (None, 1, 1.0, False)]
+    present = [k for k in _EMBEDDING_SCALE_KEYS if _is_embedding_scaling(tc.get(k))]
     if present:
         raise ValueError(f"embedding multiplier keys {present} are unqualified for K3.1")
     if "rms_norm_eps" not in tc:
