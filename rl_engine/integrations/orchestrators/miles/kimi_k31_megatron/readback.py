@@ -35,11 +35,24 @@ SCHEMA = "rlkernel.k31.miles_binding_readback.v1"
 TRAINER_UNBOUND = (
     "dsa_indexer_scores (miles lighting_indexer; item 15 #957 not bound)",
     "dsa_sparse_attention (miles sparse_attention; item 17 open, item 18 #971 bwd only)",
-    "kda_short_conv + gated output norm (fla causal_conv1d / FusedRMSNormGated)",
     "mla_projections + dense/lora GEMMs (TE / Megatron linear; items 09/25 not bound)",
     "moe_router + grouped experts (Megatron TopKRouter / TEGroupedMLP; items 20/22 not bound)",
     "entropy (miles compute_entropy_from_logits; metric only)",
 )
+
+#: Listed as unbound only when the contract leaves the group native (``ARITH=v1`` or an override).
+GROUP_UNBOUND = {
+    "kda_conv": "kda_short_conv (miles linear_attn.causal_short_conv -> fla causal_conv1d)",
+    "kda_norm": "kda_gated_output_norm (miles linear_attn.rms_norm_gated -> fla)",
+}
+
+
+def trainer_unbound(backends: dict[str, object]) -> list[str]:
+    """:data:`TRAINER_UNBOUND` plus every :data:`GROUP_UNBOUND` group this process leaves native."""
+    return list(TRAINER_UNBOUND) + [
+        text for op, text in GROUP_UNBOUND.items() if backends.get(op) == "native"
+    ]
+
 
 _FLUSH_SECONDS = 30.0
 
@@ -234,4 +247,12 @@ def summarize(records: list[Mapping[str, Any]]) -> dict[str, Any]:
     }
 
 
-__all__ = ["SCHEMA", "TRAINER_UNBOUND", "Readback", "load", "summarize"]
+__all__ = [
+    "GROUP_UNBOUND",
+    "SCHEMA",
+    "TRAINER_UNBOUND",
+    "Readback",
+    "load",
+    "summarize",
+    "trainer_unbound",
+]

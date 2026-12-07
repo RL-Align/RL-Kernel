@@ -15,7 +15,11 @@ from pathlib import Path
 import pytest
 
 from rl_engine.integrations.common import kimi_k31_strict_env as env
-from rl_engine.integrations.orchestrators.miles.kimi_k31_megatron import binding, readback
+from rl_engine.integrations.orchestrators.miles.kimi_k31_megatron import (
+    binding,
+    readback,
+    strict_ops,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -40,8 +44,19 @@ def test_defaults_are_native():
     assert not env.strict_enabled({})
     assert not env.requested({})
     names = env.backend_names({})
-    assert names["arith"] == "v1" and names["overrides"] == []
-    assert {op: names[op] for op in env.OP_GROUPS} == env.ARITH_BACKENDS["v1"]
+    assert names["arith"] == env.DEFAULT_ARITH == "v2" and names["overrides"] == []
+    assert {op: names[op] for op in env.OP_GROUPS} == env.ARITH_BACKENDS["v2"]
+
+
+def test_arith_v2_is_v1_plus_the_kda_conv_and_norm_groups():
+    v1, v2 = env.ARITH_BACKENDS["v1"], env.ARITH_BACKENDS["v2"]
+    assert env.OP_GROUPS[:6] == ("situ_glu", "attn_res", "kda", "dsa_topk", "rmsnorm", "logp")
+    assert {op: v1[op] for op in env.OP_GROUPS[:6]} == {op: v2[op] for op in env.OP_GROUPS[:6]}
+    assert v1["kda_conv"] == v1["kda_norm"] == "native"
+    assert v2["kda_conv"] == v2["kda_norm"] == "cuda"
+    assert env.PROFILES[("kda_conv", "cuda")] == "k31-kda-short-conv-v1"
+    assert env.PROFILES[("kda_norm", "cuda")] == "rmsnorm-gated-sigmoid-cuda-v1"
+    assert env.ARITH_PARAMS["v1"] == env.ARITH_PARAMS["v2"]
 
 
 def test_strict_switch_and_mode_agree():
@@ -86,7 +101,7 @@ def test_every_backend_of_the_contract_has_a_profile():
         assert env.ARITH_PARAMS[version]["logp_num_vocab_tiles"] > 0
         for op, name in backends.items():
             assert name in env.ALLOWED_BACKENDS[op]
-            assert (op, name) in env.PROFILES
+            assert name == "native" or (op, name) in env.PROFILES
 
 
 # ------------------------------------------------------------------ bootstrap
@@ -224,7 +239,12 @@ def test_strict_rebinds_every_kimi_seam(monkeypatch, fresh_state):
     )
     model = _fake(binding.MILES_K3_MODEL, situ_and_mul=lambda x: "native")
     layers = _fake(binding.MILES_K3_LAYERS, attn_res_aggregate=lambda *a: "native")
-    linear_attn = _fake(binding.MILES_LINEAR_ATTN, kda_recurrence=lambda *a, **k: "native")
+    linear_attn = _fake(
+        binding.MILES_LINEAR_ATTN,
+        kda_recurrence=lambda *a, **k: "native",
+        causal_short_conv=lambda *a, **k: "native",
+        rms_norm_gated=lambda *a, **k: "native",
+    )
     k31 = _fake(binding.MILES_K31_MODEL, get_dsa_topk_fn=lambda name: "native")
     for name, module in (
         (binding.MILES_OPS, ops),
@@ -239,6 +259,8 @@ def test_strict_rebinds_every_kimi_seam(monkeypatch, fresh_state):
     assert ops.attn_res_aggregate._rlk_strict == "cuda"
     assert layers.attn_res_aggregate._rlk_strict == "cuda"
     assert linear_attn.kda_recurrence._rlk_strict == "cuda"
+    for name in ("causal_short_conv", "rms_norm_gated"):  # generic seams: gated on K3.1
+        assert hasattr(getattr(linear_attn, name), binding._PATCHED)
     assert KimiRMSNorm.forward._rlk_strict == "canonical"
     assert k31.get_dsa_topk_fn("torch")._rlk_strict == "cuda"
     assert len(binding.state().installed) >= 6
@@ -261,6 +283,177 @@ def test_native_override_unbinds_one_group(monkeypatch, fresh_state):
     assert linear_attn.kda_recurrence() == "kda-native"
     snap = binding.state().readback.snapshot()
     assert snap["overrides"] == ["kda=native"] and not snap["fallback_free"]
+
+
+# ------------------------------------------------------------------ KDA short conv + gated norm
+def _kda_module():
+    def native(*a, **k):
+        raise AssertionError("native fla path called under strict")
+
+    return _fake(
+        binding.MILES_LINEAR_ATTN,
+        kda_recurrence=native,
+        causal_short_conv=native,
+        rms_norm_gated=native,
+    )
+
+
+def _mirror_conv(x, weight, cu):
+    """fla causal_conv1d + SiLU semantics per packed sequence, FP32, one cast."""
+    import torch
+
+    out = torch.empty_like(x)
+    k = weight.shape[1]
+    bounds = cu.tolist()
+    for a, b in zip(bounds, bounds[1:]):
+        seq = torch.nn.functional.pad(x[a:b].float().t(), (k - 1, 0))
+        acc = torch.nn.functional.conv1d(seq[None], weight.float()[:, None], groups=x.shape[1])[0]
+        out[a:b] = torch.nn.functional.silu(acc).t().to(x.dtype)
+    return out
+
+
+def _mirror_gated_norm(x, g, w, eps):
+    import torch
+
+    x32 = x.float()
+    y = x32 * torch.rsqrt(x32.square().mean(-1, keepdim=True) + eps) * w.float()
+    return (y * torch.sigmoid(g.float())).to(x.dtype)
+
+
+def test_strict_binds_kda_short_conv_and_gated_norm(monkeypatch, fresh_state):
+    """ARITH v2: Miles' causal_short_conv / rms_norm_gated run the strict ops (golden on CPU)."""
+    import torch
+
+    monkeypatch.setenv(env.STRICT, "1")
+    monkeypatch.setenv(env.backend_env_var("kda_conv"), "golden")
+    monkeypatch.setenv(env.backend_env_var("kda_norm"), "golden")
+    linear_attn = _kda_module()
+    binding.on_import(binding.MILES_LINEAR_ATTN, linear_attn)
+    binding.on_import(binding.MILES_K3_MODEL, _fake(binding.MILES_K3_MODEL, situ_and_mul=len))
+
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn(1, 21, 16, generator=gen).bfloat16().requires_grad_()
+    w = (torch.randn(16, 4, generator=gen) * 0.5).requires_grad_()  # FP32, as Miles trains it
+    cu = torch.tensor([0, 7, 21], dtype=torch.int32)
+    y = linear_attn.causal_short_conv(x, w, "silu", "mix", cu, None)
+    assert y.shape == x.shape and y.dtype == torch.bfloat16
+    ref = _mirror_conv(x.detach()[0], w.detach(), cu)
+    assert (y[0].float() - ref.float()).abs().max() < 2e-2
+    # each packed sequence alone gives the same bits (no leakage across cu_seqlens)
+    alone = linear_attn.causal_short_conv(
+        x.detach()[:, 7:], w.detach(), "silu", "mix", torch.tensor([0, 14], dtype=torch.int32)
+    )
+    assert torch.equal(alone, y.detach()[:, 7:])
+    # batch rows without cu_seqlens are independent sequences
+    rows = linear_attn.causal_short_conv(
+        x.detach()[:, :14].reshape(2, 7, 16), w.detach(), "silu", "mix"
+    )
+    assert torch.equal(rows[0], y.detach()[0, :7])
+    y.float().sum().backward()
+    assert x.grad is not None and w.grad is not None and w.grad.dtype == torch.float32
+
+    xn = torch.randn(12, 8, generator=gen).bfloat16().requires_grad_()
+    g = torch.randn(12, 8, generator=gen).bfloat16().requires_grad_()
+    wn = torch.randn(8, generator=gen).bfloat16().requires_grad_()
+    yn = linear_attn.rms_norm_gated(xn, g, wn, None, "sigmoid", eps=1e-5)
+    assert torch.equal(yn, _mirror_gated_norm(xn.detach(), g.detach(), wn.detach(), 1e-5))
+    assert torch.equal(
+        linear_attn.rms_norm_gated(
+            xn.detach()[3:5], g.detach()[3:5], wn.detach(), None, "sigmoid", eps=1e-5
+        ),
+        yn.detach()[3:5],
+    )
+    yn.float().sum().backward()
+    assert all(t.grad is not None and torch.isfinite(t.grad.float()).all() for t in (xn, g, wn))
+
+    snap = binding.state().readback.snapshot()
+    assert snap["ops"]["kda_conv"]["visits_by_backend"] == {"golden": 3}
+    assert snap["ops"]["kda_norm"]["visits_by_backend"] == {"golden": 2}
+    assert not any("kda_short_conv" in u or "gated_output_norm" in u for u in snap["unbound"])
+
+
+@pytest.mark.parametrize(
+    "name,args,kwargs,match",
+    [
+        ("causal_short_conv", ("x", "w", "silu", "mix", None, object()), {}, "context-parallel"),
+        ("causal_short_conv", ("x", "w", None, "mix"), {}, "SiLU only"),
+        ("causal_short_conv", ("x2", "w", "silu", "mix", "cu"), {}, "batch 1"),
+        ("rms_norm_gated", ("n", "g", "wn", "bias", "sigmoid"), {}, "no bias"),
+        ("rms_norm_gated", ("n", "g", "wn", None, "swish"), {}, "sigmoid gate"),
+        ("rms_norm_gated", ("n", "g", "wn", None, "sigmoid"), {"prenorm": True}, "prenorm"),
+    ],
+)
+def test_strict_kda_conv_and_norm_fail_closed(monkeypatch, fresh_state, name, args, kwargs, match):
+    """Negative control: an input the strict op has no contract for raises, never runs fla."""
+    import torch
+
+    monkeypatch.setenv(env.STRICT, "1")
+    monkeypatch.setenv(env.backend_env_var("kda_conv"), "golden")
+    monkeypatch.setenv(env.backend_env_var("kda_norm"), "golden")
+    linear_attn = _kda_module()
+    binding.on_import(binding.MILES_LINEAR_ATTN, linear_attn)
+    binding.on_import(binding.MILES_K3_MODEL, _fake(binding.MILES_K3_MODEL, situ_and_mul=len))
+    values = {
+        "x": torch.zeros(1, 4, 8, dtype=torch.bfloat16),
+        "x2": torch.zeros(2, 4, 8, dtype=torch.bfloat16),
+        "w": torch.zeros(8, 4),
+        "cu": torch.tensor([0, 4], dtype=torch.int32),
+        "n": torch.zeros(4, 8, dtype=torch.bfloat16),
+        "g": torch.zeros(4, 8, dtype=torch.bfloat16),
+        "wn": torch.ones(8, dtype=torch.bfloat16),
+        "bias": torch.zeros(8, dtype=torch.bfloat16),
+    }
+    call = [values.get(a, a) if isinstance(a, str) else a for a in args]
+    with pytest.raises(strict_ops.StrictBindingError, match=match):
+        getattr(linear_attn, name)(*call, **kwargs)
+
+
+def test_kda_conv_and_norm_stay_native_for_non_k31_models(monkeypatch, fresh_state):
+    """Miles' GDN layers share these functions: without a K3/K3.1 module they stay fla."""
+    monkeypatch.setenv(env.STRICT, "1")
+    linear_attn = _fake(
+        binding.MILES_LINEAR_ATTN,
+        kda_recurrence=lambda *a, **k: "kda",
+        causal_short_conv=lambda *a, **k: "fla-conv",
+        rms_norm_gated=lambda *a, **k: "fla-norm",
+    )
+    binding.on_import(binding.MILES_LINEAR_ATTN, linear_attn)
+    assert not binding.k31_active()
+    assert linear_attn.causal_short_conv(1) == "fla-conv"
+    assert linear_attn.rms_norm_gated(1) == "fla-norm"
+    snap = binding.state().readback.snapshot()
+    assert snap["ops"]["kda_conv"]["visits_by_backend"] == {}
+
+
+def test_arith_v1_leaves_kda_conv_and_norm_native_and_listed(monkeypatch, fresh_state):
+    monkeypatch.setenv(env.STRICT, "1")
+    monkeypatch.setenv(env.ARITH, "v1")
+    linear_attn = _fake(
+        binding.MILES_LINEAR_ATTN,
+        kda_recurrence=lambda *a, **k: "kda",
+        causal_short_conv=lambda *a, **k: "fla-conv",
+        rms_norm_gated=lambda *a, **k: "fla-norm",
+    )
+    binding.on_import(binding.MILES_K3_MODEL, _fake(binding.MILES_K3_MODEL, situ_and_mul=len))
+    binding.on_import(binding.MILES_LINEAR_ATTN, linear_attn)
+    assert linear_attn.causal_short_conv(1) == "fla-conv"
+    assert linear_attn.rms_norm_gated(1) == "fla-norm"
+    snap = binding.state().readback.snapshot()
+    assert snap["arith"] == "v1"
+    assert snap["ops"]["kda_conv"]["visits_by_backend"] == {"native": 1}
+    assert snap["ops"]["kda_norm"]["visits_by_backend"] == {"native": 1}
+    assert [u for u in snap["unbound"] if u in readback.GROUP_UNBOUND.values()] == list(
+        readback.GROUP_UNBOUND.values()
+    )
+
+
+def test_every_kda_path_is_in_the_hook_target():
+    assert set(binding.KDA_PATHS) <= set(binding.TARGETS)
+    assert set(binding.KDA_PATHS[binding.MILES_LINEAR_ATTN]) == {
+        "kda_recurrence",
+        "causal_short_conv",
+        "rms_norm_gated",
+    }
 
 
 # ------------------------------------------------------------------ logp per loss type
@@ -403,7 +596,8 @@ def test_readback_gate(tmp_path):
     rb = _rb(tmp_path)
     for op in env.OP_GROUPS:
         assert not rb.snapshot()["fallback_free"]
-        rb.visit(op, env.ARITH_BACKENDS["v1"][op], env.PROFILES[(op, env.ARITH_BACKENDS["v1"][op])])
+        backend = env.ARITH_BACKENDS[env.DEFAULT_ARITH][op]
+        rb.visit(op, backend, env.PROFILES[(op, backend)])
     snap = rb.snapshot()
     assert snap["complete"] and snap["fallback_free"]
     assert snap["unbound"] == []
@@ -414,7 +608,7 @@ def test_readback_gate(tmp_path):
 def test_readback_files_round_trip(tmp_path):
     rb = _rb(tmp_path)
     for op in env.OP_GROUPS:
-        rb.visit(op, env.ARITH_BACKENDS["v1"][op])
+        rb.visit(op, env.ARITH_BACKENDS[env.DEFAULT_ARITH][op])
     path = rb.flush()
     assert path is not None and path.name.startswith("trainer-r")
     other = readback.Readback(
