@@ -32,8 +32,14 @@ class BoundaryMeta:
 class BoundaryStore:
     """Token-indexed capture of op-boundary tensors for one run."""
 
-    def __init__(self, total: int, device: str = "cuda", role: str = "train"):
+    def __init__(
+        self, total: int, device: str = "cuda", role: str = "train", offload: bool = False
+    ):
         self.total, self.device, self.role = int(total), device, role
+        #: keep the boundary tensors in host memory and only the row fingerprints on the device
+        #: (a 13-layer store is ~30 GB). The fingerprint of a row is a pure function of the row,
+        #: so fingerprinting at ``put`` time equals fingerprinting the filled buffer.
+        self.offload = bool(offload)
         self.order: List[Key] = []
         self.buf: Dict[Key, torch.Tensor] = {}
         self.filled: Dict[Key, torch.Tensor] = {}
@@ -53,14 +59,36 @@ class BoundaryStore:
         t = t.detach()
         if key not in self.buf:
             self.buf[key] = torch.zeros(
-                (self.total,) + tuple(t.shape[1:]), dtype=t.dtype, device=self.device
+                (self.total,) + tuple(t.shape[1:]),
+                dtype=t.dtype,
+                device="cpu" if self.offload else self.device,
             )
             self.filled[key] = torch.zeros(self.total, dtype=torch.bool, device=self.device)
             self.order.append(key)
             self.meta[key] = meta or BoundaryMeta("unspecified", "unspecified")
+        if self.offload:
+            fp = k31_row_fingerprint(t.contiguous(), allow_fallback=False)
+            if key not in self._fp:
+                self._fp[key] = torch.zeros(self.total, dtype=fp.dtype, device=self.device)
+            self._fp[key][pos] = fp
+            self.buf[key][pos.cpu()] = t.cpu()
+            self.filled[key][pos] = True
+            return
         self.buf[key][pos] = t
         self.filled[key][pos] = True
         self._fp.pop(key, None)
+
+    def rows(self, key: Key, mask: torch.Tensor) -> torch.Tensor:
+        """Boundary rows selected by a device bool mask, returned on the store device."""
+        if self.offload:
+            return self.buf[key][mask.cpu()].to(self.device)
+        return self.buf[key][mask]
+
+    def full(self, key: Key) -> torch.Tensor:
+        return self.buf[key].to(self.device)
+
+    def row(self, key: Key, row: int) -> torch.Tensor:
+        return self.buf[key][row].to(self.device)
 
     def fingerprints(self, key: Key) -> torch.Tensor:
         if key not in self._fp:
@@ -156,7 +184,7 @@ def compare_stores(
         if n_bad == 0:
             rep.identical += 1
             continue
-        ta, tb = a.buf[key][bad], b.buf[key][bad]
+        ta, tb = a.rows(key, bad), b.rows(key, bad)
         diff = (ta.float() - tb.float()).abs()
         max_abs = float(torch.nan_to_num(diff, nan=float("inf")).max())
         scale = float(tb.float().abs().max())
@@ -172,7 +200,7 @@ def compare_stores(
         rep.growth.append(entry)
         if rep.first is None:
             row = int(torch.nonzero(bad, as_tuple=False)[0])
-            ra, rb = a.buf[key][row], b.buf[key][row]
+            ra, rb = a.row(key, row), b.row(key, row)
             ne = (_bits(ra) != _bits(rb)).reshape(-1)
             flat = int(torch.nonzero(ne, as_tuple=False)[0])
             elem = tuple(int(i) for i in torch.unravel_index(torch.tensor(flat), ra.shape))
@@ -215,7 +243,7 @@ def emit_trace(
             continue
         layer, group, name = key
         meta = store.meta[key]
-        t = store.buf[key]
+        t = store.full(key)
         if name == "dsa_topk":
             tracer.record_dsa_topk(
                 layer_idx=layer,
@@ -229,7 +257,7 @@ def emit_trace(
             tracer.record_moe_routing(
                 layer_idx=layer,
                 expert_ids=t,
-                expert_weights=store.buf[wkey],
+                expert_weights=store.full(wkey),
                 impl_id=meta.impl_id,
                 numeric_profile=meta.profile,
             )

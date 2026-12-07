@@ -65,6 +65,9 @@ class Matrix:
         chunk: int = 512,
         decode_tokens: int = 16,
         log: Callable[[str], None] = lambda s: None,
+        ablations: Optional[dict] = None,
+        expected: Optional[dict] = None,
+        chain_kwargs: Optional[dict] = None,
     ):
         self.w, self.fx, self.chunk, self.decode_tokens, self.log = (
             weights,
@@ -73,18 +76,21 @@ class Matrix:
             decode_tokens,
             log,
         )
-        self.strict = K31Chain(weights, StrictOps())
+        self.ablations = ABLATIONS if ablations is None else ablations
+        self.expected = EXPECTED_FIRST_DRIFT if expected is None else expected
+        self.chain_kwargs = dict(chain_kwargs or {})
+        self.strict = K31Chain(weights, StrictOps(), **self.chain_kwargs)
         self.dev = weights.device
         self.base_train: Optional[RunResult] = None
         self.base_roll: Optional[RunResult] = None
         self.rows: Dict[str, dict] = {}
 
     # --------------------------------------------------------------------------- baselines
-    def baselines(self) -> None:
+    def baselines(self, rollout: bool = True) -> None:
         if self.base_train is None:
             self.base_train = self.strict.run_train(self.fx)
             self.log(f"train baseline {self.base_train.seconds:.2f}s")
-        if self.base_roll is None:
+        if rollout and self.base_roll is None:
             self.base_roll = self.strict.run_rollout(
                 self.fx, chunk=self.chunk, decode_tokens=self.decode_tokens
             )
@@ -171,21 +177,25 @@ class Matrix:
         """B0-B2: grad of the selected-token logp sum w.r.t. every layer input and hidden state."""
         fx = self.fx
         base, gbase = self.strict.run_train_backward(fx)
+        base.store = None  # only logp and the gradients are compared; free the 30 GB forward store
         out = {"B2_run_to_run": None, "B0_composition": {}, "B1_reorder": None}
         self.log(f"backward baseline {base.seconds:.2f}s")
         r, g = self.strict.run_train_backward(fx)
+        r.store = None
         out["B2_run_to_run"] = _summary(
             compare_stores(g, gbase, fx.cu), _logp_equal(r.logp, base.logp)
         )
         del r, g
         for name, reqs in (("alone_req1", [1]), ("subset_req0_req2", [0, 2])):
             r, g = self.strict.run_train_backward(fx, order=reqs)
+            r.store = None
             mask = _row_mask(fx, reqs, self.dev)
             out["B0_composition"][name] = _summary(
                 compare_stores(g, gbase, fx.cu, mask), _logp_equal(r.logp, base.logp, mask)
             )
             del r, g
         r, g = self.strict.run_train_backward(fx, order=[2, 0, 1])
+        r.store = None
         out["B1_reorder"] = _summary(
             compare_stores(g, gbase, fx.cu), _logp_equal(r.logp, base.logp)
         )
@@ -205,15 +215,21 @@ class Matrix:
     def ablation(self, key: str) -> dict:
         """Run one ablation row; the ablated operator replaces the strict one in the ROLLOUT run
         (A3 changes both sides: native GEMM in train and rollout)."""
-        self.baselines()
-        ops = ABLATIONS[key]()
-        chain = K31Chain(self.w, ops)
+        self.baselines(rollout=False)
+        ops = self.ablations[key]()
+        chain = K31Chain(self.w, ops, **self.chain_kwargs)
         if ops.rollout_only:
             roll = chain.run_rollout(self.fx, chunk=self.chunk, decode_tokens=self.decode_tokens)
             rep = compare_stores(self.base_train.store, roll.store, self.fx.cu)
             lp_eq = _logp_equal(self.base_train.logp, roll.logp)
             ref = "strict train vs ablated rollout"
         else:
+            # host RAM: the ablated train + rollout stores plus both strict baselines do not
+            # fit on a 13-layer chain; the strict rollout baseline is deterministic and recomputed
+            # lazily by baselines() when a later row needs it.
+            if self.strict.offload:
+                self.base_roll = None
+                gc.collect()
             train = chain.run_train(self.fx)
             roll = chain.run_rollout(self.fx, chunk=self.chunk, decode_tokens=self.decode_tokens)
             rep = compare_stores(train.store, roll.store, self.fx.cu)
@@ -223,7 +239,10 @@ class Matrix:
         row = _summary(rep, lp_eq)
         row["comparison"] = ref
         row["detected"] = not row["bitwise_zero"]
-        lay, ops_ok = EXPECTED_FIRST_DRIFT[key]
+        a_keys, b_keys = set(self.base_train.store.order), set(roll.store.order)
+        row["boundaries_only_in_strict"] = sorted(str(k) for k in a_keys - b_keys)
+        row["boundaries_only_in_ablated"] = sorted(str(k) for k in b_keys - a_keys)
+        lay, ops_ok = self.expected[key]
         f = rep.first
         row["expected_first_drift"] = {"layer": lay, "ops": sorted(ops_ok)}
         row["first_drift_correct"] = bool(f is not None and f.layer == lay and f.name in ops_ok)
@@ -239,8 +258,8 @@ class Matrix:
 
     def hf_reference(self) -> dict:
         """Strict train chain vs the HF-transcription reference chain (different contracts)."""
-        self.baselines()
-        ref = K31Chain(self.w, HFOps()).run_train(self.fx)
+        self.baselines(rollout=False)
+        ref = K31Chain(self.w, HFOps(), **self.chain_kwargs).run_train(self.fx)
         rep = compare_stores(self.base_train.store, ref.store, self.fx.cu)
         d = rep.to_dict()
         diff = (self.base_train.logp - ref.logp).abs()

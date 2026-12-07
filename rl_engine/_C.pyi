@@ -534,6 +534,9 @@ def dsv4_q_norm_rope_kv_insert(
 def dsv4_inv_rope_fp8(
     o: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, groups: int
 ) -> list[torch.Tensor]: ...
+def k31_attn_res_history_commit(
+    hist: torch.Tensor | None, prefix: torch.Tensor, out: torch.Tensor
+) -> None: ...
 def dsv4_ds_mla_gather(
     cache: torch.Tensor, block_size: int, slots: torch.Tensor, out: torch.Tensor
 ) -> None: ...
