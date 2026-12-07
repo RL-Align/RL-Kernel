@@ -263,6 +263,7 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
             # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
+            cuda_sources.append("csrc/cuda/indexer/dsa_indexer_scores.cu")
             # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
             cuda_sources.append("csrc/cuda/norm/attn_res.cu")
             # DSv4 KV compressor (indexer entries).
@@ -271,6 +272,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/dsv4_qo.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_cache.cu")
             cuda_sources.append("csrc/cuda/attention/dsv4_attn_bwd.cu")
+            # Kimi-K3.1 hybrid state cache (69 KDA + 24 Gated DSA, RFC #924 item 19).
+            cuda_sources.append("csrc/cuda/attention/k31_hybrid_cache.cu")
             # DSv4 manifold hyper-connections (dsv4-mhc-v1).
             cuda_sources.append("csrc/cuda/mhc/dsv4_mhc.cu")
             # DSv4.1 Engram gate (dsv41-engram-v1).
@@ -291,6 +294,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/utils/k31_fixture_synth.cu")
             # Kimi-K3.1 strict KDA recurrence (kda-recurrent-cuda-v1).
             cuda_sources.append("csrc/cuda/linear_attn/kda_recurrent.cu")
+            # Kimi-K3.1 operator trace deterministic GPU row fingerprint (RFC #924 item 06).
+            cuda_sources.append("csrc/cuda/utils/k31_row_fingerprint.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
