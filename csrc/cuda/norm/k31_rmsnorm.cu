@@ -192,17 +192,26 @@ __global__ void __launch_bounds__(kBlock)
     embedding_dw_fold_kernel(const __nv_bfloat16* __restrict__ grad,
                              const int64_t* __restrict__ order, const int64_t* __restrict__ starts,
                              const int64_t* __restrict__ counts, const int64_t* __restrict__ ids,
-                             __nv_bfloat16* __restrict__ out, int64_t hidden) {
+                             __nv_bfloat16* __restrict__ out, int64_t hidden, int64_t tokens,
+                             int64_t order_len, int64_t vocab) {
   const int64_t u = blockIdx.x;
   const int64_t col = static_cast<int64_t>(blockIdx.y) * kBlock + threadIdx.x;
   if (col >= hidden) return;
+  // Defensive bounds: the Python caller validates ids and builds starts/counts/order itself,
+  // but the binding is exported, so a malformed group writes nothing instead of reading or
+  // writing out of bounds.
   const int64_t s = starts[u];
   const int64_t n = counts[u];
-  float acc = __bfloat162float(grad[order[s] * hidden + col]);
-  for (int64_t i = 1; i < n; ++i) {
-    acc = __fadd_rn(acc, __bfloat162float(grad[order[s + i] * hidden + col]));
+  const int64_t id = ids[u];
+  if (n <= 0 || s < 0 || s > order_len - n || id < 0 || id >= vocab) return;
+  float acc = 0.0f;
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t pos = order[s + i];
+    if (pos < 0 || pos >= tokens) return;
+    const float v = __bfloat162float(grad[pos * hidden + col]);
+    acc = i == 0 ? v : __fadd_rn(acc, v);  // start from the first value, as the reference does
   }
-  out[ids[u] * hidden + col] = __float2bfloat16_rn(acc);
+  out[id * hidden + col] = __float2bfloat16_rn(acc);
 }
 
 void check_bf16(const torch::Tensor& t, const char* name) {
@@ -337,6 +346,7 @@ void k31_embedding_dw_fold_cuda(torch::Tensor grad, torch::Tensor order, torch::
   embedding_dw_fold_kernel<<<grid, kBlock, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const __nv_bfloat16*>(grad.data_ptr()), order.data_ptr<int64_t>(),
       starts.data_ptr<int64_t>(), counts.data_ptr<int64_t>(), ids.data_ptr<int64_t>(),
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), hidden);
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), hidden, grad.size(0), order.size(0),
+      out.size(0));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
