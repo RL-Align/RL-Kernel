@@ -149,13 +149,28 @@ def ref64(x, w, eps):
     )
 
 
-def bench_ms(fn, iters=50, warmup=10):
+_L2_FLUSH = None
+
+
+def _flush_l2():
+    """Overwrite a buffer twice the L2 size so timed inputs start cold in HBM."""
+    global _L2_FLUSH
+    if _L2_FLUSH is None:
+        l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0) or (128 << 20)
+        _L2_FLUSH = torch.empty(2 * l2 // 4, dtype=torch.int32, device=DEV)
+    _L2_FLUSH.zero_()
+
+
+def bench_ms(fn, iters=50, warmup=10, flush=True):
+    """Median CUDA-event time of ``fn``; by default each iteration starts with a cold L2."""
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     times = []
     for _ in range(iters):
+        if flush:
+            _flush_l2()
         start.record()
         fn()
         end.record()
@@ -169,7 +184,7 @@ def copy_bandwidth_gbs(nbytes=1 << 30):
     """Measured device-to-device copy bandwidth (read + write bytes per second), GB/s."""
     src = torch.empty(nbytes // 2, dtype=torch.bfloat16, device=DEV)
     dst = torch.empty_like(src)
-    ms = bench_ms(lambda: dst.copy_(src), iters=20, warmup=5)
+    ms = bench_ms(lambda: dst.copy_(src), iters=20, warmup=5, flush=False)
     return 2 * nbytes / (ms * 1e-3) / 1e9
 
 
@@ -267,6 +282,12 @@ def run_perf(quick):
             x, w = make_inputs(t, hidden, seed=t)
             dy = torch.randn_like(x)
             row = {"site": site, "hidden": hidden, "tokens": t}
+            # Kernel floor: the extension call alone (no contract checks, no autograd).
+            from rl_engine.backends.extension import _C
+
+            row["k31_kernel_only_fwd_ms"] = bench_ms(
+                lambda x=x, w=w, e=eps: _C.k31_rmsnorm_forward(x, w, e, False)
+            )
             for name, fn in ARMS.items():
                 row[f"{name}_fwd_ms"] = bench_ms(lambda fn=fn, x=x, w=w, e=eps: fn(x, w, e))
                 if name == "native_rollout":
@@ -431,9 +452,10 @@ def write_summary(abl, perf, path):
             "",
             f"Measured device copy bandwidth: {perf['copy_gbs']:.0f} GB/s.",
             "",
-            "RMSNorm latency (ms, median). `fwd_dx`: frozen weight (the LoRA RL path); `fwd_bwd`: "
-            "adds the deterministic FP32 dW row fold. `% copy`: ideal-traffic bandwidth as a "
-            "share of the measured copy.",
+            "RMSNorm latency (ms, median, cold L2 before every iteration). `fwd+dx`: frozen "
+            "weight (the LoRA RL path); `+dW`: adds the deterministic FP32 dW row fold. "
+            "`kernel only`: the extension call without contract checks or autograd. `% copy`: "
+            "ideal-traffic bandwidth as a share of the measured copy.",
             "",
         ]
         cols = [
@@ -443,6 +465,7 @@ def write_summary(abl, perf, path):
             ("k31_rtw_fwd_dx_ms", "k31 rtw fwd+dx"),
             ("row_tree_fwd_ms", "row-tree fwd"),
             ("k31_fp32e_fwd_ms", "k31 fp32e fwd"),
+            ("k31_kernel_only_fwd_ms", "k31 kernel only fwd"),
             ("row_tree_fwd_pct_copy", "row-tree fwd % copy"),
             ("k31_fp32e_fwd_pct_copy", "k31 fwd % copy"),
             ("k31_fp32e_fwd_dx_pct_copy", "k31 fwd+dx % copy"),

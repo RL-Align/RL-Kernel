@@ -357,6 +357,19 @@ def test_k31_kernel_within_one_ulp_of_row_tree(order):
 
 
 @needs_k31
+@pytest.mark.parametrize("order", ORDERS)
+def test_k31_inference_fast_path_is_byte_equal(order):
+    """No-grad (rollout) calls skip autograd but run the same kernel."""
+    c = _contract(1536, 1e-6, order)
+    x, w = _inputs(64, 1536, seed=41, device="cuda")
+    with torch.no_grad():
+        fast = contract_rms_norm(x, w, contract=c, impl="k31")
+    slow = contract_rms_norm(x.clone().requires_grad_(), w, contract=c, impl="k31")
+    assert not fast.requires_grad and slow.requires_grad
+    assert torch.equal(fast, slow.detach())
+
+
+@needs_k31
 def test_k31_kernel_fails_closed():
     from rl_engine.backends.extension import _C
 

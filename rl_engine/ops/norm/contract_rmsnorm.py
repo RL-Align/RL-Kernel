@@ -55,6 +55,7 @@ def _reduce_rows(rows: Tensor) -> Tensor:
     return reduce_rows_fp32(rows)
 
 
+@functools.lru_cache(maxsize=None)
 def _cuda_ext(name: str):
     from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
@@ -191,7 +192,14 @@ def contract_rms_norm(
         k31_ref.check_hidden(contract.hidden)
         backend = "cuda" if impl == "k31" else "golden"
         rtw = order == "round_then_weight"
-        y = _K31RMSNorm.apply(x2d.contiguous(), weight, eps, rtw, backend)
+        needs_grad = torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)
+        if backend == "cuda" and not needs_grad:
+            # Inference / rollout fast path: one kernel launch, no autograd node.
+            y = _cuda_ext("k31_rmsnorm_forward").k31_rmsnorm_forward(
+                x2d.contiguous(), weight.contiguous(), eps, rtw
+            )[0]
+        else:
+            y = _K31RMSNorm.apply(x2d.contiguous(), weight, eps, rtw, backend)
     else:
         y = _ContractRMSNormCuda.apply(x2d.contiguous(), weight, eps, order)
     return y.reshape(shape)
