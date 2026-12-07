@@ -47,6 +47,7 @@ SITES = {  # name: (width, reference eps, config rms_norm_eps)
 }
 ORDERS = ("round_then_weight", "fp32_epilogue")
 VOCAB, HIDDEN, PAD = 163840, 7168, 163839
+EPS_SWEEP_RMS = (1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 1.0)
 
 
 # --------------------------------------------------------------------------- arms
@@ -172,11 +173,18 @@ def run_ablation(rows):
                 "accuracy_vs_fp64": diff_stats(a, r),
             }
         if cfg_eps != eps:
-            entry["eps_mismatch"] = {
-                "eps_reference": eps,
-                "eps_config": cfg_eps,
-                "diff": diff_stats(native_train(x, w, eps), native_train(x, w, cfg_eps)),
-            }
+            # eps only matters when mean(x^2) is comparable to it, so sweep the input RMS.
+            x_rms = x.float().square().mean(-1, keepdim=True).sqrt()
+            sweep = []
+            for target in EPS_SWEEP_RMS:
+                xs = (x.float() / x_rms * target).to(torch.bfloat16)
+                sweep.append(
+                    {
+                        "input_rms": target,
+                        "diff": diff_stats(native_train(xs, w, eps), native_train(xs, w, cfg_eps)),
+                    }
+                )
+            entry["eps_mismatch"] = {"eps_reference": eps, "eps_config": cfg_eps, "sweep": sweep}
         out["sites"][site] = entry
     return out
 
@@ -195,10 +203,17 @@ def run_perf(quick):
             arms.update({f"strict_{o}": strict(o) for o in ORDERS})
             for name, fn in arms.items():
                 row[f"{name}_fwd_ms"] = bench_ms(lambda fn=fn, x=x, w=w, e=eps: fn(x, w, e))
-                if name == "native_rollout" and SGL_RMSNORM is not None:
-                    continue  # inference kernel, no backward
+                if name == "native_rollout":
+                    continue  # rollout arm: forward only
                 xg, wg = x.clone().requires_grad_(), w.clone().requires_grad_()
                 dy = torch.randn_like(x)
+                # Frozen norm weight (LoRA RL, Phase A): forward + dx only.
+                row[f"{name}_fwd_dx_ms"] = bench_ms(
+                    lambda fn=fn, xg=xg, w=w, dy=dy, e=eps: torch.autograd.grad(
+                        fn(xg, w, e), xg, dy
+                    )
+                )
+                # Trainable weight: forward + dx + deterministic FP32 dW row fold.
                 row[f"{name}_fwd_bwd_ms"] = bench_ms(
                     lambda fn=fn, xg=xg, wg=wg, dy=dy, e=eps: torch.autograd.grad(
                         fn(xg, wg, e), (xg, wg), dy
@@ -283,10 +298,23 @@ def write_summary(abl, perf, path):
             )
         eps_rows = [(s, e["eps_mismatch"]) for s, e in abl["sites"].items() if "eps_mismatch" in e]
         if eps_rows:
-            lines += ["", "MLA norm eps 1e-6 (reference) vs `rms_norm_eps` 1e-5:", ""]
-            lines += [f"- {s}: {_fmt(m['diff'])}" for s, m in eps_rows]
+            lines += [
+                "",
+                "MLA norm eps 1e-6 (reference) vs `rms_norm_eps` 1e-5, by input RMS:",
+                "",
+                "| site | " + " | ".join(f"rms {r:g}" for r in EPS_SWEEP_RMS) + " |",
+                "|---|" + "---|" * len(EPS_SWEEP_RMS),
+            ]
+            for s, m in eps_rows:
+                cells = " | ".join(_fmt(p["diff"]) for p in m["sweep"])
+                lines.append(f"| {s} | {cells} |")
     if perf:
-        lines += ["", "RMSNorm latency (ms, median):", ""]
+        lines += [
+            "",
+            "RMSNorm latency (ms, median). `fwd_dx`: frozen weight (the LoRA RL path); "
+            "`fwd_bwd`: adds the deterministic FP32 dW row fold.",
+            "",
+        ]
         keys = [k for k in perf["norm"][0] if k.endswith("_ms")]
         lines += ["| site | T | " + " | ".join(keys) + " |", "|---|---|" + "---|" * len(keys)]
         for r in perf["norm"]:
