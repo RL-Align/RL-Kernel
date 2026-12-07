@@ -2,7 +2,9 @@
 
 This contract covers [RFC #924][rfc] work item 08 (`embedding_norm_contract`) for
 `moonshotai/Kimi-K3.1-Pro` @ `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`. It qualifies the
-existing single-GPU CUDA embedding and RMSNorm kernels for K3.1 shapes. It does not cover ROCm,
+existing single-GPU CUDA embedding and RMSNorm paths for K3.1 shapes, and adds one CUDA source,
+`csrc/cuda/norm/k31_rmsnorm.cu`: a faster batch-invariant RMSNorm (profile `k31-rmsnorm-v1`) with
+a bit-exact PyTorch golden, and a memory-bounded embedding weight-gradient fold. It does not cover ROCm,
 TP/SP sharding of the norm or the vocabulary, the AttnRes norms (item 24), the KDA gated
 `o_norm` (items 11-13), the DSA indexer LayerNorm (item 15), or a Miles/SGLang adapter
 (items 39-40). Evidence is produced by `benchmarks/benchmark_kimi_k31_embedding_norm.py` into
@@ -37,6 +39,9 @@ checkpoint config and the reference model, at this layer:
 3. **Embedding padding row.** The reference uses `nn.Embedding(vocab, hidden, padding_idx=163839)`,
    so the pad row never receives gradient. The existing RL-Kernel embedding backward accumulated
    into every id, and silently dropped out-of-range ids.
+4. **Embedding dW memory.** The existing deterministic reducer pads to
+   `[unique ids, max occurrences, hidden]` in FP32. With real token frequencies (Zipf) that is
+   29.5 GB at 4096 tokens and 304 GB at 16384 tokens on the K3.1 table.
 
 ## Contract
 
@@ -45,8 +50,9 @@ checkpoint config and the reference model, at this layer:
 | `rl_engine.contracts.operators.embedding_norm.RMSNormContract` | `hidden`, `eps`, `cast_order` in {`fp32_epilogue` (default), `round_then_weight`}, BF16 act/weight; `validate()` |
 | `EmbeddingContract` | `vocab_size`, `hidden`, `padding_idx`, `scale == 1.0`, BF16 table; `validate()` with id range check |
 | `kimi_k31_embedding_norm_contract(config, cast_order=...)` | Builds the embedding and every in-scope norm site from the pinned `config.json` |
-| `rl_engine.ops.norm.contract_rmsnorm.contract_rms_norm` | `impl="cuda"` (existing kernels) or `"golden"` (PyTorch); forward + backward |
-| `rl_engine.ops.embedding.contract_embedding.contract_embedding` | `impl="torch"` (`F.embedding`) or `"sm90"` (existing Hopper kernel); deterministic dW |
+| `rl_engine.ops.norm.contract_rmsnorm.contract_rms_norm` | `impl="k31"` (default, `k31-rmsnorm-v1`), `"k31_golden"` (its bit-exact PyTorch replay), `"cuda"` (existing `rmsnorm-row-tree-v1` kernel, the item 27/28 chain stand-in) or `"golden"`; forward + backward |
+| `rl_engine.reference.norm.k31_rmsnorm` | The bit-exact golden: `tree_sum`, `rstd`, `forward`, `backward_dx`, `weight_grad_rows` |
+| `rl_engine.ops.embedding.contract_embedding.contract_embedding` | `impl="torch"` (`F.embedding`) or `"sm90"` (existing Hopper kernel); `dw_impl="auto"`/`"fold"`/`"reference"` |
 
 Norm sites (instance counts match the checkpoint index):
 
@@ -63,12 +69,15 @@ Excluded sites fail closed (`contract.norm(site)` raises `KeyError`): `kda_o_nor
 weight, gated), `attn_res_norm` (`self_attention_res_norm`, `mlp_res_norm`,
 `output_attn_res_norm`), `dsa_indexer_k_norm` (biased LayerNorm).
 
-**RMSNorm rule.** Per row, `rstd = rsqrt(sum_f32(x^2) / H + eps)`; one row is reduced by one
-thread block with a fixed tree whose width depends only on `H`, so the bytes of a row never
-depend on the other rows, the batch size, the packed offset or padding. Then
+**RMSNorm rule.** Per row, `rstd = 1 / sqrt(sum_f32(x^2) / H + eps)`, reduced in a fixed tree
+whose shape depends only on `H`, so the bytes of a row never depend on the other rows, the batch
+size, the packed offset or padding. Then
 
 - `fp32_epilogue`: `y = bf16(x * rstd * w)`;
-- `round_then_weight`: `y = w * bf16(x * rstd)` (one BF16 product, correctly rounded).
+- `round_then_weight`: `y = bf16(bf16(x * rstd) * w)` (the NeMo order).
+
+Each implementation is its own numeric profile (its tree and its `rstd` rounding are part of the
+bytes); trainer and rollout must use the same profile and the same order (ablations A1, A4).
 
 `round_then_weight` requires `weight_dtype == act_dtype`; an FP32 weight would type-promote the
 output, which is a different contract. Trainer and rollout must use the same order; the two
@@ -88,97 +97,162 @@ gradient of the normalised row is `bf16(dy * w)`. For LoRA RL the norm weights a
 the builder rejects multiplier keys and tied embeddings). Ids outside `[0, vocab)` raise
 `ValueError` (`check_ids=False` skips the device sync when the caller guarantees the range).
 Backward drops `padding_idx` positions, then accumulates each row in FP32 as a left fold over
-its occurrences in flattened token order (`_deterministic_embedding_grad_weight`) and casts once.
+its occurrences in flattened token order (starting from the first value) and casts once.
 
-## Reuse statement
+## Implementation and reuse
 
-No new kernel was written. `fp32_epilogue` on CUDA is byte-identical to the existing
-`rmsnorm_cuda` (tested). `round_then_weight` reuses the same kernel with an FP32 all-ones weight:
-`x * rstd * 1.0f == x * rstd` exactly, so the kernel returns `bf16(x * rstd)`, and one BF16
-elementwise multiply applies the weight. Both orders therefore share one statistic and one
-reduction tree. The embedding forward reuses `F.embedding` / `_C.embedding_sm90_forward` (a copy;
-byte-equal, tested at the K3.1 shape on Hopper) and the existing sorted-segment FP32 reducer.
+**`k31-rmsnorm-v1`** (`csrc/cuda/norm/k31_rmsnorm.cu`). A row of `H` BF16 values is owned by
+`TPR(H)` threads (32/64/128/256 for `H/8` up to 128/256/1024/2048 vectors); several rows share a
+256-thread block. Each thread loads its 16-byte vectors `t, t + TPR, ...` once and keeps them in
+registers, so the forward reads `x` once and writes `y` once. The statistic is a per-thread left
+fold of `x * x`, a warp XOR butterfly (16, 8, 4, 2, 1) and a left fold of the row's warp sums;
+`rstd = __fdiv_rn(1, __fsqrt_rn(__fadd_rn(__fdiv_rn(sum, H), eps)))`. Every step is an explicit
+round-to-nearest intrinsic (no `rsqrtf`, no FMA contraction), which is what makes the golden
+exact. Both cast orders are one template parameter, so `round_then_weight` costs the same as
+`fp32_epilogue`. The `dx` kernel uses the same mapping: `g = dy * w` (rounded to BF16 for
+`round_then_weight`), `xh = x * rstd`, `c = sum(g * xh) / H`, `dx = bf16((g - xh * c) * rstd)`.
+`dW` stays the FP32 left fold over rows (`reduce_rows_fp32`). Inputs must be contiguous,
+16-byte aligned BF16 with `H % 8 == 0` and `H <= 16384`; anything else raises. Calls without
+autograd (rollout, `torch.no_grad`) launch the kernel directly.
 
-For LoRA RL (Phase A) the embedding table and the norm weights are frozen; what matters is the
-forward bytes and `dx`. `dw` is qualified for completeness. Note that the deterministic embedding
-`dw` materialises an FP32 `[163840, 7168]` table (~4.7 GB).
+**Golden** (`rl_engine/reference/norm/k31_rmsnorm.py`). Replays the same operations in the same
+order: FP32 adds and products in PyTorch are correctly rounded on every backend. `torch.sqrt` on
+FP32 is not (the x86 CPU kernel is one ulp off on some inputs, found on this hardware), so the
+per-row scalars are computed in FP64 and rounded once, which equals the correctly rounded FP32
+result for `/`, `+` and `sqrt`. The CUDA kernel is byte-equal to the golden on GPU and on CPU for
+`y`, `dx` and `dW`.
+
+**Kept as is.** The existing `_C.rmsnorm_forward` / `_C.rmsnorm_backward_dx` (`impl="cuda"`,
+`rmsnorm-row-tree-v1`) is what the item 27/28 chains use today; with `fp32_epilogue` it is
+byte-identical to `rmsnorm_cuda` (tested), so those chains can bind this contract without a byte
+change and switch to `k31-rmsnorm-v1` as a separate, explicit profile change (A4: they differ by
+one ulp on 0.3-3.5 % of rows). The embedding forward reuses `F.embedding` /
+`_C.embedding_sm90_forward` (a copy).
+
+**Embedding dW fold** (`_C.k31_embedding_dw_fold`). Positions are stably sorted by id; one thread
+per (id, column) left-folds that id's rows in token order in FP32 and writes one BF16 row into a
+zeroed BF16 table. Same order and bytes as the existing reducer (tested), O(tokens x hidden)
+memory, no FP32 `[vocab, hidden]` table.
+
+For LoRA RL (Phase A) the embedding table and the norm weights are frozen, so the hot path is the
+forward and `dx`; `dW` is qualified for completeness.
 
 ## Evidence
 
-CPU (golden path, this repository's tests):
+Tests (`tests/contracts/operators/test_embedding_norm_contract.py`,
+`tests/ops/norm/test_contract_rmsnorm.py`, `tests/ops/embedding/test_contract_embedding.py`):
 
-- `tests/contracts/operators/test_embedding_norm_contract.py`: sites, widths, eps and counts from
-  the pinned config; fail-closed cases.
-- `tests/ops/norm/test_contract_rmsnorm.py`: golden `round_then_weight` vs the NeMo formula
-  (<= 1 ulp, < 0.01 % of elements, reduction-order only); cast orders differ by exactly 1 ulp on
-  many elements; accuracy vs FP64; row/batch invariance; backward vs FP64 autograd.
-- `tests/ops/embedding/test_contract_embedding.py`: exact gather, id range, pad row gets zero
-  gradient, dW vs FP64 and vs `F.embedding(padding_idx=...)`, packed vs padded dW byte-equality.
+- Contract: sites, widths, eps and instance counts from the pinned config; fail-closed cases.
+- `k31-rmsnorm-v1`: CUDA vs golden byte-equality of `y`, `dx`, `dW` for every K3.1 width, both
+  orders and 1/7/8/257/4096 rows, against the GPU and the CPU golden; widths 8 to 16384 covering
+  every thread bucket and ragged vector counts; no-grad fast path equal to the autograd path;
+  fail-closed dtype, width and alignment.
+- Both CUDA profiles: decode vs prefill vs packed vs padded byte-equality of `y` and `dx`; `dW`
+  run-to-run and padding invariance; accuracy vs FP64 (<= 1 ulp `fp32_epilogue`, <= 2 ulp
+  `round_then_weight`).
+- Embedding: exact gather, id range, pad row gets no gradient, dW vs FP64 and
+  `F.embedding(padding_idx=...)`, packed vs padded dW, fold kernel byte-equal to the reference
+  (including ids repeated 600 times and the `[163840, 7168]` table), SM90 gather equal to
+  `F.embedding` at the K3.1 shape (Hopper only).
 
-CUDA (same files, skipped without a GPU and the compiled extension): per-width CUDA vs golden
-(<= 1 ulp) and vs FP64; fp32_epilogue byte-equal to `rmsnorm_cuda`; decode vs prefill vs packed vs
-padded byte-equality of `y` and `dx`; `dw` run-to-run and padding invariance; SM90 gather equal to
-`F.embedding` at `[163840, 7168]`.
+### Results on RTX PRO 5000 72GB Blackwell (sm_120, CUDA 12.8, torch cu128)
 
-### Results on RTX PRO 5000 72GB Blackwell (sm_120, CUDA 12.8)
+Tests: 153 passed, 1 skipped (the Hopper-only SM90 gather). The pre-existing
+`tests/ops/norm/test_rms_norm.py::test_registry_dispatches_rms_norm` fails on the base branch
+independently of this item (the CUDA priority map registers only the PyTorch `rms_norm`).
 
-Tests: 67 passed, 1 skipped (`test_sm90_kernel_is_byte_equal_to_gather_at_k31_shape`, Hopper
-only). The existing `tests/ops/norm/test_rms_norm.py::test_registry_dispatches_rms_norm` fails on
-the base branch independently of this item: the CUDA priority map registers only the PyTorch
-native `rms_norm` backend.
+Benchmark: `benchmarks/benchmark_kimi_k31_embedding_norm.py`, 4096 rows per site, the same BF16
+inputs for every arm. Full tables in `docs/assets/validation/kimi-k31-embedding-norm/summary.md`.
 
-Benchmark (`benchmarks/benchmark_kimi_k31_embedding_norm.py`, 4096 rows per site, same BF16
-inputs for every arm; full tables in
-`docs/assets/validation/kimi-k31-embedding-norm/summary.md`):
-
-| site | native trainer vs rollout | strict trainer vs rollout (either order) | native trainer decode vs prefill | strict decode vs prefill |
-| --- | --- | --- | --- | --- |
-| hidden 7168 | 25.80 % elements, 100 % rows, 1 ulp | 0 | 0.17 % rows, up to 2 ulp | 0 |
-| q_a 1536 | 25.73 %, 100 %, 1 ulp | 0 | 0.02 % rows, 1 ulp | 0 |
-| kv_a 512 | 25.90 %, 100 %, 1 ulp | 0 | 0.05 % rows, 1 ulp | 0 |
-| routed_expert 3584 | 25.80 %, 100 %, 1 ulp | 0 | 0.02 % rows, 1 ulp | 0 |
+| site | native trainer vs native rollout | strict trainer vs rollout (row-tree, k31 either order) | native trainer decode vs prefill | native rollout decode vs prefill | strict decode vs prefill |
+| --- | --- | --- | --- | --- | --- |
+| hidden 7168 | 25.80 % elements, 100 % rows, 1 ulp | 0 | 0.17 % rows, 2 ulp | 2.32 % rows, 1 ulp | 0 |
+| q_a 1536 | 25.73 %, 100 %, 1 ulp | 0 | 0.02 % rows, 1 ulp | 0.56 % rows, 1 ulp | 0 |
+| kv_a 512 | 25.90 %, 100 %, 1 ulp | 0 | 0.05 % rows, 1 ulp | 0.12 % rows, 1 ulp | 0 |
+| routed_expert 3584 | 25.80 %, 100 %, 1 ulp | 0 | 0.02 % rows, 1 ulp | 0.83 % rows, 1 ulp | 0 |
 
 ![consistency](../assets/validation/kimi-k31-embedding-norm/embedding-norm-consistency.png)
 
-- Every row differs between the native trainer (NeMo order) and the native rollout (SGLang order),
-  even though each element is off by at most one ulp.
-- The native trainer formula is itself not batch-invariant on the GPU: `torch.mean` picks a
-  shape-dependent reduction, so the same token changes by up to 2 ulp between decode and prefill.
-  The strict path is byte-identical across layouts.
-- Accuracy against the correctly rounded FP64 result: `fp32_epilogue` 0.00 % of elements
-  (a few rows at 1 ulp from the FP32 `rstd`), `round_then_weight` and the native trainer 25.8 %.
-- The rollout arm emulates SGLang's FP32-epilogue order in PyTorch (`sgl_kernel` was not
-  installed); a run with the real kernel is still to be done.
+- Every row differs between the native trainer (NeMo order) and the native rollout (SGLang order).
+- Neither native formula is batch-invariant on the GPU: `torch.mean` picks a shape-dependent
+  reduction, so the same token changes between decode and prefill. All strict paths are
+  byte-identical across layouts.
+- Accuracy against the correctly rounded FP64 result: `fp32_epilogue` (both kernels) 0.00 % of
+  elements (1 ulp on 0.4-3.4 % of rows, from the FP32 `rstd`); `round_then_weight` and the native
+  trainer 25.8 % of elements.
+- The rollout arm emulates SGLang's FP32-epilogue order in PyTorch (`sgl_kernel` not installed).
 
-MLA norm eps. Whether `1e-6` vs `1e-5` matters depends on the RMS of the `q_a_proj` /
-`kv_a_proj` output, which needs real checkpoint activations (item 07):
+Ablations (strict `k31` `fp32_epilogue` in the trainer, one factor changed in the rollout;
+`elements / rows / max ulp`):
+
+| row | factor | hidden 7168 | q_a 1536 | kv_a 512 | routed_expert 3584 |
+| --- | --- | --- | --- | --- | --- |
+| A1 | rollout uses `round_then_weight` | 25.80 % / 100 % / 1 | 25.73 % / 100 % / 1 | 25.90 % / 100 % / 1 | 25.80 % / 100 % / 1 |
+| A2 | rollout uses the `torch.mean` statistic (same order) | 0.00 % / 4.91 % / 1 | 0.00 % / 1.07 % / 1 | 0.00 % / 0.39 % / 1 | 0.00 % / 2.91 % / 1 |
+| A3 | MLA norm eps `1e-5` instead of `1e-6` (input RMS 0.03) | n/a | 87.3 % / 100 % / 2 | 87.2 % / 100 % / 2 | n/a |
+| A4 | rollout uses the row-tree kernel (profile mismatch) | 0.00 % / 3.49 % / 1 | 0.00 % / 1.17 % / 1 | 0.00 % / 0.32 % / 1 | 0.00 % / 2.25 % / 1 |
+| A5 | embedding dW without `padding_idx` | 1 dW row differs (the pad row) | | | |
+
+Every ablation is detected. A3 depends on the activation scale: whether `1e-6` vs `1e-5` matters
+for the real `q_a_proj` / `kv_a_proj` outputs needs checkpoint activations (item 07).
 
 | input RMS | 0.001 | 0.003 | 0.01 | 0.03 | 0.1 | 1 |
 | --- | --- | --- | --- | --- | --- | --- |
-| elements differing (q_a and kv_a) | 100 % (167 ulp) | 100 % (72 ulp) | 100 % (13 ulp) | 78 % (3 ulp) | 7 % (2 ulp) | 0 % (1 ulp, 0.1 % rows) |
+| elements differing (q_a and kv_a) | 100 % (166 ulp) | 100 % (71 ulp) | 100 % (11 ulp) | 87 % (2 ulp) | 8 % (1 ulp) | 0.08 % (1 ulp) |
 
 ![eps](../assets/validation/kimi-k31-embedding-norm/embedding-norm-eps.png)
 
-Latency (median, ms). With a frozen weight (the LoRA RL path, forward + dx) strict is faster at
-every size; `fp32_epilogue` vs native trainer:
+Performance. GPU time from CUDA events with a cold L2 before every iteration (host overhead
+overlaps the flush and is not included). Measured device copy bandwidth: 1106 GB/s.
 
-| site | T=1 | T=1024 | T=16384 |
-| --- | --- | --- | --- |
-| hidden 7168 | 0.116 vs 0.275 | 0.117 vs 0.463 | 1.20 vs 12.56 (10.4x) |
-| q_a 1536 | 0.121 vs 0.304 | 0.116 vs 0.275 | 0.33 vs 2.53 (7.7x) |
-| kv_a 512 | 0.115 vs 0.275 | 0.114 vs 0.272 | 0.19 vs 0.52 (2.8x) |
-| routed_expert 3584 | 0.115 vs 0.274 | 0.116 vs 0.274 | 0.63 vs 6.26 (10.0x) |
+Forward + dx with a frozen weight (the LoRA RL path), ms:
 
-`round_then_weight` costs one extra elementwise pass (hidden, 16K: 2.08 ms). With a trainable
-weight, the deterministic FP32 dW row fold is a sequential left fold over rows, so at 16K tokens
-it is slower than native for the narrow widths (kv_a: 2.62 vs 0.56 ms; q_a: 6.61 vs 2.65 ms;
-hidden: 10.14 vs 13.36 ms). The embedding dW costs ~10.6 ms regardless of token count, dominated
-by materialising the FP32 `[163840, 7168]` table. Neither runs in Phase A LoRA RL.
+| site | T | native trainer | row-tree | k31 `fp32_epilogue` | k31 `round_then_weight` |
+| --- | --- | --- | --- | --- | --- |
+| hidden 7168 | 1 | 0.129 | 0.027 | 0.017 | 0.017 |
+| hidden 7168 | 16384 | 12.56 | 1.200 | 1.055 | 1.055 |
+| q_a 1536 | 16384 | 2.545 | 0.317 | 0.229 | 0.230 |
+| kv_a 512 | 1 | 0.136 | 0.008 | 0.010 | 0.010 |
+| kv_a 512 | 16384 | 0.523 | 0.180 | 0.068 | 0.070 |
+| routed_expert 3584 | 16384 | 6.257 | 0.624 | 0.528 | 0.530 |
+
+Forward only at 16384 tokens, ms (% of the measured copy bandwidth for reading x and writing y):
+
+| site | row-tree | k31 |
+| --- | --- | --- |
+| hidden 7168 | 0.522 (81 %) | 0.430 (99 %) |
+| q_a 1536 | 0.150 (61 %) | 0.094 (97 %) |
+| kv_a 512 | 0.090 (34 %) | 0.035 (87 %) |
+| routed_expert 3584 | 0.279 (76 %) | 0.217 (98 %) |
 
 ![perf](../assets/validation/kimi-k31-embedding-norm/embedding-norm-perf.png)
 
-Figures can be redrawn from the JSON without a GPU:
-`python benchmarks/benchmark_kimi_k31_embedding_norm.py --plot-only --device-name "..."`.
+- `k31-rmsnorm-v1` is at 87-99 % of the copy roof at 16K tokens and 1.2-2.6x faster than the
+  row-tree kernel there; forward + dx is 1.1-2.6x faster than row-tree and 4.6-12x faster than the
+  native trainer formula. `round_then_weight` now costs the same as `fp32_epilogue`.
+- Regression: for the 512-wide `kv_a_layernorm` at decode sizes (T = 1-16) the k31 forward is
+  ~2 us slower than row-tree (0.008 vs 0.006 ms). Per decoder layer this is outweighed by the
+  hidden-width norms (0.012 vs 0.018 ms each).
+- With a trainable weight the `dW` row fold is sequential over rows; at 16K tokens it is slower
+  than native autograd for the narrow widths (kv_a 2.49 vs 0.56 ms, q_a 6.36 vs 2.66 ms). A
+  parallel tree would lose the invariance to inserted padding rows. Not on the Phase A path.
+- End to end the norms are small: at 4360 tokens a 13-layer pass takes ~13 s in #998, where the
+  norms are a few milliseconds.
+
+Embedding (K3.1 table, Zipf(1.1) token ids), ms:
+
+| T | max occurrences of one id | gather | dW fold | dW reference (buffer) |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 0.006 | 2.16 | 10.49 (4.7 GB) |
+| 1024 | 135 | 0.041 | 2.18 | 13.85 (6.5 GB) |
+| 4096 | 560 | 0.111 | 2.31 | 91.60 (29.5 GB) |
+| 16384 | 2201 | 0.376 | 3.41 | does not fit (303.6 GB) |
+
+The fold is byte-equal to the reference wherever the reference fits; its floor is zeroing the
+BF16 table (2.35 GB).
+
+Figures and `summary.md` can be regenerated from the JSON without a GPU:
+`python benchmarks/benchmark_kimi_k31_embedding_norm.py --plot-only`.
 
 ## Open items
 
