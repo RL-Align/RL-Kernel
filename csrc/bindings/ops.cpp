@@ -3,6 +3,7 @@
 
 #include <torch/extension.h>
 #include <cuda_bf16.h>
+#include <optional>
 
 #if defined(KERNEL_ALIGN_WITH_LATENT_NORMALIZE)
 torch::Tensor latent_normalize_forward_cuda(torch::Tensor x, torch::Tensor mean,
@@ -14,6 +15,12 @@ torch::Tensor latent_normalize_backward_cuda(torch::Tensor grad,
 
 #ifdef KERNEL_ALIGN_WITH_CUDA
 bool qwenimage_strict_math_compiled();
+std::vector<torch::Tensor> mlp_up_gemm_gelu_cuda_forward(torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, bool);
+torch::Tensor mlp_up_gemm_gelu_cuda_tree_fp32(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_gate(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_dx(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_dw(torch::Tensor, torch::Tensor);
+torch::Tensor mlp_up_gemm_gelu_cuda_db(torch::Tensor);
 torch::Tensor qwenimage_attn_out_tree_gemm(torch::Tensor, torch::Tensor);
 torch::Tensor qwenimage_attn_out_weight_grad(torch::Tensor, torch::Tensor);
 torch::Tensor qwenimage_det_linear_backward_bias(torch::Tensor, c10::ScalarType);
@@ -584,6 +591,12 @@ at::Tensor prefix_shared_attention(
 // PyBind11 Module Registration
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef KERNEL_ALIGN_WITH_CUDA
+  m.def("mlp_up_gemm_gelu_cuda_forward", &mlp_up_gemm_gelu_cuda_forward);
+  m.def("mlp_up_gemm_gelu_cuda_tree_fp32", &mlp_up_gemm_gelu_cuda_tree_fp32);
+  m.def("mlp_up_gemm_gelu_cuda_gate", &mlp_up_gemm_gelu_cuda_gate);
+  m.def("mlp_up_gemm_gelu_cuda_dx", &mlp_up_gemm_gelu_cuda_dx);
+  m.def("mlp_up_gemm_gelu_cuda_dw", &mlp_up_gemm_gelu_cuda_dw);
+  m.def("mlp_up_gemm_gelu_cuda_db", &mlp_up_gemm_gelu_cuda_db);
   m.def("qwenimage_attn_out_tree_gemm", &qwenimage_attn_out_tree_gemm);
   m.def("qwenimage_attn_out_weight_grad", &qwenimage_attn_out_weight_grad);
   m.def("qwenimage_det_linear_forward", &qwenimage_det_linear_forward);
