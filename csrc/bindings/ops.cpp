@@ -340,6 +340,23 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+
+// Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
+std::vector<torch::Tensor> k31_miles_independent_selected_logp(
+    torch::Tensor logits,
+    torch::Tensor token_ids);
+torch::Tensor k31_miles_logp_audit_compare(
+    torch::Tensor trainer_logp,
+    torch::Tensor rollout_logp,
+    c10::optional<torch::Tensor> active_mask);
+// Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
+torch::Tensor k31_miles_adapter_shard_audit(
+    torch::Tensor cur_shard,
+    c10::optional<torch::Tensor> prev_shard,
+    int64_t salt);
+torch::Tensor k31_miles_base_weight_freeze_guard(
+    torch::Tensor base_weight,
+    int64_t salt);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -469,6 +486,23 @@ std::vector<torch::Tensor> swiglu_packed_backward(
   return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+torch::Tensor k31_fixture_synth_bf16(
+    int64_t num_rows,
+    int64_t cols,
+    int64_t seed,
+    int64_t row_offset,
+    int64_t col_offset,
+    double scale);
+std::vector<torch::Tensor> k31_fixture_synth_mxfp4(
+    int64_t num_rows,
+    int64_t cols,
+    int64_t seed,
+    int64_t row_offset,
+    int64_t col_offset);
+torch::Tensor k31_fixture_checksum_u64(torch::Tensor input, int64_t seed);
+#endif
+
 // Deterministic standard-softmax attention (issue #147)
 std::vector<torch::Tensor> deterministic_attention_forward(
     torch::Tensor q,
@@ -555,6 +589,13 @@ at::Tensor prefix_shared_attention(
 // DSv4 per-token-group FP8 activation quantization (csrc/cuda/quant/fp8_group_quant.cu)
 std::vector<torch::Tensor> fp8_group_quant_forward(torch::Tensor x, bool scale_ue8m0);
 std::vector<torch::Tensor> fp8_group_quant_tokens_forward(torch::Tensor x, bool scale_ue8m0);
+// Strict attention-residual mix (csrc/cuda/norm/attn_res.cu)
+void attn_res_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw, double eps,
+                       torch::Tensor out, torch::Tensor stats);
+void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw,
+                       torch::Tensor dout, torch::Tensor stats, torch::Tensor d_prefix,
+                       torch::Tensor d_block, std::optional<torch::Tensor> dsw_rows);
+torch::Tensor attn_res_reduce_rows_cuda(torch::Tensor rows);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -667,6 +708,24 @@ void dsv4_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Ten
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// Kimi-K3.1 strict KDA recurrence, kda-recurrent-cuda-v1 (csrc/cuda/linear_attn/kda_recurrent.cu)
+void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+                            torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
+                            torch::Tensor cu_seqlens, torch::Tensor o,
+                            std::optional<torch::Tensor> h0, std::optional<torch::Tensor> h0_idx,
+                            std::optional<torch::Tensor> ht, std::optional<torch::Tensor> ht_idx,
+                            std::optional<torch::Tensor> ckpt,
+                            std::optional<torch::Tensor> ckpt_offsets, int64_t gate_mode,
+                            double lower_bound, double scale, double eps, bool l2norm,
+                            int64_t ckpt_interval);
+void kda_recurrent_bwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+                            torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
+                            torch::Tensor cu_seqlens, torch::Tensor dout, torch::Tensor ckpt,
+                            torch::Tensor ckpt_offsets, std::optional<torch::Tensor> dht,
+                            torch::Tensor scratch, torch::Tensor dqs, torch::Tensor dkn,
+                            torch::Tensor dgk, torch::Tensor dbeta, torch::Tensor dv,
+                            std::optional<torch::Tensor> dh0, int64_t gate_mode, double lower_bound,
+                            double scale, double eps, bool l2norm, int64_t ckpt_interval);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -693,6 +752,12 @@ void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
 torch::Tensor silu_and_mul_clamp_backward_cuda(torch::Tensor dh, torch::Tensor z, double limit);
+// Strict SiTU-GLU activation (csrc/cuda/activation/situ_glu.cu)
+void situ_glu_fwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, double beta,
+                       double linear_beta, torch::Tensor out);
+void situ_glu_bwd_cuda(torch::Tensor x, std::optional<torch::Tensor> w, torch::Tensor dout,
+                       double beta, double linear_beta, torch::Tensor dx,
+                       std::optional<torch::Tensor> dw);
 #endif
 
 // PyBind11 Module Registration
@@ -711,6 +776,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Per-token 1x128 FP8 E4M3 quantization with DeepGEMM-layout FP32 scales");
     m.def("fp8_group_quant_tokens_forward", &fp8_group_quant_tokens_forward,
           "Token-direction 128-group FP8 quantization of x.T for wgrad");
+    m.def("attn_res_fwd", &attn_res_fwd_cuda, "Strict AttnRes mix forward (attn-res-cuda-v1)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("eps"), py::arg("out"),
+          py::arg("stats"));
+    m.def("attn_res_bwd", &attn_res_bwd_cuda, "Strict AttnRes mix backward (attn-res-cuda-v1)",
+          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("dout"), py::arg("stats"),
+          py::arg("d_prefix"), py::arg("d_block"), py::arg("dsw_rows"));
+    m.def("attn_res_reduce_rows", &attn_res_reduce_rows_cuda,
+          "Left fold of FP32 rows over tokens (bit-identical to reduce_rows_fp32)");
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
@@ -772,6 +845,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.def("kda_recurrent_fwd", &kda_recurrent_fwd_cuda,
+          "Strict KDA recurrent forward (kda-recurrent-cuda-v1)");
+    m.def("kda_recurrent_bwd", &kda_recurrent_bwd_cuda,
+          "Strict KDA recurrent backward (kda-recurrent-cuda-v1)");
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
@@ -801,6 +878,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
           "Deterministic backward of the clamped SwiGLU");
+    m.def("situ_glu_fwd", &situ_glu_fwd_cuda, "Strict SiTU-GLU forward (situ-glu-cuda-v1)",
+          py::arg("x"), py::arg("w"), py::arg("beta"), py::arg("linear_beta"), py::arg("out"));
+    m.def("situ_glu_bwd", &situ_glu_bwd_cuda, "Strict SiTU-GLU backward (situ-glu-cuda-v1)",
+          py::arg("x"), py::arg("w"), py::arg("dout"), py::arg("beta"), py::arg("linear_beta"),
+          py::arg("dx"), py::arg("dw"));
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
@@ -1089,6 +1171,51 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    // Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07)
+    m.def(
+        "k31_fixture_synth_bf16",
+        &k31_fixture_synth_bf16,
+        "Deterministic shard-invariant BF16 fixture synthesis CUDA kernel");
+    m.def(
+        "k31_fixture_synth_mxfp4",
+        &k31_fixture_synth_mxfp4,
+        "Deterministic shard-invariant MXFP4 (codes, scales) fixture synthesis CUDA kernel");
+    m.def(
+        "k31_fixture_checksum_u64",
+        &k31_fixture_checksum_u64,
+        "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
+#endif
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
+    m.def(
+        "k31_miles_independent_selected_logp",
+        &k31_miles_independent_selected_logp,
+        "Kimi-K3.1 batch-invariant single-pass selected-token logp recompute CUDA");
+    m.def(
+        "k31_miles_logp_audit_compare",
+        &k31_miles_logp_audit_compare,
+        "Kimi-K3.1 trainer-vs-rollout independent selected-logp drift audit CUDA",
+        py::arg("trainer_logp"),
+        py::arg("rollout_logp"),
+        py::arg("active_mask") = py::none());
+#endif
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
+    m.def(
+        "k31_miles_adapter_shard_audit",
+        &k31_miles_adapter_shard_audit,
+        "Kimi-K3.1 single-pass fused adapter shard digest + delta + non-finite audit CUDA",
+        py::arg("cur_shard"),
+        py::arg("prev_shard") = py::none(),
+        py::arg("salt") = 0);
+    m.def(
+        "k31_miles_base_weight_freeze_guard",
+        &k31_miles_base_weight_freeze_guard,
+        "Kimi-K3.1 frozen MXFP4/BF16 base weight digest + non-finite guard CUDA",
+        py::arg("base_weight"),
+        py::arg("salt") = 0);
+#endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",

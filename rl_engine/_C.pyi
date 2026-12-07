@@ -764,3 +764,37 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_fixture_synth_bf16(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+    scale: float,
+) -> torch.Tensor: ...
+def k31_fixture_synth_mxfp4(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+) -> list[torch.Tensor]: ...
+def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
+def k31_miles_independent_selected_logp(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+) -> list[torch.Tensor]: ...
+def k31_miles_logp_audit_compare(
+    trainer_logp: torch.Tensor,
+    rollout_logp: torch.Tensor,
+    active_mask: torch.Tensor | None = None,
+) -> torch.Tensor: ...
+def k31_miles_adapter_shard_audit(
+    cur_shard: torch.Tensor,
+    prev_shard: torch.Tensor | None = None,
+    salt: int = 0,
+) -> torch.Tensor: ...
+def k31_miles_base_weight_freeze_guard(
+    base_weight: torch.Tensor,
+    salt: int = 0,
+) -> torch.Tensor: ...
