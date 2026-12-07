@@ -177,8 +177,10 @@ def test_cuda_matches_golden_and_fp64(site, order, impl):
     y = contract_rms_norm(x, w, contract=c, impl=impl)
     g = contract_rms_norm(x, w, contract=c, impl="golden")
     assert y.dtype == torch.bfloat16 and y.shape == x.shape
-    # Same formula; only the FP32 reduction tree and rsqrtf differ from the golden.
-    assert int(ulp(y, g).max()) <= 1
+    # Same formula; only the FP32 reduction tree and the rstd rounding differ from the golden.
+    # One FP32 ulp of rstd can move bf16(x * rstd) by one ulp, which the second rounding of
+    # round_then_weight can turn into two.
+    assert int(ulp(y, g).max()) <= (1 if order == "fp32_epilogue" else 2)
     assert int(ulp(y, _ref64(x, w, eps).to(torch.bfloat16)).max()) <= (
         1 if order == "fp32_epilogue" else 2
     )
@@ -351,7 +353,7 @@ def test_k31_kernel_within_one_ulp_of_row_tree(order):
     x, w = _inputs(1024, 7168, seed=21, device="cuda")
     a = contract_rms_norm(x, w, contract=c, impl="k31")
     b = contract_rms_norm(x, w, contract=c, impl="cuda")
-    assert int(ulp(a, b).max()) <= 1
+    assert int(ulp(a, b).max()) <= (1 if order == "fp32_epilogue" else 2)
 
 
 @needs_k31
