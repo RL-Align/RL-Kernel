@@ -11,3 +11,14 @@ Example with the required core files (add --artifact for each raw input, trace, 
     python -m tools.validation.kimi_k31_evidence_bundle --root ./results --manifest ./bundle.json verify
 
 The checker binds run identities and hashes the actual files. Hash integrity alone is not evidence of correct execution. Review actual kernels, raw token captures, nonzero updates and measured results before acceptance. Publish pinned commands, the verified model/LoRA scope, topology, quality, throughput and peak memory. Upstream adapter PRs depend on items 39–42. No measured result or upstream delivery is claimed by this tool.
+
+For single-H100 operator probes, use `create-probe` with the same explicit
+artifact and revision flags. The manifest uses a dedicated probe schema and
+the same `verify` command. Keep the raw results, command log, and any figures
+together so the recorded hashes can be checked.
+
+The [H100 probe manifest](../../reports/kimi-k31-h100/evidence/probe-manifest.json)
+covers the sibling PRs' raw inputs, logs and figures at their recorded
+repository-relative paths. To verify it, stage those files together
+under one root. The [verification log](../../reports/kimi-k31-h100/evidence/verification.txt)
+records checks against the actual outputs, a modified trace and a missing trace.

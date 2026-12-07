@@ -7,12 +7,13 @@ import pytest
 from tools.validation.kimi_k31_evidence_bundle import REQUIRED, evidence_path, make_manifest, verify
 
 REV = "a" * 40
+MATCH = {"seed": 42}
 
 
 def fixture(root):
     data = {
         "comparison.json": {"schema": "kimi-k31.comparison-check.v1", "conditions_match": True,
-                            "native_run_id": "n", "strict_run_id": "s"},
+                            "native_run_id": "n", "strict_run_id": "s", "match": MATCH},
         "strict/consistency.json": {"schema": "kimi-k31.multiupdate-report.v1", "pass": True,
                                    "updates": 3, "tokens": 10, "mismatched_tokens": 0, "run_id": "s"},
         "performance.json": {"schema": "kimi-k31.perf-report.v1",
@@ -20,7 +21,8 @@ def fixture(root):
     }
     for arm, run_id in (("native", "n"), ("strict", "s")):
         data[f"{arm}/run.json"] = {"schema": "kimi-k31.comparison-run.v1", "arm": arm,
-                                  "run_id": run_id, "state": "observed", "rlk_revision": REV}
+                                  "run_id": run_id, "state": "observed", "rlk_revision": REV,
+                                  "match": MATCH}
     for name in REQUIRED:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,6 +52,16 @@ def test_paths(tmp_path):
         evidence_path(tmp_path, "link")
 
 
+def test_reject_run_conditions_different_from_report(tmp_path):
+    fixture(tmp_path)
+    path = tmp_path / "strict/run.json"
+    run = json.loads(path.read_text())
+    run["match"]["seed"] += 1
+    path.write_text(json.dumps(run))
+    with pytest.raises(ValueError, match="Mismatched strict conditions"):
+        make_manifest(tmp_path, list(REQUIRED), REV)
+
+
 def test_reject_failed_consistency(tmp_path):
     fixture(tmp_path)
     path = tmp_path / "strict/consistency.json"
@@ -58,3 +70,28 @@ def test_reject_failed_consistency(tmp_path):
     path.write_text(json.dumps(evidence))
     with pytest.raises(ValueError, match="strict update evidence"):
         make_manifest(tmp_path, list(REQUIRED), REV)
+
+
+def test_probe_integrity_rejects_missing_or_changed_artifact(tmp_path):
+    from tools.validation.kimi_k31_evidence_bundle import make_probe_manifest
+
+    artifact = tmp_path / "probe.log"
+    artifact.write_text("test fixture\n")
+    manifest = make_probe_manifest(tmp_path, [artifact.name], REV)
+    verify(tmp_path, manifest)
+    artifact.write_text("different\n")
+    with pytest.raises(ValueError, match="changed"):
+        verify(tmp_path, manifest)
+    artifact.unlink()
+    with pytest.raises(ValueError, match="Missing"):
+        verify(tmp_path, manifest)
+
+
+def test_probe_schema_cannot_claim_full_acceptance(tmp_path):
+    from tools.validation.kimi_k31_evidence_bundle import make_probe_manifest
+
+    (tmp_path / "probe.log").write_text("test fixture\n")
+    manifest = make_probe_manifest(tmp_path, ["probe.log"], REV)
+    manifest["schema"] = "kimi-k31.cuda-bundle.v1"
+    with pytest.raises(ValueError, match="required CUDA evidence"):
+        verify(tmp_path, manifest)

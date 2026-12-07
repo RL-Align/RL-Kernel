@@ -37,19 +37,35 @@ def hash_file(path):
     return {"sha256": h.hexdigest(), "bytes": size}
 
 
-def make_manifest(root, paths, revision):
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+def hash_artifacts(root, paths, revision):
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Require full RL-Kernel source commit SHA")
+    if not paths or any(not isinstance(path, str) for path in paths):
+        raise ValueError("Require explicit artifact paths")
     if len(paths) != len(set(paths)):
         raise ValueError("Duplicate artifacts")
-    if not set(REQUIRED).issubset(paths):
-        raise ValueError("Missing required CUDA evidence files")
     entries = {}
     for name in sorted(paths):
         record = hash_file(evidence_path(root, name))
         if record["bytes"] == 0:
             raise ValueError(f"Empty evidence file: {name}")
         entries[name] = record
+    return entries
+
+
+def make_probe_manifest(root, paths, revision):
+    return {
+        "schema": "kimi-k31.cuda-probe-bundle.v1",
+        "rlk_revision": revision,
+        "artifacts": hash_artifacts(root, paths, revision),
+        "scope": "single-device probe artifact integrity",
+    }
+
+
+def make_manifest(root, paths, revision):
+    entries = hash_artifacts(root, paths, revision)
+    if not set(REQUIRED).issubset(entries):
+        raise ValueError("Missing required CUDA evidence files")
 
     def read(name):
         return json.loads(evidence_path(root, name).read_text())
@@ -73,9 +89,16 @@ def make_manifest(root, paths, revision):
             raise ValueError(f"Wrong {arm} source revision")
         if run.get("state") != "observed" or run.get("arm") != arm:
             raise ValueError(f"Invalid {arm} run identity")
-        if not (run["run_id"] == conditions[f"{arm}_run_id"] == perf[arm]["run_id"]):
+        run_id = run.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError(f"Missing {arm} run ID")
+        if not (run_id == conditions[f"{arm}_run_id"] == perf[arm]["run_id"]):
             raise ValueError(f"Mismatched {arm} run IDs")
-        runs[arm] = run["run_id"]
+        runs[arm] = run_id
+        if not isinstance(run.get("match"), dict) or run["match"] != conditions.get("match"):
+            raise ValueError(f"Mismatched {arm} conditions")
+    if runs["native"] == runs["strict"]:
+        raise ValueError("Two independent run IDs required")
     if parity["run_id"] != runs["strict"]:
         raise ValueError("Consistency report belongs to another run")
     return {
@@ -87,9 +110,13 @@ def make_manifest(root, paths, revision):
 
 
 def verify(root, manifest):
-    if manifest.get("schema") != "kimi-k31.cuda-bundle.v1":
+    builder = {
+        "kimi-k31.cuda-bundle.v1": make_manifest,
+        "kimi-k31.cuda-probe-bundle.v1": make_probe_manifest,
+    }.get(manifest.get("schema"))
+    if builder is None:
         raise ValueError("Unknown manifest schema")
-    rebuilt = make_manifest(root, list(manifest["artifacts"]), manifest["rlk_revision"])
+    rebuilt = builder(root, list(manifest["artifacts"]), manifest["rlk_revision"])
     if rebuilt != manifest:
         raise ValueError("Evidence bundle contents or metadata changed")
 
@@ -99,17 +126,19 @@ def main():
     p.add_argument("--root", type=Path, required=True)
     p.add_argument("--manifest", type=Path, required=True)
     sub = p.add_subparsers(dest="action", required=True)
-    build = sub.add_parser("create")
-    build.add_argument("--revision", required=True)
-    build.add_argument("--artifact", action="append", required=True)
+    for action in ("create", "create-probe"):
+        build = sub.add_parser(action)
+        build.add_argument("--revision", required=True)
+        build.add_argument("--artifact", action="append", required=True)
     sub.add_parser("verify")
     args = p.parse_args()
     root = args.root.resolve()
-    if args.action == "create":
+    if args.action in ("create", "create-probe"):
         for path in args.artifact:
             if (root / path).resolve() == args.manifest.resolve():
                 raise ValueError("Manifest cannot hash itself")
-        result = make_manifest(root, args.artifact, args.revision)
+        builder = make_manifest if args.action == "create" else make_probe_manifest
+        result = builder(root, args.artifact, args.revision)
         with args.manifest.open("x") as stream:
             json.dump(result, stream, indent=2)
             stream.write("\n")
