@@ -69,7 +69,7 @@ def _rejections(local_world: int) -> dict[str, str]:
     """Unsupported SP combinations; every one must raise ``SPLayoutError``."""
 
     full, reduced = tpm.K31TPGeometry(), tpm.K31TPGeometry.reduced()
-    probes = {
+    probes: dict[str, dict[str, Any]] = {
         "sp_tp1": dict(geometry=full, tp=1, sp=True),
         "sp_tp3": dict(geometry=full, tp=3, sp=True),
         "sp_tp16_two_nodes": dict(geometry=full, tp=16, sp=True),

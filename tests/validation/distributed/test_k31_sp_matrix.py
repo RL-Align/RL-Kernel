@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import socket
 from datetime import timedelta
+from typing import Any
 
 import pytest
 import torch
@@ -208,7 +209,7 @@ def _worker(rank: int, world: int, port: int, fixture: str, queue) -> None:
         timeout=timedelta(minutes=10),
     )
     try:
-        results = {}
+        results: dict[Any, Any] = {}
         ref_ctx = spm.SPContext(tp_size=1, tp_rank=0, group=None, case=tpm.STRICT_CASE)
         results[(1, False, 1, "strict")] = _payload(spm.run_sp_chain(fixture, ref_ctx))
         cases = [spm.STRICT_SP_CASE] + [
@@ -262,7 +263,7 @@ def _worker(rank: int, world: int, port: int, fixture: str, queue) -> None:
                 }
             else:
                 part = None
-            parts = [None] * world
+            parts: list[Any] = [None] * world
             dist.all_gather_object(parts, part)
             if rank == world - 1:
                 lead = sorted(
