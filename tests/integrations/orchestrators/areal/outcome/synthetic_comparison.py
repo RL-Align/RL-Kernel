@@ -57,10 +57,12 @@ class Arm:
     rl_kernel_commit: str = "0" * 40
     eval_std: float = 0.012
 
+    run_suffix: str = "r"  # "a" = task 20's queue naming
+
     @property
     def run_id(self) -> str:
         base = f"{self.phase}-{self.arm}-s{self.seed}"
-        return base if self.attempt == 1 else f"{base}-r{self.attempt}"
+        return base if self.attempt == 1 else f"{base}-{self.run_suffix}{self.attempt}"
 
 
 def _score(a: Arm, bench: str, updates: int) -> float:

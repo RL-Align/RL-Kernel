@@ -444,3 +444,54 @@ def test_renamed_attempt_sharing_a_run_id_is_named_by_its_directory(tmp_path, vi
     attempt = next(a for a in built["_attempts"] if a.run_id == moved.name)
     assert attempt.record["declared_run_id"] == first.run_id
     assert _row(built, "B2")["verdict"]["verdict"] == "worthwhile"
+
+
+def _task20_comparison(arms, primaries, outcomes):
+    """comparison.json as task 20's queue writes it (full_comparison.v1)."""
+
+    phases: dict = {}
+    for a in arms:
+        seed = phases.setdefault(a.phase, {"seeds": {}})["seeds"].setdefault(
+            str(a.seed), {"native_cell": f"{a.phase}/B0/s{a.seed}", "arms": {}}
+        )
+        cell = seed["arms"].setdefault(
+            a.arm, {"cell": f"{a.phase}/{a.arm}/s{a.seed}", "attempts": []}
+        )
+        cell["attempts"].append(
+            {"run_id": a.run_id, "attempt": a.attempt, "outcome": outcomes.get(a.run_id, "done")}
+        )
+        cell["primary"] = primaries.get((a.arm, a.seed), a.run_id)
+    return {
+        "schema": CQ.FULL_COMPARISON_SCHEMA,
+        "protocol": "areal-dense-v0 0.1.0",
+        "frozen_targets": {"math500": 0.66, "aime2024": 0.19},
+        "selection": {"arms": ["B2"], "outcome": "confirm_arm"},
+        "phases": phases,
+    }
+
+
+def test_task20_comparison_format_and_queue_primary(tmp_path, view):
+    native = _native()
+    arms = _arm("B2")
+    failed = replace(arms[0], stop_at=100, status="failed")
+    rerun = replace(arms[0], attempt=2, rerun_of=failed.run_id, run_suffix="a")
+    exhausted = replace(arms[2], stop_at=150, status="failed")
+    runs = native + [failed, rerun, arms[1], exhausted]
+    for a in runs:
+        SC.write_run(tmp_path, a)
+    data = _task20_comparison(runs, {}, {failed.run_id: "failed", exhausted.run_id: "failed"})
+    (tmp_path / "comparison.json").write_text(json.dumps(data))
+    comparison = CQ.load_comparison(tmp_path / "comparison.json")
+    assert comparison["seeds"] == [1, 2, 3] and comparison["selected_arms"] == ["B2"]
+    attempts = [CQ.load_attempt(p) for p in CQ.find_records([tmp_path])]
+    built = CQ.build(attempts, view, comparison=comparison, pilot_records=[])
+    roles = {a["run_id"]: a for a in built["attempts"]}
+    assert rerun.run_id.endswith("-a2") and roles[rerun.run_id]["attempt"] == 2
+    assert roles[rerun.run_id]["role"] == "analysis"
+    assert "queue outcome failed" in roles[failed.run_id]["reason"]
+    # The queue reports an exhausted cell's failed run; it is analysed but incomplete.
+    assert roles[exhausted.run_id]["role"] == "analysis"
+    row = _row(built, "B2")
+    assert row["vs_native"]["arm_incomplete_seeds"] == [3]
+    assert row["verdict"]["verdict"] in ("inconclusive", "not_worthwhile")
+    assert any("did not complete" in r for r in row["verdict"]["reasons"])

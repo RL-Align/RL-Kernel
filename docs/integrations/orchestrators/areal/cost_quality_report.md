@@ -27,7 +27,7 @@ takes the root or run directories; every `run_record.json` below them is read.
 ```text
 <ROOT>/
   comparison.json            # optional; see below
-  <phase>-<arm>-s<seed>[-r<attempt>]/
+  runs/<phase>-<arm>-s<seed>[-a<attempt>]/   # task 20 queue layout
     run_spec.json            # arm, phase, mode, seed, attempt, rerun_of, deviations
     revisions.json           # RL-Kernel, AReaL, engines, model hashes
     launch/{run.json, stats.jsonl, config.yaml}
@@ -41,14 +41,26 @@ takes the root or run directories; every `run_record.json` below them is read.
   is reported in its own group, keyed by (phase, mode).
 - **Attempts.** The protocol allows one rerun of a failed run with the same
   seed, and both are reported. The attempt comes from `run_spec.json`
-  (`attempt`, `rerun_of`), else from a `-r<N>` suffix of the run id. For each
-  (phase, arm, seed) the **analysis run** is the latest attempt that completed
-  its step budget; every other attempt is listed with its status.
-- **`comparison.json`** (optional): protocol id and version, frozen targets,
-  selected arms and the pilot decision that selected them, seeds, step
-  budgets, the evaluation engine, and a role per run (`primary`, `rerun`,
-  `excluded` with a reason). Without it, everything is inferred from the
-  records and the report says so.
+  (`attempt`, `rerun_of`), else from an `-a<N>` (task 20) or `-r<N>` suffix of
+  the run id. For each (phase, arm, seed) the **analysis run** is the one
+  `comparison.json` names, else the latest attempt that completed its step
+  budget; every other attempt is listed with its status. A directory renamed
+  after the run is named by its directory (the record's id is kept as
+  `declared_run_id`), and a record left `running` next to `STOP.txt` counts
+  as cancelled.
+- **`comparison.json`** (optional), in either of two schemas:
+  - task 20's queue file (`rlkernel.areal.outcome.full_comparison.v1`:
+    phases → seeds → arms → attempts, with the cell's `primary` attempt);
+  - this report's flat form (`rlkernel.areal.outcome.comparison.v1`):
+    protocol id and version, frozen targets, selected arms and the pilot
+    decision that selected them, seeds, step budgets, the evaluation engine,
+    and a role per run (`first`, `rerun`, `analysis`, or `excluded` with a
+    reason).
+
+  A run named as the analysis run (task 20's `primary`) is used for its
+  (phase, arm, seed) even when it did not complete its budget; the verdict
+  then lists that seed as incomplete. Without the file, everything is
+  inferred from the records and the report says so.
 - **Excluded runs.** A run that deviates from the protocol
   (`deviations_from_protocol`: smoke, calibration) or that `comparison.json`
   marks `excluded` is listed but never enters a statistic.

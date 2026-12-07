@@ -46,6 +46,8 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_vie
 
 SCHEMA = "rlkernel.areal.outcome.cost_quality.v1"
 COMPARISON_SCHEMA = "rlkernel.areal.outcome.comparison.v1"
+# Written by task 20's queue (``full_comparison.py``): phases -> seeds -> arms -> attempts.
+FULL_COMPARISON_SCHEMA = "rlkernel.areal.outcome.full_comparison.v1"
 HEADLINE_PHASE = "full_async"
 CANDIDATE_ARMS = ("B1", "B2")
 CORRECTION_ARM = "B0+"
@@ -69,7 +71,7 @@ CORRECTION_FIELDS = (
 STALENESS_FIELDS = ("lag0_fraction", "lag1_fraction", "lag2plus_fraction", "mean_lag", "max_lag")
 TARGET_SOURCES = ("frozen_protocol", "frozen_comparison", "pilot_a_b0", "group_b0", "none")
 CONFIRMATORY_TARGETS = ("frozen_protocol", "frozen_comparison", "pilot_a_b0")
-_RERUN_SUFFIX = re.compile(r"-r(\d+)$")
+_RERUN_SUFFIX = re.compile(r"-[ra](\d+)$")  # -r2 (this report's fixtures), -a2 (task 20)
 
 VERDICTS = ("worthwhile", "not_worthwhile", "inconclusive", "descriptive")
 RECOMMENDATIONS = {
@@ -205,20 +207,71 @@ def attempt_from_record(record: Mapping[str, Any]) -> Attempt:
     return Attempt(dict(record), None, {}, int(attempt), record.get("rerun_of"))
 
 
+def normalize_full_comparison(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Task 20's ``full_comparison.v1`` as this report's comparison form.
+
+    Every attempt becomes a ``runs`` entry; the cell's ``primary`` attempt (task 20's choice:
+    its last attempt that ended, not cancelled) gets ``role: analysis``.
+    """
+
+    runs = []
+    for phase, phase_data in (data.get("phases") or {}).items():
+        for seed, seed_data in (phase_data.get("seeds") or {}).items():
+            for arm, cell in (seed_data.get("arms") or {}).items():
+                for attempt in cell.get("attempts") or []:
+                    runs.append(
+                        {
+                            "run_id": attempt.get("run_id"),
+                            "phase": phase,
+                            "arm": arm,
+                            "seed": int(seed),
+                            "attempt": attempt.get("attempt"),
+                            "role": (
+                                "analysis"
+                                if attempt.get("run_id") == cell.get("primary")
+                                else "attempt"
+                            ),
+                            "outcome": attempt.get("outcome"),
+                            "reason": attempt.get("reason"),
+                        }
+                    )
+    selection = data.get("selection") or {}
+    seeds = (data.get("phases") or {}).get(HEADLINE_PHASE, {}).get("seeds") or {}
+    return {
+        "schema": COMPARISON_SCHEMA,
+        "source_schema": FULL_COMPARISON_SCHEMA,
+        "protocol": data.get("protocol"),
+        "protocol_sha256": data.get("protocol_sha256"),
+        "frozen_targets": data.get("frozen_targets") or {},
+        "selected_arms": selection.get("arms"),
+        "selected_by": selection.get("outcome") or selection.get("reason"),
+        "seeds": sorted(int(seed) for seed in seeds),
+        "runs": runs,
+    }
+
+
 def load_comparison(path: Path | None) -> dict[str, Any] | None:
+    """``comparison.json``: this report's schema, or task 20's ``full_comparison.v1``."""
+
     if path is None or not path.is_file():
         return None
     data = _read_json(path)
+    if data.get("schema") == FULL_COMPARISON_SCHEMA:
+        return normalize_full_comparison(data)
     if data.get("schema") != COMPARISON_SCHEMA:
-        raise ValueError(f"{path.name}: schema must be {COMPARISON_SCHEMA!r}")
+        raise ValueError(
+            f"{path.name}: schema must be {COMPARISON_SCHEMA!r} or {FULL_COMPARISON_SCHEMA!r}"
+        )
     return data
 
 
 def assign_roles(attempts: Sequence[Attempt], comparison: Mapping[str, Any] | None) -> None:
     """Mark each attempt analysis / superseded / unusable / excluded, with a reason.
 
-    Per (phase, mode, arm, seed) the analysis run is the latest attempt that completed its
-    step budget; if none did, no attempt is analysed and every attempt is listed as unusable.
+    Per (phase, mode, arm, seed) the analysis run is the attempt comparison.json names with
+    ``role: analysis`` (task 20's ``primary``), else the latest attempt that completed its
+    step budget; if neither exists, no attempt is analysed and every attempt is listed as
+    unusable.
     """
 
     ids = [a.run_id for a in attempts]
@@ -244,20 +297,33 @@ def assign_roles(attempts: Sequence[Attempt], comparison: Mapping[str, Any] | No
             by_key[attempt.key].append(attempt)
     for members in by_key.values():
         members.sort(key=lambda a: (a.attempt, a.run_id))
+        declared_primary = [a for a in members if roles.get(a.run_id, {}).get("role") == "analysis"]
         completed = [a for a in members if a.completed]
-        chosen = completed[-1] if completed else None
+        candidates = declared_primary or completed
+        chosen: Attempt | None = candidates[-1] if candidates else None
         for attempt in members:
+            outcome = roles.get(attempt.run_id, {}).get("outcome")
             if attempt is chosen:
                 attempt.role = "analysis"
                 attempt.reason = f"attempt {attempt.attempt}" + (
                     " (rerun)" if attempt.attempt > 1 else ""
                 )
+                if declared_primary:
+                    attempt.reason += "; named in comparison.json"
+                if not attempt.completed:
+                    attempt.reason += (
+                        f"; ended {attempt.record.get('status')} at "
+                        f"{attempt.record.get('steps_completed')}/"
+                        f"{attempt.record.get('steps_planned')}"
+                    )
             elif chosen is not None:
                 attempt.role = "superseded"
                 attempt.reason = (
                     f"status {attempt.record.get('status')} at "
                     f"{attempt.record.get('steps_completed')}/"
-                    f"{attempt.record.get('steps_planned')}; rerun {chosen.run_id} used"
+                    f"{attempt.record.get('steps_planned')}"
+                    + (f" (queue outcome {outcome})" if outcome else "")
+                    + f"; {chosen.run_id} used"
                 )
             else:
                 attempt.role = "unusable"
@@ -573,6 +639,8 @@ def compare(
         "seeds": list(seeds),
         "paired_seeds": paired,
         "arm_missing_seeds": [s for s in seeds if s not in arm],
+        "arm_incomplete_seeds": [s for s in paired if not arm[s].attempt.completed],
+        "ref_incomplete_seeds": [s for s in paired if not ref[s].attempt.completed],
         "ref_missing_seeds": [s for s in seeds if s not in ref],
         "quality": quality,
         "cost": cost,
@@ -640,6 +708,14 @@ def verdict(
         failed.append("reaches the target in as many seeds as native")
     if cmp["arm_missing_seeds"]:
         reasons.append(f"arm has no completed run for seeds {cmp['arm_missing_seeds']}")
+    if cmp["arm_incomplete_seeds"]:
+        reasons.append(
+            f"arm's run did not complete its budget for seeds {cmp['arm_incomplete_seeds']}"
+        )
+    if cmp["ref_incomplete_seeds"]:
+        reasons.append(
+            f"native's run did not complete its budget for seeds {cmp['ref_incomplete_seeds']}"
+        )
     if cmp["ref_missing_seeds"]:
         reasons.append(f"native has no completed run for seeds {cmp['ref_missing_seeds']}")
     if target_note:
