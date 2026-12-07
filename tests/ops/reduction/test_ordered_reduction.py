@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Check both public signatures and run each registered PyTorch ordering on CPU.
+"""Check the public signatures and run each registered PyTorch ordering on CPU.
 
-The signature and empty-shape tests run with an empty registry. Registering a
+The signature tests run with an empty registry. Registering a
 strategy enables the row, cancellation and combiner cases through ``order``.
 """
 
@@ -14,13 +14,14 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
-from rl_engine.reference.reduction import ordered
+from rl_engine.reference.reduction import ReductionOrdering, ordered
 
 pytestmark = pytest.mark.unit
 
 # Keep the expected caller signatures independent of both backend declarations.
 _PUBLIC_SIGNATURES = {
+    "add": "(left, right)",
+    "mul": "(left, right)",
     "sum": "(input, axis=None, reduction_ordering=None)",
     "reduce": "(input, axis, combine_fn, reduction_ordering=None)",
 }
@@ -35,10 +36,16 @@ def _call_signature(fn):
 @pytest.mark.parametrize(("name", "expected"), _PUBLIC_SIGNATURES.items())
 def test_public_signatures(name, expected):
     """Check the eager callable and the Triton source declaration on any CPU installation."""
-    assert _call_signature(getattr(ordered, name)) == expected
+    fn = getattr(ordered, name)
+    assert _call_signature(fn) == expected
+    if name in ("sum", "reduce"):
+        assert signature(fn).parameters["reduction_ordering"].annotation == ReductionOrdering | None
+        filename = "ordered.py"
+    else:
+        filename = "order/combiners.py"
 
     # Check the kernel declaration even on hosts where Triton cannot be imported.
-    source = files("rl_engine").joinpath("backends/shared/triton/reduction/ordered.py")
+    source = files("rl_engine").joinpath("backends/shared/triton/reduction", filename)
     module = ast.parse(source.read_text(encoding="utf-8"))
     matches = [
         node.args for node in module.body if isinstance(node, ast.FunctionDef) and node.name == name
@@ -59,14 +66,16 @@ def test_triton_jit_signatures(name, expected):
     pytest.importorskip("triton.runtime.jit", reason="Inspecting the JIT wrapper requires Triton")
     from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
 
+    assert ordered.ReductionOrdering is triton_ordered.ReductionOrdering is ReductionOrdering
     assert _call_signature(getattr(triton_ordered, name).fn) == expected
 
 
-def test_registered_ordering(order):
-    """Select a strategy by its public string value and check one result per row."""
-    x = torch.tensor([[1, 2], [3, 4]], dtype=torch.float32)
-    expected = torch.tensor([3, 7], dtype=x.dtype)
-    result = ordered.sum(x, axis=1, reduction_ordering=order)
+@pytest.mark.parametrize("axis", [None, -3, -2, -1, 0, 1, 2])
+def test_registered_ordering(order, axis):
+    """Select each axis of a strided tensor using exactly representable sums."""
+    x = torch.arange(64, dtype=torch.float32).reshape(2, 4, 8).transpose(0, 1)
+    expected = x.sum(dim=axis)
+    result = ordered.sum(x, axis=axis, reduction_ordering=order)
     assert result.dtype == expected.dtype
     assert torch.equal(result, expected)
 
@@ -74,13 +83,15 @@ def test_registered_ordering(order):
 @pytest.mark.parametrize("length", [1, 5, 255, 256, 257, 513])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_sum_row_boundaries(order, length, dtype):
-    """Check exactly representable row sums at small widths and around a 256-column boundary."""
-    x = torch.zeros((3, length), dtype=dtype)
-    x[:, ::8] = torch.tensor([[1], [-1], [2]], dtype=dtype)
-    x[:, 255::256] += 2
-    x[:, -1] += 3
+    """Fill the valid lanes, then reduce the same zero-padded width used by a Triton caller."""
+    width = 1 << (length - 1).bit_length()
+    x = torch.zeros((3, width), dtype=dtype)
+    valid = x[:, :length]
+    valid[:, ::8] = torch.tensor([[1], [-1], [2]], dtype=dtype)
+    valid[:, 255::256] += 2
+    valid[:, -1] += 3
     # Every possible subtotal is a small, exactly representable integer, even in BF16.
-    expected = x.to(torch.float64).sum(dim=-1).to(dtype)
+    expected = valid.to(torch.float64).sum(dim=-1).to(dtype)
     actual = ordered.sum(x, axis=-1, reduction_ordering=order)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -94,7 +105,7 @@ def test_cancellation_row(order, dtype, magnitude, bits, check_row_results):
     row = torch.tensor([magnitude, 1, -magnitude, 1], dtype=dtype)
     # Both magnitudes are large enough to lose a unit term in the input dtype.
     rfc_sums = {"LEFT_FOLD": 1.0, "INNER_TREE": 0.0, "COLUMN_FOLD_256": 2.0}
-    name = ReductionOrdering(order).name
+    name = order.name
     assert name in rfc_sums, f"Add the expected cancellation result for {name}"
     expected = row.new_tensor(rfc_sums[name])
 
@@ -125,7 +136,7 @@ def test_cancellation_row(order, dtype, magnitude, bits, check_row_results):
 
 @pytest.mark.parametrize(
     ("combine", "expected"),
-    [(torch.add, [-1, 1, 0]), (torch.mul, [-6, -20, 0]), (torch.sub, [5, -9, 0])],
+    [(ordered.add, [-1, 1, 0]), (ordered.mul, [-6, -20, 0]), (torch.sub, [5, -9, 0])],
 )
 def test_nonempty_reduce(order, combine, expected):
     """Check the built-in combiners and left/right operand order for custom subtraction."""
@@ -134,27 +145,103 @@ def test_nonempty_reduce(order, combine, expected):
     torch.testing.assert_close(result, x.new_tensor(expected), rtol=0, atol=0)
 
 
-def test_invalid_combiner():
-    """Reject a non-callable combiner before attempting to select a strategy."""
-    x = torch.ones(2, 1)
-    with pytest.raises(TypeError, match="combine_fn"):
-        ordered.reduce(x, 1, None)
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint16, torch.uint32, torch.uint64])
+@pytest.mark.parametrize(
+    ("combine_fn", "native"), [(ordered.add, torch.add), (ordered.mul, torch.mul)]
+)
+def test_integer_combiner_uses_native_torch_arithmetic(order, dtype, combine_fn, native):
+    """One pair produces the supplied PyTorch operation's result or its native error."""
+    x = torch.tensor([1, 1], dtype=dtype)
+    try:
+        expected = native(x[:1], x[1:])
+    except RuntimeError as error:
+        with pytest.raises(type(error)):
+            ordered.reduce(x, 0, combine_fn, order)
+    else:
+        result = ordered.reduce(x, 0, combine_fn, order)
+        assert result.dtype == expected.dtype and torch.equal(result, expected[0])
 
 
-@pytest.mark.parametrize(("shape", "axis"), [((2, 0), -1), ((2, 0, 3), -2), ((0, 3), None)])
-def test_zero_length_axis_is_rejected(shape, axis):
-    """Reject an empty reduction axis for both explicit-axis and whole-tensor calls."""
-    x = torch.empty(shape)
-    with pytest.raises(ValueError, match="nonempty reduction axis"):
-        ordered.sum(x, axis)
-    with pytest.raises(ValueError, match="nonempty reduction axis"):
-        ordered.reduce(x, axis, torch.sub)
+def test_invalid_combiner(order):
+    """Combining two values calls the supplied binary function."""
+    with pytest.raises(TypeError):
+        ordered.reduce(torch.ones(2), 0, None, order)
 
 
-def test_empty_batch_with_nonempty_axis():
+def test_column_order_and_padding():
+    order = ReductionOrdering.COLUMN_FOLD_256
+    row = torch.zeros(1024)
+    row[:513:256] = torch.tensor([1e8, -1e8, 1])
+    assert ordered.sum(row, reduction_ordering=order).item() == 1
+    negative_zeros = torch.full((1024,), -0.0)
+    total = ordered.sum(negative_zeros, reduction_ordering=order)
+    assert torch.equal(total.view(torch.int32), negative_zeros[0].view(torch.int32))
+    # The three zero lanes supplied by the caller participate in the averaging tree.
+    tile = torch.tensor([7.0, 7.0, 7.0, 7.0, 7.0, 0.0, 0.0, 0.0])
+    assert ordered.reduce(tile, 0, lambda a, b: (a + b) / 2, order).item() == 35 / 8
+
+
+def test_column_fold_combiner_operands():
+    """Track a non-last axis through the block fold and all eight half merges."""
+    tile = torch.arange(1024).reshape(1, 1024, 1).expand(2, 1024, 2)
+    calls = []
+
+    def keep_left(left, right):
+        calls.append((tuple(left.shape), left[0, 0].item(), right[0, 0].item()))
+        return left
+
+    result = ordered.reduce(tile, 1, keep_left, ReductionOrdering.COLUMN_FOLD_256)
+    assert result.shape == (2, 2)
+    assert calls == [((4, 256), 0, offset) for offset in (256, 512, 768)] + [
+        ((4, distance), 0, distance) for distance in (128, 64, 32, 16, 8, 4, 2, 1)
+    ]
+
+
+@pytest.mark.parametrize("bits", [-0x80000000, 0x7F800001], ids=["negative_zero", "signaling_nan"])
+def test_single_leaf_preserves_bits(order, bits):
+    """A scalar keeps its shape and bits without calling the combiner."""
+    x = torch.tensor(bits, dtype=torch.int32).view(torch.float32)
+    combine = Mock()
+    for result in (
+        ordered.sum(x, reduction_ordering=order),
+        ordered.reduce(x, 0, torch.add, order),
+        ordered.reduce(x, 0, torch.mul, order),
+        ordered.reduce(x, -1, combine, order),
+    ):
+        assert result.shape == ()
+        assert result.view(torch.int32).item() == bits
+    combine.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("shape", "axis"),
+    [((), -2), ((), 1), ((4,), -2), ((4,), 1), ((2, 4), -3), ((2, 4), 2)],
+)
+def test_axis_out_of_range(order, shape, axis):
+    """Reject either end of the axis range with the Triton assertion's message."""
+    with pytest.raises(IndexError, match="^axis out of range$"):
+        ordered.sum(torch.ones(shape), axis=axis, reduction_ordering=order)
+
+
+def test_unknown_order():
+    with pytest.raises(ValueError, match="^unknown reduction_ordering$"):
+        ordered.sum(torch.tensor(0.0), reduction_ordering="UNKNOWN")
+
+
+def test_caller_handles_logical_empty_rows(order):
+    """A caller can distinguish a fully masked row from a row of real zeros."""
+    x = torch.tensor([[9.0, 9.0], [0.0, 0.0]])
+    lengths = torch.tensor([0, 2])
+    valid = torch.arange(2) < lengths[:, None]
+    totals = ordered.sum(torch.where(valid, x, 0.0), 1, order)
+    assert totals.tolist() == [0.0, 0.0]
+    assert torch.where(lengths == 0, 7.0, totals).tolist() == [7.0, 0.0]
+
+
+def test_empty_batch_with_nonempty_axis(order):
     """Preserve the output shape, dtype and gradient connection when there are zero rows."""
-    x = torch.empty(0, 3, requires_grad=True)
-    result = ordered.sum(x, axis=1)
+    x = torch.empty(0, 4, requires_grad=True)
+    result = ordered.reduce(x, 1, torch.add, order)
     assert result.shape == (0,) and result.dtype == x.dtype
     result.sum().backward()
     assert x.grad is not None and x.grad.shape == x.shape

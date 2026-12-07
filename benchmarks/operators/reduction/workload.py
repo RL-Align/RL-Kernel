@@ -79,5 +79,5 @@ def torch_rows(x, operation="sum", reduction_ordering=None):
     """Run the matching eager operation along the last axis of the same input."""
     if operation == "sum":
         return torch_ordered.sum(x, -1, reduction_ordering)
-    combine = {"add": torch.add, "mul": torch.mul, "sub": torch.sub}[operation]
+    combine = {"add": torch_ordered.add, "mul": torch_ordered.mul, "sub": torch.sub}[operation]
     return torch_ordered.reduce(x, -1, combine, reduction_ordering)

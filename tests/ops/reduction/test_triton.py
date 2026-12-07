@@ -27,20 +27,46 @@ if torch.cuda.is_available():
 
     @triton.jit
     def _custom_add(a, b):
-        """Add two leaves using custom-combiner initialization."""
+        """Exercise a user-supplied addition."""
         return a + b
 
     @triton.jit
-    def _two_tile_left_fold(x, out, ORDER: tl.constexpr):
-        """Carry a scalar across two separately loaded tiles in the same program."""
-        offsets = tl.arange(0, 2)
-        first = ordered.sum(tl.load(x + offsets), reduction_ordering=ORDER)
-        second = tl.load(x + 2 + offsets)
-        tl.store(out, ordered._left_fold(second, 0, ordered.add, initial=first))
+    def _column_sum(x, out):
+        row = tl.load(x + tl.arange(0, 512))
+        order: tl.constexpr = ordered.ReductionOrdering.COLUMN_FOLD_256
+        total = ordered.sum(row, reduction_ordering=order)
+        tl.store(out, total)
+
+    @triton.jit
+    def _both_orders(x, out):
+        """Use both enum members and the default in the same compiled kernel."""
+        row = tl.load(x + tl.arange(0, 4))
+        column: tl.constexpr = ordered.ReductionOrdering.COLUMN_FOLD_256
+        left: tl.constexpr = ordered.ReductionOrdering.LEFT_FOLD
+        tl.store(out, ordered.sum(row))
+        tl.store(out + 1, ordered.sum(row, reduction_ordering=column))
+        tl.store(out + 2, ordered.sum(row, reduction_ordering=left))
+
+    @triton.jit
+    def _two_tile_left_fold(x, out, COLS: tl.constexpr):
+        """Continue from a scalar or from one accumulator per column."""
+        offsets = tl.arange(0, 2 * COLS)
+        first = tl.load(x + offsets)
+        second = tl.load(x + 2 * COLS + offsets)
+        if COLS > 1:
+            first = tl.reshape(first, (2, COLS))
+            second = tl.reshape(second, (2, COLS))
+        order: tl.constexpr = ordered.ReductionOrdering.LEFT_FOLD
+        partial = ordered.sum(first, 0, reduction_ordering=order)
+        result = ordered._left_fold(second, 0, ordered.add, initial=partial)
+        if COLS == 1:
+            tl.store(out, result)
+        else:
+            tl.store(out + tl.arange(0, COLS), result)
 
     @triton.jit
     def _single_leaf(x, out, ORDER: tl.constexpr):
-        """Compare the initialization of three combiners on the same scalar."""
+        """Compare three combiners on the same scalar."""
         leaf = tl.load(x)
         tl.store(out, ordered.reduce(leaf, 0, _custom_add, ORDER))
         tl.store(out + 1, ordered.sum(leaf, reduction_ordering=ORDER))
@@ -71,7 +97,7 @@ pytestmark = [
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("length", [1, 5, 255, 256, 257, 513])
 def test_row_conformance(order, check_row_results, operation, dtype, length):
-    """Compare the middle strided row in training with the same compact row in inference."""
+    """Compare a strided training row with the same compact inference row."""
     width = 1 << (length - 1).bit_length()
     stride_two = torch.full((3, 2 * width), torch.nan, device="cuda", dtype=dtype)[:, 1::2]
     stride_two.fill_(1 if operation == "mul" else 0)
@@ -115,9 +141,10 @@ def test_fused_caller_handles_masked_lanes(order):
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-def test_single_leaf(order):
-    """Preserve the negative-zero bit for a custom combiner and built-in multiplication."""
-    x = torch.tensor(-0.0, device="cuda")
+@pytest.mark.parametrize("bits", [-0x80000000, 0x7F800001], ids=["negative_zero", "signaling_nan"])
+def test_single_leaf(order, bits):
+    """Loading a single leaf preserves its bits for all three combiners."""
+    x = torch.tensor(bits, dtype=torch.int32, device="cuda").view(torch.float32)
     actual = x.new_empty(3)
     _single_leaf[(1,)](x, actual, order, enable_fp_fusion=False)
     expected = torch.stack(
@@ -128,19 +155,47 @@ def test_single_leaf(order):
         )
     )
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    assert actual.view(torch.int32).tolist() == [bits] * 3
+
+
+def test_column_fold_negative_zero_across_blocks():
+    x = torch.full((1, 512), -0.0, dtype=torch.float32, device="cuda")
+    result = x.new_empty(1)
+    _column_sum[(1,)](x, result, enable_fp_fusion=False)
+    assert torch.equal(result.view(torch.int32), x[:, 0].view(torch.int32))
+
+
+def test_two_orderings_share_one_kernel():
+    """The default retains the column tree when the sequential fold is registered."""
+    x = torch.tensor([1e8, 1, -1e8, 1], device="cuda")
+    actual = x.new_empty(3)
+    _both_orders[(1,)](x, actual, enable_fp_fusion=False)
+    order = torch_ordered.ReductionOrdering
+    expected = torch.stack(
+        (
+            torch_ordered.sum(x),
+            torch_ordered.sum(x, reduction_ordering=order.COLUMN_FOLD_256),
+            torch_ordered.sum(x, reduction_ordering=order.LEFT_FOLD),
+        )
+    )
+    assert expected.tolist() == [2.0, 2.0, 1.0]
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
 @pytest.mark.parametrize("dtype,magnitude", [(torch.float32, 1e8), (torch.bfloat16, 1024)])
-def test_left_fold_carries_between_tiles(dtype, magnitude):
-    """Independent half-sums round to zero, whereas the continued accumulator ends at one."""
+@pytest.mark.parametrize("cols", [1, 2], ids=["scalar_carry", "column_carries"])
+def test_left_fold_carries_between_tiles(dtype, magnitude, cols):
+    """Two independently rounded half-sums give zero. Continuing the fold gives one."""
     x = torch.tensor([magnitude, 1, -magnitude, 1], device="cuda", dtype=dtype)
-    expected = torch_ordered.sum(x, reduction_ordering="LEFT_FOLD")
-    separate = torch_ordered.sum(x[:2], reduction_ordering="LEFT_FOLD") + torch_ordered.sum(
-        x[2:], reduction_ordering="LEFT_FOLD"
-    )
-    assert expected.item() == 1 and separate.item() == 0
-    actual = x.new_empty(())
-    _two_tile_left_fold[(1,)](x, actual, "LEFT_FOLD", enable_fp_fusion=False)
+    if cols == 2:
+        x = torch.stack((x, -x), dim=1)
+    order = torch_ordered.ReductionOrdering.LEFT_FOLD
+    expected = torch_ordered.sum(x, 0, order)
+    separate = torch_ordered.sum(x[:2], 0, order) + torch_ordered.sum(x[2:], 0, order)
+    assert expected.reshape(-1).tolist() == [1.0, -1.0][:cols]
+    assert torch.equal(separate, torch.zeros_like(expected))
+    actual = torch.empty_like(expected)
+    _two_tile_left_fold[(1,)](x, actual, cols, enable_fp_fusion=False)
     assert actual.dtype == expected.dtype and torch.equal(actual, expected)
 
 
@@ -153,24 +208,31 @@ def test_benchmark_row_shape(order):
 
 
 @pytest.mark.parametrize(
-    "dtype", [torch.bool, torch.int8, torch.uint16, torch.uint32, torch.uint64]
+    ("source_dtype", "operand_dtype", "value"),
+    [
+        (torch.bool, torch.int32, True),
+        (torch.int8, torch.int8, 127),
+        (torch.uint8, torch.uint8, 255),
+        (torch.uint16, torch.int32, 32768),
+        (torch.uint32, torch.int64, 2**31),
+        (torch.uint64, torch.int64, 2**31 - 1),
+    ],
 )
-def test_integer_columns(order, dtype):
-    """Keep built-in addition and multiplication in the input storage width."""
-    # The first row overflows when added or multiplied in the input storage width.
-    high = True if dtype is torch.bool else torch.iinfo(dtype).max
-    x = torch.tensor([[high, high], [1, 0]], dtype=dtype, device="cuda")
+def test_integer_columns(order, source_dtype, operand_dtype, value):
+    """Compare native add and mul on the same caller-prepared integer operands."""
+    source = torch.tensor([[value, value], [1, 0]], dtype=source_dtype, device="cuda")
+    x = source.to(operand_dtype)
     for operation in ("sum", "mul"):
         actual = triton_rows(x, operation, order)
         expected = torch_rows(x, operation, order)
-        assert actual.dtype == dtype and torch.equal(actual, expected)
+        assert actual.dtype == expected.dtype == operand_dtype and torch.equal(actual, expected)
 
 
 def test_backward_and_rollout(order, check_row_results):
-    """Compare a compiled weight gradient with an inference sum over the same contributions."""
+    """Compare a weight gradient with an inference sum over the same contributions."""
 
     class ScaleRows(torch.autograd.Function):
-        """Make the per-row reduction occur on an actual autograd backward path."""
+        """Reduce along the row on the autograd backward path."""
 
         @staticmethod
         def forward(ctx, x, weight):
@@ -180,12 +242,12 @@ def test_backward_and_rollout(order, check_row_results):
 
         @staticmethod
         def backward(ctx, grad_y):
-            """Reduce contributions to each weight with the selected ordering."""
+            """Reduce the contributions to each weight using the selected ordering."""
             (x,) = ctx.saved_tensors
             return None, triton_rows(x * grad_y, reduction_ordering=order, split_load=True)
 
     def weight_gradient(x, *, reduction_ordering):
-        """Use a unit upstream gradient to compare with a rollout sum."""
+        """Use a unit upstream gradient to compare with the inference sum."""
         weight = x.new_ones(x.shape[0], requires_grad=True)
         return torch.autograd.grad(ScaleRows.apply(x, weight).sum(), weight)[0]
 
@@ -197,3 +259,7 @@ def test_backward_and_rollout(order, check_row_results):
         inference=triton_rows,
         reduction_ordering=order,
     )
+    if order is torch_ordered.ReductionOrdering.COLUMN_FOLD_256:
+        expected = torch_rows(x, reduction_ordering=order)
+        error = (expected.double() - x.double().sum(-1)).abs()
+        assert expected.item() == 2 and error.item() == 0

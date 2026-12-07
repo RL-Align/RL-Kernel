@@ -4,8 +4,8 @@
 
 Use ``benchmark_inputs`` to create workloads and ``run_benchmark`` to time the
 callables supplied by the caller. Running this module as a CLI lists the
-providers for one operation. Pass ``--list-inputs`` to inspect its shapes or
-``--measure`` to compare output bits and time the providers on a GPU.
+providers for one operation. Use ``--list-inputs`` to inspect the shapes or
+``--measure`` to run the GPU workloads.
 """
 
 import argparse
@@ -66,8 +66,8 @@ def benchmark_inputs(
 
 def benchmark_cases(
     operation: str, orderings: Iterable[ReductionOrdering] = ReductionOrdering
-) -> Iterator[tuple[str, str | None]]:
-    """Yield ``(provider_name, ordering_value)`` keys for one operation.
+) -> Iterator[tuple[str, ReductionOrdering | None]]:
+    """Yield ``(provider_name, ordering_member)`` pairs for one operation.
 
     Pass an iterable of enum members to select strategies. The default
     visits all registered members and yields ``triton`` and ``pytorch`` for
@@ -85,8 +85,8 @@ def benchmark_cases(
     elif not orderings:
         raise ValueError(f"No benchmark cases for {operation!r} without a reduction ordering.")
     for order in orderings:
-        yield "triton", order.value
-        yield "pytorch", order.value
+        yield "triton", order
+        yield "pytorch", order
 
 
 def run_benchmark(
@@ -104,7 +104,7 @@ def run_benchmark(
     Map each selected provider name to a host callable in ``providers``. Bind
     the input, axis, combiner and any launch arguments in advance. Native
     baselines take no arguments. The ``triton`` and ``pytorch`` callables accept
-    the keyword ``reduction_ordering``. The ``tl.sum`` provider launches the
+    an ordering member as ``reduction_ordering``. The ``tl.sum`` provider launches the
     caller's native Triton kernel.
 
     Before timing a new workload, compare the two ordered outputs for each
@@ -135,7 +135,7 @@ def run_benchmark(
             call()
             synchronize()
             times.append((perf_counter_ns() - start) / 1000)
-        samples[provider, order] = times
+        samples[provider, order.value if order is not None else None] = times
     return samples
 
 
@@ -146,19 +146,20 @@ def measure(operation: str, device: str, warmup: int, repeats: int):
     for length, x in benchmark_inputs(operation, device=device):
         providers = {
             "tl.sum": partial(triton_rows, x, "native"),
-            "torch.sum": partial(torch.sum, x, dim=-1, dtype=x.dtype),
+            "torch.sum": partial(torch.sum, x, dim=-1),
             "triton": partial(triton_rows, x, operation),
             "pytorch": partial(torch_rows, x, operation),
         }
-        bits = torch.int16 if x.dtype == torch.bfloat16 else torch.int32
         for order in ReductionOrdering:
-            actual = providers["triton"](reduction_ordering=order.value)
-            expected = providers["pytorch"](reduction_ordering=order.value)
+            actual = providers["triton"](reduction_ordering=order)
+            expected = providers["pytorch"](reduction_ordering=order)
             if (
-                actual.shape != expected.shape
-                or actual.dtype != x.dtype
+                actual.dtype != x.dtype
                 or expected.dtype != x.dtype
-                or not torch.equal(actual.view(bits), expected.view(bits))
+                or actual.shape != expected.shape
+                or not torch.equal(
+                    actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+                )
             ):
                 raise ValueError(
                     f"Bit mismatch for {operation}, {order.value}, {length=}, "
@@ -187,7 +188,7 @@ def measure(operation: str, device: str, warmup: int, repeats: int):
 
 
 def main(argv: list[str] | None = None) -> None:
-    """List benchmark cases or input shapes, or measure all configurations on a GPU.
+    """List cases, show input configurations or measure providers for one operation.
 
     Pass ``--list-inputs`` for the input matrix. With an empty registry, the
     addition case listing identifies the native baselines on stderr.
@@ -198,9 +199,7 @@ def main(argv: list[str] | None = None) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--list-inputs", action="store_true", help="Show the prepared input matrix.")
     mode.add_argument(
-        "--measure",
-        action="store_true",
-        help="Verify outputs and emit timing samples as JSON lines.",
+        "--measure", action="store_true", help="Time all providers and emit JSON lines."
     )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--warmup", type=int, default=3)
@@ -241,7 +240,7 @@ def main(argv: list[str] | None = None) -> None:
             "No ordered strategies are registered. Listing native baselines only.", file=sys.stderr
         )
     for provider, order in cases:
-        print(provider, order or "-")
+        print(provider, order.value if order is not None else "-")
 
 
 if __name__ == "__main__":
