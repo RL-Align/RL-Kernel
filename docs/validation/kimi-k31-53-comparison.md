@@ -9,3 +9,9 @@ Export separate JSON manifests from the resolved runtime configuration and raw l
     python -m tools.validation.kimi_k31_comparison --native native/run.json --strict strict/run.json --out comparison.json
 
 Pass means the reported conditions match, not zero mismatch or a speedup. Use task 54 for numerical/update evidence and task 55 for timing. Start with a short matched pilot, then 10/100 steps if both paths fit. The 32 H200 cell is the initial scope; additional layouts are separate comparison cells, not silently mixed.
+
+The [single-H100 probe](../../reports/kimi-k31-h100/comparison/h100.log)
+runs independent BF16 native and deterministic Triton selected-token
+projections at shape (7, 128, 4096). The manifest in the regression test
+is a schema fixture. The reported numerical difference comes from CUDA
+execution of both projections.

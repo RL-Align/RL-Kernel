@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 MODEL_REV = "80aff651e9b2d2f5b9f70f92a0a7a77054418e16"
+MILES_REV = "e48b55133a96758c4c3de47a21c4aa14882faa47"
 MATCH_KEYS = (
     "model_revision", "miles_revision", "megatron_revision", "sglang_revision",
     "image_digest", "dataset_sha256", "topology", "workload", "sampling",
@@ -28,7 +29,9 @@ def validate_run(run, arm):
             raise ValueError(f"Missing match field: {key}")
     if match["model_revision"] != MODEL_REV:
         raise ValueError("Wrong model revision")
-    for key in ("miles_revision", "megatron_revision", "sglang_revision"):
+    if match["miles_revision"] != MILES_REV:
+        raise ValueError("Wrong Miles baseline revision")
+    for key in ("megatron_revision", "sglang_revision"):
         if not re.fullmatch(r"[0-9a-f]{40}", match[key]):
             raise ValueError(f"Unpinned {key}")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", match["image_digest"]):
@@ -59,7 +62,9 @@ def validate_run(run, arm):
         raise ValueError("Do not substitute a different native workload")
     provenance = run["provenance"]
     if arm == "strict":
-        if provenance.get("actual_mode") != "strict" or provenance.get("fallback_count") != 0:
+        fallback_count = provenance.get("fallback_count")
+        if (provenance.get("actual_mode") != "strict"
+                or type(fallback_count) is not int or fallback_count != 0):
             raise ValueError("Strict path not demonstrated")
         for key in ("train_backend_ids", "rollout_backend_ids"):
             ids = provenance.get(key)
