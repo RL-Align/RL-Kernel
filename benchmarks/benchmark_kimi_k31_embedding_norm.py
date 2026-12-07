@@ -214,7 +214,9 @@ def ulp_hist(a, b):
 
 
 def row_max_ulp(a, b):
-    return ulp_distance(a, b).view(-1, a.shape[-1]).amax(-1).tolist()
+    """Histogram of the per-row max ulp distance (rows with max 0, 1, ..., >= ULP_BINS - 1)."""
+    per_row = ulp_distance(a, b).view(-1, a.shape[-1]).amax(-1).clamp(max=ULP_BINS - 1)
+    return torch.bincount(per_row, minlength=ULP_BINS).tolist()
 
 
 def fwd_bwd(fn, x, w, dy, eps):
@@ -669,31 +671,30 @@ def plot_consistency(abl, path, plt):
     a1.set_ylabel("rows with any differing element (%)")
     a1.set_title("(a) trainer vs rollout, same inputs", fontsize=10)
 
-    # (b) per-row max ulp, trainer vs rollout, hidden width.
-    floor = 0.3
-    rows = e[hid]["row_max_ulp"]
-    nat = rows["native"]
-    a2.scatter(
-        range(len(nat)),
-        [v if v else floor for v in nat],
-        s=3,
-        color=COLORS["native_train"],
-        label=f"native trainer vs rollout: {sum(1 for v in nat if v)} / {len(nat)} rows differ",
-    )
-    a2.axhline(
-        floor,
-        color=COLORS["k31_fp32e"],
-        lw=2.5,
-        ls="--",
-        label="strict (all profiles): 0 (bitwise equal)",
-    )
+    # (b) rows by their max ulp distance, trainer vs rollout, hidden width.
+    hist = e[hid]["row_max_ulp"]
+    bins = range(ULP_BINS)
+    rows = sum(hist["native"])
+    for off, key, label in (
+        (-0.2, "native", "native trainer vs rollout"),
+        (0.2, "k31_fp32e", "k31 trainer vs rollout"),
+    ):
+        color = COLORS["native_train" if key == "native" else "k31_fp32e"]
+        a2.bar(
+            [b + off for b in bins],
+            [h if h else 0.5 for h in hist[key]],
+            0.4,
+            color=color,
+            label=label,
+        )
+        for b, h in zip(bins, hist[key], strict=True):
+            if not h:
+                a2.text(b + off, 0.6, "0", ha="center", va="bottom", fontsize=7)
     a2.set_yscale("log")
-    a2.set_ylim(0.2, 8)
-    a2.set_yticks([1, 2, 4], ["1", "2", "4"])
-    a2.yaxis.set_minor_formatter(plt.NullFormatter())
-    a2.set_xlabel("row (token) index")
-    a2.set_ylabel("per-row max |trainer - rollout| (BF16 ulp)")
-    a2.set_title(f"(b) per-row difference, {SHORT.get(hid, hid)}", fontsize=10)
+    a2.set_xticks(list(bins), [str(b) for b in range(ULP_BINS - 1)] + [f">={ULP_BINS - 1}"])
+    a2.set_xlabel("per-row max |trainer - rollout| (BF16 ulp)")
+    a2.set_ylabel(f"rows (of {rows})")
+    a2.set_title(f"(b) rows by max difference, {SHORT.get(hid, hid)}", fontsize=10)
     a2.legend(fontsize=7, loc="upper right")
 
     # (c) batch invariance of y and dx, every site (worst over sites).
@@ -1117,10 +1118,10 @@ def main():
     abl = perf = None
     if not args.skip_ablation:
         abl = run_ablation(256 if args.quick else args.rows)
-        (out / "ablation.json").write_text(json.dumps(abl, indent=1))
+        (out / "ablation.json").write_text(json.dumps(abl, separators=(",", ":")) + "\n")
     if not args.skip_perf:
         perf = run_perf(args.quick)
-        (out / "perf.json").write_text(json.dumps(perf, indent=1))
+        (out / "perf.json").write_text(json.dumps(perf, separators=(",", ":")) + "\n")
     plot_all(abl, perf, out)
     write_summary(abl, perf, out / "summary.md")
     print((out / "summary.md").read_text())
