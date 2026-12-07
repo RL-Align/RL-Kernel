@@ -58,6 +58,18 @@ B200 and the reduced fixtures.
   `trainer_allocator_peak_bytes` is the PyTorch allocator peak of the trainer processes.
 - GPU-hours are measured-window GPU-hours, not billed hours.
 
+## policy_loss cell
+
+`scripts/kimi_k31_miles_perf_arm.py --loss policy` replaces the recipe's `--loss-type
+score_centering --rollout-top-logprobs-num 128 --score-centering-is none` with `--loss-type
+policy_loss` in both arms, as row 54's `--loss policy` does. The policy loss gets its logp from
+`math_utils.compute_log_probs`, which item 39 binds, so this cell exercises the strict trainer
+logp. #992 pins `algorithm == score_centering`, so the conditions check uses
+`kimi_k31_comparison_b200 --substitute-loss`. That mode has its own `checker_mode`, and its output
+is always a conditions-only record, never a comparison check. `strict_provenance.accepted` in that
+record says whether the real strict provenance passes #992. The loss is also printed in each
+chart title.
+
 ## What a B200 cell does not show
 
 - **Independent trainer logp (item 39 gap).** The recipe's `score_centering` loss computes logp
