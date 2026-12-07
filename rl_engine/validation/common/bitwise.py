@@ -6,8 +6,10 @@
 import torch
 
 
-def tensor_bytes_equal(actual: torch.Tensor, expected: torch.Tensor) -> bool:
+def tensor_bytes_equal(actual: torch.Tensor | None, expected: torch.Tensor | None) -> bool:
     """Compare logical tensor contents, including floating-point signed zeros."""
+    if actual is None or expected is None:
+        return actual is expected
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         return False
 
