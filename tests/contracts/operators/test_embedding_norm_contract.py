@@ -54,10 +54,13 @@ EXPECTED_SITES = {
 }
 
 
+_DROP = object()  # remove the key; ``None`` is a real JSON ``null`` value
+
+
 def _cfg(**text_overrides):
     cfg = copy.deepcopy(K31_CONFIG)
     for key, value in text_overrides.items():
-        if value is None:
+        if value is _DROP:
             cfg["text_config"].pop(key, None)
         else:
             cfg["text_config"][key] = value
@@ -120,7 +123,7 @@ def test_excluded_sites_fail_closed():
     [
         ({"tie_word_embeddings": True}, "tied"),
         ({"embedding_multiplier": 12.0}, "multiplier"),
-        ({"rms_norm_eps": None}, "rms_norm_eps"),
+        ({"rms_norm_eps": _DROP}, "rms_norm_eps"),
         ({"dtype": "float16"}, "bfloat16"),
         ({"moe_layer_freq": 2}, "moe_layer_freq"),
     ],
@@ -142,11 +145,16 @@ def test_contract_rejects_unqualified_configs(overrides, match):
         ("embedding_multiplier", 1.0, False),
         ("embedding_multiplier", 12.0, True),
         ("scale_emb", "sqrt", True),
-        ("scale_emb", None, False),
+        ("scale_emb", None, False),  # explicit JSON null
+        ("scale_emb", _DROP, False),  # key absent
     ],
 )
 def test_embedding_scaling_keys(key, value, rejected):
-    cfg = _cfg(**{key: value}) if value is not None else _cfg()
+    cfg = _cfg(**{key: value})
+    if value is _DROP:
+        assert key not in cfg["text_config"]
+    else:
+        assert key in cfg["text_config"]  # an explicit value, including JSON null
     if rejected:
         with pytest.raises(ValueError, match="multiplier"):
             kimi_k31_embedding_norm_contract(cfg)

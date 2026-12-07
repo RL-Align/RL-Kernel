@@ -33,6 +33,19 @@ def _grad(n, hidden=HIDDEN, seed=2, device="cpu"):
     return torch.randn(n, hidden, generator=gen).to(torch.bfloat16).to(device)
 
 
+def _fold_oracle(ids, dy, vocab=VOCAB, pad=PAD):
+    """Independent single-rounding dW: per id, an FP32 left fold in token order, then BF16."""
+    acc = torch.zeros(vocab, dy.shape[-1], dtype=torch.float32)
+    seen = torch.zeros(vocab, dtype=torch.bool)
+    for t, i in enumerate(ids.reshape(-1).tolist()):
+        if i == pad:
+            continue
+        row = dy.reshape(-1, dy.shape[-1])[t].float()
+        acc[i] = row if not seen[i] else acc[i] + row
+        seen[i] = True
+    return acc.to(torch.bfloat16)
+
+
 def _dw(ids, dy, weight, impl="torch"):
     w = weight.clone().requires_grad_()
     out = contract_embedding(ids, w, contract=C, impl=impl)
@@ -71,7 +84,10 @@ def test_weight_grad_matches_fp64_and_skips_padding_row():
     ref = torch.zeros(VOCAB, HIDDEN, dtype=torch.float64)
     keep = ids != PAD
     ref.index_add_(0, ids[keep], dy[keep].double())
-    # One FP32 fold then a single BF16 rounding: within one BF16 ulp-ish of the FP64 sum.
+    # The contract is one FP32 left fold per id then a single BF16 rounding: check the bytes
+    # against an independent replay (a BF16 accumulator or a second rounding would differ) ...
+    assert torch.equal(g, _fold_oracle(ids, dy))
+    # ... and, coarsely, that the FP32 fold stays near the exact FP64 sum.
     torch.testing.assert_close(g.double(), ref.to(torch.bfloat16).double(), rtol=8e-3, atol=1e-6)
     untouched = torch.ones(VOCAB, dtype=torch.bool)
     untouched[ids] = False
@@ -135,7 +151,10 @@ def test_dw_impl_selection():
         out.backward(dy)  # CPU: the fold kernel is CUDA-only and does not fall back
     wa = w.clone().requires_grad_()
     contract_embedding(ids, wa, contract=C, dw_impl="auto").backward(dy)  # CPU -> reference
-    assert torch.equal(wa.grad, _dw(ids, dy, w))
+    wr = w.clone().requires_grad_()
+    contract_embedding(ids, wr, contract=C, dw_impl="reference").backward(dy)
+    assert torch.equal(wa.grad, wr.grad)
+    assert torch.equal(wa.grad, _fold_oracle(ids, dy))  # independent of both code paths
 
 
 def _repeated_ids(n, vocab, *, hot, repeats, device):
@@ -174,9 +193,8 @@ def test_fold_binding_ignores_malformed_groups():
 
     hidden, vocab, tokens = 256, 16, 4
     grad = torch.ones(tokens, hidden, dtype=torch.bfloat16, device="cuda")
-    out = torch.zeros(vocab, hidden, dtype=torch.bfloat16, device="cuda")
     canary = torch.zeros(vocab + 8, hidden, dtype=torch.bfloat16, device="cuda")
-    out = canary[:vocab]
+    out = canary.narrow(0, 0, vocab)  # rows past ``out`` must stay zero
 
     def i64(*v):
         return torch.tensor(v, dtype=torch.long, device="cuda")
@@ -221,6 +239,9 @@ def test_fold_binding_rejects_cross_device_tensors():
 )
 def test_fold_kernel_is_byte_equal_to_reference(vocab, hidden, n, hot, repeats):
     """Repeated ids, pad tokens and untouched rows give the same bytes as the reference."""
+    if vocab * hidden > 1 << 30 and torch.cuda.mem_get_info()[0] < (20 << 30):
+        # Table + clone + BF16 dW + the reference's FP32 table and padded buffer: ~16 GB peak.
+        pytest.skip("needs about 20 GB of free GPU memory for the K3.1-shape comparison")
     c = EmbeddingContract(vocab_size=vocab, hidden=hidden, padding_idx=vocab - 1)
     w = _table(vocab, hidden, device="cuda")
     ids = _repeated_ids(n, vocab, hot=hot, repeats=repeats, device="cuda")
