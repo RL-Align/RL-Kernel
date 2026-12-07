@@ -6,6 +6,23 @@ import textwrap
 from functools import wraps
 
 
+def tp_collective_min_bytes(config) -> int:
+    """Bytes of the largest TP all-reduce one vLLM forward issues.
+
+    The strict o_proj and FFN reduce a ``[tokens, hidden]`` activation, and a
+    forward carries at most ``max_num_batched_tokens`` tokens. The arena is
+    created once, before vLLM's offloadable pool, so it must hold that message:
+    a later, larger request would fail in the collective's capacity check.
+    """
+
+    import torch
+
+    tokens = int(getattr(config.scheduler_config, "max_num_batched_tokens", 0) or 0)
+    hidden = int(config.model_config.get_hidden_size())
+    element_size = torch.empty((), dtype=config.model_config.dtype).element_size()
+    return tokens * hidden * element_size
+
+
 def prepare_worker_ipc(worker):
     """Create resident IPC arenas before entering vLLM's offloadable pool."""
     import os
@@ -18,7 +35,7 @@ def prepare_worker_ipc(worker):
     config = worker.vllm_config
     tp = get_tp_group()
     if tp.world_size > 1:
-        collective_for_group(tp.device_group)
+        collective_for_group(tp.device_group, min_size_bytes=tp_collective_min_bytes(config))
     cp = int(getattr(config.parallel_config, "prefill_context_parallel_size", 1))
     if cp > 1:
         from vllm.distributed import get_pcp_group

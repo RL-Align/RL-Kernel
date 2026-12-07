@@ -1,6 +1,8 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import pytest
+
 from rl_engine.integrations.engines.rollout.vllm.memory import patch_weight_pool
 
 
@@ -57,3 +59,67 @@ def test_fixed_upstream_context_is_not_wrapped():
     original = Worker.load_model
     assert not patch_weight_pool(Worker)
     assert Worker.load_model is original
+
+
+def _vllm_config(*, tokens, hidden, dtype):
+    import torch
+
+    return SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=tokens, max_num_seqs=128),
+        model_config=SimpleNamespace(
+            get_hidden_size=lambda: hidden,
+            dtype=getattr(torch, dtype),
+            max_model_len=32768,
+        ),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "hidden", "dtype", "expected"),
+    [
+        # Qwen3-8B at vLLM's 8,192-token server default on 80 GB GPUs: exactly
+        # the 64 MiB default arena, so the 8B pilots keep their capacity.
+        (8192, 4096, "bfloat16", 64 << 20),
+        # Qwen3-32B (hidden 5,120) at the same default: 80 MiB, above the default.
+        (8192, 5120, "bfloat16", 80 << 20),
+        (16384, 5120, "bfloat16", 160 << 20),
+        (2048, 5120, "float32", 40 << 20),
+        (0, 5120, "bfloat16", 0),
+    ],
+)
+def test_tp_collective_min_bytes_covers_one_forward(tokens, hidden, dtype, expected):
+    from rl_engine.integrations.engines.rollout.vllm.memory import tp_collective_min_bytes
+
+    config = _vllm_config(tokens=tokens, hidden=hidden, dtype=dtype)
+    assert tp_collective_min_bytes(config) == expected
+
+
+@pytest.mark.parametrize(("world_size", "called"), [(1, False), (4, True)])
+def test_prepare_worker_ipc_sizes_tp_arena_for_batched_tokens(monkeypatch, world_size, called):
+    import sys
+    import types
+
+    from rl_engine.distributed.algorithms import collectives
+    from rl_engine.integrations.engines.rollout.vllm.memory import prepare_worker_ipc
+
+    group = object()
+    vllm = types.ModuleType("vllm")
+    distributed = types.ModuleType("vllm.distributed")
+    distributed.get_tp_group = lambda: SimpleNamespace(world_size=world_size, device_group=group)
+    vllm.distributed = distributed
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.distributed", distributed)
+    calls = []
+    monkeypatch.setattr(
+        collectives,
+        "collective_for_group",
+        lambda g, **kwargs: calls.append((g, kwargs)),
+    )
+
+    worker = SimpleNamespace(vllm_config=_vllm_config(tokens=8192, hidden=5120, dtype="bfloat16"))
+    prepare_worker_ipc(worker)
+    if called:
+        assert calls == [(group, {"min_size_bytes": 80 << 20})]
+    else:
+        assert calls == []
