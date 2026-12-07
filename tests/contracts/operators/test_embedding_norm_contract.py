@@ -162,6 +162,23 @@ def test_embedding_scaling_keys(key, value, rejected):
         assert kimi_k31_embedding_norm_contract(cfg).embedding.scale == 1.0
 
 
+def test_null_blocks_and_top_level_dtype():
+    # A null linear_attn_config falls back to dsa_config; both null means no MLA sites.
+    c = kimi_k31_embedding_norm_contract(_cfg(linear_attn_config=None))
+    assert c.norms["q_a_layernorm"].layers == tuple(4 * i - 1 for i in range(1, 24)) + (92,)
+    c = kimi_k31_embedding_norm_contract(_cfg(linear_attn_config=None, dsa_config=None))
+    assert "q_a_layernorm" not in c.norms and "kv_a_layernorm" not in c.norms
+    with pytest.raises(ValueError, match="text_config must be a mapping"):
+        kimi_k31_embedding_norm_contract({"text_config": None})
+    # A non-BF16 dtype declared only at the top level still fails closed.
+    cfg = _cfg(dtype=_DROP)
+    cfg["dtype"] = "float16"
+    with pytest.raises(ValueError, match="bfloat16"):
+        kimi_k31_embedding_norm_contract(cfg)
+    cfg["dtype"] = "bfloat16"
+    assert kimi_k31_embedding_norm_contract(cfg).embedding.dtype == torch.bfloat16
+
+
 def test_contract_without_latent_norm_or_mla():
     c = kimi_k31_embedding_norm_contract(_cfg(latent_moe_use_norm=False, q_lora_rank=0))
     assert "routed_expert_norm" not in c.norms and "q_a_layernorm" not in c.norms

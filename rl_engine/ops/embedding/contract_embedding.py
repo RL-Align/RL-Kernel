@@ -79,18 +79,20 @@ def embedding_grad_weight(
     contract: EmbeddingContract,
     weight_dtype: torch.dtype,
     dw_impl: str = "auto",
+    check_ids: bool = True,
 ) -> Tensor:
     """Deterministic ``dW [vocab, hidden]``: FP32 left fold per row in token order, pad row 0.
 
     ``dw_impl="auto"`` uses the fold kernel when available (CUDA, BF16) and the reference
-    reducer otherwise; both produce the same bytes.
+    reducer otherwise; both produce the same bytes. ``check_ids`` range-checks the ids (one
+    device sync); the autograd path turns it off only when the forward already checked them.
     """
     from rl_engine.backends.cuda.embedding.embedding import _deterministic_embedding_grad_weight
 
     if dw_impl not in DW_IMPLS:
         raise ValueError(f"dw_impl must be one of {DW_IMPLS}")
     ids = token_ids.reshape(-1).to(dtype=torch.long)
-    if ids.numel():
+    if check_ids and ids.numel():
         # Fail closed on this public entry point too (the forward may have run with
         # check_ids=False): never drop, clamp or scatter an id outside [0, vocab).
         lo, hi = torch.aminmax(ids)
@@ -123,11 +125,13 @@ class _ContractEmbedding(torch.autograd.Function):
         contract: EmbeddingContract,
         impl: str,
         dw_impl: str,
+        ids_checked: bool,
     ):
         ctx.save_for_backward(token_ids)
         ctx.contract = contract
         ctx.weight_dtype = weight.dtype
         ctx.dw_impl = dw_impl
+        ctx.ids_checked = bool(ids_checked)
         if impl == "sm90":
             from rl_engine.backends.extension import _C
 
@@ -145,8 +149,9 @@ class _ContractEmbedding(torch.autograd.Function):
                 contract=ctx.contract,
                 weight_dtype=ctx.weight_dtype,
                 dw_impl=ctx.dw_impl,
+                check_ids=not ctx.ids_checked,  # no second sync if the forward checked them
             )
-        return None, dw, None, None, None
+        return None, dw, None, None, None, None
 
 
 def _sm90_available(weight: Tensor) -> bool:
@@ -181,7 +186,7 @@ def contract_embedding(
         raise ValueError("impl must be 'sm90' or 'torch'")
     if dw_impl not in DW_IMPLS:
         raise ValueError(f"dw_impl must be one of {DW_IMPLS}")
-    return _ContractEmbedding.apply(token_ids, weight, contract, impl, dw_impl)
+    return _ContractEmbedding.apply(token_ids, weight, contract, impl, dw_impl, check_ids)
 
 
 __all__ = [

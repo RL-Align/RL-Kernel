@@ -232,7 +232,12 @@ def _is_embedding_scaling(value) -> bool:
 
 
 def _text_config(config: Mapping) -> Mapping:
-    return config["text_config"] if "text_config" in config else config
+    if "text_config" not in config:
+        return config
+    tc = config["text_config"]
+    if not isinstance(tc, Mapping):
+        raise ValueError("text_config must be a mapping")
+    return tc
 
 
 def kimi_k31_embedding_norm_contract(
@@ -252,7 +257,17 @@ def kimi_k31_embedding_norm_contract(
         raise ValueError(f"embedding multiplier keys {present} are unqualified for K3.1")
     if "rms_norm_eps" not in tc:
         raise ValueError("rms_norm_eps must be pinned in the config; refusing the class default")
-    dtype_name = str(tc.get("dtype", tc.get("torch_dtype", "bfloat16")))
+    # Fall back to the top-level config like the other keys, so a non-BF16 dtype declared only
+    # there still fails closed.
+    dtype_name = "bfloat16"
+    for source in (tc, config):
+        for key in ("dtype", "torch_dtype"):
+            if source.get(key) is not None:
+                dtype_name = str(source[key])
+                break
+        else:
+            continue
+        break
     if dtype_name not in ("bfloat16", "torch.bfloat16"):
         raise ValueError(f"only bfloat16 checkpoints are qualified, got {dtype_name}")
 
@@ -279,9 +294,10 @@ def kimi_k31_embedding_norm_contract(
 
     # ``full_attn_layers`` / ``dsa_layers`` are 1-based in the K3.1 config ([4, 8, ..., 92, 93]);
     # the checkpoint keys are 0-based (layers 3, 7, ..., 91, 92 carry the MLA norms).
-    full_attn = tc.get("linear_attn_config", {}).get("full_attn_layers")
+    # A JSON null block reads as an empty one (no MLA sites), not as an AttributeError.
+    full_attn = (tc.get("linear_attn_config") or {}).get("full_attn_layers")
     if full_attn is None:
-        full_attn = tc.get("dsa_config", {}).get("dsa_layers", [])
+        full_attn = (tc.get("dsa_config") or {}).get("dsa_layers") or []
     if any(not 1 <= int(i) <= layers for i in full_attn):
         raise ValueError(f"full_attn_layers must be 1-based layer numbers in [1, {layers}]")
     mla_idx = sorted(int(i) - 1 for i in full_attn)
