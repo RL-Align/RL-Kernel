@@ -389,6 +389,23 @@ def rmsnorm_backward_dx(
     weight: torch.Tensor,
     rstd: torch.Tensor,
 ) -> torch.Tensor: ...
+def rmsnorm_gated_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> list[torch.Tensor]: ...
+def rmsnorm_gated_backward_dx(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    rstd: torch.Tensor,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> torch.Tensor: ...
 def rmsnorm_backward_dw(
     dy: torch.Tensor,
     x: torch.Tensor,
@@ -559,6 +576,30 @@ def dsv4_logprob_backward(
     temperature: float,
     col_offset: int,
 ) -> torch.Tensor: ...
+def k31_kda_short_conv_fwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    y: torch.Tensor,
+    final_state: torch.Tensor | None,
+) -> None: ...
+def k31_kda_short_conv_decode(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    state_pool: torch.Tensor,
+    slots: torch.Tensor,
+    y: torch.Tensor,
+) -> None: ...
+def k31_kda_short_conv_bwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    dy: torch.Tensor,
+    need_dx: bool,
+    need_dw: bool,
+) -> list[torch.Tensor]: ...
 def dsv4_mhc_pre(
     res: torch.Tensor,
     pmix: torch.Tensor,
