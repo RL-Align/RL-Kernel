@@ -4,10 +4,10 @@
 // Deterministic, batch-invariant row-wise linear layers for the Qwen-Image
 // conditioning path (RFC #386: modulation and final projections).
 //
-// These layers run on a handful of rows (one per distinct timestep) against
-// large weights, so they are GEMVs bound by weight bandwidth. The reduction
-// order is fixed and depends only on K (and N for the input gradient), never
-// on the number of rows or their position.
+// Conditioning projections use a handful of rows; image and text projections
+// also process token sequences. Independent rows can run in parallel. Each
+// output keeps the same reduction order over K (N for the input gradient),
+// regardless of the number of rows or their position.
 //
 // Reduction contract qwenimage-det-linear-v1
 // -----------------------------------
@@ -103,6 +103,8 @@ constexpr int kWarp = 32;
 constexpr int kWarpsPerBlock = 8;
 constexpr int kRowTile = 4;
 constexpr int kDInputChunk = 64;
+constexpr int kParallelRowThreshold = 1024;
+constexpr int kRowPartitions = 256;
 
 enum Activation : int64_t { kActNone = 0, kActSilu = 1 };
 
@@ -170,7 +172,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock * kWarp)
   const int64_t warp_stride = static_cast<int64_t>(gridDim.x) * kWarpsPerBlock;
 
   for (int64_t n0 = warp_global * kCols; n0 < n_out; n0 += warp_stride * kCols) {
-    for (int64_t t0 = 0; t0 < rows; t0 += kRows) {
+    for (int64_t t0 = static_cast<int64_t>(blockIdx.y) * kRows; t0 < rows;
+         t0 += static_cast<int64_t>(gridDim.y) * kRows) {
       float acc[kCols][kRows];
 #pragma unroll
       for (int c = 0; c < kCols; ++c) {
@@ -275,7 +278,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock * kWarp)
     const bool hi_ok = n0 + g + 8 < n_out;
     const __nv_bfloat16* w_lo = w + (n0 + g) * k_in;
     const __nv_bfloat16* w_hi = w + (n0 + g + 8) * k_in;
-    for (int64_t t0 = 0; t0 < rows; t0 += kMmaRows) {
+    for (int64_t t0 = static_cast<int64_t>(blockIdx.y) * kMmaRows; t0 < rows;
+         t0 += static_cast<int64_t>(gridDim.y) * kMmaRows) {
       const bool x_ok = t0 + g < rows;
       const __nv_bfloat16* x_row = x + (t0 + g) * k_in;
       float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -325,7 +329,8 @@ __global__ void det_linear_dinput_partial_kernel(const g_t* __restrict__ grad,
   if (k >= k_in) return;
   const int64_t n_begin = chunk * kDInputChunk;
   const int64_t n_end = min(n_begin + kDInputChunk, n_out);
-  for (int64_t t0 = 0; t0 < rows; t0 += kRowTile) {
+  for (int64_t t0 = static_cast<int64_t>(blockIdx.z) * kRowTile; t0 < rows;
+       t0 += static_cast<int64_t>(gridDim.z) * kRowTile) {
     float acc[kRowTile];
     float correction[kRowTile];
 #pragma unroll
@@ -573,14 +578,41 @@ int64_t grid_for(int64_t work, int64_t per_block) {
   return std::max<int64_t>(1, std::min<int64_t>(blocks, 1 << 20));
 }
 
-// Launch shape only: the row tile, the columns per warp and the load depth
-// change which loads are in flight, never a column's accumulation order.
+// Only independent rows are distributed over the extra grid dimension.
+unsigned row_grid_for(int64_t rows, int64_t row_tile) {
+  if (rows < kParallelRowThreshold) return 1;
+  return static_cast<unsigned>(std::min<int64_t>(kRowPartitions, (rows + row_tile - 1) / row_tile));
+}
+
 // Long head-sharded QKV matrices reuse data while keeping the original arithmetic.
 bool use_qkv_row_tiles(int64_t rows, int64_t n_out, int64_t k_in) {
   return rows >= 128 && k_in == 3072 &&
       (n_out == 9216 || n_out == 4608 || n_out == 2304 || n_out == 1152);
 }
 
+template <typename x_t, typename w_t>
+void launch_dweight(const float* grad, const x_t* x, w_t* dw, int64_t rows,
+                    int64_t n_out, int64_t k_in, cudaStream_t stream) {
+  constexpr int kNTile = 16;
+  constexpr int kKTile = 64;
+  constexpr int kLoadRows = 64;
+  constexpr int kThreads = 256;
+  // Preserve the original empty-K and large-N behavior outside the tiled grid.
+  if ((rows >= kParallelRowThreshold || use_qkv_row_tiles(rows, n_out, k_in)) &&
+      k_in > 0 && n_out <= 65535LL * kNTile) {
+    dim3 grid(static_cast<unsigned>((k_in + kKTile - 1) / kKTile),
+              static_cast<unsigned>((n_out + kNTile - 1) / kNTile));
+    det_linear_dweight_tiled_kernel<x_t, w_t, kNTile, kKTile, kLoadRows>
+        <<<grid, kThreads, 0, stream>>>(grad, x, dw, rows, n_out, k_in);
+  } else {
+    const unsigned blocks = static_cast<unsigned>(grid_for(n_out * k_in, kThreads));
+    det_linear_dweight_kernel<float, x_t, w_t><<<blocks, kThreads, 0, stream>>>(
+        grad, x, dw, rows, n_out, k_in);
+  }
+}
+
+// Launch shape only: the row tile, the columns per warp and the load depth
+// change which loads are in flight, never a column's accumulation order.
 struct ForwardConfig {
   int rows;
   int cols;
@@ -589,6 +621,7 @@ struct ForwardConfig {
 
 ForwardConfig pick_forward_config(int64_t rows) {
   const int row_tile = rows <= 1 ? 1 : (rows <= 2 ? 2 : 4);
+  if (rows >= kParallelRowThreshold) return {row_tile, 4, 1};
   return {row_tile, QWENIMAGE_FWD_F32_COLS, QWENIMAGE_FWD_F32_AHEAD};
 }
 
@@ -598,7 +631,8 @@ void launch_forward_impl(const T* x, const T* w, const T* bias, T* out, float* p
                          cudaStream_t stream) {
   const int64_t blocks = grid_for((n_out + kCols - 1) / kCols, kWarpsPerBlock);
   det_linear_forward_kernel<T, T, T, kRows, kCols, kAhead>
-      <<<static_cast<unsigned>(blocks), kWarpsPerBlock * kWarp, 0, stream>>>(
+      <<<dim3(static_cast<unsigned>(blocks), row_grid_for(rows, kRows)),
+         kWarpsPerBlock * kWarp, 0, stream>>>(
           x, w, bias, out, pre, rows, n_out, k_in, activation);
 }
 
@@ -614,6 +648,7 @@ void launch_forward_rows(const ForwardConfig& cfg, const T* x, const T* w, const
       return;                                                                         \
     }                                                                                 \
   }
+  QWENIMAGE_FWD_CASE(4, 1)
   QWENIMAGE_FWD_CONFIGS
 #undef QWENIMAGE_FWD_CASE
   TORCH_CHECK(false, "unsupported det_linear forward config cols=", cfg.cols,
@@ -673,7 +708,9 @@ std::vector<torch::Tensor> qwenimage_det_linear_forward(torch::Tensor x, torch::
   if (x.scalar_type() == at::kFloat) {
     ForwardConfig cfg = pick_forward_config(rows);
     if (use_qkv_row_tiles(rows, n_out, k_in) && activation == kActNone &&
-        QWENIMAGE_FWD_F32_COLS == 2) cfg.rows = 8;
+        QWENIMAGE_FWD_F32_COLS == 2) {
+      cfg = {8, QWENIMAGE_FWD_F32_COLS, QWENIMAGE_FWD_F32_AHEAD};
+    }
     launch_forward<float>(cfg, cptr<float>(x), cptr<float>(weight),
                           bias.has_value() ? cptr<float>(*bias) : nullptr, mptr<float>(out),
                           save_pre_activation ? pre.data_ptr<float>() : nullptr, rows, n_out,
@@ -682,8 +719,8 @@ std::vector<torch::Tensor> qwenimage_det_linear_forward(torch::Tensor x, torch::
     TORCH_CHECK(at::cuda::getCurrentDeviceProperties()->major >= 8,
                 "the BF16 Qwen-Image det_linear forward uses mma.sync and needs SM80 or newer");
     const int64_t blocks = grid_for((n_out + kMmaCols - 1) / kMmaCols, kWarpsPerBlock);
-    det_linear_forward_bf16_mma_kernel<<<static_cast<unsigned>(blocks), kWarpsPerBlock * kWarp,
-                                         0, stream>>>(
+    const dim3 grid(static_cast<unsigned>(blocks), row_grid_for(rows, kMmaRows));
+    det_linear_forward_bf16_mma_kernel<<<grid, kWarpsPerBlock * kWarp, 0, stream>>>(
         cptr<at::BFloat16>(x), cptr<at::BFloat16>(weight),
         bias.has_value() ? cptr<at::BFloat16>(*bias) : nullptr, mptr<at::BFloat16>(out),
         save_pre_activation ? pre.data_ptr<float>() : nullptr, rows, n_out, k_in, activation);
@@ -711,7 +748,8 @@ torch::Tensor qwenimage_det_linear_input_partials(torch::Tensor grad, torch::Ten
   if (k_in == 0 || n_out == 0) return partial;
   auto stream = at::cuda::getCurrentCUDAStream();
   const int threads = 256;
-  dim3 grid(static_cast<unsigned>((k_in + threads - 1) / threads), static_cast<unsigned>(chunks));
+  dim3 grid(static_cast<unsigned>((k_in + threads - 1) / threads),
+            static_cast<unsigned>(chunks), row_grid_for(rows, kRowTile));
   const bool tiled = use_qkv_row_tiles(rows, n_out, k_in);
   const dim3 tiled_grid((k_in + 63) / 64, chunks, (rows + 15) / 16);
   if (weight.scalar_type() == at::kFloat) {
@@ -802,22 +840,9 @@ std::vector<torch::Tensor> qwenimage_det_linear_backward_weight(torch::Tensor gr
   }
   auto stream = at::cuda::getCurrentCUDAStream();
   const int threads = 256;
-  const int64_t total = n_out * k_in;
-  const unsigned blocks = static_cast<unsigned>(grid_for(total, threads));
   const float* g = grad.data_ptr<float>();
-  const bool tiled = use_qkv_row_tiles(rows, n_out, k_in);
-  const dim3 tiled_grid((k_in + 63) / 64, (n_out + 15) / 16);
-#define QWENIMAGE_DW_LAUNCH(XT, XC, WT, WC)                                           \
-  do {                                                                               \
-    if (tiled) {                                                                     \
-      det_linear_dweight_tiled_kernel<XC, WC, 16, 64, 64>                              \
-          <<<tiled_grid, threads, 0, stream>>>(                                       \
-              g, cptr<XT>(x), mptr<WT>(dw), rows, n_out, k_in);                       \
-    } else {                                                                         \
-      det_linear_dweight_kernel<float, XC, WC><<<blocks, threads, 0, stream>>>(         \
-          g, cptr<XT>(x), mptr<WT>(dw), rows, n_out, k_in);                             \
-    }                                                                                \
-  } while (false)
+#define QWENIMAGE_DW_LAUNCH(XT, XC, WT, WC)                                                     \
+  launch_dweight<XC, WC>(g, cptr<XT>(x), mptr<WT>(dw), rows, n_out, k_in, stream)
   if (x.scalar_type() == at::kFloat && w_dtype == at::kFloat) {
     QWENIMAGE_DW_LAUNCH(float, float, float, float);
   } else if (x.scalar_type() == at::kFloat) {
