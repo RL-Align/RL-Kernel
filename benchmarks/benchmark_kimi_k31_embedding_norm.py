@@ -908,9 +908,11 @@ def plot_ablation(abl, path, plt):
         ab = abl["sites"][s]["ablations"]
         xs = [j + (k - (len(sites) - 1) / 2) * width for j in range(len(keys))]
         vals = [ab[key]["row_pct"] if key in ab else 0.0 for key in keys]
-        ax.bar(
-            xs, [v if v else 1e-2 for v in vals], width, color=SITE_COLORS[k], label=SHORT.get(s, s)
-        )
+        # Factors that do not apply to a site (A3 is MLA-only) get no bar, only an "n/a" label.
+        heights = [
+            (v if v else 1e-2) if key in ab else 0.0 for v, key in zip(vals, keys, strict=True)
+        ]
+        ax.bar(xs, heights, width, color=SITE_COLORS[k], label=SHORT.get(s, s))
         for x, v, key in zip(xs, vals, keys, strict=True):
             if key not in ab:
                 ax.text(x, 1.2e-2, "n/a", ha="center", fontsize=6.5)

@@ -187,6 +187,22 @@ inputs for every arm. Full tables in `docs/assets/validation/kimi-k31-embedding-
   elements (1 ulp on 0.4-3.4 % of rows, from the FP32 `rstd`); `round_then_weight` and the native
   trainer 25.8 % of elements.
 - The rollout arm emulates SGLang's FP32-epilogue order in PyTorch (`sgl_kernel` not installed).
+- Backward: the native trainer's `dx` also changes between decode and prefill (1 ulp on 0.2-3.1 %
+  of rows, 512 rows checked per site); every strict profile's `dx` is byte-identical.
+
+Accuracy: relative L2 error against FP64 autograd (out / dx / dW), BF16 inputs:
+
+| site | native trainer | row-tree | k31 `fp32_epilogue` | k31 `round_then_weight` |
+| --- | --- | --- | --- | --- |
+| hidden 7168 | 2.34e-3 / 2.34e-3 / 2.35e-3 | 1.66e-3 / 1.66e-3 / 1.80e-3 | 1.66e-3 / 1.66e-3 / 1.80e-3 | 2.34e-3 / 2.34e-3 / 2.46e-3 |
+| q_a 1536 | 2.35e-3 / 2.34e-3 / 2.70e-3 | 1.65e-3 / 1.66e-3 / 1.67e-3 | 1.65e-3 / 1.66e-3 / 1.67e-3 | 2.35e-3 / 2.34e-3 / 2.54e-3 |
+| kv_a 512 | 2.35e-3 / 2.35e-3 / 2.44e-3 | 1.66e-3 / 1.66e-3 / 1.52e-3 | 1.66e-3 / 1.66e-3 / 1.52e-3 | 2.35e-3 / 2.35e-3 / 1.95e-3 |
+| routed 3584 | 2.33e-3 / 2.34e-3 / 2.04e-3 | 1.65e-3 / 1.66e-3 / 1.64e-3 | 1.65e-3 / 1.66e-3 / 1.64e-3 | 2.33e-3 / 2.34e-3 / 1.73e-3 |
+
+The single-rounding `fp32_epilogue` order is about 29 % more accurate than the NeMo
+round-then-weight order on the output and on `dx`, which is why it is the default.
+
+![accuracy](../assets/validation/kimi-k31-embedding-norm/embedding-norm-accuracy.png)
 
 Ablations (strict `k31` `fp32_epilogue` in the trainer, one factor changed in the rollout;
 `elements / rows / max ulp`):
@@ -198,6 +214,8 @@ Ablations (strict `k31` `fp32_epilogue` in the trainer, one factor changed in th
 | A3 | MLA norm eps `1e-5` instead of `1e-6` (input RMS 0.03) | n/a | 87.3 % / 100 % / 2 | 87.2 % / 100 % / 2 | n/a |
 | A4 | rollout uses the row-tree kernel (profile mismatch) | 0.00 % / 3.49 % / 1 | 0.00 % / 1.17 % / 1 | 0.00 % / 0.32 % / 1 | 0.00 % / 2.25 % / 1 |
 | A5 | embedding dW without `padding_idx` | 1 dW row differs (the pad row) | | | |
+
+![ablation](../assets/validation/kimi-k31-embedding-norm/embedding-norm-ablation.png)
 
 Every ablation is detected. A3 depends on the activation scale: whether `1e-6` vs `1e-5` matters
 for the real `q_a_proj` / `kv_a_proj` outputs needs checkpoint activations (item 07).
@@ -215,30 +233,42 @@ Forward + dx with a frozen weight (the LoRA RL path), ms:
 
 | site | T | native trainer | row-tree | k31 `fp32_epilogue` | k31 `round_then_weight` |
 | --- | --- | --- | --- | --- | --- |
-| hidden 7168 | 1 | 0.129 | 0.027 | 0.017 | 0.017 |
-| hidden 7168 | 16384 | 12.56 | 1.200 | 1.055 | 1.055 |
-| q_a 1536 | 16384 | 2.545 | 0.317 | 0.229 | 0.230 |
-| kv_a 512 | 1 | 0.136 | 0.008 | 0.010 | 0.010 |
-| kv_a 512 | 16384 | 0.523 | 0.180 | 0.068 | 0.070 |
-| routed_expert 3584 | 16384 | 6.257 | 0.624 | 0.528 | 0.530 |
+| hidden 7168 | 1 | 0.136 | 0.027 | 0.017 | 0.017 |
+| hidden 7168 | 16384 | 12.57 | 1.197 | 1.055 | 1.053 |
+| q_a 1536 | 16384 | 2.541 | 0.317 | 0.231 | 0.231 |
+| kv_a 512 | 1 | 0.135 | 0.010 | 0.010 | 0.010 |
+| kv_a 512 | 16384 | 0.519 | 0.180 | 0.067 | 0.068 |
+| routed 3584 | 16384 | 6.258 | 0.622 | 0.530 | 0.529 |
 
 Forward only at 16384 tokens, ms (% of the measured copy bandwidth for reading x and writing y):
 
 | site | row-tree | k31 |
 | --- | --- | --- |
-| hidden 7168 | 0.522 (81 %) | 0.430 (99 %) |
+| hidden 7168 | 0.526 (81 %) | 0.430 (99 %) |
 | q_a 1536 | 0.150 (61 %) | 0.094 (97 %) |
-| kv_a 512 | 0.090 (34 %) | 0.035 (87 %) |
-| routed_expert 3584 | 0.279 (76 %) | 0.217 (98 %) |
+| kv_a 512 | 0.090 (34 %) | 0.037 (82 %) |
+| routed 3584 | 0.279 (76 %) | 0.217 (98 %) |
 
 ![perf](../assets/validation/kimi-k31-embedding-norm/embedding-norm-perf.png)
 
-- `k31-rmsnorm-v1` is at 87-99 % of the copy roof at 16K tokens and 1.2-2.6x faster than the
+Roofline at 16384 tokens (memory roof = measured copy; FLOP / compulsory bytes per element:
+forward 4 / 4, forward + dx 11 / 8):
+
+| site | forward: native / row-tree / k31 | forward + dx: native / row-tree / k31 |
+| --- | --- | --- |
+| hidden 7168 | 11 % / 81 % / 99 % | 7 % / 71 % / 81 % |
+| q_a 1536 | 13 % / 61 % / 97 % | 7 % / 57 % / 79 % |
+| kv_a 512 | 23 % / 34 % / 82 % | 12 % / 34 % / 91 % |
+| routed 3584 | 11 % / 76 % / 98 % | 7 % / 68 % / 80 % |
+
+![roofline](../assets/validation/kimi-k31-embedding-norm/embedding-norm-roofline.png)
+
+- `k31-rmsnorm-v1` is at 82-99 % of the copy roof at 16K tokens and 1.2-2.4x faster than the
   row-tree kernel there; forward + dx is 1.1-2.6x faster than row-tree and 4.6-12x faster than the
   native trainer formula. `round_then_weight` now costs the same as `fp32_epilogue`.
 - Regression: for the 512-wide `kv_a_layernorm` at decode sizes (T = 1-16) the k31 forward is
   ~2 us slower than row-tree (0.008 vs 0.006 ms). Per decoder layer this is outweighed by the
-  hidden-width norms (0.012 vs 0.018 ms each).
+  hidden-width norms (0.012 vs 0.018 ms each); forward + dx at T = 1 is equal (0.010 ms).
 - With a trainable weight the `dW` row fold is sequential over rows; at 16K tokens it is slower
   than native autograd for the narrow widths (kv_a 2.49 vs 0.56 ms, q_a 6.36 vs 2.66 ms). A
   parallel tree would lose the invariance to inserted padding rows. Not on the Phase A path.
@@ -256,6 +286,8 @@ Embedding (K3.1 table, Zipf(1.1) token ids), ms:
 
 The fold is byte-equal to the reference wherever the reference fits; its floor is zeroing the
 BF16 table (2.35 GB).
+
+![embedding dW](../assets/validation/kimi-k31-embedding-norm/embedding-norm-embedding-dw.png)
 
 Figures and `summary.md` can be regenerated from the JSON without a GPU:
 `python benchmarks/benchmark_kimi_k31_embedding_norm.py --plot-only`.
