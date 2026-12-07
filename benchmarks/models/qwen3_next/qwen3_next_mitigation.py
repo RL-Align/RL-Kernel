@@ -34,6 +34,7 @@ whose rollout logprobs come from the RL-Kernel provider (``mitigation_workers``)
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -477,6 +478,40 @@ def memory_mark(marks, phase):
     torch.cuda.reset_peak_memory_stats()
 
 
+class PrepareGradsOnce:
+    """Unscale FP16 gradients once per step.
+
+    With dynamic loss scaling VIME's ``train_one_step`` calls ``optimizer.prepare_grads()``
+    to check for overflow, then ``optimizer.step()``, whose Megatron implementation calls
+    ``prepare_grads()`` again. The second call unscales the gradients a second time and
+    updates the loss scaler twice per step: on B200 the applied gradient was the true one
+    divided by the loss scale (grad norm ~2e-5 against ~0.7 in BF16), so Adam's epsilon
+    swamped it. Within one step this wrapper returns the first call's result instead.
+    BF16 never takes that path (VIME checks for NaN there and steps directly).
+    """
+
+    def __init__(self, optimizer):
+        self.optimizer = optimizer
+        self.original = optimizer.prepare_grads
+        self.calls = 0
+        self.flag = None
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls == 1:
+            self.flag = self.original()
+        return self.flag
+
+    def __enter__(self):
+        self.calls, self.flag = 0, None
+        self.optimizer.prepare_grads = self
+        return self
+
+    def __exit__(self, *exc):
+        self.optimizer.prepare_grads = self.original
+        return False
+
+
 def merge_memory(per_rank):
     """Worst case over ranks: the largest peaks and the smallest free memory per phase."""
     merged = {}
@@ -776,22 +811,24 @@ class Trainer:
             return result
 
         self.optimizer.step = timed
+        once = PrepareGradsOnce(self.optimizer) if self.arm["dtype"] == "float16" else None
         for part in iterator:
             part.reset()
         dist.barrier()
         start = time.perf_counter()
         try:
-            loss, grad_norm = train_one_step(
-                self.args,
-                rollout_id=step,
-                step_id=0,
-                data_iterator=iterator,
-                model=self.model,
-                optimizer=self.optimizer,
-                opt_param_scheduler=self.scheduler,
-                num_microbatches=micro[0],
-                step_global_batch_size=data["global_batch_sizes"][0],
-            )
+            with once or contextlib.nullcontext():
+                loss, grad_norm = train_one_step(
+                    self.args,
+                    rollout_id=step,
+                    step_id=0,
+                    data_iterator=iterator,
+                    model=self.model,
+                    optimizer=self.optimizer,
+                    opt_param_scheduler=self.scheduler,
+                    num_microbatches=micro[0],
+                    step_global_batch_size=data["global_batch_sizes"][0],
+                )
         finally:
             self.optimizer.step = original
         torch.cuda.synchronize()
@@ -813,6 +850,7 @@ class Trainer:
         record_extra["memory_gib"] = merge_memory(_gather_on_zero(memory))
         if self.arm["dtype"] == "float16":
             record_extra["loss_scale"] = float(self.optimizer.get_loss_scale())
+            record_extra["prepare_grads_calls"] = once.calls
         if self.rank != 0:
             return None
         return self._record(
@@ -859,7 +897,9 @@ class Trainer:
             "gap": gap,
             "timings": timings,
             "memory_gib": extra["memory_gib"],
-            **({"loss_scale": extra["loss_scale"]} if "loss_scale" in extra else {}),
+            **{
+                name: extra[name] for name in ("loss_scale", "prepare_grads_calls") if name in extra
+            },
         }
         if self.strict:
             record["strict_vllm_sampler_vs_provider"] = cases.gap_metrics(

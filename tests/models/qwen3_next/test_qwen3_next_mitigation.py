@@ -326,3 +326,44 @@ def test_fp16_loss_scale_starts_where_updates_can_land():
     # 2**32 (Megatron's default) skipped every update of the B200 FP16 gate.
     scale = mitigation.FP16_INITIAL_LOSS_SCALE
     assert scale <= 2.0**16 and math.log2(scale).is_integer()
+
+
+class _ScaledOptimizer:
+    """Megatron's MixedPrecisionOptimizer in miniature: step() prepares grads again."""
+
+    def __init__(self, grad, scale, overflow=False):
+        self.grad, self.scale, self.overflow, self.updates = grad, scale, overflow, 0
+
+    def prepare_grads(self):
+        self.grad /= self.scale
+        self.updates += 1
+        return self.overflow
+
+    def step(self):
+        if self.prepare_grads():
+            return False, None, None
+        return True, self.grad, 0
+
+
+def _vime_fp16_step(optimizer):
+    # VIME's train_one_step with check_for_nan_in_loss_and_grad off.
+    if optimizer.prepare_grads():
+        return None
+    return optimizer.step()[1]
+
+
+def test_fp16_gradients_unscale_once_per_step():
+    plain = _ScaledOptimizer(0.7 * 2.0**15, 2.0**15)
+    assert _vime_fp16_step(plain) == pytest.approx(0.7 / 2.0**15)  # VIME's double unscale
+    fixed = _ScaledOptimizer(0.7 * 2.0**15, 2.0**15)
+    with mitigation.PrepareGradsOnce(fixed) as once:
+        assert _vime_fp16_step(fixed) == pytest.approx(0.7)
+    assert (once.calls, fixed.updates) == (2, 1)
+    assert fixed.prepare_grads == once.original  # restored after the step
+
+
+def test_fp16_overflow_still_skips_the_step():
+    skipped = _ScaledOptimizer(math.inf, 2.0**16, overflow=True)
+    with mitigation.PrepareGradsOnce(skipped) as once:
+        assert _vime_fp16_step(skipped) is None
+    assert (once.calls, skipped.updates) == (1, 1)
