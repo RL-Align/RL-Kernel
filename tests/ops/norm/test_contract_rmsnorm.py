@@ -40,6 +40,22 @@ def _has_cuda_rmsnorm() -> bool:
 needs_cuda = pytest.mark.skipif(not _has_cuda_rmsnorm(), reason="needs CUDA + rmsnorm kernels")
 
 
+def _has_k31_kernel() -> bool:
+    if not _has_cuda_rmsnorm():
+        return False
+    from rl_engine.backends.extension import _C
+
+    return hasattr(_C, "k31_rmsnorm_forward") and hasattr(_C, "k31_rmsnorm_backward_dx")
+
+
+needs_k31 = pytest.mark.skipif(not _has_k31_kernel(), reason="needs the k31_rmsnorm kernels")
+# Both CUDA implementations: the existing row-tree kernel (chain stand-in) and k31-rmsnorm-v1.
+CUDA_IMPLS = [
+    pytest.param("cuda", marks=needs_cuda, id="row_tree"),
+    pytest.param("k31", marks=needs_k31, id="k31"),
+]
+
+
 def _inputs(rows, hidden, *, seed=0, device="cpu", outliers=True):
     gen = torch.Generator().manual_seed(seed)
     x = torch.randn(rows, hidden, generator=gen) * 3.0
@@ -151,14 +167,14 @@ def test_impl_selection_fails_closed():
 # --------------------------------------------------------------------------- CUDA
 
 
-@needs_cuda
+@pytest.mark.parametrize("impl", CUDA_IMPLS)
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("site", sorted(K31_NORMS))
-def test_cuda_matches_golden_and_fp64(site, order):
+def test_cuda_matches_golden_and_fp64(site, order, impl):
     hidden, eps = K31_NORMS[site]
     c = _contract(hidden, eps, order)
     x, w = _inputs(512, hidden, seed=6, device="cuda")
-    y = contract_rms_norm(x, w, contract=c, impl="cuda")
+    y = contract_rms_norm(x, w, contract=c, impl=impl)
     g = contract_rms_norm(x, w, contract=c, impl="golden")
     assert y.dtype == torch.bfloat16 and y.shape == x.shape
     # Same formula; only the FP32 reduction tree and rsqrtf differ from the golden.
@@ -177,10 +193,10 @@ def test_cuda_fp32_epilogue_is_the_existing_kernel():
     assert torch.equal(y, rmsnorm_cuda(x, w, eps=1e-5))
 
 
-@needs_cuda
+@pytest.mark.parametrize("impl", CUDA_IMPLS)
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("site", sorted(K31_NORMS))
-def test_cuda_forward_and_dx_batch_invariant(site, order):
+def test_cuda_forward_and_dx_batch_invariant(site, order, impl):
     """Decode (one row), prefill, packed and padded layouts give the same bytes per token."""
     hidden, eps = K31_NORMS[site]
     c = _contract(hidden, eps, order)
@@ -189,7 +205,7 @@ def test_cuda_forward_and_dx_batch_invariant(site, order):
 
     def run(xs, dys):
         xs = xs.clone().requires_grad_()
-        y = contract_rms_norm(xs, w, contract=c, impl="cuda")
+        y = contract_rms_norm(xs, w, contract=c, impl=impl)
         (dx,) = torch.autograd.grad(y, xs, dys)
         return y, dx
 
@@ -209,9 +225,9 @@ def test_cuda_forward_and_dx_batch_invariant(site, order):
     assert torch.equal(torch.cat([dx_pad[0, :40], dx_pad[1, :56]]), dx_full)
 
 
-@needs_cuda
+@pytest.mark.parametrize("impl", CUDA_IMPLS)
 @pytest.mark.parametrize("order", ORDERS)
-def test_cuda_weight_grad_deterministic_and_padding_invariant(order):
+def test_cuda_weight_grad_deterministic_and_padding_invariant(order, impl):
     hidden, eps = 7168, 1e-5
     c = _contract(hidden, eps, order)
     x, w = _inputs(96, hidden, seed=11, device="cuda")
@@ -219,7 +235,7 @@ def test_cuda_weight_grad_deterministic_and_padding_invariant(order):
 
     def dw(xs, dys):
         wr = w.clone().requires_grad_()
-        y = contract_rms_norm(xs, wr, contract=c, impl="cuda")
+        y = contract_rms_norm(xs, wr, contract=c, impl=impl)
         (g,) = torch.autograd.grad(y, wr, dys)
         return g
 
@@ -275,9 +291,137 @@ def test_golden_empty_input():
     assert contract_rms_norm(x, w, contract=c, impl="golden").shape == (0, 512)
 
 
-@needs_cuda
-def test_cuda_empty_input():
+@pytest.mark.parametrize("impl", CUDA_IMPLS)
+def test_cuda_empty_input(impl):
     c = _contract(512, 1e-6, "round_then_weight")
     x = torch.empty(0, 512, dtype=torch.bfloat16, device="cuda")
     w = torch.ones(512, dtype=torch.bfloat16, device="cuda")
-    assert contract_rms_norm(x, w, contract=c, impl="cuda").shape == (0, 512)
+    assert contract_rms_norm(x, w, contract=c, impl=impl).shape == (0, 512)
+
+
+# --------------------------------------------------------------------------- k31-rmsnorm-v1
+
+
+def _fwd_bwd(x, w, dy, c, impl):
+    xg, wg = x.clone().requires_grad_(), w.clone().requires_grad_()
+    y = contract_rms_norm(xg, wg, contract=c, impl=impl)
+    dx, dw = torch.autograd.grad(y, (xg, wg), dy)
+    return y, dx, dw
+
+
+@needs_k31
+@pytest.mark.parametrize("rows", [1, 7, 8, 257, 4096])
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("site", sorted(K31_NORMS))
+def test_k31_kernel_is_byte_equal_to_its_golden(site, order, rows):
+    """y, dx and dW of the CUDA kernel equal the PyTorch replay, on GPU and on CPU."""
+    hidden, eps = K31_NORMS[site]
+    c = _contract(hidden, eps, order)
+    x, w = _inputs(rows, hidden, seed=rows + hidden, device="cuda")
+    dy, _ = _inputs(rows, hidden, seed=rows + 1, device="cuda", outliers=False)
+    got = _fwd_bwd(x, w, dy, c, "k31")
+    gpu_golden = _fwd_bwd(x, w, dy, c, "k31_golden")
+    for name, a, b in zip(("y", "dx", "dw"), got, gpu_golden, strict=True):
+        assert torch.equal(a, b), f"{name} differs from the GPU golden"
+    if rows <= 257:
+        cpu_golden = _fwd_bwd(x.cpu(), w.cpu(), dy.cpu(), c, "k31_golden")
+        for name, a, b in zip(("y", "dx", "dw"), got, cpu_golden, strict=True):
+            assert torch.equal(a.cpu(), b), f"{name} differs from the CPU golden"
+
+
+@needs_k31
+@pytest.mark.parametrize("hidden", [8, 256, 1024, 2048, 2056, 8192, 8200, 16384])
+def test_k31_kernel_other_widths(hidden):
+    """Every thread-count bucket and ragged vector counts, both orders."""
+    for order in ORDERS:
+        c = _contract(hidden, 1e-5, order)
+        x, w = _inputs(33, hidden, seed=hidden, device="cuda")
+        dy, _ = _inputs(33, hidden, seed=hidden + 1, device="cuda", outliers=False)
+        for a, b in zip(
+            _fwd_bwd(x, w, dy, c, "k31"), _fwd_bwd(x, w, dy, c, "k31_golden"), strict=True
+        ):
+            assert torch.equal(a, b)
+
+
+@needs_k31
+@pytest.mark.parametrize("order", ORDERS)
+def test_k31_kernel_within_one_ulp_of_row_tree(order):
+    """A different profile: same contract, different reduction tree and rstd rounding."""
+    c = _contract(7168, 1e-5, order)
+    x, w = _inputs(1024, 7168, seed=21, device="cuda")
+    a = contract_rms_norm(x, w, contract=c, impl="k31")
+    b = contract_rms_norm(x, w, contract=c, impl="cuda")
+    assert int(ulp(a, b).max()) <= 1
+
+
+@needs_k31
+def test_k31_kernel_fails_closed():
+    from rl_engine.backends.extension import _C
+
+    x = torch.zeros(4, 7168, dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(7168, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="bfloat16"):
+        _C.k31_rmsnorm_forward(x.float(), w, 1e-5, False)
+    with pytest.raises(RuntimeError, match="multiple of 8"):
+        _C.k31_rmsnorm_forward(x[:, :7].contiguous(), w[:7].contiguous(), 1e-5, False)
+    with pytest.raises(RuntimeError, match="aligned"):
+        _C.k31_rmsnorm_forward(x.view(-1)[1:7169].view(1, 7168), w, 1e-5, False)
+    # The contract accepts H=12; the k31 profile rejects it in Python before any launch.
+    c12 = RMSNormContract(hidden=12, eps=1e-5)
+    with pytest.raises(ValueError, match="multiple of 8"):
+        contract_rms_norm(
+            torch.zeros(1, 12, dtype=torch.bfloat16, device="cuda"),
+            torch.ones(12, dtype=torch.bfloat16, device="cuda"),
+            contract=c12,
+            impl="k31",
+        )
+
+
+# --------------------------------------------------------------------------- golden (CPU)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("site", sorted(K31_NORMS))
+def test_k31_golden_accuracy_and_invariance(site, order):
+    hidden, eps = K31_NORMS[site]
+    c = _contract(hidden, eps, order)
+    x, w = _inputs(48, hidden, seed=31)
+    y = contract_rms_norm(x, w, contract=c, impl="k31_golden")
+    assert int(ulp(y, _ref64(x, w, eps).to(torch.bfloat16)).max()) <= (
+        1 if order == "fp32_epilogue" else 2
+    )
+    assert int(ulp(y, contract_rms_norm(x, w, contract=c, impl="golden")).max()) <= 1
+    single = torch.cat(
+        [contract_rms_norm(x[i : i + 1], w, contract=c, impl="k31_golden") for i in range(48)]
+    )
+    assert torch.equal(y, single)
+
+
+@pytest.mark.parametrize("order", ORDERS)
+def test_k31_golden_backward_vs_fp64(order):
+    hidden, eps = 1536, 1e-6
+    c = _contract(hidden, eps, order)
+    x, w = _inputs(16, hidden, seed=32, outliers=False)
+    dy, _ = _inputs(16, hidden, seed=33, outliers=False)
+    _, dx, dw = _fwd_bwd(x, w, dy, c, "k31_golden")
+    x2, w2 = x.double().requires_grad_(), w.double().requires_grad_()
+    _ref64(x2, w2, eps).backward(dy.double())
+    torch.testing.assert_close(dx.double(), x2.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dw.double(), w2.grad, rtol=2e-2, atol=2e-1)
+
+
+def test_k31_tree_sum_matches_fsum():
+    import math
+
+    from rl_engine.reference.norm import k31_rmsnorm as ref
+
+    assert [ref.row_threads(n) for n in (64, 192, 448, 896, 2048)] == [32, 64, 128, 128, 256]
+    gen = torch.Generator().manual_seed(0)
+    for hidden in (512, 1536, 3584, 7168):
+        v = torch.randn(4, hidden, generator=gen)
+        got = ref.tree_sum(v)
+        for r in range(4):
+            exact = math.fsum(v[r].double().tolist())
+            assert abs(float(got[r]) - exact) <= 1e-4 * max(1.0, abs(exact))
+    with pytest.raises(ValueError, match="multiple of 8"):
+        ref.check_hidden(12)

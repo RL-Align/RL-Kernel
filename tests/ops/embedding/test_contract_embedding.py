@@ -116,6 +116,50 @@ def test_cuda_gather_and_grad():
     assert torch.equal(g1.cpu(), _dw(ids.cpu(), dy.cpu(), w.cpu()))  # device-independent bytes
 
 
+def _has_fold_kernel():
+    if not torch.cuda.is_available():
+        return False
+    from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+
+    return _EXT_AVAILABLE and hasattr(_C, "k31_embedding_dw_fold")
+
+
+def test_dw_impl_selection():
+    w = _table()
+    ids, dy = _ids(64), _grad(64)
+    with pytest.raises(ValueError, match="dw_impl"):
+        contract_embedding(ids, w, contract=C, dw_impl="triton")
+    wr = w.clone().requires_grad_()
+    out = contract_embedding(ids, wr, contract=C, dw_impl="fold")
+    with pytest.raises(RuntimeError, match="fold"):
+        out.backward(dy)  # CPU: the fold kernel is CUDA-only and does not fall back
+    wa = w.clone().requires_grad_()
+    contract_embedding(ids, wa, contract=C, dw_impl="auto").backward(dy)  # CPU -> reference
+    assert torch.equal(wa.grad, _dw(ids, dy, w))
+
+
+@pytest.mark.skipif(not _has_fold_kernel(), reason="needs CUDA + k31_embedding_dw_fold")
+@pytest.mark.parametrize("vocab, hidden, n", [(1024, 256, 4096), (163840, 7168, 4096)])
+def test_fold_kernel_is_byte_equal_to_reference(vocab, hidden, n):
+    """Hot tokens (hundreds of occurrences), pad tokens and untouched rows; same bytes."""
+    c = EmbeddingContract(vocab_size=vocab, hidden=hidden, padding_idx=vocab - 1)
+    w = _table(vocab, hidden, device="cuda")
+    ids = _ids(n, vocab=vocab, device="cuda")
+    ids[::9] = vocab - 1
+    dy = _grad(n, hidden, device="cuda")
+
+    def dw(impl):
+        wr = w.clone().requires_grad_()
+        out = contract_embedding(ids, wr, contract=c, dw_impl=impl)
+        (g,) = torch.autograd.grad(out, wr, dy)
+        return g
+
+    fold, ref = dw("fold"), dw("reference")
+    assert torch.equal(fold, ref)
+    assert torch.equal(fold, dw("fold"))  # run-to-run
+    assert not fold[vocab - 1].any()
+
+
 def _is_hopper_with_kernel():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
         return False
