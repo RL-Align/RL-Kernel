@@ -1,0 +1,1683 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Kimi-K3.1 single-node to multi-node layout matrix (RFC #924 item 37).
+
+``k31-multinode-matrix-v1``: one logical batch, one single-node reference, and every
+supported parallel layout x rank placement compared with it bit for bit.
+
+The chain is the item 31 TP chain (KDA, DSA, dense + shared-expert MLP, AttnRes,
+vocab-parallel selected logp; full K3.1 widths) with three additions so every
+parallel axis has work to shard:
+
+* **PP** (item 33): the layer loop is cut by ``pipeline_map.plan_stages``. A stage
+  boundary hands over the whole AttnRes state ``(hidden, block_residual)`` by NCCL
+  P2P to the rank with the same (dp, cp, tp) coordinates in the next stage.
+* **EP** (item 32): MoE layers add the routed latent experts to the shared-expert
+  MLP: router (#958, the same weights as item 31) -> latent down -> NCCL dispatch
+  to the owner of each expert -> reference experts -> return -> FP32 slot-order
+  combine on the home rank (#960) -> latent up. ``mlp = BF16(shared + routed)``.
+  The routed experts and latent projections are the item 32 reference stand-ins
+  for items 21/22; the expert bank is shared by every MoE layer of the fixture
+  (each layer routes with its own router).
+* **CP** (item 34 / #976): tokens are sharded by the #976 zigzag map. Row-local
+  ops run on the local rows. The KDA recurrence is relayed: the owner of zigzag
+  chunk ``c`` starts from the FP32 final state of chunk ``c - 1`` (NCCL P2P), so
+  every token sees the CP1 state sequence. The short convolution and the DSA
+  layer run on the CP-gathered sequence; the DSA top-2048 of the local queries is
+  the #976 per-shard candidates + exact merge on real NCCL ranks.
+
+Rank placement: a layout fixes the *logical* rank of every (pp, dp, cp, tp)
+coordinate, with #977's canonical decomposition (tp fastest, then cp, dp, pp;
+EP = contiguous blocks of a stage). A placement maps logical ranks to physical
+ranks (GPUs on nodes): contiguous, reversed inside each node, node order
+reversed, round-robin over nodes (every group spans nodes) and a seeded shuffle.
+A TP group that spans nodes cannot use the CUDA-IPC fixed tree; it uses the same
+tree evaluated on NCCL-gathered partials (``nccl_gather``), which item 31 checks
+bit for bit against the IPC collective.
+
+Comparison: per-boundary row fingerprints (TP chunks at the canonical TP8 grid,
+CP rows in global token order), selected logp and LSE. The first drifting boundary
+is localized to (layer, op, token row, canonical chunk) and to its owner:
+pp/cp/tp coordinates, logical rank, physical rank and node.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import random
+import time
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from rl_engine.validation.distributed import k31_tp_matrix as tpm
+
+MULTINODE_MATRIX_SCHEMA_VERSION = "rlkernel.k31.multinode_matrix.v1"
+CONTRACT = "k31-multinode-matrix-v1"
+
+SUPPORTED_TP = (1, 2, 4, 8)
+SUPPORTED_PP = (1, 2, 4, 8)
+SUPPORTED_CP = (1, 2, 4, 8)
+SUPPORTED_EP = (1, 2, 4, 8, 16, 32)
+#: SP (item 35) runs in its own branch; cells with sp > 1 are listed as pending.
+SUPPORTED_SP = (1,)
+NUM_ROUTED_EXPERTS = 896
+TOP_K = 16
+PLACEMENTS = ("contiguous", "reverse_local", "node_reversed", "round_robin_nodes", "shuffled")
+TP_TRANSPORTS = ("ipc", "nccl_gather")
+PP_POLICIES = ("auto", "block_aligned", "even_layers")
+CP_KDA_MODES = ("relay", "zero_init")  # zero_init = negative control (drops the relay)
+DEFAULT_SHUFFLE_SEED = 924037
+
+#: Fixtures: the item 31 chain fixtures (same seeds, sequences and widths) plus
+#: the routed-expert term. ``routed_ffn`` is the routed expert intermediate size.
+FIXTURES: dict[str, dict[str, Any]] = {
+    "k31_4layer_kda_dsa_moe": {"base": "k31_4layer_kda_dsa", "routed_ffn": 3072},
+    "k31_13layer_attnres_boundary_moe": {
+        "base": "k31_13layer_attnres_boundary",
+        "routed_ffn": 3072,
+    },
+    # Item 31 chain without routed experts (cross-check against item 31 bits).
+    "k31_4layer_kda_dsa": {"base": "k31_4layer_kda_dsa", "routed_ffn": 0},
+    "reduced_4layer_moe": {"base": "reduced_4layer", "routed_ffn": 64},
+    "reduced_13layer_moe": {"base": "reduced_13layer", "routed_ffn": 64},
+    "reduced_4layer": {"base": "reduced_4layer", "routed_ffn": 0},
+}
+
+#: Item 37 comm-order vocabulary: #977's strict set plus the two orders the
+#: composite chain needs that #977 does not name (see the contract doc).
+COMM_ORDERS = {
+    "tp_reduce_ipc": "fixed_tree_fp32_rank_asc",
+    "tp_reduce_nccl_gather": "fixed_tree_fp32_rank_asc",
+    "cp_gather": "cp_zigzag_canonical_merge",
+    "cp_kda_relay": "cp_kda_state_relay_p2p",
+    "ep_combine": "ep_slot_asc_fp32_home_rank",
+    "pp_handoff": "pp_stage_p2p_ordered",
+    "local": "local_only",
+}
+
+KERNEL_IDS = dict(tpm.KERNEL_IDS)
+KERNEL_IDS.update(
+    {
+        "routed_experts": "rlk_k31_ref_grouped_bf16_situ_v1",
+        "routed_latent": "rlk_k31_ref_latent_bf16_v1",
+        "ep_combine": "rlk_k31_moe_combine_slot_asc_fp32",
+        "cp_zigzag_map": "rlk_k31_cp_zigzag_index_map",
+        "cp_topk_merge": "rlk_k31_cp_exact_topk_merge",
+        "row_fingerprint": "rlk_k31_row_fingerprint",
+        "provenance_hash": "rlk_k31_rank_slice_provenance_hash",
+    }
+)
+
+
+class MeshError(ValueError):
+    """Fail-closed rejection of an unsupported layout, placement or fixture combination."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+
+
+# ---------------------------------------------------------------------------
+# Layouts and placements
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class K31Layout:
+    """One parallel layout. DP replicas fill the rest of the world."""
+
+    tp: int = 1
+    pp: int = 1
+    cp: int = 1
+    ep: int = 1
+    sp: int = 1
+    pp_policy: str = "auto"
+
+    @property
+    def name(self) -> str:
+        parts = [f"tp{self.tp}", f"pp{self.pp}", f"cp{self.cp}", f"ep{self.ep}"]
+        if self.sp > 1:
+            parts.append(f"sp{self.sp}")
+        return "_".join(parts)
+
+    @property
+    def model_ranks(self) -> int:
+        return self.tp * self.pp * self.cp
+
+    def dp(self, world: int) -> int:
+        return world // self.model_ranks
+
+    def stage_size(self, world: int) -> int:
+        return world // self.pp
+
+
+@dataclass(frozen=True)
+class Placement:
+    name: str
+    logical_to_physical: tuple[int, ...]
+
+    @property
+    def physical_to_logical(self) -> tuple[int, ...]:
+        inv = [0] * len(self.logical_to_physical)
+        for logical, physical in enumerate(self.logical_to_physical):
+            inv[physical] = logical
+        return tuple(inv)
+
+    def digest(self) -> str:
+        raw = json.dumps([self.name, list(self.logical_to_physical)]).encode()
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def make_placement(
+    name: str,
+    world: int,
+    local_world: int,
+    *,
+    layout: K31Layout | None = None,
+    seed: int = DEFAULT_SHUFFLE_SEED,
+) -> Placement:
+    """Logical -> physical rank map. Fails closed on an incomplete node or an unknown name.
+
+    With ``layout``, every TP group keeps its members but orders them by physical rank:
+    ``torch.distributed.new_group`` sorts ranks, so the group rank (and with it the slot of a
+    rank in the fixed tree, the gather order and the vocab shard) follows the physical rank,
+    as in every framework that builds TP groups. CP order is explicit in this module, and the
+    EP coordinate is the group rank (item 32's ownership map).
+    """
+
+    if name not in PLACEMENTS:
+        raise MeshError("unknown_placement", f"{name!r}; use one of {PLACEMENTS}")
+    if local_world < 1 or world % local_world:
+        raise MeshError(
+            "inhomogeneous_world", f"world {world} is not whole {local_world}-GPU nodes"
+        )
+    nodes = world // local_world
+    if name == "contiguous":
+        table = list(range(world))
+    elif name == "reverse_local":
+        table = [(r // local_world) * local_world + (local_world - 1 - r % local_world)
+                 for r in range(world)]  # fmt: skip
+    elif name == "node_reversed":
+        table = [(nodes - 1 - r // local_world) * local_world + r % local_world
+                 for r in range(world)]  # fmt: skip
+    elif name == "round_robin_nodes":
+        if nodes < 2:
+            raise MeshError("placement_needs_nodes", "round_robin_nodes needs >= 2 nodes")
+        table = [(r % nodes) * local_world + r // nodes for r in range(world)]
+    else:
+        table = list(range(world))
+        random.Random(seed + world).shuffle(table)
+    if sorted(table) != list(range(world)):  # pragma: no cover - construction invariant
+        raise MeshError("placement_not_bijective", name)
+    if layout is not None and world % layout.model_ranks == 0:
+        dp = layout.dp(world)
+        for pp in range(layout.pp):
+            for d in range(dp):
+                for c in range(layout.cp):
+                    slots = [logical_rank(layout, world, tp=t, cp=c, dp=d, pp=pp)
+                             for t in range(layout.tp)]  # fmt: skip
+                    for slot, physical in zip(slots, sorted(table[s_] for s_ in slots)):
+                        table[slot] = physical
+    return Placement(name, tuple(table))
+
+
+@dataclass(frozen=True)
+class MeshCoords:
+    logical: int
+    tp: int
+    cp: int
+    dp: int
+    pp: int
+    ep: int
+    ep_block: int
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+
+def logical_coords(layout: K31Layout, world: int, logical: int) -> MeshCoords:
+    """#977's canonical decomposition: tp fastest, then cp, dp, pp; EP = stage blocks."""
+
+    dp = layout.dp(world)
+    tp = logical % layout.tp
+    rem = logical // layout.tp
+    cp = rem % layout.cp
+    rem //= layout.cp
+    d = rem % dp
+    pp = rem // dp
+    local = logical % layout.stage_size(world)
+    return MeshCoords(logical, tp, cp, d, pp, local % layout.ep, local // layout.ep)
+
+
+def logical_rank(layout: K31Layout, world: int, *, tp: int, cp: int, dp: int, pp: int) -> int:
+    return ((pp * layout.dp(world) + dp) * layout.cp + cp) * layout.tp + tp
+
+
+@dataclass(frozen=True)
+class MeshGroups:
+    """Physical rank lists of every group of one layout x placement (same on all ranks)."""
+
+    tp: tuple[tuple[int, ...], ...]
+    cp: tuple[tuple[int, ...], ...]
+    ep: tuple[tuple[int, ...], ...]
+
+    def all_groups(self) -> list[tuple[int, ...]]:
+        seen: list[tuple[int, ...]] = []
+        for g in (*self.tp, *self.cp, *self.ep):
+            if len(g) > 1 and g not in seen:
+                seen.append(g)
+        return seen
+
+
+def mesh_groups(layout: K31Layout, world: int, placement: Placement) -> MeshGroups:
+    phys = placement.logical_to_physical
+    dp = layout.dp(world)
+    tp_groups, cp_groups, ep_groups = [], [], []
+    for pp in range(layout.pp):
+        for d in range(dp):
+            for c in range(layout.cp):
+                tp_groups.append(
+                    tuple(phys[logical_rank(layout, world, tp=t, cp=c, dp=d, pp=pp)]
+                          for t in range(layout.tp))  # fmt: skip
+                )
+            for t in range(layout.tp):
+                cp_groups.append(
+                    tuple(phys[logical_rank(layout, world, tp=t, cp=c, dp=d, pp=pp)]
+                          for c in range(layout.cp))  # fmt: skip
+                )
+        stage = layout.stage_size(world)
+        for block in range(stage // layout.ep):
+            ep_groups.append(
+                tuple(phys[pp * stage + block * layout.ep + e] for e in range(layout.ep))
+            )
+    return MeshGroups(tuple(tp_groups), tuple(cp_groups), tuple(ep_groups))
+
+
+def spans_nodes(ranks: Sequence[int], local_world: int) -> bool:
+    return len({r // local_world for r in ranks}) > 1
+
+
+def fixture_spec(fixture: str) -> dict[str, Any]:
+    if fixture not in FIXTURES:
+        raise MeshError("unknown_fixture", f"{fixture!r}; use one of {sorted(FIXTURES)}")
+    spec = dict(FIXTURES[fixture])
+    base = tpm.FIXTURES[spec["base"]]
+    spec.update(num_layers=base["num_layers"], seqlens=tuple(base["seqlens"]))
+    spec["reduced"] = bool(base.get("reduced"))
+    return spec
+
+
+def resolve_stage_map(layout: K31Layout, num_layers: int) -> Any:
+    """Stage map of the layout: NeMo block-aligned when it exists, else even layers."""
+
+    from rl_engine.models.kimi_k31.pipeline_map import StageMapError, plan_stages
+
+    policy = layout.pp_policy
+    if policy not in PP_POLICIES:
+        raise MeshError("unknown_pp_policy", f"{policy!r}; use one of {PP_POLICIES}")
+    if layout.pp > num_layers:
+        raise MeshError("pp_exceeds_layers", f"pp={layout.pp} > {num_layers} layers")
+    if policy in ("auto", "block_aligned"):
+        try:
+            return plan_stages(num_layers, layout.pp, policy="block_aligned")
+        except StageMapError as exc:
+            if policy == "block_aligned":
+                raise MeshError("pp_block_aligned_refused", str(exc)) from exc
+    return plan_stages(num_layers, layout.pp, policy="even_layers")
+
+
+def validate_layout(
+    layout: K31Layout,
+    fixture: str,
+    world: int,
+    local_world: int,
+    placement: Placement,
+    *,
+    tp_transport: str = "auto",
+) -> dict[str, Any]:
+    """Fail closed unless the layout x placement x fixture cell is qualified; describe it."""
+
+    spec = fixture_spec(fixture)
+    for axis, value, allowed in (
+        ("tp", layout.tp, SUPPORTED_TP),
+        ("pp", layout.pp, SUPPORTED_PP),
+        ("cp", layout.cp, SUPPORTED_CP),
+        ("ep", layout.ep, SUPPORTED_EP),
+    ):
+        if value not in allowed:
+            raise MeshError(f"{axis}_unsupported", f"{axis}={value} not in {allowed}")
+    if layout.sp not in SUPPORTED_SP:
+        raise MeshError(
+            "sp_pending_item35", "SP cells wait for the item 35 branch (not validated here)"
+        )
+    if len(placement.logical_to_physical) != world:
+        raise MeshError("placement_world_mismatch", f"placement for {world} ranks")
+    if world % layout.model_ranks:
+        raise MeshError(
+            "world_not_divisible", f"world {world} not divisible by tp*pp*cp={layout.model_ranks}"
+        )
+    stage = layout.stage_size(world)
+    if stage % layout.ep:
+        raise MeshError(
+            "ep_spans_pp_stages",
+            f"ep={layout.ep} does not divide the {stage} ranks of a pipeline stage",
+        )
+    if layout.ep > 1 and not spec["routed_ffn"]:
+        raise MeshError("ep_without_routed_experts", f"fixture {fixture} has no routed experts")
+    geometry = tpm.K31TPGeometry.reduced() if spec["reduced"] else tpm.K31TPGeometry()
+    geometry.validate_tp(layout.tp)
+    tokens = sum(spec["seqlens"])
+    for length in spec["seqlens"]:
+        if length % (2 * layout.cp):
+            raise MeshError(
+                "cp_padding_unsupported",
+                f"sequence of {length} tokens is not 2*cp={2 * layout.cp} whole zigzag chunks",
+            )
+    if (tokens // layout.cp) % layout.tp:
+        raise MeshError("ep_token_split", "local rows do not split evenly over TP for EP dispatch")
+    stage_map = resolve_stage_map(layout, spec["num_layers"])
+    groups = mesh_groups(layout, world, placement)
+    tp_inter = any(spans_nodes(g, local_world) for g in groups.tp)
+    if tp_transport == "auto":
+        tp_transport = "nccl_gather" if tp_inter else "ipc"
+    if tp_transport not in TP_TRANSPORTS:
+        raise MeshError("unknown_tp_transport", f"{tp_transport!r}")
+    if tp_transport == "ipc" and tp_inter:
+        raise MeshError(
+            "tp_ipc_tree_spans_nodes",
+            "the CUDA-IPC fixed tree needs every TP rank on one node; use nccl_gather",
+        )
+    phys = placement.logical_to_physical
+    pp_inter = any(
+        (phys[r] // local_world)
+        != (phys[r + stage] // local_world)
+        for r in range(world - stage)
+    )  # fmt: skip
+    return {
+        "layout": layout.name,
+        "placement": placement.name,
+        "placement_digest": placement.digest(),
+        "world": world,
+        "nodes": world // local_world,
+        "dp": layout.dp(world),
+        "stage_policy": stage_map.policy,
+        "stages": [[s.lo, s.hi] for s in stage_map.stages],
+        "tp_transport": tp_transport if layout.tp > 1 else "none",
+        "inter_node": {
+            "tp": tp_inter,
+            "cp": any(spans_nodes(g, local_world) for g in groups.cp),
+            "ep": any(spans_nodes(g, local_world) for g in groups.ep),
+            "pp": pp_inter,
+        },
+        "routed_ffn": spec["routed_ffn"],
+    }
+
+
+def layout_agreement_digest(layout: K31Layout, placement: Placement, fixture: str) -> int:
+    """64-bit digest every rank must agree on before any data moves."""
+
+    raw = json.dumps([asdict(layout), placement.digest(), fixture, CONTRACT]).encode()
+    return int.from_bytes(hashlib.sha256(raw).digest()[:8], "little", signed=True)
+
+
+# ---------------------------------------------------------------------------
+# Per-rank execution context
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FaultSpec:
+    """Negative control: flip one bit of one rank's row-parallel weight shard."""
+
+    layer: int
+    weight: str
+    logical_rank: int
+
+
+@dataclass(frozen=True)
+class CellCase:
+    name: str = "strict"
+    reduce: str = "fixed_tree"  # | "nccl" (negative control)
+    cp_kda: str = "relay"
+    fault: FaultSpec | None = None
+    pp_wire_flip: bool = False  # flip one bit of the hidden received by stage 1
+
+    @property
+    def strict(self) -> bool:
+        return (
+            self.reduce == "fixed_tree"
+            and self.cp_kda == "relay"
+            and self.fault is None
+            and not self.pp_wire_flip
+        )
+
+
+STRICT = CellCase()
+
+
+class LayoutTPContext(tpm.TPContext):
+    """Item 31 TP context with the fixed tree over NCCL-gathered partials for inter-node TP."""
+
+    tree_transport: str = "ipc"
+
+    def all_reduce(self, partial: torch.Tensor) -> torch.Tensor:
+        if self.tp_size > 1 and self.case.reduce == "fixed_tree":
+            if self.tree_transport == "nccl_gather":
+                gathered = self.all_gather_rank_ordered(partial.contiguous())
+                return tpm.software_fixed_tree(list(gathered.unbind(0)))
+        return super().all_reduce(partial)
+
+
+@dataclass
+class RankMesh:
+    """Everything one rank needs for one cell."""
+
+    layout: K31Layout
+    world: int
+    local_world: int
+    physical: int
+    placement: Placement
+    coords: MeshCoords
+    tp: LayoutTPContext
+    cp_group: Any
+    cp_ranks: tuple[int, ...]
+    ep_group: Any
+    ep_ranks: tuple[int, ...]
+    stage_map: Any
+    case: CellCase = STRICT
+
+    @property
+    def stage(self) -> Any:
+        return self.stage_map.stages[self.coords.pp]
+
+    def peer(self, *, pp: int) -> int:
+        c = self.coords
+        logical = logical_rank(self.layout, self.world, tp=c.tp, cp=c.cp, dp=c.dp, pp=pp)
+        return self.placement.logical_to_physical[logical]
+
+    def node_of_logical(self, logical: int) -> int:
+        return self.placement.logical_to_physical[logical] // self.local_world
+
+
+# ---------------------------------------------------------------------------
+# CP token map
+# ---------------------------------------------------------------------------
+
+
+def cp_rank_token_ids(cu: Sequence[int], cp: int, rank: int) -> list[int]:
+    """Global token ids of CP ``rank`` in local row order (#976 zigzag, no padding)."""
+
+    ids: list[int] = []
+    for start, end in zip(cu, cu[1:]):
+        width = (end - start) // (2 * cp)
+        for chunk in (rank, 2 * cp - 1 - rank):
+            ids.extend(range(start + chunk * width, start + (chunk + 1) * width))
+    return ids
+
+
+def zigzag_owner(chunk: int, cp: int) -> int:
+    return chunk if chunk < cp else 2 * cp - 1 - chunk
+
+
+def relay_schedule(cp: int) -> list[tuple[int, int, int | None]]:
+    """``(chunk, owner, previous owner)``: the KDA state relay order for one CP group."""
+
+    out: list[tuple[int, int, int | None]] = []
+    for c in range(2 * cp):
+        prev = zigzag_owner(c - 1, cp) if c else None
+        out.append((c, zigzag_owner(c, cp), prev))
+    return out
+
+
+def token_owner(cu: Sequence[int], cp: int, token: int) -> int:
+    """CP rank that owns ``token`` under the zigzag map."""
+
+    for start, end in zip(cu, cu[1:]):
+        if start <= token < end:
+            width = (end - start) // (2 * cp)
+            return zigzag_owner((token - start) // width, cp)
+    raise MeshError("token_out_of_range", f"token {token}")
+
+
+@dataclass
+class CPState:
+    """Per-rank CP view of the batch."""
+
+    size: int
+    rank: int
+    group: Any
+    ranks: tuple[int, ...]
+    cu: list[int]
+    local_ids: torch.Tensor  # int64 [n_local] global token id of each local row
+    all_ids: list[list[int]]  # every CP rank's ids (rank order)
+
+    @property
+    def n_local(self) -> int:
+        return int(self.local_ids.numel())
+
+    def gather_rows(self, x_local: torch.Tensor) -> torch.Tensor:
+        """Local rows of every CP rank -> the full sequence in global token order."""
+
+        if self.size == 1:
+            return x_local
+        parts = self.all_gather(x_local)
+        out = x_local.new_empty((self.cu[-1], *x_local.shape[1:]))
+        for r, part in enumerate(parts):
+            idx = torch.tensor(self.all_ids[r], dtype=torch.long, device=x_local.device)
+            out.index_copy_(0, idx, part)
+        return out
+
+    def all_gather(self, t: torch.Tensor) -> list[torch.Tensor]:
+        """Every CP rank's tensor, indexed by CP coordinate (not by group rank)."""
+
+        import torch.distributed as dist
+
+        parts = [torch.empty_like(t) for _ in range(self.size)]
+        dist.all_gather(parts, t.contiguous(), group=self.group)
+        by_group_rank = sorted(self.ranks)
+        return [parts[by_group_rank.index(self.ranks[c])] for c in range(self.size)]
+
+    def gather_cols(self, fps: torch.Tensor) -> torch.Tensor:
+        """``[..., n_local]`` fingerprints -> ``[..., T]`` in global token order."""
+
+        if self.size == 1:
+            return fps
+        return self.gather_rows(fps.movedim(-1, 0).contiguous()).movedim(0, -1).contiguous()
+
+
+def build_cp_state(cu: list[int], size: int, rank: int, group: Any, ranks, device) -> CPState:
+    from rl_engine.distributed.k31_cp_dsa import cp_zigzag_index_map
+
+    all_ids = [cp_rank_token_ids(cu, size, r) for r in range(size)]
+    local = torch.tensor(all_ids[rank], dtype=torch.int64, device=device)
+    if size > 1:
+        # The #976 map (CUDA kernel when available) must agree with the zigzag used here.
+        smap = cp_zigzag_index_map(torch.tensor(cu, dtype=torch.int64, device=device), size, rank)
+        if not torch.equal(smap.global_token_ids.to(local.device, torch.int64), local):
+            raise MeshError("cp_map_mismatch", "#976 zigzag map differs from the relay order")
+    return CPState(size, rank, group, tuple(ranks), list(cu), local, all_ids)
+
+
+# ---------------------------------------------------------------------------
+# Boundary recording in canonical coordinates
+# ---------------------------------------------------------------------------
+
+
+def _fps(x: torch.Tensor) -> torch.Tensor:
+    return tpm._row_fingerprints(x)
+
+
+@dataclass
+class LayoutRecorder:
+    """Item 31 boundary records, gathered over TP (canonical chunks) and CP (token order)."""
+
+    tp: LayoutTPContext
+    cp: CPState
+    records: list[tpm.BoundaryRecord] = field(default_factory=list)
+    enabled: bool = True
+
+    def full(self, layer: int, op: str, x_full: torch.Tensor) -> None:
+        """Rows of the whole sequence, identical on every CP rank."""
+
+        if self.enabled:
+            rows = x_full.reshape(x_full.shape[0], -1)
+            self.records.append(tpm.BoundaryRecord(layer, op, "replicated", _fps(rows).cpu()))
+
+    def replicated(self, layer: int, op: str, x_local: torch.Tensor) -> None:
+        if self.enabled:
+            rows = x_local.reshape(x_local.shape[0], -1)
+            fps = self.cp.gather_cols(_fps(rows))
+            self.records.append(tpm.BoundaryRecord(layer, op, "replicated", fps.cpu()))
+
+    def _tp_chunks(self, op: str, rows: torch.Tensor) -> torch.Tensor:
+        local_chunks = tpm.CANONICAL_TP // self.tp.tp_size
+        if rows.shape[1] % local_chunks:
+            raise MeshError("unchunkable", f"{op}: local width {rows.shape[1]}")
+        width = rows.shape[1] // local_chunks
+        chunks = rows.reshape(rows.shape[0], local_chunks, width).transpose(0, 1)
+        fps = torch.stack([_fps(chunks[c]) for c in range(local_chunks)])
+        return self.tp.all_gather_rank_ordered(fps).reshape(tpm.CANONICAL_TP, -1)
+
+    def sharded(self, layer: int, op: str, x_local: torch.Tensor) -> None:
+        """TP-sharded last dim over local token rows -> ``[8, T]``."""
+
+        if self.enabled:
+            fps = self._tp_chunks(op, x_local.reshape(x_local.shape[0], -1))
+            self.records.append(
+                tpm.BoundaryRecord(layer, op, "sharded", self.cp.gather_cols(fps).cpu())
+            )
+
+    def sharded_full(self, layer: int, op: str, x_full: torch.Tensor) -> None:
+        """TP-sharded tensor over the whole sequence (no CP gather)."""
+
+        if self.enabled:
+            fps = self._tp_chunks(op, x_full.reshape(x_full.shape[0], -1))
+            self.records.append(tpm.BoundaryRecord(layer, op, "sharded", fps.cpu()))
+
+    def weight(self, layer: int, op: str, w_local: torch.Tensor) -> None:
+        """A TP-sharded weight (rows are output features, not tokens)."""
+
+        if self.enabled:
+            fps = self._tp_chunks(op, w_local)
+            self.records.append(tpm.BoundaryRecord(layer, op, "sharded", fps.cpu()))
+
+
+# ---------------------------------------------------------------------------
+# Routed experts (item 32 dispatch, combine and reference experts)
+# ---------------------------------------------------------------------------
+
+
+class ExpertBankCache:
+    """One rank's routed expert bank, built once and sliced per EP size (views)."""
+
+    def __init__(self) -> None:
+        self._full: dict[tuple[int, int, int, str], Any] = {}
+
+    def experts(self, *, latent: int, ffn: int, seed: int, lo: int, hi: int, device: Any) -> Any:
+        from rl_engine.models.kimi_k31.moe_ep import K31ReferenceExperts
+
+        key = (latent, ffn, seed, str(device))
+        full = self._full.get(key)
+        if full is None:
+            full = K31ReferenceExperts(
+                range(NUM_ROUTED_EXPERTS),
+                latent=latent,
+                ffn=ffn,
+                seed=seed,
+                device=device,
+                backward=False,
+            )
+            self._full[key] = full
+        return full.subset(lo, hi)
+
+
+EXPERT_BANK = ExpertBankCache()
+
+
+def routed_seed(base_seed: int) -> int:
+    return tpm._name_seed(base_seed, "block_sparse_moe.routed_experts") & 0x7FFFFFFF
+
+
+def latent_width(geometry: tpm.K31TPGeometry) -> int:
+    return geometry.hidden // 2  # K3.1: routed_expert_hidden_size 3584 = hidden / 2
+
+
+# ---------------------------------------------------------------------------
+# Layers (item 31 arithmetic; CP / EP / PP-aware)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChainCtx:
+    mesh: RankMesh
+    cp: CPState
+    geometry: tpm.K31TPGeometry
+    bank: tpm.WeightBank
+    rec: LayoutRecorder
+    routed_ffn: int
+    base_seed: int
+    provenance: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def tp(self) -> LayoutTPContext:
+        return self.mesh.tp
+
+
+def _row_parallel(c: ChainCtx, x_local, name: str, out_rows: int, k_full: int, layer: int):
+    weight = c.bank.cols(name, out_rows, k_full, c.tp)
+    fault = c.mesh.case.fault
+    if (
+        fault is not None
+        and fault.layer == layer
+        and name.endswith(fault.weight)
+        and fault.logical_rank == c.mesh.coords.logical
+    ):
+        tpm._flip_one_bit_(weight)
+    c.rec.weight(layer, f"{name}.weight_t", weight)
+    partial = tpm.canonical_row_parallel_gemm(x_local, weight, lambda a, b: tpm._gemm(a, b, c.tp))
+    return c.tp.all_reduce(partial)
+
+
+def _kda_layer(c: ChainCtx, x, layer: int) -> torch.Tensor:
+    from rl_engine.contracts.operators.kda import KDAContract
+    from rl_engine.ops.linear_attn.kda import kda_recurrent
+
+    g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
+    p = f"layers.{layer}.self_attn"
+    hd, width = g.kda_head_dim, g.kda_width
+    heads_local = g.num_heads // tp.tp_size
+    head_start, _ = tp.shard(g.num_heads)
+    n = x.shape[0]
+
+    def proj(name, scale=0.02):
+        return tpm._gemm(x, bank.rows(f"{p}.{name}", width, g.hidden, tp, unit=hd, scale=scale), tp)
+
+    q, k, v = proj("q_proj"), proj("k_proj"), proj("v_proj")
+    conv = {n_: bank.rows(f"{p}.{n_}_conv1d", width, 4, tp, unit=hd, scale=0.5).float()
+            for n_ in "qkv"}  # fmt: skip
+    local_idx = cp.local_ids.to(x.device)
+
+    def conv_local(t, w):
+        # The causal conv reads three earlier tokens of the same sequence: run it on the
+        # CP-gathered sequence (elementwise FP32, identical per row) and keep the local rows.
+        full = tpm._short_conv_silu(cp.gather_rows(t), w, cp.cu)
+        return full.index_select(0, local_idx) if cp.size > 1 else full
+
+    q, k, v = conv_local(q, conv["q"]), conv_local(k, conv["k"]), conv_local(v, conv["v"])
+    rec.sharded(layer, "kda.q_conv", q)
+    rec.sharded(layer, "kda.k_conv", k)
+    rec.sharded(layer, "kda.v_conv", v)
+    f_a = tpm._gemm(x, bank.full(f"{p}.f_a_proj", g.kda_gate_rank, g.hidden), tp)
+    gate_raw = tpm._gemm(f_a, bank.rows(f"{p}.f_b_proj", width, g.kda_gate_rank, tp, unit=hd), tp)
+    beta = tpm._gemm(x, bank.rows(f"{p}.b_proj", g.num_heads, g.hidden, tp), tp)
+    a_log = bank.vector(f"{p}.A_log", g.num_heads, offset=0.0, scale=0.5)
+    a_log = a_log[head_start : head_start + heads_local].contiguous()
+    dt_bias = bank.vector(f"{p}.dt_bias", width, offset=0.0, scale=0.5)
+    dt_bias = dt_bias[head_start * hd : (head_start + heads_local) * hd].contiguous()
+    contract = KDAContract(
+        num_heads=heads_local,
+        num_v_heads=heads_local,
+        head_k_dim=hd,
+        head_v_dim=hd,
+        gate_mode="lower_bound_sigmoid",
+        lower_bound=g.kda_lower_bound,
+    )
+    args = (
+        q.view(n, heads_local, hd),
+        k.view(n, heads_local, hd),
+        v.view(n, heads_local, hd),
+        gate_raw.view(n, heads_local, hd),
+        beta.view(n, heads_local),
+    )
+    with torch.no_grad():
+        if cp.size == 1:
+            cu_dev = torch.tensor(cp.cu, dtype=torch.int32, device=x.device)
+            o = kda_recurrent(*args, a_log, dt_bias, cu_dev, contract=contract, impl="cuda")
+        else:
+            o = _kda_relay(c, args, a_log, dt_bias, contract, layer)
+    rec.sharded(layer, "kda.recurrence", o.reshape(n, -1))
+    g_a = tpm._gemm(x, bank.full(f"{p}.g_a_proj", g.kda_gate_rank, g.hidden), tp)
+    gate = tpm._gemm(g_a, bank.rows(f"{p}.g_b_proj", width, g.kda_gate_rank, tp, unit=hd), tp)
+    o_norm = tpm._rmsnorm(
+        o.reshape(-1, hd).contiguous(),
+        bank.vector(f"{p}.o_norm", hd, offset=1.0, scale=0.1),
+        g.rms_eps,
+    )
+    o = (o_norm.float().view(n, -1) * torch.sigmoid(gate.float())).to(torch.bfloat16)
+    rec.sharded(layer, "kda.gated_out", o)
+    return _row_parallel(c, o, f"{p}.o_proj", g.hidden, width, layer)
+
+
+def _chunk_rows(cp: CPState, chunk: int) -> tuple[list[int], list[int]]:
+    """Local row indices of zigzag ``chunk`` (all sequences) and the packed cu_seqlens."""
+
+    rows: list[int] = []
+    cu = [0]
+    offset = 0
+    for start, end in zip(cp.cu, cp.cu[1:]):
+        width = (end - start) // (2 * cp.size)
+        first = chunk == cp.rank
+        rows.extend(
+            range(offset + (0 if first else width), offset + (width if first else 2 * width))
+        )
+        cu.append(cu[-1] + width)
+        offset += 2 * width
+    return rows, cu
+
+
+def _kda_relay(c: ChainCtx, args, a_log, dt_bias, contract, layer: int) -> torch.Tensor:
+    """KDA over zigzag chunks in sequence order; the FP32 state crosses ranks by P2P."""
+
+    import torch.distributed as dist
+
+    from rl_engine.ops.linear_attn.kda import kda_recurrent
+
+    cp = c.cp
+    q = args[0]
+    out = torch.empty(q.shape[0], contract.num_v_heads, contract.head_v_dim,
+                      dtype=q.dtype, device=q.device)  # fmt: skip
+    state: torch.Tensor | None = None
+    nseq = len(cp.cu) - 1
+    state_shape = (nseq, contract.num_v_heads, contract.head_v_dim, contract.head_k_dim)
+    relay_log = []
+    for chunk, owner, prev in relay_schedule(cp.size):
+        if prev is not None and prev != owner:
+            if cp.rank == prev:
+                assert state is not None
+                dist.send(state.contiguous(), dst=cp.ranks[owner])
+                relay_log.append({"chunk": chunk, "sent_to_cp": owner})
+                state = None
+            elif cp.rank == owner:
+                state = torch.empty(state_shape, dtype=torch.float32, device=q.device)
+                dist.recv(state, src=cp.ranks[prev])
+                relay_log.append({"chunk": chunk, "recv_from_cp": prev})
+        if cp.rank != owner:
+            continue
+        rows, cu = _chunk_rows(cp, chunk)
+        idx = torch.tensor(rows, dtype=torch.long, device=q.device)
+        init = state
+        if c.mesh.case.cp_kda == "zero_init" and chunk:
+            init = None  # negative control: every chunk restarts from zero
+        qc, kc, vc, gc, bc = (t.index_select(0, idx).contiguous() for t in args)
+        o, state = kda_recurrent(
+            qc,
+            kc,
+            vc,
+            gc,
+            bc,
+            a_log,
+            dt_bias,
+            torch.tensor(cu, dtype=torch.int32, device=q.device),
+            contract=contract,
+            impl="cuda",
+            initial_state=init,
+            output_final_state=True,
+        )
+        out.index_copy_(0, idx, o)
+    c.provenance.setdefault("cp_kda_relay", {})[str(layer)] = relay_log
+    return out
+
+
+def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
+    """Item 31 portable DSA on the CP-gathered sequence; #976 top-2048 merge for CP > 1."""
+
+    from rl_engine.contracts.operators.dsa_topk import DSATopKContract
+    from rl_engine.ops.attention.dsa_topk import dsa_topk_prefill
+
+    g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
+    x = cp.gather_rows(x_local)
+    cu = cp.cu
+    p = f"layers.{layer}.self_attn"
+    t = x.shape[0]
+    heads_local = g.num_heads // tp.tp_size
+    qk_dim = g.qk_nope_head_dim + g.qk_rope_head_dim
+    dev = x.device
+
+    q_a = tpm._gemm(x, bank.full(f"{p}.q_a_proj", g.q_lora_rank, g.hidden), tp)
+    q_a = tpm._rmsnorm(
+        q_a, bank.vector(f"{p}.q_a_norm", g.q_lora_rank, offset=1.0, scale=0.1), g.rms_eps
+    )
+    q = tpm._gemm(
+        q_a, bank.rows(f"{p}.q_b_proj", g.num_heads * qk_dim, g.q_lora_rank, tp, unit=qk_dim), tp
+    )
+    kv_a = tpm._gemm(
+        x, bank.full(f"{p}.kv_a_proj", g.kv_lora_rank + g.qk_rope_head_dim, g.hidden), tp
+    )
+    c_kv = tpm._rmsnorm(
+        kv_a[:, : g.kv_lora_rank].contiguous(),
+        bank.vector(f"{p}.kv_a_norm", g.kv_lora_rank, offset=1.0, scale=0.1),
+        g.rms_eps,
+    )
+    kv_unit = g.qk_nope_head_dim + g.v_head_dim
+    kv = tpm._gemm(
+        c_kv,
+        bank.rows(f"{p}.kv_b_proj", g.num_heads * kv_unit, g.kv_lora_rank, tp, unit=kv_unit),
+        tp,
+    )
+    rec.full(layer, "dsa.q_a+kv_a", torch.cat((q_a, kv_a), dim=1))
+    rec.sharded_full(layer, "dsa.q_b", q)
+    rec.sharded_full(layer, "dsa.kv_b", kv)
+
+    positions = torch.cat([torch.arange(e - s, device=dev) for s, e in zip(cu, cu[1:])])
+    cos, sin = tpm._rope_tables(positions, g.qk_rope_head_dim, g.rope_theta)
+    q = q.view(t, heads_local, qk_dim).float()
+    q_rope = tpm._rotate_half(q[..., g.qk_nope_head_dim :], cos[:, None], sin[:, None])
+    q = torch.cat((q[..., : g.qk_nope_head_dim], q_rope), dim=-1)
+    k_rope = tpm._rotate_half(kv_a[:, g.kv_lora_rank :].float(), cos, sin)
+    kv = kv.view(t, heads_local, kv_unit).float()
+
+    ih, idim = g.index_heads, g.index_head_dim
+    iq = tpm._gemm(q_a, bank.full(f"{p}.indexer.wq_b", ih * idim, g.q_lora_rank), tp).float()
+    ik = tpm._gemm(x, bank.full(f"{p}.indexer.wk", idim, g.hidden), tp).float()
+    ik = F.layer_norm(
+        ik,
+        (idim,),
+        bank.vector(f"{p}.indexer.k_norm", idim, offset=1.0, scale=0.1),
+        bank.vector(f"{p}.indexer.k_norm_bias", idim, offset=0.0, scale=0.1),
+        eps=1e-5,
+    )
+    iw = tpm._gemm(x, bank.full(f"{p}.indexer.weights_proj", ih, g.hidden), tp).float()
+    iw = iw * (ih**-0.5 * idim**-0.5)
+    iq = iq.view(t, ih, idim)
+    scores = torch.zeros(t, t, dtype=torch.float32, device=dev)
+    for h in range(ih):
+        scores = scores + torch.relu(iq[:, h] @ ik.t()) * iw[:, h : h + 1]
+    rec.full(layer, "dsa.indexer_scores", scores)
+    if cp.size == 1:
+        cu_host = torch.tensor(cu, dtype=torch.int32)
+        selected = dsa_topk_prefill(scores, cu_host, contract=DSATopKContract(top_k=g.index_topk))
+    else:
+        selected = _cp_topk_merge(c, scores, g.index_topk, layer)
+    rec.full(layer, "dsa.top2048_ids_sorted", torch.sort(selected.long(), dim=-1).values)
+    mask = torch.zeros(t, t, dtype=torch.bool, device=dev)
+    valid = selected >= 0
+    rows = torch.arange(t, device=dev)[:, None].expand_as(selected)
+    mask[rows[valid], selected[valid].long()] = True
+
+    scale = qk_dim**-0.5
+    outs = []
+    for h in range(heads_local):
+        k_h = torch.cat((kv[:, h, : g.qk_nope_head_dim], k_rope), dim=-1)
+        logits = (q[:, h] @ k_h.t()) * scale
+        logits = logits.masked_fill(~mask, float("-inf"))
+        prob = torch.softmax(logits, dim=-1)
+        outs.append(prob @ kv[:, h, g.qk_nope_head_dim :])
+    o = torch.stack(outs, dim=1)
+    gate = tpm._gemm(
+        x, bank.rows(f"{p}.g_proj", g.attn_out_width, g.hidden, tp, unit=g.v_head_dim), tp
+    )
+    o = (o.reshape(t, -1) * torch.sigmoid(gate.float())).to(torch.bfloat16)
+    if cp.size > 1:
+        o = o.index_select(0, cp.local_ids.to(dev)).contiguous()
+    rec.sharded(layer, "dsa.sparse_attn_gated", o)
+    return _row_parallel(c, o, f"{p}.o_proj", g.hidden, g.attn_out_width, layer)
+
+
+def _cp_topk_merge(c: ChainCtx, scores: torch.Tensor, top_k: int, layer: int) -> torch.Tensor:
+    """#976 on real ranks: per-CP-shard candidates, all-gather, exact merge, ids back."""
+
+    from rl_engine.distributed.k31_cp_dsa import cp_exact_topk_merge
+
+    cp = c.cp
+    dev = scores.device
+    t = scores.shape[0]
+    q_min = torch.empty(t, dtype=torch.int64, device=dev)
+    for start, end in zip(cp.cu, cp.cu[1:]):
+        q_min[start:end] = start
+    q_max = torch.arange(t, dtype=torch.int64, device=dev)
+    own_keys = torch.tensor(sorted(cp.all_ids[cp.rank]), dtype=torch.int64, device=dev)
+    k_local = min(top_k, int(own_keys.numel()))
+    cand_s, cand_i = cp_exact_topk_merge(
+        scores.index_select(1, own_keys).contiguous(),
+        own_keys.unsqueeze(0).expand(t, -1).contiguous(),
+        k_local,
+        q_min,
+        q_max,
+    )
+    parts_s = cp.all_gather(cand_s)
+    parts_i = cp.all_gather(cand_i)
+    local = cp.local_ids.to(dev)
+    merged_s, merged_i = cp_exact_topk_merge(
+        torch.cat([s.index_select(0, local) for s in parts_s], dim=1).contiguous(),
+        torch.cat([i.index_select(0, local) for i in parts_i], dim=1).contiguous(),
+        top_k,
+        q_min.index_select(0, local),
+        q_max.index_select(0, local),
+    )
+    del merged_s
+    c.provenance.setdefault("cp_topk_merge", {})[str(layer)] = {
+        "candidates_per_rank": k_local,
+        "merge_width": k_local * cp.size,
+    }
+    return cp.gather_rows(merged_i.to(torch.int32).contiguous())
+
+
+def _routed(c: ChainCtx, x_local: torch.Tensor, ids16, w16, layer: int) -> torch.Tensor:
+    """Item 32 routed latent experts for this rank's TP slice of the local rows."""
+
+    import torch.distributed as dist
+
+    from rl_engine.kernels.ops.cuda.moe.k31_combine import k31_moe_combine_cuda
+    from rl_engine.models.kimi_k31.moe_ep import (
+        K31EPDispatcher,
+        K31ExpertOwnership,
+        dense_rows_matmul,
+    )
+    from rl_engine.validation.distributed.k31_ownership_trace import ep_token_ownership_map
+
+    g, tp, mesh = c.geometry, c.tp, c.mesh
+    n = x_local.shape[0]
+    per = n // tp.tp_size
+    sl = slice(tp.tp_rank * per, (tp.tp_rank + 1) * per)
+    lat_w = latent_width(g)
+    p = f"layers.{layer}.block_sparse_moe"
+    unit = math.sqrt(3.0)
+    down = c.bank.full(f"{p}.routed_latent_down", lat_w, g.hidden, scale=unit / math.sqrt(g.hidden))
+    up = c.bank.full(f"{p}.routed_latent_up", g.hidden, lat_w, scale=unit / math.sqrt(lat_w))
+    ep, ep_rank = mesh.layout.ep, mesh.coords.ep
+    own = K31ExpertOwnership.contiguous(ep)
+    lo, hi = own.local_range(ep_rank)
+    experts = EXPERT_BANK.experts(
+        latent=lat_w, ffn=c.routed_ffn, seed=routed_seed(c.base_seed), lo=lo, hi=hi,
+        device=x_local.device,
+    )  # fmt: skip
+    dispatcher = K31EPDispatcher(own, ep_rank, mesh.ep_group if ep > 1 else None)
+    xs = x_local[sl].contiguous()
+    x_lat = dense_rows_matmul(xs, down)
+    rows, p_s, ex = dispatcher.dispatch(
+        x_lat, ids16[sl].contiguous(), w16[sl].contiguous(), ep_rank * per
+    )
+    y_local, _ = experts.forward(rows, ex.local_ids, p_s)
+    y_pairs = dispatcher.to_pairs(dispatcher.ret(y_local, ex), ex)
+    ar = torch.arange(per, device=x_local.device)
+    inv = ar[:, None] * TOP_K + torch.arange(TOP_K, device=x_local.device)
+    lat = k31_moe_combine_cuda(y_pairs, inv, torch.bfloat16) if per else x_lat.new_empty(0, lat_w)
+    out = dense_rows_matmul(lat, up)
+    own_map = ep_token_ownership_map(ids16[sl].contiguous(), NUM_ROUTED_EXPERTS, ep)
+    if own_map.rank_counts.cpu().tolist() != list(ex.send_splits):
+        raise MeshError("ep_ownership_count_mismatch", f"layer {layer}: #977 counts != splits")
+    c.provenance.setdefault("ep", {})[str(layer)] = {
+        "ep_rank": ep_rank,
+        "experts": [lo, hi],
+        "send_splits": list(ex.send_splits),
+        "recv_splits": list(ex.recv_splits),
+        "recv_order_sha256": hashlib.sha256(
+            torch.stack([ex.recv_experts.long().cpu(), ex.recv_keys.cpu()]).numpy().tobytes()
+        ).hexdigest()[:16],
+        "routing_digest_u64": [f"0x{v:016x}" for v in own_map.rank_digests_u64],
+    }
+    if tp.tp_size > 1:
+        parts = [torch.empty_like(out) for _ in range(tp.tp_size)]
+        dist.all_gather(parts, out.contiguous(), group=tp.group)
+        lat_parts = [torch.empty_like(lat) for _ in range(tp.tp_size)]
+        dist.all_gather(lat_parts, lat.contiguous(), group=tp.group)
+        out, lat = torch.cat(parts), torch.cat(lat_parts)
+    c.rec.replicated(layer, "moe.routed_latent_combine", lat)
+    c.rec.replicated(layer, "moe.routed_out", out)
+    return out
+
+
+def _mlp(c: ChainCtx, x, layer: int, kind: str) -> torch.Tensor:
+    from rl_engine.contracts.operators.k31_router import K31RouterContract
+    from rl_engine.ops.activation.situ_glu import situ_glu
+    from rl_engine.ops.router.k31_router import k31_router_forward
+
+    g, tp, bank, rec = c.geometry, c.tp, c.bank, c.rec
+    routed = None
+    if kind == "dense":
+        p, inter = f"layers.{layer}.mlp", g.dense_intermediate
+    else:
+        p, inter = f"layers.{layer}.block_sparse_moe.shared_experts", g.shared_intermediate
+        pr = f"layers.{layer}.block_sparse_moe"
+        weight = bank.full(f"{pr}.gate", g.num_experts, g.hidden).float()
+        bias = bank.vector(f"{pr}.e_score_correction_bias", g.num_experts, offset=0.0, scale=0.05)
+        with torch.no_grad():
+            w16, ids16, _ = k31_router_forward(
+                x, weight, bias, K31RouterContract(hidden_size=g.hidden)
+            )
+        rec.replicated(layer, "moe.router_ids", ids16)
+        rec.replicated(layer, "moe.router_weights", w16)
+        if c.routed_ffn:
+            routed = _routed(c, x, ids16, w16, layer)
+    gate = tpm._gemm(x, bank.rows(f"{p}.gate_proj", inter, g.hidden, tp), tp)
+    up = tpm._gemm(x, bank.rows(f"{p}.up_proj", inter, g.hidden, tp), tp)
+    act = situ_glu(
+        torch.cat((gate, up), dim=-1).contiguous(),
+        beta=g.situ_beta,
+        linear_beta=g.situ_linear_beta,
+        impl="cuda",
+    )
+    rec.sharded(layer, f"{kind}.situ_glu", act)
+    out = _row_parallel(c, act, f"{p}.down_proj", g.hidden, inter, layer)
+    if routed is not None:
+        out = (out.float() + routed.float()).to(torch.bfloat16)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Stage handoff (PP)
+# ---------------------------------------------------------------------------
+
+
+def _row_digest(t: torch.Tensor) -> str:
+    rows = t.reshape(t.shape[0], -1) if t.numel() else t.reshape(0, 1)
+    raw = _fps(rows).cpu().numpy().tobytes() if t.shape[0] else b""
+    return hashlib.sha256(raw + str(tuple(t.shape)).encode()).hexdigest()[:16]
+
+
+def _send_state(mesh: RankMesh, h: torch.Tensor, blocks: torch.Tensor) -> dict[str, Any]:
+    import torch.distributed as dist
+
+    dst = mesh.peer(pp=mesh.coords.pp + 1)
+    dist.send(h.contiguous(), dst=dst)
+    if blocks.shape[1]:
+        dist.send(blocks.contiguous(), dst=dst)
+    return {"to_physical": dst, "hidden": _row_digest(h), "blocks": _row_digest(blocks),
+            "entries": int(blocks.shape[1])}  # fmt: skip
+
+
+def _recv_state(mesh: RankMesh, n: int, hidden: int, device) -> tuple[Any, Any, dict[str, Any]]:
+    import torch.distributed as dist
+
+    src = mesh.peer(pp=mesh.coords.pp - 1)
+    entries = mesh.stage.entries_in
+    h = torch.empty(n, hidden, dtype=torch.bfloat16, device=device)
+    dist.recv(h, src=src)
+    blocks = torch.empty(n, entries, hidden, dtype=torch.bfloat16, device=device)
+    if entries:
+        dist.recv(blocks, src=src)
+    if mesh.case.pp_wire_flip and mesh.coords.pp == 1:
+        # Control: corrupt one received element in transit (top exponent bit, so the
+        # change cannot round away in the AttnRes mix). The receive digest sees it too.
+        h.view(torch.int16).view(-1)[0] ^= 0x4000
+    info = {"from_physical": src, "hidden": _row_digest(h), "blocks": _row_digest(blocks),
+            "entries": entries}  # fmt: skip
+    return h, blocks, info
+
+
+# ---------------------------------------------------------------------------
+# One rank of one cell
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StageResult:
+    records: list[tpm.BoundaryRecord]
+    selected_logp: torch.Tensor | None  # last stage: FP32 [T] in global token order
+    lse: torch.Tensor | None
+    seconds: float
+    provenance: dict[str, Any]
+    trace: list[dict[str, Any]]
+
+
+def run_layout_chain(
+    fixture: str,
+    mesh: RankMesh,
+    *,
+    base_seed: int = tpm.DEFAULT_BASE_SEED,
+    record: bool = True,
+    tracer: Any = None,
+) -> StageResult:
+    """Run this rank's stage of one cell (all ranks of the cell call it together)."""
+
+    from rl_engine.contracts.operators.attn_res import AttnResContract
+    from rl_engine.ops.norm.attn_res import attn_res_mix
+
+    spec = fixture_spec(fixture)
+    geometry, plan, cu, x_full, targets_full = tpm.fixture_inputs(spec["base"], base_seed)
+    geometry.validate_tp(mesh.layout.tp)
+    dev = x_full.device
+    cp = build_cp_state(cu, mesh.layout.cp, mesh.coords.cp, mesh.cp_group, mesh.cp_ranks, dev)
+    bank = tpm.WeightBank(base_seed)
+    rec = LayoutRecorder(mesh.tp, cp, enabled=record)
+    c = ChainCtx(mesh, cp, geometry, bank, rec, spec["routed_ffn"], base_seed)
+    contract = AttnResContract(hidden=geometry.hidden, eps=geometry.rms_eps)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    local = cp.local_ids.to(dev)
+
+    def mix(prefix, blocks, name):
+        norm = bank.vector(f"{name}.attn_res_norm", geometry.hidden, offset=1.0, scale=0.1)
+        proj = bank.full(f"{name}.attn_res_query", 1, geometry.hidden, scale=0.1).reshape(-1)
+        with torch.no_grad():
+            return attn_res_mix(prefix, blocks.contiguous(), norm, proj, contract=contract)
+
+    stage = mesh.stage
+    first, last = mesh.coords.pp == 0, mesh.coords.pp == mesh.layout.pp - 1
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    n = cp.n_local
+    if first:
+        h = x_full.index_select(0, local).contiguous() if cp.size > 1 else x_full
+        blocks = h.new_zeros(n, 0, geometry.hidden)
+        rec.replicated(-1, "input_hidden", h)
+    else:
+        h, blocks, info = _recv_state(mesh, n, geometry.hidden, dev)
+        c.provenance["pp_recv"] = info
+    trace = []
+    for lp in plan[stage.lo : stage.hi]:
+        i = lp.layer
+        prefix = h
+        if blocks.shape[1] > 0:
+            h = mix(prefix, blocks, f"layers.{i}.attn")
+            rec.replicated(i, "attn_res.attn_mix", h)
+        if lp.attn_res_push:
+            blocks = torch.cat((blocks, prefix.unsqueeze(1)), dim=1)
+            prefix = None
+        normed = tpm._rmsnorm(
+            h,
+            bank.vector(f"layers.{i}.input_layernorm", geometry.hidden, offset=1.0, scale=0.1),
+            geometry.rms_eps,
+        )
+        attn = _kda_layer(c, normed, i) if lp.attention == "kda" else _dsa_layer(c, normed, i)
+        rec.replicated(i, f"{lp.attention}.o_proj_reduced", attn)
+        prefix = attn if prefix is None else (prefix.float() + attn.float()).to(torch.bfloat16)
+        mlp_in = mix(prefix, blocks, f"layers.{i}.mlp")
+        normed = tpm._rmsnorm(
+            mlp_in,
+            bank.vector(
+                f"layers.{i}.post_attention_layernorm", geometry.hidden, offset=1.0, scale=0.1
+            ),
+            geometry.rms_eps,
+        )
+        mlp = _mlp(c, normed, i, lp.mlp)
+        rec.replicated(i, f"{lp.mlp}.down_reduced", mlp)
+        h = (prefix.float() + mlp.float()).to(torch.bfloat16)
+        rec.replicated(i, "layer_out", h)
+        if tracer is not None:
+            trace.append(_trace_event(tracer, c, i, lp, h))
+    logp = lse = None
+    if last:
+        out = mix(h, blocks, "output")
+        out = tpm._rmsnorm(
+            out, bank.vector("norm", geometry.hidden, offset=1.0, scale=0.1), geometry.rms_eps
+        )
+        rec.replicated(-1, "final_norm", out)
+        targets = targets_full.index_select(0, local) if cp.size > 1 else targets_full
+        lp_local, lse_local = tpm._selected_logp(out, targets, geometry, mesh.tp, bank, _NoRec())
+        logp = cp.gather_rows(lp_local.float().contiguous())
+        lse = cp.gather_rows(lse_local.float().contiguous())
+        rec.full(-1, "selected_logp", logp.view(-1, 1))
+    else:
+        c.provenance["pp_send"] = _send_state(mesh, h, blocks)
+    torch.cuda.synchronize()
+    return StageResult(rec.records, logp, lse, time.perf_counter() - t0, c.provenance, trace)
+
+
+class _NoRec:
+    """Item 31's ``_selected_logp`` records the sharded logits; item 37 records logp only."""
+
+    def sharded(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _trace_event(tracer: Any, c: ChainCtx, layer: int, lp: Any, h: torch.Tensor) -> dict:
+    mesh = c.mesh
+    if mesh.layout.tp > 1:
+        order = COMM_ORDERS[f"tp_reduce_{mesh.tp.tree_transport}"]
+    else:
+        order = COMM_ORDERS["local"]
+    if mesh.case.reduce == "nccl":
+        order = "native_nccl_sum"
+    parts = [order]
+    if mesh.layout.cp > 1:
+        parts.append(COMM_ORDERS["cp_kda_relay" if lp.attention == "kda" else "cp_gather"])
+    if lp.mlp != "dense" and c.routed_ffn:
+        parts.append(COMM_ORDERS["ep_combine"])
+    ev = tracer.record(
+        step=0,
+        layer_id=layer,
+        op_name=f"{lp.attention}+{lp.mlp}",
+        tensor=h,
+        comm_order=parts[0],
+        kernel_id=KERNEL_IDS["det_gemm_tree"],
+    )
+    out = ev.to_dict()
+    out["comm_orders"] = parts
+    return out
+
+
+# ---------------------------------------------------------------------------
+# #977 tracer with the fixture's stage map
+# ---------------------------------------------------------------------------
+
+
+def make_tracer(layout: K31Layout, world: int, logical: int, stage_map: Any, strict: bool):
+    """#977 tracer keyed by the *logical* rank, owning the fixture stage's layers.
+
+    #977's ``pp_layer_range`` hard-codes the even split of 93 layers, so the stage range
+    of the reduced fixtures (and of NeMo's block-aligned 93-layer map) is set explicitly.
+    Strict comm orders are checked against :data:`COMM_ORDERS` by the runner; the tracer
+    runs in ``audit`` mode because #977's strict vocabulary has no CP relay / slot-order
+    EP combine entry.
+    """
+
+    from rl_engine.validation.distributed.k31_ownership_trace import (
+        DistributedOwnershipTracer,
+        K31ParallelTopology,
+    )
+
+    topo = K31ParallelTopology(
+        world_size=world,
+        dp_size=layout.dp(world),
+        tp_size=layout.tp,
+        pp_size=layout.pp,
+        ep_size=layout.ep,
+        cp_size=layout.cp,
+        mode="audit",
+    )
+    tracer = DistributedOwnershipTracer(topology=topo, global_rank=logical)
+    stage = stage_map.stages[topo.rank_coords(logical)["pp_rank"]]
+    tracer._pp_range = (stage.lo, stage.hi)
+    tracer.strict_item37 = strict  # type: ignore[attr-defined]
+    return tracer
+
+
+def even_split_93(pp: int) -> list[tuple[int, int]]:
+    """#977's 93-layer split (``K31ParallelTopology.pp_layer_range``)."""
+
+    base, rem = divmod(93, pp)
+    out, start = [], 0
+    for r in range(pp):
+        end = start + base + (1 if r < rem else 0)
+        out.append((start, end))
+        start = end
+    return out
+
+
+def stage_map_vs_977(pp: int) -> dict[str, Any]:
+    """Item 33's NeMo block-aligned 93-layer stages vs #977's even split."""
+
+    from rl_engine.models.kimi_k31.pipeline_map import StageMapError, plan_stages
+
+    try:
+        nemo = [(s.lo, s.hi) for s in plan_stages(93, pp, policy="block_aligned").stages]
+    except StageMapError as exc:
+        return {"pp": pp, "block_aligned": f"refused: {exc}", "even_977": even_split_93(pp)}
+    return {"pp": pp, "block_aligned": nemo, "even_977": even_split_93(pp),
+            "equal": nemo == even_split_93(pp)}  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# Comparison
+# ---------------------------------------------------------------------------
+
+
+def first_drift(
+    reference: list[tpm.BoundaryRecord],
+    candidate: list[tpm.BoundaryRecord],
+    *,
+    layout: K31Layout,
+    world: int,
+    local_world: int,
+    placement: Placement,
+    stage_map: Any,
+    cu: Sequence[int],
+    replica: int = 0,
+) -> dict[str, Any] | None:
+    """Item 31's first drift, localized to the owning rank of this layout x placement."""
+
+    drift = tpm.first_drift(reference, candidate, layout.tp)
+    if drift is None or drift.get("kind") != "value_drift":
+        return drift
+    layer = drift["layer"]
+    pp = 0
+    if layer >= 0:
+        pp = next(s.pp_rank for s in stage_map.stages if s.lo <= layer < s.hi)
+    elif drift["op"] in ("final_norm", "selected_logp"):
+        pp = layout.pp - 1
+    row = drift.get("first_row", 0)
+    token_rows = not reference[drift["index"]].op.endswith("weight_t")
+    cp_rank = token_owner(cu, layout.cp, row) if token_rows else 0
+    tp_rank = drift.get("owner_tp_rank", 0)
+    logical = logical_rank(layout, world, tp=tp_rank, cp=cp_rank, dp=replica, pp=pp)
+    physical = placement.logical_to_physical[logical]
+    drift["owner"] = {
+        "pp": pp,
+        "cp": cp_rank,
+        "tp": tp_rank,
+        "dp": replica,
+        "logical_rank": logical,
+        "physical_rank": physical,
+        "node": physical // local_world,
+        "row_is_token": token_rows,
+    }
+    return drift
+
+
+def compare_cell(
+    reference: dict[str, Any], candidate: dict[str, Any], **localize: Any
+) -> dict[str, Any]:
+    ref_logp, got_logp = reference["selected_logp"], candidate["selected_logp"]
+    mism = int((ref_logp.view(torch.int32) != got_logp.view(torch.int32)).sum())
+    lse_mism = int((reference["lse"].view(torch.int32) != candidate["lse"].view(torch.int32)).sum())
+    diff = (ref_logp - got_logp).abs()
+    drift = first_drift(reference["boundaries"], candidate["boundaries"], **localize)
+    return {
+        "tokens": int(ref_logp.numel()),
+        "logp_mismatched_tokens": mism,
+        "lse_mismatched_tokens": lse_mism,
+        "logp_max_abs_diff": float(diff.max()) if diff.numel() else 0.0,
+        "boundaries": len(candidate["boundaries"]),
+        "bitwise_equal": mism == 0 and lse_mism == 0 and drift is None,
+        "first_drift": drift,
+    }
+
+
+def payload_digests(payload: dict[str, Any]) -> dict[str, Any]:
+    """Small JSON digest of a reference payload (published next to the .pt)."""
+
+    def sha(t: torch.Tensor) -> str:
+        return hashlib.sha256(t.cpu().contiguous().numpy().tobytes()).hexdigest()
+
+    return {
+        "selected_logp_sha256": sha(payload["selected_logp"].view(torch.int32)),
+        "lse_sha256": sha(payload["lse"].view(torch.int32)),
+        "boundaries": [
+            {"layer": r.layer, "op": r.op, "placement": r.placement, "digest": r.digest()}
+            for r in payload["boundaries"]
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cell plan
+# ---------------------------------------------------------------------------
+
+FIXTURE_4L = "k31_4layer_kda_dsa_moe"
+FIXTURE_13L = "k31_13layer_attnres_boundary_moe"
+
+
+@dataclass(frozen=True)
+class CellSpec:
+    fixture: str
+    layout: K31Layout
+    placement: str = "contiguous"
+    case: CellCase = STRICT
+    tp_transport: str = "auto"
+    repeats: int = 1
+    disagree: bool = False  # negative control: one rank announces another layout
+
+    @property
+    def cell_id(self) -> str:
+        parts = [self.fixture, self.layout.name, self.placement, self.case.name]
+        if self.tp_transport != "auto":
+            parts.append(self.tp_transport)
+        return "__".join(parts)
+
+    @property
+    def strict(self) -> bool:
+        return self.case.strict and not self.disagree
+
+
+REFERENCE_LAYOUT = K31Layout()
+
+
+def _L(tp=1, pp=1, cp=1, ep=1, sp=1) -> K31Layout:  # noqa: N802 - table shorthand
+    return K31Layout(tp=tp, pp=pp, cp=cp, ep=ep, sp=sp)
+
+
+def default_cells(world: int, local_world: int) -> list[CellSpec]:
+    """The matrix for 1, 2 or 4 homogeneous nodes (``world = nodes * local_world``)."""
+
+    nodes = world // local_world
+    cells: list[CellSpec] = []
+    both = (FIXTURE_4L, FIXTURE_13L)
+
+    def add(layouts, fixtures=both, **kw):
+        for fixture in fixtures:
+            for layout in layouts:
+                cells.append(CellSpec(fixture, layout, **kw))
+
+    add([REFERENCE_LAYOUT], repeats=2)
+    if nodes == 1:
+        add([_L(tp=2), _L(tp=4), _L(tp=8)])
+        add([_L(pp=2), _L(pp=4)])
+        add([_L(pp=8)], fixtures=(FIXTURE_13L,))
+        add([_L(cp=2), _L(cp=4), _L(cp=8)])
+        add([_L(ep=2), _L(ep=4), _L(ep=8)])
+        mixed = [
+            _L(tp=2, pp=2, ep=4),
+            _L(tp=2, cp=2, ep=4),
+            _L(tp=2, pp=2, cp=2, ep=2),
+            _L(tp=4, pp=2, ep=4),
+            _L(tp=2, ep=8),
+            _L(pp=2, cp=2, ep=4),
+            _L(tp=4, cp=2, ep=8),
+        ]
+        add(mixed)
+        for placement in ("reverse_local", "shuffled"):
+            add([_L(tp=2, pp=2, cp=2, ep=2), _L(tp=4, cp=2, ep=8)], placement=placement)
+        fault = FaultSpec(layer=2, weight="o_proj", logical_rank=logical_rank(
+            _L(tp=4, pp=2), world, tp=3, cp=0, dp=0, pp=1))  # fmt: skip
+        nc = [
+            CellSpec(FIXTURE_4L, _L(tp=4, pp=2), case=CellCase("nc_fault_bitflip", fault=fault)),
+            CellSpec(FIXTURE_4L, _L(tp=8), case=CellCase("nc_nccl_reduce", reduce="nccl")),
+            CellSpec(FIXTURE_4L, _L(pp=2), case=CellCase("nc_pp_wire_flip", pp_wire_flip=True)),
+            CellSpec(
+                FIXTURE_4L, _L(cp=2), case=CellCase("nc_cp_kda_zero_init", cp_kda="zero_init")
+            ),
+            CellSpec(FIXTURE_4L, _L(tp=2), case=CellCase("nc_layout_disagree"), disagree=True),
+        ]
+        cells.extend(nc)
+    elif nodes == 2:
+        add([_L(tp=8)])
+        add([_L(tp=8), _L(tp=4)], placement="round_robin_nodes")
+        add([_L(tp=8, pp=2, ep=8), _L(pp=2, ep=8)])
+        add([_L(cp=2, ep=16), _L(tp=2, cp=8)])
+        add([_L(cp=8)], placement="round_robin_nodes")
+        add([_L(ep=16), _L(tp=2, ep=16), _L(tp=4, cp=2, ep=16), _L(tp=2, pp=2, cp=2, ep=8)])
+        add([_L(tp=8, pp=2, ep=8)], placement="node_reversed")
+        for placement in ("shuffled", "round_robin_nodes"):
+            add([_L(tp=2, pp=2, cp=2, ep=8)], placement=placement)
+        fault = FaultSpec(layer=2, weight="o_proj", logical_rank=logical_rank(
+            _L(tp=8, pp=2), world, tp=7, cp=0, dp=0, pp=1))  # fmt: skip
+        cells.extend([
+            CellSpec(FIXTURE_4L, _L(tp=8, pp=2), case=CellCase("nc_fault_bitflip", fault=fault)),
+            CellSpec(FIXTURE_4L, _L(tp=8), placement="round_robin_nodes",
+                     case=CellCase("nc_nccl_reduce", reduce="nccl")),
+            CellSpec(FIXTURE_4L, _L(tp=8, pp=2),
+                     case=CellCase("nc_pp_wire_flip", pp_wire_flip=True)),
+            CellSpec(FIXTURE_4L, _L(cp=8), placement="round_robin_nodes",
+                     case=CellCase("nc_cp_kda_zero_init", cp_kda="zero_init")),
+        ])  # fmt: skip
+    else:
+        add([_L(ep=32), _L(tp=2, cp=4, ep=32), _L(tp=8, pp=4, ep=8), _L(tp=4, pp=2, cp=2, ep=16)])
+        add([_L(tp=8, pp=2, cp=2, ep=16)])
+        add([_L(tp=8), _L(cp=8)], placement="round_robin_nodes")
+        add([_L(tp=8, pp=4, ep=8)], placement="node_reversed")
+        add([_L(tp=4, pp=2, cp=2, ep=16)], placement="shuffled")
+        fault = FaultSpec(layer=3, weight="o_proj", logical_rank=logical_rank(
+            _L(tp=8, pp=4), world, tp=5, cp=0, dp=0, pp=3))  # fmt: skip
+        cells.append(
+            CellSpec(FIXTURE_4L, _L(tp=8, pp=4), case=CellCase("nc_fault_bitflip", fault=fault))
+        )
+    return cells
+
+
+def rejected_layouts(world: int, local_world: int) -> list[dict[str, Any]]:
+    """Unsupported combinations, each rejected fail-closed with its code."""
+
+    probes: list[tuple[str, K31Layout, str, str]] = [
+        (FIXTURE_4L, _L(tp=3), "contiguous", "auto"),
+        (FIXTURE_4L, _L(tp=16), "contiguous", "auto"),
+        (FIXTURE_4L, _L(ep=64), "contiguous", "auto"),
+        (FIXTURE_4L, _L(ep=3), "contiguous", "auto"),
+        (FIXTURE_4L, _L(cp=16), "contiguous", "auto"),
+        (FIXTURE_4L, _L(cp=3), "contiguous", "auto"),
+        (FIXTURE_4L, _L(pp=8), "contiguous", "auto"),
+        (FIXTURE_4L, K31Layout(pp=2, pp_policy="block_aligned"), "contiguous", "auto"),
+        (FIXTURE_4L, _L(pp=2, ep=world), "contiguous", "auto"),
+        (FIXTURE_4L, _L(tp=2, sp=2), "contiguous", "auto"),
+        ("k31_4layer_kda_dsa", _L(ep=2), "contiguous", "auto"),
+        (
+            (FIXTURE_4L, _L(tp=8, pp=4), "contiguous", "auto")
+            if world < 32
+            else (FIXTURE_4L, _L(tp=8, pp=8), "contiguous", "auto")
+        ),
+    ]
+    if world > local_world:
+        probes.append((FIXTURE_4L, _L(tp=8), "round_robin_nodes", "ipc"))
+    else:
+        probes.append((FIXTURE_4L, _L(tp=2), "round_robin_nodes", "auto"))
+    out = []
+    for fixture, layout, placement_name, transport in probes:
+        entry = {"fixture": fixture, "layout": asdict(layout), "placement": placement_name,
+                 "tp_transport": transport}  # fmt: skip
+        try:
+            placement = make_placement(placement_name, world, local_world, layout=layout)
+            validate_layout(layout, fixture, world, local_world, placement,
+                            tp_transport=transport)  # fmt: skip
+            entry["result"] = "ACCEPTED (unexpected)"
+        except MeshError as exc:
+            entry["result"] = "rejected"
+            entry["code"] = exc.code
+            entry["reason"] = str(exc)
+        except tpm.TPMatrixError as exc:
+            entry["result"] = "rejected"
+            entry["code"] = "tp_geometry"
+            entry["reason"] = str(exc)
+        out.append(entry)
+    return out
+
+
+def manifest() -> dict[str, Any]:
+    return {
+        "schema": MULTINODE_MATRIX_SCHEMA_VERSION,
+        "contract": CONTRACT,
+        "supported": {
+            "tp": list(SUPPORTED_TP),
+            "pp": list(SUPPORTED_PP),
+            "cp": list(SUPPORTED_CP),
+            "ep": list(SUPPORTED_EP),
+            "sp": list(SUPPORTED_SP),
+        },
+        "placements": list(PLACEMENTS),
+        "tp_transports": list(TP_TRANSPORTS),
+        "comm_orders": dict(COMM_ORDERS),
+        "kernels": dict(KERNEL_IDS),
+        "fixtures": {k: dict(v) for k, v in FIXTURES.items()},
+        "stage_map_vs_977_93_layers": [stage_map_vs_977(pp) for pp in (2, 4, 8)],
+        "pending": {
+            "sp": "item 35 branch; SP cells are listed, not validated",
+            "full_checkpoint": "93-layer real-checkpoint cells follow item 29 (unclaimed)",
+            "cp_query_sharded_dsa": "needs an M-invariant DSA attention; strict #956/#957 are "
+            "SM90-only (H100 runbook)",
+        },
+    }
+
+
+def stable_json(obj: Any) -> str:
+    return json.dumps(obj, indent=2, sort_keys=True, default=str)
+
+
+__all__ = [
+    "CONTRACT",
+    "COMM_ORDERS",
+    "FIXTURES",
+    "MULTINODE_MATRIX_SCHEMA_VERSION",
+    "PLACEMENTS",
+    "STRICT",
+    "CellCase",
+    "CellSpec",
+    "FaultSpec",
+    "K31Layout",
+    "LayoutRecorder",
+    "LayoutTPContext",
+    "MeshCoords",
+    "MeshError",
+    "MeshGroups",
+    "Placement",
+    "RankMesh",
+    "StageResult",
+    "build_cp_state",
+    "compare_cell",
+    "cp_rank_token_ids",
+    "default_cells",
+    "rejected_layouts",
+    "even_split_93",
+    "first_drift",
+    "fixture_spec",
+    "layout_agreement_digest",
+    "logical_coords",
+    "logical_rank",
+    "make_placement",
+    "make_tracer",
+    "manifest",
+    "mesh_groups",
+    "payload_digests",
+    "relay_schedule",
+    "resolve_stage_map",
+    "run_layout_chain",
+    "spans_nodes",
+    "stage_map_vs_977",
+    "token_owner",
+    "validate_layout",
+    "zigzag_owner",
+]
