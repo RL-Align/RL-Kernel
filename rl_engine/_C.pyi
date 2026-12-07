@@ -119,6 +119,12 @@ def linear_logp_logits_bf16_to_dlogits(
 ) -> torch.Tensor: ...
 def embedding_sm90_forward(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
 def embedding_sm90_forward_fp32(token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor: ...
+def k31_vision_merge_forward(
+    text_rows: torch.Tensor, vision_feats: torch.Tensor, src_map: torch.Tensor
+) -> torch.Tensor: ...
+def k31_vision_merge_backward(
+    grad_out: torch.Tensor, inv_text: torch.Tensor, inv_feat: torch.Tensor
+) -> list[torch.Tensor]: ...
 def lm_head_sm90_forward(
     hidden: torch.Tensor,
     weight: torch.Tensor,
@@ -559,6 +565,30 @@ def dsv4_logprob_backward(
     temperature: float,
     col_offset: int,
 ) -> torch.Tensor: ...
+def k31_kda_short_conv_fwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    y: torch.Tensor,
+    final_state: torch.Tensor | None,
+) -> None: ...
+def k31_kda_short_conv_decode(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    state_pool: torch.Tensor,
+    slots: torch.Tensor,
+    y: torch.Tensor,
+) -> None: ...
+def k31_kda_short_conv_bwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    dy: torch.Tensor,
+    need_dx: bool,
+    need_dw: bool,
+) -> list[torch.Tensor]: ...
 def dsv4_mhc_pre(
     res: torch.Tensor,
     pmix: torch.Tensor,
@@ -626,6 +656,27 @@ def dsv4_mhc_head_backward(
     norm_eps: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
+def k31_moonvit_patchify(
+    pix: torch.Tensor, lut: torch.Tensor, meta: torch.Tensor, total_rows: int
+) -> torch.Tensor: ...
+def k31_moonvit_pos_add(
+    x: torch.Tensor,
+    table: torch.Tensor,
+    time_w: torch.Tensor,
+    meta: torch.Tensor,
+    align_corners: bool,
+) -> torch.Tensor: ...
+def k31_moonvit_rope2d(
+    qkv: torch.Tensor,
+    cos_x: torch.Tensor,
+    sin_x: torch.Tensor,
+    cos_y: torch.Tensor,
+    sin_y: torch.Tensor,
+    meta: torch.Tensor,
+    heads: int,
+    head_dim: int,
+) -> torch.Tensor: ...
+def k31_moonvit_merge_pool(h: torch.Tensor, meta: torch.Tensor, total_out: int) -> torch.Tensor: ...
 def dsv41_mhc_pre(
     res: torch.Tensor,
     pmix: torch.Tensor,
@@ -691,6 +742,15 @@ def dsv41_engram_gate_backward(
     clamp: float,
     bf16_out: bool,
 ) -> torch.Tensor: ...
+def k31_mm_rl_grpo_loss(
+    logp: torch.Tensor,
+    old_logp: torch.Tensor,
+    labels: torch.Tensor,
+    cu: torch.Tensor,
+    adv: torch.Tensor,
+    clip_lo: float,
+    clip_hi: float,
+) -> list[torch.Tensor]: ...
 def dsv4_router_topk(
     logits: torch.Tensor,
     bias: torch.Tensor | None,
@@ -763,4 +823,67 @@ def silu_and_mul_clamp_quant_forward(
 ) -> list[torch.Tensor]: ...
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
+) -> torch.Tensor: ...
+def k31_row_fingerprint(x: torch.Tensor) -> torch.Tensor: ...
+def k31_row_fingerprint_diff(hash_a: torch.Tensor, hash_b: torch.Tensor) -> torch.Tensor: ...
+def k31_kda_state_scatter(
+    src_recurrent: torch.Tensor,
+    src_conv: torch.Tensor,
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_kda_state_gather(
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+    out_recurrent: torch.Tensor,
+    out_conv: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_scatter(
+    src_kv: torch.Tensor,
+    src_idx_k: torch.Tensor,
+    src_idx_s: torch.Tensor,
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_gather(
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+    out_kv: torch.Tensor,
+    out_idx_k: torch.Tensor,
+    out_idx_s: torch.Tensor,
+) -> None: ...
+def k31_fixture_synth_bf16(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+    scale: float,
+) -> torch.Tensor: ...
+def k31_fixture_synth_mxfp4(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+) -> list[torch.Tensor]: ...
+def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
+def k31_lora_epilogue_add(
+    y_base: torch.Tensor, delta: torch.Tensor, scale: float
+) -> torch.Tensor: ...
+def k31_grouped_expert_lora_down(
+    x: torch.Tensor, lora_a: torch.Tensor, expert_ids: torch.Tensor
+) -> torch.Tensor: ...
+def k31_grouped_expert_lora_up_add(
+    y_base: torch.Tensor,
+    h: torch.Tensor,
+    lora_b: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scale: float,
 ) -> torch.Tensor: ...
