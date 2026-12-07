@@ -305,13 +305,13 @@ def run_perf(quick):
                             fn(xg, wg, e), (xg, wg), dy
                         )
                     )
-            # Ideal HBM traffic: forward reads x and writes y; forward + dx also reads dy and x
-            # again and writes dx (weights and rstd are negligible).
-            elems = t * hidden
+            # Ideal HBM traffic of the forward: read x and write y once (weights and rstd are
+            # negligible). forward + dx is not rated: whether dx re-reads x from HBM or L2
+            # depends on the size, so a fixed byte count would over- or under-state it.
+            nbytes = 4 * t * hidden
             for name in ("row_tree", "k31_fp32e", "k31_rtw"):
-                for mode, nbytes in (("fwd", 4 * elems), ("fwd_dx", 10 * elems)):
-                    gbs = nbytes / (row[f"{name}_{mode}_ms"] * 1e-3) / 1e9
-                    row[f"{name}_{mode}_pct_copy"] = 100.0 * gbs / perf["copy_gbs"]
+                gbs = nbytes / (row[f"{name}_fwd_ms"] * 1e-3) / 1e9
+                row[f"{name}_fwd_pct_copy"] = 100.0 * gbs / perf["copy_gbs"]
             perf["norm"].append(row)
     perf["embedding"] = _embedding_perf(tokens)
     return perf
@@ -452,10 +452,11 @@ def write_summary(abl, perf, path):
             "",
             f"Measured device copy bandwidth: {perf['copy_gbs']:.0f} GB/s.",
             "",
-            "RMSNorm latency (ms, median, cold L2 before every iteration). `fwd+dx`: frozen "
+            "RMSNorm GPU time (ms, median of CUDA events, cold L2 before every iteration; host "
+            "overhead overlaps the flush and is not included). `fwd+dx`: frozen "
             "weight (the LoRA RL path); `+dW`: adds the deterministic FP32 dW row fold. "
             "`kernel only`: the extension call without contract checks or autograd. `% copy`: "
-            "ideal-traffic bandwidth as a share of the measured copy.",
+            "forward read-x + write-y bytes per second as a share of the measured copy.",
             "",
         ]
         cols = [
@@ -468,7 +469,6 @@ def write_summary(abl, perf, path):
             ("k31_kernel_only_fwd_ms", "k31 kernel only fwd"),
             ("row_tree_fwd_pct_copy", "row-tree fwd % copy"),
             ("k31_fp32e_fwd_pct_copy", "k31 fwd % copy"),
-            ("k31_fp32e_fwd_dx_pct_copy", "k31 fwd+dx % copy"),
             ("native_train_fwd_bwd_ms", "native +dW"),
             ("k31_fp32e_fwd_bwd_ms", "k31 +dW"),
         ]
@@ -621,8 +621,7 @@ def plot_perf(perf, path, plt, device=""):
     bw = [
         ("row_tree_fwd_pct_copy", "row-tree fwd", "row_tree", "-"),
         ("k31_fp32e_fwd_pct_copy", "k31 fwd", "k31_fp32e", "-"),
-        ("row_tree_fwd_dx_pct_copy", "row-tree fwd+dx", "row_tree", "--"),
-        ("k31_fp32e_fwd_dx_pct_copy", "k31 fwd+dx", "k31_fp32e", "--"),
+        ("k31_rtw_fwd_pct_copy", "k31 rtw fwd", "k31_rtw", "--"),
     ]
     for col, site in enumerate(sites):
         rows = [r for r in perf["norm"] if r["site"] == site]
@@ -646,7 +645,7 @@ def plot_perf(perf, path, plt, device=""):
         axes[1][col].set_xlabel("tokens")
         axes[1][col].set_ylim(0, 105)
     axes[0][0].set_ylabel("fwd + dx latency, ms (median)")
-    axes[1][0].set_ylabel("% of measured copy bandwidth")
+    axes[1][0].set_ylabel("forward, % of measured copy bandwidth")
     axes[0][0].legend(fontsize=7)
     axes[1][0].legend(fontsize=7)
     fig.suptitle(
@@ -675,7 +674,9 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--skip-perf", action="store_true")
     ap.add_argument("--skip-ablation", action="store_true")
-    ap.add_argument("--plot-only", action="store_true", help="redraw PNGs from existing JSON")
+    ap.add_argument(
+        "--plot-only", action="store_true", help="redraw PNGs and summary.md from existing JSON"
+    )
     ap.add_argument("--device-name", default=None, help="label for --plot-only figures")
     args = ap.parse_args()
     out = Path(args.out_dir)
@@ -685,6 +686,7 @@ def main():
         if args.device_name:
             abl["device"] = args.device_name
         plot_all(abl, perf, out)
+        write_summary(abl, perf, out / "summary.md")
         return
     if not torch.cuda.is_available():
         raise SystemExit("needs a CUDA GPU")
