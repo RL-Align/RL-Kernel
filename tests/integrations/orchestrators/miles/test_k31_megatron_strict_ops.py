@@ -243,6 +243,80 @@ def test_compute_log_probs_matches_miles_and_is_invariant(rb):
         fn(logits.detach(), tokens, None, sampling_mask=torch.ones_like(logits, dtype=torch.bool))
 
 
+def miles_selected_log_probs_and_entropy(logits, ids, vocab, temperature=1.0):
+    """Miles' score-centering scoring at TP 1: true-vocabulary log-softmax, ``-1`` ids give 0."""
+    z = logits.float()[:, :vocab] / temperature
+    logp = torch.log_softmax(z, dim=-1)
+    out = torch.where(ids >= 0, logp.gather(-1, ids.clamp_min(0)), 0.0)
+    entropy = -(logp.exp() * logp).sum(-1)
+    return out, entropy
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not _ext_has("deterministic_logp_tile_stats", "deterministic_logp_backward"),
+    reason="rl_engine._C without the WS2 logp kernels",
+)
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_score_centering_selected_logp_matches_miles_and_is_invariant(rb, temperature):
+    """--loss-type score_centering at K3.1 shapes: sampled token + top-128 candidates."""
+    width = 163840
+    vocab = width - 77  # a true vocabulary smaller than the padded one
+    fn = strict_ops.make_selected_log_probs_and_entropy(
+        "cuda", rb, num_vocab_tiles=env.ARITH_PARAMS["v1"]["logp_num_vocab_tiles"]
+    )
+    g = _gen(11)
+    rows = 300
+    logits = (torch.randn(rows, width, device="cuda", generator=g) * 4).requires_grad_()
+    base = torch.randint(0, vocab, (rows, 1), device="cuda", generator=g)
+    ids = (base + torch.arange(129, device="cuda") * 1283) % vocab
+    ids[:40, 100:] = -1  # fewer candidates than K
+    out, entropy = fn(logits, ids, vocab_size=vocab, temperature=temperature, chunk_size=512)
+    assert out.shape == (rows, 129) and entropy.shape == (rows,)
+    ref, ref_entropy = miles_selected_log_probs_and_entropy(
+        logits.detach(), ids, vocab, temperature
+    )
+    torch.testing.assert_close(out.detach(), ref, rtol=1e-5, atol=1e-4)
+    assert bool((out.detach()[:40, 100:] == 0).all())
+    # bitwise: run to run, chunking and sub-batch rows
+    again = fn(logits.detach(), ids, vocab_size=vocab, temperature=temperature, chunk_size=512)[0]
+    assert torch.equal(again, out.detach())
+    chunked = fn(logits.detach(), ids, vocab_size=vocab, temperature=temperature, chunk_size=64)[0]
+    assert torch.equal(chunked, out.detach())
+    part = fn(logits.detach()[17:90], ids[17:90], vocab_size=vocab, temperature=temperature)[0]
+    assert torch.equal(part, out.detach()[17:90])
+    # backward: Miles' gradient within rounding, bitwise reproducible, nothing on padding
+    weights = torch.randn(rows, 129, device="cuda", generator=g)
+    (out * weights).sum().backward()
+    grad = logits.grad.clone()
+    ref_logits = logits.detach().clone().requires_grad_()
+    ref2, _ = miles_selected_log_probs_and_entropy(ref_logits, ids, vocab, temperature)
+    (ref2 * weights).sum().backward()
+    torch.testing.assert_close(grad[:, :vocab], ref_logits.grad[:, :vocab], rtol=1e-4, atol=1e-6)
+    assert bool((grad[:, vocab:] == 0).all())
+    logits.grad = None
+    out2 = fn(logits, ids, vocab_size=vocab, temperature=temperature, chunk_size=512)[0]
+    (out2 * weights).sum().backward()
+    assert torch.equal(logits.grad, grad)
+    # entropy path (Miles: observed entropy of the same true-vocabulary distribution)
+    _, ent = fn(logits.detach(), ids, vocab_size=vocab, temperature=temperature, with_entropy=True)
+    torch.testing.assert_close(ent, ref_entropy, rtol=1e-5, atol=1e-4)
+    # BF16 logits as the score-centering forward hands them (fp32_output off)
+    bf = logits.detach().bfloat16()
+    out_bf = fn(bf, ids, vocab_size=vocab, temperature=temperature)[0]
+    ref_bf, _ = miles_selected_log_probs_and_entropy(bf, ids, vocab, temperature)
+    torch.testing.assert_close(out_bf, ref_bf, rtol=1e-5, atol=1e-4)
+    # fail closed / Miles' own argument checks
+    with pytest.raises(strict_ops.StrictBindingError):
+        fn(logits.detach(), ids, vocab_size=vocab, sampling_support=True)
+    with pytest.raises(strict_ops.StrictBindingError):
+        fn(logits.detach().double(), ids, vocab_size=vocab)
+    with pytest.raises(ValueError):
+        fn(logits.detach(), ids.clamp_max(vocab - 1) + 77, vocab_size=vocab)
+    snap = rb.snapshot()
+    assert snap["ops"]["logp"]["entries"]["selected_log_probs_and_entropy"]["cuda"] >= 7
+
+
 # ----------------------------------------------------------------- KDA
 @requires_cuda
 @pytest.mark.skipif(not _ext_has("kda_recurrent_fwd"), reason="rl_engine._C without KDA")

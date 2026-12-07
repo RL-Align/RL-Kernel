@@ -12,7 +12,15 @@ Builds Miles' own Kimi-K3.1 Megatron decoder (``build_kimi_k3_spec`` with
 * ``--layers 13``: DSA at 4, 8, 12, KDA elsewhere; crosses the AttnRes block boundary.
 
 One packed batch with a sequence longer than 2048 tokens (so DSA really evicts keys) runs
-forward, Miles' ``calculate_log_probs_and_entropy`` on the LM-head logits, and backward.
+forward, the loss on the LM-head logits, and backward. ``--loss`` picks the Miles loss path:
+
+* ``policy`` (default): Miles' ``calculate_log_probs_and_entropy`` (the GRPO
+  ``policy_loss`` / forward-only path, ``compute_log_probs`` seam), loss ``-mean(logp * adv)``;
+* ``score_centering``: the K3.1 W4A16 recipes' ``--loss-type score_centering`` with their
+  settings (``--rollout-top-logprobs-num 128``, ``--score-centering-is none``,
+  ``--log-probs-chunk-size 512``, entropy and KL coefficients 0): Miles' own
+  ``score_candidates`` scores the sampled token plus 128 candidate ids per row
+  (``selected_log_probs_and_entropy`` seam) and ``score_centering_objective`` gives the loss.
 The arm is chosen *only* by the environment (``RL_KERNEL_KIMI_K31_*`` with the bootstrap on
 ``PYTHONPATH``); this script is identical for every arm. Writes ``<out>/result.pt``
 (selected logp, input gradient, gradient checksums, weight checksum) and
@@ -138,12 +146,78 @@ def _weights_digest(module: torch.nn.Module) -> str:
     return h.hexdigest()
 
 
+#: K3.1 W4A16 recipe values (scripts/kimi_k31_w4a16_lora_common.py, scripts/run_kimi_k3.py).
+SCORE_CENTERING_CANDIDATES = 128
+LOG_PROBS_CHUNK_SIZE = 512
+
+
+def _score_centering_loss(
+    logits: torch.Tensor, tokens: torch.Tensor, advantages: torch.Tensor, gen: torch.Generator
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Miles' score-centering loss on ``[T, V]`` logits; returns ``([T, 1 + K] logp, loss)``.
+
+    Calls Miles' own ``score_candidates`` (which resolves ``selected_log_probs_and_entropy``
+    through its module, i.e. through the binding when one is installed) and
+    ``score_centering_objective``. The candidates stand in for the rollout's top-128: 128
+    distinct ids per row, the last 28 padded with ``-1`` on the first 64 rows.
+    """
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from miles.backends.training_utils.loss.hub import score_centering_loss as sc
+    from miles.backends.training_utils.parallel import set_parallel_state
+
+    tp1 = SimpleNamespace(tp=SimpleNamespace(group=None, size=1, rank=0))
+    set_parallel_state(tp1)  # type: ignore[arg-type]
+    sc_args = Namespace(
+        entropy_coef=0.0,
+        observe_training_entropy=False,
+        use_sampling_support_replay=False,
+        use_kl_loss=False,
+        use_unbiased_kl=False,
+        kl_loss_coef=0.0,
+        kl_loss_type="low_var_kl",
+        backend=Namespace(vocab_size=VOCAB),
+        train_backend="megatron",
+        rollout_temperature=1.0,
+        score_centering_is="none",
+        score_centering_tis_clip=2.0,
+        score_centering_mis_low=0.5,
+        score_centering_mis_high=5.0,
+    )
+    rows = logits.size(0)
+    k = SCORE_CENTERING_CANDIDATES
+    start = torch.randint(0, VOCAB, (rows, 1), device="cuda", generator=gen)
+    candidates = (start + torch.arange(k, device="cuda") * 1283) % VOCAB
+    candidates[:64, k - 28 :] = -1
+    ids = torch.cat((tokens.unsqueeze(-1), candidates), dim=-1)
+    scored = sc.score_candidates(sc_args, logits, ids, chunk_size=LOG_PROBS_CHUNK_SIZE)
+    rollout = -torch.rand(rows, device="cuda", generator=gen) * 8
+    head = torch.where(
+        candidates >= 0, -torch.rand(rows, k, device="cuda", generator=gen) * 12, 0.0
+    )
+    active = torch.ones(rows, dtype=torch.bool, device="cuda")
+    loss, _ = sc.score_centering_objective(
+        sc_args,
+        scored=scored,
+        active=active,
+        rollout_log_probs=rollout,
+        advantages=advantages,
+        candidate_ids=candidates,
+        rollout_head_log_probs=head,
+        ref_log_probs=None,
+        reduce=lambda value: value.sum() / rows,
+    )
+    return scored["selected"], loss
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--layers", type=int, choices=(4, 13), default=4)
     parser.add_argument("--experts", type=int, default=64)
     parser.add_argument("--seqlens", default="3072,1024")
     parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--loss", choices=("policy", "score_centering"), default="policy")
     parser.add_argument("--out", required=True)
     args = parser.parse_args(argv)
 
@@ -201,11 +275,16 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(hidden, tuple):
         hidden = hidden[0]
     logits = hidden[:, 0] @ lm_head.t()
-    log_prob, _ = calculate_log_probs_and_entropy(
-        logits, tokens, parallel_state.get_tensor_model_parallel_group()
-    )
-    log_prob = log_prob.reshape(-1)
-    loss = -(log_prob * advantages).mean()
+    selected = None
+    if args.loss == "score_centering":
+        selected, loss = _score_centering_loss(logits, tokens, advantages, gen)
+        log_prob = selected[:, 0]
+    else:
+        log_prob, _ = calculate_log_probs_and_entropy(
+            logits, tokens, parallel_state.get_tensor_model_parallel_group()
+        )
+        log_prob = log_prob.reshape(-1)
+        loss = -(log_prob * advantages).mean()
     loss.backward()
     torch.cuda.synchronize()
     elapsed = time.perf_counter() - t0
@@ -219,10 +298,12 @@ def main(argv: list[str] | None = None) -> int:
     result = {
         "layers": args.layers,
         "experts": args.experts,
+        "loss_type": args.loss,
         "seqlens": seqlens,
         "tokens": total,
         "weights_sha256": weights,
         "logp_sha256": _sha(log_prob.float()),
+        "selected_sha256": None if selected is None else _sha(selected.float()),
         "dx_sha256": _sha(dx),
         "grad_sha256": grads,
         "loss": float(loss),
@@ -248,10 +329,10 @@ def main(argv: list[str] | None = None) -> int:
         result["rl_engine_C"] = getattr(_C, "__file__", None)
     except ImportError:
         result["rl_engine_C"] = None
-    torch.save(
-        {"log_prob": log_prob.detach().float().cpu(), "dx": dx.detach().cpu()},
-        out / "result.pt",
-    )
+    saved = {"log_prob": log_prob.detach().float().cpu(), "dx": dx.detach().cpu()}
+    if selected is not None:
+        saved["selected"] = selected.detach().float().cpu()
+    torch.save(saved, out / "result.pt")
     (out / "result.json").write_text(json.dumps(result, indent=2, sort_keys=True))
     print(json.dumps({k: result[k] for k in ("logp_sha256", "dx_sha256", "finite", "seconds")}))
     parallel_state.destroy_model_parallel()
@@ -274,6 +355,12 @@ def compare(argv: list[str] | None = None) -> int:
         "logp_mismatched": int((a["log_prob"] != b["log_prob"]).sum()),
         "logp_max_abs": float(lp.max()),
         "logp_mean_abs": float(lp.mean()),
+        "selected_mismatched": (
+            int((a["selected"] != b["selected"]).sum())
+            if "selected" in a and "selected" in b
+            else None
+        ),
+        "selected_values": int(a["selected"].numel()) if "selected" in a else None,
         "dx_mismatched": int((a["dx"] != b["dx"]).sum()),
         "dx_max_abs": float(dx.max()),
         "grad_sha_equal": {

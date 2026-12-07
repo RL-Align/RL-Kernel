@@ -79,6 +79,9 @@ class Readback:
         self.unbound = list(unbound)
         self.out_dir = None if out_dir is None else Path(out_dir)
         self._visits: dict[str, dict[str, int]] = {op: {} for op in env_contract.OP_GROUPS}
+        self._entries: dict[str, dict[str, dict[str, int]]] = {
+            op: {} for op in env_contract.OP_GROUPS
+        }
         self._profiles: dict[str, str] = {}
         self._fallbacks: list[str] = []
         self._audit: dict[str, dict[str, Any]] = {}
@@ -89,10 +92,17 @@ class Readback:
             atexit.register(self.flush)
 
     # ------------------------------------------------------------------ recording
-    def visit(self, op: str, actual: str, profile: str | None = None) -> None:
+    def visit(
+        self, op: str, actual: str, profile: str | None = None, *, entry: str | None = None
+    ) -> None:
+        """Count one call of ``op`` on backend ``actual``; ``entry`` names the Miles seam
+        (one group can be reached through several, e.g. the logp of each loss type)."""
         with self._lock:
             by_backend = self._visits[op]
             by_backend[actual] = by_backend.get(actual, 0) + 1
+            if entry is not None:
+                slot = self._entries[op].setdefault(entry, {})
+                slot[actual] = slot.get(actual, 0) + 1
             if profile is not None:
                 self._profiles[op] = profile
             due = time.monotonic() - self._last_flush > _FLUSH_SECONDS
@@ -122,6 +132,7 @@ class Readback:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             visits = {op: dict(v) for op, v in self._visits.items()}
+            entries = {op: {e: dict(c) for e, c in v.items()} for op, v in self._entries.items()}
             fallbacks = list(self._fallbacks)
             profiles = dict(self._profiles)
             audit = {op: dict(v) for op, v in self._audit.items()}
@@ -133,6 +144,7 @@ class Readback:
                 "profile": profiles.get(op),
                 "visits": sum(visits[op].values()),
                 "visits_by_backend": visits[op],
+                "entries": entries[op],
             }
             for op in env_contract.OP_GROUPS
         }
@@ -200,10 +212,14 @@ def summarize(records: list[Mapping[str, Any]]) -> dict[str, Any]:
     for record in records:
         for op, info in record["ops"].items():
             slot = ops.setdefault(
-                op, {"requested": info["requested"], "actual": set(), "visits": 0}
+                op, {"requested": info["requested"], "actual": set(), "visits": 0, "entries": {}}
             )
             slot["actual"].update(info["actual"])
             slot["visits"] += int(info["visits"])
+            for entry, counts in info.get("entries", {}).items():
+                merged = slot["entries"].setdefault(entry, {})
+                for backend, n in counts.items():
+                    merged[backend] = merged.get(backend, 0) + int(n)
     return {
         "processes": len(records),
         "sides": sorted({str(r["side"]) for r in records}),
