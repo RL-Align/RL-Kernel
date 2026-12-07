@@ -547,10 +547,10 @@ def main():
     abl = perf = None
     if not args.skip_consistency:
         abl = run_consistency(128 if args.quick else args.rows)
-        (out / "consistency.json").write_text(json.dumps(abl, indent=1))
+        (out / "consistency.json").write_text(json.dumps(abl, separators=(",", ":")) + "\n")
     if not args.skip_perf:
         perf = run_perf(args.quick)
-        (out / "perf.json").write_text(json.dumps(perf, indent=1))
+        (out / "perf.json").write_text(json.dumps(perf, separators=(",", ":")) + "\n")
     plot_all(abl, perf, out)
     write_summary(abl, perf, out / "summary.md")
     print((out / "summary.md").read_text())
