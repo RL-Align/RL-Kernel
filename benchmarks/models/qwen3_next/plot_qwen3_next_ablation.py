@@ -16,8 +16,9 @@ a later report replaces earlier values of the same row and measurement). Writes:
   relative to A0 (the same job's A0 for timing);
 - ``ablation-drift.png``: per row, the relative L2 of each layer's output between rollout
   and replay on the profile cell (small multiples, log scale);
-- ``ablation-cost.png``: per row, the GSM8K |delta logprob| p99 beside the training
-  forward+backward and long-rollout time relative to A0 (separate panels, one scale each).
+- ``ablation-cost.png``: per row, the GSM8K |delta logprob| p99 beside the long-rollout,
+  replay (forward-only) and training forward+backward time relative to A0 (separate panels,
+  one scale each).
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ BAR = "#2a78d6"
 EXACT = "#9c9b96"
 TRAIN_KEY = "train_forward_backward_s/p512-b4-r512"
 ROLLOUT_KEY = "rollout_total_s/p512-b64-r512"
+REPLAY_KEY = "replay_s/long/p512-b16-r512"
 
 
 def title(row):
@@ -114,15 +116,17 @@ def drift_text(drift):
 def markdown(rows):
     head = (
         "| Row | Strict component replaced | l2 cells equal | First drift (l2 matrix) | "
-        "GSM8K equal | GSM8K mean / p99 / max abs delta | rollout b64 | train fwd+bwd |\n"
-        "|---|---|---:|---|---:|---|---:|---:|\n"
+        "GSM8K equal | GSM8K mean / p99 / max abs delta | rollout b64 | replay b16 | "
+        "train fwd+bwd |\n"
+        "|---|---|---:|---|---:|---|---:|---:|---:|\n"
     )
     lines = []
     for line in rows:
         delta = line.get("gsm8k_abs_delta")
         times = line["time_vs_strict"]
         template = (
-            "| {row} | {title} | {cells} | {drift} | {equal} | {delta} | {rollout} | {train} |"
+            "| {row} | {title} | {cells} | {drift} | {equal} | {delta} | {rollout} | {replay} "
+            "| {train} |"
         )
         lines.append(
             template.format(
@@ -139,6 +143,7 @@ def markdown(rows):
                     " / ".join(_fmt(delta[k], 3) for k in ("mean", "p99", "max")) if delta else "-"
                 ),
                 rollout=f"{times[ROLLOUT_KEY]:.2f}x" if ROLLOUT_KEY in times else "-",
+                replay=f"{times[REPLAY_KEY]:.2f}x" if REPLAY_KEY in times else "-",
                 train=f"{times[TRAIN_KEY]:.2f}x" if TRAIN_KEY in times else "-",
             )
         )
@@ -218,7 +223,7 @@ def plot_cost(rows, path):
     labels = [f"{line['row']} {line['title']}" for line in shown][::-1]
     shown = shown[::-1]
     fig, axes = plt.subplots(
-        1, 3, figsize=(15, 0.42 * len(shown) + 1.6), sharey=True, facecolor=SURFACE
+        1, 4, figsize=(19, 0.42 * len(shown) + 1.6), sharey=True, facecolor=SURFACE
     )
     panels = (
         (
@@ -229,6 +234,11 @@ def plot_cost(rows, path):
         (
             "Long rollout (p512 b64) time / A0",
             lambda row: row["time_vs_strict"].get(ROLLOUT_KEY),
+            False,
+        ),
+        (
+            "Replay forward (p512+512 b16) time / A0",
+            lambda row: row["time_vs_strict"].get(REPLAY_KEY),
             False,
         ),
         (
