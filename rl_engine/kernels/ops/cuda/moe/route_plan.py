@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""CUDA DSv4 MoE combine and backward fan-in on a :class:`RoutePlan`.
+"""CUDA MoE combine and backward fan-in on a :class:`RoutePlan` (top-6 DSv4, top-8 Vidu S3).
 
 The plan is a counting sort (``csrc/cuda/moe/moe_route_plan.cu``): a stable sort's
 result is unique, so it equals the golden ``build_plan`` exactly. The dispatch gather
@@ -33,14 +33,14 @@ def _extension(symbol: str = "moe_slot_sum"):
     return ext
 
 
-def build_plan_cuda(ids: Tensor, num_experts: int) -> RoutePlan:
+def build_plan_cuda(ids: Tensor, num_experts: int, top_k: int = TOP_K) -> RoutePlan:
     """:func:`build_plan` on the GPU (no host sync); also caches each row's token id."""
-    if ids.dim() != 2 or ids.shape[1] != TOP_K:
-        raise ValueError("ids must be [T, 6]")
+    if ids.dim() != 2 or ids.shape[1] != top_k:
+        raise ValueError(f"ids must be [T, {top_k}]")
     perm, token, inv, offsets = _extension("moe_route_plan").moe_route_plan(
         ids.contiguous(), int(num_experts)
     )
-    return RoutePlan(perm, inv, offsets, ids.shape[0], int(num_experts), token)
+    return RoutePlan(perm, inv, offsets, ids.shape[0], int(num_experts), token, top_k)
 
 
 def slot_sum_cuda(
