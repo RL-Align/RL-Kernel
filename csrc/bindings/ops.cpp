@@ -342,6 +342,16 @@ void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor output);
 #endif
 
+#if defined(KERNEL_ALIGN_WITH_CUDA)
+// Kimi-K3.1 RMSNorm k31-rmsnorm-v1 and embedding dW fold (csrc/cuda/norm/k31_rmsnorm.cu)
+std::vector<torch::Tensor> k31_rmsnorm_forward_cuda(torch::Tensor x, torch::Tensor weight,
+                                                    double eps, bool round_then_weight);
+torch::Tensor k31_rmsnorm_backward_dx_cuda(torch::Tensor dy, torch::Tensor x, torch::Tensor weight,
+                                           torch::Tensor rstd, bool round_then_weight);
+void k31_embedding_dw_fold_cuda(torch::Tensor grad, torch::Tensor order, torch::Tensor starts,
+                                torch::Tensor counts, torch::Tensor ids, torch::Tensor out);
+#endif
+
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_cuda(), name, " must be a CUDA tensor");
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
@@ -1033,6 +1043,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
+#endif
+#if defined(KERNEL_ALIGN_WITH_CUDA)
+    m.def("k31_rmsnorm_forward", &k31_rmsnorm_forward_cuda,
+          "Kimi-K3.1 RMSNorm forward (k31-rmsnorm-v1), returns (y, rstd)");
+    m.def("k31_rmsnorm_backward_dx", &k31_rmsnorm_backward_dx_cuda,
+          "Kimi-K3.1 RMSNorm backward dx (k31-rmsnorm-v1)");
+    m.def("k31_embedding_dw_fold", &k31_embedding_dw_fold_cuda,
+          "Deterministic embedding dW: FP32 left fold per id in token order, BF16 rows");
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)
