@@ -5,7 +5,9 @@
     python3 benchmarks/benchmark_kimi_k31_kda_norm.py [--rows 49152] [--head 128] --out <json>
 
 Times forward and forward + backward (CUDA events, median of ``--iters`` calls after
-``--warmup``) of:
+``--warmup``; this wall time includes host launch gaps, so it depends on the CPU) and reports
+the GPU kernel time of one forward + backward (``torch.profiler``, sum of the kernels' device
+time, mean of ``--profile-iters`` calls), of:
 
 * ``strict-v3-tiletree``: ``rmsnorm_gated_cuda(..., dweight_tile_rows=256)`` (ARITH v3);
 * ``strict-v2-rowfold``: ``rmsnorm_gated_cuda(..., dweight_tile_rows=0)`` (ARITH v2, #468's
@@ -40,6 +42,20 @@ def _time(fn: Callable[[], Any], warmup: int, iters: int) -> float:
     return statistics.median(times)
 
 
+def _gpu_time(fn: Callable[[], Any], iters: int) -> float:
+    """Mean GPU kernel time (ms) of one call: every kernel's device time, no launch gaps."""
+    from torch.profiler import ProfilerActivity, profile
+
+    fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for _ in range(iters):
+            fn()
+        torch.cuda.synchronize()
+    total_us = sum(e.self_device_time_total for e in prof.key_averages())
+    return total_us / iters / 1000.0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=4096 * 12)
@@ -47,6 +63,7 @@ def main() -> int:
     ap.add_argument("--eps", type=float, default=1e-5)
     ap.add_argument("--warmup", type=int, default=10)
     ap.add_argument("--iters", type=int, default=50)
+    ap.add_argument("--profile-iters", type=int, default=20)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -92,13 +109,19 @@ def main() -> int:
                 "impl": name,
                 "fwd_ms": _time(fwd, a.warmup, a.iters),
                 "fwd_bwd_ms": _time(fwd_bwd, a.warmup, a.iters),
+                "fwd_bwd_gpu_ms": _gpu_time(fwd_bwd, a.profile_iters),
             }
         )
     by = {r["impl"]: r for r in rows}
-    ratio = None
+    ratio = gpu_ratio = None
     if "fla" in by:
         ratio = {
             k: round(by[k]["fwd_bwd_ms"] / by["fla"]["fwd_bwd_ms"], 3) for k in by if k != "fla"
+        }
+        gpu_ratio = {
+            k: round(by[k]["fwd_bwd_gpu_ms"] / by["fla"]["fwd_bwd_gpu_ms"], 3)
+            for k in by
+            if k != "fla"
         }
     result = {
         "device": torch.cuda.get_device_name(),
@@ -108,6 +131,7 @@ def main() -> int:
         "iters": a.iters,
         "rows": rows,
         "fwd_bwd_ratio_vs_fla": ratio,
+        "fwd_bwd_gpu_ratio_vs_fla": gpu_ratio,
         "fla_error": fla_error,
     }
     with open(a.out, "w") as f:
