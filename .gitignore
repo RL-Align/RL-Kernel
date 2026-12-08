@@ -232,3 +232,7 @@ csrc/hip/*_hip.hip
 
 # Local DSv4 probe reports (regenerate with scripts/probe_dsv4_deepgemm_bi.py)
 docs/validation/dsv4-deepgemm-bi-*.json
+
+# Local Qwen4 checkpoint scratch (not part of the tree)
+.tmp_qwen4_upstream/
+.venv_hf526/
