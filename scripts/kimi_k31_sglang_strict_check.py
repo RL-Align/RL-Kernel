@@ -442,7 +442,9 @@ def cmd_probe(a: argparse.Namespace) -> None:
         if a.tput:
             short = ps[:16]
             args = [(server, short[i % 16], a.tput_tokens) for i in range(a.tput)]
-            run_many(generate, args[: min(4, a.tput)], min(4, a.tput))  # warm the graphs
+            # warm every batch shape the timed round hits (eager servers compile and tune
+            # per shape on first use; graph servers replay their captured graphs)
+            run_many(generate, args, a.tput)
             t0 = time.time()
             out = run_many(generate, args, a.tput)
             dt = time.time() - t0
@@ -779,6 +781,7 @@ def cmd_recompute(a: argparse.Namespace) -> None:
     )  # fmt: skip
     summary: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
     kda_by_pid: dict[str, list] = defaultdict(list)
+    pruned_kept: dict[tuple[str, str, bool], int] = defaultdict(int)
     modes = set()
     for path in files:
         rec = torch.load(path, weights_only=False)
@@ -788,6 +791,14 @@ def cmd_recompute(a: argparse.Namespace) -> None:
         kind = rec["kind"]
         group = "-".join(kind.split("-")[:2])  # forward kind + weights version
         row = RECOMPUTE[seam](rec)
+        if a.prune is not None:
+            # keep the first ``prune`` matching and mismatching files of each seam and
+            # group as evidence; the rest are checked and need no disk
+            kept = pruned_kept[(seam, group, _mismatches(row) > 0)]
+            if kept >= a.prune:
+                os.remove(path)
+            else:
+                pruned_kept[(seam, group, _mismatches(row) > 0)] = kept + 1
         agg = summary[seam][group]
         agg["calls"] = agg.get("calls", 0) + 1
         agg["mismatched_calls"] = agg.get("mismatched_calls", 0) + int(_mismatches(row) > 0)
@@ -1046,6 +1057,11 @@ def main() -> None:
     rc = sub.add_parser("recompute")
     rc.add_argument("--captures", required=True)
     rc.add_argument("--out", required=True)
+    rc.add_argument(
+        "--prune", type=int, default=None, metavar="N",
+        help="delete each capture once checked, keeping N matching and N mismatching files "
+        "per seam and group",
+    )  # fmt: skip
     c = sub.add_parser("compare")
     c.add_argument("a")
     c.add_argument("b")

@@ -14,8 +14,10 @@
 # recompute every captured seam call in a separate process, and aggregate the gates
 # into $RUN/gates.json.
 #
-# SKIP_BUILD=1 reuses an existing build; KEEP_CAPTURES=1 keeps the capture files
-# (tens of GB) after the recompute; SGLANG_EXTRA appends SGLang flags to every server.
+# SKIP_BUILD=1 reuses an existing build; KEEP_CAPTURES=1 keeps every capture file (by
+# default the recompute deletes them as it checks them, keeping a few per seam and group;
+# a 4-layer TP2 run writes ~190 GB per capture server, 13 layers at TP8 ~1.6 TB);
+# SGLANG_EXTRA appends SGLang flags to every server.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 : "${RUN:?set RUN to an output directory}"
@@ -87,10 +89,14 @@ probe native-eager native --eager --tput "$TPUT"
 
 for m in strict noop_control; do
   if [ -d "$RUN/captures-$m" ]; then
+    # each capture is deleted once checked (KEEP_CAPTURES=1 keeps them all); two matching
+    # and two mismatching files per seam and group stay as evidence
+    prune=(--prune 2)
+    [ "${KEEP_CAPTURES:-0}" = 1 ] && prune=()
     "$PY" scripts/kimi_k31_sglang_strict_check.py recompute --captures "$RUN/captures-$m" \
-      --out "$RUN/recompute-$m.json" > "$RUN/recompute-$m.log" 2>&1 || echo "recompute $m failed"
+      --out "$RUN/recompute-$m.json" ${prune[@]+"${prune[@]}"} > "$RUN/recompute-$m.log" 2>&1 \
+      || echo "recompute $m failed"
     du -sh "$RUN/captures-$m"
-    [ "${KEEP_CAPTURES:-0}" = 1 ] || rm -rf "$RUN/captures-$m"
   fi
 done
 "$PY" scripts/kimi_k31_sglang_strict_check.py gate --run-dir "$RUN" --out "$RUN/gates.json"
