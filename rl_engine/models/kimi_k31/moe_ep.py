@@ -310,7 +310,9 @@ class K31ExpertCompute(Protocol):
     kernel_id: str
 
     def forward(self, x_rows: Tensor, local_ids: Tensor, p_s: Tensor) -> tuple[Tensor, Any]:
-        """``x_rows`` BF16 ``[M, D]``, ``local_ids`` int32 ``[M]``, ``p_s`` FP32 ``[M]``."""
+        """``x_rows`` BF16 ``[M, D]``, ``local_ids`` int32 ``[M]``, ``p_s`` FP32 ``[M]``.
+
+        Rows arrive grouped by local expert, ascending (``require_grouped_rows``)."""
         ...
 
     def backward(self, ctx: Any, dy_rows: Tensor) -> tuple[Tensor, Tensor]:
@@ -722,6 +724,16 @@ class K31EPResult:
     lat_fp32: Tensor | None = None  # diagnostic: the latent combine in FP32, before the cast
 
 
+def require_grouped_rows(local_ids: Tensor, what: str) -> None:
+    """The ``K31ExpertCompute`` input contract: rows grouped by local expert, ascending.
+
+    Grouped backends (the SM90 kernel) read one contiguous segment per expert from
+    offsets; unsorted ids would silently give rows to the wrong expert. One device sync.
+    """
+    if local_ids.numel() > 1 and bool((local_ids[1:] < local_ids[:-1]).any()):
+        raise K31EPError("ungrouped_expert_rows", f"{what} expert rows are not grouped by expert")
+
+
 class K31LatentMoEEP:
     """One K3.1 latent-MoE layer on an expert-parallel group (see the module docstring)."""
 
@@ -903,14 +915,18 @@ class K31LatentMoEEP:
             t0 = tick("router_latent", t0)
             rows, p_s, ex = d.dispatch(x_lat, ids16, w16, token_base)
             t0 = tick("dispatch", t0)
+            require_grouped_rows(ex.local_ids, "routed")
             y_local, ctx = self.experts.forward(rows, ex.local_ids, p_s)
             t0 = tick("experts", t0)
             y_pairs = d.to_pairs(d.ret(y_local, ex), ex)
             t0 = tick("return", t0)
+            # Shared rows expert-major (every token for shared expert 0, then 1), like the
+            # routed rows: grouped backends (SM90) take one contiguous segment per expert.
             sh_ids = torch.arange(K31_NUM_SHARED_EXPERTS, device=x.device, dtype=torch.int32)
-            sh_ids = sh_ids.repeat(t_n)
-            sh_rows = x_lat.repeat_interleave(K31_NUM_SHARED_EXPERTS, 0)
+            sh_ids = sh_ids.repeat_interleave(t_n)
+            sh_rows = x_lat.repeat(K31_NUM_SHARED_EXPERTS, 1)
             sh_ps = torch.ones(sh_rows.shape[0], dtype=torch.float32, device=x.device)
+            require_grouped_rows(sh_ids, "shared")
             y_sh, sh_ctx = self.shared.forward(sh_rows, sh_ids, sh_ps)
             all_rows = torch.cat([y_pairs, y_sh]) if t_n else y_pairs
             ar = torch.arange(t_n, device=x.device)
@@ -918,8 +934,8 @@ class K31LatentMoEEP:
                 [
                     ar[:, None] * K31_TOP_K + torch.arange(K31_TOP_K, device=x.device),
                     t_n * K31_TOP_K
-                    + ar[:, None] * K31_NUM_SHARED_EXPERTS
-                    + torch.arange(K31_NUM_SHARED_EXPERTS, device=x.device),
+                    + torch.arange(K31_NUM_SHARED_EXPERTS, device=x.device) * t_n
+                    + ar[:, None],
                 ],
                 1,
             )
@@ -952,9 +968,7 @@ class K31LatentMoEEP:
                 dx_local, dp_local = self.experts.backward(ctx, dy_local)
                 dx_pairs = d.to_pairs(d.ret(dx_local, ex), ex)
                 dp_pairs = d.to_pairs(d.ret(dp_local, ex), ex)
-                dx_sh, _ = self.shared.backward(
-                    sh_ctx, d_lat.repeat_interleave(K31_NUM_SHARED_EXPERTS, 0)
-                )
+                dx_sh, _ = self.shared.backward(sh_ctx, d_lat.repeat(K31_NUM_SHARED_EXPERTS, 1))
                 if t_n and dx_sh.dtype != dx_pairs.dtype:
                     dx_sh = dx_sh.float()
                     dx_pairs = dx_pairs.float()

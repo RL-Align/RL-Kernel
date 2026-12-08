@@ -229,3 +229,19 @@ def test_sm90mx_subset_owns_its_backend(monkeypatch):
     assert head.w1.codes.data_ptr() == full.w1.codes.data_ptr()  # the aliasing the fix guards
     assert head.experts == (0, 1, 2, 3) and tail.experts == (4, 5, 6, 7)
     assert tuple(tail.w1.shape) == (4, n, k)
+
+
+def test_expert_rows_must_be_grouped():
+    """Grouped backends read one segment per expert; the old token-major shared order
+    (0, 1, 0, 1, ...) gave rows to the wrong shared expert on SM90."""
+    from rl_engine.models.kimi_k31.moe_ep import require_grouped_rows
+
+    t = 5
+    require_grouped_rows(torch.arange(2, dtype=torch.int32).repeat_interleave(t), "shared")
+    require_grouped_rows(torch.tensor([3, 3, 7, 9, 9], dtype=torch.int32), "routed")
+    require_grouped_rows(torch.zeros(0, dtype=torch.int32), "routed")
+    require_grouped_rows(torch.zeros(1, dtype=torch.int32), "routed")
+    assert (
+        _code(lambda: require_grouped_rows(torch.arange(2, dtype=torch.int32).repeat(t), "shared"))
+        == "ungrouped_expert_rows"
+    )
