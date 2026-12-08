@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +33,17 @@ def _load_object(path: str) -> Any:
 
 
 OP_SPECS = {
+    "bagel_flow_sde_step_logp": OperatorSpec(
+        name="bagel_flow_sde_step_logp",
+        op_class="reduction",
+        gold_path="rl_engine.reference.diffusion.BagelFlowSDEReference",
+        gold_method="forward_fp64",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.diffusion.BagelFlowSDEReference",
+            "cuda": "rl_engine.backends.cuda.diffusion.BagelFlowSDECUDA",
+        },
+        grad_input_names=("sample", "velocity"),
+    ),
     "rms_norm": OperatorSpec(
         name="rms_norm",
         op_class="reduction",
@@ -348,6 +360,21 @@ class _LogpSM90CandidateAdapter:
         return self._candidate(logits_2d, labels_1d).view(orig_shape)
 
 
+def _bagel_logp(
+    op: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+) -> Callable[..., torch.Tensor]:
+    """Expose the differentiable score to the operator checker."""
+
+    def score(**inputs) -> torch.Tensor:
+        outputs = op(**inputs)
+        if not isinstance(outputs, tuple):
+            raise TypeError("BAGEL SDE must return an (action, logp) tuple")
+        _, logp = outputs
+        return logp
+
+    return score
+
+
 def operator_names() -> tuple[str, ...]:
     return tuple(OP_SPECS)
 
@@ -358,6 +385,8 @@ def make_operator_case(
     spec = OP_SPECS[args.op]
     gold_op = _load_object(spec.gold_path)()
     gold_fn = getattr(gold_op, spec.gold_method)
+    if args.op == "bagel_flow_sde_step_logp":
+        gold_fn = _bagel_logp(gold_fn)
     return OperatorCase(
         name=f"{args.op}-{dtype}-{operator_shape_name(args.op, args)}",
         op_class=spec.op_class,
@@ -376,6 +405,8 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
         candidate_op = _load_object(spec.candidate_paths[candidate_name])()
         if args.op == "logp" and candidate_name == "cuda-sm90":
             candidate_op = _LogpSM90CandidateAdapter(candidate_op)
+        elif args.op == "bagel_flow_sde_step_logp":
+            candidate_op = _bagel_logp(candidate_op)
         return CandidateSpec(
             name=f"{candidate_name}-{args.op}",
             backend=candidate_name,
