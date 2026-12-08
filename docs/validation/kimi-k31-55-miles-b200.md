@@ -97,8 +97,13 @@ chart title.
   #992 accepts the cell in the labelled scope mode (`comparison-check.v1`), which #994's
   `perf_report` then reads.
 - **Row 54 consistency.** #995's `create` also needs `strict/consistency.json`, a
-  `kimi-k31.multiupdate-report.v1` for the same strict run ID. Row 55 does not produce it, so a
-  cell is packed with `create-probe` and `verify` until row 54's checker runs on that strict run.
+  `kimi-k31.multiupdate-report.v1` for the same strict run ID, with `pass` true and zero
+  mismatched tokens. Row 55 does not produce it, and row 54's checker cannot be run on a row 55
+  run afterwards: it needs row 54's per-step trainer / rollout token captures and per-sync
+  digests, which a row 55 arm does not record. Row 54's own reports cover only its own runs (and
+  do not pass yet, since most of the forward is still native on both sides). A cell is therefore
+  packed with `create-probe` and `verify`; a full bundle needs a strict run that records both
+  row 54's captures and row 55's probe.
 - **Pending rollout seams (item 40).** In the item 40 revision these cells merge, only `kda`,
   `router_top16` and `situ_glu` are bound and strict in SGLang. `attn_res`,
   `dense_projections`, `dsa_indexer_topk`, `dsa_sparse_attention`, `gated_mla_projections`,
