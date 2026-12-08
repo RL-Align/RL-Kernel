@@ -67,6 +67,9 @@ SIZES = {
     "928": dict(text=80, frames=3, side=32, audio=80),
     # about the recipe's 256 x 384, 121-frame request (4296 rows, 1024 text tokens)
     "recipe": dict(text=1024, frames=31, side=20, audio=86),
+    # the 1344 x 768, 5 s request of the rollout benchmark: 37,728 rows (36 frames of
+    # 24 x 42 patches)
+    "768p": dict(text=1024, frames=36, height=48, width=84, audio=208),
 }
 
 
