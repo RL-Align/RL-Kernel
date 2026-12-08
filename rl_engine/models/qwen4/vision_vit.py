@@ -1,0 +1,385 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Qwen4-35B-A3B 27-layer ViT (QW4-57).
+
+Topology matches Hugging Face ``Qwen4MoeVisionModel`` up to (but not including)
+the 2×2 merger / projector, which is QW4-58:
+
+  Conv3d patch embed (T=2, P=16) → learned pos-emb 2304 with bilinear
+  interpolation → 27 × (LN → attn → residual → LN → MLP → residual).
+
+Attention uses the reused deterministic attention *semantics*
+(``NativeAttentionOp``): the CUDA SM90 kernel on main is fixed at head dim
+128, while this ViT uses head dim 72 (1152/16), so the shared PyTorch
+deterministic reference is the strict path here. Linears default to
+``F.linear``; callers may swap in det-GEMM on SM90 when qualifying QW4-08.
+
+Freeze policy is explicit: ``frozen=True`` (default) puts the module in eval
+mode and disables ``requires_grad`` on every parameter.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from rl_engine.models.qwen4.spec import Qwen4VisionSpec, VISION_PROFILE
+from rl_engine.models.qwen4.vision_geometry import (
+    vision_cu_seqlens,
+    vision_interpolation_indices_and_weights,
+    vision_position_ids,
+)
+from rl_engine.reference.attention.standard_attn import NativeAttentionOp
+
+LinearBackend = Literal["pytorch"]
+AttentionBackend = Literal["native_deterministic"]
+
+
+def _gelu_pytorch_tanh(x: Tensor) -> Tensor:
+    return F.gelu(x, approximate="tanh")
+
+
+def _rotate_half(x: Tensor) -> Tensor:
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb_vision(
+    q: Tensor, k: Tensor, cos: Tensor, sin: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Apply full-head vision RoPE; matches HF ``apply_rotary_pos_emb_vision``."""
+    orig_q_dtype, orig_k_dtype = q.dtype, k.dtype
+    q_f, k_f = q.float(), k.float()
+    cos_f = cos.unsqueeze(-2).float()
+    sin_f = sin.unsqueeze(-2).float()
+    q_embed = (q_f * cos_f) + (_rotate_half(q_f) * sin_f)
+    k_embed = (k_f * cos_f) + (_rotate_half(k_f) * sin_f)
+    return q_embed.to(orig_q_dtype), k_embed.to(orig_k_dtype)
+
+
+class Qwen4VisionRotaryEmbedding(nn.Module):
+    """Axial 2D RoPE over the full head dim (H and W each use head_dim/2)."""
+
+    def __init__(self, spec: Qwen4VisionSpec) -> None:
+        super().__init__()
+        if spec.rope_type != "axial":
+            raise ValueError(f"Qwen4 vision RoPE only supports axial, got {spec.rope_type!r}")
+        spatial_dim = spec.head_dim // 2
+        inv_freq = 1.0 / (
+            spec.rope_theta
+            ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim)
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(self, position_ids: Tensor) -> tuple[Tensor, Tensor]:
+        # position_ids: [N, 2] → freqs [N, 2, F] → flatten → [N, 2F] → cat → [N, head_dim]
+        freqs = position_ids[..., None].float() * self.inv_freq.to(
+            device=position_ids.device, dtype=torch.float32
+        )
+        cos = freqs.cos().flatten(1)
+        sin = freqs.sin().flatten(1)
+        cos = torch.cat([cos, cos], dim=-1)
+        sin = torch.cat([sin, sin], dim=-1)
+        return cos, sin
+
+
+class Qwen4VisionPatchEmbed(nn.Module):
+    def __init__(self, spec: Qwen4VisionSpec) -> None:
+        super().__init__()
+        kernel = (spec.temporal_patch_size, spec.patch_size, spec.patch_size)
+        self.proj = nn.Conv3d(
+            spec.in_channels,
+            spec.hidden_size,
+            kernel_size=kernel,
+            stride=kernel,
+            bias=True,
+        )
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        # hidden_states: [seq, C*T*P*P] packed patches
+        weight = self.proj.weight
+        x = hidden_states.view(
+            -1,
+            weight.shape[1],
+            weight.shape[2],
+            weight.shape[3],
+            weight.shape[4],
+        )
+        return self.proj(x.to(dtype=weight.dtype)).view(-1, weight.shape[0])
+
+
+class Qwen4VisionMLP(nn.Module):
+    def __init__(self, spec: Qwen4VisionSpec) -> None:
+        super().__init__()
+        if spec.hidden_act != "gelu_pytorch_tanh":
+            raise ValueError(f"unsupported vision hidden_act {spec.hidden_act!r}")
+        self.linear_fc1 = nn.Linear(spec.hidden_size, spec.intermediate_size, bias=True)
+        self.linear_fc2 = nn.Linear(spec.intermediate_size, spec.hidden_size, bias=True)
+
+    def forward(self, hidden_state: Tensor) -> Tensor:
+        return self.linear_fc2(_gelu_pytorch_tanh(self.linear_fc1(hidden_state)))
+
+
+def _split_by_cu_seqlens(hidden_states: Tensor, cu_seqlens: Tensor) -> list[Tensor]:
+    lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+    return list(torch.split(hidden_states, lengths, dim=0))
+
+
+class Qwen4VisionAttention(nn.Module):
+    """QKV + vision RoPE + deterministic non-causal attention + out proj."""
+
+    def __init__(
+        self,
+        spec: Qwen4VisionSpec,
+        *,
+        attention_backend: AttentionBackend = "native_deterministic",
+    ) -> None:
+        super().__init__()
+        self.num_heads = spec.num_heads
+        self.head_dim = spec.head_dim
+        self.scaling = self.head_dim**-0.5
+        self.qkv = nn.Linear(spec.hidden_size, spec.hidden_size * 3, bias=True)
+        self.proj = nn.Linear(spec.hidden_size, spec.hidden_size, bias=True)
+        if attention_backend != "native_deterministic":
+            raise ValueError(
+                f"unsupported attention backend {attention_backend!r}; "
+                "CUDA det-attn is head_dim=128 only, ViT uses head_dim="
+                f"{self.head_dim}"
+            )
+        self._attn = NativeAttentionOp()
+
+    def _forward_segment(
+        self,
+        hidden_states: Tensor,
+        position_embeddings: tuple[Tensor, Tensor],
+    ) -> Tensor:
+        seq_len = hidden_states.shape[0]
+        q, k, v = (
+            self.qkv(hidden_states)
+            .reshape(seq_len, 3, self.num_heads, self.head_dim)
+            .permute(1, 0, 2, 3)
+            .unbind(0)
+        )
+        cos, sin = position_embeddings
+        q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
+        # NativeAttentionOp layout: [B, H, S, D].
+        q = q.transpose(0, 1).unsqueeze(0).contiguous()
+        k = k.transpose(0, 1).unsqueeze(0).contiguous()
+        v = v.transpose(0, 1).unsqueeze(0).contiguous()
+        attn_out = self._attn(q, k, v, causal=False, scale=self.scaling)
+        attn_out = attn_out.transpose(1, 2).contiguous().reshape(seq_len, -1)
+        return self.proj(attn_out)
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        cu_seqlens: Tensor,
+        position_embeddings: tuple[Tensor, Tensor],
+    ) -> Tensor:
+        # Run each packed image/frame alone so pytorch GEMM/softmax match the
+        # unpadded single-sample path bit-for-bit (batch/packing invariance).
+        cos, sin = position_embeddings
+        pieces = []
+        for start, end, chunk in zip(
+            cu_seqlens[:-1].tolist(),
+            cu_seqlens[1:].tolist(),
+            _split_by_cu_seqlens(hidden_states, cu_seqlens),
+        ):
+            pieces.append(
+                self._forward_segment(chunk, (cos[start:end], sin[start:end]))
+            )
+        return torch.cat(pieces, dim=0)
+
+
+class Qwen4VisionBlock(nn.Module):
+    def __init__(
+        self,
+        spec: Qwen4VisionSpec,
+        *,
+        attention_backend: AttentionBackend = "native_deterministic",
+    ) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(spec.hidden_size, eps=1e-6)
+        self.norm2 = nn.LayerNorm(spec.hidden_size, eps=1e-6)
+        self.attn = Qwen4VisionAttention(spec, attention_backend=attention_backend)
+        self.mlp = Qwen4VisionMLP(spec)
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        cu_seqlens: Tensor,
+        position_embeddings: tuple[Tensor, Tensor],
+    ) -> Tensor:
+        # Per-segment residuals keep LN/MLP GEMM paths identical to solo runs.
+        cos, sin = position_embeddings
+        pieces = []
+        for start, end, chunk in zip(
+            cu_seqlens[:-1].tolist(),
+            cu_seqlens[1:].tolist(),
+            _split_by_cu_seqlens(hidden_states, cu_seqlens),
+        ):
+            attn_in = self.norm1(chunk)
+            attn_out = self.attn._forward_segment(
+                attn_in, (cos[start:end], sin[start:end])
+            )
+            mid = chunk + attn_out
+            pieces.append(mid + self.mlp(self.norm2(mid)))
+        return torch.cat(pieces, dim=0)
+
+@dataclass
+class Qwen4VisionVitOutput:
+    """Pre-merger ViT features (QW4-57 boundary)."""
+
+    last_hidden_state: Tensor
+    cu_seqlens: Tensor
+    grid_thw: Tensor
+
+
+class Qwen4VisionViT(nn.Module):
+    """27-layer Qwen4 vision transformer (no merger)."""
+
+    def __init__(
+        self,
+        spec: Qwen4VisionSpec | None = None,
+        *,
+        frozen: bool = True,
+        attention_backend: AttentionBackend = "native_deterministic",
+        depth: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.spec = spec if spec is not None else Qwen4VisionSpec.from_profile(VISION_PROFILE)
+        if depth is not None:
+            if depth < 1 or depth > self.spec.depth:
+                raise ValueError(f"depth must be in [1, {self.spec.depth}], got {depth}")
+            # Shorter stack for ablations / per-layer bring-up; other dims stay pinned.
+            self.spec = Qwen4VisionSpec(
+                depth=depth,
+                hidden_size=self.spec.hidden_size,
+                out_hidden_size=self.spec.out_hidden_size,
+                intermediate_size=self.spec.intermediate_size,
+                num_heads=self.spec.num_heads,
+                in_channels=self.spec.in_channels,
+                patch_size=self.spec.patch_size,
+                temporal_patch_size=self.spec.temporal_patch_size,
+                spatial_merge_size=self.spec.spatial_merge_size,
+                num_position_embeddings=self.spec.num_position_embeddings,
+                hidden_act=self.spec.hidden_act,
+                rope_theta=self.spec.rope_theta,
+                rope_type=self.spec.rope_type,
+                interpolation_mode=self.spec.interpolation_mode,
+                interpolation_align_corners=self.spec.interpolation_align_corners,
+            )
+        self.patch_embed = Qwen4VisionPatchEmbed(self.spec)
+        self.pos_embed = nn.Embedding(self.spec.num_position_embeddings, self.spec.hidden_size)
+        self.rotary_emb = Qwen4VisionRotaryEmbedding(self.spec)
+        self.blocks = nn.ModuleList(
+            [
+                Qwen4VisionBlock(self.spec, attention_backend=attention_backend)
+                for _ in range(self.spec.depth)
+            ]
+        )
+        self.frozen_policy = bool(frozen)
+        self.apply_freeze_policy(self.frozen_policy)
+
+    def apply_freeze_policy(self, frozen: bool) -> None:
+        """Explicit frozen / trainable contract for QW4-57 validation."""
+        self.frozen_policy = bool(frozen)
+        self.train(not self.frozen_policy)
+        for parameter in self.parameters():
+            parameter.requires_grad = not self.frozen_policy
+
+    def embed_patches(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
+        """Patch embed + interpolated learned absolute positions."""
+        interp_indices, interp_weights = vision_interpolation_indices_and_weights(
+            grid_thw,
+            self.spec.num_grid_per_side,
+            mode=self.spec.interpolation_mode,
+            align_corners=self.spec.interpolation_align_corners,
+            spatial_merge_size=self.spec.spatial_merge_size,
+        )
+        hidden = self.patch_embed(pixel_values)
+        pos = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+        return hidden + pos.to(dtype=hidden.dtype)
+
+    def forward_layers(
+        self,
+        hidden_states: Tensor,
+        grid_thw: Tensor,
+        *,
+        up_to_layer: int | None = None,
+    ) -> Qwen4VisionVitOutput:
+        """Run blocks on already-embedded tokens; optional early exit for per-layer checks."""
+        cu_seqlens = vision_cu_seqlens(grid_thw)
+        position_ids = vision_position_ids(grid_thw, self.spec.spatial_merge_size)
+        position_embeddings = self.rotary_emb(position_ids)
+        limit = self.spec.depth if up_to_layer is None else up_to_layer
+        if limit < 0 or limit > self.spec.depth:
+            raise ValueError(f"up_to_layer must be in [0, {self.spec.depth}], got {limit}")
+        for block in self.blocks[:limit]:
+            hidden_states = block(
+                hidden_states,
+                cu_seqlens=cu_seqlens,
+                position_embeddings=position_embeddings,
+            )
+        return Qwen4VisionVitOutput(
+            last_hidden_state=hidden_states,
+            cu_seqlens=cu_seqlens,
+            grid_thw=grid_thw,
+        )
+
+    def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Qwen4VisionVitOutput:
+        hidden = self.embed_patches(pixel_values, grid_thw)
+        return self.forward_layers(hidden, grid_thw)
+
+    def patch_numel(self) -> int:
+        return (
+            self.spec.in_channels
+            * self.spec.temporal_patch_size
+            * self.spec.patch_size
+            * self.spec.patch_size
+        )
+
+
+def make_synthetic_pixel_values(
+    grid_thw: Tensor,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str = "cpu",
+    generator: torch.Generator | None = None,
+) -> Tensor:
+    """Pack random patches with the Conv3d input layout expected by the ViT."""
+    spec = Qwen4VisionSpec.from_profile()
+    n_tokens = int((grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).sum().item())
+    patch = (
+        spec.in_channels
+        * spec.temporal_patch_size
+        * spec.patch_size
+        * spec.patch_size
+    )
+    return torch.randn(
+        n_tokens,
+        patch,
+        generator=generator,
+        device=device,
+        dtype=dtype,
+    )
+
+
+def expected_token_count(grid_thw: Tensor) -> int:
+    return int((grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).sum().item())
+
+
+def head_dim_note() -> str:
+    """Document the det-attn reuse boundary for reviewers."""
+    head_dim = Qwen4VisionSpec.from_profile().head_dim
+    return (
+        f"Qwen4 ViT head_dim={head_dim}; CUDA DeterministicAttentionOp requires "
+        f"D=128. QW4-57 therefore reuses NativeAttentionOp (the §5.1 golden "
+        f"semantics) rather than the SM90 D=128 kernel."
+    )
