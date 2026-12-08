@@ -361,6 +361,11 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+void reduce_rows_fp32_tile_tree_cuda(
+  torch::Tensor rows,
+  torch::Tensor partials,
+  torch::Tensor output,
+  int64_t tile_rows);
 
 // Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
 std::vector<torch::Tensor> k31_miles_independent_selected_logp(
@@ -564,6 +569,22 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
   auto output = torch::empty({rows.size(1)}, rows.options());
   if (rows.size(1) != 0) {
     reduce_rows_fp32_left_fold_cuda(rows, output);
+  }
+  return output;
+}
+
+torch::Tensor reduce_rows_fp32_tile_tree(torch::Tensor rows, int64_t tile_rows)
+{
+  rmsnorm_check_input(rows, "rows");
+  TORCH_CHECK(rows.dim() == 2, "rows must be 2D [R, C]");
+  TORCH_CHECK(rows.scalar_type() == torch::kFloat32, "rows must be float32");
+  TORCH_CHECK(tile_rows > 0, "tile_rows must be positive");
+
+  int64_t tiles = (rows.size(0) + tile_rows - 1) / tile_rows;
+  auto output = torch::empty({rows.size(1)}, rows.options());
+  if (rows.size(1) != 0) {
+    auto partials = torch::empty({tiles, rows.size(1)}, rows.options());
+    reduce_rows_fp32_tile_tree_cuda(rows, partials, output, tile_rows);
   }
   return output;
 }
@@ -1252,6 +1273,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
+    m.def(
+        "reduce_rows_fp32_tile_tree",
+        &reduce_rows_fp32_tile_tree,
+        "Fixed-shape FP32 row reduction CUDA: ascending fold per tile_rows tile, pairwise tree over tiles",
+        py::arg("rows"),
+        py::arg("tile_rows"));
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)

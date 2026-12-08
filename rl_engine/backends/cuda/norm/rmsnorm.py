@@ -2,7 +2,11 @@ import torch
 
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.ops.autograd.backward_runtime import record_backward
-from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32, rmsnorm_dweight_rows_fp32
+from rl_engine.ops.autograd.vjp_fp32 import (
+    reduce_rows_fp32,
+    reduce_rows_fp32_tile_tree,
+    rmsnorm_dweight_rows_fp32,
+)
 
 
 def _fold_dweight_rows(rows: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -75,7 +79,7 @@ class RMSNormCuda(torch.autograd.Function):
         # Multiplication is part of the pre-existing mask contract, including
         # IEEE propagation for non-finite inactive contributions.
         rows = rows * mask.to(dtype=rows.dtype).unsqueeze(-1)
-        dw = reduce_rows_fp32(rows).to(weight.dtype)
+        dw = _fold_dweight_rows(rows, weight.dtype)
         record_backward(
             "rms_norm",
             kernel_id=(
@@ -188,12 +192,16 @@ class RMSNormGatedCuda(torch.autograd.Function):
 
     Forward is the fused kernel. Backward is assembled from deterministic
     pieces: ``dx`` from a row-local CUDA kernel, ``dweight`` from fp32 row
-    contributions reduced by the ascending-row left fold, and ``dgate`` purely
+    contributions reduced by the ascending-row left fold (``dweight_tile_rows=0``,
+    #468) or by the fixed-shape tile tree (``dweight_tile_rows > 0``: ascending fold
+    inside each tile, pairwise tree over the tiles), and ``dgate`` purely
     elementwise in fp32 (no reduction, so batch invariance is trivial).
     """
 
     @staticmethod
-    def forward(ctx, x, weight, gate, eps=1e-6, weight_offset=0.0, activation=0):
+    def forward(
+        ctx, x, weight, gate, eps=1e-6, weight_offset=0.0, activation=0, dweight_tile_rows=0
+    ):
         """
         Forward:
           y = x * rsqrt(mean(x^2) + eps) * (weight_offset + weight) * act(gate)
@@ -217,6 +225,7 @@ class RMSNormGatedCuda(torch.autograd.Function):
         ctx.eps = eps
         ctx.weight_offset = float(weight_offset)
         ctx.activation = int(activation)
+        ctx.dweight_tile_rows = int(dweight_tile_rows)
 
         return y
 
@@ -232,7 +241,14 @@ class RMSNormGatedCuda(torch.autograd.Function):
         # contributions apply once dy carries act(gate).
         gate_act = _gate_activation_fp32(gate, act)
         rows = rmsnorm_dweight_rows_fp32(x, dy.float() * gate_act, rstd=rstd.reshape(x.shape[:-1]))
-        dw = _fold_dweight_rows(rows, weight.dtype)
+        if ctx.dweight_tile_rows > 0:
+            dw = reduce_rows_fp32_tile_tree(rows, ctx.dweight_tile_rows).to(weight.dtype)
+            fold_kernel = "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32_tile_tree"
+            impl = "cuda_rmsnorm_gated_dx_declared_fp32_tiletree_dw"
+        else:
+            dw = _fold_dweight_rows(rows, weight.dtype)
+            fold_kernel = "rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
+            impl = "cuda_rmsnorm_gated_dx_declared_fp32_rowfold_dw"
 
         # dgate: row-local and reduction-free.
         normed = x.float() * rstd.reshape(x.shape[:-1]).unsqueeze(-1)
@@ -247,23 +263,31 @@ class RMSNormGatedCuda(torch.autograd.Function):
             kernel_id=(
                 "rl_engine._C.rmsnorm_gated_backward_dx"
                 "+rl_engine.ops.autograd.vjp_fp32.rmsnorm_dweight_rows_fp32"
-                "+rl_engine.ops.autograd.vjp_fp32.reduce_rows_fp32"
+                f"+{fold_kernel}"
             ),
-            impl="cuda_rmsnorm_gated_dx_declared_fp32_rowfold_dw",
+            impl=impl,
             family="cuda",
         )
 
-        return dx, dw, dgate, None, None, None
+        return dx, dw, dgate, None, None, None, None
 
 
-def rmsnorm_gated_cuda(x, weight, gate, eps=1e-6, weight_offset=0.0, activation="silu"):
+def rmsnorm_gated_cuda(
+    x, weight, gate, eps=1e-6, weight_offset=0.0, activation="silu", dweight_tile_rows=0
+):
     """
     use:
         y = rmsnorm_gated_cuda(x, weight, gate)
         y = rmsnorm_gated_cuda(x, weight, gate, activation="sigmoid")
+        y = rmsnorm_gated_cuda(x, weight, gate, activation="sigmoid", dweight_tile_rows=256)
+
+    ``dweight_tile_rows=0`` keeps #468's ascending-row left fold for dweight; a positive value
+    reduces dweight with the fixed-shape tile tree (different bits, same contract otherwise).
     """
     act = _check_gate_activation(activation)
-    return RMSNormGatedCuda.apply(x, weight, gate, eps, weight_offset, act)
+    if int(dweight_tile_rows) < 0:
+        raise ValueError(f"dweight_tile_rows must be >= 0, got {dweight_tile_rows}")
+    return RMSNormGatedCuda.apply(x, weight, gate, eps, weight_offset, act, int(dweight_tile_rows))
 
 
 class Qwen3NextRMSNormGatedCudaOp:
