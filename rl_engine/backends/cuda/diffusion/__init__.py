@@ -88,6 +88,8 @@ class BagelFlowSDECUDA:
         if not sample.is_cuda:
             raise ValueError("the BAGEL CUDA backend requires a CUDA tensor")
         data, lengths = validate_inputs(sample, velocity, noise, observed_next, valid_tokens)
+        if lengths is not None and min(lengths) == sample.size(1):
+            lengths = None
         needs_grad = torch.is_grad_enabled() and (sample.requires_grad or velocity.requires_grad)
         forward = _BagelFlowSDE.apply if needs_grad else _C.bagel_flow_sde_forward
         return forward(

@@ -329,6 +329,13 @@ def get_extensions():
         cxx_flags = ["-O3", "-std=c++17", platform_define]
         if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
             nvcc_flags.append("--use_fast_math")
+            if not is_rocm:
+                warnings.warn(
+                    "Skipping BAGEL SDE CUDA because KERNEL_ALIGN_USE_FAST_MATH is enabled. "
+                    "Set KERNEL_ALIGN_USE_FAST_MATH=0 to build the operator.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         elif not is_rocm:
             cuda_sources.append("csrc/cuda/diffusion/bagel_flow_sde.cu")
             cxx_flags.append("-DKERNEL_ALIGN_WITH_BAGEL_SDE")
