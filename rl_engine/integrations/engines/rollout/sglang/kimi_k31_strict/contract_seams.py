@@ -619,12 +619,29 @@ def _sampler_forward(
     return ids
 
 
-def _compute_logprobs_only(sampler_self: Any, *args: Any, **kwargs: Any) -> Any:
-    """Prefill-only scoring (no sampling) returns SGLang's logprobs: refused in strict."""
+def _compute_logprobs_only(
+    sampler_self: Any,
+    logits_output: Any,
+    sampling_info: Any,
+    top_logprobs_nums: Any,
+    token_ids_logprobs: Any,
+) -> Any:
+    """Next-token top / token-id logprobs of a prefill-only request (no sampling): SGLang
+    computes them from its own log-softmax, so strict mode refuses a request that asks
+    for them. Without them SGLang returns nothing here (the prompt logprobs come from
+    ``InputLogprobProcessor``, bound above), and the call passes through."""
     ctx = _bound("logp")
-    if ctx is not None and ctx.strict:
-        raise StrictSeamError("strict logp: prefill-only scoring has no strict contract")
-    return _NATIVE["compute_logprobs_only"](sampler_self, *args, **kwargs)
+    wants = any(int(k) > 0 for k in (top_logprobs_nums or ())) or any(
+        t is not None and len(t) > 0 for t in (token_ids_logprobs or ())
+    )
+    if ctx is not None and ctx.strict and wants:
+        raise StrictSeamError(
+            "strict logp: next-token top / token-id logprobs of prefill-only requests "
+            "have no strict contract"
+        )
+    return _NATIVE["compute_logprobs_only"](
+        sampler_self, logits_output, sampling_info, top_logprobs_nums, token_ids_logprobs
+    )
 
 
 def _input_logprob_forward(processor_self: Any, **kwargs: Any) -> Any:

@@ -567,13 +567,16 @@ def test_sampler_strict_fails_closed(kwargs, message):
         )  # fmt: skip
 
 
-def test_prefill_only_scoring_is_refused_in_strict_only():
+def test_prefill_only_top_and_token_id_logprobs_are_refused_in_strict_only():
     cs._NATIVE["compute_logprobs_only"] = lambda self, *a, **k: "native"
     cs.activate(_ctx("strict"))
-    with pytest.raises(cs.StrictSeamError, match="prefill-only"):
-        cs._compute_logprobs_only(None, None, None, [], [])
+    # a prompt-scoring request asks for neither: SGLang returns nothing, nothing to bind
+    assert cs._compute_logprobs_only(None, None, None, [0, 0], [None, []]) == "native"
+    for top, ids in (([0, 5], [None, None]), ([0, 0], [None, [3]])):
+        with pytest.raises(cs.StrictSeamError, match="prefill-only"):
+            cs._compute_logprobs_only(None, None, None, top, ids)
     cs.activate(_ctx("noop_control"))
-    assert cs._compute_logprobs_only(None, None, None, [], []) == "native"
+    assert cs._compute_logprobs_only(None, None, None, [5], [[3]]) == "native"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
