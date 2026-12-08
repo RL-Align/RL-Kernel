@@ -173,3 +173,113 @@ def test_cuda_reduce_rows_fp32_is_bitwise_equal_to_original_row_loop(shape, dtyp
     reduced = reduce_rows_fp32(rows)
 
     assert torch.equal(reduced, expected)
+
+
+# ------------------------------------------------------------------ fixed-shape tile tree
+def _tile_tree_definition(rows: torch.Tensor, tile_rows: int) -> torch.Tensor:
+    """Scalar-loop statement of the tile-tree order (FP32 adds one at a time, CPU)."""
+    flat = rows.reshape(rows.shape[0], rows.shape[1]).float().cpu()
+    n, columns = flat.shape
+    tiles = -(-n // tile_rows)
+    partials = []
+    for t in range(tiles):
+        acc = torch.zeros(columns, dtype=torch.float32)
+        for r in range(t * tile_rows, min((t + 1) * tile_rows, n)):
+            acc = acc + flat[r]
+        partials.append(acc)
+    stride = 1
+    while stride < tiles:
+        for i in range(0, tiles, 2 * stride):
+            if i + stride < tiles:
+                partials[i] = partials[i] + partials[i + stride]
+        stride *= 2
+    return partials[0] if partials else torch.zeros(columns, dtype=torch.float32)
+
+
+@pytest.mark.parametrize("n_rows", [0, 1, 5, 8, 9, 31, 33, 100])
+@pytest.mark.parametrize("tile_rows", [1, 4, 8])
+def test_tile_tree_reference_is_the_stated_order(n_rows, tile_rows):
+    generator = torch.Generator().manual_seed(n_rows * 31 + tile_rows)
+    rows = torch.randn((n_rows, 6), generator=generator) * torch.logspace(-6, 6, 6)
+    got = vjp_fp32.reduce_rows_fp32_tile_tree_reference(rows, tile_rows)
+    assert torch.equal(got, _tile_tree_definition(rows, tile_rows))
+
+
+def test_tile_tree_differs_from_the_left_fold_order():
+    rows = torch.tensor([[1.0], [1.0], [1e8], [-1e8]], dtype=torch.float32)
+    # left fold: ((1 + 1) + 1e8) - 1e8 = 0 in FP32 (1e8 + 2 rounds to 1e8);
+    # 2-row tiles: (1 + 1) + (1e8 - 1e8) = 2
+    assert reduce_rows_fp32(rows).item() == 0.0
+    assert vjp_fp32.reduce_rows_fp32_tile_tree_reference(rows, 2).item() == 2.0
+
+
+def test_tile_tree_rejects_bad_tile_rows():
+    with pytest.raises(ValueError, match="tile_rows"):
+        vjp_fp32.reduce_rows_fp32_tile_tree_reference(torch.ones(3, 2), 0)
+
+
+_HAS_CUDA_TILE_TREE = (
+    torch.cuda.is_available()
+    and torch.version.hip is None
+    and vjp_fp32._EXT_AVAILABLE
+    and hasattr(vjp_fp32._C, "reduce_rows_fp32_tile_tree")
+)
+
+
+@pytest.mark.skipif(not _HAS_CUDA_TILE_TREE, reason="CUDA tile-tree extension is unavailable")
+@pytest.mark.parametrize(
+    "n_rows", [0, 1, 255, 256, 257, 4095, 4096, 49152, 49152 + 13, 3 * 256 * 37 + 1]
+)
+@pytest.mark.parametrize("columns", [1, 100, 128, 300])
+@pytest.mark.parametrize("tile_rows", [64, 256])
+def test_cuda_tile_tree_is_bitwise_equal_to_reference(n_rows, columns, tile_rows):
+    generator = torch.Generator(device="cuda").manual_seed(n_rows + columns + tile_rows)
+    scale = torch.logspace(-4, 4, columns, device="cuda")
+    rows = torch.randn((n_rows, columns), generator=generator, device="cuda") * scale
+    got = vjp_fp32.reduce_rows_fp32_tile_tree(rows, tile_rows)
+    assert torch.equal(got, vjp_fp32.reduce_rows_fp32_tile_tree_reference(rows, tile_rows))
+    assert torch.equal(got, vjp_fp32.reduce_rows_fp32_tile_tree(rows, tile_rows))  # run to run
+
+
+@pytest.mark.skipif(not _HAS_CUDA_TILE_TREE, reason="CUDA tile-tree extension is unavailable")
+def test_cuda_tile_tree_depends_only_on_the_packed_row_sequence():
+    """The tree is a function of (row count, tile_rows): how the packed rows are split into
+    samples, laid out (strides, views) or launched never changes the bits."""
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    samples = [
+        torch.randn((n, 128), generator=generator, device="cuda") * 10 ** (i - 2)
+        for i, n in enumerate((700, 1, 4096, 2300, 513))
+    ]
+    packed = torch.cat(samples)
+    expected = vjp_fp32.reduce_rows_fp32_tile_tree_reference(packed, 256)
+    total = packed.shape[0]
+    # same packed sequence through other splits of the same total (another batch composition)
+    for cut in (1, 256, 257, 4000, total - 1):
+        resplit = torch.cat([packed[:cut].clone(), packed[cut:].clone()])
+        assert torch.equal(vjp_fp32.reduce_rows_fp32_tile_tree(resplit, 256), expected)
+    # a [B, S, H] view and a strided slice of a larger buffer hold the same rows
+    wide = torch.zeros((total, 256), device="cuda")
+    wide[:, 64:192] = packed
+    assert torch.equal(vjp_fp32.reduce_rows_fp32_tile_tree(wide[:, 64:192], 256), expected)
+    padded = torch.cat([packed, torch.zeros((-total % 10, 128), device="cuda")])
+    assert torch.equal(
+        vjp_fp32.reduce_rows_fp32_tile_tree(
+            padded.reshape(10, -1, 128).reshape(-1, 128)[:total], 256
+        ),
+        expected,
+    )
+    # a different sample order is a different packed sequence: it matches its own reference
+    swapped = torch.cat(samples[::-1])
+    assert torch.equal(
+        vjp_fp32.reduce_rows_fp32_tile_tree(swapped, 256),
+        vjp_fp32.reduce_rows_fp32_tile_tree_reference(swapped, 256),
+    )
+
+
+def test_cuda_tile_tree_kernel_uses_round_to_nearest_adds_only():
+    source = _CUDA_SOURCE.read_text(encoding="utf-8")
+    start = source.index("__global__ void reduce_rows_fp32_tile_partial_kernel")
+    end = source.index("int64_t rmsnorm_backward_dw_chunks_cuda")
+    kernels = source[start:end]
+    assert kernels.count("__fadd_rn(") == 2
+    assert "atomic" not in kernels and "cub::" not in kernels.lower() and "fma" not in kernels

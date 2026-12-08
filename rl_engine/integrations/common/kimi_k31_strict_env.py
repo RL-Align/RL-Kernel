@@ -16,12 +16,17 @@ select different arithmetic:
     mode is an error. ``audit`` keeps Miles' native kernels and only records an
     independent RL-Kernel selected-token logprob next to Miles' own (never blocks).
 ``RL_KERNEL_KIMI_K31_ARITH``
-    The strict arithmetic contract (default ``v1``). It names one backend per operator
+    The strict arithmetic contract (default ``v3``). It names one backend per operator
     group (:data:`ARITH_BACKENDS`); the trainer and the rollout must bind the same
-    implementation for every group that runs on both sides (KDA, SiTU-GLU, AttnRes,
-    DSA top-k, RMSNorm, selected logprob).
+    implementation for every group that runs on both sides (KDA recurrence, KDA short
+    conv, KDA gated output norm, SiTU-GLU, AttnRes, DSA top-k, RMSNorm, selected logprob).
+    ``v1`` is ``v2`` with the KDA short conv and gated output norm left native (the
+    contract before those two groups were bound). ``v3`` is ``v2`` with the gated output
+    norm's weight gradient reduced by the fixed-shape tile tree
+    (:data:`ARITH_PARAMS` ``kda_norm_dw_tile_rows``) instead of the ascending-row left fold;
+    every forward is the same as under ``v2``.
 ``RL_KERNEL_KIMI_K31_<OP>_BACKEND`` (``SITU_GLU``, ``ATTN_RES``, ``KDA``, ``DSA_TOPK``,
-``RMSNORM``, ``LOGP``)
+``RMSNORM``, ``LOGP``, ``KDA_CONV``, ``KDA_NORM``)
     Diagnostics only: override one operator group of the contract, ``native`` unbinds
     it. A run with any override is not a gate run; bindings record it as
     ``override:<op>=<name>`` and the run is never ``fallback_free``.
@@ -73,30 +78,52 @@ MULTIUPDATE_CONTROLS = ("none", "stale_adapter", "skip_sync")
 
 MODES = ("off", "audit", "strict")
 TRAIN_MODES = ("passthrough", "strict")
-DEFAULT_ARITH = "v1"
+DEFAULT_ARITH = "v3"
 
-#: Operator groups bound by the strict arm, in a fixed order.
-OP_GROUPS = ("situ_glu", "attn_res", "kda", "dsa_topk", "rmsnorm", "logp")
+#: Operator groups bound by the strict arm, in a fixed order. ``kda_conv`` / ``kda_norm`` were
+#: added after ``situ_glu`` .. ``logp``; appending keeps the earlier groups' order.
+OP_GROUPS = ("situ_glu", "attn_res", "kda", "dsa_topk", "rmsnorm", "logp", "kda_conv", "kda_norm")
 
 #: Backend of every operator group per arithmetic contract. ``v1``: the CUDA kernels of
 #: #931 (``situ-glu-cuda-v1``), #935 (``attn-res-cuda-v1``), #930 (``kda-recurrent-cuda-v1``),
 #: #932 (batch-invariant ``stable_topk``), the canonical RMSNorm of the Megatron adapter and
-#: the WS2 vocab-parallel selected-token logprob (``cuda-vocab-parallel-logp-ws2``).
+#: the WS2 vocab-parallel selected-token logprob (``cuda-vocab-parallel-logp-ws2``); the KDA
+#: short conv and gated output norm stay native. ``v2``: ``v1`` plus the KDA q/k/v short conv
+#: of #983 (``k31-kda-short-conv-v1``) and the sigmoid-gated RMSNorm of #468
+#: (``rmsnorm-gated-sigmoid-cuda-v1``). ``v3``: the ``v2`` backends; only the gated norm's
+#: dweight reduction changes (``rmsnorm-gated-sigmoid-cuda-v2``, see :data:`ARITH_PARAMS`).
+_V1 = {
+    "situ_glu": "cuda",
+    "attn_res": "cuda",
+    "kda": "cuda",
+    "dsa_topk": "cuda",
+    "rmsnorm": "canonical",
+    "logp": "cuda",
+    "kda_conv": "native",
+    "kda_norm": "native",
+}
 ARITH_BACKENDS: dict[str, dict[str, str]] = {
-    "v1": {
-        "situ_glu": "cuda",
-        "attn_res": "cuda",
-        "kda": "cuda",
-        "dsa_topk": "cuda",
-        "rmsnorm": "canonical",
-        "logp": "cuda",
-    },
+    "v1": dict(_V1),
+    "v2": {**_V1, "kda_conv": "cuda", "kda_norm": "cuda"},
+    "v3": {**_V1, "kda_conv": "cuda", "kda_norm": "cuda"},
 }
 
 #: Fixed numeric parameters of each contract that both sides must share.
 #: ``logp_num_vocab_tiles`` is part of the WS2 logprob identity (it fixes the tile order).
+#: ``kda_norm_dw_tile_rows`` fixes the gated output norm's dweight reduction: ``0`` is the
+#: ascending-row FP32 left fold (#468); ``256`` folds each 256-row tile (anchored at row 0) in
+#: ascending order and sums the tile partials with a pairwise tree, so the tree depends only on
+#: the row count. Forward-only consumers (the rollout) are unaffected by it.
 ARITH_PARAMS: dict[str, dict[str, int]] = {
-    "v1": {"logp_num_vocab_tiles": 64},
+    "v1": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 0},
+    "v2": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 0},
+    "v3": {"logp_num_vocab_tiles": 64, "kda_norm_dw_tile_rows": 256},
+}
+
+#: Profile of the CUDA gated output norm per ``kda_norm_dw_tile_rows``.
+KDA_NORM_CUDA_PROFILES: dict[int, str] = {
+    0: "rmsnorm-gated-sigmoid-cuda-v1",
+    256: "rmsnorm-gated-sigmoid-cuda-v2",
 }
 
 #: Values an override may take per group (``native`` unbinds the group).
@@ -107,6 +134,8 @@ ALLOWED_BACKENDS: dict[str, tuple[str, ...]] = {
     "dsa_topk": ("cuda", "golden", "native"),
     "rmsnorm": ("canonical", "native"),
     "logp": ("cuda", "reference", "native"),
+    "kda_conv": ("cuda", "golden", "native"),
+    "kda_norm": ("cuda", "golden", "native"),
 }
 
 #: Numeric profile ids recorded in provenance for each (group, backend).
@@ -121,7 +150,23 @@ PROFILES: dict[tuple[str, str], str] = {
     ("rmsnorm", "canonical"): "canonical-rms-norm",
     ("logp", "cuda"): "cuda-vocab-parallel-logp-ws2",
     ("logp", "reference"): "vocab-parallel-logp-ws2",
+    ("kda_conv", "cuda"): "k31-kda-short-conv-v1",
+    ("kda_conv", "golden"): "k31-kda-short-conv-golden-v1",
+    ("kda_norm", "cuda"): "rmsnorm-gated-sigmoid-cuda-v1",
+    ("kda_norm", "golden"): "rmsnorm-gated-sigmoid-golden-v1",
 }
+
+
+def profile_id(group: str, backend: str, arith_version: str) -> str | None:
+    """Profile id of ``group`` on ``backend`` under contract ``arith_version``; the one lookup
+    the trainer and the rollout both record. Only ``kda_norm`` on ``cuda`` depends on the
+    version (its dweight reduction, :data:`KDA_NORM_CUDA_PROFILES`); every other id is
+    :data:`PROFILES` ``[(group, backend)]``."""
+    if arith_version not in ARITH_PARAMS:
+        raise ValueError(f"unknown ARITH {arith_version!r}; expected one of {tuple(ARITH_PARAMS)}")
+    if (group, backend) == ("kda_norm", "cuda"):
+        return KDA_NORM_CUDA_PROFILES[ARITH_PARAMS[arith_version]["kda_norm_dw_tile_rows"]]
+    return PROFILES.get((group, backend))
 
 
 def backend_env_var(op: str) -> str:
@@ -241,6 +286,7 @@ __all__ = [
     "ARITH_PARAMS",
     "BOOTSTRAP_DIR",
     "DEFAULT_ARITH",
+    "KDA_NORM_CUDA_PROFILES",
     "MODE",
     "MODES",
     "MULTIUPDATE_CONTROL",
@@ -250,6 +296,7 @@ __all__ = [
     "OP_GROUPS",
     "PREFIX",
     "PROFILES",
+    "profile_id",
     "READBACK_DIR",
     "RL_KERNEL_ROOT",
     "STRICT",

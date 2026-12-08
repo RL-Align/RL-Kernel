@@ -18,6 +18,8 @@ Miles function         RL-Kernel operator                             PR
 DSA ``topk_fn``        ``rl_engine.ops.attention.dsa_topk``           #932 (item 16)
 ``KimiRMSNorm`` / TE   ``_C.rmsnorm_forward`` + fixed-order dW        main
 ``compute_log_probs``  ``CudaVocabParallelLogprobOp`` (WS2)           main (item 26 reuse)
+``causal_short_conv``  ``rl_engine.ops.linear_attn.k31_short_conv``   #983 (item 27), ARITH v2+
+``rms_norm_gated``     ``rmsnorm_gated_cuda`` (sigmoid gate)          #468 (port), ARITH v2+
 =====================  =============================================  ======================
 
 Score centering's ``selected_log_probs_and_entropy`` (``[T, 1 + K]`` ids per row) runs on the
@@ -193,6 +195,186 @@ def make_kda_recurrence(backend: str, readback: Readback) -> Callable[..., torch
 
     kda_recurrence._rlk_strict = backend  # type: ignore[attr-defined]
     return kda_recurrence
+
+
+# --------------------------------------------------------------------------- KDA short conv
+class _GoldenShortConv(torch.autograd.Function):
+    """CPU-capable autograd around the #983 torch golden (same order as the CUDA kernel)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, x2d: torch.Tensor, weight: torch.Tensor, cu: torch.Tensor
+    ) -> torch.Tensor:
+        from rl_engine.reference.linear_attn.k31_short_conv import short_conv_reference
+
+        ctx.save_for_backward(x2d, weight, cu)
+        return short_conv_reference(x2d, weight, cu)[0]
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor):  # type: ignore[override]
+        from rl_engine.reference.linear_attn.k31_short_conv import short_conv_bwd_reference
+
+        x2d, weight, cu = ctx.saved_tensors
+        dx, dw = short_conv_bwd_reference(x2d, weight, cu, dy.to(x2d.dtype))
+        return dx, dw, None
+
+
+def make_causal_short_conv(backend: str, readback: Readback) -> Callable[..., torch.Tensor]:
+    """Miles ``linear_attn.causal_short_conv(x, weight, activation, backend, cu_seqlens,
+    cp_context)`` on the #983 KDA short conv (``k31-kda-short-conv-v1``).
+
+    ``x`` ``[b, s, C]`` BF16 and ``weight`` ``[C, K]`` (FP32, as Miles trains the KDA conv
+    weights) run as one packed ``[b * s, C]`` pass: with ``cu_seqlens`` (``b == 1``) each packed
+    sequence is a conv sequence, without it each batch row is. Depthwise causal conv + SiLU,
+    FP32 accumulation in tap order, one BF16 rounding; deterministic dX / dW (fixed tile tree).
+    The kernel indexes with 64-bit token offsets, so Miles' int32 channel chunking is not needed.
+    Miles' ``backend`` argument (fla's conv backend) is ignored: the strict contract owns it.
+    CP and any activation other than SiLU raise.
+    """
+    profile = _profile("kda_conv", backend)
+    backend_name = backend  # the inner function's own ``backend`` is Miles' fla argument
+
+    def causal_short_conv(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        activation: str | None,
+        backend: str | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        cp_context: Any = None,
+    ) -> torch.Tensor:
+        del backend  # fla's conv backend; the strict contract replaces it
+        if cp_context is not None:
+            raise StrictBindingError(
+                "strict KDA short conv has no context-parallel contract (row 34)"
+            )
+        if activation not in ("silu", "swish"):
+            raise StrictBindingError(f"strict KDA short conv is SiLU only, got {activation!r}")
+        if x.ndim != 3 or weight.ndim != 2 or weight.shape[0] != x.shape[-1]:
+            raise StrictBindingError(
+                f"strict KDA short conv takes x [b, s, C] and weight [C, K], got "
+                f"{tuple(x.shape)} and {tuple(weight.shape)}"
+            )
+        batch, seq_len, channels = x.shape
+        if cu_seqlens is None:
+            cu = torch.arange(0, (batch + 1) * seq_len, seq_len, dtype=torch.int32)
+        elif batch != 1:
+            raise StrictBindingError(f"packed cu_seqlens needs batch 1, got {batch}")
+        else:
+            cu = cu_seqlens
+        x2d = x.reshape(batch * seq_len, channels).contiguous()
+        if backend_name == "cuda":
+            from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv
+
+            y, _ = kda_short_conv(x2d, weight.contiguous(), cu)
+        else:
+            y = _GoldenShortConv.apply(x2d, weight.contiguous(), cu.to(torch.int64).cpu())
+        # the entry records the weight dtype (Miles trains the KDA conv weights in FP32)
+        readback.visit(
+            "kda_conv", backend_name, profile, entry=f"weight_{str(weight.dtype).split('.')[-1]}"
+        )
+        return y.reshape(batch, seq_len, channels)
+
+    causal_short_conv._rlk_strict = backend  # type: ignore[attr-defined]
+    return causal_short_conv
+
+
+# --------------------------------------------------------------------------- KDA gated norm
+class _GoldenRMSNormGated(torch.autograd.Function):
+    """CPU-capable torch golden of the sigmoid-gated RMSNorm (FP32 math, one cast)."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float):
+        with torch.enable_grad():
+            xs = x.detach().requires_grad_()
+            gs = gate.detach().requires_grad_()
+            ws = weight.detach().requires_grad_()
+            x32 = xs.float()
+            rstd = torch.rsqrt(x32.square().mean(-1, keepdim=True) + eps)
+            y32 = x32 * rstd * ws.float() * torch.sigmoid(gs.float())
+        ctx.save_for_backward(xs, gs, ws, y32)
+        return y32.detach().to(x.dtype)
+
+    @staticmethod
+    def backward(ctx: Any, dy: torch.Tensor):  # type: ignore[override]
+        xs, gs, ws, y32 = ctx.saved_tensors
+        dx, dg, dw = torch.autograd.grad(y32, (xs, gs, ws), dy.float())
+        return dx, dg, dw, None
+
+
+def make_rms_norm_gated(
+    backend: str, readback: Readback, dw_tile_rows: int | None = None
+) -> Callable[..., torch.Tensor]:
+    """fla ``rms_norm_gated(x, g, weight, bias, activation, residual, prenorm,
+    residual_in_fp32, eps)`` as Miles' ``LinearAttention.forward`` calls it for the KDA output
+    norm: ``y = x * rstd * w * sigmoid(g)``, all FP32, one cast to ``x``'s dtype (#468's
+    kernel). dX is row-local and dgate elementwise. dW is the ascending-row FP32 left fold
+    (``dw_tile_rows=0``, ``ARITH`` v2, ``rmsnorm-gated-sigmoid-cuda-v1``) or the fixed-shape
+    tile tree (``dw_tile_rows=256``, ``ARITH`` v3, ``rmsnorm-gated-sigmoid-cuda-v2``): FP32
+    ascending fold inside each 256-row tile anchored at row 0, pairwise tree over the tiles.
+    Either way the reduction is a function of the packed row sequence only, never of the
+    batch layout or the launch grid. ``dw_tile_rows=None`` takes the default contract's value
+    (``ARITH`` v3: the tile tree); the left fold needs an explicit ``0`` (or ``ARITH=v2``
+    through the binding). Bias, residual, prenorm and any gate other than sigmoid (Kimi's)
+    raise.
+    """
+    if dw_tile_rows is None:
+        dw_tile_rows = env_contract.ARITH_PARAMS[env_contract.DEFAULT_ARITH][
+            "kda_norm_dw_tile_rows"
+        ]
+    tile_rows = int(dw_tile_rows)
+    if backend == "cuda":
+        if tile_rows not in env_contract.KDA_NORM_CUDA_PROFILES:
+            raise StrictBindingError(
+                f"strict KDA gated norm: no profile for dw_tile_rows={tile_rows}"
+            )
+        profile: str | None = env_contract.KDA_NORM_CUDA_PROFILES[tile_rows]
+    else:
+        profile = _profile("kda_norm", backend)
+
+    def rms_norm_gated(
+        x: torch.Tensor,
+        g: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        activation: str = "swish",
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        if bias is not None or residual is not None or prenorm or residual_in_fp32:
+            raise StrictBindingError(
+                "strict KDA gated norm takes no bias, residual, prenorm or residual_in_fp32"
+            )
+        if activation != "sigmoid":
+            raise StrictBindingError(
+                f"strict KDA gated norm is the sigmoid gate, got {activation!r}"
+            )
+        if x.ndim != 2 or g.shape != x.shape or weight.shape != (x.shape[-1],):
+            raise StrictBindingError(
+                f"strict KDA gated norm takes x, g [N, H] and weight [H], got {tuple(x.shape)}, "
+                f"{tuple(g.shape)}, {tuple(weight.shape)}"
+            )
+        if backend == "cuda":
+            from rl_engine.backends.cuda.norm.rmsnorm import rmsnorm_gated_cuda
+
+            y = rmsnorm_gated_cuda(
+                x.contiguous(),
+                weight.contiguous(),
+                g.contiguous(),
+                eps=float(eps),
+                activation="sigmoid",
+                dweight_tile_rows=tile_rows,
+            )
+        else:
+            y = _GoldenRMSNormGated.apply(x, g, weight, float(eps))
+        readback.visit("kda_norm", backend, profile)
+        return y
+
+    rms_norm_gated._rlk_strict = backend  # type: ignore[attr-defined]
+    rms_norm_gated._rlk_profile = profile  # type: ignore[attr-defined]
+    rms_norm_gated._rlk_dw_tile_rows = tile_rows  # type: ignore[attr-defined]
+    return rms_norm_gated
 
 
 # --------------------------------------------------------------------------- DSA top-k
@@ -574,12 +756,14 @@ __all__ = [
     "LOGP_ENTRY_SCORE_CENTERING",
     "StrictBindingError",
     "make_attn_res_aggregate",
+    "make_causal_short_conv",
     "make_compute_log_probs",
     "make_selected_log_probs_and_entropy",
     "make_unbound_logp_path",
     "make_dsa_topk_fn",
     "make_kda_recurrence",
     "make_rms_norm_forward",
+    "make_rms_norm_gated",
     "make_situ_and_mul",
     "strict_rms_norm",
 ]

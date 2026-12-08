@@ -15,7 +15,7 @@ from `miles.backends.training_utils.loss.hub`.
 
 ## Seams
 
-| Operator group | Miles function rebound (module) | RL-Kernel operator (`ARITH=v1`) | Source |
+| Operator group | Miles function rebound (module) | RL-Kernel operator (`ARITH=v3`, the default) | Source |
 | --- | --- | --- | --- |
 | `situ_glu` | `situ_and_mul` (`kimi_k3.ops`, `kimi_k3.model`, `mbridge.kimi_k3`); `configure_kimi_k3` copies it into `config.gated_activation_func` | `rl_engine.ops.activation.situ_glu`, `situ-glu-cuda-v1` | #931 (item 23) |
 | `attn_res` | `attn_res_aggregate` (`kimi_k3.ops`, `kimi_k3.layers`); the `output_norm` is still applied after the mix | `attn_res_mix`, `attn-res-cuda-v1` | #935 (item 24) |
@@ -23,6 +23,19 @@ from `miles.backends.training_utils.loss.hub`.
 | `dsa_topk` | `get_dsa_topk_fn` (`kimi_k31.model`); the recipe's `--miles-dsa-topk-backend` is overridden | `dsa_topk_select` on the batch-invariant `stable_topk` (ties: larger index), mapped back to Miles' global column indices, `-1` padded | #932 (item 16) |
 | `rmsnorm` | `KimiRMSNorm.forward` (q/kv latent norms), Transformer Engine `RMSNorm.forward` (`TENorm`: input / pre-MLP / final norms) | `_C.rmsnorm_forward` / `rmsnorm_backward_dx`, dW = fixed left fold `reduce_rows_fp32` | main |
 | `logp` | `compute_log_probs` (`loss.hub.math_utils`, policy / SFT losses) and score centering's `selected_log_probs_and_entropy`; every other logprob path raises (see below) | WS2 `CudaVocabParallelLogprobOp`: fixed 64 vocab tiles, FP32 `(max, sumexp)` merge in global shard order, owner-rank target gather, deterministic backward | main (reuse for item 26) |
+| `kda_conv` | `causal_short_conv` (`miles_plugins.models.linear_attn`; `ShardedShortConv.forward` calls it for the KDA q / k / v convs) | `rl_engine.ops.linear_attn.k31_short_conv.kda_short_conv`, `k31-kda-short-conv-v1`: depthwise causal conv (K=4, no bias) + SiLU, FP32 accumulation in tap order, IEEE-division SiLU, one BF16 rounding; dX row-local, dW summed per 256-token tile then an adjacent-pair tree, no atomics. Packed `cu_seqlens` or one sequence per batch row. Miles' fla `backend` argument is ignored | #983 commit `1447cd073` (item 27), cherry-picked |
+| `kda_norm` | `rms_norm_gated` (`miles_plugins.models.linear_attn`; `LinearAttention.forward` calls it for the KDA output norm) | `rmsnorm_gated_cuda(..., activation="sigmoid", dweight_tile_rows=256)`, `rmsnorm-gated-sigmoid-cuda-v2`: `x * rstd * w * sigmoid(g)` in FP32, one cast to the input dtype; dX row-local, dgate elementwise; dW from the same FP32 row contributions, reduced by the fixed-shape tile tree `reduce_rows_fp32_tile_tree` (ascending `__fadd_rn` fold inside each 256-row tile anchored at row 0, then a pairwise tree over the tile partials: stride 1, 2, 4, ..., odd tail carried). The tree depends only on the row count. Under `ARITH=v2`: `rmsnorm-gated-sigmoid-cuda-v1`, dW the ascending-row left fold of #468 | #468 (Qwen3-Next gated RMSNorm, `test-qwennext`), ported; tile tree added here |
+
+`kda_conv` and `kda_norm` are generic seams (Miles' GDN layers call the same two functions), so
+they act only once a Kimi-K3/K3.1 model module is loaded. CP on the conv, a non-SiLU conv, a
+packed `cu_seqlens` with batch > 1, and a gated norm with bias, residual, prenorm or a non-sigmoid
+gate raise. `ARITH=v1` is the earliest contract: the same first six groups, with `kda_conv` and
+`kda_norm` native (fla) and listed as unbound in the readback. `ARITH=v2` binds both with the
+gated norm's dW reduced by #468's ascending-row left fold: one thread per column walks every row,
+10.9 ms forward + backward at 4096 tokens x 12 heads on B200 against fla's 0.70 ms. `ARITH=v3`
+(the default) keeps every forward and every other gradient bit of v2 and reduces that dW with the
+tile tree instead (0.66 ms). v2 and v3 therefore differ only in the norm weight's gradient and
+what follows from it after an optimizer step.
 
 ### Selected-logprob paths, per loss type
 
@@ -58,14 +71,14 @@ set (#980's zero-regression rule).
 
 - DSA indexer scores (`lighting_indexer`; item 15 #957 not bound) and sparse attention
   (`sparse_attention`; item 17 open, item 18 #971 is backward only).
-- KDA short convolutions and the gated output norm (fla).
+- KDA short convolutions and the gated output norm under `ARITH=v1` only (fla). `v2` and `v3` bind them.
 - MLA / KDA projections, dense MLP, LoRA and LM-head GEMMs (TE / Megatron linear; items 09, 25).
 - MoE router and grouped experts (Megatron `TopKRouter`, `TEGroupedMLP`; items 20, 22). The
   W4A16 recipes replay rollout routing (`--use-rollout-routing-replay`): Miles R3 replaces the
   router's top-k with the rollout's indices and gathers the gate weights from the trainer's own
   router scores. Expert *selection* therefore follows the rollout, but the gate *weights* use
   Megatron's router arithmetic. The item-40 rollout binds a strict router, which is not covered
-  by `ARITH=v1` (`router` is not an operator group). A trainer router seam and a `router` group
+  by `ARITH` v1, v2 or v3 (`router` is not an operator group). A trainer router seam and a `router` group
   belong with item 20 and would be a new `ARITH` version.
 - Entropy (metric only in the recipes).
 
@@ -85,7 +98,7 @@ SGLang rollout binding:
 | --- | --- | --- |
 | `RL_KERNEL_KIMI_K31_STRICT` | `0` / `1` | Master switch, read by trainer and rollout |
 | `RL_KERNEL_KIMI_K31_MODE` | `off` / `audit` / `strict` | Defaults from `STRICT`. A contradiction is an error |
-| `RL_KERNEL_KIMI_K31_ARITH` | `v1` | One backend per operator group, plus `logp_num_vocab_tiles=64` |
+| `RL_KERNEL_KIMI_K31_ARITH` | `v3` (default) / `v2` / `v1` | One backend per operator group, plus `logp_num_vocab_tiles=64` and `kda_norm_dw_tile_rows` (v3: 256, v1/v2: 0 = left fold). `v1` leaves `kda_conv` / `kda_norm` native; `v2` is v3 with the left-fold norm dW |
 | `RL_KERNEL_KIMI_K31_<OP>_BACKEND` | see `ALLOWED_BACKENDS` | Diagnostic override (`native` unbinds). Never a gate run |
 | `RL_KERNEL_KIMI_K31_READBACK_DIR` | path | Per-process provenance JSONL |
 | `RL_KERNEL_KIMI_K31_TRAIN_MODE` | `passthrough` / `strict` | Trainer diagnostic: `passthrough` hooks everything but stays native |
@@ -98,7 +111,7 @@ the exact additions for a strict arm.
 
 ## Modes
 
-- `strict`: the six groups run the strict kernels. Unsupported inputs raise instead of falling
+- `strict`: every group the contract binds runs its strict kernel. Unsupported inputs raise instead of falling
   back: context parallelism on KDA (state hand-off is item 34), non-FP32 DSA scores, a DSA call
   without row ranges, `--true-on-policy-mode`, sampling-mask / sampling-support replay on the
   logprob, the fused / fused-LM-head / static-shape logprob paths, an empty AttnRes bank,

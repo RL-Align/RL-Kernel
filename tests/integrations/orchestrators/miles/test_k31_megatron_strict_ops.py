@@ -373,3 +373,214 @@ def test_kda_recurrence_matches_reference_and_isolates_sequences(rb):
         fn(q.detach(), k, v, beta_logits, decay, A_log, dt_bias, gate_lower_bound=-5.0,
            cu_seqlens=cu, cp_context=object())  # fmt: skip
     assert rb.snapshot()["ops"]["kda"]["visits"] == 2
+
+
+# ----------------------------------------------------------------- KDA short conv / gated norm
+def _fla(name: str):
+    try:
+        if name == "conv":
+            from fla.modules.conv.causal_conv1d import causal_conv1d
+
+            return causal_conv1d
+        from fla.modules.fused_norm_gate import rms_norm_gated
+
+        return rms_norm_gated
+    except ImportError:
+        return None
+
+
+def miles_causal_short_conv(x2d, weight, cu):
+    """Miles' ``causal_short_conv`` semantics (fla causal conv1d + SiLU) in FP32, one cast."""
+    out = torch.empty_like(x2d)
+    k = weight.shape[1]
+    bounds = cu.tolist()
+    for a, b in zip(bounds, bounds[1:]):
+        seq = torch.nn.functional.pad(x2d[a:b].float().t(), (k - 1, 0))
+        acc = torch.nn.functional.conv1d(seq[None], weight.float()[:, None], groups=x2d.shape[1])
+        out[a:b] = torch.nn.functional.silu(acc[0]).t().to(x2d.dtype)
+    return out
+
+
+def miles_rms_norm_gated(x, g, w, eps):
+    x32 = x.float()
+    y = x32 * torch.rsqrt(x32.square().mean(-1, keepdim=True) + eps) * w.float()
+    return (y * torch.sigmoid(g.float())).to(x.dtype)
+
+
+@requires_cuda
+@pytest.mark.skipif(not _ext_has("k31_kda_short_conv_fwd"), reason="rl_engine._C without #983 conv")
+def test_kda_short_conv_matches_miles_and_is_invariant(rb):
+    """K3.1 q conv: 96 heads x 128 = 12288 channels, K=4, FP32 weights, 3072+1024 packed rows."""
+    from rl_engine.reference.linear_attn.k31_short_conv import short_conv_reference
+
+    conv = strict_ops.make_causal_short_conv("cuda", rb)
+    gen = _gen(3)
+    channels, tokens = 12288, 4096
+    x = torch.randn(1, tokens, channels, device="cuda", generator=gen).bfloat16()
+    w = torch.randn(channels, 4, device="cuda", generator=gen) * 0.5
+    cu = torch.tensor([0, 3072, tokens], dtype=torch.int32, device="cuda")
+
+    xs, ws = x.clone().requires_grad_(), w.clone().requires_grad_()
+    y = conv(xs, ws, "silu", "mix", cu, None)
+    dy = torch.randn(y.shape, device="cuda", generator=gen).bfloat16()
+    y.backward(dy)
+    ref = miles_causal_short_conv(x[0], w, cu)
+    assert (y[0].float() - ref.float()).abs().max().item() < 3e-2
+    assert torch.equal(y[0].detach(), short_conv_reference(x[0], w, cu)[0])  # #983 golden order
+    fla_conv = _fla("conv")
+    if fla_conv is not None:
+        out = fla_conv(
+            x=x, weight=w, bias=None, activation="silu", backend="triton", cu_seqlens=cu
+        )[0]
+        assert (out.float() - y.detach().float()).abs().max().item() < 3e-2
+
+    xs2, ws2 = x.clone().requires_grad_(), w.clone().requires_grad_()
+    y2 = conv(xs2, ws2, "silu", "mix", cu, None)
+    y2.backward(dy)
+    assert torch.equal(y, y2) and torch.equal(xs.grad, xs2.grad) and torch.equal(ws.grad, ws2.grad)
+    # the second sequence alone: same output and dX bits (batch invariance)
+    xa = x[:, 3072:].clone().requires_grad_()
+    ya = conv(xa, w, "silu", "mix", torch.tensor([0, 1024], dtype=torch.int32, device="cuda"))
+    ya.backward(dy[:, 3072:])
+    assert torch.equal(ya, y.detach()[:, 3072:]) and torch.equal(xa.grad, xs.grad[:, 3072:])
+    assert ws.grad.dtype == torch.float32 and torch.isfinite(ws.grad).all()
+
+    for args, kwargs, match in (
+        (("silu", "mix", cu, object()), {}, "context-parallel"),
+        ((None, "mix", cu), {}, "SiLU only"),
+    ):
+        with pytest.raises(strict_ops.StrictBindingError, match=match):
+            conv(x, w, *args, **kwargs)
+    assert rb.snapshot()["ops"]["kda_conv"]["visits_by_backend"] == {"cuda": 3}
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not _ext_has("rmsnorm_gated_forward", "rmsnorm_gated_backward_dx"),
+    reason="rl_engine._C without the gated RMSNorm",
+)
+def test_kda_gated_norm_matches_miles_and_is_invariant(rb):
+    """K3.1 KDA output norm: [tokens * 96 heads, 128] rows, sigmoid gate, bf16 weight."""
+    norm = strict_ops.make_rms_norm_gated("cuda", rb)
+    gen = _gen(4)
+    rows, head = 1024 * 96, 128
+    x = torch.randn(rows, head, device="cuda", generator=gen).bfloat16()
+    g = torch.randn(rows, head, device="cuda", generator=gen).bfloat16()
+    w = (1 + 0.1 * torch.randn(head, device="cuda", generator=gen)).bfloat16()
+    eps = 1e-5
+
+    def run(xx, gg):
+        xs, gs, ws = (t.clone().requires_grad_() for t in (xx, gg, w))
+        y = norm(xs, gs, ws, None, "sigmoid", eps=eps)
+        y.backward(torch.ones_like(y) * 0.5 + 0.25 * torch.sin(y.detach().float()).to(y.dtype))
+        return y.detach(), xs.grad, gs.grad, ws.grad
+
+    y, dx, dg, dw = run(x, g)
+    ref = miles_rms_norm_gated(x, g, w, eps)
+    assert (y.float() - ref.float()).abs().max().item() < 2e-2
+    fla_norm = _fla("norm")
+    if fla_norm is not None:
+        out = fla_norm(x, g, w, None, "sigmoid", eps=eps)
+        assert (out.float() - y.float()).abs().max().item() < 2e-2
+    xr, gr, wr = (t.clone().requires_grad_() for t in (x, g, w))
+    miles_rms_norm_gated(xr, gr, wr, eps).float().backward(
+        (torch.ones_like(y) * 0.5 + 0.25 * torch.sin(y.float()).to(y.dtype)).float()
+    )
+    assert (dx.float() - xr.grad.float()).abs().max().item() < 5e-2
+    assert (dg.float() - gr.grad.float()).abs().max().item() < 5e-2
+    assert torch.isfinite(dw.float()).all()
+
+    y2, dx2, dg2, dw2 = run(x, g)
+    assert (
+        torch.equal(y, y2)
+        and torch.equal(dx, dx2)
+        and torch.equal(dg, dg2)
+        and torch.equal(dw, dw2)
+    )
+    ys = norm(x[777:9001], g[777:9001], w, None, "sigmoid", eps=eps)
+    assert torch.equal(ys, y[777:9001])  # row invariance
+
+    with pytest.raises(strict_ops.StrictBindingError, match="sigmoid gate"):
+        norm(x, g, w, None, "swish", eps=eps)
+    with pytest.raises(strict_ops.StrictBindingError, match="no bias"):
+        norm(x, g, w, torch.zeros_like(w), "sigmoid", eps=eps)
+    assert rb.snapshot()["ops"]["kda_norm"]["visits_by_backend"] == {"cuda": 3}
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not _ext_has(
+        "rmsnorm_gated_forward", "rmsnorm_gated_backward_dx", "reduce_rows_fp32_tile_tree"
+    ),
+    reason="rl_engine._C without the gated RMSNorm tile tree",
+)
+@pytest.mark.parametrize(
+    "rows",
+    [
+        4096 * 12,  # the 4L/13L fixture and row 55's microbench: 4096 tokens x 12 KDA heads
+        1024 * 96,  # 1024 tokens x the released 96 heads
+        4096 * 12 + 77,  # a ragged last tile
+    ],
+)
+def test_kda_gated_norm_v3_tile_tree_dweight(tmp_path, rows):
+    """ARITH v3: dweight is the fixed-shape tile tree over the same FP32 row contributions;
+    y, dx and dgate are bit-identical to v2 (row fold), only dweight's reduction changes."""
+    from rl_engine.backends.extension import _C
+    from rl_engine.ops.autograd.vjp_fp32 import (
+        reduce_rows_fp32,
+        reduce_rows_fp32_tile_tree_reference,
+        rmsnorm_dweight_rows_fp32,
+    )
+
+    params = env.ARITH_PARAMS["v3"]
+    rb3 = Readback("trainer", mode="strict", backends=env.backend_names({}), out_dir=tmp_path / "3")
+    rb2 = Readback(
+        "trainer",
+        mode="strict",
+        backends=env.backend_names({env.ARITH: "v2"}),
+        out_dir=tmp_path / "2",
+    )
+    norm3 = strict_ops.make_rms_norm_gated(
+        "cuda", rb3, dw_tile_rows=params["kda_norm_dw_tile_rows"]
+    )
+    norm2 = strict_ops.make_rms_norm_gated("cuda", rb2, dw_tile_rows=0)
+    gen = _gen(9)
+    head, eps = 128, 1e-5
+    x = torch.randn(rows, head, device="cuda", generator=gen).bfloat16()
+    g = torch.randn(rows, head, device="cuda", generator=gen).bfloat16()
+    w = (1 + 0.1 * torch.randn(head, device="cuda", generator=gen)).bfloat16()
+    dy = (0.5 + 0.25 * torch.randn(rows, head, device="cuda", generator=gen)).bfloat16()
+
+    def run(norm, xx=x, gg=g, dyy=dy):
+        xs, gs, ws = (t.clone().requires_grad_() for t in (xx, gg, w))
+        y = norm(xs, gs, ws, None, "sigmoid", eps=eps)
+        y.backward(dyy)
+        return y.detach(), xs.grad, gs.grad, ws.grad
+
+    y3, dx3, dg3, dw3 = run(norm3)
+    y2, dx2, dg2, dw2 = run(norm2)
+    assert torch.equal(y3, y2) and torch.equal(dx3, dx2) and torch.equal(dg3, dg2)
+
+    _, rstd = _C.rmsnorm_gated_forward(x, w, g, eps, 0.0, 1)
+    contrib = rmsnorm_dweight_rows_fp32(
+        x, dy.float() * torch.sigmoid(g.float()), rstd=rstd.reshape(rows)
+    )
+    assert torch.equal(dw3, reduce_rows_fp32_tile_tree_reference(contrib, 256).to(w.dtype))
+    assert torch.equal(dw2, reduce_rows_fp32(contrib).to(w.dtype))
+    # same contract up to rounding: both sum the same FP32 contributions
+    assert (dw3.float() - dw2.float()).abs().max().item() <= 1e-2 * dw2.float().abs().max().item()
+
+    again = run(norm3)
+    assert all(torch.equal(a, b) for a, b in zip((y3, dx3, dg3, dw3), again))  # run to run
+    # the op's default is the default contract (v3): the same bits as the explicit tile tree
+    default = run(strict_ops.make_rms_norm_gated("cuda", rb3))
+    assert all(torch.equal(a, b) for a, b in zip((y3, dx3, dg3, dw3), default))
+    # batch composition: the same packed rows from a [B, S, H] batch give the same bits
+    xb, gb, dyb = (t.reshape(4, rows // 4, head) if rows % 4 == 0 else t for t in (x, g, dy))
+    if rows % 4 == 0:
+        flat = run(norm3, xb.reshape(-1, head), gb.reshape(-1, head), dyb.reshape(-1, head))
+        assert all(torch.equal(a, b) for a, b in zip((y3, dx3, dg3, dw3), flat))
+
+    s3, s2 = rb3.snapshot()["ops"]["kda_norm"], rb2.snapshot()["ops"]["kda_norm"]
+    assert s3["profile"] == "rmsnorm-gated-sigmoid-cuda-v2" and s3["visits_by_backend"]["cuda"] >= 2
+    assert s2["profile"] == "rmsnorm-gated-sigmoid-cuda-v1"
