@@ -106,8 +106,8 @@ LOGP_PATHS = {
 KDA_PATHS = {
     MILES_LINEAR_ATTN: {
         "kda_recurrence": "bound (kda)",
-        "causal_short_conv": "bound (kda_conv, ARITH v2)",
-        "rms_norm_gated": "bound (kda_norm, ARITH v2)",
+        "causal_short_conv": "bound (kda_conv, ARITH v2+)",
+        "rms_norm_gated": "bound (kda_norm, ARITH v2+; v3 tile-tree dW)",
     },
 }
 
@@ -203,13 +203,13 @@ def _op_factory(op: str, factory: Callable[..., Callable[..., Any]], **kwargs: A
     return lambda native: strict
 
 
-def _gated_op_factory(op: str, factory: Callable[..., Callable[..., Any]]):
+def _gated_op_factory(op: str, factory: Callable[..., Callable[..., Any]], **kwargs: Any):
     """:func:`_op_factory` for a generic seam: strict (or a native visit) for K3.1 models only."""
     st = state()
     backend = st.backend(op)
     if backend == "native":
         return lambda native: _native_visit(op, native)
-    strict = factory(backend, st.readback)
+    strict = factory(backend, st.readback, **kwargs)
     return lambda native: _gated(op, native, strict)
 
 
@@ -237,12 +237,18 @@ def _hook_linear_attn(module: Any) -> None:
     _rebind(module, "kda_recurrence", _op_factory("kda", strict_ops.make_kda_recurrence))
     # The short conv and the gated output norm are shared with Miles' GDN layers: they act
     # only once a Kimi-K3/K3.1 model module is loaded (generic-seam rule), like TE RMSNorm.
-    for name, op, factory in (
-        ("causal_short_conv", "kda_conv", strict_ops.make_causal_short_conv),
-        ("rms_norm_gated", "kda_norm", strict_ops.make_rms_norm_gated),
+    st = state()
+    for name, op, factory, kwargs in (
+        ("causal_short_conv", "kda_conv", strict_ops.make_causal_short_conv, {}),
+        (
+            "rms_norm_gated",
+            "kda_norm",
+            strict_ops.make_rms_norm_gated,
+            {"dw_tile_rows": int(st.params["kda_norm_dw_tile_rows"])},
+        ),
     ):
         if hasattr(module, name):  # rms_norm_gated is absent when fla is not installed
-            _rebind(module, name, _gated_op_factory(op, factory))
+            _rebind(module, name, _gated_op_factory(op, factory, **kwargs))
 
 
 def _hook_k31_model(module: Any) -> None:

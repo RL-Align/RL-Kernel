@@ -79,6 +79,7 @@ GRAD_PARAMS = (
     "layers.3.self_attention.q_a_proj.weight",
     "layers.3.self_attention.o_proj.weight",
     "layers.1.mlp_res_proj.weight",
+    "layers.0.self_attention.linear_attn.norm.weight",
 )
 
 
