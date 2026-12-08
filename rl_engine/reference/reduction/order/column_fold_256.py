@@ -53,7 +53,8 @@ def _column_fold_256(input: Tensor, axis: int | None, combine_fn: Combine) -> Te
             rows = input.reshape(n_rows, width)
         else:
             # Collapse dimensions on either side of the axis before moving it last.
+            outer = prod(input.shape[:dim])
             inner = prod(input.shape[dim + 1 :])
-            tile = input.reshape(n_rows // inner, width, inner)
+            tile = input.reshape(outer, width, inner)
             rows = tile.permute(0, 2, 1).reshape(n_rows, width)
         return _fold_columns(rows, combine_fn).reshape(input.shape[:dim] + input.shape[dim + 1 :])

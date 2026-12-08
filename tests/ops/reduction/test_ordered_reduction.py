@@ -238,11 +238,12 @@ def test_caller_handles_logical_empty_rows(order):
     assert torch.where(lengths == 0, 7.0, totals).tolist() == [7.0, 0.0]
 
 
-def test_empty_batch_with_nonempty_axis(order):
+@pytest.mark.parametrize(("shape", "axis"), [((0, 4), 1), ((2, 3, 0), 0)])
+def test_empty_batch_with_nonempty_axis(order, shape, axis):
     """Preserve the output shape, dtype and gradient connection when there are zero rows."""
-    x = torch.empty(0, 4, requires_grad=True)
-    result = ordered.reduce(x, 1, torch.add, order)
-    assert result.shape == (0,) and result.dtype == x.dtype
+    x = torch.empty(shape, requires_grad=True)
+    result = ordered.reduce(x, axis, torch.add, order)
+    assert result.shape == shape[:axis] + shape[axis + 1 :] and result.dtype == x.dtype
     result.sum().backward()
     assert x.grad is not None and x.grad.shape == x.shape
 
