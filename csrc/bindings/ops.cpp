@@ -32,6 +32,18 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_global_target_forward(
     int64_t vocab_start_index,
     torch::optional<torch::Tensor> temperature,
     int64_t real_vocab_size);
+std::vector<torch::Tensor> fused_linear_logp_sm90_split_partials(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    torch::Tensor target,
+    int64_t vocab_start_index,
+    int64_t n_split,
+    torch::optional<torch::Tensor> temperature,
+    int64_t real_vocab_size,
+    bool return_logits);
+std::vector<torch::Tensor> fused_linear_logp_sm90_combine(torch::Tensor part_max,
+                                                          torch::Tensor part_sum,
+                                                          torch::Tensor part_zt);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
                                                            torch::Tensor hidden,
                                                            torch::Tensor weight,
@@ -818,6 +830,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hidden"), py::arg("weight"), py::arg("target"),
           py::arg("bias") = py::none(), py::arg("vocab_start_index"),
           py::arg("temperature") = py::none(), py::arg("real_vocab_size") = -1);
+    m.def("fused_linear_logp_sm90_split_partials", &fused_linear_logp_sm90_split_partials,
+          "SM90 fused linear log-prob split partials (max, sumexp, target logit) of one "
+          "vocab shard; the vocab-parallel half of the frozen reduction contract",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"),
+          py::arg("vocab_start_index"), py::arg("n_split"),
+          py::arg("temperature") = py::none(), py::arg("real_vocab_size") = -1,
+          py::arg("return_logits") = false);
+    m.def("fused_linear_logp_sm90_combine", &fused_linear_logp_sm90_combine,
+          "Ascending-split fold of fused linear log-prob partials -> (logp, lse)",
+          py::arg("part_max"), py::arg("part_sum"), py::arg("part_zt"));
     m.def("fused_linear_logp_sm90_backward", &fused_linear_logp_sm90_backward,
           "CUDA fused backward for linear log-prob, SM90 backend");
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
