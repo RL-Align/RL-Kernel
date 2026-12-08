@@ -10,6 +10,7 @@ with the [G] CUDA kernel is the hardware evidence.
 from __future__ import annotations
 
 import importlib.util
+import json
 import threading
 from pathlib import Path
 
@@ -110,6 +111,40 @@ def test_canonical_tp_env_8_is_accepted(monkeypatch):
 def test_unsupported_physical_tp_fails_closed(tp):
     with pytest.raises(tct.CanonicalTreeError, match="physical TP"):
         tct.leaves_per_rank(tp)
+
+
+@pytest.mark.parametrize("g_shape", [(2, 1024), (4, 2048)])
+def test_column_weight_grad_with_wrong_gradient_shape_fails_closed(g_shape):
+    # Both shapes reshape cleanly to [-1, 2048], so only the explicit check can catch them.
+    spec = tct.muse_projection("self_attn.q_proj")
+    x = torch.zeros(2, spec.in_features, dtype=torch.bfloat16)
+    w = torch.zeros(spec.out_features // 2, spec.in_features, dtype=torch.bfloat16)
+    g = torch.zeros(*g_shape, dtype=torch.bfloat16)
+    with pytest.raises(tct.CanonicalTreeError, match="TP2-local output"):
+        tct.column_parallel_weight_grads([g], x, [w], [spec], tp=2)
+
+
+@pytest.mark.parametrize(
+    ("shard", "shape"),
+    [("shard_activation", (2, 4096 + 512)), ("shard_weight", (6656, 4096 + 512))],
+)
+def test_sharding_a_tensor_of_the_wrong_width_fails_closed(shard, shape):
+    spec = tct.muse_projection("self_attn.o_proj")
+    value = torch.zeros(*shape, dtype=torch.bfloat16)
+    with pytest.raises(tct.CanonicalTreeError, match="full"):
+        getattr(tct, shard)(value, spec, 0, 2)
+
+
+def test_merge_provenance_keeps_every_rank(tool):
+    base = {"collective_backend": "x", "physical_tp": 2}
+    per_rank = [{"TP2": dict(base, tp_rank=r, owned_canonical_leaves=[4 * r])} for r in (1, 0)]
+    merged = tool.merge_provenance(per_rank)
+    assert merged["TP2"]["ranks"] == {"0": [0], "1": [4]}
+    assert merged["TP2"]["collective_backend"] == "x"
+    with pytest.raises(SystemExit, match="disagree"):
+        tool.merge_provenance(
+            per_rank + [{"TP2": dict(base, physical_tp=4, tp_rank=0, owned_canonical_leaves=[0])}]
+        )
 
 
 @pytest.mark.parametrize("shard", ["shard_activation", "shard_weight"])
@@ -361,6 +396,14 @@ def test_validation_tool_threads_end_to_end(tool, tmp_path):
     # The simulated collective is admitted only for the run.
     assert tct.FIXED_TREE_COLLECTIVES == allowed
     assert tool.SIMULATED_BACKEND_ID not in tct.FIXED_TREE_COLLECTIVES
+    data = json.loads(report.read_text())
+    assert data["process_group_backend"] == "threads"
+    assert data["collective_backend"] == [tool.SIMULATED_BACKEND_ID]
+    assert "transport" not in data
+    for tp in (2, 4, 8):
+        ranks = data["provenance"][f"TP{tp}"]["ranks"]
+        per_rank = 8 // tp
+        assert ranks == {str(r): list(range(r * per_rank, (r + 1) * per_rank)) for r in range(tp)}
 
 
 def test_provenance_records_topology(tool):

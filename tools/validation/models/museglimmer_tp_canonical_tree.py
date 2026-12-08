@@ -425,9 +425,9 @@ def run(rank: int, world: int, args) -> int:
             world,
             [c for r in gathered for c in r["checks"]],
             gathered[0]["bench"],
-            {k: v for r in gathered for k, v in r["provenance"].items()},
+            merge_provenance(r["provenance"] for r in gathered),
         )
-        merged["transport"] = "nccl" if device.type == "cuda" else "gloo"
+        _record_backends(merged, str(dist.get_backend()))
         _emit(merged, args)
     return 1 if failed else 0
 
@@ -510,15 +510,49 @@ def _run_threads(args) -> int:
             t.start()
         for t in threads:
             t.join()
+        per_rank = []
         for rank in range(tp):
             if isinstance(results[rank], BaseException):
                 raise results[rank]
             rank_checks, prov = results[rank]
             checks += [dict(c, rank=rank) for c in rank_checks]
-        provenance[f"TP{tp}"] = prov
+            per_rank.append({f"TP{tp}": prov})
+        provenance.update(merge_provenance(per_rank))
     report = _summary(args, device, max(args.tp), checks, [], provenance)
-    report["transport"] = SIMULATED_BACKEND_ID
+    _record_backends(report, "threads")
     return _emit(report, args)
+
+
+_PER_RANK_FIELDS = ("tp_rank", "owned_canonical_leaves")
+
+
+def merge_provenance(rank_reports) -> dict[str, Any]:
+    """One entry per TP: the fields every rank shares, plus each rank's leaf ownership."""
+
+    merged: dict[str, Any] = {}
+    for report in rank_reports:
+        for key, prov in report.items():
+            shared = {k: v for k, v in prov.items() if k not in _PER_RANK_FIELDS}
+            entry = merged.setdefault(key, dict(shared, ranks={}))
+            if {k: v for k, v in entry.items() if k != "ranks"} != shared:
+                raise SystemExit(f"{key}: ranks disagree on shared provenance")
+            entry["ranks"][str(prov["tp_rank"])] = prov["owned_canonical_leaves"]
+    for entry in merged.values():
+        entry["ranks"] = dict(sorted(entry["ranks"].items(), key=lambda kv: int(kv[0])))
+    return merged
+
+
+def _record_backends(report: dict[str, Any], process_group_backend: str) -> None:
+    """Name the process group and the fixed-tree collective separately.
+
+    CUDA IPC runs still need an NCCL process group, so the process group alone does not say which
+    collective reduced the tree.
+    """
+
+    report["process_group_backend"] = process_group_backend
+    report["collective_backend"] = sorted(
+        {p["collective_backend"] for p in report["provenance"].values()}
+    )
 
 
 def _summary(args, device, world, checks, bench, provenance) -> dict[str, Any]:

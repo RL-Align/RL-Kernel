@@ -28,6 +28,12 @@ torchrun --nproc-per-node 8 tools/validation/models/museglimmer_tp_canonical_tre
   diff.
 - torch 2.9.1+cu130 and nvcc 13.0, with `TORCH_CUDA_ARCH_LIST=8.0` and
   `KERNEL_ALIGN_USE_FAST_MATH=0`.
+- The reports are kept as the tool wrote them at the time, in an older report format:
+  - top-level `"transport": "nccl"` names the torch.distributed process group, which the CUDA
+    IPC run also uses; the collective that reduced the tree is `provenance.*.collective_backend`.
+    The tool now writes `process_group_backend` and `collective_backend` instead.
+  - `provenance` keeps one rank's `tp_rank` and `owned_canonical_leaves` per TP (later ranks
+    overwrote earlier ones). The tool now records every rank under `provenance.TP<n>.ranks`.
 - GPUs connect over PCIe only. There is no NVLink, and the node has two NUMA domains
   (GPUs 0-3 and 4-7). P2P read works between every pair.
 

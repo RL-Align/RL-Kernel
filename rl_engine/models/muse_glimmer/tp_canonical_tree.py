@@ -503,6 +503,12 @@ def column_parallel_weight_grads(
     grads = []
     for spec, g, w_shard in zip(specs, grad_outs, w_shards, strict=True):
         _check_column_shard(spec, w_shard, x, tp)
+        _check_tokens(f"{spec.name} gradient", g)
+        expected = (*x.shape[:-1], w_shard.size(0))
+        if tuple(g.shape) != expected:
+            raise CanonicalTreeError(
+                f"{spec.name}: gradient {tuple(g.shape)} != TP{tp}-local output {expected}"
+            )
         g2d = g.reshape(-1, w_shard.size(0))
         grads.append(_tree_gemm(linear, g2d.t(), x2d_t))
     return tuple(grads)
@@ -565,6 +571,11 @@ def shard_weight(weight: Tensor, spec: ProjectionSpec, tp_rank: int, tp_world: i
     """Megatron-style contiguous shard of a full weight for ``tp_rank``."""
 
     owned_leaves(tp_rank, tp_world)
+    if tuple(weight.shape) != (spec.out_features, spec.in_features):
+        raise CanonicalTreeError(
+            f"{spec.name}: full weight {tuple(weight.shape)} != "
+            f"{(spec.out_features, spec.in_features)}"
+        )
     if spec.kind == ROW_PARALLEL:
         width = spec.in_features // tp_world
         return weight.narrow(1, tp_rank * width, width).contiguous()
@@ -576,6 +587,10 @@ def shard_activation(x: Tensor, spec: ProjectionSpec, tp_rank: int, tp_world: in
     """Row-parallel input slice (the column-parallel output layout) for ``tp_rank``."""
 
     owned_leaves(tp_rank, tp_world)
+    if x.dim() < 1 or x.size(-1) != spec.reduced_features:
+        raise CanonicalTreeError(
+            f"{spec.name}: full activation width {tuple(x.shape)[-1:]} != {spec.reduced_features}"
+        )
     width = spec.reduced_features // tp_world
     return x.narrow(-1, tp_rank * width, width).contiguous()
 
