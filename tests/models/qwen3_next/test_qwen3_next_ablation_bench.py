@@ -117,3 +117,24 @@ def test_analysis_pairs_each_row_with_itself_and_with_a0():
         "train_forward_backward_s/p512-b4": 0.25,
     }
     assert report["results"]["A3"]["gsm8k"] == {}
+
+
+def test_replay_timing_builds_one_actor_per_workload(monkeypatch, tmp_path):
+    # Megatron's parallel state is process-global, so a second actor in the same process
+    # fails ("data parallel group is already initialized"): each workload gets its own spawn.
+    bench = pytest.importorskip("benchmarks.models.qwen3_next.qwen3_next_ablation_bench")
+    import json
+
+    import torch.multiprocessing as mp
+
+    spawned = []
+
+    def spawn(fn, args, nprocs, join):
+        step, _manifest, _row, _payload, staging, workload = args
+        spawned.append((step, workload))
+        (tmp_path / staging).joinpath("rank-0.json").write_text(json.dumps({workload: 1}))
+
+    monkeypatch.setattr(mp, "spawn", spawn)
+    result = bench.actor_worker("time-replay", {}, "A2", 1, tmp_path / "A2-time-replay.json")
+    assert spawned == [("time-replay", "certified"), ("time-replay", "long")]
+    assert result["shapes"] == {"certified": {"certified": 1}, "long": {"long": 1}}

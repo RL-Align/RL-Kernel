@@ -66,6 +66,7 @@ from benchmarks.models.qwen3_next.e2e_bench_cases import STRICT_ARM  # noqa: E40
 from benchmarks.models.qwen3_next.stock_gap_cases import SAMPLING, STOP_TOKEN_IDS  # noqa: E402
 
 MICRO_BATCH = 16
+REPLAY_WORKLOADS = ("certified", "long")
 
 
 # --------------------------------------------------------------------------- rollout
@@ -206,7 +207,7 @@ def _activate_replay(row):
         vime_loss.calculate_log_probs_and_entropy = on_fp32_logits
 
 
-def _actor_rank(rank, step, manifest, row, payload, staging):
+def _actor_rank(rank, step, manifest, row, payload, staging, workload="long"):
     import torch
     import torch.distributed as dist
 
@@ -231,10 +232,7 @@ def _actor_rank(rank, step, manifest, row, payload, staging):
                     json.dumps({"provider": provider, "groups": results})
                 )
         elif step == "time-replay":
-            records = {
-                workload: bench.replay_shapes(manifest, STRICT_ARM, workload, payload)
-                for workload in ("certified", "long")
-            }
+            records = bench.replay_shapes(manifest, STRICT_ARM, workload, payload)
             if rank == 0:
                 Path(staging, "rank-0.json").write_text(json.dumps(records))
         else:
@@ -254,6 +252,20 @@ def _actor_rank(rank, step, manifest, row, payload, staging):
 def actor_worker(step, manifest, row, payload, result_path):
     import torch.multiprocessing as mp
 
+    if step == "time-replay":
+        # Megatron's parallel state is process-global: one actor (one workload) per spawn.
+        start, shapes = time.perf_counter(), {}
+        for workload in REPLAY_WORKLOADS:
+            staging = result_path.with_name(f"{result_path.stem}-{workload}-ranks")
+            staging.mkdir(parents=True, exist_ok=False)
+            mp.spawn(
+                _actor_rank,
+                args=(step, manifest, row, payload, str(staging), workload),
+                nprocs=4,
+                join=True,
+            )
+            shapes[workload] = json.loads((staging / "rank-0.json").read_text())
+        return {"wall_s": time.perf_counter() - start, "shapes": shapes}
     staging = result_path.with_name(result_path.stem + "-ranks")
     staging.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
