@@ -1,0 +1,16 @@
+# Package the test consumer for SGLang's native plugin discovery.
+# Only required for GPU lifecycle tests.
+
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rlk-sglang-gdn-test-fixture"
+version = "0.1.0"
+
+[project.entry-points."sglang.srt.plugins"]
+rlk_gdn_test_fixture = "rlk_gdn_test_fixture:register"
+
+[tool.setuptools]
+py-modules = ["rlk_gdn_test_fixture"]

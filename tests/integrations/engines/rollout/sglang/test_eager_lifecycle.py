@@ -1,0 +1,390 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Opt-in lifecycle tests against an installed SGLang v0.5.23 CUDA worker."""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from importlib.metadata import entry_points, version
+from pathlib import Path
+from urllib.request import ProxyHandler, Request, build_opener
+
+import pytest
+
+MODEL = os.getenv("RLK_SGLANG_GDN_TEST_MODEL")
+pytestmark = [
+    pytest.mark.e2e,
+    pytest.mark.skipif(not MODEL, reason="Set RLK_SGLANG_GDN_TEST_MODEL to run the CUDA suite"),
+]
+
+PREFIX = "gdn-test-"
+PROMPT = list(range(1000, 1008))
+PEER = list(range(2110, 2118))
+HISTORY = list(range(4100, 4612))
+TAIL = list(range(5700, 5706))
+
+
+def _request(port, path, payload=None, *, timeout=180):
+    body = None if payload is None else json.dumps(payload).encode()
+    request = Request(f"http://127.0.0.1:{port}{path}", body, {"Content-Type": "application/json"})
+    with build_opener(ProxyHandler({})).open(request, timeout=timeout) as response:
+        content = response.read()
+        return json.loads(content) if content else None
+
+
+@contextmanager
+def _server(root, *, radix):
+    assert version("sglang") == "0.5.23"
+    plugins = {"rl_kernel_gdn_state", "rlk_gdn_test_fixture"}
+    assert plugins <= {ep.name for ep in entry_points(group="sglang.srt.plugins")}
+    model = Path(MODEL).resolve()
+    assert (model / "config.json").is_file(), model
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    command = [
+        sys.executable,
+        "-m",
+        "sglang.launch_server",
+        "--model-path",
+        str(model),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--context-length",
+        "2048",
+        "--max-running-requests",
+        "2" if radix else "1",
+        "--max-mamba-cache-size",
+        "16" if radix else "1",
+        "--mamba-radix-cache-strategy",
+        "extra_buffer" if radix else "auto",
+        "--mem-fraction-static",
+        "0.55",
+        "--chunked-prefill-size",
+        "256",
+        "--disable-prefill-cuda-graph",
+        "--disable-decode-cuda-graph",
+        "--skip-server-warmup",
+    ]
+    if not radix:
+        command.append("--disable-radix-cache")
+    env = dict(
+        os.environ,
+        RL_KERNEL_SGLANG_GDN_STATE_ADAPTER="1",
+        RLK_GDN_TEST_CONTROL=str(root),
+        SGLANG_PLUGINS=",".join(sorted(plugins)),
+        HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1",
+    )
+    log_path = root / "server.log"
+    with log_path.open("wb") as log:
+        worker = subprocess.Popen(
+            command, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+        )
+        try:
+            until = time.monotonic() + 240
+            while True:
+                try:
+                    _request(port, "/model_info", timeout=2)
+                    break
+                except OSError:
+                    if worker.poll() is not None or time.monotonic() >= until:
+                        pytest.fail(log_path.read_text(errors="replace")[-7000:])
+                    time.sleep(1)
+            yield port, root
+        finally:
+            worker.terminate()
+            try:
+                worker.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(worker.pid, signal.SIGKILL)
+                worker.wait(timeout=5)
+
+
+@pytest.fixture(scope="module")
+def radix_engine(tmp_path_factory):
+    with _server(tmp_path_factory.mktemp("gdn-radix"), radix=True) as engine:
+        yield engine
+
+
+def _generate(engine, names, tokens, *, salt=None, count=3):
+    sampling = {"temperature": 0, "max_new_tokens": count, "ignore_eos": True}
+    if isinstance(names, list):
+        rids = [PREFIX + name for name in names]
+        salts = names if salt is None else salt
+        sampling = [sampling] * len(names)
+    else:
+        rids = PREFIX + names
+        salts = names if salt is None else salt
+    return _request(
+        engine[0],
+        "/generate",
+        {"rid": rids, "input_ids": tokens, "cache_salt": salts, "sampling_params": sampling},
+    )
+
+
+def _trace(engine, name):
+    rid = "dump-" + name
+    _generate(engine, rid, [1990, 1991], count=1)
+    return json.loads((engine[1] / f"{PREFIX}{rid}.json").read_text())
+
+
+def _frames(trace, rid):
+    return [frame for frame in trace["frames"] if PREFIX + rid in frame["rids"]]
+
+
+def _events(trace, kind):
+    return (event for event in trace["events"] if event["kind"] == kind)
+
+
+def _record(trace, tick, name):
+    (record,) = [
+        item
+        for item in _events(trace, "processed")
+        if item["forward_iter"] == tick and item["request_id"] == PREFIX + name
+    ]
+    return record
+
+
+def _state(snapshot, row):
+    return {family: states[row] for family, states in snapshot.items()}
+
+
+def _inputs(frame, row):
+    start, end = frame["offsets"][row : row + 2]
+    return frame["inputs"][start:end], frame["positions"][start:end]
+
+
+def _assert_equal_row(measured, row, reference, ref_row):
+    assert _inputs(measured, row) == _inputs(reference, ref_row)
+    assert len(measured["inputs"]) == len(reference["inputs"])
+    assert measured["layers"] == reference["layers"]
+    assert len(measured["layers"]) == 18
+    assert _state(measured["after"], row) == _state(reference["after"], ref_row)
+    assert measured["logits"][row] == reference["logits"][ref_row]
+
+
+def _wait_for_signal(path, request, timeout):
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if request.done():
+            request.result()
+            pytest.fail(f"Request finished before {path.name} was signalled")
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Timed out waiting for {path.name}")
+        time.sleep(0.002)
+
+
+def test_overlap_cancel_finishes_old_write_before_reset_and_slot_reuse(tmp_path):
+    ready = tmp_path / "cancel-ready"
+    with _server(tmp_path, radix=False) as engine:
+        reference = _generate(engine, "cancel-reference", PEER)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            old = executor.submit(_generate, engine, "cancel-old", PROMPT, count=64)
+            try:
+                _wait_for_signal(ready, old, timeout=45)
+                _request(engine[0], "/abort_request", {"rid": PREFIX + "cancel-old"}, timeout=3)
+                replacement = executor.submit(_generate, engine, "cancel-new", PEER)
+                _wait_for_signal(tmp_path / "cancel-replacement-dispatched", replacement, timeout=5)
+            finally:
+                (tmp_path / "cancel-continue").touch()
+            assert old.result()["meta_info"]["finish_reason"]["type"] == "abort"
+            new_output = replacement.result()
+            assert new_output["output_ids"] == reference["output_ids"]
+            assert new_output["meta_info"]["cached_tokens"] == 0
+        trace = _trace(engine, "cancel")
+
+    terminal, late = [frame for frame in _frames(trace, "cancel-old") if frame["delay"] is not None]
+    new = _frames(trace, "cancel-new")
+    cold = _frames(trace, "cancel-reference")
+    (abort,) = _events(trace, "abort")
+    (release,) = [event for event in _events(trace, "release") if late["tick"] in event["pending"]]
+    (binding,) = [
+        event
+        for event in _events(trace, "bind")
+        if event["binding"]["rid"] == PREFIX + "cancel-new"
+    ]
+    (old_result,) = [event for event in _events(trace, "result") if event["tick"] == late["tick"]]
+    assert terminal["tick"] == int(ready.read_text()) and terminal["tick"] in abort["pending"]
+    assert late["tick"] in binding["pending"] and not release["binding"]["holds_state"]
+    assert abort["order"] < release["order"] < binding["order"] < old_result["order"]
+    assert late["slots"] == new[0]["slots"] == new[0]["clear"]["slots"]
+    old_req, new_req = late["bindings"][0], new[0]["bindings"][0]
+    assert old_req["request"] != new_req["request"] and old_req["row"] == new_req["row"]
+    assert new_req["generation"] == old_req["generation"] + 1
+    assert _record(trace, terminal["tick"], "cancel-old")["status"] == "discarded"
+    assert _record(trace, late["tick"], "cancel-old")["status"] == "already_finished"
+    assert all(
+        _record(trace, f["tick"], "cancel-old")["processed_length"] is None
+        for f in (terminal, late)
+    )
+    assert late["after"] == new[0]["clear"]["before"]
+    assert all(
+        late["before"][key][0]["hash"] != late["after"][key][0]["hash"] for key in ("conv", "ssm")
+    )
+    assert new[0]["clear"]["after"] == new[0]["before"]
+    assert all(row["nonzero"] == 0 for values in new[0]["before"].values() for row in values)
+    assert len(new) == len(cold) == 3
+    for current, expected in zip(new, cold, strict=True):
+        _assert_equal_row(current, 0, expected, 0)
+    assert [_record(trace, frame["tick"], "cancel-new")["processed_length"] for frame in new] == [
+        8,
+        9,
+        10,
+    ]
+
+
+def test_overlap_eager_padding_keeps_state_and_completion_isolated(radix_engine):
+    padded = _generate(radix_engine, "pad", PROMPT)
+    real = _generate(radix_engine, ["pad-ref-a", "pad-ref-b"], [PROMPT, PEER])
+    trace = _trace(radix_engine, "padding")
+    pad_frames, ref_frames = _frames(trace, "pad"), _frames(trace, "pad-ref-a")
+    assert padded["output_ids"] == real[0]["output_ids"]
+    assert len(pad_frames) == len(ref_frames) == 3
+    assert pad_frames[0]["offsets"] == [0, 8] and len(pad_frames[0]["inputs"]) == 16
+    for frame in pad_frames[1:]:
+        assert frame["slots"][0] > 0 and frame["slots"][1] == 0
+        offsets = frame["offsets"]
+        assert offsets == [0, 1, 2]
+        active = [
+            slot > 0 and offsets[row + 1] > offsets[row] for row, slot in enumerate(frame["slots"])
+        ]
+        assert active == [True, False]
+    for current, reference in zip(pad_frames, ref_frames, strict=True):
+        _assert_equal_row(current, 0, reference, 0)
+    assert [_record(trace, frame["tick"], "pad")["processed_length"] for frame in pad_frames] == [
+        8,
+        9,
+        10,
+    ]
+    assert all(item["request_id"] is not None for item in _events(trace, "processed"))
+
+
+def test_overlap_prefix_clone_has_independent_writers(radix_engine):
+    salts = ("shared", "reference-a", "reference-b")
+    for salt in salts:
+        seed = _generate(radix_engine, salt + "-seed", HISTORY, salt=salt, count=1)
+        assert seed["meta_info"]["cached_tokens"] == 0
+    tokens = [HISTORY + TAIL, HISTORY + list(range(6100, 6106))]
+    clone = _generate(radix_engine, ["clone-a", "clone-b"], tokens, salt=["shared", "shared"])
+    control = _generate(
+        radix_engine, ["clone-ref-a", "clone-ref-b"], tokens, salt=["reference-a", "reference-b"]
+    )
+    trace = _trace(radix_engine, "clone")
+    shared = _frames(trace, "clone-a")
+    isolated = _frames(trace, "clone-ref-a")
+    assert all(row["meta_info"]["cached_tokens"] == 512 for row in clone + control)
+    assert [row["output_ids"] for row in clone] == [row["output_ids"] for row in control]
+    assert len(shared) == len(isolated) == 3
+    source, ref_a, ref_b = (
+        _frames(trace, salt + "-seed")[-1]["checkpoint_slots"][0] for salt in salts
+    )
+    sources = {source, ref_a, ref_b}
+    assert len(sources) == 3 and min(sources) > 0
+    prefill = shared[0]
+    reference_prefill = isolated[0]
+    assert prefill["prefixes"] == reference_prefill["prefixes"] == [512, 512]
+    assert prefill["copy"]["src"] == [source, source]
+    assert reference_prefill["copy"]["src"] == [ref_a, ref_b]
+    for frame in (prefill, reference_prefill):
+        assert frame["copy"]["dst"] == frame["slots"]
+        assert len(set(frame["slots"])) == 2 and sources.isdisjoint(frame["slots"])
+    original = _state(prefill["copy"]["source_before"], 0)
+    assert all(value["nonzero"] > 0 for value in original.values())
+    for row in (0, 1):
+        assert original == _state(reference_prefill["copy"]["source_before"], row)
+        assert (
+            original == _state(prefill["copy"]["dest_after"], row) == _state(prefill["before"], row)
+        )
+    for index, (actual, reference) in enumerate(zip(shared, isolated, strict=True)):
+        assert actual["slots"] == prefill["slots"]
+        assert _state(actual["source_after"], 0) == original
+        assert _state(actual["after"], 0) != _state(actual["after"], 1)
+        for row, name in enumerate(("clone-a", "clone-b")):
+            _assert_equal_row(actual, row, reference, row)
+            assert _record(trace, actual["tick"], name)["processed_length"] == 518 + index
+
+
+@pytest.mark.parametrize("prefix_len", [0, 512])
+def test_overlap_retraction_discards_old_result_and_replays_input(radix_engine, prefix_len):
+    kind = "warm" if prefix_len else "cold"
+    keeper, victim = kind + "-keep", kind + "-victim"
+    prompt = HISTORY + TAIL if prefix_len else list(range(3050, 3062))
+    salt, reference_salt = kind + "-replay", kind + "-reference"
+    if prefix_len:
+        for seed_salt in (salt, reference_salt):
+            seed = _generate(radix_engine, seed_salt + "-seed", HISTORY, salt=seed_salt, count=1)
+            assert seed["meta_info"]["cached_tokens"] == 0
+    outputs = _generate(
+        radix_engine, [keeper, victim], [PEER, prompt], salt=[keeper, salt], count=6
+    )
+    trace = _trace(radix_engine, kind + "-retract")
+    victim_frames = _frames(trace, victim)
+    (old,) = [frame for frame in victim_frames if frame["delay"] == kind]
+    (resume,) = [
+        frame
+        for frame in victim_frames
+        if frame["phase"] == "EXTEND"
+        and frame["bindings"][frame["rids"].index(PREFIX + victim)]["retractions"] == 1
+    ]
+    (release,) = [event for event in _events(trace, "release") if old["tick"] in event["pending"]]
+    (trigger,) = _events(trace, "retract")
+    assert old["tick"] in trigger["pending"] and not release["binding"]["holds_state"]
+    old_record = _record(trace, old["tick"], victim)
+    assert old_record["status"] == "retracted" and old_record["processed_length"] is None
+    (resumed_launch,) = [
+        event for event in _events(trace, "launch") if event["tick"] == resume["tick"]
+    ]
+    assert release["order"] < old_record["order"] < resumed_launch["order"]
+    row = resume["rids"].index(PREFIX + victim)
+    old_row = old["rids"].index(PREFIX + victim)
+    new_binding, old_binding = resume["bindings"][row], old["bindings"][old_row]
+    assert new_binding["request"] == old_binding["request"]
+    if new_binding["row"] == old_binding["row"]:
+        assert new_binding["generation"] > old_binding["generation"]
+    committed = release["binding"]["outputs"]
+    assert new_binding["outputs"] == committed
+    replay = prompt + committed
+    assert resume["prefixes"][row] == prefix_len and _inputs(resume, row)[0] == replay[prefix_len:]
+    assert _record(trace, resume["tick"], victim)["processed_length"] == len(replay)
+    reference = _generate(radix_engine, kind + "-reference", replay, salt=reference_salt, count=1)
+    assert reference["meta_info"]["cached_tokens"] == prefix_len
+    (baseline,) = _frames(_trace(radix_engine, kind + "-reference"), kind + "-reference")
+    if prefix_len:
+        source, reference_source = (
+            _frames(trace, seed_salt + "-seed")[-1]["checkpoint_slots"][0]
+            for seed_salt in (salt, reference_salt)
+        )
+        assert source > 0 and reference_source > 0 and source != reference_source
+        first = victim_frames[0]
+        first_row = first["rids"].index(PREFIX + victim)
+        first_copy, resumed_copy, reference_copy = first["copy"], resume["copy"], baseline["copy"]
+        for frame, row_id, copy, slot in (
+            (first, first_row, first_copy, source),
+            (resume, row, resumed_copy, source),
+            (baseline, 0, reference_copy, reference_source),
+        ):
+            assert frame["prefixes"][row_id] == prefix_len
+            assert copy["src"] == [slot] and copy["dst"] == [frame["slots"][row_id]]
+            assert slot not in frame["slots"]
+        original = _state(first_copy["source_before"], 0)
+        assert all(value["nonzero"] > 0 for value in original.values())
+        assert original == _state(reference_copy["source_before"], 0)
+        assert original == _state(resumed_copy["source_before"], 0)
+        assert original == _state(resumed_copy["dest_after"], 0) == _state(resume["before"], row)
+        assert original == _state(resume["source_after"], 0)
+    else:
+        assert all(value["nonzero"] == 0 for value in _state(resume["before"], row).values())
+
+    victim_output = next(item for item in outputs if item["meta_info"]["id"] == PREFIX + victim)
+    assert victim_output["output_ids"][: len(committed) + 1] == committed + reference["output_ids"]
+    _assert_equal_row(resume, row, baseline, 0)
