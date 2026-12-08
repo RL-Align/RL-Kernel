@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Rank-ordered row gather shared by the H3 WS2 ops (a copy: no arithmetic)."""
+"""Collective wrappers shared by the H3 WS2 ops: the rank-ordered row gather (a copy, no
+arithmetic) and calls split by columns to stay within a collective's capacity (``by_columns``)."""
 
 from __future__ import annotations
 

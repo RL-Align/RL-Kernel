@@ -160,7 +160,7 @@ def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
     world = getattr(collective, "world_size", 1)
     if (
         isinstance(collective, DeterministicCollective)
-        and collective._backend == "cuda"
+        and collective.device.type == "cuda"
         and t.dim() > 0
         and t.shape[0] % world == 0
         and t.numel() * t.element_size() >= SPLIT_ALL_REDUCE_BYTES
@@ -235,8 +235,8 @@ def scaled_add_cast(
 def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) -> torch.Tensor:
     """FP32 balanced-tree sum of this rank's ``8/tp`` K-units of ``x @ w.T``.
 
-    ``kernel`` is the rows' ``fixed_fp32_gemm`` for the O / down base; the LoRA ``z = x A^T`` of
-    those targets (FP32 operands) passes ``h3_projection.gemm``.
+    ``kernel`` is the base GEMM (``base_gemm.gemm``) for the O / down base; the LoRA
+    ``z = x A^T`` of those targets passes ``parallel_lora._bf16_product`` with its ``gemm``.
     """
 
     check_tp_size(tp)

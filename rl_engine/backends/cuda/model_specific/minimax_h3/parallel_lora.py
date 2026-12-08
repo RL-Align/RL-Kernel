@@ -84,7 +84,8 @@ def _bf16_product(
     out_dtype: torch.dtype = F32,
 ) -> torch.Tensor:
     """A LoRA product whose operands are BF16 values, FP32 out: the base GEMM program on
-    ``gemm="fast"`` (when both are stored BF16), ``ieee`` otherwise."""
+    ``gemm="fast"`` (when both are stored BF16), ``ieee`` otherwise. ``out_dtype`` is there for
+    ``parallel._units_partial``'s kernel signature and must be FP32."""
 
     if out_dtype != F32:
         raise ValueError("LoRA products accumulate to FP32")
