@@ -21,6 +21,12 @@ HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
 VENV_TF = Path(__file__).resolve().parents[3] / ".venv_hf526"
 
 
+def _purge_modules(*roots: str) -> None:
+    for name in list(sys.modules):
+        if any(name == root or name.startswith(root + ".") for root in roots):
+            del sys.modules[name]
+
+
 def _ensure_official_transformers() -> None:
     """Prefer the local 5.26 venv when the process still has an older install."""
     try:
@@ -32,9 +38,13 @@ def _ensure_official_transformers() -> None:
             return
     except Exception:
         pass
-    site = VENV_TF / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-    if site.is_dir():
-        sys.path.insert(0, str(site))
+    py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    site = VENV_TF / "lib" / py / "site-packages"
+    if not site.is_dir():
+        pytest.skip(f"transformers>=5.26 venv missing at {VENV_TF}")
+    # Drop older hub/transformers so the venv packages win together.
+    _purge_modules("transformers", "huggingface_hub", "tokenizers")
+    sys.path.insert(0, str(site))
     import transformers
 
     if tuple(int(x) for x in transformers.__version__.split(".")[:2]) < (5, 26):
@@ -146,3 +156,76 @@ def test_gpu_real_weights_forward_and_packing() -> None:
         out = small(pa, ga).last_hidden_state
     assert out.shape == (16, 1152)
     assert torch.isfinite(out).all()
+
+
+@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
+def test_official_hf_per_layer_real_weights_bitwise() -> None:
+    """Each prefix of the 27-layer tower matches official HF eager (float32)."""
+    ours = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
+    hf = _official_vision_model(dtype=torch.float32)
+    missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
+    assert not unexpected
+    assert missing and all(k.startswith("merger.") for k in missing)
+
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.int64)
+    pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
+    embedded = ours.embed_patches(pixels, grid)
+    # HF has no public early-exit; rebuild prefixes by truncating blocks.
+    with torch.no_grad():
+        for layer in (1, 2, 4, 8, 16, 27):
+            out_ours = ours.forward_layers(
+                embedded, grid, up_to_layer=layer
+            ).last_hidden_state
+            # Run HF with only the first ``layer`` blocks in place.
+            kept = list(hf.blocks)[:layer]
+            saved = hf.blocks
+            hf.blocks = torch.nn.ModuleList(kept)
+            try:
+                out_hf = hf(hidden_states=pixels, grid_thw=grid).last_hidden_state
+            finally:
+                hf.blocks = saved
+            assert torch.equal(out_ours, out_hf), f"mismatch at layer {layer}"
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_official_hf_backward_grads_match(depth: int) -> None:
+    """Trainable path: parameter grads match official HF eager (depth 1 and 2).
+
+    Full 27-layer backward vs HF is intentionally not gated here (memory/time);
+    prefix depths plus the per-layer forward bitwise gate cover the stack.
+    """
+    torch.manual_seed(5 + depth)
+    from rl_engine.models.qwen4.vision_vit import Qwen4VisionViT
+
+    ours = Qwen4VisionViT(depth=depth, frozen=False).train()
+    hf = _official_vision_model(depth=depth, dtype=torch.float32).train()
+    missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
+    assert not unexpected
+    assert missing and all(k.startswith("merger.") for k in missing)
+    # Merger stays frozen / unused for QW4-57; disable its grads.
+    for name, param in hf.named_parameters():
+        if name.startswith("merger."):
+            param.requires_grad_(False)
+
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.int64)
+    pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
+    pixels = pixels.clone().requires_grad_(False)
+
+    out_ours = ours(pixels, grid).last_hidden_state
+    out_hf = hf(hidden_states=pixels, grid_thw=grid).last_hidden_state
+    assert torch.equal(out_ours, out_hf)
+
+    loss_ours = out_ours.pow(2).mean()
+    loss_hf = out_hf.pow(2).mean()
+    loss_ours.backward()
+    loss_hf.backward()
+
+    ours_grads = {n: p.grad for n, p in ours.named_parameters() if p.grad is not None}
+    hf_grads = {
+        n: p.grad
+        for n, p in hf.named_parameters()
+        if p.grad is not None and not n.startswith("merger.")
+    }
+    assert set(ours_grads) == set(hf_grads)
+    for name in ours_grads:
+        assert torch.equal(ours_grads[name], hf_grads[name]), name

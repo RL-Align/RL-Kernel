@@ -11,7 +11,7 @@ from typing import Mapping
 import torch
 from torch import Tensor
 
-from rl_engine.models.qwen4.vision_vit import Qwen4VisionViT
+from rl_engine.models.qwen4.vision_vit import LinearBackend, Qwen4VisionViT
 
 VISUAL_PREFIX = "model.visual."
 # Merger belongs to QW4-58; skipped when loading a ViT-only module.
@@ -80,9 +80,14 @@ def load_qwen4_vision_vit(
     frozen: bool = True,
     device: torch.device | str = "cpu",
     dtype: torch.dtype | None = torch.bfloat16,
+    linear_backend: LinearBackend = "pytorch",
 ) -> Qwen4VisionViT:
     """Construct (or fill) a ViT and load released BF16 vision weights."""
-    vit = module if module is not None else Qwen4VisionViT(frozen=frozen)
+    vit = (
+        module
+        if module is not None
+        else Qwen4VisionViT(frozen=frozen, linear_backend=linear_backend)
+    )
     visual = load_visual_state_dict(checkpoint_dir, include_merger=False, device="cpu")
     state = vit_state_dict_from_visual(visual)
     missing, unexpected = vit.load_state_dict(state, strict=True)
