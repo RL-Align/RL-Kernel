@@ -1455,7 +1455,7 @@ def test_triton_det_contract_is_bitwise_batch_invariant(dtype):
         hidden, weight, target, bias, temperature=temperature, real_vocab_size=real_vocab
     )
 
-    assert TRITON_LINEAR_LOGP_CONTRACT_VERSION == "triton-fused-linear-logp-contract-v1"
+    assert TRITON_LINEAR_LOGP_CONTRACT_VERSION == "triton-fused-linear-logp-contract-v2"
     assert TRITON_N_SPLIT_CONTRACT == 64
     assert torch.equal(full_logp[row : row + 1].view(torch.int32), row_logp.view(torch.int32))
     assert torch.equal(full_lse[row : row + 1].view(torch.int32), row_lse.view(torch.int32))
