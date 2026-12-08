@@ -17,7 +17,10 @@ in both arms and recorded in ``launch.json``:
   ``--ci-disable-*`` switches dropped (their checks are fixed to the released model's numbers);
 * ``--use-miles-router``: the image's sgl-router (0.3.2) does not forward SGLang's flat base64
   top-k logprobs that Miles e48b551 requests; Miles' router forwards bodies unchanged;
-* hardware / layout: B200, ``--num-nodes`` x 8 GPUs, Miles' derived reduced-layer layout;
+* hardware / layout: ``--hardware`` (B200 by default), ``--num-nodes`` x ``--gpus-per-node``
+  (8 by default), Miles' derived reduced-layer layout unless ``--tp`` / ``--ep`` /
+  ``--rollout-tp`` pin it (Miles' own ``tp_size_override`` / ``ep_size_override`` /
+  ``rollout_tp_size``; on 2 x 4 GPUs Miles would otherwise span TP8 across both nodes);
 * reward: ``deterministic_random`` (the pruned model scores 0 on dapo-math, which zeroes every
   advantage; Miles' own K3.1 4-layer CI makes the same substitution);
 * small batch (``--rollout-batch-size`` prompts x ``--n-samples``) and ``--num-rollout`` steps;
@@ -107,6 +110,11 @@ def main() -> None:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--run-id", required=True)
     p.add_argument("--num-nodes", type=int, default=1)
+    p.add_argument("--hardware", choices=("B200", "H100", "H200"), default="B200")
+    p.add_argument("--gpus-per-node", type=int, default=8)
+    p.add_argument("--tp", type=int, default=None, help="Megatron TP (Miles tp_size_override)")
+    p.add_argument("--ep", type=int, default=None, help="Megatron EP (Miles ep_size_override)")
+    p.add_argument("--rollout-tp", type=int, default=None, help="SGLang TP per engine")
     p.add_argument("--num-rollout", type=int, default=6)
     p.add_argument("--rollout-batch-size", type=int, default=8)
     p.add_argument("--n-samples", type=int, default=8)
@@ -153,9 +161,12 @@ def main() -> None:
     )
     args = W4A16LoraArgs(
         model_name=name,  # type: ignore[arg-type]
-        hardware="B200",
+        hardware=a.hardware,
         num_nodes=a.num_nodes,
-        num_gpus_per_node=8,
+        num_gpus_per_node=a.gpus_per_node,
+        tp_size_override=a.tp,
+        ep_size_override=a.ep,
+        rollout_tp_size=a.rollout_tp,
         hf_checkpoint=str(a.model),
         data_dir=str(a.data_dir),
         model_dir=str(a.model.parent),
@@ -209,6 +220,7 @@ def _write_launch(a: argparse.Namespace, args: Any, captured: dict[str, Any]) ->
         "run_id": a.run_id,
         "layers": a.layers,
         "num_nodes": a.num_nodes,
+        "hardware": a.hardware,
         "arm_extra_args": a.extra_args,
         "script_args": {f.name: _plain(getattr(args, f.name)) for f in dataclasses.fields(args)},
         "derived": {

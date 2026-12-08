@@ -32,7 +32,8 @@ substituted``. Its result is always a conditions-only record, never a comparison
 
 The report keeps #992's schema and fields (so #994's report and #995's bundle accept it) with the
 *real* match block, and adds ``checker_mode``, ``substituted_fields``, ``substituted_values`` and
-``upstream_checker``. It is a B200 cell, never a 32xH200 result.
+``upstream_checker``. It is a reduced-fixture cell on the GPU it ran on (``checker_mode`` starts
+with that GPU, e.g. ``b200-`` or ``h100-``), never a 32xH200 result.
 """
 
 from __future__ import annotations
@@ -50,6 +51,18 @@ MODE = "b200-reduced-fixture-scope-substituted"
 # Separate label: #992 also pins algorithm == score_centering ("Do not substitute a different
 # native workload"). A loss-substituted cell is never written as a comparison check.
 LOSS_MODE = "b200-reduced-fixture-scope-and-loss-substituted"
+
+
+def modes(native: dict[str, Any]) -> tuple[str, str]:
+    """(scope mode, loss mode) labelled with the cell's real GPU (``topology.gpu``); B200 cells
+    keep :data:`MODE` / :data:`LOSS_MODE`."""
+    gpu = str(native.get("match", {}).get("topology", {}).get("gpu", "B200")).lower()
+    return (
+        f"{gpu}-reduced-fixture-scope-substituted",
+        f"{gpu}-reduced-fixture-scope-and-loss-substituted",
+    )
+
+
 PINNED_ALGORITHM = "score_centering"
 SCOPE_TOPOLOGY = {
     "gpu": "H200",
@@ -180,12 +193,13 @@ def compare(
             _set(run["match"], dotted, _scope_value(dotted))
     report = upstream.compare(native_s, strict_s)  # raises on any non-substituted condition
     report["match"] = copy.deepcopy(native["match"])
-    report["checker_mode"] = LOSS_MODE if substitute_loss else MODE
+    report["checker_mode"] = modes(native)[1 if substitute_loss else 0]
     report["substituted_fields"] = list(fields)
     report["substituted_values"] = substituted
     report["upstream_checker"] = upstream_result
     report["acceptance"] = (
-        upstream.compare.__module__ + ": conditions only, B200 reduced-fixture cell; "
+        upstream.compare.__module__ + f": conditions only, {native['match']['topology']['gpu']} "
+        "reduced-fixture cell; "
         "numerical and performance evidence separate"
     )
     return report
@@ -203,7 +217,7 @@ def check(
             return conditions_only(native, strict, substitute_loss=True), 2
         except (ValueError, KeyError, TypeError) as exc:
             reason = f"{type(exc).__name__}: {exc}"
-        return _rejection(native, strict, reason, LOSS_MODE), 1
+        return _rejection(native, strict, reason, modes(native)[1]), 1
     try:
         return compare(native, strict), 0
     except (ValueError, KeyError, TypeError) as exc:
@@ -215,7 +229,7 @@ def check(
             return record, 2
         except (ValueError, KeyError, TypeError) as exc:
             reason = f"{type(exc).__name__}: {exc}"
-    return _rejection(native, strict, reason, MODE), 1
+    return _rejection(native, strict, reason, modes(native)[0]), 1
 
 
 def _rejection(

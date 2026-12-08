@@ -210,3 +210,18 @@ def test_loss_mode_rejections(tmp_path, mutate):
     assert rc == 1
     assert record["schema"] == "kimi-k31.comparison-rejection.v1"
     assert record["checker_mode"] == b200.LOSS_MODE
+
+
+def test_scope_mode_is_labelled_with_the_cells_gpu():
+    native, strict = b200_pair()
+    for run in (native, strict):
+        run["match"]["topology"].update(gpu="H100", gpus_per_node=4)
+        run["match"]["topology"]["actor"].update(tp=4, ep=4)
+        run["match"]["topology"]["rollout"].update(tp=4)
+    report = b200.compare(native, strict)
+    assert report["schema"] == "kimi-k31.comparison-check.v1"
+    assert report["checker_mode"] == "h100-reduced-fixture-scope-substituted"
+    assert "H100 reduced-fixture cell" in report["acceptance"]
+    assert b200.modes(native)[1] == "h100-reduced-fixture-scope-and-loss-substituted"
+    # a B200 cell keeps the published labels
+    assert b200.modes(b200_pair()[0]) == (b200.MODE, b200.LOSS_MODE)

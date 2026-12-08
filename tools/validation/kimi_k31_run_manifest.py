@@ -98,7 +98,8 @@ def workload_and_sampling(
     tp, ep = int(d["tensor_parallel_size"]), int(d["expert_parallel_size"])
     pp, cp = int(d["pipeline_parallel_size"]), int(d["context_parallel_size"])
     topology = {
-        "gpu": "B200",
+        # launch.json before the --hardware option carries no "hardware": those runs were B200
+        "gpu": str(launch.get("hardware", "B200")),
         "nodes": int(launch["num_nodes"]),
         "gpus_per_node": int(d["num_gpus"]) // int(launch["num_nodes"]),
         "actor": {
