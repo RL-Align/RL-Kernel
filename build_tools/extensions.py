@@ -251,6 +251,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
             cuda_sources.append("csrc/cuda/ablation/k31_parallel_batch_ablation.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_cp_dsa_indices.cu")
+            cuda_sources.append("csrc/cuda/integration/k31_miles_mode_switch.cu")
+            cuda_sources.append("csrc/cuda/integration/k31_miles_weight_sync_audit.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
@@ -289,6 +291,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/k31_moe_combine.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
+            # Kimi-K3.1 KDA q/k/v short convolution (k31-kda-short-conv-v1, RFC #924 item 27).
+            cuda_sources.append("csrc/cuda/linear_attn/k31_kda_short_conv.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
