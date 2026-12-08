@@ -64,12 +64,16 @@ def test_merger_freeze_policy_explicit() -> None:
 def test_tower_freeze_policy_freezes_vit_and_merger() -> None:
     tower = Qwen4VisionTower(depth=1, frozen=True)
     assert tower.frozen_policy is True
+    assert tower.training is False
     assert tower.vit.frozen_policy is True
+    assert tower.vit.training is False
     assert tower.merger.frozen_policy is True
+    assert tower.merger.training is False
     assert all(not p.requires_grad for p in tower.parameters())
 
     tower.apply_freeze_policy(False)
     assert tower.frozen_policy is False
+    assert tower.training is True
     assert tower.vit.frozen_policy is False
     assert tower.merger.frozen_policy is False
     assert all(p.requires_grad for p in tower.parameters())
@@ -80,14 +84,20 @@ def test_tower_component_freeze_independent() -> None:
     tower = Qwen4VisionTower(depth=1, frozen=True)
     tower.apply_freeze_policy(vit_frozen=True, merger_frozen=False)
     assert tower.vit.frozen_policy is True
+    assert tower.vit.training is False
     assert tower.merger.frozen_policy is False
+    assert tower.merger.training is True
     assert tower.frozen_policy is False  # not jointly frozen
+    assert tower.training is True  # parent trainable if any component is
     assert all(not p.requires_grad for p in tower.vit.parameters())
     assert all(p.requires_grad for p in tower.merger.parameters())
 
     tower.apply_freeze_policy(vit_frozen=False, merger_frozen=True)
     assert tower.vit.frozen_policy is False
+    assert tower.vit.training is True
     assert tower.merger.frozen_policy is True
+    assert tower.merger.training is False
+    assert tower.training is True
     assert all(p.requires_grad for p in tower.vit.parameters())
     assert all(not p.requires_grad for p in tower.merger.parameters())
 
