@@ -256,6 +256,7 @@ the image.
 | Run | Source | Fixture | Unit tests in the image |
 | --- | --- | --- | --- |
 | TP2 | `c5f035b7a`, `ARITH=v3` | 4 layers: dense KDA, two MoE KDA, one MoE DSA | 94 passed |
+| TP2 | `84b313ca8` (fewer seam kernels, below) | 4 layers | 99 passed; G0-G8 pass, G3 40,632 calls, 0 mismatched |
 | TP2 | `cd1bbb5db` (`c5f035b7a` without the WS2 staging fix below) | 4 layers | 94 passed |
 | TP4, H100 stand-in | `cd1bbb5db`; a ballast leaves 78.5 GiB free per GPU, `SGLANG_K3_AR_FUSION=0` | 4 layers | 94 passed |
 | TP2, repro | `93802590e` with the KDA conv seam before `39c41ab7a` | 4 layers | 93 passed; the pad-row regression test fails |
@@ -297,6 +298,10 @@ captured size. SGLang gives each pad row the slot `-1`, which its own KDA kernel
   row overwrote the request's conv state.
 * `39c41ab7a` reads row 0 (SGLang's reserved dummy slot) for pad rows and writes
   nothing back. The recurrent kernel already skipped `slot < 0`.
+* `84b313ca8` lets pad rows also write their new state to row 0. SGLang reserves that
+  row as the dummy write target for padded tokens and hands out slots `1 .. size`, so
+  this saves the copy of row 0's old bytes and still never touches a live slot. G8
+  passes at that commit.
 * Before the fix, strict graph diverges on one survivor by one ulp at each shrink
   position. Native, passthrough and strict eager stay equal, because they have no pad
   rows or skip them.
@@ -357,6 +362,39 @@ bitwise as before. A/B at that commit, arms in the order native, strict, strict 
   gather / copy and the AttnRes bank copy are the visible ones in the trace.
 * The first native arm is low on both measures. Its node was shared, so read the
   second native row.
+
+**Fewer seam kernels (`84b313ca8`).** A decode CUDA graph of the strict model had
+about 396 kernels per step against native's 193. Most of the extra ones are a few
+microseconds each, so they cost GPU time, and a larger graph also takes longer to
+launch. Strict decode traces show GPU idle gaps of 10.1 ms per 12 steps (native:
+3.8 ms), 4.3 ms of them while `cudaGraphLaunch` runs. Seam-side cuts in this commit,
+all bitwise-neutral (the operators and their inputs are unchanged):
+* the dispatch ledger tallies a forward's calls on the host and adds them with one
+  `add_` at the end of the forward, instead of one `index_add_` per seam call (about
+  40 per step at 4 layers);
+* the KDA conv decode seam runs four kernels instead of about twelve: one gather, the
+  op in place, one scatter, the pad mapping;
+* the KDA decode seam makes its int64 slot copy only for a capture.
+
+Kernels per 12 decode steps: 4,752 before, 4,008 after (native 2,316). Same A/B as above
+at `84b313ca8`:
+
+| Arm | Decode tok/s | Rollout 16 x 128 at temperature 1 (s) |
+| --- | ---: | ---: |
+| native | 2,731 | 1.063 / 0.729 / 0.722 |
+| strict | 2,397 | 0.849 / 0.846 / 0.841 |
+| strict without `logp` | 2,437 | 0.813 / 0.812 / 0.815 |
+
+Strict rollout is about 1.17x native (1.19x before; the native arm's first round, 1.063 s,
+is left out), decode 1.14x (1.16x). What remains
+is not seam glue but operator-level work:
+* the all-reduce + RMSNorm fusion that strict mode turns off (an unfused all-reduce,
+  residual add and norm per read);
+* the strict router top-k kernel, about 1.1 ms against SGLang's 0.14 ms per 12 steps;
+* the per-call FP32 copies of the AttnRes score weights and the router gate weight.
+  A cached copy would miss SGLang's weight updates that bypass `load_weights`
+  (`direct` and custom loaders, peer writes);
+* the KDA operator's contiguous copies of SGLang's strided q / k / v / g views.
 
 The gate runs' own throughput rows, 16 x 128 after one untimed round, at
 `cd1bbb5db` / `c5f035b7a`:
