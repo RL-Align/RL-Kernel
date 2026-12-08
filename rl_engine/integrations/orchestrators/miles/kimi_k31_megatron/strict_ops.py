@@ -302,7 +302,7 @@ class _GoldenRMSNormGated(torch.autograd.Function):
 
 
 def make_rms_norm_gated(
-    backend: str, readback: Readback, dw_tile_rows: int = 0
+    backend: str, readback: Readback, dw_tile_rows: int | None = None
 ) -> Callable[..., torch.Tensor]:
     """fla ``rms_norm_gated(x, g, weight, bias, activation, residual, prenorm,
     residual_in_fp32, eps)`` as Miles' ``LinearAttention.forward`` calls it for the KDA output
@@ -312,9 +312,15 @@ def make_rms_norm_gated(
     tile tree (``dw_tile_rows=256``, ``ARITH`` v3, ``rmsnorm-gated-sigmoid-cuda-v2``): FP32
     ascending fold inside each 256-row tile anchored at row 0, pairwise tree over the tiles.
     Either way the reduction is a function of the packed row sequence only, never of the
-    batch layout or the launch grid. Bias, residual, prenorm and any gate other than sigmoid
-    (Kimi's) raise.
+    batch layout or the launch grid. ``dw_tile_rows=None`` takes the default contract's value
+    (``ARITH`` v3: the tile tree); the left fold needs an explicit ``0`` (or ``ARITH=v2``
+    through the binding). Bias, residual, prenorm and any gate other than sigmoid (Kimi's)
+    raise.
     """
+    if dw_tile_rows is None:
+        dw_tile_rows = env_contract.ARITH_PARAMS[env_contract.DEFAULT_ARITH][
+            "kda_norm_dw_tile_rows"
+        ]
     tile_rows = int(dw_tile_rows)
     if backend == "cuda":
         if tile_rows not in env_contract.KDA_NORM_CUDA_PROFILES:
@@ -366,6 +372,8 @@ def make_rms_norm_gated(
         return y
 
     rms_norm_gated._rlk_strict = backend  # type: ignore[attr-defined]
+    rms_norm_gated._rlk_profile = profile  # type: ignore[attr-defined]
+    rms_norm_gated._rlk_dw_tile_rows = tile_rows  # type: ignore[attr-defined]
     return rms_norm_gated
 
 

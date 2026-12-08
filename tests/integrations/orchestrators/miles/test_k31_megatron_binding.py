@@ -100,6 +100,13 @@ def test_binding_passes_the_contract_dw_tile_rows(monkeypatch, fresh_state, vers
 
 def test_cuda_gated_norm_profile_follows_the_tile_rows():
     rb = readback.Readback("trainer", mode="strict", backends=env.backend_names({}), out_dir=None)
+    # the op's default is the default contract (v3, tile tree); the left fold only when asked
+    default = strict_ops.make_rms_norm_gated("cuda", rb)
+    assert default._rlk_dw_tile_rows == env.ARITH_PARAMS[env.DEFAULT_ARITH]["kda_norm_dw_tile_rows"]
+    assert default._rlk_profile == env.profile_id("kda_norm", "cuda", env.DEFAULT_ARITH)
+    assert default._rlk_profile == env.profile_id("kda_norm", "cuda", "v3")
+    fold = strict_ops.make_rms_norm_gated("cuda", rb, dw_tile_rows=0)
+    assert fold._rlk_profile == env.profile_id("kda_norm", "cuda", "v2")
     with pytest.raises(strict_ops.StrictBindingError, match="no profile"):
         strict_ops.make_rms_norm_gated("cuda", rb, dw_tile_rows=128)
 
