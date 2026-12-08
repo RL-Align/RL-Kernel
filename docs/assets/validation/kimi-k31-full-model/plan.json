@@ -1,0 +1,968 @@
+{
+ "cells": [
+  {
+   "cell_id": "k31_full93__tp1_pp1_cp1_ep1__contiguous__n2",
+   "code": "",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp1_cp1_ep1",
+   "mode": "streamed_reference",
+   "nodes": 2,
+   "per_rank_gib": [
+    1471.2
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp2_cp1_ep1_sp8__contiguous__n2",
+   "code": "sp_with_routed_experts_not_composed",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 8,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp2_cp1_ep1_sp8",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [],
+   "placement": "contiguous",
+   "reason": "item 37's SP cells run item 35's chain without the routed-expert term; the full model has routed experts in 92 of 93 layers",
+   "stages": [],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp1_cp1_ep1_sp8__round_robin_nodes__n2",
+   "code": "sp_with_routed_experts_not_composed",
+   "dp": 2,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 8,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp1_cp1_ep1_sp8",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [],
+   "placement": "round_robin_nodes",
+   "reason": "item 37's SP cells run item 35's chain without the routed-expert term; the full model has routed experts in 92 of 93 layers",
+   "stages": [],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp4_pp2_cp1_ep1_sp4__round_robin_nodes__n2",
+   "code": "sp_with_routed_experts_not_composed",
+   "dp": 2,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 4,
+    "tp": 4
+   },
+   "layout_name": "tp4_pp2_cp1_ep1_sp4",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [],
+   "placement": "round_robin_nodes",
+   "reason": "item 37's SP cells run item 35's chain without the routed-expert term; the full model has routed experts in 92 of 93 layers",
+   "stages": [],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp2_cp1_ep1_sp8__node_reversed__n2",
+   "code": "sp_with_routed_experts_not_composed",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 8,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp2_cp1_ep1_sp8",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [],
+   "placement": "node_reversed",
+   "reason": "item 37's SP cells run item 35's chain without the routed-expert term; the full model has routed experts in 92 of 93 layers",
+   "stages": [],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp1_cp1_ep1__contiguous__n2",
+   "code": "exceeds_hbm",
+   "dp": 2,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp1_cp1_ep1",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [
+    1385.9
+   ],
+   "placement": "contiguous",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp1_cp1_ep1__round_robin_nodes__n2",
+   "code": "exceeds_hbm",
+   "dp": 2,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp1_cp1_ep1",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [
+    1385.9
+   ],
+   "placement": "round_robin_nodes",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp4_pp1_cp1_ep1__round_robin_nodes__n2",
+   "code": "exceeds_hbm",
+   "dp": 4,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 4
+   },
+   "layout_name": "tp4_pp1_cp1_ep1",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [
+    1398.1
+   ],
+   "placement": "round_robin_nodes",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp2_cp1_ep8__contiguous__n2",
+   "code": "",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 8,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp2_cp1_ep8",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    113.1,
+    107.4
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp1_pp2_cp1_ep8__contiguous__n2",
+   "code": "",
+   "dp": 8,
+   "layout": {
+    "cp": 1,
+    "ep": 8,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp2_cp1_ep8",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    154.7,
+    151.2
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp1_pp1_cp2_ep16__contiguous__n2",
+   "code": "exceeds_hbm",
+   "dp": 8,
+   "layout": {
+    "cp": 2,
+    "ep": 16,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp1_cp2_ep16",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [
+    203.8
+   ],
+   "placement": "contiguous",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp2_pp1_cp8_ep1__contiguous__n2",
+   "code": "exceeds_hbm",
+   "dp": 1,
+   "layout": {
+    "cp": 8,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 2
+   },
+   "layout_name": "tp2_pp1_cp8_ep1",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [
+    1417.5
+   ],
+   "placement": "contiguous",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp1_pp1_cp8_ep1__round_robin_nodes__n2",
+   "code": "exceeds_hbm",
+   "dp": 2,
+   "layout": {
+    "cp": 8,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp1_cp8_ep1",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [
+    1464.2
+   ],
+   "placement": "round_robin_nodes",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp1_pp1_cp1_ep16__contiguous__n2",
+   "code": "exceeds_hbm",
+   "dp": 16,
+   "layout": {
+    "cp": 1,
+    "ep": 16,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp1_cp1_ep16",
+   "mode": "rejected",
+   "nodes": 2,
+   "per_rank_gib": [
+    207.8
+   ],
+   "placement": "contiguous",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp2_pp1_cp1_ep16__contiguous__n2",
+   "code": "",
+   "dp": 8,
+   "layout": {
+    "cp": 1,
+    "ep": 16,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 2
+   },
+   "layout_name": "tp2_pp1_cp1_ep16",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    159.0
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp4_pp1_cp2_ep16__contiguous__n2",
+   "code": "",
+   "dp": 2,
+   "layout": {
+    "cp": 2,
+    "ep": 16,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 4
+   },
+   "layout_name": "tp4_pp1_cp2_ep16",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    132.4
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp2_pp2_cp2_ep8__contiguous__n2",
+   "code": "",
+   "dp": 2,
+   "layout": {
+    "cp": 2,
+    "ep": 8,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 2
+   },
+   "layout_name": "tp2_pp2_cp2_ep8",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    129.3,
+    123.3
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp2_cp1_ep8__node_reversed__n2",
+   "code": "",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 8,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp2_cp1_ep8",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    113.1,
+    107.4
+   ],
+   "placement": "node_reversed",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp2_pp2_cp2_ep8__shuffled__n2",
+   "code": "",
+   "dp": 2,
+   "layout": {
+    "cp": 2,
+    "ep": 8,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 2
+   },
+   "layout_name": "tp2_pp2_cp2_ep8",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    129.3,
+    123.3
+   ],
+   "placement": "shuffled",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp2_pp2_cp2_ep8__round_robin_nodes__n2",
+   "code": "",
+   "dp": 2,
+   "layout": {
+    "cp": 2,
+    "ep": 8,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 2
+   },
+   "layout_name": "tp2_pp2_cp2_ep8",
+   "mode": "resident",
+   "nodes": 2,
+   "per_rank_gib": [
+    129.3,
+    123.3
+   ],
+   "placement": "round_robin_nodes",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 16
+  },
+  {
+   "cell_id": "k31_full93__tp1_pp1_cp1_ep1__contiguous__n4",
+   "code": "",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp1_cp1_ep1",
+   "mode": "streamed_reference",
+   "nodes": 4,
+   "per_rank_gib": [
+    1471.2
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp4_cp1_ep1_sp8__contiguous__n4",
+   "code": "sp_with_routed_experts_not_composed",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 4,
+    "pp_policy": "auto",
+    "sp": 8,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp4_cp1_ep1_sp8",
+   "mode": "rejected",
+   "nodes": 4,
+   "per_rank_gib": [],
+   "placement": "contiguous",
+   "reason": "item 37's SP cells run item 35's chain without the routed-expert term; the full model has routed experts in 92 of 93 layers",
+   "stages": [],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp2_cp1_ep1_sp8__round_robin_nodes__n4",
+   "code": "sp_with_routed_experts_not_composed",
+   "dp": 2,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 8,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp2_cp1_ep1_sp8",
+   "mode": "rejected",
+   "nodes": 4,
+   "per_rank_gib": [],
+   "placement": "round_robin_nodes",
+   "reason": "item 37's SP cells run item 35's chain without the routed-expert term; the full model has routed experts in 92 of 93 layers",
+   "stages": [],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp4_pp4_cp1_ep1_sp4__shuffled__n4",
+   "code": "sp_with_routed_experts_not_composed",
+   "dp": 2,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 4,
+    "pp_policy": "auto",
+    "sp": 4,
+    "tp": 4
+   },
+   "layout_name": "tp4_pp4_cp1_ep1_sp4",
+   "mode": "rejected",
+   "nodes": 4,
+   "per_rank_gib": [],
+   "placement": "shuffled",
+   "reason": "item 37's SP cells run item 35's chain without the routed-expert term; the full model has routed experts in 92 of 93 layers",
+   "stages": [],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp1_pp1_cp1_ep32__contiguous__n4",
+   "code": "",
+   "dp": 32,
+   "layout": {
+    "cp": 1,
+    "ep": 32,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp1_cp1_ep32",
+   "mode": "resident",
+   "nodes": 4,
+   "per_rank_gib": [
+    164.0
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp2_pp1_cp4_ep32__contiguous__n4",
+   "code": "",
+   "dp": 4,
+   "layout": {
+    "cp": 4,
+    "ep": 32,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 2
+   },
+   "layout_name": "tp2_pp1_cp4_ep32",
+   "mode": "resident",
+   "nodes": 4,
+   "per_rank_gib": [
+    111.0
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp4_cp1_ep8__contiguous__n4",
+   "code": "",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 8,
+    "pp": 4,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp4_cp1_ep8",
+   "mode": "resident",
+   "nodes": 4,
+   "per_rank_gib": [
+    63.4,
+    63.1,
+    63.1,
+    57.7
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     24
+    ],
+    [
+     24,
+     48
+    ],
+    [
+     48,
+     72
+    ],
+    [
+     72,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp4_pp2_cp2_ep16__contiguous__n4",
+   "code": "",
+   "dp": 2,
+   "layout": {
+    "cp": 2,
+    "ep": 16,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 4
+   },
+   "layout_name": "tp4_pp2_cp2_ep16",
+   "mode": "resident",
+   "nodes": 4,
+   "per_rank_gib": [
+    73.9,
+    69.7
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp2_cp2_ep16__contiguous__n4",
+   "code": "",
+   "dp": 1,
+   "layout": {
+    "cp": 2,
+    "ep": 16,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp2_cp2_ep16",
+   "mode": "resident",
+   "nodes": 4,
+   "per_rank_gib": [
+    68.0,
+    63.8
+   ],
+   "placement": "contiguous",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp1_cp1_ep1__round_robin_nodes__n4",
+   "code": "exceeds_hbm",
+   "dp": 4,
+   "layout": {
+    "cp": 1,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp1_cp1_ep1",
+   "mode": "rejected",
+   "nodes": 4,
+   "per_rank_gib": [
+    1385.9
+   ],
+   "placement": "round_robin_nodes",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp1_pp1_cp8_ep1__round_robin_nodes__n4",
+   "code": "exceeds_hbm",
+   "dp": 4,
+   "layout": {
+    "cp": 8,
+    "ep": 1,
+    "pp": 1,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 1
+   },
+   "layout_name": "tp1_pp1_cp8_ep1",
+   "mode": "rejected",
+   "nodes": 4,
+   "per_rank_gib": [
+    1464.2
+   ],
+   "placement": "round_robin_nodes",
+   "reason": "the rank's resident share (weights, dequant scratch, activations, reserve) is larger than HBM; routed experts shard only over EP, so EP1 layouts cannot hold the 1.45 TB expert bank; streaming it per forward on every rank is not run",
+   "stages": [
+    [
+     0,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp8_pp4_cp1_ep8__node_reversed__n4",
+   "code": "",
+   "dp": 1,
+   "layout": {
+    "cp": 1,
+    "ep": 8,
+    "pp": 4,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 8
+   },
+   "layout_name": "tp8_pp4_cp1_ep8",
+   "mode": "resident",
+   "nodes": 4,
+   "per_rank_gib": [
+    63.4,
+    63.1,
+    63.1,
+    57.7
+   ],
+   "placement": "node_reversed",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     24
+    ],
+    [
+     24,
+     48
+    ],
+    [
+     48,
+     72
+    ],
+    [
+     72,
+     93
+    ]
+   ],
+   "world": 32
+  },
+  {
+   "cell_id": "k31_full93__tp4_pp2_cp2_ep16__shuffled__n4",
+   "code": "",
+   "dp": 2,
+   "layout": {
+    "cp": 2,
+    "ep": 16,
+    "pp": 2,
+    "pp_policy": "auto",
+    "sp": 1,
+    "tp": 4
+   },
+   "layout_name": "tp4_pp2_cp2_ep16",
+   "mode": "resident",
+   "nodes": 4,
+   "per_rank_gib": [
+    73.9,
+    69.7
+   ],
+   "placement": "shuffled",
+   "reason": "",
+   "stages": [
+    [
+     0,
+     48
+    ],
+    [
+     48,
+     93
+    ]
+   ],
+   "world": 32
+  }
+ ],
+ "checkpoint": {
+  "repo": "moonshotai/Kimi-K3.1-Pro",
+  "revision": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16"
+ },
+ "dequant_chunk_experts": 64,
+ "hbm_gib": 178.4,
+ "routed_expert_bytes": 1446456066048,
+ "schema": "rlkernel.k31.full_model_cells.v1",
+ "sm90_only_kernels": [
+  "dsa_strict_956_957",
+  "mxfp4_expert_p5_sm90",
+  "det_gemm_sm90a"
+ ],
+ "text_bytes": 1560322630656
+}

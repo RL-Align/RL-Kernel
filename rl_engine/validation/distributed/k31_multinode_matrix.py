@@ -97,6 +97,8 @@ FIXTURES: dict[str, dict[str, Any]] = {
     "reduced_4layer_moe": {"base": "reduced_4layer", "routed_ffn": 64},
     "reduced_13layer_moe": {"base": "reduced_13layer", "routed_ffn": 64},
     "reduced_4layer": {"base": "reduced_4layer", "routed_ffn": 0},
+    # Item 38: the released checkpoint (all 93 layers, real experts, real tokens).
+    "k31_full93_ckpt": {"base": "k31_full93", "routed_ffn": 3072, "checkpoint": True},
 }
 
 #: Item 37 comm-order vocabulary: #977's strict set plus the two orders the
@@ -320,6 +322,7 @@ def fixture_spec(fixture: str) -> dict[str, Any]:
     base = tpm.FIXTURES[spec["base"]]
     spec.update(num_layers=base["num_layers"], seqlens=tuple(base["seqlens"]))
     spec["reduced"] = bool(base.get("reduced"))
+    spec["checkpoint"] = bool(spec.get("checkpoint"))
     return spec
 
 
@@ -336,7 +339,11 @@ def set_routed_ffn(ffn: int) -> list[str]:
         raise MeshError("bad_routed_ffn", f"routed FFN must be positive, got {ffn}")
     changed = []
     for name, spec in FIXTURES.items():
-        if spec["routed_ffn"] and not tpm.FIXTURES[spec["base"]].get("reduced"):
+        if (
+            spec["routed_ffn"]
+            and not tpm.FIXTURES[spec["base"]].get("reduced")
+            and not spec.get("checkpoint")  # real expert width, never overridden
+        ):
             spec["routed_ffn"] = ffn
             changed.append(name)
     return changed
@@ -785,6 +792,8 @@ class ChainCtx:
     routed_ffn: int
     base_seed: int
     provenance: dict[str, Any] = field(default_factory=dict)
+    #: Item 38: weights come from the released checkpoint (real K3.1 structure).
+    ckpt: Any = None
 
     @property
     def tp(self) -> LayoutTPContext:
@@ -800,6 +809,7 @@ def _row_parallel(c: ChainCtx, x_local, name: str, out_rows: int, k_full: int, l
         and name.endswith(fault.weight)
         and fault.logical_rank == c.mesh.coords.logical
     ):
+        weight = weight.clone()  # a checkpoint bank caches its slices: never flip in place
         tpm._flip_one_bit_(weight)
     c.rec.weight(layer, f"{name}.weight_t", weight)
     partial = tpm.canonical_row_parallel_gemm(x_local, weight, lambda a, b: tpm._gemm(a, b, c.tp))
@@ -864,8 +874,12 @@ def _kda_layer(c: ChainCtx, x, layer: int) -> torch.Tensor:
         else:
             o = _kda_relay(c, args, a_log, dt_bias, contract, layer)
     rec.sharded(layer, "kda.recurrence", o.reshape(n, -1))
-    g_a = tpm._gemm(x, bank.full(f"{p}.g_a_proj", g.kda_gate_rank, g.hidden), tp)
-    gate = tpm._gemm(g_a, bank.rows(f"{p}.g_b_proj", width, g.kda_gate_rank, tp, unit=hd), tp)
+    if c.ckpt is not None:
+        # Released checkpoint: full-rank output gate (``use_full_rank_gate``).
+        gate = proj("g_proj")
+    else:
+        g_a = tpm._gemm(x, bank.full(f"{p}.g_a_proj", g.kda_gate_rank, g.hidden), tp)
+        gate = tpm._gemm(g_a, bank.rows(f"{p}.g_b_proj", width, g.kda_gate_rank, tp, unit=hd), tp)
     o_norm = tpm._rmsnorm(
         o.reshape(-1, hd).contiguous(),
         bank.vector(f"{p}.o_norm", hd, offset=1.0, scale=0.1),
@@ -1105,10 +1119,13 @@ def _routed(c: ChainCtx, x_local: torch.Tensor, ids16, w16, layer: int) -> torch
     ep, ep_rank = mesh.layout.ep, mesh.coords.ep
     own = K31ExpertOwnership.contiguous(ep)
     lo, hi = own.local_range(ep_rank)
-    experts = EXPERT_BANK.experts(
-        latent=lat_w, ffn=c.routed_ffn, seed=routed_seed(c.base_seed), lo=lo, hi=hi,
-        device=x_local.device,
-    )  # fmt: skip
+    if c.ckpt is not None:
+        experts = c.ckpt.experts(layer, lo, hi)
+    else:
+        experts = EXPERT_BANK.experts(
+            latent=lat_w, ffn=c.routed_ffn, seed=routed_seed(c.base_seed), lo=lo, hi=hi,
+            device=x_local.device,
+        )  # fmt: skip
     dispatcher = K31EPDispatcher(own, ep_rank, mesh.ep_group if ep > 1 else None)
     xs = x_local[sl].contiguous()
     x_lat = dense_rows_matmul(xs, down)
@@ -1120,6 +1137,11 @@ def _routed(c: ChainCtx, x_local: torch.Tensor, ids16, w16, layer: int) -> torch
     ar = torch.arange(per, device=x_local.device)
     inv = ar[:, None] * TOP_K + torch.arange(TOP_K, device=x_local.device)
     lat = k31_moe_combine_cuda(y_pairs, inv, torch.bfloat16) if per else x_lat.new_empty(0, lat_w)
+    if c.ckpt is not None:
+        # latent_moe_use_norm: RMSNorm on the combined latent before the up projection.
+        lat = tpm._rmsnorm(
+            lat, c.bank.vector(f"{p}.routed_expert_norm", lat_w, offset=1.0, scale=0.1), g.rms_eps
+        ) if per else lat  # fmt: skip
     out = dense_rows_matmul(lat, up)
     own_map = ep_token_ownership_map(ids16[sl].contiguous(), NUM_ROUTED_EXPERTS, ep)
     if own_map.rank_counts.cpu().tolist() != list(ex.send_splits):
@@ -1252,13 +1274,23 @@ def run_layout_chain(
     from rl_engine.ops.norm.attn_res import attn_res_mix
 
     spec = fixture_spec(fixture)
-    geometry, plan, cu, x_full, targets_full = tpm.fixture_inputs(spec["base"], base_seed)
+    ckpt = None
+    if spec["checkpoint"]:
+        from rl_engine.validation.distributed import k31_full_model as fm
+
+        ckpt = fm.rank_state(mesh)
+        geometry, plan, cu, x_full, targets_full = fm.fixture_inputs(
+            spec["base"], base_seed, ckpt, first_stage=mesh.coords.pp == 0
+        )
+        bank: Any = ckpt.bank
+    else:
+        geometry, plan, cu, x_full, targets_full = tpm.fixture_inputs(spec["base"], base_seed)
+        bank = tpm.WeightBank(base_seed)
     geometry.validate_tp(mesh.layout.tp)
-    dev = x_full.device
+    dev = targets_full.device
     cp = build_cp_state(cu, mesh.layout.cp, mesh.coords.cp, mesh.cp_group, mesh.cp_ranks, dev)
-    bank = tpm.WeightBank(base_seed)
     rec = LayoutRecorder(mesh.tp, cp, enabled=record)
-    c = ChainCtx(mesh, cp, geometry, bank, rec, spec["routed_ffn"], base_seed)
+    c = ChainCtx(mesh, cp, geometry, bank, rec, spec["routed_ffn"], base_seed, ckpt=ckpt)
     contract = AttnResContract(hidden=geometry.hidden, eps=geometry.rms_eps)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
