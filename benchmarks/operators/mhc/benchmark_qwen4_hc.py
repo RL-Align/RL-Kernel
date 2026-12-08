@@ -20,29 +20,30 @@ TRIALS = 31
 
 
 def _median_us(variants, stream):
-    graphs = {}
-    for name, run in variants.items():
-        run()
-        stream.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            for _ in range(CALLS_PER_REPLAY):
-                run()
-        graphs[name] = graph
+    with torch.cuda.stream(stream):
+        graphs = {}
+        for name, run in variants.items():
+            run()
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                for _ in range(CALLS_PER_REPLAY):
+                    run()
+            graphs[name] = graph
 
-    names = tuple(graphs)
-    events = {name: [torch.cuda.Event(enable_timing=True) for _ in range(2)] for name in names}
-    samples = {name: [] for name in names}
-    for trial in range(TRIALS):
-        shift = trial % len(names)
-        for name in names[shift:] + names[:shift]:
-            start, end = events[name]
-            start.record()
-            graphs[name].replay()
-            end.record()
-        stream.synchronize()
-        for name, (start, end) in events.items():
-            samples[name].append(start.elapsed_time(end) * 1000 / CALLS_PER_REPLAY)
+        names = tuple(graphs)
+        events = {name: [torch.cuda.Event(enable_timing=True) for _ in range(2)] for name in names}
+        samples = {name: [] for name in names}
+        for trial in range(TRIALS):
+            shift = trial % len(names)
+            for name in names[shift:] + names[:shift]:
+                start, end = events[name]
+                start.record()
+                graphs[name].replay()
+                end.record()
+            stream.synchronize()
+            for name, (start, end) in events.items():
+                samples[name].append(start.elapsed_time(end) * 1000 / CALLS_PER_REPLAY)
     return {name: round(median(times), 3) for name, times in samples.items()}
 
 
@@ -96,17 +97,13 @@ def main():
                 forward = _median_us(mix, stream)
                 write_forward = _median_us(write, stream)
             backward = _median_us({n: _backward(run, inputs) for n, run in mix.items()}, stream)
-            print(
-                json.dumps(
-                    {
-                        "tokens": tokens,
-                        "mix_forward_us": forward,
-                        "mix_backward_us": backward,
-                        "write_back_forward_us": write_forward,
-                    }
-                ),
-                flush=True,
-            )
+            result = {
+                "tokens": tokens,
+                "mix_forward_us": forward,
+                "mix_backward_us": backward,
+                "write_back_forward_us": write_forward,
+            }
+            print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
