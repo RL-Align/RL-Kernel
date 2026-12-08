@@ -179,6 +179,82 @@ def test_the_bindings_name_the_grid(strict):
     assert "run_tp_block_rows" in canonical.bindings["block.o_proj"]["grid"]
 
 
+def _with_timesteps(inputs, unique):
+    return hs.StepInputs(
+        inputs.image_rows,
+        inputs.prompt_embeds,
+        inputs.layout,
+        unique,
+        inputs.timestep_indices,
+        inputs.step,
+    )
+
+
+@CUDA
+def test_the_adaln_memo_changes_no_byte(strict):
+    """A hit hands the blocks the tables a miss computed: the bytes of blocks that compute them."""
+    plain = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    plain.adaln_memo.tables = lambda inputs, temb: None  # every block computes its own table
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    calls = [(task, step) for task in ("t2i", "edit") for step in (0, 3, 0)]
+    for task, step in calls:
+        inputs = _inputs(task, step=step)
+        assert torch.equal(model(inputs), plain(inputs)), (task, step)
+    memo = model.readback()["adaln_memo"]
+    assert memo["bypassed"] == 0 and memo["hits"] >= 2
+    assert memo["hits"] + memo["misses"] == len(calls) and memo["entries"] == memo["misses"]
+    assert plain.adaln_memo.readback()["entries"] == 0
+
+
+@CUDA
+@pytest.mark.parametrize(
+    "name", ["transformer_blocks.1.adaln_proj.linear.bias", "time_embedder.linear_2.bias"]
+)
+def test_the_adaln_memo_misses_after_a_weight_update(strict, name):
+    weights = dict(strict.weights)
+    weights[name] = weights[name].clone()
+    mine = _strict(weights)
+    model = hp.ParallelImageTransformer(mine, hp.canonical_grid())
+    inputs = _inputs("t2i")
+    before = model(inputs)
+    assert torch.equal(model(inputs), before)
+    with torch.no_grad():
+        weights[name].add_(0.25)  # in place: the tensor's version moves
+    after = model(inputs)
+    assert not torch.equal(after, before)
+    assert torch.equal(after, hp.ParallelImageTransformer(mine, hp.canonical_grid())(inputs))
+    assert model.adaln_memo.readback() == {"entries": 1, "hits": 1, "misses": 2, "bypassed": 0}
+
+
+@CUDA
+def test_the_adaln_memo_is_bounded_and_keeps_out_of_gradients_and_tp(strict):
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid())
+    inputs = _inputs("t2i")
+
+    # distinct timestep sets inside [0, 1]: the step's own values, scaled down a little
+    def shifted(i):
+        return _with_timesteps(inputs, inputs.unique_timesteps * (1.0 - 0.01 * (i + 1)))
+
+    for i in range(hp.ADALN_MEMO_ENTRIES + 3):
+        model(shifted(i))
+    memo = model.adaln_memo.readback()
+    assert memo["entries"] == hp.ADALN_MEMO_ENTRIES and memo["misses"] == memo["entries"] + 3
+    # the oldest sets were dropped, the newest are held
+    model(shifted(hp.ADALN_MEMO_ENTRIES + 2))
+    assert model.adaln_memo.readback()["hits"] == 1
+    model(inputs)
+    assert model.adaln_memo.readback()["misses"] == memo["misses"] + 1
+
+    temb = strict.stream(inputs).temb
+    fresh = hp._AdaLNMemo(strict, hp.canonical_grid())
+    assert fresh.tables(inputs, temb.detach().clone().requires_grad_()) is None  # a gradient
+    with torch.no_grad():
+        assert len(fresh.tables(inputs, temb)) == BLOCKS
+    tp2 = hp._AdaLNMemo(strict, h3_tp.Grid(2, 1, 0, 0, attention="h3_full"))
+    assert tp2.tables(inputs, temb) is None  # the tp>1 table is a collective
+    assert fresh.readback()["bypassed"] == 1 and tp2.readback()["bypassed"] == 1
+
+
 # --- grids on NCCL ranks -----------------------------------------------------------------------
 
 

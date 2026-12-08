@@ -41,10 +41,18 @@ products whose operands are both BF16: ``"ieee"`` (the default, ``h3-parallel-lo
 so a grid is compared with the canonical grid of the same ``lora_gemm`` (``canonical_grid``), and
 an actor's ``old_log_prob`` and update must run the same one. A call without a LoRA does not
 depend on it.
+
+**AdaLN tables.** A block's AdaLN table depends only on the timesteps and on frozen weights (the
+time embedder and the block's ``adaln_proj.linear``), and every sample and every call of one
+denoising step shares them. On a grid with one TP rank the transformer keeps the 50 tables of
+the last few timestep sets (:class:`_AdaLNMemo`) and hands them to the blocks: the same tensors
+a block would compute, so no byte changes.
 """
 
 from __future__ import annotations
 
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -56,6 +64,7 @@ from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
 from rl_engine.models.minimax_h3_image import output_gather as og
 from rl_engine.models.minimax_h3_image import pdd_head as ph
+from rl_engine.validation.models import h3_block as hb
 from rl_engine.validation.models import h3_image_geometry as geo
 from rl_engine.validation.models import h3_image_step as hs
 from rl_engine.validation.models import h3_parallel_model as pm
@@ -90,6 +99,80 @@ class GridTraining:
     train_blocks: frozenset[int] = field(default_factory=frozenset)
     grad_sink: Callable[[int, str, torch.Tensor], None] | None = None
     checkpoint_blocks: bool = False
+
+
+TIME_EMBEDDER = tuple(
+    f"time_embedder.linear_{i}.{part}" for i in (1, 2) for part in ("weight", "bias")
+)
+ADALN_MEMO_ENTRIES = 8  # timestep sets kept: a six-step trajectory and two to spare
+
+
+class _AdaLNMemo:
+    """The blocks' AdaLN tables of the last ``ADALN_MEMO_ENTRIES`` timestep sets.
+
+    An entry is valid for the same timestep bytes, the same autograd mode and the very tensors
+    it was computed from, at the versions they had: an in-place update or a replaced weight is a
+    miss. It is not used when a gradient could flow into a table (a time embedder or an AdaLN
+    projection that requires one), when a weight is an inference tensor (no version counter),
+    or with more than one TP rank (there the table is a collective and every rank must take the
+    same branch). The tables are read-only constants of the blocks.
+    """
+
+    def __init__(self, strict: hs.StrictImageTransformer, grid: h3_tp.Grid) -> None:
+        self.strict, self.grid = strict, grid
+        self.entries: OrderedDict[tuple, tuple[tuple, tuple, list]] = OrderedDict()
+        self.hits = self.misses = self.bypassed = 0
+
+    def _sources(self) -> list[torch.Tensor]:
+        strict = self.strict
+        out = [strict.weights[name] for name in TIME_EMBEDDER]
+        for block in strict._block_weights:
+            out.append(block[f"{hb.BLOCK}.{h3_tp.ADALN_WEIGHT}"])
+            out.append(block[f"{hb.BLOCK}.{h3_tp.ADALN_BIAS}"])
+        return out
+
+    def tables(self, inputs: hs.StepInputs, temb: torch.Tensor) -> list | None:
+        """The 50 tables of this call's timesteps, or ``None`` when the blocks compute them."""
+
+        sources = self._sources()
+        grad = torch.is_grad_enabled()
+        if (
+            self.grid.tp != 1
+            or any(t.is_inference() for t in sources)
+            or (grad and (temb.requires_grad or any(t.requires_grad for t in sources)))
+        ):
+            self.bypassed += 1
+            return None
+        steps = inputs.unique_timesteps.detach().to("cpu", torch.float32).contiguous()
+        key = (steps.numpy().tobytes(), tuple(steps.shape), torch.is_inference_mode_enabled())
+        versions = tuple(t._version for t in sources)
+        entry = self.entries.get(key)
+        if entry is not None:
+            refs, seen, tables = entry
+            if seen == versions and all(r() is t for r, t in zip(refs, sources)):
+                self.entries.move_to_end(key)
+                self.hits += 1
+                return tables
+        strict = self.strict
+        with torch.no_grad():
+            tables = [
+                h3_tp.block_adaln_table(block, temb, strict.ops, self.grid)
+                for block in strict._block_weights
+            ]
+        self.entries[key] = (tuple(weakref.ref(t) for t in sources), versions, tables)
+        self.entries.move_to_end(key)
+        while len(self.entries) > ADALN_MEMO_ENTRIES:
+            self.entries.popitem(last=False)
+        self.misses += 1
+        return tables
+
+    def readback(self) -> dict[str, int]:
+        return {
+            "entries": len(self.entries),
+            "hits": self.hits,
+            "misses": self.misses,
+            "bypassed": self.bypassed,
+        }
 
 
 def _lora_leaf(name: str) -> bool:
@@ -193,6 +276,7 @@ class ParallelImageTransformer:
         self.device = strict.device
         self.calls = 0
         self.plan: geo.GeometryPlan | None = None  # the last request's geometry plan
+        self.adaln_memo = _AdaLNMemo(strict, grid)
         self.bindings = self._bindings()
 
     def _bindings(self) -> dict[str, dict[str, str]]:
@@ -212,6 +296,7 @@ class ParallelImageTransformer:
         info["output_gather"] = og.CONTRACT
         info["geometry"] = geo.CONTRACT
         info["lora_contract"] = pl.GEMMS[self.grid.lora_gemm]
+        info["adaln_memo"] = self.adaln_memo.readback()
         return info
 
     def forward(
@@ -258,6 +343,7 @@ class ParallelImageTransformer:
         cos, sin = par.coshard(shard, s.rope[0], s.rope[1], dim=0)
         idx = par.coshard(shard, s.adaln, dim=0)[0][lo - shard.lo : hi - shard.lo].contiguous()
         hidden = s.hidden[:, lo:hi].contiguous()
+        tables = self.adaln_memo.tables(inputs, s.temb)
         for index in range(strict.num_layers):
             hidden = h3_tp.run_tp_block_rows(
                 strict._block_weights[index],
@@ -270,6 +356,7 @@ class ParallelImageTransformer:
                 grid,
                 sp=sp,
                 shard=shard,
+                table=None if tables is None else tables[index],
             )
             if trace is not None:
                 trace.add(f"block.{index}", _assemble(hidden, held))
@@ -312,6 +399,7 @@ class ParallelImageTransformer:
         cos, sin = par.coshard(shard, s.rope[0], s.rope[1], dim=0)
         idx = par.coshard(shard, s.adaln, dim=0)[0][lo - shard.lo : hi - shard.lo].contiguous()
         hidden = pm._RowsSlice.apply(s.hidden, spans, rank)
+        tables = self.adaln_memo.tables(inputs, s.temb)
 
         def block(index: int, h: torch.Tensor) -> torch.Tensor:
             lora = training.lora[index] if training.lora is not None else None
@@ -331,6 +419,7 @@ class ParallelImageTransformer:
                 lora=None if lora is None else lora["tensors"],
                 lora_scale=2.0 if lora is None else float(lora["scale"]),
                 trainable=None if index in training.train_blocks else _lora_leaf,
+                table=None if tables is None else tables[index],
             )
             if training.grad_sink is not None:
                 # a recomputation under checkpointing registers its own leaves too; the sink

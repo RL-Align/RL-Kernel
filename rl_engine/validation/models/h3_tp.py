@@ -283,6 +283,36 @@ def adaln_table(
     return op(temb, weight, bias)
 
 
+def block_adaln_table(
+    weights: dict[str, torch.Tensor],
+    temb: torch.Tensor,
+    ops: hb.CandidateOps,
+    grid: Grid,
+    shards: dict[str, torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """One block's AdaLN table (:func:`adaln_table`) from its weights, or from its stored shards.
+
+    What :func:`run_tp_block_rows` computes when the caller hands it no ``table``.
+    """
+
+    if shards is not None and ADALN_WEIGHT in shards:
+        adaln = shards[ADALN_WEIGHT], shards[ADALN_BIAS]
+    elif grid.tp > 1:
+        from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
+            shard_adaln_projection,
+        )
+
+        adaln = shard_adaln_projection(
+            weights[f"{hb.BLOCK}.{ADALN_WEIGHT}"],
+            weights[f"{hb.BLOCK}.{ADALN_BIAS}"],
+            grid.tp,
+            grid.tp_rank,
+        )
+    else:
+        adaln = weights[f"{hb.BLOCK}.{ADALN_WEIGHT}"], weights[f"{hb.BLOCK}.{ADALN_BIAS}"]
+    return adaln_table(temb, *adaln, ops, grid)
+
+
 def run_tp_block_rows(
     weights: dict[str, torch.Tensor],
     h_res: torch.Tensor,
@@ -300,6 +330,7 @@ def run_tp_block_rows(
     lora: dict[str, dict[str, torch.Tensor]] | None = None,
     lora_scale: float = 2.0,
     trainable: Callable[[str], bool] | None = None,
+    table: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
     """The block body for rows this rank already holds (what a chained model hands each block).
 
@@ -317,6 +348,10 @@ def run_tp_block_rows(
 
     ``trainable(name)`` (a trainer's): only those shards become gradient leaves; the others stay
     constants, so their gradients (a frozen base's ``dW``) are not computed at all. ``None``: all.
+
+    ``table`` is this block's AdaLN table when the caller already holds it for this ``temb``
+    (:func:`block_adaln_table`; a constant, it carries no gradient): the block then reads it
+    instead of computing it. ``None``: the block computes it.
     """
 
     par.require_rows_on_every_rank(shard)  # the chained model enters here, not through run_tp_block
@@ -332,17 +367,8 @@ def run_tp_block_rows(
         """Shard ``name``: the stored one when the model holds shards, else ``cut()``."""
         return leaf(name, shards[name] if shards is not None else cut())
 
-    if shards is not None and ADALN_WEIGHT in shards:
-        adaln = shards[ADALN_WEIGHT], shards[ADALN_BIAS]
-    elif tp > 1:
-        from rl_engine.backends.cuda.model_specific.minimax_h3.tp_adaln_projection import (
-            shard_adaln_projection,
-        )
-
-        adaln = shard_adaln_projection(w(ADALN_WEIGHT), w(ADALN_BIAS), tp, grid.tp_rank)
-    else:
-        adaln = w(ADALN_WEIGHT), w(ADALN_BIAS)
-    table = adaln_table(temb, *adaln, ops, grid)
+    if table is None:
+        table = block_adaln_table(weights, temb, ops, grid, shards)
 
     cp_shard = shard if grid.cp > 1 else None  # dW sweeps every CP rank's rows
     cp_args = dict(cp_shard=cp_shard, cp_group=grid.cp_group)
