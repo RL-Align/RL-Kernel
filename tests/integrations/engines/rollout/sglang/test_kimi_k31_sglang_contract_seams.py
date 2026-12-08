@@ -1095,3 +1095,31 @@ def test_strict_top_logprobs_recompute_accepts_and_rejects(tmp_path):
     tid = [t.clone() for t in rec["token_ids_vals"]]
     tid[0] = _bump_one_ulp(tid[0])
     assert probe.RECOMPUTE["logp"]({**rec, "token_ids_vals": tid})["token_ids_mismatch"] > 0
+
+
+def _fake_conv_decode(x, weight, state, rows, check_slots=True):
+    """Stand-in for #983's decode with the same in-place contract: shift in x, y = sum."""
+    y = (state[rows] * weight[:, :-1]).sum(-1) + x * weight[:, -1]
+    state[rows] = torch.cat([state[rows, :, 1:], x[:, :, None]], dim=-1)
+    return y
+
+
+def test_conv_decode_pad_rows_never_touch_a_live_slot(monkeypatch):
+    """SGLang hands out slots 1..size and reserves row 0 for pads; a CUDA-graph pad row
+    carries slot -1, which under Python indexing is row ``size``, a live slot."""
+    from rl_engine.ops.linear_attn import k31_short_conv
+
+    monkeypatch.setattr(k31_short_conv, "kda_short_conv_decode_", _fake_conv_decode)
+    size, C, W = 4, 3, 2
+    storage = torch.randn(size + 1, W, C)  # SGLang's [slots, K - 1, C] pool
+    weight = torch.randn(C, W + 1)
+    x = torch.randn(3, C)
+    live = torch.tensor([2, size])  # the last slot is live
+    ref_pool = storage.clone()
+    y_ref, _, _ = ks.conv_decode(x[:2], weight, ref_pool.transpose(1, 2), live)
+    padded_pool = storage.clone()
+    y, _, _ = ks.conv_decode(x, weight, padded_pool.transpose(1, 2), torch.tensor([2, size, -1]))
+    assert torch.equal(padded_pool, ref_pool)  # live slots updated once, row 0 untouched
+    assert torch.equal(y[:2], y_ref)
+    assert torch.equal(padded_pool[0], storage[0])
+    assert not torch.equal(padded_pool[size], storage[size])
