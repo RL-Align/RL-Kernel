@@ -388,6 +388,18 @@ the expected `capability` `[9, 0]` in `env.json` are the pass criteria. The runb
 on the branch `handoff/h100-k31-40-sglang-20261208` (code `cd1bbb5db`): one `stage.sh`
 run on 1 x 4 H100 with node-local, per-run compile caches.
 
+Result (1 x 4 H100 94 GB, `cd1bbb5db`, same image): `K31_40_ALL_PASS`, 94 unit tests
+passed.
+* G3: 81,256 captured calls, 0 mismatched.
+* G5: 0 of 5,133 pairs per rank.
+* G7: the 16 greedy candidates equal the returned logprobs bit for bit.
+* G8: strict graph 0 of 360.
+* The readback shows 4 ranks at capability 9.0, `complete: true`, `fallback_free: true`.
+* Strict eager's G8 (not gated) shows 10 and 9 of 360 survivor values one ulp apart: the
+  eager batch-size effect seen at TP4 on B200.
+* Throughput (16 x 128, before the logp staging fix): native graph 1,935 tok/s, strict
+  graph 1,248, native eager 1,069, strict eager 847.
+
 ## Real checkpoint
 
 The same script runs against a real checkpoint directory instead of the fixture once
