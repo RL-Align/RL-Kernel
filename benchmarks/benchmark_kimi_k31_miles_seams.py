@@ -35,6 +35,10 @@ HIDDEN = 7168
 TP = 8
 CONV_K = 4  # linear_attn_config.short_conv_kernel_size
 NORM_EPS = 1e-5  # text_config.rms_norm_eps
+try:  # the contract the trainer binds by default (item 39)
+    from rl_engine.integrations.common.kimi_k31_strict_env import DEFAULT_ARITH as ARITH
+except ImportError:  # pragma: no cover - item 39 before DEFAULT_ARITH
+    ARITH = "v1"
 
 
 def _gen(seed: int) -> torch.Generator:
@@ -201,7 +205,7 @@ def cases(rb: Any) -> list[dict[str, Any]]:
     lg = (torch.randn(TOKENS, vocab_shard, device="cuda", generator=_gen(6)) * 4).requires_grad_()
     tokens = torch.randint(0, vocab_shard, (TOKENS,), device="cuda", generator=_gen(7))
     strict_logp = strict_ops.make_compute_log_probs(
-        "cuda", rb, num_vocab_tiles=env.ARITH_PARAMS["v1"]["logp_num_vocab_tiles"]
+        "cuda", rb, num_vocab_tiles=env.ARITH_PARAMS[ARITH]["logp_num_vocab_tiles"]
     )
 
     # one-rank TP group (the local shard of a TP8 vocab): both arms run their collectives over it
@@ -286,14 +290,22 @@ def cases(rb: Any) -> list[dict[str, Any]]:
         xn = rnd(TOKENS * heads, dim).requires_grad_()
         gn = rnd(TOKENS * heads, dim).requires_grad_()
         wn = (1 + 0.1 * torch.randn(dim, device="cuda", generator=g)).requires_grad_()
-        strict_norm = strict_ops.make_rms_norm_gated("cuda", rb)
-        out.append(
-            dict(op="kda_norm", case=f"{heads}h_x_{dim}", shape=[TOKENS * heads, dim],
-                 native_impl=norm_impl, strict_impl="rmsnorm-gated-sigmoid-cuda-v1",
-                 native=lambda: native_norm_gated(xn, gn, wn, None, "sigmoid", eps=NORM_EPS),
-                 strict=lambda: strict_norm(xn, gn, wn, None, "sigmoid", eps=NORM_EPS),
-                 leaves=[xn, gn, wn])  # fmt: skip
-        )
+        # every contract's dweight reduction that the strict op knows (v2 row fold, v3 tile tree)
+        for tile_rows in sorted({p["kda_norm_dw_tile_rows"] for p in env.ARITH_PARAMS.values()}):
+            try:
+                strict_norm = strict_ops.make_rms_norm_gated("cuda", rb, dw_tile_rows=tile_rows)
+            except TypeError:  # item 39 before ARITH v3: row fold only
+                if tile_rows:
+                    continue
+                strict_norm = strict_ops.make_rms_norm_gated("cuda", rb)
+            profile = env.KDA_NORM_CUDA_PROFILES.get(tile_rows, "rmsnorm-gated-sigmoid-cuda-v1")
+            out.append(
+                dict(op="kda_norm", case=f"{heads}h_x_{dim}_dw{tile_rows or 'fold'}",
+                     shape=[TOKENS * heads, dim], native_impl=norm_impl, strict_impl=profile,
+                     native=lambda: native_norm_gated(xn, gn, wn, None, "sigmoid", eps=NORM_EPS),
+                     strict=lambda f=strict_norm: f(xn, gn, wn, None, "sigmoid", eps=NORM_EPS),
+                     leaves=[xn, gn, wn])  # fmt: skip
+            )
     return out
 
 
