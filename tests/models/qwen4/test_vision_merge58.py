@@ -32,10 +32,21 @@ HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
 
 def test_merged_token_geometry() -> None:
     grid = torch.tensor([[1, 4, 4], [2, 2, 2]], dtype=torch.int32)
-    assert merged_token_count(grid) == (16 + 8) // 4
+    # Frames: 4x4 → 4 tokens; then two 2x2 frames → 1+1 (not global 24//4).
+    assert merged_token_count(grid) == 4 + 1 + 1
     cu = merged_cu_seqlens(grid)
-    # Frames: 4x4 → 4 tokens; then two 2x2 frames → 1+1.
     assert cu.tolist() == [0, 4, 5, 6]
+    assert int(cu[-1].item()) == merged_token_count(grid)
+
+
+def test_merged_token_count_matches_cu_seqlens_per_frame() -> None:
+    """Reject grids where only the *global* token total is merge-divisible."""
+    # Two frames of H*W=2: global T*H*W=4 is divisible by 4, but each frame is not.
+    bad = torch.tensor([[2, 1, 2]], dtype=torch.int32)
+    with pytest.raises(ValueError, match="frame seqlens"):
+        merged_token_count(bad)
+    with pytest.raises(ValueError, match="frame seqlens"):
+        merged_cu_seqlens(bad)
 
 
 def test_merger_freeze_policy_explicit() -> None:
