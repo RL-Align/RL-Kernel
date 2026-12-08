@@ -39,11 +39,15 @@ logger = logging.getLogger(__name__)
 ROUTER_PROFILE = "k31-router-sigmoid-top16-v1+k31-gate-gemm-fp32-v1"
 
 
-def impl_id(seam: str, backend: str) -> str:
-    """Numeric profile a seam dispatches to (the contract's ``PROFILES`` for its groups)."""
+def impl_id(seam: str, backend: str, arith: str) -> str:
+    """Numeric profile a seam dispatches to (the contract's ``profile_id`` for its groups,
+    the lookup the trainer records too)."""
     if seam == "router_top16":
         return ROUTER_PROFILE
-    return contract.PROFILES[(seam, backend)]
+    profile = contract.profile_id(seam, backend, arith)
+    if profile is None:
+        raise RuntimeError(f"no profile for {seam}={backend} under ARITH {arith}")
+    return profile
 
 
 # rl_engine._C symbols each seam needs on its CUDA backend (no JIT fallback)
@@ -105,7 +109,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         ledger = DispatchLedger(self.rlk_seams, device)
         for seam, backend in backends.items():
             # noop_control claims the strict IDs too (see SeamContext.path)
-            ledger.impl_ids[seam] = impl_id(seam, backend)
+            ledger.impl_ids[seam] = impl_id(seam, backend, str(self.rlk_backends["arith"]))
         capture = SeamCapture(
             os.environ.get(rollout_env.SGLANG_CAPTURE_DIR), rollout_env.capture_limit()
         )

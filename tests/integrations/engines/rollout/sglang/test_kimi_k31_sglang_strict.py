@@ -504,7 +504,17 @@ def test_contract_record_matches_item39_schema():
     shared = "schema t side rank pid mode arith ops bound unbound overrides fallbacks audit"
     for key in shared.split() + ["complete", "fallback_free"]:
         assert key in rec
-    assert (rec["side"], rec["rank"], rec["mode"], rec["arith"]) == ("rollout", 1, "strict", "v2")
+    assert (rec["side"], rec["rank"], rec["mode"], rec["arith"]) == (
+        "rollout", 1, "strict", contract.DEFAULT_ARITH
+    )  # fmt: skip
+    # one profile lookup on both sides: kda_norm's id follows the contract version
+    assert rec["ops"]["kda_norm"]["profile"] == contract.profile_id(
+        "kda_norm", "cuda", contract.DEFAULT_ARITH
+    )
+    v2 = contract.backend_names({contract.ARITH: "v2"})
+    assert contract_record(_snap(), v2, "strict", rank=1)["ops"]["kda_norm"]["profile"] == (
+        "rmsnorm-gated-sigmoid-cuda-v1"
+    )
     assert set(rec["ops"]) == set(contract.OP_GROUPS)
     kda = rec["ops"]["kda"]
     assert (kda["requested"], kda["actual"], kda["visits"]) == ("cuda", ["cuda"], 4)

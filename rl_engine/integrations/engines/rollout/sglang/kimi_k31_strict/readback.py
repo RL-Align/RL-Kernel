@@ -35,6 +35,7 @@ def contract_record(
     capture recompute, not this record, rejects them.
     """
     seam_of = rollout_env.SEAM_OF_GROUP
+    arith = str(backends.get("arith", contract.DEFAULT_ARITH))
     ops: dict[str, dict[str, Any]] = {}
     fallbacks: list[str] = []
     for op in contract.OP_GROUPS:
@@ -49,7 +50,7 @@ def contract_record(
         ops[op] = {
             "requested": requested,
             "actual": sorted(by_backend),
-            "profile": contract.PROFILES.get((op, requested)) if seam else None,
+            "profile": contract.profile_id(op, requested, arith) if seam else None,
             "visits": sum(by_backend.values()),
             "visits_by_backend": by_backend,
         }
@@ -73,7 +74,7 @@ def contract_record(
         "pid": os.getpid(),
         "mode": shared_mode,
         "sglang_mode": mode,
-        "arith": str(backends.get("arith", contract.DEFAULT_ARITH)),
+        "arith": arith,
         "ops": ops,
         "bound": expected,
         "unbound": unbound,
