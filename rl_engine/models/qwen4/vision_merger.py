@@ -93,14 +93,32 @@ class Qwen4VisionPatchMerger(nn.Module):
         return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
 
 
-def merged_token_count(grid_thw: Tensor, spatial_merge_size: int = 2) -> int:
-    """Number of post-merger tokens for a packed ``grid_thw`` batch."""
+def _per_frame_pre_merger_seqlens(
+    grid_thw: Tensor, spatial_merge_size: int = 2
+) -> Tensor:
+    """Per temporal-frame H×W lengths; each must be divisible by ``merge²``.
+
+    Matches ``vision_cu_seqlens`` frame splitting so post-merger counts never
+    silently merge tokens across a frame boundary (global ``T·H·W`` totals can
+    be divisible by the merge unit even when a single frame is not).
+    """
     merge = int(spatial_merge_size)
     unit = merge * merge
-    total = int((grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).sum().item())
-    if total % unit != 0:
-        raise ValueError(f"pre-merger tokens {total} not divisible by merge unit {unit}")
-    return total // unit
+    seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
+    if torch.any(seqlens % unit != 0):
+        raise ValueError(f"frame seqlens {seqlens.tolist()} not divisible by {unit}")
+    return seqlens
+
+
+def merged_token_count(grid_thw: Tensor, spatial_merge_size: int = 2) -> int:
+    """Number of post-merger tokens for a packed ``grid_thw`` batch.
+
+    Derived from the same per-frame lengths as :func:`merged_cu_seqlens`.
+    """
+    merge = int(spatial_merge_size)
+    unit = merge * merge
+    seqlens = _per_frame_pre_merger_seqlens(grid_thw, spatial_merge_size=merge)
+    return int((seqlens // unit).sum().item())
 
 
 def merged_cu_seqlens(grid_thw: Tensor, spatial_merge_size: int = 2) -> Tensor:
@@ -108,10 +126,7 @@ def merged_cu_seqlens(grid_thw: Tensor, spatial_merge_size: int = 2) -> Tensor:
     merge = int(spatial_merge_size)
     unit = merge * merge
     dtype = grid_thw.dtype if torch.jit.is_tracing() else torch.int32
-    # Per-frame seqlens = H*W (same as vision_cu_seqlens), then divide by unit.
-    seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
-    if torch.any(seqlens % unit != 0):
-        raise ValueError(f"frame seqlens {seqlens.tolist()} not divisible by {unit}")
+    seqlens = _per_frame_pre_merger_seqlens(grid_thw, spatial_merge_size=merge)
     merged = (seqlens // unit).to(dtype=dtype)
     return torch.nn.functional.pad(merged.cumsum(dim=0), (1, 0), value=0)
 

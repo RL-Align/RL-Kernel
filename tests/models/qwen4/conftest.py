@@ -8,7 +8,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from tests.models.qwen4.hf526_env import restore_interpreter
+from .hf526_env import restore_interpreter
 
 
 @pytest.fixture(scope="module", autouse=True)
