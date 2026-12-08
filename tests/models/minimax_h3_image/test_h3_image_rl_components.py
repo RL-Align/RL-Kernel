@@ -78,3 +78,28 @@ def test_consistency_subcommand_parses(tool, monkeypatch):
     monkeypatch.setattr(tool, "cmd_consistency", lambda args: seen.setdefault("args", args) and 0)
     tool.main(["consistency", "--root", "r", "--captures", "a,b", "--out", "o"])
     assert seen["args"].captures == "a,b" and seen["args"].lora_rank == 64
+
+
+@pytest.mark.parametrize("bare", [False, True])
+def test_rollout_engine_turns_off_the_text_encoders_cudnn_attention(tool, bare):
+    from argparse import Namespace
+
+    args = Namespace(root=Path("view"), tp=2, text_encoder_tp=2, bare=bare, init_timeout=60)
+    kw = tool.engine_kwargs(args)
+    assert kw["additional_config"] == {"min_generation_area": None, "text_encoder_cudnn_sdp": False}
+    assert (kw["worker_extension_cls"] is None) == bare
+    kw["additional_config"]["text_encoder_cudnn_sdp"] = True  # each engine gets its own copy
+    assert tool.engine_kwargs(args)["additional_config"]["text_encoder_cudnn_sdp"] is False
+
+
+def test_text_encoder_cudnn_is_read_back_from_every_rank(tool):
+    off = {"text_encoder": {"cudnn_sdp": False}}
+    assert tool.text_encoder_cudnn([off, off]) == [False, False]
+    for ranks in (
+        [off, {"text_encoder": {"cudnn_sdp": True}}],  # one rank left it on
+        [off, {"text_encoder": {"cudnn_sdp": None}}],  # an engine without the knob
+        [off, {}],
+        [],
+    ):
+        with pytest.raises(RuntimeError, match="cudnn_sdp"):
+            tool.text_encoder_cudnn(ranks)

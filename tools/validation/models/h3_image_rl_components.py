@@ -20,7 +20,10 @@ counterpart of each:
 serves ``num-prompts x n`` requests one after another (the recipe's ``max_num_seqs=1``) for
 ``--rounds`` rounds, with the DiT bound to the strict transformer (``--mode strict``, #884), the
 engine's own DiT under the same timers (``--mode observe``), or no extension (``--bare``). The
-server runs with ``min_generation_area`` disabled, as the recipe's rollout adapter does. Per round:
+server runs with ``min_generation_area`` disabled, as the recipe's rollout adapter does, and with
+the text encoder's cuDNN attention off (``text_encoder_cudnn_sdp``): cuDNN picks its attention
+plan per process, so with it on the same prompt can encode to different bytes in another job;
+every rank's setting is read back into ``rollout.json`` (not with ``--bare``). Per round:
 the wall time of all requests, each request and its six DiT calls. ``--mode strict`` also saves
 the start rows and text states of every request (``tensors.pt``) for ``train``.
 
@@ -137,6 +140,32 @@ def summarize(values: list[float]) -> dict[str, Any]:
 
 # --- rollout (vLLM-Omni) -------------------------------------------------------------------------
 
+# Off: the encoder's cuDNN attention plan is chosen per process (H100: one tree's text states
+# differed across two jobs with it on, matched with it off).
+ENGINE_CONFIG = {"min_generation_area": None, "text_encoder_cudnn_sdp": False}
+
+
+def engine_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    return dict(
+        model=str(args.root),
+        num_gpus=args.tp,
+        tensor_parallel_size=args.tp,
+        text_encoder_tp_size=args.text_encoder_tp,
+        additional_config=dict(ENGINE_CONFIG),
+        worker_extension_cls=None if args.bare else E2E_EXTENSION,
+        stage_init_timeout=args.init_timeout,
+        init_timeout=args.init_timeout,
+    )
+
+
+def text_encoder_cudnn(ranks: list[dict[str, Any]]) -> list[Any]:
+    """Every rank's ``text_encoder.cudnn_sdp``; raises unless each is the configured value."""
+    values = [(r.get("text_encoder") or {}).get("cudnn_sdp") for r in ranks]
+    want = ENGINE_CONFIG["text_encoder_cudnn_sdp"]
+    if not values or any(v is not want for v in values):
+        raise RuntimeError(f"text encoder cudnn_sdp per rank {values}, configured {want}")
+    return values
+
 
 async def _rollout(args: argparse.Namespace) -> int:
     from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -152,21 +181,13 @@ async def _rollout(args: argparse.Namespace) -> int:
         "topology": {"tensor_parallel": args.tp, "text_encoder_tp": args.text_encoder_tp},
         "size": [args.size, args.size],
         "min_generation_area": None,
+        "text_encoder_cudnn_sdp": ENGINE_CONFIG["text_encoder_cudnn_sdp"],
         "requests_per_round": len(plan),
         "plan": [{k: e[k] for k in ("prompt_index", "sample", "seed")} for e in plan],
         "environment": vt._environment(),
         "rounds": [],
     }
-    engine = AsyncOmni(
-        model=str(args.root),
-        num_gpus=args.tp,
-        tensor_parallel_size=args.tp,
-        text_encoder_tp_size=args.text_encoder_tp,
-        additional_config={"min_generation_area": None},
-        worker_extension_cls=None if args.bare else E2E_EXTENSION,
-        stage_init_timeout=args.init_timeout,
-        init_timeout=args.init_timeout,
-    )
+    engine = AsyncOmni(**engine_kwargs(args))
     code = 0
     try:
         if not args.bare:
@@ -230,6 +251,7 @@ async def _rollout(args: argparse.Namespace) -> int:
                     calls.extend(entry["dit_calls"])
                 rnd["dit_calls"] = summarize(calls)
             bound = await vt._rpc(engine, "rlk_h3_image_report")
+            summary["text_encoder_cudnn_sdp_per_rank"] = text_encoder_cudnn(bound)
             reqs = bound[0]["requests"]
             summary["layouts"] = sorted({json.dumps(r["layout"], sort_keys=True) for r in reqs})
             summary["six_in_order"] = all(bool(r["six_in_order"]) for r in reqs)
