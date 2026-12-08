@@ -3,6 +3,10 @@
 Checkpoint `moonshotai/Kimi-K3.1-Pro@80aff651e9b2d2f5b9f70f92a0a7a77054418e16`.
 Cells: `element mismatch / row mismatch / max ulp` (BF16). Max ulp counts ordered BF16 steps, so it is large when a value near zero changes sign; read the percentages first.
 
+consistency: cuBLAS env not recorded (run without the nosplitk arm).
+
+perf: cuBLAS env not recorded (run without the nosplitk arm).
+
 Decode (one row per call, 48 rows) vs prefill (1024 rows), forward / input gradient:
 
 | shape (out x in) | families | tree route fwd/dx | native cuBLAS (F.linear) | det-gemm-tree (SM90 / scalar) |
@@ -71,7 +75,7 @@ Ablations (`[12288, 7168]` unless named; B rows: backend baseline; A rows: one f
 | A3_tree_route_change_b_proj | 70.47% / 100.0% / 30848 |
 | A4_control_tree_split_k | 0.00% / 0.0% / 0 |
 
-Performance (median of CUDA events, cold L2). Copy 1107 GB/s, read 1150 GB/s, BF16 roof 248 TFLOP/s (max of an 8192^3 GEMM, 230, and the best cell). ms (TFLOP/s); `-`: scalar route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.
+Performance (median of CUDA events, cold L2). Copy 1107 GB/s, read 1150 GB/s, BF16 roof 248 TFLOP/s (max of an 8192^3 GEMM, 230, and the best native cell). ms (TFLOP/s); `-`: scalar route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.
 
 | shape | M | tree route | native cuBLAS (F.linear) | det-gemm-tree (SM90 / scalar) |
 |---|---|---|---|---|

@@ -90,8 +90,12 @@ route for every GEMM.
 
 - `det-gemm-tree-bf16-v1` (`_C.det_gemm_*`): fixed mid-split K tree, FP32 within a 32-wide leaf,
   BF16 rounding at every leaf and every merge. SM90 TMA kernel or scalar kernel per
-  `det_gemm_tree_route`. `k31_projection(profile="tree")` refuses the scalar route unless
-  `allow_scalar=True`.
+  `det_gemm_tree_route`. `k31_projection(profile="tree")` refuses the scalar route of forward
+  or dx unless `allow_scalar=True`. The weight gradient reduces over the tokens, so its route
+  depends on the token count (`det_gemm_dw_route`: small-K kernel below 32 tokens, SM90 for a
+  multiple of 32 up to 32768 tokens, scalar otherwise, e.g. 129 tokens); it is reported by
+  `projection_provenance(..., tokens=n)`, not refused. Padding the token dimension to a multiple
+  of 32 would keep dW on SM90 but changes its bytes, so it is left as a follow-up.
 - `det-gemm-nosplitk-bf16` (cuBLASLt, no split-K, FP32 accumulation, one BF16 rounding, startup
   contract `CUBLAS_WORKSPACE_CONFIG=:16:8 CUBLASLT_WORKSPACE_SIZE=1`, SM90 only). This is the
   profile the item 27/28 chains (#983, #998) use for every projection. Its row-count invariance

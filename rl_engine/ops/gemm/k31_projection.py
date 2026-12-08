@@ -12,6 +12,9 @@ No new kernel. Two existing strict profiles, chosen explicitly by the caller:
   existing strict backend refuses a build without the SM90 kernel, but the dispatcher still
   falls back to the scalar kernel per shape without saying so. Here that fallback fails closed
   unless the caller passes ``allow_scalar=True``, and ``projection_provenance`` reports it.
+  That applies to forward and dx; the weight gradient reduces over the tokens, so its route
+  (small-K / SM90 / scalar) depends on the token count and is reported, not refused
+  (``projection_provenance(..., tokens=n)['dw_route']``, ``det_gemm_dw_route``).
 * ``profile="nosplitk"`` (``det-gemm-nosplitk-bf16``): cuBLASLt without split-K, FP32
   accumulation and one BF16 rounding (``torch.mm`` under the startup contract
   ``CUBLAS_WORKSPACE_CONFIG=:16:8``, ``CUBLASLT_WORKSPACE_SIZE=1``), validated on SM90 only.
@@ -38,6 +41,7 @@ from rl_engine.contracts.operators.dense_projections import (
     TREE_PROFILE,
     FusedProjection,
     ProjectionFamily,
+    det_gemm_dw_route,
     det_gemm_tree_route,
     scalar_leaf_widths,
 )
@@ -66,9 +70,18 @@ def _tree_routes(n_out: int, k_in: int, device: torch.device) -> dict[str, str]:
 
 
 def projection_provenance(
-    out_features: int, in_features: int, *, profile: str, device: torch.device | str = "cuda"
+    out_features: int,
+    in_features: int,
+    *,
+    profile: str,
+    device: torch.device | str = "cuda",
+    tokens: int | None = None,
 ) -> dict:
-    """What a projection of this shape runs under ``profile`` on ``device``."""
+    """What a projection of this shape runs under ``profile`` on ``device``.
+
+    ``allow_scalar`` governs forward and dx, whose route is fixed by the shape. The weight
+    gradient's route depends on the token count; pass ``tokens`` to get it (``dw_route``).
+    """
     if profile not in PROFILES:
         raise ValueError(f"profile must be one of {tuple(PROFILES)}")
     info = {"profile": PROFILES[profile], "shape": (out_features, in_features)}
@@ -81,6 +94,14 @@ def projection_provenance(
             if routes[op] == "scalar"
         }
         info["dw"] = "tree over the token count (depends on the number of rows)"
+        if tokens is not None:
+            _C = _ext()
+            info["dw_route"] = det_gemm_dw_route(
+                out_features,
+                tokens,
+                sm90_compiled=bool(getattr(_C, "det_gemm_sm90_compiled", lambda: False)()),
+                sm_major=torch.cuda.get_device_capability(torch.device(device))[0],
+            )
     else:
         pad = NOSPLITK_PAD_OUT.get((out_features, in_features))
         info["forward_padded_to"] = pad  # None: run as is

@@ -239,6 +239,8 @@ def test_split_k_matrix_exercises_the_split():
     """The parametrization above must contain split cases (decode on narrow outputs)."""
     if not torch.cuda.is_available():
         pytest.skip("needs a GPU to read the SM count")
+    if torch.cuda.get_device_properties(0).multi_processor_count < 64:
+        pytest.skip("the expectations below assume at least 64 SMs")
     assert _split_levels(1, 128, 7168, 4) == 4  # kda.f_a_proj decode
     assert _split_levels(1, 1536, 7168, 4) > 0  # mla.q_a_proj decode
     assert sum(_split_levels(r, *s, 4) > 0 for s, _ in SHAPES for r in (1, 7)) >= 10

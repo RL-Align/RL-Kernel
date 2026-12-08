@@ -12,6 +12,7 @@ import pytest
 from rl_engine.contracts.operators.dense_projections import (
     K31_TEXT_PREFIX,
     ProjectionFamily,
+    det_gemm_dw_route,
     det_gemm_tree_route,
     k31_pinned_config,
     kimi_k31_dense_projection_contract,
@@ -175,6 +176,17 @@ def test_tied_and_top_level_dtype_fail_closed():
         kimi_k31_dense_projection_contract(cfg)
     with pytest.raises(ValueError, match="text_config must be a mapping"):
         kimi_k31_dense_projection_contract({"text_config": None})
+
+
+def test_dw_route_depends_on_the_token_count():
+    kw = {"sm90_compiled": True, "sm_major": 9}
+    assert det_gemm_dw_route(12288, 1, **kw) == "small_k"
+    assert det_gemm_dw_route(12288, 31, **kw) == "small_k"
+    assert det_gemm_dw_route(12288, 32, **kw) == "sm90"
+    assert det_gemm_dw_route(12288, 129, **kw) == "scalar"  # tokens % 32 != 0
+    assert det_gemm_dw_route(12288, 4096, **kw) == "sm90"
+    assert det_gemm_dw_route(12288, 32768 + 32, **kw) == "scalar"  # more than 1024 leaves
+    assert det_gemm_dw_route(96, 4096, **kw) == "scalar"  # kda.b_proj: N % 64 != 0
 
 
 def test_tree_route_mirrors_the_kernel_dispatch():

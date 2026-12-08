@@ -200,6 +200,22 @@ def det_gemm_tree_route(n: int, k: int, *, sm90_compiled: bool, sm_major: int) -
     return "scalar"
 
 
+def det_gemm_dw_route(out_features: int, tokens: int, *, sm90_compiled: bool, sm_major: int) -> str:
+    """Which kernel ``det_gemm_db_transposed`` runs for a weight gradient over ``tokens`` rows.
+
+    Mirrors csrc/cuda/gemm/det_gemm_kernel.cu: fewer than 32 tokens take the small-K tiled
+    kernel; otherwise ``dW = x^T @ dy`` goes through ``gemm_dispatch`` with ``K = tokens``, so
+    the SM90 / scalar choice of ``det_gemm_tree_route`` depends on the token count (a multiple
+    of 32 and at most 32768 tokens for SM90). Unlike forward and dx, the route of dW is
+    therefore a property of the batch, not of the projection shape.
+    """
+    _check_positive("out_features", out_features)
+    _check_positive("tokens", tokens)
+    if tokens < TREE_LEAF:
+        return "small_k"
+    return det_gemm_tree_route(out_features, tokens, sm90_compiled=sm90_compiled, sm_major=sm_major)
+
+
 def scalar_leaf_widths(k: int) -> tuple[int, ...]:
     """Leaf widths of the scalar path's mid-split tree for a reduction of length ``k``."""
     _check_positive("k", k)
@@ -503,6 +519,7 @@ __all__ = [
     "SM90_MAX_LEAVES",
     "TREE_LEAF",
     "TREE_PROFILE",
+    "det_gemm_dw_route",
     "det_gemm_tree_route",
     "k31_pinned_config",
     "kimi_k31_dense_projection_contract",

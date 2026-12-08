@@ -53,6 +53,14 @@ def contract():
     return kimi_k31_dense_projection_contract(k31_pinned_config())
 
 
+CUBLAS_ENV_KEYS = ("CUBLAS_WORKSPACE_CONFIG", "CUBLASLT_WORKSPACE_SIZE")
+
+
+def cublas_env() -> dict:
+    """The cuBLAS env of this process; the nosplitk contract changes F.linear's heuristics too."""
+    return {k: os.environ[k] for k in CUBLAS_ENV_KEYS if k in os.environ}
+
+
 def nosplitk_ready() -> bool:
     return (
         torch.cuda.get_device_capability()[0] == 9
@@ -159,15 +167,13 @@ def read_bandwidth_gbs(nbytes=1 << 30):
 
 
 def bf16_roof_tflops(perf) -> float:
-    """Compute roof: the calibration GEMM or the best measured cell, whichever is higher.
+    """Compute roof: the calibration GEMM or the best native cell, whichever is higher.
 
     A single square GEMM does not always reach the clock/tile sweet spot some K3.1 shapes hit,
     so a roof taken from it alone can sit below measured points.
     """
-    best = max(
-        (r[f"{a}_tflops"] for r in perf["rows"] for a in COLORS if f"{a}_tflops" in r),
-        default=0.0,
-    )
+    # Only the native cuBLAS cells: the det-GEMM arms under evaluation never set their own roof.
+    best = max((r["native_tflops"] for r in perf["rows"] if "native_tflops" in r), default=0.0)
     return max(perf["bf16_tflops"], best)
 
 
@@ -184,7 +190,13 @@ def run_consistency(rows):
     from rl_engine.ops.gemm.k31_projection import projection_provenance
 
     c = contract()
-    out = {"device": torch.cuda.get_device_name(), "rows": rows, "arms": arms(), "shapes": {}}
+    out = {
+        "device": torch.cuda.get_device_name(),
+        "rows": rows,
+        "arms": arms(),
+        "cublas_env": cublas_env(),
+        "shapes": {},
+    }
     for (out_f, in_f), names in sorted(c.shape_families().items()):
         w = weight(out_f, in_f, out_f + in_f)
         x, dy = rand(rows, in_f, 1), rand(rows, out_f, 2)
@@ -316,6 +328,7 @@ def run_perf(quick):
         "read_gbs": read_bandwidth_gbs(),
         "bf16_tflops": bf16_tflops(),
         "device": torch.cuda.get_device_name(),
+        "cublas_env": cublas_env(),
         "rows": [],
     }
     for (out_f, in_f), names in sorted(c.shape_families().items()):
@@ -363,6 +376,21 @@ def write_summary(abl, perf, path):
         "steps, so it is large when a value near zero changes sign; read the percentages first.",
         "",
     ]
+    for name, res in (("consistency", abl), ("perf", perf)):
+        if res is None:
+            continue
+        env = res.get("cublas_env")
+        if env is None:
+            note = "cuBLAS env not recorded (run without the nosplitk arm)"
+        elif env:
+            note = (
+                "native F.linear ran under "
+                + ", ".join(f"`{k}={v}`" for k, v in env.items())
+                + " (the nosplitk contract), not cuBLAS's default heuristics"
+            )
+        else:
+            note = "native F.linear ran with cuBLAS's default configuration"
+        lines += [f"{name}: {note}.", ""]
     if abl:
         a = abl["arms"]
         lines += [
@@ -418,7 +446,7 @@ def write_summary(abl, perf, path):
             f"Performance (median of CUDA events, cold L2). Copy {perf['copy_gbs']:.0f} GB/s, "
             f"read {perf.get('read_gbs', 0):.0f} GB/s, "
             f"BF16 roof {bf16_roof_tflops(perf):.0f} TFLOP/s (max of an 8192^3 GEMM, "
-            f"{perf['bf16_tflops']:.0f}, and the best cell). ms (TFLOP/s); `-`: scalar "
+            f"{perf['bf16_tflops']:.0f}, and the best native cell). ms (TFLOP/s); `-`: scalar "
             "route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and "
             "samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with "
             "fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.",
@@ -588,7 +616,7 @@ def plot_roofline(perf, path, plt):
     ax.set_title(
         f"K3.1 dense projections roofline ({perf['device']})\nroofs: memory {mem_gbs:.0f} GB/s "
         f"(max of copy and read), BF16 {bf16_roof_tflops(perf):.0f} TFLOP/s "
-        "(max of calibration GEMM and best cell)",
+        "(max of calibration GEMM and best native cell)",
         fontsize=10,
     )
     fig.tight_layout()
