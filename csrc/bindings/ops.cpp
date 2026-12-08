@@ -1455,21 +1455,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
-#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
-    // Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07)
-    m.def(
-        "k31_fixture_synth_bf16",
-        &k31_fixture_synth_bf16,
-        "Deterministic shard-invariant BF16 fixture synthesis CUDA kernel");
-    m.def(
-        "k31_fixture_synth_mxfp4",
-        &k31_fixture_synth_mxfp4,
-        "Deterministic shard-invariant MXFP4 (codes, scales) fixture synthesis CUDA kernel");
-    m.def(
-        "k31_fixture_checksum_u64",
-        &k31_fixture_checksum_u64,
-        "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
-#endif
 #if !defined(USE_ROCM)
     // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
     m.def(
@@ -1535,8 +1520,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("trainer_logp"),
         py::arg("rollout_logp"),
         py::arg("active_mask") = py::none());
-#endif
-#if !defined(USE_ROCM)
     // Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
     m.def(
         "k31_miles_adapter_shard_audit",
@@ -1551,6 +1534,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Kimi-K3.1 frozen MXFP4/BF16 base weight digest + non-finite guard CUDA",
         py::arg("base_weight"),
         py::arg("salt") = 0);
+#endif
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    // Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07)
+    m.def(
+        "k31_fixture_synth_bf16",
+        &k31_fixture_synth_bf16,
+        "Deterministic shard-invariant BF16 fixture synthesis CUDA kernel");
+    m.def(
+        "k31_fixture_synth_mxfp4",
+        &k31_fixture_synth_mxfp4,
+        "Deterministic shard-invariant MXFP4 (codes, scales) fixture synthesis CUDA kernel");
+    m.def(
+        "k31_fixture_checksum_u64",
+        &k31_fixture_checksum_u64,
+        "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
