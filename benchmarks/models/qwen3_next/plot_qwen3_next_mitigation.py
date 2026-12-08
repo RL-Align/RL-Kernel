@@ -115,9 +115,19 @@ def series(axis, runs, value, *, log=False, window=1, label_ends=False):
         axis.set_yscale("log")
 
 
-def shared_legend(figure, axis):
-    """One legend for every panel, below them (more series than can be direct-labeled)."""
-    handles, labels = axis.get_legend_handles_labels()
+def shared_legend(figure, axes):
+    """One legend for every panel, below them (more series than can be direct-labeled).
+
+    It collects every panel's series, so an arm drawn on one panel only (strict has no
+    point on a log axis of a zero gap) is still named.
+    """
+    seen = {}
+    for axis in axes:
+        for handle, label in zip(*axis.get_legend_handles_labels()):
+            seen.setdefault(label, handle)
+    order = [label for label in LABELS.values() if label in seen]
+    order += [label for label in seen if label not in order]
+    handles, labels = [seen[label] for label in order], order
     figure.legend(
         handles, labels, loc="outside lower center", ncol=len(labels), fontsize=8, frameon=False
     )
@@ -149,7 +159,7 @@ def plot_gap(runs, out, plt):
                 fontsize=7,
                 color=MUTED,
             )
-    shared_legend(figure, axes[0])
+    shared_legend(figure, axes)
     figure.savefig(out / "mitigation-gap.png", dpi=160)
     plt.close(figure)
 
@@ -166,7 +176,7 @@ def plot_training(runs, out, plt):
         style(axes[2], "Tokens clipped (TIS) or masked (IcePop)", "fraction of tokens")
     else:
         axes[2].set_visible(False)
-    shared_legend(figure, axes[0])
+    shared_legend(figure, axes)
     figure.savefig(out / "mitigation-training.png", dpi=160)
     plt.close(figure)
 
@@ -177,20 +187,42 @@ def median(values):
 
 
 def plot_cost(runs, out, plt):
-    figure, axis = plt.subplots(figsize=(9, 0.6 + 0.55 * len(runs)), constrained_layout=True)
+    """Median phase times; strict gets its own panel (its step is ~45x a stock step)."""
+    groups = [
+        g
+        for g in (
+            [r for r in runs if r["arm"] != "strict"],
+            [r for r in runs if r["arm"] == "strict"],
+        )
+        if g
+    ]
+    heights = [len(g) for g in groups]
+    figure, axes = plt.subplots(
+        len(groups),
+        1,
+        figsize=(9, 1.2 + 0.55 * len(runs)),
+        constrained_layout=True,
+        gridspec_kw={"height_ratios": heights},
+        squeeze=False,
+    )
     shades = ("#2a78d6", "#7fa9e3", "#b9cfee", "#52514e")  # one hue, light→dark + sync gray
-    labels = [name(r, runs) for r in runs]
-    left = [0.0] * len(runs)
-    for (key, phase), shade in zip(PHASES, shades):
-        widths = [median(s["timings"].get(key) for s in r["steps"]) for r in runs]
-        axis.barh(labels, widths, left=left, color=shade, label=phase, edgecolor="white")
-        left = [a + b for a, b in zip(left, widths)]
-    for row, total in enumerate(left):
-        axis.text(total, row, f"  {total:.0f} s", va="center", fontsize=8, color=INK)
-    axis.invert_yaxis()
-    style(axis, "Median time per RL step by phase", "")
-    axis.set_xlabel("seconds", fontsize=9, color=MUTED)
-    axis.legend(fontsize=8, frameon=False, ncol=4, loc="lower right", bbox_to_anchor=(1, 1))
+    for axis, group in zip(axes[:, 0], groups):
+        labels = [name(r, runs) for r in group]
+        left = [0.0] * len(group)
+        for (key, phase), shade in zip(PHASES, shades):
+            widths = [median(s["timings"].get(key) for s in r["steps"]) for r in group]
+            axis.barh(labels, widths, left=left, color=shade, label=phase, edgecolor="white")
+            left = [a + b for a, b in zip(left, widths)]
+        for row, total in enumerate(left):
+            axis.text(total, row, f"  {total:.0f} s", va="center", fontsize=8, color=INK)
+        axis.set_xlim(0, max(left) * 1.12)
+        axis.invert_yaxis()
+    style(axes[0, 0], "Median time per RL step by phase (separate time axes)", "")
+    for axis in axes[1:, 0]:
+        style(axis, "", "")
+    for axis in axes[:, 0]:
+        axis.set_xlabel("seconds", fontsize=9, color=MUTED)
+    axes[0, 0].legend(fontsize=8, frameon=False, ncol=4, loc="lower right", bbox_to_anchor=(1, 1))
     figure.savefig(out / "mitigation-cost.png", dpi=160)
     plt.close(figure)
 
