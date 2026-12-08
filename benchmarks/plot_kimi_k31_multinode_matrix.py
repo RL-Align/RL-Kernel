@@ -101,8 +101,11 @@ def consistency(summaries: list[dict], out: Path) -> None:
             ax.text(x + 0.5, -0.25, FIX_LABEL.get(f, f), ha="center", va="bottom", fontsize=9,
                     color=TEXT2)  # fmt: skip
         ok = all(c.get("bitwise_equal_all") for c in rows if c["status"] == "ran")
+        env = s.get("environment", {})
+        gpu = str(env.get("gpu", "GPU")).removeprefix("NVIDIA ")
+        per_node = env.get("local_world_size", s["world_size"] // max(s["nodes"], 1))
         ax.set_title(
-            f"{s['nodes']} node(s) x 8 B200 = {s['world_size']} ranks: "
+            f"{s['nodes']} node(s) x {per_node} {gpu} = {s['world_size']} ranks: "
             f"{sum(c['status'] == 'ran' for c in rows)} strict cells vs the single-node "
             f"reference, all bitwise equal: {ok}",
             loc="left", fontsize=10, color=TEXT, pad=24,
