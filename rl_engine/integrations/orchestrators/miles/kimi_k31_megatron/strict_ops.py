@@ -18,8 +18,8 @@ Miles function         RL-Kernel operator                             PR
 DSA ``topk_fn``        ``rl_engine.ops.attention.dsa_topk``           #932 (item 16)
 ``KimiRMSNorm`` / TE   ``_C.rmsnorm_forward`` + fixed-order dW        main
 ``compute_log_probs``  ``CudaVocabParallelLogprobOp`` (WS2)           main (item 26 reuse)
-``causal_short_conv``  ``rl_engine.ops.linear_attn.k31_short_conv``   #983 (item 27), ARITH v2
-``rms_norm_gated``     ``rmsnorm_gated_cuda`` (sigmoid gate)          #468 (port), ARITH v2
+``causal_short_conv``  ``rl_engine.ops.linear_attn.k31_short_conv``   #983 (item 27), ARITH v2+
+``rms_norm_gated``     ``rmsnorm_gated_cuda`` (sigmoid gate)          #468 (port), ARITH v2+
 =====================  =============================================  ======================
 
 Score centering's ``selected_log_probs_and_entropy`` (``[T, 1 + K]`` ids per row) runs on the
@@ -301,15 +301,29 @@ class _GoldenRMSNormGated(torch.autograd.Function):
         return dx, dg, dw, None
 
 
-def make_rms_norm_gated(backend: str, readback: Readback) -> Callable[..., torch.Tensor]:
+def make_rms_norm_gated(
+    backend: str, readback: Readback, dw_tile_rows: int = 0
+) -> Callable[..., torch.Tensor]:
     """fla ``rms_norm_gated(x, g, weight, bias, activation, residual, prenorm,
     residual_in_fp32, eps)`` as Miles' ``LinearAttention.forward`` calls it for the KDA output
     norm: ``y = x * rstd * w * sigmoid(g)``, all FP32, one cast to ``x``'s dtype (#468's
-    kernel, ``rmsnorm-gated-sigmoid-cuda-v1``). dX is row-local, dW the ascending-row FP32
-    left fold, dgate elementwise, so no output depends on batch composition. Bias, residual,
-    prenorm and any gate other than sigmoid (Kimi's) raise.
+    kernel). dX is row-local and dgate elementwise. dW is the ascending-row FP32 left fold
+    (``dw_tile_rows=0``, ``ARITH`` v2, ``rmsnorm-gated-sigmoid-cuda-v1``) or the fixed-shape
+    tile tree (``dw_tile_rows=256``, ``ARITH`` v3, ``rmsnorm-gated-sigmoid-cuda-v2``): FP32
+    ascending fold inside each 256-row tile anchored at row 0, pairwise tree over the tiles.
+    Either way the reduction is a function of the packed row sequence only, never of the
+    batch layout or the launch grid. Bias, residual, prenorm and any gate other than sigmoid
+    (Kimi's) raise.
     """
-    profile = _profile("kda_norm", backend)
+    tile_rows = int(dw_tile_rows)
+    if backend == "cuda":
+        if tile_rows not in env_contract.KDA_NORM_CUDA_PROFILES:
+            raise StrictBindingError(
+                f"strict KDA gated norm: no profile for dw_tile_rows={tile_rows}"
+            )
+        profile: str | None = env_contract.KDA_NORM_CUDA_PROFILES[tile_rows]
+    else:
+        profile = _profile("kda_norm", backend)
 
     def rms_norm_gated(
         x: torch.Tensor,
@@ -344,6 +358,7 @@ def make_rms_norm_gated(backend: str, readback: Readback) -> Callable[..., torch
                 g.contiguous(),
                 eps=float(eps),
                 activation="sigmoid",
+                dweight_tile_rows=tile_rows,
             )
         else:
             y = _GoldenRMSNormGated.apply(x, g, weight, float(eps))

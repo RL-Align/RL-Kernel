@@ -44,8 +44,8 @@ def test_defaults_are_native():
     assert not env.strict_enabled({})
     assert not env.requested({})
     names = env.backend_names({})
-    assert names["arith"] == env.DEFAULT_ARITH == "v2" and names["overrides"] == []
-    assert {op: names[op] for op in env.OP_GROUPS} == env.ARITH_BACKENDS["v2"]
+    assert names["arith"] == env.DEFAULT_ARITH == "v3" and names["overrides"] == []
+    assert {op: names[op] for op in env.OP_GROUPS} == env.ARITH_BACKENDS["v3"]
 
 
 def test_arith_v2_is_v1_plus_the_kda_conv_and_norm_groups():
@@ -57,6 +57,51 @@ def test_arith_v2_is_v1_plus_the_kda_conv_and_norm_groups():
     assert env.PROFILES[("kda_conv", "cuda")] == "k31-kda-short-conv-v1"
     assert env.PROFILES[("kda_norm", "cuda")] == "rmsnorm-gated-sigmoid-cuda-v1"
     assert env.ARITH_PARAMS["v1"] == env.ARITH_PARAMS["v2"]
+
+
+def test_arith_v3_is_v2_with_the_tile_tree_norm_dweight():
+    """v3 changes only the gated norm's dweight reduction (forward bits equal v2's)."""
+    assert env.ARITH_BACKENDS["v3"] == env.ARITH_BACKENDS["v2"]
+    p2, p3 = env.ARITH_PARAMS["v2"], env.ARITH_PARAMS["v3"]
+    assert p2["kda_norm_dw_tile_rows"] == 0 and p3["kda_norm_dw_tile_rows"] == 256
+    assert {k: v for k, v in p2.items() if k != "kda_norm_dw_tile_rows"} == {
+        k: v for k, v in p3.items() if k != "kda_norm_dw_tile_rows"
+    }
+    assert env.KDA_NORM_CUDA_PROFILES == {
+        0: "rmsnorm-gated-sigmoid-cuda-v1",
+        256: "rmsnorm-gated-sigmoid-cuda-v2",
+    }
+    assert set(env.ARITH_PARAMS) == set(env.ARITH_BACKENDS)
+    assert env.profile_id("kda_norm", "cuda", "v3") == "rmsnorm-gated-sigmoid-cuda-v2"
+    assert env.profile_id("kda_norm", "cuda", "v2") == "rmsnorm-gated-sigmoid-cuda-v1"
+    assert env.profile_id("kda_norm", "cuda", "v1") == "rmsnorm-gated-sigmoid-cuda-v1"
+    for version in env.ARITH_BACKENDS:
+        for key, profile in env.PROFILES.items():
+            if key != ("kda_norm", "cuda"):
+                assert env.profile_id(*key, version) == profile
+    with pytest.raises(ValueError, match="unknown ARITH"):
+        env.profile_id("kda", "cuda", "v9")
+
+
+@pytest.mark.parametrize("version,tile_rows", [("v2", 0), ("v3", 256)])
+def test_binding_passes_the_contract_dw_tile_rows(monkeypatch, fresh_state, version, tile_rows):
+    seen = {}
+
+    def factory(backend, readback, dw_tile_rows=-1):
+        seen["args"] = (backend, dw_tile_rows)
+        return lambda *a, **k: None
+
+    monkeypatch.setenv(env.STRICT, "1")
+    monkeypatch.setenv(env.ARITH, version)
+    monkeypatch.setattr(binding.strict_ops, "make_rms_norm_gated", factory)
+    binding.on_import(binding.MILES_LINEAR_ATTN, _kda_module())
+    assert seen["args"] == ("cuda", tile_rows)
+
+
+def test_cuda_gated_norm_profile_follows_the_tile_rows():
+    rb = readback.Readback("trainer", mode="strict", backends=env.backend_names({}), out_dir=None)
+    with pytest.raises(strict_ops.StrictBindingError, match="no profile"):
+        strict_ops.make_rms_norm_gated("cuda", rb, dw_tile_rows=128)
 
 
 def test_strict_switch_and_mode_agree():
@@ -321,7 +366,7 @@ def _mirror_gated_norm(x, g, w, eps):
 
 
 def test_strict_binds_kda_short_conv_and_gated_norm(monkeypatch, fresh_state):
-    """ARITH v2: Miles' causal_short_conv / rms_norm_gated run the strict ops (golden on CPU)."""
+    """ARITH v2+: Miles' causal_short_conv / rms_norm_gated run the strict ops (golden on CPU)."""
     import torch
 
     monkeypatch.setenv(env.STRICT, "1")

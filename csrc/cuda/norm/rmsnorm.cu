@@ -96,6 +96,63 @@ __global__ void reduce_rows_fp32_left_fold_kernel(
     }
     output[column] = acc;
 }
+
+// Fixed-shape two-stage FP32 row reduction (``tile-tree``): the reduction tree is a function
+// of the row count and ``tile_rows`` only, never of the launch grid.
+//   stage 1: tile t = rows [t * tile_rows, (t + 1) * tile_rows) folded in ascending row order
+//            from +0.0f (rows past the end are skipped, which equals adding +0.0f);
+//   stage 2: a pairwise tree over the tile partials, level by level: at stride s = 1, 2, 4, ...
+//            partial[i] += partial[i + s] for every i that is a multiple of 2s with i + s < n.
+// Every add is __fadd_rn, so no FMA contraction can change the bits.
+constexpr int TILE_TREE_COLS = 32;
+constexpr int TILE_TREE_PAIR_LANES = 32;
+constexpr int TILE_TREE_STAGE1_THREADS = 128;
+
+__global__ void reduce_rows_fp32_tile_partial_kernel(
+    const float* __restrict__ rows,
+    float* __restrict__ partials,
+    int64_t row_count,
+    int64_t columns,
+    int64_t tile_rows
+) {
+    int64_t tile = blockIdx.x;
+    int64_t column = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (column >= columns) {
+        return;
+    }
+    int64_t r0 = tile * tile_rows;
+    int64_t r1 = min(r0 + tile_rows, row_count);
+    float acc = 0.0f;
+#pragma unroll 8
+    for (int64_t row = r0; row < r1; ++row) {
+        acc = __fadd_rn(acc, rows[row * columns + column]);
+    }
+    partials[tile * columns + column] = acc;
+}
+
+__global__ void reduce_rows_fp32_tile_tree_kernel(
+    float* __restrict__ partials,
+    float* __restrict__ output,
+    int64_t tiles,
+    int64_t columns
+) {
+    // one block owns TILE_TREE_COLS columns entirely, so __syncthreads orders the levels
+    int64_t column = static_cast<int64_t>(blockIdx.x) * TILE_TREE_COLS + threadIdx.x;
+    bool active = column < columns;
+    for (int64_t stride = 1; stride < tiles; stride <<= 1) {
+        if (active) {
+            for (int64_t i = static_cast<int64_t>(threadIdx.y) * 2 * stride; i + stride < tiles;
+                 i += static_cast<int64_t>(TILE_TREE_PAIR_LANES) * 2 * stride) {
+                partials[i * columns + column] =
+                    __fadd_rn(partials[i * columns + column], partials[(i + stride) * columns + column]);
+            }
+        }
+        __syncthreads();
+    }
+    if (active && threadIdx.y == 0) {
+        output[column] = tiles > 0 ? partials[column] : 0.0f;
+    }
+}
 #endif
 
 int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows) {
@@ -580,6 +637,32 @@ void reduce_rows_fp32_left_fold_cuda(
         rows.size(0),
         columns
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void reduce_rows_fp32_tile_tree_cuda(
+    torch::Tensor rows,
+    torch::Tensor partials,
+    torch::Tensor output,
+    int64_t tile_rows
+) {
+    const c10::cuda::CUDAGuard device_guard(rows.device());
+    int64_t row_count = rows.size(0);
+    int64_t columns = rows.size(1);
+    int64_t tiles = partials.size(0);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    if (tiles > 0) {
+        dim3 grid1(
+            static_cast<unsigned int>(tiles),
+            static_cast<unsigned int>((columns + TILE_TREE_STAGE1_THREADS - 1) / TILE_TREE_STAGE1_THREADS));
+        reduce_rows_fp32_tile_partial_kernel<<<grid1, TILE_TREE_STAGE1_THREADS, 0, stream>>>(
+            rows.data_ptr<float>(), partials.data_ptr<float>(), row_count, columns, tile_rows);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    dim3 grid2(static_cast<unsigned int>((columns + TILE_TREE_COLS - 1) / TILE_TREE_COLS));
+    dim3 block2(TILE_TREE_COLS, TILE_TREE_PAIR_LANES);
+    reduce_rows_fp32_tile_tree_kernel<<<grid2, block2, 0, stream>>>(
+        partials.data_ptr<float>(), output.data_ptr<float>(), tiles, columns);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 #endif

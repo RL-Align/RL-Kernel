@@ -505,3 +505,79 @@ def test_kda_gated_norm_matches_miles_and_is_invariant(rb):
     with pytest.raises(strict_ops.StrictBindingError, match="no bias"):
         norm(x, g, w, torch.zeros_like(w), "sigmoid", eps=eps)
     assert rb.snapshot()["ops"]["kda_norm"]["visits_by_backend"] == {"cuda": 3}
+
+
+@requires_cuda
+@pytest.mark.skipif(
+    not _ext_has(
+        "rmsnorm_gated_forward", "rmsnorm_gated_backward_dx", "reduce_rows_fp32_tile_tree"
+    ),
+    reason="rl_engine._C without the gated RMSNorm tile tree",
+)
+@pytest.mark.parametrize(
+    "rows",
+    [
+        4096 * 12,  # the 4L/13L fixture and row 55's microbench: 4096 tokens x 12 KDA heads
+        1024 * 96,  # 1024 tokens x the released 96 heads
+        4096 * 12 + 77,  # a ragged last tile
+    ],
+)
+def test_kda_gated_norm_v3_tile_tree_dweight(tmp_path, rows):
+    """ARITH v3: dweight is the fixed-shape tile tree over the same FP32 row contributions;
+    y, dx and dgate are bit-identical to v2 (row fold), only dweight's reduction changes."""
+    from rl_engine.backends.extension import _C
+    from rl_engine.ops.autograd.vjp_fp32 import (
+        reduce_rows_fp32,
+        reduce_rows_fp32_tile_tree_reference,
+        rmsnorm_dweight_rows_fp32,
+    )
+
+    params = env.ARITH_PARAMS["v3"]
+    rb3 = Readback("trainer", mode="strict", backends=env.backend_names({}), out_dir=tmp_path / "3")
+    rb2 = Readback(
+        "trainer",
+        mode="strict",
+        backends=env.backend_names({env.ARITH: "v2"}),
+        out_dir=tmp_path / "2",
+    )
+    norm3 = strict_ops.make_rms_norm_gated(
+        "cuda", rb3, dw_tile_rows=params["kda_norm_dw_tile_rows"]
+    )
+    norm2 = strict_ops.make_rms_norm_gated("cuda", rb2, dw_tile_rows=0)
+    gen = _gen(9)
+    head, eps = 128, 1e-5
+    x = torch.randn(rows, head, device="cuda", generator=gen).bfloat16()
+    g = torch.randn(rows, head, device="cuda", generator=gen).bfloat16()
+    w = (1 + 0.1 * torch.randn(head, device="cuda", generator=gen)).bfloat16()
+    dy = (0.5 + 0.25 * torch.randn(rows, head, device="cuda", generator=gen)).bfloat16()
+
+    def run(norm, xx=x, gg=g, dyy=dy):
+        xs, gs, ws = (t.clone().requires_grad_() for t in (xx, gg, w))
+        y = norm(xs, gs, ws, None, "sigmoid", eps=eps)
+        y.backward(dyy)
+        return y.detach(), xs.grad, gs.grad, ws.grad
+
+    y3, dx3, dg3, dw3 = run(norm3)
+    y2, dx2, dg2, dw2 = run(norm2)
+    assert torch.equal(y3, y2) and torch.equal(dx3, dx2) and torch.equal(dg3, dg2)
+
+    _, rstd = _C.rmsnorm_gated_forward(x, w, g, eps, 0.0, 1)
+    contrib = rmsnorm_dweight_rows_fp32(
+        x, dy.float() * torch.sigmoid(g.float()), rstd=rstd.reshape(rows)
+    )
+    assert torch.equal(dw3, reduce_rows_fp32_tile_tree_reference(contrib, 256).to(w.dtype))
+    assert torch.equal(dw2, reduce_rows_fp32(contrib).to(w.dtype))
+    # same contract up to rounding: both sum the same FP32 contributions
+    assert (dw3.float() - dw2.float()).abs().max().item() <= 1e-2 * dw2.float().abs().max().item()
+
+    again = run(norm3)
+    assert all(torch.equal(a, b) for a, b in zip((y3, dx3, dg3, dw3), again))  # run to run
+    # batch composition: the same packed rows from a [B, S, H] batch give the same bits
+    xb, gb, dyb = (t.reshape(4, rows // 4, head) if rows % 4 == 0 else t for t in (x, g, dy))
+    if rows % 4 == 0:
+        flat = run(norm3, xb.reshape(-1, head), gb.reshape(-1, head), dyb.reshape(-1, head))
+        assert all(torch.equal(a, b) for a, b in zip((y3, dx3, dg3, dw3), flat))
+
+    s3, s2 = rb3.snapshot()["ops"]["kda_norm"], rb2.snapshot()["ops"]["kda_norm"]
+    assert s3["profile"] == "rmsnorm-gated-sigmoid-cuda-v2" and s3["visits_by_backend"]["cuda"] >= 2
+    assert s2["profile"] == "rmsnorm-gated-sigmoid-cuda-v1"
