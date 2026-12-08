@@ -11,8 +11,8 @@
 # logprob-path probe against the Miles source, then the fixture arms for both Miles loss paths
 # (policy: native x2, passthrough, strict x2 on 4 layers, native + strict x2 on 13 layers;
 # score_centering, the K3.1 recipe's loss: native, passthrough, strict x2 on 4 and 13 layers;
-# one 4-layer strict arm under the previous contract ARITH=v1),
-# then prints the comparisons. Arms differ only by RL_KERNEL_KIMI_K31_* variables.
+# one 4-layer strict arm under each previous contract, ARITH=v1 and ARITH=v2),
+# then the gated-norm latency bench, then prints the comparisons. Arms differ only by RL_KERNEL_KIMI_K31_* variables.
 set -u
 RLK=$(pwd)
 : "${MILES_SRC:?set MILES_SRC to the Miles checkout}"
@@ -55,6 +55,9 @@ run l4-native-b "${F4[@]}" --out "$OUT/l4-native-b"
 # the previous contract (KDA short conv + gated norm native): shows what ARITH v2 changes
 run l4-strict-v1 "${S[@]}" RL_KERNEL_KIMI_K31_ARITH=v1 RL_KERNEL_KIMI_K31_READBACK_DIR="$OUT/l4-strict-v1/rb" \
   "${F4[@]}" --out "$OUT/l4-strict-v1"
+# ARITH v2 (gated-norm dweight by the row fold): same forward as v3, different norm weight grad
+run l4-strict-v2 "${S[@]}" RL_KERNEL_KIMI_K31_ARITH=v2 RL_KERNEL_KIMI_K31_READBACK_DIR="$OUT/l4-strict-v2/rb" \
+  "${F4[@]}" --out "$OUT/l4-strict-v2"
 F13=(python3 -m $M --layers 13 --experts "${EXPERTS13:-32}")
 run l13-native "${F13[@]}" --out "$OUT/l13-native"
 for arm in strict-a strict-b; do
@@ -74,9 +77,13 @@ for L in 4 13; do
   done
 done
 
+python3 benchmarks/benchmark_kimi_k31_kda_norm.py --out "$OUT/kda_norm_latency.json" \
+  > "$OUT/kda_norm_latency.log" 2>&1
+echo "kda_norm_latency rc=$?"
+
 C=(python3 -m $M compare)
 for pair in "l4-native l4-pass" "l4-strict-a l4-strict-b" "l4-native l4-native-b" \
-            "l4-native l4-strict-a" "l4-strict-v1 l4-strict-a" \
+            "l4-native l4-strict-a" "l4-strict-v1 l4-strict-a" "l4-strict-v2 l4-strict-a" \
             "l13-strict-a l13-strict-b" "l13-native l13-strict-a" \
             "sc-l4-native sc-l4-pass" "sc-l4-strict-a sc-l4-strict-b" "sc-l4-native sc-l4-strict-a" \
             "sc-l13-strict-a sc-l13-strict-b" "sc-l13-native sc-l13-strict-a"; do
@@ -106,9 +113,22 @@ for rb in sorted(out.glob("*/rb")):
             o = s["ops"][op]
             print(f"{'':16s} {op}: requested={o['requested']} actual={o['actual']}"
                   f" entries={o.get('entries')}")
+    profiles = {}
+    for f in rb.glob("*.jsonl"):
+        last = [ln for ln in f.read_text().splitlines() if ln.strip()][-1]
+        profiles.update({op: v.get("profile") for op, v in json.loads(last)["ops"].items()})
+    print(f"{'':16s} kda_norm profile={profiles.get('kda_norm')}")
 text = (out / "logp_paths_probe.json").read_text()
 probe = json.loads(text[text.index("{"):]) if "{" in text else {}
 print("logp_paths_probe ok =", probe.get("ok"))
+lat = out / "kda_norm_latency.json"
+if lat.exists():
+    for row in json.loads(lat.read_text())["rows"]:
+        print(f"  latency {row['impl']:24s} fwd {row['fwd_ms']:.3f} ms  fwd+bwd {row['fwd_bwd_ms']:.3f} ms")
+for f in sorted(out.glob("cmp-l4-strict-v2--*.json")):
+    text = f.read_text()
+    d = json.loads(text[text.index("{"):])
+    print(f"  {f.stem}: grad_sha_equal {d.get('grad_sha_equal')}")
 for module, paths in sorted(probe.get("kda_paths", {}).items()):
     for attr, e in sorted(paths.items()):
         print(f"  {module.rsplit('.', 1)[-1]}.{attr}: exists={e['exists']} hooked={e['hooked']}")
