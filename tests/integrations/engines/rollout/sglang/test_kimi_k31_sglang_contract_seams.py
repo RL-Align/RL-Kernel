@@ -368,13 +368,16 @@ def test_selected_logp_refuses_uneven_vocab_shards(monkeypatch):
         cs.selected_logp(torch.randn(2, 64), torch.tensor([0, 1]), "reference")
 
 
-def _sampling(temps, greedy=False, custom=False):
+def _sampling(temps, greedy=False, custom=False, support=None):
     return SimpleNamespace(temperatures=temps, is_all_greedy=greedy,
-                           has_custom_logit_processor=custom)  # fmt: skip
+                           has_custom_logit_processor=custom,
+                           sampling_support_logprobs_capture_indices=support)  # fmt: skip
 
 
-def _native_sampler(self, logits_output, sampling_info, return_logprob, *_, **__):
-    """SGLang's in-place pattern: scale, softmax, sample, write the logprobs."""
+def _native_sampler(self, logits_output, sampling_info, return_logprob, top_nums=(),
+                    token_ids=(), *_, **__):  # fmt: skip
+    """SGLang's in-place pattern: scale, softmax, sample, write the logprobs (top-k by
+    ``torch.topk`` of the log-softmax, as SGLang's ``get_top_logprobs``)."""
     logits = logits_output.next_token_logits
     if not sampling_info.is_all_greedy:
         logits.div_(sampling_info.temperatures)
@@ -383,12 +386,56 @@ def _native_sampler(self, logits_output, sampling_info, return_logprob, *_, **__
     logits[:] = torch.softmax(logits, -1)  # the probs overwrite the logits
     if return_logprob:
         logits_output.next_token_logprobs = lp.gather(1, ids[:, None])[:, 0]
+        if any(top_nums):
+            v, i = lp.topk(max(top_nums), dim=-1)
+            logits_output.next_token_top_logprobs_val = [v[r, :k] for r, k in enumerate(top_nums)]
+            logits_output.next_token_top_logprobs_idx = [i[r, :k] for r, k in enumerate(top_nums)]
+        if any(t is not None for t in token_ids):
+            logits_output.next_token_token_ids_logprobs_val = [
+                lp[r, torch.tensor(t or [], dtype=torch.long)] for r, t in enumerate(token_ids)
+            ]
+            logits_output.next_token_token_ids_logprobs_idx = [t or [] for t in token_ids]
     return ids
 
 
 def _logits(rows=5, vocab=64 * 4):
     return SimpleNamespace(next_token_logits=torch.randn(rows, vocab) * 3,
-                           next_token_logprobs=None)  # fmt: skip
+                           next_token_logprobs=None, next_token_top_logprobs_val=None,
+                           next_token_top_logprobs_idx=None,
+                           next_token_token_ids_logprobs_val=None,
+                           next_token_token_ids_logprobs_idx=None)  # fmt: skip
+
+
+def _ws2_lse(z, tiles):
+    from rl_engine.contracts.operators.logprob import (  # fmt: skip
+        LogprobContract,
+        LogprobDType,
+        LogprobRole,
+        MaskSpec,
+        ReductionSpec,
+        ShardingSpec,
+    )
+    from rl_engine.reference.logprob.vocab_parallel_logp import VocabParallelLogprobOp
+
+    rows, vocab = z.shape
+    spec = LogprobContract(
+        role=LogprobRole.INFER, dtype=LogprobDType.FP32,
+        mask=MaskSpec(num_tokens=rows, active_mask=(True,) * rows),
+        sharding=ShardingSpec(tp_rank=0, tp_world_size=1, vocab_shard_bounds=((0, vocab),),
+                              real_vocab_size=vocab, padded_vocab_size=vocab),
+        reduction=ReductionSpec(),
+    )  # fmt: skip
+    ids = torch.zeros(rows, dtype=torch.long)
+    return VocabParallelLogprobOp().apply(z, ids, contract=spec, num_vocab_tiles=tiles)[1]
+
+
+def _sorted_reference(z, k):
+    """Independent order: value descending, equal values to the larger id, by a plain sort."""
+    vocab = z.shape[1]
+    ids = torch.arange(vocab).expand_as(z)
+    # a stable descending sort of the ids reversed puts the larger id first among ties
+    order = torch.sort(z.flip(1), dim=1, descending=True, stable=True).indices
+    return (vocab - 1 - order)[:, :k], ids
 
 
 @pytest.mark.parametrize("greedy", [False, True])
@@ -430,25 +477,120 @@ def test_sampler_without_logprobs_is_untouched():
     assert out.next_token_logprobs is None and _count(ctx, "logp") == 0
 
 
+@pytest.mark.parametrize("greedy", [False, True])
+def test_sampler_strict_top_logprobs_are_ws2_over_a_stable_top_k(greedy, tmp_path):
+    cs._NATIVE["sampler_forward"] = _native_sampler
+    ctx = _ctx("strict", {**IMPLS, "logp": "reference"}, capture=str(tmp_path))
+    cs.activate(ctx)
+    out = _logits(rows=4)
+    # ties: equal logits must rank the larger id first, whatever torch.topk does
+    out.next_token_logits[0, 10] = out.next_token_logits[0, 200] = 50.0
+    raw = out.next_token_logits.clone()
+    temps = torch.full((4, 1), 0.8)
+    top_nums = [3, 0, 7, 7]
+    ids = cs._sampler_forward(None, out, _sampling(temps, greedy), True, top_nums, [None] * 4,
+                              None)  # fmt: skip
+    z = raw if greedy else raw / temps
+    lse = _ws2_lse(z, _tiles())
+    ref_ids, _ = _sorted_reference(z, 7)
+    for r, k in enumerate(top_nums):
+        assert torch.equal(out.next_token_top_logprobs_idx[r], ref_ids[r, :k])
+        assert torch.equal(out.next_token_top_logprobs_val[r], z[r, ref_ids[r, :k]] - lse[r])
+    assert out.next_token_top_logprobs_idx[0][:2].tolist() == [200, 10]
+    # the sampled token, when it is a candidate, carries its returned logprob bit for bit
+    for r in (0, 2, 3):
+        hit = (out.next_token_top_logprobs_idx[r] == ids[r]).nonzero()
+        assert hit.numel() == 1
+        assert torch.equal(
+            out.next_token_top_logprobs_val[r][hit[0, 0]], out.next_token_logprobs[r]
+        )
+    assert _count(ctx, "logp") == 1
+    saved = torch.load(next(tmp_path.glob("logp-*.pt")), weights_only=False)
+    assert saved["kind"] == "sample_top-w0" and saved["top_nums"] == top_nums
+    assert torch.equal(saved["top_ids"][3], out.next_token_top_logprobs_idx[3])
+
+
+def test_sampler_strict_token_id_logprobs_use_the_ws2_normaliser():
+    cs._NATIVE["sampler_forward"] = _native_sampler
+    cs.activate(_ctx("strict", {**IMPLS, "logp": "reference"}))
+    out = _logits(rows=3)
+    raw = out.next_token_logits.clone()
+    wanted = [[5, 1, 5], None, []]
+    cs._sampler_forward(None, out, _sampling(torch.ones(3, 1)), True, [0, 0, 0], wanted, None)
+    lse = _ws2_lse(raw, _tiles())
+    vals = out.next_token_token_ids_logprobs_val
+    assert torch.equal(vals[0], raw[0, [5, 1, 5]] - lse[0])
+    assert vals[1].numel() == 0 and vals[2].numel() == 0
+    assert out.next_token_token_ids_logprobs_idx == [[5, 1, 5], [], []]
+    assert out.next_token_top_logprobs_val is None
+
+
+def test_sampler_noop_control_serves_sglang_top_logprobs(tmp_path):
+    cs._NATIVE["sampler_forward"] = _native_sampler
+    ctx = _ctx("noop_control", {**IMPLS, "logp": "reference"}, capture=str(tmp_path))
+    cs.activate(ctx)
+    out = _logits(rows=2)
+    raw = out.next_token_logits.clone()
+    cs._sampler_forward(None, out, _sampling(torch.ones(2, 1)), True, [4, 4], [None] * 2, None)
+    v, i = torch.log_softmax(raw, -1).topk(4, dim=-1)
+    assert torch.equal(out.next_token_top_logprobs_idx[1], i[1])
+    torch.testing.assert_close(out.next_token_top_logprobs_val[1], v[1])
+    saved = torch.load(next(tmp_path.glob("logp-*.pt")), weights_only=False)
+    assert saved["kind"] == "sample_top-w0"
+
+
 @pytest.mark.parametrize(
     "kwargs, message",
     [
-        ({"top": [0, 2]}, "top / token-id"),
-        ({"ids": [None, [3]]}, "top / token-id"),
+        ({"top": [0, 257]}, "outside"),
+        ({"top": [0, 2049]}, "outside"),
+        ({"ids": [None, [256]]}, "outside"),
+        ({"support": torch.tensor([0])}, "support-mode"),
         ({"custom": True}, "custom logit"),
         ({"watermark": True}, "watermark"),
     ],
 )
 def test_sampler_strict_fails_closed(kwargs, message):
     cs._NATIVE["sampler_forward"] = _native_sampler
-    cs.activate(_ctx("strict"))
+    cs.activate(_ctx("strict", {**IMPLS, "logp": "reference"}))
     out = _logits(rows=2)
+    sampling = _sampling(torch.ones(2, 1), custom=kwargs.get("custom", False),
+                         support=kwargs.get("support"))  # fmt: skip
+    native = cs._NATIVE["sampler_forward"]
+    cs._NATIVE["sampler_forward"] = lambda s, lo, si, rl, tn, ti, *a, **k: native(
+        s, lo, si, rl, [0] * len(tn), [None] * len(ti), *a, **k)  # fmt: skip
     with pytest.raises(cs.StrictSeamError, match=message):
         cs._sampler_forward(
-            None, out, _sampling(torch.ones(2, 1), custom=kwargs.get("custom", False)), True,
+            None, out, sampling, True,
             kwargs.get("top", [0, 0]), kwargs.get("ids", [None, None]), None,
             logprob_logits=out.next_token_logits if kwargs.get("watermark") else None,
         )  # fmt: skip
+
+
+def test_prefill_only_top_and_token_id_logprobs_are_refused_in_strict_only():
+    cs._NATIVE["compute_logprobs_only"] = lambda self, *a, **k: "native"
+    cs.activate(_ctx("strict"))
+    # a prompt-scoring request asks for neither: SGLang returns nothing, nothing to bind
+    assert cs._compute_logprobs_only(None, None, None, [0, 0], [None, []]) == "native"
+    for top, ids in (([0, 5], [None, None]), ([0, 0], [None, [3]])):
+        with pytest.raises(cs.StrictSeamError, match="prefill-only"):
+            cs._compute_logprobs_only(None, None, None, top, ids)
+    cs.activate(_ctx("noop_control"))
+    assert cs._compute_logprobs_only(None, None, None, [5], [[3]]) == "native"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_top_logprobs_equal_the_golden():
+    pytest.importorskip("rl_engine._C")
+    from rl_engine.backends.extension import _C
+
+    if not hasattr(_C, "stable_topk_per_row_out"):
+        pytest.skip("rl_engine._C lacks stable_topk_per_row_out")
+    z = (torch.randn(9, 163840, device="cuda") * 4).round()  # many ties
+    lse = torch.logsumexp(z, -1)
+    got_v, got_i = cs.top_logprobs(z, lse, 128, "cuda")
+    ref_v, ref_i = cs.top_logprobs(z, lse, 128, "reference")
+    assert torch.equal(got_i, ref_i) and torch.equal(got_v, ref_v)
 
 
 def _native_input(self, *, pruned_states, input_logprob_indices, get_logits_fn,
@@ -527,7 +669,7 @@ def test_install_class_hooks_replaces_sglang_methods_once(monkeypatch):
         "sglang.srt.layers.attn_residual": (
             "AttnResidual", ("forward", "forward_sp_all_gather", "forward_sp_reduce_scatter")),
         "sglang.srt.layers.logprob_processor": ("InputLogprobProcessor", ("forward",)),
-        "sglang.srt.layers.sampler": ("Sampler", ("forward",)),
+        "sglang.srt.layers.sampler": ("Sampler", ("forward", "compute_logprobs_only")),
     }  # fmt: skip
     for modname, (cls_name, methods) in specs.items():
         cls = type(cls_name, (), {m: (lambda self, *a, **k: m) for m in methods})
@@ -540,10 +682,11 @@ def test_install_class_hooks_replaces_sglang_methods_once(monkeypatch):
     assert classes["AttnResidual"].forward is cs._attn_res_forward
     assert classes["DSATopKBackend"].topk_func is cs._topk_func
     assert classes["Sampler"].forward is cs._sampler_forward
+    assert classes["Sampler"].compute_logprobs_only is cs._compute_logprobs_only
     assert classes["InputLogprobProcessor"].forward is cs._input_logprob_forward
     natives = dict(cs._NATIVE)
     cs.install_class_hooks()  # idempotent: the natives are not re-read from the hooks
-    assert cs._NATIVE == natives and len(natives) == 6
+    assert cs._NATIVE == natives and len(natives) == 7
 
 
 def test_unfuse_dsa_topk_sets_sglang_switch(monkeypatch):
@@ -923,3 +1066,63 @@ def test_strict_kda_norm_seam_is_the_trainers_operator(tmp_path):
     _recompute_accepts_and_rejects(
         "kda_norm", torch.load(next(tmp_path.glob("kda_norm-*.pt")), weights_only=False)
     )
+
+
+@pytest.mark.skipif(
+    not _has_ext("deterministic_logp_tile_stats", "stable_topk_per_row_out"),
+    reason="needs CUDA and rl_engine._C",
+)
+def test_strict_top_logprobs_recompute_accepts_and_rejects(tmp_path):
+    """Miles' score-centering request (top-128) and token-id logprobs on the CUDA path:
+    the offline recompute reproduces both and rejects a one-ulp value or a swapped id."""
+    cs._NATIVE["sampler_forward"] = _native_sampler
+    ctx = _ctx("strict", capture=str(tmp_path), device="cuda")
+    cs.activate(ctx)
+    rows, vocab = 6, 163840
+    out = _logits(rows=rows, vocab=vocab)
+    out.next_token_logits = (out.next_token_logits.cuda() * 2).round()  # many ties
+    temps = torch.full((rows, 1), 0.8, device="cuda")
+    wanted = [[0, 5, 9], None, [], [163839], None, [1]]
+    cs._sampler_forward(None, out, _sampling(temps), True, [128] * rows, wanted, None)
+    rec = torch.load(next(tmp_path.glob("logp-*.pt")), weights_only=False)
+    assert rec["kind"] == "sample_top-w0"
+    probe = _probe()
+    row = probe.RECOMPUTE["logp"](rec)
+    assert probe._mismatches(row) == 0 and row["elements"] == rows + 2 * 128 * rows + 5, row
+    bumped = [t.clone() for t in rec["top_vals"]]
+    bumped[3] = _bump_one_ulp(bumped[3])
+    assert probe.RECOMPUTE["logp"]({**rec, "top_vals": bumped})["top_vals_mismatch"] > 0
+    swapped = [t.clone() for t in rec["top_ids"]]
+    swapped[1][[0, 1]] = swapped[1][[1, 0]]
+    assert probe.RECOMPUTE["logp"]({**rec, "top_ids": swapped})["top_ids_mismatch"] > 0
+    tid = [t.clone() for t in rec["token_ids_vals"]]
+    tid[0] = _bump_one_ulp(tid[0])
+    assert probe.RECOMPUTE["logp"]({**rec, "token_ids_vals": tid})["token_ids_mismatch"] > 0
+
+
+def _fake_conv_decode(x, weight, state, rows, check_slots=True):
+    """Stand-in for #983's decode with the same in-place contract: shift in x, y = sum."""
+    y = (state[rows] * weight[:, :-1]).sum(-1) + x * weight[:, -1]
+    state[rows] = torch.cat([state[rows, :, 1:], x[:, :, None]], dim=-1)
+    return y
+
+
+def test_conv_decode_pad_rows_never_touch_a_live_slot(monkeypatch):
+    """SGLang hands out slots 1..size and reserves row 0 for pads; a CUDA-graph pad row
+    carries slot -1, which under Python indexing is row ``size``, a live slot."""
+    from rl_engine.ops.linear_attn import k31_short_conv
+
+    monkeypatch.setattr(k31_short_conv, "kda_short_conv_decode_", _fake_conv_decode)
+    size, C, W = 4, 3, 2
+    storage = torch.randn(size + 1, W, C)  # SGLang's [slots, K - 1, C] pool
+    weight = torch.randn(C, W + 1)
+    x = torch.randn(3, C)
+    live = torch.tensor([2, size])  # the last slot is live
+    ref_pool = storage.clone()
+    y_ref, _, _ = ks.conv_decode(x[:2], weight, ref_pool.transpose(1, 2), live)
+    padded_pool = storage.clone()
+    y, _, _ = ks.conv_decode(x, weight, padded_pool.transpose(1, 2), torch.tensor([2, size, -1]))
+    assert torch.equal(padded_pool, ref_pool)  # live slots updated once, row 0 untouched
+    assert torch.equal(y[:2], y_ref)
+    assert torch.equal(padded_pool[0], storage[0])
+    assert not torch.equal(padded_pool[size], storage[size])

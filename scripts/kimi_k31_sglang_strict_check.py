@@ -70,7 +70,9 @@ MODES = ("native", "passthrough", "strict", "noop_control")
 
 # Miles' 4-layer Kimi-K3.1 rollout flags (scripts/run_kimi_k3.py, rollout_bf16), plus
 # what a dummy, tokenizer-less fixture needs and what strict KDA requires (no radix
-# track snapshots: --disable-radix-cache).
+# track snapshots: --disable-radix-cache). The KDA state pool has exactly as many slots
+# as running requests, so a full batch holds every slot, including the last one, which
+# a CUDA-graph pad row's slot -1 aliases under Python indexing (gate G8).
 SERVER_FLAGS = [
     "--load-format",
     "dummy",
@@ -86,7 +88,7 @@ SERVER_FLAGS = [
     "--max-running-requests",
     "16",
     "--max-mamba-cache-size",
-    "32",
+    "16",
     "--disable-radix-cache",
     "--chunked-prefill-size",
     "1024",
@@ -280,6 +282,106 @@ def generate_sampled(server: Server, ids: list[int], n: int) -> dict:
     return {"tokens": [t for _, t, _ in rows], "logprobs": [lp for lp, _, _ in rows]}
 
 
+TOP_K = 128  # Miles' K3.1 score-centering recipe: --rollout-top-logprobs-num 128
+TOKEN_IDS = [0, 1, 7, 100, 1000, 65535]
+
+
+def _flat_b64(meta: dict, field: str, dtype: str, shape: list[int]) -> list:
+    import base64
+
+    import numpy as np
+
+    wire = np.dtype(meta[f"{field}_flat_b64_dtype"]).newbyteorder("<")
+    raw = base64.b64decode(meta[f"{field}_flat_b64"])
+    return np.frombuffer(raw, dtype=wire).astype(dtype).reshape(shape).tolist()
+
+
+def generate_topk(server: Server, ids: list[int], n: int, temperature: float = 0.8) -> dict:
+    """Miles' score-centering request: sampled tokens with the top-128 candidates as
+    base64 flat arrays, explicit temperature / top_p / top_k / min_p."""
+    out = server.post(
+        "/generate",
+        {
+            "input_ids": ids,
+            "return_logprob": True,
+            "top_logprobs_num": TOP_K,
+            "return_flat_raw_output_top_logprobs": True,
+            "return_flat_raw_top_logprobs_b64": True,
+            "sampling_params": {"max_new_tokens": n, "temperature": temperature, "top_p": 1.0,
+                                "top_k": -1, "min_p": 0.0, "ignore_eos": True},
+        },
+    )  # fmt: skip
+    meta = out["meta_info"]
+    rows = meta["output_token_logprobs"]
+    shape = meta["output_top_logprobs_shape"]
+    return {
+        "tokens": [t for _, t, _ in rows],
+        "logprobs": [lp for lp, _, _ in rows],
+        "top_ids": _flat_b64(meta, "output_top_logprobs_idx", "int64", shape),
+        "top_vals": _flat_b64(meta, "output_top_logprobs_val", "float32", shape),
+    }
+
+
+def generate_topk_greedy(server: Server, ids: list[int], n: int) -> dict:
+    """The same request greedy. The fixture's next-token distribution is close to flat
+    over the vocabulary, so a token sampled at temperature 0.8 is almost never among the
+    top 128; the greedy token is the top candidate, which lets G7 check that a served
+    candidate value equals the token's returned logprob bit for bit."""
+    return generate_topk(server, ids, n, temperature=0.0)
+
+
+def generate_token_ids(server: Server, ids: list[int], n: int) -> dict:
+    """Greedy tokens with the logprobs of fixed token ids at every step."""
+    out = server.post(
+        "/generate",
+        {
+            "input_ids": ids,
+            "return_logprob": True,
+            "token_ids_logprob": TOKEN_IDS,
+            "sampling_params": {"max_new_tokens": n, "temperature": 0, "ignore_eos": True},
+        },
+    )
+    meta = out["meta_info"]
+    rows = meta["output_token_logprobs"]
+    return {
+        "tokens": [t for _, t, _ in rows],
+        "logprobs": [lp for lp, _, _ in rows],
+        "token_ids_vals": [[e[0] for e in step] for step in meta["output_token_ids_logprobs"]],
+        "token_ids": [[e[1] for e in step] for step in meta["output_token_ids_logprobs"]],
+    }
+
+
+SHRINK_LEN, SHRINK_SHORT, SHRINK_AT = 24, (0, 8), 4
+
+
+def shrink_probe(server: Server, ps: list[list[int]]) -> dict:
+    """16 greedy requests in one batch (one prefill batch, decode graph bucket 16), then
+    the same batch with one request stopping after SHRINK_AT tokens: from there the
+    decode graph replays with a pad row. The survivors must match the full batch."""
+    batch = [p[:48] for p in ps[:16]]
+
+    def run(lens: list[int]) -> list[dict]:
+        out = server.post(
+            "/generate",
+            {
+                "input_ids": batch,
+                "return_logprob": True,
+                "sampling_params": [
+                    {"max_new_tokens": n, "temperature": 0, "ignore_eos": True} for n in lens
+                ],
+            },
+        )
+        rows = [o["meta_info"]["output_token_logprobs"] for o in out]
+        return [{"tokens": [t for _, t, _ in r], "logprobs": [lp for lp, _, _ in r]} for r in rows]
+
+    res: dict[str, Any] = {"ref": run([SHRINK_LEN] * 16)}
+    for short in SHRINK_SHORT:
+        lens = [SHRINK_LEN] * 16
+        lens[short] = SHRINK_AT
+        res[f"short{short}"] = run(lens)
+    return res
+
+
 def run_many(fn, args: list, workers: int) -> list:
     if workers == 1:
         return [fn(*x) for x in args]
@@ -431,6 +533,9 @@ def cmd_probe(a: argparse.Namespace) -> None:
             ("gen_solo", generate, gen_args, 1),
             ("gen_conc16", generate, gen_args, 16),
             ("gen_sampled", generate_sampled, [(server, p, 8) for p in ps[:4]], 4),
+            ("gen_topk", generate_topk, [(server, p, 8) for p in ps[:3] + ps[-1:]], 4),
+            ("gen_topk_greedy", generate_topk_greedy, [(server, p, 4) for p in ps[:2]], 2),
+            ("gen_tokenids", generate_token_ids, [(server, p, 4) for p in ps[:2]], 2),
         ):
             t0 = time.time()
             res[key + suffix] = run_many(fn, args, workers)
@@ -439,6 +544,7 @@ def cmd_probe(a: argparse.Namespace) -> None:
     try:
         res["fixture_init"] = weight_update(server, a.tp, fixture_init_tensors(a.layers))
         block("")
+        res["gen_shrink"] = shrink_probe(server, ps)
         if a.tput:
             short = ps[:16]
             args = [(server, short[i % 16], a.tput_tokens) for i in range(a.tput)]
@@ -540,6 +646,72 @@ def _topk_window() -> int:
 
     # position j scores token j + 1, whose query attends to j + 2 keys
     return load_release_config_dict()["text_config"]["dsa_config"]["index_topk"] - 1
+
+
+def topk_consistency(run: dict) -> dict:
+    """What a score-centering client reads, as served: per generated token TOP_K distinct
+    candidate ids, values non-increasing, the sampled token's candidate value equal to
+    its returned logprob bit for bit (wherever the token is a candidate: always in the
+    greedy series, rarely at temperature 0.8 on the fixture); token-id logprobs for every
+    requested id."""
+    import struct
+
+    def bits(v: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", v))[0]
+
+    out = {"tokens": 0, "bad_width": 0, "duplicate_ids": 0, "not_sorted": 0,
+           "sampled_candidates": 0, "sampled_value_mismatch": 0, "token_id_rows": 0,
+           "token_id_bad": 0}  # fmt: skip
+    for key in [k for k in run if k.startswith("gen_topk")]:
+        for row in run[key]:
+            for t, lp, ids, vals in zip(row["tokens"], row["logprobs"], row["top_ids"],
+                                        row["top_vals"], strict=True):  # fmt: skip
+                out["tokens"] += 1
+                out["bad_width"] += len(ids) != TOP_K
+                out["duplicate_ids"] += len(set(ids)) != len(ids)
+                out["not_sorted"] += any(a < b for a, b in zip(vals, vals[1:]))
+                if t in ids:
+                    out["sampled_candidates"] += 1
+                    out["sampled_value_mismatch"] += bits(vals[ids.index(t)]) != bits(lp)
+    for key in [k for k in run if k.startswith("gen_tokenids")]:
+        for row in run[key]:
+            for ids, vals in zip(row["token_ids"], row["token_ids_vals"], strict=True):
+                out["token_id_rows"] += 1
+                out["token_id_bad"] += ids != TOKEN_IDS or len(vals) != len(TOKEN_IDS)
+    out["ok"] = (
+        out["tokens"] > 0
+        and out["sampled_candidates"] > 0
+        and out["token_id_rows"] > 0
+        and not any(out[k] for k in ("bad_width", "duplicate_ids", "not_sorted",
+                                     "sampled_value_mismatch", "token_id_bad"))  # fmt: skip
+    )
+    return out
+
+
+def shrink_check(run: dict | None) -> dict | None:
+    """Survivors of a mid-decode batch shrink vs the full batch, bitwise."""
+    if not run or "gen_shrink" not in run:
+        return None
+    s = run["gen_shrink"]
+    out: dict[str, Any] = {}
+    for short in SHRINK_SHORT:
+        rows = s[f"short{short}"]
+        survivors = [i for i in range(len(rows)) if i != short]
+        cmp = compare_lists([s["ref"][i] for i in survivors], [rows[i] for i in survivors])
+        cmp["short_row_prefix_equal"] = (
+            rows[short]["tokens"] == s["ref"][short]["tokens"][:SHRINK_AT]
+        )
+        cmp["diverged_rows"] = [
+            i for i in survivors
+            if s["ref"][i]["tokens"] != rows[i]["tokens"]
+            or bool((_bits(s["ref"][i]["logprobs"]) != _bits(rows[i]["logprobs"])).any())
+        ]  # fmt: skip
+        out[f"short{short}"] = cmp
+    out["ok"] = all(
+        v["bit_mismatch"] == 0 and v["token_mismatch_rows"] == 0 and v["short_row_prefix_equal"]
+        for v in out.values()
+    )
+    return out
 
 
 def _solo_equal(cmp: dict) -> bool:
@@ -673,7 +845,10 @@ def recompute_dsa_topk(rec: dict) -> dict:
 def recompute_logp(rec: dict) -> dict:
     """WS2 at TP 1 with the served contract's tile count: ``num_vocab_tiles`` are global
     tiles of the whole vocabulary, so the op is TP-invariant (each rank reduces the
-    tiles of its shard, the merge runs in global tile order)."""
+    tiles of its shard, the merge runs in global tile order). Top-logprob and token-id
+    captures are checked against the same normaliser."""
+    import torch
+
     from rl_engine.contracts.operators.logprob import (
         LogprobContract,
         LogprobDType,
@@ -698,11 +873,46 @@ def recompute_logp(rec: dict) -> dict:
         ),
         reduction=ReductionSpec(),
     )  # fmt: skip
-    out, _ = _logp_op(rec["impl"]).apply(
+    out, lse = _logp_op(rec["impl"]).apply(
         z, ids, contract=spec, num_vocab_tiles=rec["num_vocab_tiles"]
     )
     served = rec["out"].cuda().reshape(-1)
-    return {"out_mismatch": _eq(out, served.float()), "elements": out.numel()}
+    res = {"out_mismatch": _eq(out, served.float()), "elements": out.numel()}
+    if rec.get("top_nums"):
+        top = _recompute_top_logprobs(rec, z, lse)
+        res["elements"] += top.pop("top_elements")
+        res.update(top)
+    if rec.get("token_ids_req"):
+        bad = n = 0
+        for r, (wanted, got) in enumerate(zip(rec["token_ids_req"], rec["token_ids_vals"],
+                                              strict=True)):  # fmt: skip
+            want = z[r, torch.tensor(wanted, dtype=torch.long, device=z.device)] - lse[r]
+            bad += _eq(want, got.cuda().float())
+            n += len(wanted)
+        res["token_ids_mismatch"] = bad
+        res["elements"] += n
+    return res
+
+
+def _recompute_top_logprobs(rec: dict, z: Any, lse: Any) -> dict:
+    """Top-k ids by the PyTorch golden of the stable top-k (higher value first, equal FP32
+    bits to the larger id), values ``z[id] - lse`` of the TP1 WS2 recompute."""
+    import torch
+
+    from rl_engine.kernels.ops.pytorch.topk.stable_topk import stable_topk_per_row
+
+    nums = rec["top_nums"]
+    rows, vocab = z.shape
+    starts = torch.zeros(rows, dtype=torch.int32, device=z.device)
+    ends = torch.full((rows,), vocab, dtype=torch.int32, device=z.device)
+    ids = stable_topk_per_row(z, starts, ends, max(nums)).long()
+    vals = z.gather(1, ids) - lse[:, None]
+    ids_bad = vals_bad = n = 0
+    for r, k in enumerate(nums):
+        ids_bad += _eq(ids[r, :k], rec["top_ids"][r].cuda().long())
+        vals_bad += _eq(vals[r, :k], rec["top_vals"][r].cuda().float())
+        n += 2 * k
+    return {"top_ids_mismatch": ids_bad, "top_vals_mismatch": vals_bad, "top_elements": n}
 
 
 def recompute_kda_conv(rec: dict) -> dict:
@@ -963,7 +1173,9 @@ def cmd_gate(a: argparse.Namespace) -> None:
         # chunked-prefill continuation: recurrence and conv start from the slot's state
         needed += ["kda/extend_cached-w1", "kda_conv/extend_cached-w1"]
         # returned logprobs: sampled output tokens and prompt tokens
-        needed += [f"logp/{k}-{w}" for k in ("sample", "prompt") for w in ("w1", "w2")]
+        needed += [
+            f"logp/{k}-{w}" for k in ("sample", "sample_top", "prompt") for w in ("w1", "w2")
+        ]
         gates["G3_strict_seams_bitwise"] = {
             "ok": rec_strict["mismatched_calls"] == 0
             and all(groups.get(n, {}).get("calls", 0) > 0 for n in needed),
@@ -1015,6 +1227,28 @@ def cmd_gate(a: argparse.Namespace) -> None:
             "windowed": windowed,
             "full": compare_runs(strict_e, strict_g),
             "native_vs_native_repeat": noise,
+        }
+    shrink = {
+        n: shrink_check(x)
+        for n, x in (("strict-graph", strict_g), ("native", native),
+                     ("passthrough", passthrough), ("strict-eager", strict_e))
+    }  # fmt: skip
+    if shrink["strict-graph"] is not None:
+        # the graph server is the one that pads; eager servers run the survivors at a
+        # smaller M, which batch-variant GEMMs outside the seams may round differently
+        gates["G8_strict_decode_batch_shrink"] = {
+            "ok": bool(shrink["strict-graph"]["ok"]),
+            "gated": "strict graph server: survivors of a mid-decode shrink == full batch",
+            "per_server": shrink,
+        }
+    if strict_g and strict_e:
+        per = {
+            n: topk_consistency(x)
+            for n, x in (("strict-graph", strict_g), ("strict-eager", strict_e))
+        }
+        gates["G7_strict_top_logprobs_served"] = {
+            "ok": all(v["ok"] for v in per.values()),
+            "per_server": per,
         }
     tput = {}
     for name in ("native", "passthrough", "strict-graph", "native-eager", "strict-eager-tput"):

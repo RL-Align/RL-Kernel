@@ -10,10 +10,12 @@
     SGLang's FP32 conv weights. SGLang keeps its conv-state pool, laid out
     ``[slots, K - 1, C]`` and handed to the conv as the ``[slots, C, K - 1]`` view; the
     seam gathers the request rows into the op's contiguous BF16 ``[N, C, K - 1]``, runs
-    the op and scatters the new state back. A CUDA-graph pad row carries slot ``-1``,
-    which indexes the pool's spare last row (SGLang allocates ``size + 1`` rows), so
-    pads never touch a live slot. #983 makes chunked prefill + decode equal a one-shot
-    prefill bit for bit, which is what the trainer runs.
+    the op and scatters the new state back. A CUDA-graph pad row carries slot ``-1``
+    (SGLang's ``PAD_SLOT_ID``, which its own kernels skip). Under Python indexing ``-1``
+    is the pool's last row, a live slot: SGLang reserves row 0 as the dummy target and
+    hands out ``1 .. size``. The seam therefore reads pad rows from row 0 and writes row
+    0's own bytes back, so a pad never touches a live slot. #983 makes chunked prefill
+    + decode equal a one-shot prefill bit for bit, which is what the trainer runs.
 ``kda_norm``
     the KDA output norm, ``KimiK3`` ``o_norm`` (``FusedRMSNormGated``, sigmoid gate) ->
     ``rmsnorm_gated_cuda(..., activation="sigmoid")`` (``rmsnorm-gated-sigmoid-cuda-v1``),
@@ -81,16 +83,25 @@ def conv_prefill(
 def conv_decode(
     x: torch.Tensor, weight: torch.Tensor, pool_view: torch.Tensor, slots: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``(y, state_before, state_after)`` of one decode token per row; writes the state."""
+    """``(y, state_before, state_after)`` of one decode token per row; writes the state
+    of live rows only (``slots >= 0``). Pad rows (slot ``-1``) read SGLang's dummy row 0
+    and leave it as it was; their outputs are discarded by SGLang."""
     from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv_decode_
 
-    before = pool_view[slots].contiguous()
+    live = slots >= 0
+    safe = pad_safe(slots)
+    before = pool_view[safe].contiguous()
     state = before.clone()
     rows = torch.arange(x.shape[0], dtype=torch.int64, device=x.device)
     y = kda_short_conv_decode_(x.contiguous(), weight.contiguous(), state, rows,
                                check_slots=False)  # fmt: skip
-    pool_view[slots] = state
+    pool_view[safe] = torch.where(live.view(-1, 1, 1), state, before)
     return y, before, state
+
+
+def pad_safe(slots: torch.Tensor) -> torch.Tensor:
+    """Slot ``-1`` (a CUDA-graph pad row) -> SGLang's reserved dummy row 0; no host sync."""
+    return torch.where(slots >= 0, slots, torch.zeros_like(slots))
 
 
 def _save_conv(ctx: Any, label: str, payload: dict[str, Any]) -> None:
@@ -136,10 +147,10 @@ def _conv_update(x, conv_state, weight, bias=None, activation=None, conv_state_i
     if ctx.strict:
         y, before, after = conv_decode(x, weight, conv_state, slots)
     else:
-        before = conv_state[slots].contiguous()
+        before = conv_state[pad_safe(slots)].contiguous()
         y = native(x, conv_state, weight, bias, activation=activation,
                    conv_state_indices=conv_state_indices, **kwargs)  # fmt: skip
-        after = conv_state[slots].contiguous()
+        after = conv_state[pad_safe(slots)].contiguous()
     ctx.ledger.bump("kda_conv", ctx.path())
     _save_conv(ctx, "decode", {"x": x, "weight": weight, "slots": slots,
                                "state_before": before, "state_after": after, "out": y})  # fmt: skip
