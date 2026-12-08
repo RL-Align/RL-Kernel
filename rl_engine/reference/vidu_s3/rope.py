@@ -9,6 +9,13 @@ for bit (the cross-check harness verifies that claim against the released
 kernel). On CPU the transcendental functions differ in the last ulp, so CPU
 results are a structural reference only.
 
+Known exception (B200 cross-check, upstream 8bbc0e7f): in ``pow`` mode with a
+non-dyadic inverse width (the 48-wide video axes) ``torch.pow`` on CUDA and
+``libdevice.pow`` differ by up to 1 ulp in the frequency, so ``pow`` video
+tables are not bitwise here (exp2/exp, and pow with widths 32/128, are). The
+strict row-10 kernel owns bit equality for that case; this golden stays within
+2e-6 of it.
+
 Table layout (video, head_dim D): ``[tokens, D/2]``. Columns are pairs:
 ``[0, w0/2)`` time, ``[w0/2, (w0+w1)/2)`` row, rest column, with widths
 ``(D/4, 3D/8, 3D/8)``. Each axis block is rotated split-half: channel ``c`` in
