@@ -62,6 +62,11 @@ import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import (
+    sp_gather,
+    sp_scatter,
+    sp_span,
+)
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 
 CONTRACT = "h3-parallel-lora-v2"
@@ -108,10 +113,10 @@ def _low_rank_out(z: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def _rows_of(t: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
-    """This rank's rows of a sequence-parallel tensor (the split ``reduce_scatter`` makes)."""
+    """This rank's rows of a sequence-parallel tensor (the split ``ws2_comm.sp_scatter`` makes)."""
 
-    n = t.shape[0] // tp
-    return t.narrow(0, rank * n, n)
+    lo, hi = sp_span(t.shape[0], tp, rank)
+    return t.narrow(0, lo, hi - lo)
 
 
 # --- Column-parallel --------------------------------------------------------------------------
@@ -137,7 +142,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         """``tensors`` = the weight shards, then per group its ``A`` and its ``B`` shards."""
         n_w = layout[0]
         weights, groups = tensors[:n_w], _groups(tensors[n_w:], layout)
-        full_x = par.all_gather(collective, x) if gather else x
+        full_x = sp_gather(collective, x, gather) if gather else x  # gather: the rows, 0 for none
         # one z = x A^T for every A (Q, K, V): an output column's program is the one a call per
         # A runs (same rows of x, same K order), so each z is bitwise its own call's
         a_all = groups[0][0] if len(groups) == 1 else torch.cat([a for a, _ in groups])
@@ -187,7 +192,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         dz_all = torch.cat(dz_parts, dim=1)
         if tp > 1:
             base_partial = (
-                par.reduce_scatter(collective, base_partial)
+                sp_scatter(collective, base_partial)
                 if gather
                 else par.all_reduce(collective, base_partial)
             )
@@ -276,11 +281,13 @@ def column_parallel_lora_linear(
     cp_group=None,
     kernel: str = "projection",
     gemm: str = "ieee",
+    gather_rows: int | None = None,
 ):
     """``column_parallel_linear`` with LoRA: ``groups`` = ``[(A, [B shard per weight]), ...]``.
 
     ``kernel`` picks the base GEMM as in ``parallel.column_parallel_linear`` (``"fixed"`` for
-    gate/up); ``gemm`` the LoRA products' program (``"ieee"`` or ``"fast"``, module doc).
+    gate/up); ``gemm`` the LoRA products' program (``"ieee"`` or ``"fast"``, module doc);
+    ``gather_rows`` the gathered row count as there.
 
     The ``B`` shards of all groups, in order, line up with ``weights``; an ``A`` serves the
     weights of its group (Q, K and V one each; the hidden and gate halves of the FFN-in share
@@ -297,7 +304,7 @@ def column_parallel_lora_linear(
             raise ValueError(f"B shard rows {b.shape[0]} differ from the weight's {w.shape[0]}")
     par.check_column_widths(weights, tp)
     check_gemm(gemm)
-    gather = gather and tp > 1  # one rank holds every row already
+    rows = par.sp_rows(x, tp, gather_rows) if gather and tp > 1 else 0  # one rank holds every row
     layout = (len(weights),) + tuple(len(bs) for _, bs in groups)
     flat = [t for a, bs in groups for t in (a, *bs)]
     return _ColumnParallelLoRA.apply(
@@ -305,7 +312,7 @@ def column_parallel_lora_linear(
         collective,
         tp,
         rank,
-        gather,
+        rows,
         cp_shard,
         cp_group,
         scale,
@@ -326,11 +333,7 @@ class _RowParallelLoRA(torch.autograd.Function):
         base = par._units_partial(x, w, tp)  # the rows' kernel (O / down)
         z = par._units_partial(x, a, tp, kernel=functools.partial(_bf16_product, gemm=gemm))
         if tp > 1:
-            base = (
-                par.reduce_scatter(collective, base)
-                if scatter
-                else par.all_reduce(collective, base)
-            )
+            base = sp_scatter(collective, base) if scatter else par.all_reduce(collective, base)
             z = par.by_columns(collective, z, collective.all_reduce)
         z_rows = _rows_of(z, tp, rank) if scatter else z
         y = par.scaled_add_cast(base, _low_rank_out(z_rows, b), scale, x.dtype)
@@ -344,7 +347,7 @@ class _RowParallelLoRA(torch.autograd.Function):
         collective, tp, scatter, cp_shard, cp_group, scale, gemm = ctx.meta
         need_x, need_w, need_a, need_b = ctx.needs_input_grad[:4]
         if scatter:
-            grad = par.all_gather(collective, grad.contiguous())
+            grad = sp_gather(collective, grad.contiguous(), x.shape[0])
         grad = grad.contiguous()
         dz = _bf16_product(grad, b, gemm) * scale  # (T, r): reduction over N, not sharded
         dx = (

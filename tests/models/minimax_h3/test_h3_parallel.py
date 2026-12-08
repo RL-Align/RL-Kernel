@@ -706,3 +706,135 @@ class TestCollectiveCapacity:
         got = ws2_comm.gather_rows(capped, shard)
         assert torch.equal(got, _CappedCollective(2).all_gather(shard))
         assert len(capped.calls) == 4
+
+
+class _World:
+    """``world`` ranks on threads: rank ``r``'s collective sees every rank's input of the same
+    call. ``reduce_scatter`` and ``all_reduce`` add the ranks' tensors in rank order."""
+
+    def __init__(self, world):
+        import threading
+
+        self.world, self.inputs, self.barrier = world, [None] * world, threading.Barrier(world)
+
+    def collective(self, rank, max_size_bytes=None):
+        world = self
+
+        class _Rank(_CappedCollective):
+            def __init__(self):
+                super().__init__(world.world, max_size_bytes)
+                self.rank = rank
+
+            def _exchange(self, t):
+                self._take(t)
+                world.barrier.wait()
+                world.inputs[rank] = t.clone()
+                world.barrier.wait()
+                got = list(world.inputs)
+                world.barrier.wait()
+                return got
+
+            def all_gather(self, t):
+                return torch.cat(self._exchange(t))
+
+            def reduce_scatter(self, t):
+                parts = self._exchange(t)
+                total = parts[0].clone()
+                for p in parts[1:]:
+                    total = total + p
+                n = t.shape[0] // world.world
+                return total[rank * n : (rank + 1) * n].contiguous()
+
+        return _Rank()
+
+    def run(self, fn):
+        import threading
+
+        out, errors = [None] * self.world, []
+
+        def body(r):
+            try:
+                out[r] = fn(r)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+                self.barrier.abort()
+
+        threads = [threading.Thread(target=body, args=(r,)) for r in range(self.world)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        if errors:
+            raise errors[0]
+        return out
+
+
+class TestUnevenSequenceParallel:
+    """``ws2_comm.sp_span`` / ``sp_gather`` / ``sp_scatter``: rows that do not split evenly."""
+
+    @pytest.mark.parametrize(("rows", "world"), [(8, 4), (9, 4), (11, 4), (263, 4), (7, 2), (5, 8)])
+    def test_spans_tile_the_rows_in_rank_order(self, rows, world):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        spans = [ws2_comm.sp_span(rows, world, r) for r in range(world)]
+        assert spans[0][0] == 0 and spans[-1][1] == rows
+        assert all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+        share = -(-rows // world)
+        assert all(hi - lo <= share for lo, hi in spans)
+        assert ws2_comm.sp_fits(rows, world) == all(hi > lo for lo, hi in spans)
+        if rows % world == 0:
+            assert spans == [(r * share, (r + 1) * share) for r in range(world)]
+
+    @pytest.mark.parametrize("rows", [8, 9, 11, 13])
+    @pytest.mark.parametrize("cap", [None, 64], ids=["one_call", "column_slices"])
+    def test_gather_returns_every_row_exactly(self, rows, cap):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        world, full = 4, torch.randn(rows, 6)
+        w = _World(world)
+
+        def rank_fn(r):
+            lo, hi = ws2_comm.sp_span(rows, world, r)
+            coll = w.collective(r, cap)
+            got = ws2_comm.sp_gather(coll, full[lo:hi].contiguous(), rows)
+            assert all(size <= (cap or size) for size in coll.calls)
+            return got
+
+        for got in w.run(rank_fn):
+            assert torch.equal(got, full)
+
+    @pytest.mark.parametrize("rows", [8, 9, 11, 13])
+    @pytest.mark.parametrize("cap", [None, 64], ids=["one_call", "column_slices"])
+    def test_scatter_gives_each_rank_its_rows_of_the_sum(self, rows, cap):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        world = 4
+        parts = [torch.randn(rows, 6) for _ in range(world)]
+        total = parts[0].clone()
+        for p in parts[1:]:
+            total = total + p
+        w = _World(world)
+
+        def rank_fn(r):
+            coll = w.collective(r, cap)
+            return ws2_comm.sp_scatter(coll, parts[r])
+
+        for r, got in enumerate(w.run(rank_fn)):
+            lo, hi = ws2_comm.sp_span(rows, world, r)
+            assert torch.equal(got, total[lo:hi])
+
+    def test_an_even_split_calls_the_collective_unpadded(self):
+        """Rows that split evenly reach the collective as they are (today's calls)."""
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        w = _World(2)
+        t = torch.randn(8, 3)
+
+        def rank_fn(r):
+            coll = w.collective(r)
+            ws2_comm.sp_scatter(coll, t)
+            ws2_comm.sp_gather(coll, t[:4].contiguous(), 8)
+            return coll.calls
+
+        for calls in w.run(rank_fn):
+            assert calls == [t.numel() * 4, t[:4].numel() * 4]
