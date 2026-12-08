@@ -64,9 +64,9 @@ def recipe_args(a: argparse.Namespace) -> str:
     """The W4A16 recipe's ``_recipe_train_args`` minus ``--use-rollout-logprobs`` / ``--ci-*``.
 
     ``--loss policy`` swaps the recipe's score-centering loss for Miles' default GRPO policy
-    loss. Score centering asks the rollout for the top-128 logprobs, and item 40's strict
-    SGLang ``logp`` seam refuses top / token-id logprob requests (they have no strict
-    contract), so a strict arm on an item 40 head that binds ``logp`` needs ``--loss policy``.
+    loss. Score centering asks the rollout for the top-128 logprobs; item 40's strict SGLang
+    ``logp`` seam serves them from #1008 4577efc9b on (earlier heads refused them, and a
+    strict arm there needed ``--loss policy``).
     Both losses' trainer logprobs go through item 39's ``logp`` seam.
     """
     loss = (
