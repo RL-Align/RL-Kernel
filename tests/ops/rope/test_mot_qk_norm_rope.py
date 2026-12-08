@@ -376,6 +376,28 @@ def test_both_weight_sets_are_used():
         assert not torch.equal(out[tensor][rows_changed], base[tensor][rows_changed])
 
 
+def test_raw_route_nonzero_selects_gen_weights():
+    """A raw ``_C`` caller passing route 2 gets the gen weights, not an out-of-bounds read."""
+    _cuda_op()
+    from rl_engine.backends.cuda.rope import mot_qk_norm_rope as backend
+
+    query, key, weights, positions, und, gen = _cuda_case("gen")
+    route = torch.zeros(query.shape[0], device="cuda", dtype=torch.uint8)
+    route[gen] = 1
+    cos, sin = bagel_rope_tables(positions, backend.BAGEL_ROPE_THETA)
+    q_weight = torch.stack((weights[0], weights[1])).contiguous()
+    k_weight = torch.stack((weights[2], weights[3])).contiguous()
+    grads = _bf16_grads(query, key)
+    results = []
+    for raw in (route, route * 2):
+        args = (query, key, q_weight, k_weight, raw, cos, sin)
+        forward = backend._C.mot_qk_norm_rope_forward(*args, backend.BAGEL_RMS_EPS)
+        backward = backend._C.mot_qk_norm_rope_backward(*grads, *args, backend.BAGEL_RMS_EPS)
+        results.append([*forward, *backward])
+    for a, b in zip(*results, strict=True):
+        assert torch.equal(a, b)
+
+
 def test_non_contiguous_query_matches_contiguous():
     op = _cuda_op()
     query, key, weights, positions, und, gen = _cuda_case("gen")

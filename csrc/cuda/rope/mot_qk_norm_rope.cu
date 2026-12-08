@@ -4,7 +4,7 @@
 // BAGEL MoT routed per-head Q/K RMSNorm followed by GPT-NeoX RoPE.
 //
 // Strict profile rlkernel.bagel.mot_qk_norm_rope.bf16_rope.v1. For one row x
-// (one token, one head, D = 128, BF16 in), with route r (0 = und, 1 = gen) and
+// (one token, one head, D = 128, BF16 in), with route r (0 = und, else gen) and
 // the per-token BF16 tables c[j], s[j] (j < 64):
 //
 //   ss   = fixed-tree sum of x_i * x_i                  (FP32)
@@ -47,6 +47,13 @@ constexpr int kWarp = 32;
 constexpr int kRowsPerBlock = 4;
 constexpr int kTokenChunk = 64;
 constexpr float kInvHeadDim = 1.0f / 128.0f;  // exact power of two
+
+// Any nonzero route byte selects the gen weights, so a route tensor built
+// outside validate_mot_qk_norm_rope cannot index past the [2, 128] weights or
+// the two dw partial sums.
+__device__ __forceinline__ int route_of(const uint8_t* route, int64_t token) {
+  return route[token] != 0;
+}
 
 __device__ __forceinline__ float bf16_round(float value) {
   return __bfloat162float(__float2bfloat16_rn(value));
@@ -129,7 +136,7 @@ __global__ void mot_qk_norm_rope_fwd_kernel(
                                   : (token * k_heads + head - q_heads) * kHeadDim;
   const __nv_bfloat16* input = (is_query ? query : key) + offset;
   __nv_bfloat16* output = (is_query ? out_query : out_key) + offset;
-  const __nv_bfloat16* weight = (is_query ? q_weight : k_weight) + route[token] * kHeadDim;
+  const __nv_bfloat16* weight = (is_query ? q_weight : k_weight) + route_of(route, token) * kHeadDim;
 
   const RowValues x = load_row(input, lane);
   const RowValues w = load_row(weight, lane);
@@ -170,7 +177,7 @@ __global__ void mot_qk_norm_rope_bwd_rows_kernel(
   const int64_t token = blockIdx.x;
   const int warp = threadIdx.x / kWarp;
   const int lane = threadIdx.x % kWarp;
-  const int r = route[token];
+  const int r = route_of(route, token);
 
   const __nv_bfloat162 c2 = reinterpret_cast<const __nv_bfloat162*>(cos_table + token * kHalf)[lane];
   const __nv_bfloat162 s2 = reinterpret_cast<const __nv_bfloat162*>(sin_table + token * kHalf)[lane];
@@ -246,7 +253,7 @@ __global__ void mot_qk_norm_rope_dw_chunk_kernel(
   const int64_t end = min(tokens, (chunk + 1) * kTokenChunk);
 #pragma unroll 1
   for (int64_t token = chunk * kTokenChunk; token < end; ++token) {
-    const int r = route[token];
+    const int r = route_of(route, token);
     sums[r] = __fadd_rn(sums[r], partial[token * kHeadDim + column]);
   }
   float* out = chunk_out + ((tensor * chunks + chunk) * 2) * kHeadDim;

@@ -34,10 +34,12 @@ WORKLOADS = (
 
 
 def _make_inputs(t_und, t_gen, images):
+    if t_gen and (not images or t_gen % images):
+        raise ValueError("latent rows must split evenly across images")
     generator = torch.Generator(device="cuda").manual_seed(435)
     tokens = t_und + t_gen
     is_gen = torch.zeros(tokens, dtype=torch.bool)
-    positions = torch.empty(tokens, dtype=torch.int64)
+    positions = torch.zeros(tokens, dtype=torch.int64)
     text_per_block = t_und // (images + 1) if images else t_und
     latent_per_image = t_gen // images if images else 0
     row = position = 0
