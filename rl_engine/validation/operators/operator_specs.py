@@ -197,6 +197,25 @@ OP_SPECS = {
         },
         grad_input_names=("a", "b"),
     ),
+    "mot_qk_norm_rope": OperatorSpec(
+        name="mot_qk_norm_rope",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.rope.mot_qk_norm_rope.MotQkNormRopeReferenceOp",
+        gold_method="__call__",
+        # The eager BF16 baseline is not a candidate: autograd reduces its weight
+        # gradients in BF16, which is outside the WS1 gradient tolerance.
+        candidate_paths={
+            "cuda": "rl_engine.backends.cuda.rope.mot_qk_norm_rope.MotQkNormRopeCudaOp",
+        },
+        grad_input_names=(
+            "query",
+            "key",
+            "und_query_weight",
+            "gen_query_weight",
+            "und_key_weight",
+            "gen_key_weight",
+        ),
+    ),
     "rope": OperatorSpec(
         name="rope",
         op_class="elementwise",
