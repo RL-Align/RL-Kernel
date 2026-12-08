@@ -219,7 +219,13 @@ class Full93Cells:
             expected_first_drift={"layer": lay, "ops": sorted(ops)},
             first_drift_correct=bool(f is not None and f["layer"] == lay and f["name"] in ops),
         )
-        row["drift"]["growth"] = row["drift"]["growth"][:12]  # keep the summary small
+        growth = row["drift"]["growth"]
+        by_layer: Dict[int, int] = {}
+        for g in growth:
+            by_layer[g["layer"]] = max(by_layer.get(g["layer"], 0), g["mismatch_rows"])
+        row["drift_rows_by_layer"] = sorted(by_layer.items())  # layer -1 = embedding / head
+        row["drift"]["growth_boundaries"] = len(growth)
+        row["drift"]["growth"] = growth[:12]  # keep the summary small
         self.rows[key] = row
         self._free(roll)
         return row
