@@ -15,7 +15,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from rl_engine.utils.eager_dispatch import direct_call_allowed
+from rl_engine.utils.eager_dispatch import direct_call_allowed, record_inplace_mutation
 
 _SUPPORTED_WORLD_SIZES = (1, 2, 4, 8)
 _DEFAULT_MAX_SIZE_BYTES = 64 * 1024 * 1024
@@ -99,6 +99,7 @@ def deterministic_all_reduce_inplace(
 
     if direct_call_allowed(input):
         _deterministic_all_reduce_impl(input, collective_handle)
+        record_inplace_mutation(input)
     else:
         _deterministic_all_reduce_(input, collective_handle)
     return input
@@ -165,6 +166,7 @@ def deterministic_staging_reserve(
 ) -> torch.Tensor:
     if direct_call_allowed(staging):
         _deterministic_staging_reserve_impl(staging, collective_handle)
+        record_inplace_mutation(staging)
     else:
         _deterministic_staging_reserve_(staging, collective_handle)
     return staging

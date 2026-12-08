@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+import rl_engine.distributed.algorithms.collectives as collectives
 from rl_engine.distributed import create_deterministic_collective
 from rl_engine.distributed.algorithms.collectives import (
     TWO_SHOT_MIN_BYTES_ENV,
@@ -69,6 +70,54 @@ def _check_one(collective, inputs, rank, *, two_shot_min_bytes: int) -> torch.Te
     assert torch.equal(two_shot.view(torch.uint8), one_shot.view(torch.uint8))
     assert torch.equal(two_shot.view(torch.uint8), expected.view(torch.uint8))
     return two_shot
+
+
+def _check_eager_fast_path_contract(collective, world_size, rank, device) -> None:
+    """The eager wrapper equals the registered op: same bits, same versions.
+
+    Under inference mode the wrapper runs the op body directly (two-shot and
+    one-shot sizes), then bumps the version counter as the dispatcher's
+    ADInplaceOrView kernel does for the mutated argument. A tensor saved for
+    backward and then reduced in place must still fail at backward.
+    """
+
+    handle = int(collective._handle)
+    registered = collectives._deterministic_all_reduce_
+    for min_bytes in (0, -1):
+        collective.set_two_shot_min_bytes(min_bytes)
+        inputs = _rank_inputs(world_size, 3 * 1024 * 1024 + 5, torch.bfloat16, device, 31)
+        expected = _fixed_tree_reference(inputs)
+        for make in ("normal", "view", "inference"):
+            results, versions = [], []
+            for call in (
+                lambda t: deterministic_all_reduce_inplace(t, collective_handle=handle),
+                lambda t: registered(t, handle),
+            ):
+                if make == "normal":
+                    tensor = inputs[rank].clone()
+                elif make == "view":
+                    tensor = torch.cat([inputs[rank], inputs[rank][:3]])
+                with torch.inference_mode():
+                    if make == "view":
+                        tensor = tensor[: inputs[rank].numel()]
+                    elif make == "inference":
+                        tensor = inputs[rank].clone()
+                    before = None if tensor.is_inference() else tensor._version
+                    call(tensor)
+                    versions.append(None if before is None else tensor._version - before)
+                results.append(tensor.clone())
+            assert torch.equal(results[0], expected) and torch.equal(results[1], expected)
+            assert versions[0] == versions[1] == (None if make == "inference" else 1)
+
+    scale = torch.ones(8, device=device, requires_grad=True)
+    saved = _rank_inputs(world_size, 8, torch.float32, device, 5)[rank]
+    loss = (scale * saved).sum()
+    with torch.inference_mode():
+        deterministic_all_reduce_inplace(saved, collective_handle=handle)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        loss.backward()
+    torch.cuda.synchronize(device)
+    dist.barrier()
 
 
 def _worker(rank: int, world_size: int, port: int) -> None:
@@ -160,6 +209,8 @@ def _worker(rank: int, world_size: int, port: int) -> None:
                 assert torch.equal(static, _fixed_tree_reference(inputs))
             torch.cuda.synchronize(device)
             dist.barrier()
+
+            _check_eager_fast_path_contract(collective, world_size, rank, device)
     finally:
         dist.destroy_process_group()
 

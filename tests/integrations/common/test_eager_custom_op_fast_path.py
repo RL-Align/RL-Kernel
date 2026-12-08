@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.autograd.forward_ad as fwAD
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -21,19 +22,22 @@ class _PassThroughMode(TorchDispatchMode):
         return func(*args, **(kwargs or {}))
 
 
-def test_direct_call_allowed_only_outside_tracing_modes_and_autograd():
+def test_direct_call_allowed_only_in_inference_mode_outside_tracing():
     value = torch.ones(2)
-    assert direct_call_allowed(value)
     with torch.inference_mode():
         assert direct_call_allowed(value)
-    with FakeTensorMode():
-        assert not direct_call_allowed()
-    with _PassThroughMode():
-        assert not direct_call_allowed(value)
-    leaf = torch.ones(2, requires_grad=True)
-    assert not direct_call_allowed(value, leaf)
+        assert direct_call_allowed(
+            value, None, torch.nn.Parameter(torch.ones(2), requires_grad=False)
+        )
+        with FakeTensorMode():
+            assert not direct_call_allowed()
+        with _PassThroughMode():
+            assert not direct_call_allowed(value)
+    # Outside inference mode the op keeps its autograd and version-counter
+    # contract, with or without grad mode.
+    assert not direct_call_allowed(value)
     with torch.no_grad():
-        assert direct_call_allowed(leaf)
+        assert not direct_call_allowed(value)
 
     seen = []
 
@@ -42,8 +46,169 @@ def test_direct_call_allowed_only_outside_tracing_modes_and_autograd():
         seen.append(direct_call_allowed(x))
         return x + 1
 
-    traced(value)
+    with torch.inference_mode():
+        traced(value)
     assert seen == [False]
+
+
+def test_direct_call_allowed_falls_back_for_grad_inputs():
+    leaf = torch.ones(2, requires_grad=True)
+    with torch.inference_mode():
+        assert not direct_call_allowed(torch.ones(2), leaf)
+        assert not direct_call_allowed(torch.nn.Parameter(torch.ones(2)))
+
+
+class _TorchFunctionSubclass(torch.Tensor):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+class _TorchDispatchSubclass(torch.Tensor):
+    @staticmethod
+    def __new__(cls, elem):
+        return torch.Tensor._make_wrapper_subclass(cls, elem.shape, dtype=elem.dtype)
+
+    def __init__(self, elem):
+        self.elem = elem
+
+    @classmethod
+    def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+        unwrap = lambda t: t.elem if isinstance(t, cls) else t  # noqa: E731
+        return func(*[unwrap(a) for a in args], **(kwargs or {}))
+
+
+class _PlainSubclass(torch.Tensor):
+    pass
+
+
+def test_direct_call_allowed_falls_back_for_tensor_subclasses():
+    with torch.inference_mode():
+        base = torch.ones(2)
+        assert not direct_call_allowed(base.as_subclass(_TorchFunctionSubclass))
+        assert not direct_call_allowed(_TorchDispatchSubclass(base))
+        # Even a subclass without overrides is not assumed transparent.
+        assert not direct_call_allowed(base, base.as_subclass(_PlainSubclass))
+
+
+def test_direct_call_allowed_falls_back_under_forward_mode_ad():
+    with fwAD.dual_level():
+        dual = fwAD.make_dual(torch.ones(2), torch.ones(2))
+        with torch.inference_mode():
+            assert not direct_call_allowed(torch.ones(2))
+            assert not direct_call_allowed(dual)
+    with torch.inference_mode():
+        assert direct_call_allowed(torch.ones(2))
+
+
+def test_strict_rms_norm_routes_subclass_and_forward_ad_inputs_to_the_op(monkeypatch):
+    calls = []
+    body = rms_norm._strict_rms_norm_impl
+
+    def counting(*args):
+        calls.append("body")
+        return body(*args)
+
+    monkeypatch.setattr(rms_norm, "_strict_rms_norm_impl", counting)
+    x = torch.randn(3, 8)
+    weight = torch.ones(8)
+    with torch.inference_mode():
+        sub = rms_norm.strict_rms_norm(x.as_subclass(_TorchFunctionSubclass), weight, eps=1e-6)
+        plain = rms_norm.strict_rms_norm(x, weight, eps=1e-6)
+    assert calls == ["body"]
+    assert torch.equal(sub.as_subclass(torch.Tensor), plain)
+    with fwAD.dual_level():
+        dual = fwAD.make_dual(x, torch.ones_like(x))
+        with torch.inference_mode():
+            rms_norm.strict_rms_norm(dual, weight, eps=1e-6)
+    assert calls == ["body"]
+
+
+# A stand-in for the CUDA extension: writes through ``.data``, which, like a
+# raw pointer write from C++, does not bump the mutated tensor's version.
+def _raw_add_one(tensor: torch.Tensor, *rest) -> None:
+    tensor.data.add_(1)
+
+
+def _raw_add_one_body(x: torch.Tensor) -> None:
+    _raw_add_one(x)
+
+
+# The dispatcher's contract for a mutating custom op, on a CPU-only probe op.
+_probe_op = torch.library.custom_op(
+    "rl_kernel_test::raw_add_one_", _raw_add_one_body, mutates_args={"x"}
+)
+
+
+def _versions_after(fn, make):
+    tensor = make()
+    with torch.inference_mode():
+        if tensor.is_inference():
+            fn(tensor)
+            return None
+        before = tensor._version
+        fn(tensor)
+        return tensor._version - before
+
+
+def _normal():
+    return torch.zeros(4)
+
+
+def _view_of_normal():
+    base = torch.zeros(8)
+    with torch.inference_mode():
+        return base[:4]
+
+
+def _inference():
+    with torch.inference_mode():
+        return torch.zeros(4)
+
+
+def _wrapper_calls(monkeypatch):
+    """Public mutating wrappers, each with its body replaced by a raw write."""
+
+    monkeypatch.setattr(collectives, "_deterministic_all_reduce_impl", _raw_add_one)
+    monkeypatch.setattr(collectives, "_deterministic_staging_reserve_impl", _raw_add_one)
+    monkeypatch.setattr(
+        cuda_ffn,
+        "_qwen3_ffn_packed_inference_to_staging_impl",
+        lambda a, b, c, output: _raw_add_one(output),
+    )
+    weight = torch.ones(2, 2)
+    return {
+        "all_reduce": lambda t: collectives.deterministic_all_reduce_inplace(
+            t, collective_handle=1
+        ),
+        "staging_reserve": lambda t: collectives.deterministic_staging_reserve(
+            t, collective_handle=1
+        ),
+        "ffn_to_staging": lambda t: cuda_ffn._qwen3_ffn_packed_inference_to_staging(
+            weight, weight, weight, t
+        ),
+    }
+
+
+@pytest.mark.parametrize("make", [_normal, _view_of_normal, _inference])
+@pytest.mark.parametrize("wrapper", ["all_reduce", "staging_reserve", "ffn_to_staging"])
+def test_mutating_fast_path_bumps_versions_like_the_dispatcher(monkeypatch, make, wrapper):
+    expected = _versions_after(_probe_op, make)
+    assert expected in (None, 1)
+    assert _versions_after(_wrapper_calls(monkeypatch)[wrapper], make) == expected
+
+
+@pytest.mark.parametrize("wrapper", ["all_reduce", "staging_reserve", "ffn_to_staging"])
+def test_mutating_fast_path_keeps_saved_tensor_check(monkeypatch, wrapper):
+    call = _wrapper_calls(monkeypatch)[wrapper]
+    for fn in (_probe_op, call):
+        scale = torch.ones(4, requires_grad=True)
+        saved = torch.ones(4)
+        loss = (scale * saved).sum()  # saves ``saved`` for backward
+        with torch.inference_mode():
+            fn(saved)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss.backward()
 
 
 def test_strict_rms_norm_eager_path_matches_custom_op_bitwise():
@@ -111,10 +276,13 @@ def test_deterministic_all_reduce_routes_eager_calls_to_the_body(monkeypatch):
         lambda tensor, handle: calls.append(("op", handle)),
     )
     value = torch.ones(4)
-    assert collectives.deterministic_all_reduce_inplace(value, collective_handle=3) is value
-    with FakeTensorMode():
-        collectives.deterministic_all_reduce_inplace(torch.empty(4), collective_handle=4)
-    assert calls == [("body", 3), ("op", 4)]
+    with torch.inference_mode():
+        assert collectives.deterministic_all_reduce_inplace(value, collective_handle=3) is value
+        with FakeTensorMode():
+            collectives.deterministic_all_reduce_inplace(torch.empty(4), collective_handle=4)
+    # Outside inference mode the registered op runs.
+    collectives.deterministic_all_reduce_inplace(value, collective_handle=5)
+    assert calls == [("body", 3), ("op", 4), ("op", 5)]
 
 
 @pytest.mark.parametrize(
@@ -129,7 +297,10 @@ def test_packed_ffn_routes_eager_calls_to_the_body(monkeypatch, name, args):
     monkeypatch.setattr(cuda_ffn, f"{name}_impl", lambda *a: calls.append("body"))
     monkeypatch.setattr(cuda_ffn, f"{name}_op", lambda *a: calls.append("op"))
     tensors = [torch.ones(2, 2) for _ in range(args)]
+    with torch.inference_mode():
+        getattr(cuda_ffn, name)(*tensors)
     getattr(cuda_ffn, name)(*tensors)
     tensors[0] = torch.ones(2, 2, requires_grad=True)
-    getattr(cuda_ffn, name)(*tensors)
-    assert calls == ["body", "op"]
+    with torch.inference_mode():
+        getattr(cuda_ffn, name)(*tensors)
+    assert calls == ["body", "op", "op"]
