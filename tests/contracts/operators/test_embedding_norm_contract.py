@@ -115,6 +115,8 @@ def test_excluded_sites_fail_closed():
     for site in ("kda_o_norm", "attn_res_norm", "dsa_indexer_k_norm"):
         with pytest.raises(KeyError, match="not covered by item 08"):
             c.norm(site)
+    with pytest.raises(KeyError, match="unknown norm site 'final_nrom'.*covered"):
+        c.norm("final_nrom")
     assert c.norm("final_norm").hidden == 7168
 
 
@@ -126,6 +128,8 @@ def test_excluded_sites_fail_closed():
         ({"rms_norm_eps": _DROP}, "rms_norm_eps"),
         ({"dtype": "float16"}, "bfloat16"),
         ({"moe_layer_freq": 2}, "moe_layer_freq"),
+        ({"linear_attn_config": [4, 8]}, "linear_attn_config must be a mapping"),
+        ({"dsa_config": "dsa"}, "dsa_config must be a mapping"),
     ],
 )
 def test_contract_rejects_unqualified_configs(overrides, match):

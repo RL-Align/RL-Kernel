@@ -107,6 +107,9 @@ def forward(
 
 
 def _g(dy: Tensor, weight: Tensor, round_then_weight: bool) -> Tensor:
+    # round_then_weight mirrors the trainer's BF16 autograd of ``w * n``: dL/dn is a BF16
+    # product there, so the kernel and this golden round ``dy * w`` to BF16 too. (The forward
+    # rounding of ``n`` is what the backward treats as the identity, see ``backward_dx``.)
     g = dy.float() * weight.float()
     return g.to(torch.bfloat16).float() if round_then_weight else g
 
