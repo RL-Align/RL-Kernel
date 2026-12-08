@@ -38,9 +38,11 @@ step with a seeded cotangent on the generated rows, the gradients summed over ra
 order, the exact global norm clip at 1.0 and AdamW on FP32 masters, BF16 adapters re-cast) and
 ``lora_export`` (the BF16 adapters copied to pinned host memory, the first half of a weight
 sync). It also reports the rollout's LoRA cost per call (``no_grad`` forward with and without the
-adapters). The FlowGRPO loss is replaced by a fixed cotangent on the velocity: the cost of a
-forward + backward does not depend on the cotangent's values. Nothing here is a gate. No path,
-host or user name is written to any output.
+adapters). ``--lora-gemm fast`` (``train`` and ``consistency``) runs the actor's LoRA products
+of BF16 operands on the base GEMM program (``h3-parallel-lora-fast-v1``) instead of ``ieee``;
+``old_log_prob`` and the update then both run ``fast``. The FlowGRPO loss is replaced by a fixed
+cotangent on the velocity: the cost of a forward + backward does not depend on the cotangent's
+values. Nothing here is a gate. No path, host or user name is written to any output.
 """
 
 from __future__ import annotations
@@ -62,6 +64,8 @@ import torch
 SCHEMA = "rlkernel.h3_image.rl_components.v1"
 E2E_EXTENSION = "rl_engine.validation.models.h3_image_e2e_vllm.H3ImageE2EOmniWorkerExtension"
 NUM_STEPS = 6
+LORA_GEMMS = ("ieee", "fast")  # parallel_lora.GEMMS
+LORA_GEMM_HELP = "the actor's LoRA products of BF16 operands (rollout calls carry no LoRA)"
 
 
 def _tool(name: str) -> Any:
@@ -329,7 +333,12 @@ def cmd_train(args: argparse.Namespace) -> int:
         "schema": SCHEMA,
         "stage": "train",
         "world": world,
-        "lora": {"rank": args.lora_rank, "alpha": args.lora_alpha, "b_std": args.lora_b_std},
+        "lora": {
+            "rank": args.lora_rank,
+            "alpha": args.lora_alpha,
+            "b_std": args.lora_b_std,
+            "gemm": args.lora_gemm,
+        },
         "optimizer": {"lr": args.lr, "weight_decay": args.weight_decay, "clip": args.clip},
         "window": {"size": args.window, "range": [args.window_lo, args.window_hi]},
         "mini_batches": args.mini_batches,
@@ -338,7 +347,7 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     t0 = time.perf_counter()
     strict, _heads = wk.load_strict(str(args.root / "transformer_diffusers"), device)
-    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention))
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention, args.lora_gemm))
     report["load_seconds"] = round(time.perf_counter() - t0, 1)
 
     samples = _load_samples([Path(c) for c in args.captures.split(",")])
@@ -599,7 +608,7 @@ def cmd_consistency(args: argparse.Namespace) -> int:
         _scope_head_check_to_grid(rank, world)
 
     strict, _heads = wk.load_strict(str(args.root / "transformer_diffusers"), device)
-    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention))
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention, args.lora_gemm))
     spec = gate.TrainSpec(
         lora=True,
         lora_rank=args.lora_rank,
@@ -690,7 +699,12 @@ def cmd_consistency(args: argparse.Namespace) -> int:
             "stage": "consistency",
             "world": world,
             "samples": len(samples),
-            "lora": {"rank": args.lora_rank, "alpha": args.lora_alpha, "b_zero": True},
+            "lora": {
+                "rank": args.lora_rank,
+                "alpha": args.lora_alpha,
+                "b_zero": True,
+                "gemm": args.lora_gemm,
+            },
             "rollout_topology": "vLLM-Omni DiT TP 2, strict binding (#884)",
             "actor_topology": "Grid(1, 1), one GPU per rank",
             "attention": args.attention,
@@ -756,6 +770,7 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--seed", type=int, default=0)
     t.add_argument("--probe-calls", type=int, default=3)
     t.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
+    t.add_argument("--lora-gemm", choices=LORA_GEMMS, default="ieee", help=LORA_GEMM_HELP)
     t.add_argument("--out", required=True, type=Path)
     c = sub.add_parser("consistency")
     c.add_argument("--root", required=True, type=Path)
@@ -764,6 +779,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--lora-alpha", type=int, default=128)
     c.add_argument("--seed", type=int, default=0)
     c.add_argument("--attention", choices=("h3_full", "fa4"), default="h3_full")
+    c.add_argument("--lora-gemm", choices=LORA_GEMMS, default="ieee", help=LORA_GEMM_HELP)
     c.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
     if args.command == "rollout":

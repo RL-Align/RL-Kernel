@@ -21,6 +21,11 @@ the same steps on the grid; every rank's gradients must have the digests of thei
 single-GPU gradients, the velocity the canonical one, and the rollout of the LoRA on the grid the
 training velocity. Rank 0 writes ``summary.json`` (no paths). Exit 1 if a check fails anywhere.
 
+``--lora-gemm fast`` runs the LoRA products of BF16 operands on the base GEMM program
+(``h3-parallel-lora-fast-v1``). Its bytes differ from ``ieee``, so the canonical run and every
+grid run of one comparison take the same value: ``canonical.json`` records it and a grid run
+with another value is refused.
+
     torchrun --nproc_per_node 1 tools/validation/models/h3_image_lora_gate.py --root <H3-Image> \\
         --inputs <capture dir> --tp 1 --cp 1 --out evidence/canonical
     torchrun --nproc_per_node 4 tools/validation/models/h3_image_lora_gate.py --root <H3-Image> \\
@@ -129,10 +134,10 @@ def _step_record(run: dict[str, Any], inputs: hs.StepInputs, seconds: float) -> 
     }
 
 
-def _controls(strict, inputs, spec, lora, upstream, first) -> dict[str, Any]:
+def _controls(strict, inputs, spec, lora, upstream, first, lora_gemm="ieee") -> dict[str, Any]:
     """Repeat, no-LoRA training vs the plain rollout, and the recipe init (one GPU)."""
 
-    canonical = hp.canonical_grid()
+    canonical = hp.canonical_grid(lora_gemm=lora_gemm)
     again = gate.train_step(strict, canonical, inputs, spec, upstream, lora=lora)
     repeat = torch.equal(again["velocity"], first["velocity"]) and all(
         torch.equal(again["grads"][n], g) for n, g in first["grads"].items()
@@ -172,6 +177,12 @@ def main() -> int:
     parser.add_argument("--sp", action="store_true")
     parser.add_argument("--cp-mode", choices=("ulysses", "ring"), default="ring")
     parser.add_argument("--local-size", type=int, default=8, help="GPUs per node")
+    parser.add_argument(
+        "--lora-gemm",
+        choices=("ieee", "fast"),
+        default="ieee",
+        help="LoRA products of BF16 operands (parallel_lora.GEMMS); the canonical run's value",
+    )
     parser.add_argument("--canonical", type=Path, help="canonical.json of the single-GPU run")
     parser.add_argument("--no-controls", action="store_true")
     parser.add_argument("--out", required=True, type=Path)
@@ -191,6 +202,11 @@ def main() -> int:
         for name, ks in (item.split(":") for item in args.steps.split(";") if item)
     }
     reference = None if canonical_mode else json.loads(args.canonical.read_text())
+    if reference is not None and reference.get("lora_gemm", "ieee") != args.lora_gemm:
+        raise SystemExit(
+            f"--lora-gemm {args.lora_gemm} but the canonical run used "
+            f"{reference.get('lora_gemm', 'ieee')}: the two give different bytes"
+        )
 
     began = time.perf_counter()
     model = STEP_TOOL._transformer(args.root, torch.device("cuda"))
@@ -209,9 +225,10 @@ def main() -> int:
             attention="h3_full",
             cp_mode=args.cp_mode,
             max_size_bytes=hp.collective_bytes(args.cp, lengths),
+            lora_gemm=args.lora_gemm,
         )
         if world > 1
-        else hp.canonical_grid()
+        else hp.canonical_grid(lora_gemm=args.lora_gemm)
     )
     spec = _spec(strict.num_layers)
     lora = gate.make_lora(spec, strict.num_layers)
@@ -220,7 +237,13 @@ def main() -> int:
         "contract": gate.CONTRACT,
         "rfc_row": gate.RFC_ROW,
         "environment": {**STEP_TOOL._environment(), "world_size": world},
-        "grid": {"tp": args.tp, "cp": args.cp, "sp": args.sp, "cp_mode": args.cp_mode},
+        "grid": {
+            "tp": args.tp,
+            "cp": args.cp,
+            "sp": args.sp,
+            "cp_mode": args.cp_mode,
+            "lora_gemm": args.lora_gemm,
+        },
         "spec": spec.artifact(),
         "load_seconds": round(load_seconds, 1),
         "readback": (
@@ -256,7 +279,9 @@ def main() -> int:
                 digests[key] = gate.cut_digests(run["grads"])
                 digests[key]["velocity"] = record["velocity_sha256"]
                 if not args.no_controls and not summary.get("controls"):
-                    summary["controls"] = _controls(strict, inputs, spec, lora, upstream, run)
+                    summary["controls"] = _controls(
+                        strict, inputs, spec, lora, upstream, run, args.lora_gemm
+                    )
                     ok &= summary["controls"]["ok"]
             else:
                 assert reference is not None
@@ -296,7 +321,11 @@ def main() -> int:
         (args.out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
         if canonical_mode:
             (args.out / "canonical.json").write_text(
-                json.dumps({"contract": gate.CONTRACT, "digests": digests}, indent=0) + "\n"
+                json.dumps(
+                    {"contract": gate.CONTRACT, "lora_gemm": args.lora_gemm, "digests": digests},
+                    indent=0,
+                )
+                + "\n"
             )
         print("ok", ok, flush=True)
     if world > 1:

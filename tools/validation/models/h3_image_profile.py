@@ -127,6 +127,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--attention", default="h3_full")
     ap.add_argument("--lora-rank", type=int, default=64)
     ap.add_argument("--lora-alpha", type=int, default=128)
+    ap.add_argument(
+        "--lora-gemm",
+        choices=("ieee", "fast"),
+        default="ieee",
+        help="LoRA products of BF16 operands (parallel_lora.GEMMS); `forward` has no LoRA",
+    )
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args(argv)
@@ -143,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     torch.cuda.set_device(device)
     strict, _heads = wk.load_strict(str(args.root / "transformer_diffusers"), device)
     gp._instrument(strict.ops)
-    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention))
+    model = hp.ParallelImageTransformer(strict, hp.canonical_grid(args.attention, args.lora_gemm))
     spec = gate.TrainSpec(
         lora=True, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha, checkpoint_blocks=True
     )
@@ -153,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "schema": SCHEMA,
         "attention": args.attention,
-        "lora": {"rank": args.lora_rank, "alpha": args.lora_alpha},
+        "lora": {"rank": args.lora_rank, "alpha": args.lora_alpha, "gemm": args.lora_gemm},
         "repeats": args.repeats,
         "environment": {
             "torch": torch.__version__,

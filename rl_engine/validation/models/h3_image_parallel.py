@@ -34,6 +34,13 @@ the inputs, every gradient equal to ``Grid(1, 1)``; see ``h3_image_lora_gate``).
 first goes through ``h3_image_geometry.plan`` (``ws2_image_arbitrary_geometry``), which accepts
 it with every rank's rows or refuses it, with every broken rule, before any collective (e.g. SP
 needs every CP rank's rows divisible by ``tp``).
+
+**LoRA products.** ``grid.lora_gemm`` (``parallel_lora.GEMMS``) picks the arithmetic of the LoRA
+products whose operands are both BF16: ``"ieee"`` (the default, ``h3-parallel-lora-v2``) or
+``"fast"`` (``h3-parallel-lora-fast-v1``, the base GEMM program). The two give different bytes,
+so a grid is compared with the canonical grid of the same ``lora_gemm`` (``canonical_grid``), and
+an actor's ``old_log_prob`` and update must run the same one. A call without a LoRA does not
+depend on it.
 """
 
 from __future__ import annotations
@@ -46,6 +53,7 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
 from rl_engine.models.minimax_h3_image import output_gather as og
 from rl_engine.models.minimax_h3_image import pdd_head as ph
 from rl_engine.validation.models import h3_image_geometry as geo
@@ -106,8 +114,15 @@ def _sink_on_grad(sink: Callable[[int, str, torch.Tensor], None], block: int, na
     leaf.register_post_accumulate_grad_hook(hook)
 
 
-def canonical_grid(attention: str = "h3_full") -> h3_tp.Grid:
-    return h3_tp.Grid(1, 1, 0, 0, attention=attention)
+def canonical_grid(attention: str = "h3_full", lora_gemm: str = "ieee") -> h3_tp.Grid:
+    """``Grid(1, 1, 0, 0)`` (one GPU) for ``attention`` and ``lora_gemm``.
+
+    Both are part of what a grid is equal to: a grid run is compared with the canonical grid of
+    the same attention and the same ``lora_gemm`` (``parallel_lora.GEMMS``; refused otherwise).
+    """
+
+    pl.check_gemm(lora_gemm)
+    return h3_tp.Grid(1, 1, 0, 0, attention=attention, lora_gemm=lora_gemm)
 
 
 def reduction_bytes(cp: int, length: int) -> int:
@@ -196,6 +211,7 @@ class ParallelImageTransformer:
         info["image_contract"] = CONTRACT
         info["output_gather"] = og.CONTRACT
         info["geometry"] = geo.CONTRACT
+        info["lora_contract"] = pl.GEMMS[self.grid.lora_gemm]
         return info
 
     def forward(
