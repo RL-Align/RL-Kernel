@@ -27,11 +27,14 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
+from rl_engine.integrations.orchestrators.areal import topology
 from rl_engine.integrations.orchestrators.areal.config import (
+    CANONICAL_TP_FIELD,
+    CANONICAL_VOCAB_FIELD,
     MODE_FIELD,
     MODES,
     READBACK_FIELD,
@@ -80,6 +83,8 @@ class LaunchPlan:
     environment: Mapping[str, str]
     mode: str
     injection: str
+    canonical_tp: int | None = None
+    canonical_vocab_size: int | None = None
 
     def describe(self) -> str:
         lines = [
@@ -92,6 +97,10 @@ class LaunchPlan:
             "env:     "
             + " ".join(f"{key}={value}" for key, value in sorted(self.environment.items())),
         ]
+        if self.canonical_tp is not None:
+            lines.append(f"tree:    canonical TP={self.canonical_tp}")
+        if self.canonical_vocab_size is not None:
+            lines.append(f"vocab:   canonical padded vocab={self.canonical_vocab_size}")
         return "\n".join(lines)
 
 
@@ -142,6 +151,25 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="Write the files and print the plan without starting AReaL",
     )
+    parser.add_argument(
+        "--canonical-tp",
+        type=int,
+        default=None,
+        help=(
+            "Advanced: fix one canonical reduction tree for a run whose training and "
+            "rollout TP differ (a common multiple of both, with power-of-two chunks). "
+            "Without it, strict refuses that layout until issue #872 task 23 qualifies it"
+        ),
+    )
+    parser.add_argument(
+        "--canonical-vocab-size",
+        type=int,
+        default=None,
+        help=(
+            "Advanced: canonical padded vocabulary for the strict log-probability layout, "
+            "when the two engines pad the vocabulary differently"
+        ),
+    )
     return parser.parse_args(list(argv))
 
 
@@ -174,19 +202,33 @@ def prepare(
     script: str | None = None,
     launcher: str = DEFAULT_LAUNCHER_MODULE,
     injection: str = "auto",
+    canonical_tp: int | None = None,
+    canonical_vocab_size: int | None = None,
 ) -> LaunchPlan:
     """Write the generated configuration and return the command to run it."""
-    settings = {MODE_FIELD: mode}
+    original = yaml.safe_load(areal_config.read_text(encoding="utf-8"))
+    if not isinstance(original, dict):
+        raise SystemExit(f"{areal_config} must contain a YAML mapping")
+
+    canonical_tp, canonical_vocab_size = _canonical_layout(
+        areal_config,
+        original,
+        mode=mode,
+        canonical_tp=canonical_tp,
+        canonical_vocab_size=canonical_vocab_size,
+    )
+
+    settings: dict[str, Any] = {MODE_FIELD: mode}
     if readback_dir is not None:
         settings[READBACK_FIELD] = readback_dir
+    if canonical_tp is not None:
+        settings[CANONICAL_TP_FIELD] = canonical_tp
+    if canonical_vocab_size is not None:
+        settings[CANONICAL_VOCAB_FIELD] = canonical_vocab_size
     config = ArealConfig.from_mapping(settings)
 
     directory = _work_directory(work_dir, config.readback_dir)
     directory.mkdir(parents=True, exist_ok=True)
-
-    original = yaml.safe_load(areal_config.read_text(encoding="utf-8"))
-    if not isinstance(original, dict):
-        raise SystemExit(f"{areal_config} must contain a YAML mapping")
 
     config_path = (directory / CONFIG_FILE_NAME).resolve()
     scheduler_type = (original.get("scheduler") or {}).get("type")
@@ -202,18 +244,16 @@ def prepare(
             "SchedulingSpec.cmd. Use --injection env (the default for this configuration) "
             "or set scheduler.type: local."
         )
-    config_path.write_text(
-        json.dumps(
-            {
-                MODE_FIELD: config.mode,
-                READBACK_FIELD: config.readback_dir,
-                INJECTION_FIELD: strategy.name,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    payload: dict[str, Any] = {
+        MODE_FIELD: config.mode,
+        READBACK_FIELD: config.readback_dir,
+        INJECTION_FIELD: strategy.name,
+    }
+    if config.canonical_tp is not None:
+        payload[CANONICAL_TP_FIELD] = config.canonical_tp
+    if config.canonical_vocab_size is not None:
+        payload[CANONICAL_VOCAB_FIELD] = config.canonical_vocab_size
+    config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if strategy.name == "env":
         (directory / SITECUSTOMIZE_NAME).write_text(SITECUSTOMIZE_SOURCE, encoding="utf-8")
 
@@ -251,7 +291,98 @@ def prepare(
         environment=environment,
         mode=config.mode,
         injection=strategy.name,
+        canonical_tp=config.canonical_tp,
+        canonical_vocab_size=config.canonical_vocab_size,
     )
+
+
+def _canonical_layout(
+    path: Path,
+    document: Mapping[str, Any],
+    *,
+    mode: str,
+    canonical_tp: int | None,
+    canonical_vocab_size: int | None,
+) -> tuple[int | None, int | None]:
+    """One reduction tree for both sides of a strict run, or a refusal.
+
+    Only strict installs kernels that reduce, so only strict has a tree to agree
+    on.  The tree is derived from the two topologies the AReaL configuration
+    already declares -- ``actor``/``ref`` for training, ``rollout`` for the vLLM
+    servers -- and published on both channels, which is what stops each side from
+    defaulting the shared variable to its own TP.
+    """
+    if mode != "strict":
+        if canonical_tp is not None or canonical_vocab_size is not None:
+            raise SystemExit(
+                f"{path}: --canonical-tp/--canonical-vocab-size describe the reduction tree "
+                f"of a strict run; mode={mode} installs no strict kernel"
+            )
+        return None, None
+
+    explicit_tp = _one_source(
+        path,
+        "--canonical-tp",
+        canonical_tp,
+        topology.CANONICAL_TP_ENV,
+        os.getenv(topology.CANONICAL_TP_ENV, "").strip(),
+    )
+    explicit_vocab = _one_source(
+        path,
+        "--canonical-vocab-size",
+        canonical_vocab_size,
+        topology.CANONICAL_VOCAB_ENV,
+        os.getenv(topology.CANONICAL_VOCAB_ENV, "").strip(),
+    )
+
+    rollout_section = document.get("rollout")
+    if not isinstance(rollout_section, Mapping) or "backend" not in rollout_section:
+        raise SystemExit(
+            f"{path}: rollout.backend is missing, so the rollout TP cannot be read and a "
+            "strict run cannot be shown to reduce like its training side"
+        )
+    try:
+        training = topology.training_topologies(document, TRAINING_ROLES)
+        rollout = topology.parse_backend(
+            topology.resolve_backend(document, rollout_section["backend"]), role="rollout"
+        )
+        resolved = topology.canonical_tp(training, rollout, explicit=explicit_tp)
+    except topology.ParallelismError as error:
+        raise SystemExit(f"{path}: {error}") from error
+
+    if explicit_vocab is not None and explicit_vocab % resolved:
+        raise SystemExit(
+            f"{path}: --canonical-vocab-size={explicit_vocab} does not divide across the "
+            f"canonical TP={resolved}; the strict log-probability layout needs whole shards"
+        )
+    return resolved, explicit_vocab
+
+
+def _one_source(
+    path: Path,
+    flag: str,
+    flag_value: int | None,
+    variable: str,
+    environment_value: str,
+) -> int | None:
+    """The two ways an operator states a canonical value must agree.
+
+    A value in the shell is the documented opt-in for a hand-started worker, so it
+    counts as explicit here; it is republished to both channels below, which is
+    what makes "only one side set it" impossible for a wrapped run.
+    """
+    if not environment_value:
+        return flag_value
+    try:
+        from_environment = int(environment_value)
+    except ValueError as error:
+        raise SystemExit(f"{path}: {variable}={environment_value!r} is not an integer") from error
+    if flag_value is not None and flag_value != from_environment:
+        raise SystemExit(
+            f"{path}: {flag}={flag_value} and {variable}={from_environment} disagree; a run "
+            "has one canonical value"
+        )
+    return from_environment
 
 
 def main(
@@ -269,6 +400,8 @@ def main(
         script=args.script,
         launcher=args.launcher,
         injection=args.injection,
+        canonical_tp=args.canonical_tp,
+        canonical_vocab_size=args.canonical_vocab_size,
     )
     print(plan.describe())
     if args.dry_run:

@@ -23,6 +23,8 @@ from rl_engine.integrations.common.state import (
     get_active_integration,
 )
 from rl_engine.integrations.orchestrators.areal.config import (
+    CANONICAL_TP_FIELD,
+    CANONICAL_VOCAB_FIELD,
     MODE_ENV,
     MODE_FIELD,
     READBACK_ENV,
@@ -31,9 +33,11 @@ from rl_engine.integrations.orchestrators.areal.config import (
 )
 from rl_engine.integrations.orchestrators.areal.install import (
     PROVIDER_STRICT_ENV,
+    export_rollout_environment,
     export_runtime_environment,
     install_from_config,
 )
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 
 CASE_ENVS = ("RL_KERNEL_ATTENTION_CASE", "RL_KERNEL_FFN_CASE", "RL_KERNEL_LOGP_CASE")
 EXPORTED = ("RL_KERNEL_MODE", PROVIDER_STRICT_ENV, *CASE_ENVS, READBACK_ENV)
@@ -242,11 +246,64 @@ def test_a_missing_megatron_module_is_explained(monkeypatch: pytest.MonkeyPatch)
             raise ModuleNotFoundError(f"No module named {name!r}", name=name)
         return real_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(install, "initialize_from_environment", lambda args: (_ for _ in ()).throw(
-        ModuleNotFoundError("No module named 'megatron.core.transformer.linear_cross_entropy'",
-                            name="megatron.core.transformer.linear_cross_entropy")
-    ))
+    monkeypatch.setattr(
+        install,
+        "initialize_from_environment",
+        lambda args: (_ for _ in ()).throw(
+            ModuleNotFoundError(
+                "No module named 'megatron.core.transformer.linear_cross_entropy'",
+                name="megatron.core.transformer.linear_cross_entropy",
+            )
+        ),
+    )
     config = ArealConfig.from_mapping({"rl_kernel_areal_mode": "strict"})
 
     with pytest.raises(RuntimeError, match="linear_cross_entropy"):
         install.install_from_config(config)
+
+
+def test_strict_publishes_the_canonical_tree(tmp_path: Path) -> None:
+    config = ArealConfig.from_mapping(
+        {
+            MODE_FIELD: "strict",
+            READBACK_FIELD: str(tmp_path),
+            CANONICAL_TP_FIELD: 4,
+            CANONICAL_VOCAB_FIELD: 151936,
+        }
+    )
+
+    export_runtime_environment(config)
+
+    assert os.environ[CANONICAL_TP_ENV] == "4"
+    assert os.environ[CANONICAL_VOCAB_ENV] == "151936"
+
+
+def test_a_mode_without_strict_kernels_clears_a_stale_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sites default to their own TP, so an inherited value must not survive."""
+    monkeypatch.setenv(CANONICAL_TP_ENV, "8")
+
+    export_runtime_environment(_observe(tmp_path))
+
+    assert CANONICAL_TP_ENV not in os.environ
+
+
+def test_the_rollout_channel_carries_the_same_tree(tmp_path: Path) -> None:
+    config = ArealConfig.from_mapping(
+        {
+            MODE_FIELD: "strict",
+            READBACK_FIELD: str(tmp_path),
+            CANONICAL_TP_FIELD: 4,
+            CANONICAL_VOCAB_FIELD: 151936,
+        }
+    )
+
+    values = export_rollout_environment(config)
+
+    assert values[CANONICAL_TP_ENV] == "4"
+    assert values[CANONICAL_VOCAB_ENV] == "151936"
+
+
+def test_an_off_run_exports_no_tree() -> None:
+    assert export_rollout_environment(ArealConfig.from_environment()) == {}

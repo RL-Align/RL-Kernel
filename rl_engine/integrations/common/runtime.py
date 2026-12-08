@@ -17,6 +17,7 @@ from typing import Any
 
 import torch
 
+from rl_engine.integrations.common.layout import recorded_layout
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 
@@ -234,6 +235,10 @@ class FrameworkOperatorIntegration:
                 "framework": self.framework,
                 "target": self.target,
                 "plan": self.plan.to_dict(),
+                # Which tree this process actually reduces with. Two sides of one
+                # strict run must record the same value; a side that records
+                # nothing cannot be shown to share a tree with its counterpart.
+                "canonical_layout": recorded_layout(),
                 "installed_hooks": dict(self._installed_hooks),
                 "fallbacks": list(self._fallbacks),
                 "profile_calls": dict(self._profile_counts),
