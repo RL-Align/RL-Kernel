@@ -229,6 +229,40 @@ class TestFusedFP32:
         eager = (base + low).to(dtype) if scale == 1.0 else (base + scale * low).to(dtype)
         assert _same_bits(par.scaled_add_cast(base, low, scale, dtype), eager)
 
+    @needs_gpu
+    @pytest.mark.parametrize(
+        "rows,columns,blocks,block_rows,first,stride",
+        [
+            (10, 8, 4, 3, 0, 3),  # an even split's first chunk
+            (10, 8, 4, 2, 1, 3),  # a later chunk: rows 1-2 of every share, row 10+ is padding
+            (13, 5, 4, 4, 0, 4),  # 5 columns: the scalar path; rows 13-15 are padding
+            (37, 64, 2, 19, 0, 19),  # one chunk of a 2-rank split
+            (6, 4, 4, 0, 0, 2),  # empty blocks
+        ],
+    )
+    @pytest.mark.parametrize("groups,width", [(1, 1), (2, 1), (4, 1), (2, 3), (8, 2)])
+    def test_unit_sum_blocks_are_the_rows_of_the_sum(
+        self, rows, columns, blocks, block_rows, first, stride, groups, width
+    ):
+        from rl_engine.backends.extension import _C
+
+        if not hasattr(_C, "h3_fp32_unit_sum_blocks"):
+            pytest.skip("extension without h3_fp32_unit_sum_blocks")
+        gen = torch.Generator(device="cuda").manual_seed(rows * 7 + groups + width)
+        units = [
+            [_fp32_values((rows, columns), gen, "cuda") for _ in range(width)]
+            for _ in range(groups)
+        ]
+        flat = [p for unit in units for p in unit]
+        total = _eager_unit_sum(units) if len(flat) > 1 else flat[0]
+        padded = torch.cat([total, total.new_zeros((blocks * stride + first, columns))])
+        want = torch.cat(
+            [padded[b * stride + first : b * stride + first + block_rows] for b in range(blocks)]
+        )
+        got = torch.full((blocks * block_rows, columns), 7.0, device="cuda")
+        _C.h3_fp32_unit_sum_blocks(flat, groups, got, blocks, block_rows, first, stride, rows)
+        assert _same_bits(got, want)
+
     def test_the_fallback_is_the_eager_expression(self):
         gen = torch.Generator().manual_seed(3)
         units = [[_fp32_values((33, 5), gen, "cpu") for _ in range(3)] for _ in range(4)]
@@ -389,6 +423,80 @@ def _ulysses_target(collective, dummy, *, length):
     local = [par.scatter_packed(t, shard, dim=1) for t in (q, k, v)]
     out = par.ulysses_attention(*local, attend, shard, dist.group.WORLD)
     return {"out": out, "ref": attend(q, k, v)}
+
+
+# --- Reductions of a unit sum through the staging payload ----------------------------------
+
+# (rows, columns, groups, width): uneven and even row counts, 4-wide and 2-wide rows (the scalar
+# path), the units of TP8 / TP4 / TP2 forwards and of a Q/K/V column dX
+_UNIT_CASES = [
+    (4099, 512, 2, 1),
+    (4096, 512, 1, 1),
+    (4097, 130, 4, 1),
+    (2050, 256, 2, 3),
+    (100, 512, 2, 1),  # below the reserve size: one plain chunk
+]
+
+
+def _scatter_units_target(collective, dummy, *, capacity):
+    import torch.distributed as dist
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import sp_scatter
+    from rl_engine.distributed.algorithms.collectives import DeterministicCollective
+
+    del dummy
+    small = DeterministicCollective(device=torch.cuda.current_device(), max_size_bytes=capacity)
+    world, rank = dist.get_world_size(), dist.get_rank()
+    out: dict[str, object] = {"rank": rank}
+    for coll_name, coll in (("big", collective), ("small", small)):
+        reserved = []
+        reserve = coll.reserve_staging
+
+        def counted(*args, _reserve=reserve, _seen=reserved, **kwargs):
+            _seen.append(1)
+            return _reserve(*args, **kwargs)
+
+        coll.reserve_staging = counted
+        for i, (rows, columns, groups, width) in enumerate(_UNIT_CASES):
+            gen = torch.Generator(device="cuda").manual_seed(1000 * i + rank)
+            units = [
+                [_fp32_values((rows, columns), gen, "cuda") for _ in range(width)]
+                for _ in range(groups)
+            ]
+            key = f"{coll_name}.{i}"
+            out[f"{key}.staged"] = par.scatter_units(coll, units)
+            out[f"{key}.plain"] = sp_scatter(coll, par.unit_sum(units))
+            if rows % world == 0:
+                out[f"{key}.ar_staged"] = par.all_reduce_units(coll, units)
+                out[f"{key}.ar_plain"] = par.all_reduce(coll, par.unit_sum(units))
+        out[f"{coll_name}.reserved"] = len(reserved)
+        coll.reserve_staging = reserve
+    torch.cuda.synchronize()
+    small.close()
+    return out
+
+
+@needs_gpu
+@pytest.mark.parametrize("world", [pytest.param(2, marks=gpus(2)), pytest.param(4, marks=gpus(4))])
+def test_unit_sums_reduced_through_the_staging_payload_are_the_plain_ones_bitwise(world):
+    """``scatter_units`` / ``all_reduce_units`` against ``sp_scatter`` / ``all_reduce`` of the
+    materialized ``unit_sum``, on every rank: one chunk (256 MiB capacity) and many (1 MiB)."""
+
+    from rl_engine.backends.extension import _C
+
+    if not hasattr(_C, "deterministic_collective_reduce_scatter_reserved"):
+        pytest.skip("extension without reserved staging")
+    ranks = run_world(world, _scatter_units_target, {"dummy": torch.zeros(1)}, capacity=1 << 20)
+    for r in ranks:
+        for coll_name in ("big", "small"):
+            for i, (rows, *_rest) in enumerate(_UNIT_CASES):
+                key = f"{coll_name}.{i}"
+                assert _same_bits(r[f"{key}.staged"], r[f"{key}.plain"]), (int(r["rank"]), key)
+                if rows % world == 0:
+                    assert _same_bits(r[f"{key}.ar_staged"], r[f"{key}.ar_plain"]), key
+        # the large cases went through the payload: one chunk each at 256 MiB, several at 1 MiB
+        assert r["big.reserved"] >= len(_UNIT_CASES) - 1
+        assert r["small.reserved"] > r["big.reserved"]
 
 
 # --- Hierarchical (cross-node design) collective, exercised inside one node ----------------

@@ -62,11 +62,7 @@ import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
-from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import (
-    sp_gather,
-    sp_scatter,
-    sp_span,
-)
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import sp_gather, sp_span
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 
 CONTRACT = "h3-parallel-lora-v2"
@@ -176,10 +172,8 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         local = par.UNITS // tp
 
         # base dX: the h3-parallel-v2 units (output block j of every weight, in order)
-        base_partial = par.unit_sum(
-            par.column_dx_pieces(
-                grads, weights, local, functools.partial(ctx.kernel, out_dtype=F32)
-            )
+        base_units = par.column_dx_pieces(
+            grads, weights, local, functools.partial(ctx.kernel, out_dtype=F32)
         )
 
         # dz per A: the same units over the weights that A serves, then one all-reduce for all
@@ -190,12 +184,8 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             dz_parts.append(par.unit_sum(par.column_dx_pieces(served, bs, local, dz_product)))
             w_index += len(bs)
         dz_all = torch.cat(dz_parts, dim=1)
+        base_partial = par.reduce_units(collective, base_units, tp, bool(gather))
         if tp > 1:
-            base_partial = (
-                sp_scatter(collective, base_partial)
-                if gather
-                else par.all_reduce(collective, base_partial)
-            )
             dz_all = par.by_columns(collective, dz_all, collective.all_reduce)
         dz_all = dz_all * scale
         widths = [a.shape[0] for a, _ in groups]
@@ -330,10 +320,10 @@ def column_parallel_lora_linear(
 class _RowParallelLoRA(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, a, b, collective, tp, rank, scatter, cp_shard, cp_group, scale, gemm):
-        base = par._units_partial(x, w, tp)  # the rows' kernel (O / down)
+        # the rows' kernel (O / down)
+        base = par.reduce_units(collective, par._unit_parts(x, w, tp), tp, scatter)
         z = par._units_partial(x, a, tp, kernel=functools.partial(_bf16_product, gemm=gemm))
         if tp > 1:
-            base = sp_scatter(collective, base) if scatter else par.all_reduce(collective, base)
             z = par.by_columns(collective, z, collective.all_reduce)
         z_rows = _rows_of(z, tp, rank) if scatter else z
         y = par.scaled_add_cast(base, _low_rank_out(z_rows, b), scale, x.dtype)
