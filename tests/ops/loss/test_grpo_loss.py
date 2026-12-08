@@ -259,6 +259,22 @@ def test_triton_group_advantages_matches_native():
 
 
 @requires_triton_cuda
+def test_triton_group_advantages_do_not_depend_on_the_other_groups():
+    """A group's advantages have the same bytes whatever the largest group of the batch (the
+    kernel's block size follows it) and whatever the other groups hold."""
+    fused = TritonGRPOLossOp()
+    g = torch.Generator().manual_seed(3)
+    first = torch.randn(8, generator=g) * torch.logspace(-2, 2, 8)
+    alone = fused.group_advantages(
+        torch.cat([first, torch.randn(8, generator=g)]).cuda(), samples_per_prompt=8
+    )[:8]
+    for other in (3, 100, 700):
+        rewards = torch.cat([first, torch.randn(other, generator=g) * 10]).cuda()
+        mixed = fused.group_advantages(rewards, group_boundaries=[0, 8, 8 + other])
+        assert torch.equal(mixed[:8], alone), other
+
+
+@requires_triton_cuda
 def test_triton_apply_with_per_sequence_advantages_matches_native():
     native = NativeGRPOLossOp()
     fused = TritonGRPOLossOp()
