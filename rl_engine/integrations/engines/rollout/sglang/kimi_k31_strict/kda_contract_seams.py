@@ -72,7 +72,7 @@ def conv_prefill(
 
     cu = torch.tensor([0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32)
     init = pool_view[slots].contiguous()
-    init = torch.where(has_initial.view(-1, 1, 1), init, torch.zeros_like(init))
+    init = torch.where(has_initial.to(init.device).view(-1, 1, 1), init, torch.zeros_like(init))
     y, fin = kda_short_conv(x.contiguous(), weight.contiguous(), cu, init)
     pool_view[slots] = fin
     return y, init, fin
@@ -113,7 +113,7 @@ def _convolve_prefill(backend_self, layer, forward_batch, mixed_qkv, conv_states
         y, init, fin = conv_prefill(mixed_qkv, weight, seq_lens, conv_states, slots, has_initial)
     else:
         init = conv_states[slots].contiguous()
-        init = torch.where(has_initial.view(-1, 1, 1), init, torch.zeros_like(init))
+        init = torch.where(has_initial.to(init.device).view(-1, 1, 1), init, torch.zeros_like(init))
         y = native(backend_self, layer, forward_batch, mixed_qkv, conv_states, cache_indices)
         fin = conv_states[slots].contiguous()
     ctx.ledger.bump("kda_conv", ctx.path())

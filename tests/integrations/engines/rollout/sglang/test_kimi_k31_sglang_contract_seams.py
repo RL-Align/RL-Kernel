@@ -782,9 +782,10 @@ def _pool(slots=6, channels=16, dtype=torch.bfloat16):
     return torch.randn(slots, 3, channels).to(dtype).transpose(-1, -2)
 
 
-def _extend_batch(seq_lens, prefix_lens):
+def _extend_batch(seq_lens, prefix_lens, device="cpu"):
+    # SGLang keeps extend_prefix_lens on the device, the per-request lengths on the host
     return SimpleNamespace(extend_seq_lens_cpu=list(seq_lens),
-                           extend_prefix_lens=torch.tensor(prefix_lens))  # fmt: skip
+                           extend_prefix_lens=torch.tensor(prefix_lens, device=device))  # fmt: skip
 
 
 def test_kda_conv_noop_control_runs_native_and_zeroes_fresh_rows(kda_natives, tmp_path):
@@ -891,8 +892,8 @@ def test_strict_kda_conv_chunked_prefill_and_decode_equal_one_shot(tmp_path):
     seq = torch.randn(23, C, device="cuda").to(torch.bfloat16)
     one_shot, _ = kda_short_conv(seq, w, torch.tensor([0, 23], dtype=torch.int32))
     idx = torch.tensor([slot], device="cuda", dtype=torch.int32)
-    y1 = ks._convolve_prefill(None, layer, _extend_batch([9], [0]), seq[:9], pool, idx)
-    y2 = ks._convolve_prefill(None, layer, _extend_batch([11], [9]), seq[9:20], pool, idx)
+    y1 = ks._convolve_prefill(None, layer, _extend_batch([9], [0], "cuda"), seq[:9], pool, idx)
+    y2 = ks._convolve_prefill(None, layer, _extend_batch([11], [9], "cuda"), seq[9:20], pool, idx)
     # decode with a CUDA-graph pad row (slot -1 -> SGLang's spare last row)
     ys = []
     rows = torch.tensor([slot, -1], device="cuda")
