@@ -27,7 +27,8 @@ mode and disables ``requires_grad`` on every parameter.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import torch
@@ -51,16 +52,41 @@ def _gelu_pytorch_tanh(x: Tensor) -> Tensor:
     return F.gelu(x, approximate="tanh")
 
 
+_DET_GEMM_OP: Any | None = None
+_DET_GEMM_FALLBACK_WARNED = False
+
+
 def _load_det_gemm_op() -> Any:
-    """Prefer the compiled CUDA op; fall back to the Triton contract path."""
+    """Prefer the compiled CUDA op; fall back to the Triton contract path.
+
+    Cached process-wide: a 27-layer ViT has O(100) linears; constructing
+    ``DetGemmOp`` (and warning) once per linear would spam and re-probe the
+    extension on every first forward.
+    """
+    global _DET_GEMM_OP, _DET_GEMM_FALLBACK_WARNED
+    if _DET_GEMM_OP is not None:
+        return _DET_GEMM_OP
     try:
         from rl_engine.ops.gemm.det_gemm import DetGemmOp
 
-        return DetGemmOp()
-    except Exception:
-        from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
-
-        return TritonDetGemmOp()
+        _DET_GEMM_OP = DetGemmOp()
+        return _DET_GEMM_OP
+    except (ImportError, OSError, RuntimeError) as cuda_exc:
+        try:
+            from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
+        except Exception as triton_exc:
+            raise RuntimeError(
+                "neither CUDA DetGemmOp nor TritonDetGemmOp is available"
+            ) from triton_exc
+        if not _DET_GEMM_FALLBACK_WARNED:
+            # Surface a mis-built / unavailable CUDA extension instead of silent drop.
+            warnings.warn(
+                f"CUDA DetGemmOp unavailable ({cuda_exc!r}); using TritonDetGemmOp",
+                stacklevel=2,
+            )
+            _DET_GEMM_FALLBACK_WARNED = True
+        _DET_GEMM_OP = TritonDetGemmOp()
+        return _DET_GEMM_OP
 
 
 class Qwen4VisionLinear(nn.Module):
@@ -363,23 +389,7 @@ class Qwen4VisionViT(nn.Module):
             if depth < 1 or depth > self.spec.depth:
                 raise ValueError(f"depth must be in [1, {self.spec.depth}], got {depth}")
             # Shorter stack for ablations / per-layer bring-up; other dims stay pinned.
-            self.spec = Qwen4VisionSpec(
-                depth=depth,
-                hidden_size=self.spec.hidden_size,
-                out_hidden_size=self.spec.out_hidden_size,
-                intermediate_size=self.spec.intermediate_size,
-                num_heads=self.spec.num_heads,
-                in_channels=self.spec.in_channels,
-                patch_size=self.spec.patch_size,
-                temporal_patch_size=self.spec.temporal_patch_size,
-                spatial_merge_size=self.spec.spatial_merge_size,
-                num_position_embeddings=self.spec.num_position_embeddings,
-                hidden_act=self.spec.hidden_act,
-                rope_theta=self.spec.rope_theta,
-                rope_type=self.spec.rope_type,
-                interpolation_mode=self.spec.interpolation_mode,
-                interpolation_align_corners=self.spec.interpolation_align_corners,
-            )
+            self.spec = replace(self.spec, depth=depth)
         self.linear_backend: LinearBackend = linear_backend
         self.patch_embed = Qwen4VisionPatchEmbed(self.spec)
         self.pos_embed = nn.Embedding(self.spec.num_position_embeddings, self.spec.hidden_size)

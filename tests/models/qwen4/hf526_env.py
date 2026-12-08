@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+"""Shared transformers>=5.26 venv switch for Qwen4 vision parity tests.
+
+Mutating ``sys.path`` / ``sys.modules`` is intentionally scoped: callers must
+install the module-scoped ``restore_hf526_after_module`` fixture so the
+interpreter is restored after the test module finishes. Failed switches restore
+immediately so a half-purged module cache cannot leak into later tests.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+_TF_ROOTS = ("transformers", "huggingface_hub", "tokenizers")
+_VENV_TF = Path(__file__).resolve().parents[3] / ".venv_hf526"
+_backup: dict[str, object] | None = None
+
+
+def _purge_modules(*roots: str) -> None:
+    for name in list(sys.modules):
+        if any(name == root or name.startswith(root + ".") for root in roots):
+            del sys.modules[name]
+
+
+def _snapshot() -> dict[str, object]:
+    return {
+        "path": list(sys.path),
+        "modules": {
+            name: mod
+            for name, mod in sys.modules.items()
+            if any(name == root or name.startswith(root + ".") for root in _TF_ROOTS)
+        },
+    }
+
+
+def restore_interpreter() -> None:
+    """Restore ``sys.path`` and the transformers-related module cache."""
+    global _backup
+    if _backup is None:
+        return
+    sys.path[:] = list(_backup["path"])  # type: ignore[arg-type]
+    _purge_modules(*_TF_ROOTS)
+    for name, mod in _backup["modules"].items():  # type: ignore[union-attr]
+        sys.modules[name] = mod  # type: ignore[assignment]
+    _backup = None
+
+
+def ensure_transformers_526() -> None:
+    """Prefer the local 5.26 venv when the process still has an older install."""
+    global _backup
+    try:
+        import transformers
+
+        if tuple(int(x) for x in transformers.__version__.split(".")[:2]) >= (5, 26):
+            from transformers import Qwen4MoeVisionModel  # noqa: F401
+
+            return
+    except Exception:
+        pass
+
+    py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    site = _VENV_TF / "lib" / py / "site-packages"
+    if not site.is_dir():
+        pytest.skip(f"transformers>=5.26 venv missing at {_VENV_TF}")
+
+    if _backup is None:
+        _backup = _snapshot()
+
+    skip_msg: str | None = None
+    try:
+        _purge_modules(*_TF_ROOTS)
+        sys.path.insert(0, str(site))
+        import transformers
+
+        if tuple(int(x) for x in transformers.__version__.split(".")[:2]) < (5, 26):
+            skip_msg = f"need transformers>=5.26, got {transformers.__version__}"
+        else:
+            from transformers import Qwen4MoeVisionModel  # noqa: F401
+    except Exception:
+        restore_interpreter()
+        raise
+
+    if skip_msg is not None:
+        restore_interpreter()
+        pytest.skip(skip_msg)

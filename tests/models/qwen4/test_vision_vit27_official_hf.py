@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -14,46 +13,15 @@ import torch
 from rl_engine.models.qwen4.spec import VISION_PROFILE, Qwen4VisionSpec
 from rl_engine.models.qwen4.vision_vit import make_synthetic_pixel_values
 from rl_engine.models.qwen4.vision_weights import load_qwen4_vision_vit
+from tests.models.qwen4.hf526_env import ensure_transformers_526
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 UPSTREAM = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
 HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
-VENV_TF = Path(__file__).resolve().parents[3] / ".venv_hf526"
-
-
-def _purge_modules(*roots: str) -> None:
-    for name in list(sys.modules):
-        if any(name == root or name.startswith(root + ".") for root in roots):
-            del sys.modules[name]
-
-
-def _ensure_official_transformers() -> None:
-    """Prefer the local 5.26 venv when the process still has an older install."""
-    try:
-        import transformers
-
-        if tuple(int(x) for x in transformers.__version__.split(".")[:2]) >= (5, 26):
-            from transformers import Qwen4MoeVisionModel  # noqa: F401
-
-            return
-    except Exception:
-        pass
-    py = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    site = VENV_TF / "lib" / py / "site-packages"
-    if not site.is_dir():
-        pytest.skip(f"transformers>=5.26 venv missing at {VENV_TF}")
-    # Drop older hub/transformers so the venv packages win together.
-    _purge_modules("transformers", "huggingface_hub", "tokenizers")
-    sys.path.insert(0, str(site))
-    import transformers
-
-    if tuple(int(x) for x in transformers.__version__.split(".")[:2]) < (5, 26):
-        pytest.skip(f"need transformers>=5.26, got {transformers.__version__}")
-    from transformers import Qwen4MoeVisionModel  # noqa: F401
 
 
 def _official_vision_model(depth: int | None = None, dtype: torch.dtype = torch.float32):
-    _ensure_official_transformers()
+    ensure_transformers_526()
     from transformers import Qwen4MoeVisionConfig, Qwen4MoeVisionModel
 
     profile = dict(VISION_PROFILE)
@@ -82,7 +50,7 @@ def _official_vision_model(depth: int | None = None, dtype: torch.dtype = torch.
 
 
 def test_official_hf_config_matches_fixture() -> None:
-    _ensure_official_transformers()
+    ensure_transformers_526()
     from transformers import Qwen4MoeVisionConfig
 
     released = json.loads((FIXTURES / "config.json").read_text())["vision_config"]
@@ -226,6 +194,7 @@ def test_official_hf_backward_grads_match(depth: int) -> None:
         for n, p in hf.named_parameters()
         if p.grad is not None and not n.startswith("merger.")
     }
+    assert ours_grads and hf_grads
     assert set(ours_grads) == set(hf_grads)
     for name in ours_grads:
         assert torch.equal(ours_grads[name], hf_grads[name]), name
