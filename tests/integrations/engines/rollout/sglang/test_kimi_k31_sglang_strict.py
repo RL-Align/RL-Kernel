@@ -579,15 +579,21 @@ def test_probe_topk_consistency_flags_what_a_score_centering_client_would_misrea
     ids = list(range(k))
     vals = [-float(i) for i in range(k)]
     good = {
-        "gen_topk": [{"tokens": [3, 999], "logprobs": [-3.0, -0.5],
-                      "top_ids": [ids, ids], "top_vals": [vals, vals]}],
+        "gen_topk": [{"tokens": [999], "logprobs": [-0.5], "top_ids": [ids], "top_vals": [vals]}],
+        "gen_topk_greedy": [{"tokens": [3], "logprobs": [-3.0], "top_ids": [ids],
+                             "top_vals": [vals]}],
         "gen_tokenids": [{"token_ids": [probe.TOKEN_IDS],
                           "token_ids_vals": [[-1.0] * len(probe.TOKEN_IDS)]}],
     }  # fmt: skip
     res = probe.topk_consistency(good)
     assert res["ok"] and res["sampled_candidates"] == 1 and res["tokens"] == 2
     bad = json.loads(json.dumps(good))
-    bad["gen_topk"][0]["logprobs"][0] = -3.0000002  # one ulp away from the candidate value
-    bad["gen_topk"][0]["top_vals"][1] = vals[::-1]
+    bad["gen_topk_greedy"][0]["logprobs"][0] = -3.0000002  # one ulp from the candidate value
+    bad["gen_topk"][0]["top_vals"][0] = vals[::-1]
     res = probe.topk_consistency(bad)
     assert not res["ok"] and res["sampled_value_mismatch"] == 1 and res["not_sorted"] == 1
+    # no candidate equals a generated token: nothing to check the values against
+    none = json.loads(json.dumps(good))
+    del none["gen_topk_greedy"]
+    res = probe.topk_consistency(none)
+    assert not res["ok"] and res["sampled_candidates"] == 0

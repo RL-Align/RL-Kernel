@@ -296,7 +296,7 @@ def _flat_b64(meta: dict, field: str, dtype: str, shape: list[int]) -> list:
     return np.frombuffer(raw, dtype=wire).astype(dtype).reshape(shape).tolist()
 
 
-def generate_topk(server: Server, ids: list[int], n: int) -> dict:
+def generate_topk(server: Server, ids: list[int], n: int, temperature: float = 0.8) -> dict:
     """Miles' score-centering request: sampled tokens with the top-128 candidates as
     base64 flat arrays, explicit temperature / top_p / top_k / min_p."""
     out = server.post(
@@ -307,7 +307,7 @@ def generate_topk(server: Server, ids: list[int], n: int) -> dict:
             "top_logprobs_num": TOP_K,
             "return_flat_raw_output_top_logprobs": True,
             "return_flat_raw_top_logprobs_b64": True,
-            "sampling_params": {"max_new_tokens": n, "temperature": 0.8, "top_p": 1.0,
+            "sampling_params": {"max_new_tokens": n, "temperature": temperature, "top_p": 1.0,
                                 "top_k": -1, "min_p": 0.0, "ignore_eos": True},
         },
     )  # fmt: skip
@@ -320,6 +320,14 @@ def generate_topk(server: Server, ids: list[int], n: int) -> dict:
         "top_ids": _flat_b64(meta, "output_top_logprobs_idx", "int64", shape),
         "top_vals": _flat_b64(meta, "output_top_logprobs_val", "float32", shape),
     }
+
+
+def generate_topk_greedy(server: Server, ids: list[int], n: int) -> dict:
+    """The same request greedy. The fixture's next-token distribution is close to flat
+    over the vocabulary, so a token sampled at temperature 0.8 is almost never among the
+    top 128; the greedy token is the top candidate, which lets G7 check that a served
+    candidate value equals the token's returned logprob bit for bit."""
+    return generate_topk(server, ids, n, temperature=0.0)
 
 
 def generate_token_ids(server: Server, ids: list[int], n: int) -> dict:
@@ -526,6 +534,7 @@ def cmd_probe(a: argparse.Namespace) -> None:
             ("gen_conc16", generate, gen_args, 16),
             ("gen_sampled", generate_sampled, [(server, p, 8) for p in ps[:4]], 4),
             ("gen_topk", generate_topk, [(server, p, 8) for p in ps[:3] + ps[-1:]], 4),
+            ("gen_topk_greedy", generate_topk_greedy, [(server, p, 4) for p in ps[:2]], 2),
             ("gen_tokenids", generate_token_ids, [(server, p, 4) for p in ps[:2]], 2),
         ):
             t0 = time.time()
@@ -642,7 +651,9 @@ def _topk_window() -> int:
 def topk_consistency(run: dict) -> dict:
     """What a score-centering client reads, as served: per generated token TOP_K distinct
     candidate ids, values non-increasing, the sampled token's candidate value equal to
-    its returned logprob bit for bit; token-id logprobs for every requested id."""
+    its returned logprob bit for bit (wherever the token is a candidate: always in the
+    greedy series, rarely at temperature 0.8 on the fixture); token-id logprobs for every
+    requested id."""
     import struct
 
     def bits(v: float) -> int:
