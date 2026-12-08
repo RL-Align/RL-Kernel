@@ -87,15 +87,12 @@ A single input retains its exact bits.
 
 ## Sequential fold (`LEFT_FOLD`)
 
-Start with the first value and combine each subsequent value on the right.
-For a row `[a, b, c]`, every combiner `f` follows `f(f(a, b), c)`.
+Each call reduces one prepared tile. Start with the first value along the axis
+and combine each subsequent value on the right. For a row `[a, b, c, d]`,
+every combiner `f` follows `f(f(f(a, b), c), d)`.
 A single input returns its original bits, including `-0.0`. On BF16 input
 `[256, 1, 1, 0]` each addition of one rounds back to 256. Preparing that
 same input in FP32 gives 258.
-
-When a program loads the row in pieces, carry the current result into the
-next piece. On FP32 input `[1e8, 1, -1e8, 1]` the left fold gives 1.
-Summing the two halves independently and adding their subtotals gives 0.
 
 ## Adding a strategy
 

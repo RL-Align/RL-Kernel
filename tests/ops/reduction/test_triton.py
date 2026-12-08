@@ -48,23 +48,6 @@ if torch.cuda.is_available():
         tl.store(out + 2, ordered.sum(row, reduction_ordering=left))
 
     @triton.jit
-    def _two_tile_left_fold(x, out, COLS: tl.constexpr):
-        """Continue from a scalar or from one accumulator per column."""
-        offsets = tl.arange(0, 2 * COLS)
-        first = tl.load(x + offsets)
-        second = tl.load(x + 2 * COLS + offsets)
-        if COLS > 1:
-            first = tl.reshape(first, (2, COLS))
-            second = tl.reshape(second, (2, COLS))
-        order: tl.constexpr = ordered.ReductionOrdering.LEFT_FOLD
-        partial = ordered.sum(first, 0, reduction_ordering=order)
-        result = ordered._left_fold(second, 0, ordered.add, initial=partial)
-        if COLS == 1:
-            tl.store(out, result)
-        else:
-            tl.store(out + tl.arange(0, COLS), result)
-
-    @triton.jit
     def _single_leaf(x, out, ORDER: tl.constexpr):
         """Compare three combiners on the same scalar."""
         leaf = tl.load(x)
@@ -180,23 +163,6 @@ def test_two_orderings_share_one_kernel():
     )
     assert expected.tolist() == [2.0, 2.0, 1.0]
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
-
-
-@pytest.mark.parametrize("dtype,magnitude", [(torch.float32, 1e8), (torch.bfloat16, 1024)])
-@pytest.mark.parametrize("cols", [1, 2], ids=["scalar_carry", "column_carries"])
-def test_left_fold_carries_between_tiles(dtype, magnitude, cols):
-    """Two independently rounded half-sums give zero. Continuing the fold gives one."""
-    x = torch.tensor([magnitude, 1, -magnitude, 1], device="cuda", dtype=dtype)
-    if cols == 2:
-        x = torch.stack((x, -x), dim=1)
-    order = torch_ordered.ReductionOrdering.LEFT_FOLD
-    expected = torch_ordered.sum(x, 0, order)
-    separate = torch_ordered.sum(x[:2], 0, order) + torch_ordered.sum(x[2:], 0, order)
-    assert expected.reshape(-1).tolist() == [1.0, -1.0][:cols]
-    assert torch.equal(separate, torch.zeros_like(expected))
-    actual = torch.empty_like(expected)
-    _two_tile_left_fold[(1,)](x, actual, cols, enable_fp_fusion=False)
-    assert actual.dtype == expected.dtype and torch.equal(actual, expected)
 
 
 def test_benchmark_row_shape(order):

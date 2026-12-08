@@ -7,10 +7,8 @@ from torch import Tensor
 from rl_engine.reference.reduction.order.combiners import Combine
 
 
-def _left_fold(
-    input: Tensor, axis: int | None, combine_fn: Combine, initial: Tensor | None = None
-) -> Tensor:
-    """Fold in input order. Supply the preceding tile's result to continue a row."""
+def _left_fold(input: Tensor, axis: int | None, combine_fn: Combine) -> Tensor:
+    """Start with the first element and fold the rest of the axis from left to right."""
     rank = input.ndim
     if rank == 0 or axis is None:
         if axis not in (None, 0, -1):
@@ -30,12 +28,7 @@ def _left_fold(
             values = input
             dim = axis
 
-    if initial is None:
-        acc = values.narrow(dim, 0, 1)
-        start = 1
-    else:
-        acc = initial.reshape(values.shape[:dim] + (1,) + values.shape[dim + 1 :])
-        start = 0
-    for index in range(start, values.shape[dim]):
+    acc = values.narrow(dim, 0, 1)
+    for index in range(1, values.shape[dim]):
         acc = combine_fn(acc, values.narrow(dim, index, 1))
     return acc.reshape(output_shape)

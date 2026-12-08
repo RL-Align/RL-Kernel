@@ -7,8 +7,8 @@ import triton.language as tl
 
 
 @triton.jit
-def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr, initial=None):
-    """Fold in input order. Supply the preceding tile's result to continue a row."""
+def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr):
+    """Start with the first element and fold the rest of the axis from left to right."""
     RANK: tl.constexpr = len(input.shape)
     if RANK == 0 or axis is None:
         tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
@@ -30,13 +30,8 @@ def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr, initial=None
 
     SHAPE: tl.constexpr = values.shape[:DIM] + (1,) + values.shape[DIM + 1 :]
     indices = tl.full(SHAPE, 0, tl.int32)
-    if initial is None:
-        acc = tl.gather(values, indices, DIM)
-        START: tl.constexpr = 1
-    else:
-        acc = tl.reshape(tl.expand_dims(initial, 0), SHAPE)
-        START: tl.constexpr = 0
-    # Carry each rounded result to the next step without unrolling long rows.
-    for index in range(START, values.shape[DIM]):
+    acc = tl.gather(values, indices, DIM)
+    # Keep long rows in a loop to bound the compiled kernel size.
+    for index in range(1, values.shape[DIM]):
         acc = combine_fn(acc, tl.gather(values, indices + index, DIM))
     return tl.reshape(acc, OUTPUT_SHAPE)
