@@ -244,6 +244,10 @@ def get_extensions():
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
+            # The BAGEL routed Q/K norm + RoPE strict profile pins every FP32
+            # rounding, so it is only built when fast math is off.
+            if not envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
+                cuda_sources.append("csrc/cuda/rope/mot_qk_norm_rope.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
@@ -329,6 +333,8 @@ def get_extensions():
 
         platform_define = "-DKERNEL_ALIGN_WITH_ROCM" if is_rocm else "-DKERNEL_ALIGN_WITH_CUDA"
         cxx_flags = ["-O3", "-std=c++17", platform_define]
+        if not is_rocm and not envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
+            cxx_flags.append("-DKERNEL_ALIGN_WITH_MOT_QK_NORM_ROPE")
         extra_link_args = list(torch_rpath)
         if os.name != "nt" and not is_rocm:
             # CUDA IPC metadata queries use the driver API (cuPointerGetAttribute).

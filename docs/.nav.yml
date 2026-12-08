@@ -31,6 +31,7 @@ nav:
       - operators/pack-and-pad.md
       - operators/sampling.md
       - operators/det-gemm.md
+      - operators/mot-qk-norm-rope.md
       - operators/embedding.md
       - operators/final-logit-softcap.md
   - Developer Guide:

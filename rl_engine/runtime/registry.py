@@ -168,6 +168,7 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_ROPE = "rl_engine.kernels.ops.pytorch.rotary_embedding.rope.NativeRoPEOp"
     TRITON_ROPE = "rl_engine.kernels.ops.triton.rotary_embedding.rope.TritonRoPEOp"
     CUDA_ROPE_SM90 = "rl_engine.kernels.ops.cuda.rotary_embedding.rope.RoPESM90Op"
+    CUDA_MOT_QK_NORM_ROPE = "rl_engine.backends.cuda.rope.mot_qk_norm_rope.MotQkNormRopeCudaOp"
     ASCEND_ROPE = "rl_engine.kernels.ops.ascend.rotary_embedding.rope.RoPEAscendOp"
     PYTORCH_NATIVE_SILU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSiLUOp"
     PYTORCH_NATIVE_SWIGLU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSwiGLUOp"
@@ -615,6 +616,7 @@ class KernelRegistry:
                 ],
                 # Default dispatch logic for new operators
                 "matmul": [OpBackend.PYTORCH_NATIVE_MATMUL],
+                "mot_qk_norm_rope": [OpBackend.CUDA_MOT_QK_NORM_ROPE],
                 "rope": [
                     OpBackend.CUDA_ROPE_SM90,
                     OpBackend.TRITON_ROPE,
@@ -1055,6 +1057,8 @@ class KernelRegistry:
         """Select the best legacy operator for the requested device."""
 
         platform = self._platform_for_device(device)
+        if op_type == "mot_qk_norm_rope" and platform != "cuda":
+            raise RuntimeError("mot_qk_norm_rope requires NVIDIA CUDA")
         candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
 
         for backend in candidates:
