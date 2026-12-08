@@ -2,6 +2,8 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """PyTorch reference for the LEFT_FOLD ordering."""
 
+from functools import reduce
+
 from torch import Tensor
 
 from rl_engine.reference.reduction.order.combiners import Combine
@@ -28,7 +30,15 @@ def _left_fold(input: Tensor, axis: int | None, combine_fn: Combine) -> Tensor:
             values = input
             dim = axis
 
-    acc = values.narrow(dim, 0, 1)
-    for index in range(1, values.shape[dim]):
-        acc = combine_fn(acc, values.narrow(dim, index, 1))
+    width = values.shape[dim]
+    if width <= 1:
+        return values.narrow(dim, 0, 1).reshape(output_shape)
+
+    # Split into singleton views in batches, carrying the same accumulator across batches.
+    batch_width = 256
+    first = values if width <= batch_width else values.narrow(dim, 0, batch_width)
+    acc = reduce(combine_fn, first.split(1, dim))
+    for start in range(batch_width, width, batch_width):
+        terms = values.narrow(dim, start, min(batch_width, width - start))
+        acc = reduce(combine_fn, terms.split(1, dim), acc)
     return acc.reshape(output_shape)

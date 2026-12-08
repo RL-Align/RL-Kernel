@@ -90,6 +90,9 @@ A single input retains its exact bits.
 Each call reduces one prepared tile. Start with the first value along the axis
 and combine each subsequent value on the right. For a row `[a, b, c, d]`,
 every combiner `f` follows `f(f(f(a, b), c), d)`.
+A Triton program fetches neighboring terms in groups. The eager PyTorch
+reference creates its operand views in batches. Both carry the same accumulator
+through the whole tile and apply `f` once per subsequent element.
 A single input returns its original bits, including `-0.0`. On BF16 input
 `[256, 1, 1, 0]` each addition of one rounds back to 256. Preparing that
 same input in FP32 gives 258.

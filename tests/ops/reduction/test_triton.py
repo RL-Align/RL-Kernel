@@ -165,6 +165,20 @@ def test_two_orderings_share_one_kernel():
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
+def test_left_fold_keeps_one_accumulator_across_groups():
+    """Adding group subtotals would lose the final one on these FP32 rows."""
+    x = torch.zeros((2, 512), device="cuda", dtype=torch.float32)
+    x[:, 0] = 1e8
+    x[:, 1] = 1
+    for row, boundary in enumerate((32, 256)):
+        x[row, boundary] = -1e8
+        x[row, boundary + 1] = 1
+    order = torch_ordered.ReductionOrdering.LEFT_FOLD
+    expected = x.new_ones(2)
+    assert torch.equal(torch_ordered.sum(x, 1, order), expected)
+    assert torch.equal(triton_rows(x, reduction_ordering=order), expected)
+
+
 def test_benchmark_row_shape(order):
     """Return zero output rows directly and reject an unprepared zero-width input."""
     empty = torch.empty(3, 0, device="cuda")

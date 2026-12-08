@@ -31,7 +31,17 @@ def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr):
     SHAPE: tl.constexpr = values.shape[:DIM] + (1,) + values.shape[DIM + 1 :]
     indices = tl.full(SHAPE, 0, tl.int32)
     acc = tl.gather(values, indices, DIM)
-    # Keep long rows in a loop to bound the compiled kernel size.
-    for index in range(1, values.shape[DIM]):
-        acc = combine_fn(acc, tl.gather(values, indices + index, DIM))
+    WIDTH: tl.constexpr = values.shape[DIM]
+    GROUP: tl.constexpr = 32 if WIDTH > 32 else WIDTH
+    # Gather neighboring terms together and broadcast their offsets along the other axes.
+    offsets = tl.arange(0, GROUP)
+    for i in tl.static_range(len(values.shape) - 1):
+        offsets = tl.expand_dims(offsets, 0 if i < DIM else -1)
+    offsets = indices + offsets
+    for start in range(0, WIDTH, GROUP):
+        terms = tl.gather(values, offsets + start, DIM)
+        if start != 0:
+            acc = combine_fn(acc, tl.gather(terms, indices, DIM))
+        for index in tl.static_range(1, GROUP):
+            acc = combine_fn(acc, tl.gather(terms, indices + index, DIM))
     return tl.reshape(acc, OUTPUT_SHAPE)
