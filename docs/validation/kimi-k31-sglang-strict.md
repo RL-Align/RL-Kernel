@@ -67,9 +67,11 @@ serving native kernels under a strict label. At runtime the strict seams refuse 
 they have no contract for: a fused residual-add RMSNorm or an RMSNorm variant,
 non-FP32 DSA scores, KDA conv weights other than FP32 or conv states other than BF16,
 a conv bias or non-SiLU conv, a residual / prenorm gated norm, top-logprob and
-token-id logprob requests (`--rollout-top-logprobs-num > 0`), custom logit processors,
-watermarked logits, `SGLANG_RETURN_ORIGINAL_LOGPROB`, and a vocabulary that does not
-split evenly over TP. Strict mode also sets
+token-id logprobs of prompt tokens, next-token top-logprob and token-id logprobs of
+prefill-only requests (`Sampler.compute_logprobs_only`; their prompt logprobs are
+served), support-mode sampling logprobs (`--rollout-sampling-logprobs-mode support`),
+custom logit processors, watermarked logits, `SGLANG_RETURN_ORIGINAL_LOGPROB`, and a
+vocabulary that does not split evenly over TP. Strict mode also sets
 `RL_KERNEL_REQUIRE_EXT=1`, so the operators cannot JIT-build a fallback.
 
 ## What is bound
@@ -86,7 +88,7 @@ same arguments, casts and reduction order:
 | `attn_res` | `AttnResidual.forward`: every read of the attention-residual bank (layer input, FFN input, stack output) | `attn_res_mix` (`attn-res-cuda-v1`, item 24) on `(prefix, bank[:, :nvb])` with the score norm / projection weights, then the read's output norm through `rmsnorm` | two per layer (layer 0's attention read has an empty bank: its output norm alone) |
 | `rmsnorm` | every language-model `RMSNorm` module: input / post-attention (the bank reads' output norms), final, MLA `q_a` / `kv_a`, latent-MoE `routed_expert_norm` | `_C.rmsnorm_forward` (`canonical-rms-norm`) | one per norm module |
 | `dsa_topk` | `DSATopKBackend.topk_func` (the indexer's top-2048) | `dsa_topk_select` (`stable-topk-cuda-dsa-k31`, item 16): ties to the larger index, request-local indices, `-1` where the picked score is `-inf` | one per DSA layer, once a request passes 2,048 keys |
-| `logp` | the logprobs SGLang returns: `Sampler.forward` (output tokens, on `logits / temperature`; greedy rows on the raw logits) and `InputLogprobProcessor.forward` (prompt tokens, per logits chunk) | `CudaVocabParallelLogprobOp` (`cuda-vocab-parallel-logp-ws2`): an even vocab split over the TP group, 64 global vocab tiles, tile statistics merged in global order; TP-invariant, so equal to the trainer's `compute_log_probs` at any TP | one per sampler / prompt-logprob call |
+| `logp` | the logprobs SGLang returns: `Sampler.forward` (output tokens, on `logits / temperature`; greedy rows on the raw logits) and `InputLogprobProcessor.forward` (prompt tokens, per logits chunk) | `CudaVocabParallelLogprobOp` (`cuda-vocab-parallel-logp-ws2`): an even vocab split over the TP group, 64 global vocab tiles, tile statistics merged in global order; TP-invariant, so equal to the trainer's `compute_log_probs` at any TP. Top-logprobs (`top_logprobs_num`, the candidates of Miles' score-centering loss) and token-id logprobs of output tokens come from the same normaliser: ids by the stable top-k (`stable_topk_per_row_out`, item 16's kernel) over the FP32 `logits / temperature`, higher value first and equal bits to the larger id; each value `z[id] - lse`, the subtraction of the selected-token logprob, so the sampled token's candidate carries its returned logprob bit for bit. Every rank holds the same logits, so every rank returns the same bytes | one per sampler / prompt-logprob call |
 | `router_top16` | `KimiK3MoE.gate` (`MoEGate`) and `.topk` (`select_experts`) | `k31_gate_logits` + `k31_route_topk_cuda` (`k31-gate-gemm-fp32-v1`, `k31-router-sigmoid-top16-v1`, item 20) | one per MoE layer |
 
 The module seams replace `forward` on the instances and the call-site seams patch
@@ -188,8 +190,14 @@ RUN=<output dir> TP=2 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
    downstream is tested. It then scores 17 prompts (16 of 64-544 tokens and one of
    3,000 tokens, which passes the DSA top-2048 and is prefilled in 1,024-token chunks)
    one at a time and 16 concurrent with prompt logprobs, generates 8 greedy tokens
-   each one at a time and 16 concurrent, and 8 sampled tokens (temperature 0.8) for 4
-   prompts, runs the Miles weight-update session (`pause_generation`,
+   each one at a time and 16 concurrent, 8 sampled tokens (temperature 0.8) for 4
+   prompts, Miles' score-centering request (temperature 0.8, `top_logprobs_num` 128,
+   flat base64 output) for 4 prompts and the same request greedy for 2, and token-id
+   logprobs for 2. A batch-shrink probe follows: 16 requests decode 24 tokens in one
+   batch, then twice more with one request stopping after 4 tokens. With
+   `--max-running-requests 16` and `--max-mamba-cache-size 16` the full batch holds
+   every KDA state slot, including the last one. The server then runs the Miles
+   weight-update session (`pause_generation`,
    `flush_cache`, `begin_weight_update`, one mixed-dtype `flattened_bucket` rewriting
    layer 1's router gate, correction bias and shared-expert gate projection and
    layer 0's KDA `A_log` / `dt_bias`, `end_weight_update`, `continue_generation`;
@@ -229,6 +237,8 @@ are scoped accordingly:
 | G4 negative control | `noop_control` passes the ledger verdict and the shared-field check as if it were strict, and the recompute rejects its captures on every seam (`seams_not_rejected` empty) |
 | G5 KDA state continuity | state entering each captured step == state the previous step of that layer and slot left |
 | G6 strict graph == eager | solo series bitwise equal within the DSA window |
+| G7 strict top logprobs served | strict graph and eager: every generated token has 128 distinct candidates, values non-increasing; wherever the token is a candidate (always in the greedy series) its candidate value equals the returned logprob bit for bit; token-id rows carry every requested id. The recompute (G3) checks the ids and values themselves |
+| G8 strict decode batch shrink | strict graph: the 15 survivors of each shrink round equal the full-batch round bit for bit (logprobs and tokens), and the short request's tokens are a prefix of its full-batch tokens. Native, passthrough and strict eager are reported, not gated |
 
 One trap the graph run caught: SGLang's merged MoE front keeps the router gate and the
 shared gate/up weights as views into one buffer, and a weight update re-merges into
@@ -241,66 +251,123 @@ replay after an update read freed memory.
 
 B200 (SM100), `radixark/miles:kimi-k31` (torch 2.14.1+cu130, Triton 3.8.0, SGLang
 0.5.24.dev80 at `35708f76`, sgl-kernel 0.4.10, Miles 0.1.3), `rl_engine._C` built in
-the image. Two runs:
+the image.
 
 | Run | Source | Fixture | Unit tests in the image |
 | --- | --- | --- | --- |
-| TP2 | `514a1f721`, `ARITH=v3` | 4 layers: dense KDA, two MoE KDA, one MoE DSA | 82 passed |
-| TP8 | `5f5173f1a`, `ARITH=v2` (the rollout forward of `v3`; `kda_norm` reports `-cuda-v1`) | 13 layers: 10 KDA, 3 DSA | 81 passed, 1 failed: the CUDA conv test built its prefix flags on the host, a test bug fixed in `3284fbea8` |
+| TP2 | `c5f035b7a`, `ARITH=v3` | 4 layers: dense KDA, two MoE KDA, one MoE DSA | 94 passed |
+| TP2 | `cd1bbb5db` (`c5f035b7a` without the WS2 staging fix below) | 4 layers | 94 passed |
+| TP4, H100 stand-in | `cd1bbb5db`; a ballast leaves 78.5 GiB free per GPU, `SGLANG_K3_AR_FUSION=0` | 4 layers | 94 passed |
+| TP2, repro | `93802590e` with the KDA conv seam before `39c41ab7a` | 4 layers | 93 passed; the pad-row regression test fails |
+| TP8 | `5f5173f1a`, `ARITH=v2` (before top-k, the pad-row fix and G7 / G8) | 13 layers: 10 KDA, 3 DSA | 81 passed, 1 failed: a test bug fixed in `3284fbea8` |
 
-Both `gates.json` were re-aggregated at `b5b9254c2` from the runs' own probes, recompute
-reports and readbacks, after the gate learned to window decode steps (Check). The runs'
-own outputs are kept next to them; the only verdict that changed is TP8's G1 (below).
+The TP4 stand-in uses `SGLANG_K3_AR_FUSION=0` because SGLang's K3 all-reduce fusion
+needs NVLink multicast and turns itself on only on SM100 / SM103. An SM90 node takes
+the regular all-reduce path, and so did this run. K3.1 needs no NVLink multicast
+otherwise.
 
-| Gate | TP2, 4 layers | TP8, 13 layers |
-| --- | --- | --- |
-| G0 fixture is live | the update changes 7,389 / 7,391 / 7,391 of 7,847 prefill logprobs (native / strict graph / strict eager) | 7,494 / 7,459 / 7,459 |
-| G1 passthrough == native | inside the DSA window: 0 / 6,895 solo prefill and 0 / 128 solo decode logprobs differ, before and after the update | same |
-| G2 ledger + provenance | both ranks, eager (397 forwards) and graph (666): ledger verdict ok; `side: rollout`, `mode: strict`, `arith: v3`, no override or fallback, `complete: true`, `fallback_free: true`; all eight contract groups visited on their requested backend only | all 8 ranks, eager (397) and graph (661), `arith: v2`: same |
-| G3 strict seams bitwise | 31,544 captured calls over the nine seams: 0 mismatched, no required group missing | 410,304 calls: 0 mismatched, none missing |
-| G4 negative control | passes the ledger verdict and the shared fields as strict; the recompute rejects calls on every seam (`seams_not_rejected` empty) | same, 410,272 calls |
-| G5 KDA state continuity | 0 of 1,695 (layer, slot) step pairs per rank | 0 of 5,640 per rank |
-| G6 strict graph == eager | 0 solo mismatches inside the window, and 0 over the full solo series | same |
+| Gate | TP2, `c5f035b7a` | TP4 stand-in | TP8, 13 layers |
+| --- | --- | --- | --- |
+| G0 fixture is live | the update changes 7,391 / 7,391 / 7,391 of 7,847 prefill logprobs (native / strict graph / strict eager) | pass | 7,494 / 7,459 / 7,459 |
+| G1 passthrough == native | inside the DSA window: 0 / 6,895 solo prefill and 0 / 128 solo decode logprobs differ, before and after the update | pass | same |
+| G2 ledger + provenance | both ranks, eager and graph: ledger verdict ok; `side: rollout`, `mode: strict`, `arith: v3`, no override or fallback, `complete: true`, `fallback_free: true`; all eight contract groups visited on their requested backend only | all 4 ranks: same | all 8 ranks, `arith: v2`: same |
+| G3 strict seams bitwise | 40,556 captured calls over the nine seams, including 82 top-128 sampler calls: 0 mismatched, no required group missing | 81,268 calls: 0 mismatched | 410,304 calls: 0 mismatched |
+| G4 negative control | passes the ledger verdict and the shared fields as strict; the recompute rejects calls on every seam (`seams_not_rejected` empty) | pass | same |
+| G5 KDA state continuity | 0 of 5,139 (layer, slot) step pairs per rank | pass | 0 of 5,640 per rank |
+| G6 strict graph == eager | 0 solo mismatches inside the window, and 0 over the full solo series | pass | same |
+| G7 strict top logprobs served | 80 tokens per strict server, all width 128, distinct, sorted; 16 greedy tokens are candidates, each value equal to the returned logprob bit for bit; 16 token-id rows | pass | not run |
+| G8 strict decode batch shrink | strict graph: 0 of 360 survivor values differ at either shrink position; native, passthrough, strict eager 0 | pass; strict eager (not gated) 4 of 360 one ulp apart | not run |
 
-Captured calls per seam (TP2): `rmsnorm` 11,116, `attn_res` 6,352, `situ_glu` 3,176,
-`kda` / `kda_conv` / `kda_norm` / `router_top16` 2,382 each, `logp` 792 (sampled and
-prompt tokens), `dsa_topk` 580 (continuation chunks and decode of the 3,000-token
-prompt). The negative control's rejections per seam: `kda`, `kda_norm`, `router_top16`
-2,382, `attn_res`, `situ_glu` 2,236, `kda_conv` 1,702, `dsa_topk` 580, `logp` 186,
-`rmsnorm` 52. SGLang's RMSNorm and logprob round like the strict ops on most rows, so
-those two are rejected on fewer calls; the gate needs every seam rejected.
+Captured calls per seam (TP2, `c5f035b7a`): `rmsnorm` 14,280, `attn_res` 8,160,
+`situ_glu` 4,080, `kda` / `kda_conv` / `kda_norm` / `router_top16` 3,060 each, `logp`
+1,018 (824 sampled, 82 top-128, 112 prompt), `dsa_topk` 778 (continuation chunks and
+decode of the 3,000-token prompt). SGLang's RMSNorm and logprob round like the strict
+ops on most rows, so the negative control is rejected on fewer of those calls (60 and
+314); the gate needs every seam rejected.
+
+On the fixture the next-token distribution is close to flat, so a token sampled at
+temperature 0.8 is almost never among its top 128. The greedy top-128 series is what
+lets G7 compare a served candidate with the returned logprob.
+
+**The pad-row bug G8 catches.** A decode CUDA graph pads a smaller batch up to its
+captured size. SGLang gives each pad row the slot `-1`, which its own KDA kernels skip.
+* The strict conv decode seam gathered and scattered `pool[-1]`. Python indexing makes
+  that the last row of the state pool, a live slot.
+* Whenever the batch shrank below its bucket while a request held that slot, the pad
+  row overwrote the request's conv state.
+* `39c41ab7a` reads row 0 (SGLang's reserved dummy slot) for pad rows and writes
+  nothing back. The recurrent kernel already skipped `slot < 0`.
+* Before the fix, strict graph diverges on one survivor by one ulp at each shrink
+  position. Native, passthrough and strict eager stay equal, because they have no pad
+  rows or skip them.
+
+At TP4 with the regular all-reduce, strict eager shows four one-ulp survivor
+differences. In eager mode the batch really shrinks from 16 to 15 rows, while graph mode
+keeps the captured shapes. So a batch-size-dependent kernel outside the bound seams
+differs there: the dense or expert GEMMs, or the all-reduce. Which one is not isolated.
 
 Native noise floor, solo prefill over all 7,847 positions: two native servers differ
-on 141 (TP2) and 628 (TP8), all past the DSA window on the 3,000-token prompt;
-passthrough vs native shows 140 and 620 there, strict graph vs eager 0 and 0. At TP8
-one decode step of the 3,000-token prompt (step 5, which attends 3,005 keys) differs
-by one ulp between passthrough and native. The run's own gate counted it and failed
-G1; the windowed gate leaves it out with the prefill positions it follows. Solo vs
-16-concurrent on one native server: 3,205 (TP2) and 5,323 (TP8) of 7,847, SGLang's
-batch-variant kernels outside the seams.
-
-Strict vs native outputs differ (4,914 of 7,847 solo prefill logprobs at TP2, 6,352 at
-TP8, no token change): the strict operators round differently from SGLang's kernels.
-That is expected and is not a gate; the gate is the recompute (G3).
+on 152 (TP2) and 628 (TP8), all past the DSA window on the 3,000-token prompt. Strict
+graph vs eager is 0 even past the window. Strict vs native outputs differ (about 4,900
+of 7,847 solo prefill logprobs at TP2, no token change): the strict operators round
+differently from SGLang's kernels. That is expected and is not a gate; the gate is the
+recompute (G3).
 
 Item 39's `readback.summarize` over each server's readbacks: `complete: true`,
 `fallback_free: true`, `unbound` = the six pending seams above.
 
-Generation throughput, 16 concurrent requests x 128 tokens, after one untimed round of
-the same batch:
+### Rollout cost
 
-| Server | TP2, 4 layers (tok/s) | vs native | TP8, 13 layers (tok/s) | vs native |
-| --- | ---: | ---: | ---: | ---: |
-| native, decode CUDA graphs | 2,791 | 1.00 | 2,274 | 1.00 |
-| passthrough, decode CUDA graphs | 2,778 | 1.00 | 2,304 | 1.01 |
-| strict, decode CUDA graphs | 1,657 | 0.59 | 1,119 | 0.49 |
-| native, eager | 1,506 | | not reported | |
-| strict, eager | 1,157 | 0.77 of native eager | not reported | |
+Item 55 measured round 2 (`64f10a981`) end to end in Miles, policy loss, TP8 rollout
+engine on B200.
+* Strict rollout took about 2x native: 2.06x / 2.13x at 4 layers, 1.97x at 13 layers.
+* SGLang's decode throughput at 16 running requests was about half native, with CUDA
+  graphs on in both arms.
+* With only `kda`, `situ_glu` and the router bound, it was 1.01x.
 
-The TP8 run predates the full-batch warm-up (`514a1f721`): its eager numbers may
-include first-shape compilation and are left out. With only `kda`, `situ_glu` and the
-router bound, strict graph ran at 0.87 of native; the six seams added since cost the
-rest. There is no per-seam breakdown yet.
+Per-seam attribution, B200 TP2, 4 layers, one server per arm, decode CUDA graphs,
+16 x 128 tokens. Each seam is switched back to native with its diagnostic override
+`RL_KERNEL_KIMI_K31_<OP>_BACKEND=native`. At `93802590e`:
+* native: 2,803 tok/s;
+* strict: 1,703;
+* strict without `logp`: 2,411;
+* strict with `logp` as the only round-2 seam: 1,780;
+* without all six round-2 seams: 2,596;
+* any other single seam switched back: 1,679-1,780.
+
+So `logp` alone accounted for most of the slowdown. A torch-profiler trace of eager decode
+shows two `cudaStreamSynchronize` per step, both from `torch.tensor(..., device=cuda)` in
+the WS2 op: its per-call active mask and shard starts. A pageable host-to-device copy
+waits for every kernel already queued. Once per sampling step, after the whole forward,
+that serialises SGLang's overlap scheduler: the host can no longer prepare the next batch
+while the GPU runs this one.
+
+`c5f035b7a` stages those values through pinned memory. The values are the same and G3 is
+bitwise as before. A/B at that commit, arms in the order native, strict, strict without
+`logp`, native, strict:
+
+| Arm | Decode tok/s | Rollout 16 x 128 at temperature 1 (s) |
+| --- | ---: | ---: |
+| native | 2,268 / 2,748 | 0.710 / 0.715 |
+| strict | 2,368 / 2,363 | 0.851 / 0.847 |
+| strict without `logp` | 2,410 | 0.822 |
+
+* Strict rollout is now about 1.19x native here, down from 1.66x.
+* The rest is GPU time of the other seams inside the graph. The KDA conv seam's state
+  gather / copy and the AttnRes bank copy are the visible ones in the trace.
+* The first native arm is low on both measures. Its node was shared, so read the
+  second native row.
+
+The gate runs' own throughput rows, 16 x 128 after one untimed round, at
+`cd1bbb5db` / `c5f035b7a`:
+* native graph 2,777 / 2,325 tok/s;
+* passthrough 2,769 / 2,900;
+* strict graph 1,646 / 2,026;
+* native eager 1,581 / 1,431;
+* strict eager 1,141 / 1,150.
+
+These single rounds come after a full probe on a shared node and are noisier than the
+A/B above.
 
 ## H100 (SM90)
 
@@ -317,7 +384,9 @@ RUN=<output dir> TP=4 LAYERS=4 bash scripts/kimi_k31_sglang_strict_run.sh
 ```
 
 Report `gates.json`, `env.json`, `pytest.log` and the throughput rows; the gates and
-the expected `capability` `[9, 0]` in `env.json` are the pass criteria.
+the expected `capability` `[9, 0]` in `env.json` are the pass criteria. The runbook is
+on the branch `handoff/h100-k31-40-sglang-20261208` (code `cd1bbb5db`): one `stage.sh`
+run on 1 x 4 H100 with node-local, per-run compile caches.
 
 ## Real checkpoint
 

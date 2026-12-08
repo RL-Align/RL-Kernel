@@ -35,8 +35,14 @@ arithmetic per group (``ARITH=v1``):
     and the vocabulary into ``ARITH_PARAMS["logp_num_vocab_tiles"]`` global tiles, each
     rank reducing the tiles of its shard and the ``(max, sumexp)`` pairs merged in
     global tile order, so the result does not depend on the TP degree. The lm_head GEMM
-    that produces the logits stays SGLang's (row 26). Top-logprob and token-id logprob
-    requests have no strict contract and are refused.
+    that produces the logits stays SGLang's (row 26). The sampler's top-logprobs
+    (``top_logprobs_num``, Miles' score-centering candidates) and token-id logprobs
+    come from the same WS2 normaliser: the ids are ``stable_topk_per_row_out`` over the
+    FP32 ``logits / temperature`` (higher value first, equal bits to the larger id),
+    each value ``z[id] - lse`` exactly as the selected-token logprob, so a candidate
+    equal to the sampled token carries its logprob bit for bit. Prompt-token top /
+    token-id logprobs, support-mode sampling logprobs and prefill-only scoring
+    (``Sampler.compute_logprobs_only``) have no strict contract and are refused.
 
 In ``noop_control`` every seam calls SGLang's op and still reports strict dispatch; the
 offline recompute rejects it.
@@ -380,7 +386,13 @@ _LOGP_VALIDATED = False
 
 
 def selected_logp(z: torch.Tensor, ids: torch.Tensor, impl: str) -> torch.Tensor:
-    """WS2 selected-token logprob of FP32 logits ``z [R, V]`` (every rank holds all of V).
+    """WS2 selected-token logprob of FP32 logits ``z [R, V]``; see :func:`ws2_logp`."""
+    return ws2_logp(z, ids, impl)[0]
+
+
+def ws2_logp(z: torch.Tensor, ids: torch.Tensor, impl: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """WS2 ``(selected-token logprob, logsumexp)`` of FP32 logits ``z [R, V]`` (every rank
+    holds all of V).
 
     Each TP rank takes its even vocab shard; the op merges the global tiles' statistics
     over the TP group in global tile order, as the trainer's ``compute_log_probs`` does
@@ -400,7 +412,7 @@ def selected_logp(z: torch.Tensor, ids: torch.Tensor, impl: str) -> torch.Tensor
 
     rows, vocab = z.shape
     if rows == 0:
-        return z.new_empty(0)
+        return z.new_empty(0), z.new_empty(0)
     rank, world, group = _tp()
     if vocab % world:
         raise StrictSeamError(f"vocab {vocab} does not split evenly over TP {world}")
@@ -420,7 +432,7 @@ def selected_logp(z: torch.Tensor, ids: torch.Tensor, impl: str) -> torch.Tensor
         reduction=ReductionSpec(),
     )
     op = _logp_op(impl)
-    selected, _lse = op.apply(
+    selected, lse = op.apply(
         z[:, rank * width : (rank + 1) * width].contiguous(),
         ids.reshape(-1).long(),
         contract=spec,
@@ -429,7 +441,57 @@ def selected_logp(z: torch.Tensor, ids: torch.Tensor, impl: str) -> torch.Tensor
         validate=not _LOGP_VALIDATED,
     )
     _LOGP_VALIDATED = True
-    return selected
+    return selected, lse
+
+
+def top_logprobs(
+    z: torch.Tensor, lse: torch.Tensor, k: int, impl: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(values FP32 [R, k], ids int64 [R, k])``: the ``k`` largest FP32 ``z`` per row by
+    the stable top-k (``stable_topk_per_row_out`` for ``cuda``, its PyTorch golden for
+    ``reference``; equal bits rank the larger id first), each value ``z[id] - lse`` as in
+    the WS2 selected logprob. Every TP rank holds the same ``z`` and ``lse``, so every
+    rank returns the same bytes."""
+    from rl_engine.kernels.ops.pytorch.topk.stable_topk import MAX_TOP_K, stable_topk_per_row
+
+    select: Callable[..., torch.Tensor]
+    if impl == "cuda":
+        from rl_engine.kernels.ops.cuda.topk.stable_topk import stable_topk_per_row_cuda
+
+        select = stable_topk_per_row_cuda
+    elif impl == "reference":
+        select = stable_topk_per_row
+    else:
+        raise StrictSeamError(f"no strict top-logprob backend {impl!r}")
+
+    rows, vocab = z.shape
+    if not 0 < k <= min(MAX_TOP_K, vocab):
+        raise StrictSeamError(f"strict top-logprobs: k {k} outside (0, {min(MAX_TOP_K, vocab)}]")
+    starts = torch.zeros(rows, dtype=torch.int32, device=z.device)
+    ends = torch.full((rows,), vocab, dtype=torch.int32, device=z.device)
+    ids = select(z, starts, ends, k).long()
+    return z.gather(1, ids) - lse[:, None], ids
+
+
+def strict_token_ids_logprobs(
+    z: torch.Tensor, lse: torch.Tensor, requested: list
+) -> tuple[list[torch.Tensor], list[list[int]]]:
+    """SGLang's decode layout: per row the logprobs of the requested ids (``z[id] - lse``),
+    an empty tensor where a row requests none."""
+    vocab = z.shape[1]
+    vals: list[torch.Tensor] = []
+    idxs: list[list[int]] = []
+    for i, wanted in enumerate(requested):
+        if not wanted:
+            vals.append(z.new_empty((0,)))
+            idxs.append([])
+            continue
+        if min(wanted) < 0 or max(wanted) >= vocab:
+            raise StrictSeamError(f"strict token-id logprobs: an id outside [0, {vocab})")
+        t = torch.tensor(wanted, dtype=torch.long, device=z.device)
+        vals.append(z[i, t] - lse[i])
+        idxs.append(list(wanted))
+    return vals, idxs
 
 
 _LOGP_OPS: dict[str, Any] = {}
@@ -458,7 +520,9 @@ def _logp_kind(ctx: Any, label: str) -> str:
     return f"{label}-w{ctx.weight_version}"
 
 
-def _save_logp(ctx: Any, label: str, z: torch.Tensor, ids: torch.Tensor, out: Any) -> None:
+def _save_logp(
+    ctx: Any, label: str, z: torch.Tensor, ids: torch.Tensor, out: Any, **extra: Any
+) -> None:
     kind = _logp_kind(ctx, label)
     if not ctx.capture.wants("logp", kind):
         return
@@ -467,6 +531,7 @@ def _save_logp(ctx: Any, label: str, z: torch.Tensor, ids: torch.Tensor, out: An
         "logp",
         kind,
         {
+            **extra,
             "z": z,
             "ids": ids,
             "out": out,
@@ -504,11 +569,15 @@ def _sampler_forward(
             positions)  # fmt: skip
     if ctx is None or not return_logprob:
         return native(sampler_self, *args, logprob_logits=logprob_logits)
+    top_nums = [int(k) for k in (top_logprobs_nums or ())]
+    wanted_ids = list(token_ids_logprobs or ())
     if ctx.strict:
         if logprob_logits is not None:
             raise StrictSeamError("strict logp: watermarked logits have no strict contract")
-        if any(top_logprobs_nums or ()) or any(t for t in (token_ids_logprobs or ()) if t):
-            raise StrictSeamError("strict logp: top / token-id logprobs have no strict contract")
+        if getattr(sampling_info, "sampling_support_logprobs_capture_indices", None) is not None:
+            raise StrictSeamError(
+                "strict logp: support-mode sampling logprobs have no strict contract"
+            )
         if _return_original_logprob():
             raise StrictSeamError("strict logp: SGLANG_RETURN_ORIGINAL_LOGPROB is not the contract")
         if sampling_info.has_custom_logit_processor:
@@ -520,11 +589,59 @@ def _sampler_forward(
     else:
         z = logits.float() / sampling_info.temperatures
     ids = native(sampler_self, *args, logprob_logits=logprob_logits)
+    max_k = max(top_nums, default=0)
+    with_ids = any(t is not None for t in wanted_ids)
     if ctx.strict:
-        logits_output.next_token_logprobs = selected_logp(z, ids, ctx.impls["logp"])
+        selected, lse = ws2_logp(z, ids, ctx.impls["logp"])
+        logits_output.next_token_logprobs = selected
+        if max_k > 0:
+            vals, top = top_logprobs(z, lse, max_k, ctx.impls["logp"])
+            logits_output.next_token_top_logprobs_val = [
+                vals[i, :k] for i, k in enumerate(top_nums)
+            ]
+            logits_output.next_token_top_logprobs_idx = [top[i, :k] for i, k in enumerate(top_nums)]
+        if with_ids:
+            (
+                logits_output.next_token_token_ids_logprobs_val,
+                logits_output.next_token_token_ids_logprobs_idx,
+            ) = strict_token_ids_logprobs(z, lse, wanted_ids)
     ctx.ledger.bump("logp", ctx.path())
-    _save_logp(ctx, "sample", z, ids, logits_output.next_token_logprobs)
+    extra: dict[str, Any] = {}
+    if max_k > 0:
+        extra.update(top_nums=top_nums, top_vals=list(logits_output.next_token_top_logprobs_val),
+                     top_ids=list(logits_output.next_token_top_logprobs_idx))  # fmt: skip
+    if with_ids:
+        served_ids = list(logits_output.next_token_token_ids_logprobs_val)
+        extra.update(token_ids_req=[list(t) if t else [] for t in wanted_ids],
+                     token_ids_vals=served_ids)  # fmt: skip
+    label = "sample_top" if extra else "sample"
+    _save_logp(ctx, label, z, ids, logits_output.next_token_logprobs, **extra)
     return ids
+
+
+def _compute_logprobs_only(
+    sampler_self: Any,
+    logits_output: Any,
+    sampling_info: Any,
+    top_logprobs_nums: Any,
+    token_ids_logprobs: Any,
+) -> Any:
+    """Next-token top / token-id logprobs of a prefill-only request (no sampling): SGLang
+    computes them from its own log-softmax, so strict mode refuses a request that asks
+    for them. Without them SGLang returns nothing here (the prompt logprobs come from
+    ``InputLogprobProcessor``, bound above), and the call passes through."""
+    ctx = _bound("logp")
+    wants = any(int(k) > 0 for k in (top_logprobs_nums or ())) or any(
+        t is not None and len(t) > 0 for t in (token_ids_logprobs or ())
+    )
+    if ctx is not None and ctx.strict and wants:
+        raise StrictSeamError(
+            "strict logp: next-token top / token-id logprobs of prefill-only requests "
+            "have no strict contract"
+        )
+    return _NATIVE["compute_logprobs_only"](
+        sampler_self, logits_output, sampling_info, top_logprobs_nums, token_ids_logprobs
+    )
 
 
 def _input_logprob_forward(processor_self: Any, **kwargs: Any) -> Any:
@@ -534,7 +651,9 @@ def _input_logprob_forward(processor_self: Any, **kwargs: Any) -> Any:
         return native(processor_self, **kwargs)
     md = kwargs["logits_metadata"]
     if ctx.strict and (md.extend_return_top_logprob or md.extend_token_ids_logprob):
-        raise StrictSeamError("strict logp: top / token-id logprobs have no strict contract")
+        raise StrictSeamError(
+            "strict logp: prompt-token top / token-id logprobs have no strict contract"
+        )
     pruned = kwargs["pruned_states"]
     indices = kwargs["input_logprob_indices"]
     indices_cpu = [int(i) for i in md.input_logprob_indices_cpu]
@@ -592,18 +711,20 @@ def install_class_hooks() -> None:
     _NATIVE["forward_sp_reduce_scatter"] = AttnResidual.forward_sp_reduce_scatter
     _NATIVE["topk_func"] = DSATopKBackend.topk_func
     _NATIVE["sampler_forward"] = Sampler.forward
+    _NATIVE["compute_logprobs_only"] = Sampler.compute_logprobs_only
     _NATIVE["input_logprob_forward"] = InputLogprobProcessor.forward
     AttnResidual.forward = _attn_res_forward
     AttnResidual.forward_sp_all_gather = _declined("forward_sp_all_gather")
     AttnResidual.forward_sp_reduce_scatter = _declined("forward_sp_reduce_scatter")
     DSATopKBackend.topk_func = _topk_func
     Sampler.forward = _sampler_forward
+    Sampler.compute_logprobs_only = _compute_logprobs_only
     InputLogprobProcessor.forward = _input_logprob_forward
 
 
 __all__ = [
-    "SCORE_NORM_SUFFIXES",
     "RMSNormSeam",
+    "SCORE_NORM_SUFFIXES",
     "StrictSeamError",
     "activate",
     "active",
@@ -614,5 +735,8 @@ __all__ = [
     "norm_label",
     "rms_norm",
     "selected_logp",
+    "strict_token_ids_logprobs",
+    "top_logprobs",
     "unfuse_dsa_topk",
+    "ws2_logp",
 ]
