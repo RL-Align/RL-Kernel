@@ -310,7 +310,9 @@ class K31ExpertCompute(Protocol):
     kernel_id: str
 
     def forward(self, x_rows: Tensor, local_ids: Tensor, p_s: Tensor) -> tuple[Tensor, Any]:
-        """``x_rows`` BF16 ``[M, D]``, ``local_ids`` int32 ``[M]``, ``p_s`` FP32 ``[M]``."""
+        """``x_rows`` BF16 ``[M, D]``, ``local_ids`` int32 ``[M]``, ``p_s`` FP32 ``[M]``.
+
+        Rows arrive grouped by local expert, ascending (``require_grouped_rows``)."""
         ...
 
     def backward(self, ctx: Any, dy_rows: Tensor) -> tuple[Tensor, Tensor]:
@@ -423,6 +425,14 @@ class K31Sm90MxExperts:
     MXFP8 x MXFP4 WGMMA kernel. Its activation is DSv4 clamp-SwiGLU, not SiTU-GLU, so this is
     an EP qualification of the existing strict MXFP4 kernel family, not the item-22 kernel.
     Needs an SM90 device and a ``KERNEL_ALIGN_MOE_SM90=1`` build; fails closed elsewhere.
+
+    Every instance owns its backend. The backend caches prepared weights by data pointer,
+    and an EP slice made by :meth:`subset` is a view whose first slice starts at the same
+    address as the full set; a shared backend would rebuild its caches on every switch
+    between the slice and the full set (rank 0 holds both). The backend runs with
+    ``preexpand=False``: no per-call or persisted E4M3 / BF16 weight scratch (898 experts
+    at FFN 3072 would persist about 30 GB per instance), and one kernel path for every
+    batch size. The backend documents the expanded and in-kernel paths as byte-identical.
     """
 
     kernel_id = SM90_MX_EXPERT_KERNEL
@@ -438,8 +448,6 @@ class K31Sm90MxExperts:
         backward: bool = True,
         weights: tuple[Any, Any] | None = None,
     ) -> None:
-        from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
-
         dev = torch.device(device)
         if torch.cuda.get_device_capability(dev) != (9, 0):
             raise K31EPError("sm90_required", "the P5 MXFP4 expert kernel is SM90-only")
@@ -451,7 +459,13 @@ class K31Sm90MxExperts:
                 synth_expert_mx(self.experts, latent, ffn, seed + 1, dev),
             )
         self.w1, self.w2 = weights
-        self.backend = Sm90FusedMoeMlp()
+        self.backend = self._make_backend()
+
+    @staticmethod
+    def _make_backend() -> Any:
+        from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
+
+        return Sm90FusedMoeMlp(preexpand=False)
 
     def subset(self, lo: int, hi: int) -> K31Sm90MxExperts:
         from rl_engine.moe.mx_format import MXTensor
@@ -463,7 +477,7 @@ class K31Sm90MxExperts:
         sub.experts = self.experts[lo:hi]
         sub.latent, sub.ffn = self.latent, self.ffn
         sub.w1, sub.w2 = cut(self.w1), cut(self.w2)
-        sub.backend = self.backend
+        sub.backend = self._make_backend()  # own caches: the slice aliases the full set
         return sub
 
     def _batch(self, x_rows: Tensor, local_ids: Tensor, p_s: Tensor) -> Any:
@@ -710,6 +724,16 @@ class K31EPResult:
     lat_fp32: Tensor | None = None  # diagnostic: the latent combine in FP32, before the cast
 
 
+def require_grouped_rows(local_ids: Tensor, what: str) -> None:
+    """The ``K31ExpertCompute`` input contract: rows grouped by local expert, ascending.
+
+    Grouped backends (the SM90 kernel) read one contiguous segment per expert from
+    offsets; unsorted ids would silently give rows to the wrong expert. One device sync.
+    """
+    if local_ids.numel() > 1 and bool((local_ids[1:] < local_ids[:-1]).any()):
+        raise K31EPError("ungrouped_expert_rows", f"{what} expert rows are not grouped by expert")
+
+
 class K31LatentMoEEP:
     """One K3.1 latent-MoE layer on an expert-parallel group (see the module docstring)."""
 
@@ -891,14 +915,18 @@ class K31LatentMoEEP:
             t0 = tick("router_latent", t0)
             rows, p_s, ex = d.dispatch(x_lat, ids16, w16, token_base)
             t0 = tick("dispatch", t0)
+            require_grouped_rows(ex.local_ids, "routed")
             y_local, ctx = self.experts.forward(rows, ex.local_ids, p_s)
             t0 = tick("experts", t0)
             y_pairs = d.to_pairs(d.ret(y_local, ex), ex)
             t0 = tick("return", t0)
+            # Shared rows expert-major (every token for shared expert 0, then 1), like the
+            # routed rows: grouped backends (SM90) take one contiguous segment per expert.
             sh_ids = torch.arange(K31_NUM_SHARED_EXPERTS, device=x.device, dtype=torch.int32)
-            sh_ids = sh_ids.repeat(t_n)
-            sh_rows = x_lat.repeat_interleave(K31_NUM_SHARED_EXPERTS, 0)
+            sh_ids = sh_ids.repeat_interleave(t_n)
+            sh_rows = x_lat.repeat(K31_NUM_SHARED_EXPERTS, 1)
             sh_ps = torch.ones(sh_rows.shape[0], dtype=torch.float32, device=x.device)
+            require_grouped_rows(sh_ids, "shared")
             y_sh, sh_ctx = self.shared.forward(sh_rows, sh_ids, sh_ps)
             all_rows = torch.cat([y_pairs, y_sh]) if t_n else y_pairs
             ar = torch.arange(t_n, device=x.device)
@@ -906,8 +934,8 @@ class K31LatentMoEEP:
                 [
                     ar[:, None] * K31_TOP_K + torch.arange(K31_TOP_K, device=x.device),
                     t_n * K31_TOP_K
-                    + ar[:, None] * K31_NUM_SHARED_EXPERTS
-                    + torch.arange(K31_NUM_SHARED_EXPERTS, device=x.device),
+                    + torch.arange(K31_NUM_SHARED_EXPERTS, device=x.device) * t_n
+                    + ar[:, None],
                 ],
                 1,
             )
@@ -940,9 +968,7 @@ class K31LatentMoEEP:
                 dx_local, dp_local = self.experts.backward(ctx, dy_local)
                 dx_pairs = d.to_pairs(d.ret(dx_local, ex), ex)
                 dp_pairs = d.to_pairs(d.ret(dp_local, ex), ex)
-                dx_sh, _ = self.shared.backward(
-                    sh_ctx, d_lat.repeat_interleave(K31_NUM_SHARED_EXPERTS, 0)
-                )
+                dx_sh, _ = self.shared.backward(sh_ctx, d_lat.repeat(K31_NUM_SHARED_EXPERTS, 1))
                 if t_n and dx_sh.dtype != dx_pairs.dtype:
                     dx_sh = dx_sh.float()
                     dx_pairs = dx_pairs.float()
