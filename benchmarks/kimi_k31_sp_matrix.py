@@ -6,6 +6,8 @@ One node (8 GPUs) or two nodes::
 
     torchrun --nproc-per-node 8 benchmarks/kimi_k31_sp_matrix.py --preset node1 --out OUT
     torchrun --nnodes 2 --nproc-per-node 8 ... benchmarks/kimi_k31_sp_matrix.py --preset node2 ...
+    torchrun --nproc-per-node 4 benchmarks/kimi_k31_sp_matrix.py --preset node1x4 --out OUT
+    torchrun --nnodes 2 --nproc-per-node 4 ... benchmarks/kimi_k31_sp_matrix.py --preset node2x4 ...
 
 A cell is (family, fixture, case, TP, SP on/off, PP). The world is cut into contiguous replicas
 of ``TP * PP`` ranks; inside a replica, stage ``s`` owns ranks ``[s * TP, (s + 1) * TP)``. Every
@@ -39,7 +41,7 @@ from rl_engine.validation.distributed import k31_tp_matrix as tpm  # noqa: E402
 def _parse() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--preset", default="node1", choices=("node1", "node2"))
+    ap.add_argument("--preset", default="node1", choices=spm.PRESETS)
     ap.add_argument("--fixtures", default=",".join(spm.FIXTURES_MAIN))
     ap.add_argument("--families", default="core,ep")
     ap.add_argument("--repeats", type=int, default=2, help="strict runs per cell (run-to-run)")
@@ -69,7 +71,7 @@ def _rejections(local_world: int) -> dict[str, str]:
     """Unsupported SP combinations; every one must raise ``SPLayoutError``."""
 
     full, reduced = tpm.K31TPGeometry(), tpm.K31TPGeometry.reduced()
-    probes = {
+    probes: dict[str, dict[str, Any]] = {
         "sp_tp1": dict(geometry=full, tp=1, sp=True),
         "sp_tp3": dict(geometry=full, tp=3, sp=True),
         "sp_tp16_two_nodes": dict(geometry=full, tp=16, sp=True),
@@ -155,6 +157,18 @@ def main() -> None:
         for c in spm.preset_cells(args.preset, fixtures)
         if c.family in families and world % c.group_size == 0
     ]
+    # Fail closed before any collective: every SP/TP group must fit in one node.
+    for c in cells:
+        spec = tpm.FIXTURES[c.fixture]
+        spm.validate_sp_layout(
+            tpm.K31TPGeometry(),
+            tokens=sum(spec["seqlens"]),
+            num_layers=spec["num_layers"],
+            tp=c.tp,
+            sp=c.sp,
+            pp=c.pp,
+            local_world=local_world,
+        )
 
     # Process groups: every rank creates every group in the same order.
     layouts = sorted({(c.tp, c.pp) for c in cells} | {(1, 1)})
