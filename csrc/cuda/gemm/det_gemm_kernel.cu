@@ -18,7 +18,10 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <vector>
 
 #if defined(RL_KERNEL_ENABLE_SM90)
 #include "det_gemm_tma.cuh"
@@ -300,17 +303,32 @@ __device__ __forceinline__ void mma_m16n8k16(const uint32_t A[4], const uint32_t
                  "f"(D[0]), "f"(D[1]), "f"(D[2]), "f"(D[3]));
 }
 
+// Tree-aligned split-K. The K tree is a mid-split tree over the K/BK leaf tiles, so the subtree
+// over tiles [lo, lo + n) is exactly the tree this kernel builds for n tiles starting at lo.
+// Splitting the top `levels` of the tree across blockIdx.z and merging the 2^levels subtree
+// results with the same BF16 adds in the same pairing reproduces the serial result bit for bit,
+// whatever `levels` is. It only adds parallelism when there are too few output tiles.
+constexpr int MAX_K_SPLITS = 16;
+struct KSplit {
+  int count;
+  int lo[MAX_K_SPLITS];
+  int n[MAX_K_SPLITS];
+};
+
 template <typename output_t, bool TRANSPOSE_OUTPUT>
 __global__ void det_gemm_sm90_kernel(const __grid_constant__ CUtensorMap a_tmap,
                                      const __grid_constant__ CUtensorMap bt_tmap,
                                      output_t* __restrict__ C,
-                                     int M, int N, int K) {
+                                     int M, int N, int K, const KSplit split) {
   const int tid = threadIdx.x;
   const int warp = tid / 32;
   const int lane = tid % 32;
   const int row_base = blockIdx.y * BM;
   const int col_base = blockIdx.x * BN;
-  const int kd = K / BK;
+  // Subtree of this z slice; with count == 1 it is the whole tree [0, K / BK).
+  const int k_tile0 = split.lo[blockIdx.z];
+  const int kd = split.n[blockIdx.z];
+  C += static_cast<int64_t>(blockIdx.z) * M * N;
 
   extern __shared__ __align__(1024) char sm90_smem[];
   nv_bf16* sA = reinterpret_cast<nv_bf16*>(sm90_smem);
@@ -335,7 +353,7 @@ __global__ void det_gemm_sm90_kernel(const __grid_constant__ CUtensorMap a_tmap,
 
   auto issue_load = [&](int k) {
     const int buf = k % STAGES;
-    const int koff = k * BK;
+    const int koff = (k_tile0 + k) * BK;
     det_gemm::tma_2d_g2s(sA_base + buf * BM * BK * sizeof(nv_bf16), &a_tmap, koff, row_base, mbar[buf]);
     det_gemm::tma_2d_g2s(sB_base + buf * BN * BK * sizeof(nv_bf16), &bt_tmap, koff, col_base, mbar[buf]);
     det_gemm::mbar_arrive_expect_tx(mbar[buf], tile_bytes);
@@ -455,11 +473,43 @@ __global__ void det_gemm_sm90_kernel(const __grid_constant__ CUtensorMap a_tmap,
   }
 }
 
+// Top-of-tree merge of the 2^levels subtree results, in tree order (adjacent pairs, level by
+// level), with the kernel's BF16 add. parts: [count, elems] BF16.
+template <typename output_t>
+__global__ void det_gemm_tree_merge(const nv_bf16* __restrict__ parts, output_t* __restrict__ C,
+                                    int64_t elems, int count) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elems) return;
+  nv_bf16 v[MAX_K_SPLITS];
+#pragma unroll
+  for (int s = 0; s < MAX_K_SPLITS; ++s)
+    if (s < count) v[s] = parts[static_cast<int64_t>(s) * elems + i];
+  for (int width = count; width > 1; width >>= 1)
+    for (int j = 0; j < width / 2; ++j) v[j] = __hadd(v[2 * j], v[2 * j + 1]);
+  C[i] = cast_output<output_t>(__bfloat162float(v[0]));
+}
+
+void tree_split_ranges(int lo, int hi, int levels, KSplit& out) {
+  if (levels == 0) {
+    out.lo[out.count] = lo;
+    out.n[out.count] = hi - lo;
+    ++out.count;
+    return;
+  }
+  const int mid = lo + (hi - lo) / 2;
+  tree_split_ranges(lo, mid, levels - 1, out);
+  tree_split_ranges(mid, hi, levels - 1, out);
+}
+
+// `levels` > 0 needs !TRANSPOSE_OUTPUT and a [2^levels, M, N] BF16 workspace.
 template <typename output_t, bool TRANSPOSE_OUTPUT>
 bool launch_sm90(const nv_bf16* A, const nv_bf16* Bt, output_t* C,
-                 int M, int N, int K, cudaStream_t stream) {
+                 int M, int N, int K, cudaStream_t stream, int levels = 0,
+                 nv_bf16* workspace = nullptr) {
   if (M % BM != 0 || N % BN != 0 || K % BK != 0) return false;  // fall back
   if (K / BK > (1 << TREE_DEPTH)) return false;
+  KSplit split{};
+  tree_split_ranges(0, K / BK, levels, split);
 
   CUtensorMap a_tmap, bt_tmap;
   det_gemm::init_tmap_noswizzle(&a_tmap, A, M, K, BM, BK);
@@ -470,17 +520,57 @@ bool launch_sm90(const nv_bf16* A, const nv_bf16* Bt, output_t* C,
     cudaFuncSetAttribute(det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
 
-  dim3 grid(cdiv(N, BN), cdiv(M, BM));
-  det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>
-      <<<grid, WG_THREADS, smem, stream>>>(a_tmap, bt_tmap, C, M, N, K);
+  if (split.count == 1) {
+    dim3 grid(cdiv(N, BN), cdiv(M, BM));
+    det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>
+        <<<grid, WG_THREADS, smem, stream>>>(a_tmap, bt_tmap, C, M, N, K, split);
+    return true;
+  }
+  TORCH_CHECK(!TRANSPOSE_OUTPUT && workspace != nullptr, "det_gemm: invalid tree split");
+  if (smem > 48 * 1024)
+    cudaFuncSetAttribute(det_gemm_sm90_kernel<nv_bf16, false>,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  dim3 grid(cdiv(N, BN), cdiv(M, BM), split.count);
+  det_gemm_sm90_kernel<nv_bf16, false>
+      <<<grid, WG_THREADS, smem, stream>>>(a_tmap, bt_tmap, workspace, M, N, K, split);
+  const int64_t elems = static_cast<int64_t>(M) * N;
+  const unsigned merge_blocks = static_cast<unsigned>((elems + 255) / 256);
+  det_gemm_tree_merge<output_t><<<merge_blocks, 256, 0, stream>>>(workspace, C, elems, split.count);
   return true;
 }
 #endif  // RL_KERNEL_ENABLE_SM90
 
+// Called on every GEMM. cudaGetDeviceProperties queries every property and costs about a
+// millisecond of host time, which the GPU spends idle at decode sizes; a single attribute query
+// is cheap. The value only selects the kernel, so the bytes are unchanged.
 int sm_major() {
-  int dev = 0; cudaGetDevice(&dev);
-  cudaDeviceProp p{}; cudaGetDeviceProperties(&p, dev);
-  return p.major;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  int major = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+  return major;
+}
+
+int sm_count() {
+  int dev = 0;
+  cudaGetDevice(&dev);
+  int count = 0;
+  cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev);
+  return count;
+}
+
+// Number of tree levels to split across CTAs: enough to give every SM a CTA, at most
+// RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT levels (default 4, i.e. 16 subtrees; 0 disables), and never
+// more than the tree has. Any value gives the same bytes; it only changes the parallelism.
+int tree_split_levels(int out_tiles, int k_tiles) {
+  int max_levels = 4;
+  if (const char* env = std::getenv("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"))
+    max_levels = std::max(0, std::min(4, std::atoi(env)));
+  const int sms = sm_count();
+  int levels = 0;
+  while (levels < max_levels && (out_tiles << levels) < sms && (k_tiles >> (levels + 1)) >= 1)
+    ++levels;
+  return levels;
 }
 inline const nv_bf16* bf16(const torch::Tensor& t) {
   return reinterpret_cast<const nv_bf16*>(t.data_ptr<at::BFloat16>());
@@ -537,17 +627,28 @@ torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
     torch::Tensor bt = rhs_layout == RhsLayout::kNK ? rhs : rhs.t().contiguous();
     if (reinterpret_cast<std::uintptr_t>(bt.data_ptr()) % 16 != 0)
       bt = bt.clone();
+    // Tree-aligned split-K for the row-major output (forward and dx); bytes are unchanged.
+    // No split (and no workspace) when launch_sm90 will decline the shape anyway.
+    const bool sm90_tree_fits = K / BK <= (1 << TREE_DEPTH);
+    const int levels = (transpose_output || !sm90_tree_fits)
+        ? 0
+        : tree_split_levels(cdiv(N, BN) * (Mp / BM), K / BK);
+    torch::Tensor workspace;
+    if (levels > 0)
+      workspace = torch::empty({1 << levels, Mp, N}, a.options().dtype(torch::kBFloat16));
+    nv_bf16* ws = levels > 0 ? bf16o(workspace) : nullptr;
     bool launched = false;
     if (output_fp32) {
       launched = transpose_output
           ? launch_sm90<float, true>(
                 bf16(a_use), bf16(bt), c_use.data_ptr<float>(), Mp, N, K, stream)
           : launch_sm90<float, false>(
-                bf16(a_use), bf16(bt), c_use.data_ptr<float>(), Mp, N, K, stream);
+                bf16(a_use), bf16(bt), c_use.data_ptr<float>(), Mp, N, K, stream, levels, ws);
     } else {
       launched = transpose_output
           ? launch_sm90<nv_bf16, true>(bf16(a_use), bf16(bt), bf16o(c_use), Mp, N, K, stream)
-          : launch_sm90<nv_bf16, false>(bf16(a_use), bf16(bt), bf16o(c_use), Mp, N, K, stream);
+          : launch_sm90<nv_bf16, false>(
+                bf16(a_use), bf16(bt), bf16o(c_use), Mp, N, K, stream, levels, ws);
     }
     if (launched) {
       if (Mp != M)
