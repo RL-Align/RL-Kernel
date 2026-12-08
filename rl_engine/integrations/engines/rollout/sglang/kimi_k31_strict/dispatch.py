@@ -6,15 +6,19 @@ A *seam* is one SGLang call site whose native op the strict mode replaces by an
 RL-Kernel operator (``seams.py``). The ledger keeps, per process:
 
 * ``calls[seam, path]``: a device ``int64`` counter per seam and path
-  (``strict`` = the RL-Kernel operator ran, ``native`` = SGLang's op ran). The
-  counters are bumped with an atomic ``index_add_`` on the current stream, so CUDA
-  graph replays count as well as eager calls, and two seams of one kind running on
-  concurrent streams (SGLang computes MLA's ``q_a`` / ``kv_a`` norms on two streams
-  under graph capture) do not lose an update;
-* ``forwards``: a device counter bumped once per model forward (also inside
-  graphs), so ``calls / forwards`` per seam can be compared with the number of
-  modules the seam was installed on: a fused SGLang path that bypasses a wrapper
-  shows up as a short count;
+  (``strict`` = the RL-Kernel operator ran, ``native`` = SGLang's op ran);
+* ``forwards``: a device counter of model forwards, so ``calls / forwards`` per seam
+  can be compared with the number of modules the seam was installed on: a fused
+  SGLang path that bypasses a wrapper shows up as a short count.
+
+Inside a model forward (``begin_forward`` .. ``end_forward``) the wrappers' bumps go
+to a host tally, and ``end_forward`` adds the forward's whole tally to the device
+counters with one ``add_`` on the current stream. A CUDA graph captures that ``add_``
+(with the copy of its tally from pinned host memory), so every replay counts the
+calls of the captured forward, as eager forwards count theirs. Host-side tallying
+also keeps the count right for seams that run on a side stream (SGLang computes MLA's
+``q_a`` / ``kv_a`` norms on two streams). A bump outside a forward (the sampler's
+``logp``) adds to the device counter at once;
 * ``impl_ids``: the RL-Kernel profile string each seam dispatched to.
 
 The ledger is self-reported by the wrappers. The decisive evidence is
@@ -41,28 +45,85 @@ class DispatchLedger:
     def __init__(self, seams: tuple[str, ...], device: torch.device):
         self.seams = tuple(seams)
         self.index = {s: i for i, s in enumerate(self.seams)}
-        self.calls = torch.zeros(len(self.seams), len(PATHS), dtype=torch.int64, device=device)
-        self.forwards = torch.zeros((), dtype=torch.int64, device=device)
-        # flat slot of every (seam, path) and a one to add there atomically
-        self._slot = {
-            (seam, path): torch.tensor([i * len(PATHS) + j], dtype=torch.int64, device=device)
+        self.device = torch.device(device)
+        width = len(self.seams) * len(PATHS)
+        # one buffer: the (seam, path) counters, then the forward counter
+        self._counts = torch.zeros(width + 1, dtype=torch.int64, device=self.device)
+        self.calls = self._counts[:width].view(len(self.seams), len(PATHS))
+        self.forwards = self._counts[width]
+        self._flat = {
+            (seam, path): i * len(PATHS) + j
             for seam, i in self.index.items()
             for j, path in enumerate(PATHS)
         }
-        self._one = torch.ones(1, dtype=torch.int64, device=device)
+        # a bump outside a forward: the slot of every (seam, path) and a one to add there
+        self._slot = {
+            key: torch.tensor([flat], dtype=torch.int64, device=self.device)
+            for key, flat in self._flat.items()
+        }
+        self._one = torch.ones(1, dtype=torch.int64, device=self.device)
+        self._tally: list[int] | None = None  # host tally of the open forward
+        self._depth = 0
+        # eager: one device increment per distinct tally; captured graphs keep their own
+        self._increments: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._graph_increments: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.impl_ids: dict[str, str] = {}
         self.installed: dict[str, int] = {}  # seam -> modules carrying the wrapper
         self.per_forward: dict[str, int] = {}  # seam -> expected calls per forward
 
+    def begin_forward(self) -> None:
+        """Open a forward: bumps go to the host tally until ``end_forward``."""
+        if self._depth == 0:
+            self._tally = [0] * self._counts.numel()
+        self._depth += 1
+
+    def end_forward(self) -> None:
+        """Close the forward: one device ``add_`` of its tally (captured with a graph)."""
+        if self._depth == 0:
+            return
+        self._depth -= 1
+        if self._depth:
+            return
+        tally, self._tally = self._tally, None
+        if tally is None or not any(tally):
+            return
+        self._counts.add_(self._increment(tuple(tally)))
+
+    def _increment(self, tally: tuple[int, ...]) -> torch.Tensor:
+        capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        if not capturing and tally in self._increments:
+            return self._increments[tally][1]
+        host = torch.tensor(tally, dtype=torch.int64)
+        if self.device.type == "cuda":
+            # pinned and non-blocking: no host sync, and capturable (the graph copies
+            # from this host buffer on every replay, so it is kept and never changed)
+            host = host.pin_memory()
+            dev = host.to(self.device, non_blocking=True)
+        else:
+            dev = host.to(self.device)
+        if capturing:
+            # filled only when the graph runs: never handed to an eager forward
+            self._graph_increments.append((host, dev))
+        else:
+            self._increments[tally] = (host, dev)
+        return dev
+
     def bump(self, seam: str, path: str) -> None:
-        # atomicAdd: concurrent streams may bump the same counter
-        self.calls.view(-1).index_add_(0, self._slot[(seam, path)], self._one)
+        if self._tally is not None:
+            self._tally[self._flat[(seam, path)]] += 1
+            return
+        # outside a forward: atomicAdd, concurrent streams may bump the same counter
+        self._counts.index_add_(0, self._slot[(seam, path)], self._one)
 
     def bump_forward(self) -> None:
+        if self._tally is not None:
+            self._tally[-1] += 1
+            return
         self.forwards.add_(1)
 
     def snapshot(self) -> dict[str, Any]:
-        """Host copy of the counters (synchronises the stream)."""
+        """Host copy of the counters (synchronises the stream); an open forward's
+        tally is not in it yet."""
         calls = self.calls.cpu().tolist()
         forwards = int(self.forwards.item())
         seams = {}

@@ -1108,8 +1108,9 @@ def _fake_conv_decode(x, weight, state, rows, check_slots=True):
 
 
 def test_conv_decode_pad_rows_never_touch_a_live_slot(monkeypatch):
-    """SGLang hands out slots 1..size and reserves row 0 for pads; a CUDA-graph pad row
-    carries slot -1, which under Python indexing is row ``size``, a live slot."""
+    """SGLang hands out slots 1..size and reserves row 0 as the pads' dummy write target;
+    a CUDA-graph pad row carries slot -1, which under Python indexing is row ``size``, a
+    live slot."""
     from rl_engine.ops.linear_attn import k31_short_conv
 
     monkeypatch.setattr(k31_short_conv, "kda_short_conv_decode_", _fake_conv_decode)
@@ -1121,8 +1122,42 @@ def test_conv_decode_pad_rows_never_touch_a_live_slot(monkeypatch):
     ref_pool = storage.clone()
     y_ref, _, _ = ks.conv_decode(x[:2], weight, ref_pool.transpose(1, 2), live)
     padded_pool = storage.clone()
-    y, _, _ = ks.conv_decode(x, weight, padded_pool.transpose(1, 2), torch.tensor([2, size, -1]))
-    assert torch.equal(padded_pool, ref_pool)  # live slots updated once, row 0 untouched
+    y, before, _ = ks.conv_decode(
+        x, weight, padded_pool.transpose(1, 2), torch.tensor([2, size, -1], dtype=torch.int32)
+    )
+    assert before is None  # only a capture keeps the state before the step
+    assert torch.equal(padded_pool[1:], ref_pool[1:])  # live slots updated once
     assert torch.equal(y[:2], y_ref)
-    assert torch.equal(padded_pool[0], storage[0])
     assert not torch.equal(padded_pool[size], storage[size])
+    # the pad row read and wrote row 0, SGLang's dummy target, and nothing else
+    pad_state = storage[0].transpose(0, 1).clone()[None]
+    y_pad = _fake_conv_decode(x[2:], weight, pad_state, torch.tensor([0]))
+    assert torch.equal(y[2:], y_pad)
+    assert torch.equal(padded_pool[0], pad_state[0].transpose(0, 1))
+
+
+def test_conv_decode_keeps_the_state_before_for_a_capture(monkeypatch):
+    from rl_engine.ops.linear_attn import k31_short_conv
+
+    monkeypatch.setattr(k31_short_conv, "kda_short_conv_decode_", _fake_conv_decode)
+    storage = torch.randn(4, 2, 3)
+    pool = storage.clone()
+    slots = torch.tensor([3, 1])
+    _, before, after = ks.conv_decode(torch.randn(2, 3), torch.randn(3, 3),
+                                      pool.transpose(1, 2), slots, keep_before=True)  # fmt: skip
+    assert torch.equal(before, storage.transpose(1, 2)[slots])
+    assert torch.equal(after, pool.transpose(1, 2)[slots])
+    assert before.is_contiguous() and after.is_contiguous()
+
+
+def test_pad_safe_maps_only_pad_rows_to_row_zero():
+    slots = torch.tensor([5, -1, 0, 7, -1], dtype=torch.int32)
+    out = ks.pad_safe(slots)
+    assert out.tolist() == [5, 0, 0, 7, 0] and out.dtype == torch.int32
+
+
+def test_rows_is_an_arange_slice():
+    a = ks._rows(3, torch.device("cpu"))
+    b = ks._rows(1000, torch.device("cpu"))
+    assert a.tolist() == [0, 1, 2] and a.dtype == torch.int64
+    assert torch.equal(b, torch.arange(1000))
