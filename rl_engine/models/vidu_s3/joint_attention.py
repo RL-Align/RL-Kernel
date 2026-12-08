@@ -179,7 +179,7 @@ def single_cta_forward() -> Iterator[None]:
     """
     import importlib
 
-    utils = importlib.import_module(fa4_core().api_source.rsplit(".", 1)[0] + ".utils")
+    utils: Any = importlib.import_module(fa4_core().api_source.rsplit(".", 1)[0] + ".utils")
     if not isinstance(getattr(utils, "_fa_disable_2cta_enabled", None), bool):
         raise RuntimeError("FA4 build has no 2-CTA switch; cannot pin the forward schedule")
     previous = utils._fa_disable_2cta_enabled

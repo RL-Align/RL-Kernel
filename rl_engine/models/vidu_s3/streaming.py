@@ -383,8 +383,9 @@ class _Session:
         )
         if refs_obj is None:
             self.cond.reference_kv(None, False)
-        compute_refs = refs_obj is not None and reference_kv is None
-        refs = self._ref_tokens(refs_obj) if compute_refs else x[:0]
+        computed_refs = refs_obj if reference_kv is None else None
+        compute_refs = computed_refs is not None
+        refs = self._ref_tokens(computed_refs) if computed_refs is not None else x[:0]
         caption: Tensor | None = prompt if caption_kv is None else None
         audio = inputs.audio[chunk]
         pos = avatar_positions(
@@ -394,10 +395,12 @@ class _Session:
             past_frames=self.cache.past_frames,
             past_audio=self.cache.past_audio,
             audio_tokens=len(audio),
-            reference_grids=refs_obj.grids if compute_refs else (),
+            reference_grids=computed_refs.grids if computed_refs is not None else (),
             device=fx.device,
         )
-        currents, new_caption, new_refs = [], [], []
+        currents: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
+        new_caption: list[tuple[Tensor, Tensor]] = []
+        new_refs: list[tuple[Tensor, Tensor]] = []
         for i, (layer, w, tables) in enumerate(zip(fx.layer_ids, fx.blocks, fx.tables)):
             out = pro_avatar_block(
                 cfg,
@@ -410,7 +413,7 @@ class _Session:
                 caption,
                 step,
                 pos,
-                self.cache.pro_history(i),
+                self.cache.pro_history(i),  # type: ignore[arg-type]
                 caption_kv=None if caption_kv is None else caption_kv[i],
                 reference_kv=None if reference_kv is None else reference_kv[i],
                 kernels=self.kernels,
@@ -429,11 +432,11 @@ class _Session:
                         refs, chunk=chunk, step=step, layer=i, stream="refs", name="hidden"
                     )
         if caption_kv is None:
-            self.cond.store_caption(
-                prompt_key, [tuple(t.detach() for t in kv) for kv in new_caption]
-            )
+            self.cond.store_caption(prompt_key, [(k.detach(), v.detach()) for k, v in new_caption])
         if compute_refs and inputs.cache_references:
-            self.cond.store_references(refs_obj, [tuple(t.detach() for t in kv) for kv in new_refs])
+            self.cond.store_references(
+                computed_refs, [(k.detach(), v.detach()) for k, v in new_refs]
+            )
         velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step).float()
         return velocity, currents
 
