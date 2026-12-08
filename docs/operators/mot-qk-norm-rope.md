@@ -30,7 +30,16 @@ query, key = mot_qk_norm_rope(
 
 The eager baseline is not registered as a WS1 candidate. Its forward is within
 tolerance, but autograd reduces its weight gradients in BF16, which puts them
-outside the WS1 gradient tolerance (max abs error up to 1.0 at 192 rows).
+outside the WS1 gradient tolerance. Measured with
+`run_operator_suite(..., check_grad=True)` against the FP64 reference on the
+192-row operator case (`batch=2`, `seq=96`, input seed 0, random upstream
+gradients with `grad_seed=123`), all four eager weight gradients fail, with
+max abs error 0.25 to 1.0; the 1.0 is on a `gen_query_weight` element whose
+FP64 value is 148. On the same case the CUDA candidate's weight-gradient
+error is at most 0.125 and passes. Input seeds 1 to 3 also reach 1.0, and
+seeds 0 to 3 fail the looser reduction tolerance (atol 0.05, rtol 0.02) too.
+With input seed 123 the weight gradients reach 4,192 and the eager max abs
+error is 32.
 
 ## Tensor Contract
 
