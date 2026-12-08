@@ -77,8 +77,9 @@ different profile, policy version or token sequence. `miles_train_logp_source(ar
   `fused_linear_logp_sm90_split_partials` (a shard's per-split partials, optionally the FP32
   logits) and `fused_linear_logp_sm90_combine` (the ascending split fold). The existing
   `fused_linear_logp_sm90` / `_global_target` entries call the same two steps with the same
-  arguments, so their bytes are unchanged; the launches now use PyTorch's current stream and
-  device guard instead of the legacy default stream.
+  arguments, so their bytes are unchanged; the whole entry runs under a device guard on
+  hidden's device (tensor-map encoding included) and launches on PyTorch's current stream
+  instead of the legacy default stream. The fold's FMA contractions are explicit intrinsics.
 - `rl_engine/ops/logprob/k31_selected_logp.py`: `k31_selected_logp(hidden, weight_shard,
   target_ids, contract=..., temperature=..., tp_group=...)`. At TP 1 it is byte-identical to
   `sm90_deterministic_linear_logp`, so the item 27/28 chains already run this forward; their
@@ -141,17 +142,16 @@ strict profile differs from the fused kernel on 64 / 64 tokens; before the fix t
 backward allocated 11.2 GB extra at 129 tokens and the TF32 switch changed 56,661 gradient
 elements.
 
-The golden's FMA contraction order is the one this build (CUDA 13.0) emits; the kernel still
-writes the expressions in plain C, so a different compiler could change it, which
-`test_kernel_matches_golden` would catch.
+The two FMA contractions of the fold (`S = fma(S, e_old, s * e_new)` per tile,
+`S = fma(s_j, e_j, S)` per split) are written with `__fmaf_rn` / `__fmul_rn`. They are what
+nvcc (CUDA 13.0) had emitted for the original plain-C expressions, measured against the golden;
+the outputs of the rebuilt kernel are byte-identical to the saved outputs of the previous build.
 
 ## Open items
 
 - Real multi-GPU TP cells (WS2 item 31) and the Megatron / SGLang bindings (items 39/40) that
   route both sides through `k31_selected_logp`, record provenance and drop
   `--use-rollout-logprobs` for strict runs.
-- Pin the measured contraction in the kernel with `__fmaf_rn` / `__fmul_rn` (bytes unchanged;
-  needs a rebuild and a check against the saved outputs).
 - No performance numbers: the kernel is SM90-only and the only SM90 host available is a shared
   production node. `--perf` in the benchmark records them on a dedicated GPU. The item 51
   measurements on H20 (#959) show the fused kernel at 13.9 ms for one token against 0.75 ms

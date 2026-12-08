@@ -116,7 +116,9 @@ def test_vocab_parallel_is_bitwise_tp_invariant(setup, tp, temperature):
 
 
 def test_existing_tp_paths_are_not_tp_invariant(setup):
-    """Finding: the per-rank (zt, lse) merge of the existing TP entries regroups the sums."""
+    """Characterization (not part of this profile's contract): the existing fused TP entry's
+    per-rank (zt, lse) merge regroups the sums, so it differs from TP 1. If a change to that
+    path ever makes it byte-equal, update this test and the contract doc's finding."""
     s = setup
     C = s["C"]
     from rl_engine.backends.cuda.logprob.ordered_merge import ordered_logp_merge
@@ -220,18 +222,35 @@ def test_backward_accuracy_vs_fp64(setup):
     weights = torch.linspace(0.5, 1.5, n, device="cuda", dtype=torch.float64)
     ref = _fp64_dhidden(s["h"][:n], s["w"], s["t"][:n], weights, temperature=0.7)
     err = (got.double() - ref).abs().max() / ref.abs().max()
-    assert err < 2e-2
+    # Measured 2.9e-3: BF16 dz and BF16 output, each rounded once. A wrong 1/T or a dropped
+    # chunk is off by tens of percent.
+    assert err < 1e-2
 
 
 def test_weight_gradient_only_when_requested(setup):
     s = setup
     n = 8
+    t = s["t"][:n]
+    # Frozen head (the LoRA case): no weight gradient.
+    h = s["h"][:n].clone().requires_grad_(True)
+    _run(s, h, t)[0].sum().backward()
+    assert s["w"].grad is None
+    # Trainable head: dW on request, dh unchanged, dW rows checked against FP64.
     h = s["h"][:n].clone().requires_grad_(True)
     w = s["w"].clone().requires_grad_(True)
-    logp, _ = s["op"](h, w, s["t"][:n], contract=s["contract"])
-    logp.sum().backward()
+    s["op"](h, w, t, contract=s["contract"])[0].sum().backward()
     assert w.grad is not None and w.grad.shape == (V, D) and w.grad.dtype == torch.bfloat16
     assert torch.equal(h.grad, _grad_unit(s, n))
+    h64 = s["h"][:n].double()
+    z = torch.cat([h64 @ s["w"][v : v + 16384].double().T for v in range(0, V, 16384)], 1)
+    p = torch.softmax(z, -1)
+    cols = torch.cat([t, torch.arange(0, V, 4099, device="cuda")]).unique()
+    dz = -p[:, cols]
+    hit = cols[None, :] == t[:, None]
+    dz[hit] += 1.0
+    ref = dz.T @ h64  # dL/dW[cols] of sum(logp)
+    err = (w.grad[cols].double() - ref).abs().max() / ref.abs().max()
+    assert err < 1e-2
 
 
 def _grad_unit(s, n):
@@ -287,14 +306,19 @@ def test_fails_closed(setup):
 def test_tp2_distributed_matches_tp1():
     import torch.multiprocessing as mp
 
-    mp.spawn(_tp2_worker, nprocs=2, join=True)
+    import socket
+
+    with socket.socket() as sock:  # a free port, not a fixed one
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    mp.spawn(_tp2_worker, args=(port,), nprocs=2, join=True)
 
 
-def _tp2_worker(rank: int):
+def _tp2_worker(rank: int, port: int):
     import torch.distributed as dist
 
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29531")
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", rank=rank, world_size=2)
     from rl_engine.ops.logprob.k31_selected_logp import k31_selected_logp

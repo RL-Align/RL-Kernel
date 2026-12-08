@@ -38,7 +38,9 @@ constexpr int STAGES = 2;     // double-buffering
 //   * vocab split count ......... N_SPLIT_CONTRACT (64), a function of V only
 //   * in-tile sum ............... adjacent-pairwise balanced binary tree over
 //                                 BN registers (one add per level)
-//   * cross-tile / cross-split .. ascending-index sequential scalar chains
+//   * cross-tile / cross-split .. ascending-index sequential scalar chains;
+//                                 S = fma(S, e_old, s * e_new) per tile and
+//                                 S = fma(s_j, e_j, S) per split (explicit intrinsics)
 //   * row max ................... successive fmaxf (order-free)
 //   * transcendentals ........... expf / logf (IEEE), never __expf
 //   * padding lanes ............. -inf to max, exp() -> exact 0 to sum
@@ -308,7 +310,10 @@ __global__ void fused_linear_logp_sm90_kernel(const __grid_constant__ CUtensorMa
             const float old_max = sMax[r];
             const float new_max = fmaxf(old_max, tmax);
             if (new_max != -CUDART_INF_F) {  // avoid (-inf) - (-inf) = NaN
-                sSum[r] = sSum[r] * expf(old_max - new_max) + tsum * expf(tmax - new_max);
+                // Pinned contraction: what nvcc (-fmad=true) emitted for the plain
+                // `a * b + c * d` (measured on H200), spelled out so it cannot move.
+                sSum[r] = __fmaf_rn(sSum[r], expf(old_max - new_max),
+                                    __fmul_rn(tsum, expf(tmax - new_max)));
                 sMax[r] = new_max;
             }
         }
@@ -505,7 +510,7 @@ __global__ void fused_linear_logp_sm90_combine_kernel(const float *__restrict__ 
     float zt = 0.0f;
     for (int s = 0; s < n_split; ++s) {  // ascending-index sequential chain
         const int idx = s * N + r;
-        S += part_sum[idx] * expf(part_max[idx] - M);
+        S = __fmaf_rn(part_sum[idx], expf(part_max[idx] - M), S);  // pinned contraction
         zt += part_zt[idx];
     }
     const float lse = M + logf(S);
@@ -2055,6 +2060,8 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_partials_impl(
     TORCH_CHECK(hidden.scalar_type() == at::kBFloat16, "hidden must be bfloat16");
     TORCH_CHECK(weight.scalar_type() == at::kBFloat16, "weight must be bfloat16");
     TORCH_CHECK(hidden.is_contiguous() && weight.is_contiguous(), "inputs must be contiguous");
+    // Everything below (allocations, cuTensorMapEncodeTiled, the launch) runs on hidden's device.
+    const c10::cuda::CUDAGuard device_guard(hidden.device());
     const int N = hidden.size(0);
     const int D = hidden.size(1);
     const int V = weight.size(0);
@@ -2148,7 +2155,6 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_partials_impl(
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     }
 
-    const c10::cuda::CUDAGuard device_guard(hidden.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     dim3 grid(row_blocks, n_split);
     fused_linear_logp_sm90_kernel<<<grid, WG_THREADS, smem, stream>>>(

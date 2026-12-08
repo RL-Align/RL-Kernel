@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 
 import pytest
 import torch
@@ -13,7 +14,6 @@ import torch
 from rl_engine.contracts.operators.selected_logp import (
     LogpSource,
     SelectedLogpContractError,
-    SelectedLogpRecord,
     check_strict_comparison,
     k31_pinned_config,
     kimi_k31_selected_logp_contract,
@@ -116,19 +116,18 @@ def test_reused_rollout_logp_is_refused():
 
 
 @pytest.mark.parametrize(
-    "kw",
+    "change",
     [
         {"profile": "cuda-det-gemm-linear-logp-sm90-contract-v2"},
         {"policy_version": 4},
-        {"ids": torch.tensor([5, 7, 163838])},
+        {"token_ids_sha256": "0" * 64},
+        {"num_tokens": 4},
     ],
 )
-def test_comparison_fails_closed(kw):
-    if "policy_version" in kw:
-        train, rollout = _records()
-        train = SelectedLogpRecord(**{**train.to_dict(), "policy_version": 4})
-    else:
-        train, rollout = _records(**kw)
+def test_comparison_fails_closed(change):
+    train, rollout = _records()
+    train = dataclasses.replace(train, **change)  # built outside the raises block on purpose
+    assert all(getattr(train, k) == v for k, v in change.items())
     with pytest.raises(SelectedLogpContractError):
         check_strict_comparison(train, rollout)
 
@@ -137,10 +136,10 @@ def test_roles_are_checked():
     train, rollout = _records()
     with pytest.raises(SelectedLogpContractError):
         check_strict_comparison(rollout, train)
+    with pytest.raises(SelectedLogpContractError, match="computed by the rollout"):
+        dataclasses.replace(rollout, source=LogpSource.ROLLOUT_REUSED)
     with pytest.raises(SelectedLogpContractError):
-        SelectedLogpRecord(**{**rollout.to_dict(), "source": "rollout_reused"})
-    with pytest.raises(SelectedLogpContractError):
-        SelectedLogpRecord(**{**rollout.to_dict(), "role": "reference"})
+        dataclasses.replace(rollout, role="reference")
 
 
 def test_record_shape_mismatch():

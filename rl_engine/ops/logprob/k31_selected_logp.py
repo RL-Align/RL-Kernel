@@ -16,12 +16,16 @@ the shard; the partials are all-gathered (transport only) and folded in global s
 degree in ``contract.supported_tp_sizes`` gives the same bytes, and each row is computed
 alone, so decode equals prefill.
 
-Backward (``dL/dhidden`` always, ``dL/dW`` only when the LM head requires grad): rows are
-processed in chunks of ``contract.backward_row_chunk`` rows, zero-padded to that size, so
-every GEMM has one shape; the logits are recomputed by the forward kernel (same bytes), and
-``dz`` is formed as in ``rl_engine.reference.logprob.k31_selected_logp.backward_dz``. Under
-TP the FP32 partial ``dL/dhidden`` is summed over ranks in rank order (fixed per TP degree,
-not across degrees). The LSE output carries no gradient.
+Backward: ``dL/dhidden`` is computed in chunks of ``contract.backward_row_chunk`` rows,
+zero-padded to that size, so its GEMM has one shape and a token's gradient does not depend
+on its batch; the logits are recomputed by the forward kernel (same bytes), and ``dz`` is
+formed as in ``rl_engine.reference.logprob.k31_selected_logp.backward_dz``. Under TP the FP32
+partial ``dL/dhidden`` is summed over ranks in rank order (fixed per TP degree, not across
+degrees). ``dL/dW`` is computed only when the LM head requires grad (it is frozen under LoRA):
+it keeps ``dz`` for the batch (``[n, vocab / TP]`` BF16) and runs one FP32-accumulating GEMM
+over the tokens, deterministic but, as any sum over tokens, dependent on the batch. The LSE
+output carries no gradient. The FP32-output BF16 GEMMs need ``torch.mm(..., out_dtype=)``
+(PyTorch >= 2.8); older versions fail closed instead of switching arithmetic.
 
 Targets equal to ``contract.ignore_index`` are inactive: logp 0, zero gradient.
 """
@@ -71,6 +75,26 @@ def _pinned_matmul_flags():
         yield
     finally:
         m.allow_bf16_reduced_precision_reduction = saved
+
+
+_MM_OUT_DTYPE: bool | None = None
+
+
+def _require_mm_out_dtype(device: torch.device) -> None:
+    """The backward GEMMs accumulate BF16 operands into an FP32 output (PyTorch >= 2.8)."""
+    global _MM_OUT_DTYPE
+    if _MM_OUT_DTYPE is None:
+        a = torch.zeros(1, 1, dtype=torch.bfloat16, device=device)
+        try:
+            torch.mm(a, a, out_dtype=torch.float32)
+            _MM_OUT_DTYPE = True
+        except TypeError:
+            _MM_OUT_DTYPE = False
+    if not _MM_OUT_DTYPE:
+        raise SelectedLogpContractError(
+            "the k31-selected-logp-v1 backward needs torch.mm(..., out_dtype=torch.float32) "
+            f"(PyTorch >= 2.8); this is torch {torch.__version__}"
+        )
 
 
 def _temperature(temperature: Any, n: int, device: torch.device) -> Tensor | None:
@@ -131,6 +155,7 @@ class _K31SelectedLogp(torch.autograd.Function):
         need_h, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if grad_logp is None or not (need_h or need_w):
             return (None,) * 10
+        _require_mm_out_dtype(h.device)
         g = torch.where(active, grad_logp.float(), torch.zeros_like(lse))
         inv_t = 1.0 / temp if ctx.has_temp else None
         n, d = h.shape

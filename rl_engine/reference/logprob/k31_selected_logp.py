@@ -22,10 +22,12 @@ Per row, with ``z' = z * fp32(1 / T)`` when a temperature is given::
         S   = fma(S_j, expf(M_j - M), S)
         lse = M + logf(S),  logp = min(z'_target - lse, 0)
 
-The two ``fma`` are what nvcc (CUDA 13.0, default ``-fmad=true``) contracts the kernel's
-``S * e_old + s * e_new`` / ``S += s_j * e_j`` into, measured on H200 (the other orders
-mismatch on 15-37 % of the split sums). They are emulated in FP64: the product is exact, and a
-double rounding of the sum would need it to fall within 2^-53 of an FP32 midpoint.
+The two ``fma`` are written with ``__fmaf_rn`` / ``__fmul_rn`` in the kernel. They are what
+nvcc (CUDA 13.0, ``-fmad=true``) had contracted the original ``S * e_old + s * e_new`` /
+``S += s_j * e_j`` into (measured on H200; the other orders mismatch on 15-37 % of the split
+sums), so spelling them out did not change the bytes. They are emulated in FP64: the product
+is exact, and a double rounding of the sum would need it to fall within 2^-53 of an FP32
+midpoint.
 
 Backward (``g = dL/dlogp``; lse carries no gradient)::
 
