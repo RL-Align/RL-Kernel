@@ -100,11 +100,20 @@ def test_indexed_qualification_tests_with_cpu_wheel_identity(hip):
     assert "6 passed, 4 skipped" in result.stdout
 
 
+CLI_TESTS = "tests/validation/operators/test_check_operator_cli.py::"
+# Pin the CLI tests whose outcomes this check counts, so new tests added to
+# that file do not change the expected totals.
+CLI_ADALN_TESTS = (
+    f"{CLI_TESTS}test_cli_text_and_json_report_observed_backend",
+    f"{CLI_TESTS}test_text_reports_each_case_trace_independently",
+)
+
+
 @pytest.mark.parametrize("require_ext", ["0", "1"])
 def test_cli_tests_without_cuda_extension_only_skip_optional_cuda_candidate(require_ext):
     result = run_pytest(
         'import sys\nsys.modules["rl_engine._C"] = None\n',
-        "tests/validation/operators/test_check_operator_cli.py",
+        *CLI_ADALN_TESTS,
         require_ext=require_ext,
     )
     if require_ext == "1":
