@@ -279,7 +279,7 @@ def triton_attention(
 
 triton_attention.fused_sink_gate = True  # type: ignore[attr-defined]
 triton_attention.kernel_id = (  # type: ignore[attr-defined]
-    "rl_engine.triton.inkling2_attention[466948762,varlen+paged,bf16-out,fused-sink-gate]"
+    "rl_engine.triton.inkling2_attention[ebbf10913,varlen+paged,bf16-out,fused-sink-gate]"
 )
 
 _BACKENDS: dict[str, Callable[..., tuple[torch.Tensor, torch.Tensor]]] = {
