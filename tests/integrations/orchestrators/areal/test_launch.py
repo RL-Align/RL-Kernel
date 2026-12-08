@@ -54,7 +54,12 @@ rollout:
 @pytest.fixture(autouse=True)
 def isolate_environment() -> None:
     """The wrapper reads the environment as a fallback, so the suite must not leak into it."""
-    watched = ("RL_KERNEL_AREAL_MODE", "RL_KERNEL_READBACK_DIR")
+    watched = (
+        "RL_KERNEL_AREAL_MODE",
+        "RL_KERNEL_READBACK_DIR",
+        "RL_KERNEL_STRICT_CANONICAL_TP",
+        "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE",
+    )
     saved = {name: os.environ.pop(name, None) for name in watched}
     yield
     for name, value in saved.items():
@@ -246,7 +251,13 @@ def test_a_configuration_without_a_rewritable_role_is_refused(tmp_path: Path) ->
     """
     path = tmp_path / "input.yaml"
     path.write_text(
-        "actor:\n  scheduling_spec: ${ref.scheduling_spec}\nref: {}\n", encoding="utf-8"
+        "actor:\n"
+        "  backend: megatron:d1p1t1\n"
+        "  scheduling_spec: ${ref.scheduling_spec}\n"
+        "ref: {}\n"
+        "rollout:\n"
+        "  backend: vllm:d1p1t1\n",
+        encoding="utf-8",
     )
 
     with pytest.raises(SystemExit, match="no training role with its own scheduling_spec"):
@@ -371,3 +382,112 @@ def test_an_explicit_work_dir_still_wins(areal_config: Path, tmp_path: Path) -> 
     )
 
     assert plan.yaml_path.parent == explicit.resolve()
+
+
+def _with_topologies(tmp_path: Path, *, training: str, rollout: str) -> Path:
+    """The suite's configuration with the two declared topologies replaced."""
+    text = AREAL_CONFIG.replace("megatron:d4p1t1", training).replace("vllm:d4p1t1", rollout)
+    path = tmp_path / "input.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_one_canonical_tree_reaches_both_channels(tmp_path: Path) -> None:
+    path = _with_topologies(tmp_path, training="megatron:d1p1t4", rollout="vllm:d1p1t4")
+
+    plan = _prepare(path, tmp_path, mode="strict")
+
+    payload = json.loads(plan.config_path.read_text(encoding="utf-8"))
+    assert payload["rl_kernel_canonical_tp"] == 4
+    assert plan.canonical_tp == 4
+    assert plan.environment["RL_KERNEL_STRICT_CANONICAL_TP"] == "4"
+
+
+def test_a_strict_run_with_two_tensor_parallelisms_is_refused(tmp_path: Path) -> None:
+    path = _with_topologies(tmp_path, training="megatron:d1p1t4", rollout="vllm:d1p1t2")
+
+    with pytest.raises(SystemExit, match="training TP=4, rollout TP=2"):
+        _prepare(path, tmp_path, mode="strict")
+
+
+def test_an_explicit_canonical_tp_accepts_the_layout(tmp_path: Path) -> None:
+    path = _with_topologies(tmp_path, training="megatron:d1p1t4", rollout="vllm:d1p1t2")
+
+    plan = _prepare(path, tmp_path, mode="strict", canonical_tp=4)
+
+    payload = json.loads(plan.config_path.read_text(encoding="utf-8"))
+    assert plan.canonical_tp == 4
+    assert payload["rl_kernel_canonical_tp"] == 4
+    assert plan.environment["RL_KERNEL_STRICT_CANONICAL_TP"] == "4"
+
+
+def test_an_explicit_canonical_tp_must_form_a_tree(tmp_path: Path) -> None:
+    path = _with_topologies(tmp_path, training="megatron:d1p1t4", rollout="vllm:d1p1t2")
+
+    with pytest.raises(SystemExit, match="power of two"):
+        _prepare(path, tmp_path, mode="strict", canonical_tp=12)
+
+
+def test_a_canonical_tp_in_the_environment_is_the_same_decision(
+    areal_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hand-started worker states it in the shell; the wrapper republishes it."""
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "2")
+
+    plan = _prepare(areal_config, tmp_path, mode="strict")
+
+    assert plan.canonical_tp == 2
+    assert plan.environment["RL_KERNEL_STRICT_CANONICAL_TP"] == "2"
+
+
+def test_two_canonical_sources_must_agree(
+    areal_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "8")
+
+    with pytest.raises(SystemExit, match="disagree"):
+        _prepare(areal_config, tmp_path, mode="strict", canonical_tp=4)
+
+
+def test_a_canonical_tree_is_refused_outside_strict(areal_config: Path, tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="installs no strict kernel"):
+        _prepare(
+            areal_config,
+            tmp_path,
+            mode="observe",
+            readback_dir=str(tmp_path / "readbacks"),
+            canonical_tp=4,
+        )
+
+
+def test_the_plan_reports_the_tree(tmp_path: Path) -> None:
+    path = _with_topologies(tmp_path, training="megatron:d1p1t4", rollout="vllm:d1p1t4")
+
+    plan = _prepare(path, tmp_path, mode="strict")
+
+    assert "canonical TP=4" in plan.describe()
+
+
+def test_a_strict_run_without_a_rollout_backend_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "no-rollout.yaml"
+    path.write_text(
+        "scheduler:\n"
+        "  type: local\n"
+        "actor:\n"
+        "  backend: megatron:d1p1t1\n"
+        "  scheduling_spec:\n"
+        "    - cmd: python3 -m areal.infra.rpc.rpc_server\n"
+        "      env_vars: {}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit, match="rollout.backend is missing"):
+        _prepare(path, tmp_path, mode="strict")
+
+
+def test_a_strict_run_with_two_context_parallelisms_is_refused(tmp_path: Path) -> None:
+    """AReaL's inference grammar has no c dimension, so training CP must be 1."""
+    path = _with_topologies(tmp_path, training="megatron:d1p1t4c2", rollout="vllm:d1p1t4")
+
+    with pytest.raises(SystemExit, match="training CP=2, rollout CP=1"):
+        _prepare(path, tmp_path, mode="strict")

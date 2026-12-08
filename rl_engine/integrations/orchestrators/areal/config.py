@@ -24,12 +24,19 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 from rl_engine.runtime.plan import IntegrationPlan
 
 MODE_FIELD = "rl_kernel_areal_mode"
 MODE_ENV = "RL_KERNEL_AREAL_MODE"
 READBACK_FIELD = "rl_kernel_readback_dir"
 READBACK_ENV = "RL_KERNEL_READBACK_DIR"
+
+#: The canonical reduction layout, resolved by the launcher from the two declared
+#: topologies (see ``topology.py``) and read back here from either channel: the
+#: worker's JSON (mapping) or, for the rollout servers, the environment.
+CANONICAL_TP_FIELD = "rl_kernel_canonical_tp"
+CANONICAL_VOCAB_FIELD = "rl_kernel_canonical_vocab_size"
 
 #: ``off`` does not install; ``observe`` installs pass-through hooks that change
 #: no arithmetic; ``strict`` installs every operator group the model defines.
@@ -68,6 +75,32 @@ def _resolve_readback_dir(value: Any) -> str | None:
     return text
 
 
+def _resolve_positive_int(value: Any, *, source: str) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = int(text)
+    except ValueError as error:
+        raise ValueError(f"{source} must be a positive integer, got {text!r}") from error
+    if number < 1:
+        raise ValueError(f"{source} must be a positive integer, got {text!r}")
+    return number
+
+
+def _field_or_environment(mapping: Mapping[str, Any] | None, field: str, variable: str) -> Any:
+    """The mapping wins field by field; the environment is the fallback.
+
+    An empty string counts as unset, so a JSON that carries ``""`` and a shell
+    that exports an empty variable both mean "not configured".
+    """
+    if mapping is not None and mapping.get(field) is not None:
+        return mapping[field]
+    return os.getenv(variable, "") or None
+
+
 def _plan_for(mode: str) -> IntegrationPlan:
     case = _STRICT_CASE if mode == "strict" else _NATIVE_CASE
     return IntegrationPlan.from_case_ids(attention=case, ffn=case, logp=case)
@@ -80,6 +113,8 @@ class ArealConfig:
     mode: str
     plan: IntegrationPlan
     readback_dir: str | None
+    canonical_tp: int | None = None
+    canonical_vocab_size: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -135,10 +170,35 @@ class ArealConfig:
                 "directory or use mode=off"
             )
 
-        return cls(mode=mode, plan=_plan_for(mode), readback_dir=readback_dir)
+        # The canonical layout is a strict concept: observe and off install no
+        # strict kernel, so a stale shell value must not travel with them. ``strict``
+        # reads both channels -- the launcher's JSON field first, the environment for
+        # a hand-started worker -- and the two are one value by construction (the
+        # launcher derives it once and writes it to both).
+        canonical_tp: int | None = None
+        canonical_vocab_size: int | None = None
+        if mode == "strict":
+            canonical_tp = _resolve_positive_int(
+                _field_or_environment(mapping, CANONICAL_TP_FIELD, CANONICAL_TP_ENV),
+                source=CANONICAL_TP_FIELD,
+            )
+            canonical_vocab_size = _resolve_positive_int(
+                _field_or_environment(mapping, CANONICAL_VOCAB_FIELD, CANONICAL_VOCAB_ENV),
+                source=CANONICAL_VOCAB_FIELD,
+            )
+
+        return cls(
+            mode=mode,
+            plan=_plan_for(mode),
+            readback_dir=readback_dir,
+            canonical_tp=canonical_tp,
+            canonical_vocab_size=canonical_vocab_size,
+        )
 
 
 __all__ = [
+    "CANONICAL_TP_FIELD",
+    "CANONICAL_VOCAB_FIELD",
     "MODE_ENV",
     "MODE_FIELD",
     "MODES",

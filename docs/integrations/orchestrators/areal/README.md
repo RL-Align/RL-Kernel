@@ -85,6 +85,66 @@ With mode `off`, `launch.py` exports nothing but its own mode marker, so an off
 run behaves exactly like stock AReaL even in a shell that still carries stale
 RL-Kernel variables.
 
+## One reduction tree for both sides
+
+A strict run compares the two engines' log-probabilities bit for bit, which means
+something only if both reduce in the same order. Tensor parallelism decides that
+order: TP4 sums four shards in a two-level tree, TP2 sums two in one. Every
+strict site reads the same variable, `RL_KERNEL_STRICT_CANONICAL_TP`, and defaults
+it to *its own* TP when it is unset -- so a run with training TP4 and rollout TP2
+passes each side's local check and produces two different numbers with no error.
+
+The launcher is the only place that sees both declared topologies, so it decides
+once and publishes the result through both channels above:
+
+```mermaid
+flowchart TB
+    Y["actor.backend: megatron:d1p1t4<br/>rollout.backend: vllm:d1p1t2"]
+    Y --> G{"训练 TP = rollout TP ?"}
+    G -->|"否，且没人显式声明"| X["启动前拒绝<br/>进程根本不起来"]
+    G -->|"是"| C["canonical TP = 该值"]
+    X -.->|"显式 --canonical-tp 4"| C
+    C --> W["worker JSON<br/>export_runtime_environment()"]
+    C --> R["launcher env<br/>export_rollout_environment()"]
+    W --> K["RL_KERNEL_STRICT_CANONICAL_TP = 4"]
+    R --> K
+    K --> M["Megatron strict ffn / logp"]
+    K --> V["vLLM strict ffn / o_proj / logp"]
+
+    style G fill:#7C3AED,color:#FFFFFF,stroke:#5B21B6
+    style X fill:#FEE2E2,stroke:#B91C1C
+    style C fill:#EDE9FE,stroke:#7C3AED
+    style K fill:#7C3AED,color:#FFFFFF,stroke:#B45309,stroke-width:3px
+    style W fill:#D1FAE5,stroke:#047857
+    style R fill:#D1FAE5,stroke:#047857
+    style M fill:#FFFFFF,stroke:#B45309
+    style V fill:#FFFFFF,stroke:#B45309
+```
+
+| Situation | What `launch.py` does |
+| --- | --- |
+| both sides declare the same TP | `canonical TP = that value`, on both channels |
+| they differ and nothing was said explicitly | refuses, naming both TPs |
+| they differ and `--canonical-tp N` is given | accepts, after checking N is a common multiple with power-of-two chunks |
+| a side's `backend` cannot be read | refuses, naming the side and the reason |
+| training CP differs from rollout CP | refuses: no strict site reads a canonical CP, and AReaL's inference grammar cannot declare one on the rollout side |
+
+`--canonical-tp` is the only way to accept a heterogeneous layout today. The
+kernels can express one; no run on this stack has qualified it, and issue #872
+task 23 owns that qualification. A `RL_KERNEL_STRICT_CANONICAL_TP` already in the
+shell counts as the same explicit statement, which is the hand-started-worker
+path -- the wrapper republishes it on both channels so the two sides cannot end
+up with different values, and clears it for runs that have no strict layout.
+
+Expert parallelism is outside this gate and is not compared: a rollout side
+cannot declare EP, so there is nothing to read on that side. Differing EP inside
+a MoE model is issue #872 task 23's problem, not something this gate claims to
+catch.
+
+Both sides also record what they actually read: every readback carries a
+`canonical_layout` field, so a finished run can be asked whether it kept the one
+tree the launcher chose.
+
 ## Numerical versus policy lag
 
 `mismatch.compare()` takes the training and rollout log-probabilities of the same

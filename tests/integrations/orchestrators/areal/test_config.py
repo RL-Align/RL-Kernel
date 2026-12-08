@@ -16,6 +16,8 @@ import dataclasses
 import pytest
 
 from rl_engine.integrations.orchestrators.areal.config import (
+    CANONICAL_TP_FIELD,
+    CANONICAL_VOCAB_FIELD,
     MODE_ENV,
     MODE_FIELD,
     MODES,
@@ -23,11 +25,12 @@ from rl_engine.integrations.orchestrators.areal.config import (
     READBACK_FIELD,
     ArealConfig,
 )
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in (MODE_ENV, READBACK_ENV):
+    for name in (MODE_ENV, READBACK_ENV, CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -167,3 +170,58 @@ def test_configuration_is_frozen() -> None:
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         config.mode = "strict"  # type: ignore[misc]
+
+
+def test_strict_reads_the_canonical_layout_from_the_mapping() -> None:
+    config = ArealConfig.from_mapping(
+        {
+            MODE_FIELD: "strict",
+            CANONICAL_TP_FIELD: 4,
+            CANONICAL_VOCAB_FIELD: 151936,
+        }
+    )
+
+    assert config.canonical_tp == 4
+    assert config.canonical_vocab_size == 151936
+
+
+def test_strict_falls_back_to_the_environment_for_the_canonical_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CANONICAL_TP_ENV, "8")
+    monkeypatch.setenv(CANONICAL_VOCAB_ENV, "151936")
+
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    assert config.canonical_tp == 8
+    assert config.canonical_vocab_size == 151936
+
+
+def test_the_mapping_wins_over_the_environment_for_the_canonical_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(CANONICAL_TP_ENV, "8")
+
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict", CANONICAL_TP_FIELD: 4})
+
+    assert config.canonical_tp == 4
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+def test_a_mode_without_strict_kernels_ignores_the_canonical_layout(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``observe`` and ``off`` reduce nothing, so a stale shell value must not ride along."""
+    monkeypatch.setenv(CANONICAL_TP_ENV, "8")
+
+    extra = {READBACK_FIELD: "/tmp/readbacks"} if mode == "observe" else {}
+    config = ArealConfig.from_mapping({MODE_FIELD: mode, **extra})
+
+    assert config.canonical_tp is None
+    assert config.canonical_vocab_size is None
+
+
+@pytest.mark.parametrize("value", [0, -2, "four"])
+def test_an_unusable_canonical_layout_is_refused(value) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        ArealConfig.from_mapping({MODE_FIELD: "strict", CANONICAL_TP_FIELD: value})

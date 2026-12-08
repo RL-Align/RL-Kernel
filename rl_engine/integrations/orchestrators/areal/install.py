@@ -35,6 +35,7 @@ from rl_engine.integrations.engines.train.megatron.runtime import (
     install_megatron_integration,
 )
 from rl_engine.integrations.orchestrators.areal.config import ArealConfig
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 from rl_engine.runtime.plan import configure_integration_environment
 
 PROVIDER_STRICT_ENV = "VIME_RL_KERNEL_STRICT"
@@ -54,6 +55,8 @@ EXPORTED_ENVIRON = (
     "RL_KERNEL_FFN_CASE",
     "RL_KERNEL_LOGP_CASE",
     "RL_KERNEL_READBACK_DIR",
+    CANONICAL_TP_ENV,
+    CANONICAL_VOCAB_ENV,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +71,25 @@ def export_runtime_environment(config: ArealConfig) -> None:
     os.environ["RL_KERNEL_MODE"] = config.policy_mode
     os.environ[PROVIDER_STRICT_ENV] = "1" if config.provider_strict else "0"
     configure_integration_environment(config.plan, readback_dir=config.readback_dir)
+    _publish_canonical(config)
+
+
+def _publish_canonical(config: ArealConfig) -> None:
+    """Write the canonical layout this run derived, or clear one that no longer applies.
+
+    Both strict sites default the canonical TP to their own physical TP, so an
+    inherited value is not harmless: it is the difference between one tree and
+    two.  Publishing from the configuration -- and removing the variable when the
+    configuration has nothing to say -- keeps a stale shell from deciding it.
+    """
+    for name, value in (
+        (CANONICAL_TP_ENV, config.canonical_tp),
+        (CANONICAL_VOCAB_ENV, config.canonical_vocab_size),
+    ):
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = str(value)
 
 
 def _snapshot_environ() -> dict[str, str | None]:
@@ -170,6 +192,12 @@ def export_rollout_environment(config: ArealConfig) -> dict[str, str]:
     }
     if config.readback_dir:
         values["RL_KERNEL_READBACK_DIR"] = config.readback_dir
+    # One number, both channels: the worker reads the same value from its JSON, so
+    # a rollout server and a training worker cannot reduce in different trees.
+    if config.canonical_tp is not None:
+        values[CANONICAL_TP_ENV] = str(config.canonical_tp)
+    if config.canonical_vocab_size is not None:
+        values[CANONICAL_VOCAB_ENV] = str(config.canonical_vocab_size)
     return values
 
 
