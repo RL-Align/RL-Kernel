@@ -764,3 +764,37 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_fixture_synth_bf16(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+    scale: float,
+) -> torch.Tensor: ...
+def k31_fixture_synth_mxfp4(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+) -> list[torch.Tensor]: ...
+def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
+def k31_rank_slice_provenance_hash(
+    tensor: torch.Tensor,
+    salt: int = 0,
+) -> list[torch.Tensor]: ...
+def k31_ep_token_ownership_map(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    ep_world: int,
+) -> list[torch.Tensor]: ...
+def k31_det_fixed_order_reduce(
+    partials: torch.Tensor,
+    rank_order: torch.Tensor | None = None,
+    schedule_mode: int = 0,
+) -> torch.Tensor: ...
+def k31_pack_unpack_reorder(src: torch.Tensor, row_map: torch.Tensor) -> torch.Tensor: ...
+def k31_parallel_schedule_diff(a: torch.Tensor, b: torch.Tensor) -> list[torch.Tensor]: ...
+def k31_row_fingerprint(x: torch.Tensor) -> torch.Tensor: ...
+def k31_row_fingerprint_diff(hash_a: torch.Tensor, hash_b: torch.Tensor) -> torch.Tensor: ...
