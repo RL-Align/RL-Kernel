@@ -1,0 +1,74 @@
+[
+ {
+  "label": "combine BF16 rows -> BF16 T=64",
+  "flop_per_byte": 0.4471320378089591,
+  "gflop_per_s": 1504.3950659489237,
+  "gb_per_s": 3364.543219315654,
+  "bound": "memory",
+  "pct_of_roof": 84.11358048289134,
+  "pct_of_measured_roof": 100.42035745997946
+ },
+ {
+  "label": "dX fan-in FP32 rows -> FP32 T=64",
+  "flop_per_byte": 0.22362509909857003,
+  "gflop_per_s": 1197.6020268998375,
+  "gb_per_s": 5355.400765510473,
+  "bound": "memory",
+  "pct_of_roof": 133.88501913776182,
+  "pct_of_measured_roof": 159.84079387852117
+ },
+ {
+  "label": "gate GEMM (FMA) T=64",
+  "flop_per_byte": 30.632478632478634,
+  "gflop_per_s": 13418.00543327189,
+  "gb_per_s": 438.0319854053603,
+  "bound": "compute",
+  "pct_of_roof": 30.49546689379975,
+  "pct_of_measured_roof": 30.49546689379975
+ },
+ {
+  "label": "top-16 + weights T=64",
+  "flop_per_byte": 14.26751592356688,
+  "gflop_per_s": 224.37394877158516,
+  "gb_per_s": 15.72620980229414,
+  "bound": "compute",
+  "pct_of_roof": 0.5099407926626935,
+  "pct_of_measured_roof": 0.5099407926626935
+ },
+ {
+  "label": "combine BF16 rows -> BF16 T=16384",
+  "flop_per_byte": 0.4471320378089591,
+  "gflop_per_s": 1450.970323324952,
+  "gb_per_s": 3245.0600731609647,
+  "bound": "memory",
+  "pct_of_roof": 81.12650182902411,
+  "pct_of_measured_roof": 96.8541853334293
+ },
+ {
+  "label": "dX fan-in FP32 rows -> FP32 T=16384",
+  "flop_per_byte": 0.22362509909857003,
+  "gflop_per_s": 807.4111408072237,
+  "gb_per_s": 3610.55688320268,
+  "bound": "memory",
+  "pct_of_roof": 90.26392208006702,
+  "pct_of_measured_roof": 107.76304217442919
+ },
+ {
+  "label": "gate GEMM (FMA) T=16384",
+  "flop_per_byte": 659.1264367816092,
+  "gflop_per_s": 19359.507862253697,
+  "gb_per_s": 29.37146316992312,
+  "bound": "compute",
+  "pct_of_roof": 43.998881505122036,
+  "pct_of_measured_roof": 43.998881505122036
+ },
+ {
+  "label": "top-16 + weights T=16384",
+  "flop_per_byte": 14.481905194837992,
+  "gflop_per_s": 2141.2994310559093,
+  "gb_per_s": 147.86034035212202,
+  "bound": "compute",
+  "pct_of_roof": 4.8665896160361575,
+  "pct_of_measured_roof": 4.8665896160361575
+ }
+]
