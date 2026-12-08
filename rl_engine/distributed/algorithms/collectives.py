@@ -15,7 +15,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from rl_engine.utils.eager_dispatch import direct_call_allowed, record_inplace_mutation
+from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body, record_inplace_mutation
 
 _SUPPORTED_WORLD_SIZES = (1, 2, 4, 8)
 _DEFAULT_MAX_SIZE_BYTES = 64 * 1024 * 1024
@@ -98,7 +98,8 @@ def deterministic_all_reduce_inplace(
     """Run the graph-visible deterministic all-reduce in place."""
 
     if direct_call_allowed(input):
-        _deterministic_all_reduce_impl(input, collective_handle)
+        with eager_body():
+            _deterministic_all_reduce_impl(input, collective_handle)
         record_inplace_mutation(input)
     else:
         _deterministic_all_reduce_(input, collective_handle)
@@ -165,7 +166,8 @@ def deterministic_staging_reserve(
     collective_handle: int,
 ) -> torch.Tensor:
     if direct_call_allowed(staging):
-        _deterministic_staging_reserve_impl(staging, collective_handle)
+        with eager_body():
+            _deterministic_staging_reserve_impl(staging, collective_handle)
         record_inplace_mutation(staging)
     else:
         _deterministic_staging_reserve_(staging, collective_handle)
@@ -178,7 +180,8 @@ def deterministic_all_reduce_staged(
     collective_handle: int,
 ) -> torch.Tensor:
     if direct_call_allowed(staging):
-        return _deterministic_staged_all_reduce_impl(staging, collective_handle)
+        with eager_body():
+            return _deterministic_staged_all_reduce_impl(staging, collective_handle)
     return _deterministic_staged_all_reduce(staging, collective_handle)
 
 

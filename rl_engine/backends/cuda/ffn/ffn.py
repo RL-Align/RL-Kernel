@@ -25,7 +25,7 @@ from rl_engine.distributed.algorithms.collectives import (
     deterministic_all_reduce_staged,
     deterministic_staging_reserve,
 )
-from rl_engine.utils.eager_dispatch import direct_call_allowed, record_inplace_mutation
+from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body, record_inplace_mutation
 
 QWEN3_8B_HIDDEN_SIZE = 4096
 QWEN3_8B_INTERMEDIATE_SIZE = 12288
@@ -103,7 +103,10 @@ def _qwen3_ffn_packed_inference(
     down_weight: Tensor,
 ) -> Tensor:
     if direct_call_allowed(rmsnorm_output, fused_gate_up_weight, down_weight):
-        return _qwen3_ffn_packed_inference_impl(rmsnorm_output, fused_gate_up_weight, down_weight)
+        with eager_body():
+            return _qwen3_ffn_packed_inference_impl(
+                rmsnorm_output, fused_gate_up_weight, down_weight
+            )
     return _qwen3_ffn_packed_inference_op(rmsnorm_output, fused_gate_up_weight, down_weight)
 
 
@@ -150,9 +153,10 @@ def _qwen3_ffn_packed_inference_to_staging(
     output: Tensor,
 ) -> None:
     if direct_call_allowed(rmsnorm_output, fused_gate_up_weight, down_weight, output):
-        _qwen3_ffn_packed_inference_to_staging_impl(
-            rmsnorm_output, fused_gate_up_weight, down_weight, output
-        )
+        with eager_body():
+            _qwen3_ffn_packed_inference_to_staging_impl(
+                rmsnorm_output, fused_gate_up_weight, down_weight, output
+            )
         record_inplace_mutation(output)
     else:
         _qwen3_ffn_packed_inference_to_staging_op(
@@ -208,7 +212,8 @@ def _qwen3_ffn_canonical_columns(
     chunks: int,
 ) -> Tensor:
     if direct_call_allowed(hidden, gate_up_weight, down_weight):
-        return _qwen3_ffn_canonical_columns_impl(hidden, gate_up_weight, down_weight, chunks)
+        with eager_body():
+            return _qwen3_ffn_canonical_columns_impl(hidden, gate_up_weight, down_weight, chunks)
     return _qwen3_ffn_canonical_columns_op(hidden, gate_up_weight, down_weight, chunks)
 
 

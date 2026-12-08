@@ -9,11 +9,13 @@ import pytest
 import torch
 import torch.autograd.forward_ad as fwAD
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import rl_engine.backends.cuda.ffn.ffn as cuda_ffn
 import rl_engine.distributed.algorithms.collectives as collectives
 from rl_engine.reference.norm import rms_norm
+from rl_engine.utils import eager_dispatch
 from rl_engine.utils.eager_dispatch import direct_call_allowed
 
 
@@ -304,3 +306,140 @@ def test_packed_ffn_routes_eager_calls_to_the_body(monkeypatch, name, args):
     with torch.inference_mode():
         getattr(cuda_ffn, name)(*tensors)
     assert calls == ["body", "op", "op"]
+
+
+@pytest.fixture
+def fresh_transparent_registry(monkeypatch):
+    monkeypatch.setattr(eager_dispatch, "_TRANSPARENT_ROOTS", [])
+    monkeypatch.setattr(
+        eager_dispatch, "_TYPE_ALLOWED", {torch.Tensor: True, torch.nn.Parameter: True}
+    )
+
+
+class _ForwardingParameter(torch.nn.Parameter):
+    """Shaped like vLLM's BasevLLMParameter: forwards to Parameter's disabled impl."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+class _ForwardingChild(_ForwardingParameter):
+    pass
+
+
+class _ReOverridingChild(_ForwardingParameter):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+class _ArgumentChangingParameter(torch.nn.Parameter):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        return super().__torch_function__(func, types, tuple(reversed(args)), kwargs or {})
+
+
+class _ResultWrappingParameter(torch.nn.Parameter):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        out = super().__torch_function__(func, types, args, kwargs or {})
+        return out.as_subclass(cls) if isinstance(out, torch.Tensor) else out
+
+
+def _parameter(cls, value):
+    return torch.Tensor._make_subclass(cls, value, False)
+
+
+def test_registered_forwarding_subclass_takes_the_fast_path(fresh_transparent_registry):
+    weight = _parameter(_ForwardingParameter, torch.ones(8))
+    with torch.inference_mode():
+        assert not direct_call_allowed(weight)
+    assert eager_dispatch.register_dispatch_transparent_type(_ForwardingParameter)
+    with torch.inference_mode():
+        assert direct_call_allowed(weight)
+        assert direct_call_allowed(_parameter(_ForwardingChild, torch.ones(8)))
+        # A subclass that overrides again is not covered by the registration.
+        assert not direct_call_allowed(_parameter(_ReOverridingChild, torch.ones(8)))
+    assert not direct_call_allowed(weight)  # still inference mode only
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [
+        _TorchFunctionSubclass,  # Tensor.__torch_function__ re-wraps results
+        _PlainSubclass,
+        _TorchDispatchSubclass,
+        _ArgumentChangingParameter,
+        _ResultWrappingParameter,
+    ],
+)
+def test_registration_rejects_subclasses_that_change_the_call(fresh_transparent_registry, cls):
+    assert not eager_dispatch.register_dispatch_transparent_type(cls)
+    assert eager_dispatch._TRANSPARENT_ROOTS == []
+
+
+def test_registered_subclass_weight_matches_the_op_bitwise(fresh_transparent_registry, monkeypatch):
+    assert eager_dispatch.register_dispatch_transparent_type(_ForwardingParameter)
+    calls = []
+    body = rms_norm._strict_rms_norm_impl
+
+    def counting(*args):
+        calls.append("body")
+        return body(*args)
+
+    monkeypatch.setattr(rms_norm, "_strict_rms_norm_impl", counting)
+    generator = torch.Generator().manual_seed(11)
+    x = torch.randn(5, 64, generator=generator).to(torch.bfloat16)
+    plain = torch.randn(64, generator=generator).to(torch.bfloat16)
+    weight = _parameter(_ForwardingParameter, plain.clone())
+    with torch.inference_mode():
+        fast = rms_norm.strict_rms_norm(x, weight, eps=1e-6)
+        via_op_subclass = torch.ops.rl_kernel.strict_rms_norm(x, weight, 1e-6)
+        via_op_plain = torch.ops.rl_kernel.strict_rms_norm(x, plain, 1e-6)
+    assert calls == ["body"]
+    assert type(fast) is type(via_op_subclass) is type(via_op_plain) is torch.Tensor
+    assert torch.equal(fast, via_op_subclass) and torch.equal(fast, via_op_plain)
+
+
+class _NoOpFunctionMode(TorchFunctionMode):
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {}))
+
+
+def test_direct_call_allowed_falls_back_under_a_torch_function_mode():
+    with torch.inference_mode():
+        assert direct_call_allowed(torch.ones(2))
+        with _NoOpFunctionMode():
+            assert not direct_call_allowed(torch.ones(2))
+
+
+class _CountingForwardingParameter(torch.nn.Parameter):
+    calls = 0
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        cls.calls += 1
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+def test_body_runs_like_the_op_with_subclass_handling_disabled(fresh_transparent_registry):
+    """The op path calls the override once and runs the op with subclass
+    handling disabled; the fast path skips that one call and runs the body
+    under the same guard, so no op inside the body reaches the override."""
+
+    assert eager_dispatch.register_dispatch_transparent_type(_CountingForwardingParameter)
+    x = torch.randn(3, 8)
+    plain = torch.randn(8)
+    weight = _parameter(_CountingForwardingParameter, plain.clone())
+    with torch.inference_mode():
+        _CountingForwardingParameter.calls = 0
+        via_op = torch.ops.rl_kernel.strict_rms_norm(x, weight, 1e-6)
+        assert _CountingForwardingParameter.calls == 1
+        _CountingForwardingParameter.calls = 0
+        fast = rms_norm.strict_rms_norm(x, weight, eps=1e-6)
+        assert _CountingForwardingParameter.calls == 0
+        with eager_dispatch.eager_body():
+            assert torch.equal(x + 0, x)  # plain tensors are unaffected
+    assert torch.equal(fast, via_op)
+    assert type(fast) is type(via_op) is torch.Tensor

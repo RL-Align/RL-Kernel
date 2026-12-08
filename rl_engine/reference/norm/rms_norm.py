@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-from rl_engine.utils.eager_dispatch import direct_call_allowed
+from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body
 
 
 def _strict_rms_norm_impl(
@@ -86,7 +86,8 @@ def strict_rms_norm(
     # Eager callers (vLLM eager steps) skip the dispatcher; compiled and
     # graph-traced callers still see the opaque custom op.
     if direct_call_allowed(x, weight):
-        return _strict_rms_norm_impl(x, weight, eps)
+        with eager_body():
+            return _strict_rms_norm_impl(x, weight, eps)
     return _strict_rms_norm(x, weight, eps)
 
 
@@ -98,7 +99,8 @@ def strict_add_rms_norm(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if direct_call_allowed(x, residual, weight):
-        return _strict_add_rms_norm_impl(x, residual, weight, eps)
+        with eager_body():
+            return _strict_add_rms_norm_impl(x, residual, weight, eps)
     return _strict_add_rms_norm(x, residual, weight, eps)
 
 

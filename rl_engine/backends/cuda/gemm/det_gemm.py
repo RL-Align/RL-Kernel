@@ -16,7 +16,7 @@ import torch
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.runtime.policy import rl_kernel_mode, route_report_enabled
-from rl_engine.utils.eager_dispatch import direct_call_allowed
+from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body
 
 _BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _AUTO_BACKEND = "auto"
@@ -155,7 +155,8 @@ def det_gemm_linear(
     if native_op is not None:
         return native_op(a, weight)
     if direct_call_allowed(a, weight):
-        return _det_gemm_fwd_weight_impl(a, weight)
+        with eager_body():
+            return _det_gemm_fwd_weight_impl(a, weight)
     return _det_gemm_fwd_weight(a, weight)
 
 
