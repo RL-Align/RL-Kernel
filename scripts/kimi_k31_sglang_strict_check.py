@@ -70,7 +70,9 @@ MODES = ("native", "passthrough", "strict", "noop_control")
 
 # Miles' 4-layer Kimi-K3.1 rollout flags (scripts/run_kimi_k3.py, rollout_bf16), plus
 # what a dummy, tokenizer-less fixture needs and what strict KDA requires (no radix
-# track snapshots: --disable-radix-cache).
+# track snapshots: --disable-radix-cache). The KDA state pool has exactly as many slots
+# as running requests, so a full batch holds every slot, including the last one, which
+# a CUDA-graph pad row's slot -1 aliases under Python indexing (gate G8).
 SERVER_FLAGS = [
     "--load-format",
     "dummy",
@@ -86,7 +88,7 @@ SERVER_FLAGS = [
     "--max-running-requests",
     "16",
     "--max-mamba-cache-size",
-    "32",
+    "16",
     "--disable-radix-cache",
     "--chunked-prefill-size",
     "1024",
@@ -341,6 +343,37 @@ def generate_token_ids(server: Server, ids: list[int], n: int) -> dict:
     }
 
 
+SHRINK_LEN, SHRINK_SHORT, SHRINK_AT = 24, (0, 8), 4
+
+
+def shrink_probe(server: Server, ps: list[list[int]]) -> dict:
+    """16 greedy requests in one batch (one prefill batch, decode graph bucket 16), then
+    the same batch with one request stopping after SHRINK_AT tokens: from there the
+    decode graph replays with a pad row. The survivors must match the full batch."""
+    batch = [p[:48] for p in ps[:16]]
+
+    def run(lens: list[int]) -> list[dict]:
+        out = server.post(
+            "/generate",
+            {
+                "input_ids": batch,
+                "return_logprob": True,
+                "sampling_params": [
+                    {"max_new_tokens": n, "temperature": 0, "ignore_eos": True} for n in lens
+                ],
+            },
+        )
+        rows = [o["meta_info"]["output_token_logprobs"] for o in out]
+        return [{"tokens": [t for _, t, _ in r], "logprobs": [lp for lp, _, _ in r]} for r in rows]
+
+    res: dict[str, Any] = {"ref": run([SHRINK_LEN] * 16)}
+    for short in SHRINK_SHORT:
+        lens = [SHRINK_LEN] * 16
+        lens[short] = SHRINK_AT
+        res[f"short{short}"] = run(lens)
+    return res
+
+
 def run_many(fn, args: list, workers: int) -> list:
     if workers == 1:
         return [fn(*x) for x in args]
@@ -502,6 +535,7 @@ def cmd_probe(a: argparse.Namespace) -> None:
     try:
         res["fixture_init"] = weight_update(server, a.tp, fixture_init_tensors(a.layers))
         block("")
+        res["gen_shrink"] = shrink_probe(server, ps)
         if a.tput:
             short = ps[:16]
             args = [(server, short[i % 16], a.tput_tokens) for i in range(a.tput)]
@@ -639,6 +673,32 @@ def topk_consistency(run: dict) -> dict:
         and out["token_id_rows"] > 0
         and not any(out[k] for k in ("bad_width", "duplicate_ids", "not_sorted",
                                      "sampled_value_mismatch", "token_id_bad"))  # fmt: skip
+    )
+    return out
+
+
+def shrink_check(run: dict | None) -> dict | None:
+    """Survivors of a mid-decode batch shrink vs the full batch, bitwise."""
+    if not run or "gen_shrink" not in run:
+        return None
+    s = run["gen_shrink"]
+    out: dict[str, Any] = {}
+    for short in SHRINK_SHORT:
+        rows = s[f"short{short}"]
+        survivors = [i for i in range(len(rows)) if i != short]
+        cmp = compare_lists([s["ref"][i] for i in survivors], [rows[i] for i in survivors])
+        cmp["short_row_prefix_equal"] = (
+            rows[short]["tokens"] == s["ref"][short]["tokens"][:SHRINK_AT]
+        )
+        cmp["diverged_rows"] = [
+            i for i in survivors
+            if s["ref"][i]["tokens"] != rows[i]["tokens"]
+            or bool((_bits(s["ref"][i]["logprobs"]) != _bits(rows[i]["logprobs"])).any())
+        ]  # fmt: skip
+        out[f"short{short}"] = cmp
+    out["ok"] = all(
+        v["bit_mismatch"] == 0 and v["token_mismatch_rows"] == 0 and v["short_row_prefix_equal"]
+        for v in out.values()
     )
     return out
 
@@ -1156,6 +1216,19 @@ def cmd_gate(a: argparse.Namespace) -> None:
             "windowed": windowed,
             "full": compare_runs(strict_e, strict_g),
             "native_vs_native_repeat": noise,
+        }
+    shrink = {
+        n: shrink_check(x)
+        for n, x in (("strict-graph", strict_g), ("native", native),
+                     ("passthrough", passthrough), ("strict-eager", strict_e))
+    }  # fmt: skip
+    if shrink["strict-graph"] is not None:
+        # the graph server is the one that pads; eager servers run the survivors at a
+        # smaller M, which batch-variant GEMMs outside the seams may round differently
+        gates["G8_strict_decode_batch_shrink"] = {
+            "ok": bool(shrink["strict-graph"]["ok"]),
+            "gated": "strict graph server: survivors of a mid-decode shrink == full batch",
+            "per_server": shrink,
         }
     if strict_g and strict_e:
         per = {
