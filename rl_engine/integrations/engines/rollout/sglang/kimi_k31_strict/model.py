@@ -10,8 +10,9 @@ package is loaded through ``SGLANG_EXTERNAL_MODEL_PACKAGE``.
 Miles' flags and is bitwise neutral).
 
 ``strict``: SGLang still builds, loads and updates its own parameters and owns
-scheduling, paging, the KDA convolution, the state-slot allocator and sampling;
-the seams of ``seams.py`` run the RL-Kernel operators on SGLang's tensors.
+scheduling, paging, the KDA state and conv-state pools, the state-slot allocator and
+token sampling; the seams of ``seams.py``, ``contract_seams.py`` and
+``kda_contract_seams.py`` run the RL-Kernel operators on SGLang's tensors.
 
 ``noop_control``: the same seams are installed but keep calling SGLang's ops while
 reporting strict dispatch and the strict implementation IDs: a counterfeit binding
@@ -38,11 +39,15 @@ logger = logging.getLogger(__name__)
 ROUTER_PROFILE = "k31-router-sigmoid-top16-v1+k31-gate-gemm-fp32-v1"
 
 
-def impl_id(seam: str, backend: str) -> str:
-    """Numeric profile a seam dispatches to (the contract's ``PROFILES`` for its groups)."""
+def impl_id(seam: str, backend: str, arith: str) -> str:
+    """Numeric profile a seam dispatches to (the contract's ``profile_id`` for its groups,
+    the lookup the trainer records too)."""
     if seam == "router_top16":
         return ROUTER_PROFILE
-    return contract.PROFILES[(seam, backend)]
+    profile = contract.profile_id(seam, backend, arith)
+    if profile is None:
+        raise RuntimeError(f"no profile for {seam}={backend} under ARITH {arith}")
+    return profile
 
 
 # rl_engine._C symbols each seam needs on its CUDA backend (no JIT fallback)
@@ -50,7 +55,15 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     "kda": ("kda_recurrent_fwd",),
     "situ_glu": ("situ_glu_fwd",),
     "router_top16": ("k31_gate_gemm", "k31_router_topk"),
+    "attn_res": ("attn_res_fwd",),
+    "rmsnorm": ("rmsnorm_forward",),
+    "dsa_topk": ("stable_topk_per_row_out",),
+    "logp": ("deterministic_logp_tile_stats",),
+    "kda_conv": ("k31_kda_short_conv_fwd", "k31_kda_short_conv_decode"),
+    "kda_norm": ("rmsnorm_gated_forward",),
 }
+#: backends that run an ``rl_engine._C`` kernel (``golden`` / ``reference`` are PyTorch)
+EXTENSION_BACKENDS = ("cuda", "canonical")
 
 
 def check_extension(seams: dict[str, str]) -> dict[str, Any]:
@@ -64,7 +77,7 @@ def check_extension(seams: dict[str, str]) -> dict[str, Any]:
 
     missing = []
     for seam, backend in seams.items():
-        if backend == "cuda":
+        if backend in EXTENSION_BACKENDS:
             missing += [s for s in REQUIRED_SYMBOLS[seam] if not hasattr(_C, s)]
     if missing:
         raise RuntimeError(f"rl_engine._C ({ext['path']}) lacks {missing}; rebuild it")
@@ -96,11 +109,22 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         ledger = DispatchLedger(self.rlk_seams, device)
         for seam, backend in backends.items():
             # noop_control claims the strict IDs too (see SeamContext.path)
-            ledger.impl_ids[seam] = impl_id(seam, backend)
+            ledger.impl_ids[seam] = impl_id(seam, backend, str(self.rlk_backends["arith"]))
         capture = SeamCapture(
             os.environ.get(rollout_env.SGLANG_CAPTURE_DIR), rollout_env.capture_limit()
         )
         self.rlk_ctx = SeamContext(self.rlk_mode, backends, ledger, capture)
+        from . import contract_seams, kda_contract_seams
+
+        # AttnRes / DSA top-k / logp / KDA conv hook SGLang classes; they act for this
+        # model only
+        kda_contract_seams.check_backends(backends)
+        contract_seams.install_class_hooks()
+        kda_contract_seams.install_class_hooks()
+        contract_seams.activate(self.rlk_ctx)
+        if "dsa_topk" in backends:
+            # before the attention backend is built (it reads the switch at init)
+            contract_seams.unfuse_dsa_topk()
         self._rlk_readback_dir = contract.readback_dir()
         if self._rlk_readback_dir:
             os.makedirs(self._rlk_readback_dir, exist_ok=True)
@@ -126,6 +150,7 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
             self._rlk_install()
 
     def _rlk_install(self) -> None:
+        from . import contract_seams, kda_contract_seams
         from .seams import disable_kda_fast_paths, install_mlp_seams
 
         ctx = self.rlk_ctx
@@ -135,6 +160,31 @@ class KimiK31ForConditionalGeneration(_NativeKimiK31):
         if "kda" in self.rlk_seams:
             ctx.ledger.installed["kda"] = kda_layers
             ctx.ledger.per_forward["kda"] = kda_layers
+        if "kda_conv" in self.rlk_seams:
+            # one packed q/k/v conv per KDA layer (prefill or decode)
+            ctx.ledger.installed["kda_conv"] = kda_layers
+            ctx.ledger.per_forward["kda_conv"] = kda_layers
+        if "kda_norm" in self.rlk_seams:
+            norms = kda_contract_seams.install_kda_norm_seams(self, ctx)
+            if norms != kda_layers:
+                raise RuntimeError(
+                    f"strict Kimi-K3.1: {norms} KDA o_norm modules, {kda_layers} layers"
+                )
+            ctx.ledger.installed["kda_norm"] = norms
+            ctx.ledger.per_forward["kda_norm"] = norms
+        contract_seams.disable_fused_norm_paths(self)
+        if "rmsnorm" in self.rlk_seams:
+            # every bound norm runs once per forward
+            norms = contract_seams.install_rmsnorm_seams(self, ctx)
+            ctx.ledger.installed["rmsnorm"] = norms
+            ctx.ledger.per_forward["rmsnorm"] = norms
+        if "attn_res" in self.rlk_seams:
+            # two bank reads per layer plus the stack's output read, minus layer 0's
+            # attention read (nothing banked yet: its output norm alone)
+            stack = self.language_model.model
+            layers = int(stack.end_layer - stack.start_layer)
+            ctx.ledger.installed["attn_res"] = layers
+            ctx.ledger.per_forward["attn_res"] = 2 * layers
 
     # ------------------------------------------------------------------ forward
     def forward(self, input_ids, positions, forward_batch, *args, **kwargs):

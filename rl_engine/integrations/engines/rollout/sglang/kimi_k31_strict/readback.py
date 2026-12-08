@@ -35,6 +35,7 @@ def contract_record(
     capture recompute, not this record, rejects them.
     """
     seam_of = rollout_env.SEAM_OF_GROUP
+    arith = str(backends.get("arith", contract.DEFAULT_ARITH))
     ops: dict[str, dict[str, Any]] = {}
     fallbacks: list[str] = []
     for op in contract.OP_GROUPS:
@@ -49,7 +50,7 @@ def contract_record(
         ops[op] = {
             "requested": requested,
             "actual": sorted(by_backend),
-            "profile": contract.PROFILES.get((op, requested)) if seam else None,
+            "profile": contract.profile_id(op, requested, arith) if seam else None,
             "visits": sum(by_backend.values()),
             "visits_by_backend": by_backend,
         }
@@ -58,9 +59,12 @@ def contract_record(
     expected = [op for op in contract.OP_GROUPS if backends[op] != "native"]
     complete = all(ops[op]["visits"] > 0 for op in expected)
     overrides = [str(o) for o in backends.get("overrides", ())]  # type: ignore[union-attr]
-    unbound = [f"{op} (no SGLang seam yet)" for op in contract.OP_GROUPS if op not in seam_of] + [
-        f"{seam} ({why})" for seam, why in sorted(PENDING_SEAMS.items())
-    ]
+    unbound = (
+        [f"{op} (no SGLang seam yet)" for op in contract.OP_GROUPS if op not in seam_of]
+        + [f"{op} (native in this contract or overridden)" for op in contract.OP_GROUPS
+           if op in seam_of and backends[op] == "native"]
+        + [f"{seam} ({why})" for seam, why in sorted(PENDING_SEAMS.items())]
+    )  # fmt: skip
     shared_mode = "strict" if mode in ("strict", "noop_control") else mode
     return {
         "schema": SCHEMA,
@@ -70,7 +74,7 @@ def contract_record(
         "pid": os.getpid(),
         "mode": shared_mode,
         "sglang_mode": mode,
-        "arith": str(backends.get("arith", contract.DEFAULT_ARITH)),
+        "arith": arith,
         "ops": ops,
         "bound": expected,
         "unbound": unbound,
