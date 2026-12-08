@@ -11,17 +11,20 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import _det_gemm_fp32_kernel
-from rl_engine.reference.mhc.qwen4_hc import HIDDEN, STREAMS, WIDTH
+from rl_engine.reference.mhc.qwen4_hc import HIDDEN, STREAMS, WIDTH, write_back_vjp
+
+_EPILOGUE_TILE = 512
 
 
 def _matmul(a, b):
     m, k = a.shape
     n = b.shape[1]
     out = a.new_empty((m, n))
+    block_m = 32
     block_n = 64 if n == WIDTH else 32
     # Launch the existing FP32 accumulator kernel with BF16 tensor-core inputs.
     # The K tile and accumulation order are fixed for all batch sizes.
-    _det_gemm_fp32_kernel[(triton.cdiv(m, 32), triton.cdiv(n, block_n))](
+    _det_gemm_fp32_kernel[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         a,
         b,
         out,
@@ -31,7 +34,7 @@ def _matmul(a, b):
         *a.stride(),
         *b.stride(),
         *out.stride(),
-        BLOCK_M=32,
+        BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=64,
         PROMOTE_INPUTS=False,
@@ -70,10 +73,10 @@ def _mix_forward(
     x_col,
     g_row,
     g_col,
-    H: tl.constexpr,
-    HC: tl.constexpr,
-    BLOCK: tl.constexpr,
-    launch_pdl: tl.constexpr,
+    H: tl.constexpr = HIDDEN,
+    HC: tl.constexpr = STREAMS,
+    BLOCK: tl.constexpr = _EPILOGUE_TILE,
+    launch_pdl: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -103,13 +106,14 @@ def _mix_backward(
     g_col,
     dy_row,
     dy_col,
-    H: tl.constexpr,
-    HC: tl.constexpr,
-    BLOCK: tl.constexpr,
+    H: tl.constexpr = HIDDEN,
+    HC: tl.constexpr = STREAMS,
+    BLOCK: tl.constexpr = _EPILOGUE_TILE,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    grad = tl.load(dy + row * dy_row + (col % H) * dy_col).to(tl.float32) / HC
+    dy_offset = row * dy_row + (col % H).to(tl.int64) * dy_col
+    grad = tl.load(dy + dy_offset).to(tl.float32) / HC
     gate = tl.sigmoid(tl.load(logits + row * g_row + col * g_col).to(tl.float32))
     offset = row * (H * HC) + col
     if dx is not None:
@@ -124,15 +128,12 @@ class _GateMix(torch.autograd.Function):
     def forward(ctx, x, logits, launch_pdl):
         ctx.save_for_backward(x, logits)
         out = x.new_empty((x.shape[0], HIDDEN))
-        _mix_forward[(x.shape[0], HIDDEN // 512)](
+        _mix_forward[(x.shape[0], HIDDEN // _EPILOGUE_TILE)](
             x,
             logits,
             out,
             *x.stride(),
             *logits.stride(),
-            H=HIDDEN,
-            HC=STREAMS,
-            BLOCK=512,
             launch_pdl=launch_pdl,
         )
         return out
@@ -143,7 +144,7 @@ class _GateMix(torch.autograd.Function):
         x, logits = ctx.saved_tensors
         dx = x.new_empty(x.shape) if ctx.needs_input_grad[0] else None
         d_logits = logits.new_empty(logits.shape) if ctx.needs_input_grad[1] else None
-        _mix_backward[(x.shape[0], x.shape[1] // 512)](
+        _mix_backward[(x.shape[0], x.shape[1] // _EPILOGUE_TILE)](
             x,
             logits,
             grad,
@@ -152,9 +153,6 @@ class _GateMix(torch.autograd.Function):
             *x.stride(),
             *logits.stride(),
             *grad.stride(),
-            H=HIDDEN,
-            HC=STREAMS,
-            BLOCK=512,
         )
         return dx, d_logits, None
 
@@ -175,10 +173,10 @@ def _write_back(
     b_col,
     i_row,
     i_col,
-    H: tl.constexpr,
-    HC: tl.constexpr,
-    BLOCK: tl.constexpr,
-    launch_pdl: tl.constexpr,
+    H: tl.constexpr = HIDDEN,
+    HC: tl.constexpr = STREAMS,
+    BLOCK: tl.constexpr = _EPILOGUE_TILE,
+    launch_pdl: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -204,7 +202,7 @@ class _WriteBack(torch.autograd.Function):
     def forward(ctx, residual, block, injection, launch_pdl):
         ctx.save_for_backward(block, injection)
         out = residual.new_empty(residual.shape)
-        _write_back[(residual.shape[0], HIDDEN // 512)](
+        _write_back[(residual.shape[0], HIDDEN // _EPILOGUE_TILE)](
             residual,
             block,
             injection,
@@ -212,9 +210,6 @@ class _WriteBack(torch.autograd.Function):
             *residual.stride(),
             *block.stride(),
             *((0, 0) if injection is None else injection.stride()),
-            H=HIDDEN,
-            HC=STREAMS,
-            BLOCK=512,
             launch_pdl=launch_pdl,
         )
         return out
@@ -223,18 +218,8 @@ class _WriteBack(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         block, injection = ctx.saved_tensors
-        d_residual = grad if ctx.needs_input_grad[0] else None
-        d_block = d_injection = None
-        if ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
-            dy = grad.unflatten(1, (STREAMS, HIDDEN)).float()
-            gate = None if injection is None else (injection.float() / STREAMS).sigmoid()
-            if ctx.needs_input_grad[1]:
-                scaled = dy if gate is None else dy * (2 * gate)[..., None]
-                d_block = scaled.sum(dim=1).to(grad.dtype)
-            if ctx.needs_input_grad[2]:
-                weighted = (dy * block.float()[:, None, :]).sum(dim=-1)
-                d_injection = (weighted * (2 / STREAMS) * gate * (1 - gate)).to(grad.dtype)
-        return d_residual, d_block, d_injection, None
+        grads = write_back_vjp(grad, block, injection, needs_input_grad=ctx.needs_input_grad[:3])
+        return (*grads, None)
 
 
 def write_back_cuda(residual, block, injection, *, launch_pdl=False):

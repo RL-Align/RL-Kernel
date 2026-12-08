@@ -31,6 +31,12 @@ on CPU. CUDA (SM80+) reuses RL-Kernel's fixed K-order
 Triton GEMM and fuses the gate mix and write-back. CUDA supports first-order
 gradients. The PDL flag enables programmatic dependent launch on the forward
 gate and write-back kernels on NVIDIA SM90 and newer.
+
+Standalone write-back receives a BF16 residual gradient through PyTorch autograd.
+A fused combine and normalization can pass its accumulated FP32 residual gradient
+of shape `[T, 8192]` directly to `write_back_vjp` in the reference module. The VJP
+casts the resulting gradients to the BF16 operand dtype after the reductions.
+
 This profile uses the generic vLLM cast points. Transformers eager and
 specialized inference kernels can have different intermediate rounding.
 

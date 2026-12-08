@@ -14,19 +14,21 @@ from rl_engine.reference.mhc import qwen4_hc as reference
 from rl_engine.reference.mhc.qwen4_hc import HIDDEN, RANK, STREAMS, WIDTH
 
 
-def _check_inputs(first: Tensor, *others: Tensor, launch_pdl: bool) -> None:
-    for x in (first, *others):
+def _check_inputs(first: Tensor, second: Tensor, third: Tensor | None, *, launch_pdl: bool) -> None:
+    device = first.device
+    tensors = (first, second) if third is None else (first, second, third)
+    for x in tensors:
         if (
             x.ndim != 2
             or x.layout != torch.strided
             or x.dtype != torch.bfloat16
-            or x.device != first.device
+            or x.device != device
         ):
             raise ValueError("Qwen4 HC requires BF16 strided matrices on one device")
-    if first.device.type == "cpu":
+    if device.type == "cpu":
         sm = 0
-    elif first.is_cuda and torch.version.hip is None:
-        sm = torch.cuda.get_device_capability(first.device)[0]
+    elif device.type == "cuda" and torch.version.hip is None:
+        sm = torch.cuda.get_device_capability(device)[0]
         if sm < 8:
             raise ValueError("Qwen4 HC CUDA requires NVIDIA SM80 or newer")
     else:
@@ -38,7 +40,7 @@ def _check_inputs(first: Tensor, *others: Tensor, launch_pdl: bool) -> None:
     # The inherited Triton GEMM addresses an operand relative to its data pointer.
     if any(
         max(x.numel(), (x.shape[0] - 1) * x.stride(0) + (x.shape[1] - 1) * x.stride(1)) >= 2**31
-        for x in (first, *others)
+        for x in tensors
         if x.numel()
     ):
         raise ValueError("Qwen4 HC operand exceeds the CUDA GEMM index range")
@@ -63,17 +65,19 @@ def qwen4_hc_lowrank_mix(
     ):
         raise ValueError("Invalid Qwen4 HC residual or projection shape")
     if normalized.device.type == "cpu" or not normalized.numel():
-        return reference.lowrank_mix(normalized, down_weight, up_weight)
+        with torch.autocast(normalized.device.type, enabled=False):
+            return reference.lowrank_mix(normalized, down_weight, up_weight)
 
     from rl_engine.backends.cuda.mhc.qwen4_hc import gate_mix_cuda, linear_cuda
 
-    return reference.lowrank_mix(
-        normalized,
-        down_weight,
-        up_weight,
-        linear=linear_cuda,
-        gate_mix=partial(gate_mix_cuda, launch_pdl=launch_pdl),
-    )
+    with torch.cuda.device(normalized.device):
+        return reference.lowrank_mix(
+            normalized,
+            down_weight,
+            up_weight,
+            linear=linear_cuda,
+            gate_mix=partial(gate_mix_cuda, launch_pdl=launch_pdl),
+        )
 
 
 def qwen4_hc_write_back(
@@ -84,14 +88,9 @@ def qwen4_hc_write_back(
     launch_pdl: bool = False,
 ) -> Tensor:
     """Add a gated sublayer output to each of the four residual streams."""
-    _check_inputs(
-        residual,
-        block_output,
-        *(() if injection_logits is None else (injection_logits,)),
-        launch_pdl=launch_pdl,
-    )
+    _check_inputs(residual, block_output, injection_logits, launch_pdl=launch_pdl)
     tokens = residual.shape[0]
-    if residual.shape != (tokens, WIDTH) or block_output.shape != (tokens, HIDDEN):
+    if residual.shape[1] != WIDTH or block_output.shape != (tokens, HIDDEN):
         raise ValueError("Invalid Qwen4 HC residual or sublayer output shape")
 
     if injection_logits is not None and injection_logits.shape != (tokens, STREAMS):
@@ -99,6 +98,7 @@ def qwen4_hc_write_back(
     if residual.is_cuda and tokens:
         from rl_engine.backends.cuda.mhc.qwen4_hc import write_back_cuda
 
-        return write_back_cuda(residual, block_output, injection_logits, launch_pdl=launch_pdl)
+        with torch.cuda.device(residual.device):
+            return write_back_cuda(residual, block_output, injection_logits, launch_pdl=launch_pdl)
 
     return reference.write_back(residual, block_output, injection_logits)
