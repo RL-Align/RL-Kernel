@@ -157,7 +157,7 @@ def checksum_chart(runs: list[dict], path: Path) -> None:
     rows = [f"{r['panel']} - {LABEL[r['series']]}" for r in runs]
     width = max(len(r["report"]["steps"]) for r in runs)
     fig, (ax, bx) = plt.subplots(
-        2, 1, figsize=(max(7.0, 0.55 * width + 4.5), 0.42 * len(rows) + 4.2),
+        2, 1, figsize=(max(10.5, 0.55 * width + 4.5), 0.42 * len(rows) + 4.2),
         gridspec_kw={"height_ratios": [0.42 * len(rows) + 0.6, 2.4]},
     )  # fmt: skip
     for y, r in enumerate(runs):
