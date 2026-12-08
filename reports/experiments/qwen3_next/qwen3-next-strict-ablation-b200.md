@@ -19,7 +19,8 @@ Each job first passed the TP4 chain (`preflight` → `layers` → `l2`) at its o
 | Measurement | Commit | Notes |
 |---|---|---|
 | L2 matrix, rows A1–A11 | `a45d6390` | one chain, then every row on that run's L2 matrix and frozen inputs |
-| GSM8K drift and timing | `87df63a9` | Between this commit and `a45d6390` the changes are a one-GPU test, the L2 validator, and the A4/A4b rollout reset (see A4). None of them is on the bench's code path, except that reset, which only matters when vLLM schedules a one-token first chunk. |
+| GSM8K drift, rollout and training timing | `87df63a9` | Between this commit and `a45d6390` the changes are a one-GPU test, the L2 validator, and the A4/A4b rollout reset (see A4). None of them is on the bench's code path, except that reset, which only matters when vLLM schedules a one-token first chunk. |
+| Replay (forward-only) timing | `257cc2e2` | its own chain to l2, then A0 and every row on the same node |
 
 ```bash
 python tools/validation/models/qwen3_next/qwen3_next_run.py --stage all --until l2 --checkpoint <ckpt> ...
@@ -49,27 +50,27 @@ python benchmarks/models/qwen3_next/plot_qwen3_next_ablation.py --out <dir> --ab
 
 ## Results
 
-| Row | L2 cells raw-bit equal | First drift (L2 matrix) | GSM8K tokens bitwise | GSM8K mean / p99 / max \|Δ logprob\| | GSM8K KL (k3) | Long rollout b64 | Training fwd+bwd |
-|---|---:|---|---:|---|---:|---:|---:|
-| A0 | 16/16 (chain) | – | 100% | 0 / 0 / 0 | 0 | 233 s | 540 s |
-| A1 | 16/16 | none | 100% | 0 / 0 / 0 | 0 | 1.00× | 0.97× |
-| A2 | 0/16 | L0 GDN mixer | 63.8% | 0.0088 / 0.171 / 0.95 | 6.3e-4 | 0.89× | 0.98× |
-| A3 | 0/16 | L0 GDN mixer | 62.7% | 0.0102 / 0.194 / 1.04 | 8.7e-4 | 0.97× | 0.99× |
-| A4 | 0/16 | L0 GDN mixer | 62.6% | 0.0100 / 0.189 / 0.74 | 8.2e-4 | 0.80× | **0.04×** |
-| A4b | 0/16 | L0 GDN mixer | 62.6% | 0.0102 / 0.194 / 0.86 | 8.4e-4 | 0.94× | 0.73× |
-| A5 | 0/16 | L0 MoE (mlp) | not measured | – | – | 0.95× | 0.98× |
-| A6 | **16/16** | none | **100%** | 0 / 0 / 0 | 0 | 0.99× | 0.85×\* |
-| A7 | 0/16 | L3 full-attention mixer | 62.9% | 0.0096 / 0.189 / 0.86 | 7.6e-4 | **0.50×** | 0.87×\* |
-| A8a | 0/16 | L0 post-attention norm | 91.1% | 0.0023 / 0.083 / 0.62 | 1.3e-4 | 1.00× | 0.87×\* |
-| A8b | 0/16 | L0 GDN mixer (gated norm) | 62.6% | 0.0095 / 0.180 / 0.74 | 7.3e-4 | 1.02× | 0.88×\* |
-| A9 | 0/16 | logprob only | 81.9% | 2e-8 / 2e-7 / 1e-6 | < 1e-7 | 0.99× | 0.98× |
-| A10 | 0/16 | L3 full-attention mixer | 62.6% | 0.0100 / 0.190 / 1.21 | 8.4e-4 | 1.01× | 0.87×\* |
-| A11 | 0/16 | L0 GDN mixer | 50.6% | 0.0096 / 0.183 / 1.15 | 7.6e-4 | **0.22×** | **0.01×** |
+| Row | L2 cells raw-bit equal | First drift (L2 matrix) | GSM8K tokens bitwise | GSM8K mean / p99 / max \|Δ logprob\| | GSM8K KL (k3) | Long rollout b64 | Replay fwd b16 | Training fwd+bwd |
+|---|---:|---|---:|---|---:|---:|---:|---:|
+| A0 | 16/16 (chain) | – | 100% | 0 / 0 / 0 | 0 | 233 s | 1.19 s | 540 s |
+| A1 | 16/16 | none | 100% | 0 / 0 / 0 | 0 | 1.00× | 0.98× | 0.97× |
+| A2 | 0/16 | L0 GDN mixer | 63.8% | 0.0088 / 0.171 / 0.95 | 6.3e-4 | 0.89× | 0.94× | 0.98× |
+| A3 | 0/16 | L0 GDN mixer | 62.7% | 0.0102 / 0.194 / 1.04 | 8.7e-4 | 0.97× | 0.98× | 0.99× |
+| A4 | 0/16 | L0 GDN mixer | 62.6% | 0.0100 / 0.189 / 0.74 | 8.2e-4 | 0.80× | 0.88× | **0.04×** |
+| A4b | 0/16 | L0 GDN mixer | 62.6% | 0.0102 / 0.194 / 0.86 | 8.4e-4 | 0.94× | 0.96× | 0.73× |
+| A5 | 0/16 | L0 MoE (mlp) | 62.9% | 0.0095 / 0.182 / 1.15 | 7.1e-4 | 0.95× | 0.97× | 0.98× |
+| A6 | **16/16** | none | **100%** | 0 / 0 / 0 | 0 | 0.99× | 1.04× | 0.85×\* |
+| A7 | 0/16 | L3 full-attention mixer | 62.9% | 0.0096 / 0.189 / 0.86 | 7.6e-4 | **0.50×** | **0.61×** | 0.87×\* |
+| A8a | 0/16 | L0 post-attention norm | 91.1% | 0.0023 / 0.083 / 0.62 | 1.3e-4 | 1.00× | 1.05× | 0.87×\* |
+| A8b | 0/16 | L0 GDN mixer (gated norm) | 62.6% | 0.0095 / 0.180 / 0.74 | 7.3e-4 | 1.02× | 0.97× | 0.88×\* |
+| A9 | 0/16 | logprob only | 81.9% | 2e-8 / 2e-7 / 1e-6 | < 1e-7 | 0.99× | 0.97× | 0.98× |
+| A10 | 0/16 | L3 full-attention mixer | 62.6% | 0.0100 / 0.190 / 1.21 | 8.4e-4 | 1.01× | 0.93× | 0.87×\* |
+| A11 | 0/16 | L0 GDN mixer | 50.6% | 0.0096 / 0.183 / 1.15 | 7.6e-4 | **0.22×** | **0.42×** | **0.01×** |
 
 - **L2 matrix:** 16 cells (prompts 8 / 64 / 256 / 1024 × batch 1 / 4 × full / chunked prefill), 16 teacher-forced tokens each. A row is raw-bit equal when tokens, full logits, logprobs and every layer's state match between the two independent processes. "First drift" is the earliest layer and sub-node that differs on any cell.
 - **GSM8K:** 64 questions. A0 sampled one response each (temperature 1, 20,604 response tokens), and every row scores those same frozen tokens on both sides.
-- **Times:** each timing job runs its own A0 on the same node, and every ratio is against that A0. Long rollout is prompt 512, batch 64, 512 new tokens. Training is one forward + backward at batch 4, prompt 512 + response 512.
-- **\* One timing job's A0 was slow.** Training is a single step per row, and that job's A0 step took 605 s, against 540 s and 536 s for the A0 of the other two timing jobs. Its rows (A6, A7, A8a, A8b, A10) are 0.96–0.99× of those two. Training differences under about 5% are within noise.
+- **Times:** each timing job runs its own A0 on the same node, and every ratio is against that A0. Long rollout is prompt 512, batch 64, 512 new tokens. Replay is one forward of the replay actor at batch 16, prompt 512 + response 512 (a separate job, with its own A0). Training is one forward + backward at batch 4, prompt 512 + response 512.
+- **\* One timing job's A0 was slow.** Training is a single step per row, and that job's A0 step took 605 s, against 540 s and 536 s for the A0 of the other two timing jobs. Its rows (A6, A7, A8a, A8b, A10) are 0.96–0.99× of those two. Training differences under about 5% are within noise. Replay is one measurement per shape of about 1 s, so replay differences under about 6% are within noise too (A0 vs A1, which run the same kernels, differ by 2%).
 
 ### What the rows show
 
@@ -80,6 +81,7 @@ python benchmarks/models/qwen3_next/plot_qwen3_next_ablation.py --out <dir> --ab
 5. **The cost is concentrated in two components:**
    - **Training, GDN core.** A4 takes forward+backward from 540 s to 21.7 s (25×). The convolution alone (A4b) takes it to 393 s. Every other row is within noise. All components stock (A11): 4.5 s.
    - **Rollout, attention core.** A7 halves the long rollout (230 s → 115 s in its job). The GDN core (A4) saves 20%, dense GEMM (A2) 11%. All components stock (A11): 50 s, 4.6× faster. At batch 1, dense GEMM, GDN core and routing each save 20–30%.
+   - **Replay forward, attention core.** A7 takes the replay forward to 0.61× of A0, the GDN core (A4) to 0.88×; every other row is within noise. All components stock (A11): 0.42×. The replay forward is about 1.2 s at batch 16, small next to the 540 s training step, whose cost is almost all in the GDN backward.
 
 So matching bit for bit needs every strict component except the MoE expert GEMM. Each of those components also produces about the full drift on its own, so none of them can be dropped for most of the match. The time goes into the GDN core in training and the attention core in rollout, so those are the components to make faster.
 
@@ -88,10 +90,8 @@ So matching bit for bit needs every strict component except the MoE expert GEMM.
 - **A4:** vLLM chose its FlashInfer GDN prefill kernel and its Triton GDN decode path. For decode, vLLM's log says its fused CUDA kernel does not apply to this configuration. vLLM's core reads and writes the layer cache itself, and it treats a one-token first chunk as a decode that keeps the slot's previous state. The strict exact-prefill scheduler makes such chunks in every chunked L2 cell, so A4/A4b now zero those slots in the cache, as the strict path does on its copy (`a45d6390`). Without that reset, the chunked cells were wrong (relative L2 of logits 0.7–0.9 against A0). The GSM8K and timing runs use vLLM's own scheduler, and their A4 drift matches the other rows (max 0.74).
 - **A4b:** the rollout side is bitwise equal to A0. vLLM's convolution reproduces the strict one exactly, so all of A4b's drift comes from FLA's convolution on the replay side.
 - **A3:** the replay side is bitwise invariant to batch size and chunking in only 8 of 16 cells. NCCL's all-reduce algorithm depends on the message size.
-- **A5:** the GSM8K replay was lost to a preemption: the resumed attempt found the previous attempt's rank directory (fixed in `cd61e17a1`). Its L2 row and timings are complete.
+- **A5:** the first GSM8K replay was lost to a preemption: the resumed attempt found the previous attempt's rank directory (fixed in `cd61e17a1`). It was rerun at `87df63a9` on the same frozen tokens: 62.9% of tokens bitwise, like the other drifting rows.
 
 ## Not measured
 
-- **Replay (forward-only) timing:** the bench built two Megatron actors in one process, and the second build failed in every row (fixed in `94c40aabe`).
-- **A5 GSM8K replay:** see above.
 - **Training on H100:** the strict TP4 actor needs about 120 GB per GPU.
