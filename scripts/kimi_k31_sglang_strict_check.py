@@ -509,14 +509,27 @@ SERIES = (
 )
 
 
+def _gen_in_window(row: dict, prompt_len: int, prefill_limit: int) -> dict:
+    """Decode steps whose query sees as many keys as the last kept prefill position."""
+    # prefill position j attends j + 2 keys and the window keeps j < prefill_limit; decode
+    # step s of a prompt of length L attends L + s keys
+    n = max(0, prefill_limit + 2 - prompt_len)
+    return {"tokens": row["tokens"][:n], "logprobs": row["logprobs"][:n]}
+
+
 def compare_runs(x: dict, y: dict, prefill_limit: int | None = None) -> dict:
-    """Series by series; ``prefill_limit`` keeps the first N scored positions per prompt."""
+    """Series by series; ``prefill_limit`` keeps the first N scored positions per prompt
+    and the decode steps that see no more keys than those positions."""
     out = {}
     for k in SERIES:
         if k in x and k in y:
             u, v = x[k], y[k]
             if prefill_limit is not None and k.startswith("prefill"):
                 u, v = [r[:prefill_limit] for r in u], [r[:prefill_limit] for r in v]
+            elif prefill_limit is not None and k.startswith("gen"):
+                lens = x["prompt_lens"]
+                u = [_gen_in_window(r, n, prefill_limit) for r, n in zip(u, lens, strict=True)]
+                v = [_gen_in_window(r, n, prefill_limit) for r, n in zip(v, lens, strict=True)]
             out[k] = compare_lists(u, v)
     return out
 

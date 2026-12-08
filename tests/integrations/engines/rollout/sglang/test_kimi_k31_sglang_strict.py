@@ -367,6 +367,33 @@ def test_probe_compare_lists_counts_bits_and_tokens():
     assert out["bit_mismatch"] == 2 and out["values"] == 5
 
 
+def test_probe_window_drops_decode_steps_past_the_topk_window():
+    probe = _probe_module()
+    # window 4: prefill positions 0..3 (at most 5 keys); decode step s of a prompt of
+    # length L sees L + s keys, so a 3-token prompt keeps steps 0..2 and a 6-token none
+    run = {
+        "prompt_lens": [3, 6],
+        "prefill_solo": [[-1.0, -2.0], [-1.0, -2.0, -3.0, -4.0, -5.0]],
+        "gen_solo": [
+            {"tokens": [1, 2, 3, 4], "logprobs": [-1.0, -2.0, -3.0, -4.0]},
+            {"tokens": [5, 6], "logprobs": [-1.0, -2.0]},
+        ],
+    }
+    other = {
+        "prompt_lens": [3, 6],
+        "prefill_solo": [[-1.0, -2.0], [-1.0, -2.0, -3.0, -4.0, -9.0]],
+        "gen_solo": [
+            {"tokens": [1, 2, 3, 4], "logprobs": [-1.0, -2.0, -3.0, -9.0]},
+            {"tokens": [5, 6], "logprobs": [-9.0, -2.0]},
+        ],
+    }
+    windowed = probe.compare_runs(run, other, 4)
+    assert windowed["prefill_solo"]["bit_mismatch"] == 0 and windowed["prefill_solo"]["values"] == 6
+    assert windowed["gen_solo"]["bit_mismatch"] == 0 and windowed["gen_solo"]["values"] == 3
+    full = probe.compare_runs(run, other)
+    assert full["prefill_solo"]["bit_mismatch"] == 1 and full["gen_solo"]["bit_mismatch"] == 2
+
+
 def test_probe_bitwise_eq_tells_signed_zero_apart():
     probe = _probe_module()
     assert probe._eq(torch.tensor([0.0]), torch.tensor([-0.0])) == 1
