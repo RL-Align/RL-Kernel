@@ -71,7 +71,7 @@ Ablations (`[12288, 7168]` unless named; B rows: backend baseline; A rows: one f
 | A3_tree_route_change_b_proj | 70.47% / 100.0% / 30848 |
 | A4_control_tree_split_k | 0.00% / 0.0% / 0 |
 
-Performance (median of CUDA events, cold L2). Copy 1107 GB/s, read 1150 GB/s, measured dense BF16 230 TFLOP/s. ms (TFLOP/s); `-`: scalar route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.
+Performance (median of CUDA events, cold L2). Copy 1107 GB/s, read 1150 GB/s, BF16 roof 248 TFLOP/s (max of an 8192^3 GEMM, 230, and the best cell). ms (TFLOP/s); `-`: scalar route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.
 
 | shape | M | tree route | native cuBLAS (F.linear) | det-gemm-tree (SM90 / scalar) |
 |---|---|---|---|---|

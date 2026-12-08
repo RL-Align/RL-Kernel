@@ -293,11 +293,13 @@ def kimi_k31_dense_projection_contract(config: Mapping) -> K31DenseProjectionCon
             for k in ("dtype", "torch_dtype")
             if src.get(k) is not None
         ),
-        "bfloat16",
+        None,
     )
+    if dtype is None:
+        raise ValueError("the config must pin dtype (no dtype / torch_dtype found)")
     if dtype not in ("bfloat16", "torch.bfloat16"):
         raise ValueError(f"only bfloat16 checkpoints are qualified, got {dtype}")
-    if int(tc.get("moe_layer_freq", 1)) != 1:
+    if _int(tc, "moe_layer_freq") != 1:
         raise ValueError("moe_layer_freq != 1 is unqualified")
 
     hidden = _int(tc, "hidden_size")
@@ -305,13 +307,21 @@ def kimi_k31_dense_projection_contract(config: Mapping) -> K31DenseProjectionCon
     vocab = _int(tc, "vocab_size")
     la = tc.get("linear_attn_config") or {}
     dsa = tc.get("dsa_config") or {}
+    for key, block in (("linear_attn_config", la), ("dsa_config", dsa)):
+        if not isinstance(block, Mapping):
+            raise ValueError(f"config.{key} must be a mapping, got {type(block).__name__}")
     kda_layers = _one_based("kda_layers", la.get("kda_layers"), layers)
     mla_layers = _one_based(
         "full_attn_layers", la.get("full_attn_layers") or dsa.get("dsa_layers"), layers
     )
+    for name, idx in (("kda_layers", kda_layers), ("full_attn_layers", mla_layers)):
+        if len(set(idx)) != len(idx):
+            raise ValueError(f"{name} repeats a layer")
     if set(kda_layers) & set(mla_layers) or len(kda_layers) + len(mla_layers) != layers:
         raise ValueError("kda_layers and full_attn_layers must partition the decoder layers")
-    first_moe = int(tc.get("first_k_dense_replace", 0))
+    first_moe = _int(tc, "first_k_dense_replace")
+    if not 0 <= first_moe <= layers:
+        raise ValueError(f"first_k_dense_replace={first_moe} outside [0, {layers}]")
     dense_layers = tuple(range(first_moe))
     moe_layers = tuple(range(first_moe, layers))
 

@@ -140,6 +140,23 @@ def test_excluded_projections_fail_closed():
             {"linear_attn_config": {"num_heads": 96, "head_dim": 128, "kda_layers": _KDA[:-1]}},
             "partition",
         ),
+        ({"dtype": _DROP}, "must pin dtype"),
+        ({"first_k_dense_replace": _DROP}, "first_k_dense_replace"),
+        ({"first_k_dense_replace": 94}, "first_k_dense_replace"),
+        ({"moe_layer_freq": _DROP}, "moe_layer_freq"),
+        ({"linear_attn_config": [4, 8]}, "linear_attn_config must be a mapping"),
+        (
+            # a repeated layer keeps the lengths adding up to 93 while layer 93 is uncovered
+            {
+                "linear_attn_config": {
+                    "num_heads": 96,
+                    "head_dim": 128,
+                    "kda_layers": _KDA[:-1] + [_KDA[0]],
+                    "full_attn_layers": _FULL[:-1] + [_KDA[-1]],
+                }
+            },
+            "repeats a layer",
+        ),
     ],
 )
 def test_unqualified_configs_fail_closed(overrides, match):

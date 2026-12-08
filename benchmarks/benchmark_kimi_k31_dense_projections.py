@@ -40,7 +40,7 @@ DEV = "cuda"
 ROWS = 1024
 DECODE_ROWS = 48  # rows recomputed one at a time
 M_SWEEP = (1, 16, 128, 1024, 4096)
-SLOW_ITERS, SLOW_WARMUP = 5, 2  # timed samples / warm-up calls for scalar-route cells
+SLOW_ITERS = 3  # timed samples for scalar-route cells (20 elsewhere); one warm-up call everywhere
 COLORS = {"native": "#d1495b", "tree": "#00798c", "nosplitk": "#edae49"}
 LABELS = {
     "native": "native cuBLAS (F.linear)",
@@ -156,6 +156,19 @@ def read_bandwidth_gbs(nbytes=1 << 30):
     src = torch.randn(nbytes // 2, device=DEV).to(torch.bfloat16)
     ms = bench_ms(lambda: torch.amax(src), iters=10)
     return nbytes / (ms * 1e-3) / 1e9
+
+
+def bf16_roof_tflops(perf) -> float:
+    """Compute roof: the calibration GEMM or the best measured cell, whichever is higher.
+
+    A single square GEMM does not always reach the clock/tile sweet spot some K3.1 shapes hit,
+    so a roof taken from it alone can sit below measured points.
+    """
+    best = max(
+        (r[f"{a}_tflops"] for r in perf["rows"] for a in COLORS if f"{a}_tflops" in r),
+        default=0.0,
+    )
+    return max(perf["bf16_tflops"], best)
 
 
 def bf16_tflops(n=8192):
@@ -274,7 +287,12 @@ def run_ablations(rows):
             os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = prev
     res["A4_control_tree_split_k"] = diff_stats(split, serial)
     if nosplitk_ready():
-        # A5: plain cuBLASLt on kda.b_proj, decode vs prefill (what NOSPLITK_PAD_OUT fixes).
+        # A5: the nosplitk GEMM without the NOSPLITK_PAD_OUT padding on kda.b_proj, decode vs
+        # prefill. The nosplitk arm *is* torch.mm under the cuBLASLt startup contract; configure
+        # that contract here explicitly so the row does not depend on an earlier nosplitk call.
+        from rl_engine.backends.cuda.gemm.det_gemm import _configure_cublaslt_nosplitk
+
+        _configure_cublaslt_nosplitk(x)
         plain = torch.cat([torch.mm(x[i : i + 1], b.t()) for i in range(DECODE_ROWS)])
         res["A5_nosplitk_unpadded_b_proj_decode"] = diff_stats(
             plain, torch.mm(x, b.t())[:DECODE_ROWS]
@@ -312,7 +330,8 @@ def run_perf(quick):
                     continue  # the scalar kernel is orders of magnitude slower
                 # Scalar-route cells take 0.4-29 ms per call: fewer samples, recorded per cell
                 # and marked in the summary, so those cells are not read as the 20-sample ones.
-                iters, warmup = (SLOW_ITERS, SLOW_WARMUP) if slow else (20, 3)
+                # (These are the counts the committed perf.json was measured with.)
+                iters, warmup = (SLOW_ITERS if slow else 20), 1
                 ms = bench_ms(lambda a=arm, x=x, w=w: run(a, x, w), iters=iters, warmup=warmup)
                 row[f"{arm}_ms"] = ms
                 row[f"{arm}_iters"] = [warmup, iters]
@@ -398,7 +417,8 @@ def write_summary(abl, perf, path):
             "",
             f"Performance (median of CUDA events, cold L2). Copy {perf['copy_gbs']:.0f} GB/s, "
             f"read {perf.get('read_gbs', 0):.0f} GB/s, "
-            f"measured dense BF16 {perf['bf16_tflops']:.0f} TFLOP/s. ms (TFLOP/s); `-`: scalar "
+            f"BF16 roof {bf16_roof_tflops(perf):.0f} TFLOP/s (max of an 8192^3 GEMM, "
+            f"{perf['bf16_tflops']:.0f}, and the best cell). ms (TFLOP/s); `-`: scalar "
             "route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and "
             "samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with "
             "fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.",
@@ -520,7 +540,7 @@ def plot_perf(perf, path, plt):
             if pts:
                 ms_, tf_ = [p[0] for p in pts], [p[1] for p in pts]
                 ax.plot(ms_, tf_, "o-", ms=3, color=COLORS[arm], label=LABELS[arm])
-        ax.axhline(perf["bf16_tflops"], color="gray", ls=":", lw=1)
+        ax.axhline(bf16_roof_tflops(perf), color="gray", ls=":", lw=1)
         ax.set_xscale("log")
         ax.set_yscale("log")
         ax.set_title(f"{s} ({rows[0]['family']}, {rows[0]['routes']['fwd']})", fontsize=7)
@@ -532,7 +552,7 @@ def plot_perf(perf, path, plt):
     fig.supylabel("forward TFLOP/s")
     fig.suptitle(
         f"K3.1 dense projections forward throughput ({perf['device']}); dotted: measured dense "
-        f"BF16 peak {perf['bf16_tflops']:.0f} TFLOP/s",
+        f"BF16 roof {bf16_roof_tflops(perf):.0f} TFLOP/s",
         fontsize=10,
     )
     fig.tight_layout()
@@ -543,7 +563,7 @@ def plot_perf(perf, path, plt):
 def plot_roofline(perf, path, plt):
     mem_gbs = max(perf["copy_gbs"], perf.get("read_gbs", 0.0))
     bw = mem_gbs * 1e9
-    peak = perf["bf16_tflops"] * 1e12
+    peak = bf16_roof_tflops(perf) * 1e12
     fig, ax = plt.subplots(figsize=(9, 5.5))
     knee = peak / bw
     ax.plot([0.3, knee, 1e4], [bw * 0.3, peak, peak], "k--", lw=1)
@@ -567,7 +587,8 @@ def plot_roofline(perf, path, plt):
     ax.grid(True, which="both", alpha=0.3)
     ax.set_title(
         f"K3.1 dense projections roofline ({perf['device']})\nroofs: memory {mem_gbs:.0f} GB/s "
-        f"(max of copy and read), dense BF16 {perf['bf16_tflops']:.0f} TFLOP/s",
+        f"(max of copy and read), BF16 {bf16_roof_tflops(perf):.0f} TFLOP/s "
+        "(max of calibration GEMM and best cell)",
         fontsize=10,
     )
     fig.tight_layout()

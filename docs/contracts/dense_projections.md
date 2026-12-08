@@ -194,7 +194,8 @@ On H200 the benchmark adds A5 (plain cuBLASLt `b_proj`, decode vs prefill: the d
 ![consistency](../assets/validation/kimi-k31-dense-projections/dense-projections-consistency.png)
 
 Performance (forward, median of CUDA events with a cold L2; read bandwidth 1150 GB/s, copy
-1108 GB/s, measured dense BF16 232 TFLOP/s), ms, after both kernel changes. Cells are the
+1108 GB/s; BF16 roof 248 TFLOP/s, the higher of an 8192^3 calibration GEMM (230) and the best
+measured cell), ms, after both kernel changes. Cells are the
 median of 20 samples, except the scalar-route tree cells (3 samples): those are
 order-of-magnitude figures and are not directly comparable to the others:
 

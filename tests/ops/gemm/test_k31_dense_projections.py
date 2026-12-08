@@ -21,7 +21,10 @@ import os
 import pytest
 import torch
 
-from rl_engine.contracts.operators.dense_projections import kimi_k31_dense_projection_contract
+from rl_engine.contracts.operators.dense_projections import (
+    det_gemm_tree_route,
+    kimi_k31_dense_projection_contract,
+)
 from tests.contracts.operators.test_dense_projections_contract import K31_CONFIG
 
 CONTRACT = kimi_k31_dense_projection_contract(K31_CONFIG)
@@ -188,25 +191,57 @@ def test_tree_column_slice_breaks_when_the_route_changes():
     assert not torch.equal(split, fused)
 
 
+def _split_levels(rows: int, n: int, k: int, max_levels: int) -> int:
+    """Split levels ``gemm_dispatch`` picks (mirrors ``tree_split_levels``; 0 = serial)."""
+    route = det_gemm_tree_route(n, k, sm90_compiled=True, sm_major=9)
+    if route != "sm90":
+        return 0
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    out_tiles = -(-n // 64) * -(-rows // 128)
+    levels = 0
+    while levels < max_levels and (out_tiles << levels) < sms and (k // 32) >> (levels + 1) >= 1:
+        levels += 1
+    return levels
+
+
 @pytest.mark.skipif(not _sm90_tree_compiled(), reason="needs the SM90 det_gemm kernel")
 @pytest.mark.parametrize("rows", [1, 7, 129, 1024])
 @pytest.mark.parametrize("shape, names", SHAPES, ids=[n[0] for _, n in SHAPES])
 def test_tree_split_k_is_byte_identical(shape, names, rows, monkeypatch):
-    """Splitting the top of the K tree across CTAs (decode / narrow N) changes no byte."""
+    """Splitting the top of the K tree across CTAs (decode / narrow N) changes no byte.
+
+    Only GEMMs that actually split are compared; a case where neither the forward nor dx splits
+    on this GPU is skipped rather than comparing the serial result with itself.
+    """
     from rl_engine.backends.extension import _C
 
     out_f, in_f = shape
+    gemms = {"forward": (out_f, in_f), "dx": (in_f, out_f)}  # (N, K) of each GEMM
+    split = {name: _split_levels(rows, n, k, 4) for name, (n, k) in gemms.items()}
+    if not any(split.values()):
+        pytest.skip(f"no split-K at {rows} rows for {shape} on this GPU")
     w = _weight(out_f, in_f, seed=out_f + 3)
     x, dy = _x(rows, in_f, seed=31), _x(rows, out_f, seed=32)
 
     def run(levels):
         monkeypatch.setenv("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT", str(levels))
-        return _C.det_gemm_fwd_rhs_transposed(x, w), _C.det_gemm_fwd(dy, w)
+        return dict(forward=_C.det_gemm_fwd_rhs_transposed(x, w), dx=_C.det_gemm_fwd(dy, w))
 
     serial = run(0)
     for levels in (1, 4):
-        for name, a, b in zip(("forward", "dx"), run(levels), serial, strict=True):
-            assert torch.equal(a, b), f"{name} differs with {levels} split levels"
+        got = run(levels)
+        for name in gemms:
+            if split[name]:
+                assert torch.equal(got[name], serial[name]), f"{name} differs at {levels} levels"
+
+
+def test_split_k_matrix_exercises_the_split():
+    """The parametrization above must contain split cases (decode on narrow outputs)."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU to read the SM count")
+    assert _split_levels(1, 128, 7168, 4) == 4  # kda.f_a_proj decode
+    assert _split_levels(1, 1536, 7168, 4) > 0  # mla.q_a_proj decode
+    assert sum(_split_levels(r, *s, 4) > 0 for s, _ in SHAPES for r in (1, 7)) >= 10
 
 
 @pytest.mark.skipif(not _has_nosplitk(), reason="needs SM90 + cuBLASLt contract")
