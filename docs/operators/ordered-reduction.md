@@ -2,8 +2,8 @@
 
 Use these helpers when a fused Triton kernel and an eager PyTorch reference
 need to combine the same values in the same order. They share two signatures.
-Computing a nonempty reduction requires a registered strategy. The framework
-PR provides the API and harness with an empty registry.
+Computing a nonempty reduction requires an explicit registered strategy until
+the release default is selected.
 
 ```python
 sum(input, axis=None, reduction_ordering=None)
@@ -45,7 +45,7 @@ fused kernel can compute a sum of squares on a fixed-width tile.
 ```python
 offsets = tl.arange(0, BLOCK)  # BLOCK is at least 1
 x = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=0)
-total = triton_ordered.sum(x * x)
+total = triton_ordered.sum(x * x, reduction_ordering="inner_tree")
 ```
 
 When `n_cols == 0`, every lane holds zero and this sum returns zero. A caller
@@ -62,6 +62,12 @@ Import `ReductionOrdering` from `rl_engine.contracts.operators.ordered_reduction
 Add one enum member in the same PR as its PyTorch and Triton implementations.
 `reduction_ordering=None` requests the shared default. The release default
 will be chosen after the strategies have been benchmarked.
+
+`INNER_TREE` pairs adjacent values each round. In the PyTorch reference, an odd
+last value moves to the next round without an operation: five values become
+`[a+b, c+d, e]`, then `[(a+b)+(c+d), e]`. Triton tiles have power-of-two widths.
+For a shorter source row, callers prepare the same padded values for both
+backends; the ordered tree then includes that padding.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new
 member runs the CPU sum tests and gets a benchmark case for each backend.
@@ -84,9 +90,19 @@ python -m benchmarks.operators.reduction.benchmark_ordered_reduction --operation
 python -m benchmarks.operators.reduction.benchmark_ordered_reduction --list-inputs
 ```
 
-The benchmark CLI lists providers by default. With an empty ordering registry,
-`sum` and `add` print a notice that only the two native baselines are available.
-Listing or timing `mul` or `sub` reports an error until a strategy is available.
+To measure INNER_TREE, expose one CUDA or ROCm device and run:
+
+```bash
+python -m benchmarks.operators.reduction.benchmark_inner_tree \
+  --operation all --warmup 5 --repeats 20
+```
+
+The command checks bitwise agreement between both ordered backends on the
+prepared inputs before reporting host wall-clock latencies in microseconds.
+
+The benchmark CLI lists providers by default. `sum` and `add` list the native
+baselines and the registered ordered providers. `mul` and `sub` list the
+registered ordered providers.
 Use `--list-inputs` to see the row count, source length, padded width, dtype and
 column stride of each input.
 `benchmark_inputs(operation, device=device)` yields `(source_length, x)` for

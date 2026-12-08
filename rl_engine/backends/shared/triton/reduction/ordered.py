@@ -7,8 +7,8 @@ scope and call its helpers inside ``@triton.jit``. The caller prepares the tile,
 including its dtype and masked lanes. Every lane participates. A caller
 splitting a row across programs also merges their partial results.
 
-A reduction needs a registered strategy. While the registry is empty, compiling
-a call to ``sum`` or ``reduce`` raises a Triton static assertion.
+A reduction needs an explicit registered strategy until the release default
+is selected.
 """
 
 import triton
@@ -36,6 +36,31 @@ def mul(left, right):
 
 
 @triton.jit
+def _combine_adjacent(values, axis: tl.constexpr, combine_fn: tl.constexpr):
+    half: tl.constexpr = values.shape[axis] // 2
+    if axis == len(values.shape) - 1:
+        pairs = tl.reshape(values, values.shape[:-1] + (half, 2))
+        left, right = tl.split(pairs)
+        return combine_fn(left, right)
+
+    indices = tl.arange(0, half) * 2
+    for dimension in tl.static_range(0, len(values.shape)):
+        if dimension != axis:
+            indices = tl.expand_dims(indices, dimension)
+    pair_shape: tl.constexpr = (
+        values.shape[:axis] + indices.shape[axis : axis + 1] + values.shape[axis + 1 :]
+    )
+    left = tl.gather(values, tl.broadcast_to(indices, pair_shape), axis)
+    right = tl.gather(values, tl.broadcast_to(indices + 1, pair_shape), axis)
+    return combine_fn(left, right)
+
+
+@triton.jit
+def _keep_left(left, right):
+    return left
+
+
+@triton.jit
 def reduce(
     input,
     axis: tl.constexpr,
@@ -56,11 +81,30 @@ def reduce(
 
     The result has the input dtype and the remaining dimensions. For example,
     ``ordered.reduce(tile, -1, ordered.mul, ORDER)`` gives one product per row
-    of a two-dimensional tile. Compiling this call with an empty strategy
-    registry triggers a static assertion.
+    of a two-dimensional tile. An unregistered strategy triggers a static
+    assertion.
     """
-    # TODO: Dispatch on reduction_ordering when the first strategy lands.
-    tl.static_assert(False, "No ordered reduction strategy is implemented yet")
+    tl.static_assert(reduction_ordering == "inner_tree", "Unknown ordered reduction strategy")
+    values = tl.ravel(input) if axis is None else input
+    rank: tl.constexpr = len(values.shape)
+    if axis is not None:
+        tl.static_assert(-rank <= axis and axis < rank, "ordered reduction axis is out of bounds")
+    reduce_axis: tl.constexpr = rank - 1 if axis is None else axis % rank
+    tl.static_assert(values.shape[reduce_axis] > 0, "ordered reductions require a nonempty axis")
+
+    # Prepared Triton tile dimensions are powers of two. Logical odd rows must
+    # be padded by the caller, identically in the reference comparison.
+    tl.static_assert(
+        values.shape[reduce_axis] & (values.shape[reduce_axis] - 1) == 0,
+        "Triton ordered reductions require a power-of-two tile width",
+    )
+    # Static unrolling lets every round change the tensor's axis length.
+    for _ in tl.static_range(0, 32):
+        if values.shape[reduce_axis] > 1:
+            values = _combine_adjacent(values, reduce_axis, combine_fn)
+    tl.static_assert(values.shape[reduce_axis] == 1, "ordered reduction tile is too large")
+    # Remove the singleton axis without applying an identity value or casting.
+    return tl.reduce(values, reduce_axis, _keep_left)
 
 
 @triton.jit

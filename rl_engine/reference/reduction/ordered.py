@@ -4,15 +4,16 @@
 
 Import ``ordered`` from ``rl_engine.reference.reduction``. To compare the two
 backends, prepare the same values, dtype and padding, then pass the same axis
-and ordering. A nonempty input needs a registered strategy. While the registry
-is empty, the reference handles empty shapes and raises ``NotImplementedError``
-for inputs that require arithmetic.
+and ordering. A nonempty input needs an explicit registered strategy until the
+release default is selected.
 """
 
 from collections.abc import Callable
 
 import torch
 from torch import Tensor
+
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
 
 # A combiner takes two partial results and returns one tensor of the same shape and dtype.
 Combine = Callable[[Tensor, Tensor], Tensor]
@@ -39,8 +40,7 @@ def reduce(
     A non-callable combiner raises ``TypeError``. A zero-length reduction axis
     raises ``ValueError``. Along axis 1, shape ``(2, 0)`` has two empty rows
     and raises this error. Shape ``(0, 3)`` has no output rows and returns
-    shape ``(0,)``. Nonempty inputs raise ``NotImplementedError`` while the
-    strategy registry is empty.
+    shape ``(0,)``. Nonempty inputs need an explicit registered strategy.
     """
     if not callable(combine_fn):
         raise TypeError("combine_fn must be an elementwise binary callable")
@@ -50,8 +50,16 @@ def reduce(
             raise ValueError("ordered reductions require a nonempty reduction axis")
         return rows[..., 0]  # The reduction axis has values, but there are no output rows.
 
-    # TODO: Dispatch nonempty inputs when the first strategy lands.
-    raise NotImplementedError("No ordered reduction strategy is implemented yet")
+    if reduction_ordering != ReductionOrdering.INNER_TREE.value:
+        raise NotImplementedError(f"Unknown ordered reduction strategy: {reduction_ordering!r}")
+
+    values = input.reshape(-1) if axis is None else input.movedim(axis, -1)
+    while values.shape[-1] > 1:
+        length = values.shape[-1]
+        pairs = combine_fn(values[..., : length - 1 : 2], values[..., 1:length:2])
+        # An unpaired value has not participated in an operation this round.
+        values = torch.cat((pairs, values[..., -1:]), dim=-1) if length % 2 else pairs
+    return values[..., 0]
 
 
 def sum(

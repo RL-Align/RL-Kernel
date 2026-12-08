@@ -134,6 +134,32 @@ def test_nonempty_reduce(order, combine, expected):
     torch.testing.assert_close(result, x.new_tensor(expected), rtol=0, atol=0)
 
 
+def test_inner_tree_carries_odd_tail_and_keeps_operand_order():
+    """The fifth input joins only after the first four form one subtotal."""
+    x = torch.tensor([[1, 2, 3, 4, 5], [2, 3, 4, 5, 6]], dtype=torch.int64)
+
+    def combine(left, right):
+        return left * 10 + right
+
+    result = ordered.reduce(x, -1, combine, ReductionOrdering.INNER_TREE.value)
+    torch.testing.assert_close(result, torch.tensor([1545, 2756]), rtol=0, atol=0)
+    assert ordered.reduce(x[0], None, combine, ReductionOrdering.INNER_TREE.value) == 1545
+
+
+def test_inner_tree_singleton_preserves_negative_zero_bits():
+    """A one-value tree must not introduce an addition with positive zero."""
+    x = torch.tensor([[-0.0]], dtype=torch.float32)
+    result = ordered.sum(x, axis=-1, reduction_ordering=ReductionOrdering.INNER_TREE.value)
+    assert result.shape == (1,)
+    assert result.view(torch.int32).item() == x.view(torch.int32).item()
+
+
+def test_inner_tree_rejects_unselected_default():
+    """Task 5 still owns the shared default selection."""
+    with pytest.raises(NotImplementedError, match="Unknown ordered reduction strategy"):
+        ordered.sum(torch.ones(2), reduction_ordering=None)
+
+
 def test_invalid_combiner():
     """Reject a non-callable combiner before attempting to select a strategy."""
     x = torch.ones(2, 1)
