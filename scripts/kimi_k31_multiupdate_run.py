@@ -86,6 +86,9 @@ def recipe_args(a: argparse.Namespace) -> str:
         "--use-miles-router "
         f"--seed {a.seed} "
     )
+    if a.sglang_mem_fraction_static is not None:
+        # argparse keeps the last value, so this overrides the launcher's own flag
+        s += f"--sglang-mem-fraction-static {a.sglang_mem_fraction_static} "
     return s
 
 
@@ -114,6 +117,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--response-len", type=int, default=2304)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--seed", type=int, default=1234)
+    p.add_argument(
+        "--hardware",
+        default="auto",
+        help="Miles' hardware profile (auto detects; B200 evidence ran with B200, H100 with H100)",
+    )
+    p.add_argument(
+        "--sglang-mem-fraction-static",
+        type=float,
+        default=None,
+        help="override the launcher's fixture default (0.7); the 13-layer fixture at rollout "
+        "TP4 on a 95 GB GPU needs more, since its weights alone take about 61 GB per GPU",
+    )
     p.add_argument("--dry-run", action="store_true", help="write launch.json only")
     a = p.parse_args(argv)
 
@@ -158,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         model_name=name,  # type: ignore[arg-type]
         train_mode="lora",
         task="dapo-math",
-        hardware="B200",
+        hardware=a.hardware,  # type: ignore[arg-type]
         num_nodes=a.nodes,
         num_gpus_per_node=a.gpus_per_node,
         hf_checkpoint=str(a.fixture),
@@ -207,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         "loss": a.loss,
         "arith": a.arith or "default",
         "num_rollout": a.num_rollout,
+        "hardware": args.hardware,
         "nodes": a.nodes,
         "gpus_per_node": a.gpus_per_node,
         "trainer": {
