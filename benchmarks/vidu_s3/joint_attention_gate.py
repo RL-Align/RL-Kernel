@@ -27,15 +27,17 @@ Usage: ``python benchmarks/vidu_s3/joint_attention_gate.py --out report.json``
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import platform
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 import torch
 import torch.nn.functional as F
 
+from rl_engine.models.vidu_s3 import joint_attention as ja
 from rl_engine.models.vidu_s3.config import NUMERICS
 from rl_engine.models.vidu_s3.joint_attention import (
     SCALE,
@@ -119,6 +121,17 @@ def same_all(r1: tuple, r2: tuple, keys: Sequence[str] | None = None) -> bool:
     return same(o1, o2) and all(same(g1.get(k), g2.get(k)) for k in keys)
 
 
+@contextlib.contextmanager
+def unpinned_forward() -> Iterator[None]:
+    """Let FA4 pick its 2-CTA forward again (diagnostic arm only)."""
+    saved = ja.single_cta_forward
+    ja.single_cta_forward = contextlib.nullcontext  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        ja.single_cta_forward = saved
+
+
 def split_finer(segs: list, pieces: int = 3) -> list:
     """Physically split every segment into ``pieces`` chunks (logical KV unchanged)."""
     out = []
@@ -181,6 +194,12 @@ def check_case(name: str, hw: int, heads: int) -> dict:
         sub = run(q[:n], segs, attn=strict)
         rows[str(n)] = same(sub[0], base[0][:n]) and same(sub[1]["q"], base[1]["q"][:n])
     res["rows"] = rows
+    # diagnostic (not gated): the same check with FA4's default 2-CTA forward switch
+    with unpinned_forward():
+        full = run(q, segs, attn=strict)
+        res["rows_fa4_default_schedule"] = {
+            n: same(run(q[: int(n)], segs, attn=strict)[0], full[0][: int(n)]) for n in rows
+        }
 
     # Self-Replay grad routing
     if name in ("pro_video", "mini_video", "pro_audio"):

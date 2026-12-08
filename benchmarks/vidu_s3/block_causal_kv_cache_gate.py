@@ -127,7 +127,9 @@ def commit_and_history(device: str, strict: bool) -> dict:
             for tr in ro.trace:
                 s.recompute_prefix_chunk(tr)
         keys = [e.key for e in ro.ledger.entries if e.key.stream == "kv"]
-        report = S.gate_report(ro.ledger, rebuilt, keys=keys)
+        # the rebuild draws no noise: compare KV digests only
+        kv_only = S.Ledger(ro.ledger.label, entries=ro.ledger.entries)
+        report = S.gate_report(kv_only, rebuilt, keys=keys)
         out[variant] = {
             "commit_steps": [t.commit_step for t in ro.trace],
             "expected_commit_steps": [0, 0] + [1] * (inputs.num_chunks - 2),

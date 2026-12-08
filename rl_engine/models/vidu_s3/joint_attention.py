@@ -32,8 +32,9 @@ evidence are in ``benchmarks/vidu_s3/joint_attention_gate.py``.
 
 from __future__ import annotations
 
+import contextlib
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -166,6 +167,29 @@ class JointAttention:
         return fa4_attention(q, k, v, placement=self.placement)
 
 
+@contextlib.contextmanager
+def single_cta_forward() -> Iterator[None]:
+    """Pin FA4's SM100 forward to 1-CTA MMA for the duration of a launch.
+
+    FA4 switches the non-causal SM100 forward to 2-CTA instructions once
+    ``seqlen_q > 2 * tile_m``; the two schedules round differently, so a row's
+    bytes would depend on how many query rows share the launch. The backward
+    schedule (2-CTA at head_dim 128 whatever the shape) is left alone. The
+    switch is FA4's own module flag, read at call time.
+    """
+    import importlib
+
+    utils = importlib.import_module(fa4_core().api_source.rsplit(".", 1)[0] + ".utils")
+    if not isinstance(getattr(utils, "_fa_disable_2cta_enabled", None), bool):
+        raise RuntimeError("FA4 build has no 2-CTA switch; cannot pin the forward schedule")
+    previous = utils._fa_disable_2cta_enabled
+    utils._fa_disable_2cta_enabled = True
+    try:
+        yield
+    finally:
+        utils._fa_disable_2cta_enabled = previous
+
+
 def fa4_attention(
     q: Tensor, k: Tensor, v: Tensor, *, placement: BatchPlacement | None = None
 ) -> Tensor:
@@ -178,14 +202,12 @@ def fa4_attention(
     else:
         qb, kb, vb = placement.stack(q, k, v)
         slot = placement.slot
-    out = (
-        fa4_core()
-        .forward_bshd_with_lse(
+    core = fa4_core()
+    with single_cta_forward():
+        result = core.forward_bshd_with_lse(
             qb.contiguous(), kb.contiguous(), vb.contiguous(), causal=False, scale=SCALE
         )
-        .out
-    )
-    return out[slot]
+    return result.out[slot]
 
 
 def readback() -> dict[str, Any]:
@@ -198,5 +220,6 @@ def readback() -> dict[str, Any]:
         "package_version": c.package_version,
         "num_splits": c.num_splits,
         "deterministic_backward": c.deterministic_backward,
+        "forward_2cta": False,
         "scale": SCALE,
     }

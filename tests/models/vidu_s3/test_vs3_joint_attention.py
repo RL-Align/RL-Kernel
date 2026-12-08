@@ -248,3 +248,16 @@ def test_fa4_segments_batch_rows_repeat(heads):
     sub = _run(q[:5], segs, strict)
     assert torch.equal(sub[0], base[0][:5]) and torch.equal(sub[1], base[1][:5])
     torch.testing.assert_close(base[0], ops.attention(q, k, v), atol=2e-2, rtol=0)
+
+
+@needs_fa4
+def test_fa4_rows_do_not_depend_on_query_count_past_2cta_threshold():
+    """FA4 would switch to 2-CTA MMA past 256 query rows; the joint path pins 1-CTA."""
+    q, segs = _segments(MINI.video_kv_order, [70, 300, 90, 25, 77], device="cuda")
+    g = torch.Generator(device="cpu").manual_seed(8)
+    q = torch.randn(400, 2, 128, generator=g).to(BF).cuda()
+    strict = JointAttention.for_numerics(MINI, backend="fa4")
+    full = _run(q, segs, strict)
+    for n in (1, 100, 257):
+        sub = _run(q[:n], segs, strict)
+        assert torch.equal(sub[0], full[0][:n]) and torch.equal(sub[1], full[1][:n]), n
