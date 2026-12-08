@@ -7,8 +7,10 @@ RL-Kernel operator (``seams.py``). The ledger keeps, per process:
 
 * ``calls[seam, path]``: a device ``int64`` counter per seam and path
   (``strict`` = the RL-Kernel operator ran, ``native`` = SGLang's op ran). The
-  counters are bumped with ``add_`` on the current stream, so CUDA graph replays
-  count as well as eager calls;
+  counters are bumped with an atomic ``index_add_`` on the current stream, so CUDA
+  graph replays count as well as eager calls, and two seams of one kind running on
+  concurrent streams (SGLang computes MLA's ``q_a`` / ``kv_a`` norms on two streams
+  under graph capture) do not lose an update;
 * ``forwards``: a device counter bumped once per model forward (also inside
   graphs), so ``calls / forwards`` per seam can be compared with the number of
   modules the seam was installed on: a fused SGLang path that bypasses a wrapper
@@ -41,12 +43,20 @@ class DispatchLedger:
         self.index = {s: i for i, s in enumerate(self.seams)}
         self.calls = torch.zeros(len(self.seams), len(PATHS), dtype=torch.int64, device=device)
         self.forwards = torch.zeros((), dtype=torch.int64, device=device)
+        # flat slot of every (seam, path) and a one to add there atomically
+        self._slot = {
+            (seam, path): torch.tensor([i * len(PATHS) + j], dtype=torch.int64, device=device)
+            for seam, i in self.index.items()
+            for j, path in enumerate(PATHS)
+        }
+        self._one = torch.ones(1, dtype=torch.int64, device=device)
         self.impl_ids: dict[str, str] = {}
         self.installed: dict[str, int] = {}  # seam -> modules carrying the wrapper
         self.per_forward: dict[str, int] = {}  # seam -> expected calls per forward
 
     def bump(self, seam: str, path: str) -> None:
-        self.calls[self.index[seam], PATHS.index(path)].add_(1)
+        # atomicAdd: concurrent streams may bump the same counter
+        self.calls.view(-1).index_add_(0, self._slot[(seam, path)], self._one)
 
     def bump_forward(self) -> None:
         self.forwards.add_(1)

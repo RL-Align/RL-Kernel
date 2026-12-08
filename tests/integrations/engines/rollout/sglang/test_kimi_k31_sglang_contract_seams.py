@@ -78,6 +78,7 @@ def _no_active_model(monkeypatch):
 
     monkeypatch.setattr(cs, "_NATIVE", {name: unset for name in NATIVE_NAMES})
     monkeypatch.setattr(cs, "_ACTIVE", None)
+    monkeypatch.setattr(cs, "_LOGP_VALIDATED", False)
     monkeypatch.setattr(cs, "_tp", lambda: (0, 1, None))
 
 
@@ -548,7 +549,23 @@ def test_install_class_hooks_replaces_sglang_methods_once(monkeypatch):
 def test_unfuse_dsa_topk_sets_sglang_switch(monkeypatch):
     monkeypatch.delenv("SGLANG_DSA_FUSE_TOPK", raising=False)
     cs.unfuse_dsa_topk()
-    assert os.environ["SGLANG_DSA_FUSE_TOPK"] == "0"
+    try:  # with SGLang, its own setter owns the variable's spelling
+        from sglang.srt.environ import envs
+
+        assert envs.SGLANG_DSA_FUSE_TOPK.get() is False
+    except ImportError:
+        assert os.environ["SGLANG_DSA_FUSE_TOPK"] == "0"
+
+
+def test_ledger_bump_is_atomic_per_counter():
+    ledger = DispatchLedger(SEAMS, torch.device("cpu"))
+    for _ in range(3):
+        ledger.bump("rmsnorm", "strict")
+    ledger.bump("rmsnorm", "native")
+    ledger.bump("logp", "strict")
+    snap = ledger.snapshot()["seams"]
+    assert (snap["rmsnorm"]["strict"], snap["rmsnorm"]["native"]) == (3, 1)
+    assert snap["logp"]["strict"] == 1 and snap["kda"]["strict"] == 0
 
 
 # ------------------------------------------------- CUDA: seam == operator, recompute
@@ -698,10 +715,11 @@ def test_strict_logp_seam_is_the_trainers_operator(tmp_path):
 @pytest.mark.skipif(
     not _has_ext("deterministic_logp_tile_stats"), reason="needs CUDA and rl_engine._C"
 )
-def test_ws2_tile_order_tp_shards_equal_finer_tiles():
-    """The recompute's identity: TP t x n tiles per shard == TP 1 x (n * t) tiles, because
-    each tile is reduced on its own and merged in global order. Two "ranks" are emulated
-    by computing each shard's tile statistics and the merge with the op's own helpers."""
+def test_ws2_tiles_are_global_so_tp_shards_equal_tp1():
+    """Why the recompute runs at TP 1 with the served tile count: the contract's
+    ``num_vocab_tiles`` tiles span the whole vocabulary, a TP rank reduces the tiles of
+    its shard, and the merge runs in global tile order. Two ranks are emulated with the
+    op's own tile kernel and merge."""
     from rl_engine.backends.cuda.logprob.vocab_parallel_logp import _CudaKernels
     from rl_engine.reference.logprob.vocab_parallel_logp import _merge_tile_partials
 
@@ -709,12 +727,26 @@ def test_ws2_tile_order_tp_shards_equal_finer_tiles():
     n, world = _tiles(), 2
     width = z.shape[1] // world
     parts = [_CudaKernels.tile_stats(z[:, r * width : (r + 1) * width].contiguous(), r * width,
-                                     z.shape[1], n) for r in range(world)]  # fmt: skip
+                                     z.shape[1], n // world) for r in range(world)]  # fmt: skip
     m = torch.cat([p[0] for p in parts], 1)
     s = torch.cat([p[1] for p in parts], 1)
-    m1, s1 = _CudaKernels.tile_stats(z.contiguous(), 0, z.shape[1], n * world)
+    m1, s1 = _CudaKernels.tile_stats(z.contiguous(), 0, z.shape[1], n)
     assert torch.equal(m, m1) and torch.equal(s, s1)
     assert torch.equal(_merge_tile_partials(m, s), _merge_tile_partials(m1, s1))
+
+
+def test_logp_contract_checks_run_once_per_process(monkeypatch):
+    seen = []
+
+    class Op:
+        def apply(self, z, ids, *, contract, tp_group, num_vocab_tiles, validate):
+            seen.append(validate)
+            return torch.zeros(z.shape[0]), None
+
+    monkeypatch.setattr(cs, "_LOGP_OPS", {"reference": Op()})
+    for _ in range(3):
+        cs.selected_logp(torch.randn(2, 64), torch.tensor([0, 1]), "reference")
+    assert seen == [True, False, False]
 
 
 # ------------------------------------------------------- KDA short conv / gated norm (v2)

@@ -31,11 +31,12 @@ arithmetic per group (``ARITH=v1``):
     the selected-token logprob SGLang returns: ``Sampler.forward`` (output tokens, on
     ``logits / temperature``) and ``InputLogprobProcessor.forward`` (prompt tokens, on
     the raw logits, as SGLang returns them) -> the WS2 vocab-parallel operator
-    (``cuda-vocab-parallel-logp-ws2``): the logits are split evenly over the TP group,
-    each shard reduced in ``ARITH_PARAMS["logp_num_vocab_tiles"]`` tiles, the
-    ``(max, sumexp)`` pairs merged in global shard order. The lm_head GEMM that produces
-    the logits stays SGLang's (row 26). Top-logprob and token-id logprob requests have no
-    strict contract and are refused.
+    (``cuda-vocab-parallel-logp-ws2``): the logits are split evenly over the TP group
+    and the vocabulary into ``ARITH_PARAMS["logp_num_vocab_tiles"]`` global tiles, each
+    rank reducing the tiles of its shard and the ``(max, sumexp)`` pairs merged in
+    global tile order, so the result does not depend on the TP degree. The lm_head GEMM
+    that produces the logits stays SGLang's (row 26). Top-logprob and token-id logprob
+    requests have no strict contract and are refused.
 
 In ``noop_control`` every seam calls SGLang's op and still reports strict dispatch; the
 offline recompute rejects it.
@@ -375,13 +376,19 @@ def _tp() -> tuple[int, int, Any]:
     return int(group.rank_in_group), int(group.world_size), group.device_group
 
 
+_LOGP_VALIDATED = False
+
+
 def selected_logp(z: torch.Tensor, ids: torch.Tensor, impl: str) -> torch.Tensor:
     """WS2 selected-token logprob of FP32 logits ``z [R, V]`` (every rank holds all of V).
 
-    Each TP rank takes its even vocab shard; the op merges the shards' tile statistics
-    over the TP group in global shard order, as the trainer's ``compute_log_probs`` does
-    on its own shards at the same TP.
+    Each TP rank takes its even vocab shard; the op merges the global tiles' statistics
+    over the TP group in global tile order, as the trainer's ``compute_log_probs`` does
+    at its own TP (the WS2 result is TP-invariant for a fixed tile count). The op's
+    host-side contract checks and its cross-rank preflight (an ``all_gather_object``)
+    run on the first call of the process only: the contract is fixed per process.
     """
+    global _LOGP_VALIDATED
     from rl_engine.contracts.operators.logprob import (
         LogprobContract,
         LogprobDType,
@@ -419,7 +426,9 @@ def selected_logp(z: torch.Tensor, ids: torch.Tensor, impl: str) -> torch.Tensor
         contract=spec,
         tp_group=group if world > 1 else None,
         num_vocab_tiles=tiles,
+        validate=not _LOGP_VALIDATED,
     )
+    _LOGP_VALIDATED = True
     return selected
 
 

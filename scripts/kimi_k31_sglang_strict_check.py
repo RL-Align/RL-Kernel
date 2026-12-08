@@ -656,8 +656,9 @@ def recompute_dsa_topk(rec: dict) -> dict:
 
 
 def recompute_logp(rec: dict) -> dict:
-    """WS2 at TP ``t`` with ``n`` tiles per shard == TP 1 with ``n * t`` tiles: the same
-    tile partition, each tile reduced on its own, merged in the same global order."""
+    """WS2 at TP 1 with the served contract's tile count: ``num_vocab_tiles`` are global
+    tiles of the whole vocabulary, so the op is TP-invariant (each rank reduces the
+    tiles of its shard, the merge runs in global tile order)."""
     from rl_engine.contracts.operators.logprob import (
         LogprobContract,
         LogprobDType,
@@ -683,7 +684,7 @@ def recompute_logp(rec: dict) -> dict:
         reduction=ReductionSpec(),
     )  # fmt: skip
     out, _ = _logp_op(rec["impl"]).apply(
-        z, ids, contract=spec, num_vocab_tiles=rec["num_vocab_tiles"] * rec["tp_world"]
+        z, ids, contract=spec, num_vocab_tiles=rec["num_vocab_tiles"]
     )
     served = rec["out"].cuda().reshape(-1)
     return {"out_mismatch": _eq(out, served.float()), "elements": out.numel()}
@@ -928,10 +929,13 @@ def cmd_gate(a: argparse.Namespace) -> None:
     if rec_strict:
         groups = {f"{s}/{g}": v for s, x in rec_strict["per_seam"].items() for g, v in x.items()}
         # w1 = the fixture-init load, w2 = after the online update under test
-        forward_seams = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "dsa_topk",
-                         "kda_conv", "kda_norm")  # fmt: skip
+        forward_seams = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "kda_conv",
+                         "kda_norm")  # fmt: skip
         needed = [f"{s}/{k}-{w}" for s in forward_seams
                   for k in ("prefill", "decode") for w in ("w1", "w2")]  # fmt: skip
+        # the indexer selects only once a request's keys pass the top-2048: the
+        # 3,000-token prompt's continuation chunks and the decode steps after it
+        needed += [f"dsa_topk/{k}-{w}" for k in ("extend_cached", "decode") for w in ("w1", "w2")]
         # chunked-prefill continuation: recurrence and conv start from the slot's state
         needed += ["kda/extend_cached-w1", "kda_conv/extend_cached-w1"]
         # returned logprobs: sampled output tokens and prompt tokens

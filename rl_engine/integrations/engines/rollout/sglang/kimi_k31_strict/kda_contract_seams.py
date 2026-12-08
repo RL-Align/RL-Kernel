@@ -102,7 +102,7 @@ def _save_conv(ctx: Any, label: str, payload: dict[str, Any]) -> None:
 
 def _convolve_prefill(backend_self, layer, forward_batch, mixed_qkv, conv_states, cache_indices):
     ctx = _bound("kda_conv")
-    native = _NATIVE["convolve_prefill"]
+    native = _NATIVE.get("convolve_prefill")
     if ctx is None:
         return native(backend_self, layer, forward_batch, mixed_qkv, conv_states, cache_indices)
     weight = _check_conv(layer.conv_weights, layer.bias, conv_states)
@@ -125,7 +125,7 @@ def _convolve_prefill(backend_self, layer, forward_batch, mixed_qkv, conv_states
 def _conv_update(x, conv_state, weight, bias=None, activation=None, conv_state_indices=None,
                  **kwargs):  # fmt: skip
     ctx = _bound("kda_conv")
-    native = _NATIVE["causal_conv1d_update"]
+    native = _NATIVE.get("causal_conv1d_update")
     if ctx is None:
         return native(x, conv_state, weight, bias, activation=activation,
                       conv_state_indices=conv_state_indices, **kwargs)  # fmt: skip
