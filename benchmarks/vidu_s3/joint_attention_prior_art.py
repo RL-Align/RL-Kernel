@@ -196,6 +196,8 @@ def build_arms(names: list[str]) -> tuple[list[Arm], dict[str, str]]:
         ),
         "sdpa_cudnn": lambda: Arm("sdpa_cudnn", _sdpa("CUDNN_ATTENTION"), True, source="torch"),
         "te_fused": lambda: Arm("te_fused", _te(), True, source="transformer_engine"),
+        # Forward only: TE's deterministic fused backward may have no cuDNN plan.
+        "te_fused_fwd": lambda: Arm("te_fused_fwd", _te(), False, source="transformer_engine"),
         "flashinfer_single": lambda: Arm(
             "flashinfer_single", _flashinfer_single(), False, batch=False, source="flashinfer"
         ),
@@ -335,7 +337,8 @@ def main() -> None:
     ap.add_argument(
         "--arms",
         default="fa4_joint,fa4_default,sdpa_flash,sdpa_efficient,sdpa_cudnn,te_fused,"
-        "flashinfer_single,flashinfer_ragged,flashinfer_ragged_nosplit,golden_eager,main_triton_det",
+        "te_fused_fwd,flashinfer_single,flashinfer_ragged,flashinfer_ragged_nosplit,"
+        "golden_eager,main_triton_det",
     )
     ap.add_argument("--grids", default="48,330")
     ap.add_argument("--cases", default="pro_video,mini_video,pro_audio,caption_self,refs_per_image")
@@ -356,6 +359,7 @@ def main() -> None:
         "device": torch.cuda.get_device_name(),
         "capability": list(torch.cuda.get_device_capability()),
         "torch": torch.__version__,
+        "torch_cudnn": torch.backends.cudnn.version(),
         "python": platform.python_version(),
         "versions": versions,
         "nvte": {k: os.environ[k] for k in os.environ if k.startswith("NVTE_")},
