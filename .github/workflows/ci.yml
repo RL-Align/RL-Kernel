@@ -71,6 +71,9 @@ jobs:
       - name: Check refactor packaging and compatibility
         run: python ci/run.py layout -q
 
+      - name: Run SGLang GDN Adapter Unit Tests
+        run: python -m pytest -q -m unit tests/integrations/engines/rollout/sglang/
+
       - name: Run Mocked Hardware Discovery Tests
         run: |
           python -m pytest tests/runtime/test_dispatch.py -v
