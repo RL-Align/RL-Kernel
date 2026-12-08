@@ -11,6 +11,7 @@ from rl_engine.models.qwen4.spec import (
 )
 from rl_engine.models.qwen4.vision_vit import (
     Qwen4VisionBlock,
+    Qwen4VisionLinear,
     Qwen4VisionViT,
     Qwen4VisionVitOutput,
     head_dim_note,
@@ -24,6 +25,7 @@ __all__ = [
     "VISION_PROFILE",
     "Qwen4VisionSpec",
     "Qwen4VisionBlock",
+    "Qwen4VisionLinear",
     "Qwen4VisionViT",
     "Qwen4VisionVitOutput",
     "head_dim_note",
