@@ -245,20 +245,37 @@ def charts(result: dict[str, Any], out_dir: Path) -> list[Path]:
 
     comparable = [c for c in cells if c.get("perf_comparable", True)]
     if comparable and len(cells) > 1:
-        fig, axes = plt.subplots(1, 3, figsize=(14, 3.8), constrained_layout=True)
-        for ax, (key, title, unit, fmt) in zip(
-            axes, (("median_step_s", "E2E step (median), strict / native", "ratio", "%.2fx"),
-                   ("generated_tokens_per_e2e_s", "Generated tokens / s, strict / native",
-                    "ratio", "%.3fx"),
-                   ("peak_hbm_gib_per_rank", "Peak HBM per GPU, strict / native",
-                    "ratio", "%.2fx"))
+        # one row per cell (long labels stay readable); a stem from the 1.0 parity line to the
+        # ratio, so the axis need not start at 0 without exaggerating bar lengths
+        height = 1.2 + 0.32 * len(comparable)
+        fig, axes = plt.subplots(1, 4, figsize=(15, height), sharey=True, constrained_layout=True)
+        labels = [c["cell"] for c in comparable][::-1]
+        ys = list(range(len(labels)))
+        for ax, (key, title) in zip(
+            axes, (("median_step_s", "E2E step (median)"),
+                   ("median_rollout_s", "Rollout phase (median)"),
+                   ("median_train_s", "Train phase (median)"),
+                   ("peak_hbm_gib_per_rank", "Peak HBM per GPU"))
         ):  # fmt: skip
-            labels = [c["cell"] for c in comparable]
-            vals = [c["deltas"]["strict_vs_native"][key]["ratio"] for c in comparable]
-            bars(ax, labels, vals, ["strict"] * len(comparable), fmt)
-            ax.axhline(1.0, color="#9c9c9c", linewidth=1)
-            ax.set_title(title, loc="left", fontsize=10)
-            ax.set_ylabel(unit)
+            vals = [c["deltas"]["strict_vs_native"][key]["ratio"] for c in comparable][::-1]
+            ax.axvline(1.0, color="#9c9c9c", linewidth=1)
+            ax.hlines(ys, 1.0, vals, color=COLORS["strict"], linewidth=2)
+            ax.plot(vals, ys, "o", color=COLORS["strict"], markersize=8)
+            for y, v in zip(ys, vals):
+                ax.annotate(
+                    f"{v:.2f}x", (v, y), xytext=(8 if v >= 1.0 else -8, 0),
+                    textcoords="offset points", va="center", ha="left" if v >= 1.0 else "right",
+                    fontsize=8, color="#333333",
+                )  # fmt: skip
+            lo, hi = min(vals + [1.0]), max(vals + [1.0])
+            pad = max(0.04, 0.25 * (hi - lo))
+            ax.set_xlim(lo - pad, hi + pad)
+            ax.set_yticks(ys, labels)
+            ax.grid(axis="x", alpha=0.2)
+            ax.set_axisbelow(True)
+            ax.tick_params(axis="y", labelsize=8)
+            ax.set_title(f"{title}, strict / native", loc="left", fontsize=10)
+            ax.set_xlabel("ratio (< 1: strict lower)")
         path = out_dir / "perf-cells-ratio.png"
         fig.savefig(path, dpi=170)
         plt.close(fig)

@@ -67,6 +67,13 @@ B200 and the reduced fixtures.
   inflates the second arm's window throughput; median step time is much less affected. Such a
   cell is passed to `kimi_k31_perf_cells` with `perf_note=<reason>`: its conditions and
   provenance stay, its per-arm numbers are labelled not comparable, and it gets no deltas.
+- Keep those caches on node-local storage (the container's `/tmp`, one directory per run and
+  arm), not on the shared filesystem. Inductor's compile workers write a cubin and the trainer
+  loads it right away; on the shared filesystem that load intermittently failed with `CUDA
+  driver error: file not found` or `Stale file handle` and killed the arm.
+- Even with cold per-arm caches, the native arm can still compile Triton kernels in measured
+  steps (new sequence-length shapes). That raises the native window time, so the median step is
+  the more robust number; window throughput is reported as well.
 
 ## policy_loss cell
 
@@ -92,9 +99,13 @@ chart title.
 - **Row 54 consistency.** #995's `create` also needs `strict/consistency.json`, a
   `kimi-k31.multiupdate-report.v1` for the same strict run ID. Row 55 does not produce it, so a
   cell is packed with `create-probe` and `verify` until row 54's checker runs on that strict run.
-- **Pending rollout seams (item 40).** Only `kda`, `router_top16` and `situ_glu` are bound and
-  strict in SGLang. `attn_res`, `dense_projections`, `dsa_indexer_topk`, `dsa_sparse_attention`,
-  `gated_mla_projections`, `lm_head_selected_logp` and `routed_experts_mxfp4` are still native.
+- **Pending rollout seams (item 40).** In the item 40 revision these cells merge, only `kda`,
+  `router_top16` and `situ_glu` are bound and strict in SGLang. `attn_res`,
+  `dense_projections`, `dsa_indexer_topk`, `dsa_sparse_attention`, `gated_mla_projections`,
+  `lm_head_selected_logp` and `routed_experts_mxfp4` are still native. Later item 40 revisions
+  bind more rollout seams, and their strict `logp` refuses top-k logprob requests, which the
+  recipe's `score_centering` makes (`--rollout-top-logprobs-num 128`); with such a revision only
+  the `policy_loss` cells can run a strict rollout.
 - **Already-aligned arms.** SGLang deterministic inference supports the attention backends
   `ascend`, `fa3`, `fa4`, `flashinfer`, `intel_xpu` and `triton`, but not `dsa`. Kimi-K3.1 uses
   `dsa`, so `--sglang-enable-deterministic-inference` does not start on this image, and Miles
