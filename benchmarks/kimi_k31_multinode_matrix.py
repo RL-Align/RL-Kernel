@@ -53,6 +53,10 @@ def _parse() -> argparse.Namespace:
     ap.add_argument("--seed", type=int, default=tpm.DEFAULT_BASE_SEED)
     ap.add_argument("--max-cells", type=int, default=0)
     ap.add_argument("--smoke", action="store_true", help="reduced-geometry fixtures (fast)")
+    ap.add_argument(
+        "--routed-ffn", type=int, default=0,
+        help="override the routed expert FFN width (GPUs that cannot hold the FFN 3072 bank)",
+    )  # fmt: skip
     return ap.parse_args()
 
 
@@ -68,6 +72,7 @@ def _environment(local_world: int) -> dict[str, Any]:
         "nccl": ".".join(str(v) for v in torch.cuda.nccl.version()),
         "python": platform.python_version(),
         "local_world_size": local_world,
+        "memory_gib": round(props.total_memory / 2**30, 1),
         "det_gemm_tma_compiled": bool(_C.det_gemm_sm90_compiled()),
         "ext_file": Path(_C.__file__).name,
         "git_sha": os.environ.get("RLK_GIT_SHA", ""),
@@ -170,6 +175,7 @@ def _run_cell(
         "coords": mesh.coords.to_dict(),
         "runs": [],
     }
+    torch.cuda.reset_peak_memory_stats()
     for rep in range(spec.repeats):
         tracer = mm.make_tracer(
             spec.layout, world, mesh.coords.logical, mesh.stage_map, strict=spec.strict
@@ -199,6 +205,7 @@ def _run_cell(
         )
         del result
         torch.cuda.empty_cache()
+    rank_report["peak_bytes"] = int(torch.cuda.max_memory_allocated())
     dist.barrier()
     return {"info": info, "rank": rank_report}
 
@@ -306,6 +313,8 @@ def main() -> None:
         raise mm.MeshError("inhomogeneous_nodes", f"ranks disagree on hardware: {envs}")
     dist.barrier()
 
+    if args.routed_ffn:
+        mm.set_routed_ffn(args.routed_ffn)
     cells = mm.default_cells(world, local_world)
     if args.smoke:
         swap = {mm.FIXTURE_4L: "reduced_4layer_moe", mm.FIXTURE_13L: "reduced_13layer_moe"}
@@ -367,6 +376,7 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
         "world_size": world,
         "nodes": nodes,
         "rejected_layouts": mm.rejected_layouts(world, local_world),
+        "routed_ffn_override": args.routed_ffn or None,
         "total_seconds": total_s,
         "cells": [],
     }
@@ -446,6 +456,9 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
         row["max_logp_mismatch"] = max(x["logp_mismatched_tokens"] for x in replicas)
         row["seconds_median"] = sorted(x["seconds"] for x in replicas)[len(replicas) // 2]
         row["provenance_checks"] = _provenance_checks(spec, rep["ranks"])
+        row["peak_gib_max_rank"] = round(
+            max(r.get("peak_bytes", 0) for r in rep["ranks"]) / 2**30, 2
+        )
         traces = {r["logical"]: r["runs"][0]["trace"] for r in rep["ranks"]}
         row["trace_events"] = sum(len(t) for t in traces.values())
         key = (spec.fixture, spec.layout, spec.case.name)
@@ -481,7 +494,8 @@ def _summarize(args, out: Path, cells, reports, env, world, local_world, total_s
         drift = c.get("first_drift")
         print(
             f"  {c['cell_id']:78s} {c['status']:8s} eq={c.get('bitwise_equal_all')} "
-            f"mism={c.get('max_logp_mismatch')} drift={json.dumps(drift)[:200] if drift else '-'} "
+            f"mism={c.get('max_logp_mismatch')} peak={c.get('peak_gib_max_rank')} "
+            f"drift={json.dumps(drift)[:200] if drift else '-'} "
             f"err={c['errors'][0]['message'][:160] if c['errors'] else ''}"
         )
 

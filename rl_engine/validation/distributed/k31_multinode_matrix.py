@@ -323,6 +323,25 @@ def fixture_spec(fixture: str) -> dict[str, Any]:
     return spec
 
 
+def set_routed_ffn(ffn: int) -> list[str]:
+    """Override the routed-expert FFN width of every full-geometry MoE fixture.
+
+    For GPUs whose memory does not hold the 896-expert bank at FFN 3072 (about 59 GB
+    per rank in BF16). A run with an override is its own qualification: its
+    reference must come from a run with the same override (the layout agreement
+    digest and the manifest carry the width).
+    """
+
+    if ffn <= 0:
+        raise MeshError("bad_routed_ffn", f"routed FFN must be positive, got {ffn}")
+    changed = []
+    for name, spec in FIXTURES.items():
+        if spec["routed_ffn"] and not tpm.FIXTURES[spec["base"]].get("reduced"):
+            spec["routed_ffn"] = ffn
+            changed.append(name)
+    return changed
+
+
 def resolve_stage_map(layout: K31Layout, num_layers: int) -> Any:
     """Stage map of the layout: NeMo block-aligned when it exists, else even layers."""
 
@@ -459,7 +478,8 @@ def validate_layout(
 def layout_agreement_digest(layout: K31Layout, placement: Placement, fixture: str) -> int:
     """64-bit digest every rank must agree on before any data moves."""
 
-    raw = json.dumps([asdict(layout), placement.digest(), fixture, CONTRACT]).encode()
+    routed = fixture_spec(fixture)["routed_ffn"]
+    raw = json.dumps([asdict(layout), placement.digest(), fixture, routed, CONTRACT]).encode()
     return int.from_bytes(hashlib.sha256(raw).digest()[:8], "little", signed=True)
 
 
@@ -1618,8 +1638,16 @@ def _L(tp=1, pp=1, cp=1, ep=1, sp=1) -> K31Layout:  # noqa: N802 - table shortha
 
 
 def default_cells(world: int, local_world: int) -> list[CellSpec]:
-    """The matrix for 1, 2 or 4 homogeneous nodes (``world = nodes * local_world``)."""
+    """The matrix for 1, 2 or 4 homogeneous nodes (``world = nodes * local_world``).
 
+    8 GPUs per node is the main plan; 4 GPUs per node (e.g. 2 x 4 H100) has its own,
+    smaller plan with the same kinds of cells and controls.
+    """
+
+    if local_world == 4:
+        return _cells_4gpu_nodes(world)
+    if local_world != 8:
+        raise MeshError("plan_needs_4_or_8_gpus_per_node", f"local world {local_world}")
     nodes = world // local_world
     cells: list[CellSpec] = []
     both = (FIXTURE_4L, FIXTURE_13L)
@@ -1713,6 +1741,72 @@ def default_cells(world: int, local_world: int) -> list[CellSpec]:
         cells.append(
             CellSpec(FIXTURE_4L, _L(tp=8, pp=4), case=CellCase("nc_fault_bitflip", fault=fault))
         )
+    return cells
+
+
+def _cells_4gpu_nodes(world: int) -> list[CellSpec]:
+    """The plan for 1 or 2 nodes with 4 GPUs each (world 4 or 8)."""
+
+    nodes = world // 4
+    if nodes not in (1, 2) or world % 4:
+        raise MeshError(
+            "plan_4gpu_nodes", f"4-GPU-node plan covers 1 or 2 nodes, not {world} ranks"
+        )
+    cells: list[CellSpec] = []
+    both = (FIXTURE_4L, FIXTURE_13L)
+    sp_both = (SP_FIXTURE_4L, SP_FIXTURE_13L)
+
+    def add(layouts, fixtures=both, **kw):
+        for fixture in fixtures:
+            for layout in layouts:
+                cells.append(CellSpec(fixture, layout, **kw))
+
+    add([REFERENCE_LAYOUT], repeats=2)
+    add([REFERENCE_LAYOUT], fixtures=sp_both, repeats=2)
+    add([REFERENCE_LAYOUT], fixtures=sp_both, case=ITEM35_REFERENCE_CASE)
+    sp_fault = CellCase("nc_sp_fault_rs_row", chain="item35", sp_case="nc_fault_rs_row")
+    if nodes == 1:
+        add([_L(tp=2), _L(tp=4), _L(pp=2), _L(pp=4), _L(cp=2), _L(cp=4), _L(ep=2), _L(ep=4)])
+        add([_L(tp=2, pp=2, ep=2), _L(tp=2, cp=2, ep=4), _L(pp=2, cp=2, ep=2), _L(tp=2, ep=4)])
+        for placement in ("reverse_local", "shuffled"):
+            add([_L(tp=2, cp=2, ep=4), _L(tp=2, pp=2, ep=2)], placement=placement)
+        add([_L(tp=2, sp=2), _L(tp=4, sp=4), _L(tp=2, pp=2, sp=2)], fixtures=sp_both)
+        add([_L(tp=4, sp=4)], fixtures=sp_both, placement="reverse_local")
+        add([_L(tp=2, pp=2, sp=2)], fixtures=sp_both, placement="shuffled")
+        fault = FaultSpec(layer=2, weight="o_proj", logical_rank=logical_rank(
+            _L(tp=2, pp=2), world, tp=1, cp=0, dp=0, pp=1))  # fmt: skip
+        cells.extend([
+            CellSpec(FIXTURE_4L, _L(tp=2, pp=2), case=CellCase("nc_fault_bitflip", fault=fault)),
+            CellSpec(FIXTURE_4L, _L(tp=4), case=CellCase("nc_nccl_reduce", reduce="nccl")),
+            CellSpec(FIXTURE_4L, _L(pp=2), case=CellCase("nc_pp_wire_flip", pp_wire_flip=True)),
+            CellSpec(FIXTURE_4L, _L(cp=2),
+                     case=CellCase("nc_cp_kda_zero_init", cp_kda="zero_init")),
+            CellSpec(FIXTURE_4L, _L(tp=2), case=CellCase("nc_layout_disagree"), disagree=True),
+            CellSpec(SP_FIXTURE_4L, _L(tp=4, sp=4), case=sp_fault),
+        ])  # fmt: skip
+    else:
+        add([_L(tp=8), _L(cp=8), _L(ep=8)])
+        add([_L(tp=4), _L(cp=4)], placement="round_robin_nodes")
+        add([_L(tp=4, pp=2, ep=4), _L(pp=2, ep=4), _L(cp=2, ep=8), _L(tp=2, cp=4)])
+        add([_L(tp=2, pp=2, cp=2, ep=4)])
+        add([_L(tp=4, pp=2, ep=4)], placement="node_reversed")
+        for placement in ("shuffled", "round_robin_nodes"):
+            add([_L(tp=2, pp=2, cp=2, ep=4)], placement=placement)
+        add([_L(tp=4, pp=2, sp=4), _L(tp=8, sp=8)], fixtures=sp_both)
+        add([_L(tp=4, sp=4)], fixtures=sp_both, placement="round_robin_nodes")
+        add([_L(tp=4, pp=2, sp=4)], fixtures=sp_both, placement="node_reversed")
+        fault = FaultSpec(layer=2, weight="o_proj", logical_rank=logical_rank(
+            _L(tp=4, pp=2), world, tp=3, cp=0, dp=0, pp=1))  # fmt: skip
+        cells.extend([
+            CellSpec(FIXTURE_4L, _L(tp=4, pp=2), case=CellCase("nc_fault_bitflip", fault=fault)),
+            CellSpec(FIXTURE_4L, _L(tp=8), case=CellCase("nc_nccl_reduce", reduce="nccl")),
+            CellSpec(FIXTURE_4L, _L(tp=4, pp=2),
+                     case=CellCase("nc_pp_wire_flip", pp_wire_flip=True)),
+            CellSpec(FIXTURE_4L, _L(cp=4), placement="round_robin_nodes",
+                     case=CellCase("nc_cp_kda_zero_init", cp_kda="zero_init")),
+            CellSpec(SP_FIXTURE_4L, _L(tp=4, sp=4), placement="round_robin_nodes",
+                     case=sp_fault),
+        ])  # fmt: skip
     return cells
 
 

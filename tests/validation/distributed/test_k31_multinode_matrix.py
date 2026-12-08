@@ -104,13 +104,14 @@ def test_mesh_groups_partition_world():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("world", WORLDS)
-def test_default_plan_validates(world):
-    cells = mm.default_cells(world, 8)
+@pytest.mark.parametrize("world,local", [(8, 8), (16, 8), (32, 8), (4, 4), (8, 4)])
+def test_default_plan_validates(world, local):
+    cells = mm.default_cells(world, local)
     assert len({c.cell_id for c in cells}) == len(cells)
     for c in cells:
-        p = mm.make_placement(c.placement, world, 8, layout=c.layout)
-        info = mm.validate_layout(c.layout, c.fixture, world, 8, p, tp_transport=c.tp_transport)
+        p = mm.make_placement(c.placement, world, local, layout=c.layout)
+        info = mm.validate_layout(c.layout, c.fixture, world, local, p,
+                                  tp_transport=c.tp_transport)  # fmt: skip
         assert info["dp"] * c.layout.model_ranks == world
     refs = [c for c in cells if c.layout == mm.REFERENCE_LAYOUT and c.chain == "item37"]
     sp_fixtures = {mm.SP_FIXTURE_4L, mm.SP_FIXTURE_13L}
@@ -149,19 +150,19 @@ def test_sp_rules_fail_closed():
 
 
 def test_multinode_plan_crosses_nodes():
-    for world in (16, 32):
+    for world, local in ((16, 8), (32, 8), (8, 4)):
         flags = {"tp": False, "cp": False, "ep": False, "pp": False}
-        for c in mm.default_cells(world, 8):
-            p = mm.make_placement(c.placement, world, 8, layout=c.layout)
-            info = mm.validate_layout(c.layout, c.fixture, world, 8, p)
+        for c in mm.default_cells(world, local):
+            p = mm.make_placement(c.placement, world, local, layout=c.layout)
+            info = mm.validate_layout(c.layout, c.fixture, world, local, p)
             for k, v in info["inter_node"].items():
                 flags[k] |= v
         assert all(flags.values()), (world, flags)
 
 
-@pytest.mark.parametrize("world", WORLDS)
-def test_rejected_layouts_fail_closed(world):
-    rows = mm.rejected_layouts(world, 8)
+@pytest.mark.parametrize("world,local", [(8, 8), (16, 8), (32, 8), (4, 4), (8, 4)])
+def test_rejected_layouts_fail_closed(world, local):
+    rows = mm.rejected_layouts(world, local)
     assert rows and all(r["result"] == "rejected" for r in rows), rows
     codes = {r["code"] for r in rows}
     for code in (
@@ -185,6 +186,29 @@ def test_ipc_tree_refused_across_nodes():
         mm.validate_layout(layout, mm.FIXTURE_4L, 16, 8, p, tp_transport="ipc")
     info = mm.validate_layout(layout, mm.FIXTURE_4L, 16, 8, p)
     assert info["tp_transport"] == "nccl_gather" and info["inter_node"]["tp"]
+
+
+def test_plan_refuses_other_node_sizes():
+    with pytest.raises(mm.MeshError, match="plan_needs_4_or_8_gpus_per_node"):
+        mm.default_cells(12, 6)
+    with pytest.raises(mm.MeshError, match="plan_4gpu_nodes"):
+        mm.default_cells(16, 4)
+
+
+def test_routed_ffn_override_changes_agreement_digest():
+    p = mm.make_placement("contiguous", 8, 8)
+    saved = {k: v["routed_ffn"] for k, v in mm.FIXTURES.items()}
+    before = mm.layout_agreement_digest(mm.K31Layout(ep=2), p, mm.FIXTURE_4L)
+    try:
+        changed = mm.set_routed_ffn(1024)
+        assert set(changed) == {mm.FIXTURE_4L, mm.FIXTURE_13L}
+        assert mm.fixture_spec("reduced_4layer_moe")["routed_ffn"] == 64
+        assert before != mm.layout_agreement_digest(mm.K31Layout(ep=2), p, mm.FIXTURE_4L)
+        with pytest.raises(mm.MeshError, match="bad_routed_ffn"):
+            mm.set_routed_ffn(0)
+    finally:
+        for k, v in saved.items():
+            mm.FIXTURES[k]["routed_ffn"] = v
 
 
 def test_layout_agreement_digest_changes():
