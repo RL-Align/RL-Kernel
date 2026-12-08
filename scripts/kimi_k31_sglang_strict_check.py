@@ -19,6 +19,7 @@ Runs inside the Miles Kimi-K3.1 image (SGLang + Miles) on a B200 / H100 node.
 
     * prefill scores, one request at a time and 16 concurrent;
     * greedy generations with their logprobs, one at a time and 16 concurrent;
+    * a few temperature-0.8 generations (the sampled-logprob path; not compared);
     * optionally (``--update``) the same after the Miles weight-update session
       (``update_weights_from_tensor`` with ``flattened_bucket``) that rewrites a
       router gate, its correction bias, a shared-expert projection and a KDA
@@ -33,7 +34,8 @@ Runs inside the Miles Kimi-K3.1 image (SGLang + Miles) on a B200 / H100 node.
     Independent process: re-runs the RL-Kernel operator of every captured seam
     call (``RL_KERNEL_KIMI_K31_SGLANG_CAPTURE_DIR``) from its saved inputs and
     compares the result with what the server produced, bit for bit (KDA: output
-    and the slot states after the step; router: logits, weights, ids; SiTU:
+    and the slot states after the step; router: logits, weights, ids; SiTU,
+    RMSNorm, AttnRes mix, DSA top-k and the returned selected-token logprobs:
     output). It also checks KDA state continuity: a slot's state entering a step
     equals the state the previous captured step of the same layer left there.
 
@@ -263,6 +265,21 @@ def generate(server: Server, ids: list[int], n: int) -> dict:
     return {"tokens": [t for _, t, _ in rows], "logprobs": [lp for lp, _, _ in rows]}
 
 
+def generate_sampled(server: Server, ids: list[int], n: int) -> dict:
+    """Temperature 0.8 sampling: the returned logprobs are of ``logits / temperature``
+    (not compared across servers: the tokens are random; the capture recompute checks them)."""
+    out = server.post(
+        "/generate",
+        {
+            "input_ids": ids,
+            "return_logprob": True,
+            "sampling_params": {"max_new_tokens": n, "temperature": 0.8, "ignore_eos": True},
+        },
+    )
+    rows = out["meta_info"]["output_token_logprobs"]
+    return {"tokens": [t for _, t, _ in rows], "logprobs": [lp for lp, _, _ in rows]}
+
+
 def run_many(fn, args: list, workers: int) -> list:
     if workers == 1:
         return [fn(*x) for x in args]
@@ -413,6 +430,7 @@ def cmd_probe(a: argparse.Namespace) -> None:
             ("prefill_conc16", score, [(server, p) for p in ps], 16),
             ("gen_solo", generate, gen_args, 1),
             ("gen_conc16", generate, gen_args, 16),
+            ("gen_sampled", generate_sampled, [(server, p, 8) for p in ps[:4]], 4),
         ):
             t0 = time.time()
             res[key + suffix] = run_many(fn, args, workers)
@@ -424,7 +442,9 @@ def cmd_probe(a: argparse.Namespace) -> None:
         if a.tput:
             short = ps[:16]
             args = [(server, short[i % 16], a.tput_tokens) for i in range(a.tput)]
-            run_many(generate, args[: min(4, a.tput)], min(4, a.tput))  # warm the graphs
+            # warm every batch shape the timed round hits (eager servers compile and tune
+            # per shape on first use; graph servers replay their captured graphs)
+            run_many(generate, args, a.tput)
             t0 = time.time()
             out = run_many(generate, args, a.tput)
             dt = time.time() - t0
@@ -489,14 +509,27 @@ SERIES = (
 )
 
 
+def _gen_in_window(row: dict, prompt_len: int, prefill_limit: int) -> dict:
+    """Decode steps whose query sees as many keys as the last kept prefill position."""
+    # prefill position j attends j + 2 keys and the window keeps j < prefill_limit; decode
+    # step s of a prompt of length L attends L + s keys
+    n = max(0, prefill_limit + 2 - prompt_len)
+    return {"tokens": row["tokens"][:n], "logprobs": row["logprobs"][:n]}
+
+
 def compare_runs(x: dict, y: dict, prefill_limit: int | None = None) -> dict:
-    """Series by series; ``prefill_limit`` keeps the first N scored positions per prompt."""
+    """Series by series; ``prefill_limit`` keeps the first N scored positions per prompt
+    and the decode steps that see no more keys than those positions."""
     out = {}
     for k in SERIES:
         if k in x and k in y:
             u, v = x[k], y[k]
             if prefill_limit is not None and k.startswith("prefill"):
                 u, v = [r[:prefill_limit] for r in u], [r[:prefill_limit] for r in v]
+            elif prefill_limit is not None and k.startswith("gen"):
+                lens = x["prompt_lens"]
+                u = [_gen_in_window(r, n, prefill_limit) for r, n in zip(u, lens, strict=True)]
+                v = [_gen_in_window(r, n, prefill_limit) for r, n in zip(v, lens, strict=True)]
             out[k] = compare_lists(u, v)
     return out
 
@@ -605,7 +638,121 @@ def recompute_situ(rec: dict) -> dict:
     return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
 
 
-RECOMPUTE = {"kda": recompute_kda, "router_top16": recompute_router, "situ_glu": recompute_situ}
+def recompute_rmsnorm(rec: dict) -> dict:
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.contract_seams import (
+        rms_norm,
+    )
+
+    out = rms_norm(rec["x"].cuda(), rec["weight"].cuda(), rec["eps"])
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+def recompute_attn_res(rec: dict) -> dict:
+    from rl_engine.contracts.operators.attn_res import AttnResContract
+    from rl_engine.ops.norm.attn_res import attn_res_mix
+
+    prefix = rec["prefix"].cuda()
+    out = attn_res_mix(
+        prefix, rec["bank"].cuda(), rec["norm_weight"].cuda(), rec["proj_weight"].cuda(),
+        contract=AttnResContract(hidden=prefix.shape[-1], eps=rec["eps"]), impl=rec["impl"],
+    )  # fmt: skip
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+def recompute_dsa_topk(rec: dict) -> dict:
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.contract_seams import (
+        dsa_topk,
+    )
+
+    out = dsa_topk(
+        rec["score"].cuda(), rec["starts"].cuda(), rec["ends"].cuda(), rec["topk"], rec["impl"]
+    )
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+def recompute_logp(rec: dict) -> dict:
+    """WS2 at TP 1 with the served contract's tile count: ``num_vocab_tiles`` are global
+    tiles of the whole vocabulary, so the op is TP-invariant (each rank reduces the
+    tiles of its shard, the merge runs in global tile order)."""
+    from rl_engine.contracts.operators.logprob import (
+        LogprobContract,
+        LogprobDType,
+        LogprobRole,
+        MaskSpec,
+        ReductionSpec,
+        ShardingSpec,
+    )
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.contract_seams import (
+        _logp_op,
+    )
+
+    z, ids = rec["z"].cuda(), rec["ids"].cuda().reshape(-1).long()
+    rows, vocab = z.shape
+    spec = LogprobContract(
+        role=LogprobRole.INFER,
+        dtype=LogprobDType.FP32,
+        mask=MaskSpec(num_tokens=rows, active_mask=(True,) * rows),
+        sharding=ShardingSpec(
+            tp_rank=0, tp_world_size=1, vocab_shard_bounds=((0, vocab),),
+            real_vocab_size=vocab, padded_vocab_size=vocab,
+        ),
+        reduction=ReductionSpec(),
+    )  # fmt: skip
+    out, _ = _logp_op(rec["impl"]).apply(
+        z, ids, contract=spec, num_vocab_tiles=rec["num_vocab_tiles"]
+    )
+    served = rec["out"].cuda().reshape(-1)
+    return {"out_mismatch": _eq(out, served.float()), "elements": out.numel()}
+
+
+def recompute_kda_conv(rec: dict) -> dict:
+    """#983's short conv on the captured input and conv state (the rows of live slots)."""
+    import torch
+
+    from rl_engine.ops.linear_attn.k31_short_conv import kda_short_conv, kda_short_conv_decode_
+
+    x, w = rec["x"].cuda().contiguous(), rec["weight"].cuda().contiguous()
+    before = rec["state_before"].cuda().contiguous()
+    if "seq_lens" in rec:  # extend: packed sequences, zero state where there is no prefix
+        cu = torch.tensor([0, *torch.tensor(rec["seq_lens"]).cumsum(0).tolist()],
+                          dtype=torch.int32)  # fmt: skip
+        out, after = kda_short_conv(x, w, cu, before)
+        live = slice(None)
+        out_live = out
+        served_out = rec["out"].cuda()
+    else:  # decode: one token per row; CUDA-graph pad rows (slot -1) are not compared
+        after = before.clone()
+        rows = torch.arange(x.shape[0], dtype=torch.int64, device=x.device)
+        out = kda_short_conv_decode_(x, w, after, rows, check_slots=False)
+        live = rec["slots"].cuda() >= 0
+        out_live, served_out = out[live], rec["out"].cuda()[live]
+    return {
+        "out_mismatch": _eq(out_live, served_out),
+        "state_mismatch": _eq(after[live], rec["state_after"].cuda()[live]),
+        "elements": out_live.numel(),
+    }
+
+
+def recompute_kda_norm(rec: dict) -> dict:
+    from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.kda_contract_seams import (
+        gated_norm,
+    )
+
+    out = gated_norm(rec["x"].cuda(), rec["gate"].cuda(), rec["weight"].cuda(), rec["eps"])
+    return {"out_mismatch": _eq(out, rec["out"].cuda()), "elements": out.numel()}
+
+
+RECOMPUTE = {
+    "kda": recompute_kda,
+    "router_top16": recompute_router,
+    "situ_glu": recompute_situ,
+    "rmsnorm": recompute_rmsnorm,
+    "attn_res": recompute_attn_res,
+    "dsa_topk": recompute_dsa_topk,
+    "logp": recompute_logp,
+    "kda_conv": recompute_kda_conv,
+    "kda_norm": recompute_kda_norm,
+}
 
 
 def _mismatches(row: dict) -> int:
@@ -647,6 +794,7 @@ def cmd_recompute(a: argparse.Namespace) -> None:
     )  # fmt: skip
     summary: dict[str, dict[str, dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
     kda_by_pid: dict[str, list] = defaultdict(list)
+    pruned_kept: dict[tuple[str, str, bool], int] = defaultdict(int)
     modes = set()
     for path in files:
         rec = torch.load(path, weights_only=False)
@@ -656,6 +804,14 @@ def cmd_recompute(a: argparse.Namespace) -> None:
         kind = rec["kind"]
         group = "-".join(kind.split("-")[:2])  # forward kind + weights version
         row = RECOMPUTE[seam](rec)
+        if a.prune is not None:
+            # keep the first ``prune`` matching and mismatching files of each seam and
+            # group as evidence; the rest are checked and need no disk
+            kept = pruned_kept[(seam, group, _mismatches(row) > 0)]
+            if kept >= a.prune:
+                os.remove(path)
+            else:
+                pruned_kept[(seam, group, _mismatches(row) > 0)] = kept + 1
         agg = summary[seam][group]
         agg["calls"] = agg.get("calls", 0) + 1
         agg["mismatched_calls"] = agg.get("mismatched_calls", 0) + int(_mismatches(row) > 0)
@@ -768,9 +924,11 @@ def cmd_gate(a: argparse.Namespace) -> None:
         ]
 
     def contract_ok(x: dict) -> bool:
-        """Shared-schema fields: rollout side, strict, no override, bound groups ran their
-        requested backend only (``complete`` stays false until every group has a seam)."""
-        bound = [op for op in ("kda", "situ_glu") if x["ops"][op]["requested"] != "native"]
+        """Shared-schema fields: rollout side, strict, no override, every contract group
+        bound and visited on its requested backend only (``complete``)."""
+        from rl_engine.integrations.common import kimi_k31_strict_env as contract
+
+        bound = [op for op in contract.OP_GROUPS if x["ops"][op]["requested"] != "native"]
         return (
             x["side"] == "rollout"
             and x["mode"] == "strict"
@@ -780,6 +938,7 @@ def cmd_gate(a: argparse.Namespace) -> None:
                 x["ops"][op]["visits"] > 0 and x["ops"][op]["actual"] == [x["ops"][op]["requested"]]
                 for op in bound
             )
+            and x["complete"]
         )
 
     gates["G2_ledger_and_provenance"] = {
@@ -794,9 +953,17 @@ def cmd_gate(a: argparse.Namespace) -> None:
     if rec_strict:
         groups = {f"{s}/{g}": v for s, x in rec_strict["per_seam"].items() for g, v in x.items()}
         # w1 = the fixture-init load, w2 = after the online update under test
-        needed = [f"{s}/{k}-{w}" for s in ("kda", "router_top16", "situ_glu")
+        forward_seams = ("kda", "router_top16", "situ_glu", "attn_res", "rmsnorm", "kda_conv",
+                         "kda_norm")  # fmt: skip
+        needed = [f"{s}/{k}-{w}" for s in forward_seams
                   for k in ("prefill", "decode") for w in ("w1", "w2")]  # fmt: skip
-        needed += ["kda/extend_cached-w1"]
+        # the indexer selects only once a request's keys pass the top-2048: the
+        # 3,000-token prompt's continuation chunks and the decode steps after it
+        needed += [f"dsa_topk/{k}-{w}" for k in ("extend_cached", "decode") for w in ("w1", "w2")]
+        # chunked-prefill continuation: recurrence and conv start from the slot's state
+        needed += ["kda/extend_cached-w1", "kda_conv/extend_cached-w1"]
+        # returned logprobs: sampled output tokens and prompt tokens
+        needed += [f"logp/{k}-{w}" for k in ("sample", "prompt") for w in ("w1", "w2")]
         gates["G3_strict_seams_bitwise"] = {
             "ok": rec_strict["mismatched_calls"] == 0
             and all(groups.get(n, {}).get("calls", 0) > 0 for n in needed),
@@ -827,6 +994,7 @@ def cmd_gate(a: argparse.Namespace) -> None:
             "readback_looked_strict": looked_bound,
             "ledger_verdict_as_strict": noop_verdicts,
             "mismatched_calls_per_seam": per,
+            "seams_not_rejected": sorted(s for s, n in per.items() if n == 0),
             "calls": rec_noop["calls"],
             "ledger_looked_bound": [x["ledger"] for x in rb_noop.values()],
             "probe_completed": noop is not None,
@@ -902,6 +1070,11 @@ def main() -> None:
     rc = sub.add_parser("recompute")
     rc.add_argument("--captures", required=True)
     rc.add_argument("--out", required=True)
+    rc.add_argument(
+        "--prune", type=int, default=None, metavar="N",
+        help="delete each capture once checked, keeping N matching and N mismatching files "
+        "per seam and group",
+    )  # fmt: skip
     c = sub.add_parser("compare")
     c.add_argument("a")
     c.add_argument("b")

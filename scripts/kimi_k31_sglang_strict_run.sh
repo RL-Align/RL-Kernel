@@ -14,8 +14,10 @@
 # recompute every captured seam call in a separate process, and aggregate the gates
 # into $RUN/gates.json.
 #
-# SKIP_BUILD=1 reuses an existing build; KEEP_CAPTURES=1 keeps the capture files
-# (tens of GB) after the recompute; SGLANG_EXTRA appends SGLang flags to every server.
+# SKIP_BUILD=1 reuses an existing build; KEEP_CAPTURES=1 keeps every capture file (by
+# default the recompute deletes them as it checks them, keeping a few per seam and group;
+# a 4-layer TP2 run writes ~190 GB per capture server, 13 layers at TP8 ~1.6 TB);
+# SGLANG_EXTRA appends SGLang flags to every server.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 : "${RUN:?set RUN to an output directory}"
@@ -39,7 +41,10 @@ import sglang
 print(json.dumps({
     "C": os.path.realpath(_C.__file__),
     "symbols": {s: hasattr(_C, s) for s in
-                ("kda_recurrent_fwd", "situ_glu_fwd", "k31_gate_gemm", "k31_router_topk")},
+                ("kda_recurrent_fwd", "situ_glu_fwd", "k31_gate_gemm", "k31_router_topk",
+                 "attn_res_fwd", "rmsnorm_forward", "stable_topk_per_row_out",
+                 "deterministic_logp_tile_stats", "k31_kda_short_conv_fwd",
+                 "k31_kda_short_conv_decode", "rmsnorm_gated_forward")},
     "torch": torch.__version__, "cuda": torch.version.cuda,
     "sglang": getattr(sglang, "__version__", None),
     "gpus": [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
@@ -84,10 +89,14 @@ probe native-eager native --eager --tput "$TPUT"
 
 for m in strict noop_control; do
   if [ -d "$RUN/captures-$m" ]; then
+    # each capture is deleted once checked (KEEP_CAPTURES=1 keeps them all); two matching
+    # and two mismatching files per seam and group stay as evidence
+    prune=(--prune 2)
+    [ "${KEEP_CAPTURES:-0}" = 1 ] && prune=()
     "$PY" scripts/kimi_k31_sglang_strict_check.py recompute --captures "$RUN/captures-$m" \
-      --out "$RUN/recompute-$m.json" > "$RUN/recompute-$m.log" 2>&1 || echo "recompute $m failed"
+      --out "$RUN/recompute-$m.json" ${prune[@]+"${prune[@]}"} > "$RUN/recompute-$m.log" 2>&1 \
+      || echo "recompute $m failed"
     du -sh "$RUN/captures-$m"
-    [ "${KEEP_CAPTURES:-0}" = 1 ] || rm -rf "$RUN/captures-$m"
   fi
 done
 "$PY" scripts/kimi_k31_sglang_strict_check.py gate --run-dir "$RUN" --out "$RUN/gates.json"

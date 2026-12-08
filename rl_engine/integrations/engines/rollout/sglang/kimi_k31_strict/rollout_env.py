@@ -36,9 +36,18 @@ SGLANG_PACKAGE = "rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict"
 SGLANG_MODES = ("passthrough", "strict", "noop_control")
 DEFAULT_CAPTURE_LIMIT = 8
 
-#: Contract operator groups the SGLang seams implement; the others of
-#: ``contract.OP_GROUPS`` have no SGLang seam yet (``seams.PENDING_SEAMS``).
-SEAM_OF_GROUP = {"kda": "kda", "situ_glu": "situ_glu"}
+#: Contract operator groups the SGLang seams implement (one seam per group, same name);
+#: SGLang call sites outside the contract are listed in ``seams.PENDING_SEAMS``.
+SEAM_OF_GROUP = {
+    "situ_glu": "situ_glu",
+    "attn_res": "attn_res",
+    "kda": "kda",
+    "dsa_topk": "dsa_topk",
+    "rmsnorm": "rmsnorm",
+    "logp": "logp",
+    "kda_conv": "kda_conv",
+    "kda_norm": "kda_norm",
+}
 #: Bound in strict mode but outside the contract's operator groups (no trainer
 #: counterpart under ``ARITH=v1``): one CUDA implementation, no override.
 EXTRA_SEAMS = ("router_top16",)
