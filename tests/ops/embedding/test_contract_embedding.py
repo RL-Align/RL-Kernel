@@ -187,15 +187,20 @@ def test_all_padding_batch_gives_a_zero_gradient():
 
 def test_backward_range_check_only_when_forward_skipped_it(monkeypatch):
     """No second device sync when the forward already validated the ids."""
-    calls = []
-    real = torch.aminmax
-    monkeypatch.setattr(torch, "aminmax", lambda t: calls.append(1) or real(t))
     w = _table()
     ids, dy = _ids(32), _grad(32)
+    # The forward check is real: with check_ids=True an out-of-range id is rejected there.
+    for bad in (VOCAB, -1):
+        with pytest.raises(ValueError, match="token ids must lie"):
+            contract_embedding(torch.tensor([0, bad]), w, contract=C, check_ids=True)
+    real = torch.aminmax
     for check, expected in ((True, 0), (False, 1)):
-        calls.clear()
         wr = w.clone().requires_grad_()
-        contract_embedding(ids, wr, contract=C, check_ids=check).backward(dy)
+        y = contract_embedding(ids, wr, contract=C, check_ids=check)
+        calls = []  # count range checks issued by the backward only
+        monkeypatch.setattr(torch, "aminmax", lambda t, calls=calls: calls.append(1) or real(t))
+        y.backward(dy)
+        monkeypatch.setattr(torch, "aminmax", real)
         assert len(calls) == expected, (check, len(calls))
         assert torch.equal(wr.grad, _fold_oracle(ids, dy))
 

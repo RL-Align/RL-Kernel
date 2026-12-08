@@ -300,6 +300,16 @@ def test_golden_empty_input():
     assert contract_rms_norm(x, w, contract=c, impl="golden").shape == (0, 512)
 
 
+@pytest.mark.parametrize("impl", ["k31", "cuda"])
+def test_cuda_impl_rejects_empty_cpu_input(impl):
+    """The empty fast path must not bypass the CUDA-tensor guard."""
+    c = _contract(512, 1e-6, "round_then_weight")
+    x = torch.empty(0, 512, dtype=torch.bfloat16)
+    w = torch.ones(512, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="needs a CUDA tensor"):
+        contract_rms_norm(x, w, contract=c, impl=impl)
+
+
 @pytest.mark.parametrize("impl", CUDA_IMPLS)
 def test_cuda_empty_input(impl):
     c = _contract(512, 1e-6, "round_then_weight")
@@ -372,10 +382,13 @@ def test_k31_backward_rejects_cross_device_inputs():
     x = torch.zeros(4, 512, dtype=torch.bfloat16, device="cuda:0")
     w = torch.ones(512, dtype=torch.bfloat16, device="cuda:0")
     _, rstd = _C.k31_rmsnorm_forward(x, w, 1e-6, False)
-    with pytest.raises(RuntimeError, match="device of x"):
+    # (dy, x, weight, rstd); each case moves exactly one tensor to cuda:1.
+    with pytest.raises(RuntimeError, match="dy and rstd must be on the device of x"):
         _C.k31_rmsnorm_backward_dx(x.to("cuda:1"), x, w, rstd, False)
-    with pytest.raises(RuntimeError, match="device of x"):
+    with pytest.raises(RuntimeError, match="dy and rstd must be on the device of x"):
         _C.k31_rmsnorm_backward_dx(x, x, w, rstd.to("cuda:1"), False)
+    with pytest.raises(RuntimeError, match="weight must be on the device of x"):
+        _C.k31_rmsnorm_backward_dx(x, x, w.to("cuda:1"), rstd, False)
 
 
 @needs_k31

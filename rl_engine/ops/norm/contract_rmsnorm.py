@@ -180,12 +180,13 @@ def contract_rms_norm(
     eps, order = float(contract.eps), contract.cast_order
     if impl == "golden":
         return _golden(x, weight, eps, order)
+    if impl in ("k31", "cuda") and not x.is_cuda:
+        # Before the empty fast path: an empty CPU tensor must not slip past the guard.
+        raise RuntimeError(f"impl={impl!r} needs a CUDA tensor")
     shape = x.shape
     x2d = x.reshape(-1, contract.hidden)
     if x2d.shape[0] == 0:
         return _golden(x, weight, eps, order)  # empty: no kernel launch
-    if impl in ("k31", "cuda") and not x.is_cuda:
-        raise RuntimeError(f"impl={impl!r} needs a CUDA tensor")
     if impl in ("k31", "k31_golden"):
         if contract.act_dtype != torch.bfloat16 or contract.weight_dtype != torch.bfloat16:
             raise ValueError("k31-rmsnorm-v1 is qualified for BF16 activations and weights only")
