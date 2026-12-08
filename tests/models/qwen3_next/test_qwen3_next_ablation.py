@@ -8,6 +8,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -334,6 +335,29 @@ def test_raw_bit_ablation_matrix_checks_against_its_baseline_generation():
     assert not same_baseline_provider(baseline, unlabelled)
     moved = {**twin, "checkpoint": "/models/other"}
     assert not same_baseline_provider(baseline, moved)
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_skip_profile_reaches_the_qualification_process(tmp_path, monkeypatch, ablation_tool, skip):
+    calls = []
+    monkeypatch.setattr(
+        ablation_tool, "load_l2", lambda path: (tmp_path, {"python": "py"}, tmp_path)
+    )
+    monkeypatch.setattr(
+        ablation_tool, "ablation_manifest", lambda *args: (tmp_path / "manifest.json", {})
+    )
+    monkeypatch.setattr(ablation_tool, "ablation_environment", lambda *args: {})
+
+    def run(command, **kwargs):
+        calls.append(command)
+        out = Path(command[command.index("--out") + 1])
+        (out / "ablation-result.json").write_text(json.dumps({"summary": {}}))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(ablation_tool.subprocess, "run", run)
+    argv = ["--l2-run", str(tmp_path), "--row", "A2", "--out", str(tmp_path / "out")]
+    assert ablation_tool.main(argv + (["--skip-profile"] if skip else [])) == 0
+    assert ("--skip-profile" in calls[0]) is skip
 
 
 def test_ablation_run_can_never_be_a_chain_predecessor(tmp_path):

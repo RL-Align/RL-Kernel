@@ -24,7 +24,8 @@ l2 stage:
   ``ablation-result.json``; no ``result.json`` is written, so the run can never be a
   predecessor of any stage;
 - a profile capture reruns one cell (``p1024-b4-chunked``) on both sides with all 48
-  layers traced, for the per-layer relative L2 of the drift.
+  layers traced, for the per-layer relative L2 of the drift (``--skip-profile`` leaves it out:
+  the matrix and the first drift are unchanged).
 
 A1 (``VLLM_BATCH_INVARIANT=0`` with every strict component) is run the same way; the
 certified l2 run itself is A0.
@@ -209,7 +210,7 @@ def layer_profile(paths):
 # --------------------------------------------------------------------------- execution
 
 
-def execute(manifest_path, out):
+def execute(manifest_path, out, profile=True):
     """In the qualification environment: the matrix, the profile capture, the summary."""
     import qwen3_next_l2 as l2tool
     from qwen3_next_contract import atomic_json
@@ -237,6 +238,8 @@ def execute(manifest_path, out):
         "cases": cases,
     }
     atomic_json(out / "ablation-result.json", result)
+    if not profile:
+        return result
 
     identity = l2tool.model_identity(manifest)
     fixture = load_tensor_artifact(fixture_path)
@@ -299,6 +302,7 @@ def launch(args):
                 str(manifest_path),
                 "--out",
                 str(out),
+                *(["--skip-profile"] if args.skip_profile else []),
             ],
             env=env,
             stdout=stream,
@@ -323,11 +327,16 @@ def main(argv=None):
     parser.add_argument("--row")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--execute", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--skip-profile",
+        action="store_true",
+        help="matrix and first drift only (no 48-layer capture)",
+    )
     args = parser.parse_args(argv)
     if args.execute is not None:
         if os.environ.get("VLLM_BATCH_INVARIANT") != "0":
             raise SystemExit("Ablation rows execute in qualification mode (BI=0)")
-        execute(args.execute, args.out)
+        execute(args.execute, args.out, profile=not args.skip_profile)
         return 0
     if args.l2_run is None or args.row is None:
         parser.error("--l2-run and --row are required")
