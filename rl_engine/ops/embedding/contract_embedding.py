@@ -135,7 +135,10 @@ class _ContractEmbedding(torch.autograd.Function):
         if impl == "sm90":
             from rl_engine.backends.extension import _C
 
-            return _C.embedding_sm90_forward(token_ids, weight.contiguous())
+            # The binding also normalizes ids to contiguous int64; doing it here keeps both
+            # branches visibly identical for the int32 / strided ids validate() accepts.
+            ids = token_ids.to(torch.long).contiguous()
+            return _C.embedding_sm90_forward(ids, weight.contiguous())
         return F.embedding(token_ids.long(), weight)
 
     @staticmethod
