@@ -63,10 +63,11 @@ def synthetic_prompts(path: Path, n: int = 64) -> None:
 def recipe_args(a: argparse.Namespace) -> str:
     """The W4A16 recipe's ``_recipe_train_args`` minus ``--use-rollout-logprobs`` / ``--ci-*``.
 
-    ``--loss policy`` swaps the recipe's score-centering loss (whose selected logprob is
-    Miles' ``score_centering.selected_log_probs_and_entropy``, a path item 39 does not bind)
-    for Miles' default GRPO policy loss, whose logprob goes through
-    ``math_utils.compute_log_probs`` (item 39's ``logp`` seam).
+    ``--loss policy`` swaps the recipe's score-centering loss for Miles' default GRPO policy
+    loss. Score centering asks the rollout for the top-128 logprobs, and item 40's strict
+    SGLang ``logp`` seam refuses top / token-id logprob requests (they have no strict
+    contract), so a strict arm on an item 40 head that binds ``logp`` needs ``--loss policy``.
+    Both losses' trainer logprobs go through item 39's ``logp`` seam.
     """
     loss = (
         "--loss-type score_centering --rollout-top-logprobs-num 128 --score-centering-is none "
@@ -97,6 +98,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--control", choices=("none", "stale_adapter", "skip_sync"), default="none")
     p.add_argument("--control-sync", type=int, default=2)
     p.add_argument("--loss", choices=("recipe", "policy"), default="recipe")
+    p.add_argument(
+        "--arith",
+        default=None,
+        help="strict arm: RL_KERNEL_KIMI_K31_ARITH (v1/v2/v3); default: the bindings' own default",
+    )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--nodes", type=int, default=1)
     p.add_argument("--gpus-per-node", type=int, default=8)
@@ -134,7 +140,9 @@ def main(argv: list[str] | None = None) -> int:
         f"{PREFIX}READBACK_DIR": str(out / "readback"),
     }
     if a.arm == "strict":
-        env.update({f"{PREFIX}STRICT": "1", f"{PREFIX}MODE": "strict", f"{PREFIX}ARITH": "v1"})
+        env.update({f"{PREFIX}STRICT": "1", f"{PREFIX}MODE": "strict"})
+        if a.arith:
+            env[f"{PREFIX}ARITH"] = a.arith
     for k in list(os.environ):
         if k.startswith(PREFIX):
             del os.environ[k]
@@ -197,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         "control": a.control,
         "control_sync": a.control_sync,
         "loss": a.loss,
+        "arith": a.arith or "default",
         "num_rollout": a.num_rollout,
         "nodes": a.nodes,
         "gpus_per_node": a.gpus_per_node,
