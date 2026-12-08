@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch import Tensor
 
 from rl_engine.models.qwen4.spec import Qwen4VisionSpec, VISION_PROFILE
@@ -83,7 +82,7 @@ class Qwen4HfVisionAttention(nn.Module):
         splits = [torch.split(tensor, lengths, dim=2) for tensor in (q, k, v)]
         outs = [
             _eager_attention(qs, ks, vs, scaling=self.scaling)
-            for qs, ks, vs in zip(*splits)
+            for qs, ks, vs in zip(*splits, strict=True)
         ]
         attn_out = torch.cat(outs, dim=1).reshape(seq_len, -1)
         return self.proj(attn_out)

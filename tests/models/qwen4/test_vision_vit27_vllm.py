@@ -15,7 +15,6 @@ stand-in that vLLM must converge to.
 from __future__ import annotations
 
 import importlib
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -25,10 +24,10 @@ import torch
 from rl_engine.models.qwen4.vision_geometry import vision_position_ids
 from rl_engine.models.qwen4.vision_vit import make_synthetic_pixel_values
 from rl_engine.models.qwen4.vision_weights import load_qwen4_vision_vit
+from tests.models.qwen4.hf526_env import ensure_transformers_526
 
 UPSTREAM = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
 HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
-VENV_TF = Path(__file__).resolve().parents[3] / ".venv_hf526"
 
 # vLLM main tip inspected when wiring this harness (Qwen3_VisionTransformer).
 VLLM_PINNED_SHA = "ec3d17cbb9d71e03a1ecf284392c59d97d1011e5"
@@ -88,40 +87,6 @@ def test_vllm_qwen3_vision_rope_packaging_gap_is_documented() -> None:
     assert spec.head_dim == 72
 
 
-def _purge_modules(*roots: str) -> None:
-    for name in list(sys.modules):
-        if any(name == root or name.startswith(root + ".") for root in roots):
-            del sys.modules[name]
-
-
-def _ensure_tf526() -> None:
-    """Prefer the local 5.26 venv when the process still has an older install."""
-    try:
-        import transformers
-
-        if tuple(int(x) for x in transformers.__version__.split(".")[:2]) >= (5, 26):
-            from transformers import Qwen4MoeVisionModel  # noqa: F401
-
-            return
-    except Exception:
-        pass
-    site = (
-        VENV_TF
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-    )
-    if not site.is_dir():
-        pytest.skip(f"transformers>=5.26 venv missing at {VENV_TF}")
-    _purge_modules("transformers", "huggingface_hub", "tokenizers")
-    sys.path.insert(0, str(site))
-    import transformers
-
-    if tuple(int(x) for x in transformers.__version__.split(".")[:2]) < (5, 26):
-        pytest.skip(f"need transformers>=5.26, got {transformers.__version__}")
-    from transformers import Qwen4MoeVisionModel  # noqa: F401
-
-
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_rollout_side_hf_qwen4_features_as_vllm_target() -> None:
     """Pre-merger features must match official HF Qwen4 vision (eager).
@@ -131,7 +96,7 @@ def test_rollout_side_hf_qwen4_features_as_vllm_target() -> None:
     exposes a Qwen4 vision tower, the rollout arithmetic target for QW4-57 is
     official ``Qwen4MoeVisionModel.last_hidden_state``.
     """
-    _ensure_tf526()
+    ensure_transformers_526()
     from transformers import Qwen4MoeVisionConfig, Qwen4MoeVisionModel
 
     ours = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)

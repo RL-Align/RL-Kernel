@@ -82,7 +82,13 @@ def load_qwen4_vision_vit(
     dtype: torch.dtype | None = torch.bfloat16,
     linear_backend: LinearBackend = "pytorch",
 ) -> Qwen4VisionViT:
-    """Construct (or fill) a ViT and load released BF16 vision weights."""
+    """Construct (or fill) a ViT and load released BF16 vision weights.
+
+    When ``module`` is supplied, its dtype is preserved; ``dtype`` only applies
+    to the internally constructed module (callers that build an fp32 module for
+    HF bitwise parity keep that precision).
+    """
+    constructed = module is None
     vit = (
         module
         if module is not None
@@ -90,10 +96,9 @@ def load_qwen4_vision_vit(
     )
     visual = load_visual_state_dict(checkpoint_dir, include_merger=False, device="cpu")
     state = vit_state_dict_from_visual(visual)
-    missing, unexpected = vit.load_state_dict(state, strict=True)
-    if missing or unexpected:
-        raise RuntimeError(f"vision load mismatch missing={missing} unexpected={unexpected}")
-    if dtype is not None:
+    # strict=True already raises on missing/unexpected keys.
+    vit.load_state_dict(state, strict=True)
+    if constructed and dtype is not None:
         vit = vit.to(dtype=dtype)
     vit = vit.to(device=device)
     vit.apply_freeze_policy(frozen)

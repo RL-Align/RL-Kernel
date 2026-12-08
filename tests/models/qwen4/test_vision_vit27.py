@@ -68,11 +68,32 @@ def test_geometry_cu_seqlens_and_positions() -> None:
 
 def test_pos_embed_interpolation_weights_sum_to_one() -> None:
     grid = torch.tensor([[1, 8, 8]], dtype=torch.int32)
+    side = 48
     indices, weights = vision_interpolation_indices_and_weights(
-        grid, num_grid_per_side=48, align_corners=True, spatial_merge_size=2
+        grid, num_grid_per_side=side, align_corners=True, spatial_merge_size=2
     )
     assert indices.shape == (64, 4)
     assert torch.allclose(weights.sum(dim=-1), torch.ones(64), atol=1e-5)
+    # Concrete geometry contract (not just sum-to-one): corner + mid axis sample.
+    # align_corners: src = index * (side-1) / (size-1); size=8 → factor 47/7.
+    # Token 0 is patch (h,w)=(0,0) → exact corner of the 48² table.
+    assert indices[0].tolist() == [0, 1, side, side + 1]
+    assert torch.allclose(weights[0], torch.tensor([1.0, 0.0, 0.0, 0.0]))
+    # Token with patch (0,1): w-axis src = 47/7, bilinear taps at floor/ceil.
+    src_w = 47.0 / 7.0
+    floor_w = int(src_w)
+    frac = src_w - floor_w
+    assert indices[1].tolist() == [
+        floor_w,
+        floor_w + 1,
+        side + floor_w,
+        side + floor_w + 1,
+    ]
+    assert torch.allclose(
+        weights[1],
+        torch.tensor([1.0 - frac, frac, 0.0, 0.0]),
+        atol=1e-6,
+    )
 
 
 def test_freeze_policy_explicit() -> None:
@@ -298,23 +319,26 @@ def test_pytorch_and_det_gemm_are_distinct_contracts() -> None:
     assert not torch.equal(out_pt, out_det)
 
 
-def test_rocm_track_marked_inconclusive_without_hip() -> None:
-    """QW4-57 platform column is CUDA+ROCm; ROCm has no evidence on this host."""
+def test_rocm_track_smoke_or_inconclusive() -> None:
+    """QW4-57 platform column is CUDA+ROCm; skip unless HIP + a device exist."""
     hip = getattr(torch.version, "hip", None)
-    if hip:
-        # Minimal ROCm smoke when HIP is present: construct + one forward.
-        vit = Qwen4VisionViT(depth=1, frozen=True)
-        grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
-        pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
-        if torch.cuda.is_available():
-            vit = vit.to(device="cuda", dtype=torch.bfloat16)
-            grid = grid.cuda()
-            pixels = pixels.to(device="cuda", dtype=torch.bfloat16)
-            with torch.no_grad():
-                out = vit(pixels, grid).last_hidden_state
-            assert torch.isfinite(out.float()).all()
-        return
-    pytest.skip(
-        "ROCm track INCONCLUSIVE: torch.version.hip is unset on this host; "
-        "CUDA bring-up evidence only. Do not claim ROCm parity for QW4-57."
-    )
+    if not hip:
+        pytest.skip(
+            "ROCm track INCONCLUSIVE: torch.version.hip is unset on this host; "
+            "CUDA bring-up evidence only. Do not claim ROCm parity for QW4-57."
+        )
+    if not torch.cuda.is_available():
+        pytest.skip(
+            "ROCm track: torch.version.hip is set but no HIP/CUDA device is "
+            "available; refuse a vacuous pass without a smoke forward."
+        )
+    # Minimal ROCm smoke when HIP + device are present: construct + one forward.
+    vit = Qwen4VisionViT(depth=1, frozen=True)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
+    pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
+    vit = vit.to(device="cuda", dtype=torch.bfloat16)
+    grid = grid.cuda()
+    pixels = pixels.to(device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        out = vit(pixels, grid).last_hidden_state
+    assert torch.isfinite(out.float()).all()
