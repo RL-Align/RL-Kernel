@@ -9,12 +9,13 @@ for bit (the cross-check harness verifies that claim against the released
 kernel). On CPU the transcendental functions differ in the last ulp, so CPU
 results are a structural reference only.
 
-Known exception (B200 cross-check, upstream 8bbc0e7f): in ``pow`` mode with a
-non-dyadic inverse width (the 48-wide video axes) ``torch.pow`` on CUDA and
-``libdevice.pow`` differ by up to 1 ulp in the frequency, so ``pow`` video
-tables are not bitwise here (exp2/exp, and pow with widths 32/128, are). The
-strict row-10 kernel owns bit equality for that case; this golden stays within
-2e-6 of it.
+``pow`` mode needs care. The released kernel calls ``libdevice.pow`` with
+``enable_fp_fusion=False``, so the multiplies and adds inside libdevice stay
+separate roundings. ``torch.pow`` runs the same library code built by nvcc with
+FMA contraction, which differs by 1 ulp in about a third of the exponents (B200
+probe, 2026-12-08; this golden used ``torch.pow`` until then and missed 26 of
+the 48-wide frequencies). :func:`pow256_f32` therefore spells the uncontracted
+evaluation out for base 256, where the logarithm is the constant ``8 ln 2``.
 
 Table layout (video, head_dim D): ``[tokens, D/2]``. Columns are pairs:
 ``[0, w0/2)`` time, ``[w0/2, (w0+w1)/2)`` row, rest column, with widths
@@ -25,13 +26,29 @@ the first half of its axis pairs with ``c + w/2``.
 from __future__ import annotations
 
 import math
+import struct
 from collections.abc import Sequence
 from typing import NamedTuple
 
 import torch
 from torch import Tensor
 
+from rl_engine.kernels.ops.pytorch.indexer.indexer_q import _fma_f32 as fma_f32
+
 LOG_BASE_256 = math.log(256)
+
+
+def _bits_f32(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+# Cody-Waite split of ln 2 for the logarithm (ln2_hi has 16 significant bits, so
+# 8 * ln2_hi and 8 * ln2_lo are exact) and for the exp reduction.
+_LOG_LN2_HI = _bits_f32(0x3F317200)
+_LOG_LN2_LO = _bits_f32(0x35BFBE8E)
+_EXP_LOG2E = _bits_f32(0x3FB8AA3B)
+_EXP_LN2_HI = _bits_f32(0x3F317218)
+_EXP_LN2_LO = _bits_f32(0xB102E308)
 
 
 class RotaryPhases(NamedTuple):
@@ -44,6 +61,37 @@ def _f32(value: float, device: torch.device) -> Tensor:
     return torch.tensor(value, dtype=torch.float32, device=device)
 
 
+def pow256_f32(exponent: Tensor) -> Tensor:
+    """``256 ** e`` for fp32 ``e`` in ``[0, 1)`` as uncontracted fp32 ``powf`` computes it.
+
+    Every line below is one fp32 rounding (eager ops never fuse); ``fma_f32`` is a
+    correctly rounded fp32 fma and ``torch.exp2`` is the ``ex2.approx`` instruction
+    on CUDA. ``log(256)`` is carried as the double-float ``(hi, lo)``; ``e * log``
+    is a double-float product; ``exp`` reduces by ``j = trunc(p * log2 e)`` with a
+    two-step Cody-Waite ``ln 2``, scales ``ex2`` by ``2**j`` and adds ``exp * lo``
+    with one fma. The phase-table exponents ``2i/w`` stay inside ``[0, 1)``.
+    """
+    e = exponent.to(torch.float32)
+    dev = e.device
+    log_hi_part, log_lo_part = _f32(8 * _LOG_LN2_HI, dev), _f32(8 * _LOG_LN2_LO, dev)
+    log_hi = log_hi_part + log_lo_part
+    log_lo = (log_hi_part - log_hi) + log_lo_part
+    zero = torch.zeros_like(e)
+    product_hi = e * log_hi
+    product_err = fma_f32(e, log_hi.expand_as(e), -product_hi)
+    product_err = fma_f32(e, log_lo.expand_as(e), product_err)
+    product_err = fma_f32(zero, log_hi.expand_as(e), product_err)
+    hi = product_hi + product_err
+    lo = (product_hi - hi) + product_err
+    log2e = _f32(_EXP_LOG2E, dev)
+    j = torch.trunc(hi * log2e)
+    reduced = fma_f32(j, _f32(-_EXP_LN2_HI, dev).expand_as(e), hi)
+    reduced = fma_f32(j, _f32(-_EXP_LN2_LO, dev).expand_as(e), reduced)
+    scale = ((j.to(torch.int32) + 127) << 23).view(torch.float32)
+    power = torch.exp2(reduced * log2e) * scale
+    return torch.where(torch.isinf(power), power, fma_f32(power, lo, power))
+
+
 def _frequency(index: Tensor, inverse_width: Tensor, mode: str) -> Tensor:
     """fp32 frequency ``256^(-2i/w)`` in the released op order for ``mode``."""
     if mode == "exp2":
@@ -51,7 +99,7 @@ def _frequency(index: Tensor, inverse_width: Tensor, mode: str) -> Tensor:
     if mode == "pow":
         exponent = (index * 2.0) * inverse_width
         # div_rn(1, pow(256, e)): an IEEE division, not a reciprocal instruction.
-        return _f32(1.0, index.device) / torch.pow(_f32(256.0, index.device), exponent)
+        return _f32(1.0, index.device) / pow256_f32(exponent)
     if mode == "exp":
         exponent = (index * -2.0) * inverse_width
         return torch.exp(exponent * _f32(LOG_BASE_256, index.device))
@@ -132,11 +180,6 @@ def temporal_rotary(
     return RotaryPhases(torch.cos(angle).to(dtype), torch.sin(angle).to(dtype), (dim,))
 
 
-def _fma_f32(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
-    """fp32 fused multiply-add via float64 (product exact; one rounding of the sum, then fp32)."""
-    return (a.double() * b.double() + c.double()).to(torch.float32)
-
-
 def apply_rotary(
     x: Tensor,
     phases: RotaryPhases,
@@ -185,7 +228,7 @@ def apply_rotary(
         if x.dtype != torch.float32:
             value = value.to(x.dtype).to(torch.float32)
     elif fused:
-        value = _fma_f32(head, c, signed_other * s)
+        value = fma_f32(head, c, signed_other * s)
     else:
         value = head * c + signed_other * s
     out = torch.cat((value, own[..., rot:]), dim=-1)
