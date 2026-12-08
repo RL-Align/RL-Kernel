@@ -71,18 +71,18 @@ Ablations (`[12288, 7168]` unless named; B rows: backend baseline; A rows: one f
 | A3_tree_route_change_b_proj | 70.47% / 100.0% / 30848 |
 | A4_control_tree_split_k | 0.00% / 0.0% / 0 |
 
-Performance (median of CUDA events, cold L2). Copy 1107 GB/s, read 1150 GB/s, measured dense BF16 230 TFLOP/s. ms (TFLOP/s); `-`: scalar route not timed above 128 rows.
+Performance (median of CUDA events, cold L2). Copy 1107 GB/s, read 1150 GB/s, measured dense BF16 230 TFLOP/s. ms (TFLOP/s); `-`: scalar route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.
 
 | shape | M | tree route | native cuBLAS (F.linear) | det-gemm-tree (SM90 / scalar) |
 |---|---|---|---|---|
-| 32x7168 | 1 | scalar | 0.012 (0.0) | 0.387 (0.0) |
-| 32x7168 | 16 | scalar | 0.011 (0.7) | 0.408 (0.0) |
-| 32x7168 | 128 | scalar | 0.012 (4.8) | 0.414 (0.1) |
+| 32x7168 | 1 | scalar | 0.012 (0.0) | 0.387 (0.0)* |
+| 32x7168 | 16 | scalar | 0.011 (0.7) | 0.408 (0.0)* |
+| 32x7168 | 128 | scalar | 0.012 (4.8) | 0.414 (0.1)* |
 | 32x7168 | 1024 | scalar | 0.024 (19.9) | - |
 | 32x7168 | 4096 | scalar | 0.088 (21.3) | - |
-| 96x7168 | 1 | scalar | 0.012 (0.1) | 0.395 (0.0) |
-| 96x7168 | 16 | scalar | 0.012 (1.8) | 0.414 (0.1) |
-| 96x7168 | 128 | scalar | 0.016 (10.8) | 0.414 (0.4) |
+| 96x7168 | 1 | scalar | 0.012 (0.1) | 0.395 (0.0)* |
+| 96x7168 | 16 | scalar | 0.012 (1.8) | 0.414 (0.1)* |
+| 96x7168 | 128 | scalar | 0.016 (10.8) | 0.414 (0.4)* |
 | 96x7168 | 1024 | scalar | 0.032 (44.4) | - |
 | 96x7168 | 4096 | scalar | 0.072 (78.6) | - |
 | 128x7168 | 1 | sm90 | 0.018 (0.1) | 0.038 (0.0) |
@@ -130,9 +130,9 @@ Performance (median of CUDA events, cold L2). Copy 1107 GB/s, read 1150 GB/s, me
 | 7168x12288 | 128 | sm90 | 0.279 (81.0) | 0.856 (26.3) |
 | 7168x12288 | 1024 | sm90 | 1.032 (174.8) | 3.309 (54.5) |
 | 7168x12288 | 4096 | sm90 | 3.471 (207.9) | 14.457 (49.9) |
-| 7168x33792 | 1 | scalar | 0.440 (1.1) | 5.780 (0.1) |
-| 7168x33792 | 16 | scalar | 0.465 (16.7) | 6.574 (1.2) |
-| 7168x33792 | 128 | scalar | 0.500 (124.1) | 28.674 (2.2) |
+| 7168x33792 | 1 | scalar | 0.440 (1.1) | 5.780 (0.1)* |
+| 7168x33792 | 16 | scalar | 0.465 (16.7) | 6.574 (1.2)* |
+| 7168x33792 | 128 | scalar | 0.500 (124.1) | 28.674 (2.2)* |
 | 7168x33792 | 1024 | scalar | 3.080 (161.1) | - |
 | 7168x33792 | 4096 | scalar | 9.829 (201.9) | - |
 | 12288x128 | 1 | sm90 | 0.012 (0.3) | 0.033 (0.1) |

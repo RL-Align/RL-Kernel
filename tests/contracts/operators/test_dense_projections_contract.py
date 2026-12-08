@@ -13,6 +13,7 @@ from rl_engine.contracts.operators.dense_projections import (
     K31_TEXT_PREFIX,
     ProjectionFamily,
     det_gemm_tree_route,
+    k31_pinned_config,
     kimi_k31_dense_projection_contract,
     scalar_leaf_widths,
 )
@@ -21,35 +22,9 @@ _KDA = [i for i in range(1, 94) if i % 4 != 0 and i != 93]  # 1-based, as in the
 _FULL = [4 * i for i in range(1, 24)] + [93]
 
 # Fields of moonshotai/Kimi-K3.1-Pro@80aff651 config.json that item 09 reads.
-K31_CONFIG = {
-    "tie_word_embeddings": False,
-    "text_config": {
-        "dtype": "bfloat16",
-        "hidden_size": 7168,
-        "num_hidden_layers": 93,
-        "vocab_size": 163840,
-        "num_attention_heads": 96,
-        "q_lora_rank": 1536,
-        "kv_lora_rank": 512,
-        "qk_nope_head_dim": 128,
-        "qk_rope_head_dim": 64,
-        "v_head_dim": 128,
-        "mla_use_output_gate": True,
-        "intermediate_size": 33792,
-        "moe_intermediate_size": 3072,
-        "num_shared_experts": 2,
-        "routed_expert_hidden_size": 3584,
-        "first_k_dense_replace": 1,
-        "moe_layer_freq": 1,
-        "linear_attn_config": {
-            "num_heads": 96,
-            "head_dim": 128,
-            "kda_layers": _KDA,
-            "full_attn_layers": _FULL,
-        },
-        "dsa_config": {"dsa_layers": _FULL, "index_num_heads": 32, "index_head_dim": 128},
-    },
-}
+K31_CONFIG = k31_pinned_config()
+assert K31_CONFIG["text_config"]["linear_attn_config"]["kda_layers"] == _KDA
+assert K31_CONFIG["text_config"]["dsa_config"]["dsa_layers"] == _FULL
 
 # (out, in) and instance count of every family, read from the shard headers and
 # model.safetensors.index.json of the pinned revision.

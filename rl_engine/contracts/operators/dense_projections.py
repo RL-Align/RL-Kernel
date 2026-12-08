@@ -41,6 +41,49 @@ K31_TEXT_PREFIX = "language_model."
 NEMO_REFERENCE = "NVIDIA-NeMo/Automodel@6797b5e9579a:nemo_automodel/components/models/kimi_k3"
 SGLANG_REFERENCE = "sgl-project/sglang@9e29fd260f8b:python/sglang/srt/models/kimi_k3.py"
 
+# Fields of the pinned config.json that this contract reads (1-based layer lists, as in the
+# config). Kept here so benchmarks and tools need not import the test package.
+_K31_KDA_LAYERS = tuple(i for i in range(1, 94) if i % 4 != 0 and i != 93)
+_K31_FULL_ATTN_LAYERS = tuple(4 * i for i in range(1, 24)) + (93,)
+
+
+def k31_pinned_config() -> dict:
+    """A fresh copy of the ``config.json`` fields of ``K31_CHECKPOINT`` that item 09 reads."""
+    return {
+        "tie_word_embeddings": False,
+        "text_config": {
+            "dtype": "bfloat16",
+            "hidden_size": 7168,
+            "num_hidden_layers": 93,
+            "vocab_size": 163840,
+            "num_attention_heads": 96,
+            "q_lora_rank": 1536,
+            "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "mla_use_output_gate": True,
+            "intermediate_size": 33792,
+            "moe_intermediate_size": 3072,
+            "num_shared_experts": 2,
+            "routed_expert_hidden_size": 3584,
+            "first_k_dense_replace": 1,
+            "moe_layer_freq": 1,
+            "linear_attn_config": {
+                "num_heads": 96,
+                "head_dim": 128,
+                "kda_layers": list(_K31_KDA_LAYERS),
+                "full_attn_layers": list(_K31_FULL_ATTN_LAYERS),
+            },
+            "dsa_config": {
+                "dsa_layers": list(_K31_FULL_ATTN_LAYERS),
+                "index_num_heads": 32,
+                "index_head_dim": 128,
+            },
+        },
+    }
+
+
 # csrc/cuda/gemm/det_gemm_kernel.cu: SM90 tile and tree limits.
 TREE_LEAF = 32  # BK, and the scalar path's maximum leaf width
 SM90_BN = 64
@@ -451,6 +494,7 @@ __all__ = [
     "TREE_LEAF",
     "TREE_PROFILE",
     "det_gemm_tree_route",
+    "k31_pinned_config",
     "kimi_k31_dense_projection_contract",
     "scalar_leaf_widths",
 ]

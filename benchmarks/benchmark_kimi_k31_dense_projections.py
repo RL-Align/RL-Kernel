@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from rl_engine.contracts.operators.dense_projections import (
     K31_CHECKPOINT,
+    k31_pinned_config,
     kimi_k31_dense_projection_contract,
 )
 
@@ -39,6 +40,7 @@ DEV = "cuda"
 ROWS = 1024
 DECODE_ROWS = 48  # rows recomputed one at a time
 M_SWEEP = (1, 16, 128, 1024, 4096)
+SLOW_ITERS, SLOW_WARMUP = 5, 2  # timed samples / warm-up calls for scalar-route cells
 COLORS = {"native": "#d1495b", "tree": "#00798c", "nosplitk": "#edae49"}
 LABELS = {
     "native": "native cuBLAS (F.linear)",
@@ -48,9 +50,7 @@ LABELS = {
 
 
 def contract():
-    from tests.contracts.operators.test_dense_projections_contract import K31_CONFIG
-
-    return kimi_k31_dense_projection_contract(K31_CONFIG)
+    return kimi_k31_dense_projection_contract(k31_pinned_config())
 
 
 def nosplitk_ready() -> bool:
@@ -262,14 +262,17 @@ def run_ablations(rows):
     # A4 (control, expected 0): tree split-K on vs off at decode.
     f = weight(128, 7168, 30)
     prev = os.environ.get("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT")
-    os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = "0"
-    serial = _C.det_gemm_fwd_rhs_transposed(x[:1], f)
-    os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = "4"
-    res["A4_control_tree_split_k"] = diff_stats(_C.det_gemm_fwd_rhs_transposed(x[:1], f), serial)
-    if prev is None:
-        os.environ.pop("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT")
-    else:
-        os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = prev
+    try:
+        os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = "0"
+        serial = _C.det_gemm_fwd_rhs_transposed(x[:1], f)
+        os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = "4"
+        split = _C.det_gemm_fwd_rhs_transposed(x[:1], f)
+    finally:  # never leak the override into the perf part
+        if prev is None:
+            os.environ.pop("RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT", None)
+        else:
+            os.environ["RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT"] = prev
+    res["A4_control_tree_split_k"] = diff_stats(split, serial)
     if nosplitk_ready():
         # A5: plain cuBLASLt on kda.b_proj, decode vs prefill (what NOSPLITK_PAD_OUT fixes).
         plain = torch.cat([torch.mm(x[i : i + 1], b.t()) for i in range(DECODE_ROWS)])
@@ -307,9 +310,12 @@ def run_perf(quick):
                 slow = arm == "tree" and routes["fwd"] == "scalar"
                 if slow and m > 128:
                     continue  # the scalar kernel is orders of magnitude slower
-                iters = 3 if slow else 20
-                ms = bench_ms(lambda a=arm, x=x, w=w: run(a, x, w), iters=iters, warmup=1)
+                # Scalar-route cells take 0.4-29 ms per call: fewer samples, recorded per cell
+                # and marked in the summary, so those cells are not read as the 20-sample ones.
+                iters, warmup = (SLOW_ITERS, SLOW_WARMUP) if slow else (20, 3)
+                ms = bench_ms(lambda a=arm, x=x, w=w: run(a, x, w), iters=iters, warmup=warmup)
                 row[f"{arm}_ms"] = ms
+                row[f"{arm}_iters"] = [warmup, iters]
                 row[f"{arm}_tflops"] = 2 * m * out_f * in_f / (ms * 1e-3) / 1e12
             perf["rows"].append(row)
         del w
@@ -318,6 +324,10 @@ def run_perf(quick):
 
 
 # --------------------------------------------------------------------------- part C
+
+
+def _mark(row, arm):
+    return "*" if row.get(f"{arm}_iters", [3, 20])[1] < 20 else ""
 
 
 def _fmt(s):
@@ -389,7 +399,9 @@ def write_summary(abl, perf, path):
             f"Performance (median of CUDA events, cold L2). Copy {perf['copy_gbs']:.0f} GB/s, "
             f"read {perf.get('read_gbs', 0):.0f} GB/s, "
             f"measured dense BF16 {perf['bf16_tflops']:.0f} TFLOP/s. ms (TFLOP/s); `-`: scalar "
-            "route not timed above 128 rows.",
+            "route not timed above 128 rows. Median of 20 samples per cell (warm-up calls and "
+            "samples of every cell in `perf.json` `<arm>_iters`); `*`: scalar-route cell with "
+            "fewer samples, an order-of-magnitude figure, not comparable to the 20-sample cells.",
             "",
         ]
         a = [x for x in ("native", "tree", "nosplitk") if any(f"{x}_ms" in r for r in perf["rows"])]
@@ -399,7 +411,10 @@ def write_summary(abl, perf, path):
         ]
         for r in perf["rows"]:
             cells = " | ".join(
-                f"{r[f'{x}_ms']:.3f} ({r[f'{x}_tflops']:.1f})" if f"{x}_ms" in r else "-" for x in a
+                f"{r[f'{x}_ms']:.3f} ({r[f'{x}_tflops']:.1f}){_mark(r, x)}"
+                if f"{x}_ms" in r
+                else "-"
+                for x in a
             )
             lines.append(f"| {r['shape']} | {r['m']} | {r['routes']['fwd']} | {cells} |")
     Path(path).write_text("\n".join(lines) + "\n")
