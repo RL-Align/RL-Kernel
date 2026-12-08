@@ -72,6 +72,15 @@ def test_arith_v3_is_v2_with_the_tile_tree_norm_dweight():
         256: "rmsnorm-gated-sigmoid-cuda-v2",
     }
     assert set(env.ARITH_PARAMS) == set(env.ARITH_BACKENDS)
+    assert env.profile_id("kda_norm", "cuda", "v3") == "rmsnorm-gated-sigmoid-cuda-v2"
+    assert env.profile_id("kda_norm", "cuda", "v2") == "rmsnorm-gated-sigmoid-cuda-v1"
+    assert env.profile_id("kda_norm", "cuda", "v1") == "rmsnorm-gated-sigmoid-cuda-v1"
+    for version in env.ARITH_BACKENDS:
+        for key, profile in env.PROFILES.items():
+            if key != ("kda_norm", "cuda"):
+                assert env.profile_id(*key, version) == profile
+    with pytest.raises(ValueError, match="unknown ARITH"):
+        env.profile_id("kda", "cuda", "v9")
 
 
 @pytest.mark.parametrize("version,tile_rows", [("v2", 0), ("v3", 256)])

@@ -144,6 +144,18 @@ PROFILES: dict[tuple[str, str], str] = {
 }
 
 
+def profile_id(group: str, backend: str, arith_version: str) -> str | None:
+    """Profile id of ``group`` on ``backend`` under contract ``arith_version``; the one lookup
+    the trainer and the rollout both record. Only ``kda_norm`` on ``cuda`` depends on the
+    version (its dweight reduction, :data:`KDA_NORM_CUDA_PROFILES`); every other id is
+    :data:`PROFILES` ``[(group, backend)]``."""
+    if arith_version not in ARITH_PARAMS:
+        raise ValueError(f"unknown ARITH {arith_version!r}; expected one of {tuple(ARITH_PARAMS)}")
+    if (group, backend) == ("kda_norm", "cuda"):
+        return KDA_NORM_CUDA_PROFILES[ARITH_PARAMS[arith_version]["kda_norm_dw_tile_rows"]]
+    return PROFILES.get((group, backend))
+
+
 def backend_env_var(op: str) -> str:
     if op not in OP_GROUPS:
         raise ValueError(f"unknown Kimi-K3.1 operator group {op!r}; expected one of {OP_GROUPS}")
@@ -267,6 +279,7 @@ __all__ = [
     "OP_GROUPS",
     "PREFIX",
     "PROFILES",
+    "profile_id",
     "READBACK_DIR",
     "RL_KERNEL_ROOT",
     "STRICT",
