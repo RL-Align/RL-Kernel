@@ -43,9 +43,7 @@ import torch.multiprocessing as mp
 import rl_engine.backends.cuda.ffn.ffn as cuda_ffn
 import rl_engine.ops.gemm.det_gemm as det_gemm_module
 from rl_engine.distributed import TorchDistributedDeterministicCollective
-from rl_engine.integrations.engines.train.megatron.runtime import (
-    _canonical_column_input_gradient,
-)
+from rl_engine.integrations.engines.train.megatron.runtime import _canonical_column_input_gradient
 
 CANONICAL_ENV = "RL_KERNEL_STRICT_CANONICAL_TP"
 CANONICAL_TP = 8
@@ -171,7 +169,10 @@ def test_local_subtree_then_rank_tree_is_the_canonical_tree(
     for tp in (size for size in PHYSICAL_TPS if canonical % size == 0):
         per_rank = canonical // tp
         rank_inputs = torch.stack(
-            [_balanced_tree_sum(leaves[r * per_rank : (r + 1) * per_rank].clone()) for r in range(tp)]
+            [
+                _balanced_tree_sum(leaves[r * per_rank : (r + 1) * per_rank].clone())
+                for r in range(tp)
+            ]
         )
         assert torch.equal(_balanced_tree_sum(rank_inputs), expected), f"TP{tp} of C{canonical}"
 
@@ -272,7 +273,8 @@ def test_rollout_ffn_rejects_canonical_tp_that_is_not_a_multiple(monkeypatch) ->
 
 
 # --------------------------------------------------------------------------- #
-# Multi-process: training and rollout TP groups side by side over Gloo.
+# Multi-process: training and rollout TP groups side by side over Gloo (CPU)
+# and over NCCL (one CUDA GPU per rank).
 # --------------------------------------------------------------------------- #
 
 _WORLD = 8
@@ -281,13 +283,17 @@ _WORLD = 8
 _PAIRS = ((1, 1), (1, 4), (2, 4), (4, 2), (4, 4), (4, 1), (2, 2), (1, 2))
 
 
-def _worker(rank: int, port: int, queue: Any) -> None:
+def _worker(rank: int, port: int, queue: Any, backend: str = "gloo") -> None:
     import torch.distributed as dist
 
     os.environ[CANONICAL_ENV] = str(CANONICAL_TP)
     _install_cpu_gemms(_Patch())
+    device = torch.device("cpu")
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
+        device = torch.device("cuda", rank)
     dist.init_process_group(
-        "gloo",
+        backend,
         init_method=f"tcp://127.0.0.1:{port}",
         rank=rank,
         world_size=_WORLD,
@@ -301,10 +307,12 @@ def _worker(rank: int, port: int, queue: Any) -> None:
             for (side, start, size), group in zip(sides, groups):
                 if not start <= rank < start + size:
                     continue
-                collective = TorchDistributedDeterministicCollective(group=group, device="cpu")
+                collective = TorchDistributedDeterministicCollective(group=group, device=device)
                 try:
-                    partial = _ffn_local_partial(weights, size, rank - start)
-                    output = collective.all_reduce(partial)
+                    # The local canonical partial stays on the CPU stand-in GEMMs; only the
+                    # rank tree runs on the backend under test.
+                    partial = _ffn_local_partial(weights, size, rank - start).to(device)
+                    output = collective.all_reduce(partial).cpu()
                 finally:
                     collective.close()
                 if rank == start:
@@ -320,7 +328,7 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def test_gloo_training_and_rollout_tp_pairs_agree_bitwise(monkeypatch) -> None:
+def _run_tp_pairs(monkeypatch, backend: str) -> None:
     _install_cpu_gemms(monkeypatch)
     monkeypatch.setenv(CANONICAL_ENV, str(CANONICAL_TP))
     reference = _canonical_ffn_reference(_ffn_weights(1207, torch.bfloat16))
@@ -329,7 +337,7 @@ def test_gloo_training_and_rollout_tp_pairs_agree_bitwise(monkeypatch) -> None:
     queue = context.Queue()
     port = _free_port()
     processes = [
-        context.Process(target=_worker, args=(rank, port, queue)) for rank in range(_WORLD)
+        context.Process(target=_worker, args=(rank, port, queue, backend)) for rank in range(_WORLD)
     ]
     for process in processes:
         process.start()
@@ -350,3 +358,15 @@ def test_gloo_training_and_rollout_tp_pairs_agree_bitwise(monkeypatch) -> None:
         label = f"training TP{train_tp} / rollout TP{rollout_tp}"
         assert torch.equal(training, rollout), label
         assert torch.equal(training, reference), label
+
+
+def test_gloo_training_and_rollout_tp_pairs_agree_bitwise(monkeypatch) -> None:
+    _run_tp_pairs(monkeypatch, "gloo")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD,
+    reason="requires eight visible CUDA GPUs",
+)
+def test_nccl_training_and_rollout_tp_pairs_agree_bitwise(monkeypatch) -> None:
+    _run_tp_pairs(monkeypatch, "nccl")

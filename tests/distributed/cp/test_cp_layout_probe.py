@@ -86,7 +86,9 @@ class CPLayoutReport:
         return self.local_offsets_ok and self.zigzag_positions_ok
 
 
-def probe_cp_layout(true_lengths: tuple[int, ...], *, tp: int, cp: int, alignment: int) -> CPLayoutReport:
+def probe_cp_layout(
+    true_lengths: tuple[int, ...], *, tp: int, cp: int, alignment: int
+) -> CPLayoutReport:
     padded = tuple(_round_up(length, alignment) for length in true_lengths)
     report = CPLayoutReport(tp, cp, alignment, tuple(true_lengths), padded)
     cu = [0]
@@ -130,9 +132,7 @@ def probe_cp_layout(true_lengths: tuple[int, ...], *, tp: int, cp: int, alignmen
         try:
             report.zigzag_positions_ok = all(
                 list(
-                    _megatron_zigzag_layout(
-                        padded_length // cp, cp_rank=rank, cp_world_size=cp
-                    )[0]
+                    _megatron_zigzag_layout(padded_length // cp, cp_rank=rank, cp_world_size=cp)[0]
                 )
                 == zigzag_rank_positions(padded_length, cp, rank)
                 for rank in range(cp)
