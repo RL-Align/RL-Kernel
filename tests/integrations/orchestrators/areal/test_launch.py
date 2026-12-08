@@ -501,6 +501,7 @@ def test_a_strict_run_with_two_context_parallelisms_is_refused(tmp_path: Path) -
     with pytest.raises(SystemExit, match="training CP=2, rollout CP=1"):
         _prepare(path, tmp_path, mode="strict")
 
+
 def _write_readbacks(directory: Path, *, calls: int = 1) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for target, framework in (("training", "megatron"), ("rollout", "vllm")):
@@ -517,6 +518,7 @@ def _write_readbacks(directory: Path, *, calls: int = 1) -> None:
         }
         payload = {
             "framework": framework,
+            "canonical_layout": {"RL_KERNEL_STRICT_CANONICAL_TP": "4"},
             "target": target,
             "plan": {"schema_version": "rlkernel.debug_matrix.v1", "cases": cases},
             "installed_hooks": {module: "fake" for module in cases},

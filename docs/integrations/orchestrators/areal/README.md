@@ -189,6 +189,14 @@ times and by different people:
 The second gate cannot run at startup: at that moment no forward has happened, so
 a "did it execute" check would fail on every honest run.
 
+The execution gate also refuses a run whose two sides recorded different
+reduction layouts. Every readback carries the `canonical_layout` its process
+actually read, so a run that executed every route and still reduced over two
+different trees (four shards on one side, two on the other) fails here instead of
+being quoted as a strict result. The launcher refuses the *declared* version of
+that pair before the run starts; this is the evidence half, and it is the only
+half that can catch a worker started by hand.
+
 `launch.py` applies the execution gate automatically for `strict` runs that have a
 readback directory, and turns a disagreement into a non-zero exit:
 

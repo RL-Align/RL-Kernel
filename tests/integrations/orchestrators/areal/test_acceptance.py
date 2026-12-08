@@ -16,9 +16,12 @@ AREAL_CONFIG = """
 scheduler:
   type: local
 actor:
+  backend: megatron:d1p1t1
   scheduling_spec:
     - cmd: python3 -m areal.infra.rpc.rpc_server
       env_vars: {}
+rollout:
+  backend: vllm:d1p1t1
 """
 
 

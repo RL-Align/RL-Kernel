@@ -16,8 +16,17 @@ from pathlib import Path
 
 from rl_engine.integrations.orchestrators.areal import verify
 
+_TREE = {"RL_KERNEL_STRICT_CANONICAL_TP": "4"}
 
-def _payload(*, target: str, modules=("attention", "ffn", "logp"), calls: int = 1, fallbacks=()):
+
+def _payload(
+    *,
+    target: str,
+    modules=("attention", "ffn", "logp"),
+    calls: int = 1,
+    fallbacks=(),
+    layout=_TREE,
+):
     cases = {}
     for module in ("attention", "ffn", "logp"):
         selected = "R/R" if module in modules else "P/P"
@@ -49,6 +58,7 @@ def _payload(*, target: str, modules=("attention", "ffn", "logp"), calls: int = 
         "framework": "megatron" if target == "training" else "vllm",
         "target": target,
         "plan": {"schema_version": "rlkernel.debug_matrix.v1", "cases": cases},
+        "canonical_layout": layout,
         "installed_hooks": {module: f"fake.{module}.forward" for module in modules},
         "fallbacks": list(fallbacks),
         "profile_calls": {},
@@ -180,3 +190,55 @@ def test_cli_accepts_a_custom_expected_target(tmp_path: Path) -> None:
     _write(tmp_path, "megatron-training-1.json", _payload(target="training"))
 
     assert verify.main(["--readbacks", str(tmp_path), "--expect-target", "training"]) == 0
+
+
+def test_two_sides_with_different_layouts_are_refused(tmp_path: Path) -> None:
+    """Every route can execute and the numbers still not be comparable."""
+    _write(
+        tmp_path,
+        "megatron-training-1.json",
+        _payload(target="training", layout={"RL_KERNEL_STRICT_CANONICAL_TP": "4"}),
+    )
+    _write(
+        tmp_path,
+        "vllm-rollout-1.json",
+        _payload(target="rollout", layout={"RL_KERNEL_STRICT_CANONICAL_TP": "2"}),
+    )
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert verdict.ok is False
+    assert any("different trees" in failure for failure in verdict.failures())
+
+
+def test_a_side_that_recorded_no_layout_is_refused(tmp_path: Path) -> None:
+    _write(tmp_path, "megatron-training-1.json", _payload(target="training", layout=None))
+    _write(tmp_path, "vllm-rollout-1.json", _payload(target="rollout"))
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert verdict.ok is False
+    assert any("records no canonical layout" in failure for failure in verdict.failures())
+
+
+def test_a_target_that_recorded_two_layouts_is_refused(tmp_path: Path) -> None:
+    """One side is several processes; they have to agree with each other too."""
+    _write(tmp_path, "megatron-training-1.json", _payload(target="training"))
+    _write(tmp_path, "vllm-rollout-1.json", _payload(target="rollout"))
+    _write(
+        tmp_path,
+        "vllm-rollout-2.json",
+        _payload(target="rollout", layout={"RL_KERNEL_STRICT_CANONICAL_TP": "8"}),
+    )
+
+    verdict = verify.check_directory(tmp_path)
+
+    assert verdict.ok is False
+    assert any("more than one reduction layout" in failure for failure in verdict.failures())
+
+
+def test_a_native_verdict_does_not_judge_the_layout(tmp_path: Path) -> None:
+    _write(tmp_path, "megatron-training-1.json", _payload(target="training", layout=None))
+    _write(tmp_path, "vllm-rollout-1.json", _payload(target="rollout", layout=None))
+
+    assert verify.check_directory(tmp_path, require_strict=False).ok is True

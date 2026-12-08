@@ -62,10 +62,16 @@ class RunVerdict:
     missing_targets: tuple[str, ...] = ()
     unreadable: tuple[str, ...] = field(default=())
     expected_targets: tuple[str, ...] = DEFAULT_EXPECTED_TARGETS
+    layout_issues: tuple[str, ...] = field(default=())
 
     @property
     def ok(self) -> bool:
-        return not self.missing_targets and not self.unreadable and all(f.ok for f in self.files)
+        return (
+            not self.missing_targets
+            and not self.unreadable
+            and not self.layout_issues
+            and all(f.ok for f in self.files)
+        )
 
     def failures(self) -> list[str]:
         problems: list[str] = []
@@ -76,6 +82,7 @@ class RunVerdict:
         for verdict in self.files:
             for issue in verdict.issues:
                 problems.append(f"{verdict.path.name} ({verdict.target}): {issue}")
+        problems.extend(self.layout_issues)
         return problems
 
     def to_dict(self) -> dict[str, Any]:
@@ -86,6 +93,7 @@ class RunVerdict:
             "expected_targets": list(self.expected_targets),
             "missing_targets": list(self.missing_targets),
             "unreadable": list(self.unreadable),
+            "layout_issues": list(self.layout_issues),
             "failures": self.failures(),
             "files": [verdict.to_dict() for verdict in self.files],
         }
@@ -122,6 +130,7 @@ def check_directory(
         )
 
     verdicts: list[FileVerdict] = []
+    layouts: dict[str, list[Any]] = {}
     unreadable: list[str] = []
     for path in sorted(root.glob("*.json")):
         payload = _load(path)
@@ -133,6 +142,7 @@ def check_directory(
             # A readback for another role is not evidence for this claim, but it
             # is not a failure either; it is simply out of scope.
             continue
+        layouts.setdefault(target, []).append(payload.get("canonical_layout"))
         verdicts.append(
             FileVerdict(
                 path=path,
@@ -156,13 +166,45 @@ def check_directory(
 
     present = {verdict.target for verdict in verdicts}
     missing = tuple(target for target in expected if target not in present)
+    layout_issues = _layout_issues(layouts, expected) if require_strict else ()
     return RunVerdict(
         directory=root,
         files=tuple(verdicts),
         missing_targets=missing,
         unreadable=tuple(unreadable),
         expected_targets=expected,
+        layout_issues=layout_issues,
     )
+
+
+def _layout_issues(recorded: Mapping[str, list[Any]], expected: Sequence[str]) -> tuple[str, ...]:
+    """Both sides must have recorded the same reduction layout.
+
+    Route execution can be perfect and the numbers still incomparable: a run whose
+    training side reduced over four shards and whose rollout side reduced over two
+    executed every route and matched nothing. The launcher refuses that pair before
+    starting, and this is the after-the-fact half -- what the processes actually
+    read, not what the configuration declared.
+    """
+    present = [target for target in expected if recorded.get(target)]
+    problems: list[str] = []
+    for target in present:
+        values = recorded[target]
+        distinct = {json.dumps(value, sort_keys=True) for value in values}
+        if len(distinct) > 1:
+            problems.append(f"{target} recorded more than one reduction layout: {sorted(distinct)}")
+        elif values and values[0] is None:
+            problems.append(
+                f"{target} records no canonical layout (RL_KERNEL_STRICT_CANONICAL_TP), "
+                "so its reduction tree cannot be compared with the other side"
+            )
+    if problems:
+        return tuple(problems)
+    shapes = {target: json.dumps(recorded[target][0], sort_keys=True) for target in present}
+    if len(set(shapes.values())) > 1:
+        described = ", ".join(f"{target}={json.loads(value)}" for target, value in shapes.items())
+        return (f"the two sides reduce in different trees: {described}",)
+    return ()
 
 
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
