@@ -346,7 +346,7 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     arms, errors = build_arms(args.arms.split(","))
-    versions = {}
+    versions: dict[str, str | None] = {}
     for mod in ("vllm", "flashinfer", "transformer_engine"):
         try:
             import importlib.metadata as md

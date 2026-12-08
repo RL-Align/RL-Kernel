@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import textwrap
 from collections import defaultdict
 
 import matplotlib
@@ -25,6 +26,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Rectangle  # noqa: E402
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter  # noqa: E402
 
 # Reference palette (light surface): ours = categorical slot 1, PyTorch golden = slot 2,
 # every other implementation recedes to gray. Status colours only in the verdict matrix.
@@ -39,6 +41,7 @@ LABELS = {
     "sdpa_efficient": "PyTorch SDPA, mem-efficient",
     "sdpa_cudnn": "PyTorch SDPA, cuDNN",
     "te_fused": "Transformer Engine, fused",
+    "te_fused_fwd": "Transformer Engine, fused (forward only)",
     "flashinfer_single": "FlashInfer, single prefill",
     "flashinfer_ragged": "FlashInfer, ragged batch",
     "flashinfer_ragged_nosplit": "FlashInfer, ragged, no split-KV",
@@ -101,7 +104,9 @@ def plot_matrix(rows: list[dict], arms: list[str], meta: str, path: str) -> None
         for j, (key, _) in enumerate(CHECKS):
             verdicts = [check_passes(r, key) for r in mine]
             applicable = [v for v in verdicts if v is not None]
-            if not applicable:
+            if mine and all("error" in r for r in mine):
+                fill, text, ink = NA_FILL, "error", INK_2
+            elif not applicable:
                 fill, text, ink = NA_FILL, "n/a", INK_2
             else:
                 ok = sum(applicable)
@@ -138,14 +143,19 @@ def plot_matrix(rows: list[dict], arms: list[str], meta: str, path: str) -> None
         color=INK,
         fontweight="bold",
     )
-    fig.text(0.01, 0.005, f"Cells: cases passing / cases run. {meta}", fontsize=8, color=INK_2)
-    fig.tight_layout(rect=(0, 0.03, 1, 0.97))
+    foot = textwrap.fill(
+        f"Cells: cases passing / cases run; error = the arm raised in every case. {meta}", 150
+    )
+    fig.text(0.01, 0.005, foot, fontsize=8, color=INK_2)
+    fig.tight_layout(rect=(0, 0.05, 1, 0.97))
     fig.savefig(path, dpi=160, facecolor="white")
     plt.close(fig)
 
 
-def dot_panels(rows, arms, panels, xlabel, title, meta, path, bi) -> None:
-    """panels: list of (title, case, hw, metric). One dot per arm on a log axis."""
+def dot_panels(rows, arms, panels, xlabel, title, meta, path, bi, log=True, unit=1.0) -> None:
+    """panels: list of (title, case, hw, metric). One dot per arm; values are divided by unit."""
+    have = {r["arm"] for r in rows for p in panels if r.get(p[3]) is not None}
+    arms = [a for a in arms if a in have]
     ncols = 2
     nrows = (len(panels) + 1) // 2
     fig, axes = plt.subplots(
@@ -154,12 +164,14 @@ def dot_panels(rows, arms, panels, xlabel, title, meta, path, bi) -> None:
     for ax, (ptitle, case, hw, metric) in zip(axes.flat, panels):
         style(ax)
         by_arm = {r["arm"]: r for r in rows if r["case"] == case and r["hw"] == hw}
-        shape = next(iter(by_arm.values()), {})
+        shape: dict = next(iter(by_arm.values()), {})
         for i, arm in enumerate(arms):
             val = by_arm.get(arm, {}).get(metric)
+            if val is not None:
+                val = val / unit
             if val is None:
                 ax.text(
-                    1.0,
+                    0.01,
                     i,
                     "  n/a",
                     transform=ax.get_yaxis_transform(),
@@ -190,7 +202,13 @@ def dot_panels(rows, arms, panels, xlabel, title, meta, path, bi) -> None:
                     fontsize=8,
                     color=INK,
                 )
-        ax.set_xscale("log")
+        if log:
+            ax.set_xscale("log")
+            ax.xaxis.set_major_locator(LogLocator(subs=(1.0, 2.0, 5.0)))
+            ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+            ax.xaxis.set_minor_formatter(NullFormatter())
+        else:
+            ax.set_xlim(left=0)
         ax.set_title(
             f"{ptitle}, {shape.get('q_len', '?')} × {shape.get('kv_len', '?')}",
             loc="left",
@@ -199,6 +217,8 @@ def dot_panels(rows, arms, panels, xlabel, title, meta, path, bi) -> None:
         )
         ax.set_xlabel(xlabel, fontsize=9, color=INK_2)
         ax.margins(x=0.15)
+        if not log:
+            ax.set_xlim(left=0)
     for ax in axes.flat[len(panels) :]:
         ax.set_visible(False)
     axes[0][0].set_yticks(range(len(arms)), [LABELS.get(a, a) for a in arms])
@@ -233,8 +253,8 @@ def dot_panels(rows, arms, panels, xlabel, title, meta, path, bi) -> None:
         bbox_to_anchor=(1.0, 0.995),
     )
     fig.suptitle(title, x=0.01, y=0.99, ha="left", fontsize=12, color=INK, fontweight="bold")
-    fig.text(0.01, 0.005, meta, fontsize=8, color=INK_2)
-    fig.tight_layout(rect=(0, 0.03, 1, 0.93))
+    fig.text(0.01, 0.005, textwrap.fill(meta, 170), fontsize=8, color=INK_2)
+    fig.tight_layout(rect=(0, 0.03, 1, 0.965))
     fig.savefig(path, dpi=160, facecolor="white")
     plt.close(fig)
 
@@ -254,8 +274,8 @@ def main() -> None:
     vers = ", ".join(f"{k} {v}" for k, v in sorted(data.get("versions", {}).items()) if v)
     cases = sorted({(r["case"], r["hw"]) for r in rows})
     meta = (
-        f"{data['device']}, torch {data['torch']}, {vers}. BF16, 32 heads, head_dim 128, "
-        f"non-causal. {len(cases)} cases."
+        f"{data['device']}, torch {data['torch']}, cuDNN {data.get('torch_cudnn')}, {vers}. "
+        f"BF16, 32 heads, head_dim 128, non-causal. {len(cases)} cases."
     )
     os.makedirs(args.out_dir, exist_ok=True)
     plot_matrix(rows, arms, meta, os.path.join(args.out_dir, "bi_matrix.png"))
@@ -284,11 +304,13 @@ def main() -> None:
         rows,
         arms,
         acc,
-        "max abs error vs float64 (log)",
+        "max abs error vs float64 (×10⁻⁴)",
         "Joint attention accuracy",
         meta,
         os.path.join(args.out_dir, "accuracy.png"),
         bi,
+        log=False,
+        unit=1e-4,
     )
     print("wrote", sorted(os.listdir(args.out_dir)))
 
