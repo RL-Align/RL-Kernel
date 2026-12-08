@@ -31,15 +31,18 @@ References read for the native behaviour:
    `--loss-type score_centering` forces `--sglang-enable-fp32-lm-head`, so SGLang computes the
    logits as `torch.mm(h, W.T, out_dtype=float32)`. The Megatron trainer runs the same loss with
    `fp32_output=False`: BF16 logits, then `z_t - max - log(sum exp(z - max))` in FP32. On the K3.1
-   head every token differs (max 1.2e-2 against the rollout; the BF16 logits alone are 190x
-   further from FP64 than the FP32 head).
+   head every token differs (max 1.4e-2 against the rollout; the BF16 logits put the trainer
+   215x further from FP64 than the FP32 head), and the trainer's logp also depends on the batch
+   (3.1 % of tokens change between decode and prefill, 2-3 % between TP degrees). SGLang's FP32
+   head itself was batch- and TP-invariant on these shapes on H200 (a cuBLAS measurement, not a
+   guarantee).
 3. **The repo's "strict" logp paths disagree with each other.** The item 27/28 chains (#983,
    #998) use the fused SM90 kernel (`sm90_deterministic_linear_logp`, FP32 logits). The item 51
    ablation (#959) uses `SM90LMHeadOp.forward_fp32` + `BatchInvariantLogpSM90Op`; every token
    differs from the fused kernel. The strict TP entry (`sm90_deterministic_linear_logp_tp`) uses
-   det-GEMM BF16 logits and re-rounds them to BF16 after the temperature division: at TP 2/4/8
-   every token differs from TP 1 (max 3.7e-2, 580x the fused kernel's error), and TP 4 differs
-   from TP 2. The fused kernel's own TP entry (`fused_linear_logp_sm90_global_target` + a
+   det-GEMM BF16 logits and re-rounds them to BF16 after the temperature division: at TP 2 every
+   token differs from TP 1 (max 2.9e-2, 450x the fused kernel's error vs FP64), and TP 4 / TP 8
+   differ from TP 2 on 30 % / 26 % of tokens. The fused kernel's own TP entry (`fused_linear_logp_sm90_global_target` + a
    per-rank lse merge) differs from TP 1 on 15-28 % of tokens.
 4. **The shared strict backward depends on global state and over-allocates.**
    `_StrictLinearLogpAutograd.backward` recomputes the logits with FP32 cuBLAS GEMMs, so a
@@ -104,38 +107,51 @@ contract does not accept them (`check_strict_comparison` requires `k31-selected-
 
 ### Results on NVIDIA H200 (sm_90, CUDA 13.0, torch 2.14 cu130)
 
-Probe on the real head shape, 256 tokens, synthetic values (`probe.json` in the assets
-directory). The GPU was shared with a running inference service, so only short correctness
-runs were made.
+Real head shape, synthetic values; the GPU was shared with a running inference service, so
+only short correctness runs were made (no timings).
 
-| measurement | result |
+`tests/contracts/operators/test_selected_logp_contract.py` +
+`tests/ops/logprob/test_k31_selected_logp.py`: **61 passed, 1 skipped** (the two-GPU NCCL test).
+
+Benchmark (`consistency.json`, `summary.md`, 512 tokens, decode = 32 tokens one at a time;
+cells: tokens that differ / max |diff|):
+
+| arm | max err vs FP64 | decode vs prefill | TP 2 / 4 / 8 vs its own base |
+|---|---|---|---|
+| native rollout (SGLang FP32 head) | 6.5e-5 | 0 | 0 / 0 / 0 |
+| native trainer (Megatron, BF16 logits) | 1.4e-2 | 3.1 % / 9.5e-7 | 1.8 % / 1.6 % / 2.5 % |
+| existing strict TP entry (base TP 2) | 2.9e-2 | 0 | - / 30 % / 26 % |
+| **k31-selected-logp-v1** | **6.5e-5** | **0** | **0 / 0 / 0** |
+
+| train vs rollout | tokens that differ |
 |---|---|
-| fused kernel (this profile at TP 1): decode vs prefill, rerun | 0 mismatches |
-| fused kernel max abs error vs FP64 (logp / logits) | 6.3e-5 / 7.7e-5 |
-| split partials + fold vs the existing fused entry (T = 1 and 0.7) | byte-identical |
-| golden vs kernel: split sums, split fold (T = 1 and 0.7) | 0 / 4096 and 0 / 64 differ |
-| existing strict TP entry, TP 2/4/8 vs TP 1 | 256 / 256 tokens differ, max 3.7e-2 |
-| existing strict TP entry, TP 4 vs TP 2 | 76 / 256 tokens differ |
-| fused `_global_target` shards + rank merge, TP 2/4/8 vs TP 1 | 71 / 53 / 38 of 256 differ (1.9e-6) |
-| native Megatron (BF16 logits) vs native SGLang (FP32 head) | 256 / 256 differ, max 1.2e-2 |
-| item 51 strict profile vs fused kernel | 64 / 64 differ |
-| shared strict backward before the fix: extra memory at 129 tokens | 11.2 GB |
-| shared strict backward before the fix: TF32 switch | 56,661 gradient elements change |
-| shared strict backward: decode vs prefill gradient | 8 / 8 rows differ |
+| native: Megatron TP 1 vs SGLang TP 1, Megatron TP 4 vs SGLang TP 8 | 100 % / 100 % (max 1.4e-2) |
+| existing strict TP entry: TP 4 vs TP 8; TP 2 vs the fused TP 1 | 17.6 %; 100 % (max 2.9e-2) |
+| **k31: TP 4 vs TP 8, TP 1 vs TP 8** | **0 / 0** |
 
-Not run yet (the build finished after the probe; GPU time was stopped): the GPU test file and
-the benchmark (`consistency.json`, figure). The golden's contraction order is the one this
-build emits; the kernel still writes the expressions in plain C, so a different compiler could
-change it, and the GPU test `test_kernel_matches_golden` would catch that.
+Input gradient (dL/dhidden): k31 decode == prefill on every row, Megatron autograd differs on
+every row; both 2.9e-3 relative max error vs FP64.
+
+![consistency](../assets/validation/kimi-k31-selected-logp/selected-logp-consistency.png)
+
+Earlier probe (`probe.json`, 256 tokens): split partials + fold byte-identical to the existing
+fused entry; golden == kernel on all 4096 split sums and 64 fold outputs (T = 1 and 0.7);
+fused `_global_target` shards + rank merge differ from TP 1 on 15-28 % of tokens; item 51's
+strict profile differs from the fused kernel on 64 / 64 tokens; before the fix the shared strict
+backward allocated 11.2 GB extra at 129 tokens and the TF32 switch changed 56,661 gradient
+elements.
+
+The golden's FMA contraction order is the one this build (CUDA 13.0) emits; the kernel still
+writes the expressions in plain C, so a different compiler could change it, which
+`test_kernel_matches_golden` would catch.
 
 ## Open items
 
 - Real multi-GPU TP cells (WS2 item 31) and the Megatron / SGLang bindings (items 39/40) that
   route both sides through `k31_selected_logp`, record provenance and drop
   `--use-rollout-logprobs` for strict runs.
-- Run `tests/ops/logprob/test_k31_selected_logp.py` and the benchmark on an SM90 GPU, then
-  pin the measured contraction in the kernel with `__fmaf_rn` / `__fmul_rn` (bytes unchanged)
-  and re-check against the saved outputs.
+- Pin the measured contraction in the kernel with `__fmaf_rn` / `__fmul_rn` (bytes unchanged;
+  needs a rebuild and a check against the saved outputs).
 - No performance numbers: the kernel is SM90-only and the only SM90 host available is a shared
   production node. `--perf` in the benchmark records them on a dedicated GPU. The item 51
   measurements on H20 (#959) show the fused kernel at 13.9 ms for one token against 0.75 ms

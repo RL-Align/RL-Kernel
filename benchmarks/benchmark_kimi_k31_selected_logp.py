@@ -298,14 +298,26 @@ def plot(res, path):
     import matplotlib.pyplot as plt
 
     colors = {"sglang": "#4C72B0", "megatron": "#DD8452", "strict-tp": "#8172B2", "k31": "#55A868"}
+
+    def label(ax, bars, fmt, horizontal=False):
+        # Zero bars are invisible; print every value so 0 reads as 0, not as missing.
+        for b in bars:
+            v = b.get_width() if horizontal else b.get_height()
+            if horizontal:
+                ax.text(v + 1, b.get_y() + b.get_height() / 2, fmt(v), va="center", fontsize=8)
+            else:
+                ax.text(
+                    b.get_x() + b.get_width() / 2, v, fmt(v), ha="center", va="bottom", fontsize=8
+                )
+
     fig, ax = plt.subplots(2, 2, figsize=(13, 9))
     arms = list(res["arms"])
     errs = [res["arms"][a]["tp"][next(iter(res["arms"][a]["tp"]))]["max_abs_vs_fp64"] for a in arms]
-    ax[0, 0].bar(arms, errs, color=[colors[a] for a in arms])
+    label(ax[0, 0], ax[0, 0].bar(arms, errs, color=[colors[a] for a in arms]), "{:.1e}".format)
     ax[0, 0].set_yscale("log")
     ax[0, 0].set_title("(a) max |logp - FP64|")
     dec = [100 * res["arms"][a]["decode_vs_prefill"]["mismatch"] for a in arms]
-    ax[0, 1].bar(arms, dec, color=[colors[a] for a in arms])
+    label(ax[0, 1], ax[0, 1].bar(arms, dec, color=[colors[a] for a in arms]), "{:.1f}%".format)
     ax[0, 1].set_title("(b) decode vs prefill: tokens that differ (%)")
     ax[0, 1].set_ylim(0, 105)
     width = 0.2
@@ -313,25 +325,27 @@ def plot(res, path):
         tps = res["arms"][a]["tp"]
         ks = [k for k in tps if "vs_own_base_tp" in tps[k]]
         xs = [TPS.index(int(k)) + (i - 1.5) * width for k in ks]
-        ax[1, 0].bar(
+        bars = ax[1, 0].bar(
             xs,
             [100 * tps[k]["vs_own_base_tp"]["mismatch"] for k in ks],
             width,
             label=a,
             color=colors[a],
         )
+        label(ax[1, 0], bars, "{:.0f}".format)
     ax[1, 0].set_xticks(range(1, len(TPS)), [f"TP{tp}" for tp in TPS[1:]])
-    ax[1, 0].set_title("(c) vs the same arm at its smallest TP: tokens that differ (%)")
+    ax[1, 0].set_title("(c) vs the same arm at TP1 (strict-tp: TP2): tokens that differ (%)")
     ax[1, 0].set_ylim(0, 105)
     ax[1, 0].legend()
     pairs = list(res["pairs"])
-    ax[1, 1].barh(
+    bars = ax[1, 1].barh(
         range(len(pairs)),
         [100 * res["pairs"][p]["mismatch"] for p in pairs],
         color=["#DD8452", "#DD8452", "#8172B2", "#8172B2", "#55A868", "#55A868"],
     )
+    label(ax[1, 1], bars, "{:.1f}%".format, horizontal=True)
     ax[1, 1].set_yticks(range(len(pairs)), pairs, fontsize=8)
-    ax[1, 1].set_xlim(0, 105)
+    ax[1, 1].set_xlim(0, 115)
     ax[1, 1].set_title("(d) train vs rollout: tokens that differ (%)")
     for a in ax.flat:
         a.grid(alpha=0.3)
