@@ -11,8 +11,14 @@ the 2×2 merger / projector, which is QW4-58:
 Attention uses the reused deterministic attention *semantics*
 (``NativeAttentionOp``): the CUDA SM90 kernel on main is fixed at head dim
 128, while this ViT uses head dim 72 (1152/16), so the shared PyTorch
-deterministic reference is the strict path here. Linears default to
-``F.linear``; callers may swap in det-GEMM on SM90 when qualifying QW4-08.
+deterministic reference is the strict path here.
+
+Linears default to ``F.linear`` (``linear_backend="pytorch"``) so float32 HF
+eager parity stays bitwise. Set ``linear_backend="det_gemm"`` to route every
+QKV / out-proj / MLP matmul through the reused deterministic GEMM stack
+(CUDA ``DetGemmOp`` when the extension is present, otherwise Triton
+``TritonDetGemmOp``). Det-GEMM is BF16 + CUDA only; it is the WS1 arithmetic
+path, not the HF float32 gold path.
 
 Freeze policy is explicit: ``frozen=True`` (default) puts the module in eval
 mode and disables ``requires_grad`` on every parameter.
@@ -20,8 +26,9 @@ mode and disables ``requires_grad`` on every parameter.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -36,12 +43,87 @@ from rl_engine.models.qwen4.vision_geometry import (
 )
 from rl_engine.reference.attention.standard_attn import NativeAttentionOp
 
-LinearBackend = Literal["pytorch"]
+LinearBackend = Literal["pytorch", "det_gemm"]
 AttentionBackend = Literal["native_deterministic"]
 
 
 def _gelu_pytorch_tanh(x: Tensor) -> Tensor:
     return F.gelu(x, approximate="tanh")
+
+
+def _load_det_gemm_op() -> Any:
+    """Prefer the compiled CUDA op; fall back to the Triton contract path."""
+    try:
+        from rl_engine.ops.gemm.det_gemm import DetGemmOp
+
+        return DetGemmOp()
+    except Exception:
+        from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
+
+        return TritonDetGemmOp()
+
+
+class Qwen4VisionLinear(nn.Module):
+    """Dense projection with optional reused det-GEMM (QW4-57 / §5.1)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        bias: bool = True,
+        backend: LinearBackend = "pytorch",
+    ) -> None:
+        super().__init__()
+        if backend not in ("pytorch", "det_gemm"):
+            raise ValueError(f"unsupported linear backend {backend!r}")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.backend: LinearBackend = backend
+        self.weight = nn.Parameter(torch.empty(out_features, in_features))
+        self.bias = nn.Parameter(torch.empty(out_features)) if bias else None
+        self._det_op: Any | None = None
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        # Match ``nn.Linear`` so random-init HF parity tests stay comparable.
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        if self.bias is not None:
+            bound = 1 / math.sqrt(self.in_features) if self.in_features > 0 else 0.0
+            nn.init.uniform_(self.bias, -bound, bound)
+
+    def _det_matmul(self, flat: Tensor) -> Tensor:
+        if flat.dtype != torch.bfloat16:
+            raise TypeError(
+                "linear_backend='det_gemm' requires bfloat16 activations/weights; "
+                f"got {flat.dtype}"
+            )
+        if flat.device.type != "cuda":
+            raise RuntimeError(
+                "linear_backend='det_gemm' requires CUDA (DetGemmOp / TritonDetGemmOp)"
+            )
+        if self._det_op is None:
+            self._det_op = _load_det_gemm_op()
+        weight = self.weight
+        # Prefer native-weight linear when the CUDA op exposes it.
+        linear = getattr(self._det_op, "linear", None)
+        if callable(linear) and getattr(self._det_op, "has_hardware_op", False):
+            out = linear(flat, weight)
+        else:
+            # Triton path: BF16 K-tree contract (same gold as ``deterministic_gemm_triton``).
+            # Do not use forward_accum_fp32 — that keeps an FP32 public value and
+            # diverges from the WS1 BF16 leaf/merge gold.
+            out = self._det_op(flat, weight.t().contiguous())
+        if self.bias is not None:
+            out = out + self.bias.to(dtype=out.dtype)
+        return out
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        if self.backend == "pytorch":
+            return F.linear(hidden_states, self.weight, self.bias)
+        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+        out = self._det_matmul(flat)
+        return out.reshape(*hidden_states.shape[:-1], self.out_features)
 
 
 def _rotate_half(x: Tensor) -> Tensor:
@@ -115,12 +197,21 @@ class Qwen4VisionPatchEmbed(nn.Module):
 
 
 class Qwen4VisionMLP(nn.Module):
-    def __init__(self, spec: Qwen4VisionSpec) -> None:
+    def __init__(
+        self,
+        spec: Qwen4VisionSpec,
+        *,
+        linear_backend: LinearBackend = "pytorch",
+    ) -> None:
         super().__init__()
         if spec.hidden_act != "gelu_pytorch_tanh":
             raise ValueError(f"unsupported vision hidden_act {spec.hidden_act!r}")
-        self.linear_fc1 = nn.Linear(spec.hidden_size, spec.intermediate_size, bias=True)
-        self.linear_fc2 = nn.Linear(spec.intermediate_size, spec.hidden_size, bias=True)
+        self.linear_fc1 = Qwen4VisionLinear(
+            spec.hidden_size, spec.intermediate_size, bias=True, backend=linear_backend
+        )
+        self.linear_fc2 = Qwen4VisionLinear(
+            spec.intermediate_size, spec.hidden_size, bias=True, backend=linear_backend
+        )
 
     def forward(self, hidden_state: Tensor) -> Tensor:
         return self.linear_fc2(_gelu_pytorch_tanh(self.linear_fc1(hidden_state)))
@@ -139,13 +230,18 @@ class Qwen4VisionAttention(nn.Module):
         spec: Qwen4VisionSpec,
         *,
         attention_backend: AttentionBackend = "native_deterministic",
+        linear_backend: LinearBackend = "pytorch",
     ) -> None:
         super().__init__()
         self.num_heads = spec.num_heads
         self.head_dim = spec.head_dim
         self.scaling = self.head_dim**-0.5
-        self.qkv = nn.Linear(spec.hidden_size, spec.hidden_size * 3, bias=True)
-        self.proj = nn.Linear(spec.hidden_size, spec.hidden_size, bias=True)
+        self.qkv = Qwen4VisionLinear(
+            spec.hidden_size, spec.hidden_size * 3, bias=True, backend=linear_backend
+        )
+        self.proj = Qwen4VisionLinear(
+            spec.hidden_size, spec.hidden_size, bias=True, backend=linear_backend
+        )
         if attention_backend != "native_deterministic":
             raise ValueError(
                 f"unsupported attention backend {attention_backend!r}; "
@@ -190,6 +286,7 @@ class Qwen4VisionAttention(nn.Module):
             cu_seqlens[:-1].tolist(),
             cu_seqlens[1:].tolist(),
             _split_by_cu_seqlens(hidden_states, cu_seqlens),
+            strict=True,
         ):
             pieces.append(
                 self._forward_segment(chunk, (cos[start:end], sin[start:end]))
@@ -203,12 +300,17 @@ class Qwen4VisionBlock(nn.Module):
         spec: Qwen4VisionSpec,
         *,
         attention_backend: AttentionBackend = "native_deterministic",
+        linear_backend: LinearBackend = "pytorch",
     ) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(spec.hidden_size, eps=1e-6)
         self.norm2 = nn.LayerNorm(spec.hidden_size, eps=1e-6)
-        self.attn = Qwen4VisionAttention(spec, attention_backend=attention_backend)
-        self.mlp = Qwen4VisionMLP(spec)
+        self.attn = Qwen4VisionAttention(
+            spec,
+            attention_backend=attention_backend,
+            linear_backend=linear_backend,
+        )
+        self.mlp = Qwen4VisionMLP(spec, linear_backend=linear_backend)
 
     def forward(
         self,
@@ -223,6 +325,7 @@ class Qwen4VisionBlock(nn.Module):
             cu_seqlens[:-1].tolist(),
             cu_seqlens[1:].tolist(),
             _split_by_cu_seqlens(hidden_states, cu_seqlens),
+            strict=True,
         ):
             attn_in = self.norm1(chunk)
             attn_out = self.attn._forward_segment(
@@ -231,6 +334,7 @@ class Qwen4VisionBlock(nn.Module):
             mid = chunk + attn_out
             pieces.append(mid + self.mlp(self.norm2(mid)))
         return torch.cat(pieces, dim=0)
+
 
 @dataclass
 class Qwen4VisionVitOutput:
@@ -250,6 +354,7 @@ class Qwen4VisionViT(nn.Module):
         *,
         frozen: bool = True,
         attention_backend: AttentionBackend = "native_deterministic",
+        linear_backend: LinearBackend = "pytorch",
         depth: int | None = None,
     ) -> None:
         super().__init__()
@@ -275,12 +380,17 @@ class Qwen4VisionViT(nn.Module):
                 interpolation_mode=self.spec.interpolation_mode,
                 interpolation_align_corners=self.spec.interpolation_align_corners,
             )
+        self.linear_backend: LinearBackend = linear_backend
         self.patch_embed = Qwen4VisionPatchEmbed(self.spec)
         self.pos_embed = nn.Embedding(self.spec.num_position_embeddings, self.spec.hidden_size)
         self.rotary_emb = Qwen4VisionRotaryEmbedding(self.spec)
         self.blocks = nn.ModuleList(
             [
-                Qwen4VisionBlock(self.spec, attention_backend=attention_backend)
+                Qwen4VisionBlock(
+                    self.spec,
+                    attention_backend=attention_backend,
+                    linear_backend=linear_backend,
+                )
                 for _ in range(self.spec.depth)
             ]
         )

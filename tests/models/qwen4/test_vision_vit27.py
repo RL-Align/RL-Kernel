@@ -122,7 +122,7 @@ def test_packing_invariance_two_images() -> None:
     assert torch.equal(out_p[out_a.shape[0] :], out_b)
 
 
-@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors not present under .tmp_qwen4_upstream")
+@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_load_released_weights_and_forward() -> None:
     assert len(visual_weight_map(UPSTREAM)) == 333
     vit = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.bfloat16)
@@ -136,7 +136,7 @@ def test_load_released_weights_and_forward() -> None:
     assert torch.isfinite(out.last_hidden_state.float()).all()
 
 
-@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors not present under .tmp_qwen4_upstream")
+@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_per_layer_forward_finite_on_real_weights() -> None:
     vit = load_qwen4_vision_vit(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32)
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
@@ -150,3 +150,171 @@ def test_per_layer_forward_finite_on_real_weights() -> None:
             assert torch.isfinite(out).all()
             assert not torch.equal(out, prev)
             prev = out
+
+
+def test_default_linear_backend_is_pytorch_for_hf_contract() -> None:
+    """Default path stays F.linear so float32 HF eager can stay bitwise."""
+    vit = Qwen4VisionViT(depth=1, frozen=True)
+    assert vit.linear_backend == "pytorch"
+    linears = [
+        m for m in vit.modules() if m.__class__.__name__ == "Qwen4VisionLinear"
+    ]
+    assert linears and all(m.backend == "pytorch" for m in linears)
+
+
+def _k_tree_gemm_bf16(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Canonical FP32-leaf / BF16-node midpoint tree (same gold as Triton det-GEMM)."""
+    leaf = 32
+    a = a.detach().contiguous()
+    b = b.detach().contiguous()
+
+    def reduce_range(lo: int, hi: int) -> torch.Tensor:
+        if hi - lo <= leaf:
+            return (a[:, lo:hi].float() @ b[lo:hi, :].float()).to(torch.bfloat16)
+        mid = lo + (hi - lo) // 2
+        return reduce_range(lo, mid) + reduce_range(mid, hi)
+
+    return reduce_range(0, a.size(1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+def test_det_gemm_linear_matches_k_tree_and_backend() -> None:
+    """Projection-level: ViT QKV shape matches Triton/CUDA backend and K-tree gold."""
+    from rl_engine.models.qwen4.vision_vit import Qwen4VisionLinear
+
+    torch.manual_seed(42)
+    linear = Qwen4VisionLinear(1152, 3456, bias=True, backend="det_gemm")
+    linear = linear.to(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(16, 1152, device="cuda", dtype=torch.bfloat16)
+    weight_t = linear.weight.t().contiguous()
+    with torch.no_grad():
+        got = linear(x)
+        # Resolve the same backend the module uses (DetGemmOp or Triton).
+        try:
+            from rl_engine.ops.gemm.det_gemm import DetGemmOp
+
+            backend = DetGemmOp()
+        except Exception:
+            from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
+
+            backend = TritonDetGemmOp()
+        via_op = backend(x, weight_t) + linear.bias
+        via_tree = _k_tree_gemm_bf16(x, weight_t) + linear.bias
+    assert torch.equal(got, via_op)
+    assert torch.equal(got, via_tree)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+def test_det_gemm_linear_backend_packing_and_backward() -> None:
+    """QW4-57 reuses det-GEMM for ViT projections (BF16 CUDA)."""
+    torch.manual_seed(21)
+    vit = (
+        Qwen4VisionViT(depth=1, frozen=False, linear_backend="det_gemm")
+        .to(device="cuda", dtype=torch.bfloat16)
+        .train()
+    )
+    assert vit.linear_backend == "det_gemm"
+    assert all(
+        getattr(m, "backend", None) == "det_gemm"
+        for m in vit.modules()
+        if m.__class__.__name__ == "Qwen4VisionLinear"
+    )
+
+    ga = torch.tensor([[1, 4, 4]], dtype=torch.int32, device="cuda")
+    gb = torch.tensor([[1, 2, 2]], dtype=torch.int32, device="cuda")
+    pa = make_synthetic_pixel_values(ga, dtype=torch.bfloat16, device="cuda")
+    pb = make_synthetic_pixel_values(gb, dtype=torch.bfloat16, device="cuda")
+
+    with torch.no_grad():
+        out_a = vit(pa, ga).last_hidden_state
+        out_b = vit(pb, gb).last_hidden_state
+        out_p = vit(
+            torch.cat([pa, pb], dim=0), torch.cat([ga, gb], dim=0)
+        ).last_hidden_state
+    assert torch.isfinite(out_a.float()).all()
+    assert torch.equal(out_p[: out_a.shape[0]], out_a)
+    assert torch.equal(out_p[out_a.shape[0] :], out_b)
+
+    # Trainable path: gradients flow through det-GEMM linears.
+    vit.zero_grad(set_to_none=True)
+    loss = vit(pa, ga).last_hidden_state.float().pow(2).mean()
+    loss.backward()
+    grads = [p.grad for p in vit.parameters() if p.requires_grad]
+    assert grads and all(g is not None for g in grads)
+    assert any(g.abs().sum() > 0 for g in grads)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for det-GEMM path")
+@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
+def test_det_gemm_real_weights_bf16_packing() -> None:
+    """Strict path: released BF16 weights + det-GEMM packing invariance on CUDA."""
+    vit = load_qwen4_vision_vit(
+        UPSTREAM,
+        frozen=True,
+        device="cuda",
+        dtype=torch.bfloat16,
+        linear_backend="det_gemm",
+    )
+    assert vit.linear_backend == "det_gemm"
+    ga = torch.tensor([[1, 4, 4]], dtype=torch.int32, device="cuda")
+    gb = torch.tensor([[1, 2, 2]], dtype=torch.int32, device="cuda")
+    pa = make_synthetic_pixel_values(ga, dtype=torch.bfloat16, device="cuda")
+    pb = make_synthetic_pixel_values(gb, dtype=torch.bfloat16, device="cuda")
+    with torch.no_grad():
+        out_a = vit(pa, ga).last_hidden_state
+        out_b = vit(pb, gb).last_hidden_state
+        out_p = vit(
+            torch.cat([pa, pb], dim=0), torch.cat([ga, gb], dim=0)
+        ).last_hidden_state
+    assert out_a.shape == (16, 1152)
+    assert torch.isfinite(out_a.float()).all()
+    assert torch.equal(out_p[:16], out_a)
+    assert torch.equal(out_p[16:], out_b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for dual-path check")
+def test_pytorch_and_det_gemm_are_distinct_contracts() -> None:
+    """Document dual contract: default pytorch ≠ det_gemm at BF16 (expected)."""
+    torch.manual_seed(9)
+    grid = torch.tensor([[1, 4, 4]], dtype=torch.int32, device="cuda")
+    pixels = make_synthetic_pixel_values(grid, dtype=torch.bfloat16, device="cuda")
+    pytorch = (
+        Qwen4VisionViT(depth=1, frozen=True, linear_backend="pytorch")
+        .to(device="cuda", dtype=torch.bfloat16)
+        .eval()
+    )
+    det = (
+        Qwen4VisionViT(depth=1, frozen=True, linear_backend="det_gemm")
+        .to(device="cuda", dtype=torch.bfloat16)
+        .eval()
+    )
+    det.load_state_dict(pytorch.state_dict())
+    with torch.no_grad():
+        out_pt = pytorch(pixels, grid).last_hidden_state
+        out_det = det(pixels, grid).last_hidden_state
+    # Same weights, different GEMM trees → not a bitwise HF stand-in.
+    assert out_pt.shape == out_det.shape
+    assert torch.isfinite(out_det.float()).all()
+    assert not torch.equal(out_pt, out_det)
+
+
+def test_rocm_track_marked_inconclusive_without_hip() -> None:
+    """QW4-57 platform column is CUDA+ROCm; ROCm has no evidence on this host."""
+    hip = getattr(torch.version, "hip", None)
+    if hip:
+        # Minimal ROCm smoke when HIP is present: construct + one forward.
+        vit = Qwen4VisionViT(depth=1, frozen=True)
+        grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
+        pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
+        if torch.cuda.is_available():
+            vit = vit.to(device="cuda", dtype=torch.bfloat16)
+            grid = grid.cuda()
+            pixels = pixels.to(device="cuda", dtype=torch.bfloat16)
+            with torch.no_grad():
+                out = vit(pixels, grid).last_hidden_state
+            assert torch.isfinite(out.float()).all()
+        return
+    pytest.skip(
+        "ROCm track INCONCLUSIVE: torch.version.hip is unset on this host; "
+        "CUDA bring-up evidence only. Do not claim ROCm parity for QW4-57."
+    )

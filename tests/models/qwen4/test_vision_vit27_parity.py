@@ -97,15 +97,15 @@ def test_real_weights_bf16_forward_finite() -> None:
 
 @pytest.mark.skipif(not HAS_VLLM, reason="vLLM not installed in this environment")
 def test_vllm_vision_features_parity_placeholder() -> None:
-    """Reserved for same-pixel parity vs vLLM ``Qwen3_VisionTransformer``.
+    """Same-pixel feature parity vs live vLLM is gated on axial-RoPE landing.
 
-    Qwen4 day-0 vLLM reuses the Qwen3-VL vision tower (27×H1152, merge2,
-    out_hidden 2048). Install a Qwen4-capable vLLM build and pin its commit
-    here; until then this row stays INCONCLUSIVE on machines without vLLM.
+    Geometry + HF eager stand-in live in ``test_vision_vit27_vllm.py``. Day-0
+    ``Qwen3_VisionTransformer`` still uses ``partial_rotary_factor=0.5``, so a
+    live import alone is not enough for Qwen4 feature equality.
     """
     import vllm  # noqa: F401
 
     pytest.skip(
-        "vLLM is importable but Qwen4 vision parity harness is not wired yet; "
-        "pin a Qwen4/vLLM commit and compare visual features next."
+        "vLLM importable, but Qwen4 axial-RoPE vision tower is not available yet; "
+        "see test_vision_vit27_vllm.py (geometry + HF target are green)."
     )

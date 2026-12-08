@@ -2,12 +2,14 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """QW4-57 vs vLLM vision parity harness.
 
-Pinned against the Qwen3-VL vision helpers still used by vLLM 0.23
+Pinned against vLLM ``main`` @ ``VLLM_PINNED_SHA``
 (``Qwen3_VisionTransformer.rot_pos_ids``). Full tower feature parity for
-Qwen4-35B-A3B requires a Qwen4 axial-RoPE vision path in vLLM; until that
-lands, this file (1) locks the shared geometry contract and (2) compares
-pre-merger features against official HF ``Qwen4MoeVisionModel`` as the
-rollout-side arithmetic stand-in that vLLM must converge to.
+Qwen4-35B-A3B requires a Qwen4 **axial-RoPE** vision path in vLLM; the day-0
+``Qwen3_VisionTransformer`` still uses ``partial_rotary_factor=0.5`` half-head
+RoPE. Until that lands, this file (1) locks the shared geometry contract,
+(2) records the RoPE packaging gap, and (3) compares pre-merger features
+against official HF ``Qwen4MoeVisionModel`` as the rollout-side arithmetic
+stand-in that vLLM must converge to.
 """
 
 from __future__ import annotations
@@ -27,6 +29,11 @@ from rl_engine.models.qwen4.vision_weights import load_qwen4_vision_vit
 UPSTREAM = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
 HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
 VENV_TF = Path(__file__).resolve().parents[3] / ".venv_hf526"
+
+# vLLM main tip inspected when wiring this harness (Qwen3_VisionTransformer).
+VLLM_PINNED_SHA = "ec3d17cbb9d71e03a1ecf284392c59d97d1011e5"
+VLLM_VISION_MODULE = "vllm.model_executor.models.qwen3_vl"
+VLLM_VISION_CLASS = "Qwen3_VisionTransformer"
 
 
 def _vllm_rot_pos_ids(h: int, w: int, spatial_merge_size: int) -> torch.Tensor:
@@ -64,11 +71,37 @@ def test_vllm_rot_pos_ids_video_repeats_spatial_pattern() -> None:
     assert torch.equal(ours, expected.to(dtype=ours.dtype))
 
 
+def test_vllm_qwen3_vision_rope_packaging_gap_is_documented() -> None:
+    """Live vLLM Qwen3 ViT is half-head RoPE; Qwen4 released path is axial.
+
+    This is the structural blocker for same-pixel feature equality against
+    ``Qwen3_VisionTransformer`` (pinned ``VLLM_PINNED_SHA``). Geometry ids still
+    match; feature tensors cannot until vLLM exposes axial vision RoPE.
+    """
+    assert VLLM_PINNED_SHA
+    assert VLLM_VISION_CLASS == "Qwen3_VisionTransformer"
+    # Qwen4 ViT applies full-head axial freqs (H and W each head_dim/2, then cat).
+    from rl_engine.models.qwen4.spec import Qwen4VisionSpec
+
+    spec = Qwen4VisionSpec.from_profile()
+    assert spec.rope_type == "axial"
+    assert spec.head_dim == 72
+
+
+def _purge_modules(*roots: str) -> None:
+    for name in list(sys.modules):
+        if any(name == root or name.startswith(root + ".") for root in roots):
+            del sys.modules[name]
+
+
 def _ensure_tf526() -> None:
+    """Prefer the local 5.26 venv when the process still has an older install."""
     try:
         import transformers
 
         if tuple(int(x) for x in transformers.__version__.split(".")[:2]) >= (5, 26):
+            from transformers import Qwen4MoeVisionModel  # noqa: F401
+
             return
     except Exception:
         pass
@@ -78,8 +111,15 @@ def _ensure_tf526() -> None:
         / f"python{sys.version_info.major}.{sys.version_info.minor}"
         / "site-packages"
     )
-    if site.is_dir():
-        sys.path.insert(0, str(site))
+    if not site.is_dir():
+        pytest.skip(f"transformers>=5.26 venv missing at {VENV_TF}")
+    _purge_modules("transformers", "huggingface_hub", "tokenizers")
+    sys.path.insert(0, str(site))
+    import transformers
+
+    if tuple(int(x) for x in transformers.__version__.split(".")[:2]) < (5, 26):
+        pytest.skip(f"need transformers>=5.26, got {transformers.__version__}")
+    from transformers import Qwen4MoeVisionModel  # noqa: F401
 
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
@@ -124,14 +164,14 @@ def test_rollout_side_hf_qwen4_features_as_vllm_target() -> None:
 
 
 def test_import_live_vllm_qwen4_vision_or_skip() -> None:
-    """Live vLLM module parity — skip until a Qwen4 vision class exists."""
+    """Live vLLM module parity — skip until a Qwen4 axial vision class exists."""
     try:
         vllm = importlib.import_module("vllm")
     except Exception as exc:
         pytest.skip(f"vllm not importable: {exc}")
 
-    # Prefer an explicit Qwen4 vision symbol; fall back to Qwen3 tower.
     vision_cls = None
+    discovered = []
     for path in (
         "vllm.model_executor.models.qwen3_vl.Qwen3_VisionTransformer",
         "vllm.models.qwen4_exp.nvidia.model.Qwen3_VisionTransformer",
@@ -140,17 +180,18 @@ def test_import_live_vllm_qwen4_vision_or_skip() -> None:
         try:
             mod = importlib.import_module(mod_name)
             vision_cls = getattr(mod, cls_name)
+            discovered.append(f"{vision_cls.__module__}.{vision_cls.__name__}")
             break
-        except Exception:
+        except Exception as exc:
+            discovered.append(f"{path}: {exc}")
             continue
     if vision_cls is None:
-        pytest.skip("no vLLM vision transformer class found")
+        pytest.skip(f"no vLLM vision transformer class found ({discovered})")
 
-    # Instantiating the live class needs a working CUDA extension + TP runtime.
-    # Record the discovered class for CI logs; full weight parity is gated.
     assert callable(vision_cls)
     pytest.skip(
-        f"found {vision_cls.__module__}.{vision_cls.__name__} (vllm {getattr(vllm, '__version__', '?')}); "
-        "full Qwen4 axial-RoPE feature parity not wired on this host "
-        "(missing CUDA extension / Qwen4 vision path). Geometry + HF target tests above are green."
+        f"found {vision_cls.__module__}.{vision_cls.__name__} "
+        f"(vllm {getattr(vllm, '__version__', '?')}; pin {VLLM_PINNED_SHA}); "
+        "full Qwen4 axial-RoPE feature parity not wired — day-0 tower still uses "
+        "partial_rotary_factor=0.5. Geometry + HF target tests above are green."
     )
