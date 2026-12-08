@@ -196,7 +196,11 @@ class Qwen4VisionTower(nn.Module):
             )
         self.vit.apply_freeze_policy(bool(vit_frozen))
         self.merger.apply_freeze_policy(bool(merger_frozen))
-        self.frozen_policy = bool(vit_frozen and merger_frozen)
+        # Do not call self.train(...): nn.Module.train recurses into children and
+        # would undo the per-component freeze above. Set the tower flag only.
+        jointly_frozen = bool(vit_frozen) and bool(merger_frozen)
+        self.training = not jointly_frozen
+        self.frozen_policy = jointly_frozen
 
     def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Qwen4VisionTowerOutput:
         vit_out: Qwen4VisionVitOutput = self.vit(pixel_values, grid_thw)

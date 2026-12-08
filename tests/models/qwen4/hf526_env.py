@@ -2,14 +2,16 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Shared transformers>=5.26 venv switch for Qwen4 vision parity tests.
 
-Mutating ``sys.path`` / ``sys.modules`` is intentionally scoped: callers must
-install the module-scoped ``restore_hf526_after_module`` fixture so the
-interpreter is restored after the test module finishes. Failed switches restore
-immediately so a half-purged module cache cannot leak into later tests.
+Mutating ``sys.path`` / ``sys.modules`` is process-scoped. Callers still use the
+autouse ``_restore_hf526_after_module`` fixture for per-module teardown; this
+module also registers an idempotent ``atexit`` rollback when a switch is taken
+so a collection-time failure cannot leave the 5.26 venv sticky for later tests.
+Failed switches restore immediately so a half-purged module cache cannot leak.
 """
 
 from __future__ import annotations
 
+import atexit
 import sys
 from pathlib import Path
 
@@ -18,6 +20,7 @@ import pytest
 _TF_ROOTS = ("transformers", "huggingface_hub", "tokenizers")
 _VENV_TF = Path(__file__).resolve().parents[3] / ".venv_hf526"
 _backup: dict[str, object] | None = None
+_atexit_registered = False
 
 
 def _purge_modules(*roots: str) -> None:
@@ -29,6 +32,7 @@ def _purge_modules(*roots: str) -> None:
 def _snapshot() -> dict[str, object]:
     return {
         "path": list(sys.path),
+        "module_names": set(sys.modules.keys()),
         "modules": {
             name: mod
             for name, mod in sys.modules.items()
@@ -38,22 +42,35 @@ def _snapshot() -> dict[str, object]:
 
 
 def restore_interpreter() -> None:
-    """Restore ``sys.path`` and the transformers-related module cache.
+    """Restore ``sys.path`` and drop modules imported after the switch snapshot.
 
-    Only ``transformers`` / ``huggingface_hub`` / ``tokenizers`` are purged and
-    restored. Other packages imported from the 5.26 venv while it was on
-    ``sys.path`` (e.g. ``safetensors``, ``regex``) may remain in ``sys.modules``;
-    that residual is accepted for this parity harness (venv packages are
-    ABI-compatible with the ambient install on this job).
+    Reinstalls the snapshotted ``transformers`` / ``huggingface_hub`` /
+    ``tokenizers`` graphs. Any other ``sys.modules`` entries that appeared only
+    while the 5.26 venv was active are removed so later tests reload from the
+    ambient environment.
     """
     global _backup
     if _backup is None:
         return
     sys.path[:] = list(_backup["path"])  # type: ignore[arg-type]
+    kept_names: set[str] = _backup["module_names"]  # type: ignore[assignment]
+    for name in list(sys.modules):
+        if name not in kept_names:
+            del sys.modules[name]
+    # Names present at snapshot may still point at venv objects (TF roots were
+    # re-imported after purge). Force the snapshotted graphs back in.
     _purge_modules(*_TF_ROOTS)
     for name, mod in _backup["modules"].items():  # type: ignore[union-attr]
         sys.modules[name] = mod  # type: ignore[assignment]
     _backup = None
+
+
+def _register_atexit_restore() -> None:
+    global _atexit_registered
+    if _atexit_registered:
+        return
+    atexit.register(restore_interpreter)
+    _atexit_registered = True
 
 
 def ensure_transformers_526() -> None:
@@ -79,6 +96,7 @@ def ensure_transformers_526() -> None:
 
     if _backup is None:
         _backup = _snapshot()
+        _register_atexit_restore()
 
     skip_msg: str | None = None
     try:
