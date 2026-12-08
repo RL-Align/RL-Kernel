@@ -140,8 +140,14 @@ def _write(path: Path, rows: list[dict]) -> None:
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
-def synthetic_run(root: Path, control: str = "none", rollouts: int = 4, start: int = 2) -> Path:
-    """Observer files of a run with ``rollouts`` rollouts on 2 trainer / 2 SGLang ranks."""
+def synthetic_run(
+    root: Path, control: str = "none", rollouts: int = 4, start: int = 2, diverge: bool = False
+) -> Path:
+    """Observer files of a run with ``rollouts`` rollouts on 2 trainer / 2 SGLang ranks.
+
+    ``diverge``: every token carries a small kernel gap, and at step ``start`` the second
+    sample's rollout logp jumps by 1 from position 3 on (one request diverging on its own).
+    """
     run = root / f"run-{control}"
     ev = run / "evidence"
     sent_prev = None
@@ -169,9 +175,12 @@ def synthetic_run(root: Path, control: str = "none", rollouts: int = 4, start: i
         steps.append({"event": "optimizer_step", "step": s, "grad_norm": 0.5 + s})
         lagged = skip or stale
         samples = []
-        for i in range(2):
+        for i in range(3 if diverge else 2):
             t = [-1.0 - 0.1 * j for j in range(5)]
             r = [x + (0.25 if lagged else 0.0) for x in t]
+            if diverge:
+                r = [x + 0.03125 + (1.0 if s == start and i == 1 and j >= 3 else 0.0)
+                     for j, x in enumerate(r)]  # fmt: skip
             samples.append(
                 {"sample_index": 10 * s + i, "weight_version": served_version[s],
                  "response_tokens": [100 + j for j in range(5)],
@@ -199,6 +208,20 @@ def test_evidence_valid_run_passes_checker(tmp_path):
     assert s["kernel_mismatch_tokens"] == 0 and s["kernel_compared_tokens"] == 40
     steps = json.loads((tmp_path / "run-none/row54/steps.json").read_text())
     assert steps["schema"] == "kimi-k31.multiupdate.v1" and len(steps["rollouts"]) == 4
+
+
+def test_evidence_flags_a_sample_that_diverges_alone(tmp_path):
+    rep = multiupdate_evidence.build(synthetic_run(tmp_path, diverge=True), "t", "r")
+    s = rep["summary"]
+    assert s["checker_accepted"] and not s["checker_pass"]
+    assert s["step0_mean_abs_diff"] == pytest.approx(0.03125)
+    # only step 2's second sample stands out; the whole-step mean alone would hide which one
+    assert list(s["outlier_samples"]) == ["2"]
+    [[index, mean]] = s["outlier_samples"]["2"]
+    assert index == 21 and mean == pytest.approx(0.03125 + 2 / 5)
+    step2 = rep["steps"][2]
+    assert step2["sample_mean_abs_diff_median"] == pytest.approx(0.03125)
+    assert all(not x["outlier_samples"] for k, x in enumerate(rep["steps"]) if k != 2)
 
 
 @pytest.mark.parametrize("control", ["stale_adapter", "skip_sync"])

@@ -177,33 +177,47 @@ def _token_rows(
     return rows
 
 
+OUTLIER_FACTOR = 3.0
+
+
 def _diff_stats(samples: list[dict]) -> dict[str, Any]:
     n = mism = 0
     total = mx = 0.0
     first = None
-    per_sample = []
+    per_sample: list[tuple[int, float]] = []
     for s in samples:
         mask = s.get("loss_mask") or [1] * len(s["trainer_logp_bits"])
-        sm = 0
+        sn, st = 0, 0.0
         for pos, (a, b, m) in enumerate(zip(s["trainer_logp_bits"], s["rollout_logp_bits"], mask)):
             if not m:
                 continue
             d = abs(_f32(a) - _f32(b))
             n += 1
+            sn += 1
             total += d
+            st += d
             mx = max(mx, d)
             if a != b:
                 mism += 1
-                sm += 1
                 if first is None:
                     first = [s["sample_index"], pos]
-        per_sample.append(sm)
+        if sn:
+            per_sample.append((s["sample_index"], st / sn))
+    means = sorted(m for _, m in per_sample)
+    median = means[len(means) // 2] if means else None
     return {
         "tokens": n,
         "mismatched_tokens": mism,
         "mean_abs_diff": total / n if n else None,
         "max_abs_diff": mx,
         "first_mismatch": first,
+        "sample_mean_abs_diff_median": median,
+        "sample_mean_abs_diff_max": means[-1] if means else None,
+        # a sample whose mean gap is far above its step's median diverged on its own (e.g. a
+        # decode-state bug after the batch shrank), which a whole-step mean hides
+        "outlier_samples": [
+            [i, m] for i, m in per_sample if median and m > OUTLIER_FACTOR * median
+        ],
     }
 
 
@@ -374,6 +388,12 @@ def build(run: Path, backend_trainer: str, backend_rollout: str) -> dict[str, An
             "kernel_mean_abs_diff_median": (
                 statistics.median(x["mean_abs_diff"] for x in kernel) if kernel else None
             ),
+            "step0_mean_abs_diff": step_reports[0]["mean_abs_diff"] if step_reports else None,
+            "outlier_samples": {
+                str(x["step"]): x["outlier_samples"]
+                for x in step_reports
+                if x["kernel_mismatch"] and x["outlier_samples"]
+            },
             "checker_accepted": checker["accepted"],
             "checker_pass": checker["pass"],
             "checker_error": checker.get("error"),
