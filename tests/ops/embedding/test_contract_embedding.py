@@ -205,6 +205,14 @@ def test_backward_range_check_only_when_forward_skipped_it(monkeypatch):
         assert torch.equal(wr.grad, _fold_oracle(ids, dy))
 
 
+def test_autograd_function_rejects_unknown_impl():
+    """The autograd entry fails closed itself, not only through contract_embedding."""
+    from rl_engine.ops.embedding.contract_embedding import _ContractEmbedding
+
+    with pytest.raises(ValueError, match="impl must be"):
+        _ContractEmbedding.apply(_ids(4), _table(), C, "SM90", "auto", True)
+
+
 def test_weight_grad_fails_closed_on_out_of_range_ids():
     """The public dW entry point checks ids itself; check_ids=False in the forward is not a hole."""
     from rl_engine.ops.embedding.contract_embedding import embedding_grad_weight

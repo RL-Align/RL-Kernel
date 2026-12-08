@@ -139,7 +139,9 @@ class _ContractEmbedding(torch.autograd.Function):
             # branches visibly identical for the int32 / strided ids validate() accepts.
             ids = token_ids.to(torch.long).contiguous()
             return _C.embedding_sm90_forward(ids, weight.contiguous())
-        return F.embedding(token_ids.long(), weight)
+        if impl == "torch":
+            return F.embedding(token_ids.long(), weight)
+        raise ValueError(f"impl must be 'sm90' or 'torch', got {impl!r}")  # never fall back
 
     @staticmethod
     def backward(ctx, grad_output: Tensor):

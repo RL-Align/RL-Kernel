@@ -195,6 +195,11 @@ class K31EmbeddingNormContract:
     def norm(self, site: str) -> RMSNormContract:
         if site in self.excluded:
             raise KeyError(f"norm site {site!r} is not covered by item 08: {self.excluded[site]}")
+        if site not in self.norms:
+            raise KeyError(
+                f"unknown norm site {site!r}; covered: {sorted(self.norms)}, "
+                f"owned by other items: {sorted(self.excluded)}"
+            )
         return self.norms[site].contract
 
 
@@ -295,9 +300,17 @@ def kimi_k31_embedding_norm_contract(
     # ``full_attn_layers`` / ``dsa_layers`` are 1-based in the K3.1 config ([4, 8, ..., 92, 93]);
     # the checkpoint keys are 0-based (layers 3, 7, ..., 91, 92 carry the MLA norms).
     # A JSON null block reads as an empty one (no MLA sites), not as an AttributeError.
-    full_attn = (tc.get("linear_attn_config") or {}).get("full_attn_layers")
+    blocks = {}
+    for key in ("linear_attn_config", "dsa_config"):
+        block = tc.get(key) or {}
+        if not isinstance(block, Mapping):
+            raise ValueError(f"config.{key} must be a mapping, got {type(block).__name__}")
+        blocks[key] = block
+    full_attn = blocks["linear_attn_config"].get("full_attn_layers")
     if full_attn is None:
-        full_attn = (tc.get("dsa_config") or {}).get("dsa_layers") or []
+        full_attn = blocks["dsa_config"].get("dsa_layers") or []
+    if not isinstance(full_attn, (list, tuple)):
+        raise ValueError("full_attn_layers / dsa_layers must be a list of layer numbers")
     if any(not 1 <= int(i) <= layers for i in full_attn):
         raise ValueError(f"full_attn_layers must be 1-based layer numbers in [1, {layers}]")
     mla_idx = sorted(int(i) - 1 for i in full_attn)
