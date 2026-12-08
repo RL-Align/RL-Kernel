@@ -38,7 +38,14 @@ def _snapshot() -> dict[str, object]:
 
 
 def restore_interpreter() -> None:
-    """Restore ``sys.path`` and the transformers-related module cache."""
+    """Restore ``sys.path`` and the transformers-related module cache.
+
+    Only ``transformers`` / ``huggingface_hub`` / ``tokenizers`` are purged and
+    restored. Other packages imported from the 5.26 venv while it was on
+    ``sys.path`` (e.g. ``safetensors``, ``regex``) may remain in ``sys.modules``;
+    that residual is accepted for this parity harness (venv packages are
+    ABI-compatible with the ambient install on this job).
+    """
     global _backup
     if _backup is None:
         return
@@ -54,13 +61,16 @@ def ensure_transformers_526() -> None:
     global _backup
     try:
         import transformers
+    except ImportError:
+        transformers = None  # type: ignore[assignment]
 
-        if tuple(int(x) for x in transformers.__version__.split(".")[:2]) >= (5, 26):
+    if transformers is not None:
+        major_minor = tuple(int(x) for x in transformers.__version__.split(".")[:2])
+        if major_minor >= (5, 26):
+            # Missing symbol / broken 5.26 install must fail hard, not fall through.
             from transformers import Qwen4MoeVisionModel  # noqa: F401
 
             return
-    except Exception:
-        pass
 
     py = f"python{sys.version_info.major}.{sys.version_info.minor}"
     site = _VENV_TF / "lib" / py / "site-packages"
