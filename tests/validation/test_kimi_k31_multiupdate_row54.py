@@ -154,7 +154,7 @@ def synthetic_run(root: Path, control: str = "none", rollouts: int = 4, start: i
         received = sent_prev if stale else sent
         syncs.append(
             {"event": "weight_sync", "sync_index": s, "weight_version": str(s + 1), "skipped": skip,
-             "stale_injected": stale, "adapter_sha256": sent,
+             "stale_injected": stale, "adapter_sha256": {} if skip else sent,
              "lora_changed_elements": 0 if s == 0 else 10,
              "lora_shards": [{}] * 3, "lora_shard_digest": f"l{s}", "base_shard_digest": "base",
              "base_non_finite": 0, "seconds": 1.0}  # fmt: skip
@@ -210,6 +210,10 @@ def test_evidence_controls_detected_as_lag(tmp_path, control):
     assert not s["every_rollout_on_trainer_policy"]
     # lagged steps are not counted as kernel mismatch
     assert s["kernel_mismatch_tokens"] == 0 and s["kernel_compared_tokens"] == 20
+    # from the first lagged sync on, no update reaches the rollout: a skipped sync has no
+    # digest and no ack (two missing digests are not an ack), a stale one acks other bytes
+    assert s["valid_updates"] == 1 and not s["all_updates_valid"]
+    assert [u["rollout_acked_new_adapter"] for u in rep["updates"]] == [True, False, False]
     lagged = {x["step"]: x for x in rep["steps"]}
     if control == "skip_sync":
         assert [lagged[k]["version_lag"] for k in (2, 3)] == [1, 2]

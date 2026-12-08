@@ -303,6 +303,11 @@ def build(run: Path, backend_trainer: str, backend_rollout: str) -> dict[str, An
             "base_after_digest": _base(after) if after else None,
         }
         manifest_rollouts[k]["update"] = upd
+        # a skipped sync streams nothing and gets no ack: two missing digests are not an ack
+        acked = (
+            upd["rollout_ack_digest"] is not None
+            and upd["rollout_ack_digest"] == upd["after_digest"]
+        )
         valid = (
             isinstance(gn, (int, float))
             and math.isfinite(gn)
@@ -311,6 +316,7 @@ def build(run: Path, backend_trainer: str, backend_rollout: str) -> dict[str, An
             and after["lora_changed_elements"] > 0
             and upd["after_digest"] != upd["before_digest"]
             and upd["base_before_digest"] == upd["base_after_digest"]
+            and acked
         )
         updates.append(
             {
@@ -321,7 +327,7 @@ def build(run: Path, backend_trainer: str, backend_rollout: str) -> dict[str, An
                 "lora_elements": after["lora_elements"] if after else None,
                 "adapter_digest_changed": upd["after_digest"] != upd["before_digest"],
                 "base_unchanged": upd["base_before_digest"] == upd["base_after_digest"],
-                "rollout_acked_new_adapter": upd["rollout_ack_digest"] == upd["after_digest"],
+                "rollout_acked_new_adapter": acked,
                 "valid": bool(valid),
             }
         )

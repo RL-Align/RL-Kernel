@@ -76,7 +76,9 @@ def logp_chart(runs: list[dict], path: Path) -> None:
     from matplotlib.patches import Patch
 
     panels = list(dict.fromkeys(r["panel"] for r in runs))
-    fig, axes = plt.subplots(2, len(panels), figsize=(3.8 * len(panels), 6.4), squeeze=False)
+    fig, axes = plt.subplots(
+        2, len(panels), figsize=(max(6.4, 3.8 * len(panels)), 6.6), squeeze=False
+    )
     for j, panel in enumerate(panels):
         group = [r for r in runs if r["panel"] == panel]
         shaded = False
@@ -94,13 +96,19 @@ def logp_chart(runs: list[dict], path: Path) -> None:
                         100.0 * s["mismatched_tokens"] / s["tokens"] if s["tokens"] else 0.0
                         for s in steps
                     ]
-                ax.plot(xs, ys, color=SERIES[r["series"]], linewidth=2, marker="o", markersize=4,
-                        label=LABEL[r["series"]], zorder=3)  # fmt: skip
+                # native is drawn under strict with larger hollow squares, so the two stay
+                # visible where they coincide (e.g. both at 100 % of tokens differing)
+                native = r["series"] == "native"
+                ax.plot(xs, ys, color=SERIES[r["series"]], linewidth=3 if native else 2,
+                        marker="s" if native else "o", markersize=7 if native else 4,
+                        markerfacecolor="white" if native else SERIES[r["series"]],
+                        label=LABEL[r["series"]], zorder=2 if native else 3)  # fmt: skip
                 lagged |= {s["step"] for s in steps if s["lag_or_stale"]}
             for k in sorted(lagged):
                 ax.axvspan(k - 0.45, k + 0.45, color="#efefef", zorder=1, linewidth=0)
             shaded = shaded or bool(lagged)
-            ax.set_ylim(bottom=0)
+            # headroom above the top value, so a line at the maximum is not cut by the frame
+            ax.set_ylim(0, 105.0 if i == 1 else 1.15 * max(ax.get_ylim()[1], 1e-9))
             ax.set_xlabel("rollout step", fontsize=8, color=INK2)
             if j == 0:
                 label = (
@@ -118,7 +126,8 @@ def logp_chart(runs: list[dict], path: Path) -> None:
             h, lab, fontsize=7, frameon=False, loc="upper left", bbox_to_anchor=(0.0, -0.2)
         )
     fig.suptitle(
-        "Row 54: selected-token logprob, trainer's same-version recompute vs rollout, per step",
+        "Row 54: selected-token logprob per step\n"
+        "trainer's same-version recompute vs rollout",
         fontsize=10, color=INK, x=0.01, ha="left",
     )  # fmt: skip
     fig.tight_layout()
@@ -127,12 +136,14 @@ def logp_chart(runs: list[dict], path: Path) -> None:
 
 
 def _cell(step: dict) -> str:
-    if step["trainer_policy_digest"] is None:
-        return "n/a"
-    if step["same_policy"] and step["version_lag"] == 0 and step["rollout_ranks_agree"]:
-        return "match"
+    # a skipped sync streams nothing (no trainer digest) while the rollout serves an older
+    # version, so the version lag is checked before the missing digest
     if step["version_lag"] and step["version_lag"] > 0:
         return "skipped"
+    if step["trainer_policy_digest"] is None:
+        return "n/a"
+    if step["same_policy"] and step["rollout_ranks_agree"]:
+        return "match"
     return "lag"
 
 
@@ -157,7 +168,7 @@ def checksum_chart(runs: list[dict], path: Path) -> None:
                     (s["step"] + 0.04, y + 0.06), 0.92, 0.88, color=STATUS[st], linewidth=0
                 )
             )
-            mark = {"match": "=", "lag": "x", "skipped": "-", "n/a": ""}[st]
+            mark = {"match": "=", "lag": "x", "skipped": "~", "n/a": ""}[st]
             ranks = s.get("rollout_ranks") or 0
             text = f"{mark}{ranks}" if mark else ""
             ax.text(s["step"] + 0.5, y + 0.5, text, ha="center", va="center",
@@ -181,7 +192,7 @@ def checksum_chart(runs: list[dict], path: Path) -> None:
         handles=[
             Patch(color=STATUS["match"], label="= same adapter on every rank"),
             Patch(color=STATUS["lag"], label="x rollout holds an older adapter"),
-            Patch(color=STATUS["skipped"], label="- sync skipped, older version served"),
+            Patch(color=STATUS["skipped"], label="~ sync skipped, older version served"),
         ],
         fontsize=7, frameon=False, loc="upper left", bbox_to_anchor=(1.0, 1.0),
     )  # fmt: skip
