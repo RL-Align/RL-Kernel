@@ -135,6 +135,8 @@ def test_replay_timing_builds_one_actor_per_workload(monkeypatch, tmp_path):
         (tmp_path / staging).joinpath("rank-0.json").write_text(json.dumps({workload: 1}))
 
     monkeypatch.setattr(mp, "spawn", spawn)
+    # A preempted attempt's rank directory must not block the next one.
+    (tmp_path / "A2-time-replay-long-ranks").mkdir()
     result = bench.actor_worker("time-replay", {}, "A2", 1, tmp_path / "A2-time-replay.json")
     assert spawned == [("time-replay", "certified"), ("time-replay", "long")]
     assert result["shapes"] == {"certified": {"certified": 1}, "long": {"long": 1}}

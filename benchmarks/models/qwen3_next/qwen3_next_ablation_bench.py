@@ -249,6 +249,11 @@ def _actor_rank(rank, step, manifest, row, payload, staging, workload="long"):
         dist.destroy_process_group()
 
 
+def _staging(result_path, name):
+    """A fresh rank directory per attempt: a preempted attempt leaves its own behind."""
+    return result_path.with_name(f"{result_path.stem}-{name}-{os.getpid()}")
+
+
 def actor_worker(step, manifest, row, payload, result_path):
     import torch.multiprocessing as mp
 
@@ -256,7 +261,7 @@ def actor_worker(step, manifest, row, payload, result_path):
         # Megatron's parallel state is process-global: one actor (one workload) per spawn.
         start, shapes = time.perf_counter(), {}
         for workload in REPLAY_WORKLOADS:
-            staging = result_path.with_name(f"{result_path.stem}-{workload}-ranks")
+            staging = _staging(result_path, f"{workload}-ranks")
             staging.mkdir(parents=True, exist_ok=False)
             mp.spawn(
                 _actor_rank,
@@ -266,7 +271,7 @@ def actor_worker(step, manifest, row, payload, result_path):
             )
             shapes[workload] = json.loads((staging / "rank-0.json").read_text())
         return {"wall_s": time.perf_counter() - start, "shapes": shapes}
-    staging = result_path.with_name(result_path.stem + "-ranks")
+    staging = _staging(result_path, "ranks")
     staging.mkdir(parents=True, exist_ok=False)
     start = time.perf_counter()
     mp.spawn(_actor_rank, args=(step, manifest, row, payload, str(staging)), nprocs=4, join=True)
