@@ -140,6 +140,7 @@ position, which the tests check bitwise:
 | `test_batch_and_packing_invariance[suffix-reversed]` | Last request alone vs the reversed batch |
 | `test_modality_mix_invariance` | Text and first-image rows unchanged when a second image adds 48 gen rows; latent rows unchanged with 0, 1 or 17 text rows in front |
 | `test_both_weight_sets_are_used` | Scaling one of the four weights changes exactly that tensor's rows of that route |
+| `test_raw_route_nonzero_selects_gen_weights` | A raw `_C` call with route byte 2 matches route 1 bitwise, forward and backward |
 | `test_ws1_accuracy[gen]`, `[und]` | Both weight sets, and und mode with zero gen gradients |
 | `test_run_to_run_bitwise` | Forward and all gradients repeat bitwise |
 
