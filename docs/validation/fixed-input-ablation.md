@@ -1,6 +1,6 @@
 # Fixed-Input Ablation Harness
 
-Status: V0, stage 3 (part B: dual-engine implementation) of 4
+Status: V0, stage 4 of 4
 
 Related work:
 
@@ -18,9 +18,9 @@ It is a measurement device, not a conclusion:
 | In scope | Out of scope |
 | --- | --- |
 | Freeze one scoring identity and seal it | Choosing a relaxed preset |
-| Score the frozen input per configuration on both sides | Cost, latency and memory profiling |
-| Report mismatch counts, logp error percentiles, ratio statistics | Online ratio decomposition in async runs |
-| Prove reruns are reproducible | Any kernel, runtime or training change |
+| Score the frozen input per configuration on both sides | Built-in cost, latency, and memory producers (`cost` slot is reserved) |
+| Report mismatch counts, logp error percentiles, FP64 ratio statistics, and honest readback flags | Online ratio decomposition in async runs |
+| Prove reruns are bitwise and readback reproducible | Any kernel, runtime or training change |
 
 ## Stages
 
@@ -29,7 +29,7 @@ It is a measurement device, not a conclusion:
 | 1. Fixed input | Sealed identity: checkpoint, tokens, masks, positions, probability definition, parallel layout | `rl_engine/validation/ablation/fixed_input.py`, `dumper.py` |
 | 2. Group selection | Dual-granularity G1-G5 / 3-unit configuration vector, coupling validation, env bridge, default matrices | `rl_engine/validation/ablation/selection.py` |
 | 3. Scoring and matrix runner | Isolated subprocess execution, readback aggregation/validation, sealed case attempts, `matrix.json` | `rl_engine/validation/ablation/{readback,scoring,runner}.py`, `engines/` |
-| 4. Report and CLI | One row per configuration, reproducibility check, `--fail-on-mismatch` gate | follow-up PR |
+| 4. Report and CLI | One row per configuration, 9 honest flags, FP64/log-domain metrics, strict `ReproducibilityReport`, unified CLI, smoke | `rl_engine/validation/ablation/{report,smoke,__main__}.py` |
 
 ## Operator-group configuration (`G1`–`G5`) and coupling rules
 
@@ -147,6 +147,10 @@ comparator reports numerical failures honestly.
   `GPUModelRunner._get_prompt_logprobs_dict` so `rl_kernel` `logp` scores every
   prompt target token through `integration.execute("logp", ...)` (and `native`
   scales logits by `temperature`) while emitting `prompt_logp_evidence`.
+  In strict rollout `rl_kernel` `logp` mode, checkpoints with tied
+  `embed_tokens`/`lm_head` where loaded `lm_head` rows do not exceed
+  `real_vocab_size` (e.g., unpadded tied Qwen3 weights) fail closed explicitly
+  rather than falling back or mis-indexing vocabulary shards.
 - **`MegatronTrainingScorer`** (`rl_engine/validation/ablation/engines/megatron_scorer.py`, `megatron_worker.py`):
   isolated Megatron-Core training adapter enforcing pre-launch and worker-side
   `cp == 1`, `sequence_parallel=False`, `vocab_contract` divisibility, and
@@ -157,16 +161,17 @@ comparator reports numerical failures honestly.
   `LinearLogpWrapper`.
 - **`ReadbackCollector`, `ReadbackPolicy`, & `ReadbackEvidence`** (`rl_engine/validation/ablation/readback.py`):
   single source of truth for readback validation within the fixed-input
-  ablation harness (not governing the legacy `rocm.py` harness). Aggregates
-  every PID's `groups` and `operators` entries independently, restricts Triton
-  detection to operator/backend fields, distinguishes init-only (`call_count == 0`,
-  `actual_backend in ("unobserved", "")`) records from active violations,
-  rejects legacy `operators`-only readbacks for strict `group` cases
-  (`group_readback_degraded=True`), enforces `REQUIRED_GROUP_SUBPATHS` (`G1`–`G4`),
-  verifies `prompt_logp_evidence` (`prompt_logp_route == "rlkernel.prompt_selected_logp"`,
-  `prompt_tokens_scored >= expected_active_tokens`) for rollout `rl_kernel` logp,
-  and always computes truthful `valid`, `errors`, and `unverified_strict` even
-  when `enforce=False`.
+  ablation harness only (it does **not** govern the legacy `rocm.py` harness).
+  Aggregates every PID's `groups` and `operators` entries independently, restricts
+  Triton detection to operator/backend fields, distinguishes init-only
+  (`call_count == 0`, `actual_backend in ("unobserved", "")`) records from
+  active violations, rejects legacy `operators`-only readbacks for strict
+  `group` cases (`group_readback_degraded=True`), enforces
+  `REQUIRED_GROUP_SUBPATHS` (`G1`–`G4`), verifies `prompt_logp_evidence`
+  (`prompt_logp_route == "rlkernel.prompt_selected_logp"`,
+  `prompt_tokens_scored >= expected_active_tokens`) for rollout `rl_kernel`
+  logp, and always computes truthful `valid`, `errors`, and `unverified_strict`
+  even when `enforce=False`.
 
 `run_ablation_case` and `run_matrix` (`rl_engine/validation/ablation/runner.py`)
 validate `manifest.model.vocab_contract.is_strict_rollout_compatible(tp_size)`
@@ -175,6 +180,25 @@ manifests and all 5 batch tensors on every run, manage append-only attempts via
 `CaseAttempt` gated by strict `execution_fingerprint` and real worker
 `observed_selection` (`selection_match`), and persist `matrix.json`
 (`MatrixManifest`, loaded via `load_matrix_manifest()`).
+
+## Known harness boundaries and limitations
+
+- **No built-in `cost` producer.** `CaseReportRow.cost` reads and preserves an
+  optional `cost` mapping from `actual.json` for downstream profiling, but
+  current ablation runners do not populate `cost`.
+- **Canonical `checkpoint_path` sealing.** `CheckpointInputDumper` seals
+  `manifest.model.checkpoint_path` as an absolute canonical path. Cross-machine
+  reproduction requires placing the checkpoint at the identical canonical path
+  or re-dumping on the target host.
+- **Parallelism scope.** Both `VllmRolloutScorer` and `MegatronTrainingScorer`
+  explicitly reject `CP > 1` and `sequence_parallel=True` preflight and
+  worker-side.
+- **Tied `lm_head` in Qwen3 strict rollout.** Strict rollout `rl_kernel` `logp`
+  requires padded `lm_head` row counts strictly greater than `real_vocab_size`;
+  tied `lm_head` models without padded `lm_head` rows fail closed with an
+  explicit error.
+- **Readback scope.** `ReadbackCollector` is the single source of truth for the
+  fixed-input ablation harness and does not govern `rocm.py`.
 
 ## The fixed input
 
@@ -295,3 +319,117 @@ reads `vocab_size` from `config.json` as `real_vocab_size` and computes
 Qwen3 `151936` resolves to `152064` for `tp=1, 2, 4`). Explicit
 `padded_vocab_size` overrides are checked against `VocabContract` and `tp_size`
 divisibility.
+
+## The report and the reproducibility gate
+
+`build_matrix_report` (`rl_engine/validation/ablation/report.py`) reads only
+sealed evidence — `matrix.json` (when present), `actual.json`,
+`comparison.json`, `token_diffs.pt`, `score_rollout.pt`, `score_training.pt`,
+`requested.json`, and `COMPLETE` — and never re-runs a model. Each
+`CaseReportRow` (a frozen `SerializableModel`) reports **two verdicts side by
+side, on purpose**:
+
+- `mismatch_bits` (`mismatch_rate = mismatch_bits / active_token_count`) —
+  bitwise inequality of the two logp tensors on active tokens. The strict
+  verdict; a clean strict row must read zero with no degraded flags.
+- `mismatch_count` — tokens beyond the fixed contract threshold, as computed by
+  the cross-config comparison. A weaker statement that must never be reported as
+  bitwise consistency.
+
+Each row computes metrics in **`torch.float64`** with log-domain clipping and
+truncation rates:
+
+- Signed log-ratio (`delta = active_training - active_rollout`:
+  `log_ratio_{mean,p50,p99,min,max}`) and absolute logp difference
+  (`logp_abs_{mean,p50,p99,max}`).
+- `importance_ratio = exp(delta)` (`importance_ratio_{mean,p50,p99,min,max}`,
+  plus `importance_ratio_abs_{p50,p99,max}`), with `ratio_overflow_count`
+  counting non-finite FP64 ratios; finite FP64 ratios (e.g., `exp(100)`) are
+  computed accurately, and ratio summary stats return `None` only when all active
+  tokens overflow.
+- `clip_rate` (`delta < log(1 - clip_epsilon)` or `delta > log(1 + clip_epsilon)`)
+  and `tis_trunc_rate` (`delta > log(tis_cap)`) computed directly in the log
+  domain. Both `clip_epsilon` (finite, `0 < clip_epsilon < 1`, default `0.2`)
+  and `tis_cap` (finite, `tis_cap > 1`, default `2.0`) are validated at API and
+  CLI boundaries and stored in `AblationReport` metadata.
+- Active `NaN`/`Inf` values or zero active tokens preserve `active_token_count`,
+  set `invalid_metrics=True` and `failure_reason`, and never silently drop `NaN`s.
+
+`render_markdown` produces byte-for-byte deterministic Markdown (no timestamps,
+no host names), adapting the switch column to `G1..G5` or `attention/ffn/logp`
+using `matrix.json` first (falling back safely on historical directories), and
+appending a **Backend & Readback Evidence** table. Rows report all 9 honest
+flags whenever applicable:
+
+1. `[MISSING]` — no valid completed attempt for the case.
+2. `[INVALID-METRICS]` — active `NaN`/`Inf`, zero active tokens, or invalid comparison state.
+3. `[UNVERIFIED-STRICT]` — strict (`rl_kernel`) case ran with unverified or missing readback (`--allow-unverified-strict` or non-readback scorer).
+4. `[READBACK-INVALID]` — readback collector reported `valid=False` on either side.
+5. `[SELECTION-MISMATCH]` — worker observed selection differed from the requested case selection.
+6. `[FALLBACK]` — either side fell back (`fallback_detected=True`).
+7. `[UNIT-RUNTIME]` — `granularity="group"` row backed by unit-level readback (`runtime_granularity="unit"` or `group_readback_degraded=True`).
+8. `[SYNTHETIC]` — scored by a synthetic model/smoke scorer rather than real dual engines.
+9. `degraded-zero-diff` — `mismatch_bits == 0` while any degraded flag above is present (never labeled `bitwise-consistent`).
+
+`verify_matrix_reproducibility` returns a frozen `ReproducibilityReport`
+containing `CaseReproducibilityResult` entries and enforces:
+
+- Non-empty case set (empty sets fail closed with `reproducible=False`).
+- Identical, valid sealed fixed inputs (`load_fixed_input` + `fixed_input_fingerprint` match on both roots).
+- Identical `matrix.json` (`case_ids`, `granularity`, `include_g5`, `matrix_fingerprint`) when `cases` is omitted (falling back to non-empty identical `discover_recorded_cases` only when neither root has `matrix.json`), and non-missing completion for every case in an explicit `cases` subset.
+- Matching `requested.json` (`fixed_input_fingerprint`, `ablation_case` selection) and `execution_fingerprint`, plus valid comparable `comparison.json` statuses (`pass`/`fail` with `comparable=True`; `invalid_identity`, `invalid_artifact`, `zero_active_tokens`, and `failed` are always rejected even when identical across both runs).
+- Bit-pattern equality on active tokens via integer views (`float32 -> int32`, `float16/bfloat16 -> int16`, `float64 -> int64`) after asserting identical `dtype`, `shape`, `active_mask`, and finiteness inside `active_mask` (catching `-0.0` vs `+0.0` and `fp16` vs `fp32`).
+- When `check_readback=True` (default), identical per-side readback signatures covering `valid`, `fallback_detected`, `fallback_owner`, `runtime_granularity`, `group_readback_degraded`, `prompt_logp_route`, `backends`, and `unverified_strict`.
+
+## CLI
+
+The unified CLI entrypoint is `python -m rl_engine.validation.ablation` with
+five subcommands:
+
+```bash
+# 1. Dump and seal fixed inputs from a checkpoint and JSONL samples
+python -m rl_engine.validation.ablation dump \
+  --root runs/a --experiment-id qwen3-0.6b \
+  --checkpoint /data/share/Qwen3-0.6B --samples data/samples.jsonl \
+  --tp 1 --max-seq-len 2048 --digest-mode full_sha256 \
+  --vocab-divisible-by 128 --score-dtype float32
+
+# 2. Score sealed fixed inputs with real vLLM rollout + Megatron training
+python -m rl_engine.validation.ablation run \
+  --root runs/a --experiment-id qwen3-0.6b \
+  --engine vllm-megatron --granularity group \
+  --dtype bfloat16 --gpu-memory-utilization 0.35
+
+# 3. Render deterministic JSON + Markdown reports from sealed attempts
+python -m rl_engine.validation.ablation report runs/a qwen3-0.6b \
+  --output-dir runs/a/report --clip-epsilon 0.2 --tis-cap 2.0
+
+# 4. Gate bitwise + readback reproducibility across two independent runs
+python -m rl_engine.validation.ablation reproducibility runs/a runs/b qwen3-0.6b
+
+# 5. Synthetic quick self-check (tagged "kind": "synthetic_smoke")
+python -m rl_engine.validation.ablation smoke --root runs/smoke --device cpu
+```
+
+Notes on CLI behavior:
+
+- `run --max-model-len` defaults to `None`, allowing `VllmRolloutScorer` to
+  auto-derive `max(2048, max_recovered_prompt_len + 1)`.
+- `run --engine reference` requires `--checkpoint` and loads the real HF
+  checkpoint (`AutoModelForCausalLM`); it never falls back to a synthetic toy model.
+- `--no-g5` with `--granularity unit` is rejected; `--score-dtype` accepts only
+  `float32`, `bfloat16`, and `float16`.
+- `reproducibility` and `smoke` exit non-zero on failure so they can gate CI or
+  automated acceptance runs.
+
+## What synthetic smoke proves vs. real dual-engine runs
+
+`smoke` uses `ReferenceTorchScorer` on both sides with a forward causal slice
+(`input_ids = full_ids[:, :-1]`, `selected_token_ids = full_ids[:, 1:]`), cleans
+prior smoke state under the target experiment so `--simulate-divergence` never
+reuses stale attempts, marks rows `[SYNTHETIC]` in Markdown, and emits
+`"kind": "synthetic_smoke"` in its summary: it validates sealing, case
+selection, report rendering, and the reproducibility gate, not cross-engine
+divergence (`--simulate-divergence` only exercises the mismatch path with a
+labeled perturbation). Real cross-engine measurement requires
+`run --engine vllm-megatron` with readback verification enabled.
