@@ -14,9 +14,13 @@ usage: python benchmarks/vidu_s3/row15_adaln_gate.py --out row15.json [--quick]
   and accuracy of d_weight / d_bias / d_temb vs fp64 autograd, end to end through
   ``modulate`` and ``gated_residual``.
 
-Arch notes: the forward is CPU (bf16 GEMV); the backward's d_temb GEMM is main's Triton
-fp32 ``det_gemm`` kernel with fp32 operands (FMA, no tensor cores), so the bytes are
-expected to match across GPUs.
+Arch notes: the forward is the released CPU bf16 GEMV, so the table bytes depend on the
+host CPU's kernels: the B200 and H100 runs (different hosts) gave different table
+digests for both SiLU modes. Compare table digests only within one host, and replay
+on another machine from stored tables rather than rebuilt ones. The backward's d_temb
+GEMM is main's Triton fp32 ``det_gemm`` kernel with fp32 operands (FMA, no tensor
+cores); the ``d_weight`` digest also differed between the two runs, so no cross-GPU
+byte equality is claimed for the backward either.
 """
 
 from __future__ import annotations
