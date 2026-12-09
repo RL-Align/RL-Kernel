@@ -26,6 +26,11 @@ Field definitions:
   contract_agrees    strict arm: every readback forward in the window (trainer and rollout)
                      recorded ``arith`` and ``ptxas`` (``inkling2_strict_env.ptxas_record``),
                      all with one value each; ``arith`` / ``ptxas`` list the values seen
+
+Clocks: ``train.log`` and ``nvidia-smi`` stamp the node's local time, while the SGLang scrapes
+and the readback carry epoch seconds (``t``). Pass ``--log-utc-offset`` (e.g. ``+01:00``) when
+the nodes do not run on UTC; otherwise every step window is shifted by that offset. A strict
+run whose readback lines all fall outside the step windows is refused for that reason.
 """
 
 import argparse
@@ -64,11 +69,23 @@ def sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def _utc(text: str, fmt: str) -> float:
-    return datetime.datetime.strptime(text, fmt).replace(tzinfo=datetime.timezone.utc).timestamp()
+def parse_utc_offset(text: str) -> float:
+    """``Z``, ``+HH:MM``, ``-HHMM`` ... -> seconds the log clock is ahead of UTC."""
+    if text in ("Z", "z"):
+        return 0.0
+    m = re.fullmatch(r"([+-])(\d\d):?(\d\d)", text)
+    if not m or int(m[3]) >= 60:
+        raise ValueError(f"UTC offset must look like +01:00, got {text!r}")
+    return (1 if m[1] == "+" else -1) * (3600 * int(m[2]) + 60 * int(m[3]))
 
 
-def parse_train_log(text: str):
+def _utc(text: str, fmt: str, utc_offset: float = 0.0) -> float:
+    """Epoch seconds of a stamp written in a clock ``utc_offset`` seconds ahead of UTC."""
+    stamp = datetime.datetime.strptime(text, fmt).replace(tzinfo=datetime.timezone.utc)
+    return stamp.timestamp() - utc_offset
+
+
+def parse_train_log(text: str, utc_offset: float = 0.0):
     """Return ({step: merged metrics}, {step: end time}) for steps with a step_time."""
     rows: dict[int, dict] = collections.defaultdict(dict)
     end: dict[int, float] = {}
@@ -80,7 +97,7 @@ def parse_train_log(text: str):
             continue
         rows[int(n)].update(values)
         if kind == "perf" and "perf/step_time" in values:
-            end[int(n)] = _utc(stamp, "%Y-%m-%d %H:%M:%S.%f")
+            end[int(n)] = _utc(stamp, "%Y-%m-%d %H:%M:%S.%f", utc_offset)
     return dict(rows), end
 
 
@@ -94,14 +111,15 @@ def step_windows(rows, end):
     return steps, start
 
 
-def read_gpu_memory(paths):
+def read_gpu_memory(paths, utc_offset: float = 0.0):
     samples = []
     for path in paths:
         for line in open(path):
             parts = line.split(", ")
             if len(parts) < 3 or not parts[2].endswith("MiB"):
                 continue
-            samples.append((_utc(parts[0], "%Y/%m/%d %H:%M:%S.%f"), int(parts[2].split()[0]) << 20))
+            t = _utc(parts[0], "%Y/%m/%d %H:%M:%S.%f", utc_offset)
+            samples.append((t, int(parts[2].split()[0]) << 20))
     return samples
 
 
@@ -233,16 +251,26 @@ def collect(
     engines: int | None = None,
     samples_per_step: int = 256,
     readback: Path | None = None,
+    utc_offset: float = 0.0,
 ):
-    """Return (performance report, e2e report or None) for one run directory."""
-    rows, end = parse_train_log((run / "train.log").read_text(errors="replace"))
+    """Return (performance report, e2e report or None) for one run directory.
+
+    ``utc_offset``: seconds the clock of ``train.log`` / ``gpu_mem*.csv`` is ahead of UTC.
+    """
+    rows, end = parse_train_log((run / "train.log").read_text(errors="replace"), utc_offset)
     steps, start = step_windows(rows, end)
-    memory = read_gpu_memory(sorted(glob.glob(str(run / "gpu_mem*.csv"))))
+    memory = read_gpu_memory(sorted(glob.glob(str(run / "gpu_mem*.csv"))), utc_offset)
     scrape_files = sorted(glob.glob(str(run / "sglang_metrics*.jsonl")))
     if engines is None:  # engines split evenly over the per-node scrape files
         engines = identity["gpu_count"] // identity["rollout_tp"] // max(len(scrape_files), 1)
     series = read_latency_scrapes(scrape_files, engines)
-    meta = {**identity, "capture_mode": "real-weight", "steps": len(steps), "warmup_steps": warmup}
+    meta = {
+        **identity,
+        "capture_mode": "real-weight",
+        "steps": len(steps),
+        "warmup_steps": warmup,
+        "log_utc_offset_seconds": utc_offset,
+    }
     samples = []
     for step in steps[warmup:]:
         prefill, decode = window_latency(series, start[step], end[step])
@@ -268,7 +296,13 @@ def collect(
     perf = {**meta, "samples": samples, "missing_latency_or_memory_steps": missing}
     e2e = None if dump is None else {**meta, "step_metrics": dump_step_metrics(dump, steps, rows)}
     if readback is not None:
-        provenance = step_provenance(read_readback(readback), steps, start, end)
+        lines = read_readback(readback)
+        provenance = step_provenance(lines, steps, start, end)
+        if lines and not any(p["readback_forwards"] for p in provenance.values()):
+            raise ValueError(
+                f"none of the {len(lines)} readback lines falls in a step window: the train.log"
+                " stamps are probably local time; pass --log-utc-offset"
+            )
         perf["provenance"] = [{"step": step, **provenance[step]} for step in steps]
         if e2e is not None:
             for row in e2e["step_metrics"]:
@@ -297,6 +331,11 @@ def main():
     p.add_argument("--readback", type=Path, help="strict arm: readback directory")
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--engines", type=int, help="SGLang engines per scrape file (default: all)")
+    p.add_argument(
+        "--log-utc-offset",
+        default="+00:00",
+        help="UTC offset of the train.log / nvidia-smi clock, e.g. +01:00 (default: UTC)",
+    )
     a = p.parse_args()
     identity = dict(
         mode=a.mode,
@@ -313,7 +352,13 @@ def main():
         recipe_sha256=sha256_file(a.recipe),
     )
     perf, e2e = collect(
-        a.run, identity, warmup=a.warmup, dump=a.dump, engines=a.engines, readback=a.readback
+        a.run,
+        identity,
+        warmup=a.warmup,
+        dump=a.dump,
+        engines=a.engines,
+        readback=a.readback,
+        utc_offset=parse_utc_offset(a.log_utc_offset),
     )
     os.makedirs(a.out.parent, exist_ok=True)
     Path(f"{a.out}_perf.json").write_text(json.dumps(perf, indent=1))

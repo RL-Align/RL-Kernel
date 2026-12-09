@@ -6,7 +6,11 @@ import torch
 
 from rl_engine.validation.models.inkling2.e2e_acceptance import validate_pair
 from rl_engine.validation.models.inkling2.miles_ab_summary import summarize
-from rl_engine.validation.models.inkling2.miles_run_report import collect, parse_train_log
+from rl_engine.validation.models.inkling2.miles_run_report import (
+    collect,
+    parse_train_log,
+    parse_utc_offset,
+)
 from rl_engine.validation.models.inkling2.performance import compare_performance
 
 IDENTITY = dict(
@@ -25,18 +29,18 @@ IDENTITY = dict(
 )
 
 
-def write_run(root, steps=3):
+def write_run(root, steps=3, hour=0):
+    """``hour``: the hour the train.log / nvidia-smi clock shows at epoch 1767225600 (UTC 00:00)."""
     lines, mem, scrapes = [], [], []
     for n in range(steps):
         t = 100 * (n + 1)
-        stamp = f"2026-01-01 00:{t // 60:02d}:{t % 60:02d}.000"
+        stamp = f"2026-01-01 {hour:02d}:{t // 60:02d}:{t % 60:02d}.000"
         prefix = f"(Actor pid=1) [{stamp} actor_rank0] log_utils.py:1 -"
         lines.append(f"{prefix} rollout {n}: {{'rollout/response_lengths': 10.0}}")
         lines.append(f"{prefix} step {n}: {{'train/loss': 0.5, 'train/train_rollout_kl': nan}}")
         lines.append(f"{prefix} perf {n}: {{'perf/step_time': 100.0, 'rollout/raw_reward': 0.25}}")
-        mem.append(
-            f"2026/01/01 00:{(t - 50) // 60:02d}:{(t - 50) % 60:02d}.000, 0, {n + 1} MiB, 0 %"
-        )
+        m = t - 50
+        mem.append(f"2026/01/01 {hour:02d}:{m // 60:02d}:{m % 60:02d}.000, 0, {n + 1} MiB, 0 %")
     for k in range(steps + 1):
         engine = {
             "time_to_first_token_seconds_sum": 0.5 * k,
@@ -204,3 +208,25 @@ def test_readback_contract_must_agree_across_sides():
     assert not out[2]["contract_agrees"] and len(out[2]["ptxas"]) == 2
     assert not out[3]["contract_agrees"] and out[3]["arith"] == []
     assert not step_provenance([], [1], {1: 0}, {1: 1})[1]["contract_agrees"]
+
+
+def test_parse_utc_offset():
+    assert parse_utc_offset("+01:00") == 3600 and parse_utc_offset("-0530") == -19800
+    assert parse_utc_offset("Z") == 0
+    with pytest.raises(ValueError):
+        parse_utc_offset("CET")
+
+
+def test_local_time_logs_need_the_offset(tmp_path):
+    # Nodes on UTC+1: train.log and nvidia-smi stamp local time, scrapes and readback epoch time.
+    dump = write_run(tmp_path, steps=2, hour=1)
+    rb = write_readback(tmp_path, 2)
+    perf, e2e = collect(
+        tmp_path, IDENTITY, warmup=0, dump=dump, engines=1, readback=rb, utc_offset=3600
+    )
+    assert [p["readback_forwards"] for p in perf["provenance"]] == [1, 1]
+    assert perf["samples"][1]["prefill_ms"] == pytest.approx(50.0)
+    assert perf["samples"][1]["peak_memory_bytes"] == 2 << 20
+    assert e2e["log_utc_offset_seconds"] == 3600
+    with pytest.raises(ValueError, match="log-utc-offset"):
+        collect(tmp_path, IDENTITY, warmup=0, dump=dump, engines=1, readback=rb)

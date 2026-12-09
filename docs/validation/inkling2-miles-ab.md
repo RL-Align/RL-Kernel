@@ -38,7 +38,10 @@ python -m rl_engine.validation.models.inkling2.miles_run_report <run_dir> \
 ```
 
 Run it once per run (`--mode strict --readback <run_dir>/readback` for arm B; no `--dump`
-for the 10-step runs). Then:
+for the 10-step runs). `train.log` and `nvidia-smi` stamp the node's local time, while the
+SGLang scrapes and the readback carry epoch seconds: on nodes that do not run on UTC, add
+`--log-utc-offset` with their offset (for example `+01:00`). A strict run whose readback lines
+all fall outside the step windows is refused. Then:
 
 ```bash
 python -m rl_engine.validation.models.inkling2.miles_ab_summary \
