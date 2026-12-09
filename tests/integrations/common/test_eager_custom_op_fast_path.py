@@ -213,6 +213,52 @@ def test_mutating_fast_path_keeps_saved_tensor_check(monkeypatch, wrapper):
             loss.backward()
 
 
+def _bumping_add_one_body(x: torch.Tensor) -> None:
+    x.add_(1)
+
+
+# A body that bumps the version by itself, like the staging FFN's cuBLASLt
+# ``mm(out=...)``. How often the dispatcher then bumps depends on the torch
+# version: up to 2.12 the body runs below ADInplaceOrView and only the op's own
+# bump counts (one); from 2.13 the body's bump counts too (two).
+_bumping_probe_op = torch.library.custom_op(
+    "rl_kernel_test::bumping_add_one_", _bumping_add_one_body, mutates_args={"x"}
+)
+
+
+def test_mutating_fast_path_with_a_bumping_body_still_changes_the_version(monkeypatch):
+    monkeypatch.setattr(
+        cuda_ffn,
+        "_qwen3_ffn_packed_inference_to_staging_impl",
+        lambda a, b, c, output: output.add_(1),
+    )
+    weight = torch.ones(2, 2)
+
+    def fast(t):
+        cuda_ffn._qwen3_ffn_packed_inference_to_staging(weight, weight, weight, t)
+
+    deltas = {}
+    for name, fn in (("op", _bumping_probe_op), ("fast", fast)):
+        tensor = torch.zeros(4)
+        before = tensor._version
+        with torch.inference_mode():
+            fn(tensor)
+        deltas[name] = tensor._version - before
+        # Same values either way.
+        assert torch.equal(tensor, torch.ones(4))
+        # Same consequence either way: a saved tensor written afterwards fails backward.
+        scale = torch.ones(4, requires_grad=True)
+        saved = torch.ones(4)
+        loss = (scale * saved).sum()
+        with torch.inference_mode():
+            fn(saved)
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss.backward()
+    # The fast path never bumps less than the dispatcher: the body's own bump
+    # plus the op's.
+    assert deltas["op"] >= 1 and deltas["fast"] >= deltas["op"]
+
+
 def test_strict_rms_norm_eager_path_matches_custom_op_bitwise():
     generator = torch.Generator().manual_seed(7)
     x = torch.randn(5, 64, generator=generator).to(torch.bfloat16)
