@@ -33,6 +33,7 @@ from rl_engine.models.qwen4.vision_vit import (
     Qwen4VisionPatchEmbed,
     Qwen4VisionRotaryEmbedding,
     apply_rotary_pos_emb_vision,
+    expected_token_count,
 )
 
 
@@ -147,6 +148,12 @@ class Qwen4HfVisionViT(nn.Module):
         self.blocks = nn.ModuleList([Qwen4HfVisionBlock(self.spec) for _ in range(self.spec.depth)])
 
     def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
+        expected = expected_token_count(grid_thw)
+        if pixel_values.ndim != 2 or int(pixel_values.shape[0]) != expected:
+            raise ValueError(
+                f"pixel_values has shape {tuple(pixel_values.shape)} but "
+                f"grid_thw expects {expected} tokens"
+            )
         interp_indices, interp_weights = vision_interpolation_indices_and_weights(
             grid_thw,
             self.spec.num_grid_per_side,
@@ -156,6 +163,11 @@ class Qwen4HfVisionViT(nn.Module):
         )
         hidden = self.patch_embed(pixel_values)
         pos = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+        if int(hidden.shape[0]) != int(pos.shape[0]):
+            raise ValueError(
+                f"refusing to add positional embeddings: hidden has "
+                f"{int(hidden.shape[0])} tokens but positions have {int(pos.shape[0])}"
+            )
         hidden = hidden + pos.to(dtype=hidden.dtype)
 
         cu_seqlens = vision_cu_seqlens(grid_thw)

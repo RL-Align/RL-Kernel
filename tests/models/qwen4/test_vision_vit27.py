@@ -21,6 +21,7 @@ from rl_engine.models.qwen4.vision_geometry import (
     vision_position_ids,
 )
 from rl_engine.models.qwen4.vision_vit import (
+    Qwen4VisionRotaryEmbedding,
     Qwen4VisionViT,
     expected_token_count,
     head_dim_note,
@@ -94,6 +95,46 @@ def test_pos_embed_interpolation_weights_sum_to_one() -> None:
         torch.tensor([1.0 - frac, frac, 0.0, 0.0]),
         atol=1e-6,
     )
+
+
+def test_embed_patches_rejects_short_batch_before_pos_add() -> None:
+    """``grid_thw=[[1,2,2]]`` must not silently broadcast 1 patch → 4 tokens."""
+    vit = Qwen4VisionViT(depth=1, frozen=True).eval()
+    grid = torch.tensor([[1, 2, 2]], dtype=torch.int32)
+    assert expected_token_count(grid) == 4
+    short = make_synthetic_pixel_values(grid, dtype=torch.float32)[:1]
+    assert short.shape[0] == 1
+    with pytest.raises(ValueError, match="expects 4 tokens"):
+        vit.embed_patches(short, grid)
+    with pytest.raises(ValueError, match="expects 4 tokens"):
+        vit(short, grid)
+    # Matched length still works (merge unit 2×2 → 4 tokens).
+    ok = make_synthetic_pixel_values(grid, dtype=torch.float32)
+    embedded = vit.embed_patches(ok, grid)
+    assert embedded.shape == (4, 1152)
+
+
+def test_rotary_inv_freq_stays_fp32_after_module_bf16_cast() -> None:
+    """``Module.to(dtype=bf16)`` / BF16 load must not quantize rotary bases."""
+    spec = Qwen4VisionSpec.from_profile()
+    rope = Qwen4VisionRotaryEmbedding(spec)
+    gold = rope.inv_freq.detach().cpu().clone()
+    assert rope.inv_freq.dtype == torch.float32
+
+    rope_bf16 = Qwen4VisionRotaryEmbedding(spec).to(dtype=torch.bfloat16)
+    assert rope_bf16.inv_freq.dtype == torch.float32
+    assert torch.equal(rope_bf16.inv_freq.cpu(), gold)
+
+    pos = torch.tensor([[0, 0], [1, 2], [3, 5]], dtype=torch.long)
+    cos_a, sin_a = rope(pos)
+    cos_b, sin_b = rope_bf16(pos)
+    assert torch.equal(cos_a, cos_b)
+    assert torch.equal(sin_a, sin_b)
+
+    # Full ViT path used by weight load (`vit.to(dtype=bf16)`).
+    vit = Qwen4VisionViT(depth=1, frozen=True).to(dtype=torch.bfloat16)
+    assert vit.rotary_emb.inv_freq.dtype == torch.float32
+    assert torch.equal(vit.rotary_emb.inv_freq.cpu(), gold)
 
 
 def test_freeze_policy_explicit() -> None:
