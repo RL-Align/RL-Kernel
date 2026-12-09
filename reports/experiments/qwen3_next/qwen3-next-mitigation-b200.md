@@ -7,7 +7,9 @@ This is RFC #428's baseline C. It runs the same multi-step GRPO loop on Qwen3-Ne
 
 For each arm it records the gap, the training run (reward, gradient norm, corrected tokens, stability) and the time per step.
 
-**Status: round 1, one seed (seed 0), B200 only.** Round 1 is the reduced plan: 50 steps per stock arm and 8 strict steps. The raw results ZIP is not uploaded yet: {EVIDENCE_LINK}.
+**Status: round 1, one seed (seed 0), B200 only.** Round 1 is the reduced plan: 50 steps per stock arm and 8 strict steps.
+
+[Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-mitigation-b200.zip). ZIP SHA-256: `4c3dc486fc2836b126ac9134fa45944a8890296f0754f3ffaf2a59a0d3818a3d`. It holds every arm's per-step records, per-token logprobs and logs, the l2 chain results of both harness commits, and the question pool.
 
 ## Results at a glance
 
@@ -30,18 +32,18 @@ For each arm it records the gap, the training run (reward, gradient norm, correc
 
 ## Charts
 
-![Train-rollout gap per step](mitigation-gap.png)
+![Train-rollout gap per step](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-gap.png?raw=1)
 
 - **Left and right:** the three BF16 arms without routing replay sit together near 0.018 (mean) and 0.25 (p99); R3 and FP16 sit together about half as high.
 - **Middle:** strict is bit-identical on every token. The stock arms are bit-identical on 30-58% of tokens; the share grows over training for every stock arm.
 
-![Reward, gradient norm, corrected tokens](mitigation-training.png)
+![Reward, gradient norm, corrected tokens](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-training.png?raw=1)
 
-![R3: routing agreement and the gap with and without replay](mitigation-r3.png)
+![R3: routing agreement and the gap with and without replay](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-r3.png?raw=1)
 
 The R3 arm also scores every fifth step without replay (steps 0, 10, 20, 30, 40), on the same tokens and weights, so the right panel isolates what replay does.
 
-![Median time per step by phase](mitigation-cost.png)
+![Median time per step by phase](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-cost.png?raw=1)
 
 ## Setup
 
@@ -104,7 +106,7 @@ The stock arms could not run until the harness worked around these. Each fix lea
 
 | Problem | Where | Workaround in the harness |
 |---|---|---|
-| FP16 dynamic loss scaling unscales every gradient twice per step: `train_one_step` calls `optimizer.prepare_grads()`, then `optimizer.step()`, which calls it again. The applied gradient was the true one divided by the loss scale (grad norm 2e-5 against 0.7), so Adam's epsilon swamped it, and the loss scaler updated twice per step. | VIME `train_one_step` | The second call in a step returns the first call's result. Changes the FP16 arm's numbers: it is what makes FP16 train at all. Not yet reported upstream. |
+| FP16 dynamic loss scaling unscales every gradient twice per step: `train_one_step` calls `optimizer.prepare_grads()`, then `optimizer.step()`, which calls it again. The applied gradient was the true one divided by the loss scale (grad norm 2e-5 against 0.7), so Adam's epsilon swamped it, and the loss scaler updated twice per step. | VIME `train_one_step` | The second call in a step returns the first call's result. Changes the FP16 arm's numbers: it is what makes FP16 train at all. |
 | Megatron turns on FP32 gradient accumulation only for BF16; FP16 gradients then reach the precision-aware optimizer, whose clipping accepts FP32 or BF16 only. | Megatron argument handling | The FP16 arm sets `accumulate_allreduce_grads_in_fp32`, so it differs from s0 in dtype only. |
 | vLLM's unquantized MoE picks FlashInfer TRT-LLM on B200, which takes BF16 weights only. | vLLM MoE backend choice | The FP16 engine uses vLLM's Triton MoE. |
 | "CUDA driver error: file not found" while compiling, in one engine or trainer rank at random. Inductor's static CUDA launcher loads each compiled kernel back from a file, and a rank found the file gone. | PyTorch Inductor | `TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER=0` (kernels load from memory; the same kernels run), and stock engines without AOT compile. |
