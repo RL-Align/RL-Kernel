@@ -5,7 +5,14 @@ This is RFC #428 baseline B. It starts from the certified strict path (A0) and s
 - **Drift:** where the rollout and replay outputs first differ, and by how much, on the L2 matrix and on GSM8K.
 - **Cost:** how much rollout and training time the strict component takes, relative to A0.
 
-Figures are pending upload (`ablation-drift.png`, `ablation-cost.png`, written by `plot_qwen3_next_ablation.py`; `ablation-h100-vs-b200.png` for the H100 section).
+Figures:
+- [`ablation-drift.png`](https://github.com/fusheng-ji/RL-Kernel/blob/6ee448c7ae8042a6196de30e910ffeee9ca32bc7/pending/qwen3-next-strict-ablation/ablation-drift.png?raw=1) and [`ablation-cost.png`](https://github.com/fusheng-ji/RL-Kernel/blob/6ee448c7ae8042a6196de30e910ffeee9ca32bc7/pending/qwen3-next-strict-ablation/ablation-cost.png?raw=1), written by `plot_qwen3_next_ablation.py`;
+- [`ablation-h100-vs-b200.png`](https://github.com/fusheng-ji/RL-Kernel/blob/6ee448c7ae8042a6196de30e910ffeee9ca32bc7/pending/qwen3-next-strict-ablation/ablation-h100-vs-b200.png?raw=1) for the H100 section.
+
+Evidence (B200 and H100 row results, GSM8K and timing reports, the A6 probe; redacted): [`qwen3-next-strict-ablation-evidence.zip`](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-strict-ablation-evidence.zip), SHA-256 `a00a67fbde30480082b2f7a010d1aee185d55c617deafc3bdc2d4de41ea2d40e`.
+
+![Drift per layer](https://github.com/fusheng-ji/RL-Kernel/blob/6ee448c7ae8042a6196de30e910ffeee9ca32bc7/pending/qwen3-next-strict-ablation/ablation-drift.png?raw=1)
+![Drift and cost per row](https://github.com/fusheng-ji/RL-Kernel/blob/6ee448c7ae8042a6196de30e910ffeee9ca32bc7/pending/qwen3-next-strict-ablation/ablation-cost.png?raw=1)
 
 ## Setup
 
@@ -122,6 +129,8 @@ So matching bit for bit needs every strict component except the MoE expert GEMM.
 | A11 | 0/16 / 0/16 | L0 GDN mixer | 50.6% / 50.4% | 0.0102 / 0.194 / 1.11 | 8.9e-4 | 10,006 / 10,004 |
 
 The last column compares the logprobs of the same row on B200 and H100, one engine side at a time, over the 20,604 GSM8K tokens.
+
+![B200 vs H100](https://github.com/fusheng-ji/RL-Kernel/blob/6ee448c7ae8042a6196de30e910ffeee9ca32bc7/pending/qwen3-next-strict-ablation/ablation-h100-vs-b200.png?raw=1)
 
 ### What H100 shows
 
