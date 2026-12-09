@@ -15,10 +15,10 @@ usage: python benchmarks/vidu_s3/row17_dense_mlp_gate.py --out row17.json [--qui
   token invariance, gradient accuracy vs fp64 autograd;
 * forward and forward+backward time: tc / ieee / eager cuBLAS.
 
-Arch notes: ``tc`` uses bf16 tensor cores (``mma``/``wgmma``/``tcgen05`` as Triton
-lowers them), so its digests are architecture-specific; ``ieee`` is FMA in a fixed k
-order and its digests are expected to match across GPUs, given the same PyTorch build
-(the activations are PyTorch's compiled elementwise kernels).
+Arch notes: digests are compared only within one GPU type. Measured between B200
+and H100: the ``tc`` forward digests matched (3 of 3), while every ``ieee`` digest
+and every LoRA ``dA`` digest (computed on the ``ieee`` path) differed. Neither mode
+is claimed to give equal bytes across GPUs.
 """
 
 from __future__ import annotations
