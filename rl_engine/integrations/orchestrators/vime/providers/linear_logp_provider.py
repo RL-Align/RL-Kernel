@@ -15,14 +15,14 @@ from __future__ import annotations
 import importlib
 import sys
 
-from rl_engine.integrations.common.linear_logp_provider import (
-    LinearLogpProviderUnavailable,
-    LinearLogpResult,
-    provider,
+from rl_engine.integrations.common.linear_logp_provider import (  # noqa: F401
+    LinearLogpProviderUnavailable as LinearLogpProviderUnavailable,
 )
+from rl_engine.integrations.common.linear_logp_provider import (  # noqa: F401
+    LinearLogpResult as LinearLogpResult,
+)
+from rl_engine.integrations.common.linear_logp_provider import provider as provider  # noqa: F401
 
 sys.modules[__name__] = importlib.import_module(
     "rl_engine.integrations.common.linear_logp_provider"
 )
-
-__all__ = ["LinearLogpResult", "LinearLogpProviderUnavailable", "provider"]

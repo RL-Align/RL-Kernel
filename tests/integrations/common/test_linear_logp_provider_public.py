@@ -5,8 +5,12 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
 import subprocess
 import sys
+import types
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +19,7 @@ import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider 
 
 _VIME_PACKAGE = "rl_engine.integrations.orchestrators.vime"
 _COMMON_PATH = "rl_engine.integrations.common.linear_logp_provider"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_vime_provider_path_resolves_to_the_common_module():
@@ -38,11 +43,18 @@ def test_megatron_runtime_does_not_import_the_vime_package():
         f"print('VIME_IMPORTED=' + str({_VIME_PACKAGE!r} in sys.modules))\n"
     )
 
+    env = dict(os.environ)
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{_REPO_ROOT}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(_REPO_ROOT)
+    )
     result = subprocess.run(
-        [sys.executable, "-I", "-c", code],
+        [sys.executable, "-B", "-c", code],
         capture_output=True,
         text=True,
         timeout=600,
+        env=env,
+        cwd=_REPO_ROOT,
     )
 
     assert result.returncode == 0, result.stderr[-2000:]
@@ -50,12 +62,38 @@ def test_megatron_runtime_does_not_import_the_vime_package():
     assert markers == ["VIME_IMPORTED=False"]
 
 
-def test_megatron_logp_hook_names_the_common_provider():
+def _ensure_megatron_logp_modules(monkeypatch):
+    """Provide the Megatron LM-head class the logp patch needs on CPU CI."""
+
+    if importlib.util.find_spec("megatron") is not None:
+        return
+
+    megatron = types.ModuleType("megatron")
+    megatron.__path__ = []
+    core = types.ModuleType("megatron.core")
+    core.__path__ = []
+    transformer = types.ModuleType("megatron.core.transformer")
+    transformer.__path__ = []
+    linear_cross_entropy = types.ModuleType("megatron.core.transformer.linear_cross_entropy")
+
+    class LinearCrossEntropyModule:
+        def forward(self, *args, **kwargs): ...
+
+    linear_cross_entropy.LinearCrossEntropyModule = LinearCrossEntropyModule
+    megatron.core = core
+    core.transformer = transformer
+    transformer.linear_cross_entropy = linear_cross_entropy
+    for module in (megatron, core, transformer, linear_cross_entropy):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
+def test_megatron_logp_hook_names_the_common_provider(monkeypatch):
     from rl_engine.integrations.common.state import clear_active_integration
     from rl_engine.integrations.orchestrators.miles.config import MilesConfig
     from rl_engine.integrations.orchestrators.miles.install import install_from_config
     from rl_engine.runtime.plan import IntegrationPlan
 
+    _ensure_megatron_logp_modules(monkeypatch)
     clear_active_integration("megatron")
     try:
         plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="R/P")
