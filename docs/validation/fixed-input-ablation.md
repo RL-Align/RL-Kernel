@@ -1,6 +1,6 @@
 # Fixed-Input Ablation Harness
 
-Status: V0, stage 2 of 4 (roadmap [RL-Align/RL-Kernel#872](https://github.com/RL-Align/RL-Kernel/issues/872), task 11)
+Status: V0, stage 3 (part A: framework hardening) of 4
 
 Related work:
 
@@ -15,11 +15,11 @@ reproduced?
 
 It is a measurement device, not a conclusion:
 
-| In scope (task 11) | Out of scope |
+| In scope | Out of scope |
 | --- | --- |
-| Freeze one scoring identity and seal it | Choosing a relaxed preset (task 14) |
-| Score the frozen input per configuration on both sides | Cost, latency and memory profiling (task 12) |
-| Report mismatch counts, logp error percentiles, ratio statistics | Online ratio decomposition in async runs (task 13) |
+| Freeze one scoring identity and seal it | Choosing a relaxed preset |
+| Score the frozen input per configuration on both sides | Cost, latency and memory profiling |
+| Report mismatch counts, logp error percentiles, ratio statistics | Online ratio decomposition in async runs |
 | Prove reruns are reproducible | Any kernel, runtime or training change |
 
 ## Stages
@@ -28,7 +28,7 @@ It is a measurement device, not a conclusion:
 | --- | --- | --- |
 | 1. Fixed input | Sealed identity: checkpoint, tokens, masks, positions, probability definition, parallel layout | `rl_engine/validation/ablation/fixed_input.py`, `dumper.py` |
 | 2. Group selection | Dual-granularity G1-G5 / 3-unit configuration vector, coupling validation, env bridge, default matrices | `rl_engine/validation/ablation/selection.py` |
-| 3. Scoring and matrix runner | Both sides scored per configuration into sealed case attempts | follow-up PR |
+| 3. Scoring and matrix runner | Isolated subprocess execution, readback aggregation/validation, sealed case attempts, `matrix.json` | `rl_engine/validation/ablation/{readback,scoring,runner}.py`, `engines/` |
 | 4. Report and CLI | One row per configuration, reproducibility check, `--fail-on-mismatch` gate | follow-up PR |
 
 ## Operator-group configuration (`G1`–`G5`) and coupling rules
@@ -109,49 +109,76 @@ and `RL_KERNEL_PRESET` when set). `selection_from_environment()` prioritizes the
 group environment variables (normalizing empty `RL_KERNEL_PRESET=""` to `None`)
 and falls back to `RL_KERNEL_*_CASE` when absent.
 
+## Scoring, Readback Evidence, and the Matrix Runner
+
+`BaseCaseScorer` (`rl_engine/validation/ablation/scoring.py`) defines the
+scoring seam `score(batch, selection, *, context=None) -> SideScore`, along
+with `apply_runtime_env()` and `execution_identity()` template hooks.
+`SideScore` deterministically canonicalizes inactive (`~active_mask`) logp
+slots to `+0.0` while preserving active slots (including `NaN`/`Inf`) so the
+comparator reports numerical failures honestly.
+
+- **`ReferenceTorchScorer`**: in-memory deterministic teacher-forced reference
+  scorer supporting both `group` and `unit` selections (via
+  `selection.summary_unit_selection()`), scoping `os.environ` through
+  `apply_runtime_env()` and reporting `observed_selection` in `SideScore.metadata`.
+- **`SubprocessEngineScorer`** (`rl_engine/validation/ablation/engines/subprocess_scorer.py`):
+  template-method base class executing each side of a case in a fresh session
+  subprocess (`start_new_session=True`, unique `RL_KERNEL_ABLATION_RUN_TOKEN`)
+  built from an explicit host environment whitelist (stripping stale
+  `RL_KERNEL_*`, `VIME_RL_KERNEL_*`, `VLLM_ATTENTION_BACKEND`, `VLLM_USE_V1`),
+  forbidding `extra_env` overrides of harness-managed keys, normalizing legacy
+  `RL_KERNEL_MODE` with provenance disclosure (`runtime_mode_bridged`), killing
+  the full process group plus token-matched descendants on timeout, and
+  running `ReadbackCollector.collect(..., enforce=self.require_strict_readback)`.
+- **`worker_io`** (`rl_engine/validation/ablation/engines/worker_io.py`):
+  pure worker-side I/O and preflight module providing `WorkerInputs`,
+  `load_worker_inputs()`, `validate_worker_batch_contract()` (active/attention
+  subset, contiguous `0..L-1` positions, causal next-token shift),
+  `persist_integration_readback()`, and `observe_worker_environment()`.
+- **`VllmRolloutScorer`** (`rl_engine/validation/ablation/engines/vllm_scorer.py`, `vllm_worker.py`)
+  and **`MegatronTrainingScorer`** (`rl_engine/validation/ablation/engines/megatron_scorer.py`, `megatron_worker.py`):
+  isolated engine adapters using `worker_io` and `SubprocessEngineScorer`.
+- **`ReadbackCollector`, `ReadbackPolicy`, & `ReadbackEvidence`** (`rl_engine/validation/ablation/readback.py`):
+  single source of truth for readback validation within the fixed-input
+  ablation harness (not governing the legacy `rocm.py` harness). Aggregates
+  every PID's `groups` and `operators` entries independently, restricts Triton
+  detection to operator/backend fields, distinguishes init-only (`call_count == 0`,
+  `actual_backend in ("unobserved", "")`) records from active violations,
+  rejects legacy `operators`-only readbacks for strict `group` cases
+  (`group_readback_degraded=True`), enforces `REQUIRED_GROUP_SUBPATHS` (`G1`–`G4`),
+  verifies `prompt_logp_evidence` (`prompt_logp_route == "rlkernel.prompt_selected_logp"`,
+  `prompt_tokens_scored >= expected_active_tokens`) for rollout `rl_kernel` logp,
+  and always computes truthful `valid`, `errors`, and `unverified_strict` even
+  when `enforce=False`.
+
+`run_ablation_case` and `run_matrix` (`rl_engine/validation/ablation/runner.py`)
+validate `manifest.model.vocab_contract.is_strict_rollout_compatible(tp_size)`
+for rollout `rl_kernel` logp without silent overrides, verify sealed fixed-input
+manifests and all 5 batch tensors on every run, manage append-only attempts via
+`CaseAttempt` gated by strict `execution_fingerprint` and real worker
+`observed_selection` (`selection_match`), and persist `matrix.json`
+(`MatrixManifest`, loaded via `load_matrix_manifest()`).
+
 ## The fixed input
 
 A fixed input is everything a train/rollout logp comparison depends on, frozen:
 
-| Frozen | Carried by |
-| --- | --- |
-| Checkpoint, model version, tokenizer policy, pre-update state | `SemanticIdentitySpec` |
-| Token ids, selected-token ids, active/attention masks, position ids | `SemanticIdentitySpec` + `CanonicalScoringBatch` |
-| Probability definition (temperature, score dtype, formula name) | `FixedInputProbability` |
-| Parallel layout (TP, CP, sequence parallel) | `FixedInputParallelLayout` |
-| Model identity, resolved path, and checkpoint digest | `FixedInputModel` + `manifest.extra["checkpoint_verification"]` |
+- `identity`: the cross-config `SemanticIdentitySpec` (checkpoint id, model
+  version, tokenizer policy, pre-update state, and the exact `token_ids`,
+  `selected_token_ids`, `active_mask`, `attention_mask`, and optional
+  `position_ids` matrices).
+- `model`: `model_id`, `checkpoint_digest`, optional `checkpoint_path` and
+  `revision`, and optional `VocabContract` (`real_vocab_size`, `padded_vocab_size`).
+- `probability`: `definition` (`"log_softmax_selected_token"`), `temperature`,
+  `score_dtype` (`"float32"`, `"bfloat16"`, or `"float16"`).
+- `parallel`: `tp`, `cp`, and `sequence_parallel`.
 
-The envelope is `FixedInputManifest` in
-`rl_engine/validation/ablation/fixed_input.py`. Its content digest,
-`fixed_input_fingerprint()`, is stable across attempts: the same frozen input
-produces the same fingerprint no matter which attempt directory holds it.
+All of that goes into `FixedInputManifest`, whose SHA-256 (`fixed_input_fingerprint`)
+lives alongside the tensor bundle (`batch.pt`) under the single reserved case id
+`input` in the `ArtifactStore`.
 
-### Probability contract and legacy compatibility
-
-- `FixedInputProbability` restricts `score_dtype` to the WS1-supported dtypes
-  (`"float32"`, `"bfloat16"`, `"float16"`) and `definition` to
-  `"log_softmax_selected_token"`, with finite `temperature > 0`. Unsupported
-  dtypes such as `"float64"` are rejected rather than silently downgraded.
-- `FixedInputModel` carries optional `real_vocab_size` and `padded_vocab_size`
-  fields (exposed together via `model.vocab_contract`). When both are `None`
-  (legacy sealed manifests) and `manifest.extra` is empty, `to_dict()` omits
-  those keys so `load_fixed_input` reproduces the exact legacy
-  `fixed_input_fingerprint`.
-
-## Sealing semantics
-
-The layout reuses the cross-config `ArtifactStore`:
-
-```text
-runs/<experiment_id>/
-├── experiment.json          # the manifest; a second dump must be identical
-├── plan.jsonl               # one line: the fixed input fingerprint
-└── cases/input/
-    └── attempt-0001/
-        ├── manifest.json    # the full manifest
-        ├── batch.pt         # tensors: input_ids, selected_token_ids, masks, positions
-        └── COMPLETE         # atomic marker with per-artifact sha256
-```
+### Guarantees
 
 - **Append-only.** Attempts are never overwritten; a re-dump of an identical
   input creates a new attempt, and a different input under the same experiment
