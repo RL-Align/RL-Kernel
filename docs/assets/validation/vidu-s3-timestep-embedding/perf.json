@@ -1,0 +1,393 @@
+{
+ "lat": {
+  "det": {
+   "1": {
+    "cold_us": 28.831999748945236,
+    "warm_us": 114.25248146057129
+   },
+   "4": {
+    "cold_us": 29.055999591946602,
+    "warm_us": 113.59199523925781
+   },
+   "8": {
+    "cold_us": 29.152000322937965,
+    "warm_us": 113.8383960723877
+   },
+   "64": {
+    "cold_us": 35.0399985909462,
+    "warm_us": 113.24224472045898
+   },
+   "256": {
+    "cold_us": 89.48800340294838,
+    "warm_us": 113.92767906188965
+   },
+   "1024": {
+    "cold_us": 301.31199955940247,
+    "warm_us": 299.41152572631836
+   },
+   "4096": {
+    "cold_us": 1199.023962020874,
+    "warm_us": 1201.4639854431152
+   }
+  },
+  "fused": {
+   "1": {
+    "cold_us": 37.248000502586365,
+    "warm_us": 25.65727949142456
+   },
+   "4": {
+    "cold_us": 39.712000638246536,
+    "warm_us": 27.999041080474854
+   },
+   "8": {
+    "cold_us": 41.74400120973587,
+    "warm_us": 29.674561023712158
+   },
+   "64": {
+    "cold_us": 123.80799651145935,
+    "warm_us": 112.42048263549805
+   },
+   "256": {
+    "cold_us": 389.8559957742691,
+    "warm_us": 378.17569732666016
+   },
+   "1024": {
+    "cold_us": 1425.5520105361938,
+    "warm_us": 1414.8956298828125
+   },
+   "4096": {
+    "cold_us": 5597.584009170532,
+    "warm_us": 5599.798583984375
+   }
+  },
+  "torch": {
+   "1": {
+    "cold_us": 50.912000238895416,
+    "warm_us": 134.93824005126953
+   },
+   "4": {
+    "cold_us": 51.343999803066254,
+    "warm_us": 135.82304000854492
+   },
+   "8": {
+    "cold_us": 50.4320003092289,
+    "warm_us": 136.11455917358398
+   },
+   "64": {
+    "cold_us": 56.57599866390228,
+    "warm_us": 136.6140842437744
+   },
+   "256": {
+    "cold_us": 111.58400028944016,
+    "warm_us": 136.42815589904785
+   },
+   "1024": {
+    "cold_us": 317.9199993610382,
+    "warm_us": 316.1401557922363
+   },
+   "4096": {
+    "cold_us": 1177.0400404930115,
+    "warm_us": 1182.7664375305176
+   }
+  }
+ },
+ "train": {
+  "64": {
+   "det": 0.5534143924713135,
+   "fused": 0.40192642211914065,
+   "torch": 0.4179488182067871
+  },
+  "1024": {
+   "det": 0.9868991851806641,
+   "fused": 2.1109472274780274,
+   "torch": 0.9757439613342285
+  },
+  "4096": {
+   "det": 3.6759872436523438,
+   "fused": 8.076863861083984,
+   "torch": 3.478227233886719
+  }
+ },
+ "cpu": {
+  "rows": 5,
+  "ms_median": 1.973658800125122
+ },
+ "consistency": {
+  "synthetic": {
+   "task": "avatar",
+   "sha256_prefix": "063956c5701f04ac",
+   "total": 16384,
+   "vs_pinned_cpu_table": {
+    "CPU, one batched call": 5,
+    "CPU, mkldnn off": 3,
+    "CUDA torch, one batched call": 38,
+    "CUDA torch, M=1 per time": 38,
+    "CUDA temb det": 38,
+    "CUDA temb det, M=1 per time": 38,
+    "CUDA temb fused": 46,
+    "CUDA temb fused, M=1 per time": 46
+   },
+   "max_abs_diff": {
+    "CPU, one batched call": 0.00048828125,
+    "CPU, mkldnn off": 0.00048828125,
+    "CUDA torch, one batched call": 0.001953125,
+    "CUDA torch, M=1 per time": 0.001953125,
+    "CUDA temb det": 0.001953125,
+    "CUDA temb det, M=1 per time": 0.001953125,
+    "CUDA temb fused": 0.00390625,
+    "CUDA temb fused, M=1 per time": 0.00390625
+   },
+   "batch_invariance": {
+    "CUDA temb det": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA temb fused": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CPU torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 10,
+     "elements64": 262144,
+     "elements16": 65536
+    }
+   },
+   "stage_mismatch": {
+    "features (cos/sin/exp CPU vs CUDA)": 1,
+    "features total": 1024
+   }
+  },
+  "avatar-mini": {
+   "task": "avatar",
+   "sha256_prefix": "withheld",
+   "total": 16384,
+   "vs_pinned_cpu_table": {
+    "CPU, one batched call": 3,
+    "CPU, mkldnn off": 23,
+    "CUDA torch, one batched call": 100,
+    "CUDA torch, M=1 per time": 100,
+    "CUDA temb det": 100,
+    "CUDA temb det, M=1 per time": 100,
+    "CUDA temb fused": 71,
+    "CUDA temb fused, M=1 per time": 71
+   },
+   "max_abs_diff": {
+    "CPU, one batched call": 0.0001220703125,
+    "CPU, mkldnn off": 6.103515625e-05,
+    "CUDA torch, one batched call": 0.00048828125,
+    "CUDA torch, M=1 per time": 0.00048828125,
+    "CUDA temb det": 0.00048828125,
+    "CUDA temb det, M=1 per time": 0.00048828125,
+    "CUDA temb fused": 0.000244140625,
+    "CUDA temb fused, M=1 per time": 0.000244140625
+   },
+   "batch_invariance": {
+    "CUDA temb det": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA temb fused": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CPU torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 20,
+     "elements64": 262144,
+     "elements16": 65536
+    }
+   },
+   "stage_mismatch": {
+    "features (cos/sin/exp CPU vs CUDA)": 1,
+    "features total": 1024
+   }
+  },
+  "editing-mini": {
+   "task": "editing",
+   "sha256_prefix": "withheld",
+   "total": 12288,
+   "vs_pinned_cpu_table": {
+    "CPU, one batched call": 2,
+    "CPU, mkldnn off": 83,
+    "CUDA torch, one batched call": 104,
+    "CUDA torch, M=1 per time": 104,
+    "CUDA temb det": 104,
+    "CUDA temb det, M=1 per time": 104,
+    "CUDA temb fused": 83,
+    "CUDA temb fused, M=1 per time": 83
+   },
+   "max_abs_diff": {
+    "CPU, one batched call": 6.103515625e-05,
+    "CPU, mkldnn off": 0.0001220703125,
+    "CUDA torch, one batched call": 0.000244140625,
+    "CUDA torch, M=1 per time": 0.000244140625,
+    "CUDA temb det": 0.000244140625,
+    "CUDA temb det, M=1 per time": 0.000244140625,
+    "CUDA temb fused": 0.0001220703125,
+    "CUDA temb fused, M=1 per time": 0.0001220703125
+   },
+   "batch_invariance": {
+    "CUDA temb det": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA temb fused": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CPU torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 22,
+     "elements64": 262144,
+     "elements16": 65536
+    }
+   },
+   "stage_mismatch": {
+    "features (cos/sin/exp CPU vs CUDA)": 1,
+    "features total": 768
+   }
+  },
+  "avatar-pro": {
+   "task": "avatar",
+   "sha256_prefix": "withheld",
+   "total": 16384,
+   "vs_pinned_cpu_table": {
+    "CPU, one batched call": 18,
+    "CPU, mkldnn off": 49,
+    "CUDA torch, one batched call": 93,
+    "CUDA torch, M=1 per time": 93,
+    "CUDA temb det": 93,
+    "CUDA temb det, M=1 per time": 93,
+    "CUDA temb fused": 71,
+    "CUDA temb fused, M=1 per time": 71
+   },
+   "max_abs_diff": {
+    "CPU, one batched call": 6.103515625e-05,
+    "CPU, mkldnn off": 0.000244140625,
+    "CUDA torch, one batched call": 0.000244140625,
+    "CUDA torch, M=1 per time": 0.000244140625,
+    "CUDA temb det": 0.000244140625,
+    "CUDA temb det, M=1 per time": 0.000244140625,
+    "CUDA temb fused": 0.000244140625,
+    "CUDA temb fused, M=1 per time": 0.000244140625
+   },
+   "batch_invariance": {
+    "CUDA temb det": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA temb fused": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CPU torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 55,
+     "elements64": 262144,
+     "elements16": 65536
+    }
+   },
+   "stage_mismatch": {
+    "features (cos/sin/exp CPU vs CUDA)": 1,
+    "features total": 1024
+   }
+  },
+  "editing-pro": {
+   "task": "editing",
+   "sha256_prefix": "withheld",
+   "total": 12288,
+   "vs_pinned_cpu_table": {
+    "CPU, one batched call": 6,
+    "CPU, mkldnn off": 6,
+    "CUDA torch, one batched call": 52,
+    "CUDA torch, M=1 per time": 52,
+    "CUDA temb det": 52,
+    "CUDA temb det, M=1 per time": 52,
+    "CUDA temb fused": 13,
+    "CUDA temb fused, M=1 per time": 13
+   },
+   "max_abs_diff": {
+    "CPU, one batched call": 3.0517578125e-05,
+    "CPU, mkldnn off": 6.103515625e-05,
+    "CUDA torch, one batched call": 0.000244140625,
+    "CUDA torch, M=1 per time": 0.000244140625,
+    "CUDA temb det": 0.000244140625,
+    "CUDA temb det, M=1 per time": 0.000244140625,
+    "CUDA temb fused": 6.103515625e-05,
+    "CUDA temb fused, M=1 per time": 6.103515625e-05
+   },
+   "batch_invariance": {
+    "CUDA temb det": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA temb fused": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CUDA torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 0,
+     "elements64": 262144,
+     "elements16": 65536
+    },
+    "CPU torch": {
+     "rows_64_vs_4096_mismatch": 0,
+     "rows_1_vs_4096_mismatch": 61,
+     "elements64": 262144,
+     "elements16": 65536
+    }
+   },
+   "stage_mismatch": {
+    "features (cos/sin/exp CPU vs CUDA)": 1,
+    "features total": 768
+   }
+  }
+ },
+ "device": "NVIDIA H20"
+}

@@ -667,6 +667,14 @@ void dsv4_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Ten
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// Vidu S3 timestep embedding (csrc/cuda/embedding/vidu_s3_timestep_embedding.cu)
+torch::Tensor vidu_s3_temb_features_cuda(torch::Tensor t);
+std::vector<torch::Tensor> vidu_s3_temb_forward_cuda(torch::Tensor t, torch::Tensor w1,
+                                                     torch::Tensor b1, torch::Tensor w2,
+                                                     torch::Tensor b2, bool save_activations);
+torch::Tensor vidu_s3_temb_silu_cuda(torch::Tensor pre);
+torch::Tensor vidu_s3_temb_silu_bwd_cuda(torch::Tensor dh, torch::Tensor pre);
+torch::Tensor vidu_s3_temb_colsum_cuda(torch::Tensor a);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -772,6 +780,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.def("vidu_s3_temb_features", &vidu_s3_temb_features_cuda,
+          "Vidu S3 sinusoidal timestep features [M,256] bf16 (t: bf16 [M])", py::arg("t"));
+    m.def("vidu_s3_temb_forward", &vidu_s3_temb_forward_cuda,
+          "Vidu S3 timestep embedding forward (fixed order, batch invariant); returns {out, hid, pre}",
+          py::arg("t"), py::arg("w1"), py::arg("b1"), py::arg("w2"), py::arg("b2"),
+          py::arg("save_activations") = false);
+    m.def("vidu_s3_temb_silu", &vidu_s3_temb_silu_cuda,
+          "Vidu S3 time-MLP SiLU (det profile): bf16(silu(float(pre)))", py::arg("pre"));
+    m.def("vidu_s3_temb_silu_bwd", &vidu_s3_temb_silu_bwd_cuda,
+          "Vidu S3 time-MLP SiLU backward: bf16(dh * silu'(pre))", py::arg("dh"), py::arg("pre"));
+    m.def("vidu_s3_temb_colsum", &vidu_s3_temb_colsum_cuda,
+          "Fixed-order column sum of a bf16 [M,N] matrix (bias gradient)", py::arg("a"));
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
