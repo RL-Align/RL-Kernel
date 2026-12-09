@@ -15,8 +15,20 @@ number of rows, so every row gets the same bits in any batch. The compensation k
 at about one rounding (B200: RMS relative error 5.5e-8 against FP64, against 1e-7 for cuBLASLt
 and 1.4e-5 for the same tiling without compensation).
 
-Forward only; the router's backward stays an FP32 ``torch.mm`` (run-to-run deterministic,
-gradients need no row invariance).
+Its bits depend on the Triton version (``tl.dot``'s inner order is the compiler's): on B200,
+Triton 3.7.1 and 3.8.0 give different logits, each row-invariant. Rollout and training must then
+run the same Triton build.
+
+The alternative, ``fixed_shape_cublaslt_router_logits``, keeps cuBLASLt but always calls it on
+the same problem size: rows are copied into zero-padded chunks of ``chunk`` rows, so every call
+runs the same kernel and a row's arithmetic no longer depends on the batch. Its bits follow the
+cuBLAS build instead of the Triton build (B200: equal across torch 2.13 and 2.14, both CUDA 13),
+its error is that kernel's (B200: RMS 4-9e-7), and it rests on two observed, not documented,
+cuBLAS properties: one kernel per problem size, and per-row results that do not depend on the
+row's position in the tile.
+
+Both are forward only; the router's backward stays an FP32 ``torch.mm`` (run-to-run
+deterministic, gradients need no row invariance).
 """
 
 from __future__ import annotations
@@ -32,6 +44,8 @@ except ImportError:  # pragma: no cover - CPU-only installs
     _TRITON = False
 
 ROUTER_PROJECTION_TRITON_ID = "rlkernel.router_projection.triton_kahan_fp32.v1"
+ROUTER_PROJECTION_CHUNKED_ID = "rlkernel.router_projection.cublaslt_fixed_chunk_fp32.v1"
+DEFAULT_CHUNK_ROWS = 1024
 _BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 64, 32
 
 if _TRITON:
@@ -126,3 +140,31 @@ def row_invariant_router_logits(hidden: torch.Tensor, weight: torch.Tensor) -> t
         BLOCK_K=_BLOCK_K,
     )
     return out
+
+
+def fixed_shape_cublaslt_router_logits(
+    hidden: torch.Tensor, weight: torch.Tensor, chunk: int = DEFAULT_CHUNK_ROWS
+) -> torch.Tensor:
+    """FP32 ``hidden @ weight.T`` with every cuBLASLt call on ``[chunk, H] x [H, E]``.
+
+    Needs the D13 process env (``CUBLAS_WORKSPACE_CONFIG=:16:8``, ``CUBLASLT_WORKSPACE_SIZE=1``)
+    and TF32 off, like the strict router today.
+    """
+
+    if hidden.dim() != 2 or weight.dim() != 2 or hidden.shape[1] != weight.shape[1]:
+        raise ValueError(
+            f"router projection needs [T, H] x [E, H], got {tuple(hidden.shape)} "
+            f"and {tuple(weight.shape)}"
+        )
+    if torch.backends.cuda.preferred_blas_library() != torch._C._BlasBackend.Cublaslt:
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+    tokens, size = hidden.shape
+    chunks = -(-tokens // chunk)
+    padded = hidden.new_zeros((max(chunks, 1) * chunk, size), dtype=torch.float32)
+    padded[:tokens] = hidden
+    weight_t = weight.float().t()
+    out = torch.empty(padded.shape[0], weight.shape[0], device=hidden.device, dtype=torch.float32)
+    for i in range(max(chunks, 1)):
+        rows = slice(i * chunk, (i + 1) * chunk)
+        torch.mm(padded[rows], weight_t, out=out[rows])
+    return out[:tokens]

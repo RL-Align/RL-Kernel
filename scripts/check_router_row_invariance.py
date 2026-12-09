@@ -23,7 +23,9 @@ Projections:
   blocks, one program per output tile walking K in order, no autotune, no split-K);
 * ``triton_kahan``: the candidate strict router projection
   (``rl_engine.backends.cuda.moe.router_projection``): the same fixed tiling with Kahan
-  compensation across the K chunks.
+  compensation across the K chunks;
+* ``mm_lt_chunk1024``: ``torch.mm`` with cuBLASLt, always on 1,024-row zero-padded chunks
+  (``fixed_shape_cublaslt_router_logits``).
 
 ``ms`` gives the median time per projection at 16 and 8,192 rows. ``digest`` hashes each
 projection's probe logits; ``--compare`` reports which digests equal another run's (for
@@ -72,13 +74,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batches", default=",".join(map(str, BATCHES)))
     parser.add_argument("--probe", type=int, default=16)
     parser.add_argument("--top-k", type=int, default=8)
-    parser.add_argument("--projections", default="mm_lt,mm,triton_det,triton_kahan")
+    parser.add_argument("--projections", default="mm_lt,mm,triton_det,triton_kahan,mm_lt_chunk1024")
     parser.add_argument("--compare", type=Path, help="another run's JSON: equal digests")
     args = parser.parse_args(argv)
 
     import torch
 
-    from rl_engine.backends.cuda.moe.router_projection import row_invariant_router_logits
+    from rl_engine.backends.cuda.moe.router_projection import (
+        fixed_shape_cublaslt_router_logits,
+        row_invariant_router_logits,
+    )
     from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_gemm_fp32
     from rl_engine.contracts.moe_hybrid import RouterSpec, reference_route
 
@@ -91,6 +96,8 @@ def main(argv: list[str] | None = None) -> int:
             return _triton_gemm_fp32(x, w.t())
         if name == "triton_kahan":
             return row_invariant_router_logits(x, w)
+        if name == "mm_lt_chunk1024":
+            return fixed_shape_cublaslt_router_logits(x, w, 1024)
         torch.backends.cuda.preferred_blas_library("cublaslt" if name == "mm_lt" else "cublas")
         return torch.mm(x.float(), w.float().t())
 

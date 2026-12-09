@@ -35,6 +35,20 @@ def test_rows_do_not_depend_on_the_batch(hidden, experts):
 
 @gpu
 @pytest.mark.parametrize("hidden, experts", [(64, 8), (2048, 128), (7168, 256)])
+def test_fixed_shape_cublaslt_rows_do_not_depend_on_the_batch(hidden, experts):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    x, w = _inputs(hidden, experts, 4096 + 16, seed=hidden)
+    probe = x[-16:].contiguous()
+    alone = rp.fixed_shape_cublaslt_router_logits(probe, w, 256)
+    for batch in (1, 7, 100, 255, 1000, 4096):  # the probe at many offsets inside a chunk
+        inside = rp.fixed_shape_cublaslt_router_logits(x[-(batch + 16) :].contiguous(), w, 256)
+        assert torch.equal(inside[-16:].view(torch.int32), alone.view(torch.int32)), batch
+    exact = probe.double() @ w.double().t()
+    assert torch.allclose(alone.double(), exact, rtol=1e-5, atol=1e-5)
+
+
+@gpu
+@pytest.mark.parametrize("hidden, experts", [(64, 8), (2048, 128), (7168, 256)])
 def test_close_to_fp64(hidden, experts):
     x, w = _inputs(hidden, experts, 256, seed=7)
     got = rp.row_invariant_router_logits(x, w).double().cpu()
