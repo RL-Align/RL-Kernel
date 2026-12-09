@@ -120,10 +120,60 @@ def swiglu_mlp(x: Tensor, fc1: Tensor, fc2: Tensor) -> Tensor:
 # ----------------------------------------------------------------------------- MoE (rows 18-20)
 
 
+def fma_f32(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
+    """Correctly rounded FP32 ``fma(a, b, c)`` (what ``tl.fma`` / ``__fmaf_rn`` compute).
+
+    The product of two FP32 values is exact in float64; ``p + c`` is not always, and
+    rounding it to float64 and then to FP32 can land on an FP32 midpoint the exact sum
+    is not on (double rounding). TwoSum keeps the float64 error term, which breaks
+    such ties in the right direction. Works on any device.
+    """
+    p = a.double() * b.double()
+    cd = c.double()
+    s = p + cd
+    bb = s - p
+    err = (p - (s - bb)) + (cd - bb)
+    r = s.float()
+    d = s - r.double()
+    toward = torch.where(d > 0, torch.full_like(r, math.inf), torch.full_like(r, -math.inf))
+    other = torch.nextafter(r, toward)
+    midpoint = (d != 0) & ((other.double() - s).abs() == d.abs())
+    return torch.where(midpoint & (err != 0) & ((err > 0) == (d > 0)), other, r)
+
+
 class Routing(NamedTuple):
     weights: Tensor  # [tokens, top_k] fp32, unbiased scores renormalized
     indices: Tensor  # [tokens, top_k] int64, selected with expert_bias
     logits: Tensor  # [tokens, experts] fp32 (provenance)
+    margin: Tensor | None = None  # [tokens] fp32, key_k - key_{k+1} (near-tie provenance)
+
+
+def slot_sum(scores: Tensor) -> Tensor:
+    """``[T, K]`` FP32 -> ``[T, 1]`` in the order the released router's ``sum`` uses.
+
+    The released ``weights.sum(-1)`` on a contiguous CUDA ``[T, 8]`` FP32 tensor adds
+    ``((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))`` (vector lanes of four, then a
+    halving tree), the same at every T measured on B200 (torch 2.13). On CPU torch folds
+    left instead, so the order is spelled out here. Other K fold left in slot order.
+    """
+    if scores.shape[-1] == 8:
+        a = [scores[:, i] + scores[:, i + 4] for i in range(4)]
+        return ((a[0] + a[2]) + (a[1] + a[3]))[:, None]
+    total = scores[:, 0]
+    for k in range(1, scores.shape[-1]):
+        total = total + scores[:, k]
+    return total[:, None]
+
+
+def selection_order(keys: Tensor) -> Tensor:
+    """Experts by ``key`` descending, ties to the lower expert id, NaN first.
+
+    ``torch.topk`` on CUDA returns tied keys in an implementation-defined order (B200,
+    torch 2.13: not by id), and the combine accumulates in slot order, so a tie inside
+    the top-k changes output bits. The strict contract therefore fixes the order with a
+    stable descending sort; it equals ``topk`` whenever the top-k+1 keys are distinct.
+    """
+    return keys.sort(dim=-1, descending=True, stable=True).indices
 
 
 def router(x: Tensor, proj: Tensor, gate: Tensor, expert_bias: Tensor, top_k: int) -> Routing:
@@ -136,17 +186,73 @@ def router(x: Tensor, proj: Tensor, gate: Tensor, expert_bias: Tensor, top_k: in
 def route_from_logits(logits: Tensor, expert_bias: Tensor, top_k: int) -> Routing:
     """Selection half of the router; TP callers all-reduce ``logits`` first."""
     scores = logits.sigmoid()
-    indices = (scores + expert_bias).topk(top_k, dim=-1).indices
+    keys = scores + expert_bias
+    order = selection_order(keys)
+    indices = order[:, :top_k]
     weights = scores.gather(-1, indices)
-    return Routing(weights / weights.sum(dim=-1, keepdim=True), indices, logits)
+    if top_k < keys.shape[-1]:
+        ranked = keys.gather(-1, order[:, : top_k + 1])
+        margin = ranked[:, top_k - 1] - ranked[:, top_k]
+    else:
+        margin = torch.full((keys.shape[0],), math.inf, device=keys.device)
+    return Routing(weights / slot_sum(weights), indices, logits, margin)
 
 
-def expert_mlp(x: Tensor, fc1: Tensor, fc2: Tensor, routing: Routing) -> Tensor:
+def route_replay(logits: Tensor, indices: Tensor) -> Routing:
+    """R3 replay arm: keep the recorded expert ids, recompute the weights from ``logits``."""
+    weights = logits.sigmoid().gather(-1, indices)
+    return Routing(weights / slot_sum(weights), indices, logits, None)
+
+
+def route_backward(logits: Tensor, indices: Tensor, d_weights: Tensor) -> Tensor:
+    """``dL/dlogits`` FP32 ``[T, E]`` for frozen ``indices`` (the selection has no gradient).
+
+    With ``s`` the selected sigmoid scores, ``S`` their :func:`slot_sum` and ``w = s / S``:
+    ``dot = sum_k g_k w_k`` folded left in slot order, ``ds_k = (g_k - dot) / S``, and
+    ``dL/dlogit_k = (ds_k * (1 - s_k)) * s_k`` (ATen's sigmoid_backward order).
+    """
+    s = logits.sigmoid().gather(-1, indices)
+    total = slot_sum(s)
+    w = s / total
+    g = d_weights.float()
+    dot = g[:, 0] * w[:, 0]
+    for k in range(1, g.shape[-1]):
+        dot = dot + g[:, k] * w[:, k]
+    ds = (g - dot[:, None]) / total
+    d_logits = torch.zeros_like(logits, dtype=torch.float32)
+    return d_logits.scatter_(-1, indices, (ds * (1 - s)) * s)
+
+
+class ExpertLoRA(NamedTuple):
+    """Per-expert unmerged LoRA on both expert GEMMs (``[E, in, r]`` / ``[E, r, out]``, bf16).
+
+    ``u = bf16(fp32(x @ a[e]) * scale)``; the GEMM output is ``bf16(x @ W[e] + u @ b[e])``
+    with one FP32 accumulator (the LoRA rank continues the K loop of the base GEMM).
+    """
+
+    a1: Tensor
+    b1: Tensor
+    a2: Tensor
+    b2: Tensor
+    scale: float
+
+
+def _lora_gemm(x: Tensor, w: Tensor, a: Tensor | None, b: Tensor | None, scale: float) -> Tensor:
+    acc = torch.matmul(x.float(), w.float())
+    if a is not None and b is not None:
+        u = (torch.matmul(x.float(), a.float()) * scale).to(x.dtype)
+        acc = acc + torch.matmul(u.float(), b.float())
+    return acc.to(x.dtype)
+
+
+def expert_mlp(
+    x: Tensor, fc1: Tensor, fc2: Tensor, routing: Routing, lora: ExpertLoRA | None = None
+) -> Tensor:
     """Per-route expert outputs ``[tokens, top_k, hidden]`` (bf16).
 
     Weights are stored ``[experts, in, out]``. Each GEMM accumulates in fp32 and
     stores bf16; GELU (exact erf) runs in bf16 between them, as in the released
-    grouped kernel.
+    grouped kernel. ``lora`` adds :class:`ExpertLoRA` deltas inside each GEMM.
     """
     tokens, top_k = routing.indices.shape
     out = x.new_empty((tokens, top_k, fc2.shape[-1]))
@@ -155,24 +261,70 @@ def expert_mlp(x: Tensor, fc1: Tensor, fc2: Tensor, routing: Routing) -> Tensor:
     result = out.view(tokens * top_k, -1)
     for expert in torch.unique(flat).tolist():
         sel = (flat == expert).nonzero(as_tuple=True)[0]
-        h = torch.matmul(rows[sel].float(), fc1[expert].float()).to(x.dtype)
-        h = F.gelu(h)
-        result[sel] = torch.matmul(h.float(), fc2[expert].float()).to(x.dtype)
+        if lora is None:
+            h = F.gelu(_lora_gemm(rows[sel], fc1[expert], None, None, 1.0))
+            result[sel] = _lora_gemm(h, fc2[expert], None, None, 1.0)
+            continue
+        h = F.gelu(_lora_gemm(rows[sel], fc1[expert], lora.a1[expert], lora.b1[expert], lora.scale))
+        result[sel] = _lora_gemm(h, fc2[expert], lora.a2[expert], lora.b2[expert], lora.scale)
     return out
 
 
 def combine(values: Tensor, weights: Tensor) -> Tensor:
     """fp32 ``fma(value, weight, acc)`` in top-k slot order, one cast at the end.
 
-    ``values`` is ``[tokens, top_k, hidden]`` bf16, ``weights`` ``[tokens, top_k]`` fp32.
-    The fma is formed in float64 (product exact) and rounded once to fp32.
+    ``values`` is ``[tokens, top_k, hidden]`` bf16, ``weights`` ``[tokens, top_k]`` fp32;
+    ``acc`` starts at +0. Each fma is correctly rounded (:func:`fma_f32`), like the
+    released ``combine_routes`` (``tl.fma``, fp fusion off).
     """
     acc = torch.zeros(values.shape[0], values.shape[-1], dtype=torch.float32, device=values.device)
     for slot in range(values.shape[1]):
-        v = values[:, slot].float().double()
-        w = weights[:, slot : slot + 1].float().double()
-        acc = (v * w + acc.double()).to(torch.float32)
+        acc = fma_f32(values[:, slot].float(), weights[:, slot : slot + 1].float(), acc)
     return acc.to(values.dtype)
+
+
+COMBINE_TREE_THREADS = 256
+COMBINE_TREE_VEC = 8
+
+
+def combine_backward(
+    dout: Tensor, values: Tensor, weights: Tensor, *, d_values_dtype: torch.dtype = torch.bfloat16
+) -> tuple[Tensor, Tensor]:
+    """``(d_values [T, K, H], d_weights [T, K] fp32)`` of :func:`combine`.
+
+    ``d_values[t, k] = cast(fp32(dout[t]) * w[t, k])``. ``d_weights[t, k]`` sums the FP32
+    products ``dout[t, h] * values[t, k, h]`` in one pinned order: partial ``c`` (of 256)
+    owns columns ``2048 j + 8 c + i`` and adds them for ``j`` ascending, ``i = 0..7``;
+    the 256 partials then meet in a halving tree (``c += c + 128``, ..., ``c += c + 1``).
+    ``H`` must be a multiple of 2048.
+    """
+    tokens, top_k, hidden = values.shape
+    span = COMBINE_TREE_THREADS * COMBINE_TREE_VEC
+    if hidden % span:
+        raise ValueError(f"combine_backward needs H % {span} == 0, got {hidden}")
+    g = dout.float()
+    d_values = (g[:, None, :] * weights.float()[:, :, None]).to(d_values_dtype)
+    prod = (g[:, None, :] * values.float()).view(
+        tokens, top_k, hidden // span, COMBINE_TREE_THREADS, COMBINE_TREE_VEC
+    )
+    acc = prod[..., 0, :, 0]
+    for j in range(hidden // span):
+        for i in range(COMBINE_TREE_VEC):
+            if j or i:
+                acc = acc + prod[..., j, :, i]
+    width = COMBINE_TREE_THREADS
+    while width > 1:
+        width //= 2
+        acc = acc[..., :width] + acc[..., width : 2 * width]
+    return d_values, acc[..., 0]
+
+
+def dispatch_backward(d_rows: Tensor, out_dtype: torch.dtype = torch.float32) -> Tensor:
+    """``dL/dx`` from per-slot row gradients ``[T, K, H]``: slot 0 copied, + slots in order."""
+    acc = d_rows[:, 0].float()
+    for slot in range(1, d_rows.shape[1]):
+        acc = acc + d_rows[:, slot].float()
+    return acc.to(out_dtype)
 
 
 def moe(
