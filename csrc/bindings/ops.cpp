@@ -263,6 +263,8 @@ torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc);
 // Cached-algorithm cuBLASLt path of the strict cublaslt_nosplitk backend
 torch::Tensor det_gemm_cublaslt_cached(torch::Tensor a, torch::Tensor weight,
                                        std::optional<torch::Tensor> out);
+torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2,
+                                          std::optional<torch::Tensor> out);
 std::vector<int64_t> det_gemm_cublaslt_cache_stats();
 void det_gemm_cublaslt_cache_clear();
 #endif
@@ -759,6 +761,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("det_gemm_cublaslt_cached", &det_gemm_cublaslt_cached,
           "a @ weight.T through the torch cuBLASLt call with its algorithm cached per shape",
           py::arg("a"), py::arg("weight"), py::arg("out") = py::none());
+    m.def("det_gemm_cublaslt_cached_mm", &det_gemm_cublaslt_cached_mm,
+          "mat1 @ mat2 through the torch cuBLASLt call with its algorithm cached per problem",
+          py::arg("mat1"), py::arg("mat2"), py::arg("out") = py::none());
     m.def("det_gemm_cublaslt_cache_stats", &det_gemm_cublaslt_cache_stats,
           "[cached plans, heuristic queries, cache hits] of det_gemm_cublaslt_cached");
     m.def("det_gemm_cublaslt_cache_clear", &det_gemm_cublaslt_cache_clear,

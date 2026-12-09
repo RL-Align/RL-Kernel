@@ -3,20 +3,24 @@
 //
 // Cached-algorithm cuBLASLt path for the strict `cublaslt_nosplitk` GEMM backend.
 //
-// `torch.mm(a, w.t())` with the cuBLASLt BLAS preference builds five cuBLASLt
+// `torch.mm(mat1, mat2)` with the cuBLASLt BLAS preference builds five cuBLASLt
 // descriptors and runs `cublasLtMatmulAlgoGetHeuristic` on every call
 // (aten/src/ATen/cuda/CUDABlas.cpp, `bgemm_internal_cublaslt`). For the many
 // small per-expert GEMMs of a MoE layer that host work dominates. This op issues
-// the same cuBLASLt call -- same descriptors, preference attributes, heuristic
-// query and alpha/beta, from the same loaded libcublasLt and the same torch
-// handle and workspace -- but keeps the descriptors and the returned algorithm
-// per (device, shape, operand alignment, reduction mask, workspace size). The
-// heuristic is a pure function of those inputs, so the cached algorithm is the
-// one torch would pick and the bits are the same.
+// the same cuBLASLt call -- same transposes, leading dimensions, descriptors,
+// preference attributes, heuristic query and alpha/beta, from the same loaded
+// libcublasLt and the same torch handle and workspace -- but keeps the
+// descriptors and the returned algorithm per (device, problem, operand alignment,
+// reduction mask, workspace size). The heuristic is a pure function of those
+// inputs, so the cached algorithm is the one torch would pick and the bits are
+// the same.
 //
-// Only the plain row-major case is handled: `a` [M, K] and `weight` [N, K] both
-// contiguous, M >= 1, N > 1, K > 1, BF16 in and out, no SM carveout, no tunable
-// ops. Anything else goes to `at::mm`, which is the reference path itself.
+// The argument mapping mirrors torch 2.10-2.13 `cublasCommonArgs` and
+// `_cublasAdjustLdLevel3` for a contiguous result, so the forward `a @ w.T`, the
+// input gradient `dY @ W` and the weight gradient `dY.T @ X` all take this path.
+// Covered: BF16 in and out, 2-D, non-empty, both inputs non-overlapping and dense
+// (contiguous or a transposed contiguous view), no SM carveout, no tunable ops.
+// Anything else goes to `at::mm`, which is the reference path itself.
 
 #include <torch/extension.h>
 
@@ -26,6 +30,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -53,28 +58,41 @@ uint32_t pointer_alignment(const void* ptr) {
   return alignment;
 }
 
+struct GemmArgs {
+  // cuBLAS column-major problem, exactly as torch passes it to bgemm_internal_cublaslt.
+  bool transa, transb;
+  int64_t m, n, k, lda, ldb, ldc;
+};
+
 struct PlanKey {
   int device;
-  int64_t m, n, k;  // cuBLAS column-major problem: m = N, n = M, k = K
+  GemmArgs g;
   uint32_t align_a, align_b, align_c;
   uint32_t mask;  // 0xffffffff = no reduction-scheme preference set
   uint64_t workspace;
   bool fake_n;
 
-  bool operator==(const PlanKey& o) const {
-    return std::tie(device, m, n, k, align_a, align_b, align_c, mask, workspace, fake_n) ==
-           std::tie(o.device, o.m, o.n, o.k, o.align_a, o.align_b, o.align_c, o.mask, o.workspace,
-                    o.fake_n);
+  auto tied() const {
+    return std::tie(device, g.transa, g.transb, g.m, g.n, g.k, g.lda, g.ldb, g.ldc, align_a,
+                    align_b, align_c, mask, workspace, fake_n);
   }
+  bool operator==(const PlanKey& o) const { return tied() == o.tied(); }
 };
 
 struct PlanKeyHash {
   size_t operator()(const PlanKey& key) const {
-    size_t h = std::hash<int64_t>()(key.m);
-    auto mix = [&h](uint64_t v) { h ^= std::hash<uint64_t>()(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+    size_t h = 0;
+    auto mix = [&h](uint64_t v) {
+      h ^= std::hash<uint64_t>()(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
     mix(static_cast<uint64_t>(key.device));
-    mix(static_cast<uint64_t>(key.n));
-    mix(static_cast<uint64_t>(key.k));
+    mix((static_cast<uint64_t>(key.g.transa) << 1) | static_cast<uint64_t>(key.g.transb));
+    mix(static_cast<uint64_t>(key.g.m));
+    mix(static_cast<uint64_t>(key.g.n));
+    mix(static_cast<uint64_t>(key.g.k));
+    mix(static_cast<uint64_t>(key.g.lda));
+    mix(static_cast<uint64_t>(key.g.ldb));
+    mix(static_cast<uint64_t>(key.g.ldc));
     mix((static_cast<uint64_t>(key.align_a) << 32) | key.align_b);
     mix((static_cast<uint64_t>(key.align_c) << 32) | key.mask);
     mix(key.workspace);
@@ -129,19 +147,25 @@ uint32_t bf16_reduction_mask() {
              : static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
 }
 
+// torch's CuBlasLtMatrixLayout(type, rows, cols, ld, t): created as (t ? cols : rows, t ? rows : cols, ld).
+cublasLtMatrixLayout_t make_layout(int64_t rows, int64_t cols, int64_t ld, bool t) {
+  cublasLtMatrixLayout_t layout = nullptr;
+  RLK_CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&layout, CUDA_R_16BF, t ? cols : rows,
+                                                t ? rows : cols, ld));
+  return layout;
+}
+
 std::shared_ptr<Plan> build_plan(const PlanKey& key, cublasLtHandle_t handle) {
+  const GemmArgs& g = key.g;
   auto plan = std::make_shared<Plan>();
   RLK_CUBLASLT_CHECK(cublasLtMatmulDescCreate(&plan->op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-  const cublasOperation_t opa = CUBLAS_OP_T;
-  const cublasOperation_t opb = CUBLAS_OP_N;
+  const cublasOperation_t opa = g.transa ? CUBLAS_OP_T : CUBLAS_OP_N;
+  const cublasOperation_t opb = g.transb ? CUBLAS_OP_T : CUBLAS_OP_N;
   RLK_CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSA, &opa, sizeof(opa)));
   RLK_CUBLASLT_CHECK(cublasLtMatmulDescSetAttribute(plan->op, CUBLASLT_MATMUL_DESC_TRANSB, &opb, sizeof(opb)));
-  // torch: Adesc(abType, m, k, lda, transposed) -> layout (k, m, lda); lda = K.
-  RLK_CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->a, CUDA_R_16BF, key.k, key.m, key.k));
-  // torch: Bdesc(abType, k, n, ldb) -> layout (k, n, ldb); ldb = K.
-  RLK_CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->b, CUDA_R_16BF, key.k, key.n, key.k));
-  // torch: Cdesc(cType, m, n, ldc); ldc = N.
-  RLK_CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&plan->c, CUDA_R_16BF, key.m, key.n, key.m));
+  plan->a = make_layout(g.m, g.k, g.lda, g.transa);  // torch: Adesc(abType, m, k, lda, opa == T)
+  plan->b = make_layout(g.k, g.n, g.ldb, g.transb);  // torch: Bdesc(abType, k, n, ldb, opb == T)
+  plan->c = make_layout(g.m, g.n, g.ldc, false);     // torch: Cdesc(cType, m, n, ldc)
 
   cublasLtMatmulPreference_t pref = nullptr;
   RLK_CUBLASLT_CHECK(cublasLtMatmulPreferenceCreate(&pref));
@@ -166,10 +190,8 @@ std::shared_ptr<Plan> build_plan(const PlanKey& key, cublasLtHandle_t handle) {
   if (key.fake_n) {
     // torch on Blackwell+ with split-K disallowed and n == 1: query with n = 2 so
     // cuBLASLt does not pick a GEMV kernel.
-    cublasLtMatrixLayout_t fake_b = nullptr;
-    cublasLtMatrixLayout_t fake_c = nullptr;
-    RLK_CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&fake_b, CUDA_R_16BF, key.k, 2, key.k));
-    RLK_CUBLASLT_CHECK(cublasLtMatrixLayoutCreate(&fake_c, CUDA_R_16BF, key.m, 2, key.m));
+    cublasLtMatrixLayout_t fake_b = make_layout(g.k, 2, g.ldb, g.transb);
+    cublasLtMatrixLayout_t fake_c = make_layout(g.m, 2, g.ldc, false);
     const cublasStatus_t status = cublasLtMatmulAlgoGetHeuristic(
         handle, plan->op, plan->a, fake_b, fake_c, fake_c, pref, 1, &result, &returned);
     cublasLtMatrixLayoutDestroy(fake_c);
@@ -192,42 +214,85 @@ size_t lt_workspace_size() {
   return size;
 }
 
-bool cached_path_applies(const torch::Tensor& a, const torch::Tensor& weight) {
-  return a.is_cuda() && weight.is_cuda() && a.scalar_type() == at::kBFloat16 &&
-         weight.scalar_type() == at::kBFloat16 && a.dim() == 2 && weight.dim() == 2 &&
-         a.size(1) == weight.size(1) && a.size(0) >= 1 && weight.size(0) > 1 && a.size(1) > 1 &&
-         a.is_contiguous() && weight.is_contiguous() && a.get_device() == weight.get_device() &&
-         at::globalContext().blasPreferredBackend() == at::BlasBackend::Cublaslt &&
+bool context_allows_cached_path() {
+  return at::globalContext().blasPreferredBackend() == at::BlasBackend::Cublaslt &&
          !at::globalContext()._SMCarveout_EXPERIMENTAL().has_value() &&
          !at::cuda::tunable::getTuningContext()->IsTunableOpEnabled();
 }
 
+// torch _cublasAdjustLdLevel3.
+void adjust_ld_level3(GemmArgs& g) {
+  if (g.n <= 1) g.ldc = std::max<int64_t>(g.m, 1);
+  if (g.transa) {
+    if (g.m <= 1) g.lda = std::max<int64_t>(g.k, 1);
+  } else {
+    if (g.k <= 1) g.lda = std::max<int64_t>(g.m, 1);
+  }
+  if (g.transb) {
+    if (g.k <= 1) g.ldb = std::max<int64_t>(g.n, 1);
+  } else {
+    if (g.n <= 1) g.ldb = std::max<int64_t>(g.k, 1);
+  }
+}
+
+// torch cublasCommonArgs(mat1, mat2, result) for a contiguous result (transpose_result
+// = true) and dense, non-conjugate inputs: operand A is mat2, operand B is mat1.
+GemmArgs mirror_common_args(const torch::Tensor& mat1, const torch::Tensor& mat2,
+                            const torch::Tensor& result) {
+  GemmArgs g{};
+  g.transa = !mat2.is_contiguous();
+  g.transb = !mat1.is_contiguous();
+  g.m = mat2.size(1);
+  g.k = mat2.size(0);
+  g.n = mat1.size(0);
+  g.lda = mat2.stride(g.transa ? 1 : 0);
+  g.ldb = mat1.stride(g.transb ? 1 : 0);
+  g.ldc = result.stride(0);
+  adjust_ld_level3(g);
+  return g;
+}
+
+bool operands_apply(const torch::Tensor& mat1, const torch::Tensor& mat2) {
+  return mat1.is_cuda() && mat2.is_cuda() && mat1.scalar_type() == at::kBFloat16 &&
+         mat2.scalar_type() == at::kBFloat16 && mat1.dim() == 2 && mat2.dim() == 2 &&
+         mat1.size(1) == mat2.size(0) && mat1.numel() > 0 && mat2.numel() > 0 &&
+         mat1.get_device() == mat2.get_device() && mat1.is_non_overlapping_and_dense() &&
+         mat2.is_non_overlapping_and_dense() && !mat1.is_conj() && !mat2.is_conj();
+}
+
+bool out_applies(const torch::Tensor& out, const torch::Tensor& mat1, const torch::Tensor& mat2) {
+  return out.is_cuda() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 &&
+         out.size(0) == mat1.size(0) && out.size(1) == mat2.size(1) && out.is_contiguous() &&
+         out.get_device() == mat1.get_device();
+}
+
+torch::Tensor reference_mm(const torch::Tensor& mat1, const torch::Tensor& mat2,
+                           const std::optional<torch::Tensor>& out) {
+  return out.has_value() ? at::mm_out(const_cast<torch::Tensor&>(*out), mat1, mat2)
+                         : at::mm(mat1, mat2);
+}
+
 }  // namespace
 
-torch::Tensor det_gemm_cublaslt_cached(torch::Tensor a, torch::Tensor weight,
-                                       std::optional<torch::Tensor> out) {
-  if (!cached_path_applies(a, weight) ||
-      (out.has_value() && (!out->is_contiguous() || out->scalar_type() != at::kBFloat16 ||
-                           out->dim() != 2 || out->size(0) != a.size(0) ||
-                           out->size(1) != weight.size(0) || out->get_device() != a.get_device()))) {
+torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2,
+                                          std::optional<torch::Tensor> out) {
+  if (!context_allows_cached_path() || !operands_apply(mat1, mat2) ||
+      (out.has_value() && !out_applies(*out, mat1, mat2))) {
     // Reference path: exactly what the strict backend called before this op.
-    return out.has_value() ? at::mm_out(*out, a, weight.t()) : at::mm(a, weight.t());
+    return reference_mm(mat1, mat2, out);
   }
-  const c10::cuda::CUDAGuard guard(a.device());
-  const int64_t M = a.size(0);
-  const int64_t K = a.size(1);
-  const int64_t N = weight.size(0);
-  torch::Tensor c = out.has_value() ? *out : at::empty({M, N}, a.options());
+  const c10::cuda::CUDAGuard guard(mat1.device());
+  torch::Tensor c =
+      out.has_value() ? *out : at::empty({mat1.size(0), mat2.size(1)}, mat1.options());
 
   const uint32_t mask = bf16_reduction_mask();
-  const bool fake_n = mask == static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE) && M == 1 &&
+  const GemmArgs g = mirror_common_args(mat1, mat2, c);
+  const bool fake_n = mask == static_cast<uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE) && g.n == 1 &&
                       at::cuda::getCurrentDeviceProperties()->major >= 10;
-  const PlanKey key{a.get_device(),
-                    N,
-                    M,
-                    K,
-                    pointer_alignment(weight.const_data_ptr()),
-                    pointer_alignment(a.const_data_ptr()),
+  const PlanKey key{mat1.get_device(),
+                    g,
+                    pointer_alignment(mat2.const_data_ptr()),
+                    pointer_alignment(mat1.const_data_ptr()),
                     pointer_alignment(c.const_data_ptr()),
                     mask,
                     static_cast<uint64_t>(lt_workspace_size()),
@@ -252,18 +317,23 @@ torch::Tensor det_gemm_cublaslt_cached(torch::Tensor a, torch::Tensor weight,
   }
   if (!plan->found) {
     // torch falls back to cublasGemmEx when cuBLASLt has no algorithm; so do we.
-    return out.has_value() ? at::mm_out(*out, a, weight.t()) : at::mm(a, weight.t());
+    return reference_mm(mat1, mat2, out);
   }
 
   const float alpha = 1.0f;
   const float beta = 0.0f;
   void* workspace = at::cuda::getCUDABlasLtWorkspace();
   TORCH_CHECK(workspace != nullptr, "OOM trying to allocate workspace for cublaslt");
-  RLK_CUBLASLT_CHECK(cublasLtMatmul(handle, plan->op, &alpha, weight.const_data_ptr(), plan->a,
-                                    a.const_data_ptr(), plan->b, &beta, c.data_ptr(), plan->c,
+  RLK_CUBLASLT_CHECK(cublasLtMatmul(handle, plan->op, &alpha, mat2.const_data_ptr(), plan->a,
+                                    mat1.const_data_ptr(), plan->b, &beta, c.data_ptr(), plan->c,
                                     c.data_ptr(), plan->c, &plan->algo, workspace,
                                     lt_workspace_size(), at::cuda::getCurrentCUDAStream()));
   return c;
+}
+
+torch::Tensor det_gemm_cublaslt_cached(torch::Tensor a, torch::Tensor weight,
+                                       std::optional<torch::Tensor> out) {
+  return det_gemm_cublaslt_cached_mm(a, weight.t(), out);
 }
 
 std::vector<int64_t> det_gemm_cublaslt_cache_stats() {

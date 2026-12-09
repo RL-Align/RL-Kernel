@@ -18,8 +18,9 @@ from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.runtime.policy import rl_kernel_mode, route_report_enabled
 
 _BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
-# Opt-in: issue the cublaslt_nosplitk forward through rl_engine._C.det_gemm_cublaslt_cached,
-# the same cuBLASLt call torch.mm makes, with descriptors and algorithm cached per shape.
+# Opt-in: issue the cublaslt_nosplitk GEMMs (forward, input and weight gradient) through
+# rl_engine._C.det_gemm_cublaslt_cached_mm, the same cuBLASLt call torch.mm makes, with
+# descriptors and algorithm cached per problem.
 _LT_CACHE_ENV = "RL_KERNEL_DET_GEMM_LT_CACHE"
 _AUTO_BACKEND = "auto"
 _SM90_BACKEND = "sm90"
@@ -145,21 +146,23 @@ def det_gemm_lt_cache_enabled() -> bool:
 
     if os.getenv(_LT_CACHE_ENV, "0").strip().lower() not in {"1", "true", "yes", "on"}:
         return False
-    return _C is not None and hasattr(_C, "det_gemm_cublaslt_cached")
+    return _C is not None and hasattr(_C, "det_gemm_cublaslt_cached_mm")
 
 
-def _cublaslt_forward(
-    a: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None
+def _cublaslt_mm(
+    mat1: torch.Tensor, mat2: torch.Tensor, out: torch.Tensor | None = None
 ) -> torch.Tensor:
+    """``torch.mm(mat1, mat2)`` for the cublaslt_nosplitk backend, cached when enabled."""
+
     # The cached op is not differentiable and not traceable; autograd and compile keep
     # the torch.mm call, which is the same cuBLASLt call without the cache.
     if (
         det_gemm_lt_cache_enabled()
         and not torch._dynamo.is_compiling()
-        and not (torch.is_grad_enabled() and (a.requires_grad or weight.requires_grad))
+        and not (torch.is_grad_enabled() and (mat1.requires_grad or mat2.requires_grad))
     ):
-        return _C.det_gemm_cublaslt_cached(a, weight, out)
-    return torch.mm(a, weight.t(), out=out) if out is not None else torch.mm(a, weight.t())
+        return _C.det_gemm_cublaslt_cached_mm(mat1, mat2, out)
+    return torch.mm(mat1, mat2, out=out) if out is not None else torch.mm(mat1, mat2)
 
 
 def _require_sm90_backend() -> None:
@@ -183,7 +186,7 @@ def det_gemm_linear(
     if det_gemm_backend() == _CUBLASLT_BACKEND:
         _configure_cublaslt_nosplitk(a)
         _report_strict_route_once()
-        return _cublaslt_forward(a, weight, out)
+        return _cublaslt_mm(a, weight.t(), out)
     if out is not None:
         raise RuntimeError("direct-output deterministic GEMM currently requires cublaslt_nosplitk")
     _require_sm90_backend()
@@ -204,7 +207,7 @@ def det_gemm_linear_input_gradient(
     if det_gemm_backend() == _CUBLASLT_BACKEND:
         _configure_cublaslt_nosplitk(grad_output)
         _report_strict_route_once()
-        return torch.mm(grad_output, weight)
+        return _cublaslt_mm(grad_output, weight)
     _require_sm90_backend()
     _report_strict_route_once()
     if native_op is not None:
@@ -223,7 +226,7 @@ def det_gemm_linear_weight_gradient(
     if det_gemm_backend() == _CUBLASLT_BACKEND:
         _configure_cublaslt_nosplitk(a)
         _report_strict_route_once()
-        return torch.mm(grad_output.t(), a)
+        return _cublaslt_mm(grad_output.t(), a)
     _require_sm90_backend()
     _report_strict_route_once()
     if native_op is not None:
