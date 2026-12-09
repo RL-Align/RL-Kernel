@@ -1,0 +1,119 @@
+# Task 55 on B200: native Miles vs Miles + RL-Kernel strict
+
+This page covers the B200 measurement path for row 55: two arms of the same Miles Kimi-K3.1 RL
+loop on row 54's reduced release-schema fixtures (4 and 13 layers, 896 MXFP4 routed experts,
+seeded synthetic weights). The two arms use the same image, Miles commit, data, seeds and topology.
+The only difference is `RL_KERNEL_KIMI_K31_STRICT=1`, which turns on item 39 (trainer seams)
+and item 40 (SGLang rollout seams). The report format and #994's `summarize` are described in
+[kimi-k31-55-perf-report.md](kimi-k31-55-perf-report.md). This page only adds what is specific to
+B200 and the reduced fixtures.
+
+## Pipeline
+
+1. **One arm.** `scripts/kimi_k31_miles_perf_arm.py` runs inside the Miles image with
+   `RL_KERNEL_KIMI_K31_PERF_DIR` set in both arms. The probe
+   (`rl_engine/integrations/orchestrators/miles/kimi_k31_megatron/perf_probe.py`) appends Miles'
+   own `Timer` phases, rollout token counts and the trainer allocator peak to
+   `perf-<host>-p<pid>.jsonl`. `tools/validation/kimi_k31_node_sampler.py` samples NVML `used` per
+   GPU and node-wide `MemTotal - MemAvailable` into `mem-<host>.jsonl`. The launcher writes
+   `launch.json` with the resolved Miles arguments and the recipe flags it dropped.
+2. **Step rows.** `python -m tools.validation.kimi_k31_perf_steps --probe <arm>/perf --mem
+   <arm>/mem --run-id <id> --steps <n> --out <arm>-perf.jsonl` writes `kimi-k31.perf-step.v1` rows.
+   Step boundaries are driver awaits: from the end of one weight sync to the end of the next.
+3. **Run manifests and conditions (row 53).** `python -m tools.validation.kimi_k31_run_manifest`
+   runs once per arm and writes #992's `kimi-k31.comparison-run.v1`. Then
+   `python -m tools.validation.kimi_k31_comparison_b200 --native ... --strict ... --out
+   comparison.json` runs #992's `compare` unchanged, in two modes. First it checks the manifests as
+   written. That check is always rejected, because #992 is scoped to 32xH200 and the full
+   checkpoint. Second, it runs with only the scope-pinned fields (`model_revision`, GPU type, node
+   count, layouts) replaced in copies, after checking that both arms carry identical values. If
+   #992 then rejects only the strict arm's backend provenance, the record is
+   `kimi-k31.comparison-conditions-only.v1` (exit 2). That record contains every other #992 check
+   (all passed), the failed provenance checks and the observed provenance.
+4. **Report.** `python -m tools.validation.kimi_k31_perf_cells --cell
+   label=4L-1node,conditions=...,native=...,strict=... [--cell ...] --kernel-latency
+   seam-latency.json --out cells.json --charts charts/` summarizes each arm with #994's `summarize`
+   and adds deltas: strict / native ratios and differences for step time, throughput, each phase,
+   GPU-hours per million generated tokens, HBM, host memory and allocator peak. The report accepts a
+   conditions-only record and labels every chart with it. A rejection record is refused.
+5. **Kernel latency.** `benchmarks/benchmark_kimi_k31_miles_seams.py` measures the forward and
+   forward+backward of each item 39 seam on one GPU. It runs the Miles/Megatron native callable
+   against the RL-Kernel strict callable at the fixture's shapes and writes `seam-latency.json`.
+6. **Bundle (row 57).** #995's `create` needs `strict/consistency.json` and a #994
+   `performance.json`, and #994 needs a `comparison-check.v1`. A cell with a comparison check gets
+   `performance.json` from `python tools/validation/kimi_k31_perf_report.py --conditions
+   comparison.json --native native/perf.jsonl --strict strict/perf.jsonl --out performance.json`.
+   Without row 54's consistency report the cells are packed with `create-probe` and checked with
+   `verify`.
+
+## Measurement notes
+
+- Step 0 includes the initial weight sync and allocator warmup. It is excluded with
+  `--warmup 1`.
+- `train_s` includes Miles' `log_probs` pass, because `--use-rollout-logprobs` is dropped and the
+  trainer recomputes logp in both arms. `logprob_s` is that pass on its own. Phase clocks can
+  overlap.
+- Inside the Pyxis container `/proc/self/cgroup` resolves to the node's root memory cgroup. Its
+  usage is mostly page cache from the shared filesystem. Host peaks therefore use node-wide
+  `MemTotal - MemAvailable`. They include other tenants on the node, and the co-tenant job count
+  per node is recorded with each run.
+- HBM is NVML `used` per GPU, so it covers both SGLang's static pool and the trainer.
+  `trainer_allocator_peak_bytes` is the PyTorch allocator peak of the trainer processes.
+- GPU-hours are measured-window GPU-hours, not billed hours.
+- The arms of a cell run one after the other. Each arm needs its own JIT caches
+  (`TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `XDG_CACHE_HOME`). With a shared cache the
+  second arm starts with the first arm's compiled kernels: in one 4L cell the first arm compiled
+  140 Triton kernels during measured steps (106 in a single step) and the second arm none. That
+  inflates the second arm's window throughput; median step time is much less affected. Such a
+  cell is passed to `kimi_k31_perf_cells` with `perf_note=<reason>`: its conditions and
+  provenance stay, its per-arm numbers are labelled not comparable, and it gets no deltas.
+- Keep those caches on node-local storage (the container's `/tmp`, one directory per run and
+  arm), not on the shared filesystem. Inductor's compile workers write a cubin and the trainer
+  loads it right away; on the shared filesystem that load intermittently failed with `CUDA
+  driver error: file not found` or `Stale file handle` and killed the arm.
+- Even with cold per-arm caches, the native arm can still compile Triton kernels in measured
+  steps (new sequence-length shapes). That raises the native window time, so the median step is
+  the more robust number; window throughput is reported as well.
+
+## policy_loss cell
+
+`scripts/kimi_k31_miles_perf_arm.py --loss policy` replaces the recipe's `--loss-type
+score_centering --rollout-top-logprobs-num 128 --score-centering-is none` with `--loss-type
+policy_loss` in both arms, as row 54's `--loss policy` does. The policy loss gets its logp from
+`math_utils.compute_log_probs`, which item 39 binds, so this cell exercises the strict trainer
+logp. #992 pins `algorithm == score_centering`, so the conditions check uses
+`kimi_k31_comparison_b200 --substitute-loss`. That mode has its own `checker_mode`, and its output
+is always a conditions-only record, never a comparison check. `strict_provenance.accepted` in that
+record says whether the real strict provenance passes #992. The loss is also printed in each
+chart title.
+
+## What a B200 cell does not show
+
+- **Independent trainer logp before #1003 `8cd0b3d32`.** The recipe's `score_centering` loss
+  computes logp through `score_centering.selected_log_probs_and_entropy`, not
+  `compute_log_probs`. Before `8cd0b3d32`, item 39 bound only the latter, so its `logp` operator
+  recorded 0 visits and #992 rejected strict provenance with `independent_logp is not true`; such
+  a cell is a conditions-only record. From `8cd0b3d32` on, the strict arm records `logp:cuda` and
+  #992 accepts the cell in the labelled scope mode (`comparison-check.v1`), which #994's
+  `perf_report` then reads.
+- **Row 54 consistency.** #995's `create` also needs `strict/consistency.json`, a
+  `kimi-k31.multiupdate-report.v1` for the same strict run ID, with `pass` true and zero
+  mismatched tokens. Row 55 does not produce it, and row 54's checker cannot be run on a row 55
+  run afterwards: it needs row 54's per-step trainer / rollout token captures and per-sync
+  digests, which a row 55 arm does not record. Row 54's own reports cover only its own runs (and
+  do not pass yet, since most of the forward is still native on both sides). A cell is therefore
+  packed with `create-probe` and `verify`; a full bundle needs a strict run that records both
+  row 54's captures and row 55's probe.
+- **Pending rollout seams (item 40).** In the item 40 revision these cells merge, only `kda`,
+  `router_top16` and `situ_glu` are bound and strict in SGLang. `attn_res`,
+  `dense_projections`, `dsa_indexer_topk`, `dsa_sparse_attention`, `gated_mla_projections`,
+  `lm_head_selected_logp` and `routed_experts_mxfp4` are still native. Later item 40 revisions
+  bind more rollout seams, and their strict `logp` refuses top-k logprob requests, which the
+  recipe's `score_centering` makes (`--rollout-top-logprobs-num 128`); with such a revision only
+  the `policy_loss` cells can run a strict rollout.
+- **Already-aligned arms.** SGLang deterministic inference supports the attention backends
+  `ascend`, `fa3`, `fa4`, `flashinfer`, `intel_xpu` and `triton`, but not `dsa`. Kimi-K3.1 uses
+  `dsa`, so `--sglang-enable-deterministic-inference` does not start on this image, and Miles
+  `--true-on-policy-mode` depends on it. The cell records the attempt as
+  `aligned-sgldet/UNSUPPORTED.json`.
+- **Full checkpoint, 32xH200 and H100.** Not run here.
