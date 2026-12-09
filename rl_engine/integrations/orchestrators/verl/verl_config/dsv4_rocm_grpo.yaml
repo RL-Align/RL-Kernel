@@ -79,7 +79,7 @@ actor_rollout_ref:
         moe_shared_expert_overlap: false
   rollout:
     name: vllm
-    mode: sync
+    mode: async
     nnodes: 0
     n_gpus_per_node: 8
     pipeline_model_parallel_size: 1
