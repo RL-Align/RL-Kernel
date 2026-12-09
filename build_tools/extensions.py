@@ -281,6 +281,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            # Vidu S3 timestep embedding (sinusoidal features + fixed-order bf16 GEMV pair).
+            cuda_sources.append("csrc/cuda/embedding/vidu_s3_timestep_embedding.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
