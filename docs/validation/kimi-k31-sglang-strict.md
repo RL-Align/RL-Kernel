@@ -147,10 +147,15 @@ to those, for the rank that wrote it:
   wrapper, the expected calls per forward and the `strict` / `native` call counts.
   The counters are device tensors bumped atomically on the stream, so CUDA-graph
   replays count and two seams on concurrent streams (SGLang computes MLA's `q_a` /
-  `kv_a` norms on two streams under graph capture) lose no update;
+  `kv_a` norms on two streams under graph capture) lose no update. They are
+  registered on the model as non-persistent buffers, so they survive a weights
+  release / resume without host copy: SGLang restores only parameters and
+  `named_buffers()` (row 54's fix, ported in `57923ab32`; before it, every readback
+  after the first weight update read "never dispatched"). `resets` counts snapshots
+  that found the counters' memory replaced;
 * `ledger_verdict`: strict mode requires zero native calls and at least
   `expected_per_forward x forwards` strict calls per seam (a fused path that skips a
-  wrapper shows up as a short count);
+  wrapper shows up as a short count), and fails on any `resets` as lost counters;
 * `bound_seams`, `unbound_seams`, `pending_seams`.
 
 The ledger is self-reported. The decisive check is independent: the capture files
@@ -256,6 +261,7 @@ the image.
 | Run | Source | Fixture | Unit tests in the image |
 | --- | --- | --- | --- |
 | TP2 | `c5f035b7a`, `ARITH=v3` | 4 layers: dense KDA, two MoE KDA, one MoE DSA | 94 passed |
+| TP2 | `57923ab32` (ledger buffers, row 54's fix) | 4 layers | 105 passed; G0-G8 pass, G3 40,712 calls, 0 mismatched; every readback `resets: 0` |
 | TP2 | `84b313ca8` (fewer seam kernels, below) | 4 layers | 99 passed; G0-G8 pass, G3 40,632 calls, 0 mismatched |
 | TP2 | `cd1bbb5db` (`c5f035b7a` without the WS2 staging fix below) | 4 layers | 94 passed |
 | TP4, H100 stand-in | `cd1bbb5db`; a ballast leaves 78.5 GiB free per GPU, `SGLANG_K3_AR_FUSION=0` | 4 layers | 94 passed |
