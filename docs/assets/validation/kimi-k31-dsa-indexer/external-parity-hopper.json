@@ -1,0 +1,53 @@
+{
+  "gpu": "NVIDIA H200",
+  "slurm_job": "19712001",
+  "torch": "2.14.0+cu130",
+  "extension": "_C.cpython-312-x86_64-linux-gnu.so",
+  "symbols": [
+    "dsa_indexer_layer_norm",
+    "dsa_indexer_quantize_k",
+    "dsa_indexer_quantize_q",
+    "dsa_indexer_scores",
+    "dsa_indexer_store_k"
+  ],
+  "sglang_commit": "2dbfb2f6abf84e5571003113c3c779315d75f255",
+  "sglang_fused_store_binary_sha256": "f119e9280a290752d235188cd11b6050b369e393806acf13c323752c2824beff",
+  "sglang_head_gate_source_sha256": "a516c35a74965a6404077b2b507a8b3d143bfd960227fc53830b16615e1a4a62",
+  "bf16_rows_checked": 4352,
+  "page_size": 64,
+  "page_stride_bytes": 8480,
+  "fp8_key_byte_diffs": 0,
+  "fp32_key_scale_bit_diffs": 0,
+  "paged_upstream_vs_contiguous_score_bit_diffs": 0,
+  "fallback_vs_item16_top2048_rank_mismatches": 0,
+  "fp8_query_byte_diffs_vs_ieee_reference": 0,
+  "fp32_query_scale_bit_diffs_vs_ieee_reference": 0,
+  "fp8_query_byte_diffs_vs_upstream_approximate_division": 78,
+  "fp32_head_weight_bit_diffs_vs_upstream": 0,
+  "scorer_probes": {
+    "dsa-indexer-bf16-v1": {
+      "non_fma": {
+        "fp32": 7.62939453125e-06,
+        "fp32_int32": 922746880,
+        "fp64": 7.68899917602539e-06
+      },
+      "cancellation": {
+        "fp32": 0.0,
+        "fp32_int32": 0,
+        "fp64": 0.0001201629638671875
+      }
+    },
+    "dsa-indexer-fp8-cache-v1": {
+      "non_fma": {
+        "fp32": 7.62939453125e-06,
+        "fp32_int32": 922746880,
+        "fp64": 7.68899917602539e-06
+      },
+      "cancellation": {
+        "fp32": 0.0,
+        "fp32_int32": 0,
+        "fp64": 0.0009613037109375
+      }
+    }
+  }
+}
