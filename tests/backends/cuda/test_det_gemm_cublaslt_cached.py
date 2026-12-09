@@ -151,3 +151,98 @@ def test_strict_linear_autograd_is_bitwise_with_and_without_cache(monkeypatch):
     assert after - before == 3  # forward, input gradient, weight gradient
     for got, expected in zip(cached, reference):
         _assert_same(got, expected)
+
+
+def test_own_workspace_per_stream_and_bits_on_a_side_stream():
+    # The op keeps its own cuBLASLt handle and one workspace per (device, stream), so it never
+    # asks torch for them per call (torch 2.10-2.12 re-parse CUBLAS_WORKSPACE_CONFIG there).
+    a, weight = _randn(37, 768, seed=30), _randn(2048, 768, seed=31)
+    expected = torch.mm(a, weight.t())
+    _assert_same(_C.det_gemm_cublaslt_cached(a, weight), expected)
+    handles, free, spaces = _C.det_gemm_cublaslt_resources()
+    assert handles >= 1 and spaces >= 1
+    for _ in range(3):
+        _assert_same(_C.det_gemm_cublaslt_cached(a, weight), expected)
+    assert _C.det_gemm_cublaslt_resources() == [handles, free, spaces]
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        got = [_C.det_gemm_cublaslt_cached(a, weight) for _ in range(3)]
+    torch.cuda.current_stream().wait_stream(side)
+    for out in got:
+        _assert_same(out, expected)
+    assert _C.det_gemm_cublaslt_resources() == [handles, free, spaces + 1]
+
+
+def test_cuda_graph_replay_is_bitwise():
+    a, weight = _randn(64, 2048, seed=32), _randn(1536, 2048, seed=33)
+    expected = torch.mm(a, weight.t())
+    static_a = a.clone()
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):  # warm up the plan outside capture
+        _C.det_gemm_cublaslt_cached(static_a, weight)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = _C.det_gemm_cublaslt_cached(static_a, weight)
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_same(static_out, expected)
+    static_a.copy_(_randn(64, 2048, seed=34))
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_same(static_out, torch.mm(static_a, weight.t()))
+
+
+def test_concurrent_threads_on_own_streams_and_handle_reuse():
+    # Each thread runs on its own stream (its own workspace); handles go back to the pool
+    # when a thread exits, so a second round of threads creates no new handles.
+    import threading
+
+    a, weight = _randn(256, 2048, seed=35), _randn(768, 2048, seed=36)
+    expected = torch.mm(a, weight.t())
+    torch.cuda.synchronize()
+
+    def round_of_threads(count: int) -> list[bool]:
+        results: list[bool] = [False] * count
+        # Every thread holds its handle until all have one, so the round needs `count` handles
+        # at once (otherwise a fast thread returns its handle and a later one reuses it).
+        holding = threading.Barrier(count)
+
+        def work(i: int) -> None:
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                outs = [_C.det_gemm_cublaslt_cached(a, weight) for _ in range(20)]
+            stream.synchronize()
+            results[i] = all(torch.equal(_bits(o), _bits(expected)) for o in outs)
+            holding.wait(timeout=30)
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return results
+
+    def settled(min_free: int) -> list[int]:
+        # Thread.join() returns before the OS thread has run its thread_local destructors,
+        # which is where a thread hands its handle back; wait for that.
+        import time
+
+        deadline = time.monotonic() + 5.0
+        state = _C.det_gemm_cublaslt_resources()
+        while state[1] < min_free and time.monotonic() < deadline:
+            time.sleep(0.01)
+            state = _C.det_gemm_cublaslt_resources()
+        return state
+
+    assert all(round_of_threads(4))
+    created, free, spaces = settled(4)
+    assert free >= 4  # the four worker threads returned their handles on exit
+    assert all(round_of_threads(4))
+    created2, free2, spaces2 = settled(free)
+    assert created2 == created and free2 == free  # reused, none created
+    assert spaces2 >= spaces  # one workspace per new stream; never shared across streams

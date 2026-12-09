@@ -266,6 +266,7 @@ torch::Tensor det_gemm_cublaslt_cached(torch::Tensor a, torch::Tensor weight,
 torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2,
                                           std::optional<torch::Tensor> out);
 std::vector<int64_t> det_gemm_cublaslt_cache_stats();
+std::vector<int64_t> det_gemm_cublaslt_resources();
 void det_gemm_cublaslt_cache_clear();
 #endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
@@ -762,10 +763,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "a @ weight.T through the torch cuBLASLt call with its algorithm cached per shape",
           py::arg("a"), py::arg("weight"), py::arg("out") = py::none());
     m.def("det_gemm_cublaslt_cached_mm", &det_gemm_cublaslt_cached_mm,
-          "mat1 @ mat2 through the torch cuBLASLt call with its algorithm cached per problem",
+          "mat1 @ mat2 through the torch cuBLASLt call with its algorithm cached per problem; own handle and workspace",
           py::arg("mat1"), py::arg("mat2"), py::arg("out") = py::none());
     m.def("det_gemm_cublaslt_cache_stats", &det_gemm_cublaslt_cache_stats,
           "[cached plans, heuristic queries, cache hits] of det_gemm_cublaslt_cached");
+    m.def("det_gemm_cublaslt_resources", &det_gemm_cublaslt_resources,
+          "[own cuBLASLt handles created, free in the pool, own workspaces per (device, stream)]");
     m.def("det_gemm_cublaslt_cache_clear", &det_gemm_cublaslt_cache_clear,
           "Drop every cached det_gemm_cublaslt_cached plan");
 #endif

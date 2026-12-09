@@ -9,11 +9,19 @@
 // small per-expert GEMMs of a MoE layer that host work dominates. This op issues
 // the same cuBLASLt call -- same transposes, leading dimensions, descriptors,
 // preference attributes, heuristic query and alpha/beta, from the same loaded
-// libcublasLt and the same torch handle and workspace -- but keeps the
-// descriptors and the returned algorithm per (device, problem, operand alignment,
-// reduction mask, workspace size). The heuristic is a pure function of those
-// inputs, so the cached algorithm is the one torch would pick and the bits are
-// the same.
+// libcublasLt and a workspace of the same size -- but keeps the descriptors and
+// the returned algorithm per (device, problem, operand alignment, reduction mask,
+// workspace size). The heuristic is a pure function of those inputs, so the
+// cached algorithm is the one torch would pick and the bits are the same.
+//
+// It also keeps its own cuBLASLt handle (per thread and device) and its own
+// workspace (per device and stream) instead of asking torch for them on every
+// call. In torch 2.10-2.12, `getCurrentCUDABlasLtHandle()` is the cuBLAS handle,
+// whose getter calls `getChosenWorkspaceSize()`, which re-parses
+// CUBLAS_WORKSPACE_CONFIG with a new std::regex on every call (torch 2.13 caches
+// it). Under the strict contract that costs ~30 us per getter on H100, and the
+// op called two getters per GEMM. A cuBLASLt handle carries no math state, and
+// the workspace has the size torch would use, so the bits do not change.
 //
 // The argument mapping mirrors torch 2.10-2.13 `cublasCommonArgs` and
 // `_cublasAdjustLdLevel3` for a contiguous result, so the forward `a @ w.T`, the
@@ -27,6 +35,7 @@
 #include <ATen/Context.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/tunable/Tunable.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cublasLt.h>
 
@@ -37,6 +46,8 @@
 #include <mutex>
 #include <optional>
 #include <tuple>
+#include <utility>
+#include <vector>
 #include <unordered_map>
 
 namespace {
@@ -214,6 +225,85 @@ size_t lt_workspace_size() {
   return size;
 }
 
+// Own cuBLASLt handle per (thread, device), from a pool like torch's: a thread takes
+// a free handle (or creates one) on first use and returns it when the thread exits,
+// so the number of handles is bounded by the peak number of threads. Pooled handles
+// are never destroyed (no cuBLASLt calls after the CUDA context is gone at exit).
+std::mutex& resource_mutex() {
+  static auto* mutex = new std::mutex();
+  return *mutex;
+}
+int64_t owned_handles = 0;
+
+std::unordered_map<int, std::vector<cublasLtHandle_t>>& free_handles() {
+  static auto* pool = new std::unordered_map<int, std::vector<cublasLtHandle_t>>();
+  return *pool;
+}
+
+struct ThreadHandles {
+  std::unordered_map<int, cublasLtHandle_t> by_device;
+  ~ThreadHandles() {
+    std::lock_guard<std::mutex> lock(resource_mutex());
+    for (const auto& entry : by_device) {
+      free_handles()[entry.first].push_back(entry.second);
+    }
+  }
+};
+
+cublasLtHandle_t owned_lt_handle(int device) {
+  thread_local ThreadHandles handles;
+  auto it = handles.by_device.find(device);
+  if (it != handles.by_device.end()) {
+    return it->second;
+  }
+  cublasLtHandle_t handle = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(resource_mutex());
+    auto& pool = free_handles()[device];
+    if (!pool.empty()) {
+      handle = pool.back();
+      pool.pop_back();
+    }
+  }
+  if (handle == nullptr) {
+    RLK_CUBLASLT_CHECK(cublasLtCreate(&handle));
+    std::lock_guard<std::mutex> lock(resource_mutex());
+    ++owned_handles;
+  }
+  handles.by_device.emplace(device, handle);
+  return handle;
+}
+
+// Own workspace per (device, stream), of the size torch's cuBLASLt path uses. Kept
+// for the life of the process: kernels already queued on the stream may still use it.
+// Allocated from the caching allocator, so a first call during CUDA-graph capture
+// takes it from the graph's pool, and the pointer stays valid because it is held here.
+struct StreamKeyHash {
+  size_t operator()(const std::pair<int, cudaStream_t>& key) const {
+    return std::hash<uintptr_t>()(reinterpret_cast<uintptr_t>(key.second)) ^
+           (std::hash<int>()(key.first) << 1);
+  }
+};
+
+std::unordered_map<std::pair<int, cudaStream_t>, at::DataPtr, StreamKeyHash>& workspaces() {
+  static auto* map = new std::unordered_map<std::pair<int, cudaStream_t>, at::DataPtr, StreamKeyHash>();
+  return *map;
+}
+
+void* owned_workspace(int device, cudaStream_t stream, size_t size) {
+  if (size == 0) {
+    return nullptr;
+  }
+  const auto key = std::make_pair(device, stream);
+  std::lock_guard<std::mutex> lock(resource_mutex());
+  auto& map = workspaces();
+  auto it = map.find(key);
+  if (it == map.end()) {
+    it = map.emplace(key, c10::cuda::CUDACachingAllocator::get()->allocate(size)).first;
+  }
+  return it->second.get();
+}
+
 bool context_allows_cached_path() {
   return at::globalContext().blasPreferredBackend() == at::BlasBackend::Cublaslt &&
          !at::globalContext()._SMCarveout_EXPERIMENTAL().has_value() &&
@@ -298,7 +388,8 @@ torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2
                     static_cast<uint64_t>(lt_workspace_size()),
                     fake_n};
 
-  cublasLtHandle_t handle = at::cuda::getCurrentCUDABlasLtHandle();
+  const int device = static_cast<int>(mat1.get_device());
+  cublasLtHandle_t handle = owned_lt_handle(device);
   std::shared_ptr<Plan> plan;
   {
     std::lock_guard<std::mutex> lock(plan_mutex());
@@ -322,12 +413,15 @@ torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2
 
   const float alpha = 1.0f;
   const float beta = 0.0f;
-  void* workspace = at::cuda::getCUDABlasLtWorkspace();
-  TORCH_CHECK(workspace != nullptr, "OOM trying to allocate workspace for cublaslt");
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(device);
+  const size_t workspace_size = lt_workspace_size();
+  void* workspace = owned_workspace(device, stream, workspace_size);
+  TORCH_CHECK(workspace_size == 0 || workspace != nullptr,
+              "OOM trying to allocate workspace for cublaslt");
   RLK_CUBLASLT_CHECK(cublasLtMatmul(handle, plan->op, &alpha, mat2.const_data_ptr(), plan->a,
                                     mat1.const_data_ptr(), plan->b, &beta, c.data_ptr(), plan->c,
-                                    c.data_ptr(), plan->c, &plan->algo, workspace,
-                                    lt_workspace_size(), at::cuda::getCurrentCUDAStream()));
+                                    c.data_ptr(), plan->c, &plan->algo, workspace, workspace_size,
+                                    stream));
   return c;
 }
 
@@ -340,6 +434,16 @@ std::vector<int64_t> det_gemm_cublaslt_cache_stats() {
   std::lock_guard<std::mutex> lock(plan_mutex());
   return {static_cast<int64_t>(plan_cache().size()), static_cast<int64_t>(cached_heuristic_calls),
           static_cast<int64_t>(cached_hits)};
+}
+
+std::vector<int64_t> det_gemm_cublaslt_resources() {
+  // [own cuBLASLt handles created, of those free in the pool, own workspaces (device, stream)].
+  std::lock_guard<std::mutex> lock(resource_mutex());
+  int64_t free = 0;
+  for (const auto& entry : free_handles()) {
+    free += static_cast<int64_t>(entry.second.size());
+  }
+  return {owned_handles, free, static_cast<int64_t>(workspaces().size())};
 }
 
 void det_gemm_cublaslt_cache_clear() {
