@@ -59,6 +59,10 @@ def _parse() -> argparse.Namespace:
     ap.add_argument("--decode", type=int, default=16)
     ap.add_argument("--cells", default="S1,S2,S3,S4,C1,C2,C3")
     ap.add_argument("--c3-layer", type=int, default=46)
+    ap.add_argument(
+        "--save-logp", action="store_true",
+        help="also write the S0_train FP32 selected-token logp to OUT/s0_train_logp.pt (rank 0)",
+    )  # fmt: skip
     ap.add_argument("--plan", default="", help="explicit stage ranges 'lo-hi,lo-hi,...'")
     ap.add_argument(
         "--end", type=int, default=ck.NUM_LAYERS,
@@ -185,8 +189,17 @@ def main() -> int:
                 tmp.write_text(json.dumps(summary, indent=1, sort_keys=True))
                 os.replace(tmp, out / "summary.json")
 
-        cells.baseline()
+        base = cells.baseline()
         dump()
+        if args.save_logp and rank == 0:
+            torch.save(
+                {
+                    "logp": base.logp.detach().float().cpu(),
+                    "sha256": cells.rows["S0_train"]["logp_sha256"],
+                    "lengths": list(fx.lengths),
+                },
+                out / "s0_train_logp.pt",
+            )
         for c in [c.strip() for c in args.cells.split(",") if c.strip()]:
             fn = getattr(cells, c)
             row = fn(args.c3_layer) if c == "C3" else fn()

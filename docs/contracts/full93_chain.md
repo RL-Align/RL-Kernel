@@ -71,7 +71,30 @@ Negative controls (must be detected and localized):
 * **C3** one routed expert of layer 46 (the most-routed one in the baseline) at another weight
   version (one E8M0 scale byte of `w2` + 1) -> layer 46 `expert_out`.
 
-## 5. Running
+## 5. Results (2 x 8 B200)
+
+Natural-text fixture of 3 requests (2304/416/128 tokens, 2848 scored targets), checkpoint verified
+96/96. Train NLL 0.4500, logp SHA-256 `bd4e99c7c166fda9...`. Full tables:
+[`summary.md`](../assets/validation/kimi-k31-full93-chain/summary.md).
+
+| cell | boundaries identical | logp rows differing | result |
+|---|---|---|---|
+| S1 train vs rollout | 2820 / 2820 | 0 / 2848 | bitwise |
+| S2 reversed packing | 2820 / 2820 | 0 / 2848 | bitwise |
+| S3 request 1 alone; requests 0 + 2 | 2820 / 2820 each | 0 | bitwise |
+| S4 chunk 300, 21 decode steps | 2820 / 2820 | 0 / 2848 | bitwise |
+| C1 cuBLAS projections | 15 / 2820 | 2657 / 2848 | first drift L0 `q_proj` (expected) |
+| C2 MoE combine in expert-id order | 60 / 2820 | 2618 / 2848 | first drift L1 `moe_combine` (expected) |
+| C3 expert 203 of L46 at another version | 1414 / 2820 | 2139 / 2848 | first drift L46 `expert_out` (expected) |
+
+Weights load in 45-82 s per rank (in parallel, straight from the shards); peak allocation 99.9 GiB
+per GPU. A packed train pass of the 2848 tokens takes 336 s through the 16-stage pipeline (eager
+reference operators, not a performance path).
+
+![drift growth](../assets/validation/kimi-k31-full93-chain/full93-drift-growth.png)
+![capacity](../assets/validation/kimi-k31-full93-chain/full93-capacity.png)
+
+## 6. Running
 
 ```bash
 python -m rl_engine.models.kimi_k31.checkpoint_identity --checkpoint-dir CKPT --mode full --out REPORT.json
@@ -82,10 +105,13 @@ python benchmarks/plot_kimi_k31_full93_chain.py --summary OUT/summary.json \
     --out docs/assets/validation/kimi-k31-full93-chain
 ```
 
+`--save-logp` also writes the S0 FP32 selected-token logp to `OUT/s0_train_logp.pt` (rank 0), for
+anchoring other layouts of the same model to this run.
+
 Build `rl_engine._C` on the B200 node with `KERNEL_ALIGN_DET_GEMM_SM90=1` (det_gemm TMA tree,
 sm_100a). `--end N --smoke-unverified` runs a truncated debug chain (never item-29 evidence).
 
-## 6. Scope
+## 7. Scope
 
 Forward only (selected-token logp); the backward of the full chain, LoRA, TP/EP/CP of the full model
 (item 38), the SGLang/Miles engines (items 39/40) and the SM90 contract on the full model (needs at

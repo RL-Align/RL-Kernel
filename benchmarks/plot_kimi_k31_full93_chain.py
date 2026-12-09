@@ -48,6 +48,7 @@ def drift_chart(s: dict, path: Path) -> None:
     fig, ax = plt.subplots(figsize=(10, 4.2), dpi=150)
     _style(ax)
     total = s["fixture"]["tokens"]
+    placed: list = []  # label y positions already used, so end labels never overlap
     for color, key in zip(SERIES, CONTROLS):
         row = s["cells"].get(key)
         if not row:
@@ -62,8 +63,12 @@ def drift_chart(s: dict, path: Path) -> None:
                     markeredgecolor="white", markeredgewidth=2)  # fmt: skip
         last = next((x for x in reversed(xs) if ys[x] > 0), None)
         if last is not None:
+            y = float(ys[last])
+            while any(abs(y - p) < total * 0.05 for p in placed):
+                y -= total * 0.05
+            placed.append(y)
             ax.annotate(f"{key.split('_')[0]}: first drift L{f['layer']} {f['name']}",
-                        (last, ys[last]), xytext=(4, 0), textcoords="offset points",
+                        (last, ys[last]), xytext=(last + 1.5, y), textcoords="data",
                         fontsize=8, color=TEXT, va="center")  # fmt: skip
     strict_zero = all(s["cells"].get(k, {}).get("bitwise_zero") for k in STRICT if k in s["cells"])
     ax.axhline(0, color=TEXT2, linewidth=1)
@@ -129,7 +134,7 @@ def summary_md(s: dict) -> str:
         " result | first drift |",
         "|---|---|---|---|---|---|---|",
     ]
-    for key, row in s["cells"].items():
+    for key, row in sorted(s["cells"].items(), key=lambda kv: (kv[0][0] != "S", kv[0])):
         if key == "S0_train":
             continue
         cases = row.get("cases", {"": row})
