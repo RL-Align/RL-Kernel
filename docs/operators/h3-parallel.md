@@ -64,17 +64,18 @@ shard shape and on any CUDA device. Against those operators on the same rows in 
 every collective are unchanged. The LoRA products stay on `h3-projection-gemm-v1` (FP32 operands).
 
 **quack (`h3-base-gemm-v1`).** Both kernels give the same bytes as quack's CuTe-DSL GEMM
-(`quack.gemm_interface.gemm`, `tuned=False`, `split_k=1`) on SM100: each output element is the FP32
+(`quack.gemm_interface.gemm`, `tuned=False`, `split_k=1`) on SM100 and SM90: each output element is the FP32
 sum of the exact BF16 products in ascending `K` order, whatever the tile. `base_gemm` therefore runs
 every base GEMM of the grid (forwards, `dX`, `dW`, the row-parallel K-units) on quack when it applies
 and on the kernel above otherwise; the choice changes no byte (`test_h3_base_gemm.py` checks every
 transpose, a strided K-unit view and both output dtypes at the grid's shapes and odd ones). quack
 applies to BF16 operands without a bias in its TMA layout (one unit stride, the other a multiple of 8
 elements, 16-byte aligned start); a transposed `A` with `M` not a multiple of 8, a bias or FP32
-operands run the kernel above. `RL_KERNEL_H3_BASE_GEMM`: `auto` (default; quack on SM100 when it
-imports), `quack` (refuse without it) or `triton`. Other architectures stay on Triton under `auto`
+operands run the kernel above. `RL_KERNEL_H3_BASE_GEMM`: `auto` (default; quack on SM100 and SM90 when
+it imports), `quack` (refuse without it) or `triton`. Other architectures stay on Triton under `auto`
 until the same check has run there. At the G6 actor's shapes quack is 3.0-3.7x faster than the
-64x64 launch; the grid report records the backend (`base_gemm`).
+64x64 launch on B200; on H100 the 768p rollout takes 25.0 s per request instead of 48.8 s, with the
+same bytes. The grid report records the backend (`base_gemm`).
 
 ## Cross-node collective
 
@@ -310,7 +311,7 @@ runner; on every rank they would run `strict_lora_linear` alike.
 An opt-in grid option (`h3_tp.Grid.lora_gemm`, `make_grid(lora_gemm=...)`, `--lora-gemm` on the
 runners, the rollout's `rlk_h3_install(lora_gemm=...)`); the default `"ieee"` is the contract above.
 With `"fast"`, the four LoRA products whose operands are BF16 values run the grid's base GEMM program
-(`base_gemm.gemm`: BF16 tensor cores, FP32 accumulate, quack on SM100) with FP32 output:
+(`base_gemm.gemm`: BF16 tensor cores, FP32 accumulate, quack on SM100 and SM90) with FP32 output:
 
 | Product | Operands | `"fast"` |
 |---|---|---|

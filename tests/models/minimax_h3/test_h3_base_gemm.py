@@ -2,10 +2,11 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """``h3-base-gemm-v1``: the grid's base GEMMs on quack give the same bytes as the Triton launches.
 
-CPU: the backend choice (``RL_KERNEL_H3_BASE_GEMM``) and quack's layout predicate. GPU (SM100 with
-quack): ``base_gemm.gemm`` / ``projection`` equal ``fixed_fp32_gemm.gemm`` / ``h3_projection.gemm``
-bit for bit at the grid's shapes and at odd ones, for every transpose, a strided unit view and both
-output dtypes; layouts quack cannot take, and a bias, run the Triton launch.
+CPU: the backend choice (``RL_KERNEL_H3_BASE_GEMM``) and quack's layout predicate. GPU (SM100 or
+SM90 with quack): ``base_gemm.gemm`` / ``projection`` equal ``fixed_fp32_gemm.gemm`` /
+``h3_projection.gemm`` bit for bit at the grid's shapes and at odd ones, for every transpose, a
+strided unit view and both output dtypes; layouts quack cannot take, and a bias, run the Triton
+launch.
 """
 
 from __future__ import annotations
@@ -29,8 +30,10 @@ class TestBackendChoice:
     def test_settings(self, monkeypatch):
         monkeypatch.setattr(bg, "_quack_gemm", lambda: object())
         assert bg._resolve("auto", (10, 0)) == "quack"
-        assert bg._resolve("auto", (9, 0)) == "triton"  # not checked on Hopper yet
-        assert bg._resolve("quack", (9, 0)) == "quack"
+        assert bg._resolve("auto", (9, 0)) == "quack"
+        assert bg._resolve("auto", (8, 0)) == "triton"  # not checked on Ampere
+        assert bg._resolve("auto", (12, 0)) == "triton"  # nor on SM120
+        assert bg._resolve("quack", (8, 0)) == "quack"
         assert bg._resolve("triton", (10, 0)) == "triton"
         with pytest.raises(ValueError, match="expected one of"):
             bg._resolve("fast", (10, 0))
@@ -61,7 +64,7 @@ def _quack_or_skip():
     except ImportError:
         pytest.skip("needs quack")
     if torch.cuda.get_device_capability() not in bg.AUTO_CAPABILITIES:
-        pytest.skip("the same-bytes check is pinned on SM100")
+        pytest.skip("the same-bytes check is pinned on SM100 and SM90")
 
 
 def _bits(t):

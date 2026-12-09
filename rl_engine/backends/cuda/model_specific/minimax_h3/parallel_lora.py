@@ -37,9 +37,9 @@ v1 -> v2: the base GEMMs of gate/up, O and down moved to their rows' kernel.
 above): the four LoRA products whose operands are BF16 values (``z = x A^T`` of the column and
 row targets, and ``dy B`` of both, the products that carry the ``K = 5376..14336`` or
 ``N``-sized sums) run the grid's base GEMM program (``base_gemm.gemm``: BF16 tensor cores, FP32
-accumulate, quack on SM100), 5-12x faster than ``ieee`` at the recipe's shapes. The products
-are exact either way; only the order of the FP32 additions inside a tile changes, so the bytes
-differ from ``"ieee"`` (rel. L2 to FP64 ~6e-6 against ~7e-7, both far below a BF16 rounding).
+accumulate, quack on SM100 and SM90), 5-12x faster than ``ieee`` at the recipe's shapes. The
+products are exact either way; only the order of the FP32 additions inside a tile changes, so the
+bytes differ from ``"ieee"`` (rel. L2 to FP64 ~6e-6 against ~7e-7, both far below a BF16 rounding).
 That program is row- and column-invariant and each unit keeps its shape for every ``tp``, so
 every invariance above holds for ``"fast"`` as well: ``Grid(1, 1)`` with ``"fast"`` is the
 canonical run of a ``"fast"`` grid. Products with an FP32 operand (``z B^T``, ``dz A``,
