@@ -36,6 +36,9 @@ which topology cells were actually checked?
 * **Inventory.** The per-tensor inventory derived from the pinned config is checked
   against the shard headers tensor by tensor (name, dtype, shape). Text decoder:
   1,560,322,659,328 bytes, of which routed experts 1,446,456,066,048.
+* **Tokens.** Item 29's text fixture (`tokens-text-2304-416-128.json`): three requests of
+  BOS + 2304/416/128 tokens from the checkpoint's own tokenizer, 2848 scored targets.
+  The 2304-token request exceeds the 2048 DSA top-k, so the sparse selection is exercised.
 * **Reference.** TP1/PP1/CP1/EP1 on one B200, streaming each layer from the node page
   cache (1.47 TB per forward does not fit in 178.4 GiB), two repeats. Multi-node cells
   compare against its file.
@@ -62,39 +65,39 @@ so they are not full-model cells (`sp_with_routed_experts_not_composed`).
 
 | nodes | layout | placement | DP | stages | per-rank GiB (by stage) | mode | code |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2 | `tp1_pp1_cp1_ep1` | contiguous | 1 | 1 | 1471.2 | streamed_reference |  |
+| 2 | `tp1_pp1_cp1_ep1` | contiguous | 1 | 1 | 1470.6 | streamed_reference |  |
 | 2 | `tp8_pp2_cp1_ep1_sp8` | contiguous | 1 | - | - | rejected | sp_with_routed_experts_not_composed |
 | 2 | `tp8_pp1_cp1_ep1_sp8` | round_robin_nodes | 2 | - | - | rejected | sp_with_routed_experts_not_composed |
 | 2 | `tp4_pp2_cp1_ep1_sp4` | round_robin_nodes | 2 | - | - | rejected | sp_with_routed_experts_not_composed |
 | 2 | `tp8_pp2_cp1_ep1_sp8` | node_reversed | 1 | - | - | rejected | sp_with_routed_experts_not_composed |
-| 2 | `tp8_pp1_cp1_ep1` | contiguous | 2 | 1 | 1385.9 | rejected | exceeds_hbm |
-| 2 | `tp8_pp1_cp1_ep1` | round_robin_nodes | 2 | 1 | 1385.9 | rejected | exceeds_hbm |
-| 2 | `tp4_pp1_cp1_ep1` | round_robin_nodes | 4 | 1 | 1398.1 | rejected | exceeds_hbm |
-| 2 | `tp8_pp2_cp1_ep8` | contiguous | 1 | 2 | 113.1, 107.4 | resident |  |
-| 2 | `tp1_pp2_cp1_ep8` | contiguous | 8 | 2 | 154.7, 151.2 | resident |  |
-| 2 | `tp1_pp1_cp2_ep16` | contiguous | 8 | 1 | 203.8 | rejected | exceeds_hbm |
+| 2 | `tp8_pp1_cp1_ep1` | contiguous | 2 | 1 | 1385.6 | rejected | exceeds_hbm |
+| 2 | `tp8_pp1_cp1_ep1` | round_robin_nodes | 2 | 1 | 1385.6 | rejected | exceeds_hbm |
+| 2 | `tp4_pp1_cp1_ep1` | round_robin_nodes | 4 | 1 | 1397.7 | rejected | exceeds_hbm |
+| 2 | `tp8_pp2_cp1_ep8` | contiguous | 1 | 2 | 112.9, 107.1 | resident |  |
+| 2 | `tp1_pp2_cp1_ep8` | contiguous | 8 | 2 | 154.4, 150.6 | resident |  |
+| 2 | `tp1_pp1_cp2_ep16` | contiguous | 8 | 1 | 203.5 | rejected | exceeds_hbm |
 | 2 | `tp2_pp1_cp8_ep1` | contiguous | 1 | 1 | 1417.5 | rejected | exceeds_hbm |
-| 2 | `tp1_pp1_cp8_ep1` | round_robin_nodes | 2 | 1 | 1464.2 | rejected | exceeds_hbm |
-| 2 | `tp1_pp1_cp1_ep16` | contiguous | 16 | 1 | 207.8 | rejected | exceeds_hbm |
-| 2 | `tp2_pp1_cp1_ep16` | contiguous | 8 | 1 | 159.0 | resident |  |
-| 2 | `tp4_pp1_cp2_ep16` | contiguous | 2 | 1 | 132.4 | resident |  |
-| 2 | `tp2_pp2_cp2_ep8` | contiguous | 2 | 2 | 129.3, 123.3 | resident |  |
-| 2 | `tp8_pp2_cp1_ep8` | node_reversed | 1 | 2 | 113.1, 107.4 | resident |  |
-| 2 | `tp2_pp2_cp2_ep8` | shuffled | 2 | 2 | 129.3, 123.3 | resident |  |
-| 2 | `tp2_pp2_cp2_ep8` | round_robin_nodes | 2 | 2 | 129.3, 123.3 | resident |  |
-| 4 | `tp1_pp1_cp1_ep1` | contiguous | 1 | 1 | 1471.2 | streamed_reference |  |
+| 2 | `tp1_pp1_cp8_ep1` | round_robin_nodes | 2 | 1 | 1464.1 | rejected | exceeds_hbm |
+| 2 | `tp1_pp1_cp1_ep16` | contiguous | 16 | 1 | 207.2 | rejected | exceeds_hbm |
+| 2 | `tp2_pp1_cp1_ep16` | contiguous | 8 | 1 | 158.6 | resident |  |
+| 2 | `tp4_pp1_cp2_ep16` | contiguous | 2 | 1 | 132.3 | resident |  |
+| 2 | `tp2_pp2_cp2_ep8` | contiguous | 2 | 2 | 129.2, 123.1 | resident |  |
+| 2 | `tp8_pp2_cp1_ep8` | node_reversed | 1 | 2 | 112.9, 107.1 | resident |  |
+| 2 | `tp2_pp2_cp2_ep8` | shuffled | 2 | 2 | 129.2, 123.1 | resident |  |
+| 2 | `tp2_pp2_cp2_ep8` | round_robin_nodes | 2 | 2 | 129.2, 123.1 | resident |  |
+| 4 | `tp1_pp1_cp1_ep1` | contiguous | 1 | 1 | 1470.6 | streamed_reference |  |
 | 4 | `tp8_pp4_cp1_ep1_sp8` | contiguous | 1 | - | - | rejected | sp_with_routed_experts_not_composed |
 | 4 | `tp8_pp2_cp1_ep1_sp8` | round_robin_nodes | 2 | - | - | rejected | sp_with_routed_experts_not_composed |
 | 4 | `tp4_pp4_cp1_ep1_sp4` | shuffled | 2 | - | - | rejected | sp_with_routed_experts_not_composed |
-| 4 | `tp1_pp1_cp1_ep32` | contiguous | 32 | 1 | 164.0 | resident |  |
-| 4 | `tp2_pp1_cp4_ep32` | contiguous | 4 | 1 | 111.0 | resident |  |
-| 4 | `tp8_pp4_cp1_ep8` | contiguous | 1 | 4 | 63.4, 63.1, 63.1, 57.7 | resident |  |
-| 4 | `tp4_pp2_cp2_ep16` | contiguous | 2 | 2 | 73.9, 69.7 | resident |  |
-| 4 | `tp8_pp2_cp2_ep16` | contiguous | 1 | 2 | 68.0, 63.8 | resident |  |
-| 4 | `tp8_pp1_cp1_ep1` | round_robin_nodes | 4 | 1 | 1385.9 | rejected | exceeds_hbm |
-| 4 | `tp1_pp1_cp8_ep1` | round_robin_nodes | 4 | 1 | 1464.2 | rejected | exceeds_hbm |
-| 4 | `tp8_pp4_cp1_ep8` | node_reversed | 1 | 4 | 63.4, 63.1, 63.1, 57.7 | resident |  |
-| 4 | `tp4_pp2_cp2_ep16` | shuffled | 2 | 2 | 73.9, 69.7 | resident |  |
+| 4 | `tp1_pp1_cp1_ep32` | contiguous | 32 | 1 | 163.4 | resident |  |
+| 4 | `tp2_pp1_cp4_ep32` | contiguous | 4 | 1 | 110.9 | resident |  |
+| 4 | `tp8_pp4_cp1_ep8` | contiguous | 1 | 4 | 63.2, 62.8, 62.8, 57.4 | resident |  |
+| 4 | `tp4_pp2_cp2_ep16` | contiguous | 2 | 2 | 73.8, 69.6 | resident |  |
+| 4 | `tp8_pp2_cp2_ep16` | contiguous | 1 | 2 | 67.9, 63.6 | resident |  |
+| 4 | `tp8_pp1_cp1_ep1` | round_robin_nodes | 4 | 1 | 1385.6 | rejected | exceeds_hbm |
+| 4 | `tp1_pp1_cp8_ep1` | round_robin_nodes | 4 | 1 | 1464.1 | rejected | exceeds_hbm |
+| 4 | `tp8_pp4_cp1_ep8` | node_reversed | 1 | 4 | 63.2, 62.8, 62.8, 57.4 | resident |  |
+| 4 | `tp4_pp2_cp2_ep16` | shuffled | 2 | 2 | 73.8, 69.6 | resident |  |
 
 ## Per-layer cells (H100: a node that cannot hold the checkpoint)
 
@@ -136,8 +139,10 @@ SiTU-GLU, so it is not a K3.1 expert kernel.
 
 ## Open items
 
-* Semantics anchor: the TP1 reference is compared with item 29's full93 logp on the
-  same tokens (different kernels, so a distance, not bits).
+* Semantics anchor: the TP1 reference is compared with item 29's full93 train logp on the
+  same tokens (S0_train, 2848 rows). Item 29 runs its own op stack (det-GEMM midpoint
+  K-tree, fixed-tree indexer, `k31_chain.run_layer`), so this is a distance, not bits;
+  the bitwise claims of item 38 are layout invariance of one chain.
 * #956's contract defaults `q_a`/`kv_a` eps to the config `rms_norm_eps` (1e-5); item
   27 uses the `KimiRMSNorm` default 1e-6. The SM90 path passes 1e-6 explicitly.
 * Post-update adapter sync uses #991's native Miles launcher unchanged, on 4 B200

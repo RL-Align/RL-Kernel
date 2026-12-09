@@ -467,3 +467,22 @@ def test_layer_cell_replays_layer0_deterministically(monkeypatch) -> None:
     assert a.selected_logp is None and a.records
     with pytest.raises(mm.MeshError):
         mm.run_layer_cell(mesh, dump, head=True)
+
+
+def test_item29_token_fixture_json(tmp_path) -> None:
+    import json
+
+    reqs = [[163584, 5, 6, 7], [163584, 9, 10]]
+    path = tmp_path / "tokens.json"
+    path.write_text(json.dumps({"tokenizer": {}, "sources": [], "lengths": [3, 2],
+                                "requests": reqs}))  # fmt: skip
+    fm.configure(tokens=str(path))
+    try:
+        t = fm._tokens((3, 2), 0)
+        assert t["input_ids"].tolist() == [163584, 5, 6, 163584, 9]
+        assert t["targets"].tolist() == [5, 6, 7, 9, 10]
+        with pytest.raises(cb.CheckpointBankError):
+            fm._tokens((4, 1), 0)
+    finally:
+        fm.configure(tokens="")
+    assert mm.fixture_spec(fmc.FIXTURE)["seqlens"] == (2304, 416, 128)

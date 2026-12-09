@@ -8,8 +8,9 @@ holds the rank's checkpoint slices (``CheckpointWeightBank``) and its routed
 experts for the current cell, and is dropped when the next cell needs a
 different slice of the model (other TP rank/size, stage or EP range).
 
-Tokens: a fixture file (``configure(tokens=...)``) with packed ``input_ids``,
-``targets`` and ``cu_seqlens``, or, without one, seeded ids below the special-token
+Tokens: a fixture file (``configure(tokens=...)``): item 29's text fixture JSON
+(``requests`` of BOS + token ids, 2304/416/128 tokens) or a ``.pt`` with packed
+``input_ids``, ``targets`` and ``cu_seqlens``, or, without one, seeded ids below the special-token
 range. Both are recorded by SHA-256 in the ledger.
 
 Real-model semantics. On the released weights the chain follows the item 27
@@ -159,9 +160,30 @@ def current_ledger() -> dict[str, Any] | None:
     return None if _STATE is None else _STATE.ledger()
 
 
+def _item29_tokens(path: str) -> dict[str, Any]:
+    """Item 29's text fixture JSON: per request BOS + tokens (inputs ids[:-1], targets ids[1:])."""
+
+    import json
+
+    with open(path) as f:
+        data = json.load(f)
+    ids, tgt, cu = [], [], [0]
+    for req, n in zip(data["requests"], data["lengths"], strict=True):
+        seq = torch.tensor(req, dtype=torch.long)
+        if seq.numel() != n + 1:
+            raise CheckpointBankError("token_fixture_layout", f"request of {seq.numel()} != {n}+1")
+        ids.append(seq[:-1])
+        tgt.append(seq[1:])
+        cu.append(cu[-1] + n)
+    return {"input_ids": torch.cat(ids), "targets": torch.cat(tgt), "cu_seqlens": cu}
+
+
 def _tokens(seqlens: tuple[int, ...], base_seed: int) -> dict[str, torch.Tensor]:
     if CONFIG.tokens:
-        data = torch.load(CONFIG.tokens, weights_only=True)
+        if CONFIG.tokens.endswith(".json"):
+            data = _item29_tokens(CONFIG.tokens)
+        else:
+            data = torch.load(CONFIG.tokens, weights_only=True)
         cu = [0]
         for n in seqlens:
             cu.append(cu[-1] + n)

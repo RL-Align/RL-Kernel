@@ -250,7 +250,8 @@ FIXTURES: dict[str, dict[str, Any]] = {
     "k31_13layer_attnres_boundary": {"num_layers": 13, "seqlens": (2560, 512)},
     # Unit-test fixture on the reduced geometry.
     # Item 38: the released 93-layer text decoder (weights from the checkpoint).
-    "k31_full93": {"num_layers": 93, "seqlens": (2560, 512)},
+    # Item 38: item 29's text fixture (3 requests; 2304 > the 2048 DSA top-k).
+    "k31_full93": {"num_layers": 93, "seqlens": (2304, 416, 128)},
     "reduced_4layer": {"num_layers": 4, "seqlens": (96, 32), "reduced": True},
     "reduced_13layer": {"num_layers": 13, "seqlens": (96, 32), "reduced": True},
 }

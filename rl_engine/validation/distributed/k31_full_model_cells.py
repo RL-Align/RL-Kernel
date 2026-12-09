@@ -49,7 +49,7 @@ RESERVE_GIB = 6.0
 #: Routed experts are dequantized to BF16 for this many local experts at a time.
 DEQUANT_CHUNK_EXPERTS = 64
 #: Strict full-model fixture: the item 31 packed sequences (DSA sees > 2048 keys).
-FIXTURE_SEQLENS = (2560, 512)
+FIXTURE_SEQLENS = (2304, 416, 128)  # item 29's text fixture
 
 ITEM38_CODES = {
     "sp_with_routed_experts_not_composed": (
