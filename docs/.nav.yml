@@ -41,6 +41,7 @@ nav:
       - operators/compressor.md
       - operators/dsv4-router.md
       - operators/moe-softmax-router.md
+      - operators/moe-route-replay.md
       - operators/dsv4-mhc.md
       - operators/dsv4-model.md
       - operators/dsv4-logprob.md
