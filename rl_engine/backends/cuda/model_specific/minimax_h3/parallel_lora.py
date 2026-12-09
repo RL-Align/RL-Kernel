@@ -126,6 +126,37 @@ def _units_low_rank_in(x: torch.Tensor, a: torch.Tensor, tp: int, gemm: str) -> 
     return par.unit_sum([[part] for part in parts])
 
 
+def _low_rank_grad(grad: torch.Tensor, b: torch.Tensor, gemm: str) -> torch.Tensor:
+    """``dz = dY B`` (FP32, before the scale) for ``dY (T, N)`` and ``B (N, r)``: bitwise
+    ``_bf16_product(grad, b, gemm)``. ``ieee``: from an FP32 copy of ``B`` on the narrow tiles
+    (an ``r``-wide output over a long ``N`` chain, like ``x A^T``)."""
+
+    if gemm == "fast" and grad.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
+        return bg.gemm(grad, b, out_dtype=F32)
+    return g.gemm_f32(grad, b.float(), config=g.narrow_fp32_config(grad.shape[0]))
+
+
+def _column_low_rank_grad(
+    grads: Sequence[torch.Tensor], bs: Sequence[torch.Tensor], local: int, gemm: str
+) -> torch.Tensor:
+    """One A's column ``dz`` (before the all-reduce and the scale): bitwise
+    ``unit_sum(column_dx_pieces(grads, bs, local, _bf16_product))``, each ``B`` widened once."""
+
+    if gemm == "fast" and all(t.dtype == torch.bfloat16 for t in (*grads, *bs)):
+        product = functools.partial(_bf16_product, gemm=gemm)
+        return par.unit_sum(par.column_dx_pieces(grads, bs, local, product))
+    config = g.narrow_fp32_config(grads[0].shape[0])
+    product = functools.partial(g.gemm_f32, config=config)
+    return par.unit_sum(par.column_dx_pieces(grads, [b.float() for b in bs], local, product))
+
+
+def _lora_da(rows_dz: torch.Tensor, rows_x: torch.Tensor) -> torch.Tensor:
+    """``dA = dz^T x`` (FP32, ``r`` rows): bitwise ``gemm_f32(rows_dz, rows_x, a_t=True)`` on
+    tiles for a short, wide output."""
+
+    return g.gemm_f32(rows_dz, rows_x, a_t=True, config=g.SHORT_FP32)
+
+
 def _low_rank_out(z: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``z B^T`` in FP32 ``ieee`` for ``z (T, r)`` and ``B (N, r)``: bitwise
     ``gemm_f32(z, b, b_t=True)``.
@@ -211,10 +242,9 @@ class _ColumnParallelLoRA(torch.autograd.Function):
 
         # dz per A: the same units over the weights that A serves, then one all-reduce for all
         dz_parts, w_index = [], 0
-        dz_product = functools.partial(_bf16_product, gemm=ctx.gemm)
         for _, bs in groups:
             served = grads[w_index : w_index + len(bs)]
-            dz_parts.append(par.unit_sum(par.column_dx_pieces(served, bs, local, dz_product)))
+            dz_parts.append(_column_low_rank_grad(served, bs, local, ctx.gemm))
             w_index += len(bs)
         dz_all = torch.cat(dz_parts, dim=1)
         if tp > 1:
@@ -252,7 +282,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
             # dA of every A in one GEMM (dz_all^T x): each element sums the tokens in ascending
             # order as one call per A does; x's rows widened once (faster than in the kernel)
             rows_dz_all = par._cp_rows(dz_all, cp_shard, cp_group)
-            da_all = g.gemm_f32(rows_dz_all, rows_x.float(), a_t=True)  # (sum r, K)
+            da_all = _lora_da(rows_dz_all, rows_x.float())  # (sum r, K)
             das = da_all.split(widths, dim=0)
         if any(need_b):
             rows_z = par._cp_rows(z_all, cp_shard, cp_group).split(widths, dim=1)
@@ -374,7 +404,7 @@ class _RowParallelLoRA(torch.autograd.Function):
         if scatter:
             grad = collective.all_gather(grad.contiguous())
         grad = grad.contiguous()
-        dz = _bf16_product(grad, b, gemm) * scale  # (T, r): reduction over N, not sharded
+        dz = _low_rank_grad(grad, b, gemm) * scale  # (T, r): reduction over N, not sharded
         dx = (
             par.scaled_add_cast(
                 bg.gemm(grad, w, out_dtype=F32), g.gemm_f32(dz, a.float()), 1.0, x.dtype
@@ -387,7 +417,7 @@ class _RowParallelLoRA(torch.autograd.Function):
         rows_x = par._cp_rows(x, cp_shard, cp_group) if need_w or need_a else None
         dw = bg.gemm(rows_g, rows_x, a_t=True) if need_w else None
         da = (
-            g.gemm_f32(par._cp_rows(dz, cp_shard, cp_group), rows_x.float(), a_t=True).to(a.dtype)
+            _lora_da(par._cp_rows(dz, cp_shard, cp_group), rows_x.float()).to(a.dtype)
             if need_a
             else None
         )

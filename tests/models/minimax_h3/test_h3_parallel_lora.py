@@ -71,7 +71,7 @@ def test_narrow_fp32_tiles_by_rows():
         for m in (1, 1024, 1025, 8192, 8193, 10**6)
     ]
     assert tiles == [(16, 2), (16, 2), (32, 4), (32, 4), (32, 2), (32, 2)]
-    for _, config in g.NARROW_FP32:  # what keeps the padded K steps of CONFIG_FP32
+    for config in [c for _, c in g.NARROW_FP32] + [g.SHORT_FP32]:  # CONFIG_FP32's padded K steps
         assert config["BLOCK_K"] == g.CONFIG_FP32["BLOCK_K"]
 
 
@@ -171,6 +171,37 @@ class TestOneGPU:
             )
             got = pl._units_low_rank_in(x, a, tp, gemm)
             assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (rows, k)
+
+    @pytest.mark.parametrize("gemm", ["ieee", "fast"])
+    @pytest.mark.parametrize("rows", [137, 1500, 9000])
+    def test_backward_low_rank_products_are_the_default_ones(self, gemm, rows):
+        """``dz`` (row and column, every TP unit count) and ``dA`` on their tiles equal the
+        products they replace bit for bit, for BF16 and FP32 adapters."""
+
+        import functools
+
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(rows)
+        for dtype in (torch.bfloat16, torch.float32):
+            grad = torch.randn(rows, 1344, generator=gen).bfloat16().cuda()
+            b = (torch.randn(1344, 64, generator=gen) * 0.02).to(dtype).cuda()
+            want = pl._bf16_product(grad, b, gemm)
+            got = pl._low_rank_grad(grad, b, gemm)
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32)), dtype
+            grads = [grad, torch.randn(rows, 672, generator=gen).bfloat16().cuda()]
+            bs = [b, (torch.randn(672, 64, generator=gen) * 0.02).to(dtype).cuda()]
+            for local in (1, 2, 4, 8):
+                product = functools.partial(pl._bf16_product, gemm=gemm)
+                want = par.unit_sum(par.column_dx_pieces(grads, bs, local, product))
+                got = pl._column_low_rank_grad(grads, bs, local, gemm)
+                assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (dtype, local)
+        dz = torch.randn(rows, 192, generator=gen).cuda()
+        x = torch.randn(rows, 1000, generator=gen).bfloat16().cuda().float()
+        want = g.gemm_f32(dz, x, a_t=True)
+        got = pl._lora_da(dz, x)
+        assert got.shape == (192, 1000)
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
 
     def test_bf16_adapters_round_their_gradients_once(self):
         """With BF16 A / B (the recipe's) the gradients are the FP32 ones rounded to BF16."""

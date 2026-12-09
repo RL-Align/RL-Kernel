@@ -51,6 +51,8 @@ NARROW_FP32 = (
     (8192, dict(BLOCK_M=32, BLOCK_N=64, BLOCK_K=32, num_warps=4, num_stages=3)),
     (None, dict(BLOCK_M=32, BLOCK_N=64, BLOCK_K=32, num_warps=2, num_stages=3)),
 )
+# The same for an output of few rows and many columns (a LoRA dA: r rows, K columns).
+SHORT_FP32 = dict(BLOCK_M=32, BLOCK_N=32, BLOCK_K=32, num_warps=2, num_stages=3)
 
 if HAS_TRITON:
 
