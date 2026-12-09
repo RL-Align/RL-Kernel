@@ -21,16 +21,18 @@ from __future__ import annotations
 import triton
 import triton.language as tl
 
-MAX_LEVELS = tl.constexpr(20)  # blocks of up to 2**20 lanes
+# Both helpers unroll at most 20 levels: blocks of up to 2**20 lanes. The bound is a literal in each
+# loop, not a module-level ``tl.constexpr``: Triton re-checks every global a kernel reads on each
+# launch, and comparing two ``constexpr`` objects there costs about 1 us of host time per launch.
 
 
 @triton.jit
 def pair_tree_sum(x):
     """Sum of a 1-D power-of-two block in the adjacent-pair order (a scalar)."""
-    for _ in tl.static_range(MAX_LEVELS):
+    for _ in tl.static_range(20):
         if x.shape[0] > 1:  # the block size is a compile-time constant: resolved statically
             x = tl.sum(tl.reshape(x, (x.shape[0] // 2, 2)), axis=1)
-    tl.static_assert(x.shape[0] == 1, "pair_tree_sum: more than 2**MAX_LEVELS lanes")
+    tl.static_assert(x.shape[0] == 1, "pair_tree_sum: more than 2**20 lanes")
     return tl.sum(x, axis=0)  # one lane left
 
 
@@ -38,8 +40,8 @@ def pair_tree_sum(x):
 def pair_tree_sum_rows(x):
     """Row sums of an ``(M, N)`` block (``N`` a power of two), each row in the adjacent-pair
     order: ``(M,)``."""
-    for _ in tl.static_range(MAX_LEVELS):
+    for _ in tl.static_range(20):
         if x.shape[1] > 1:
             x = tl.sum(tl.reshape(x, (x.shape[0], x.shape[1] // 2, 2)), axis=2)
-    tl.static_assert(x.shape[1] == 1, "pair_tree_sum_rows: more than 2**MAX_LEVELS lanes")
+    tl.static_assert(x.shape[1] == 1, "pair_tree_sum_rows: more than 2**20 lanes")
     return tl.sum(x, axis=1)  # one lane left per row

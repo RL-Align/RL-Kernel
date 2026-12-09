@@ -79,3 +79,37 @@ def test_pair_tree_sum_rows_is_the_adjacent_pair_order(n, m, num_warps):
     out = torch.empty(rows, device="cuda")
     _sum_rows[(triton.cdiv(rows, m),)](x, out, rows, n, M=m, BLOCK=block, num_warps=num_warps)
     assert torch.equal(out, _reference(x, block))
+
+
+_KERNEL_MODULES = (
+    "rl_engine.backends.shared.triton.norm.rmsnorm",
+    "rl_engine.backends.shared.triton.loss.grpo_loss",
+    "rl_engine.backends.shared.triton.loss.ratio_kl",
+    "rl_engine.backends.shared.triton.logprob.batch_invariant_logp",
+    "rl_engine.backends.shared.triton.logprob.linear_logp",
+    "rl_engine.backends.shared.triton.logprob.vocab_parallel_logp",
+)
+
+
+@pytest.mark.parametrize("module", _KERNEL_MODULES)
+def test_pair_tree_kernels_read_no_global_constexpr(module):
+    """Triton re-checks every global a kernel reads on each launch, and comparing two
+    ``tl.constexpr`` objects there costs about 1 us of host time per launch. The helpers keep
+    their bound as a literal, so no kernel that calls them records one. No GPU needed."""
+    import importlib
+
+    from triton.runtime.jit import JITFunction
+
+    mod = importlib.import_module(module)
+    kernels = [
+        k for k in vars(mod).values() if isinstance(k, JITFunction) and k.__module__ == module
+    ]
+    assert kernels, f"no Triton kernel in {module}"
+    for kernel in [*kernels, _sum_1d, _sum_rows]:
+        kernel.cache_key  # noqa: B018 - computes used_global_vals
+        found = [
+            name
+            for (name, _), (val, _) in kernel.used_global_vals.items()
+            if isinstance(val, tl.constexpr)
+        ]
+        assert not found, f"{kernel.fn.__name__} reads global constexpr {found} on every launch"
