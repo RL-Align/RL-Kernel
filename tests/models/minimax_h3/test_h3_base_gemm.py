@@ -21,8 +21,10 @@ from rl_engine.backends.shared.triton.gemm import h3_projection as g
 @pytest.fixture(autouse=True)
 def _fresh_choice():
     bg._resolve.cache_clear()
+    bg._capability.cache_clear()
     yield
     bg._resolve.cache_clear()
+    bg._capability.cache_clear()
 
 
 class TestBackendChoice:
@@ -43,6 +45,25 @@ class TestBackendChoice:
         assert bg._resolve("auto", (10, 0)) == "triton"
         with pytest.raises(RuntimeError, match="quack is not importable"):
             bg._resolve("quack", (10, 0))
+
+    def test_the_capability_is_queried_once_per_device(self, monkeypatch):
+        queried = []
+
+        def capability(index):
+            queried.append(index)
+            return (10, 0) if index == 0 else (9, 0)
+
+        monkeypatch.setattr(bg.torch.cuda, "get_device_capability", capability)
+        monkeypatch.setattr(bg.torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(bg, "_quack_gemm", lambda: object())
+        monkeypatch.setenv(bg.ENV, "auto")
+        for device in (None, 0, "cuda", "cuda:0", torch.device("cuda", 0)) * 3:
+            assert bg.backend(device) == "quack"
+        assert bg.backend(1) == bg.backend("cuda:1") == "triton"  # auto: not checked on SM90
+        assert queried == [0, 1]
+        monkeypatch.setenv(bg.ENV, "triton")  # the setting is still read on every call
+        assert bg.backend(0) == "triton"
+        assert queried == [0, 1]
 
     def test_tma_layout(self):
         x = torch.zeros(16, 32, dtype=torch.bfloat16)
@@ -126,6 +147,24 @@ def test_what_quack_cannot_take_runs_triton(monkeypatch):
     assert torch.equal(bg.projection(a, w, b_t=True, bias=bias), g.gemm(a, w, b_t=True, bias=bias))
     x32 = a.float()
     assert torch.equal(bg.projection(x32, w.float(), b_t=True), g.gemm(x32, w.float(), b_t=True))
+
+
+def test_quack_on_a_device_that_is_not_current_gives_its_bytes(monkeypatch):
+    _quack_or_skip()
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs 2 GPUs")
+    if torch.cuda.get_device_capability(1) not in bg.AUTO_CAPABILITIES:
+        pytest.skip("the same-bytes check is pinned on SM100")
+    monkeypatch.setenv(bg.ENV, "quack")
+    gen = torch.Generator(device="cuda:1").manual_seed(2)
+    a = torch.randn(333, 1792, generator=gen, device="cuda:1").bfloat16()
+    w = torch.randn(64, 1792, generator=gen, device="cuda:1").bfloat16()
+    with torch.cuda.device(0):  # the current device is another one
+        got = bg.gemm(a, w, b_t=True, out_dtype=torch.float32)
+        assert torch.cuda.current_device() == 0
+    with torch.cuda.device(1):
+        want = fx.gemm(a, w, b_t=True, out_dtype=torch.float32)
+    assert got.device == a.device and torch.equal(_bits(got), _bits(want))
 
 
 def test_triton_setting_never_runs_quack(monkeypatch):

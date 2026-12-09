@@ -62,11 +62,27 @@ def _resolve(choice: str, capability: tuple[int, int]) -> str:
     return "quack"
 
 
-def backend(device: torch.device | None = None) -> str:
+@functools.lru_cache(maxsize=None)
+def _capability(index: int) -> tuple[int, int]:
+    """Device ``index``'s compute capability (a device property: it never changes)."""
+
+    major, minor = torch.cuda.get_device_capability(index)
+    return major, minor
+
+
+def _backend_at(index: int) -> str:
+    """``backend`` of CUDA device ``index``, without a device-properties query per call."""
+
+    return _resolve(os.environ.get(ENV, "auto"), _capability(index))
+
+
+def backend(device: torch.device | int | str | None = None) -> str:
     """``quack`` or ``triton`` for ``device`` (default: the current CUDA device)."""
 
-    capability = torch.cuda.get_device_capability(device)
-    return _resolve(os.environ.get(ENV, "auto"), tuple(capability))
+    index = device if isinstance(device, int) else None
+    if device is not None and index is None:
+        index = torch.device(device).index
+    return _backend_at(torch.cuda.current_device() if index is None else index)
 
 
 def _tma_layout(t: torch.Tensor) -> bool:
@@ -88,7 +104,7 @@ def _quack_applies(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> 
         and b.shape[1] > 0
         and _tma_layout(a)
         and _tma_layout(b)
-        and backend(a.device) == "quack"
+        and _backend_at(a.device.index) == "quack"
     )
 
 
@@ -97,7 +113,10 @@ def _run(a, b, out_dtype, a_t, b_t, fallback, **extra):
         a2, b2 = (a.t() if a_t else a), (b.t() if b_t else b)
         out = out_dtype or (torch.bfloat16 if a.dtype == torch.bfloat16 else a.dtype)
         if a2.shape[1:] == b2.shape[:1] and _quack_applies(a2, b2, out):
-            with torch.cuda.device(a.device):
+            index = a.device.index
+            if index == torch.cuda.current_device():  # the common case: no device switch
+                return _quack_gemm()(a2, b2, out_dtype=out, tuned=False, split_k=1)
+            with torch.cuda.device(index):
                 return _quack_gemm()(a2, b2, out_dtype=out, tuned=False, split_k=1)
     return fallback(a, b, out_dtype=out_dtype, a_t=a_t, b_t=b_t, **extra)
 
