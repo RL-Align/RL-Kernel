@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""RFC #1015 rows 34, 35 on CPU: exact data movement, tree order, TP plumbing.
+"""RFC #1015 rows 34-36 on CPU: exact data movement, tree order, TP/EP plumbing.
 
-Bitwise TP1/2/4/8 invariance of the strict block is a GPU claim (Triton
+Bitwise TP1/2/4/8 and EP invariance of the strict block is a GPU claim (Triton
 GEMM/attention/RMSNorm); it is gated by ``benchmarks/distributed/vidu_s3_ws2_matrix.py`` on
 the cluster. Here the eager CPU fallbacks stand in for those kernels, so the
 block-level checks compare with a tolerance while every collective is checked
@@ -296,6 +296,14 @@ def _worker(rank: int, world: int, port: int, failures) -> None:
         )
         assert torch.equal(cached.video, out.video) and cached.refs is None
 
+        # EP over the same group: moe_ep on local tokens vs moe_tp on TP1
+        ep = tp_block.EPGroup(world, rank, dist.group.WORLD)
+        ew = tp_block.shard_block_weights(cfg, w, layer, par.SINGLE, ep)
+        xin = torch.randn(sizes.video, cfg.hidden_size).to(torch.bfloat16)
+        ref_moe, ref_r = tp_block.moe_tp(cfg, ref_w, xin, sizes.video, par.SINGLE)
+        got_moe, got_r = tp_block.moe_ep(cfg, ew, par.split_sequence(xin, tp), ep)
+        assert torch.equal(got_r.indices, par.split_sequence(ref_r.indices, tp))
+        torch.testing.assert_close(got_moe, par.split_sequence(ref_moe, tp), atol=1e-2, rtol=1e-2)
     except Exception as exc:  # pragma: no cover - reported by the parent
         failures.put(f"rank {rank}: {type(exc).__name__}: {exc}")
         raise

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Strict TP Vidu S3 Pro Avatar block (RFC #1015 rows 34, 35).
+"""Strict TP/EP Vidu S3 Pro Avatar block (RFC #1015 rows 34-36).
 
 The same function runs at TP 1, 2, 4 and 8 and returns the same bits. The
 layout follows the released ``MoEBlock.avatar`` under TP:
@@ -14,7 +14,7 @@ layout follows the released ``MoEBlock.avatar`` under TP:
   ``linear_fc2`` are row-parallel and reduce-scattered;
 * MoE: gathered tokens, column-parallel router ``proj``, row-parallel router
   ``gate`` with a canonical FP32 all-reduce (row 35), experts sliced along the
-  expert hidden axis (released layout).
+  expert hidden axis (released layout) or owned whole by EP ranks (row 36).
 
 Where the released code sums with NCCL, this block uses the canonical 8-unit
 tree from :mod:`.parallel`. Elementwise steps (AdaLN products, RoPE, GELU,
@@ -31,10 +31,13 @@ how far the strict block sits from the golden block.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor
 
@@ -51,15 +54,34 @@ Weights = Mapping[str, Tensor]
 # ----------------------------------------------------------------------------- weights
 
 
+@dataclass(frozen=True)
+class EPGroup:
+    """Expert-parallel group: rank ``rank`` of ``size`` owns a contiguous block of experts."""
+
+    size: int = 1
+    rank: int = 0
+    group: dist.ProcessGroup | None = None
+
+    def owner(self, experts: Tensor, num_experts: int) -> Tensor:
+        if num_experts % self.size:
+            raise ValueError(f"{num_experts} experts not divisible by EP {self.size}")
+        return experts // (num_experts // self.size)
+
+    def owned(self, num_experts: int) -> slice:
+        per = num_experts // self.size
+        return slice(self.rank * per, (self.rank + 1) * per)
+
+
 def shard_block_weights(
-    cfg: ViduS3Config, w: Weights, layer: int, tp: TPGroup
+    cfg: ViduS3Config, w: Weights, layer: int, tp: TPGroup, ep: EPGroup | None = None
 ) -> dict[str, Tensor]:
     """This rank's slices, GEMM weights pre-transposed to ``[K, N]``.
 
     Column-parallel weights keep the rows of the local heads / hidden units,
     row-parallel weights the matching input columns; both are contiguous
     blocks of :data:`~.parallel.UNITS`-aligned units, the layout the released
-    TP4 export stores.
+    TP4 export stores. With ``ep`` the router stays whole and the rank keeps
+    the full hidden of its owned experts only.
     """
     del layer
     hd = cfg.hidden_size
@@ -77,7 +99,15 @@ def shard_block_weights(
         return slice(tp.rank * per, (tp.rank + 1) * per)
 
     for name, value in w.items():
-        if name.endswith("_qkv.weight"):
+        if ep is not None and name.startswith("x_mlp.router."):
+            out[name] = (
+                value
+                if name.endswith("expert_bias")
+                else t(value.float() if "gate" in name else value)
+            )
+        elif ep is not None and name.startswith("x_mlp.experts."):
+            out[name] = value[ep.owned(cfg.num_experts)].contiguous()
+        elif name.endswith("_qkv.weight"):
             out[name] = t(value[qkv_rows])
         elif name.endswith(("a_proj.weight", "c_proj.weight")):
             out[name] = t(value[:, k_heads])
@@ -212,6 +242,61 @@ def moe_tp(
     return ops.combine(values, weights), routing
 
 
+def _exchange(
+    x: Tensor, send_counts: Sequence[int], recv_counts: Sequence[int], ep: EPGroup
+) -> Tensor:
+    row = math.prod(x.shape[1:])
+    flat = x.contiguous().view(-1)
+    out = flat.new_empty((sum(recv_counts) * row,))
+    dist.all_to_all_single(
+        out,
+        flat,
+        output_split_sizes=[c * row for c in recv_counts],
+        input_split_sizes=[c * row for c in send_counts],
+        group=ep.group,
+    )
+    return out.view(-1, *x.shape[1:]) if x.dim() > 1 else out
+
+
+def moe_ep(
+    cfg: ViduS3Config, w: Weights, x_local: Tensor, ep: EPGroup
+) -> tuple[Tensor, ops.Routing]:
+    """EP MoE on this rank's tokens; ``w`` holds the full router and the owned experts.
+
+    ``w["x_mlp.experts.linear_fc1.weight"]`` / ``fc2`` may be either the full
+    ``[E, ...]`` tensors or just the owned block ``[E/ep, ...]``. Routes go to
+    their owner sorted by owner (stable), come back in the same order, and are
+    combined on the home rank in top-k slot order.
+    """
+    k, e = cfg.top_k, cfg.num_experts
+    routing = route(cfg, w, x_local, par.SINGLE)
+    experts = routing.indices.reshape(-1)
+    rows = x_local.repeat_interleave(k, dim=0)
+    fc1 = w["x_mlp.experts.linear_fc1.weight"]
+    fc2 = w["x_mlp.experts.linear_fc2.weight"]
+    owned = ep.owned(e)
+    base = owned.start if fc1.shape[0] != e else 0
+    if ep.size == 1:
+        values = expert_partials(rows, experts - base, fc1, fc2, par.SINGLE, cfg.expert_hidden_size)
+    else:
+        dest = ep.owner(experts, e)
+        order = torch.sort(dest, stable=True).indices
+        send_counts = torch.bincount(dest, minlength=ep.size)
+        recv_counts = torch.empty_like(send_counts)
+        dist.all_to_all_single(recv_counts, send_counts, group=ep.group)
+        sc, rc = send_counts.tolist(), recv_counts.tolist()
+        got_rows = _exchange(rows[order], sc, rc, ep)
+        got_experts = _exchange(experts[order], sc, rc, ep)
+        done = expert_partials(
+            got_rows, got_experts - base, fc1, fc2, par.SINGLE, cfg.expert_hidden_size
+        )
+        back = _exchange(done, rc, sc, ep)
+        values = torch.empty_like(back)
+        values[order] = back
+    out = values.to(x_local.dtype).view(x_local.shape[0], k, -1)
+    return ops.combine(out, routing.weights), routing
+
+
 # ----------------------------------------------------------------------------- block
 
 
@@ -228,10 +313,10 @@ class StrictAvatarOutput(NamedTuple):
     caption: Tensor | None
     current: tuple[Tensor, Tensor, Tensor, Tensor]  # raw_k, v, raw_ak, av: all tokens, local heads
     caption_kv: tuple[Tensor, Tensor] | None  # local heads
-    routing: ops.Routing | None  # video tokens, all of them
+    routing: ops.Routing | None  # video tokens (TP: all, EP: local)
     refs: Tensor | None = None  # local reference tokens
     reference_kv: tuple[Tensor, Tensor] | None = None  # roped K, V: all ref tokens, local heads
-    ref_routing: ops.Routing | None = None  # reference tokens, all of them
+    ref_routing: ops.Routing | None = None  # reference tokens (TP: all, EP: local)
 
 
 def pro_avatar_block_tp(
@@ -249,6 +334,7 @@ def pro_avatar_block_tp(
     tp: TPGroup,
     *,
     caption_kv: tuple[Tensor, Tensor] | None = None,
+    ep: EPGroup | None = None,
     refs: Tensor | None = None,
     reference_kv: tuple[Tensor, Tensor] | None = None,
 ) -> StrictAvatarOutput:
@@ -259,7 +345,10 @@ def pro_avatar_block_tp(
     this rank's slice of ``sizes.refs``) follow the released path: step-0
     modulation, ``x_qkv``, per-reference attention over every reference key,
     ``x_proj`` and the video FFN; their roped K/V join the video keys after
-    the history.
+    the history. With ``ep`` the MoE
+    FFN runs expert-parallel on this rank's tokens instead of on TP-sliced
+    experts (``w`` sharded with the same ``ep``), and ``routing`` then covers
+    the local tokens only.
     """
     if not (cfg.is_pro and cfg.is_avatar):
         raise ValueError("pro_avatar_block_tp needs an Avatar-Pro config")
@@ -354,7 +443,9 @@ def pro_avatar_block_tp(
         if not cfg.is_moe_layer(layer):
             fc1, fc2 = w["x_mlp.linear_fc1.weight"], w["x_mlp.linear_fc2.weight"]
             return dense_ffn(x_local, fc1, fc2, total, tp), None
-        return moe_tp(cfg, w, x_local, total, tp)
+        if ep is None:
+            return moe_tp(cfg, w, x_local, total, tp)
+        return moe_ep(cfg, w, x_local, ep)
 
     ref_routing = None
     if ref_x is not None:

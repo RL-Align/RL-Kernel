@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Strict tensor/sequence parallel primitives for Vidu S3 (RFC #1015 rows 34, 35).
+"""Strict tensor/sequence parallel primitives for Vidu S3 (RFC #1015 rows 34-36).
 
 The released ``engine/transformer/parallel.py`` shards tokens across TP ranks
 (``sequence_counts``: lower ranks take the remainder), gathers them before the
@@ -34,11 +34,27 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _row_dot_kernel(A, B, OUT, H: tl.constexpr, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK)
+        mask = offs < H
+        a = tl.load(A + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(B + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(OUT + row, tl.sum(a * b, axis=0))
+
+except ImportError:  # pragma: no cover - CPU-only installs
+    triton = None
 
 UNITS = 8
 SUPPORTED_TP = (1, 2, 4, 8)
@@ -76,6 +92,19 @@ class TPGroup:
 SINGLE = TPGroup()
 
 
+class RankGroup(Protocol):
+    """Anything with ``size``/``rank``/``group``: a :class:`TPGroup` or an EP group."""
+
+    @property
+    def size(self) -> int: ...
+
+    @property
+    def rank(self) -> int: ...
+
+    @property
+    def group(self) -> dist.ProcessGroup | None: ...
+
+
 # ----------------------------------------------------------------------------- token layout
 
 
@@ -95,7 +124,7 @@ def sequence_offsets(counts: Sequence[int]) -> list[int]:
     return out
 
 
-def split_sequence(x: Tensor, tp: TPGroup) -> Tensor:
+def split_sequence(x: Tensor, tp: RankGroup) -> Tensor:
     """This rank's token slice of a full ``[T, ...]`` tensor."""
     counts = sequence_counts(x.shape[0], tp.size)
     start = sequence_offsets(counts)[tp.rank]
@@ -112,7 +141,7 @@ def head_slice(heads: int, tp: TPGroup) -> slice:
 # ----------------------------------------------------------------------------- byte movement
 
 
-def _all_gather_padded(x: Tensor, counts: Sequence[int], tp: TPGroup) -> list[Tensor]:
+def _all_gather_padded(x: Tensor, counts: Sequence[int], tp: RankGroup) -> list[Tensor]:
     """Each rank's ``[counts[r], ...]`` slice, exactly as that rank holds it."""
     width = max(counts) if counts else 0
     pad = x.new_zeros((width, *x.shape[1:]))
@@ -122,7 +151,7 @@ def _all_gather_padded(x: Tensor, counts: Sequence[int], tp: TPGroup) -> list[Te
     return [b[:c] for b, c in zip(bufs, counts)]
 
 
-def gather_sequence(x: Tensor, total: int, tp: TPGroup) -> Tensor:
+def gather_sequence(x: Tensor, total: int, tp: RankGroup) -> Tensor:
     """Concatenate the token slices of all ranks into ``[total, ...]`` (bitwise copy)."""
     counts = sequence_counts(total, tp.size)
     if x.shape[0] != counts[tp.rank]:
@@ -285,6 +314,27 @@ def rstd_rows(x: Tensor, eps: float) -> Tensor:
         f = x2.float()
         rstd = torch.rsqrt(f.square().sum(-1) / f.shape[-1] + eps)
     return rstd.view(*x.shape[:-1], 1)
+
+
+def left_sum(x: Tensor) -> Tensor:
+    """Sum over the last axis strictly left to right (elementwise adds, any row count)."""
+    acc = x[..., 0]
+    for i in range(1, x.shape[-1]):
+        acc = acc + x[..., i]
+    return acc
+
+
+def row_dot_fp32(a: Tensor, b: Tensor) -> Tensor:
+    """``sum(a * b, -1)`` in FP32, one program per row on CUDA (row-count invariant)."""
+    if a.shape != b.shape:
+        raise ValueError(f"row_dot shapes differ: {tuple(a.shape)} vs {tuple(b.shape)}")
+    width = a.shape[-1]
+    a2, b2 = a.reshape(-1, width).contiguous(), b.reshape(-1, width).contiguous()
+    if not a.is_cuda or a2.shape[0] == 0:
+        return (a2.double() * b2.double()).sum(-1).float().view(a.shape[:-1])
+    out = torch.empty(a2.shape[0], device=a.device, dtype=torch.float32)
+    _row_dot_kernel[(a2.shape[0],)](a2, b2, out, H=width, BLOCK=triton.next_power_of_2(width))
+    return out.view(a.shape[:-1])
 
 
 def rms_norm_pro(x: Tensor, weight: Tensor | None, eps: float) -> Tensor:
