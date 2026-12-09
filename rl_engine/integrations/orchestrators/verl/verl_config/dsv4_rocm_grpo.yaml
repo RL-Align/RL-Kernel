@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: Apache-2.0
+# Candidate official-verl Plugin config for full 43-layer DeepSeek-V4 Flash on ROCm.
+# The required M2F/M4 profiles are selected by examples/dsv4_rocm/run_grpo_plugin.sh.
+
+defaults:
+  - /ppo_trainer
+  - override /model_engine: megatron
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+rlk:
+  nodes: 2
+  actor_pp: 2
+  actor_ep: 8
+  rollout_tp: 8
+  rollout_dp: 2
+
+trainer:
+  use_v1: true
+  nnodes: ${rlk.nodes}
+  n_gpus_per_node: 8
+  device: cuda
+  resume_mode: disable
+  total_training_steps: 3
+  val_before_train: false
+  test_freq: -1
+  logger: [console]
+  v1:
+    trainer_mode: sync
+
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  rollout_correction:
+    bypass_mode: false
+
+actor_rollout_ref:
+  hybrid_engine: true
+  model:
+    path: ???
+    external_lib: rl_engine.integrations.orchestrators.verl.dsv4_plugin
+    use_remove_padding: false
+    use_fused_kernels: false
+    lora_rank: 0
+    trust_remote_code: true
+  actor:
+    strategy: megatron
+    use_kl_loss: false
+    entropy_coeff: 0.0
+    use_dynamic_bsz: false
+    ppo_micro_batch_size_per_gpu: 1
+    ppo_mini_batch_size: 8
+    ppo_epochs: 1
+    megatron:
+      _target_: rl_engine.integrations.orchestrators.verl.dsv4_plugin.RLKVerlMcoreEngineConfig
+      strategy: rlk_verl_megatron
+      rlk_mhc_backend: rocm_triton
+      rlk_allow_right_padding: true
+      rlk_canonical_scope: batch
+      rlk_sparse_workspace_bytes: 1073741824
+      pipeline_model_parallel_size: ${rlk.actor_pp}
+      tensor_model_parallel_size: 1
+      expert_model_parallel_size: ${rlk.actor_ep}
+      context_parallel_size: 1
+      sequence_parallel: false
+      use_distributed_optimizer: false
+      param_offload: false
+      optimizer_offload: false
+      use_remove_padding: false
+      use_fused_kernels: false
+      override_transformer_config:
+        gradient_accumulation_fusion: false
+        recompute_granularity: null
+        apply_rope_fusion: false
+        moe_permute_fusion: false
+        moe_shared_expert_overlap: false
+  rollout:
+    name: vllm
+    mode: sync
+    nnodes: 0
+    n_gpus_per_node: 8
+    pipeline_model_parallel_size: 1
+    tensor_model_parallel_size: ${rlk.rollout_tp}
+    data_parallel_size: ${rlk.rollout_dp}
+    expert_parallel_size: 1
+    enforce_eager: true
+    enable_sleep_mode: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: false
+    free_cache_engine: true
+    calculate_log_probs: true
+    logprobs_mode: raw_logprobs
+    log_prob_use_dynamic_bsz: false
+    log_prob_micro_batch_size_per_gpu: 1
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    n: 16
+    load_format: safetensors
+    gpu_memory_utilization: 0.70
+    max_model_len: 8192
+    max_num_batched_tokens: 8192
+    max_num_seqs: 128
+    engine_kwargs:
+      vllm:
+        worker_cls: rl_engine.integrations.engines.rollout.vllm.dsv4_worker.RLKDeepSeekV4Worker
+        worker_extension_cls: rl_engine.integrations.engines.rollout.vllm.dsv4_worker_extension.RLKDsv4WorkerExtension
+        compilation_config:
+          cudagraph_mode: NONE
+    val_kwargs:
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+    checkpoint_engine:
+      backend: naive
+
+data:
+  train_files: ???
+  val_files: ???
+  train_batch_size: 8
+  max_prompt_length: 1024
+  max_response_length: 7168
+  filter_overlong_prompts: true
+  truncation: error
