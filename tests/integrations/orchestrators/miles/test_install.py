@@ -1328,20 +1328,35 @@ def test_custom_megatron_init_path_matches_miles_loader_format():
     assert resolved is custom_megatron_init
 
 
-def test_callback_arguments_declare_every_config_field():
+@pytest.mark.parametrize(
+    "declare",
+    [install_module.callback_arguments, getattr(custom_megatron_init, "add_arguments")],
+    ids=["callback_arguments", "custom_megatron_init.add_arguments"],
+)
+def test_callback_field_contract_declares_config_constants(declare):
     parser = argparse.ArgumentParser()
 
-    install_module.callback_arguments(parser)
+    declare(parser)
 
     actions = [action for action in parser._actions if action.dest != "help"]
-    assert {action.dest for action in actions} == {
-        "rl_kernel_miles_enabled",
-        "rl_kernel_attention_case",
-        "rl_kernel_ffn_case",
-        "rl_kernel_logp_case",
-        "rl_kernel_readback_dir",
+    expected = {
+        "--rl-kernel-miles-enabled": CALLBACK_ENABLED_FIELD,
+        "--rl-kernel-readback-dir": CALLBACK_READBACK_FIELD,
+        **{f"--rl-kernel-{module}-case": field for module, field in CALLBACK_CASE_FIELDS.items()},
     }
-    assert all(action.default is None for action in actions)
+    declared = {}
+    for action in actions:
+        assert action.default is None
+        assert action.option_strings
+        for option in action.option_strings:
+            assert option.startswith("--rl-kernel-")
+            declared[option] = action.dest
+    assert len(declared) == len(expected)
+    assert declared == expected
+
+
+def test_custom_megatron_init_exposes_callback_arguments():
+    assert getattr(custom_megatron_init, "add_arguments") is install_module.callback_arguments
 
 
 def test_custom_megatron_init_passes_callback_plan_to_the_installer(monkeypatch):
