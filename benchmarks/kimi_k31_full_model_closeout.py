@@ -116,7 +116,7 @@ def main() -> None:
     if rank == 0:
         (out / "cells").mkdir(parents=True, exist_ok=True)
         (out / "reference").mkdir(parents=True, exist_ok=True)
-    if world > 1 and not args.reference:
+    if world > 1 and not args.reference and not args.layer_cells:
         raise SystemExit("multi-GPU runs compare with --reference (the one-GPU run)")
     env = r37._environment(local_world)
     envs: list[Any] = [None] * world
