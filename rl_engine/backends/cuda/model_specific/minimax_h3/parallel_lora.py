@@ -93,6 +93,39 @@ def _bf16_product(
     return g.gemm_f32(a, b, a_t=a_t, b_t=b_t)
 
 
+def _low_rank_in(x: torch.Tensor, a: torch.Tensor, gemm: str) -> torch.Tensor:
+    """``z = x A^T`` (FP32) for ``x (T, K)`` and ``A (r, K)``: bitwise
+    ``_bf16_product(x, a, gemm, b_t=True)``.
+
+    ``ieee``: ``A^T`` goes in as a contiguous FP32 ``(K, r)`` copy (widening BF16 is exact) and
+    the output, ``r`` columns wide, runs on ``narrow_fp32_config`` tiles, which give the bytes of
+    the default ones. Read transposed from the stored rows on 64 x 64 tiles, ``x A^T`` kept a few
+    CTAs busy for the whole K chain; at the recipe's shapes this is 2.3-5x faster, copy included.
+    """
+
+    if gemm == "fast" and x.dtype == torch.bfloat16 and a.dtype == torch.bfloat16:
+        return bg.gemm(x, a, out_dtype=F32, b_t=True)
+    return g.gemm_f32(x, a.float().t().contiguous(), config=g.narrow_fp32_config(x.shape[0]))
+
+
+def _units_low_rank_in(x: torch.Tensor, a: torch.Tensor, tp: int, gemm: str) -> torch.Tensor:
+    """``par._units_partial(x, a, tp)`` of the LoRA ``z``, bitwise: the K-units of
+    ``_low_rank_in``, summed in the canonical tree. One FP32 copy of ``A^T`` serves every unit."""
+
+    if gemm == "fast" and x.dtype == torch.bfloat16 and a.dtype == torch.bfloat16:
+        return par._units_partial(x, a, tp, kernel=functools.partial(_bf16_product, gemm=gemm))
+    par.check_tp_size(tp)
+    local = par.UNITS // tp
+    unit = x.shape[1] // local
+    a_t = a.float().t().contiguous()  # (K, r): each unit's rows are contiguous
+    config = g.narrow_fp32_config(x.shape[0])
+    parts = [
+        g.gemm_f32(x[:, i * unit : (i + 1) * unit], a_t[i * unit : (i + 1) * unit], config=config)
+        for i in range(local)
+    ]
+    return par.unit_sum([[part] for part in parts])
+
+
 def _low_rank_out(z: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """``z B^T`` in FP32 ``ieee`` for ``z (T, r)`` and ``B (N, r)``: bitwise
     ``gemm_f32(z, b, b_t=True)``.
@@ -140,7 +173,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         # one z = x A^T for every A (Q, K, V): an output column's program is the one a call per
         # A runs (same rows of x, same K order), so each z is bitwise its own call's
         a_all = groups[0][0] if len(groups) == 1 else torch.cat([a for a, _ in groups])
-        z_all = _bf16_product(full_x, a_all, gemm, b_t=True)  # (T, sum r)
+        z_all = _low_rank_in(full_x, a_all, gemm)  # (T, sum r)
         zs = z_all.split([a.shape[0] for a, _ in groups], dim=1)
         outs, w_index = [], 0
         for z, (_, bs) in zip(zs, groups):
@@ -323,7 +356,7 @@ class _RowParallelLoRA(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, a, b, collective, tp, rank, scatter, cp_shard, cp_group, scale, gemm):
         base = par._units_partial(x, w, tp)  # the rows' kernel (O / down)
-        z = par._units_partial(x, a, tp, kernel=functools.partial(_bf16_product, gemm=gemm))
+        z = _units_low_rank_in(x, a, tp, gemm)
         if tp > 1:
             base = collective.reduce_scatter(base) if scatter else par.all_reduce(collective, base)
             z = collective.all_reduce(z)

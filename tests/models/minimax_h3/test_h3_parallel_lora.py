@@ -62,6 +62,19 @@ def _row(x, w, a, b, dy, scale=2.0):
     return y.detach(), xs.grad, al.grad, bl.grad
 
 
+def test_narrow_fp32_tiles_by_rows():
+    pytest.importorskip("triton")
+    from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+    tiles = [
+        (g.narrow_fp32_config(m)["BLOCK_M"], g.narrow_fp32_config(m)["num_warps"])
+        for m in (1, 1024, 1025, 8192, 8193, 10**6)
+    ]
+    assert tiles == [(16, 2), (16, 2), (32, 4), (32, 4), (32, 2), (32, 2)]
+    for _, config in g.NARROW_FP32:  # what keeps the padded K steps of CONFIG_FP32
+        assert config["BLOCK_K"] == g.CONFIG_FP32["BLOCK_K"]
+
+
 def _rel(got, ref):
     return ((got.double() - ref).norm() / ref.norm()).item()
 
@@ -114,6 +127,50 @@ class TestOneGPU:
         got, want = pl._low_rank_out(z, b), g.gemm_f32(z, b, b_t=True)
         assert got.dtype == torch.float32 and got.is_contiguous()
         assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("rows", [137, 1500, 9000])
+    @pytest.mark.parametrize("regime", ["recipe", "wide", "underflow"])
+    def test_low_rank_in_is_the_stored_layouts_product(self, dtype, rows, regime):
+        """``x A^T`` from the contiguous FP32 ``A^T`` on the narrow tiles (each row tier) is
+        bitwise the default product from the stored ``(r, K)`` rows: for Q/K/V's three A
+        together, a K with a masked tail in the last 32-step, a strided ``x``, and where a
+        partial sum underflows to -0."""
+
+        pytest.importorskip("triton")
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(rows)
+        for k, r in ((5376, 192), (1000, 64), (672, 20)):
+            x = torch.randn(rows, k + 32, generator=gen)[:, 32:]
+            a = torch.randn(r, k, generator=gen) * 0.02
+            if regime == "wide":
+                x = x * torch.exp(6 * torch.randn(x.shape, generator=gen))
+                a = a * torch.exp(6 * torch.randn(a.shape, generator=gen))
+            elif regime == "underflow":
+                x, a = x * 1e-23, a * 1e-21
+            x, a = x.to(dtype).cuda(), a.to(dtype).cuda()
+            got, want = pl._low_rank_in(x, a, "ieee"), g.gemm_f32(x, a, b_t=True)
+            assert got.dtype == torch.float32 and got.shape == (rows, r)
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (k, r)
+
+    @pytest.mark.parametrize("tp", [1, 2, 4, 8])
+    @pytest.mark.parametrize("gemm", ["ieee", "fast"])
+    def test_units_low_rank_in_is_the_units_partial(self, tp, gemm):
+        """The row forward's ``z``: its K-units from one FP32 ``A^T`` copy equal
+        ``_units_partial`` over ``_bf16_product`` bit for bit."""
+
+        import functools
+
+        gen = torch.Generator().manual_seed(tp)
+        for rows, k in ((269, 14336 // tp), (4409, 5376 // tp)):
+            x = torch.randn(rows, k, generator=gen).bfloat16().cuda()
+            a = (torch.randn(64, k, generator=gen) * 0.02).bfloat16().cuda()
+            want = par._units_partial(
+                x, a, tp, kernel=functools.partial(pl._bf16_product, gemm=gemm)
+            )
+            got = pl._units_low_rank_in(x, a, tp, gemm)
+            assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (rows, k)
 
     def test_bf16_adapters_round_their_gradients_once(self):
         """With BF16 A / B (the recipe's) the gradients are the FP32 ones rounded to BF16."""

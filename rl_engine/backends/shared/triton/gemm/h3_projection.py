@@ -41,6 +41,16 @@ CONTRACT = "h3-projection-gemm-v1"
 # Fixed tile configurations (part of the contract; changing one changes the bytes).
 CONFIG_BF16 = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, num_warps=8, num_stages=3)
 CONFIG_FP32 = dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, num_warps=4, num_stages=3)
+# FP32 ``ieee`` products with a narrow output (a LoRA ``x A^T``: N = the rank) by row count. The
+# FP32 dot lowers to one FMA chain per output element in ascending K, whatever BLOCK_M, BLOCK_N
+# and the warps; BLOCK_K stays CONFIG_FP32's, so even the zero-padded K steps are the same. These
+# give CONFIG_FP32's bytes (tests/models/minimax_h3/test_h3_parallel_lora.py) and keep a narrow
+# output from running on a handful of CTAs: (rows up to, config).
+NARROW_FP32 = (
+    (1024, dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=32, num_warps=2, num_stages=3)),
+    (8192, dict(BLOCK_M=32, BLOCK_N=64, BLOCK_K=32, num_warps=4, num_stages=3)),
+    (None, dict(BLOCK_M=32, BLOCK_N=64, BLOCK_K=32, num_warps=2, num_stages=3)),
+)
 
 if HAS_TRITON:
 
@@ -174,6 +184,15 @@ def _launch(a, b, bias, out_dtype, a_t, b_t, config, *, ieee):
     return c
 
 
+def narrow_fp32_config(rows: int) -> dict:
+    """The ``NARROW_FP32`` tiles for an FP32 ``ieee`` product of ``rows`` output rows."""
+
+    for limit, config in NARROW_FP32:
+        if limit is None or rows <= limit:
+            return config
+    raise AssertionError("NARROW_FP32 ends with an unbounded entry")
+
+
 def gemm_f32(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -181,10 +200,12 @@ def gemm_f32(
     out_dtype: torch.dtype = torch.float32,
     a_t: bool = False,
     b_t: bool = False,
+    config: dict | None = None,
 ) -> torch.Tensor:
     """``C = A @ B`` in FP32 ``ieee`` arithmetic (``gemm``'s FP32 configuration) for operands
     stored as FP32 or BF16, each widened to FP32 in registers: bitwise ``gemm(a.float(),
-    b.float())``. Same layouts and strides as ``gemm``; nothing is copied."""
+    b.float())``. Same layouts and strides as ``gemm``; nothing is copied. ``config``: tiles of
+    the same bytes for a narrow output (``narrow_fp32_config``); ``None`` is ``CONFIG_FP32``."""
 
     if not HAS_TRITON:
         raise RuntimeError("triton is required for the H3 projection rows (no cuBLAS fallback)")
@@ -193,7 +214,7 @@ def gemm_f32(
             raise TypeError(f"gemm_f32 takes float32 or bfloat16 operands, got {t.dtype}")
         if not t.is_cuda or t.device != a.device:
             raise ValueError("gemm_f32 needs tensors on one CUDA device")
-    return _launch(a, b, None, out_dtype, a_t, b_t, CONFIG_FP32, ieee=True)
+    return _launch(a, b, None, out_dtype, a_t, b_t, config or CONFIG_FP32, ieee=True)
 
 
 def linear_forward(
