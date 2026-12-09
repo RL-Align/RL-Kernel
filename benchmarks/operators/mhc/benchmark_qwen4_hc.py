@@ -47,9 +47,11 @@ def _median_us(variants, stream):
     return {name: round(median(times), 3) for name, times in samples.items()}
 
 
-def _backward(forward, inputs):
-    outputs = forward()
-    gradients = tuple(torch.ones_like(t) for t in outputs)
+def _backward(forward, inputs, stream):
+    with torch.cuda.stream(stream):
+        outputs = forward()
+        gradients = tuple(torch.ones_like(t) for t in outputs)
+        stream.synchronize()
     return partial(torch.autograd.grad, outputs, inputs, gradients, retain_graph=True)
 
 
@@ -96,7 +98,9 @@ def main():
             with torch.no_grad():
                 forward = _median_us(mix, stream)
                 write_forward = _median_us(write, stream)
-            backward = _median_us({n: _backward(run, inputs) for n, run in mix.items()}, stream)
+            backward = _median_us(
+                {n: _backward(run, inputs, stream) for n, run in mix.items()}, stream
+            )
             result = {
                 "tokens": tokens,
                 "mix_forward_us": forward,
