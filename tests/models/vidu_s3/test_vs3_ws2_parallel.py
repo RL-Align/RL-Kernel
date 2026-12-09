@@ -24,6 +24,7 @@ import torch.multiprocessing as mp
 from rl_engine.models.vidu_s3 import parallel as par
 from rl_engine.models.vidu_s3 import tp_block
 from rl_engine.models.vidu_s3.config import preset
+from rl_engine.reference.vidu_s3 import ops
 from rl_engine.reference.vidu_s3.block import (
     avatar_positions,
     modulation_tables,
@@ -84,6 +85,23 @@ def test_select_routes_breaks_ties_by_expert_id():
     r = tp_block.select_routes(logits, bias, 3)
     assert r.indices.tolist() == [[2, 4, 0], [2, 4, 0]]
     assert torch.allclose(r.weights.sum(-1), torch.ones(2))
+
+
+def test_select_routes_matches_the_golden_router_bitwise():
+    """Same indices and weight bytes as ``ops.route_from_logits``: stable sort, slot_sum."""
+    g = torch.Generator().manual_seed(0)
+    logits = torch.randn(512, 256, generator=g) * 3
+    bias = torch.randn(256, generator=g) * 0.1
+    logits[:4, :16] = 0.25  # exact ties inside the top 8
+    for top_k in (8, 6):
+        r = tp_block.select_routes(logits, bias, top_k)
+        ref = ops.route_from_logits(logits, bias, top_k)
+        assert torch.equal(r.indices, ref.indices)
+        assert torch.equal(r.weights, ref.weights)
+    # released lanes pair s1 with s5, so the two half-ulp terms add up before meeting 1.0;
+    # a left-to-right fold rounds each of them away
+    s = torch.tensor([[1.0, 2.0**-24, 0.0, 0.0, 0.0, 2.0**-24, 0.0, 0.0]])
+    assert ops.slot_sum(s).item() == 1.0 + 2.0**-23
 
 
 def test_strict_tp1_block_tracks_the_golden_block_with_references():

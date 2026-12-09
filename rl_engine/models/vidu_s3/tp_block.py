@@ -22,11 +22,12 @@ gated residuals, the slot-order combine) are the golden ops. Row statistics,
 GEMMs and attention are row/batch/head invariant kernels, so no value depends
 on how many tokens or heads a rank holds.
 
-Two definitions differ from the released eager code by design and are the
-strict contract here: route selection sorts ``sigmoid(logits) + bias``
-stably (ties go to the lower expert id), and the top-k renormalisation sums
-the eight weights left to right. ``benchmarks/distributed/vidu_s3_ws2_matrix.py`` reports
-how far the strict block sits from the golden block.
+Route selection follows the golden router (``ops.route_from_logits``): it sorts
+``sigmoid(logits) + bias`` stably, so ties go to the lower expert id where the
+released ``topk`` leaves their order to the implementation, and the top-k
+renormalisation divides by ``ops.slot_sum``, the order the released CUDA ``sum``
+uses. ``benchmarks/distributed/vidu_s3_ws2_matrix.py`` reports how far the strict
+block sits from the golden block.
 """
 
 from __future__ import annotations
@@ -178,15 +179,15 @@ def dense_ffn(x_local: Tensor, fc1_t: Tensor, fc2_t: Tensor, total: int, tp: TPG
 
 
 def select_routes(logits: Tensor, expert_bias: Tensor, top_k: int) -> ops.Routing:
-    """Biased top-k by stable sort; weights renormalised with a left-to-right slot sum."""
+    """Biased top-k by stable sort; weights renormalised by ``ops.slot_sum``.
+
+    Bitwise ``ops.route_from_logits`` on the same logits (weights and indices).
+    """
     scores = logits.sigmoid()
     order = torch.sort(scores + expert_bias, dim=-1, descending=True, stable=True).indices
     indices = order[:, :top_k].contiguous()
     weights = scores.gather(-1, indices)
-    total = weights[:, 0]
-    for slot in range(1, top_k):
-        total = total + weights[:, slot]
-    return ops.Routing(weights / total[:, None], indices, logits)
+    return ops.Routing(weights / ops.slot_sum(weights), indices, logits)
 
 
 def router_logits(features: Tensor, gate_t: Tensor, tp: TPGroup, k_total: int) -> Tensor:
