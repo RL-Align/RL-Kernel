@@ -222,7 +222,7 @@ class RLKVerlMegatronEngine(RLKNativeMegatronEngine):
         result["log_probs"] = result["raw_log_probs"]
         return result
 
-    def get_per_tensor_param(self, base_sync_done=False, **kwargs):
+    def get_per_tensor_param(self, base_sync_done=False):
         """Export trainable native tensors through verl's standard IPC sender.
 
         The quantized FP4/FP8 base weights remain checkpoint-loaded and frozen.
@@ -231,7 +231,6 @@ class RLKVerlMegatronEngine(RLKNativeMegatronEngine):
         """
         parameter_stream, peft_config = super().get_per_tensor_param(
             base_sync_done=base_sync_done,
-            **kwargs,
         )
         if peft_config is not None:
             raise RuntimeError("DSV4 ROCm Plugin uses native trainable tensors, not PEFT adapters")
