@@ -5,7 +5,7 @@ This is RFC #428 baseline B. It starts from the certified strict path (A0) and s
 - **Drift:** where the rollout and replay outputs first differ, and by how much, on the L2 matrix and on GSM8K.
 - **Cost:** how much rollout and training time the strict component takes, relative to A0.
 
-Figures are pending upload (`ablation-drift.png`, `ablation-cost.png`, written by `plot_qwen3_next_ablation.py`).
+Figures are pending upload (`ablation-drift.png`, `ablation-cost.png`, written by `plot_qwen3_next_ablation.py`; `ablation-h100-vs-b200.png` for the H100 section).
 
 ## Setup
 
@@ -92,6 +92,52 @@ So matching bit for bit needs every strict component except the MoE expert GEMM.
 - **A3:** the replay side is bitwise invariant to batch size and chunking in only 8 of 16 cells. NCCL's all-reduce algorithm depends on the message size.
 - **A5:** the first GSM8K replay was lost to a preemption: the resumed attempt found the previous attempt's rank directory (fixed in `cd61e17a1`). It was rerun at `87df63a9` on the same frozen tokens: 62.9% of tokens bitwise, like the other drifting rows.
 
+## H100 (bitwise subset)
+
+**Setup:**
+- **Hardware:** one node, 4 × H100 80 GB, driver 580.178.04, with the same torch, vLLM, FLA and VIME versions as B200.
+- **Commit:** `d1aa7ccf`, the code of this report plus `--skip-profile`. Rows run without the 48-layer profile capture; the L2 matrix and the first drift are computed as on B200.
+- **Chain:** its own TP4 chain at that commit; `preflight`, `layers` and `l2` passed. That `l2` run is A0.
+- **GSM8K:** the 20,604 response tokens that A0 sampled on B200, frozen, scored by every row on both sides.
+- **Not measured on H100:**
+  - training: the strict TP4 actor's forward + backward does not fit in 80 GB;
+  - rollout and replay timing: not in this round;
+  - A4b: not run on H100. The 9.5 h cap was reached after A10.
+
+| Row | L2 cells raw-bit equal (B200 / H100) | First drift, H100 | GSM8K tokens bitwise (B200 / H100) | H100 GSM8K mean / p99 / max \|Δ logprob\| | H100 KL (k3) | GSM8K tokens that differ B200 vs H100 (rollout / replay) |
+|---|---:|---|---:|---|---:|---:|
+| A0 | 16/16 / 16/16 (chain) | – | 100% / 100% | 0 / 0 / 0 | 0 | 0 / 0 |
+| A1 | 16/16 / 16/16 | none | 100% / 100% | 0 / 0 / 0 | 0 | 0 / 0 |
+| A2 | 0/16 / 0/16 | **L0 MoE (mlp)** | 63.8% / 62.9% | 0.0095 / 0.189 / 0.81 | 7.2e-4 | 7,728 / 5,416 |
+| A3 | 0/16 / 0/16 | L0 GDN mixer | 62.7% / 62.7% | 0.0099 / 0.194 / 1.21 | 7.8e-4 | 7,729 / 7,684 |
+| A4 | 0/16 / 0/16 | L0 GDN mixer | 62.6% / 62.4% | 0.0097 / 0.189 / 0.87 | 7.6e-4 | 7,726 / 7,464 |
+| A4b | 0/16 / not run on H100 (cap) | – | 62.6% / – | – | – | – |
+| A5 | 0/16 / 0/16 | L0 MoE (mlp) | 62.9% / 62.9% | 0.0095 / 0.182 / 1.15 | 7.1e-4 | 0 / 0 |
+| A6 | **16/16 / 16/16** | none | **100% / 100%** | 0 / 0 / 0 | 0 | 0 / 0 |
+| A7 | 0/16 / 0/16 | L3 full-attention mixer | 62.9% / 63.1% | 0.0095 / 0.187 / 0.74 | 7.3e-4 | 7,588 / 7,570 |
+| A8a | 0/16 / 0/16 | L0 post-attention norm | 91.1% / 91.1% | 0.0023 / 0.083 / 0.62 | 1.3e-4 | 0 / 0 |
+| A8b | 0/16 / 0/16 | L0 GDN mixer (gated norm) | 62.6% / 62.7% | 0.0095 / 0.179 / 0.73 | 7.3e-4 | 357 / 0 |
+| A9 | 0/16 / 0/16 | logprob only | 81.9% / 81.9% | 2e-8 / 2e-7 / 1e-6 | < 1e-7 | 0 / 0 |
+| A10 | 0/16 / 0/16 | L3 full-attention mixer | 62.6% / 62.6% | 0.0100 / 0.190 / 1.21 | 8.4e-4 | 0 / 0 |
+| A11 | 0/16 / 0/16 | L0 GDN mixer | 50.6% / 50.4% | 0.0102 / 0.194 / 1.11 | 8.9e-4 | 10,006 / 10,004 |
+
+The last column compares the logprobs of the same row on B200 and H100, one engine side at a time, over the 20,604 GSM8K tokens.
+
+### What H100 shows
+
+1. **The B200 results hold on H100:**
+   - the same rows stay raw-bit equal (A1, A6: 16/16);
+   - every other row drifts in all 16 cells;
+   - every drifting row lands at about the same GSM8K drift as on B200 (about 63% of tokens bitwise, p99 0.18–0.19; A8a 91%, A9 82%).
+2. **A6 is still raw-bit equal, without vLLM's tuned tile.** On B200, vLLM loads a tuned fused_moe config for this shape (`E=512,N=128,device_name=NVIDIA_B200.json`). On H100 there is none, and vLLM runs its default config. Both choices give exactly the strict kernel's outputs, on the L2 matrix and on all 20,604 GSM8K tokens.
+3. **A2 first drifts in a different place.** On H100, the L0 GDN mixer output is still equal between the two engines in every cell, and the earliest difference is in the L0 MoE block (`p0008-b1-chunked`). On B200 it is already in the GDN mixer. All 16 cells still drift.
+4. **The strict path gives the same bits on both GPUs.** A0's rollout and replay logprobs are identical on B200 and H100 for every GSM8K token.
+   - A1, A5, A6, A8a, A9 and A10 are identical across the two GPUs as well, so their stock providers compute the same bits on both GPUs for these tokens.
+   - The rows that bring in cuBLAS GEMMs, NCCL all-reduce, the stock GDN kernels or the stock attention (A2, A3, A4, A7, A11) change 26–49% of the tokens between the two GPUs.
+   - A8b changes 357 rollout tokens (vLLM's gated norm) and no replay tokens.
+
 ## Not measured
 
 - **Training on H100:** the strict TP4 actor needs about 120 GB per GPU.
+- **H100 timing and the H100 48-layer profile:** this round measured drift only.
+- **A4b on H100:** not run on H100 (cap).
