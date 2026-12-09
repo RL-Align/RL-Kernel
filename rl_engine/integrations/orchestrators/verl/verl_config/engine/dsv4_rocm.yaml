@@ -1,0 +1,28 @@
+defaults:
+  - megatron
+  - _self_
+
+_target_: rl_engine.integrations.orchestrators.verl.plugin.DSV4ROCmEngineConfig
+strategy: rlk_dsv4_rocm
+rlk_mhc_backend: rocm_triton
+rlk_weight_version: 0
+rlk_allow_right_padding: true
+rlk_canonical_scope: microbatch
+# The existing long-context phase recipe budgets 16 GiB for 8192-query backward.
+rlk_sparse_workspace_bytes: 17179869184
+use_remove_padding: false
+use_fused_kernels: false
+use_mbridge: false
+sequence_parallel: false
+use_distributed_optimizer: false
+param_offload: true
+optimizer_offload: true
+override_ddp_config:
+  overlap_grad_reduce: false
+  overlap_param_gather: false
+override_transformer_config:
+  gradient_accumulation_fusion: false
+  recompute_granularity: null
+  apply_rope_fusion: false
+  moe_permute_fusion: false
+  moe_shared_expert_overlap: false

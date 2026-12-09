@@ -35,13 +35,14 @@ rocm = ["aiter"]
 vllm = ["vllm>=0.6.0"]
 drift-viewer = ["Pillow>=10", "PySide6>=6.6"]
 dev = ["pytest", "black", "isort", "ruff", "mypy", "pre-commit"]
+verl-rocm = ["hydra-core>=1.3,<1.4"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["rl_engine*"]
 
 [tool.setuptools.package-data]
-rl_engine = ["**/*.json", "**/*.jsonl", "**/*.sh", "**/*.patch", "*.pyi"]
+rl_engine = ["**/*.json", "**/*.jsonl", "**/*.sh", "**/*.patch", "**/*.yaml", "*.pyi"]
 
 [tool.ruff]
 line-length = 100

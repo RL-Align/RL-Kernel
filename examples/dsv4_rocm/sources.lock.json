@@ -1,0 +1,33 @@
+{
+  "status": "CPU_CONTRACTS_ONLY_GPU_NOT_RUN",
+  "rl_kernel_base": "7c307333",
+  "recipes": "0df41386b75f17aee03824c57e6aa7e98a25855a",
+  "official_verl": {
+    "repository": "https://github.com/verl-project/verl",
+    "commit": "cc35929bf8eedf5f3eb7c4ace3441dfd9f6d4c0e",
+    "reason": "Official upstream base of the original ROCm integration, with the audited native engine and vllm_rollout bucket API. Newer relocated APIs are not supported by this pin."
+  },
+  "vllm": "c07d58dc82d75f7d1a947b3264b460384ec3e18d",
+  "megatron_core": "97b50bdd936022ef58031c35db6d10581c181be0",
+  "historical_dependency_image": "vensenmu/rl-kernel@sha256:f3bf76c2d3863bf5b3f6a912d106a6eb2042ad9898c54f60b1e9015d6aeb225f",
+  "historical_stack_not_plugin_qualification": {
+    "torch": "2.13.0+rocm10.0.0",
+    "triton": "3.8.0+git669b31ac",
+    "aiter": "0.1.29",
+    "transformer_engine": "2.21.0.dev0",
+    "megatron_bridge": "0.7 (native_imports ABI adapter target; actual image distribution must be captured)"
+  },
+  "transformers": "5.13.1",
+  "amd_environment_required": [
+    "Actual kernel driver and ROCm runtime versions on every host",
+    "Actual RCCL library version/build and communication group membership",
+    "Actual AITER, Megatron-Core, Bridge and PyTorch binary/source identities",
+    "Full original 43-layer checkpoint files/index and tokenizer SHA256 manifest"
+  ],
+  "checkpoint": {
+    "repository": "deepseek-ai/DeepSeek-V4-Flash",
+    "revision": "60d8d70770c6776ff598c94bb586a859a38244f1",
+    "original_layers": 43,
+    "format": "Original packed FP4/FP8 safetensors plus original scales; full sharded import remains BLOCKED"
+  }
+}

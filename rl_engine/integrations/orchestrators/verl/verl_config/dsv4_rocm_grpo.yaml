@@ -1,0 +1,69 @@
+defaults:
+  - ppo_trainer
+  - override model_engine: dsv4_rocm
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+    - pkg://rl_engine.integrations.orchestrators.verl.verl_config
+
+# Explicitly propagate the original layer split and ROCm binding profile to Ray
+# workers. Shell variables alone do not establish a remote runtime environment.
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      env_vars:
+        RLK_DSV4_PP_SPLIT: ???
+        RLK_VERL_MHC_BACKEND: rocm_triton
+        RLK_VERL_SPARSE_WORKSPACE_BYTES: "17179869184"
+        VLLM_ROCM_USE_AITER: "1"
+
+actor_rollout_ref:
+  hybrid_engine: true
+  model:
+    external_lib: rl_engine.integrations.orchestrators.verl.plugin
+    use_remove_padding: false
+    use_fused_kernels: false
+  actor:
+    ppo_mini_batch_size: 8
+  rollout:
+    name: vllm
+    mode: async
+    load_format: safetensors
+    enforce_eager: true
+    enable_prefix_caching: false
+    free_cache_engine: true
+    calculate_log_probs: true
+    logprobs_mode: raw_logprobs
+    temperature: 1.0
+    top_p: 1.0
+    top_k: -1
+    n: 16
+    prompt_length: 1024
+    response_length: 7168
+    log_prob_use_dynamic_bsz: false
+    log_prob_micro_batch_size_per_gpu: 1
+    engine_kwargs:
+      vllm:
+        worker_cls: rl_engine.integrations.engines.rollout.vllm.plugin_worker.DSV4ROCmWorker
+        worker_extension_cls: rl_engine.integrations.engines.rollout.vllm.plugin_worker.DSV4ROCmWorkerExtension
+    checkpoint_engine:
+      backend: naive
+      update_weights_bucket_megabytes: 512
+
+algorithm:
+  adv_estimator: grpo
+  use_kl_in_reward: false
+
+data:
+  train_batch_size: 8
+  max_prompt_length: 1024
+  max_response_length: 7168
+
+trainer:
+  use_v1: true
+  v1:
+    trainer_mode: sync
+  total_training_steps: 20
+  resume_mode: disable
