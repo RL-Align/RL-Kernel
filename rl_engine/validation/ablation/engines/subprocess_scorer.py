@@ -19,6 +19,7 @@ from typing import Any, Iterable, Mapping, Optional
 import torch
 
 from rl_engine.validation.ablation._common import freeze_str_mapping, score_dtype_name
+from rl_engine.validation.ablation.fixed_input import FixedInputError
 from rl_engine.validation.ablation.readback import (
     ReadbackCollector,
     ReadbackVerificationError,
@@ -298,6 +299,38 @@ class SubprocessEngineScorer(BaseCaseScorer, ABC):
             *args,
         ]
 
+    def validate_preflight(
+        self,
+        batch: CanonicalScoringBatch,
+        selection: GroupSelection,
+        context: ScoringContext,
+    ) -> None:
+        """Fail closed before launching a subprocess on unsupported topology or contracts."""
+
+        del batch, selection
+        from rl_engine.validation.ablation.runner import AblationRunnerError
+
+        manifest = context.manifest
+        if int(manifest.parallel.cp) > 1:
+            raise AblationRunnerError(
+                f"{self.backend_id} does not support context parallelism "
+                f"(cp={manifest.parallel.cp})"
+            )
+        if bool(manifest.parallel.sequence_parallel):
+            raise AblationRunnerError(f"{self.backend_id} does not support sequence_parallel=True")
+        try:
+            vocab_contract = manifest.model.vocab_contract
+        except FixedInputError as exc:
+            raise AblationRunnerError(f"invalid vocab_contract in manifest: {exc}") from exc
+        if (
+            vocab_contract is not None
+            and vocab_contract.padded_vocab_size % manifest.parallel.tp_size != 0
+        ):
+            raise AblationRunnerError(
+                f"vocab_contract.padded_vocab_size ({vocab_contract.padded_vocab_size}) "
+                f"must be divisible by tp_size ({manifest.parallel.tp_size})"
+            )
+
     def score(
         self,
         batch: CanonicalScoringBatch,
@@ -309,6 +342,7 @@ class SubprocessEngineScorer(BaseCaseScorer, ABC):
             raise ScorerExecutionError(
                 f"{type(self).__name__} requires a ScoringContext for isolated execution"
             )
+        self.validate_preflight(batch, selection, context)
 
         work_dir = context.attempt_dir / "workers" / self.side.value
         work_dir.mkdir(parents=True, exist_ok=True)

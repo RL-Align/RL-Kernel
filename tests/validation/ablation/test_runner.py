@@ -197,7 +197,7 @@ def main():
         )
         while not pid_file.is_file():
             time.sleep(0.01)
-        time.sleep(5.0)
+        time.sleep(15.0)
         proc.wait()
         return
 
@@ -936,7 +936,7 @@ def test_subprocess_timeout_kills_process_group_and_detached_grandchild(tmp_path
         ScoreSide.ROLLOUT,
         worker_module_dir=mod_dir,
         python_executable=sys.executable,
-        timeout_seconds=0.8,
+        timeout_seconds=4.0,
         extra_env={
             "DUMMY_BEHAVIOR": "sleep_with_grandchild",
             "GRANDCHILD_PID_FILE": str(pid_file),

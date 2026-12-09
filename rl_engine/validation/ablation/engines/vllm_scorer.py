@@ -12,7 +12,7 @@ from rl_engine.validation.ablation.engines.subprocess_scorer import SubprocessEn
 from rl_engine.validation.ablation.readback import ReadbackCollector
 from rl_engine.validation.ablation.scoring import ScorerExecutionError, ScoringContext
 from rl_engine.validation.ablation.selection import GroupSelection
-from rl_engine.validation.cross_config.schema import ScoreSide
+from rl_engine.validation.cross_config.schema import CanonicalScoringBatch, ScoreSide
 
 __all__ = ["VllmRolloutScorer"]
 
@@ -124,6 +124,45 @@ class VllmRolloutScorer(SubprocessEngineScorer):
         if self.trust_remote_code:
             args.append("--trust-remote-code")
         return args
+
+    def validate_preflight(
+        self,
+        batch: CanonicalScoringBatch,
+        selection: GroupSelection,
+        context: ScoringContext,
+    ) -> None:
+        super().validate_preflight(batch, selection, context)
+        from rl_engine.validation.ablation.runner import AblationRunnerError
+
+        manifest = context.manifest
+        tp_size = manifest.parallel.tp_size
+        vocab_contract = manifest.model.vocab_contract
+        logp_uses_rl_kernel = (
+            selection.summary_unit_selection().implementation_for("logp") == "rl_kernel"
+        )
+        if logp_uses_rl_kernel:
+            if vocab_contract is None:
+                raise AblationRunnerError(
+                    "rollout rl_kernel logp requires manifest.model.vocab_contract"
+                )
+            if not vocab_contract.is_strict_rollout_compatible(tp_size):
+                raise AblationRunnerError(
+                    "manifest.model.vocab_contract "
+                    f"(real={vocab_contract.real_vocab_size}, "
+                    f"padded={vocab_contract.padded_vocab_size}) "
+                    f"is not strict-rollout compatible with tp_size={tp_size}"
+                )
+
+        if self.max_model_len is not None:
+            valid_lengths = [int(row.sum().item()) for row in batch.attention_mask.bool()]
+            max_recovered_prompt_len = max(
+                (length + 1 for length in valid_lengths if length > 0), default=1
+            )
+            if self.max_model_len < max_recovered_prompt_len + 1:
+                raise AblationRunnerError(
+                    f"max_model_len ({self.max_model_len}) must be >= max_recovered_prompt_len + 1 "
+                    f"({max_recovered_prompt_len + 1})"
+                )
 
     def build_command(
         self,

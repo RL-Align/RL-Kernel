@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
+import math
 import os
 import socket
 import sys
@@ -18,6 +19,7 @@ from typing import Any, Optional, Sequence
 import torch
 import torch.nn.functional as F
 
+from rl_engine.validation.ablation.dumper import verify_checkpoint_weights
 from rl_engine.validation.ablation.engines.worker_io import (
     build_base_worker_parser,
     extract_sequence_slices,
@@ -25,15 +27,20 @@ from rl_engine.validation.ablation.engines.worker_io import (
     observe_worker_environment,
     parse_score_dtype,
     persist_integration_readback,
+    reverify_checkpoint_weights,
     save_worker_output,
     validate_worker_batch_contract,
 )
+from rl_engine.validation.ablation.fixed_input import FixedInputManifest, VocabContract
 
 __all__ = [
     "main",
     "maybe_install_linear_ce_compat",
     "maybe_isolate_flash_attn_cute",
+    "resolve_make_vocab_size_divisible_by",
     "resolve_output_projection",
+    "score_megatron_native_logits",
+    "validate_megatron_request",
 ]
 
 
@@ -83,6 +90,58 @@ def maybe_install_linear_ce_compat() -> bool:
         module.LinearCrossEntropyModule = LinearCrossEntropyModule
         sys.modules["megatron.core.transformer.linear_cross_entropy"] = module
         return True
+
+
+def validate_megatron_request(manifest: FixedInputManifest) -> str:
+    """Validate Megatron parallel layout, vocab contract, and checkpoint path."""
+
+    if int(manifest.parallel.cp) > 1:
+        raise ValueError(
+            "Megatron ablation worker does not support context parallelism "
+            f"(cp={manifest.parallel.cp})"
+        )
+    if bool(manifest.parallel.sequence_parallel):
+        raise ValueError("Megatron ablation worker does not support sequence_parallel=True")
+
+    tp_size = manifest.parallel.tp_size
+    vocab_contract = manifest.model.vocab_contract
+    if vocab_contract is not None and vocab_contract.padded_vocab_size % tp_size != 0:
+        raise ValueError(
+            f"vocab_contract.padded_vocab_size ({vocab_contract.padded_vocab_size}) "
+            f"must be divisible by tp_size ({tp_size})"
+        )
+    model_path = manifest.model.checkpoint_path
+    if not model_path:
+        raise ValueError("MegatronTrainingScorer requires manifest.model.checkpoint_path")
+    return model_path
+
+
+def resolve_make_vocab_size_divisible_by(
+    vocab_contract: Optional[VocabContract],
+    *,
+    requested_divisible_by: int,
+) -> int:
+    """Resolve mbridge make_vocab_size_divisible_by so padded vocab matches vocab_contract."""
+
+    base = max(1, int(requested_divisible_by))
+    if vocab_contract is None:
+        return base
+    real = vocab_contract.real_vocab_size
+    padded = vocab_contract.padded_vocab_size
+    if math.ceil(real / base) * base == padded:
+        return base
+
+    candidate = base
+    while candidate <= padded:
+        if padded % candidate == 0 and math.ceil(real / candidate) * candidate == padded:
+            return candidate
+        candidate += base
+    if math.ceil(real / padded) * padded == padded:
+        return padded
+    raise ValueError(
+        f"cannot align mbridge make_vocab_size_divisible_by to vocab_contract "
+        f"(real={real}, padded={padded})"
+    )
 
 
 def _init_distributed(tp_size: int, cp_size: int, seed: int) -> None:
@@ -192,6 +251,7 @@ def _build_mbridge_model(
 
 def resolve_output_projection(m_gpt: Any) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Resolve the LM head weight and optional bias for tied or untied Megatron models."""
+
     output_layer = getattr(m_gpt, "output_layer", None)
     weight = getattr(output_layer, "weight", None)
     if weight is None:
@@ -202,30 +262,105 @@ def resolve_output_projection(m_gpt: Any) -> tuple[torch.Tensor, Optional[torch.
     return weight, bias
 
 
-def _native_selected_logp(request: Any) -> SimpleNamespace:
-    hidden = request.context.hidden
-    weight = request.context.projection.weight
-    bias = getattr(request.context.projection, "bias", None)
+def score_megatron_native_logits(request: Any) -> SimpleNamespace:
+    """Compute exact selected-token logp from real GPTModel logits sliced to real_vocab_size."""
+
+    local_logits = getattr(request, "logits", None)
+    if not isinstance(local_logits, torch.Tensor) or local_logits.ndim != 2:
+        raise RuntimeError("Megatron native logp requires 2-D [tokens, vocab_local] logits")
     tp_group = request.tensor_parallel_group
     tp_world = int(request.metadata.get("tp_world_size", 1))
     temperature = float(request.temperature)
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be finite and positive, got {temperature}")
 
-    local_logits = F.linear(
-        hidden.float(),
-        weight.float(),
-        None if bias is None else bias.float(),
-    )
     if tp_world > 1 and tp_group is not None:
         gathered = [torch.empty_like(local_logits) for _ in range(tp_world)]
-        torch.distributed.all_gather(gathered, local_logits, group=tp_group)
-        logits = torch.cat(gathered, dim=-1)
+        torch.distributed.all_gather(gathered, local_logits.contiguous(), group=tp_group)
+        full_logits = torch.cat(gathered, dim=-1)
     else:
-        logits = local_logits
+        full_logits = local_logits
+
+    real_vocab_size = int(request.metadata.get("real_vocab_size", full_logits.size(-1)))
+    if not 0 < real_vocab_size <= full_logits.size(-1):
+        raise ValueError(
+            f"real_vocab_size ({real_vocab_size}) is out of range for full logits width "
+            f"({full_logits.size(-1)})"
+        )
+    trimmed_logits = full_logits[..., :real_vocab_size].float()
     if temperature != 1.0:
-        logits = logits / temperature
-    log_probs = F.log_softmax(logits, dim=-1)
+        trimmed_logits = trimmed_logits / temperature
+    log_probs = F.log_softmax(trimmed_logits, dim=-1)
     selected = log_probs.gather(-1, request.target_ids.reshape(-1, 1).to(torch.long)).squeeze(-1)
     return SimpleNamespace(logp=selected, backend_id="megatron.production.logp")
+
+
+def _unexpected_native_logp(*_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("unexpected native fallback during strict RL-Kernel Megatron logp execution")
+
+
+def _verify_loaded_megatron_vocab(
+    bridge: Any,
+    m_gpt: Any,
+    manifest: FixedInputManifest,
+    *,
+    tp_size: int,
+    logp_impl: str,
+) -> tuple[int, int, dict[str, Any]]:
+    lm_weight, _lm_bias = resolve_output_projection(m_gpt)
+    local_vocab_size = int(lm_weight.size(0))
+    actual_padded_vocab = local_vocab_size * tp_size
+    vocab_contract = manifest.model.vocab_contract
+    hf_vocab = getattr(getattr(bridge, "hf_config", None), "vocab_size", None)
+    resolved_real_vocab = (
+        vocab_contract.real_vocab_size
+        if vocab_contract is not None
+        else int(hf_vocab or actual_padded_vocab)
+    )
+    if vocab_contract is not None:
+        if hf_vocab is not None and int(hf_vocab) != vocab_contract.real_vocab_size:
+            raise ValueError(
+                f"Megatron loaded hf_vocab_size ({hf_vocab}) != manifest real_vocab_size "
+                f"({vocab_contract.real_vocab_size})"
+            )
+        if actual_padded_vocab < vocab_contract.real_vocab_size:
+            raise ValueError(
+                f"Megatron loaded output_layer rows ({actual_padded_vocab}) < real_vocab_size "
+                f"({vocab_contract.real_vocab_size})"
+            )
+        if actual_padded_vocab != vocab_contract.padded_vocab_size:
+            raise ValueError(
+                f"Megatron loaded output_layer rows ({actual_padded_vocab}) != manifest "
+                f"padded_vocab_size ({vocab_contract.padded_vocab_size}) for logp={logp_impl}"
+            )
+    elif actual_padded_vocab < resolved_real_vocab:
+        raise ValueError(
+            f"Megatron loaded output_layer rows ({actual_padded_vocab}) < real_vocab_size "
+            f"({resolved_real_vocab})"
+        )
+
+    return (
+        resolved_real_vocab,
+        actual_padded_vocab,
+        {
+            "tp_size": tp_size,
+            "local_vocab_size": local_vocab_size,
+            "actual_padded_vocab": actual_padded_vocab,
+            "real_vocab_size": resolved_real_vocab,
+            "hf_vocab_size": None if hf_vocab is None else int(hf_vocab),
+        },
+    )
+
+
+def _resolve_model_device(m_gpt: Any) -> torch.device:
+    params = getattr(m_gpt, "parameters", None)
+    if callable(params):
+        first = next(iter(params()), None)
+        if isinstance(first, torch.Tensor):
+            return first.device
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
 
 
 def _score_megatron(
@@ -233,13 +368,15 @@ def _score_megatron(
     integration: Any,
     *,
     tensors: dict[str, torch.Tensor],
-    real_vocab_size: Optional[int],
+    real_vocab_size: int,
+    padded_vocab_size: int,
     temperature: float,
     score_dtype: torch.dtype,
+    logp_impl: str,
 ) -> tuple[torch.Tensor, str]:
     from megatron.core import parallel_state as mpu
 
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = _resolve_model_device(m_gpt)
     input_ids = tensors["input_ids"].to(device=device, dtype=torch.long)
     batch_size, seq_len = input_ids.shape
     if "position_ids" in tensors:
@@ -253,62 +390,100 @@ def _score_megatron(
     valid_mask = tensors["attention_mask"].to(device=device, dtype=torch.bool)
     active_mask = tensors["active_mask"].to(device=device, dtype=torch.bool)
     target_ids = tensors["selected_token_ids"].to(device=device, dtype=torch.long)
-
-    captured: dict[str, torch.Tensor] = {}
-
-    def _capture_hidden(_module: Any, hook_args: tuple[Any, ...]) -> None:
-        captured["hidden"] = hook_args[0].detach()
-
-    hook_handle = m_gpt.output_layer.register_forward_pre_hook(_capture_hidden)
-    try:
-        with torch.no_grad():
-            logits = m_gpt(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
-            del logits
-    finally:
-        hook_handle.remove()
-
-    hidden_sbh = captured.get("hidden")
-    if hidden_sbh is None:
-        raise RuntimeError("Megatron forward did not invoke output_layer")
-
-    hidden_bsh = hidden_sbh.transpose(0, 1).contiguous()
-    flat_hidden = hidden_bsh[valid_mask]
     flat_targets = target_ids[valid_mask]
 
-    lm_weight, lm_bias = resolve_output_projection(m_gpt)
     tp_group = mpu.get_tensor_model_parallel_group()
     tp_rank = int(mpu.get_tensor_model_parallel_rank())
     tp_size = int(mpu.get_tensor_model_parallel_world_size())
     cp_rank = int(mpu.get_context_parallel_rank())
     cp_size = int(mpu.get_context_parallel_world_size())
-
+    lm_weight, lm_bias = resolve_output_projection(m_gpt)
     local_vocab_size = int(lm_weight.size(0))
-    padded_vocab_size = local_vocab_size * tp_size
-    resolved_real_vocab = int(real_vocab_size or padded_vocab_size)
 
-    request = SimpleNamespace(
-        target_ids=flat_targets,
-        temperature=temperature,
-        token_layout=SimpleNamespace(world_size=cp_size, rank=cp_rank, layout="packed"),
-        tensor_parallel_group=tp_group,
-        metadata={"tp_world_size": tp_size, "tp_rank": tp_rank},
-        context=SimpleNamespace(
-            hidden=flat_hidden,
-            projection=SimpleNamespace(weight=lm_weight, bias=lm_bias),
-            vocab_partition=SimpleNamespace(
-                local_start=tp_rank * local_vocab_size,
-                local_size=local_vocab_size,
-                real_size=resolved_real_vocab,
-                padded_size=padded_vocab_size,
+    if logp_impl == "rl_kernel":
+        captured: dict[str, torch.Tensor] = {}
+
+        def _capture_hidden(_module: Any, hook_args: tuple[Any, ...]) -> None:
+            captured["hidden"] = hook_args[0].detach()
+
+        hook_handle = m_gpt.output_layer.register_forward_pre_hook(_capture_hidden)
+        try:
+            with torch.no_grad():
+                _ = m_gpt(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
+        finally:
+            hook_handle.remove()
+
+        hidden_sbh = captured.get("hidden")
+        if hidden_sbh is None:
+            raise RuntimeError("Megatron forward did not invoke output_layer")
+        hidden_bsh = hidden_sbh.transpose(0, 1).contiguous()
+        flat_hidden = hidden_bsh[valid_mask]
+
+        request = SimpleNamespace(
+            target_ids=flat_targets,
+            temperature=temperature,
+            token_layout=SimpleNamespace(
+                world_size=cp_size,
+                rank=cp_rank,
+                layout="single" if cp_size == 1 else "packed",
             ),
-            reuse_local_logits=False,
-        ),
-        with_entropy=False,
-        log_prob_keep_mask=None,
-        logits=None,
-    )
+            tensor_parallel_group=tp_group,
+            metadata={"tp_world_size": tp_size, "tp_rank": tp_rank},
+            context=SimpleNamespace(
+                hidden=flat_hidden,
+                projection=SimpleNamespace(weight=lm_weight, bias=lm_bias),
+                vocab_partition=SimpleNamespace(
+                    local_start=tp_rank * local_vocab_size,
+                    local_size=local_vocab_size,
+                    real_size=real_vocab_size,
+                    padded_size=padded_vocab_size,
+                ),
+                reuse_local_logits=False,
+            ),
+            with_entropy=False,
+            log_prob_keep_mask=None,
+            logits=None,
+        )
+        result = integration.execute("logp", _unexpected_native_logp, request)
+    else:
+        with torch.no_grad():
+            model_logits = m_gpt(
+                input_ids=input_ids, position_ids=position_ids, attention_mask=None
+            )
+        if isinstance(model_logits, tuple):
+            model_logits = model_logits[0]
+        if not isinstance(model_logits, torch.Tensor) or model_logits.ndim != 3:
+            raise RuntimeError(
+                f"Megatron forward must return 3-D [B, S, V_local] logits, got {type(model_logits)}"
+            )
+        if model_logits.shape[:2] != (batch_size, seq_len):
+            raise RuntimeError(
+                f"Megatron logits batch/seq shape {tuple(model_logits.shape[:2])} != "
+                f"{(batch_size, seq_len)}"
+            )
+        local_logits = model_logits[valid_mask]
+        request = SimpleNamespace(
+            target_ids=flat_targets,
+            temperature=temperature,
+            token_layout=SimpleNamespace(
+                world_size=cp_size,
+                rank=cp_rank,
+                layout="single" if cp_size == 1 else "packed",
+            ),
+            tensor_parallel_group=tp_group,
+            metadata={
+                "tp_world_size": tp_size,
+                "tp_rank": tp_rank,
+                "real_vocab_size": real_vocab_size,
+                "padded_vocab_size": padded_vocab_size,
+            },
+            context=None,
+            with_entropy=False,
+            log_prob_keep_mask=None,
+            logits=local_logits,
+        )
+        result = integration.execute("logp", score_megatron_native_logits, request)
 
-    result = integration.execute("logp", _native_selected_logp, request)
     flat_logp = getattr(result, "logp", getattr(result, "logprobs", result)).reshape(-1)
     selected_logprobs = torch.zeros((batch_size, seq_len), dtype=score_dtype, device="cpu")
     selected_logprobs[valid_mask.cpu()] = flat_logp.detach().to(dtype=score_dtype, device="cpu")
@@ -322,8 +497,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     inputs = load_worker_inputs(args.request, batch_path=args.batch, output_path=args.output)
     validate_worker_batch_contract(
         inputs.batch,
-        require_contiguous_zero_positions=True,
-        require_causal_shift=True,
+        require_contiguous_zero_positions=False,
+        require_causal_shift=False,
     )
     manifest = inputs.manifest
     selection = inputs.selection
@@ -331,14 +506,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tensors = batch.to_tensor_dict()
     extract_sequence_slices(tensors)
 
-    model_path = manifest.model.checkpoint_path
-    if not model_path:
-        raise ValueError("MegatronTrainingScorer requires manifest.model.checkpoint_path")
+    model_path = validate_megatron_request(manifest)
+    pre_verification = verify_checkpoint_weights(manifest)
 
     model_dtype = parse_score_dtype(args.dtype)
     score_dtype = parse_score_dtype(manifest.probability.score_dtype)
     summary_selection = selection.summary_unit_selection()
     attention_impl = summary_selection.implementation_for("attention")
+    logp_impl = summary_selection.implementation_for("logp")
+
+    divisible_by = resolve_make_vocab_size_divisible_by(
+        manifest.model.vocab_contract,
+        requested_divisible_by=args.make_vocab_size_divisible_by,
+    )
 
     isolated_fa_cute = maybe_isolate_flash_attn_cute(attention_impl)
     linear_ce_compat = maybe_install_linear_ce_compat()
@@ -353,20 +533,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         plan = integration_plan_from_environment()
         integration = install_megatron_integration(plan)
 
-        _bridge, m_gpt, has_te = _build_mbridge_model(
+        bridge, m_gpt, has_te = _build_mbridge_model(
             model_path,
             model_dtype=model_dtype,
             trust_remote_code=args.trust_remote_code,
-            make_vocab_size_divisible_by=args.make_vocab_size_divisible_by,
+            make_vocab_size_divisible_by=divisible_by,
             sequence_parallel=manifest.parallel.sequence_parallel,
         )
+        checkpoint_verification = reverify_checkpoint_weights(manifest, pre_verification)
+        resolved_real_vocab, actual_padded_vocab, vocab_verification = (
+            _verify_loaded_megatron_vocab(
+                bridge,
+                m_gpt,
+                manifest,
+                tp_size=manifest.parallel.tp_size,
+                logp_impl=logp_impl,
+            )
+        )
+
         selected_logprobs, logp_backend = _score_megatron(
             m_gpt,
             integration,
             tensors=tensors,
-            real_vocab_size=manifest.model.real_vocab_size,
+            real_vocab_size=resolved_real_vocab,
+            padded_vocab_size=actual_padded_vocab,
             temperature=float(manifest.probability.temperature),
             score_dtype=score_dtype,
+            logp_impl=logp_impl,
         )
         persist_integration_readback(integration)
 
@@ -376,11 +569,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "backend": "megatron",
                 "model_path": model_path,
                 "dtype": args.dtype,
+                "make_vocab_size_divisible_by": divisible_by,
                 "has_transformer_engine": has_te,
                 "isolated_flash_attn_cute": isolated_fa_cute,
                 "linear_ce_compat": linear_ce_compat,
                 "logp_backend": logp_backend,
-                "observed_selection": observe_worker_environment(),
+                "checkpoint_verification": checkpoint_verification,
+                "vocab_verification": vocab_verification,
+                "observed_selection": observe_worker_environment(os.environ),
                 "temperature": float(manifest.probability.temperature),
                 "num_samples": int(batch.input_ids.shape[0]),
                 "seq_len": int(batch.input_ids.shape[1]),

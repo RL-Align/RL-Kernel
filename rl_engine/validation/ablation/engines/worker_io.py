@@ -20,6 +20,7 @@ from rl_engine.validation.ablation._common import (
     read_json_object,
     score_dtype_name,
 )
+from rl_engine.validation.ablation.dumper import verify_checkpoint_weights
 from rl_engine.validation.ablation.fixed_input import (
     FixedInputManifest,
     fixed_input_manifest_from_dict,
@@ -40,6 +41,7 @@ __all__ = [
     "observe_worker_environment",
     "parse_score_dtype",
     "persist_integration_readback",
+    "reverify_checkpoint_weights",
     "save_worker_output",
     "score_dtype_name",
     "validate_worker_batch_contract",
@@ -282,6 +284,26 @@ def observe_worker_environment(env: Mapping[str, str] | None = None) -> dict[str
     return {
         "selection": selection.to_dict(),
         "env_keys_present": env_keys_present,
+    }
+
+
+def reverify_checkpoint_weights(
+    manifest: FixedInputManifest,
+    pre_verification: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Re-verify checkpoint weights after model loading and fail closed on drift."""
+
+    post_verification = verify_checkpoint_weights(manifest)
+    if post_verification.get("checkpoint_digest") != pre_verification.get(
+        "checkpoint_digest"
+    ) or post_verification.get("files") != pre_verification.get("files"):
+        raise RuntimeError("checkpoint weights changed on disk during model loading")
+    return {
+        "verified": True,
+        "digest_mode": str(post_verification["digest_mode"]),
+        "resolved_checkpoint_path": str(post_verification["checkpoint_path"]),
+        "checkpoint_digest": str(post_verification["checkpoint_digest"]),
+        "num_files": len(post_verification.get("files", ())),
     }
 
 

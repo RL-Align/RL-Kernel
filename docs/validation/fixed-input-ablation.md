@@ -1,6 +1,6 @@
 # Fixed-Input Ablation Harness
 
-Status: V0, stage 3 (part A: framework hardening) of 4
+Status: V0, stage 3 (part B: dual-engine implementation) of 4
 
 Related work:
 
@@ -135,10 +135,26 @@ comparator reports numerical failures honestly.
   pure worker-side I/O and preflight module providing `WorkerInputs`,
   `load_worker_inputs()`, `validate_worker_batch_contract()` (active/attention
   subset, contiguous `0..L-1` positions, causal next-token shift),
-  `persist_integration_readback()`, and `observe_worker_environment()`.
-- **`VllmRolloutScorer`** (`rl_engine/validation/ablation/engines/vllm_scorer.py`, `vllm_worker.py`)
-  and **`MegatronTrainingScorer`** (`rl_engine/validation/ablation/engines/megatron_scorer.py`, `megatron_worker.py`):
-  isolated engine adapters using `worker_io` and `SubprocessEngineScorer`.
+  `reverify_checkpoint_weights()`, `persist_integration_readback()`, and
+  `observe_worker_environment()`.
+- **`VllmRolloutScorer`** (`rl_engine/validation/ablation/engines/vllm_scorer.py`, `vllm_worker.py`):
+  isolated vLLM rollout adapter enforcing pre-launch and worker-side `cp == 1`,
+  `sequence_parallel=False`, `vocab_contract` compatibility, and
+  `max_model_len >= max_recovered_prompt_len + 1` (default
+  `max(2048, max_recovered_prompt_len + 1)`). The worker verifies checkpoint
+  SHA-256 digests before and after model loading, validates physical `lm_head`
+  (and tied `embed_tokens`) row counts against `vocab_contract`, and wraps
+  `GPUModelRunner._get_prompt_logprobs_dict` so `rl_kernel` `logp` scores every
+  prompt target token through `integration.execute("logp", ...)` (and `native`
+  scales logits by `temperature`) while emitting `prompt_logp_evidence`.
+- **`MegatronTrainingScorer`** (`rl_engine/validation/ablation/engines/megatron_scorer.py`, `megatron_worker.py`):
+  isolated Megatron-Core training adapter enforcing pre-launch and worker-side
+  `cp == 1`, `sequence_parallel=False`, `vocab_contract` divisibility, and
+  pre/post-load `verify_checkpoint_weights(manifest)`. The worker resolves
+  `make_vocab_size_divisible_by` to match `vocab_contract`, verifies loaded
+  `output_layer` shard dimensions, consumes `GPTModel` logits directly sliced to
+  `real_vocab_size` on `native` `logp`, and routes `rl_kernel` `logp` through
+  `LinearLogpWrapper`.
 - **`ReadbackCollector`, `ReadbackPolicy`, & `ReadbackEvidence`** (`rl_engine/validation/ablation/readback.py`):
   single source of truth for readback validation within the fixed-input
   ablation harness (not governing the legacy `rocm.py` harness). Aggregates

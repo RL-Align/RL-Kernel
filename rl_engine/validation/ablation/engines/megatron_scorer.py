@@ -12,7 +12,7 @@ from rl_engine.validation.ablation.engines.subprocess_scorer import SubprocessEn
 from rl_engine.validation.ablation.readback import ReadbackCollector
 from rl_engine.validation.ablation.scoring import ScorerExecutionError, ScoringContext
 from rl_engine.validation.ablation.selection import GroupSelection
-from rl_engine.validation.cross_config.schema import ScoreSide
+from rl_engine.validation.cross_config.schema import CanonicalScoringBatch, ScoreSide
 
 __all__ = ["MegatronTrainingScorer"]
 
@@ -74,6 +74,14 @@ class MegatronTrainingScorer(SubprocessEngineScorer):
             "seed": self.seed,
             "trust_remote_code": self.trust_remote_code,
         }
+
+    def validate_preflight(
+        self,
+        batch: CanonicalScoringBatch,
+        selection: GroupSelection,
+        context: ScoringContext,
+    ) -> None:
+        super().validate_preflight(batch, selection, context)
 
     def build_worker_args(
         self,
