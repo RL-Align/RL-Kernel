@@ -3,6 +3,7 @@
 
 import argparse
 import importlib
+import os
 import types
 
 import pytest
@@ -10,6 +11,7 @@ import torch
 
 from rl_engine.backends.cuda.gemm.det_gemm import _EXT_AVAILABLE as _STRICT_GEMM_AVAILABLE
 from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
+from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
 from rl_engine.integrations.orchestrators.miles import install as install_module
 from rl_engine.integrations.orchestrators.miles.config import MilesConfig
 from rl_engine.integrations.orchestrators.miles.install import (
@@ -20,6 +22,13 @@ from rl_engine.integrations.orchestrators.miles.install import (
 from rl_engine.runtime.plan import IntegrationPlan
 
 _NATIVE_PLAN = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="P/P")
+_ENVIRONMENT_VARIABLES = (
+    "RL_KERNEL_MILES_INTEGRATION",
+    "RL_KERNEL_ATTENTION_CASE",
+    "RL_KERNEL_FFN_CASE",
+    "RL_KERNEL_LOGP_CASE",
+    "RL_KERNEL_READBACK_DIR",
+)
 
 
 class _FakeAttention(torch.nn.Module):
@@ -28,7 +37,9 @@ class _FakeAttention(torch.nn.Module):
 
 
 @pytest.fixture(autouse=True)
-def _clean_megatron_registry():
+def _clean_megatron_registry(monkeypatch):
+    for name in _ENVIRONMENT_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
     clear_active_integration("megatron")
     yield
     clear_active_integration("megatron")
@@ -52,6 +63,14 @@ def _callback_args(**overrides):
     }
     values.update(overrides)
     return types.SimpleNamespace(**values)
+
+
+def _readback_value(name: str, tmp_path) -> str | None:
+    if name == "none":
+        return None
+    if name == "empty":
+        return ""
+    return str(tmp_path / name)
 
 
 def test_disabled_config_keeps_process_native(tmp_path):
@@ -81,12 +100,37 @@ def test_reinstall_same_plan_is_idempotent():
     assert first is second
 
 
+def test_reinstall_same_plan_and_readback_is_idempotent(tmp_path):
+    config = _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path))
+
+    first = install_from_config(config, attention_classes=[], ffn_classes=[])
+    second = install_from_config(config, attention_classes=[], ffn_classes=[])
+
+    assert first is second
+
+
 def test_reinstall_different_plan_raises():
     install_from_config(_enabled_config(_NATIVE_PLAN), attention_classes=[], ffn_classes=[])
     rerouted = IntegrationPlan.from_case_ids(attention="P/R", ffn="P/P", logp="P/P")
 
     with pytest.raises(RuntimeError, match="already installed with another plan"):
         install_from_config(_enabled_config(rerouted), attention_classes=[], ffn_classes=[])
+
+
+@pytest.mark.parametrize(("first", "second"), [("none", "path"), ("path", "empty")])
+def test_reinstall_same_plan_with_different_readback_raises(tmp_path, first, second):
+    install_from_config(
+        _enabled_config(_NATIVE_PLAN, readback_dir=_readback_value(first, tmp_path)),
+        attention_classes=[],
+        ffn_classes=[],
+    )
+
+    with pytest.raises(RuntimeError, match="another readback directory"):
+        install_from_config(
+            _enabled_config(_NATIVE_PLAN, readback_dir=_readback_value(second, tmp_path)),
+            attention_classes=[],
+            ffn_classes=[],
+        )
 
 
 def test_disabled_config_conflicts_with_active_integration():
@@ -98,7 +142,6 @@ def test_disabled_config_conflicts_with_active_integration():
 
 def test_custom_megatron_init_disabled_stays_native(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_MILES_INTEGRATION", "0")
-    monkeypatch.delenv("RL_KERNEL_READBACK_DIR", raising=False)
 
     assert custom_megatron_init(None) is None
     assert get_active_integration("megatron") is None
@@ -109,7 +152,6 @@ def test_custom_megatron_init_enabled_installs(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "P/P")
     monkeypatch.setenv("RL_KERNEL_FFN_CASE", "P/P")
     monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "P/P")
-    monkeypatch.delenv("RL_KERNEL_READBACK_DIR", raising=False)
 
     integration = custom_megatron_init(None)
 
@@ -129,6 +171,64 @@ def test_rl_kernel_logprob_records_hook_and_readback_file(monkeypatch, tmp_path)
     files = list(tmp_path.iterdir())
     assert len(files) == 1
     assert files[0].name.startswith("megatron-training-")
+
+
+def test_callback_empty_readback_does_not_fall_back_to_environment(monkeypatch, tmp_path):
+    env_readback = tmp_path / "from-env"
+    env_readback.mkdir()
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(env_readback))
+    monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: ())
+    monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: ())
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_ffn_case="P/P",
+        rl_kernel_logp_case="R/P",
+        rl_kernel_readback_dir="",
+    )
+
+    integration = custom_megatron_init(args)
+
+    assert integration is not None
+    assert integration._readback_dir is None
+    assert "RL_KERNEL_READBACK_DIR" not in os.environ
+    assert list(env_readback.iterdir()) == []
+
+
+def test_callback_only_install_syncs_plan_environment_and_readback(monkeypatch, tmp_path):
+    monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: ())
+    monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: ())
+    for name in (
+        "RL_KERNEL_ATTENTION_CASE",
+        "RL_KERNEL_FFN_CASE",
+        "RL_KERNEL_LOGP_CASE",
+    ):
+        assert name not in os.environ
+    readback_dir = tmp_path / "readback"
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_ffn_case="P/R",
+        rl_kernel_logp_case="R/P",
+        rl_kernel_readback_dir=f" {readback_dir} ",
+    )
+    expected_plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="R/P")
+
+    try:
+        integration = custom_megatron_init(args)
+
+        assert integration is not None
+        assert integration.plan == expected_plan
+        assert os.environ["RL_KERNEL_ATTENTION_CASE"] == "P/P"
+        assert os.environ["RL_KERNEL_FFN_CASE"] == "P/R"
+        assert os.environ["RL_KERNEL_LOGP_CASE"] == "R/P"
+        assert os.environ["RL_KERNEL_READBACK_DIR"] == str(readback_dir)
+        assert integration._readback_dir == str(readback_dir)
+        readback_files = list(readback_dir.iterdir())
+        assert len(readback_files) == 1
+        assert readback_files[0].name.startswith("megatron-training-")
+    finally:
+        clear_active_integration("megatron")
 
 
 @pytest.mark.skipif(_STRICT_GEMM_AVAILABLE, reason="strict GEMM extension is available")

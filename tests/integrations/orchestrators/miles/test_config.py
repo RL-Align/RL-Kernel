@@ -77,6 +77,17 @@ def test_invalid_enable_flag_is_rejected(monkeypatch, value):
         MilesConfig.from_environment()
 
 
+@pytest.mark.parametrize("value", ["invalid", ""])
+def test_disabled_environment_ignores_invalid_case(monkeypatch, value):
+    monkeypatch.setenv("RL_KERNEL_MILES_INTEGRATION", "0")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", value)
+
+    config = MilesConfig.from_environment()
+
+    assert config.enabled is False
+    assert config.plan.cases["logp"].case_id == "P/P"
+
+
 @pytest.mark.parametrize("module", ["attention", "ffn", "logp"])
 @pytest.mark.parametrize(
     ("case", "training", "rollout"),
@@ -88,6 +99,7 @@ def test_invalid_enable_flag_is_rejected(monkeypatch, value):
     ],
 )
 def test_plan_routes_each_module(monkeypatch, module, case, training, rollout):
+    monkeypatch.setenv("RL_KERNEL_MILES_INTEGRATION", "1")
     monkeypatch.setenv(f"RL_KERNEL_{module.upper()}_CASE", case)
     config = MilesConfig.from_environment()
 
@@ -153,18 +165,20 @@ def test_resolve_falls_back_field_by_field(monkeypatch):
     assert config.readback_dir == "/tmp/from-env"
 
 
-def test_resolve_without_arguments_matches_environment(monkeypatch):
+def test_resolve_without_arguments_reads_environment(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_MILES_INTEGRATION", "1")
     monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", "/tmp/from-env")
 
     resolved = MilesConfig.resolve(None)
-    parsed = MilesConfig.from_environment()
 
-    assert resolved.enabled is parsed.enabled
+    assert resolved.enabled is True
     assert {name: case.case_id for name, case in resolved.plan.cases.items()} == {
-        name: case.case_id for name, case in parsed.plan.cases.items()
+        "attention": "P/P",
+        "ffn": "P/P",
+        "logp": "R/P",
     }
-    assert resolved.readback_dir == parsed.readback_dir
+    assert resolved.readback_dir == "/tmp/from-env"
 
 
 def test_resolve_rejects_invalid_callback_flag():
@@ -177,12 +191,26 @@ def test_resolve_accepts_boolean_callback_flag():
     assert MilesConfig.resolve(_callback_args(rl_kernel_miles_enabled=False)).enabled is False
 
 
-def test_resolve_empty_callback_readback_disables_it(monkeypatch):
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("rl_kernel_attention_case", ""),
+        ("rl_kernel_ffn_case", "   "),
+        ("rl_kernel_logp_case", "invalid"),
+    ],
+)
+def test_resolve_rejects_blank_or_invalid_callback_case(field, value):
+    with pytest.raises(ValueError, match=field):
+        MilesConfig.resolve(_callback_args(rl_kernel_miles_enabled="1", **{field: value}))
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_resolve_empty_callback_readback_stays_explicitly_disabled(monkeypatch, value):
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", "/tmp/from-env")
 
-    config = MilesConfig.resolve(_callback_args(rl_kernel_readback_dir=""))
+    config = MilesConfig.resolve(_callback_args(rl_kernel_readback_dir=value))
 
-    assert config.readback_dir is None
+    assert config.readback_dir == ""
 
 
 def test_resolve_strips_callback_readback():

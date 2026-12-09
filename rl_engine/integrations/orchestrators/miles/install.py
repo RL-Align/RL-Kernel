@@ -21,6 +21,7 @@ no integration state is created.
 from __future__ import annotations
 
 import logging
+import os
 from argparse import ArgumentParser
 from collections.abc import Iterable
 from typing import Any
@@ -36,6 +37,7 @@ from rl_engine.integrations.orchestrators.miles.config import (
     CALLBACK_READBACK_FIELD,
     MilesConfig,
 )
+from rl_engine.runtime.plan import configure_integration_environment
 
 CUSTOM_MEGATRON_INIT_PATH = (
     "rl_engine.integrations.orchestrators.miles.install.custom_megatron_init"
@@ -53,16 +55,30 @@ def callback_arguments(parser: ArgumentParser) -> None:
     parser.add_argument("--rl-kernel-readback-dir", dest=CALLBACK_READBACK_FIELD, default=None)
 
 
+def _sync_installation_environment(config: MilesConfig) -> str | None:
+    """Export the plan and resolve the readback sentinel before installing."""
+
+    configure_integration_environment(config.plan)
+    if config.readback_dir is None:
+        return None
+    if config.readback_dir == "":
+        os.environ.pop("RL_KERNEL_READBACK_DIR", None)
+        return ""
+    os.environ["RL_KERNEL_READBACK_DIR"] = config.readback_dir
+    return config.readback_dir
+
+
 def custom_megatron_init(args: Any = None) -> Any:
     """Install in this Megatron worker when the callback config or environment enables it."""
     config = MilesConfig.resolve(args)
     if not config.enabled:
         logger.info("miles integration disabled; Megatron worker stays native")
         return None
+    readback_dir = _sync_installation_environment(config)
     return initialize_from_environment(
         args,
         plan=config.plan,
-        readback_dir=config.readback_dir,
+        readback_dir=readback_dir,
     )
 
 
@@ -83,16 +99,17 @@ def install_from_config(
                 "integration is already active in this process"
             )
         return None
+    readback_dir = _sync_installation_environment(config)
     integration = install_megatron_integration(
         config.plan,
         attention_classes=attention_classes,
         ffn_classes=ffn_classes,
-        readback_dir=config.readback_dir,
+        readback_dir=readback_dir,
     )
     logger.info(
         "miles integration installed: plan=%s readback_dir=%s",
         {module: case.case_id for module, case in config.plan.cases.items()},
-        config.readback_dir,
+        readback_dir,
     )
     return integration
 

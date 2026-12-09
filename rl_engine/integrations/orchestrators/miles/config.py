@@ -9,7 +9,12 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-from rl_engine.runtime.plan import IntegrationPlan, integration_plan_from_environment
+from rl_engine.runtime.plan import (
+    IntegrationPlan,
+    OperatorAblationCase,
+    integration_plan_from_environment,
+    operator_ablation_case,
+)
 
 CALLBACK_ENABLED_FIELD = "rl_kernel_miles_enabled"
 CALLBACK_CASE_FIELDS = {
@@ -37,6 +42,20 @@ def _callback_value(args: Any, field: str) -> Any:
     return None if args is None else getattr(args, field, None)
 
 
+def _resolve_case(module: str, args: Any) -> OperatorAblationCase:
+    field = CALLBACK_CASE_FIELDS[module]
+    value = _callback_value(args, field)
+    case_id = (
+        str(value).strip()
+        if value is not None
+        else os.getenv(f"RL_KERNEL_{module.upper()}_CASE", "P/P").strip()
+    )
+    try:
+        return operator_ablation_case(module, case_id)
+    except ValueError as exc:
+        raise ValueError(f"{field} has invalid integration case {case_id!r}") from exc
+
+
 @dataclass(frozen=True)
 class MilesConfig:
     enabled: bool
@@ -45,13 +64,22 @@ class MilesConfig:
 
     @classmethod
     def from_environment(cls) -> MilesConfig:
+        enabled = parse_flag(
+            os.getenv("RL_KERNEL_MILES_INTEGRATION", "0"),
+            source="RL_KERNEL_MILES_INTEGRATION",
+        )
+        readback_dir = os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+        if not enabled:
+            # A disabled worker must not fail on unset or invalid case variables.
+            return cls(
+                enabled=False,
+                plan=IntegrationPlan.from_case_ids(),
+                readback_dir=readback_dir,
+            )
         return cls(
-            enabled=parse_flag(
-                os.getenv("RL_KERNEL_MILES_INTEGRATION", "0"),
-                source="RL_KERNEL_MILES_INTEGRATION",
-            ),
+            enabled=True,
             plan=integration_plan_from_environment(),
-            readback_dir=os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None,
+            readback_dir=readback_dir,
         )
 
     @classmethod
@@ -74,8 +102,11 @@ class MilesConfig:
             )
         )
         readback_value = _callback_value(args, CALLBACK_READBACK_FIELD)
+        readback_dir: str | None
         if readback_value is not None:
-            readback_dir = str(readback_value).strip() or None
+            # An explicit empty value disables readback instead of falling back
+            # to an inherited RL_KERNEL_READBACK_DIR.
+            readback_dir = str(readback_value).strip()
         else:
             readback_dir = os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
         if not enabled:
@@ -86,20 +117,10 @@ class MilesConfig:
                 plan=IntegrationPlan.from_case_ids(),
                 readback_dir=readback_dir,
             )
-        cases: dict[str, str] = {}
-        for module, field in CALLBACK_CASE_FIELDS.items():
-            value = _callback_value(args, field)
-            cases[module] = (
-                str(value)
-                if value is not None
-                else os.getenv(f"RL_KERNEL_{module.upper()}_CASE", "P/P")
-            )
         return cls(
             enabled=True,
-            plan=IntegrationPlan.from_case_ids(
-                attention=cases["attention"],
-                ffn=cases["ffn"],
-                logp=cases["logp"],
+            plan=IntegrationPlan(
+                {module: _resolve_case(module, args) for module in CALLBACK_CASE_FIELDS}
             ),
             readback_dir=readback_dir,
         )
