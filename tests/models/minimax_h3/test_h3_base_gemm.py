@@ -65,6 +65,30 @@ class TestBackendChoice:
         assert bg.backend(0) == "triton"
         assert queried == [0, 1]
 
+    def test_unit_gemms_declines_what_it_cannot_batch(self, monkeypatch):
+        x = torch.zeros(16, 64, dtype=torch.bfloat16)
+        w = torch.zeros(32, 64, dtype=torch.bfloat16)
+        assert bg.unit_gemms(x, w, 4) is None  # CPU operands: quack does not apply
+        cuda_like = []
+        monkeypatch.setattr(bg, "_quack_applies", lambda *a: cuda_like.append(a) or True)
+        monkeypatch.setattr(bg.torch.cuda, "current_device", lambda: None)
+        monkeypatch.setattr(bg, "_quack_gemm", lambda: lambda a, b, **k: ("batched", a, b))
+        assert bg.unit_gemms(x, w, 1) is None  # one unit: nothing to batch
+        assert bg.unit_gemms(x, w, 16) is None  # width 4: unit starts not 16-byte aligned
+        assert bg.unit_gemms(x[:, :60], w[:, :60], 4) is None  # width 15
+        assert bg.unit_gemms(x.float(), w.float(), 4) is None
+        assert bg.unit_gemms(x.t().contiguous().t(), w, 4) is None  # x not unit-strided in K
+        assert not cuda_like
+        tag, a, b = bg.unit_gemms(x, w, 4)
+        assert tag == "batched" and a.shape == (4, 16, 16) and b.shape == (4, 16, 32)
+        assert a.stride() == (16, 64, 1) and b.stride() == (16, 1, 64)  # views, no copy
+        assert a.data_ptr() == x.data_ptr() and b.data_ptr() == w.data_ptr()
+        for i in range(4):
+            assert torch.equal(a[i], x[:, i * 16 : (i + 1) * 16])
+            assert torch.equal(b[i], w[:, i * 16 : (i + 1) * 16].t())
+        monkeypatch.setattr(bg, "BATCHED_UNITS", False)
+        assert bg.unit_gemms(x, w, 4) is None
+
     def test_tma_layout(self):
         x = torch.zeros(16, 32, dtype=torch.bfloat16)
         assert bg._tma_layout(x) and bg._tma_layout(x.t())
@@ -131,6 +155,23 @@ def test_quack_gives_the_triton_bytes(monkeypatch, layout, out_dtype):
             ran_quack = len(calls) > before
             # a transposed A with an M that is not a multiple of 8 is not a TMA layout
             assert ran_quack == (layout != "a_t" or m % 8 == 0), (m, layout)
+
+
+@pytest.mark.parametrize("units", [2, 4, 8])
+@pytest.mark.parametrize(("t", "n", "k"), [(269, 5376, 5376), (2148, 5376, 14336), (333, 64, 1792)])
+def test_unit_gemms_give_each_unit_gemm_bytes(monkeypatch, units, t, n, k):
+    _quack_or_skip()
+    monkeypatch.setenv(bg.ENV, "quack")
+    gen = torch.Generator(device="cuda").manual_seed(units)
+    x = torch.randn(t, k + 64, generator=gen, device="cuda").bfloat16()[:, 64:]  # a strided view
+    w = torch.randn(n, k, generator=gen, device="cuda").bfloat16()
+    got = bg.unit_gemms(x, w, units)
+    assert got is not None and got.shape == (units, t, n) and got.is_contiguous()
+    width = k // units
+    for i in range(units):
+        cols = slice(i * width, (i + 1) * width)
+        want = bg.gemm(x[:, cols], w[:, cols], b_t=True, out_dtype=torch.float32)
+        assert torch.equal(_bits(got[i]), _bits(want)), (i, t, n, k, units)
 
 
 def test_what_quack_cannot_take_runs_triton(monkeypatch):

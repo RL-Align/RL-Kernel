@@ -232,6 +232,9 @@ def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) ->
     check_tp_size(tp)
     local = UNITS // tp
     unit = x.shape[1] // local
+    batched = bg.unit_gemms(x, w, local) if kernel is bg.gemm else None
+    if batched is not None:  # one launch for all units, the same bytes as the loop below
+        return unit_sum([[batched[i]] for i in range(local)])
     parts = [
         kernel(
             x[:, i * unit : (i + 1) * unit],

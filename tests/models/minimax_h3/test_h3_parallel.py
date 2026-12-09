@@ -96,6 +96,19 @@ class TestCanonicalReduction:
         assert torch.equal(tree_add(parts), full)
         assert torch.equal(par.row_parallel_linear(x, w), full.bfloat16())
 
+    @pytest.mark.parametrize("tp", [1, 2, 4])
+    def test_row_parallel_units_in_one_launch_give_the_loop_bytes(self, monkeypatch, tp):
+        """``base_gemm.unit_gemms`` (one batched launch) against one GEMM per unit."""
+        _triton()
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
+
+        gen = torch.Generator().manual_seed(tp)
+        x = torch.randn(269, 14336 // tp, generator=gen).bfloat16().cuda()
+        w = (torch.randn(5376, 14336 // tp, generator=gen) / 120).bfloat16().cuda()
+        batched = par._units_partial(x, w, tp)
+        monkeypatch.setattr(bg, "BATCHED_UNITS", False)
+        assert torch.equal(batched, par._units_partial(x, w, tp))
+
     def test_row_parallel_close_to_fp64(self):
         _triton()
         gen = torch.Generator().manual_seed(2)
