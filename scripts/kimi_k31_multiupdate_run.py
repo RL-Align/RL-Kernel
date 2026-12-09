@@ -129,6 +129,15 @@ def main(argv: list[str] | None = None) -> int:
         help="override the launcher's fixture default (0.7); the 13-layer fixture at rollout "
         "TP4 on a 95 GB GPU needs more, since its weights alone take about 61 GB per GPU",
     )
+    p.add_argument(
+        "--lora-base-cpu-backup",
+        choices=("on", "off"),
+        default="on",
+        help="on (the recipe default): SGLang keeps a pinned host copy of the frozen base across "
+        "pauses. off: the trainer keeps that copy instead and re-sends the base at every weight "
+        "sync, so SGLang's release no longer copies its weights to host (13 layers at rollout "
+        "TP4: about 61 GB per GPU)",
+    )
     p.add_argument("--dry-run", action="store_true", help="write launch.json only")
     a = p.parse_args(argv)
 
@@ -187,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         rollout_tp_size=a.rollout_tp or min(8, gpus),
         lora_rank=32,
         lora_alpha=64,
+        lora_base_cpu_backup=a.lora_base_cpu_backup == "on",
         reward_model="deterministic_random",
         num_rollout=a.num_rollout,
         rollout_batch_size=a.rollout_batch_size,
@@ -223,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         "arith": a.arith or "default",
         "num_rollout": a.num_rollout,
         "hardware": args.hardware,
+        "lora_base_cpu_backup": args.lora_base_cpu_backup,
         "nodes": a.nodes,
         "gpus_per_node": a.gpus_per_node,
         "trainer": {
