@@ -140,9 +140,13 @@ SiTU-GLU, so it is not a K3.1 expert kernel.
 ## Open items
 
 * Semantics anchor: the TP1 reference is compared with item 29's full93 train logp on the
-  same tokens (S0_train, 2848 rows). Item 29 runs its own op stack (det-GEMM midpoint
-  K-tree, fixed-tree indexer, `k31_chain.run_layer`), so this is a distance, not bits;
-  the bitwise claims of item 38 are layout invariance of one chain.
+  same tokens (S0_train, 2848 rows, sha256 `bd4e99c7...`). Item 29 runs its own op stack
+  (det-GEMM midpoint K-tree, fixed-tree indexer, `k31_chain.run_layer`), so this is a
+  distance, not bits; the bitwise claims of item 38 are layout invariance of one chain.
+  B200 result: mean |dlogp| 0.0153, p99 0.283, max 0.996 (236/2848 rows equal);
+  nll_mean 0.4521 vs 0.4500. The gap sits where the indexer selects: request 0 (2304
+  tokens) is 8.6e-5 over its first 2048 rows and 5.3e-3 after (top-2048 active); the
+  short requests (416, 128) are 0.078 and 0.075.
 * #956's contract defaults `q_a`/`kv_a` eps to the config `rms_norm_eps` (1e-5); item
   27 uses the `KimiRMSNorm` default 1e-6. The SM90 path passes 1e-6 explicitly.
 * Post-update adapter sync uses #991's native Miles launcher unchanged, on 4 B200
