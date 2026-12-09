@@ -11,11 +11,15 @@ reports per call:
   launch cost the CPU pays);
 * ``gpu_us``: CUDA-event time of the loop / calls (when the GPU is the bottleneck, this
   approaches ``wall_us``);
-* ``kernels``: CUDA kernel names launched by one call (from ``torch.profiler``).
+* ``kernels``: CUDA kernel names launched by one call (from ``torch.profiler``);
+* ``bits``: a digest of the output; operands depend only on the shape, so digests of
+  different paths compare.
 
 Paths: ``mm`` (``torch.mm(a, w.t())`` with the process's current BLAS preference),
-``mm_lt`` (the same after ``preferred_blas_library("cublaslt")``), ``det``
-(``det_gemm_linear``, SM90 only) and ``det_fast`` when present.
+``mm_lt`` (the same after ``preferred_blas_library("cublaslt")``), ``lt_cached``
+(``_C.det_gemm_cublaslt_cached`` under the cuBLASLt preference: the same cuBLASLt call with
+its algorithm cached per shape) and ``det`` (``det_gemm_linear``, SM90 only; set
+``RL_KERNEL_DET_GEMM_LT_CACHE=1`` to route it through the cached op).
 """
 
 from __future__ import annotations
@@ -43,6 +47,12 @@ def _paths(names: list[str]) -> dict[str, Gemm]:
     for name in names:
         if name in ("mm", "mm_lt"):
             paths[name] = lambda a, w: torch.mm(a, w.t())
+        elif name == "lt_cached":
+            from rl_engine.backends.extension import _C
+
+            if _C is None or not hasattr(_C, "det_gemm_cublaslt_cached"):
+                raise RuntimeError("extension built without det_gemm_cublaslt_cached")
+            paths[name] = lambda a, w: _C.det_gemm_cublaslt_cached(a, w, None)
         elif name == "det":
             from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear
 
@@ -88,14 +98,22 @@ def measure(fn: Gemm, a: torch.Tensor, w: torch.Tensor, calls: int, repeats: int
     }
 
 
+def operands(rows: int, n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator().manual_seed(rows * 1_000_003 + n * 1_009 + k)
+    w = torch.randn(n, k, generator=gen).bfloat16().cuda()
+    a = torch.randn(rows, k, generator=gen).bfloat16().cuda()
+    return a, w
+
+
 def bits_digest(fn: Gemm, a: torch.Tensor, w: torch.Tensor) -> str:
-    out = fn(a, w).contiguous().view(torch.int16).cpu()
-    return f"{int(out.long().sum())}:{int((out.long() * torch.arange(out.numel()).view_as(out)).sum())}"
+    out = fn(a, w).contiguous().view(torch.int16).cpu().long()
+    weighted = int((out * torch.arange(out.numel()).view_as(out)).sum())
+    return f"{int(out.sum())}:{weighted}"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--paths", default="mm,mm_lt,det")
+    parser.add_argument("--paths", default="mm,mm_lt,lt_cached,det")
     parser.add_argument("--rows", default="1,4,32,256,2048")
     parser.add_argument(
         "--shapes", default="1536x2048,2048x768", help="N x K per GEMM (Qwen3-30B-A3B experts)"
@@ -116,18 +134,22 @@ def main(argv: list[str] | None = None) -> int:
         "RL_KERNEL_DET_GEMM_BACKEND": os.environ.get("RL_KERNEL_DET_GEMM_BACKEND"),
     }
     results: dict[str, Any] = {}
-    gen = torch.Generator().manual_seed(7)
-    for name, fn in _paths(args.paths.split(",")).items():
-        if name == "mm_lt":
+    try:
+        paths = _paths(args.paths.split(","))
+    except RuntimeError as exc:
+        print(f"path setup failed: {exc}")
+        return 2
+    for name, fn in paths.items():
+        if name in ("mm_lt", "lt_cached"):
             torch.backends.cuda.preferred_blas_library("cublaslt")
         env[f"blas_{name}"] = str(torch.backends.cuda.preferred_blas_library())
         per_path: dict[str, Any] = {}
         try:
             for shape in args.shapes.split(","):
                 n, k = (int(v) for v in shape.split("x"))
-                w = torch.randn(n, k, generator=gen).bfloat16().cuda()
                 for rows in (int(v) for v in args.rows.split(",")):
-                    a = torch.randn(rows, k, generator=gen).bfloat16().cuda()
+                    # Same operands for every path, so bit digests compare across paths.
+                    a, w = operands(rows, n, k)
                     cell = measure(fn, a, w, args.calls, args.repeats)
                     cell["kernels"] = _kernels(fn, a, w)
                     cell["bits"] = bits_digest(fn, a, w)
@@ -135,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - recorded per path
             per_path["error"] = f"{type(exc).__name__}: {str(exc).splitlines()[0]}"
         results[name] = per_path
-        if name == "mm_lt":
+        if name in ("mm_lt", "lt_cached"):
             torch.backends.cuda.preferred_blas_library("default")
     payload = {"environment": env, "results": results}
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -145,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(cell, dict):
                 print(
                     f"{name:7s} {key:16s} wall {cell['wall_us']:8.1f} host {cell['host_us']:8.1f} "
-                    f"gpu {cell['gpu_us']:8.1f} us  {cell['bits']}  {','.join(cell['kernels'])[:90]}"
+                    f"gpu {cell['gpu_us']:8.1f} us  {cell['bits']}  "
+                    f"{','.join(cell['kernels'])[:90]}"
                 )
             else:
                 print(f"{name:7s} {key}: {cell}")
