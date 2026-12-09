@@ -259,6 +259,13 @@ torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc);
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+// Cached-algorithm cuBLASLt path of the strict cublaslt_nosplitk backend
+torch::Tensor det_gemm_cublaslt_cached(torch::Tensor a, torch::Tensor weight,
+                                       std::optional<torch::Tensor> out);
+std::vector<int64_t> det_gemm_cublaslt_cache_stats();
+void det_gemm_cublaslt_cache_clear();
+#endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
 torch::Tensor silu_forward_cuda(torch::Tensor x);
 torch::Tensor silu_backward_cuda(torch::Tensor dy, torch::Tensor x);
@@ -748,6 +755,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "det_gemm_db_transposed",
         &det_gemm_db_transposed,
         "Batch-invariant deterministic GEMM backward in canonical [N,K] layout");
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    m.def("det_gemm_cublaslt_cached", &det_gemm_cublaslt_cached,
+          "a @ weight.T through the torch cuBLASLt call with its algorithm cached per shape",
+          py::arg("a"), py::arg("weight"), py::arg("out") = py::none());
+    m.def("det_gemm_cublaslt_cache_stats", &det_gemm_cublaslt_cache_stats,
+          "[cached plans, heuristic queries, cache hits] of det_gemm_cublaslt_cached");
+    m.def("det_gemm_cublaslt_cache_clear", &det_gemm_cublaslt_cache_clear,
+          "Drop every cached det_gemm_cublaslt_cached plan");
+#endif
     // registry RMSNorm
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
