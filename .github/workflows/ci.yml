@@ -141,7 +141,8 @@ jobs:
             tests/integrations/orchestrators/miles/test_config.py \
             tests/integrations/orchestrators/miles/test_install.py \
             tests/integrations/orchestrators/miles/test_readback.py \
-            tests/integrations/orchestrators/miles/test_multi_process.py
+            tests/integrations/orchestrators/miles/test_multi_process.py \
+            tests/integrations/common/test_linear_logp_provider_public.py
 
   docs:
     runs-on: ubuntu-latest

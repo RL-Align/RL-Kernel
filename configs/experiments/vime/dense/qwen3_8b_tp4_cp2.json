@@ -15,7 +15,7 @@
     "logprobs_mode": "processed_logprobs"
   },
   "linear_logp_provider": {
-    "path": "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+    "path": "rl_engine.integrations.common.linear_logp_provider.provider",
     "mode": "strict",
     "backend_id": "rlkernel.linear_logp.bitwise.v1",
     "real_vocab_size": 151936,

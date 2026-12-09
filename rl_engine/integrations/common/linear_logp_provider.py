@@ -394,6 +394,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         if fast_metric_entropy:
             if strict_lse is None:
                 raise RuntimeError("metric-only entropy requires the strict local-logits LSE")
+            assert isinstance(local_logits, torch.Tensor)
             entropy = _metric_entropy_from_strict_lse(
                 local_logits,
                 strict_lse,
