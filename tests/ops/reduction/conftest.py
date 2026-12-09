@@ -18,12 +18,12 @@ def _bits(tensor):
 
 @pytest.fixture(params=list(ReductionOrdering))
 def order(request):
-    """Supply one registered ordering's string value per test case.
+    """Supply one registered ordering member per test case.
 
     Pytest collects an empty parameter set while the enum has no members.
     Adding a member activates every test that takes this fixture.
     """
-    return request.param.value
+    return request.param
 
 
 @pytest.fixture

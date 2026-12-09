@@ -7,32 +7,20 @@ scope and call its helpers inside ``@triton.jit``. The caller prepares the tile,
 including its dtype and masked lanes. Every lane participates. A caller
 splitting a row across programs also merges their partial results.
 
-A reduction needs a registered strategy. While the registry is empty, compiling
-a call to ``sum`` or ``reduce`` raises a Triton static assertion.
+Omitting the ordering selects ``COLUMN_FOLD_256``.
 """
+
+import builtins
 
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.reduction import ReductionOrdering
+from rl_engine.backends.shared.triton.reduction.order.column_fold_256 import _column_fold_256
+from rl_engine.backends.shared.triton.reduction.order.combiners import add, mul
+from rl_engine.contracts.operators import ordered_reduction as contract
 
-@triton.jit
-def add(left, right):
-    """Add two operands elementwise and return the result in ``left.dtype``.
-
-    Pass ``ordered.add`` as ``combine_fn`` to select built-in addition. Use
-    ``torch.add`` for the corresponding PyTorch reference call.
-    """
-    return (left + right).to(left.dtype)
-
-
-@triton.jit
-def mul(left, right):
-    """Multiply two operands elementwise and return the result in ``left.dtype``.
-
-    Pass ``ordered.mul`` as ``combine_fn`` to select built-in multiplication.
-    Use ``torch.mul`` for the corresponding PyTorch reference call.
-    """
-    return (left * right).to(left.dtype)
+__all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
 
 
 @triton.jit
@@ -46,21 +34,30 @@ def reduce(
 
     ``axis`` selects the dimension to remove. Negative axes count from the end.
     Pass ``None`` explicitly to reduce all elements in logical row-major order.
-    The reduction axis must have positive length. For masked lanes, prepare the
-    values that should enter the reduction after any elementwise computation.
+    The reduction width must be a positive power of two. The caller pads the
+    final terms after any elementwise computation and handles empty inputs.
 
     ``combine_fn(left, right)`` must be a pure, elementwise ``@triton.jit``
     function that preserves the input dtype. ``reduction_ordering`` selects which
-    values it receives as left and right operands. Pass a registered member's
-    string value as a compile-time constant, or ``None`` for the shared default.
+    values it receives as left and right operands. Pass a ``ReductionOrdering``
+    member as a compile-time constant, or ``None`` for the shared default.
 
     The result has the input dtype and the remaining dimensions. For example,
     ``ordered.reduce(tile, -1, ordered.mul, ORDER)`` gives one product per row
-    of a two-dimensional tile. Compiling this call with an empty strategy
-    registry triggers a static assertion.
+    of a two-dimensional tile. An unknown ordering triggers a static assertion.
     """
-    # TODO: Dispatch on reduction_ordering when the first strategy lands.
-    tl.static_assert(False, "No ordered reduction strategy is implemented yet")
+    order: tl.constexpr = (
+        contract.ReductionOrdering.COLUMN_FOLD_256
+        if reduction_ordering is None
+        else reduction_ordering
+    )
+    # Referencing each JIT function here lets Triton track changes to its implementation.
+    implementations: tl.constexpr = builtins.dict()
+    implementations.setdefault(contract.ReductionOrdering.COLUMN_FOLD_256, _column_fold_256)
+    # Look up the enum itself. Triton 3.4's constexpr wrapper is unhashable.
+    implementation: tl.constexpr = implementations.get(tl.constexpr(order).value)
+    tl.static_assert(implementation is not None, "unknown reduction_ordering")
+    return implementation(input, axis, combine_fn)
 
 
 @triton.jit
@@ -71,9 +68,10 @@ def sum(
 ):
     """Sum a prepared tile using ``reduce(input, axis, add, reduction_ordering)``.
 
-    With ``axis=None`` the result is a scalar. For one FP32 sum per row of a
+    Supply a tile with a positive power-of-two reduction width. With
+    ``axis=None`` the result is a scalar. For one FP32 sum per row of a
     matrix, use ``ordered.sum(tile.to(tl.float32), axis=-1)``. Each addition
-    uses the prepared dtype. Pass a registered ordering's string value for
+    uses the prepared dtype. Pass a ``ReductionOrdering`` member for
     ``reduction_ordering`` to select the same tree as the PyTorch reference.
     """
     return reduce(input, axis, add, reduction_ordering)

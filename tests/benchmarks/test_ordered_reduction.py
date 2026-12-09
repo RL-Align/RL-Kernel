@@ -113,9 +113,10 @@ def test_benchmark_visits_both_backends_for_each_strategy(operation, options, ex
             assert (name, None) not in samples
 
     for name in ("triton", "pytorch"):
-        expected_calls = []
+        expected = [order for order in expected_orders for _ in range(3)]
+        actual = providers[name].call_args_list
+        for invocation, order in zip(actual, expected, strict=True):
+            assert invocation.kwargs["reduction_ordering"] is order
         for order in expected_orders:
-            expected_calls.extend([call(reduction_ordering=order.value)] * 3)
             assert len(samples[name, order.value]) == 2
-        assert providers[name].call_args_list == expected_calls
     assert barrier.call_count == len(samples) * 3

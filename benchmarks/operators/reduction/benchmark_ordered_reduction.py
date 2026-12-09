@@ -4,13 +4,16 @@
 
 Use ``benchmark_inputs`` to create workloads and ``run_benchmark`` to time the
 callables supplied by the caller. Running this module as a CLI lists the
-providers for one operation. Pass ``--list-inputs`` to inspect its input shapes.
+providers for one operation. Use ``--list-inputs`` to inspect the shapes or
+``--measure`` to run the GPU workloads.
 """
 
 import argparse
+import json
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import partial
+from statistics import median
 from time import perf_counter_ns
 
 import torch
@@ -63,8 +66,8 @@ def benchmark_inputs(
 
 def benchmark_cases(
     operation: str, orderings: Iterable[ReductionOrdering] = ReductionOrdering
-) -> Iterator[tuple[str, str | None]]:
-    """Yield ``(provider_name, ordering_value)`` keys for one operation.
+) -> Iterator[tuple[str, ReductionOrdering | None]]:
+    """Yield ``(provider_name, ordering_member)`` pairs for one operation.
 
     Pass an iterable of enum members to select strategies. The default
     visits all registered members and yields ``triton`` and ``pytorch`` for
@@ -82,8 +85,8 @@ def benchmark_cases(
     elif not orderings:
         raise ValueError(f"No benchmark cases for {operation!r} without a reduction ordering.")
     for order in orderings:
-        yield "triton", order.value
-        yield "pytorch", order.value
+        yield "triton", order
+        yield "pytorch", order
 
 
 def run_benchmark(
@@ -101,7 +104,7 @@ def run_benchmark(
     Map each selected provider name to a host callable in ``providers``. Bind
     the input, axis, combiner and any launch arguments in advance. Native
     baselines take no arguments. The ``triton`` and ``pytorch`` callables accept
-    the keyword ``reduction_ordering``. The ``tl.sum`` provider launches the
+    an ordering member as ``reduction_ordering``. The ``tl.sum`` provider launches the
     caller's native Triton kernel.
 
     Before timing a new workload, compare the two ordered outputs for each
@@ -132,27 +135,97 @@ def run_benchmark(
             call()
             synchronize()
             times.append((perf_counter_ns() - start) / 1000)
-        samples[provider, order] = times
+        samples[provider, order.value if order is not None else None] = times
     return samples
 
 
+def measure(operation, device, warmup, repeats):
+    from benchmarks.operators.reduction.workload import torch_rows, triton_rows
+
+    for length, x in benchmark_inputs(operation, device=device):
+        providers = {
+            "tl.sum": partial(triton_rows, x, "native"),
+            "torch.sum": partial(torch.sum, x, dim=-1),
+            "triton": partial(triton_rows, x, operation),
+            "pytorch": partial(torch_rows, x, operation),
+        }
+        for order in ReductionOrdering:
+            actual = providers["triton"](reduction_ordering=order)
+            expected = providers["pytorch"](reduction_ordering=order)
+            if (
+                actual.dtype != expected.dtype
+                or actual.shape != expected.shape
+                or not torch.equal(
+                    actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+                )
+            ):
+                raise ValueError(
+                    f"Bit mismatch for {operation}, {order.value}, {length=}, "
+                    f"shape={x.shape}, dtype={x.dtype}, strides={x.stride()}"
+                )
+        timings = run_benchmark(
+            operation,
+            providers,
+            synchronize=partial(torch.cuda.synchronize, x.device),
+            warmup=warmup,
+            repeats=repeats,
+        )
+        for (provider, order_name), times in timings.items():
+            yield dict(
+                operation=operation,
+                source_length=length,
+                width=x.shape[1],
+                rows=x.shape[0],
+                dtype=str(x.dtype),
+                stride=x.stride(1),
+                provider=provider,
+                ordering=order_name,
+                median_us=median(times),
+                samples_us=times,
+            )
+
+
 def main(argv: list[str] | None = None) -> None:
-    """List benchmark cases or input configurations for ``--operation`` on stdout.
+    """List cases, show input configurations or measure providers for one operation.
 
     Pass ``--list-inputs`` for the input matrix. With an empty registry, the
     addition case listing identifies the native baselines on stderr.
     Omitting ``argv`` reads the command-line arguments.
     """
-    parser = argparse.ArgumentParser(description="List the benchmark cases for one workload.")
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--operation", choices=_OPERATIONS, default="sum")
-    parser.add_argument(
-        "--list-inputs", action="store_true", help="Show the prepared input matrix."
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list-inputs", action="store_true", help="Show the prepared input matrix.")
+    mode.add_argument(
+        "--measure", action="store_true", help="Time all providers and emit JSON lines."
     )
+    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=10)
     args = parser.parse_args(argv)
     if args.list_inputs:
         print("rows source_length padded_width dtype column_stride")
         for length, x in benchmark_inputs(args.operation):
             print(x.shape[0], length, x.shape[1], x.dtype, x.stride(1))
+        return
+    if args.measure:
+        import triton
+
+        print(
+            json.dumps(
+                dict(
+                    gpu=torch.cuda.get_device_name(args.device),
+                    torch=torch.__version__,
+                    triton=triton.__version__,
+                    cuda=torch.version.cuda,
+                    hip=torch.version.hip,
+                    warmup=args.warmup,
+                    repeats=args.repeats,
+                )
+            )
+        )
+        for result in measure(args.operation, args.device, args.warmup, args.repeats):
+            print(json.dumps(result))
         return
     try:
         cases = list(benchmark_cases(args.operation))
@@ -163,7 +236,7 @@ def main(argv: list[str] | None = None) -> None:
             "No ordered strategies are registered. Listing native baselines only.", file=sys.stderr
         )
     for provider, order in cases:
-        print(provider, order or "-")
+        print(provider, order.value if order is not None else "-")
 
 
 if __name__ == "__main__":
