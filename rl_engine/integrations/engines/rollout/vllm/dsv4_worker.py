@@ -117,10 +117,11 @@ class RLKDeepSeekV4Worker(Worker):
         )
         from vllm.distributed import get_pp_group
 
-        from examples.operators.dsv4_4l.device_allocation import check_selected_identity
         from rl_engine.integrations.common.device_identity import hip_device_identity
 
         if Path("/outputs/device-allocation.json").exists():
+            from examples.operators.dsv4_4l.device_allocation import check_selected_identity
+
             physical = os.environ["DSV4_ROLLOUT_PHYSICAL_GPUS"].split(",")[
                 get_pp_group().rank_in_group
             ]
