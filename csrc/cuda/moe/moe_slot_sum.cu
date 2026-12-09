@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 //
-// DSv4 MoE combine / backward fan-in (SM90): for each token t,
-//   out[t] = cast(((rows[inv[t,0]] + rows[inv[t,1]] + ... + rows[inv[t,5]])
+// MoE combine / backward fan-in: for each token t and K = inv.size(1) (6: DSv4, 8: Vidu S3),
+//   out[t] = cast(((rows[inv[t,0]] + rows[inv[t,1]] + ... + rows[inv[t,K-1]])
 //                  + shared[t]) + residual[t])
 // in FP32, slot order, the slot-0 row copied (not added to zero), shared and
 // residual optional and added once each, then rounded to the output dtype (RNE).
 // Byte-equal to rl_engine.kernels.ops.pytorch.moe.route_plan.slot_sum (P6
 // fixed_order_combine + shared_residual_merge, and fused_dx_fanin backward).
 // Each thread owns 8 consecutive columns of one token: no reduction across
-// threads, so a token's bytes depend only on its own rows.
+// threads, so a token's bytes depend only on its own rows. Plain CUDA (no SM90-only
+// instructions); built for the visible architecture.
 
 #include <torch/extension.h>
 
@@ -23,7 +24,6 @@
 
 namespace {
 
-constexpr int kTopK = 6;
 constexpr int kThreads = 256;
 constexpr int kVec = 8;
 
@@ -60,7 +60,7 @@ __device__ __forceinline__ void store8(__nv_bfloat16* p, const float (&v)[kVec])
   *reinterpret_cast<uint4*>(p) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 
-template <typename RowT, typename SharedT, typename OutT>
+template <int kTopK, typename RowT, typename SharedT, typename OutT>
 __global__ void __launch_bounds__(kThreads) slot_sum_kernel(
     const RowT* __restrict__ rows, int64_t row_stride, const int64_t* __restrict__ inv,
     const SharedT* __restrict__ shared, int64_t shared_stride,
@@ -108,7 +108,9 @@ void launch(const torch::Tensor& rows, const torch::Tensor& inv, const SharedT* 
   const int hidden = static_cast<int>(out.size(1));
   const dim3 grid(static_cast<unsigned>(tokens),
                   static_cast<unsigned>((hidden + kThreads * kVec - 1) / (kThreads * kVec)));
-  slot_sum_kernel<RowT, SharedT, OutT><<<grid, kThreads, 0, stream>>>(
+  auto kernel = inv.size(1) == 8 ? slot_sum_kernel<8, RowT, SharedT, OutT>
+                                 : slot_sum_kernel<6, RowT, SharedT, OutT>;
+  kernel<<<grid, kThreads, 0, stream>>>(
       reinterpret_cast<const RowT*>(rows.data_ptr()), rows.stride(0), inv.data_ptr<int64_t>(),
       shared, shared_stride, residual, residual_stride, hidden,
       reinterpret_cast<OutT*>(out.data_ptr()), out.stride(0));
@@ -149,8 +151,8 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
   check_rows(rows, "rows");
   check_rows(out, "out");
   TORCH_CHECK(inv.is_cuda() && inv.scalar_type() == torch::kInt64 && inv.is_contiguous() &&
-                  inv.dim() == 2 && inv.size(1) == kTopK,
-              "moe_slot_sum: inv must be contiguous int64 [T, 6]");
+                  inv.dim() == 2 && (inv.size(1) == 6 || inv.size(1) == 8),
+              "moe_slot_sum: inv must be contiguous int64 [T, 6] or [T, 8]");
   const int64_t tokens = inv.size(0);
   TORCH_CHECK(out.size(0) == tokens && out.size(1) == rows.size(1) && out.size(1) % kVec == 0,
               "moe_slot_sum: out must be [T, H] with H % 8 == 0 and H equal to rows'");
