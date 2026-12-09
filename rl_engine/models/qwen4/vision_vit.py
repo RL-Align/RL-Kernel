@@ -178,12 +178,31 @@ class Qwen4VisionRotaryEmbedding(nn.Module):
         super().__init__()
         if spec.rope_type != "axial":
             raise ValueError(f"Qwen4 vision RoPE only supports axial, got {spec.rope_type!r}")
-        spatial_dim = spec.head_dim // 2
-        inv_freq = 1.0 / (
-            spec.rope_theta
-            ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim)
+        self.spatial_dim = spec.head_dim // 2
+        self.rope_theta = float(spec.rope_theta)
+        self.register_buffer("inv_freq", self._make_inv_freq(), persistent=False)
+
+    def _make_inv_freq(self, device: torch.device | None = None) -> Tensor:
+        # Always materialize in fp32: Module.to(dtype=bf16) / weight load must not
+        # permanently quantize the rotary base frequencies (HF keeps them float32).
+        return 1.0 / (
+            self.rope_theta
+            ** (
+                torch.arange(
+                    0, self.spatial_dim, 2, dtype=torch.float32, device=device
+                )
+                / self.spatial_dim
+            )
         )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def _apply(self, fn, recurse=True):  # type: ignore[override]
+        out = super()._apply(fn, recurse=recurse)
+        device = self.inv_freq.device
+        # Rebuild after dtype casts — casting bf16→fp32 only restores the label.
+        self.register_buffer(
+            "inv_freq", self._make_inv_freq(device=device), persistent=False
+        )
+        return out
 
     def forward(self, position_ids: Tensor) -> tuple[Tensor, Tensor]:
         # position_ids: [N, 2] → freqs [N, 2, F] → flatten → [N, 2F] → cat → [N, head_dim]
@@ -415,7 +434,25 @@ class Qwen4VisionViT(nn.Module):
             parameter.requires_grad = not self.frozen_policy
 
     def embed_patches(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
-        """Patch embed + interpolated learned absolute positions."""
+        """Patch embed + interpolated learned absolute positions.
+
+        Fail-closed if ``pixel_values`` length does not match ``grid_thw`` token
+        count. Otherwise a short packed batch (e.g. one patch with
+        ``grid_thw=[[1, 2, 2]]``) would silently broadcast across absolute
+        positions via ``hidden + pos``.
+        """
+        expected = expected_token_count(grid_thw)
+        if pixel_values.ndim != 2:
+            raise ValueError(
+                f"pixel_values must be 2-D [n_patches, patch_dim], got shape "
+                f"{tuple(pixel_values.shape)}"
+            )
+        if int(pixel_values.shape[0]) != expected:
+            raise ValueError(
+                f"pixel_values has {int(pixel_values.shape[0])} patches but "
+                f"grid_thw expects {expected} tokens "
+                f"(grid_thw={grid_thw.detach().cpu().tolist()!r})"
+            )
         interp_indices, interp_weights = vision_interpolation_indices_and_weights(
             grid_thw,
             self.spec.num_grid_per_side,
@@ -423,10 +460,23 @@ class Qwen4VisionViT(nn.Module):
             align_corners=self.spec.interpolation_align_corners,
             spatial_merge_size=self.spec.spatial_merge_size,
         )
+        if int(interp_indices.shape[0]) != expected:
+            raise ValueError(
+                f"interpolated position rows {int(interp_indices.shape[0])} != "
+                f"expected token count {expected}"
+            )
         hidden = self.patch_embed(pixel_values)
+        if int(hidden.shape[0]) != expected:
+            raise ValueError(
+                f"patch_embed produced {int(hidden.shape[0])} tokens, expected {expected}"
+            )
         pos = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+        if int(pos.shape[0]) != int(hidden.shape[0]):
+            raise ValueError(
+                f"refusing to add positional embeddings: hidden has "
+                f"{int(hidden.shape[0])} tokens but positions have {int(pos.shape[0])}"
+            )
         return hidden + pos.to(dtype=hidden.dtype)
-
     def forward_layers(
         self,
         hidden_states: Tensor,
