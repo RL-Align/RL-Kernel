@@ -4,9 +4,11 @@
 import argparse
 import atexit
 import importlib
+import importlib.util
 import json
 import logging
 import os
+import sys
 import threading
 import types
 
@@ -47,11 +49,80 @@ class _FakeAttention(torch.nn.Module):
         return hidden_states
 
 
+def _ensure_megatron_modules(monkeypatch):
+    """Provide the Megatron surface the runtime patches when CPU CI lacks it."""
+
+    if importlib.util.find_spec("megatron") is not None:
+        return
+
+    megatron = types.ModuleType("megatron")
+    megatron.__path__ = []
+    core = types.ModuleType("megatron.core")
+    core.__path__ = []
+    tensor_parallel = types.ModuleType("megatron.core.tensor_parallel")
+    tensor_parallel.__path__ = []
+    layers = types.ModuleType("megatron.core.tensor_parallel.layers")
+    transformer = types.ModuleType("megatron.core.transformer")
+    transformer.__path__ = []
+    attention = types.ModuleType("megatron.core.transformer.attention")
+    linear_cross_entropy = types.ModuleType("megatron.core.transformer.linear_cross_entropy")
+    dist_checkpointing = types.ModuleType("megatron.core.dist_checkpointing")
+    dist_checkpointing.__path__ = []
+    dist_strategies = types.ModuleType("megatron.core.dist_checkpointing.strategies")
+    dist_strategies.__path__ = []
+    dist_torch = types.ModuleType("megatron.core.dist_checkpointing.strategies.torch")
+
+    class ColumnParallelLinear:
+        def _forward_impl(self, *args, **kwargs): ...
+
+    class RowParallelLinear:
+        def _forward_impl(self, *args, **kwargs): ...
+
+    class SelfAttention:
+        def __init__(self, *args, **kwargs): ...
+
+    class LinearCrossEntropyModule:
+        def forward(self, *args, **kwargs): ...
+
+    def replace_sharded_keys(state_dict, *_args):
+        return state_dict
+
+    dist_torch._replace_sharded_keys_with_state_dict_keys = replace_sharded_keys
+    layers.ColumnParallelLinear = ColumnParallelLinear
+    layers.RowParallelLinear = RowParallelLinear
+    attention.SelfAttention = SelfAttention
+    linear_cross_entropy.LinearCrossEntropyModule = LinearCrossEntropyModule
+    megatron.core = core
+    core.tensor_parallel = tensor_parallel
+    tensor_parallel.layers = layers
+    core.transformer = transformer
+    transformer.attention = attention
+    transformer.linear_cross_entropy = linear_cross_entropy
+    core.dist_checkpointing = dist_checkpointing
+    dist_checkpointing.strategies = dist_strategies
+    dist_strategies.torch = dist_torch
+    modules = (
+        megatron,
+        core,
+        tensor_parallel,
+        layers,
+        transformer,
+        attention,
+        linear_cross_entropy,
+        dist_checkpointing,
+        dist_strategies,
+        dist_torch,
+    )
+    for module in modules:
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
 @pytest.fixture(autouse=True)
 def _clean_megatron_registry(monkeypatch):
     for name in _ENVIRONMENT_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     clear_active_integration("megatron")
+    _ensure_megatron_modules(monkeypatch)
     yield
     clear_active_integration("megatron")
 
@@ -669,20 +740,35 @@ def test_custom_megatron_init_path_matches_miles_loader_format():
     assert resolved is custom_megatron_init
 
 
-def test_callback_arguments_declare_every_config_field():
+@pytest.mark.parametrize(
+    "declare",
+    [install_module.callback_arguments, getattr(custom_megatron_init, "add_arguments")],
+    ids=["callback_arguments", "custom_megatron_init.add_arguments"],
+)
+def test_callback_field_contract_declares_config_constants(declare):
     parser = argparse.ArgumentParser()
 
-    install_module.callback_arguments(parser)
+    declare(parser)
 
     actions = [action for action in parser._actions if action.dest != "help"]
-    assert {action.dest for action in actions} == {
-        "rl_kernel_miles_enabled",
-        "rl_kernel_attention_case",
-        "rl_kernel_ffn_case",
-        "rl_kernel_logp_case",
-        "rl_kernel_readback_dir",
+    expected = {
+        "--rl-kernel-miles-enabled": CALLBACK_ENABLED_FIELD,
+        "--rl-kernel-readback-dir": CALLBACK_READBACK_FIELD,
+        **{f"--rl-kernel-{module}-case": field for module, field in CALLBACK_CASE_FIELDS.items()},
     }
-    assert all(action.default is None for action in actions)
+    declared = {}
+    for action in actions:
+        assert action.default is None
+        assert action.option_strings
+        for option in action.option_strings:
+            assert option.startswith("--rl-kernel-")
+            declared[option] = action.dest
+    assert len(declared) == len(expected)
+    assert declared == expected
+
+
+def test_custom_megatron_init_exposes_callback_arguments():
+    assert getattr(custom_megatron_init, "add_arguments") is install_module.callback_arguments
 
 
 def test_custom_megatron_init_passes_callback_plan_to_the_installer(monkeypatch):
@@ -721,7 +807,7 @@ def test_custom_megatron_init_callback_flag_overrides_environment(monkeypatch):
 
 
 def test_miles_validates_the_callback_config():
-    pytest.importorskip("miles")
+    pytest.importorskip("miles", reason="miles package not installed in CPU CI")
     from miles.utils.args.custom_function import CustomFunctionConfig
 
     config = CustomFunctionConfig(

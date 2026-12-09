@@ -34,6 +34,12 @@ def _run_workers(directory: str, case: str, count: int) -> list:
         process.start()
     for process in processes:
         process.join(timeout=600)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=30)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=30)
     return processes
 
 
