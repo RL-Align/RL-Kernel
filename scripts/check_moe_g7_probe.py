@@ -10,6 +10,9 @@ weights. Routing uses the G6 FP32 reference. Expert outputs are computed with on
   ``sm90`` or ``cublaslt_nosplitk``; both SM90 only). Gated: strict G7 requires it.
 * ``torch`` ``torch.mm`` per expert (native cuBLAS). Recorded, not gated.
 * ``vllm``  vLLM ``fused_experts`` (Triton fused MoE). Recorded, not gated.
+* ``splitk_control`` negative control: per-expert FP32 GEMM whose K reduction is split into
+  1, 2 or 4 chunks depending on the expert's row count. It is row-variant by design; the
+  probe passes for it only when the row-invariance checks detect that.
 
 Checks:
 
@@ -20,7 +23,12 @@ Checks:
 * stage report (recorded): a native training-like path (FP32 router logits, unordered
   BF16 ``index_add_`` combine) vs a native rollout-like path (BF16 router logits, BF16
   slot sum), compared stage by stage with ``compare_moe_layer``;
-* timing: median ms of one layer forward (route + experts + combine) per token count.
+* timing: median ms of one layer forward (route + experts + combine) per token count;
+* router check (``--router-check``, recorded): G6 with FP32 router logits on both sides;
+  the reference route vs a Megatron-like torch top-k vs vLLM ``fused_topk`` on the same FP32
+  logits, on continuous and tie-heavy logits, plus router-logit GEMM row invariance;
+* cross-backend bits (``--dump`` / ``--compare-dump``, recorded): this run's expert outputs
+  vs another run's dump, e.g. det ``sm90`` vs det ``cublaslt_nosplitk``.
 """
 
 from __future__ import annotations
@@ -82,6 +90,20 @@ def _gemm_torch(a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.mm(a, weight.t())
 
 
+def splitk_chunks(rows: int) -> int:
+    return 1 if rows < 32 else 2 if rows < 256 else 4
+
+
+def _gemm_splitk_control(a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # FP32 partial sums over K chunks whose count follows the row count: row-variant.
+    chunks = splitk_chunks(a.shape[0])
+    parts = zip(a.float().chunk(chunks, dim=1), weight.float().chunk(chunks, dim=1))
+    acc = torch.zeros(a.shape[0], weight.shape[0], dtype=torch.float32, device=a.device)
+    for a_part, w_part in parts:
+        acc += a_part @ w_part.t()
+    return acc.bfloat16()
+
+
 def _swiglu(gate_up: torch.Tensor, ffn: int) -> torch.Tensor:
     gate, up = gate_up.float().split(ffn, dim=-1)
     return (torch.nn.functional.silu(gate) * up).bfloat16()
@@ -126,6 +148,8 @@ def expert_fn(backend: str, layer: Layer) -> Callable[[torch.Tensor, torch.Tenso
         return lambda h, ids: looped_expert_outputs(layer, h, ids, _gemm_torch)
     if backend == "vllm":
         return lambda h, ids: vllm_expert_outputs(layer, h, ids)
+    if backend == "splitk_control":
+        return lambda h, ids: looped_expert_outputs(layer, h, ids, _gemm_splitk_control)
     raise ValueError(backend)
 
 
@@ -187,6 +211,20 @@ def run_checks(args: argparse.Namespace, device: torch.device) -> dict[str, Any]
         }
     report["row_invariance"] = cases
 
+    if args.dump is not None:
+        args.dump.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"batch": first.cpu(), "probe": alone.cpu()}, args.dump)
+    if args.compare_dump is not None:
+        other_dump = torch.load(args.compare_dump, map_location="cpu", weights_only=True)
+        report["cross_backend"] = {
+            "against": args.compare_dump.name,
+            "batch": _diff(other_dump["batch"], first),
+            "probe": _diff(other_dump["probe"], alone),
+        }
+
+    if args.router_check:
+        report["router_check"] = router_check(layer, big, probe, spec)
+
     # stage report: native train-like vs native rollout-like (recorded)
     if args.stage_report:
         report["native_train_vs_rollout"] = native_stage_report(
@@ -195,6 +233,77 @@ def run_checks(args: argparse.Namespace, device: torch.device) -> dict[str, Any]
 
     report["timing_ms"] = timing(args, layer, spec, experts, device)
     return report
+
+
+def _route_pair(
+    ref: tuple[torch.Tensor, torch.Tensor], cand: tuple[torch.Tensor, torch.Tensor]
+) -> dict[str, Any]:
+    """Exact slot order, route set and gate bits of ``cand`` against ``ref``."""
+    r_ids, r_w = ref
+    c_ids, c_w = cand[0].long(), cand[1].float()
+    same_set = (r_ids.unsqueeze(2) == c_ids.unsqueeze(1)).any(dim=2).all(dim=1)
+    # Gates compared in the reference slot order, on tokens whose route set matches.
+    order = torch.argsort(c_ids, dim=1)
+    r_order = torch.argsort(r_ids, dim=1)
+    c_sorted = c_w.gather(1, order)
+    r_sorted = r_w.gather(1, r_order)
+    return {
+        "tokens": int(r_ids.shape[0]),
+        "slot_order_mismatch_tokens": int((r_ids != c_ids).any(dim=1).sum()),
+        "route_set_mismatch_tokens": int((~same_set).sum()),
+        "gates_route_matched": _diff(r_sorted[same_set], c_sorted[same_set]),
+    }
+
+
+def _megatron_like_route(
+    logits: torch.Tensor, spec: RouterSpec
+) -> tuple[torch.Tensor, torch.Tensor]:
+    probs = torch.softmax(logits.float(), dim=-1)
+    weights, ids = probs.topk(spec.top_k, dim=-1)
+    return ids, weights / weights.sum(dim=-1, keepdim=True)
+
+
+def router_check(
+    layer: Layer, hidden: torch.Tensor, probe: torch.Tensor, spec: RouterSpec
+) -> dict[str, Any]:
+    """G6 with FP32 logits on both sides (recorded): does native top-k meet the reference?"""
+    result: dict[str, Any] = {}
+    router32 = layer.router.float()
+    logits = hidden.float() @ router32.t()
+    # Tie-heavy logits: quarter steps in [-2, 2] give many exact ties at the top-k boundary.
+    gen = torch.Generator().manual_seed(25)
+    ties = (torch.randint(-8, 9, logits.shape, generator=gen).float() / 4).to(logits.device)
+    candidates: dict[str, Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]] = {
+        "torch_topk": lambda x: _megatron_like_route(x, spec),
+    }
+    try:
+        from vllm.model_executor.layers.fused_moe import fused_topk
+
+        def vllm_route(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            w, ids, _ = fused_topk(hidden[: x.shape[0]], x.contiguous(), spec.top_k, True)
+            return ids, w
+
+        candidates["vllm_fused_topk"] = vllm_route
+        result["vllm_fused_topk"] = "available"
+    except Exception as exc:  # noqa: BLE001 - recorded, torch still runs
+        result["vllm_fused_topk"] = f"unavailable: {type(exc).__name__}"
+    for name, case_logits in (("continuous", logits), ("tie_heavy", ties)):
+        ref = reference_route(case_logits, spec)
+        result[name] = {}
+        for cand, fn in candidates.items():
+            try:
+                result[name][cand] = _route_pair(ref, fn(case_logits))
+            except Exception as exc:  # noqa: BLE001 - e.g. no CPU kernel; recorded
+                result[name][cand] = f"error: {type(exc).__name__}"
+    # Router-logit GEMM row invariance: probe rows alone vs appended to the batch.
+    for dtype_name, weight, x_probe, x_batch in (
+        ("fp32", router32, probe.float(), torch.cat([hidden, probe]).float()),
+        ("bf16", layer.router, probe, torch.cat([hidden, probe])),
+    ):
+        alone = x_probe @ weight.t()
+        inside = (x_batch @ weight.t())[hidden.shape[0] :]
+        result[f"router_gemm_row_invariance_{dtype_name}"] = _diff(alone, inside)
+    return result
 
 
 def native_stage_report(
@@ -312,13 +421,26 @@ def verdict(experts: str, report: dict[str, Any]) -> dict[str, Any]:
     for name, case in report["row_invariance"].items():
         checks[f"{name}.expert_outputs"] = case["expert_outputs"]["bitwise"]
         checks[f"{name}.ordered_combine"] = case["ordered_combine"]["bitwise"]
+    if experts == "splitk_control":
+        # Negative control: the probe must detect the row-variant GEMM.
+        row_checks = [v for k, v in checks.items() if k != "run_to_run"]
+        detected = not all(row_checks)
+        return {
+            "gated": True,
+            "control": True,
+            "checks": checks,
+            "detected": detected,
+            "pass": detected,
+        }
     gated = experts == "det"
     return {"gated": gated, "checks": checks, "pass": all(checks.values()) if gated else None}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--experts", choices=("det", "torch", "vllm"), required=True)
+    parser.add_argument(
+        "--experts", choices=("det", "torch", "vllm", "splitk_control"), required=True
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--hidden", type=int, default=2048)
@@ -335,6 +457,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--stage-report", action="store_true")
+    parser.add_argument("--router-check", action="store_true")
+    parser.add_argument("--dump", type=Path, help="save batch and probe expert outputs (.pt)")
+    parser.add_argument("--compare-dump", type=Path, help="compare against another run's dump")
     return parser.parse_args(argv)
 
 
@@ -348,7 +473,10 @@ def main(argv: list[str] | None = None) -> int:
         report = run_checks(args, device)
     except Exception as exc:  # noqa: BLE001 - fail closed, keep the reason
         payload["error"] = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
-        payload["verdict"] = {"gated": args.experts == "det", "pass": False}
+        payload["verdict"] = {
+            "gated": args.experts in ("det", "splitk_control"),
+            "pass": False,
+        }
         args.out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         print(json.dumps(payload["verdict"]), payload["error"])
         return 2
