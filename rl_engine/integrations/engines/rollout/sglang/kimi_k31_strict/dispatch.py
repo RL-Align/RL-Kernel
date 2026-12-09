@@ -17,6 +17,15 @@ RL-Kernel operator (``seams.py``). The ledger keeps, per process:
   shows up as a short count;
 * ``impl_ids``: the RL-Kernel profile string each seam dispatched to.
 
+The device tensors (``buffers()``) are registered on the model as non-persistent
+buffers. The model is built inside SGLang's ``weights`` memory-saver region; with
+the weights' host copy off, a release / resume hands that region back as fresh
+pages and SGLang restores only parameters (by the next weight update) and
+``named_buffers()`` (stashed before the pause, copied back in place after it).
+Counters held outside that set came back as zeros, the zeroed ``one`` added nothing,
+and every seam read "never dispatched" for the rest of the run. ``snapshot`` counts
+such resets, and ``ledger_verdict`` fails on them as lost counters, not as bypass.
+
 The ledger is self-reported by the wrappers. The decisive evidence is
 independent: with ``RL_KERNEL_KIMI_K31_SGLANG_CAPTURE_DIR`` each seam call saves
 its input and output, and the offline recompute (another process, the plain
@@ -43,20 +52,31 @@ class DispatchLedger:
         self.index = {s: i for i, s in enumerate(self.seams)}
         self.calls = torch.zeros(len(self.seams), len(PATHS), dtype=torch.int64, device=device)
         self.forwards = torch.zeros((), dtype=torch.int64, device=device)
-        # flat slot of every (seam, path) and a one to add there atomically
+        # flat slot of every (seam, path) and a one to add there atomically; sliced
+        # per call, so a restored buffer (``.data`` swapped or copied into) is what
+        # the next bump reads
+        self.slots = torch.arange(self.calls.numel(), dtype=torch.int64, device=device)
+        self.one = torch.ones(1, dtype=torch.int64, device=device)
         self._slot = {
-            (seam, path): torch.tensor([i * len(PATHS) + j], dtype=torch.int64, device=device)
+            (seam, path): i * len(PATHS) + j
             for seam, i in self.index.items()
             for j, path in enumerate(PATHS)
         }
-        self._one = torch.ones(1, dtype=torch.int64, device=device)
         self.impl_ids: dict[str, str] = {}
         self.installed: dict[str, int] = {}  # seam -> modules carrying the wrapper
         self.per_forward: dict[str, int] = {}  # seam -> expected calls per forward
+        self.resets = 0  # snapshots that found the counters' memory replaced
+        self._last_forwards = 0
+
+    def buffers(self) -> dict[str, torch.Tensor]:
+        """The device state, for the model to register as non-persistent buffers."""
+        return {"calls": self.calls, "forwards": self.forwards, "slots": self.slots,
+                "one": self.one}  # fmt: skip
 
     def bump(self, seam: str, path: str) -> None:
         # atomicAdd: concurrent streams may bump the same counter
-        self.calls.view(-1).index_add_(0, self._slot[(seam, path)], self._one)
+        k = self._slot[(seam, path)]
+        self.calls.view(-1).index_add_(0, self.slots[k : k + 1], self.one)
 
     def bump_forward(self) -> None:
         self.forwards.add_(1)
@@ -65,6 +85,14 @@ class DispatchLedger:
         """Host copy of the counters (synchronises the stream)."""
         calls = self.calls.cpu().tolist()
         forwards = int(self.forwards.item())
+        # the counters only grow, and ``slots`` / ``one`` are constants: anything else
+        # means the memory under them was replaced
+        intact = int(self.one.item()) == 1 and bool(
+            torch.equal(self.slots.cpu(), torch.arange(self.slots.numel()))
+        )
+        if forwards < self._last_forwards or not intact:
+            self.resets += 1
+        self._last_forwards = forwards
         seams = {}
         for seam, row in zip(self.seams, calls, strict=True):
             per = self.per_forward.get(seam)
@@ -74,7 +102,19 @@ class DispatchLedger:
                 "expected_per_forward": per,
                 **dict(zip(PATHS, row, strict=True)),
             }
-        return {"forwards": forwards, "seams": seams}
+        return {"forwards": forwards, "seams": seams, "resets": self.resets}
+
+
+def register_buffers(module: torch.nn.Module, ledger: DispatchLedger) -> None:
+    """Register the ledger's device state on ``module`` as non-persistent buffers.
+
+    SGLang stashes ``named_buffers()`` before a weights release without host copy and
+    copies them back in place after the resume; its weight checker skips tensors
+    flagged ``_skip_weight_check`` (the counters move every forward).
+    """
+    for name, tensor in ledger.buffers().items():
+        tensor._skip_weight_check = True  # type: ignore[attr-defined]
+        module.register_buffer(f"rlk_ledger_{name}", tensor, persistent=False)
 
 
 def ledger_verdict(snapshot: dict[str, Any], mode: str) -> dict[str, Any]:
@@ -85,6 +125,9 @@ def ledger_verdict(snapshot: dict[str, Any], mode: str) -> dict[str, Any]:
     """
     problems = []
     forwards = snapshot["forwards"]
+    if snapshot.get("resets"):
+        # lost counters, whatever the seams did: no dispatch verdict can stand on them
+        problems.append(f"ledger: counters lost {snapshot['resets']} time(s)")
     for seam, row in snapshot["seams"].items():
         if mode == "strict":
             if row["native"]:
@@ -143,4 +186,4 @@ class SeamCapture:
         return self._aux[key]
 
 
-__all__ = ["PATHS", "DispatchLedger", "SeamCapture", "ledger_verdict"]
+__all__ = ["PATHS", "DispatchLedger", "SeamCapture", "ledger_verdict", "register_buffers"]

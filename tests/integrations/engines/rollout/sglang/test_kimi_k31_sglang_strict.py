@@ -25,6 +25,7 @@ from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.dispatch impo
     DispatchLedger,
     SeamCapture,
     ledger_verdict,
+    register_buffers,
 )
 from rl_engine.integrations.engines.rollout.sglang.kimi_k31_strict.seams import (
     PENDING_SEAMS,
@@ -170,6 +171,66 @@ def test_ledger_verdict_is_silent_outside_strict():
     ledger.bump_forward()
     ledger.bump("kda", "native")
     assert ledger_verdict(ledger.snapshot(), "noop_control")["ok"]
+
+
+def _release_resume(module, restore: bool):
+    """SGLang's weights release / resume without host copy (weight_updater.py)."""
+    stash = [(n, b.detach().clone()) for n, b in module.named_buffers()]  # _export_static_state
+    for _, b in module.named_buffers():
+        b.data.zero_()  # the resumed region: fresh pages, nothing restored
+    if restore:
+        bufs = dict(module.named_buffers())  # _import_static_state
+        for n, t in stash:
+            bufs[n][...] = t
+
+
+def _bumped(ledger, forwards):
+    for _ in range(forwards):
+        ledger.bump_forward()
+        for _ in range(3):
+            ledger.bump("kda", "strict")
+
+
+def test_ledger_survives_weights_release_as_registered_buffers():
+    ledger = _ledger(kda=3)
+    model = torch.nn.Module()
+    register_buffers(model, ledger)
+    names = {n for n, _ in model.named_buffers()}
+    assert names == {f"rlk_ledger_{k}" for k in ("calls", "forwards", "slots", "one")}
+    assert not model.state_dict()  # non-persistent: no checkpoint key
+    assert all(getattr(b, "_skip_weight_check", False) for b in model.buffers())
+    _bumped(ledger, 2)
+    assert ledger.snapshot()["forwards"] == 2
+    _release_resume(model, restore=True)
+    _bumped(ledger, 1)
+    snap = ledger.snapshot()
+    assert (snap["forwards"], snap["seams"]["kda"]["strict"], snap["resets"]) == (3, 9, 0)
+    assert ledger_verdict(snap, "strict")["ok"]
+
+
+def test_ledger_follows_a_buffer_data_swap():
+    # SGLang's post-load staging may reassign a buffer's ``.data``
+    ledger = _ledger(kda=3)
+    _bumped(ledger, 1)
+    for t in ledger.buffers().values():
+        t.data = t.data.clone()
+    _bumped(ledger, 1)
+    assert ledger.snapshot()["seams"]["kda"]["strict"] == 6
+
+
+def test_ledger_reports_lost_counters_not_bypass():
+    # r3's failure mode: counters outside SGLang's restore set come back zeroed
+    ledger = _ledger(kda=3)
+    model = torch.nn.Module()
+    register_buffers(model, ledger)
+    _bumped(ledger, 2)
+    ledger.snapshot()
+    _release_resume(model, restore=False)
+    _bumped(ledger, 1)
+    snap = ledger.snapshot()
+    assert snap["resets"] == 1 and snap["seams"]["kda"]["strict"] == 0
+    problems = ledger_verdict(snap, "strict")["problems"]
+    assert problems[0] == "ledger: counters lost 1 time(s)"
 
 
 # ----------------------------------------------------------------------------- capture
