@@ -220,7 +220,7 @@ def charts(result: dict[str, Any], out_dir: Path) -> list[Path]:
         title = (
             f"Kimi-K3.1 fixture | Miles W4A16 LoRA, {cell.get('algorithm', 'score_centering')} "
             f"| {cell['cell']} | "
-            f"{topo['nodes']}x8 {topo['gpu']} | "
+            f"{topo['nodes']}x{topo['gpus_per_node']} {topo['gpu']} | "
             f"medians of {cell['steps'] - cell['warmup']} measured steps"
         )
         if "algorithm" in cell.get("substituted_fields", []):
