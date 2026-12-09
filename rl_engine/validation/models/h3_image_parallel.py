@@ -185,6 +185,27 @@ def _lora_leaf(name: str) -> bool:
     return name.startswith("lora.")
 
 
+def _index_checked_once(index: torch.Tensor) -> Callable[[int], bool]:
+    """``run_tp_block_rows(index_checked=)`` for a pass: check ``index`` once per table size.
+
+    Every block of a pass (and its checkpoint recomputation) reads the same AdaLN index, and each
+    norm's and gate's own check is a host sync. The first block checks the whole index against
+    its table, ``IndexError`` as the operators raise it; the other blocks skip it. The kernels
+    still stop on a row outside the table.
+    """
+
+    checked: set[int] = set()
+
+    def index_checked(table_rows: int) -> bool:
+        if table_rows not in checked:
+            if bool(((index < 0) | (index >= table_rows)).any()):
+                raise IndexError(f"index must lie in [0, {table_rows})")
+            checked.add(table_rows)
+        return True
+
+    return index_checked
+
+
 def _sink_on_grad(sink: Callable[[int, str, torch.Tensor], None], block: int, name: str, leaf):
     """Hand ``leaf``'s gradient to ``sink`` once accumulated, then free it on the leaf."""
 
@@ -344,6 +365,7 @@ class ParallelImageTransformer:
         idx = par.coshard(shard, s.adaln, dim=0)[0][lo - shard.lo : hi - shard.lo].contiguous()
         hidden = s.hidden[:, lo:hi].contiguous()
         tables = self.adaln_memo.tables(inputs, s.temb)
+        index_checked = _index_checked_once(idx)
         for index in range(strict.num_layers):
             hidden = h3_tp.run_tp_block_rows(
                 strict._block_weights[index],
@@ -357,6 +379,7 @@ class ParallelImageTransformer:
                 sp=sp,
                 shard=shard,
                 table=None if tables is None else tables[index],
+                index_checked=index_checked,
             )
             if trace is not None:
                 trace.add(f"block.{index}", _assemble(hidden, held))
@@ -400,6 +423,7 @@ class ParallelImageTransformer:
         idx = par.coshard(shard, s.adaln, dim=0)[0][lo - shard.lo : hi - shard.lo].contiguous()
         hidden = pm._RowsSlice.apply(s.hidden, spans, rank)
         tables = self.adaln_memo.tables(inputs, s.temb)
+        index_checked = _index_checked_once(idx)
 
         def block(index: int, h: torch.Tensor) -> torch.Tensor:
             lora = training.lora[index] if training.lora is not None else None
@@ -420,6 +444,7 @@ class ParallelImageTransformer:
                 lora_scale=2.0 if lora is None else float(lora["scale"]),
                 trainable=None if index in training.train_blocks else _lora_leaf,
                 table=None if tables is None else tables[index],
+                index_checked=index_checked,
             )
             if training.grad_sink is not None:
                 # a recomputation under checkpointing registers its own leaves too; the sink

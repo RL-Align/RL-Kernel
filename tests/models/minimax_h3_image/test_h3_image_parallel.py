@@ -226,6 +226,28 @@ def test_the_adaln_memo_misses_after_a_weight_update(strict, name):
     assert model.adaln_memo.readback() == {"entries": 1, "hits": 1, "misses": 2, "bypassed": 0}
 
 
+def test_the_adaln_index_is_checked_once_per_table_size():
+    index = torch.tensor([0, 2, 1])
+    checked = hp._index_checked_once(index)
+    assert checked(3) is True
+    index[1] = 7  # out of range now: a check that ran again would raise
+    assert checked(3) is True
+    with pytest.raises(IndexError, match=r"index must lie in \[0, 5\)"):
+        checked(5)  # another table size is checked again
+    with pytest.raises(IndexError, match=r"index must lie in \[0, 2\)"):
+        hp._index_checked_once(torch.tensor([0, 2]))(2)
+
+
+@CUDA
+def test_the_once_per_pass_index_check_changes_no_byte(strict, monkeypatch):
+    """Blocks that each range-check the index (``index_checked=None``) give the same bytes."""
+    inputs = _inputs("edit")
+    once = hp.ParallelImageTransformer(strict, hp.canonical_grid())(inputs)
+    monkeypatch.setattr(hp, "_index_checked_once", lambda index: None)
+    every_block = hp.ParallelImageTransformer(strict, hp.canonical_grid())(inputs)
+    assert torch.equal(once, every_block)
+
+
 @CUDA
 def test_the_adaln_memo_is_bounded_and_keeps_out_of_gradients_and_tp(strict):
     model = hp.ParallelImageTransformer(strict, hp.canonical_grid())
