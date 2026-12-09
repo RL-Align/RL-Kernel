@@ -268,7 +268,7 @@ def test_router_replay_forward_backward_and_record(cpu_backend):
     layer.router.router_replay = _replay("replay_backward", backward=[ids, ids.flip(0)])
     assert _same(operator(layer, hidden).view(-1, H), replayed)
     assert len(layer.router.router_replay.replay_backward_list) == 1  # popped in order
-    assert operator.provenance["replayed_calls"] == 2
+    assert operator.provenance["replayed_calls"] == {"miles": 0, "megatron": 2}
 
     layer.router.router_replay = _replay("record")
     own = operator(layer, hidden)
@@ -277,20 +277,174 @@ def test_router_replay_forward_backward_and_record(cpu_backend):
     assert torch.equal(layer.router.router_replay.recorded, expected.topk_ids)
 
 
-def test_router_replay_without_ids_and_miles_manager_are_refused(cpu_backend, monkeypatch):
+def test_router_replay_without_ids_is_refused(cpu_backend):
     layer = _layer()
     operator = mg_moe.MegatronStrictMoeOperator()
     operator.bind(layer)
-    hidden = _randn(2, 1, H, seed=6)
     layer.router.router_replay = _replay("replay_forward", target=None)
     with pytest.raises(RuntimeError, match="without target ids"):
+        operator(layer, _randn(2, 1, H, seed=6))
+
+
+class _FakeMilesManager:
+    """The part of Miles' ``BaseReplayManager`` the binding uses, with its semantics."""
+
+    def __init__(self, check=False):
+        self.enabled = True
+        self.stage = "fallthrough"
+        self.enable_check_replay_result = check
+        self.current = None
+        self.checked = []
+
+    def set_current(self, replay):
+        self.current = replay
+
+    def get_replay_indices(self, n_tokens, topk):
+        if self.stage == "replay_forward":
+            ids = self.current["entries"][self.current["forward"]]
+            self.current["forward"] += 1
+        elif self.stage == "replay_backward":
+            ids = self.current["entries"][self.current["backward"]]
+            self.current["backward"] += 1
+        else:
+            return None
+        assert ids.shape == (n_tokens, topk)
+        return ids
+
+    def record_indices(self, ids):
+        if self.stage == "record":
+            self.current["entries"].append(ids.clone())
+
+    @staticmethod
+    def fill_replay_padding(ids, num_scores):
+        invalid = (ids == -1).all(dim=-1)
+        ar = torch.arange(ids.shape[1], dtype=ids.dtype) % num_scores
+        return torch.where(invalid.unsqueeze(-1), ar, ids)
+
+    def check_replay_indices(self, own, replayed):
+        self.checked.append((own.clone(), replayed.clone()))
+
+
+def _miles(monkeypatch, manager):
+    module = types.ModuleType("miles.utils.replay_base")
+    module.routing_replay_manager = manager
+    monkeypatch.setitem(sys.modules, "miles.utils.replay_base", module)
+
+
+def _stream():
+    return {"entries": [], "forward": 0, "backward": 0}
+
+
+def test_miles_manager_records_then_replays_forward_and_backward(cpu_backend, monkeypatch):
+    manager = _FakeMilesManager()
+    _miles(monkeypatch, manager)
+    layer = _layer()
+    layer.router.routing_replay = _stream()
+    layer.router.is_mtp_layer = False
+    operator = mg_moe.MegatronStrictMoeOperator()
+    operator.bind(layer)
+    hidden = _randn(6, 1, H, seed=5)
+    w13, w2 = _stacked(layer)
+    own = sm.strict_moe_forward(hidden.view(-1, H), layer.router.weight, w13, w2, SPEC)
+
+    manager.stage = "record"
+    assert _same(operator(layer, hidden).view(-1, H), own.hidden)
+    assert torch.equal(layer.router.routing_replay["entries"][0], own.topk_ids)
+
+    rolled = torch.roll(own.topk_ids, 1, 0)
+    padded = rolled.clone()
+    padded[2] = -1  # a padding row: Miles maps it to arange(K) % E
+    filled = _FakeMilesManager.fill_replay_padding(padded, E)
+    assert torch.equal(filled[2], torch.arange(K))
+    layer.router.routing_replay["entries"] = [rolled, padded]
+    for stage, ids in (("replay_forward", rolled), ("replay_forward", filled)):
+        manager.stage = stage
+        expected = sm.strict_moe_forward(
+            hidden.view(-1, H), layer.router.weight, w13, w2, SPEC, replay_ids=ids
+        ).hidden
+        assert _same(operator(layer, hidden).view(-1, H), expected)
+    manager.stage = "replay_backward"  # Miles' training stage: backward pops, in order
+    replayed = sm.strict_moe_forward(
+        hidden.view(-1, H), layer.router.weight, w13, w2, SPEC, replay_ids=rolled
+    ).hidden
+    assert _same(operator(layer, hidden).view(-1, H), replayed)
+    assert layer.router.routing_replay["backward"] == 1
+
+    manager.stage = "fallthrough"
+    assert _same(operator(layer, hidden).view(-1, H), own.hidden)
+    assert len(layer.router.routing_replay["entries"]) == 2  # nothing recorded
+    assert operator.provenance["replayed_calls"] == {"miles": 3, "megatron": 0}
+    assert operator.provenance["recorded_calls"] == {"miles": 1, "megatron": 0}
+
+
+def test_miles_manager_takes_precedence_and_skips_mtp(cpu_backend, monkeypatch):
+    manager = _FakeMilesManager()
+    _miles(monkeypatch, manager)
+    layer = _layer()
+    operator = mg_moe.MegatronStrictMoeOperator()
+    operator.bind(layer)
+    hidden = _randn(4, 1, H, seed=8)
+    ids = torch.tensor([[(t + s) % E for s in range(K)] for t in range(4)])
+    layer.router.router_replay = _replay("replay_forward", target=ids)
+    layer.router.is_mtp_layer = False
+    with pytest.raises(RuntimeError, match="registered no replay stream"):
         operator(layer, hidden)
-    layer.router.router_replay = None
-    fake = types.ModuleType("miles.utils.replay_base")
-    fake.routing_replay_manager = types.SimpleNamespace(enabled=True)
-    monkeypatch.setitem(sys.modules, "miles.utils.replay_base", fake)
-    with pytest.raises(RuntimeError, match="routing_replay_manager"):
-        operator(layer, hidden)
+    layer.router.routing_replay = _stream()
+    manager.stage = "replay_forward"
+    layer.router.routing_replay["entries"] = [torch.roll(ids, 1, 0)]
+    w13, w2 = _stacked(layer)
+    expected = sm.strict_moe_forward(
+        hidden.view(-1, H), layer.router.weight, w13, w2, SPEC, replay_ids=torch.roll(ids, 1, 0)
+    ).hidden
+    assert _same(operator(layer, hidden).view(-1, H), expected)  # Miles, not RouterReplay
+    layer.router.is_mtp_layer = True  # MTP routers bypass Miles: RouterReplay applies
+    expected = sm.strict_moe_forward(
+        hidden.view(-1, H), layer.router.weight, w13, w2, SPEC, replay_ids=ids
+    ).hidden
+    assert _same(operator(layer, hidden).view(-1, H), expected)
+
+
+def test_miles_check_compares_the_strict_route(cpu_backend, monkeypatch):
+    manager = _FakeMilesManager(check=True)
+    _miles(monkeypatch, manager)
+    layer = _layer()
+    layer.router.routing_replay = _stream()
+    operator = mg_moe.MegatronStrictMoeOperator()
+    operator.bind(layer)
+    hidden = _randn(5, 1, H, seed=9)
+    w13, w2 = _stacked(layer)
+    own = sm.strict_moe_forward(hidden.view(-1, H), layer.router.weight, w13, w2, SPEC)
+    raw = torch.roll(own.topk_ids, 1, 0)
+    raw[0] = -1
+    layer.router.routing_replay["entries"] = [raw]
+    manager.stage = "replay_forward"
+    operator(layer, hidden)
+    ((checked_own, checked_raw),) = manager.checked
+    assert torch.equal(checked_own, own.topk_ids) and torch.equal(checked_raw, raw)
+    assert operator.provenance["checked_calls"] == 1
+
+
+def test_real_miles_manager(cpu_backend, monkeypatch):
+    replay_base = pytest.importorskip("miles.utils.replay_base")
+    manager = replay_base.RoutingReplayManager()
+    manager.enabled = True
+    monkeypatch.setattr(replay_base, "routing_replay_manager", manager)
+    layer = _layer()
+    router = layer.router
+    manager.register_to_module(router, "routing_replay")
+    operator = mg_moe.MegatronStrictMoeOperator()
+    operator.bind(layer)
+    hidden = _randn(6, 1, H, seed=10)
+    w13, w2 = _stacked(layer)
+    own = sm.strict_moe_forward(hidden.view(-1, H), router.weight, w13, w2, SPEC)
+    manager.stage = "record"
+    operator(layer, hidden)
+    assert torch.equal(router.routing_replay.top_indices_list[0].cpu(), own.topk_ids)
+    manager.stage = "replay_forward"
+    assert _same(operator(layer, hidden).view(-1, H), own.hidden)
+    manager.stage = "replay_backward"
+    assert _same(operator(layer, hidden).view(-1, H), own.hidden)
+    assert router.routing_replay.forward_index == 1 and router.routing_replay.backward_index == 1
 
 
 def test_patch_and_unpatch_moe_layer():

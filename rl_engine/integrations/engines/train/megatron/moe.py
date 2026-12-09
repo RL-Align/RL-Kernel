@@ -19,10 +19,20 @@ weight loading need no extra step:
   Per-expert parameters are stacked into ``[E, 2F, H]`` / ``[E, H, F]`` for the grouped GEMM;
   ``torch.stack``'s backward hands each expert its own gradient slice.
 
-R3: Megatron's own ``RouterReplay`` is followed. ``REPLAY_FORWARD`` and ``REPLAY_BACKWARD``
-(recompute) take the replayed ids, and the gates come from ``reference_gates`` with the
-arithmetic the rollout uses. ``RECORD`` records the strict route's ids. Miles' own R3
-manager, present in Miles' patched Megatron, is refused for now.
+R3 follows whichever replay the native router would use, with the gates from
+``reference_gates`` (the rollout's arithmetic) on the replayed ids:
+
+* Miles' ``routing_replay_manager`` (Miles-patched Megatron) when it is enabled and the layer
+  is not an MTP layer, as in the native top-k. The strict forward selects the router's replay
+  stream (the router's forward pre-hook, which the strict path does not run), consumes one
+  entry per call through ``get_replay_indices`` (the manager's stage decides forward or
+  backward pop), maps all-``-1`` padding rows with ``fill_replay_padding``, runs the manager's
+  CI overlap check against the strict route when it is on, and in the ``record`` stage records
+  the strict route's ids;
+* otherwise Megatron's ``RouterReplay``: ``REPLAY_FORWARD`` and ``REPLAY_BACKWARD``
+  (recompute) take the replayed ids, ``RECORD`` records the strict route's ids.
+
+Like the native router, every call consumes or records once; a recompute calls again.
 
 Scope, checked when the layer is built: one rank holds all experts (TP = EP = expert TP =
 1), softmax top-k routing without groups, scaling, expert bias, jitter, capacity or forced
@@ -35,15 +45,17 @@ Written against Megatron-core 0.19.
 
 from __future__ import annotations
 
+import functools
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 
 from rl_engine.backends.cuda.moe.strict_moe import strict_moe_forward, strict_moe_provenance
-from rl_engine.contracts.moe_hybrid import RouterSpec
+from rl_engine.contracts.moe_hybrid import RouterSpec, reference_route
 
 MOE_HOOK = "megatron.core.transformer.moe.moe_layer.MoELayer.forward"
 _PATCH_MARKER = "_rl_kernel_strict_moe_original"
@@ -197,24 +209,57 @@ def expert_weights(experts: Any, num_experts: int) -> tuple[torch.Tensor, torch.
     return _grouped_weight(fc1, num_experts), _grouped_weight(fc2, num_experts)
 
 
-def _miles_replay_enabled() -> bool:
+def _miles_manager() -> Any:
+    """Miles' ``routing_replay_manager`` when it is loaded and enabled, else ``None``."""
+
     module = sys.modules.get("miles.utils.replay_base")
     manager = getattr(module, "routing_replay_manager", None) if module is not None else None
-    return bool(getattr(manager, "enabled", False))
+    return manager if getattr(manager, "enabled", False) else None
 
 
-def replay_ids_for(router: Any) -> tuple[torch.Tensor | None, Any]:
-    """``(ids or None, replay)`` from Megatron's ``RouterReplay`` on this router."""
+@dataclass
+class ReplayStep:
+    """What one strict MoE call does for R3."""
 
-    if _miles_replay_enabled():
-        raise RuntimeError(
-            "strict MoE training does not follow Miles' routing_replay_manager yet; use "
-            "Megatron's RouterReplay (moe_enable_routing_replay) for R3"
-        )
+    source: str  # "miles", "megatron" or "none"
+    ids: torch.Tensor | None = None  # replayed ids, padding already mapped
+    record: Callable[[torch.Tensor], None] | None = None  # takes the strict route's ids
+    check: Callable[[torch.Tensor], None] | None = None  # takes the strict route's ids
+
+
+def _miles_check(manager: Any, own: torch.Tensor, *, replayed: torch.Tensor) -> None:
+    # Miles' CI overlap check (``enable_check_replay_result``), against the strict route.
+    manager.check_replay_indices(own, replayed)
+
+
+def replay_step(layer: Any, tokens: int, spec: RouterSpec) -> ReplayStep:
+    """Consume this call's replay entry, in the order the native router would."""
+
+    router = layer.router
+    manager = _miles_manager()
+    if manager is not None and not getattr(router, "is_mtp_layer", False):
+        replay = getattr(router, "routing_replay", None)
+        if replay is None:
+            raise RuntimeError(
+                "Miles routing_replay_manager is enabled but this router registered no replay "
+                "stream (it was built while the manager was disabled)"
+            )
+        manager.set_current(replay)
+        raw = manager.get_replay_indices(tokens, spec.top_k)
+        if raw is None:  # "record" or "fallthrough": the strict route; record in "record"
+            record = manager.record_indices if manager.stage == "record" else None
+            return ReplayStep("miles", record=record)
+        step = ReplayStep("miles", ids=manager.fill_replay_padding(raw, spec.num_experts))
+        if getattr(manager, "enable_check_replay_result", False):
+            step.check = functools.partial(_miles_check, manager, replayed=raw)
+        return step
+
     replay = getattr(router, "router_replay", None)
     action = getattr(getattr(replay, "router_replay_action", None), "value", None)
-    if replay is None or action is None or action == "record":
-        return None, replay
+    if replay is None or action is None:
+        return ReplayStep("none")
+    if action == "record":
+        return ReplayStep("megatron", record=replay.record_indices)
     if action == "replay_forward":
         ids = replay.target_topk_idx
     elif action == "replay_backward":
@@ -223,7 +268,7 @@ def replay_ids_for(router: Any) -> tuple[torch.Tensor | None, Any]:
         raise RuntimeError(f"unknown RouterReplay action {action!r}")
     if ids is None:
         raise RuntimeError(f"RouterReplay action {action!r} without target ids")
-    return ids, replay
+    return ReplayStep("megatron", ids=ids)
 
 
 class MegatronStrictMoeOperator:
@@ -234,7 +279,9 @@ class MegatronStrictMoeOperator:
     def __init__(self) -> None:
         self.bound_layers = 0
         self.expert_modules: set[str] = set()
-        self.replayed_calls = 0
+        self.replayed_calls: dict[str, int] = {"miles": 0, "megatron": 0}
+        self.recorded_calls: dict[str, int] = {"miles": 0, "megatron": 0}
+        self.checked_calls = 0
 
     @property
     def provenance(self) -> Mapping[str, Any]:
@@ -244,7 +291,9 @@ class MegatronStrictMoeOperator:
             "fallback": False,
             "bound_layers": self.bound_layers,
             "expert_modules": sorted(self.expert_modules),
-            "replayed_calls": self.replayed_calls,
+            "replayed_calls": dict(self.replayed_calls),
+            "recorded_calls": dict(self.recorded_calls),
+            "checked_calls": self.checked_calls,
             **strict_moe_provenance(),
         }
 
@@ -272,14 +321,19 @@ class MegatronStrictMoeOperator:
         spec: RouterSpec = getattr(layer, _SPEC_ATTR)
         shape = hidden_states.shape
         hidden = hidden_states.reshape(-1, shape[-1])
-        replay_ids, replay = replay_ids_for(layer.router)
-        if replay_ids is not None:
-            replay_ids = replay_ids.to(device=hidden.device).reshape(hidden.shape[0], spec.top_k)
-            self.replayed_calls += 1
+        step = replay_step(layer, hidden.shape[0], spec)
+        replay_ids = None
+        if step.ids is not None:
+            replay_ids = step.ids.to(device=hidden.device).reshape(hidden.shape[0], spec.top_k)
+            self.replayed_calls[step.source] += 1
         w13, w2 = expert_weights(layer.experts, spec.num_experts)
         out = strict_moe_forward(hidden, layer.router.weight, w13, w2, spec, replay_ids=replay_ids)
-        if replay is not None and replay_ids is None:
-            replay.record_indices(out.topk_ids)
+        if step.record is not None:
+            step.record(out.topk_ids)
+            self.recorded_calls[step.source] += 1
+        if step.check is not None:
+            step.check(reference_route(out.router_logits, spec)[0])
+            self.checked_calls += 1
         return out.hidden.view(shape)
 
 

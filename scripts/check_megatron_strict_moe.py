@@ -18,6 +18,20 @@ and reports:
   with rolled ids equals ``strict_moe_forward(..., replay_ids=...)``;
 * ``row_invariant``: each row is unchanged when the batch around it changes.
 
+With Miles importable (Miles-patched Megatron), ``miles`` repeats R3 through Miles' own
+``routing_replay_manager`` on a layer built while it is enabled:
+
+* ``registered``: the router registered a Miles replay stream;
+* ``record_ok``: stage ``record`` stores the strict ids and returns the strict output;
+* ``replay_forward_ok``: stage ``replay_forward`` with rolled ids, and with a padding row
+  (all ``-1``), equals ``strict_moe_forward`` on Miles' padded ids, and takes precedence over
+  Megatron's ``RouterReplay`` on the same router;
+* ``native_replay_close``: Megatron's native forward replaying the same entry stays within
+  BF16 rounding of the strict output;
+* ``replay_backward_ok``: stage ``replay_backward`` (Miles' training stage), with Miles' CI
+  overlap check on, pops in order, gives the strict output, and two training runs give the
+  same output and gradients bit for bit.
+
 Off Hopper set ``RL_KERNEL_STRICT_MOE_DRY_RUN=1`` (router contract not checked).
 """
 
@@ -250,6 +264,106 @@ def check_one(grouped: bool) -> dict[str, Any]:
     return report
 
 
+def check_miles(grouped: bool) -> dict[str, Any]:
+    import torch
+    from miles.utils import replay_base
+
+    from rl_engine.backends.cuda.moe.strict_moe import strict_moe_forward
+    from rl_engine.integrations.engines.train.megatron import moe as mg_moe
+
+    manager = replay_base.routing_replay_manager
+    saved = (manager.enabled, manager.stage, manager.enable_check_replay_result)
+    report: dict[str, Any] = {"experts": "te_grouped" if grouped else "sequential"}
+    operator = mg_moe.patch_megatron_moe_strict()
+    manager.enabled = True
+    try:
+        layer = _build(grouped)
+        layer.train()
+        replay = getattr(layer.router, "routing_replay", None)
+        report["registered"] = replay is not None
+        spec = mg_moe.spec_from_config(layer.config)
+        gen = torch.Generator().manual_seed(13)
+        hidden = (torch.randn(64, 2, H, generator=gen) * 0.5).bfloat16().cuda()
+        grad = torch.randn(64, 2, H, generator=gen).bfloat16().cuda()
+        flat = hidden.view(-1, H)
+        w13, w2 = mg_moe.expert_weights(layer.experts, E)
+        with torch.no_grad():
+            own = strict_moe_forward(flat, layer.router.weight, w13, w2, spec)
+
+            manager.clear_all()
+            manager.stage = "record"
+            recorded_out, _ = layer(hidden)
+            recorded = replay.top_indices_list[-1] if replay is not None else None
+            report["record_ok"] = (
+                recorded is not None
+                and torch.equal(recorded.cpu(), own.topk_ids.cpu())
+                and _same(recorded_out.view(-1, H), own.hidden)
+            )
+
+            rolled = torch.roll(own.topk_ids, shifts=1, dims=0)
+            padded = rolled.clone()
+            padded[3] = -1
+            manager.clear_all()
+            for ids in (rolled, padded):
+                replay.record(ids)
+            manager.stage = "replay_forward"
+            got = [layer(hidden)[0].view(-1, H) for _ in range(2)]
+            want = [
+                strict_moe_forward(
+                    flat,
+                    layer.router.weight,
+                    w13,
+                    w2,
+                    spec,
+                    replay_ids=manager.fill_replay_padding(ids, E),
+                ).hidden
+                for ids in (rolled, padded)
+            ]
+            report["replay_forward_ok"] = all(_same(g, w) for g, w in zip(got, want))
+
+            manager.clear_all_forward()
+            original_forward = getattr(type(layer), mg_moe._PATCH_MARKER)[1]
+            native, _ = original_forward(layer, hidden)
+            diff = (native.view(-1, H).float() - got[0].float()).abs().amax(-1)
+            rel = diff / native.view(-1, H).float().abs().amax(-1).clamp_min(1e-6)
+            report["native_replay"] = {"max_rel": float(rel.max()), "max_abs": float(diff.max())}
+            report["native_replay_close"] = bool((rel < 2e-2).all())
+
+        manager.clear_all()
+        for _ in range(2):
+            replay.record(own.topk_ids)
+        manager.stage = "replay_backward"
+        manager.enable_check_replay_result = True
+        checked = operator.checked_calls
+        out1, dx1, g1 = _run(layer, hidden, grad)
+        out2, dx2, g2 = _run(layer, hidden, grad)
+        report["checked_calls"] = operator.checked_calls - checked
+        report["replay_backward_ok"] = (
+            replay.backward_index == 2
+            and report["checked_calls"] == 2
+            and _same(out1.view(-1, H), own.hidden)
+            and _same(out2, out1)
+            and _same(dx2, dx1)
+            and g1.keys() == g2.keys()
+            and all(_same(g1[n], g2[n]) for n in g1)
+        )
+        report["provenance"] = {
+            k: operator.provenance[k] for k in ("replayed_calls", "recorded_calls", "checked_calls")
+        }
+    finally:
+        manager.clear_all()
+        manager.enabled, manager.stage, manager.enable_check_replay_result = saved
+    keys = (
+        "registered",
+        "record_ok",
+        "replay_forward_ok",
+        "native_replay_close",
+        "replay_backward_ok",
+    )
+    report["pass"] = all(bool(report.get(k)) for k in keys)
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, required=True)
@@ -275,8 +389,16 @@ def main(argv: list[str] | None = None) -> int:
             provenance=strict_moe_provenance(),
             git_sha=os.environ.get("RLK_GIT_SHA"),
         )
-        report["layers"] = [check_one(kind == "te_grouped") for kind in args.experts.split(",")]
+        kinds = args.experts.split(",")
+        report["layers"] = [check_one(kind == "te_grouped") for kind in kinds]
         report["pass"] = all(layer["pass"] for layer in report["layers"])
+        try:
+            import miles.utils.replay_base  # noqa: F401
+        except ImportError:
+            report["miles"] = None  # not the Miles-patched Megatron
+        else:
+            report["miles"] = [check_miles(kind == "te_grouped") for kind in kinds]
+            report["pass"] = report["pass"] and all(m["pass"] for m in report["miles"])
     except Exception as exc:  # report, do not hide
         import traceback
 
