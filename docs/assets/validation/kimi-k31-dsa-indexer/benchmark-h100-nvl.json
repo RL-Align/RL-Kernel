@@ -1,0 +1,322 @@
+{
+  "gpu": "NVIDIA H100 NVL",
+  "compute_capability": [
+    9,
+    0
+  ],
+  "torch": "2.14.0+cu130",
+  "cuda": "13.0",
+  "node": "cn273",
+  "slurm_job": "19711824",
+  "backend": "rlkernel.cuda.sm90.dsa_indexer.v1",
+  "seed": 92415,
+  "rows": 17,
+  "graph_replays_per_sample": 20,
+  "peak_hbm_gbps": 3900.0,
+  "deepgemm": "deep_gemm is not installed; install the pinned build with `pip install --no-build-isolation -e \".[dsv4]\"`",
+  "miles_source_sha256": "bfbcac5160f0b19147de03e2300708a7115093fa74b0aedf9d2104939f76638b",
+  "lossless_fp8_head_gate_rounding": {
+    "profile_a": 0.015625,
+    "profile_b": 0.015623331069946289,
+    "abs_delta": 1.6689300537109375e-06,
+    "q_scale": 1,
+    "k_scale": 1
+  },
+  "non_fma_probe": {
+    "dsa-indexer-bf16-v1": 7.62939453125e-06,
+    "dsa-indexer-fp8-cache-v1": 7.62939453125e-06
+  },
+  "measurements": [
+    {
+      "key_count": 512,
+      "profiles": {
+        "dsa-indexer-bf16-v1": {
+          "strict_prefill_us": 22.870400547981262,
+          "strict_paged_decode_us": 23.29760044813156,
+          "native_pytorch_prefill_us": 26.655998826026917,
+          "native_pytorch_batched_us": 26.77919864654541,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 307464,
+          "min_io_bandwidth_gbps": 13.443752301362268,
+          "peak_hbm_floor_us": 0.07883692307692308
+        },
+        "dsa-indexer-fp8-cache-v1": {
+          "strict_prefill_us": 23.207999765872955,
+          "strict_paged_decode_us": 23.452800512313843,
+          "native_pytorch_prefill_us": 28.77439856529236,
+          "native_pytorch_batched_us": 28.74400019645691,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 174344,
+          "min_io_bandwidth_gbps": 7.512237235385122,
+          "peak_hbm_floor_us": 0.04470358974358974
+        }
+      }
+    },
+    {
+      "key_count": 2048,
+      "profiles": {
+        "dsa-indexer-bf16-v1": {
+          "strict_prefill_us": 52.535998821258545,
+          "strict_paged_decode_us": 53.011202812194824,
+          "native_pytorch_prefill_us": 37.78559863567352,
+          "native_pytorch_batched_us": 40.44319987297058,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 805128,
+          "min_io_bandwidth_gbps": 15.325263020871837,
+          "peak_hbm_floor_us": 0.20644307692307692
+        },
+        "dsa-indexer-fp8-cache-v1": {
+          "strict_prefill_us": 51.97920203208923,
+          "strict_paged_decode_us": 53.008002042770386,
+          "native_pytorch_prefill_us": 40.059199929237366,
+          "native_pytorch_batched_us": 42.51199960708618,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 481544,
+          "min_io_bandwidth_gbps": 9.264166843167773,
+          "peak_hbm_floor_us": 0.12347282051282052
+        }
+      }
+    },
+    {
+      "key_count": 4096,
+      "profiles": {
+        "dsa-indexer-bf16-v1": {
+          "strict_prefill_us": 86.83840036392212,
+          "strict_paged_decode_us": 87.48480081558228,
+          "native_pytorch_prefill_us": 54.67039942741394,
+          "native_pytorch_batched_us": 67.71199703216553,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 1468680,
+          "min_io_bandwidth_gbps": 16.91279426895314,
+          "peak_hbm_floor_us": 0.3765846153846154
+        },
+        "dsa-indexer-fp8-cache-v1": {
+          "strict_prefill_us": 87.67679929733276,
+          "strict_paged_decode_us": 88.24319839477539,
+          "native_pytorch_prefill_us": 57.61759877204895,
+          "native_pytorch_batched_us": 70.2239990234375,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 891144,
+          "min_io_bandwidth_gbps": 10.163965919626238,
+          "peak_hbm_floor_us": 0.22849846153846154
+        }
+      },
+      "profile_b_error_attribution": {
+        "scorer_algorithmic_exactness": {
+          "bf16_raw_bit_diffs": 0,
+          "fp8_raw_bit_diffs": 0,
+          "bf16_vs_fp64": {
+            "max_abs": 8.168432259481051e-07,
+            "rmse": 7.915569740579855e-08
+          },
+          "fp8_vs_fp64": {
+            "max_abs": 6.707161146479734e-07,
+            "rmse": 6.210806719476989e-08
+          },
+          "fp64_gate": {
+            "atol": 0.0001,
+            "rtol": 0.0001
+          }
+        },
+        "isolated_qk_quantization_same_head_gate": {
+          "max_abs": 0.14097050422630675,
+          "rmse": 0.02619634096838062
+        },
+        "end_to_end_profile_b_vs_a": {
+          "max_abs": 0.14297370333224535,
+          "rmse": 0.026245308195560486,
+          "raw_bit_diffs": 69496,
+          "top2048_rank_mismatches": 34318,
+          "top2048_set_overlap": 0.9865291819852942
+        }
+      },
+      "miles_bf16_vs_strict": {
+        "max_abs": 1.1920928955078125e-06,
+        "rmse": 1.2297128481568327e-07,
+        "raw_bit_diffs": 58563,
+        "top2048_rank_mismatches": 10,
+        "top2048_set_overlap": 1.0
+      }
+    },
+    {
+      "key_count": 16384,
+      "profiles": {
+        "dsa-indexer-bf16-v1": {
+          "strict_prefill_us": 294.58720684051514,
+          "strict_paged_decode_us": 298.96960258483887,
+          "native_pytorch_prefill_us": 153.438401222229,
+          "native_pytorch_batched_us": 220.65439224243164,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 5449992,
+          "min_io_bandwidth_gbps": 18.500436792391124,
+          "peak_hbm_floor_us": 1.3974338461538462
+        },
+        "dsa-indexer-fp8-cache-v1": {
+          "strict_prefill_us": 294.43519115448,
+          "strict_paged_decode_us": 299.38879013061523,
+          "native_pytorch_prefill_us": 156.24959468841553,
+          "native_pytorch_batched_us": 223.37279319763184,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 3348744,
+          "min_io_bandwidth_gbps": 11.373450255282256,
+          "peak_hbm_floor_us": 0.8586523076923077
+        }
+      }
+    },
+    {
+      "key_count": 32768,
+      "profiles": {
+        "dsa-indexer-bf16-v1": {
+          "strict_prefill_us": 564.7647857666016,
+          "strict_paged_decode_us": 570.8720207214355,
+          "native_pytorch_prefill_us": 301.03681087493896,
+          "native_pytorch_batched_us": 327.838397026062,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 10758408,
+          "min_io_bandwidth_gbps": 19.049360496860174,
+          "peak_hbm_floor_us": 2.7585661538461537
+        },
+        "dsa-indexer-fp8-cache-v1": {
+          "strict_prefill_us": 562.4703884124756,
+          "strict_paged_decode_us": 570.6192016601562,
+          "native_pytorch_prefill_us": 305.1680088043213,
+          "native_pytorch_batched_us": 332.1183919906616,
+          "strict_prefill_vs_paged_decode": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "native_pytorch_flat_vs_batched": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "raw_bit_diffs": 0,
+            "top2048_rank_mismatches": 0,
+            "top2048_set_overlap": 1.0
+          },
+          "min_io_bytes": 6625544,
+          "min_io_bandwidth_gbps": 11.779364987906348,
+          "peak_hbm_floor_us": 1.698857435897436
+        }
+      }
+    }
+  ]
+}
