@@ -24,10 +24,17 @@ _CUBLASLT_BACKEND = "cublaslt_nosplitk"
 _CUBLASLT_CONFIGURED = False
 _ROUTE_REPORTED = False
 _ROUTE_REPORT_LOCK = Lock()
+# Raw env value -> validated backend name. The env is still read on every call so a
+# changed value takes effect; only the normalization and validation are cached.
+_REQUESTED_BACKEND_CACHE: dict[str, str] = {}
 
 
 def _requested_det_gemm_backend() -> str:
-    value = os.getenv(_BACKEND_ENV, _AUTO_BACKEND).strip().lower()
+    raw = os.getenv(_BACKEND_ENV, _AUTO_BACKEND)
+    cached = _REQUESTED_BACKEND_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    value = raw.strip().lower()
     aliases = {
         "cuda": _SM90_BACKEND,
         "cublaslt": _CUBLASLT_BACKEND,
@@ -38,6 +45,7 @@ def _requested_det_gemm_backend() -> str:
             f"{_BACKEND_ENV} must be '{_AUTO_BACKEND}', '{_SM90_BACKEND}', "
             f"or '{_CUBLASLT_BACKEND}', got {value!r}"
         )
+    _REQUESTED_BACKEND_CACHE[raw] = value
     return value
 
 
@@ -80,6 +88,9 @@ def det_gemm_backend_id() -> str:
 
 def _report_strict_route_once() -> None:
     global _ROUTE_REPORTED
+    # Hot path: every strict GEMM call lands here; skip the env reads once reported.
+    if _ROUTE_REPORTED:
+        return
     if torch._dynamo.is_compiling():
         return
     if not route_report_enabled():
