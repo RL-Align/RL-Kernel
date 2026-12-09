@@ -19,6 +19,7 @@ task 38's vLLM-Ascend MoE integration:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -27,6 +28,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import wraps
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -1624,13 +1626,20 @@ def _capture_worker_kv_step(
     else:
         phase = "mixed"
 
-    # 4. Cache positions from worker positions buffer (preferring real RoPE/KV positions).
+    # 4. Ascend builds the physical slot mapping from runner.positions.np.
+    # With M-RoPE the ordinary device positions buffer can still contain zeros.
     total_tokens = sum(query_lens)
-    positions_raw = (
-        _extract_attr_int_list(attn_metadata, "positions_cpu", "positions")
-        or _extract_attr_int_list(common_meta, "positions_cpu", "positions")
-        or _extract_attr_int_list(model_runner, "positions_cpu", "positions")
-    )
+    host_positions = getattr(getattr(model_runner, "positions", None), "np", None)
+    if host_positions is not None:
+        if host_positions.ndim != 1 or len(host_positions) < total_tokens:
+            raise RuntimeError(f"invalid KV positions buffer shape: {host_positions.shape}")
+        positions_raw = _as_int_list(host_positions[:total_tokens])
+    else:
+        positions_raw = (
+            _extract_attr_int_list(attn_metadata, "positions_cpu", "positions")
+            or _extract_attr_int_list(common_meta, "positions_cpu", "positions")
+            or _extract_attr_int_list(model_runner, "positions_cpu", "positions")
+        )
     if positions_raw is not None and len(positions_raw) >= total_tokens and total_tokens > 0:
         cache_positions: list[int] = []
         cursor = 0
@@ -1687,6 +1696,27 @@ def _capture_worker_kv_step(
         raise RuntimeError(
             f"worker block_tables has {int(bt_tensor.size(0))} rows for {batch_size} requests"
         )
+    # A hybrid allocator page may be represented by consecutive kernel block IDs.
+    # Use the selected worker table's declared split, independently of observed slots.
+    tables = getattr(getattr(input_batch, "block_table", None), "block_tables", ())
+    if selected_group.group_id < len(tables):
+        table = tables[selected_group.group_id]
+        split = int(getattr(table, "blocks_per_phys_block", getattr(table, "blocks_per_kv_block", 1)))
+        if split > 1:
+            if block_size % split or bt_tensor.size(1) < max_needed_pages * split:
+                raise RuntimeError(f"incompatible split KV table: {block_size=}, {split=}, "
+                                   f"shape={tuple(bt_tensor.shape)}")
+            groups = bt_tensor[:, :max_needed_pages * split].reshape(batch_size, -1, split)
+            first = groups[:, :, 0]
+            offsets = torch.arange(split, device=groups.device)
+            for row, length in enumerate(actual_seq_lens):
+                pages = (length + block_size - 1) // block_size
+                starts = first[row, :pages]
+                if (starts % split).any() or not torch.equal(
+                    groups[row, :pages], starts[:, None] + offsets
+                ):
+                    raise RuntimeError(f"invalid expanded KV block IDs for request {row}")
+            bt_tensor = first // split
     slice_cols = min(int(bt_tensor.size(1)), max_needed_pages)
     block_tables_rows = [
         [int(v) for v in bt_tensor[i, :slice_cols].tolist()] for i in range(batch_size)
@@ -2835,6 +2865,96 @@ def run_vllm_ordinary_moe_decode_baseline(
     )
 
 
+def build_vllm_llm_kwargs(
+    config: OrdinaryMoEDecodeConfig,
+    *,
+    model_path: str | None = None,
+    max_model_len: int | None = None,
+    gpu_memory_utilization: float = 0.9,
+    dtype: str = "bfloat16",
+    trust_remote_code: bool = True,
+    extra_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build vLLM ``LLM(...)`` kwargs honoring Task 47 baseline guards.
+
+    Maps ``graph_mode="eager"`` to ``enforce_eager=True`` and
+    ``graph_mode="acl_graph_static_pad"`` to ``enforce_eager=False``, wires
+    ``VllmAscendDecodeBaselineWorkerExtension``, and rejects speculative or
+    P/D overrides in ``extra_kwargs``.
+    """
+
+    if not math.isfinite(gpu_memory_utilization) or not (0.0 < gpu_memory_utilization <= 1.0):
+        raise ValueError(
+            f"gpu_memory_utilization must be in (0, 1], got {gpu_memory_utilization}"
+        )
+    if max_model_len is not None and max_model_len < 1:
+        raise ValueError(f"max_model_len must be >= 1, got {max_model_len}")
+
+    worker_ext_qualname = (
+        f"{VllmAscendDecodeBaselineWorkerExtension.__module__}."
+        f"{VllmAscendDecodeBaselineWorkerExtension.__qualname__}"
+    )
+    kwargs: dict[str, Any] = {
+        "model": model_path if model_path is not None else config.model_id,
+        "dtype": dtype,
+        "tensor_parallel_size": config.tp_world_size,
+        "block_size": config.block_size,
+        "enforce_eager": config.graph_mode == "eager",
+        "gpu_memory_utilization": gpu_memory_utilization,
+        "trust_remote_code": trust_remote_code,
+        "worker_extension_cls": worker_ext_qualname,
+    }
+    if max_model_len is not None:
+        kwargs["max_model_len"] = int(max_model_len)
+
+    if extra_kwargs:
+        forbidden = (
+            "speculative_config",
+            "speculative_model",
+            "kv_transfer_config",
+            "enable_expert_parallel",
+        )
+        for key in forbidden:
+            if extra_kwargs.get(key):
+                raise ValueError(
+                    f"ordinary MoE decode baseline forbids vLLM option {key!r}"
+                )
+        if "tensor_parallel_size" in extra_kwargs:
+            if int(extra_kwargs["tensor_parallel_size"]) != config.tp_world_size:
+                raise ValueError(
+                    "extra_kwargs tensor_parallel_size conflicts with OrdinaryMoEDecodeConfig"
+                )
+        if "enforce_eager" in extra_kwargs:
+            if bool(extra_kwargs["enforce_eager"]) != (config.graph_mode == "eager"):
+                raise ValueError(
+                    "extra_kwargs enforce_eager conflicts with config.graph_mode"
+                )
+        kwargs.update(extra_kwargs)
+    return kwargs
+
+
+def write_baseline_report_json(
+    report: OrdinaryMoEDecodeBaselineReport,
+    output_path: str | os.PathLike[str],
+    *,
+    repeat_comparison: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Path:
+    """Atomically persist a Task 47 baseline report (and optional repeat check) to JSON."""
+
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = report.to_dict()
+    if repeat_comparison is not None:
+        payload["repeat_comparison"] = dict(repeat_comparison)
+    if metadata is not None:
+        payload["metadata"] = dict(metadata)
+    tmp_path = target.with_suffix(target.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_path, target)
+    return target
+
+
 __all__ = [
     "BASELINE_SCHEMA_VERSION",
     "BaselinePerformanceRecord",
@@ -2847,6 +2967,7 @@ __all__ = [
     "VllmAscendDecodeBaselineWorkerExtension",
     "WorkerKVStepTrace",
     "WorkerMemorySnapshot",
+    "build_vllm_llm_kwargs",
     "build_vllm_ordinary_decode_step_fn",
     "compare_decode_reports_bitwise",
     "gather_paged_kv_exact",
@@ -2854,4 +2975,5 @@ __all__ = [
     "run_vllm_ordinary_moe_decode_baseline",
     "validate_paged_kv_step",
     "verify_decode_against_dense_reference",
+    "write_baseline_report_json",
 ]

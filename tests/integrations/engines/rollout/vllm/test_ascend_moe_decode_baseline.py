@@ -890,6 +890,47 @@ def test_run_vllm_rejects_max_tokens_1_reopened_request_and_repeated_prefill():
         build_vllm_ordinary_decode_step_fn(llm, cfg)
 
 
+@pytest.mark.parametrize("split_field", ["blocks_per_phys_block", "blocks_per_kv_block"])
+def test_worker_normalizes_expanded_kernel_block_ids_across_pages(split_field):
+    class Worker(_FakeVllmV1Worker):
+        def execute_model(self, scheduler_output):
+            result = super().execute_model(scheduler_output)
+            runner = self.model_runner
+            table = runner.input_batch.block_table.block_tables[0]
+            setattr(table, split_field, 2)
+            pages = runner.last_attn_metadata.block_tables
+            runner.last_attn_metadata.block_tables = (
+                pages.unsqueeze(-1) * 2 + torch.arange(2)
+            ).flatten(1)
+            return result
+
+    worker = Worker(block_size=4)
+    worker._next_page = 1
+    cfg = OrdinaryMoEDecodeConfig(model_id="four-layer", max_new_tokens=3, block_size=4)
+    report = run_vllm_ordinary_moe_decode_baseline(
+        _FakePersistentVllmLLM(worker), cfg, [(1, 4, 7, 12)],
+        sampling_params_factory=_make_dict_params,
+    )
+    assert [step.cache_positions for step in report.steps] == [(3,), (4,), (5,)]
+
+
+def test_worker_uses_host_slot_positions_when_attention_positions_are_stale():
+    class Worker(_FakeVllmV1Worker):
+        def execute_model(self, scheduler_output):
+            result = super().execute_model(scheduler_output)
+            runner = self.model_runner
+            runner.positions = SimpleNamespace(np=runner.positions_cpu.numpy())
+            runner.last_attn_metadata.positions = torch.zeros_like(runner.positions_cpu)
+            return result
+
+    llm = _FakePersistentVllmLLM(Worker())
+    cfg = OrdinaryMoEDecodeConfig(model_id="four-layer", max_new_tokens=3, block_size=2)
+    report = run_vllm_ordinary_moe_decode_baseline(
+        llm, cfg, [(1, 4, 7, 12, 19, 23, 42)], sampling_params_factory=_make_dict_params
+    )
+    assert [step.cache_positions for step in report.steps] == [(6,), (7,), (8,)]
+
+
 def test_worker_kv_capture_catches_position_drift_slot_mismatch_and_supports_static_pad():
     cfg = OrdinaryMoEDecodeConfig(model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=2)
 
@@ -1522,3 +1563,125 @@ def test_plan_aware_verification_allows_ffn_r_with_production_attention_and_logp
     assert routing["attention"]["requested"] == "production"
     assert routing["logp"]["requested"] == "production"
     assert "operator_routing" in report.to_dict()
+
+
+def test_build_vllm_llm_kwargs_maps_graph_mode_and_forbids_speculation_or_pd():
+    from rl_engine.integrations.engines.rollout import vllm as vllm_pkg
+
+    cfg_eager = OrdinaryMoEDecodeConfig(
+        model_id="Qwen3.6-35B-A3B", max_new_tokens=3, block_size=16, graph_mode="eager"
+    )
+    kw_eager = vllm_pkg.build_vllm_llm_kwargs(cfg_eager, model_path="/models/qwen36-4l")
+    assert kw_eager["model"] == "/models/qwen36-4l"
+    assert kw_eager["enforce_eager"] is True
+    assert kw_eager["tensor_parallel_size"] == 1
+    assert kw_eager["block_size"] == 16
+    assert kw_eager["worker_extension_cls"].endswith("VllmAscendDecodeBaselineWorkerExtension")
+
+    cfg_graph = OrdinaryMoEDecodeConfig(
+        model_id="Qwen3.6-35B-A3B",
+        max_new_tokens=3,
+        block_size=16,
+        graph_mode="acl_graph_static_pad",
+    )
+    kw_graph = vllm_pkg.build_vllm_llm_kwargs(cfg_graph)
+    assert kw_graph["enforce_eager"] is False
+
+    for bad_key in (
+        "speculative_config",
+        "speculative_model",
+        "kv_transfer_config",
+        "enable_expert_parallel",
+    ):
+        with pytest.raises(ValueError, match="forbids vLLM option"):
+            vllm_pkg.build_vllm_llm_kwargs(cfg_eager, extra_kwargs={bad_key: {"enabled": True}})
+
+    with pytest.raises(ValueError, match="enforce_eager conflicts"):
+        vllm_pkg.build_vllm_llm_kwargs(cfg_eager, extra_kwargs={"enforce_eager": False})
+
+
+@pytest.mark.parametrize("increment", [0, 3])
+def test_benchmark_counts_only_worker_calls_during_generation(monkeypatch, increment):
+    from benchmarks.e2e import ascend_moe_decode_baseline as cli
+    from rl_engine.integrations.common import state
+    from rl_engine.integrations.engines.rollout.vllm.moe import ASCEND_MOE_BACKEND_ID
+
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    count = 5  # Warmup already ran.
+    integration = SimpleNamespace(plan=plan, readback=lambda: {
+        "operators": {name: {"backend_id": backend, "call_count": count}
+                      for name, backend in (("ffn", ASCEND_MOE_BACKEND_ID),
+                                            ("attention", "production"), ("logp", "production"))}
+    })
+    monkeypatch.setattr(state, "get_active_integration", lambda framework: integration)
+
+    class LLM(_FakePersistentVllmLLM):
+        def apply_model(self, fn):
+            return [fn(SimpleNamespace())]
+
+        def generate(self, *args, **kwargs):
+            nonlocal count
+            count += increment
+            return super().generate(*args, **kwargs)
+
+    def run():
+        return cli.execute_decode_baseline_benchmark(
+            model_path="/tmp/fake", config=OrdinaryMoEDecodeConfig(
+                model_id="four-layer", max_new_tokens=3, block_size=4),
+            plan=plan, prompt_token_ids=[(1, 4, 7)], repeats=2,
+            llm_factory=lambda _: LLM(_FakeVllmV1Worker(block_size=4)),
+            env_configurator=None, integration_installer=lambda _: object(),
+            sampling_params_factory=_make_dict_params,
+        )
+
+    if increment:
+        report, repeat, _ = run()
+        assert repeat["passed"] and report.operator_routing["ffn"]["call_count"] == increment
+    else:
+        with pytest.raises(RuntimeError, match="worker route mismatch"):
+            run()
+
+
+def test_benchmark_cli_executes_repeats_and_persists_baseline_json(tmp_path):
+    import json
+
+    from benchmarks.e2e import ascend_moe_decode_baseline as bench_cli
+
+    prompts = bench_cli.parse_prompt_token_ids(["1,4,7"])
+    assert prompts == ((1, 4, 7),)
+
+    cfg = OrdinaryMoEDecodeConfig(
+        model_id="Qwen3.6-35B-A3B-4L", max_new_tokens=3, block_size=4, graph_mode="eager"
+    )
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/R", logp="P/P")
+    seen_llm_kwargs: list[dict] = []
+
+    def fake_llm_factory(llm_kwargs):
+        seen_llm_kwargs.append(dict(llm_kwargs))
+        worker = _FakeVllmV1Worker(block_size=4, num_blocks=8)
+        return _FakePersistentVllmLLM(worker)
+
+    out_file = tmp_path / "task47_baseline.json"
+    report, repeat_cmp, written_path = bench_cli.execute_decode_baseline_benchmark(
+        model_path="/tmp/fake-qwen36-4l",
+        config=cfg,
+        plan=plan,
+        prompt_token_ids=prompts,
+        repeats=2,
+        output_path=out_file,
+        llm_factory=fake_llm_factory,
+        env_configurator=None,
+        integration_installer=None,
+        sampling_params_factory=_make_dict_params,
+    )
+    assert seen_llm_kwargs[0]["enforce_eager"] is True
+    assert repeat_cmp is not None and repeat_cmp["passed"] is True
+    assert written_path == out_file and out_file.exists()
+
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == BASELINE_SCHEMA_VERSION
+    assert payload["config"]["model_id"] == "Qwen3.6-35B-A3B-4L"
+    assert payload["generated_token_ids"] == [list(seq) for seq in report.generated_token_ids]
+    assert payload["repeat_comparison"]["passed"] is True
+    assert payload["metadata"]["model_path"] == "/tmp/fake-qwen36-4l"
+    assert payload["metadata"]["llm_kwargs"]["enforce_eager"] is True
