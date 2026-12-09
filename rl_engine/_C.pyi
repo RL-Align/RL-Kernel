@@ -534,6 +534,9 @@ def dsv4_q_norm_rope_kv_insert(
 def dsv4_inv_rope_fp8(
     o: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, groups: int
 ) -> list[torch.Tensor]: ...
+def k31_attn_res_history_commit(
+    hist: torch.Tensor | None, prefix: torch.Tensor, out: torch.Tensor
+) -> None: ...
 def dsv4_ds_mla_gather(
     cache: torch.Tensor, block_size: int, slots: torch.Tensor, out: torch.Tensor
 ) -> None: ...
@@ -559,6 +562,30 @@ def dsv4_logprob_backward(
     temperature: float,
     col_offset: int,
 ) -> torch.Tensor: ...
+def k31_kda_short_conv_fwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    y: torch.Tensor,
+    final_state: torch.Tensor | None,
+) -> None: ...
+def k31_kda_short_conv_decode(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    state_pool: torch.Tensor,
+    slots: torch.Tensor,
+    y: torch.Tensor,
+) -> None: ...
+def k31_kda_short_conv_bwd(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    initial_state: torch.Tensor | None,
+    dy: torch.Tensor,
+    need_dx: bool,
+    need_dw: bool,
+) -> list[torch.Tensor]: ...
 def dsv4_mhc_pre(
     res: torch.Tensor,
     pmix: torch.Tensor,
@@ -764,3 +791,53 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_row_fingerprint(x: torch.Tensor) -> torch.Tensor: ...
+def k31_row_fingerprint_diff(hash_a: torch.Tensor, hash_b: torch.Tensor) -> torch.Tensor: ...
+def k31_kda_state_scatter(
+    src_recurrent: torch.Tensor,
+    src_conv: torch.Tensor,
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_kda_state_gather(
+    pool_recurrent: torch.Tensor,
+    pool_conv: torch.Tensor,
+    slots: torch.Tensor,
+    out_recurrent: torch.Tensor,
+    out_conv: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_scatter(
+    src_kv: torch.Tensor,
+    src_idx_k: torch.Tensor,
+    src_idx_s: torch.Tensor,
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+) -> None: ...
+def k31_dsa_cache_gather(
+    paged_kv: torch.Tensor,
+    paged_idx_k: torch.Tensor,
+    paged_idx_s: torch.Tensor,
+    slots: torch.Tensor,
+    out_kv: torch.Tensor,
+    out_idx_k: torch.Tensor,
+    out_idx_s: torch.Tensor,
+) -> None: ...
+def k31_fixture_synth_bf16(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+    scale: float,
+) -> torch.Tensor: ...
+def k31_fixture_synth_mxfp4(
+    num_rows: int,
+    cols: int,
+    seed: int,
+    row_offset: int,
+    col_offset: int,
+) -> list[torch.Tensor]: ...
+def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
