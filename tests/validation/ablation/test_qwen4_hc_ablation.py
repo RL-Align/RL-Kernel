@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+import torch
+
+from rl_engine.validation.ablation.qwen4_hc import (
+    CAST_POINTS,
+    first_drift,
+    lowrank_trace,
+    write_back_trace,
+)
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("point", CAST_POINTS)
+def test_cast_ablation_reports_the_changed_boundary(point):
+    generator = torch.Generator().manual_seed(26)
+    inputs = tuple(
+        torch.randn(shape, generator=generator).bfloat16() for shape in ((5, 16), (8, 16), (16, 4))
+    )
+    strict = lowrank_trace(*inputs)
+    variant = lowrank_trace(*inputs, omit_cast=point)
+    assert first_drift(strict, variant)["tensor"] == point
+    assert torch.equal(strict["injection"], variant["injection"])
+
+
+def test_stream_order_ablation_exposes_fp32_cancellation():
+    normalized = torch.tensor([[2.0**26, 1.0, -(2.0**26), 1.0]], dtype=torch.bfloat16)
+    weights = (
+        torch.zeros((1, 4), dtype=normalized.dtype),
+        torch.zeros((4, 1), dtype=normalized.dtype),
+    )
+    strict = lowrank_trace(normalized, *weights)
+    other_order = lowrank_trace(normalized, *weights, stream_order=(0, 2, 1, 3))
+    assert first_drift(strict, other_order) == {"tensor": "mixed", "bit_mismatched_elements": 1}
+
+
+def test_residual_product_rounding_is_observable_before_normalization():
+    residual = torch.tensor([[-1.0, 0.0, 0.0, 0.0]], dtype=torch.bfloat16)
+    block = torch.ones((1, 1), dtype=residual.dtype)
+    injection = torch.tensor([[0.02, 0.0, 0.0, 0.0]], dtype=residual.dtype)
+    strict = write_back_trace(residual, block, injection)
+    eager = write_back_trace(residual, block, injection, round_product=True)
+    assert strict[0, 0] != 0
+    assert eager[0, 0] == 0
+
+
+def test_bitwise_comparison_detects_signed_zero_and_supports_empty():
+    zeros = torch.zeros(2, dtype=torch.bfloat16)
+    assert first_drift({"x": zeros[:0]}, {"x": zeros[:0]}) is None
+    assert first_drift({"x": zeros}, {"x": -zeros}) == {
+        "tensor": "x",
+        "bit_mismatched_elements": 2,
+    }
+
+
+@pytest.mark.parametrize("rows", [3, 6])
+def test_lowrank_trace_rejects_truncated_or_partial_injection_rows(rows):
+    normalized = torch.zeros((2, 16), dtype=torch.bfloat16)
+    down_weight = torch.zeros((rows, 16), dtype=torch.bfloat16)
+    up_weight = torch.zeros((16, 4), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="down_weight"):
+        lowrank_trace(normalized, down_weight, up_weight)
