@@ -105,6 +105,50 @@ if HAS_TRITON:
             mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
         )
 
+    @triton.jit
+    def _units_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_cu,
+        stride_cm,
+        stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """``_projection_kernel``'s ``IEEE`` program for K-unit ``program_id(2)``: the unit's
+        ``K`` columns of A and rows of B, into its own ``(M, N)`` slice of C."""
+
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        unit = tl.program_id(2)
+        a_ptr += unit * K * stride_ak
+        b_ptr += unit * K * stride_bk
+        c_ptr += unit * stride_cu
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            k_rem = K - k * BLOCK_K
+            a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_rem), other=0.0)
+            b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < N), other=0.0)
+            acc = tl.dot(a.to(tl.float32), b.to(tl.float32), acc, input_precision="ieee")
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        tl.store(c_ptrs, acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
 
 def available() -> bool:
     return bool(HAS_TRITON and torch.cuda.is_available())
@@ -244,3 +288,56 @@ def linear_backward_weight(
     ones = torch.ones(grad.shape[0], 1, device=grad.device, dtype=grad.dtype)
     dbias = gemm(grad, ones, a_t=True).reshape(-1)
     return dweight, dbias
+
+
+def units_gemm_f32(
+    a: torch.Tensor, b: torch.Tensor, units: int, *, config: dict | None = None
+) -> torch.Tensor:
+    """The ``units`` K-units of ``A @ B`` in one launch, FP32 ``ieee``: ``(units, M, N)`` FP32
+    whose slice ``i`` is bitwise ``gemm_f32(a[:, unit i], b[unit i], config=config)``.
+
+    ``a`` is ``(M, K)``, ``b`` is ``(K, N)``, each FP32 or BF16 and strided as ``gemm_f32``
+    takes them; unit ``i`` is ``K / units`` columns of ``a`` and the same rows of ``b``. Each
+    output element is the same FMA chain over its unit's ``K`` as ``gemm_f32``'s, on the same
+    tiles; only the unit's base addresses differ.
+    """
+
+    if not HAS_TRITON:
+        raise RuntimeError("triton is required for the H3 projection rows (no cuBLAS fallback)")
+    for t in (a, b):
+        if t.dtype not in (torch.float32, torch.bfloat16) or t.dim() != 2:
+            raise TypeError(f"units_gemm_f32 takes 2-D float32 or bfloat16 operands, got {t.dtype}")
+        if not t.is_cuda or t.device != a.device:
+            raise ValueError("units_gemm_f32 needs tensors on one CUDA device")
+    m, k = a.shape
+    if b.shape[0] != k:
+        raise ValueError(f"reduction axes differ: {k} vs {b.shape[0]}")
+    if units < 1 or k % units:
+        raise ValueError(f"{k} columns do not split into {units} units")
+    width, n = k // units, b.shape[1]
+    if m == 0 or n == 0 or width == 0:
+        raise ValueError("units_gemm_f32 needs non-empty operands")
+    config = config or CONFIG_FP32
+    c = torch.empty((units, m, n), device=a.device, dtype=torch.float32)
+    grid = (triton.cdiv(m, config["BLOCK_M"]), triton.cdiv(n, config["BLOCK_N"]), units)
+    _units_kernel[grid](
+        a,
+        b,
+        c,
+        m,
+        n,
+        width,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        BLOCK_M=config["BLOCK_M"],
+        BLOCK_N=config["BLOCK_N"],
+        BLOCK_K=config["BLOCK_K"],
+        num_warps=config["num_warps"],
+        num_stages=config["num_stages"],
+    )
+    return c

@@ -93,6 +93,14 @@ def _bf16_product(
     return g.gemm_f32(a, b, a_t=a_t, b_t=b_t)
 
 
+def _t_f32(t: torch.Tensor) -> torch.Tensor:
+    """``t.float().t().contiguous()`` in one copy: a contiguous FP32 transpose of a 2-D ``t``
+    (widening BF16 is exact, so the values are the same)."""
+
+    out = torch.empty((t.shape[1], t.shape[0]), device=t.device, dtype=F32)
+    return out.copy_(t.t())
+
+
 def _low_rank_in(x: torch.Tensor, a: torch.Tensor, gemm: str) -> torch.Tensor:
     """``z = x A^T`` (FP32) for ``x (T, K)`` and ``A (r, K)``: bitwise
     ``_bf16_product(x, a, gemm, b_t=True)``.
@@ -105,25 +113,20 @@ def _low_rank_in(x: torch.Tensor, a: torch.Tensor, gemm: str) -> torch.Tensor:
 
     if gemm == "fast" and x.dtype == torch.bfloat16 and a.dtype == torch.bfloat16:
         return bg.gemm(x, a, out_dtype=F32, b_t=True)
-    return g.gemm_f32(x, a.float().t().contiguous(), config=g.narrow_fp32_config(x.shape[0]))
+    return g.gemm_f32(x, _t_f32(a), config=g.narrow_fp32_config(x.shape[0]))
 
 
 def _units_low_rank_in(x: torch.Tensor, a: torch.Tensor, tp: int, gemm: str) -> torch.Tensor:
     """``par._units_partial(x, a, tp)`` of the LoRA ``z``, bitwise: the K-units of
-    ``_low_rank_in``, summed in the canonical tree. One FP32 copy of ``A^T`` serves every unit."""
+    ``_low_rank_in``, summed in the canonical tree. One FP32 copy of ``A^T`` serves every unit,
+    and ``ieee`` runs all the units in one launch (``units_gemm_f32``: each unit's bytes)."""
 
     if gemm == "fast" and x.dtype == torch.bfloat16 and a.dtype == torch.bfloat16:
         return par._units_partial(x, a, tp, kernel=functools.partial(_bf16_product, gemm=gemm))
     par.check_tp_size(tp)
     local = par.UNITS // tp
-    unit = x.shape[1] // local
-    a_t = a.float().t().contiguous()  # (K, r): each unit's rows are contiguous
-    config = g.narrow_fp32_config(x.shape[0])
-    parts = [
-        g.gemm_f32(x[:, i * unit : (i + 1) * unit], a_t[i * unit : (i + 1) * unit], config=config)
-        for i in range(local)
-    ]
-    return par.unit_sum([[part] for part in parts])
+    parts = g.units_gemm_f32(x, _t_f32(a), local, config=g.narrow_fp32_config(x.shape[0]))
+    return par.unit_sum([[parts[i]] for i in range(local)])
 
 
 def _low_rank_grad(grad: torch.Tensor, b: torch.Tensor, gemm: str) -> torch.Tensor:
@@ -167,7 +170,7 @@ def _low_rank_out(z: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     the stored ``(N, r)`` BF16 rows, copy included.
     """
 
-    return g.gemm_f32(z, b.float().t().contiguous())
+    return g.gemm_f32(z, _t_f32(b))
 
 
 def _rows_of(t: torch.Tensor, tp: int, rank: int) -> torch.Tensor:

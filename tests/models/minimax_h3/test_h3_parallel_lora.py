@@ -75,6 +75,14 @@ def test_narrow_fp32_tiles_by_rows():
         assert config["BLOCK_K"] == g.CONFIG_FP32["BLOCK_K"]
 
 
+def test_one_copy_transpose_is_the_two_copy_one():
+    for dtype in (torch.bfloat16, torch.float32):
+        t = torch.randn(64, 333).to(dtype)
+        got = pl._t_f32(t)
+        assert got.dtype == torch.float32 and got.is_contiguous()
+        assert torch.equal(got, t.float().t().contiguous())
+
+
 def _rel(got, ref):
     return ((got.double() - ref).norm() / ref.norm()).item()
 
@@ -171,6 +179,43 @@ class TestOneGPU:
             )
             got = pl._units_low_rank_in(x, a, tp, gemm)
             assert torch.equal(got.view(torch.int32), want.view(torch.int32)), (rows, k)
+
+    @pytest.mark.parametrize("units", [1, 2, 4, 8])
+    def test_units_in_one_launch_are_each_units_product(self, units):
+        """``units_gemm_f32``: slice ``i`` is ``gemm_f32`` of unit ``i`` bit for bit, on every
+        narrow tier and the default tiles, for BF16 and FP32 operands, a strided ``a`` and a
+        unit width that is not a multiple of BLOCK_K."""
+
+        from rl_engine.backends.shared.triton.gemm import h3_projection as g
+
+        gen = torch.Generator().manual_seed(units)
+        configs = [None, g.SHORT_FP32] + [c for _, c in g.NARROW_FP32]
+        for rows, k, n in ((137, 5376, 64), (1500, 800 * units, 64), (269, 1792, 20)):
+            for a_dtype, b_dtype in (
+                (torch.bfloat16, torch.float32),
+                (torch.float32, torch.bfloat16),
+            ):
+                a = torch.randn(rows, k + 16, generator=gen).to(a_dtype).cuda()[:, 16:]
+                b = (torch.randn(k, n, generator=gen) * 0.02).to(b_dtype).cuda()
+                w = k // units
+                for config in configs:
+                    got = g.units_gemm_f32(a, b, units, config=config)
+                    assert got.shape == (units, rows, n) and got.dtype == torch.float32
+                    for i in range(units):
+                        want = g.gemm_f32(
+                            a[:, i * w : (i + 1) * w], b[i * w : (i + 1) * w], config=config
+                        )
+                        assert torch.equal(got[i].view(torch.int32), want.view(torch.int32)), (
+                            rows,
+                            k,
+                            n,
+                            i,
+                            config,
+                        )
+        with pytest.raises(ValueError, match="do not split"):
+            g.units_gemm_f32(
+                torch.zeros(4, 10, device="cuda"), torch.zeros(10, 4, device="cuda"), 3
+            )
 
     @pytest.mark.parametrize("gemm", ["ieee", "fast"])
     @pytest.mark.parametrize("rows", [137, 1500, 9000])
