@@ -25,10 +25,15 @@ K walked in order, fp32 accumulate), so each output row is independent of the
 other rows (batch-, position- and packing-invariant):
 
 * ``"tc"`` (default): bf16 operands on tensor cores. Deterministic and invariant on a
-  given GPU; the in-MMA addition order is the architecture's, so H100 and B200 bytes
-  differ. Products with an fp32 operand (the LoRA ``z`` / ``dz`` terms) use ``"ieee"``.
-* ``"ieee"``: operands widened to fp32, ``fma`` in k order (no tensor cores), 5-7x
-  slower; the order is fully specified, so the bytes should not depend on the GPU.
+  given GPU. The in-MMA addition order is the architecture's, so equal bytes across
+  GPUs are not guaranteed; in the row 17 gate the forward digests did match between
+  B200 and H100 (3 of 3 shapes). Products with an fp32 operand (the LoRA ``z`` /
+  ``dz`` terms) use ``"ieee"``.
+* ``"ieee"``: operands widened to fp32, ``fma`` in k order (no tensor cores).
+  Deterministic and invariant on a given GPU, but not portable: in the row 17 gate
+  every ``ieee`` digest (and every LoRA ``dA`` digest, which goes through this path)
+  differed between B200 and H100. Forward at T = 3072 costs 6-9x cuBLAS on B200 and
+  39-59x on H100.
 * ``"torch"``: ``F.linear`` (cuBLAS), the released GEMM. Bitwise the released module
   but not batch-invariant; forward only, no LoRA. Used to show that the strict path
   differs from the release only in its GEMMs.
