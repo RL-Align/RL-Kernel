@@ -8,6 +8,9 @@ weights. Routing uses the G6 FP32 reference. Expert outputs are computed with on
 
 * ``det``   RL-Kernel ``det_gemm_linear`` per expert (``RL_KERNEL_DET_GEMM_BACKEND`` picks
   ``sm90`` or ``cublaslt_nosplitk``; both SM90 only). Gated: strict G7 requires it.
+* ``grouped`` RL-Kernel grouped expert GEMM (``torch._grouped_mm``, one launch per GEMM for
+  all experts; backend ``rlkernel.moe_grouped_gemm.torch_grouped_mm.v1``, SM90/SM100).
+  Gated: it is the P3b candidate for the strict G7 GEMM, with its own bits.
 * ``torch`` ``torch.mm`` per expert (native cuBLAS). Recorded, not gated.
 * ``vllm``  vLLM ``fused_experts`` (Triton fused MoE). Recorded, not gated.
 * ``splitk_control`` negative control: per-expert FP32 GEMM whose K reduction is split into
@@ -114,10 +117,9 @@ def looped_expert_outputs(
 ) -> torch.Tensor:
     """Unweighted expert output per (token, slot), ``[T, K, H]``; rows in (expert, token, slot)."""
     tokens, k = ids.shape
-    flat = ids.flatten()
-    order = torch.argsort(flat * tokens * k + torch.arange(flat.numel(), device=flat.device))
+    order, counts_t = _expert_order(ids, layer.experts)
     out = torch.empty(tokens * k, hidden.shape[1], dtype=hidden.dtype, device=hidden.device)
-    counts = torch.bincount(flat, minlength=layer.experts).tolist()
+    counts = counts_t.tolist()
     start = 0
     for expert, count in enumerate(counts):
         if not count:
@@ -127,6 +129,31 @@ def looped_expert_outputs(
         act = _swiglu(gemm(x, layer.w13[expert]), layer.ffn)
         out[rows] = gemm(act, layer.w2[expert])
         start += count
+    return out.view(tokens, k, -1)
+
+
+def _expert_order(ids: torch.Tensor, experts: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row order (expert, token, slot) over flattened (token, slot), and per-expert counts."""
+    tokens, k = ids.shape
+    flat = ids.flatten()
+    order = torch.argsort(flat * tokens * k + torch.arange(flat.numel(), device=flat.device))
+    return order, torch.bincount(flat, minlength=experts)
+
+
+def grouped_expert_outputs(layer: Layer, hidden: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+    """Same rows and arithmetic as ``looped_expert_outputs``, one grouped launch per GEMM."""
+    from rl_engine.backends.cuda.moe.grouped_expert_gemm import (
+        expert_offsets,
+        grouped_expert_forward,
+    )
+
+    tokens, k = ids.shape
+    order, counts = _expert_order(ids, layer.experts)
+    offs = expert_offsets(counts)
+    x = hidden[order // k]
+    act = _swiglu(grouped_expert_forward(x, layer.w13, offs), layer.ffn)
+    out = torch.empty(tokens * k, hidden.shape[1], dtype=hidden.dtype, device=hidden.device)
+    out[order] = grouped_expert_forward(act, layer.w2, offs)
     return out.view(tokens, k, -1)
 
 
@@ -144,6 +171,8 @@ def vllm_expert_outputs(layer: Layer, hidden: torch.Tensor, ids: torch.Tensor) -
 def expert_fn(backend: str, layer: Layer) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     if backend == "det":
         return lambda h, ids: looped_expert_outputs(layer, h, ids, _gemm_det)
+    if backend == "grouped":
+        return lambda h, ids: grouped_expert_outputs(layer, h, ids)
     if backend == "torch":
         return lambda h, ids: looped_expert_outputs(layer, h, ids, _gemm_torch)
     if backend == "vllm":
@@ -399,6 +428,10 @@ def environment(args: argparse.Namespace, device: torch.device) -> dict[str, Any
 
         env["det_gemm_backend"] = det_gemm_backend_id()
         env["det_gemm_env"] = os.environ.get("RL_KERNEL_DET_GEMM_BACKEND", "auto")
+    if args.experts == "grouped":
+        from rl_engine.backends.cuda.moe.grouped_expert_gemm import grouped_gemm_backend_id
+
+        env["grouped_gemm_backend"] = grouped_gemm_backend_id()
     try:
         from rl_engine.backends.extension import _C
 
@@ -414,6 +447,9 @@ def environment(args: argparse.Namespace, device: torch.device) -> dict[str, Any
     except Exception:  # noqa: BLE001
         env["vllm"] = None
     return env
+
+
+GATED_BACKENDS = ("det", "grouped")
 
 
 def verdict(experts: str, report: dict[str, Any]) -> dict[str, Any]:
@@ -432,14 +468,16 @@ def verdict(experts: str, report: dict[str, Any]) -> dict[str, Any]:
             "detected": detected,
             "pass": detected,
         }
-    gated = experts == "det"
+    gated = experts in GATED_BACKENDS
     return {"gated": gated, "checks": checks, "pass": all(checks.values()) if gated else None}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--experts", choices=("det", "torch", "vllm", "splitk_control"), required=True
+        "--experts",
+        choices=("det", "grouped", "torch", "vllm", "splitk_control"),
+        required=True,
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
@@ -474,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - fail closed, keep the reason
         payload["error"] = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
         payload["verdict"] = {
-            "gated": args.experts in ("det", "splitk_control"),
+            "gated": args.experts in (*GATED_BACKENDS, "splitk_control"),
             "pass": False,
         }
         args.out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
