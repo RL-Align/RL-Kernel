@@ -20,7 +20,13 @@ which topology cells were actually checked?
   differs from the release: full-rank KDA output gate `g_proj`, `routed_expert_norm`
   on the combined latent (`latent_moe_use_norm`), per-layer real experts,
   `embed_tokens` of real token ids, AttnRes weights mapped to
-  `self_attention_res_*` / `mlp_res_*`.
+  `self_attention_res_*` / `mlp_res_*`. It also follows item 27's transcription of
+  `modeling_kimi_linear.py` where item 37's synthetic DSA layer differs: MLA is NoPE
+  (`mla_use_nope`, the 64 extra Q/K channels are not rotated), the `q_a`/`kv_a` norms
+  use the `KimiRMSNorm` default eps 1e-6, the indexer (item 27 `ASSUMPTION`, the K3.1
+  indexer code is not public) uses LayerNorm(eps 1e-6) keys and the FP8 payload with
+  power-of-two scales, `sum_h w_h relu((q8_h . k8) k_scale)`, and the sparse
+  attention output is rounded to BF16 before the `g_proj` gate.
 * **Weights.** Each rank reads only its slice from the safetensors shards
   (column-parallel rows, row-parallel columns, replicated tensors whole). No BF16
   copy is written to disk. Routed experts stay MXFP4 on the device and are
@@ -29,7 +35,7 @@ which topology cells were actually checked?
   chunking changes no bit (unit test vs `K31ReferenceExperts`).
 * **Inventory.** The per-tensor inventory derived from the pinned config is checked
   against the shard headers tensor by tensor (name, dtype, shape). Text decoder:
-  1,560,322,630,656 bytes, of which routed experts 1,446,456,066,048.
+  1,560,322,659,328 bytes, of which routed experts 1,446,456,066,048.
 * **Reference.** TP1/PP1/CP1/EP1 on one B200, streaming each layer from the node page
   cache (1.47 TB per forward does not fit in 178.4 GiB), two repeats. Multi-node cells
   compare against its file.
@@ -90,17 +96,49 @@ so they are not full-model cells (`sp_with_routed_experts_not_composed`).
 | 4 | `tp8_pp4_cp1_ep8` | node_reversed | 1 | 4 | 63.4, 63.1, 63.1, 57.7 | resident |  |
 | 4 | `tp4_pp2_cp2_ep16` | shuffled | 2 | 2 | 73.9, 69.7 | resident |  |
 
-## SM90-only kernels
+## Per-layer cells (H100: a node that cannot hold the checkpoint)
 
-Strict DSA (#956/#957), the P5 MXFP4 expert GEMM and the sm_90a det_gemm are SM90-only.
-The B200 cells use item 37's portable DSA layer and the BF16 grouped GEMM on exactly
-dequantized MXFP4 weights. The available H100 allocation (2 x 4 x 93.1 GiB = 745 GiB)
-cannot hold the 1.56 TB checkpoint, so these kernels are not run at full model; rows
-31/32 cover them on reduced fixtures.
+An H100 node has 4 x 93.1 GiB and 730 GiB of host memory, so no H100 layout holds the
+1.56 TB checkpoint, even streamed from host memory. Instead the B200 reference
+writes the input and output state of seven layers (`--dump-dir`, default `OUT/dumps`):
+
+| layer | kind | why |
+| --- | --- | --- |
+| 0 | KDA, dense MLP | first layer, AttnRes commit of the embedding |
+| 1 | KDA, MoE | first MoE layer (control layer) |
+| 3 | DSA, MoE | first DSA layer |
+| 11 | KDA, MoE | last layer of AttnRes block 0 |
+| 12 | KDA, MoE | first layer of block 1 (commit) |
+| 91 | DSA, MoE | second to last |
+| 92 | DSA, MoE + head | last layer, output AttnRes, final norm, LM head logp |
+
+A dump holds `(h, blocks)` before and after the layer, `cu_seqlens`, the targets, the
+checkpoint revision and SHA-256 digests (re-checked on load). `--layer-cells DUMPS` on
+one 4-GPU node replays each layer under TP1 (twice), TP2, TP4, CP2, CP4, EP2, EP4,
+TP2xEP4, TP4xEP4, TP2xCP2xEP4 (contiguous and reverse_local), plus a one-bit
+`o_proj` control on layer 1. Each cell holds the layer's full 896-expert MoE,
+sharded over EP only. Gates: bits of the output, the AttnRes history, every op
+boundary (and the logp on layer 92) vs the same node's TP1 cell; requested ==
+observed layout; one dump digest on every rank. The distance to the B200 dump is
+reported, not gated (another architecture). Coverage composes layer by layer: each
+cell starts from the B200 reference state, so layout invariance of each layer kind
+on SM90 is checked without holding the model.
+
+`--dsa-impl sm90` (default on SM90: both) runs the DSA layers through the strict
+SM90 operators instead of item 37's portable layer: #956 gated MLA projections (the
+TP rank's head count, eps 1e-6), #957 indexer projections and Profile B FP8 scoring,
+absorbed sparse attention in FP32 per head, #956 value projection and output gate,
+item 37's canonical row-parallel `o_proj`.
+
+Routed experts use the exact-dequant BF16 grouped GEMM on both architectures. P5's
+SM90 MXFP4 expert kernel (`K31Sm90MxExperts`) computes DSv4 clamp-SwiGLU, not K3.1
+SiTU-GLU, so it is not a K3.1 expert kernel.
 
 ## Open items
 
-* Real-model semantics shared with item 29 (MLA RoPE with `mla_use_nope`, indexer
-  precision, q_a/kv_a norm eps, the final AttnRes mix tensor names): the TP1
-  reference is anchored to item 29's full93 logp on the same tokens.
-* Post-update adapter sync uses #991's native Miles launcher unchanged.
+* Semantics anchor: the TP1 reference is compared with item 29's full93 logp on the
+  same tokens (different kernels, so a distance, not bits).
+* #956's contract defaults `q_a`/`kv_a` eps to the config `rms_norm_eps` (1e-5); item
+  27 uses the `KimiRMSNorm` default 1e-6. The SM90 path passes 1e-6 explicitly.
+* Post-update adapter sync uses #991's native Miles launcher unchanged, on 4 B200
+  nodes. #991 targets H200; the ledger records the real SKU.

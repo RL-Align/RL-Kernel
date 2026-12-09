@@ -963,9 +963,12 @@ def _kda_relay(c: ChainCtx, args, a_log, dt_bias, contract, layer: int) -> torch
 def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     """Item 31 portable DSA on the CP-gathered sequence; #976 top-2048 merge for CP > 1."""
 
-    from rl_engine.contracts.operators.dsa_topk import DSATopKContract
-    from rl_engine.ops.attention.dsa_topk import dsa_topk_prefill
+    real = c.ckpt is not None
+    if real:
+        from rl_engine.validation.distributed import k31_full_model as fm
 
+        if fm.CONFIG.sm90_dsa:
+            return _dsa_layer_sm90(c, x_local, layer)
     g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
     x = cp.gather_rows(x_local)
     cu = cp.cu
@@ -974,10 +977,12 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     heads_local = g.num_heads // tp.tp_size
     qk_dim = g.qk_nope_head_dim + g.qk_rope_head_dim
     dev = x.device
+    # Released checkpoint: KimiRMSNorm default eps on the MLA latents (item 27).
+    lat_eps = fm.SMALL_NORM_EPS if real else g.rms_eps
 
     q_a = tpm._gemm(x, bank.full(f"{p}.q_a_proj", g.q_lora_rank, g.hidden), tp)
     q_a = tpm._rmsnorm(
-        q_a, bank.vector(f"{p}.q_a_norm", g.q_lora_rank, offset=1.0, scale=0.1), g.rms_eps
+        q_a, bank.vector(f"{p}.q_a_norm", g.q_lora_rank, offset=1.0, scale=0.1), lat_eps
     )
     q = tpm._gemm(
         q_a, bank.rows(f"{p}.q_b_proj", g.num_heads * qk_dim, g.q_lora_rank, tp, unit=qk_dim), tp
@@ -988,7 +993,7 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     c_kv = tpm._rmsnorm(
         kv_a[:, : g.kv_lora_rank].contiguous(),
         bank.vector(f"{p}.kv_a_norm", g.kv_lora_rank, offset=1.0, scale=0.1),
-        g.rms_eps,
+        lat_eps,
     )
     kv_unit = g.qk_nope_head_dim + g.v_head_dim
     kv = tpm._gemm(
@@ -1000,41 +1005,42 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     rec.sharded_full(layer, "dsa.q_b", q)
     rec.sharded_full(layer, "dsa.kv_b", kv)
 
-    positions = torch.cat([torch.arange(e - s, device=dev) for s, e in zip(cu, cu[1:])])
-    cos, sin = tpm._rope_tables(positions, g.qk_rope_head_dim, g.rope_theta)
     q = q.view(t, heads_local, qk_dim).float()
-    q_rope = tpm._rotate_half(q[..., g.qk_nope_head_dim :], cos[:, None], sin[:, None])
-    q = torch.cat((q[..., : g.qk_nope_head_dim], q_rope), dim=-1)
-    k_rope = tpm._rotate_half(kv_a[:, g.kv_lora_rank :].float(), cos, sin)
+    if real:
+        # mla_use_nope: the extra Q/K channels are carried un-rotated.
+        k_rope = kv_a[:, g.kv_lora_rank :].float()
+    else:
+        positions = torch.cat([torch.arange(e - s, device=dev) for s, e in zip(cu, cu[1:])])
+        cos, sin = tpm._rope_tables(positions, g.qk_rope_head_dim, g.rope_theta)
+        q_rope = tpm._rotate_half(q[..., g.qk_nope_head_dim :], cos[:, None], sin[:, None])
+        q = torch.cat((q[..., : g.qk_nope_head_dim], q_rope), dim=-1)
+        k_rope = tpm._rotate_half(kv_a[:, g.kv_lora_rank :].float(), cos, sin)
     kv = kv.view(t, heads_local, kv_unit).float()
 
     ih, idim = g.index_heads, g.index_head_dim
-    iq = tpm._gemm(q_a, bank.full(f"{p}.indexer.wq_b", ih * idim, g.q_lora_rank), tp).float()
+    iq = tpm._gemm(q_a, bank.full(f"{p}.indexer.wq_b", ih * idim, g.q_lora_rank), tp)
     ik = tpm._gemm(x, bank.full(f"{p}.indexer.wk", idim, g.hidden), tp).float()
     ik = F.layer_norm(
         ik,
         (idim,),
         bank.vector(f"{p}.indexer.k_norm", idim, offset=1.0, scale=0.1),
         bank.vector(f"{p}.indexer.k_norm_bias", idim, offset=0.0, scale=0.1),
-        eps=1e-5,
+        eps=fm.INDEXER_LN_EPS if real else 1e-5,
     )
     iw = tpm._gemm(x, bank.full(f"{p}.indexer.weights_proj", ih, g.hidden), tp).float()
     iw = iw * (ih**-0.5 * idim**-0.5)
-    iq = iq.view(t, ih, idim)
-    scores = torch.zeros(t, t, dtype=torch.float32, device=dev)
-    for h in range(ih):
-        scores = scores + torch.relu(iq[:, h] @ ik.t()) * iw[:, h : h + 1]
-    rec.full(layer, "dsa.indexer_scores", scores)
-    if cp.size == 1:
-        cu_host = torch.tensor(cu, dtype=torch.int32)
-        selected = dsa_topk_prefill(scores, cu_host, contract=DSATopKContract(top_k=g.index_topk))
+    if real:
+        # Item 27: FP8 payload with power-of-two scales, BF16 keys before quantization.
+        q8, w_eff = fm.indexer_quantize_q(iq.view(t, ih, idim), iw)
+        k8, k_scale = fm.indexer_quantize_k(ik.to(torch.bfloat16))
+        scores = fm.indexer_scores(q8, w_eff, k8, k_scale)
     else:
-        selected = _cp_topk_merge(c, scores, g.index_topk, layer)
-    rec.full(layer, "dsa.top2048_ids_sorted", torch.sort(selected.long(), dim=-1).values)
-    mask = torch.zeros(t, t, dtype=torch.bool, device=dev)
-    valid = selected >= 0
-    rows = torch.arange(t, device=dev)[:, None].expand_as(selected)
-    mask[rows[valid], selected[valid].long()] = True
+        iq = iq.float().view(t, ih, idim)
+        scores = torch.zeros(t, t, dtype=torch.float32, device=dev)
+        for h in range(ih):
+            scores = scores + torch.relu(iq[:, h] @ ik.t()) * iw[:, h : h + 1]
+    rec.full(layer, "dsa.indexer_scores", scores)
+    mask = _dsa_select_mask(c, scores, layer)
 
     scale = qk_dim**-0.5
     outs = []
@@ -1045,10 +1051,127 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
         prob = torch.softmax(logits, dim=-1)
         outs.append(prob @ kv[:, h, g.qk_nope_head_dim :])
     o = torch.stack(outs, dim=1)
+    if real:  # item 27: the sparse attention output is BF16 before the gate
+        o = o.to(torch.bfloat16).float()
     gate = tpm._gemm(
         x, bank.rows(f"{p}.g_proj", g.attn_out_width, g.hidden, tp, unit=g.v_head_dim), tp
     )
     o = (o.reshape(t, -1) * torch.sigmoid(gate.float())).to(torch.bfloat16)
+    if cp.size > 1:
+        o = o.index_select(0, cp.local_ids.to(dev)).contiguous()
+    rec.sharded(layer, "dsa.sparse_attn_gated", o)
+    return _row_parallel(c, o, f"{p}.o_proj", g.hidden, g.attn_out_width, layer)
+
+
+def _dsa_select_mask(c: ChainCtx, scores: torch.Tensor, layer: int) -> torch.Tensor:
+    """Top-2048 of the packed causal scores (#976 merge for CP > 1) as a [T, T] key mask."""
+
+    from rl_engine.contracts.operators.dsa_topk import DSATopKContract
+    from rl_engine.ops.attention.dsa_topk import dsa_topk_prefill
+
+    cp, g = c.cp, c.geometry
+    t, dev = scores.shape[0], scores.device
+    if cp.size == 1:
+        cu_host = torch.tensor(cp.cu, dtype=torch.int32)
+        selected = dsa_topk_prefill(scores, cu_host, contract=DSATopKContract(top_k=g.index_topk))
+    else:
+        selected = _cp_topk_merge(c, scores, g.index_topk, layer)
+    c.rec.full(layer, "dsa.top2048_ids_sorted", torch.sort(selected.long(), dim=-1).values)
+    mask = torch.zeros(t, t, dtype=torch.bool, device=dev)
+    valid = selected >= 0
+    rows = torch.arange(t, device=dev)[:, None].expand_as(selected)
+    mask[rows[valid], selected[valid].long()] = True
+    return mask
+
+
+def _dsa_layer_sm90(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
+    """Released-checkpoint DSA through the SM90 strict operators (item 38 per-layer cells).
+
+    #956 gated MLA projections (NoPE, absorbed ``q``, compressed ``kv``) with this TP
+    rank's head count; #957 indexer projections and Profile B FP8 scoring; item 37's
+    top-2048 (#976 merge for CP > 1); absorbed sparse attention in FP32, one head at a
+    time; #956 value head projection and output gate; item 37's canonical row-parallel
+    ``o_proj``. Hopper only (the operators refuse other devices).
+    """
+
+    from rl_engine.backends.cuda.attention import gated_mla as gm_cuda
+    from rl_engine.contracts.operators.dsa_indexer import FP8_CACHE_PROFILE, DSAIndexerContract
+    from rl_engine.contracts.operators.gated_mla import GatedMLAProjectionContract
+    from rl_engine.ops.attention import dsa_indexer as dix
+    from rl_engine.ops.attention.gated_mla import gated_mla_qkv_proj
+    from rl_engine.validation.distributed import k31_full_model as fm
+
+    g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
+    x = cp.gather_rows(x_local)
+    p = f"layers.{layer}.self_attn"
+    t = x.shape[0]
+    heads_local = g.num_heads // tp.tp_size
+    qk_dim = g.qk_nope_head_dim + g.qk_rope_head_dim
+    kv_unit = g.qk_nope_head_dim + g.v_head_dim
+    dev = x.device
+
+    def bf16(v: torch.Tensor) -> torch.Tensor:
+        return v.to(torch.bfloat16).contiguous()
+
+    contract = GatedMLAProjectionContract(
+        num_attention_heads=heads_local, rms_norm_eps=fm.SMALL_NORM_EPS
+    )
+    kv_b = bank.rows(f"{p}.kv_b_proj", g.num_heads * kv_unit, g.kv_lora_rank, tp, unit=kv_unit)
+    with torch.no_grad():
+        qkv = gated_mla_qkv_proj(
+            x,
+            bank.full(f"{p}.q_a_proj", g.q_lora_rank, g.hidden),
+            bf16(bank.vector(f"{p}.q_a_norm", g.q_lora_rank, offset=1.0, scale=0.1)),
+            bank.rows(f"{p}.q_b_proj", g.num_heads * qk_dim, g.q_lora_rank, tp, unit=qk_dim),
+            bank.full(f"{p}.kv_a_proj", g.kv_lora_rank + g.qk_rope_head_dim, g.hidden),
+            bf16(bank.vector(f"{p}.kv_a_norm", g.kv_lora_rank, offset=1.0, scale=0.1)),
+            kv_b,
+            contract=contract,
+        )
+    rec.full(layer, "dsa_sm90.q_lora+kv_compressed", torch.cat((qkv.q_lora, qkv.kv_compressed), 1))
+    rec.sharded_full(layer, "dsa_sm90.q_absorbed", qkv.q_absorbed.reshape(t, -1))
+
+    fp8 = DSAIndexerContract.kimi_k31(profile=FP8_CACHE_PROFILE)
+    ih, idim = g.index_heads, g.index_head_dim
+    iq, ik, raw_gate = dix.dsa_indexer_project(
+        qkv.q_lora,
+        x,
+        bank.full(f"{p}.indexer.wq_b", ih * idim, g.q_lora_rank),
+        bank.full(f"{p}.indexer.wk", idim, g.hidden),
+        bf16(bank.vector(f"{p}.indexer.k_norm", idim, offset=1.0, scale=0.1)),
+        bf16(bank.vector(f"{p}.indexer.k_norm_bias", idim, offset=0.0, scale=0.1)),
+        bank.full(f"{p}.indexer.weights_proj", ih, g.hidden),
+        contract=fp8,
+    )
+    q8, _, w8 = dix.dsa_indexer_quantize_q_and_gate_fp8(iq, raw_gate, contract=fp8)
+    k8, k_scale = dix.dsa_indexer_quantize_k_fp8(ik, contract=fp8)
+    cu_dev = torch.tensor(cp.cu, dtype=torch.int32, device=dev)
+    scores = dix.dsa_indexer_scores_prefill(
+        q8, k8, w8, cu_seqlens=cu_dev, k_scale=k_scale, contract=fp8
+    )
+    rec.full(layer, "dsa_sm90.indexer_scores", scores)
+    mask = _dsa_select_mask(c, scores, layer)
+
+    q_abs = qkv.q_absorbed.float()
+    kvc = qkv.kv_compressed.float()
+    scale = qk_dim**-0.5
+    outs = []
+    for h in range(heads_local):
+        logits = (q_abs[:, h] @ kvc.t()) * scale
+        prob = torch.softmax(logits.masked_fill(~mask, float("-inf")), dim=-1)
+        outs.append(prob @ kvc[:, : g.kv_lora_rank])
+    latent = torch.stack(outs, dim=1).to(torch.bfloat16).contiguous()
+    rec.sharded_full(layer, "dsa_sm90.latent_out", latent.reshape(t, -1))
+
+    gm_cuda.require_backend()
+    g_proj = bank.rows(f"{p}.g_proj", g.attn_out_width, g.hidden, tp, unit=g.v_head_dim)
+    w_vc = kv_b.reshape(heads_local, kv_unit, g.kv_lora_rank)[:, g.qk_nope_head_dim :]
+    with torch.no_grad():
+        values = gm_cuda.head_linear(
+            latent, w_vc, gm_cuda.ParameterReduction(None, f"{p}.w_vc", None)
+        ).flatten(1)
+        logits = gm_cuda.linear(x, g_proj, gm_cuda.ParameterReduction(None, f"{p}.g_proj", None))
+        o = gm_cuda.output_gate(values, logits)
     if cp.size > 1:
         o = o.index_select(0, cp.local_ids.to(dev)).contiguous()
     rec.sharded(layer, "dsa.sparse_attn_gated", o)
@@ -1260,6 +1383,73 @@ class StageResult:
     trace: list[dict[str, Any]]
 
 
+def _make_mix(bank: Any, geometry: tpm.K31TPGeometry):
+    from rl_engine.contracts.operators.attn_res import AttnResContract
+    from rl_engine.ops.norm.attn_res import attn_res_mix
+
+    contract = AttnResContract(hidden=geometry.hidden, eps=geometry.rms_eps)
+
+    def mix(prefix, blocks, name):
+        norm = bank.vector(f"{name}.attn_res_norm", geometry.hidden, offset=1.0, scale=0.1)
+        proj = bank.full(f"{name}.attn_res_query", 1, geometry.hidden, scale=0.1).reshape(-1)
+        with torch.no_grad():
+            return attn_res_mix(prefix, blocks.contiguous(), norm, proj, contract=contract)
+
+    return mix
+
+
+def _run_layer(c: ChainCtx, lp: Any, h: torch.Tensor, blocks: torch.Tensor, mix: Any):
+    """One decoder layer on this rank's rows: ``(h, blocks) -> (h, blocks)``."""
+
+    geometry, bank, rec = c.geometry, c.bank, c.rec
+    i = lp.layer
+    x_in = h
+    prefix: torch.Tensor | None = x_in
+    if blocks.shape[1] > 0:
+        h = mix(x_in, blocks, f"layers.{i}.attn")
+        rec.replicated(i, "attn_res.attn_mix", h)
+    if lp.attn_res_push:
+        blocks = torch.cat((blocks, x_in.unsqueeze(1)), dim=1)
+        prefix = None
+    normed = tpm._rmsnorm(
+        h,
+        bank.vector(f"layers.{i}.input_layernorm", geometry.hidden, offset=1.0, scale=0.1),
+        geometry.rms_eps,
+    )
+    attn = _kda_layer(c, normed, i) if lp.attention == "kda" else _dsa_layer(c, normed, i)
+    rec.replicated(i, f"{lp.attention}.o_proj_reduced", attn)
+    prefix = attn if prefix is None else (prefix.float() + attn.float()).to(torch.bfloat16)
+    mlp_in = mix(prefix, blocks, f"layers.{i}.mlp")
+    normed = tpm._rmsnorm(
+        mlp_in,
+        bank.vector(f"layers.{i}.post_attention_layernorm", geometry.hidden, offset=1.0, scale=0.1),
+        geometry.rms_eps,
+    )
+    mlp = _mlp(c, normed, i, lp.mlp)
+    rec.replicated(i, f"{lp.mlp}.down_reduced", mlp)
+    h = (prefix.float() + mlp.float()).to(torch.bfloat16)
+    rec.replicated(i, "layer_out", h)
+    return h, blocks
+
+
+def _head(c: ChainCtx, h: torch.Tensor, blocks: torch.Tensor, targets_full, mix: Any):
+    """Output AttnRes, final norm and the selected-token logp, gathered over CP."""
+
+    geometry, cp = c.geometry, c.cp
+    out = mix(h, blocks, "output")
+    out = tpm._rmsnorm(
+        out, c.bank.vector("norm", geometry.hidden, offset=1.0, scale=0.1), geometry.rms_eps
+    )
+    c.rec.replicated(-1, "final_norm", out)
+    local = cp.local_ids.to(targets_full.device)
+    targets = targets_full.index_select(0, local) if cp.size > 1 else targets_full
+    lp_local, lse_local = tpm._selected_logp(out, targets, geometry, c.mesh.tp, c.bank, _NoRec())
+    logp = cp.gather_rows(lp_local.float().contiguous())
+    lse = cp.gather_rows(lse_local.float().contiguous())
+    c.rec.full(-1, "selected_logp", logp.view(-1, 1))
+    return logp, lse
+
+
 def run_layout_chain(
     fixture: str,
     mesh: RankMesh,
@@ -1270,11 +1460,9 @@ def run_layout_chain(
 ) -> StageResult:
     """Run this rank's stage of one cell (all ranks of the cell call it together)."""
 
-    from rl_engine.contracts.operators.attn_res import AttnResContract
-    from rl_engine.ops.norm.attn_res import attn_res_mix
-
     spec = fixture_spec(fixture)
     ckpt = None
+    dump: frozenset[int] = frozenset()
     if spec["checkpoint"]:
         from rl_engine.validation.distributed import k31_full_model as fm
 
@@ -1283,6 +1471,7 @@ def run_layout_chain(
             spec["base"], base_seed, ckpt, first_stage=mesh.coords.pp == 0
         )
         bank: Any = ckpt.bank
+        dump = fm.dump_layers_for(mesh.layout)
     else:
         geometry, plan, cu, x_full, targets_full = tpm.fixture_inputs(spec["base"], base_seed)
         bank = tpm.WeightBank(base_seed)
@@ -1291,16 +1480,10 @@ def run_layout_chain(
     cp = build_cp_state(cu, mesh.layout.cp, mesh.coords.cp, mesh.cp_group, mesh.cp_ranks, dev)
     rec = LayoutRecorder(mesh.tp, cp, enabled=record)
     c = ChainCtx(mesh, cp, geometry, bank, rec, spec["routed_ffn"], base_seed, ckpt=ckpt)
-    contract = AttnResContract(hidden=geometry.hidden, eps=geometry.rms_eps)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     local = cp.local_ids.to(dev)
-
-    def mix(prefix, blocks, name):
-        norm = bank.vector(f"{name}.attn_res_norm", geometry.hidden, offset=1.0, scale=0.1)
-        proj = bank.full(f"{name}.attn_res_query", 1, geometry.hidden, scale=0.1).reshape(-1)
-        with torch.no_grad():
-            return attn_res_mix(prefix, blocks.contiguous(), norm, proj, contract=contract)
+    mix = _make_mix(bank, geometry)
 
     stage = mesh.stage
     first, last = mesh.coords.pp == 0, mesh.coords.pp == mesh.layout.pp - 1
@@ -1316,52 +1499,93 @@ def run_layout_chain(
         c.provenance["pp_recv"] = info
     trace = []
     for lp in plan[stage.lo : stage.hi]:
-        i = lp.layer
-        prefix = h
-        if blocks.shape[1] > 0:
-            h = mix(prefix, blocks, f"layers.{i}.attn")
-            rec.replicated(i, "attn_res.attn_mix", h)
-        if lp.attn_res_push:
-            blocks = torch.cat((blocks, prefix.unsqueeze(1)), dim=1)
-            prefix = None
-        normed = tpm._rmsnorm(
-            h,
-            bank.vector(f"layers.{i}.input_layernorm", geometry.hidden, offset=1.0, scale=0.1),
-            geometry.rms_eps,
-        )
-        attn = _kda_layer(c, normed, i) if lp.attention == "kda" else _dsa_layer(c, normed, i)
-        rec.replicated(i, f"{lp.attention}.o_proj_reduced", attn)
-        prefix = attn if prefix is None else (prefix.float() + attn.float()).to(torch.bfloat16)
-        mlp_in = mix(prefix, blocks, f"layers.{i}.mlp")
-        normed = tpm._rmsnorm(
-            mlp_in,
-            bank.vector(
-                f"layers.{i}.post_attention_layernorm", geometry.hidden, offset=1.0, scale=0.1
-            ),
-            geometry.rms_eps,
-        )
-        mlp = _mlp(c, normed, i, lp.mlp)
-        rec.replicated(i, f"{lp.mlp}.down_reduced", mlp)
-        h = (prefix.float() + mlp.float()).to(torch.bfloat16)
-        rec.replicated(i, "layer_out", h)
+        h_in, blocks_in = h, blocks
+        h, blocks = _run_layer(c, lp, h, blocks, mix)
+        if lp.layer in dump:
+            c.provenance.setdefault("dumps", {})[str(lp.layer)] = fm.write_dump(
+                lp.layer, h_in=h_in, blocks_in=blocks_in, h_out=h, blocks_out=blocks, cu=cu,
+                targets=targets_full,
+            )  # fmt: skip
         if tracer is not None:
-            trace.append(_trace_event(tracer, c, i, lp, h))
+            trace.append(_trace_event(tracer, c, lp.layer, lp, h))
     logp = lse = None
     if last:
-        out = mix(h, blocks, "output")
-        out = tpm._rmsnorm(
-            out, bank.vector("norm", geometry.hidden, offset=1.0, scale=0.1), geometry.rms_eps
-        )
-        rec.replicated(-1, "final_norm", out)
-        targets = targets_full.index_select(0, local) if cp.size > 1 else targets_full
-        lp_local, lse_local = tpm._selected_logp(out, targets, geometry, mesh.tp, bank, _NoRec())
-        logp = cp.gather_rows(lp_local.float().contiguous())
-        lse = cp.gather_rows(lse_local.float().contiguous())
-        rec.full(-1, "selected_logp", logp.view(-1, 1))
+        logp, lse = _head(c, h, blocks, targets_full, mix)
+        if dump and plan[-1].layer in dump:
+            fm.write_head_dump(logp, lse)
     else:
         c.provenance["pp_send"] = _send_state(mesh, h, blocks)
     torch.cuda.synchronize()
     return StageResult(rec.records, logp, lse, time.perf_counter() - t0, c.provenance, trace)
+
+
+@dataclass
+class LayerCellResult:
+    records: list[tpm.BoundaryRecord]
+    h_out: torch.Tensor  # BF16 [T, H], global token order
+    blocks_out: torch.Tensor  # BF16 [T, k, H], global token order
+    selected_logp: torch.Tensor | None
+    lse: torch.Tensor | None
+    seconds: float
+    provenance: dict[str, Any]
+
+
+def run_layer_cell(
+    mesh: RankMesh, dump: dict[str, Any], *, head: bool = False, record: bool = True
+) -> LayerCellResult:
+    """Item 38 per-layer cell: one released-checkpoint layer from a reference dump.
+
+    The dump holds the layer's input ``(h, blocks)`` from the one-GPU reference; this
+    rank runs the layer (and, with ``head``, the output AttnRes / norm / logp) under
+    ``mesh``'s TP/CP/EP layout. PP and SP do not apply to a single layer.
+    """
+
+    from rl_engine.validation.distributed import k31_full_model as fm
+
+    if mesh.layout.pp != 1 or mesh.layout.sp != 1:
+        raise MeshError("layer_cell_layout", f"per-layer cells take PP1/SP1, not {mesh.layout}")
+    layer = int(dump["meta"]["layer"])
+    ckpt = fm.rank_state(mesh)
+    geometry = tpm.K31TPGeometry()
+    geometry.validate_tp(mesh.layout.tp)
+    plan = tpm.layer_plan(93, geometry)
+    lp = plan[layer]
+    if head and layer != plan[-1].layer:
+        raise MeshError("layer_cell_head", "the head follows the last layer only")
+    cu = [int(x) for x in dump["meta"]["cu"]]
+    dev = ckpt.device
+    cp = build_cp_state(cu, mesh.layout.cp, mesh.coords.cp, mesh.cp_group, mesh.cp_ranks, dev)
+    rec = LayoutRecorder(mesh.tp, cp, enabled=record)
+    bank: Any = ckpt.bank
+    c = ChainCtx(mesh, cp, geometry, bank, rec, 3072, 0, ckpt=ckpt)
+    c.provenance["layer_cell"] = {"layer": layer, "dump": dump["meta"]["digests"],
+                                  "sm90_dsa": fm.CONFIG.sm90_dsa}  # fmt: skip
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    local = cp.local_ids.to(dev)
+    h = dump["h_in"].to(dev)
+    blocks = dump["blocks_in"].to(dev)
+    if cp.size > 1:
+        h = h.index_select(0, local).contiguous()
+        blocks = blocks.index_select(0, local).contiguous()
+    targets_full = dump["targets"].to(dev)
+    mix = _make_mix(bank, geometry)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    rec.replicated(layer - 1, "layer_cell_input", h)
+    h, blocks = _run_layer(c, lp, h, blocks, mix)
+    logp = lse = None
+    if head:
+        logp, lse = _head(c, h, blocks, targets_full, mix)
+    torch.cuda.synchronize()
+    seconds = time.perf_counter() - t0
+    h_full = cp.gather_rows(h.contiguous())
+    b_full = (
+        cp.gather_rows(blocks.contiguous())
+        if blocks.shape[1]
+        else blocks.new_zeros(cu[-1], 0, blocks.shape[2])
+    )
+    return LayerCellResult(rec.records, h_full, b_full, logp, lse, seconds, c.provenance)
 
 
 class _NoRec:

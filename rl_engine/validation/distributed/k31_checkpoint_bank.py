@@ -103,6 +103,11 @@ def checkpoint_key(name: str) -> str:
         return FINAL_NORM
     if name == "embed_tokens":
         return EMBED
+    # The output AttnRes mix before the final norm (the chain's ``output`` mix).
+    if name == "output.attn_res_norm":
+        return f"{PREFIX}output_attn_res_norm.weight"
+    if name == "output.attn_res_query":
+        return f"{PREFIX}output_attn_res_proj.weight"
     m = _LAYER.match(name)
     if m is None:
         raise CheckpointBankError("unknown_weight", f"no checkpoint tensor for {name!r}")

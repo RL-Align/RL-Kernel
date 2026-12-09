@@ -12,6 +12,17 @@ Two or four 8-GPU nodes (every resident cell of the item 38 plan + one control):
     torchrun --nnodes N --nproc-per-node 8 ... benchmarks/kimi_k31_full_model_closeout.py \\
         --checkpoint CKPT --out OUTN --reference OUT1
 
+Per-layer cells (option C; one node that cannot hold the checkpoint, e.g. 4 x H100)
+replay the layers the reference dumped (``--dump-dir``, default ``OUT1/dumps``)::
+
+    torchrun --nproc-per-node 4 benchmarks/kimi_k31_full_model_closeout.py \\
+        --checkpoint CKPT --out OUTL --layer-cells OUT1/dumps [--dsa-impl both]
+
+Each layer runs under TP1/2/4, CP2/4, EP2/4 and their mixes; every cell is compared
+bit for bit with the same node's TP1 cell of that layer, and its distance to the
+reference dump (another architecture) is reported. ``--dsa-impl sm90`` runs the DSA
+layers through the SM90 strict operators (#956, #957).
+
 The cells are item 37's layout chain (``rl_engine.validation.distributed.
 k31_multinode_matrix``) on the ``k31_full93_ckpt`` fixture: released weights read
 per rank slice, real token embeddings, real experts. Every cell replica is compared
@@ -60,17 +71,34 @@ def _parse() -> argparse.Namespace:
     ap.add_argument("--reference-bank-gib", type=float, default=100.0,
                     help="dense slices the streamed reference keeps on the GPU")  # fmt: skip
     ap.add_argument("--hash-slices", action="store_true", help="SHA-256 of every slice read")
+    ap.add_argument(
+        "--dump-dir",
+        default="",
+        help="reference: where layer dumps go (default OUT/dumps; 'none' = off)",
+    )
+    ap.add_argument("--layer-cells", default="", help="per-layer mode: directory of layer dumps")
+    ap.add_argument("--layers", default="", help="per-layer mode: comma list (default: all dumped)")
+    ap.add_argument(
+        "--dsa-impl",
+        default="auto",
+        choices=("auto", "portable", "sm90", "both"),
+        help="per-layer mode: DSA path (auto = both on SM90, portable elsewhere)",
+    )
     return ap.parse_args()
 
 
-def _configure(args, mode: str) -> None:
+def _configure(args, mode: str, *, sm90_dsa: bool = False) -> None:
     streamed = mode == "streamed_reference"
+    dump_dir = "" if args.dump_dir == "none" else (args.dump_dir or str(Path(args.out) / "dumps"))
     fm.configure(
         checkpoint_dir=args.checkpoint,
         tokens=args.tokens,
         experts_resident=not streamed,
         bank_budget_bytes=int(args.reference_bank_gib * 2**30) if streamed else None,
         hash_slices=args.hash_slices,
+        dump_layers=fm.DUMP_LAYERS if streamed and dump_dir else (),
+        dump_dir=dump_dir if streamed else "",
+        sm90_dsa=sm90_dsa,
     )
 
 
@@ -96,6 +124,11 @@ def main() -> None:
     if len({json.dumps(e, sort_keys=True) for e in envs}) != 1:
         raise mm.MeshError("inhomogeneous_nodes", f"ranks disagree on hardware: {envs}")
 
+    if args.layer_cells:
+        _layer_main(args, out, env, rank, world, local_world)
+        dist.barrier()
+        dist.destroy_process_group()
+        return
     cells = fmc.runner_cells(world, local_world)
     if args.only:
         subs = [s for s in args.only.split(",") if s]
@@ -135,6 +168,186 @@ def main() -> None:
         _summarize(args, out, cells, reports, env, world, local_world, time.perf_counter() - t_all)
     dist.barrier()
     dist.destroy_process_group()
+
+
+# ---------------------------------------------------------------------------
+# Per-layer cells
+# ---------------------------------------------------------------------------
+
+
+def _dsa_impls(args, layer: int) -> list[str]:
+    if tpm.layer_plan(93, tpm.K31TPGeometry())[layer].attention != "dsa":
+        return ["portable"]
+    if args.dsa_impl == "auto":
+        return (
+            ["portable", "sm90"] if torch.cuda.get_device_capability() == (9, 0) else ["portable"]
+        )
+    return ["portable", "sm90"] if args.dsa_impl == "both" else [args.dsa_impl]
+
+
+def _run_layer_cell(spec, args, cache, world, local_world, rank, dump, head, cell_dir: Path):
+    placement = mm.make_placement(spec.placement, world, local_world, layout=spec.layout)
+    info = mm.validate_layout(spec.layout, spec.fixture, world, local_world, placement)
+    r37._agree(spec, placement, rank, world)
+    mesh = r37._build_mesh(spec, placement, info, cache, world, local_world, rank)
+    if rank == 0:
+        cell_dir.mkdir(parents=True, exist_ok=True)
+    dist.barrier()
+    report: dict[str, Any] = {"physical": rank, "logical": mesh.coords.logical,
+                              "coords": mesh.coords.to_dict(), "runs": []}  # fmt: skip
+    torch.cuda.reset_peak_memory_stats()
+    for rep in range(spec.repeats):
+        dist.barrier()
+        res = mm.run_layer_cell(mesh, dump, head=head)
+        c = mesh.coords
+        if c.tp == 0 and c.cp == 0:
+            torch.save(
+                {"boundaries": res.records, "h_out": res.h_out.cpu(),
+                 "blocks_out": res.blocks_out.cpu(),
+                 "selected_logp": None if res.selected_logp is None else res.selected_logp.cpu(),
+                 "lse": None if res.lse is None else res.lse.cpu(), "seconds": res.seconds},
+                cell_dir / f"r{c.dp}_rep{rep}.pt",
+            )  # fmt: skip
+        report["runs"].append({"repeat": rep, "seconds": res.seconds,
+                               "provenance": res.provenance})  # fmt: skip
+        del res
+        torch.cuda.empty_cache()
+    report["peak_bytes"] = int(torch.cuda.max_memory_allocated())
+    report["ckpt_ledger"] = fm.current_ledger()
+    dist.barrier()
+    return {"info": info, "rank": report}
+
+
+def _layer_main(args, out: Path, env, rank: int, world: int, local_world: int) -> None:
+    dumps = Path(args.layer_cells)
+    layers = (
+        [int(x) for x in args.layers.split(",") if x]
+        if args.layers
+        else [x for x in fmc.LAYER_CELL_LAYERS if fm.dump_path(x, str(dumps)).exists()]
+    )
+    head_file = dumps / "head.pt"
+    cells = fmc.layer_cells(world, local_world)
+    if args.only:
+        subs = [s for s in args.only.split(",") if s]
+        cells = [c for c in cells if c.layout == mm.REFERENCE_LAYOUT and c.strict
+                 or any(s in c.cell_id for s in subs)]  # fmt: skip
+    cache = r37.GroupCache()
+    rows: list[dict[str, Any]] = []
+    t_all = time.perf_counter()
+    for layer in layers:
+        dump = fm.read_dump(fm.dump_path(layer, str(dumps)))
+        head = layer == 92 and head_file.exists()
+        head_ref = torch.load(head_file, weights_only=False) if head else None
+        for impl in _dsa_impls(args, layer):
+            reports: dict[str, Any] = {}
+            for spec in cells:
+                t0 = time.perf_counter()
+                _configure(args, "resident", sm90_dsa=impl == "sm90")
+                cell_dir = out / "layer_cells" / impl / f"L{layer:02d}" / spec.cell_id
+                try:
+                    res = _run_layer_cell(spec, args, cache, world, local_world, rank, dump,
+                                          head, cell_dir)  # fmt: skip
+                    status = "ran"
+                except mm.MeshError as exc:
+                    res, status = {"error": {"code": exc.code, "message": str(exc)}}, "rejected"
+                except Exception as exc:  # recorded, the plan goes on
+                    res = {"error": {"code": "exception", "message": repr(exc),
+                                     "traceback": traceback.format_exc()[-4000:]}}  # fmt: skip
+                    status = "error"
+                gathered: list[Any] = [None] * world
+                dist.all_gather_object(gathered, res)
+                if rank == 0:
+                    errors = [g["error"] for g in gathered if "error" in g]
+                    reports[spec.cell_id] = {
+                        "spec": spec, "dir": cell_dir, "info": gathered[0].get("info"),
+                        "status": "rejected" if status == "rejected" else
+                        ("error" if errors else "ran"),
+                        "errors": errors[:2], "ranks": [g.get("rank") for g in gathered
+                                                        if "rank" in g],
+                        "wall_s": time.perf_counter() - t0,
+                    }  # fmt: skip
+                    print(f"[k31-38 layer {layer} {impl}] {spec.cell_id}: "
+                          f"{reports[spec.cell_id]['status']} "
+                          f"({time.perf_counter() - t0:.1f}s)", flush=True)  # fmt: skip
+                dist.barrier()
+            if rank == 0:
+                rows.extend(_layer_rows(layer, impl, dump, head_ref, reports, world, local_world))
+    if rank == 0:
+        summary = {
+            "schema": fmc.SCHEMA_VERSION + ".layer_cells",
+            "checkpoint": {"repo": fmc.CHECKPOINT_REPO, "revision": fmc.CHECKPOINT_REVISION},
+            "environment": env, "world_size": world, "layers": layers,
+            "dump_meta": {str(x): fm.read_dump(fm.dump_path(x, str(dumps)))["meta"]
+                          for x in layers},
+            "total_seconds": time.perf_counter() - t_all, "cells": rows,
+        }  # fmt: skip
+        (out / "summary_layers.json").write_text(mm.stable_json(summary))
+        strict = [r for r in rows if r["strict"] and r["status"] == "ran"]
+        print(f"[k31-38 layers] strict cells {len(strict)}, all pass: "
+              f"{all(r.get('pass') for r in strict)}")  # fmt: skip
+        for r in rows:
+            xd = (r.get("vs_dump") or {}).get("h_out", {})
+            print(f"  L{r['layer']:02d} {r['dsa_impl']:8s} {r['cell_id']:60s} {r['status']:8s} "
+                  f"pass={r.get('pass')} eq={r.get('bitwise_equal_all')} "
+                  f"vs_dump_max={xd.get('max_abs_diff')} "
+                  f"err={r['errors'][0]['message'][:160] if r['errors'] else ''}")  # fmt: skip
+
+
+def _layer_rows(layer, impl, dump, head_ref, reports, world, local_world) -> list[dict[str, Any]]:
+    ref_spec = mm.CellSpec(fmc.FIXTURE, mm.REFERENCE_LAYOUT, repeats=2)
+    ref_rep = reports.get(ref_spec.cell_id)
+    reference = None
+    if ref_rep is not None and ref_rep["status"] == "ran":
+        reference = torch.load(ref_rep["dir"] / "r0_rep0.pt", weights_only=False)
+    cu = [int(x) for x in dump["meta"]["cu"]]
+    rows = []
+    for cell_id, rep in reports.items():
+        spec = rep["spec"]
+        row: dict[str, Any] = {
+            "layer": layer, "dsa_impl": impl, "cell_id": cell_id,
+            "layout": dataclasses.asdict(spec.layout), "layout_name": spec.layout.name,
+            "placement": spec.placement, "case": spec.case.name, "strict": spec.strict,
+            "status": rep["status"], "errors": rep["errors"], "wall_s": rep["wall_s"],
+        }  # fmt: skip
+        if rep["status"] == "ran":
+            info = rep["info"]
+            row["ledger"] = fmc.layer_ledger(spec.layout, info, rep["ranks"], world, spec.repeats)
+            row["peak_gib_max_rank"] = round(
+                max(r.get("peak_bytes", 0) for r in rep["ranks"]) / 2**30, 2
+            )
+            placement = mm.make_placement(spec.placement, world, local_world, layout=spec.layout)
+            stage_map = mm.resolve_stage_map(spec.layout, 93)
+            replicas = []
+            for d in range(info["dp"]):
+                for r in range(spec.repeats):
+                    cand = torch.load(rep["dir"] / f"r{d}_rep{r}.pt", weights_only=False)
+                    item: dict[str, Any] = {"replica": d, "repeat": r, "seconds": cand["seconds"]}
+                    if reference is not None:
+                        item |= fmc.compare_layer_cell(
+                            reference, cand, layout=spec.layout, world=world,
+                            local_world=local_world, placement=placement, stage_map=stage_map,
+                            cu=cu, replica=d,
+                        )  # fmt: skip
+                    if d == 0 and r == 0:
+                        row["vs_dump"] = fmc.compare_with_dump(dump, cand, head_ref)
+                    replicas.append(item)
+            row["replicas"] = replicas
+            if reference is not None:
+                row["bitwise_equal_all"] = all(x["bitwise_equal"] for x in replicas)
+                row["first_drift"] = next(
+                    (x["first_drift"] for x in replicas if x["first_drift"]), None
+                )
+            led = row["ledger"]
+            gates = (led["no_silent_layout_change"], led["complete"],
+                     led["checkpoint_revision_ok"], led["dump_agree"])  # fmt: skip
+            if spec.strict:
+                row["pass"] = bool(row.get("bitwise_equal_all")) and all(gates)
+            else:
+                row["pass"] = row.get("bitwise_equal_all") is False and (
+                    row.get("first_drift") is not None
+                )
+        rows.append(row)
+    return rows
 
 
 def _reference(args, out: Path, reports, env) -> dict[str, Any] | None:

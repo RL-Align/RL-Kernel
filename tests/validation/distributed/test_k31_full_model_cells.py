@@ -10,8 +10,10 @@ import pytest
 import torch
 
 from rl_engine.validation.distributed import k31_checkpoint_bank as cb
+from rl_engine.validation.distributed import k31_full_model as fm
 from rl_engine.validation.distributed import k31_full_model_cells as fmc
 from rl_engine.validation.distributed import k31_multinode_matrix as mm
+from rl_engine.validation.distributed import k31_tp_matrix as tpm
 
 REV8 = fmc.CHECKPOINT_REVISION[:8]
 
@@ -23,7 +25,7 @@ def test_inventory_bytes_match_release() -> None:
     inv = fmc.inventory()
     total = sum(t.nbytes for t in inv)
     experts = sum(t.nbytes for t in inv if t.rule == "expert")
-    assert total == 1_560_322_630_656  # text decoder of the pinned release (~1.56 TB)
+    assert total == 1_560_322_659_328  # text decoder of the pinned release (~1.56 TB)
     assert experts == 1_446_456_066_048
     names = [t.name for t in inv]
     assert len(names) == len(set(names))
@@ -150,7 +152,7 @@ def test_ledger_checks_pass_and_fail() -> None:
 
 def test_every_chain_name_maps_into_the_inventory() -> None:
     names = {t.name for t in fmc.inventory()}
-    chain = ["lm_head", "norm", "embed_tokens"]
+    chain = ["lm_head", "norm", "embed_tokens", "output.attn_res_norm", "output.attn_res_query"]
     for i in (0, 1, 3):
         chain += [f"layers.{i}.input_layernorm", f"layers.{i}.post_attention_layernorm"]
         chain += [
@@ -170,7 +172,7 @@ def test_every_chain_name_maps_into_the_inventory() -> None:
         "shared_experts.down_proj")]  # fmt: skip
     for n in chain:
         assert cb.checkpoint_key(n) in names, n
-    for bad in ("layers.0.self_attn.g_a_proj", "output.attn_res_norm", "layers.1.foo"):
+    for bad in ("layers.0.self_attn.g_a_proj", "output.attn_res_mix", "layers.1.foo"):
         with pytest.raises(cb.CheckpointBankError):
             cb.checkpoint_key(bad)
 
@@ -311,3 +313,157 @@ def test_released_headers_match_inventory() -> None:
         headers, complete=bool(os.environ.get("K31_CHECKPOINT_COMPLETE"))
     )
     assert rep["ok"], rep["mismatched"][:3] or rep["unexpected_text_tensors"][:3]
+
+
+# --------------------------------------------------------------------------- per-layer cells
+
+
+def test_layer_cells_plan_on_one_4_gpu_node() -> None:
+    cells = fmc.layer_cells()
+    assert cells[0].layout == mm.REFERENCE_LAYOUT and cells[0].repeats == 2
+    names = [c.cell_id for c in cells]
+    assert len(names) == len(set(names))
+    for c in cells:
+        assert c.layout.pp == 1 and c.layout.sp == 1
+        placement = mm.make_placement(c.placement, 4, 4, layout=c.layout)
+        info = mm.validate_layout(c.layout, c.fixture, 4, 4, placement)
+        assert info["dp"] * c.layout.tp * c.layout.cp == 4
+    controls = [c for c in cells if not c.strict]
+    assert len(controls) == 1 and controls[0].case.fault.layer == fmc.LAYER_CELL_CONTROL_LAYER
+    assert {c.layout.ep for c in cells} == {1, 2, 4}
+    assert set(fmc.LAYER_CELL_LAYERS) == set(fm.DUMP_LAYERS)
+    with pytest.raises(mm.MeshError):
+        fmc.layer_cells(8, 8)
+
+
+def test_dump_layers_cover_every_layer_kind() -> None:
+    plan = tpm.layer_plan(93, tpm.K31TPGeometry())
+    kinds = {(plan[i].attention, plan[i].mlp, plan[i].attn_res_push) for i in fm.DUMP_LAYERS}
+    assert {k[0] for k in kinds} == {"kda", "dsa"}
+    assert {k[1] for k in kinds} == {"dense", "moe_shared"}
+    assert {k[2] for k in kinds} == {True, False}
+    assert plan[-1].layer in fm.DUMP_LAYERS
+
+
+def _bf(*shape, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, generator=g).to(torch.bfloat16)
+
+
+def test_compare_layer_cell_and_vs_dump() -> None:
+    ref = {"h_out": _bf(6, 8), "blocks_out": _bf(6, 2, 8, seed=1), "selected_logp": None,
+           "lse": None, "boundaries": []}  # fmt: skip
+    same = dict(ref)
+    loc = {"layout": mm.K31Layout(), "world": 1, "local_world": 1,
+           "placement": mm.make_placement("contiguous", 1, 1, layout=mm.K31Layout()),
+           "stage_map": mm.resolve_stage_map(mm.K31Layout(), 93), "cu": [0, 6]}  # fmt: skip
+    assert fmc.compare_layer_cell(ref, same, **loc)["bitwise_equal"]
+    bad = dict(ref, h_out=ref["h_out"].clone())
+    bad["h_out"].view(torch.int16)[3, 2] ^= 1
+    out = fmc.compare_layer_cell(ref, bad, **loc)
+    assert not out["bitwise_equal"] and out["h_out_mismatched"] == 1
+    dump = {"h_out": ref["h_out"]}
+    vs = fmc.compare_with_dump(dump, bad)["h_out"]
+    assert not vs["bitwise_equal"] and 0 < vs["max_abs_diff"] < 0.1
+    assert fmc.compare_with_dump(dump, same)["h_out"]["max_abs_diff"] == 0.0
+
+
+def test_layer_ledger() -> None:
+    lay = mm.K31Layout(tp=2, ep=4)
+    ranks = []
+    for r in range(4):
+        coords = mm.logical_coords(lay, 4, r).to_dict()
+        coords["ep"] = r
+        run = {"repeat": 0, "provenance": {"layer_cell": {"layer": 3, "dump": {"h_in": "x"}}}}
+        ranks.append(
+            {
+                "coords": coords,
+                "runs": [run],
+                "ckpt_ledger": {"checkpoint_revision": fmc.CHECKPOINT_REVISION},
+            }
+        )
+    led = fmc.layer_ledger(lay, {"dp": 2}, ranks, 4, 1)
+    assert led["no_silent_layout_change"] and led["complete"] and led["dump_agree"]
+    ranks[3]["runs"][0]["provenance"]["layer_cell"]["dump"] = {"h_in": "y"}
+    assert not fmc.layer_ledger(lay, {"dp": 2}, ranks, 4, 1)["dump_agree"]
+
+
+def test_dump_round_trip_and_tamper(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "test")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (0, 0))
+    fm.configure(dump_layers=(1,), dump_dir=str(tmp_path))
+    try:
+        with pytest.raises(cb.CheckpointBankError):
+            fm.dump_layers_for(mm.K31Layout(tp=2))
+        assert fm.dump_layers_for(mm.K31Layout()) == frozenset({1})
+        meta = fm.write_dump(
+            1, h_in=_bf(5, 8), blocks_in=_bf(5, 1, 8, seed=2), h_out=_bf(5, 8, seed=3),
+            blocks_out=_bf(5, 1, 8, seed=4), cu=[0, 3, 5], targets=torch.arange(5),
+        )  # fmt: skip
+        assert meta["checkpoint_revision"] == fmc.CHECKPOINT_REVISION
+        back = fm.read_dump(fm.dump_path(1))
+        assert torch.equal(back["h_out"], _bf(5, 8, seed=3)) and back["meta"]["cu"] == [0, 3, 5]
+        data = torch.load(fm.dump_path(1), weights_only=False)
+        data["h_in"].view(torch.int16)[0, 0] ^= 1
+        torch.save(data, fm.dump_path(1))
+        with pytest.raises(cb.CheckpointBankError, match="digest"):
+            fm.read_dump(fm.dump_path(1))
+    finally:
+        fm.configure(dump_layers=(), dump_dir="")
+
+
+def test_indexer_fp8_payload_matches_item27_formula() -> None:
+    g = torch.Generator().manual_seed(5)
+    q = (torch.randn(7, 4, 16, generator=g) * 3).to(torch.bfloat16)
+    k = (torch.randn(9, 16, generator=g) * 0.2).to(torch.bfloat16)
+    w = torch.randn(7, 4, generator=g)
+    q8, w_eff = fm.indexer_quantize_q(q, w)
+    k8, ks = fm.indexer_quantize_k(k)
+    assert q8.dtype == torch.float8_e4m3fn and k8.dtype == torch.float8_e4m3fn
+    # power-of-two scales, payload within E4M3 range
+    for scale in (ks, w_eff / w):
+        assert torch.equal(torch.exp2(torch.round(torch.log2(scale))), scale)
+    assert q8.float().abs().max() <= fm.FP8_E4M3_MAX and k8.float().abs().max() <= 448
+    scores = fm.indexer_scores(q8, w_eff, k8, ks)
+    want = sum(
+        torch.relu((q8[:, h].double() @ k8.double().t()) * ks.double()) * w_eff[:, h : h + 1]
+        for h in range(4)
+    )
+    torch.testing.assert_close(scores.double(), want, rtol=1e-5, atol=1e-5)
+
+
+class _SynthState:
+    """A rank state whose bank is item 31's synthetic bank (layer 0: dense KDA, no experts)."""
+
+    def __init__(self) -> None:
+        self.bank = tpm.WeightBank(tpm.DEFAULT_BASE_SEED)
+        self.device = torch.device("cuda", torch.cuda.current_device())
+
+    def experts(self, *a):  # pragma: no cover - layer 0 is dense
+        raise AssertionError("layer 0 has no routed experts")
+
+
+@pytest.mark.skipif(not _cuda_ext(), reason="needs CUDA and the rl_engine extension")
+def test_layer_cell_replays_layer0_deterministically(monkeypatch) -> None:
+    torch.cuda.set_device(0)
+    monkeypatch.setattr(fm, "rank_state", lambda mesh: _SynthState())
+    lay = mm.K31Layout()
+    tp = mm.LayoutTPContext(tp_size=1, tp_rank=0, group=None, case=tpm.TPCase())
+    mesh = mm.RankMesh(
+        layout=lay, world=1, local_world=1, physical=0,
+        placement=mm.make_placement("contiguous", 1, 1, layout=lay),
+        coords=mm.logical_coords(lay, 1, 0), tp=tp, cp_group=None, cp_ranks=(0,),
+        ep_group=None, ep_ranks=(0,), stage_map=mm.resolve_stage_map(lay, 93),
+    )  # fmt: skip
+    cu = [0, 384, 512]
+    dump = {"meta": {"layer": 0, "cu": cu, "digests": {}},
+            "h_in": _bf(512, 7168, seed=7) * 0.5, "blocks_in": torch.zeros(512, 0, 7168,
+            dtype=torch.bfloat16), "targets": torch.randint(0, 1000, (512,))}  # fmt: skip
+    a = mm.run_layer_cell(mesh, dump)
+    b = mm.run_layer_cell(mesh, dump)
+    assert a.h_out.shape == (512, 7168) and a.blocks_out.shape == (512, 1, 7168)
+    assert torch.equal(a.blocks_out[:, 0].cpu(), dump["h_in"])  # layer 0 commits its input
+    assert torch.equal(a.h_out.view(torch.int16), b.h_out.view(torch.int16))
+    assert a.selected_logp is None and a.records
+    with pytest.raises(mm.MeshError):
+        mm.run_layer_cell(mesh, dump, head=True)

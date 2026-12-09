@@ -11,18 +11,35 @@ different slice of the model (other TP rank/size, stage or EP range).
 Tokens: a fixture file (``configure(tokens=...)``) with packed ``input_ids``,
 ``targets`` and ``cu_seqlens``, or, without one, seeded ids below the special-token
 range. Both are recorded by SHA-256 in the ledger.
+
+Real-model semantics. On the released weights the chain follows the item 27
+transcription of ``modeling_kimi_linear.py`` where item 37's synthetic chain differs:
+MLA is NoPE (``mla_use_nope``: the 64 extra Q/K channels are not rotated), the
+``q_a``/``kv_a`` norms use the ``KimiRMSNorm`` default eps 1e-6, and the DSA indexer
+(item 27 ``ASSUMPTION``: the K3.1 indexer code is not public) quantizes q and k to
+FP8 with power-of-two scales and scores ``sum_h w_h relu((q8_h . k8) k_scale)`` with
+LayerNorm(eps 1e-6) keys.
+
+Layer dumps (RFC #924 item 38, option C). The one-GPU reference can write the
+input and output state of selected layers (``configure(dump_layers=..., dump_dir=...)``).
+A per-layer cell (:func:`rl_engine.validation.distributed.k31_multinode_matrix.run_layer_cell`)
+replays one layer from such a dump under a TP/CP/EP layout on a node that cannot hold
+the whole checkpoint (4 x H100), optionally with the SM90 strict DSA operators
+(``configure(sm90_dsa=True)``).
 """
 
 from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import torch
 
 from rl_engine.validation.distributed import k31_tp_matrix as tpm
 from rl_engine.validation.distributed.k31_checkpoint_bank import (
+    CHECKPOINT_REVISION,
     EXPERT_KERNEL_ID,
     CheckpointBankError,
     CheckpointExperts,
@@ -32,6 +49,15 @@ from rl_engine.validation.distributed.k31_checkpoint_bank import (
 
 #: First special token id of the K3.1 tokenizer (bos 163584, eos 163586, pad 163839).
 FIRST_SPECIAL_TOKEN = 163584
+#: ``KimiRMSNorm`` default eps (modeling_kimi_linear.py:226): MLA ``q_a``/``kv_a`` norms.
+SMALL_NORM_EPS = 1e-6
+#: Item 27 ASSUMPTION: the indexer ``k_norm`` is LayerNorm(eps=1e-6) with bias.
+INDEXER_LN_EPS = 1e-6
+FP8_E4M3_MAX = 448.0
+#: Layers the reference dumps for the per-layer cells: dense KDA, first MoE, first DSA,
+#: last layer of block 0, first commit layer, the last two DSA layers (+ the head).
+DUMP_LAYERS = (0, 1, 3, 11, 12, 91, 92)
+DUMP_SCHEMA = "rlkernel.k31.full_model_layer_dump.v1"
 
 
 @dataclass
@@ -44,6 +70,11 @@ class FullModelConfig:
     dequant_chunk: int = 64
     tokens: str = ""
     hash_slices: bool = False
+    #: Reference only: layers whose input/output state is written to ``dump_dir``.
+    dump_layers: tuple[int, ...] = ()
+    dump_dir: str = ""
+    #: DSA layers through the SM90 strict operators (#956 gated MLA, #957 indexer).
+    sm90_dsa: bool = False
 
 
 CONFIG = FullModelConfig()
@@ -169,3 +200,130 @@ def fixture_inputs(base: str, base_seed: int, state: RankState, *, first_stage: 
     state.token_digest = h.hexdigest()[:16]
     hidden = state.bank.embed(tok["input_ids"]) if first_stage else None
     return geometry, plan, cu, hidden, tok["targets"].to(state.device)
+
+
+# ---------------------------------------------------------------------------
+# DSA indexer FP8 payload (item 27 transcription)
+# ---------------------------------------------------------------------------
+
+
+def indexer_quantize_k(k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-key power-of-two scaled E4M3 keys and FP32 scales (the DeepGEMM cache bytes)."""
+
+    kf = k.float()
+    amax = kf.abs().amax(-1, keepdim=True).clamp(min=1e-4)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / FP8_E4M3_MAX)))
+    return (kf / scale).to(torch.float8_e4m3fn).contiguous(), scale.squeeze(-1).contiguous()
+
+
+def indexer_quantize_q(q: torch.Tensor, w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token power-of-two scaled E4M3 queries ``[T, H, D]``; scale folded into ``w [T, H]``."""
+
+    qf = q.float()
+    amax = qf.abs().amax((-1, -2), keepdim=True).clamp(min=1e-4)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / FP8_E4M3_MAX)))
+    return (qf / scale).to(torch.float8_e4m3fn).contiguous(), (w * scale[:, :, 0]).contiguous()
+
+
+def indexer_scores(q8: torch.Tensor, w_eff: torch.Tensor, k8: torch.Tensor, k_scale: torch.Tensor):
+    """``sum_h w_h relu((q8_h . k8) k_scale)`` in FP32, heads in ascending order ``[T, T]``."""
+
+    kf = k8.float()
+    scores = torch.zeros(q8.shape[0], k8.shape[0], dtype=torch.float32, device=q8.device)
+    for h in range(q8.shape[1]):
+        scores = (
+            scores
+            + torch.relu((q8[:, h].float() @ kf.t()) * k_scale[None, :]) * w_eff[:, h : h + 1]
+        )
+    return scores
+
+
+# ---------------------------------------------------------------------------
+# Layer dumps (per-layer cells)
+# ---------------------------------------------------------------------------
+
+
+def _digest(t: torch.Tensor) -> str:
+    t = t.detach().contiguous().cpu()
+    return hashlib.sha256(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"").hexdigest()[
+        :16
+    ]
+
+
+def dump_layers_for(layout: Any) -> frozenset[int]:
+    """Layers to dump in this cell; dumps come only from the TP1/PP1/CP1/EP1 reference."""
+
+    if not CONFIG.dump_layers:
+        return frozenset()
+    if any(getattr(layout, a) != 1 for a in ("tp", "pp", "cp", "ep", "sp")):
+        raise CheckpointBankError(
+            "dump_requires_reference", f"layer dumps come from the reference, not {layout}"
+        )
+    if not CONFIG.dump_dir:
+        raise CheckpointBankError("dump_dir", "configure(dump_dir=...) with dump_layers")
+    return frozenset(CONFIG.dump_layers)
+
+
+def dump_path(layer: int, directory: str | None = None) -> Path:
+    return Path(directory or CONFIG.dump_dir) / f"layer{layer:02d}.pt"
+
+
+def write_dump(
+    layer: int,
+    *,
+    h_in: torch.Tensor,
+    blocks_in: torch.Tensor,
+    h_out: torch.Tensor,
+    blocks_out: torch.Tensor,
+    cu: list[int],
+    targets: torch.Tensor,
+) -> dict[str, Any]:
+    """Write one layer's state (reference run) and return its digests."""
+
+    state = _STATE
+    tensors = {
+        "h_in": h_in,
+        "blocks_in": blocks_in,
+        "h_out": h_out,
+        "blocks_out": blocks_out,
+        "targets": targets,
+    }
+    meta = {
+        "schema": DUMP_SCHEMA,
+        "checkpoint_revision": CHECKPOINT_REVISION,
+        "layer": layer,
+        "cu": list(cu),
+        "token_digest": state.token_digest if state is not None else "",
+        "device": torch.cuda.get_device_name(),
+        "capability": list(torch.cuda.get_device_capability()),
+        "sm90_dsa": CONFIG.sm90_dsa,
+        "digests": {k: _digest(v) for k, v in tensors.items()},
+    }
+    path = dump_path(layer)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    torch.save({"meta": meta, **{k: v.detach().cpu() for k, v in tensors.items()}}, tmp)
+    tmp.replace(path)
+    return meta
+
+
+def write_head_dump(logp: torch.Tensor, lse: torch.Tensor) -> None:
+    path = Path(CONFIG.dump_dir) / "head.pt"
+    meta = {"schema": DUMP_SCHEMA, "checkpoint_revision": CHECKPOINT_REVISION,
+            "digests": {"selected_logp": _digest(logp), "lse": _digest(lse)}}  # fmt: skip
+    torch.save({"meta": meta, "selected_logp": logp.cpu(), "lse": lse.cpu()}, path)
+
+
+def read_dump(path: str | Path) -> dict[str, Any]:
+    """A layer dump, digests re-checked; raises ``CheckpointBankError`` on any mismatch."""
+
+    data = torch.load(path, weights_only=False)
+    meta = data.get("meta", {})
+    if meta.get("schema") != DUMP_SCHEMA:
+        raise CheckpointBankError("dump_schema", f"{path}: schema {meta.get('schema')!r}")
+    if meta.get("checkpoint_revision") != CHECKPOINT_REVISION:
+        raise CheckpointBankError("dump_revision", f"{path}: other checkpoint revision")
+    for k, d in meta["digests"].items():
+        if _digest(data[k]) != d:
+            raise CheckpointBankError("dump_digest", f"{path}: {k} digest mismatch")
+    return data

@@ -103,7 +103,7 @@ class K31TextConfig:
 @dataclass(frozen=True)
 class TensorEntry:
     name: str
-    layer: int  # -1: embedding (first stage), 93: final norm / lm_head (last stage)
+    layer: int  # -1: embedding (first stage), 93: output AttnRes, norm, lm_head (last)
     shape: tuple[int, ...]
     dtype: str  # safetensors dtype
     rule: str  # col | row | rep | expert
@@ -187,6 +187,8 @@ def inventory(cfg: K31TextConfig = K31TextConfig()) -> list[TensorEntry]:
                     "expert")  # fmt: skip
             add(i, f"{x}w2.weight_packed", (cfg.latent, cfg.moe_inter // 2), "U8", "expert")
             add(i, f"{x}w2.weight_scale", (cfg.latent, cfg.moe_inter // cfg.group), "U8", "expert")
+    add(cfg.layers, f"{PREFIX}output_attn_res_norm.weight", (h,), "BF16", "rep")
+    add(cfg.layers, f"{PREFIX}output_attn_res_proj.weight", (1, h), "BF16", "rep")
     add(cfg.layers, "language_model.model.norm.weight", (h,), "BF16", "rep")
     add(cfg.layers, "language_model.lm_head.weight", (cfg.vocab, h), "BF16", "col")
     return out
@@ -546,6 +548,119 @@ def ledger_checks(
         "token_digest": next(iter(tokens)) if len(tokens) == 1 else None,
         "experts_kernel": sorted({x.get("experts_kernel", "") for x in ledgers}),
         "bytes_read_max_rank": max((x.get("reader_bytes", 0) for x in ledgers), default=0),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-layer cells (option C: a node that cannot hold the checkpoint, e.g. 4 x H100)
+# ---------------------------------------------------------------------------
+
+#: Layers the reference dumps (``k31_full_model.DUMP_LAYERS``); 92 also runs the head.
+LAYER_CELL_LAYERS = (0, 1, 3, 11, 12, 91, 92)
+LAYER_CELL_GPUS = 4
+#: Layer of the per-layer negative control (one bit of one TP rank's ``o_proj`` shard).
+LAYER_CELL_CONTROL_LAYER = 1
+
+
+def layer_cells(world: int = LAYER_CELL_GPUS, local_world: int = LAYER_CELL_GPUS):
+    """``CellSpec`` list of one per-layer pass on one 4-GPU node: TP1 reference first.
+
+    TP/CP/EP of one layer (PP and SP do not apply to a single layer); every cell keeps
+    the full 896-expert MoE of the layer, sharded over EP only.
+    """
+
+    if world != LAYER_CELL_GPUS or local_world < LAYER_CELL_GPUS:
+        raise mm.MeshError("layer_cells_world", f"per-layer cells run on 4 ranks, not {world}")
+    lay = mm._L
+    cells = [mm.CellSpec(FIXTURE, mm.REFERENCE_LAYOUT, repeats=2)]
+    for layout in (lay(tp=2), lay(tp=4), lay(cp=2), lay(cp=4), lay(ep=2), lay(ep=4),
+                   lay(tp=2, ep=4), lay(tp=4, ep=4), lay(tp=2, cp=2, ep=4)):  # fmt: skip
+        cells.append(mm.CellSpec(FIXTURE, layout))
+    cells.append(mm.CellSpec(FIXTURE, lay(tp=2, cp=2, ep=4), placement="reverse_local"))
+    fault = mm.FaultSpec(
+        layer=LAYER_CELL_CONTROL_LAYER, weight="o_proj",
+        logical_rank=mm.logical_rank(lay(tp=2), world, tp=1, cp=0, dp=0, pp=0),
+    )  # fmt: skip
+    cells.append(mm.CellSpec(FIXTURE, lay(tp=2), case=mm.CellCase("nc_fault_bitflip", fault=fault)))
+    return cells
+
+
+def _bits(t: Any) -> Any:
+    import torch
+
+    t = t.contiguous()
+    return t.view(torch.int16) if t.element_size() == 2 else t.view(torch.int32)
+
+
+def compare_layer_cell(
+    reference: dict[str, Any], candidate: dict[str, Any], **localize: Any
+) -> dict[str, Any]:
+    """Bits of a per-layer cell vs the same node's TP1 cell: output, history, boundaries, logp."""
+
+    out: dict[str, Any] = {}
+    equal = True
+    for key in ("h_out", "blocks_out", "selected_logp", "lse"):
+        ref, got = reference.get(key), candidate.get(key)
+        if ref is None and got is None:
+            continue
+        if ref is None or got is None or ref.shape != got.shape:
+            out[f"{key}_mismatched"] = -1
+            equal = False
+            continue
+        mism = int((_bits(ref) != _bits(got)).sum())
+        out[f"{key}_mismatched"] = mism
+        equal &= mism == 0
+    drift = mm.first_drift(reference["boundaries"], candidate["boundaries"], **localize)
+    out["boundaries"] = len(candidate["boundaries"])
+    out["first_drift"] = drift
+    out["bitwise_equal"] = bool(equal and drift is None)
+    return out
+
+
+def compare_with_dump(
+    dump: dict[str, Any], candidate: dict[str, Any], head: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Cross-device distance to the reference dump (another GPU architecture): reported only."""
+
+    out: dict[str, Any] = {}
+    pairs = [("h_out", dump["h_out"], candidate["h_out"])]
+    if head is not None and candidate.get("selected_logp") is not None:
+        pairs.append(("selected_logp", head["selected_logp"], candidate["selected_logp"]))
+    for key, ref, got in pairs:
+        diff = (ref.float() - got.float().to(ref.device)).abs()
+        out[key] = {
+            "bitwise_equal": bool(int((_bits(ref) != _bits(got.to(ref.device))).sum()) == 0),
+            "max_abs_diff": float(diff.max()) if diff.numel() else 0.0,
+            "mean_abs_diff": float(diff.mean()) if diff.numel() else 0.0,
+            "ref_max_abs": float(ref.float().abs().max()) if ref.numel() else 0.0,
+        }
+    return out
+
+
+def layer_ledger(
+    layout: mm.K31Layout, info: dict[str, Any], ranks: Sequence[dict[str, Any]], world: int,
+    repeats: int,
+) -> dict[str, Any]:  # fmt: skip
+    """Per-layer gates: requested == observed layout, every rank and repeat ran, provenance."""
+
+    obs = observed_layout(ranks)
+    want = {"tp": layout.tp, "cp": layout.cp, "pp": 1, "dp": info["dp"], "ep": layout.ep,
+            "ranks": world}  # fmt: skip
+    complete = len(ranks) == world and all(
+        sorted(x["repeat"] for x in r.get("runs", [])) == list(range(repeats)) for r in ranks
+    )
+    ledgers = [r.get("ckpt_ledger") or {} for r in ranks]
+    dumps = {json.dumps(run["provenance"].get("layer_cell"), sort_keys=True)
+             for r in ranks for run in r.get("runs", [])}  # fmt: skip
+    return {
+        "requested_layout": want,
+        "observed_layout": obs,
+        "no_silent_layout_change": obs == want,
+        "complete": bool(complete),
+        "checkpoint_revision_ok": {x.get("checkpoint_revision") for x in ledgers}
+        == {CHECKPOINT_REVISION},
+        "dump_agree": len(dumps) == 1,
+        "experts_kernel": sorted({x.get("experts_kernel", "") for x in ledgers}),
     }
 
 
