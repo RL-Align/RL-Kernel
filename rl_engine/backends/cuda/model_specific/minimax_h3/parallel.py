@@ -332,6 +332,25 @@ def column_dx_pieces(
     return units
 
 
+def column_dx_partial(
+    grads: Sequence[torch.Tensor], weights: Sequence[torch.Tensor], local: int, kernel
+) -> torch.Tensor:
+    """``unit_sum(column_dx_pieces(grads, weights, local, kernel(out_dtype=FP32)))``, bitwise.
+
+    For the base kernels (``bg.gemm``, ``bg.projection``: quack where it gives their bytes) each
+    weight's ``local`` units run as one batched quack launch (``bg.unit_gemms``) when quack
+    applies to all of them; otherwise one launch per unit and weight, as before.
+    """
+
+    if kernel is bg.gemm or kernel is bg.projection:
+        stacks = [bg.unit_gemms(grad, w, local, b_t=False) for grad, w in zip(grads, weights)]
+        ready = [stack for stack in stacks if stack is not None]
+        if len(ready) == len(stacks):
+            return unit_sum([[stack[j] for stack in ready] for j in range(local)])
+    product = functools.partial(kernel, out_dtype=torch.float32)
+    return unit_sum(column_dx_pieces(grads, weights, local, product))
+
+
 class _ColumnParallel(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, collective, tp, gather, cp_shard, cp_group, kernel, *weights):
@@ -350,8 +369,7 @@ class _ColumnParallel(torch.autograd.Function):
         full_x = ctx.full_x if ctx.gather else x
         local = UNITS // ctx.tp
         grads = [t.contiguous() for t in grads]
-        product = functools.partial(ctx.kernel, out_dtype=torch.float32)
-        partial = unit_sum(column_dx_pieces(grads, weights, local, product))
+        partial = column_dx_partial(grads, weights, local, ctx.kernel)
         if ctx.tp > 1:
             partial = (
                 ctx.collective.reduce_scatter(partial)

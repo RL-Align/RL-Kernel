@@ -109,6 +109,29 @@ class TestCanonicalReduction:
         monkeypatch.setattr(bg, "BATCHED_UNITS", False)
         assert torch.equal(batched, par._units_partial(x, w, tp))
 
+    @pytest.mark.parametrize("kernel", ["projection", "fixed"])
+    @pytest.mark.parametrize("tp", [1, 2, 4, 8])
+    def test_column_dx_units_in_one_launch_give_the_loop_bytes(self, monkeypatch, tp, kernel):
+        """``column_dx_partial`` (one batched launch per weight where quack applies) against
+        ``unit_sum(column_dx_pieces(...))`` with one GEMM per unit and weight."""
+        _triton()
+        import functools
+
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
+
+        fn = par.kernel_of(kernel)
+        gen = torch.Generator().manual_seed(tp)
+        n = (14336 if kernel == "fixed" else 5376) // tp
+        grads = [torch.randn(269, n, generator=gen).bfloat16().cuda() for _ in range(2)]
+        weights = [(torch.randn(n, 5376, generator=gen) / 120).bfloat16().cuda() for _ in range(2)]
+        local = par.UNITS // tp
+        if bg.backend() == "quack" and local > 1:  # the batched launch is the path under test
+            assert bg.unit_gemms(grads[0], weights[0], local, b_t=False) is not None
+        got = par.column_dx_partial(grads, weights, local, fn)
+        product = functools.partial(fn, out_dtype=torch.float32)
+        want = par.unit_sum(par.column_dx_pieces(grads, weights, local, product))
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
     def test_row_parallel_close_to_fp64(self):
         _triton()
         gen = torch.Generator().manual_seed(2)

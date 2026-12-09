@@ -143,14 +143,15 @@ def _column_low_rank_grad(
     grads: Sequence[torch.Tensor], bs: Sequence[torch.Tensor], local: int, gemm: str
 ) -> torch.Tensor:
     """One A's column ``dz`` (before the all-reduce and the scale): bitwise
-    ``unit_sum(column_dx_pieces(grads, bs, local, _bf16_product))``, each ``B`` widened once."""
+    ``unit_sum(column_dx_pieces(grads, bs, local, _bf16_product))``, each ``B`` widened once.
+    ``ieee``: each ``B``'s units in one launch (``units_gemm_f32``: each unit's bytes)."""
 
     if gemm == "fast" and all(t.dtype == torch.bfloat16 for t in (*grads, *bs)):
         product = functools.partial(_bf16_product, gemm=gemm)
         return par.unit_sum(par.column_dx_pieces(grads, bs, local, product))
     config = g.narrow_fp32_config(grads[0].shape[0])
-    product = functools.partial(g.gemm_f32, config=config)
-    return par.unit_sum(par.column_dx_pieces(grads, [b.float() for b in bs], local, product))
+    stacks = [g.units_gemm_f32(grad, b.float(), local, config=config) for grad, b in zip(grads, bs)]
+    return par.unit_sum([[stack[j] for stack in stacks] for j in range(local)])
 
 
 def _lora_da(rows_dz: torch.Tensor, rows_x: torch.Tensor) -> torch.Tensor:
@@ -237,11 +238,7 @@ class _ColumnParallelLoRA(torch.autograd.Function):
         local = par.UNITS // tp
 
         # base dX: the h3-parallel-v2 units (output block j of every weight, in order)
-        base_partial = par.unit_sum(
-            par.column_dx_pieces(
-                grads, weights, local, functools.partial(ctx.kernel, out_dtype=F32)
-            )
-        )
+        base_partial = par.column_dx_partial(grads, weights, local, ctx.kernel)
 
         # dz per A: the same units over the weights that A serves, then one all-reduce for all
         dz_parts, w_index = [], 0

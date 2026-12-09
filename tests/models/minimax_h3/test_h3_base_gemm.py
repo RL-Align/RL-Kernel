@@ -86,6 +86,13 @@ class TestBackendChoice:
         for i in range(4):
             assert torch.equal(a[i], x[:, i * 16 : (i + 1) * 16])
             assert torch.equal(b[i], w[:, i * 16 : (i + 1) * 16].t())
+        wk = w.t().contiguous()  # (K, N): a column-parallel dX's weight
+        assert bg.unit_gemms(x, wk, 4) is None and bg.unit_gemms(x, w, 4, b_t=False) is None
+        tag, a, b = bg.unit_gemms(x, wk, 4, b_t=False)
+        assert b.shape == (4, 16, 32) and b.stride() == (16 * 32, 32, 1)
+        assert b.data_ptr() == wk.data_ptr()
+        for i in range(4):
+            assert torch.equal(b[i], wk[i * 16 : (i + 1) * 16])
         monkeypatch.setattr(bg, "BATCHED_UNITS", False)
         assert bg.unit_gemms(x, w, 4) is None
 
@@ -157,20 +164,26 @@ def test_quack_gives_the_triton_bytes(monkeypatch, layout, out_dtype):
             assert ran_quack == (layout != "a_t" or m % 8 == 0), (m, layout)
 
 
+@pytest.mark.parametrize("b_t", [True, False])
 @pytest.mark.parametrize("units", [2, 4, 8])
 @pytest.mark.parametrize(("t", "n", "k"), [(269, 5376, 5376), (2148, 5376, 14336), (333, 64, 1792)])
-def test_unit_gemms_give_each_unit_gemm_bytes(monkeypatch, units, t, n, k):
+def test_unit_gemms_give_each_unit_gemm_bytes(monkeypatch, units, t, n, k, b_t):
     _quack_or_skip()
     monkeypatch.setenv(bg.ENV, "quack")
     gen = torch.Generator(device="cuda").manual_seed(units)
     x = torch.randn(t, k + 64, generator=gen, device="cuda").bfloat16()[:, 64:]  # a strided view
     w = torch.randn(n, k, generator=gen, device="cuda").bfloat16()
-    got = bg.unit_gemms(x, w, units)
+    if not b_t:  # (K, N), strided: a column-parallel dX's weight block
+        w = torch.randn(k, n + 64, generator=gen, device="cuda").bfloat16()[:, :n]
+    got = bg.unit_gemms(x, w, units, b_t=b_t)
     assert got is not None and got.shape == (units, t, n) and got.is_contiguous()
     width = k // units
     for i in range(units):
         cols = slice(i * width, (i + 1) * width)
-        want = bg.gemm(x[:, cols], w[:, cols], b_t=True, out_dtype=torch.float32)
+        if b_t:
+            want = bg.gemm(x[:, cols], w[:, cols], b_t=True, out_dtype=torch.float32)
+        else:
+            want = bg.gemm(x[:, cols], w[cols], out_dtype=torch.float32)
         assert torch.equal(_bits(got[i]), _bits(want)), (i, t, n, k, units)
 
 

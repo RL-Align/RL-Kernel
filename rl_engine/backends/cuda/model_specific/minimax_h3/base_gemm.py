@@ -139,12 +139,16 @@ def gemm(
 BATCHED_UNITS = True  # unit_gemms runs one batched launch (False: the caller's loop, for A/B)
 
 
-def unit_gemms(x: torch.Tensor, w: torch.Tensor, units: int) -> torch.Tensor | None:
+def unit_gemms(
+    x: torch.Tensor, w: torch.Tensor, units: int, *, b_t: bool = True
+) -> torch.Tensor | None:
     """The ``units`` K-units of ``x @ w.T`` as one batched quack launch, or ``None``.
 
-    ``x (T, K)`` and ``w (N, K)`` are BF16 with unit last strides; unit ``i`` is
-    ``K/units`` columns wide. Returns ``(units, T, N)`` FP32 whose slice ``i`` is
-    ``gemm(x[:, unit i], w[:, unit i], b_t=True, out_dtype=torch.float32)`` bit for bit:
+    ``x (T, K)`` and ``w (N, K)`` (``b_t=False``: ``w (K, N)``, as a column-parallel ``dX``
+    takes the weight) are BF16 with unit last strides; unit ``i`` is ``K/units`` columns of ``x``
+    and the same columns (rows) of ``w``. Returns ``(units, T, N)`` FP32 whose slice ``i`` is
+    ``gemm(x[:, unit i], w[:, unit i], b_t=True, out_dtype=torch.float32)`` (``b_t=False``:
+    ``gemm(x[:, unit i], w[unit i], out_dtype=torch.float32)``) bit for bit:
     quack sums each element's exact BF16 products in ascending ``K`` order whatever the
     tile, and each batch is its own unit. The batch dimension is a strided view of the
     operands (no copy). ``None`` when quack does not apply to the units (the caller then
@@ -154,13 +158,18 @@ def unit_gemms(x: torch.Tensor, w: torch.Tensor, units: int) -> torch.Tensor | N
 
     if not BATCHED_UNITS or units < 2 or x.dim() != 2 or w.dim() != 2:
         return None
-    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or x.shape[1] != w.shape[1]:
+    if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16:
+        return None
+    if x.shape[1] != (w.shape[1] if b_t else w.shape[0]):
         return None
     width = x.shape[1] // units
     if width * units != x.shape[1] or width % 8 or x.stride(1) != 1 or w.stride(1) != 1:
         return None
     a = x.as_strided((units, x.shape[0], width), (width, x.stride(0), 1))
-    b = w.as_strided((units, width, w.shape[0]), (width, 1, w.stride(0)))
+    if b_t:
+        b = w.as_strided((units, width, w.shape[0]), (width, 1, w.stride(0)))
+    else:
+        b = w.as_strided((units, width, w.shape[1]), (width * w.stride(0), w.stride(0), 1))
     if not _quack_applies(a[0], b[0], torch.float32):
         return None  # every unit has unit 0's layout: starts 16 bytes apart (width % 8 == 0)
     index = x.device.index
