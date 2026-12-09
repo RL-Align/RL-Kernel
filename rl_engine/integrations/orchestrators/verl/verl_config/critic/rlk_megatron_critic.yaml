@@ -1,0 +1,4 @@
+# GRPO does not instantiate a value critic; use the native DP critic config.
+defaults:
+  - dp_critic
+  - _self_

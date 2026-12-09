@@ -1,0 +1,17 @@
+# DSV4 ROCm Actor config, based on verl's native Megatron actor config.
+defaults:
+  - ../optim@optim: megatron
+  - ../engine@megatron: rlk_megatron
+  - actor
+  - _self_
+
+_target_: verl.workers.config.McoreActorConfig
+strategy: megatron
+
+megatron:
+  pipeline_model_parallel_size: 2
+  tensor_model_parallel_size: 1
+  expert_model_parallel_size: 1
+  expert_tensor_parallel_size: 1
+  context_parallel_size: 1
+  sequence_parallel: false

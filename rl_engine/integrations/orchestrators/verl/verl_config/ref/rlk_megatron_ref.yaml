@@ -1,0 +1,11 @@
+# Reference config; standard GRPO recipe does not instantiate a KL reference model.
+defaults:
+  - ref
+  - ../engine@megatron: rlk_megatron
+  - _self_
+
+_target_: verl.workers.config.McoreActorConfig
+strategy: megatron
+
+megatron:
+  forward_only: true

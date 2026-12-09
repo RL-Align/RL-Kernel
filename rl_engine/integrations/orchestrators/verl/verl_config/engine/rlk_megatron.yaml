@@ -1,0 +1,26 @@
+# RL-Kernel native DSV4 ROCm Megatron Engine.
+_target_: rl_engine.integrations.orchestrators.verl.dsv4_plugin.RLKVerlMcoreEngineConfig
+
+strategy: rlk_verl_megatron
+rlk_mhc_backend: rocm_triton
+rlk_allow_right_padding: true
+rlk_sparse_workspace_bytes: 1073741824
+
+tensor_model_parallel_size: 1
+pipeline_model_parallel_size: 2
+expert_model_parallel_size: 1
+expert_tensor_parallel_size: 1
+context_parallel_size: 1
+sequence_parallel: false
+use_distributed_optimizer: false
+param_offload: false
+optimizer_offload: false
+use_megatron_fsdp: false
+forward_only: false
+
+override_transformer_config:
+  gradient_accumulation_fusion: false
+  recompute_granularity: null
+  apply_rope_fusion: false
+  moe_permute_fusion: false
+  moe_shared_expert_overlap: false
