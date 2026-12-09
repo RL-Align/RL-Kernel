@@ -15,11 +15,18 @@ reports per call:
 * ``bits``: a digest of the output; operands depend only on the shape, so digests of
   different paths compare.
 
-Paths: ``mm`` (``torch.mm(a, w.t())`` with the process's current BLAS preference),
-``mm_lt`` (the same after ``preferred_blas_library("cublaslt")``), ``lt_cached``
-(``_C.det_gemm_cublaslt_cached`` under the cuBLASLt preference: the same cuBLASLt call with
-its algorithm cached per shape) and ``det`` (``det_gemm_linear``, SM90 only; set
-``RL_KERNEL_DET_GEMM_LT_CACHE=1`` to route it through the cached op).
+Ops (``--op``), for a linear layer with weight ``W`` [N, K] and ``rows`` tokens:
+``fwd`` ``X @ W.T``, ``dgrad`` ``dY @ W`` (input gradient), ``wgrad`` ``dY.T @ X`` (weight
+gradient). Every path computes the same ``mat1 @ mat2``.
+
+Paths: ``mm`` (``torch.mm`` with the process's current BLAS preference), ``mm_lt`` (the same
+after ``preferred_blas_library("cublaslt")``), ``lt_cached``
+(``_C.det_gemm_cublaslt_cached_mm`` under the cuBLASLt preference: the same cuBLASLt call
+with its algorithm cached per problem), ``det`` (the strict ``det_gemm`` entry point for the
+op: ``det_gemm_linear``, ``det_gemm_linear_input_gradient`` or
+``det_gemm_linear_weight_gradient``; SM90 only) and ``det_cached`` (``det`` with
+``RL_KERNEL_DET_GEMM_LT_CACHE=1``). ``det`` paths configure cuBLASLt for the rest of the
+process, so list them last.
 """
 
 from __future__ import annotations
@@ -42,21 +49,34 @@ if __package__ in (None, ""):
 Gemm = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
-def _paths(names: list[str]) -> dict[str, Gemm]:
+OPS = ("fwd", "dgrad", "wgrad")
+DET_PATHS = ("det", "det_cached")
+
+
+def _det_entry(op: str) -> Gemm:
+    from rl_engine.backends.cuda.gemm import det_gemm
+
+    if op == "fwd":  # mat1 = X, mat2 = W.T
+        return lambda m1, m2: det_gemm.det_gemm_linear(m1, m2.t())
+    if op == "dgrad":  # mat1 = dY, mat2 = W
+        return det_gemm.det_gemm_linear_input_gradient
+    # wgrad: mat1 = dY.T, mat2 = X; det_gemm_linear_weight_gradient(a, grad_output)
+    return lambda m1, m2: det_gemm.det_gemm_linear_weight_gradient(m2, m1.t())
+
+
+def _paths(names: list[str], op: str) -> dict[str, Gemm]:
     paths: dict[str, Gemm] = {}
     for name in names:
         if name in ("mm", "mm_lt"):
-            paths[name] = lambda a, w: torch.mm(a, w.t())
+            paths[name] = torch.mm
         elif name == "lt_cached":
             from rl_engine.backends.extension import _C
 
-            if _C is None or not hasattr(_C, "det_gemm_cublaslt_cached"):
-                raise RuntimeError("extension built without det_gemm_cublaslt_cached")
-            paths[name] = lambda a, w: _C.det_gemm_cublaslt_cached(a, w, None)
-        elif name == "det":
-            from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_linear
-
-            paths[name] = det_gemm_linear
+            if _C is None or not hasattr(_C, "det_gemm_cublaslt_cached_mm"):
+                raise RuntimeError("extension built without det_gemm_cublaslt_cached_mm")
+            paths[name] = lambda m1, m2: _C.det_gemm_cublaslt_cached_mm(m1, m2, None)
+        elif name in DET_PATHS:
+            paths[name] = _det_entry(op)
         else:
             raise ValueError(name)
     return paths
@@ -98,11 +118,18 @@ def measure(fn: Gemm, a: torch.Tensor, w: torch.Tensor, calls: int, repeats: int
     }
 
 
-def operands(rows: int, n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(rows * 1_000_003 + n * 1_009 + k)
+def operands(op: str, rows: int, n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(mat1, mat2)`` for one op; they depend only on (op, shape), not on the path."""
+
+    gen = torch.Generator().manual_seed(rows * 1_000_003 + n * 1_009 + k + OPS.index(op))
     w = torch.randn(n, k, generator=gen).bfloat16().cuda()
-    a = torch.randn(rows, k, generator=gen).bfloat16().cuda()
-    return a, w
+    x = torch.randn(rows, k, generator=gen).bfloat16().cuda()
+    dy = torch.randn(rows, n, generator=gen).bfloat16().cuda()
+    if op == "fwd":
+        return x, w.t()
+    if op == "dgrad":
+        return dy, w
+    return dy.t(), x
 
 
 def bits_digest(fn: Gemm, a: torch.Tensor, w: torch.Tensor) -> str:
@@ -113,6 +140,7 @@ def bits_digest(fn: Gemm, a: torch.Tensor, w: torch.Tensor) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--op", choices=OPS, default="fwd")
     parser.add_argument("--paths", default="mm,mm_lt,lt_cached,det")
     parser.add_argument("--rows", default="1,4,32,256,2048")
     parser.add_argument(
@@ -132,16 +160,20 @@ def main(argv: list[str] | None = None) -> int:
         "CUBLAS_WORKSPACE_CONFIG": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         "CUBLASLT_WORKSPACE_SIZE": os.environ.get("CUBLASLT_WORKSPACE_SIZE"),
         "RL_KERNEL_DET_GEMM_BACKEND": os.environ.get("RL_KERNEL_DET_GEMM_BACKEND"),
+        "op": args.op,
     }
     results: dict[str, Any] = {}
     try:
-        paths = _paths(args.paths.split(","))
+        paths = _paths(args.paths.split(","), args.op)
     except RuntimeError as exc:
         print(f"path setup failed: {exc}")
         return 2
+    cache_env = os.environ.get("RL_KERNEL_DET_GEMM_LT_CACHE")
     for name, fn in paths.items():
         if name in ("mm_lt", "lt_cached"):
             torch.backends.cuda.preferred_blas_library("cublaslt")
+        if name in DET_PATHS:
+            os.environ["RL_KERNEL_DET_GEMM_LT_CACHE"] = "1" if name == "det_cached" else "0"
         env[f"blas_{name}"] = str(torch.backends.cuda.preferred_blas_library())
         per_path: dict[str, Any] = {}
         try:
@@ -149,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 n, k = (int(v) for v in shape.split("x"))
                 for rows in (int(v) for v in args.rows.split(",")):
                     # Same operands for every path, so bit digests compare across paths.
-                    a, w = operands(rows, n, k)
+                    a, w = operands(args.op, rows, n, k)
                     cell = measure(fn, a, w, args.calls, args.repeats)
                     cell["kernels"] = _kernels(fn, a, w)
                     cell["bits"] = bits_digest(fn, a, w)
@@ -159,6 +191,10 @@ def main(argv: list[str] | None = None) -> int:
         results[name] = per_path
         if name in ("mm_lt", "lt_cached"):
             torch.backends.cuda.preferred_blas_library("default")
+    if cache_env is None:
+        os.environ.pop("RL_KERNEL_DET_GEMM_LT_CACHE", None)
+    else:
+        os.environ["RL_KERNEL_DET_GEMM_LT_CACHE"] = cache_env
     payload = {"environment": env, "results": results}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -166,12 +202,12 @@ def main(argv: list[str] | None = None) -> int:
         for key, cell in per_path.items():
             if isinstance(cell, dict):
                 print(
-                    f"{name:7s} {key:16s} wall {cell['wall_us']:8.1f} host {cell['host_us']:8.1f} "
+                    f"{name:10s} {key:16s} wall {cell['wall_us']:8.1f} host {cell['host_us']:8.1f} "
                     f"gpu {cell['gpu_us']:8.1f} us  {cell['bits']}  "
                     f"{','.join(cell['kernels'])[:90]}"
                 )
             else:
-                print(f"{name:7s} {key}: {cell}")
+                print(f"{name:10s} {key}: {cell}")
     return 0
 
 
