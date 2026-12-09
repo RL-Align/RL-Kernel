@@ -178,12 +178,31 @@ class Qwen4VisionRotaryEmbedding(nn.Module):
         super().__init__()
         if spec.rope_type != "axial":
             raise ValueError(f"Qwen4 vision RoPE only supports axial, got {spec.rope_type!r}")
-        spatial_dim = spec.head_dim // 2
-        inv_freq = 1.0 / (
-            spec.rope_theta
-            ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim)
+        self.spatial_dim = spec.head_dim // 2
+        self.rope_theta = float(spec.rope_theta)
+        self.register_buffer("inv_freq", self._make_inv_freq(), persistent=False)
+
+    def _make_inv_freq(self, device: torch.device | None = None) -> Tensor:
+        # Always materialize in fp32: Module.to(dtype=bf16) must not permanently
+        # quantize the rotary base frequencies (HF keeps them float32).
+        return 1.0 / (
+            self.rope_theta
+            ** (
+                torch.arange(
+                    0, self.spatial_dim, 2, dtype=torch.float32, device=device
+                )
+                / self.spatial_dim
+            )
         )
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def _apply(self, fn, recurse=True):  # type: ignore[override]
+        out = super()._apply(fn, recurse=recurse)
+        device = self.inv_freq.device
+        # Rebuild after dtype casts — casting bf16→fp32 only restores the label.
+        self.register_buffer(
+            "inv_freq", self._make_inv_freq(device=device), persistent=False
+        )
+        return out
 
     def forward(self, position_ids: Tensor) -> tuple[Tensor, Tensor]:
         # position_ids: [N, 2] → freqs [N, 2, F] → flatten → [N, 2F] → cat → [N, head_dim]

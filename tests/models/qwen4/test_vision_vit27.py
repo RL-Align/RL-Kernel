@@ -21,6 +21,7 @@ from rl_engine.models.qwen4.vision_geometry import (
     vision_position_ids,
 )
 from rl_engine.models.qwen4.vision_vit import (
+    Qwen4VisionRotaryEmbedding,
     Qwen4VisionViT,
     expected_token_count,
     head_dim_note,
@@ -94,6 +95,25 @@ def test_pos_embed_interpolation_weights_sum_to_one() -> None:
         torch.tensor([1.0 - frac, frac, 0.0, 0.0]),
         atol=1e-6,
     )
+
+
+def test_rotary_inv_freq_stays_fp32_after_module_bf16_cast() -> None:
+    """``Module.to(dtype=bf16)`` must not permanently quantize rotary bases."""
+    spec = Qwen4VisionSpec.from_profile()
+    rope = Qwen4VisionRotaryEmbedding(spec)
+    gold = rope.inv_freq.detach().cpu().clone()
+    assert rope.inv_freq.dtype == torch.float32
+
+    rope_bf16 = Qwen4VisionRotaryEmbedding(spec).to(dtype=torch.bfloat16)
+    assert rope_bf16.inv_freq.dtype == torch.float32
+    assert torch.equal(rope_bf16.inv_freq.cpu(), gold)
+
+    # Cos/sin must match an fp32-native rope after a bf16 Module.to().
+    pos = torch.tensor([[0, 0], [1, 2], [3, 5]], dtype=torch.long)
+    cos_a, sin_a = rope(pos)
+    cos_b, sin_b = rope_bf16(pos)
+    assert torch.equal(cos_a, cos_b)
+    assert torch.equal(sin_a, sin_b)
 
 
 def test_freeze_policy_explicit() -> None:
