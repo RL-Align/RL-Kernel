@@ -1959,8 +1959,16 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
 
 
 def register_vllm_plugin() -> None:
-    """vLLM general-plugin entry point; inactive unless Vime exported a plan."""
+    """vLLM general-plugin entry point; inactive unless Vime exported a plan.
 
+    ``RL_KERNEL_VLLM_STRICT_MOE=1`` installs the strict Qwen3-MoE layer (``moe.py``) on its
+    own; it is not part of the attention/FFN/logp integration plan yet.
+    """
+
+    if os.getenv("RL_KERNEL_VLLM_STRICT_MOE", "").strip() in {"1", "true", "True"}:
+        from rl_engine.integrations.engines.rollout.vllm.moe import patch_qwen3_moe_strict
+
+        patch_qwen3_moe_strict()
     if os.getenv("RL_KERNEL_VLLM_INTEGRATION", "").strip() not in {"1", "true", "True"}:
         return
     install_vllm_integration(plan_from_environment())

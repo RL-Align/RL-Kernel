@@ -273,20 +273,36 @@ def reference_route(
 
     Slots are ordered by score descending with ties to the lowest expert id.
     """
+    scores = _reference_scores(router_logits, spec)
+    # Stable descending sort keeps ascending expert id among equal scores.
+    order = torch.sort(scores, dim=-1, descending=True, stable=True).indices
+    ids = order[:, : spec.top_k]
+    return ids, _gates_from_scores(scores, ids, spec)
+
+
+def reference_gates(
+    router_logits: torch.Tensor, topk_ids: torch.Tensor, spec: RouterSpec
+) -> torch.Tensor:
+    """FP32 G6 gate weights for given ids (R3 replay), same arithmetic as ``reference_route``."""
+    if topk_ids.ndim != 2 or topk_ids.shape != (router_logits.shape[0], spec.top_k):
+        raise ValueError(f"topk_ids must be [T, {spec.top_k}] aligned with router_logits")
+    return _gates_from_scores(_reference_scores(router_logits, spec), topk_ids.long(), spec)
+
+
+def _reference_scores(router_logits: torch.Tensor, spec: RouterSpec) -> torch.Tensor:
     if router_logits.ndim != 2 or router_logits.shape[1] != spec.num_experts:
         raise ValueError(f"router_logits must be [T, {spec.num_experts}]")
     logits = router_logits.float()
     if spec.score_function is ScoreFunction.SOFTMAX:
-        scores = torch.softmax(logits, dim=-1)
-    else:
-        scores = torch.sigmoid(logits)
-    # Stable descending sort keeps ascending expert id among equal scores.
-    order = torch.sort(scores, dim=-1, descending=True, stable=True).indices
-    ids = order[:, : spec.top_k]
+        return torch.softmax(logits, dim=-1)
+    return torch.sigmoid(logits)
+
+
+def _gates_from_scores(scores: torch.Tensor, ids: torch.Tensor, spec: RouterSpec) -> torch.Tensor:
     weights = scores.gather(1, ids)
     if spec.normalize_topk:
         weights = weights / _left_to_right_sum(weights).unsqueeze(1)
-    return ids, weights
+    return weights
 
 
 def reference_combine(

@@ -51,6 +51,7 @@ import torch
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from rl_engine.backends.cuda.moe.strict_moe import expert_row_order
 from rl_engine.contracts.moe_hybrid import RouterSpec, reference_combine, reference_route
 from rl_engine.validation.common.bitwise import summarize_diff
 from rl_engine.validation.common.moe_comparison import MoELayerCapture, compare_moe_layer
@@ -117,7 +118,7 @@ def looped_expert_outputs(
 ) -> torch.Tensor:
     """Unweighted expert output per (token, slot), ``[T, K, H]``; rows in (expert, token, slot)."""
     tokens, k = ids.shape
-    order, counts_t = _expert_order(ids, layer.experts)
+    order, counts_t = expert_row_order(ids, layer.experts)
     out = torch.empty(tokens * k, hidden.shape[1], dtype=hidden.dtype, device=hidden.device)
     counts = counts_t.tolist()
     start = 0
@@ -132,29 +133,14 @@ def looped_expert_outputs(
     return out.view(tokens, k, -1)
 
 
-def _expert_order(ids: torch.Tensor, experts: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Row order (expert, token, slot) over flattened (token, slot), and per-expert counts."""
-    tokens, k = ids.shape
-    flat = ids.flatten()
-    order = torch.argsort(flat * tokens * k + torch.arange(flat.numel(), device=flat.device))
-    return order, torch.bincount(flat, minlength=experts)
-
-
 def grouped_expert_outputs(layer: Layer, hidden: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
-    """Same rows and arithmetic as ``looped_expert_outputs``, one grouped launch per GEMM."""
-    from rl_engine.backends.cuda.moe.grouped_expert_gemm import (
-        expert_offsets,
-        grouped_expert_forward,
-    )
+    """Same rows and arithmetic as ``looped_expert_outputs``, one grouped launch per GEMM.
 
-    tokens, k = ids.shape
-    order, counts = _expert_order(ids, layer.experts)
-    offs = expert_offsets(counts)
-    x = hidden[order // k]
-    act = _swiglu(grouped_expert_forward(x, layer.w13, offs), layer.ffn)
-    out = torch.empty(tokens * k, hidden.shape[1], dtype=hidden.dtype, device=hidden.device)
-    out[order] = grouped_expert_forward(act, layer.w2, offs)
-    return out.view(tokens, k, -1)
+    This is the strict layer's expert MLP (``strict_moe.grouped_expert_mlp``) itself.
+    """
+    from rl_engine.backends.cuda.moe.strict_moe import grouped_expert_mlp
+
+    return grouped_expert_mlp(hidden, ids, layer.w13, layer.w2)
 
 
 def vllm_expert_outputs(layer: Layer, hidden: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
