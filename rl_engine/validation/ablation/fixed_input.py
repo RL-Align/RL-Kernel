@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Fixed-input scoring identity for the AReaL ablation harness (roadmap #872, task 11).
+"""Fixed-input scoring identity for the AReaL ablation harness.
 
 A fixed input freezes everything a train/rollout selected-token logp comparison
 depends on: the checkpoint, the tokens, the masks, the positions, the
 probability definition and the parallel layout. One frozen input can then be
 scored under many operator-group configurations without rerunning generation
 or training, and every later comparison can trace back to the exact same bytes.
-
-This module owns only the input. Scoring, the configuration matrix and the
-reports live in the follow-up modules of the same package.
 
 The sealed layout reuses the cross-config ``ArtifactStore``: one experiment
 directory, one ``input`` case, append-only attempts, an atomic ``COMPLETE``
@@ -20,18 +17,20 @@ load fail closed.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
-import torch
-
-from rl_engine.validation.cross_config._json import strict_json_loads
-from rl_engine.validation.cross_config.artifacts import ArtifactStore, ArtifactError
+from rl_engine.validation.ablation._common import (
+    BATCH_TENSOR_KEYS,
+    SUPPORTED_SCORE_DTYPES,
+    canonical_model_sha256,
+    complete_summary,
+    freeze_json_value,
+    read_json_object,
+)
+from rl_engine.validation.cross_config.artifacts import ArtifactError, ArtifactStore
 from rl_engine.validation.cross_config.schema import (
     CanonicalScoringBatch,
     SemanticIdentitySpec,
@@ -50,6 +49,8 @@ __all__ = [
     "FixedInputParallelLayout",
     "FixedInputProbability",
     "FixedInputRecord",
+    "SUPPORTED_PROBABILITY_DEFINITIONS",
+    "VocabContract",
     "dump_fixed_input",
     "fixed_input_fingerprint",
     "fixed_input_manifest_from_dict",
@@ -63,8 +64,6 @@ FIXED_INPUT_PARALLEL_SCHEMA_VERSION = "ablation.fixed_input_parallel.v1"
 FIXED_INPUT_PLAN_SCHEMA_VERSION = "ablation.fixed_input_plan.v1"
 FIXED_INPUT_COMPLETE_STATUS = "FIXED_INPUT"
 
-#: One experiment holds one fixed input. The input is its own case so later
-#: scoring attempts for configurations can grow beside it under ``cases/``.
 FIXED_INPUT_CASE_ID = "input"
 FIXED_INPUT_MANIFEST_ARTIFACT = "manifest.json"
 FIXED_INPUT_BATCH_ARTIFACT = "batch.pt"
@@ -72,12 +71,65 @@ FIXED_INPUT_REQUIRED_ARTIFACTS = frozenset(
     {FIXED_INPUT_MANIFEST_ARTIFACT, FIXED_INPUT_BATCH_ARTIFACT}
 )
 
-_SUPPORTED_SCORE_DTYPES = ("float32", "float64", "float16", "bfloat16")
-_BATCH_TENSOR_KEYS = ("input_ids", "selected_token_ids", "active_mask", "attention_mask")
+SUPPORTED_PROBABILITY_DEFINITIONS = ("log_softmax_selected_token",)
+_REQUIRED_BATCH_TENSOR_KEYS = tuple(key for key in BATCH_TENSOR_KEYS if key != "position_ids")
 
 
-class FixedInputError(RuntimeError):
+class FixedInputError(ValueError):
     """A fixed input is missing, tampered with, or internally inconsistent."""
+
+
+def _require_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise FixedInputError(f"{name} must be a positive integer")
+    return value
+
+
+def _validate_optional_positive_int(name: str, value: Optional[int]) -> None:
+    if value is None:
+        return
+    _require_positive_int(name, value)
+
+
+@dataclass(frozen=True)
+class VocabContract:
+    """Real and padded vocabulary sizes shared across training and rollout."""
+
+    real_vocab_size: int
+    padded_vocab_size: int
+
+    def __post_init__(self) -> None:
+        _require_positive_int("real_vocab_size", self.real_vocab_size)
+        _require_positive_int("padded_vocab_size", self.padded_vocab_size)
+        if self.padded_vocab_size < self.real_vocab_size:
+            raise FixedInputError("padded_vocab_size must be >= real_vocab_size")
+
+    @classmethod
+    def resolve(
+        cls,
+        real_vocab_size: int,
+        *,
+        tp_size: int = 1,
+        divisible_by: int = 128,
+        require_strict_padding: bool = True,
+    ) -> VocabContract:
+        real = _require_positive_int("real_vocab_size", real_vocab_size)
+        tp = _require_positive_int("tp_size", tp_size)
+        div = _require_positive_int("divisible_by", divisible_by)
+        step = math.lcm(tp * div, 2)
+        if require_strict_padding:
+            padded = (real // step + 1) * step
+        else:
+            padded = ((real + step - 1) // step) * step
+        return cls(real_vocab_size=real, padded_vocab_size=padded)
+
+    def is_strict_rollout_compatible(self, tp_size: int) -> bool:
+        tp = _require_positive_int("tp_size", tp_size)
+        return (
+            self.padded_vocab_size > self.real_vocab_size
+            and self.padded_vocab_size % 2 == 0
+            and self.padded_vocab_size % max(1, tp) == 0
+        )
 
 
 @dataclass(frozen=True)
@@ -88,15 +140,46 @@ class FixedInputModel(SerializableModel):
     checkpoint_digest: str
     checkpoint_path: str = ""
     revision: str = ""
+    real_vocab_size: Optional[int] = None
+    padded_vocab_size: Optional[int] = None
     schema_version: str = FIXED_INPUT_MODEL_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if self.schema_version != FIXED_INPUT_MODEL_SCHEMA_VERSION:
-            raise ValueError("unsupported FixedInputModel schema_version")
+            raise FixedInputError("unsupported FixedInputModel schema_version")
         if not self.model_id:
-            raise ValueError("model_id must not be empty")
+            raise FixedInputError("model_id must not be empty")
         if not self.checkpoint_digest:
-            raise ValueError("checkpoint_digest must not be empty")
+            raise FixedInputError("checkpoint_digest must not be empty")
+        _validate_optional_positive_int("real_vocab_size", self.real_vocab_size)
+        _validate_optional_positive_int("padded_vocab_size", self.padded_vocab_size)
+        if (
+            self.real_vocab_size is not None
+            and self.padded_vocab_size is not None
+            and self.padded_vocab_size < self.real_vocab_size
+        ):
+            raise FixedInputError("padded_vocab_size must be >= real_vocab_size")
+
+    @property
+    def vocab_contract(self) -> Optional[VocabContract]:
+        if self.real_vocab_size is None and self.padded_vocab_size is None:
+            return None
+        if self.real_vocab_size is None or self.padded_vocab_size is None:
+            raise FixedInputError(
+                "real_vocab_size and padded_vocab_size must both be set or both be None"
+            )
+        return VocabContract(
+            real_vocab_size=self.real_vocab_size,
+            padded_vocab_size=self.padded_vocab_size,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = super().to_dict()
+        # Omit unset optional fields so legacy manifests keep byte-identical fingerprints.
+        if self.real_vocab_size is None and self.padded_vocab_size is None:
+            payload.pop("real_vocab_size", None)
+            payload.pop("padded_vocab_size", None)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -110,15 +193,20 @@ class FixedInputProbability(SerializableModel):
 
     def __post_init__(self) -> None:
         if self.schema_version != FIXED_INPUT_PROBABILITY_SCHEMA_VERSION:
-            raise ValueError("unsupported FixedInputProbability schema_version")
-        if not self.definition:
-            raise ValueError("definition must not be empty")
-        if not math.isfinite(self.temperature) or self.temperature <= 0.0:
-            raise ValueError("temperature must be finite and greater than zero")
-        if self.score_dtype not in _SUPPORTED_SCORE_DTYPES:
-            raise ValueError(
-                "score_dtype must be one of " + ", ".join(_SUPPORTED_SCORE_DTYPES)
+            raise FixedInputError("unsupported FixedInputProbability schema_version")
+        if self.definition not in SUPPORTED_PROBABILITY_DEFINITIONS:
+            raise FixedInputError(
+                "definition must be one of " + ", ".join(SUPPORTED_PROBABILITY_DEFINITIONS)
             )
+        if (
+            isinstance(self.temperature, bool)
+            or not isinstance(self.temperature, (int, float))
+            or not math.isfinite(self.temperature)
+            or self.temperature <= 0.0
+        ):
+            raise FixedInputError("temperature must be finite and greater than zero")
+        if self.score_dtype not in SUPPORTED_SCORE_DTYPES:
+            raise FixedInputError("score_dtype must be one of " + ", ".join(SUPPORTED_SCORE_DTYPES))
 
 
 @dataclass(frozen=True)
@@ -132,11 +220,15 @@ class FixedInputParallelLayout(SerializableModel):
 
     def __post_init__(self) -> None:
         if self.schema_version != FIXED_INPUT_PARALLEL_SCHEMA_VERSION:
-            raise ValueError("unsupported FixedInputParallelLayout schema_version")
-        if self.tp < 1:
-            raise ValueError("tp must be >= 1")
-        if self.cp < 1:
-            raise ValueError("cp must be >= 1")
+            raise FixedInputError("unsupported FixedInputParallelLayout schema_version")
+        if isinstance(self.tp, bool) or not isinstance(self.tp, int) or self.tp < 1:
+            raise FixedInputError("tp must be >= 1")
+        if isinstance(self.cp, bool) or not isinstance(self.cp, int) or self.cp < 1:
+            raise FixedInputError("cp must be >= 1")
+
+    @property
+    def tp_size(self) -> int:
+        return self.tp
 
     @property
     def world_size(self) -> int:
@@ -154,16 +246,29 @@ class FixedInputManifest(SerializableModel):
     probability: FixedInputProbability = field(default_factory=FixedInputProbability)
     parallel: FixedInputParallelLayout = field(default_factory=FixedInputParallelLayout)
     notes: Mapping[str, Any] = field(default_factory=dict)
+    extra: Mapping[str, Any] = field(default_factory=dict)
     schema_version: str = FIXED_INPUT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         if self.schema_version != FIXED_INPUT_SCHEMA_VERSION:
-            raise ValueError("unsupported FixedInputManifest schema_version")
+            raise FixedInputError("unsupported FixedInputManifest schema_version")
         if not self.experiment_id:
-            raise ValueError("experiment_id must not be empty")
+            raise FixedInputError("experiment_id must not be empty")
         if Path(self.experiment_id).name != self.experiment_id:
-            raise ValueError("experiment_id must be a single path component")
-        object.__setattr__(self, "notes", _freeze_mapping(self.notes))
+            raise FixedInputError("experiment_id must be a single path component")
+        if not isinstance(self.notes, Mapping):
+            raise FixedInputError("notes must be a mapping")
+        if not isinstance(self.extra, Mapping):
+            raise FixedInputError("extra must be a mapping")
+        object.__setattr__(self, "notes", freeze_json_value(dict(self.notes)))
+        object.__setattr__(self, "extra", freeze_json_value(dict(self.extra)))
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = super().to_dict()
+        # Omit empty extra so legacy manifests keep byte-identical fingerprints.
+        if not self.extra:
+            payload.pop("extra", None)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -176,14 +281,9 @@ class FixedInputRecord:
 
 
 def fixed_input_fingerprint(manifest: FixedInputManifest) -> str:
-    """Content digest of the manifest, independent of the attempt layout.
+    """Content digest of the manifest, independent of the attempt layout."""
 
-    Two manifests with the same frozen input produce the same fingerprint even
-    when dumped into different attempt directories.
-    """
-
-    payload = json.dumps(manifest.to_dict(), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return canonical_model_sha256(manifest)
 
 
 def fixed_input_manifest_from_dict(payload: Mapping[str, Any]) -> FixedInputManifest:
@@ -195,9 +295,18 @@ def fixed_input_manifest_from_dict(payload: Mapping[str, Any]) -> FixedInputMani
         raise FixedInputError("fixed input manifest has an unsupported schema_version")
     try:
         identity = SemanticIdentitySpec(**dict(payload["identity"]))
-        model = FixedInputModel(**dict(payload["model"]))
+        raw_model = payload["model"]
+        if not isinstance(raw_model, Mapping):
+            raise TypeError("model must be a mapping")
+        model = FixedInputModel(**dict(raw_model))
         probability = FixedInputProbability(**dict(payload.get("probability") or {}))
         parallel = FixedInputParallelLayout(**dict(payload.get("parallel") or {}))
+        raw_notes = payload.get("notes")
+        if raw_notes is not None and not isinstance(raw_notes, Mapping):
+            raise TypeError("notes must be a mapping")
+        raw_extra = payload.get("extra")
+        if raw_extra is not None and not isinstance(raw_extra, Mapping):
+            raise TypeError("extra must be a mapping")
         manifest = FixedInputManifest(
             identity=identity,
             experiment_id=payload["experiment_id"],
@@ -205,7 +314,8 @@ def fixed_input_manifest_from_dict(payload: Mapping[str, Any]) -> FixedInputMani
             scenario_id=payload.get("scenario_id", ""),
             probability=probability,
             parallel=parallel,
-            notes=dict(payload.get("notes") or {}),
+            notes=dict(raw_notes or {}),
+            extra=dict(raw_extra or {}),
             schema_version=payload.get("schema_version", ""),
         )
     except KeyError as exc:
@@ -222,12 +332,7 @@ def dump_fixed_input(
     *,
     input_case_id: str = FIXED_INPUT_CASE_ID,
 ) -> Path:
-    """Persist one immutable fixed input and seal it with a ``COMPLETE`` marker.
-
-    The experiment directory is initialized from the manifest itself, so a
-    second dump under the same ``experiment_id`` is accepted only when the
-    manifest is byte-identical (the store verifies the resume metadata).
-    """
+    """Persist one immutable fixed input and seal it with a ``COMPLETE`` marker."""
 
     if manifest.identity.to_json() != batch.identity.to_json():
         raise FixedInputError(
@@ -248,19 +353,10 @@ def dump_fixed_input(
     )
     attempt_dir = store.create_attempt(manifest.experiment_id, input_case_id)
     store.write_json(attempt_dir, "manifest", manifest.to_dict())
-
-    tensors: dict[str, torch.Tensor] = {
-        "input_ids": batch.input_ids,
-        "selected_token_ids": batch.selected_token_ids,
-        "active_mask": batch.active_mask,
-        "attention_mask": batch.attention_mask,
-    }
-    if batch.position_ids is not None:
-        tensors["position_ids"] = batch.position_ids
     store.write_tensor_bundle(
         attempt_dir,
         "batch",
-        tensors,
+        batch.to_tensor_dict(),
         metadata={
             "case_id": input_case_id,
             "attempt_id": attempt_dir.name,
@@ -269,14 +365,13 @@ def dump_fixed_input(
     )
     store.complete_attempt(
         attempt_dir,
-        summary={
-            "schema_version": "cross_config.complete.v1",
-            "case_id": input_case_id,
-            "attempt_id": attempt_dir.name,
-            "status": FIXED_INPUT_COMPLETE_STATUS,
-            "experiment_id": manifest.experiment_id,
-            "fixed_input_fingerprint": fingerprint,
-        },
+        summary=complete_summary(
+            input_case_id,
+            attempt_dir.name,
+            FIXED_INPUT_COMPLETE_STATUS,
+            experiment_id=manifest.experiment_id,
+            fixed_input_fingerprint=fingerprint,
+        ),
         required=FIXED_INPUT_REQUIRED_ARTIFACTS,
     )
     return attempt_dir
@@ -299,13 +394,10 @@ def load_fixed_input(
         raise _missing_input_error(store, experiment_id, input_case_id)
 
     manifest_path = attempt_dir / FIXED_INPUT_MANIFEST_ARTIFACT
-    try:
-        manifest_payload = strict_json_loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        raise FixedInputError(f"fixed input manifest is unreadable: {manifest_path}") from exc
+    manifest_payload = read_json_object(manifest_path, error_cls=FixedInputError)
     manifest = fixed_input_manifest_from_dict(manifest_payload)
 
-    marker = _read_complete_marker(attempt_dir)
+    marker = read_json_object(attempt_dir / "COMPLETE", error_cls=FixedInputError)
     fingerprint = fixed_input_fingerprint(manifest)
     if marker.get("fixed_input_fingerprint") != fingerprint:
         raise FixedInputError(
@@ -333,20 +425,13 @@ def _load_batch(
         raise FixedInputError(
             "the sealed batch does not match the manifest fingerprint; refusing to load"
         )
-    missing = [key for key in _BATCH_TENSOR_KEYS if key not in tensors]
+    missing = [key for key in _REQUIRED_BATCH_TENSOR_KEYS if key not in tensors]
     if missing:
         raise FixedInputError(f"fixed input batch is missing tensors: {sorted(missing)}")
     if metadata.get("case_id") != input_case_id:
         raise FixedInputError("fixed input batch case_id does not match the input case")
     try:
-        return CanonicalScoringBatch(
-            identity=manifest.identity,
-            input_ids=tensors["input_ids"],
-            selected_token_ids=tensors["selected_token_ids"],
-            active_mask=tensors["active_mask"],
-            attention_mask=tensors["attention_mask"],
-            position_ids=tensors.get("position_ids"),
-        )
+        return CanonicalScoringBatch.from_tensor_dict(manifest.identity, tensors)
     except ValueError as exc:
         raise FixedInputError(
             "the sealed batch does not match the manifest identity; refusing to load"
@@ -377,25 +462,3 @@ def _missing_input_error(
     return FixedInputError(
         f"fixed input for experiment {experiment_id!r} failed validation: {detail}"
     )
-
-
-def _read_complete_marker(attempt_dir: Path) -> dict[str, Any]:
-    try:
-        marker = strict_json_loads((attempt_dir / "COMPLETE").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        raise FixedInputError(f"COMPLETE marker is unreadable: {attempt_dir}") from exc
-    if not isinstance(marker, dict):
-        raise FixedInputError(f"COMPLETE marker must contain a JSON object: {attempt_dir}")
-    return marker
-
-
-def _freeze_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    return MappingProxyType({str(key): _freeze_value(item) for key, item in value.items()})
-
-
-def _freeze_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return _freeze_mapping(value)
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_value(item) for item in value)
-    return value

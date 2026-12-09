@@ -424,6 +424,39 @@ class CanonicalScoringBatch(SerializableModel):
         elif self.position_ids is not None:
             raise ValueError("position_ids were supplied but are absent from semantic identity")
 
+    def to_tensor_dict(self) -> dict[str, torch.Tensor]:
+        tensors: dict[str, torch.Tensor] = {
+            "input_ids": self.input_ids,
+            "selected_token_ids": self.selected_token_ids,
+            "active_mask": self.active_mask,
+            "attention_mask": self.attention_mask,
+        }
+        if self.position_ids is not None:
+            tensors["position_ids"] = self.position_ids
+        return tensors
+
+    @classmethod
+    def from_tensor_dict(
+        cls,
+        identity: SemanticIdentitySpec,
+        tensors: Mapping[str, torch.Tensor],
+        *,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> CanonicalScoringBatch:
+        required = ("input_ids", "selected_token_ids", "active_mask", "attention_mask")
+        missing = [key for key in required if key not in tensors]
+        if missing:
+            raise ValueError(f"missing required batch tensors: {sorted(missing)}")
+        return cls(
+            identity=identity,
+            input_ids=tensors["input_ids"],
+            selected_token_ids=tensors["selected_token_ids"],
+            active_mask=tensors["active_mask"],
+            attention_mask=tensors["attention_mask"],
+            position_ids=tensors.get("position_ids"),
+            metadata={} if metadata is None else metadata,
+        )
+
 
 def _require_tensor_matches_matrix(
     name: str,
