@@ -139,7 +139,8 @@ def run_benchmark(
     return samples
 
 
-def measure(operation, device, warmup, repeats):
+def measure(operation: str, device: str, warmup: int, repeats: int):
+    """Verify each ordered provider pair, then yield per-workload timings in microseconds."""
     from benchmarks.operators.reduction.workload import torch_rows, triton_rows
 
     for length, x in benchmark_inputs(operation, device=device):
@@ -153,7 +154,8 @@ def measure(operation, device, warmup, repeats):
             actual = providers["triton"](reduction_ordering=order)
             expected = providers["pytorch"](reduction_ordering=order)
             if (
-                actual.dtype != expected.dtype
+                actual.dtype != x.dtype
+                or expected.dtype != x.dtype
                 or actual.shape != expected.shape
                 or not torch.equal(
                     actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
@@ -209,6 +211,8 @@ def main(argv: list[str] | None = None) -> None:
             print(x.shape[0], length, x.shape[1], x.dtype, x.stride(1))
         return
     if args.measure:
+        if min(args.warmup, args.repeats) < 1:
+            parser.error("warmup and repeats must be positive")
         import triton
 
         print(
