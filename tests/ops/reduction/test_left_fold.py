@@ -21,8 +21,14 @@ def test_input_controls_rounding_precision():
 
 def test_custom_combiner_on_a_strided_axis():
     """Read a strided PyTorch view in logical order and use each term as the right operand."""
+
+    def double_then_add(acc, term):
+        return 2 * acc + term
+
     values = torch.tensor([[10, 20], [2, 3], [1, 4], [0, 2]], dtype=torch.float32).T
-    actual = ordered.reduce(values, -1, torch.sub, ORDER)
-    torch.testing.assert_close(actual, torch.tensor([7.0, 11.0]), rtol=0, atol=0)
-    flattened = ordered.reduce(values, None, torch.sub, ORDER)
-    assert flattened.item() == 10 - 2 - 1 - 0 - 20 - 3 - 4 - 2
+    actual = ordered.reduce(values, -1, double_then_add, ORDER)
+    torch.testing.assert_close(actual, values.new_tensor([90, 182]), rtol=0, atol=0)
+
+    flattened = ordered.reduce(values, None, double_then_add, ORDER)
+    # Reading the underlying storage in order would give 2698.
+    assert flattened.item() == 1622
