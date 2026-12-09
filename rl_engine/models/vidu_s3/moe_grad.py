@@ -94,12 +94,13 @@ def _gelu_backward(grad: Tensor, pre: Tensor) -> Tensor:
 def _router_backward(w: Weights, r: _Router, g_w: Tensor) -> tuple[Tensor, Tensor]:
     """``(g_logits [T, E] FP32, g_P [T, hd_local] BF16)`` from ``g_w = dL/dweights``.
 
-    ``weights = s_sel / S`` with ``S`` the left-to-right slot sum, so
-    ``dL/ds_j = (g_w_j - sum_i g_w_i * weights_i) / S`` (slot sum left to right).
+    ``weights = s_sel / S`` with ``S = ops.slot_sum(s_sel)``, the same ``S`` the forward
+    divides by, so ``dL/ds_j = (g_w_j - sum_i g_w_i * weights_i) / S`` (the dot left to
+    right, as in ``ops.route_backward``).
     """
     idx, weights = r.routing.indices, r.routing.weights
     s_sel = r.routing.logits.sigmoid().gather(-1, idx)
-    total = par.left_sum(s_sel)
+    total = ops.slot_sum(s_sel)[:, 0]
     dot = par.left_sum(g_w * weights)
     g_s = (g_w - dot[:, None]) / total[:, None]
     g_l = g_s * (s_sel * (1 - s_sel))
