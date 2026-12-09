@@ -241,6 +241,8 @@ def _layer_main(args, out: Path, env, rank: int, world: int, local_world: int) -
         for impl in _dsa_impls(args, layer):
             reports: dict[str, Any] = {}
             for spec in cells:
+                if spec.case.fault is not None and spec.case.fault.layer != layer:
+                    continue  # the bit-flip control belongs to its own layer only
                 t0 = time.perf_counter()
                 _configure(args, "resident", sm90_dsa=impl == "sm90")
                 cell_dir = out / "layer_cells" / impl / f"L{layer:02d}" / spec.cell_id
