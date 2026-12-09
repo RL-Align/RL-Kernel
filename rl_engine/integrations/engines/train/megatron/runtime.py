@@ -1155,9 +1155,18 @@ def install_megatron_integration(
 
 
 def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
-    """Vime-compatible custom-init entry point backed by the shared plan env."""
+    """Vime-compatible custom-init entry point backed by the shared plan env.
+
+    ``RL_KERNEL_MEGATRON_STRICT_MOE=1`` also installs the strict MoE layer (``moe.py``); it
+    is not part of the attention/FFN/logp integration plan yet.
+    """
 
     from rl_engine.runtime.plan import integration_plan_from_environment
+
+    if os.getenv("RL_KERNEL_MEGATRON_STRICT_MOE", "").strip() in {"1", "true", "True"}:
+        from rl_engine.integrations.engines.train.megatron.moe import patch_megatron_moe_strict
+
+        patch_megatron_moe_strict()
 
     _install_torch_dist_object_compatibility()
     plan = integration_plan_from_environment()
