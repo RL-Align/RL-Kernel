@@ -11,6 +11,13 @@ routes every operator call through ``mutation(site, visit, fn, *args,
 operator at one logical visit of the real 48-visit forward and the driver
 locates the first visit whose tensors change.
 
+ARITH v2 / v3 fuse several v1 sites (the four q-side linears become
+``linear.q_group``, the four loop messages one ``attn_res.message`` read, the
+sink/gate epilogue moves into ``attention``, v3 fuses RMSNorm into the AttnRes
+read and the message gate, and the LM head into the logprob). The catalog
+reads ``arith_version()`` and puts each fault on the site that arm executes,
+with the same semantics.
+
 Diagnostics only. Nothing here is a production switch or a qualification
 claim; every probe row stays ``diagnostic`` or ``rejected`` as in
 ``overlay.PROBES``.
@@ -18,6 +25,7 @@ claim; every probe row stays ``diagnostic`` or ``rejected`` as in
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 from collections.abc import Callable, Iterable
@@ -109,12 +117,20 @@ class SiteFault:
 
 
 class ProbeMutation:
-    """A set of site faults plus an optional core pass order."""
+    """A set of site faults plus an optional core pass order.
 
-    def __init__(self, faults: Iterable[SiteFault] = (), pass_order=None) -> None:
+    ``patch`` (diagnostics only) is entered around the forward for a fault with
+    no call site of its own: the softcap fused into ARITH v2's logprob kernel.
+    """
+
+    def __init__(self, faults: Iterable[SiteFault] = (), pass_order=None, patch=None) -> None:
         self.faults = tuple(faults)
         self.pass_order = pass_order
+        self.patch = patch
         self.hits: dict[str, int] = {}
+
+    def context(self):
+        return contextlib.nullcontext() if self.patch is None else self.patch(self)
 
     def __call__(self, site: str, visit: int | None, fn: Callable, *args, **kwargs):
         for fault in self.faults:
@@ -146,7 +162,7 @@ class ModelProbe:
         return f"{self.task}/{self.row}/{self.name}/{self.fault}"
 
 
-def _message_misroute(model, visit_set):
+def _message_misroute(model, visit_set, fused: bool):
     cfg, w = model.config, model.weights
 
     def apply(fn, args, kwargs, visit):
@@ -154,6 +170,13 @@ def _message_misroute(model, visit_set):
         core_index = (visit - cfg.core_start) % cfg.num_core
         return fn(bank, partial, _loop_query(w, core_index, "k"), **kwargs)
 
+    def apply_multi(fn, args, kwargs, visit):
+        # v2/v3: one read with queries (attn, k, v, mlp); attn reads with the k query.
+        bank, partial, queries = args
+        return fn(bank, partial, [queries[1], *queries[1:]], **kwargs)
+
+    if fused:
+        return SiteFault("attn_res.message", visit_set, apply_multi)
     return SiteFault("attn_res.message.attn", visit_set, apply)
 
 
@@ -167,12 +190,31 @@ def _bypass(fn, args, kwargs, visit):
     return args[0].to(out.dtype)  # destination stream without the cross-pass message
 
 
+def _bypass_v3(fn, args, kwargs, visit):
+    # v3 fuses the gate and the following RMSNorm: keep the norm, drop the message.
+    from rl_engine.models.inkling2.norm_clip import inkling_rmsnorm_tree_strict
+
+    stream, _message, _gate, norm_weight = args
+    return inkling_rmsnorm_tree_strict(stream, norm_weight, eps=kwargs["eps"])
+
+
 def _attn_res(fault: str):
     def apply(fn, args, kwargs, visit):
         if kwargs.get("partial_addend") is not None or args[1] is None:
             return fn(*args, **kwargs)
         blocks, partial, query = args
-        return attention_residual_probe(list(blocks), partial, query, fault=fault)
+        if not isinstance(query, (list, tuple)):
+            return attention_residual_probe(list(blocks), partial, query, fault=fault)
+        # v2/v3 multi-query read, v3 optionally with the fused RMSNorm.
+        mixes = [attention_residual_probe(list(blocks), partial, q, fault=fault) for q in query]
+        if kwargs.get("rmsnorm"):
+            from rl_engine.models.inkling2.norm_clip import inkling_rmsnorm_tree_strict
+
+            mixes = [
+                inkling_rmsnorm_tree_strict(m, w, eps=kwargs["rmsnorm_eps"])
+                for m, w in zip(mixes, kwargs["rmsnorm_weights"], strict=True)
+            ]
+        return mixes
 
     return apply
 
@@ -193,8 +235,19 @@ def _no_sink(fn, args, kwargs, visit):
     return fn(context, lse, torch.full_like(sinks, float("-inf")), gate, **kwargs)
 
 
-def _conv_leak(model):
-    """Short-conv history crosses document boundaries (two sites, same visit)."""
+def _no_sink_fused(fn, args, kwargs, visit):
+    # v2/v3 attention runs the sink/gate epilogue: sigmoid(lse - (-inf)) = 1.
+    sinks = kwargs["sinks"]
+    return fn(*args, **{**kwargs, "sinks": torch.full_like(sinks, float("-inf"))})
+
+
+def _conv_leak(model, fused: bool) -> list[SiteFault]:
+    """Short-conv history crosses document boundaries at ``LOCAL_TARGET``.
+
+    v1: the history gather and the conv see one document (two sites). v2/v3:
+    the packed conv gets positions 0..N-1 and no sequence split.
+    """
+    L = _visits(LOCAL_TARGET)
 
     def layout_of(n: int, device) -> Any:
         return model.full_layout(torch.arange(n, device=device))
@@ -207,16 +260,28 @@ def _conv_leak(model):
         x, hist, _pos, kernel = args
         return fn(x, hist, torch.arange(x.shape[0], device=x.device), kernel, **kwargs)
 
-    return history, conv
+    def packed(fn, args, kwargs, visit):
+        if kwargs.get("state") is not None:
+            raise ValueError("history_crosses_documents is a full-forward probe")
+        x, _pos, *rest = args
+        one_doc = torch.arange(x.shape[0], device=x.device)
+        return fn(x, one_doc, *rest, **{**kwargs, "cu_seqlens": None})
+
+    if fused:
+        return [SiteFault("short_conv.*", L, packed)]
+    return [SiteFault("conv_history.*", L, history), SiteFault("short_conv.*", L, conv)]
 
 
-def _reverse_taps(fn, args, kwargs, visit):
-    x, hist, pos, kernel = args
-    if kwargs.get("dynamic") is None:
-        kernel = kernel.flip(-1)
-    else:
-        kernel = kernel.flip(0)
-    return fn(x, hist, pos, kernel, **kwargs)
+def _reverse_taps(fused: bool):
+    def apply(fn, args, kwargs, visit):
+        args = list(args)
+        # v1: (x, history, pos, kernel); v2/v3: (x, pos, kernel[, coef]).
+        i = 2 if fused else 3
+        dynamic = "heads" in kwargs if fused else kwargs.get("dynamic") is not None
+        args[i] = args[i].flip(0) if dynamic else args[i].flip(-1)
+        return fn(*args, **kwargs)
+
+    return apply
 
 
 def _route_fault(model, fault: str):
@@ -245,9 +310,12 @@ def _route_fault(model, fault: str):
 
 
 def _fake_quant(fmt: str):
+    def quant(weight: torch.Tensor) -> torch.Tensor:
+        return dequantize_per_tensor(quantize_per_tensor(weight, format=fmt), dtype=weight.dtype)
+
     def apply(fn, args, kwargs, visit):
-        x, weight = args
-        q = dequantize_per_tensor(quantize_per_tensor(weight, format=fmt), dtype=weight.dtype)
+        x, weight = args  # v2/v3 linear.q_group: a list of weights, each quantized
+        q = [quant(w) for w in weight] if isinstance(weight, list) else quant(weight)
         return fn(x, q, **kwargs)
 
     return apply
@@ -265,6 +333,56 @@ def _omit_softcap(fn, args, kwargs, visit):
     return det_linear(hidden, unembed[:valid], out_dtype=torch.float32)
 
 
+def _lm_head_fused(model, fault: str):
+    """INK-53 on the v2/v3 LM head sites.
+
+    ``lm_head`` runs ``det_linear(hidden, unembed[:valid], fp32)`` (v2, and v3
+    sampling logits) or v3's fused ``lm_head_logprob_tc``. v2's softcap sits
+    inside ``softcap_selected_logprob`` with no site: ``omit_softcap`` swaps
+    that function for the uncapped ``selected_logprob`` while the probe runs.
+    """
+    from rl_engine.models.inkling2.strict.ops import det_linear, selected_logprob
+
+    unembed, valid = model.weights.unembed, model.config.valid_vocab
+
+    def apply(fn, args, kwargs, visit):
+        if fn is det_linear:
+            hidden = args[0]
+            if fault == "include_padding":
+                return fn(hidden, unembed, *args[2:], **kwargs)
+            return fn(*args, **kwargs)  # omit_softcap: the softcap is applied later
+        hidden, weight, targets = args  # v3 lm_head_logprob_tc
+        if fault == "include_padding":
+            return fn(*args, **{**kwargs, "valid_vocab_size": weight.shape[0]})
+        raw = det_linear(hidden, weight[:valid], out_dtype=torch.float32)
+        return selected_logprob(raw, targets)
+
+    def patch(mutation):
+        import rl_engine.models.inkling2.lm_head_logprob as lm
+
+        def uncapped(raw, targets, *, validate=True):
+            mutation.hits["softcap_selected_logprob"] = (
+                mutation.hits.get("softcap_selected_logprob", 0) + 1
+            )
+            return selected_logprob(raw, targets)
+
+        if fault != "omit_softcap":
+            return contextlib.nullcontext()
+        return _patched(lm, "softcap_selected_logprob", uncapped)
+
+    return apply, patch
+
+
+@contextlib.contextmanager
+def _patched(module, name: str, value):
+    old = getattr(module, name)
+    setattr(module, name, value)
+    try:
+        yield
+    finally:
+        setattr(module, name, old)
+
+
 def _wrong_owner(model, physical: int):
     def apply(fn, args, kwargs, visit):
         ctx, v, *rest = args
@@ -273,11 +391,25 @@ def _wrong_owner(model, physical: int):
     return apply
 
 
+def _lm_head_mutation(model, fault: str, fused: bool, v1_apply: Apply) -> ProbeMutation:
+    if not fused:
+        return ProbeMutation([SiteFault("lm_head", None, v1_apply)])
+    apply, patch = _lm_head_fused(model, fault)
+    return ProbeMutation([SiteFault("lm_head", None, apply)], patch=patch)
+
+
 def probe_catalog(model) -> list[ModelProbe]:
-    """Every INK-44..53 probe of ``overlay.PROBES`` as one or more model mutations."""
+    """Every INK-44..53 probe of ``overlay.PROBES`` as one or more model mutations.
+
+    Sites follow the arithmetic in force (``RL_KERNEL_INKLING2_ARITH``); build
+    and run the catalog under the same version.
+    """
+    from rl_engine.models.inkling2.strict.arith import arith_version
+
     cfg = model.config
+    arith = arith_version()
+    fused, v3 = arith != "v1", arith == "v3"
     L, G = _visits(LOCAL_TARGET), _visits(GLOBAL_TARGET)
-    history, conv = _conv_leak(model)
     p: list[ModelProbe] = []
 
     def add(task, row, name, fault, expected, mode, targets, build, note=""):
@@ -314,7 +446,9 @@ def probe_catalog(model) -> list[ModelProbe]:
             "diagnostic",
             "full",
             (LOCAL_TARGET,),
-            lambda m, s=stream: ProbeMutation([SiteFault(f"message_controller.{s}", L, _bypass)]),
+            lambda m, s=stream: ProbeMutation(
+                [SiteFault(f"message_controller.{s}", L, _bypass_v3 if v3 else _bypass)]
+            ),
         )
     add(
         "INK-45",
@@ -324,7 +458,7 @@ def probe_catalog(model) -> list[ModelProbe]:
         "diagnostic",
         "full",
         (LOCAL_TARGET,),
-        lambda m: ProbeMutation([_message_misroute(m, L)]),
+        lambda m: ProbeMutation([_message_misroute(m, L, fused)]),
     )
     add(
         "INK-46",
@@ -383,7 +517,12 @@ def probe_catalog(model) -> list[ModelProbe]:
             "diagnostic",
             "full",
             (LOCAL_TARGET,),
-            lambda m, f=fault: ProbeMutation([SiteFault("attn_res.input.*", L, _attn_res(f))]),
+            lambda m, f=fault: ProbeMutation(
+                [
+                    SiteFault("attn_res.input.*", L, _attn_res(f)),  # v1, v2 single reads
+                    SiteFault("attn_res.input", L, _attn_res(f)),  # v2/v3 multi-query reads
+                ]
+            ),
         )
     add(
         "INK-49",
@@ -443,7 +582,15 @@ def probe_catalog(model) -> list[ModelProbe]:
         "diagnostic",
         "full",
         (LOCAL_TARGET,),
-        lambda m: ProbeMutation([SiteFault("sink_gate", L, _no_sink)]),
+        lambda m: ProbeMutation(
+            [
+                (
+                    SiteFault("attention", L, _no_sink_fused)
+                    if fused
+                    else SiteFault("sink_gate", L, _no_sink)
+                )
+            ]
+        ),
     )
     add(
         "INK-50",
@@ -453,9 +600,7 @@ def probe_catalog(model) -> list[ModelProbe]:
         "diagnostic",
         "full",
         (LOCAL_TARGET,),
-        lambda m: ProbeMutation(
-            [SiteFault("conv_history.*", L, history), SiteFault("short_conv.*", L, conv)]
-        ),
+        lambda m: ProbeMutation(_conv_leak(m, fused)),
         "needs >= 2 packed documents",
     )
     add(
@@ -466,7 +611,7 @@ def probe_catalog(model) -> list[ModelProbe]:
         "diagnostic",
         "full",
         (LOCAL_TARGET,),
-        lambda m: ProbeMutation([SiteFault("short_conv.k", L, _reverse_taps)]),
+        lambda m: ProbeMutation([SiteFault("short_conv.k", L, _reverse_taps(fused))]),
     )
     for fault in ("bias_in_weights", "reverse_tie_break", "wrong_scale"):
         add(
@@ -504,7 +649,7 @@ def probe_catalog(model) -> list[ModelProbe]:
         "diagnostic",
         "full",
         (),
-        lambda m: ProbeMutation([SiteFault("lm_head", None, _include_padding)]),
+        lambda m: _lm_head_mutation(m, "include_padding", fused, _include_padding),
     )
     add(
         "INK-53",
@@ -514,7 +659,7 @@ def probe_catalog(model) -> list[ModelProbe]:
         "diagnostic",
         "full",
         (),
-        lambda m: ProbeMutation([SiteFault("lm_head", None, _omit_softcap)]),
+        lambda m: _lm_head_mutation(m, "omit_softcap", fused, _omit_softcap),
     )
     add(
         "INK-53",
@@ -618,7 +763,8 @@ def run_full_probe(model, probe: ModelProbe, data: ProbeInput, reference) -> dic
     ref_out, ref_rec = reference
     assert probe.build is not None
     mutation = probe.build(model)
-    out, rec = run_full(model, data, mutation)
+    with mutation.context():
+        out, rec = run_full(model, data, mutation)
     row = _row(probe)
     row["fault_hits"] = dict(getattr(mutation, "hits", {}))
     row["logical_visits"] = out.evidence["logical_visits"]
@@ -749,11 +895,18 @@ def run_gradient_order_probe(model, probe: ModelProbe, data: ProbeInput) -> dict
     shared = lw.wq.detach().clone().requires_grad_(True)
     mask = data.targets != -100
 
+    from rl_engine.models.inkling2.strict.arith import arith_version
+
+    fused = arith_version() != "v1"
+
     def run(weights: dict[int, torch.Tensor]) -> torch.Tensor:
         def swap(fn, args, kwargs, visit):
+            if fused:  # linear.q_group(x, [wq, wr, gate, sink])
+                return fn(args[0], [weights[visit], *args[1][1:]], **kwargs)
             return fn(args[0], weights[visit], **kwargs)
 
-        mutation = ProbeMutation([SiteFault("linear.wq", frozenset(visits), swap)])
+        site = "linear.q_group" if fused else "linear.wq"
+        mutation = ProbeMutation([SiteFault(site, frozenset(visits), swap)])
         with torch.enable_grad():
             out = model.forward_full(
                 data.tokens, data.positions, targets=data.targets, mutation=mutation

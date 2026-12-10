@@ -16,18 +16,18 @@ def model():
     )
 
     cfg = StrictInkling2Config(
-        hidden=64,
+        hidden=256,
         vocab_size=512,
         valid_vocab=500,
         n_heads=4,
         n_kv_heads=2,
-        head_dim=16,
-        d_rel=4,
-        rel_extent=24,
+        head_dim=128,  # real head geometry: the ARITH v2 / v3 Triton kernels pin it
+        d_rel=16,
+        rel_extent=1024,
         sliding_window=40,
         num_experts=16,
-        moe_hidden=32,
-        gate_rank=8,
+        moe_hidden=128,
+        gate_rank=64,
     )
     return StrictInkling2Model(random_weights(cfg, device="cuda", seed=3))
 
@@ -140,3 +140,54 @@ def test_recompute_order_and_bitwise_backward(model):
     assert res["logprob_ckpt_vs_plain_mismatches"] == 0
     assert res["input_grad_ckpt_vs_plain_mismatches"] == 0
     assert res["input_grad_plain_vs_plain_mismatches"] == 0
+
+
+def test_every_site_fault_fires_under_the_active_arith(model, data, reference):
+    # v2 / v3 fuse v1 sites; a fault on a site the arm never calls would be a silent no-op.
+    from rl_engine.validation.ablation.inkling2.model_probes import probe_catalog, run_full_probe
+
+    for probe in probe_catalog(model):
+        if probe.mode != "full" or not probe.build(model).faults:
+            continue
+        row = run_full_probe(model, probe, data, reference)
+        assert row["fault_hits"], probe.probe_id
+        if row["status"] == "measured" and probe.fault not in _NO_VISIT_CHANGE_REQUIRED:
+            assert row["boundaries"]["first_drift"] is not None, probe.probe_id
+
+
+# Faults that may legitimately leave every visit boundary unchanged on a tiny input:
+# order-only rewrites (same math, rounding decides), tau = 1 below 8192 tokens, and
+# the LM-head rows (they act after the last visit).
+_NO_VISIT_CHANGE_REQUIRED = (
+    "reverse_tie_break",
+    "reverse_sources",
+    "no_log_scaling",
+    "include_padding",
+    "omit_softcap",
+)
+
+
+@pytest.mark.parametrize("fault", ["misroute_attn_from_k", "no_attention_sink"])
+def test_fused_site_probes_drift_at_their_visit(model, data, reference, fault):
+    from rl_engine.validation.ablation.inkling2.model_probes import run_full_probe
+
+    row = run_full_probe(model, _probe(model, fault), data, reference)
+    assert row["boundaries"]["first_drift_visit"] == 19
+    assert row["logprob"]["mismatches"] > 0
+
+
+@pytest.mark.parametrize("fault", ["include_padding", "omit_softcap"])
+def test_lm_head_probes_change_only_the_logprob(model, data, reference, fault):
+    from rl_engine.validation.ablation.inkling2.model_probes import run_full_probe
+
+    row = run_full_probe(model, _probe(model, fault), data, reference)
+    assert row["fault_hits"] and row["boundaries"]["first_drift"] is None
+    assert row["logprob"]["mismatches"] > 0
+
+
+def test_gradient_order_probe_gets_one_wq_gradient_per_visit(model, data):
+    from rl_engine.validation.ablation.inkling2.model_probes import run_gradient_order_probe
+
+    row = run_gradient_order_probe(model, _probe(model, "fold_0_2_1"), data)
+    assert row["status"] == "measured" and row["logprob_split_vs_shared_mismatches"] == 0
+    assert len(row["grad_norms"]) == 3 and all(n > 0 for n in row["grad_norms"])

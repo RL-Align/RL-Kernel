@@ -53,18 +53,18 @@ def _tiny_model():
     from rl_engine.models.inkling2.strict import StrictInkling2Config
 
     cfg = StrictInkling2Config(
-        hidden=64,
+        hidden=256,
         vocab_size=512,
         valid_vocab=500,
         n_heads=4,
         n_kv_heads=2,
-        head_dim=16,
-        d_rel=4,
-        rel_extent=24,
+        head_dim=128,  # real head geometry: the ARITH v2 / v3 Triton kernels pin it
+        d_rel=16,
+        rel_extent=1024,
         sliding_window=40,
         num_experts=16,
-        moe_hidden=32,
-        gate_rank=8,
+        moe_hidden=128,
+        gate_rank=64,
     )
     return StrictInkling2Model(random_weights(cfg, device="cuda", seed=3))
 
