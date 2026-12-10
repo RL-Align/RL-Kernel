@@ -342,7 +342,10 @@ class TestCandidateRoPELayouts:
         sin = torch.empty(4, QWEN3_HEAD_DIM // 2, device="cuda", dtype=torch.float32)
         out = _C.rope_apply_sm90(x, cos, sin, 1.0)
         assert out.shape == (0, QWEN3_HEAD_DIM)
-        torch.cuda.synchronize()  # raises if a bad launch left a pending error
+        # A zero-grid launch fails synchronously and only latches the last error;
+        # cudaDeviceSynchronize does not surface it, so run a checked ATen kernel
+        # afterwards to force any pending launch error to raise.
+        torch.ones(1, device="cuda").add_(1).item()
 
 
 # ---------------------------------------------------------------------------
