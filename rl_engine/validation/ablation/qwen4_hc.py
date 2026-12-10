@@ -84,8 +84,8 @@ def first_drift(
         got = actual[name]
         if got.shape != expected.shape or got.dtype != expected.dtype:
             raise ValueError(f"shape or dtype differs for {name}")
-        expected_bits = expected.contiguous().reshape(-1).view(torch.uint8)
-        actual_bits = got.contiguous().reshape(-1).view(torch.uint8)
+        expected_bits = expected.detach().contiguous().reshape(-1).view(torch.uint8)
+        actual_bits = got.detach().contiguous().reshape(-1).view(torch.uint8)
         changed = (expected_bits != actual_bits).reshape(expected.numel(), expected.element_size())
         count = int(changed.any(dim=1).sum().item())
         if count:

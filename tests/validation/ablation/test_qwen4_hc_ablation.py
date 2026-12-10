@@ -56,6 +56,8 @@ def test_bitwise_comparison_detects_signed_zero_and_supports_empty():
         "tensor": "x",
         "bit_mismatched_elements": 2,
     }
+    tracked = torch.ones(2, dtype=torch.bfloat16, requires_grad=True)
+    assert first_drift({"x": tracked}, {"x": tracked.clone()}) is None
 
 
 @pytest.mark.parametrize("rows", [3, 6])

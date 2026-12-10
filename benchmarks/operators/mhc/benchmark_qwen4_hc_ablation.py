@@ -94,7 +94,7 @@ def _load_optional_qw4_13(parser, *, required: bool):
         from rl_engine.ops.mhc.qwen4_hc import qwen4_hc_lowrank_mix, qwen4_hc_write_back
 
         return linear_cuda, qwen4_hc_lowrank_mix, qwen4_hc_write_back
-    except ModuleNotFoundError as exc:
+    except (ImportError, OSError) as exc:
         if required:
             parser.error(f"QW4-13 CUDA HC operators unavailable ({exc})")
         return None, None, None
@@ -127,12 +127,12 @@ def main():
     if args.combine_norm:
         try:
             from rl_engine.backends.cuda.norm.qwen4_hc import hc_combine_norm_cuda as backend
-        except ModuleNotFoundError as exc:
+        except (ImportError, OSError) as exc:
             parser.error(f"QW4-12 hc_combine_norm_cuda unavailable ({exc})")
     if args.vllm:
         try:
             from vllm.models.qwen4_exp.nvidia.ops import hc as vllm
-        except ModuleNotFoundError as exc:
+        except (ImportError, OSError) as exc:
             parser.error(f"vLLM Qwen4 HC operators unavailable ({exc})")
 
     def rand(shape, scale=1.0):
@@ -245,8 +245,14 @@ def main():
             row = {
                 "tokens": tokens,
                 "first_drift": drift,
-                "vllm_shared_gemm_first_drift": vllm_shared_gemm_drift,
-                "vllm_cublas_first_drift": vllm_cublas_drift,
+                "vllm_shared_gemm_first_drift": {
+                    "measured": has_qw4_13 and vllm is not None,
+                    "drift": vllm_shared_gemm_drift,
+                },
+                "vllm_cublas_first_drift": {
+                    "measured": vllm is not None,
+                    "drift": vllm_cublas_drift,
+                },
                 "early_write_back_rounding": first_drift(
                     {"residual": strict_wb},
                     {"residual": write_back_trace(x, block, injection, round_product=True)},
