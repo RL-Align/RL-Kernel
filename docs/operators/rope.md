@@ -29,11 +29,12 @@ rope = NativeRoPEOp()
 | --- | --- | --- | --- |
 | PyTorch native | `NativeRoPEOp` | None | Reference baseline for Qwen3-style RoPE. |
 | Ascend C | `RoPEAscendOp` | `_C_npu.rope_apply_ascend` | FP16/BF16/FP32, FP32 rotation math, autograd through the inverse rotation. |
-| CUDA SM90 | `RoPESM90Op` | `_C.rope_apply_sm90` | Hopper build only. |
+| CUDA (SM90/SM100/SM120) | `RoPESM90Op` (alias `RoPESM120Op`) | `_C.rope_apply_sm90` | Plain rotate-half kernel, built for any CUDA arch. Hopper and Blackwell (SM100/SM120, incl. RTX 5090). |
 | Triton | `TritonRoPEOp` | JIT kernel | CUDA/ROCm candidate. |
 
-`kernel_registry.get_op("rope")` prefers `RoPEAscendOp` on NPU, the SM90/Triton
-candidates on CUDA, and the PyTorch implementation as the portable fallback.
+`kernel_registry.get_op("rope")` prefers `RoPEAscendOp` on NPU, the CUDA
+(SM90/SM100/SM120) candidate then Triton on CUDA, and the PyTorch implementation
+as the portable fallback.
 
 ## Tensor Contract
 

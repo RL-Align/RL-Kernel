@@ -435,6 +435,29 @@ def get_extensions():
                 if "-DRL_KERNEL_ENABLE_SM90" not in cxx_flags:
                     cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
 
+            # RoPE rotate-half is a plain elementwise kernel (no WGMMA/TMA). The
+            # SM90 build above already adds it via sm90_srcs. On Blackwell
+            # (SM100/SM120) builds compile it too so the CUDA RoPE backend is
+            # selectable instead of silently falling back to Triton/PyTorch.
+            # Gate on the same capability set the wrapper supports
+            # (SM90/SM100/SM120): Ampere/Ada (major 8) must NOT register the
+            # wrapper, otherwise RoPESM90Op() would succeed and then reject the
+            # device at forward time, breaking the previous Triton fallback.
+            rope_src = "csrc/cuda/rope/rope_sm90.cu"
+            if (
+                os.path.exists(rope_src)
+                and cc_major in (9, 10, 12)
+                and rope_src not in cuda_sources
+            ):
+                cuda_sources.append(rope_src)
+            # Register the rope pybind only when the source is actually compiled.
+            # csrc/bindings/ops.cpp guards it with KERNEL_ALIGN_WITH_ROPE; a
+            # CUDA-wide guard would take the address of rope_apply_sm90 on builds
+            # where the source is omitted (Ampere/Ada), leaving an unresolved
+            # symbol that makes the whole rl_engine._C import fail.
+            if rope_src in cuda_sources and "-DKERNEL_ALIGN_WITH_ROPE" not in cxx_flags:
+                cxx_flags.append("-DKERNEL_ALIGN_WITH_ROPE")
+
         if is_rocm:
             nvcc_flags = _filter_rocm_incompatible_nvcc_flags(nvcc_flags)
 
