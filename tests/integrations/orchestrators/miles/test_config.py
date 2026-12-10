@@ -233,6 +233,16 @@ def test_empty_readback_directory_is_normalized_to_a_disable(readback_dir):
     assert config.readback_disabled is True
 
 
+def test_disabled_readback_cannot_also_name_a_directory():
+    with pytest.raises(ValueError, match="cannot be combined with a readback_dir"):
+        MilesConfig(
+            enabled=True,
+            plan=IntegrationPlan.from_case_ids(),
+            readback_dir="/tmp/rb",
+            readback_disabled=True,
+        )
+
+
 def test_resolve_disabled_ignores_invalid_case(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_MILES_INTEGRATION", "0")
     monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "invalid")

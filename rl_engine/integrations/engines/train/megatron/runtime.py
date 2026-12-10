@@ -18,7 +18,6 @@ import torch
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
-from rl_engine.integrations.common.runtime import _readback_disabled, _resolve_readback_dir
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
@@ -1093,21 +1092,29 @@ def install_megatron_integration(
 ) -> MegatronIntegration:
     """Install Attention, dense FFN and structural Logp routes in one actor."""
 
-    resolved_readback_dir = _resolve_readback_dir(readback_dir)
     existing = get_active_integration("megatron")
     if existing is not None:
         if not isinstance(existing, MegatronIntegration):
             raise RuntimeError("active Megatron integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("Megatron integration is already installed with another plan")
-        if (
-            existing._readback_dir != resolved_readback_dir
-            or existing._readback_disabled != _readback_disabled(readback_dir)
-        ):
+        if not existing.matches_readback(readback_dir):
             raise RuntimeError(
                 "Megatron integration is already installed with another readback directory"
             )
         return existing
+
+    resolved_attention = _unique_classes(
+        _discover_attention_classes() if attention_classes is None else attention_classes
+    )
+    resolved_ffn = _unique_classes(_discover_ffn_classes() if ffn_classes is None else ffn_classes)
+    if (
+        plan.implementation_for("attention", "training") is Implementation.RL_KERNEL
+        and not resolved_attention
+    ):
+        raise RuntimeError("R/R Megatron Attention selected but no supported class was found")
+    if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL and not resolved_ffn:
+        raise RuntimeError("R/R Megatron FFN selected but no supported class was found")
 
     rl_kernel_operators: dict[str, Any] = {}
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
@@ -1124,47 +1131,39 @@ def install_megatron_integration(
         rl_kernel_operators=rl_kernel_operators,
         readback_dir=readback_dir,
     )
-    resolved_attention = _unique_classes(
-        _discover_attention_classes() if attention_classes is None else attention_classes
-    )
-    resolved_ffn = _unique_classes(_discover_ffn_classes() if ffn_classes is None else ffn_classes)
-    if (
-        plan.implementation_for("attention", "training") is Implementation.RL_KERNEL
-        and not resolved_attention
-    ):
-        raise RuntimeError("R/R Megatron Attention selected but no supported class was found")
-    if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL and not resolved_ffn:
-        raise RuntimeError("R/R Megatron FFN selected but no supported class was found")
-
+    try:
+        _patch_layer_alignment_diagnostics()
+        if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+            _patch_strict_logp_output_layer()
+        if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
+            _patch_strict_rocm_rope()
+            _patch_strict_attention_projections()
+            if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
+                _patch_strict_te_rms_norm()
+        for cls in resolved_attention:
+            _patch_forward(cls, integration=integration, module="attention")
+        if resolved_attention:
+            integration.record_installed_hook(
+                "attention",
+                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
+            )
+        for cls in resolved_ffn:
+            _patch_forward(cls, integration=integration, module="ffn")
+        if resolved_ffn:
+            integration.record_installed_hook(
+                "ffn",
+                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
+            )
+        if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+            integration.record_installed_hook(
+                "logp",
+                "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
+                "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
+            )
+    except BaseException:
+        integration.release_readback()
+        raise
     set_active_integration("megatron", integration)
-    _patch_layer_alignment_diagnostics()
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        _patch_strict_logp_output_layer()
-    if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-        _patch_strict_rocm_rope()
-        _patch_strict_attention_projections()
-        if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
-            _patch_strict_te_rms_norm()
-    for cls in resolved_attention:
-        _patch_forward(cls, integration=integration, module="attention")
-    if resolved_attention:
-        integration.record_installed_hook(
-            "attention",
-            ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
-        )
-    for cls in resolved_ffn:
-        _patch_forward(cls, integration=integration, module="ffn")
-    if resolved_ffn:
-        integration.record_installed_hook(
-            "ffn",
-            ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
-        )
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        integration.record_installed_hook(
-            "logp",
-            "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
-            "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
-        )
     return integration
 
 

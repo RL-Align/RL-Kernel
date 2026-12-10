@@ -44,6 +44,13 @@ CUSTOM_MEGATRON_INIT_PATH = (
     "rl_engine.integrations.orchestrators.miles.install.custom_megatron_init"
 )
 
+_INSTALLATION_ENVIRONMENT_KEYS = (
+    "RL_KERNEL_ATTENTION_CASE",
+    "RL_KERNEL_FFN_CASE",
+    "RL_KERNEL_LOGP_CASE",
+    "RL_KERNEL_READBACK_DIR",
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -68,23 +75,19 @@ def _sync_installation_environment(config: MilesConfig) -> str | None:
     return config.readback_dir
 
 
-def _restore_environment(before: dict[str, str]) -> None:
-    for name, value in before.items():
-        if os.environ.get(name) != value:
-            os.environ[name] = value
-    for name in [name for name in os.environ if name not in before]:
-        del os.environ[name]
-
-
 @contextmanager
 def _installation_environment(config: MilesConfig) -> Iterator[str | None]:
-    """Sync the environment for one install and roll it back when the install fails."""
+    """Sync the plan variables for one install and roll only those back on failure."""
 
-    before = dict(os.environ)
+    before = {name: os.environ.get(name) for name in _INSTALLATION_ENVIRONMENT_KEYS}
     try:
         yield _sync_installation_environment(config)
     except BaseException:
-        _restore_environment(before)
+        for name, value in before.items():
+            if value is None:
+                os.environ.pop(name, None)
+            elif os.environ.get(name) != value:
+                os.environ[name] = value
         raise
 
 
@@ -96,6 +99,14 @@ def _ensure_no_active_megatron_integration() -> None:
         )
 
 
+def _log_installation(config: MilesConfig, readback_dir: str | None) -> None:
+    logger.info(
+        "miles integration installed: plan=%s readback_dir=%s",
+        {module: case.case_id for module, case in config.plan.cases.items()},
+        readback_dir,
+    )
+
+
 def custom_megatron_init(args: Any = None) -> Any:
     """Install in this Megatron worker when the callback config or environment enables it."""
 
@@ -105,7 +116,9 @@ def custom_megatron_init(args: Any = None) -> Any:
         logger.info("miles integration disabled; Megatron worker stays native")
         return None
     with _installation_environment(config) as readback_dir:
-        return initialize_from_environment(args, plan=config.plan, readback_dir=readback_dir)
+        integration = initialize_from_environment(args, plan=config.plan, readback_dir=readback_dir)
+    _log_installation(config, readback_dir)
+    return integration
 
 
 setattr(custom_megatron_init, "add_arguments", callback_arguments)
@@ -129,11 +142,7 @@ def install_from_config(
             ffn_classes=ffn_classes,
             readback_dir=readback_dir,
         )
-    logger.info(
-        "miles integration installed: plan=%s readback_dir=%s",
-        {module: case.case_id for module, case in config.plan.cases.items()},
-        readback_dir,
-    )
+    _log_installation(config, readback_dir)
     return integration
 
 

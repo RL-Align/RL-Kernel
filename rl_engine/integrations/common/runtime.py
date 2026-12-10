@@ -74,8 +74,10 @@ class FrameworkOperatorIntegration:
         self._reported_routes: set[str] = set()
         self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
         self._lock = Lock()
+        self._atexit_registered = False
         if self._readback_dir:
             atexit.register(self._persist_readback)
+            self._atexit_registered = True
 
     def install_operator(self, module: str, operator: Callable[..., Any]) -> None:
         normalized = module.strip().lower()
@@ -197,7 +199,6 @@ class FrameworkOperatorIntegration:
         actual_backend = _actual_backend(provenance) or backend_id
         fallback = _contains_fallback(provenance)
         should_report = False
-        route_changed = False
         route_fingerprint = (
             implementation.value,
             backend_id,
@@ -222,11 +223,10 @@ class FrameworkOperatorIntegration:
             if normalized not in self._reported_routes:
                 self._reported_routes.add(normalized)
                 should_report = _route_report_enabled()
-            if self._persisted_route_fingerprints.get(normalized) != route_fingerprint:
+            route_changed = self._persisted_route_fingerprints.get(normalized) != route_fingerprint
+        if route_changed and self._persist_readback():
+            with self._lock:
                 self._persisted_route_fingerprints[normalized] = route_fingerprint
-                route_changed = True
-        if route_changed:
-            self._persist_readback()
         if should_report:
             print(
                 "[RL-Kernel][route] "
@@ -294,6 +294,21 @@ class FrameworkOperatorIntegration:
                 + "; ".join(failures)
             )
 
+    def matches_readback(self, readback_dir: str | None) -> bool:
+        """Whether this integration persists to the directory ``readback_dir`` requests."""
+
+        return (self._effective_readback_dir(), self._readback_disabled) == (
+            _resolve_readback_dir(readback_dir),
+            _readback_disabled(readback_dir),
+        )
+
+    def release_readback(self) -> None:
+        """Drop the exit hook so a discarded integration never writes its readback at exit."""
+
+        if self._atexit_registered:
+            atexit.unregister(self._persist_readback)
+            self._atexit_registered = False
+
     def _effective_readback_dir(self) -> str | None:
         if self._readback_disabled:
             return None
@@ -301,10 +316,17 @@ class FrameworkOperatorIntegration:
             return self._readback_dir
         return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
 
-    def _persist_readback(self) -> None:
+    def _persist_readback(self) -> bool:
+        """Persist the readback file; return ``False`` when no directory is configured."""
+
         directory = self._effective_readback_dir()
         if not directory:
-            return
+            return False
+        if not self._atexit_registered:
+            with self._lock:
+                if not self._atexit_registered:
+                    atexit.register(self._persist_readback)
+                    self._atexit_registered = True
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
@@ -314,6 +336,7 @@ class FrameworkOperatorIntegration:
             encoding="utf-8",
         )
         temporary.replace(path)
+        return True
 
 
 def _contains_triton(value: Any) -> bool:

@@ -2,7 +2,10 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import argparse
+import atexit
 import importlib
+import json
+import logging
 import os
 import types
 
@@ -154,11 +157,11 @@ def test_reinstall_different_plan_raises():
 @pytest.mark.parametrize(
     ("first", "second"),
     [
-        ((None, False), ("path", False)),
         (("path", False), (None, True)),
         ((None, True), (None, False)),
+        ((None, True), ("path", False)),
     ],
-    ids=["inherit-then-path", "path-then-disabled", "disabled-then-inherit"],
+    ids=["path-then-disabled", "disabled-then-inherit", "disabled-then-path"],
 )
 def test_reinstall_same_plan_with_different_readback_raises(tmp_path, first, second):
     def config(mode):
@@ -173,6 +176,38 @@ def test_reinstall_same_plan_with_different_readback_raises(tmp_path, first, sec
 
     with pytest.raises(RuntimeError, match="another readback directory"):
         install_from_config(config(second), attention_classes=[], ffn_classes=[])
+
+
+def test_reinstall_after_exporting_the_readback_directory_is_idempotent(tmp_path):
+    first = install_from_config(_enabled_config(_NATIVE_PLAN), attention_classes=[], ffn_classes=[])
+    second = install_from_config(
+        _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path)),
+        attention_classes=[],
+        ffn_classes=[],
+    )
+
+    assert first is second
+    assert first.matches_readback(str(tmp_path))
+
+
+def test_inherited_reinstall_fails_closed_when_the_environment_moves(monkeypatch, tmp_path):
+    first, second = str(tmp_path / "first"), str(tmp_path / "second")
+    integration = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=first
+    )
+
+    assert integration.matches_readback(first)
+    with pytest.raises(RuntimeError, match="another readback directory"):
+        install_megatron_integration(
+            _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=second
+        )
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", second)
+    with pytest.raises(RuntimeError, match="another readback directory"):
+        install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", first)
+    reinstall = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    assert reinstall is integration
+    integration.release_readback()
 
 
 def test_disabled_config_conflicts_with_active_integration():
@@ -210,6 +245,20 @@ def test_custom_megatron_init_enabled_installs(monkeypatch):
     assert get_active_integration("megatron") is integration
 
 
+def test_custom_megatron_init_logs_the_installed_plan(monkeypatch, caplog):
+    monkeypatch.setenv("RL_KERNEL_MILES_INTEGRATION", "1")
+    monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: ())
+    monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: ())
+
+    with caplog.at_level(logging.INFO):
+        custom_megatron_init(None)
+
+    assert (
+        "miles integration installed: plan={'attention': 'P/P', 'ffn': 'P/P', 'logp': 'P/P'} "
+        "readback_dir=None"
+    ) in caplog.text
+
+
 def test_rl_kernel_logprob_records_hook_and_readback_file(monkeypatch, tmp_path):
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
     plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="R/P")
@@ -241,8 +290,8 @@ def test_callback_empty_readback_does_not_fall_back_to_environment(monkeypatch, 
     integration = custom_megatron_init(args)
 
     assert integration is not None
-    assert integration._readback_dir is None
-    assert integration._readback_disabled is True
+    assert integration.matches_readback("")
+    assert not integration.matches_readback(None)
     assert "RL_KERNEL_READBACK_DIR" not in os.environ
     assert list(env_readback.iterdir()) == []
 
@@ -255,8 +304,8 @@ def test_explicit_empty_readback_is_disabled_and_idempotent(monkeypatch, tmp_pat
         _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=""
     )
 
-    assert integration._readback_dir is None
-    assert integration._readback_disabled is True
+    assert integration.matches_readback("")
+    assert not integration.matches_readback(None)
     integration._persist_readback()
     reinstall = install_megatron_integration(
         _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=""
@@ -264,17 +313,29 @@ def test_explicit_empty_readback_is_disabled_and_idempotent(monkeypatch, tmp_pat
 
     assert reinstall is integration
     assert not env_readback.exists()
+    with pytest.raises(RuntimeError, match="another readback directory"):
+        install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
 
 
-def test_inherited_readback_follows_a_late_environment(monkeypatch, tmp_path):
+def test_inherited_readback_persists_once_the_environment_is_exported(monkeypatch, tmp_path):
+    registrations = []
+    monkeypatch.setattr(atexit, "register", lambda callback, *_: registrations.append(callback))
     integration = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
 
-    assert integration._readback_dir is None
-    assert integration._readback_disabled is False
+    assert integration.matches_readback(None)
+    integration.attention(lambda payload: payload, "x")
+    assert registrations == []
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
     integration.attention(lambda payload: payload, "x")
 
-    assert [path.name for path in tmp_path.iterdir()] == [f"megatron-training-{os.getpid()}.json"]
+    [readback] = tmp_path.iterdir()
+    payload = json.loads(readback.read_text(encoding="utf-8"))
+    assert payload["operators"]["attention"]["call_count"] == 2
+    assert registrations == [integration._persist_readback]
+    integration.ffn(lambda payload: payload, "x")
+    assert registrations == [integration._persist_readback]
+    reinstall = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    assert reinstall is integration
 
 
 def test_disabled_readback_ignores_a_late_environment(monkeypatch, tmp_path):
@@ -287,6 +348,46 @@ def test_disabled_readback_ignores_a_late_environment(monkeypatch, tmp_path):
     integration._persist_readback()
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_failed_hook_install_leaves_nothing_active_or_registered(monkeypatch, tmp_path):
+    class NativeAttention(torch.nn.Module):
+        def forward(self, hidden):
+            return hidden
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    registered, unregistered = [], []
+    monkeypatch.setattr(atexit, "register", lambda callback, *_: registered.append(callback))
+    monkeypatch.setattr(atexit, "unregister", lambda callback, *_: unregistered.append(callback))
+    patch_forward = megatron_runtime._patch_forward
+    attempts = []
+
+    def fail_once(cls, *, integration, module):
+        attempts.append(cls)
+        if len(attempts) == 1:
+            raise RuntimeError("hook installation failed")
+        patch_forward(cls, integration=integration, module=module)
+
+    monkeypatch.setattr(megatron_runtime, "_patch_forward", fail_once)
+
+    with pytest.raises(RuntimeError, match="hook installation failed"):
+        install_megatron_integration(
+            _NATIVE_PLAN, attention_classes=[NativeAttention], ffn_classes=[]
+        )
+
+    assert get_active_integration("megatron") is None
+    assert len(registered) == 1
+    assert unregistered == registered
+
+    integration = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[NativeAttention], ffn_classes=[]
+    )
+
+    assert get_active_integration("megatron") is integration
+    assert "attention" in integration.readback()["installed_hooks"]
+    value = torch.zeros(2)
+    assert torch.equal(NativeAttention()(value), value)
+    assert integration.readback()["operators"]["attention"]["call_count"] == 1
 
 
 def test_callback_only_install_syncs_plan_environment_and_readback(monkeypatch, tmp_path):
@@ -349,6 +450,35 @@ def test_failed_config_install_restores_the_environment(monkeypatch, tmp_path, p
         previous,
         lambda: install_from_config(config, attention_classes=[], ffn_classes=[]),
     )
+
+
+def test_failed_install_rolls_back_only_the_synced_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    monkeypatch.setenv("UNRELATED_UPDATED", "before")
+    snapshot = set(os.environ)
+    config = _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path))
+
+    def failing_install(*args, **kwargs):
+        assert set(os.environ) - snapshot == {
+            "RL_KERNEL_FFN_CASE",
+            "RL_KERNEL_LOGP_CASE",
+            "RL_KERNEL_READBACK_DIR",
+        }
+        monkeypatch.setenv("UNRELATED_ADDED", "during")
+        monkeypatch.setenv("UNRELATED_UPDATED", "during")
+        raise RuntimeError("install failed")
+
+    monkeypatch.setattr(install_module, "install_megatron_integration", failing_install)
+
+    with pytest.raises(RuntimeError, match="install failed"):
+        install_from_config(config, attention_classes=[], ffn_classes=[])
+
+    assert os.environ["RL_KERNEL_ATTENTION_CASE"] == "stale"
+    assert "RL_KERNEL_FFN_CASE" not in os.environ
+    assert "RL_KERNEL_LOGP_CASE" not in os.environ
+    assert "RL_KERNEL_READBACK_DIR" not in os.environ
+    assert os.environ["UNRELATED_ADDED"] == "during"
+    assert os.environ["UNRELATED_UPDATED"] == "during"
 
 
 @pytest.mark.skipif(_STRICT_GEMM_AVAILABLE, reason="strict GEMM extension is available")

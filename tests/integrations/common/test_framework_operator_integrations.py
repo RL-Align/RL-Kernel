@@ -68,20 +68,23 @@ def test_rl_kernel_selection_fails_closed_when_operator_is_missing():
         integration.attention(lambda value: value, "x")
 
 
+_INTEGRATION_IMPORT_PROBE = (
+    "import sys\n"
+    "import rl_engine.integrations\n"
+    "polluted = [name for name in ('megatron', 'vllm') if name in sys.modules]\n"
+    "if polluted:\n"
+    "    raise SystemExit(f'optional frameworks imported: {polluted}')\n"
+)
+
+
 def test_integration_modules_do_not_import_optional_frameworks():
     probe = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys\n"
-            "import rl_engine.integrations\n"
-            "polluted = [name for name in ('megatron', 'vllm') if name in sys.modules]\n"
-            "assert not polluted, polluted\n",
-        ],
+        [sys.executable, "-c", _INTEGRATION_IMPORT_PROBE],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
 
     assert probe.returncode == 0, probe.stderr

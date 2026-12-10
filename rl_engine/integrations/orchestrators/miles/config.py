@@ -77,6 +77,8 @@ class MilesConfig:
     readback_disabled: bool = False
 
     def __post_init__(self) -> None:
+        if self.readback_disabled and str(self.readback_dir or "").strip():
+            raise ValueError("readback_disabled cannot be combined with a readback_dir")
         if self.readback_dir is None:
             return
         directory = str(self.readback_dir).strip()
