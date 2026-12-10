@@ -1,21 +1,30 @@
 # QW4-41 CUDA QSA KV ablation
 
-RTX 5080 (SM120), WSL2, CUDA 12.8, PyTorch 2.9.1+cu128 and Triton 3.5.1. The
-native extension came from [QW4-21 at `a0e76bf0`](https://github.com/RL-Align/RL-Kernel/pull/929).
-The experiment loaded the vLLM Qwen4 writer and reader operators from
-[`4f086f58`](https://github.com/vllm-project/vllm/pull/72087).
+RTX 5080 (SM120), WSL2, CUDA 12.8, PyTorch 2.9.1+cu128 and Triton 3.5.1.
 Fixtures use 16 Q heads, 2 KV heads, head dimension 256 and 16-token cache pages.
+
+Standalone execution on this branch (uses the built-in PyTorch NVFP4 reference when
+the companion CUDA extension is not installed):
+
+```sh
+python -m pytest -q tests/validation/ablation/test_qwen4_kv_ablation.py
+python -m benchmarks.operators.attention.benchmark_qwen4_kv_ablation
+```
+
+Companion CUDA extension and vLLM comparison (`--cuda-ext` requires the native
+extension from [QW4-21 at `a0e76bf0`](https://github.com/RL-Align/RL-Kernel/pull/929);
+`--vllm` requires the vLLM Qwen4 writer and reader operators from
+[`4f086f58`](https://github.com/vllm-project/vllm/pull/72087)):
 
 ```sh
 RL_KERNEL_REQUIRE_EXT=1 python -m pip install --no-build-isolation -e .
-RL_KERNEL_REQUIRE_EXT=1 python -m pytest -q tests/validation/ablation/test_qwen4_kv_ablation.py tests/ops/quant/test_nvfp4_kv_quant.py tests/ops/quant/test_nvfp4_kv_quant_cuda.py
-python -m benchmarks.operators.attention.benchmark_qwen4_kv_ablation --vllm
+python -m benchmarks.operators.attention.benchmark_qwen4_kv_ablation --cuda-ext --vllm
 ```
 
-The benchmark uses the QW4-21 CUDA extension and, with `--vllm`, a vLLM
-checkout with the matching Qwen4 operators. The writer comparison includes
-packing and page placement in both implementations. The RL-Kernel path uses
-QW4-21 quantization followed by PyTorch scatter.
+The writer comparison includes packing and page placement in both
+implementations. The RL-Kernel path uses QW4-21 quantization followed by
+PyTorch scatter, and verifies bitwise parity against the built-in PyTorch NVFP4
+reference on adversarial edge values.
 
 ## Numerical results
 

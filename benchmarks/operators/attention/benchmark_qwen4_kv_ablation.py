@@ -12,6 +12,9 @@ from triton.testing import do_bench_cudagraph
 
 from rl_engine.validation.ablation.qwen4_kv import (
     kv_variants,
+    nvfp4_dequantize,
+    nvfp4_quantize,
+    nvfp4_roundtrip,
     packed_rows,
     read_paged_rows,
     selected_gqa,
@@ -30,6 +33,36 @@ def _median_us(variants):
         for name in names[shift:] + names[:shift]:
             samples[name].append(do_bench_cudagraph(variants[name], rep=30, return_mode="median"))
     return {name: round(1000 * median(times), 3) for name, times in samples.items()}
+
+
+def _resolve_nvfp4_ops(parser, *, require_cuda_ext: bool):
+    try:
+        from rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant import (
+            nvfp4_kv_dequantize_cuda as dequantize,
+        )
+        from rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant import (
+            nvfp4_kv_quantize_cuda as quantize,
+        )
+        from rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant import (
+            nvfp4_kv_roundtrip_cuda as roundtrip,
+        )
+
+        probe = torch.zeros((1, DIM), device="cuda", dtype=torch.bfloat16)
+        roundtrip(probe)
+        return "qw4_21_cuda", quantize, dequantize, roundtrip
+    except (ImportError, RuntimeError) as exc:
+        if require_cuda_ext:
+            parser.error(f"QW4-21 CUDA NVFP4 extension unavailable ({exc})")
+        return "pytorch_reference", nvfp4_quantize, nvfp4_dequantize, nvfp4_roundtrip
+
+
+def _edge_fixture(rand):
+    key, value = rand((5, HEADS, DIM)), rand((5, HEADS, DIM))
+    for rows in (key, value):
+        rows[0, 0, :8] = rows.new_tensor([-0.0, 0.25, -0.75, 1.25, 1.75, 2.5, 3.5, 6.0])
+        rows[1, 1, :16] = 2.0**-10
+        rows[3, 0, :16] = 4096.0
+    return key, value
 
 
 def _check_pages(write, quantize, dequantize, roundtrip, key, value):
@@ -155,21 +188,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokens", type=int, nargs="+", default=[1, 32, 1024, 8192])
     parser.add_argument(
-        "--vllm", action="store_true", help="compare with the vLLM Qwen4 page writer"
+        "--cuda-ext",
+        action="store_true",
+        help="require the QW4-21 CUDA NVFP4 extension (auto-used when built)",
+    )
+    parser.add_argument(
+        "--vllm", action="store_true", help="compare with the vLLM Qwen4 page writer and readers"
     )
     args = parser.parse_args()
     if min(args.tokens) <= 0 or torch.version.hip is not None or not torch.cuda.is_available():
         parser.error("positive token counts and an NVIDIA GPU are required")
 
-    from rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant import (
-        nvfp4_kv_dequantize_cuda as dequantize,
+    backend_name, quantize, dequantize, roundtrip = _resolve_nvfp4_ops(
+        parser, require_cuda_ext=args.cuda_ext
     )
-    from rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant import nvfp4_kv_quantize_cuda as quantize
-    from rl_engine.kernels.ops.cuda.quant.nvfp4_kv_quant import nvfp4_kv_roundtrip_cuda as roundtrip
 
     vllm_write = None
     if args.vllm:
-        from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import qsa_store_nvfp4_cache as vllm_write
+        try:
+            from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import (
+                qsa_store_nvfp4_cache as vllm_write,
+            )
+        except ModuleNotFoundError as exc:
+            parser.error(f"vLLM Qwen4 NVFP4 operators unavailable ({exc})")
 
     def rand(shape):
         return torch.randn(shape, device="cuda").bfloat16()
@@ -182,6 +223,7 @@ def main():
                 "gpu": torch.cuda.get_device_name(),
                 "pytorch": torch.__version__,
                 "triton": triton.__version__,
+                "nvfp4_backend": backend_name,
                 "trials": 3,
                 "bench_rep_ms": 30,
             }
@@ -189,13 +231,20 @@ def main():
         flush=True,
     )
     print(json.dumps(_quantization_drift(rand, roundtrip)), flush=True)
+    edge_key, edge_value = _edge_fixture(rand)
+    if backend_name == "qw4_21_cuda":
+        for rows in (edge_key, edge_value):
+            torch.testing.assert_close(
+                packed_rows(*quantize(rows)), packed_rows(*nvfp4_quantize(rows)), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                roundtrip(rows).view(torch.int16),
+                nvfp4_roundtrip(rows).view(torch.int16),
+                rtol=0,
+                atol=0,
+            )
     if vllm_write is not None:
-        key, value = rand((5, HEADS, DIM)), rand((5, HEADS, DIM))
-        for rows in (key, value):
-            rows[0, 0, :8] = rows.new_tensor([-0.0, 0.25, -0.75, 1.25, 1.75, 2.5, 3.5, 6.0])
-            rows[1, 1, :16] = 2.0**-10
-            rows[3, 0, :16] = 4096.0
-        _check_pages(vllm_write, quantize, dequantize, roundtrip, key, value)
+        _check_pages(vllm_write, quantize, dequantize, roundtrip, edge_key, edge_value)
         print(json.dumps({"vllm_paged_payload_and_chunk_parity": True}), flush=True)
 
     for tokens in args.tokens:
@@ -205,14 +254,16 @@ def main():
             for rows in (key, value):
                 dequantize(*quantize(rows))
 
-        times = {
-            "roundtrip_us": _median_us(
+        times = {}
+        if backend_name == "qw4_21_cuda":
+            times["roundtrip_us"] = _median_us(
                 {
                     "fused": lambda key=key, value=value: (roundtrip(key), roundtrip(value)),
                     "quantize_dequantize": split,
                 }
             )
-        }
+        else:
+            times["roundtrip_us"] = _median_us({"pytorch_reference": split})
         if vllm_write is not None:
             pages = triton.cdiv(tokens + 1, PAGE_SIZE)
             cache = torch.empty(
