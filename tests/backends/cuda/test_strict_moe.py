@@ -90,7 +90,9 @@ def test_router_contract_fails_closed_on_cpu():
 
 def test_dry_run_is_visible_in_provenance(monkeypatch):
     monkeypatch.delenv(sm.DRY_RUN_ENV, raising=False)
-    assert sm.strict_moe_provenance()["router_contract"] == "sm90_cublaslt"
+    prov = sm.strict_moe_provenance()
+    assert prov["router_contract"] == "sm90_cublaslt_fixed_chunk"
+    assert prov["router_projection"] == "rlkernel.router_projection.cublaslt_fixed_chunk_fp32.v1"
     monkeypatch.setenv(sm.DRY_RUN_ENV, "1")
     assert sm.strict_moe_provenance()["router_contract"] == "dry_run_unvalidated"
 
@@ -299,7 +301,9 @@ def test_training_gradients_are_run_to_run_bitwise(gpu_router):
 
 
 @sm90
-def test_layer_rows_do_not_depend_on_the_batch():
+@pytest.mark.parametrize("before", [1000, 1020, 2047, 4090])  # not multiples of 1,024; 1,020 and
+# 4,090 put the 16 probe rows across a 1,024-row chunk boundary of the router
+def test_layer_rows_do_not_depend_on_the_batch(before):
     import os
 
     if (
@@ -310,8 +314,63 @@ def test_layer_rows_do_not_depend_on_the_batch():
     router, w13, w2 = _layer("cuda", seed=40)
     probe = _randn(16, H, seed=41, device="cuda")
     alone = sm.strict_moe_forward(probe, router, w13, w2, SPEC)
-    other = _randn(1000, H, seed=42, device="cuda")
+    other = _randn(before, H, seed=42, device="cuda")
     batch = sm.strict_moe_forward(torch.cat([other, probe]), router, w13, w2, SPEC)
-    assert torch.equal(batch.topk_ids[1000:], alone.topk_ids)
-    assert _same(batch.router_logits[1000:], alone.router_logits)
-    assert _same(batch.hidden[1000:], alone.hidden)
+    assert torch.equal(batch.topk_ids[before:], alone.topk_ids)
+    assert _same(batch.router_logits[before:], alone.router_logits)
+    assert _same(batch.gate_weights[before:], alone.gate_weights)
+    assert _same(batch.hidden[before:], alone.hidden)
+
+
+def _router_dry_run_gpu(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    if torch.cuda.get_device_capability()[0] != 9:
+        monkeypatch.setenv(sm.DRY_RUN_ENV, "1")  # the router path itself, off SM90
+    torch.backends.cuda.matmul.allow_tf32 = False
+
+
+@pytest.mark.parametrize("hidden, experts", [(64, 8), (2048, 128), (7168, 256)])
+def test_strict_router_rows_do_not_depend_on_the_batch(monkeypatch, hidden, experts):
+    _router_dry_run_gpu(monkeypatch)
+    w = _randn(experts, hidden, seed=60, device="cuda", scale=hidden**-0.5)
+    pool = _randn(4096 + 16, hidden, seed=61, device="cuda")
+    probe = pool[-16:].contiguous()
+    alone = sm.strict_router_logits(probe, w)
+    for before in (1, 7, 1000, 1016, 1020, 2047, 3000, 4096):
+        inside = sm.strict_router_logits(pool[-(before + 16) :].contiguous(), w)
+        assert _same(inside[-16:], alone), before
+
+
+def test_strict_router_under_compile_and_cuda_graph(monkeypatch):
+    _router_dry_run_gpu(monkeypatch)
+    w = _randn(128, 2048, seed=62, device="cuda", scale=2048**-0.5)
+    x = _randn(1016, 2048, seed=63, device="cuda")
+    eager = sm.strict_router_logits(x, w)
+    compiled = torch.compile(lambda a, b: sm.strict_router_logits(a, b) * 1.0, dynamic=True)
+    assert _same(compiled(x, w), eager)
+    assert _same(
+        compiled(x[:300].contiguous(), w), sm.strict_router_logits(x[:300].contiguous(), w)
+    )
+    static_x = x.clone()
+    sm.strict_router_logits(static_x, w)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = sm.strict_router_logits(static_x, w)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert _same(static_out, eager)
+
+
+def test_strict_router_gradients_match_mm(monkeypatch):
+    _router_dry_run_gpu(monkeypatch)
+    w = _randn(128, 2048, seed=64, device="cuda", scale=2048**-0.5)
+    x = _randn(300, 2048, seed=65, device="cuda")
+    grad = torch.randn(300, 128, generator=torch.Generator().manual_seed(66)).cuda()
+    xa, wa = x.clone().requires_grad_(), w.clone().requires_grad_()
+    sm.strict_router_logits(xa, wa).backward(grad)
+    xb, wb = x.clone().requires_grad_(), w.clone().requires_grad_()
+    torch.mm(xb.float(), wb.float().t()).backward(grad)
+    assert _same(xa.grad, xb.grad)
+    assert _same(wa.grad, wb.grad)

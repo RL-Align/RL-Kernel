@@ -17,7 +17,7 @@ max relative error of the probe logits against an FP64 CPU reference.
 
 Projections:
 
-* ``mm_lt``: ``torch.mm`` in FP32 with cuBLASLt preferred (the current strict path, D13);
+* ``mm_lt``: ``torch.mm`` in FP32 with cuBLASLt preferred (the strict path before D13's revision);
 * ``mm``: ``torch.mm`` in FP32 with the default cuBLAS backend;
 * ``triton_det``: RL-Kernel's fixed-tile Triton GEMM with FP32 output (pinned 64x64x32
   blocks, one program per output tile walking K in order, no autotune, no split-K);
@@ -25,7 +25,7 @@ Projections:
   (``rl_engine.backends.cuda.moe.router_projection``): the same fixed tiling with Kahan
   compensation across the K chunks;
 * ``mm_lt_chunk1024``: ``torch.mm`` with cuBLASLt, always on 1,024-row zero-padded chunks
-  (``fixed_shape_cublaslt_router_logits``).
+  (``fixed_shape_cublaslt_router_logits``, the strict router since D13's revision).
 
 ``ms`` gives the median time per projection at 16 and 8,192 rows. ``digest`` hashes each
 projection's probe logits; ``--compare`` reports which digests equal another run's (for

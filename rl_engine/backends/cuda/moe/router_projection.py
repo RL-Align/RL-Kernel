@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Row-invariant FP32 router projection (#872 task 25, candidate fix for D13a).
+"""Row-invariant FP32 router projections (#872 task 25, D13).
+
+``fixed_shape_cublaslt_router_logits`` is the strict MoE router (``strict_router_logits``); the
+Triton kernel below stays as a measured alternative.
 
 The strict MoE router needs each token's FP32 logits to be the same bits whatever batch it
 is in: rollout and training batch the same tokens differently. ``torch.mm`` in FP32 is not:
@@ -15,17 +18,19 @@ number of rows, so every row gets the same bits in any batch. The compensation k
 at about one rounding (B200: RMS relative error 5.5e-8 against FP64, against 1e-7 for cuBLASLt
 and 1.4e-5 for the same tiling without compensation).
 
-Its bits depend on the Triton version (``tl.dot``'s inner order is the compiler's): on B200,
-Triton 3.7.1 and 3.8.0 give different logits, each row-invariant. Rollout and training must then
-run the same Triton build.
+Its bits may depend on the Triton version (``tl.dot``'s inner order is the compiler's): on B200,
+Triton 3.7.1 and 3.8.0 give different logits, each row-invariant (on H100, 3.6.0 and 3.8.0 gave
+equal ones).
 
-The alternative, ``fixed_shape_cublaslt_router_logits``, keeps cuBLASLt but always calls it on
+The strict router, ``fixed_shape_cublaslt_router_logits``, keeps cuBLASLt but always calls it on
 the same problem size: rows are copied into zero-padded chunks of ``chunk`` rows, so every call
 runs the same kernel and a row's arithmetic no longer depends on the batch. Its bits follow the
 cuBLAS build instead of the Triton build (B200: equal across torch 2.13 and 2.14, both CUDA 13),
-its error is that kernel's (B200: RMS 4-9e-7), and it rests on two observed, not documented,
-cuBLAS properties: one kernel per problem size, and per-row results that do not depend on the
-row's position in the tile.
+its error is that kernel's (RMS 4-9e-7). H100 (router run, 5 shapes x 18 batch sizes): row-invariant
+in the vLLM env (torch 2.10, CUDA 12.9) and the Miles image (torch 2.14, CUDA 13.0), equal bits in
+both, one ``sm80_xmma`` FP32 kernel per router shape; 1.5-5.5x a plain ``mm`` at 8,192 rows.
+It rests on two observed, not documented, cuBLAS properties: one kernel per problem size, and
+per-row results that do not depend on the row's position in the tile.
 
 Both are forward only; the router's backward stays an FP32 ``torch.mm`` (run-to-run
 deterministic, gradients need no row invariance).
@@ -158,6 +163,13 @@ def fixed_shape_cublaslt_router_logits(
         )
     if torch.backends.cuda.preferred_blas_library() != torch._C._BlasBackend.Cublaslt:
         torch.backends.cuda.preferred_blas_library("cublaslt")
+    if chunk != DEFAULT_CHUNK_ROWS and torch.cuda.is_current_stream_capturing():
+        # A captured graph replays the shapes it recorded; the strict router's evidence is for
+        # DEFAULT_CHUNK_ROWS only, so refuse to record any other chunk shape.
+        raise RuntimeError(
+            f"fixed-chunk router: capture with chunk={chunk}, "
+            f"validated only for {DEFAULT_CHUNK_ROWS}"
+        )
     tokens, size = hidden.shape
     chunks = -(-tokens // chunk)
     padded = hidden.new_zeros((max(chunks, 1) * chunk, size), dtype=torch.float32)

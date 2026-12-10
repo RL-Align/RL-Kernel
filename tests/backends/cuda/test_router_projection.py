@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Row-invariant FP32 router projection (#872 task 25, candidate fix for D13a)."""
+"""Row-invariant FP32 router projections (#872 task 25; D13 strict router: fixed-chunk cuBLASLt)."""
 
 import pytest
 import torch
@@ -33,18 +33,61 @@ def test_rows_do_not_depend_on_the_batch(hidden, experts):
         assert torch.equal(single.view(torch.int32), alone[row : row + 1].view(torch.int32))
 
 
+# Batches around the 16 probe rows: not multiples of 1,024, and ones that put the probe across a
+# chunk boundary (1,020: rows 1,020-1,035 straddle chunks 0 and 1).
+_FIXED_CHUNK_BATCHES = (1, 7, 100, 1000, 1008, 1020, 1024, 2047, 3000, 4096)
+
+
 @gpu
+@pytest.mark.parametrize("chunk", [1024, 256])
 @pytest.mark.parametrize("hidden, experts", [(64, 8), (2048, 128), (7168, 256)])
-def test_fixed_shape_cublaslt_rows_do_not_depend_on_the_batch(hidden, experts):
+def test_fixed_shape_cublaslt_rows_do_not_depend_on_the_batch(hidden, experts, chunk):
     torch.backends.cuda.matmul.allow_tf32 = False
     x, w = _inputs(hidden, experts, 4096 + 16, seed=hidden)
     probe = x[-16:].contiguous()
-    alone = rp.fixed_shape_cublaslt_router_logits(probe, w, 256)
-    for batch in (1, 7, 100, 255, 1000, 4096):  # the probe at many offsets inside a chunk
-        inside = rp.fixed_shape_cublaslt_router_logits(x[-(batch + 16) :].contiguous(), w, 256)
+    alone = rp.fixed_shape_cublaslt_router_logits(probe, w, chunk)
+    for batch in _FIXED_CHUNK_BATCHES:
+        inside = rp.fixed_shape_cublaslt_router_logits(x[-(batch + 16) :].contiguous(), w, chunk)
         assert torch.equal(inside[-16:].view(torch.int32), alone.view(torch.int32)), batch
     exact = probe.double() @ w.double().t()
     assert torch.allclose(alone.double(), exact, rtol=1e-5, atol=1e-5)
+
+
+@gpu
+@pytest.mark.parametrize("tokens", [16, 1016, 2500])
+def test_fixed_shape_cublaslt_under_cuda_graph(tokens):
+    torch.backends.cuda.matmul.allow_tf32 = False
+    x, w = _inputs(2048, 128, tokens, seed=tokens)
+    eager = rp.fixed_shape_cublaslt_router_logits(x, w)
+    static_x = x.clone()
+    rp.fixed_shape_cublaslt_router_logits(static_x, w)  # warm up outside the capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = rp.fixed_shape_cublaslt_router_logits(static_x, w)
+    fresh, _ = _inputs(2048, 128, tokens, seed=tokens + 7)
+    static_x.copy_(fresh)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(
+        static_out.view(torch.int32),
+        rp.fixed_shape_cublaslt_router_logits(fresh, w).view(torch.int32),
+    )
+    static_x.copy_(x)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(static_out.view(torch.int32), eager.view(torch.int32))
+
+
+@gpu
+def test_fixed_shape_cublaslt_refuses_another_chunk_in_a_capture():
+    x, w = _inputs(64, 8, 16, seed=5)
+    rp.fixed_shape_cublaslt_router_logits(x, w, 256)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="validated only for 1024"):
+        with torch.cuda.graph(graph):
+            rp.fixed_shape_cublaslt_router_logits(x, w, 256)
 
 
 @gpu

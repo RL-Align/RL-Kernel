@@ -5,8 +5,10 @@
 One function, called on both sides, so routes, gates, expert outputs and the combine
 come from the same arithmetic:
 
-* router (G6, decision D13): FP32 projection ``hidden.float() @ router.float().T`` under
-  the cuBLASLt process contract (row-invariant on H100), then ``reference_route``: FP32
+* router (G6, decision D13): FP32 projection ``hidden.float() @ router.float().T`` by
+  cuBLASLt on fixed 1,024-row zero-padded chunks under the cuBLASLt process contract (SM90).
+  The fixed chunk shape makes it row-invariant: a plain FP32 ``mm`` picks a cuBLAS kernel
+  per batch size and is not. Then ``reference_route``: FP32
   softmax, top-K by (score desc, expert id asc), left-to-right renormalization. With R3
   replay the ids are given and the gates come from ``reference_gates`` (same arithmetic);
 * experts (G7, D14): rows in (expert, token, slot) order, gate/up and down GEMMs through
@@ -33,6 +35,11 @@ from rl_engine.backends.cuda.moe.grouped_expert_gemm import (
     expert_offsets,
     grouped_expert_linear,
 )
+from rl_engine.backends.cuda.moe.router_projection import (
+    DEFAULT_CHUNK_ROWS,
+    ROUTER_PROJECTION_CHUNKED_ID,
+    fixed_shape_cublaslt_router_logits,
+)
 from rl_engine.contracts.moe_hybrid import (
     RouterSpec,
     reference_combine,
@@ -41,7 +48,12 @@ from rl_engine.contracts.moe_hybrid import (
 )
 
 STRICT_MOE_BACKEND_ID = "rlkernel.moe_strict.v1"
-ROUTER_PROJECTION_ID = "fp32_mm.cublaslt_contract"
+# D13 (revised 2026-12-10): FP32 cuBLASLt on fixed 1,024-row zero-padded chunks. The row
+# invariance comes from the fixed problem shape (every call runs the same cuBLASLt kernel), not from
+# cuBLASLt itself: a plain FP32 ``torch.mm`` picks a kernel per batch size (P4 T0, router H100 run).
+ROUTER_PROJECTION_ID = ROUTER_PROJECTION_CHUNKED_ID
+ROUTER_CONTRACT = "sm90_cublaslt_fixed_chunk"
+ROUTER_CHUNK_ROWS = DEFAULT_CHUNK_ROWS
 # Off-Hopper dry runs only: skips the SM90 / cuBLASLt process checks of the router GEMM and
 # says so in the provenance. Never set for strict evidence.
 DRY_RUN_ENV = "RL_KERNEL_STRICT_MOE_DRY_RUN"
@@ -67,12 +79,12 @@ def strict_moe_provenance() -> dict[str, str]:
         "expert_gemm": GROUPED_GEMM_BACKEND_ID,
         "activation": "swiglu.fp32",
         "combine": "contracts.moe_hybrid.reference_combine",
-        "router_contract": "dry_run_unvalidated" if _dry_run() else "sm90_cublaslt",
+        "router_contract": "dry_run_unvalidated" if _dry_run() else ROUTER_CONTRACT,
     }
 
 
 def _require_router_contract(device: torch.device) -> None:
-    """D13: the FP32 router GEMM is row-invariant only under the cuBLASLt contract (SM90)."""
+    """D13: the fixed-chunk FP32 cuBLASLt router is validated on SM90 under the contract env."""
 
     if device.type != "cuda":
         raise RuntimeError("strict MoE router projection needs a CUDA tensor")
@@ -93,11 +105,40 @@ def _require_router_contract(device: torch.device) -> None:
         torch.backends.cuda.preferred_blas_library("cublaslt")
 
 
+class _FixedChunkRouter(torch.autograd.Function):
+    """Forward: cuBLASLt on fixed ``ROUTER_CHUNK_ROWS``-row chunks (row-invariant). Backward: the
+    FP32 ``torch.mm`` gradients of ``mm(hidden.float(), w.float().t())`` (same GEMMs and layouts as
+    before D13's revision); gradients need run-to-run determinism, not row invariance."""
+
+    @staticmethod
+    def forward(ctx, hidden, router_weight):  # type: ignore[override]
+        ctx.save_for_backward(hidden, router_weight)
+        return fixed_shape_cublaslt_router_logits(hidden, router_weight, ROUTER_CHUNK_ROWS)
+
+    @staticmethod
+    def backward(ctx, grad):  # type: ignore[override]
+        hidden, router_weight = ctx.saved_tensors
+        grad = grad.float()
+        d_hidden = d_weight = None
+        if ctx.needs_input_grad[0]:
+            d_hidden = grad.mm(router_weight.float()).to(hidden.dtype)
+        if ctx.needs_input_grad[1]:
+            d_weight = hidden.float().t().mm(grad).t().to(router_weight.dtype)
+        return d_hidden, d_weight
+
+
+# torch.compile must not re-plan the chunk loop (a symbolic token count, or an Inductor GEMM in
+# place of cuBLASLt, would change the problem shape or the kernel): the router always runs eagerly.
+# CUDA graph capture is fine: the chunk shape is fixed, and capture records the same calls.
+@torch.compiler.disable
 def strict_router_logits(hidden: torch.Tensor, router_weight: torch.Tensor) -> torch.Tensor:
-    """FP32 router logits ``[T, E]``."""
+    """FP32 router logits ``[T, E]``, row-invariant (fixed-chunk cuBLASLt, D13)."""
 
     _require_router_contract(hidden.device)
-    return torch.mm(hidden.float(), router_weight.float().t())
+    if hidden.dim() != 2:
+        raise ValueError(f"strict router needs [T, H] hidden, got {tuple(hidden.shape)}")
+    out: torch.Tensor = _FixedChunkRouter.apply(hidden, router_weight)
+    return out
 
 
 class _OrderedDispatch(torch.autograd.Function):
