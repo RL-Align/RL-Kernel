@@ -12,10 +12,17 @@ import torch
 from rl_engine.backends.cuda.gemm.det_gemm import _EXT_AVAILABLE as _STRICT_GEMM_AVAILABLE
 from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
 from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
+from rl_engine.integrations.engines.train.megatron.runtime import install_megatron_integration
 from rl_engine.integrations.orchestrators.miles import install as install_module
-from rl_engine.integrations.orchestrators.miles.config import MilesConfig
+from rl_engine.integrations.orchestrators.miles.config import (
+    CALLBACK_CASE_FIELDS,
+    CALLBACK_ENABLED_FIELD,
+    CALLBACK_READBACK_FIELD,
+    MilesConfig,
+)
 from rl_engine.integrations.orchestrators.miles.install import (
     CUSTOM_MEGATRON_INIT_PATH,
+    callback_arguments,
     custom_megatron_init,
     install_from_config,
 )
@@ -45,8 +52,18 @@ def _clean_megatron_registry(monkeypatch):
     clear_active_integration("megatron")
 
 
-def _enabled_config(plan: IntegrationPlan, readback_dir: str | None = None) -> MilesConfig:
-    return MilesConfig(enabled=True, plan=plan, readback_dir=readback_dir)
+def _enabled_config(
+    plan: IntegrationPlan,
+    readback_dir: str | None = None,
+    *,
+    readback_disabled: bool = False,
+) -> MilesConfig:
+    return MilesConfig(
+        enabled=True,
+        plan=plan,
+        readback_dir=readback_dir,
+        readback_disabled=readback_disabled,
+    )
 
 
 def _disabled_config() -> MilesConfig:
@@ -65,12 +82,24 @@ def _callback_args(**overrides):
     return types.SimpleNamespace(**values)
 
 
-def _readback_value(name: str, tmp_path) -> str | None:
-    if name == "none":
-        return None
-    if name == "empty":
-        return ""
-    return str(tmp_path / name)
+def _assert_failed_install_restores_environment(monkeypatch, previous, install):
+    if previous is not None:
+        for name in ("RL_KERNEL_ATTENTION_CASE", "RL_KERNEL_READBACK_DIR"):
+            monkeypatch.setenv(name, previous)
+    snapshot = dict(os.environ)
+
+    def failing_install(*args, **kwargs):
+        assert os.environ["RL_KERNEL_FFN_CASE"] == "P/P"
+        assert os.environ["RL_KERNEL_LOGP_CASE"] == "P/P"
+        raise RuntimeError("install failed")
+
+    monkeypatch.setattr(install_module, "initialize_from_environment", failing_install)
+    monkeypatch.setattr(install_module, "install_megatron_integration", failing_install)
+
+    with pytest.raises(RuntimeError, match="install failed"):
+        install()
+
+    assert dict(os.environ) == snapshot
 
 
 def test_disabled_config_keeps_process_native(tmp_path):
@@ -100,8 +129,13 @@ def test_reinstall_same_plan_is_idempotent():
     assert first is second
 
 
-def test_reinstall_same_plan_and_readback_is_idempotent(tmp_path):
-    config = _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path))
+@pytest.mark.parametrize("readback", ["path", "disabled"])
+def test_reinstall_same_plan_and_readback_is_idempotent(tmp_path, readback):
+    config = (
+        _enabled_config(_NATIVE_PLAN, readback_disabled=True)
+        if readback == "disabled"
+        else _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path))
+    )
 
     first = install_from_config(config, attention_classes=[], ffn_classes=[])
     second = install_from_config(config, attention_classes=[], ffn_classes=[])
@@ -117,20 +151,28 @@ def test_reinstall_different_plan_raises():
         install_from_config(_enabled_config(rerouted), attention_classes=[], ffn_classes=[])
 
 
-@pytest.mark.parametrize(("first", "second"), [("none", "path"), ("path", "empty")])
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ((None, False), ("path", False)),
+        (("path", False), (None, True)),
+        ((None, True), (None, False)),
+    ],
+    ids=["inherit-then-path", "path-then-disabled", "disabled-then-inherit"],
+)
 def test_reinstall_same_plan_with_different_readback_raises(tmp_path, first, second):
-    install_from_config(
-        _enabled_config(_NATIVE_PLAN, readback_dir=_readback_value(first, tmp_path)),
-        attention_classes=[],
-        ffn_classes=[],
-    )
+    def config(mode):
+        name, disabled = mode
+        return _enabled_config(
+            _NATIVE_PLAN,
+            readback_dir=None if name is None else str(tmp_path / name),
+            readback_disabled=disabled,
+        )
+
+    install_from_config(config(first), attention_classes=[], ffn_classes=[])
 
     with pytest.raises(RuntimeError, match="another readback directory"):
-        install_from_config(
-            _enabled_config(_NATIVE_PLAN, readback_dir=_readback_value(second, tmp_path)),
-            attention_classes=[],
-            ffn_classes=[],
-        )
+        install_from_config(config(second), attention_classes=[], ffn_classes=[])
 
 
 def test_disabled_config_conflicts_with_active_integration():
@@ -145,6 +187,15 @@ def test_custom_megatron_init_disabled_stays_native(monkeypatch):
 
     assert custom_megatron_init(None) is None
     assert get_active_integration("megatron") is None
+
+
+def test_custom_megatron_init_disabled_conflicts_with_active_integration():
+    install_from_config(_enabled_config(_NATIVE_PLAN), attention_classes=[], ffn_classes=[])
+
+    with pytest.raises(RuntimeError, match="disabled but a Megatron integration"):
+        custom_megatron_init(_callback_args(rl_kernel_miles_enabled="0"))
+    with pytest.raises(RuntimeError, match="disabled but a Megatron integration"):
+        custom_megatron_init(None)
 
 
 def test_custom_megatron_init_enabled_installs(monkeypatch):
@@ -191,8 +242,51 @@ def test_callback_empty_readback_does_not_fall_back_to_environment(monkeypatch, 
 
     assert integration is not None
     assert integration._readback_dir is None
+    assert integration._readback_disabled is True
     assert "RL_KERNEL_READBACK_DIR" not in os.environ
     assert list(env_readback.iterdir()) == []
+
+
+def test_explicit_empty_readback_is_disabled_and_idempotent(monkeypatch, tmp_path):
+    env_readback = tmp_path / "from-env"
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(env_readback))
+
+    integration = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=""
+    )
+
+    assert integration._readback_dir is None
+    assert integration._readback_disabled is True
+    integration._persist_readback()
+    reinstall = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=""
+    )
+
+    assert reinstall is integration
+    assert not env_readback.exists()
+
+
+def test_inherited_readback_follows_a_late_environment(monkeypatch, tmp_path):
+    integration = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+
+    assert integration._readback_dir is None
+    assert integration._readback_disabled is False
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    integration.attention(lambda payload: payload, "x")
+
+    assert [path.name for path in tmp_path.iterdir()] == [f"megatron-training-{os.getpid()}.json"]
+
+
+def test_disabled_readback_ignores_a_late_environment(monkeypatch, tmp_path):
+    integration = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=""
+    )
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    integration.attention(lambda payload: payload, "x")
+    integration._persist_readback()
+
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_callback_only_install_syncs_plan_environment_and_readback(monkeypatch, tmp_path):
@@ -229,6 +323,32 @@ def test_callback_only_install_syncs_plan_environment_and_readback(monkeypatch, 
         assert readback_files[0].name.startswith("megatron-training-")
     finally:
         clear_active_integration("megatron")
+
+
+@pytest.mark.parametrize("previous", [None, "stale"])
+def test_failed_callback_install_restores_the_environment(monkeypatch, previous):
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_ffn_case="P/P",
+        rl_kernel_logp_case="P/P",
+        rl_kernel_readback_dir="/tmp/from-callback",
+    )
+
+    _assert_failed_install_restores_environment(
+        monkeypatch, previous, lambda: custom_megatron_init(args)
+    )
+
+
+@pytest.mark.parametrize("previous", [None, "stale"])
+def test_failed_config_install_restores_the_environment(monkeypatch, tmp_path, previous):
+    config = _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path / "readback"))
+
+    _assert_failed_install_restores_environment(
+        monkeypatch,
+        previous,
+        lambda: install_from_config(config, attention_classes=[], ffn_classes=[]),
+    )
 
 
 @pytest.mark.skipif(_STRICT_GEMM_AVAILABLE, reason="strict GEMM extension is available")
@@ -321,3 +441,53 @@ def test_miles_validates_the_callback_config():
     dumped = config.config.model_dump()
     assert dumped["rl_kernel_attention_case"] == "P/R"
     assert dumped["rl_kernel_logp_case"] == "R/R"
+
+
+def test_callback_contract_is_stable_across_the_miles_plugin_boundary():
+    assert CALLBACK_ENABLED_FIELD == "rl_kernel_miles_enabled"
+    assert CALLBACK_CASE_FIELDS == {
+        "attention": "rl_kernel_attention_case",
+        "ffn": "rl_kernel_ffn_case",
+        "logp": "rl_kernel_logp_case",
+    }
+    assert CALLBACK_READBACK_FIELD == "rl_kernel_readback_dir"
+    assert getattr(custom_megatron_init, "add_arguments") is callback_arguments
+
+
+def test_callback_arguments_parse_into_a_resolved_config():
+    parser = argparse.ArgumentParser()
+    callback_arguments(parser)
+
+    configured = MilesConfig.resolve(
+        parser.parse_args(
+            [
+                "--rl-kernel-miles-enabled",
+                "1",
+                "--rl-kernel-attention-case",
+                "P/R",
+                "--rl-kernel-ffn-case",
+                "P/P",
+                "--rl-kernel-logp-case",
+                "R/R",
+                "--rl-kernel-readback-dir",
+                "/tmp/readback",
+            ]
+        )
+    )
+    disabled_readback = MilesConfig.resolve(parser.parse_args(["--rl-kernel-readback-dir", ""]))
+    defaults = MilesConfig.resolve(parser.parse_args([]))
+
+    assert configured.enabled is True
+    assert {name: case.case_id for name, case in configured.plan.cases.items()} == {
+        "attention": "P/R",
+        "ffn": "P/P",
+        "logp": "R/R",
+    }
+    assert configured.readback_dir == "/tmp/readback"
+    assert configured.readback_disabled is False
+    assert disabled_readback.enabled is False
+    assert disabled_readback.readback_dir is None
+    assert disabled_readback.readback_disabled is True
+    assert defaults.enabled is False
+    assert defaults.readback_dir is None
+    assert defaults.readback_disabled is False

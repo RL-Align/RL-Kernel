@@ -11,7 +11,7 @@ import pytest
 
 from rl_engine.integrations.common.state import get_active_integration
 from rl_engine.integrations.orchestrators.miles.config import MilesConfig
-from rl_engine.runtime.plan import Implementation
+from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 
 @pytest.fixture(autouse=True)
@@ -43,6 +43,7 @@ def test_default_config_is_disabled_with_native_plan():
 
     assert config.enabled is False
     assert config.readback_dir is None
+    assert config.readback_disabled is False
     assert {name: case.case_id for name, case in config.plan.cases.items()} == {
         "attention": "P/P",
         "ffn": "P/P",
@@ -163,6 +164,7 @@ def test_resolve_falls_back_field_by_field(monkeypatch):
     assert config.plan.cases["ffn"].case_id == "R/P"
     assert config.plan.cases["logp"].case_id == "P/P"
     assert config.readback_dir == "/tmp/from-env"
+    assert config.readback_disabled is False
 
 
 def test_resolve_without_arguments_reads_environment(monkeypatch):
@@ -200,7 +202,7 @@ def test_resolve_accepts_boolean_callback_flag():
     ],
 )
 def test_resolve_rejects_blank_or_invalid_callback_case(field, value):
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match=f"{field} has invalid integration case"):
         MilesConfig.resolve(_callback_args(rl_kernel_miles_enabled="1", **{field: value}))
 
 
@@ -210,13 +212,25 @@ def test_resolve_empty_callback_readback_stays_explicitly_disabled(monkeypatch, 
 
     config = MilesConfig.resolve(_callback_args(rl_kernel_readback_dir=value))
 
-    assert config.readback_dir == ""
+    assert config.readback_dir is None
+    assert config.readback_disabled is True
 
 
 def test_resolve_strips_callback_readback():
     config = MilesConfig.resolve(_callback_args(rl_kernel_readback_dir=" /tmp/dir "))
 
     assert config.readback_dir == "/tmp/dir"
+    assert config.readback_disabled is False
+
+
+@pytest.mark.parametrize("readback_dir", ["", "   "])
+def test_empty_readback_directory_is_normalized_to_a_disable(readback_dir):
+    config = MilesConfig(
+        enabled=True, plan=IntegrationPlan.from_case_ids(), readback_dir=readback_dir
+    )
+
+    assert config.readback_dir is None
+    assert config.readback_disabled is True
 
 
 def test_resolve_disabled_ignores_invalid_case(monkeypatch):
@@ -227,3 +241,48 @@ def test_resolve_disabled_ignores_invalid_case(monkeypatch):
 
     assert config.enabled is False
     assert config.plan.cases["attention"].case_id == "P/P"
+
+
+@pytest.mark.parametrize(
+    ("environment", "case_ids", "readback_dir"),
+    [
+        ({}, {"attention": "P/P", "ffn": "P/P", "logp": "P/P"}, None),
+        (
+            {
+                "RL_KERNEL_MILES_INTEGRATION": "1",
+                "RL_KERNEL_LOGP_CASE": "R/P",
+                "RL_KERNEL_READBACK_DIR": "/tmp/from-env",
+            },
+            {"attention": "P/P", "ffn": "P/P", "logp": "R/P"},
+            "/tmp/from-env",
+        ),
+        (
+            {"RL_KERNEL_MILES_INTEGRATION": "0", "RL_KERNEL_LOGP_CASE": "invalid"},
+            {"attention": "P/P", "ffn": "P/P", "logp": "P/P"},
+            None,
+        ),
+    ],
+    ids=["unset", "enabled", "disabled-ignores-invalid-case"],
+)
+def test_from_environment_resolves_like_resolve_without_arguments(
+    monkeypatch, environment, case_ids, readback_dir
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    config = MilesConfig.from_environment()
+
+    assert config == MilesConfig.resolve(None)
+    assert {name: case.case_id for name, case in config.plan.cases.items()} == case_ids
+    assert config.readback_dir == readback_dir
+    assert config.readback_disabled is False
+
+
+@pytest.mark.parametrize("module", ["attention", "ffn", "logp"])
+def test_enabled_environment_reports_the_case_variable_it_read(monkeypatch, module):
+    variable = f"RL_KERNEL_{module.upper()}_CASE"
+    monkeypatch.setenv("RL_KERNEL_MILES_INTEGRATION", "1")
+    monkeypatch.setenv(variable, "invalid")
+
+    with pytest.raises(ValueError, match=f"{variable} has invalid integration case 'invalid'"):
+        MilesConfig.from_environment()

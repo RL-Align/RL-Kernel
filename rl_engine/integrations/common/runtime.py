@@ -44,6 +44,10 @@ def _resolve_readback_dir(value: str | None) -> str | None:
     return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
 
 
+def _readback_disabled(value: str | None) -> bool:
+    return value is not None and not value.strip()
+
+
 class FrameworkOperatorIntegration:
     """Route framework calls without importing or modifying framework packages."""
 
@@ -59,6 +63,7 @@ class FrameworkOperatorIntegration:
         self.framework = framework
         self.target = target
         self.plan = plan
+        self._readback_disabled = _readback_disabled(readback_dir)
         self._readback_dir = _resolve_readback_dir(readback_dir)
         self._rl_kernel_operators = dict(rl_kernel_operators)
         self._counts: Counter[str] = Counter()
@@ -289,10 +294,18 @@ class FrameworkOperatorIntegration:
                 + "; ".join(failures)
             )
 
+    def _effective_readback_dir(self) -> str | None:
+        if self._readback_disabled:
+            return None
+        if self._readback_dir is not None:
+            return self._readback_dir
+        return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+
     def _persist_readback(self) -> None:
-        if not self._readback_dir:
+        directory = self._effective_readback_dir()
+        if not directory:
             return
-        target = Path(self._readback_dir)
+        target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
         temporary = path.with_suffix(".tmp")

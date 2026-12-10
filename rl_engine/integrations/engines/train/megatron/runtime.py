@@ -18,7 +18,7 @@ import torch
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
-from rl_engine.integrations.common.runtime import _resolve_readback_dir
+from rl_engine.integrations.common.runtime import _readback_disabled, _resolve_readback_dir
 from rl_engine.integrations.common.state import get_active_integration, set_active_integration
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
@@ -1100,7 +1100,10 @@ def install_megatron_integration(
             raise RuntimeError("active Megatron integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("Megatron integration is already installed with another plan")
-        if existing._readback_dir != resolved_readback_dir:
+        if (
+            existing._readback_dir != resolved_readback_dir
+            or existing._readback_disabled != _readback_disabled(readback_dir)
+        ):
             raise RuntimeError(
                 "Megatron integration is already installed with another readback directory"
             )
@@ -1119,7 +1122,7 @@ def install_megatron_integration(
     integration = MegatronIntegration(
         plan,
         rl_kernel_operators=rl_kernel_operators,
-        readback_dir=resolved_readback_dir,
+        readback_dir=readback_dir,
     )
     resolved_attention = _unique_classes(
         _discover_attention_classes() if attention_classes is None else attention_classes
