@@ -15,18 +15,39 @@ Uses only ``fused_logp`` - the op registered unconditionally in ``csrc/bindings/
 so it does not require ``KERNEL_ALIGN_FORCE_SM90=1`` / a Hopper build.
 
 ``--miles`` additionally checks the Miles training/rollout environment: the
-expected device architecture (``--expect-sm 120`` or ``sm_120``), the
+expected device architecture (``--expect-sm 9.0``, ``sm_90`` or ``90``), the
 interpreter and extension actually in use, and that the Miles, Megatron,
 SGLang, Transformer Engine and FLA packages import. Without ``--miles`` the
 behaviour is unchanged.
 """
 import argparse
 import importlib
+import re
 import sys
 
 import torch
 
 _MILES_IMPORTS = ("miles", "megatron.core", "sglang", "transformer_engine", "fla")
+_DOTTED_SM_PATTERN = re.compile(r"^([1-9]\d*)\.(\d)$", re.ASCII)
+_COMPACT_SM_PATTERN = re.compile(r"^([1-9]\d+)$", re.ASCII)
+
+
+def _normalize_sm(value: str) -> str:
+    """Normalize a compute capability to its digits: ``sm_9.0`` and ``90`` both read as 90."""
+
+    text = value.strip().lower()
+    if text.startswith("sm_"):
+        text = text[3:]
+    elif text.startswith("sm"):
+        text = text[2:]
+    if text.isascii():
+        dotted = _DOTTED_SM_PATTERN.fullmatch(text)
+        if dotted is not None:
+            return f"{dotted.group(1)}{dotted.group(2)}"
+        compact = _COMPACT_SM_PATTERN.fullmatch(text)
+        if compact is not None:
+            return compact.group(1)
+    raise ValueError(f"invalid compute capability {value!r}; expected 9.0, sm_90 or 90")
 
 
 def _parse_args():
@@ -39,7 +60,7 @@ def _parse_args():
     parser.add_argument(
         "--expect-sm",
         metavar="SM",
-        help="expected device capability for --miles, e.g. 120 or sm_120",
+        help="expected device capability for --miles: 9.0, sm_90 or 90",
     )
     args = parser.parse_args()
     if args.expect_sm is not None and not args.miles:
@@ -62,9 +83,11 @@ def _check_miles_environment(cc: tuple[int, int], expect_sm: str | None) -> int:
     print(f"[smoke] rl_engine file: {getattr(rl_engine, '__file__', None)}")
 
     if expect_sm is not None:
-        expected = expect_sm.strip().lower()
-        if expected.startswith("sm_"):
-            expected = expected[3:]
+        try:
+            expected = _normalize_sm(expect_sm)
+        except ValueError as exc:
+            print(f"[smoke] FATAL: --expect-sm: {exc}", file=sys.stderr)
+            return 1
         actual = f"{cc[0]}{cc[1]}"
         print(f"[smoke] expected: sm_{expected}")
         if expected != actual:
