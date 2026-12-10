@@ -40,6 +40,8 @@ def test_sm90_embedding_rejects_non_hopper_fallback(monkeypatch):
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -68,6 +70,8 @@ def test_sm90_embedding_wrapper_calls_extension_symbol(monkeypatch):
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -97,6 +101,8 @@ def test_sm90_embedding_backward_accumulates_duplicate_ids_deterministically(mon
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -148,6 +154,8 @@ def test_sm90_lm_head_wrapper_calls_extension_symbol(monkeypatch):
 
     monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(lm_head_module, "_probe_lm_head_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         lm_head_module.SM90LMHeadOp,
         "_can_use_sm90",
@@ -188,6 +196,8 @@ def test_sm90_lm_head_bf16_backward_uses_fp32_reference_vjp(monkeypatch):
 
     monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(lm_head_module, "_probe_lm_head_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         lm_head_module.SM90LMHeadOp,
         "_can_use_sm90",
