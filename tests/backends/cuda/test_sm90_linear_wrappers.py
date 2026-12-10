@@ -15,7 +15,7 @@ def _sm90_linear_available() -> bool:
             _EXT_AVAILABLE
             and hasattr(_C, "embedding_sm90_forward")
             and hasattr(_C, "lm_head_sm90_forward")
-            and torch.cuda.get_device_capability()[0] == 9
+            and torch.cuda.get_device_capability()[0] in (9, 10, 12)
         )
     except Exception:
         return False
@@ -24,8 +24,7 @@ def _sm90_linear_available() -> bool:
 requires_sm90_linear = pytest.mark.skipif(
     not _sm90_linear_available(),
     reason=(
-        "SM90 embedding/lm_head kernels require an H200/Hopper-class GPU and "
-        "KERNEL_ALIGN_FORCE_SM90=1."
+        "SM90/SM100/SM120 embedding/lm_head kernels require a Hopper/Blackwell-class GPU."
     ),
 )
 
