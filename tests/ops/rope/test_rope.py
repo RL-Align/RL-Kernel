@@ -295,9 +295,9 @@ class TestCandidateRoPELayouts:
         try:
             from rl_engine.backends.cuda.rope.rope import RoPESM90Op
 
-            # SM90 kernel may be present in a prebuilt extension on SM86 hosts;
-            # only add the candidate when the active device can actually launch it.
-            if torch.cuda.get_device_capability(0)[0] == 9:
+            # The CUDA rotate-half kernel is arch-agnostic (SM90/SM100/SM120); add
+            # the candidate whenever the active device can actually launch it.
+            if torch.cuda.get_device_capability(0)[0] in (9, 10, 12):
                 ops.append(("cuda-sm90", RoPESM90Op()))
         except RuntimeError:
             pass
