@@ -37,11 +37,11 @@ python -m rl_engine.integrations.orchestrators.miles.readback /path/to/readback 
     --expect-workers <number of training workers>
 ```
 
-The command exits 0 only when every expected worker left a readback file, the workers
-agree on one plan, no fallback was recorded, and every RL-Kernel route selected by the
-plan has an installed hook. Add `--require-execution` once training has run to also
-demand an execution record per RL-Kernel route (an RL-Kernel backend, a positive call
-count). Add `--json` for a machine-readable report.
+The command exits 0 only when every expected worker left a readback file under its own
+PID, the workers agree on one plan, no fallback was recorded, and every RL-Kernel route
+selected by the plan has an installed hook. Add `--require-execution` once training has
+run to also demand an execution record per RL-Kernel route (an RL-Kernel backend, a
+positive call count). Add `--json` for a machine-readable report.
 
 The readback file is a per-process snapshot: `call_count` is written when a route first
 executes and when its route fingerprint changes, plus once at process exit. A worker that

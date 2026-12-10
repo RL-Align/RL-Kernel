@@ -105,7 +105,39 @@ def test_missing_worker_file_is_reported(tmp_path):
     report = audit_readbacks(tmp_path, expected_workers=2)
 
     assert not report.healthy
-    assert any("expected 2 worker" in problem for problem in report.problems)
+    assert "expected 2 worker readback files, found 1" in report.problems
+    assert "expected 2 distinct worker PIDs, found 1" in report.problems
+
+
+@pytest.mark.parametrize("expected_workers", [None, 2], ids=["uncounted", "counted"])
+def test_duplicate_worker_pid_is_reported(tmp_path, expected_workers):
+    _write(tmp_path, 101, _healthy_logp_r())
+    _write(tmp_path, 101, _healthy_logp_r(framework="vllm"), name="vllm-training-101.json")
+
+    report = audit_readbacks(tmp_path, expected_workers=expected_workers)
+
+    assert not report.healthy
+    assert (
+        "duplicate worker readback files for pid 101: "
+        "megatron-training-101.json, vllm-training-101.json"
+    ) in report.problems
+    distinct_problems = [
+        problem for problem in report.problems if "distinct worker PIDs" in problem
+    ]
+    assert distinct_problems == (
+        ["expected 2 distinct worker PIDs, found 1"] if expected_workers else []
+    )
+
+
+def test_unparseable_file_name_cannot_pad_the_worker_count(tmp_path):
+    _write(tmp_path, 101, _healthy_logp_r())
+    _write(tmp_path, 101, _healthy_logp_r(), name="readback.json")
+
+    report = audit_readbacks(tmp_path, expected_workers=2)
+
+    assert not report.healthy
+    assert "expected 2 worker readback files, found 2" not in report.problems
+    assert "expected 2 distinct worker PIDs, found 1" in report.problems
 
 
 def test_empty_directory_is_reported(tmp_path):
@@ -175,15 +207,18 @@ def test_rl_kernel_route_with_foreign_backend_is_reported(tmp_path):
     assert any("not an RL-Kernel backend" in problem for problem in report.workers[0].problems)
 
 
-def test_zero_call_count_is_reported(tmp_path):
+@pytest.mark.parametrize("call_count", [0, -1])
+def test_non_positive_call_count_is_reported(tmp_path, call_count):
     payload = _healthy_logp_r()
-    payload["operators"]["logp"]["call_count"] = 0
+    payload["operators"]["logp"]["call_count"] = call_count
     _write(tmp_path, 101, payload)
 
     report = audit_readbacks(tmp_path, require_execution=True)
 
     assert not report.healthy
-    assert any("call_count 0" in problem for problem in report.workers[0].problems)
+    assert any(
+        f"non-positive call_count {call_count}" in problem for problem in report.workers[0].problems
+    )
 
 
 @pytest.mark.parametrize("value", [None, "bad", "4", 4.0, True])
