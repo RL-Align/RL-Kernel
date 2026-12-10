@@ -12,9 +12,10 @@ from rl_engine.utils.logger import logger
 _SUPPORTED_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
 
-def _is_hopper(device: torch.device) -> bool:
+def _is_sm90_or_newer(device: torch.device) -> bool:
+    """Plain gather kernel is valid on SM90/SM100/SM120 (Hopper + Blackwell)."""
     try:
-        return torch.cuda.get_device_capability(device)[0] == 9
+        return torch.cuda.get_device_capability(device)[0] in (9, 10, 12)
     except Exception:
         return False
 
@@ -115,14 +116,14 @@ class SM90EmbeddingOp(torch.nn.Module):
         if not _EXT_AVAILABLE or not hasattr(_C, "embedding_sm90_forward"):
             raise RuntimeError(
                 "embedding_sm90_forward is not compiled into the extension. "
-                "Rebuild on Hopper with KERNEL_ALIGN_FORCE_SM90=1."
+                "Rebuild the CUDA extension for the target arch (e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
             )
         logger.info("Successfully linked to precompiled _C.embedding_sm90_forward kernel.")
 
     def forward(self, token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if not self._can_use_sm90(token_ids, weight):
             raise RuntimeError(
-                "SM90EmbeddingOp requires Hopper CUDA bf16/fp16/fp32 inputs; "
+                "SM90EmbeddingOp requires SM90/SM100/SM120 CUDA bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
         return _SM90EmbeddingFunction.apply(token_ids, weight, False)
@@ -130,7 +131,7 @@ class SM90EmbeddingOp(torch.nn.Module):
     def forward_fp32(self, token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         if not self._can_use_sm90(token_ids, weight):
             raise RuntimeError(
-                "SM90EmbeddingOp requires Hopper CUDA bf16/fp16/fp32 inputs; "
+                "SM90EmbeddingOp requires SM90/SM100/SM120 CUDA bf16/fp16/fp32 inputs; "
                 "Native/Triton fallback is forbidden"
             )
         return _SM90EmbeddingFunction.apply(token_ids, weight, True)
@@ -141,7 +142,7 @@ class SM90EmbeddingOp(torch.nn.Module):
             token_ids.is_cuda
             and weight.is_cuda
             and token_ids.device == weight.device
-            and _is_hopper(weight.device)
+            and _is_sm90_or_newer(weight.device)
             and weight.dim() == 2
             and weight.dtype in _SUPPORTED_DTYPES
         )

@@ -32,7 +32,7 @@ The op exposes the WS1 dual-path contract:
 | Backend | Wrapper | Native symbol | Status |
 | --- | --- | --- | --- |
 | PyTorch fallback | `NativeEmbeddingOp` | None | fp32 ground-truth reference; CPU and any GPU. |
-| CUDA SM90 (H200/Hopper) | `SM90EmbeddingOp` | `_C.embedding_sm90_forward` | Single-card batch-invariant forward backend; deterministic duplicate-id backward in the wrapper. |
+| CUDA (SM90/SM100/SM120) | `SM90EmbeddingOp` | `_C.embedding_sm90_forward` | Plain CUDA gather (no TMA/WGMMA), built for SM90/SM100/SM120; single-card batch-invariant forward; deterministic duplicate-id backward in the wrapper. |
 | Ascend NPU | `AscendEmbeddingOp` | `_C_npu.embedding_ascend` | Batch-invariant Ascend C forward (pure row copy); reuses the SM90 op's deterministic sorted-segment backward. |
 | Triton | `TritonEmbeddingOp` | `_embedding_fwd`, `_embedding_bwd` | CUDA gather with deterministic, atomic-free sorted-segment backward. |
 | ROCm | N/A | N/A | Falls back to the PyTorch native reference. |
@@ -52,7 +52,7 @@ function: no randomness, no in-place mutation, device/dtype follow the inputs.
 
 `kernel_registry.get_op("embedding")` resolves through the `OpBackend` priority map. On
 CPU, ROCm, and CUDA devices without the SM90 extension, dispatch uses the PyTorch native op
-(`PYTORCH_NATIVE_EMBEDDING`). On H200/Hopper-class builds that expose `_C.embedding_sm90_forward`,
+(`PYTORCH_NATIVE_EMBEDDING`). On SM90/SM100/SM120 builds that expose `_C.embedding_sm90_forward`,
 the CUDA SM90 single-card batch-invariant backend is prepended and the native op remains
 the fallback.
 
@@ -93,7 +93,7 @@ out = F.embedding(token_ids.long(), weight).to(torch.float32)
 
 ## Performance Notes
 
-The SM90 backend is a simple single-card forward gather for H200/Hopper builds. It is
+The CUDA backend is a simple single-card forward gather for SM90/SM100/SM120 builds. It is
 not a TP/vocab-parallel integration path; downstream fused kernels carry their own
 benchmarks and are measured against the PyTorch reference for correctness. Its backward
 path is intentionally conservative: token ids are sorted, duplicate ids are reduced in

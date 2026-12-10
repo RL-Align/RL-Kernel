@@ -1036,13 +1036,13 @@ class KernelRegistry:
                     "using generic linear-logp backend."
                 )
             sm90_embedding_compiled = _EXT_AVAILABLE and hasattr(_C, "embedding_sm90_forward")
-            if sm90_embedding_compiled and cc_major == 9:
+            if sm90_embedding_compiled and cc_major in (9, 10, 12):
                 embedding_list = self._priority_map["cuda"]["embedding"]
                 if OpBackend.CUDA_SM90_EMBEDDING not in embedding_list:
                     embedding_list.insert(0, OpBackend.CUDA_SM90_EMBEDDING)
 
             sm90_lm_head_compiled = _EXT_AVAILABLE and hasattr(_C, "lm_head_sm90_forward")
-            if sm90_lm_head_compiled and cc_major == 9:
+            if sm90_lm_head_compiled and cc_major in (9, 10, 12):
                 lm_head_list = self._priority_map["cuda"]["lm_head"]
                 if OpBackend.CUDA_SM90_LM_HEAD not in lm_head_list:
                     lm_head_list.insert(0, OpBackend.CUDA_SM90_LM_HEAD)
