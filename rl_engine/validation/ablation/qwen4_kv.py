@@ -40,7 +40,7 @@ def nvfp4_quantize(value: Tensor) -> tuple[Tensor, Tensor]:
         + (abs_x >= 3.5 * s).to(torch.int32)
         + (abs_x > 5.0 * s).to(torch.int32)
     )
-    sign = (x_f32.view(torch.int32) >> 31) & 1
+    sign = (x_f32.contiguous().view(torch.int32) >> 31) & 1
     nibbles = (code | (sign << 3)).reshape(*lead_shape, dim // 2, 2)
     packed = (nibbles[..., 0] | (nibbles[..., 1] << 4)).to(torch.uint8).contiguous()
     return packed, scales
@@ -62,7 +62,9 @@ def nvfp4_dequantize(
         raise ValueError("codes and scales leading shapes must match")
     if codes.shape[-1] == 0 or codes.shape[-1] != scales.shape[-1] * (GROUP_SIZE // 2):
         raise ValueError("codes last dimension must equal 8 * scales.shape[-1]")
-    scales_fp8 = scales.view(torch.float8_e4m3fn) if scales.dtype == torch.uint8 else scales
+    scales_fp8 = (
+        scales.contiguous().view(torch.float8_e4m3fn) if scales.dtype == torch.uint8 else scales
+    )
     lo = (codes & 0x0F).to(torch.int32)
     hi = (codes >> 4).to(torch.int32)
     nibbles = torch.stack((lo, hi), dim=-1).flatten(-2)

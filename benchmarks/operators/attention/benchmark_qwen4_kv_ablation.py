@@ -50,7 +50,7 @@ def _resolve_nvfp4_ops(parser, *, require_cuda_ext: bool):
         probe = torch.zeros((1, DIM), device="cuda", dtype=torch.bfloat16)
         roundtrip(probe)
         return "qw4_21_cuda", quantize, dequantize, roundtrip
-    except (ImportError, RuntimeError) as exc:
+    except (ImportError, RuntimeError, TypeError, AttributeError, OSError) as exc:
         if require_cuda_ext:
             parser.error(f"QW4-21 CUDA NVFP4 extension unavailable ({exc})")
         return "pytorch_reference", nvfp4_quantize, nvfp4_dequantize, nvfp4_roundtrip
@@ -121,7 +121,11 @@ def _benchmark_readers(write, roundtrip, rand):
     from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
     from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 
-    length, blocks = 2051, 512
+    # 512 compressed 4-token QSA blocks (2048 tokens) + 3-token causal tail = 2051 logical tokens,
+    # mapped onto cdiv(2051, 16) = 129 physical 16-token KV cache pages via `table`.
+    compress_ratio = 4
+    qsa_blocks = 512
+    length = qsa_blocks * compress_ratio + 3
     pages = triton.cdiv(length, PAGE_SIZE)
     shape = (pages, PAGE_SIZE, HEADS, DIM)
     key, value = rand((pages * PAGE_SIZE, HEADS, DIM)), rand((pages * PAGE_SIZE, HEADS, DIM))
@@ -147,10 +151,15 @@ def _benchmark_readers(write, roundtrip, rand):
         q8 = rand((rows, 16, DIM)).to(torch.float8_e4m3fn)
         query, gate = q8.bfloat16(), rand(q8.shape)
         out = torch.empty_like(query)
-        block_ids = torch.arange(blocks, device="cuda", dtype=torch.int32).repeat(rows, 1)
+        block_ids = torch.arange(qsa_blocks, device="cuda", dtype=torch.int32).repeat(rows, 1)
         requests = torch.zeros(rows, device="cuda", dtype=torch.int32)
         positions = torch.full((rows,), length - 1, device="cuda", dtype=torch.int64)
-        kwargs = {"out": out, "output_gate": gate, "positions": positions, "compress_ratio": 4}
+        kwargs = {
+            "out": out,
+            "output_gate": gate,
+            "positions": positions,
+            "compress_ratio": compress_ratio,
+        }
         shared = (block_ids, table, requests)
         runs = {
             "bf16": partial(qsa_sparse_paged_attention, query, *bf16, *shared, False, **kwargs),
@@ -164,7 +173,9 @@ def _benchmark_readers(write, roundtrip, rand):
                 v_scale=scales[1],
                 **kwargs,
             ),
-            "nvfp4_kv": partial(qsa_nvfp4_triton, query, *fp4, *shared, positions, 4, out, gate),
+            "nvfp4_kv": partial(
+                qsa_nvfp4_triton, query, *fp4, *shared, positions, compress_ratio, out, gate
+            ),
         }
         drift = {}
         for name, run in runs.items():
@@ -209,7 +220,7 @@ def main():
             from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import (
                 qsa_store_nvfp4_cache as vllm_write,
             )
-        except ModuleNotFoundError as exc:
+        except (ImportError, OSError) as exc:
             parser.error(f"vLLM Qwen4 NVFP4 operators unavailable ({exc})")
 
     def rand(shape):
@@ -287,14 +298,26 @@ def main():
             torch.testing.assert_close(cache, expected, rtol=0, atol=0)
             times["paged_write_us"] = _median_us(
                 {
-                    "rlkernel_quantize_scatter": rlk_write,
+                    f"rlkernel_{backend_name}_quantize_scatter": rlk_write,
                     "vllm_fused_write": native_write,
                 }
             )
         print(json.dumps({"tokens": tokens, **times}), flush=True)
 
-    if vllm_write is not None and torch.cuda.get_device_capability()[0] in (11, 12):
-        _benchmark_readers(vllm_write, roundtrip, rand)
+    if vllm_write is not None:
+        capability_major = torch.cuda.get_device_capability()[0]
+        if capability_major in (11, 12):
+            _benchmark_readers(vllm_write, roundtrip, rand)
+        else:
+            print(
+                json.dumps(
+                    {
+                        "reader_benchmark_skipped_major": capability_major,
+                        "reason": "qsa_nvfp4_triton reader benchmark targets SM110/SM120",
+                    }
+                ),
+                flush=True,
+            )
 
 
 if __name__ == "__main__":

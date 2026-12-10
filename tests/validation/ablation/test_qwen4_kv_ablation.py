@@ -49,12 +49,28 @@ def test_nvfp4_reference_preserves_signed_zero_ties_and_scale_clamps():
     codes, scales = nvfp4_quantize(row)
     restored = nvfp4_dequantize(codes, scales, out_dtype=torch.float32)
     assert (codes[0, 0].item() & 0x0F) == 0x08  # -0.0 preserves sign bit
-    assert restored[0, :8].tolist() == [-0.0, 0.0, -1.0, 1.0, 2.0, 2.0, 4.0, 6.0]
+    assert restored[0, :8].tolist() == [0.0, 0.0, -1.0, 1.0, 2.0, 2.0, 4.0, 6.0]
+    # Python treats -0.0 == 0.0, so verify the dequantized sign bits explicitly.
+    assert torch.signbit(restored[0, 0]).item() is True
+    assert torch.signbit(restored[0, 1]).item() is False
     assert scales[1, 0].float().item() == SCALE_MIN
     assert scales[2, 0].float().item() == SCALE_MAX
     assert torch.equal(
         nvfp4_roundtrip(row.bfloat16()).view(torch.int16),
         nvfp4_dequantize(codes, scales).view(torch.int16),
+    )
+
+    # Non-contiguous FP32 input and non-contiguous uint8 scale slice from packed_rows.
+    strided_fp32 = row.t().contiguous().t()
+    assert not strided_fp32.is_contiguous()
+    strided_codes, strided_scales = nvfp4_quantize(strided_fp32)
+    assert torch.equal(strided_codes, codes)
+    packed = packed_rows(codes, scales)
+    sliced_scales = packed[..., -1:]
+    assert not sliced_scales.is_contiguous()
+    assert torch.equal(
+        nvfp4_dequantize(packed[..., :-1], sliced_scales, out_dtype=torch.float32),
+        restored,
     )
 
     non_finite = torch.zeros((1, 16), dtype=torch.bfloat16)
