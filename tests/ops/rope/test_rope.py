@@ -330,6 +330,20 @@ class TestCandidateRoPELayouts:
             got = op.forward(packed, packed_pos, theta=QWEN3_THETA).float()
             assert torch.allclose(got, gold, atol=2e-2, rtol=1.6e-2), name
 
+    def test_empty_batch_kernel_does_not_leave_pending_error(self):
+        from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+
+        if not _EXT_AVAILABLE or not hasattr(_C, "rope_apply_sm90"):
+            pytest.skip("rope_apply_sm90 not compiled")
+        # n_rows == 0 with a valid sequence length exercises the <<<0, threads>>>
+        # launch path; it must return early instead of leaving a sticky CUDA error.
+        x = torch.empty(0, QWEN3_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        cos = torch.empty(4, QWEN3_HEAD_DIM // 2, device="cuda", dtype=torch.float32)
+        sin = torch.empty(4, QWEN3_HEAD_DIM // 2, device="cuda", dtype=torch.float32)
+        out = _C.rope_apply_sm90(x, cos, sin, 1.0)
+        assert out.shape == (0, QWEN3_HEAD_DIM)
+        torch.cuda.synchronize()  # raises if a bad launch left a pending error
+
 
 # ---------------------------------------------------------------------------
 # Ascend C candidate
