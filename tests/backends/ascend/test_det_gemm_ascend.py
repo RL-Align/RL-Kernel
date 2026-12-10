@@ -296,3 +296,28 @@ class TestAscendDetGemmBackward:
         actual = _C_npu.det_gemm_ascend_da(dc, b)
 
         assert torch.equal(actual, expected)
+
+    def test_linear_backward_large_vocab_reduction_matches_reference(self):
+        # #761: DetGemmAscendOp.linear backward computes dA = grad @ weight,
+        # i.e. a reduction over the vocab-sized N (=151936) that the old
+        # TREE_DEPTH=10 cap rejected. Small M/K keep the tree reference cheap.
+        # weight has no grad, so only dA is produced.
+        op = _get_op()
+        m, k, n = 2, 64, 151936
+        a = _rand(m, k, seed=20).requires_grad_(True)
+        weight = _rand(n, k, seed=21)  # physical [N, K]
+        g = _rand(m, n, seed=22)
+        op.linear(a, weight).backward(g)
+        ref = _k_tree_gemm(g, weight)  # dA = grad[M,N] @ weight[N,K], R=N=151936
+        assert tuple(a.grad.shape) == (m, k)
+        torch.testing.assert_close(a.grad.float(), ref.float(), atol=_ATOL, rtol=_RTOL)
+
+    def test_reduction_above_max_r_raises(self):
+        # MAX_R = TREE_LEAF << TREE_DEPTH = 32 * 2^13 = 262144. One past the
+        # widened boundary must fail closed in the host dispatch (#761).
+        op = _get_op()
+        r = (32 << 13) + 1  # 262145
+        a = _rand(1, r, seed=23)
+        b = _rand(r, 32, seed=24)
+        with pytest.raises(RuntimeError, match=r"R must be <= 262144"):
+            op(a, b)
