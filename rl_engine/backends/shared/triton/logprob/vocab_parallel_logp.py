@@ -12,7 +12,9 @@ both CUDA and ROCm from one source:
   tile is walked in ``BLOCK_V`` chunks measured from the tile start, and masked
   lanes contribute the reduction identity, so the reduction order depends only
   on ``BLOCK_V`` (not on the tile's position in the shard, the padding, or the
-  storage dtype) and TP=n stays bitwise equal to TP=1.
+  storage dtype) and TP=n stays bitwise equal to TP=1. Each chunk's sum of
+  exponentials runs the adjacent-pair tree (``pair_tree``), so the order is also
+  independent of Triton's lowering of a block reduction.
 * ``_vocab_logp_backward_kernel``: fused elementwise
   ``coef_logp * (onehot - p) + coef_lse * p`` with ``p = exp(z - lse)`` on
   finite rows, ``0`` on non-finite rows and padding columns.
@@ -26,6 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
 from rl_engine.contracts.operators.logprob import LogprobContract
 from rl_engine.reference.logprob.vocab_parallel_logp import (
     DEFAULT_NUM_VOCAB_TILES,
@@ -76,7 +79,7 @@ def _vocab_tile_stats_kernel(
         values = tl.load(
             logits_ptr + row_base + cols, mask=cols < real_end, other=float("-inf")
         ).to(tl.float32)
-        tile_sum += tl.sum(tl.exp(values - max_safe))
+        tile_sum += pair_tree_sum(tl.exp(values - max_safe))
     tile_sum = tl.where(empty, 0.0, tile_sum)
 
     out = row.to(tl.int64) * local_tiles + tile

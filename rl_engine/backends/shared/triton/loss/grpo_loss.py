@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from rl_engine.backends.shared.triton.loss.ratio_kl import TritonRatioKLOp
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
 
 
 def _next_pow2(x: int) -> int:
@@ -45,9 +46,12 @@ def _group_norm_kernel(
     rewards = tl.load(rewards_ptr + start + offs, mask=keep, other=0.0).to(tl.float32)
 
     count = (end - start).to(tl.float32)
-    mean = tl.sum(rewards, axis=0) / count
+    # Both sums run the adjacent-pair tree (pair_tree): masked lanes are +0.0, so the order of the
+    # additions depends neither on GROUP_BLOCK (the largest group in the batch) nor on Triton's
+    # lowering of a block reduction. The launch turns FP fusion off (see group_advantages).
+    mean = pair_tree_sum(rewards) / count
     # Population variance (unbiased=False): E[x^2] - E[x]^2. Masked lanes are 0.
-    sq_mean = tl.sum(rewards * rewards, axis=0) / count
+    sq_mean = pair_tree_sum(rewards * rewards) / count
     std = tl.sqrt(tl.maximum(sq_mean - mean * mean, 0.0))
     std = tl.maximum(std, eps)
 
@@ -157,12 +161,16 @@ class TritonGRPOLossOp:
 
         # TODO: for larger groups, implement a tiled reduction version of the
         # kernel that can handle >1024 sequences per group.
+        # enable_fp_fusion=False: with fusion, ptxas may fold a square into the first addition of
+        # the tree as an FMA, and whether it does follows the block's register layout, i.e.
+        # GROUP_BLOCK; a group's advantages then change bytes with the largest group of the batch.
         _group_norm_kernel[(num_groups,)](
             flat,
             bounds,
             adv,
             float(eps),
             GROUP_BLOCK=_next_pow2(max_group),
+            enable_fp_fusion=False,
         )
         return adv
 
