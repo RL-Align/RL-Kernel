@@ -44,16 +44,19 @@ Code: RL-Kernel at the head of #1064, verl-omni at `d87ba13`. Times are medians 
 
 | GPUs | arm | step | gen | old_log_prob | update_actor | update_weights | peak MiB / GPU | gate |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| 2 x 4 H100 (94 GB) | RL-Kernel R/R | **72.10** | 28.51 | 8.28 | 27.77 | 5.72 | 80,079 | 0 on 8/8 steps |
-| | RL-Kernel, servers awake (`awake`) | 65.87 | 25.99 | 8.12 | 28.18 | 1.94 | 80,313 | 0 on 8/8 steps |
-| | stock P/P (FA3 pair) | **74.53** | 28.42 | 13.20 | 24.89 | 5.47 | 65,293 | gap max 2.1e-5 .. 1.3e-4 |
+| 2 x 4 H100 (94 GB) | RL-Kernel R/R | **71.76** | 28.17 | 8.11 | 28.41 | 4.95 | 79,999 | 0 on 8/8 steps |
+| | RL-Kernel, servers awake (`awake`) | 65.87 ¹ | 25.99 | 8.12 | 28.18 | 1.94 | 80,313 | 0 on 8/8 steps |
+| | stock P/P (FA3 pair) | **74.71** | 28.63 | 13.25 | 25.00 | 5.50 | 62,747 | gap max 3.55e-5 .. 1.15e-4 |
 | 2 x 4 B200 | RL-Kernel R/R | **47.91** | 19.52 | 4.81 | 17.84 | 4.87 | 81,026 | 0 on 8/8 steps |
 | | RL-Kernel, servers awake (`awake`) | 42.15 | 16.40 | 4.77 | 18.20 | 2.23 | 81,212 | 0 on 8/8 steps |
 | | stock P/P (SDPA pair) | **45.42** | 20.56 | 4.56 | 14.46 | 4.20 | 68,988 | gap max 2.1e-5 .. 1.1e-4 |
 
 Where the reference numbers come from:
 
-- H100 rows: three runs on the same stack, 2026-12-10. The stock run was on other nodes, about 7 h later.
+- H100 rows: R/R and stock back to back on the same two nodes, 2026-12-10. ¹ The awake run is from the same
+  stack on another pair of nodes, earlier the same day.
+- 100 steps of the same workload (`STEPS=100`), every gate 0 at all 100 steps for R/R: H100 R/R 74.94 s per step;
+  B200 R/R 45.27 s, stock 44.14 s (stock's log-prob gap non-zero at all 100 steps).
 - B200 rows: three runs back to back on the same two nodes.
 - Each run takes 30-35 minutes, including model load.
 
