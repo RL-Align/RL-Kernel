@@ -37,6 +37,18 @@ class _H3QKRMSNormCuda(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x2, weight, rstd = ctx.saved_tensors
+        if not ctx.needs_input_grad[1]:
+            # a frozen weight: only the row-local dx (the same launch as the full backward's)
+            dx = _C.h3_rmsnorm_backward_dx(
+                grad.contiguous().view_as(x2), x2, weight.contiguous(), rstd, None, None, None
+            )
+            record_backward(
+                "h3_qk_rmsnorm_d128",
+                kernel_id="rl_engine._C.h3_rmsnorm_backward_dx",
+                impl="row_local_dx",
+                family="cuda",
+            )
+            return dx.view(ctx.x_shape), None, None
         dx, dweight = _C.h3_rmsnorm_backward(
             grad.contiguous().view_as(x2), x2, weight.contiguous(), rstd
         )

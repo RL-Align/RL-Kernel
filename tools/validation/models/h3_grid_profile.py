@@ -199,12 +199,20 @@ def summarize(rows: list[dict]) -> dict:
         cat: {**{k: round(v, 3) for k, v in parts.items()}, "total": round(sum(parts.values()), 3)}
         for cat, parts in sorted(by_cat.items(), key=lambda kv: -sum(kv[1].values()))
     }
-    return {"kernel_ms_total": round(total, 3), "categories": out}
+    return {
+        "kernel_ms_total": round(total, 3),
+        # how launch-bound the pass is: kernel launches, and the copies to the host among them
+        # (each one a point where the host waits for the GPU)
+        "launches": sum(r["calls"] for r in rows),
+        "host_copies": sum(r["calls"] for r in rows if "Memcpy DtoH" in r["kernel"]),
+        "categories": out,
+    }
 
 
 def _phase(name, fn, repeats, out_dir, rank, trace):
     fn()  # warm-up
     torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
     walls = []
     for i in range(repeats):
         last = i == repeats - 1
@@ -231,13 +239,40 @@ def _phase(name, fn, repeats, out_dir, rank, trace):
         with open(path, "rb") as src, gzip.open(str(path) + ".gz", "wb") as dst:
             shutil.copyfileobj(src, dst)
         path.unlink()
+    summary = summarize(rows)
     return {
         "wall_s": walls,
         "wall_s_median": statistics.median(walls),
         "profiled_wall_s": walls[-1],
-        **summarize(rows),
+        # wall time of the unprofiled repeats that no kernel accounts for (host work and waiting)
+        "host_ms": round(
+            1e3 * statistics.median(walls[:-1] or walls) - summary["kernel_ms_total"], 3
+        ),
+        "peak_bytes": torch.cuda.max_memory_allocated(),
+        **summary,
         "rows": rows,
     }
+
+
+def _setup_times(actor, repeats: int) -> dict:
+    """Host time of what a pass sets up before its first kernel: building the operator set (the
+    rollout's per-call ``CandidateOps()``) and entering and leaving the execution context."""
+
+    def timed(fn):
+        walls = []
+        for _ in range(max(repeats, 3)):
+            torch.cuda.synchronize()
+            began = time.perf_counter()
+            fn()
+            torch.cuda.synchronize()
+            walls.append(time.perf_counter() - began)
+        return round(1e3 * statistics.median(walls), 3)
+
+    def context():
+        with actor._execution():
+            pass
+
+    return {"candidate_ops_ms": timed(hb.CandidateOps), "execution_context_ms": timed(context)}
 
 
 def main() -> None:
@@ -334,9 +369,11 @@ def main() -> None:
         "phases": {},
     }
     fns = {"train": train, "forward": forward}
+    report["setup"] = _setup_times(actor, args.repeats)
+    peak = torch.cuda.max_memory_allocated()  # each phase resets the counter for its own peak
     for name in phases:
         report["phases"][name] = _phase(name, fns[name], args.repeats, args.out, rank, args.trace)
-    report["peak_bytes"] = torch.cuda.max_memory_allocated()
+    report["peak_bytes"] = max([peak] + [p["peak_bytes"] for p in report["phases"].values()])
     report["kernels"] = kernels
     everyone = [None] * world
     dist.all_gather_object(everyone, report)
@@ -345,6 +382,10 @@ def main() -> None:
         brief = {
             name: {
                 "wall_s_median": [round(r["phases"][name]["wall_s_median"], 3) for r in everyone],
+                "host_ms": everyone[0]["phases"][name]["host_ms"],
+                "launches": everyone[0]["phases"][name]["launches"],
+                "host_copies": everyone[0]["phases"][name]["host_copies"],
+                "peak_gib": [round(r["phases"][name]["peak_bytes"] / 2**30, 1) for r in everyone],
                 "rank0": {
                     c: v["total"] for c, v in everyone[0]["phases"][name]["categories"].items()
                 },

@@ -328,6 +328,12 @@ def main() -> None:
     ap.add_argument("--repeat", action="store_true")
     ap.add_argument("--pp", type=int, default=1, help="pipeline stages")
     ap.add_argument("--dp", type=int, default=1, help="data-parallel replicas of the grid")
+    ap.add_argument(
+        "--collective-mib",
+        type=int,
+        help="capacity of the TP collective in MiB (default 256): a small value sends the FP32 "
+        "partials through it in column slices, the path of sequences above 12,483 rows",
+    )
     ap.add_argument("--schedule", choices=pipe.SCHEDULES, default="1f1b")
     ap.add_argument("--repeat-schedule", choices=pipe.SCHEDULES, default="serial")
     ap.add_argument(
@@ -386,6 +392,7 @@ def main() -> None:
             cp_mode=args.cp_mode,
             lora_gemm=args.lora_gemm,
             dp=args.dp,
+            collective_bytes=None if args.collective_mib is None else args.collective_mib << 20,
         )
     transformer = args.checkpoint / "transformer"
 

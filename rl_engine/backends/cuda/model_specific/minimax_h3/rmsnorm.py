@@ -22,6 +22,10 @@ from rl_engine.reference.minimax_h3.rmsnorm import (
 KERNEL_ID = "rl_engine._C.h3_rmsnorm_forward"
 BACKWARD_IMPL = "row_local_dx_tiled_dweight_sorted_table_grads"
 BACKWARD_KERNEL_ID = "torch.argsort[stable]+rl_engine._C.h3_rmsnorm_backward"
+# The backward of a norm whose weight and modulation table need no gradient (a frozen base under
+# LoRA): only the row-local ``dx``, from the kernel the full backward launches for it.
+DX_BACKWARD_IMPL = "row_local_dx"
+DX_BACKWARD_KERNEL_ID = "rl_engine._C.h3_rmsnorm_backward_dx"
 
 
 def h3_rmsnorm_available() -> bool:
@@ -45,6 +49,14 @@ class _H3RMSNormCuda(torch.autograd.Function):
     def backward(ctx, grad):
         x2, weight, rstd, shift, scale, index = ctx.saved_tensors
         g2 = grad.contiguous().view_as(x2)
+        if not any(ctx.needs_input_grad[1:4]):
+            # nothing asks for dweight, d_shift or d_scale: skip their tiles and reductions
+            # (dx is the same launch of the same kernel as below, so the same bytes)
+            dx = _C.h3_rmsnorm_backward_dx(g2, x2, weight.contiguous(), rstd, shift, scale, index)
+            record_backward(
+                "h3_rmsnorm", kernel_id=DX_BACKWARD_KERNEL_ID, impl=DX_BACKWARD_IMPL, family="cuda"
+            )
+            return dx.view(ctx.x_shape), None, None, None, None, None
         if not ctx.modulated:
             dx, dweight = _C.h3_rmsnorm_backward(g2, x2, weight.contiguous(), rstd)
             d_shift = d_scale = None

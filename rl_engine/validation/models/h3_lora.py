@@ -333,25 +333,25 @@ def lora_digests(model) -> dict[str, str]:
     """``{"<block>.<target>.<part>": SHA-256 of dtype, shape and bytes}`` of every LoRA shard the
     model holds (``attach_lora`` / ``install_lora_shards``)."""
 
-    from rl_engine.integrations.engines.rollout.vllm.h3_omni_model import tensor_digest
+    from rl_engine.integrations.engines.rollout.vllm.h3_omni_model import tensor_digests
     from rl_engine.validation.models import h3_parallel_model as pm
 
-    out = {}
+    held: dict[str, torch.Tensor] = {}
     for index, block in enumerate(model.transformer_blocks):
         lora = getattr(block, pm.LORA_ATTR, None)
         if lora is None:
             continue
         for target, parts in lora["tensors"].items():
             for part, t in parts.items():
-                out[f"{index}.{target}.{part}"] = tensor_digest(t)
+                held[f"{index}.{target}.{part}"] = t
     for index, block in enumerate(refiner_blocks(model)):
         lora = block.__dict__.get(REFINER_ATTR)
         if lora is None:
             continue
         for target, parts in lora["tensors"].items():
             for part, t in parts.items():
-                out[f"refiner.{index}.{target}.{part}"] = tensor_digest(t)
-    return out
+                held[f"refiner.{index}.{target}.{part}"] = t
+    return dict(zip(held, tensor_digests(list(held.values()))))
 
 
 def install_lora_shards(

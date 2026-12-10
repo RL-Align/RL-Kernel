@@ -37,6 +37,7 @@ sequence sharding are computed from the gathered rows, so they equal the unshard
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -45,6 +46,12 @@ import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import (
+    all_gather,
+    by_columns,
+    reduce_scatter,
+)
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.collectives import DeterministicCollective
 from rl_engine.distributed.algorithms.hierarchical import tree_add
@@ -135,6 +142,11 @@ def shard_gate_up(weight: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
 SPLIT_ALL_REDUCE_BYTES = 4 << 20
 
 
+# Capacity of an H3 grid's DeterministicCollective (the actor's and the rollout's): the largest
+# tensor one collective call moves.
+GRID_COLLECTIVE_BYTES = 256 << 20
+
+
 def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
     """The fixed-tree all-reduce of ``t`` over the TP ranks.
 
@@ -153,8 +165,68 @@ def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
         and t.shape[0] % world == 0
         and t.numel() * t.element_size() >= SPLIT_ALL_REDUCE_BYTES
     ):
-        return collective.all_gather(collective.reduce_scatter(t.contiguous()))
-    return collective.all_reduce(t)
+        return all_gather(collective, reduce_scatter(collective, t.contiguous()))
+    return by_columns(collective, t, collective.all_reduce)
+
+
+# --- FP32 passes around the GEMMs, one kernel each ------------------------------------------------
+
+_FUSED_UNIT_WIDTH = 4  # pieces per unit the fused kernel takes (csrc/cuda/h3/fp32_fused.cu)
+
+
+def _fused(*tensors: torch.Tensor) -> bool:
+    """Whether the fused FP32 kernels take these: contiguous FP32 CUDA tensors of one shape."""
+
+    first = tensors[0]
+    return (
+        _EXT_AVAILABLE
+        and hasattr(_C, "h3_fp32_unit_sum")
+        and first.is_cuda
+        and all(
+            t.dtype == torch.float32 and t.is_contiguous() and t.shape == first.shape
+            for t in tensors
+        )
+    )
+
+
+def unit_sum(units: Sequence[Sequence[torch.Tensor]]) -> torch.Tensor:
+    """The canonical-unit sum of FP32 pieces: each unit's pieces added in order, then the units by
+    the balanced tree (``tree_add``).
+
+    On CUDA one kernel with exactly those additions (``h3_fp32_unit_sum``), so the bytes are the
+    eager sum's; it reads every piece once, so all pieces of a call are alive together."""
+
+    width = len(units[0]) if units else 0
+    if any(len(unit) != width for unit in units) or not width:
+        raise ValueError("every unit needs the same, non-zero number of pieces")
+    flat = [piece for unit in units for piece in unit]
+    if len(flat) == 1:
+        return flat[0]
+    if len(units) in (1, 2, 4, 8) and width <= _FUSED_UNIT_WIDTH and _fused(*flat):
+        return _C.h3_fp32_unit_sum(flat, len(units))
+    sums = []
+    for unit in units:
+        acc = unit[0]
+        for piece in unit[1:]:
+            acc = acc + piece
+        sums.append(acc)
+    return tree_add(sums)
+
+
+def scaled_add_cast(
+    base: torch.Tensor, low: torch.Tensor, scale: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """``(base + scale * low).to(dtype)`` for FP32 ``base`` and ``low``.
+
+    On CUDA one kernel with the same product, sum and cast (``h3_fp32_scaled_add_cast``), so the
+    bytes are the eager ones. ``scale=1.0`` is the plain ``(base + low).to(dtype)`` (the product
+    by one is exact)."""
+
+    if dtype in (torch.float32, torch.bfloat16, torch.float16) and _fused(base, low):
+        return _C.h3_fp32_scaled_add_cast(base, low, float(scale), dtype)
+    if scale == 1.0:
+        return (base + low).to(dtype)
+    return (base + scale * low).to(dtype)
 
 
 # --- Row-parallel linear (reduction over the sharded axis) ---------------------------------------
@@ -179,7 +251,7 @@ def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) ->
         )
         for i in range(local)
     ]
-    return tree_add(parts)
+    return unit_sum([[part] for part in parts])
 
 
 def _cp_rows(t: torch.Tensor, cp_shard: SeqShard | None, cp_group) -> torch.Tensor:
@@ -198,7 +270,7 @@ class _RowParallel(torch.autograd.Function):
         partial = _units_partial(x, w, tp)
         if tp > 1:
             partial = (
-                collective.reduce_scatter(partial) if scatter else all_reduce(collective, partial)
+                reduce_scatter(collective, partial) if scatter else all_reduce(collective, partial)
             )
         return partial.to(x.dtype)
 
@@ -211,7 +283,7 @@ class _RowParallel(torch.autograd.Function):
         x, w = ctx.saved_tensors
         need_x, need_w = ctx.needs_input_grad[:2]
         if ctx.scatter:  # sequence-parallel: the rows of dY are sharded; gather them (exact)
-            grad = ctx.collective.all_gather(grad.contiguous())
+            grad = all_gather(ctx.collective, grad.contiguous())
         grad = grad.contiguous()
         dx = bg.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
         # reduction over tokens: with CP the rows of every CP rank, so the token sweep is the
@@ -249,6 +321,24 @@ def row_parallel_linear(
 # --- Column-parallel linear (backward reduces over the sharded axis) ------------------------------
 
 
+def column_dx_pieces(
+    grads: Sequence[torch.Tensor], weights: Sequence[torch.Tensor], local: int, product
+) -> list[list[torch.Tensor]]:
+    """The FP32 pieces of a column-parallel ``dX``: for each of this rank's ``local`` canonical
+    units, ``product(dY block j, W block j)`` of every weight in order (``unit_sum`` adds them)."""
+
+    units = []
+    for j in range(local):
+        pieces = []
+        for grad, w in zip(grads, weights):
+            width = grad.shape[1] // local
+            pieces.append(
+                product(grad[:, j * width : (j + 1) * width], w[j * width : (j + 1) * width])
+            )
+        units.append(pieces)
+    return units
+
+
 class _ColumnParallel(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, collective, tp, gather, cp_shard, cp_group, kernel, *weights):
@@ -256,7 +346,7 @@ class _ColumnParallel(torch.autograd.Function):
         ctx.save_for_backward(x, *weights)
         ctx.collective, ctx.tp, ctx.gather = collective, tp, gather
         ctx.cp_shard, ctx.cp_group, ctx.kernel = cp_shard, cp_group, kernel
-        full_x = collective.all_gather(x) if gather else x
+        full_x = all_gather(collective, x) if gather else x
         ctx.full_x = full_x if gather else None
         return tuple(kernel(full_x, w, b_t=True) for w in weights)
 
@@ -267,22 +357,11 @@ class _ColumnParallel(torch.autograd.Function):
         full_x = ctx.full_x if ctx.gather else x
         local = UNITS // ctx.tp
         grads = [t.contiguous() for t in grads]
-        units = []
-        for j in range(local):
-            acc = None
-            for grad, w in zip(grads, weights):
-                width = grad.shape[1] // local
-                piece = ctx.kernel(
-                    grad[:, j * width : (j + 1) * width],
-                    w[j * width : (j + 1) * width],
-                    out_dtype=torch.float32,
-                )
-                acc = piece if acc is None else acc + piece
-            units.append(acc)
-        partial = tree_add(units)
+        product = functools.partial(ctx.kernel, out_dtype=torch.float32)
+        partial = unit_sum(column_dx_pieces(grads, weights, local, product))
         if ctx.tp > 1:
             partial = (
-                ctx.collective.reduce_scatter(partial)
+                reduce_scatter(ctx.collective, partial)
                 if ctx.gather
                 else all_reduce(ctx.collective, partial)
             )

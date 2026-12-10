@@ -952,7 +952,7 @@ class TestG5Pipeline:
 
 
 class _FakeDP:
-    """``all_gather_object`` / ``all_gather`` over ``dp`` threads, one per replica."""
+    """The collectives of the DP exchange over ``dp`` threads, one per replica."""
 
     def __init__(self, dp):
         import threading
@@ -971,9 +971,22 @@ class _FakeDP:
     def all_gather_object(self, out, obj, group=None):
         out[:] = self._gather(obj)
 
-    def all_gather(self, out, tensor, group=None):
-        for o, t in zip(out, self._gather(tensor.clone())):
-            o.copy_(t)
+    def all_gather_into_tensor(self, out, tensor, group=None):
+        out.copy_(torch.cat(self._gather(tensor.clone())))
+
+    def all_to_all_single(
+        self, out, tensor, output_split_sizes=None, input_split_sizes=None, group=None
+    ):
+        me = self.local.rank
+        sent = self._gather(list(tensor.clone().split(input_split_sizes)))
+        mine = [pieces[me] for pieces in sent]  # what every replica sent this one
+        assert [t.numel() for t in mine] == list(output_split_sizes)
+        out.copy_(torch.cat(mine))
+
+    def patch(self, monkeypatch):
+        for name in ("all_gather_object", "all_gather_into_tensor", "all_to_all_single"):
+            monkeypatch.setattr(ga.dist, name, getattr(self, name))
+        return self
 
     def run(self, fns):
         import threading
@@ -1000,7 +1013,7 @@ class _FakeDP:
 def _dp_actor(dp_rank, dp=2, **grid):
     g = _grid(**grid)
     g.dp, g.dp_rank, g.dp_group, g.group = dp, dp_rank, f"column{g.rank}", "replica"
-    return ga.H3GridActor(_model(), g, sp=True, strict_boundaries=False)
+    return ga.H3GridActor(_model(g.tp, g.tp_rank), g, sp=True, strict_boundaries=False)
 
 
 def _bf16(value, like):
@@ -1027,9 +1040,7 @@ def _deferred_pass(actor, n):
 
 class TestDataParallel:
     def test_the_replicas_add_every_pass_in_pass_order(self, monkeypatch):
-        fake = _FakeDP(2)
-        monkeypatch.setattr(ga.dist, "all_gather_object", fake.all_gather_object)
-        monkeypatch.setattr(ga.dist, "all_gather", fake.all_gather)
+        fake = _FakeDP(2).patch(monkeypatch)
         reference = _actor()
         for value in PASS_VALUES:  # one replica, every pass in order
             for (index, name), p in reference._by_leaf.items():
@@ -1049,23 +1060,128 @@ class TestDataParallel:
                 for first in range(0, len(PASS_VALUES), 2):
                     if first + r < len(PASS_VALUES):
                         _deferred_pass(a, first + r)
-                    a.exchange()
+                    assert a.exchange() == min(2, len(PASS_VALUES) - first)
+                    assert all(p.grad is None for p in a.parameters())  # until gather_grads
+                a.finish_grads()
 
             return run
 
         fake.run([replica(0), replica(1)])
         one_replica_sum = torch.tensor(2.0**-8, dtype=torch.bfloat16) + 1.0
         for a in replicas:
-            assert a._pending == []
+            assert a._pending == [] and a._acc is None
             for name, p, q in zip(a.names, a.parameters(), reference.parameters()):
                 assert torch.equal(p.grad, q.grad), name
                 assert float(p.grad.flatten()[0]) == 1.0 + 2.0**-7
                 assert float(p.grad.flatten()[0]) != float(one_replica_sum + 2.0**-8)
 
+    @pytest.mark.parametrize(
+        ("tp", "dp", "passes", "per_round"),
+        [(1, 8, 24, 1), (2, 4, 11, 1), (1, 8, 3, 1), (4, 2, 8, 2), (1, 4, 12, 3)],
+    )
+    def test_any_layout_gives_the_one_replica_bytes(self, monkeypatch, tp, dp, passes, per_round):
+        """Random BF16 gradients, replicas of TP1 / TP2 / TP4, a last round some replicas have no
+        pass in, several passes per exchange: the gradients are the one-replica sums in pass
+        order, on every replica."""
+
+        fake = _FakeDP(dp).patch(monkeypatch)
+
+        def bf16_actor(dp_rank=None):
+            g = _grid(tp=tp, cp=1, tp_rank=0, cp_rank=0)
+            if dp_rank is not None:
+                g.dp, g.dp_rank, g.dp_group, g.group = dp, dp_rank, "column", "replica"
+            actor = ga.H3GridActor(_model(tp=tp, tp_rank=0), g, sp=True, strict_boundaries=False)
+            for p in actor.parameters():
+                p.data = p.data.to(torch.bfloat16)
+            return actor
+
+        reference = bf16_actor()
+
+        def grad(n, i, like):  # pass n's gradient of parameter i, with signed zeros
+            gen = torch.Generator().manual_seed(1000 * n + i)
+            values = torch.randn(like.shape, generator=gen) * 2.0 ** float(n % 5)
+            values[torch.rand(like.shape, generator=gen) < 0.2] = -0.0
+            return values.to(torch.bfloat16)
+
+        def record(actor, n):
+            actor._capture = []
+            for i, p in enumerate(actor._refiner):  # arrival order is not parameter order
+                actor._refiner_hook(i, grad(n, actor._where[id(p)], p))
+            for (index, name), p in reversed(actor._by_leaf.items()):
+                actor._sink(index, name, grad(n, actor._where[id(p)], p))
+            actor._pending.append((n, actor._capture))
+
+        for n in range(passes):
+            for i, p in enumerate(reference.parameters()):
+                reference._accumulate(p, grad(n, i, p))
+        replicas = [bf16_actor(r) for r in range(dp)]
+        span = dp * per_round
+
+        def replica(r):
+            def run():
+                a = replicas[r]
+                for first in range(0, passes, span):
+                    for n in range(first + r, min(first + span, passes), dp):
+                        record(a, n)
+                    assert a.exchange() == min(span, passes - first)
+                a.finish_grads()
+                a.finish_grads()  # nothing left to gather
+
+            return run
+
+        fake.run([replica(r) for r in range(dp)])
+        for a in replicas:
+            for name, p, q in zip(a.names, a.parameters(), reference.parameters()):
+                assert p.grad.dtype == torch.bfloat16 and p.grad.shape == p.shape
+                assert torch.equal(p.grad.view(torch.int16), q.grad.view(torch.int16)), name
+        replicas[0].zero_grad()
+        assert all(p.grad is None for p in replicas[0].parameters())
+
+    @pytest.mark.parametrize(
+        ("fault", "message"),
+        [
+            ("twice", "more than one gradient"),
+            ("fewer", "reached different LoRA tensors"),
+            ("stale", "zero_grad before"),
+            ("dtype", "of one dtype"),
+        ],
+    )
+    def test_what_the_flat_exchange_cannot_add_is_refused_on_every_replica(
+        self, monkeypatch, fault, message
+    ):
+        fake = _FakeDP(2).patch(monkeypatch)
+        replicas = [_dp_actor(0), _dp_actor(1)]
+        for a in replicas:
+            for p in a.parameters():
+                p.data = p.data.to(torch.bfloat16)
+        bad = replicas[1]
+        raised = []
+
+        def replica(r):
+            def run():
+                a = replicas[r]
+                _deferred_pass(a, r)
+                if a is bad and fault == "twice":
+                    a._pending[0][1].append(a._pending[0][1][0])
+                if a is bad and fault == "fewer":
+                    a._pending[0][1].pop()
+                if a is bad and fault == "stale":
+                    a.parameters()[0].grad = torch.zeros_like(a.parameters()[0])
+                if a is bad and fault == "dtype":
+                    a.parameters()[0].data = a.parameters()[0].data.float()
+                try:
+                    a.exchange()
+                except RuntimeError as exc:
+                    raised.append(str(exc))
+
+            return run
+
+        fake.run([replica(0), replica(1)])
+        assert len(raised) == 2 and all(message in text for text in raised), raised
+        assert all(a._acc is None for a in replicas)
+
     def test_a_pass_that_ran_twice_is_refused(self, monkeypatch):
-        fake = _FakeDP(2)
-        monkeypatch.setattr(ga.dist, "all_gather_object", fake.all_gather_object)
-        monkeypatch.setattr(ga.dist, "all_gather", fake.all_gather)
+        fake = _FakeDP(2).patch(monkeypatch)
         replicas = [_dp_actor(0), _dp_actor(1)]
         for a in replicas:
             for p in a.parameters():
@@ -1111,6 +1227,77 @@ class TestDataParallel:
         assert _dp_actor(1, cp=2, cp_rank=1).replica == 3
         assert _dp_actor(0, cp=2, cp_rank=1).replica == 1
         assert _actor(cp=2, cp_rank=1).replica == 1
+
+    @pytest.mark.parametrize("tp", [2, 4])
+    def test_a_tp1_rank_holds_every_cut_of_the_lora(self, tp):
+        """Cutting what a ``tp=1`` rank holds gives the tensors a TP rank of the full LoRA gets."""
+        lora = h3_lora.make_block_lora(0, rank=R, seed=3)
+        whole = h3_lora.shard_block_lora(lora, 1, 0)
+        for rank in range(tp):
+            want = h3_lora.shard_block_lora(lora, tp, rank)
+            for target, parts in whole.items():
+                got = ga.pl.reshard_lora(target, parts, tp, rank)
+                assert list(got) == list(want[target])
+                for part, t in got.items():
+                    assert t.is_contiguous() and torch.equal(t, want[target][part])
+
+    @pytest.mark.parametrize("rollout_tp", [2, 4])
+    def test_tp1_replicas_feed_rollout_replicas_of_a_larger_tp(
+        self, tmp_path, monkeypatch, rollout_tp
+    ):
+        """Actor replica ``d`` of TP1 x DP8 writes the cut of rollout TP rank ``d % T`` to
+        ``cp<d // T>/``: the file a rollout rank of that TP size installs, digests included."""
+        files = []
+        for d in range(8):
+            actor = _dp_actor(d, dp=8, tp=1, tp_rank=0, cp=1)
+            assert actor.rollout_position() == (1, d, 0)
+            assert actor.rollout_position(rollout_tp) == (
+                rollout_tp,
+                d // rollout_tp,
+                d % rollout_tp,
+            )
+            files.append(actor)
+        world = []
+
+        def all_gather_object(out, mine, group=None):
+            assert group is None
+            out[:] = world
+
+        monkeypatch.setattr(ga.dist, "get_world_size", lambda: 8)
+        monkeypatch.setattr(ga.dist, "all_gather_object", all_gather_object)
+        states = [a.lora_state(a.rollout_position(rollout_tp)[::2]) for a in files]
+        world[:] = [(s["tp_rank"], s["digests"], None) for s in states]
+        for d, actor in enumerate(files):
+            rank = d % rollout_tp
+            out = actor.export(str(tmp_path), rollout_tp=rollout_tp)
+            assert out["path"] == str(tmp_path / f"cp{d // rollout_tp}" / f"rank{rank}.pt")
+            sent = torch.load(out["path"], weights_only=True)
+            assert (sent["tp"], sent["tp_rank"]) == (rollout_tp, rank)
+            got = h3_lora.install_lora_shards(
+                _Model(),
+                sent["shards"],
+                rollout_tp,
+                rank,
+                scale=sent["scale"],
+                expected=sent["digests"],
+                device="cpu",
+                refiner=sent.get("refiner"),
+            )
+            # what a rollout rank of that TP size holds when it is cut from the full LoRA
+            assert got == out["digests"] == h3_lora.lora_digests(_model(rollout_tp, rank))
+        assert actor.digests() == h3_lora.lora_digests(_model(1, 0))  # the actor's own are kept
+
+    def test_a_rollout_tp_the_actor_cannot_feed_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="only DP replicas of a tp=1, cp=1 grid"):
+            _dp_actor(0, dp=2).export(str(tmp_path), rollout_tp=2)
+        with pytest.raises(ValueError, match="only DP replicas of a tp=1, cp=1 grid"):
+            _dp_actor(0, dp=4, tp=1, tp_rank=0, cp=2).rollout_position(2)
+        with pytest.raises(
+            ValueError, match="8 actor replicas do not fill rollout replicas of TP 3"
+        ):
+            _dp_actor(0, dp=8, tp=1, tp_rank=0, cp=1).rollout_position(3)
+        with pytest.raises(ValueError, match="only a tp=1 actor"):
+            _actor().lora_state((2, 0))
 
     def test_dp_and_a_pipeline_or_a_foreign_group_are_refused(self):
         g = _grid()

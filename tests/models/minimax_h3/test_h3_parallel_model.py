@@ -324,8 +324,11 @@ def test_slice_then_gather_is_the_identity_with_an_identity_adjoint(tp, cp, sp, 
         assert all(int(v) == 1 for k, v in r.items() if k != "rank"), r
 
 
-def _chain_target(collective, dummy, *, tp, cp, sp, cp_mode, depth):
-    """``depth`` copies of block 0 chained through slice / gather, canonical grid vs this grid."""
+def _chain_target(collective, dummy, *, tp, cp, sp, cp_mode, depth, through=False):
+    """``depth`` copies of block 0 chained through slice / gather, canonical grid vs this grid.
+
+    ``through``: this grid slices once before the first block and gathers once after the last
+    (``parallel_model_execution(rows_through=True)``); the canonical chain keeps both per block."""
 
     import torch.distributed as dist
 
@@ -342,15 +345,17 @@ def _chain_target(collective, dummy, *, tp, cp, sp, cp_mode, depth):
     grad = torch.randn(1, length, hb.HIDDEN, generator=torch.Generator().manual_seed(8))
     grad = grad.bfloat16().cuda()
 
-    def run(grid, with_sp, world_rank):
+    def run(grid, with_sp, world_rank, rows_through=False):
         """Chain the blocks on ``grid``; return the output, input gradient and leaf gradients."""
         spans = pm.rank_spans(grid.tp, grid.cp, length, with_sp)
         hidden = ctx["hidden"].clone().requires_grad_(True)
         x, leaves_all = hidden, []
         shard = grid.seq_shard(length)
         lo, hi = spans[world_rank]
+        if rows_through:
+            x = pm._RowsSlice.apply(x, spans, world_rank)
         for _ in range(depth):
-            h_res = pm._RowsSlice.apply(x, spans, world_rank)
+            h_res = x if rows_through else pm._RowsSlice.apply(x, spans, world_rank)
             cos, sin = par.coshard(shard, ctx["rope"][0], ctx["rope"][1], dim=0)
             idx = par.coshard(shard, ctx["index"], dim=0)[0]
             leaves: dict[str, torch.Tensor] = {}
@@ -367,14 +372,16 @@ def _chain_target(collective, dummy, *, tp, cp, sp, cp_mode, depth):
                 shard=shard,
                 leaves=leaves,
             )
-            x = pm._RowsGather.apply(out, spans, world_rank, length)
+            x = out if rows_through else pm._RowsGather.apply(out, spans, world_rank, length)
             leaves_all.append(leaves)
+        if rows_through:
+            x = pm._RowsGather.apply(x, spans, world_rank, length)
         x.backward(grad)
         return x.detach(), hidden.grad, [{n: lf.grad for n, lf in lv.items()} for lv in leaves_all]
 
     grid = h3_tp.make_grid(tp, cp, attention="h3_full", cp_mode=cp_mode)
     ref_out, ref_dx, ref_leaves = run(h3_tp.Grid(1, 1, 0, 0, attention="h3_full"), False, 0)
-    out, dx, leaves = run(grid, sp, rank)
+    out, dx, leaves = run(grid, sp, rank, through)
     flags = {
         "forward": int(torch.equal(out, ref_out)),
         "input_grad": int(torch.equal(dx, ref_dx)),
@@ -429,3 +436,135 @@ def test_chained_blocks_equal_the_canonical_chain_bitwise(tp, cp, sp, mode, h3_b
     for r in ranks:
         bad = [k for k, v in r.items() if k != "rank" and int(v) != 1]
         assert not bad, f"rank {int(r['rank'])}: {bad}"
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    ("tp", "cp", "sp", "mode"),
+    [
+        pytest.param(2, 1, False, "ring", marks=gpus(2)),
+        pytest.param(2, 1, True, "ring", marks=gpus(2)),
+        pytest.param(1, 3, False, "ring", marks=gpus(3)),
+        pytest.param(2, 2, False, "ulysses", marks=gpus(4)),
+        pytest.param(2, 2, True, "ulysses", marks=gpus(4)),
+        pytest.param(4, 2, True, "ring", marks=gpus(8)),
+    ],
+)
+def test_rows_kept_between_blocks_equal_the_canonical_chain_bitwise(
+    tp, cp, sp, mode, h3_block_weights_cuda
+):
+    """One slice before the first block and one gather after the last give the bytes of the
+    canonical chain, which slices and gathers around every block: output, input gradient and
+    weight-shard gradients."""
+    del h3_block_weights_cuda
+    pytest.importorskip("triton")
+    from rl_engine.backends.cuda.attention import h3_full_attention as fa
+
+    try:
+        fa._extension()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    ranks = _world(
+        tp * cp,
+        _chain_target,
+        {"dummy": torch.zeros(1)},
+        tp=tp,
+        cp=cp,
+        sp=sp,
+        cp_mode=mode,
+        depth=3,
+        through=True,
+    )
+    for r in ranks:
+        bad = [k for k, v in r.items() if k != "rank" and int(v) != 1]
+        assert not bad, f"rank {int(r['rank'])}: {bad}"
+
+
+class TestRowsThrough:
+    """The wiring of ``rows_through``: who slices, who gathers, and when it is off."""
+
+    class _Carrier:
+        def __init__(self):
+            self.events = []
+
+        def enter_rows(self, hidden):
+            self.events.append(("enter", hidden.shape[1]))
+            return hidden[:, 1:3]
+
+        def leave_rows(self, rows, length):
+            self.events.append(("leave", rows.shape[1], length))
+            return torch.cat([rows.new_zeros(1, 1, 2), rows, rows.new_zeros(1, length - 3, 2)], 1)
+
+    class _Model:
+        gradient_checkpointing = False
+
+    def test_run_blocks_brackets_the_loop_with_the_carrier(self):
+        from rl_engine.validation.models import h3_packed_forward as hpf
+
+        model, carrier, seen = self._Model(), self._Carrier(), []
+
+        def block(hidden, *_):
+            seen.append(hidden.shape[1])
+            return hidden + 1
+
+        setattr(model, hpf.ROWS_ATTR, carrier)
+        hidden = torch.zeros(1, 5, 2)
+        out = hpf.run_blocks(model, [block, block, block], hidden, None, None, None)
+        assert seen == [2, 2, 2]  # every block ran on the carrier's rows
+        assert carrier.events == [("enter", 5), ("leave", 2, 5)]
+        assert out.shape == hidden.shape and torch.equal(out[:, 1:3], torch.full((1, 2, 2), 3.0))
+
+    def test_run_blocks_without_a_carrier_is_the_plain_loop(self):
+        from rl_engine.validation.models import h3_packed_forward as hpf
+
+        out = hpf.run_blocks(
+            self._Model(), [lambda h, *_: h + 1] * 2, torch.zeros(1, 5, 2), 0, 0, 0
+        )
+        assert torch.equal(out, torch.full((1, 5, 2), 2.0))
+
+    def test_a_negative_control_keeps_the_gather_around_every_block(self):
+        from rl_engine.validation.models import h3_tp
+
+        state = pm.ParallelState(h3_tp.Grid(1, 1, 0, 0), False)
+        assert not state.through()  # the default: every block gathers
+        state.rows_through = True
+        assert state.through()
+        state.inject = (3, 0, 0)
+        hidden = torch.zeros(1, 5, 2)
+        assert not state.through()
+        assert state.enter_rows(hidden) is hidden and state.leave_rows(hidden, 5) is hidden
+
+    def test_the_canonical_grid_enters_and_leaves_with_every_row(self):
+        from rl_engine.validation.models import h3_tp
+
+        state = pm.ParallelState(h3_tp.Grid(1, 1, 0, 0), "auto")
+        state.rows_through = True
+        hidden = torch.arange(10.0).reshape(1, 5, 2)
+        rows = state.enter_rows(hidden)
+        assert torch.equal(rows, hidden) and torch.equal(state.leave_rows(rows, 5), hidden)
+        assert state.spans(5) == (False, [(0, 5)])
+
+
+class TestIndexCheckedOncePerPass:
+    def test_the_same_index_is_checked_once_and_a_new_one_again(self, monkeypatch):
+        from rl_engine.validation.models import h3_tp
+
+        state = pm.ParallelState(h3_tp.Grid(1, 1, 0, 0), False)
+        index = torch.tensor([0, 4, 8, 3])
+        calls = []
+        real_any = torch.Tensor.any
+        monkeypatch.setattr(torch.Tensor, "any", lambda t, *a, **k: calls.append(1) or real_any(t))
+        assert state.index_in_range(index, 9) and state.index_in_range(index, 9)
+        assert len(calls) == 1  # the second block of the pass does not sync again
+        assert state.index_in_range(index.clone(), 9) and len(calls) == 2  # another pass
+        assert state.index_in_range(index, 12) and len(calls) == 3  # another table
+
+    @pytest.mark.parametrize("bad", [-1, 9])
+    def test_a_row_outside_the_table_is_refused_like_the_operators_do(self, bad):
+        from rl_engine.validation.models import h3_tp
+
+        state = pm.ParallelState(h3_tp.Grid(1, 1, 0, 0), False)
+        index = torch.tensor([0, bad, 8])
+        for _ in range(2):  # a refused index is not remembered as checked
+            with pytest.raises(IndexError, match=r"\[0, 9\)"):
+                state.index_in_range(index, 9)

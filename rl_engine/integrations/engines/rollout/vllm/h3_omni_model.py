@@ -39,7 +39,8 @@ and an engine LoRA (the LoRA lives on the actor's model: ``h3_lora``).
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -337,6 +338,50 @@ def tensor_digest(t: torch.Tensor) -> str:
     return h.hexdigest()
 
 
+_DIGEST_THREADS = 8
+_digest_pool: ThreadPoolExecutor | None = None
+
+
+def tensor_digests(tensors: Sequence[torch.Tensor]) -> list[str]:
+    """``tensor_digest`` of every tensor, for many tensors at once (a LoRA is 650 of them).
+
+    The tensors of one accelerator and dtype cross to the host as one buffer (one transfer, not
+    one per tensor), and the hashes run on a few threads (SHA-256 releases the GIL). The digests
+    are ``tensor_digest``'s: the same header and the same bytes.
+    """
+
+    global _digest_pool
+    held = [t.detach() for t in tensors]
+    views: list[Any] = [None] * len(held)
+    groups: dict[tuple[torch.device, torch.dtype], list[int]] = {}
+    for i, t in enumerate(held):
+        if t.numel() == 0:
+            views[i] = b""
+        elif t.device.type == "cpu":
+            views[i] = memoryview(t.contiguous().reshape(-1).view(torch.uint8).numpy()).cast("B")
+        else:
+            groups.setdefault((t.device, t.dtype), []).append(i)
+    for indices in groups.values():
+        flat = torch.cat([held[i].reshape(-1) for i in indices]).cpu()
+        whole = memoryview(flat.view(torch.uint8).numpy()).cast("B")
+        offset = 0
+        for i in indices:
+            size = held[i].numel() * held[i].element_size()
+            views[i] = whole[offset : offset + size]
+            offset += size
+
+    def one(i: int) -> str:
+        h = hashlib.sha256(f"{held[i].dtype}|{tuple(held[i].shape)}|".encode())
+        h.update(views[i])
+        return h.hexdigest()
+
+    if len(held) < 2:
+        return [one(i) for i in range(len(held))]
+    if _digest_pool is None:
+        _digest_pool = ThreadPoolExecutor(_DIGEST_THREADS, thread_name_prefix="rlk-h3-digest")
+    return list(_digest_pool.map(one, range(len(held))))
+
+
 def inputs_digest(inputs: Mapping[str, Any]) -> str:
     """One SHA-256 over every tensor input (by name) of a model call."""
 
@@ -404,6 +449,7 @@ class H3OmniModelBinding:
                 trace=FullModelTrace(),
                 ops=self.ops,
                 strict_boundaries=self.strict_boundaries,
+                rows_through=True,
             ),
         ):
             for request in requests:
@@ -640,9 +686,6 @@ def install_h3_omni_model(
     return handle
 
 
-GRID_COLLECTIVE_BYTES = 256 << 20  # capacity of the rollout grid's DeterministicCollective
-
-
 def grid_collective_staging_bytes(tp: int) -> int:
     """Device bytes the rollout grid's collective allocates on each rank (0 at TP = 1).
 
@@ -651,12 +694,13 @@ def grid_collective_staging_bytes(tp: int) -> int:
     this much once in a gathered phase first.
     """
 
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
     from rl_engine.distributed.algorithms import collectives as col
 
     if tp == 1:
         return 0
     return col._COLLECTIVE_STAGING_FRAMES * (
-        GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
+        par.GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
     )
 
 
@@ -678,6 +722,7 @@ def tp_grid_from_group(
         raise ValueError(
             f"rollout attention must be one of {ROLLOUT_ATTENTIONS}, got {attention!r}"
         )
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
     from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
 
     pl.check_gemm(lora_gemm)
@@ -688,6 +733,8 @@ def tp_grid_from_group(
     collective = None
     if tp > 1:
         device = torch.cuda.current_device() if device is None else device
-        collective = DeterministicCollective(group, device, max_size_bytes=GRID_COLLECTIVE_BYTES)
+        collective = DeterministicCollective(
+            group, device, max_size_bytes=par.GRID_COLLECTIVE_BYTES
+        )
     cp_mode = "ring" if attention == "h3_full" else "ulysses"  # cp == 1: no CP exchange either way
     return h3_tp.Grid(tp, 1, tp_rank, 0, collective, None, attention, cp_mode, lora_gemm=lora_gemm)
