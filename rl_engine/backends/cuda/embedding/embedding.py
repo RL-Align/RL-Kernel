@@ -46,9 +46,7 @@ def _deterministic_embedding_grad_weight(
     sorted_rows = grad_rows.index_select(0, order)
     unique_ids, counts = torch.unique_consecutive(sorted_ids, return_counts=True)
 
-    num_unique = int(unique_ids.numel())
     max_count = int(counts.max().item())
-    hidden_size = sorted_rows.size(1)
     starts = torch.cumsum(counts, dim=0) - counts
 
     # Accumulate each unique id's rows in ascending occurrence order, but gather
