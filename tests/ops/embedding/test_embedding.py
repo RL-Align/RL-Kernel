@@ -200,3 +200,56 @@ def test_native_embedding_qwen3_8b_real_shape():
     assert torch.equal(out, weight[token_ids])
     # Axis A: compute on full batch, then slice (no per-slice recompute).
     assert torch.equal(op.forward_fp32(token_ids[:1], weight), out[:1])
+
+
+def test_embedding_probe_raises_on_incompatible_image(monkeypatch):
+    """Constructor probes a real launch, so a wrong-arch / symbol-only image
+    raises at construction (registry then falls back to native) instead of on the
+    first forward."""
+    from rl_engine.backends.cuda.embedding import embedding as emb
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if not (emb._EXT_AVAILABLE and hasattr(emb._C, "embedding_sm90_forward")):
+        pytest.skip("embedding_sm90_forward not compiled")
+
+    class _FakeC:
+        @staticmethod
+        def embedding_sm90_forward(*args, **kwargs):
+            raise RuntimeError("no kernel image is available for execution on the device")
+
+    monkeypatch.setattr(emb, "_C", _FakeC())
+    monkeypatch.setattr(emb.torch.cuda, "synchronize", lambda *a, **k: None)
+
+    with pytest.raises(RuntimeError, match="not runnable on this device"):
+        emb.SM90EmbeddingOp()
+
+    from rl_engine.runtime.registry import KernelRegistry
+
+    op = KernelRegistry().get_op("embedding", device="cuda")
+    assert "SM90" not in type(op).__name__, f"should fall back to native, got {type(op).__name__}"
+
+
+def test_lm_head_probe_raises_on_incompatible_image(monkeypatch):
+    from rl_engine.backends.cuda.embedding import lm_head as lmh
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if not (lmh._EXT_AVAILABLE and hasattr(lmh._C, "lm_head_sm90_forward")):
+        pytest.skip("lm_head_sm90_forward not compiled")
+
+    class _FakeC:
+        @staticmethod
+        def lm_head_sm90_forward(*args, **kwargs):
+            raise RuntimeError("no kernel image is available for execution on the device")
+
+    monkeypatch.setattr(lmh, "_C", _FakeC())
+    monkeypatch.setattr(lmh.torch.cuda, "synchronize", lambda *a, **k: None)
+
+    with pytest.raises(RuntimeError, match="not runnable on this device"):
+        lmh.SM90LMHeadOp()
+
+    from rl_engine.runtime.registry import KernelRegistry
+
+    op = KernelRegistry().get_op("lm_head", device="cuda")
+    assert "SM90" not in type(op).__name__, f"should fall back to native, got {type(op).__name__}"

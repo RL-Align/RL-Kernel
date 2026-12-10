@@ -20,6 +20,28 @@ def _is_sm90_or_newer(device: torch.device) -> bool:
         return False
 
 
+def _probe_embedding_kernel_runnable() -> None:
+    """One-time launch probe at construction.
+
+    The extension can expose ``embedding_sm90_forward`` yet contain only another
+    arch's cubin (e.g. an ``sm_90`` build loaded on ``sm_120``). The registry only
+    checks symbol presence and its fallback does not observe launch failures, so
+    surface an incompatible image here: raising makes the registry fall back to
+    the native op instead of failing on the first real forward.
+    """
+    if not torch.cuda.is_available():
+        return
+    try:
+        ids = torch.zeros(1, dtype=torch.long, device="cuda")
+        weight = torch.zeros((1, 1), dtype=torch.bfloat16, device="cuda")
+        _C.embedding_sm90_forward(ids, weight)
+        torch.cuda.synchronize()
+    except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
+        raise RuntimeError(
+            f"embedding_sm90 kernel is not runnable on this device: {exc}"
+        ) from exc
+
+
 def _deterministic_embedding_grad_weight(
     ids: torch.Tensor,
     grad_rows: torch.Tensor,
@@ -118,6 +140,7 @@ class SM90EmbeddingOp(torch.nn.Module):
                 "embedding_sm90_forward is not compiled into the extension. "
                 "Rebuild the CUDA extension for the target arch (e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
             )
+        _probe_embedding_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.embedding_sm90_forward kernel.")
 
     def forward(self, token_ids: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
