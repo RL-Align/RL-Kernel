@@ -568,3 +568,45 @@ class TestIndexCheckedOncePerPass:
         for _ in range(2):  # a refused index is not remembered as checked
             with pytest.raises(IndexError, match=r"\[0, 9\)"):
                 state.index_in_range(index, 9)
+
+
+class TestUnevenSpans:
+    """``rank_spans(uneven=True)`` and ``sp="auto"`` for rows that do not split evenly."""
+
+    def test_uneven_spans_tile_each_cp_ranks_rows(self):
+        spans = pm.rank_spans(4, 1, 10, True, uneven=True)
+        assert spans == [(0, 3), (3, 6), (6, 9), (9, 10)]
+        spans = pm.rank_spans(2, 2, 21, True, uneven=True)
+        assert sorted(spans) == sorted(set(spans)) and len(spans) == 4
+        assert min(lo for lo, _ in spans) == 0 and max(hi for _, hi in spans) == 21
+
+    def test_a_rank_without_rows_is_refused(self):
+        with pytest.raises(ValueError, match="divisible"):
+            pm.rank_spans(4, 1, 5, True, uneven=True)  # shares 2, 2, 1, 0
+
+    def test_even_rows_keep_the_even_spans(self):
+        assert pm.rank_spans(4, 2, 40, True, uneven=True) == pm.rank_spans(4, 2, 40, True)
+
+    def _state(self, tp, cp):
+        from types import SimpleNamespace
+
+        return pm.ParallelState(SimpleNamespace(tp=tp, cp=cp), "auto")
+
+    def test_auto_takes_uneven_sp_only_without_gradients(self):
+        state = self._state(4, 1)
+        with torch.no_grad():
+            sp, spans = state.spans(4297)
+        assert sp and spans[-1] == (3225, 4297)
+        with torch.enable_grad():
+            sp, spans = state.spans(4297)
+        assert not sp and spans == [(0, 4297)] * 4
+
+    def test_auto_keeps_even_sp_with_gradients(self):
+        with torch.enable_grad():
+            sp, spans = self._state(4, 1).spans(4296)
+        assert sp and spans == pm.rank_spans(4, 1, 4296, True)
+
+    def test_auto_without_a_row_for_every_rank_runs_without_sp(self):
+        with torch.no_grad():
+            sp, _ = self._state(4, 1).spans(5)
+        assert not sp

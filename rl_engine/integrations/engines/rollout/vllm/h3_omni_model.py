@@ -404,7 +404,8 @@ class H3OmniModelBinding:
     ``model`` is the Diffusers-layout H3 (``h3_sharded_load.load_sharded_model`` for ``grid``'s
     ``(tp, tp_rank)``), ``grid`` an ``h3_tp.Grid`` with ``cp == 1``. ``record(kwargs, inputs,
     outputs)`` (optional) sees each request's DiT kwargs, Diffusers inputs and outputs; the G3
-    report uses it to replay a step on the canonical model.
+    report uses it to replay a step on the canonical model. ``ops`` (``h3_block.CandidateOps``)
+    is resolved on the first call and kept.
     """
 
     model: torch.nn.Module
@@ -435,6 +436,10 @@ class H3OmniModelBinding:
 
         check_call(kwargs, pdd_step)
         h3_lora.require_refiner_lora_supported(self.model, strict_boundaries=self.strict_boundaries)
+        if self.ops is None:  # resolved once per binding, as the actor does (h3_grid_actor.ops)
+            from rl_engine.validation.models import h3_block as hb
+
+            self.ops = hb.CandidateOps()
         requests = split_requests(kwargs)
         videos, audios = [], []
         with (

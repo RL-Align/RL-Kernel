@@ -145,6 +145,48 @@ class TestParameters:
             _actor(model)
 
 
+class TestLoRASnapshot:
+    def test_restore_puts_back_every_block_and_refiner_lora(self):
+        model = _model(seed=0)
+        before = h3_lora.lora_digests(model)
+        restore = h3_lora.lora_snapshot(model)
+        shards = [
+            h3_lora.shard_block_lora(h3_lora.make_block_lora(i, rank=R, seed=1), 4, 1)
+            for i in range(2)
+        ]
+        loras = [h3_lora.make_refiner_lora(i, rank=R, seed=1) for i in range(2)]
+        h3_lora.install_lora_shards(model, shards, 4, 1, scale=2.0, device="cpu", refiner=loras)
+        assert h3_lora.lora_digests(model) != before
+        restore()
+        assert h3_lora.lora_digests(model) == before
+
+    def test_restore_removes_a_lora_the_blocks_did_not_hold(self):
+        model = _Model()
+        restore = h3_lora.lora_snapshot(model)
+        shards = [
+            h3_lora.shard_block_lora(h3_lora.make_block_lora(i, rank=R, seed=1), 4, 1)
+            for i in range(2)
+        ]
+        loras = [h3_lora.make_refiner_lora(i, rank=R, seed=1) for i in range(2)]
+        h3_lora.install_lora_shards(model, shards, 4, 1, scale=2.0, device="cpu", refiner=loras)
+        restore()
+        assert not any(pm.LORA_ATTR in b.__dict__ for b in model.transformer_blocks)
+        assert not h3_lora.has_refiner_lora(model)
+
+    def test_a_refused_install_leaves_the_previous_lora(self):
+        model = _model(seed=0)
+        before = h3_lora.lora_digests(model)
+        shards = [
+            h3_lora.shard_block_lora(h3_lora.make_block_lora(i, rank=R, seed=1), 4, 1)
+            for i in range(2)
+        ]
+        with pytest.raises(RuntimeError, match="digest mismatch"):
+            h3_lora.install_lora_shards(
+                model, shards, 4, 1, scale=2.0, device="cpu", expected={"x": "y"}
+            )
+        assert h3_lora.lora_digests(model) == before
+
+
 class TestSequenceParallelChoice:
     """``sp="auto"``: the actor hands the per-sequence choice to the grid (``pm.sp_divides``)."""
 

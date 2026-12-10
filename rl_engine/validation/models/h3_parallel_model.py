@@ -41,6 +41,7 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import sp_fits, sp_span
 from rl_engine.validation.models import h3_block as hb
 from rl_engine.validation.models import h3_packed_forward as hpf
 from rl_engine.validation.models import h3_tp
@@ -64,11 +65,16 @@ SHARDED_WEIGHTS = {
 }
 
 
-def rank_spans(tp: int, cp: int, length: int, sp: bool) -> list[tuple[int, int]]:
+def rank_spans(
+    tp: int, cp: int, length: int, sp: bool, uneven: bool = False
+) -> list[tuple[int, int]]:
     """Per global rank, the packed rows it holds between blocks.
 
     Rank ``r`` is ``(cp_rank, tp_rank) = divmod(r, tp)``: its CP rows, or with ``sp`` its TP share
-    of them. TP ranks of one CP rank hold the same rows when ``sp`` is off.
+    of them (``ws2_comm.sp_span``). TP ranks of one CP rank hold the same rows when ``sp`` is off.
+    A CP rank's rows must split evenly over the TP ranks unless ``uneven``; then each TP rank
+    takes ``ceil(rows / tp)`` of them in rank order (the last holding fewer), and every TP rank
+    must hold at least one (``ws2_comm.sp_fits``).
     """
 
     spans = []
@@ -78,13 +84,14 @@ def rank_spans(tp: int, cp: int, length: int, sp: bool) -> list[tuple[int, int]]
         lo, hi = shard.lo, shard.hi
         if sp:
             rows = hi - lo
-            if rows % tp:
+            if rows % tp and not (uneven and sp_fits(rows, tp)):
                 raise ValueError(
                     f"sequence parallelism needs the {rows} rows of CP rank {cp_rank} "
                     f"divisible by tp={tp} (length {length}, cp={cp})"
+                    + (", or uneven with a row for every TP rank" if uneven else "")
                 )
-            share = rows // tp
-            lo, hi = lo + tp_rank * share, lo + (tp_rank + 1) * share
+            a, b = sp_span(rows, tp, tp_rank)
+            lo, hi = lo + a, lo + b
         spans.append((lo, hi))
     return spans
 
@@ -95,6 +102,16 @@ def sp_divides(tp: int, cp: int, length: int) -> bool:
 
     return tp > 1 and all(
         (par.SeqShard(length, cp, c).hi - par.SeqShard(length, cp, c).lo) % tp == 0
+        for c in range(cp)
+    )
+
+
+def sp_fits_unevenly(tp: int, cp: int, length: int) -> bool:
+    """Whether uneven sequence parallelism applies to ``length`` packed rows: every CP rank's rows
+    give every TP rank at least one under ``ws2_comm.sp_span``."""
+
+    return tp > 1 and all(
+        sp_fits(par.SeqShard(length, cp, c).hi - par.SeqShard(length, cp, c).lo, tp)
         for c in range(cp)
     )
 
@@ -216,12 +233,21 @@ class ParallelState:
     def spans(self, length: int) -> tuple[bool, list[tuple[int, int]]]:
         """``(sp, rank_spans)`` of a packed sequence of ``length`` rows on this run's grid.
 
-        ``sp="auto"``: SP when the rows split evenly (a call's choice; SP and its absence give
-        the same bytes by h3-parallel-v2)."""
+        ``sp="auto"``: SP when the rows split evenly, and in a pass without gradients (a rollout
+        call, a forward-only pass) also when they do not, with the last TP ranks holding fewer
+        rows (``rank_spans(uneven=True)``). It is a call's choice: SP, uneven SP and no SP give
+        the same bytes by h3-parallel-v2 (each row's operations do not depend on the others, the
+        pad rows a collective adds are zeros and dropped). A pass with gradients keeps the even
+        split (its SP backward is not run unevenly)."""
 
         grid = self.grid
-        sp = sp_divides(grid.tp, grid.cp, length) if self.sp == "auto" else bool(self.sp)
-        return sp, rank_spans(grid.tp, grid.cp, length, sp)
+        if self.sp != "auto":
+            sp = bool(self.sp)
+            return sp, rank_spans(grid.tp, grid.cp, length, sp)
+        if sp_divides(grid.tp, grid.cp, length):
+            return True, rank_spans(grid.tp, grid.cp, length, True)
+        uneven = not torch.is_grad_enabled() and sp_fits_unevenly(grid.tp, grid.cp, length)
+        return uneven, rank_spans(grid.tp, grid.cp, length, uneven, uneven=uneven)
 
     def enter_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Before the first block: this rank's rows of the packed sequence."""

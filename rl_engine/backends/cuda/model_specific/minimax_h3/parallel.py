@@ -50,6 +50,8 @@ from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import (
     all_gather,
     by_columns,
     reduce_scatter,
+    sp_gather,
+    sp_scatter,
 )
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
@@ -160,7 +162,7 @@ def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
     world = getattr(collective, "world_size", 1)
     if (
         isinstance(collective, DeterministicCollective)
-        and collective._backend == "cuda"
+        and collective.device.type == "cuda"
         and t.dim() > 0
         and t.shape[0] % world == 0
         and t.numel() * t.element_size() >= SPLIT_ALL_REDUCE_BYTES
@@ -235,8 +237,8 @@ def scaled_add_cast(
 def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) -> torch.Tensor:
     """FP32 balanced-tree sum of this rank's ``8/tp`` K-units of ``x @ w.T``.
 
-    ``kernel`` is the rows' ``fixed_fp32_gemm`` for the O / down base; the LoRA ``z = x A^T`` of
-    those targets (FP32 operands) passes ``h3_projection.gemm``.
+    ``kernel`` is the base GEMM (``base_gemm.gemm``) for the O / down base; the LoRA
+    ``z = x A^T`` of those targets passes ``parallel_lora._bf16_product`` with its ``gemm``.
     """
 
     check_tp_size(tp)
@@ -270,7 +272,7 @@ class _RowParallel(torch.autograd.Function):
         partial = _units_partial(x, w, tp)
         if tp > 1:
             partial = (
-                reduce_scatter(collective, partial) if scatter else all_reduce(collective, partial)
+                sp_scatter(collective, partial) if scatter else all_reduce(collective, partial)
             )
         return partial.to(x.dtype)
 
@@ -283,7 +285,7 @@ class _RowParallel(torch.autograd.Function):
         x, w = ctx.saved_tensors
         need_x, need_w = ctx.needs_input_grad[:2]
         if ctx.scatter:  # sequence-parallel: the rows of dY are sharded; gather them (exact)
-            grad = all_gather(ctx.collective, grad.contiguous())
+            grad = sp_gather(ctx.collective, grad.contiguous(), x.shape[0])
         grad = grad.contiguous()
         dx = bg.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
         # reduction over tokens: with CP the rows of every CP rank, so the token sweep is the
@@ -305,7 +307,8 @@ def row_parallel_linear(
 ):
     """``y = x @ W.T`` with ``x (T, K/tp)`` and ``w_shard (N, K/tp)``; ``y`` bitwise TP-invariant.
 
-    ``scatter`` gives this rank's ``T/tp`` rows of ``y`` (sequence parallel) instead of all of it.
+    ``scatter`` gives this rank's rows of ``y`` (sequence parallel, ``ws2_comm.sp_span``: ``T/tp``
+    when ``T`` splits evenly) instead of all of it.
     With context parallelism ``x`` holds this rank's rows only; passing ``cp_shard`` / ``cp_group``
     makes ``dW`` the sweep over all CP ranks' rows (bitwise the unsharded gradient).
     """
@@ -342,11 +345,12 @@ def column_dx_pieces(
 class _ColumnParallel(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, collective, tp, gather, cp_shard, cp_group, kernel, *weights):
-        """Gather the rows if asked (SP), then one GEMM per weight shard."""
+        """Gather the rows if asked (SP: ``gather`` is the row count to gather, 0 for none),
+        then one GEMM per weight shard."""
         ctx.save_for_backward(x, *weights)
         ctx.collective, ctx.tp, ctx.gather = collective, tp, gather
         ctx.cp_shard, ctx.cp_group, ctx.kernel = cp_shard, cp_group, kernel
-        full_x = all_gather(collective, x) if gather else x
+        full_x = sp_gather(collective, x, gather) if gather else x
         ctx.full_x = full_x if gather else None
         return tuple(kernel(full_x, w, b_t=True) for w in weights)
 
@@ -361,7 +365,7 @@ class _ColumnParallel(torch.autograd.Function):
         partial = unit_sum(column_dx_pieces(grads, weights, local, product))
         if ctx.tp > 1:
             partial = (
-                reduce_scatter(ctx.collective, partial)
+                sp_scatter(ctx.collective, partial)
                 if ctx.gather
                 else all_reduce(ctx.collective, partial)
             )
@@ -405,6 +409,7 @@ def column_parallel_linear(
     cp_shard=None,
     cp_group=None,
     kernel: str = "projection",
+    gather_rows: int | None = None,
 ):
     """``[x @ w.T for w in weights]`` with each ``w`` a row shard ``(N/tp, K)``.
 
@@ -413,7 +418,9 @@ def column_parallel_linear(
 
     The forward is the unsharded projection's columns (no collective). With ``gather``, ``x`` is
     this rank's rows of a sequence-parallel activation, gathered first (exact), and ``dX`` is
-    reduce-scattered back to rows. ``dX`` is the canonical 8-unit tree for every ``tp``. With
+    reduce-scattered back to rows; ``gather_rows`` is the row count of the gathered activation
+    (``ws2_comm.sp_span`` splits it; ``None``: ``tp`` times this rank's rows, an even split).
+    ``dX`` is the canonical 8-unit tree for every ``tp``. With
     context parallelism, ``cp_shard`` / ``cp_group`` make each ``dW`` the sweep over all CP ranks'
     rows (bitwise the unsharded gradient).
     """
@@ -421,10 +428,17 @@ def column_parallel_linear(
     if tp > 1 and collective is None:
         raise ValueError("tp > 1 needs a collective")
     check_column_widths(weights, tp)
-    gather = gather and tp > 1  # one rank holds every row already
+    rows = sp_rows(x, tp, gather_rows) if gather and tp > 1 else 0  # one rank holds every row
     return _ColumnParallel.apply(
-        x.contiguous(), collective, tp, gather, cp_shard, cp_group, kernel_of(kernel), *weights
+        x.contiguous(), collective, tp, rows, cp_shard, cp_group, kernel_of(kernel), *weights
     )
+
+
+def sp_rows(x: torch.Tensor, tp: int, rows: int | None) -> int:
+    """The row count a sequence-parallel gather of ``x`` (this rank's rows) produces: ``rows``,
+    or ``tp`` times ``x``'s rows when it is ``None`` (an even split)."""
+
+    return x.shape[0] * tp if rows is None else rows
 
 
 # --- Context parallelism (Ulysses) ---------------------------------------------------------------

@@ -405,3 +405,58 @@ class TestShardGradientVerdict:
         empty = self._verdict({}, {})
         assert not empty["base_bitwise"] and not empty["lora_bitwise"]
         assert not self._verdict(self._digests(), self._digests(), lora=False)["lora_bitwise"]
+
+
+UNEVEN_GRIDS = [
+    pytest.param(2, 1, 263, id="tp2_263", marks=gpus(2)),
+    pytest.param(4, 1, 263, id="tp4_263", marks=gpus(4)),
+    pytest.param(4, 1, 261, id="tp4_261", marks=gpus(4)),
+    pytest.param(2, 2, 261, id="tp2_cp2_261", marks=gpus(4)),
+]
+
+
+@needs_gpu
+@pytest.mark.parametrize("lora_rank", [0, 64], ids=["base", "lora"])
+@pytest.mark.parametrize(("tp", "cp", "length"), UNEVEN_GRIDS)
+def test_uneven_sequence_parallel_forward_equals_canonical_bitwise(
+    tp, cp, length, lora_rank, h3_block_weights_cuda
+):
+    """A forward without gradients with sequence parallelism over rows that do not split evenly
+    (the last TP ranks hold fewer, the collectives pad with zero rows): every rank's rows equal
+    the canonical Grid(1, 1) run's bitwise, with and without LoRA (``lora_gemm="fast"``)."""
+
+    pytest.importorskip("triton")
+    from rl_engine.validation.distributed.h3_ws2 import run_world
+    from rl_engine.validation.models import h3_tp
+
+    kw = dict(seq_len=length, lora_rank=lora_rank, lora_seed=4)
+    ranks = run_world(
+        tp * cp,
+        h3_tp.block_target,
+        {"dummy": torch.zeros(1)},
+        tp=tp,
+        cp=cp,
+        sp=True,
+        lora_gemm="fast",
+        **kw,
+    )
+    ref = h3_tp.block_case(h3_block_weights_cuda, h3_tp.Grid(1, 1, 0, 0, lora_gemm="fast"), **kw)
+    spans = sorted(tuple(int(v) for v in r["rows"]) for r in ranks)
+    assert spans[0][0] == 0 and spans[-1][1] == length
+    assert all(a[1] == b[0] for a, b in zip(spans, spans[1:])), spans
+    assert any((b - a) != (spans[0][1] - spans[0][0]) for a, b in spans), "the split was even"
+    for r in ranks:
+        lo, hi = (int(v) for v in r["rows"])
+        assert torch.equal(r["out"].cpu(), ref["out"][:, lo:hi].cpu()), (int(r["rank"]), lo, hi)
+
+
+def test_uneven_sequence_parallel_needs_no_gradients():
+    """The one-block runner refuses an uneven SP split when gradients are on."""
+    from rl_engine.validation.models import h3_tp
+
+    grid = h3_tp.Grid(2, 1, 0, 0)
+    hidden, rope = torch.zeros(1, 5, 8), torch.zeros(5, 4)
+    with pytest.raises(ValueError, match="divisible"):
+        h3_tp.run_tp_block(
+            {}, hidden, torch.zeros(1), torch.zeros(5), (rope, rope), None, grid, sp=True
+        )

@@ -22,6 +22,7 @@ import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import sp_fits, sp_span
 from rl_engine.validation.models import h3_block as hb
 
 HIDDEN, HEAD_DIM = hb.HIDDEN, hb.HEAD_DIM
@@ -229,10 +230,12 @@ def run_tp_block(
     cos, sin = par.coshard(shard, rope[0], rope[1], dim=0)
     rows = h.shape[1]
     if sp:
-        if rows % tp:
-            raise ValueError(f"sequence parallelism needs {rows} local rows divisible by tp={tp}")
-        share = rows // tp
-        lo, hi = grid.tp_rank * share, (grid.tp_rank + 1) * share
+        if rows % tp and (torch.is_grad_enabled() or not sp_fits(rows, tp)):
+            raise ValueError(
+                f"sequence parallelism needs {rows} local rows divisible by tp={tp} (or, without "
+                "gradients, a row for every TP rank)"
+            )
+        lo, hi = sp_span(rows, tp, grid.tp_rank)
         h_res, idx_res = h[:, lo:hi].contiguous(), idx[lo:hi].contiguous()
     else:
         h_res, idx_res = h, idx
@@ -388,7 +391,14 @@ def run_tp_block_rows(
         flat = x.reshape(-1, HIDDEN)
         if groups is None:
             return par.column_parallel_linear(
-                flat, name_weights, coll, tp, gather=gather, kernel=kernel, **cp_args
+                flat,
+                name_weights,
+                coll,
+                tp,
+                gather=gather,
+                kernel=kernel,
+                gather_rows=rows,  # the CP rank's rows: an SP gather of an uneven split
+                **cp_args,
             )
         return pl.column_parallel_lora_linear(
             flat,
@@ -401,6 +411,7 @@ def run_tp_block_rows(
             gather,
             kernel=kernel,
             gemm=grid.lora_gemm,
+            gather_rows=rows,
             **cp_args,
         )
 
@@ -611,8 +622,8 @@ def block_case(
     shard = grid.seq_shard(n)
     lo, hi = shard.lo, shard.hi
     if sp:
-        share = (hi - lo) // grid.tp
-        lo, hi = lo + grid.tp_rank * share, lo + (grid.tp_rank + 1) * share
+        a, b = sp_span(hi - lo, grid.tp, grid.tp_rank)
+        lo, hi = lo + a, lo + b
     result = {"out": out.detach(), "rows": torch.tensor([lo, hi])}
     if backward:
         gen = torch.Generator().manual_seed(seed + 99)

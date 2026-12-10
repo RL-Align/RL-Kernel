@@ -26,6 +26,7 @@ LoRA through the same patch, so both run the same refiner forward.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 from types import MethodType
 
@@ -443,21 +444,7 @@ def install_lora_shards(
             for by_target in refiner
         ]
     )
-    previous = [block.__dict__.get(pm.LORA_ATTR) for block in blocks]
-    previous_refiner = [b.__dict__.get(REFINER_ATTR) for b in refiner_blocks(model)]
-
-    def restore() -> None:
-        for block, old in zip(blocks, previous):
-            if old is None:
-                block.__dict__.pop(pm.LORA_ATTR, None)
-            else:
-                setattr(block, pm.LORA_ATTR, old)
-        for block, old in zip(refiner_blocks(model), previous_refiner):
-            if old is None:
-                block.__dict__.pop(REFINER_ATTR, None)
-            else:
-                setattr(block, REFINER_ATTR, old)
-
+    restore = lora_snapshot(model)
     try:
         for block, lora in zip(blocks, staged):
             setattr(block, pm.LORA_ATTR, lora)
@@ -471,6 +458,32 @@ def install_lora_shards(
         restore()
         raise RuntimeError(f"LoRA sync digest mismatch on {len(bad)} shards, e.g. {bad[:3]}")
     return got
+
+
+def lora_snapshot(model) -> Callable[[], None]:
+    """Remember the LoRA every block and refiner block holds now; the returned call puts it back
+    (a block that held none holds none again). Nothing is copied: a later install replaces the
+    blocks' dicts, it does not change them."""
+
+    from rl_engine.validation.models import h3_parallel_model as pm
+
+    blocks = list(model.transformer_blocks)
+    refiners = refiner_blocks(model)
+    previous = [block.__dict__.get(pm.LORA_ATTR) for block in blocks]
+    previous_refiner = [block.__dict__.get(REFINER_ATTR) for block in refiners]
+
+    def restore() -> None:
+        for attr, owners, olds in (
+            (pm.LORA_ATTR, blocks, previous),
+            (REFINER_ATTR, refiners, previous_refiner),
+        ):
+            for block, old in zip(owners, olds):
+                if old is None:
+                    block.__dict__.pop(attr, None)
+                else:
+                    setattr(block, attr, old)
+
+    return restore
 
 
 LEAVES_PER_BLOCK = sum(len(leaf_names(t)) for t in SHAPES)  # 13

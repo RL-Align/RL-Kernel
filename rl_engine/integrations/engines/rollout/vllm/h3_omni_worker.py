@@ -301,14 +301,10 @@ class H3OmniWorkerExtension:
         """
 
         from rl_engine.validation.models import h3_lora
-        from rl_engine.validation.models import h3_parallel_model as pm
 
         handle = self._rlk_handle()
         grid = handle.binding.grid
-        blocks = list(handle.binding.model.transformer_blocks)
-        previous = [block.__dict__.get(pm.LORA_ATTR) for block in blocks]
-        refiners = h3_lora.refiner_blocks(handle.binding.model)
-        previous_refiner = [block.__dict__.get(h3_lora.REFINER_ATTR) for block in refiners]
+        restore = h3_lora.lora_snapshot(handle.binding.model)
 
         first = next(iter(handle.binding.model.parameters()), None)
         device = first.device if first is not None else torch.device("cuda")
@@ -338,16 +334,7 @@ class H3OmniWorkerExtension:
 
         results, failed = _gather(_run(load))
         if failed:
-            for block, old in zip(blocks, previous):
-                if old is None:
-                    block.__dict__.pop(pm.LORA_ATTR, None)
-                else:
-                    setattr(block, pm.LORA_ATTR, old)
-            for block, old in zip(refiners, previous_refiner):
-                if old is None:
-                    block.__dict__.pop(h3_lora.REFINER_ATTR, None)
-                else:
-                    setattr(block, h3_lora.REFINER_ATTR, old)
+            restore()
             raise RuntimeError(f"rlk_h3_load_lora refused on TP ranks {failed}; no rank changed")
         return results
 
