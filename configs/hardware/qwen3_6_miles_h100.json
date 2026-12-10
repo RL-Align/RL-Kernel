@@ -8,6 +8,7 @@
     "driver_version": "580.95.05"
   },
   "validation_container": "ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04",
+  "cuda_toolchain_note": "The ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04 base image provides CUDA 12.9 at the container layer, while the active CUDA 13 runtime (13.0.96) and nvcc (13.5.37) come from torch 2.14.1+cu130 and the site-packages/nvidia/cu13 wheels.",
   "python": "3.12.13",
   "packages": {
     "torch": "2.14.1+cu130",
@@ -36,7 +37,8 @@
       "patch": "https://github.com/radixark/miles/blob/65feb4a616bd935890cdac6ca06b1dca5cee28dd/docker/patch/fla_kda_hoist_next_power_of_2.patch"
     },
     "nvidia_cuda_nvcc": "13.5.37",
-    "nvidia_cuda_runtime": "13.0.96"
+    "nvidia_cuda_runtime": "13.0.96",
+    "provenance_note": "sglang revision 801713b9 was verified with ci_smoke.py --miles (import sglang), whereas full miles.train runs require the PyPI sglang==0.5.22 wheel; transformer_engine and flash_linear_attention record the exact upstream release tag and patch URLs from the validated environment without unverified binary hashes."
   },
   "upstream_recipe_base_image": "lmsysorg/sglang:v0.5.22@sha256:e3a4f06001a29542fc4a8638536d9ffc5eb9c9942b08603c09b19a56eae4a1ae",
   "extension_build": {
@@ -45,6 +47,7 @@
     "kernel_align_force_sm90": "1",
     "nvcc_append_flags": "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK=1",
     "cxx_standard": "c++20",
+    "cxx_standard_note": "build_tools/extensions.py still defaults compilation to -std=c++17; this extension_build override selects c++20 so torch 2.14 headers compile cleanly.",
     "linker_names": {
       "libcudart.so": "libcudart.so.13",
       "libcuda.so": "libcuda.so.1"

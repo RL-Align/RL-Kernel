@@ -133,3 +133,51 @@ def test_check_miles_environment_fails_closed_on_an_invalid_capability(
     assert ci_smoke._check_miles_environment((9, 0), expect_sm) == 1
 
     assert "FATAL: --expect-sm: invalid compute capability" in capsys.readouterr().err
+
+
+def test_parse_args_accepts_explicit_argv():
+    args = ci_smoke._parse_args(["--miles", "--expect-sm", "sm_9.0"])
+
+    assert args.miles is True
+    assert args.expect_sm == "sm_9.0"
+
+
+def test_main_accepts_explicit_argv_and_checks_expect_sm(monkeypatch, capsys):
+    for name in ci_smoke._MILES_IMPORTS:
+        module = types.ModuleType(name)
+        module.__file__ = f"/fake/{name}.py"
+        monkeypatch.setitem(sys.modules, name, module)
+
+    fake_ext = types.SimpleNamespace(
+        fused_logp=lambda logits, token_ids: torch.zeros(logits.shape[0])
+    )
+    fake_rl_engine = types.ModuleType("rl_engine")
+    fake_rl_engine.__file__ = "/fake/rl_engine.py"
+    fake_rl_engine._C = fake_ext
+    monkeypatch.setitem(sys.modules, "rl_engine", fake_rl_engine)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA Fake H100")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    real_randn = torch.randn
+    real_randint = torch.randint
+    monkeypatch.setattr(
+        torch,
+        "randn",
+        lambda *size, device=None, **kwargs: real_randn(*size, **kwargs),
+    )
+    monkeypatch.setattr(
+        torch,
+        "randint",
+        lambda low, high, size, device=None, **kwargs: real_randint(low, high, size, **kwargs),
+    )
+
+    assert ci_smoke.main(["--miles", "--expect-sm", "9.0"]) == 0
+    out = capsys.readouterr().out
+    assert "[smoke] expected: sm_90" in out
+    assert "[smoke] OK: rl_engine._C built and fused_logp ran on sm_90." in out
+
+    assert ci_smoke.main(["--miles", "--expect-sm", "9..0"]) == 1
+    assert "FATAL: --expect-sm: invalid compute capability '9..0'" in capsys.readouterr().err

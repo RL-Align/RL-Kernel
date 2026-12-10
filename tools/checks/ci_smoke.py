@@ -24,6 +24,7 @@ import argparse
 import importlib
 import re
 import sys
+from collections.abc import Sequence
 
 import torch
 
@@ -50,7 +51,7 @@ def _normalize_sm(value: str) -> str:
     raise ValueError(f"invalid compute capability {value!r}; expected 9.0, sm_90 or 90")
 
 
-def _parse_args():
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fail-fast smoke check for rl_engine._C.")
     parser.add_argument(
         "--miles",
@@ -62,7 +63,7 @@ def _parse_args():
         metavar="SM",
         help="expected device capability for --miles: 9.0, sm_90 or 90",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.expect_sm is not None and not args.miles:
         parser.error("--expect-sm requires --miles")
     return args
@@ -113,8 +114,8 @@ def _check_miles_environment(cc: tuple[int, int], expect_sm: str | None) -> int:
     return 1 if failed else 0
 
 
-def main() -> int:
-    args = _parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
 
     if not torch.cuda.is_available():
         print("[smoke] FATAL: CUDA is not available in this CI environment", file=sys.stderr)
