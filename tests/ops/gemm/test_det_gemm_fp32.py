@@ -156,6 +156,29 @@ def test_shared_fp32_bias_and_aligned_loads(aligned, strided, default_index_laun
     assert default_index_launches == [False, False]
 
 
+@pytest.mark.parametrize("entry", ["full_k", "chunked"])
+@pytest.mark.parametrize(
+    "a_dtype,b_dtype",
+    [(torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)],
+    ids=["bf16-fp32", "fp32-bf16"],
+)
+def test_mixed_operands_give_the_fp32_operand_bytes(entry, a_dtype, b_dtype):
+    """A mixed BF16/FP32 pair gives the bytes of the same values passed as two FP32 tensors.
+
+    Triton 3.7.1 on sm_100 ran a mixed pair on the TF32 MMA, rounding the FP32 operand, so
+    the two calls differed.
+    """
+
+    gemm = {
+        "full_k": lambda lhs, rhs: det_gemm._triton_gemm_fp32(lhs, rhs),
+        "chunked": det_gemm._triton_chunked_gemm_fp32,
+    }[entry]
+    generator = torch.Generator(device="cuda").manual_seed(738)
+    a = torch.randn((33, 5377), generator=generator, device="cuda").to(a_dtype)
+    b = torch.randn((5377, 67), generator=generator, device="cuda").to(b_dtype)
+    assert_same_bytes(gemm(a, b), gemm(a.float(), b.float()))
+
+
 @pytest.mark.parametrize("k", [129, 257])
 def test_upstream_chunked_fp32_reduction_keeps_tail_and_repeat(k):
     generator = torch.Generator(device="cuda").manual_seed(422)
