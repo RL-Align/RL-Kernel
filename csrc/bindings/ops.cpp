@@ -88,9 +88,10 @@ torch::Tensor lm_head_sm90_forward_fp32(torch::Tensor hidden,
                                         torch::optional<torch::Tensor> bias);
 #endif
 
-#if defined(KERNEL_ALIGN_WITH_CUDA)
+#if defined(KERNEL_ALIGN_WITH_ROPE)
 // RoPE (rotate-half) apply; cos/sin precomputed fp32, sin_sign = +1 fwd / -1 bwd.
-// The kernel is arch-agnostic (plain elementwise), built for SM80+/SM90/SM120.
+// The kernel is arch-agnostic (plain elementwise), built for SM90/SM100/SM120.
+// Defined only when csrc/cuda/rope/rope_sm90.cu is compiled (see extensions.py).
 torch::Tensor rope_apply_sm90(torch::Tensor x, torch::Tensor cos, torch::Tensor sin, double sin_sign);
 #endif
 
@@ -852,10 +853,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Single-card SM90 batch-invariant LM-head forward with fp32 output");
 #endif
 
-#if defined(KERNEL_ALIGN_WITH_CUDA)
+#if defined(KERNEL_ALIGN_WITH_ROPE)
     // RoPE rotate-half apply; the same kernel serves forward and backward via sin_sign.
     m.def("rope_apply_sm90", &rope_apply_sm90,
-          "RoPE rotate-half apply (GPT-NeoX), CUDA (SM80+/SM90/SM120)");
+          "RoPE rotate-half apply (GPT-NeoX), CUDA (SM90/SM100/SM120)");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_CUDA) || defined(KERNEL_ALIGN_WITH_ROCM)
