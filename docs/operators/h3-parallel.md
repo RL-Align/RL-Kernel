@@ -17,6 +17,10 @@ single-GPU canonical block for TP2, TP4, TP8 (two nodes), TP4 x CP2 (two nodes) 
 Evidence: `reports/experiments/h3-ws2-parallel-h100/*.json`. That evidence is `h3-parallel-v1`,
 before the gate/up, O and down projections moved to their rows' kernel (next section).
 
+**Run it end to end:** `scripts/h3_verl_omni/` packages the verl-omni RL recipe on this grid (image, setup,
+the R/R gate, the stock baseline, and the actor layouts with their measured cost and memory); see its README,
+section 4 for choosing a layout.
+
 ## The canonical reduction
 
 All cross-rank sums are defined on **8 canonical units** (the divisors of 8 are the TP sizes):
