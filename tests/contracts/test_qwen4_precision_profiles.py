@@ -4,7 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from setuptools import find_packages
+from setuptools.config import pyprojecttoml
 
 from rl_engine.contracts.profiles.precision.qwen4 import (
     ContractResolveError,
@@ -20,9 +20,10 @@ BASE = Endpoint(
 
 def test_setuptools_discovers_precision_package():
     root = Path(__file__).resolve().parents[2]
-    assert "rl_engine.contracts.profiles.precision" in find_packages(
-        where=str(root), include=["rl_engine*"]
-    )
+    packages = pyprojecttoml.read_configuration(root / "pyproject.toml")["tool"]["setuptools"][
+        "packages"
+    ]
+    assert "rl_engine.contracts.profiles.precision" in packages
 
 
 def pair(train=BASE, rollout=BASE, expert="bfloat16", backend="rocm", monokernel="disabled"):
@@ -48,6 +49,19 @@ def test_strict_profiles(backend, state, enabled, profile):
     p = pair(endpoint, endpoint, backend=backend)
     assert p.profile == profile
     report = p.to_dict()
+    assert set(report) == {
+        "train",
+        "rollout",
+        "rollout_expert_dtype",
+        "backend",
+        "monokernel",
+        "profile",
+        "profile_id",
+        "strict_zero_mismatch",
+        "diagnostic_only",
+        "release_gate",
+        "comparison_only",
+    }
     assert report["profile_id"] == f"{profile.value}_GDN_{state.upper()}"
     other = "BFLOAT16" if state == "float32" else "FLOAT32"
     with pytest.raises(ContractResolveError, match="profile_id"):
@@ -82,7 +96,8 @@ def test_optional_profiles(axis, value, profile, kv_enabled):
         p = pair(endpoint, endpoint)
     assert p.profile == profile
     kv = "ON" if kv_enabled else "OFF"
-    assert p.profile_id == f"{profile.value}_KV_FP4_{kv}_GDN_FLOAT32"
+    expert_tag = f"_{value.upper()}" if axis == "rollout_expert_dtype" else ""
+    assert p.profile_id == f"{profile.value}{expert_tag}_KV_FP4_{kv}_GDN_FLOAT32"
     assert p.policy.comparison_only
     assert p.from_dict(json.loads(json.dumps(p.to_dict()))) == p
     with pytest.raises(ContractResolveError, match=axis):
@@ -123,6 +138,25 @@ def test_combined_low_precision():
     assert p.profile == Profile.MIXED_APPROX
     with pytest.raises(ContractResolveError, match="ple_storage_dtype.*rollout_expert_dtype"):
         p.check_gate(strict=True)
+
+
+@pytest.mark.parametrize("kv_enabled", [True, False])
+def test_rollout_expert_modes_produce_distinct_profile_ids(kv_enabled):
+    base = replace(BASE, kv_fp4=kv_enabled, kv_recipe_id=BASE.kv_recipe_id if kv_enabled else None)
+    mxfp4 = pair(base, base, expert="mxfp4")
+    mxfp8 = pair(base, base, expert="mxfp8")
+    assert mxfp4.profile == mxfp8.profile == Profile.LOWBIT_ROLLOUT
+    assert mxfp4.policy.comparison_only and mxfp8.policy.comparison_only
+    assert mxfp4.profile_id != mxfp8.profile_id
+    with pytest.raises(ContractResolveError, match="profile_id"):
+        PrecisionPair.from_dict({**mxfp4.to_dict(), "profile_id": mxfp8.profile_id})
+
+    mixed_ep = replace(base, ple_storage_dtype="fp8")
+    mixed_fp4 = pair(mixed_ep, mixed_ep, expert="mxfp4")
+    mixed_fp8 = pair(mixed_ep, mixed_ep, expert="mxfp8")
+    assert mixed_fp4.profile == mixed_fp8.profile == Profile.MIXED_APPROX
+    assert mixed_fp4.policy.comparison_only and mixed_fp8.policy.comparison_only
+    assert mixed_fp4.profile_id != mixed_fp8.profile_id
 
 
 @pytest.mark.parametrize(

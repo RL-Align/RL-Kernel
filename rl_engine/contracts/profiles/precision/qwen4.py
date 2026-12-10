@@ -145,11 +145,13 @@ class PrecisionPair:
 
     @property
     def profile_id(self) -> str:
-        """Name the GDN state precision, in train/rollout order when the two differ."""
+        """Name low-bit expert, KV-FP4 and GDN state modes; group MIXED_APPROX by to_dict()."""
         state = self.train.gdn_state_dtype
         if state != self.rollout.gdn_state_dtype:
             state = f"{state}_TO_{self.rollout.gdn_state_dtype}"
         name = self.profile.value
+        if self.rollout_expert_dtype != "bfloat16":
+            name += f"_{self.rollout_expert_dtype.upper()}"
         if self.policy.comparison_only:
             kv = "ON" if self.train.kv_fp4 else "OFF"
             if self.train.kv_fp4 != self.rollout.kv_fp4:
