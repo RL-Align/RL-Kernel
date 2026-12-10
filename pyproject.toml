@@ -47,7 +47,14 @@ where = ["."]
 include = ["rl_engine*"]
 
 [tool.setuptools.package-data]
-rl_engine = ["**/*.json", "**/*.jsonl", "**/*.sh", "**/*.patch", "*.pyi"]
+rl_engine = [
+    "**/*.json",
+    "**/*.jsonl",
+    "**/*.sh",
+    "**/*.patch",
+    "*.pyi",
+    "models/kimi_k31/THIRD_PARTY_LICENSE_KIMI_K31_PRO.txt",
+]
 
 [tool.black]
 line-length = 100
