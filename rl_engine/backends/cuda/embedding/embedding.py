@@ -50,18 +50,19 @@ def _deterministic_embedding_grad_weight(
     max_count = int(counts.max().item())
     hidden_size = sorted_rows.size(1)
     starts = torch.cumsum(counts, dim=0) - counts
-    slot = torch.arange(sorted_rows.size(0), device=sorted_rows.device)
-    slot = slot - starts.repeat_interleave(counts)
-    segment = torch.arange(num_unique, device=sorted_rows.device).repeat_interleave(counts)
-    padded = torch.zeros(
-        (num_unique, max_count, hidden_size),
-        device=sorted_rows.device,
-        dtype=sorted_rows.dtype,
-    )
-    padded[segment, slot] = sorted_rows
-    acc = padded[:, 0]
+
+    # Accumulate each unique id's rows in ascending occurrence order, but gather
+    # only the rows that group actually owns for each slot instead of padding to
+    # `max_count`. This keeps the same accumulation order/rounding as the old
+    # (num_unique, max_count, hidden) padded tensor, while using O(vocab*hidden)
+    # memory instead of O(num_unique*max_count*hidden) (#1085).
+    acc = sorted_rows.index_select(0, starts).clone()  # slot 0 (every group has >=1)
     for slot_idx in range(1, max_count):
-        acc = acc + padded[:, slot_idx]
+        active = slot_idx < counts
+        if not bool(active.any()):
+            continue
+        rows = sorted_rows.index_select(0, starts[active] + slot_idx)
+        acc[active] = acc[active] + rows
 
     grad_weight[unique_ids] = acc
     return grad_weight.to(weight_dtype)
