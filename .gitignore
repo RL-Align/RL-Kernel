@@ -208,7 +208,6 @@ __marimo__/
 
 # Cross-configuration alignment local run artifacts
 /runs/
-/artifacts/h3-down/
 
 # Local dev notes (not for upstream)
 _dev_notes/
@@ -227,5 +226,3 @@ csrc/hip/*_hip.hip
 .rlk-profile.json
 
 /artifacts/
-
-/artifacts/h3-projections/

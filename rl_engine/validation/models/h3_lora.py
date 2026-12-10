@@ -26,6 +26,7 @@ LoRA through the same patch, so both run the same refiner forward.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import MethodType
 
 import torch
@@ -47,6 +48,12 @@ REFINER_ATTR = "_rlk_refiner_lora"
 REFINER_SEED_BLOCK = 1000  # refiner block i draws its LoRA as block 1000 + i
 _REFINER_FORWARD = "_rlk_refiner_forward"  # a patched target linear's original forward
 _REFINER_BLOCK_FORWARD = "_rlk_refiner_block_forward"  # a patched refiner block's original forward
+# The LoRA products' program a refiner block runs (``parallel_lora.GEMMS``): set for the duration
+# of ``refiner_lora_gemm`` (the grid's ``lora_gemm`` in ``parallel_model_execution``), else "ieee".
+REFINER_GEMM_ATTR = "_rlk_refiner_lora_gemm"
+REFINER_MATH_ATTR = (
+    "_rlk_refiner_math_sdpa"  # set by pin_refiner_math_sdpa: math SDPA without a LoRA
+)
 
 
 def make_block_lora(
@@ -118,24 +125,28 @@ def _refiner_forward(block, target: str):
         if lora is None:
             return linear.__dict__[_REFINER_FORWARD](x)
         parts, scale = lora["tensors"][target], lora["scale"]
+        gemm = block.__dict__.get(REFINER_GEMM_ATTR, "ieee")
         x2 = x.reshape(-1, x.shape[-1])
         if kind == "col":
             y = pl.column_parallel_lora_linear(
-                x2, [linear.weight], [(parts["A"], [parts["B"]])], scale, kernel=kernel
+                x2, [linear.weight], [(parts["A"], [parts["B"]])], scale, kernel=kernel, gemm=gemm
             )[0]
         else:
-            y = pl.row_parallel_lora_linear(x2, linear.weight, parts["A"], parts["B"], scale)
+            y = pl.row_parallel_lora_linear(
+                x2, linear.weight, parts["A"], parts["B"], scale, gemm=gemm
+            )
         return y.reshape(*x.shape[:-1], y.shape[-1])
 
     return forward
 
 
 def _refiner_block_forward(block):
-    """The block's forward, on the math SDPA backend while it holds a LoRA (see module doc)."""
+    """The block's forward, on the math SDPA backend while it holds a LoRA or is pinned to it
+    (see module doc and ``pin_refiner_math_sdpa``)."""
 
     def forward(self, *args, **kwargs):
         original = self.__dict__[_REFINER_BLOCK_FORWARD]
-        if REFINER_ATTR not in self.__dict__:
+        if REFINER_ATTR not in self.__dict__ and not self.__dict__.get(REFINER_MATH_ATTR):
             return original(*args, **kwargs)
         from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -145,13 +156,35 @@ def _refiner_block_forward(block):
     return forward
 
 
-def _patch_refiner(block) -> None:
-    """Route the block's six target linears through ``_refiner_forward`` and its attention onto
-    the math SDPA backend (once)."""
+def _patch_refiner_block(block) -> None:
+    """Wrap the block's forward in ``_refiner_block_forward`` (once)."""
 
     if _REFINER_BLOCK_FORWARD not in block.__dict__:
         block.__dict__[_REFINER_BLOCK_FORWARD] = block.forward
         block.forward = MethodType(_refiner_block_forward(block), block)
+
+
+def pin_refiner_math_sdpa(model) -> int:
+    """Run every token-refiner block's attention on PyTorch's math SDPA backend, with or without
+    a LoRA; returns the number of blocks pinned.
+
+    Without a LoRA the provider refiner runs PyTorch's default SDPA backends, whose forward does
+    not repeat bit for bit on every GPU: on H100 the one-GPU forward of ``refiner.0`` at 925-928
+    rows gave one of two results from process to process (2 x 4 H100, 2026-12-03; it repeated on
+    B200). A tool that compares two runs of the provider path pins it, as a LoRA does."""
+
+    blocks = refiner_blocks(model)
+    for block in blocks:
+        _patch_refiner_block(block)
+        block.__dict__[REFINER_MATH_ATTR] = True
+    return len(blocks)
+
+
+def _patch_refiner(block) -> None:
+    """Route the block's six target linears through ``_refiner_forward`` and its attention onto
+    the math SDPA backend (once)."""
+
+    _patch_refiner_block(block)
     for target in SHAPES:
         linear = block.get_submodule(target)
         if linear.bias is not None:
@@ -206,6 +239,25 @@ def attach_refiner_lora(
     return sum(
         v.numel() * v.element_size() for lo in loras for p in lo.values() for v in p.values()
     )
+
+
+@contextmanager
+def refiner_lora_gemm(model, gemm: str):
+    """The token-refiner blocks' LoRA products run ``gemm`` inside this context (as the grid's)."""
+
+    pl.check_gemm(gemm)
+    blocks = refiner_blocks(model)
+    saved = [b.__dict__.get(REFINER_GEMM_ATTR) for b in blocks]
+    try:
+        for b in blocks:
+            b.__dict__[REFINER_GEMM_ATTR] = gemm
+        yield
+    finally:
+        for b, old in zip(blocks, saved):
+            if old is None:
+                b.__dict__.pop(REFINER_GEMM_ATTR, None)
+            else:
+                b.__dict__[REFINER_GEMM_ATTR] = old
 
 
 def has_refiner_lora(model) -> bool:

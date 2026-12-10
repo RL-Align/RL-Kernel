@@ -270,11 +270,13 @@ GRIDS = [
 
 
 @needs_gpu
+@pytest.mark.parametrize("lora_gemm", ["ieee", "fast"])
 @pytest.mark.parametrize("b_zero", [False, True], ids=["b_random", "b_zero"])
 @pytest.mark.parametrize(("tp", "cp", "sp"), GRIDS)
-def test_lora_block_equals_canonical_bitwise(tp, cp, sp, b_zero, h3_block_weights_cuda):
+def test_lora_block_equals_canonical_bitwise(tp, cp, sp, b_zero, lora_gemm, h3_block_weights_cuda):
     """Block 0 with LoRA on all six targets: output, dX, every base dW shard and every LoRA
-    gradient shard on the grid equal the canonical Grid(1, 1) run bitwise."""
+    gradient shard on the grid equal the canonical Grid(1, 1) run bitwise, for either LoRA
+    products' program (``lora_gemm``; the canonical run takes the same)."""
 
     pytest.importorskip("triton")
     from rl_engine.validation.distributed.h3_ws2 import run_world
@@ -282,9 +284,17 @@ def test_lora_block_equals_canonical_bitwise(tp, cp, sp, b_zero, h3_block_weight
 
     kw = dict(backward=True, lora_rank=64, lora_seed=4, lora_b_zero=b_zero)
     ranks = run_world(
-        tp * cp, h3_tp.block_target, {"dummy": torch.zeros(1)}, tp=tp, cp=cp, sp=sp, **kw
+        tp * cp,
+        h3_tp.block_target,
+        {"dummy": torch.zeros(1)},
+        tp=tp,
+        cp=cp,
+        sp=sp,
+        lora_gemm=lora_gemm,
+        **kw,
     )
-    ref = h3_tp.block_case(h3_block_weights_cuda, h3_tp.Grid(1, 1, 0, 0), **kw)
+    canonical_grid = h3_tp.Grid(1, 1, 0, 0, lora_gemm=lora_gemm)
+    ref = h3_tp.block_case(h3_block_weights_cuda, canonical_grid, **kw)
     pieces = {}
     for r in ranks:
         span = tuple(int(v) for v in r["rows"])

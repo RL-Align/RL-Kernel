@@ -49,6 +49,27 @@ class TestSpans:
         with pytest.raises(ValueError, match="divisible"):
             pm.rank_spans(4, 2, 12, sp=True)
 
+    @pytest.mark.parametrize(
+        ("tp", "cp", "length", "applies"),
+        [
+            (4, 1, 4296, True),
+            (4, 1, 4297, False),
+            (4, 2, 40, True),
+            (4, 2, 12, False),
+            (1, 1, 8, False),
+            (2, 3, 42, True),
+            (2, 3, 41, False),
+        ],
+    )
+    def test_auto_sp_applies_exactly_when_the_spans_allow_it(self, tp, cp, length, applies):
+        """``sp="auto"`` (the rollout's) uses SP exactly when ``rank_spans`` accepts it."""
+        assert pm.sp_divides(tp, cp, length) is applies
+        if applies:
+            pm.rank_spans(tp, cp, length, sp=True)
+        elif tp > 1:
+            with pytest.raises(ValueError, match="divisible"):
+                pm.rank_spans(tp, cp, length, sp=True)
+
 
 class TestShardLeaf:
     """A weight shard becomes a leaf without a copy when it is contiguous (``h3_tp.shard_leaf``)."""
