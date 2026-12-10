@@ -187,7 +187,7 @@ def _contract_for_request(request: Any) -> tuple[LogprobContract, int]:
             f"{declared_tp_world_size} disagrees with TP group size={tp_world_size}"
         )
 
-    local_start, local_size, real_vocab_size, padded_vocab_size = _vocab_partition(
+    _local_start, local_size, real_vocab_size, padded_vocab_size = _vocab_partition(
         request, logits, tp_rank, tp_world_size
     )
     bounds = tuple((rank * local_size, (rank + 1) * local_size) for rank in range(tp_world_size))
@@ -289,11 +289,12 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             raise RuntimeError("linear_logp context must expose vocab_partition")
         reuse_local_logits = bool(getattr(context, "reuse_local_logits", False))
         # Megatron's strict output-layer patch materializes the same local
-        # padded-vocabulary logits that vLLM serves.  The Vime context type in
-        # this revision predates the explicit ``local_logits`` field, so use
-        # the request tensor when it is the matching ROCm TP shard.  This
-        # avoids a second GEMM and keeps the backward graph attached to the
-        # output projection.
+        # padded-vocabulary logits that vLLM serves.  A context without the
+        # explicit ``local_logits`` field hands that shard over as the request's
+        # own 2-D ``logits`` tensor shaped [tokens, local padded vocabulary].
+        # Treating such a tensor as the materialized local logits avoids a
+        # second GEMM and keeps the backward graph attached to the output
+        # projection.
         request_logits = getattr(request, "logits", None)
         keep_mask = getattr(request, "log_prob_keep_mask", None)
         sparse_nucleus_ids = _metadata(request).get("top_p_sparse_token_ids")
@@ -552,17 +553,19 @@ _provider_impl.backend_id = BACKEND_ID  # type: ignore[attr-defined]
 def provider(request: Any) -> LinearLogpResult:
     """Route Vime training logp through the active Megatron integration."""
 
-    case = operator_ablation_case("logp", os.getenv("RL_KERNEL_LOGP_CASE", "P/P"))
+    from rl_engine.integrations.common.state import get_active_integration
+
+    integration = get_active_integration("megatron")
+    if integration is None:
+        case = operator_ablation_case("logp", os.getenv("RL_KERNEL_LOGP_CASE", "P/P"))
+    else:
+        case = integration.plan.cases["logp"]
     if case.training is Implementation.PRODUCTION:
         raise RuntimeError(
             "the RL-Kernel linear_logp provider must not be configured for a "
             "production Megatron logp route; omit --linear-logp-provider so "
             "Vime executes calculate_log_probs_and_entropy directly"
         )
-
-    from rl_engine.integrations.common.state import get_active_integration
-
-    integration = get_active_integration("megatron")
     if integration is None:
         return _provider_impl(request)
 

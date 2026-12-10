@@ -110,6 +110,67 @@ def test_megatron_logp_hook_names_the_common_provider(monkeypatch):
         clear_active_integration("megatron")
 
 
+def _install_logp_route(monkeypatch, case_id):
+    """Install a native Megatron plan whose logp route is ``case_id``."""
+
+    from rl_engine.integrations.orchestrators.miles.config import MilesConfig
+    from rl_engine.integrations.orchestrators.miles.install import install_from_config
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    _ensure_megatron_logp_modules(monkeypatch)
+    return install_from_config(
+        MilesConfig(
+            enabled=True,
+            plan=IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp=case_id),
+            readback_dir=None,
+        ),
+        attention_classes=[],
+        ffn_classes=[],
+    )
+
+
+def test_provider_routes_through_the_active_plan_not_the_environment(monkeypatch):
+    from rl_engine.integrations.common.state import clear_active_integration
+
+    clear_active_integration("megatron")
+    try:
+        integration = _install_logp_route(monkeypatch, "R/P")
+        monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "P/P")
+        requests = []
+        integration.install_operator("logp", lambda request: requests.append(request) or "logp")
+
+        assert common_provider.provider("request") == "logp"
+        assert requests == ["request"]
+        assert integration.readback()["operators"]["logp"]["call_count"] == 1
+    finally:
+        clear_active_integration("megatron")
+
+
+def test_provider_refuses_the_active_production_plan_over_the_environment(monkeypatch):
+    from rl_engine.integrations.common.state import clear_active_integration
+
+    clear_active_integration("megatron")
+    try:
+        _install_logp_route(monkeypatch, "P/P")
+        monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/R")
+
+        with pytest.raises(RuntimeError, match="must not be configured for a production"):
+            common_provider.provider("request")
+    finally:
+        clear_active_integration("megatron")
+
+
+def test_provider_without_an_active_integration_reads_the_environment(monkeypatch):
+    from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
+
+    clear_active_integration("megatron")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "P/P")
+
+    assert get_active_integration("megatron") is None
+    with pytest.raises(RuntimeError, match="must not be configured for a production"):
+        common_provider.provider("request")
+
+
 @pytest.mark.parametrize(
     "module_path",
     ["rl_engine.integrations.common.linear_logp_provider"],
