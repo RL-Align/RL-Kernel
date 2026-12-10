@@ -435,6 +435,23 @@ def get_extensions():
                 if "-DRL_KERNEL_ENABLE_SM90" not in cxx_flags:
                     cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
 
+            # embedding/lm_head reference kernels are plain CUDA (gather + a fixed
+            # row-wise reduction, no WGMMA/TMA), so they build for any arch. The
+            # SM90 build above already adds the source via sm90_srcs; compile it
+            # for SM90/SM100/SM120 too so the CUDA embedding/lm_head backends are
+            # selectable on Blackwell instead of falling back to the generic op.
+            # Its pybind is registered under KERNEL_ALIGN_WITH_EMBEDDING in
+            # csrc/bindings/ops.cpp only when the source is actually compiled.
+            emb_src = "csrc/cuda/embedding/embedding_lm_head_sm90.cu"
+            if (
+                os.path.exists(emb_src)
+                and cc_major in (9, 10, 12)
+                and emb_src not in cuda_sources
+            ):
+                cuda_sources.append(emb_src)
+            if emb_src in cuda_sources and "-DKERNEL_ALIGN_WITH_EMBEDDING" not in cxx_flags:
+                cxx_flags.append("-DKERNEL_ALIGN_WITH_EMBEDDING")
+
         if is_rocm:
             nvcc_flags = _filter_rocm_incompatible_nvcc_flags(nvcc_flags)
 
