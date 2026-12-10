@@ -88,9 +88,9 @@ def _mix_forward(
         value = tl.load(x + row * x_row + offset * x_col).to(tl.float32)
         gate = tl.sigmoid(tl.load(logits + row * g_row + offset * g_col).to(tl.float32))
         acc = tl.fma(value, gate, acc)
+    tl.store(out + row * H + col, acc / HC)
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
-    tl.store(out + row * H + col, acc / HC)
 
 
 @triton.jit
@@ -192,9 +192,9 @@ def _write_back(
         logits = tl.load(injection + row * i_row + stream * i_col).to(tl.float32)
         gain = 2.0 * tl.sigmoid(logits / HC)
         value = tl.fma(update[None, :], gain[:, None], r)
+    tl.store(out + row * (H * HC) + offset, value)
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
-    tl.store(out + row * (H * HC) + offset, value)
 
 
 class _WriteBack(torch.autograd.Function):
