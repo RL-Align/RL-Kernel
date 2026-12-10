@@ -58,10 +58,11 @@ position. The caller must supply trainer sequence IDs, spans, and positions
 independently of the record. Replay checks all three for exact agreement and
 does not reorder records.
 
-The per-layer hash compares expert **sets**: it covers the schema, layer,
-geometry, sequence IDs, spans, and logical positions in packed order, then
-each token's IDs sorted ascending. It does not compare expert slot order or
-replace the layout checks in `route`.
+The per-layer hash compares expert **sets**. Its header includes the schema,
+layer, expert geometry, sequence count `B`, and packed token count `T` so the
+tensor field boundaries are unambiguous. Its payload contains sequence IDs,
+spans, logical positions in packed order, and each token's IDs sorted ascending.
+It does not compare expert slot order or replace the layout checks in `route`.
 
 ## Dispatch Behavior
 
@@ -93,4 +94,6 @@ python -m pytest -q tests/contracts/operators/test_moe_routing_contract.py \
 
 - No native kernel, higher-order gradients, or expert-parallel route slicing.
 - Replay rejects different packed sequence or token order rather than realigning it.
+- For multimodal input, use token ordinals within each sequence as logical positions,
+  not the model's RoPE coordinates (including mRoPE).
 - CUDA router integration, vLLM route export, and verl wiring are follow-up work.
