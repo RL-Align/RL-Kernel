@@ -25,7 +25,7 @@ rows around it.
 
 | Backend | Deterministic | Notes |
 |---|---|---|
-| CUDA (`DetGemmOp`) | yes | Hand-written kernel. First milestone is a naive FP32 implementation (correctness first); a tensor-core (`mma.sync`) pass matching `prefix_shared_attention.cu` follows. NVIDIA SM80+. |
+| CUDA (`DetGemmOp`) | yes | Naive FP32 scalar kernel by default (SM80+, the correctness ground truth). An opt-in tensor-core path (TMA + `mma.sync.m16n8k16`, same mid-split K tree) builds for SM90/SM100/SM120 and is enabled with `KERNEL_ALIGN_DET_GEMM_TC=1`. |
 | Triton (`TritonDetGemmOp`) | yes | Autotune disabled, BLOCK pinned, no split-K. Portable / ROCm fallback and cross-backend reference. |
 | Ascend (`DetGemmAscendOp`) | yes | Ascend C (CANN) forward + backward. Mirrors the CUDA kernel's mid-split K tree: 32-element FP32 leaves rounded to BF16, merged with BF16 adds in fixed ascending leaf order; every output row-tile is reduced end-to-end by one AI-core block with a `MAX_BLOCKS`-capped strided launch, so no split-K merge exists. |
 | PyTorch (`NativeGemmOp`) | **no** | Plain `torch.matmul`. Reference & benchmark target ONLY — cuBLAS is not batch-invariant. Excluded from registry dispatch. |
@@ -63,6 +63,34 @@ Dtypes: BF16 in, FP32 accumulation, BF16 out (`forward_fp32` returns FP32).
 The reduction dimension is capped at 32768 (the training contract), matching
 the CUDA tree-depth budget.
 
+### Tensor-core path (opt-in, SM90 / SM100 / SM120)
+
+`csrc/cuda/gemm/det_gemm_kernel.cu` also carries a tensor-core path: TMA
+(`cp.async.bulk.tensor`) + warp-level `mma.sync.m16n8k16` (BF16 in, FP32
+accum), the same mid-split K tree, no split-K. It builds for SM90, SM100 and
+SM120. It is **opt-in** because it is a different (not bitwise-equal) numerical
+path from the naive kernel:
+
+- Build: `KERNEL_ALIGN_DET_GEMM_TC=1 pip install -e .`
+  (backward-compatible alias: `KERNEL_ALIGN_DET_GEMM_SM90=1`). It uses a
+  det_gemm-specific macro (`RL_KERNEL_ENABLE_DET_GEMM_TC`) so enabling it does
+  not also compile the SM90 code paths in the MoE sources.
+- Requires `N % 64 == 0` and `K % 32 == 0`. M need not be aligned: it is padded to
+  the next multiple of 128 (e.g. M=129 → 256). **Every M uses the same kernel**,
+  because M is the batch dimension and switching kernels by M would itself break
+  batch-invariance.
+- **Prefill (large M)** is ~12–13× faster than the naive kernel on RTX 5090.
+  **Decode (M=1/8)** is slower than naive because M is padded to 128 — opt in
+  only for prefill-heavy workloads.
+- Numerical: both paths are batch-invariant and deterministic but **not bitwise
+  equal** (the intra-leaf accumulation order differs; the BF16 tree rounds every
+  node, so under cancellation a one-ULP leaf flip can grow). The det_gemm contract
+  is **per-path bitwise batch-invariance**, not cross-path equality. When the
+  tensor-core path is built, the generic reference-equality accuracy tests skip
+  the CUDA backend; the path is covered by the bitwise batch-invariance suite
+  plus a non-negative (no-cancellation) accuracy check against the fp32-leaf
+  reference. The default naive build keeps the reference-equality tests exact.
+
 ## Usage
 
 ```python
@@ -82,3 +110,17 @@ Out: tensor-parallel GEMM (WS2), FP8, ROCm-native kernel (Triton covers ROCm).
 design; see `benchmarks/operators/gemm/benchmark_det_gemm.py`. Overhead is reported vs cuBLAS
 with TF32 disabled (the fair, same-FP32-path baseline), not as a speedup. A
 slower deterministic baseline is the accepted first milestone (#146).
+
+RTX 5090 (SM120), BF16, `KERNEL_ALIGN_DET_GEMM_TC=1` (tensor-core) vs the
+default naive kernel and cuBLAS (TF32 off):
+
+| shape | naive | tensor-core | cuBLAS | tc vs naive |
+|---|---|---|---|---|
+| qkv 4096×4096×12288 | 79.49 ms | 6.03 ms | 1.80 ms | 13.2× |
+| o_proj 4096×4096×4096 | 25.21 ms | 2.11 ms | 0.66 ms | 12.0× |
+| mlp_up 4096×4096×14336 | 97.29 ms | 7.21 ms | 2.23 ms | 13.5× |
+| decode M=1 1×4096×4096 | 0.151 ms | 0.358 ms | 0.027 ms | 0.42× |
+
+The tensor-core path is ~3.3× slower than cuBLAS on prefill (the determinism
+tax) but ~12–13× faster than naive; on decode it is slower than naive because M
+is padded to 128.

@@ -4,14 +4,15 @@
 //
 // WS1 Batch-invariant deterministic GEMM (hand-written, no CUTLASS).
 //
-//   SM90 path : TMA load + mma.sync (m16n8k16), FP32 accum, single-CTA-per-tile,
-//               fixed K order, NO split-K -> batch-invariant.
+//   Tensor-core path (SM90/SM100/SM120) : TMA load + mma.sync (m16n8k16),
+//               FP32 accum, single-CTA-per-tile, fixed K order, NO split-K
+//               -> batch-invariant.
 //   Fallback  : naive FP32 scalar kernel (also the correctness ground truth).
 //
 // Both: BF16 in / FP32 accum / BF16 store / no TF32 / no split-K.
 // K is reduced with a mid-split tree. A contiguous half-K GEMM is one child,
 // so simulated TP=2 (a+b) matches TP=1. TP=8 left-fold does not.
-// Leaves stay FP32 (naive: 32-wide MAC; SM90: one BK).
+// Leaves stay FP32 (naive: 32-wide MAC; tensor-core: one BK).
 //   fwd: C = A @ B   |   dA = dC @ B^T   |   dB = A^T @ dC
 // Backward reuses the forward kernel on transposed operands.
 
@@ -20,7 +21,11 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 
-#if defined(RL_KERNEL_ENABLE_SM90)
+// Tensor-core path is opt-in and independent of the SM90 fused-logp bundle: it
+// builds for SM90, SM100 and SM120 (TMA + warp-level mma.sync are available on
+// all three). The dedicated macro keeps enabling det_gemm from also compiling
+// the SM90 code paths in the MoE sources.
+#if defined(RL_KERNEL_ENABLE_DET_GEMM_TC)
 #include "det_gemm_tma.cuh"
 #endif
 
@@ -249,8 +254,8 @@ void launch_naive(const nv_bf16* A, const nv_bf16* B, output_t* C,
       A, B, C, M, N, K);
 }
 
-#if defined(RL_KERNEL_ENABLE_SM90)
-// SM90 path: TMA load + mma.sync. C[M,N] = A[M,K] @ B[K,N].
+#if defined(RL_KERNEL_ENABLE_DET_GEMM_TC)
+// Tensor-core path (SM90/SM100/SM120): TMA load + mma.sync. C[M,N] = A[M,K] @ B[K,N].
 // Each CTA owns one [BM,BN] output tile, walks full K in fixed order (no
 // split-K). A tile [BM,BK] row-major; B operand col-major [n,k] supplied by
 // passing B^T ([N,K] row-major) so the B smem tile is [BN,BK] (row=n,col=k),
@@ -475,7 +480,7 @@ bool launch_sm90(const nv_bf16* A, const nv_bf16* Bt, output_t* C,
       <<<grid, WG_THREADS, smem, stream>>>(a_tmap, bt_tmap, C, M, N, K);
   return true;
 }
-#endif  // RL_KERNEL_ENABLE_SM90
+#endif  // RL_KERNEL_ENABLE_DET_GEMM_TC
 
 int sm_major() {
   int dev = 0; cudaGetDevice(&dev);
@@ -510,7 +515,7 @@ torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
   if (K == 0) return c.zero_();
   auto stream = at::cuda::getCurrentCUDAStream();
 
-#if defined(RL_KERNEL_ENABLE_SM90)
+#if defined(RL_KERNEL_ENABLE_DET_GEMM_TC)
   // Tensor-core path requires N,K tile-aligned. M is padded up to a multiple of
   // BM so that EVERY M (including M=1 and non-aligned M) takes the SAME kernel.
   // Selecting a different kernel based on M would itself break batch-invariance
@@ -577,7 +582,7 @@ torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
 }  // anonymous namespace
 
 bool det_gemm_sm90_compiled() {
-#if defined(RL_KERNEL_ENABLE_SM90)
+#if defined(RL_KERNEL_ENABLE_DET_GEMM_TC)
   return true;
 #else
   return false;
