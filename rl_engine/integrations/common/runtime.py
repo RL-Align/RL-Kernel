@@ -75,6 +75,7 @@ class FrameworkOperatorIntegration:
         self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
         self._lock = Lock()
         self._atexit_registered = False
+        self._readback_released = False
         if self._readback_dir:
             atexit.register(self._persist_readback)
             self._atexit_registered = True
@@ -303,11 +304,17 @@ class FrameworkOperatorIntegration:
         )
 
     def release_readback(self) -> None:
-        """Drop the exit hook so a discarded integration never writes its readback at exit."""
+        """Drop the exit hook so a discarded integration never writes its readback at exit.
 
-        if self._atexit_registered:
-            atexit.unregister(self._persist_readback)
-            self._atexit_registered = False
+        The release is permanent: a released integration must not register a new
+        exit hook or write a file later, even once the environment names a directory.
+        """
+
+        with self._lock:
+            self._readback_released = True
+            if self._atexit_registered:
+                atexit.unregister(self._persist_readback)
+                self._atexit_registered = False
 
     def _effective_readback_dir(self) -> str | None:
         if self._readback_disabled:
@@ -319,14 +326,17 @@ class FrameworkOperatorIntegration:
     def _persist_readback(self) -> bool:
         """Persist the readback file; return ``False`` when no directory is configured."""
 
+        if self._readback_released:
+            return False
         directory = self._effective_readback_dir()
         if not directory:
             return False
-        if not self._atexit_registered:
-            with self._lock:
-                if not self._atexit_registered:
-                    atexit.register(self._persist_readback)
-                    self._atexit_registered = True
+        with self._lock:
+            if self._readback_released:
+                return False
+            if not self._atexit_registered:
+                atexit.register(self._persist_readback)
+                self._atexit_registered = True
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
         path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"

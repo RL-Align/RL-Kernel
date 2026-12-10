@@ -254,20 +254,22 @@ def test_resolve_disabled_ignores_invalid_case(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("environment", "case_ids", "readback_dir"),
+    ("environment", "enabled", "case_ids", "readback_dir"),
     [
-        ({}, {"attention": "P/P", "ffn": "P/P", "logp": "P/P"}, None),
+        ({}, False, {"attention": "P/P", "ffn": "P/P", "logp": "P/P"}, None),
         (
             {
                 "RL_KERNEL_MILES_INTEGRATION": "1",
                 "RL_KERNEL_LOGP_CASE": "R/P",
                 "RL_KERNEL_READBACK_DIR": "/tmp/from-env",
             },
+            True,
             {"attention": "P/P", "ffn": "P/P", "logp": "R/P"},
             "/tmp/from-env",
         ),
         (
             {"RL_KERNEL_MILES_INTEGRATION": "0", "RL_KERNEL_LOGP_CASE": "invalid"},
+            False,
             {"attention": "P/P", "ffn": "P/P", "logp": "P/P"},
             None,
         ),
@@ -275,17 +277,18 @@ def test_resolve_disabled_ignores_invalid_case(monkeypatch):
     ids=["unset", "enabled", "disabled-ignores-invalid-case"],
 )
 def test_from_environment_resolves_like_resolve_without_arguments(
-    monkeypatch, environment, case_ids, readback_dir
+    monkeypatch, environment, enabled, case_ids, readback_dir
 ):
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
 
     config = MilesConfig.from_environment()
 
-    assert config == MilesConfig.resolve(None)
+    assert config.enabled is enabled
     assert {name: case.case_id for name, case in config.plan.cases.items()} == case_ids
     assert config.readback_dir == readback_dir
     assert config.readback_disabled is False
+    assert config == MilesConfig.resolve(None)
 
 
 @pytest.mark.parametrize("module", ["attention", "ffn", "logp"])

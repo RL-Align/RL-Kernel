@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import io
 import os
@@ -33,6 +34,8 @@ from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_ATTENTION_PATCH_MARKER = "__rl_kernel_original_strict_attention_init__"
+_STRICT_ATTENTION_COLUMN_FORWARD_MARKER = "__rl_kernel_original_strict_column_forward_impl__"
+_STRICT_ATTENTION_ROW_FORWARD_MARKER = "__rl_kernel_original_strict_row_forward_impl__"
 _STRICT_ATTENTION_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
 _STRICT_ATTENTION_CORE_MARKER = "__rl_kernel_strict_attention_core__"
 _STRICT_TE_RMS_NORM_PATCH_MARKER = "__rl_kernel_original_strict_rms_norm_forward__"
@@ -40,6 +43,26 @@ _STRICT_LOGP_OUTPUT_PATCH_MARKER = "__rl_kernel_original_strict_logp_output_forw
 _STRICT_LOGP_REUSABLE_MARKER = "__rl_kernel_reusable_local_logits__"
 _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
+
+
+def _replace_attribute(owner: Any, name: str, marker: str, value: Any) -> Callable[[], None]:
+    """Set ``owner.name = value``, keep the original under ``marker`` and return its undo."""
+
+    owned = name in vars(owner)
+    setattr(owner, marker, getattr(owner, name))
+    setattr(owner, name, value)
+    return functools.partial(_restore_attribute, owner, name, marker, owned=owned)
+
+
+def _restore_attribute(owner: Any, name: str, marker: str, *, owned: bool) -> None:
+    """Undo one marker-backed attribute replacement made by this install."""
+
+    original = getattr(owner, marker)
+    delattr(owner, marker)
+    if owned:
+        setattr(owner, name, original)
+    else:
+        delattr(owner, name)
 
 
 def _alignment_diagnostics_enabled() -> bool:
@@ -144,13 +167,15 @@ def _save_megatron_layer_diagnostic(
     )
 
 
-def _patch_layer_alignment_diagnostics() -> None:
+def _patch_layer_alignment_diagnostics() -> Callable[[], None] | None:
+    """Wrap layer diagnostics; return an undo callback when this call installed it."""
+
     if not _alignment_diagnostics_enabled():
-        return
+        return None
     from megatron.core.transformer.transformer_layer import TransformerLayer
 
     if hasattr(TransformerLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER):
-        return
+        return None
     original = TransformerLayer.forward
 
     def wrapped(instance: Any, *args: Any, **kwargs: Any) -> Any:
@@ -230,8 +255,9 @@ def _patch_layer_alignment_diagnostics() -> None:
             )
         return result
 
-    setattr(TransformerLayer, _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER, original)
-    TransformerLayer.forward = wrapped
+    return _replace_attribute(
+        TransformerLayer, "forward", _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER, wrapped
+    )
 
 
 def _strict_rocm_rope_positions(
@@ -320,14 +346,17 @@ def _apply_strict_rocm_rope(
     raise RuntimeError(f"strict ROCm RoPE expects 3-D or 4-D tensors, got {tensor.shape}")
 
 
-def _patch_strict_rocm_rope() -> None:
-    """Use one deterministic RoPE implementation for Megatron and vLLM."""
+def _patch_strict_rocm_rope() -> Callable[[], None] | None:
+    """Use one deterministic RoPE implementation for Megatron and vLLM.
+
+    Returns an undo callback when this call installed the patch, else ``None``.
+    """
 
     if torch.version.hip is None:
-        return
+        return None
     attention_module = importlib.import_module("megatron.core.transformer.attention")
     if hasattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER):
-        return
+        return None
     from rl_engine.backends.rocm.rope.rope import RocmDeterministicRoPEOp
 
     operator = RocmDeterministicRoPEOp()
@@ -356,8 +385,12 @@ def _patch_strict_rocm_rope() -> None:
         return _apply_strict_rocm_rope(tensor, positions, operator)
 
     strict_apply_rotary_pos_emb.__name__ = getattr(original, "__name__", "apply_rotary_pos_emb")
-    setattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
-    setattr(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)
+    return _replace_attribute(
+        attention_module,
+        "apply_rotary_pos_emb",
+        _STRICT_ROCM_ROPE_PATCH_MARKER,
+        strict_apply_rotary_pos_emb,
+    )
 
 
 def _install_torch_dist_object_compatibility() -> None:
@@ -692,8 +725,11 @@ def _patch_strict_attention_projections(
     det_gemm: Any | None = None,
     copy_to_tp: Callable[[torch.Tensor], torch.Tensor] | None = None,
     reduce_from_tp: Callable[[torch.Tensor], torch.Tensor] | None = None,
-) -> None:
-    """Use the shared deterministic GEMM for Megatron Attention projections."""
+) -> Callable[[], None] | None:
+    """Use the shared deterministic GEMM for Megatron Attention projections.
+
+    Returns an undo callback when this call installed the patch, else ``None``.
+    """
 
     if self_attention_cls is None or column_linear_cls is None or row_linear_cls is None:
         from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
@@ -703,7 +739,7 @@ def _patch_strict_attention_projections(
         column_linear_cls = ColumnParallelLinear
         row_linear_cls = RowParallelLinear
     if hasattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER):
-        return
+        return None
     if det_gemm is None:
         det_gemm = _strict_attention_projection_op()
 
@@ -984,25 +1020,47 @@ def _patch_strict_attention_projections(
             return deterministic_output_projection(instance, input, weight, kwargs.get("bias"))
         return row_forward_impl(instance, input, weight, *args, **kwargs)
 
-    setattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER, attention_init)
-    self_attention_cls.__init__ = attention_init_wrapped
-    column_linear_cls._forward_impl = column_forward_impl_wrapped
-    row_linear_cls._forward_impl = row_forward_impl_wrapped
+    undo_attention_init = _replace_attribute(
+        self_attention_cls, "__init__", _STRICT_ATTENTION_PATCH_MARKER, attention_init_wrapped
+    )
+    undo_column_forward = _replace_attribute(
+        column_linear_cls,
+        "_forward_impl",
+        _STRICT_ATTENTION_COLUMN_FORWARD_MARKER,
+        column_forward_impl_wrapped,
+    )
+    undo_row_forward = _replace_attribute(
+        row_linear_cls,
+        "_forward_impl",
+        _STRICT_ATTENTION_ROW_FORWARD_MARKER,
+        row_forward_impl_wrapped,
+    )
+
+    def undo() -> None:
+        undo_row_forward()
+        undo_column_forward()
+        undo_attention_init()
+
+    return undo
 
 
-def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
-    """Match standalone TE RMSNorm modules to the strict rollout arithmetic."""
+def _patch_strict_te_rms_norm(
+    rms_norm_cls: type[Any] | None = None,
+) -> Callable[[], None] | None:
+    """Match standalone TE RMSNorm modules to the strict rollout arithmetic.
+
+    Returns an undo callback when this call installed the patch, else ``None``.
+    """
 
     if rms_norm_cls is None:
         try:
             from transformer_engine.pytorch import RMSNorm
         except ImportError:
-            return
+            return None
 
         rms_norm_cls = RMSNorm
     if hasattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER):
-        return
-    original = rms_norm_cls.forward
+        return None
 
     def wrapped(instance: Any, input_value: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         if args or kwargs:
@@ -1016,21 +1074,23 @@ def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
             sharded_heads=bool(getattr(instance, "_rlk_sharded_heads", False)),
         )
 
-    setattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER, original)
-    rms_norm_cls.forward = wrapped
+    return _replace_attribute(rms_norm_cls, "forward", _STRICT_TE_RMS_NORM_PATCH_MARKER, wrapped)
 
 
 def _patch_strict_logp_output_layer(
     linear_cross_entropy_cls: type[Any] | None = None,
-) -> None:
-    """Replace Megatron's duplicate LM-head path with one reusable strict result."""
+) -> Callable[[], None] | None:
+    """Replace Megatron's duplicate LM-head path with one reusable strict result.
+
+    Returns an undo callback when this call installed the patch, else ``None``.
+    """
 
     if linear_cross_entropy_cls is None:
         from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
 
         linear_cross_entropy_cls = LinearCrossEntropyModule
     if hasattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER):
-        return
+        return None
     original = linear_cross_entropy_cls.forward
 
     def wrapped(
@@ -1078,9 +1138,49 @@ def _patch_strict_logp_output_layer(
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
     wrapped.__doc__ = getattr(original, "__doc__", None)
-    setattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER, original)
+    undo_forward = _replace_attribute(
+        linear_cross_entropy_cls, "forward", _STRICT_LOGP_OUTPUT_PATCH_MARKER, wrapped
+    )
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
-    linear_cross_entropy_cls.forward = wrapped
+
+    def undo() -> None:
+        undo_forward()
+        delattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER)
+
+    return undo
+
+
+def _apply_owned_patch(
+    patch: Callable[[], Callable[[], None] | None],
+    undo_actions: list[Callable[[], None]],
+) -> None:
+    """Run one strict patch and queue its undo when this call installed it."""
+
+    undo = patch()
+    if undo is not None:
+        undo_actions.append(undo)
+
+
+def _patch_owned_forward(
+    cls: type[Any],
+    *,
+    integration: MegatronIntegration,
+    module: str,
+    undo_actions: list[Callable[[], None]],
+) -> None:
+    """Patch ``cls.forward`` and queue its undo when this install applied the patch."""
+
+    already_patched = hasattr(cls, _PATCH_MARKER)
+    owned_forward = "forward" in vars(cls)
+    try:
+        _patch_forward(cls, integration=integration, module=module)
+    finally:
+        if not already_patched and hasattr(cls, _PATCH_MARKER):
+            undo_actions.append(
+                functools.partial(
+                    _restore_attribute, cls, "forward", _PATCH_MARKER, owned=owned_forward
+                )
+            )
 
 
 def install_megatron_integration(
@@ -1090,7 +1190,12 @@ def install_megatron_integration(
     ffn_classes: Iterable[type[Any]] | None = None,
     readback_dir: str | None = None,
 ) -> MegatronIntegration:
-    """Install Attention, dense FFN and structural Logp routes in one actor."""
+    """Install Attention, dense FFN and structural Logp routes in one actor.
+
+    Each patch belongs to this install until it completes: when a later step
+    raises, the patches already applied are undone in reverse order before the
+    readback hook is released, so the classes stay native for a retry.
+    """
 
     existing = get_active_integration("megatron")
     if existing is not None:
@@ -1131,24 +1236,35 @@ def install_megatron_integration(
         rl_kernel_operators=rl_kernel_operators,
         readback_dir=readback_dir,
     )
+    undo_actions: list[Callable[[], None]] = []
     try:
-        _patch_layer_alignment_diagnostics()
+        _apply_owned_patch(_patch_layer_alignment_diagnostics, undo_actions)
         if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-            _patch_strict_logp_output_layer()
+            _apply_owned_patch(_patch_strict_logp_output_layer, undo_actions)
         if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-            _patch_strict_rocm_rope()
-            _patch_strict_attention_projections()
+            _apply_owned_patch(_patch_strict_rocm_rope, undo_actions)
+            _apply_owned_patch(_patch_strict_attention_projections, undo_actions)
             if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
-                _patch_strict_te_rms_norm()
+                _apply_owned_patch(_patch_strict_te_rms_norm, undo_actions)
         for cls in resolved_attention:
-            _patch_forward(cls, integration=integration, module="attention")
+            _patch_owned_forward(
+                cls,
+                integration=integration,
+                module="attention",
+                undo_actions=undo_actions,
+            )
         if resolved_attention:
             integration.record_installed_hook(
                 "attention",
                 ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
             )
         for cls in resolved_ffn:
-            _patch_forward(cls, integration=integration, module="ffn")
+            _patch_owned_forward(
+                cls,
+                integration=integration,
+                module="ffn",
+                undo_actions=undo_actions,
+            )
         if resolved_ffn:
             integration.record_installed_hook(
                 "ffn",
@@ -1161,6 +1277,8 @@ def install_megatron_integration(
                 "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
             )
     except BaseException:
+        for undo in reversed(undo_actions):
+            undo()
         integration.release_readback()
         raise
     set_active_integration("megatron", integration)

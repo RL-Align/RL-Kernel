@@ -47,9 +47,13 @@ from rl_engine.integrations.engines.train.megatron.operators import (
     _packed_local_sequence_layout,
 )
 from rl_engine.integrations.engines.train.megatron.runtime import (
+    _STRICT_ATTENTION_COLUMN_FORWARD_MARKER,
+    _STRICT_ATTENTION_PATCH_MARKER,
+    _STRICT_ATTENTION_ROW_FORWARD_MARKER,
     _deterministic_reduce_from_tensor_model_parallel_region,
     _install_torch_dist_object_compatibility,
     _patch_strict_attention_projections,
+    _patch_strict_te_rms_norm,
     install_megatron_integration,
 )
 from rl_engine.runtime.plan import (
@@ -889,6 +893,82 @@ def test_megatron_attention_tp2_projection_reuses_canonical_tp4_subtrees(monkeyp
     assert torch.equal(output, value @ attention.linear_proj.weight.t())
     assert len(calls) == 2
     assert all(lhs.size(1) == 2 and rhs.size(0) == 2 for lhs, rhs in calls)
+
+
+def test_megatron_strict_attention_projection_undo_restores_native_methods():
+    class ColumnLinear:
+        def _forward_impl(self, input, weight, *args, **kwargs):
+            del args, kwargs
+            return input.new_full((*input.shape[:-1], weight.shape[0]), -1)
+
+    class RowLinear:
+        def _forward_impl(self, input, weight, *args, **kwargs):
+            del args, kwargs
+            return input.new_full((*input.shape[:-1], weight.shape[0]), -2)
+
+    class SelfAttention:
+        def __init__(self):
+            self.linear_qkv = ColumnLinear()
+            self.linear_proj = RowLinear()
+
+    native = {
+        (SelfAttention, "__init__"): SelfAttention.__init__,
+        (ColumnLinear, "_forward_impl"): ColumnLinear._forward_impl,
+        (RowLinear, "_forward_impl"): RowLinear._forward_impl,
+    }
+    markers = (
+        _STRICT_ATTENTION_PATCH_MARKER,
+        _STRICT_ATTENTION_COLUMN_FORWARD_MARKER,
+        _STRICT_ATTENTION_ROW_FORWARD_MARKER,
+    )
+    value = torch.tensor([[1.0, 2.0]])
+    weight = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+
+    def patch():
+        return _patch_strict_attention_projections(
+            self_attention_cls=SelfAttention,
+            column_linear_cls=ColumnLinear,
+            row_linear_cls=RowLinear,
+            det_gemm=lambda lhs, rhs: lhs @ rhs,
+        )
+
+    undo = patch()
+
+    assert torch.equal(
+        SelfAttention().linear_qkv._forward_impl(value, weight), torch.tensor([[1.0, 2.0, 3.0]])
+    )
+    assert patch() is None
+    undo()
+
+    for (owner, name), original in native.items():
+        assert getattr(owner, name) is original
+        assert not any(marker in vars(owner) for marker in markers)
+    assert torch.equal(ColumnLinear()._forward_impl(value, weight), torch.full((1, 3), -1.0))
+    assert torch.equal(RowLinear()._forward_impl(value, weight), torch.full((1, 3), -2.0))
+
+    repatch_undo = patch()
+
+    assert repatch_undo is not None
+    repatch_undo()
+
+
+def test_megatron_strict_rms_norm_undo_does_not_shadow_an_inherited_forward():
+    class NativeNorm:
+        def forward(self, value):
+            return value + 1
+
+    class InheritedNorm(NativeNorm):
+        pass
+
+    undo = _patch_strict_te_rms_norm(InheritedNorm)
+
+    assert undo is not None
+    assert "forward" in vars(InheritedNorm)
+    undo()
+
+    assert "forward" not in vars(InheritedNorm)
+    assert not [name for name in vars(InheritedNorm) if name.startswith("__rl_kernel_")]
+    assert torch.equal(InheritedNorm().forward(torch.tensor([1.0])), torch.tensor([2.0]))
 
 
 def test_megatron_deterministic_tp_reduce_keeps_identity_backward(monkeypatch):

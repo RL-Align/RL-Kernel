@@ -105,6 +105,42 @@ def _assert_failed_install_restores_environment(monkeypatch, previous, install):
     assert dict(os.environ) == snapshot
 
 
+def _track_readback_registrations(monkeypatch, request):
+    """Wrap the real ``atexit`` hooks and record only integration readback callbacks.
+
+    PyTorch registers its own exit hooks while these tests run: the first operator
+    call imports ``torch._dynamo``, which registers ``dump_compile_times`` and
+    ``_log_traced_frames``.  Such callbacks must still reach the real registry
+    untouched, so they pass through and stay out of the recorded lists.
+    """
+
+    registered, unregistered = [], []
+    real_register, real_unregister = atexit.register, atexit.unregister
+
+    def is_readback(callback):
+        return getattr(callback, "__name__", None) == "_persist_readback"
+
+    def register(callback, *args, **kwargs):
+        if is_readback(callback):
+            registered.append(callback)
+        return real_register(callback, *args, **kwargs)
+
+    def unregister(callback, *args, **kwargs):
+        if is_readback(callback):
+            unregistered.append(callback)
+        return real_unregister(callback, *args, **kwargs)
+
+    def release_pending():
+        for callback in registered:
+            if callback not in unregistered:
+                real_unregister(callback)
+
+    monkeypatch.setattr(atexit, "register", register)
+    monkeypatch.setattr(atexit, "unregister", unregister)
+    request.addfinalizer(release_pending)
+    return registered, unregistered
+
+
 def test_disabled_config_keeps_process_native(tmp_path):
     config = MilesConfig(enabled=False, plan=_NATIVE_PLAN, readback_dir=str(tmp_path))
 
@@ -317,9 +353,10 @@ def test_explicit_empty_readback_is_disabled_and_idempotent(monkeypatch, tmp_pat
         install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
 
 
-def test_inherited_readback_persists_once_the_environment_is_exported(monkeypatch, tmp_path):
-    registrations = []
-    monkeypatch.setattr(atexit, "register", lambda callback, *_: registrations.append(callback))
+def test_inherited_readback_persists_once_the_environment_is_exported(
+    monkeypatch, request, tmp_path
+):
+    registrations, _ = _track_readback_registrations(monkeypatch, request)
     integration = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
 
     assert integration.matches_readback(None)
@@ -350,44 +387,118 @@ def test_disabled_readback_ignores_a_late_environment(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_failed_hook_install_leaves_nothing_active_or_registered(monkeypatch, tmp_path):
+def test_failed_hook_install_leaves_nothing_active_or_registered(monkeypatch, request, tmp_path):
+    class AttentionA(torch.nn.Module):
+        def forward(self, hidden):
+            return hidden
+
+    class AttentionB(torch.nn.Module):
+        def forward(self, hidden):
+            return hidden
+
+    native_forwards = {AttentionA: AttentionA.forward, AttentionB: AttentionB.forward}
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    patch_forward = megatron_runtime._patch_forward
+    attempts = []
+
+    def fail_attention_b_once(cls, *, integration, module):
+        attempts.append(cls)
+        if cls is AttentionB and attempts.count(AttentionB) == 1:
+            raise RuntimeError("hook installation failed")
+        patch_forward(cls, integration=integration, module=module)
+
+    monkeypatch.setattr(megatron_runtime, "_patch_forward", fail_attention_b_once)
+
+    with pytest.raises(RuntimeError, match="hook installation failed"):
+        install_megatron_integration(
+            _NATIVE_PLAN, attention_classes=[AttentionA, AttentionB], ffn_classes=[]
+        )
+
+    assert attempts == [AttentionA, AttentionB]
+    for cls in (AttentionA, AttentionB):
+        assert not hasattr(cls, megatron_runtime._PATCH_MARKER)
+        assert cls.forward is native_forwards[cls]
+    assert get_active_integration("megatron") is None
+    assert len(registered) == 1
+    assert unregistered == registered
+
+    integration = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[AttentionA, AttentionB], ffn_classes=[]
+    )
+
+    assert get_active_integration("megatron") is integration
+    hooks = integration.readback()["installed_hooks"]
+    assert "AttentionA.forward" in hooks["attention"]
+    assert "AttentionB.forward" in hooks["attention"]
+    value = torch.zeros(2)
+    assert torch.equal(AttentionA()(value), value)
+    assert torch.equal(AttentionB()(value), value)
+    assert integration.readback()["operators"]["attention"]["call_count"] == 2
+    assert registered == [unregistered[0], integration._persist_readback]
+
+
+def test_failed_hook_install_undoes_the_strict_patches_it_applied(monkeypatch):
     class NativeAttention(torch.nn.Module):
         def forward(self, hidden):
             return hidden
 
-    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
-    registered, unregistered = [], []
-    monkeypatch.setattr(atexit, "register", lambda callback, *_: registered.append(callback))
-    monkeypatch.setattr(atexit, "unregister", lambda callback, *_: unregistered.append(callback))
-    patch_forward = megatron_runtime._patch_forward
-    attempts = []
+    class StrictSurface:
+        pass
 
-    def fail_once(cls, *, integration, module):
-        attempts.append(cls)
-        if len(attempts) == 1:
-            raise RuntimeError("hook installation failed")
-        patch_forward(cls, integration=integration, module=module)
+    undone = []
 
-    monkeypatch.setattr(megatron_runtime, "_patch_forward", fail_once)
+    def patch_strict_surface():
+        StrictSurface.forward = lambda self: "strict"
+
+        def undo():
+            del StrictSurface.forward
+            undone.append("strict surface")
+
+        return undo
+
+    monkeypatch.setattr(
+        megatron_runtime, "_patch_layer_alignment_diagnostics", patch_strict_surface
+    )
+
+    def fail_hook_install(*args, **kwargs):
+        raise RuntimeError("hook installation failed")
+
+    monkeypatch.setattr(megatron_runtime, "_patch_forward", fail_hook_install)
 
     with pytest.raises(RuntimeError, match="hook installation failed"):
         install_megatron_integration(
             _NATIVE_PLAN, attention_classes=[NativeAttention], ffn_classes=[]
         )
 
-    assert get_active_integration("megatron") is None
-    assert len(registered) == 1
-    assert unregistered == registered
+    assert undone == ["strict surface"]
+    assert not hasattr(StrictSurface, "forward")
 
+
+@pytest.mark.parametrize("configured", [True, False], ids=["configured", "inherited-later"])
+def test_released_readback_never_registers_or_persists_again(
+    monkeypatch, request, tmp_path, configured
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
     integration = install_megatron_integration(
-        _NATIVE_PLAN, attention_classes=[NativeAttention], ffn_classes=[]
+        _NATIVE_PLAN,
+        attention_classes=[],
+        ffn_classes=[],
+        readback_dir=str(tmp_path) if configured else None,
     )
+    clear_active_integration("megatron")
 
-    assert get_active_integration("megatron") is integration
-    assert "attention" in integration.readback()["installed_hooks"]
-    value = torch.zeros(2)
-    assert torch.equal(NativeAttention()(value), value)
-    assert integration.readback()["operators"]["attention"]["call_count"] == 1
+    integration.release_readback()
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+
+    assert integration._persist_readback() is False
+    integration.attention(lambda payload: payload, "x")
+    integration.record_installed_hook("attention", "test.attention")
+
+    assert len(registered) == (1 if configured else 0)
+    assert unregistered == registered
+    assert integration._atexit_registered is False
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_callback_only_install_syncs_plan_environment_and_readback(monkeypatch, tmp_path):
