@@ -8,6 +8,9 @@ import torch.nn.functional as F
 from torch import Tensor
 
 STREAMS = 4
+HIDDEN = 2048
+RANK = 256
+WIDTH = STREAMS * HIDDEN
 CAST_POINTS = ("down", "silu", "up")
 
 
@@ -25,6 +28,8 @@ def lowrank_trace(
     Injection logits keep their BF16 boundary even when testing the down cast
     before SiLU.
     """
+    if normalized.dtype != torch.bfloat16:
+        raise ValueError("normalized must be bfloat16 to emulate BF16 store boundaries")
     if omit_cast is not None and omit_cast not in CAST_POINTS:
         raise ValueError(f"unknown cast point {omit_cast!r}")
     if sorted(stream_order) != list(range(STREAMS)):
@@ -57,6 +62,8 @@ def write_back_trace(
     residual: Tensor, block: Tensor, injection: Tensor, *, round_product: bool = False
 ) -> Tensor:
     """Hold the FP32 gain fixed and vary rounding at the residual update."""
+    if residual.dtype != torch.bfloat16:
+        raise ValueError("residual must be bfloat16 to emulate BF16 write-back rounding")
     streams = residual.float().unflatten(1, (STREAMS, -1))
     block = block.float().unsqueeze(1)
     gain = (2.0 * (injection.float() / STREAMS).sigmoid()).unsqueeze(-1)

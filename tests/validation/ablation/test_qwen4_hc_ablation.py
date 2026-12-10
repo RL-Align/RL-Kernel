@@ -21,7 +21,10 @@ def test_cast_ablation_reports_the_changed_boundary(point):
     )
     strict = lowrank_trace(*inputs)
     variant = lowrank_trace(*inputs, omit_cast=point)
-    assert first_drift(strict, variant)["tensor"] == point
+    drift = first_drift(strict, variant)
+    assert drift is not None, f"omitting cast {point!r} produced no drift"
+    assert drift["tensor"] == point
+    assert int(drift["bit_mismatched_elements"]) > 0
     assert torch.equal(strict["injection"], variant["injection"])
 
 
@@ -62,3 +65,14 @@ def test_lowrank_trace_rejects_truncated_or_partial_injection_rows(rows):
     up_weight = torch.zeros((16, 4), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="down_weight"):
         lowrank_trace(normalized, down_weight, up_weight)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_trace_helpers_require_bfloat16_inputs(dtype):
+    x = torch.zeros((2, 16), dtype=dtype)
+    down = torch.zeros((4, 16), dtype=dtype)
+    up = torch.zeros((16, 4), dtype=dtype)
+    with pytest.raises(ValueError, match="bfloat16"):
+        lowrank_trace(x, down, up)
+    with pytest.raises(ValueError, match="bfloat16"):
+        write_back_trace(x, torch.zeros((2, 4), dtype=dtype), torch.zeros((2, 4), dtype=dtype))
