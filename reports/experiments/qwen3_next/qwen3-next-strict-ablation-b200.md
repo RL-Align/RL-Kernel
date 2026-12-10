@@ -6,13 +6,13 @@ This is RFC #428 baseline B. It starts from the certified strict path (A0) and s
 - **Cost:** how much rollout and training time the strict component takes, relative to A0.
 
 Figures:
-- [`ablation-drift.png`](https://github.com/fusheng-ji/RL-Kernel/blob/f5faf41534f368e3271a741cec2b76fadfc48a40/pending/qwen3-next-strict-ablation/ablation-drift.png?raw=1) and [`ablation-cost.png`](https://github.com/fusheng-ji/RL-Kernel/blob/f5faf41534f368e3271a741cec2b76fadfc48a40/pending/qwen3-next-strict-ablation/ablation-cost.png?raw=1), written by `plot_qwen3_next_ablation.py`;
-- [`ablation-h100-vs-b200.png`](https://github.com/fusheng-ji/RL-Kernel/blob/f5faf41534f368e3271a741cec2b76fadfc48a40/pending/qwen3-next-strict-ablation/ablation-h100-vs-b200.png?raw=1) for the H100 section.
+- [`ablation-drift.png`](https://github.com/fusheng-ji/RL-Kernel/blob/32520feb3b8cd0da1d29ca1a808b540e6cc2c991/pending/qwen3-next-strict-ablation/ablation-drift.png?raw=1) and [`ablation-cost.png`](https://github.com/fusheng-ji/RL-Kernel/blob/32520feb3b8cd0da1d29ca1a808b540e6cc2c991/pending/qwen3-next-strict-ablation/ablation-cost.png?raw=1), written by `plot_qwen3_next_ablation.py`;
+- [`ablation-h100-vs-b200.png`](https://github.com/fusheng-ji/RL-Kernel/blob/32520feb3b8cd0da1d29ca1a808b540e6cc2c991/pending/qwen3-next-strict-ablation/ablation-h100-vs-b200.png?raw=1) for the H100 section.
 
 Evidence (B200 and H100 row results, GSM8K and timing reports, the A6 probe; redacted): [`qwen3-next-strict-ablation-evidence.zip`](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-strict-ablation-evidence.zip), SHA-256 `e3d7aba02a2d9556ed296f797248f1adadab0f7add3124d6ed2edb745453f4c8`.
 
-![Drift per layer](https://github.com/fusheng-ji/RL-Kernel/blob/f5faf41534f368e3271a741cec2b76fadfc48a40/pending/qwen3-next-strict-ablation/ablation-drift.png?raw=1)
-![Drift and cost per row](https://github.com/fusheng-ji/RL-Kernel/blob/f5faf41534f368e3271a741cec2b76fadfc48a40/pending/qwen3-next-strict-ablation/ablation-cost.png?raw=1)
+![Drift per layer](https://github.com/fusheng-ji/RL-Kernel/blob/32520feb3b8cd0da1d29ca1a808b540e6cc2c991/pending/qwen3-next-strict-ablation/ablation-drift.png?raw=1)
+![Drift and cost per row](https://github.com/fusheng-ji/RL-Kernel/blob/32520feb3b8cd0da1d29ca1a808b540e6cc2c991/pending/qwen3-next-strict-ablation/ablation-cost.png?raw=1)
 
 ## Setup
 
@@ -130,7 +130,7 @@ So matching bit for bit needs every strict component except the MoE expert GEMM.
 
 The last column compares the logprobs of the same row on B200 and H100, one engine side at a time, over the 20,604 GSM8K tokens.
 
-![B200 vs H100](https://github.com/fusheng-ji/RL-Kernel/blob/f5faf41534f368e3271a741cec2b76fadfc48a40/pending/qwen3-next-strict-ablation/ablation-h100-vs-b200.png?raw=1)
+![B200 vs H100](https://github.com/fusheng-ji/RL-Kernel/blob/32520feb3b8cd0da1d29ca1a808b540e6cc2c991/pending/qwen3-next-strict-ablation/ablation-h100-vs-b200.png?raw=1)
 
 ### What H100 shows
 
