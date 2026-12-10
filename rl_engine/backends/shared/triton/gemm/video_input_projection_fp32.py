@@ -11,6 +11,7 @@ import torch
 
 from rl_engine.backends.shared.triton.gemm.det_gemm import (
     _BLOCK_K,
+    _FP32_MERGE_BLOCK_C,
     _TRITON_AVAILABLE,
     _triton_chunked_gemm_fp32,
     _triton_gemm_fp32,
@@ -99,7 +100,7 @@ class TritonVideoInputProjectionFP32Op(VideoInputProjectionFP32Op):
             "reduction": "fixed_128_chunks_in_order_compensated_fp32_merge",
             "dx_dw_chunk_k": 128,
             "dx_dw_chunk_accumulation": "two_64_term_halves",
-            "dx_dw_merge_tile": 64,
+            "dx_dw_merge_block": _FP32_MERGE_BLOCK_C,
             "bias_reduction": "fixed_midpoint_tree",
             "reduction_leaf_size": _BLOCK_K,
             "reduction_backend": "triton",
