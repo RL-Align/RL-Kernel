@@ -252,7 +252,7 @@ def _worker_record(
             problems.append(f"{module}: backend {backend_id!r} is not an RL-Kernel backend")
         call_count = _safe_call_count(record, module, problems)
         if call_count is not None and call_count <= 0:
-            problems.append(f"{module}: execution record has call_count 0")
+            problems.append(f"{module}: execution record has non-positive call_count {call_count}")
         platform = _runtime_platform(record.get("provenance"))
         if _contains_triton(_execution_evidence(record)):
             problems.append(f"{module}: execution used a Triton fallback")
@@ -291,10 +291,11 @@ def audit_readbacks(
 ) -> AuditReport:
     """Audit every readback file in ``directory`` for one training target.
 
-    By default this checks the installation: every expected worker left a file, the
-    workers agree on one plan, no fallback was recorded, and each RL-Kernel route has
-    an installed hook. ``require_execution`` additionally demands an execution record
-    per RL-Kernel route, which is only meaningful once training has run.
+    By default this checks the installation: every expected worker left a file under
+    its own PID, the workers agree on one plan, no fallback was recorded, and each
+    RL-Kernel route has an installed hook. ``require_execution`` additionally demands
+    an execution record per RL-Kernel route, which is only meaningful once training
+    has run.
     """
     normalized_target = str(target).strip().lower()
     if normalized_target not in _TARGET_ROUTE_INDEX:
@@ -332,6 +333,21 @@ def audit_readbacks(
     plans = {tuple(sorted(worker.cases.items())) for worker in workers if worker.cases}
     if len(plans) > 1:
         problems.append("workers disagree on the integration plan")
+
+    workers_by_pid: dict[int, list[WorkerRecord]] = {}
+    for worker in workers:
+        if worker.pid is not None:
+            workers_by_pid.setdefault(worker.pid, []).append(worker)
+    for pid, group in sorted(workers_by_pid.items()):
+        if len(group) > 1:
+            problems.append(
+                f"duplicate worker readback files for pid {pid}: "
+                + ", ".join(worker.path.name for worker in group)
+            )
+    if expected_workers is not None and len(workers_by_pid) != expected_workers:
+        problems.append(
+            f"expected {expected_workers} distinct worker PIDs, found {len(workers_by_pid)}"
+        )
 
     return AuditReport(
         directory=root,
