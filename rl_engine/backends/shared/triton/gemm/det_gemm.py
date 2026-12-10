@@ -905,6 +905,22 @@ def _triton_keys_are_canonical(keys: torch.Tensor) -> bool:
     return bool(torch.all(flags))
 
 
+def _fp32_operand_pair(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Give the FP32 GEMM kernel one operand dtype: a mixed pair is promoted to FP32 first.
+
+    The kernel promotes its operands to FP32 and asks for an IEEE dot. On sm_100, Triton
+    3.7.1 lowers that dot to the TF32 tensor-core MMA (``tcgen05.mma kind::tf32``) when a
+    BF16 load feeds it, which is exact for two BF16 operands but rounds an FP32 operand to
+    TF32. Two FP32 operands keep the FP32 FMA chain under Triton 3.7.1 and 3.8.0, so a mixed
+    pair is promoted on the host. BF16 to FP32 is exact, so the product is the one the
+    kernel declares. A same-dtype pair is passed through unchanged.
+    """
+
+    if a.dtype == b.dtype:
+        return a, b
+    return a.float(), b.float()
+
+
 def _triton_chunked_gemm_fp32(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -917,6 +933,7 @@ def _triton_chunked_gemm_fp32(
     to keep the partial-result workspace within its element budget.
     """
 
+    a, b = _fp32_operand_pair(a, b)
     m_size, k_size = a.shape
     n_size = b.shape[1]
     chunks = triton.cdiv(k_size, _FP32_CHUNK_K)
@@ -994,6 +1011,7 @@ def _triton_gemm_fp32(
     NVIDIA. Direct callers retain the original four-warp arithmetic by default.
     """
 
+    a, b = _fp32_operand_pair(a, b)
     a, b = a.contiguous(), b.contiguous()
     # The kernel's column-bias load assumes a unit element stride.
     bias = bias.contiguous() if bias is not None else None
