@@ -20,7 +20,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm import (
+    RL_KERNEL_LINEAR_LOGP_PROVIDER,
+)
+
 DEFAULT_CONFIG = Path(__file__).with_name("qwen3_8b_tp4_cp2.json")
+RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS = (
+    RL_KERNEL_LINEAR_LOGP_PROVIDER,
+    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+    "rl_engine.integrations.vime.linear_logp_provider.provider",
+)
 PROVIDER_MARKER = "linear_logp provider active"
 FALLBACK_MARKERS = ("using native path", "fallback=True", "fallback=true")
 RUNTIME_EVIDENCE_SCHEMA = "rlkernel.operator_runtime_evidence.v1"
@@ -71,7 +80,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ValueError("rollout.temperature must be positive")
     if provider.get("mode") != "strict":
         raise ValueError("linear_logp_provider.mode must be strict")
-    if provider.get("path") != "rl_engine.integrations.common.linear_logp_provider.provider":
+    if provider.get("path") not in RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS:
         raise ValueError("example must use the RL-Kernel Vime provider")
     if provider.get("backend_id") != "rlkernel.linear_logp.bitwise.v1":
         raise ValueError("example must pin the deterministic vocab-parallel backend")

@@ -9,6 +9,9 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+import pytest
+
+import rl_engine.integrations.orchestrators.vime.experiments.dense.run as run
 import rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm as run_arm
 from rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm import (
     ARMS,
@@ -24,6 +27,7 @@ from rl_engine.integrations.orchestrators.vime.experiments.dense.run_supplement_
 from rl_engine.integrations.orchestrators.vime.experiments.dense.validate_run import (
     RL_KERNEL_MISMATCH_SIDECAR_MARKER,
     VIME_NATIVE_LINEAR_LOGP_MARKER,
+    _configures_linear_logp_provider,
     _validate_pd_disaggregation,
     _validate_readbacks,
     _validate_topology,
@@ -417,4 +421,26 @@ def test_validator_rejects_production_label_over_rlkernel_actual_backend():
     assert not report["passed"]
     assert any(
         "production route executed an RL-Kernel backend" in error for error in report["errors"]
+    )
+
+
+def test_example_config_and_validator_accept_every_provider_import_alias():
+    config = json.loads(run.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    for path in run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS:
+        config["linear_logp_provider"]["path"] = path
+
+        run.validate_config(config)
+        assert _configures_linear_logp_provider(
+            ["train.py", "--linear-logp-provider", path, "--linear-logp-provider-mode", "strict"]
+        )
+
+
+def test_unknown_provider_path_is_rejected_by_the_example_and_the_validator():
+    config = json.loads(run.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    config["linear_logp_provider"]["path"] = "other.linear_logp.provider"
+
+    with pytest.raises(ValueError, match="example must use the RL-Kernel Vime provider"):
+        run.validate_config(config)
+    assert not _configures_linear_logp_provider(
+        ["--linear-logp-provider", "other.linear_logp.provider"]
     )

@@ -18,6 +18,9 @@ from typing import Any
 import torch
 
 from rl_engine.integrations.common.runtime import _contains_triton, _runtime_platform
+from rl_engine.integrations.orchestrators.vime.experiments.dense.run import (
+    RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS,
+)
 
 RECORD_RE = re.compile(r"\b(rollout|step|perf)\s+(\d+):\s+(\{.*\})\s*$")
 FRAMEWORKS = (("megatron", "training"), ("vllm", "rollout"))
@@ -35,7 +38,6 @@ CASE_FIELDS = {
     "ffn": "ffn_case",
     "logp": "logp_case",
 }
-RL_KERNEL_LINEAR_LOGP_PROVIDER = "rl_engine.integrations.common.linear_logp_provider.provider"
 VIME_NATIVE_LINEAR_LOGP_MARKER = (
     "linear_logp native active: "
     "backend_id=vime.utils.ppo_utils.calculate_log_probs_and_entropy "
@@ -543,6 +545,16 @@ def _inspect_offline_dumps(directory: Path) -> dict[str, Any]:
     }
 
 
+def _configures_linear_logp_provider(train_command: list[str]) -> bool:
+    """Whether a recorded training command names any accepted provider path."""
+
+    return any(
+        train_command[index : index + 2] == ["--linear-logp-provider", path]
+        for path in RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS
+        for index in range(max(0, len(train_command) - 1))
+    )
+
+
 def validate_run(run_dir: Path) -> dict[str, Any]:
     manifest = _load_json(run_dir / "manifest.json")
     arm = manifest.get("arm")
@@ -645,12 +657,8 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         if "--offload-rollout" not in train_command:
             global_errors.append("train command does not offload rollout during training")
         training_logp_implementation = _side(str(arm["logp_case"]), "training")
-        provider_pair = ["--linear-logp-provider", RL_KERNEL_LINEAR_LOGP_PROVIDER]
         strict_mode_pair = ["--linear-logp-provider-mode", "strict"]
-        has_provider = any(
-            train_command[index : index + 2] == provider_pair
-            for index in range(max(0, len(train_command) - 1))
-        )
+        has_provider = _configures_linear_logp_provider(train_command)
         has_strict_mode = any(
             train_command[index : index + 2] == strict_mode_pair
             for index in range(max(0, len(train_command) - 1))
