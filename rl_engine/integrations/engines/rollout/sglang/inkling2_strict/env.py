@@ -8,8 +8,9 @@ on the Miles-binding branch; same names, same values):
     ``1`` = strict, unset / ``0`` = native; anything else is an error.
 ``RL_KERNEL_INKLING2_READBACK_DIR``
     one JSON line per forward in ``<dir>/sglang-gpu<device>-<pid>.jsonl``
-    (``t``, ``side``, ``arith``, ``backends``, ``logical_visits``, ``complete``, ``fallback_free``,
-    ``fallbacks``), read per step by ``miles_run_report --readback``.
+    (``t``, ``side``, ``arith``, ``backends``, ``kernels``, ``ptxas``, ``logical_visits``,
+    ``complete``, ``fallback_free``, ``fallbacks``, ``rows``, ``graph_replay``), read per step
+    by ``miles_run_report --readback``.
 ``RL_KERNEL_INKLING2_ARITH``
     the strict arithmetic contract, ``v1``, ``v2`` (default) or ``v3``; it selects the
     GEMM, attention and MoE backends together (:data:`ARITH_BACKENDS`), so the

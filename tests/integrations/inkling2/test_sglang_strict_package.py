@@ -220,7 +220,7 @@ def test_recorder_routes_readback_and_evidence(monkeypatch, tmp_path):
     seg = SimpleNamespace(row_start=0, row_end=2, prefix_len=3, seq_len=5)
     cache = SimpleNamespace(num_rows=2, is_decode=False, requests=[seg])
     fb = SimpleNamespace(rids=["r0"], req_pool_indices=torch.tensor([4]))
-    records = [{"fallback": None}] * 48
+    records = [{"fallback": None, "kernel": "attention=a;moe=m;gemm=g"}] * 48
     good = SimpleNamespace(
         evidence={
             "fallback_free": True,
@@ -241,6 +241,7 @@ def test_recorder_routes_readback_and_evidence(monkeypatch, tmp_path):
     assert row["side"] == "sglang" and row["logical_visits"] == 48 and row["fallback_free"]
     assert row["fallbacks"] == [] and row["arith"] == "v2" and row["backends"]["gemm"] == "tc"
     assert set(row["ptxas"]) == {"TRITON_PTXAS_PATH", "TRITON_PTXAS_BLACKWELL_PATH"}
+    assert row["kernels"] == ["attention=a;moe=m;gemm=g"]
     monkeypatch.setenv(env.MOE_BACKEND, "reference")  # diagnostic override: not a gate run
     recorder.record_forward(fb, cache, good)
     row = json.loads(next((tmp_path / "readback").iterdir()).read_text().splitlines()[-1])

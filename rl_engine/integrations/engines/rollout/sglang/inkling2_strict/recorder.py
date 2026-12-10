@@ -55,6 +55,8 @@ def _readback_line(directory: str, evidence: dict, *, rows: int) -> None:
         "arith": names["arith"],
         "ptxas": env.ptxas_record(),
         "backends": {k: names[k] for k in ("gemm", "attention", "moe")},
+        # provenance: the strict model's kernel id(s) for this forward, as recorded
+        "kernels": sorted({r["kernel"] for r in records if r.get("kernel")}),
         "logical_visits": evidence.get("logical_visits"),
         "complete": evidence.get("complete"),
         "fallback_free": bool(evidence.get("fallback_free")) and not fallbacks,
