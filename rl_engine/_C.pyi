@@ -764,3 +764,22 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def mrope_apply_cuda(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    num_heads: int,
+    seq_len: int,
+    table_batch: int,
+    token_major: bool,
+    sin_sign: float,
+) -> torch.Tensor: ...
+def mrope_vision_positions_cuda(
+    input_ids: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    image_grid_thw: torch.Tensor,
+    video_grid_thw: torch.Tensor,
+    image_token_id: int,
+    video_token_id: int,
+    spatial_merge_size: int,
+) -> list[torch.Tensor]: ...
