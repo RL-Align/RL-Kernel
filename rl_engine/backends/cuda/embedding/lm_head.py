@@ -21,6 +21,28 @@ def _is_sm90_or_newer(device: torch.device) -> bool:
         return False
 
 
+def _probe_lm_head_kernel_runnable() -> None:
+    """One-time launch probe at construction.
+
+    The extension can expose ``lm_head_sm90_forward`` yet contain only another
+    arch's cubin (e.g. an ``sm_90`` build loaded on ``sm_120``). The registry only
+    checks symbol presence and its fallback does not observe launch failures, so
+    surface an incompatible image here: raising makes the registry fall back to
+    the native op instead of failing on the first real forward.
+    """
+    if not torch.cuda.is_available():
+        return
+    try:
+        hidden = torch.zeros((1, 1), dtype=torch.bfloat16, device="cuda")
+        weight = torch.zeros((1, 1), dtype=torch.bfloat16, device="cuda")
+        _C.lm_head_sm90_forward(hidden, weight, None)
+        torch.cuda.synchronize()
+    except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
+        raise RuntimeError(
+            f"lm_head_sm90 kernel is not runnable on this device: {exc}"
+        ) from exc
+
+
 class _SM90LMHeadFunction(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -97,6 +119,7 @@ class SM90LMHeadOp:
                 "lm_head_sm90_forward is not compiled into the extension. "
                 "Rebuild the CUDA extension for the target arch (e.g. TORCH_CUDA_ARCH_LIST=12.0 on SM120)."
             )
+        _probe_lm_head_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.lm_head_sm90_forward kernel.")
 
     def __call__(
