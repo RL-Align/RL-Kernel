@@ -43,6 +43,8 @@ def select_topk(probs: Tensor, contract: MoERoutingContract) -> Tensor:
     """Select IDs by descending score bits, breaking ties by lower expert ID."""
     if probs.ndim != 2 or probs.shape[1] != contract.num_experts:
         raise ValueError(f"probs must have shape [T, {contract.num_experts}]")
+    if probs.dtype != torch.float32:
+        raise ValueError("probs must be FP32")
     experts = torch.arange(contract.num_experts, device=probs.device, dtype=torch.int64)
     # Subtracting 2**31 from the high word makes the key sortable as signed int64.
     key = (ordered_bits(probs.detach()) - 0x80000000) * (1 << 32) + (_LOW32 - experts)
