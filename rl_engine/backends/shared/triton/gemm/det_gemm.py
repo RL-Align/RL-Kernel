@@ -38,6 +38,9 @@ from rl_engine.utils.logger import logger
 # Pinned. NOT autotuned (autotune picks per-shape configs -> breaks invariance).
 _BLOCK_M, _BLOCK_N, _BLOCK_K = 64, 64, 32
 _FP32_CHUNK_K = 128
+# The chunked FP32 GEMM's declared K limit: 16384 chunks of 128 terms (K <= 2097152).
+_FP32_MAX_CHUNKS = 16384
+_FP32_MERGE_BLOCK_C = 512
 # Keep the intermediate tree workspace bounded.  A VLLM warmup can present a
 # very large flattened token dimension; allocating ``node_count * M * N`` in
 # one shot would otherwise create a multi-terabyte virtual tensor on ROCm.
@@ -876,21 +879,31 @@ if _TRITON_AVAILABLE:
         output_ptr,
         ELEMENTS,
         CHUNKS: tl.constexpr,
-        PADDED_CHUNKS: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
-        """Sum [chunk, element] partials with a fixed padded reduction width."""
+        """Sum [chunk, element] partials: chunk 0, 1, ..., CHUNKS - 1, compensated (Kahan).
 
-        offsets = tl.program_id(0) * BLOCK_C + tl.arange(0, BLOCK_C)
-        chunks = tl.arange(0, PADDED_CHUNKS)
-        values = tl.load(
-            partial_ptr + chunks[:, None] * ELEMENTS + offsets[None, :],
-            mask=(chunks[:, None] < CHUNKS) & (offsets[None, :] < ELEMENTS),
-            other=0.0,
-        )
-        # Pinned padded width and launch configuration define this FP32 tree.
-        total = tl.sum(values, axis=0)
-        tl.store(output_ptr + offsets, total, mask=offsets < ELEMENTS)
+        Each element is summed by the one thread that holds it, so no cross-thread
+        reduction is involved. The order is written here, not chosen by the compiler's
+        ``tl.sum`` lowering (which differs between Triton versions), and does not depend
+        on BLOCK_C or the warp count.
+        """
+
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = offsets < ELEMENTS
+        ptrs = partial_ptr + offsets
+        total = tl.load(ptrs, mask=mask, other=0.0)
+        correction = tl.zeros_like(total)
+        for _ in range(1, CHUNKS):
+            ptrs += ELEMENTS  # 64-bit pointer arithmetic: the next chunk's row
+            value = tl.load(ptrs, mask=mask, other=0.0)
+            # IEEE FP32 adds without fast-math: the compiler may neither reassociate
+            # nor fold the compensation (a test compares against the same order in torch).
+            adjusted = value - correction
+            updated = total + adjusted
+            correction = (updated - total) - adjusted
+            total = updated
+        tl.store(output_ptr + offsets, total, mask=mask)
 
 
 def _triton_keys_are_canonical(keys: torch.Tensor) -> bool:
@@ -927,10 +940,8 @@ def _triton_chunked_gemm_fp32(
     m_size, k_size = a.shape
     n_size = b.shape[1]
     chunks = triton.cdiv(k_size, _FP32_CHUNK_K)
-    padded_chunks = triton.next_power_of_2(chunks)
-    merge_block_c = 64
-    if padded_chunks * merge_block_c > tl.TRITON_MAX_TENSOR_NUMEL:
-        max_k = (tl.TRITON_MAX_TENSOR_NUMEL // merge_block_c) * _FP32_CHUNK_K
+    if triton.next_power_of_2(chunks) > _FP32_MAX_CHUNKS:
+        max_k = _FP32_MAX_CHUNKS * _FP32_CHUNK_K
         raise ValueError(f"FP32 chunk GEMM supports K <= {max_k}; got K={k_size}")
     rows_per_chunk = _MAX_TREE_WORKSPACE_ELEMENTS // (chunks * n_size)
     if rows_per_chunk < 1:
@@ -973,17 +984,35 @@ def _triton_chunked_gemm_fp32(
         enable_fp_fusion=False,
         num_warps=num_warps,
     )
-    _det_gemm_fp32_chunk_merge_kernel[(triton.cdiv(m_size * n_size, merge_block_c),)](
+    return _merge_fp32_chunks(partial, out=output)
+
+
+def _merge_fp32_chunks(
+    partial: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    block_c: int = _FP32_MERGE_BLOCK_C,
+    num_warps: int = 4,
+) -> torch.Tensor:
+    """Sum contiguous FP32 ``[chunks, ...]`` partials over the chunk axis in a fixed order.
+
+    The result does not depend on ``block_c`` or ``num_warps``; they only set the launch.
+    """
+
+    chunks = partial.shape[0]
+    elements = partial[0].numel()
+    if out is None:
+        out = torch.empty(partial.shape[1:], device=partial.device, dtype=torch.float32)
+    _det_gemm_fp32_chunk_merge_kernel[(triton.cdiv(elements, block_c),)](
         partial,
-        output,
-        m_size * n_size,
+        out,
+        elements,
         CHUNKS=chunks,
-        PADDED_CHUNKS=padded_chunks,
-        BLOCK_C=merge_block_c,
+        BLOCK_C=block_c,
         enable_fp_fusion=False,
-        num_warps=4,
+        num_warps=num_warps,
     )
-    return output
+    return out
 
 
 def _triton_gemm_fp32(

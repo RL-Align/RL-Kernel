@@ -130,9 +130,12 @@ The output wrapper selects the original full-K GEMM when `K <= 96` and the
 fixed-chunk GEMM otherwise. This keeps the short `dX` reduction on the existing
 path. Forward, long `dW`, and long `dbias` share the reused chunk helper. Each
 128-term chunk forms two 64-term partial sums from ascending 32-term dots,
-then combines them in FP32. A second kernel merges chunk partials in a fixed
-balanced order. Chunking is part of the declared arithmetic and does not depend
-on physical row placement or occupancy.
+then combines them in FP32. A second kernel merges chunk partials in chunk
+order, one thread per output element, with a compensated (Kahan) FP32 sum. The
+order is written in the kernel rather than left to the Triton version's
+reduction lowering, so Triton 3.7.1 and 3.8.0 give the same bytes. Chunking is
+part of the declared arithmetic and does not depend on physical row placement
+or occupancy.
 
 ### Projection and Video Selection
 
