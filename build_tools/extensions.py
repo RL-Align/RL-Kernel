@@ -415,6 +415,11 @@ def get_extensions():
                 or os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
             )
             if enable_det_gemm_tc:
+                if cc_major < 9:
+                    raise RuntimeError(
+                        "KERNEL_ALIGN_DET_GEMM_TC=1 requires an SM90+ (Hopper/Blackwell) "
+                        f"build target, got compute capability {cc_major}.{cc_minor}"
+                    )
                 tma_arch = f"{cc_major}{cc_minor}a"
                 arch_flag = f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}"
                 if arch_flag not in nvcc_flags:
