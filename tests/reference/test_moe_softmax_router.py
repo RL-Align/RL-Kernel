@@ -48,6 +48,11 @@ def test_ties_at_the_topk_boundary_prefer_lower_expert_id():
     assert ids.tolist() == [[3, 10, 0, 1, 2, 4, 5, 6], list(range(8))]
 
 
+def test_select_topk_rejects_non_fp32_scores():
+    with pytest.raises(ValueError, match="probs must be FP32"):
+        select_topk(torch.zeros(1, 256, dtype=torch.bfloat16), QWEN4)
+
+
 def test_route_only_evaluates_full_softmax_once(monkeypatch):
     calls = []
 
@@ -83,6 +88,19 @@ def test_weights_follow_expert_id_sum_order():
     _assert_same_bits(weights, picked / total[:, None])
     perm = [5, 0, 7, 2, 6, 1, 4, 3]
     _assert_same_bits(route_weights(x, ids[:, perm], QWEN4), weights[:, perm].contiguous())
+
+    # Check the documented order as well as invariance to slot permutation.
+    d = _logits(32, 8, seed=9)
+    products = (weights * d).gather(1, ids.argsort(dim=1)).unbind(dim=1)
+    g = sum(products[1:], products[0])
+    expected = torch.zeros_like(x).scatter_(1, ids.long(), weights * (d - g[:, None]))
+    leaf = x.clone().requires_grad_()
+    (grad,) = torch.autograd.grad(route_weights(leaf, ids, QWEN4), leaf, d)
+    _assert_same_bits(grad, expected)
+
+    leaf_p = x.clone().requires_grad_()
+    (grad_p,) = torch.autograd.grad(route_weights(leaf_p, ids[:, perm], QWEN4), leaf_p, d[:, perm])
+    _assert_same_bits(grad_p, grad)
 
 
 def test_weights_reject_zero_selected_probability_mass():
