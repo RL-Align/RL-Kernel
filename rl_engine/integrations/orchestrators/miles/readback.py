@@ -8,9 +8,10 @@ integration is installed; this module reads a directory of those files and
 answers the two questions a single-process check cannot: did every worker
 install, and did every RL-Kernel route it selected actually execute.
 
-The strict execution checks mirror ``FrameworkOperatorIntegration.assert_strict_ready``:
-a recorded route must use an RL-Kernel backend, must not fall back to Triton, and must
-report a supported CUDA or ROCm runtime platform.
+The strict execution checks are the ones ``strict_route_problems`` also applies in
+``FrameworkOperatorIntegration.assert_strict_ready``: a recorded route must use an
+RL-Kernel backend, must not fall back to Triton, and must report a supported CUDA or
+ROCm runtime platform.
 
 Usage:
     python -m rl_engine.integrations.orchestrators.miles.readback DIR [--expect-workers N]
@@ -26,15 +27,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rl_engine.integrations.common.runtime import _contains_triton, _runtime_platform
+from rl_engine.integrations.common.runtime import strict_route_problems
 
-_RL_KERNEL_BACKEND_PREFIXES = ("rlkernel.", "pytorch-vocab-parallel-logp")
 _MODULES = ("attention", "ffn", "logp")
 # The two characters in a case id describe training and rollout in that order, so
 # the segment that predicts execution depends on which target is being audited.
 _TARGET_ROUTE_INDEX = {"training": 0, "rollout": 1}
 _CASE_ID_PATTERN = re.compile(r"^[PR]/[PR]$")
-_SUPPORTED_PLATFORMS = {"cuda", "rocm"}
 
 
 @dataclass(frozen=True)
@@ -97,9 +96,17 @@ def _route_for_target(case_id: str, target: str) -> str:
 def _parse_name(path: Path) -> tuple[str, str, int | None, list[str]]:
     stem = path.name[: -len(".json")] if path.name.endswith(".json") else path.name
     parts = stem.split("-")
-    if len(parts) != 3 or not parts[2].isdigit():
+    pid = parts[2] if len(parts) == 3 else ""
+    if not (pid.isascii() and pid.isdigit()) or int(pid) <= 0:
         return "", "", None, [f"unexpected readback file name {path.name!r}"]
-    return parts[0], parts[1], int(parts[2]), []
+    return parts[0], parts[1], int(pid), []
+
+
+def _names_another_target(path: Path, target: str) -> bool:
+    """Whether a well-formed file name names a known target other than ``target``."""
+
+    _, file_target, _, name_problems = _parse_name(path)
+    return not name_problems and file_target in _TARGET_ROUTE_INDEX and file_target != target
 
 
 def _plan_cases(payload: dict[str, Any], problems: list[str]) -> dict[str, str]:
@@ -150,38 +157,6 @@ def _validate_framework(
         )
     if expected_target == "training" and framework != "megatron":
         problems.append(f"training readback framework must be 'megatron', got {framework!r}")
-
-
-def _safe_call_count(record: dict[str, Any], module: str, problems: list[str]) -> int | None:
-    """Require a real integer count; booleans, strings, and ``None`` are problems."""
-
-    raw = record.get("call_count")
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        problems.append(f"{module}: call_count must be an integer, got {raw!r}")
-        return None
-    return raw
-
-
-def _execution_evidence(value: Any) -> Any:
-    """Drop rejected-candidate diagnostics, which name Triton without using it.
-
-    The runtime records the same rejection list under both ``provenance.provider``
-    and ``provenance.result``, and a reject list is a history of what was *not*
-    selected. Scrub it at every depth so a rejected Triton candidate can never be
-    mistaken for Triton execution evidence.
-    """
-
-    if isinstance(value, dict):
-        return {
-            key: _execution_evidence(item)
-            for key, item in value.items()
-            if key != "prior_rejections"
-        }
-    if isinstance(value, list):
-        return [_execution_evidence(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_execution_evidence(item) for item in value)
-    return value
 
 
 def _worker_record(
@@ -236,28 +211,21 @@ def _worker_record(
             continue
         if _route_for_target(case_id, expected_target) != "R":
             continue
+        hook = hooks_payload.get(module)
         if module not in hooks_payload:
             problems.append(f"{module}: RL-Kernel route selected but no installed hook")
+        elif not isinstance(hook, str) or not hook.strip():
+            problems.append(
+                f"{module}: RL-Kernel route selected but installed hook {hook!r} "
+                "is not a non-empty string"
+            )
         if not require_execution:
             continue
         record = operators_payload.get(module)
         if not isinstance(record, dict):
             problems.append(f"{module}: RL-Kernel route selected but never executed")
             continue
-        implementation = str(record.get("implementation", ""))
-        if implementation != "rl_kernel":
-            problems.append(f"{module}: executed as {implementation!r}, not 'rl_kernel'")
-        backend_id = str(record.get("backend_id", ""))
-        if not backend_id.startswith(_RL_KERNEL_BACKEND_PREFIXES):
-            problems.append(f"{module}: backend {backend_id!r} is not an RL-Kernel backend")
-        call_count = _safe_call_count(record, module, problems)
-        if call_count is not None and call_count <= 0:
-            problems.append(f"{module}: execution record has non-positive call_count {call_count}")
-        platform = _runtime_platform(record.get("provenance"))
-        if _contains_triton(_execution_evidence(record)):
-            problems.append(f"{module}: execution used a Triton fallback")
-        elif platform not in _SUPPORTED_PLATFORMS:
-            problems.append(f"{module}: execution platform {platform!r} is not cuda/rocm")
+        problems.extend(problem.description for problem in strict_route_problems(module, record))
 
     return WorkerRecord(
         path=path,
@@ -291,24 +259,24 @@ def audit_readbacks(
 ) -> AuditReport:
     """Audit every readback file in ``directory`` for one training target.
 
-    By default this checks the installation: every expected worker left a file under
-    its own PID, the workers agree on one plan, no fallback was recorded, and each
-    RL-Kernel route has an installed hook. ``require_execution`` additionally demands
-    an execution record per RL-Kernel route, which is only meaningful once training
-    has run.
+    By default this checks the installation of ``target`` only: files named for
+    another known target are ignored, every expected worker left a file under its own
+    PID, the workers agree on one plan, no fallback was recorded, and each RL-Kernel
+    route has an installed hook. ``require_execution`` additionally demands an
+    execution record per RL-Kernel route, which is only meaningful once training has
+    run.
     """
     normalized_target = str(target).strip().lower()
     if normalized_target not in _TARGET_ROUTE_INDEX:
         raise ValueError(f"target must be 'training' or 'rollout', got {target!r}")
     root = Path(directory)
     paths = sorted(root.glob("*.json")) if root.is_dir() else []
+    paths = [path for path in paths if not _names_another_target(path, normalized_target)]
     problems: list[str] = []
     if not root.is_dir():
         problems.append(f"readback directory {root} does not exist")
     elif not paths:
         problems.append(f"no readback files in {root}")
-    if expected_workers is not None and len(paths) != expected_workers:
-        problems.append(f"expected {expected_workers} worker readback files, found {len(paths)}")
 
     workers: list[WorkerRecord] = []
     for path in paths:
@@ -338,16 +306,22 @@ def audit_readbacks(
     for worker in workers:
         if worker.pid is not None:
             workers_by_pid.setdefault(worker.pid, []).append(worker)
+    duplicated = any(len(group) > 1 for group in workers_by_pid.values())
     for pid, group in sorted(workers_by_pid.items()):
         if len(group) > 1:
             problems.append(
                 f"duplicate worker readback files for pid {pid}: "
                 + ", ".join(worker.path.name for worker in group)
             )
-    if expected_workers is not None and len(workers_by_pid) != expected_workers:
-        problems.append(
-            f"expected {expected_workers} distinct worker PIDs, found {len(workers_by_pid)}"
-        )
+    if expected_workers is not None:
+        if len(workers_by_pid) != expected_workers:
+            problems.append(
+                f"expected {expected_workers} distinct worker PIDs, found {len(workers_by_pid)}"
+            )
+        elif len(paths) != expected_workers and not duplicated:
+            problems.append(
+                f"expected {expected_workers} worker readback files, found {len(paths)}"
+            )
 
     return AuditReport(
         directory=root,

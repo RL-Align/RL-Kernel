@@ -1535,6 +1535,32 @@ def test_strict_readback_accepts_rocm_without_triton():
     integration.assert_strict_ready()
 
 
+def test_strict_readback_ignores_a_rejected_triton_candidate():
+    plan = IntegrationPlan.from_case_ids(attention="R/R")
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=plan,
+        rl_kernel_operators={
+            "attention": _ReadbackOperator(
+                {
+                    "runtime_platform": "cuda",
+                    "actual_backend": "rlkernel.cuda.fa4",
+                    "triton_used": False,
+                    "prior_rejections": [
+                        "TRITON_ATTENTION: backend_id=triton-attention does not match "
+                        "requested_backend=rlkernel.cuda.fa4"
+                    ],
+                }
+            )
+        },
+    )
+    integration.record_installed_hook("attention", "test.attention")
+    integration.execute("attention", lambda value: value, "x")
+
+    integration.assert_strict_ready()
+
+
 def test_production_readback_infers_platform_from_real_execution_tensors():
     plan = IntegrationPlan.from_case_ids(attention="P/P")
     integration = FrameworkOperatorIntegration(

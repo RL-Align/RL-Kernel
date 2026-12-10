@@ -271,16 +271,14 @@ class FrameworkOperatorIntegration:
             if module not in payload["installed_hooks"]:
                 missing_hooks.append(module)
             operator = payload["operators"].get(module)
-            if operator is None or int(operator["call_count"]) <= 0:
+            if operator is None:
                 missing_calls.append(module)
-            elif not str(operator["backend_id"]).startswith(
-                ("rlkernel.", "pytorch-vocab-parallel-logp")
-            ):
-                wrong_backends.append(f"{module}={operator['backend_id']}")
-            elif _contains_triton(operator):
-                wrong_backends.append(f"{module}=triton")
-            elif _runtime_platform(operator.get("provenance")) not in {"cuda", "rocm"}:
-                wrong_backends.append(f"{module}=non-cuda/rocm")
+                continue
+            for problem in strict_route_problems(module, operator):
+                if problem.check in _CALL_COUNT_CHECKS:
+                    missing_calls.append(module)
+                else:
+                    wrong_backends.append(problem.label)
         failures: list[str] = []
         if missing_hooks:
             failures.append("missing hooks: " + ", ".join(missing_hooks))
@@ -362,6 +360,88 @@ class FrameworkOperatorIntegration:
                     temporary.unlink(missing_ok=True)
                 raise
             return True
+
+
+_RL_KERNEL_BACKEND_PREFIXES = ("rlkernel.", "pytorch-vocab-parallel-logp")
+_SUPPORTED_PLATFORMS = {"cuda", "rocm"}
+_CALL_COUNT_CHECKS = frozenset({"call_count", "call_count_type"})
+_STRICT_PROBLEM_LABELS = {"triton": "triton", "platform": "non-cuda/rocm"}
+_STRICT_PROBLEM_SENTENCES = {
+    "implementation": "executed as {value!r}, not 'rl_kernel'",
+    "backend": "backend {value!r} is not an RL-Kernel backend",
+    "call_count_type": "call_count must be an integer, got {value!r}",
+    "call_count": "execution record has non-positive call_count {value}",
+    "triton": "execution used a Triton fallback",
+    "platform": "execution platform {value!r} is not cuda/rocm",
+}
+
+
+@dataclass(frozen=True)
+class StrictRouteProblem:
+    """One reason an execution record is not evidence of a strict RL-Kernel call.
+
+    ``check`` names the failed check and ``value`` is the offending evidence.
+    ``label`` is the terse form ``assert_strict_ready`` reports and ``description``
+    the sentence the cross-process readback audit reports.
+    """
+
+    module: str
+    check: str
+    value: Any
+
+    @property
+    def label(self) -> str:
+        return f"{self.module}={_STRICT_PROBLEM_LABELS.get(self.check, self.value)}"
+
+    @property
+    def description(self) -> str:
+        sentence = _STRICT_PROBLEM_SENTENCES[self.check].format(value=self.value)
+        return f"{self.module}: {sentence}"
+
+
+def strict_route_problems(module: str, record: Any) -> list[StrictRouteProblem]:
+    """Return every reason ``record`` is not evidence of one strict RL-Kernel execution."""
+
+    problems: list[StrictRouteProblem] = []
+    implementation = str(record.get("implementation", ""))
+    if implementation != "rl_kernel":
+        problems.append(StrictRouteProblem(module, "implementation", implementation))
+    backend_id = str(record.get("backend_id", ""))
+    if not backend_id.startswith(_RL_KERNEL_BACKEND_PREFIXES):
+        problems.append(StrictRouteProblem(module, "backend", backend_id))
+    call_count = record.get("call_count")
+    if isinstance(call_count, bool) or not isinstance(call_count, int):
+        problems.append(StrictRouteProblem(module, "call_count_type", call_count))
+    elif call_count <= 0:
+        problems.append(StrictRouteProblem(module, "call_count", call_count))
+    platform = _runtime_platform(record.get("provenance"))
+    if _contains_triton(_execution_evidence(record)):
+        problems.append(StrictRouteProblem(module, "triton", None))
+    elif platform not in _SUPPORTED_PLATFORMS:
+        problems.append(StrictRouteProblem(module, "platform", platform))
+    return problems
+
+
+def _execution_evidence(value: Any) -> Any:
+    """Drop rejected-candidate diagnostics, which name Triton without using it.
+
+    The runtime records the same rejection list under both ``provenance.provider``
+    and ``provenance.result``, and a reject list is a history of what was *not*
+    selected. Scrub it at every depth so a rejected Triton candidate can never be
+    mistaken for Triton execution evidence.
+    """
+
+    if isinstance(value, dict):
+        return {
+            key: _execution_evidence(item)
+            for key, item in value.items()
+            if key != "prior_rejections"
+        }
+    if isinstance(value, list):
+        return [_execution_evidence(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_execution_evidence(item) for item in value)
+    return value
 
 
 def _contains_triton(value: Any) -> bool:
@@ -524,4 +604,9 @@ def _infer_runtime_platform(value: Any) -> str | None:
     return None
 
 
-__all__ = ["FrameworkOperatorIntegration", "OperatorReadback"]
+__all__ = [
+    "FrameworkOperatorIntegration",
+    "OperatorReadback",
+    "StrictRouteProblem",
+    "strict_route_problems",
+]
