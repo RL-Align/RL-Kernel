@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import hashlib
+import struct
 from dataclasses import replace
 
 import pytest
@@ -159,6 +161,20 @@ def test_record_rejects_non_increasing_positions_and_invalid_active_ids():
         record_routes(
             ids, mask, torch.tensor([0]), 0, QWEN4, token_positions=torch.tensor([[0, 1]])
         )
+
+
+def test_route_hash_frames_variable_length_fields():
+    record = RouteRecord(
+        3,
+        torch.tensor([[3, 1], [2, 0]], dtype=torch.int32),
+        torch.tensor([0, 2]),
+        torch.tensor([7]),
+        torch.tensor([5, 7]),
+    )
+    header = b"moe-route-v1|layer=3|E=4|k=2|B=1|T=2|"
+    payload = struct.pack("<5q4i", 7, 0, 2, 5, 7, 1, 3, 0, 2)
+    expected = hashlib.sha256(header + payload).hexdigest()
+    assert route_hash(record, MoERoutingContract(4, 2)) == expected
 
 
 def test_route_hash_compares_expert_sets_and_token_identity():

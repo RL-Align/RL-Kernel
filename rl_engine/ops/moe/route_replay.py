@@ -93,7 +93,10 @@ def record_routes(
 def route_hash(record: RouteRecord, contract: MoERoutingContract) -> str:
     """Digest of expert sets in packed logical token order, not of expert slots."""
     record.validate(contract)
-    header = f"{ROUTE_SCHEMA}|layer={record.layer}|E={contract.num_experts}|k={contract.top_k}|"
+    header = (
+        f"{ROUTE_SCHEMA}|layer={record.layer}|E={contract.num_experts}|k={contract.top_k}"
+        f"|B={record.seq_ids.numel()}|T={record.ids.shape[0]}|"
+    )
     h = hashlib.sha256(header.encode())
     for data in (
         record.seq_ids,
