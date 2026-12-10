@@ -667,6 +667,10 @@ void dsv4_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Ten
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// QW4-20 partial rotary / interleaved mRoPE (csrc/cuda/rope/mrope_cuda.cu)
+torch::Tensor mrope_apply_cuda(torch::Tensor x, torch::Tensor cos, torch::Tensor sin,
+                               int64_t num_heads, int64_t seq_len, int64_t table_batch,
+                               bool token_major, double sin_sign);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -772,6 +776,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.def("mrope_apply_cuda", &mrope_apply_cuda,
+          "Batch-invariant partial rotary / interleaved mRoPE apply CUDA (QW4-20)",
+          py::arg("x"), py::arg("cos"), py::arg("sin"), py::arg("num_heads"),
+          py::arg("seq_len"), py::arg("table_batch"), py::arg("token_major"),
+          py::arg("sin_sign"));
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
