@@ -114,7 +114,9 @@ class TestAscendDetGemmCorrectness:
             (2, 96, 128),  # R=96 three full leaves
             (2, 32, 129),  # N=129 partial last tile
             (2, 32, 257),  # N=257 three tiles, partial last tile
-            (1, 32768, 32),  # R=32768 max contract depth
+            (1, 32768, 32),  # R=32768 old cap boundary
+            (1, 65536, 32),  # R>32768: deeper mid-split stack
+            (1, 151936, 32),  # R=vocab (Qwen3-8B LM-head backward, issue #761)
         ],
     )
     def test_forward_matches_tree_reference(self, shape):
