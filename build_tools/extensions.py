@@ -435,6 +435,16 @@ def get_extensions():
                 if "-DRL_KERNEL_ENABLE_SM90" not in cxx_flags:
                     cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
 
+            # RoPE rotate-half is a plain elementwise kernel (no WGMMA/TMA), so it
+            # compiles for any CUDA arch. The SM90 build above already adds it via
+            # sm90_srcs; on every other CUDA build (Ampere/Ada/Blackwell SM120)
+            # compile it too so the CUDA RoPE backend is selectable instead of
+            # silently falling back to Triton/PyTorch. Its pybind is registered
+            # under KERNEL_ALIGN_WITH_CUDA in csrc/bindings/ops.cpp.
+            rope_src = "csrc/cuda/rope/rope_sm90.cu"
+            if os.path.exists(rope_src) and rope_src not in cuda_sources:
+                cuda_sources.append(rope_src)
+
         if is_rocm:
             nvcc_flags = _filter_rocm_incompatible_nvcc_flags(nvcc_flags)
 

@@ -107,19 +107,23 @@ def _rope_apply(x: Tensor, cos: Tensor, sin: Tensor, sin_sign: float) -> Tensor:
     return _C.rope_apply_sm90(x, cos, sin, sin_sign)
 
 
-def _is_hopper(device: torch.device) -> bool:
+def _supports_cuda_rope(device: torch.device) -> bool:
+    """CUDA RoPE kernel is a plain elementwise kernel, valid on SM90/SM100/SM120."""
     try:
-        return torch.cuda.get_device_capability(device)[0] == 9
+        return torch.cuda.get_device_capability(device)[0] in (9, 10, 12)
     except Exception:
         return False
 
 
 class RoPESM90Op:
-    """Custom CUDA RoPE op for SM90 (GPT-NeoX rotate-half), differentiable w.r.t. ``x``.
+    """Custom CUDA RoPE op (GPT-NeoX rotate-half), differentiable w.r.t. ``x``.
 
-    Qwen3 defaults: theta=1e6, head_dim=128, full-dimension rotation. cos/sin are
-    computed in fp32 from ``positions`` and ``theta`` (matching the reference); the
-    rotation runs in the precompiled ``_C.rope_apply_sm90`` CUDA kernel.
+    Originally gated to Hopper (SM90); the underlying kernel is a plain
+    elementwise rotate-half, so it also runs on Blackwell (SM100 data-center,
+    SM120 consumer / RTX 5090). Qwen3 defaults: theta=1e6, head_dim=128,
+    full-dimension rotation. cos/sin are computed in fp32 from ``positions`` and
+    ``theta`` (matching the reference); the rotation runs in the precompiled
+    ``_C.rope_apply_sm90`` CUDA kernel.
     """
 
     op_class = "elementwise"
@@ -128,7 +132,8 @@ class RoPESM90Op:
         if not _EXT_AVAILABLE or not hasattr(_C, "rope_apply_sm90"):
             raise RuntimeError(
                 "CUDA RoPE kernel 'rope_apply_sm90' is not compiled into _C. "
-                "Rebuild the extension with 'KERNEL_ALIGN_FORCE_SM90=1 pip install -e .'."
+                "Rebuild the CUDA extension for the target arch "
+                "(e.g. TORCH_CUDA_ARCH_LIST=12.0 on RTX 5090 / SM120)."
             )
         logger.info("Successfully linked to precompiled _C.rope_apply_sm90 kernel.")
 
@@ -138,9 +143,9 @@ class RoPESM90Op:
     def forward(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
         if x.device.type != "cuda":
             raise RuntimeError(f"RoPESM90Op requires a CUDA tensor, got device '{x.device}'.")
-        if not _is_hopper(x.device):
+        if not _supports_cuda_rope(x.device):
             raise RuntimeError(
-                "RoPESM90Op requires Hopper (SM90) CUDA; "
+                "RoPESM90Op requires SM90/SM100/SM120 CUDA; "
                 f"got compute capability {torch.cuda.get_device_capability(x.device)}"
             )
         return _RoPEFunction.apply(x, positions, theta)
@@ -172,4 +177,8 @@ class RocmDeterministicRoPEOp:
         return _RoPEFunction.apply(x, positions, theta)
 
 
-__all__ = ["RoPESM90Op", "RocmDeterministicRoPEOp"]
+# The same arch-agnostic rotate-half kernel serves Hopper and Blackwell; expose a
+# clearer alias for SM120 / consumer-Blackwell call sites.
+RoPESM120Op = RoPESM90Op
+
+__all__ = ["RoPESM90Op", "RoPESM120Op", "RocmDeterministicRoPEOp"]
