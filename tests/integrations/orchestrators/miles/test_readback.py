@@ -105,8 +105,7 @@ def test_missing_worker_file_is_reported(tmp_path):
     report = audit_readbacks(tmp_path, expected_workers=2)
 
     assert not report.healthy
-    assert "expected 2 worker readback files, found 1" in report.problems
-    assert "expected 2 distinct worker PIDs, found 1" in report.problems
+    assert report.problems == ("expected 2 distinct worker PIDs, found 1",)
 
 
 @pytest.mark.parametrize("expected_workers", [None, 2], ids=["uncounted", "counted"])
@@ -136,8 +135,45 @@ def test_unparseable_file_name_cannot_pad_the_worker_count(tmp_path):
     report = audit_readbacks(tmp_path, expected_workers=2)
 
     assert not report.healthy
-    assert "expected 2 worker readback files, found 2" not in report.problems
-    assert "expected 2 distinct worker PIDs, found 1" in report.problems
+    assert report.problems == ("expected 2 distinct worker PIDs, found 1",)
+    assert any(
+        "unexpected readback file name" in problem
+        for worker in report.workers
+        for problem in worker.problems
+    )
+
+
+@pytest.mark.parametrize("name", ["megatron-training-².json", "megatron-training-0.json"])
+def test_invalid_pid_in_the_file_name_is_rejected_without_crashing(tmp_path, name):
+    _write(tmp_path, 101, _healthy_logp_r(), name=name)
+
+    report = audit_readbacks(tmp_path, expected_workers=1)
+
+    assert not report.healthy
+    assert report.workers[0].problems == (f"unexpected readback file name {name!r}",)
+    assert report.problems == ("expected 1 distinct worker PIDs, found 0",)
+
+
+def test_files_named_for_another_target_are_ignored(tmp_path):
+    _write(tmp_path, 101, _healthy_logp_r())
+    _write_rollout(tmp_path, _rollout_readback(executed=True), pid=102)
+
+    training = audit_readbacks(tmp_path, expected_workers=1)
+    rollout = audit_readbacks(tmp_path, target="rollout", expected_workers=1)
+
+    assert training.healthy
+    assert [worker.pid for worker in training.workers] == [101]
+    assert rollout.healthy
+    assert [worker.pid for worker in rollout.workers] == [102]
+
+
+def test_files_named_for_an_unknown_target_are_still_reported(tmp_path):
+    _write(tmp_path, 101, _healthy_logp_r(), name="megatron-evaluation-101.json")
+
+    report = audit_readbacks(tmp_path)
+
+    assert not report.healthy
+    assert any("file name target" in problem for problem in report.workers[0].problems)
 
 
 def test_empty_directory_is_reported(tmp_path):
@@ -163,6 +199,20 @@ def test_rl_kernel_route_without_hook_is_reported(tmp_path):
 
     assert not report.healthy
     assert any("no installed hook" in problem for problem in report.workers[0].problems)
+
+
+@pytest.mark.parametrize("hook", [None, "", "   ", 7])
+def test_rl_kernel_route_with_an_invalid_hook_is_reported(tmp_path, hook):
+    payload = _healthy_logp_r()
+    payload["installed_hooks"]["logp"] = hook
+    _write(tmp_path, 101, payload)
+
+    report = audit_readbacks(tmp_path)
+
+    assert not report.healthy
+    assert report.workers[0].problems == (
+        f"logp: RL-Kernel route selected but installed hook {hook!r} is not a non-empty string",
+    )
 
 
 def test_rl_kernel_route_that_never_executed_is_reported(tmp_path):
@@ -266,7 +316,7 @@ def test_rejected_triton_candidate_is_not_execution_evidence(tmp_path):
             "does not match requested_backend=pytorch-vocab-parallel-logp-ws2"
         ],
     }
-    # A real RTX 5060 readback mirrors the rejection into both provider and result.
+    # A real GPU readback mirrors the rejection into both provider and result.
     payload["operators"]["logp"]["provenance"]["provider"] = dict(rejection)
     payload["operators"]["logp"]["provenance"]["result"] = dict(rejection)
     _write(tmp_path, 101, payload)

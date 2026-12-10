@@ -59,4 +59,4 @@ def test_missing_worker_is_detected(tmp_path):
     assert [process.exitcode for process in processes] == [0] * (_WORKERS - 1)
     report = audit_readbacks(tmp_path, expected_workers=_WORKERS)
     assert not report.healthy
-    assert any("expected 3 worker" in problem for problem in report.problems)
+    assert "expected 3 distinct worker PIDs, found 2" in report.problems
