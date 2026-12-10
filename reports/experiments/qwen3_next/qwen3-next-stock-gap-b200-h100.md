@@ -42,7 +42,7 @@ The stock rollout runs with `VLLM_USE_AOT_COMPILE=0` and `TORCHINDUCTOR_USE_STAT
 
 ## Results on B200, pooled per workload
 
-![B200](https://github.com/fusheng-ji/RL-Kernel/blob/74f1d34cec069999a4d703a02d24d99bd3be5e61/pending/qwen3-next-stock-gap/qwen3-next-stock-gap-b200.png?raw=1)
+![B200](https://github.com/fusheng-ji/RL-Kernel/blob/3d8b9ea1ae44ce19c9250ccd7deead8dcf186513/pending/qwen3-next-stock-gap/qwen3-next-stock-gap-b200.png?raw=1)
 
 | Pair (a → b) | mean \|Δ\| | p50 \|Δ\| | p99 \|Δ\| | max \|Δ\| | bitwise equal | KL k3 | \|Δp\| > 0.01 | token ratio outside [0.5, 2] | sequence ratio outside [0.5, 2] |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -65,7 +65,7 @@ The stock rollout runs with `VLLM_USE_AOT_COMPILE=0` and `TORCHINDUCTOR_USE_STAT
 
 ## Results on H100, pooled per workload
 
-![H100](https://github.com/fusheng-ji/RL-Kernel/blob/6b714605e0232a68ddd0315fd59cb6517e0b21cb/pending/qwen3-next-stock-gap/qwen3-next-stock-gap-h100.png?raw=1)
+![H100](https://github.com/fusheng-ji/RL-Kernel/blob/a8152710b97869236ca4cd2f9b754bc92e9a5a22/pending/qwen3-next-stock-gap/qwen3-next-stock-gap-h100.png?raw=1)
 
 | Pair (a → b) | mean \|Δ\| | p50 \|Δ\| | p99 \|Δ\| | max \|Δ\| | bitwise equal | KL k3 | \|Δp\| > 0.01 | token ratio outside [0.5, 2] | sequence ratio outside [0.5, 2] |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
