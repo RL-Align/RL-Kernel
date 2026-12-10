@@ -59,8 +59,6 @@ def _deterministic_embedding_grad_weight(
     acc = sorted_rows.index_select(0, starts).clone()  # slot 0 (every group has >=1)
     for slot_idx in range(1, max_count):
         active = slot_idx < counts
-        if not bool(active.any()):
-            continue
         rows = sorted_rows.index_select(0, starts[active] + slot_idx)
         acc[active] = acc[active] + rows
 

@@ -42,15 +42,36 @@ def test_embedding_backward_matches_padded_reference(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA not available")
     torch.manual_seed(0)
-    vocab, hidden = 40, 6
-    # Highly duplicated id 0 (the pathological pattern from the review) plus a
-    # few single-occurrence ids so group counts vary.
-    ids = torch.zeros(500, dtype=torch.long, device=device)
-    ids[-10:] = torch.arange(1, 11, device=device)
+    vocab, hidden = 8, 64
+    # One highly duplicated id (the pathological pattern from the review) plus a
+    # few single-occurrence ids so the group counts vary.
+    ids = torch.zeros(1000, dtype=torch.long, device=device)
+    ids[-7:] = torch.arange(1, 8, device=device)
     grad = torch.randn(ids.numel(), hidden, device=device, dtype=torch.bfloat16)
 
-    got = _deterministic_embedding_grad_weight(
-        ids, grad, weight_shape=(vocab, hidden), weight_dtype=torch.bfloat16
-    )
+    def _run():
+        return _deterministic_embedding_grad_weight(
+            ids, grad, weight_shape=(vocab, hidden), weight_dtype=torch.bfloat16
+        )
+
+    if device == "cuda":
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        got = _run()  # observe allocations only around the optimized call
+        torch.cuda.synchronize()
+        peak_delta = torch.cuda.max_memory_allocated() - base
+        # The old code materialized (num_unique, max_count, hidden); the optimized
+        # call must stay well below that.
+        max_count = int(torch.bincount(ids).max().item())
+        num_unique = int(torch.unique(ids).numel())
+        old_3d_bytes = num_unique * max_count * hidden * grad.element_size()
+        assert peak_delta < old_3d_bytes, (
+            f"optimized backward allocated {peak_delta} B; near the old "
+            f"{old_3d_bytes} B (num_unique, max_count, hidden) tensor"
+        )
+    else:
+        got = _run()
+
     ref = _padded_reference(ids, grad, vocab, hidden)
     assert torch.equal(got, ref), "optimized backward diverged from the padded reference"
