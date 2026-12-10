@@ -131,3 +131,72 @@ def attention_o_residual_rocm(
     if not attention.is_cuda:
         raise ValueError("native attention and residual must be matching 2-D ROCm device tensors")
     return attention_o_residual_cuda(attention, residual, weight, bias)
+
+
+class _TritonAttentionOResidualFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, attention, residual, weight, bias):
+        from rl_engine.backends.shared.triton.inkling2_ws1.o_residual import o_residual_forward
+
+        ctx.save_for_backward(attention, weight)
+        ctx.has_bias = bias is not None
+        ctx.residual_dtype = residual.dtype
+        return o_residual_forward(attention, residual, weight, bias, attention.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_gemm
+
+        attention, weight = ctx.saved_tensors
+        grad = grad_output.float()
+        d_attention = d_residual = d_weight = d_bias = None
+        if ctx.needs_input_grad[0]:
+            d_attention = _triton_gemm(grad, weight.float(), output_dtype=torch.float32).to(
+                attention.dtype
+            )
+        if ctx.needs_input_grad[1]:
+            d_residual = grad_output.to(ctx.residual_dtype)
+        if ctx.needs_input_grad[2]:
+            d_weight = _triton_gemm(grad.t(), attention.float(), output_dtype=torch.float32).to(
+                weight.dtype
+            )
+        if ctx.has_bias and ctx.needs_input_grad[3]:
+            from rl_engine.backends.shared.triton.inkling2_ws1._common import left_fold
+
+            # Fixed-order column sum: one FP32 row per token, left-folded.
+            d_bias = left_fold(grad).to(weight.dtype)
+        return d_attention, d_residual, d_weight, d_bias
+
+
+def attention_o_residual_triton(
+    attention: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """O projection on the pinned det-GEMM tile with the residual add in the epilogue.
+
+    ``attention`` is ``[T, H_in]``, ``weight`` ``[H_out, H_in]`` and
+    ``residual`` ``[T, H_out]`` (the old contract's square case is included).
+    The projection accumulates in FP32 exactly like
+    ``_triton_gemm(attention, weight.t(), output_dtype=torch.float32)`` (INK-09);
+    bias and residual are added in FP32 and the sum is cast once to the
+    attention dtype. Rows do not depend on the row count. Backward uses the
+    same GEMM tile (no split-K, no atomics); the residual gradient is the
+    incoming gradient.
+    """
+    if not attention.is_cuda or attention.ndim != 2:
+        raise ValueError("attention must be a 2-D CUDA tensor")
+    if weight.ndim != 2 or weight.shape[1] != attention.shape[1]:
+        raise ValueError("O-projection weight must have shape [output, input]")
+    if residual.shape != (attention.shape[0], weight.shape[0]):
+        raise ValueError("residual must have shape [tokens, output]")
+    if attention.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise TypeError("attention must be BF16, FP16 or FP32")
+    if weight.dtype != attention.dtype:
+        raise TypeError("O-projection weight must share the attention dtype")
+    if attention.device != residual.device or attention.device != weight.device:
+        raise ValueError("attention, residual and weight must share a device")
+    if bias is not None and (bias.shape != (weight.shape[0],) or bias.device != weight.device):
+        raise ValueError("bias must have shape [output] on the weight device")
+    return _TritonAttentionOResidualFunction.apply(attention, residual, weight, bias)
