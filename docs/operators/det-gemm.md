@@ -75,9 +75,10 @@ path from the naive kernel:
   (backward-compatible alias: `KERNEL_ALIGN_DET_GEMM_SM90=1`). It uses a
   det_gemm-specific macro (`RL_KERNEL_ENABLE_DET_GEMM_TC`) so enabling it does
   not also compile the SM90 code paths in the MoE sources.
-- Requires tile alignment (M%128, N%64, K%32) and pads M up to 128. **Every M
-  uses the same kernel**, because M is the batch dimension and switching kernels
-  by M would itself break batch-invariance.
+- Requires `N % 64 == 0` and `K % 32 == 0`. M need not be aligned: it is padded to
+  the next multiple of 128 (e.g. M=129 → 256). **Every M uses the same kernel**,
+  because M is the batch dimension and switching kernels by M would itself break
+  batch-invariance.
 - **Prefill (large M)** is ~12–13× faster than the naive kernel on RTX 5090.
   **Decode (M=1/8)** is slower than naive because M is padded to 128 — opt in
   only for prefill-heavy workloads.

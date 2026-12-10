@@ -41,6 +41,7 @@ def _load_extension_config(
         monkeypatch.setattr(torch.musa, "is_available", lambda: False)
     monkeypatch.delenv("KERNEL_ALIGN_FORCE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
+    monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_TC", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_MOE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
     for name, value in (env or {}).items():
@@ -85,16 +86,32 @@ def test_default_cuda_build_excludes_sm90_moe(monkeypatch) -> None:
     assert "-DRL_KERNEL_ENABLE_MOE_SM90" not in extension["extra_compile_args"]["cxx"]
 
 
-def test_det_gemm_sm90_does_not_bind_sm90_moe(monkeypatch) -> None:
-    # det_gemm also defines RL_KERNEL_ENABLE_SM90; the sm90_moe_* bindings must
-    # not follow it, or ops.cpp would reference symbols that are not compiled.
+def test_det_gemm_tc_does_not_bind_sm90_moe(monkeypatch) -> None:
+    # det_gemm uses its own RL_KERNEL_ENABLE_DET_GEMM_TC macro (both the env and
+    # the legacy alias); the sm90_moe_* bindings must not follow it, or ops.cpp
+    # would reference symbols that are not compiled.
     (extension,) = _load_extension_config(
         monkeypatch, hip=None, env={"KERNEL_ALIGN_DET_GEMM_SM90": "1"}, capability=(9, 0)
     )
 
-    assert "-DRL_KERNEL_ENABLE_SM90" in extension["extra_compile_args"]["cxx"]
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    cxx = extension["extra_compile_args"]["cxx"]
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in nvcc
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in cxx
+    # The SM90-wide macro must stay off, or the SM90 MoE code paths would compile.
+    assert "-DRL_KERNEL_ENABLE_SM90" not in nvcc
+    assert "-DRL_KERNEL_ENABLE_SM90" not in cxx
     assert SM90_MOE_SOURCE not in extension["sources"]
-    assert "-DRL_KERNEL_ENABLE_MOE_SM90" not in extension["extra_compile_args"]["cxx"]
+    assert "-DRL_KERNEL_ENABLE_MOE_SM90" not in cxx
+
+
+def test_det_gemm_tc_requires_sm90_plus(monkeypatch) -> None:
+    # The option name no longer implies SM90, so guard pre-SM90 targets instead
+    # of letting nvcc fail on an invalid compute_80a/compute_89a gencode.
+    with pytest.raises(RuntimeError, match="KERNEL_ALIGN_DET_GEMM_TC=1 requires an SM90"):
+        _load_extension_config(
+            monkeypatch, hip=None, env={"KERNEL_ALIGN_DET_GEMM_TC": "1"}, capability=(8, 9)
+        )
 
 
 def test_moe_sm90_build_compiles_only_sm90a(monkeypatch) -> None:
