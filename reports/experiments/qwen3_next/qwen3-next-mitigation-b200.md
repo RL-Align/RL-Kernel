@@ -32,18 +32,18 @@ For each arm it records the gap, the training run (reward, gradient norm, correc
 
 ## Charts
 
-![Train-rollout gap per step](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-gap.png?raw=1)
+![Train-rollout gap per step](https://github.com/fusheng-ji/RL-Kernel/blob/615fc96976d461e7f9540593822b7c68791d3672/pending/qwen3-next-mitigation/mitigation-gap.png?raw=1)
 
 - **Left and right:** the three BF16 arms without routing replay sit together near 0.018 (mean) and 0.25 (p99); R3 and FP16 sit together about half as high.
 - **Middle:** strict is bit-identical on every token. The stock arms are bit-identical on 30-58% of tokens; the share grows over training for every stock arm.
 
-![Reward, gradient norm, corrected tokens](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-training.png?raw=1)
+![Reward, gradient norm, corrected tokens](https://github.com/fusheng-ji/RL-Kernel/blob/615fc96976d461e7f9540593822b7c68791d3672/pending/qwen3-next-mitigation/mitigation-training.png?raw=1)
 
-![R3: routing agreement and the gap with and without replay](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-r3.png?raw=1)
+![R3: routing agreement and the gap with and without replay](https://github.com/fusheng-ji/RL-Kernel/blob/615fc96976d461e7f9540593822b7c68791d3672/pending/qwen3-next-mitigation/mitigation-r3.png?raw=1)
 
 The R3 arm also scores every fifth step without replay (steps 0, 10, 20, 30, 40), on the same tokens and weights, so the right panel isolates what replay does.
 
-![Median time per step by phase](https://github.com/fusheng-ji/RL-Kernel/blob/dc2cac84bbd55ed0fd69c63cc0594848cb43d91c/pending/qwen3-next-mitigation/mitigation-cost.png?raw=1)
+![Median time per step by phase](https://github.com/fusheng-ji/RL-Kernel/blob/615fc96976d461e7f9540593822b7c68791d3672/pending/qwen3-next-mitigation/mitigation-cost.png?raw=1)
 
 ## Setup
 
