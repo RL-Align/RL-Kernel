@@ -95,8 +95,8 @@ if triton is not None:
 
     @triton.jit
     def _tanh_noftz(x):
-        # For |x| < 2^-12, |x^3 / 3| < 2^-37 * |x|, so IEEE FP32 RNE tanhf(x) == x
-        # bit-for-bit (including all subnormals and signed zeros), avoiding libdevice FTZ.
+        # For |x| < 2^-12, |x|^2 / 3 < 2^-24 / 3 < 2^-25 (< 0.5 ULP in FP32), so IEEE FP32
+        # RNE tanhf(x) == x bit-for-bit (including all subnormals and signed zeros), bypassing FTZ.
         return tl.where(tl.abs(x) < 0.000244140625, x, libdevice.tanh(x))
 
     @triton.jit
