@@ -46,14 +46,19 @@ SHARED_SPEC = (
 STOCK_TP, STOCK_EP = 2, 4
 
 
-def runtime_argv(checkpoint, *, training, ep=1, providers=True, seq_length=1040, tp=4):
+def runtime_argv(checkpoint, *, training, ep=1, providers=True, seq_length=1040, tp=4, fp16=False):
     """Use native argument parsing/validation; no precision-policy overrides.
 
     ``providers=False`` builds the actor on stock VIME: its own Qwen3-Next spec and model
     provider, the MoE fusion its recipe enables, and its layout (``tp=STOCK_TP`` with
     sequence parallel, ``ep=STOCK_EP``, expert tensor parallel 1). Only speed comparisons use
     it; every acceptance stage runs the RL-Kernel providers at TP4.
+
+    ``fp16`` builds the stock actor in FP16 (Megatron ``--fp16``, its default dynamic loss
+    scaling) for the precision arm of the mitigation comparison; strict stays BF16.
     """
+    if fp16 and providers:
+        raise ValueError("The strict profile is BF16; FP16 is a stock-only arm")
     checkpoint = str(Path(checkpoint).absolute())
     if providers:
         if tp != 4 or ep not in (1, 4) or (training and ep != 1):
@@ -151,6 +156,8 @@ def runtime_argv(checkpoint, *, training, ep=1, providers=True, seq_length=1040,
     if not providers:
         del values["custom-model-provider-path"]
         switches.extend(("moe-permute-fusion", "sequence-parallel"))
+    if fp16:
+        switches.append("fp16")
     argv = ["qwen3-next-native-actor"]
     for name, value in values.items():
         argv.extend((f"--{name}", str(value)))
@@ -159,10 +166,22 @@ def runtime_argv(checkpoint, *, training, ep=1, providers=True, seq_length=1040,
     return argv
 
 
-def create_actor(checkpoint, *, training, ep=1, providers=True, seq_length=1040, tp=4):
+def create_actor(
+    checkpoint,
+    *,
+    training,
+    ep=1,
+    providers=True,
+    seq_length=1040,
+    tp=4,
+    policy=None,
+    fp16=False,
+):
     """Call real native setup/load after the caller initializes Torch distributed.
 
-    ``providers``, ``seq_length`` and ``tp`` are documented on :func:`runtime_argv`.
+    ``providers``, ``seq_length``, ``tp`` and ``fp16`` are documented on :func:`runtime_argv`.
+    ``policy`` overrides attributes of the pinned policy profile (the mitigation comparison's
+    GRPO loop and its correction switches); acceptance stages pass none.
     """
     import torch
     import torch.distributed as dist
@@ -182,12 +201,14 @@ def create_actor(checkpoint, *, training, ep=1, providers=True, seq_length=1040,
             providers=providers,
             seq_length=seq_length,
             tp=tp,
+            fp16=fp16,
         )
         args = parse_args()
     finally:
         sys.argv = saved_argv
     precision = {name: getattr(args, name, None) for name in ("optimization_dtype", "reduce_dtype")}
-    for name, value in {**POLICY_SETTINGS, **OPTIMIZER_SETTINGS}.items():
+    settings = {**POLICY_SETTINGS, **OPTIMIZER_SETTINGS, **(policy or {})}
+    for name, value in settings.items():
         setattr(args, name, value)
     args.rank, args.local_rank = dist.get_rank(), int(os.environ["LOCAL_RANK"])
     args.world_size = 4
@@ -200,7 +221,12 @@ def create_actor(checkpoint, *, training, ep=1, providers=True, seq_length=1040,
     args.overlap_param_gather = False
     args.recompute_granularity = None
     args.use_critic = False
-    require_policy_configuration(args)
+    if policy:
+        drift = [name for name, value in settings.items() if getattr(args, name) != value]
+        if drift:
+            raise ValueError(f"Policy settings drifted during profile setup: {drift}")
+    else:
+        require_policy_configuration(args)
     if any(getattr(args, name, None) != value for name, value in precision.items()):
         raise ValueError("Optimizer/reduction precision changed during profile setup")
     init(args)
