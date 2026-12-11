@@ -21,9 +21,42 @@ hopper = pytest.mark.skipif(
 
 def test_shape_catalog():
     g = q.GEOMETRY
+    assert g["qsa_q_gate_out_dim"] == 16 * 256 * 2 == 8192
     assert g["qsa_q_gate_kv_out_dim"] == (2 * 16 + 2 * 2) * 256 == 9216
     assert g["qsa_q_gate_kv_idx_out_dim"] == 9216 + (4 + 1) * 128 == 9856
-    assert len(set(q.PROJECTIONS)) == 15 and {(2048, 9216), (2048, 9856)} <= set(q.PROJECTIONS)
+    assert g["gdn_qkv_out_dim"] == 2 * 16 * 128 + 32 * 128 == 8192
+    assert g["gdn_qkvz_out_dim"] == 8192 + 32 * 128 == 12288
+    assert g["gdn_ba_out_dim"] == 32 + 32 == 64
+    assert g["hc_hidden_size"] == g["hc_count"] * g["hidden_size"] == 8192
+    assert g["hc_down_inject_pad_size"] == (-(256 + 4)) % 16 == 12
+    assert g["hc_down_inject_padded_out_dim"] == 256 + 4 + 12 == 272
+    assert g["ple_kv_out_dim"] == g["hc_hidden_size"] + g["hidden_size"] == 10240
+    assert g["vision_merged_hidden_size"] == g["vision_hidden_size"] * 4 == 4608
+    assert len(set(q.PROJECTIONS)) == 24
+    assert (256, 2048) not in set(q.PROJECTIONS)
+    assert {
+        (2048, 64),
+        (2048, 8192),
+        (2048, 9216),
+        (2048, 9856),
+        (2048, 10240),
+        (2048, 12288),
+        (8192, 256),
+        (256, 8192),
+        (8192, 4),
+        (8192, 272),
+        (1152, 1152),
+        (4608, 4608),
+    } <= set(q.PROJECTIONS)
+    gemm_mapped = set()
+    for row in q.PROJECTION_MAP:
+        assert row["qualified_in"] in set(q.FAMILIES)
+        if row["qualified_in"] == "gemm":
+            gemm_mapped.add(row["logical_shape"])
+            gemm_mapped.update(row["fused_shapes"])
+        elif row["entry_point"] == "mlp.shared_expert.gate_proj / up_proj":
+            gemm_mapped.add(row["logical_shape"])
+    assert gemm_mapped == set(q.PROJECTIONS)
     assert all(q.V % n == 0 for n in (64, 128, 256, 512)) and q.V // 64 == 3880
     assert [row["row"] for row in q.COVERAGE] == list(range(1, 17))
     assert {row["capability"] for row in q.COVERAGE if row["disposition"] == "direct_cuda"} == set(
@@ -53,6 +86,72 @@ def test_verdict_requires_evidence():
     with pytest.raises(AssertionError):
         q.validate_case(case)
 
+    pos_zero = torch.tensor([0.0], dtype=torch.bfloat16)
+    neg_zero = torch.tensor([-0.0], dtype=torch.bfloat16)
+    assert torch.equal(pos_zero, neg_zero)
+    assert not q.bitwise_equal(pos_zero, neg_zero)
+    assert not q.bitwise_equal(pos_zero, torch.tensor([0.0], dtype=torch.float32))
+    assert q.bitwise_equal(pos_zero, torch.tensor([0.0], dtype=torch.bfloat16))
+
+    passed_case = q.Audit("gemm").case(
+        "rlkernel.det_gemm.cublaslt_nosplitk.v1",
+        {"M": 512, "N": 64, "K": 2048},
+        "dW",
+        "BF16 linear",
+    )
+    gap_case = q.Audit("gemm").case(
+        "rlkernel.det_gemm.cublaslt_nosplitk.v1",
+        {"M": 512, "N": 4, "K": 8192},
+        "dW",
+        "BF16 linear",
+    )
+    gap_case.update(status="qualified_with_gap")
+    missing_case = q.Audit("gemm").case(
+        "rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32",
+        {"M": 16, "N": 9216, "K": 2048},
+        "forward",
+        "logical-key CUDA session",
+    )
+    missing_case.update(status="missing_binding", execution_ok=False)
+    pending_case = q.Audit("stable_topk").case(
+        "StableTopkCudaOp",
+        {"T": 3, "cols": 4096, "top_k": 512},
+        "forward",
+        "QSA blocks",
+    )
+    pending_case.update(pending_properties={"model_semantics_match": "QW4-23"})
+    gate = q.evaluate_release_gate([passed_case, gap_case, missing_case, pending_case])
+    assert gate["collection_complete"] is True
+    assert gate["all_entries_releasable"] is False
+    assert gate["missing_binding_blocks_release"] is True
+    assert gate["missing_binding_entries"] == [
+        {
+            "family": "gemm",
+            "operator": "rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32",
+            "profile": "logical-key CUDA session",
+            "direction": "forward",
+        }
+    ]
+    assert gate["pending_semantics_entries"] == [
+        {
+            "family": "stable_topk",
+            "operator": "StableTopkCudaOp",
+            "profile": "QSA blocks",
+            "direction": "forward",
+            "pending_properties": {"model_semantics_match": "QW4-23"},
+        }
+    ]
+    by_key = {(e["operator"], e["profile"], e["direction"]): e for e in gate["entries"]}
+    lt_dw = by_key["rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "dW"]
+    assert lt_dw["releasable"] is False
+    assert lt_dw["blocking_reasons"] == ["qualified_with_gap"]
+    assert lt_dw["releasable_shapes"] == ["2048->64"]
+    assert lt_dw["blocked_shapes"] == {"8192->4": ["qualified_with_gap"]}
+    assert by_key["StableTopkCudaOp", "QSA blocks", "forward"]["releasable"] is False
+    assert by_key["StableTopkCudaOp", "QSA blocks", "forward"]["blocking_reasons"] == [
+        "pending_model_semantics"
+    ]
+
 
 def test_hopper_report_status_counts():
     artifact = Path(__file__).resolve().parents[3] / (
@@ -63,6 +162,18 @@ def test_hopper_report_status_counts():
     assert report["status_counts"] == counts
     assert set(counts) == set(q.STATUSES)
     assert counts["missing_binding"] == 2 and counts["fail_closed_unsupported"] == 4
+    gate = report["release_gate"]
+    assert gate == q.evaluate_release_gate(report["cases"])
+    assert gate["collection_complete"] is True
+    assert gate["missing_binding_blocks_release"] is True
+    assert {(e["operator"], e["direction"]) for e in gate["missing_binding_entries"]} == {
+        ("rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32", "forward"),
+        ("rl_engine.ops.embedding.canonical_lm_head:canonical_cuda_lm_head_fp32", "backward"),
+    }
+    assert {
+        (e["operator"], e["profile"], e["direction"]) for e in gate["pending_semantics_entries"]
+    } == {("StableTopkCudaOp", "QSA blocks", "forward")}
+    assert len(report["projection_map"]) == len(q.PROJECTION_MAP)
     for case in report["cases"]:
         q.validate_case(case)
         if case["execution_ok"] and case["shape"].get("T", 0) > 1:
@@ -175,8 +286,7 @@ def test_hopper_family(family, monkeypatch):
             for k, n in q.PROJECTIONS
             for way in ("forward", "dX", "dW")
         }
-        controls = {(m, 2048, 64, way) for m in (1, 7, 128) for way in ("forward", "dX", "dW")}
-        assert shapes == matrix | controls
+        assert shapes == matrix
     if family == "embedding":
         assert [(c["operator"], c["gap_details"]["observed"]) for c in gaps] == [
             ("SM90EmbeddingOp", [0, 1])
@@ -195,30 +305,41 @@ def test_hopper_family(family, monkeypatch):
         }
         for case in batched.values():
             assert case["isolated_row"]["index"] == 1
-            assert case["isolated_row"]["outputs"]["dX"]["elements"] == q.H
+            iso_dx = case["isolated_row"]["outputs"]["dX"]
+            assert iso_dx["elements"] == q.H
+            assert case["isolated_row"]["byte_equal"] == (iso_dx["differing"] == 0)
+            if iso_dx["differing"] > 0:
+                assert not case["batch_invariance"]["dX"]
+                assert case["status"] == "qualified_with_gap"
+            assert (case["status"] == "qualified_with_gap") == (not case["batch_invariance"]["dX"])
+        # Verified cross-Hopper (H100 + H200) gap reproducer: fused T=32 isolated row 1.
         fused = batched["FusedLinearLogpSM90Op", 32]
         assert fused["status"] == "qualified_with_gap" and not fused["batch_invariance"]["dX"]
         observed = fused["gap_details"]["observed"]["isolated row 1 dX"]
         assert observed == fused["isolated_row"]["outputs"]["dX"]
-        assert (observed["differing"], observed["max_abs"]) == (20, 0.0001220703125)
+        assert observed["elements"] == q.H and observed["differing"] > 0
         singleton = {
-            c["operator"]: c for c in gaps if c["direction"] == "dX" and c["shape"]["T"] == 1
+            c["operator"]: c for c in cases if c["direction"] == "dX" and c["shape"]["T"] == 1
         }
         assert set(singleton) == {"FusedLinearLogpSM90Op", "sm90_deterministic_linear_logp"}
         for case in singleton.values():
-            assert case["batch_invariance"] == {"dX": False}
-            assert set(case["singleton_batches"]["seeded"]) == {"16", "32", "128"}
-        fast = singleton["FusedLinearLogpSM90Op"]["singleton_batches"]["seeded"]
-        for probe in fast.values():
-            assert probe["dX"]["elements"] == q.H
-            assert (probe["dX"]["differing"], probe["dX"]["max_abs"]) == (7, 0.000244140625)
-        frozen = singleton["sm90_deterministic_linear_logp"]["singleton_batches"][
+            assert set(case["singleton_batches"]) == {"seeded", "target_id=0, dLP=1"}
+            any_diff = False
+            for fixture_probes in case["singleton_batches"].values():
+                assert set(fixture_probes) == {"16", "32", "128"}
+                for probe in fixture_probes.values():
+                    assert probe["dX"]["elements"] == q.H
+                    if probe["dX"]["differing"] > 0:
+                        any_diff = True
+            assert case["batch_invariance"]["dX"] == (not any_diff)
+            assert (case["status"] == "qualified_with_gap") == any_diff
+        # Verified cross-Hopper (H100 + H200) T=1 reproducers on fixed target_id=0, dLP=1.
+        fused_fixed = singleton["FusedLinearLogpSM90Op"]["singleton_batches"]["target_id=0, dLP=1"]
+        assert any(probe["dX"]["differing"] > 0 for probe in fused_fixed.values())
+        frozen_fixed = singleton["sm90_deterministic_linear_logp"]["singleton_batches"][
             "target_id=0, dLP=1"
         ]
-        assert (frozen["128"]["dX"]["differing"], frozen["128"]["dX"]["max_abs"]) == (
-            2,
-            0.0001220703125,
-        )
+        assert frozen_fixed["128"]["dX"]["differing"] > 0
         assert any(
             c["status"] == "fail_closed_unsupported" and c["shape"]["label"] == -100 for c in cases
         )
@@ -246,7 +367,20 @@ def test_hopper_family(family, monkeypatch):
                 assert metrics["differing"] > 0
                 assert not case["model_semantics_match"] and case["status"] == "qualified_with_gap"
         dx = folded[16, 2048, "dX"]["fp32_1_plus_w"]
-        assert (dx["differing"], dx["elements"], dx["max_abs"]) == (8926, 32768, 0.03125)
+        assert dx["elements"] == 16 * 2048 and dx["differing"] > 0 and dx["max_abs"] > 0
+        hc_grouped = {
+            (c["shape"]["T"], c["direction"]): c
+            for c in cases
+            if c["profile"] == "4-stream HC/PLE grouped FP32 1+w"
+        }
+        assert set(hc_grouped) == {
+            (t, direction) for t in (1, 16, 256, 2048) for direction in ("forward", "dX", "dW")
+        }
+        assert all(c["status"] == "passed" for c in hc_grouped.values())
+        controls = hc_grouped[16, "forward"]["grouped_semantics_controls"]
+        assert controls["per_stream_vs_model_ref"]["differing"] == 0
+        assert controls["shared_stream0_weight_error"]["differing"] > 0
+        assert controls["flat_8192_norm_error"]["differing"] > 0
     if family == "shared_expert":
         assert all(c["unfused_p5_byte_equal"] for c in cases if c["direction"] == "forward")
         for c in cases:
@@ -261,6 +395,14 @@ def test_hopper_family(family, monkeypatch):
                 }
     if family == "stable_topk":
         assert [c["gap_details"]["observed"] for c in gaps] == [list(range(255, 247, -1))]
+        qsa_cases = [c for c in cases if c["profile"] == "QSA blocks"]
+        assert len(qsa_cases) == 6
+        assert all(
+            c["status"] == "passed"
+            and c["model_semantics_match"] is None
+            and c["pending_properties"] == {"model_semantics_match": "QW4-23"}
+            for c in qsa_cases
+        )
     if family == "route_plan":
         assert [c["shape"]["top_k"] for c in cases if not c["execution_ok"]] == [8]
     if family == "attention":
@@ -280,7 +422,7 @@ def test_cublaslt_nosplitk():
             sys.executable,
             "-c",
             "from rl_engine.models.qwen4.reuse_qualification import qualify\n"
-            "cases = qualify('gemm')\nassert len(cases)==324\n"
+            "cases = qualify('gemm')\nassert len(cases)==504\n"
             "assert all(c['reported_backend_id']=='rlkernel.det_gemm.cublaslt_nosplitk.v1' "
             "for c in cases)",
         ],

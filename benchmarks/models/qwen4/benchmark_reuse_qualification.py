@@ -23,7 +23,13 @@ def worker(backend):
     import torch
     from rl_engine.backends.extension import _C
     from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend_id
-    from rl_engine.models.qwen4.reuse_qualification import COVERAGE, FAMILIES, local_smoke, qualify
+    from rl_engine.models.qwen4.reuse_qualification import (
+        COVERAGE,
+        FAMILIES,
+        PROJECTION_MAP,
+        local_smoke,
+        qualify,
+    )
 
     assert det_gemm_backend_id() == f"rlkernel.det_gemm.{backend}.v1"
     cases = []
@@ -41,6 +47,16 @@ def worker(backend):
         "kernel_base": "93384d0f5fc55a132607fee13b07d5c880edfb65",
         "extension_sha256": hashlib.sha256(Path(_C.__file__).read_bytes()).hexdigest(),
         "coverage": COVERAGE,
+        "projection_map": [
+            {
+                "component": row["component"],
+                "entry_point": row["entry_point"],
+                "logical_shape": list(row["logical_shape"]),
+                "fused_shapes": [list(s) for s in row["fused_shapes"]],
+                "qualified_in": row["qualified_in"],
+            }
+            for row in PROJECTION_MAP
+        ],
         "local_smoke": local_smoke() if backend == "sm90" else {},
         "cases": cases,
     }
@@ -90,13 +106,33 @@ def report():
         timing = case["latency"]
         timing["native_ms"] = native[key(case)]
         timing["ratio"] = timing["strict_ms"] / timing["native_ms"]
+    from rl_engine.models.qwen4.reuse_qualification import evaluate_release_gate
+
     result["gemm_native_reference"] = (
         "PyTorch mm/linear, default BLAS in sm90 child, matched M/N/K and direction"
     )
     result["backend_environments"] = environments
     result["cases"].extend(lt["cases"])
     result["status_counts"] = dict(Counter(c["status"] for c in result["cases"]))
+    result["release_gate"] = evaluate_release_gate(result["cases"])
     print("Qualification verdicts", json.dumps(result["status_counts"]))
+    print(
+        "Release gate",
+        json.dumps(
+            {
+                k: result["release_gate"][k]
+                for k in (
+                    "collection_complete",
+                    "all_entries_releasable",
+                    "missing_binding_blocks_release",
+                    "missing_binding_entries",
+                    "pending_semantics_entries",
+                    "releasable_entry_count",
+                    "blocked_entry_count",
+                )
+            }
+        ),
+    )
     print("family          cases  median strict/native (executable cases)")
     for family in dict.fromkeys(c["family"] for c in result["cases"]):
         cases = [c for c in result["cases"] if c["family"] == family]

@@ -25,6 +25,7 @@ GEOMETRY = {
     "num_attention_heads": 16,
     "num_key_value_heads": 2,
     "head_dim": 256,
+    "qsa_q_gate_out_dim": 8192,
     "qsa_q_gate_kv_out_dim": 9216,
     "qsa_q_gate_kv_idx_out_dim": 9856,
     "indexer_n_heads": 4,
@@ -37,34 +38,221 @@ GEOMETRY = {
     "linear_key_head_dim": 128,
     "linear_value_head_dim": 128,
     "linear_conv_kernel_dim": 4,
+    "gdn_qkv_out_dim": 8192,
+    "gdn_qkvz_out_dim": 12288,
+    "gdn_ba_out_dim": 64,
     "hc_count": 4,
+    "hc_hidden_size": 8192,
     "hc_lowrank": 256,
+    "hc_down_inject_pad_size": 12,
+    "hc_down_inject_padded_out_dim": 272,
     "num_experts": 256,
     "num_experts_per_tok": 8,
     "moe_intermediate_size": INTERMEDIATE,
     "shared_expert_intermediate_size": INTERMEDIATE,
     "ple_embed_dim": H,
+    "ple_kv_out_dim": 10240,
     "vision_hidden_size": 1152,
     "vision_num_heads": 16,
     "vision_intermediate_size": 4304,
     "vision_out_hidden_size": H,
     "vision_spatial_merge_size": 2,
+    "vision_merged_hidden_size": 4608,
 }
+PROJECTION_MAP: tuple[dict[str, Any], ...] = (
+    {
+        "component": "QSA",
+        "entry_point": "self_attn.q_proj",
+        "logical_shape": (H, 8192),
+        "fused_shapes": ((H, 9216), (H, 9856)),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "QSA",
+        "entry_point": "self_attn.k_proj / v_proj",
+        "logical_shape": (H, 512),
+        "fused_shapes": ((H, 9216), (H, 9856)),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "QSA",
+        "entry_point": "self_attn.indexer.index_qk_proj",
+        "logical_shape": (H, 640),
+        "fused_shapes": ((H, 9856),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "QSA",
+        "entry_point": "self_attn.o_proj",
+        "logical_shape": (4096, H),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "GDN",
+        "entry_point": "linear_attn.in_proj_qkv",
+        "logical_shape": (H, 8192),
+        "fused_shapes": ((H, 12288),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "GDN",
+        "entry_point": "linear_attn.in_proj_z",
+        "logical_shape": (H, 4096),
+        "fused_shapes": ((H, 12288),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "GDN",
+        "entry_point": "linear_attn.in_proj_a / in_proj_b",
+        "logical_shape": (H, 32),
+        "fused_shapes": ((H, 64),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "GDN",
+        "entry_point": "linear_attn.out_proj",
+        "logical_shape": (4096, H),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Hyper-Connections (4-stream)",
+        "entry_point": "gated_residual.input_mix_weight_down",
+        "logical_shape": (8192, 256),
+        "fused_shapes": ((8192, 272),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Hyper-Connections (4-stream)",
+        "entry_point": "gated_residual.input_mix_weight_up",
+        "logical_shape": (256, 8192),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Hyper-Connections (4-stream)",
+        "entry_point": "gated_residual.block_inject_weight",
+        "logical_shape": (8192, 4),
+        "fused_shapes": ((8192, 272),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "PLE (layer 2)",
+        "entry_point": "ple.key_proj",
+        "logical_shape": (H, 8192),
+        "fused_shapes": ((H, 10240),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "PLE (layer 2)",
+        "entry_point": "ple.value_proj",
+        "logical_shape": (H, H),
+        "fused_shapes": ((H, 10240),),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "MoE Router",
+        "entry_point": "mlp.gate",
+        "logical_shape": (H, 256),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Shared Expert",
+        "entry_point": "mlp.shared_expert.gate_proj / up_proj",
+        "logical_shape": (H, 512),
+        "fused_shapes": ((H, 1024),),
+        "qualified_in": "shared_expert",
+    },
+    {
+        "component": "MoE / Shared Expert",
+        "entry_point": "mlp.shared_expert.down_proj / experts.down_proj",
+        "logical_shape": (512, H),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Shared Expert",
+        "entry_point": "mlp.shared_expert_gate",
+        "logical_shape": (H, 1),
+        "fused_shapes": (),
+        "qualified_in": "shared_expert",
+    },
+    {
+        "component": "LM Head",
+        "entry_point": "lm_head",
+        "logical_shape": (H, V),
+        "fused_shapes": (),
+        "qualified_in": "lm_head",
+    },
+    {
+        "component": "Vision ViT-27",
+        "entry_point": "visual.blocks.*.attn.qkv",
+        "logical_shape": (1152, 3456),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Vision ViT-27",
+        "entry_point": "visual.blocks.*.attn.proj",
+        "logical_shape": (1152, 1152),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Vision ViT-27",
+        "entry_point": "visual.blocks.*.mlp.linear_fc1",
+        "logical_shape": (1152, 4304),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Vision ViT-27",
+        "entry_point": "visual.blocks.*.mlp.linear_fc2",
+        "logical_shape": (4304, 1152),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Vision Merger",
+        "entry_point": "visual.merger.linear_fc1",
+        "logical_shape": (4608, 4608),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+    {
+        "component": "Vision Merger",
+        "entry_point": "visual.merger.linear_fc2",
+        "logical_shape": (4608, H),
+        "fused_shapes": (),
+        "qualified_in": "gemm",
+    },
+)
 PROJECTIONS = (
-    (H, 4096),
+    (H, 32),
+    (H, 64),
+    (H, 256),
     (H, 512),
     (H, 640),
+    (H, H),
+    (H, 4096),
+    (H, 8192),
     (H, 9216),
     (H, 9856),
+    (H, 10240),
+    (H, 12288),
     (4096, H),
-    (H, H),
-    (H, 32),
-    (H, 256),
-    (256, H),
     (512, H),
+    (8192, 256),
+    (256, 8192),
+    (8192, 4),
+    (8192, 272),
+    (1152, 1152),
     (1152, 3456),
     (1152, 4304),
     (4304, 1152),
+    (4608, 4608),
     (4608, H),
 )
 GEMM_ROWS = (1, 7, 16, 64, 128, 512, 2048)
@@ -165,10 +353,28 @@ def _tuple(x):
     return x if isinstance(x, tuple) else (x,)
 
 
-def _difference(actual, expected):
+def _raw_bytes(t: Tensor) -> Tensor:
+    return t.detach().contiguous().reshape(-1).view(torch.uint8)
+
+
+def bitwise_equal(a: Tensor, b: Tensor) -> bool:
+    """True bitwise equality: checks dtype, shape, and raw bytes (+0.0 != -0.0)."""
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    return torch.equal(_raw_bytes(a), _raw_bytes(b))
+
+
+def _difference(actual: Tensor, expected: Tensor) -> Case:
     assert actual.shape == expected.shape
     diff = (actual.float() - expected.float()).abs()
-    differing = torch.count_nonzero(diff).item()
+    if actual.dtype == expected.dtype:
+        elem_bytes = actual.element_size()
+        byte_diff = _raw_bytes(actual).view(-1, elem_bytes) != _raw_bytes(expected).view(
+            -1, elem_bytes
+        )
+        differing = int(byte_diff.any(dim=-1).sum().item())
+    else:
+        differing = int(torch.count_nonzero(diff).item())
     return dict(
         elements=diff.numel(),
         differing=differing,
@@ -200,7 +406,7 @@ def _check_singleton_batches(case, originals, batched, fixture, allow_gap):
                 case["status"] = "qualified_with_gap"
                 if case["gap_details"] is None:
                     case["gap_details"] = dict(
-                        property="batch_invariance", expected="torch.equal", observed={}
+                        property="batch_invariance", expected="raw_bytes_equal", observed={}
                     )
                 case["gap_details"]["observed"][f"{fixture} {name} at batch {size}"] = metrics
     if case["gap_details"]:
@@ -224,13 +430,23 @@ def accuracy(got: Tensor, expected: Tensor, reference: str, tolerance: float) ->
     denom = max(energy, 1e-60)
     rel_l2 = math.sqrt(delta2 / denom)
     assert math.isfinite(energy) and math.isfinite(rel_l2), reference
+    if tolerance == 0:
+        within = (
+            bitwise_equal(got, expected)
+            if got.dtype == expected.dtype
+            else (
+                torch.equal(got.double(), expected) and bitwise_equal(got, expected.to(got.dtype))
+            )
+        )
+    else:
+        within = rel_l2 <= tolerance
     return dict(
         reference=reference,
         output_dtype=str(got.dtype),
         reference_dtype=str(expected.dtype),
         relative_l2=rel_l2,
         relative_l2_limit=tolerance,
-        within_tolerance=torch.equal(got, expected) if tolerance == 0 else rel_l2 <= tolerance,
+        within_tolerance=within,
         max_abs=peak,
     )
 
@@ -255,6 +471,9 @@ class Audit:
             repeatability=None,
             permutation_invariance=None,
             model_semantics_match=None,
+            gating_properties=[],
+            informational_properties=[],
+            pending_properties={},
             reported_backend_id=op,
             actual_kernel_launch=None,
             latency=None,
@@ -282,6 +501,13 @@ class Audit:
         layout="Prepend the first row and reverse the original rows; restore output order.",
     ):
         case = self.case(op, shape, direction, profile)
+        case["gating_properties"] = [
+            "execution_ok",
+            "accuracy_vs_fp64",
+            "repeatability",
+            "batch_invariance",
+            "model_semantics_match",
+        ]
         got = _tuple(strict())
         case["accuracy_vs_fp64"] = {
             name: accuracy(a, b, reference, tolerance)
@@ -289,12 +515,12 @@ class Audit:
         }
         assert all(m["within_tolerance"] for m in case["accuracy_vs_fp64"].values()), case
         repeated = _tuple(strict())
-        assert all(torch.equal(a, b) for a, b in zip(got, repeated, strict=True)), (op, "repeat")
+        assert all(bitwise_equal(a, b) for a, b in zip(got, repeated, strict=True)), (op, "repeat")
         case["model_semantics_match"] = True
         case["repeatability"] = True
         del repeated
         other = _tuple(variant())
-        bi = {name: torch.equal(a, b) for name, a, b in zip(outputs, got, other, strict=True)}
+        bi = {name: bitwise_equal(a, b) for name, a, b in zip(outputs, got, other, strict=True)}
         failures: Case = {
             n: (a.float() - b.float()).abs().max().item()
             for n, a, b in zip(outputs, got, other, strict=True)
@@ -311,7 +537,7 @@ class Audit:
             for name, single in singles.items():
                 original = originals[name][index : index + 1]
                 differences[name] = _difference(single, original)
-                if not torch.equal(single, original):
+                if not bitwise_equal(single, original):
                     bi[name] = False
                     failures[f"isolated row {index} {name}"] = differences[name]
             case["isolated_row"] = dict(
@@ -329,7 +555,7 @@ class Audit:
             case["status"] = "qualified_with_gap"
             case["gap_details"] = dict(
                 property="batch_invariance",
-                expected="torch.equal",
+                expected="raw_bytes_equal",
                 observed=failures,
                 reproducer=case["layout_check"],
             )
@@ -387,11 +613,18 @@ class Audit:
         if control_op:
             detail.update(control_operator=control_op, control_direction=control_direction)
         case = self.case(op, shape, direction, profile)
+        if status == "passed":
+            gating = ["expected_rejection", "passing_control"]
+        elif status == "missing_binding":
+            gating = ["binding_present", "passing_control"]
+        else:
+            gating = ["execution_ok", "fail_closed_rejection", "passing_control"]
         case.update(
             execution_ok=False,
             status=status,
             rejection=detail,
             model_semantics_match=status == "passed",
+            gating_properties=gating,
         )
         self.cases.append(case)
         return case
@@ -409,16 +642,19 @@ def _gemm(audit):
     from rl_engine.ops.gemm.canonical_linear import canonical_linear_fp32
 
     backend = det_gemm_backend_id()
-    for k, n in (*PROJECTIONS, (H, 64)):
+    for k, n in PROJECTIONS:
         w = rand(n, k, scale=k**-0.5)
-        for m in GEMM_ROWS if n != 64 else (1, 7, 128):
+        for m in GEMM_ROWS:
             x, dy = rand(m, k), rand(m, n, scale=n**-0.5)
             shape = dict(M=m, N=n, K=k)
 
             mid = m // 2
             kernel = None
-            if backend.endswith(".sm90.v1") and k == H and n in (32, 64, 9216, 9856):
-                kernel = "det_gemm_naive" if n == 32 else "det_gemm_sm90_kernel"
+            if backend.endswith(".sm90.v1"):
+                if k == H and n in (32, 64, 9216, 9856, 10240, 12288):
+                    kernel = "det_gemm_naive" if n == 32 else "det_gemm_sm90_kernel"
+                elif (k, n) in ((8192, 4), (8192, 272)):
+                    kernel = "det_gemm_naive"
             audit.measure(
                 backend,
                 shape,
@@ -463,10 +699,11 @@ def _gemm(audit):
                 allow_bi_gap=True,
                 layout="Append the first input row with zero upstream gradient.",
             )
-            case["permutation_invariance"] = torch.equal(
+            case["permutation_invariance"] = bitwise_equal(
                 det_gemm_linear_weight_gradient(x, dy),
                 det_gemm_linear_weight_gradient(x.flip((0,)), dy.flip((0,))),
             )
+            case["informational_properties"].append("permutation_invariance")
             if backend.endswith(".sm90.v1") and (m, k, n) == (16, H, 9216):
                 direct = DetGemmOp()
                 audit.measure(
@@ -601,8 +838,9 @@ def _differentiable(
             ordered = _vjp(strict, args, indices, dy)()
             shuffled = _vjp(strict, permuted, indices, dy.flip((0,)))()
             grad_case["permutation_invariance"] = all(
-                torch.equal(a, b) for a, b in zip(ordered, shuffled, strict=True)
+                bitwise_equal(a, b) for a, b in zip(ordered, shuffled, strict=True)
             )
+            grad_case["informational_properties"].append("permutation_invariance")
     return cases
 
 
@@ -706,7 +944,8 @@ def _canonical(audit, entry, shape, x, w, dy, native, golden, *, missing_rowwise
     case["latency"]["scope"] = "forward and backward, fresh graph for each sample"
     original = run(x, keys, dy)[-1]
     permuted = run(x[order], keys[order], dy[order])[-1]
-    case["permutation_invariance"] = torch.equal(original, permuted)
+    case["permutation_invariance"] = bitwise_equal(original, permuted)
+    case["gating_properties"].append("permutation_invariance")
     assert case["permutation_invariance"], (name, shape)
     if embedding:
         case["duplicate_id_permutation"] = dict(
@@ -779,11 +1018,12 @@ def _embedding(audit):
     assert measured["max_abs"] == 1 and not measured["within_tolerance"]
     case["accuracy_vs_fp64"] = {"dW": measured}
     reordered = _vjp(op, (ids, w), [1], dy[[0, 2, 1]])()[0]
-    assert torch.equal(reordered[0], torch.ones_like(w[0]))
+    assert bitwise_equal(reordered[0], torch.ones_like(w[0]))
     case.update(
         status="qualified_with_gap",
         permutation_invariance=False,
         model_semantics_match=False,
+        gating_properties=[*case["gating_properties"], "permutation_invariance"],
         gap_details=dict(
             property="permutation_invariance",
             expected=1,
@@ -932,7 +1172,7 @@ def _rmsnorm(audit):
                                 **_difference(folded_dw, full_dw),
                                 actual_dtype=str(folded_dw.dtype),
                                 expected_dtype=str(full_dw.dtype),
-                                equal_after_bf16_cast=torch.equal(folded_dw, full_dw.to(BF16)),
+                                equal_after_bf16_cast=bitwise_equal(folded_dw, full_dw.to(BF16)),
                             )
                         case["fp32_1_plus_w"] = metrics
                         case["model_semantics_match"] = metrics["differing"] == 0
@@ -960,6 +1200,74 @@ def _rmsnorm(audit):
                         eps=1e-6,
                         parameter_id="norm",
                     )
+
+    # 4-stream HC/PLE grouped RMSNorm fixture: [T, 4, 2048] with distinct per-stream weights.
+    hc_count = GEOMETRY["hc_count"]
+    stream_scales = torch.tensor([0.25, 0.75, 1.5, 3.0], device="cuda", dtype=torch.float32)
+    weight_shifts = torch.tensor([-0.2, 0.05, 0.25, 0.5], device="cuda", dtype=torch.float32)
+    w_hc = (
+        (
+            torch.randn((hc_count, H), device="cuda", dtype=torch.float32) * 0.1
+            + weight_shifts[:, None]
+        )
+        .to(BF16)
+        .flatten()
+    )
+
+    def grouped_strict(x_flat, w_flat):
+        streams = x_flat.unflatten(-1, (hc_count, H))
+        weights = (1 + w_flat.float()).unflatten(-1, (hc_count, H))
+        return torch.stack(
+            [op(streams[:, s].contiguous(), weights[s].contiguous()) for s in range(hc_count)],
+            dim=-2,
+        ).flatten(-2)
+
+    def grouped_native(x_flat, w_flat):
+        streams = x_flat.float().unflatten(-1, (hc_count, H))
+        normed = streams * torch.rsqrt(streams.square().mean(-1, keepdim=True) + 1e-6)
+        return (normed.flatten(-2) * (1 + w_flat.float())).to(x_flat.dtype)
+
+    def grouped_golden(x_flat, w_flat):
+        streams = x_flat.unflatten(-1, (hc_count, H))
+        normed = streams * torch.rsqrt(streams.square().mean(-1, keepdim=True) + 1e-6)
+        return normed.flatten(-2) * (1 + w_flat)
+
+    for t_hc in (1, 16, 256, 2048):
+        x_hc = (
+            (
+                torch.randn((t_hc, hc_count, H), device="cuda", dtype=torch.float32)
+                * stream_scales[None, :, None]
+            )
+            .to(BF16)
+            .flatten(-2)
+        )
+        dy_hc = rand(t_hc, hc_count * H)
+        hc_cases = _differentiable(
+            audit,
+            type(op).__name__,
+            dict(T=t_hc, hc_count=hc_count, group_size=H, D=hc_count * H, eps=1e-6),
+            "4-stream HC/PLE grouped FP32 1+w",
+            grouped_strict,
+            grouped_native,
+            grouped_golden,
+            (x_hc, w_hc),
+            {0},
+            [("dX", [0], ["dX"]), ("dW", [1], ["dW"])],
+            dy_hc,
+        )
+        if t_hc == 16:
+            with torch.no_grad():
+                ref_hc = grouped_native(x_hc, w_hc)
+                per_stream_out = grouped_strict(x_hc, w_hc)
+                shared_w_out = op(x_hc.reshape(-1, H).contiguous(), 1 + w_hc[:H].float()).reshape(
+                    t_hc, hc_count * H
+                )
+                flat_width_out = op(x_hc, 1 + w_hc.float())
+                hc_cases["forward"]["grouped_semantics_controls"] = {
+                    "per_stream_vs_model_ref": _difference(per_stream_out, ref_hc),
+                    "shared_stream0_weight_error": _difference(shared_w_out, ref_hc),
+                    "flat_8192_norm_error": _difference(flat_width_out, ref_hc),
+                }
 
 
 def _selected(z, ids):
@@ -1021,7 +1329,7 @@ def _vocab_parallel(audit, z, ids):
             selected = shard.gather(1, local.clamp(0, V // tp - 1)[:, None]).flatten()
             target += torch.where((local >= 0) & (local < V // tp), selected, 0).float()
         merged = _merge_tile_partials(torch.cat(maxima, 1), torch.cat(sums, 1))
-        assert torch.equal(merged, lse) and torch.equal(target - merged, lp)
+        assert bitwise_equal(merged, lse) and bitwise_equal(target - merged, lp)
         simulations[str(tp)] = {"lse_equal": True, "lp_equal": True}
     case["single_device_tp_simulation"] = simulations
 
@@ -1214,7 +1522,7 @@ def _shared_expert(audit):
         x, dy = rand(t, H), rand(t, H)
         g, u = _C.det_gemm_fwd_rhs_transposed(x, w1).float().chunk(2, -1)
         p5 = (g * torch.sigmoid(g) * u).to(BF16)
-        assert torch.equal(forward(x)[1], p5)
+        assert bitwise_equal(forward(x)[1], p5)
 
         def reference(args):
             mlp, gate = eager(*args)
@@ -1284,11 +1592,12 @@ def _shared_expert(audit):
         ordered = backward(x, dy)()
         reversed_grads = backward(x.flip((0,)), dy.flip((0,)))()
         case["permutation_invariance"] = {
-            key: torch.equal(a, b)
+            key: bitwise_equal(a, b)
             for key, a, b in zip(
                 ("dW_fc1", "dW_fc2", "dW_gate"), ordered[3:], reversed_grads[3:], strict=True
             )
         }
+        case["informational_properties"].append("permutation_invariance")
 
 
 def _route_plan(audit):
@@ -1342,7 +1651,7 @@ def _route_plan(audit):
     def routed(ids, x, weights):
         p = build_plan_cuda(ids, 256)
         rows, scales, slots = dispatch(x, weights, p)
-        assert torch.equal(slots.long(), p.perm)
+        assert bitwise_equal(slots.long(), p.perm)
         return (rows.float() * scales[:, None]).to(BF16), p
 
     rows, p = routed(ids, x, weights)
@@ -1405,6 +1714,7 @@ def _route_plan(audit):
             tolerance=0.002 if dtype == BF16 else 1e-6,
         )
         case["permutation_invariance"] = True
+        case["gating_properties"].append("permutation_invariance")
 
 
 def _stable_topk(audit):
@@ -1438,7 +1748,7 @@ def _stable_topk(audit):
         )
         assert (actual[0, width:] == -1).all() and (actual[2] == -1).all()
         case["permutation_invariance"] = True
-        case["model_semantics_match"] = None  # QSA tie contract awaits QW4-23.
+        case["gating_properties"].append("permutation_invariance")
         if k == 8:
             case.update(
                 status="qualified_with_gap",
@@ -1450,6 +1760,10 @@ def _stable_topk(audit):
                     reproducer="256 equal FP32 router scores, k=8",
                 ),
             )
+        else:
+            case["model_semantics_match"] = None  # QSA tie contract awaits QW4-23.
+            case["gating_properties"].remove("model_semantics_match")
+            case["pending_properties"] = {"model_semantics_match": "QW4-23"}
 
 
 def _attention(audit):
@@ -1542,8 +1856,25 @@ RUNNERS = dict(
 )
 
 
+def _all_true(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(bool(v) for v in value.values())
+    return bool(value)
+
+
 def validate_case(case: Case) -> None:
     assert case["status"] in STATUSES
+    gating = case["gating_properties"]
+    informational = case["informational_properties"]
+    pending = case["pending_properties"]
+    assert isinstance(gating, list) and gating and all(isinstance(k, str) for k in gating)
+    assert isinstance(informational, list) and all(isinstance(k, str) for k in informational)
+    assert isinstance(pending, dict) and all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in pending.items()
+    )
+    assert not (set(gating) & set(informational))
+    assert not (set(gating) & set(pending))
+    assert not (set(informational) & set(pending))
     if case["execution_ok"]:
         assert case["actual_kernel_launch"] and case["latency"]["ratio"] > 0
         assert case["accuracy_vs_fp64"] and case["repeatability"] and case["batch_invariance"]
@@ -1555,6 +1886,16 @@ def validate_case(case: Case) -> None:
         if case["status"] == "passed":
             assert all(case["batch_invariance"].values())
             assert all(m["within_tolerance"] for m in case["accuracy_vs_fp64"].values())
+            if "model_semantics_match" in gating:
+                assert case["model_semantics_match"] is True
+            if "model_semantics_match" in pending:
+                assert case["model_semantics_match"] is None
+            if "permutation_invariance" in gating:
+                assert _all_true(case["permutation_invariance"])
+            if case["permutation_invariance"] is not None and not _all_true(
+                case["permutation_invariance"]
+            ):
+                assert "permutation_invariance" in informational
     else:
         assert case["actual_kernel_launch"] is None and case["latency"] is None
         assert case["rejection"]["passing_control"] and case["rejection"]["message"]
@@ -1565,6 +1906,88 @@ def validate_case(case: Case) -> None:
             assert case["status"] == (
                 "passed" if case["model_semantics_match"] else "fail_closed_unsupported"
             )
+
+
+def evaluate_release_gate(cases: list[Case]) -> dict[str, Any]:
+    """Formal release gate: releasable iff all required cases pass with no pending semantics."""
+    entry_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    shape_buckets: dict[tuple[str, str, str, str], dict[str, list[str]]] = {}
+    for case in cases:
+        key = (case["family"], case["operator"], case["profile"], case["direction"])
+        entry = entry_map.setdefault(
+            key,
+            {
+                "family": case["family"],
+                "operator": case["operator"],
+                "profile": case["profile"],
+                "direction": case["direction"],
+                "status_counts": {},
+                "pending_properties": {},
+                "releasable": True,
+                "blocking_reasons": [],
+            },
+        )
+        status = case["status"]
+        entry["status_counts"][status] = entry["status_counts"].get(status, 0) + 1
+        case_reasons: list[str] = []
+        if status in {"missing_binding", "fail_closed_unsupported", "qualified_with_gap"}:
+            case_reasons.append(status)
+        if case.get("pending_properties"):
+            case_reasons.append("pending_model_semantics")
+            entry["pending_properties"].update(case["pending_properties"])
+        if case_reasons:
+            entry["releasable"] = False
+            for reason in case_reasons:
+                if reason not in entry["blocking_reasons"]:
+                    entry["blocking_reasons"].append(reason)
+        if case["family"] == "gemm" and "K" in case["shape"] and "N" in case["shape"]:
+            proj = f"{case['shape']['K']}->{case['shape']['N']}"
+            proj_reasons = shape_buckets.setdefault(key, {}).setdefault(proj, [])
+            for reason in case_reasons:
+                if reason not in proj_reasons:
+                    proj_reasons.append(reason)
+    entries = []
+    for key, entry in entry_map.items():
+        if key in shape_buckets:
+            projs = shape_buckets[key]
+            entry["releasable_shapes"] = sorted(p for p, reasons in projs.items() if not reasons)
+            entry["blocked_shapes"] = {
+                p: sorted(reasons) for p, reasons in sorted(projs.items()) if reasons
+            }
+        entries.append(entry)
+    missing_binding_entries = [e for e in entries if "missing_binding" in e["blocking_reasons"]]
+    pending_semantics_entries = [
+        e for e in entries if "pending_model_semantics" in e["blocking_reasons"]
+    ]
+    blocked_entries = [e for e in entries if not e["releasable"]]
+    return {
+        "collection_complete": True,
+        "all_entries_releasable": len(blocked_entries) == 0,
+        "missing_binding_blocks_release": len(missing_binding_entries) > 0,
+        "missing_binding_entries": [
+            {
+                "family": e["family"],
+                "operator": e["operator"],
+                "profile": e["profile"],
+                "direction": e["direction"],
+            }
+            for e in missing_binding_entries
+        ],
+        "pending_semantics_entries": [
+            {
+                "family": e["family"],
+                "operator": e["operator"],
+                "profile": e["profile"],
+                "direction": e["direction"],
+                "pending_properties": e["pending_properties"],
+            }
+            for e in pending_semantics_entries
+        ],
+        "blocked_entry_count": len(blocked_entries),
+        "releasable_entry_count": len(entries) - len(blocked_entries),
+        "total_entry_count": len(entries),
+        "entries": entries,
+    }
 
 
 def qualify(family: str) -> list[Case]:
@@ -1581,8 +2004,8 @@ def qualify(family: str) -> list[Case]:
         embedding=14,
         lm_head=14,
         logprob=49,
-        rmsnorm=110,
-        gemm=326 if audit.cases[0]["operator"] == "rlkernel.det_gemm.sm90.v1" else 324,
+        rmsnorm=122,
+        gemm=506 if audit.cases[0]["operator"] == "rlkernel.det_gemm.sm90.v1" else 504,
         activation=16,
         shared_expert=8,
         route_plan=6,
