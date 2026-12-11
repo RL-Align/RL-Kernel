@@ -12,11 +12,16 @@ from the stock command.
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Iterator
+from importlib import import_module
+from importlib.util import find_spec
+from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 
-from rl_engine.integrations.common.state import clear_active_integration
+from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
 from rl_engine.integrations.orchestrators.areal import worker_entry
 from rl_engine.integrations.orchestrators.areal.config import MODE_FIELD, READBACK_FIELD
 from rl_engine.integrations.orchestrators.areal.install import PROVIDER_STRICT_ENV
@@ -87,15 +92,55 @@ def test_split_config_argument_rejects_repeats() -> None:
         worker_entry.split_config_argument(["--rlk-config", "a.json", "--rlk-config", "b.json"])
 
 
-def test_main_installs_before_serving_and_preserves_areal_arguments(tmp_path) -> None:
+def test_main_installs_before_serving_and_preserves_areal_arguments(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy_module = "megatron.core.dist_checkpointing.strategies.torch"
+    try:
+        megatron_core = find_spec("megatron.core")
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"megatron", "megatron.core"}:
+            raise
+        megatron_core = None
+    if megatron_core is None:
+        for package in (
+            "megatron",
+            "megatron.core",
+            "megatron.core.dist_checkpointing",
+            "megatron.core.dist_checkpointing.strategies",
+        ):
+            stub = ModuleType(package)
+            stub.__path__ = []
+            monkeypatch.setitem(sys.modules, package, stub)
+        strategy = ModuleType(strategy_module)
+        strategy.__dict__["_replace_sharded_keys_with_state_dict_keys"] = Mock()
+        monkeypatch.setitem(sys.modules, strategy_module, strategy)
+    else:
+        strategy = import_module(strategy_module)
+
     config = _write_config(tmp_path, {MODE_FIELD: "observe", READBACK_FIELD: str(tmp_path)})
     served_argv: list[str] = []
     served: dict[str, str | None] = {}
 
     def runner() -> None:
         import os
-        import sys
 
+        integration = get_active_integration("megatron")
+        assert integration is not None
+        cases = integration.readback()["plan"]["cases"]
+        assert {name: case["case_id"] for name, case in cases.items()} == {
+            "attention": "P/P",
+            "ffn": "P/P",
+            "logp": "P/P",
+        }
+        assert (
+            getattr(
+                strategy._replace_sharded_keys_with_state_dict_keys,
+                "__rl_kernel_dcp_object_compatibility__",
+                False,
+            )
+            is True
+        )
         served_argv.extend(sys.argv)
         served["mode"] = os.getenv("RL_KERNEL_MODE")
         served["provider_strict"] = os.getenv(PROVIDER_STRICT_ENV)
