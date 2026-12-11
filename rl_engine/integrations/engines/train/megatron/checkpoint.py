@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Original DSV4 checkpoint importer for native MCore TP=CP=1 stages (EP1, or EP4 local experts).
+"""Original DSV4 checkpoint importer for native MCore TP=CP=1 stages (EP1/EP4/EP8 local experts).
 
 Frozen quantized bases remain FP4/FP8 plus original scales. BF16/FP32 native
 parameters (head, norms, mHC, router, compressors) retain their source dtype.
 This initial eager importer is intentionally separate from Bridge's BF16 import.
 """
 
-from pathlib import Path
+from contextlib import ExitStack
 
 import torch
-from safetensors import safe_open
 
 from rl_engine.backends.rocm.gemm.checkpoint_fp8 import CheckpointFP8Group, CheckpointFP8Linear
 from rl_engine.backends.rocm.moe.expert_training import RocmExpertTrainingBackend
@@ -95,6 +94,13 @@ class NativePackedExperts(torch.nn.Module):
 
 
 def load_native_checkpoint(model, directory):
+    from rl_engine.integrations.common.original_checkpoint import OriginalCheckpointSource
+
+    with ExitStack() as stack:
+        return _load_native_checkpoint(model, directory, OriginalCheckpointSource(directory, stack))
+
+
+def _load_native_checkpoint(model, directory, source):
     cfg = model.config
     from .native_pipeline import local_checkpoint_keys
 
@@ -103,12 +109,6 @@ def load_native_checkpoint(model, directory):
         from transformers import AutoConfig
 
         hf_config = AutoConfig.from_pretrained(directory)
-    files = list(Path(directory).glob("*.safetensors"))
-    if len(files) != 1:
-        raise ValueError(
-            "initial packed importer requires a single original-layer safetensors file"
-        )
-    source = safe_open(str(files[0]), framework="pt")
     keys = set(source.keys())
     ep_size = cfg.expert_model_parallel_size
     partition = None

@@ -30,10 +30,13 @@ jobs:
         run: |
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e '.[dev,verl-rocm]'
-          python -m pip install tensordict==0.10.0 ray pyzmq pandas pillow scipy einops
+          python -m pip install tensordict==0.10.0 ray pyzmq pandas pillow scipy einops safetensors
       - name: Check plugin contracts against official verl
         run: |
           export RLK_VERL_CHECKOUT="$GITHUB_WORKSPACE/.plugin-verl"
           export PYTHONPATH="$RLK_VERL_CHECKOUT:$GITHUB_WORKSPACE"
-          python -m pytest -q tests/integrations/common/test_verl_plugin_*.py
+          python -m pytest -q tests/integrations/common/test_verl_plugin_*.py \
+            tests/integrations/common/test_original_sharded_checkpoint.py \
+            tests/integrations/common/test_original_expert_partition.py \
+            tests/integrations/common/test_native_pipeline_partition.py
           bash -n examples/dsv4_rocm/run_grpo_plugin.sh

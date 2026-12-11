@@ -1,53 +1,20 @@
-# [DSV4][ROCm] Add verl Plugin integration
+# [DSV4][ROCm] Enable guarded M2F-1 through the native verl Plugin
 
-Base: `RL-Align/RL-Kernel:dsv4-rocm`
-Head: `Flink-ddd/RL-Kernel:dsv4-rocm-verl-plugin-local`
+Adds original sharded-checkpoint loading, EP8 ownership, actual rank/communicator
+attestation and packed-buffer phase offload to the ROCm Engine Plugin. M2F-1
+launches the pinned official verl Trainer, with strict raw FP32 parity,
+effective-update and both-engine weight-readback receipts. Other profiles stay
+blocked. ROCm implementation remains in RL-Kernel; CUDA code is unchanged.
 
-Move the DSV4 ROCm engine and rollout integration boundaries out of the community
-verl Fork into an opt-in RL-Kernel Engine Plugin. Official verl imports
-`model.external_lib`, selects the registered backend and retains its native V1
-synchronous Trainer/TrainingWorker schedule. RLK reuses the existing native
-Megatron engine, raw-score/padding logic and original ROCm operators.
+Validation: 114 focused CPU checks passed (2 Megatron-Core dependency skips);
+218 existing portable CPU checks passed (27 skipped, 4 deselected). Real pinned
+Hydra/registry, CPU Gloo and official ZMQ/SHM are covered. Package inclusion,
+format/lint and shell checks passed. GPU regression is NOT_RUN.
 
-The rollout worker retains original quantized model loading and deterministic
-operator bindings. Its extension uses the pinned official bucketed IPC sender/
-receiver, with original-dtype tensors, version/checkpoint identity, complete
-manifests, duplicate/missing tensor rejection and real parameter readback.
-Export distinguishes dense-DP replicas from PP/EP-owned names and checks actual
-rank coordinates before streaming each tensor. Version zero verifies the
-independently loaded checkpoint without overwriting it.
+AMD's historical M2F-1–3 success is owner-reported; actual source/image/optimizer
+receipts are unavailable. Candidate runtime pins are not an assertion that those
+historical binaries/configurations have been reproduced. AMD must qualify
+three effective updates and the measured window before merge acceptance.
 
-Provide installable Hydra groups, all ten exact Recipe topology snapshots, a
-launcher that reports implementation blockers, a Linux CPU contract workflow,
-and the complete Fork PR/file migration audit. The launcher refuses unsupported
-43-layer execution; it does not silently reduce model depth, precision, EP/PP/TP
-or GPU count.
-
-This PR targets **dsv4-rocm only**, does not merge to main, and does not modify
-AMD's current test branch, Recipe or original diagnostic paths. It changes no
-official verl or vLLM core files. No remote operation is required for this change.
-
-Validation: **49 new CPU tests passed**; real official Registry/Hydra contracts,
-four-process CPU/Gloo ownership transfer, upstream two-process CPU ZMQ/SHM bucket
-lifecycle, Ruff/Black/isort/Flake8, shell syntax, YAML/JSON, wheel/sdist resource
-inclusion and installed-wheel Hydra composition passed. The portable existing
-CPU CI subset reports **218 passed, 27 skipped, 4 deselected**. The full existing
-CI attempt is environment-blocked by two Triton collection errors and four
-Linux KFD test failures on macOS; these limitations are retained in the report.
-
-**GPU NOT RUN. E2E NOT RUN. All ten 43-layer M2F/M4 profiles remain BLOCKED.**
-Full sharded checkpoint import, EP8 or expert-DP2/PP4 execution, packed-buffer
-residency and actual ordered rank/communicator attestation remain unresolved.
-AMD must resolve those items and complete a 20-step GPU regression with zero
-raw-logprob bit mismatches, zero mean absolute difference, effective GRPO
-updates, complete versioned Actor/Rollout readback and HIP IPC evidence, followed
-by matched-environment throughput, timing, peak-HBM and RCCL comparison.
-
-This PR does not claim LoRA, full-parameter RL, GPU compatibility qualification,
-full-model support or performance improvements.
-
-Review material:
-
-- [Architecture, weight flow and remaining scope](dsv4-rocm-plugin.md)
-- [Complete Fork PR/file audit](dsv4-rocm-plugin-audit.md)
-- [Actual local test results](dsv4-rocm-plugin-validation.md)
+Prepared with Codex assistance; local signed-off commits are ready for human
+line-by-line review. No automatic merge.

@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check retained M2F-1 receipts; CPU checks are not independent GPU execution."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+from .m2f1 import validate_actor_placement, validate_rollout_receipts
+
+
+def validate_readbacks(receipts, policy):
+    version, manifest = policy["weight_version"], policy["manifest"]
+    validate_rollout_receipts(receipts, version)
+    ordered = {(r["engine"], r["tp_rank"]): r for r in receipts}
+    for r in receipts:
+        if r["checkpoint"] != policy["checkpoint"]:
+            raise ValueError("Rollout checkpoint identity differs from Actor")
+        if set(r["verified_original_tensors"]) != set(manifest):
+            raise ValueError("TP8/PP1 worker did not verify the complete export")
+    for name, spec in manifest.items():
+        partitions = []
+        for tp in range(8):
+            left = ordered[0, tp]["verified_original_tensors"][name]
+            right = ordered[1, tp]["verified_original_tensors"][name]
+            for key in ("shape", "dtype", "sha256", "tp_partition", "logical_sha256"):
+                if left.get(key) != right.get(key):
+                    raise ValueError(f"two Rollout engines disagree on {name}, TP{tp}")
+            if left["dtype"] != spec["dtype"]:
+                raise ValueError(f"Rollout dtype differs: {name}")
+            part = left.get("tp_partition")
+            if part is None:
+                if any(left[k] != spec[k] for k in ("shape", "dtype", "sha256")):
+                    raise ValueError(f"replicated readback differs: {name}")
+            else:
+                if (
+                    part["axis"] != 0
+                    or part["logical_shape"] != spec["shape"]
+                    or left["logical_sha256"] != spec["sha256"]
+                    or left["shape"] != [part["stop"] - part["start"], *spec["shape"][1:]]
+                ):
+                    raise ValueError(f"invalid TP readback partition: {name}")
+                partitions.append((part["start"], part["stop"]))
+        if partitions:
+            if (
+                len(partitions) != 8
+                or partitions[0][0] != 0
+                or partitions[-1][1] != spec["shape"][0]
+                or any(a >= b for a, b in partitions)
+                or any(a[1] != b[0] for a, b in zip(partitions, partitions[1:], strict=False))
+            ):
+                raise ValueError(f"TP readback does not cover original tensor: {name}")
+
+
+def verify_run(directory, *, warmup=0, measured=3):
+    root = Path(directory)
+
+    def read(name):
+        return json.loads((root / name).read_text())
+
+    launch = read("launch.json")
+    steps = launch["steps"]
+    if warmup < 0 or measured < 3 or warmup + measured > steps:
+        raise ValueError("require at least three measured updates after the requested warmup")
+    placement = read("actor-placement.json")["ranks"]
+    validate_actor_placement(placement, launch["node_ips"])
+    placements = {r["rank"]: r for r in placement}
+    metrics = [json.loads(line) for line in (root / "metrics.jsonl").read_text().splitlines()]
+    by_step = {r["step"]: r["data"] for r in metrics}
+    summaries = []
+    for version in range(steps + 1):
+        policy = read(f"policy-v{version}.json")
+        if policy["weight_version"] != version:
+            raise ValueError("stale policy manifest")
+        receipts = [
+            read(f"rollout-engine{e}-tp{t}-v{version}.json") for e in range(2) for t in range(8)
+        ]
+        validate_readbacks(receipts, policy)
+        for r in receipts:
+            actor = placements[r["engine"] * 8 + r["tp_rank"]]
+            if any(r[k] != actor[k] for k in ("runtime", "node_ip", "physical_gpu")) or any(
+                r["device"].get(k) != actor["device"].get(k)
+                for k in ("pci_bus_id", "architecture", "device_name")
+            ):
+                raise ValueError("Rollout readback placement/runtime differs from Actor")
+        if version == 0:
+            continue
+        actors = [read(f"actor-rank{rank}-v{version}.json") for rank in range(16)]
+        for rank, actor in enumerate(actors):
+            if (
+                actor["rank"] != rank
+                or actor["weight_version"] != version
+                or actor["placement"] != placements[rank]
+                or not actor["gradients_finite"]
+                or not actor["gradients_nonzero"]
+                or not actor["changed_parameters"]
+            ):
+                raise ValueError("ineffective or unverified native optimizer update")
+        parity = [p for a in actors[8:] for p in a["parity"]]
+        if (
+            any(not a["parity"] for a in actors[8:])
+            or not parity
+            or any(
+                p["compared_tokens"] <= 0
+                or p["mismatch_count"] != 0
+                or p["mean_abs_logprob_diff"] != 0
+                for p in parity
+            )
+            or not sum(p["nonzero_advantages"] for p in parity)
+        ):
+            raise ValueError("missing/nonzero raw FP32 parity or zero GRPO advantages")
+        values = by_step[version]
+        times = {k: v for k, v in values.items() if k.startswith("timing_s/")}
+        numeric = [
+            values["perf/throughput"],
+            values["perf/time_per_step"],
+            *times.values(),
+            *(r["sync_seconds"] for r in receipts),
+        ]
+        if any(not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0 for v in numeric):
+            raise ValueError("missing/invalid native performance metrics")
+        peaks = [a["peak_allocated_bytes"] for a in actors + receipts]
+        if min(peaks) <= 0:
+            raise ValueError("missing GPU peak memory")
+        summaries.append(
+            dict(
+                step=version,
+                compared_tokens=sum(p["compared_tokens"] for p in parity),
+                tokens_per_second=values["perf/throughput"] * 16,
+                step_seconds=values["perf/time_per_step"],
+                phase_seconds=times,
+                sync_max_seconds=max(r["sync_seconds"] for r in receipts),
+                peak_allocated_bytes=max(peaks),
+            )
+        )
+    selected = summaries[warmup : warmup + measured]
+    return dict(
+        status="RECEIPTS_VERIFIED",
+        effective_updates=steps,
+        mismatch_count=0,
+        mean_abs_logprob_diff=0.0,
+        warmup=warmup,
+        measured=measured,
+        steps=selected,
+        amd_historical_comparison="NOT_RUN: matched AMD run artifacts unavailable",
+        note="Receipt consistency checks; retain native logs and review on AMD hardware.",
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory")
+    parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--measured", type=int, default=3)
+    args = parser.parse_args()
+    report = verify_run(args.directory, warmup=args.warmup, measured=args.measured)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

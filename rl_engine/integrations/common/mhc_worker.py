@@ -81,6 +81,11 @@ class P1Worker:
         if not self._ready or self.version != version:
             raise RuntimeError("P1 weights unavailable or stale")
 
+    def invalidate(self):
+        """Close admission after a failed post-update or residency check."""
+        with self._lock:
+            self._ready = False
+
     @contextmanager
     def request(self, version):
         """Hold across the entire engine call, including explicit graph replay."""

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Inspect the pinned full-model profile; execution fails while its gates are blocked.
+# Inspect the pinned full-model profile; M2F-1 requires explicit runtime flags and preflight.
 set -euo pipefail
 
 : "${CHECKPOINT:?Set CHECKPOINT to the original full 43-layer checkpoint}"

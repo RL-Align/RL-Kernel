@@ -25,6 +25,7 @@ def checkpoint_identity(directory):
     if not files or not (root / "config.json").is_file():
         raise ValueError("original safetensors checkpoint and config.json are required")
     files += sorted(root.glob("*.index.json")) + [root / "config.json"]
+    files += sorted(path for path in root.glob("*token*") if path.is_file())
     records = {}
     for path in files:
         sha = hashlib.sha256()

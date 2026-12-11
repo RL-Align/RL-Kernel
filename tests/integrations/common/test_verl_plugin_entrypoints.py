@@ -9,6 +9,7 @@ import sys
 import types
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from rl_engine.integrations.orchestrators.verl.plugin_launch import (
     PROFILES,
     launch_plan,
     load_profile,
+    m2f1_arguments,
     validate_geometry,
     verify_rank_mapping,
 )
@@ -192,8 +194,106 @@ def test_logical_tokens_padding_and_trainable_coverage(plugin):
         module.validate_trainable_export(model)
 
 
+def test_m2f1_native_loss_hook_checks_rollout_before_backward(plugin, monkeypatch):
+    module, _ = plugin
+    monkeypatch.setenv("RLK_PLUGIN_M2F1", "1")
+    calls = []
+    losses = types.ModuleType("verl.workers.utils.losses")
+
+    def native_loss(config, model_output, data, **kwargs):
+        calls.append("native_loss")
+        return model_output["log_probs"].sum(), {}
+
+    losses.ppo_loss = native_loss
+    padding = types.ModuleType("verl.workers.utils.padding")
+    padding.no_padding_2_padding = lambda value, data: value
+    monkeypatch.setitem(sys.modules, losses.__name__, losses)
+    monkeypatch.setitem(sys.modules, padding.__name__, padding)
+    parent = module.DSV4ROCmEngine.__bases__[0]
+
+    def forward(self, data, loss_function, forward_only):
+        return loss_function(model_output={"log_probs": raw}, data=data, dp_group=None)
+
+    monkeypatch.setattr(parent, "forward_backward_batch", forward, raising=False)
+
+    class Data(dict):
+        def select(self, *names):
+            return Data({name: self[name] for name in names})
+
+        def to_padded_tensor(self):
+            return self
+
+    engine = module.DSV4ROCmEngine()
+    raw = torch.tensor([[-1.0, 0.0]], requires_grad=True)
+    data = Data(
+        old_log_probs=raw.detach().clone(),
+        rollout_log_probs=raw.detach().clone(),
+        response_mask=torch.ones_like(raw),
+        advantages=torch.ones_like(raw),
+    )
+    result = engine.forward_backward_batch(data, partial(native_loss, object()))
+    result[0].backward()
+    assert torch.equal(raw.grad, torch.ones_like(raw)) and calls == ["native_loss"]
+    data["rollout_log_probs"][0, 1] = -0.0
+    with pytest.raises(RuntimeError, match="bit mismatches"):
+        engine.forward_backward_batch(data, partial(native_loss, object()))
+    assert calls == ["native_loss"]
+
+
+@pytest.mark.parametrize("mode", ["updated", "unchanged", "zero_gradient"])
+def test_m2f1_effective_optimizer_receipts_and_closed_admission(
+    plugin, monkeypatch, tmp_path, mode
+):
+    import json
+
+    module, _ = plugin
+    monkeypatch.setenv("RLK_PLUGIN_M2F1", "1")
+    monkeypatch.setenv("RLK_PLUGIN_OUTPUT", str(tmp_path))
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.weight.grad = (
+        torch.zeros_like(model.weight) if mode == "zero_gradient" else torch.ones_like(model.weight)
+    )
+    model._rlk_p1 = P1Worker("verl", "training", backend="reference")
+    engine = module.DSV4ROCmEngine()
+    engine._rlk_models = [model]
+    engine._rlk_parity, engine._rlk_placement = [], {}
+    engine.rlk_weight_version = 0
+
+    def step(self):
+        if mode == "updated":
+            with torch.no_grad():
+                model.weight.add_(1.0)
+        self.rlk_weight_version += 1
+        return 1.0
+
+    monkeypatch.setattr(module.DSV4ROCmEngine.__bases__[0], "optimizer_step", step, raising=False)
+    original_tensor = torch.tensor
+
+    def cpu_flag(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return original_tensor(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", cpu_flag)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 128)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda: 256)
+    if mode == "updated":
+        assert engine.optimizer_step() == 1.0
+        record = json.loads((tmp_path / "actor-rank0-v1.json").read_text())
+        assert record["changed_parameters"] == ["weight"] and record["gradients_nonzero"]
+    else:
+        with pytest.raises(RuntimeError):
+            engine.optimizer_step()
+        assert not list(tmp_path.glob("*.json"))
+        if mode == "unchanged":
+            with pytest.raises(RuntimeError, match="unavailable"):
+                with model._rlk_p1.request(0):
+                    pass
+
+
 @pytest.mark.parametrize("name", PROFILES)
-def test_recipe_profiles_preserve_geometry_and_block_execution(name):
+def test_recipe_profiles_preserve_geometry_and_gate_execution(name):
     profile = validate_geometry(load_profile(name))
     plan = launch_plan(
         profile,
@@ -201,7 +301,10 @@ def test_recipe_profiles_preserve_geometry_and_block_execution(name):
         train="/data/train.parquet",
         validation="/data/val.parquet",
     )
-    assert plan["status"] == "BLOCKED" and plan["blockers"]
+    if name == "M2F-1":
+        assert plan["status"] == "REQUIRES_RUNTIME_PREFLIGHT" and not plan["blockers"]
+    else:
+        assert plan["status"] == "BLOCKED" and plan["blockers"]
     assert sum(profile["actor"]["layer_split"]) == 43
     verify_rank_mapping(profile["actor"]["stage_rank_map"], plan["actor"]["stage_rank_map"])
     with pytest.raises(ValueError):
@@ -244,6 +347,39 @@ def test_real_hydra_composition():
                 == profile["rollout"]["tp"]
             )
             assert config.actor_rollout_ref.model.path == "/models/original 43l"
+
+
+def test_real_m2f1_hydra_configuration_requires_runtime_values(tmp_path, monkeypatch):
+    pytest.importorskip("verl")
+    from hydra import compose, initialize_config_module
+    from omegaconf import OmegaConf
+
+    monkeypatch.setenv("RL_KERNEL_COMMIT", "a" * 40)
+    plan = launch_plan(
+        load_profile("M2F-1"), checkpoint="/model", train="/train", validation="/val"
+    )
+    command = m2f1_arguments(
+        plan,
+        node_ips=["node0", "node1"],
+        ray_address="auto",
+        output=tmp_path,
+        steps=3,
+        learning_rate=1e-4,
+        weight_decay=0.0,
+    )
+    with initialize_config_module(
+        config_module="rl_engine.integrations.orchestrators.verl.verl_config", version_base=None
+    ):
+        config = compose(config_name="dsv4_rocm_m2f1", overrides=command[7:])
+    assert config.actor_rollout_ref.actor.megatron.expert_model_parallel_size == 8
+    assert config.actor_rollout_ref.rollout.enable_sleep_mode
+    assert config.actor_rollout_ref.rollout.engine_kwargs.vllm.enable_cumem_allocator
+    assert config.actor_rollout_ref.actor.optim.lr == 1e-4
+    assert config.actor_rollout_ref.actor.optim.total_training_steps == 3
+    env = OmegaConf.to_container(config.ray_kwargs.ray_init.runtime_env.env_vars, resolve=True)
+    assert env["RLK_PLUGIN_M2F1"] == "1"
+    assert env["VERL_FILE_LOGGER_PATH"] == str(tmp_path / "metrics.jsonl")
+    assert env["RL_KERNEL_COMMIT"] == "a" * 40
 
 
 def test_worker_extension_import_version_and_failed_update(monkeypatch):

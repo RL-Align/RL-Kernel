@@ -18,12 +18,12 @@ and is independent of N (a tile covers 32 output columns), so sliced results equ
 corresponding columns of the TP1 result bit for bit.
 """
 
-import json
-import os
 from contextlib import ExitStack
 from dataclasses import dataclass
 
 import torch
+
+from rl_engine.integrations.common.original_checkpoint import OriginalCheckpointSource
 
 NUM_EXPERTS = 256
 _STATE = {"calls": 0, "fallbacks": 0}
@@ -47,40 +47,8 @@ def expert_key(layer_index, expert, name):
     return f"layers.{layer_index}.ffn.experts.{expert}.{name}"
 
 
-class SafetensorsSource:
-    """Row-sliced reads of one-byte original expert tensors from a checkpoint dir."""
-
-    def __init__(self, model_path, stack):
-        from safetensors import safe_open
-
-        self._safe_open = safe_open
-        self._stack = stack
-        self._root = model_path
-        index = os.path.join(model_path, "model.safetensors.index.json")
-        if os.path.exists(index):
-            with open(index) as handle:
-                self._files = json.load(handle)["weight_map"]
-        else:
-            self._files = None
-        self._handles = {}
-
-    def _handle(self, name):
-        fname = "model.safetensors" if self._files is None else self._files[name]
-        if fname not in self._handles:
-            path = os.path.join(self._root, fname)
-            self._handles[fname] = self._stack.enter_context(
-                self._safe_open(path, framework="pt", device="cpu")
-            )
-        return self._handles[fname]
-
-    def shape(self, name):
-        return tuple(self._handle(name).get_slice(name).get_shape())
-
-    def rows(self, name, start, stop):
-        value = self._handle(name).get_slice(name)[start:stop]
-        if value.element_size() != 1:
-            raise ValueError(f"original one-byte expert code/scale required: {name}")
-        return value.view(torch.uint8)
+# Compatibility name for the shared original checkpoint reader.
+SafetensorsSource = OriginalCheckpointSource
 
 
 @dataclass
@@ -188,8 +156,16 @@ def bind_tp_exact_routed_experts(ffn, model_path, layer_index):
     backend._rlk_tp_experts = slices
     print(
         "RLK_ROLLOUT_TP_EXACT_ROUTED_EXPERTS_BOUND",
-        "layer", layer_index, "rank", rank, "tp", size,
-        "gate_up", tuple(slices.gate_up_codes.shape), "down", tuple(slices.down_codes.shape),
+        "layer",
+        layer_index,
+        "rank",
+        rank,
+        "tp",
+        size,
+        "gate_up",
+        tuple(slices.gate_up_codes.shape),
+        "down",
+        tuple(slices.down_codes.shape),
         flush=True,
     )
     return slices
@@ -202,8 +178,9 @@ def expert_offsets(experts, num_experts=NUM_EXPERTS):
 
 def tp_exact_unfused_apply(backend, output, hidden_states, routing_data, activation, mod):
     """Replacement body for ``UnfusedOAITritonExperts.apply`` at TP>1 (no vLLM matmuls)."""
-    from rl_engine.backends.rocm.moe.packed_w4a16 import packed_w4a16
     from vllm.model_executor.layers.fused_moe.utils import swiglu_limit_func
+
+    from rl_engine.backends.rocm.moe.packed_w4a16 import packed_w4a16
 
     from .routed_combine import fixed_combine_rows
     from .tp_exact import gather_last_dim, tp_info
@@ -249,15 +226,28 @@ def tp_exact_unfused_apply(backend, output, hidden_states, routing_data, activat
             # Warm-up/dummy batches with -1 slots: same per-slice pipeline, FP32 index_add_
             # over valid rows restricted to the local column slice (no cross-rank reduction).
             _STATE["fallbacks"] += 1
-            print("RLK_ROLLOUT_TP_ROUTED_COMBINE_FALLBACK", _STATE["calls"], "M", M,
-                  "invalid", int((~valid).sum()), flush=True)
+            print(
+                "RLK_ROLLOUT_TP_ROUTED_COMBINE_FALLBACK",
+                _STATE["calls"],
+                "M",
+                M,
+                "invalid",
+                int((~valid).sum()),
+                flush=True,
+            )
             acc = torch.zeros((M, width), dtype=torch.float32, device=down.device)
             acc.index_add_(0, tokens[valid], down[valid].to(torch.float32))
             local.copy_(acc.to(torch.bfloat16))
         full = gather_last_dim(local)
     output.view(M, K).copy_(full)
     if not _STATE.get("executed"):
-        print("RLK_ROLLOUT_TP_EXACT_ROUTED_EXPERTS_EXECUTED", run_id, "tp", size,
-              tuple(x.shape), flush=True)
+        print(
+            "RLK_ROLLOUT_TP_EXACT_ROUTED_EXPERTS_EXECUTED",
+            run_id,
+            "tp",
+            size,
+            tuple(x.shape),
+            flush=True,
+        )
         _STATE["executed"] = True
     return output

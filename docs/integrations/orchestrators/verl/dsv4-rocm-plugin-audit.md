@@ -1,5 +1,8 @@
 # DSV4 ROCm Plugin migration audit
 
+> Historical #1037 scaffolding snapshot at `0ab84e1`. For the M2F-1 follow-up,
+> see [the current integration guide](dsv4-rocm-plugin.md); GPU regression remains NOT_RUN.
+
 Audit snapshot: 2026-12-09. RL-Kernel base `7c307333`, development branch
 `dsv4-rocm-verl-plugin-local`. The initial worktree was clean. No branch switch,
 merge, cherry-pick, remote write, push or PR creation is part of this change.

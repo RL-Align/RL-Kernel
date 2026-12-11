@@ -96,6 +96,13 @@ def validate_optimizer_coverage(models, optimizer):
 class DSV4ROCmEngine(RLKNativeMegatronEngine):
     """Native verl schedule and loss, with RLK operator and weight boundaries."""
 
+    def _build_megatron_module(self):
+        from .m2f1 import attest_actor, enabled
+
+        if enabled():
+            self._rlk_placement = attest_actor()
+        return super()._build_megatron_module()
+
     def initialize(self):
         from .actor_bindings import bind_actor_operators
         from .weight_protocol import checkpoint_identity
@@ -113,6 +120,22 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         validate_optimizer_coverage(self._rlk_models, optimizer)
         return optimizer
 
+    def to(self, device, model=True, optimizer=True, grad=True):
+        from .residency import clear_qnorm_activations, move_model_buffers
+
+        models = getattr(self, "_rlk_models", ())
+        if model and device == "cpu" and models:
+            from rl_engine.backends.rocm.gemm.det_gemm import release_cached_weight_transposes
+
+            torch.cuda.synchronize()
+            clear_qnorm_activations(models)
+            release_cached_weight_transposes(p for m in models for p in m.parameters())
+            self._rlk_residency = move_model_buffers(models, "cpu")
+        result = super().to(device, model=model, optimizer=optimizer, grad=grad)
+        if model and device != "cpu" and models:
+            self._rlk_residency = move_model_buffers(models, torch.device(device))
+        return result
+
     def forward_step(self, batch_iter, model, logits_processor_func, postprocess_micro_batch_func):
         from verl.utils import tensordict_utils as tu
 
@@ -129,6 +152,89 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
         return super().forward_step(
             iter((batch,)), model, logits_processor_func, postprocess_micro_batch_func
         )
+
+    def forward_backward_batch(self, data, loss_function=None, forward_only=False):
+        from .m2f1 import enabled, strict_response_parity
+
+        if not enabled() or forward_only:
+            return super().forward_backward_batch(data, loss_function, forward_only)
+        from verl.workers.utils.losses import ppo_loss
+        from verl.workers.utils.padding import no_padding_2_padding
+
+        if getattr(loss_function, "func", None) is not ppo_loss:
+            raise ValueError("M2F-1 requires the native verl PPO/GRPO loss")
+        self._rlk_parity = []
+
+        def checked_loss(model_output, data, **kwargs):
+            raw = no_padding_2_padding(model_output["log_probs"], data)
+            fields = data.select(
+                "old_log_probs", "rollout_log_probs", "response_mask"
+            ).to_padded_tensor()
+            record = strict_response_parity(
+                raw, fields["rollout_log_probs"], fields["response_mask"]
+            )
+            strict_response_parity(raw, fields["old_log_probs"], fields["response_mask"])
+            advantages = data.select("advantages").to_padded_tensor()["advantages"]
+            if not torch.isfinite(advantages).all():
+                raise RuntimeError("nonfinite GRPO advantages")
+            record["nonzero_advantages"] = int(torch.count_nonzero(advantages))
+            self._rlk_parity.append(record)
+            result = loss_function(model_output=model_output, data=data, **kwargs)
+            if not torch.isfinite(result[0]).all():
+                raise RuntimeError("nonfinite native GRPO loss")
+            return result
+
+        return super().forward_backward_batch(data, checked_loss, False)
+
+    def optimizer_step(self):
+        from .m2f1 import enabled, write_receipt
+
+        if not enabled():
+            return super().optimizer_step()
+        import time
+        import torch.distributed as dist
+        from .weight_protocol import digest
+
+        parameters = {
+            n: p for m in self._rlk_models for n, p in m.named_parameters() if p.requires_grad
+        }
+        gradients = [
+            getattr(p, "main_grad", None) if getattr(p, "main_grad", None) is not None else p.grad
+            for p in parameters.values()
+        ]
+        gradients = [g for g in gradients if g is not None]
+        valid = bool(gradients) and all(bool(torch.isfinite(g).all()) for g in gradients)
+        valid = valid and any(bool(torch.count_nonzero(g)) for g in gradients)
+        flag = torch.tensor(int(valid), device="cuda", dtype=torch.int32)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        if not flag.item():
+            raise RuntimeError("M2F-1 requires nonzero finite gradients on every Actor stage")
+        before = {name: digest(p) for name, p in parameters.items()}
+        started = time.perf_counter()
+        result = super().optimizer_step()
+        changed = [name for name, p in parameters.items() if digest(p) != before[name]]
+        flag.fill_(int(bool(changed)))
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        if not flag.item():
+            for model in self._rlk_models:
+                model._rlk_p1.invalidate()
+            raise RuntimeError("M2F-1 optimizer did not change trainable state on every stage")
+        write_receipt(
+            f"actor-rank{dist.get_rank()}-v{self.rlk_weight_version}.json",
+            dict(
+                weight_version=self.rlk_weight_version,
+                rank=dist.get_rank(),
+                gradients_finite=True,
+                gradients_nonzero=True,
+                changed_parameters=changed,
+                parity=self._rlk_parity,
+                optimizer_seconds=time.perf_counter() - started,
+                peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+                placement=self._rlk_placement,
+            ),
+        )
+        return result
 
     def _lm_head_logits_processor(self, logits, label, temperature, **kwargs):
         if not torch.all((temperature == 1) | (temperature == 0)):
@@ -158,14 +264,16 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
 
         # The official naive sync path calls export after automatic CPU offload.
         # Match its native exporter: NCCL broadcasts and HIP IPC need GPU storage.
-        self.to("cuda", model=True, optimizer=False, grad=False)
+        # Sync needs exported state, not the frozen packed bases. Rollout weights
+        # have already resumed; restoring all Actor buffers here defeats phase reuse.
+        super().to("cuda", model=True, optimizer=False, grad=False)
         model = self._rlk_models[0]
         validate_trainable_export(model)
         state = {}
         for name, value in export_native_checkpoint_parameters(model):
             if name in state:
                 raise ValueError(f"duplicate original export name: {name}")
-            state[name] = value
+            state[name] = value.to("cuda")
         tensors, manifest = distributed_export(
             state,
             pp=mpu.get_pipeline_model_parallel_rank(),
@@ -177,6 +285,17 @@ class DSV4ROCmEngine(RLKNativeMegatronEngine):
             ep_size=mpu.get_expert_model_parallel_world_size(),
             version=self.rlk_weight_version,
         )
+        from .m2f1 import enabled, write_receipt
+
+        if enabled() and torch.distributed.get_rank() == 0:
+            write_receipt(
+                f"policy-v{self.rlk_weight_version}.json",
+                dict(
+                    weight_version=self.rlk_weight_version,
+                    manifest=manifest,
+                    checkpoint=self._rlk_checkpoint_identity,
+                ),
+            )
         return (
             weight_stream(
                 tensors,

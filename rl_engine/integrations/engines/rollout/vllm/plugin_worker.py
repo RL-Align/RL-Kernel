@@ -32,11 +32,27 @@ class DSV4ROCmWorker(Worker):
         os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
         with native_w4a16_loading(), original_hash_table_loading():
             super().load_model(**kwargs)
+        # Persistent communication arenas must not enter the sleepable pool.
+        from .tp_exact import prepare_tp_collective
+
+        prepare_tp_collective(self.vllm_config)
+        if not self.vllm_config.model_config.enable_cumem_allocator:
+            raise ValueError("DSV4 Plugin hybrid rollout requires the native sleep allocator")
+        # The native loader already owns its weight-pool scope. Cover only RLK
+        # allocations made after it returns, including original projection copies.
+        allocated = torch.cuda.memory_allocated()
+        with self._maybe_get_memory_pool_context(tag="weights"):
+            self._rlk_bind_model()
+        torch.cuda.synchronize()
+        self.model_runner.model_memory_usage += torch.cuda.memory_allocated() - allocated
+
+    def _rlk_bind_model(self):
         from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 
         from rl_engine.backends.rocm.attention.compressor_schedule import (
             pin_c128_compressor_schedule,
         )
+        from rl_engine.integrations.orchestrators.verl.m2f1 import enabled, rollout_identity
         from rl_engine.integrations.orchestrators.verl.mhc import bind_mhc_worker
         from rl_engine.integrations.orchestrators.verl.weight_protocol import checkpoint_identity
 
@@ -55,6 +71,8 @@ class DSV4ROCmWorker(Worker):
         from .router_projection import bind_rollout_router_projection
         from .shared_down import bind_shared_down
 
+        if enabled():
+            self._rlk_placement = rollout_identity(self)
         wrapper = self.model_runner.get_model()
         model = wrapper.model
         self._rlk_checkpoint_identity = checkpoint_identity(self.model_config.model)
@@ -75,15 +93,9 @@ class DSV4ROCmWorker(Worker):
         if tp_exact:
             from .routed_experts_tp import bind_tp_exact_routed_experts
             from .shared_expert_tp import bind_tp_exact_shared_expert
-            from .tp_exact import (
-                assert_eager,
-                bind_exact_embedding,
-                bind_exact_moe_runner,
-                prepare_tp_collective,
-            )
+            from .tp_exact import assert_eager, bind_exact_embedding, bind_exact_moe_runner
 
             assert_eager(self.vllm_config)
-            prepare_tp_collective(self.vllm_config)
             if get_pp_group().is_first_rank:
                 bind_exact_embedding(model.embed_tokens)
         for index in range(model.start_layer, model.end_layer):
@@ -130,8 +142,11 @@ class DSV4ROCmWorker(Worker):
 
 class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
     def update_weights_from_ipc(self, peft_config=None, base_sync_done=False, use_shm=False):
+        import time
+
         from rl_engine.integrations.orchestrators.verl.weight_protocol import WeightTransaction
 
+        started = time.perf_counter()
         if peft_config:
             raise ValueError("native packed DSV4 does not use LoRA synchronization")
         worker = self._rlk_worker
@@ -163,6 +178,21 @@ class DSV4ROCmWorkerExtension(vLLMColocateWorkerExtension):
             weight_changed=any(item["changed"] for item in transaction.checked.values()),
             verified_original_tensors=transaction.checked,
         )
+        from rl_engine.integrations.orchestrators.verl.m2f1 import enabled, write_receipt
+
+        if enabled():
+            self._rlk_last_readback.update(self._rlk_placement)
+            self._rlk_last_readback.update(
+                sync_seconds=time.perf_counter() - started,
+                peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+            )
+            # Persist only descriptors. CPU snapshots/IPC views are never retained.
+            identity = self._rlk_placement
+            write_receipt(
+                f"rollout-engine{identity['engine']}-tp{identity['tp_rank']}-v{version}.json",
+                self._rlk_last_readback,
+            )
         return self._rlk_last_readback
 
     def rlk_weight_readback(self):

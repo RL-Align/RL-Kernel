@@ -1,5 +1,27 @@
 # DSV4 ROCm Plugin local validation
 
+> Historical #1037 scaffolding snapshot at `0ab84e1`. For the M2F-1 follow-up,
+> see [the current integration guide](dsv4-rocm-plugin.md); GPU regression remains NOT_RUN.
+
+## M2F-1 follow-up validation (2026-12-11)
+
+- Focused Plugin/shard/placement/residency suite: **114 passed, 2 skipped**.
+  Skips require unavailable Megatron-Core; registry/Hydra use the real pinned
+  official verl source. Native GPU engine services are explicit CPU doubles.
+- Existing portable ROCm CPU workflow subset: **218 passed, 27 skipped,
+  4 deselected**. Full Linux workflow is not runnable on this macOS host:
+  Triton and Linux KFD headers are unavailable. Existing exclusions are unchanged.
+- Actual CPU/Gloo and upstream ZMQ/SHM tests pass with local sockets permitted.
+  The sandbox denies socket binds; the successful run used normal host socket
+  access. The documented macOS SHM naming adapter remains in the CPU test only.
+- Wheel/sdist builds include the shared and M2F-1 Hydra configurations and new
+  reader/report modules. Black/isort/Ruff and shell syntax checks pass.
+- AMD GPU/native 43-layer import, HIP IPC, hybrid capacity, three effective GRPO
+  updates and measured performance: **NOT_RUN**. Historical AMD run artifacts
+  are unavailable; their reported success is not Plugin evidence.
+
+## Original scaffolding snapshot
+
 Date: 2026-12-09 (Asia/Shanghai). Base: `7c307333`.
 Environment: macOS arm64, CPython 3.13.12, CPU torch 2.15.0,
 tensordict 0.10.0, Hydra 1.3.8. This is not the AMD runtime image.

@@ -2,7 +2,9 @@
 """Original block-FP8 wo_a on the actual gfx942 vLLM attention instance."""
 
 import types
-from pathlib import Path
+from contextlib import ExitStack
+
+from rl_engine.integrations.common.original_checkpoint import OriginalCheckpointSource
 
 # N tile of the fixed actor CK kernel (shared_down_fp8.KERNEL: 256x16x64x256 = block/M/N/K).
 _CK_N_TILE = 64
@@ -10,7 +12,7 @@ _CK_K_TILE = 256
 
 
 def wo_b_row_partition(hidden, columns, tp, rank):
-    """Original wo_b rows/scale rows owned by `rank` at TP>1 (full K), fail closed on misalignment."""
+    """Original wo_b rows/scales owned by `rank` at TP>1; reject misalignment."""
     if tp < 1 or not 0 <= rank < tp or hidden % tp:
         raise ValueError("wo_b rows must split evenly across TP")
     rows = hidden // tp
@@ -25,7 +27,6 @@ def wo_b_row_partition(hidden, columns, tp, rank):
 def bind_original_input_projection(attention, checkpoint_file, layer):
     """Pin replicated fused wq_a|wkv to the actor's two CheckpointFP8Linear GEMMs."""
     import torch
-    from safetensors import safe_open
 
     from rl_engine.backends.rocm.gemm.checkpoint_fp8 import CheckpointFP8Linear
 
@@ -37,7 +38,8 @@ def bind_original_input_projection(attention, checkpoint_file, layer):
         )
     device = fused.device
     projections = []
-    with safe_open(str(checkpoint_file), framework="pt", device="cpu") as source:
+    with ExitStack() as stack:
+        source = OriginalCheckpointSource(checkpoint_file, stack)
         for key in ("wq_a", "wkv"):
             prefix = f"layers.{layer}.attn.{key}"
             projections.append(
@@ -48,9 +50,7 @@ def bind_original_input_projection(attention, checkpoint_file, layer):
             )
     widths = [p.codes.shape[0] for p in projections]
     if widths != list(expected) or any(p.codes.shape[1] != fused.shape[1] for p in projections):
-        raise ValueError(
-            f"original wq_a/wkv {widths}xK differ from fused {tuple(fused.shape)}"
-        )
+        raise ValueError(f"original wq_a/wkv {widths}xK differ from fused {tuple(fused.shape)}")
     attention._rlk_wq_a, attention._rlk_wkv = projections
 
     def project(self, hidden_states):
@@ -74,16 +74,12 @@ def bind_original_input_projection(attention, checkpoint_file, layer):
 
 
 def bind_original_group_projection(attention, checkpoint, layer, observer=None):
-    from safetensors import safe_open
     from vllm.distributed import (
         get_tensor_model_parallel_rank,
         get_tensor_model_parallel_world_size,
     )
 
-    from rl_engine.backends.rocm.gemm.checkpoint_fp8 import (
-        CheckpointFP8Group,
-        CheckpointFP8Linear,
-    )
+    from rl_engine.backends.rocm.gemm.checkpoint_fp8 import CheckpointFP8Group, CheckpointFP8Linear
 
     tp = get_tensor_model_parallel_world_size()
     rank = get_tensor_model_parallel_rank()
@@ -95,12 +91,10 @@ def bind_original_group_projection(attention, checkpoint, layer, observer=None):
         raise ValueError("original gfx942 wo_b binding requires a bias-free projection")
     if attention._wo_a_fp8_weight is not None:
         raise ValueError("gfx942 wo_a binding expects inverse RoPE already settled in forward_mqa")
-    paths = list(Path(checkpoint).glob("*.safetensors"))
-    if len(paths) != 1:
-        raise ValueError("original wo_a importer requires one extracted checkpoint file")
-    bind_original_input_projection(attention, paths[0], layer)
+    bind_original_input_projection(attention, checkpoint, layer)
     device = attention.wo_a.weight.device
-    with safe_open(str(paths[0]), framework="pt", device="cpu") as source:
+    with ExitStack() as stack:
+        source = OriginalCheckpointSource(checkpoint, stack)
         prefix = f"layers.{layer}.attn.wo_a"
         weight_source = source.get_slice(prefix + ".weight")
         scale_source = source.get_slice(prefix + ".scale")

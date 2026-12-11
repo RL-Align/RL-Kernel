@@ -1,5 +1,5 @@
 {
-  "status": "CPU_CONTRACTS_ONLY_GPU_NOT_RUN",
+  "status": "M2F1_EXECUTABLE_CANDIDATE_GPU_NOT_RUN",
   "rl_kernel_base": "7c307333",
   "recipes": "0df41386b75f17aee03824c57e6aa7e98a25855a",
   "official_verl": {
@@ -28,6 +28,8 @@
     "repository": "deepseek-ai/DeepSeek-V4-Flash",
     "revision": "60d8d70770c6776ff598c94bb586a859a38244f1",
     "original_layers": 43,
-    "format": "Original packed FP4/FP8 safetensors plus original scales; full sharded import remains BLOCKED"
-  }
+    "format": "Original indexed FP4/FP8 safetensors shards plus original scales; shared Actor/Rollout reader"
+  },
+  "plugin_runtime_scope": "M2F-1 only; exact source/runtime/physical placement and per-step evidence gates; GPU NOT_RUN",
+  "amd_historical_provenance": "M2F-1 through M2F-3 success reported by project owner; actual run source/image/configuration receipts unavailable"
 }
