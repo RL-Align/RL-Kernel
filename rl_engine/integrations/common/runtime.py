@@ -12,7 +12,8 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from typing import Any
 
 import torch
@@ -38,6 +39,16 @@ class OperatorReadback:
         return payload
 
 
+def _resolve_readback_dir(value: str | None) -> str | None:
+    if value is not None:
+        return value.strip() or None
+    return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+
+
+def _readback_disabled(value: str | None) -> bool:
+    return value is not None and not value.strip()
+
+
 class FrameworkOperatorIntegration:
     """Route framework calls without importing or modifying framework packages."""
 
@@ -48,10 +59,13 @@ class FrameworkOperatorIntegration:
         target: str,
         plan: IntegrationPlan,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
+        readback_dir: str | None = None,
     ) -> None:
         self.framework = framework
         self.target = target
         self.plan = plan
+        self._readback_disabled = _readback_disabled(readback_dir)
+        self._readback_dir = _resolve_readback_dir(readback_dir)
         self._rl_kernel_operators = dict(rl_kernel_operators)
         self._counts: Counter[str] = Counter()
         self._profile_counts: Counter[str] = Counter()
@@ -60,9 +74,12 @@ class FrameworkOperatorIntegration:
         self._fallbacks: list[dict[str, str]] = []
         self._reported_routes: set[str] = set()
         self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
-        self._lock = Lock()
-        if os.getenv("RL_KERNEL_READBACK_DIR", "").strip():
+        self._lock = RLock()
+        self._atexit_registered = False
+        self._readback_released = False
+        if self._readback_dir:
             atexit.register(self._persist_readback)
+            self._atexit_registered = True
 
     def install_operator(self, module: str, operator: Callable[..., Any]) -> None:
         normalized = module.strip().lower()
@@ -184,7 +201,6 @@ class FrameworkOperatorIntegration:
         actual_backend = _actual_backend(provenance) or backend_id
         fallback = _contains_fallback(provenance)
         should_report = False
-        route_changed = False
         route_fingerprint = (
             implementation.value,
             backend_id,
@@ -209,11 +225,10 @@ class FrameworkOperatorIntegration:
             if normalized not in self._reported_routes:
                 self._reported_routes.add(normalized)
                 should_report = _route_report_enabled()
-            if self._persisted_route_fingerprints.get(normalized) != route_fingerprint:
+            route_changed = self._persisted_route_fingerprints.get(normalized) != route_fingerprint
+        if route_changed and self._persist_readback():
+            with self._lock:
                 self._persisted_route_fingerprints[normalized] = route_fingerprint
-                route_changed = True
-        if route_changed:
-            self._persist_readback()
         if should_report:
             print(
                 "[RL-Kernel][route] "
@@ -281,19 +296,72 @@ class FrameworkOperatorIntegration:
                 + "; ".join(failures)
             )
 
-    def _persist_readback(self) -> None:
-        directory = os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
-        if not directory:
-            return
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(self.readback(), indent=2, sort_keys=True),
-            encoding="utf-8",
+    def matches_readback(self, readback_dir: str | None) -> bool:
+        """Whether this integration persists to the directory ``readback_dir`` requests."""
+
+        return (self._effective_readback_dir(), self._readback_disabled) == (
+            _resolve_readback_dir(readback_dir),
+            _readback_disabled(readback_dir),
         )
-        temporary.replace(path)
+
+    def release_readback(self) -> None:
+        """Drop the exit hook so a discarded integration never writes its readback at exit.
+
+        The release is permanent: a released integration must not register a new
+        exit hook or write a file later, even once the environment names a directory.
+        """
+
+        with self._lock:
+            self._readback_released = True
+            if self._atexit_registered:
+                atexit.unregister(self._persist_readback)
+                self._atexit_registered = False
+
+    def _effective_readback_dir(self) -> str | None:
+        if self._readback_disabled:
+            return None
+        if self._readback_dir is not None:
+            return self._readback_dir
+        return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+
+    def _persist_readback(self) -> bool:
+        """Persist the readback file; return ``False`` when no directory is configured."""
+
+        directory = self._effective_readback_dir()
+        if not directory:
+            return False
+        # The lock is reentrant so ``readback`` can take it here.  Holding it
+        # across the whole write serializes this method with
+        # ``release_readback``: a released integration never writes a file, and
+        # two callers never share one temporary path.
+        with self._lock:
+            if self._readback_released:
+                return False
+            if not self._atexit_registered:
+                atexit.register(self._persist_readback)
+                self._atexit_registered = True
+            payload = json.dumps(self.readback(), indent=2, sort_keys=True)
+            target = Path(directory)
+            target.mkdir(parents=True, exist_ok=True)
+            path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
+            temporary: Path | None = None
+            try:
+                with NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=target,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(payload)
+                temporary.replace(path)
+            except BaseException:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+                raise
+            return True
 
 
 def _contains_triton(value: Any) -> bool:
