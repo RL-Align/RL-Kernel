@@ -17,9 +17,9 @@ from rl_engine.reference.norm.rms_norm import NativeRMSNormOp
 try:
     from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
+    # Mirrors the registry selector: dW is a Python row fold, not a kernel.
     _HAS_CUDA_RMSNORM = _EXT_AVAILABLE and all(
-        hasattr(_C, name)
-        for name in ("rmsnorm_forward", "rmsnorm_backward_dx", "rmsnorm_backward_dw")
+        hasattr(_C, name) for name in ("rmsnorm_forward", "rmsnorm_backward_dx")
     )
 except ImportError:  # pragma: no cover - import can fail when the extension is not built.
     _HAS_CUDA_RMSNORM = False
@@ -259,7 +259,7 @@ def test_registry_dispatches_rms_norm():
         else:
             assert isinstance(op, NativeRMSNormOp)
             assert hasattr(op, "forward") and hasattr(op, "forward_fp32")
-    elif torch.cuda.is_available() and _HAS_CUDA_RMSNORM:
+    elif device_ctx.device_type == "cuda" and not device_ctx.is_rocm and _HAS_CUDA_RMSNORM:
         assert isinstance(op, RMSNormCudaOp)
         assert hasattr(op, "forward")
     elif _ascend_rmsnorm_available():
