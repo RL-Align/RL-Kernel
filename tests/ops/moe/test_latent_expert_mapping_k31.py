@@ -1,0 +1,594 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""CPU dispatch contracts and full-width Hopper WS1 forward/backward gates."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import asdict
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+from torch import Tensor
+
+from rl_engine.backends.cuda.moe import latent_expert_mapping as cuda
+from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.contracts.operators.latent_moe import (
+    DENSE_INTERMEDIATE_SIZE,
+    EP_SIZES,
+    HIDDEN_SIZE,
+    LATENT_SIZE,
+    MAX_GLOBAL_TOKEN_ID,
+    NUM_EXPERTS,
+    RMS_NORM_EPS,
+    SHARED_INTERMEDIATE_SIZE,
+    K31ExpertOwnershipMap,
+    K31LatentMoEContract,
+    LatentMoEContractError,
+)
+from rl_engine.ops import activation
+from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+from rl_engine.ops.moe.latent_expert_mapping import (
+    K31ExpertDispatchMap,
+    build_k31_expert_dispatch_map,
+    k31_dense_mlp,
+    k31_latent_down_proj,
+    k31_latent_moe_add,
+    k31_latent_moe_provenance,
+    k31_latent_norm_up_proj,
+    k31_layer_weight_map,
+    k31_shared_experts_mlp,
+    regroup_k31_ep_received_rows,
+    validate_k31_ep_token_ranges,
+)
+from rl_engine.reference.moe.latent_expert_mapping import (
+    reference_dense_mlp,
+    reference_dispatch_map,
+    reference_gather_latent,
+    reference_latent_down_proj,
+    reference_latent_norm_up_proj,
+    reference_math,
+    reference_rmsnorm,
+    reference_scatter_to_slots,
+    reference_shared_experts_mlp,
+    reference_situ_glu,
+)
+
+_SM90 = (
+    torch.version.hip is None
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (9, 0)
+)
+pytestmark = pytest.mark.ws1
+hopper = pytest.mark.skipif(not _SM90, reason="requires NVIDIA Hopper SM90")
+OPERATORS = {
+    "dense": (k31_dense_mlp, reference_dense_mlp),
+    "down": (k31_latent_down_proj, reference_latent_down_proj),
+    "norm_up": (k31_latent_norm_up_proj, reference_latent_norm_up_proj),
+    "shared": (k31_shared_experts_mlp, reference_shared_experts_mlp),
+}
+
+
+@pytest.fixture(params=["cpu", pytest.param("cuda", marks=[hopper, pytest.mark.cuda_only])])
+def device(request):
+    return request.param
+
+
+def _bits(actual: Tensor, expected: Tensor) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    integer = {torch.bfloat16: torch.int16, torch.float32: torch.int32}.get(actual.dtype)
+    if integer is not None:
+        actual = actual.contiguous().view(integer)
+        expected = expected.contiguous().view(integer)
+    mismatch = (actual != expected).count_nonzero().item()
+    assert mismatch == 0, f"{mismatch} raw values differ"
+
+
+def _check_map(actual: K31ExpertDispatchMap, expected: dict[str, Tensor]) -> None:
+    for field, expected_tensor in expected.items():
+        _bits(getattr(actual, field), expected_tensor)
+
+
+def test_config_and_all_layer_weight_keys():
+    text = asdict(K31LatentMoEContract())
+    raw_config = {"text_config": text}
+    assert K31LatentMoEContract.from_config(raw_config) == K31LatentMoEContract()
+    assert K31LatentMoEContract.from_text_config(SimpleNamespace(**text)) == K31LatentMoEContract()
+    dense = k31_layer_weight_map(0, raw_config)
+    prefix = "language_model.model.layers.0.mlp."
+    assert dense.dense is not None
+    assert asdict(dense.dense) == {
+        f"{name}_proj": f"{prefix}{name}_proj.weight" for name in ("gate", "up", "down")
+    }
+    assert not dense.experts and dense.routed_expert_norm is None and dense.router_weight is None
+    assert dense.shared_experts is None
+
+    for layer in range(1, 93):
+        moe = k31_layer_weight_map(layer, SimpleNamespace(**text))
+        prefix = f"language_model.model.layers.{layer}.block_sparse_moe."
+        assert moe.layer_idx == layer and moe.dense is None
+        assert moe.router_weight == prefix + "gate.weight"
+        assert moe.router_bias == prefix + "gate.e_score_correction_bias"
+        assert moe.routed_expert_down_proj == prefix + "routed_expert_down_proj.weight"
+        assert moe.routed_expert_norm == prefix + "routed_expert_norm.weight"
+        assert moe.routed_expert_up_proj == prefix + "routed_expert_up_proj.weight"
+        assert moe.shared_experts is not None
+        assert asdict(moe.shared_experts) == {
+            f"{p}_proj": f"{prefix}shared_experts.{p}_proj.weight" for p in ("gate", "up", "down")
+        }
+        assert len(moe.experts) == NUM_EXPERTS
+        for expert, mapping in enumerate(moe.experts):
+            for projection in ("w1", "w3", "w2"):
+                entry = getattr(mapping, projection)
+                base = f"{prefix}experts.{expert}.{projection}."
+                assert entry.weight_packed == base + "weight_packed"
+                assert entry.weight_scale == base + "weight_scale"
+
+    with pytest.raises(LatentMoEContractError, match="latent_moe_use_norm"):
+        k31_layer_weight_map(1, dict(text, latent_moe_use_norm=False))
+    with pytest.raises(LatentMoEContractError, match="layer_idx"):
+        k31_layer_weight_map(93, raw_config)
+    with pytest.raises(LatentMoEContractError, match="first_k_dense_replace"):
+        k31_layer_weight_map(0, dict(text, first_k_dense_replace=2))
+    with pytest.raises(LatentMoEContractError, match="missing"):
+        K31LatentMoEContract.from_text_config({})
+    assert k31_layer_weight_map(3, dict(text, num_hidden_layers=4)).layer_idx == 3
+    with pytest.raises(LatentMoEContractError, match="layer_idx"):
+        k31_layer_weight_map(4, dict(text, num_hidden_layers=4))
+
+
+@pytest.mark.parametrize("ep_size", EP_SIZES)
+def test_expert_ownership(ep_size):
+    maps = [K31ExpertOwnershipMap(ep_size, rank, 92) for rank in range(ep_size)]
+    assert [expert for owner in maps for expert in owner.experts] == list(range(NUM_EXPERTS))
+    for owner in maps:
+        assert {owner.owner(expert) for expert in owner.experts} == {owner.ep_rank}
+        with pytest.raises(LatentMoEContractError, match="routed expert"):
+            owner.owner(NUM_EXPERTS)
+
+
+def test_layer_and_shape_rejections():
+    invalid = torch.empty(0)
+    for op, args in (
+        (k31_latent_down_proj, (invalid, invalid)),
+        (k31_latent_norm_up_proj, (invalid, invalid, invalid)),
+        (k31_shared_experts_mlp, (invalid,) * 4),
+        (k31_latent_moe_add, (invalid, invalid)),
+        (build_k31_expert_dispatch_map, (invalid, invalid)),
+        (regroup_k31_ep_received_rows, (invalid, invalid)),
+    ):
+        with pytest.raises(LatentMoEContractError, match="Layer 0"):
+            op(*args, layer_idx=0)
+    with pytest.raises(LatentMoEContractError, match="Layer 0"):
+        K31ExpertOwnershipMap(layer_idx=0)
+    with pytest.raises(LatentMoEContractError, match="dense MLP"):
+        k31_dense_mlp(*(invalid,) * 4, layer_idx=1)
+    with pytest.raises(LatentMoEContractError, match="latent_moe_use_norm"):
+        k31_latent_norm_up_proj(invalid, invalid, invalid, latent_moe_use_norm=False)
+    with pytest.raises(LatentMoEContractError, match="BF16"):
+        k31_latent_down_proj(torch.empty(1, HIDDEN_SIZE), invalid)
+    with pytest.raises(LatentMoEContractError, match="w_routed_down"):
+        k31_latent_down_proj(torch.empty(1, HIDDEN_SIZE, dtype=torch.bfloat16), invalid)
+    with pytest.raises(LatentMoEContractError, match="shape"):
+        k31_shared_experts_mlp(*(invalid,) * 4)
+
+
+@pytest.mark.parametrize("ep_size", EP_SIZES)
+def test_dispatch_all_experts_and_csr(ep_size, device):
+    ids = torch.arange(NUM_EXPERTS, dtype=torch.int32, device=device).reshape(-1, 16)
+    weights = ids.float() / NUM_EXPERTS
+    for rank in range(ep_size):
+        args = {"ep_size": ep_size, "ep_rank": rank}
+        result = build_k31_expert_dispatch_map(ids, weights, **args)
+        _check_map(result, reference_dispatch_map(ids, weights, **args))
+        assert result.expert_offsets.numel() == NUM_EXPERTS // ep_size + 1
+
+
+def test_dispatch_sparse_empty_and_nonmonotonic_ids(device):
+    ids = torch.arange(15, -1, -1, device=device).repeat(2, 1)
+    weights = torch.arange(32, dtype=torch.float32, device=device).reshape(2, 16) / 32
+    weights[0, 0] = -0.0
+    token_ids = torch.tensor([90, 10], device=device)
+    latent = torch.arange(2 * LATENT_SIZE, device=device).reshape(2, LATENT_SIZE).bfloat16()
+    for rank in (0, 1):
+        args = {"ep_size": 2, "ep_rank": rank, "global_token_ids": token_ids}
+        result = build_k31_expert_dispatch_map(ids, weights, **args)
+        _check_map(result, reference_dispatch_map(ids, weights, **args))
+        assert result.global_token_ids.tolist() == ([10, 90] * 16 if rank == 0 else [])
+        gathered = result.gather_latent(latent)
+        _bits(gathered, reference_gather_latent(latent, result.token_indices))
+        _bits(
+            result.scatter_to_slots(gathered, 2),
+            reference_scatter_to_slots(gathered, result.output_slot, 2),
+        )
+    empty = build_k31_expert_dispatch_map(ids[:0], weights[:0], token_base=1 << 70)
+    assert empty.expert_offsets.count_nonzero() == 0 and empty.output_slot.numel() == 0
+    assert empty.gather_latent(latent[:0]).shape == (0, LATENT_SIZE)
+    assert empty.scatter_to_slots(latent[:0], 0).shape == (0, 16, LATENT_SIZE)
+    with pytest.raises(LatentMoEContractError, match="y_lat"):
+        empty.gather_latent(latent)
+    with pytest.raises(LatentMoEContractError, match="token count"):
+        empty.scatter_to_slots(latent[:0], 1)
+
+
+def test_dispatch_rejections(device):
+    ids = torch.arange(16, device=device).repeat(2, 1)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    for kwargs, message in (
+        ({"ep_size": 3}, "ep_size"),
+        ({"ep_size": 64}, "ep_size"),
+        ({"ep_rank": -1}, "ep_rank"),
+        ({"ep_size": 2, "ep_rank": 2}, "ep_rank"),
+        ({"token_base": -1}, "token_base"),
+        ({"token_base": MAX_GLOBAL_TOKEN_ID}, "59-bit"),
+        ({"token_base": 1 << 60}, "59-bit"),
+        ({"global_token_ids": ids[:, :1]}, "int64"),
+        ({"global_token_ids": ids[:, 0].int()}, "int64"),
+        ({"global_token_ids": ids[:, 0], "token_base": 1}, "exclusive"),
+        ({"global_token_ids": torch.tensor([-1, 0], device=device)}, "outside"),
+        ({"global_token_ids": torch.tensor([0, 1 << 59], device=device)}, "outside"),
+        ({"global_token_ids": torch.tensor([0, 1 << 60], device=device)}, "outside"),
+        ({"global_token_ids": torch.tensor([2, 2], device=device)}, "duplicate global"),
+        ({"ep_size": 2, "expected_local_rows": 0}, "unexpected EP owner"),
+    ):
+        with pytest.raises(LatentMoEContractError, match=message):
+            build_k31_expert_dispatch_map(ids, weights, **kwargs)
+
+    for bad_ids, bad_weights, message in (
+        (ids[:, :-1], weights, "shape"),
+        (ids.float(), weights, "int32 or int64"),
+        (ids, weights.bfloat16(), "FP32"),
+        (ids, weights[:1], "FP32"),
+        (ids, weights.masked_fill(ids == 0, float("inf")), "non-finite"),
+        (ids.masked_fill(ids == 0, -1), weights, "out of range"),
+        (ids.masked_fill(ids == 0, NUM_EXPERTS), weights, "out of range"),
+        (ids.masked_fill(ids == 0, 1), weights, "duplicate experts"),
+    ):
+        with pytest.raises(LatentMoEContractError, match=message):
+            build_k31_expert_dispatch_map(bad_ids, bad_weights)
+
+    with pytest.raises(LatentMoEContractError, match="nonnegative"):
+        regroup_k31_ep_received_rows(ids[0], ids[0] - 1)
+    with pytest.raises(LatentMoEContractError, match="local expert ID"):
+        regroup_k31_ep_received_rows(ids[0] + NUM_EXPERTS // 2, ids[0], ep_size=2)
+    with pytest.raises(LatentMoEContractError, match="int64"):
+        regroup_k31_ep_received_rows(ids[0], ids[0].int())
+
+
+@pytest.mark.parametrize(
+    "ranges",
+    [[(-1, 1)], [(0, -1)], [(1 << 59, 1)], [(MAX_GLOBAL_TOKEN_ID, 2)], [(0, 4), (3, 1)]],
+)
+def test_invalid_ep_token_ranges(ranges):
+    with pytest.raises(LatentMoEContractError):
+        validate_k31_ep_token_ranges(ranges)
+
+
+def test_ep_source_global_uniqueness_and_int64_roundtrip(device):
+    ids = torch.arange(16, device=device).reshape(1, 16).flip(1)
+    weights = torch.arange(16, device=device, dtype=torch.float32).reshape_as(ids) / 16
+    a = build_k31_expert_dispatch_map(ids, weights, ep_size=2)
+    b = build_k31_expert_dispatch_map(ids + 16, weights, ep_size=2)
+    assert torch.unique(torch.cat((a.global_slot_keys, b.global_slot_keys))).numel() == 16
+    with pytest.raises(LatentMoEContractError, match="duplicate owner-local"):
+        regroup_k31_ep_received_rows(
+            torch.cat((a.local_expert_ids, b.local_expert_ids)),
+            torch.cat((a.global_slot_keys, b.global_slot_keys)),
+            ep_size=2,
+        )
+
+    other = build_k31_expert_dispatch_map(ids + NUM_EXPERTS // 2, weights, ep_size=2, ep_rank=1)
+    for owner in (a, other):
+        assert (
+            regroup_k31_ep_received_rows(
+                owner.local_expert_ids, owner.global_slot_keys, ep_size=2
+            ).numel()
+            == 16
+        )
+    with pytest.raises(LatentMoEContractError, match="overlapping"):
+        validate_k31_ep_token_ranges([(0, 1), (0, 1)])
+
+    validate_k31_ep_token_ranges([(MAX_GLOBAL_TOKEN_ID, 1), (0, 1), (0, 0), (1 << 59, 0)])
+    last = build_k31_expert_dispatch_map(ids, weights, ep_size=2, token_base=MAX_GLOBAL_TOKEN_ID)
+    reconstructed = build_k31_expert_dispatch_map(
+        ids.repeat(2, 1),
+        weights.repeat(2, 1),
+        global_token_ids=torch.tensor([0, MAX_GLOBAL_TOKEN_ID], device=device),
+        ep_size=2,
+    )
+    packed = torch.cat((last.global_slot_keys, a.global_slot_keys))
+    assert packed.unique().numel() == 32 and int(packed.max()) == torch.iinfo(torch.int64).max
+    order = regroup_k31_ep_received_rows(
+        torch.cat((last.local_expert_ids, a.local_expert_ids)), packed, ep_size=2
+    )
+    _bits(packed[order], reconstructed.global_slot_keys)
+    _bits(packed[order] // 16, reconstructed.global_token_ids)
+    _bits((packed[order] % 16).int(), reconstructed.slot_indices)
+    _bits(torch.cat((last.route_weights, a.route_weights))[order], reconstructed.route_weights)
+
+
+def test_situ_fallback_and_dynamic_pr931_signature(monkeypatch):
+    packed = torch.tensor([[-32, -1, -0.0, 3, 40, -1, 0.5, 60]], dtype=torch.bfloat16)
+    expected = reference_situ_glu(packed, dtype=torch.float32).bfloat16()
+    _bits(cuda.standalone_situ_glu(packed), expected)
+    candidate = packed.detach().requires_grad_()
+    golden = packed.double().requires_grad_()
+    (actual_grad,) = torch.autograd.grad(cuda.standalone_situ_glu(candidate).sum(), candidate)
+    (golden_grad,) = torch.autograd.grad(reference_situ_glu(golden).sum(), golden)
+    torch.testing.assert_close(actual_grad, golden_grad.bfloat16(), atol=0.0, rtol=0.009)
+    registered = ModuleType("rl_engine.ops.activation.situ_glu")
+    calls = []
+
+    def real_signature(x, *, beta, linear_beta, routing_weights=None, impl="cuda"):
+        assert x is packed and x.is_contiguous()
+        calls.append((beta, linear_beta, routing_weights, impl))
+        return expected
+
+    monkeypatch.setattr(registered, "situ_glu", real_signature, raising=False)
+    monkeypatch.setitem(sys.modules, registered.__name__, registered)
+    monkeypatch.setattr(activation, "situ_glu", real_signature, raising=False)
+    _bits(cuda.situ_glu(packed), expected)
+    monkeypatch.delattr(activation, "situ_glu")
+    _bits(cuda.situ_glu(packed), expected)
+    assert calls == [(4.0, 25.0, None, "cuda")] * 2
+    assert k31_latent_moe_provenance()["situ_glu"] == "pr931_cuda"
+
+
+def test_final_add():
+    up = torch.randn(3, HIDDEN_SIZE, dtype=torch.bfloat16, requires_grad=True)
+    shared = torch.randn_like(up, requires_grad=True)
+    dy = torch.randn_like(up)
+    y = k31_latent_moe_add(up, shared, layer_idx=92)
+    _bits(y, up + shared)
+    dx, ds = torch.autograd.grad(y, (up, shared), dy)
+    _bits(dx, dy)
+    _bits(ds, dy)
+
+
+def _random(shape: tuple[int, ...], generator: torch.Generator, scale: float = 1.0) -> Tensor:
+    return (torch.randn(shape, device="cuda", generator=generator) * scale).bfloat16()
+
+
+def _inputs(
+    name: str, tokens: int, *, trainable: bool
+) -> tuple[Tensor, tuple[Tensor, ...], Tensor]:
+    gen = torch.Generator(device="cuda").manual_seed(92421)
+    width = LATENT_SIZE if name == "norm_up" else HIDDEN_SIZE
+    output = LATENT_SIZE if name == "down" else HIDDEN_SIZE
+
+    def matrix(out_features: int, in_features: int) -> Tensor:
+        return _random((out_features, in_features), gen, in_features**-0.5)
+
+    weights: tuple[Tensor, ...]
+    if name == "down":
+        weights = (matrix(LATENT_SIZE, HIDDEN_SIZE),)
+    elif name == "norm_up":
+        gamma = (_random((LATENT_SIZE,), gen, 0.15).float() + 1).bfloat16()
+        weights = (gamma, matrix(HIDDEN_SIZE, LATENT_SIZE))
+    else:
+        intermediate = DENSE_INTERMEDIATE_SIZE if name == "dense" else SHARED_INTERMEDIATE_SIZE
+        weights = (
+            matrix(intermediate, HIDDEN_SIZE),
+            matrix(intermediate, HIDDEN_SIZE),
+            matrix(HIDDEN_SIZE, intermediate),
+        )
+    x = _random((tokens, width), gen, 0.6)
+    dy = _random((tokens, output), gen, 0.2)
+    return x, tuple(weight.requires_grad_(trainable) for weight in weights), dy
+
+
+def _accuracy(actual: Tensor, expected: Tensor, *, gradient: bool, kind: str = "reduction"):
+    policy = resolve_tolerance(
+        load_contract(),
+        judgment="gradient_accuracy" if gradient else "forward_accuracy",
+        op_class=kind,
+        dtype=torch.bfloat16,
+        arch_key="sm90",
+        backend_profile="cuda_bf16",
+    )
+    compare_dtype = torch.float64 if expected.dtype == torch.float64 else torch.float32
+    torch.testing.assert_close(
+        actual.to(compare_dtype), expected.to(compare_dtype), atol=policy.atol, rtol=policy.rtol
+    )
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", OPERATORS)
+def test_full_width_forward_and_backward_accuracy(name):
+    op, reference = OPERATORS[name]
+    x, weights, dy = _inputs(name, 5, trainable=True)
+    x.requires_grad_()
+    result = op(x, *weights)
+    actual_grads = torch.autograd.grad(result, (x, *weights), dy)
+    assert result.dtype == torch.bfloat16
+    assert all(grad.dtype == torch.bfloat16 for grad in actual_grads)
+    for dtype, hf in [(torch.float32, False), (torch.float64, False)] + (
+        [(torch.float32, True)] if name == "norm_up" else []
+    ):
+        leaves = tuple(t.detach().to(dtype).requires_grad_() for t in (x, *weights))
+        with reference_math():
+            target = reference(*leaves, dtype=dtype, **({"hf": True} if hf else {}))
+            expected_grads = torch.autograd.grad(target, leaves, dy.to(dtype))
+        _accuracy(result, target, gradient=False)
+        for actual, expected in zip(actual_grads, expected_grads, strict=True):
+            _accuracy(actual, expected, gradient=True)
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_rmsnorm_strict_and_hf_rounding():
+    from rl_engine import _C
+
+    x = torch.ones(2, LATENT_SIZE, dtype=torch.bfloat16, device="cuda")
+    x[0, 0] = 0.6328125
+    x[0, 1:257] = 1.0078125
+    x[1].fill_(1024)
+    x[1, 0] = 2**-126
+    gamma = torch.full((LATENT_SIZE,), 1.015625, device=x.device, dtype=x.dtype)
+    native, rstd = _C.rmsnorm_forward(x, gamma, RMS_NORM_EPS)
+    result = cuda.rmsnorm(x, gamma, None)
+    strict = (x.float() * rstd[:, None] * gamma.float()).bfloat16()
+    _bits(result, native)
+    _bits(result, strict)
+    hf = reference_rmsnorm(x, gamma, hf=True)
+    _accuracy(result, hf, gradient=False, kind="elementwise")
+    assert result[0, 0].item() == 0.640625
+    assert hf[0, 0].item() == 0.64453125
+
+    gamma[0] = 32
+    native, rstd = _C.rmsnorm_forward(x, gamma, RMS_NORM_EPS)
+    result = cuda.rmsnorm(x, gamma, None)
+    hf = reference_rmsnorm(x, gamma, hf=True)
+    _bits(result, native)
+    _bits(result, (x.float() * rstd[:, None] * gamma.float()).bfloat16())
+    assert result[1, 0].view(torch.int16).item() == 4
+    assert hf[1, 0].view(torch.int16).item() == 0
+    _accuracy(result[1], hf[1], gradient=False, kind="elementwise")
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", OPERATORS)
+def test_row_local_bits_across_batch_sizes_and_permutation(name):
+    op, _ = OPERATORS[name]
+    x, weights, dy = _inputs(name, 2048, trainable=False)
+
+    def forward_backward(rows, grad):
+        rows = rows.detach().requires_grad_()
+        result = op(rows, *weights)
+        (drows,) = torch.autograd.grad(result, rows, grad)
+        return result, drows
+
+    row = 9
+    singleton_rows = slice(row, row + 1)
+    singleton = forward_backward(x[singleton_rows], dy[singleton_rows])
+    gen = torch.Generator(device="cuda").manual_seed(21)
+    for tokens in (17, 64, 512, 2048):
+        packed = forward_backward(x[:tokens], dy[:tokens])
+        permutation = torch.randperm(tokens, device=x.device, generator=gen)
+        reordered = forward_backward(x[permutation], dy[permutation])
+        inverse = permutation.argsort()
+        for one, original, permuted in zip(singleton, packed, reordered, strict=True):
+            _bits(one, original[singleton_rows])
+            _bits(original, permuted[inverse])
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", OPERATORS)
+@pytest.mark.parametrize("key_width", (2, 3))
+def test_reduced_parameter_bits_across_order_and_microbatches(name, key_width):
+    op, _ = OPERATORS[name]
+    x, weights, dy = _inputs(name, 5, trainable=True)
+    keys = torch.tensor([[8, 2, 1], [0, 3, 1], [0, 0, 5], [8, 0, 1], [0, 2, 0]], device="cuda")
+    keys = keys[:, :key_width]
+
+    def reduce(chunk_indices):
+        with canonical_backward_session() as session:
+            outputs = [op(x[index], *weights, logical_keys=keys[index]) for index in chunk_indices]
+            gradients = torch.autograd.grad(
+                outputs, weights, [dy[index] for index in chunk_indices]
+            )
+            session.validate_complete()
+        return gradients
+
+    baseline = reduce([[0, 1, 2, 3, 4]])
+    for chunks in ([[3, 1, 4, 0, 2]], [[2, 0], [3, 4, 1]], [[4], [3], [1], [2], [0]]):
+        for original, variant in zip(baseline, reduce(chunks), strict=True):
+            _bits(original, variant)
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_session_keys_fail_closed_and_padding():
+    x, weights, dy = _inputs("down", 3, trainable=True)
+    keys = torch.tensor([[0, 1], [-1, 0], [-1, 0]], device="cuda")
+    with canonical_backward_session() as session:
+        with pytest.raises(LatentMoEContractError, match="logical_keys are required"):
+            k31_latent_down_proj(x, *weights)
+        for invalid in (keys.float(), keys[:, :1], keys[:1]):
+            with pytest.raises(LatentMoEContractError, match="logical_keys must be"):
+                k31_latent_down_proj(x, *weights, logical_keys=invalid)
+        with pytest.raises(LatentMoEContractError, match="within a chunk"):
+            k31_latent_down_proj(x, *weights, logical_keys=keys[:1].expand(3, -1))
+        y = k31_latent_down_proj(x, *weights, logical_keys=keys)
+        with pytest.raises(LatentMoEContractError, match="across chunks"):
+            k31_latent_down_proj(x[:1], *weights, logical_keys=keys[:1])
+        (padded,) = torch.autograd.grad(y, weights, dy)
+        session.validate_complete()
+    y = k31_latent_down_proj(x[:1], *weights, logical_keys=keys[:1])
+    (active,) = torch.autograd.grad(y, weights, dy[:1])
+    _bits(padded, active)
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("ep_size", (1, 2))
+def test_dispatch_cuda_graph(ep_size):
+    rows = 2
+    ids = torch.arange(16, device="cuda").repeat(rows, 1)
+    if ep_size == 2:
+        ids[1] += NUM_EXPERTS // 2
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    token_ids = torch.tensor([90, 10], device="cuda")
+    latent = torch.randn(rows, LATENT_SIZE, device="cuda", dtype=torch.bfloat16)
+    kwargs = {"ep_size": ep_size, "expected_local_rows": rows * 16 // ep_size}
+
+    def run():
+        result = build_k31_expert_dispatch_map(ids, weights, global_token_ids=token_ids, **kwargs)
+        order = regroup_k31_ep_received_rows(
+            result.local_expert_ids.flip(0), result.global_slot_keys.flip(0), ep_size=ep_size
+        )
+        return (
+            result,
+            result.global_slot_keys.flip(0)[order],
+            result.scatter_to_slots(result.gather_latent(latent), rows),
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result, keys, values = run()
+    token_ids.copy_(torch.tensor([0, MAX_GLOBAL_TOKEN_ID], device="cuda"))
+    if ep_size == 2:
+        ids.copy_(ids.flip(0))
+    weights.mul_(0.5)
+    latent.mul_(2)
+    graph.replay()
+    expected, expected_keys, expected_values = run()
+    _check_map(
+        result, reference_dispatch_map(ids, weights, ep_size=ep_size, global_token_ids=token_ids)
+    )
+    _bits(keys, expected_keys)
+    _bits(values, expected_values)
+    _bits(result.global_slot_keys, expected.global_slot_keys)
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", OPERATORS)
+def test_projection_cuda_graph_forward_and_backward(name):
+    op, _ = OPERATORS[name]
+    x, weights, dy = _inputs(name, 3, trainable=True)
+    x.requires_grad_()
+
+    def run():
+        result = op(x, *weights)
+        return result, *torch.autograd.grad(result, (x, *weights), dy)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        run()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run()
+        with torch.no_grad():
+            x.mul_(0.5)
+            dy.mul_(2)
+        graph.replay()
+        for graph_value, eager_value in zip(captured, run(), strict=True):
+            _bits(graph_value, eager_value)
