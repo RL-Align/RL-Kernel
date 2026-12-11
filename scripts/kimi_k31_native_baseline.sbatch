@@ -71,6 +71,7 @@ python3 -m tools.validation.kimi_k31_native_probe make-tokens --tokenizer $CKPT 
   --data $DATA/dapo-math-17k/dapo-math-17k.jsonl --out $RUN/probe_tokens.json
 python3 -m tools.validation.kimi_k31_native_probe watch --tokens $RUN/probe_tokens.json \
   --log $RUN/native.log --out $RUN/probe.jsonl --until $RUN/exit.json > $RUN/nodes/probe.log 2>&1 &
+PROBE_PID=$!
 EXTRA_ENV=""; [ -n "$IFACE" ] && EXTRA_ENV="NCCL_SOCKET_IFNAME=$IFACE GLOO_SOCKET_IFNAME=$IFACE"
 python3 -m tools.validation.kimi_k31_native_baseline --execute --confirm-cluster \
   --pin $PIN --gpu-sku $GPU_SKU --gpu-names $RUN/gpu.txt ${CKPT_REPORT:+--checkpoint-report $CKPT_REPORT} \
@@ -79,7 +80,8 @@ python3 -m tools.validation.kimi_k31_native_baseline --execute --confirm-cluster
   --output $RUN --run-id $RUN_ID --steps $STEPS --seed $SEED --extra-env-vars "$EXTRA_ENV"
 rc=$?
 [ -e $RUN/exit.json ] || echo "{\"returncode\": $rc, \"acceptance\": \"launcher failed before the run\"}" > $RUN/exit.json
-wait
+# only the probe: a bare wait would also wait for the tee of the node log, which never ends
+wait $PROBE_PID
 python3 -m tools.validation.kimi_k31_native_evidence --run $RUN --save $SAVE/$RUN_ID
 echo "launcher rc=$rc evidence rc=$?"
 ray stop --force; touch $RUN/nodes/done
