@@ -3,9 +3,15 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from rl_engine.integrations import IntegrationPlan, MegatronIntegration, VllmIntegration
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 class FakeOperator:
@@ -62,8 +68,23 @@ def test_rl_kernel_selection_fails_closed_when_operator_is_missing():
         integration.attention(lambda value: value, "x")
 
 
-def test_integration_modules_do_not_import_optional_frameworks():
-    import sys
+_INTEGRATION_IMPORT_PROBE = (
+    "import sys\n"
+    "import rl_engine.integrations\n"
+    "polluted = [name for name in ('megatron', 'vllm') if name in sys.modules]\n"
+    "if polluted:\n"
+    "    raise SystemExit(f'optional frameworks imported: {polluted}')\n"
+)
 
-    assert "megatron" not in sys.modules
-    assert "vllm" not in sys.modules
+
+def test_integration_modules_do_not_import_optional_frameworks():
+    probe = subprocess.run(
+        [sys.executable, "-c", _INTEGRATION_IMPORT_PROBE],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+    assert probe.returncode == 0, probe.stderr

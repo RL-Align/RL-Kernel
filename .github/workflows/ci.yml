@@ -135,6 +135,15 @@ jobs:
             tests/backends/rocm/test_rocm_paged_workspace.py \
             tests/distributed/collectives/test_collective_ipc_errors.py
 
+      - name: Run Miles Orchestrator Integration Tests (CPU-safe)
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+            tests/integrations/orchestrators/miles/test_config.py \
+            tests/integrations/orchestrators/miles/test_install.py \
+            tests/integrations/orchestrators/miles/test_readback.py \
+            tests/integrations/orchestrators/miles/test_multi_process.py \
+            tests/integrations/common/test_linear_logp_provider_public.py
+
   docs:
     runs-on: ubuntu-latest
     steps:
