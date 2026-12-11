@@ -23,12 +23,13 @@ from rl_engine.contracts.operators.latent_moe import (
 
 
 @contextmanager
-def reference_math() -> Iterator[None]:
-    """Use highest FP32 matmul precision for the reference forward and VJP."""
+def reference_math(device_type: str = "cuda") -> Iterator[None]:
+    """Keep the reference forward and VJP independent of ambient AMP and TF32."""
     previous = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
     try:
-        yield
+        with torch.autocast(device_type=device_type, enabled=False):
+            yield
     finally:
         torch.set_float32_matmul_precision(previous)
 
@@ -54,7 +55,7 @@ def reference_rmsnorm(
 def reference_latent_down_proj(
     x: Tensor, weight: Tensor, *, dtype: torch.dtype = torch.float32
 ) -> Tensor:
-    with reference_math():
+    with reference_math(x.device.type):
         return F.linear(x.to(dtype), weight.to(dtype))
 
 
@@ -66,7 +67,7 @@ def reference_latent_norm_up_proj(
     dtype: torch.dtype = torch.float32,
     hf: bool = False,
 ) -> Tensor:
-    with reference_math():
+    with reference_math(comb.device.type):
         norm = reference_rmsnorm(comb, gamma, dtype=dtype, hf=hf)
         return F.linear(norm.to(dtype), weight.to(dtype))
 
@@ -80,7 +81,7 @@ def reference_mlp(
     dtype: torch.dtype = torch.float32,
 ) -> Tensor:
     """Independent full-precision oracle for the dense and shared SiTU-GLU MLPs."""
-    with reference_math():
+    with reference_math(x.device.type):
         rows = x.to(dtype)
         g = F.linear(rows, w_gate.to(dtype))
         u = F.linear(rows, w_up.to(dtype))

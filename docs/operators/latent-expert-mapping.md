@@ -102,15 +102,31 @@ direct-module MoE operator pattern).
   fail-closed on all projection entry points.
 - Missing `_C.rmsnorm_forward` / `_C.rmsnorm_backward_dx` symbols raise
   `LatentMoEContractError` fail-closed.
+- The SM90 kernels resolve lazy negative views before reading raw tensor storage.
+  The RMSNorm wrapper limits each forward and input-gradient launch to
+  `floor(INT32_MAX / 3584)` rows. The scale gradient still uses one reduction
+  over the entire logical batch.
 - When `rl_engine.ops.activation.situ_glu` (PR #931) is importable, both dense
   and shared MLPs invoke it with a single contiguous packed `[g | u]` tensor
   (`beta=4.0, linear_beta=25.0`); otherwise they execute the standalone non-FMA,
   non-FTZ Triton kernel.
-- Inside an active `CanonicalBackwardSession`, omitting `logical_keys` raises
-  `LatentMoEContractError`. Chunks with 0 active rows (all-padding `key[:, 0] < 0`)
-  skip both session registration and submission; mixed empty/non-empty sessions
-  produce exact canonical gradients, and all-empty sessions emit exact zero
-  gradients.
+
+### Parameter gradients and CUDA Graphs
+
+Pass `logical_keys` to reduce parameter gradients in lexicographic order.
+Rows with a negative first key are padding. Without keys, a single call uses
+physical row order. A `CanonicalBackwardSession` requires keys on every call.
+Reuse the same parameter across chunks. Recreating an equivalent transpose or
+slice of that parameter is supported. Different offsets in a packed weight
+identify separate parameters. Cloning the weight creates a new identity.
+
+Eager execution skips all-padding chunks and checks active keys for duplicates
+on the host. During CUDA Graph capture, place the keys on the input device and
+capture all chunks and their backward pass together in a fresh session.
+Stateless single calls also support capture. Keep shapes fixed across replays.
+The key values, order and number of active rows may change. The graph sorts
+active rows first, zeros padded contributions, and checks duplicate active keys
+on-device. For a session, the check runs across all chunks in backward.
 
 ## Accuracy
 
@@ -119,6 +135,8 @@ Reference implementations live in `rl_engine.reference.moe.latent_expert_mapping
 - **Full-width forward & backward:** All four projections pass `ws1-c1-v2`
   tolerances against TF32-disabled FP32 and independent FP64 at full K3.1 widths
   (`H=7168, H_lat=3584, I_shared=6144, I_dense=33792`).
+  Reference projections disable ambient autocast. Wrap the reference forward
+  and VJP in `reference_math(x.device.type)` when computing gradients under AMP.
 - **RMSNorm rounding order:** Strict path pins `_C.rmsnorm_forward`
   (FP32 scale-then-BF16-cast, matching PR #983 `StrictOps.rmsnorm`) with 0 raw-bit
   diff against the staged formula; HF `modeling_kimi_linear.py:232-239`
@@ -140,8 +158,9 @@ exclusive NVIDIA H100 NVL (`cn270.fast`, SM90, seed `92421`, 5 warmups, 20
 samples) across `T ∈ {1, 8, 64, 512, 2048, 4096}`:
 
 ```bash
+mkdir -p artifacts/kimi-k31-latent-moe-mapping
 PYTHONPATH=. python benchmarks/benchmark_kimi_k31_latent_moe_mapping.py \
-  --json docs/assets/validation/kimi-k31-latent-moe-mapping/h100-nvl-benchmark.json
+  --json artifacts/kimi-k31-latent-moe-mapping/benchmark.json
 ```
 
 At `T=4096`:
@@ -158,10 +177,10 @@ Full 30-case results and reproduction steps live in
 ## Tests
 
 ```bash
-# Full Hopper SM90 suite (72 passed, 0 skipped on H100 NVL)
+# Full Hopper SM90 suite (90 passed, 0 skipped on H100 NVL)
 python -m pytest tests/ops/moe/test_latent_expert_mapping_k31.py -v
 
-# CPU-only contract, reference, dispatch, and fail-closed suite (29 passed, 43 skipped)
+# CPU-only contract, reference, dispatch, and fail-closed suite (33 passed, 57 skipped)
 CUDA_VISIBLE_DEVICES="" python -m pytest tests/ops/moe/test_latent_expert_mapping_k31.py -v
 ```
 

@@ -27,7 +27,11 @@ from rl_engine.contracts.operators.latent_moe import (
     LatentMoEContractError,
     require_layer,
 )
-from rl_engine.ops.autograd.canonical_backward import CanonicalBackwardSession, active_session
+from rl_engine.ops.autograd.canonical_backward import (
+    CanonicalBackwardSession,
+    CanonicalRowOrder,
+    active_session,
+)
 
 
 class _GatherLatent(torch.autograd.Function):
@@ -334,16 +338,13 @@ def _session_key_cache(
     )
 
 
-def _canonical_active_order(keys: Tensor) -> Tensor:
-    active_idx = torch.nonzero(keys[:, 0] >= 0, as_tuple=False).reshape(-1)
-    if active_idx.numel() <= 1:
-        return active_idx
-    active_keys = keys.index_select(0, active_idx)
-    rel = torch.arange(active_idx.numel(), device=keys.device)
-    for col in range(active_keys.shape[1] - 1, -1, -1):
-        vals = active_keys.index_select(0, rel)[:, col]
-        rel = rel.index_select(0, torch.argsort(vals, stable=True))
-    return active_idx.index_select(0, rel)
+def _parameter_id(weight: Tensor, prefix: str, index: int) -> str:
+    # A fresh transpose or packed slice creates a new Tensor on every call.
+    # Keep distinct leaves independent even if they alias the same storage.
+    base = weight._base
+    root = weight if weight.is_leaf or base is None else base
+    view = (weight.storage_offset(), tuple(weight.shape), weight.stride(), weight.is_neg())
+    return f"k31_latent_moe.{prefix}.{index}:{id(root)}:{view}"
 
 
 def _reductions(
@@ -363,26 +364,38 @@ def _reductions(
         or logical_keys.dtype not in (torch.int32, torch.int64)
     ):
         raise LatentMoEContractError("logical_keys must be int32 or int64 [T, 2] or [T, 3]")
+    fixed_size = _capturing(x.device)
+    if fixed_size and logical_keys.device != x.device:
+        raise LatentMoEContractError("CUDA Graph capture requires logical_keys on the input device")
     keys = logical_keys.detach().to(device=x.device, dtype=torch.int64, copy=True)
-    active = [tuple(row) for row in keys.tolist() if row[0] >= 0]
-    unique = set(active)
-    if len(unique) != len(active):
-        raise LatentMoEContractError("duplicate active logical keys within a chunk")
-
     trainable = tuple(weight.requires_grad and torch.is_grad_enabled() for weight in weights)
+    unique: set[tuple[int, ...]] = set()
+    if not fixed_size:
+        active = [tuple(row) for row in keys.tolist() if row[0] >= 0]
+        unique = set(active)
+        if len(unique) != len(active):
+            raise LatentMoEContractError("duplicate active logical keys within a chunk")
+
+    if not any(trainable):
+        if fixed_size:
+            # Validate replay inputs even when there is no parameter VJP.
+            CanonicalRowOrder.from_keys(keys, fixed_size=True)
+        return (None,) * len(weights)
     if session is None:
-        if not any(trainable):
-            return (None,) * len(weights)
-        order = _canonical_active_order(keys)
+        order = CanonicalRowOrder.from_keys(keys, fixed_size=fixed_size)
         return tuple(
             cuda.ParameterReduction(None, None, None, order=order) if need else None
             for need in trainable
         )
 
     ids = tuple(
-        f"k31_latent_moe.{prefix}.{index}:{id(weight)}" if need else None
+        _parameter_id(weight, prefix, index) if need else None
         for index, (weight, need) in enumerate(zip(weights, trainable, strict=True))
     )
+    if session.backward_started:
+        raise LatentMoEContractError("cannot register canonical rows after backward started")
+    if session.__dict__.setdefault("_k31_fixed_size", fixed_size) != fixed_size:
+        raise LatentMoEContractError("cannot mix captured and eager chunks in one session")
     cache = _session_key_cache(session)
     # Inspect cached per-parameter keys before mutating any state, so a rejected
     # multi-weight call leaves all parameter registrations and caches intact.
@@ -391,7 +404,7 @@ def _reductions(
         if parameter_id is None:
             continue
         meta = cache.get(parameter_id)
-        if meta is None:
+        if meta is None and not fixed_size:
             entries = session.uses.get(parameter_id)
             if entries:
                 seen = {
@@ -409,31 +422,21 @@ def _reductions(
                 raise LatentMoEContractError("duplicate active logical keys across chunks")
 
     cache.update(pending_init)
-    if not unique:
-        for parameter_id in ids:
-            if parameter_id is not None and parameter_id not in cache:
-                cache[parameter_id] = (keys.shape[1], keys.device, set())
-        return tuple(
-            (
-                cuda.ParameterReduction(session, parameter_id, None, empty_in_session=True)
-                if parameter_id is not None
-                else None
-            )
-            for parameter_id in ids
-        )
-
+    # Graph replay can change the padding pattern. Register every captured
+    # chunk and check the concatenated keys on-device in backward.
+    empty = not fixed_size and not unique
     results: list[cuda.ParameterReduction | None] = []
     for parameter_id in ids:
         if parameter_id is None:
             results.append(None)
             continue
-        entry = cache.get(parameter_id)
-        if entry is None:
-            cache[parameter_id] = (keys.shape[1], keys.device, set(unique))
-        else:
-            entry[2].update(unique)
+        entry = cache.setdefault(parameter_id, (keys.shape[1], keys.device, set()))
+        entry[2].update(unique)
+        slot = None if empty else session.register(parameter_id, keys)
         results.append(
-            cuda.ParameterReduction(session, parameter_id, session.register(parameter_id, keys))
+            cuda.ParameterReduction(
+                session, parameter_id, slot, empty_in_session=empty, fixed_size=fixed_size
+            )
         )
     return tuple(results)
 

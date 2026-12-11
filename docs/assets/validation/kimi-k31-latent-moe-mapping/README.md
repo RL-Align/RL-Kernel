@@ -1,28 +1,31 @@
 # Kimi-K3.1 latent MoE mapping validation
 
-RFC #924 WS1 item 21, based on `upstream/test-kimi-k31` at `8990c226`. The latest Hopper SM90 validation and benchmark run used one **NVIDIA H100 NVL (SM90)** on `cn270.fast` (Slurm allocation `19837928`), Python `3.12.16`, PyTorch `2.14.0+cu130`, CUDA `13.0`, and Triton `3.8.0` (earlier review iterations also verified on NVIDIA H200 `cn275`). Python loaded `rl_engine` and the prebuilt `rl_engine/_C.cpython-312-x86_64-linux-gnu.so` from the main checkout. The run used the standalone non-FTZ non-FMA Triton SiTU-GLU, the existing CUDA RMSNorm extension, and fixed `64 × 128 × 64` GEMM tiles with up to eight row tiles grouped for weight reuse.
+RFC #924 WS1 item 21, based on `upstream/test-kimi-k31` at `8990c226`. The correctness rerun used one **NVIDIA H100 NVL (SM90)** on `cn270.fast` (Slurm allocation `19854379`). The archived benchmark below comes from allocation `19837928` on the same node. Both used Python `3.12.16`, PyTorch `2.14.0+cu130`, CUDA `13.0`, and Triton `3.8.0`. Python loaded `rl_engine` and the prebuilt `rl_engine/_C.cpython-312-x86_64-linux-gnu.so` from the main checkout. The runs used the standalone non-FTZ non-FMA Triton SiTU-GLU, the existing CUDA RMSNorm extension, and fixed `64 × 128 × 64` GEMM tiles with up to eight row tiles grouped for weight reuse.
 
 ## Correctness
 
 | Run | Passed | Skipped | Failed |
 | --- | ---: | ---: | ---: |
-| CPU-only scoped pytest | 29 | 43 | 0 |
-| Hopper SM90 scoped pytest (`cn270.fast`, H100 NVL) | 72 | 0 | 0 |
-| Exhaustive finite BF16 sweep vs PR #931 CUDA (12 input sweeps, fwd & bwd) | 0 / 783,360 fwd diffs | 0 / 1,566,720 bwd diffs | 0 |
+| CPU-only scoped pytest | 33 | 57 | 0 |
+| Hopper SM90 scoped pytest (`cn270.fast`, H100 NVL) | 90 | 0 | 0 |
 
 - The dense and shared MLPs, routed down-projection, and post-combine RMSNorm/up-projection pass the `ws1-c1-v2` BF16 tolerances against TF32-disabled FP32 and independent FP64 forward and backward references at full K3.1 widths. The routed/shared add matches PyTorch BF16 add bit for bit.
 - RMSNorm matches the extension and the staged FP32-scale-then-BF16-cast formula bit for bit. The cast-before-scale HF reference passes the same tolerance profile. The fixtures distinguish the normal rounding case (`0.640625` strict, `0.64453125` HF) and subnormal case (`0x0004` strict, `0x0000` HF).
-- Standalone Triton SiTU-GLU (`enable_fp_fusion=False`, non-FTZ `div.rn.f32`, non-FTZ small-argument `tanh`) matches PR #931's native CUDA kernel bit for bit across all 12 exhaustive finite-BF16 input sweeps (3 variables × 4 constants `[1.0, -4.0, 90.0, 2^-126]`, checked in both forward [783,360 values] and backward [1,566,720 values], 0 diffs, including `gate=2^-7, up=2^-126 -> 0x0001` and `gate=0x0002, up=dy=1 -> d_up=0x0001`).
+- The earlier standalone Triton SiTU-GLU comparison against PR #931's native CUDA kernel found zero bit differences in 12 exhaustive finite-BF16 input sweeps (3 variables × 4 constants `[1.0, -4.0, 90.0, 2^-126]`, 783,360 forward and 1,566,720 backward values). The current suite retains the subnormal cases `gate=2^-7, up=2^-126 -> 0x0001` and `gate=0x0002, up=dy=1 -> d_up=0x0001`.
 - Every tested row-local forward and input-gradient tensor matches bit for bit after row permutation and when comparing a singleton with packed `T=17, 64, 512, 2048`. Every BF16 parameter gradient matches bit for bit across permutations, microbatch partitions (including five singleton microbatches and mixed empty/non-empty all-padding microbatches), and repeated `retain_graph=True` calls without an explicit session. Session cross-chunk key deduplication runs in O(N) host reads (65 `tolist()` calls across 64 microbatches + 1 rejected duplicate).
 - The dispatch map matches an independent Python tuple-sort oracle for all supported EP sizes, empty owners, empty experts, and explicit non-monotonic global IDs. `gather_latent` backward uses deterministic FP32 ascending-slot (`0..15`) reduction for `ep_size=1` and fails closed on `ep_size > 1` autograd backward; `scatter_to_slots` writes in place into a fresh buffer (`448.50 MiB` incremental peak at `T=4096, EP=1`). The owner rejects duplicate keys even across different local experts. The EP-group range validator rejects overlapping source intervals even when sources route to different owners. IDs `0` and `2^59 - 1` round-trip bit for bit through owner regrouping, including `INT64_MAX` at slot 15.
-- CUDA Graph replay matches eager execution for EP=1 and fixed-count EP=2 dispatch, including regroup, gather, scatter, and changed replay inputs. It also matches eager forward and first-order backward for all four projection entry points.
+- CUDA Graph replay matches eager execution for EP=1 and fixed-count EP=2 dispatch, including regroup, gather, scatter, and changed replay inputs. All four projections also match eager forward and first-order backward with and without a session. Keyed replays vary the active count across 67, 3, 0 and 64 rows at a fixed physical size of 67.
+- Recreating transposed slices of a packed parameter in separate microbatches preserves the BF16 gradient `258` for contributions `[256, 1, 1]`. A second slice has its own gradient `2`. The tests also compare lazy negative views with materialized inputs and verify that FP32 references keep the value `1.00390625` under BF16 autocast.
+- With `T=599188` and `H=3584`, the first two and last eight RMSNorm rows matched short launches bit for bit for both output and input gradient. This separate boundary check used about 20 GiB. The regular suite forces a small launch limit to check every row and the full scale gradient without requiring a large allocation.
 - Black, isort, flake8, Ruff, mypy, and Git whitespace checks pass for the change.
 
 The EP tests model multiple source ranks and owners with tensors on a single device. EP collectives and ROCm execution are outside this validation. The packed SiTU-GLU test exercises the PR #931 signature through both import paths and checks the standalone formula. [SiTU-GLU PR](https://github.com/RL-Align/RL-Kernel/pull/931)
 
 ## Forward latency and memory (H100 NVL, `cn270.fast`)
 
-The benchmark used five warmups and 20 synchronized samples per backend and case at `T=1, 8, 64, 512, 2048, 4096`. It records median CUDA-event and synchronized wall times, along with peak allocated PyTorch memory above resident inputs. The native baseline uses PyTorch BF16 linears, eager SiTU-GLU, HF-order RMSNorm, and stable PyTorch sort with a histogram for dispatch. The native dispatch uses valid precomputed routes. The strict dispatch includes contract validation. [Per-sample data](h100-nvl-benchmark.json)
+The table shows the original measurements from allocation `19837928`. The post-review rerun on allocation `19854379` completed all 30 cases. Incremental peak allocations matched the table for every strict and native case.
+
+The benchmark used five warmups and 20 synchronized samples per backend and case at `T=1, 8, 64, 512, 2048, 4096`. It records median CUDA-event and synchronized wall times, along with peak allocated PyTorch memory above resident inputs. The native baseline uses PyTorch BF16 linears, eager SiTU-GLU, HF-order RMSNorm, and stable PyTorch sort with a histogram for dispatch. The native dispatch uses valid precomputed routes. The strict dispatch includes contract validation.
 
 | Operator | T | Strict ms | Native ms | Strict peak MiB | Native peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -59,7 +62,7 @@ The benchmark used five warmups and 20 synchronized samples per backend and case
 
 ## Reproduce
 
-Run the following from the main checkout inside the Hopper Slurm step. Use `CUDA_VISIBLE_DEVICES=""` with pytest for the CPU run.
+Run the following from the main checkout inside the Hopper Slurm step. Use `CUDA_VISIBLE_DEVICES=""` with pytest for the CPU run. The benchmark writes per-sample results to the local, Git-ignored `artifacts/` directory.
 
 ```bash
 source /scratch/jw10301/rl-kernel-setup/activate.sh
@@ -69,8 +72,9 @@ export TRITON_CACHE_DIR="$TMPDIR/triton"
 mkdir -p "$TMPDIR" "$TRITON_CACHE_DIR"
 python -c 'import rl_engine, rl_engine._C as ext; print(rl_engine.__file__, ext.__file__)'
 python -m pytest -q -ra tests/ops/moe/test_latent_expert_mapping_k31.py
+mkdir -p artifacts/kimi-k31-latent-moe-mapping
 python benchmarks/benchmark_kimi_k31_latent_moe_mapping.py \
-  --json docs/assets/validation/kimi-k31-latent-moe-mapping/h100-nvl-benchmark.json
+  --json artifacts/kimi-k31-latent-moe-mapping/benchmark.json
 ```
 
 When PR #931's native CUDA `situ_glu` is installed (or built alongside this checkout), reproduce the 12 exhaustive finite-BF16 forward/backward parity sweeps (783,360 forward values, 1,566,720 backward values) via:

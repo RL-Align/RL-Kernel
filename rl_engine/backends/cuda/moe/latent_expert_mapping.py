@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import cast
 
@@ -18,7 +19,7 @@ from rl_engine.contracts.operators.latent_moe import (
     SITU_LINEAR_BETA,
     LatentMoEContractError,
 )
-from rl_engine.ops.autograd.canonical_backward import CanonicalBackwardSession
+from rl_engine.ops.autograd.canonical_backward import CanonicalBackwardSession, CanonicalRowOrder
 
 try:
     import triton
@@ -155,6 +156,8 @@ def require_sm90(device: torch.device) -> None:
 
 def matmul(a: Tensor, b: Tensor) -> Tensor:
     """BF16 operands, one full FP32 accumulation per output tile, one BF16 store."""
+    # Triton reads raw storage, including when a strided view carries a lazy sign.
+    a, b = a.resolve_neg(), b.resolve_neg()
     m, k = a.shape
     n = b.shape[1]
     if k == 0:
@@ -174,8 +177,9 @@ class ParameterReduction:
     session: CanonicalBackwardSession | None
     parameter_id: str | None
     slot: int | None
-    order: Tensor | None = None
+    order: CanonicalRowOrder | None = None
     empty_in_session: bool = False
+    fixed_size: bool = False
 
 
 class _Linear(torch.autograd.Function):
@@ -207,16 +211,16 @@ class _Linear(torch.autograd.Function):
                 )
             elif reduction.session is None:
                 assert reduction.order is not None
-                if reduction.order.numel() == 0:
-                    dw = torch.zeros_like(weight)
-                else:
-                    dw = reducer(
-                        x.index_select(0, reduction.order), dy.index_select(0, reduction.order)
-                    )
+                dw = reducer(reduction.order.select(x), reduction.order.select(dy))
             else:
                 assert reduction.parameter_id is not None and reduction.slot is not None
                 dw = reduction.session.submit_linear(
-                    reduction.parameter_id, reduction.slot, x, dy, reducer
+                    reduction.parameter_id,
+                    reduction.slot,
+                    x,
+                    dy,
+                    reducer,
+                    fixed_size=reduction.fixed_size,
                 )
         return dx, dw, None
 
@@ -225,17 +229,34 @@ def linear(x: Tensor, weight: Tensor, reduction: ParameterReduction | None) -> T
     return cast(Tensor, _Linear.apply(x, weight, reduction))
 
 
+# The native RMSNorm kernels compute row * H in signed int32. Bound each launch
+# even when the loaded extension predates this operator. Only row-local work
+# is chunked, so dgamma is still reduced once over the entire logical batch.
+_RMSNORM_MAX_ELEMENTS = torch.iinfo(torch.int32).max
+
+
+def _rmsnorm_chunks(x: Tensor) -> Iterator[slice]:
+    rows = _RMSNORM_MAX_ELEMENTS // x.shape[1]
+    for start in range(0, x.shape[0], rows):
+        yield slice(start, start + rows)
+
+
 class _RMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, reduction):
         from rl_engine.backends.extension import _C
 
         with torch.cuda.device(x.device):
-            if x.shape[0]:
+            if 0 < x.numel() <= _RMSNORM_MAX_ELEMENTS:
                 y, rstd = _C.rmsnorm_forward(x, weight, RMS_NORM_EPS)
             else:
                 y = torch.empty_like(x)
-                rstd = x.new_empty((0,), dtype=torch.float32)
+                rstd = x.new_empty((x.shape[0],), dtype=torch.float32)
+                for chunk in _rmsnorm_chunks(x):
+                    yc, rc = _C.rmsnorm_forward(x[chunk], weight, RMS_NORM_EPS)
+                    y[chunk].copy_(yc)
+                    rstd[chunk].copy_(rc)
+                    del yc, rc
         ctx.save_for_backward(x, weight, rstd)
         ctx.reduction = reduction
         return y
@@ -246,11 +267,18 @@ class _RMSNorm(torch.autograd.Function):
         from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32, rmsnorm_dweight_rows_fp32
 
         x, weight, rstd = ctx.saved_tensors
-        dy = dy.contiguous()
+        dy = dy.resolve_neg().contiguous()
         dx, dw = None, None
         with torch.cuda.device(x.device):
             if ctx.needs_input_grad[0]:
-                dx = _C.rmsnorm_backward_dx(dy, x, weight, rstd) if x.shape[0] else dy
+                if 0 < x.numel() <= _RMSNORM_MAX_ELEMENTS:
+                    dx = _C.rmsnorm_backward_dx(dy, x, weight, rstd)
+                else:
+                    dx = torch.empty_like(x)
+                    for chunk in _rmsnorm_chunks(x):
+                        dx[chunk].copy_(
+                            _C.rmsnorm_backward_dx(dy[chunk], x[chunk], weight, rstd[chunk])
+                        )
             if ctx.needs_input_grad[1]:
                 rows = rmsnorm_dweight_rows_fp32(x, dy, rstd=rstd)
 
@@ -271,14 +299,15 @@ class _RMSNorm(torch.autograd.Function):
                     )
                 elif reduction.session is None:
                     assert reduction.order is not None
-                    if reduction.order.numel() == 0:
-                        dw = torch.zeros_like(weight)
-                    else:
-                        dw = reducer(rows.index_select(0, reduction.order))
+                    dw = reducer(reduction.order.select(rows))
                 else:
                     assert reduction.parameter_id is not None and reduction.slot is not None
                     dw = reduction.session.submit_rows(
-                        reduction.parameter_id, reduction.slot, rows, reducer
+                        reduction.parameter_id,
+                        reduction.slot,
+                        rows,
+                        reducer,
+                        fixed_size=reduction.fixed_size,
                     )
         return dx, dw, None
 
@@ -288,7 +317,10 @@ def rmsnorm(x: Tensor, weight: Tensor, reduction: ParameterReduction | None) -> 
 
     if not hasattr(_C, "rmsnorm_forward") or not hasattr(_C, "rmsnorm_backward_dx"):
         raise LatentMoEContractError("strict latent RMSNorm requires the CUDA RMSNorm extension")
-    return cast(Tensor, _RMSNorm.apply(x.contiguous(), weight.contiguous(), reduction))
+    return cast(
+        Tensor,
+        _RMSNorm.apply(x.resolve_neg().contiguous(), weight.resolve_neg().contiguous(), reduction),
+    )
 
 
 def _situ_api():
@@ -312,7 +344,7 @@ def _situ_terms(packed: Tensor) -> tuple[Tensor, Tensor, Tensor]:
 class _StandaloneSiTUGLU(torch.autograd.Function):
     @staticmethod
     def forward(ctx, packed):
-        packed = packed.contiguous()
+        packed = packed.resolve_neg().contiguous()
         ctx.save_for_backward(packed)
         inter = packed.shape[-1] // 2
         out_shape = (*packed.shape[:-1], inter)
@@ -342,7 +374,7 @@ class _StandaloneSiTUGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         (packed,) = ctx.saved_tensors
-        dy = dy.to(packed.dtype).contiguous()
+        dy = dy.resolve_neg().to(packed.dtype).contiguous()
         if packed.numel() == 0:
             return torch.empty_like(packed)
         if packed.is_cuda and triton is not None:
@@ -381,7 +413,7 @@ def standalone_situ_glu(packed: Tensor) -> Tensor:
 def situ_glu(packed: Tensor) -> Tensor:
     op = _situ_api()
     if op is not None and packed.numel():
-        return cast(Tensor, op(packed, beta=SITU_BETA, linear_beta=SITU_LINEAR_BETA))
+        return cast(Tensor, op(packed.resolve_neg(), beta=SITU_BETA, linear_beta=SITU_LINEAR_BETA))
     return standalone_situ_glu(packed)
 
 

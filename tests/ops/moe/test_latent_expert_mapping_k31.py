@@ -29,7 +29,7 @@ from rl_engine.contracts.operators.latent_moe import (
     LatentMoEContractError,
 )
 from rl_engine.ops import activation
-from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+from rl_engine.ops.autograd.canonical_backward import CanonicalRowOrder, canonical_backward_session
 from rl_engine.ops.moe.latent_expert_mapping import (
     K31ExpertDispatchMap,
     build_k31_expert_dispatch_map,
@@ -347,6 +347,47 @@ def test_final_add():
     _bits(ds, dy)
 
 
+def test_reference_disables_ambient_autocast(device):
+    x = torch.tensor([[1.0, 1.0]], device=device, requires_grad=True)
+    w = torch.tensor([[1.0, 1.0 / 256]], device=device, requires_grad=True)
+    gamma = torch.ones_like(x[0])
+    expected_norm = reference_latent_norm_up_proj(x, gamma, w)
+    expected_mlp = reference_shared_experts_mlp(x, w, w, w.t())
+    with torch.autocast(device, dtype=torch.bfloat16):
+        out = reference_latent_down_proj(x, w)
+        assert out.dtype == torch.float32 and out.item() == 1.00390625
+        _bits(reference_latent_norm_up_proj(x, gamma, w), expected_norm)
+        _bits(reference_shared_experts_mlp(x, w, w, w.t()), expected_mlp)
+        with reference_math(device):
+            dx, dw = torch.autograd.grad(out.sum(), (x, w))
+        _bits(dx, w)
+        _bits(dw, x)
+        assert torch.is_autocast_enabled(device)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_fixed_size_order_checks_active_keys_and_masks_nonfinite_padding(dtype):
+    keys = torch.tensor(
+        [[-1, 0], [0, 1], [torch.iinfo(dtype).max, 0], [0, -2], [-1, 0]], dtype=dtype
+    )
+    values = torch.tensor([[float("nan")], [1.0], [2.0], [3.0], [float("inf")]])
+    order = CanonicalRowOrder.from_keys(keys, fixed_size=True)
+    _bits(order.select(values), torch.tensor([[3.0], [1.0], [2.0], [0.0], [0.0]]))
+    with pytest.raises(RuntimeError, match="duplicate active logical keys"):
+        CanonicalRowOrder.from_keys(keys[[0, 1, 1]], fixed_size=True)
+
+
+def test_fixed_size_session_rejects_duplicate_keys_across_chunks():
+    # Exercise the same assertion on CPU without invalidating a CUDA context.
+    keys = torch.tensor([[1, 2], [-1, -1]])
+    x = torch.ones(2, 1)
+    with canonical_backward_session() as session:
+        slots = [session.register("w", keys) for _ in range(2)]
+        assert session.submit_linear("w", slots[0], x, x, torch.mul, fixed_size=True) is None
+        with pytest.raises(RuntimeError, match="duplicate active logical keys"):
+            session.submit_linear("w", slots[1], x, x, torch.mul, fixed_size=True)
+
+
 def _random(shape: tuple[int, ...], generator: torch.Generator, scale: float = 1.0) -> Tensor:
     return (torch.randn(shape, device="cuda", generator=generator) * scale).bfloat16()
 
@@ -499,6 +540,90 @@ def test_reduced_parameter_bits_across_order_and_microbatches(name, key_width):
     for chunks in ([[3, 1, 4, 0, 2]], [[2, 0], [3, 4, 1]], [[4], [3], [1], [2], [0]]):
         for original, variant in zip(baseline, reduce(chunks), strict=True):
             _bits(original, variant)
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_session_fresh_transposes_and_distinct_packed_slices():
+    # BF16 would round (256 + 1) + 1 to 256 if each chunk reduced separately.
+    kw = {"device": "cuda", "dtype": torch.bfloat16}
+    packed = torch.zeros((2, HIDDEN_SIZE, LATENT_SIZE), requires_grad=True, **kw)
+    x = torch.zeros((3, HIDDEN_SIZE), **kw)
+    x[:, 0] = torch.tensor([256.0, 1.0, 1.0], **kw)
+    dy = torch.zeros((3, LATENT_SIZE), **kw)
+    dy[:, 0] = 1
+    keys = torch.tensor([[0, 0], [0, 1], [0, 2]], device="cuda")
+    with canonical_backward_session() as session:
+        first = k31_latent_down_proj(x[:2], packed[0].t(), logical_keys=keys[:2])
+        with pytest.raises(LatentMoEContractError, match="across chunks"):
+            k31_latent_down_proj(x[:1], packed[0].t(), logical_keys=keys[:1])
+        last = k31_latent_down_proj(x[2:], packed[0].t(), logical_keys=keys[2:])
+        other = k31_latent_down_proj(x[1:], packed[1].t(), logical_keys=keys[1:])
+        (dw,) = torch.autograd.grad((first, last, other), packed, (dy[:2], dy[2:], dy[1:]))
+        session.validate_complete()
+    assert dw[:, 0, 0].tolist() == [258.0, 2.0]
+    assert dw.count_nonzero().item() == 2
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", ["down", "norm_up", "situ"])
+def test_lazy_negative_views(name):
+    if name == "situ":
+        op = cuda.standalone_situ_glu
+        x = torch.randn(2, 1024, device="cuda", dtype=torch.bfloat16)
+        weights = ()
+        dy = torch.randn_like(x[:, :512])
+    else:
+        op, _ = OPERATORS[name]
+        x, weights, dy = _inputs(name, 2, trainable=False)
+
+    def run(inputs, grad):
+        leaves = tuple(t.requires_grad_() for t in inputs)
+        y = op(*leaves)
+        return y, *torch.autograd.grad(y, leaves, grad)
+
+    for pos in range(len(weights) + 2):
+        args = tuple(
+            torch._neg_view(t.detach()) if i == pos else t.detach()
+            for i, t in enumerate((x, *weights, dy))
+        )
+        assert args[pos].is_neg()
+        actual = run(args[:-1], args[-1])
+        expected = run([t.detach().resolve_neg() for t in args[:-1]], args[-1].resolve_neg())
+        for got, ref in zip(actual, expected, strict=True):
+            _bits(got, ref)
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_rmsnorm_chunking_preserves_global_gamma_gradient(monkeypatch):
+    from rl_engine import _C
+
+    x, (gamma, _), _ = _inputs("norm_up", 5, trainable=True)
+    x.requires_grad_()
+    dy = torch.randn_like(x)
+
+    def run():
+        y = cuda.rmsnorm(x, gamma, None)
+        return y, *torch.autograd.grad(y, (x, gamma), dy)
+
+    baseline = run()
+    launches = []
+
+    def record(fn):
+        def wrapper(rows, *args):
+            launches.append(rows.shape[0])
+            return fn(rows, *args)
+
+        return wrapper
+
+    monkeypatch.setattr(cuda, "_RMSNORM_MAX_ELEMENTS", 2 * LATENT_SIZE + 1)
+    for symbol in ("rmsnorm_forward", "rmsnorm_backward_dx"):
+        monkeypatch.setattr(_C, symbol, record(getattr(_C, symbol)))
+    for got, ref in zip(run(), baseline, strict=True):
+        _bits(got, ref)
+    assert launches == [2, 2, 1, 2, 2, 1]
 
 
 @pytest.mark.cuda_only
@@ -757,3 +882,48 @@ def test_projection_cuda_graph_forward_and_backward(name):
         graph.replay()
         for graph_value, eager_value in zip(captured, run(), strict=True):
             _bits(graph_value, eager_value)
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", OPERATORS)
+@pytest.mark.parametrize("in_session", [False, True])
+def test_keyed_cuda_graph_replays_different_active_rows(name, in_session):
+    op, _ = OPERATORS[name]
+    # Cross a GEMM K-tile boundary and change which chunks have active keys.
+    tokens = 67
+    x, weights, dy = _inputs(name, tokens, trainable=True)
+    x.requires_grad_()
+    ids = torch.arange(tokens, device=x.device)
+    keys = torch.stack((ids % 3, -ids, ids % 2), dim=1)
+    keys[:3] = -1
+
+    def run():
+        if not in_session:
+            y = op(x, *weights, logical_keys=keys)
+            return y, *torch.autograd.grad(y, (x, *weights), dy)
+        with canonical_backward_session() as session:
+            y = torch.cat(
+                [op(x[s], *weights, logical_keys=keys[s]) for s in (slice(0, 3), slice(3, None))]
+            )
+            grads = torch.autograd.grad(y, (x, *weights), dy)
+            session.validate_complete()
+            return y, *grads
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        run()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = run()
+        rank = (ids * 17) % tokens
+        for active in (tokens, 3, 0, 64):
+            keys[:, 0].copy_(torch.where(rank < active, tokens - rank, -1))
+            keys[rank >= active] = -1
+            if active:
+                keys[0, 0] = torch.iinfo(torch.int64).max
+            graph.replay()
+            for got, ref in zip(captured, run(), strict=True):
+                _bits(got, ref)
+    torch.cuda.current_stream().wait_stream(stream)
