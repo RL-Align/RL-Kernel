@@ -1,27 +1,35 @@
 # Kimi K3.1 MXFP4 dequantization validation on H200
 
-NVIDIA H200 SM90 on `cn271`, Slurm `19795454`, PyTorch `2.14.0+cu130`, CUDA `13.0`.
+NVIDIA H200 SM90 on `cn271` (Slurm `19795454`, initial validation & exclusive GPU benchmark)
+and `cn275` (Slurm `19837927`, final review-hardened suite), PyTorch `2.14.0+cu130`, CUDA `13.0`.
 The extension was built for `sm_90a` with node-local build intermediates. Disassembly
 showed 128-bit loads on both aligned variants and 64-bit addresses in the dequantization kernels.
 
 ## Correctness
 
-- H200 pytest for the K31 and existing MX suites passed 82 tests. The two optional full
-  Shard #2 cases skipped because `RLK_KIMI_K31_SHARD_PATH` was unset.
-- CPU-only pytest passed 58 tests and skipped 26. The layout suite passed 40 tests and
-  skipped the CUDA extension smoke test on CPU.
+- H200 pytest for the K31 and existing MX suites passed **88 tests** and skipped **2**
+  on `cn275` (`19837927`). The two optional full Shard #2 cases skip unless
+  `RLK_KIMI_K31_SHARD_PATH` is set.
+- CPU-only pytest passed **62 tests** and skipped **28** (26 Hopper SM90 tests plus the two
+  optional full Shard #2 cases). The layout suite passed **40 tests** and skipped the CUDA
+  extension smoke test on CPU.
 - All 4,080 distinct nibble/code pairs and 10,240 Shard #2 first-row weights matched the
   independent oracle in FP32 and BF16 with zero raw-bit differences. Full-shape tests
   crossed `INT32_MAX` packed bytes and exercised the unaligned scalar path through both
   the direct binding and raw eager public API. [Shard #2 regression vectors](shard-02-first-rows.json)
 - The tests consumed Item 07’s published golden synthesizer and fixture entry at
   `6020a07`. Both CUDA Graph paths passed, including static input alias mutation, sticky
-  faults across `inf → 1.0`, and eager rejection of invalid scales and requant inputs.
-  [Item 07](https://github.com/RL-Align/RL-Kernel/pull/970)
+  faults across `inf → 1.0`, eager rejection of non-finite routing even when
+  `allow_dynamic_routing_in_graph=True`, lazy negative-bit view (`is_neg()`) handling,
+  wrong/mixed layer and duplicate expert rejection, `actorder`/`block_structure`/`weight_g_idx`
+  rejection (while permitting omitted `actorder`/`block_structure`), and eager rejection of
+  invalid scales and requant inputs. [Item 07](https://github.com/RL-Align/RL-Kernel/pull/970)
 
 ## Exclusive GPU measurements
 
-The measured D2D copy roof was **4.133 TB/s**.
+Measured on `cn271` (Slurm `19795454`); subsequent review-hardening commits modified only
+Python validation/dispatch and a host-side `!t.is_neg()` guard, leaving all device kernel code
+unchanged. The measured D2D copy roof was **4.133 TB/s**.
 Each case used five warmups and 20 CUDA-event samples. A copy between two 256 MiB
 buffers preceded each sample to reduce L2 reuse. Effective bandwidth counts packed and
 scale input bytes plus BF16 output bytes. Incremental peak memory measures live
