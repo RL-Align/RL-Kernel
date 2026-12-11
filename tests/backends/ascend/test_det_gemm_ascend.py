@@ -206,7 +206,17 @@ class TestAscendDetGemmCorrectness:
         # tolerance suffices against the reference.
         torch.testing.assert_close(out, ref.float(), atol=_ATOL, rtol=_RTOL)
 
-    @pytest.mark.parametrize("shape", [(128, 128, 128), (31, 70, 65), (2, 17, 32), (2, 32, 129)])
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            (128, 128, 128),
+            (31, 70, 65),
+            (2, 17, 32),
+            (2, 32, 129),
+            (128, 4096, 12288),  # Qwen3-8B FFN gate/up
+            (128, 12288, 4096),  # Qwen3-8B FFN down
+        ],
+    )
     def test_rhs_transposed_layout_matches_forward_bitwise(self, shape):
         m, k, n = shape
         op = _get_op()
@@ -401,6 +411,9 @@ class TestAscendDetGemmBackward:
         op.linear(x, w).backward(g)
 
         expected = _C_npu.det_gemm_ascend_db_transposed(x.detach(), g)
+        expected_da = _C_npu.det_gemm_ascend_fwd(g, w.detach())
+        assert tuple(x.grad.shape) == (tokens, k)
+        assert torch.equal(x.grad, expected_da)
         assert w.grad.shape == (n, k)
         assert torch.equal(w.grad, expected)
 
@@ -429,6 +442,27 @@ class TestAscendDetGemmBackward:
 
         weight = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
         assert _use_direct_weight_grad(weight, tokens) is expected
+
+    def test_direct_weight_grad_budget_forces_fallback(self, monkeypatch):
+        import rl_engine.backends.ascend.gemm.det_gemm as det_gemm
+        from rl_engine.ops.autograd.backward_runtime import (
+            reset_backward_runtime,
+            snapshot_backward_runtime,
+        )
+
+        monkeypatch.setattr(det_gemm, "_DIRECT_DW_MAX_COPY_ELEMS", 1)
+        op = _get_op()
+        x = _rand(128, 4096, seed=53).requires_grad_(True)
+        w = _rand(12288, 4096, seed=54).requires_grad_(True)
+        g = _rand(128, 12288, seed=55)
+        reset_backward_runtime()
+        op.linear(x, w).backward(g)
+
+        fwd = "rl_engine._C_npu.det_gemm_ascend_fwd"
+        assert snapshot_backward_runtime()["det_gemm"]["kernel_ids"] == [
+            fwd,
+            "rl_engine._C_npu.det_gemm_ascend_db_transposed",
+        ]
 
     def test_db_transposed_large_reduction_over_32768(self):
         # Long-context weight gradient: R = M > 32768 must succeed and match db.t().
