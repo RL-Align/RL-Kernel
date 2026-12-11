@@ -455,6 +455,26 @@ class RolloutTrace:
         self.subnodes = subnode.SubnodeBuffer(self.batch)
         subnode.install(self.model.model.layers, subnode.vllm_modules, self.subnode)
         self.model.model.subnode_hook = self.embedding
+        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+        # A7: vLLM's own attention backend owns the paged cache layout, so the final KV
+        # state is assembled from the projected keys/values each step instead.
+        self.kv_parts = None
+        if ablation.active("attention"):
+            self.kv_parts = {}
+            for index, layer in enumerate(self.model.model.layers):
+                if (index + 1) % 4 == 0:
+                    self.kv_parts[index] = {row: ([], []) for row in range(self.batch)}
+                    layer.self_attn.shared_kv_tap = self._kv_tap(index)
+
+    def _kv_tap(self, layer_index):
+        def tap(key, value):
+            for row, begin, end, _computed in self.current:
+                keys, values = self.kv_parts[layer_index][row]
+                keys.append(key[begin:end].detach().cpu())
+                values.append(value[begin:end].detach().cpu())
+
+        return tap
 
     def embedding(self, name, packed):
         for row, begin, end, computed in self.current:
@@ -621,6 +641,17 @@ class RolloutTrace:
                     self.states[layer_index]["recurrent_state"][row] = (
                         recurrent[slot].detach().cpu().clone()
                     )
+        elif self.kv_parts is not None:
+            for row, begin, end, computed in self.current:
+                length = computed + end - begin
+                if length != self.prompt_length + 15:
+                    continue
+                keys, values = self.kv_parts[layer_index][row]
+                for name, parts in (("key", keys), ("value", values)):
+                    tensor = torch.cat(parts, dim=0)
+                    if tensor.shape != (length, 256):
+                        raise ValueError("Tapped KV rows do not cover the consumed inputs")
+                    self.states[layer_index][name][row] = tensor.reshape(1, length, 256).clone()
         else:
             attention = layer.self_attn.attn
             meta, cache = metadata[attention.layer_name], attention.kv_cache
@@ -674,12 +705,17 @@ class RolloutTrace:
             dtype=torch.int64,
         )
         selected = local.index_select(0, rows)
-        contract = qwen_logprob_contract(
-            selected, rank=self.rank, world_size=4, role=LogprobRole.INFER
-        )
-        logp, _, _ = shared_logprob(
-            selected, targets, contract=contract, tp_group=self.model.shared_tp_group
-        )
+        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+        if ablation.active("logprob"):
+            logp = ablation.stock_logprob_rollout(full.index_select(0, rows), targets)
+        else:
+            contract = qwen_logprob_contract(
+                selected, rank=self.rank, world_size=4, role=LogprobRole.INFER
+            )
+            logp, _, _ = shared_logprob(
+                selected, targets, contract=contract, tp_group=self.model.shared_tp_group
+            )
         for count, (index, row, position) in enumerate(eligible):
             if position not in range(16) or self.responses[row, position] != -1:
                 raise ValueError("Sampling observation has a duplicate or invalid response offset")
@@ -725,6 +761,9 @@ class RolloutTrace:
         self.model.shared_logits_hook = None
         subnode.remove(self.model.model.layers, subnode.vllm_modules)
         self.model.model.subnode_hook = None
+        for layer in self.model.model.layers:
+            if hasattr(layer, "self_attn"):
+                layer.self_attn.shared_kv_tap = None
         return {
             "rank": self.rank,
             "path": str(path),
@@ -841,7 +880,27 @@ def _new_engine(identity):
 
 
 def engine_arguments(identity, architecture):
-    """Keep explicit engine arguments independently checkable against pinned vLLM."""
+    """Keep explicit engine arguments independently checkable against pinned vLLM.
+
+    An ablated identity (A4/A4b, A7) lets vLLM choose its own GDN prefill kernel or
+    attention backend; every other argument is the strict one.
+    """
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    row = ablation.row_of(identity)
+    components = ablation.ROWS[row].components if row is not None else frozenset()
+    arguments = _strict_engine_arguments(identity, architecture)
+    if components & {"gdn_core", "gdn_conv"}:
+        arguments["additional_config"] = {
+            **arguments["additional_config"],
+            "gdn_prefill_backend": "auto",
+        }
+    if "attention" in components:
+        del arguments["attention_config"]
+    return arguments
+
+
+def _strict_engine_arguments(identity, architecture):
     return dict(
         model=identity["checkpoint"],
         tokenizer=identity["checkpoint"],

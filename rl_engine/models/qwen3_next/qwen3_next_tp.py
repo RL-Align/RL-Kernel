@@ -14,7 +14,10 @@ import torch.distributed as dist
 
 def _reduce(value, group):
     from rl_engine.distributed.algorithms.collectives import collective_for_group
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
 
+    if ablation.active("tp_reduce"):
+        return ablation.stock_reduce(value, group)
     collective = collective_for_group(group, min_size_bytes=value.numel() * value.element_size())
     if collective is None:
         raise RuntimeError("Qwen3-Next TP reduction needs a process group")
