@@ -146,6 +146,7 @@ def test_rms_norm_prioritizes_cuda_when_extension_symbols_exist(monkeypatch, cap
     from rl_engine.backends import extension as base_module
 
     monkeypatch.setattr(registry_module.device_ctx, "device_type", "cuda")
+    monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda: capability)
     monkeypatch.setattr(base_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(base_module, "_C", extension)
@@ -166,6 +167,7 @@ def test_rms_norm_stays_native_without_full_cuda_extension(monkeypatch, availabl
     from rl_engine.backends import extension as base_module
 
     monkeypatch.setattr(registry_module.device_ctx, "device_type", "cuda")
+    monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda: (10, 0))
     monkeypatch.setattr(base_module, "_EXT_AVAILABLE", available)
     monkeypatch.setattr(base_module, "_C", extension)
