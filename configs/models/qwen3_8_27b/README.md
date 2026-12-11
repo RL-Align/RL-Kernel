@@ -1,0 +1,33 @@
+# Qwen3.8-27B pinned identity
+
+This directory pins the foundation inputs for RFC #954 rows 01 and 02.
+
+| File | Purpose |
+| --- | --- |
+| `checkpoint_manifest.json` | Row 01: HuggingFace revision, 10 non-weight artifacts, the safetensors index, and all 18 weight shards with size and SHA-256 |
+| `arch_fingerprint.json` | Row 02: machine-checkable architecture, RoPE, norm, GDN layout and 1,199-key weight schema |
+| `release_config.json` | Byte-identical copy of the pinned upstream `config.json` used by the offline tests |
+
+## Provenance
+
+- Model: `Qwen/Qwen3.8-27B`
+- Revision: `37561816e66b5b9153b1b64c10968c18c1e6f4a0`
+- License: Apache-2.0
+- Weight index: 1,199 tensors, 18 shards, 55,562,855,904 bytes
+- `config.json` SHA-256: `191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab`
+
+The shard digests are the HuggingFace LFS SHA-256 values for the pinned revision.
+They are not recomputed from tensor data at import time.
+
+## Reproduce the offline checks
+
+```bash
+python -m pytest tests/models/qwen3_8 -q
+python -m rl_engine.models.qwen3_8.checkpoint_identity \
+  --checkpoint-dir "$QWEN38_CHECKPOINT_DIR" --verify-shards none --json
+python -m rl_engine.models.qwen3_8.arch_fingerprint --json
+```
+
+Use `--verify-shards all` to stream and hash all 18 shards. A metadata-only
+check (the default) verifies every non-weight artifact and binds the index to
+the pinned shard set without reading 55.6 GB of weights.

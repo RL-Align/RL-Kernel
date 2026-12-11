@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""CPU-only tests for the Qwen3.8-27B architecture fingerprint."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+
+import pytest
+
+from rl_engine.models.qwen3_8.arch_fingerprint import (
+    EXPECTED_KEYSET_SHA256,
+    EXPECTED_LAYER_TYPES,
+    EXPECTED_TENSOR_COUNT,
+    ArchFingerprint,
+    ArchFingerprintError,
+    default_release_config_path,
+    load_arch_fingerprint,
+    load_release_config,
+    render_model_identity_table,
+    validate_release_config,
+)
+from rl_engine.models.qwen3_8.checkpoint_identity import load_checkpoint_manifest
+
+
+def _release_config():
+    return copy.deepcopy(dict(load_release_config()))
+
+
+def test_committed_fingerprint_matches_release_config():
+    fingerprint = load_arch_fingerprint()
+    fingerprint.verify_release_config()
+    assert fingerprint.model_id == "Qwen/Qwen3.8-27B"
+    assert fingerprint.revision == "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+    assert fingerprint.text_config["num_hidden_layers"] == 64
+    assert fingerprint.text_config["hidden_size"] == 5120
+    assert fingerprint.text_config["vocab_size"] == 248320
+    assert fingerprint.text_config["rotary_dim"] == 64
+    assert fingerprint.text_config["layer_type_counts"] == {
+        "linear_attention": 48,
+        "full_attention": 16,
+    }
+    assert fingerprint.text_config["full_attention_layer_indices"] == list(range(3, 64, 4))
+
+
+def test_release_config_copy_is_byte_identical():
+    path = default_release_config_path()
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+        "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab"
+    )
+
+
+def test_committed_fingerprint_layer_schedule():
+    text = load_arch_fingerprint().text_config
+    assert tuple(text["layer_types"]) == EXPECTED_LAYER_TYPES
+    assert len(text["layer_types"]) == 64
+    assert text["layer_types"].count("linear_attention") == 48
+    assert text["layer_types"].count("full_attention") == 16
+
+
+def test_model_identity_table_regenerates_from_fingerprint():
+    table = render_model_identity_table(load_arch_fingerprint())
+    assert "1,199 tensors" in table
+    assert "55,562,855,904 bytes" in table
+    assert "48 linear_attention + 16 full_attention" in table
+    assert "partial 64/256" in table
+    assert "interleaved [11, 11, 10]" in table
+    assert "`1+w` RMSNorm (FP32, eps 1e-6)" in table
+
+
+def test_committed_fingerprint_weight_schema():
+    schema = load_arch_fingerprint().weight_schema
+    assert schema["tensor_count"] == EXPECTED_TENSOR_COUNT == 1199
+    assert schema["keyset_sha256"] == EXPECTED_KEYSET_SHA256
+    assert schema["shard_count"] == 18
+    assert schema["text_linear_layers"] == 48
+    assert schema["text_full_layers"] == 16
+    assert schema["vision_blocks"] == 27
+    assert schema["mtp_layers"] == 1
+    assert schema["total_size_bytes"] == 55_562_855_904
+    templates = {item["key"]: item for item in schema["tensor_templates"]}
+    assert templates["lm_head.weight"]["shape"] == [248320, 5120]
+    assert templates["model.language_model.layers.{i}.self_attn.q_proj.weight"]["shape"] == [
+        12288,
+        5120,
+    ]
+    assert templates["model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight"]["shape"] == [
+        10240,
+        5120,
+    ]
+    assert templates["model.language_model.layers.{i}.linear_attn.A_log"]["shape"] == [48]
+    assert templates["model.language_model.layers.{i}.linear_attn.conv1d.weight"]["shape"] == [
+        10240,
+        1,
+        4,
+    ]
+
+
+def test_fingerprint_semantics_are_pinned():
+    semantics = load_arch_fingerprint().raw["semantics"]
+    assert semantics["rms_norm"]["stored_weight"] == "zero_centered_gamma"
+    assert semantics["rms_norm"]["compute"] == "output * (1.0 + weight.float())"
+    assert semantics["gdn_norm"]["activation"] == "silu"
+    assert semantics["gdn_norm"]["gate_dtype"] == "float32"
+    assert semantics["attention_output_gate"]["activation"] == "sigmoid"
+    assert semantics["attention_output_gate"]["q_proj_out"] == 12288
+    assert semantics["gdn_projection"]["split_sizes"] == [2048, 2048, 6144]
+    assert semantics["gdn_projection"]["conv_channels"] == 10240
+    assert semantics["gdn_gates"]["A_log_dtype"] == "BF16"
+    assert semantics["gdn_gates"]["dt_bias_dtype"] == "BF16"
+    assert semantics["mtp"] == "phase_b_only"
+    assert semantics["vision"] == "phase_b_only"
+
+
+def test_fingerprint_binds_row_01_manifest():
+    fingerprint = load_arch_fingerprint()
+    manifest = load_checkpoint_manifest()
+    fingerprint.verify_manifest(manifest)
+
+
+def test_fingerprint_rejects_manifest_revision_mismatch():
+    fingerprint = load_arch_fingerprint()
+    raw = dict(fingerprint.raw)
+    raw["revision"] = "0" * 40
+    forged = ArchFingerprint(raw=raw, path=fingerprint.path)
+    with pytest.raises(ArchFingerprintError, match="revision"):
+        forged.verify_manifest(load_checkpoint_manifest())
+
+
+def test_fingerprint_rejects_config_hash_mismatch():
+    fingerprint = load_arch_fingerprint()
+    raw = dict(fingerprint.raw)
+    raw["config_sha256"] = "0" * 64
+    forged = ArchFingerprint(raw=raw, path=fingerprint.path)
+    with pytest.raises(ArchFingerprintError, match="config_sha256"):
+        forged.verify_release_config()
+
+
+def test_rejects_qwen3_next():
+    config = _release_config()
+    config["model_type"] = "qwen3_next"
+    config["text_config"]["model_type"] = "qwen3_next_text"
+    config["text_config"]["hidden_size"] = 2048
+    config["text_config"]["linear_num_value_heads"] = 32
+    with pytest.raises(ArchFingerprintError, match="Qwen3-Next"):
+        validate_release_config(config)
+
+
+def test_rejects_qwen36():
+    config = _release_config()
+    config["model_type"] = "qwen3_6"
+    with pytest.raises(ArchFingerprintError, match="Qwen3.6"):
+        validate_release_config(config)
+
+
+def test_rejects_qwen4_exp():
+    config = _release_config()
+    config["model_type"] = "qwen4_exp"
+    with pytest.raises(ArchFingerprintError, match="Qwen4"):
+        validate_release_config(config)
+
+
+def test_rejects_changed_gdn_geometry():
+    config = _release_config()
+    config["text_config"]["linear_num_value_heads"] = 32
+    with pytest.raises(ArchFingerprintError, match="linear_num_value_heads"):
+        validate_release_config(config)
+
+
+def test_rejects_changed_attention_geometry():
+    config = _release_config()
+    config["text_config"]["num_key_value_heads"] = 8
+    with pytest.raises(ArchFingerprintError, match="num_key_value_heads"):
+        validate_release_config(config)
+
+
+def test_rejects_wrong_layer_schedule():
+    config = _release_config()
+    config["text_config"]["layer_types"][3] = "linear_attention"
+    with pytest.raises(ArchFingerprintError, match="48 linear_attention"):
+        validate_release_config(config)
+
+
+def test_rejects_wrong_partial_rotary():
+    config = _release_config()
+    config["text_config"]["partial_rotary_factor"] = 0.5
+    config["text_config"]["rope_parameters"]["partial_rotary_factor"] = 0.5
+    with pytest.raises(ArchFingerprintError, match="partial_rotary_factor"):
+        validate_release_config(config)
+
+
+def test_rejects_wrong_rope_section():
+    config = _release_config()
+    config["text_config"]["rope_parameters"]["mrope_section"] = [11, 11, 11]
+    with pytest.raises(ArchFingerprintError, match="mrope_section"):
+        validate_release_config(config)
+
+
+def test_rejects_tied_embeddings():
+    config = _release_config()
+    config["text_config"]["tie_word_embeddings"] = True
+    with pytest.raises(ArchFingerprintError, match="tie_word_embeddings"):
+        validate_release_config(config)
+
+
+def test_rejects_missing_mtp_layer():
+    config = _release_config()
+    config["text_config"]["mtp_num_hidden_layers"] = 0
+    with pytest.raises(ArchFingerprintError, match="mtp_num_hidden_layers"):
+        validate_release_config(config)
+
+
+def test_rejects_vision_geometry():
+    config = _release_config()
+    config["vision_config"]["depth"] = 26
+    with pytest.raises(ArchFingerprintError, match="vision_config.depth"):
+        validate_release_config(config)
+
+
+def test_fingerprint_raw_is_json_serializable():
+    payload = json.dumps(load_arch_fingerprint().raw, sort_keys=True)
+    assert '"keyset_sha256"' in payload
+    assert '"layer_types"' in payload

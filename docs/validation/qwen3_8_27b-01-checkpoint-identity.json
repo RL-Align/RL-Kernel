@@ -1,0 +1,37 @@
+{
+  "schema": "rlk.validation.qwen3_8_27b.checkpoint_identity.v1",
+  "status": "pass",
+  "row": "RFC #954 row 01 checkpoint_identity",
+  "model_id": "Qwen/Qwen3.8-27B",
+  "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+  "short_revision": "37561816",
+  "manifest": "configs/models/qwen3_8_27b/checkpoint_manifest.json",
+  "manifest_schema": "qwen3_8_27b.checkpoint_identity.v1",
+  "checked": {
+    "required_files": 10,
+    "index_files": 1,
+    "shards": 18,
+    "tensors": 1199,
+    "total_size_bytes": 55562855904
+  },
+  "digests": {
+    "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+    "index_sha256": "77042094076611b69791a610065f28b7013b8c621795fa86ddccc8bac7d1b9df",
+    "tokenizer_sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "weight_snapshot_content_hash": "4948fb6009cd7295e9ab7cfff8746698867a5eaea1089b3632d495f0f4847fc4"
+  },
+  "commands": [
+    "python -m pytest tests/models/qwen3_8/test_checkpoint_identity.py -q",
+    "python -m rl_engine.models.qwen3_8.checkpoint_identity --checkpoint-dir /tmp/qwen38_meta_check --verify-shards none --json"
+  ],
+  "environment": {
+    "python": "3.12",
+    "torch": "2.13.0+cpu",
+    "gpu_required": false,
+    "network_required": false
+  },
+  "limitations": [
+    "The committed manifest binds all 18 shard SHA-256 digests from the HuggingFace LFS tree at the pinned revision; this run verified the 10 non-weight artifacts and the safetensors index, and did not stream the 55.6 GB of weights.",
+    "Shard hash verification is available with --verify-shards all on a machine that holds the checkpoint."
+  ]
+}

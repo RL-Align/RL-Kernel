@@ -1,0 +1,60 @@
+{
+  "schema": "rlk.validation.qwen3_8_27b.arch_fingerprint.v1",
+  "status": "pass",
+  "row": "RFC #954 row 02 arch_fingerprint",
+  "model_id": "Qwen/Qwen3.8-27B",
+  "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+  "fingerprint": "configs/models/qwen3_8_27b/arch_fingerprint.json",
+  "fingerprint_schema": "qwen3_8_27b.arch_fingerprint.v1",
+  "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+  "keyset_sha256": "9b7ff830c287587cc6e63580e11c1658da33dabccc9b704052beaf947d3e6cf0",
+  "checked": {
+    "num_hidden_layers": 64,
+    "linear_attention_layers": 48,
+    "full_attention_layers": 16,
+    "hidden_size": 5120,
+    "intermediate_size": 17408,
+    "vocab_size": 248320,
+    "attention_heads": 24,
+    "kv_heads": 4,
+    "head_dim": 256,
+    "rotary_dim": 64,
+    "gdn_qk_heads": 16,
+    "gdn_v_heads": 48,
+    "gdn_head_dim": 128,
+    "mrope_section": [
+      11,
+      11,
+      10
+    ],
+    "tensors": 1199,
+    "shards": 18,
+    "vision_blocks": 27,
+    "mtp_layers": 1
+  },
+  "commands": [
+    "python -m pytest tests/models/qwen3_8/test_arch_fingerprint.py -q",
+    "python -m rl_engine.models.qwen3_8.arch_fingerprint --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json --json"
+  ],
+  "environment": {
+    "python": "3.12",
+    "torch": "2.13.0+cpu",
+    "gpu_required": false,
+    "network_required": false
+  },
+  "fail_closed": [
+    "Qwen3-Next",
+    "Qwen3.6",
+    "qwen4_exp",
+    "wrong GDN/attention head geometry",
+    "wrong layer schedule",
+    "wrong partial RoPE/theta/mRoPE sections",
+    "tied embeddings",
+    "missing MTP layer",
+    "wrong vision geometry"
+  ],
+  "limitations": [
+    "The fingerprint records vision and MTP keys but both remain Phase B; Phase A does not load or execute them.",
+    "The keyset hash binds the exact 1,199 tensor names observed in the pinned safetensors headers; tensor shapes are pinned as templates for the WS1 rows."
+  ]
+}

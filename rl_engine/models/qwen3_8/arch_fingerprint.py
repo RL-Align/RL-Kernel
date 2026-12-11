@@ -1,0 +1,430 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Machine-checkable Qwen3.8-27B architecture fingerprint.
+
+This is the single source of truth consumed by the operator trace (row 04) and
+by every WS1 row. It rejects the similar Qwen3-Next, Qwen3.6 and qwen4_exp
+configs instead of silently accepting a different GDN/attention geometry.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+from rl_engine.models.qwen3_8.checkpoint_identity import (
+    MODEL_ID,
+    REVISION,
+    CheckpointManifest,
+)
+
+SCHEMA = "qwen3_8_27b.arch_fingerprint.v1"
+FINGERPRINT_FILENAME = "arch_fingerprint.json"
+RELEASE_CONFIG_FILENAME = "release_config.json"
+MODEL_DIR_ENV = "RLK_QWEN38_MODEL_DIR"
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_MODEL_DIR = _REPO_ROOT / "configs" / "models" / "qwen3_8_27b"
+
+EXPECTED_TEXT = {
+    "num_hidden_layers": 64,
+    "hidden_size": 5120,
+    "intermediate_size": 17408,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 4,
+    "head_dim": 256,
+    "vocab_size": 248320,
+    "max_position_embeddings": 262144,
+    "rms_norm_eps": 1e-6,
+    "hidden_act": "silu",
+    "attn_output_gate": True,
+    "output_gate_type": "swish",
+    "linear_num_key_heads": 16,
+    "linear_num_value_heads": 48,
+    "linear_key_head_dim": 128,
+    "linear_value_head_dim": 128,
+    "linear_conv_kernel_dim": 4,
+    "tie_word_embeddings": False,
+    "mtp_num_hidden_layers": 1,
+    "mtp_use_dedicated_embeddings": False,
+    "partial_rotary_factor": 0.25,
+    "dtype": "bfloat16",
+}
+
+EXPECTED_ROPE = {
+    "mrope_interleaved": True,
+    "mrope_section": [11, 11, 10],
+    "partial_rotary_factor": 0.25,
+    "rope_theta": 10000000,
+    "rope_type": "default",
+}
+
+EXPECTED_VISION = {
+    "depth": 27,
+    "hidden_size": 1152,
+    "intermediate_size": 4304,
+    "num_heads": 16,
+    "num_position_embeddings": 2304,
+    "out_hidden_size": 5120,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2,
+    "hidden_act": "gelu_pytorch_tanh",
+    "in_channels": 3,
+}
+
+EXPECTED_LAYER_TYPES = tuple(
+    ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 16
+)
+EXPECTED_TENSOR_COUNT = 1199
+EXPECTED_KEYSET_SHA256 = "9b7ff830c287587cc6e63580e11c1658da33dabccc9b704052beaf947d3e6cf0"
+EXPECTED_SHARD_COUNT = 18
+
+_REJECTED_MODEL_TYPES = {
+    "qwen3_next": "Qwen3-Next uses 16 QK / 32 V GDN heads at hidden 2048",
+    "qwen3_6": "Qwen3.6 uses a different attention/GDN geometry",
+    "qwen4_exp": "Qwen4 uses 16 QK / 32 V GDN heads at hidden 2048",
+}
+
+
+class ArchFingerprintError(RuntimeError):
+    """Raised when a config or fingerprint is not Qwen3.8-27B."""
+
+
+def default_model_dir() -> Path:
+    override = os.environ.get(MODEL_DIR_ENV)
+    return Path(override) if override else _DEFAULT_MODEL_DIR
+
+
+def default_fingerprint_path() -> Path:
+    return default_model_dir() / FINGERPRINT_FILENAME
+
+
+def default_release_config_path() -> Path:
+    return default_model_dir() / RELEASE_CONFIG_FILENAME
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _require_equal(actual: Any, expected: Any, *, field: str) -> None:
+    if actual != expected:
+        raise ArchFingerprintError(f"{field}={actual!r} != pinned {expected!r}")
+
+
+def _validate_layer_types(layer_types: Sequence[Any], *, field: str) -> None:
+    got = tuple(str(item) for item in layer_types)
+    if got != EXPECTED_LAYER_TYPES:
+        raise ArchFingerprintError(
+            f"{field}: expected 48 linear_attention + 16 full_attention in a "
+            "3+1 repeating schedule"
+        )
+
+
+def validate_release_config(config: Mapping[str, Any]) -> None:
+    """Fail closed unless *config* is the pinned Qwen3.8-27B release config."""
+
+    if not isinstance(config, Mapping):
+        raise ArchFingerprintError("release config must be a JSON object")
+    model_type = str(config.get("model_type", ""))
+    if model_type in _REJECTED_MODEL_TYPES:
+        raise ArchFingerprintError(
+            f"rejected {model_type!r}: {_REJECTED_MODEL_TYPES[model_type]}; "
+            "this fingerprint is Qwen3.8-27B only"
+        )
+    _require_equal(model_type, "qwen3_5", field="model_type")
+    _require_equal(
+        config.get("architectures"),
+        ["Qwen3_5ForConditionalGeneration"],
+        field="architectures",
+    )
+    _require_equal(config.get("tie_word_embeddings"), False, field="tie_word_embeddings")
+
+    text = config.get("text_config")
+    if not isinstance(text, Mapping):
+        raise ArchFingerprintError("text_config must be a JSON object")
+    _require_equal(text.get("model_type"), "qwen3_5_text", field="text_config.model_type")
+    for key, expected in EXPECTED_TEXT.items():
+        _require_equal(text.get(key), expected, field=f"text_config.{key}")
+
+    rope = text.get("rope_parameters")
+    if not isinstance(rope, Mapping):
+        raise ArchFingerprintError("text_config.rope_parameters must be a JSON object")
+    for key, expected in EXPECTED_ROPE.items():
+        _require_equal(rope.get(key), expected, field=f"rope_parameters.{key}")
+
+    _validate_layer_types(text.get("layer_types", []), field="text_config.layer_types")
+
+    rotary_dim = int(EXPECTED_TEXT["head_dim"] * EXPECTED_TEXT["partial_rotary_factor"])
+    _require_equal(rotary_dim, 64, field="rotary_dim")
+
+    vision = config.get("vision_config")
+    if not isinstance(vision, Mapping):
+        raise ArchFingerprintError("vision_config must be a JSON object")
+    for key, expected in EXPECTED_VISION.items():
+        _require_equal(vision.get(key), expected, field=f"vision_config.{key}")
+
+    _require_equal(config.get("image_token_id"), 248056, field="image_token_id")
+    _require_equal(config.get("video_token_id"), 248057, field="video_token_id")
+    _require_equal(config.get("vision_start_token_id"), 248053, field="vision_start_token_id")
+    _require_equal(config.get("vision_end_token_id"), 248054, field="vision_end_token_id")
+
+
+def load_release_config(path: str | Path | None = None) -> Mapping[str, Any]:
+    config_path = Path(path) if path is not None else default_release_config_path()
+    if not config_path.is_file():
+        raise ArchFingerprintError(f"release config not found: {config_path}")
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ArchFingerprintError(f"cannot read release config: {config_path}") from exc
+    validate_release_config(raw)
+    return raw
+
+
+@dataclass(frozen=True)
+class ArchFingerprint:
+    """Validated view of the committed Qwen3.8-27B fingerprint."""
+
+    raw: Mapping[str, Any]
+    path: Path
+
+    @property
+    def model_id(self) -> str:
+        return str(self.raw["model_id"])
+
+    @property
+    def revision(self) -> str:
+        return str(self.raw["revision"])
+
+    @property
+    def config_sha256(self) -> str:
+        return str(self.raw["config_sha256"])
+
+    @property
+    def text_config(self) -> Mapping[str, Any]:
+        return dict(self.raw["text_config"])
+
+    @property
+    def vision_config(self) -> Mapping[str, Any]:
+        return dict(self.raw["vision_config"])
+
+    @property
+    def weight_schema(self) -> Mapping[str, Any]:
+        return dict(self.raw["weight_schema"])
+
+    @classmethod
+    def load(cls, path: str | Path | None = None) -> ArchFingerprint:
+        fingerprint_path = Path(path) if path is not None else default_fingerprint_path()
+        if not fingerprint_path.is_file():
+            raise ArchFingerprintError(f"fingerprint not found: {fingerprint_path}")
+        try:
+            raw = json.loads(fingerprint_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ArchFingerprintError(f"cannot read fingerprint: {fingerprint_path}") from exc
+        if not isinstance(raw, dict):
+            raise ArchFingerprintError("fingerprint root must be a JSON object")
+        _validate_fingerprint(raw)
+        return cls(raw=raw, path=fingerprint_path)
+
+    def verify_release_config(self, path: str | Path | None = None) -> None:
+        """Check the stored config file hash and every pinned architecture value."""
+
+        config_path = Path(path) if path is not None else default_release_config_path()
+        config = load_release_config(config_path)
+        digest = _sha256_file(config_path)
+        _require_equal(digest, self.config_sha256, field="config_sha256")
+        self.verify_config(config)
+
+    def verify_config(self, config: Mapping[str, Any]) -> None:
+        validate_release_config(config)
+        text = config["text_config"]
+        _require_equal(
+            text.get("layer_types"),
+            list(EXPECTED_LAYER_TYPES),
+            field="text_config.layer_types",
+        )
+        _require_equal(
+            int(text["head_dim"] * text["partial_rotary_factor"]),
+            int(self.text_config["rotary_dim"]),
+            field="rotary_dim",
+        )
+
+    def verify_manifest(self, manifest: CheckpointManifest) -> None:
+        """Bind the fingerprint to row 01's pinned revision and config hash."""
+
+        _require_equal(self.model_id, manifest.model_id, field="model_id")
+        _require_equal(self.revision, manifest.revision, field="revision")
+        config_records = [record for record in manifest.files if record.path == "config.json"]
+        if len(config_records) != 1:
+            raise ArchFingerprintError("manifest must pin exactly one config.json")
+        _require_equal(
+            self.config_sha256,
+            config_records[0].sha256,
+            field="config_sha256 vs manifest",
+        )
+
+
+def render_model_identity_table(fingerprint: ArchFingerprint) -> str:
+    """Render the RFC §2 model-identity table from the fingerprint."""
+
+    text = fingerprint.text_config
+    weights = fingerprint.weight_schema
+    rows = [
+        ("Checkpoint", f"`{fingerprint.model_id}`, revision `{fingerprint.revision}`"),
+        (
+            "Shards",
+            f"{weights['shard_count']}; {weights['tensor_count']:,} tensors; "
+            f"{weights['total_size_bytes']:,} bytes",
+        ),
+        (
+            "Architecture",
+            f"`{fingerprint.raw['architectures'][0]}` (`{fingerprint.raw['model_type']}`)",
+        ),
+        (
+            "Decoder layers",
+            f"{text['num_hidden_layers']}: {text['layer_type_counts']['linear_attention']} "
+            f"linear_attention + {text['layer_type_counts']['full_attention']} full_attention",
+        ),
+        ("Hidden / FFN", f"{text['hidden_size']} / {text['intermediate_size']}, SwiGLU"),
+        (
+            "Gated attention",
+            f"{text['num_attention_heads']} Q / {text['num_key_value_heads']} KV, "
+            f"D{text['head_dim']}, output gate",
+        ),
+        (
+            "RoPE",
+            f"partial {text['rotary_dim']}/{text['head_dim']}, "
+            f"theta {int(text['rope_parameters']['rope_theta'])}, "
+            f"interleaved {text['rope_parameters']['mrope_section']}",
+        ),
+        (
+            "GDN",
+            f"{text['linear_num_key_heads']} QK / {text['linear_num_value_heads']} V, "
+            f"D{text['linear_key_head_dim']}, conv k{text['linear_conv_kernel_dim']}",
+        ),
+        (
+            "Norms",
+            "`1+w` RMSNorm (FP32, eps 1e-6); gated GDN norm `w*norm(x)*silu(z)`",
+        ),
+        ("Vocabulary", f"{text['vocab_size']}, untied"),
+        ("Max positions", f"{text['max_position_embeddings']}"),
+        ("MTP", f"{text['mtp_num_hidden_layers']} layer (Phase B)"),
+        ("Vision", f"{fingerprint.vision_config['depth']} blocks (Phase B)"),
+    ]
+    lines = ["| Item | Value |", "| --- | --- |"]
+    lines.extend(f"| {name} | {value} |" for name, value in rows)
+    return "\n".join(lines)
+
+
+def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
+    _require_equal(raw.get("schema"), SCHEMA, field="schema")
+    _require_equal(raw.get("model_id"), MODEL_ID, field="model_id")
+    _require_equal(raw.get("revision"), REVISION, field="revision")
+    digest = str(raw.get("config_sha256", ""))
+    if len(digest) != 64:
+        raise ArchFingerprintError("config_sha256 must be a 64-hex digest")
+
+    text = raw.get("text_config")
+    if not isinstance(text, Mapping):
+        raise ArchFingerprintError("text_config must be a JSON object")
+    for key, expected in EXPECTED_TEXT.items():
+        _require_equal(text.get(key), expected, field=f"text_config.{key}")
+    _validate_layer_types(text.get("layer_types", []), field="text_config.layer_types")
+    _require_equal(text.get("rotary_dim"), 64, field="text_config.rotary_dim")
+    _require_equal(
+        text.get("layer_type_counts"),
+        {"linear_attention": 48, "full_attention": 16},
+        field="text_config.layer_type_counts",
+    )
+    _require_equal(
+        text.get("full_attention_layer_indices"),
+        list(range(3, 64, 4)),
+        field="text_config.full_attention_layer_indices",
+    )
+    rope = text.get("rope_parameters")
+    if not isinstance(rope, Mapping):
+        raise ArchFingerprintError("text_config.rope_parameters must be a JSON object")
+    for key, expected in EXPECTED_ROPE.items():
+        _require_equal(rope.get(key), expected, field=f"text_config.rope_parameters.{key}")
+
+    vision = raw.get("vision_config")
+    if not isinstance(vision, Mapping):
+        raise ArchFingerprintError("vision_config must be a JSON object")
+    for key, expected in EXPECTED_VISION.items():
+        _require_equal(vision.get(key), expected, field=f"vision_config.{key}")
+
+    weights = raw.get("weight_schema")
+    if not isinstance(weights, Mapping):
+        raise ArchFingerprintError("weight_schema must be a JSON object")
+    _require_equal(
+        weights.get("tensor_count"), EXPECTED_TENSOR_COUNT, field="weight_schema.tensor_count"
+    )
+    _require_equal(
+        weights.get("keyset_sha256"),
+        EXPECTED_KEYSET_SHA256,
+        field="weight_schema.keyset_sha256",
+    )
+    _require_equal(
+        weights.get("shard_count"), EXPECTED_SHARD_COUNT, field="weight_schema.shard_count"
+    )
+
+
+def load_arch_fingerprint(path: str | Path | None = None) -> ArchFingerprint:
+    return ArchFingerprint.load(path)
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate the Qwen3.8-27B architecture fingerprint"
+    )
+    parser.add_argument("--fingerprint", default=None, help="fingerprint JSON path")
+    parser.add_argument("--config", default=None, help="release config.json path")
+    parser.add_argument("--manifest", default=None, help="row 01 manifest path")
+    parser.add_argument(
+        "--table",
+        action="store_true",
+        help="print the RFC §2 model-identity table regenerated from the fingerprint",
+    )
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    fingerprint = load_arch_fingerprint(args.fingerprint)
+    fingerprint.verify_release_config(args.config)
+    if args.manifest is not None:
+        fingerprint.verify_manifest(CheckpointManifest.load(args.manifest))
+    if args.table:
+        print(render_model_identity_table(fingerprint))
+        return 0
+
+    result = {
+        "ok": True,
+        "model_id": fingerprint.model_id,
+        "revision": fingerprint.revision,
+        "config_sha256": fingerprint.config_sha256,
+        "tensor_count": int(fingerprint.weight_schema["tensor_count"]),
+        "keyset_sha256": str(fingerprint.weight_schema["keyset_sha256"]),
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(
+            "OK {model_id}@{revision}: config {config_sha256}, "
+            "{tensor_count} tensors, keyset {keyset_sha256}".format(**result)
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

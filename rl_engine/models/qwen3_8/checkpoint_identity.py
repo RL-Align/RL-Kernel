@@ -1,0 +1,419 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Pinned Qwen3.8-27B checkpoint identity and fail-closed verification.
+
+The manifest under ``configs/models/qwen3_8_27b`` pins the HuggingFace revision,
+every non-weight artifact, and all 18 safetensors shards. This module never
+loads a weight tensor; it verifies sizes and SHA-256 digests, and binds the
+safetensors index to the manifest's shard set.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+from rl_engine.config.workload import weight_snapshot_hash
+
+MODEL_ID = "Qwen/Qwen3.8-27B"
+REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+SHORT_REVISION = "37561816"
+SCHEMA = "qwen3_8_27b.checkpoint_identity.v1"
+MANIFEST_FILENAME = "checkpoint_manifest.json"
+MODEL_DIR_ENV = "RLK_QWEN38_MODEL_DIR"
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_MODEL_DIR = _REPO_ROOT / "configs" / "models" / "qwen3_8_27b"
+_HASH_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+class CheckpointIdentityError(RuntimeError):
+    """Raised when the checkpoint or its manifest cannot be trusted."""
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _validate_digest(value: str, *, field: str) -> str:
+    if not isinstance(value, str) or len(value) != 64:
+        raise CheckpointIdentityError(f"{field}: expected a 64-hex SHA-256 digest")
+    try:
+        int(value, 16)
+    except ValueError as exc:
+        raise CheckpointIdentityError(f"{field}: expected a 64-hex SHA-256 digest") from exc
+    return value.lower()
+
+
+def _validate_relative_path(value: str, *, field: str) -> str:
+    path = Path(value)
+    if not value or path.is_absolute() or ".." in path.parts:
+        raise CheckpointIdentityError(f"{field}: expected a relative path without '..'")
+    return value
+
+
+def default_model_dir() -> Path:
+    override = os.environ.get(MODEL_DIR_ENV)
+    return Path(override) if override else _DEFAULT_MODEL_DIR
+
+
+def default_manifest_path() -> Path:
+    return default_model_dir() / MANIFEST_FILENAME
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    path: str
+    size_bytes: int
+    sha256: str
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any], *, field: str) -> FileRecord:
+        try:
+            path = _validate_relative_path(str(raw["path"]), field=f"{field}.path")
+            size = int(raw["size_bytes"])
+            digest = _validate_digest(str(raw["sha256"]), field=f"{field}.sha256")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CheckpointIdentityError(f"{field}: malformed file record") from exc
+        if size < 0:
+            raise CheckpointIdentityError(f"{field}.size_bytes: must be non-negative")
+        return cls(path=path, size_bytes=size, sha256=digest)
+
+    def verify(self, root: Path) -> None:
+        path = root / self.path
+        if not path.is_file():
+            raise CheckpointIdentityError(f"missing required file: {self.path}")
+        size = path.stat().st_size
+        if size != self.size_bytes:
+            raise CheckpointIdentityError(f"{self.path}: size {size} != pinned {self.size_bytes}")
+        digest = _sha256_file(path)
+        if digest != self.sha256:
+            raise CheckpointIdentityError(f"{self.path}: sha256 {digest} != pinned {self.sha256}")
+
+
+@dataclass(frozen=True)
+class ShardRecord:
+    filename: str
+    size_bytes: int
+    sha256: str
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any], *, field: str) -> ShardRecord:
+        try:
+            filename = _validate_relative_path(str(raw["filename"]), field=f"{field}.filename")
+            size = int(raw["size_bytes"])
+            digest = _validate_digest(str(raw["sha256"]), field=f"{field}.sha256")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CheckpointIdentityError(f"{field}: malformed shard record") from exc
+        if size <= 0:
+            raise CheckpointIdentityError(f"{field}.size_bytes: expected a positive size")
+        return cls(filename=filename, size_bytes=size, sha256=digest)
+
+    def verify(self, root: Path) -> None:
+        path = root / self.filename
+        if not path.is_file():
+            raise CheckpointIdentityError(f"missing weight shard: {self.filename}")
+        size = path.stat().st_size
+        if size != self.size_bytes:
+            raise CheckpointIdentityError(
+                f"{self.filename}: size {size} != pinned {self.size_bytes}"
+            )
+        digest = _sha256_file(path)
+        if digest != self.sha256:
+            raise CheckpointIdentityError(
+                f"{self.filename}: sha256 {digest} != pinned {self.sha256}"
+            )
+
+
+@dataclass(frozen=True)
+class WeightIndexRecord:
+    path: str
+    size_bytes: int
+    sha256: str
+    tensor_count: int
+    total_size_bytes: int
+    shard_count: int
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, Any]) -> WeightIndexRecord:
+        try:
+            path = _validate_relative_path(str(raw["path"]), field="weight_index.path")
+            size = int(raw["size_bytes"])
+            digest = _validate_digest(str(raw["sha256"]), field="weight_index.sha256")
+            tensor_count = int(raw["tensor_count"])
+            total_size = int(raw["total_size_bytes"])
+            shard_count = int(raw["shard_count"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise CheckpointIdentityError("weight_index: malformed record") from exc
+        if min(size, tensor_count, total_size, shard_count) <= 0:
+            raise CheckpointIdentityError("weight_index: all counts and sizes must be positive")
+        return cls(
+            path=path,
+            size_bytes=size,
+            sha256=digest,
+            tensor_count=tensor_count,
+            total_size_bytes=total_size,
+            shard_count=shard_count,
+        )
+
+
+@dataclass(frozen=True)
+class CheckpointManifest:
+    """Validated view of the committed Qwen3.8-27B identity manifest."""
+
+    raw: Mapping[str, Any]
+    path: Path
+
+    @property
+    def model_id(self) -> str:
+        return str(self.raw["model_id"])
+
+    @property
+    def revision(self) -> str:
+        return str(self.raw["revision"])
+
+    @property
+    def license(self) -> str:
+        return str(self.raw["license"])
+
+    @property
+    def files(self) -> tuple[FileRecord, ...]:
+        return tuple(
+            FileRecord.from_mapping(item, field=f"files[{index}]")
+            for index, item in enumerate(self.raw["files"])
+        )
+
+    @property
+    def weight_index(self) -> WeightIndexRecord:
+        return WeightIndexRecord.from_mapping(self.raw["weight_index"])
+
+    @property
+    def shards(self) -> tuple[ShardRecord, ...]:
+        return tuple(
+            ShardRecord.from_mapping(item, field=f"shards[{index}]")
+            for index, item in enumerate(self.raw["shards"])
+        )
+
+    @property
+    def weight_snapshot_content_hash(self) -> str:
+        records = [
+            {
+                "filename": shard.filename,
+                "sha256": shard.sha256,
+                "size_bytes": shard.size_bytes,
+            }
+            for shard in self.shards
+        ]
+        return weight_snapshot_hash(records)
+
+    @classmethod
+    def load(cls, path: str | Path | None = None) -> CheckpointManifest:
+        manifest_path = Path(path) if path is not None else default_manifest_path()
+        if not manifest_path.is_file():
+            raise CheckpointIdentityError(f"manifest not found: {manifest_path}")
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CheckpointIdentityError(f"cannot read manifest: {manifest_path}") from exc
+        if not isinstance(raw, dict):
+            raise CheckpointIdentityError("manifest root must be a JSON object")
+        _validate_manifest(raw)
+        return cls(raw=raw, path=manifest_path)
+
+    def verify(
+        self,
+        checkpoint_dir: str | Path,
+        *,
+        verify_files: bool = True,
+        verify_shards: str | Sequence[str] | None = "none",
+    ) -> dict[str, Any]:
+        """Fail closed on any identity mismatch.
+
+        ``verify_shards='none'`` checks only metadata and the index binding;
+        ``'all'`` streams every shard; a sequence checks the named shards.
+        """
+
+        root = Path(checkpoint_dir)
+        if not root.is_dir():
+            raise CheckpointIdentityError(f"checkpoint directory not found: {root}")
+
+        checked_files = 0
+        index = self.weight_index
+        if verify_files:
+            for record in self.files:
+                record.verify(root)
+                checked_files += 1
+            FileRecord(
+                path=index.path,
+                size_bytes=index.size_bytes,
+                sha256=index.sha256,
+            ).verify(root)
+            checked_files += 1
+
+        index_path = root / index.path
+        if not index_path.is_file():
+            raise CheckpointIdentityError(f"missing weight index: {index.path}")
+        try:
+            index_raw = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CheckpointIdentityError(f"cannot read weight index: {index.path}") from exc
+        weight_map = index_raw.get("weight_map") if isinstance(index_raw, dict) else None
+        if not isinstance(weight_map, dict):
+            raise CheckpointIdentityError("weight index has no weight_map object")
+        if len(weight_map) != index.tensor_count:
+            raise CheckpointIdentityError(
+                f"weight index tensor count {len(weight_map)} != pinned {index.tensor_count}"
+            )
+        declared = {str(value) for value in weight_map.values()}
+        pinned = {shard.filename for shard in self.shards}
+        if declared != pinned:
+            missing = sorted(pinned - declared)
+            extra = sorted(declared - pinned)
+            raise CheckpointIdentityError(
+                f"weight index shard set mismatch: missing={missing[:3]} extra={extra[:3]}"
+            )
+        metadata = index_raw.get("metadata")
+        if (
+            not isinstance(metadata, dict)
+            or int(metadata.get("total_size", -1)) != index.total_size_bytes
+        ):
+            raise CheckpointIdentityError(
+                "weight index total_size does not match the pinned manifest"
+            )
+        if index.shard_count != len(self.shards):
+            raise CheckpointIdentityError(
+                f"weight index shard count {index.shard_count} != pinned {len(self.shards)}"
+            )
+
+        selected = _select_shards(verify_shards, self.shards)
+        for shard in selected:
+            shard.verify(root)
+
+        return {
+            "ok": True,
+            "model_id": self.model_id,
+            "revision": self.revision,
+            "files_verified": checked_files,
+            "shards_verified": len(selected),
+            "tensor_count": len(weight_map),
+            "weight_snapshot_content_hash": self.weight_snapshot_content_hash,
+        }
+
+
+def _select_shards(
+    selection: str | Sequence[str] | None, shards: Sequence[ShardRecord]
+) -> tuple[ShardRecord, ...]:
+    if selection is None or selection == "none":
+        return ()
+    if selection == "all":
+        return tuple(shards)
+    if isinstance(selection, str):
+        names = [name.strip() for name in selection.split(",") if name.strip()]
+    else:
+        names = [str(name) for name in selection]
+    by_name = {shard.filename: shard for shard in shards}
+    unknown = sorted(set(names) - set(by_name))
+    if unknown:
+        raise CheckpointIdentityError(f"unknown shard selection: {unknown}")
+    if not names:
+        raise CheckpointIdentityError("empty shard selection")
+    return tuple(by_name[name] for name in names)
+
+
+def _validate_manifest(raw: Mapping[str, Any]) -> None:
+    if raw.get("schema") != SCHEMA:
+        raise CheckpointIdentityError(f"manifest schema must be {SCHEMA!r}")
+    if raw.get("model_id") != MODEL_ID:
+        raise CheckpointIdentityError(f"manifest model_id must be {MODEL_ID!r}")
+    if raw.get("revision") != REVISION:
+        raise CheckpointIdentityError(f"manifest revision must be {REVISION!r}")
+    if raw.get("license") != "apache-2.0":
+        raise CheckpointIdentityError("manifest license must be 'apache-2.0'")
+    if raw.get("architectures") != ["Qwen3_5ForConditionalGeneration"]:
+        raise CheckpointIdentityError("manifest architectures do not match Qwen3.8-27B")
+
+    files = raw.get("files")
+    if not isinstance(files, list) or not files:
+        raise CheckpointIdentityError("manifest files must be a non-empty list")
+    file_paths = [str(item.get("path", "")) for item in files if isinstance(item, dict)]
+    if len(file_paths) != len(files) or len(set(file_paths)) != len(file_paths):
+        raise CheckpointIdentityError("manifest files must be unique objects with paths")
+
+    shards = raw.get("shards")
+    if not isinstance(shards, list) or len(shards) != 18:
+        raise CheckpointIdentityError("manifest must pin exactly 18 weight shards")
+    names = [str(item.get("filename", "")) for item in shards if isinstance(item, dict)]
+    if len(names) != len(shards) or len(set(names)) != len(names):
+        raise CheckpointIdentityError("manifest shard filenames must be unique")
+
+    index = raw.get("weight_index")
+    if not isinstance(index, dict):
+        raise CheckpointIdentityError("manifest weight_index must be an object")
+    if int(index.get("shard_count", -1)) != len(shards):
+        raise CheckpointIdentityError("manifest weight_index.shard_count must equal 18")
+
+    manifest = CheckpointManifest(raw=raw, path=Path("<memory>"))
+    declared_hash = _validate_digest(
+        str(raw.get("weight_snapshot_content_hash", "")),
+        field="weight_snapshot_content_hash",
+    )
+    computed = manifest.weight_snapshot_content_hash
+    if declared_hash != computed:
+        raise CheckpointIdentityError(
+            "weight_snapshot_content_hash does not match the pinned shard records"
+        )
+
+
+def load_checkpoint_manifest(path: str | Path | None = None) -> CheckpointManifest:
+    return CheckpointManifest.load(path)
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify a Qwen3.8-27B checkpoint identity")
+    parser.add_argument("--checkpoint-dir", required=True, help="checkpoint directory to verify")
+    parser.add_argument(
+        "--manifest",
+        default=None,
+        help="manifest path (default: configs/models/qwen3_8_27b/checkpoint_manifest.json)",
+    )
+    parser.add_argument(
+        "--verify-shards",
+        default="none",
+        help="'none', 'all', or a comma-separated list of shard filenames",
+    )
+    parser.add_argument(
+        "--skip-files",
+        action="store_true",
+        help="skip non-weight artifact hashing and verify only the index binding",
+    )
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    manifest = load_checkpoint_manifest(args.manifest)
+    result = manifest.verify(
+        args.checkpoint_dir,
+        verify_files=not args.skip_files,
+        verify_shards=args.verify_shards,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(
+            "OK {model_id}@{revision}: {files_verified} files, {shards_verified} shards, "
+            "{tensor_count} tensors".format(**result)
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
