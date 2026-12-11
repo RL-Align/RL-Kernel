@@ -291,13 +291,49 @@ def test_fit_shrinks_tiles_after_stages_and_respects_families():
     # head-dim-256-like operand tiles: 64x256 + 256x128 fp32 does not fit in one stage.
     cfg = fit_triton_config(64, 128, 256, 2, 4, arch=SM120, min_stages=1)
     assert cfg.changed and cfg.num_stages == 1 and cfg.smem_bytes <= 101376
-    assert cfg.block_k < 256
+    # BLOCK_K sets the accumulation order: the default fit halves N and M only.
+    assert (cfg.block_m, cfg.block_n, cfg.block_k) == (32, 64, 256)
+    opted_in = fit_triton_config(
+        64, 128, 256, 2, 4, arch=SM120, min_stages=1, shrink=("k", "n", "m")
+    )
+    assert (opted_in.block_m, opted_in.block_n, opted_in.block_k) == (64, 128, 128)
+    assert opted_in.smem_bytes <= 101376
     untouched = fit_triton_config(64, 128, 256, 2, 4, arch=SM90, families=("blackwell_consumer",))
     assert not untouched.changed
     stages_only = fit_triton_config(128, 128, 64, 4, 2, arch=SM120, shrink=())
     assert stages_only.num_stages == 3 and stages_only.block_k == 64
     with pytest.raises(ValueError):
         fit_triton_config(256, 256, 256, 1, 4, arch=SM120, shrink=())
+
+
+@pytest.mark.parametrize("arch", [SM90, SM103, SM120], ids=["sm90", "sm103", "sm120"])
+def test_default_fit_never_changes_block_k(arch):
+    fitted = 0
+    for block_m in (16, 64, 128, 256):
+        for block_n in (16, 64, 128, 256):
+            for block_k in (16, 64, 256, 1024):
+                for num_stages in (1, 3, 6):
+                    for dtype_bytes in (2, 4):
+                        try:
+                            cfg = fit_triton_config(
+                                block_m, block_n, block_k, num_stages, dtype_bytes, arch=arch
+                            )
+                        except ValueError:
+                            continue  # would need a smaller BLOCK_K than the default allows
+                        fitted += 1
+                        assert cfg.block_k == block_k
+    assert fitted > 0
+
+
+def test_fit_needing_a_smaller_block_k_fails_unless_k_is_opted_in():
+    # 16x16 tiles cannot shrink further, so only BLOCK_K could make this fit.
+    with pytest.raises(ValueError, match="cannot fit"):
+        fit_triton_config(16, 16, 4096, 1, 4, arch=SM120)
+    with pytest.raises(ValueError, match="cannot fit"):
+        fit_triton_config(16, 16, 4096, 1, 4, arch=SM120, shrink=())
+    cfg = fit_triton_config(16, 16, 4096, 1, 4, arch=SM120, shrink=("k",))
+    assert (cfg.block_m, cfg.block_n, cfg.block_k) == (16, 16, 512)
+    assert cfg.smem_bytes <= 101376
 
 
 def test_fit_without_cuda_arch_is_identity(monkeypatch):
@@ -336,7 +372,7 @@ def test_fatbin_probe_reads_a_real_cuda_library():
     assert archs is not None
     expected = {int(a[3:].rstrip("af")) for a in arch_list}
     found = set(archs.sass) | set(archs.ptx) | set(archs.sass_specific)
-    found |= set(archs.ptx_specific) | set(archs.sass_family)
+    found |= set(archs.ptx_specific) | set(archs.sass_family) | set(archs.ptx_family)
     # A shipped library need not carry every arch torch lists (the cu132 linalg
     # library has no sm_75): require the newest one and nothing outside the list.
     assert max(expected) in found
@@ -362,3 +398,41 @@ def test_estimate_upper_bounds_a_real_triton_compile(cc):
     arch = make_arch(cc // 10, cc % 10)
     estimate = estimate_matmul_smem_bytes(64, 64, 32, case["num_stages"], 4)
     assert 0 < shared <= estimate <= arch.max_smem_optin_bytes
+
+
+def test_smem_probe_reports_the_last_line_of_a_compile_error(monkeypatch, capsys):
+    """A failed compile is reported as "Type: last line", not as a list repr."""
+
+    import importlib.util
+    import json
+    import sys
+    import types
+    from pathlib import Path
+
+    # The probe imports Triton at module level: stub it so this runs without Triton.
+    stubs = {
+        "triton": types.ModuleType("triton"),
+        "triton.backends": types.ModuleType("triton.backends"),
+        "triton.backends.compiler": types.ModuleType("triton.backends.compiler"),
+        "triton.compiler": types.ModuleType("triton.compiler"),
+    }
+    stubs["triton"].__version__ = "stub"
+    stubs["triton.backends.compiler"].GPUTarget = object
+    stubs["triton.compiler"].ASTSource = object
+    for name, module in stubs.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    path = Path(__file__).resolve().parents[2] / "tools" / "env" / "sm120_triton_smem_probe.py"
+    spec = importlib.util.spec_from_file_location("sm120_triton_smem_probe_stubbed", path)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+
+    def fail(case, cc):
+        raise RuntimeError("ptxas failed\nptxas fatal   : last line" if cc == 90 else "")
+
+    monkeypatch.setattr(probe, "compile_shared_bytes", fail)
+    assert probe.main(["--targets", "90,120", "--filter", "det_gemm.fp32"]) == 0
+    rows = json.loads(capsys.readouterr().out)["kernels"]
+    assert rows
+    assert rows[0]["sm_90"]["error"] == "RuntimeError: ptxas fatal   : last line"
+    assert rows[0]["sm_120"]["error"] == "RuntimeError: "

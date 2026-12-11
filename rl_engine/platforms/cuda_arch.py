@@ -42,8 +42,10 @@ This module answers three questions without needing a GPU at import time:
    loop or epilogue scratch the caller knows about.  The estimate says nothing
    about register pressure or numerics: changing ``BLOCK_K`` changes the
    reduction order of the accumulation and therefore the bits of the result,
-   so batch-invariant kernels must only let this helper change ``num_stages``
-   (pass ``shrink=()``), never a tile that is part of their reduction contract.
+   so the default only halves ``BLOCK_N`` and ``BLOCK_M`` and leaves
+   ``BLOCK_K`` alone (opt in with ``shrink=("k", ...)``), and batch-invariant
+   kernels must only let this helper change ``num_stages`` (pass
+   ``shrink=()``), never a tile that is part of their reduction contract.
 
 Shared-memory opt-in budgets (``cudaDevAttrMaxSharedMemoryPerBlockOptin``)
 come from a fixed table for the architectures RL-Kernel targets:
@@ -625,7 +627,7 @@ def fit_triton_config(
     extra_bytes: int = 0,
     min_stages: int = 1,
     min_block: int = 16,
-    shrink: Sequence[str] = ("k", "n", "m"),
+    shrink: Sequence[str] = ("n", "m"),
     families: Optional[Collection[str]] = None,
     budget_bytes: Optional[int] = None,
 ) -> TritonTileConfig:
@@ -633,7 +635,11 @@ def fit_triton_config(
 
     Order: lower ``num_stages`` down to ``min_stages`` first (no numerical
     effect), then halve the blocks named in ``shrink`` round-robin down to
-    ``min_block``.  ``shrink=()`` restricts the fit to ``num_stages``.
+    ``min_block``.  ``shrink=()`` restricts the fit to ``num_stages``.  The
+    default ``("n", "m")`` never touches ``BLOCK_K``: it sets how many k
+    iterations the main loop runs and so the accumulation order, hence the
+    bits.  Pass ``"k"`` explicitly only for a kernel whose results are not
+    bound to a reduction-order contract.
     ``families`` limits where the clamp applies (e.g.
     ``("blackwell_consumer",)`` to change nothing on Hopper); outside them, or
     without a CUDA arch, the input is returned unchanged with

@@ -1135,6 +1135,12 @@ class KernelRegistry:
             if arch is None:
                 return
             self._cuda_arch = arch
+            if arch.is_simulated:
+                logger.warning(
+                    f"{_cuda_arch.FORCE_CC_ENV}={os.getenv(_cuda_arch.FORCE_CC_ENV)!r} overrides "
+                    f"the detected CUDA device: CUDA backends are gated for {arch.sm}, not for "
+                    "the real GPU. Unset it unless you are simulating another architecture."
+                )
             priority, filtered = build_cuda_priority(
                 self._priority_map["cuda"],
                 arch,

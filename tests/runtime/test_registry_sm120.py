@@ -231,6 +231,32 @@ def test_forced_cc_drives_gating_on_a_real_cuda_host(monkeypatch):
     assert OpBackend.CUDA_ROPE_SM90 not in forced._priority_map["cuda"]["rope"]
 
 
+def test_forced_cc_on_a_real_cuda_host_warns_once_per_registry(monkeypatch):
+    import logging
+
+    records = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    log = registry_module.logger
+    handler, level = _Capture(level=logging.WARNING), log.level
+    log.addHandler(handler)
+    log.setLevel(logging.WARNING)
+    try:
+        _make_registry(monkeypatch, SM90)
+        assert not [m for m in records if cuda_arch.FORCE_CC_ENV in m]
+        monkeypatch.setenv(cuda_arch.FORCE_CC_ENV, "12.0")
+        KernelRegistry()
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(level)
+    forced = [m for m in records if cuda_arch.FORCE_CC_ENV in m]
+    assert len(forced) == 1
+    assert "'12.0'" in forced[0] and "sm_120" in forced[0]
+
+
 def test_compiled_but_disallowed_sm90_kernels_are_reported(monkeypatch):
     registry = _make_registry(monkeypatch, SM120)
     reported = {f["backend"]: f["reason"] for f in registry.arch_filtered_backends}

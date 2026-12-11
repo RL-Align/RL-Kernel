@@ -123,8 +123,9 @@ stay resident in shared memory for the whole loop (e.g. a `[BLOCK_M, 256]` Q
 tile for head dim 256, or a 128x128 FP32 state matrix = 64 KiB) as `extra_bytes`.
 Keep `shrink=()` for any block that is part of a batch-invariance or
 fixed-reduction-order contract: changing `BLOCK_K` / a chunk size changes the
-bits. Then confirm with the probe script, which compiles for sm_120 without a
-GPU.
+bits. The default `shrink=("n", "m")` never touches `BLOCK_K`; pass `"k"`
+explicitly only for a kernel whose results are not bound to such a contract.
+Then confirm with the probe script, which compiles for sm_120 without a GPU.
 
 ## Checking a real device
 

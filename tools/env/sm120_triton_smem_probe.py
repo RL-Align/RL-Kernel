@@ -260,7 +260,8 @@ def main(argv: Optional[list] = None) -> int:
                     "fits": fits,
                 }
             except Exception as exc:  # report, do not hide, compile failures
-                row[arch.sm] = {"error": f"{type(exc).__name__}: {str(exc).splitlines()[-1:]}"}
+                last_line = (str(exc).splitlines() or [""])[-1]
+                row[arch.sm] = {"error": f"{type(exc).__name__}: {last_line}"}
         rows.append(row)
     print(json.dumps({"triton": triton.__version__, "kernels": rows}, indent=2))
     return 1 if over else 0
