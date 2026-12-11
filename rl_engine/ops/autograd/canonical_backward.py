@@ -15,6 +15,44 @@ import torch
 WeightReducer = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
+@dataclass(frozen=True)
+class CanonicalRowOrder:
+    """Lexicographic order with optional trailing, zero-contribution padding."""
+
+    indices: torch.Tensor
+    padding: torch.Tensor | None = None
+
+    @classmethod
+    def from_keys(cls, keys: torch.Tensor, *, fixed_size: bool) -> CanonicalRowOrder:
+        if fixed_size:
+            # Graph replay cannot resize tensors based on the current key values.
+            order = torch.arange(keys.shape[0], device=keys.device)
+        else:
+            order = torch.nonzero(keys[:, 0] >= 0, as_tuple=False).reshape(-1)
+        for column in range(keys.shape[1] - 1, -1, -1):
+            values = keys[:, column].index_select(0, order)
+            if fixed_size and column == 0:
+                # Sort the first column as unsigned so every negative (padding)
+                # key follows even INT64_MAX, without reserving a sentinel.
+                values = values ^ torch.iinfo(values.dtype).min
+            order = order.index_select(0, torch.argsort(values, stable=True))
+        if not fixed_size:
+            return cls(order)
+
+        ordered = keys.index_select(0, order)
+        padding = ordered[:, 0] < 0
+        duplicate = (ordered[1:] == ordered[:-1]).all(dim=1) & ~padding[1:]
+        torch._assert_async(~duplicate.any(), "duplicate active logical keys")
+        return cls(order, padding)
+
+    def select(self, rows: torch.Tensor) -> torch.Tensor:
+        ordered = rows.index_select(0, self.indices)
+        if self.padding is not None:
+            # Zero both operands before GEMM, including non-finite padding.
+            ordered.masked_fill_(self.padding[:, None], 0)
+        return ordered
+
+
 @dataclass
 class _Use:
     keys: torch.Tensor
@@ -46,6 +84,8 @@ class CanonicalBackwardSession:
         rows: torch.Tensor,
         grads: torch.Tensor,
         reducer: WeightReducer,
+        *,
+        fixed_size: bool = False,
     ) -> torch.Tensor | None:
         self.backward_started = True
         entries = self.uses.get(parameter_id)
@@ -63,17 +103,10 @@ class CanonicalBackwardSession:
         all_keys = torch.cat([item.keys for item in entries], dim=0)
         all_rows = torch.cat([item.rows for item in entries if item.rows is not None], dim=0)
         all_grads = torch.cat([item.grads for item in entries if item.grads is not None], dim=0)
-        valid = all_keys[:, 0] >= 0
-        all_keys = all_keys[valid]
-        all_rows = all_rows[valid]
-        all_grads = all_grads[valid]
-        if all_keys.shape[0] == 0:
+        order = CanonicalRowOrder.from_keys(all_keys, fixed_size=fixed_size)
+        if not fixed_size and order.indices.numel() == 0:
             raise RuntimeError(f"no active logical rows for {parameter_id}")
-        order = torch.arange(all_keys.shape[0], device=all_keys.device)
-        for column in range(all_keys.shape[1] - 1, -1, -1):
-            values = all_keys.index_select(0, order)[:, column]
-            order = order.index_select(0, torch.argsort(values, stable=True))
-        return reducer(all_rows.index_select(0, order), all_grads.index_select(0, order))
+        return reducer(order.select(all_rows), order.select(all_grads))
 
     def submit_rows(
         self,
@@ -81,13 +114,15 @@ class CanonicalBackwardSession:
         slot: int,
         rows: torch.Tensor,
         reducer: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        fixed_size: bool = False,
     ) -> torch.Tensor | None:
         self.backward_started = True
         entries = self.uses.get(parameter_id)
         if entries is None or slot >= len(entries):
             raise RuntimeError(f"unregistered canonical use: {parameter_id}:{slot}")
         entry = entries[slot]
-        entry.rows = rows.reshape(rows.shape[0], -1).detach()
+        entry.rows = rows.flatten(1).detach() if rows.ndim > 1 else rows[:, None].detach()
         if entry.rows.shape[0] != entry.keys.shape[0]:
             raise ValueError("logical key count does not match contribution rows")
         count = self.received.get(parameter_id, 0) + 1
@@ -96,13 +131,8 @@ class CanonicalBackwardSession:
             return None
         all_keys = torch.cat([item.keys for item in entries], dim=0)
         all_rows = torch.cat([item.rows for item in entries if item.rows is not None], dim=0)
-        valid = all_keys[:, 0] >= 0
-        all_keys, all_rows = all_keys[valid], all_rows[valid]
-        order = torch.arange(all_keys.shape[0], device=all_keys.device)
-        for column in range(all_keys.shape[1] - 1, -1, -1):
-            values = all_keys.index_select(0, order)[:, column]
-            order = order.index_select(0, torch.argsort(values, stable=True))
-        return reducer(all_rows.index_select(0, order))
+        order = CanonicalRowOrder.from_keys(all_keys, fixed_size=fixed_size)
+        return reducer(order.select(all_rows))
 
     def validate_complete(self) -> None:
         missing = {
@@ -135,4 +165,9 @@ def canonical_backward_session() -> Iterator[CanonicalBackwardSession]:
         _ACTIVE.reset(token)
 
 
-__all__ = ["CanonicalBackwardSession", "active_session", "canonical_backward_session"]
+__all__ = [
+    "CanonicalBackwardSession",
+    "CanonicalRowOrder",
+    "active_session",
+    "canonical_backward_session",
+]
