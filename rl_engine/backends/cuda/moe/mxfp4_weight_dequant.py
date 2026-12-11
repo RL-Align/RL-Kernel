@@ -53,7 +53,7 @@ def dequant_weight(
         ext = _require_sm90(packed.device)
         if _is_capturing(packed.device):
             raise MXFP4ContractError("CUDA Graph capture requires a validated MXFP4 weight")
-        codes, scales = packed.contiguous(), scales.contiguous()
+        codes, scales = packed.resolve_neg().contiguous(), scales.resolve_neg().contiguous()
         _check_e8m0_values(scales)
     kernel = ext.k31_mxfp4_dequant_bf16 if dtype == torch.bfloat16 else ext.k31_mxfp4_dequant_fp32
     return kernel(codes, scales)

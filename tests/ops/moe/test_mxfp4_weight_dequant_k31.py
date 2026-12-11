@@ -186,6 +186,10 @@ def test_checkpoint_contract_raw_and_normalized_configs() -> None:
     text = _config()
     contract = K31MXFP4WeightContract.from_config({"text_config": text})
     assert contract == K31MXFP4WeightContract.from_text_config(SimpleNamespace(**text))
+    for optional_key in ("actorder", "block_structure"):
+        trimmed = _config()
+        del trimmed["quantization_config"]["config_groups"]["group_0"]["weights"][optional_key]
+        assert contract == K31MXFP4WeightContract.from_text_config(trimmed)
     raw = text.pop("quantization_config")
     group = raw.pop("config_groups")["group_0"]
     weights = group["weights"]
@@ -829,6 +833,25 @@ def test_epilogue_resolves_negative_bit_views(device: str) -> None:
     if device == "cuda":
         with pytest.raises(RuntimeError, match="negative view"):
             _C.k31_mxfp4_epilogue(neg_three, None, None, None, 1.0, None, 1.0, False, None)
+
+
+@_HOPPER_ONLY
+def test_dequant_resolves_negative_bit_uint8_views() -> None:
+    packed_src = torch.full((1, 16), (-0x22) & 0xFF, dtype=torch.uint8, device="cuda")
+    scales_src = torch.full((1, 1), (-127) & 0xFF, dtype=torch.uint8, device="cuda")
+    neg_packed = torch.ops.aten._neg_view(packed_src)
+    neg_scales = torch.ops.aten._neg_view(scales_src)
+    normal_packed = torch.full((1, 16), 0x22, dtype=torch.uint8, device="cuda")
+    normal_scales = torch.full((1, 1), 127, dtype=torch.uint8, device="cuda")
+    assert neg_packed.is_contiguous() and neg_packed.is_neg()
+    assert neg_scales.is_contiguous() and neg_scales.is_neg()
+    expected = torch.ones((1, 32), dtype=torch.bfloat16)
+
+    for p, s in ((neg_packed, normal_scales), (normal_packed, neg_scales)):
+        _assert_bits(mxfp4_dequant_weight(p, s), expected)
+        _assert_bits(mxfp4_dequant_weight(validate_k31_mxfp4_weight_pair(p, s)), expected)
+        with pytest.raises(RuntimeError, match="negative view"):
+            _C.k31_mxfp4_dequant_bf16(p, s)
 
 
 @pytest.mark.parametrize("device", _DEVICES)

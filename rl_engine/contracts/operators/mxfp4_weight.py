@@ -117,17 +117,24 @@ class K31MXFP4WeightContract:
                     "output_activations": None,
                 },
             )
+            weights_cfg = _field(group, "weights")
             _require_fields(
-                _field(group, "weights"),
+                weights_cfg,
                 {
                     **expected_weights,
                     "type": "float",
                     "strategy": "group",
-                    "actorder": None,
-                    "block_structure": None,
                     "zp_dtype": None,
                 },
             )
+            if _field(weights_cfg, "actorder") is not None:
+                raise MXFP4ContractError(
+                    f"expected actorder=None, got {_field(weights_cfg, 'actorder')!r}"
+                )
+            if _field(weights_cfg, "block_structure") is not None:
+                raise MXFP4ContractError(
+                    f"expected block_structure=None, got {_field(weights_cfg, 'block_structure')!r}"
+                )
 
     @classmethod
     def from_text_config(cls, text_config: object) -> K31MXFP4WeightContract:
@@ -262,8 +269,8 @@ class ValidatedK31MXFP4Weight:
 
     def __init__(self, packed: torch.Tensor, scales: torch.Tensor) -> None:
         _check_weight_metadata(packed, scales)
-        owned_packed = packed.clone().contiguous()
-        owned_scales = scales.clone().contiguous()
+        owned_packed = packed.resolve_neg().clone().contiguous()
+        owned_scales = scales.resolve_neg().clone().contiguous()
         _check_e8m0_values(owned_scales)
         object.__setattr__(self, "_packed", owned_packed)
         object.__setattr__(self, "_scales", owned_scales)
@@ -287,7 +294,7 @@ class ValidatedE8M0Scale:
 
     def __init__(self, scale: torch.Tensor) -> None:
         _check_scale_vector(scale, torch.uint8)
-        owned = scale.clone().contiguous()
+        owned = scale.resolve_neg().clone().contiguous()
         _check_e8m0_values(owned)
         object.__setattr__(self, "_tensor", owned)
         object.__setattr__(self, "fingerprint", _fingerprint(owned))
