@@ -13,13 +13,110 @@ occurs, so GPU CI cannot pass while silently running only native fallbacks:
 
 Uses only ``fused_logp`` - the op registered unconditionally in ``csrc/bindings/ops.cpp`` -
 so it does not require ``KERNEL_ALIGN_FORCE_SM90=1`` / a Hopper build.
+
+``--miles`` additionally checks the Miles training/rollout environment: the
+expected device architecture (``--expect-sm 9.0``, ``sm_90`` or ``90``), the
+interpreter and extension actually in use, and that the Miles, Megatron,
+SGLang, Transformer Engine and FLA packages import. Without ``--miles`` the
+behaviour is unchanged.
 """
+import argparse
+import importlib
+import re
 import sys
+from collections.abc import Sequence
 
 import torch
 
+_MILES_IMPORTS = ("miles", "megatron.core", "sglang", "transformer_engine", "fla")
+_DOTTED_SM_PATTERN = re.compile(r"^([1-9]\d*)\.(\d)$", re.ASCII)
+_COMPACT_SM_PATTERN = re.compile(r"^([1-9]\d+)$", re.ASCII)
 
-def main() -> int:
+
+def _normalize_sm(value: str) -> str:
+    """Normalize a compute capability to its digits: ``sm_9.0`` and ``90`` both read as 90."""
+
+    text = value.strip().lower()
+    if text.startswith("sm_"):
+        text = text[3:]
+    elif text.startswith("sm"):
+        text = text[2:]
+    if text.isascii():
+        dotted = _DOTTED_SM_PATTERN.fullmatch(text)
+        if dotted is not None:
+            return f"{dotted.group(1)}{dotted.group(2)}"
+        compact = _COMPACT_SM_PATTERN.fullmatch(text)
+        if compact is not None:
+            return compact.group(1)
+    raise ValueError(f"invalid compute capability {value!r}; expected 9.0, sm_90 or 90")
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Fail-fast smoke check for rl_engine._C.")
+    parser.add_argument(
+        "--miles",
+        action="store_true",
+        help="also check the Miles training/rollout environment",
+    )
+    parser.add_argument(
+        "--expect-sm",
+        metavar="SM",
+        help="expected device capability for --miles: 9.0, sm_90 or 90",
+    )
+    args = parser.parse_args(argv)
+    if args.expect_sm is not None and not args.miles:
+        parser.error("--expect-sm requires --miles")
+    return args
+
+
+def _check_miles_environment(cc: tuple[int, int], expect_sm: str | None) -> int:
+    print(f"[smoke] python: {sys.executable}")
+    print(f"[smoke] prefix: {sys.prefix}")
+    print(f"[smoke] torch file: {torch.__file__}")
+    try:
+        import rl_engine
+    except Exception as exc:
+        print(
+            f"[smoke] FATAL: import rl_engine failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"[smoke] rl_engine file: {getattr(rl_engine, '__file__', None)}")
+
+    if expect_sm is not None:
+        try:
+            expected = _normalize_sm(expect_sm)
+        except ValueError as exc:
+            print(f"[smoke] FATAL: --expect-sm: {exc}", file=sys.stderr)
+            return 1
+        actual = f"{cc[0]}{cc[1]}"
+        print(f"[smoke] expected: sm_{expected}")
+        if expected != actual:
+            print(
+                f"[smoke] FATAL: expected sm_{expected} but device is sm_{actual} "
+                f"({torch.cuda.get_device_name()})",
+                file=sys.stderr,
+            )
+            return 1
+
+    failed = False
+    for name in _MILES_IMPORTS:
+        try:
+            module = importlib.import_module(name)
+        except Exception as exc:
+            failed = True
+            print(
+                f"[smoke] FATAL: import {name} failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[smoke] import {name}: OK ({getattr(module, '__file__', None)})")
+    return 1 if failed else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+
     if not torch.cuda.is_available():
         print("[smoke] FATAL: CUDA is not available in this CI environment", file=sys.stderr)
         return 2
@@ -28,6 +125,11 @@ def main() -> int:
     print(f"[smoke] device: {torch.cuda.get_device_name()}")
     cc = torch.cuda.get_device_capability()
     print(f"[smoke] capability: sm_{cc[0]}{cc[1]}")
+
+    if args.miles:
+        status = _check_miles_environment(cc, args.expect_sm)
+        if status:
+            return status
 
     # (1) Import check -> catches Bug A (no .so was compiled at all).
     try:
