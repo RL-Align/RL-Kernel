@@ -19,16 +19,27 @@ from rl_engine.runtime.policy import rl_kernel_mode, route_report_enabled
 from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body
 
 _BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
+# Opt-in: issue the cublaslt_nosplitk GEMMs (forward, input and weight gradient) through
+# rl_engine._C.det_gemm_cublaslt_cached_mm, the same cuBLASLt call torch.mm makes, with
+# descriptors and algorithm cached per problem.
+_LT_CACHE_ENV = "RL_KERNEL_DET_GEMM_LT_CACHE"
 _AUTO_BACKEND = "auto"
 _SM90_BACKEND = "sm90"
 _CUBLASLT_BACKEND = "cublaslt_nosplitk"
 _CUBLASLT_CONFIGURED = False
 _ROUTE_REPORTED = False
 _ROUTE_REPORT_LOCK = Lock()
+# Raw env value -> validated backend name. The env is still read on every call so a
+# changed value takes effect; only the normalization and validation are cached.
+_REQUESTED_BACKEND_CACHE: dict[str, str] = {}
 
 
 def _requested_det_gemm_backend() -> str:
-    value = os.getenv(_BACKEND_ENV, _AUTO_BACKEND).strip().lower()
+    raw = os.getenv(_BACKEND_ENV, _AUTO_BACKEND)
+    cached = _REQUESTED_BACKEND_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    value = raw.strip().lower()
     aliases = {
         "cuda": _SM90_BACKEND,
         "cublaslt": _CUBLASLT_BACKEND,
@@ -39,6 +50,7 @@ def _requested_det_gemm_backend() -> str:
             f"{_BACKEND_ENV} must be '{_AUTO_BACKEND}', '{_SM90_BACKEND}', "
             f"or '{_CUBLASLT_BACKEND}', got {value!r}"
         )
+    _REQUESTED_BACKEND_CACHE[raw] = value
     return value
 
 
@@ -81,6 +93,9 @@ def det_gemm_backend_id() -> str:
 
 def _report_strict_route_once() -> None:
     global _ROUTE_REPORTED
+    # Hot path: every strict GEMM call lands here; skip the env reads once reported.
+    if _ROUTE_REPORTED:
+        return
     if torch._dynamo.is_compiling():
         return
     if not route_report_enabled():
@@ -95,7 +110,8 @@ def _report_strict_route_once() -> None:
         f"requested={_requested_det_gemm_backend()} "
         f"actual={det_gemm_backend_id()} "
         f"fallback={str(fallback_reason is not None).lower()}"
-        f"{'' if fallback_reason is None else ' reason=' + fallback_reason}",
+        f"{'' if fallback_reason is None else ' reason=' + fallback_reason}"
+        f"{' lt_cache=on' if det_gemm_lt_cache_enabled() else ''}",
         flush=True,
     )
 
@@ -126,6 +142,30 @@ def _configure_cublaslt_nosplitk(a: torch.Tensor | None = None) -> None:
     _CUBLASLT_CONFIGURED = True
 
 
+def det_gemm_lt_cache_enabled() -> bool:
+    """Whether the cached-algorithm cuBLASLt forward is requested and compiled in."""
+
+    if os.getenv(_LT_CACHE_ENV, "0").strip().lower() not in {"1", "true", "yes", "on"}:
+        return False
+    return _C is not None and hasattr(_C, "det_gemm_cublaslt_cached_mm")
+
+
+def _cublaslt_mm(
+    mat1: torch.Tensor, mat2: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``torch.mm(mat1, mat2)`` for the cublaslt_nosplitk backend, cached when enabled."""
+
+    # The cached op is not differentiable and not traceable; autograd and compile keep
+    # the torch.mm call, which is the same cuBLASLt call without the cache.
+    if (
+        det_gemm_lt_cache_enabled()
+        and not torch._dynamo.is_compiling()
+        and not (torch.is_grad_enabled() and (mat1.requires_grad or mat2.requires_grad))
+    ):
+        return _C.det_gemm_cublaslt_cached_mm(mat1, mat2, out)
+    return torch.mm(mat1, mat2, out=out) if out is not None else torch.mm(mat1, mat2)
+
+
 def _require_sm90_backend() -> None:
     marker = getattr(_C, "det_gemm_sm90_compiled", None)
     if not _EXT_AVAILABLE or not callable(marker) or not marker():
@@ -147,7 +187,7 @@ def det_gemm_linear(
     if det_gemm_backend() == _CUBLASLT_BACKEND:
         _configure_cublaslt_nosplitk(a)
         _report_strict_route_once()
-        return torch.mm(a, weight.t(), out=out) if out is not None else torch.mm(a, weight.t())
+        return _cublaslt_mm(a, weight.t(), out)
     if out is not None:
         raise RuntimeError("direct-output deterministic GEMM currently requires cublaslt_nosplitk")
     _require_sm90_backend()
@@ -171,7 +211,7 @@ def det_gemm_linear_input_gradient(
     if det_gemm_backend() == _CUBLASLT_BACKEND:
         _configure_cublaslt_nosplitk(grad_output)
         _report_strict_route_once()
-        return torch.mm(grad_output, weight)
+        return _cublaslt_mm(grad_output, weight)
     _require_sm90_backend()
     _report_strict_route_once()
     if native_op is not None:
@@ -190,7 +230,7 @@ def det_gemm_linear_weight_gradient(
     if det_gemm_backend() == _CUBLASLT_BACKEND:
         _configure_cublaslt_nosplitk(a)
         _report_strict_route_once()
-        return torch.mm(grad_output.t(), a)
+        return _cublaslt_mm(grad_output.t(), a)
     _require_sm90_backend()
     _report_strict_route_once()
     if native_op is not None:

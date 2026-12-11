@@ -244,6 +244,8 @@ def get_extensions():
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
+            # Cached-algorithm cuBLASLt call for the strict cublaslt_nosplitk GEMM.
+            cuda_sources.append("csrc/cuda/gemm/det_gemm_cublaslt.cpp")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         if envs.env_flag(envs.KERNEL_ALIGN_USE_FAST_MATH):
@@ -333,6 +335,9 @@ def get_extensions():
         if os.name != "nt" and not is_rocm:
             # CUDA IPC metadata queries use the driver API (cuPointerGetAttribute).
             extra_link_args.append("-lcuda")
+            # det_gemm_cublaslt.cpp calls cuBLASLt directly; at runtime the SONAME
+            # resolves to the libcublasLt torch already loaded.
+            extra_link_args.append("-lcublasLt")
 
         if not is_rocm:
             sm90_srcs = [
