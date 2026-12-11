@@ -159,6 +159,16 @@ def refresh_cached_weight_transposes(weights: Iterable[object]) -> int:
     return refreshed
 
 
+def release_cached_weight_transposes(weights: Iterable[object]) -> int:
+    """Release eager Actor inference copies before native parameter offload."""
+    released = 0
+    for weight in weights:
+        if isinstance(weight, torch.Tensor) and weight.ndim == 2:
+            key = (weight.data_ptr(), str(weight.device), tuple(weight.shape), weight.dtype)
+            released += int(_WEIGHT_TRANSPOSE_CACHE.pop(key, None) is not None)
+    return released
+
+
 def _report_strict_route_once() -> None:
     global _ROUTE_REPORTED
     if torch._dynamo.is_compiling() or not route_report_enabled():
@@ -590,4 +600,5 @@ __all__ = [
     "register_det_gemm_all_reduce_staging",
     "row_parallel_reduce_from_slot",
     "refresh_cached_weight_transposes",
+    "release_cached_weight_transposes",
 ]

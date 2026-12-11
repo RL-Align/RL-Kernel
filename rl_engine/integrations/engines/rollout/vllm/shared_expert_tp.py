@@ -7,10 +7,11 @@ element keeps its full-K accumulation inside one rank's kernel; ranks only excha
 BF16 columns, so no cross-rank floating-point reduction exists.
 """
 
-import json
-from pathlib import Path
+from contextlib import ExitStack
 
 import torch
+
+from rl_engine.integrations.common.original_checkpoint import OriginalCheckpointSource
 
 # N tile of the fixed actor CK kernel (shared_down_fp8.KERNEL: 256x16x64x256 = block/M/N/K).
 _CK_N_TILE = 64
@@ -40,34 +41,21 @@ def shared_expert_partition(intermediate, hidden, tp, rank):
     }
 
 
-def _checkpoint_file(model_path, key):
-    root = Path(model_path)
-    index = root / "model.safetensors.index.json"
-    if index.exists():
-        return root / json.loads(index.read_text())["weight_map"][key]
-    paths = list(root.glob("*.safetensors"))
-    if len(paths) != 1:
-        raise ValueError("shared expert importer requires an index or one safetensors file")
-    return paths[0]
-
-
 def build_shared_expert_slices(model_path, layer_index, tp, rank, device):
     """Actor CheckpointFP8Linear modules on this rank's slices of the ORIGINAL tensors."""
-    from safetensors import safe_open
 
     from rl_engine.backends.rocm.gemm.checkpoint_fp8 import CheckpointFP8Linear
 
     prefix = f"layers.{layer_index}.ffn.shared_experts"
-    handles = {}
+    with ExitStack() as stack:
+        source = OriginalCheckpointSource(model_path, stack)
+        return _shared_expert_slices(source, prefix, tp, rank, device, CheckpointFP8Linear)
 
+
+def _shared_expert_slices(source, prefix, tp, rank, device, linear):
     def slices(name):
-        path = _checkpoint_file(model_path, f"{prefix}.{name}.weight")
-        if path not in handles:
-            handles[path] = safe_open(str(path), framework="pt", device="cpu")
-        source = handles[path]
-        return (
-            source.get_slice(f"{prefix}.{name}.weight"),
-            source.get_slice(f"{prefix}.{name}.scale"),
+        return source.get_slice(f"{prefix}.{name}.weight"), source.get_slice(
+            f"{prefix}.{name}.scale"
         )
 
     w1, s1 = slices("w1")
@@ -83,7 +71,7 @@ def build_shared_expert_slices(model_path, layer_index, tp, rank, device):
         n, k = weight.get_shape()
         if scale.get_shape() != [n // 128, k // 128]:
             raise ValueError("original block128 scale geometry differs")
-        return CheckpointFP8Linear(weight[r0:r1].to(device), scale[c0:c1].to(device))
+        return linear(weight[r0:r1].to(device), scale[c0:c1].to(device))
 
     gate = rows(w1, s1, part["gate_up"])
     up = rows(w3, s3, part["gate_up"])

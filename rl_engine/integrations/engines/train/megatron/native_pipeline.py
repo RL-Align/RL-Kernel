@@ -18,7 +18,7 @@ _DEFAULT_SPLITS = {4: "3,1", 7: "4,3"}
 
 
 def validate_native_parallel_layout(cfg, world_size=None):
-    """Admit EP1, or EP4 only as PP2 x DP4 with TP=ETP=CP=1 and expert DP1.
+    """Admit EP1, or EP4/EP8 only as PP2 x DP=EP with TP=ETP=CP=1 and expert DP1.
 
     ``cfg`` needs the MCore parallel-size attributes. ``world_size`` (optional)
     additionally checks DP == EP, i.e. expert data parallel size 1.
@@ -28,19 +28,19 @@ def validate_native_parallel_layout(cfg, world_size=None):
     ep = getattr(cfg, "expert_model_parallel_size", 1)
     etp = getattr(cfg, "expert_tensor_parallel_size", None)
     pp = getattr(cfg, "pipeline_model_parallel_size", 1)
-    if tp != 1 or cp != 1 or etp not in (None, 1) or ep not in (1, 4):
+    if tp != 1 or cp != 1 or etp not in (None, 1) or ep not in (1, 4, 8):
         raise ValueError(
             "native packed pipeline requires TP=EP=CP=1 (ETP=1); "
-            f"only EP=4 is also admitted, got TP={tp} EP={ep} ETP={etp} CP={cp}"
+            f"only EP=4/8 is also admitted, got TP={tp} EP={ep} ETP={etp} CP={cp}"
         )
-    if ep == 4:
+    if ep in (4, 8):
         if pp != 2:
-            raise ValueError(f"native packed EP=4 requires PP=2, got PP={pp}")
+            raise ValueError(f"native packed EP={ep} requires PP=2, got PP={pp}")
         if world_size is not None:
             dp = world_size // (tp * pp * cp)
             if world_size % (tp * pp * cp) or dp != ep:
                 raise ValueError(
-                    f"native packed EP=4 requires DP == EP (expert DP 1); "
+                    f"native packed EP={ep} requires DP == EP (expert DP 1); "
                     f"world_size={world_size} gives DP={dp}"
                 )
     return ep

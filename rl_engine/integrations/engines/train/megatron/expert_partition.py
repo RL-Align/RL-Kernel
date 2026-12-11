@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Original expert ownership and packed loader for the gated EP4 extension.
-
-This loader is a component, not admission to N5. Native EP dispatch/gradient and
-full independent acceptance must qualify before the engine EP1 guard changes.
-"""
+"""Original contiguous EP1/EP4/EP8 ownership; GPU qualification is separate."""
 
 from dataclasses import dataclass
 
@@ -15,8 +11,12 @@ class OriginalExpertPartition:
     ep_rank: int
 
     def __post_init__(self):
-        if self.total != 256 or self.ep_size not in (1, 4) or not 0 <= self.ep_rank < self.ep_size:
-            raise ValueError("original DSV4 requires 256 experts and explicit EP1/EP4 ownership")
+        if (
+            self.total != 256
+            or self.ep_size not in (1, 4, 8)
+            or not 0 <= self.ep_rank < self.ep_size
+        ):
+            raise ValueError("original DSV4 requires 256 experts and EP1/EP4/EP8 ownership")
 
     @property
     def expert_ids(self):

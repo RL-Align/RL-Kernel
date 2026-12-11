@@ -1,0 +1,14 @@
+defaults:
+  - ../optim@optim: megatron
+  - ../engine@megatron: dsv4_rocm
+  - actor
+  - _self_
+
+_target_: verl.workers.config.McoreActorConfig
+strategy: megatron
+use_remove_padding: false
+use_dynamic_bsz: false
+ppo_micro_batch_size_per_gpu: 1
+ppo_epochs: 1
+entropy_coeff: 0.0
+use_kl_loss: false

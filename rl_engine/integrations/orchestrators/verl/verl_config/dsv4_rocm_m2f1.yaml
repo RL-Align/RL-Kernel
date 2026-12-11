@@ -1,0 +1,58 @@
+defaults:
+  - dsv4_rocm_base
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+    - pkg://rl_engine.integrations.orchestrators.verl.verl_config
+
+# Runtime values are mandatory; do not inherit an unrelated optimizer or site.
+actor_rollout_ref:
+  actor:
+    optim:
+      lr: ???
+      weight_decay: ???
+      clip_grad: 1.0
+      optimizer: adam
+      betas: [0.9, 0.999]
+      lr_decay_style: constant
+      total_training_steps: ${trainer.total_training_steps}
+    megatron:
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 2
+      expert_model_parallel_size: 8
+      expert_tensor_parallel_size: 1
+      context_parallel_size: 1
+      dtype: bfloat16
+  rollout:
+    tensor_model_parallel_size: 8
+    pipeline_model_parallel_size: 1
+    expert_parallel_size: 1
+    data_parallel_size: 1
+    enable_sleep_mode: true
+    max_model_len: 8192
+    engine_kwargs:
+      vllm:
+        enable_cumem_allocator: true
+
+ray_kwargs:
+  ray_init:
+    address: ???
+    runtime_env:
+      env_vars:
+        RLK_PLUGIN_M2F1: "1"
+        RLK_PLUGIN_NODE_IPS: ???
+        RLK_PLUGIN_OUTPUT: ???
+        RL_KERNEL_COMMIT: ${oc.env:RL_KERNEL_COMMIT}
+        RLK_DSV4_PP_SPLIT: "22,21"
+        VERL_FILE_LOGGER_PATH: ${ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT}/metrics.jsonl
+
+trainer:
+  nnodes: 2
+  n_gpus_per_node: 8
+  logger: [console, file]
+  save_freq: -1
+  test_freq: -1
+  val_before_train: false
+  total_training_steps: 3

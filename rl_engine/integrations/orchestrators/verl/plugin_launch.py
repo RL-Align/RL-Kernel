@@ -1,0 +1,283 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Launch the guarded M2F-1 candidate through the pinned official verl trainer."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import shlex
+import subprocess
+import sys
+from importlib.resources import files
+from pathlib import Path
+
+CONFIG = "rl_engine.integrations.orchestrators.verl.verl_config"
+PROFILES = tuple(f"{family}-{i}" for family in ("M2F", "M4") for i in range(1, 6))
+
+
+def load_profile(name):
+    if name not in PROFILES:
+        raise ValueError(f"unknown Recipe profile: {name}")
+    return json.loads(files(CONFIG).joinpath("topologies", name.lower() + ".json").read_text())
+
+
+def validate_geometry(profile):
+    hardware, actor, rollout = (profile[k] for k in ("hardware", "actor", "rollout"))
+    nodes, gpus = hardware["nodes"], hardware["gpus_per_node"]
+    world = nodes * gpus
+    expected = {(n, g) for n in range(nodes) for g in range(gpus)}
+    if profile["model"]["original_layers"] != 43:
+        raise ValueError("full original 43-layer model required")
+    if (actor["tp"], actor["etp"], actor["cp"]) != (1, 1, 1):
+        raise ValueError("Recipe actor requires TP=ETP=CP=1")
+    if world != actor["pp"] * actor["dense_dp"] or actor["dense_dp"] != (
+        actor["ep"] * actor["expert_dp"]
+    ):
+        raise ValueError("dense DP and expert DP disagree with physical ranks")
+    if len(actor["layer_split"]) != actor["pp"] or sum(actor["layer_split"]) != 43:
+        raise ValueError("Actor PP split must cover 43 original layers")
+    if (rollout["ep"], rollout["dp"], rollout["pp"]) != (1, 1, 1):
+        raise ValueError("Recipe has independent Rollout engines, each with EP=DP=PP=1")
+    if world != rollout["instances"] * rollout["tp"]:
+        raise ValueError("Rollout engines do not cover the allocated GPUs")
+    for role, groups, count, size in (
+        ("Actor", actor["stage_rank_map"], actor["pp"], actor["dense_dp"]),
+        ("Rollout", rollout["engine_rank_map"], rollout["instances"], rollout["tp"]),
+    ):
+        flat = [tuple(pair) for group in groups for pair in group]
+        if (
+            len(groups) != count
+            or any(len(group) != size for group in groups)
+            or len(flat) != world
+            or set(flat) != expected
+        ):
+            raise ValueError(f"{role}: missing, duplicate or invalid physical rank")
+    return profile
+
+
+def verify_rank_mapping(planned, observed):
+    """Compare ordered physical ranks; callers must supply actual worker receipts."""
+    if observed != planned:
+        raise ValueError("actual ordered node/GPU rank mapping differs from Recipe")
+
+
+def blockers(profile):
+    if profile["name"] == "M2F-1":
+        return []
+    actor = profile["actor"]
+    reasons = [
+        "Only M2F-1 has a Plugin runtime placement/residency and regression admission path.",
+        "This topology needs independent AMD GPU qualification; no fallback is permitted.",
+    ]
+    if actor["pp"] != 2 or actor["expert_dp"] != 1:
+        reasons.append("Native packed EP engine requires PP2, dense DP=EP and expert DP1.")
+    if profile["name"].endswith(("-4", "-5")):
+        reasons.append(
+            "Cross-node TP/EP placement needs an official placement adapter and RCCL evidence."
+        )
+    return reasons
+
+
+def launch_plan(profile, *, checkpoint, train, validation):
+    validate_geometry(profile)
+    actor, rollout, hardware = (profile[k] for k in ("actor", "rollout", "hardware"))
+    args = [
+        "python",
+        "-m",
+        "verl.trainer.main_ppo",
+        "--config-path",
+        "pkg://" + CONFIG,
+        "--config-name",
+        "dsv4_rocm_m2f1" if profile["name"] == "M2F-1" else "dsv4_rocm_grpo",
+    ]
+    values = {
+        "actor_rollout_ref.model.path": checkpoint,
+        "data.train_files": [train],
+        "data.val_files": [validation],
+        "data.seed": profile["grpo"]["seed"],
+        "trainer.nnodes": hardware["nodes"],
+        "trainer.n_gpus_per_node": hardware["gpus_per_node"],
+        "actor_rollout_ref.actor.megatron.pipeline_model_parallel_size": actor["pp"],
+        "actor_rollout_ref.actor.megatron.expert_model_parallel_size": actor["ep"],
+        "actor_rollout_ref.actor.megatron.expert_tensor_parallel_size": actor["etp"],
+        "actor_rollout_ref.rollout.tensor_model_parallel_size": rollout["tp"],
+        "actor_rollout_ref.rollout.pipeline_model_parallel_size": rollout["pp"],
+        "actor_rollout_ref.rollout.data_parallel_size": rollout["dp"],
+        "actor_rollout_ref.rollout.expert_parallel_size": rollout["ep"],
+        "actor_rollout_ref.actor.megatron.seed": profile["grpo"]["seed"],
+        "actor_rollout_ref.actor.data_loader_seed": profile["grpo"]["seed"],
+        "actor_rollout_ref.rollout.seed": profile["grpo"]["seed"],
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_DSV4_PP_SPLIT": ",".join(
+            map(str, actor["layer_split"])
+        ),
+    }
+    args += [key + "=" + json.dumps(value, separators=(",", ":")) for key, value in values.items()]
+    return dict(
+        profile=profile["name"],
+        status="REQUIRES_RUNTIME_PREFLIGHT" if profile["name"] == "M2F-1" else "BLOCKED",
+        command=shlex.join(args),
+        argv=args,
+        environment={"RLK_DSV4_PP_SPLIT": ",".join(map(str, actor["layer_split"]))},
+        actor=actor,
+        rollout=rollout,
+        blockers=blockers(profile),
+        note="Planning only. CPU geometry is not runtime placement or GPU acceptance.",
+    )
+
+
+def m2f1_arguments(plan, *, node_ips, ray_address, output, steps, learning_rate, weight_decay):
+    if len(node_ips) != 2 or len(set(node_ips)) != 2 or not all(node_ips):
+        raise ValueError("supply two ordered Ray node IPs for M2F-1")
+    if node_ips != sorted(node_ips):
+        raise ValueError("node IP order must match official verl's lexicographic placement order")
+    if steps < 3 or not math.isfinite(learning_rate) or learning_rate <= 0:
+        raise ValueError(
+            "M2F-1 requires at least three updates and a positive finite learning rate"
+        )
+    if not math.isfinite(weight_decay) or weight_decay < 0:
+        raise ValueError("weight decay must be finite and nonnegative")
+    args = list(plan["argv"])
+    args[6] = "dsv4_rocm_m2f1"
+    values = {
+        "ray_kwargs.ray_init.address": ray_address,
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_NODE_IPS": ",".join(node_ips),
+        "ray_kwargs.ray_init.runtime_env.env_vars.RLK_PLUGIN_OUTPUT": str(output),
+        "trainer.default_local_dir": str(output / "trainer"),
+        "trainer.total_training_steps": steps,
+        "actor_rollout_ref.actor.optim.lr": learning_rate,
+        "actor_rollout_ref.actor.optim.weight_decay": weight_decay,
+    }
+    return args + [key + "=" + json.dumps(value) for key, value in values.items()]
+
+
+def runtime_preflight(checkpoint, train, validation, node_ips, ray_address):
+    from .runtime_versions import runtime_identity
+
+    runtime = runtime_identity()
+    model = Path(checkpoint)
+    config = json.loads((model / "config.json").read_text())
+    if config.get("num_hidden_layers") != 43:
+        raise ValueError("M2F-1 must use the original complete 43-layer checkpoint")
+    assets = {}
+    for path in (train, validation):
+        if not Path(path).is_file():
+            raise FileNotFoundError(path)
+        with Path(path).open("rb") as stream:
+            assets[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
+    for path in model.glob("*token*"):
+        if path.is_file():
+            with path.open("rb") as stream:
+                assets[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    from contextlib import ExitStack
+
+    from rl_engine.integrations.common.original_checkpoint import OriginalCheckpointSource
+
+    with ExitStack() as stack:
+        source = OriginalCheckpointSource(model, stack)
+        if not all(
+            name in source.keys()
+            for name in ("embed.weight", "head.weight", "layers.42.attn.wq_a.weight")
+        ):
+            raise ValueError("checkpoint does not expose original DSV4 tensor names")
+    import ray
+
+    ray.init(address=ray_address, ignore_reinit_error=True)
+    live = {node["NodeManagerAddress"]: node for node in ray.nodes() if node["Alive"]}
+    gpu_nodes = {ip for ip, node in live.items() if node["Resources"].get("GPU", 0) > 0}
+    if gpu_nodes != set(node_ips):
+        raise ValueError(
+            "M2F-1 requires a dedicated Ray cluster with exactly the selected GPU nodes"
+        )
+    if any(ip not in live or live[ip]["Resources"].get("GPU", 0) != 8 for ip in node_ips):
+        raise ValueError("each selected live Ray node must expose exactly eight allocated GPUs")
+    # Actual physical mapping is attested by the Engine before model allocation,
+    # and by every vLLM worker before admission. Ray retains all scheduling.
+    ray.shutdown()
+    return dict(
+        runtime=runtime,
+        asset_sha256=assets,
+        runtime_image_digest=os.environ.get("RUNTIME_IMAGE_DIGEST", "UNRECORDED"),
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=PROFILES, required=True)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--train", required=True)
+    parser.add_argument("--validation", required=True)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--node-ips")
+    parser.add_argument("--ray-address")
+    parser.add_argument("--output")
+    parser.add_argument("--steps", type=int, default=3)
+    parser.add_argument("--learning-rate", type=float)
+    parser.add_argument("--weight-decay", type=float)
+    args = parser.parse_args()
+    plan = launch_plan(
+        load_profile(args.profile),
+        checkpoint=args.checkpoint,
+        train=args.train,
+        validation=args.validation,
+    )
+    if plan["blockers"]:
+        print(json.dumps(plan, indent=2))
+        return 0 if args.dry_run else 2
+    complete = all(
+        value is not None
+        for value in (
+            args.node_ips,
+            args.ray_address,
+            args.output,
+            args.learning_rate,
+            args.weight_decay,
+        )
+    )
+    if args.dry_run and not complete:
+        print(json.dumps(plan, indent=2))
+        return 0
+    if not complete:
+        parser.error(
+            "execution requires node IPs, Ray address, fresh output, learning rate and weight decay"
+        )
+    output = Path(args.output)
+    if not output.is_absolute() or (not args.dry_run and output.exists()):
+        raise ValueError("output must be a new absolute shared run directory")
+    command = m2f1_arguments(
+        plan,
+        node_ips=args.node_ips.split(","),
+        ray_address=args.ray_address,
+        output=output,
+        steps=args.steps,
+        learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay,
+    )
+    if args.dry_run:
+        plan.update(argv=command, command=shlex.join(command))
+        print(json.dumps(plan, indent=2))
+        return 0
+    runtime = runtime_preflight(
+        args.checkpoint, args.train, args.validation, args.node_ips.split(","), args.ray_address
+    )
+    output.mkdir(parents=True)
+    (output / "launch.json").write_text(
+        json.dumps(
+            dict(
+                argv=command, runtime=runtime, steps=args.steps, node_ips=args.node_ips.split(",")
+            ),
+            indent=2,
+        )
+    )
+    environment = dict(os.environ, **plan["environment"])
+    command[0] = sys.executable
+    result = subprocess.run(command, env=environment)
+    if result.returncode == 0:
+        from .m2f1_report import verify_run
+
+        (output / "qualification.json").write_text(json.dumps(verify_run(output), indent=2))
+    return result.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
