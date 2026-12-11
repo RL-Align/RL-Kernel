@@ -126,6 +126,35 @@ GPU tests instead of silently testing the native fallback.
 CUDA validation logs and hardware details are recorded in
 [PR #444](https://github.com/RL-Align/RL-Kernel/pull/444#2-validation-and-performance).
 
+## Ablation Diagnostic
+
+To inspect fixed-input differences for [#415](https://github.com/RL-Align/RL-Kernel/issues/415)'s
+`ablation_logit_softcap` work item:
+
+```python
+import torch
+from rl_engine.validation.ablation.gemma_softcap import run_logit_softcap_ablation
+
+logits = torch.tensor([[45.0, -13.0]], device="cuda", dtype=torch.bfloat16)
+targets = torch.tensor([1], device="cuda")
+report = run_logit_softcap_ablation(logits, targets, use_registry=True)
+print(report["reference_implementations"])
+print(report["arms"]["disabled"]["selected_score"])
+```
+
+The diagnostic compares a control with three variants: softcap disabled, BF16
+arithmetic, and softcap applied after logprob (an unnormalized score). By default,
+it uses PyTorch; `use_registry=True` selects softcap and logprob operators through
+the registry. The BF16 comparison uses PyTorch softcap to isolate arithmetic dtype.
+
+Run the diagnostic tests with:
+
+```bash
+python -m pytest tests/validation/ablation/test_gemma_softcap.py -q -rs
+```
+
+The Triton registry test is skipped if CUDA or Triton is unavailable.
+
 ## Benchmark
 
 Run on a CUDA (NVIDIA) or ROCm (AMD) host with the development dependencies
