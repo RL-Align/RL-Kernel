@@ -8,7 +8,8 @@ Runs without a GPU: Triton compiles each kernel for an explicit
 field of the compiled metadata is the exact static + dynamic shared memory
 the launch will request on that target. Each entry is compared with the
 opt-in budget of the target (``rl_engine.platforms.cuda_arch``), e.g.
-101376 B on sm_120. Exit status 1 if any kernel exceeds its budget.
+101376 B on sm_120. Exit status 1 if any kernel exceeds its budget, 2 if any compile fails
+(the fit of that kernel is then unknown, so the run must not look like a pass).
 
 The cases use the launch configuration of the wrapper in
 ``rl_engine/backends/shared/triton/**`` (block sizes, warps, stages) and
@@ -240,6 +241,7 @@ def main(argv: Optional[list] = None) -> int:
     targets = [parse_cc(t) for t in args.targets.split(",") if t.strip()]
     rows = []
     over = False
+    errored = False
     for case in CASES:
         if args.filter and args.filter not in case["name"]:
             continue
@@ -260,10 +262,13 @@ def main(argv: Optional[list] = None) -> int:
                     "fits": fits,
                 }
             except Exception as exc:  # report, do not hide, compile failures
+                errored = True
                 last_line = (str(exc).splitlines() or [""])[-1]
                 row[arch.sm] = {"error": f"{type(exc).__name__}: {last_line}"}
         rows.append(row)
     print(json.dumps({"triton": triton.__version__, "kernels": rows}, indent=2))
+    if errored:
+        return 2
     return 1 if over else 0
 
 

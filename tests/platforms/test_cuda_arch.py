@@ -380,7 +380,7 @@ def test_fatbin_probe_reads_a_real_cuda_library():
 
 
 @pytest.mark.parametrize("cc", [90, 120])
-def test_estimate_upper_bounds_a_real_triton_compile(cc):
+def test_estimate_upper_bounds_a_real_triton_compile(cc, monkeypatch):
     """AOT-compile the Triton det_gemm fp32 kernel (bundled ptxas, no GPU) for sm_cc."""
 
     import importlib.util
@@ -389,6 +389,9 @@ def test_estimate_upper_bounds_a_real_triton_compile(cc):
     path = Path(__file__).resolve().parents[2] / "tools" / "env" / "sm120_triton_smem_probe.py"
     spec = importlib.util.spec_from_file_location("sm120_triton_smem_probe", path)
     probe = importlib.util.module_from_spec(spec)
+    # The probe does os.environ.setdefault("RL_KERNEL_LOG_STREAM", ...) on import: set it through
+    # monkeypatch first so it is undone after the test instead of leaking into the session.
+    monkeypatch.setenv("RL_KERNEL_LOG_STREAM", "stderr")
     try:
         spec.loader.exec_module(probe)
         case = next(c for c in probe.CASES if c["name"].startswith("det_gemm.fp32"))
@@ -425,13 +428,16 @@ def test_smem_probe_reports_the_last_line_of_a_compile_error(monkeypatch, capsys
     path = Path(__file__).resolve().parents[2] / "tools" / "env" / "sm120_triton_smem_probe.py"
     spec = importlib.util.spec_from_file_location("sm120_triton_smem_probe_stubbed", path)
     probe = importlib.util.module_from_spec(spec)
+    # Imported with the env var already set through monkeypatch, so it is undone after the test.
+    monkeypatch.setenv("RL_KERNEL_LOG_STREAM", "stderr")
     spec.loader.exec_module(probe)
 
     def fail(case, cc):
         raise RuntimeError("ptxas failed\nptxas fatal   : last line" if cc == 90 else "")
 
     monkeypatch.setattr(probe, "compile_shared_bytes", fail)
-    assert probe.main(["--targets", "90,120", "--filter", "det_gemm.fp32"]) == 0
+    # A compile error must not look like a pass: exit status 2 (1 is "over budget").
+    assert probe.main(["--targets", "90,120", "--filter", "det_gemm.fp32"]) == 2
     rows = json.loads(capsys.readouterr().out)["kernels"]
     assert rows
     assert rows[0]["sm_90"]["error"] == "RuntimeError: ptxas fatal   : last line"

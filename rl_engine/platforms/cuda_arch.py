@@ -45,7 +45,9 @@ This module answers three questions without needing a GPU at import time:
    so the default only halves ``BLOCK_N`` and ``BLOCK_M`` and leaves
    ``BLOCK_K`` alone (opt in with ``shrink=("k", ...)``), and batch-invariant
    kernels must only let this helper change ``num_stages`` (pass
-   ``shrink=()``), never a tile that is part of their reduction contract.
+   ``shrink=()``), never a tile that is part of their reduction contract.  The default
+   protects the accumulation order of a plain ``tl.dot`` loop only: in an attention-style
+   kernel ``BLOCK_N`` is the KV reduction axis, so pass ``shrink=("m",)`` or ``shrink=()`` there.
 
 Shared-memory opt-in budgets (``cudaDevAttrMaxSharedMemoryPerBlockOptin``)
 come from a fixed table for the architectures RL-Kernel targets:
@@ -638,8 +640,10 @@ def fit_triton_config(
     ``min_block``.  ``shrink=()`` restricts the fit to ``num_stages``.  The
     default ``("n", "m")`` never touches ``BLOCK_K``: it sets how many k
     iterations the main loop runs and so the accumulation order, hence the
-    bits.  Pass ``"k"`` explicitly only for a kernel whose results are not
-    bound to a reduction-order contract.
+    bits.  That holds for a plain ``tl.dot`` loop; in an attention-style kernel
+    ``BLOCK_N`` is the KV reduction axis, so pass ``shrink=("m",)`` or ``()``.
+    Pass ``"k"`` explicitly only for a kernel whose results are not bound to a
+    reduction-order contract.
     ``families`` limits where the clamp applies (e.g.
     ``("blackwell_consumer",)`` to change nothing on Hopper); outside them, or
     without a CUDA arch, the input is returned unchanged with

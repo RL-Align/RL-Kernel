@@ -123,7 +123,9 @@ stay resident in shared memory for the whole loop (e.g. a `[BLOCK_M, 256]` Q
 tile for head dim 256, or a 128x128 FP32 state matrix = 64 KiB) as `extra_bytes`.
 Keep `shrink=()` for any block that is part of a batch-invariance or
 fixed-reduction-order contract: changing `BLOCK_K` / a chunk size changes the
-bits. The default `shrink=("n", "m")` never touches `BLOCK_K`; pass `"k"`
+bits. The default `shrink=("n", "m")` never touches `BLOCK_K`, which is the reduction axis of a
+plain `tl.dot` loop, so it leaves that kernel's accumulation order alone. In an attention-style
+kernel `BLOCK_N` is the KV reduction axis: pass `shrink=("m",)` or `shrink=()` there. Pass `"k"`
 explicitly only for a kernel whose results are not bound to such a contract.
 Then confirm with the probe script, which compiles for sm_120 without a GPU.
 
