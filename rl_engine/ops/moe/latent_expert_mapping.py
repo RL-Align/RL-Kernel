@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import pairwise
+from typing import cast
 
 import torch
 from torch import Tensor
@@ -29,6 +30,32 @@ from rl_engine.contracts.operators.latent_moe import (
 from rl_engine.ops.autograd.canonical_backward import CanonicalBackwardSession, active_session
 
 
+class _GatherLatent(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, y_lat: Tensor, token_indices: Tensor, output_slot: Tensor, num_tokens: int):
+        ctx.save_for_backward(output_slot)
+        ctx.num_tokens = num_tokens
+        return y_lat.index_select(0, token_indices)
+
+    @staticmethod
+    def backward(ctx, dy_rows: Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        (output_slot,) = ctx.saved_tensors
+        num_tokens = ctx.num_tokens
+        if num_tokens == 0:
+            return dy_rows.new_empty((0, LATENT_SIZE)), None, None, None
+        if output_slot.numel() == 0:
+            return dy_rows.new_zeros((num_tokens, LATENT_SIZE)), None, None, None
+        slot_grads = dy_rows.new_zeros((num_tokens * TOP_K, LATENT_SIZE), dtype=torch.float32)
+        slot_grads.index_copy_(0, output_slot.long(), dy_rows.float())
+        grid = slot_grads.view(num_tokens, TOP_K, LATENT_SIZE)
+        acc = grid[:, 0]
+        for slot in range(1, TOP_K):
+            acc = acc + grid[:, slot]
+        return acc.to(dy_rows.dtype), None, None, None
+
+
 @dataclass(frozen=True)
 class K31ExpertDispatchMap:
     """Owner-local CSR rows with source-local slots and globally unique slot keys."""
@@ -46,14 +73,17 @@ class K31ExpertDispatchMap:
 
     def gather_latent(self, y_lat: Tensor) -> Tensor:
         _bf16(y_lat, (self.num_tokens, LATENT_SIZE), self.token_indices.device, "y_lat")
-        return y_lat.index_select(0, self.token_indices)
+        return cast(
+            Tensor,
+            _GatherLatent.apply(y_lat, self.token_indices, self.output_slot, self.num_tokens),
+        )
 
     def scatter_to_slots(self, y_rows: Tensor, T: int) -> Tensor:
         if type(T) is not int or T != self.num_tokens:
             raise LatentMoEContractError("T must match the source token count")
         _bf16(y_rows, (self.output_slot.numel(), LATENT_SIZE), self.output_slot.device, "y_rows")
         rows = y_rows.new_zeros((T * TOP_K, LATENT_SIZE))
-        return rows.index_copy_(0, self.output_slot.long(), y_rows).view(T, TOP_K, LATENT_SIZE)
+        return rows.index_copy(0, self.output_slot.long(), y_rows).view(T, TOP_K, LATENT_SIZE)
 
 
 def _capturing(device: torch.device) -> bool:
@@ -281,6 +311,27 @@ def _matrix_rows(x: Tensor, width: int, name: str) -> int:
     return x.shape[0]
 
 
+def _session_key_cache(
+    session: CanonicalBackwardSession,
+) -> dict[str, tuple[int, torch.device, set[tuple[int, ...]]]]:
+    return cast(
+        dict[str, tuple[int, torch.device, set[tuple[int, ...]]]],
+        session.__dict__.setdefault("_k31_seen_keys", {}),
+    )
+
+
+def _canonical_active_order(keys: Tensor) -> Tensor:
+    active_idx = torch.nonzero(keys[:, 0] >= 0, as_tuple=False).reshape(-1)
+    if active_idx.numel() <= 1:
+        return active_idx
+    active_keys = keys.index_select(0, active_idx)
+    rel = torch.arange(active_idx.numel(), device=keys.device)
+    for col in range(active_keys.shape[1] - 1, -1, -1):
+        vals = active_keys.index_select(0, rel)[:, col]
+        rel = rel.index_select(0, torch.argsort(vals, stable=True))
+    return active_idx.index_select(0, rel)
+
+
 def _reductions(
     x: Tensor, logical_keys: Tensor | None, prefix: str, weights: tuple[Tensor, ...]
 ) -> tuple[cuda.ParameterReduction | None, ...]:
@@ -304,41 +355,73 @@ def _reductions(
     if len(unique) != len(active):
         raise LatentMoEContractError("duplicate active logical keys within a chunk")
 
+    trainable = tuple(weight.requires_grad and torch.is_grad_enabled() for weight in weights)
     if session is None:
-        session = CanonicalBackwardSession()
-    ids = tuple(
-        (
-            f"k31_latent_moe.{prefix}.{index}:{id(weight)}"
-            if weight.requires_grad and torch.is_grad_enabled() and x.shape[0]
-            else None
+        if not any(trainable):
+            return (None,) * len(weights)
+        order = _canonical_active_order(keys)
+        return tuple(
+            cuda.ParameterReduction(None, None, None, order=order) if need else None
+            for need in trainable
         )
-        for index, weight in enumerate(weights)
+
+    ids = tuple(
+        f"k31_latent_moe.{prefix}.{index}:{id(weight)}" if need else None
+        for index, (weight, need) in enumerate(zip(weights, trainable, strict=True))
     )
-    # Inspect the session's existing registrations before mutating any of them,
-    # so a rejected multi-weight call leaves all parameter reductions intact.
+    cache = _session_key_cache(session)
+    # Inspect cached per-parameter keys before mutating any state, so a rejected
+    # multi-weight call leaves all parameter registrations and caches intact.
+    pending_init: dict[str, tuple[int, torch.device, set[tuple[int, ...]]]] = {}
     for parameter_id in ids:
-        entries = session.uses.get(parameter_id) if parameter_id is not None else None
-        if entries:
-            if entries[0].keys.shape[1] != keys.shape[1] or entries[0].keys.device != keys.device:
+        if parameter_id is None:
+            continue
+        meta = cache.get(parameter_id)
+        if meta is None:
+            entries = session.uses.get(parameter_id)
+            if entries:
+                seen = {
+                    tuple(row) for entry in entries for row in entry.keys.tolist() if row[0] >= 0
+                }
+                meta = (entries[0].keys.shape[1], entries[0].keys.device, seen)
+                pending_init[parameter_id] = meta
+        if meta is not None:
+            key_width, key_device, seen = meta
+            if key_width != keys.shape[1] or key_device != keys.device:
                 raise LatentMoEContractError(
                     "logical key width and device must match across chunks"
                 )
-            if any(
-                tuple(row) in unique
-                for entry in entries
-                for row in entry.keys.tolist()
-                if row[0] >= 0
-            ):
+            if unique and not seen.isdisjoint(unique):
                 raise LatentMoEContractError("duplicate active logical keys across chunks")
 
-    return tuple(
-        (
-            cuda.ParameterReduction(session, parameter_id, session.register(parameter_id, keys))
-            if parameter_id is not None
-            else None
+    cache.update(pending_init)
+    if not unique:
+        for parameter_id in ids:
+            if parameter_id is not None and parameter_id not in cache:
+                cache[parameter_id] = (keys.shape[1], keys.device, set())
+        return tuple(
+            (
+                cuda.ParameterReduction(session, parameter_id, None, empty_in_session=True)
+                if parameter_id is not None
+                else None
+            )
+            for parameter_id in ids
         )
-        for parameter_id in ids
-    )
+
+    results: list[cuda.ParameterReduction | None] = []
+    for parameter_id in ids:
+        if parameter_id is None:
+            results.append(None)
+            continue
+        entry = cache.get(parameter_id)
+        if entry is None:
+            cache[parameter_id] = (keys.shape[1], keys.device, set(unique))
+        else:
+            entry[2].update(unique)
+        results.append(
+            cuda.ParameterReduction(session, parameter_id, session.register(parameter_id, keys))
+        )
+    return tuple(results)
 
 
 def _mlp(

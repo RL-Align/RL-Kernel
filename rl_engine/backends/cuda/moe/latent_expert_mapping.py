@@ -23,10 +23,12 @@ from rl_engine.ops.autograd.canonical_backward import CanonicalBackwardSession
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 except ModuleNotFoundError as exc:
     if exc.name != "triton":
         raise
     triton = None  # type: ignore[assignment]
+    libdevice = None  # type: ignore[assignment]
 
 
 def dispatch_order(experts: Tensor, keys: Tensor) -> tuple[Tensor, Tensor]:
@@ -80,6 +82,48 @@ if triton is not None:
             c + row[:, None] * n + col[None, :], accum, (row[:, None] < m) & (col[None, :] < n)
         )
 
+    @triton.jit
+    def _situ_terms_triton(g, u, beta, lb):
+        one = tl.full(g.shape, 1.0, tl.float32)
+        tg = libdevice.tanh(tl.div_rn(g, beta))
+        a = beta * tg
+        s = tl.div_rn(one, 1.0 + libdevice.exp(-g))
+        p = a * s
+        tu = libdevice.tanh(tl.div_rn(u, lb))
+        uu = lb * tu
+        return tg, s, p, uu, tu
+
+    @triton.jit
+    def _situ_fwd_kernel(x_ptr, out_ptr, inter, beta, lb, BLOCK: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = cols < inter
+        xr = x_ptr + row * (2 * inter)
+        g = tl.load(xr + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(xr + inter + cols, mask=mask, other=0.0).to(tl.float32)
+        _tg, _s, p, uu, _tu = _situ_terms_triton(g, u, beta, lb)
+        out = p * uu
+        tl.store(out_ptr + row * inter + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _situ_bwd_kernel(x_ptr, dout_ptr, dx_ptr, inter, beta, lb, BLOCK: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = cols < inter
+        xr = x_ptr + row * (2 * inter)
+        dxr = dx_ptr + row * (2 * inter)
+        dor = dout_ptr + row * inter
+        g = tl.load(xr + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(xr + inter + cols, mask=mask, other=0.0).to(tl.float32)
+        d = tl.load(dor + cols, mask=mask, other=0.0).to(tl.float32)
+        tg, s, p, uu, tu = _situ_terms_triton(g, u, beta, lb)
+        omt = 1.0 - tg * tg
+        dpdg = omt * s + p * (1.0 - s)
+        dg = (d * uu) * dpdg
+        du = (d * p) * (1.0 - tu * tu)
+        tl.store(dxr + cols, dg.to(dx_ptr.dtype.element_ty), mask=mask)
+        tl.store(dxr + inter + cols, du.to(dx_ptr.dtype.element_ty), mask=mask)
+
 
 def require_sm90(device: torch.device) -> None:
     if (
@@ -110,9 +154,11 @@ def matmul(a: Tensor, b: Tensor) -> Tensor:
 
 @dataclass(frozen=True)
 class ParameterReduction:
-    session: CanonicalBackwardSession
-    parameter_id: str
-    slot: int
+    session: CanonicalBackwardSession | None
+    parameter_id: str | None
+    slot: int | None
+    order: Tensor | None = None
+    empty_in_session: bool = False
 
 
 class _Linear(torch.autograd.Function):
@@ -132,10 +178,26 @@ class _Linear(torch.autograd.Function):
             def reducer(rows: Tensor, grads: Tensor) -> Tensor:
                 return matmul(grads.t(), rows)
 
-            if ctx.reduction is None:
+            reduction = ctx.reduction
+            if reduction is None:
                 dw = reducer(x, dy)
+            elif reduction.empty_in_session:
+                assert reduction.session is not None and reduction.parameter_id is not None
+                dw = (
+                    None
+                    if reduction.parameter_id in reduction.session.uses
+                    else torch.zeros_like(weight)
+                )
+            elif reduction.session is None:
+                assert reduction.order is not None
+                if reduction.order.numel() == 0:
+                    dw = torch.zeros_like(weight)
+                else:
+                    dw = reducer(
+                        x.index_select(0, reduction.order), dy.index_select(0, reduction.order)
+                    )
             else:
-                reduction = ctx.reduction
+                assert reduction.parameter_id is not None and reduction.slot is not None
                 dw = reduction.session.submit_linear(
                     reduction.parameter_id, reduction.slot, x, dy, reducer
                 )
@@ -180,10 +242,24 @@ class _RMSNorm(torch.autograd.Function):
                         return torch.zeros_like(weight)
                     return reduce_rows_fp32(ordered).to(weight.dtype)
 
-                if ctx.reduction is None:
+                reduction = ctx.reduction
+                if reduction is None:
                     dw = reducer(rows)
+                elif reduction.empty_in_session:
+                    assert reduction.session is not None and reduction.parameter_id is not None
+                    dw = (
+                        None
+                        if reduction.parameter_id in reduction.session.uses
+                        else torch.zeros_like(weight)
+                    )
+                elif reduction.session is None:
+                    assert reduction.order is not None
+                    if reduction.order.numel() == 0:
+                        dw = torch.zeros_like(weight)
+                    else:
+                        dw = reducer(rows.index_select(0, reduction.order))
                 else:
-                    reduction = ctx.reduction
+                    assert reduction.parameter_id is not None and reduction.slot is not None
                     dw = reduction.session.submit_rows(
                         reduction.parameter_id, reduction.slot, rows, reducer
                     )
@@ -219,7 +295,28 @@ def _situ_terms(packed: Tensor) -> tuple[Tensor, Tensor, Tensor]:
 class _StandaloneSiTUGLU(torch.autograd.Function):
     @staticmethod
     def forward(ctx, packed):
+        packed = packed.contiguous()
         ctx.save_for_backward(packed)
+        inter = packed.shape[-1] // 2
+        out_shape = (*packed.shape[:-1], inter)
+        if packed.numel() == 0:
+            return packed.new_empty(out_shape)
+        if packed.is_cuda and triton is not None:
+            rows = packed.numel() // packed.shape[-1]
+            out = packed.new_empty((rows, inter))
+            block = 512
+            with torch.cuda.device(packed.device):
+                _situ_fwd_kernel[(rows, triton.cdiv(inter, block))](
+                    packed,
+                    out,
+                    inter,
+                    SITU_BETA,
+                    SITU_LINEAR_BETA,
+                    BLOCK=block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+            return out.view(out_shape)
         tg, sg, tu = _situ_terms(packed)
         gate_term = (SITU_BETA * tg) * sg
         up_term = SITU_LINEAR_BETA * tu
@@ -228,6 +325,27 @@ class _StandaloneSiTUGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy):
         (packed,) = ctx.saved_tensors
+        dy = dy.to(packed.dtype).contiguous()
+        if packed.numel() == 0:
+            return torch.empty_like(packed)
+        if packed.is_cuda and triton is not None:
+            inter = packed.shape[-1] // 2
+            rows = packed.numel() // packed.shape[-1]
+            dx = torch.empty_like(packed)
+            block = 512
+            with torch.cuda.device(packed.device):
+                _situ_bwd_kernel[(rows, triton.cdiv(inter, block))](
+                    packed,
+                    dy,
+                    dx,
+                    inter,
+                    SITU_BETA,
+                    SITU_LINEAR_BETA,
+                    BLOCK=block,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+            return dx
         tg, sg, tu = _situ_terms(packed)
         gate_term = (SITU_BETA * tg) * sg
         up_term = SITU_LINEAR_BETA * tu

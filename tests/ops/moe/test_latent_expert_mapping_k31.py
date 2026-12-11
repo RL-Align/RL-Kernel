@@ -524,6 +524,142 @@ def test_session_keys_fail_closed_and_padding():
     _bits(padded, active)
 
 
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=[pytest.mark.cuda_only, hopper])]
+)
+@pytest.mark.parametrize("first_term,expected", [(256.0, 2.0), (16777216.0, 1.0)])
+@pytest.mark.parametrize("swap_slots", (False, True))
+def test_gather_latent_backward_slot_order_fp32(device, first_term, expected, swap_slots):
+    ids = torch.arange(16, device=device, dtype=torch.int32).view(1, 16)
+    if swap_slots:
+        ids = ids[:, [0, 2, 1, 3, *range(4, 16)]]
+    weights = torch.ones((1, 16), device=device, dtype=torch.float32)
+    dispatch = build_k31_expert_dispatch_map(ids, weights)
+    y_lat = torch.zeros((1, LATENT_SIZE), device=device, dtype=torch.bfloat16, requires_grad=True)
+    gathered = dispatch.gather_latent(y_lat)
+    slot_vals = torch.tensor(
+        [first_term, 1.0, -first_term, 1.0, *([0.0] * 12)], device=device, dtype=torch.bfloat16
+    )
+    dy_rows = slot_vals[dispatch.slot_indices.long()][:, None].expand(16, LATENT_SIZE).contiguous()
+    (d_y_lat,) = torch.autograd.grad(gathered, y_lat, dy_rows)
+    target = torch.full((1, LATENT_SIZE), expected, device=device, dtype=torch.bfloat16)
+    _bits(d_y_lat, target)
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", ("down", "norm_up"))
+def test_all_padding_and_mixed_empty_nonempty_session(name):
+    op, _ = OPERATORS[name]
+    x, weights, dy = _inputs(name, 3, trainable=True)
+    pad_keys = torch.tensor([[-1, 0]], device="cuda")
+    active_keys = torch.tensor([[7, 0], [7, 1]], device="cuda")
+
+    # Standalone all-padding call must return exact zeros, never raise or include padded rows.
+    y_pad = op(x[:1], *weights, logical_keys=pad_keys)
+    pad_grads = torch.autograd.grad(y_pad, weights, dy[:1])
+    for grad, weight in zip(pad_grads, weights, strict=True):
+        _bits(grad, torch.zeros_like(weight))
+
+    # Session containing only all-padding microbatches must return exact zeros and validate cleanly.
+    with canonical_backward_session() as session:
+        y0 = op(x[:1], *weights, logical_keys=pad_keys)
+        y1 = op(x[1:2], *weights, logical_keys=pad_keys)
+        only_pad_grads = torch.autograd.grad((y0, y1), weights, (dy[:1], dy[1:2]))
+        session.validate_complete()
+    for grad, weight in zip(only_pad_grads, weights, strict=True):
+        _bits(grad, torch.zeros_like(weight))
+
+    # Baseline non-empty gradient for active rows x[1:].
+    y_ref = op(x[1:], *weights, logical_keys=active_keys)
+    ref_grads = torch.autograd.grad(y_ref, weights, dy[1:])
+
+    # Same parameter with one all-padding microbatch and one non-empty microbatch (both orders).
+    for pad_first in (True, False):
+        with canonical_backward_session() as session:
+            if pad_first:
+                outs = (
+                    op(x[:1], *weights, logical_keys=pad_keys),
+                    op(x[1:], *weights, logical_keys=active_keys),
+                )
+                douts = (dy[:1], dy[1:])
+            else:
+                outs = (
+                    op(x[1:], *weights, logical_keys=active_keys),
+                    op(x[:1], *weights, logical_keys=pad_keys),
+                )
+                douts = (dy[1:], dy[:1])
+            mixed_grads = torch.autograd.grad(outs, weights, douts)
+            session.validate_complete()
+        for mixed, expected in zip(mixed_grads, ref_grads, strict=True):
+            _bits(mixed, expected)
+
+
+@pytest.mark.cuda_only
+@hopper
+@pytest.mark.parametrize("name", ("down", "norm_up"))
+def test_logical_keys_without_session_retain_graph(name):
+    op, _ = OPERATORS[name]
+    x, weights, dy = _inputs(name, 3, trainable=True)
+    keys = torch.tensor([[3, 2], [1, 0], [3, 1]], device="cuda")
+    y = op(x, *weights, logical_keys=keys)
+    first = torch.autograd.grad(y, weights, dy, retain_graph=True)
+    second = torch.autograd.grad(y, weights, dy)
+    for g1, g2 in zip(first, second, strict=True):
+        assert g1 is not None and g2 is not None
+        _bits(g1, g2)
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_standalone_situ_pr931_witness_bits():
+    # Exact witness points where PyTorch eager tanh/sigmoid/div diverges from PR #931 CUDA.
+    packed_fwd = torch.tensor([[10.4375, 15.0]], device="cuda", dtype=torch.bfloat16)
+    out = cuda.standalone_situ_glu(packed_fwd)
+    _bits(out, torch.tensor([[53.0]], device="cuda", dtype=torch.bfloat16))
+
+    packed_bwd = torch.tensor(
+        [[-9.9375, -27.125]], device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
+    dy = torch.tensor([[0.8515625]], device="cuda", dtype=torch.bfloat16)
+    (dx,) = torch.autograd.grad(cuda.standalone_situ_glu(packed_bwd), packed_bwd, dy)
+    _bits(
+        dx[:, 1:],
+        torch.tensor([[-5.9604644775390625e-05]], device="cuda", dtype=torch.bfloat16),
+    )
+
+
+@pytest.mark.cuda_only
+@hopper
+def test_session_duplicate_check_linear_host_reads(monkeypatch):
+    x, weights, dy = _inputs("shared", 64, trainable=True)
+    keys = torch.stack(
+        (torch.zeros(64, device="cuda", dtype=torch.int64), torch.arange(64, device="cuda")),
+        dim=-1,
+    )
+    orig_tolist = Tensor.tolist
+    calls = 0
+
+    def counting_tolist(self):
+        nonlocal calls
+        calls += 1
+        return orig_tolist(self)
+
+    monkeypatch.setattr(Tensor, "tolist", counting_tolist)
+    with canonical_backward_session() as session:
+        outputs = [
+            k31_shared_experts_mlp(x[i : i + 1], *weights, logical_keys=keys[i : i + 1])
+            for i in range(64)
+        ]
+        with pytest.raises(LatentMoEContractError, match="across chunks"):
+            k31_shared_experts_mlp(x[:1], *weights, logical_keys=keys[:1])
+        grads = torch.autograd.grad(outputs, weights, [dy[i : i + 1] for i in range(64)])
+        session.validate_complete()
+    assert all(grad is not None for grad in grads)
+    # 64 valid microbatches + 1 rejected duplicate check = 65 calls (O(N), not O(N^2) ~ 6112).
+    assert calls == 65
+
+
 @pytest.mark.cuda_only
 @hopper
 @pytest.mark.parametrize("ep_size", (1, 2))
