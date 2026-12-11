@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Pilot-a report (task 18) from synthetic runs and the round-1 fixtures (CPU)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from rl_engine.integrations.orchestrators.areal.experiments import protocol as P
+from rl_engine.integrations.orchestrators.areal.experiments.outcome import capture
+from rl_engine.integrations.orchestrators.areal.experiments.outcome import pilot_a_report as R
+from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_view import load_view
+
+pytestmark = pytest.mark.unit
+
+ROUND1 = Path(__file__).parent / "fixtures" / "round1"
+
+
+@pytest.fixture(scope="module")
+def view():
+    return load_view()
+
+
+def _record(view, run_id, arm, primary, *, step_s, rollout_s, lag0, mismatch_rate,
+            secondary=None):  # fmt: skip
+    """Evaluations every cadence updates; ``primary[i]`` is the score at i x cadence."""
+
+    cadence = view.cadence
+    n = (len(primary) - 1) * cadence
+    steps, clock, startup = [], 0.0, 400.0
+    for updates in range(1, n + 1):
+        clock += step_s
+        same = 1000.0 if updates % 2 else 0.0  # async: every other update is all lag-1
+        steps.append({
+            "updates": updates, "global_step": updates - 1, "duration_s": step_s,
+            "excluded_s": 0.0, "train_clock_s": clock, "launch_clock_s": clock + startup,
+            "generated_tokens": 1e5, "cum_generated_tokens": 1e5 * updates,
+            "reward": 0.1, "grad_norm": 1.0, "entropy": 1.0, "train_accuracy": 0.5,
+            "timeperf": {"rollout": rollout_s, "recompute_logp": 2.0, "train_step": 6.0,
+                         "update_weights": 2.0, "compute_advantage": 0.5,
+                         "clear_batches": 0.0},
+            "same_version_tokens": same, "same_version_mismatch": same * mismatch_rate,
+            **({"same_version_mismatch_rate": mismatch_rate} if same else {}),
+        })  # fmt: skip
+    secondary = secondary or [0.1] * len(primary)
+    evals = {
+        bench: [{"updates": cadence * i, "score": s}
+                for i, s in enumerate(primary if bench == view.primary else secondary)]
+        for bench in view.benchmark_ids
+    }  # fmt: skip
+    return {
+        "run_id": run_id, "arm": arm, "mode": "async", "phase": "pilot_a", "seed": 1,
+        "status": "completed", "n_gpus": 8, "steps_planned": n, "steps_completed": n,
+        "startup_s": startup, "steps": steps, "evals": evals,
+        "deviations_from_protocol": {},
+        "realized_staleness": {"lag0_fraction": lag0, "lag1_fraction": 1 - lag0,
+                               "lag2plus_fraction": 0.0, "mean_lag": 1 - lag0, "max_lag": 1.0},
+    }  # fmt: skip
+
+
+B0_SCORES = [0.2, 0.3, 0.4, 0.5, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6]
+B1_SCORES = [0.2, 0.35, 0.5, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 0.6]
+
+
+def _pair(view, *, b1_step=12.7):
+    b0 = _record(view, "pilot_a-B0-s1", "B0", B0_SCORES, step_s=10.0, rollout_s=4.0,
+                 lag0=0.40, mismatch_rate=0.6)  # fmt: skip
+    b1 = _record(view, "pilot_a-B1-s1", "B1", B1_SCORES, step_s=b1_step, rollout_s=5.5,
+                 lag0=0.38, mismatch_rate=0.0)  # fmt: skip
+    return b0, b1
+
+
+def _dirs(tmp_path, *records, matched=True, gate="PASS"):
+    dirs = {}
+    for record in records:
+        run = tmp_path / record["run_id"]
+        run.mkdir()
+        dirs[record["run_id"]] = run
+        (run / "arm.json").write_text(json.dumps({"name": record["arm"], "launcher": "prototype"}))
+        if record["arm"] == "B1":
+            (run / "consistency.json").write_text(json.dumps({
+                "verdict": gate, "expect": "strict", "same_version_tokens": 5000.0,
+                "same_version_mismatch": 0.0, "problems": []}))  # fmt: skip
+            for name in ("matching-preflight.json", "matching.json"):
+                (run / name).write_text(
+                    json.dumps(
+                        {
+                            "matched": matched,
+                            "mismatched_controls": [] if matched else ["optimizer"],
+                            "reference": {"run": "pilot_a-B0-s1", "arm": "B0"},
+                            "allowed_revision_differences": [
+                                {"key": "revisions.rl_kernel.git.commit"}
+                            ],
+                        }
+                    )
+                )
+    return dirs
+
+
+def test_time_to_target_breakdown_and_partial_decision(view, tmp_path):
+    b0, b1 = _pair(view)
+    pilot = R.build_pilot_report([b0, b1], view, run_dirs=_dirs(tmp_path, b0, b1))
+    assert pilot["problems"] == []
+    target = 0.2 + view.gain_fraction * 0.4  # B0: 0.2 -> 0.6
+    assert pilot["targets"][view.primary] == pytest.approx(target)
+    ttt = pilot["time_to_target"][view.primary]
+    # sustained rule: first of 3 consecutive evaluations >= target
+    k = view.consecutive
+    first = {name: next(i for i, s in enumerate(scores)
+                        if all(x >= target for x in scores[i : i + k]))
+             for name, scores in (("B0", B0_SCORES), ("B1", B1_SCORES))}  # fmt: skip
+    assert ttt["B0"]["steps"] == first["B0"] * view.cadence
+    assert ttt["B1"]["steps"] == first["B1"] * view.cadence
+    assert ttt["steps_ratio"] == pytest.approx(first["B1"] / first["B0"])
+    expected_time = (first["B1"] * view.cadence * 12.7 + 400) / (
+        first["B0"] * view.cadence * 10 + 400
+    )
+    assert ttt["hours_ratio"] == pytest.approx(expected_time)
+    assert ttt["gpu_hours_ratio"] == pytest.approx(expected_time)  # same 8 GPUs
+    assert ttt["tokens_ratio"] == pytest.approx(first["B1"] / first["B0"])
+
+    b0_break, b1_break = (pilot["arms"][a]["step_breakdown"] for a in ("B0", "B1"))
+    assert b0_break["step"] == pytest.approx(10.0)
+    assert b0_break["other"] == pytest.approx(10.0 - 14.5)  # async phases overlap the step
+    assert pilot["step_breakdown_ratio_b1_over_b0"]["rollout"] == pytest.approx(5.5 / 4.0)
+    assert pilot["step_breakdown_ratio_b1_over_b0"]["step"] == pytest.approx(1.27)
+
+    row = pilot["decision_row"]
+    assert row["final"] is False and "task 19" in row["waits_for"]
+    assert row["within_margin"] is True
+    assert row["steps_ratio"] == pytest.approx(first["B1"] / first["B0"])
+    assert row["step_time_vs_native"] == pytest.approx(1.27)
+    assert row["break_even_step_saving"] == pytest.approx(P.break_even_step_fraction(1.27))
+    if expected_time <= view.faster_time_ratio:
+        expected = "confirm_arm"
+    elif first["B1"] / first["B0"] <= view.fewer_steps_ratio:
+        expected = "optimize_strict_first"
+    else:
+        expected = "no_gain"
+    assert row["provisional_outcome"] == expected
+    assert pilot["arms"]["B1"]["consistency"]["verdict"] == "PASS"
+    assert pilot["arms"]["B1"]["ratio_decomposition"]["status"] == "pending task 13"
+
+
+def test_slower_strict_arm_is_not_faster_in_time(view, tmp_path):
+    b0, b1 = _pair(view, b1_step=30.0)
+    pilot = R.build_pilot_report([b0, b1], view, run_dirs=_dirs(tmp_path, b0, b1))
+    row = pilot["decision_row"]
+    assert row["faster_in_time"] is False
+    assert row["provisional_outcome"] in ("optimize_strict_first", "no_gain")
+
+
+def test_censored_arm_is_kept(view, tmp_path):
+    b0, b1 = _pair(view)
+    flat = [0.2, 0.25] + [0.3] * 9
+    b1 = _record(view, "pilot_a-B1-s1", "B1", flat, step_s=12.7, rollout_s=5.5, lag0=0.38,
+                 mismatch_rate=0.0)  # fmt: skip
+    pilot = R.build_pilot_report([b0, b1], view, run_dirs=_dirs(tmp_path, b0, b1))
+    ttt = pilot["time_to_target"][view.primary]
+    assert ttt["B1"] is None and ttt["censored"] == ["B1"]
+    row = pilot["decision_row"]
+    assert row["within_margin"] is False and row["time_ratio"] is None
+    assert row["provisional_outcome"] == "no_gain"
+
+
+def test_missing_gate_mismatch_and_deviations_are_problems(view, tmp_path):
+    b0, b1 = _pair(view)
+    b1["deviations_from_protocol"] = {"steps": 3}
+    pilot = R.build_pilot_report(
+        [b0, b1], view, run_dirs=_dirs(tmp_path, b0, b1, matched=False, gate="FAIL")
+    )
+    problems = " ".join(pilot["problems"])
+    assert "zero-mismatch gate: FAIL" in problems
+    assert "matched-controls check" in problems
+    assert "deviates from the protocol" in problems
+    no_dirs = R.build_pilot_report([b0, b1], view)
+    assert any("not measured" in p for p in no_dirs["problems"])
+
+
+def test_round1_fixtures_through_capture(view, tmp_path):
+    """Round-1 Y3 (fused native) and Y2 (strict), both async, as a 10-update pilot."""
+
+    dirs = {}
+    for name, arm in (("Y3-async-native-fused", "B0"), ("Y2-async-rlk-round1", "B1")):
+        run = tmp_path / name
+        (run / "launch").mkdir(parents=True)
+        shutil.copy(ROUND1 / name / "stats.jsonl", run / "launch" / "stats.jsonl")
+        spec = json.loads((ROUND1 / name / "run_spec.json").read_text())
+        spec.update(phase="pilot_a", n_gpus=8)
+        (run / "run_spec.json").write_text(json.dumps(spec))
+        (run / "launch" / "run.json").write_text(json.dumps({"returncode": 0}))
+        capture.write_record(run, capture.capture(run))
+        dirs[name] = run
+    records = [json.loads((d / "run_record.json").read_text()) for d in dirs.values()]
+    pilot = R.build_pilot_report(records, view, run_dirs=dirs)
+    ratio = pilot["step_breakdown_ratio_b1_over_b0"]
+    assert ratio["step"] == pytest.approx(20.90 / 16.52, abs=0.01)  # published 1.26-1.27x
+    assert ratio["train_step"] > 1.0  # strict training path is slower
+    assert pilot["arms"]["B1"]["consistency"]["verdict"] == "PASS"
+    assert pilot["arms"]["B0"]["consistency"]["same_version_mismatch_rate"] > 0.5
+    lag0 = {a: pilot["arms"][a]["realized_staleness"]["lag0_fraction"] for a in ("B0", "B1")}
+    assert 0.35 < lag0["B0"] < 0.45 and 0.35 < lag0["B1"] < 0.45
+    # no evaluations in the fixtures: no target, no decision, kept as a problem-free report
+    assert pilot["decision_row"]["steps_ratio"] is None
+    assert any("matched-controls check: missing" in p for p in pilot["problems"])
+
+
+@pytest.mark.skipif(importlib.util.find_spec("matplotlib") is None, reason="needs matplotlib")
+def test_write_and_cli(view, tmp_path):
+    b0, b1 = _pair(view)
+    dirs = _dirs(tmp_path, b0, b1)
+    for record in (b0, b1):
+        (dirs[record["run_id"]] / "run_record.json").write_text(json.dumps(record))
+    out = tmp_path / "report"
+    assert R.main(["--runs", *map(str, dirs.values()), "--out", str(out)]) == 0
+    text = (out / "PILOT_A.md").read_text()
+    for heading in (
+        "Time to target",
+        "Step-time breakdown",
+        "Realized staleness",
+        "Same-version consistency",
+        "Matched controls",
+        "Ratio decomposition",
+        "Pilot decision row (partial: B1 only)",
+    ):
+        assert heading in text, heading  # fmt: skip
+    assert "| B1 | pilot_a-B1-s1 | prototype | completed |" in text
+    saved = json.loads((out / "pilot_a.json").read_text())
+    assert saved["schema"] == R.SCHEMA and "_base" not in saved
+    for name in (
+        "REPORT.md",
+        "per_eval.csv",
+        "per_step.csv",
+        "pilot_a_curves.csv",
+        "figures/pilot_a_overview.png",
+        f"figures/heldout_{view.primary}.png",
+    ):
+        assert (out / name).is_file(), name  # fmt: skip
+    header = (out / "pilot_a_curves.csv").read_text().splitlines()[0]
+    assert "generated_tokens" in header and "gpu_hours" in header and "wall_clock_h" in header
