@@ -8,7 +8,8 @@
 #   bash run.sh awake   [hydra overrides]   # rr with the rollout servers kept awake between steps (more memory)
 #
 # Layout (README "Parallel layouts"): ACTOR_TP x ACTOR_CP x ACTOR_DP over the 8 GPUs, default 4 x 1 x 2;
-# ROLLOUT_TP defaults to ACTOR_TP. Other knobs: STEPS, LORA_GEMM (fast|ieee), ROLLOUT_GPU_MEM, RUN_TAG.
+# ROLLOUT_TP defaults to ACTOR_TP. Other knobs: STEPS, LORA_GEMM (fast|ieee), ROLLOUT_GPU_MEM, RUN_TAG, and the batch
+# shape TRAIN_PROMPTS, ROLLOUT_N, MINI_BATCH_PROMPTS (prompts per step, samples per prompt, prompts per optimizer step).
 # Multi-node (NNODES > 1): start this script once per node with the same RUN_TAG, NODE_RANK 0..NNODES-1
 # and MASTER_ADDR (the address of node 0); under Slurm all three come from the job (slurm/h3.sbatch).
 # Output: $OUT_DIR/<variant>-<layout>-<RUN_TAG>/ with train.log, summary.json, run_info.txt.
