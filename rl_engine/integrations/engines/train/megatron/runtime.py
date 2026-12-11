@@ -50,7 +50,11 @@ def _replace_attribute(owner: Any, name: str, marker: str, value: Any) -> Callab
 
     owned = name in vars(owner)
     setattr(owner, marker, getattr(owner, name))
-    setattr(owner, name, value)
+    try:
+        setattr(owner, name, value)
+    except BaseException:
+        delattr(owner, marker)
+        raise
     return functools.partial(_restore_attribute, owner, name, marker, owned=owned)
 
 
@@ -1020,26 +1024,40 @@ def _patch_strict_attention_projections(
             return deterministic_output_projection(instance, input, weight, kwargs.get("bias"))
         return row_forward_impl(instance, input, weight, *args, **kwargs)
 
-    undo_attention_init = _replace_attribute(
-        self_attention_cls, "__init__", _STRICT_ATTENTION_PATCH_MARKER, attention_init_wrapped
-    )
-    undo_column_forward = _replace_attribute(
-        column_linear_cls,
-        "_forward_impl",
-        _STRICT_ATTENTION_COLUMN_FORWARD_MARKER,
-        column_forward_impl_wrapped,
-    )
-    undo_row_forward = _replace_attribute(
-        row_linear_cls,
-        "_forward_impl",
-        _STRICT_ATTENTION_ROW_FORWARD_MARKER,
-        row_forward_impl_wrapped,
-    )
+    partial_undos: list[Callable[[], None]] = []
+    try:
+        partial_undos.append(
+            _replace_attribute(
+                self_attention_cls,
+                "__init__",
+                _STRICT_ATTENTION_PATCH_MARKER,
+                attention_init_wrapped,
+            )
+        )
+        partial_undos.append(
+            _replace_attribute(
+                column_linear_cls,
+                "_forward_impl",
+                _STRICT_ATTENTION_COLUMN_FORWARD_MARKER,
+                column_forward_impl_wrapped,
+            )
+        )
+        partial_undos.append(
+            _replace_attribute(
+                row_linear_cls,
+                "_forward_impl",
+                _STRICT_ATTENTION_ROW_FORWARD_MARKER,
+                row_forward_impl_wrapped,
+            )
+        )
+    except BaseException:
+        for partial_undo in reversed(partial_undos):
+            partial_undo()
+        raise
 
     def undo() -> None:
-        undo_row_forward()
-        undo_column_forward()
-        undo_attention_init()
+        for partial_undo in reversed(partial_undos):
+            partial_undo()
 
     return undo
 
@@ -1138,14 +1156,25 @@ def _patch_strict_logp_output_layer(
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
     wrapped.__doc__ = getattr(original, "__doc__", None)
-    undo_forward = _replace_attribute(
-        linear_cross_entropy_cls, "forward", _STRICT_LOGP_OUTPUT_PATCH_MARKER, wrapped
-    )
-    setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
+    partial_undos: list[Callable[[], None]] = []
+    try:
+        partial_undos.append(
+            _replace_attribute(
+                linear_cross_entropy_cls, "forward", _STRICT_LOGP_OUTPUT_PATCH_MARKER, wrapped
+            )
+        )
+        setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
+        partial_undos.append(
+            functools.partial(delattr, linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER)
+        )
+    except BaseException:
+        for partial_undo in reversed(partial_undos):
+            partial_undo()
+        raise
 
     def undo() -> None:
-        undo_forward()
-        delattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER)
+        for partial_undo in reversed(partial_undos):
+            partial_undo()
 
     return undo
 
@@ -1181,6 +1210,23 @@ def _patch_owned_forward(
                     _restore_attribute, cls, "forward", _PATCH_MARKER, owned=owned_forward
                 )
             )
+
+
+def _undo_owned_patches(undo_actions: list[Callable[[], None]], failure: BaseException) -> None:
+    """Undo every queued patch after a failed install; ``failure`` is what propagates.
+
+    Each undo restores a different class, so one failing undo must not skip the
+    others.  Cleanup failures are attached to ``failure`` as notes instead of
+    replacing it.
+    """
+
+    for undo in reversed(undo_actions):
+        try:
+            undo()
+        except BaseException as undo_error:
+            add_note = getattr(failure, "add_note", None)
+            if callable(add_note):
+                add_note(f"RL-Kernel Megatron rollback step failed: {undo_error!r}")
 
 
 def install_megatron_integration(
@@ -1276,10 +1322,11 @@ def install_megatron_integration(
                 "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
                 "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
             )
-    except BaseException:
-        for undo in reversed(undo_actions):
-            undo()
-        integration.release_readback()
+    except BaseException as install_error:
+        try:
+            _undo_owned_patches(undo_actions, install_error)
+        finally:
+            integration.release_readback()
         raise
     set_active_integration("megatron", integration)
     return integration

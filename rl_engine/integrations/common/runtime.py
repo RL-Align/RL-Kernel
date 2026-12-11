@@ -12,7 +12,8 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from typing import Any
 
 import torch
@@ -73,7 +74,7 @@ class FrameworkOperatorIntegration:
         self._fallbacks: list[dict[str, str]] = []
         self._reported_routes: set[str] = set()
         self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
-        self._lock = Lock()
+        self._lock = RLock()
         self._atexit_registered = False
         self._readback_released = False
         if self._readback_dir:
@@ -326,27 +327,41 @@ class FrameworkOperatorIntegration:
     def _persist_readback(self) -> bool:
         """Persist the readback file; return ``False`` when no directory is configured."""
 
-        if self._readback_released:
-            return False
         directory = self._effective_readback_dir()
         if not directory:
             return False
+        # The lock is reentrant so ``readback`` can take it here.  Holding it
+        # across the whole write serializes this method with
+        # ``release_readback``: a released integration never writes a file, and
+        # two callers never share one temporary path.
         with self._lock:
             if self._readback_released:
                 return False
             if not self._atexit_registered:
                 atexit.register(self._persist_readback)
                 self._atexit_registered = True
-        target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
-        path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(self.readback(), indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        temporary.replace(path)
-        return True
+            payload = json.dumps(self.readback(), indent=2, sort_keys=True)
+            target = Path(directory)
+            target.mkdir(parents=True, exist_ok=True)
+            path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
+            temporary: Path | None = None
+            try:
+                with NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=target,
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(payload)
+                temporary.replace(path)
+            except BaseException:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+                raise
+            return True
 
 
 def _contains_triton(value: Any) -> bool:

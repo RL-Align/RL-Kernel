@@ -16,6 +16,7 @@ import torch
 
 import rl_engine.integrations.engines.rollout.vllm.operators as vllm_operators
 import rl_engine.integrations.engines.train.megatron.operators as megatron_operators
+import rl_engine.integrations.engines.train.megatron.runtime as megatron_runtime
 from rl_engine.backends.cuda.attention.strict_runtime import StrictCUDAAttentionRuntime
 from rl_engine.contracts.operators.attention import (
     STRICT_ATTENTION_FA4_SCHEDULE_ID,
@@ -29,7 +30,7 @@ from rl_engine.contracts.operators.attention import (
 )
 from rl_engine.integrations.common.operators import SemanticOperatorHandle
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
-from rl_engine.integrations.common.state import clear_active_integration
+from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
 from rl_engine.integrations.engines.rollout.vllm.operators import (
     VllmAttentionOperator,
     VllmLogpOperator,
@@ -950,6 +951,150 @@ def test_megatron_strict_attention_projection_undo_restores_native_methods():
 
     assert repatch_undo is not None
     repatch_undo()
+
+
+@pytest.mark.parametrize(
+    ("refused", "blocked"),
+    [
+        ("marker", _STRICT_ATTENTION_COLUMN_FORWARD_MARKER),
+        ("attribute", "_forward_impl"),
+    ],
+)
+def test_megatron_strict_attention_projection_mid_failure_leaves_no_markers(refused, blocked):
+    refused_once = [blocked]
+
+    class RefuseColumnPatch(type):
+        def __setattr__(cls, name, value):
+            if name in refused_once:
+                refused_once.remove(name)
+                raise RuntimeError(f"column {refused} refused")
+            super().__setattr__(name, value)
+
+    class ColumnLinear(metaclass=RefuseColumnPatch):
+        def _forward_impl(self, input, weight, *args, **kwargs):
+            del args, kwargs
+            return input.new_full((*input.shape[:-1], weight.shape[0]), -1)
+
+    class RowLinear:
+        def _forward_impl(self, input, weight, *args, **kwargs):
+            del args, kwargs
+            return input.new_full((*input.shape[:-1], weight.shape[0]), -2)
+
+    class SelfAttention:
+        def __init__(self):
+            self.linear_qkv = ColumnLinear()
+            self.linear_proj = RowLinear()
+
+    native = {
+        (SelfAttention, "__init__"): SelfAttention.__init__,
+        (ColumnLinear, "_forward_impl"): ColumnLinear._forward_impl,
+        (RowLinear, "_forward_impl"): RowLinear._forward_impl,
+    }
+    markers = (
+        _STRICT_ATTENTION_PATCH_MARKER,
+        _STRICT_ATTENTION_COLUMN_FORWARD_MARKER,
+        _STRICT_ATTENTION_ROW_FORWARD_MARKER,
+    )
+    value = torch.tensor([[1.0, 2.0]])
+    weight = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+
+    def patch():
+        return _patch_strict_attention_projections(
+            self_attention_cls=SelfAttention,
+            column_linear_cls=ColumnLinear,
+            row_linear_cls=RowLinear,
+            det_gemm=lambda lhs, rhs: lhs @ rhs,
+        )
+
+    def assert_native():
+        for (owner, name), original in native.items():
+            assert getattr(owner, name) is original
+            assert not any(marker in vars(owner) for marker in markers)
+
+    # SelfAttention is patched first; the column replacement then fails either
+    # at its marker or at the attribute itself, after the marker was stored.
+    with pytest.raises(RuntimeError, match=f"column {refused} refused"):
+        patch()
+
+    assert_native()
+
+    retry_undo = patch()
+
+    assert torch.equal(
+        SelfAttention().linear_qkv._forward_impl(value, weight), torch.tensor([[1.0, 2.0, 3.0]])
+    )
+    retry_undo()
+    assert_native()
+
+
+def test_failed_install_rollback_runs_every_undo_and_releases_readback(monkeypatch, tmp_path):
+    class NativeAttention(torch.nn.Module):
+        def forward(self, hidden):
+            return hidden
+
+    class FirstStrictSurface:
+        pass
+
+    class SecondStrictSurface:
+        pass
+
+    undone = []
+
+    def patch_first_surface():
+        FirstStrictSurface.forward = lambda self: "first"
+
+        def undo():
+            del FirstStrictSurface.forward
+            undone.append("first")
+
+        return undo
+
+    def patch_second_surface():
+        SecondStrictSurface.forward = lambda self: "second"
+
+        def undo():
+            undone.append("second")
+            raise RuntimeError("undo failed")
+
+        return undo
+
+    def fail_hook_install(*args, **kwargs):
+        raise RuntimeError("hook installation failed")
+
+    released = []
+    release_readback = FrameworkOperatorIntegration.release_readback
+
+    def recording_release(self):
+        released.append(self)
+        release_readback(self)
+
+    monkeypatch.setattr(megatron_runtime, "_patch_layer_alignment_diagnostics", patch_first_surface)
+    monkeypatch.setattr(megatron_runtime, "_patch_strict_logp_output_layer", patch_second_surface)
+    monkeypatch.setattr(megatron_runtime, "_patch_forward", fail_hook_install)
+    monkeypatch.setattr(FrameworkOperatorIntegration, "release_readback", recording_release)
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    plan = IntegrationPlan.from_case_ids(attention="P/P", ffn="P/P", logp="R/P")
+    clear_active_integration("megatron")
+
+    try:
+        with pytest.raises(RuntimeError, match="hook installation failed") as excinfo:
+            install_megatron_integration(plan, attention_classes=[NativeAttention], ffn_classes=[])
+    finally:
+        clear_active_integration("megatron")
+
+    # The failing undo ran first and neither skipped the remaining undo nor
+    # replaced the install failure.
+    assert undone == ["second", "first"]
+    assert not hasattr(FirstStrictSurface, "forward")
+    assert not hasattr(NativeAttention, megatron_runtime._PATCH_MARKER)
+    assert get_active_integration("megatron") is None
+    if hasattr(excinfo.value, "add_note"):
+        assert any("undo failed" in note for note in excinfo.value.__notes__)
+    [integration] = released
+    assert integration._readback_released is True
+    assert integration._atexit_registered is False
+    assert integration._persist_readback() is False
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_megatron_strict_rms_norm_undo_does_not_shadow_an_inherited_forward():

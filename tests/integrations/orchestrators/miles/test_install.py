@@ -7,6 +7,7 @@ import importlib
 import json
 import logging
 import os
+import threading
 import types
 
 import pytest
@@ -274,6 +275,8 @@ def test_custom_megatron_init_enabled_installs(monkeypatch):
     monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "P/P")
     monkeypatch.setenv("RL_KERNEL_FFN_CASE", "P/P")
     monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "P/P")
+    monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: ())
+    monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: ())
 
     integration = custom_megatron_init(None)
 
@@ -499,6 +502,60 @@ def test_released_readback_never_registers_or_persists_again(
     assert unregistered == registered
     assert integration._atexit_registered is False
     assert list(tmp_path.iterdir()) == []
+
+
+def test_concurrent_release_serializes_with_the_readback_write(monkeypatch, request, tmp_path):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    integration = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=str(tmp_path)
+    )
+    clear_active_integration("megatron")
+    writing, releasing, proceed = threading.Event(), threading.Event(), threading.Event()
+    readback = integration.readback
+    persisted = []
+
+    def parked_readback():
+        # Reached while the writer holds the lock: park the writer there so
+        # another thread tries to release the readback in the middle of the write.
+        writing.set()
+        assert proceed.wait(10)
+        assert integration._readback_released is False
+        return readback()
+
+    def persist():
+        persisted.append(integration._persist_readback())
+
+    def release():
+        releasing.set()
+        integration.release_readback()
+
+    monkeypatch.setattr(integration, "readback", parked_readback)
+    writer = threading.Thread(target=persist, daemon=True)
+    releaser = threading.Thread(target=release, daemon=True)
+    writer.start()
+    try:
+        assert writing.wait(10)
+        releaser.start()
+        assert releasing.wait(10)
+        releaser.join(0.2)
+        # The release is blocked on the lock the writer still holds.
+        assert releaser.is_alive()
+        proceed.set()
+    finally:
+        proceed.set()
+        writer.join(10)
+        releaser.join(10)
+
+    assert not writer.is_alive() and not releaser.is_alive()
+    # The writer reentered the lock for ``readback`` and completed its file
+    # before the release could take effect.
+    assert persisted == [True]
+    [readback_file] = tmp_path.iterdir()
+    assert json.loads(readback_file.read_text(encoding="utf-8"))["framework"] == "megatron"
+    assert integration._readback_released is True
+    assert integration._persist_readback() is False
+    assert list(tmp_path.iterdir()) == [readback_file]
+    assert registered == unregistered == [integration._persist_readback]
 
 
 def test_callback_only_install_syncs_plan_environment_and_readback(monkeypatch, tmp_path):
