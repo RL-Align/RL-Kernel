@@ -16,6 +16,7 @@ import torch
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.runtime.policy import rl_kernel_mode, route_report_enabled
+from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body
 
 _BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _AUTO_BACKEND = "auto"
@@ -153,6 +154,9 @@ def det_gemm_linear(
     _report_strict_route_once()
     if native_op is not None:
         return native_op(a, weight)
+    if direct_call_allowed(a, weight):
+        with eager_body():
+            return _det_gemm_fwd_weight_impl(a, weight)
     return _det_gemm_fwd_weight(a, weight)
 
 
@@ -194,11 +198,15 @@ def det_gemm_linear_weight_gradient(
     return _C.det_gemm_db_transposed(a, grad_output)
 
 
-@torch.library.custom_op("rl_kernel::det_gemm_fwd_weight", mutates_args=())
-def _det_gemm_fwd_weight(a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _det_gemm_fwd_weight_impl(a: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Expose the native-weight SM90 GEMM through the PyTorch dispatcher."""
 
     return _C.det_gemm_fwd_rhs_transposed(a, weight)
+
+
+_det_gemm_fwd_weight = torch.library.custom_op(
+    "rl_kernel::det_gemm_fwd_weight", _det_gemm_fwd_weight_impl, mutates_args=()
+)
 
 
 @_det_gemm_fwd_weight.register_fake

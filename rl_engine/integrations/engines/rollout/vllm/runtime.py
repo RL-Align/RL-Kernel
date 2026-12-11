@@ -40,6 +40,7 @@ if torch.version.hip is not None:
     from rl_engine.backends.rocm.ffn.ffn import register_packed_inference_observer
 else:
     from rl_engine.backends.cuda.ffn.ffn import register_packed_inference_observer
+
 from rl_engine.reference.norm.rms_norm import strict_add_rms_norm, strict_rms_norm
 from rl_engine.runtime.plan import (
     Implementation,
@@ -47,6 +48,7 @@ from rl_engine.runtime.plan import (
     configure_integration_environment,
     integration_plan_from_environment,
 )
+from rl_engine.utils.eager_dispatch import register_dispatch_transparent_type
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_MODEL_PATCH_MARKER = "__rl_kernel_original_strict_model_init__"
@@ -1000,6 +1002,24 @@ def _canonical_row_weight(weight, start, width):
     return part.contiguous()
 
 
+def _allow_vllm_parameters_on_eager_fast_path() -> bool:
+    """vLLM's linear weights are ``BasevLLMParameter`` subclasses.
+
+    Their ``__torch_function__`` only forwards to ``torch.nn.Parameter``'s
+    disabled implementation, so a strict custom op sees them exactly as plain
+    tensors. Registering the class (which re-checks that forwarding) keeps
+    the eager fast path for the packed FFN and the strict GEMM, which receive
+    these weights. A vLLM whose parameter class does not qualify keeps the
+    registered ops.
+    """
+
+    try:
+        from vllm.model_executor.parameter import BasevLLMParameter
+    except ImportError:
+        return False
+    return register_dispatch_transparent_type(BasevLLMParameter)
+
+
 def _patch_qwen_ffn(integration: VllmIntegration) -> None:
     from vllm.model_executor.models.qwen2 import Qwen2MLP
 
@@ -1902,6 +1922,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         return existing
     integration = VllmIntegration(plan, rl_kernel_operators={})
     set_active_integration("vllm", integration)
+    _allow_vllm_parameters_on_eager_fast_path()
     # vLLM imports this legacy rotary path even when every operator is routed
     # to production. FA4-only installations need the bundled compatibility
     # namespace before any attention backend is imported.
