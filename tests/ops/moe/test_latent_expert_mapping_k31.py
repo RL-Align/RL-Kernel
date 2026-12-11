@@ -613,7 +613,7 @@ def test_logical_keys_without_session_retain_graph(name):
 @pytest.mark.cuda_only
 @hopper
 def test_standalone_situ_pr931_witness_bits():
-    # Exact witness points where PyTorch eager tanh/sigmoid/div diverges from PR #931 CUDA.
+    # Exact witness points where PyTorch eager tanh/sigmoid/div or Triton FTZ diverges from PR #931.
     packed_fwd = torch.tensor([[10.4375, 15.0]], device="cuda", dtype=torch.bfloat16)
     out = cuda.standalone_situ_glu(packed_fwd)
     _bits(out, torch.tensor([[53.0]], device="cuda", dtype=torch.bfloat16))
@@ -627,6 +627,35 @@ def test_standalone_situ_pr931_witness_bits():
         dx[:, 1:],
         torch.tensor([[-5.9604644775390625e-05]], device="cuda", dtype=torch.bfloat16),
     )
+
+    # Subnormal / non-FTZ witnesses matching PR #931 CUDA bit-for-bit.
+    sub_fwd = torch.tensor([[2.0**-7, 2.0**-126]], device="cuda", dtype=torch.bfloat16)
+    sub_out = cuda.standalone_situ_glu(sub_fwd)
+    assert sub_out.view(torch.int16).item() == 0x0001
+
+    gate_0002 = torch.tensor([0x0002], device="cuda", dtype=torch.int16).view(torch.bfloat16)
+    one = torch.ones((1,), device="cuda", dtype=torch.bfloat16)
+    sub_bwd = torch.stack((gate_0002, one), dim=-1).requires_grad_()
+    (sub_dx,) = torch.autograd.grad(cuda.standalone_situ_glu(sub_bwd), sub_bwd, one.view(1, 1))
+    assert sub_dx[0, 1].view(torch.int16).item() == 0x0001
+
+
+def test_gather_latent_ep_backward_fail_closed_and_scatter_grad():
+    ids = torch.arange(16, dtype=torch.int32).view(1, 16)
+    weights = torch.ones((1, 16), dtype=torch.float32)
+    ep2_map = build_k31_expert_dispatch_map(ids, weights, ep_size=2, ep_rank=0)
+    y_lat = torch.ones((1, LATENT_SIZE), dtype=torch.bfloat16, requires_grad=True)
+    with pytest.raises(LatentMoEContractError, match="requires ep_size=1"):
+        ep2_map.gather_latent(y_lat)
+    with torch.no_grad():
+        assert ep2_map.gather_latent(y_lat).shape == (16, LATENT_SIZE)
+
+    ep1_map = build_k31_expert_dispatch_map(ids, weights, ep_size=1, ep_rank=0)
+    y_rows = torch.randn((16, LATENT_SIZE), dtype=torch.bfloat16, requires_grad=True)
+    scattered = ep1_map.scatter_to_slots(y_rows, 1)
+    dy = torch.randn_like(scattered)
+    (d_y_rows,) = torch.autograd.grad(scattered, y_rows, dy)
+    _bits(d_y_rows, dy.view(16, LATENT_SIZE).index_select(0, ep1_map.output_slot.long()))
 
 
 @pytest.mark.cuda_only

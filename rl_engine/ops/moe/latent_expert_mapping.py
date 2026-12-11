@@ -70,9 +70,22 @@ class K31ExpertDispatchMap:
     global_slot_keys: Tensor
     output_slot: Tensor
     num_tokens: int
+    ep_size: int = 1
 
     def gather_latent(self, y_lat: Tensor) -> Tensor:
+        """Gather routed rows from source-rank ``y_lat`` (autograd backward requires ``ep_size=1``).
+
+        For ``ep_size > 1``, each owner slice only holds a subset of a token's 16 slots;
+        differentiating per-owner slices independently would sum partial slots in rank order
+        and break global 0..15 slot invariance. Multi-rank EP backward must return all 16
+        ``dx_rows`` slots to the source rank before folding in slot 0..15 order (item 22).
+        """
         _bf16(y_lat, (self.num_tokens, LATENT_SIZE), self.token_indices.device, "y_lat")
+        if self.ep_size > 1 and y_lat.requires_grad and torch.is_grad_enabled():
+            raise LatentMoEContractError(
+                "gather_latent autograd backward requires ep_size=1; for EP>1 return all 16 "
+                "slot gradients to the source rank before folding in slot 0..15 order"
+            )
         return cast(
             Tensor,
             _GatherLatent.apply(y_lat, self.token_indices, self.output_slot, self.num_tokens),
@@ -83,7 +96,7 @@ class K31ExpertDispatchMap:
             raise LatentMoEContractError("T must match the source token count")
         _bf16(y_rows, (self.output_slot.numel(), LATENT_SIZE), self.output_slot.device, "y_rows")
         rows = y_rows.new_zeros((T * TOP_K, LATENT_SIZE))
-        return rows.index_copy(0, self.output_slot.long(), y_rows).view(T, TOP_K, LATENT_SIZE)
+        return rows.index_copy_(0, self.output_slot.long(), y_rows).view(T, TOP_K, LATENT_SIZE)
 
 
 def _capturing(device: torch.device) -> bool:
@@ -255,6 +268,7 @@ def build_k31_expert_dispatch_map(
         global_slot_keys=keys.index_select(0, order),
         output_slot=order.int(),
         num_tokens=tokens,
+        ep_size=ep_size,
     )
 
 

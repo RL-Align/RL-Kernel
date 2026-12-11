@@ -83,13 +83,30 @@ if triton is not None:
         )
 
     @triton.jit
+    def _div_rn_noftz(a, b):
+        return tl.inline_asm_elementwise(
+            "div.rn.f32 $0, $1, $2;",
+            "=f,f,f",
+            [a, b],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _tanh_noftz(x):
+        # For |x| < 2^-12, |x^3 / 3| < 2^-37 * |x|, so IEEE FP32 RNE tanhf(x) == x
+        # bit-for-bit (including all subnormals and signed zeros), avoiding libdevice FTZ.
+        return tl.where(tl.abs(x) < 0.000244140625, x, libdevice.tanh(x))
+
+    @triton.jit
     def _situ_terms_triton(g, u, beta, lb):
         one = tl.full(g.shape, 1.0, tl.float32)
-        tg = libdevice.tanh(tl.div_rn(g, beta))
+        tg = _tanh_noftz(_div_rn_noftz(g, beta))
         a = beta * tg
-        s = tl.div_rn(one, 1.0 + libdevice.exp(-g))
+        s = _div_rn_noftz(one, 1.0 + libdevice.exp(-g))
         p = a * s
-        tu = libdevice.tanh(tl.div_rn(u, lb))
+        tu = _tanh_noftz(_div_rn_noftz(u, lb))
         uu = lb * tu
         return tg, s, p, uu, tu
 
