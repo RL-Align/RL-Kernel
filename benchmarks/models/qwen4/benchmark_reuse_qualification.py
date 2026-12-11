@@ -148,6 +148,23 @@ def main():
     args = parser.parse_args()
     data = worker(args.worker) if args.worker else report()
     args.out.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+    if not args.worker and not data["release_gate"]["collection_complete"]:
+        print(
+            "Qualification collection incomplete:",
+            json.dumps(
+                {
+                    k: data["release_gate"][k]
+                    for k in (
+                        "missing_case_count",
+                        "duplicate_case_count",
+                        "unexpected_case_count",
+                        "invalid_case_count",
+                    )
+                }
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

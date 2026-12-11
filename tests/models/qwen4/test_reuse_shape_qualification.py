@@ -175,6 +175,11 @@ def test_verdict_requires_evidence(monkeypatch):
         "QSA blocks",
         pending={"model_semantics_match": "QW4-23"},
     )
+    pending_case["isolated_row"] = {
+        "index": 1,
+        "byte_equal": True,
+        "outputs": {"out": {"elements": 512, "differing": 0, "byte_equal": True}},
+    }
     subset = [passed_case, gap_case, missing_case, pending_case]
     gate = q.evaluate_release_gate(subset, expected_keys={q.case_key(c) for c in subset})
     assert gate["collection_complete"] is True
@@ -267,6 +272,31 @@ def test_verdict_requires_evidence(monkeypatch):
     assert bi_case["batch_invariance"] == {"out": False}
     assert bi_case["gap_details"]["property"] == "batch_invariance"
     q.validate_case(bi_case)
+
+    # Zero-tolerance exact checks must reject mismatched dtypes (e.g. int64 vs int32 slots).
+    wrong_int = q.accuracy(
+        torch.tensor([0, 1], dtype=torch.int64),
+        torch.tensor([0, 1], dtype=torch.int32),
+        "PyTorch stable expert sort and gather",
+        0,
+    )
+    assert wrong_int["within_tolerance"] is False
+    assert wrong_int["output_dtype"] == "torch.int64"
+    assert wrong_int["reference_dtype"] == "torch.int32"
+    wrong_fp = q.accuracy(
+        torch.tensor([1.0], dtype=torch.bfloat16),
+        torch.tensor([1.0], dtype=torch.float32),
+        "non-fp64 ref",
+        0,
+    )
+    assert wrong_fp["within_tolerance"] is False
+    ok_fp64 = q.accuracy(
+        torch.tensor([1.0], dtype=torch.bfloat16),
+        torch.tensor([1.0], dtype=torch.float64),
+        "independent PyTorch FP64",
+        0,
+    )
+    assert ok_fp64["within_tolerance"] is True
 
     # Singleton batch dtype drift (same numeric value, BF16 vs FP32) must fail bitwise check.
     audit_dt = q.Audit("logprob")
@@ -381,6 +411,104 @@ def test_hopper_report_status_counts():
         "inconsistent_status",
         "invalid_case_evidence",
     }
+
+    # Adversarial gate check 3: clearing QSA pending_properties with model_semantics_match=None.
+    tampered_qsa = copy.deepcopy(report["cases"])
+    for c in tampered_qsa:
+        if c["family"] == "stable_topk" and c["profile"] == "QSA blocks":
+            c["pending_properties"] = {}
+    qsa_gate = q.evaluate_release_gate(tampered_qsa)
+    assert qsa_gate["collection_complete"] is False
+    assert qsa_gate["invalid_case_count"] == 6
+    qsa_entry = next(
+        e
+        for e in qsa_gate["entries"]
+        if e["operator"] == "StableTopkCudaOp" and e["profile"] == "QSA blocks"
+    )
+    assert qsa_entry["releasable"] is False
+    assert "unconfirmed_model_semantics" in qsa_entry["blocking_reasons"]
+
+    # Adversarial gate check 4: removing required isolated_row evidence on cuBLASLt 8192->4 dX.
+    tampered_iso = copy.deepcopy(report["cases"])
+    dx_case = next(
+        c
+        for c in tampered_iso
+        if c["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+        and c["direction"] == "dX"
+        and c["shape"] == {"M": 64, "N": 4, "K": 8192}
+    )
+    dx_case.pop("isolated_row")
+    iso_gate = q.evaluate_release_gate(tampered_iso)
+    assert iso_gate["collection_complete"] is False
+    assert iso_gate["invalid_case_count"] == 1
+    lt_dx_iso = next(
+        e
+        for e in iso_gate["entries"]
+        if e["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1" and e["direction"] == "dX"
+    )
+    assert lt_dx_iso["releasable"] is False
+    assert "missing_required_evidence" in lt_dx_iso["blocked_shapes"]["8192->4"]
+
+    # Adversarial gate check 5: failed TP simulation with status='passed' must block.
+    tampered_tp = copy.deepcopy(report["cases"])
+    tp_case = next(
+        c
+        for c in tampered_tp
+        if c["operator"] == "cuda-vocab-parallel-logp-ws2"
+        and c["direction"] == "forward"
+        and c["shape"]["T"] == 8
+    )
+    tp_case["single_device_tp_simulation"]["2"]["lse_equal"] = False
+    tp_gate = q.evaluate_release_gate(tampered_tp)
+    assert tp_gate["collection_complete"] is False
+    assert tp_gate["invalid_case_count"] == 1
+    tp_entry = next(
+        e
+        for e in tp_gate["entries"]
+        if e["operator"] == "cuda-vocab-parallel-logp-ws2" and e["direction"] == "forward"
+    )
+    assert tp_entry["releasable"] is False
+    assert "inconsistent_status" in tp_entry["blocking_reasons"]
+
+
+def test_benchmark_cli_exit_code(tmp_path, monkeypatch):
+    from benchmarks.models.qwen4 import benchmark_reuse_qualification as bench
+
+    out_bad = tmp_path / "incomplete.json"
+    monkeypatch.setattr(
+        bench,
+        "report",
+        lambda: {
+            "release_gate": {
+                "collection_complete": False,
+                "missing_case_count": 1,
+                "duplicate_case_count": 1,
+                "unexpected_case_count": 0,
+                "invalid_case_count": 0,
+            }
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["benchmark_reuse_qualification.py", "--out", str(out_bad)])
+    with pytest.raises(SystemExit) as exc:
+        bench.main()
+    assert exc.value.code == 1
+    assert (
+        out_bad.exists()
+        and json.loads(out_bad.read_text())["release_gate"]["collection_complete"] is False
+    )
+
+    out_ok = tmp_path / "complete.json"
+    monkeypatch.setattr(
+        bench,
+        "report",
+        lambda: {"release_gate": {"collection_complete": True, "all_entries_releasable": False}},
+    )
+    monkeypatch.setattr(sys, "argv", ["benchmark_reuse_qualification.py", "--out", str(out_ok)])
+    bench.main()
+    assert (
+        out_ok.exists()
+        and json.loads(out_ok.read_text())["release_gate"]["collection_complete"] is True
+    )
 
 
 def test_local_smoke():

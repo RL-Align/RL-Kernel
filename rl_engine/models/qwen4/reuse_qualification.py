@@ -458,13 +458,14 @@ def accuracy(got: Tensor, expected: Tensor, reference: str, tolerance: float) ->
     rel_l2 = math.sqrt(delta2 / denom)
     assert math.isfinite(energy) and math.isfinite(rel_l2), reference
     if tolerance == 0:
-        within = (
-            bitwise_equal(got, expected)
-            if got.dtype == expected.dtype
-            else (
-                torch.equal(got.double(), expected) and bitwise_equal(got, expected.to(got.dtype))
+        if got.dtype == expected.dtype:
+            within = bitwise_equal(got, expected)
+        elif got.is_floating_point() and expected.dtype == torch.float64:
+            within = torch.equal(got.double(), expected) and bitwise_equal(
+                got, expected.to(got.dtype)
             )
-        )
+        else:
+            within = False
     else:
         within = rel_l2 <= tolerance
     return dict(
@@ -1364,6 +1365,7 @@ def _vocab_parallel(audit, z, ids):
     )
     lp, lse = apply(z, ids)
     simulations = {}
+    tp_failures: Case = {}
     for tp in (2, 4, 8):
         maxima, sums = [], []
         target = torch.zeros_like(lp)
@@ -1376,9 +1378,26 @@ def _vocab_parallel(audit, z, ids):
             selected = shard.gather(1, local.clamp(0, V // tp - 1)[:, None]).flatten()
             target += torch.where((local >= 0) & (local < V // tp), selected, 0).float()
         merged = _merge_tile_partials(torch.cat(maxima, 1), torch.cat(sums, 1))
-        assert bitwise_equal(merged, lse) and bitwise_equal(target - merged, lp)
-        simulations[str(tp)] = {"lse_equal": True, "lp_equal": True}
+        lse_diff = _difference(merged, lse)
+        lp_diff = _difference(target - merged, lp)
+        simulations[str(tp)] = {
+            "lse_equal": lse_diff["byte_equal"],
+            "lp_equal": lp_diff["byte_equal"],
+            "lse_diff": lse_diff,
+            "lp_diff": lp_diff,
+        }
+        if not (lse_diff["byte_equal"] and lp_diff["byte_equal"]):
+            tp_failures[str(tp)] = {"lse": lse_diff, "lp": lp_diff}
     case["single_device_tp_simulation"] = simulations
+    case["gating_properties"].append("single_device_tp_simulation")
+    if tp_failures:
+        _record_gap(
+            case,
+            "single_device_tp_simulation",
+            "raw_bytes_equal",
+            tp_failures,
+            "Compare TP2/TP4/TP8 tile-merged LSE and selected logprob against TP1.",
+        )
 
     # Both returned tensors contribute independently to the logits VJP.
     def combined(z, ids):
@@ -2145,6 +2164,70 @@ def expected_case_keys() -> set[CaseKey]:
     return keys
 
 
+def _required_evidence_fields(case: Case) -> list[str]:
+    """Per-profile and per-shape required auxiliary evidence fields on executable cases."""
+    if not case.get("execution_ok"):
+        return []
+    family = case["family"]
+    op = case["operator"]
+    profile = case["profile"]
+    direction = case["direction"]
+    shape = case["shape"]
+    req: list[str] = []
+    if family == "gemm" and op.startswith("rlkernel.det_gemm."):
+        if direction in {"forward", "dX"}:
+            req.append("isolated_row")
+        if direction == "dX" and shape.get("M") == 1:
+            req.append("singleton_batches")
+    elif family == "rmsnorm":
+        if profile == "BF16 pre-folded 1+w":
+            req.append("fp32_1_plus_w")
+        if (
+            profile == "4-stream HC/PLE grouped FP32 1+w"
+            and direction == "forward"
+            and shape.get("T") == 16
+        ):
+            req.append("grouped_semantics_controls")
+        if op.startswith("rl_engine.ops.") or direction in {"forward", "dX"}:
+            if shape.get("T", 0) > 1:
+                req.append("isolated_row")
+            elif direction == "dX" and shape.get("T") == 1:
+                req.append("singleton_batches")
+    elif family == "logprob":
+        if op == "cuda-vocab-parallel-logp-ws2" and direction == "forward":
+            req.append("single_device_tp_simulation")
+        if direction in {"forward", "dlogits", "dX"} and shape.get("T", 0) > 1:
+            req.append("isolated_row")
+        if (
+            op != "cuda-vocab-parallel-logp-ws2"
+            and direction in {"dlogits", "dX"}
+            and shape.get("T") == 1
+        ):
+            req.append("singleton_batches")
+    elif family in {"embedding", "lm_head", "activation", "shared_expert"}:
+        if (
+            direction in {"forward", "dX", "backward", "composed backward"}
+            and shape.get("T", 0) > 1
+        ):
+            req.append("isolated_row")
+        if (
+            not op.startswith("rl_engine.ops.")
+            and direction in {"dX", "backward", "composed backward"}
+            and shape.get("T") == 1
+        ):
+            req.append("singleton_batches")
+        if family == "shared_expert" and direction == "forward":
+            req.append("unfused_p5_byte_equal")
+        if family == "embedding" and op.startswith("rl_engine.ops.") and direction == "dW":
+            req.append("duplicate_id_permutation")
+    elif family == "route_plan":
+        if op in {"slot_sum_cuda", "combine_cuda", "dispatch_backward_cuda"}:
+            req.append("isolated_row")
+    elif family == "stable_topk":
+        req.append("isolated_row")
+    return req
+
+
 def _gating_failures(case: Case) -> list[str]:
     """Independently verify evidence and gating properties without trusting case['status']."""
     reasons: list[str] = []
@@ -2155,10 +2238,19 @@ def _gating_failures(case: Case) -> list[str]:
     status = case.get("status")
     if status in {"missing_binding", "fail_closed_unsupported", "qualified_with_gap"}:
         reasons.append(status)
-    if case.get("pending_properties"):
+    pending = case.get("pending_properties") or {}
+    if pending:
         reasons.append("pending_model_semantics")
     gating = case.get("gating_properties") or []
     if case.get("execution_ok"):
+        for field in _required_evidence_fields(case):
+            if case.get(field) is None:
+                reasons.append("missing_required_evidence")
+        if case.get("model_semantics_match") is None:
+            if not pending:
+                reasons.append("unconfirmed_model_semantics")
+        elif case.get("model_semantics_match") is not True and status == "passed":
+            reasons.append("inconsistent_status")
         failed_gating = False
         if "accuracy_vs_fp64" in gating:
             acc = case.get("accuracy_vs_fp64") or {}
@@ -2185,6 +2277,12 @@ def _gating_failures(case: Case) -> list[str]:
                         m.get("byte_equal", m.get("differing") == 0) for m in probe.values()
                     ):
                         failed_gating = True
+        if "single_device_tp_simulation" in gating or case.get("single_device_tp_simulation"):
+            tp_sim = case.get("single_device_tp_simulation") or {}
+            if set(tp_sim) != {"2", "4", "8"} or not all(
+                v.get("lse_equal") is True and v.get("lp_equal") is True for v in tp_sim.values()
+            ):
+                failed_gating = True
         if "model_semantics_match" in gating and case.get("model_semantics_match") is not True:
             failed_gating = True
         if "permutation_invariance" in gating and not _all_true(case.get("permutation_invariance")):
@@ -2243,7 +2341,12 @@ def evaluate_release_gate(
         if case.get("pending_properties"):
             entry["pending_properties"].update(case["pending_properties"])
         reasons = _gating_failures(case)
-        if "invalid_case_evidence" in reasons or "inconsistent_status" in reasons:
+        if {
+            "invalid_case_evidence",
+            "inconsistent_status",
+            "missing_required_evidence",
+            "unconfirmed_model_semantics",
+        } & set(reasons):
             invalid_case_count += 1
         block(ekey, case["shape"], reasons)
 
