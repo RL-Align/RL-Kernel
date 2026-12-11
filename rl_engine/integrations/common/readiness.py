@@ -75,7 +75,7 @@ def strict_readiness_issues(payload: Mapping[str, Any]) -> list[str]:
 
     An empty list for a payload whose plan selects nothing is *not* a strict
     verdict: callers that mean "strict" must also check
-    :func:`selected_modules`, which :func:`readiness_report` does.
+    :func:`selected_modules`.
     """
     selected = selected_modules(payload)
     hooks = payload.get("installed_hooks", {}) or {}

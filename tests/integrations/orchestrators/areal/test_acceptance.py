@@ -10,7 +10,12 @@ from pathlib import Path
 
 import pytest
 
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 from rl_engine.integrations.orchestrators.areal import acceptance
+from rl_engine.integrations.orchestrators.areal.config import PADDED_VOCAB_ENV, REAL_VOCAB_ENV
+
+REAL_VOCAB_SIZE = 151643
+CANONICAL_VOCAB_SIZE = 151936
 
 AREAL_CONFIG = """
 scheduler:
@@ -23,6 +28,12 @@ actor:
 rollout:
   backend: vllm:d1p1t1
 """
+
+
+@pytest.fixture(autouse=True)
+def isolate_vocab_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV, PADDED_VOCAB_ENV, REAL_VOCAB_ENV):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture()
@@ -56,6 +67,13 @@ def test_both_arms_run_and_are_recorded(areal_config: Path, tmp_path: Path) -> N
 
     def run(command, environment):
         seen.append(list(command))
+        yaml_path = Path(command[command.index("--config") + 1])
+        if yaml_path.parent.parent.name == "strict":
+            assert environment[REAL_VOCAB_ENV] == str(REAL_VOCAB_SIZE)
+            assert environment[PADDED_VOCAB_ENV] == str(CANONICAL_VOCAB_SIZE)
+        else:
+            assert REAL_VOCAB_ENV not in environment
+            assert PADDED_VOCAB_ENV not in environment
         return 0
 
     result = acceptance.run_arms(
@@ -63,6 +81,8 @@ def test_both_arms_run_and_are_recorded(areal_config: Path, tmp_path: Path) -> N
         work_dir=tmp_path / "work",
         script="examples/math/gsm8k_rl.py",
         run=run,
+        real_vocab_size=REAL_VOCAB_SIZE,
+        canonical_vocab_size=CANONICAL_VOCAB_SIZE,
     )
 
     assert list(result["arms"]) == ["off", "strict"]
@@ -85,7 +105,14 @@ def test_a_summary_reports_calls_and_backends(areal_config: Path, tmp_path: Path
             _write_readback(readbacks, "megatron-training-1.json", "training", "attention")
         return 0
 
-    result = acceptance.run_arms(areal_config=areal_config, work_dir=work, script="s.py", run=run)
+    result = acceptance.run_arms(
+        areal_config=areal_config,
+        work_dir=work,
+        script="s.py",
+        run=run,
+        real_vocab_size=REAL_VOCAB_SIZE,
+        canonical_vocab_size=CANONICAL_VOCAB_SIZE,
+    )
 
     strict = result["arms"]["strict"]
     assert strict["files"] == 1
@@ -108,6 +135,8 @@ def test_describe_names_the_arm_and_its_counts(areal_config: Path, tmp_path: Pat
         work_dir=tmp_path / "work",
         script="s.py",
         run=run,
+        real_vocab_size=REAL_VOCAB_SIZE,
+        canonical_vocab_size=CANONICAL_VOCAB_SIZE,
     )
     text = acceptance.describe(result)
 
@@ -133,6 +162,8 @@ def test_variants_cross_the_modes_into_one_arm_each(tmp_path: Path) -> None:
         modes=("off", "strict"),
         script="s.py",
         run=run,
+        real_vocab_size=REAL_VOCAB_SIZE,
+        canonical_vocab_size=CANONICAL_VOCAB_SIZE,
         variants={"sync": sync, "async": async_},
     )
 
@@ -142,3 +173,43 @@ def test_variants_cross_the_modes_into_one_arm_each(tmp_path: Path) -> None:
         assert (tmp_path / "work" / label / "readbacks").is_dir()
     assert result["arms"]["strict-async"]["mode"] == "strict"
     assert result["arms"]["strict-async"]["variant"] == "async"
+
+
+@pytest.mark.parametrize(
+    "vocab_args",
+    [
+        ("--real-vocab-size", str(REAL_VOCAB_SIZE)),
+        ("--canonical-vocab-size", str(CANONICAL_VOCAB_SIZE)),
+        (
+            "--real-vocab-size",
+            str(REAL_VOCAB_SIZE),
+            "--canonical-vocab-size",
+            str(CANONICAL_VOCAB_SIZE),
+        ),
+    ],
+)
+def test_cli_forwards_only_explicit_sizes_to_strict_arms(
+    areal_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vocab_args: tuple[str, ...]
+) -> None:
+    args_by_mode: dict[str, list[str]] = {}
+
+    def record_launch(argv, *, run=None):
+        args_by_mode[argv[argv.index("--mode") + 1]] = argv
+        return 0
+
+    monkeypatch.setattr(acceptance.launch, "main", record_launch)
+
+    assert (
+        acceptance.main(
+            ["--areal-config", str(areal_config), "--work-dir", str(tmp_path / "work"), *vocab_args]
+        )
+        == 0
+    )
+    strict_args = args_by_mode["strict"]
+    for flag in ("--real-vocab-size", "--canonical-vocab-size"):
+        assert flag not in args_by_mode["off"]
+        if flag in vocab_args:
+            expected = vocab_args[vocab_args.index(flag) + 1]
+            assert strict_args[strict_args.index(flag) + 1] == expected
+        else:
+            assert flag not in strict_args

@@ -3,15 +3,10 @@
 
 """Configuration for the AReaL orchestrator integration.
 
-AReaL exposes no numerics-backend hook yet (issue #872 task 3/5), so the
-integration is configured from one place RL-Kernel controls: an explicit mapping
-passed by the launcher, with the ``RL_KERNEL_AREAL_*`` environment variables as
-the per-field fallback.  Nothing is read from AReaL configuration objects, and
-no AReaL import happens here.
-
-The mapping is the primary interface because a launch wrapper can hand it over
-verbatim and a later AReaL-side hook (U1) can forward the same fields; the
-environment stays as the local-debugging path.
+The launcher injects the backend name and numerics_options mapping into the
+AReaL actor and reference engine configs. The backend resolves that mapping
+with the environment as a per-field fallback for standalone workers.
+This module does not import AReaL.
 
 Only two modes exist at this stage.  ``relaxed`` needs the per-operator-group
 switches and the preset machinery of issue #872 task 2 (nothing in this package
@@ -27,6 +22,8 @@ from typing import Any, Mapping
 from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 from rl_engine.runtime.plan import IntegrationPlan
 
+NUMERICS_BACKEND_NAME = "rl_kernel"
+
 MODE_FIELD = "rl_kernel_areal_mode"
 MODE_ENV = "RL_KERNEL_AREAL_MODE"
 READBACK_FIELD = "rl_kernel_readback_dir"
@@ -37,6 +34,13 @@ READBACK_ENV = "RL_KERNEL_READBACK_DIR"
 #: worker's JSON (mapping) or, for the rollout servers, the environment.
 CANONICAL_TP_FIELD = "rl_kernel_canonical_tp"
 CANONICAL_VOCAB_FIELD = "rl_kernel_canonical_vocab_size"
+
+#: The vocabulary behind a padded LM head: the real one carries tokens, the
+#: canonical one above is the padded layout both engines shard.  The rollout
+#: side needs the pair, and reads it from the environment.
+REAL_VOCAB_FIELD = "rl_kernel_real_vocab_size"
+REAL_VOCAB_ENV = "RL_KERNEL_VLLM_REAL_VOCAB_SIZE"
+PADDED_VOCAB_ENV = "RL_KERNEL_VLLM_PADDED_VOCAB_SIZE"
 
 #: ``off`` does not install; ``observe`` installs pass-through hooks that change
 #: no arithmetic; ``strict`` installs every operator group the model defines.
@@ -90,6 +94,24 @@ def _resolve_positive_int(value: Any, *, source: str) -> int | None:
     return number
 
 
+def check_vocab_layout(real_vocab_size: int | None, padded_vocab_size: int | None) -> None:
+    """Refuse a real/padded vocabulary pair the strict LM head cannot shard.
+
+    The rollout side builds its LM head at the padded size and reads the real
+    one as the prefix that carries tokens, so the padded size must be even and
+    larger than the real one -- the contract ``_patch_qwen_lm_head_padding``
+    enforces again on the rollout side.  A padded size on its own selects no
+    such patch and is left alone.
+    """
+    if real_vocab_size is None or padded_vocab_size is None:
+        return
+    if not 0 < real_vocab_size < padded_vocab_size or padded_vocab_size % 2:
+        raise ValueError(
+            f"{REAL_VOCAB_FIELD} must be smaller than an even {CANONICAL_VOCAB_FIELD}; got "
+            f"real={real_vocab_size}, padded={padded_vocab_size}"
+        )
+
+
 def _field_or_environment(mapping: Mapping[str, Any] | None, field: str, variable: str) -> Any:
     """The mapping wins field by field; the environment is the fallback.
 
@@ -115,6 +137,7 @@ class ArealConfig:
     readback_dir: str | None
     canonical_tp: int | None = None
     canonical_vocab_size: int | None = None
+    real_vocab_size: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -139,6 +162,24 @@ class ArealConfig:
         next to a provider that degrades instead of failing closed.
         """
         return self.mode == "strict"
+
+    def to_numerics_options(self) -> dict[str, Any]:
+        """The mapping ``from_mapping`` reads back to this configuration.
+
+        AReaL hands a numerics backend a free-form ``numerics_options`` dict, so
+        this is the document that travels through ``actor.megatron`` and
+        ``ref.megatron`` to reach the same configuration inside the worker.
+        """
+        options: dict[str, Any] = {MODE_FIELD: self.mode}
+        for field, value in (
+            (READBACK_FIELD, self.readback_dir),
+            (CANONICAL_TP_FIELD, self.canonical_tp),
+            (CANONICAL_VOCAB_FIELD, self.canonical_vocab_size),
+            (REAL_VOCAB_FIELD, self.real_vocab_size),
+        ):
+            if value is not None:
+                options[field] = value
+        return options
 
     @classmethod
     def from_environment(cls) -> "ArealConfig":
@@ -177,15 +218,17 @@ class ArealConfig:
         # launcher derives it once and writes it to both).
         canonical_tp: int | None = None
         canonical_vocab_size: int | None = None
+        real_vocab_size: int | None = None
         if mode == "strict":
-            canonical_tp = _resolve_positive_int(
-                _field_or_environment(mapping, CANONICAL_TP_FIELD, CANONICAL_TP_ENV),
-                source=CANONICAL_TP_FIELD,
+            canonical_tp, canonical_vocab_size, real_vocab_size = (
+                _resolve_positive_int(_field_or_environment(mapping, field, variable), source=field)
+                for field, variable in (
+                    (CANONICAL_TP_FIELD, CANONICAL_TP_ENV),
+                    (CANONICAL_VOCAB_FIELD, CANONICAL_VOCAB_ENV),
+                    (REAL_VOCAB_FIELD, REAL_VOCAB_ENV),
+                )
             )
-            canonical_vocab_size = _resolve_positive_int(
-                _field_or_environment(mapping, CANONICAL_VOCAB_FIELD, CANONICAL_VOCAB_ENV),
-                source=CANONICAL_VOCAB_FIELD,
-            )
+            check_vocab_layout(real_vocab_size, canonical_vocab_size)
 
         return cls(
             mode=mode,
@@ -193,6 +236,7 @@ class ArealConfig:
             readback_dir=readback_dir,
             canonical_tp=canonical_tp,
             canonical_vocab_size=canonical_vocab_size,
+            real_vocab_size=real_vocab_size,
         )
 
 
@@ -202,7 +246,12 @@ __all__ = [
     "MODE_ENV",
     "MODE_FIELD",
     "MODES",
+    "NUMERICS_BACKEND_NAME",
+    "PADDED_VOCAB_ENV",
     "READBACK_ENV",
     "READBACK_FIELD",
+    "REAL_VOCAB_ENV",
+    "REAL_VOCAB_FIELD",
     "ArealConfig",
+    "check_vocab_layout",
 ]

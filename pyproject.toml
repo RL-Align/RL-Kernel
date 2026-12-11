@@ -19,6 +19,7 @@ dependencies = [
     "numpy",
     "accelerate",
     "transformers==5.13.1",
+    "pyyaml",
 ]
 
 [project.scripts]
@@ -28,6 +29,9 @@ rlk-drift-view = "rl_engine.validation.reports.viewer:main"
 
 [project.entry-points."vllm.general_plugins"]
 rl_kernel = "rl_engine.integrations.engines.rollout.vllm.runtime:register_vllm_plugin"
+
+[project.entry-points."areal.megatron_numerics_backends"]
+rl_kernel = "rl_engine.integrations.orchestrators.areal.backend:AReaLNumericsBackend"
 
 [project.optional-dependencies]
 cuda = ["flashinfer-python>=0.6.0,<0.7", "nvidia-ml-py"]

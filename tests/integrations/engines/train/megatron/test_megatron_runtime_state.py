@@ -1,11 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 
+from rl_engine.integrations.common.state import clear_active_integration
 from rl_engine.integrations.engines.train.megatron.runtime import (
     _patch_strict_attention_projections,
 )
+from rl_engine.runtime.plan import IntegrationPlan
+
+
+@pytest.fixture(autouse=True)
+def _clear_megatron_integration():
+    clear_active_integration("megatron")
+    yield
+    clear_active_integration("megatron")
+
+
+def _install_logp_only(monkeypatch, **kwargs):
+    from rl_engine.integrations.engines.train.megatron import runtime
+
+    patched = []
+    monkeypatch.setattr(runtime, "_patch_strict_logp_output_layer", lambda: patched.append(True))
+    monkeypatch.setattr(runtime, "_patch_layer_alignment_diagnostics", lambda: None)
+    integration = runtime.install_megatron_integration(
+        IntegrationPlan.from_case_ids(logp="R/R"),
+        attention_classes=(),
+        ffn_classes=(),
+        **kwargs,
+    )
+    return integration, patched
 
 
 def test_strict_attention_runtime_core_does_not_pollute_state_dict():
@@ -57,13 +84,7 @@ def test_strict_attention_runtime_core_does_not_pollute_state_dict():
 
     attention = SelfAttention()
 
-    assert (
-        getattr(
-            attention.linear_proj,
-            "__rl_kernel_strict_attention_core__",
-        )
-        is attention.core_attention
-    )
+    assert attention.linear_proj.__rl_kernel_strict_attention_core__ is attention.core_attention
     assert not any("__rl_kernel_strict_attention_core__" in key for key in attention.state_dict())
 
 
@@ -104,3 +125,114 @@ def test_strict_logp_patch_reports_whether_it_applied():
 
     assert runtime._patch_strict_logp_output_layer(FakeLinearCrossEntropy) is True
     assert runtime._patch_strict_logp_output_layer(FakeLinearCrossEntropy) is False
+
+
+def test_strict_tp_lm_head_logits_delegates_to_the_deterministic_projection(monkeypatch):
+    from rl_engine.integrations.engines.train.megatron import runtime
+
+    calls = []
+
+    def fake_apply(hidden, weight, bias, tp_group):
+        calls.append((hidden, weight, bias, tp_group))
+        return hidden
+
+    monkeypatch.setattr(runtime._DeterministicTPOutputProjection, "apply", fake_apply)
+    hidden = torch.randn(2, 3, 4)
+    weight = torch.randn(8, 4)
+    bias = torch.randn(8)
+    group = object()
+
+    output = runtime.strict_tp_lm_head_logits(hidden, weight, bias, group)
+
+    assert output is hidden
+    assert calls == [(hidden, weight, bias, group)]
+
+
+@pytest.mark.parametrize(
+    ("hidden", "weight", "bias", "error"),
+    (
+        (torch.randn(4), torch.randn(8, 4), None, "hidden"),
+        (torch.randn(2, 4), torch.randn(8), None, "weight"),
+        (torch.randn(2, 5), torch.randn(8, 4), None, "width"),
+        (torch.randn(2, 4), torch.randn(8, 4), torch.randn(7), "bias"),
+    ),
+)
+def test_strict_tp_lm_head_logits_rejects_incompatible_shapes(hidden, weight, bias, error):
+    from rl_engine.integrations.engines.train.megatron import runtime
+
+    with pytest.raises(ValueError, match=error):
+        runtime.strict_tp_lm_head_logits(hidden, weight, bias, None)
+
+
+def test_install_without_logp_patch_records_no_logp_hook(monkeypatch):
+    integration, patched = _install_logp_only(monkeypatch, patch_logp_output_layer=False)
+
+    assert patched == []
+    assert "logp" not in integration.readback()["installed_hooks"]
+
+
+def test_install_without_logp_patch_records_an_explicit_hook(monkeypatch):
+    integration, patched = _install_logp_only(
+        monkeypatch,
+        patch_logp_output_layer=False,
+        hook_logp_id="areal.native.lm_head_logprobs",
+    )
+
+    assert patched == []
+    assert integration.readback()["installed_hooks"]["logp"] == "areal.native.lm_head_logprobs"
+
+
+def test_install_keeps_the_default_logp_patch_and_reinstalls_consistently(monkeypatch):
+    from rl_engine.integrations.engines.train.megatron import runtime
+
+    integration, patched = _install_logp_only(monkeypatch)
+
+    assert patched == [True]
+    assert integration.readback()["installed_hooks"]["logp"].endswith(
+        "LinearCrossEntropyModule.forward"
+    )
+
+    again = runtime.install_megatron_integration(
+        IntegrationPlan.from_case_ids(logp="R/R"),
+        attention_classes=(),
+        ffn_classes=(),
+        patch_logp_output_layer=False,
+    )
+
+    assert again is integration
+    assert patched == [True]
+
+
+@pytest.mark.parametrize(
+    ("reuse_local_logits", "logits", "expected"),
+    (
+        (True, torch.randn(3, 8), True),
+        (False, torch.randn(3, 8), False),
+        (True, None, False),
+    ),
+    ids=("reused-local-logits", "hidden-only", "reused-without-request-logits"),
+)
+def test_megatron_logp_operator_reports_logits_materialized(
+    monkeypatch, reuse_local_logits, logits, expected
+):
+    from rl_engine.integrations.engines.train.megatron import operators
+
+    request = SimpleNamespace(
+        hidden=torch.randn(3, 4),
+        logits=logits,
+        context=SimpleNamespace(reuse_local_logits=reuse_local_logits),
+    )
+
+    def provider(_request, *, linear_logp):
+        del linear_logp
+        return SimpleNamespace(provenance={})
+
+    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
+    operator = operators.MegatronLogpOperator(
+        provider,
+        linear_logp=SimpleNamespace(backend_id="fake", provenance={}),
+    )
+
+    operator(request)
+
+    assert operator.provenance["logits_materialized"] is expected

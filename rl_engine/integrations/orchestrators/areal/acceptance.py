@@ -57,6 +57,8 @@ def run_arms(
     script: str | None = None,
     run: Callable[[Sequence[str], Mapping[str, str]], int] | None = None,
     variants: Mapping[str, pathlib.Path] | None = None,
+    real_vocab_size: int | None = None,
+    canonical_vocab_size: int | None = None,
 ) -> dict[str, Any]:
     """Run every (variant, mode) pair into its own directory.
 
@@ -64,10 +66,17 @@ def run_arms(
     arms crossed with the scheduling variants a run can use (synchronous and
     asynchronous rollout).  ``variants`` maps a name to a configuration; with none
     given the single configuration is used and the arms are named by mode alone.
+    Explicit vocabulary sizes apply to strict arms. The launcher resolves omitted sizes.
     """
     configurations: Mapping[str, pathlib.Path] = (
         {"": areal_config} if not variants else dict(variants)
     )
+    strict_vocab_args: list[str] = []
+    if real_vocab_size is not None:
+        strict_vocab_args.extend(("--real-vocab-size", str(real_vocab_size)))
+    if canonical_vocab_size is not None:
+        strict_vocab_args.extend(("--canonical-vocab-size", str(canonical_vocab_size)))
+
     result: dict[str, Any] = {"arms": {}, "configs": {}, "modes": list(modes)}
     for variant, config in configurations.items():
         result["configs"][variant or "base"] = str(config)
@@ -88,6 +97,8 @@ def run_arms(
             ]
             if script:
                 argv += ["--script", script]
+            if mode == "strict":
+                argv.extend(strict_vocab_args)
             exit_code = launch.main(argv, run=run)
             summary = summarise(readbacks)
             summary["exit_code"] = exit_code
@@ -126,6 +137,14 @@ def _parse_args(argv: Sequence[str]) -> Any:
     parser.add_argument("--script", default=None)
     parser.add_argument("--modes", default=",".join(DEFAULT_MODES))
     parser.add_argument(
+        "--real-vocab-size", type=int, help="Real vocabulary size forwarded to strict arms"
+    )
+    parser.add_argument(
+        "--canonical-vocab-size",
+        type=int,
+        help="Canonical padded vocabulary size forwarded to strict arms",
+    )
+    parser.add_argument(
         "--variant",
         action="append",
         default=[],
@@ -150,6 +169,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         modes=modes,
         script=args.script,
         variants=variants or None,
+        real_vocab_size=args.real_vocab_size,
+        canonical_vocab_size=args.canonical_vocab_size,
     )
     print(describe(result))
     print(f"comparison: {result['comparison']}")

@@ -4,16 +4,13 @@
 """Launch AReaL with RL-Kernel routes, without modifying AReaL.
 
 AReaL reads its configuration from one YAML file, and its local scheduler starts
-training workers from ``SchedulingSpec.cmd``.  This wrapper therefore does exactly
-two things to a copy of the user's configuration: point the training worker
-command at :mod:`rl_engine.integrations.orchestrators.areal.worker_entry`, and
-record the integration settings in a JSON file next to it.  The original file is
-never modified, and every other key -- schedules, hyperparameters, dataset paths
--- is copied verbatim.
-
-Why a rewritten copy instead of a command-line override: AReaL parses unknown
-arguments as Hydra overrides, and Hydra cannot reliably address a list element
-(``actor.scheduling_spec[0].cmd``), which is where the command lives.
+training workers from ``SchedulingSpec.cmd`` while SPMD launchers forward
+``SchedulingSpec.env_vars`` and native builds expose ``numerics_backend`` hooks.
+This wrapper therefore copies the user's configuration, delegates attachment to
+the selected :class:`~rl_engine.integrations.orchestrators.areal.injection.Injection`
+strategy, and records the integration settings in a JSON file next to it.  The
+original file is never modified, and unrelated keys -- schedules,
+hyperparameters, dataset paths -- are preserved.
 """
 
 from __future__ import annotations
@@ -32,30 +29,37 @@ from typing import Any, Callable, Mapping, Sequence
 import yaml
 
 from rl_engine.integrations.orchestrators.areal import topology
+from rl_engine.integrations.orchestrators.areal.bootstrap import CONFIG_ENV
 from rl_engine.integrations.orchestrators.areal.config import (
     CANONICAL_TP_FIELD,
     CANONICAL_VOCAB_FIELD,
+    MODE_ENV,
     MODE_FIELD,
     MODES,
+    PADDED_VOCAB_ENV,
     READBACK_FIELD,
+    REAL_VOCAB_ENV,
+    REAL_VOCAB_FIELD,
     ArealConfig,
+    check_vocab_layout,
 )
 from rl_engine.integrations.orchestrators.areal.injection import (
+    DEFAULT_LAUNCHER_MODULE,
+    SINGLE_CONTROLLER_SCHEDULER,
+    STRATEGIES,
+    STRICT_AT_START_ENV,
     TRAINING_ROLES,
     select_injection,
+    validate_off_backend,
 )
-from rl_engine.integrations.orchestrators.areal.install import export_rollout_environment
+from rl_engine.integrations.orchestrators.areal.install import (
+    EXPORTED_ENVIRON,
+    export_rollout_environment,
+)
 from rl_engine.integrations.orchestrators.areal.verify import check_directory
-from rl_engine.integrations.orchestrators.areal.worker_entry import DEFAULT_SERVER_MODULE
+from rl_engine.runtime.plan import Implementation
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_LAUNCHER_MODULE = "areal.infra.launcher.local"
-
-#: AReaL entry that starts workers from ``SchedulingSpec.cmd``.  The SPMD launcher
-#: (``DEFAULT_LAUNCHER_MODULE``) builds ``torchrun <script> --config`` itself and
-#: ignores that field, so a rewritten command has no effect there.
-SINGLE_CONTROLLER_SCHEDULER = "local"
 
 #: Written into the worker's JSON so a run records the mechanism that produced it.
 INJECTION_FIELD = "rl_kernel_areal_injection"
@@ -86,6 +90,8 @@ class LaunchPlan:
     injection: str
     canonical_tp: int | None = None
     canonical_vocab_size: int | None = None
+    real_vocab_size: int | None = None
+    expected_routes: tuple[str, ...] = ()
 
     def describe(self) -> str:
         lines = [
@@ -102,6 +108,8 @@ class LaunchPlan:
             lines.append(f"tree:    canonical TP={self.canonical_tp}")
         if self.canonical_vocab_size is not None:
             lines.append(f"vocab:   canonical padded vocab={self.canonical_vocab_size}")
+        if self.real_vocab_size is not None:
+            lines.append(f"real:    real vocab={self.real_vocab_size}")
         return "\n".join(lines)
 
 
@@ -120,7 +128,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--readback-dir",
         default=None,
-        help="Absolute directory for execution records (required by observe)",
+        help="Fresh absolute directory for execution records (required by observe)",
     )
     parser.add_argument(
         "--work-dir",
@@ -131,9 +139,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "--launcher",
         default=DEFAULT_LAUNCHER_MODULE,
         help=(
-            "Advanced: launcher module to use instead of the single-controller entry. "
-            f"The default ({DEFAULT_LAUNCHER_MODULE}) is SPMD and is refused, because it "
-            "ignores SchedulingSpec.cmd."
+            "Advanced: SPMD launcher module used by env/native strategies "
+            f"(default: {DEFAULT_LAUNCHER_MODULE}). Ignored when scheduler.type=local."
         ),
     )
     parser.add_argument(
@@ -144,8 +151,11 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--injection",
         default="auto",
-        choices=("auto", "cmd", "native"),
-        help="How to attach RL-Kernel to AReaL (default: cmd, the launch wrapper)",
+        choices=STRATEGIES,
+        help=(
+            "How to attach RL-Kernel to AReaL (default: auto; resolves to cmd for "
+            "scheduler.type=local and env for SPMD launchers)"
+        ),
     )
     parser.add_argument(
         "--dry-run",
@@ -167,8 +177,17 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         type=int,
         default=None,
         help=(
-            "Advanced: canonical padded vocabulary for the strict log-probability layout, "
-            "when the two engines pad the vocabulary differently"
+            "Canonical padded vocabulary, required in strict mode unless supplied by "
+            f"{topology.CANONICAL_VOCAB_ENV}"
+        ),
+    )
+    parser.add_argument(
+        "--real-vocab-size",
+        type=int,
+        default=None,
+        help=(
+            "Real (unpadded) vocabulary size, required in strict mode unless supplied by "
+            f"{REAL_VOCAB_ENV} or local actor.path/config.json"
         ),
     )
     return parser.parse_args(list(argv))
@@ -205,18 +224,20 @@ def prepare(
     injection: str = "auto",
     canonical_tp: int | None = None,
     canonical_vocab_size: int | None = None,
+    real_vocab_size: int | None = None,
 ) -> LaunchPlan:
     """Write the generated configuration and return the command to run it."""
     original = yaml.safe_load(areal_config.read_text(encoding="utf-8"))
     if not isinstance(original, dict):
         raise SystemExit(f"{areal_config} must contain a YAML mapping")
 
-    canonical_tp, canonical_vocab_size = _canonical_layout(
+    canonical_tp, canonical_vocab_size, resolved_real_vocab = _canonical_layout(
         areal_config,
         original,
         mode=mode,
         canonical_tp=canonical_tp,
         canonical_vocab_size=canonical_vocab_size,
+        real_vocab_size=real_vocab_size,
     )
 
     settings: dict[str, Any] = {MODE_FIELD: mode}
@@ -226,13 +247,18 @@ def prepare(
         settings[CANONICAL_TP_FIELD] = canonical_tp
     if canonical_vocab_size is not None:
         settings[CANONICAL_VOCAB_FIELD] = canonical_vocab_size
+    if resolved_real_vocab is not None:
+        settings[REAL_VOCAB_FIELD] = resolved_real_vocab
     config = ArealConfig.from_mapping(settings)
+    if config.readback_dir:
+        _check_readback_directory(Path(config.readback_dir))
 
     directory = _work_directory(work_dir, config.readback_dir)
     directory.mkdir(parents=True, exist_ok=True)
 
     config_path = (directory / CONFIG_FILE_NAME).resolve()
-    scheduler_type = (original.get("scheduler") or {}).get("type")
+    scheduler = original.get("scheduler")
+    scheduler_type = scheduler.get("type") if isinstance(scheduler, Mapping) else None
     if injection == "auto" and scheduler_type != SINGLE_CONTROLLER_SCHEDULER:
         strategy = select_injection("env")
     else:
@@ -245,35 +271,45 @@ def prepare(
             "SchedulingSpec.cmd. Use --injection env (the default for this configuration) "
             "or set scheduler.type: local."
         )
-    payload: dict[str, Any] = {
-        MODE_FIELD: config.mode,
-        READBACK_FIELD: config.readback_dir,
-        INJECTION_FIELD: strategy.name,
-    }
-    if config.canonical_tp is not None:
-        payload[CANONICAL_TP_FIELD] = config.canonical_tp
-    if config.canonical_vocab_size is not None:
-        payload[CANONICAL_VOCAB_FIELD] = config.canonical_vocab_size
-    config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    if strategy.name == "env":
-        (directory / SITECUSTOMIZE_NAME).write_text(SITECUSTOMIZE_SOURCE, encoding="utf-8")
-
+    if not config.enabled and strategy.name != "native":
+        validate_off_backend(original)
     rewritten, roles = strategy.rewrite(
         original, config=config, python=python, config_path=config_path
     )
-    yaml_path = (directory / CONFIG_YAML_NAME).resolve()
-    yaml_path.write_text(
-        yaml.safe_dump(rewritten, sort_keys=False, width=1_000_000), encoding="utf-8"
-    )
-
-    if not roles:
+    if config.mode == "strict" and strategy.name == "native" and "actor" not in roles:
+        raise SystemExit(
+            f"{areal_config}: strict native injection requires actor to be wired as "
+            "a Megatron training role; set actor.backend to a Megatron allocation"
+        )
+    if config.enabled and not roles:
+        if strategy.name == "native":
+            raise SystemExit(
+                f"{areal_config}: no Megatron training role or rollout section was rewritten; "
+                "this run would silently stay native"
+            )
         raise SystemExit(
             f"{areal_config}: no training role with its own scheduling_spec was found "
             f"({', '.join(TRAINING_ROLES)}); nothing would be rewritten, so this run "
             "would silently stay native"
         )
 
-    command = strategy.launch_command(python=python, script=script, yaml_path=yaml_path)
+    yaml_path = (directory / CONFIG_YAML_NAME).resolve()
+    launch_kwargs: dict[str, Any] = {
+        "python": python,
+        "script": script,
+        "yaml_path": yaml_path,
+        "scheduler_type": scheduler_type,
+    }
+    if launcher != DEFAULT_LAUNCHER_MODULE:
+        launch_kwargs["launcher"] = launcher
+    command = strategy.launch_command(**launch_kwargs)
+    payload = {**config.to_numerics_options(), INJECTION_FIELD: strategy.name}
+    config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if strategy.name == "env":
+        (directory / SITECUSTOMIZE_NAME).write_text(SITECUSTOMIZE_SOURCE, encoding="utf-8")
+    yaml_path.write_text(
+        yaml.safe_dump(rewritten, sort_keys=False, width=1_000_000), encoding="utf-8"
+    )
 
     # The rollout side is configured through the launcher's own environment:
     # AReaL starts vLLM servers with ``os.environ.copy()`` of this process, while
@@ -294,7 +330,61 @@ def prepare(
         injection=strategy.name,
         canonical_tp=config.canonical_tp,
         canonical_vocab_size=config.canonical_vocab_size,
+        real_vocab_size=config.real_vocab_size,
+        expected_routes=tuple(
+            module
+            for module, case in config.plan.cases.items()
+            if Implementation.RL_KERNEL in (case.training, case.rollout)
+        ),
     )
+
+
+def _check_readback_directory(directory: Path) -> None:
+    try:
+        has_json = any(path.name.endswith(".json") for path in directory.iterdir())
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise SystemExit(f"{directory}: cannot inspect --readback-dir: {error}") from error
+    if has_json:
+        raise SystemExit(
+            f"{directory}: contains existing JSON readbacks; use a fresh or empty --readback-dir"
+        )
+
+
+def _detect_local_vocab_size(path: Path, document: Mapping[str, Any]) -> int | None:
+    """Read ``vocab_size`` from ``actor.path/config.json`` when ``actor.path`` is a local dir."""
+    actor = document.get("actor")
+    if not isinstance(actor, Mapping):
+        return None
+    raw_path = actor.get("path")
+    if raw_path is None:
+        return None
+    try:
+        resolved = topology.resolve_reference(document, raw_path)
+    except topology.ParallelismError as error:
+        raise SystemExit(f"{path}: {error}") from error
+    if not isinstance(resolved, (str, os.PathLike)):
+        return None
+    text = os.fspath(resolved).strip()
+    if not text:
+        return None
+    model_dir = Path(text)
+    if not model_dir.is_dir():
+        return None
+    config_file = model_dir / "config.json"
+    if not config_file.is_file():
+        return None
+    try:
+        payload = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    vocab_size = payload.get("vocab_size")
+    if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 1:
+        return None
+    return vocab_size
 
 
 def _canonical_layout(
@@ -304,7 +394,8 @@ def _canonical_layout(
     mode: str,
     canonical_tp: int | None,
     canonical_vocab_size: int | None,
-) -> tuple[int | None, int | None]:
+    real_vocab_size: int | None = None,
+) -> tuple[int | None, int | None, int | None]:
     """One reduction tree for both sides of a strict run, or a refusal.
 
     Only strict installs kernels that reduce, so only strict has a tree to agree
@@ -314,12 +405,16 @@ def _canonical_layout(
     defaulting the shared variable to its own TP.
     """
     if mode != "strict":
-        if canonical_tp is not None or canonical_vocab_size is not None:
+        if (
+            canonical_tp is not None
+            or canonical_vocab_size is not None
+            or real_vocab_size is not None
+        ):
             raise SystemExit(
-                f"{path}: --canonical-tp/--canonical-vocab-size describe the reduction tree "
-                f"of a strict run; mode={mode} installs no strict kernel"
+                f"{path}: --canonical-tp/--canonical-vocab-size/--real-vocab-size describe the "
+                f"reduction tree of a strict run; mode={mode} installs no strict kernel"
             )
-        return None, None
+        return None, None, None
 
     explicit_tp = _one_source(
         path,
@@ -335,6 +430,19 @@ def _canonical_layout(
         topology.CANONICAL_VOCAB_ENV,
         os.getenv(topology.CANONICAL_VOCAB_ENV, "").strip(),
     )
+    resolved_real_vocab = _one_source(
+        path,
+        "--real-vocab-size",
+        real_vocab_size,
+        REAL_VOCAB_ENV,
+        os.getenv(REAL_VOCAB_ENV, "").strip(),
+    )
+    if resolved_real_vocab is not None and resolved_real_vocab < 1:
+        raise SystemExit(
+            f"{path}: --real-vocab-size must be a positive integer, got {resolved_real_vocab}"
+        )
+    if resolved_real_vocab is None:
+        resolved_real_vocab = _detect_local_vocab_size(path, document)
 
     rollout_section = document.get("rollout")
     if not isinstance(rollout_section, Mapping) or "backend" not in rollout_section:
@@ -351,12 +459,29 @@ def _canonical_layout(
     except topology.ParallelismError as error:
         raise SystemExit(f"{path}: {error}") from error
 
-    if explicit_vocab is not None and explicit_vocab % resolved:
+    if resolved_real_vocab is None or explicit_vocab is None:
+        raise SystemExit(
+            f"{path}: strict mode requires both --real-vocab-size and --canonical-vocab-size; "
+            f"use {REAL_VOCAB_ENV} or local actor.path/config.json for the real size, "
+            f"and {topology.CANONICAL_VOCAB_ENV} for the canonical size"
+        )
+    _one_source(
+        path,
+        "--canonical-vocab-size",
+        explicit_vocab,
+        PADDED_VOCAB_ENV,
+        os.getenv(PADDED_VOCAB_ENV, "").strip(),
+    )
+    if explicit_vocab % resolved:
         raise SystemExit(
             f"{path}: --canonical-vocab-size={explicit_vocab} does not divide across the "
             f"canonical TP={resolved}; the strict log-probability layout needs whole shards"
         )
-    return resolved, explicit_vocab
+    try:
+        check_vocab_layout(resolved_real_vocab, explicit_vocab)
+    except ValueError as error:
+        raise SystemExit(f"{path}: {error}") from error
+    return resolved, explicit_vocab, resolved_real_vocab
 
 
 def _one_source(
@@ -403,16 +528,20 @@ def main(
         injection=args.injection,
         canonical_tp=args.canonical_tp,
         canonical_vocab_size=args.canonical_vocab_size,
+        real_vocab_size=args.real_vocab_size,
     )
     print(plan.describe())
     if args.dry_run:
         return 0
+    env = dict(os.environ)
+    if plan.mode == "off":
+        for name in (*EXPORTED_ENVIRON, CONFIG_ENV, MODE_ENV, STRICT_AT_START_ENV):
+            env.pop(name, None)
+    env.update(plan.environment)
     if run is None:
-        env = dict(os.environ)
-        env.update(plan.environment)
         exit_code = subprocess.call(plan.command, env=env)
     else:
-        exit_code = run(plan.command, plan.environment)
+        exit_code = run(plan.command, env)
     return _combine_with_verdict(exit_code, plan)
 
 
@@ -433,7 +562,14 @@ def _combine_with_verdict(exit_code: int, plan: LaunchPlan) -> int:
             file=sys.stderr,
         )
         return exit_code
-    verdict = check_directory(readback)
+    verdict = check_directory(
+        readback,
+        expected_routes=plan.expected_routes,
+        expected_layout={
+            topology.CANONICAL_TP_ENV: str(plan.canonical_tp),
+            topology.CANONICAL_VOCAB_ENV: str(plan.canonical_vocab_size),
+        },
+    )
     if verdict.ok:
         print(f"strict-ready: {len(verdict.files)} readback(s) in {readback}")
         return 0
@@ -447,7 +583,6 @@ __all__ = [
     "CONFIG_FILE_NAME",
     "CONFIG_YAML_NAME",
     "DEFAULT_LAUNCHER_MODULE",
-    "DEFAULT_SERVER_MODULE",
     "INJECTION_FIELD",
     "LaunchPlan",
     "main",

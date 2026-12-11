@@ -22,10 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from rl_engine.integrations.common.readiness import (
-    selected_modules,
-    strict_readiness_issues,
-)
+from rl_engine.integrations.common.readiness import selected_modules, strict_readiness_issues
 
 #: Both sides of one run have to agree on which tokens are "the same version";
 #: a strict claim needs evidence from both.
@@ -112,15 +109,18 @@ def check_directory(
     *,
     expected_targets: Iterable[str] = DEFAULT_EXPECTED_TARGETS,
     require_strict: bool = True,
+    expected_routes: Iterable[str] | None = None,
+    expected_layout: Mapping[str, Any] | None = None,
 ) -> RunVerdict:
     """Read every ``*.json`` readback in ``directory`` and judge the run.
 
     ``require_strict`` refuses a run whose plan selects no RL-Kernel route at
-    all.  Without that check a native run -- which has nothing to be inconsistent
-    with -- would report ``ok`` and could be quoted as a strict result.
+    all. When supplied, the launch plan defines the required strict routes
+    and the canonical layout each expected target must record.
     """
     root = Path(directory)
     expected = tuple(expected_targets)
+    required_routes = set(expected_routes) if expected_routes is not None else set()
     if not root.is_dir():
         return RunVerdict(
             directory=root,
@@ -142,31 +142,38 @@ def check_directory(
             # A readback for another role is not evidence for this claim, but it
             # is not a failure either; it is simply out of scope.
             continue
-        layouts.setdefault(target, []).append(payload.get("canonical_layout"))
+        layout = payload.get("canonical_layout")
+        layouts.setdefault(target, []).append(layout)
+        selected = tuple(selected_modules(payload))
+        issues = list(strict_readiness_issues(payload))
+        if require_strict:
+            if not selected:
+                issues.append("plan selects no RL-Kernel route")
+            missing_routes = required_routes.difference(selected)
+            if missing_routes:
+                issues.append(
+                    "plan is missing expected RL-Kernel routes: "
+                    + ", ".join(sorted(missing_routes))
+                )
+        if expected_layout is not None and layout != expected_layout:
+            issues.append(
+                f"canonical layout {layout!r} does not match expected {expected_layout!r}"
+            )
         verdicts.append(
             FileVerdict(
                 path=path,
                 target=target,
                 framework=str(payload.get("framework", "")),
-                selected=tuple(selected_modules(payload)),
-                issues=tuple(strict_readiness_issues(payload)),
+                selected=selected,
+                issues=tuple(issues),
             )
         )
 
-    if require_strict:
-        for verdict in list(verdicts):
-            if not verdict.selected:
-                verdicts[verdicts.index(verdict)] = FileVerdict(
-                    path=verdict.path,
-                    target=verdict.target,
-                    framework=verdict.framework,
-                    selected=verdict.selected,
-                    issues=verdict.issues + ("plan selects no RL-Kernel route",),
-                )
-
     present = {verdict.target for verdict in verdicts}
     missing = tuple(target for target in expected if target not in present)
-    layout_issues = _layout_issues(layouts, expected) if require_strict else ()
+    layout_issues = (
+        _layout_issues(layouts, expected) if require_strict and expected_layout is None else ()
+    )
     return RunVerdict(
         directory=root,
         files=tuple(verdicts),

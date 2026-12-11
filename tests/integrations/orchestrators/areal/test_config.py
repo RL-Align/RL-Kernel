@@ -12,30 +12,48 @@ evidence is refused instead of accepted silently.
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import pytest
 
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
+from rl_engine.integrations.orchestrators.areal import config as config_module
 from rl_engine.integrations.orchestrators.areal.config import (
     CANONICAL_TP_FIELD,
     CANONICAL_VOCAB_FIELD,
     MODE_ENV,
     MODE_FIELD,
     MODES,
+    NUMERICS_BACKEND_NAME,
+    PADDED_VOCAB_ENV,
     READBACK_ENV,
     READBACK_FIELD,
+    REAL_VOCAB_ENV,
+    REAL_VOCAB_FIELD,
     ArealConfig,
 )
-from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
 
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in (MODE_ENV, READBACK_ENV, CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV):
+    for name in (
+        MODE_ENV,
+        READBACK_ENV,
+        CANONICAL_TP_ENV,
+        CANONICAL_VOCAB_ENV,
+        REAL_VOCAB_ENV,
+        PADDED_VOCAB_ENV,
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
 def _cases(config: ArealConfig) -> dict[str, str]:
     return {module: case.case_id for module, case in config.plan.cases.items()}
+
+
+def test_numerics_backend_name_is_exported() -> None:
+    assert NUMERICS_BACKEND_NAME == "rl_kernel"
+    assert "NUMERICS_BACKEND_NAME" in config_module.__all__
 
 
 def test_default_is_off_and_native() -> None:
@@ -213,15 +231,105 @@ def test_a_mode_without_strict_kernels_ignores_the_canonical_layout(
 ) -> None:
     """``observe`` and ``off`` reduce nothing, so a stale shell value must not ride along."""
     monkeypatch.setenv(CANONICAL_TP_ENV, "8")
+    monkeypatch.setenv(REAL_VOCAB_ENV, "151643")
 
     extra = {READBACK_FIELD: "/tmp/readbacks"} if mode == "observe" else {}
     config = ArealConfig.from_mapping({MODE_FIELD: mode, **extra})
 
     assert config.canonical_tp is None
     assert config.canonical_vocab_size is None
+    assert config.real_vocab_size is None
 
 
 @pytest.mark.parametrize("value", [0, -2, "four"])
 def test_an_unusable_canonical_layout_is_refused(value) -> None:
     with pytest.raises(ValueError, match="positive integer"):
         ArealConfig.from_mapping({MODE_FIELD: "strict", CANONICAL_TP_FIELD: value})
+
+
+def test_strict_reads_the_real_vocabulary_paired_with_the_padded_one() -> None:
+    config = ArealConfig.from_mapping(
+        {MODE_FIELD: "strict", REAL_VOCAB_FIELD: 151643, CANONICAL_VOCAB_FIELD: 151936}
+    )
+
+    assert config.real_vocab_size == 151643
+    assert config.canonical_vocab_size == 151936
+
+
+def test_strict_falls_back_to_the_environment_for_the_real_vocabulary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(REAL_VOCAB_ENV, "151643")
+    monkeypatch.setenv(CANONICAL_VOCAB_ENV, "151936")
+
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    assert config.real_vocab_size == 151643
+    assert config.canonical_vocab_size == 151936
+
+
+def test_the_mapping_wins_over_the_environment_for_the_real_vocabulary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(REAL_VOCAB_ENV, "151643")
+
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict", REAL_VOCAB_FIELD: 32000})
+
+    assert config.real_vocab_size == 32000
+
+
+@pytest.mark.parametrize("value", [0, -2, "four", 4.5, True, False])
+def test_an_unusable_real_vocabulary_is_refused(value) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        ArealConfig.from_mapping(
+            {MODE_FIELD: "strict", REAL_VOCAB_FIELD: value, CANONICAL_VOCAB_FIELD: 151936}
+        )
+
+
+@pytest.mark.parametrize("real, padded", [(151936, 151936), (151937, 151936), (151643, 151937)])
+def test_a_vocabulary_pair_the_lm_head_cannot_shard_is_refused(real: int, padded: int) -> None:
+    with pytest.raises(ValueError, match="must be smaller than an even"):
+        ArealConfig.from_mapping(
+            {MODE_FIELD: "strict", REAL_VOCAB_FIELD: real, CANONICAL_VOCAB_FIELD: padded}
+        )
+
+
+def test_a_padded_vocabulary_on_its_own_selects_no_lm_head_patch() -> None:
+    """Only the pair names a layout, so a padded size alone is read exactly as before."""
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict", CANONICAL_VOCAB_FIELD: 151937})
+
+    assert config.canonical_vocab_size == 151937
+    assert config.real_vocab_size is None
+
+
+def test_a_real_vocabulary_on_its_own_is_read_for_the_rollout_channel_to_refuse() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict", REAL_VOCAB_FIELD: 151643})
+
+    assert config.real_vocab_size == 151643
+    assert config.canonical_vocab_size is None
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        {MODE_FIELD: "off"},
+        {MODE_FIELD: "observe", READBACK_FIELD: "/tmp/readbacks"},
+        {MODE_FIELD: "strict"},
+        {
+            MODE_FIELD: "strict",
+            READBACK_FIELD: "/tmp/readbacks",
+            CANONICAL_TP_FIELD: 4,
+            CANONICAL_VOCAB_FIELD: 151936,
+            REAL_VOCAB_FIELD: 151643,
+        },
+    ],
+)
+def test_numerics_options_carry_exactly_the_fields_from_mapping_reads(mapping: dict) -> None:
+    config = ArealConfig.from_mapping(mapping)
+
+    options = config.to_numerics_options()
+
+    assert options == mapping
+    assert ArealConfig.from_mapping(options) == config
+    # The worker-side JSON path: the same document after a serialization round trip.
+    assert ArealConfig.from_mapping(json.loads(json.dumps(options))) == config

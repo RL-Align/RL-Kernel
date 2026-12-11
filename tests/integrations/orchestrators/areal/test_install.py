@@ -12,9 +12,12 @@ evidence, and an unsupported route fails closed instead of falling back.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -22,27 +25,34 @@ from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOC
 from rl_engine.integrations.common.state import (
     clear_active_integration,
     get_active_integration,
+    set_active_integration,
 )
+from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
+from rl_engine.integrations.orchestrators.areal import install as install_module
 from rl_engine.integrations.orchestrators.areal.config import (
     CANONICAL_TP_FIELD,
     CANONICAL_VOCAB_FIELD,
     MODE_ENV,
     MODE_FIELD,
+    PADDED_VOCAB_ENV,
     READBACK_ENV,
     READBACK_FIELD,
+    REAL_VOCAB_ENV,
+    REAL_VOCAB_FIELD,
     ArealConfig,
 )
 from rl_engine.integrations.orchestrators.areal.install import (
+    EXPORTED_ENVIRON,
     PROVIDER_STRICT_ENV,
     assert_installation_ready,
     export_rollout_environment,
     export_runtime_environment,
     install_from_config,
 )
-from rl_engine.runtime.plan import Implementation
+from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 CASE_ENVS = ("RL_KERNEL_ATTENTION_CASE", "RL_KERNEL_FFN_CASE", "RL_KERNEL_LOGP_CASE")
-EXPORTED = ("RL_KERNEL_MODE", PROVIDER_STRICT_ENV, *CASE_ENVS, READBACK_ENV)
+EXPORTED = (*EXPORTED_ENVIRON, READBACK_ENV)
 
 
 def _fake_ffn_class(name: str) -> type:
@@ -54,8 +64,26 @@ def _fake_ffn_class(name: str) -> type:
     return type(name, (), {"forward": forward, "__module__": "fake_megatron.mlp"})
 
 
+class _Installed:
+    """Stands in for a Megatron integration whose hooked routes are exactly ``hooks``."""
+
+    def __init__(self, plan, *hooks: str) -> None:  # noqa: ANN001
+        self._payload = {
+            "framework": "megatron",
+            "target": "training",
+            "plan": plan.to_dict(),
+            "installed_hooks": {module: f"stub.{module}" for module in hooks},
+            "fallbacks": [],
+            "profile_calls": {},
+            "operators": {},
+        }
+
+    def readback(self) -> dict:
+        return self._payload
+
+
 @pytest.fixture(autouse=True)
-def clean_state() -> None:
+def clean_state() -> Iterator[None]:
     """Isolate process state both ways.
 
     ``install_from_config`` writes ``os.environ`` directly (that is the point),
@@ -76,6 +104,10 @@ def clean_state() -> None:
 
 def _observe(tmp_path: Path, **extra) -> ArealConfig:
     return ArealConfig.from_mapping({MODE_FIELD: "observe", READBACK_FIELD: str(tmp_path), **extra})
+
+
+def _strict(tmp_path: Path) -> ArealConfig:
+    return ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
 
 
 def test_off_install_is_a_no_op() -> None:
@@ -114,7 +146,7 @@ def test_observe_publishes_native_switches_and_records_evidence(tmp_path: Path) 
 
 
 def test_strict_publishes_all_three_switches(tmp_path: Path) -> None:
-    config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
+    config = _strict(tmp_path)
 
     export_runtime_environment(config)
 
@@ -164,12 +196,13 @@ def test_strict_install_forwards_the_all_rl_kernel_plan(tmp_path: Path, monkeypa
         return _Stub(plan)
 
     monkeypatch.setattr(install_module, "install_megatron_integration", recorder)
-    config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
+    config = _strict(tmp_path)
 
     result = install_module.install_from_config(config, attention_classes=(), ffn_classes=())
 
     assert isinstance(result, _Stub)
     plan = seen["plan"]
+    assert isinstance(plan, IntegrationPlan)
     assert {module: case.case_id for module, case in plan.cases.items()} == {
         "attention": "R/R",
         "ffn": "R/R",
@@ -178,32 +211,83 @@ def test_strict_install_forwards_the_all_rl_kernel_plan(tmp_path: Path, monkeypa
 
 
 def test_export_runtime_environment_is_idempotent(tmp_path: Path) -> None:
-    config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
+    config = _strict(tmp_path)
 
     export_runtime_environment(config)
-    first = {name: os.environ[name] for name in EXPORTED}
+    first = {name: os.environ.get(name) for name in EXPORTED}
     export_runtime_environment(config)
 
-    assert {name: os.environ[name] for name in EXPORTED} == first
+    assert {name: os.environ.get(name) for name in EXPORTED} == first
 
 
-def test_reinstalling_the_same_plan_returns_the_existing_integration(tmp_path: Path) -> None:
+def test_reinstalling_an_equivalent_config_leaves_environment_untouched(tmp_path: Path) -> None:
     config = _observe(tmp_path)
     ffn_class = _fake_ffn_class("MLP")
 
     first = install_from_config(config, attention_classes=(), ffn_classes=(ffn_class,))
-    second = install_from_config(config, attention_classes=(), ffn_classes=(ffn_class,))
+    os.environ[READBACK_ENV] = str(tmp_path / "untouched")
+    before = {name: os.environ.get(name) for name in EXPORTED}
 
-    assert first is second
+    assert install_from_config(_observe(tmp_path)) is first
+    assert {name: os.environ.get(name) for name in EXPORTED} == before
 
 
-def test_reinstalling_with_another_plan_is_an_error(tmp_path: Path) -> None:
-    ffn_class = _fake_ffn_class("MLP")
-    install_from_config(_observe(tmp_path), attention_classes=(), ffn_classes=(ffn_class,))
-    strict = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"mode": "observe"},
+        {"plan": ArealConfig.from_mapping({MODE_FIELD: "off"}).plan},
+        {"readback_dir": "/tmp/conflicting-path"},
+        {"canonical_tp": 4},
+        {"canonical_vocab_size": 256},
+        {"real_vocab_size": 101},
+    ],
+)
+def test_colocated_install_refuses_conflicting_config(
+    change: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = dataclasses.replace(
+        _strict(tmp_path), canonical_tp=2, canonical_vocab_size=128, real_vocab_size=100
+    )
 
-    with pytest.raises(RuntimeError, match="already installed with another plan"):
-        install_from_config(strict, attention_classes=(), ffn_classes=(ffn_class,))
+    def initialize(_args):
+        integration = MegatronIntegration(config.plan, rl_kernel_operators={})
+        set_active_integration("megatron", integration)
+        for module in ("attention", "ffn", "logp"):
+            integration.record_installed_hook(module, f"stub.{module}")
+        return integration
+
+    monkeypatch.setattr(install_module, "initialize_from_environment", initialize)
+    first = install_from_config(config)
+    before = {name: os.environ.get(name) for name in EXPORTED}
+
+    with pytest.raises(RuntimeError, match="active with a different AReaL configuration"):
+        install_from_config(dataclasses.replace(config, **change))
+
+    assert get_active_integration("megatron") is first
+    assert {name: os.environ.get(name) for name in EXPORTED} == before
+
+
+def test_clearing_the_integration_allows_a_different_config(tmp_path: Path) -> None:
+    first = install_from_config(_observe(tmp_path), attention_classes=(), ffn_classes=())
+    clear_active_integration("megatron")
+
+    second = install_from_config(_observe(tmp_path / "new"), attention_classes=(), ffn_classes=())
+
+    assert second is not first
+    assert os.environ[READBACK_ENV] == str(tmp_path / "new")
+
+
+def test_install_rejects_an_active_integration_without_areal_config(tmp_path: Path) -> None:
+    config = _observe(tmp_path)
+    integration = MegatronIntegration(config.plan, rl_kernel_operators={})
+    set_active_integration("megatron", integration)
+
+    with pytest.raises(RuntimeError, match="installed=None"):
+        install_from_config(config)
+
+    assert get_active_integration("megatron") is integration
+    assert READBACK_ENV not in os.environ
 
 
 def test_strict_fails_closed_when_a_selected_group_has_no_supported_class() -> None:
@@ -227,7 +311,7 @@ def test_a_failed_install_restores_the_environment(tmp_path: Path, monkeypatch) 
         raise RuntimeError("no supported class was found")
 
     monkeypatch.setattr(install_module, "install_megatron_integration", exploding)
-    config = ArealConfig.from_mapping({MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path)})
+    config = _strict(tmp_path)
 
     with pytest.raises(RuntimeError, match="no supported class"):
         install_module.install_from_config(config, attention_classes=(), ffn_classes=())
@@ -237,6 +321,31 @@ def test_a_failed_install_restores_the_environment(tmp_path: Path, monkeypatch) 
     # The case variables were never set before the attempt, so they must be gone.
     for name in CASE_ENVS + (READBACK_ENV,):
         assert name not in os.environ, name
+
+
+def test_a_failed_install_does_not_leave_the_vocab_pair_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rl_engine.integrations.orchestrators.areal.install as install_module
+
+    def exploding(plan, **kwargs):  # noqa: ANN001, ANN003
+        raise RuntimeError("no supported class was found")
+
+    monkeypatch.setattr(install_module, "install_megatron_integration", exploding)
+    config = ArealConfig.from_mapping(
+        {
+            MODE_FIELD: "strict",
+            READBACK_FIELD: str(tmp_path),
+            REAL_VOCAB_FIELD: 151643,
+            CANONICAL_VOCAB_FIELD: 151936,
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="no supported class"):
+        install_from_config(config, attention_classes=(), ffn_classes=())
+
+    assert REAL_VOCAB_ENV not in os.environ
+    assert PADDED_VOCAB_ENV not in os.environ
 
 
 def test_a_successful_install_keeps_the_exported_environment(tmp_path: Path) -> None:
@@ -274,6 +383,14 @@ def test_startup_assertion_passes_when_every_selected_route_is_installed() -> No
     assert_installation_ready(config, _Ready())
 
 
+def test_startup_assertion_checks_the_configured_plan() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+    native_plan = ArealConfig.from_mapping({MODE_FIELD: "off"}).plan
+
+    with pytest.raises(RuntimeError, match="installed Megatron plan does not match"):
+        assert_installation_ready(config, _Installed(native_plan))
+
+
 def test_startup_assertion_names_the_route_that_was_not_installed() -> None:
     config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
 
@@ -298,6 +415,79 @@ def test_startup_assertion_rejects_an_enabled_run_that_installed_nothing() -> No
 
     with pytest.raises(RuntimeError, match="nothing was installed"):
         assert_installation_ready(config, None)
+
+
+def test_a_deferred_logp_hook_is_not_asserted_upfront() -> None:
+    """A host that binds the LM-head function after the build vouches for the rest only."""
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    assert_installation_ready(
+        config, _Installed(config.plan, "attention", "ffn"), expected_modules=("attention", "ffn")
+    )
+
+
+def test_the_upfront_assertion_still_names_a_route_that_was_not_installed() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    with pytest.raises(RuntimeError, match="selected route\\(s\\) not installed: attention"):
+        assert_installation_ready(
+            config, _Installed(config.plan, "ffn", "logp"), expected_modules=("attention", "ffn")
+        )
+
+
+def test_the_upfront_assertion_narrows_the_selected_routes_and_never_adds_one() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "observe", READBACK_FIELD: "/tmp/r"})
+
+    assert_installation_ready(
+        config, _Installed(config.plan), expected_modules=("attention", "ffn")
+    )
+
+
+def test_install_asserts_the_logp_hook_unless_the_caller_defers_it(monkeypatch) -> None:
+    import rl_engine.integrations.orchestrators.areal.install as install_module
+
+    seen: list[dict] = []
+
+    def installer(plan, **kwargs):  # noqa: ANN001, ANN003
+        seen.append(kwargs)
+        return _Installed(plan, "attention", "ffn")
+
+    monkeypatch.setattr(install_module, "install_megatron_integration", installer)
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+
+    with pytest.raises(RuntimeError, match="not installed: logp"):
+        install_from_config(config, attention_classes=(), ffn_classes=())
+    install_from_config(config, attention_classes=(), ffn_classes=(), assert_logp_hook=False)
+
+    # Either way the installer saw the default call: no extra keyword of its own.
+    assert seen == [
+        {"attention_classes": (), "ffn_classes": ()},
+        {"attention_classes": (), "ffn_classes": ()},
+    ]
+
+
+def test_installer_overrides_reach_the_installer_only_when_set(monkeypatch) -> None:
+    import rl_engine.integrations.orchestrators.areal.install as install_module
+
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict"})
+    seen: list[dict] = []
+
+    def recorder(_plan_or_args, **kwargs):  # noqa: ANN001, ANN003
+        seen.append(kwargs)
+        return _Installed(config.plan, "attention", "ffn", "logp")
+
+    monkeypatch.setattr(install_module, "install_megatron_integration", recorder)
+    monkeypatch.setattr(install_module, "initialize_from_environment", recorder)
+
+    install_from_config(config, attention_classes=(), ffn_classes=())
+    install_from_config(config)
+    install_from_config(config, patch_logp_output_layer=False, hook_logp_id="lm_head")
+
+    assert seen == [
+        {"attention_classes": (), "ffn_classes": ()},
+        {},
+        {"patch_logp_output_layer": False, "hook_logp_id": "lm_head"},
+    ]
 
 
 def test_a_missing_megatron_module_is_explained(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -347,6 +537,34 @@ def test_a_mode_without_strict_kernels_clears_a_stale_tree(
     assert CANONICAL_TP_ENV not in os.environ
 
 
+def test_strict_publishes_the_vocab_pair(tmp_path: Path) -> None:
+    config = ArealConfig.from_mapping(
+        {
+            MODE_FIELD: "strict",
+            READBACK_FIELD: str(tmp_path),
+            REAL_VOCAB_FIELD: 151643,
+            CANONICAL_VOCAB_FIELD: 151936,
+        }
+    )
+
+    export_runtime_environment(config)
+
+    assert os.environ[REAL_VOCAB_ENV] == "151643"
+    assert os.environ[PADDED_VOCAB_ENV] == "151936"
+
+
+def test_a_mode_without_strict_kernels_clears_a_stale_vocab_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(REAL_VOCAB_ENV, "151643")
+    monkeypatch.setenv(PADDED_VOCAB_ENV, "151936")
+
+    export_runtime_environment(_observe(tmp_path))
+
+    assert REAL_VOCAB_ENV not in os.environ
+    assert PADDED_VOCAB_ENV not in os.environ
+
+
 def test_the_rollout_channel_carries_the_same_tree(tmp_path: Path) -> None:
     config = ArealConfig.from_mapping(
         {
@@ -365,3 +583,64 @@ def test_the_rollout_channel_carries_the_same_tree(tmp_path: Path) -> None:
 
 def test_an_off_run_exports_no_tree() -> None:
     assert export_rollout_environment(ArealConfig.from_environment()) == {}
+
+
+def test_the_rollout_channel_carries_the_vocab_pair(tmp_path: Path) -> None:
+    config = ArealConfig.from_mapping(
+        {
+            MODE_FIELD: "strict",
+            READBACK_FIELD: str(tmp_path),
+            REAL_VOCAB_FIELD: 151643,
+            CANONICAL_VOCAB_FIELD: 151936,
+        }
+    )
+
+    values = export_rollout_environment(config)
+
+    assert values[REAL_VOCAB_ENV] == "151643"
+    assert values[PADDED_VOCAB_ENV] == "151936"
+
+
+def test_a_strict_run_without_a_real_vocabulary_exports_no_vocab_pair(tmp_path: Path) -> None:
+    config = ArealConfig.from_mapping(
+        {MODE_FIELD: "strict", READBACK_FIELD: str(tmp_path), CANONICAL_VOCAB_FIELD: 151936}
+    )
+
+    values = export_rollout_environment(config)
+
+    assert REAL_VOCAB_ENV not in values
+    assert PADDED_VOCAB_ENV not in values
+
+
+def test_the_rollout_channel_refuses_a_real_vocabulary_without_its_padded_one() -> None:
+    config = ArealConfig.from_mapping({MODE_FIELD: "strict", REAL_VOCAB_FIELD: 151643})
+
+    with pytest.raises(ValueError, match="needs rl_kernel_canonical_vocab_size"):
+        export_rollout_environment(config)
+
+
+@pytest.mark.parametrize("real, padded", [(10, 10), (12, 10), (8, 11)])
+def test_the_rollout_channel_refuses_a_pair_the_lm_head_cannot_shard(
+    real: int, padded: int
+) -> None:
+    """``from_mapping`` refuses such a pair first; one built by hand must not slip past."""
+    config = dataclasses.replace(
+        ArealConfig.from_mapping({MODE_FIELD: "strict"}),
+        real_vocab_size=real,
+        canonical_vocab_size=padded,
+    )
+
+    with pytest.raises(ValueError, match="must be smaller than an even"):
+        export_rollout_environment(config)
+
+
+def test_an_observe_run_carries_no_vocab_pair(tmp_path: Path) -> None:
+    """Observe patches no LM head, so even a hand-built pair exports none of itself."""
+    config = dataclasses.replace(
+        _observe(tmp_path), real_vocab_size=151643, canonical_vocab_size=151936
+    )
+
+    values = export_rollout_environment(config)
+
+    assert REAL_VOCAB_ENV not in values
+    assert PADDED_VOCAB_ENV not in values

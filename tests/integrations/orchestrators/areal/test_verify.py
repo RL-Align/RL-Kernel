@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 
 from rl_engine.integrations.orchestrators.areal import verify
 
@@ -27,7 +28,7 @@ def _payload(
     fallbacks=(),
     layout=_TREE,
 ):
-    cases = {}
+    cases: dict[str, dict[str, object]] = {}
     for module in ("attention", "ffn", "logp"):
         selected = "R/R" if module in modules else "P/P"
         key = f"{target}_implementation"
@@ -242,3 +243,43 @@ def test_a_native_verdict_does_not_judge_the_layout(tmp_path: Path) -> None:
     _write(tmp_path, "vllm-rollout-1.json", _payload(target="rollout", layout=None))
 
     assert verify.check_directory(tmp_path, require_strict=False).ok is True
+
+
+def test_expected_routes_are_required_in_every_readback(tmp_path: Path) -> None:
+    _both_sides(tmp_path)
+    _write(tmp_path, "vllm-rollout-2.json", _payload(target="rollout", modules=("logp",)))
+
+    assert verify.check_directory(tmp_path).ok
+    verdict = verify.check_directory(tmp_path, expected_routes=iter(("attention", "ffn", "logp")))
+
+    assert not verdict.ok
+    assert verdict.failures() == [
+        "vllm-rollout-2.json (rollout): plan is missing expected RL-Kernel routes: attention, ffn"
+    ]
+
+
+_LAYOUT = {**_TREE, "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE": "151936"}
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        None,
+        _TREE,
+        {**_LAYOUT, "RL_KERNEL_STRICT_CANONICAL_TP": "2"},
+        {**_LAYOUT, "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE": "151938"},
+    ],
+)
+def test_expected_layout_is_required_even_if_both_sides_record_the_same_value(
+    tmp_path: Path, layout
+) -> None:
+    _both_sides(tmp_path, layout=layout)
+
+    verdict = verify.check_directory(tmp_path, expected_layout=_LAYOUT)
+
+    assert not verdict.ok
+    assert len(verdict.failures()) == 2
+    assert all(
+        "canonical layout" in problem and "does not match expected" in problem
+        for problem in verdict.failures()
+    )

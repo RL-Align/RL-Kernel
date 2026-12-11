@@ -12,6 +12,7 @@ from the stock command.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 
 import pytest
 
@@ -32,7 +33,7 @@ WATCHED = (
 
 
 @pytest.fixture(autouse=True)
-def clean_state() -> None:
+def clean_state() -> Iterator[None]:
     import os
 
     saved = {name: os.environ.pop(name, None) for name in WATCHED}
@@ -88,13 +89,14 @@ def test_split_config_argument_rejects_repeats() -> None:
 
 def test_main_installs_before_serving_and_preserves_areal_arguments(tmp_path) -> None:
     config = _write_config(tmp_path, {MODE_FIELD: "observe", READBACK_FIELD: str(tmp_path)})
-    served: dict[str, object] = {}
+    served_argv: list[str] = []
+    served: dict[str, str | None] = {}
 
     def runner() -> None:
         import os
         import sys
 
-        served["argv"] = list(sys.argv)
+        served_argv.extend(sys.argv)
         served["mode"] = os.getenv("RL_KERNEL_MODE")
         served["provider_strict"] = os.getenv(PROVIDER_STRICT_ENV)
 
@@ -103,7 +105,7 @@ def test_main_installs_before_serving_and_preserves_areal_arguments(tmp_path) ->
         runner=runner,
     )
 
-    assert served["argv"][1:] == ["--role", "actor", "--worker-index", "0"]
+    assert served_argv[1:] == ["--role", "actor", "--worker-index", "0"]
     assert served["mode"] == "off"
     assert served["provider_strict"] == "0"
 
@@ -140,7 +142,7 @@ def test_main_forwards_the_strict_configuration(tmp_path, monkeypatch) -> None:
     assert os.environ[PROVIDER_STRICT_ENV] == "1"
 
 
-def test_main_without_a_config_warns_and_serves_stock(tmp_path, caplog) -> None:
+def test_main_without_a_config_warns_and_serves_stock(caplog) -> None:
     served: list[str] = []
 
     def runner() -> None:

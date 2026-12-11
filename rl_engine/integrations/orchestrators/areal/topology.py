@@ -116,26 +116,54 @@ def _continuous_dims(dimensions: str) -> bool:
     return index == len(dimensions)
 
 
-def resolve_backend(document: Mapping[str, Any], value: Any) -> Any:
-    """Resolve ``${role.backend}`` indirections before their TP is read.
+def resolve_reference(document: Mapping[str, Any], value: Any) -> Any:
+    """Follow ``${a.b.c}`` references to the value they name in ``document``.
 
     AReaL resolves these references when it loads the file; the wrapper sees the
-    raw document, where ``ref.backend: ${actor.backend}`` is a string.
+    raw document, where ``ref.backend: ${actor.backend}`` is still a string and
+    one reference may name another.  A value that is not a reference comes back
+    unchanged; a reference that leaves the document, or comes back to itself,
+    is refused rather than guessed at.
     """
-    if not isinstance(value, str):
-        return value
-    match = _REFERENCE.match(value.strip())
-    if match is None:
-        return value
-    node: Any = document
-    for part in match.group(1).split("."):
-        if not isinstance(node, Mapping) or part not in node:
-            raise ParallelismError(
-                f"reference {value!r} does not resolve in this configuration, "
-                "so the TP it names cannot be read"
-            )
-        node = node[part]
-    return node
+    _, resolved = resolve_reference_chain(document, value)
+    return resolved
+
+
+def resolve_reference_chain(
+    document: Mapping[str, Any], value: Any, *, allow_unresolved: bool = False
+) -> tuple[list[str], Any]:
+    """Return the reference paths and their value, or the last unresolved reference."""
+    chain: list[str] = []
+    while isinstance(value, str):
+        match = _REFERENCE.match(value.strip())
+        if match is None:
+            break
+        path = match.group(1)
+        if path in chain:
+            if allow_unresolved:
+                return chain, value
+            trail = _describe_references([*chain, path])
+            raise ParallelismError(f"reference {trail} is circular, so it names no value")
+        chain.append(path)
+        node: Any = document
+        for part in path.split("."):
+            if not isinstance(node, Mapping) or part not in node:
+                if allow_unresolved:
+                    return chain, value
+                trail = _describe_references(chain)
+                raise ParallelismError(f"reference {trail} does not resolve in this configuration")
+            node = node[part]
+        value = node
+    return chain, value
+
+
+def _describe_references(chain: Iterable[str]) -> str:
+    return " -> ".join(f"${{{step}}}" for step in chain)
+
+
+def resolve_backend(document: Mapping[str, Any], value: Any) -> Any:
+    """Resolve ``${role.backend}`` indirections before their TP is read."""
+    return resolve_reference(document, value)
 
 
 def training_topologies(document: Mapping[str, Any], roles: Iterable[str]) -> list[Topology]:
@@ -266,5 +294,7 @@ __all__ = [
     "canonical_tp",
     "parse_backend",
     "resolve_backend",
+    "resolve_reference",
+    "resolve_reference_chain",
     "training_topologies",
 ]
