@@ -36,13 +36,14 @@
   },
   "commands": [
     "python -m pytest tests/models/qwen3_8/test_arch_fingerprint.py -q",
-    "python -m rl_engine.models.qwen3_8.arch_fingerprint --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json --index /tmp/qwen38_meta_check/model.safetensors.index.json --json"
+    "python -m rl_engine.models.qwen3_8.arch_fingerprint --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json --index /root/qwen38_checkpoint/model.safetensors.index.json --json"
   ],
   "environment": {
     "python": "3.12",
-    "torch": "2.13.0+cpu",
+    "torch": "2.12.0+cu130",
     "gpu_required": false,
-    "network_required": false
+    "network_required": false,
+    "host": "remote Linux x86_64; index/keyset check on CPU"
   },
   "fail_closed": [
     "Qwen3-Next",
@@ -58,7 +59,8 @@
   ],
   "limitations": [
     "The fingerprint records vision and MTP keys but both remain Phase B; Phase A does not load or execute them.",
-    "The keyset hash binds the exact 1,199 tensor names observed in the pinned safetensors headers; tensor shapes are pinned as templates for the WS1 rows.",
-    "keyset_sha256() defines the canonical serialization (sorted names, newline-joined, trailing newline), and verify_index() checks it against the real index."
+    "The keyset hash binds the exact 1,199 tensor names in the real index from the full downloaded checkpoint; tensor shapes are pinned as templates for the WS1 rows.",
+    "keyset_sha256() defines the canonical serialization (sorted names, newline-joined, trailing newline), and verify_index() checks it against the real index.",
+    "The remote host has no pytest module; the local CPU suite passed (37 passed, 1 skipped with the real index) and the CLI evidence above was produced remotely."
   ]
 }

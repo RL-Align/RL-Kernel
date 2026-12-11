@@ -12,7 +12,7 @@
     "index_files": 1,
     "files_verified": 11,
     "shards_present": 18,
-    "shards_hashed": 0,
+    "shards_hashed": 18,
     "tensors": 1199,
     "total_size_bytes": 55562855904
   },
@@ -24,17 +24,18 @@
   },
   "commands": [
     "python -m pytest tests/models/qwen3_8/test_checkpoint_identity.py -q",
-    "python -m rl_engine.models.qwen3_8.checkpoint_identity --checkpoint-dir /tmp/qwen38_meta_check --verify-shards none --json"
+    "python -m rl_engine.models.qwen3_8.checkpoint_identity --checkpoint-dir /root/qwen38_checkpoint --verify-shards all --json"
   ],
   "environment": {
     "python": "3.12",
-    "torch": "2.13.0+cpu",
+    "torch": "2.12.0+cu130",
     "gpu_required": false,
-    "network_required": false
+    "network_required": false,
+    "host": "remote Linux x86_64; SHA-256 computed on CPU"
   },
   "limitations": [
-    "The committed manifest binds all 18 shard SHA-256 digests from the HuggingFace LFS tree at the pinned revision; this run verified the 10 non-weight artifacts, the safetensors index, and every shard's presence and size, and did not stream the 55.6 GB of weights.",
-    "Streaming SHA-256 verification is available with --verify-shards all on a machine that holds the checkpoint.",
+    "All 18 shards (55,562,855,904 bytes) were downloaded from HuggingFace at the pinned revision and streamed through SHA-256; all 18 matched.",
+    "The remote host has no pytest module; the local CPU suite passed (30 passed, 1 skipped) and the CLI evidence above was produced remotely.",
     "Shard presence and size are always checked, including with --verify-shards none; that flag only skips the streaming hash pass."
   ]
 }
