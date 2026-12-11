@@ -74,7 +74,8 @@ def apply_epilogue(
     if not isinstance(acc, torch.Tensor):
         raise MXFP4ContractError("acc must be a tensor")
     ext = _require_sm90(acc.device)
-    if _is_capturing(acc.device) and (
+    capturing = _is_capturing(acc.device)
+    if capturing and (
         requant
         or isinstance(row_scale, torch.Tensor)
         or isinstance(col_scale, torch.Tensor)
@@ -92,12 +93,13 @@ def apply_epilogue(
         requant,
         out_nonfinite_flag,
         allow_dynamic_routing_in_graph,
+        capturing=capturing,
     )
     result = ext.k31_mxfp4_epilogue(
-        acc.contiguous(),
+        acc.resolve_neg().contiguous(),
         rows,
         cols,
-        delta.contiguous() if delta is not None else None,
+        delta.resolve_neg().contiguous() if delta is not None else None,
         lora32,
         routing,
         out32,

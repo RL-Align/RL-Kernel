@@ -98,6 +98,11 @@ class K31MXFP4WeightContract:
             _require_fields(
                 quantization, {**expected_weights, "weight_type": "float", "targets": ("Linear",)}
             )
+            if (
+                _field(quantization, "actorder") is not None
+                or _field(quantization, "block_structure") is not None
+            ):
+                raise MXFP4ContractError("actorder and block_structure must be None")
         else:
             groups = _field(quantization, "config_groups")
             if not isinstance(groups, Mapping) or groups.keys() != {"group_0"}:
@@ -114,7 +119,14 @@ class K31MXFP4WeightContract:
             )
             _require_fields(
                 _field(group, "weights"),
-                {**expected_weights, "type": "float", "strategy": "group", "zp_dtype": None},
+                {
+                    **expected_weights,
+                    "type": "float",
+                    "strategy": "group",
+                    "actorder": None,
+                    "block_structure": None,
+                    "zp_dtype": None,
+                },
             )
 
     @classmethod
@@ -156,26 +168,34 @@ class K31MXFP4WeightContract:
         n, k = self.logical_shape(projection)
         return (n, k // 2), (n, k // MX_BLOCK)
 
-    def checkpoint_projection(self, key: str) -> str:
-        """Accept only a quantized, routed expert module or packed/scale key."""
+    def parse_checkpoint_key(self, key: str) -> tuple[int, int, str]:
+        """Parse and validate a routed MXFP4 expert module or packed/scale key."""
         match = _CHECKPOINT_KEY.fullmatch(key)
         if match is None:
             raise MXFP4ContractError(f"not a routed MXFP4 expert key: {key!r}")
-        layer, expert, projection = match.groups()
-        if not self.first_k_dense_replace <= int(layer) < self.num_hidden_layers or not (
-            0 <= int(expert) < self.num_experts
+        layer_str, expert_str, projection = match.groups()
+        layer, expert = int(layer_str), int(expert_str)
+        if not self.first_k_dense_replace <= layer < self.num_hidden_layers or not (
+            0 <= expert < self.num_experts
         ):
             raise MXFP4ContractError(f"routed expert key out of range: {key!r}")
-        return projection
+        return layer, expert, projection
+
+    def checkpoint_projection(self, key: str) -> str:
+        """Accept only a quantized, routed expert module or packed/scale key."""
+        return self.parse_checkpoint_key(key)[2]
+
+    def parse_fixture_key(self, key: str) -> tuple[int, str]:
+        match = _FIXTURE_KEY.fullmatch(key)
+        if match is None:
+            raise MXFP4ContractError(f"not a routed MXFP4 fixture key: {key!r}")
+        layer = int(match[1])
+        if not self.first_k_dense_replace <= layer < self.num_hidden_layers:
+            raise MXFP4ContractError(f"not a routed MXFP4 fixture key: {key!r}")
+        return layer, match[2]
 
     def fixture_projection(self, key: str) -> str:
-        match = _FIXTURE_KEY.fullmatch(key)
-        if (
-            match is None
-            or not self.first_k_dense_replace <= int(match[1]) < self.num_hidden_layers
-        ):
-            raise MXFP4ContractError(f"not a routed MXFP4 fixture key: {key!r}")
-        return match[2]
+        return self.parse_fixture_key(key)[1]
 
 
 def _check_weight_metadata(packed: torch.Tensor, scales: torch.Tensor) -> None:
@@ -282,7 +302,7 @@ class ValidatedFiniteScale:
 
     def __init__(self, scale: torch.Tensor) -> None:
         _check_scale_vector(scale, torch.float32)
-        owned = scale.clone().contiguous().detach()
+        owned = scale.resolve_neg().clone().contiguous().detach()
         _check_finite_values(owned, "out_scale_vec")
         object.__setattr__(self, "_tensor", owned)
         object.__setattr__(self, "fingerprint", _fingerprint(owned))
@@ -345,7 +365,7 @@ def _epilogue_vector(
     if not isinstance(tensor, torch.Tensor):
         raise MXFP4ContractError(f"{name} requires a tensor or {handle_type.__name__}")
     _check_dtype_shape(tensor, dtype, (length,), acc.device, name)
-    tensor = tensor.contiguous()
+    tensor = tensor.resolve_neg().contiguous()
     if not validated and not dynamic:
         if dtype == torch.uint8:
             _check_e8m0_values(tensor)
@@ -377,6 +397,8 @@ def _prepare_epilogue(
     requant: bool,
     out_nonfinite_flag: torch.Tensor | None = None,
     allow_dynamic_routing_in_graph: bool = False,
+    *,
+    capturing: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, float, float]:
     if not isinstance(acc, torch.Tensor) or acc.ndim != 2 or acc.shape[1] < 1:
         raise MXFP4ContractError("acc must be [M, N] with N > 0")
@@ -409,6 +431,6 @@ def _prepare_epilogue(
         m,
         torch.float32,
         "out_scale_vec",
-        dynamic=allow_dynamic_routing_in_graph and not requant,
+        dynamic=capturing and allow_dynamic_routing_in_graph and not requant,
     )
     return rows, cols, routing, lora32, out32

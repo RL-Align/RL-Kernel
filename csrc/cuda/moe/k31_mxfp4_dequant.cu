@@ -99,6 +99,7 @@ int grid_size(int64_t work, int work_per_block) {
 void check_tensor(const at::Tensor& t, at::Device device, const char* name) {
   TORCH_CHECK(t.is_cuda() && t.device() == device, name, " must be on ", device, " (CUDA)");
   TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
+  TORCH_CHECK(!t.is_neg(), name, " must not have an unresolved negative view bit");
 }
 
 void check_hopper() {

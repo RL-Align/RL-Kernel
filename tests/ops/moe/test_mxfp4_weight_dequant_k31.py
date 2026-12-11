@@ -172,6 +172,8 @@ def _config() -> dict:
                         "scale_dtype": "torch.uint8",
                         "dynamic": False,
                         "strategy": "group",
+                        "actorder": None,
+                        "block_structure": None,
                         "zp_dtype": None,
                     },
                 }
@@ -223,6 +225,8 @@ def test_checkpoint_contract_raw_and_normalized_configs() -> None:
         (("config_groups", "group_0", "weights", "dynamic"), True),
         (("config_groups", "group_0", "weights", "symmetric"), False),
         (("config_groups", "group_0", "weights", "strategy"), "tensor"),
+        (("config_groups", "group_0", "weights", "actorder"), "group"),
+        (("config_groups", "group_0", "weights", "block_structure"), [32]),
         (("config_groups", "group_0", "weights", "zp_dtype"), "torch.uint8"),
     ],
 )
@@ -234,6 +238,23 @@ def test_rejects_unpinned_quant_config(path: tuple[str, ...], bad: object) -> No
     target[path[-1]] = bad
     with pytest.raises(MXFP4ContractError, match=path[-1]):
         K31MXFP4WeightContract.from_text_config(text)
+    if path[-1] == "actorder":
+        normalized = SimpleNamespace(
+            quant_method="compressed-tensors",
+            format="mxfp4-pack-quantized",
+            quantization_status="compressed",
+            ignore=tuple(text["quantization_config"]["ignore"]),
+            targets=("Linear",),
+            num_bits=4,
+            symmetric=True,
+            group_size=32,
+            scale_dtype="torch.uint8",
+            dynamic=False,
+            weight_type="float",
+            actorder="group",
+        )
+        with pytest.raises(MXFP4ContractError, match="actorder"):
+            K31MXFP4WeightContract.validate_quantization_metadata(normalized, normalized=True)
 
 
 @pytest.mark.parametrize(
@@ -488,6 +509,21 @@ def test_graph_dynamic_routing_sticky_flag(dtype: torch.dtype) -> None:
         mxfp4_apply_epilogue(acc, out_scale_vec=routing, allow_dynamic_routing_in_graph=True)
     with pytest.raises(MXFP4ContractError, match="requires"):
         mxfp4_apply_epilogue(acc, out_nonfinite_flag=flag, allow_dynamic_routing_in_graph=True)
+    # Eager mode must still enforce finite out_scale_vec even with opt-in flag.
+    bad_routing = torch.tensor([1.0, math.inf], device="cuda")
+    with pytest.raises(MXFP4ContractError, match="non-finite"):
+        mxfp4_apply_epilogue(
+            acc,
+            out_scale_vec=bad_routing,
+            out_nonfinite_flag=flag,
+            allow_dynamic_routing_in_graph=True,
+        )
+    # Finite eager warmup with opt-in flag succeeds before graph capture.
+    warmup = mxfp4_apply_epilogue(
+        acc, out_scale_vec=routing, out_nonfinite_flag=flag, allow_dynamic_routing_in_graph=True
+    )
+    assert isinstance(warmup, torch.Tensor)
+    _assert_bits(warmup, torch.ones((2, 32), dtype=torch.bfloat16))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         result = mxfp4_apply_epilogue(
@@ -694,6 +730,105 @@ def test_stack_checkpoint_w13_preserves_row_order_and_digest() -> None:
     assert stack_k31_expert_mxfp4_weights(experts).fingerprint == _bits_digest(
         w13.codes, w13.scales
     )
+    assert stack_k31_expert_mxfp4_weights(experts, layer=1).fingerprint == _bits_digest(
+        w13.codes, w13.scales
+    )
+
+
+def _expert_record(
+    schema: K31MXFP4WeightContract,
+    *,
+    layer: int | None,
+    expert: int | None,
+    byte: int,
+    scale: int,
+) -> dict[str, torch.Tensor]:
+    prefix = (
+        f"language_model.model.layers.{layer}.block_sparse_moe.experts.{expert}."
+        if layer is not None and expert is not None
+        else ""
+    )
+    packed_shape, scale_shape = schema.packed_shapes("w1")
+    return {
+        f"{prefix}w1.weight_packed": torch.full(packed_shape, byte, dtype=torch.uint8),
+        f"{prefix}w1.weight_scale": torch.full(scale_shape, scale, dtype=torch.uint8),
+    }
+
+
+def test_loader_rejects_wrong_layer_mixed_layers_duplicates_and_group_index() -> None:
+    schema = K31MXFP4WeightContract()
+    l1_e0 = _expert_record(schema, layer=1, expert=0, byte=0x22, scale=127)
+    l2_e0 = _expert_record(schema, layer=2, expert=0, byte=0x44, scale=127)
+    l2_e1 = _expert_record(schema, layer=2, expert=1, byte=0x44, scale=127)
+    rel = _expert_record(schema, layer=None, expert=None, byte=0x22, scale=127)
+
+    with pytest.raises(MXFP4ContractError, match="expected layer 1"):
+        stack_k31_expert_mxfp4_weights([l2_e0], projection="w1", layer=1)
+    with pytest.raises(MXFP4ContractError, match="expected layer 1"):
+        stack_k31_expert_mxfp4_weights(l2_e0, projection="w1", layer=1)
+    with pytest.raises(MXFP4ContractError, match="mix experts from layers"):
+        stack_k31_expert_mxfp4_weights([l1_e0, l2_e1], projection="w1")
+    with pytest.raises(MXFP4ContractError, match="duplicate routed expert id 0"):
+        stack_k31_expert_mxfp4_weights([l1_e0, l1_e0], projection="w1", layer=1)
+    with pytest.raises(MXFP4ContractError, match="mix qualified and relative"):
+        stack_k31_expert_mxfp4_weights([l1_e0, rel], projection="w1")
+    with pytest.raises(MXFP4ContractError, match="out of range"):
+        stack_k31_expert_mxfp4_weights([rel], projection="w1", layer=0)
+
+    # Checkpoint entry with actorder group-index tensor is rejected.
+    with_g_idx = dict(l1_e0)
+    with_g_idx["language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_g_idx"] = (
+        torch.arange(3584, dtype=torch.int32) // 32
+    )
+    with pytest.raises(MXFP4ContractError, match="group-index"):
+        stack_k31_expert_mxfp4_weights([with_g_idx], projection="w1", layer=1)
+
+    # Item 07 bundle key vs entry name layer mismatch is rejected.
+    bundle = _item07_bundle("cpu")
+    entry = bundle.tensors["layers.1.block_sparse_moe.experts.w1"]
+    mismatched_entry = SimpleNamespace(
+        name="layers.2.block_sparse_moe.experts.w1",
+        full_shape=entry.full_shape,
+        materialized_shape=entry.materialized_shape,
+        dtype=entry.dtype,
+        tensor=entry.tensor,
+        scales=entry.scales,
+    )
+    bad_bundle = SimpleNamespace(tensors={"layers.1.block_sparse_moe.experts.w1": mismatched_entry})
+    with pytest.raises(MXFP4ContractError, match="expected layer 1"):
+        stack_k31_expert_mxfp4_weights(bad_bundle, projection="w1", layer=1)
+    with pytest.raises(MXFP4ContractError, match="expected layer 1"):
+        stack_k31_expert_mxfp4_weights(mismatched_entry, projection="w1", layer=1)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_epilogue_resolves_negative_bit_views(device: str) -> None:
+    epilogue = mxfp4_apply_epilogue if device == "cuda" else ref.mxfp4_epilogue
+    neg_three = torch.ops.aten._neg_view(torch.full((1, 4), 3.0, device=device))
+    assert neg_three.is_contiguous() and neg_three.is_neg()
+
+    out_acc = epilogue(neg_three)
+    assert isinstance(out_acc, torch.Tensor)
+    _assert_bits(out_acc, torch.full((1, 4), -3.0, dtype=torch.bfloat16))
+
+    out_delta = epilogue(torch.ones((1, 4), device=device), delta=neg_three)
+    assert isinstance(out_delta, torch.Tensor)
+    _assert_bits(out_delta, torch.full((1, 4), -2.0, dtype=torch.bfloat16))
+
+    neg_route = torch.ops.aten._neg_view(torch.full((1,), 2.0, device=device))
+    assert neg_route.is_contiguous() and neg_route.is_neg()
+    out_route = epilogue(torch.full((1, 4), 3.0, device=device), out_scale_vec=neg_route)
+    assert isinstance(out_route, torch.Tensor)
+    _assert_bits(out_route, torch.full((1, 4), -6.0, dtype=torch.bfloat16))
+
+    validated_route = validate_finite_scale(neg_route)
+    out_validated = epilogue(torch.full((1, 4), 3.0, device=device), out_scale_vec=validated_route)
+    assert isinstance(out_validated, torch.Tensor)
+    _assert_bits(out_validated, torch.full((1, 4), -6.0, dtype=torch.bfloat16))
+
+    if device == "cuda":
+        with pytest.raises(RuntimeError, match="negative view"):
+            _C.k31_mxfp4_epilogue(neg_three, None, None, None, 1.0, None, 1.0, False, None)
 
 
 @pytest.mark.parametrize("device", _DEVICES)

@@ -157,9 +157,30 @@ def unpack_mxfp4_weight(weight: MXTensor) -> tuple[torch.Tensor, torch.Tensor]:
     return unpack_nibbles(weight.codes), weight.scales
 
 
+def _reject_group_index_keys(entry: Mapping[str, object]) -> None:
+    for key in entry:
+        if isinstance(key, str) and (
+            key.endswith(".weight_g_idx")
+            or key.endswith(".g_idx")
+            or key in ("weight_g_idx", "g_idx")
+        ):
+            raise MXFP4ContractError(
+                f"actorder / group-index remapping key {key!r} is not supported"
+            )
+
+
+def _validate_requested_layer(layer: int | None, schema: K31MXFP4WeightContract) -> None:
+    if layer is not None and (
+        type(layer) is not int
+        or not schema.first_k_dense_replace <= layer < schema.num_hidden_layers
+    ):
+        raise MXFP4ContractError(f"requested routed MoE layer out of range: {layer!r}")
+
+
 def _projection_pair(
     entry: Mapping[str, torch.Tensor], projection: str, schema: K31MXFP4WeightContract
-) -> tuple[str, torch.Tensor, torch.Tensor]:
+) -> tuple[str, int | None, int | None, torch.Tensor, torch.Tensor]:
+    _reject_group_index_keys(entry)
     suffix = f".{projection}.weight_packed"
     matches = [
         key[: -len(suffix)] for key in entry if isinstance(key, str) and key.endswith(suffix)
@@ -170,8 +191,10 @@ def _projection_pair(
         raise MXFP4ContractError(f"expected exactly one packed {projection} weight")
     prefix = f"{matches[0]}." if matches[0] else ""
     packed_key = f"{prefix}{projection}.weight_packed"
+    entry_layer: int | None = None
+    entry_expert: int | None = None
     if prefix:
-        schema.checkpoint_projection(packed_key)
+        entry_layer, entry_expert, _ = schema.parse_checkpoint_key(packed_key)
     scale_key = f"{prefix}{projection}.weight_scale"
     if scale_key not in entry or f"{prefix}{projection}.weight" in entry:
         raise MXFP4ContractError(f"{projection} requires weight_packed and weight_scale")
@@ -180,21 +203,48 @@ def _projection_pair(
     packed_shape, scale_shape = schema.packed_shapes(projection)
     if packed.shape != packed_shape or scales.shape != scale_shape:
         raise MXFP4ContractError(f"{projection} requires {packed_shape} and {scale_shape}")
-    return prefix, packed, scales
+    return prefix, entry_layer, entry_expert, packed, scales
 
 
 def _stack_checkpoint(
-    experts: Sequence[Mapping[str, torch.Tensor]], projection: str, schema: K31MXFP4WeightContract
+    experts: Sequence[Mapping[str, torch.Tensor]],
+    projection: str,
+    schema: K31MXFP4WeightContract,
+    layer: int | None,
 ) -> MXTensor:
     if not 1 <= len(experts) <= schema.num_experts:
         raise MXFP4ContractError("expected a nonempty local subset of routed experts")
     projections = ("w1", "w3") if projection == "w13" else (projection,)
     pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    seen_layer: int | None = None
+    seen_experts: set[int] = set()
+    saw_qualified = False
+    saw_relative = False
     for entry in experts:
         expert_pairs = [_projection_pair(entry, p, schema) for p in projections]
-        if len({prefix for prefix, _, _ in expert_pairs}) != 1:
+        if len({prefix for prefix, _, _, _, _ in expert_pairs}) != 1:
             raise MXFP4ContractError("fused w1/w3 must belong to the same checkpoint expert")
-        pairs.extend((packed, scales) for _, packed, scales in expert_pairs)
+        _, entry_layer, entry_expert, _, _ = expert_pairs[0]
+        if entry_layer is not None and entry_expert is not None:
+            saw_qualified = True
+            if layer is not None and entry_layer != layer:
+                raise MXFP4ContractError(
+                    f"checkpoint expert belongs to layer {entry_layer}, expected layer {layer}"
+                )
+            if seen_layer is None:
+                seen_layer = entry_layer
+            elif entry_layer != seen_layer:
+                raise MXFP4ContractError(
+                    f"cannot mix experts from layers {seen_layer} and {entry_layer}"
+                )
+            if entry_expert in seen_experts:
+                raise MXFP4ContractError(f"duplicate routed expert id {entry_expert}")
+            seen_experts.add(entry_expert)
+        else:
+            saw_relative = True
+        if saw_qualified and saw_relative:
+            raise MXFP4ContractError("cannot mix qualified and relative checkpoint expert keys")
+        pairs.extend((packed, scales) for _, _, _, packed, scales in expert_pairs)
     if any(packed.device != pairs[0][0].device for packed, _ in pairs):
         raise MXFP4ContractError("all experts must be on the same device")
     packed_shape, scale_shape = schema.packed_shapes(projection)
@@ -203,18 +253,31 @@ def _stack_checkpoint(
     return _mx_weight(codes, scales)
 
 
-def _fixture_weight(source: object, projection: str, schema: K31MXFP4WeightContract) -> MXTensor:
+def _fixture_weight(
+    source: object,
+    projection: str,
+    schema: K31MXFP4WeightContract,
+    expected_layer: int | None = None,
+) -> MXTensor:
+    if _field(source, "weight_g_idx") is not None or _field(source, "g_idx") is not None:
+        raise MXFP4ContractError("actorder / group-index remapping is not supported in fixtures")
     name = _field(source, "name")
     packed = _field(source, "tensor")
     scales = _field(source, "scales")
     if (
         not isinstance(name, str)
-        or schema.fixture_projection(name) != projection
         or _field(source, "dtype") != "mxfp4"
         or not isinstance(packed, torch.Tensor)
         or not isinstance(scales, torch.Tensor)
     ):
         raise MXFP4ContractError(f"expected an Item 07 MXFP4 {projection} entry")
+    entry_layer, entry_projection = schema.parse_fixture_key(name)
+    if entry_projection != projection:
+        raise MXFP4ContractError(f"expected an Item 07 MXFP4 {projection} entry")
+    if expected_layer is not None and entry_layer != expected_layer:
+        raise MXFP4ContractError(
+            f"fixture entry layer {entry_layer} does not match expected layer {expected_layer}"
+        )
     weight = _mx_weight(packed, scales)
     n, k = schema.logical_shape(projection)
     if (
@@ -235,10 +298,11 @@ def _checkpoint_or_fixture(
     layer: int | None,
 ) -> MXTensor:
     schema.logical_shape(projection)
+    _validate_requested_layer(layer, schema)
     if isinstance(source, Sequence):
         if not all(isinstance(expert, Mapping) for expert in source):
             raise MXFP4ContractError("each expert must map checkpoint keys to tensors")
-        return _stack_checkpoint(source, projection, schema)
+        return _stack_checkpoint(source, projection, schema, layer)
     entries = _field(source, "tensors")
     if isinstance(entries, Mapping):
         if layer is None:
@@ -249,7 +313,7 @@ def _checkpoint_or_fixture(
             key = f"layers.{layer}.block_sparse_moe.experts.{p}"
             if key not in entries:
                 raise MXFP4ContractError(f"fixture bundle is missing {key}")
-            weights.append(_fixture_weight(entries[key], p, schema))
+            weights.append(_fixture_weight(entries[key], p, schema, expected_layer=layer))
         if len(weights) == 1:
             return weights[0]
         w1, w3 = weights
@@ -260,8 +324,8 @@ def _checkpoint_or_fixture(
             torch.cat((w1.scales, w3.scales), dim=1),
         )
     if isinstance(source, Mapping) and "tensor" not in source:
-        return _stack_checkpoint([source], projection, schema)
-    return _fixture_weight(source, projection, schema)
+        return _stack_checkpoint([source], projection, schema, layer)
+    return _fixture_weight(source, projection, schema, expected_layer=layer)
 
 
 def stack_expert_w1_w3_mxfp4(
