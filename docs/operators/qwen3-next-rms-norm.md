@@ -171,7 +171,7 @@ python tools/validation/models/qwen3_next_norm_reuse_check.py --op qwen3_next_rm
 ```
 
 
-The gate scripts support this op on this branch. Run unchanged on a B200 from a clean tree at `339bc3ff`, with the CUDA candidate swapped for each implementation ([`qwen3_next_rms_norm_gates.json`](https://github.com/fusheng-ji/RL-Kernel/blob/692c4082f9fe6ca0f0dba37d277a4422dd689ba2/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/qwen3_next_rms_norm_gates.json), `tools/validation/models/qwen3_next_norm_reuse_check.py --op qwen3_next_rms_norm --checks gates`):
+The gate scripts support this op on this branch. Run unchanged on a B200 from a clean tree at `339bc3ff`, with the CUDA candidate swapped for each implementation ([`qwen3_next_rms_norm_gates.json`](https://github.com/fusheng-ji/RL-Kernel/blob/c44f3f113ed22a549269f7160a0c863b3df6ba7a/pr468/docs/usage/evidence/qwen3-next-norm-reuse-b200/qwen3_next_rms_norm_gates.json), `tools/validation/models/qwen3_next_norm_reuse_check.py --op qwen3_next_rms_norm --checks gates`):
 
 | Implementation swapped into the CUDA candidate | C3 forward | C4 gradient (incl. singleton-aggregate) |
 |---|---|---|
