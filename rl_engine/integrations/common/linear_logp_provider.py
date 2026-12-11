@@ -74,6 +74,29 @@ def _metadata(request: Any) -> Mapping[str, Any]:
     return value
 
 
+def _token_layout(request: Any) -> Any:
+    layout = getattr(request, "token_layout", None)
+    if layout is None:
+        raise LinearLogpProviderUnavailable(
+            "request.token_layout must describe local token ownership"
+        )
+    return layout
+
+
+def _cp_coordinates(layout: Any) -> tuple[int, int]:
+    cp_world_size = _as_positive_int(getattr(layout, "world_size", None), "token_layout.world_size")
+    cp_rank = getattr(layout, "rank", None)
+    if (
+        isinstance(cp_rank, bool)
+        or not isinstance(cp_rank, int)
+        or not 0 <= cp_rank < cp_world_size
+    ):
+        raise LinearLogpProviderUnavailable(
+            f"token_layout.rank={cp_rank!r} is invalid for CP={cp_world_size}"
+        )
+    return cp_rank, cp_world_size
+
+
 def _request_tensor(request: Any, name: str) -> torch.Tensor:
     value = getattr(request, name, None)
     if not isinstance(value, torch.Tensor):
@@ -158,17 +181,8 @@ def _contract_for_request(request: Any) -> tuple[LogprobContract, int]:
     if targets.device != logits.device:
         raise LinearLogpProviderUnavailable("target_ids must share the local logits device")
 
-    layout = getattr(request, "token_layout", None)
-    cp_world_size = _as_positive_int(getattr(layout, "world_size", None), "token_layout.world_size")
-    cp_rank = getattr(layout, "rank", None)
-    if (
-        isinstance(cp_rank, bool)
-        or not isinstance(cp_rank, int)
-        or not 0 <= cp_rank < cp_world_size
-    ):
-        raise LinearLogpProviderUnavailable(
-            f"token_layout.rank={cp_rank!r} is invalid for CP={cp_world_size}"
-        )
+    layout = _token_layout(request)
+    cp_rank, cp_world_size = _cp_coordinates(layout)
     if getattr(layout, "layout", None) not in (
         {"single"} if cp_world_size == 1 else {"zigzag", "allgather"}
     ):
@@ -461,20 +475,26 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             "lm_head_result_reused": reuse_local_logits,
             "entropy": entropy_provenance,
         }
+        metadata = _metadata(request)
+        cp_rank, cp_world_size = _cp_coordinates(_token_layout(request))
+        tp_world_size = metadata.get("tp_world_size")
+        tp_rank = metadata.get("tp_rank")
+        resolved_tp_world_size = 1 if tp_world_size is None else int(tp_world_size)
+        resolved_tp_rank = 0 if tp_rank is None else int(tp_rank)
         provenance["request"] = {
             "hidden_shape": list(hidden.shape),
             "hidden_dtype": str(hidden.dtype).replace("torch.", ""),
             "target_shape": list(request.target_ids.shape),
-            "tp_world_size": int(getattr(request, "metadata", {}).get("tp_world_size", 1)),
-            "tp_rank": int(getattr(request, "metadata", {}).get("tp_rank", 0)),
-            "cp_world_size": int(getattr(request, "token_layout").world_size),
-            "cp_rank": int(getattr(request, "token_layout").rank),
+            "tp_world_size": resolved_tp_world_size,
+            "tp_rank": resolved_tp_rank,
+            "cp_world_size": cp_world_size,
+            "cp_rank": cp_rank,
         }
         backend_id = str(provenance.get("actual_backend", linear_logp.backend_id))
         contract_id = (
             "linear_logp:"
-            f"tp={getattr(request, 'metadata', {}).get('tp_world_size', 1)}:"
-            f"cp={getattr(request, 'token_layout').world_size}:"
+            f"tp={resolved_tp_world_size}:"
+            f"cp={cp_world_size}:"
             f"vocab={partition.padded_size}"
         )
         return LinearLogpResult(
