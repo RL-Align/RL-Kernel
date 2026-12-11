@@ -13,6 +13,7 @@ __all__ = [
     "CheckpointIdentityError",
     "CheckpointManifest",
     "load_arch_fingerprint",
+    "keyset_sha256",
     "load_checkpoint_manifest",
     "load_release_config",
     "render_model_identity_table",
@@ -22,6 +23,7 @@ __all__ = [
 _EXPORTS = {
     "ArchFingerprint": ("arch_fingerprint", "ArchFingerprint"),
     "ArchFingerprintError": ("arch_fingerprint", "ArchFingerprintError"),
+    "keyset_sha256": ("arch_fingerprint", "keyset_sha256"),
     "load_arch_fingerprint": ("arch_fingerprint", "load_arch_fingerprint"),
     "load_release_config": ("arch_fingerprint", "load_release_config"),
     "render_model_identity_table": ("arch_fingerprint", "render_model_identity_table"),

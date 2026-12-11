@@ -8,6 +8,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -15,9 +17,11 @@ from rl_engine.models.qwen3_8.arch_fingerprint import (
     EXPECTED_KEYSET_SHA256,
     EXPECTED_LAYER_TYPES,
     EXPECTED_TENSOR_COUNT,
+    EXPECTED_TRANSFORMERS_VERSION,
     ArchFingerprint,
     ArchFingerprintError,
     default_release_config_path,
+    keyset_sha256,
     load_arch_fingerprint,
     load_release_config,
     render_model_identity_table,
@@ -35,6 +39,7 @@ def test_committed_fingerprint_matches_release_config():
     fingerprint.verify_release_config()
     assert fingerprint.model_id == "Qwen/Qwen3.8-27B"
     assert fingerprint.revision == "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+    assert fingerprint.raw["transformers_version"] == EXPECTED_TRANSFORMERS_VERSION
     assert fingerprint.text_config["num_hidden_layers"] == 64
     assert fingerprint.text_config["hidden_size"] == 5120
     assert fingerprint.text_config["vocab_size"] == 248320
@@ -83,6 +88,7 @@ def test_committed_fingerprint_weight_schema():
     assert schema["total_size_bytes"] == 55_562_855_904
     templates = {item["key"]: item for item in schema["tensor_templates"]}
     assert templates["lm_head.weight"]["shape"] == [248320, 5120]
+    assert templates["model.language_model.norm.weight"]["shape"] == [5120]
     assert templates["model.language_model.layers.{i}.self_attn.q_proj.weight"]["shape"] == [
         12288,
         5120,
@@ -97,6 +103,20 @@ def test_committed_fingerprint_weight_schema():
         1,
         4,
     ]
+
+
+def test_keyset_sha256_is_canonical():
+    assert keyset_sha256(["b", "a"]) == hashlib.sha256(b"a\nb\n").hexdigest()
+    assert keyset_sha256([]) == hashlib.sha256(b"\n").hexdigest()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("RLK_QWEN38_CHECKPOINT_DIR"),
+    reason="set RLK_QWEN38_CHECKPOINT_DIR to verify the real index",
+)
+def test_real_index_matches_fingerprint():
+    root = Path(os.environ["RLK_QWEN38_CHECKPOINT_DIR"])
+    load_arch_fingerprint().verify_index(root / "model.safetensors.index.json")
 
 
 def test_fingerprint_semantics_are_pinned():
@@ -149,10 +169,19 @@ def test_rejects_qwen3_next():
         validate_release_config(config)
 
 
-def test_rejects_qwen36():
+def test_rejects_qwen36_real_config():
+    # Qwen/Qwen3.6-27B shares model_type, architectures and geometry with
+    # Qwen3.8; its released config differs only in transformers_version.
     config = _release_config()
-    config["model_type"] = "qwen3_6"
-    with pytest.raises(ArchFingerprintError, match="Qwen3.6"):
+    config["transformers_version"] = "4.57.1"
+    with pytest.raises(ArchFingerprintError, match="transformers_version"):
+        validate_release_config(config)
+
+
+def test_rejects_missing_transformers_version():
+    config = _release_config()
+    config.pop("transformers_version")
+    with pytest.raises(ArchFingerprintError, match="transformers_version"):
         validate_release_config(config)
 
 

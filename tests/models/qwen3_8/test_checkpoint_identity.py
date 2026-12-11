@@ -15,6 +15,7 @@ import pytest
 from rl_engine.config.workload import weight_snapshot_hash
 from rl_engine.models.qwen3_8.checkpoint_identity import (
     MODEL_ID,
+    REQUIRED_FILES,
     REVISION,
     CheckpointIdentityError,
     CheckpointManifest,
@@ -34,13 +35,17 @@ def _write_synthetic_checkpoint(
     corrupt_shard: bool = False,
     index_shard: str | None = None,
 ) -> CheckpointManifest:
-    config = b'{"model_type": "qwen3_5"}\n'
-    (tmp_path / "config.json").write_bytes(config)
-    file_record = {
-        "path": "config.json",
-        "size_bytes": len(config),
-        "sha256": _sha(config),
-    }
+    file_records = []
+    for name in REQUIRED_FILES:
+        payload = b'{"model_type": "qwen3_5"}\n' if name == "config.json" else f"{name}\n".encode()
+        (tmp_path / name).write_bytes(payload)
+        file_records.append(
+            {
+                "path": name,
+                "size_bytes": len(payload),
+                "sha256": _sha(payload),
+            }
+        )
 
     shards = []
     weight_map = {}
@@ -76,7 +81,7 @@ def _write_synthetic_checkpoint(
     }
 
     if corrupt_file:
-        file_record["sha256"] = "0" * 64
+        file_records[0]["sha256"] = "0" * 64
     if corrupt_shard:
         shards[0]["sha256"] = "0" * 64
         (tmp_path / shards[0]["filename"]).write_bytes(b"tampered\n")
@@ -97,7 +102,7 @@ def _write_synthetic_checkpoint(
         "short_revision": "37561816",
         "license": "apache-2.0",
         "architectures": ["Qwen3_5ForConditionalGeneration"],
-        "files": [file_record],
+        "files": file_records,
         "weight_index": index_record,
         "shards": shards,
         "weight_snapshot_content_hash": weight_snapshot_hash(shards),
@@ -145,9 +150,42 @@ def test_manifest_verifies_synthetic_checkpoint(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     result = manifest.verify(tmp_path, verify_shards="all")
     assert result["ok"] is True
-    assert result["files_verified"] == 2
+    assert result["files_verified"] == 11
+    assert result["shards_present"] == 18
     assert result["shards_verified"] == 18
     assert result["tensor_count"] == 18
+
+
+def test_manifest_default_checks_shard_presence_without_hashing(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    result = manifest.verify(tmp_path)
+    assert result["ok"] is True
+    assert result["shards_present"] == 18
+    assert result["shards_verified"] == 0
+
+
+def test_manifest_default_rejects_missing_shard(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    (tmp_path / "model-00001-of-00018.safetensors").unlink()
+    with pytest.raises(CheckpointIdentityError, match="missing weight shard"):
+        manifest.verify(tmp_path)
+
+
+def test_manifest_default_rejects_truncated_shard(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    (tmp_path / "model-00001-of-00018.safetensors").write_bytes(b"")
+    with pytest.raises(CheckpointIdentityError, match="size 0 != pinned"):
+        manifest.verify(tmp_path)
+
+
+def test_manifest_rejects_missing_required_artifact(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    raw = json.loads(json.dumps(manifest.raw))
+    raw["files"] = [item for item in raw["files"] if item["path"] != "LICENSE"]
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError, match="required artifacts"):
+        CheckpointManifest.load(path)
 
 
 def test_manifest_rejects_wrong_file_hash(tmp_path):
@@ -197,6 +235,11 @@ def test_manifest_content_hash_is_order_independent(tmp_path):
 )
 def test_real_checkpoint_metadata_if_available():
     root = Path(os.environ["RLK_QWEN38_CHECKPOINT_DIR"])
-    result = load_checkpoint_manifest().verify(root, verify_shards="none")
+    manifest = load_checkpoint_manifest()
+    missing = [shard.filename for shard in manifest.shards if not (root / shard.filename).is_file()]
+    if missing:
+        pytest.skip(f"checkpoint dir has no weight shards (missing {len(missing)}/18)")
+    result = manifest.verify(root, verify_shards="none")
     assert result["ok"] is True
+    assert result["shards_present"] == 18
     assert result["tensor_count"] == 1199

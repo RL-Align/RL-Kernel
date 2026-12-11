@@ -10,7 +10,9 @@
   "checked": {
     "required_files": 10,
     "index_files": 1,
-    "shards": 18,
+    "files_verified": 11,
+    "shards_present": 18,
+    "shards_hashed": 0,
     "tensors": 1199,
     "total_size_bytes": 55562855904
   },
@@ -31,7 +33,8 @@
     "network_required": false
   },
   "limitations": [
-    "The committed manifest binds all 18 shard SHA-256 digests from the HuggingFace LFS tree at the pinned revision; this run verified the 10 non-weight artifacts and the safetensors index, and did not stream the 55.6 GB of weights.",
-    "Shard hash verification is available with --verify-shards all on a machine that holds the checkpoint."
+    "The committed manifest binds all 18 shard SHA-256 digests from the HuggingFace LFS tree at the pinned revision; this run verified the 10 non-weight artifacts, the safetensors index, and every shard's presence and size, and did not stream the 55.6 GB of weights.",
+    "Streaming SHA-256 verification is available with --verify-shards all on a machine that holds the checkpoint.",
+    "Shard presence and size are always checked, including with --verify-shards none; that flag only skips the streaming hash pass."
   ]
 }

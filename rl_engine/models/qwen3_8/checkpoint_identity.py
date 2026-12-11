@@ -32,6 +32,19 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_MODEL_DIR = _REPO_ROOT / "configs" / "models" / "qwen3_8_27b"
 _HASH_CHUNK_BYTES = 8 * 1024 * 1024
 
+REQUIRED_FILES = (
+    "config.json",
+    "generation_config.json",
+    "tokenizer_config.json",
+    "tokenizer.json",
+    "vocab.json",
+    "merges.txt",
+    "chat_template.jinja",
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
+    "LICENSE",
+)
+
 
 class CheckpointIdentityError(RuntimeError):
     """Raised when the checkpoint or its manifest cannot be trusted."""
@@ -239,8 +252,9 @@ class CheckpointManifest:
     ) -> dict[str, Any]:
         """Fail closed on any identity mismatch.
 
-        ``verify_shards='none'`` checks only metadata and the index binding;
-        ``'all'`` streams every shard; a sequence checks the named shards.
+        Every shard's existence and size is always checked. ``verify_shards``
+        controls only the streaming SHA-256 pass: ``'none'`` skips it, ``'all'``
+        hashes every shard, and a sequence hashes the named shards.
         """
 
         root = Path(checkpoint_dir)
@@ -295,6 +309,16 @@ class CheckpointManifest:
                 f"weight index shard count {index.shard_count} != pinned {len(self.shards)}"
             )
 
+        for shard in self.shards:
+            path = root / shard.filename
+            if not path.is_file():
+                raise CheckpointIdentityError(f"missing weight shard: {shard.filename}")
+            size = path.stat().st_size
+            if size != shard.size_bytes:
+                raise CheckpointIdentityError(
+                    f"{shard.filename}: size {size} != pinned {shard.size_bytes}"
+                )
+
         selected = _select_shards(verify_shards, self.shards)
         for shard in selected:
             shard.verify(root)
@@ -304,6 +328,7 @@ class CheckpointManifest:
             "model_id": self.model_id,
             "revision": self.revision,
             "files_verified": checked_files,
+            "shards_present": len(self.shards),
             "shards_verified": len(selected),
             "tensor_count": len(weight_map),
             "weight_snapshot_content_hash": self.weight_snapshot_content_hash,
@@ -348,6 +373,9 @@ def _validate_manifest(raw: Mapping[str, Any]) -> None:
     file_paths = [str(item.get("path", "")) for item in files if isinstance(item, dict)]
     if len(file_paths) != len(files) or len(set(file_paths)) != len(file_paths):
         raise CheckpointIdentityError("manifest files must be unique objects with paths")
+    missing_files = sorted(set(REQUIRED_FILES) - set(file_paths))
+    if missing_files:
+        raise CheckpointIdentityError(f"manifest files missing required artifacts: {missing_files}")
 
     shards = raw.get("shards")
     if not isinstance(shards, list) or len(shards) != 18:
@@ -389,7 +417,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument(
         "--verify-shards",
         default="none",
-        help="'none', 'all', or a comma-separated list of shard filenames",
+        help="'none' (existence/size only), 'all', or a comma-separated list of shard filenames",
     )
     parser.add_argument(
         "--skip-files",
@@ -409,7 +437,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         print(
-            "OK {model_id}@{revision}: {files_verified} files, {shards_verified} shards, "
+            "OK {model_id}@{revision}: {files_verified} files, "
+            "{shards_present} shards present, {shards_verified} hashed, "
             "{tensor_count} tensors".format(**result)
         )
     return 0

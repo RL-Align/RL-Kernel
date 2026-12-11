@@ -79,6 +79,8 @@ EXPECTED_VISION = {
     "in_channels": 3,
 }
 
+EXPECTED_TRANSFORMERS_VERSION = "5.8.0.dev0"
+
 EXPECTED_LAYER_TYPES = tuple(
     ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 16
 )
@@ -150,6 +152,14 @@ def validate_release_config(config: Mapping[str, Any]) -> None:
         field="architectures",
     )
     _require_equal(config.get("tie_word_embeddings"), False, field="tie_word_embeddings")
+    # Released Qwen3.6-27B shares model_type/architecture/geometry with Qwen3.8;
+    # its config differs only in transformers_version. The manifest config hash
+    # is the primary identity pin; this field is the structural discriminator.
+    _require_equal(
+        config.get("transformers_version"),
+        EXPECTED_TRANSFORMERS_VERSION,
+        field="transformers_version",
+    )
 
     text = config.get("text_config")
     if not isinstance(text, Mapping):
@@ -275,6 +285,44 @@ class ArchFingerprint:
             field="config_sha256 vs manifest",
         )
 
+    def verify_index(self, index_path: str | Path) -> None:
+        """Bind the fingerprint's keyset, tensor count and size to an index."""
+
+        path = Path(index_path)
+        if not path.is_file():
+            raise ArchFingerprintError(f"weight index not found: {path}")
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ArchFingerprintError(f"cannot read weight index: {path}") from exc
+        weight_map = raw.get("weight_map") if isinstance(raw, Mapping) else None
+        metadata = raw.get("metadata") if isinstance(raw, Mapping) else None
+        if not isinstance(weight_map, dict):
+            raise ArchFingerprintError("weight index has no weight_map object")
+        if not isinstance(metadata, dict):
+            raise ArchFingerprintError("weight index has no metadata object")
+        schema = self.weight_schema
+        _require_equal(len(weight_map), schema["tensor_count"], field="index tensor_count")
+        _require_equal(
+            keyset_sha256(weight_map.keys()),
+            schema["keyset_sha256"],
+            field="index keyset_sha256",
+        )
+        _require_equal(
+            len(set(weight_map.values())),
+            schema["shard_count"],
+            field="index shard_count",
+        )
+        try:
+            total_size = int(metadata["total_size"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ArchFingerprintError("weight index metadata.total_size is invalid") from exc
+        _require_equal(
+            total_size,
+            schema["total_size_bytes"],
+            field="index total_size_bytes",
+        )
+
 
 def render_model_identity_table(fingerprint: ArchFingerprint) -> str:
     """Render the RFC §2 model-identity table from the fingerprint."""
@@ -328,10 +376,27 @@ def render_model_identity_table(fingerprint: ArchFingerprint) -> str:
     return "\n".join(lines)
 
 
+def keyset_sha256(names: Iterable[str]) -> str:
+    """Canonical key-set hash: sorted names, newline-joined, trailing newline."""
+
+    return hashlib.sha256(("\n".join(sorted(names)) + "\n").encode("utf-8")).hexdigest()
+
+
 def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
     _require_equal(raw.get("schema"), SCHEMA, field="schema")
     _require_equal(raw.get("model_id"), MODEL_ID, field="model_id")
     _require_equal(raw.get("revision"), REVISION, field="revision")
+    _require_equal(raw.get("model_type"), "qwen3_5", field="model_type")
+    _require_equal(
+        raw.get("architectures"),
+        ["Qwen3_5ForConditionalGeneration"],
+        field="architectures",
+    )
+    _require_equal(
+        raw.get("transformers_version"),
+        EXPECTED_TRANSFORMERS_VERSION,
+        field="transformers_version",
+    )
     digest = str(raw.get("config_sha256", ""))
     if len(digest) != 64:
         raise ArchFingerprintError("config_sha256 must be a 64-hex digest")
@@ -393,6 +458,11 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument("--config", default=None, help="release config.json path")
     parser.add_argument("--manifest", default=None, help="row 01 manifest path")
     parser.add_argument(
+        "--index",
+        default=None,
+        help="optional model.safetensors.index.json to bind the keyset hash",
+    )
+    parser.add_argument(
         "--table",
         action="store_true",
         help="print the RFC §2 model-identity table regenerated from the fingerprint",
@@ -404,6 +474,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     fingerprint.verify_release_config(args.config)
     if args.manifest is not None:
         fingerprint.verify_manifest(CheckpointManifest.load(args.manifest))
+    if args.index is not None:
+        fingerprint.verify_index(args.index)
     if args.table:
         print(render_model_identity_table(fingerprint))
         return 0

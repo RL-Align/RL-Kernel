@@ -15,6 +15,7 @@ This directory pins the foundation inputs for RFC #954 rows 01 and 02.
 - License: Apache-2.0
 - Weight index: 1,199 tensors, 18 shards, 55,562,855,904 bytes
 - `config.json` SHA-256: `191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab`
+- `transformers_version`: `5.8.0.dev0` (the released Qwen3.6-27B config uses `4.57.1`)
 
 The shard digests are the HuggingFace LFS SHA-256 values for the pinned revision.
 They are not recomputed from tensor data at import time.
@@ -25,9 +26,11 @@ They are not recomputed from tensor data at import time.
 python -m pytest tests/models/qwen3_8 -q
 python -m rl_engine.models.qwen3_8.checkpoint_identity \
   --checkpoint-dir "$QWEN38_CHECKPOINT_DIR" --verify-shards none --json
-python -m rl_engine.models.qwen3_8.arch_fingerprint --json
+python -m rl_engine.models.qwen3_8.arch_fingerprint \
+  --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json \
+  --index "$QWEN38_CHECKPOINT_DIR/model.safetensors.index.json" --json
 ```
 
-Use `--verify-shards all` to stream and hash all 18 shards. A metadata-only
-check (the default) verifies every non-weight artifact and binds the index to
-the pinned shard set without reading 55.6 GB of weights.
+`--verify-shards none` still checks that all 18 shards exist with the pinned
+size; it only skips streaming 55.6 GB of SHA-256. Use `--verify-shards all`
+for the full hash pass.
