@@ -1,0 +1,483 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+import json
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+import yaml
+
+from rl_engine.integrations.orchestrators.areal import gpu_smoke
+from rl_engine.integrations.orchestrators.areal.gpu_smoke_probe import (
+    _forward_differences,
+    _run_areal_entrypoint,
+    validate_forward_probe,
+)
+
+
+@pytest.fixture
+def invocation(tmp_path):
+    areal = tmp_path / "AReaL"
+    for file in (areal / "areal/__init__.py", areal / "examples/math/gsm8k_rl.py"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    model = tmp_path / "model with spaces"
+    model.mkdir()
+    (model / "config.json").write_text('{"vocab_size": 151936}')
+    dataset = tmp_path / "gsm8k"
+    dataset.mkdir()
+    return [
+        "--areal-dir",
+        str(areal),
+        "--model-path",
+        str(model),
+        "--dataset-path",
+        str(dataset),
+        "--output-dir",
+        str(tmp_path / "output"),
+    ]
+
+
+@pytest.fixture
+def cuda(monkeypatch):
+    monkeypatch.setattr(gpu_smoke.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gpu_smoke.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(gpu_smoke.torch.cuda, "get_device_capability", lambda _index: (12, 0))
+    monkeypatch.setattr(gpu_smoke.importlib, "import_module", lambda _name: object())
+
+
+@pytest.mark.parametrize(
+    ("capability", "profile", "arms"),
+    [
+        ((9, 0), "hopper", ["off", "observe", "strict"]),
+        (
+            (12, 0),
+            "blackwell",
+            [
+                "off",
+                "observe",
+                "strict-no-attention",
+                "full-strict-rollout",
+                "full-strict-forward",
+            ],
+        ),
+    ],
+)
+def test_auto_selects_hardware_plan(invocation, monkeypatch, capsys, capability, profile, arms):
+    monkeypatch.setattr(gpu_smoke.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gpu_smoke, "_capability", lambda: capability)
+    assert gpu_smoke.main([*invocation, "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert list(plan["arms"]) == arms
+    assert plan["profile"] == profile
+    assert plan["compute_capability"] == list(capability)
+    for name in arms[:3]:
+        assert "RL_KERNEL_PRECOMPILE_FA4" not in plan["arms"][name]["environment"]
+        command = plan["arms"][name]["command"]
+        assert command[command.index("--injection") + 1] == "native"
+        expected = "strict" if name.startswith("strict") else name
+        assert command[command.index("--mode") + 1] == expected
+    if profile == "blackwell":
+        assert plan["arms"]["strict-no-attention"]["variant"] == "strict-no-attention"
+        forward = plan["arms"]["full-strict-forward"]
+        assert forward["variant"] == "default"
+        assert forward["environment"]["RL_KERNEL_PRECOMPILE_FA4"] == "0"
+        assert "gpu_smoke_probe.py" in " ".join(plan["arms"]["full-strict-forward"]["command"])
+    assert not Path(invocation[-1]).exists()
+
+
+def test_cpu_dry_run_can_plan_optional_rollout(invocation, monkeypatch, capsys):
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("CPU planning must not run preflight or a subprocess")
+
+    monkeypatch.setattr(gpu_smoke, "_preflight", unexpected)
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", unexpected)
+    assert (
+        gpu_smoke.main(
+            [
+                *invocation,
+                "--dry-run",
+                "--profile",
+                "blackwell",
+                "--include-qwen3-rollout-probe",
+                "--qwen3-model-path",
+                "/staged/Qwen3-8B",
+            ]
+        )
+        == 0
+    )
+    arm = json.loads(capsys.readouterr().out)["arms"]["qwen3-strict-rollout"]
+    assert arm["kind"] == "rollout"
+    assert "/staged/Qwen3-8B" in arm["command"]
+
+
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ("cuda", "CUDA is unavailable"),
+        ("extension", "compiled rl_engine._C extension"),
+        ("model", "model config is missing"),
+        ("dataset", "dataset path is missing"),
+        ("entrypoint", "AReaL entrypoint is missing"),
+    ],
+)
+def test_preflight_fails_closed(invocation, cuda, monkeypatch, capsys, missing, message):
+    def missing_extension(_name):
+        raise ImportError("mock extension missing")
+
+    if missing == "cuda":
+        monkeypatch.setattr(gpu_smoke.torch.cuda, "is_available", lambda: False)
+    elif missing == "extension":
+        monkeypatch.setattr(gpu_smoke.importlib, "import_module", missing_extension)
+    else:
+        flags = {"model": "--model-path", "dataset": "--dataset-path", "entrypoint": "--entrypoint"}
+        invocation += [flags[missing], "/missing"]
+    assert gpu_smoke.main(invocation) == 1
+    assert message in capsys.readouterr().err
+    assert not Path(invocation[7]).exists()
+
+
+_BAR = "\u2502"
+_STEP_LOG = (
+    "Epoch 1/1 Step {step}/20 Train step {step}/2 done.\n"
+    f"{_BAR} ppo_actor/logp_abs_diff/avg {_BAR} 1.25e-03 {_BAR}"
+    f" timeperf/train_step {_BAR} 2.00e+00 {_BAR}\n"
+    f"{_BAR} timeperf/rollout {_BAR} 3.00e+00 {_BAR}"
+    f" compute_logp/r3/rollout_train_logp_abs_diff/avg {_BAR} 0 {_BAR}\n"
+)
+
+
+def test_extract_step_metrics_checks_finite_values():
+    text = _STEP_LOG.format(step=1) + _STEP_LOG.format(step=2)
+    rows = gpu_smoke.extract_step_metrics(text)
+    assert [row["step"] for row in rows] == [1, 2]
+    assert rows[0]["metrics"] == {
+        "ppo_actor/logp_abs_diff/avg": 0.00125,
+        "compute_logp/r3/rollout_train_logp_abs_diff/avg": 0,
+        "timeperf/train_step": 2.0,
+        "timeperf/rollout": 3.0,
+    }
+    with pytest.raises(ValueError, match="step 1: non-finite"):
+        gpu_smoke.extract_step_metrics(text.replace("1.25e-03", "nan"))
+
+
+@pytest.mark.parametrize(
+    ("failure", "failed_arm"),
+    [
+        pytest.param(None, None, id="all-pass"),
+        pytest.param("nonzero", "off", id="nonzero-exit"),
+        pytest.param("aux-readback", "observe", id="auxiliary-readback"),
+        pytest.param("one-step", "off", id="one-training-step"),
+        *[
+            pytest.param("empty-readback", arm, id=f"empty-{arm}")
+            for arm in (
+                "observe",
+                "strict-no-attention",
+                "full-strict-rollout",
+                "qwen3-strict-rollout",
+                "full-strict-forward",
+            )
+        ],
+    ],
+)
+def test_mocked_smoke_records_each_arm(invocation, cuda, monkeypatch, failure, failed_arm):
+    output = Path(invocation[-1])
+    model = invocation[invocation.index("--model-path") + 1]
+    monkeypatch.setenv("RL_KERNEL_PRECOMPILE_FA4", "0")
+
+    def run(command, *, cwd, env, stdout, **_kwargs):
+        directory = Path(stdout.name).parent
+        name = directory.name
+        assert cwd == Path(invocation[1])
+        assert str(cwd) in env["PYTHONPATH"]
+        if name == "full-strict-forward":
+            assert env["RL_KERNEL_PRECOMPILE_FA4"] == "0"
+        else:
+            assert "RL_KERNEL_PRECOMPILE_FA4" not in env
+        if name == "off" and failure == "nonzero":
+            return subprocess.CompletedProcess(command, 17)
+        if name in ("off", "observe", "strict-no-attention"):
+            stdout.write(_STEP_LOG.format(step=1))
+            if name != "off" or failure != "one-step":
+                stdout.write(_STEP_LOG.format(step=2))
+        readbacks = directory / "readbacks"
+        if name != "off":
+            _write_readbacks(readbacks, name)
+        if name == "observe" and failure == "aux-readback":
+            (readbacks / "vllm-rollout-aux.json").write_text("{}")
+        if name == failed_arm and failure == "empty-readback":
+            (readbacks / "vllm-rollout-empty.json").write_text(
+                '{"target": "auxiliary", "operators": {}}'
+            )
+        if "--verify-output" in command:
+            routes = ("ffn", "logp") if name == "strict-no-attention" else gpu_smoke._ROUTES
+            verdict = gpu_smoke.check_directory(
+                readbacks,
+                expected_routes=routes,
+                expected_worker_counts={"training": 1, "rollout": 1},
+                require_strict=name != "observe",
+                require_observation=name == "observe",
+            )
+            (directory / "verify.json").write_text(json.dumps(verdict.to_dict()))
+        if name.endswith("-rollout"):
+            (directory / "probe.json").write_text(
+                json.dumps({"token_ids": [20, 21, 22, 23], "logprobs": [-2.0, -1.1, -0.1, -3.0]})
+            )
+        if name.endswith("-forward"):
+            (directory / "probe.json").write_text(json.dumps(_FORWARD_PROBE))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", run)
+    assert gpu_smoke.main(
+        [*invocation, "--include-qwen3-rollout-probe", "--qwen3-model-path", model]
+    ) == int(failure is not None)
+    assert gpu_smoke.os.environ["RL_KERNEL_PRECOMPILE_FA4"] == "0"
+    result = json.loads((output / "gpu-smoke.json").read_text())
+    arms = result["arms"]
+    assert [name for name, arm in arms.items() if arm["exit_code"]] == (
+        [failed_arm] if failed_arm else []
+    )
+    if failure == "empty-readback":
+        assert any("empty or missing operators" in issue for issue in arms[failed_arm]["issues"])
+    assert result["ok"] == (failure is None)
+    assert result["schema_version"] == 1
+    assert result["compute_capability"] == [12, 0]
+    assert arms["off"]["process_exit_code"] == (17 if failure == "nonzero" else 0)
+    for name in ("observe", "strict-no-attention", "full-strict-rollout"):
+        if name == failed_arm:
+            continue
+        assert arms[name]["verify"]["ok"]
+        worker = next(
+            entry for entry in arms[name]["verify"]["files"] if entry["target"] == "rollout"
+        )
+        assert worker["call_counts"] == dict.fromkeys(gpu_smoke._ROUTES, 1)
+    assert arms["full-strict-rollout"]["verify"]["expected_targets"] == ["rollout"]
+    forward = arms["full-strict-forward"]
+    if failed_arm != "full-strict-forward":
+        assert [entry["target"] for entry in forward["verify"]["files"]] == ["training", "rollout"]
+        assert all(
+            entry["selected"] == ["attention", "ffn", "logp"]
+            for entry in forward["verify"]["files"]
+        )
+        assert forward["probe"] == _FORWARD_PROBE
+
+
+def _write_readbacks(directory, arm):
+    directory.mkdir()
+    targets = ("rollout",) if arm.endswith("-rollout") else ("training", "rollout")
+    for target in targets:
+        framework = "megatron" if target == "training" else "vllm"
+        modules = ("attention", "ffn", "logp")
+        strict_routes = set(modules) if arm != "observe" else set()
+        if arm == "strict-no-attention":
+            strict_routes.remove("attention")
+        evidence = {
+            "framework": framework,
+            "target": target,
+            "plan": {
+                "cases": {
+                    name: {
+                        f"{target}_implementation": (
+                            "rl_kernel" if name in strict_routes else "production"
+                        ),
+                    }
+                    for name in modules
+                }
+            },
+            "installed_hooks": dict.fromkeys(modules, "mock-has-hook"),
+            "canonical_layout": {
+                "RL_KERNEL_STRICT_CANONICAL_TP": "1",
+                "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE": "151936",
+            },
+            "fallbacks": [],
+            "operators": {
+                module: {
+                    "call_count": 1,
+                    "backend_id": f"rlkernel.{module}",
+                    "provenance": {"runtime_platform": "cuda"},
+                }
+                for module in modules
+            },
+        }
+        (directory / f"{framework}-{target}-1.json").write_text(json.dumps(evidence))
+
+
+_FORWARD_PROBE = {
+    "step": 1,
+    "training_policy_version": 0,
+    "rollout_policy_version": 0,
+    "prompt_token_ids": [[10, 11]],
+    "response_token_ids": [[20, 21]],
+    "generated_tokens": 2,
+    "unequal_logp_tokens": 1,
+    "logp_abs_diff_avg": 0.0625,
+    "logp_abs_diff_max": 0.125,
+    "extreme_frac_tau2": 0.0,
+}
+
+
+@pytest.fixture
+def forward_batch():
+    return [
+        {
+            "input_ids": torch.tensor([[10, 11, 20, 21, 0]]),
+            "logprobs": torch.tensor([[0.0, 0.0, -2.0, -3.0, 0.0]]),
+            "loss_mask": torch.tensor([[0, 0, 1, 1, 0]]),
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 0]]),
+            "versions": torch.tensor([[-1, -1, 0, 0, -1]]),
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        (None, None),
+        ("empty", "no trajectories"),
+        ("shape", "token shapes differ"),
+        ("no-response", "non-empty prompt and response"),
+        ("stale", "different rollout policy"),
+        ("nonfinite", "finite training and rollout logprobs"),
+    ],
+)
+def test_forward_differences_aligns_sampled_tokens(forward_batch, problem, message):
+    scores = [torch.tensor([[42.0, -2.0, -3.125, 42.0, 42.0]])]
+    if problem == "empty":
+        forward_batch.clear()
+        scores.clear()
+    elif problem == "shape":
+        forward_batch[0]["loss_mask"] = torch.ones(1, 4)
+    elif problem == "no-response":
+        forward_batch[0]["loss_mask"].zero_()
+    elif problem == "stale":
+        forward_batch[0]["versions"][0, 3] = 1
+    elif problem == "nonfinite":
+        scores[0][0, 1] = float("inf")
+    versions = {"training_policy_version": 0, "rollout_policy_version": 0}
+    if problem:
+        with pytest.raises(ValueError, match=message):
+            _forward_differences(forward_batch, scores, **versions)
+    else:
+        result = _forward_differences(forward_batch, scores, **versions)
+        assert result == _FORWARD_PROBE
+        validate_forward_probe(result)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("response_token_ids", [[]], "non-empty prompt and response"),
+        ("step", 2, "step=1"),
+        ("training_policy_version", 1, "training_policy_version=0"),
+        ("rollout_policy_version", 1, "rollout_policy_version=0"),
+        ("logp_abs_diff_max", None, "logp_abs_diff_max"),
+        ("logp_abs_diff_avg", float("nan"), "logp_abs_diff_avg"),
+        ("logp_abs_diff_max", float("inf"), "logp_abs_diff_max"),
+        ("logp_abs_diff_avg", 0.11, "logp_abs_diff_avg"),
+        ("logp_abs_diff_max", 3.0, "logp_abs_diff_max"),
+        ("extreme_frac_tau2", 0.5, "extreme_frac_tau2"),
+    ],
+)
+def test_smoke_rejects_invalid_forward_evidence(tmp_path, field, value, message):
+    payload = {**_FORWARD_PROBE, field: value}
+    if value is None:
+        del payload[field]
+    (tmp_path / "probe.json").write_text(json.dumps(payload))
+    arm = gpu_smoke.Arm("full-strict-forward", "forward", [], mode="off")
+    row = {"issues": [], "process_exit_code": 0}
+    with pytest.raises(ValueError, match=message):
+        gpu_smoke._collect_evidence(arm, tmp_path, tmp_path / "run.log", row)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        (gpu_smoke._ROLLOUT_TRAIN_DIFF, "other_metric", "missing compute_logp/r3"),
+        ("Train step 2/2", "Train step 2/17", "expected total 2, found 17"),
+        (
+            f"{gpu_smoke._ROLLOUT_TRAIN_DIFF} {_BAR} 0",
+            f"{gpu_smoke._ROLLOUT_TRAIN_DIFF} {_BAR} 1e30",
+            "outside [0, 0.1]",
+        ),
+    ],
+)
+def test_training_validation_checks_every_step(old, new, message):
+    text = _STEP_LOG.format(step=1) + _STEP_LOG.format(step=2).replace(old, new)
+    steps = gpu_smoke.extract_step_metrics(text)
+    assert any(message in issue for issue in gpu_smoke._training_issues(steps, expected_steps=2))
+
+
+def test_hopper_strict_does_not_inherit_fa4_setting(invocation, cuda, monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_PRECOMPILE_FA4", "0")
+    monkeypatch.setattr(gpu_smoke.torch.cuda, "get_device_capability", lambda _index: (9, 0))
+    launched = []
+
+    def run(command, *, env, stdout, **_kwargs):
+        launched.append(Path(stdout.name).parent.name)
+        assert "RL_KERNEL_PRECOMPILE_FA4" not in env
+        return subprocess.CompletedProcess(command, 1)
+
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", run)
+    assert gpu_smoke.main(invocation) == 1
+    assert launched == ["off", "observe", "strict"]
+
+
+def test_smoke_config_uses_local_separated_vllm():
+    config = yaml.safe_load(gpu_smoke._CONFIG.read_text())
+    assert config["scheduler"]["type"] == "local"
+    assert config["total_train_steps"] == 2
+    assert config["actor"]["weight_update_mode"] == "disk"
+    assert "scheduling_strategy" not in config["rollout"]
+    assert config["vllm"]["gpu_memory_utilization"] == 0.30
+
+
+def test_smoke_entrypoint_reports_the_effective_training_limit(tmp_path, monkeypatch):
+    @dataclass
+    class FinetuneSpec:
+        total_train_epochs: int
+        dataset_size: int
+        train_batch_size: int
+
+        @property
+        def total_train_steps(self):
+            return self.total_train_epochs * self.dataset_size // self.train_batch_size
+
+    reported = []
+
+    class PPOTrainer:
+        def __init__(self, config):
+            self.config = config
+            self.ft_spec = FinetuneSpec(1, 34, 2)
+            self.stats_logger = SimpleNamespace(ft_spec=self.ft_spec)
+
+        def train(self):
+            reported.append(
+                (self.ft_spec.total_train_steps, self.stats_logger.ft_spec.total_train_steps)
+            )
+
+    for name, attrs in {
+        "areal": {"PPOTrainer": PPOTrainer},
+        "areal.api.io_struct": {"FinetuneSpec": FinetuneSpec},
+        "areal.infra.rpc.rtensor": {"RTensor": object},
+    }.items():
+        module = ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+    (tmp_path / "smoke_settings.py").write_text("CAP = 2\n")
+    entrypoint = tmp_path / "train.py"
+    entrypoint.write_text(
+        "import sys\nfrom areal import PPOTrainer\nfrom types import SimpleNamespace\n"
+        "from smoke_settings import CAP\n"
+        "def main(argv):\n"
+        "    assert sys.argv[1:] == argv\n"
+        "    PPOTrainer(SimpleNamespace(total_train_steps=CAP)).train()\n"
+    )
+    monkeypatch.setenv("RLK_SMOKE_TRAIN_ENTRYPOINT", str(entrypoint))
+    monkeypatch.delenv("RLK_SMOKE_PROBE_OUTPUT", raising=False)
+    _run_areal_entrypoint(["--config", "smoke.yaml"])
+    assert reported == [(17, 2)]

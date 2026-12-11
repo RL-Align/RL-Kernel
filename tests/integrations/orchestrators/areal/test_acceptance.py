@@ -116,6 +116,10 @@ def test_a_summary_reports_calls_and_backends(areal_config: Path, tmp_path: Path
 
     strict = result["arms"]["strict"]
     assert strict["files"] == 1
+    assert strict["verify"]["ok"] is False
+    assert strict["verify"]["expected_targets"] == ["training", "rollout"]
+    assert strict["verify"]["missing_targets"] == ["rollout"]
+    assert strict["verify"]["files"][0]["path"].endswith("megatron-training-1.json")
     assert strict["targets"] == {"training": 1}
     assert strict["calls"] == {"training/attention": 3}
     assert strict["backends"] == {"training/attention": "rlkernel.attention"}
@@ -193,7 +197,7 @@ def test_cli_forwards_only_explicit_sizes_to_strict_arms(
 ) -> None:
     args_by_mode: dict[str, list[str]] = {}
 
-    def record_launch(argv, *, run=None):
+    def record_launch(argv, *, run=None, on_verify=None):
         args_by_mode[argv[argv.index("--mode") + 1]] = argv
         return 0
 
@@ -213,3 +217,40 @@ def test_cli_forwards_only_explicit_sizes_to_strict_arms(
             assert strict_args[strict_args.index(flag) + 1] == expected
         else:
             assert flag not in strict_args
+
+
+def test_failed_arm_controls_cli_exit_and_is_recorded(areal_config, tmp_path, monkeypatch):
+    calls = []
+
+    def run(argv, *, run=None, on_verify=None):
+        calls.append(argv)
+        return 12 if argv[argv.index("--mode") + 1] == "strict" else 0
+
+    monkeypatch.setattr(acceptance.launch, "main", run)
+    assert (
+        acceptance.main(
+            [
+                "--areal-config",
+                str(areal_config),
+                "--work-dir",
+                str(tmp_path),
+                "--injection",
+                "sitecustomize",
+                "--variant",
+                "default",
+                "--variant",
+                "strict-no-attention",
+                "--canonical-tp",
+                "1",
+                "--areal-override",
+                "total_train_steps=2",
+            ]
+        )
+        == 1
+    )
+    assert len(calls) == 4
+    assert all("sitecustomize" in argv and "total_train_steps=2" in argv for argv in calls)
+    assert "--canonical-tp" not in calls[0]
+    assert "--canonical-tp" in calls[-1] and "strict-no-attention" in calls[-1]
+    result = json.loads((tmp_path / "acceptance.json").read_text())
+    assert result["arms"]["strict-strict-no-attention"]["exit_code"] == 12

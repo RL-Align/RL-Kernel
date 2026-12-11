@@ -54,7 +54,7 @@ STRICT_AT_START_ENV = "RL_KERNEL_AREAL_STRICT_AT_START"
 
 #: Strategies selectable from the command line. ``auto`` resolves to what the
 #: pinned AReaL can actually do, which today is the wrapper.
-STRATEGIES = ("auto", "cmd", "env", "native")
+STRATEGIES = ("auto", "cmd", "env", "native", "sitecustomize")
 
 _NON_MEGATRON_BACKENDS = frozenset({"archon", "deepspeed", "fsdp", "hf", "huggingface"})
 
@@ -546,7 +546,7 @@ def select_injection(strategy: str = "cmd") -> Injection:
         raise ValueError(f"injection must be one of {', '.join(STRATEGIES)}; got {strategy!r}")
     if normalized == "native":
         return NativeHookInjection()
-    if normalized == "env":
+    if normalized in {"env", "sitecustomize"}:
         return EnvHookInjection()
     if normalized == "auto":
         # Pinned stock AReaL (b7ae4034) has no areal.megatron_numerics_backends hook,

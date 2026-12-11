@@ -7,10 +7,6 @@ The launcher injects the backend name and numerics_options mapping into the
 AReaL actor and reference engine configs. The backend resolves that mapping
 with the environment as a per-field fallback for standalone workers.
 This module does not import AReaL.
-
-Only two modes exist at this stage.  ``relaxed`` needs the per-operator-group
-switches and the preset machinery of issue #872 task 2 (nothing in this package
-can select a subset of groups), so it is rejected rather than approximated.
 """
 
 from __future__ import annotations
@@ -25,6 +21,8 @@ from rl_engine.runtime.plan import IntegrationPlan
 NUMERICS_BACKEND_NAME = "rl_kernel"
 
 MODE_FIELD = "rl_kernel_areal_mode"
+VARIANT_FIELD = "rl_kernel_areal_variant"
+VARIANTS = ("default", "strict-no-attention")
 MODE_ENV = "RL_KERNEL_AREAL_MODE"
 READBACK_FIELD = "rl_kernel_readback_dir"
 READBACK_ENV = "RL_KERNEL_READBACK_DIR"
@@ -94,20 +92,30 @@ def _resolve_positive_int(value: Any, *, source: str) -> int | None:
     return number
 
 
-def check_vocab_layout(real_vocab_size: int | None, padded_vocab_size: int | None) -> None:
+def tied_qwen_embeddings(model_config: Mapping[str, Any]) -> bool:
+    return (
+        model_config.get("model_type") in ("qwen2", "qwen3")
+        and model_config.get("tie_word_embeddings") is True
+    )
+
+
+def check_vocab_layout(
+    real_vocab_size: int | None, padded_vocab_size: int | None, *, tied_embeddings: bool = False
+) -> None:
     """Refuse a real/padded vocabulary pair the strict LM head cannot shard.
 
-    The rollout side builds its LM head at the padded size and reads the real
-    one as the prefix that carries tokens, so the padded size must be even and
-    larger than the real one -- the contract ``_patch_qwen_lm_head_padding``
-    enforces again on the rollout side.  A padded size on its own selects no
-    such patch and is left alone.
+    The rollout LM head uses the padded size, with tokens in its real prefix.
+    The padded size must be even and at least as large as the real size.
+    The rollout patch validates the same layout. A padded size on its own is
+    left alone.
     """
     if real_vocab_size is None or padded_vocab_size is None:
         return
-    if not 0 < real_vocab_size < padded_vocab_size or padded_vocab_size % 2:
+    if tied_embeddings and padded_vocab_size % 64:
+        raise ValueError("tied Qwen embeddings require padded_vocab_size to be a multiple of 64")
+    if not 0 < real_vocab_size <= padded_vocab_size or padded_vocab_size % 2:
         raise ValueError(
-            f"{REAL_VOCAB_FIELD} must be smaller than an even {CANONICAL_VOCAB_FIELD}; got "
+            f"{REAL_VOCAB_FIELD} must be positive and at most the even {CANONICAL_VOCAB_FIELD}; "
             f"real={real_vocab_size}, padded={padded_vocab_size}"
         )
 
@@ -123,9 +131,10 @@ def _field_or_environment(mapping: Mapping[str, Any] | None, field: str, variabl
     return os.getenv(variable, "") or None
 
 
-def _plan_for(mode: str) -> IntegrationPlan:
+def _plan_for(mode: str, variant: str) -> IntegrationPlan:
     case = _STRICT_CASE if mode == "strict" else _NATIVE_CASE
-    return IntegrationPlan.from_case_ids(attention=case, ffn=case, logp=case)
+    attention = _NATIVE_CASE if variant == "strict-no-attention" else case
+    return IntegrationPlan.from_case_ids(attention=attention, ffn=case, logp=case)
 
 
 @dataclass(frozen=True)
@@ -138,6 +147,7 @@ class ArealConfig:
     canonical_tp: int | None = None
     canonical_vocab_size: int | None = None
     real_vocab_size: int | None = None
+    variant: str = "default"
 
     @property
     def enabled(self) -> bool:
@@ -171,6 +181,8 @@ class ArealConfig:
         ``ref.megatron`` to reach the same configuration inside the worker.
         """
         options: dict[str, Any] = {MODE_FIELD: self.mode}
+        if self.variant != "default":
+            options[VARIANT_FIELD] = self.variant
         for field, value in (
             (READBACK_FIELD, self.readback_dir),
             (CANONICAL_TP_FIELD, self.canonical_tp),
@@ -193,6 +205,12 @@ class ArealConfig:
             mode = _resolve_mode(raw_mode, source=MODE_FIELD)
         else:
             mode = _resolve_mode(os.getenv(MODE_ENV, "off"), source=MODE_ENV)
+
+        variant = mapping.get(VARIANT_FIELD, "default") if mapping is not None else "default"
+        if variant not in VARIANTS:
+            raise ValueError(f"{VARIANT_FIELD} must be one of {', '.join(VARIANTS)}")
+        if variant != "default" and mode != "strict":
+            raise ValueError(f"{variant} requires mode=strict")
 
         # ``off`` reads nothing but the mode: a run that installs nothing and
         # records nothing must not fail on a field it will never use (a stale
@@ -232,7 +250,8 @@ class ArealConfig:
 
         return cls(
             mode=mode,
-            plan=_plan_for(mode),
+            plan=_plan_for(mode, variant),
+            variant=variant,
             readback_dir=readback_dir,
             canonical_tp=canonical_tp,
             canonical_vocab_size=canonical_vocab_size,
@@ -252,6 +271,8 @@ __all__ = [
     "READBACK_FIELD",
     "REAL_VOCAB_ENV",
     "REAL_VOCAB_FIELD",
+    "VARIANTS",
+    "VARIANT_FIELD",
     "ArealConfig",
     "check_vocab_layout",
 ]

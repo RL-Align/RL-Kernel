@@ -537,19 +537,20 @@ def test_a_mode_without_strict_kernels_clears_a_stale_tree(
     assert CANONICAL_TP_ENV not in os.environ
 
 
-def test_strict_publishes_the_vocab_pair(tmp_path: Path) -> None:
+@pytest.mark.parametrize("real", [151643, 151936])
+def test_strict_publishes_the_vocab_pair(tmp_path: Path, real: int) -> None:
     config = ArealConfig.from_mapping(
         {
             MODE_FIELD: "strict",
             READBACK_FIELD: str(tmp_path),
-            REAL_VOCAB_FIELD: 151643,
+            REAL_VOCAB_FIELD: real,
             CANONICAL_VOCAB_FIELD: 151936,
         }
     )
 
     export_runtime_environment(config)
 
-    assert os.environ[REAL_VOCAB_ENV] == "151643"
+    assert os.environ[REAL_VOCAB_ENV] == str(real)
     assert os.environ[PADDED_VOCAB_ENV] == "151936"
 
 
@@ -585,19 +586,20 @@ def test_an_off_run_exports_no_tree() -> None:
     assert export_rollout_environment(ArealConfig.from_environment()) == {}
 
 
-def test_the_rollout_channel_carries_the_vocab_pair(tmp_path: Path) -> None:
+@pytest.mark.parametrize("real", [151643, 151936])
+def test_the_rollout_channel_carries_the_vocab_pair(tmp_path: Path, real: int) -> None:
     config = ArealConfig.from_mapping(
         {
             MODE_FIELD: "strict",
             READBACK_FIELD: str(tmp_path),
-            REAL_VOCAB_FIELD: 151643,
+            REAL_VOCAB_FIELD: real,
             CANONICAL_VOCAB_FIELD: 151936,
         }
     )
 
     values = export_rollout_environment(config)
 
-    assert values[REAL_VOCAB_ENV] == "151643"
+    assert values[REAL_VOCAB_ENV] == str(real)
     assert values[PADDED_VOCAB_ENV] == "151936"
 
 
@@ -619,7 +621,7 @@ def test_the_rollout_channel_refuses_a_real_vocabulary_without_its_padded_one() 
         export_rollout_environment(config)
 
 
-@pytest.mark.parametrize("real, padded", [(10, 10), (12, 10), (8, 11)])
+@pytest.mark.parametrize("real, padded", [(0, 10), (-1, 10), (12, 10), (8, 11)])
 def test_the_rollout_channel_refuses_a_pair_the_lm_head_cannot_shard(
     real: int, padded: int
 ) -> None:
@@ -630,7 +632,7 @@ def test_the_rollout_channel_refuses_a_pair_the_lm_head_cannot_shard(
         canonical_vocab_size=padded,
     )
 
-    with pytest.raises(ValueError, match="must be smaller than an even"):
+    with pytest.raises(ValueError, match="positive and at most the even"):
         export_rollout_environment(config)
 
 

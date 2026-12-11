@@ -8,10 +8,10 @@ Nothing here is a claim of supported AReaL numerics.
 
 | Piece | State |
 | --- | --- |
-| `rl_engine/integrations/orchestrators/areal/config.py` | Parses one mapping into a frozen `ArealConfig`; the mode alone decides the operator groups |
+| `rl_engine/integrations/orchestrators/areal/config.py` | Parses one mapping into a frozen `ArealConfig`; the mode and variant select the operator groups |
 | `rl_engine/integrations/orchestrators/areal/install.py` | Installs the Megatron routes in one worker and publishes the three switches they depend on |
 | `rl_engine/integrations/orchestrators/areal/backend.py` | Implements `AReaLNumericsBackend` for AReaL's `areal.megatron_numerics_backends` entry point (`rl_kernel`) |
-| `rl_engine/integrations/orchestrators/areal/injection.py` | Pluggable attachment strategies (`cmd`, `env`, `native`, `auto`) |
+| `rl_engine/integrations/orchestrators/areal/injection.py` | Pluggable attachment strategies (`cmd`, `env` / `sitecustomize`, `native`, `auto`) |
 | `rl_engine/integrations/orchestrators/areal/worker_entry.py` | Drops into AReaL's `SchedulingSpec.cmd`: installs, then runs AReaL's RPC server |
 | `rl_engine/integrations/orchestrators/areal/launch.py` | Rewrites a copy of the AReaL YAML via the chosen injection strategy, publishes rollout switches, and starts AReaL |
 | `rl_engine/integrations/orchestrators/areal/mismatch.py` | Splits a training/rollout log-probability comparison into numerical drift and policy lag |
@@ -29,8 +29,9 @@ Pinned stock AReaL runs through `--injection cmd` or `--injection env` (the
 | `observe` | pass-through hooks only | stock AReaL | execution records, requires `--readback-dir` |
 | `strict` | attention, FFN, and log-probability (`R/R`) | RL-Kernel operators, fail closed | execution records when `--readback-dir` is set |
 
-`relaxed` is rejected: selecting a subset of groups needs the per-group switches
-of issue #872 task 2.
+`--mode strict --variant strict-no-attention` uses
+`attention=P/P, ffn=R/R, logp=R/R`. The default strict variant selects all
+three RL-Kernel routes.
 
 ## Run it
 
@@ -58,6 +59,11 @@ The wrapper writes that JSON beside the copy. Indirections such as
 already resolve to the rewritten entries; rollout keeps its own command, which
 AReaL builds from `vLLMConfig.build_cmd`.
 
+Repeat `--areal-override KEY=VALUE` to pass Hydra overrides after the generated
+`--config` argument. Quote a string containing spaces for Hydra as well as the
+shell, for example `--areal-override 'actor.path="/stage/model path"'`. Strict
+launch uses the overridden actor path when it reads the model vocabulary.
+
 ## Where this can be replaced
 
 `--injection` selects how the wrapper attaches to AReaL.
@@ -66,7 +72,7 @@ AReaL builds from `vLLMConfig.build_cmd`.
 | --- | --- | --- |
 | `auto` | picks `cmd` for `scheduler.type=local` and `env` for SPMD launchers | default on pinned stock AReaL |
 | `cmd` | repoints training `SchedulingSpec.cmd` at `worker_entry` | single-controller (`scheduler.type: local`) runs on stock AReaL |
-| `env` | writes `sitecustomize.py`, prepends it to training `PYTHONPATH`, sets `RLK_AREAL_CONFIG` and, in strict mode, `RL_KERNEL_AREAL_STRICT_AT_START=1`, and detaches any `rollout.scheduling_spec` alias to `actor.scheduling_spec` | SPMD runs (`areal.infra.launcher.local`, etc.) on stock AReaL |
+| `env` (alias `sitecustomize`) | writes `sitecustomize.py`, prepends it to training `PYTHONPATH`, sets `RLK_AREAL_CONFIG` and, in strict mode, `RL_KERNEL_AREAL_STRICT_AT_START=1`, and detaches any `rollout.scheduling_spec` alias to `actor.scheduling_spec` | SPMD runs (`areal.infra.launcher.local`, etc.) on stock AReaL |
 | `native` | activates `AReaLNumericsBackend` via `actor.megatron.numerics_backend: rl_kernel` and `actor.megatron.numerics_options` (plus `ref.megatron` unless `${actor.megatron}`), enforces `strict` chunked logits (`enable_chunked_logits: true`, positive `lm_head_loss_chunk_size`, default `1024`), merges rollout vars into `rollout.scheduling_spec[*].env_vars` (detaching `${actor.scheduling_spec}` / YAML anchors), and dispatches single-controller or SPMD without `worker_entry` or `sitecustomize.py` | AReaL builds carrying the `areal.megatron_numerics_backends` entry-point hook |
 
 Strict native injection requires the actor to use a Megatron backend. When
@@ -155,7 +161,10 @@ or `RL_KERNEL_VLLM_REAL_VOCAB_SIZE` to set the real size. If neither is set and
 `actor.path` is a local directory, the launcher reads `vocab_size` from its
 `config.json`. CLI and environment values for the same setting must agree.
 The canonical size must be even and divisible by canonical TP, with
-`0 < real_vocab_size < canonical_vocab_size`, and exports both
+`0 < real_vocab_size <= canonical_vocab_size`. Tied Qwen2 and Qwen3 rollout
+also require `padded_vocab_size % 64 == 0` for vLLM's
+`VocabParallelEmbedding`. The embedding's real and padded sizes must match
+the configured sizes. The launcher exports both
 `RL_KERNEL_VLLM_REAL_VOCAB_SIZE` and `RL_KERNEL_VLLM_PADDED_VOCAB_SIZE` on the
 rollout channel (as well as `rl_kernel_real_vocab_size` /
 `rl_kernel_canonical_vocab_size` in training config/options).
@@ -224,9 +233,10 @@ half that can catch a worker started by hand.
 `observe` and `strict` launches with `--readback-dir` require a fresh directory
 with no existing JSON files. Use a separate directory for each run.
 After a successful strict child exit, the launcher verifies every training and
-rollout readback. Each must show execution of attention, FFN, and log-probability
+rollout readback. Each must show execution of the variant's RL-Kernel routes
 and record the canonical TP and padded vocabulary from the launch configuration.
-A failed verdict returns a non-zero exit code.
+A failed verdict returns a non-zero exit code. `--verify-output PATH` saves
+the exact verdict JSON when the strict verification runs.
 
 For a standalone check of the routes and layout declared by existing readbacks, run
 
@@ -282,14 +292,59 @@ python -m rl_engine.integrations.orchestrators.areal.acceptance \
   --work-dir "$PWD/runs/acceptance"
 ```
 
-Each cell gets its own directory (one readback tree per arm, so one arm cannot mask another) and the run writes `acceptance.json` next to them: per cell the exit code, the readback count per target, and for every route its call count and backend id.
+Each cell gets its own directory. `acceptance.json` records each cell's exit
+code, readback counts, routes, and the exact `verify` result when strict
+verification runs. The command exits nonzero if any arm fails. Use
+`--injection native`, `--canonical-tp`, and repeatable `--areal-override`
+to forward launch settings. Built-in `--variant default` and
+`--variant strict-no-attention` select route plans for strict arms.
+Use `--variant NAME=CONFIG` for a separate schedule.
 
-The script does not judge. `verify` owns the verdict -- per run, from the readbacks -- and comparing arms over time is the run-manifest work of issue #872 task 9. What the matrix gives you is the evidence those two need, produced the same way every time.
+## Two-step GPU smoke
 
+Use `gsm8k-2step-native-smoke.yaml` for the native single-controller smoke.
+It runs Megatron and vLLM in separation mode on one visible GPU with disk
+weight updates, eager vLLM, and evaluation and checkpoint schedules disabled.
+The older `gsm8k-1gpu-native.yaml` is a launcher and injection example.
 
-## Validation scope
+| Device | Two-step training arms | Forward probes |
+| --- | --- | --- |
+| Hopper SM 90 | `off`, `observe`, full `strict` | Optional standalone Qwen3 rollout |
+| Blackwell SM 12.0, including RTX 5090 | `off`, `observe`, `strict-no-attention` | Full-strict standalone rollout and Megatron `compute_logp`. Optional standalone Qwen3 rollout |
 
-The pipeline configuration in this directory runs on **one** GPU with
-Qwen2.5-0.5B and does not exercise `strict`: without the compiled `_C` extension
-the strict routes fail closed by design. Numerical acceptance for the issue is
-Qwen3-8B on TP4, and it is reported where it was measured, not here.
+On SM 12.0, upstream FlashAttention 4 asserts during deterministic attention
+backward. The full-strict forward probe sets `RL_KERNEL_PRECOMPILE_FA4=0`
+in its subprocess to skip the training backward warmup. Megatron
+`compute_logp` scores the sampled rollout tokens with the matching policy
+weights, and the probe exits before PPO update. Its `probe.json` records
+the generated and unequal token counts, `logp_abs_diff_avg`,
+`logp_abs_diff_max`, and `extreme_frac_tau2` (the fraction of generated tokens
+with an absolute logprob difference greater than `ln(2)`). The standalone
+rollout probe exercises prefill and decode and records four sampled token
+logprobs.
+
+Use the Python environment with the RL-Kernel extension and the native AReaL
+numerics-hook build. Set `AREAL_DIR` to that AReaL checkout, `MODEL_PATH` to
+the local Qwen2.5-0.5B-Instruct directory, and `DATASET_PATH` to the local
+GSM8K source usable by AReaL for both train and test splits.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 OUTPUT_DIR=/abs/path/to/new-smoke-run \
+  python -m rl_engine.integrations.orchestrators.areal.gpu_smoke
+```
+
+`--dry-run --profile blackwell` prints the command plan on CPU. Add
+`--include-qwen3-rollout-probe --qwen3-model-path /abs/path/to/Qwen3-8B` to
+exercise that model too. The default canonical padded vocabulary is
+`151936`; set `--padded-vocab` if the target model's Megatron layout differs.
+
+The output contains each arm's `run.log`, a `gpu-smoke.json` with timing,
+per-step logprob metrics, readback verdicts and probe results, plus raw readbacks.
+Each training arm must complete every configured step and report the
+`compute_logp/r3/rollout_train_logp_abs_diff/avg` metric and train-step timing
+at each step. Absolute logprob difference averages must be at most 0.1. The
+forward probe also requires same-policy prompt and response tokens, a maximum
+absolute difference of at most 2.0, and an extreme fraction of at most 0.05.
+Each instrumented arm requires the exact worker count from its topology and
+positive real rollout calls for attention, FFN, and logprobs. Strict readbacks
+must show zero fallbacks. A failed arm makes the runner exit nonzero.

@@ -1,17 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Run task 4's two arms and report what each one produced.
-
-The acceptance line in issue #872 is comparative -- "sync and async runs pass with
-zero same-version mismatches in strict; native arm unchanged" -- so the thing worth
-automating is not a pass/fail but the pair: run the same configuration twice, once
-with the integration off and once strict, and lay the two readbacks side by side.
-
-This module only orchestrates: it calls :func:`launch.main` for each arm and then
-summarises the readback directory each arm wrote. Judging those readbacks is
-:mod:`verify`'s job, and comparing two runs is task 9's.
-"""
+"""Run the AReaL acceptance matrix and record launch and verification results."""
 
 from __future__ import annotations
 
@@ -21,6 +11,9 @@ import sys
 from typing import Any, Callable, Mapping, Sequence
 
 from rl_engine.integrations.orchestrators.areal import launch
+from rl_engine.integrations.orchestrators.areal.config import MODES, VARIANTS
+from rl_engine.integrations.orchestrators.areal.injection import STRATEGIES
+from rl_engine.integrations.orchestrators.areal.verify import RunVerdict
 
 DEFAULT_MODES = ("off", "strict")
 COMPARISON_NAME = "acceptance.json"
@@ -36,7 +29,12 @@ def summarise(readbacks: pathlib.Path) -> dict[str, Any]:
         "plans": {},
     }
     for path in sorted(readbacks.glob("*.json")):
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
         target = str(payload.get("target", "?"))
         rows["files"] += 1
         rows["targets"][target] = rows["targets"].get(target, 0) + 1
@@ -59,6 +57,9 @@ def run_arms(
     variants: Mapping[str, pathlib.Path] | None = None,
     real_vocab_size: int | None = None,
     canonical_vocab_size: int | None = None,
+    canonical_tp: int | None = None,
+    injection: str = "auto",
+    areal_overrides: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run every (variant, mode) pair into its own directory.
 
@@ -71,12 +72,16 @@ def run_arms(
     configurations: Mapping[str, pathlib.Path] = (
         {"": areal_config} if not variants else dict(variants)
     )
-    strict_vocab_args: list[str] = []
+    strict_args: list[str] = []
+    if canonical_tp is not None:
+        strict_args.extend(("--canonical-tp", str(canonical_tp)))
     if real_vocab_size is not None:
-        strict_vocab_args.extend(("--real-vocab-size", str(real_vocab_size)))
+        strict_args.extend(("--real-vocab-size", str(real_vocab_size)))
     if canonical_vocab_size is not None:
-        strict_vocab_args.extend(("--canonical-vocab-size", str(canonical_vocab_size)))
+        strict_args.extend(("--canonical-vocab-size", str(canonical_vocab_size)))
 
+    work_dir = work_dir.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
     result: dict[str, Any] = {"arms": {}, "configs": {}, "modes": list(modes)}
     for variant, config in configurations.items():
         result["configs"][variant or "base"] = str(config)
@@ -90,6 +95,8 @@ def run_arms(
                 str(config),
                 "--mode",
                 mode,
+                "--injection",
+                injection,
                 "--readback-dir",
                 str(readbacks),
                 "--work-dir",
@@ -97,10 +104,22 @@ def run_arms(
             ]
             if script:
                 argv += ["--script", script]
+            for override in areal_overrides:
+                argv.extend(("--areal-override", override))
             if mode == "strict":
-                argv.extend(strict_vocab_args)
-            exit_code = launch.main(argv, run=run)
+                argv.extend(strict_args)
+                if variant in VARIANTS:
+                    argv.extend(("--variant", variant))
+            verdicts: list[RunVerdict] = []
+            try:
+                exit_code = launch.main(argv, run=run, on_verify=verdicts.append)
+            except (OSError, ValueError, SystemExit) as error:
+                print(f"{label}: {error}", file=sys.stderr)
+                exit_code = 1
+
             summary = summarise(readbacks)
+            if verdicts:
+                summary["verify"] = verdicts[0].to_dict()
             summary["exit_code"] = exit_code
             summary["mode"] = mode
             summary["variant"] = variant or "base"
@@ -136,6 +155,9 @@ def _parse_args(argv: Sequence[str]) -> Any:
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--script", default=None)
     parser.add_argument("--modes", default=",".join(DEFAULT_MODES))
+    parser.add_argument("--injection", choices=STRATEGIES, default="auto")
+    parser.add_argument("--canonical-tp", type=int)
+    parser.add_argument("--areal-override", action="append", default=[], metavar="KEY=VAL")
     parser.add_argument(
         "--real-vocab-size", type=int, help="Real vocabulary size forwarded to strict arms"
     )
@@ -148,8 +170,8 @@ def _parse_args(argv: Sequence[str]) -> Any:
         "--variant",
         action="append",
         default=[],
-        metavar="NAME=CONFIG",
-        help="add a scheduling variant (e.g. sync=gsm8k-sync.yaml); repeatable",
+        metavar="NAME[=CONFIG]",
+        help="add default, strict-no-attention, or a named configuration; repeatable",
     )
     return parser.parse_args(list(argv))
 
@@ -157,11 +179,17 @@ def _parse_args(argv: Sequence[str]) -> Any:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     modes = tuple(mode.strip() for mode in args.modes.split(",") if mode.strip())
+    if not modes or any(mode not in MODES for mode in modes) or len(set(modes)) != len(modes):
+        raise SystemExit(f"--modes expects distinct values from {', '.join(MODES)}")
     variants: dict[str, pathlib.Path] = {}
     for item in args.variant:
-        name, _, path = item.partition("=")
-        if not name or not path:
-            raise SystemExit(f"--variant expects NAME=CONFIG, got {item!r}")
+        name, separator, path = item.partition("=")
+        if not name.replace("-", "").replace("_", "").isalnum() or name in variants:
+            raise SystemExit(f"invalid or duplicate --variant name: {name!r}")
+        if not separator and name in VARIANTS:
+            path = args.areal_config
+        if not path:
+            raise SystemExit(f"--variant expects {', '.join(VARIANTS)} or NAME=CONFIG")
         variants[name] = pathlib.Path(path)
     result = run_arms(
         areal_config=pathlib.Path(args.areal_config),
@@ -171,10 +199,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         variants=variants or None,
         real_vocab_size=args.real_vocab_size,
         canonical_vocab_size=args.canonical_vocab_size,
+        canonical_tp=args.canonical_tp,
+        injection=args.injection,
+        areal_overrides=args.areal_override,
     )
     print(describe(result))
     print(f"comparison: {result['comparison']}")
-    return 0
+    return int(any(arm["exit_code"] != 0 for arm in result["arms"].values()))
 
 
 __all__ = ["COMPARISON_NAME", "DEFAULT_MODES", "describe", "main", "run_arms", "summarise"]

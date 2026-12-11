@@ -54,6 +54,10 @@ class Topology:
     cp: int = 1
     source: str = ""
 
+    @property
+    def world_size(self) -> int:
+        return self.dp * self.pp * self.tp * self.cp
+
     def describe(self, role: str) -> str:
         return f"{role} (TP={self.tp}, from {self.source!r})"
 
@@ -194,6 +198,38 @@ def training_topologies(document: Mapping[str, Any], roles: Iterable[str]) -> li
     return topologies
 
 
+def worker_counts(document: Mapping[str, Any], *, local: bool) -> dict[str, int]:
+    training = training_topologies(document, ("actor",))
+    count = training[0].world_size
+    rollout = document.get("rollout")
+    if not isinstance(rollout, Mapping) or "backend" not in rollout:
+        raise ParallelismError("rollout.backend is required to determine worker counts")
+    rollout_allocation = parse_backend(
+        resolve_backend(document, rollout["backend"]), role="rollout"
+    )
+    if rollout_allocation.cp != 1:
+        raise ParallelismError("rollout does not support context-parallel worker counts")
+
+    ref = document.get("ref")
+    actor = document["actor"]
+    kl_ctl = resolve_reference(document, actor.get("kl_ctl", 0.1))
+    if local and isinstance(ref, Mapping) and float(kl_ctl) > 0:
+        ref_allocation = parse_backend(resolve_backend(document, ref.get("backend")), role="ref")
+        strategy = resolve_reference(document, ref.get("scheduling_strategy"))
+        shared_ranks = (
+            isinstance(strategy, Mapping)
+            and strategy.get("type") == "colocation"
+            and strategy.get("target") == "actor"
+            and strategy.get("fork", True) is False
+        )
+        if shared_ranks:
+            if ref_allocation.world_size != count:
+                raise ParallelismError("colocated actor and ref must have the same worker count")
+        else:
+            count += ref_allocation.world_size
+    return {"training": count, "rollout": rollout_allocation.world_size}
+
+
 def canonical_tp(
     training: Iterable[Topology],
     rollout: Topology,
@@ -297,4 +333,5 @@ __all__ = [
     "resolve_reference",
     "resolve_reference_chain",
     "training_topologies",
+    "worker_counts",
 ]

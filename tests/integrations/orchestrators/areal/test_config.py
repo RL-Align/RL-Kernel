@@ -247,12 +247,13 @@ def test_an_unusable_canonical_layout_is_refused(value) -> None:
         ArealConfig.from_mapping({MODE_FIELD: "strict", CANONICAL_TP_FIELD: value})
 
 
-def test_strict_reads_the_real_vocabulary_paired_with_the_padded_one() -> None:
+@pytest.mark.parametrize("real", [151643, 151936])
+def test_strict_reads_the_real_vocabulary_paired_with_the_padded_one(real: int) -> None:
     config = ArealConfig.from_mapping(
-        {MODE_FIELD: "strict", REAL_VOCAB_FIELD: 151643, CANONICAL_VOCAB_FIELD: 151936}
+        {MODE_FIELD: "strict", REAL_VOCAB_FIELD: real, CANONICAL_VOCAB_FIELD: 151936}
     )
 
-    assert config.real_vocab_size == 151643
+    assert config.real_vocab_size == real
     assert config.canonical_vocab_size == 151936
 
 
@@ -286,9 +287,9 @@ def test_an_unusable_real_vocabulary_is_refused(value) -> None:
         )
 
 
-@pytest.mark.parametrize("real, padded", [(151936, 151936), (151937, 151936), (151643, 151937)])
+@pytest.mark.parametrize("real, padded", [(151937, 151936), (151643, 151937)])
 def test_a_vocabulary_pair_the_lm_head_cannot_shard_is_refused(real: int, padded: int) -> None:
-    with pytest.raises(ValueError, match="must be smaller than an even"):
+    with pytest.raises(ValueError, match="positive and at most the even"):
         ArealConfig.from_mapping(
             {MODE_FIELD: "strict", REAL_VOCAB_FIELD: real, CANONICAL_VOCAB_FIELD: padded}
         )

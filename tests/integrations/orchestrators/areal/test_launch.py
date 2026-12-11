@@ -64,6 +64,7 @@ actor:
       env_vars: {}
 ref:
   backend: ${actor.backend}
+  scheduling_strategy: {type: colocation, target: actor, fork: false}
   scheduling_spec: ${actor.scheduling_spec}
 rollout:
   backend: vllm:d4p1t1
@@ -519,7 +520,11 @@ def test_a_strict_run_with_two_context_parallelisms_is_refused(tmp_path: Path) -
 
 
 def _write_readbacks(
-    directory: Path, *, calls: int = 1, modules: tuple[str, ...] = ("attention", "ffn", "logp")
+    directory: Path,
+    *,
+    calls: int = 1,
+    modules: tuple[str, ...] = ("attention", "ffn", "logp"),
+    workers: int = 4,
 ) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     for target, framework in (("training", "megatron"), ("rollout", "vllm")):
@@ -560,9 +565,10 @@ def _write_readbacks(
                 for module in cases
             },
         }
-        (directory / f"{framework}-{target}-1.json").write_text(
-            json.dumps(payload), encoding="utf-8"
-        )
+        for worker in range(workers):
+            (directory / f"{framework}-{target}-{worker}.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
 
 
 def _run_launch(
@@ -670,14 +676,14 @@ def test_a_failing_launcher_is_not_relabelled(areal_config: Path, tmp_path: Path
     )
 
 
-def test_a_non_strict_run_is_not_judged(areal_config: Path, tmp_path: Path) -> None:
+def test_observe_requires_native_operator_calls(areal_config: Path, tmp_path: Path) -> None:
     readback = tmp_path / "readbacks"
 
     def run(command, environment):
         _write_readbacks(readback, calls=0)
         return 0
 
-    assert _run_launch(tmp_path, areal_config, mode="observe", readback=readback, run=run) == 0
+    assert _run_launch(tmp_path, areal_config, mode="observe", readback=readback, run=run) == 1
 
 
 def test_a_strict_run_without_readbacks_warns_instead_of_claiming_readiness(
@@ -940,10 +946,13 @@ def test_real_vocab_size_cli_and_canonical_vocab_flow_to_channels(
     assert rollout_env[PADDED_VOCAB_ENV] == "151936"
 
 
-def test_local_config_json_resolves_real_vocab_size_in_strict_mode(tmp_path: Path) -> None:
+@pytest.mark.parametrize("real", [151643, 151936])
+def test_local_config_json_resolves_real_vocab_size_in_strict_mode(
+    tmp_path: Path, real: int
+) -> None:
     model_dir = tmp_path / "local-model"
     model_dir.mkdir()
-    (model_dir / "config.json").write_text(json.dumps({"vocab_size": 151643}), encoding="utf-8")
+    (model_dir / "config.json").write_text(json.dumps({"vocab_size": real}), encoding="utf-8")
     cfg = tmp_path / "local-model.yaml"
     cfg.write_text(
         f"model_dir: {model_dir}\n" + AREAL_CONFIG.replace("Qwen/Qwen3-8B", "${model_dir}"),
@@ -952,12 +961,12 @@ def test_local_config_json_resolves_real_vocab_size_in_strict_mode(tmp_path: Pat
 
     plan = _prepare(cfg, tmp_path, mode="strict", real_vocab_size=None)
 
-    assert plan.real_vocab_size == 151643
+    assert plan.real_vocab_size == real
     payload = json.loads(plan.config_path.read_text(encoding="utf-8"))
-    assert payload[REAL_VOCAB_FIELD] == 151643
-    assert plan.environment[REAL_VOCAB_ENV] == "151643"
+    assert payload[REAL_VOCAB_FIELD] == real
+    assert plan.environment[REAL_VOCAB_ENV] == str(real)
     assert plan.environment[PADDED_VOCAB_ENV] == "151936"
-    assert "real vocab=151643" in plan.describe()
+    assert f"real vocab={real}" in plan.describe()
 
 
 def test_local_config_json_real_vocab_without_canonical_vocab_is_refused(
@@ -1029,8 +1038,13 @@ def test_real_vocab_size_conflicts_are_refused(
         )
 
     monkeypatch.delenv(REAL_VOCAB_ENV, raising=False)
-    for bad_real, bad_padded in ((151936, 151936), (151643, 151937)):
-        with pytest.raises(SystemExit, match="must be smaller than an even"):
+    for bad_real, bad_padded, match in (
+        (0, 151936, "must be a positive integer"),
+        (-1, 151936, "must be a positive integer"),
+        (151938, 151936, "positive and at most the even"),
+        (151643, 151937, "positive and at most the even"),
+    ):
+        with pytest.raises(SystemExit, match=match):
             _prepare(
                 areal_config,
                 tmp_path,
@@ -1047,3 +1061,125 @@ def test_real_vocab_size_conflicts_are_refused(
             readback_dir=str(tmp_path / "readbacks"),
             real_vocab_size=151643,
         )
+
+
+def test_native_strict_variant_and_cli_overrides(tmp_path, areal_config):
+    model = tmp_path / "model with spaces"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"vocab_size": REAL_VOCAB}))
+    original = areal_config.read_bytes()
+    overrides = [f"actor.path={json.dumps(str(model))}", "+total_train_steps=2"]
+    work = tmp_path / "generated"
+    readbacks = tmp_path / "readbacks"
+    verify_json = tmp_path / "verify.json"
+
+    def run(command, environment):
+        assert command == [
+            "/opt/python",
+            "train.py",
+            "--config",
+            str(work / launch.CONFIG_YAML_NAME),
+            *overrides,
+        ]
+        assert environment["RL_KERNEL_ATTENTION_CASE"] == "P/P"
+        assert environment["RL_KERNEL_FFN_CASE"] == environment["RL_KERNEL_LOGP_CASE"] == "R/R"
+        assert environment[REAL_VOCAB_ENV] == str(REAL_VOCAB)
+        _write_readbacks(readbacks, modules=("ffn", "logp"))
+        return 0
+
+    assert (
+        launch.main(
+            [
+                "--areal-config",
+                str(areal_config),
+                "--mode",
+                "strict",
+                "--variant",
+                "strict-no-attention",
+                "--injection",
+                "native",
+                "--script",
+                "train.py",
+                "--python",
+                "/opt/python",
+                "--canonical-vocab-size",
+                str(CANONICAL_VOCAB),
+                "--readback-dir",
+                str(readbacks),
+                "--work-dir",
+                str(work),
+                "--verify-output",
+                str(verify_json),
+                "--areal-override",
+                overrides[0],
+                "--areal-override",
+                overrides[1],
+            ],
+            run=run,
+        )
+        == 0
+    )
+    rewritten = yaml.safe_load((work / launch.CONFIG_YAML_NAME).read_text())
+    worker_config = rewritten["actor"]["megatron"]["numerics_options"]
+    assert ArealConfig.from_mapping(worker_config).plan.cases["attention"].case_id == "P/P"
+    assert areal_config.read_bytes() == original
+    assert json.loads(verify_json.read_text())["ok"] is True
+
+
+def test_strict_launch_rejects_missing_sibling_workers(areal_config, tmp_path, capsys):
+    def run(_command, environment):
+        _write_readbacks(Path(environment["RL_KERNEL_READBACK_DIR"]), workers=3)
+        return 0
+
+    assert (
+        _run_launch(tmp_path, areal_config, mode="strict", readback=tmp_path / "readbacks", run=run)
+        == 1
+    )
+    assert "training: expected 4 worker readbacks, found 3" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("override", "training"),
+    [
+        ((), 4),
+        (("ref.scheduling_strategy={type: colocation, target: actor}",), 8),
+        (("ref.scheduling_strategy.fork=true",), 8),
+        (("ref.scheduling_strategy.type=separation",), 8),
+        (("ref.scheduling_strategy.type=separation", "actor.kl_ctl=0"), 4),
+    ],
+)
+def test_observe_counts_resolved_local_processes(areal_config, tmp_path, override, training):
+    plan = launch.prepare(
+        areal_config=areal_config,
+        mode="observe",
+        readback_dir=str(tmp_path / "readbacks"),
+        script="examples/math/gsm8k_rl.py",
+        areal_overrides=(*override, "rollout.backend=vllm:d2p2t3"),
+    )
+    assert plan.expected_worker_counts == {"training": training, "rollout": 12}
+
+
+@pytest.mark.parametrize(
+    ("configured_real", "padded", "message"),
+    [
+        (130, 130, "multiple of 64"),
+        (192, 192, "real vocabulary 192 does not match model vocab_size 130"),
+    ],
+)
+def test_local_tied_qwen_vocab_is_checked_before_launch(tmp_path, configured_real, padded, message):
+    model = tmp_path / "local-model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "vocab_size": 130, "tie_word_embeddings": True})
+    )
+    config = tmp_path / "local-model.yaml"
+    config.write_text(AREAL_CONFIG.replace("Qwen/Qwen3-8B", str(model)))
+    with pytest.raises(SystemExit, match=message):
+        launch.prepare(
+            areal_config=config,
+            mode="strict",
+            real_vocab_size=configured_real,
+            canonical_vocab_size=padded,
+            work_dir=tmp_path / "work",
+        )
+    assert not (tmp_path / "work").exists()

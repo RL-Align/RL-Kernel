@@ -742,13 +742,20 @@ def test_lm_head_logprobs_fn_vocab_cross_checks(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(RuntimeError, match="local_vocab \\* tp_world"):
         backend.lm_head_logprobs_fn(engine, _default_areal_fn)
 
-    backend, engine = _setup({}, 128, 128, local_vocab=128)
-    with pytest.raises(ValueError, match="smaller than an even"):
-        backend.lm_head_logprobs_fn(engine, _default_areal_fn)
+    backend, engine = _setup({}, 128, 128)
+    adapter = backend.lm_head_logprobs_fn(engine, _default_areal_fn)
+    assert isinstance(adapter, ChunkedLMHeadAdapter)
+    assert adapter.real_vocab_size == adapter.padded_vocab_size == 128
 
-    backend, engine = _setup({}, 100, 129, local_vocab=129)
-    with pytest.raises(ValueError, match="smaller than an even"):
-        backend.lm_head_logprobs_fn(engine, _default_areal_fn)
+    for real in (0, -1):
+        backend, engine = _setup({}, real, 128)
+        with pytest.raises(RuntimeError, match="vocab_size must be positive"):
+            backend.lm_head_logprobs_fn(engine, _default_areal_fn)
+
+    for real, padded in ((130, 128), (100, 129)):
+        backend, engine = _setup({}, real, padded, local_vocab=padded)
+        with pytest.raises(ValueError, match="positive and at most the even"):
+            backend.lm_head_logprobs_fn(engine, _default_areal_fn)
 
     # Derived padded_vocab_size when tf_config.padded_vocab_size and canonical_vocab_size are unset
     backend, engine = _setup({}, 100, None, local_vocab=128)
@@ -843,7 +850,10 @@ def test_adapter_end_to_end_multi_chunk_temperature_bias_and_readback(
     assert integration.readback()["operators"]["logp"]["call_count"] == 3
 
 
-def test_adapter_skip_bias_add_ignores_bias(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("bias_mode", ["skip_bias_add", "te_return_bias", "empty"])
+def test_adapter_drops_separate_or_empty_bias(
+    monkeypatch: pytest.MonkeyPatch, bias_mode: str
+) -> None:
     torch.manual_seed(11)
     integration = _make_strict_integration()
     monkeypatch.setattr(megatron_operators, "_require_nvidia_cuda", lambda *_a: None)
@@ -854,8 +864,10 @@ def test_adapter_skip_bias_add_ignores_bias(monkeypatch: pytest.MonkeyPatch) -> 
     )
     monkeypatch.setattr(backend_module, "_chunked_output_type", lambda: _FakeChunkedOutput)
 
-    bias = torch.full((16,), 5.0, dtype=torch.bfloat16, requires_grad=True)
-    layer_skip = _make_output_layer(local_vocab=16, hidden_dim=8, bias=bias, skip_bias_add=True)
+    bias = torch.full((0 if bias_mode == "empty" else 16,), 5.0, requires_grad=True)
+    layer_skip = _make_output_layer(local_vocab=16, hidden_dim=8, bias=bias)
+    if bias_mode != "empty":
+        setattr(layer_skip, bias_mode, True)
     layer_nobias = _make_output_layer(local_vocab=16, hidden_dim=8, bias=None, skip_bias_add=False)
     layer_nobias.weight = layer_skip.weight
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -36,6 +37,7 @@ class FileVerdict:
     framework: str
     selected: tuple[str, ...]
     issues: tuple[str, ...]
+    call_counts: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -48,6 +50,7 @@ class FileVerdict:
             "framework": self.framework,
             "selected": list(self.selected),
             "issues": list(self.issues),
+            "call_counts": dict(self.call_counts),
             "ok": self.ok,
         }
 
@@ -60,6 +63,8 @@ class RunVerdict:
     unreadable: tuple[str, ...] = field(default=())
     expected_targets: tuple[str, ...] = DEFAULT_EXPECTED_TARGETS
     layout_issues: tuple[str, ...] = field(default=())
+    expected_worker_counts: Mapping[str, int] = field(default_factory=dict)
+    worker_count_issues: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -67,6 +72,7 @@ class RunVerdict:
             not self.missing_targets
             and not self.unreadable
             and not self.layout_issues
+            and not self.worker_count_issues
             and all(f.ok for f in self.files)
         )
 
@@ -80,6 +86,7 @@ class RunVerdict:
             for issue in verdict.issues:
                 problems.append(f"{verdict.path.name} ({verdict.target}): {issue}")
         problems.extend(self.layout_issues)
+        problems.extend(self.worker_count_issues)
         return problems
 
     def to_dict(self) -> dict[str, Any]:
@@ -91,6 +98,8 @@ class RunVerdict:
             "missing_targets": list(self.missing_targets),
             "unreadable": list(self.unreadable),
             "layout_issues": list(self.layout_issues),
+            "expected_worker_counts": dict(self.expected_worker_counts),
+            "worker_count_issues": list(self.worker_count_issues),
             "failures": self.failures(),
             "files": [verdict.to_dict() for verdict in self.files],
         }
@@ -107,10 +116,12 @@ def _load(path: Path) -> Mapping[str, Any] | None:
 def check_directory(
     directory: str | Path,
     *,
-    expected_targets: Iterable[str] = DEFAULT_EXPECTED_TARGETS,
+    expected_targets: Iterable[str] | None = None,
+    expected_worker_counts: Mapping[str, int] | None = None,
     require_strict: bool = True,
     expected_routes: Iterable[str] | None = None,
     expected_layout: Mapping[str, Any] | None = None,
+    require_observation: bool = False,
 ) -> RunVerdict:
     """Read every ``*.json`` readback in ``directory`` and judge the run.
 
@@ -119,33 +130,68 @@ def check_directory(
     and the canonical layout each expected target must record.
     """
     root = Path(directory)
-    expected = tuple(expected_targets)
+    counts = dict(expected_worker_counts or {})
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        raise ValueError("expected worker counts must be nonnegative integers")
+    targets = DEFAULT_EXPECTED_TARGETS if expected_targets is None else expected_targets
+    expected = tuple(dict.fromkeys((*targets, *counts)))
+    check_empty = (
+        require_strict or require_observation or expected_targets is not None or bool(counts)
+    )
     required_routes = set(expected_routes) if expected_routes is not None else set()
-    if not root.is_dir():
-        return RunVerdict(
-            directory=root,
-            missing_targets=expected,
-            unreadable=(f"{root} is not a directory",),
-            expected_targets=expected,
-        )
-
     verdicts: list[FileVerdict] = []
     layouts: dict[str, list[Any]] = {}
-    unreadable: list[str] = []
-    for path in sorted(root.glob("*.json")):
+    unreadable = [] if root.is_dir() else [f"{root} is not a directory"]
+    by_target: Counter[str] = Counter()
+    for path in sorted(root.rglob("*.json")):
         payload = _load(path)
         if payload is None:
             unreadable.append(str(path))
             continue
         target = str(payload.get("target", ""))
+        operators = payload.get("operators")
+        issues: list[str] = []
+        if not isinstance(operators, Mapping) or not operators:
+            if check_empty or not target:
+                issues.append("empty or missing operators")
+        call_counts = (
+            {
+                module: operator["call_count"]
+                for module, operator in operators.items()
+                if isinstance(operator, Mapping) and type(operator.get("call_count")) is int
+            }
+            if isinstance(operators, Mapping)
+            else {}
+        )
         if target not in expected:
-            # A readback for another role is not evidence for this claim, but it
-            # is not a failure either; it is simply out of scope.
+            if counts or not target:
+                issues.append("unexpected readback target")
+            if issues:
+                verdicts.append(
+                    FileVerdict(
+                        path,
+                        target,
+                        str(payload.get("framework", "")),
+                        (),
+                        tuple(issues),
+                        call_counts,
+                    )
+                )
             continue
+        by_target[target] += 1
         layout = payload.get("canonical_layout")
         layouts.setdefault(target, []).append(layout)
-        selected = tuple(selected_modules(payload))
-        issues = list(strict_readiness_issues(payload))
+        selected: tuple[str, ...] = ()
+        try:
+            selected = tuple(selected_modules(payload))
+            issues.extend(strict_readiness_issues(payload))
+        except (AttributeError, TypeError, ValueError) as error:
+            issues.append(f"invalid readback: {error}")
+        if require_observation:
+            if selected:
+                issues.append("observation selected RL-Kernel routes")
+            if not any(count > 0 for count in call_counts.values()):
+                issues.append("observation recorded no operator calls")
         if require_strict:
             if not selected:
                 issues.append("plan selects no RL-Kernel route")
@@ -155,6 +201,13 @@ def check_directory(
                     "plan is missing expected RL-Kernel routes: "
                     + ", ".join(sorted(missing_routes))
                 )
+            if expected_routes is not None:
+                unexpected_routes = set(selected).difference(required_routes)
+                if unexpected_routes:
+                    issues.append(
+                        "plan selects unexpected RL-Kernel routes: "
+                        + ", ".join(sorted(unexpected_routes))
+                    )
         if expected_layout is not None and layout != expected_layout:
             issues.append(
                 f"canonical layout {layout!r} does not match expected {expected_layout!r}"
@@ -166,11 +219,18 @@ def check_directory(
                 framework=str(payload.get("framework", "")),
                 selected=selected,
                 issues=tuple(issues),
+                call_counts=call_counts,
             )
         )
 
-    present = {verdict.target for verdict in verdicts}
-    missing = tuple(target for target in expected if target not in present)
+    missing = tuple(
+        target for target in expected if not by_target[target] and counts.get(target, 1)
+    )
+    count_issues = tuple(
+        f"{target}: expected {count} worker readbacks, found {by_target[target]}"
+        for target, count in counts.items()
+        if by_target[target] != count
+    )
     layout_issues = (
         _layout_issues(layouts, expected) if require_strict and expected_layout is None else ()
     )
@@ -181,6 +241,8 @@ def check_directory(
         unreadable=tuple(unreadable),
         expected_targets=expected,
         layout_issues=layout_issues,
+        expected_worker_counts=counts,
+        worker_count_issues=count_issues,
     )
 
 
@@ -235,15 +297,26 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="Do not require the plan to select an RL-Kernel route",
     )
+    for target in DEFAULT_EXPECTED_TARGETS:
+        parser.add_argument(f"--expected-{target}-workers", type=int)
     parser.add_argument("--json", action="store_true", help="Print the verdict as JSON")
-    return parser.parse_args(list(argv))
+    args = parser.parse_args(list(argv))
+    args.worker_counts = {
+        target: count
+        for target in DEFAULT_EXPECTED_TARGETS
+        if (count := getattr(args, f"expected_{target}_workers")) is not None
+    }
+    if any(count < 0 for count in args.worker_counts.values()):
+        parser.error("expected worker counts must be nonnegative")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     verdict = check_directory(
         args.readbacks,
-        expected_targets=tuple(args.targets) if args.targets else DEFAULT_EXPECTED_TARGETS,
+        expected_targets=args.targets,
+        expected_worker_counts=args.worker_counts or None,
         require_strict=not args.allow_native,
     )
     if args.json:

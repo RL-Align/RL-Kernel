@@ -49,6 +49,29 @@ _DEFAULT_LOGP_HOOK_ID = (
 )
 
 
+def _normalize_optional_bias(bias: torch.Tensor | None) -> torch.Tensor | None:
+    return None if isinstance(bias, torch.Tensor) and bias.numel() == 0 else bias
+
+
+def _module_skips_bias_add(module: Any) -> bool:
+    return any(
+        bool(getattr(module, name, False))
+        for name in ("skip_bias_add", "te_return_bias", "return_bias")
+    )
+
+
+def _add_optional_bias(output: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    return output if bias is None else (output + bias).to(output.dtype)
+
+
+def _returned_projection_bias(
+    output: torch.Tensor, bias: torch.Tensor | None, skip_bias_add: bool
+) -> torch.Tensor | None:
+    if not skip_bias_add or bias is None:
+        return None
+    return bias if bias.dtype == output.dtype else bias.to(dtype=output.dtype)
+
+
 def _alignment_diagnostics_enabled() -> bool:
     value = os.getenv(
         "RL_KERNEL_LAYER_ALIGNMENT_DIAGNOSTICS",
@@ -585,8 +608,7 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
             ctx.batch_major = False
         weight_2d = weight.contiguous()
         output_2d = det_gemm_linear(input_2d, weight_2d)
-        if bias is not None:
-            output_2d = (output_2d.float() + bias.float().reshape(1, -1)).to(torch.bfloat16)
+        output_2d = _add_optional_bias(output_2d, bias)
         ctx.save_for_backward(input_2d, weight_2d)
         ctx.input_shape = input_value.shape
         ctx.input_dtype = input_value.dtype
@@ -662,6 +684,7 @@ def strict_tp_lm_head_logits(
             f"strict TP LM head hidden width {hidden.shape[-1]} does not match weight "
             f"width {weight.shape[-1]}"
         )
+    bias = _normalize_optional_bias(bias)
     if bias is not None and bias.numel() != weight.shape[0]:
         raise ValueError(
             f"strict TP LM head bias has {bias.numel()} entries, expected {weight.shape[0]}"
@@ -771,13 +794,12 @@ def _patch_strict_attention_projections(
             )
         )
         output = output_2d.reshape(*input_value.shape[:-1], weight.shape[0])
-        return output if bias is None else output + bias
+        return _add_optional_bias(output, bias)
 
     def deterministic_output_projection(
         module: Any,
         input_value: torch.Tensor,
         weight: torch.Tensor,
-        bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Use the configured canonical TP tree for row-parallel projection."""
 
@@ -790,7 +812,7 @@ def _patch_strict_attention_projections(
             )
         chunks = canonical_tp // tp_world
         if chunks == 1:
-            return deterministic_projection(input_value, weight, bias)
+            return deterministic_projection(input_value, weight, None)
         if input_value.size(-1) % chunks or weight.size(1) != input_value.size(-1):
             raise RuntimeError("strict Attention output projection cannot form canonical TP chunks")
         chunk_width = input_value.size(-1) // chunks
@@ -806,8 +828,7 @@ def _patch_strict_attention_projections(
             partials = [
                 partials[index] + partials[index + 1] for index in range(0, len(partials), 2)
             ]
-        output = partials[0]
-        return output if bias is None else output + bias
+        return partials[0]
 
     def record_collective_backend(core_attention: Any, attribute: str, backend: str) -> None:
         if core_attention is not None:
@@ -875,7 +896,7 @@ def _patch_strict_attention_projections(
             getattr(config, "sequence_parallel", False)
         )
 
-    def local_qkv_forward(
+    def qkv_forward(
         module: Any,
         input_value: torch.Tensor,
         weight: torch.Tensor | None = None,
@@ -891,33 +912,39 @@ def _patch_strict_attention_projections(
             raise RuntimeError("strict Attention QKV requires an allocated weight")
         core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
         copied = strict_tp_copy(module, core_attention, input_value)
-        skip_bias_add = bool(getattr(module, "skip_bias_add", False))
-        bias = None if skip_bias_add else getattr(module, "bias", None)
+        skip_bias_add = _module_skips_bias_add(module)
+        bias = _normalize_optional_bias(getattr(module, "bias", None))
         output = deterministic_projection(
             copied,
             selected_weight,
-            bias,
+            None if skip_bias_add else bias,
             column_tp_world=_tp_world_size(_module_tp_group(module)),
         )
-        return output, getattr(module, "bias", None) if skip_bias_add else None
+        return output, _returned_projection_bias(output, bias, skip_bias_add)
+
+    def projection_forward(
+        module: Any,
+        input_value: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight = getattr(module, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            raise RuntimeError("strict Attention output projection requires an allocated weight")
+        core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
+        output = deterministic_output_projection(module, input_value, weight)
+        output = strict_tp_reduce(module, core_attention, output)
+        skip_bias_add = _module_skips_bias_add(module)
+        bias = _normalize_optional_bias(getattr(module, "bias", None))
+        if not skip_bias_add:
+            output = _add_optional_bias(output, bias)
+        return output, _returned_projection_bias(output, bias, skip_bias_add)
 
     def local_projection_forward(
         module: Any,
         input_value: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not bool(getattr(module, "input_is_parallel", False)):
+        if not getattr(module, "input_is_parallel", False):
             raise RuntimeError("strict Attention output projection requires TP-sharded input")
-        weight = getattr(module, "weight", None)
-        if not isinstance(weight, torch.Tensor):
-            raise RuntimeError("strict Attention output projection requires an allocated weight")
-        core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
-        output = deterministic_output_projection(module, input_value, weight, None)
-        output = strict_tp_reduce(module, core_attention, output)
-        skip_bias_add = bool(getattr(module, "skip_bias_add", False))
-        bias = getattr(module, "bias", None)
-        if not skip_bias_add and bias is not None:
-            output = output + bias
-        return output, bias if skip_bias_add else None
+        return projection_forward(module, input_value)
 
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         attention_init(instance, *args, **kwargs)
@@ -960,34 +987,27 @@ def _patch_strict_attention_projections(
                 _MEGATRON_TP_OUTPUT_PROJECTION_COLLECTIVE_ATTR,
                 callback_backend(reduce_from_tp),
             )
-        if hasattr(qkv, "layer_norm_weight"):
+        fused_qkv = hasattr(qkv, "layer_norm_weight")
+        if fused_qkv:
 
             def te_qkv_forward(module: Any, input_value: torch.Tensor) -> Any:
                 normalized = _fused_rms_norm_input(module, input_value, "linear_qkv")
-                normalized = strict_tp_copy(module, core_attention, normalized)
-                return (
-                    deterministic_projection(
-                        normalized,
-                        module.weight,
-                        None,
-                        column_tp_world=_tp_world_size(_module_tp_group(module)),
-                    ),
-                    None,
-                )
-
-            def te_projection_forward(module: Any, input_value: torch.Tensor) -> Any:
-                output = deterministic_output_projection(module, input_value, module.weight, None)
-                return strict_tp_reduce(module, core_attention, output), None
+                return qkv_forward(module, normalized)
 
             qkv.forward = MethodType(te_qkv_forward, qkv)
-            projection.forward = MethodType(te_projection_forward, projection)
         else:
-            # Per-instance forwards bypass Megatron's arithmetic collectives.
-            qkv.allreduce_dgrad = False
+            if isinstance(qkv, column_linear_cls):
+                qkv.allreduce_dgrad = False
             if callable(getattr(qkv, "forward", None)):
-                qkv.forward = MethodType(local_qkv_forward, qkv)
-            if callable(getattr(projection, "forward", None)):
-                projection.forward = MethodType(local_projection_forward, projection)
+                qkv.forward = MethodType(qkv_forward, qkv)
+
+        te_projection = hasattr(projection, "te_return_bias") or any(
+            cls.__module__.split(".")[0] == "transformer_engine" for cls in type(projection).__mro__
+        )
+        if fused_qkv or te_projection:
+            projection.forward = MethodType(projection_forward, projection)
+        elif callable(getattr(projection, "forward", None)):
+            projection.forward = MethodType(local_projection_forward, projection)
 
     def column_forward_impl_wrapped(
         instance: Any,
@@ -1002,7 +1022,7 @@ def _patch_strict_attention_projections(
             return deterministic_projection(
                 input,
                 weight,
-                kwargs.get("bias"),
+                _normalize_optional_bias(kwargs.get("bias")),
                 column_tp_world=_tp_world_size(_module_tp_group(instance)),
             )
         return column_forward_impl(instance, input, weight, *args, **kwargs)
@@ -1015,7 +1035,7 @@ def _patch_strict_attention_projections(
         **kwargs: Any,
     ) -> torch.Tensor:
         if hasattr(instance, _STRICT_ATTENTION_PROJECTION_MARKER):
-            return deterministic_output_projection(instance, input, weight, kwargs.get("bias"))
+            return deterministic_output_projection(instance, input, weight)
         return row_forward_impl(instance, input, weight, *args, **kwargs)
 
     setattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER, attention_init)
@@ -1115,10 +1135,13 @@ def _patch_strict_logp_output_layer(
             getattr(instance, "disable_grad_reduce", False)
         ):
             raise RuntimeError("strict reusable TP LM head requires ordinary TP dgrad reduction")
-        bias = instance.bias if not instance.skip_bias_add else None
-        output = strict_tp_lm_head_logits(input_, output_weight, bias, instance.tp_group)
+        bias = _normalize_optional_bias(getattr(instance, "bias", None))
+        skip_bias_add = _module_skips_bias_add(instance)
+        output = strict_tp_lm_head_logits(
+            input_, output_weight, None if skip_bias_add else bias, instance.tp_group
+        )
         instance._rl_kernel_local_logits = output
-        output_bias = instance.bias if instance.skip_bias_add else None
+        output_bias = bias if skip_bias_add else None
         return output, output_bias
 
     wrapped.__name__ = getattr(original, "__name__", "forward")

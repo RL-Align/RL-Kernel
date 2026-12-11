@@ -19,10 +19,11 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -40,8 +41,11 @@ from rl_engine.integrations.orchestrators.areal.config import (
     READBACK_FIELD,
     REAL_VOCAB_ENV,
     REAL_VOCAB_FIELD,
+    VARIANT_FIELD,
+    VARIANTS,
     ArealConfig,
     check_vocab_layout,
+    tied_qwen_embeddings,
 )
 from rl_engine.integrations.orchestrators.areal.injection import (
     DEFAULT_LAUNCHER_MODULE,
@@ -56,7 +60,7 @@ from rl_engine.integrations.orchestrators.areal.install import (
     EXPORTED_ENVIRON,
     export_rollout_environment,
 )
-from rl_engine.integrations.orchestrators.areal.verify import check_directory
+from rl_engine.integrations.orchestrators.areal.verify import RunVerdict, check_directory
 from rl_engine.runtime.plan import Implementation
 
 logger = logging.getLogger(__name__)
@@ -92,10 +96,13 @@ class LaunchPlan:
     canonical_vocab_size: int | None = None
     real_vocab_size: int | None = None
     expected_routes: tuple[str, ...] = ()
+    variant: str = "default"
+    expected_worker_counts: Mapping[str, int] = field(default_factory=dict)
 
     def describe(self) -> str:
         lines = [
             f"mode:    {self.mode}",
+            f"variant: {self.variant}",
             f"inject:  {self.injection}",
             f"config:  {self.config_path}",
             f"yaml:    {self.yaml_path}",
@@ -125,6 +132,9 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Optional AReaL training script argument (e.g. examples/math/gsm8k_rl.py)",
     )
     parser.add_argument("--mode", required=True, choices=MODES)
+    parser.add_argument("--variant", choices=VARIANTS, default="default")
+    parser.add_argument("--verify-output", type=Path, help="Write the worker verification JSON")
+    parser.add_argument("--areal-override", action="append", default=[], metavar="KEY=VAL")
     parser.add_argument(
         "--readback-dir",
         default=None,
@@ -212,6 +222,82 @@ def _work_directory(work_dir: Path | None, readback_dir: str | None) -> Path:
     return Path(tempfile.mkdtemp(prefix="rlk-areal-"))
 
 
+_PLANNING_KEYS = {
+    "actor.path",
+    "actor.backend",
+    "actor.kl_ctl",
+    "ref.backend",
+    "ref.scheduling_strategy",
+    "ref.scheduling_strategy.type",
+    "ref.scheduling_strategy.target",
+    "ref.scheduling_strategy.fork",
+    "rollout.backend",
+    "scheduler.type",
+    "total_train_steps",
+}
+_MANAGED_KEYS = {
+    "actor.megatron.numerics_backend",
+    "actor.megatron.numerics_options",
+    "actor.megatron.enable_chunked_logits",
+    "actor.megatron.lm_head_loss_chunk_size",
+    "actor.megatron.entropy_requires_grad",
+    "ref.megatron.numerics_backend",
+    "ref.megatron.numerics_options",
+    "ref.megatron.enable_chunked_logits",
+    "ref.megatron.lm_head_loss_chunk_size",
+    "ref.megatron.entropy_requires_grad",
+    "actor.scheduling_spec",
+    "ref.scheduling_spec",
+    "rollout.scheduling_spec",
+}
+
+
+def _overridden_document(document: dict[str, Any], overrides: Sequence[str]) -> dict[str, Any]:
+    effective = dict(document)
+    for override in overrides:
+        key, separator, value = override.partition("=")
+        key = key.lstrip("+")
+        if not separator or not re.fullmatch(r"[a-zA-Z_][\w]*(?:\.[a-zA-Z_][\w]*)*", key):
+            raise ValueError(f"--areal-override expects KEY=VAL, got {override!r}")
+        if any(
+            key == path or path.startswith(key + ".") or key.startswith(path + ".")
+            for path in _MANAGED_KEYS
+        ):
+            raise ValueError(f"--areal-override cannot replace integration-managed field {key}")
+        if key in _PLANNING_KEYS:
+            parts = key.split(".")
+            node = effective
+            for section in parts[:-1]:
+                current = topology.resolve_reference(effective, node.get(section, {}))
+                if not isinstance(current, Mapping):
+                    raise ValueError(f"--areal-override requires a mapping at {section}")
+                node[section] = dict(current)
+                node = node[section]
+            node[parts[-1]] = yaml.safe_load(value)
+    return effective
+
+
+def _restore_planning_overrides(
+    rewritten: dict[str, Any], original: Mapping[str, Any], overrides: Sequence[str]
+) -> None:
+    for override in overrides:
+        key = override.partition("=")[0].lstrip("+")
+        if key not in _PLANNING_KEYS:
+            continue
+        section, _, field = key.partition(".")
+        if field and section in rewritten:
+            field = field.split(".")[0]
+            original_fields = original.get(section, {})
+            if field in original_fields:
+                rewritten[section][field] = original_fields[field]
+            else:
+                rewritten[section].pop(field, None)
+        elif not field and section in original:
+            rewritten[section] = original[section]
+        elif not field:
+            rewritten.pop(section, None)
+
+
 def prepare(
     *,
     areal_config: Path,
@@ -225,22 +311,25 @@ def prepare(
     canonical_tp: int | None = None,
     canonical_vocab_size: int | None = None,
     real_vocab_size: int | None = None,
+    variant: str = "default",
+    areal_overrides: Sequence[str] = (),
 ) -> LaunchPlan:
     """Write the generated configuration and return the command to run it."""
     original = yaml.safe_load(areal_config.read_text(encoding="utf-8"))
     if not isinstance(original, dict):
         raise SystemExit(f"{areal_config} must contain a YAML mapping")
 
+    effective = _overridden_document(original, areal_overrides)
     canonical_tp, canonical_vocab_size, resolved_real_vocab = _canonical_layout(
         areal_config,
-        original,
+        effective,
         mode=mode,
         canonical_tp=canonical_tp,
         canonical_vocab_size=canonical_vocab_size,
         real_vocab_size=real_vocab_size,
     )
 
-    settings: dict[str, Any] = {MODE_FIELD: mode}
+    settings: dict[str, Any] = {MODE_FIELD: mode, VARIANT_FIELD: variant}
     if readback_dir is not None:
         settings[READBACK_FIELD] = readback_dir
     if canonical_tp is not None:
@@ -257,7 +346,7 @@ def prepare(
     directory.mkdir(parents=True, exist_ok=True)
 
     config_path = (directory / CONFIG_FILE_NAME).resolve()
-    scheduler = original.get("scheduler")
+    scheduler = effective.get("scheduler")
     scheduler_type = scheduler.get("type") if isinstance(scheduler, Mapping) else None
     if injection == "auto" and scheduler_type != SINGLE_CONTROLLER_SCHEDULER:
         strategy = select_injection("env")
@@ -272,9 +361,9 @@ def prepare(
             "or set scheduler.type: local."
         )
     if not config.enabled and strategy.name != "native":
-        validate_off_backend(original)
+        validate_off_backend(effective)
     rewritten, roles = strategy.rewrite(
-        original, config=config, python=python, config_path=config_path
+        effective, config=config, python=python, config_path=config_path
     )
     if config.mode == "strict" and strategy.name == "native" and "actor" not in roles:
         raise SystemExit(
@@ -302,7 +391,16 @@ def prepare(
     }
     if launcher != DEFAULT_LAUNCHER_MODULE:
         launch_kwargs["launcher"] = launcher
-    command = strategy.launch_command(**launch_kwargs)
+    command = [*strategy.launch_command(**launch_kwargs), *areal_overrides]
+    expected_workers = {}
+    if config.enabled and config.readback_dir:
+        try:
+            expected_workers = topology.worker_counts(
+                effective, local=scheduler_type == SINGLE_CONTROLLER_SCHEDULER
+            )
+        except (TypeError, ValueError) as error:
+            raise SystemExit(f"{areal_config}: {error}") from error
+    _restore_planning_overrides(rewritten, original, areal_overrides)
     payload = {**config.to_numerics_options(), INJECTION_FIELD: strategy.name}
     config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if strategy.name == "env":
@@ -328,6 +426,8 @@ def prepare(
         environment=environment,
         mode=config.mode,
         injection=strategy.name,
+        variant=config.variant,
+        expected_worker_counts=expected_workers,
         canonical_tp=config.canonical_tp,
         canonical_vocab_size=config.canonical_vocab_size,
         real_vocab_size=config.real_vocab_size,
@@ -341,7 +441,7 @@ def prepare(
 
 def _check_readback_directory(directory: Path) -> None:
     try:
-        has_json = any(path.name.endswith(".json") for path in directory.iterdir())
+        has_json = any(directory.rglob("*.json"))
     except FileNotFoundError:
         return
     except OSError as error:
@@ -352,35 +452,37 @@ def _check_readback_directory(directory: Path) -> None:
         )
 
 
-def _detect_local_vocab_size(path: Path, document: Mapping[str, Any]) -> int | None:
-    """Read ``vocab_size`` from ``actor.path/config.json`` when ``actor.path`` is a local dir."""
+def _local_model_config(path: Path, document: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Read ``actor.path/config.json`` when ``actor.path`` is a local dir."""
     actor = document.get("actor")
     if not isinstance(actor, Mapping):
-        return None
+        return {}
     raw_path = actor.get("path")
     if raw_path is None:
-        return None
+        return {}
     try:
         resolved = topology.resolve_reference(document, raw_path)
     except topology.ParallelismError as error:
         raise SystemExit(f"{path}: {error}") from error
     if not isinstance(resolved, (str, os.PathLike)):
-        return None
+        return {}
     text = os.fspath(resolved).strip()
     if not text:
-        return None
+        return {}
     model_dir = Path(text)
     if not model_dir.is_dir():
-        return None
+        return {}
     config_file = model_dir / "config.json"
     if not config_file.is_file():
-        return None
+        return {}
     try:
         payload = json.loads(config_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
-    if not isinstance(payload, Mapping):
-        return None
+        return {}
+    return payload if isinstance(payload, Mapping) else {}
+
+
+def _detect_local_vocab_size(payload: Mapping[str, Any]) -> int | None:
     vocab_size = payload.get("vocab_size")
     if isinstance(vocab_size, bool) or not isinstance(vocab_size, int) or vocab_size < 1:
         return None
@@ -441,8 +543,15 @@ def _canonical_layout(
         raise SystemExit(
             f"{path}: --real-vocab-size must be a positive integer, got {resolved_real_vocab}"
         )
+    model_config = _local_model_config(path, document)
+    model_vocab = _detect_local_vocab_size(model_config)
     if resolved_real_vocab is None:
-        resolved_real_vocab = _detect_local_vocab_size(path, document)
+        resolved_real_vocab = model_vocab
+    elif model_vocab is not None and resolved_real_vocab != model_vocab:
+        raise SystemExit(
+            f"{path}: configured real vocabulary {resolved_real_vocab} does not match "
+            f"model vocab_size {model_vocab}"
+        )
 
     rollout_section = document.get("rollout")
     if not isinstance(rollout_section, Mapping) or "backend" not in rollout_section:
@@ -478,7 +587,11 @@ def _canonical_layout(
             f"canonical TP={resolved}; the strict log-probability layout needs whole shards"
         )
     try:
-        check_vocab_layout(resolved_real_vocab, explicit_vocab)
+        check_vocab_layout(
+            resolved_real_vocab,
+            explicit_vocab,
+            tied_embeddings=tied_qwen_embeddings(model_config),
+        )
     except ValueError as error:
         raise SystemExit(f"{path}: {error}") from error
     return resolved, explicit_vocab, resolved_real_vocab
@@ -515,6 +628,7 @@ def main(
     argv: Sequence[str] | None = None,
     *,
     run: Callable[[Sequence[str], Mapping[str, str]], int] | None = None,
+    on_verify: Callable[[RunVerdict], None] | None = None,
 ) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     plan = prepare(
@@ -529,10 +643,30 @@ def main(
         canonical_tp=args.canonical_tp,
         canonical_vocab_size=args.canonical_vocab_size,
         real_vocab_size=args.real_vocab_size,
+        variant=args.variant,
+        areal_overrides=args.areal_override,
     )
     print(plan.describe())
     if args.dry_run:
         return 0
+
+    def record_verdict(verdict: RunVerdict) -> None:
+        if args.verify_output is not None:
+            args.verify_output.write_text(
+                json.dumps(verdict.to_dict(), indent=2) + "\n", encoding="utf-8"
+            )
+        if on_verify is not None:
+            on_verify(verdict)
+
+    return execute(plan, run=run, on_verify=record_verdict)
+
+
+def execute(
+    plan: LaunchPlan,
+    *,
+    run: Callable[[Sequence[str], Mapping[str, str]], int] | None = None,
+    on_verify: Callable[[RunVerdict], None] | None = None,
+) -> int:
     env = dict(os.environ)
     if plan.mode == "off":
         for name in (*EXPORTED_ENVIRON, CONFIG_ENV, MODE_ENV, STRICT_AT_START_ENV):
@@ -542,10 +676,12 @@ def main(
         exit_code = subprocess.call(plan.command, env=env)
     else:
         exit_code = run(plan.command, env)
-    return _combine_with_verdict(exit_code, plan)
+    return _combine_with_verdict(exit_code, plan, on_verify)
 
 
-def _combine_with_verdict(exit_code: int, plan: LaunchPlan) -> int:
+def _combine_with_verdict(
+    exit_code: int, plan: LaunchPlan, on_verify: Callable[[RunVerdict], None] | None = None
+) -> int:
     """A clean exit is not enough for a strict run: the evidence has to agree.
 
     A worker can exit 0 after routing nothing, and the training loop cannot tell
@@ -554,8 +690,9 @@ def _combine_with_verdict(exit_code: int, plan: LaunchPlan) -> int:
     if exit_code != 0:
         return exit_code
     readback = plan.environment.get("RL_KERNEL_READBACK_DIR")
-    if plan.mode != "strict":
+    if plan.mode == "off":
         return exit_code
+    strict = plan.mode == "strict"
     if not readback:
         print(
             "warning: strict run without --readback-dir; strict readiness is unverified",
@@ -564,16 +701,26 @@ def _combine_with_verdict(exit_code: int, plan: LaunchPlan) -> int:
         return exit_code
     verdict = check_directory(
         readback,
-        expected_routes=plan.expected_routes,
-        expected_layout={
-            topology.CANONICAL_TP_ENV: str(plan.canonical_tp),
-            topology.CANONICAL_VOCAB_ENV: str(plan.canonical_vocab_size),
-        },
+        require_strict=strict,
+        require_observation=not strict,
+        expected_worker_counts=plan.expected_worker_counts,
+        expected_routes=plan.expected_routes if strict else None,
+        expected_layout=(
+            {
+                topology.CANONICAL_TP_ENV: str(plan.canonical_tp),
+                topology.CANONICAL_VOCAB_ENV: str(plan.canonical_vocab_size),
+            }
+            if strict
+            else None
+        ),
     )
+    if on_verify is not None:
+        on_verify(verdict)
+    label = "strict-ready" if strict else "observation-ready"
     if verdict.ok:
-        print(f"strict-ready: {len(verdict.files)} readback(s) in {readback}")
+        print(f"{label}: {len(verdict.files)} readback(s) in {readback}")
         return 0
-    print(f"NOT strict-ready: {readback}", file=sys.stderr)
+    print(f"NOT {label}: {readback}", file=sys.stderr)
     for problem in verdict.failures():
         print(f"  - {problem}", file=sys.stderr)
     return 1
@@ -585,6 +732,7 @@ __all__ = [
     "DEFAULT_LAUNCHER_MODULE",
     "INJECTION_FIELD",
     "LaunchPlan",
+    "execute",
     "main",
     "prepare",
 ]

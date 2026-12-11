@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from rl_engine.integrations.common.state import clear_active_integration
+from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
 from rl_engine.integrations.engines.train.megatron.runtime import (
     _patch_strict_attention_projections,
 )
@@ -88,6 +89,103 @@ def test_strict_attention_runtime_core_does_not_pollute_state_dict():
     assert not any("__rl_kernel_strict_attention_core__" in key for key in attention.state_dict())
 
 
+@pytest.mark.parametrize("projection", ["local", "fused-te", "unfused-te"])
+@pytest.mark.parametrize(
+    ("bias_kind", "return_bias"),
+    [
+        ("none", None),
+        ("empty", None),
+        ("empty", "te_return_bias"),
+        ("nonempty", None),
+        ("nonempty", "skip_bias_add"),
+        ("nonempty", "te_return_bias"),
+        ("nonempty", "return_bias"),
+    ],
+)
+def test_strict_attention_projection_bias(monkeypatch, projection, bias_kind, return_bias):
+    monkeypatch.setenv("RL_KERNEL_STRICT_CANONICAL_TP", "2")
+    monkeypatch.setattr(megatron_runtime, "_tp_world_size", lambda group: group.size())
+    monkeypatch.setattr(
+        megatron_runtime, "_fused_rms_norm_input", lambda _module, value, _name: value * 2
+    )
+    group = SimpleNamespace(size=lambda: 2)
+    reductions = []
+
+    class Linear:
+        def __init__(self, width):
+            self.weight = torch.arange(width * 2, dtype=torch.bfloat16).reshape(width, 2)
+            self.bias = {
+                "none": None,
+                "empty": torch.empty(0),
+                "nonempty": torch.arange(1, width + 1, dtype=torch.float32),
+            }[bias_kind]
+            self.tp_group = group
+            if projection == "local":
+                self.input_is_parallel = True
+            else:
+                self.te_return_bias = False
+            if return_bias:
+                setattr(self, return_bias, True)
+
+        def _forward_impl(self, *_args, **_kwargs):
+            pytest.fail("strict projection must bypass native GEMM")
+
+        def forward(self, *_args, **_kwargs):
+            pytest.fail("strict projection must bypass native forward")
+
+    class ColumnLinear(Linear):
+        pass
+
+    class RowLinear(Linear):
+        pass
+
+    class SelfAttention:
+        def __init__(self):
+            self.linear_qkv = ColumnLinear(3)
+            self.linear_proj = RowLinear(4)
+            if projection == "fused-te":
+                self.linear_qkv.layer_norm_weight = torch.ones(2)
+
+    def reduce_from_two_ranks(value):
+        reductions.append(value.clone())
+        return value * 2
+
+    _patch_strict_attention_projections(
+        self_attention_cls=SelfAttention,
+        column_linear_cls=ColumnLinear,
+        row_linear_cls=RowLinear,
+        det_gemm=lambda lhs, rhs: lhs @ rhs,
+        copy_to_tp=lambda value: value,
+        reduce_from_tp=reduce_from_two_ranks,
+    )
+    attention = SelfAttention()
+    hidden = torch.tensor([[1, 2], [2, 1]], dtype=torch.bfloat16)
+    qkv = attention.linear_qkv
+    proj = attention.linear_proj
+    expected_qkv = (hidden * 2 if projection == "fused-te" else hidden) @ qkv.weight.T
+    partial = hidden @ proj.weight.T
+    expected_proj = partial * 2
+
+    qkv_output, qkv_bias = qkv.forward(hidden)
+    proj_output, proj_bias = proj.forward(hidden)
+
+    assert len(reductions) == 1
+    torch.testing.assert_close(reductions[0], partial)
+    if bias_kind == "nonempty" and not return_bias:
+        expected_qkv = (expected_qkv + qkv.bias).to(hidden.dtype)
+        expected_proj = (expected_proj + proj.bias).to(hidden.dtype)
+    torch.testing.assert_close(qkv_output, expected_qkv)
+    torch.testing.assert_close(proj_output, expected_proj)
+    if bias_kind == "nonempty" and return_bias:
+        assert qkv_bias.dtype == qkv_output.dtype == torch.bfloat16
+        assert proj_bias.dtype == proj_output.dtype == torch.bfloat16
+        torch.testing.assert_close(qkv_bias, qkv.bias.to(qkv_output.dtype))
+        torch.testing.assert_close(proj_bias, proj.bias.to(proj_output.dtype))
+    else:
+        assert qkv_bias is None
+        assert proj_bias is None
+
+
 def test_strict_logp_patch_is_skipped_when_megatron_lacks_the_module():
     """megatron-core 0.19 has no fused LM-head path, so there is nothing to patch.
 
@@ -127,7 +225,10 @@ def test_strict_logp_patch_reports_whether_it_applied():
     assert runtime._patch_strict_logp_output_layer(FakeLinearCrossEntropy) is False
 
 
-def test_strict_tp_lm_head_logits_delegates_to_the_deterministic_projection(monkeypatch):
+@pytest.mark.parametrize("empty_bias", [False, True])
+def test_strict_tp_lm_head_logits_delegates_to_the_deterministic_projection(
+    monkeypatch, empty_bias
+):
     from rl_engine.integrations.engines.train.megatron import runtime
 
     calls = []
@@ -139,13 +240,13 @@ def test_strict_tp_lm_head_logits_delegates_to_the_deterministic_projection(monk
     monkeypatch.setattr(runtime._DeterministicTPOutputProjection, "apply", fake_apply)
     hidden = torch.randn(2, 3, 4)
     weight = torch.randn(8, 4)
-    bias = torch.randn(8)
+    bias = torch.empty(0) if empty_bias else torch.randn(8)
     group = object()
 
     output = runtime.strict_tp_lm_head_logits(hidden, weight, bias, group)
 
     assert output is hidden
-    assert calls == [(hidden, weight, bias, group)]
+    assert calls == [(hidden, weight, None if empty_bias else bias, group)]
 
 
 @pytest.mark.parametrize(

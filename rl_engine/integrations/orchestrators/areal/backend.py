@@ -18,7 +18,11 @@ from typing import Any, Callable
 import torch
 from torch.autograd.function import once_differentiable
 
-from rl_engine.integrations.engines.train.megatron.runtime import strict_tp_lm_head_logits
+from rl_engine.integrations.engines.train.megatron.runtime import (
+    _module_skips_bias_add,
+    _normalize_optional_bias,
+    strict_tp_lm_head_logits,
+)
 from rl_engine.integrations.orchestrators.areal.config import (
     NUMERICS_BACKEND_NAME,
     ArealConfig,
@@ -587,8 +591,9 @@ class ChunkedLMHeadAdapter:
                 f"real_vocab_size={real_vocab_size} must be in [1, {padded_vocab_size}]"
             )
 
-        skip_bias_add = bool(getattr(output_layer, "skip_bias_add", False))
-        bias = None if skip_bias_add else getattr(output_layer, "bias", None)
+        bias = _normalize_optional_bias(getattr(output_layer, "bias", None))
+        if _module_skips_bias_add(output_layer):
+            bias = None
         if bias is not None and (
             not isinstance(bias, torch.Tensor) or bias.device != hidden_2d.device
         ):

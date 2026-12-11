@@ -49,6 +49,7 @@ class FrameworkOperatorIntegration:
         target: str,
         plan: IntegrationPlan,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
+        defer_persist: bool = False,
     ) -> None:
         self.framework = framework
         self.target = target
@@ -62,8 +63,20 @@ class FrameworkOperatorIntegration:
         self._reported_routes: set[str] = set()
         self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
         self._lock = Lock()
-        if os.getenv("RL_KERNEL_READBACK_DIR", "").strip():
+        self._defer_persist = defer_persist
+        self._persistence_pid: int | None = None
+        if defer_persist or os.getenv("RL_KERNEL_READBACK_DIR", "").strip():
             atexit.register(self._persist_readback)
+
+    def activate_persistence(self) -> None:
+        """Write the current readback and enable future writes in this process."""
+
+        with self._lock:
+            pid = os.getpid()
+            if self._persistence_pid == pid:
+                return
+            self._persistence_pid = pid
+        self._persist_readback()
 
     def install_operator(self, module: str, operator: Callable[..., Any]) -> None:
         normalized = module.strip().lower()
@@ -97,6 +110,7 @@ class FrameworkOperatorIntegration:
         module: str,
         native: Callable[..., Any],
         *args: Any,
+        profile_only: bool = False,
         **kwargs: Any,
     ) -> Any:
         normalized = module.strip().lower()
@@ -122,7 +136,7 @@ class FrameworkOperatorIntegration:
         if torch._dynamo.is_compiling():
             return result
         raw_provenance = getattr(selected, "provenance", {})
-        if _contains_profile_only(raw_provenance):
+        if profile_only or _contains_profile_only(raw_provenance):
             self.record_profile_call(normalized)
         else:
             self.record_execution(
@@ -265,6 +279,8 @@ class FrameworkOperatorIntegration:
             )
 
     def _persist_readback(self) -> None:
+        if self._defer_persist and self._persistence_pid != os.getpid():
+            return
         directory = os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
         if not directory:
             return
