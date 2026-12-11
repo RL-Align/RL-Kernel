@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Strict Inkling 2 dense layers: fast_linear vs det-GEMM (FP32 FFMA tile) vs cuBLAS.
 
-``fast`` is the model's path (BF16 forward and dX on ``torch._grouped_mm``,
-dW and FP32 outputs on the Triton kernel); ``triton`` runs all three products
-on the Triton kernel.
+``fast`` is the model's path (BF16 forward and dX on ``torch._grouped_mm`` on
+SM100 and on the Triton kernel on SM90; dW and FP32 outputs on the Triton
+kernel); ``triton`` runs all three products on the Triton kernel, so on SM90
+``fast`` and ``triton`` run the same kernels.  ``reuse_vs_triton_inkling2.py``
+times ``torch._grouped_mm`` on SM90.
 
 Every backend computes the same three products by direct calls (no autograd):
 forward ``x @ w.T``, ``dX = grad @ w`` and ``dW = grad.T @ x``.
@@ -122,7 +124,8 @@ def bench(name, k, n, out, tokens, iters):
             lambda: dl._input_grad(grad, w, BF16),
             lambda: dl._weight_grad(grad, x, BF16),
         ),
-        # the Triton kernel for every product (fast runs BF16 fwd/dX on torch._grouped_mm)
+        # the Triton kernel for every product (on SM100 fast runs BF16 fwd/dX on
+        # torch._grouped_mm)
         "triton": (
             lambda: dl._triton_forward(x, w, out),
             lambda: dl._triton_input_grad(grad, w, BF16),

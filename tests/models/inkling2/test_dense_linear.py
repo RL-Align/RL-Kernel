@@ -189,9 +189,36 @@ def test_linear_ops_equal_fp32_gemm_then_cast(name, k, n, out):
 @pytest.mark.parametrize("name,k,n,out", SHAPES, ids=IDS)
 @pytest.mark.parametrize("rows", [1, 513, 5000])
 def test_bf16_grouped_mm_reuse_matches_triton_kernel(name, k, n, out, rows):
-    """BF16 forward and dX run on torch._grouped_mm (one group): same bits as the
-    Triton kernel.  dW and FP32 outputs stay on the Triton kernel."""
+    """torch._grouped_mm (one group) gives the Triton kernel's BF16 forward and dX
+    bits, also on SM90, where the model keeps the Triton kernel for them.  dW and
+    FP32 outputs always stay on the Triton kernel."""
     x, w = _make(k, n, rows, seed=23)
     grad = torch.randn(rows, n, device=DEV).to(out)
-    assert torch.equal(dl._forward(x, w, out), dl._triton_forward(x, w, out))
-    assert torch.equal(dl._input_grad(grad, w, BF16), dl._triton_input_grad(grad, w, BF16))
+    triton_fwd = dl._triton_forward(x, w, out)
+    triton_dx = dl._triton_input_grad(grad, w, BF16)
+    if dl._grouped_mm_supports(x, w, out):
+        assert torch.equal(dl._grouped_mm_forward(x, w), triton_fwd)
+    if dl._grouped_mm_supports(grad, w, BF16):
+        assert torch.equal(dl._grouped_mm_input_grad(grad, w), triton_dx)
+    assert torch.equal(dl._forward(x, w, out), triton_fwd)
+    assert torch.equal(dl._input_grad(grad, w, BF16), triton_dx)
+
+
+@pytest.mark.parametrize("major", [9, 10])
+def test_bf16_forward_and_dx_dispatch_by_arch(monkeypatch, major):
+    """SM100 runs BF16 forward and dX on torch._grouped_mm; SM90 keeps the Triton
+    kernel (faster there, same bits).  FP32 outputs use the Triton kernel on both."""
+    from rl_engine.backends.shared.triton.moe import inkling2_moe as k
+
+    monkeypatch.setattr(k, "_arch_major", lambda index: major)
+    monkeypatch.setattr(dl, "_grouped_mm_forward", lambda x, w: "reuse")
+    monkeypatch.setattr(dl, "_grouped_mm_input_grad", lambda g, w: "reuse")
+    monkeypatch.setattr(dl, "_triton_forward", lambda x, w, o: "triton")
+    monkeypatch.setattr(dl, "_triton_input_grad", lambda g, w, o: "triton")
+    x, w = _make(2304, 3072, 64)
+    grad = torch.randn(64, 3072, device=DEV).bfloat16()
+    want = "reuse" if major >= 10 else "triton"
+    assert dl._forward(x, w, BF16) == want
+    assert dl._input_grad(grad, w, BF16) == want
+    assert dl._forward(x, w, F32) == "triton"
+    assert dl._input_grad(grad.float(), w, F32) == "triton"
