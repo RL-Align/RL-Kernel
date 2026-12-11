@@ -42,6 +42,21 @@ _REQUIRED = (
     "det_gemm_ascend_db_transposed",
 )
 
+# dW = dY^T @ X is a reduction over tokens.  On 910B3 (BF16, 20 iterations)
+# the direct form is 1.03-1.81x faster than db_transposed whenever the weight
+# is not tall-skinny (N >= K); for N < K it regresses up to 0.73x in the
+# 64-128 token window, so keep the canonical layout there.  The direct form
+# materializes a [N, tokens] transposed dY, so cap that copy to bound peak
+# memory (64M BF16 elements = 128 MiB).
+_DIRECT_DW_MAX_COPY_ELEMS = 64 * 1024 * 1024
+
+
+def _use_direct_weight_grad(weight: torch.Tensor, tokens: int) -> bool:
+    return (
+        weight.shape[0] >= weight.shape[1]
+        and weight.shape[0] * tokens <= _DIRECT_DW_MAX_COPY_ELEMS
+    )
+
 
 class _DetGemmAscendFn(Function):
     @staticmethod
@@ -98,7 +113,7 @@ class _DetLinearAscendFn(Function):
         # weight is physical [N,K]: reading it as logical [K'=N, N'=K] yields
         # dA = dC @ weight, the same trick the CUDA linear backward uses.
         da = _C_npu.det_gemm_ascend_fwd(grad_out, weight) if ctx.needs_input_grad[0] else None
-        direct_dw = weight.shape == (12288, 4096) and a.shape[0] in (16, 127, 128, 129, 256)
+        direct_dw = ctx.needs_input_grad[1] and _use_direct_weight_grad(weight, a.shape[0])
         dweight = None
         kernels = ["rl_engine._C_npu.det_gemm_ascend_fwd"] if da is not None else []
         if ctx.needs_input_grad[1]:
