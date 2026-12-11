@@ -441,8 +441,175 @@ def _check_singleton_batches(case, originals, batched, fixture, allow_gap):
     case.setdefault("singleton_batches", {})[fixture] = checks
 
 
-def accuracy(got: Tensor, expected: Tensor, reference: str, tolerance: float) -> Case:
-    """Relative L2 and absolute peak error over every element."""
+EXPECTED_OUTPUT_DTYPES: dict[tuple[str, str, str, str], dict[str, str]] = {
+    ("activation", "SiLUCudaOp", "BF16", "backward"): {"dX": "torch.bfloat16"},
+    ("activation", "SiLUCudaOp", "BF16", "forward"): {"out": "torch.bfloat16"},
+    ("activation", "SwiGLUCudaOp", "BF16", "backward"): {
+        "dGate": "torch.bfloat16",
+        "dUp": "torch.bfloat16",
+    },
+    ("activation", "SwiGLUCudaOp", "BF16", "forward"): {"out": "torch.bfloat16"},
+    (
+        "attention",
+        "rlkernel.cuda.deterministic_attention",
+        "causal GQA control",
+        "backward",
+    ): {"dK": "torch.bfloat16", "dQ": "torch.bfloat16", "dV": "torch.bfloat16"},
+    (
+        "attention",
+        "rlkernel.cuda.deterministic_attention",
+        "causal GQA control",
+        "forward",
+    ): {"out": "torch.bfloat16"},
+    ("embedding", "SM90EmbeddingOp", "BF16 lookup", "dW"): {"dW": "torch.bfloat16"},
+    ("embedding", "SM90EmbeddingOp", "BF16 lookup", "forward"): {"out": "torch.bfloat16"},
+    ("embedding", "SM90EmbeddingOp", "three duplicate token IDs", "dW"): {"dW": "torch.bfloat16"},
+    (
+        "embedding",
+        "rl_engine.ops.embedding.canonical_embedding:canonical_embedding",
+        "logical-key CUDA session",
+        "dW",
+    ): {"dW": "torch.bfloat16"},
+    (
+        "embedding",
+        "rl_engine.ops.embedding.canonical_embedding:canonical_embedding",
+        "logical-key CUDA session",
+        "forward",
+    ): {"out": "torch.bfloat16"},
+    ("gemm", "DetGemmOp", "BF16 linear passing control", "forward"): {"out": "torch.bfloat16"},
+    ("gemm", "rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "dW"): {
+        "out": "torch.bfloat16"
+    },
+    ("gemm", "rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "dX"): {
+        "out": "torch.bfloat16"
+    },
+    ("gemm", "rlkernel.det_gemm.cublaslt_nosplitk.v1", "BF16 linear", "forward"): {
+        "out": "torch.bfloat16"
+    },
+    ("gemm", "rlkernel.det_gemm.sm90.v1", "BF16 linear", "dW"): {"out": "torch.bfloat16"},
+    ("gemm", "rlkernel.det_gemm.sm90.v1", "BF16 linear", "dX"): {"out": "torch.bfloat16"},
+    ("gemm", "rlkernel.det_gemm.sm90.v1", "BF16 linear", "forward"): {"out": "torch.bfloat16"},
+    ("lm_head", "SM90LMHeadOp", "untied BF16", "dW"): {"dW": "torch.bfloat16"},
+    ("lm_head", "SM90LMHeadOp", "untied BF16", "dX"): {"dX": "torch.bfloat16"},
+    ("lm_head", "SM90LMHeadOp", "untied BF16", "forward"): {"out": "torch.bfloat16"},
+    (
+        "lm_head",
+        "rl_engine.ops.embedding.canonical_lm_head:canonical_cuda_lm_head_fp32",
+        "logical-key CUDA session",
+        "forward",
+    ): {"out": "torch.float32"},
+    ("logprob", "BatchInvariantLogpSM90Op", "torch.bfloat16", "dlogits"): {
+        "dlogits": "torch.bfloat16"
+    },
+    ("logprob", "BatchInvariantLogpSM90Op", "torch.bfloat16", "forward"): {"out": "torch.float32"},
+    ("logprob", "DeterministicLogpCUDAOp", "torch.float32", "dlogits"): {
+        "dlogits": "torch.float32"
+    },
+    ("logprob", "DeterministicLogpCUDAOp", "torch.float32", "forward"): {"out": "torch.float32"},
+    ("logprob", "FusedLinearLogpSM90Op", "selected labels", "dW"): {"dW": "torch.bfloat16"},
+    ("logprob", "FusedLinearLogpSM90Op", "selected labels", "dX"): {"dX": "torch.bfloat16"},
+    ("logprob", "FusedLinearLogpSM90Op", "selected labels", "forward"): {"out": "torch.float32"},
+    ("logprob", "cuda-vocab-parallel-logp-ws2", "BF16 / TP1", "forward"): {
+        "lp": "torch.float32",
+        "lse": "torch.float32",
+    },
+    ("logprob", "cuda-vocab-parallel-logp-ws2", "dLP=1, dLSE=0.5", "dlogits"): {
+        "dlogits": "torch.bfloat16"
+    },
+    ("logprob", "sm90_deterministic_linear_logp", "selected labels", "dW"): {
+        "dW": "torch.bfloat16"
+    },
+    ("logprob", "sm90_deterministic_linear_logp", "selected labels", "dX"): {
+        "dX": "torch.bfloat16"
+    },
+    ("logprob", "sm90_deterministic_linear_logp", "selected labels", "forward"): {
+        "out": "torch.float32"
+    },
+    ("rmsnorm", "RMSNormCudaOp", "4-stream HC/PLE grouped FP32 1+w", "dW"): {
+        "dW": "torch.bfloat16"
+    },
+    ("rmsnorm", "RMSNormCudaOp", "4-stream HC/PLE grouped FP32 1+w", "dX"): {
+        "dX": "torch.bfloat16"
+    },
+    ("rmsnorm", "RMSNormCudaOp", "4-stream HC/PLE grouped FP32 1+w", "forward"): {
+        "out": "torch.bfloat16"
+    },
+    ("rmsnorm", "RMSNormCudaOp", "BF16 pre-folded 1+w", "dW"): {"dW": "torch.bfloat16"},
+    ("rmsnorm", "RMSNormCudaOp", "BF16 pre-folded 1+w", "dX"): {"dX": "torch.bfloat16"},
+    ("rmsnorm", "RMSNormCudaOp", "BF16 pre-folded 1+w", "forward"): {"out": "torch.bfloat16"},
+    ("rmsnorm", "RMSNormCudaOp", "FP32 effective 1+w", "dW"): {"dW": "torch.float32"},
+    ("rmsnorm", "RMSNormCudaOp", "FP32 effective 1+w", "dX"): {"dX": "torch.bfloat16"},
+    ("rmsnorm", "RMSNormCudaOp", "FP32 effective 1+w", "forward"): {"out": "torch.bfloat16"},
+    ("rmsnorm", "RMSNormCudaOp", "standard weight", "dW"): {"dW": "torch.bfloat16"},
+    ("rmsnorm", "RMSNormCudaOp", "standard weight", "dX"): {"dX": "torch.bfloat16"},
+    ("rmsnorm", "RMSNormCudaOp", "standard weight", "forward"): {"out": "torch.bfloat16"},
+    (
+        "rmsnorm",
+        "rl_engine.ops.norm.canonical_rmsnorm:canonical_cuda_rmsnorm",
+        "logical-key CUDA session",
+        "backward",
+    ): {"dW": "torch.float32", "dX": "torch.bfloat16"},
+    (
+        "rmsnorm",
+        "rl_engine.ops.norm.canonical_rmsnorm:canonical_cuda_rmsnorm",
+        "logical-key CUDA session",
+        "forward",
+    ): {"out": "torch.bfloat16"},
+    ("route_plan", "build_plan_cuda", "control", "forward"): {
+        "expert_offsets": "torch.int32",
+        "inv": "torch.int64",
+        "perm": "torch.int64",
+    },
+    ("route_plan", "combine_cuda", "top_k=6 control", "forward"): {"out": "torch.bfloat16"},
+    ("route_plan", "dispatch", "top_k=6 exact gather", "forward"): {
+        "rows": "torch.bfloat16",
+        "slots": "torch.int32",
+        "weights": "torch.float32",
+    },
+    ("route_plan", "dispatch_backward_cuda", "top_k=6 control", "backward"): {
+        "out": "torch.float32"
+    },
+    ("route_plan", "slot_sum_cuda", "top_k=6 control", "forward"): {"out": "torch.bfloat16"},
+    (
+        "shared_expert",
+        "fused_shared_expert_fc1_swiglu",
+        "BF16 P5 + FC2 + independent sigmoid gate",
+        "composed backward",
+    ): {
+        "dW_fc1": "torch.bfloat16",
+        "dW_fc2": "torch.bfloat16",
+        "dW_gate": "torch.bfloat16",
+        "dX": "torch.bfloat16",
+        "dX_gate": "torch.bfloat16",
+        "dX_mlp": "torch.bfloat16",
+    },
+    (
+        "shared_expert",
+        "fused_shared_expert_fc1_swiglu",
+        "BF16 P5 + FC2 + independent sigmoid gate",
+        "forward",
+    ): {"out": "torch.bfloat16"},
+    ("stable_topk", "StableTopkCudaOp", "MoE router", "forward"): {"out": "torch.int32"},
+    ("stable_topk", "StableTopkCudaOp", "QSA blocks", "forward"): {"out": "torch.int32"},
+}
+_DTYPE_BY_NAME: dict[str, torch.dtype] = {
+    "torch.bfloat16": torch.bfloat16,
+    "torch.float32": torch.float32,
+    "torch.float64": torch.float64,
+    "torch.int32": torch.int32,
+    "torch.int64": torch.int64,
+}
+
+
+def accuracy(
+    got: Tensor,
+    expected: Tensor,
+    reference: str,
+    tolerance: float,
+    *,
+    expected_dtype: torch.dtype | None = None,
+) -> Case:
+    """Relative L2 and absolute peak error over every element, enforcing expected output dtype."""
     assert got.shape == expected.shape, (got.shape, expected.shape)
     delta2 = energy = peak = 0.0
     for a, b in zip(
@@ -457,18 +624,26 @@ def accuracy(got: Tensor, expected: Tensor, reference: str, tolerance: float) ->
     denom = max(energy, 1e-60)
     rel_l2 = math.sqrt(delta2 / denom)
     assert math.isfinite(energy) and math.isfinite(rel_l2), reference
-    if tolerance == 0:
+    dtype_ok = expected_dtype is None or got.dtype == expected_dtype
+    if not dtype_ok:
+        within = False
+    elif tolerance == 0:
         if got.dtype == expected.dtype:
             within = bitwise_equal(got, expected)
-        elif got.is_floating_point() and expected.dtype == torch.float64:
+        elif (
+            expected_dtype is not None
+            and got.dtype == expected_dtype
+            and got.is_floating_point()
+            and expected.dtype == torch.float64
+        ):
             within = torch.equal(got.double(), expected) and bitwise_equal(
-                got, expected.to(got.dtype)
+                got, expected.to(expected_dtype)
             )
         else:
             within = False
     else:
         within = rel_l2 <= tolerance
-    return dict(
+    result = dict(
         reference=reference,
         output_dtype=str(got.dtype),
         reference_dtype=str(expected.dtype),
@@ -477,6 +652,9 @@ def accuracy(got: Tensor, expected: Tensor, reference: str, tolerance: float) ->
         within_tolerance=within,
         max_abs=peak,
     )
+    if expected_dtype is not None:
+        result["expected_output_dtype"] = str(expected_dtype)
+    return result
 
 
 class Audit:
@@ -537,8 +715,15 @@ class Audit:
             "model_semantics_match",
         ]
         got = _tuple(strict())
+        expected_dtypes = EXPECTED_OUTPUT_DTYPES.get((self.family, op, profile, direction), {})
         case["accuracy_vs_fp64"] = {
-            name: accuracy(a, b, reference, tolerance)
+            name: accuracy(
+                a,
+                b,
+                reference,
+                tolerance,
+                expected_dtype=_DTYPE_BY_NAME.get(expected_dtypes.get(name, "")),
+            )
             for name, a, b in zip(outputs, got, _tuple(expected), strict=True)
         }
         acc_failures = {
@@ -1588,7 +1773,6 @@ def _shared_expert(audit):
         x, dy = rand(t, H), rand(t, H)
         g, u = _C.det_gemm_fwd_rhs_transposed(x, w1).float().chunk(2, -1)
         p5 = (g * torch.sigmoid(g) * u).to(BF16)
-        assert bitwise_equal(forward(x)[1], p5)
 
         def reference(args):
             mlp, gate = eager(*args)
@@ -1610,7 +1794,19 @@ def _shared_expert(audit):
             tolerance=0.025,
             required_kernel="fused_shared_expert_sm90",
         )
-        case["unfused_p5_byte_equal"] = True
+        p5_diff = _difference(forward(x)[1], p5)
+        case["unfused_p5_byte_equal"] = p5_diff["byte_equal"]
+        case["unfused_p5_diff"] = p5_diff
+        case["gating_properties"].append("unfused_p5_byte_equal")
+        if not p5_diff["byte_equal"]:
+            _record_gap(
+                case,
+                "unfused_p5_byte_equal",
+                "raw_bytes_equal",
+                p5_diff,
+                "Compare fused_shared_expert_fc1_swiglu output against unfused P5 "
+                "FP32 SwiGLU epilogue rounded once to BF16.",
+            )
 
         def eager_backward(args, dy):
             leaves = tuple(a.detach().requires_grad_() for a in args)
@@ -2228,6 +2424,33 @@ def _required_evidence_fields(case: Case) -> list[str]:
     return req
 
 
+def _required_singleton_fixtures(case: Case) -> set[str]:
+    if "singleton_batches" not in _required_evidence_fields(case):
+        return set()
+    if (
+        case["family"] == "logprob"
+        and case["operator"] in {"FusedLinearLogpSM90Op", "sm90_deterministic_linear_logp"}
+        and case["direction"] == "dX"
+        and case["shape"].get("T") == 1
+    ):
+        return {"seeded", "target_id=0, dLP=1"}
+    return {"seeded"}
+
+
+def _required_token_outputs(case: Case) -> set[str]:
+    if case["family"] == "shared_expert" and case["direction"] == "composed backward":
+        return {"dX", "dX_mlp", "dX_gate"}
+    if case["family"] == "rmsnorm" and case["operator"].startswith("rl_engine.ops."):
+        if case["direction"] == "backward":
+            return {"dX"}
+    expected_dtypes = EXPECTED_OUTPUT_DTYPES.get(
+        (case["family"], case["operator"], case["profile"], case["direction"])
+    )
+    if expected_dtypes is not None:
+        return set(expected_dtypes)
+    return set((case.get("batch_invariance") or {}).keys())
+
+
 def _gating_failures(case: Case) -> list[str]:
     """Independently verify evidence and gating properties without trusting case['status']."""
     reasons: list[str] = []
@@ -2243,9 +2466,28 @@ def _gating_failures(case: Case) -> list[str]:
         reasons.append("pending_model_semantics")
     gating = case.get("gating_properties") or []
     if case.get("execution_ok"):
-        for field in _required_evidence_fields(case):
+        req_fields = _required_evidence_fields(case)
+        for field in req_fields:
             if case.get(field) is None:
                 reasons.append("missing_required_evidence")
+        req_outputs = _required_token_outputs(case)
+        if "isolated_row" in req_fields and case.get("isolated_row") is not None:
+            iso_outputs = (case["isolated_row"].get("outputs") or {}).keys()
+            if set(iso_outputs) != req_outputs:
+                reasons.append("missing_required_evidence")
+        req_fixtures = _required_singleton_fixtures(case)
+        if req_fixtures:
+            sb = case.get("singleton_batches") or {}
+            if not req_fixtures <= set(sb):
+                reasons.append("missing_required_evidence")
+            for fixture in req_fixtures:
+                probes = sb.get(fixture)
+                if not isinstance(probes, dict) or set(probes) != {"16", "32", "128"}:
+                    reasons.append("missing_required_evidence")
+                    continue
+                for probe in probes.values():
+                    if not isinstance(probe, dict) or set(probe) != req_outputs:
+                        reasons.append("missing_required_evidence")
         if case.get("model_semantics_match") is None:
             if not pending:
                 reasons.append("unconfirmed_model_semantics")
@@ -2256,6 +2498,14 @@ def _gating_failures(case: Case) -> list[str]:
             acc = case.get("accuracy_vs_fp64") or {}
             if not acc or not all(m.get("within_tolerance") is True for m in acc.values()):
                 failed_gating = True
+            expected_dtypes = EXPECTED_OUTPUT_DTYPES.get(
+                (case["family"], case["operator"], case["profile"], case["direction"])
+            )
+            if expected_dtypes is not None:
+                if set(acc) != set(expected_dtypes) or any(
+                    acc[k].get("output_dtype") != dt for k, dt in expected_dtypes.items()
+                ):
+                    failed_gating = True
         if "repeatability" in gating and case.get("repeatability") is not True:
             failed_gating = True
         if "batch_invariance" in gating:
@@ -2283,6 +2533,10 @@ def _gating_failures(case: Case) -> list[str]:
                 v.get("lse_equal") is True and v.get("lp_equal") is True for v in tp_sim.values()
             ):
                 failed_gating = True
+        if (
+            "unfused_p5_byte_equal" in gating or case.get("unfused_p5_byte_equal") is not None
+        ) and case.get("unfused_p5_byte_equal") is not True:
+            failed_gating = True
         if "model_semantics_match" in gating and case.get("model_semantics_match") is not True:
             failed_gating = True
         if "permutation_invariance" in gating and not _all_true(case.get("permutation_invariance")):

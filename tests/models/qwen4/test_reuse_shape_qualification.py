@@ -92,11 +92,17 @@ def _make_valid_exec_case(
     ]
     if pending:
         gating.remove("model_semantics_match")
+    expected_dtypes = q.EXPECTED_OUTPUT_DTYPES.get(
+        (family, op, profile, direction), {"out": "torch.bfloat16"}
+    )
     case.update(
         status=status,
-        accuracy_vs_fp64={"out": {"within_tolerance": True, "relative_l2": 0.0}},
+        accuracy_vs_fp64={
+            k: {"within_tolerance": True, "relative_l2": 0.0, "output_dtype": dt}
+            for k, dt in expected_dtypes.items()
+        },
         repeatability=True,
-        batch_invariance={"out": status == "passed"},
+        batch_invariance={k: status == "passed" for k in expected_dtypes},
         model_semantics_match=None if pending else True,
         gating_properties=gating,
         pending_properties=pending or {},
@@ -290,11 +296,22 @@ def test_verdict_requires_evidence(monkeypatch):
         0,
     )
     assert wrong_fp["within_tolerance"] is False
+    wrong_bf16_returned_fp32 = q.accuracy(
+        torch.tensor([1.0], dtype=torch.float32),
+        torch.tensor([1.0], dtype=torch.float64),
+        "independent PyTorch FP64",
+        0,
+        expected_dtype=torch.bfloat16,
+    )
+    assert wrong_bf16_returned_fp32["within_tolerance"] is False
+    assert wrong_bf16_returned_fp32["output_dtype"] == "torch.float32"
+    assert wrong_bf16_returned_fp32["expected_output_dtype"] == "torch.bfloat16"
     ok_fp64 = q.accuracy(
         torch.tensor([1.0], dtype=torch.bfloat16),
         torch.tensor([1.0], dtype=torch.float64),
         "independent PyTorch FP64",
         0,
+        expected_dtype=torch.bfloat16,
     )
     assert ok_fp64["within_tolerance"] is True
 
@@ -470,6 +487,94 @@ def test_hopper_report_status_counts():
     assert tp_entry["releasable"] is False
     assert "inconsistent_status" in tp_entry["blocking_reasons"]
 
+    # Adversarial gate check 6: missing required T=1 logprob fixed fixture must block.
+    tampered_fixture = copy.deepcopy(report["cases"])
+    fused_t1 = next(
+        c
+        for c in tampered_fixture
+        if c["operator"] == "FusedLinearLogpSM90Op"
+        and c["direction"] == "dX"
+        and c["shape"]["T"] == 1
+    )
+    fused_t1["singleton_batches"].pop("target_id=0, dLP=1")
+    fused_t1["batch_invariance"] = {"dX": True}
+    fused_t1["status"] = "passed"
+    fused_t1["gap_details"] = None
+    fx_gate = q.evaluate_release_gate(tampered_fixture)
+    assert fx_gate["collection_complete"] is False
+    assert fx_gate["invalid_case_count"] == 1
+    fused_entry = next(
+        e
+        for e in fx_gate["entries"]
+        if e["operator"] == "FusedLinearLogpSM90Op" and e["direction"] == "dX"
+    )
+    assert fused_entry["releasable"] is False
+    assert "missing_required_evidence" in fused_entry["blocking_reasons"]
+
+    # Adversarial gate check 7: missing batch size '128' in singleton_batches must block.
+    tampered_size = copy.deepcopy(report["cases"])
+    lt_m1 = next(
+        c
+        for c in tampered_size
+        if c["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+        and c["direction"] == "dX"
+        and c["shape"] == {"M": 1, "N": 64, "K": 2048}
+    )
+    lt_m1["singleton_batches"]["seeded"].pop("128")
+    sz_gate = q.evaluate_release_gate(tampered_size)
+    assert sz_gate["collection_complete"] is False
+    assert sz_gate["invalid_case_count"] == 1
+    lt_dx_sz = next(
+        e
+        for e in sz_gate["entries"]
+        if e["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1" and e["direction"] == "dX"
+    )
+    assert lt_dx_sz["releasable"] is False
+    assert "missing_required_evidence" in lt_dx_sz["blocked_shapes"]["2048->64"]
+
+    # Adversarial gate check 8: BF16 embedding returning FP32 output_dtype must block.
+    tampered_emb = copy.deepcopy(report["cases"])
+    emb_fwd = next(
+        c
+        for c in tampered_emb
+        if c["operator"] == "SM90EmbeddingOp"
+        and c["profile"] == "BF16 lookup"
+        and c["direction"] == "forward"
+        and c["shape"]["T"] == 1
+    )
+    emb_fwd["accuracy_vs_fp64"]["out"]["output_dtype"] = "torch.float32"
+    emb_gate = q.evaluate_release_gate(tampered_emb)
+    assert emb_gate["collection_complete"] is False
+    assert emb_gate["invalid_case_count"] == 1
+    emb_entry = next(
+        e
+        for e in emb_gate["entries"]
+        if e["operator"] == "SM90EmbeddingOp"
+        and e["profile"] == "BF16 lookup"
+        and e["direction"] == "forward"
+    )
+    assert emb_entry["releasable"] is False
+    assert "inconsistent_status" in emb_entry["blocking_reasons"]
+
+    # Adversarial gate check 9: unfused_p5_byte_equal=False with status='passed' must block.
+    tampered_p5 = copy.deepcopy(report["cases"])
+    se_fwd = next(
+        c
+        for c in tampered_p5
+        if c["family"] == "shared_expert" and c["direction"] == "forward" and c["shape"]["T"] == 16
+    )
+    se_fwd["unfused_p5_byte_equal"] = False
+    p5_gate = q.evaluate_release_gate(tampered_p5)
+    assert p5_gate["collection_complete"] is False
+    assert p5_gate["invalid_case_count"] == 1
+    se_entry = next(
+        e
+        for e in p5_gate["entries"]
+        if e["family"] == "shared_expert" and e["direction"] == "forward"
+    )
+    assert se_entry["releasable"] is False
+    assert "inconsistent_status" in se_entry["blocking_reasons"]
+
 
 def test_benchmark_cli_exit_code(tmp_path, monkeypatch):
     from benchmarks.models.qwen4 import benchmark_reuse_qualification as bench
@@ -629,8 +734,8 @@ def test_hopper_family(family, monkeypatch):
             assert case["isolated_row"]["index"] == 1
             iso_dx = case["isolated_row"]["outputs"]["dX"]
             assert iso_dx["elements"] == q.H
-            assert case["isolated_row"]["byte_equal"] == (iso_dx["differing"] == 0)
-            if iso_dx["differing"] > 0:
+            assert case["isolated_row"]["byte_equal"] == iso_dx["byte_equal"]
+            if not iso_dx["byte_equal"]:
                 assert not case["batch_invariance"]["dX"]
                 assert case["status"] == "qualified_with_gap"
             assert (case["status"] == "qualified_with_gap") == (not case["batch_invariance"]["dX"])
@@ -639,7 +744,7 @@ def test_hopper_family(family, monkeypatch):
         assert fused["status"] == "qualified_with_gap" and not fused["batch_invariance"]["dX"]
         observed = fused["gap_details"]["observed"]["isolated row 1 dX"]
         assert observed == fused["isolated_row"]["outputs"]["dX"]
-        assert observed["elements"] == q.H and observed["differing"] > 0
+        assert observed["elements"] == q.H and not observed["byte_equal"]
         singleton = {
             c["operator"]: c for c in cases if c["direction"] == "dX" and c["shape"]["T"] == 1
         }
@@ -651,17 +756,17 @@ def test_hopper_family(family, monkeypatch):
                 assert set(fixture_probes) == {"16", "32", "128"}
                 for probe in fixture_probes.values():
                     assert probe["dX"]["elements"] == q.H
-                    if probe["dX"]["differing"] > 0:
+                    if not probe["dX"]["byte_equal"]:
                         any_diff = True
             assert case["batch_invariance"]["dX"] == (not any_diff)
             assert (case["status"] == "qualified_with_gap") == any_diff
         # Verified cross-Hopper (H100 + H200) T=1 reproducers on fixed target_id=0, dLP=1.
         fused_fixed = singleton["FusedLinearLogpSM90Op"]["singleton_batches"]["target_id=0, dLP=1"]
-        assert any(probe["dX"]["differing"] > 0 for probe in fused_fixed.values())
+        assert any(not probe["dX"]["byte_equal"] for probe in fused_fixed.values())
         frozen_fixed = singleton["sm90_deterministic_linear_logp"]["singleton_batches"][
             "target_id=0, dLP=1"
         ]
-        assert frozen_fixed["128"]["dX"]["differing"] > 0
+        assert not frozen_fixed["128"]["dX"]["byte_equal"]
         assert any(
             c["status"] == "fail_closed_unsupported" and c["shape"]["label"] == -100 for c in cases
         )
