@@ -6,7 +6,7 @@ from __future__ import annotations
 import importlib
 import os
 from enum import Enum, EnumMeta
-from typing import Any, Dict, Optional, Set, Type
+from typing import Any, Callable, Dict, List, Optional, Set, Type
 
 import torch
 
@@ -30,6 +30,8 @@ from rl_engine.contracts.operators.logprob import (
     LogprobRole,
     MaskMode,
 )
+from rl_engine.platforms import cuda_arch as _cuda_arch
+from rl_engine.platforms.cuda_arch import ArchRequirement, CudaArch, requires_arch
 from rl_engine.platforms.device import device_ctx
 from rl_engine.runtime.semantic_registry import (
     OperatorBackendDescriptor,
@@ -206,6 +208,122 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
+
+
+# Architecture rules for CUDA backends (applied on NVIDIA CUDA only, see
+# ``KernelRegistry._adjust_priority_for_hardware``). A backend listed here is
+# kept in a cuda priority list only when its requirement holds for the device;
+# every backend without a rule (Triton, PyTorch) is always kept, so each list
+# keeps its portable tail. ``binary_modules`` additionally requires that the
+# compiled module contains SASS/PTX for the device (``rl_engine._C`` is built
+# for exactly one arch, the build host's; build_tools/extensions.py:304-307).
+# Evidence for each rule: docs/architecture/sm120-sm103-portability.md.
+_EXT = ("rl_engine._C",)
+CUDA_BACKEND_ARCH_RULES: Dict[OpBackend, ArchRequirement] = {
+    # SM90 kernels, built only with KERNEL_ALIGN_FORCE_SM90=1
+    # (build_tools/extensions.py:386-404). Their Python wrappers check for SM90
+    # at call time, except FusedLogpSM90Op: this table keeps it to Hopper too.
+    OpBackend.CUDA_FUSED_LOGP_SM90: requires_arch(
+        families=("hopper",), binary_modules=_EXT, reason="SM90 TMA logp, Hopper only"
+    ),
+    OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90: requires_arch(
+        families=("hopper",), binary_modules=_EXT, reason="SM90 TMA linear-logp, Hopper only"
+    ),
+    OpBackend.CUDA_BATCH_INVARIANT_LOGP_SM90: requires_arch(
+        families=("hopper",), binary_modules=_EXT, reason="wrapper rejects cc != 9"
+    ),
+    OpBackend.CUDA_ROPE_SM90: requires_arch(
+        families=("hopper",), binary_modules=_EXT, reason="RoPESM90Op raises on non-SM90"
+    ),
+    OpBackend.CUDA_SM90_EMBEDDING: requires_arch(
+        families=("hopper",), binary_modules=_EXT, reason="SM90 embedding, Hopper only"
+    ),
+    OpBackend.CUDA_SM90_LM_HEAD: requires_arch(
+        families=("hopper",), binary_modules=_EXT, reason="SM90 LM head, Hopper only"
+    ),
+    # mma.sync + non-multicast TMA, 24.6 KB smem: needs sm_90+, nothing
+    # Hopper-exclusive. Without KERNEL_ALIGN_DET_GEMM_SM90=1 the op fails
+    # closed at construction off Hopper and the Triton tail is used.
+    OpBackend.CUDA_DET_GEMM: requires_arch(
+        min_cc=90, binary_modules=_EXT, reason="TMA det_gemm needs sm_90+"
+    ),
+    # FlashAttention-2 needs Ampere+; its binary must carry code for the device.
+    OpBackend.FLASH_ATTN: requires_arch(
+        min_cc=80, binary_modules=("flash_attn_2_cuda",), reason="FlashAttention-2"
+    ),
+    # Arch-portable CUDA C++ (static smem <= 48 KB, no TMA/wgmma/tcgen05):
+    # usable wherever the single-arch ``_C`` build carries code for the device.
+    OpBackend.CUDA_FUSED_LOGP_GENERIC: requires_arch(binary_modules=_EXT),
+    OpBackend.CUDA_DETERMINISTIC_LOGP: requires_arch(binary_modules=_EXT),
+    OpBackend.CUDA_DETERMINISTIC_ATTENTION: requires_arch(binary_modules=_EXT),
+    OpBackend.CUDA_SILU: requires_arch(binary_modules=_EXT),
+    OpBackend.CUDA_SWIGLU: requires_arch(binary_modules=_EXT),
+}
+
+
+def build_cuda_priority(
+    base: Dict[str, list],
+    arch: CudaArch,
+    extension: Any = None,
+    *,
+    sm90_logp_enabled: bool = False,
+    binary_probe: Optional[Callable[[str, CudaArch], Optional[bool]]] = None,
+) -> tuple[Dict[str, list], List[Dict[str, str]]]:
+    """Return the cuda priority lists for ``arch`` and the entries filtered out.
+
+    Pure function (``base`` is not mutated). ``extension`` is the loaded
+    ``rl_engine._C`` (or ``None``): arch-specific backends are inserted at the
+    front only when ``_C`` exports their entry point and their rule allows
+    ``arch``; then every list is filtered through ``CUDA_BACKEND_ARCH_RULES``.
+    """
+
+    priority = {op_type: list(candidates) for op_type, candidates in base.items()}
+
+    def has(symbol: str) -> bool:
+        return extension is not None and hasattr(extension, symbol)
+
+    def rule_allows(backend: OpBackend) -> bool:
+        rule = CUDA_BACKEND_ARCH_RULES.get(backend)
+        return rule is None or rule.allows(arch)
+
+    insertions = (
+        ("logp", OpBackend.CUDA_FUSED_LOGP_SM90, has("fused_logp_sm90") and sm90_logp_enabled),
+        (
+            "linear_logp",
+            OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90,
+            has("fused_linear_logp_sm90"),
+        ),
+        (
+            "batch_invariant_logp",
+            OpBackend.CUDA_BATCH_INVARIANT_LOGP_SM90,
+            has("batch_invariant_logp_sm90"),
+        ),
+        ("embedding", OpBackend.CUDA_SM90_EMBEDDING, has("embedding_sm90_forward")),
+        ("lm_head", OpBackend.CUDA_SM90_LM_HEAD, has("lm_head_sm90_forward")),
+    )
+    filtered: List[Dict[str, str]] = []
+    for op_type, backend, compiled in insertions:
+        if not compiled or op_type not in priority:
+            continue
+        if not rule_allows(backend):
+            mismatch = CUDA_BACKEND_ARCH_RULES[backend].check(arch, binary_probe=binary_probe)
+            filtered.append(
+                {"op_type": op_type, "backend": backend.name, "reason": f"not inserted: {mismatch}"}
+            )
+        elif backend not in priority[op_type]:
+            priority[op_type].insert(0, backend)
+
+    for op_type, candidates in priority.items():
+        kept = []
+        for backend in candidates:
+            rule = CUDA_BACKEND_ARCH_RULES.get(backend)
+            reason = None if rule is None else rule.check(arch, binary_probe=binary_probe)
+            if reason is None:
+                kept.append(backend)
+            else:
+                filtered.append({"op_type": op_type, "backend": backend.name, "reason": reason})
+        priority[op_type] = kept
+    return priority, filtered
 
 
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
@@ -997,57 +1115,95 @@ class KernelRegistry:
             )
 
     def _adjust_priority_for_hardware(self):
-        """Adjust CUDA priorities for hardware-gated kernels."""
+        """Gate CUDA priorities on the device architecture and the ``_C`` build.
 
+        Inserts the arch-specific CUDA kernels compiled into ``_C`` and allowed
+        on this arch, then drops every cuda candidate whose
+        ``CUDA_BACKEND_ARCH_RULES`` entry rejects the device (SM90-only
+        kernels on SM100/SM103/SM120, ``_C`` built for another arch, ...).
+        Triton/PyTorch candidates have no rule and are always kept.
+        """
+
+        self._arch_filtered: List[Dict[str, str]] = []
+        self._cuda_arch: Optional[CudaArch] = None
         if device_ctx.device_type != "cuda" or not torch.cuda.is_available():
             return
         try:
             from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
-            cc_major, cc_minor = torch.cuda.get_device_capability()
-            cc = cc_major * 10 + cc_minor
-            tma_compiled = _EXT_AVAILABLE and hasattr(_C, "fused_logp_sm90")
-
-            sm90_logp_enabled = os.getenv("RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP") == "1"
-            if sm90_logp_enabled and tma_compiled and cc_major in (9, 10, 12):
+            arch = _cuda_arch.current_arch()
+            if arch is None:
+                return
+            self._cuda_arch = arch
+            priority, filtered = build_cuda_priority(
+                self._priority_map["cuda"],
+                arch,
+                _C if _EXT_AVAILABLE else None,
+                sm90_logp_enabled=os.getenv("RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP") == "1",
+                binary_probe=_cuda_arch.module_binary_runs_on,
+            )
+            for op_type, candidates in priority.items():
+                self._priority_map["cuda"][op_type][:] = candidates
+            self._arch_filtered = filtered
+            if priority.get("logp") and priority["logp"][0] is OpBackend.CUDA_FUSED_LOGP_SM90:
                 logger.info(
-                    f"Detected TMA-capable architecture (SM{cc}); "
+                    f"Detected TMA-capable architecture ({arch.sm}); "
                     "prioritizing experimental fused TMA LogP kernel."
                 )
-                logp_list = self._priority_map["cuda"]["logp"]
-                if OpBackend.CUDA_FUSED_LOGP_SM90 not in logp_list:
-                    logp_list.insert(0, OpBackend.CUDA_FUSED_LOGP_SM90)
-
-            linear_logp_compiled = _EXT_AVAILABLE and hasattr(_C, "fused_linear_logp_sm90")
-            if linear_logp_compiled and cc_major == 9:
-                ll_list = self._priority_map["cuda"]["linear_logp"]
-                if OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90 not in ll_list:
-                    ll_list.insert(0, OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90)
-
-            # Batch-invariant logp SM90 kernel: same sm_90a TMA gating (Hopper only).
-            batch_inv_compiled = _EXT_AVAILABLE and hasattr(_C, "batch_invariant_logp_sm90")
-            if batch_inv_compiled and cc_major == 9:
-                bi_list = self._priority_map["cuda"]["batch_invariant_logp"]
-                if OpBackend.CUDA_BATCH_INVARIANT_LOGP_SM90 not in bi_list:
-                    bi_list.insert(0, OpBackend.CUDA_BATCH_INVARIANT_LOGP_SM90)
-            elif cc >= 90:
+            if filtered:
+                summary = ", ".join(f"{item['op_type']}:{item['backend']}" for item in filtered)
+                logger.info(
+                    f"{arch.sm} ({arch.family}, smem opt-in {arch.max_smem_optin_bytes} B): "
+                    f"filtered CUDA backends not built for this arch: {summary}"
+                )
+                for item in filtered:
+                    logger.debug(
+                        f"{arch.sm}: dropped {item['backend']} from '{item['op_type']}': "
+                        f"{item['reason']}"
+                    )
+            elif arch.cc >= 90 and OpBackend.CUDA_FUSED_LINEAR_LOGP_SM90 not in priority.get(
+                "linear_logp", []
+            ):
                 logger.debug(
-                    f"SM{cc}: fused linear-logp SM90 kernel not compiled into _C; "
+                    f"{arch.sm}: fused linear-logp SM90 kernel not compiled into _C; "
                     "using generic linear-logp backend."
                 )
-            sm90_embedding_compiled = _EXT_AVAILABLE and hasattr(_C, "embedding_sm90_forward")
-            if sm90_embedding_compiled and cc_major == 9:
-                embedding_list = self._priority_map["cuda"]["embedding"]
-                if OpBackend.CUDA_SM90_EMBEDDING not in embedding_list:
-                    embedding_list.insert(0, OpBackend.CUDA_SM90_EMBEDDING)
-
-            sm90_lm_head_compiled = _EXT_AVAILABLE and hasattr(_C, "lm_head_sm90_forward")
-            if sm90_lm_head_compiled and cc_major == 9:
-                lm_head_list = self._priority_map["cuda"]["lm_head"]
-                if OpBackend.CUDA_SM90_LM_HEAD not in lm_head_list:
-                    lm_head_list.insert(0, OpBackend.CUDA_SM90_LM_HEAD)
         except Exception as exc:
             logger.warning(f"Failed to probe device capability: {exc}")
+
+    @property
+    def cuda_arch(self) -> Optional[CudaArch]:
+        """CUDA arch the cuda priority lists were gated for (``None`` off CUDA)."""
+
+        return getattr(self, "_cuda_arch", None)
+
+    @property
+    def arch_filtered_backends(self) -> List[Dict[str, str]]:
+        """Cuda candidates dropped by ``CUDA_BACKEND_ARCH_RULES`` at construction."""
+
+        return [dict(item) for item in getattr(self, "_arch_filtered", [])]
+
+    def cuda_candidates_for_arch(
+        self,
+        arch: CudaArch,
+        *,
+        extension: Any = None,
+        sm90_logp_enabled: bool = False,
+        binary_probe: Optional[Callable[[str, CudaArch], Optional[bool]]] = None,
+    ) -> tuple[Dict[str, list], List[Dict[str, str]]]:
+        """What the cuda lists would be on ``arch`` (simulation; mutates nothing).
+
+        Starts from this registry's current cuda lists, so call it on a
+        registry that was not itself gated for another arch (e.g. on CPU).
+        """
+
+        return build_cuda_priority(
+            self._priority_map["cuda"],
+            arch,
+            extension,
+            sm90_logp_enabled=sm90_logp_enabled,
+            binary_probe=binary_probe,
+        )
 
     def get_op(self, op_type: str, device: torch.device | str | None = None) -> Any:
         """Select the best legacy operator for the requested device."""
@@ -1375,8 +1531,10 @@ kernel_registry = KernelRegistry()
 
 
 __all__ = [
+    "CUDA_BACKEND_ARCH_RULES",
     "KernelRegistry",
     "OpBackend",
+    "build_cuda_priority",
     "kernel_registry",
     "resolve_logp_op_type",
 ]

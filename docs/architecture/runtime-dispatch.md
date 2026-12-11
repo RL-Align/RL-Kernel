@@ -32,10 +32,18 @@ The contract objects and their normative reduction semantics are documented in
 | ROCm | AITER, Triton generic, PyTorch native |
 | CPU | PyTorch native |
 
-For CUDA devices with compute capability 9.0 or newer, the registry only inserts
-the legacy SM90 LogP backend when `RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP=1` is
+The registry inserts the legacy SM90 LogP backend only on Hopper (compute
+capability 9.x) and only when `RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP=1` is
 set. The fused linear logp SM90 backend is gated separately and remains the
 default linear logp backend when the extension is built on Hopper.
+
+## CUDA Architecture Gating
+
+On NVIDIA CUDA the registry filters the CUDA candidates through
+`CUDA_BACKEND_ARCH_RULES`: compute-capability family, and whether `rl_engine._C`
+or `flash_attn_2_cuda` carries code for the device. Triton and PyTorch backends
+have no rule and are never dropped. See
+[SM120 / SM103 kernel portability](sm120-sm103-portability.md).
 
 ## Relevant Files
 
