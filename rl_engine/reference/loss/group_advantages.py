@@ -21,9 +21,10 @@ fused multiply-add, which is what the Triton kernel gets from ``div_rn``, ``sqrt
 
 ``tree_sum`` adds lanes ``(0 + 1), (2 + 3), ...``, then the pairs of those, and so on up to the
 root, over a block zero-padded to a power of two. Every level is one elementwise addition, so the
-result does not depend on the device, on how a library splits a reduction across threads, or on
-how many groups share the call. Padding with ``+0.0`` leaves the sum of the real lanes unchanged,
-whatever the block width.
+result does not depend on how a library splits a reduction across threads or on how many groups
+share the call. Padding with ``+0.0`` leaves the sum of the real lanes unchanged, whatever the
+block width. Every step is an IEEE operation in a fixed order, so other devices should give the
+same bits; that has only been checked on arm64 and x86 CPUs and on one GPU (RTX 6000D, SM120).
 """
 
 from __future__ import annotations
@@ -77,6 +78,10 @@ def group_advantages_fixed_order(
 
     group_id = torch.repeat_interleave(torch.arange(sizes.numel(), device=flat.device), sizes)
     slot = torch.arange(flat.numel(), device=flat.device) - starts[group_id]
+    # The padded block below holds ``num_groups * width`` floats, ``width`` being the next power
+    # of two of the widest group, so in a ragged batch memory grows with that product rather than
+    # with the number of rewards. This function also syncs the host twice on CUDA tensors (the two
+    # ``.item()`` calls). That is acceptable for a reference implementation.
     width = _next_pow2(int(sizes.max().item()))
     counts = sizes.to(flat.dtype)
 

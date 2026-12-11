@@ -188,17 +188,22 @@ reduction differences. `GRPOLossResult` exposes both, plus `advantages`,
 
 Bitwise here means *across parallel degrees on one PyTorch build and GPU model*. It
 rests on PyTorch's reduction kernels being deterministic for a fixed shape on a fixed
-device; cross-version and cross-architecture equality is neither tested nor claimed.
+device; cross-version and cross-architecture equality is neither tested nor claimed. That caveat
+is about the loss reductions; the group advantages are a separate, fixed-order case, and
+"Group advantages are bit-identical" below says what was checked for them.
 
 ## Accuracy
 
 Reference semantics (`NativeGRPOLossOp`):
 
 ```python
-# advantages: group-normalized rewards (population std, unbiased=False); the exact
-# floating-point sequence is in "Group advantages are bit-identical" below
+# advantages: group-normalized rewards (population variance, floored at std_eps**2, default
+# std_eps=1e-6); the exact floating-point sequence (fixed-order sums, correctly rounded
+# sqrt and divide) is in "Group advantages are bit-identical" below
 grouped = rewards.view(-1, samples_per_prompt)
-adv = (grouped - grouped.mean(1, keepdim=True)) / grouped.std(1, keepdim=True, unbiased=False).clamp_min(1e-6)
+centered = grouped - grouped.mean(1, keepdim=True)
+var = (centered * centered).mean(1, keepdim=True)
+adv = centered / torch.sqrt(torch.clamp(var, min=std_eps**2))
 adv = adv.reshape(-1)[:, None].expand_as(completion_mask).masked_fill(~completion_mask, 0.0)
 
 # ratio + kl from the ratio_kl op (mask-before-exp; see ratio-kl.md)
@@ -220,9 +225,13 @@ same advantage bits, not just values within a tolerance. For each group of `n` r
 3. `var = tree_sum(c * c) / n`, `std = sqrt(max(var, eps**2))`, `advantage = c / std`.
 
 `tree_sum` adds lanes `(0 + 1), (2 + 3), ...`, then the pairs of those, up to the root, over a block
-zero-padded to a power of two, so the result depends on neither the device, a library's reduction
-split, nor the widest group in the batch. Division and square root are the correctly rounded IEEE
+zero-padded to a power of two, so the result does not depend on a library's reduction split or on
+the widest group in the batch. Division and square root are the correctly rounded IEEE
 operations (`div_rn`, `sqrt_rn`) and nothing is fused into an FMA (`enable_fp_fusion=False`).
+Every step is an elementwise IEEE operation in a fixed order, so other devices should give the
+same bits, but that has only been checked on arm64 CPU and x86 CPU (against an independent numpy
+float32 model) and on one GPU, an RTX 6000D (SM120), where the Triton kernel equals the reference.
+Other GPU architectures are not tested.
 The reference lives in `rl_engine/reference/loss/group_advantages.py`; the native and distributed
 ops both call it. Plain float32 `torch.sqrt` is not correctly rounded on x86 CPUs with MKL, so the
 reference takes the root in float64 and rounds once.
