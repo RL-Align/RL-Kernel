@@ -366,8 +366,10 @@ def bitwise_equal(a: Tensor, b: Tensor) -> bool:
 
 def _difference(actual: Tensor, expected: Tensor) -> Case:
     assert actual.shape == expected.shape
+    same_dtype = actual.dtype == expected.dtype
+    byte_eq = bitwise_equal(actual, expected)
     diff = (actual.float() - expected.float()).abs()
-    if actual.dtype == expected.dtype:
+    if same_dtype:
         elem_bytes = actual.element_size()
         byte_diff = _raw_bytes(actual).view(-1, elem_bytes) != _raw_bytes(expected).view(
             -1, elem_bytes
@@ -380,7 +382,31 @@ def _difference(actual: Tensor, expected: Tensor) -> Case:
         differing=differing,
         fraction=differing / diff.numel(),
         max_abs=diff.max().item(),
+        actual_dtype=str(actual.dtype),
+        expected_dtype=str(expected.dtype),
+        byte_equal=byte_eq,
     )
+
+
+def _record_gap(case: Case, prop: str, expected: Any, observed: Any, reproducer: str) -> None:
+    case["status"] = "qualified_with_gap"
+    if case["gap_details"] is None:
+        case["gap_details"] = dict(
+            property=prop, expected=expected, observed=observed, reproducer=reproducer
+        )
+        return
+    details = case["gap_details"]
+    if (
+        details["property"] == prop
+        and isinstance(details["observed"], dict)
+        and isinstance(observed, dict)
+    ):
+        details["observed"].update(observed)
+        details["reproducer"] = reproducer
+    else:
+        details.setdefault("additional_gaps", []).append(
+            dict(property=prop, expected=expected, observed=observed, reproducer=reproducer)
+        )
 
 
 def _repeat_row(row, size):
@@ -389,6 +415,7 @@ def _repeat_row(row, size):
 
 
 def _check_singleton_batches(case, originals, batched, fixture, allow_gap):
+    del allow_gap
     layout = (
         f" For {fixture}, repeat the singleton row inputs and upstream gradient to "
         "16, 32 and 128 rows and compare row 0 to the singleton."
@@ -400,16 +427,16 @@ def _check_singleton_batches(case, originals, batched, fixture, allow_gap):
             name: _difference(row[:1], originals[name]) for name, row in batched(size).items()
         }
         for name, metrics in checks[str(size)].items():
-            if metrics["differing"]:
-                assert allow_gap, (case["operator"], name, size, metrics)
+            if not metrics["byte_equal"]:
                 case["batch_invariance"][name] = False
-                case["status"] = "qualified_with_gap"
-                if case["gap_details"] is None:
-                    case["gap_details"] = dict(
-                        property="batch_invariance", expected="raw_bytes_equal", observed={}
-                    )
-                case["gap_details"]["observed"][f"{fixture} {name} at batch {size}"] = metrics
-    if case["gap_details"]:
+                _record_gap(
+                    case,
+                    "batch_invariance",
+                    "raw_bytes_equal",
+                    {f"{fixture} {name} at batch {size}": metrics},
+                    case["layout_check"],
+                )
+    if case["gap_details"] and case["gap_details"]["property"] == "batch_invariance":
         case["gap_details"]["reproducer"] = case["layout_check"]
     case.setdefault("singleton_batches", {})[fixture] = checks
 
@@ -513,16 +540,42 @@ class Audit:
             name: accuracy(a, b, reference, tolerance)
             for name, a, b in zip(outputs, got, _tuple(expected), strict=True)
         }
-        assert all(m["within_tolerance"] for m in case["accuracy_vs_fp64"].values()), case
+        acc_failures = {
+            name: m for name, m in case["accuracy_vs_fp64"].items() if not m["within_tolerance"]
+        }
+        if acc_failures:
+            _record_gap(
+                case,
+                "accuracy_vs_fp64",
+                f"within tolerance ({tolerance})",
+                acc_failures,
+                f"Compare {op} {direction} against {reference} (seed={SEED}).",
+            )
         repeated = _tuple(strict())
-        assert all(bitwise_equal(a, b) for a, b in zip(got, repeated, strict=True)), (op, "repeat")
+        repeat_diffs = {
+            name: _difference(b, a)
+            for name, a, b in zip(outputs, got, repeated, strict=True)
+            if not bitwise_equal(a, b)
+        }
         case["model_semantics_match"] = True
-        case["repeatability"] = True
+        case["repeatability"] = not repeat_diffs
+        if repeat_diffs:
+            _record_gap(
+                case,
+                "repeatability",
+                "raw_bytes_equal",
+                repeat_diffs,
+                f"Run {op} {direction} twice with identical inputs (seed={SEED}).",
+            )
         del repeated
         other = _tuple(variant())
         bi = {name: bitwise_equal(a, b) for name, a, b in zip(outputs, got, other, strict=True)}
         failures: Case = {
-            n: (a.float() - b.float()).abs().max().item()
+            n: (
+                (a.float() - b.float()).abs().max().item()
+                if a.dtype == b.dtype
+                else _difference(b, a)
+            )
             for n, a, b in zip(outputs, got, other, strict=True)
             if not bi[n]
         }
@@ -537,12 +590,12 @@ class Audit:
             for name, single in singles.items():
                 original = originals[name][index : index + 1]
                 differences[name] = _difference(single, original)
-                if not bitwise_equal(single, original):
+                if not differences[name]["byte_equal"]:
                     bi[name] = False
                     failures[f"isolated row {index} {name}"] = differences[name]
             case["isolated_row"] = dict(
                 index=index,
-                byte_equal=all(m["differing"] == 0 for m in differences.values()),
+                byte_equal=all(m["byte_equal"] for m in differences.values()),
                 outputs=differences,
             )
             case["layout_check"] += (
@@ -551,13 +604,12 @@ class Audit:
             )
         case["batch_invariance"] = bi
         if not all(bi.values()):
-            assert allow_bi_gap, (op, shape, direction, bi)
-            case["status"] = "qualified_with_gap"
-            case["gap_details"] = dict(
-                property="batch_invariance",
-                expected="raw_bytes_equal",
-                observed=failures,
-                reproducer=case["layout_check"],
+            _record_gap(
+                case,
+                "batch_invariance",
+                "raw_bytes_equal",
+                failures,
+                case["layout_check"],
             )
         if singleton_batch is not None:
             _check_singleton_batches(
@@ -1156,9 +1208,6 @@ def _rmsnorm(audit):
                     for direction, case in cases.items():
                         actual, expected = folded[direction], full[direction]
                         metrics = _difference(actual, expected)
-                        metrics.update(
-                            actual_dtype=str(actual.dtype), expected_dtype=str(expected.dtype)
-                        )
                         if direction == "forward":
                             # Both outputs use the same sign at each coordinate.
                             metrics["max_bf16_ulps"] = (
@@ -1170,12 +1219,10 @@ def _rmsnorm(audit):
                         if direction == "dW":
                             metrics["effective_weight_gradient"] = dict(
                                 **_difference(folded_dw, full_dw),
-                                actual_dtype=str(folded_dw.dtype),
-                                expected_dtype=str(full_dw.dtype),
                                 equal_after_bf16_cast=bitwise_equal(folded_dw, full_dw.to(BF16)),
                             )
                         case["fp32_1_plus_w"] = metrics
-                        case["model_semantics_match"] = metrics["differing"] == 0
+                        case["model_semantics_match"] = metrics["byte_equal"]
                         if not case["model_semantics_match"]:
                             case.update(
                                 status="qualified_with_gap",
@@ -1877,15 +1924,30 @@ def validate_case(case: Case) -> None:
     assert not (set(informational) & set(pending))
     if case["execution_ok"]:
         assert case["actual_kernel_launch"] and case["latency"]["ratio"] > 0
-        assert case["accuracy_vs_fp64"] and case["repeatability"] and case["batch_invariance"]
+        assert (
+            case["accuracy_vs_fp64"]
+            and isinstance(case["repeatability"], bool)
+            and case["batch_invariance"]
+        )
         assert set(case["accuracy_vs_fp64"]) == set(case["batch_invariance"])
         if case["gap_details"]:
             assert {"property", "expected", "observed", "reproducer"} <= case["gap_details"].keys()
         assert case["status"] in {"passed", "qualified_with_gap"}
         assert bool(case["gap_details"]) == (case["status"] == "qualified_with_gap")
         if case["status"] == "passed":
+            assert case["repeatability"] is True
             assert all(case["batch_invariance"].values())
             assert all(m["within_tolerance"] for m in case["accuracy_vs_fp64"].values())
+            if "isolated_row" in case and case["isolated_row"] is not None:
+                assert case["isolated_row"]["byte_equal"] is True
+                assert all(
+                    m.get("byte_equal", m["differing"] == 0)
+                    for m in case["isolated_row"]["outputs"].values()
+                )
+            if "singleton_batches" in case:
+                for fixture_probes in case["singleton_batches"].values():
+                    for probe in fixture_probes.values():
+                        assert all(m.get("byte_equal", m["differing"] == 0) for m in probe.values())
             if "model_semantics_match" in gating:
                 assert case["model_semantics_match"] is True
             if "model_semantics_match" in pending:
@@ -1908,44 +1970,295 @@ def validate_case(case: Case) -> None:
             )
 
 
-def evaluate_release_gate(cases: list[Case]) -> dict[str, Any]:
-    """Formal release gate: releasable iff all required cases pass with no pending semantics."""
+CaseKey = tuple[str, str, str, str, tuple[tuple[str, Any], ...]]
+
+
+def case_key(case: Case) -> CaseKey:
+    return (
+        case["family"],
+        case["operator"],
+        case["profile"],
+        case["direction"],
+        tuple(sorted(case["shape"].items())),
+    )
+
+
+def expected_case_keys() -> set[CaseKey]:
+    """Exact catalog of all 1,250 required Hopper qualification case keys."""
+    keys: set[CaseKey] = set()
+
+    def add(family: str, op: str, profile: str, direction: str, shape: dict[str, Any]) -> None:
+        keys.add((family, op, profile, direction, tuple(sorted(shape.items()))))
+
+    # 1. embedding (14)
+    for t in (1, 7, 16, 128, 512):
+        for way in ("forward", "dW"):
+            add("embedding", "SM90EmbeddingOp", "BF16 lookup", way, dict(T=t, V=V, H=H))
+    add("embedding", "SM90EmbeddingOp", "invalid token ID", "forward", dict(T=1, V=V, H=H, id=V))
+    add("embedding", "SM90EmbeddingOp", "three duplicate token IDs", "dW", dict(T=3, V=V, H=H))
+    for way in ("forward", "dW"):
+        add(
+            "embedding",
+            "rl_engine.ops.embedding.canonical_embedding:canonical_embedding",
+            "logical-key CUDA session",
+            way,
+            dict(T=3, V=V, H=H),
+        )
+
+    # 2. lm_head (14)
+    for t in (1, 4, 16, 64):
+        for way in ("forward", "dX", "dW"):
+            add("lm_head", "SM90LMHeadOp", "untied BF16", way, dict(T=t, V=V, H=H))
+    for way in ("forward", "backward"):
+        add(
+            "lm_head",
+            "rl_engine.ops.embedding.canonical_lm_head:canonical_cuda_lm_head_fp32",
+            "logical-key CUDA session",
+            way,
+            dict(T=16, V=V, H=H),
+        )
+
+    # 3. logprob (49)
+    for t in (1, 8, 32, 128):
+        for way in ("forward", "dlogits"):
+            add("logprob", "BatchInvariantLogpSM90Op", "torch.bfloat16", way, dict(T=t, V=V))
+            add("logprob", "DeterministicLogpCUDAOp", "torch.float32", way, dict(T=t, V=V))
+        add(
+            "logprob",
+            "cuda-vocab-parallel-logp-ws2",
+            "BF16 / TP1",
+            "forward",
+            dict(T=t, V=V, num_vocab_tiles=64),
+        )
+        add(
+            "logprob",
+            "cuda-vocab-parallel-logp-ws2",
+            "dLP=1, dLSE=0.5",
+            "dlogits",
+            dict(T=t, V=V, num_vocab_tiles=64),
+        )
+        for op in ("FusedLinearLogpSM90Op", "sm90_deterministic_linear_logp"):
+            for way in ("forward", "dX", "dW"):
+                add("logprob", op, "selected labels", way, dict(T=t, V=V, H=H))
+    add(
+        "logprob",
+        "FusedLinearLogpSM90Op",
+        "ignore_index",
+        "forward",
+        dict(T=1, V=V, H=H, label=-100),
+    )
+
+    # 4. rmsnorm (122)
+    for d in (2048, 256, 128):
+        for t in (1, 16, 256, 2048):
+            for profile in ("standard weight", "BF16 pre-folded 1+w", "FP32 effective 1+w"):
+                for way in ("forward", "dX", "dW"):
+                    add("rmsnorm", "RMSNormCudaOp", profile, way, dict(T=t, D=d, eps=1e-6))
+    for way in ("forward", "backward"):
+        add(
+            "rmsnorm",
+            "rl_engine.ops.norm.canonical_rmsnorm:canonical_cuda_rmsnorm",
+            "logical-key CUDA session",
+            way,
+            dict(T=16, D=H, eps=1e-6),
+        )
+    for t in (1, 16, 256, 2048):
+        for way in ("forward", "dX", "dW"):
+            add(
+                "rmsnorm",
+                "RMSNormCudaOp",
+                "4-stream HC/PLE grouped FP32 1+w",
+                way,
+                dict(T=t, hc_count=4, group_size=H, D=4 * H, eps=1e-6),
+            )
+
+    # 5. gemm (506 sm90 + 504 cublaslt_nosplitk = 1010)
+    for op in ("rlkernel.det_gemm.sm90.v1", "rlkernel.det_gemm.cublaslt_nosplitk.v1"):
+        for k, n in PROJECTIONS:
+            for m in GEMM_ROWS:
+                for way in ("forward", "dX", "dW"):
+                    add("gemm", op, "BF16 linear", way, dict(M=m, N=n, K=k))
+    add(
+        "gemm",
+        "DetGemmOp",
+        "BF16 linear passing control",
+        "forward",
+        dict(M=16, N=9216, K=H),
+    )
+    add(
+        "gemm",
+        "rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32",
+        "logical-key CUDA session",
+        "forward",
+        dict(M=16, N=9216, K=H),
+    )
+
+    # 6. activation (16)
+    for t in (1, 16, 256, 2048):
+        for op, width in (("SiLUCudaOp", 256), ("SwiGLUCudaOp", 512)):
+            for way in ("forward", "backward"):
+                add("activation", op, "BF16", way, dict(T=t, D=width))
+
+    # 7. shared_expert (8)
+    for t in (1, 16, 128, 1024):
+        for way in ("forward", "composed backward"):
+            add(
+                "shared_expert",
+                "fused_shared_expert_fc1_swiglu",
+                "BF16 P5 + FC2 + independent sigmoid gate",
+                way,
+                dict(T=t, H=H, I=INTERMEDIATE),
+            )
+
+    # 8. route_plan (6)
+    control_rp = dict(T=16, E=256, top_k=6, H=H)
+    add("route_plan", "build_plan_cuda", "control", "forward", control_rp)
+    add("route_plan", "build_plan_cuda", "Qwen4", "forward", dict(T=16, E=256, top_k=8, H=H))
+    add("route_plan", "dispatch", "top_k=6 exact gather", "forward", control_rp)
+    add("route_plan", "slot_sum_cuda", "top_k=6 control", "forward", control_rp)
+    add("route_plan", "combine_cuda", "top_k=6 control", "forward", control_rp)
+    add("route_plan", "dispatch_backward_cuda", "top_k=6 control", "backward", control_rp)
+
+    # 9. stable_topk (7)
+    for width in (128, 512, 513, 1024, 4096, 8192):
+        add(
+            "stable_topk",
+            "StableTopkCudaOp",
+            "QSA blocks",
+            "forward",
+            dict(T=3, cols=width, top_k=512),
+        )
+    add("stable_topk", "StableTopkCudaOp", "MoE router", "forward", dict(T=3, cols=256, top_k=8))
+
+    # 10. attention (4)
+    attn_op = "rlkernel.cuda.deterministic_attention"
+    add("attention", attn_op, "ViT", "forward", dict(B=2, S=8, Hq=16, Hkv=16, D=72, causal=False))
+    add("attention", attn_op, "MTP", "forward", dict(B=2, S=8, Hq=16, Hkv=2, D=256, causal=True))
+    for way in ("forward", "backward"):
+        add(
+            "attention",
+            attn_op,
+            "causal GQA control",
+            way,
+            dict(B=2, S=8, Hq=16, Hkv=2, D=128, causal=True),
+        )
+    return keys
+
+
+def _gating_failures(case: Case) -> list[str]:
+    """Independently verify evidence and gating properties without trusting case['status']."""
+    reasons: list[str] = []
+    try:
+        validate_case(case)
+    except (AssertionError, KeyError, TypeError):
+        reasons.append("invalid_case_evidence")
+    status = case.get("status")
+    if status in {"missing_binding", "fail_closed_unsupported", "qualified_with_gap"}:
+        reasons.append(status)
+    if case.get("pending_properties"):
+        reasons.append("pending_model_semantics")
+    gating = case.get("gating_properties") or []
+    if case.get("execution_ok"):
+        failed_gating = False
+        if "accuracy_vs_fp64" in gating:
+            acc = case.get("accuracy_vs_fp64") or {}
+            if not acc or not all(m.get("within_tolerance") is True for m in acc.values()):
+                failed_gating = True
+        if "repeatability" in gating and case.get("repeatability") is not True:
+            failed_gating = True
+        if "batch_invariance" in gating:
+            bi = case.get("batch_invariance") or {}
+            if not bi or not all(v is True for v in bi.values()):
+                failed_gating = True
+            iso = case.get("isolated_row")
+            if iso is not None and (
+                iso.get("byte_equal") is not True
+                or not all(
+                    m.get("byte_equal", m.get("differing") == 0)
+                    for m in (iso.get("outputs") or {}).values()
+                )
+            ):
+                failed_gating = True
+            for fixture_probes in (case.get("singleton_batches") or {}).values():
+                for probe in fixture_probes.values():
+                    if not all(
+                        m.get("byte_equal", m.get("differing") == 0) for m in probe.values()
+                    ):
+                        failed_gating = True
+        if "model_semantics_match" in gating and case.get("model_semantics_match") is not True:
+            failed_gating = True
+        if "permutation_invariance" in gating and not _all_true(case.get("permutation_invariance")):
+            failed_gating = True
+        if failed_gating and status == "passed":
+            reasons.append("inconsistent_status")
+    return list(dict.fromkeys(reasons))
+
+
+def evaluate_release_gate(
+    cases: list[Case], *, expected_keys: set[CaseKey] | None = None
+) -> dict[str, Any]:
+    """Formal release gate: checks required case completeness, duplicates, and gating evidence."""
+    expected = expected_case_keys() if expected_keys is None else set(expected_keys)
     entry_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     shape_buckets: dict[tuple[str, str, str, str], dict[str, list[str]]] = {}
-    for case in cases:
-        key = (case["family"], case["operator"], case["profile"], case["direction"])
-        entry = entry_map.setdefault(
+
+    def ensure_entry(key: tuple[str, str, str, str]) -> dict[str, Any]:
+        return entry_map.setdefault(
             key,
             {
-                "family": case["family"],
-                "operator": case["operator"],
-                "profile": case["profile"],
-                "direction": case["direction"],
+                "family": key[0],
+                "operator": key[1],
+                "profile": key[2],
+                "direction": key[3],
                 "status_counts": {},
                 "pending_properties": {},
                 "releasable": True,
                 "blocking_reasons": [],
             },
         )
-        status = case["status"]
-        entry["status_counts"][status] = entry["status_counts"].get(status, 0) + 1
-        case_reasons: list[str] = []
-        if status in {"missing_binding", "fail_closed_unsupported", "qualified_with_gap"}:
-            case_reasons.append(status)
-        if case.get("pending_properties"):
-            case_reasons.append("pending_model_semantics")
-            entry["pending_properties"].update(case["pending_properties"])
-        if case_reasons:
+
+    def block(key: tuple[str, str, str, str], shape: dict[str, Any], reasons: list[str]) -> None:
+        entry = ensure_entry(key)
+        if reasons:
             entry["releasable"] = False
-            for reason in case_reasons:
+            for reason in reasons:
                 if reason not in entry["blocking_reasons"]:
                     entry["blocking_reasons"].append(reason)
-        if case["family"] == "gemm" and "K" in case["shape"] and "N" in case["shape"]:
-            proj = f"{case['shape']['K']}->{case['shape']['N']}"
+        if key[0] == "gemm" and "K" in shape and "N" in shape:
+            proj = f"{shape['K']}->{shape['N']}"
             proj_reasons = shape_buckets.setdefault(key, {}).setdefault(proj, [])
-            for reason in case_reasons:
+            for reason in reasons:
                 if reason not in proj_reasons:
                     proj_reasons.append(reason)
+
+    seen_counts: dict[CaseKey, int] = {}
+    invalid_case_count = 0
+    for case in cases:
+        ckey = case_key(case)
+        seen_counts[ckey] = seen_counts.get(ckey, 0) + 1
+        ekey = ckey[:4]
+        entry = ensure_entry(ekey)
+        status = case.get("status", "unknown")
+        entry["status_counts"][status] = entry["status_counts"].get(status, 0) + 1
+        if case.get("pending_properties"):
+            entry["pending_properties"].update(case["pending_properties"])
+        reasons = _gating_failures(case)
+        if "invalid_case_evidence" in reasons or "inconsistent_status" in reasons:
+            invalid_case_count += 1
+        block(ekey, case["shape"], reasons)
+
+    seen_keys = set(seen_counts)
+    missing_keys = sorted(expected - seen_keys)
+    duplicate_keys = sorted(k for k, count in seen_counts.items() if count > 1)
+    unexpected_keys = sorted(seen_keys - expected)
+
+    for ckey in missing_keys:
+        block(ckey[:4], dict(ckey[4]), ["missing_required_case"])
+    for ckey in duplicate_keys:
+        block(ckey[:4], dict(ckey[4]), ["duplicate_case"])
+    for ckey in unexpected_keys:
+        block(ckey[:4], dict(ckey[4]), ["unexpected_case"])
+
     entries = []
     for key, entry in entry_map.items():
         if key in shape_buckets:
@@ -1955,14 +2268,29 @@ def evaluate_release_gate(cases: list[Case]) -> dict[str, Any]:
                 p: sorted(reasons) for p, reasons in sorted(projs.items()) if reasons
             }
         entries.append(entry)
+
     missing_binding_entries = [e for e in entries if "missing_binding" in e["blocking_reasons"]]
     pending_semantics_entries = [
         e for e in entries if "pending_model_semantics" in e["blocking_reasons"]
     ]
     blocked_entries = [e for e in entries if not e["releasable"]]
+    collection_complete = (
+        bool(cases)
+        and bool(expected)
+        and not missing_keys
+        and not duplicate_keys
+        and not unexpected_keys
+        and invalid_case_count == 0
+    )
     return {
-        "collection_complete": True,
-        "all_entries_releasable": len(blocked_entries) == 0,
+        "collection_complete": collection_complete,
+        "all_entries_releasable": collection_complete and len(blocked_entries) == 0,
+        "expected_case_count": len(expected),
+        "observed_case_count": len(cases),
+        "missing_case_count": len(missing_keys),
+        "duplicate_case_count": len(duplicate_keys),
+        "unexpected_case_count": len(unexpected_keys),
+        "invalid_case_count": invalid_case_count,
         "missing_binding_blocks_release": len(missing_binding_entries) > 0,
         "missing_binding_entries": [
             {

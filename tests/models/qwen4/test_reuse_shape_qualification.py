@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import Counter
+import copy
 import json
 import os
 from pathlib import Path
@@ -78,7 +79,35 @@ def test_folding_rounds_before_multiply():
     assert (scale * 1.5).bfloat16().item() != (q.folded_weight(offset) * 1.5).item()
 
 
-def test_verdict_requires_evidence():
+def _make_valid_exec_case(
+    family, op, shape, direction, profile, *, status="passed", pending=None, gap=None
+):
+    case = q.Audit(family).case(op, shape, direction, profile)
+    gating = [
+        "execution_ok",
+        "accuracy_vs_fp64",
+        "repeatability",
+        "batch_invariance",
+        "model_semantics_match",
+    ]
+    if pending:
+        gating.remove("model_semantics_match")
+    case.update(
+        status=status,
+        accuracy_vs_fp64={"out": {"within_tolerance": True, "relative_l2": 0.0}},
+        repeatability=True,
+        batch_invariance={"out": status == "passed"},
+        model_semantics_match=None if pending else True,
+        gating_properties=gating,
+        pending_properties=pending or {},
+        actual_kernel_launch=["dummy_kernel"],
+        latency={"strict_ms": 1.0, "native_ms": 1.0, "ratio": 1.0},
+        gap_details=gap,
+    )
+    return case
+
+
+def test_verdict_requires_evidence(monkeypatch):
     case = q.Audit("attention").case("control", {"D": 128}, "forward", "BF16")
     with pytest.raises(AssertionError):
         q.validate_case(case)
@@ -93,34 +122,61 @@ def test_verdict_requires_evidence():
     assert not q.bitwise_equal(pos_zero, torch.tensor([0.0], dtype=torch.float32))
     assert q.bitwise_equal(pos_zero, torch.tensor([0.0], dtype=torch.bfloat16))
 
-    passed_case = q.Audit("gemm").case(
+    # Empty input must never pass collection or release gate.
+    empty_gate = q.evaluate_release_gate([])
+    assert empty_gate["collection_complete"] is False
+    assert empty_gate["all_entries_releasable"] is False
+    assert empty_gate["missing_case_count"] == len(q.expected_case_keys()) == 1250
+    assert empty_gate["releasable_entry_count"] == 0
+
+    passed_case = _make_valid_exec_case(
+        "gemm",
         "rlkernel.det_gemm.cublaslt_nosplitk.v1",
         {"M": 512, "N": 64, "K": 2048},
         "dW",
         "BF16 linear",
     )
-    gap_case = q.Audit("gemm").case(
+    gap_case = _make_valid_exec_case(
+        "gemm",
         "rlkernel.det_gemm.cublaslt_nosplitk.v1",
         {"M": 512, "N": 4, "K": 8192},
         "dW",
         "BF16 linear",
+        status="qualified_with_gap",
+        gap={
+            "property": "batch_invariance",
+            "expected": "raw_bytes_equal",
+            "observed": {"out": 0.00390625},
+            "reproducer": "append zero-grad row",
+        },
     )
-    gap_case.update(status="qualified_with_gap")
     missing_case = q.Audit("gemm").case(
         "rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32",
         {"M": 16, "N": 9216, "K": 2048},
         "forward",
         "logical-key CUDA session",
     )
-    missing_case.update(status="missing_binding", execution_ok=False)
-    pending_case = q.Audit("stable_topk").case(
+    missing_case.update(
+        status="missing_binding",
+        execution_ok=False,
+        model_semantics_match=False,
+        gating_properties=["binding_present", "passing_control"],
+        rejection={
+            "exception_type": "AttributeError",
+            "message": "missing",
+            "passing_control": {"M": 16, "N": 9216, "K": 2048},
+        },
+    )
+    pending_case = _make_valid_exec_case(
+        "stable_topk",
         "StableTopkCudaOp",
         {"T": 3, "cols": 4096, "top_k": 512},
         "forward",
         "QSA blocks",
+        pending={"model_semantics_match": "QW4-23"},
     )
-    pending_case.update(pending_properties={"model_semantics_match": "QW4-23"})
-    gate = q.evaluate_release_gate([passed_case, gap_case, missing_case, pending_case])
+    subset = [passed_case, gap_case, missing_case, pending_case]
+    gate = q.evaluate_release_gate(subset, expected_keys={q.case_key(c) for c in subset})
     assert gate["collection_complete"] is True
     assert gate["all_entries_releasable"] is False
     assert gate["missing_binding_blocks_release"] is True
@@ -152,6 +208,89 @@ def test_verdict_requires_evidence():
         "pending_model_semantics"
     ]
 
+    # Measurable failures in Audit.measure must record qualified_with_gap instead of aborting.
+    monkeypatch.setattr(q, "_launches", lambda fn: ["mock_kernel"])
+    monkeypatch.setattr(q, "_latency", lambda fn: 0.1)
+    one = torch.ones((1, 4), dtype=torch.bfloat16)
+
+    audit_acc = q.Audit("gemm")
+    acc_case = audit_acc.measure(
+        "mock_op",
+        {"M": 1, "N": 4, "K": 4},
+        "forward",
+        "BF16 linear",
+        lambda: one,
+        lambda: one,
+        torch.full((1, 4), 2.0, dtype=torch.float64),
+        lambda: one,
+        tolerance=0.01,
+    )
+    assert len(audit_acc.cases) == 1 and acc_case["status"] == "qualified_with_gap"
+    assert acc_case["gap_details"]["property"] == "accuracy_vs_fp64"
+    q.validate_case(acc_case)
+
+    calls = {"n": 0}
+
+    def drifting():
+        calls["n"] += 1
+        return one if calls["n"] == 1 else one + 1.0
+
+    audit_rep = q.Audit("gemm")
+    rep_case = audit_rep.measure(
+        "mock_op",
+        {"M": 1, "N": 4, "K": 4},
+        "forward",
+        "BF16 linear",
+        drifting,
+        lambda: one,
+        one.double(),
+        lambda: one,
+    )
+    assert len(audit_rep.cases) == 1 and rep_case["status"] == "qualified_with_gap"
+    assert rep_case["repeatability"] is False
+    assert rep_case["gap_details"]["property"] == "repeatability"
+    q.validate_case(rep_case)
+
+    audit_bi = q.Audit("gemm")
+    bi_case = audit_bi.measure(
+        "mock_op",
+        {"M": 1, "N": 4, "K": 4},
+        "forward",
+        "BF16 linear",
+        lambda: one,
+        lambda: one,
+        one.double(),
+        lambda: one + 0.5,
+        allow_bi_gap=False,
+    )
+    assert len(audit_bi.cases) == 1 and bi_case["status"] == "qualified_with_gap"
+    assert bi_case["batch_invariance"] == {"out": False}
+    assert bi_case["gap_details"]["property"] == "batch_invariance"
+    q.validate_case(bi_case)
+
+    # Singleton batch dtype drift (same numeric value, BF16 vs FP32) must fail bitwise check.
+    audit_dt = q.Audit("logprob")
+    dt_case = audit_dt.measure(
+        "mock_op",
+        {"T": 1, "V": 4, "H": 4},
+        "dX",
+        "selected labels",
+        lambda: one,
+        lambda: one,
+        one.double(),
+        lambda: one,
+        outputs=("dX",),
+        singleton_batch=lambda size: {"dX": torch.ones((size, 4), dtype=torch.float32)},
+        allow_bi_gap=False,
+    )
+    assert len(audit_dt.cases) == 1 and dt_case["status"] == "qualified_with_gap"
+    assert dt_case["batch_invariance"] == {"dX": False}
+    probe16 = dt_case["singleton_batches"]["seeded"]["16"]["dX"]
+    assert probe16["byte_equal"] is False
+    assert probe16["actual_dtype"] == "torch.float32"
+    assert probe16["expected_dtype"] == "torch.bfloat16"
+    q.validate_case(dt_case)
+
 
 def test_hopper_report_status_counts():
     artifact = Path(__file__).resolve().parents[3] / (
@@ -165,6 +304,8 @@ def test_hopper_report_status_counts():
     gate = report["release_gate"]
     assert gate == q.evaluate_release_gate(report["cases"])
     assert gate["collection_complete"] is True
+    assert gate["missing_case_count"] == 0 and gate["duplicate_case_count"] == 0
+    assert gate["unexpected_case_count"] == 0 and gate["invalid_case_count"] == 0
     assert gate["missing_binding_blocks_release"] is True
     assert {(e["operator"], e["direction"]) for e in gate["missing_binding_entries"]} == {
         ("rl_engine.ops.gemm.canonical_linear:canonical_linear_fp32", "forward"),
@@ -187,6 +328,59 @@ def test_hopper_report_status_counts():
             }
             if token_grads:
                 assert set(case["isolated_row"]["outputs"]) == token_grads
+
+    # Adversarial gate check 1: replacing failing M=2048 with a duplicate passing M must block.
+    tampered_dup = copy.deepcopy(report["cases"])
+    fail_idx = next(
+        i
+        for i, c in enumerate(tampered_dup)
+        if c["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+        and c["direction"] == "dW"
+        and c["shape"] == {"M": 2048, "N": 4, "K": 8192}
+    )
+    pass_copy = copy.deepcopy(
+        next(
+            c
+            for c in tampered_dup
+            if c["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1"
+            and c["direction"] == "dW"
+            and c["shape"] == {"M": 512, "N": 4, "K": 8192}
+        )
+    )
+    tampered_dup[fail_idx] = pass_copy
+    dup_gate = q.evaluate_release_gate(tampered_dup)
+    assert dup_gate["collection_complete"] is False
+    assert dup_gate["missing_case_count"] == 1 and dup_gate["duplicate_case_count"] == 1
+    lt_dw_dup = next(
+        e
+        for e in dup_gate["entries"]
+        if e["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1" and e["direction"] == "dW"
+    )
+    assert lt_dw_dup["releasable"] is False
+    assert "8192->4" in lt_dw_dup["blocked_shapes"]
+    assert set(lt_dw_dup["blocked_shapes"]["8192->4"]) >= {
+        "duplicate_case",
+        "missing_required_case",
+    }
+
+    # Adversarial gate check 2: forcing status='passed' with failed BI must block.
+    tampered_status = copy.deepcopy(report["cases"])
+    tampered_status[fail_idx]["status"] = "passed"
+    tampered_status[fail_idx]["gap_details"] = None
+    stale_gate = q.evaluate_release_gate(tampered_status)
+    assert stale_gate["collection_complete"] is False
+    assert stale_gate["invalid_case_count"] == 1
+    lt_dw_stale = next(
+        e
+        for e in stale_gate["entries"]
+        if e["operator"] == "rlkernel.det_gemm.cublaslt_nosplitk.v1" and e["direction"] == "dW"
+    )
+    assert lt_dw_stale["releasable"] is False
+    assert "8192->4" in lt_dw_stale["blocked_shapes"]
+    assert set(lt_dw_stale["blocked_shapes"]["8192->4"]) >= {
+        "inconsistent_status",
+        "invalid_case_evidence",
+    }
 
 
 def test_local_smoke():

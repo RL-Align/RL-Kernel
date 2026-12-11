@@ -6,7 +6,9 @@ from .reuse_qualification import (
     PROJECTIONS,
     STATUSES,
     bitwise_equal,
+    case_key,
     evaluate_release_gate,
+    expected_case_keys,
 )
 
 __all__ = [
@@ -16,5 +18,7 @@ __all__ = [
     "PROJECTIONS",
     "STATUSES",
     "bitwise_equal",
+    "case_key",
     "evaluate_release_gate",
+    "expected_case_keys",
 ]
