@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Configuration for the AReaL orchestrator integration.
+
+AReaL exposes no numerics-backend hook yet (issue #872 task 3/5), so the
+integration is configured from one place RL-Kernel controls: an explicit mapping
+passed by the launcher, with the ``RL_KERNEL_AREAL_*`` environment variables as
+the per-field fallback.  Nothing is read from AReaL configuration objects, and
+no AReaL import happens here.
+
+The mapping is the primary interface because a launch wrapper can hand it over
+verbatim and a later AReaL-side hook (U1) can forward the same fields; the
+environment stays as the local-debugging path.
+
+Only two modes exist at this stage.  ``relaxed`` needs the per-operator-group
+switches and the preset machinery of issue #872 task 2 (nothing in this package
+can select a subset of groups), so it is rejected rather than approximated.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from rl_engine.integrations.common.layout import CANONICAL_TP_ENV, CANONICAL_VOCAB_ENV
+from rl_engine.runtime.plan import IntegrationPlan
+
+MODE_FIELD = "rl_kernel_areal_mode"
+MODE_ENV = "RL_KERNEL_AREAL_MODE"
+READBACK_FIELD = "rl_kernel_readback_dir"
+READBACK_ENV = "RL_KERNEL_READBACK_DIR"
+
+#: The canonical reduction layout, resolved by the launcher from the two declared
+#: topologies (see ``topology.py``) and read back here from either channel: the
+#: worker's JSON (mapping) or, for the rollout servers, the environment.
+CANONICAL_TP_FIELD = "rl_kernel_canonical_tp"
+CANONICAL_VOCAB_FIELD = "rl_kernel_canonical_vocab_size"
+
+#: ``off`` does not install; ``observe`` installs pass-through hooks that change
+#: no arithmetic; ``strict`` installs every operator group the model defines.
+MODES = ("off", "observe", "strict")
+
+_STRICT_CASE = "R/R"
+_NATIVE_CASE = "P/P"
+
+
+def _resolve_mode(value: Any, *, source: str) -> str:
+    text = str(value).strip().lower()
+    if text in MODES:
+        return text
+    if text == "relaxed":
+        raise ValueError(
+            f"{source}: relaxed mode needs per-operator-group selection, which issue "
+            "#872 task 2 adds; only off, observe and strict exist today"
+        )
+    raise ValueError(f"{source} must be one of {', '.join(MODES)}; got {text!r}")
+
+
+def _resolve_readback_dir(value: Any) -> str | None:
+    """A relative readback directory is a configuration error.
+
+    Megatron workers, rollout workers and the launcher run with different
+    working directories, so a relative path would scatter records into
+    unrelated places and silently look like "no evidence".
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if not os.path.isabs(text):
+        raise ValueError(f"{READBACK_FIELD} must be an absolute path, got {text!r}")
+    return text
+
+
+def _resolve_positive_int(value: Any, *, source: str) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = int(text)
+    except ValueError as error:
+        raise ValueError(f"{source} must be a positive integer, got {text!r}") from error
+    if number < 1:
+        raise ValueError(f"{source} must be a positive integer, got {text!r}")
+    return number
+
+
+def _field_or_environment(mapping: Mapping[str, Any] | None, field: str, variable: str) -> Any:
+    """The mapping wins field by field; the environment is the fallback.
+
+    An empty string counts as unset, so a JSON that carries ``""`` and a shell
+    that exports an empty variable both mean "not configured".
+    """
+    if mapping is not None and mapping.get(field) is not None:
+        return mapping[field]
+    return os.getenv(variable, "") or None
+
+
+def _plan_for(mode: str) -> IntegrationPlan:
+    case = _STRICT_CASE if mode == "strict" else _NATIVE_CASE
+    return IntegrationPlan.from_case_ids(attention=case, ffn=case, logp=case)
+
+
+@dataclass(frozen=True)
+class ArealConfig:
+    """Which numerics policy to install and where execution records go."""
+
+    mode: str
+    plan: IntegrationPlan
+    readback_dir: str | None
+    canonical_tp: int | None = None
+    canonical_vocab_size: int | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.mode != "off"
+
+    @property
+    def policy_mode(self) -> str:
+        """The ``RL_KERNEL_MODE`` this configuration is consistent with.
+
+        ``observe`` keeps native arithmetic, so for RL-Kernel it is ``off``; the
+        word "observe" is this integration's label for the run record, not a
+        numerics policy.
+        """
+        return "strict" if self.mode == "strict" else "off"
+
+    @property
+    def provider_strict(self) -> bool:
+        """Whether the selected-logprob provider must refuse partial context.
+
+        The provider reads its own switch, ``VIME_RL_KERNEL_STRICT``, and never
+        consults ``RL_KERNEL_MODE``; leaving it unset would install strict routes
+        next to a provider that degrades instead of failing closed.
+        """
+        return self.mode == "strict"
+
+    @classmethod
+    def from_environment(cls) -> "ArealConfig":
+        return cls.from_mapping(None)
+
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any] | None) -> "ArealConfig":
+        """Read the mapping field by field, falling back per field to the environment."""
+        raw_mode = None if mapping is None else mapping.get(MODE_FIELD)
+        if raw_mode is not None:
+            mode = _resolve_mode(raw_mode, source=MODE_FIELD)
+        else:
+            mode = _resolve_mode(os.getenv(MODE_ENV, "off"), source=MODE_ENV)
+
+        # ``off`` reads nothing but the mode: a run that installs nothing and
+        # records nothing must not fail on a field it will never use (a stale
+        # relative RL_KERNEL_READBACK_DIR in the shell would otherwise abort it).
+        readback_dir: str | None = None
+        if mode != "off":
+            readback_value = None if mapping is None else mapping.get(READBACK_FIELD)
+            if readback_value is None:
+                readback_value = os.getenv(READBACK_ENV, "")
+            readback_dir = _resolve_readback_dir(readback_value)
+
+        if mode == "observe" and readback_dir is None:
+            raise ValueError(
+                f"{MODE_FIELD}=observe changes no arithmetic, so its only product is the "
+                f"execution evidence written under {READBACK_FIELD}; set an absolute "
+                "directory or use mode=off"
+            )
+
+        # The canonical layout is a strict concept: observe and off install no
+        # strict kernel, so a stale shell value must not travel with them. ``strict``
+        # reads both channels -- the launcher's JSON field first, the environment for
+        # a hand-started worker -- and the two are one value by construction (the
+        # launcher derives it once and writes it to both).
+        canonical_tp: int | None = None
+        canonical_vocab_size: int | None = None
+        if mode == "strict":
+            canonical_tp = _resolve_positive_int(
+                _field_or_environment(mapping, CANONICAL_TP_FIELD, CANONICAL_TP_ENV),
+                source=CANONICAL_TP_FIELD,
+            )
+            canonical_vocab_size = _resolve_positive_int(
+                _field_or_environment(mapping, CANONICAL_VOCAB_FIELD, CANONICAL_VOCAB_ENV),
+                source=CANONICAL_VOCAB_FIELD,
+            )
+
+        return cls(
+            mode=mode,
+            plan=_plan_for(mode),
+            readback_dir=readback_dir,
+            canonical_tp=canonical_tp,
+            canonical_vocab_size=canonical_vocab_size,
+        )
+
+
+__all__ = [
+    "CANONICAL_TP_FIELD",
+    "CANONICAL_VOCAB_FIELD",
+    "MODE_ENV",
+    "MODE_FIELD",
+    "MODES",
+    "READBACK_ENV",
+    "READBACK_FIELD",
+    "ArealConfig",
+]
