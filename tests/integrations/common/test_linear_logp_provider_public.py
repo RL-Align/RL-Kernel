@@ -13,6 +13,7 @@ import types
 from pathlib import Path
 
 import pytest
+import torch
 
 import rl_engine.integrations.common.linear_logp_provider as common_provider
 import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as vime_provider
@@ -127,6 +128,119 @@ def _install_logp_route(monkeypatch, case_id):
         attention_classes=[],
         ffn_classes=[],
     )
+
+
+def test_install_logp_route_never_patches_discovered_megatron_classes(monkeypatch):
+    from rl_engine.integrations.common.state import clear_active_integration
+    from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
+
+    class DiscoveredAttention:
+        def forward(self, hidden):
+            return hidden
+
+    class DiscoveredFFN:
+        def forward(self, hidden):
+            return hidden
+
+    # _install_logp_route must keep passing empty class lists so real Megatron
+    # discovery never leaks class patches into logp-only installs.
+    monkeypatch.setattr(
+        megatron_runtime, "_discover_attention_classes", lambda: (DiscoveredAttention,)
+    )
+    monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: (DiscoveredFFN,))
+    clear_active_integration("megatron")
+    try:
+        integration = _install_logp_route(monkeypatch, "R/P")
+        hooks = integration.readback()["installed_hooks"]
+    finally:
+        clear_active_integration("megatron")
+
+    assert set(hooks) == {"logp"}
+    for cls in (DiscoveredAttention, DiscoveredFFN):
+        assert not hasattr(cls, megatron_runtime._PATCH_MARKER)
+        assert "forward" in vars(cls)
+
+
+class _StructuralLinearLogp:
+    backend_id = "rlkernel.test.linear_logp"
+    provenance = {"actual_backend": "rlkernel.test.linear_logp"}
+
+    def __call__(self, hidden, weight, target_ids, bias, **kwargs):
+        del hidden, weight, bias, kwargs
+        return torch.zeros(target_ids.shape[0])
+
+
+def _structural_request(**overrides):
+    values = {
+        "context": types.SimpleNamespace(
+            hidden=torch.zeros(2, 4),
+            projection=types.SimpleNamespace(weight=torch.zeros(6, 4)),
+            vocab_partition=types.SimpleNamespace(local_start=0, padded_size=6, real_size=5),
+        ),
+        "target_ids": torch.zeros(2, dtype=torch.long),
+        "token_layout": types.SimpleNamespace(world_size=1, rank=0, layout="single"),
+        "metadata": None,
+    }
+    values.update(overrides)
+    return types.SimpleNamespace(**values)
+
+
+@pytest.mark.parametrize("metadata_mode", ["none", "absent", "null_tp"])
+def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
+    request = _structural_request()
+    if metadata_mode == "absent":
+        del request.metadata
+    elif metadata_mode == "null_tp":
+        request.metadata = {"tp_world_size": None, "tp_rank": None}
+
+    result = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+    assert result.logp.shape == (2, 1)
+    assert result.backend_id == "rlkernel.test.linear_logp"
+    assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=6"
+    assert result.provenance["request"] == {
+        "hidden_shape": [2, 4],
+        "hidden_dtype": "float32",
+        "target_shape": [2],
+        "tp_world_size": 1,
+        "tp_rank": 0,
+        "cp_world_size": 1,
+        "cp_rank": 0,
+    }
+
+
+def test_structural_logp_rejects_non_mapping_metadata():
+    request = _structural_request(metadata="not-a-mapping")
+
+    with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="mapping"):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+
+@pytest.mark.parametrize("layout_mode", ["none", "absent", "missing_fields"])
+def test_structural_logp_requires_a_token_layout(layout_mode):
+    request = _structural_request(token_layout=None)
+    if layout_mode == "absent":
+        del request.token_layout
+    elif layout_mode == "missing_fields":
+        request.token_layout = types.SimpleNamespace()
+
+    with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="token_layout"):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+
+@pytest.mark.parametrize("layout_mode", ["none", "absent"])
+def test_dense_logp_contract_requires_a_token_layout(layout_mode):
+    request = types.SimpleNamespace(
+        logits=torch.zeros(2, 6),
+        target_ids=torch.zeros(2, dtype=torch.long),
+        token_layout=None,
+        metadata=None,
+    )
+    if layout_mode == "absent":
+        del request.token_layout
+
+    with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="token_layout"):
+        common_provider._contract_for_request(request)
 
 
 def test_provider_routes_through_the_active_plan_not_the_environment(monkeypatch):
