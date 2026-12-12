@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import sys
 from collections import namedtuple
@@ -27,6 +28,7 @@ from rl_engine.contracts.operators.attention import (
     ReductionSpec,
     ShardingSpec,
 )
+from rl_engine.integrations.common import runtime as framework_runtime
 from rl_engine.integrations.common.operators import SemanticOperatorHandle
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.integrations.common.state import clear_active_integration
@@ -1348,3 +1350,35 @@ def test_production_readback_uses_structural_result_provenance():
     provenance = integration.readback()["operators"]["logp"]["provenance"]
     assert provenance["actual_backend"] == "production.logp.test"
     assert provenance["runtime_platform"] == "cpu"
+
+
+def test_deferred_readback_is_written_only_after_activation(monkeypatch, tmp_path):
+    callbacks = []
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    monkeypatch.setattr(framework_runtime, "atexit", SimpleNamespace(register=callbacks.append))
+    integration = FrameworkOperatorIntegration(
+        framework="vllm",
+        target="rollout",
+        plan=IntegrationPlan.from_case_ids(attention="P/P"),
+        rl_kernel_operators={},
+        defer_persist=True,
+    )
+    integration.record_installed_hook("attention", "installed.attention")
+    assert integration.readback()["installed_hooks"] == {"attention": "installed.attention"}
+    assert not list(tmp_path.iterdir())
+
+    (flush,) = callbacks
+    flush()
+    assert not list(tmp_path.iterdir())
+
+    integration.activate_persistence()
+    (path,) = tmp_path.glob("vllm-rollout-*.json")
+    initial = json.loads(path.read_text())
+    assert initial["installed_hooks"] == {"attention": "installed.attention"}
+    assert initial["operators"] == {}
+
+    integration.execute("attention", torch.clone, torch.zeros(1))
+    assert json.loads(path.read_text())["operators"]["attention"]["call_count"] == 1
+    integration.execute("attention", torch.clone, torch.zeros(1))
+    flush()
+    assert json.loads(path.read_text())["operators"]["attention"]["call_count"] == 2

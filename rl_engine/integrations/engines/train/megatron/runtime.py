@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import logging
 import os
 import pathlib
 from collections.abc import Callable, Iterable
@@ -31,6 +32,8 @@ from rl_engine.integrations.engines.train.megatron.operators import (
 from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
+logger = logging.getLogger(__name__)
+
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_ATTENTION_PATCH_MARKER = "__rl_kernel_original_strict_attention_init__"
 _STRICT_ATTENTION_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
@@ -40,6 +43,33 @@ _STRICT_LOGP_OUTPUT_PATCH_MARKER = "__rl_kernel_original_strict_logp_output_forw
 _STRICT_LOGP_REUSABLE_MARKER = "__rl_kernel_reusable_local_logits__"
 _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
+_DEFAULT_LOGP_HOOK_ID = (
+    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
+    "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward"
+)
+
+
+def _normalize_optional_bias(bias: torch.Tensor | None) -> torch.Tensor | None:
+    return None if isinstance(bias, torch.Tensor) and bias.numel() == 0 else bias
+
+
+def _module_skips_bias_add(module: Any) -> bool:
+    return any(
+        bool(getattr(module, name, False))
+        for name in ("skip_bias_add", "te_return_bias", "return_bias")
+    )
+
+
+def _add_optional_bias(output: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    return output if bias is None else (output + bias).to(output.dtype)
+
+
+def _returned_projection_bias(
+    output: torch.Tensor, bias: torch.Tensor | None, skip_bias_add: bool
+) -> torch.Tensor | None:
+    if not skip_bias_add or bias is None:
+        return None
+    return bias if bias.dtype == output.dtype else bias.to(dtype=output.dtype)
 
 
 def _alignment_diagnostics_enabled() -> bool:
@@ -110,7 +140,7 @@ def _save_megatron_layer_diagnostic(
     else:
         raise RuntimeError("Megatron layer diagnostics require [S,B,H] or [T,H]")
     call_index = int(getattr(instance, "__rl_kernel_layer_diagnostic_call__", 0))
-    setattr(instance, "__rl_kernel_layer_diagnostic_call__", call_index + 1)
+    instance.__rl_kernel_layer_diagnostic_call__ = call_index + 1
     indices_cpu = _diagnostic_rows(int(input_rows.size(0)))
     indices = indices_cpu.to(device=input_rows.device)
     rank = _diagnostic_rank()
@@ -357,7 +387,7 @@ def _patch_strict_rocm_rope() -> None:
 
     strict_apply_rotary_pos_emb.__name__ = getattr(original, "__name__", "apply_rotary_pos_emb")
     setattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
-    setattr(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)
+    setattr(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)  # noqa: B010
 
 
 def _install_torch_dist_object_compatibility() -> None:
@@ -377,8 +407,8 @@ def _install_torch_dist_object_compatibility() -> None:
             normalized[key] = value
         return original(normalized, flat_mapping, rename_mapping)
 
-    setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)
-    setattr(strategy, "_replace_sharded_keys_with_state_dict_keys", wrapped)
+    setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)  # noqa: B010
+    setattr(strategy, "_replace_sharded_keys_with_state_dict_keys", wrapped)  # noqa: B010
 
 
 class _DeterministicTensorParallelReduce(torch.autograd.Function):
@@ -578,8 +608,7 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
             ctx.batch_major = False
         weight_2d = weight.contiguous()
         output_2d = det_gemm_linear(input_2d, weight_2d)
-        if bias is not None:
-            output_2d = (output_2d.float() + bias.float().reshape(1, -1)).to(torch.bfloat16)
+        output_2d = _add_optional_bias(output_2d, bias)
         ctx.save_for_backward(input_2d, weight_2d)
         ctx.input_shape = input_value.shape
         ctx.input_dtype = input_value.dtype
@@ -633,6 +662,34 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = dlogits.float().sum(dim=0).to(ctx.bias_dtype)
         return grad_input, grad_weight, grad_bias, None
+
+
+def strict_tp_lm_head_logits(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    tp_group: Any,
+) -> torch.Tensor:
+    """Project [T,H] or batch-major [B,S,H] hidden states through the strict TP LM head."""
+    if not isinstance(hidden, torch.Tensor) or not isinstance(weight, torch.Tensor):
+        raise TypeError("strict TP LM head requires tensor hidden and weight")
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        raise TypeError("strict TP LM head bias must be a tensor or None")
+    if hidden.ndim not in (2, 3):
+        raise ValueError("strict TP LM head hidden must be [T, H] or [B, S, H]")
+    if weight.ndim != 2:
+        raise ValueError("strict TP LM head weight must be [V, H]")
+    if hidden.shape[-1] != weight.shape[-1]:
+        raise ValueError(
+            f"strict TP LM head hidden width {hidden.shape[-1]} does not match weight "
+            f"width {weight.shape[-1]}"
+        )
+    bias = _normalize_optional_bias(bias)
+    if bias is not None and bias.numel() != weight.shape[0]:
+        raise ValueError(
+            f"strict TP LM head bias has {bias.numel()} entries, expected {weight.shape[0]}"
+        )
+    return _DeterministicTPOutputProjection.apply(hidden, weight, bias, tp_group)
 
 
 def _optional_class(path: str) -> type[Any] | None:
@@ -737,13 +794,12 @@ def _patch_strict_attention_projections(
             )
         )
         output = output_2d.reshape(*input_value.shape[:-1], weight.shape[0])
-        return output if bias is None else output + bias
+        return _add_optional_bias(output, bias)
 
     def deterministic_output_projection(
         module: Any,
         input_value: torch.Tensor,
         weight: torch.Tensor,
-        bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Use the configured canonical TP tree for row-parallel projection."""
 
@@ -756,7 +812,7 @@ def _patch_strict_attention_projections(
             )
         chunks = canonical_tp // tp_world
         if chunks == 1:
-            return deterministic_projection(input_value, weight, bias)
+            return deterministic_projection(input_value, weight, None)
         if input_value.size(-1) % chunks or weight.size(1) != input_value.size(-1):
             raise RuntimeError("strict Attention output projection cannot form canonical TP chunks")
         chunk_width = input_value.size(-1) // chunks
@@ -772,8 +828,7 @@ def _patch_strict_attention_projections(
             partials = [
                 partials[index] + partials[index + 1] for index in range(0, len(partials), 2)
             ]
-        output = partials[0]
-        return output if bias is None else output + bias
+        return partials[0]
 
     def record_collective_backend(core_attention: Any, attribute: str, backend: str) -> None:
         if core_attention is not None:
@@ -841,7 +896,7 @@ def _patch_strict_attention_projections(
             getattr(config, "sequence_parallel", False)
         )
 
-    def local_qkv_forward(
+    def qkv_forward(
         module: Any,
         input_value: torch.Tensor,
         weight: torch.Tensor | None = None,
@@ -857,33 +912,39 @@ def _patch_strict_attention_projections(
             raise RuntimeError("strict Attention QKV requires an allocated weight")
         core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
         copied = strict_tp_copy(module, core_attention, input_value)
-        skip_bias_add = bool(getattr(module, "skip_bias_add", False))
-        bias = None if skip_bias_add else getattr(module, "bias", None)
+        skip_bias_add = _module_skips_bias_add(module)
+        bias = _normalize_optional_bias(getattr(module, "bias", None))
         output = deterministic_projection(
             copied,
             selected_weight,
-            bias,
+            None if skip_bias_add else bias,
             column_tp_world=_tp_world_size(_module_tp_group(module)),
         )
-        return output, getattr(module, "bias", None) if skip_bias_add else None
+        return output, _returned_projection_bias(output, bias, skip_bias_add)
+
+    def projection_forward(
+        module: Any,
+        input_value: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        weight = getattr(module, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            raise RuntimeError("strict Attention output projection requires an allocated weight")
+        core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
+        output = deterministic_output_projection(module, input_value, weight)
+        output = strict_tp_reduce(module, core_attention, output)
+        skip_bias_add = _module_skips_bias_add(module)
+        bias = _normalize_optional_bias(getattr(module, "bias", None))
+        if not skip_bias_add:
+            output = _add_optional_bias(output, bias)
+        return output, _returned_projection_bias(output, bias, skip_bias_add)
 
     def local_projection_forward(
         module: Any,
         input_value: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not bool(getattr(module, "input_is_parallel", False)):
+        if not getattr(module, "input_is_parallel", False):
             raise RuntimeError("strict Attention output projection requires TP-sharded input")
-        weight = getattr(module, "weight", None)
-        if not isinstance(weight, torch.Tensor):
-            raise RuntimeError("strict Attention output projection requires an allocated weight")
-        core_attention = getattr(module, _STRICT_ATTENTION_CORE_MARKER, None)
-        output = deterministic_output_projection(module, input_value, weight, None)
-        output = strict_tp_reduce(module, core_attention, output)
-        skip_bias_add = bool(getattr(module, "skip_bias_add", False))
-        bias = getattr(module, "bias", None)
-        if not skip_bias_add and bias is not None:
-            output = output + bias
-        return output, bias if skip_bias_add else None
+        return projection_forward(module, input_value)
 
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         attention_init(instance, *args, **kwargs)
@@ -926,34 +987,27 @@ def _patch_strict_attention_projections(
                 _MEGATRON_TP_OUTPUT_PROJECTION_COLLECTIVE_ATTR,
                 callback_backend(reduce_from_tp),
             )
-        if hasattr(qkv, "layer_norm_weight"):
+        fused_qkv = hasattr(qkv, "layer_norm_weight")
+        if fused_qkv:
 
             def te_qkv_forward(module: Any, input_value: torch.Tensor) -> Any:
                 normalized = _fused_rms_norm_input(module, input_value, "linear_qkv")
-                normalized = strict_tp_copy(module, core_attention, normalized)
-                return (
-                    deterministic_projection(
-                        normalized,
-                        module.weight,
-                        None,
-                        column_tp_world=_tp_world_size(_module_tp_group(module)),
-                    ),
-                    None,
-                )
-
-            def te_projection_forward(module: Any, input_value: torch.Tensor) -> Any:
-                output = deterministic_output_projection(module, input_value, module.weight, None)
-                return strict_tp_reduce(module, core_attention, output), None
+                return qkv_forward(module, normalized)
 
             qkv.forward = MethodType(te_qkv_forward, qkv)
-            projection.forward = MethodType(te_projection_forward, projection)
         else:
-            # Per-instance forwards bypass Megatron's arithmetic collectives.
-            qkv.allreduce_dgrad = False
+            if isinstance(qkv, column_linear_cls):
+                qkv.allreduce_dgrad = False
             if callable(getattr(qkv, "forward", None)):
-                qkv.forward = MethodType(local_qkv_forward, qkv)
-            if callable(getattr(projection, "forward", None)):
-                projection.forward = MethodType(local_projection_forward, projection)
+                qkv.forward = MethodType(qkv_forward, qkv)
+
+        te_projection = hasattr(projection, "te_return_bias") or any(
+            cls.__module__.split(".")[0] == "transformer_engine" for cls in type(projection).__mro__
+        )
+        if fused_qkv or te_projection:
+            projection.forward = MethodType(projection_forward, projection)
+        elif callable(getattr(projection, "forward", None)):
+            projection.forward = MethodType(local_projection_forward, projection)
 
     def column_forward_impl_wrapped(
         instance: Any,
@@ -968,7 +1022,7 @@ def _patch_strict_attention_projections(
             return deterministic_projection(
                 input,
                 weight,
-                kwargs.get("bias"),
+                _normalize_optional_bias(kwargs.get("bias")),
                 column_tp_world=_tp_world_size(_module_tp_group(instance)),
             )
         return column_forward_impl(instance, input, weight, *args, **kwargs)
@@ -981,7 +1035,7 @@ def _patch_strict_attention_projections(
         **kwargs: Any,
     ) -> torch.Tensor:
         if hasattr(instance, _STRICT_ATTENTION_PROJECTION_MARKER):
-            return deterministic_output_projection(instance, input, weight, kwargs.get("bias"))
+            return deterministic_output_projection(instance, input, weight)
         return row_forward_impl(instance, input, weight, *args, **kwargs)
 
     setattr(self_attention_cls, _STRICT_ATTENTION_PATCH_MARKER, attention_init)
@@ -1022,15 +1076,28 @@ def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
 
 def _patch_strict_logp_output_layer(
     linear_cross_entropy_cls: type[Any] | None = None,
-) -> None:
-    """Replace Megatron's duplicate LM-head path with one reusable strict result."""
+) -> bool:
+    """Replace Megatron's duplicate LM-head path with one reusable strict result.
+
+    Returns whether the patch was applied.  megatron-core before 0.20 has no
+    ``linear_cross_entropy`` module -- and no fused duplicate LM-head path that
+    would need unifying -- so a missing module means there is nothing to patch.
+    The strict logp route still runs, through ``MegatronLogpOperator``.
+    """
 
     if linear_cross_entropy_cls is None:
-        from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
-
+        try:
+            from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+        except ModuleNotFoundError as error:
+            logger.info(
+                "megatron has no %s module; skipping the fused LM-head patch. Strict "
+                "logp runs through the operator route instead.",
+                error.name or "linear_cross_entropy",
+            )
+            return False
         linear_cross_entropy_cls = LinearCrossEntropyModule
     if hasattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER):
-        return
+        return False
     original = linear_cross_entropy_cls.forward
 
     def wrapped(
@@ -1068,12 +1135,13 @@ def _patch_strict_logp_output_layer(
             getattr(instance, "disable_grad_reduce", False)
         ):
             raise RuntimeError("strict reusable TP LM head requires ordinary TP dgrad reduction")
-        bias = instance.bias if not instance.skip_bias_add else None
-        output = _DeterministicTPOutputProjection.apply(
-            input_, output_weight, bias, instance.tp_group
+        bias = _normalize_optional_bias(getattr(instance, "bias", None))
+        skip_bias_add = _module_skips_bias_add(instance)
+        output = strict_tp_lm_head_logits(
+            input_, output_weight, None if skip_bias_add else bias, instance.tp_group
         )
         instance._rl_kernel_local_logits = output
-        output_bias = instance.bias if instance.skip_bias_add else None
+        output_bias = bias if skip_bias_add else None
         return output, output_bias
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
@@ -1081,6 +1149,23 @@ def _patch_strict_logp_output_layer(
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER, original)
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
     linear_cross_entropy_cls.forward = wrapped
+    return True
+
+
+def _record_logp_hook(
+    integration: MegatronIntegration,
+    plan: IntegrationPlan,
+    hook_logp_id: str | None,
+    *,
+    include_default: bool,
+) -> None:
+    if plan.implementation_for("logp", "training") is not Implementation.RL_KERNEL:
+        return
+    hook_id = hook_logp_id
+    if hook_id is None and include_default:
+        hook_id = _DEFAULT_LOGP_HOOK_ID
+    if hook_id is not None:
+        integration.record_installed_hook("logp", hook_id)
 
 
 def install_megatron_integration(
@@ -1088,8 +1173,14 @@ def install_megatron_integration(
     *,
     attention_classes: Iterable[type[Any]] | None = None,
     ffn_classes: Iterable[type[Any]] | None = None,
+    patch_logp_output_layer: bool = True,
+    hook_logp_id: str | None = None,
 ) -> MegatronIntegration:
-    """Install Attention, dense FFN and structural Logp routes in one actor."""
+    """Install Attention, dense FFN and structural Logp routes in one actor.
+
+    ``patch_logp_output_layer=False`` leaves Megatron's fused LM head untouched
+    for callers that compute logits through :func:`strict_tp_lm_head_logits`.
+    """
 
     existing = get_active_integration("megatron")
     if existing is not None:
@@ -1097,6 +1188,8 @@ def install_megatron_integration(
             raise RuntimeError("active Megatron integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("Megatron integration is already installed with another plan")
+        if hook_logp_id is not None:
+            _record_logp_hook(existing, plan, hook_logp_id, include_default=False)
         return existing
 
     rl_kernel_operators: dict[str, Any] = {}
@@ -1124,7 +1217,10 @@ def install_megatron_integration(
 
     set_active_integration("megatron", integration)
     _patch_layer_alignment_diagnostics()
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+    if (
+        patch_logp_output_layer
+        and plan.implementation_for("logp", "training") is Implementation.RL_KERNEL
+    ):
         _patch_strict_logp_output_layer()
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _patch_strict_rocm_rope()
@@ -1146,15 +1242,21 @@ def install_megatron_integration(
             ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
         )
     if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        integration.record_installed_hook(
-            "logp",
-            "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
-            "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
+        _record_logp_hook(
+            integration,
+            plan,
+            hook_logp_id,
+            include_default=patch_logp_output_layer,
         )
     return integration
 
 
-def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
+def initialize_from_environment(
+    _args: Any = None,
+    *,
+    patch_logp_output_layer: bool = True,
+    hook_logp_id: str | None = None,
+) -> MegatronIntegration:
     """Vime-compatible custom-init entry point backed by the shared plan env.
 
     ``RL_KERNEL_MEGATRON_STRICT_MOE=1`` also installs the strict MoE layer (``moe.py``); it
@@ -1170,7 +1272,11 @@ def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
 
     _install_torch_dist_object_compatibility()
     plan = integration_plan_from_environment()
-    integration = install_megatron_integration(plan)
+    integration = install_megatron_integration(
+        plan,
+        patch_logp_output_layer=patch_logp_output_layer,
+        hook_logp_id=hook_logp_id,
+    )
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _precompile_strict_attention_training(_args)
     if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":
@@ -1215,4 +1321,8 @@ def _precompile_strict_attention_training(args: Any) -> None:
     )
 
 
-__all__ = ["initialize_from_environment", "install_megatron_integration"]
+__all__ = [
+    "initialize_from_environment",
+    "install_megatron_integration",
+    "strict_tp_lm_head_logits",
+]

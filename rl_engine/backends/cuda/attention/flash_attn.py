@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 import importlib.metadata
 import inspect
+from functools import lru_cache
 from typing import Any, Callable
 
 import torch
@@ -43,7 +44,7 @@ def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
     for api_source in _FA4_API_SOURCES:
         try:
             module = importlib.import_module(api_source)
-            op = getattr(module, "flash_attn_func")
+            op = module.flash_attn_func
         except (AttributeError, ImportError, OSError, RuntimeError) as exc:
             errors.append(f"{api_source}: {exc}")
             continue
@@ -60,6 +61,22 @@ def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
         + ", ".join(_FA4_API_SOURCES)
         + (f" ({'; '.join(errors)})" if errors else "")
     )
+
+
+@lru_cache(maxsize=8)
+def _accepts_keyword(op: Callable[..., Any], name: str) -> bool:
+    try:
+        parameters = inspect.signature(op).parameters
+    except (TypeError, ValueError) as exc:
+        raise StrictFlashAttentionUnavailable(
+            "cannot inspect the FlashAttention CuTe API signature"
+        ) from exc
+    parameter = parameters.get(name)
+    return (
+        parameter is not None
+        and parameter.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    ) or any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
 class StrictFlashAttention4Core:
@@ -450,8 +467,6 @@ class StrictFlashAttention4Core:
             "deterministic": self.deterministic_backward,
             "return_lse": True,
         }
-        if out is not None:
-            paged_kwargs["out"] = out
         small_query_tile = (
             self._paged_decode_fwd is not None
             and q.size(1) == 1
@@ -463,15 +478,16 @@ class StrictFlashAttention4Core:
             and not v_cache.requires_grad
             and torch.cuda.get_device_capability(q.device)[0] == 9
         )
+        selected_op = self._paged_decode_fwd if small_query_tile else self._paged_op
+        assert selected_op is not None
+        forwarded_out = out is not None and _accepts_keyword(selected_op, "out")
+        if forwarded_out:
+            paged_kwargs["out"] = out
         if small_query_tile:
-            assert self._paged_decode_fwd is not None
-            forward_kwargs = dict(paged_kwargs)
-            forward_kwargs.pop("deterministic")  # backward-only public API option
-            out_fa, lse, *_ = self._paged_decode_fwd(
-                q, k_cache, v_cache, tile_mn=(64, 128), **forward_kwargs
-            )
+            paged_kwargs.pop("deterministic")  # backward-only public API option
+            out_fa, lse, *_ = selected_op(q, k_cache, v_cache, tile_mn=(64, 128), **paged_kwargs)
         else:
-            out_fa, lse = self._paged_op(q, k_cache, v_cache, **paged_kwargs)
+            out_fa, lse = selected_op(q, k_cache, v_cache, **paged_kwargs)
         expected_lse_shape = (q.size(0), q.size(2), q.size(1))
         if not isinstance(out_fa, torch.Tensor) or tuple(out_fa.shape) != tuple(q.shape):
             raise StrictFlashAttentionUnavailable(
@@ -485,10 +501,19 @@ class StrictFlashAttention4Core:
             raise StrictFlashAttentionUnavailable(
                 "paged FlashAttention returned an incompatible output dtype"
             )
-        if out is not None and out_fa.data_ptr() != out.data_ptr():
+        if out_fa.device != q.device or lse.device != q.device:
             raise StrictFlashAttentionUnavailable(
-                "paged FlashAttention did not write to the requested output buffer"
+                "paged FlashAttention returned output on an incompatible device"
             )
+        if forwarded_out:
+            assert out is not None
+            if out_fa.data_ptr() != out.data_ptr():
+                raise StrictFlashAttentionUnavailable(
+                    "paged FlashAttention did not write to the requested output buffer"
+                )
+        elif out is not None:
+            out.copy_(out_fa)
+            out_fa = out
         return DeterministicAttentionCoreResult(
             out=out_fa,
             lse=lse.contiguous(),
@@ -507,7 +532,7 @@ class StrictFlashAttention4Core:
                 "downcast_at": self.downcast_at,
                 "kv_layout": "paged_direct",
                 "query_tile_m": 64 if small_query_tile else "library_default",
-                "output_buffer_reused": out is not None,
+                "output_buffer_reused": forwarded_out,
                 "fallback": False,
                 "fallback_reason": None,
                 "native_attention_arithmetic": True,
