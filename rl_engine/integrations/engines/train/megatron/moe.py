@@ -399,6 +399,6 @@ def unpatch_megatron_moe_strict() -> None:
         saved = getattr(MoELayer, _PATCH_MARKER, None)
         if saved is None:
             return
-        setattr(MoELayer, "__init__", saved[0])
-        setattr(MoELayer, "forward", saved[1])
+        MoELayer.__init__ = saved[0]
+        MoELayer.forward = saved[1]
         delattr(MoELayer, _PATCH_MARKER)

@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 import yaml
+from omegaconf import OmegaConf
 
-from rl_engine.integrations.orchestrators.areal import launch
+from rl_engine.integrations.orchestrators.areal import launch, topology
 
 
 def _write_config(path: Path, scheduler_type: object) -> Path:
@@ -35,6 +36,8 @@ def _write_config(path: Path, scheduler_type: object) -> Path:
         ("cmd", "slurm", None, False),
         ("env", "local", "env", False),
         ("env", "slurm", "env", False),
+        ("native", "local", "native", True),
+        ("native", "ray", "native", False),
         ("auto", "local", "cmd", True),
         ("auto", "slurm", "env", False),
     ],
@@ -85,3 +88,14 @@ def test_unresolvable_scheduler_type_reports_the_field(tmp_path, monkeypatch):
             mode="off",
             work_dir=tmp_path / "work",
         )
+
+
+@pytest.mark.parametrize("scheduler", ["local", "slurm", "ray"])
+@pytest.mark.parametrize("as_omegaconf", [False, True])
+def test_topology_resolves_scheduler_type(tmp_path, monkeypatch, scheduler, as_omegaconf):
+    monkeypatch.setenv("AREAL_TEST_SCHEDULER", scheduler)
+    config = _write_config(tmp_path / "input.yaml", "${scheduler_from_env}")
+    document = yaml.safe_load(config.read_text())
+    root = OmegaConf.create(document) if as_omegaconf else document
+    assert topology.resolve_scheduler_type(root) == scheduler
+    assert document["scheduler"]["type"] == "${scheduler_from_env}"

@@ -35,7 +35,7 @@ from rl_engine.integrations.engines.train.megatron.operators import (
 from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
-_LOGGER = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_ATTENTION_PATCH_MARKER = "__rl_kernel_original_strict_attention_init__"
 _STRICT_ATTENTION_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
@@ -45,13 +45,21 @@ _STRICT_LOGP_OUTPUT_PATCH_MARKER = "__rl_kernel_original_strict_logp_output_forw
 _STRICT_LOGP_REUSABLE_MARKER = "__rl_kernel_reusable_local_logits__"
 _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
+_LOGP_PROVIDER_HOOK = (
+    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider"
+)
+_FUSED_LOGP_HOOK = "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward"
 
 
 class _MegatronInstall:
     def __init__(self) -> None:
         self.integration: MegatronIntegration | None = None
+        self._finalize: list[Callable[[], None]] = []
         self._rollback: list[Callable[[], None]] = []
         self._rollback_failed = False
+
+    def on_commit(self, finish: Callable[[], None]) -> None:
+        self._finalize.append(finish)
 
     def on_rollback(self, undo: Callable[[], None]) -> None:
         self._rollback.append(undo)
@@ -73,10 +81,12 @@ class _MegatronInstall:
     @contextmanager
     def savepoint(self) -> Iterator[_MegatronInstall]:
         watermark = len(self._rollback)
+        pending = len(self._finalize)
         integration = self.integration
         try:
             yield self
         except BaseException:
+            del self._finalize[pending:]
             self.integration = integration
             self.rollback(watermark)
             raise
@@ -84,6 +94,8 @@ class _MegatronInstall:
     def commit(self) -> None:
         if self._rollback_failed:
             raise RuntimeError("Megatron installation could not restore a nested change")
+        for finish in self._finalize:
+            finish()
         if self.integration is not None:
             set_active_integration(
                 "megatron",
@@ -98,13 +110,78 @@ class _MegatronInstall:
                 undo()
             except BaseException:
                 self._rollback_failed = True
-                _LOGGER.exception("Failed to restore a Megatron installation change")
+                logger.exception("Failed to restore a Megatron installation change")
 
 
 _INSTALL_LOCK = RLock()
 _INSTALL_TRANSACTION: ContextVar[_MegatronInstall | None] = ContextVar(
     "megatron_install_transaction", default=None
 )
+
+_PREPARED_INSTALL: _PreparedMegatronInstall | None = None
+
+
+class _PreparedMegatronInstall:
+    def __init__(self) -> None:
+        self._transaction = _MegatronInstall()
+        self._finished = False
+
+    @contextmanager
+    def phase(self) -> Iterator[_MegatronInstall]:
+        global _PREPARED_INSTALL
+        with _INSTALL_LOCK:
+            if self._finished or _PREPARED_INSTALL is not self:
+                raise RuntimeError("prepared Megatron installation is no longer active")
+            if _INSTALL_TRANSACTION.get() is not None:
+                raise RuntimeError(
+                    "cannot enter a prepared installation inside another transaction"
+                )
+            token = _INSTALL_TRANSACTION.set(self._transaction)
+            try:
+                yield self._transaction
+            except BaseException:
+                self._transaction.rollback()
+                self._finished = True
+                _PREPARED_INSTALL = None
+                raise
+            finally:
+                _INSTALL_TRANSACTION.reset(token)
+
+    def commit(self) -> None:
+        global _PREPARED_INSTALL
+        with _INSTALL_LOCK:
+            if self._finished or _PREPARED_INSTALL is not self:
+                raise RuntimeError("prepared Megatron installation is no longer active")
+            try:
+                self._transaction.commit()
+            except BaseException:
+                self._transaction.rollback()
+                raise
+            finally:
+                self._finished = True
+                _PREPARED_INSTALL = None
+
+    def abort(self) -> None:
+        global _PREPARED_INSTALL
+        with _INSTALL_LOCK:
+            if not self._finished:
+                if _PREPARED_INSTALL is not self:
+                    raise RuntimeError("prepared Megatron installation is no longer active")
+                try:
+                    self._transaction.rollback()
+                finally:
+                    self._finished = True
+                    _PREPARED_INSTALL = None
+
+
+def prepare_megatron_install() -> _PreparedMegatronInstall:
+    global _PREPARED_INSTALL
+    with _INSTALL_LOCK:
+        if _INSTALL_TRANSACTION.get() is not None or _PREPARED_INSTALL is not None:
+            raise RuntimeError("a Megatron installation is already in progress")
+        prepared = _PreparedMegatronInstall()
+        _PREPARED_INSTALL = prepared
+        return prepared
 
 
 @contextmanager
@@ -117,6 +194,8 @@ def megatron_install_transaction() -> Iterator[_MegatronInstall]:
         return
 
     with _INSTALL_LOCK:
+        if _PREPARED_INSTALL is not None:
+            raise RuntimeError("a prepared Megatron installation is already in progress")
         transaction = _MegatronInstall()
         token = _INSTALL_TRANSACTION.set(transaction)
         try:
@@ -147,6 +226,7 @@ def discard_staged_megatron_install() -> None:
     transaction = _INSTALL_TRANSACTION.get()
     if transaction is not None:
         transaction.integration = None
+        transaction._finalize.clear()
         transaction.rollback(0)
 
 
@@ -226,7 +306,7 @@ def _save_megatron_layer_diagnostic(
     else:
         raise RuntimeError("Megatron layer diagnostics require [S,B,H] or [T,H]")
     call_index = int(getattr(instance, "__rl_kernel_layer_diagnostic_call__", 0))
-    setattr(instance, "__rl_kernel_layer_diagnostic_call__", call_index + 1)
+    instance.__rl_kernel_layer_diagnostic_call__ = call_index + 1
     indices_cpu = _diagnostic_rows(int(input_rows.size(0)))
     indices = indices_cpu.to(device=input_rows.device)
     rank = _diagnostic_rank()
@@ -493,7 +573,7 @@ def _install_torch_dist_object_compatibility() -> None:
             normalized[key] = value
         return original(normalized, flat_mapping, rename_mapping)
 
-    setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)
+    setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)  # noqa: B010
     _patch_attribute(strategy, "_replace_sharded_keys_with_state_dict_keys", wrapped)
 
 
@@ -749,6 +829,33 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = dlogits.float().sum(dim=0).to(ctx.bias_dtype)
         return grad_input, grad_weight, grad_bias, None
+
+
+def strict_tp_lm_head_logits(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    tp_group: Any,
+) -> torch.Tensor:
+    """Project [T,H] or batch-major [B,S,H] hidden states through the strict TP LM head."""
+    if not isinstance(hidden, torch.Tensor) or not isinstance(weight, torch.Tensor):
+        raise TypeError("strict TP LM head requires tensor hidden and weight")
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        raise TypeError("strict TP LM head bias must be a tensor or None")
+    if hidden.ndim not in (2, 3):
+        raise ValueError("strict TP LM head hidden must be [T, H] or [B, S, H]")
+    if weight.ndim != 2:
+        raise ValueError("strict TP LM head weight must be [V, H]")
+    if hidden.shape[-1] != weight.shape[-1]:
+        raise ValueError(
+            f"strict TP LM head hidden width {hidden.shape[-1]} does not match weight "
+            f"width {weight.shape[-1]}"
+        )
+    if bias is not None and bias.numel() != weight.shape[0]:
+        raise ValueError(
+            f"strict TP LM head bias has {bias.numel()} entries, expected {weight.shape[0]}"
+        )
+    return _DeterministicTPOutputProjection.apply(hidden, weight, bias, tp_group)
 
 
 def _optional_class(path: str) -> type[Any] | None:
@@ -1144,7 +1251,13 @@ def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
 def _patch_strict_logp_output_layer(
     linear_cross_entropy_cls: type[Any] | None = None,
 ) -> bool:
-    """Install the fused LM-head hook when the optional Megatron module exists."""
+    """Replace Megatron's duplicate LM-head path with one reusable strict result.
+
+    Returns whether the patch was applied.  megatron-core before 0.20 has no
+    ``linear_cross_entropy`` module -- and no fused duplicate LM-head path that
+    would need unifying -- so a missing module means there is nothing to patch.
+    The strict logp route still runs, through ``MegatronLogpOperator``.
+    """
 
     if linear_cross_entropy_cls is None:
         try:
@@ -1194,9 +1307,7 @@ def _patch_strict_logp_output_layer(
         ):
             raise RuntimeError("strict reusable TP LM head requires ordinary TP dgrad reduction")
         bias = instance.bias if not instance.skip_bias_add else None
-        output = _DeterministicTPOutputProjection.apply(
-            input_, output_weight, bias, instance.tp_group
-        )
+        output = strict_tp_lm_head_logits(input_, output_weight, bias, instance.tp_group)
         instance._rl_kernel_local_logits = output
         output_bias = instance.bias if instance.skip_bias_add else None
         return output, output_bias
@@ -1215,8 +1326,14 @@ def install_megatron_integration(
     *,
     attention_classes: Iterable[type[Any]] | None = None,
     ffn_classes: Iterable[type[Any]] | None = None,
+    patch_logp_output_layer: bool = True,
+    hook_logp_id: str | None = None,
 ) -> MegatronIntegration:
-    """Install Attention, dense FFN and structural Logp routes in one actor."""
+    """Install Attention, dense FFN and structural Logp routes in one actor.
+
+    ``patch_logp_output_layer=False`` leaves Megatron's fused LM head untouched
+    for callers that compute logits through :func:`strict_tp_lm_head_logits`.
+    """
 
     transaction = _INSTALL_TRANSACTION.get()
     assert transaction is not None
@@ -1226,6 +1343,20 @@ def install_megatron_integration(
             raise RuntimeError("active Megatron integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("Megatron integration is already installed with another plan")
+        if (
+            hook_logp_id is not None
+            and plan.implementation_for("logp", "training") is Implementation.RL_KERNEL
+        ):
+
+            def record_hook() -> None:
+                existing.record_installed_hook(
+                    "logp", hook_logp_id, on_rollback=transaction.on_rollback
+                )
+
+            if existing is transaction.integration:
+                record_hook()
+            else:
+                transaction.on_commit(record_hook)
         return existing
 
     rl_kernel_operators: dict[str, Any] = {}
@@ -1255,7 +1386,9 @@ def install_megatron_integration(
 
     _patch_layer_alignment_diagnostics()
     strict_logp = plan.implementation_for("logp", "training") is Implementation.RL_KERNEL
-    fused_logp_installed = strict_logp and _patch_strict_logp_output_layer()
+    fused_logp_installed = (
+        strict_logp and patch_logp_output_layer and _patch_strict_logp_output_layer()
+    )
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _patch_strict_rocm_rope()
         _patch_strict_attention_projections()
@@ -1276,20 +1409,24 @@ def install_megatron_integration(
             ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
         )
     if strict_logp:
-        hooks = [
-            "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider"
-        ]
-        if fused_logp_installed:
-            hooks.append(
-                "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward"
-            )
-        integration.record_installed_hook("logp", ",".join(hooks))
+        if hook_logp_id is not None:
+            integration.record_installed_hook("logp", hook_logp_id)
+        elif patch_logp_output_layer:
+            hooks = [_LOGP_PROVIDER_HOOK]
+            if fused_logp_installed:
+                hooks.append(_FUSED_LOGP_HOOK)
+            integration.record_installed_hook("logp", ",".join(hooks))
     transaction.integration = integration
     return integration
 
 
 @megatron_install_transaction()
-def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
+def initialize_from_environment(
+    _args: Any = None,
+    *,
+    patch_logp_output_layer: bool = True,
+    hook_logp_id: str | None = None,
+) -> MegatronIntegration:
     """Vime-compatible custom-init entry point backed by the shared plan env.
 
     ``RL_KERNEL_MEGATRON_STRICT_MOE=1`` also installs the strict MoE layer (``moe.py``); it
@@ -1305,7 +1442,11 @@ def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
 
     _install_torch_dist_object_compatibility()
     plan = integration_plan_from_environment()
-    integration = install_megatron_integration(plan)
+    integration = install_megatron_integration(
+        plan,
+        patch_logp_output_layer=patch_logp_output_layer,
+        hook_logp_id=hook_logp_id,
+    )
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _precompile_strict_attention_training(_args)
     if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":
@@ -1354,4 +1495,5 @@ __all__ = [
     "initialize_from_environment",
     "install_megatron_integration",
     "megatron_install_transaction",
+    "strict_tp_lm_head_logits",
 ]

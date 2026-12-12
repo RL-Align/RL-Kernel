@@ -49,9 +49,7 @@ def test_unreadable_config_strict(monkeypatch):
     monkeypatch.setenv(bootstrap.CONFIG_ENV, "/not-a-file")
     monkeypatch.setenv("RL_KERNEL_AREAL_STRICT_AT_START", "1")
     monkeypatch.setattr(
-        Path,
-        "read_text",
-        lambda *a, **kw: (_ for _ in ()).throw(PermissionError("unreadable")),
+        Path, "read_text", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("unreadable"))
     )
     with pytest.raises(SystemExit):
         bootstrap.install_from_environment()
@@ -88,14 +86,7 @@ def test_custom_launcher_and_choices(tmp_path):
         script="train.py",
         python="py",
     )
-    assert plan.command == [
-        "py",
-        "-m",
-        "my.launcher",
-        "train.py",
-        "--config",
-        str(plan.yaml_path),
-    ]
+    assert plan.command == ["py", "-m", "my.launcher", "train.py", "--config", str(plan.yaml_path)]
     assert (
         launch._parse_args(
             ["--areal-config", str(path), "--mode", "off", "--injection", "env"]
@@ -138,10 +129,7 @@ def test_cmd_filters_and_rejects_skipped_workers(tmp_path):
     doc = {
         "actor": {
             "backend": "megatron:d2",
-            "scheduling_spec": [
-                {"task_type": "worker"},
-                {"task_type": "engine", "cmd": "custom"},
-            ],
+            "scheduling_spec": [{"task_type": "worker"}, {"task_type": "engine", "cmd": "custom"}],
         },
         "rollout": {"scheduling_spec": "${actor.scheduling_spec}"},
     }
@@ -191,11 +179,7 @@ def test_non_strict_clears_stale_marker(tmp_path, strategy):
 
 @pytest.mark.parametrize(
     "contents",
-    [
-        None,
-        "{invalid",
-        json.dumps({MODE_FIELD: "strict", "rl_kernel_readback_dir": "relative"}),
-    ],
+    [None, "{invalid", json.dumps({MODE_FIELD: "strict", "rl_kernel_readback_dir": "relative"})],
 )
 def test_sitecustomize_strict_bad_config_exits_before_user_code(tmp_path, contents):
     (tmp_path / "sitecustomize.py").write_text(launch.SITECUSTOMIZE_SOURCE)
@@ -229,12 +213,7 @@ def test_missing_config_variable_strict(monkeypatch):
 
 @pytest.mark.parametrize("task_type", [None, "", "worker"])
 def test_default_worker_types_rewritten(tmp_path, task_type):
-    doc = {
-        "actor": {
-            "backend": "megatron:d1",
-            "scheduling_spec": [{"task_type": task_type}],
-        }
-    }
+    doc = {"actor": {"backend": "megatron:d1", "scheduling_spec": [{"task_type": task_type}]}}
     out, _ = injection.CmdInjection().rewrite(
         doc, config=cfg(), python="py", config_path=tmp_path / "c.json"
     )
@@ -248,6 +227,40 @@ def test_cmd_preserves_non_megatron_backend(tmp_path):
     )
     assert out == doc
     assert not roles
+
+
+@pytest.mark.parametrize("strategy", [injection.CmdInjection(), injection.EnvHookInjection()])
+def test_indirect_ref_and_critic_preserve_original_specs(tmp_path, strategy):
+    doc = {
+        "actor": {
+            "backend": "megatron:d1",
+            "scheduling_spec": [{"cmd": "python -m areal.infra.rpc.rpc_server"}],
+        },
+        "ref": {"backend": "fsdp:d1", "scheduling_spec": "${actor.scheduling_spec}"},
+        "critic": {"scheduling_spec": "${ref.scheduling_spec}"},
+        "rollout": {"scheduling_spec": "${ref.scheduling_spec}"},
+    }
+    out, _ = strategy.rewrite(doc, config=cfg(), python="py", config_path=tmp_path / "c.json")
+    for role in ("ref", "critic", "rollout"):
+        assert out[role]["scheduling_spec"] == doc["actor"]["scheduling_spec"]
+
+
+def test_refs_to_independent_rewritten_ref_are_preserved(tmp_path):
+    doc = {
+        "actor": {"backend": "fsdp:d1", "kl_ctl": 0.1, "scheduling_spec": [{"cmd": "untouched"}]},
+        "ref": {
+            "backend": "megatron:d1",
+            "scheduling_spec": [{"cmd": "python -m areal.infra.rpc.rpc_server"}],
+        },
+        "critic": {"scheduling_spec": "${ref.scheduling_spec}"},
+        "rollout": {"scheduling_spec": "${critic.scheduling_spec}"},
+    }
+    out, roles = injection.CmdInjection().rewrite(
+        doc, config=cfg(), python="py", config_path=tmp_path / "c.json"
+    )
+    assert roles == ("ref",)
+    assert out["critic"]["scheduling_spec"] == doc["ref"]["scheduling_spec"]
+    assert out["rollout"]["scheduling_spec"] == doc["ref"]["scheduling_spec"]
 
 
 @pytest.mark.parametrize("strategy", [injection.CmdInjection(), injection.EnvHookInjection()])
