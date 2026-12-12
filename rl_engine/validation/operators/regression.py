@@ -11,7 +11,10 @@ Each case reports independent judgments:
   raw bits, so a numerically plausible but non-repeatable result cannot hide
   behind an accuracy tolerance. This is a run-to-run determinism judgment; the
   contract's batch/chunk layout invariance is covered separately by
-  ``rl_engine.validation.operators.forward_invariance``.
+  ``rl_engine.validation.operators.forward_invariance``. The contract judgment
+  names are used only to resolve tolerances: results here are not evidence of
+  the contract's ``batch_chunk_padding_layout`` invariance and must not be
+  reported as such until the report distinguishes the two comparison scopes.
 * ``gradient_accuracy`` / ``gradient_invariance`` apply the same split to the
   input gradients when the case declares ``grad_input_names``.
 
