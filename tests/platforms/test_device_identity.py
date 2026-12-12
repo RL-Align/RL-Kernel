@@ -219,6 +219,19 @@ def test_registry_rejects_a_malformed_device_index(monkeypatch):
     assert registry._platform_for_device(torch.device("cuda")) == "cuda"
 
 
+def test_registry_rejects_a_device_type_it_has_no_platform_for(monkeypatch):
+    # A valid torch device type is still unsupported by dispatch; borrowing the
+    # CPU priority list would run the wrong backend instead of failing.
+    _patch_process_runtime(monkeypatch, device_type="cpu")
+    registry = registry_module.KernelRegistry()
+
+    for value in ("meta", "xpu", "mps"):
+        with pytest.raises(RuntimeError, match="unsupported device type"):
+            registry._platform_for_device(value)
+
+    assert registry._platform_for_device("cpu") == "cpu"
+
+
 def test_registry_refuses_a_musa_request_without_a_musa_runtime(monkeypatch):
     monkeypatch.setattr(device_module.device_ctx, "device_type", "cpu")
     monkeypatch.setattr(device_module.device_ctx, "is_musa", False)
@@ -235,3 +248,19 @@ def test_registry_dispatches_musa_without_importing_torch_musa(monkeypatch):
     # ``torch.device("musa")`` does not exist unless torch_musa was imported;
     # dispatch must not depend on that import.
     assert registry._platform_for_device("musa") == "musa"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA/ROCm/MUSA device required")
+def test_real_device_identity_matches_the_executable_runtime():
+    """One real-device case: the probe and dispatch agree with the hardware.
+
+    The mocked tests above pin the branching rules; this one proves the same
+    functions classify an actual process correctly, including a vendor runtime
+    that exposes its devices through ``torch.cuda``.
+    """
+
+    device_type = runtime_device_type()
+    assert device_type in {"cuda", "rocm", "musa"}
+    assert device_module.device_ctx.device_type == device_type
+    assert resolve_device_type("cuda") == device_type
+    assert registry_module.KernelRegistry()._platform_for_device("cuda:0") == device_type
