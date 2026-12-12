@@ -548,6 +548,227 @@ def mini_avatar_block(
     return video, current
 
 
+# ----------------------------------------------------------------------------- Mini Editing
+
+# Segment ids of the full-head one-row rotation (``temporal_rotary(start=id, length=1)``):
+# the source stream's in-context frame is segment 1, the reference images segment 2.
+SOURCE_SEGMENT = 1
+REFERENCE_SEGMENT = 2
+
+
+class EditingPositions(NamedTuple):
+    """Phase tables of one Editing chunk (``DenseBlock.forward_editing`` inputs)."""
+
+    video: RotaryPhases  # target AND source frame: frame ``cached`` of the compacted timeline
+    window: RotaryPhases | None  # re-rope table of the rolling-window history (sink..cached-1)
+    source_segment: RotaryPhases
+    sink_chunks: int  # history entries whose K is stored roped and read as stored
+
+
+class EditingReferencePositions(NamedTuple):
+    refs: RotaryPhases  # every reference at T=0 (own H/W grid)
+    segment: RotaryPhases
+
+
+class EditingConditions(NamedTuple):
+    reference: tuple[Tensor, Tensor]  # roped (grid, then segment) K, V
+    caption: tuple[Tensor, Tensor]  # normed K, V
+
+
+class MiniEditingOutput(NamedTuple):
+    target: Tensor
+    source: Tensor
+    current: tuple[Tensor, Tensor]  # K, V committed for the target frame
+
+
+def _require_editing_mini(cfg: ViduS3Config) -> None:
+    if cfg.variant != "editing-mini":
+        raise ValueError("the Editing golden covers Editing Mini (dense, un-fused rotation)")
+
+
+def editing_positions(
+    cfg: ViduS3Config,
+    *,
+    grid: tuple[int, int],
+    cached: int,
+    device: torch.device | str = "cpu",
+) -> EditingPositions:
+    """Compacted Editing positions with ``cached`` history entries (one frame each).
+
+    The current frame sits at position ``cached``; the first ``sink`` entries keep
+    their own positions and the rest are re-roped at ``sink..cached-1``.
+    """
+    _require_editing_mini(cfg)
+    mode, d = cfg.numerics.rope_mode, cfg.head_dim
+    h, w = grid
+    sink = min(cfg.numerics.sink_frames, cached)
+    window = (
+        video_rotary(((cached - sink, h, w),), sink, d, device, mode=mode)
+        if cached > sink
+        else None
+    )
+    return EditingPositions(
+        video_rotary(((1, h, w),), cached, d, device, mode=mode),
+        window,
+        temporal_rotary(SOURCE_SEGMENT, 1, d, device, mode=mode, dtype=torch.bfloat16),
+        sink,
+    )
+
+
+def editing_reference_positions(
+    cfg: ViduS3Config,
+    grids: Sequence[tuple[int, int, int]],
+    device: torch.device | str = "cpu",
+) -> EditingReferencePositions:
+    _require_editing_mini(cfg)
+    mode, d = cfg.numerics.rope_mode, cfg.head_dim
+    if not 1 <= len(grids) <= 2:
+        raise ValueError("Editing Mini takes one or two reference images")
+    return EditingReferencePositions(
+        video_rotary(grids, 0, d, device, mode=mode, pinned=len(grids) > 1),
+        temporal_rotary(REFERENCE_SEGMENT, 1, d, device, mode=mode, dtype=torch.bfloat16),
+    )
+
+
+def mini_editing_prefill(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    refs: Tensor,
+    caption: Tensor,
+    pos: EditingReferencePositions,
+    *,
+    kernels: Kernels = GOLDEN,
+) -> tuple[Tensor, Tensor, EditingConditions]:
+    """``prefill_editing``: reference and caption streams at t=0, once per session."""
+    _require_editing_mini(cfg)
+    last = layer == cfg.num_layers - 1
+    rot = kernels.rotary
+    p = "self_attention."
+    rs, rg, rms, rmg = tables["x"][0].unbind(0)
+    cs, cg, cms, cmg = tables["c"].unbind(0)
+    rq, rk, rv = _qkv(cfg, _norm(cfg, refs) * rs, w[p + "x_qkv.weight"])
+    rq = rot(
+        rot(_norm(cfg, rq, w[p + "q_layernorm.weight"]), pos.refs), pos.segment, low_precision=True
+    )
+    rk = rot(
+        rot(_norm(cfg, rk, w[p + "k_layernorm.weight"]), pos.refs), pos.segment, low_precision=True
+    )
+    cq, ck, cv = _qkv(cfg, _norm(cfg, caption) * cs, w[p + "c_qkv.weight"])
+    cq, ck = _norm(cfg, cq, w[p + "c_q_layernorm.weight"]), _norm(
+        cfg, ck, w[p + "c_k_layernorm.weight"]
+    )
+    rx = F.linear(
+        _attend(kernels, rq, ("ref", "caption"), (rk, ck), (rv, cv)).flatten(1),
+        w[p + "x_proj.weight"],
+    )
+    cx = None
+    if not last:
+        cx = F.linear(
+            _attend(kernels, cq, ("caption",), (ck,), (cv,)).flatten(1), w[p + "c_proj.weight"]
+        )
+    refs = refs + _norm(cfg, rx) * rg
+    refs = (
+        refs
+        + _norm(
+            cfg,
+            ops.swiglu_mlp(
+                _norm(cfg, refs) * rms, w["x_mlp.linear_fc1.weight"], w["x_mlp.linear_fc2.weight"]
+            ),
+        )
+        * rmg
+    )
+    if not last:
+        assert cx is not None
+        caption = caption + _norm(cfg, cx) * cg
+        caption = (
+            caption
+            + _norm(
+                cfg,
+                ops.swiglu_mlp(
+                    _norm(cfg, caption) * cms,
+                    w["c_mlp.linear_fc1.weight"],
+                    w["c_mlp.linear_fc2.weight"],
+                ),
+            )
+            * cmg
+        )
+    return refs, caption, EditingConditions((rk, rv), (ck, cv))
+
+
+def mini_editing_block(
+    cfg: ViduS3Config,
+    w: Weights,
+    tables: Mapping[str, Tensor],
+    target: Tensor,
+    source: Tensor,
+    step: int,
+    conditions: EditingConditions,
+    history: tuple[Sequence[Tensor], Sequence[Tensor]],
+    pos: EditingPositions,
+    *,
+    cache_sink: bool,
+    kernels: Kernels = GOLDEN,
+) -> MiniEditingOutput:
+    """``DenseBlock.forward_editing``: frame-aligned in-context editing attention.
+
+    The target frame attends ``[sink, window, ref, caption, target, source]``; the
+    source frame (same compacted position as the target, then one segment
+    rotation) attends only itself. History holds target frames only: the source
+    frame of chunk ``t`` is in exactly chunk ``t``'s KV and nowhere else. ``history``
+    is ``(keys, values)`` as :meth:`BlockCausalKVCache.editing_history` returns
+    them (sink K as stored, window K re-roped). ``current`` is the K the cache
+    stores: roped for a sink chunk (``cache_sink``), normed and un-roped otherwise.
+    """
+    _require_editing_mini(cfg)
+    rot = kernels.rotary
+    p = "self_attention."
+    xs, xg, xms, xmg = tables["x"][step].unbind(0)
+    ns, ng, nms, nmg = tables["x"][0].unbind(0)
+    qn, kn = w[p + "q_layernorm.weight"], w[p + "k_layernorm.weight"]
+
+    q, k, v = _qkv(cfg, _norm(cfg, target) * xs, w[p + "x_qkv.weight"])
+    q, k = _norm(cfg, q, qn), _norm(cfg, k, kn)
+    normed_k = k
+    q, k = rot(q, pos.video), rot(k, pos.video)
+
+    sq, sk, sv = _qkv(cfg, _norm(cfg, source) * ns, w[p + "x_qkv.weight"])
+    sq, sk = rot(_norm(cfg, sq, qn), pos.video), rot(_norm(cfg, sk, kn), pos.video)
+    sq = rot(sq, pos.source_segment, low_precision=True)
+    sk = rot(sk, pos.source_segment, low_precision=True)
+
+    names: list[str] = []
+    keys: list[Tensor] = []
+    values: list[Tensor] = []
+    hist_keys, hist_values = history
+    sink = pos.sink_chunks
+    if sink:
+        names.append("sink")
+        keys.append(_cat(hist_keys[:sink]))
+        values.append(_cat(hist_values[:sink]))
+    if len(hist_keys) > sink:
+        names.append("window")
+        keys.append(_cat(hist_keys[sink:]))
+        values.append(_cat(hist_values[sink:]))
+    names += ["ref", "caption", "target", "source"]
+    keys += [conditions.reference[0], conditions.caption[0], k, sk]
+    values += [conditions.reference[1], conditions.caption[1], v, sv]
+    proj = w[p + "x_proj.weight"]
+    vx = F.linear(_attend(kernels, q, names, keys, values).flatten(1), proj)
+    nx = F.linear(_attend(kernels, sq, ("source",), (sk,), (sv,)).flatten(1), proj)
+
+    target = target + _norm(cfg, vx) * xg
+    source = source + _norm(cfg, nx) * ng
+    t_in, s_in = _norm(cfg, target) * xms, _norm(cfg, source) * nms
+    t_out, s_out = ops.swiglu_mlp(
+        torch.cat((t_in, s_in)), w["x_mlp.linear_fc1.weight"], w["x_mlp.linear_fc2.weight"]
+    ).split((len(target), len(source)))
+    target = target + _norm(cfg, t_out) * xmg
+    source = source + _norm(cfg, s_out) * nmg
+    return MiniEditingOutput(target, source, (k, v) if cache_sink else (normed_k, v))
+
+
 # ----------------------------------------------------------------------------- embeds / final
 
 
@@ -594,20 +815,22 @@ def timestep_embeddings(
 def block_weight_shapes(
     cfg: ViduS3Config, layer: int
 ) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
-    """Checkpoint key -> (shape, dtype) for one Avatar block (BF16 backbone)."""
+    """Checkpoint key -> (shape, dtype) for one Avatar or Editing-Mini block (BF16 backbone)."""
     hd, d, bf = cfg.hidden_size, cfg.head_dim, torch.bfloat16
     last = layer == cfg.num_layers - 1
     p = "self_attention."
     s: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
-    for stream in ("x", "a", "c"):
+    avatar = cfg.is_avatar
+    for stream in ("x", "a", "c") if avatar else ("x", "c"):
         s[f"{p}{stream}_qkv.weight"] = ((3 * hd, hd), bf)
         s[f"{stream}_adamod.modulate_proj.weight"] = ((4 * hd, hd), bf)
         s[f"{stream}_adamod.modulate_proj.bias"] = ((4 * hd,), bf)
     s[f"{p}x_proj.weight"] = ((hd, hd), bf)
-    s[f"{p}a_proj.weight"] = ((hd, hd), bf)
+    if avatar:
+        s[f"{p}a_proj.weight"] = ((hd, hd), bf)
     if not last:
         s[f"{p}c_proj.weight"] = ((hd, hd), bf)
-    for n in ("q", "k", "a_q", "a_k", "c_q", "c_k"):
+    for n in ("q", "k", "a_q", "a_k", "c_q", "c_k") if avatar else ("q", "k", "c_q", "c_k"):
         s[f"{p}{n}_layernorm.weight"] = ((d,), bf)
     if cfg.reference_embeddings:
         s[f"{p}r_embed.weight"] = ((cfg.reference_embeddings, d), bf)
@@ -629,7 +852,9 @@ def block_weight_shapes(
             s[f"{stream}_mlp.linear_fc2.weight"] = ((hd, cf), bf)
     else:
         f = cfg.ffn_hidden_size
-        mlp_streams: tuple[str, ...] = ("x", "a", "c") if not last else ("x", "a")
+        mlp_streams: tuple[str, ...] = ("x", "a", "c") if avatar else ("x", "c")
+        if last:
+            mlp_streams = mlp_streams[:-1]
         for stream in mlp_streams:
             s[f"{stream}_mlp.linear_fc1.weight"] = ((2 * f, hd), bf)
             s[f"{stream}_mlp.linear_fc2.weight"] = ((hd, f), bf)

@@ -50,14 +50,19 @@ from torch import Tensor
 
 from rl_engine.models.vidu_s3.config import ViduS3Config
 from rl_engine.models.vidu_s3.kv_cache import BlockCausalKVCache, ConditionCache, layout_for
+from rl_engine.models.vidu_s3.references import check_references
 from rl_engine.reference.vidu_s3 import ops
 from rl_engine.reference.vidu_s3.block import (
     GOLDEN,
     Kernels,
     avatar_positions,
+    editing_positions,
+    editing_reference_positions,
     final_layer,
     mini_avatar_block,
     mini_avatar_conditions,
+    mini_editing_block,
+    mini_editing_prefill,
     modulation_tables,
     patch_embed,
     pro_avatar_block,
@@ -74,7 +79,20 @@ Weights = Mapping[str, Tensor]
 
 
 def tiny_config(variant: str, layers: int = 2) -> ViduS3Config:
-    """Small Avatar geometry (hidden 256, 2 heads of 128, 8 experts top-2 for Pro)."""
+    """Small geometry (hidden 256, 2 heads of 128, 8 experts top-2 for Pro).
+
+    ``editing-mini`` is the dense Editing fixture (no audio, no reference table).
+    """
+    if variant == "editing-pro":
+        raise ValueError("the streaming fixtures cover Editing Mini; Editing Pro is out of scope")
+    if variant == "editing-mini":
+        return ViduS3Config(
+            variant="editing-mini",
+            hidden_size=256,
+            num_attention_heads=2,
+            num_layers=layers,
+            ffn_hidden_size=320,
+        )
     kw: dict[str, Any] = dict(
         variant=variant,
         hidden_size=256,
@@ -256,10 +274,14 @@ def random_inputs(
     prompt_changes: Sequence[int] = (),
     reference_changes: Sequence[int] = (),
     with_references: bool = True,
+    num_references: int = 2,
     cache_references: bool = True,
     device: torch.device | str = "cpu",
 ) -> AvatarInputs:
-    """``chunks`` body chunks after the head; prompts / references may change at given chunks."""
+    """``chunks`` body chunks after the head; prompts / references may change at given chunks.
+
+    ``num_references`` images (own H/W grids, ids ``1..num_references``) are in force from the head.
+    """
     if any(not 1 <= i <= chunks for i in (*prompt_changes, *reference_changes)):
         raise ValueError("prompt / reference changes must name body chunks 1..chunks")
     g = torch.Generator(device="cpu").manual_seed(seed * 7919 + 17)
@@ -270,7 +292,8 @@ def random_inputs(
         return torch.randn(n, h, generator=g).to(BF).to(device)
 
     def refs() -> References:
-        grids = ((1, grid[0], grid[1]), (1, 1, 2))
+        shapes = ((1, *grid), (1, 1, 2), (1, 2, 2), (1, 1, 1), (1, 2, 1), (1, 3, 1), (1, 1, 3))
+        grids = tuple(shapes[i % len(shapes)] for i in range(num_references))
         lat = [torch.randn(math.prod(s), c, generator=g).to(device) for s in grids]
         return References(lat, grids)
 
@@ -292,6 +315,48 @@ def random_inputs(
     )
 
 
+@dataclass
+class EditingInputs:
+    """One Editing Mini session: source frames, one or two references, one caption.
+
+    Chunk ``t`` is one target frame; ``source[t]`` is its frame-aligned in-context
+    source frame (``[h*w, C]``, the released runtime feeds frame ``t`` of the source
+    video, or its only frame when the source is a single image).
+    """
+
+    grid: tuple[int, int]
+    source: tuple[Tensor, ...]
+    references: References
+    caption: Tensor  # [L, hidden] bf16 caption hidden states
+    seed: int
+
+    @property
+    def num_chunks(self) -> int:
+        return len(self.source)
+
+
+def random_editing_inputs(
+    cfg: ViduS3Config,
+    *,
+    chunks: int,
+    grid: tuple[int, int] = (2, 3),
+    seed: int = 0,
+    references: int = 2,
+    caption_tokens: int = 5,
+    device: torch.device | str = "cpu",
+) -> EditingInputs:
+    """Synthetic Editing session; reference grids differ per image (own H/W)."""
+    if not 1 <= references <= 2:
+        raise ValueError("Editing Mini takes one or two reference images")
+    g = torch.Generator(device="cpu").manual_seed(seed * 7919 + 29)
+    h, c = cfg.hidden_size, cfg.video_channels
+    grids = [(1, grid[0], grid[1]), (1, 1, 2)][:references]
+    lat = [torch.randn(math.prod(s), c, generator=g).to(device) for s in grids]
+    source = tuple(torch.randn(grid[0] * grid[1], c, generator=g).to(device) for _ in range(chunks))
+    caption = torch.randn(caption_tokens, h, generator=g).to(BF).to(device)
+    return EditingInputs(grid, source, References(lat, grids), caption, seed)
+
+
 # ----------------------------------------------------------------------------- trace
 
 
@@ -308,12 +373,14 @@ class RolloutResult:
     trace: list[ChunkTrace]
     latents: list[Tensor]  # final latent per chunk (head = its clean latent)
     evicted: list[int]
+    condition_stats: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
 class ReplayResult:
     ledger: Ledger
     velocities: list[Tensor] = field(default_factory=list)  # window velocities (with grad)
+    condition_stats: dict[str, int] = field(default_factory=dict)
 
 
 # ----------------------------------------------------------------------------- shared engine
@@ -325,7 +392,7 @@ class _Session:
     def __init__(
         self,
         fx: AvatarFixture,
-        inputs: AvatarInputs,
+        inputs: AvatarInputs | EditingInputs,
         kernels: Kernels,
         ledger: Ledger,
         *,
@@ -333,7 +400,8 @@ class _Session:
         detach_commits: bool = False,
         sink_clean: bool = True,
     ):
-        self.fx, self.inputs, self.kernels, self.ledger = fx, inputs, kernels, ledger
+        self.fx, self.kernels, self.ledger = fx, kernels, ledger
+        self.inputs: Any = inputs  # AvatarInputs for Avatar fixtures, EditingInputs for Editing
         self.cache = BlockCausalKVCache(
             fx.cfg.numerics, len(fx.blocks), layout_for(fx.cfg.variant), sink_clean=sink_clean
         )
@@ -346,6 +414,14 @@ class _Session:
         self.mini_conditions: list[Any] = []
         self.mini_audio: list[tuple[Tensor, Tensor]] = []
         self.mini_pos: Any = None
+        self.editing = not fx.cfg.is_avatar
+        self.edit_conditions: list[Any] = []
+        if self.editing:
+            self.prefill_editing()
+        else:
+            unique = {id(r): r for r in self.inputs.references if r is not None}
+            for refs in unique.values():
+                check_references(fx.cfg, refs.grids)
 
     # .................................................................. helpers
     def _record(self, t: Tensor, *, chunk: int, step: int, layer: int, stream: str, name: str):
@@ -505,6 +581,73 @@ class _Session:
         velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step)
         return velocity, currents
 
+    def condition_stats(self) -> dict[str, int]:
+        """Reference-KV cache traffic of this session (Pro caches; Mini recomputes per chunk)."""
+        c = self.cond
+        return {
+            "reference_hits": c.reference_hits,
+            "reference_stores": c.reference_stores,
+            "reference_drops": c.reference_drops,
+        }
+
+    # .................................................................. Editing Mini
+    def prefill_editing(self) -> None:
+        """``prefill_editing``: reference and caption streams at t=0, once per session."""
+        fx, cfg, inputs = self.fx, self.fx.cfg, self.inputs
+        with torch.no_grad():
+            pos = editing_reference_positions(cfg, inputs.references.grids, fx.device)
+            refs = self._ref_tokens(inputs.references)
+            caption = inputs.caption.to(fx.device)
+            for i, (layer, w, tables) in enumerate(zip(fx.layer_ids, fx.blocks, fx.tables)):
+                refs, caption, cond = mini_editing_prefill(
+                    cfg, w, layer, tables, refs, caption, pos, kernels=self.kernels
+                )
+                cond = type(cond)(
+                    tuple(t.detach() for t in cond.reference),  # type: ignore[arg-type]
+                    tuple(t.detach() for t in cond.caption),  # type: ignore[arg-type]
+                )
+                self.edit_conditions.append(cond)
+                for name, t in (
+                    ("ref_k", cond.reference[0]),
+                    ("ref_v", cond.reference[1]),
+                    ("caption_k", cond.caption[0]),
+                    ("caption_v", cond.caption[1]),
+                ):
+                    self._record(t, chunk=-1, step=-1, layer=i, stream="kv", name=name)
+
+    def editing_forward(self, video_bf16: Tensor, chunk: int, step: int) -> tuple[Tensor, list]:
+        """One Editing evaluation of ``chunk``; returns (fp32 velocity, per-layer committed KV)."""
+        fx, cfg, inputs = self.fx, self.fx.cfg, self.inputs
+        pos = editing_positions(
+            cfg, grid=inputs.grid, cached=len(self.cache.entries), device=fx.device
+        )
+        cache_sink = chunk < cfg.numerics.sink_frames
+        x = patch_embed(cfg, fx.globals, video_bf16)
+        src = patch_embed(cfg, fx.globals, inputs.source[chunk].to(fx.device).to(BF))
+        currents = []
+        for i, (w, tables) in enumerate(zip(fx.blocks, fx.tables)):
+            history = self.cache.editing_history(i, self.kernels.rotary, pos.window)
+            out = mini_editing_block(
+                cfg,
+                w,
+                tables,
+                x,
+                src,
+                step,
+                self.edit_conditions[i],
+                history,
+                pos,
+                cache_sink=cache_sink,
+                kernels=self.kernels,
+            )
+            x, src = out.target, out.source
+            currents.append(out.current)
+            if self.record_layers:
+                self._record(x, chunk=chunk, step=step, layer=i, stream="video", name="hidden")
+                self._record(src, chunk=chunk, step=step, layer=i, stream="source", name="hidden")
+        velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step).float()
+        return velocity, currents
+
     # .................................................................. commit
     def commit(self, chunk: int, step: int, currents: list) -> None:
         names = ("k", "v", "audio_k", "audio_v")
@@ -513,7 +656,7 @@ class _Session:
                 self._record(t, chunk=chunk, step=step, layer=i, stream="kv", name=name)
         self.cache.commit(
             [tuple(kv) for kv in currents],
-            audio_tokens=len(self.inputs.audio[chunk]),
+            audio_tokens=0 if self.editing else len(self.inputs.audio[chunk]),
             commit_step=step,
             detach=self.detach_commits,
         )
@@ -541,11 +684,15 @@ class _Session:
         commit_step = self.cache.commit_step(chunk)
         video = noise
         committed: Tensor | None = None
-        if not self.fx.is_pro:
+        if not self.fx.is_pro and not self.editing:
             self.mini_prepare(chunk)
         for step in range(len(ts) - 1, 0, -1):
             t, next_t = ts[step], ts[step - 1]
-            if self.fx.is_pro:
+            if self.editing:
+                inp = video.to(BF)
+                velocity, cur = self.editing_forward(inp, chunk, step)
+                video = ops.euler_step_pro(video, velocity, t, next_t)  # fp32 latent and velocity
+            elif self.fx.is_pro:
                 inp = video
                 velocity, cur = self.pro_forward(inp, chunk, step)
                 video = ops.euler_step_pro(video, velocity, t, next_t)
@@ -562,7 +709,7 @@ class _Session:
             if step == commit_step and not clean:
                 committed = inp
                 self.commit(chunk, step, cur)
-        if not self.fx.is_pro:
+        if not self.fx.is_pro and not self.editing:
             video = video.to(BF)
         if clean:
             committed = video
@@ -580,7 +727,9 @@ class _Session:
         if chunk > 0:
             self.cache.before_chunk()
         latent = trace.committed_latent.to(self.fx.device)
-        if self.fx.is_pro:
+        if self.editing:
+            _, cur = self.editing_forward(latent.to(BF), chunk, step)
+        elif self.fx.is_pro:
             _, cur = self.pro_forward(latent, chunk, step)
         else:
             self.mini_prepare(chunk)
@@ -593,7 +742,7 @@ class _Session:
 
 def rollout(
     fx: AvatarFixture,
-    inputs: AvatarInputs,
+    inputs: AvatarInputs | EditingInputs,
     *,
     kernels: Kernels = GOLDEN,
     label: str = "rollout",
@@ -604,19 +753,22 @@ def rollout(
     ledger = Ledger(label, keep=keep)
     with torch.no_grad():
         s = _Session(fx, inputs, kernels, ledger, record_layers=record_layers)
-        latent, tr = s.run_head()
-        latents, trace = [latent], [tr]
-        for chunk in range(1, inputs.num_chunks):
+        latents: list[Tensor] = []
+        trace: list[ChunkTrace] = []
+        if not s.editing:  # Editing has no clean head: every frame is a denoised chunk
+            latent, tr = s.run_head()
+            latents, trace = [latent], [tr]
+        for chunk in range(0 if s.editing else 1, inputs.num_chunks):
             noise = s.draw_noise(chunk)
             latent, tr = s.evaluate_chunk(chunk, noise)
             latents.append(latent)
             trace.append(tr)
-    return RolloutResult(ledger, trace, latents, list(s.cache.evicted))
+    return RolloutResult(ledger, trace, latents, list(s.cache.evicted), s.condition_stats())
 
 
 def replay(
     fx: AvatarFixture,
-    inputs: AvatarInputs,
+    inputs: AvatarInputs | EditingInputs,
     trace: Sequence[ChunkTrace],
     window: tuple[int, int],
     *,
@@ -626,23 +778,25 @@ def replay(
     grad: bool = True,
     record_layers: bool = True,
 ) -> ReplayResult:
-    """Training-side replay of body chunks ``[a, b]`` (``1 <= a <= b``)."""
+    """Training-side replay of body chunks ``[a, b]`` (``1 <= a <= b``; Editing from 0)."""
     a, b = window
-    if not 1 <= a <= b < inputs.num_chunks:
-        raise ValueError(f"window {window} outside body chunks 1..{inputs.num_chunks - 1}")
+    first = 0 if isinstance(inputs, EditingInputs) else 1
+    if not first <= a <= b < inputs.num_chunks:
+        raise ValueError(f"window {window} outside body chunks {first}..{inputs.num_chunks - 1}")
     ledger = Ledger(label, keep=keep)
     s = _Session(fx, inputs, kernels, ledger, record_layers=record_layers, detach_commits=True)
     result = ReplayResult(ledger)
     with torch.no_grad():
         for tr in trace[:a]:
             s.recompute_prefix_chunk(tr)
-        for chunk in range(1, a):
+        for chunk in range(first, a):
             s.draw_noise(chunk)  # consume the prefix draws; the ledger proves the order
     ctx = torch.enable_grad() if grad else torch.no_grad()
     with ctx:
         for chunk in range(a, b + 1):
             noise = s.draw_noise(chunk)
             s.evaluate_chunk(chunk, noise, result.velocities)
+    result.condition_stats = s.condition_stats()
     return result
 
 

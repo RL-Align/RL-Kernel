@@ -51,7 +51,10 @@ Segment = tuple[str, Tensor, Tensor]
 Backend = Literal["fa4", "golden"]
 
 # Segments that belong to the prefix / conditions, never to the replayed window.
-FROZEN_SEGMENTS = frozenset({"hist_video", "hist_audio", "refs", "caption"})
+# Editing: the committed sink / window frames and the prefilled reference ("ref").
+FROZEN_SEGMENTS = frozenset(
+    {"hist_video", "hist_audio", "refs", "caption", "sink", "window", "ref"}
+)
 # Single-segment self attentions (caption stream, reference stream).
 SELF_ORDERS: tuple[tuple[str, ...], ...] = (("caption",), ("refs",))
 
