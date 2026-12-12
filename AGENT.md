@@ -15,6 +15,9 @@ read the nearest existing implementation, test, contract, and documentation.
 - Keep behavior consistent across the supported backends. A backend-specific
   implementation must agree with the reference path within the existing contract and
   must not silently change dispatch eligibility.
+- When changing shared code, preserve the consistency, correctness, configuration, and
+  related functionality of models that are already supported. Validate the affected
+  existing model paths instead of checking only the new or modified path.
 - Preserve unsupported-input behavior and error messages when callers or tests rely on
   them. Add explicit validation when it prevents an invalid kernel launch or ambiguous
   dispatch decision.
