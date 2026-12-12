@@ -308,6 +308,7 @@ class RolloutResult:
     trace: list[ChunkTrace]
     latents: list[Tensor]  # final latent per chunk (head = its clean latent)
     evicted: list[int]
+    cache: BlockCausalKVCache | None = None  # final KV window (identity evidence, row 07)
 
 
 @dataclass
@@ -611,7 +612,7 @@ def rollout(
             latent, tr = s.evaluate_chunk(chunk, noise)
             latents.append(latent)
             trace.append(tr)
-    return RolloutResult(ledger, trace, latents, list(s.cache.evicted))
+    return RolloutResult(ledger, trace, latents, list(s.cache.evicted), s.cache)
 
 
 def replay(
