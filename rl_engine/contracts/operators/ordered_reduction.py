@@ -18,3 +18,4 @@ class ReductionOrdering(str, Enum):
     """
 
     COLUMN_FOLD_256 = "COLUMN_FOLD_256"
+    INNER_TREE = "INNER_TREE"

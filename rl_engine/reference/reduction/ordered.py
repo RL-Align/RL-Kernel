@@ -12,10 +12,14 @@ from torch import Tensor
 from rl_engine.reference.reduction import ReductionOrdering
 from rl_engine.reference.reduction.order.column_fold_256 import _column_fold_256
 from rl_engine.reference.reduction.order.combiners import Combine, add, mul
+from rl_engine.reference.reduction.order.inner_tree import _inner_tree
 
 __all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
 
-_IMPLEMENTATIONS = {ReductionOrdering.COLUMN_FOLD_256: _column_fold_256}
+_IMPLEMENTATIONS = {
+    ReductionOrdering.COLUMN_FOLD_256: _column_fold_256,
+    ReductionOrdering.INNER_TREE: _inner_tree,
+}
 
 
 def reduce(

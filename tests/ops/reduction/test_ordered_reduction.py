@@ -198,10 +198,9 @@ def test_column_fold_combiner_operands():
 
 
 @pytest.mark.parametrize("bits", [-0x80000000, 0x7F800001], ids=["negative_zero", "signaling_nan"])
-def test_single_column_leaf_preserves_bits(bits):
+def test_single_leaf_preserves_bits(order, bits):
     """A scalar keeps its shape and bits without calling the combiner."""
     x = torch.tensor(bits, dtype=torch.int32).view(torch.float32)
-    order = ReductionOrdering.COLUMN_FOLD_256
     combine = Mock()
     for result in (
         ordered.sum(x, reduction_ordering=order),
@@ -212,6 +211,12 @@ def test_single_column_leaf_preserves_bits(bits):
         assert result.shape == ()
         assert result.view(torch.int32).item() == bits
     combine.assert_not_called()
+
+
+def test_default_still_selects_column_fold():
+    x = torch.tensor([1e8, 1, -1e8, 1], dtype=torch.float32)
+    assert ordered.sum(x).item() == 2.0
+    assert ordered.sum(x, reduction_ordering=ReductionOrdering.INNER_TREE).item() == 0.0
 
 
 @pytest.mark.parametrize(

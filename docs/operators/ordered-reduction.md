@@ -2,7 +2,7 @@
 
 Use these helpers when a fused Triton kernel and an eager PyTorch reference
 need to combine the same values in the same order. They share two signatures.
-The first registered strategy is `COLUMN_FOLD_256`.
+The registered strategies are `COLUMN_FOLD_256` and `INNER_TREE`.
 
 ```python
 sum(input, axis=None, reduction_ordering=None)
@@ -88,6 +88,13 @@ Merge the first and second halves of the column totals until one value remains.
 With 256 columns, the pairing distances are 128, 64, 32, 16, 8, 4, 2 and 1.
 A single input retains its exact bits.
 
+## Inner tree (`INNER_TREE`)
+
+Pair adjacent values in each round and preserve left and right operand order.
+For `[a, b, c, d]`, combine `a` with `b` and `c` with `d` before combining
+the two results. This order differs from column fold even for short tiles.
+The caller supplies the same padded values and dtype to both backends.
+
 ## Adding a strategy
 
 Each strategy decides which operands to pass to the supplied `combine_fn` and
@@ -104,7 +111,7 @@ Register each strategy in the public entry point, `reduction/ordered.py`.
 Both backends pass `(input, axis, combine_fn)` to the strategy with the original
 tensor shape. The strategy arranges the selected axis for its own computation.
 Both tables use the enum member as the key. Triton selects the function at compile time.
-Omitting the ordering currently selects the only implemented strategy.
+Omitting the ordering currently selects `COLUMN_FOLD_256`.
 Task 5 will choose the release default after comparing all strategies.
 
 The `order` pytest fixture and the benchmark iterate over the enum. Each new

@@ -18,6 +18,7 @@ import triton.language as tl
 from rl_engine.backends.shared.triton.reduction import ReductionOrdering
 from rl_engine.backends.shared.triton.reduction.order.column_fold_256 import _column_fold_256
 from rl_engine.backends.shared.triton.reduction.order.combiners import add, mul
+from rl_engine.backends.shared.triton.reduction.order.inner_tree import _inner_tree
 from rl_engine.contracts.operators import ordered_reduction as contract
 
 __all__ = ["ReductionOrdering", "add", "mul", "reduce", "sum"]
@@ -54,6 +55,7 @@ def reduce(
     # Referencing each JIT function here lets Triton track changes to its implementation.
     implementations: tl.constexpr = builtins.dict()
     implementations.setdefault(contract.ReductionOrdering.COLUMN_FOLD_256, _column_fold_256)
+    implementations.setdefault(contract.ReductionOrdering.INNER_TREE, _inner_tree)
     # Look up the enum itself. Triton 3.4's constexpr wrapper is unhashable.
     implementation: tl.constexpr = implementations.get(tl.constexpr(order).value)
     tl.static_assert(implementation is not None, "unknown reduction_ordering")
