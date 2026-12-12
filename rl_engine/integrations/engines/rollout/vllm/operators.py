@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from functools import lru_cache
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping
 
 import torch
@@ -1452,6 +1453,155 @@ class VllmLogpOperator:
             updated_tensors = replace(logprobs_tensors, logprobs=values)
         return replace(result, logprobs_tensors=updated_tensors)
 
+    @staticmethod
+    def _extract_strict_local_logits(
+        source_logits: torch.Tensor,
+        context: Any,
+        *,
+        replicated_sparse: bool = False,
+    ) -> tuple[torch.Tensor, int]:
+        if source_logits.ndim != 2:
+            raise RuntimeError("vLLM sampler logits must be [tokens, vocab]")
+        if context.hidden.size(0) != source_logits.size(0):
+            raise RuntimeError(
+                "strict rollout linear_logp hidden/logits row mismatch: "
+                f"{context.hidden.size(0)} != {source_logits.size(0)}"
+            )
+        if source_logits.size(1) < context.real_vocab_size:
+            raise RuntimeError(
+                "strict rollout source logits do not cover the real vocabulary: "
+                f"{source_logits.size(1)} < {context.real_vocab_size}"
+            )
+        local_vocab = int(context.lm_head_weight.size(0))
+        available = max(
+            0,
+            min(
+                local_vocab,
+                source_logits.size(1) - context.vocab_start_index,
+            ),
+        )
+        if replicated_sparse:
+            local_logits = source_logits[:, : context.real_vocab_size].clone(
+                memory_format=torch.contiguous_format
+            )
+        elif available == local_vocab:
+            local_logits = source_logits.narrow(
+                1,
+                context.vocab_start_index,
+                local_vocab,
+            ).clone(memory_format=torch.contiguous_format)
+        else:
+            local_logits = source_logits.new_full(
+                (source_logits.size(0), local_vocab),
+                float("-inf"),
+            )
+            if available:
+                local_logits[:, :available].copy_(
+                    source_logits.narrow(
+                        1,
+                        context.vocab_start_index,
+                        available,
+                    )
+                )
+        return local_logits, available
+
+    def _verify_strict_linear_logp_provenance(
+        self,
+        *,
+        top_p_replay: bool = False,
+        replicated_sparse: bool = False,
+    ) -> Mapping[str, Any]:
+        assert self._linear_logp is not None
+        strict_provenance = self._linear_logp.provenance
+        expected_entrypoints = {
+            (
+                (
+                    "sparse_nucleus_logp_from_local_logits_tp"
+                    if top_p_replay
+                    else "rocm_vocab_parallel_logp_from_local_logits_tp"
+                )
+                if torch.version.hip is not None
+                else "sm90_deterministic_logp_from_local_logits_tp"
+            )
+        }
+        if top_p_replay and torch.version.hip is None:
+            expected_entrypoints.add("sm90_deterministic_top_p_logp_from_local_logits_tp")
+        if replicated_sparse:
+            expected_entrypoints.add("sparse_nucleus_logp_from_replicated_logits")
+        if (
+            strict_provenance.get("deterministic_linear_logp") is not True
+            or strict_provenance.get("actual_backend") != self._linear_logp.backend_id
+            or strict_provenance.get("strict_entrypoint") not in expected_entrypoints
+        ):
+            raise RuntimeError(
+                "strict vLLM rollout linear_logp did not execute the deterministic "
+                "linear-logp entry point"
+            )
+        return strict_provenance
+
+    def _score_prompt_tokens(
+        self,
+        source_logits: torch.Tensor,
+        sampling_metadata: Any,
+        target_token_ids: torch.Tensor,
+        *,
+        rollout_context: Any | None = None,
+    ) -> SimpleNamespace:
+        if not self._strict_linear_logp or self._linear_logp is None:
+            raise RuntimeError("prompt selected logp requires strict linear_logp")
+        context = (
+            rollout_context if rollout_context is not None else take_rollout_linear_logp_context()
+        )
+        local_logits, _available = self._extract_strict_local_logits(source_logits, context)
+        token_ids = target_token_ids.reshape(-1).to(device=local_logits.device, dtype=torch.long)
+        if context.hidden.size(0) != token_ids.numel():
+            raise RuntimeError(
+                "strict rollout linear_logp hidden/target row mismatch: "
+                f"{context.hidden.size(0)} != {token_ids.numel()}"
+            )
+        prompt_temperature = getattr(sampling_metadata, "temperature", 1.0)
+        if prompt_temperature is None:
+            prompt_temperature = 1.0
+        selected = self._linear_logp.from_local_logits(
+            local_logits,
+            token_ids,
+            tp_group=context.tp_group,
+            vocab_start_index=context.vocab_start_index,
+            global_vocab_size=context.global_vocab_size,
+            real_vocab_size=context.real_vocab_size,
+            temperature=prompt_temperature,
+            target="rollout",
+            diagnostics_hidden=context.hidden,
+            diagnostics_lm_head_weight=context.lm_head_weight,
+        )
+        strict_provenance = self._verify_strict_linear_logp_provenance()
+        provenance = {
+            **dict(strict_provenance),
+            "interface": "vllm.prompt_logprobs.selected_logprob",
+            "operator": self.backend_id,
+            "actual_backend": self.backend_id,
+            "fallback": False,
+            "runtime_platform": _device_name(local_logits),
+            "triton_used": torch.version.hip is not None,
+            "execution": {
+                "role": "vllm_rollout_prompt_linear_logprob",
+                "strict_backend": True,
+                "sampling_logits_source": "rlkernel_det_gemm_vllm",
+                "logits_materialized": True,
+                "padded_lm_head_alignment": True,
+                "duplicate_lm_head_gemm": False,
+                "top_p_replay": False,
+            },
+            "source_logits_shape": list(source_logits.shape),
+            "source_logits_dtype": _dtype_name(source_logits),
+        }
+        self._last_provenance = provenance
+        return SimpleNamespace(
+            selected_logprobs=selected,
+            provenance=provenance,
+            backend_id=self.backend_id,
+        )
+
     def __call__(
         self,
         sampler: Any,
@@ -1459,11 +1609,21 @@ class VllmLogpOperator:
         sampling_metadata: Any,
         predict_bonus_token: bool = False,
         logprobs_mode_override: Any = None,
+        *,
+        target_token_ids: torch.Tensor | None = None,
+        rollout_context: Any | None = None,
     ) -> Any:
         # Native sampling owns logits; strict selected-logp preserves its raw
         # local shard before the sampler applies in-place transformations.
         source_logits = logits
         _require_nvidia_cuda(source_logits, "Logp")
+        if target_token_ids is not None:
+            return self._score_prompt_tokens(
+                source_logits,
+                sampling_metadata,
+                target_token_ids,
+                rollout_context=rollout_context,
+            )
         context = None
         local_logits = None
         sampling_mask = None
@@ -1498,55 +1658,11 @@ class VllmLogpOperator:
                 sampling_temperature = 1.0
         if self._strict_linear_logp:
             context = take_rollout_linear_logp_context()
-            if source_logits.ndim != 2:
-                raise RuntimeError("vLLM sampler logits must be [tokens, vocab]")
-            if context.hidden.size(0) != source_logits.size(0):
-                raise RuntimeError(
-                    "strict rollout linear_logp hidden/logits row mismatch: "
-                    f"{context.hidden.size(0)} != {source_logits.size(0)}"
-                )
-            if source_logits.size(1) < context.real_vocab_size:
-                raise RuntimeError(
-                    "strict rollout source logits do not cover the real vocabulary: "
-                    f"{source_logits.size(1)} < {context.real_vocab_size}"
-                )
-            local_vocab = int(context.lm_head_weight.size(0))
-            available = max(
-                0,
-                min(
-                    local_vocab,
-                    source_logits.size(1) - context.vocab_start_index,
-                ),
+            local_logits, available = self._extract_strict_local_logits(
+                source_logits,
+                context,
+                replicated_sparse=replicated_sparse,
             )
-            # Preserve raw model logits before vLLM's sampler transforms its
-            # input in place (temperature, penalties, and masking).
-            if replicated_sparse:
-                local_logits = source_logits[:, : context.real_vocab_size].clone(
-                    memory_format=torch.contiguous_format
-                )
-            elif available == local_vocab:
-                # Rank 0 normally has a complete local shard. Narrowing first
-                # avoids a fill kernel followed by a second device copy.
-                local_logits = source_logits.narrow(
-                    1,
-                    context.vocab_start_index,
-                    local_vocab,
-                ).clone(memory_format=torch.contiguous_format)
-            else:
-                # The final TP shard may include padded rows absent from the
-                # serving logits; retain the exact -inf padding contract.
-                local_logits = source_logits.new_full(
-                    (source_logits.size(0), local_vocab),
-                    float("-inf"),
-                )
-                if available:
-                    local_logits[:, :available].copy_(
-                        source_logits.narrow(
-                            1,
-                            context.vocab_start_index,
-                            available,
-                        )
-                    )
             if getattr(torch.version, "hip", None) is None and (
                 getattr(sampling_metadata, "top_p", None) is not None
                 or getattr(sampling_metadata, "top_k", None) is not None
@@ -1693,31 +1809,10 @@ class VllmLogpOperator:
                     diagnostics_hidden=context.hidden,
                     diagnostics_lm_head_weight=context.lm_head_weight,
                 )
-            strict_provenance = self._linear_logp.provenance
-            expected_entrypoints = {
-                (
-                    (
-                        "sparse_nucleus_logp_from_local_logits_tp"
-                        if top_p_replay
-                        else "rocm_vocab_parallel_logp_from_local_logits_tp"
-                    )
-                    if torch.version.hip is not None
-                    else "sm90_deterministic_logp_from_local_logits_tp"
-                )
-            }
-            if top_p_replay and torch.version.hip is None:
-                expected_entrypoints.add("sm90_deterministic_top_p_logp_from_local_logits_tp")
-            if replicated_sparse:
-                expected_entrypoints.add("sparse_nucleus_logp_from_replicated_logits")
-            if (
-                strict_provenance.get("deterministic_linear_logp") is not True
-                or strict_provenance.get("actual_backend") != self._linear_logp.backend_id
-                or strict_provenance.get("strict_entrypoint") not in expected_entrypoints
-            ):
-                raise RuntimeError(
-                    "strict vLLM rollout linear_logp did not execute the deterministic "
-                    "linear-logp entry point"
-                )
+            strict_provenance = self._verify_strict_linear_logp_provenance(
+                top_p_replay=top_p_replay,
+                replicated_sparse=replicated_sparse,
+            )
             provenance = {
                 **dict(strict_provenance),
                 "runtime_platform": _device_name(local_logits),
