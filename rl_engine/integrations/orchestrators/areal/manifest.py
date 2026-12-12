@@ -28,10 +28,11 @@ def _observed_phase(
     if target == "training":
         return "train"
     for record in (execution, provenance):
-        if isinstance(record, Mapping):
-            phase = record.get("phase") or record.get("attention_mode")
-            if phase in ("train", "prefill", "decode"):
-                return phase
+        if not isinstance(record, Mapping):
+            continue
+        phase = record.get("phase") or record.get("attention_mode")
+        if phase in ("train", "prefill", "decode"):
+            return phase
     return None
 
 
@@ -66,12 +67,8 @@ def _worker_dispatch(
             continue
         provenance = record.get("provenance")
         execution = dict(record)
-        if "observed_backend" in execution:
-            backend = execution.pop("observed_backend")
-        else:
-            backend = resolve_observed_backend(
-                provenance, execution.get("backend_id"), framework, name
-            )
+        recorded_backend = execution.pop("observed_backend", record.get("backend_id"))
+        backend = resolve_observed_backend(provenance, recorded_backend, framework, name)
         execution["observed_backends"] = (
             [{"backend": backend, "phase": _observed_phase(execution, provenance, target)}]
             if backend
