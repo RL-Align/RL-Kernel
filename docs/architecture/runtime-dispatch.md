@@ -47,7 +47,9 @@ for `cuda` resolves to `rocm` or `musa` and can never select an NVIDIA backend.
 when no device is visible; `runtime_device_type` and `device_ctx` report the executable
 hardware, so such a headless ROCm build still reports `cpu`. On a machine without such a
 runtime the requested name is not rewritten to `cpu` (aliases still normalize: `gpu` to
-`cuda`, `hip` to `rocm`), so the CPU-only case keeps `cuda` as the caller's intent. MUSA is
+`cuda`, `hip` to `rocm`), so the CPU-only case keeps `cuda` as the caller's intent. A device
+type that has no registered platform at all is rejected instead of borrowing the CPU priority
+list, because running the CPU backend would hide an unsupported request. MUSA is
 decided by the process-wide `device_ctx`, so resolution costs nothing per request, and a
 `musa` request on a runtime that is not MUSA fails instead of falling back to another
 platform. Requirements handed to the semantic catalog are declarative: engine adapters derive
