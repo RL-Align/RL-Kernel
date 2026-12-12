@@ -42,7 +42,7 @@ def _resolve_readback(args: Any) -> tuple[str | None, bool]:
 
     value = _callback_value(args, CALLBACK_READBACK_FIELD)
     if value is None:
-        return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None, False
+        return None, False
     directory = str(value).strip()
     return (directory, False) if directory else (None, True)
 
@@ -64,12 +64,7 @@ def _resolve_case(module: str, args: Any) -> OperatorAblationCase:
 
 @dataclass(frozen=True)
 class MilesConfig:
-    """A resolved installation request.
-
-    ``readback_dir`` is either a stripped path or ``None``.  ``readback_disabled``
-    marks an explicit empty callback value, which must not fall back to an
-    inherited ``RL_KERNEL_READBACK_DIR``.
-    """
+    """A plan and an explicit, inherited, or disabled readback destination."""
 
     enabled: bool
     plan: IntegrationPlan

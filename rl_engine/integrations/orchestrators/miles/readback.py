@@ -3,8 +3,7 @@
 
 """Cross-process audit of the per-worker integration readback files.
 
-Each Megatron worker writes a JSON file named for its framework, target, PID,
-node, and process identity when the
+Each worker writes ``<framework>-<target>-<pid>--<node-key>--<process-id>.json`` when the
 integration is installed; this module reads a directory of those files and
 answers the two questions a single-process check cannot: did every worker
 install, and did every RL-Kernel route it selected actually execute.
@@ -28,12 +27,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rl_engine.integrations.common.runtime import strict_route_problems
+from rl_engine.integrations.common.runtime import strict_route_problems, worker_node_key
 
 _MODULES = ("attention", "ffn", "logp")
 # The two characters in a case id describe training and rollout in that order, so
 # the segment that predicts execution depends on which target is being audited.
 _TARGET_ROUTE_INDEX = {"training": 0, "rollout": 1}
+_FRAMEWORKS = {"training": {"megatron"}, "rollout": {"sglang", "vllm"}}
+_FILE_NAME = re.compile(
+    r"(?P<framework>[a-z]+)-(?P<target>[a-z]+)-(?P<pid>[0-9]+)"
+    r"(?:--(?P<node_key>[A-Za-z0-9_-]{1,65})--"
+    r"(?P<process_id>[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*))?\.json"
+)
+WorkerIdentity = tuple[int] | tuple[str, int, str]
+
 _CASE_ID_PATTERN = re.compile(r"^[PR]/[PR]$")
 
 
@@ -43,6 +50,8 @@ class WorkerRecord:
     framework: str
     target: str
     pid: int | None
+    identity: WorkerIdentity | None
+    worker: dict[str, Any] | None
     cases: dict[str, str]
     hooks: tuple[str, ...]
     operators: dict[str, str]
@@ -73,6 +82,7 @@ class AuditReport:
                     "framework": worker.framework,
                     "target": worker.target,
                     "pid": worker.pid,
+                    "worker": worker.worker,
                     "cases": worker.cases,
                     "hooks": list(worker.hooks),
                     "operators": worker.operators,
@@ -94,20 +104,45 @@ def _route_for_target(case_id: str, target: str) -> str:
     return case_id.split("/")[index].strip().upper()
 
 
-def _parse_name(path: Path) -> tuple[str, str, int | None, list[str]]:
-    stem = path.name[: -len(".json")] if path.name.endswith(".json") else path.name
-    parts = stem.split("--", 1)[0].split("-")
-    pid = parts[2] if len(parts) == 3 else ""
-    if not (pid.isascii() and pid.isdigit()) or int(pid) <= 0:
-        return "", "", None, [f"unexpected readback file name {path.name!r}"]
-    return parts[0], parts[1], int(pid), []
-
-
 def _names_another_target(path: Path, target: str) -> bool:
-    """Whether a well-formed file name names a known target other than ``target``."""
+    match = _FILE_NAME.fullmatch(path.name)
+    if match is None:
+        return False
+    framework, file_target = match.group("framework", "target")
+    return framework in _FRAMEWORKS.get(file_target, ()) and file_target != target
 
-    _, file_target, _, name_problems = _parse_name(path)
-    return not name_problems and file_target in _TARGET_ROUTE_INDEX and file_target != target
+
+def _worker_identity(
+    payload: dict[str, Any],
+    pid: int,
+    node_key: str | None,
+    process_id: str | None,
+    problems: list[str],
+) -> tuple[WorkerIdentity | None, dict[str, Any] | None]:
+    if node_key is None or process_id is None:
+        if "worker" in payload:
+            problems.append("legacy file name cannot carry a structured worker identity")
+            return None, None
+        return (pid,), None
+
+    worker = payload.get("worker")
+    if not isinstance(worker, dict):
+        problems.append("structured file name requires a worker object")
+        return None, None
+    for key, value in (("pid", pid), ("node_key", node_key), ("process_id", process_id)):
+        actual = worker.get(key)
+        if type(actual) is not type(value) or actual != value:
+            problems.append(f"worker.{key} {actual!r} does not match file name {value!r}")
+            return None, worker
+    node = worker.get("node")
+    if not isinstance(node, str) or not node or worker_node_key(node) != node_key:
+        problems.append("worker.node does not match worker.node_key")
+        return None, worker
+    rank = worker.get("global_rank")
+    if "global_rank" not in worker or (rank is not None and (type(rank) is not int or rank < 0)):
+        problems.append("worker.global_rank must be a non-negative integer or null")
+        return None, worker
+    return (node_key, pid, process_id), worker
 
 
 def _plan_cases(payload: dict[str, Any], problems: list[str]) -> dict[str, str]:
@@ -138,43 +173,39 @@ def _plan_cases(payload: dict[str, Any], problems: list[str]) -> dict[str, str]:
     return cases
 
 
-def _validate_framework(
-    payload: dict[str, Any],
-    file_framework: str,
-    expected_target: str,
-    problems: list[str],
-) -> None:
-    """Require the payload to agree with the file name and with Megatron."""
-
-    raw_framework = payload.get("framework")
-    if not isinstance(raw_framework, str) or not raw_framework.strip():
-        problems.append("framework is missing or not a non-empty string")
-        return
-    framework = raw_framework.strip()
-    if file_framework and framework != file_framework:
-        problems.append(
-            f"payload framework {framework!r} does not match file name "
-            f"framework {file_framework!r}"
-        )
-    if expected_target == "training" and framework != "megatron":
-        problems.append(f"training readback framework must be 'megatron', got {framework!r}")
-
-
 def _worker_record(
     path: Path,
     payload: dict[str, Any],
     expected_target: str,
     require_execution: bool,
 ) -> WorkerRecord:
-    framework, target, pid, problems = _parse_name(path)
-    if target and target != expected_target:
-        problems.append(f"file name target {target!r} is not {expected_target!r}")
-    _validate_framework(payload, framework, expected_target, problems)
-    payload_target = payload.get("target")
-    if not isinstance(payload_target, str) or not payload_target:
-        problems.append("target is missing or not a non-empty string")
-    elif payload_target != expected_target:
-        problems.append(f"payload target {payload_target!r} is not {expected_target!r}")
+    problems: list[str] = []
+    match = _FILE_NAME.fullmatch(path.name)
+    framework, target, pid = "", "", None
+    identity, worker = None, None
+    if match is None or int(match["pid"]) <= 0:
+        problems.append(f"unexpected readback file name {path.name!r}")
+    else:
+        framework, target = match.group("framework", "target")
+        pid = int(match["pid"])
+        identity, worker = _worker_identity(
+            payload, pid, match["node_key"], match["process_id"], problems
+        )
+        if target != expected_target:
+            problems.append(f"file name target {target!r} is not {expected_target!r}")
+        if framework not in _FRAMEWORKS[expected_target]:
+            allowed = ", ".join(repr(name) for name in sorted(_FRAMEWORKS[expected_target]))
+            problems.append(
+                f"{expected_target} readback framework must be {allowed}, got {framework!r}"
+            )
+        for field, value in (("framework", framework), ("target", target)):
+            actual = payload.get(field)
+            if not isinstance(actual, str) or not actual:
+                problems.append(f"{field} is missing or not a non-empty string")
+            elif actual != value:
+                problems.append(
+                    f"payload {field} {actual!r} does not match file name {field} {value!r}"
+                )
 
     cases = _plan_cases(payload, problems)
     if set(cases) != set(_MODULES):
@@ -233,6 +264,8 @@ def _worker_record(
         framework=framework,
         target=target,
         pid=pid,
+        identity=identity,
+        worker=worker,
         cases=cases,
         hooks=hooks,
         operators=operators,
@@ -258,14 +291,13 @@ def audit_readbacks(
     target: str = "training",
     require_execution: bool = False,
 ) -> AuditReport:
-    """Audit every readback file in ``directory`` for one training target.
+    """Audit every readback file in ``directory`` for one target.
 
     By default this checks the installation of ``target`` only: files named for
     another known target are ignored, every expected worker left a file under its own
-    PID, the workers agree on one plan, no fallback was recorded, and each RL-Kernel
+    identity, the workers agree on one plan, no fallback was recorded, and each RL-Kernel
     route has an installed hook. ``require_execution`` additionally demands an
-    execution record per RL-Kernel route, which is only meaningful once training has
-    run.
+    execution record per RL-Kernel route, which is meaningful once the target has run.
     """
     normalized_target = str(target).strip().lower()
     if normalized_target not in _TARGET_ROUTE_INDEX:
@@ -289,6 +321,8 @@ def audit_readbacks(
                     framework="",
                     target="",
                     pid=None,
+                    identity=None,
+                    worker=None,
                     cases={},
                     hooks=(),
                     operators={},
@@ -303,26 +337,23 @@ def audit_readbacks(
     if len(plans) > 1:
         problems.append("workers disagree on the integration plan")
 
-    workers_by_pid: dict[int, list[WorkerRecord]] = {}
-    for worker in workers:
-        if worker.pid is not None:
-            workers_by_pid.setdefault(worker.pid, []).append(worker)
-    duplicated = any(len(group) > 1 for group in workers_by_pid.values())
-    for pid, group in sorted(workers_by_pid.items()):
-        if len(group) > 1:
+    by_identity: dict[WorkerIdentity, list[str]] = {}
+    by_pid: dict[int, list[str]] = {}
+    for record in workers:
+        if record.identity is not None and record.pid is not None:
+            by_identity.setdefault(record.identity, []).append(record.path.name)
+            by_pid.setdefault(record.pid, []).append(record.path.name)
+    for identity, filenames in by_identity.items():
+        if len(filenames) > 1:
+            problems.append(f"duplicate worker identity {identity!r}: " + ", ".join(filenames))
+    for pid, filenames in by_pid.items():
+        legacy = by_identity.get((pid,), [])
+        if legacy and len(filenames) > len(legacy):
             problems.append(
-                f"duplicate worker readback files for pid {pid}: "
-                + ", ".join(worker.path.name for worker in group)
+                f"ambiguous legacy and structured readbacks for pid {pid}: " + ", ".join(filenames)
             )
-    if expected_workers is not None:
-        if len(workers_by_pid) != expected_workers:
-            problems.append(
-                f"expected {expected_workers} distinct worker PIDs, found {len(workers_by_pid)}"
-            )
-        elif len(paths) != expected_workers and not duplicated:
-            problems.append(
-                f"expected {expected_workers} worker readback files, found {len(paths)}"
-            )
+    if expected_workers is not None and len(by_identity) != expected_workers:
+        problems.append(f"expected {expected_workers} distinct workers, found {len(by_identity)}")
 
     return AuditReport(
         directory=root,
@@ -356,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Audit Miles worker readback files for one integration plan."
     )
-    parser.add_argument("directory", help="directory holding worker readback JSON files")
+    parser.add_argument("directory", help="directory holding worker readback files")
     parser.add_argument("--expect-workers", type=int, default=None)
     parser.add_argument("--target", default="training", choices=tuple(_TARGET_ROUTE_INDEX))
     parser.add_argument(

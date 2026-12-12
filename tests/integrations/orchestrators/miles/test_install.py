@@ -526,26 +526,76 @@ def test_explicit_empty_readback_is_disabled_and_idempotent(monkeypatch, tmp_pat
         install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
 
 
-def test_inherited_readback_persists_once_the_environment_is_exported(
-    monkeypatch, request, tmp_path
-):
+def test_null_callback_readback_follows_changes_to_the_environment(monkeypatch, request, tmp_path):
     registrations, _ = _track_readback_registrations(monkeypatch, request)
-    integration = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    config = MilesConfig.resolve(_callback_args(rl_kernel_miles_enabled="1"))
+    integration = install_from_config(config, attention_classes=[], ffn_classes=[])
+    first, second = tmp_path / "first", tmp_path / "second"
 
     assert integration.matches_readback(None)
     integration.attention(lambda payload: payload, "x")
     assert registrations == []
-    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(first))
     integration.attention(lambda payload: payload, "x")
 
-    [readback] = tmp_path.iterdir()
+    [readback] = first.iterdir()
     payload = json.loads(readback.read_text(encoding="utf-8"))
     assert payload["operators"]["attention"]["call_count"] == 2
     assert registrations == [integration._persist_readback]
-    integration.ffn(lambda payload: payload, "x")
-    assert registrations == [integration._persist_readback]
-    reinstall = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(second))
+    integration.attention(lambda payload: payload, "x")
+    assert not integration.matches_readback(str(first))
+    assert integration.matches_readback(str(second))
+    [new_readback] = second.iterdir()
+    assert new_readback.name == readback.name
+    assert json.loads(new_readback.read_text())["operators"]["attention"]["call_count"] == 3
+
+    reinstall = install_from_config(
+        MilesConfig.resolve(_callback_args(rl_kernel_miles_enabled="1")),
+        attention_classes=[],
+        ffn_classes=[],
+    )
     assert reinstall is integration
+    assert registrations == [integration._persist_readback]
+
+
+def test_explicit_callback_directory_stays_pinned(monkeypatch, tmp_path):
+    pinned, inherited = tmp_path / "pinned", tmp_path / "inherited"
+    config = MilesConfig.resolve(
+        _callback_args(rl_kernel_miles_enabled="1", rl_kernel_readback_dir=str(pinned))
+    )
+    integration = install_from_config(config, attention_classes=[], ffn_classes=[])
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(inherited))
+    integration.attention(lambda payload: payload, "x")
+
+    [readback] = pinned.iterdir()
+    assert json.loads(readback.read_text())["operators"]["attention"]["call_count"] == 1
+    assert not inherited.exists()
+    assert integration.matches_readback(str(pinned))
+    assert not integration.matches_readback(None)
+
+
+def test_failed_readback_write_is_retried_for_the_same_route(monkeypatch, tmp_path):
+    integration = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    destination = tmp_path / "readback"
+    destination.touch()
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(destination))
+
+    with pytest.raises(FileExistsError):
+        integration.attention(lambda payload: payload, "x")
+
+    destination.unlink()
+    integration.attention(lambda payload: payload, "x")
+    [readback] = destination.iterdir()
+    assert json.loads(readback.read_text())["operators"]["attention"]["call_count"] == 2
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("an unchanged route should not write again")
+
+    monkeypatch.setattr(integration, "_persist_readback", unexpected_write)
+    integration.attention(lambda payload: payload, "x")
 
 
 def test_disabled_readback_ignores_a_late_environment(monkeypatch, tmp_path):

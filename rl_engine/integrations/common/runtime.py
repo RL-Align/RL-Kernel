@@ -177,8 +177,7 @@ class FrameworkOperatorIntegration:
         self.framework = framework
         self.target = target
         self.plan = plan
-        self._readback_disabled = _readback_disabled(readback_dir)
-        self._readback_dir = _resolve_readback_dir(readback_dir)
+        self._readback_dir = readback_dir
         self._rl_kernel_operators = dict(rl_kernel_operators)
         self._counts: Counter[str] = Counter()
         self._profile_counts: Counter[str] = Counter()
@@ -186,14 +185,14 @@ class FrameworkOperatorIntegration:
         self._installed_hooks: dict[str, str] = {}
         self._fallbacks: list[dict[str, str]] = []
         self._reported_routes: set[str] = set()
-        self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
+        self._persisted_route_fingerprints: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._lock = RLock()
         self._atexit_registered = False
         self._readback_released = False
         self._staged_readback: tuple[Path, Path] | None = None
         self._register_readback_at_publish = False
         self._readback_pending = defer_readback
-        if not defer_readback and self._readback_dir:
+        if not defer_readback and self._effective_readback_dir():
             atexit.register(self._persist_readback)
             self._atexit_registered = True
 
@@ -290,9 +289,7 @@ class FrameworkOperatorIntegration:
             raise ValueError(f"unknown integration module {module!r}")
         with self._lock:
             self._profile_counts[normalized] += 1
-            first_call = self._profile_counts[normalized] == 1
-        if first_call:
-            self._persist_readback()
+            self._persist_route_change((normalized, "profile"))
 
     def record_execution(
         self,
@@ -346,14 +343,7 @@ class FrameworkOperatorIntegration:
             if normalized not in self._reported_routes:
                 self._reported_routes.add(normalized)
                 should_report = _route_report_enabled()
-            directory = self._effective_readback_dir()
-            if directory and not (self._readback_released or self._readback_pending):
-                route = record._persistence_key()
-                fingerprint = None if route is None else (directory, *route)
-                persisted = self._persisted_route_fingerprints.get(normalized)
-                if fingerprint is None or fingerprint != persisted:
-                    if self._persist_readback(directory=directory) and fingerprint is not None:
-                        self._persisted_route_fingerprints[normalized] = fingerprint
+            self._persist_route_change((normalized, "execution"), record)
         actual_backend = _actual_backend(provenance) or backend_id
         fallback = _contains_fallback(provenance)
         if should_report:
@@ -433,9 +423,10 @@ class FrameworkOperatorIntegration:
 
         def matches(directory: str | None) -> bool:
             dynamic = get_committed_env("RL_KERNEL_READBACK_DIR", "").strip() or None
-            effective = None if self._readback_disabled else directory or dynamic
+            disabled = _readback_disabled(directory)
+            effective = None if disabled else directory or dynamic
             requested = dynamic if readback_dir is None else readback_dir.strip() or None
-            return (effective, self._readback_disabled) == (
+            return (effective, disabled) == (
                 requested,
                 _readback_disabled(readback_dir),
             )
@@ -515,18 +506,27 @@ class FrameworkOperatorIntegration:
                 self._atexit_registered = False
 
     def _effective_readback_dir(self) -> str | None:
-        if self._readback_disabled:
-            return None
-        if self._readback_dir is not None:
-            return self._readback_dir
-        return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
+        return _resolve_readback_dir(self._readback_dir)
+
+    def _persist_route_change(
+        self, key: tuple[str, str], record: OperatorReadback | None = None
+    ) -> None:
+        if self._readback_released or self._readback_pending:
+            return
+        directory = self._effective_readback_dir()
+        if directory:
+            route = () if record is None else record._persistence_key()
+            fingerprint = None if route is None else (directory, _process_id(os.getpid()), *route)
+            if fingerprint is None or self._persisted_route_fingerprints.get(key) != fingerprint:
+                if self._persist_readback(directory=directory) and fingerprint is not None:
+                    self._persisted_route_fingerprints[key] = fingerprint
 
     def _persist_readback(
         self,
         *,
         directory: str | None = None,
     ) -> bool:
-        """Persist the readback file; return ``False`` when no directory is configured."""
+        """Persist the readback file while a destination is active."""
 
         # The lock is reentrant so ``readback`` can take it here.  Holding it
         # across the whole write serializes this method with

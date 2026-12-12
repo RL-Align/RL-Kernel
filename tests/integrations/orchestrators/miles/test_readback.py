@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from rl_engine.integrations.common.runtime import worker_node_key
 from rl_engine.integrations.orchestrators.miles.readback import audit_readbacks, main
 
 _MODULES = ("attention", "ffn", "logp")
@@ -105,7 +106,7 @@ def test_missing_worker_file_is_reported(tmp_path):
     report = audit_readbacks(tmp_path, expected_workers=2)
 
     assert not report.healthy
-    assert report.problems == ("expected 2 distinct worker PIDs, found 1",)
+    assert report.problems == ("expected 2 distinct workers, found 1",)
 
 
 @pytest.mark.parametrize("expected_workers", [None, 2], ids=["uncounted", "counted"])
@@ -117,14 +118,81 @@ def test_duplicate_worker_pid_is_reported(tmp_path, expected_workers):
 
     assert not report.healthy
     assert (
-        "duplicate worker readback files for pid 101: "
-        "megatron-training-101.json, vllm-training-101.json"
+        "duplicate worker identity (101,): " "megatron-training-101.json, vllm-training-101.json"
     ) in report.problems
-    distinct_problems = [
-        problem for problem in report.problems if "distinct worker PIDs" in problem
-    ]
+    distinct_problems = [problem for problem in report.problems if "distinct workers" in problem]
     assert distinct_problems == (
-        ["expected 2 distinct worker PIDs, found 1"] if expected_workers else []
+        ["expected 2 distinct workers, found 1"] if expected_workers else []
+    )
+
+
+def _write_structured(directory):
+    payload = _readback()
+    node = "pod-a"
+    node_key = worker_node_key(node)
+    payload["worker"] = {
+        "node": node,
+        "node_key": node_key,
+        "pid": 101,
+        "process_id": "process-a",
+        "global_rank": 2,
+    }
+    return _write(
+        directory, 101, payload, name=f"megatron-training-101--{node_key}--process-a.json"
+    )
+
+
+def test_legacy_and_structured_files_for_the_same_pid_are_ambiguous(tmp_path):
+    legacy = _write(tmp_path, 101, _readback())
+    structured = _write_structured(tmp_path)
+
+    report = audit_readbacks(tmp_path, expected_workers=2)
+
+    assert not report.healthy
+    assert report.problems == (
+        f"ambiguous legacy and structured readbacks for pid 101: {structured.name}, {legacy.name}",
+    )
+
+
+def test_duplicate_structured_identity_is_reported(tmp_path):
+    first = _write_structured(tmp_path)
+    alias = tmp_path / first.name.replace("-101--", "-0101--")
+    alias.write_bytes(first.read_bytes())
+
+    report = audit_readbacks(tmp_path, expected_workers=2)
+
+    assert not report.healthy
+    assert "expected 2 distinct workers, found 1" in report.problems
+    problem = next(message for message in report.problems if "duplicate worker identity" in message)
+    assert alias.name in problem and first.name in problem
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("pid", 102), ("pid", True), ("node_key", "other-node"), ("process_id", "different")],
+)
+def test_structured_worker_must_match_the_file_name(tmp_path, field, value):
+    path = _write_structured(tmp_path)
+    payload = json.loads(path.read_bytes())
+    payload["worker"][field] = value
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    report = audit_readbacks(tmp_path, expected_workers=1)
+
+    assert not report.healthy
+    assert f"worker.{field}" in report.workers[0].problems[0]
+    assert report.problems == ("expected 1 distinct workers, found 0",)
+
+
+def test_rollout_rejects_a_megatron_prefix_and_payload(tmp_path):
+    path = _write(tmp_path, 101, _readback(target="rollout"), name="megatron-rollout-101.json")
+
+    report = audit_readbacks(tmp_path, target="rollout", expected_workers=1)
+
+    assert not report.healthy
+    assert report.workers[0].path == path
+    assert report.workers[0].problems == (
+        "rollout readback framework must be 'sglang', 'vllm', got 'megatron'",
     )
 
 
@@ -135,7 +203,7 @@ def test_unparseable_file_name_cannot_pad_the_worker_count(tmp_path):
     report = audit_readbacks(tmp_path, expected_workers=2)
 
     assert not report.healthy
-    assert report.problems == ("expected 2 distinct worker PIDs, found 1",)
+    assert report.problems == ("expected 2 distinct workers, found 1",)
     assert any(
         "unexpected readback file name" in problem
         for worker in report.workers
@@ -151,7 +219,7 @@ def test_invalid_pid_in_the_file_name_is_rejected_without_crashing(tmp_path, nam
 
     assert not report.healthy
     assert report.workers[0].problems == (f"unexpected readback file name {name!r}",)
-    assert report.problems == ("expected 1 distinct worker PIDs, found 0",)
+    assert report.problems == ("expected 1 distinct workers, found 0",)
 
 
 def test_files_named_for_another_target_are_ignored(tmp_path):
