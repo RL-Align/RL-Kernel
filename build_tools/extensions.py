@@ -282,6 +282,7 @@ def get_extensions():
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
             cuda_sources.append("csrc/cuda/moe/k31_mxfp4_dequant.cu")
+            cuda_sources.append("csrc/cuda/moe/k31_mxfp4_grouped_expert_gemm.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
