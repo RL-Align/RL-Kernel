@@ -1236,8 +1236,6 @@ def _prepare_megatron_integration(
     ffn_classes: Iterable[type[Any]] | None,
     readback_dir: str | None,
     transaction: MegatronInstallTransaction,
-    *,
-    defer_readback: bool = False,
 ) -> MegatronIntegration:
     existing = check_megatron_install_compatibility(plan, readback_dir)
     if existing is not None:
@@ -1248,7 +1246,6 @@ def _prepare_megatron_integration(
         ffn_classes,
         readback_dir,
         transaction,
-        defer_readback=defer_readback,
     )
 
 
@@ -1282,8 +1279,6 @@ def _install_megatron_integration(
     ffn_classes: Iterable[type[Any]] | None,
     readback_dir: str | None,
     pending: MegatronInstallTransaction,
-    *,
-    defer_readback: bool,
 ) -> MegatronIntegration:
     resolved_attention = _unique_classes(
         _discover_attention_classes() if attention_classes is None else attention_classes
@@ -1312,15 +1307,9 @@ def _install_megatron_integration(
         plan,
         rl_kernel_operators=rl_kernel_operators,
         readback_dir=readback_dir,
-        defer_readback=defer_readback,
+        defer_readback=True,
     )
-    try:
-        pending.check_owner()
-        if not defer_readback:
-            pending.add_undo(integration.release_readback)
-    except BaseException:
-        integration.release_readback()
-        raise
+    pending.add_undo(integration.release_readback)
     pending.integration = integration
     undo_actions = pending.undo_actions
     _apply_owned_patch(_patch_layer_alignment_diagnostics, undo_actions)
@@ -1372,9 +1361,7 @@ def initialize_from_environment(
     resolved_plan = plan if plan is not None else integration_plan_from_environment()
     canonical = os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1"
     with megatron_installation(transaction) as tx:
-        integration = _prepare_megatron_integration(
-            resolved_plan, None, None, readback_dir, tx, defer_readback=True
-        )
+        integration = _prepare_megatron_integration(resolved_plan, None, None, readback_dir, tx)
         if canonical or transaction is None:
             _install_torch_dist_object_compatibility()
         if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
@@ -1383,13 +1370,7 @@ def initialize_from_environment(
             canonical_cp.install(patch_attribute=tx.patch_attribute)
         tx.check_owner()
         if tx.integration is integration:
-            tx.add_undo(integration.release_readback)
-            try:
-                integration.finish_readback_installation()
-                tx.check_owner()
-            except BaseException:
-                integration.release_readback()
-                raise
+            tx.write_initial_readback = True
     return integration
 
 

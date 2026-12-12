@@ -495,8 +495,9 @@ def test_failed_hook_install_leaves_nothing_active_or_registered(monkeypatch, re
         assert not hasattr(cls, megatron_runtime._PATCH_MARKER)
         assert cls.forward is native_forwards[cls]
     assert get_active_integration("megatron") is None
-    assert len(registered) == 1
-    assert unregistered == registered
+    assert not registered
+    assert not unregistered
+    assert not list(tmp_path.glob("*.json"))
 
     integration = install_megatron_integration(
         _NATIVE_PLAN, attention_classes=[AttentionA, AttentionB], ffn_classes=[]
@@ -510,7 +511,7 @@ def test_failed_hook_install_leaves_nothing_active_or_registered(monkeypatch, re
     assert torch.equal(AttentionA()(value), value)
     assert torch.equal(AttentionB()(value), value)
     assert integration.readback()["operators"]["attention"]["call_count"] == 2
-    assert registered == [unregistered[0], integration._persist_readback]
+    assert registered == [integration._persist_readback]
 
 
 def test_failed_hook_install_undoes_the_strict_patches_it_applied(monkeypatch):
@@ -833,6 +834,72 @@ def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
     assert retry.matches_readback(args.rl_kernel_readback_dir)
     patched.assert_clean(previous_strategy)
     assert retry._persist_readback()
+
+
+@pytest.mark.parametrize("failure", ["commit", "after-commit", "hook", "after-publish"])
+def test_failed_install_never_leaves_worker_readback(
+    monkeypatch, request, tmp_path, canonical_checkpoint, failure
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    before = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    readback_dir = tmp_path / "workers"
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_readback_dir=str(readback_dir),
+    )
+    commit = state.MegatronInstallTransaction.commit
+    finish = megatron_runtime.MegatronIntegration.finish_readback_installation
+    register = atexit.register
+
+    def commit_or_fail(tx):
+        assert readback_dir.is_dir()
+        assert not list(readback_dir.iterdir())
+        assert not registered
+        if failure == "commit":
+            raise RuntimeError("commit interrupted")
+        commit(tx)
+        assert get_active_integration("megatron") is tx.integration
+        if failure == "after-commit":
+            raise RuntimeError("commit interrupted")
+
+    def register_then_fail(callback, *args, **kwargs):
+        result = register(callback, *args, **kwargs)
+        if getattr(callback, "__name__", None) == "_persist_readback":
+            raise RuntimeError("exit hook interrupted")
+        return result
+
+    def finish_then_fail(integration, *args, **kwargs):
+        finish(integration, *args, **kwargs)
+        assert len(list(readback_dir.glob("*.json"))) == 1
+        raise RuntimeError("publish interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.MegatronInstallTransaction, "commit", commit_or_fail)
+        if failure == "hook":
+            patch.setattr(atexit, "register", register_then_fail)
+        elif failure == "after-publish":
+            patch.setattr(
+                megatron_runtime.MegatronIntegration,
+                "finish_readback_installation",
+                finish_then_fail,
+            )
+        with pytest.raises(RuntimeError, match="interrupted"):
+            custom_megatron_init(args)
+
+    assert not list(readback_dir.iterdir())
+    assert registered == unregistered
+    assert get_active_integration("megatron") is None
+    assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
+    canonical_checkpoint.assert_clean()
+    assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+
+    retry = custom_megatron_init(args)
+    assert get_active_integration("megatron") is retry
+    [readback] = readback_dir.glob("*.json")
+    assert json.loads(readback.read_bytes())["installed_hooks"]["attention"]
 
 
 @pytest.mark.parametrize("previous", [None, "stale"])

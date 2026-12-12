@@ -31,6 +31,7 @@ _LOCK = RLock()
 class MegatronInstallTransaction:
     tx_pid: int
     integration: FrameworkOperatorIntegration | None = None
+    write_initial_readback: bool = False
     undo_actions: list[Callable[[], None]] = field(default_factory=list)
     committed: bool = False
 
@@ -70,6 +71,8 @@ class MegatronInstallTransaction:
         self.committed = True
 
     def rollback(self, failure: BaseException) -> None:
+        if self.integration is not None and _ACTIVE.get("megatron") is self.integration:
+            del _ACTIVE["megatron"]
         while self.undo_actions:
             undo = self.undo_actions.pop()
             try:
@@ -101,7 +104,13 @@ def megatron_installation(
         token = pending_megatron_install.set(tx)
         try:
             yield tx
+            integration = tx.integration
+            directory = integration.prepare_readback_installation() if integration else None
             tx.commit()
+            if integration is not None:
+                integration.finish_readback_installation(
+                    directory, write_initial=tx.write_initial_readback, add_undo=tx.add_undo
+                )
         except BaseException as error:
             tx.rollback(error)
             raise

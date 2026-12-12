@@ -306,9 +306,30 @@ class FrameworkOperatorIntegration:
             _readback_disabled(readback_dir),
         )
 
-    def finish_readback_installation(self) -> None:
-        self._readback_pending = False
-        self._persist_readback()
+    def prepare_readback_installation(self) -> str | None:
+        directory = self._effective_readback_dir()
+        if directory:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def finish_readback_installation(
+        self,
+        directory: str | None,
+        *,
+        write_initial: bool,
+        add_undo: Callable[[Callable[[], None]], None],
+    ) -> None:
+        with self._lock:
+            if directory:
+                self._atexit_registered = True
+                try:
+                    atexit.register(self._persist_readback)
+                finally:
+                    if self._readback_released:
+                        atexit.unregister(self._persist_readback)
+            self._readback_pending = False
+            if directory and (write_initial or self._installed_hooks):
+                self._persist_readback(directory=directory, add_undo=add_undo)
 
     def release_readback(self) -> None:
         """Drop the exit hook so a discarded integration never writes its readback at exit.
@@ -330,10 +351,16 @@ class FrameworkOperatorIntegration:
             return self._readback_dir
         return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
 
-    def _persist_readback(self) -> bool:
+    def _persist_readback(
+        self,
+        *,
+        directory: str | None = None,
+        add_undo: Callable[[Callable[[], None]], None] | None = None,
+    ) -> bool:
         """Persist the readback file; return ``False`` when no directory is configured."""
 
-        directory = self._effective_readback_dir()
+        if directory is None:
+            directory = self._effective_readback_dir()
         if not directory:
             return False
         # The lock is reentrant so ``readback`` can take it here.  Holding it
@@ -348,7 +375,8 @@ class FrameworkOperatorIntegration:
                 self._atexit_registered = True
             payload = json.dumps(self.readback(), indent=2, sort_keys=True)
             target = Path(directory)
-            target.mkdir(parents=True, exist_ok=True)
+            if add_undo is None:
+                target.mkdir(parents=True, exist_ok=True)
             path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
             temporary: Path | None = None
             try:
@@ -362,6 +390,23 @@ class FrameworkOperatorIntegration:
                 ) as handle:
                     temporary = Path(handle.name)
                     handle.write(payload)
+                if add_undo is not None:
+                    identity = temporary.stat()
+                    publisher_pid = os.getpid()
+
+                    def withdraw_initial_readback() -> None:
+                        if os.getpid() != publisher_pid:
+                            return
+                        with self._lock:
+                            self.release_readback()
+                            try:
+                                published = path.stat()
+                            except FileNotFoundError:
+                                return
+                            if os.path.samestat(published, identity):
+                                path.unlink(missing_ok=True)
+
+                    add_undo(withdraw_initial_readback)
                 temporary.replace(path)
             except BaseException:
                 if temporary is not None:
