@@ -153,6 +153,7 @@ class FrameworkOperatorIntegration:
         module: str,
         native: Callable[..., Any],
         *args: Any,
+        profile_only: bool = False,
         **kwargs: Any,
     ) -> Any:
         normalized = module.strip().lower()
@@ -178,7 +179,7 @@ class FrameworkOperatorIntegration:
         if torch._dynamo.is_compiling():
             return result
         raw_provenance = getattr(selected, "provenance", {})
-        if _contains_profile_only(raw_provenance):
+        if profile_only or _contains_profile_only(raw_provenance):
             self.record_profile_call(normalized)
         else:
             self.record_execution(
@@ -212,8 +213,11 @@ class FrameworkOperatorIntegration:
         *,
         execution_mode: str = "eager",
         execution_provenance: Mapping[str, Any] | None = None,
+        call_count: int = 1,
     ) -> None:
-        """Record one eager or captured custom-op execution outside Dynamo tracing."""
+        """Record completed operator calls outside Dynamo tracing."""
+        if call_count < 1:
+            raise ValueError("operator execution call_count must be positive")
 
         normalized = module.strip().lower()
         implementation = self.plan.implementation_for(normalized, self.target)
@@ -250,7 +254,7 @@ class FrameworkOperatorIntegration:
             _runtime_platform(provenance),
         )
         with self._lock:
-            self._counts[normalized] += 1
+            self._counts[normalized] += call_count
             case = self.plan.cases[normalized]
             self._readbacks[normalized] = OperatorReadback(
                 framework=self.framework,

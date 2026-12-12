@@ -303,3 +303,30 @@ def test_malformed_or_missing_target_is_unreadable(tmp_path: Path) -> None:
     verdict = verify.check_directory(tmp_path)
     assert not verdict.ok
     assert any("missing target" in problem for problem in verdict.unreadable)
+
+
+@pytest.mark.parametrize("expected", [0, 1, 3])
+def test_exact_worker_count_rejects_extras_and_missing_siblings(tmp_path, expected):
+    _both_sides(tmp_path)
+    _write(tmp_path, "rollout-2.json", _payload(target="rollout"))
+    verdict = verify.check_directory(tmp_path, expected_worker_counts={"rollout": expected})
+    assert not verdict.ok
+    assert verdict.failures() == [f"rollout: expected {expected} worker readbacks, found 2"]
+    assert verify.check_directory(tmp_path, expected_worker_counts={"training": 1, "rollout": 2}).ok
+
+
+def test_strict_rejects_empty_readback_for_another_target(tmp_path):
+    _both_sides(tmp_path)
+    (tmp_path / "workers").mkdir()
+    _write(tmp_path / "workers", "ref.json", _payload(target="ref", modules=()))
+    verdict = verify.check_directory(tmp_path, expected_targets=("training",))
+    assert not verdict.ok
+    assert verdict.failures() == ["ref.json (ref): empty or missing operators"]
+
+
+def test_cli_expected_worker_counts(tmp_path, capsys):
+    _both_sides(tmp_path)
+    argv = ["--readbacks", str(tmp_path), "--expected-training-workers", "1"]
+    assert verify.main([*argv, "--expected-rollout-workers", "1"]) == 0
+    assert verify.main([*argv, "--expected-rollout-workers", "2"]) == 1
+    assert "rollout: expected 2 worker readbacks, found 1" in capsys.readouterr().out

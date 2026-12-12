@@ -57,6 +57,10 @@ class Topology:
     cp: int = 1
     source: str = ""
 
+    @property
+    def world_size(self) -> int:
+        return self.dp * self.pp * self.tp * self.cp
+
     def describe(self, role: str) -> str:
         return f"{role} (TP={self.tp}, from {self.source!r})"
 
@@ -185,7 +189,13 @@ def select_leaf(
 
 def reference_enabled(document: Mapping[str, Any]) -> bool:
     kl_ctl = select_leaf(document, "actor.kl_ctl", default=0.1)
-    return kl_ctl is not None and kl_ctl > 0 and bool(select_leaf(document, "ref"))
+    if kl_ctl is None:
+        return False
+    try:
+        weight = float(kl_ctl)
+    except (TypeError, ValueError) as error:
+        raise ParallelismError(f"actor.kl_ctl must be numeric, got {kl_ctl!r}") from error
+    return weight > 0 and bool(select_leaf(document, "ref"))
 
 
 def training_topologies(document: Mapping[str, Any], roles: Iterable[str]) -> list[Topology]:
@@ -214,6 +224,32 @@ def training_topologies(document: Mapping[str, Any], roles: Iterable[str]) -> li
             continue
         topologies.append(parse_backend(backend, role=role))
     return topologies
+
+
+def worker_counts(document: Mapping[str, Any], *, local: bool) -> dict[str, int]:
+    training = training_topologies(document, ("actor",))
+    count = training[0].world_size
+    rollout_backend = select_leaf(document, "rollout.backend")
+    if rollout_backend is None:
+        raise ParallelismError("rollout.backend is required to determine worker counts")
+    rollout = parse_backend(rollout_backend, role="rollout")
+    if rollout.cp != 1:
+        raise ParallelismError("rollout does not support context-parallel worker counts")
+
+    if local and reference_enabled(document):
+        ref = parse_backend(select_leaf(document, "ref.backend"), role="ref")
+        prefix = "ref.scheduling_strategy"
+        shared_ranks = (
+            select_leaf(document, f"{prefix}.type") == "colocation"
+            and select_leaf(document, f"{prefix}.target") == "actor"
+            and select_leaf(document, f"{prefix}.fork", default=True) is False
+        )
+        if shared_ranks:
+            if ref.world_size != count:
+                raise ParallelismError("colocated actor and ref must have the same worker count")
+        else:
+            count += ref.world_size
+    return {"training": count, "rollout": rollout.world_size}
 
 
 def canonical_tp(
@@ -319,4 +355,5 @@ __all__ = [
     "resolve_reference",
     "resolve_reference_chain",
     "training_topologies",
+    "worker_counts",
 ]
