@@ -321,8 +321,6 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         tp_group = getattr(request, "tensor_parallel_group", None)
         tp_rank, tp_world_size = _tp_coordinates(tp_group)
         _validate_tp_metadata(metadata, tp_rank, tp_world_size)
-        if tp_world_size == 1:
-            tp_group = None
         cp_rank, cp_world_size = _cp_coordinates(_token_layout(request))
         reuse_local_logits = bool(getattr(context, "reuse_local_logits", False))
         # Megatron's strict output-layer patch materializes the same local

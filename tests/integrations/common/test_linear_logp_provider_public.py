@@ -13,6 +13,7 @@ import types
 from datetime import timedelta
 from math import log
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -224,12 +225,50 @@ def test_structural_logp_without_a_tp_group_stays_local_in_a_distributed_worker(
     assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=6"
 
 
-class _CpuLocalLogp(_StructuralLinearLogp):
-    def from_local_logits(self, logits, targets, *, tp_group, return_lse, **kwargs):
-        assert tp_group is None
-        assert return_lse
-        lse = logits.logsumexp(dim=-1)
-        return logits.gather(1, targets[:, None]).squeeze(1) - lse, lse
+def _score_reused_logits(request, group):
+    from rl_engine.backends.cuda.logprob import linear_logp as cuda_linear_logp
+
+    get_rank, get_world_size = dist.get_rank, dist.get_world_size
+    device_calls = []
+
+    def rank(group=None):
+        assert group is not None and group is request.tensor_parallel_group
+        return get_rank(group)
+
+    def world_size(group=None):
+        assert group is not None and group is request.tensor_parallel_group
+        return get_world_size(group)
+
+    def unexpected_collective(*args, **kwargs):
+        pytest.fail("TP=1 reused logits must not issue any collectives")
+
+    def local_stats(logits, targets, vocab_start):
+        assert logits.shape == (2, 2)
+        assert vocab_start == 0
+        device_calls.append(vocab_start)
+        values = logits.float()
+        return values.gather(1, targets[:, None]).squeeze(1), values.logsumexp(dim=-1)
+
+    # Keep the real wrapper, strict shard validation and rank merge; only emulate the
+    # CUDA device check and extension kernel on a CPU-only Gloo worker.
+    extension = types.SimpleNamespace(linear_logp_local_bf16_forward=local_stats)
+    with (
+        patch.dict(os.environ, VIME_RL_KERNEL_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
+        patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+        patch.object(cuda_linear_logp, "_C", extension),
+        patch.object(cuda_linear_logp, "_EXT_AVAILABLE", True),
+        patch.object(dist, "get_rank", rank),
+        patch.object(dist, "get_world_size", world_size),
+        patch.object(dist, "all_gather", unexpected_collective),
+        patch.object(dist, "all_gather_into_tensor", unexpected_collective),
+        patch.object(dist, "all_reduce", unexpected_collective),
+    ):
+        result = common_provider.provider(request)
+    assert device_calls == [0]
+    assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
+    assert result.provenance["tp_group_present"] is (group is not None)
+    assert result.provenance["execution"]["entropy"]["strict_lse_reused"]
+    return result
 
 
 def _check_dp_rank_entropy(rank, port):
@@ -239,7 +278,7 @@ def _check_dp_rank_entropy(rank, port):
     try:
         singleton_groups = [dist.new_group([member]) for member in range(2)]
         for group in (None, singleton_groups[rank]):
-            logits = torch.full((2, 2), float(rank))
+            logits = torch.full((2, 2), float(rank), dtype=torch.bfloat16)
             request = _structural_request(
                 logits=logits,
                 tensor_parallel_group=group,
@@ -252,7 +291,7 @@ def _check_dp_rank_entropy(rank, port):
             request.context.vocab_partition = types.SimpleNamespace(
                 local_start=0, padded_size=2, real_size=2
             )
-            metric = common_provider._provider_impl(request, linear_logp=_CpuLocalLogp())
+            metric = _score_reused_logits(request, group)
             torch.testing.assert_close(metric.entropy, torch.full((2,), log(2)))
             torch.testing.assert_close(metric.logp, torch.full((2, 1), -log(2)))
             torch.testing.assert_close(logits, torch.full_like(logits, float(rank)))
