@@ -24,6 +24,7 @@ import torch.multiprocessing as mp
 
 import rl_engine.integrations.common.linear_logp_provider as common_provider
 import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as vime_provider
+from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 
 _VIME_PACKAGE = "rl_engine.integrations.orchestrators.vime"
 _COMMON_PATH = "rl_engine.integrations.common.linear_logp_provider"
@@ -227,7 +228,7 @@ def test_structural_logp_without_a_tp_group_stays_local_in_a_distributed_worker(
     assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=6"
 
 
-def _score_reused_logits(request, group):
+def _score_reused_logits(request, group, hip_version=None):
     from rl_engine.backends.cuda.logprob import linear_logp as cuda_linear_logp
 
     get_rank, get_world_size = dist.get_rank, dist.get_world_size
@@ -251,23 +252,30 @@ def _score_reused_logits(request, group):
         values = logits.float()
         return values.gather(1, targets[:, None]).squeeze(1), values.logsumexp(dim=-1)
 
-    # Keep the real wrapper, strict shard validation and rank merge; only emulate the
-    # CUDA device check and extension kernel on a CPU-only Gloo worker.
+    def rocm_stats(logits, targets, *, contract, **kwargs):
+        assert torch.version.hip == "6.0"
+        assert contract.sharding.tp_world_size == 1
+        target_logits, lse = local_stats(logits, targets, 0)
+        return target_logits - lse, lse
+
     extension = types.SimpleNamespace(linear_logp_local_bf16_forward=local_stats)
+    rocm_op = types.SimpleNamespace(apply=rocm_stats, backend_id="rlkernel.test.rocm")
     with (
         patch.dict(os.environ, VIME_RL_KERNEL_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
         patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
         patch.object(cuda_linear_logp, "_C", extension),
         patch.object(cuda_linear_logp, "_EXT_AVAILABLE", True),
+        patch.object(LinearLogpWrapper, "_resolve_rocm", lambda self: rocm_op),
         patch.object(dist, "get_rank", rank),
         patch.object(dist, "get_world_size", world_size),
         patch.object(dist, "all_gather", unexpected_collective),
         patch.object(dist, "all_gather_into_tensor", unexpected_collective),
         patch.object(dist, "all_reduce", unexpected_collective),
+        _forbid_world_calls(),
     ):
         result = common_provider.provider(request)
     assert device_calls == [0]
-    assert result.provenance["runtime_platform"] == "cuda"
+    assert result.provenance["runtime_platform"] == ("cuda" if hip_version is None else "rocm")
     assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
     assert result.provenance["tp_group_present"] is (group is not None)
     assert result.provenance["execution"]["entropy"]["strict_lse_reused"]
@@ -329,9 +337,7 @@ def _check_dp_rank_entropy(rank, port, hip_version):
     dist.init_process_group("gloo", store=store, rank=rank, world_size=2, timeout=timeout)
     monkeypatch = pytest.MonkeyPatch()
     try:
-        if hip_version is not None:
-            monkeypatch.setattr(torch.version, "hip", hip_version)
-        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.version, "hip", hip_version)
         singleton_groups = [dist.new_group([member]) for member in range(2)]
         for group in (None, singleton_groups[rank]):
             logits = torch.full((2, 2), float(rank), dtype=torch.bfloat16)
@@ -347,7 +353,7 @@ def _check_dp_rank_entropy(rank, port, hip_version):
             request.context.vocab_partition = types.SimpleNamespace(
                 local_start=0, padded_size=2, real_size=2
             )
-            metric = _score_reused_logits(request, group)
+            metric = _score_reused_logits(request, group, hip_version)
             torch.testing.assert_close(metric.entropy, torch.full((2,), log(2)))
             torch.testing.assert_close(metric.logp, torch.full((2, 1), -log(2)))
             torch.testing.assert_close(logits, torch.full_like(logits, float(rank)))
@@ -361,10 +367,19 @@ def _check_dp_rank_entropy(rank, port, hip_version):
                 ),
                 _forbid_world_calls(),
             ):
-                structural = common_provider.provider(request)
-            assert structural.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
-            assert not structural.provenance["execution"]["lm_head_result_reused"]
-            torch.testing.assert_close(structural.entropy, torch.full((2,), log(2)))
+                if hip_version is None:
+                    structural = common_provider.provider(request)
+                    assert structural.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
+                    assert not structural.provenance["execution"]["lm_head_result_reused"]
+                    torch.testing.assert_close(structural.entropy, torch.full((2,), log(2)))
+                    non_reuse = f"{structural.entropy[0]:.8f}"
+                else:
+                    with pytest.raises(
+                        RuntimeError,
+                        match="strict reusable LM-head logits require a from_local_logits provider",
+                    ):
+                        common_provider.provider(request)
+                    non_reuse = "requires from_local_logits"
 
             request.context = None
             request.metadata.update(real_vocab_size=2, padded_vocab_size=2)
@@ -375,10 +390,12 @@ def _check_dp_rank_entropy(rank, port, hip_version):
                 dense = common_provider.provider(request)
             torch.testing.assert_close(dense.entropy, torch.full((2,), log(2)))
             torch.testing.assert_close(dense.logp, torch.full((2, 1), -log(2)))
+            assert torch.version.hip == hip_version
             print(
-                f"DP rank {rank}, TP group {'implicit' if group is None else 'singleton'}: "
-                f"metric={metric.entropy[0]:.8f}, structured={structural.entropy[0]:.8f}, "
-                f"dense={dense.entropy[0]:.8f}",
+                f"HIP {hip_version}, DP rank {rank}, "
+                f"TP group {'implicit' if group is None else 'singleton'}: "
+                f"reuse_lse={metric.entropy[0]:.8f}, dense={dense.entropy[0]:.8f}, "
+                f"non_reuse={non_reuse}, WORLD calls=0",
                 flush=True,
             )
     finally:
@@ -387,10 +404,25 @@ def _check_dp_rank_entropy(rank, port, hip_version):
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
-@pytest.mark.parametrize("hip_version", [None, "6.0"], ids=["native", "mocked-hip"])
+@pytest.mark.parametrize("hip_version", [None, "6.0"], ids=["mocked-cuda", "mocked-hip"])
 def test_tp1_entropy_does_not_reduce_across_two_gloo_dp_ranks(hip_version):
     store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
     mp.spawn(_check_dp_rank_entropy, args=(store.port, hip_version), nprocs=2)
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
+def test_reused_lse_world_guard_catches_c10d_world_size(monkeypatch):
+    original = common_provider.provider
+
+    def query_world_size(request):
+        dist.distributed_c10d.get_world_size()
+        return original(request)
+
+    monkeypatch.setattr(common_provider, "provider", query_world_size)
+    with pytest.raises(
+        pytest.fail.Exception, match=r"Unexpected WORLD call to dist.get_world_size"
+    ):
+        _score_reused_logits(_structural_request(), None)
 
 
 @pytest.mark.parametrize(
