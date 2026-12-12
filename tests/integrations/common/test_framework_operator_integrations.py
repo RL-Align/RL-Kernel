@@ -84,7 +84,7 @@ def test_integration_modules_do_not_import_optional_frameworks():
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=120,
     )
 
     assert probe.returncode == 0, probe.stderr

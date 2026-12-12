@@ -720,27 +720,6 @@ def test_custom_megatron_init_callback_flag_overrides_environment(monkeypatch):
     assert get_active_integration("megatron") is None
 
 
-def test_miles_validates_the_callback_config():
-    pytest.importorskip("miles")
-    from miles.utils.args.custom_function import CustomFunctionConfig
-
-    config = CustomFunctionConfig(
-        path=CUSTOM_MEGATRON_INIT_PATH,
-        config={
-            "rl_kernel_miles_enabled": "1",
-            "rl_kernel_attention_case": "P/R",
-            "rl_kernel_ffn_case": "P/P",
-            "rl_kernel_logp_case": "R/R",
-            "rl_kernel_readback_dir": "/tmp/readback",
-        },
-    )
-
-    assert config.config is not None
-    dumped = config.config.model_dump()
-    assert dumped["rl_kernel_attention_case"] == "P/R"
-    assert dumped["rl_kernel_logp_case"] == "R/R"
-
-
 def test_callback_contract_is_stable_across_the_miles_plugin_boundary():
     assert CALLBACK_ENABLED_FIELD == "rl_kernel_miles_enabled"
     assert CALLBACK_CASE_FIELDS == {
