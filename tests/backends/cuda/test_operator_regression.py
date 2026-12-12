@@ -81,12 +81,12 @@ def _rms_norm_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
         x = _randn(shape, torch.float32, device, seed=10).to(dtype)
         weight = _randn((hidden,), torch.float32, device, seed=14).to(dtype)
 
-    def candidate(x_in, weight_in, eps):
+    def candidate(x, weight, eps):
         _require_extension()
         from rl_engine.backends.cuda.norm.rmsnorm import RMSNormCudaOp
 
         try:
-            return RMSNormCudaOp()(x_in, weight_in, eps=eps)
+            return RMSNormCudaOp()(x, weight, eps=eps)
         except AssertionError as exc:
             if "unavailable" in str(exc):
                 pytest.skip(str(exc))
@@ -220,7 +220,7 @@ def _logp_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
             logits[..., 0] = 1.0e4
             token_ids.zero_()
 
-    def candidate(logits_in, token_ids_in):
+    def candidate(logits, token_ids):
         _require_extension()
         from rl_engine.backends.cuda.logprob.logp import FusedLogpGenericOp
 
@@ -228,7 +228,7 @@ def _logp_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
             op = FusedLogpGenericOp()
         except RuntimeError as exc:
             pytest.skip(str(exc))
-        return op(logits_in, token_ids_in)
+        return op(logits, token_ids)
 
     return RegressionCase(
         name=f"selected_logprob-{pressure}-{dtype}",
@@ -281,7 +281,7 @@ def _embedding_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
             token_ids[0, 0] = 0
             token_ids[1, -1] = vocab - 1
 
-    def candidate(token_ids_in, weight_in):
+    def candidate(token_ids, weight):
         _require_extension()
         from rl_engine.backends.cuda.embedding.embedding import SM90EmbeddingOp
 
@@ -289,7 +289,7 @@ def _embedding_case(dtype: torch.dtype, pressure: str) -> RegressionCase:
             op = SM90EmbeddingOp()
         except RuntimeError as exc:
             pytest.skip(str(exc))
-        return op(token_ids_in, weight_in)
+        return op(token_ids, weight)
 
     return RegressionCase(
         name=f"embedding-{pressure}-{dtype}",
