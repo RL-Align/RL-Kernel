@@ -8,13 +8,14 @@ from enum import Enum
 class ReductionOrdering(str, Enum):
     """Select which operands a reduction combines at each step.
 
-    Pass a member's string ``.value`` as ``reduction_ordering`` to both backends
-    when comparing them. In a fused Triton kernel this value is a ``tl.constexpr``.
-    Passing ``None`` requests the shared default once one is selected.
+    Pass the same member as ``reduction_ordering`` to both backends when comparing
+    them. In a fused Triton kernel the member is a compile-time constant.
+    Passing ``None`` requests the shared default.
 
     Iterate over ``ReductionOrdering`` to discover the registered strategies.
-    Each member has a PyTorch and Triton implementation so the shared tests
-    and benchmarks collect it.
+    Add a member together with its PyTorch and Triton implementations so
+    the shared tests and benchmarks collect it.
     """
 
-    INNER_TREE = "inner_tree"
+    COLUMN_FOLD_256 = "COLUMN_FOLD_256"
+    INNER_TREE = "INNER_TREE"

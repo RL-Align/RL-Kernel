@@ -1,1 +1,5 @@
-"""Import ``ordered`` from this package for the eager PyTorch ``sum`` and ``reduce`` references."""
+"""Import ``ordered`` and ``ReductionOrdering`` for eager PyTorch reductions."""
+
+from rl_engine.contracts.operators.ordered_reduction import ReductionOrdering
+
+__all__ = ["ReductionOrdering", "ordered"]
