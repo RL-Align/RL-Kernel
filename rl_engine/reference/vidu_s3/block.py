@@ -48,6 +48,9 @@ class Kernels:
     # Segment-aware attention ``(q, [(name, k, v), ...])`` in the variant's KV order
     # (rows 11/12). When set it replaces ``attention`` at every call site.
     joint_attention: Callable[[Tensor, Sequence[tuple[str, Tensor, Tensor]]], Tensor] | None = None
+    # Strict Pro MoE FFN ``(x, block_weights) -> out`` replacing ``ops.moe`` (the golden is
+    # eager and data dependent, so it cannot be captured in a CUDA Graph, row 39).
+    moe: Callable[[Tensor, Weights], Tensor] | None = None
 
 
 GOLDEN = Kernels()
@@ -184,9 +187,17 @@ class ProAvatarOutput(NamedTuple):
 
 
 def _pro_ffn(
-    cfg: ViduS3Config, w: Weights, layer: int, x: Tensor, tag: str, routing: dict
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    x: Tensor,
+    tag: str,
+    routing: dict,
+    kernels: Kernels = GOLDEN,
 ) -> Tensor:
     if cfg.is_moe_layer(layer):
+        if kernels.moe is not None:
+            return kernels.moe(x, w)
         out, r = ops.moe(
             x,
             w["x_mlp.router.proj.weight"],
@@ -324,11 +335,14 @@ def pro_avatar_block(
         refs = refs + _norm(cfg, ref_out) * rg
         refs = (
             refs
-            + _norm(cfg, _pro_ffn(cfg, w, layer, _norm(cfg, refs) * rms, "refs", routing)) * rmg
+            + _norm(cfg, _pro_ffn(cfg, w, layer, _norm(cfg, refs) * rms, "refs", routing, kernels))
+            * rmg
         )
     video = video + _norm(cfg, vx) * xg
     video = (
-        video + _norm(cfg, _pro_ffn(cfg, w, layer, _norm(cfg, video) * xms, "video", routing)) * xmg
+        video
+        + _norm(cfg, _pro_ffn(cfg, w, layer, _norm(cfg, video) * xms, "video", routing, kernels))
+        * xmg
     )
     audio = audio + _norm(cfg, ax) * ag
     audio = (
