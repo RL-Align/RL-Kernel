@@ -1591,8 +1591,11 @@ def test_fork_during_canonical_cp_rolls_back_before_child_resumes(
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
-def test_fork_after_reuse_commit_owner_check_aborts_child(
-    monkeypatch, request, tmp_path, canonical_checkpoint
+@pytest.mark.parametrize(
+    "boundary", ["reuse-owner-check", "reuse-before-publish", "fresh-owner-check"]
+)
+def test_fork_at_install_return_boundary_aborts_child(
+    monkeypatch, request, tmp_path, canonical_checkpoint, boundary
 ):
     patched = canonical_checkpoint
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
@@ -1602,17 +1605,16 @@ def test_fork_after_reuse_commit_owner_check_aborts_child(
         rl_kernel_readback_dir=str(tmp_path),
     )
     monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
-    existing = custom_megatron_init(args)
+    existing = custom_megatron_init(args) if boundary.startswith("reuse") else None
     previous_strategy = getattr(patched.strategy, patched.strategy_name)
     previous_forward = patched.attention.forward
-    [parent_readback] = tmp_path.glob("*.json")
-    previous_readback = parent_readback.read_bytes()
+    previous_readbacks = {path: path.read_bytes() for path in tmp_path.glob("*.json")}
     monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
     monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
     previous_env = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
     transaction = state.MegatronInstallTransaction
     check_owner = transaction.check_owner
-    commit = transaction.commit
+    publish = state._publish_megatron_install
     child_pid = None
 
     def assert_child_restored():
@@ -1620,24 +1622,42 @@ def test_fork_after_reuse_commit_owner_check_aborts_child(
         patched.assert_clean(previous_strategy)
         assert patched.attention.forward is previous_forward
         assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
-        assert registered == [existing._persist_readback]
-        assert not unregistered
+        if existing is None:
+            assert not registered
+            assert not unregistered
+        else:
+            assert registered == [existing._persist_readback]
+            assert not unregistered
+
+    def fork_now(tx):
+        nonlocal child_pid
+        assert (tx.integration is None) is (existing is not None)
+        patched.assert_partial_patches(existing)
+        [path] = tmp_path.glob("*.json" if existing is not None else "*.tmp")
+        assert json.loads(path.read_bytes())["installed_hooks"]["attention"]
+        child_pid = os.fork()
+        if child_pid == 0:
+            signal.alarm(30)
+            assert_child_restored()
 
     def check_then_fork(tx):
-        nonlocal child_pid
         check_owner(tx)
-        if child_pid is None and sys._getframe(1).f_code is commit.__code__:
-            assert tx.integration is None
-            patched.assert_partial_patches(existing)
-            child_pid = os.fork()
-            if child_pid == 0:
-                signal.alarm(30)
-                assert_child_restored()
+        caller = sys._getframe(1).f_code
+        if child_pid is None and boundary.endswith("owner-check") and caller is publish.__code__:
+            fork_now(tx)
 
-    monkeypatch.setattr(transaction, "check_owner", check_then_fork)
+    def fork_then_publish(tx):
+        fork_now(tx)
+        publish(tx)
+
+    if boundary == "reuse-before-publish":
+        monkeypatch.setattr(state, "_publish_megatron_install", fork_then_publish)
+    else:
+        monkeypatch.setattr(transaction, "check_owner", check_then_fork)
+
     try:
         try:
-            reused = custom_megatron_init(args)
+            installed = custom_megatron_init(args)
         except RuntimeError as error:
             if child_pid != 0:
                 raise
@@ -1645,14 +1665,19 @@ def test_fork_after_reuse_commit_owner_check_aborts_child(
             assert_child_restored()
             os._exit(0)
 
-        assert child_pid not in (None, 0), "interrupted reuse returned in the child"
+        assert child_pid not in (None, 0), "interrupted installation returned in the child"
         status = os.waitpid(child_pid, 0)[1]
         child_pid = None
         assert os.waitstatus_to_exitcode(status) == 0
-        assert reused is existing
-        patched.assert_partial_patches(existing)
-        assert list(tmp_path.glob("*.json")) == [parent_readback]
-        assert parent_readback.read_bytes() == previous_readback
+        patched.assert_partial_patches(installed)
+        if existing is None:
+            [parent_readback] = tmp_path.glob("*.json")
+            assert json.loads(parent_readback.read_bytes())["worker"]["pid"] == os.getpid()
+        else:
+            assert installed is existing
+            assert {
+                path: path.read_bytes() for path in tmp_path.glob("*.json")
+            } == previous_readbacks
     except BaseException:
         if child_pid == 0:
             traceback.print_exc()
