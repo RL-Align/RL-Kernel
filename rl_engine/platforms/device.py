@@ -23,10 +23,80 @@ def is_musa_available() -> bool:
     """Return whether torch_musa is installed and a MUSA device is usable."""
     try:
         importlib.import_module("torch_musa")
-        return bool(hasattr(torch, "musa") and torch.musa.is_available())
+    except ModuleNotFoundError as exc:
+        # Only the absent vendor runtime is normal; a missing submodule or
+        # dependency of an installed torch_musa must not be mistaken for
+        # "no MUSA hardware".
+        if exc.name == "torch_musa":
+            return False
+        logger.warning("MUSA availability check failed: %s", exc)
+        return False
     except Exception as exc:
         logger.warning("MUSA availability check failed: %s", exc)
         return False
+    if not hasattr(torch, "musa"):
+        logger.warning("torch_musa imported but torch.musa is unavailable")
+        return False
+    try:
+        return bool(torch.musa.is_available())
+    except Exception as exc:
+        logger.warning("MUSA availability check failed: %s", exc)
+        return False
+
+
+def runtime_device_type() -> str:
+    """Return the backend that actually executes in this process.
+
+    A vendor runtime can sit behind a CUDA-shaped API: ROCm reports its devices
+    through ``torch.cuda``, and a Moore Threads environment can alias the same
+    names. The vendor runtime therefore wins over the API surface, so a device
+    name is never mistaken for the hardware that runs it.
+    """
+
+    if is_musa_available():
+        return DeviceType.MUSA.value
+    if getattr(torch.version, "hip", None) is not None and torch.cuda.is_available():
+        return DeviceType.ROCM.value
+    if torch.cuda.is_available():
+        return DeviceType.CUDA.value
+    if _npu_available():
+        return DeviceType.NPU.value
+    return DeviceType.CPU.value
+
+
+def resolve_device_type(requested: str) -> str:
+    """Classify a requested device name for dispatch.
+
+    This answers what the caller asked for, not what can execute here:
+    ``runtime_device_type`` reports the executable hardware, and the two
+    intentionally differ on, for example, a headless ROCm build.
+
+    ``cuda``/``gpu`` keep their declared meaning unless the process runs on a
+    vendor runtime that aliases the CUDA API; then the vendor name wins so
+    dispatch cannot select an NVIDIA backend on hardware that is not NVIDIA.
+    A machine without that vendor runtime keeps the requested name, including
+    the CPU-only case where ``cuda`` still describes the caller's intent.
+    Explicit vendor names (``rocm``, ``hip``, ``musa``) are trusted as written
+    and returned unchanged. Dispatch is responsible for rejecting a request it
+    cannot satisfy: a ``musa`` request without a MUSA runtime raises, while a
+    ``rocm``/``hip`` request is passed through to the ROCm platform.
+
+    The MUSA decision reuses ``device_ctx`` rather than probing the runtime
+    again, so it costs nothing per request. ROCm is decided by build identity:
+    a ROCm wheel cannot run NVIDIA kernels even when no device is visible.
+    """
+
+    name = str(requested).strip().lower()
+    if name.startswith("torch.device("):
+        name = name.removeprefix("torch.device(").removesuffix(")").strip("'\"")
+    name = name.split(":", 1)[0]
+    if name in {"cuda", "gpu"}:
+        if device_ctx.device_type == DeviceType.MUSA.value:
+            return DeviceType.MUSA.value
+        if getattr(torch.version, "hip", None) is not None:
+            return DeviceType.ROCM.value
+        return DeviceType.CUDA.value
+    return {"hip": DeviceType.ROCM.value}.get(name, name)
 
 
 class DeviceContext:
@@ -41,54 +111,41 @@ class DeviceContext:
     """
 
     def __init__(self):
-        if is_musa_available():
-            self.device = torch.device(DeviceType.MUSA.value)
-        elif torch.cuda.is_available():
-            self.device = torch.device(DeviceType.CUDA.value)
-        else:
-            self.device = torch.device(DeviceType.CPU.value)
-        self.is_rocm = False
-        self.is_musa = False
+        self.device_type = runtime_device_type()
+        self.is_musa = self.device_type == DeviceType.MUSA.value
+        self.is_rocm = self.device_type == DeviceType.ROCM.value
         self.backend_version = "N/A"
-        self.device_type = DeviceType.CPU.value
 
-        if self.device.type == DeviceType.MUSA.value:
-            self.is_musa = True
-            self.device_type = DeviceType.MUSA.value
+        if self.device_type == DeviceType.MUSA.value:
+            self.device = torch.device(DeviceType.MUSA.value)
             self.backend_version = str(getattr(torch.version, "musa", "N/A"))
             logger.info_once(
                 "RL-Engine initialized with Moore Threads MUSA backend"
                 f" (Version: {self.backend_version})"
             )
-        elif self.device.type == DeviceType.CUDA.value:
-            # Distinct detection for AMD HIP and  NVIDIA CUDA
-            if hasattr(torch.version, "hip") and torch.version.hip is not None:
-                self.is_rocm = True
-                self.device_type = DeviceType.ROCM.value
-                self.backend_version = torch.version.hip
-                logger.info_once(
-                    f"RL-Engine initialized with AMD ROCm backend (Version: {self.backend_version})"
-                )
-            else:
-                self.is_rocm = False
-                self.device_type = DeviceType.CUDA.value
-                self.backend_version = torch.version.cuda
-                logger.info_once(
-                    f"RL-Engine initialized with NVIDIA CUDA backend"
-                    f" (Version: {self.backend_version})"
-                )
+        elif self.device_type == DeviceType.ROCM.value:
+            self.device = torch.device(DeviceType.CUDA.value)
+            self.backend_version = torch.version.hip
+            logger.info_once(
+                f"RL-Engine initialized with AMD ROCm backend (Version: {self.backend_version})"
+            )
+        elif self.device_type == DeviceType.CUDA.value:
+            self.device = torch.device(DeviceType.CUDA.value)
+            self.backend_version = torch.version.cuda
+            logger.info_once(
+                f"RL-Engine initialized with NVIDIA CUDA backend"
+                f" (Version: {self.backend_version})"
+            )
+        elif self.device_type == DeviceType.NPU.value:
+            self.device = torch.device(DeviceType.NPU.value)
+            self.backend_version = getattr(torch.version, "cann", None) or "N/A"
+            logger.info_once(
+                f"RL-Engine initialized with Huawei Ascend NPU backend"
+                f" (CANN Version: {self.backend_version})"
+            )
         else:
-            if _npu_available():
-                self.device = torch.device(DeviceType.NPU.value)
-                self.device_type = DeviceType.NPU.value
-                self.backend_version = getattr(torch.version, "cann", None) or "N/A"
-                logger.info_once(
-                    f"RL-Engine initialized with Huawei Ascend NPU backend"
-                    f" (CANN Version: {self.backend_version})"
-                )
-            else:
-                self.device_type = DeviceType.CPU.value
-                logger.warning("No GPU detected. RL-Engine is falling back to CPU mode.")
+            self.device = torch.device(DeviceType.CPU.value)
+            logger.warning("No GPU detected. RL-Engine is falling back to CPU mode.")
 
     def get_preferred_dtype(self):
         """
