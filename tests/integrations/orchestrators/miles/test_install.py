@@ -9,11 +9,13 @@ import logging
 import os
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
 
 from rl_engine.backends.cuda.gemm.det_gemm import _EXT_AVAILABLE as _STRICT_GEMM_AVAILABLE
+from rl_engine.integrations.common import state
 from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
 from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
 from rl_engine.integrations.engines.train.megatron.runtime import install_megatron_integration
@@ -167,6 +169,74 @@ def test_reinstall_same_plan_is_idempotent():
     second = install_from_config(config, attention_classes=[], ffn_classes=[])
 
     assert first is second
+
+
+def test_concurrent_conflicting_install_cannot_redirect_readback(tmp_path, monkeypatch):
+    first_dir, conflicting_dir = tmp_path / "first", tmp_path / "conflicting"
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(first_dir))
+    discovering, attempting, finish_first, first_finished = (threading.Event() for _ in range(4))
+    contender = None
+    registry_lock = state._LOCK
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.current_thread() is contender:
+                attempting.set()
+                assert first_finished.wait(timeout=10)
+            return registry_lock.__enter__()
+
+        def __exit__(self, *args):
+            return registry_lock.__exit__(*args)
+
+    class Attention(_FakeAttention):
+        pass
+
+    def attention_classes():
+        discovering.set()
+        assert finish_first.wait(timeout=10)
+        yield Attention
+
+    def install_first():
+        try:
+            return install_from_config(
+                _enabled_config(_NATIVE_PLAN),
+                attention_classes=attention_classes(),
+                ffn_classes=[],
+            )
+        finally:
+            first_finished.set()
+
+    def install_conflicting():
+        nonlocal contender
+        contender = threading.current_thread()
+        return install_from_config(
+            _enabled_config(_NATIVE_PLAN, str(conflicting_dir)),
+            attention_classes=[],
+            ffn_classes=[],
+        )
+
+    monkeypatch.setattr(state, "_LOCK", ObservedLock())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(install_first)
+        try:
+            assert discovering.wait(timeout=10)
+            conflicting = executor.submit(install_conflicting)
+            assert attempting.wait(timeout=10)
+            directory_during_install = os.environ["RL_KERNEL_READBACK_DIR"]
+        finally:
+            finish_first.set()
+        integration = first.result(timeout=10)
+        try:
+            assert directory_during_install == str(first_dir)
+            with pytest.raises(RuntimeError, match="another readback directory"):
+                conflicting.result(timeout=10)
+            assert get_active_integration("megatron") is integration
+            [readback] = first_dir.glob("*.json")
+            assert json.loads(readback.read_bytes())["installed_hooks"]["attention"]
+            assert not conflicting_dir.exists()
+            assert os.environ["RL_KERNEL_READBACK_DIR"] == str(first_dir)
+        finally:
+            integration.release_readback()
 
 
 @pytest.mark.parametrize("readback", ["path", "disabled"])

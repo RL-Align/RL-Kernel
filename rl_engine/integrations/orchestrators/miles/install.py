@@ -27,8 +27,9 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from rl_engine.integrations.common.state import get_active_integration
+from rl_engine.integrations.common.state import get_active_integration, integration_installation
 from rl_engine.integrations.engines.train.megatron.runtime import (
+    check_megatron_install_compatibility,
     initialize_from_environment,
     install_megatron_integration,
 )
@@ -63,25 +64,20 @@ def callback_arguments(parser: ArgumentParser) -> None:
     parser.add_argument("--rl-kernel-readback-dir", dest=CALLBACK_READBACK_FIELD, default=None)
 
 
-def _sync_installation_environment(config: MilesConfig) -> str | None:
-    """Export the plan and resolve the readback setting before installing."""
-
-    configure_integration_environment(config.plan)
-    if config.readback_disabled:
-        os.environ.pop("RL_KERNEL_READBACK_DIR", None)
-        return ""
-    if config.readback_dir is not None:
-        os.environ["RL_KERNEL_READBACK_DIR"] = config.readback_dir
-    return config.readback_dir
-
-
 @contextmanager
 def _installation_environment(config: MilesConfig) -> Iterator[str | None]:
-    """Sync the plan variables for one install and roll only those back on failure."""
+    """Validate and export the plan variables, rolling them back on failure."""
 
+    readback_dir = "" if config.readback_disabled else config.readback_dir
+    check_megatron_install_compatibility(config.plan, readback_dir, export_readback=True)
     before = {name: os.environ.get(name) for name in _INSTALLATION_ENVIRONMENT_KEYS}
     try:
-        yield _sync_installation_environment(config)
+        configure_integration_environment(config.plan)
+        if config.readback_disabled:
+            os.environ.pop("RL_KERNEL_READBACK_DIR", None)
+        elif readback_dir is not None:
+            os.environ["RL_KERNEL_READBACK_DIR"] = readback_dir
+        yield readback_dir
     except BaseException:
         for name, value in before.items():
             if value is None:
@@ -110,13 +106,16 @@ def _log_installation(config: MilesConfig, readback_dir: str | None) -> None:
 def custom_megatron_init(args: Any = None) -> Any:
     """Install in this Megatron worker when the callback config or environment enables it."""
 
-    config = MilesConfig.resolve(args)
-    if not config.enabled:
-        _ensure_no_active_megatron_integration()
-        logger.info("miles integration disabled; Megatron worker stays native")
-        return None
-    with _installation_environment(config) as readback_dir:
-        integration = initialize_from_environment(args, plan=config.plan, readback_dir=readback_dir)
+    with integration_installation():
+        config = MilesConfig.resolve(args)
+        if not config.enabled:
+            _ensure_no_active_megatron_integration()
+            logger.info("miles integration disabled; Megatron worker stays native")
+            return None
+        with _installation_environment(config) as readback_dir:
+            integration = initialize_from_environment(
+                args, plan=config.plan, readback_dir=readback_dir
+            )
     _log_installation(config, readback_dir)
     return integration
 
@@ -132,16 +131,17 @@ def install_from_config(
 ) -> Any:
     """Install the Megatron routes described by ``config`` in this process."""
 
-    if not config.enabled:
-        _ensure_no_active_megatron_integration()
-        return None
-    with _installation_environment(config) as readback_dir:
-        integration = install_megatron_integration(
-            config.plan,
-            attention_classes=attention_classes,
-            ffn_classes=ffn_classes,
-            readback_dir=readback_dir,
-        )
+    with integration_installation():
+        if not config.enabled:
+            _ensure_no_active_megatron_integration()
+            return None
+        with _installation_environment(config) as readback_dir:
+            integration = install_megatron_integration(
+                config.plan,
+                attention_classes=attention_classes,
+                ffn_classes=ffn_classes,
+                readback_dir=readback_dir,
+            )
     _log_installation(config, readback_dir)
     return integration
 

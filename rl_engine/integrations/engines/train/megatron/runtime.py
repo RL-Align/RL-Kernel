@@ -19,7 +19,11 @@ import torch
 from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
-from rl_engine.integrations.common.state import get_active_integration, set_active_integration
+from rl_engine.integrations.common.state import (
+    get_active_integration,
+    integration_installation,
+    set_active_integration,
+)
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
     _MEGATRON_TP_OUTPUT_PROJECTION_COLLECTIVE_ATTR,
@@ -1243,18 +1247,43 @@ def install_megatron_integration(
     readback hook is released, so the classes stay native for a retry.
     """
 
+    with integration_installation():
+        existing = check_megatron_install_compatibility(plan, readback_dir)
+        if existing is not None:
+            return existing
+        return _install_megatron_integration(plan, attention_classes, ffn_classes, readback_dir)
+
+
+def check_megatron_install_compatibility(
+    plan: IntegrationPlan, readback_dir: str | None, *, export_readback: bool = False
+) -> MegatronIntegration | None:
     existing = get_active_integration("megatron")
     if existing is not None:
         if not isinstance(existing, MegatronIntegration):
             raise RuntimeError("active Megatron integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("Megatron integration is already installed with another plan")
-        if not existing.matches_readback(readback_dir):
+        matches_readback = existing.matches_readback(readback_dir)
+        if (
+            export_readback
+            and readback_dir
+            and not os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
+            and existing.matches_readback(None)
+        ):
+            matches_readback = True
+        if not matches_readback:
             raise RuntimeError(
                 "Megatron integration is already installed with another readback directory"
             )
-        return existing
+    return existing
 
+
+def _install_megatron_integration(
+    plan: IntegrationPlan,
+    attention_classes: Iterable[type[Any]] | None,
+    ffn_classes: Iterable[type[Any]] | None,
+    readback_dir: str | None,
+) -> MegatronIntegration:
     resolved_attention = _unique_classes(
         _discover_attention_classes() if attention_classes is None else attention_classes
     )

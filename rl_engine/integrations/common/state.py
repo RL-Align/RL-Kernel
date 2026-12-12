@@ -11,7 +11,9 @@ the Attention and FFN hooks.
 
 from __future__ import annotations
 
-from threading import Lock
+from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import RLock
 from typing import Literal
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
@@ -19,7 +21,13 @@ from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 FrameworkName = Literal["megatron", "vllm"]
 
 _ACTIVE: dict[FrameworkName, FrameworkOperatorIntegration] = {}
-_LOCK = Lock()
+_LOCK = RLock()
+
+
+@contextmanager
+def integration_installation() -> Iterator[None]:
+    with _LOCK:
+        yield
 
 
 def set_active_integration(
