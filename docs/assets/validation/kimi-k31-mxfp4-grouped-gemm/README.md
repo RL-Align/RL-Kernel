@@ -11,12 +11,12 @@ decodes within eight-row uniform groups. Each output follows one ascending
 K or N reduction. The [operator guide](../../../operators/mxfp4-grouped-expert-gemm.md)
 describes the rounding rules and operator API.
 
-Slurm step `19862270.25` passed 424 tests in `tests/ops/moe`, including all
-68 item 22 cases. Two item 10 cases needed the complete second shard.
+Slurm step `19862270.28` passed 448 tests in `tests/ops/moe`, including all
+92 item 22 cases. Two item 10 cases needed the complete second shard.
 Two optional comparisons needed `torchao` and `triton_kernels`. These four
 cases were skipped. An existing item 21 test triggered a cuBLAS context
 initialization warning. The item 22 file alone passed its 18 CPU cases on a
-host without CUDA devices. The other 50 require SM90.
+host without CUDA devices. The other 74 require SM90.
 
 The MoE suite exercises full-width synthetic banks, isolated FP32 and FP64
 audits, keyed adapter gradients, duplicate keys, reused key storage,
@@ -33,23 +33,39 @@ and both placements it found zero differing bit patterns in the returned
 rows, combined outputs, returned-row gradients, owner input gradients,
 latent gradients, route gradients and all four shared adapter gradients.
 
-For three rows on expert 0 with two shared rank-3 adapters (scale 1.1),
+### Precision across the owner MLP
+
+Each profile and placement ran with no adapters, shared adapters or
+per-expert adapters. Each adapter layout covered FC1 alone, FC2 alone and
+both together, with rank 3, nonzero B and scale 1.1. Each case used three
+rows. Per-expert cases used local experts 0 and 27. Across all 28 cases
 the staged FP32 reference matched all observed BF16 outputs and gradients
 and the owner FP32 routing derivative bitwise. Isolated FP32 and FP64
 checks used the rounded inputs of each stage. No element exceeded its
-threshold. A second diagnostic omits intermediate BF16 rounding, including
-the adapter rank activation. FC1 was the first observed projection to
-differ in all four cases. Maximum absolute differences against the FP64
-chain are below. The owner output and input gradient each have 10,752
-elements. FC1 has 18,432 elements. These comparisons measure accumulated
-rounding effects across a different computation.
+threshold.
 
-| Profile | Placement | FC1 | Owner output | Input gradient |
-| --- | --- | ---: | ---: | ---: |
-| W4A16 | combine | 0.00252256 | 0.00091643 | 0.00138409 |
-| W4A16 | situ_glu | 0.00252256 | 0.00066656 | 0.00120586 |
-| W4A8 | combine | 0.00235880 | 0.00144690 | 0.00125404 |
-| W4A8 | situ_glu | 0.00235880 | 0.00062283 | 0.00095046 |
+The diagnostic below omits intermediate BF16 rounding, including the
+adapter rank activation. FC1 was the first observed projection to differ
+in every case. The table reports maximum absolute differences and total
+elements per reference precision. These values include rounding effects
+from preceding stages. The isolated operation bounds apply only when the
+stage inputs are identical. Only weighted SiTU computes an owner `dp`.
+
+| Tensor | Cases | Elements | FP32 max | FP64 max |
+| --- | ---: | ---: | ---: | ---: |
+| z1 | 28 | 516,096 | 0.00507462 | 0.00507452 |
+| h | 28 | 258,048 | 0.00452328 | 0.00452308 |
+| y | 28 | 301,056 | 0.00144696 | 0.00144690 |
+| dh | 28 | 258,048 | 0.00385523 | 0.00385594 |
+| dz1 | 28 | 516,096 | 0.00194818 | 0.00194839 |
+| dx | 28 | 301,056 | 0.00138435 | 0.00138409 |
+| dp | 14 | 42 | 0.00188786 | 0.00188707 |
+| da13 | 16 | 2,494,464 | 0.00128217 | 0.00128274 |
+| db13 | 16 | 4,276,224 | 0.00399154 | 0.00399184 |
+| da2 | 16 | 2,138,112 | 0.00625354 | 0.00625346 |
+| db2 | 16 | 2,494,464 | 0.00162289 | 0.00162274 |
+
+### Independent activation comparison
 
 The independently built item 23 CUDA operator from #931 (`0f13377d`) gave
 zero differing bytes for activation outputs and input gradients, with and
@@ -140,7 +156,7 @@ export RL_KERNEL_REQUIRE_EXT=1 KERNEL_ALIGN_FORCE_SM90=1 KERNEL_ALIGN_DET_GEMM_S
 TORCH_CUDA_ARCH_LIST=9.0a python setup.py build_ext --inplace
 out=artifacts/kimi-k31-mxfp4-grouped-gemm
 mkdir -p "$out"
-python -m pytest -q -ra -o junit_family=legacy --junitxml="$out/final.xml" tests/ops/moe
+python -m pytest -q -ra -o junit_family=legacy --junitxml="$out/matrix.xml" tests/ops/moe
 python benchmarks/benchmark_kimi_k31_mxfp4_grouped_gemm.py \
     --tokens 1 8 64 512 2048 4096 --samples 5 --warmups 2 --json "$out/tiled.json"
 python benchmarks/validate_kimi_k31_mxfp4_grouped_gemm.py \

@@ -578,18 +578,38 @@ def test_dynamic_rejections_and_native_checks(banks):
 @HOPPER
 @pytest.mark.parametrize("profile", [W4A16, W4A8])
 @pytest.mark.parametrize("early", [False, True])
-def test_staged_chain_and_wide_audit(banks, profile, early, record_property):
+@pytest.mark.parametrize(
+    "scope,layers",
+    [
+        ("none", ()),
+        ("shared", (1,)),
+        ("shared", (2,)),
+        ("shared", (1, 2)),
+        ("per_expert", (1,)),
+        ("per_expert", (2,)),
+        ("per_expert", (1, 2)),
+    ],
+    ids=["base", "shared13", "shared2", "shared", "local13", "local2", "local"],
+)
+def test_staged_chain_and_wide_audit(banks, profile, early, scope, layers, record_property):
     c = replace(CFG, profile=profile, route_weight_placement="situ_glu" if early else "combine")
-    ids = torch.zeros(3, dtype=torch.int32, device="cuda")
+    shared = scope == "shared"
+    ids = torch.tensor([0, 0, 27 if scope == "per_expert" else 0], dtype=torch.int32, device="cuda")
     keys = torch.tensor([16, 2**63 - 1, 1], device="cuda")
-    a, b = adapter("w13"), adapter("w2")
+    a = adapter("w13", shared) if 1 in layers else None
+    b = adapter("w2", shared) if 2 in layers else None
     x = rand(3, 3584, grad=True)
     g = rand(3, 3584)
     p = torch.rand(3, device="cuda", requires_grad=True) if early else None
     y = mlp(x, *banks, offset(ids), contract=c, p_s=p, global_slot_keys=keys, lora13=a, lora2=b)
-    params = (x, a.a, a.b, b.a, b.b) if p is None else (x, a.a, a.b, b.a, b.b, p)
-    names = ["dx", "da13", "db13", "da2", "db2"] + ([] if p is None else ["dp"])
-    actual = dict(zip(names, torch.autograd.grad(y, params, g), strict=True))
+    leaves = {"dx": x}
+    for suffix, spec in (("13", a), ("2", b)):
+        if spec is not None:
+            leaves["da" + suffix] = spec.a
+            leaves["db" + suffix] = spec.b
+    if p is not None:
+        leaves["dp"] = p
+    actual = dict(zip(leaves, torch.autograd.grad(y, tuple(leaves.values()), g), strict=True))
     actual["y"] = y
     with torch.no_grad():
         z = project(x, banks[0], offset(ids), contract=c, lora=a)
@@ -625,11 +645,11 @@ def test_staged_chain_and_wide_audit(banks, profile, early, record_property):
         accurate(y, second["y"], gradient=False)
         # Hold the actual rounded stage inputs fixed for both precision audits.
         down = ref.projection_vjp(
-            g, h, banks[1], ids, lora=b, u=second["u"], keys=keys, dtype=precision
+            g, h, banks[1], ids, lora=b, u=second.get("u"), keys=keys, dtype=precision
         )
         act = ref.situ(z, p, dh, dtype=precision)
         up = ref.projection_vjp(
-            dz, x, banks[0], ids, lora=a, u=first["u"], keys=keys, dtype=precision
+            dz, x, banks[0], ids, lora=a, u=first.get("u"), keys=keys, dtype=precision
         )
         accurate(dh, down["dx"])
         accurate(dz, act["dz1"], element=True)
@@ -638,7 +658,8 @@ def test_staged_chain_and_wide_audit(banks, profile, early, record_property):
             accurate(owner_dp, act["dp"])
         for name, part in (("13", up), ("2", down)):
             for side in ("da", "db"):
-                accurate(actual[side + name], part[side])
+                if side in part:
+                    accurate(actual[side + name], part[side])
         # The wide chain uses the same input bytes but omits intermediate casts.
         wide = ref.mlp(
             x,
