@@ -23,11 +23,16 @@ remain separate follow-up work. No VeOmni/vLLM runtime was installed or executed
 
 ## Interface to QW4-10
 
-The reference accepts `indices[T, N]`, int32 or int64, containing global table row IDs
-with head offsets **already included**. The head dimension is concatenated in the
-supplied order. It does not hash tokens, add offsets, reset hash history, or interpret
-image spans. This is a proposed consumer boundary derived from upstream; it has not
-yet been agreed with the QW4-10 owner.
+[QW4-10 #1038](https://github.com/RL-Align/RL-Kernel/pull/1038) and
+[the confirmed handoff](https://github.com/RL-Align/RL-Kernel/issues/923#issuecomment-7516528513)
+specify contiguous int64 `[T,16]` global IDs in `[0,160003086)`. Use bigram heads
+0-7 then trigram heads 0-7 directly, without adding offsets or reordering.
+Each of 128 logical shard spans is 1250028 rows.
+
+The producer keeps two raw prefix tokens per request, oldest first. Missing history
+uses EOS 248044 and a historical EOS cuts off earlier tokens. Image/video placeholders
+participate in history. Retained padding has valid IDs. Apply any activation mask
+after lookup. The nine-row convolution history is separate from the hash prefix.
 
 For the released shape in the RFC: `N=16` (two n-gram sizes times eight heads), table
 head width 128, total lookup width 2048, four residual streams, and hidden width 2048.
@@ -52,9 +57,17 @@ activations, and supplied history remain differentiable. Masked rows still advan
 history and can receive a contribution from older unmasked history. A packed boundary
 resets history; a mask alone does not.
 
-Before integrating QW4-10, agree on global-vs-local IDs, head order, dtype, and invalid
-position representation. Checkpoint shards/PLE-parallel ownership belong in a lookup
-adapter; the core gate/conv reference should not need to know the hash algorithm.
+In a disposable checkout of this PR, overlay the pinned producer for joint tests.
+
+```bash
+git fetch https://github.com/RL-Align/RL-Kernel.git refs/pull/1038/head
+git restore --source=27eb25c1f3268a93dcc04408565d773debd5ec4c --worktree rl_engine/models/qwen4/ple.py
+python -m pytest tests/ops/engram/test_qwen4_ple_handoff.py -q -rs
+QW4_10_HANDOFF=1 bash scripts/validate_qwen4_ple_cuda.sh
+```
+
+Tests skip when the producer is absent. GPU qualification requires zero skips.
+The reduced table uses smaller primes. Released bounds are checked separately.
 
 ## Checkpoint-shard lookup adapter
 
@@ -172,18 +185,6 @@ by their bytes. Full PLE outputs, history and trainable gradients are also check
 exactly against the contiguous-table reference on CPU.
 Full-chain chunk comparisons use tolerance because eager GEMM dispatch is not a
 batch-invariant kernel contract; the isolated temporal convolution is checked exactly.
-
-## Next milestones
-
-1. Agree the input boundary with QW4-10 and pin real checkpoint tensor layouts.
-2. Connect the implemented checkpoint-shard adapter to real checkpoint metadata
-   and tensors, then validate host/device and PLE-parallel placement. Synthetic
-   shard tests do not implement distributed ownership or prove checkpoint loading.
-3. Implement/adapt CUDA operators with declared reduction/cast/FMA rules and backward.
-4. Rent one suitable NVIDIA GPU for operator parity, sanitizer checks, and benchmarks;
-   record hardware and package/compiler versions. No GPU is needed for this milestone.
-5. Integrate QW4-10 hashes and validate real packed/image-span inputs and model/runtime
-   parity. CPU fixtures do not complete QW4-11 or prove full-checkpoint correctness.
 
 ## First CUDA component: device-resident lookup
 
@@ -455,8 +456,8 @@ and tests are unchanged. Earlier gate-only and lookup-only archives are retained
 ### Remaining integration gates
 
 The local CUDA operator is implemented and A40-tested. QW4-11 should not be marked
-closed solely from this evidence: the proposed hash-consumer interface still
-needs QW4-10 integration, the named VJP profile needs maintainer review, and
+closed solely from this evidence: the confirmed hash interface still
+needs joint GPU qualification, the named VJP profile needs maintainer review, and
 VeOmni/vLLM registration plus actual distributed PLE transport/provenance remain
 with the corresponding integration/WS2 work. Hopper/Blackwell qualification,
 real-checkpoint payload tests and production performance are not covered by the

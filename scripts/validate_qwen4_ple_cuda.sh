@@ -15,6 +15,10 @@ tests=(
   tests/ops/engram/test_qwen4_ple_conv.py
   tests/ops/engram/test_qwen4_ple_pipeline_cuda.py
 )
+if [[ "${QW4_10_HANDOFF:-0}" == 1 ]]; then
+  "$PYTHON" -c 'import torch, rl_engine.models.qwen4.ple; assert torch.cuda.is_available() and not torch.version.hip'
+  tests+=(tests/ops/engram/test_qwen4_ple_handoff.py)
+fi
 "$PYTHON" -m pytest "${tests[@]}" -q 2>&1 | tee "$EVIDENCE/tests.txt"
 compute-sanitizer --tool memcheck --error-exitcode 99 \
   "$PYTHON" -m pytest "${tests[@]:1}" -q 2>&1 | tee "$EVIDENCE/memcheck.txt"
