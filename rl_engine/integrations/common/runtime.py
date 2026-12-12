@@ -17,6 +17,7 @@ from typing import Any
 
 import torch
 
+from rl_engine.integrations.common.layout import recorded_layout
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 
@@ -234,6 +235,10 @@ class FrameworkOperatorIntegration:
                 "framework": self.framework,
                 "target": self.target,
                 "plan": self.plan.to_dict(),
+                # Which tree this process actually reduces with. Two sides of one
+                # strict run must record the same value; a side that records
+                # nothing cannot be shown to share a tree with its counterpart.
+                "canonical_layout": recorded_layout(),
                 "installed_hooks": dict(self._installed_hooks),
                 "fallbacks": list(self._fallbacks),
                 "profile_calls": dict(self._profile_counts),
@@ -243,42 +248,20 @@ class FrameworkOperatorIntegration:
             }
 
     def assert_strict_ready(self) -> None:
-        """Fail unless every selected RL-Kernel route was installed and executed."""
+        """Fail unless every selected RL-Kernel route was installed and executed.
 
-        payload = self.readback()
-        missing_hooks: list[str] = []
-        missing_calls: list[str] = []
-        wrong_backends: list[str] = []
-        for module in self.plan.cases:
-            selected = self.plan.implementation_for(module, self.target)
-            if selected is not Implementation.RL_KERNEL:
-                continue
-            if module not in payload["installed_hooks"]:
-                missing_hooks.append(module)
-            operator = payload["operators"].get(module)
-            if operator is None or int(operator["call_count"]) <= 0:
-                missing_calls.append(module)
-            elif not str(operator["backend_id"]).startswith(
-                ("rlkernel.", "pytorch-vocab-parallel-logp")
-            ):
-                wrong_backends.append(f"{module}={operator['backend_id']}")
-            elif _contains_triton(operator):
-                wrong_backends.append(f"{module}=triton")
-            elif _runtime_platform(operator.get("provenance")) not in {"cuda", "rocm"}:
-                wrong_backends.append(f"{module}=non-cuda/rocm")
-        failures: list[str] = []
-        if missing_hooks:
-            failures.append("missing hooks: " + ", ".join(missing_hooks))
-        if missing_calls:
-            failures.append("zero calls: " + ", ".join(missing_calls))
-        if wrong_backends:
-            failures.append("unexpected backends: " + ", ".join(wrong_backends))
-        if payload["fallbacks"]:
-            failures.append(f"fallbacks: {payload['fallbacks']}")
-        if failures:
+        The rules live in :mod:`rl_engine.integrations.common.readiness` so the
+        same verdict can be applied to a persisted readback after the process is
+        gone; the import is local to keep this module free of a cycle.
+        """
+
+        from rl_engine.integrations.common.readiness import strict_readiness_issues
+
+        issues = strict_readiness_issues(self.readback())
+        if issues:
             raise RuntimeError(
                 f"{self.framework} {self.target} integration is not strict-ready: "
-                + "; ".join(failures)
+                + "; ".join(issues)
             )
 
     def _persist_readback(self) -> None:

@@ -84,7 +84,7 @@ def _fused_rms_norm_input(
         raise RuntimeError(f"strict {name} RMSNorm must be bias-free")
     if bool(getattr(projection, "zero_centered_gamma", False)):
         raise RuntimeError(f"strict {name} does not support zero-centered gamma")
-    eps = float(getattr(projection, "eps"))
+    eps = float(projection.eps)
     from rl_engine.distributed.algorithms.canonical_cp import rms_norm
 
     return rms_norm(hidden_states, weight, eps)
@@ -642,7 +642,10 @@ class MegatronLogpOperator:
                 "triton_used": torch.version.hip is not None,
                 "provider": dict(getattr(result, "provenance", {})),
                 "linear_logp": dict(self._linear_logp.provenance),
-                "logits_materialized": False,
+                "logits_materialized": bool(
+                    getattr(context, "reuse_local_logits", False)
+                    and isinstance(logits, torch.Tensor)
+                ),
             }
             return result
         if strict:
