@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib.metadata import entry_points, version
@@ -135,7 +136,38 @@ def _generate(engine, names, tokens, *, salt=None, count=3):
 def _trace(engine, name):
     rid = "dump-" + name
     _generate(engine, rid, [1990, 1991], count=1)
-    return json.loads((engine[1] / f"{PREFIX}{rid}.json").read_text())
+    trace = json.loads((engine[1] / f"{PREFIX}{rid}.json").read_text())
+    by_tick = defaultdict(list)
+    for record in _events(trace, "processed"):
+        by_tick[record["forward_iter"]].append(record)
+
+    for frame in trace["frames"]:
+        tick = frame["tick"]
+        delivered = frame["delivered"]
+        assert [layer for layer, *_ in delivered] == frame["layers"], tick
+        for layer, conv_ok, ssm_ok, slots, offsets in delivered:
+            where = f"forward {tick} layer {layer}"
+            assert conv_ok, f"{where} conv_states"
+            assert ssm_ok, f"{where} ssm_states"
+            assert slots == frame["slots"], f"{where} cache_indices"
+            assert offsets == frame["offsets"], f"{where} query_start_loc"
+
+        records = by_tick.pop(tick, [])
+        rows = [(r["batch_row"], r["request_id"]) for r in records]
+        assert rows == list(enumerate(frame["rids"])), f"forward {tick} completion rows"
+        for record, length in zip(records, frame["seq_lens"], strict=True):
+            where = f"forward {tick} row {record['batch_row']} {record['request_id']}"
+            cancelled = frame["delay"] in ("cancel", "overshoot")
+            retracted = frame["delay"] in ("cold", "warm") and record["request_id"].endswith(
+                "-victim"
+            )
+            if cancelled or retracted:
+                assert record["processed_length"] is None, where
+            else:
+                assert record["status"] in ("completed", "finished"), where
+                assert record["processed_length"] == length, f"{where} processed_length"
+    assert not by_tick, f"unexpected forward_iter values: {list(by_tick)}"
+    return trace
 
 
 def _frames(trace, rid):
@@ -186,21 +218,21 @@ def _wait_for_signal(path, request, timeout):
 
 def test_overlap_cancel_finishes_old_write_before_reset_and_slot_reuse(tmp_path):
     ready = tmp_path / "cancel-ready"
-    with _server(tmp_path, radix=False) as engine:
+    # Close the server before joining any HTTP requests still blocked on a failed test.
+    with ThreadPoolExecutor(max_workers=2) as executor, _server(tmp_path, radix=False) as engine:
         reference = _generate(engine, "cancel-reference", PEER)
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            old = executor.submit(_generate, engine, "cancel-old", PROMPT, count=64)
-            try:
-                _wait_for_signal(ready, old, timeout=45)
-                _request(engine[0], "/abort_request", {"rid": PREFIX + "cancel-old"}, timeout=3)
-                replacement = executor.submit(_generate, engine, "cancel-new", PEER)
-                _wait_for_signal(tmp_path / "cancel-replacement-dispatched", replacement, timeout=5)
-            finally:
-                (tmp_path / "cancel-continue").touch()
-            assert old.result()["meta_info"]["finish_reason"]["type"] == "abort"
-            new_output = replacement.result()
-            assert new_output["output_ids"] == reference["output_ids"]
-            assert new_output["meta_info"]["cached_tokens"] == 0
+        old = executor.submit(_generate, engine, "cancel-old", PROMPT, count=64)
+        try:
+            _wait_for_signal(ready, old, timeout=45)
+            _request(engine[0], "/abort_request", {"rid": PREFIX + "cancel-old"}, timeout=3)
+            replacement = executor.submit(_generate, engine, "cancel-new", PEER)
+            _wait_for_signal(tmp_path / "cancel-replacement-dispatched", replacement, timeout=5)
+        finally:
+            (tmp_path / "cancel-continue").touch()
+        assert old.result(timeout=45)["meta_info"]["finish_reason"]["type"] == "abort"
+        new_output = replacement.result(timeout=45)
+        assert new_output["output_ids"] == reference["output_ids"]
+        assert new_output["meta_info"]["cached_tokens"] == 0
         trace = _trace(engine, "cancel")
 
     terminal, late = [frame for frame in _frames(trace, "cancel-old") if frame["delay"] is not None]
@@ -223,10 +255,6 @@ def test_overlap_cancel_finishes_old_write_before_reset_and_slot_reuse(tmp_path)
     assert new_req["generation"] == old_req["generation"] + 1
     assert _record(trace, terminal["tick"], "cancel-old")["status"] == "discarded"
     assert _record(trace, late["tick"], "cancel-old")["status"] == "already_finished"
-    assert all(
-        _record(trace, f["tick"], "cancel-old")["processed_length"] is None
-        for f in (terminal, late)
-    )
     assert late["after"] == new[0]["clear"]["before"]
     assert all(
         late["before"][key][0]["hash"] != late["after"][key][0]["hash"] for key in ("conv", "ssm")
@@ -252,13 +280,9 @@ def test_overlap_eager_padding_keeps_state_and_completion_isolated(radix_engine)
     assert len(pad_frames) == len(ref_frames) == 3
     assert pad_frames[0]["offsets"] == [0, 8] and len(pad_frames[0]["inputs"]) == 16
     for frame in pad_frames[1:]:
-        assert frame["slots"][0] > 0 and frame["slots"][1] == 0
-        offsets = frame["offsets"]
-        assert offsets == [0, 1, 2]
-        active = [
-            slot > 0 and offsets[row + 1] > offsets[row] for row, slot in enumerate(frame["slots"])
-        ]
-        assert active == [True, False]
+        live, padding = frame["slots"]
+        assert live > 0 and padding == 0
+        assert frame["offsets"] == [0, 1, 2]
     for current, reference in zip(pad_frames, ref_frames, strict=True):
         _assert_equal_row(current, 0, reference, 0)
     assert [_record(trace, frame["tick"], "pad")["processed_length"] for frame in pad_frames] == [
@@ -266,7 +290,6 @@ def test_overlap_eager_padding_keeps_state_and_completion_isolated(radix_engine)
         9,
         10,
     ]
-    assert all(item["request_id"] is not None for item in _events(trace, "processed"))
 
 
 def test_overlap_prefix_clone_has_independent_writers(radix_engine):
@@ -280,6 +303,14 @@ def test_overlap_prefix_clone_has_independent_writers(radix_engine):
         radix_engine, ["clone-ref-a", "clone-ref-b"], tokens, salt=["reference-a", "reference-b"]
     )
     trace = _trace(radix_engine, "clone")
+    for salt in salts:
+        name = salt + "-seed"
+        chunks = _frames(trace, name)
+        expected = [(256, "completed"), (512, "finished")]
+        for frame, (length, status) in zip(chunks, expected, strict=True):
+            assert frame["phase"] == "EXTEND" and frame["rids"] == [PREFIX + name]
+            record = _record(trace, frame["tick"], name)
+            assert (record["processed_length"], record["status"]) == (length, status)
     shared = _frames(trace, "clone-a")
     isolated = _frames(trace, "clone-ref-a")
     assert all(row["meta_info"]["cached_tokens"] == 512 for row in clone + control)
@@ -340,7 +371,7 @@ def test_overlap_retraction_discards_old_result_and_replays_input(radix_engine, 
     (trigger,) = _events(trace, "retract")
     assert old["tick"] in trigger["pending"] and not release["binding"]["holds_state"]
     old_record = _record(trace, old["tick"], victim)
-    assert old_record["status"] == "retracted" and old_record["processed_length"] is None
+    assert old_record["status"] == "retracted"
     (resumed_launch,) = [
         event for event in _events(trace, "launch") if event["tick"] == resume["tick"]
     ]

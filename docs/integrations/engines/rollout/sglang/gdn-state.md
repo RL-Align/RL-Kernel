@@ -12,10 +12,12 @@ Install RL-Kernel in the SGLang environment and set
 include both `rl_kernel_gdn_state` and the consumer's plugin. The consumer can
 register this function in its own `sglang.srt.plugins` entry point.
 
-The switch controls hook installation during plugin initialization. When the
-switch is unset or has a value other than `1`, SGLang can still import the
-installed entry point. To skip loading it through SGLang's plugin discovery,
-set a `SGLANG_PLUGINS` allowlist that omits `rl_kernel_gdn_state`.
+SGLang can discover the lightweight entry point even when the adapter is
+disabled. The entry point checks the switch before importing
+`rl_engine.integrations` or installing hooks. To skip the entry point entirely,
+set a `SGLANG_PLUGINS` allowlist that omits `rl_kernel_gdn_state`. Reinstall
+editable checkouts to refresh the entry point. The old registration function
+also checks the switch, but importing it still loads the integration package.
 
 ```python
 from rl_engine.integrations.engines.rollout.sglang import set_gdn_consumers
@@ -35,9 +37,10 @@ handling and has its own batch eligibility checks.
 
 ## State borrow
 
-The layer cache hook delivers `GDNForwardState` after SGLang obtains the cache
-and before the layer's native computation. The payload contains `layer_id` and
-the native `conv_states`, `ssm_states`, `cache_indices` and `query_start_loc`
+The first matching cache lookup delivers `GDNForwardState` before the layer's
+native computation. Each supported layer forward delivers at most once, even
+if the consumer or the backend reads the cache again. The payload contains
+`layer_id` and the native `conv_states`, `ssm_states`, `cache_indices` and `query_start_loc`
 tensors. Reset and copy-on-write staged for the prefill have run before the
 layer reads the cache.
 
@@ -153,7 +156,18 @@ docker run --rm --pull=never --gpus all --shm-size=1g \
   '
 ```
 
-The test plugin uses the installed entry point and `set_gdn_consumers`. Its
-server logs and JSON traces are under the pytest base directory. Comparisons
-hold the input, token extent, positions, and execution backend fixed. The
-suite checks State and logits at byte level and compares output token IDs.
+The test plugin registers hooks and calls `set_gdn_consumers` only when the
+adapter is enabled and the test server sets `RLK_GDN_TEST_CONTROL`. Its logs
+and JSON traces are under the pytest base directory. The suite snapshots
+native slots and input offsets before the first layer callback and checks
+the order and count of layers and every delivered mapping against the native
+pool and batch metadata. It checks that each convolution and recurrent tensor
+is a view of the corresponding layer in the native pool.
+
+Before launch, the test plugin saves request IDs and CPU sequence lengths
+from the scheduler batch. The suite matches completion records by forward
+iteration, row and request ID. Accepted lengths must match the corresponding
+input lengths. Cancelled and retracted rows must have no length. Each
+shared-prefix seed reports 256 tokens with status `completed` and 512 with
+`finished`. For matched controls the suite compares state and logit byte
+hashes and output token IDs.

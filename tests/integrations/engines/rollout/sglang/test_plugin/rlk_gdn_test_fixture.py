@@ -12,9 +12,9 @@ from pathlib import Path
 
 import torch
 
-from rl_engine.integrations.engines.rollout.sglang import set_gdn_consumers
-
 PREFIX = "gdn-test-"
+# Keep the last layer in flight while the scheduler cancels or retracts a request.
+OVERLAP_DELAY_CYCLES = 1_550_000_000
 FRAMES = {}
 EVENTS = []
 DECODE_COUNTS = {}
@@ -26,6 +26,10 @@ SHARED_SOURCE = None
 
 def _control():
     return Path(os.environ["RLK_GDN_TEST_CONTROL"])
+
+
+def _is_test_request(rid):
+    return rid.startswith(PREFIX) and not rid.startswith(PREFIX + "dump-")
 
 
 def _emit(kind, **values):
@@ -91,7 +95,12 @@ def _dump(rid):
         for key, item in frame.items():
             if key in ("gate", "done", "capture_comparison", "capture_seed_slot"):
                 continue
-            if key == "before":
+            if key == "delivered":
+                item = [
+                    (layer, conv_ok, ssm_ok, slots.tolist(), offsets.tolist())
+                    for layer, conv_ok, ssm_ok, slots, offsets in item
+                ]
+            elif key == "before":
                 item = _state_rows({name: torch.stack(rows) for name, rows in item.items()})
             elif key in ("after", "source_after"):
                 item = _state_rows(item)
@@ -109,6 +118,8 @@ def _dump(rid):
     (_control() / f"{rid}.json").write_text(json.dumps({"frames": frames, "events": EVENTS}))
     FRAMES.clear()
     EVENTS.clear()
+    DECODE_COUNTS.clear()
+    RETRACTIONS.clear()
     SHARED_SOURCE = None
 
 
@@ -129,10 +140,10 @@ def _delay_kind(rids, phase):
 
 def _run_batch(native, scheduler, batch, *args, **kwargs):
     rids = [req.rid for req in batch.reqs]
-    if len(rids) == 1 and rids[0].startswith(PREFIX + "dump"):
+    if len(rids) == 1 and rids[0].startswith(PREFIX + "dump-"):
         _dump(rids[0])
         return native(scheduler, batch, *args, **kwargs)
-    if not rids or not all(rid.startswith(PREFIX) for rid in rids):
+    if not rids or not all(_is_test_request(rid) for rid in rids):
         return native(scheduler, batch, *args, **kwargs)
     assert scheduler.enable_overlap
     assert scheduler.schedule_stream.cuda_stream != scheduler.forward_stream.cuda_stream
@@ -154,12 +165,13 @@ def _run_batch(native, scheduler, batch, *args, **kwargs):
     )
     frame = {
         "rids": rids,
+        "seq_lens": batch.seq_lens_cpu.tolist(),
         "tick": tick,
         "phase": phase,
         "bindings": [_binding(req, scheduler.req_to_token_pool) for req in batch.reqs],
         "prefixes": list(batch.prefix_lens) if prefill else None,
         "delay": delay,
-        "layers": [],
+        "delivered": [],
         "capture_comparison": capture_comparison,
         "capture_seed_slot": capture_seed_slot,
     }
@@ -174,7 +186,7 @@ def _run_batch(native, scheduler, batch, *args, **kwargs):
         value = native(scheduler, batch, *args, **kwargs)
         assert batch.forward_iter == tick
         if delay == "cancel":
-            assert not frame["gate"].query()
+            assert not frame["gate"].query(), f"forward {tick} finished before cancellation"
             (_control() / "cancel-ready").write_text(str(tick))
             until = time.monotonic() + 12
             while not (_control() / "cancel-continue").exists():
@@ -216,7 +228,7 @@ def _model_forward(native, runner, batch, *args, **kwargs):
     frame["pool"] = pool
     value = native(runner, batch, *args, **kwargs)
     assert not value.can_run_graph
-    assert frame["layers"] == list(pool.mamba_layer_ids)
+    frame["layers"] = list(pool.mamba_layer_ids)
     if frame["capture_seed_slot"]:
         # The native forward has already resolved the seed's physical checkpoint slot.
         frame["checkpoint_slots"] = _copy_to_host(batch.mamba_track_indices)
@@ -237,10 +249,22 @@ def _model_forward(native, runner, batch, *args, **kwargs):
     return value
 
 
-def _delay_last_layer(backend, layer, forward_batch, *args, **kwargs):
+def _before_gdn_layer(backend, layer, forward_batch, *args, **kwargs):
     frame = FORWARD.get()
-    if frame is not None and frame["delay"] and layer.layer_id == frame["pool"].mamba_layer_ids[-1]:
-        torch.cuda._sleep(1_550_000_000)
+    if frame is None:
+        return
+    if "slots" not in frame:
+        # Snapshot the native batch once, before the adapter delivers any layer.
+        metadata = backend.forward_metadata
+        frame["slots"] = _copy_to_host(metadata.mamba_cache_indices)
+        frame["offsets"] = _copy_to_host(metadata.query_start_loc)
+        if frame["capture_comparison"] or frame["delay"] == "overshoot":
+            # Exclude padding and the padding control's peer from full state snapshots.
+            rids = frame["rids"]
+            rows = 1 if rids[0] == PREFIX + "pad-ref-a" else len(rids)
+            frame["state_indices"] = metadata.mamba_cache_indices[:rows].clone()
+    if frame["delay"] and layer.layer_id == frame["pool"].mamba_layer_ids[-1]:
+        torch.cuda._sleep(OVERLAP_DELAY_CYCLES)
         frame["gate"] = torch.cuda.Event()
         frame["gate"].record()
 
@@ -249,27 +273,25 @@ def _on_state(state):
     frame = FORWARD.get()
     if frame is None:
         return
-    frame["layers"].append(state.layer_id)
-    if len(frame["layers"]) == 1:
-        capture_comparison = frame["capture_comparison"]
-        capture_states = capture_comparison or frame["delay"] == "overshoot"
-        if capture_states or "copy" in frame:
-            frame["slots"] = _copy_to_host(state.cache_indices)
-        if capture_comparison:
-            frame["offsets"] = _copy_to_host(state.query_start_loc)
-        if capture_states:
-            # Keep the compared rows, excluding padding and the padding control's peer.
-            rids = frame["rids"]
-            rows = 1 if rids[0] == PREFIX + "pad-ref-a" else len(rids)
-            frame["state_indices"] = state.cache_indices[:rows].clone()
+    pool = frame["pool"]
+    idx = pool.mamba_layer_ids.index(state.layer_id)
+    frame["delivered"].append(
+        (
+            state.layer_id,
+            state.conv_states.is_set_to(pool.mamba_cache.conv[0][idx]),
+            state.ssm_states.is_set_to(pool.mamba_cache.temporal[idx]),
+            _copy_to_host(state.cache_indices),
+            _copy_to_host(state.query_start_loc),
+        )
+    )
     if "before" in frame:
-        indices = frame["state_indices"]
+        indices = state.cache_indices[: len(frame["rids"])]
         for name, tensor in (("conv", state.conv_states), ("ssm", state.ssm_states)):
             frame["before"][name].append(_copy_to_host(tensor.index_select(0, indices)))
 
 
 def _on_length(record):
-    if record.request_id is None or record.request_id.startswith(PREFIX):
+    if record.request_id is None or _is_test_request(record.request_id):
         _emit("processed", **record._asdict())
 
 
@@ -302,7 +324,7 @@ def _abort(native, scheduler, message):
 
 def _release(native, pool, req, *args, **kwargs):
     value = native(pool, req, *args, **kwargs)
-    if (scheduler := SCHEDULER.get()) is not None and req.rid.startswith(PREFIX):
+    if (scheduler := SCHEDULER.get()) is not None and _is_test_request(req.rid):
         _emit("release", binding=_binding(req, pool), pending=_pending(scheduler))
     return value
 
@@ -311,7 +333,7 @@ def _allocate(native, pool, reqs, *args, **kwargs):
     value = native(pool, reqs, *args, **kwargs)
     if value is not None and (scheduler := SCHEDULER.get()) is not None:
         for req in reqs:
-            if req.rid.startswith(PREFIX):
+            if _is_test_request(req.rid):
                 _emit("bind", binding=_binding(req, pool), pending=_pending(scheduler))
     return value
 
@@ -378,7 +400,15 @@ def _copy_mamba_state(native, req_pool, src, dst, *args, **kwargs):
 
 
 def register():
+    if (
+        not os.getenv("RLK_GDN_TEST_CONTROL")
+        or os.getenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER") != "1"
+    ):
+        return
+
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    from rl_engine.integrations.engines.rollout.sglang import set_gdn_consumers
 
     set_gdn_consumers(on_state=_on_state, on_processed_length=_on_length)
     sch = "sglang.srt.managers.scheduler.Scheduler."
@@ -399,7 +429,8 @@ def register():
         (pool + "MambaPool.clear_slots", _clear_slots),
     ):
         HookRegistry.register(target, hook, HookType.AROUND)
-    HookRegistry.register(gdn + "forward_decode", _delay_last_layer, HookType.BEFORE)
+    HookRegistry.register(gdn + "forward_decode", _before_gdn_layer, HookType.BEFORE)
+    HookRegistry.register(gdn + "forward_extend", _before_gdn_layer, HookType.BEFORE)
     HookRegistry.register(
         "sglang.srt.managers.tokenizer_manager.TokenizerManager._dispatch_to_scheduler",
         _replacement_dispatched,

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import subprocess
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.integrations.engines.rollout.sglang import gdn_state, set_gdn_consumers
+from rl_engine.entrypoints.sglang import register_gdn_state_plugin
+from rl_engine.integrations.engines.rollout.sglang import (
+    gdn_state,
+    processed_length,
+    set_gdn_consumers,
+)
+from tests.integrations.engines.rollout.sglang.test_plugin import rlk_gdn_test_fixture
 
 pytestmark = pytest.mark.unit
 
@@ -78,6 +85,22 @@ def _state_rows(state):
     ]
 
 
+def test_disabled_entry_point_skips_integration_imports(monkeypatch):
+    monkeypatch.delenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", raising=False)
+    # This test module has already imported the integrations during collection.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "from rl_engine.entrypoints.sglang import register_gdn_state_plugin\n"
+            "register_gdn_state_plugin()\n"
+            "assert 'rl_engine.integrations' not in sys.modules",
+        ],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize("enabled", [False, True], ids=["default-disabled", "enabled"])
 def test_register_state_adapter_installs_native_hooks(monkeypatch, enabled):
     hooks = defaultdict(list)
@@ -108,9 +131,10 @@ def test_register_state_adapter_installs_native_hooks(monkeypatch, enabled):
     else:
         monkeypatch.delenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", raising=False)
 
-    gdn_state.register_state_adapter()
+    register_gdn_state_plugin()
 
     if not enabled:
+        gdn_state.register_state_adapter()  # Legacy plugin entry point.
         assert not hooks
         return
 
@@ -121,6 +145,19 @@ def test_register_state_adapter_installs_native_hooks(monkeypatch, enabled):
         "sglang.srt.mem_cache.memory_pool.HybridReqToTokenPool.mamba2_layer_cache": ["after"],
         "sglang.srt.managers.scheduler.Scheduler.process_batch_result": ["around"],
     }
+
+
+@pytest.mark.parametrize("enabled,control", [("1", ""), ("0", "test-dir")])
+def test_inactive_fixture_preserves_application_consumers(monkeypatch, enabled, control):
+    monkeypatch.setenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", enabled)
+    monkeypatch.setenv("RLK_GDN_TEST_CONTROL", control)
+    consumer = [].append
+    set_gdn_consumers(on_state=consumer, on_processed_length=consumer)
+
+    rlk_gdn_test_fixture.register()
+
+    assert gdn_state._state_consumer is consumer
+    assert processed_length._processed_length_consumer is consumer
 
 
 def test_decode_borrows_native_tensors_and_keeps_output():
@@ -140,6 +177,30 @@ def test_decode_borrows_native_tensors_and_keeps_output():
     output = torch.zeros(1)
     assert _forward(backend, output=output) is output
     assert pool.lookups == 1
+    assert seen == [(2, 0, 1, 2, 12)]
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_matching_cache_reentry_and_reread_do_not_redeliver_state(raises):
+    pool = _Pool()
+    seen = []
+
+    def consume(state):
+        seen.extend(_state_rows(state))
+        if len(seen) == 1:
+            pool.mamba2_layer_cache(state.layer_id)
+        if raises:
+            raise ValueError("consumer failed")
+
+    def native(backend, layer, batch, output):
+        _compute(backend, layer, batch)
+        pool.cache.temporal[2] += 100
+        return _compute(backend, layer, batch, output)
+
+    set_gdn_consumers(on_state=consume)
+    marker = object()
+    assert _forward(_backend(pool, [2], [0, 1]), native, output=marker) is marker
+    assert pool.lookups == 3
     assert seen == [(2, 0, 1, 2, 12)]
 
 
@@ -226,7 +287,8 @@ def test_unset_state_consumer_leaves_native_forward_without_state_metadata():
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_forward_releases_context_on_exit(raises):
+@pytest.mark.parametrize("lookup", [False, True])
+def test_forward_releases_context_on_exit(raises, lookup):
     pool = _Pool()
     backend = _backend(pool, [2], [0, 1])
     rows = []
@@ -235,7 +297,8 @@ def test_forward_releases_context_on_exit(raises):
 
     def native(backend, layer, batch, output):
         contexts.append(copy_context())
-        _compute(backend, layer, batch, output)
+        if lookup:
+            _compute(backend, layer, batch, output)
         if raises:
             raise RuntimeError("native forward failed")
 
@@ -247,7 +310,7 @@ def test_forward_releases_context_on_exit(raises):
 
     pool.mamba2_layer_cache(_LAYER.layer_id)
     contexts[0].run(pool.mamba2_layer_cache, _LAYER.layer_id)
-    assert rows == [(2, 0, 1, 2, 12)]
+    assert rows == ([(2, 0, 1, 2, 12)] if lookup else [])
     _forward(_backend(pool, [7], [0, 1]))
     assert rows[-1] == (7, 0, 1, 7, 17)
 
