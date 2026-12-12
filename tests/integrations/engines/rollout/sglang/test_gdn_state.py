@@ -44,6 +44,7 @@ def _backend(pool, slots, offsets):
         forward_metadata=SimpleNamespace(
             mamba_cache_indices=torch.tensor(slots, dtype=torch.int32),
             query_start_loc=torch.tensor(offsets, dtype=torch.int32),
+            replayssm_write_pos=None,
         ),
     )
 
@@ -77,7 +78,8 @@ def _state_rows(state):
     ]
 
 
-def test_register_state_adapter_installs_native_hooks(monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True], ids=["default-disabled", "enabled"])
+def test_register_state_adapter_installs_native_hooks(monkeypatch, enabled):
     hooks = defaultdict(list)
 
     def register(target, hook, hook_type):
@@ -101,9 +103,16 @@ def test_register_state_adapter_installs_native_hooks(monkeypatch):
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, f"sglang.srt.{name}", module)
-    monkeypatch.setenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", "1")
+    if enabled:
+        monkeypatch.setenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", "1")
+    else:
+        monkeypatch.delenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", raising=False)
 
     gdn_state.register_state_adapter()
+
+    if not enabled:
+        assert not hooks
+        return
 
     backend = "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend"
     assert hooks == {
@@ -166,6 +175,19 @@ def test_decode_follows_the_new_batch_order():
         [(2, 0, 1, 2, 12), (7, 1, 2, 7, 17)],
         [(7, 0, 1, 7, 17), (2, 1, 2, 2, 12)],
     ]
+
+
+def test_replayssm_decode_skips_state_delivery_and_keeps_native_output():
+    pool = _Pool()
+    backend = _backend(pool, [2], [0, 1])
+    backend.forward_metadata.replayssm_write_pos = torch.zeros(1, dtype=torch.int32)
+    rows = []
+    set_gdn_consumers(on_state=lambda state: rows.extend(_state_rows(state)))
+    output = object()
+
+    assert _forward(backend, output=output) is output
+    assert pool.lookups == 1
+    assert rows == []
 
 
 def test_prefill_keeps_variable_ranges_with_their_slots():

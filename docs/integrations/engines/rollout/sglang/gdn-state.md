@@ -43,6 +43,9 @@ layer reads the cache.
 
 State delivery requires the ordinary logical prefill or decode mode, outside
 graph capture, with no active multi-item scoring (MIS) metadata.
+ReplaySSM decode skips State delivery because the recurrent state also depends
+on buffered updates outside the temporal tensor. Processed Length still
+follows its batch eligibility rules.
 
 The consumer borrows the tensors read-only for the duration of its callback.
 Use them and any views within that call. Retain only independent data you own,
