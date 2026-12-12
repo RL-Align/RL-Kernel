@@ -836,7 +836,9 @@ def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
     assert retry._persist_readback()
 
 
-@pytest.mark.parametrize("failure", ["commit", "after-commit", "hook", "after-publish"])
+@pytest.mark.parametrize(
+    "failure", ["commit", "after-commit", "hook", "after-publish", "after-forward"]
+)
 def test_failed_install_never_leaves_worker_readback(
     monkeypatch, request, tmp_path, canonical_checkpoint, failure
 ):
@@ -873,14 +875,22 @@ def test_failed_install_never_leaves_worker_readback(
 
     def finish_then_fail(integration, *args, **kwargs):
         finish(integration, *args, **kwargs)
-        assert len(list(readback_dir.glob("*.json"))) == 1
+        [path] = readback_dir.glob("*.json")
+        if failure == "after-forward":
+            initial = path.stat()
+            hidden = torch.zeros(1)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                result = executor.submit(canonical_checkpoint.attention().forward, hidden)
+                assert result.result(timeout=10) is hidden
+            assert not os.path.samestat(initial, path.stat())
+            assert json.loads(path.read_bytes())["operators"]["attention"]["call_count"] == 1
         raise RuntimeError("publish interrupted")
 
     with monkeypatch.context() as patch:
         patch.setattr(state.MegatronInstallTransaction, "commit", commit_or_fail)
         if failure == "hook":
             patch.setattr(atexit, "register", register_then_fail)
-        elif failure == "after-publish":
+        elif failure in {"after-publish", "after-forward"}:
             patch.setattr(
                 megatron_runtime.MegatronIntegration,
                 "finish_readback_installation",
