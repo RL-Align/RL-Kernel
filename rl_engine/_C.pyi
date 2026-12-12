@@ -764,3 +764,16 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_mxfp4_dequant_bf16(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor: ...
+def k31_mxfp4_dequant_fp32(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor: ...
+def k31_mxfp4_epilogue(
+    acc: torch.Tensor,
+    row_scale: torch.Tensor | None = None,
+    col_scale: torch.Tensor | None = None,
+    delta: torch.Tensor | None = None,
+    lora_scale: float = 1.0,
+    out_scale_vec: torch.Tensor | None = None,
+    out_scale: float = 1.0,
+    requant: bool = False,
+    out_nonfinite_flag: torch.Tensor | None = None,
+) -> torch.Tensor | list[torch.Tensor]: ...

@@ -44,4 +44,5 @@ Every operator page should include:
   - [DSv4 Selected-Token Log-Probability](dsv4-logprob.md)
 - [Final Logit Softcap](final-logit-softcap.md)
 - [Latent MoE Projections and Expert Mapping (Kimi K3.1)](latent-expert-mapping.md)
+- [MXFP4 Weight Dequantization and Epilogue (Kimi K3.1)](mxfp4-weight-dequant.md)
 - [Operator Doc Template](../contributing/operator-doc-template.md)
