@@ -90,12 +90,15 @@ Retain the handles and keep the underlying private tensors immutable.
   MXFP8 E4M3. It folds each block in K order, multiplies by the activation
   scale and then the weight scale, then folds the blocks. Both quantizers
   use an identity STE. WS1 excludes FP8, so report these checks separately.
-- Both paths decode weights in registers. A flat 128-thread grid handles
-  complete eight-row tiles of one expert by sharing the decoded weights
-  and staging activations in shared memory. Mixed or partial tiles use
-  scalar dots. Misaligned weight loads use the byte path. Each output uses
-  separate FP32 products and additions in the same order. Backward reads
-  the original K scales, rounds weights to BF16 and folds over ascending N.
+- Both paths decode weights in registers. The `k31-mxfp4-tile16x128-sm90-v2`
+  kernel divides the owner rows into 16-row windows. Each contiguous run of
+  one expert in a window shares the decoded weights. Forward uses 128 threads
+  across 128 output columns and stages 1, 4, 8 or 16 rows in shared memory.
+  Unaligned packed buffers use single-row byte loads. Backward stages 2, 8
+  or 16 rows. Each thread reads one packed byte for two adjacent K columns
+  and uses a separate accumulator for each. It reads the original K scales,
+  rounds weights to BF16 and folds over ascending N. Both paths write only
+  the rows in the run. No output dot is split across threads.
 - The packed SiTU-GLU implementation follows `situ-glu-cuda-v1` at beta 4
   and linear beta 25. The weighted backward uses 256 logical threads, groups
   of eight and a binary tree. For home weighting the router derivative
@@ -159,8 +162,11 @@ Use the autograd MLP to train adapters.
 ## Tests and performance
 
 Run `python -m pytest -q tests/ops/moe/test_mxfp4_grouped_expert_gemm_k31.py`
-for the contract and CUDA tests. The current implementation prioritizes the
-specified scalar reduction order. On H200 it is slower than expanding the
-active weights for BF16 BMM. The
+for the contract and CUDA tests. The benchmark can check exact bit patterns
+against a previous compiled extension outside timed regions. Rebuild the
+extension after upgrading. Strict calls reject an outdated kernel ID.
+On H200 the packed implementation beats active-weight expansion plus BF16
+BMM at T=1. At larger measured sizes the BMM baseline runs faster and
+produces different output bits. The
 [Hopper validation report](../assets/validation/kimi-k31-mxfp4-grouped-gemm/README.md)
 includes benchmark commands, exact timings, tested scope and limitations.
