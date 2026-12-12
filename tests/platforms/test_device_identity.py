@@ -10,6 +10,8 @@ would select an NVIDIA backend for a request that says ``cuda``.
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 import torch
 
@@ -250,17 +252,31 @@ def test_registry_dispatches_musa_without_importing_torch_musa(monkeypatch):
     assert registry._platform_for_device("musa") == "musa"
 
 
+def _expected_executable_runtime() -> str:
+    """Classify the hardware from torch's own signals, not from the probe."""
+
+    if getattr(torch.version, "hip", None) is not None:
+        return "rocm"
+    if importlib.util.find_spec("torch_musa") is not None:
+        import torch_musa  # noqa: F401
+
+        if hasattr(torch, "musa") and torch.musa.is_available():
+            return "musa"
+    return "cuda"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="real CUDA/ROCm/MUSA device required")
 def test_real_device_identity_matches_the_executable_runtime():
     """One real-device case: the probe and dispatch agree with the hardware.
 
-    The mocked tests above pin the branching rules; this one proves the same
-    functions classify an actual process correctly, including a vendor runtime
-    that exposes its devices through ``torch.cuda``.
+    The mocked tests above pin the branching rules; this one compares them with
+    an independent classification built from torch's runtime signals, so a
+    vendor runtime exposed through the aliased ``torch.cuda`` API cannot pass
+    by merely agreeing with itself.
     """
 
-    device_type = runtime_device_type()
-    assert device_type in {"cuda", "rocm", "musa"}
-    assert device_module.device_ctx.device_type == device_type
-    assert resolve_device_type("cuda") == device_type
-    assert registry_module.KernelRegistry()._platform_for_device("cuda:0") == device_type
+    expected = _expected_executable_runtime()
+    assert runtime_device_type() == expected
+    assert device_module.device_ctx.device_type == expected
+    assert resolve_device_type("cuda") == expected
+    assert registry_module.KernelRegistry()._platform_for_device("cuda:0") == expected
