@@ -10,7 +10,9 @@ import os
 import subprocess
 import sys
 import types
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
+from inspect import signature
 from math import log
 from pathlib import Path
 from unittest.mock import patch
@@ -271,6 +273,55 @@ def _score_reused_logits(request, group):
     return result
 
 
+@contextmanager
+def _forbid_world_calls():
+    world = dist.group.WORLD
+
+    def guard(function):
+        parameters = signature(function)
+
+        def checked(*args, **kwargs):
+            group = parameters.bind(*args, **kwargs).arguments.get("group")
+            if group is None or group is world:
+                pytest.fail(f"Unexpected WORLD call to dist.{function.__name__}")
+            return function(*args, **kwargs)
+
+        return checked
+
+    names = (
+        "get_world_size",
+        "get_rank",
+        "all_reduce",
+        "all_reduce_coalesced",
+        "all_gather",
+        "all_gather_into_tensor",
+        "all_gather_coalesced",
+        "all_gather_object",
+        "all_to_all",
+        "all_to_all_single",
+        "broadcast",
+        "broadcast_object_list",
+        "reduce",
+        "reduce_scatter",
+        "reduce_scatter_tensor",
+        "gather",
+        "gather_object",
+        "scatter",
+        "scatter_object_list",
+        "barrier",
+        "monitored_barrier",
+        "_all_gather_base",
+        "_reduce_scatter_base",
+    )
+    with ExitStack() as patches:
+        for module in (dist, dist.distributed_c10d):
+            for name in names:
+                function = getattr(module, name, None)
+                if function is not None:
+                    patches.enter_context(patch.object(module, name, guard(function)))
+        yield
+
+
 def _check_dp_rank_entropy(rank, port):
     timeout = timedelta(seconds=30)
     store = dist.TCPStore("127.0.0.1", port, is_master=False, timeout=timeout)
@@ -303,6 +354,7 @@ def _check_dp_rank_entropy(rank, port):
                 patch.object(
                     common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp()
                 ),
+                _forbid_world_calls(),
             ):
                 structural = common_provider.provider(request)
             assert structural.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
@@ -311,7 +363,10 @@ def _check_dp_rank_entropy(rank, port):
 
             request.context = None
             request.metadata.update(real_vocab_size=2, padded_vocab_size=2)
-            with patch.dict(os.environ, VIME_RL_KERNEL_STRICT="0", RL_KERNEL_LOGP_CASE="R/P"):
+            with (
+                patch.dict(os.environ, VIME_RL_KERNEL_STRICT="0", RL_KERNEL_LOGP_CASE="R/P"),
+                _forbid_world_calls(),
+            ):
                 dense = common_provider.provider(request)
             torch.testing.assert_close(dense.entropy, torch.full((2,), log(2)))
             torch.testing.assert_close(dense.logp, torch.full((2, 1), -log(2)))
