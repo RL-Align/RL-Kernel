@@ -43,8 +43,9 @@ def _request(port, path, payload=None, *, timeout=180):
 @contextmanager
 def _server(root, *, radix):
     assert version("sglang") == "0.5.23"
-    plugins = {"rl_kernel_gdn_state", "rlk_gdn_test_fixture"}
-    assert plugins <= {ep.name for ep in entry_points(group="sglang.srt.plugins")}
+    plugins = {ep.name for ep in entry_points(group="sglang.srt.plugins")}
+    assert "rlk_gdn_test_fixture" in plugins
+    assert "rl_kernel_gdn_state" not in plugins, "Reinstall RL-Kernel to refresh entry points"
     model = Path(MODEL).resolve()
     assert (model / "config.json").is_file(), model
     with socket.socket() as listener:
@@ -80,9 +81,8 @@ def _server(root, *, radix):
         command.append("--disable-radix-cache")
     env = dict(
         os.environ,
-        RL_KERNEL_SGLANG_GDN_STATE_ADAPTER="1",
         RLK_GDN_TEST_CONTROL=str(root),
-        SGLANG_PLUGINS=",".join(sorted(plugins)),
+        SGLANG_PLUGINS="rlk_gdn_test_fixture",
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
     )

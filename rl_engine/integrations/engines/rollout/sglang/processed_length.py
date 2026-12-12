@@ -56,7 +56,7 @@ _processed_length_consumer: Callable[[GDNProcessedLength], None] | None = None
 # --- Hook registration -----------------------------------------------------
 
 
-def register_processed_length_hook() -> None:
+def _register_processed_length_hook() -> None:
     from sglang.srt.disaggregation.utils import DisaggregationMode
     from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
     from sglang.srt.managers.schedule_batch import FINISH_ABORT

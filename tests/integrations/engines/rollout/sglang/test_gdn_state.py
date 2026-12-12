@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-import subprocess
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -11,23 +10,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.entrypoints.sglang import register_gdn_state_plugin
 from rl_engine.integrations.engines.rollout.sglang import (
     gdn_state,
+    install_gdn_state_adapter,
     processed_length,
-    set_gdn_consumers,
 )
 from tests.integrations.engines.rollout.sglang.test_plugin import rlk_gdn_test_fixture
 
 pytestmark = pytest.mark.unit
 
 _LAYER = SimpleNamespace(layer_id=4)
-
-
-@pytest.fixture(autouse=True)
-def reset_consumers():
-    yield
-    set_gdn_consumers()
 
 
 class _Pool:
@@ -85,24 +77,10 @@ def _state_rows(state):
     ]
 
 
-def test_disabled_entry_point_skips_integration_imports(monkeypatch):
-    monkeypatch.delenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", raising=False)
-    # This test module has already imported the integrations during collection.
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys\n"
-            "from rl_engine.entrypoints.sglang import register_gdn_state_plugin\n"
-            "register_gdn_state_plugin()\n"
-            "assert 'rl_engine.integrations' not in sys.modules",
-        ],
-        check=True,
-    )
-
-
-@pytest.mark.parametrize("enabled", [False, True], ids=["default-disabled", "enabled"])
-def test_register_state_adapter_installs_native_hooks(monkeypatch, enabled):
+@pytest.fixture(autouse=True)
+def native_hooks(monkeypatch):
+    monkeypatch.setattr(gdn_state, "_state_consumer", None)
+    monkeypatch.setattr(processed_length, "_processed_length_consumer", None)
     hooks = defaultdict(list)
 
     def register(target, hook, hook_type):
@@ -120,44 +98,70 @@ def test_register_state_adapter_installs_native_hooks(monkeypatch, enabled):
             get_is_capture_mode=lambda: False
         ),
         "plugins.hook_registry": SimpleNamespace(
+            _current_plugin_source=SimpleNamespace(get=lambda: "test_plugin"),
             HookRegistry=SimpleNamespace(register=register),
             HookType=SimpleNamespace(AFTER="after", AROUND="around"),
         ),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, f"sglang.srt.{name}", module)
-    if enabled:
-        monkeypatch.setenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", "1")
-    else:
-        monkeypatch.delenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", raising=False)
-
-    register_gdn_state_plugin()
-
-    if not enabled:
-        gdn_state.register_state_adapter()  # Legacy plugin entry point.
-        assert not hooks
-        return
-
-    backend = "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend"
-    assert hooks == {
-        f"{backend}.forward_decode": ["around"],
-        f"{backend}.forward_extend": ["around"],
-        "sglang.srt.mem_cache.memory_pool.HybridReqToTokenPool.mamba2_layer_cache": ["after"],
-        "sglang.srt.managers.scheduler.Scheduler.process_batch_result": ["around"],
-    }
+    return hooks
 
 
-@pytest.mark.parametrize("enabled,control", [("1", ""), ("0", "test-dir")])
-def test_inactive_fixture_preserves_application_consumers(monkeypatch, enabled, control):
-    monkeypatch.setenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER", enabled)
-    monkeypatch.setenv("RLK_GDN_TEST_CONTROL", control)
-    consumer = [].append
-    set_gdn_consumers(on_state=consumer, on_processed_length=consumer)
+@pytest.mark.parametrize(
+    "state, length", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_install_registers_only_requested_hooks_once(native_hooks, state, length):
+    on_state = [].append if state else None
+    on_length = [].append if length else None
+    for _ in range(2):
+        install_gdn_state_adapter(on_state=on_state, on_processed_length=on_length)
+    install_gdn_state_adapter()
 
+    expected = {}
+    if state:
+        backend = "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend"
+        expected[f"{backend}.forward_decode"] = ["around"]
+        expected[f"{backend}.forward_extend"] = ["around"]
+        expected["sglang.srt.mem_cache.memory_pool.HybridReqToTokenPool.mamba2_layer_cache"] = [
+            "after"
+        ]
+    if length:
+        expected["sglang.srt.managers.scheduler.Scheduler.process_batch_result"] = ["around"]
+    assert native_hooks == expected
+    assert gdn_state._state_consumer is on_state
+    assert processed_length._processed_length_consumer is on_length
+
+
+def test_install_rejects_conflicting_consumers(native_hooks):
+    on_state, on_length = [].append, [].append
+    install_gdn_state_adapter(on_state=on_state, on_processed_length=on_length)
+
+    with pytest.raises(RuntimeError, match="different consumers"):
+        install_gdn_state_adapter(on_state=[].append, on_processed_length=on_length)
+    with pytest.raises(RuntimeError, match="different consumers"):
+        install_gdn_state_adapter(on_state=on_state)
+
+    assert sum(map(len, native_hooks.values())) == 4
+    assert gdn_state._state_consumer is on_state
+    assert processed_length._processed_length_consumer is on_length
+
+
+def test_install_outside_plugin_registration_is_rejected(monkeypatch, native_hooks):
+    source = sys.modules["sglang.srt.plugins.hook_registry"]._current_plugin_source
+    monkeypatch.setattr(source, "get", lambda: None)
+    with pytest.raises(RuntimeError, match="during SGLang plugin registration"):
+        install_gdn_state_adapter(on_state=[].append)
+    assert not native_hooks
+    assert gdn_state._state_consumer is None
+
+
+def test_inactive_fixture_leaves_application_alone(monkeypatch, native_hooks):
+    monkeypatch.delenv("RLK_GDN_TEST_CONTROL", raising=False)
     rlk_gdn_test_fixture.register()
-
-    assert gdn_state._state_consumer is consumer
-    assert processed_length._processed_length_consumer is consumer
+    assert not native_hooks
+    assert gdn_state._state_consumer is None
+    assert processed_length._processed_length_consumer is None
 
 
 def test_decode_borrows_native_tensors_and_keeps_output():
@@ -173,7 +177,7 @@ def test_decode_borrows_native_tensors_and_keeps_output():
         assert state.query_start_loc is backend.forward_metadata.query_start_loc
         seen.extend(_state_rows(state))
 
-    set_gdn_consumers(on_state=consume)
+    install_gdn_state_adapter(on_state=consume)
     output = torch.zeros(1)
     assert _forward(backend, output=output) is output
     assert pool.lookups == 1
@@ -197,7 +201,7 @@ def test_matching_cache_reentry_and_reread_do_not_redeliver_state(raises):
         pool.cache.temporal[2] += 100
         return _compute(backend, layer, batch, output)
 
-    set_gdn_consumers(on_state=consume)
+    install_gdn_state_adapter(on_state=consume)
     marker = object()
     assert _forward(_backend(pool, [2], [0, 1]), native, output=marker) is marker
     assert pool.lookups == 3
@@ -214,7 +218,7 @@ def test_state_consumer_error_preserves_native_result_and_next_delivery(caplog):
         if len(calls) == 1:
             raise ValueError("test state consumer failed")
 
-    set_gdn_consumers(on_state=consume)
+    install_gdn_state_adapter(on_state=consume)
     assert _forward(_backend(pool, [2], [0, 1]), output=output) is output
     assert _forward(_backend(pool, [7], [0, 1]), output=output) is output
 
@@ -227,7 +231,7 @@ def test_state_consumer_error_preserves_native_result_and_next_delivery(caplog):
 def test_decode_follows_the_new_batch_order():
     pool = _Pool()
     rows = []
-    set_gdn_consumers(on_state=lambda state: rows.append(_state_rows(state)))
+    install_gdn_state_adapter(on_state=lambda state: rows.append(_state_rows(state)))
 
     _forward(_backend(pool, [2, 7], [0, 1, 2]))
     _forward(_backend(pool, [7, 2], [0, 1, 2]))
@@ -243,7 +247,7 @@ def test_replayssm_decode_skips_state_delivery_and_keeps_native_output():
     backend = _backend(pool, [2], [0, 1])
     backend.forward_metadata.replayssm_write_pos = torch.zeros(1, dtype=torch.int32)
     rows = []
-    set_gdn_consumers(on_state=lambda state: rows.extend(_state_rows(state)))
+    install_gdn_state_adapter(on_state=lambda state: rows.extend(_state_rows(state)))
     output = object()
 
     assert _forward(backend, output=output) is output
@@ -254,7 +258,7 @@ def test_replayssm_decode_skips_state_delivery_and_keeps_native_output():
 def test_prefill_keeps_variable_ranges_with_their_slots():
     pool = _Pool()
     rows = []
-    set_gdn_consumers(on_state=lambda state: rows.append(_state_rows(state)))
+    install_gdn_state_adapter(on_state=lambda state: rows.append(_state_rows(state)))
 
     _forward(_backend(pool, [2, 7], [0, 3, 5]), mode="extend")
     _forward(_backend(pool, [7, 2], [0, 2, 5]), mode="extend")
@@ -268,7 +272,7 @@ def test_prefill_keeps_variable_ranges_with_their_slots():
 def test_state_consumer_excludes_eager_padding_with_nonempty_input_range():
     pool = _Pool()
     rows = []
-    set_gdn_consumers(on_state=lambda state: rows.extend(_state_rows(state)))
+    install_gdn_state_adapter(on_state=lambda state: rows.extend(_state_rows(state)))
 
     _forward(_backend(pool, [2, 0], [0, 1, 2]))
 
@@ -280,7 +284,7 @@ def test_unset_state_consumer_leaves_native_forward_without_state_metadata():
     pool.cache = object()
     backend = SimpleNamespace(req_to_token_pool=pool)
     output = object()
-    set_gdn_consumers(on_processed_length=lambda _: None)
+    install_gdn_state_adapter(on_processed_length=lambda _: None)
 
     assert _forward(backend, output=output) is output
     assert pool.lookups == 1
@@ -293,7 +297,7 @@ def test_forward_releases_context_on_exit(raises, lookup):
     backend = _backend(pool, [2], [0, 1])
     rows = []
     contexts = []
-    set_gdn_consumers(on_state=lambda state: rows.extend(_state_rows(state)))
+    install_gdn_state_adapter(on_state=lambda state: rows.extend(_state_rows(state)))
 
     def native(backend, layer, batch, output):
         contexts.append(copy_context())
@@ -328,7 +332,7 @@ def test_nested_forward_shadows_and_restores_context():
         _compute(backend, layer, batch, output)
         raise RuntimeError("nested forward failed")
 
-    set_gdn_consumers(on_state=consume)
+    install_gdn_state_adapter(on_state=consume)
 
     def native(backend, layer, batch, output):
         _forward(inner)
@@ -346,7 +350,7 @@ def test_only_current_pool_layer_and_thread_are_observed():
     other_pool = _Pool()
     backend = _backend(pool, [2], [0, 1])
     layers = []
-    set_gdn_consumers(on_state=lambda state: layers.append(state.layer_id))
+    install_gdn_state_adapter(on_state=lambda state: layers.append(state.layer_id))
 
     def native(backend, layer, batch, output):
         other_pool.mamba2_layer_cache(layer.layer_id)
