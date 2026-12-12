@@ -309,22 +309,24 @@ def test_manifest_keeps_native_fallback_after_successful_calls(
     ]
 
 
-def test_manifest_does_not_select_ambiguous_backend_by_key_order(make_manifest):
+@pytest.mark.parametrize(
+    "declaration",
+    [{"provider": {"actual_backend": "backend.a"}}, {"actual_backend": "backend.a"}],
+    ids=["siblings", "parent-child"],
+)
+def test_manifest_does_not_select_ambiguous_backend_by_key_order(make_manifest, declaration):
     integration = make_integration()
-    provenance = {
-        "provider": {"actual_backend": "declared.provider"},
-        "execution": {"actual_backend": "executed.backend"},
-    }
+    provenance = {**declaration, "execution": {"actual_backend": "backend.b"}}
     integration.record_execution("attention", operator, execution_provenance=provenance)
     current = integration.readback()
-    persisted = json.loads(json.dumps(current, sort_keys=True))
-    assert current["operators"]["attention"].get("observed_backend") is None
+    assert current["operators"]["attention"]["observed_backend"] is None
 
-    # Old JSON has the same provenance but no normalized backend field.
-    persisted["operators"]["attention"].pop("observed_backend", None)
-    dispatch = make_manifest(
-        {"memory.json": current, "legacy.json": persisted}, plan=integration.plan
-    )["dispatch"]
+    # Older snapshots may omit the field or cache the outer backend.
+    legacy = legacy_attention("rollout", "route.id", provenance=provenance)
+    cached = json.loads(json.dumps(legacy, sort_keys=True))
+    cached["operators"]["attention"]["observed_backend"] = "backend.a"
+    readbacks = {"memory.json": current, "legacy.json": legacy, "cached.json": cached}
+    dispatch = make_manifest(readbacks, plan=integration.plan)["dispatch"]
     for entry in dispatch["workers"]:
         assert observed_backends(entry) == []
         assert entry["operators"]["attention"]["provenance"] == provenance
