@@ -1,0 +1,33 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /workspace/ple-env/bin/python
+cachedir: .pytest_cache
+rootdir: /workspace/joint
+configfile: pyproject.toml
+collecting ... collected 24 items
+
+tests/models/qwen4/test_ple_ngram_hash.py::test_nonzero_dense_layer_layout[cpu] PASSED [  4%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_published_layout_and_rows[cpu] PASSED [  8%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_signed_wrap_and_nonnegative_remainder[cpu] PASSED [ 12%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_eos_caps_history_and_current_eos_can_see_previous_tokens[cpu] PASSED [ 16%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_empty_packed_segments_own_no_rows[cpu] PASSED [ 20%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_raw_image_and_video_ids_cross_chunk_boundaries[cpu] PASSED [ 25%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_prefix_history_keeps_the_last_two_raw_ids[cpu] PASSED [ 29%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_packed_history_matches_decode[cpu] PASSED [ 33%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_rejects_invalid_tensor_metadata[cpu] PASSED [ 37%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_shard_rows_match_unsharded_head_columns[cpu] PASSED [ 41%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_nonzero_dense_layer_layout[cuda] PASSED [ 45%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_published_layout_and_rows[cuda] PASSED [ 50%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_signed_wrap_and_nonnegative_remainder[cuda] PASSED [ 54%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_eos_caps_history_and_current_eos_can_see_previous_tokens[cuda] PASSED [ 58%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_empty_packed_segments_own_no_rows[cuda] PASSED [ 62%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_raw_image_and_video_ids_cross_chunk_boundaries[cuda] PASSED [ 66%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_prefix_history_keeps_the_last_two_raw_ids[cuda] PASSED [ 70%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_packed_history_matches_decode[cuda] PASSED [ 75%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_rejects_invalid_tensor_metadata[cuda] PASSED [ 79%]
+tests/models/qwen4/test_ple_ngram_hash.py::test_shard_rows_match_unsharded_head_columns[cuda] PASSED [ 83%]
+tests/ops/engram/test_qwen4_ple_handoff.py::test_released_hash_bounds[cpu] PASSED [ 87%]
+tests/ops/engram/test_qwen4_ple_handoff.py::test_released_hash_bounds[cuda] PASSED [ 91%]
+tests/ops/engram/test_qwen4_ple_handoff.py::test_producer_to_packed_ple[cpu] PASSED [ 95%]
+tests/ops/engram/test_qwen4_ple_handoff.py::test_producer_to_packed_ple[cuda] PASSED [100%]
+
+============================== 24 passed in 2.48s ==============================

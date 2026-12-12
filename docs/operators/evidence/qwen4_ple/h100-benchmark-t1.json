@@ -1,0 +1,145 @@
+{
+  "gpu": "NVIDIA H100 NVL",
+  "torch": "2.8.0+cu128",
+  "triton": "3.4.0",
+  "config": {
+    "tokens": 1,
+    "width": 2048,
+    "warmup": 3,
+    "samples": 10
+  },
+  "cases": {
+    "gate": {
+      "native_drift": [
+        {
+          "elements": 8192,
+          "bit_mismatches": 0,
+          "max_abs": 0.0
+        },
+        {
+          "elements": 8192,
+          "bit_mismatches": 0,
+          "max_abs": 0.0
+        }
+      ],
+      "native_checked": {
+        "median_us": 249.637,
+        "samples_us": [
+          272.948,
+          253.327,
+          248.192,
+          246.837,
+          252.173,
+          247.869,
+          248.476,
+          250.798,
+          252.749,
+          244.734
+        ]
+      },
+      "cuda_checked": {
+        "median_us": 80.4985,
+        "samples_us": [
+          93.3,
+          87.047,
+          89.002,
+          80.023,
+          79.842,
+          75.098,
+          80.974,
+          79.122,
+          82.23,
+          74.983
+        ]
+      }
+    },
+    "conv": {
+      "native_drift": [
+        {
+          "elements": 8192,
+          "bit_mismatches": 0,
+          "max_abs": 0.0
+        },
+        {
+          "elements": 73728,
+          "bit_mismatches": 0,
+          "max_abs": 0.0
+        }
+      ],
+      "native_checked": {
+        "median_us": 167.7115,
+        "samples_us": [
+          179.866,
+          172.21,
+          172.581,
+          171.724,
+          163.788,
+          164.746,
+          168.013,
+          166.937,
+          164.727,
+          167.41
+        ]
+      },
+      "cuda_checked": {
+        "median_us": 80.339,
+        "samples_us": [
+          90.118,
+          85.734,
+          80.312,
+          80.76,
+          77.77,
+          77.289,
+          80.076,
+          88.327,
+          80.366,
+          76.435
+        ]
+      }
+    },
+    "pipeline": {
+      "native_drift": [
+        {
+          "elements": 8192,
+          "bit_mismatches": 4659,
+          "max_abs": 0.046875
+        },
+        {
+          "elements": 73728,
+          "bit_mismatches": 4967,
+          "max_abs": 0.03125
+        }
+      ],
+      "native_checked": {
+        "median_us": 590.991,
+        "samples_us": [
+          615.823,
+          596.211,
+          585.771,
+          608.954,
+          604.709,
+          583.699,
+          581.406,
+          582.048,
+          596.445,
+          583.663
+        ]
+      },
+      "cuda_checked": {
+        "median_us": 696.9485,
+        "samples_us": [
+          734.742,
+          707.264,
+          679.215,
+          710.87,
+          666.654,
+          696.895,
+          668.824,
+          674.474,
+          697.002,
+          765.565
+        ]
+      }
+    }
+  }
+}

@@ -455,13 +455,9 @@ and tests are unchanged. Earlier gate-only and lookup-only archives are retained
 
 ### Remaining integration gates
 
-The local CUDA operator is implemented and A40-tested. QW4-11 should not be marked
-closed solely from this evidence: the confirmed hash interface still
-needs joint GPU qualification, the named VJP profile needs maintainer review, and
-VeOmni/vLLM registration plus actual distributed PLE transport/provenance remain
-with the corresponding integration/WS2 work. Hopper/Blackwell qualification,
-real-checkpoint payload tests and production performance are not covered by the
-A40 synthetic fixtures.
+The named VJP profile needs maintainer review. VeOmni/vLLM registration,
+distributed transport and provenance, real checkpoint payloads, Blackwell
+qualification and production performance remain open.
 
 ### Submission review
 
@@ -475,3 +471,28 @@ unchanged arithmetic kernels before this host-side guard was added.
 Reviewable copies of the A40 logs and raw benchmark samples are committed under
 [`evidence/qwen4_ple/`](evidence/qwen4_ple/). They contain the earlier 119-test GPU
 run and do not claim a new GPU run after the host-side validation change.
+
+### H100 NVL joint qualification, December 12, 2026
+
+Consumer `b6c5bdc7` with the QW4-10 producer and hash tests from `27eb25c1`.
+NVIDIA H100 NVL (SM90), driver 595.112.07, PyTorch 2.8.0+cu128, Triton 3.4.0.
+The handoff-enabled runner passed 129 tests with zero skips. Compute Sanitizer
+memcheck passed 85 tests with zero errors. A separate run of the producer tests
+and four overlapping handoff cases passed 24 tests. To reproduce that extra run,
+also restore `tests/models/qwen4/test_ple_ngram_hash.py` from the producer revision
+and run pytest on that file and `tests/ops/engram/test_qwen4_ple_handoff.py`.
+
+The CUDA handoff checked released row bounds and exact dense vs padded-shard
+output and history on a reduced synthetic table. The H2048 benchmarks use
+synthetic indices and exclude hashing. Checked forward medians in microseconds
+with three warmups and ten samples are below.
+
+| Component | T1 eager | T1 CUDA | T16 eager | T16 CUDA |
+| --- | ---: | ---: | ---: | ---: |
+| Gate | 249.64 | 80.50 | 253.84 | 82.92 |
+| Convolution | 167.71 | 80.34 | 173.50 | 82.07 |
+| Full pipeline | 590.99 | 696.95 | 607.75 | 713.96 |
+
+The full pipeline was 17-18% slower than eager. Output mismatches against
+native arithmetic were 4659/8192 at T1 and 79576/131072 at T16, with maximum
+absolute differences of 0.046875 and 0.0625. See the [logs and raw samples](evidence/qwen4_ple/).
