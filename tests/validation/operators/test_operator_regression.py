@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""CPU-safe tests for the task 67 regression judgments.
+
+The GPU operator cases live next to the CUDA tests; these tests pin the
+judgment semantics themselves, including one negative control per judgment.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+
+import pytest
+import torch
+
+from rl_engine.contracts.numerical import load_contract
+from rl_engine.validation.operators.regression import (
+    RegressionCase,
+    run_regression_case,
+    run_regression_suite,
+)
+
+
+def _case(
+    candidate_fn,
+    reference_fn,
+    *,
+    x=None,
+    dtype=torch.float32,
+    name: str = "case",
+    grad_input_names: tuple[str, ...] = (),
+) -> RegressionCase:
+    tensor = torch.linspace(-1.0, 1.0, 8, dtype=dtype) if x is None else x
+    return RegressionCase(
+        name=name,
+        op_name="test_op",
+        op_class="elementwise",
+        dtype=dtype,
+        inputs={"x": tensor},
+        candidate_fn=candidate_fn,
+        reference_fn=reference_fn,
+        grad_input_names=grad_input_names,
+    )
+
+
+class _DriftingCandidate:
+    """Repeatable on the first call, then drifts by one ULP-scale step."""
+
+    def __init__(self, delta: float) -> None:
+        self._delta = delta
+        self.calls = 0
+
+    def __call__(self, x):
+        self.calls += 1
+        return x + (self._delta * (self.calls - 1) if self.calls > 1 else 0.0)
+
+
+class _SignedZeroCandidate:
+    """Returns +0.0 twice and -0.0 on the last call."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, x):
+        self.calls += 1
+        return torch.zeros_like(x) * (-1.0 if self.calls > 2 else 1.0)
+
+
+def test_repeatable_candidate_passes_both_judgments():
+    result = run_regression_case(_case(lambda x: x * 2.0, lambda x: x.double() * 2.0))
+
+    assert result.passed
+    assert result.accuracy.judgment == "forward_accuracy"
+    assert result.bitwise.judgment == "forward_invariance"
+    assert result.accuracy.max_abs_error == 0.0
+    assert result.bitwise.mismatched_elements == 0
+
+
+def test_negative_control_accuracy_rejects_a_perturbed_output():
+    """A wrong output must fail accuracy even when it is perfectly repeatable."""
+
+    result = run_regression_case(_case(lambda x: x + 0.5, lambda x: x.double()))
+
+    assert not result.accuracy.passed
+    assert result.accuracy.max_abs_error == pytest.approx(0.5, abs=1e-6)
+    assert result.bitwise.passed
+
+
+def test_negative_control_bitwise_rejects_a_drifting_output():
+    """A drift inside the accuracy tolerance must still fail the bitwise check."""
+
+    candidate = _DriftingCandidate(delta=1e-6)
+    result = run_regression_case(_case(candidate, lambda x: x.double()))
+
+    assert result.accuracy.passed
+    assert not result.bitwise.passed
+    assert result.bitwise.mismatched_elements > 0
+    assert result.bitwise.first_mismatch is not None
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_bitwise_check_distinguishes_signed_zero(dtype):
+    """torch.equal treats +0.0 and -0.0 as equal; the raw-bit judgment must not.
+
+    Parameterized over the execution dtypes so the integer-view mapping is
+    exercised for FP16/BF16 as well as FP32 on CPU-only hosts.
+    """
+
+    result = run_regression_case(
+        _case(
+            _SignedZeroCandidate(),
+            lambda x: torch.zeros_like(x).double(),
+            dtype=dtype,
+        )
+    )
+
+    assert result.accuracy.passed
+    assert not result.bitwise.passed
+    assert result.bitwise.mismatched_elements == 8
+
+
+def test_non_finite_candidate_fails_accuracy():
+    def overflow(x):
+        return torch.full_like(x, float("inf"))
+
+    result = run_regression_case(_case(overflow, lambda x: x.double() * 2.0))
+
+    assert not result.accuracy.passed
+    assert "non-finite" in result.accuracy.detail
+    # Both runs produce the same non-finite bit pattern, so bitwise stays clean.
+    assert result.bitwise.passed
+
+
+def test_empty_input_is_a_zero_error_pass():
+    empty = torch.empty(0, dtype=torch.float32)
+    result = run_regression_case(_case(lambda x: x, lambda x: x.double(), x=empty))
+
+    assert result.passed
+    assert result.accuracy.max_abs_error == 0.0
+    assert result.accuracy.mean_abs_error == 0.0
+
+
+def test_reference_must_be_float64():
+    with pytest.raises(ValueError, match="reference must be float64"):
+        run_regression_case(_case(lambda x: x, lambda x: x))
+
+
+def test_candidate_dtype_mismatch_fails_accuracy():
+    result = run_regression_case(
+        _case(lambda x: x.double(), lambda x: x.double(), dtype=torch.float32)
+    )
+
+    assert not result.accuracy.passed
+    assert "dtype" in result.accuracy.detail
+
+
+_GRADIENT_CALLS = [0]
+
+
+class _DriftingGradient(torch.autograd.Function):
+    """Identity forward; backward doubles its scale on the second run."""
+
+    @staticmethod
+    def forward(ctx, x):
+        del ctx
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        del ctx
+        _GRADIENT_CALLS[0] += 1
+        scale = 1.0 if _GRADIENT_CALLS[0] == 1 else 2.0
+        return grad_output * scale
+
+
+def test_gradient_accuracy_and_bitwise_pass_for_a_repeatable_candidate():
+    result = run_regression_case(
+        _case(
+            lambda x: x * x,
+            lambda x: x.double() * x.double(),
+            grad_input_names=("x",),
+        )
+    )
+
+    assert result.gradients is not None
+    assert result.gradients.passed
+    assert result.gradients.accuracy[0].judgment == "gradient_accuracy"
+    assert result.gradients.bitwise[0].judgment == "gradient_invariance"
+
+
+def test_negative_control_gradient_accuracy_rejects_a_wrong_backward():
+    """Forward is unchanged, so only the FP64 gradient reference can catch it."""
+
+    def detached_forward(x):
+        return (x * x).detach() + 0.0 * x
+
+    result = run_regression_case(
+        _case(
+            detached_forward,
+            lambda x: x.double() * x.double(),
+            grad_input_names=("x",),
+        )
+    )
+
+    assert result.accuracy.passed
+    assert result.gradients is not None
+    assert not result.gradients.accuracy[0].passed
+    assert result.gradients.bitwise[0].passed
+
+
+def test_gradient_reference_uses_the_candidate_upstream_values():
+    """Both gradient runs must receive the same upstream vector.
+
+    With an exact zero gradient tolerance, an FP64 reference fed an independently
+    generated (unquantized) upstream would differ from the BF16 candidate by the
+    downstream rounding and fail. Passing means the reference saw exactly the
+    quantized values the candidate's backward used.
+    """
+
+    contract = deepcopy(load_contract())
+    contract["judgments"]["gradient_accuracy"]["by_op_class"]["elementwise"]["bfloat16"].update(
+        {"atol": 0.0, "rtol": 0.0}
+    )
+
+    result = run_regression_case(
+        _case(
+            lambda x: x,
+            lambda x: x.double(),
+            dtype=torch.bfloat16,
+            grad_input_names=("x",),
+        ),
+        contract=contract,
+    )
+
+    assert result.gradients is not None
+    judgement = result.gradients.accuracy[0]
+    assert judgement.passed, judgement.detail
+    assert judgement.max_abs_error == 0.0
+
+
+def test_negative_control_gradient_bitwise_rejects_a_drifting_backward():
+    _GRADIENT_CALLS[0] = 0
+
+    def drifting(x):
+        return _DriftingGradient.apply(x)
+
+    result = run_regression_case(
+        _case(
+            drifting,
+            lambda x: x.double(),
+            grad_input_names=("x",),
+        )
+    )
+
+    assert result.accuracy.passed
+    assert result.gradients is not None
+    assert result.gradients.accuracy[0].passed
+    assert not result.gradients.bitwise[0].passed
+
+
+def test_suite_reports_accuracy_and_bitwise_failures_separately():
+    accuracy_case = _case(lambda x: x + 0.5, lambda x: x.double(), name="accuracy")
+    bitwise_case = _case(_DriftingCandidate(delta=1e-6), lambda x: x.double(), name="bitwise")
+
+    report = run_regression_suite("judgments", [accuracy_case, bitwise_case])
+
+    assert not report.passed
+    assert [result.case_name for result in report.accuracy_failures] == ["accuracy"]
+    assert [result.case_name for result in report.bitwise_failures] == ["bitwise"]
+
+    data = report.to_dict()
+    by_name = {result["case_name"]: result for result in data["results"]}
+    assert by_name["accuracy"]["accuracy"]["passed"] is False
+    assert by_name["accuracy"]["bitwise"]["passed"] is True
+    assert by_name["bitwise"]["accuracy"]["passed"] is True
+    assert by_name["bitwise"]["bitwise"]["passed"] is False
