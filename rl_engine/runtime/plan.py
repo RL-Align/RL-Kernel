@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -142,28 +143,53 @@ def integration_plan_from_environment() -> IntegrationPlan:
     )
 
 
+def integration_environment_updates(
+    plan: IntegrationPlan | None,
+    *,
+    readback_dir: str | None = None,
+) -> dict[str, str | None]:
+    """Return the route environment, with None marking a variable to remove."""
+    updates = {
+        variable: None if plan is None else plan.cases[module].case_id
+        for module, variable in (
+            ("attention", "RL_KERNEL_ATTENTION_CASE"),
+            ("ffn", "RL_KERNEL_FFN_CASE"),
+            ("logp", "RL_KERNEL_LOGP_CASE"),
+        )
+    }
+    updates["RL_KERNEL_READBACK_DIR"] = readback_dir or None
+    return updates
+
+
+def apply_environment_updates(
+    environment: MutableMapping[str, str],
+    updates: Mapping[str, str | None],
+) -> None:
+    for name, value in updates.items():
+        if value is None:
+            environment.pop(name, None)
+        else:
+            environment[name] = value
+
+
 def configure_integration_environment(
     plan: IntegrationPlan,
     *,
     readback_dir: str | None = None,
 ) -> None:
     """Export one plan for Megatron actors and vLLM subprocesses."""
-
-    for module, variable in (
-        ("attention", "RL_KERNEL_ATTENTION_CASE"),
-        ("ffn", "RL_KERNEL_FFN_CASE"),
-        ("logp", "RL_KERNEL_LOGP_CASE"),
-    ):
-        os.environ[variable] = plan.cases[module].case_id
-    if readback_dir:
-        os.environ["RL_KERNEL_READBACK_DIR"] = readback_dir
+    apply_environment_updates(
+        os.environ, integration_environment_updates(plan, readback_dir=readback_dir)
+    )
 
 
 __all__ = [
     "Implementation",
     "IntegrationPlan",
     "OperatorAblationCase",
+    "apply_environment_updates",
     "configure_integration_environment",
+    "integration_environment_updates",
     "integration_plan_from_environment",
     "operator_ablation_case",
     "operator_ablation_cases",

@@ -10,9 +10,11 @@ import json
 import os
 from collections import Counter
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from threading import Lock
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from typing import Any
 
 import torch
@@ -48,6 +50,7 @@ class FrameworkOperatorIntegration:
         target: str,
         plan: IntegrationPlan,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
+        defer_persist: bool = False,
     ) -> None:
         self.framework = framework
         self.target = target
@@ -60,9 +63,27 @@ class FrameworkOperatorIntegration:
         self._fallbacks: list[dict[str, str]] = []
         self._reported_routes: set[str] = set()
         self._persisted_route_fingerprints: dict[str, tuple[Any, ...]] = {}
-        self._lock = Lock()
-        if os.getenv("RL_KERNEL_READBACK_DIR", "").strip():
+        self._lock = RLock()
+        self._defer_persist = defer_persist
+        self._persistence_pid: int | None = None
+        if not defer_persist and os.getenv("RL_KERNEL_READBACK_DIR", "").strip():
             atexit.register(self._persist_readback)
+
+    def activate_persistence(self) -> None:
+        """Enable deferred readback in the calling process and publish the current record."""
+        pid = os.getpid()
+        with self._lock:
+            if not self._defer_persist or self._persistence_pid == pid:
+                return
+            self._persistence_pid = pid
+        try:
+            atexit.register(self._persist_readback)
+            self._persist_readback()
+        except BaseException:
+            atexit.unregister(self._persist_readback)
+            with self._lock:
+                self._persistence_pid = None
+            raise
 
     def install_operator(self, module: str, operator: Callable[..., Any]) -> None:
         normalized = module.strip().lower()
@@ -73,15 +94,43 @@ class FrameworkOperatorIntegration:
         with self._lock:
             self._rl_kernel_operators[normalized] = operator
 
-    def record_installed_hook(self, module: str, hook_id: str) -> None:
+    def record_installed_hook(
+        self,
+        module: str,
+        hook_id: str,
+        *,
+        on_rollback: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
         normalized = module.strip().lower()
         if normalized not in self.plan.cases:
             raise ValueError(f"unknown integration module {module!r}")
         if not isinstance(hook_id, str) or not hook_id.strip():
             raise ValueError("hook_id must be a non-empty string")
         with self._lock:
-            self._installed_hooks[normalized] = hook_id.strip()
-        self._persist_readback()
+            previous = self._installed_hooks.get(normalized)
+            current = hook_id.strip()
+            if previous == current:
+                return
+
+            def restore() -> None:
+                if previous is None:
+                    self._installed_hooks.pop(normalized, None)
+                else:
+                    self._installed_hooks[normalized] = previous
+
+            def rollback() -> None:
+                with self._lock:
+                    restore()
+                    self._persist_readback()
+
+            self._installed_hooks[normalized] = current
+            try:
+                self._persist_readback()
+            except BaseException:
+                restore()
+                raise
+            if on_rollback is not None:
+                on_rollback(rollback)
 
     def record_fallback(self, module: str, reason: str) -> None:
         normalized = module.strip().lower()
@@ -282,18 +331,42 @@ class FrameworkOperatorIntegration:
             )
 
     def _persist_readback(self) -> None:
+        if self._defer_persist and self._persistence_pid != os.getpid():
+            return
         directory = os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
         if not directory:
             return
         target = Path(directory)
-        target.mkdir(parents=True, exist_ok=True)
         path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(self.readback(), indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        temporary.replace(path)
+        payload = json.dumps(self.readback(), indent=2, sort_keys=True)
+        missing: list[Path] = []
+        parent = target
+        while not parent.exists() and parent != parent.parent:
+            missing.append(parent)
+            parent = parent.parent
+        created: list[Path] = []
+        try:
+            for parent in reversed(missing):
+                try:
+                    parent.mkdir()
+                except FileExistsError:
+                    if not parent.is_dir():
+                        raise
+                else:
+                    created.append(parent)
+            stream = NamedTemporaryFile(mode="w", encoding="utf-8", dir=target, delete=False)
+            temporary = Path(stream.name)
+            try:
+                with stream:
+                    stream.write(payload)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except BaseException:
+            for parent in reversed(created):
+                with suppress(OSError):
+                    parent.rmdir()
+            raise
 
 
 def _contains_triton(value: Any) -> bool:
