@@ -66,12 +66,23 @@ def _fake_ffn_class(name: str) -> type:
 
 
 @pytest.fixture(autouse=True)
-def clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
+def clean_state() -> None:
+    """Isolate process state both ways.
+
+    ``install_from_config`` writes ``os.environ`` directly (that is the point),
+    so the fixture snapshots and restores the names it touches instead of relying
+    on another test's cleanup.
+    """
+    watched = (MODE_ENV, *EXPORTED_ENVIRON)
+    saved = {name: os.environ.pop(name, None) for name in watched}
     clear_active_integration("megatron")
-    for name in (MODE_ENV, *EXPORTED_ENVIRON):
-        monkeypatch.delenv(name, raising=False)
     yield
     clear_active_integration("megatron")
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
 
 
 def _observe(tmp_path: Path, **extra) -> ArealConfig:

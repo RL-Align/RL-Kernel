@@ -17,6 +17,7 @@ dependencies = [
     "torch>=2.4.1",
     "tabulate",
     "numpy",
+    "omegaconf>=2.3,<3",
     "accelerate",
     "transformers==5.13.1",
 ]
