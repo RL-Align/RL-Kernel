@@ -143,6 +143,10 @@ class RoPESM90Op:
                 "RoPESM90Op requires Hopper (SM90) CUDA; "
                 f"got compute capability {torch.cuda.get_device_capability(x.device)}"
             )
+        if x.numel() == 0:
+            # There are no rows to rotate. An empty sequence would also make
+            # _rope_table divide by a zero table length.
+            return x.clone()
         return _RoPEFunction.apply(x, positions, theta)
 
 
@@ -169,6 +173,8 @@ class RocmDeterministicRoPEOp:
             raise RuntimeError("ROCm deterministic RoPE requires a GPU tensor")
         if x.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("ROCm deterministic RoPE requires FP16 or BF16")
+        if x.numel() == 0:
+            return x.clone()
         return _RoPEFunction.apply(x, positions, theta)
 
 
