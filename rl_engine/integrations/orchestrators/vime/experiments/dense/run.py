@@ -70,8 +70,9 @@ def validate_config(config: Mapping[str, Any]) -> None:
         "world_size": 8,
     }
     for name, value in expected.items():
-        if training.get(name) != value:
-            raise ValueError(f"training.{name} must be {value!r}")
+        actual = training.get(name)
+        if type(actual) is not int or actual != value:
+            raise ValueError(f"training.{name} must be the integer {value!r}; got {actual!r}")
     top_p = float(rollout.get("top_p", 1.0))
     temperature = float(rollout.get("temperature", 1.0))
     if not 0.0 < top_p <= 1.0:

@@ -278,7 +278,7 @@ def _validate_pcp_readbacks(readbacks, topology, arm):
     cp = int(topology.get("rollout_cp", 1))
     if cp == 1 or _side(str(arm[CASE_FIELDS["attention"]]), "rollout") != "rl_kernel":
         return {"passed": True, "required": False, "errors": []}
-    tp = int(topology["rollout_tp"])
+    tp = topology["rollout_tp"]
     expected_per_rank = tp * int(topology["rollout_engines"])
     counts = [0] * cp
     errors = []
@@ -560,6 +560,18 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
     arm = manifest.get("arm")
     if not isinstance(arm, Mapping):
         raise ValueError("manifest.arm is missing")
+    topology = manifest.get("topology")
+    if not isinstance(topology, Mapping):
+        raise ValueError("manifest.topology must be an object")
+    training_tp = topology.get("tp")
+    if type(training_tp) is not int or training_tp <= 0:
+        raise ValueError(f"manifest.topology.tp must be a positive integer; got {training_tp!r}")
+    if "rollout_tp" in topology or topology.get("rollout_cp", 1) != 1:
+        rollout_tp = topology.get("rollout_tp")
+        if type(rollout_tp) is not int or rollout_tp <= 0:
+            raise ValueError(
+                f"manifest.topology.rollout_tp must be a positive integer; got {rollout_tp!r}"
+            )
     log_text = (run_dir / "run.log").read_text(encoding="utf-8", errors="replace")
     records = _parse_runtime_records(log_text)
     require_zero = all(str(arm[CASE_FIELDS[module]]) == "R/R" for module in MODULES)
@@ -567,7 +579,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
     pd_disaggregation = _validate_pd_disaggregation(manifest, log_text)
     raw_readbacks = _load_readbacks(run_dir / "readbacks")
     readbacks = _validate_readbacks(raw_readbacks, arm, log_text)
-    pcp = _validate_pcp_readbacks(raw_readbacks, manifest["topology"], arm)
+    pcp = _validate_pcp_readbacks(raw_readbacks, topology, arm)
     runtime_logprobs = _validate_runtime_logprobs(
         records["step"],
         int(manifest["num_rollout"]),
@@ -577,8 +589,8 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
     logprobs = _compare_mismatch_sidecars(
         run_dir / "mismatch-sidecars",
         require_exact=require_zero,
-        tensor_parallel_size=int(manifest["topology"]["tp"]),
-        context_parallel_size=int(manifest["topology"]["cp"]),
+        tensor_parallel_size=training_tp,
+        context_parallel_size=int(topology["cp"]),
     )
     global_errors = list(runtime_logprobs["errors"])
     status_path = run_dir / "ray-status.txt"
@@ -617,9 +629,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         for index in range(max(0, len(train_command) - 1))
     ):
         global_errors.append("train command does not explicitly select GRPO")
-    topology = manifest.get("topology")
     global_errors.extend(_validate_topology(topology))
-    topology = topology if isinstance(topology, Mapping) else {}
     required_command_pairs = [
         ("--actor-num-gpus-per-node", "8"),
         ("--rollout-num-gpus", "8"),

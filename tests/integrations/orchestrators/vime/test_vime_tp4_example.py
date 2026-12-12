@@ -31,6 +31,7 @@ from rl_engine.integrations.orchestrators.vime.experiments.dense.validate_run im
     _validate_pd_disaggregation,
     _validate_readbacks,
     _validate_topology,
+    validate_run,
 )
 
 
@@ -444,3 +445,26 @@ def test_unknown_provider_path_is_rejected_by_the_example_and_the_validator():
     assert not _configures_linear_logp_provider(
         ["--linear-logp-provider", "other.linear_logp.provider"]
     )
+
+
+@pytest.mark.parametrize("tp", [0, -1, True, 4.0, "4", None])
+def test_example_rejects_invalid_training_tp(tp):
+    config = json.loads(run.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    config["training"]["tensor_model_parallel_size"] = tp
+
+    with pytest.raises(ValueError, match="training.tensor_model_parallel_size"):
+        run.validate_config(config)
+
+
+@pytest.mark.parametrize(("field", "tp"), [("tp", "4"), ("tp", 0), ("rollout_tp", 4.0)])
+def test_validator_rejects_invalid_tp_before_reading_runtime_artifacts(tmp_path, field, tp):
+    topology = {"tp": 4, "rollout_tp": 4}
+    topology[field] = tp
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"arm": {}, "topology": topology}), encoding="utf-8"
+    )
+
+    with pytest.raises(
+        ValueError, match=rf"manifest\.topology\.{field} must be a positive integer"
+    ):
+        validate_run(tmp_path)

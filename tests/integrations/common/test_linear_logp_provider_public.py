@@ -209,6 +209,68 @@ def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
     }
 
 
+def test_structural_logp_without_a_tp_group_stays_local_in_a_distributed_worker(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda **kwargs: 2)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kwargs: 8)
+    request = _structural_request()
+
+    result = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+    assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=6"
+
+
+def test_structural_logp_reports_tp_coordinates_from_the_group():
+    group = types.SimpleNamespace(rank=lambda: 2, size=lambda: 4)
+    request = _structural_request(tensor_parallel_group=group)
+    request.context.vocab_partition = types.SimpleNamespace(
+        local_start=12, local_size=6, padded_size=24, real_size=23
+    )
+
+    result = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+    assert result.contract_id == "linear_logp:tp=4:cp=1:vocab=24"
+    assert result.provenance["request"]["tp_world_size"] == 4
+    assert result.provenance["request"]["tp_rank"] == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("tp_world_size", "1"),
+        ("tp_world_size", 1.0),
+        ("tp_world_size", True),
+        ("tp_world_size", 0),
+        ("tp_rank", "wrong"),
+        ("tp_rank", False),
+        ("tp_rank", -1),
+        ("tp_rank", 1),
+    ],
+)
+def test_logp_rejects_malformed_tp_coordinates_in_both_paths(field, value):
+    metadata = {field: value}
+    structural = _structural_request(metadata=metadata)
+    dense = types.SimpleNamespace(
+        logits=torch.zeros(2, 6),
+        target_ids=structural.target_ids,
+        token_layout=structural.token_layout,
+        metadata=metadata,
+    )
+
+    with pytest.raises(ValueError, match=field):
+        common_provider._provider_impl(structural, linear_logp=_StructuralLinearLogp())
+    with pytest.raises(ValueError, match=field):
+        common_provider._contract_for_request(dense)
+
+
+def test_structural_logp_rejects_tp_metadata_disagreeing_with_the_group():
+    group = types.SimpleNamespace(rank=lambda: 2, size=lambda: 4)
+    request = _structural_request(tensor_parallel_group=group, metadata={"tp_rank": 1})
+
+    with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="TP group rank=2"):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+
 def test_structural_logp_rejects_non_mapping_metadata():
     request = _structural_request(metadata="not-a-mapping")
 

@@ -105,14 +105,42 @@ def _request_tensor(request: Any, name: str) -> torch.Tensor:
 
 
 def _tp_coordinates(tp_group: Any) -> tuple[int, int]:
-    if tp_group is not None and hasattr(tp_group, "rank") and hasattr(tp_group, "size"):
-        return int(tp_group.rank()), int(tp_group.size())
-
     import torch.distributed as dist
 
-    if dist.is_available() and dist.is_initialized():
-        return dist.get_rank(group=tp_group), dist.get_world_size(group=tp_group)
-    return 0, 1
+    if tp_group is not None and hasattr(tp_group, "rank") and hasattr(tp_group, "size"):
+        rank, size = tp_group.rank(), tp_group.size()
+    elif dist.is_available() and dist.is_initialized():
+        rank, size = dist.get_rank(group=tp_group), dist.get_world_size(group=tp_group)
+    else:
+        return 0, 1
+    if type(size) is not int or size <= 0:
+        raise ValueError(f"TP group size must be a positive integer; got {size!r}")
+    if type(rank) is not int or not 0 <= rank < size:
+        raise ValueError(f"TP group rank must be an integer in [0, {size}); got {rank!r}")
+    return rank, size
+
+
+def _validate_tp_metadata(metadata: Mapping[str, Any], rank: int, size: int) -> None:
+    declared_size = metadata.get("tp_world_size")
+    if declared_size is not None:
+        if type(declared_size) is not int or declared_size <= 0:
+            raise ValueError(
+                f"metadata tp_world_size must be a positive integer; got {declared_size!r}"
+            )
+        if declared_size != size:
+            raise LinearLogpProviderUnavailable(
+                f"metadata tp_world_size={declared_size} disagrees with TP group size={size}"
+            )
+    declared_rank = metadata.get("tp_rank")
+    if declared_rank is not None:
+        if type(declared_rank) is not int or not 0 <= declared_rank < size:
+            raise ValueError(
+                f"metadata tp_rank must be an integer in [0, {size}); got {declared_rank!r}"
+            )
+        if declared_rank != rank:
+            raise LinearLogpProviderUnavailable(
+                f"metadata tp_rank={declared_rank} disagrees with TP group rank={rank}"
+            )
 
 
 def _tile_count(metadata: Mapping[str, Any], padded_vocab_size: int) -> int:
@@ -189,17 +217,7 @@ def _contract_for_request(request: Any) -> tuple[LogprobContract, int]:
         raise LinearLogpProviderUnavailable("token_layout does not describe local token ownership")
 
     tp_rank, tp_world_size = _tp_coordinates(getattr(request, "tensor_parallel_group", None))
-    declared_tp_rank = metadata.get("tp_rank")
-    declared_tp_world_size = metadata.get("tp_world_size")
-    if declared_tp_rank is not None and declared_tp_rank != tp_rank:
-        raise LinearLogpProviderUnavailable(
-            f"metadata tp_rank={declared_tp_rank} disagrees with TP group rank={tp_rank}"
-        )
-    if declared_tp_world_size is not None and declared_tp_world_size != tp_world_size:
-        raise LinearLogpProviderUnavailable(
-            "metadata tp_world_size="
-            f"{declared_tp_world_size} disagrees with TP group size={tp_world_size}"
-        )
+    _validate_tp_metadata(metadata, tp_rank, tp_world_size)
 
     _local_start, local_size, real_vocab_size, padded_vocab_size = _vocab_partition(
         request, logits, tp_rank, tp_world_size
@@ -301,6 +319,11 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             raise RuntimeError("linear_logp context must expose projection.weight")
         if partition is None:
             raise RuntimeError("linear_logp context must expose vocab_partition")
+        metadata = _metadata(request)
+        tp_group = getattr(request, "tensor_parallel_group", None)
+        tp_rank, tp_world_size = (0, 1) if tp_group is None else _tp_coordinates(tp_group)
+        _validate_tp_metadata(metadata, tp_rank, tp_world_size)
+        cp_rank, cp_world_size = _cp_coordinates(_token_layout(request))
         reuse_local_logits = bool(getattr(context, "reuse_local_logits", False))
         # Megatron's strict output-layer patch materializes the same local
         # padded-vocabulary logits that vLLM serves.  A context without the
@@ -311,7 +334,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         # projection.
         request_logits = getattr(request, "logits", None)
         keep_mask = getattr(request, "log_prob_keep_mask", None)
-        sparse_nucleus_ids = _metadata(request).get("top_p_sparse_token_ids")
+        sparse_nucleus_ids = metadata.get("top_p_sparse_token_ids")
         sparse_metric_entropy = None
         materialized_local_logits = (
             isinstance(request_logits, torch.Tensor)
@@ -364,7 +387,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
                     local_logits,
                     request.target_ids,
                     sparse_nucleus_ids,
-                    tp_group=getattr(request, "tensor_parallel_group", None),
+                    tp_group=tp_group,
                     vocab_start_index=int(partition.local_start),
                     global_vocab_size=int(partition.padded_size),
                     real_vocab_size=int(partition.real_size),
@@ -378,7 +401,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
                 scored = from_local_logits(
                     local_logits,
                     request.target_ids,
-                    tp_group=getattr(request, "tensor_parallel_group", None),
+                    tp_group=tp_group,
                     vocab_start_index=int(partition.local_start),
                     global_vocab_size=int(partition.padded_size),
                     real_vocab_size=int(partition.real_size),
@@ -398,7 +421,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
                 projection.weight,
                 request.target_ids,
                 getattr(projection, "bias", None),
-                tp_group=getattr(request, "tensor_parallel_group", None),
+                tp_group=tp_group,
                 vocab_start_index=int(partition.local_start),
                 global_vocab_size=int(partition.padded_size),
                 real_vocab_size=int(partition.real_size),
@@ -415,7 +438,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
                 strict_lse,
                 vocab_start_index=int(partition.local_start),
                 real_vocab_size=int(partition.real_size),
-                tp_group=getattr(request, "tensor_parallel_group", None),
+                tp_group=tp_group,
             )
             entropy_provenance = {
                 "backend_id": "rlkernel.strict-lse-metric-entropy.v1",
@@ -453,7 +476,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
                 entropy_request.logits,
                 request.target_ids,
                 contract=entropy_contract,
-                tp_group=getattr(request, "tensor_parallel_group", None),
+                tp_group=tp_group,
                 num_vocab_tiles=entropy_tiles,
                 with_entropy_grad=with_entropy_grad,
             )
@@ -475,25 +498,19 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             "lm_head_result_reused": reuse_local_logits,
             "entropy": entropy_provenance,
         }
-        metadata = _metadata(request)
-        cp_rank, cp_world_size = _cp_coordinates(_token_layout(request))
-        tp_world_size = metadata.get("tp_world_size")
-        tp_rank = metadata.get("tp_rank")
-        resolved_tp_world_size = 1 if tp_world_size is None else int(tp_world_size)
-        resolved_tp_rank = 0 if tp_rank is None else int(tp_rank)
         provenance["request"] = {
             "hidden_shape": list(hidden.shape),
             "hidden_dtype": str(hidden.dtype).replace("torch.", ""),
             "target_shape": list(request.target_ids.shape),
-            "tp_world_size": resolved_tp_world_size,
-            "tp_rank": resolved_tp_rank,
+            "tp_world_size": tp_world_size,
+            "tp_rank": tp_rank,
             "cp_world_size": cp_world_size,
             "cp_rank": cp_rank,
         }
         backend_id = str(provenance.get("actual_backend", linear_logp.backend_id))
         contract_id = (
             "linear_logp:"
-            f"tp={resolved_tp_world_size}:"
+            f"tp={tp_world_size}:"
             f"cp={cp_world_size}:"
             f"vocab={partition.padded_size}"
         )
