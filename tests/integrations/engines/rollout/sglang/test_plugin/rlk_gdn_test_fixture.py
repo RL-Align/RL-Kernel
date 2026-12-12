@@ -400,17 +400,14 @@ def _copy_mamba_state(native, req_pool, src, dst, *args, **kwargs):
 
 
 def register():
-    if (
-        not os.getenv("RLK_GDN_TEST_CONTROL")
-        or os.getenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER") != "1"
-    ):
+    if not os.getenv("RLK_GDN_TEST_CONTROL"):
         return
 
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
-    from rl_engine.integrations.engines.rollout.sglang import set_gdn_consumers
+    from rl_engine.integrations.engines.rollout.sglang import install_gdn_state_adapter
 
-    set_gdn_consumers(on_state=_on_state, on_processed_length=_on_length)
+    install_gdn_state_adapter(on_state=_on_state, on_processed_length=_on_length)
     sch = "sglang.srt.managers.scheduler.Scheduler."
     model = "sglang.srt.model_executor.model_runner.ModelRunner."
     pool = "sglang.srt.mem_cache.memory_pool."

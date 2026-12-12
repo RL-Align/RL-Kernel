@@ -6,15 +6,12 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable
 from functools import partial
 from threading import local
 from typing import TYPE_CHECKING, NamedTuple
 
 from torch import Tensor
-
-from .processed_length import register_processed_length_hook
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
@@ -64,12 +61,7 @@ _FORWARD_SCOPE = local()
 # --- Hook registration -----------------------------------------------------
 
 
-def register_state_adapter() -> None:
-    """Install the opt-in SGLang hooks for ordinary eager GDN."""
-    # Older editable installs may still point directly to this function.
-    if os.getenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER") != "1":
-        return
-
+def _register_state_hooks() -> None:
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
     from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
@@ -85,7 +77,6 @@ def register_state_adapter() -> None:
         HookType.AROUND,
     )
     HookRegistry.register(_LAYER_CACHE, _after_layer_cache, HookType.AFTER)
-    register_processed_length_hook()
 
 
 # --- Forward hooks ---------------------------------------------------------

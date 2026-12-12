@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.integrations.engines.rollout.sglang import processed_length, set_gdn_consumers
+from rl_engine.integrations.engines.rollout.sglang import processed_length
 
 pytestmark = pytest.mark.unit
 
@@ -74,11 +74,10 @@ def _batch(reqs, lengths, *, mode="extend", tick=1, request_rows=None, speculati
 
 
 @pytest.fixture
-def consumed():
+def consumed(monkeypatch):
     records = []
-    set_gdn_consumers(on_processed_length=records.append)
-    yield records
-    set_gdn_consumers()
+    monkeypatch.setattr(processed_length, "_processed_length_consumer", records.append)
+    return records
 
 
 def _process(batch, native, *, scheduler=None, overlap=False, graph=False):
@@ -243,7 +242,7 @@ def test_delivery_requires_native_success(consumed):
     assert consumed == [(2, 0, "request", 9, "completed")]
 
 
-def test_length_consumer_error_does_not_interrupt_later_rows(caplog):
+def test_length_consumer_error_does_not_interrupt_later_rows(caplog, monkeypatch):
     batch = _batch([_Req("first"), _Req("second")], [8, 11])
     records = []
     output = object()
@@ -258,11 +257,8 @@ def test_length_consumer_error_does_not_interrupt_later_rows(caplog):
             req.output_ids.append(198)
         return output
 
-    set_gdn_consumers(on_processed_length=consume)
-    try:
-        assert _process(batch, native, overlap=True) is output
-    finally:
-        set_gdn_consumers()
+    monkeypatch.setattr(processed_length, "_processed_length_consumer", consume)
+    assert _process(batch, native, overlap=True) is output
 
     assert records == [(1, 1, "second", 11, "completed")]
     assert "SGLang GDN length consumer failed at forward 1 row 0 (ValueError)" in caplog.text
@@ -271,11 +267,7 @@ def test_length_consumer_error_does_not_interrupt_later_rows(caplog):
 
 def test_unset_length_consumer_leaves_native_result_without_batch_metadata():
     output = object()
-    set_gdn_consumers(on_state=lambda _: None)
-    try:
-        assert _process(object(), lambda *_: output, scheduler=object()) is output
-    finally:
-        set_gdn_consumers()
+    assert _process(object(), lambda *_: output, scheduler=object()) is output
 
 
 @pytest.mark.parametrize("variant", ["graph", "mixed", "speculative", "non_gdn", "mis", "disagg"])

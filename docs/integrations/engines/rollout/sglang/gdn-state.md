@@ -7,33 +7,40 @@ stack and uses the existing stream ordering and completion checks.
 
 ## Configure consumers
 
-Install RL-Kernel in the SGLang environment and set
-`RL_KERNEL_SGLANG_GDN_STATE_ADAPTER=1`. If using the `SGLANG_PLUGINS` allowlist,
-include both `rl_kernel_gdn_state` and the consumer's plugin. The consumer can
-register this function in its own `sglang.srt.plugins` entry point.
-
-SGLang can discover the lightweight entry point even when the adapter is
-disabled. The entry point checks the switch before importing
-`rl_engine.integrations` or installing hooks. To skip the entry point entirely,
-set a `SGLANG_PLUGINS` allowlist that omits `rl_kernel_gdn_state`. Reinstall
-editable checkouts to refresh the entry point. The old registration function
-also checks the switch, but importing it still loads the integration package.
+Install RL-Kernel in the SGLang environment. The adapter has no plugin entry
+point of its own. Call `install_gdn_state_adapter` from the consuming plugin's
+`sglang.srt.plugins` registration function in each process that needs it.
+If you use the `SGLANG_PLUGINS` allowlist, include the consuming plugin.
 
 ```python
-from rl_engine.integrations.engines.rollout.sglang import set_gdn_consumers
-
-
 def register():
-    set_gdn_consumers(on_state=inspect_layer, on_processed_length=save_completion)
+    # Run this after the consuming plugin decides to enable GDN observation.
+    from rl_engine.integrations.engines.rollout.sglang import install_gdn_state_adapter
+
+    install_gdn_state_adapter(
+        on_state=inspect_layer,
+        on_processed_length=save_completion,
+    )
 ```
 
-Call `set_gdn_consumers` during plugin initialization in every process where
-the adapter runs. It replaces both callbacks for the current process and lasts
-until the next call or process exit. Each callback defaults to `None`, which
-skips constructing that callback's payload. Both callbacks run synchronously.
-Treat the callbacks as independent deliveries. State is delivered per layer
-during forward. Processed length is delivered per row after native result
-handling and has its own batch eligibility checks.
+SGLang applies registered hooks once after loading the plugins. Install during
+registration, before model initialization. The adapter checks SGLang v0.5.23's
+active plugin context and raises `RuntimeError` on a first installation outside
+registration. SGLang logs plugin registration errors and may continue startup.
+
+Pass the callbacks you need together. A state consumer installs only the
+layer and cache hooks. A length consumer installs only the result hook. An
+empty call does nothing. Repeating the same callback objects is safe. A
+different nonempty configuration raises `RuntimeError` and leaves the first
+installation in place. The callbacks are fixed for the process lifetime.
+
+The callbacks run synchronously and independently. State is delivered per
+layer during forward. Processed length is delivered per row after native
+result handling and has its own batch eligibility checks.
+
+If upgrading from the earlier draft, reinstall editable checkouts and the
+test plugin to refresh their entry point metadata. Remove `rl_kernel_gdn_state`
+from any allowlist and drop the old adapter environment variable.
 
 ## State borrow
 
@@ -156,9 +163,9 @@ docker run --rm --pull=never --gpus all --shm-size=1g \
   '
 ```
 
-The test plugin registers hooks and calls `set_gdn_consumers` only when the
-adapter is enabled and the test server sets `RLK_GDN_TEST_CONTROL`. Its logs
-and JSON traces are under the pytest base directory. The suite snapshots
+The test server loads only the test plugin. The plugin installs the adapter
+and its tracing hooks only when the server sets `RLK_GDN_TEST_CONTROL`.
+Logs and JSON traces are under the pytest base directory. The suite snapshots
 native slots and input offsets before the first layer callback and checks
 the order and count of layers and every delivered mapping against the native
 pool and batch metadata. It checks that each convolution and recurrent tensor
