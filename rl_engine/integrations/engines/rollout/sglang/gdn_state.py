@@ -66,6 +66,7 @@ _FORWARD_SCOPE = local()
 
 def register_state_adapter() -> None:
     """Install the opt-in SGLang hooks for ordinary eager GDN."""
+    # Older editable installs may still point directly to this function.
     if os.getenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER") != "1":
         return
 
@@ -134,6 +135,8 @@ def _after_layer_cache(
     ):
         return
 
+    # Consume the match before the callback can re-enter the same cache lookup.
+    _FORWARD_SCOPE.current = None
     state = GDNForwardState(
         layer_id,
         layer_cache.conv[0],
