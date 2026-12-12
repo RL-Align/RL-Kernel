@@ -1112,7 +1112,10 @@ class KernelRegistry:
         resolved = torch.device(device)
         if resolved.type in self._priority_map:
             return resolved.type
-        return "cpu"
+        raise RuntimeError(
+            f"unsupported device type {resolved.type!r}; expected one of "
+            f"{sorted(self._priority_map)}"
+        )
 
     def register_logprob_backend(
         self,
