@@ -33,7 +33,7 @@ from rl_engine.ops.autograd.canonical_backward import (
     active_session,
 )
 
-KERNEL_ID = "k31-mxfp4-tile8x128-sm90-v1"
+KERNEL_ID = "k31-mxfp4-tile16x128-sm90-v2"
 _SYMBOLS = (
     "grouped_gemm_fwd",
     "grouped_gemm_bwd_dx",
@@ -53,7 +53,11 @@ def _extension(device: torch.device) -> ModuleType:
         or torch.cuda.get_device_capability(device) != (9, 0)
     ):
         raise MXFP4ContractError("K31 grouped experts require NVIDIA Hopper SM90")
-    if _C is None or not all(hasattr(_C, "k31_mxfp4_" + s) for s in _SYMBOLS):
+    if (
+        _C is None
+        or getattr(_C, "k31_mxfp4_grouped_gemm_kernel_id", None) != KERNEL_ID
+        or not all(hasattr(_C, "k31_mxfp4_" + s) for s in _SYMBOLS)
+    ):
         raise RuntimeError("rebuild rl_engine._C with K31 MXFP4 grouped experts")
     return _C
 

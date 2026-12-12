@@ -787,14 +787,65 @@ def test_large_home_and_replay():
 
 
 @HOPPER
+def test_kernel_identity_matches_loaded_extension(monkeypatch):
+    key = "k31_mxfp4_grouped_gemm_kernel_id"
+    assert getattr(_C, key) == provenance(CFG)["actual_kernel"]
+    monkeypatch.setattr(_C, key, "k31-mxfp4-tile8x128-sm90-v1")
+    with pytest.raises(RuntimeError, match="rebuild"):
+        combine(rand(16, 3584), torch.ones(1, 16, device="cuda"))
+
+
+@HOPPER
+@pytest.mark.parametrize("n,k", [(6144, 3584), (3584, 3072)])
+def test_packed_dot_all_finite_scale_and_nibble_pairs(n, k):
+    # Isolate each nibble in the last K block with one-hot row inputs.
+    # Each E8M0 scale sees every E2M1 code that yields a finite weight.
+    row = torch.arange(n, device="cuda")
+    col = torch.arange(32, device="cuda")
+    scale = row % 255
+    code = (row[:, None] // 255 + col) % 16
+    overflow = ((scale[:, None] == 253) & ((code & 7) >= 6)) | (
+        (scale[:, None] == 254) & ((code & 7) >= 4)
+    )
+    code = code.masked_fill(overflow, 0)
+    raw = torch.zeros(1, n, k // 2, device="cuda", dtype=torch.uint8)
+    raw[0, :, -16:] = code[:, ::2] | (code[:, 1::2] << 4)
+    scales = torch.full((1, n, k // 32), 127, device="cuda", dtype=torch.uint8)
+    scales[0, :, -1] = scale
+    lut = torch.tensor([0.0, 0.5, 1, 1.5, 2, 3, 4, 6], device="cuda")
+    powers = torch.tensor([2.0**i for i in range(-127, 128)], device="cuda")
+    values = torch.where(code < 8, lut[code & 7], -lut[code & 7]) * powers[scale, None]
+    expected = torch.zeros_like(values) + values
+    ids = torch.zeros(32, device="cuda", dtype=torch.int32)
+    x = torch.zeros(32, k, device="cuda", dtype=BF)
+    x[col, k - 32 + col] = 1
+    for mx in (False, True):
+        bits(_C.k31_mxfp4_grouped_gemm_fwd(x, raw, scales, ids, mx), expected.T)
+    g = torch.zeros(32, n, device="cuda", dtype=BF)
+    selected = (col + 1) * 127 % n
+    g[col, selected] = 1
+    dx = torch.zeros_like(x, dtype=torch.float32)
+    dx[:, -32:] = expected[selected]
+    bits(_C.k31_mxfp4_grouped_gemm_bwd_dx(g, raw, scales, ids), dx)
+
+
+@HOPPER
 @pytest.mark.parametrize("profile", [W4A16, W4A8])
 @pytest.mark.parametrize("projection", [0, 1])
-def test_eight_row_reuse_matches_scalar_dots(banks, profile, projection):
+def test_expert_runs_match_single_row_dots(banks, profile, projection):
     w = banks[projection].weight
     _, n, k = w.shape
-    x = rand(19 * k + 1)[1:].reshape(19, k)
-    g = rand(19 * n + 1)[1:].reshape(19, n)
-    ids = torch.tensor([0] * 8 + [2] * 3 + [27] * 8, dtype=torch.int32, device="cuda")
+    # Exercise every tile width, mixed 16-row windows, a run spanning
+    # several windows and a short tail in the last expert.
+    lengths = [16, 9, 7, 1, 2, 4, 1, 8, 15, 33, 3]
+    experts = [0, 2, 3, 5, 6, 8, 13, 14, 15, 16, 27]
+    ids = torch.tensor(
+        [e for e, size in zip(experts, lengths, strict=True) for _ in range(size)],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    x = rand(len(ids) * k + 1)[1:].reshape(-1, k)
+    g = rand(len(ids) * n + 1)[1:].reshape(-1, n)
 
     def run(sel):
         return (
@@ -803,16 +854,16 @@ def test_eight_row_reuse_matches_scalar_dots(banks, profile, projection):
         )
 
     together = run(slice(None))
-    for start in range(0, len(x), 3):
-        sel = slice(start, start + 3)
+    for start in range(len(x)):
+        sel = slice(start, start + 1)
         for packed, scalar in zip(together, run(sel), strict=True):
             bits(packed[sel], scalar)
     misaligned = torch.empty(w._packed[0].numel() + 1, dtype=torch.uint8, device="cuda")[1:]
     misaligned = misaligned.view_as(w._packed[:1]).copy_(w._packed[:1])
     check = _C.k31_mxfp4_grouped_gemm_fwd(
-        x[:8], misaligned, w._scales[:1], ids[:8], profile == W4A8
+        x[:16], misaligned, w._scales[:1], ids[:16], profile == W4A8
     )
-    bits(together[0][:8], check)
+    bits(together[0][:16], check)
 
 
 @HOPPER

@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import socket
 import statistics
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -81,6 +83,60 @@ def baseline(v: Tensor, bank: K31GroupedWeight, mx: bool) -> Tensor:
     return torch.bmm(v.view(16, -1, v.shape[1]), w.transpose(1, 2)).view(-1, w.shape[1])
 
 
+def load_comparison(path: Path) -> ModuleType:
+    """Load one explicitly requested, trusted build with the same Python ABI."""
+    spec = importlib.util.spec_from_file_location("comparison._C", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if module is _C or not module.__file__ or not path.samefile(module.__file__):
+        raise RuntimeError("failed to load a distinct comparison extension")
+    return module
+
+
+def verify_bits(
+    previous: ModuleType,
+    x: Tensor,
+    p: Tensor,
+    banks: tuple[K31GroupedWeight, K31GroupedWeight],
+    mx: bool,
+    inv: Tensor,
+) -> dict[str, int]:
+    """Compare the exact packed path, including both unrounded FP32 projections and VJPs."""
+    t = len(p)
+    ids = torch.arange(16, device=x.device, dtype=torch.int32).repeat_interleave(t)
+    generator = torch.Generator(device=x.device).manual_seed(92422)
+    grad = torch.randn(t, 3584, device=x.device, dtype=x.dtype, generator=generator)
+    first, second = ((b.weight._packed, b.weight._scales, ids) for b in banks)
+
+    def run(lib: ModuleType) -> dict[str, Tensor]:
+        z = lib.k31_mxfp4_grouped_gemm_fwd(x, *first, mx)
+        h = lib.k31_mxfp4_situ(z.bfloat16(), None, None)[0]
+        y = lib.k31_mxfp4_grouped_gemm_fwd(h, *second, mx)
+        rows = y.bfloat16().index_select(0, inv.flatten())
+        out = lib.k31_mxfp4_ep_combine_fwd(rows, p)
+        dy, dp = lib.k31_mxfp4_ep_combine_bwd(rows, p, grad)
+        dy = dy.view(t, 16, 3584).transpose(0, 1).reshape(-1, 3584)
+        dh = lib.k31_mxfp4_grouped_gemm_bwd_dx(dy, *second)
+        dz = lib.k31_mxfp4_situ(z.bfloat16(), None, dh.bfloat16())[0]
+        dx = lib.k31_mxfp4_grouped_gemm_bwd_dx(dz, *first)
+        d_lat = lib.k31_mxfp4_ep_combine_fwd(dx.bfloat16().index_select(0, inv.flatten()), None)
+        return dict(z=z, h=h, y=y, out=out, dy=dy, dp=dp, dh=dh, dz=dz, dx=dx, d_lat=d_lat)
+
+    expected, actual = run(previous), run(_C)
+    counts = {}
+    for name, a in actual.items():
+        b = expected[name]
+        if a.shape != b.shape or a.dtype != b.dtype or not torch.isfinite(a).all():
+            raise AssertionError(f"invalid shape, dtype or nonfinite value at {name}")
+        view = torch.int16 if a.dtype == torch.bfloat16 else torch.int32
+        counts[name] = int((a.view(view) != b.view(view)).sum())
+        if counts[name]:
+            raise AssertionError(f"{counts[name]} different bit patterns at {name}")
+    return counts
+
+
 def case(
     t: int,
     profile: str,
@@ -88,6 +144,7 @@ def case(
     roof: float,
     warmups: int,
     samples: int,
+    previous: ModuleType | None = None,
 ) -> dict[str, Any]:
     cfg = K31MXFP4GroupedGemmContract(ep_size=32, profile=profile)
     x = torch.randn(t, 3584, device="cuda", dtype=torch.bfloat16).repeat(16, 1)
@@ -128,6 +185,8 @@ def case(
         metric["logical_gbps"] = traffic / (ms * 1e6)
         metric["fraction_copy_roof"] = metric["logical_gbps"] / roof
         stats[key] = metric
+    if previous is not None:
+        stats["packed_bit_differences"] = verify_bits(previous, x, p, banks, profile == W4A8, inv)
     return stats
 
 
@@ -145,12 +204,16 @@ def main() -> None:
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--seed", type=int, default=92422)
+    parser.add_argument(
+        "--compare-extension", type=Path, help="compare bits with a trusted earlier _C.so build"
+    )
     parser.add_argument("--json", type=Path, required=True)
     args = parser.parse_args()
     if args.warmups < 0 or args.samples < 1 or min(args.tokens) < 1:
         parser.error("positive tokens and samples, nonnegative warmups required")
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = False
+    previous = load_comparison(args.compare_extension) if args.compare_extension else None
     copy, roof = copy_roof(args.warmups, args.samples)
     banks = (make_bank("w13", 6144, 3584), make_bank("w2", 3584, 3072))
     before = hashes(banks)
@@ -180,10 +243,17 @@ def main() -> None:
             for p in (W4A16, W4A8)
         ],
     )
+    if previous is not None:
+        assert previous.__file__ and _C.__file__
+        previous_sha = hashlib.sha256(Path(previous.__file__).read_bytes()).hexdigest()
+        current_sha = hashlib.sha256(Path(_C.__file__).read_bytes()).hexdigest()
+        if current_sha == previous_sha:
+            raise ValueError("the two extension builds are identical")
+        report["comparison"] = dict(previous=previous_sha, current=current_sha, grad_seed=92422)
     args.json.parent.mkdir(parents=True, exist_ok=True)
     for profile in (W4A16, W4A8):
         for t in args.tokens:
-            result = case(t, profile, banks, roof, args.warmups, args.samples)
+            result = case(t, profile, banks, roof, args.warmups, args.samples, previous)
             cases.append(result)
             print(
                 profile,

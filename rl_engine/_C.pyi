@@ -2,6 +2,8 @@
 # This file is a type stub for the compiled C++ extension module.
 import torch
 
+k31_mxfp4_grouped_gemm_kernel_id: str
+
 def deterministic_collective_ipc_meta(
     tensor: torch.Tensor,
 ) -> tuple[list[int], int]: ...

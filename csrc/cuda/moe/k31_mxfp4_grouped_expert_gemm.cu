@@ -12,6 +12,7 @@
 #include <cuda_fp8.h>
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -60,10 +61,17 @@ __device__ __forceinline__ float scale(uint8_t c) {
   return __uint_as_float(c == 0 ? 0x00400000u : static_cast<unsigned>(c) << 23);
 }
 
-__device__ __forceinline__ float fp4(unsigned nibble) {
-  const unsigned mag = nibble & 7;
-  const unsigned exp = (0x76543200u >> (mag * 4)) & 15;
-  return __uint_as_float(((nibble & 8) << 28) | (mag ? (252 + exp) << 22 : 0));
+// One byte per magnitude for bits 29..22 of the positive FP32 value.
+// A selector nibble in __byte_perm uses its low three bits. Bits 3 and 2
+// of E2M1 supply the sign and bit 30 directly, including for negative zero.
+__device__ __forceinline__ unsigned fp4_fields(unsigned codes) {
+  return __byte_perm(0xfffefc00u, 0x03020100u, codes);
+}
+
+__device__ __forceinline__ float fp4(unsigned codes, unsigned fields, int i) {
+  const unsigned hi = ((codes >> (4 * i)) & 12u) << 28;
+  const unsigned lo = ((fields >> (8 * i)) & 255u) << 22;
+  return __uint_as_float(hi | lo);
 }
 
 __device__ __forceinline__ int64_t tid() {
@@ -78,132 +86,156 @@ __device__ __forceinline__ int expert(const int* ids, int row, int count) {
   return id >= 0 && id < count ? id : 0;
 }
 
-// A complete tile of eight rows from one expert can share each decoded
-// weight. Keep the scalar grid for mixed tiles, tails and unaligned storage.
-// This only changes data reuse. No output dot is split between threads.
-constexpr int kRows = 8;
-__device__ __forceinline__ bool uniform_tile(const int* ids, int row, int m) {
-  const int start = row - row % kRows;
-  if (start > m - kRows) return false;
-#pragma unroll
-  for (int i = 1; i < kRows; ++i) {
-    if (ids[start + i] != ids[start]) return false;
-  }
-  return true;
+// One CTA per candidate row and output tile. Within each 16-row window
+// only the first row of a contiguous expert run owns work. Every thread
+// sees the same row, so the branches around barriers are uniform.
+constexpr int kRows = 16;
+static_assert(kWidth % (2 * kThreads) == 0 && kHidden % (2 * kThreads) == 0);
+__device__ __forceinline__ int run_length(const int* ids, int row, int m, int id) {
+  if (row % kRows && ids[row - 1] == id) return 0;
+  const int limit = min(m - row, kRows - row % kRows);
+  int length = 1;
+  while (length < limit && ids[row + length] == id) ++length;
+  return length;
 }
 
-template <bool MX>
-__device__ __forceinline__ void shared_dot(const BF* x, const uint8_t* q, const uint8_t* qs,
-    const uint8_t* w, const uint8_t* ws, float* out, int64_t wr, int row, int n, int k) {
-  __shared__ float a[kRows][32];
-  float acc[kRows] = {};
+template <int Rows, bool MX>
+__device__ __forceinline__ void stage(float (&a)[Rows][32], const BF* x, const uint8_t* q,
+                                      int row, int length, int width, int b) {
+#pragma unroll
+  for (int t = threadIdx.x; t < Rows * 32; t += kThreads) {
+    // Repeat the last input for unused registers. No padded output is written.
+    const int r = row + min(t / 32, length - 1);
+    const int64_t off = static_cast<int64_t>(r) * width + b * 32 + t % 32;
+    if constexpr (MX) {
+      a[t / 32][t % 32] = __half2float(__nv_cvt_fp8_to_halfraw(q[off], __NV_E4M3));
+    } else {
+      a[t / 32][t % 32] = __bfloat162float(x[off]);
+    }
+  }
+}
+
+template <int Rows, bool MX>
+__device__ __forceinline__ void forward_dot(const BF* x, const uint8_t* q, const uint8_t* qs,
+    const uint8_t* w, const uint8_t* ws, float* out, int64_t wr, int row, int length, int n, int k) {
+  __shared__ float a[Rows][32];
+  __shared__ float sa[Rows];
+  float acc[Rows] = {};
   for (int b = 0; b < k / 32; ++b) {
-    const uint4 bytes = reinterpret_cast<const uint4*>(w)[wr * (k / 32) + b];
-    const float sw = scale(ws[wr * (k / 32) + b]);
+    const int64_t pos = wr * (k / 32) + b;
+    uint4 bytes;
+    // Misaligned buffers always take the single-row path.
+    if (Rows == 1 && (reinterpret_cast<uintptr_t>(w) & 15)) {
+      memcpy(&bytes, w + pos * 16, sizeof(bytes));
+    } else {
+      bytes = reinterpret_cast<const uint4*>(w)[pos];
+    }
+    const float sw = scale(ws[pos]);
     const unsigned words[] = {bytes.x, bytes.y, bytes.z, bytes.w};
     __syncthreads();
-#pragma unroll
-    for (int t = threadIdx.x; t < kRows * 32; t += kThreads) {
-      const int64_t idx = static_cast<int64_t>(row + t / 32) * k + b * 32 + t % 32;
-      if constexpr (MX) {
-        a[t / 32][t % 32] = __half2float(__nv_cvt_fp8_to_halfraw(q[idx], __NV_E4M3));
-      } else {
-        a[t / 32][t % 32] = __bfloat162float(x[idx]);
+    stage<Rows, MX>(a, x, q, row, length, k, b);
+    if constexpr (MX) {
+      if (threadIdx.x < Rows) {
+        const int r = row + min(static_cast<int>(threadIdx.x), length - 1);
+        sa[threadIdx.x] = scale(qs[static_cast<int64_t>(r) * (k / 32) + b]);
       }
     }
     __syncthreads();
-    float partial[kRows] = {};
+    float partial[Rows] = {};
 #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-      const float raw = fp4(words[i / 8] >> (4 * (i % 8)));
-      const float value = MX ? raw : __fmul_rn(raw, sw);
+    for (int g = 0; g < 8; ++g) {
+      const unsigned codes = words[g / 2] >> (16 * (g % 2));
+      const unsigned fields = fp4_fields(codes);
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        const float prod = __fmul_rn(a[r][i], value);
-        if constexpr (MX) partial[r] = __fadd_rn(partial[r], prod);
-        else acc[r] = __fadd_rn(acc[r], prod);
+      for (int i = 0; i < 4; ++i) {
+        const float raw = fp4(codes, fields, i);
+        const float value = MX ? raw : __fmul_rn(raw, sw);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+          const float prod = __fmul_rn(a[r][4 * g + i], value);
+          if constexpr (MX) partial[r] = __fadd_rn(partial[r], prod);
+          else acc[r] = __fadd_rn(acc[r], prod);
+        }
       }
     }
     if constexpr (MX) {
 #pragma unroll
-      for (int r = 0; r < kRows; ++r) {
-        const float sa = scale(qs[static_cast<int64_t>(row + r) * (k / 32) + b]);
-        acc[r] = __fadd_rn(acc[r], __fmul_rn(__fmul_rn(partial[r], sa), sw));
+      for (int r = 0; r < Rows; ++r) {
+        acc[r] = __fadd_rn(acc[r], __fmul_rn(__fmul_rn(partial[r], sa[r]), sw));
       }
     }
   }
 #pragma unroll
-  for (int r = 0; r < kRows; ++r) out[tid() + r * n] = acc[r];
+  for (int r = 0; r < Rows; ++r) {
+    if (r < length) out[tid() + r * n] = acc[r];
+  }
 }
 
 template <bool MX>
 __global__ void forward_kernel(const BF* x, const uint8_t* q, const uint8_t* qs,
                                const uint8_t* w, const uint8_t* ws, const int* ids,
                                float* out, int experts, int n, int k, int m) {
-  // Both projection widths are multiples of 128, so no partial block.
-  const int64_t idx = tid();
-  const int row = idx / n;
-  const int64_t wr = static_cast<int64_t>(expert(ids, row, experts)) * n + idx % n;
-  if ((reinterpret_cast<uintptr_t>(w) & 15) == 0 && uniform_tile(ids, row, m)) {
-    if (row % kRows == 0) shared_dot<MX>(x, q, qs, w, ws, out, wr, row, n, k);
-    return;
-  }
-  const int64_t xr = static_cast<int64_t>(row) * k;
-  float acc = 0.f;
-  for (int b = 0; b < k / 32; ++b) {
-    const float sw = scale(ws[wr * (k / 32) + b]);
-    float partial = 0.f;
+  const int row = tid() / n;
+  const int id = expert(ids, row, experts);
+  const int len = (reinterpret_cast<uintptr_t>(w) & 15) ? 1 : run_length(ids, row, m, id);
+  if (!len) return;
+  const int64_t wr = static_cast<int64_t>(id) * n + tid() % n;
+  if (len == 1) forward_dot<1, MX>(x, q, qs, w, ws, out, wr, row, len, n, k);
+  else if (len <= 4) forward_dot<4, MX>(x, q, qs, w, ws, out, wr, row, len, n, k);
+  else if (len <= 8) forward_dot<8, MX>(x, q, qs, w, ws, out, wr, row, len, n, k);
+  else forward_dot<16, MX>(x, q, qs, w, ws, out, wr, row, len, n, k);
+}
+
+// Adjacent K columns share one packed byte and one original scale.
+// Each lane keeps two independent accumulators in ascending N order.
+template <int K, int Rows>
+__device__ __forceinline__ void dx_dot(const BF* g, const uint8_t* w, const uint8_t* ws,
+                                       float* dx, int64_t first, int row, int col, int len, int n) {
+  __shared__ float a[Rows][32];
+  float acc[Rows][2] = {};
+  for (int b = 0; b < n / 32; ++b) {
+    __syncthreads();
+    stage<Rows, false>(a, g, nullptr, row, len, n, b);
+    __syncthreads();
+#pragma unroll 8
+    for (int j = 0; j < 32; ++j) {
+      const int64_t p = first + b * 32 + j;
+      const unsigned codes = w[p * (K / 2) + col / 2];
+      const unsigned fields = fp4_fields(codes);
+      const float sw = scale(ws[p * (K / 32) + col / 32]);
 #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-      const int col = 32 * b + i;
-      const unsigned byte = w[wr * (k / 2) + col / 2];
-      const float value = fp4(byte >> (4 * (i & 1)));
-      if constexpr (MX) {
-        const float a = __half2float(__nv_cvt_fp8_to_halfraw(q[xr + col], __NV_E4M3));
-        partial = __fadd_rn(partial, __fmul_rn(a, value));
-      } else {
-        acc = __fadd_rn(acc, __fmul_rn(__bfloat162float(x[xr + col]), __fmul_rn(value, sw)));
+      for (int c = 0; c < 2; ++c) {
+        const float v = __fmul_rn(fp4(codes, fields, c), sw);
+        const float weight = __bfloat162float(__float2bfloat16_rn(v));
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+          acc[r][c] = __fadd_rn(acc[r][c], __fmul_rn(a[r][j], weight));
+        }
       }
     }
-    if constexpr (MX) {
-      const float sa = scale(qs[xr / 32 + b]);
-      acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(partial, sa), sw));
-    }
-  }
-  out[idx] = acc;
-}
-
-template <int Rows>
-__device__ __forceinline__ void dx_dot(const BF* g, const uint8_t* w, const uint8_t* ws,
-                                      float* dx, int64_t start, int row, int col, int n, int k) {
-  float acc[Rows] = {};
-#pragma unroll 4
-  for (int j = 0; j < n; ++j) {
-    const unsigned byte = w[(start + j) * (k / 2) + col / 2];
-    const float v = fp4(byte >> (4 * (col & 1)));
-    const float sw = scale(ws[(start + j) * (k / 32) + col / 32]);
-    const float weight = __bfloat162float(__float2bfloat16_rn(__fmul_rn(v, sw)));
-#pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-      const float dy = __bfloat162float(g[static_cast<int64_t>(row + r) * n + j]);
-      acc[r] = __fadd_rn(acc[r], __fmul_rn(dy, weight));
-    }
   }
 #pragma unroll
-  for (int r = 0; r < Rows; ++r) dx[tid() + r * k] = acc[r];
+  for (int r = 0; r < Rows; ++r) {
+    if (r < len) {
+      float* ptr = dx + static_cast<int64_t>(row + r) * K + col;
+      ptr[0] = acc[r][0];
+      ptr[1] = acc[r][1];
+    }
+  }
 }
 
+template <int K>
 __global__ void dx_kernel(const BF* g, const uint8_t* w, const uint8_t* ws,
-                          const int* ids, float* dx, int experts, int n, int k, int m) {
-  const int64_t idx = tid();
-  const int row = idx / k;
-  const int col = idx % k;
-  const int64_t start = static_cast<int64_t>(expert(ids, row, experts)) * n;
-  if (uniform_tile(ids, row, m)) {
-    if (row % kRows == 0) dx_dot<kRows>(g, w, ws, dx, start, row, col, n, k);
-  } else {
-    dx_dot<1>(g, w, ws, dx, start, row, col, n, k);
-  }
+                          const int* ids, float* dx, int experts, int n, int m) {
+  const int row = tid() / (K / 2);
+  const int col = (tid() % (K / 2)) * 2;
+  const int id = expert(ids, row, experts);
+  const int len = run_length(ids, row, m, id);
+  if (!len) return;
+  const int64_t first = static_cast<int64_t>(id) * n;
+  if (len <= 2) dx_dot<K, 2>(g, w, ws, dx, first, row, col, len, n);
+  else if (len <= 8) dx_dot<K, 8>(g, w, ws, dx, first, row, col, len, n);
+  else dx_dot<K, 16>(g, w, ws, dx, first, row, col, len, n);
 }
 
 void projection(const Tensor& x, const Tensor& w, const Tensor& s, const Tensor& ids,
@@ -370,6 +402,10 @@ __global__ void param_grad(const BF* x, const float* d, const int* offsets, BF* 
 }
 }  // namespace
 
+const char* k31_mxfp4_grouped_gemm_kernel_id() {
+  return "k31-mxfp4-tile16x128-sm90-v2";
+}
+
 Tensor k31_mxfp4_grouped_gemm_fwd(const Tensor& x, const Tensor& w, const Tensor& s,
                                    const Tensor& ids, bool mx) {
   projection(x, w, s, ids, false);
@@ -400,9 +436,15 @@ Tensor k31_mxfp4_grouped_gemm_bwd_dx(const Tensor& g, const Tensor& w, const Ten
   const c10::cuda::CUDAGuard guard(g.device());
   auto dx = at::empty({g.size(0), w.size(2) * 2}, g.options().dtype(at::kFloat));
   if (!g.size(0)) return dx;
-  dx_kernel<<<blocks(dx.numel()), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
-      bf(g), w.data_ptr<uint8_t>(), s.data_ptr<uint8_t>(), ids.data_ptr<int>(),
-      dx.data_ptr<float>(), w.size(0), w.size(1), dx.size(1), g.size(0));
+  const int grid = blocks(dx.numel() / 2);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  auto launch = [&](auto kernel) {
+    kernel<<<grid, kThreads, 0, stream>>>(bf(g), w.data_ptr<uint8_t>(), s.data_ptr<uint8_t>(),
+                                         ids.data_ptr<int>(), dx.data_ptr<float>(),
+                                         w.size(0), g.size(1), g.size(0));
+  };
+  if (dx.size(1) == kWidth) launch(dx_kernel<kWidth>);
+  else launch(dx_kernel<kHidden>);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return dx;
 }

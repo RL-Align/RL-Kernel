@@ -670,6 +670,7 @@ std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool ch
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
 // Kimi K3.1 MXFP4 weight dequantization and reproducible epilogue.
 torch::Tensor k31_mxfp4_dequant_bf16(const torch::Tensor& packed, const torch::Tensor& scales);
+const char* k31_mxfp4_grouped_gemm_kernel_id();
 torch::Tensor k31_mxfp4_grouped_gemm_fwd(const torch::Tensor&, const torch::Tensor&,
     const torch::Tensor&, const torch::Tensor&, bool);
 torch::Tensor k31_mxfp4_grouped_gemm_bwd_dx(const torch::Tensor&, const torch::Tensor&,
@@ -794,6 +795,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.attr("k31_mxfp4_grouped_gemm_kernel_id") = py::str(k31_mxfp4_grouped_gemm_kernel_id());
     m.def("k31_mxfp4_grouped_gemm_fwd", &k31_mxfp4_grouped_gemm_fwd);
     m.def("k31_mxfp4_grouped_gemm_bwd_dx", &k31_mxfp4_grouped_gemm_bwd_dx);
     m.def("k31_mxfp4_ep_combine_fwd", &k31_mxfp4_ep_combine_fwd);
