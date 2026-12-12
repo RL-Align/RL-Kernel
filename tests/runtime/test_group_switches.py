@@ -78,7 +78,8 @@ def test_mode_resolution():
         IntegrationPlan.from_mode("relaxed", preset="dense-no-g5"),
     ],
 )
-def test_environment_plan_transitions(monkeypatch, plan):
+@pytest.mark.parametrize("readback_dir", [None, ""], ids=["none", "empty"])
+def test_environment_plan_transitions(monkeypatch, tmp_path, plan, readback_dir):
     group_env = (
         "RL_KERNEL_GROUPS",
         "RL_KERNEL_GROUP_MODE",
@@ -91,9 +92,11 @@ def test_environment_plan_transitions(monkeypatch, plan):
         "RL_KERNEL_ATTENTION_CASE",
         "RL_KERNEL_FFN_CASE",
         "RL_KERNEL_LOGP_CASE",
+        "RL_KERNEL_READBACK_DIR",
     ):
         monkeypatch.setenv(name, "stale")
-    configure_integration_environment(plan)
+    configure_integration_environment(plan, readback_dir=str(tmp_path))
+    assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
     assert integration_plan_from_environment() == plan
     assert os.environ.get("RL_KERNEL_PRESET") == plan.group_plan.preset
     assert plan.group_plan.validated == (
@@ -101,7 +104,8 @@ def test_environment_plan_transitions(monkeypatch, plan):
     )
     assert plan.group_plan.bitwise_consistent_eligible == (plan.group_plan.mode == "strict")
     legacy = IntegrationPlan.from_case_ids(attention="P/R", ffn="R/P")
-    configure_integration_environment(legacy)
+    configure_integration_environment(legacy, readback_dir=readback_dir)
+    assert os.getenv("RL_KERNEL_READBACK_DIR") is None
     assert all(name not in os.environ for name in group_env)
     assert integration_plan_from_environment() == legacy
     assert legacy.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
