@@ -53,6 +53,8 @@ from rl_engine.runtime.plan import apply_environment_updates, integration_enviro
 
 PROVIDER_STRICT_ENV = "VIME_RL_KERNEL_STRICT"
 
+VLLM_INTEGRATION_ENV = "RL_KERNEL_VLLM_INTEGRATION"
+
 #: Toggles that only mean something under ``strict``.  ``initialize_from_environment``
 #: reads the Megatron MoE and canonical-CP switches, so leaving them set outside
 #: strict would silently install strict-only operators.
@@ -66,7 +68,9 @@ _STRICT_ONLY_TOGGLES = (
 logger = logging.getLogger(__name__)
 
 
-def _runtime_environment_updates(config: ArealConfig | None) -> dict[str, str | None]:
+def _runtime_environment_updates(
+    config: ArealConfig | None, *, rollout: bool = False
+) -> dict[str, str | None]:
     if config is None:
         # The managed-name shape for "nothing configured": the off selection.
         config = ArealConfig(mode="off")
@@ -77,6 +81,7 @@ def _runtime_environment_updates(config: ArealConfig | None) -> dict[str, str | 
         CONSISTENCY_ENV: config.consistency_environment,
         "RL_KERNEL_READBACK_DIR": config.readback_dir,
         PROVIDER_STRICT_ENV: "1" if strict else None,
+        VLLM_INTEGRATION_ENV: "1" if config.enabled and rollout else None,
     }
     updates.update(
         {
@@ -154,4 +159,21 @@ def install_from_config(
     return integration
 
 
-__all__ = ["PROVIDER_STRICT_ENV", "export_runtime_environment", "install_from_config"]
+def export_rollout_environment(config: ArealConfig) -> dict[str, str]:
+    """Return the explicit additions to the launcher's rollout environment."""
+    if not config.enabled:
+        return {}
+    return {
+        name: value
+        for name, value in _runtime_environment_updates(config, rollout=True).items()
+        if value is not None
+    }
+
+
+__all__ = [
+    "PROVIDER_STRICT_ENV",
+    "VLLM_INTEGRATION_ENV",
+    "export_rollout_environment",
+    "export_runtime_environment",
+    "install_from_config",
+]

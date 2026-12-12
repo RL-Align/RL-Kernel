@@ -132,7 +132,27 @@ def test_worker_config_file_records_mode_and_readback(areal_config: Path, tmp_pa
     # The mode is carried on the plan and in the worker's JSON, never as an
     # environment variable: nothing reads RL_KERNEL_AREAL_MODE.
     assert plan.mode == "observe"
-    assert plan.environment == {"RL_KERNEL_READBACK_DIR": str(readback)}
+    assert "RL_KERNEL_AREAL_MODE" not in plan.environment
+    assert plan.environment["RL_KERNEL_READBACK_DIR"] == str(readback)
+
+
+def test_off_mode_exports_nothing(areal_config: Path, tmp_path: Path) -> None:
+    plan = _prepare(areal_config, tmp_path, mode="off")
+
+    assert plan.environment == {}
+    assert plan.mode == "off"
+
+
+def test_rollout_environment_enables_the_vllm_plugin(areal_config: Path, tmp_path: Path) -> None:
+    plan = _prepare(areal_config, tmp_path, mode="strict")
+
+    environment = plan.environment
+    assert environment["RL_KERNEL_VLLM_INTEGRATION"] == "1"
+    assert environment["RL_KERNEL_MODE"] == "strict"
+    assert environment["VIME_RL_KERNEL_STRICT"] == "1"
+    assert environment["RL_KERNEL_ATTENTION_CASE"] == "R/R"
+    assert environment["RL_KERNEL_FFN_CASE"] == "R/R"
+    assert environment["RL_KERNEL_LOGP_CASE"] == "R/R"
 
 
 def test_observe_without_a_readback_directory_is_refused(

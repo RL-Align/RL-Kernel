@@ -33,6 +33,7 @@ from rl_engine.integrations.orchestrators.areal.config import (
 from rl_engine.integrations.orchestrators.areal.install import (
     EXPORTED_ENVIRON,
     PROVIDER_STRICT_ENV,
+    VLLM_INTEGRATION_ENV,
     export_runtime_environment,
     install_from_config,
 )
@@ -541,16 +542,17 @@ def test_off_after_a_mode_leaves_no_stale_exports(tmp_path, monkeypatch, before_
     for name in CASE_ENVS:
         assert os.environ[name] == "P/P", name
     assert os.environ[CONSISTENCY_ENV] == resolve_consistency("off").to_environment_value()
-    # The managed set is the exported selection plus the strict-only toggles.
+    # The managed set is the exported selection plus the rollout and strict-only toggles.
     managed = (
         "RL_KERNEL_MODE",
         CONSISTENCY_ENV,
         READBACK_ENV,
+        VLLM_INTEGRATION_ENV,
         *CASE_ENVS,
         *STRICT_ONLY_EXPORTS,
     )
     assert set(managed) == set(EXPORTED_ENVIRON)
-    for name in STRICT_ONLY_EXPORTS + (READBACK_ENV,):
+    for name in STRICT_ONLY_EXPORTS + (READBACK_ENV, VLLM_INTEGRATION_ENV):
         assert name not in os.environ, name
     policy = rl_kernel_mode_policy()
     assert policy.mode is RLKernelMode.OFF

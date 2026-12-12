@@ -44,6 +44,10 @@ from rl_engine.integrations.orchestrators.areal.injection import (
     TRAINING_ROLES,
     select_injection,
 )
+from rl_engine.integrations.orchestrators.areal.install import (
+    EXPORTED_ENVIRON,
+    export_rollout_environment,
+)
 from rl_engine.integrations.orchestrators.areal.worker_entry import DEFAULT_SERVER_MODULE
 
 logger = logging.getLogger(__name__)
@@ -266,9 +270,7 @@ def prepare(
         yaml.safe_dump(rewritten, sort_keys=False, width=1_000_000), encoding="utf-8"
     )
 
-    environment: dict[str, str] = {}
-    if config.readback_dir:
-        environment["RL_KERNEL_READBACK_DIR"] = config.readback_dir
+    environment = export_rollout_environment(config)
 
     return LaunchPlan(
         config_path=config_path,
@@ -301,7 +303,7 @@ def main(
     if args.dry_run:
         return 0
     if run is None:
-        env = dict(os.environ)
+        env = {key: value for key, value in os.environ.items() if key not in EXPORTED_ENVIRON}
         env.update(plan.environment)
         return subprocess.call(plan.command, env=env)
     return run(plan.command, plan.environment)
