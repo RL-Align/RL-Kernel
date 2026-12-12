@@ -174,7 +174,7 @@ def norm_from_bins(bins):
     return math.sqrt(math.ldexp(float(total), -298))
 
 
-def install():
+def install(*, patch_attribute=setattr):
     from megatron.core.optimizer import clip_grads, optimizer
 
     if getattr(clip_grads, "_rlk_exact_norm", False):
@@ -197,6 +197,6 @@ def install():
         torch.distributed.all_reduce(bins, group=group)
         return norm_from_bins(bins.cpu().tolist())
 
-    clip_grads.get_grad_norm_fp32 = get_norm
-    optimizer.get_grad_norm_fp32 = get_norm
-    clip_grads._rlk_exact_norm = True
+    patch_attribute(clip_grads, "get_grad_norm_fp32", get_norm)
+    patch_attribute(optimizer, "get_grad_norm_fp32", get_norm)
+    patch_attribute(clip_grads, "_rlk_exact_norm", True)

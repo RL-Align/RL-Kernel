@@ -3,10 +3,12 @@
 
 import argparse
 import atexit
+import builtins
 import importlib
 import json
 import logging
 import os
+import sys
 import threading
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -679,57 +681,146 @@ def test_failed_callback_install_restores_the_environment(monkeypatch, previous)
     )
 
 
-@pytest.mark.parametrize("reuse_existing", [False, True], ids=["new", "reused"])
-def test_failed_canonical_cp_setup_after_registration(
-    monkeypatch, request, tmp_path, reuse_existing
-):
+@pytest.fixture
+def canonical_checkpoint(monkeypatch):
+    class GPTModel:
+        def forward(self): ...
+
+    class Embedding:
+        def forward(self): ...
+
+    class CheckpointFunction:
+        @staticmethod
+        def forward(): ...
+
+    def make_module(name, **attrs):
+        module = types.ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+        return module
+
+    def model_loss(): ...
+
+    def loss_module_loss(): ...
+
+    def get_batch(): ...
+
+    def get_norm(): ...
+
+    model = types.SimpleNamespace(loss_function=model_loss, get_batch=get_batch)
+    loss = types.SimpleNamespace(loss_function=loss_module_loss)
+    data = types.SimpleNamespace(get_batch=get_batch)
+    clip_grads = types.SimpleNamespace(get_grad_norm_fp32=get_norm)
+    optimizer = types.SimpleNamespace(get_grad_norm_fp32=get_norm)
+    core = make_module("megatron.core", parallel_state=object(), __path__=[])
+    make_module("megatron", core=core, __path__=[])
+    make_module("megatron.core.tensor_parallel.layers", VocabParallelEmbedding=Embedding)
+    strategy_name = "_replace_sharded_keys_with_state_dict_keys"
+
+    def native_strategy(state_dict, *_args):
+        return state_dict
+
+    strategy = make_module(
+        "megatron.core.dist_checkpointing.strategies.torch",
+        **{strategy_name: native_strategy},
+    )
+    make_module("megatron.core.models.gpt.gpt_model", GPTModel=GPTModel)
+    make_module(
+        "megatron.core.tensor_parallel.mappings",
+        reduce_from_tensor_model_parallel_region=lambda: None,
+    )
+    checkpoint_module = "megatron.core.tensor_parallel.random"
+    make_module(checkpoint_module, CheckpointFunction=CheckpointFunction)
+    make_module("megatron.core.optimizer", clip_grads=clip_grads, optimizer=optimizer)
+    make_module("vime", __path__=[])
+    make_module("vime.backends", __path__=[])
+    make_module("vime.backends.megatron_utils", model=model, loss=loss, data=data)
+
     class Attention(_FakeAttention):
         pass
 
-    original_forward = Attention.forward
-    registered, unregistered = _track_readback_registrations(monkeypatch, request)
     monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: (Attention,))
     monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: ())
-    readback_dir = str(tmp_path / "first")
+    native_forward = Attention.forward
+    native_checkpoint = vars(CheckpointFunction)["forward"]
+
+    def assert_clean(expected_strategy=native_strategy):
+        assert model.loss_function is model_loss
+        assert loss.loss_function is loss_module_loss
+        assert getattr(strategy, strategy_name) is expected_strategy
+        assert clip_grads.get_grad_norm_fp32 is get_norm
+        assert optimizer.get_grad_norm_fp32 is get_norm
+        assert not hasattr(clip_grads, "_rlk_exact_norm")
+        assert not hasattr(GPTModel, "_rlk_cp_parameter_grads")
+        assert vars(CheckpointFunction)["forward"] is native_checkpoint
+        assert data.get_batch is model.get_batch is get_batch
+
+    def assert_partial_patches(expected_integration):
+        assert get_active_integration("megatron") is expected_integration
+        assert Attention.forward is not native_forward
+        assert getattr(strategy, strategy_name) is not native_strategy
+        assert model.loss_function is loss.loss_function
+        assert model.loss_function is not model_loss
+
+    return types.SimpleNamespace(
+        attention=Attention,
+        native_forward=native_forward,
+        strategy=strategy,
+        strategy_name=strategy_name,
+        assert_clean=assert_clean,
+        assert_partial_patches=assert_partial_patches,
+        checkpoint_module=checkpoint_module,
+    )
+
+
+@pytest.mark.parametrize("reuse_existing", [False, True], ids=["new", "reused"])
+def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
+    monkeypatch, request, tmp_path, reuse_existing, canonical_checkpoint
+):
+    patched = canonical_checkpoint
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
     args = _callback_args(
         rl_kernel_miles_enabled="1",
         rl_kernel_attention_case="P/P",
         rl_kernel_ffn_case="P/P",
         rl_kernel_logp_case="P/P",
-        rl_kernel_readback_dir=readback_dir,
+        rl_kernel_readback_dir=str(tmp_path / "first"),
     )
-    existing = (
-        install_megatron_integration(_NATIVE_PLAN, readback_dir=readback_dir)
-        if reuse_existing
-        else None
-    )
-    forward_before = Attention.forward
+    existing = None
+    if reuse_existing:
+        existing = install_megatron_integration(
+            _NATIVE_PLAN, readback_dir=args.rl_kernel_readback_dir
+        )
+        megatron_runtime._install_torch_dist_object_compatibility()
+    previous_strategy = getattr(patched.strategy, patched.strategy_name)
+    forward_before = patched.attention.forward
     monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path / "previous"))
     monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
     environment_before = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
-    observed = []
+    original_import = builtins.__import__
 
-    def fail_canonical_cp():
-        integration = get_active_integration("megatron")
-        assert integration is not None and integration.plan == _NATIVE_PLAN
-        assert Attention.forward is not original_forward
-        assert registered == [integration._persist_readback]
-        observed.append(integration)
-        raise RuntimeError("canonical CP setup failed")
+    def fail_checkpoint_import(name, *args, **kwargs):
+        if name == patched.checkpoint_module:
+            patched.assert_partial_patches(existing)
+            assert registered == ([] if existing is None else [existing._persist_readback])
+            raise ImportError("CheckpointFunction deliberately unavailable")
+        return original_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(megatron_runtime.canonical_cp, "install", fail_canonical_cp)
-    with pytest.raises(RuntimeError, match="canonical CP setup failed"):
-        custom_megatron_init(args)
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", fail_checkpoint_import)
+        with pytest.raises(ImportError, match="CheckpointFunction deliberately unavailable"):
+            custom_megatron_init(args)
 
     assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == environment_before
     assert get_active_integration("megatron") is existing
     assert ("megatron" in state._ACTIVE) is reuse_existing
-    assert Attention.forward is forward_before
-    (failed_install,) = observed
-    assert unregistered == ([] if reuse_existing else [failed_install._persist_readback])
+    patched.assert_clean(previous_strategy)
+    assert patched.attention.forward is forward_before
+    assert not unregistered
     if not reuse_existing:
-        assert not hasattr(Attention, megatron_runtime._PATCH_MARKER)
+        assert not hasattr(patched.attention, megatron_runtime._PATCH_MARKER)
+        assert not list(tmp_path.iterdir())
         args.rl_kernel_ffn_case = "P/R"
         args.rl_kernel_readback_dir = str(tmp_path / "retry")
 
@@ -737,10 +828,10 @@ def test_failed_canonical_cp_setup_after_registration(
     retry = custom_megatron_init(args)
     assert get_active_integration("megatron") is retry
     assert retry.plan.cases["ffn"].case_id == args.rl_kernel_ffn_case
-    assert (retry is failed_install) is reuse_existing
+    assert (retry is existing) is reuse_existing
     assert os.environ["RL_KERNEL_READBACK_DIR"] == args.rl_kernel_readback_dir
     assert retry.matches_readback(args.rl_kernel_readback_dir)
-    assert Attention.forward is not original_forward
+    patched.assert_clean(previous_strategy)
     assert retry._persist_readback()
 
 
@@ -823,7 +914,7 @@ def test_callback_arguments_declare_every_config_field():
 def test_custom_megatron_init_passes_callback_plan_to_the_installer(monkeypatch):
     seen = []
 
-    def fake_initialize(args, *, plan=None, readback_dir=None):
+    def fake_initialize(args, *, plan=None, readback_dir=None, transaction=None):
         seen.append((args, plan, readback_dir))
         return "installed"
 

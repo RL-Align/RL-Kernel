@@ -60,6 +60,7 @@ class FrameworkOperatorIntegration:
         plan: IntegrationPlan,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
         readback_dir: str | None = None,
+        defer_readback: bool = False,
     ) -> None:
         self.framework = framework
         self.target = target
@@ -77,7 +78,8 @@ class FrameworkOperatorIntegration:
         self._lock = RLock()
         self._atexit_registered = False
         self._readback_released = False
-        if self._readback_dir:
+        self._readback_pending = defer_readback
+        if not defer_readback and self._readback_dir:
             atexit.register(self._persist_readback)
             self._atexit_registered = True
 
@@ -304,6 +306,10 @@ class FrameworkOperatorIntegration:
             _readback_disabled(readback_dir),
         )
 
+    def finish_readback_installation(self) -> None:
+        self._readback_pending = False
+        self._persist_readback()
+
     def release_readback(self) -> None:
         """Drop the exit hook so a discarded integration never writes its readback at exit.
 
@@ -335,7 +341,7 @@ class FrameworkOperatorIntegration:
         # ``release_readback``: a released integration never writes a file, and
         # two callers never share one temporary path.
         with self._lock:
-            if self._readback_released:
+            if self._readback_released or self._readback_pending:
                 return False
             if not self._atexit_registered:
                 atexit.register(self._persist_readback)

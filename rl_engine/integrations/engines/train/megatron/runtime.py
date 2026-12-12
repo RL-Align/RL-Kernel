@@ -5,13 +5,11 @@
 
 from __future__ import annotations
 
-import functools
 import importlib
 import io
 import os
 import pathlib
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable
 from types import MethodType
 from typing import Any
 
@@ -21,10 +19,10 @@ from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
 from rl_engine.integrations.common.state import (
-    clear_active_integration,
+    MegatronInstallTransaction,
     get_active_integration,
-    integration_installation,
-    set_active_integration,
+    megatron_installation,
+    pending_megatron_install,
 )
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
@@ -51,28 +49,41 @@ _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
 
 
+def _track_pending_undo(undo: Callable[[], None]) -> MegatronInstallTransaction | None:
+    pending = pending_megatron_install.get()
+    if pending is not None:
+        pending.add_undo(undo)
+    return pending
+
+
 def _replace_attribute(owner: Any, name: str, marker: str, value: Any) -> Callable[[], None]:
-    """Set ``owner.name = value``, keep the original under ``marker`` and return its undo."""
+    """Set the replacement and record its undo before modifying the owner."""
 
     owned = name in vars(owner)
-    setattr(owner, marker, getattr(owner, name))
+    original = getattr(owner, name)
+
+    def undo() -> None:
+        if marker not in vars(owner) and vars(owner).get(name) is not value:
+            return
+        if owned:
+            setattr(owner, name, original)
+        elif name in vars(owner):
+            delattr(owner, name)
+        if marker in vars(owner):
+            delattr(owner, marker)
+
+    pending = _track_pending_undo(undo)
     try:
+        setattr(owner, marker, original)
+        if pending is not None:
+            pending.check_owner()
         setattr(owner, name, value)
+        if pending is not None:
+            pending.check_owner()
     except BaseException:
-        delattr(owner, marker)
+        undo()
         raise
-    return functools.partial(_restore_attribute, owner, name, marker, owned=owned)
-
-
-def _restore_attribute(owner: Any, name: str, marker: str, *, owned: bool) -> None:
-    """Undo one marker-backed attribute replacement made by this install."""
-
-    original = getattr(owner, marker)
-    delattr(owner, marker)
-    if owned:
-        setattr(owner, name, original)
-    else:
-        delattr(owner, name)
+    return undo
 
 
 def _alignment_diagnostics_enabled() -> bool:
@@ -421,7 +432,12 @@ def _install_torch_dist_object_compatibility() -> None:
         return original(normalized, flat_mapping, rename_mapping)
 
     setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)
-    setattr(strategy, "_replace_sharded_keys_with_state_dict_keys", wrapped)
+    pending = pending_megatron_install.get()
+    name = "_replace_sharded_keys_with_state_dict_keys"
+    if pending is None:
+        setattr(strategy, name, wrapped)
+    else:
+        pending.patch_attribute(strategy, name, wrapped)
 
 
 class _DeterministicTensorParallelReduce(torch.autograd.Function):
@@ -723,8 +739,7 @@ def _patch_forward(
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
     wrapped.__doc__ = getattr(original, "__doc__", None)
-    setattr(cls, _PATCH_MARKER, original)
-    cls.forward = wrapped
+    _replace_attribute(cls, "forward", _PATCH_MARKER, wrapped)
 
 
 def _patch_strict_attention_projections(
@@ -1162,6 +1177,11 @@ def _patch_strict_logp_output_layer(
 
     wrapped.__name__ = getattr(original, "__name__", "forward")
     wrapped.__doc__ = getattr(original, "__doc__", None)
+
+    def undo_reusable_marker() -> None:
+        if _STRICT_LOGP_REUSABLE_MARKER in vars(linear_cross_entropy_cls):
+            delattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER)
+
     partial_undos: list[Callable[[], None]] = []
     try:
         partial_undos.append(
@@ -1169,10 +1189,11 @@ def _patch_strict_logp_output_layer(
                 linear_cross_entropy_cls, "forward", _STRICT_LOGP_OUTPUT_PATCH_MARKER, wrapped
             )
         )
+        pending = _track_pending_undo(undo_reusable_marker)
+        partial_undos.append(undo_reusable_marker)
         setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
-        partial_undos.append(
-            functools.partial(delattr, linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER)
-        )
+        if pending is not None:
+            pending.check_owner()
     except BaseException:
         for partial_undo in reversed(partial_undos):
             partial_undo()
@@ -1189,50 +1210,10 @@ def _apply_owned_patch(
     patch: Callable[[], Callable[[], None] | None],
     undo_actions: list[Callable[[], None]],
 ) -> None:
-    """Run one strict patch and queue its undo when this call installed it."""
-
+    count = len(undo_actions)
     undo = patch()
-    if undo is not None:
+    if undo is not None and len(undo_actions) == count:
         undo_actions.append(undo)
-
-
-def _patch_owned_forward(
-    cls: type[Any],
-    *,
-    integration: MegatronIntegration,
-    module: str,
-    undo_actions: list[Callable[[], None]],
-) -> None:
-    """Patch ``cls.forward`` and queue its undo when this install applied the patch."""
-
-    already_patched = hasattr(cls, _PATCH_MARKER)
-    owned_forward = "forward" in vars(cls)
-    try:
-        _patch_forward(cls, integration=integration, module=module)
-    finally:
-        if not already_patched and hasattr(cls, _PATCH_MARKER):
-            undo_actions.append(
-                functools.partial(
-                    _restore_attribute, cls, "forward", _PATCH_MARKER, owned=owned_forward
-                )
-            )
-
-
-def _undo_owned_patches(undo_actions: list[Callable[[], None]], failure: BaseException) -> None:
-    """Undo every queued patch after a failed install; ``failure`` is what propagates.
-
-    Each undo restores a different class, so one failing undo must not skip the
-    others.  Cleanup failures are attached to ``failure`` as notes instead of
-    replacing it.
-    """
-
-    for undo in reversed(undo_actions):
-        try:
-            undo()
-        except BaseException as undo_error:
-            add_note = getattr(failure, "add_note", None)
-            if callable(add_note):
-                add_note(f"RL-Kernel Megatron rollback step failed: {undo_error!r}")
 
 
 def install_megatron_integration(
@@ -1241,37 +1222,34 @@ def install_megatron_integration(
     attention_classes: Iterable[type[Any]] | None = None,
     ffn_classes: Iterable[type[Any]] | None = None,
     readback_dir: str | None = None,
+    transaction: MegatronInstallTransaction | None = None,
 ) -> MegatronIntegration:
-    """Install Attention, dense FFN and structural Logp routes in one actor.
+    """Install Attention, dense FFN and structural Logp routes in one actor."""
 
-    Each patch belongs to this install until it completes: when a later step
-    raises, the patches already applied are undone in reverse order before the
-    readback hook is released, so the classes stay native for a retry.
-    """
-
-    with _megatron_installation(
-        plan,
-        attention_classes=attention_classes,
-        ffn_classes=ffn_classes,
-        readback_dir=readback_dir,
-    ) as integration:
-        return integration
+    with megatron_installation(transaction) as tx:
+        return _prepare_megatron_integration(plan, attention_classes, ffn_classes, readback_dir, tx)
 
 
-@contextmanager
-def _megatron_installation(
+def _prepare_megatron_integration(
     plan: IntegrationPlan,
+    attention_classes: Iterable[type[Any]] | None,
+    ffn_classes: Iterable[type[Any]] | None,
+    readback_dir: str | None,
+    transaction: MegatronInstallTransaction,
     *,
-    attention_classes: Iterable[type[Any]] | None = None,
-    ffn_classes: Iterable[type[Any]] | None = None,
-    readback_dir: str | None = None,
-) -> Iterator[MegatronIntegration]:
-    with integration_installation():
-        existing = check_megatron_install_compatibility(plan, readback_dir)
-        if existing is not None:
-            yield existing
-            return
-        yield from _install_megatron_integration(plan, attention_classes, ffn_classes, readback_dir)
+    defer_readback: bool = False,
+) -> MegatronIntegration:
+    existing = check_megatron_install_compatibility(plan, readback_dir)
+    if existing is not None:
+        return existing
+    return _install_megatron_integration(
+        plan,
+        attention_classes,
+        ffn_classes,
+        readback_dir,
+        transaction,
+        defer_readback=defer_readback,
+    )
 
 
 def check_megatron_install_compatibility(
@@ -1303,7 +1281,10 @@ def _install_megatron_integration(
     attention_classes: Iterable[type[Any]] | None,
     ffn_classes: Iterable[type[Any]] | None,
     readback_dir: str | None,
-) -> Iterator[MegatronIntegration]:
+    pending: MegatronInstallTransaction,
+    *,
+    defer_readback: bool,
+) -> MegatronIntegration:
     resolved_attention = _unique_classes(
         _discover_attention_classes() if attention_classes is None else attention_classes
     )
@@ -1326,58 +1307,55 @@ def _install_megatron_integration(
             _provider_impl,
             linear_logp=LinearLogpWrapper(),
         )
+    pending.check_owner()
     integration = MegatronIntegration(
         plan,
         rl_kernel_operators=rl_kernel_operators,
         readback_dir=readback_dir,
+        defer_readback=defer_readback,
     )
-    undo_actions: list[Callable[[], None]] = []
     try:
-        _apply_owned_patch(_patch_layer_alignment_diagnostics, undo_actions)
-        if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-            _apply_owned_patch(_patch_strict_logp_output_layer, undo_actions)
-        if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-            _apply_owned_patch(_patch_strict_rocm_rope, undo_actions)
-            _apply_owned_patch(_patch_strict_attention_projections, undo_actions)
-            if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
-                _apply_owned_patch(_patch_strict_te_rms_norm, undo_actions)
-        for cls in resolved_attention:
-            _patch_owned_forward(
-                cls,
-                integration=integration,
-                module="attention",
-                undo_actions=undo_actions,
-            )
-        if resolved_attention:
-            integration.record_installed_hook(
-                "attention",
-                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
-            )
-        for cls in resolved_ffn:
-            _patch_owned_forward(
-                cls,
-                integration=integration,
-                module="ffn",
-                undo_actions=undo_actions,
-            )
-        if resolved_ffn:
-            integration.record_installed_hook(
-                "ffn",
-                ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
-            )
-        if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-            integration.record_installed_hook(
-                "logp",
-                "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
-                "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
-            )
-        set_active_integration("megatron", integration)
-        yield integration
-    except BaseException as install_error:
-        if get_active_integration("megatron") is integration:
-            clear_active_integration("megatron")
-        _undo_owned_patches([integration.release_readback, *undo_actions], install_error)
+        pending.check_owner()
+        if not defer_readback:
+            pending.add_undo(integration.release_readback)
+    except BaseException:
+        integration.release_readback()
         raise
+    pending.integration = integration
+    undo_actions = pending.undo_actions
+    _apply_owned_patch(_patch_layer_alignment_diagnostics, undo_actions)
+    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+        _apply_owned_patch(_patch_strict_logp_output_layer, undo_actions)
+    if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
+        _apply_owned_patch(_patch_strict_rocm_rope, undo_actions)
+        _apply_owned_patch(_patch_strict_attention_projections, undo_actions)
+        if plan.implementation_for("ffn", "training") is Implementation.RL_KERNEL:
+            _apply_owned_patch(_patch_strict_te_rms_norm, undo_actions)
+    for cls in resolved_attention:
+        _patch_forward(cls, integration=integration, module="attention")
+    if resolved_attention:
+        pending.check_owner()
+        integration.record_installed_hook(
+            "attention",
+            ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_attention),
+        )
+    for cls in resolved_ffn:
+        _patch_forward(cls, integration=integration, module="ffn")
+    if resolved_ffn:
+        pending.check_owner()
+        integration.record_installed_hook(
+            "ffn",
+            ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
+        )
+    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+        pending.check_owner()
+        integration.record_installed_hook(
+            "logp",
+            "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
+            "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
+        )
+    pending.check_owner()
+    return integration
 
 
 def initialize_from_environment(
@@ -1385,18 +1363,33 @@ def initialize_from_environment(
     *,
     plan: IntegrationPlan | None = None,
     readback_dir: str | None = None,
+    transaction: MegatronInstallTransaction | None = None,
 ) -> MegatronIntegration:
     """Vime-compatible custom-init entry point backed by the shared plan env."""
 
     from rl_engine.runtime.plan import integration_plan_from_environment
 
-    _install_torch_dist_object_compatibility()
     resolved_plan = plan if plan is not None else integration_plan_from_environment()
-    with _megatron_installation(resolved_plan, readback_dir=readback_dir) as integration:
+    canonical = os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1"
+    with megatron_installation(transaction) as tx:
+        integration = _prepare_megatron_integration(
+            resolved_plan, None, None, readback_dir, tx, defer_readback=True
+        )
+        if canonical or transaction is None:
+            _install_torch_dist_object_compatibility()
         if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
             _precompile_strict_attention_training(_args)
-        if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":
-            canonical_cp.install()
+        if canonical:
+            canonical_cp.install(patch_attribute=tx.patch_attribute)
+        tx.check_owner()
+        if tx.integration is integration:
+            tx.add_undo(integration.release_readback)
+            try:
+                integration.finish_readback_installation()
+                tx.check_owner()
+            except BaseException:
+                integration.release_readback()
+                raise
     return integration
 
 

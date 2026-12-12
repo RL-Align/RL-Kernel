@@ -19,6 +19,7 @@ class MegatronIntegration(FrameworkOperatorIntegration):
         *,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
         readback_dir: str | None = None,
+        defer_readback: bool = False,
     ) -> None:
         super().__init__(
             framework="megatron",
@@ -26,6 +27,7 @@ class MegatronIntegration(FrameworkOperatorIntegration):
             plan=plan,
             rl_kernel_operators=rl_kernel_operators,
             readback_dir=readback_dir,
+            defer_readback=defer_readback,
         )
 
     def attention(self, native: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
