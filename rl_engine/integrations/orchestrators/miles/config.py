@@ -38,7 +38,7 @@ def _callback_value(args: Any, field: str) -> Any:
 
 
 def _resolve_readback(args: Any) -> tuple[str | None, bool]:
-    """Return the readback directory and whether an explicit empty value disabled it."""
+    """Keep an omitted directory dynamic and distinguish it from explicit disablement."""
 
     value = _callback_value(args, CALLBACK_READBACK_FIELD)
     if value is None:

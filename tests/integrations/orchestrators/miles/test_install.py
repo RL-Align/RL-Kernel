@@ -385,19 +385,17 @@ def test_reinstall_same_plan_with_different_readback_raises(tmp_path, first, sec
         install_from_config(config(second), attention_classes=[], ffn_classes=[])
 
 
-def test_reinstall_after_exporting_the_readback_directory_is_idempotent(tmp_path):
-    first = install_from_config(_enabled_config(_NATIVE_PLAN), attention_classes=[], ffn_classes=[])
-    second = install_from_config(
-        _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path)),
-        attention_classes=[],
-        ffn_classes=[],
-    )
+def test_dynamic_reinstall_after_exporting_readback_directory_is_idempotent(monkeypatch, tmp_path):
+    config = _enabled_config(_NATIVE_PLAN)
+    first = install_from_config(config, attention_classes=[], ffn_classes=[])
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path))
+    second = install_from_config(config, attention_classes=[], ffn_classes=[])
 
     assert first is second
-    assert first.matches_readback(str(tmp_path))
+    assert first.matches_readback(None)
 
 
-def test_inherited_reinstall_fails_closed_when_the_environment_moves(monkeypatch, tmp_path):
+def test_pinned_reinstall_matches_the_explicit_path(monkeypatch, tmp_path):
     first, second = str(tmp_path / "first"), str(tmp_path / "second")
     integration = install_megatron_integration(
         _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=first
@@ -409,10 +407,9 @@ def test_inherited_reinstall_fails_closed_when_the_environment_moves(monkeypatch
             _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=second
         )
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", second)
-    with pytest.raises(RuntimeError, match="another readback directory"):
-        install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
-    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", first)
-    reinstall = install_megatron_integration(_NATIVE_PLAN, attention_classes=[], ffn_classes=[])
+    reinstall = install_megatron_integration(
+        _NATIVE_PLAN, attention_classes=[], ffn_classes=[], readback_dir=first
+    )
     assert reinstall is integration
     integration.release_readback()
 
@@ -546,7 +543,7 @@ def test_null_callback_readback_follows_changes_to_the_environment(monkeypatch, 
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(second))
     integration.attention(lambda payload: payload, "x")
     assert not integration.matches_readback(str(first))
-    assert integration.matches_readback(str(second))
+    assert not integration.matches_readback(str(second))
     [new_readback] = second.iterdir()
     assert new_readback.name == readback.name
     assert json.loads(new_readback.read_text())["operators"]["attention"]["call_count"] == 3
@@ -558,6 +555,29 @@ def test_null_callback_readback_follows_changes_to_the_environment(monkeypatch, 
     )
     assert reinstall is integration
     assert registrations == [integration._persist_readback]
+
+
+@pytest.mark.parametrize("pin_first", [False, True])
+def test_inherited_and_pinned_readback_conflict_even_at_the_same_path(
+    monkeypatch, tmp_path, pin_first
+):
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(first))
+    inherited = MilesConfig(enabled=True, plan=_NATIVE_PLAN, readback_dir=None)
+    pinned = MilesConfig(enabled=True, plan=_NATIVE_PLAN, readback_dir=str(first))
+    initial, conflicting = (pinned, inherited) if pin_first else (inherited, pinned)
+    integration = install_from_config(initial, attention_classes=[], ffn_classes=[])
+
+    with pytest.raises(RuntimeError, match="another readback directory"):
+        install_from_config(conflicting, attention_classes=[], ffn_classes=[])
+
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(second))
+    integration.attention(lambda value: value, "x")
+    destination = first if pin_first else second
+    [readback] = destination.glob("*.json")
+    assert json.loads(readback.read_bytes())["operators"]["attention"]["call_count"] == 1
+    if pin_first:
+        assert not second.exists()
 
 
 def test_explicit_callback_directory_stays_pinned(monkeypatch, tmp_path):

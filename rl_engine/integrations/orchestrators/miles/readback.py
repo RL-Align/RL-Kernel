@@ -135,7 +135,7 @@ def _worker_identity(
             problems.append(f"worker.{key} {actual!r} does not match file name {value!r}")
             return None, worker
     node = worker.get("node")
-    if not isinstance(node, str) or not node or worker_node_key(node) != node_key:
+    if not isinstance(node, str) or worker_node_key(node) != node_key:
         problems.append("worker.node does not match worker.node_key")
         return None, worker
     rank = worker.get("global_rank")

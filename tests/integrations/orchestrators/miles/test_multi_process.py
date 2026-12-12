@@ -10,11 +10,15 @@ import multiprocessing
 import os
 import subprocess
 import sys
+import threading
 from unittest.mock import patch
 
 import pytest
 
+from rl_engine.integrations.common import state
+from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.integrations.orchestrators.miles.readback import audit_readbacks, main
+from rl_engine.runtime.plan import IntegrationPlan
 
 _WORKERS = 3
 
@@ -137,9 +141,6 @@ def test_same_pid_on_two_nodes_and_standalone_rollout(tmp_path, monkeypatch):
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
 def test_forked_process_gets_a_fresh_readback_identity(tmp_path):
-    from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
-    from rl_engine.runtime.plan import IntegrationPlan
-
     integration = FrameworkOperatorIntegration(
         framework="megatron",
         target="training",
@@ -165,3 +166,100 @@ def test_forked_process_gets_a_fresh_readback_identity(tmp_path):
         assert child["process_id"] != parent["process_id"]
     finally:
         integration.release_readback()
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_forked_worker_must_execute_its_own_routes(tmp_path):
+    def operator():
+        return None
+
+    operator.backend_id = "rlkernel.test.logp"
+    operator.provenance = {"runtime_platform": "cuda"}
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=IntegrationPlan.from_case_ids(logp="R/P"),
+        rl_kernel_operators={"logp": operator},
+        readback_dir=str(tmp_path),
+    )
+    try:
+        integration.record_installed_hook("logp", "test_hook")
+        integration.record_profile_call("logp")
+        integration.execute("logp", operator)
+        integration.execute("logp", operator)
+        assert integration._persist_readback()
+        assert audit_readbacks(tmp_path, expected_workers=1, require_execution=True).healthy
+
+        def write_child_evidence():
+            assert integration._persist_readback()
+            assert not integration.readback()["profile_calls"]
+            with pytest.raises(RuntimeError, match="zero calls: logp"):
+                integration.assert_strict_ready()
+
+        process = multiprocessing.get_context("fork").Process(target=write_child_evidence)
+        _start_and_join_workers([process])
+
+        assert process.exitcode == 0
+        report = audit_readbacks(tmp_path, expected_workers=2, require_execution=True)
+        assert not report.healthy
+        [child] = [worker for worker in report.workers if worker.pid == process.pid]
+        assert child.hooks == ("logp",)
+        assert child.operators == {}
+        assert any("never executed" in problem for problem in child.problems), child.problems
+        assert integration.readback()["operators"]["logp"]["call_count"] == 2
+    finally:
+        integration.release_readback()
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_forked_worker_writes_with_contended_parent_locks(tmp_path):
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=IntegrationPlan.from_case_ids(),
+        rl_kernel_operators={},
+        readback_dir=str(tmp_path),
+    )
+    locked, release = threading.Event(), threading.Event()
+
+    def hold_locks():
+        with integration._lock, state._LOCK:
+            locked.set()
+            release.wait(timeout=15)
+
+    def write_child_readback():
+        assert state.get_active_integration("megatron") is integration
+        assert integration._persist_readback()
+
+    state.set_active_integration("megatron", integration)
+    holder = threading.Thread(target=hold_locks)
+    holder.start()
+    process = multiprocessing.get_context("fork").Process(target=write_child_readback)
+    try:
+        assert locked.wait(timeout=5)
+        try:
+            process.start()
+            assert holder.is_alive()
+        finally:
+            release.set()
+            holder.join(timeout=5)
+        process.join(timeout=10)
+        assert process.exitcode == 0
+        [child_file] = tmp_path.glob(f"megatron-training-{process.pid}--*.json")
+        assert json.loads(child_file.read_bytes())["worker"]["pid"] == process.pid
+    finally:
+        if process.pid is not None and process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+        state.clear_active_integration("megatron")
+        integration.release_readback()
+
+
+def test_empty_hostname_readback_round_trips(tmp_path, monkeypatch):
+    monkeypatch.setattr("socket.gethostname", lambda: "")
+    _install_in_worker(str(tmp_path), "P/P", release=True)
+
+    report = audit_readbacks(tmp_path, expected_workers=1, require_execution=True)
+    assert report.healthy, report.to_dict()
+    [worker] = report.workers
+    assert worker.worker["node"] == ""

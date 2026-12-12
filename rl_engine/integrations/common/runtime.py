@@ -107,10 +107,6 @@ def _resolve_readback_dir(value: str | None) -> str | None:
     return os.getenv("RL_KERNEL_READBACK_DIR", "").strip() or None
 
 
-def _readback_disabled(value: str | None) -> bool:
-    return value is not None and not value.strip()
-
-
 _PROCESS_IDS: dict[int, str] = {}
 _INTEGRATIONS: WeakSet[FrameworkOperatorIntegration] = WeakSet()
 
@@ -177,7 +173,7 @@ class FrameworkOperatorIntegration:
         self.framework = framework
         self.target = target
         self.plan = plan
-        self._readback_dir = readback_dir
+        self._readback_dir = None if readback_dir is None else readback_dir.strip()
         self._rl_kernel_operators = dict(rl_kernel_operators)
         self._counts: Counter[str] = Counter()
         self._profile_counts: Counter[str] = Counter()
@@ -199,6 +195,7 @@ class FrameworkOperatorIntegration:
         _INTEGRATIONS.add(self)
 
     def _reset_after_fork(self) -> None:
+        # Framework patches survive fork, but execution evidence belongs to the parent.
         self._lock = RLock()
         self._counts.clear()
         self._profile_counts.clear()
@@ -413,30 +410,22 @@ class FrameworkOperatorIntegration:
             )
 
     def matches_readback(self, readback_dir: str | None) -> bool:
-        """Whether this integration persists to the directory ``readback_dir`` requests."""
+        """Whether the caller requests the same dynamic, pinned, or disabled setting."""
 
         from rl_engine.integrations.common.state import (
             MegatronInstallTransaction,
-            get_committed_env,
             read_committed,
         )
 
-        def matches(directory: str | None) -> bool:
-            dynamic = get_committed_env("RL_KERNEL_READBACK_DIR", "").strip() or None
-            disabled = _readback_disabled(directory)
-            effective = None if disabled else directory or dynamic
-            requested = dynamic if readback_dir is None else readback_dir.strip() or None
-            return (effective, disabled) == (
-                requested,
-                _readback_disabled(readback_dir),
-            )
+        requested = None if readback_dir is None else readback_dir.strip()
 
         def matches_before_commit(tx: MegatronInstallTransaction) -> bool:
             if tx.readback_backfill is not None and tx.readback_backfill[0] is self:
-                return matches(tx.previous_readback_dir)
-            return matches(self._readback_dir)
+                return tx.previous_readback_dir == requested
+            return self._readback_dir == requested
 
-        return read_committed(lambda: matches(self._readback_dir), matches_before_commit)
+        return read_committed(lambda: self._readback_dir == requested, matches_before_commit)
+
 
     def stage_readback_installation(
         self,
