@@ -10,7 +10,8 @@ import importlib
 import io
 import os
 import pathlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from types import MethodType
 from typing import Any
 
@@ -20,6 +21,7 @@ from rl_engine.distributed.algorithms import canonical_cp
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 from rl_engine.integrations.common.operators import _strict_attention_projection_op
 from rl_engine.integrations.common.state import (
+    clear_active_integration,
     get_active_integration,
     integration_installation,
     set_active_integration,
@@ -1247,11 +1249,29 @@ def install_megatron_integration(
     readback hook is released, so the classes stay native for a retry.
     """
 
+    with _megatron_installation(
+        plan,
+        attention_classes=attention_classes,
+        ffn_classes=ffn_classes,
+        readback_dir=readback_dir,
+    ) as integration:
+        return integration
+
+
+@contextmanager
+def _megatron_installation(
+    plan: IntegrationPlan,
+    *,
+    attention_classes: Iterable[type[Any]] | None = None,
+    ffn_classes: Iterable[type[Any]] | None = None,
+    readback_dir: str | None = None,
+) -> Iterator[MegatronIntegration]:
     with integration_installation():
         existing = check_megatron_install_compatibility(plan, readback_dir)
         if existing is not None:
-            return existing
-        return _install_megatron_integration(plan, attention_classes, ffn_classes, readback_dir)
+            yield existing
+            return
+        yield from _install_megatron_integration(plan, attention_classes, ffn_classes, readback_dir)
 
 
 def check_megatron_install_compatibility(
@@ -1283,7 +1303,7 @@ def _install_megatron_integration(
     attention_classes: Iterable[type[Any]] | None,
     ffn_classes: Iterable[type[Any]] | None,
     readback_dir: str | None,
-) -> MegatronIntegration:
+) -> Iterator[MegatronIntegration]:
     resolved_attention = _unique_classes(
         _discover_attention_classes() if attention_classes is None else attention_classes
     )
@@ -1351,14 +1371,13 @@ def _install_megatron_integration(
                 "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
                 "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
             )
+        set_active_integration("megatron", integration)
+        yield integration
     except BaseException as install_error:
-        try:
-            _undo_owned_patches(undo_actions, install_error)
-        finally:
-            integration.release_readback()
+        if get_active_integration("megatron") is integration:
+            clear_active_integration("megatron")
+        _undo_owned_patches([integration.release_readback, *undo_actions], install_error)
         raise
-    set_active_integration("megatron", integration)
-    return integration
 
 
 def initialize_from_environment(
@@ -1373,11 +1392,11 @@ def initialize_from_environment(
 
     _install_torch_dist_object_compatibility()
     resolved_plan = plan if plan is not None else integration_plan_from_environment()
-    integration = install_megatron_integration(resolved_plan, readback_dir=readback_dir)
-    if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-        _precompile_strict_attention_training(_args)
-    if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":
-        canonical_cp.install()
+    with _megatron_installation(resolved_plan, readback_dir=readback_dir) as integration:
+        if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
+            _precompile_strict_attention_training(_args)
+        if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":
+            canonical_cp.install()
     return integration
 
 

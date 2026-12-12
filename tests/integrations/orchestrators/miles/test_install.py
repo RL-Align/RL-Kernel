@@ -679,6 +679,71 @@ def test_failed_callback_install_restores_the_environment(monkeypatch, previous)
     )
 
 
+@pytest.mark.parametrize("reuse_existing", [False, True], ids=["new", "reused"])
+def test_failed_canonical_cp_setup_after_registration(
+    monkeypatch, request, tmp_path, reuse_existing
+):
+    class Attention(_FakeAttention):
+        pass
+
+    original_forward = Attention.forward
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setattr(megatron_runtime, "_discover_attention_classes", lambda: (Attention,))
+    monkeypatch.setattr(megatron_runtime, "_discover_ffn_classes", lambda: ())
+    readback_dir = str(tmp_path / "first")
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_ffn_case="P/P",
+        rl_kernel_logp_case="P/P",
+        rl_kernel_readback_dir=readback_dir,
+    )
+    existing = (
+        install_megatron_integration(_NATIVE_PLAN, readback_dir=readback_dir)
+        if reuse_existing
+        else None
+    )
+    forward_before = Attention.forward
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path / "previous"))
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    environment_before = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    observed = []
+
+    def fail_canonical_cp():
+        integration = get_active_integration("megatron")
+        assert integration is not None and integration.plan == _NATIVE_PLAN
+        assert Attention.forward is not original_forward
+        assert registered == [integration._persist_readback]
+        observed.append(integration)
+        raise RuntimeError("canonical CP setup failed")
+
+    monkeypatch.setattr(megatron_runtime.canonical_cp, "install", fail_canonical_cp)
+    with pytest.raises(RuntimeError, match="canonical CP setup failed"):
+        custom_megatron_init(args)
+
+    assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == environment_before
+    assert get_active_integration("megatron") is existing
+    assert ("megatron" in state._ACTIVE) is reuse_existing
+    assert Attention.forward is forward_before
+    (failed_install,) = observed
+    assert unregistered == ([] if reuse_existing else [failed_install._persist_readback])
+    if not reuse_existing:
+        assert not hasattr(Attention, megatron_runtime._PATCH_MARKER)
+        args.rl_kernel_ffn_case = "P/R"
+        args.rl_kernel_readback_dir = str(tmp_path / "retry")
+
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    retry = custom_megatron_init(args)
+    assert get_active_integration("megatron") is retry
+    assert retry.plan.cases["ffn"].case_id == args.rl_kernel_ffn_case
+    assert (retry is failed_install) is reuse_existing
+    assert os.environ["RL_KERNEL_READBACK_DIR"] == args.rl_kernel_readback_dir
+    assert retry.matches_readback(args.rl_kernel_readback_dir)
+    assert Attention.forward is not original_forward
+    assert retry._persist_readback()
+
+
 @pytest.mark.parametrize("previous", [None, "stale"])
 def test_failed_config_install_restores_the_environment(monkeypatch, tmp_path, previous):
     config = _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path / "readback"))
