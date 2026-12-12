@@ -8,9 +8,11 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import threading
+import traceback
 from unittest.mock import patch
 
 import pytest
@@ -212,7 +214,7 @@ def test_forked_worker_must_execute_its_own_routes(tmp_path):
 
 
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
-def test_forked_worker_writes_with_contended_parent_locks(tmp_path):
+def test_forked_worker_writes_with_contended_parent_readback_lock(tmp_path):
     integration = FrameworkOperatorIntegration(
         framework="megatron",
         target="training",
@@ -223,11 +225,12 @@ def test_forked_worker_writes_with_contended_parent_locks(tmp_path):
     locked, release = threading.Event(), threading.Event()
 
     def hold_locks():
-        with integration._lock, state._LOCK:
+        with integration._lock:
             locked.set()
             release.wait(timeout=15)
 
     def write_child_readback():
+        assert state._PUBLISHED_SNAPSHOT["megatron"].pid == os.getpid()
         assert state.get_active_integration("megatron") is integration
         assert integration._persist_readback()
 
@@ -245,6 +248,7 @@ def test_forked_worker_writes_with_contended_parent_locks(tmp_path):
             holder.join(timeout=5)
         process.join(timeout=10)
         assert process.exitcode == 0
+        assert state._PUBLISHED_SNAPSHOT["megatron"].pid == os.getpid()
         [child_file] = tmp_path.glob(f"megatron-training-{process.pid}--*.json")
         assert json.loads(child_file.read_bytes())["worker"]["pid"] == process.pid
     finally:
@@ -253,6 +257,244 @@ def test_forked_worker_writes_with_contended_parent_locks(tmp_path):
             process.join(timeout=5)
         state.clear_active_integration("megatron")
         integration.release_readback()
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+@pytest.mark.parametrize("during_patch", [True, False], ids=["patch", "registration"])
+def test_fork_during_megatron_install_discards_pending_patches(tmp_path, monkeypatch, during_patch):
+    from rl_engine.integrations.engines.train.megatron import runtime
+    from rl_engine.integrations.orchestrators.miles.config import MilesConfig
+    from rl_engine.integrations.orchestrators.miles.install import install_from_config
+
+    class Attention:
+        def forward(self, value):
+            return value
+
+    directory = str(tmp_path)
+    config = MilesConfig(enabled=True, plan=IntegrationPlan.from_case_ids(), readback_dir=directory)
+    native_forward = Attention.forward
+    patch_forward = runtime._patch_forward
+    publish = state._publish_megatron_install
+
+    def install():
+        return install_from_config(config, attention_classes=[Attention], ffn_classes=[])
+
+    def fork_child(integration):
+        assert Attention.forward is not native_forward
+        assert state.get_active_integration("megatron") is None
+        assert Attention().forward("parent") == "parent"
+
+        def reinstall():
+            assert Attention.forward is native_forward
+            assert not hasattr(Attention, runtime._PATCH_MARKER)
+            assert state.get_active_integration("megatron") is None
+            assert not integration._persist_readback()
+            monkeypatch.setattr(runtime, "_patch_forward", patch_forward)
+            monkeypatch.setattr(state, "_publish_megatron_install", publish)
+            child_integration = install()
+            assert child_integration is not integration
+            assert child_integration.readback()["operators"] == {}
+
+        process = multiprocessing.get_context("fork").Process(target=reinstall)
+        _start_and_join_workers([process])
+        assert process.exitcode == 0
+        [child_file] = tmp_path.glob(f"megatron-training-{process.pid}--*.json")
+        assert json.loads(child_file.read_bytes())["operators"] == {}
+
+    def patch_then_fork(cls, *, integration, module):
+        patch_forward(cls, integration=integration, module=module)
+        fork_child(integration)
+
+    def fork_then_publish(tx):
+        fork_child(tx.integration)
+        publish(tx)
+
+    if during_patch:
+        monkeypatch.setattr(runtime, "_patch_forward", patch_then_fork)
+    else:
+        monkeypatch.setattr(state, "_publish_megatron_install", fork_then_publish)
+    try:
+        integration = install()
+        assert state.get_active_integration("megatron") is integration
+        assert Attention.forward is not native_forward
+        assert integration.readback()["operators"]["attention"]["call_count"] == 1
+    finally:
+        integration = state.get_active_integration("megatron")
+        if integration is not None:
+            integration.release_readback()
+        state.clear_active_integration("megatron")
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize(
+    "fork_point", ["marker", "before_publish", "owner_checked", "before_readback", "after_readback"]
+)
+def test_fork_resume_aborts_install_and_retries_once(tmp_path, monkeypatch, fork_point):
+    from rl_engine.integrations.engines.train.megatron import runtime
+    from rl_engine.integrations.orchestrators.miles.config import MilesConfig
+    from rl_engine.integrations.orchestrators.miles.install import install_from_config
+
+    child_pid = None
+    publish = state._publish_megatron_install
+    check_owner = state.MegatronInstallTransaction.check_owner
+    readback_dir = tmp_path / "readbacks"
+    config = MilesConfig(
+        enabled=True, plan=IntegrationPlan.from_case_ids(), readback_dir=str(readback_dir)
+    )
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path / "original"))
+
+    def fork_here():
+        nonlocal child_pid
+        child_pid = os.fork()
+        if child_pid == 0:
+            signal.alarm(30)
+
+    class ForkOnMarker(type):
+        def __setattr__(cls, name, value):
+            super().__setattr__(name, value)
+            if name == runtime._PATCH_MARKER and fork_point == "marker" and child_pid is None:
+                fork_here()
+
+    class Attention(metaclass=ForkOnMarker):
+        def forward(self, value):
+            return value
+
+    def fork_then_publish(tx):
+        if fork_point == "before_publish" and child_pid is None:
+            fork_here()
+        publish(tx)
+
+    def check_owner_then_fork(transaction):
+        check_owner(transaction)
+        if child_pid is None and sys._getframe(1).f_code is publish.__code__:
+            fork_here()
+
+    stage = runtime.MegatronIntegration.stage_readback_installation
+
+    def stage_readback_then_fork(integration, **kwargs):
+        if child_pid is None and fork_point == "before_readback":
+            fork_here()
+        stage(integration, **kwargs)
+        if child_pid is None and fork_point == "after_readback":
+            fork_here()
+
+    def install():
+        return install_from_config(config, attention_classes=[Attention], ffn_classes=[])
+
+    if fork_point == "owner_checked":
+        monkeypatch.setattr(state.MegatronInstallTransaction, "check_owner", check_owner_then_fork)
+    elif fork_point in ("before_readback", "after_readback"):
+        monkeypatch.setattr(
+            runtime.MegatronIntegration, "stage_readback_installation", stage_readback_then_fork
+        )
+    native_forward = Attention.forward
+    monkeypatch.setattr(state, "_publish_megatron_install", fork_then_publish)
+    try:
+        try:
+            integration = install()
+        except RuntimeError as error:
+            if child_pid != 0:
+                raise
+            assert str(error) == "Installation interrupted by fork in child process"
+        else:
+            assert child_pid != 0, "interrupted install returned in the child"
+
+        if child_pid == 0:
+            assert "megatron" not in state._PUBLISHED_SNAPSHOT
+            assert state.get_active_integration("megatron") is None
+            assert Attention.forward is native_forward
+            assert not hasattr(Attention, runtime._PATCH_MARKER)
+            assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path / "original")
+            child_integration = install()
+            assert state.get_active_integration("megatron") is child_integration
+            assert getattr(Attention, runtime._PATCH_MARKER) is native_forward
+            assert Attention().forward("child") == "child"
+            assert child_integration.readback()["operators"]["attention"]["call_count"] == 1
+            os._exit(0)
+
+        assert child_pid is not None
+        pid, child_status = os.waitpid(child_pid, 0)
+        child_pid = None
+        assert os.waitstatus_to_exitcode(child_status) == 0
+        assert state.get_active_integration("megatron") is integration
+        assert getattr(Attention, runtime._PATCH_MARKER) is native_forward
+        assert Attention().forward("parent") == "parent"
+        assert integration.readback()["operators"]["attention"]["call_count"] == 1
+        [child_file] = readback_dir.glob(f"megatron-training-{pid}--*.json")
+        assert json.loads(child_file.read_bytes())["operators"]["attention"]["call_count"] == 1
+    except BaseException:
+        if child_pid == 0:
+            traceback.print_exc()
+            os._exit(1)
+        raise
+    finally:
+        if child_pid:
+            os.waitpid(child_pid, 0)
+        integration = state.get_active_integration("megatron")
+        if integration is not None:
+            integration.release_readback()
+        state.clear_active_integration("megatron")
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_fork_rolls_back_megatron_install_in_another_thread(monkeypatch):
+    from rl_engine.integrations.engines.train.megatron import runtime
+
+    class Attention:
+        def forward(self, value):
+            return value
+
+    patched, finish_install, starting_fork, fork_returned = (threading.Event() for _ in range(4))
+    patch_forward = runtime._patch_forward
+    native_forward = Attention.forward
+
+    def patch_and_wait(cls, *, integration, module):
+        patch_forward(cls, integration=integration, module=module)
+        patched.set()
+        assert finish_install.wait(timeout=10)
+
+    def install():
+        runtime.install_megatron_integration(
+            IntegrationPlan.from_case_ids(), attention_classes=[Attention], ffn_classes=[]
+        )
+
+    def check_inherited_install():
+        assert Attention.forward is native_forward
+        assert not hasattr(Attention, runtime._PATCH_MARKER)
+        assert state.get_active_integration("megatron") is None
+
+    process = multiprocessing.get_context("fork").Process(target=check_inherited_install)
+
+    def start_child():
+        starting_fork.set()
+        process.start()
+        fork_returned.set()
+
+    monkeypatch.setattr(runtime, "_patch_forward", patch_and_wait)
+    installer = threading.Thread(target=install)
+    forker = threading.Thread(target=start_child)
+    installer.start()
+    try:
+        assert patched.wait(timeout=5)
+        forker.start()
+        assert starting_fork.wait(timeout=5)
+        assert fork_returned.wait(timeout=5)
+        assert installer.is_alive()
+    finally:
+        finish_install.set()
+        installer.join(timeout=5)
+        if forker.ident is not None:
+            forker.join(timeout=5)
+        if process.pid is not None:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+        state.clear_active_integration("megatron")
+
+    assert not installer.is_alive()
+    assert not forker.is_alive()
+    assert process.exitcode == 0
 
 
 def test_empty_hostname_readback_round_trips(tmp_path, monkeypatch):

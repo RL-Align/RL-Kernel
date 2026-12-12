@@ -18,6 +18,7 @@ import threading
 import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context
 from pathlib import Path
 
 import pytest
@@ -1512,6 +1513,154 @@ def test_callback_arguments_parse_into_a_resolved_config():
     assert defaults.enabled is False
     assert defaults.readback_dir is None
     assert defaults.readback_disabled is False
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("new_context", [False, True], ids=["same-context", "new-context"])
+def test_fork_during_canonical_cp_rolls_back_before_child_resumes(
+    monkeypatch, request, tmp_path, canonical_checkpoint, new_context
+):
+    patched = canonical_checkpoint
+    registered, _ = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path / "previous"))
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    previous_env = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_ffn_case="P/P",
+        rl_kernel_logp_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path / "parent"),
+    )
+    child_pid = None
+    original_import = builtins.__import__
+
+    def assert_pristine():
+        assert not state._PUBLISHED_SNAPSHOT
+        assert get_active_integration("megatron") is None
+        assert patched.attention.forward is patched.native_forward
+        assert not hasattr(patched.attention, megatron_runtime._PATCH_MARKER)
+        assert not registered
+        assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
+        patched.assert_clean()
+
+    def fork_during_checkpoint_import(name, *args, **kwargs):
+        nonlocal child_pid
+        if name == patched.checkpoint_module and child_pid is None:
+            patched.assert_partial_patches(None)
+            child_pid = Context().run(os.fork) if new_context else os.fork()
+            if child_pid == 0:
+                signal.alarm(30)
+                assert_pristine()
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "__import__", fork_during_checkpoint_import)
+        try:
+            try:
+                parent = custom_megatron_init(args)
+            except RuntimeError as error:
+                if child_pid != 0:
+                    raise
+                assert str(error) == "Installation interrupted by fork in child process"
+                assert_pristine()
+                monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+                args.rl_kernel_readback_dir = str(tmp_path / "child")
+                retry = custom_megatron_init(args)
+                assert get_active_integration("megatron") is retry
+                assert retry._persist_readback()
+                patched.assert_clean()
+                os._exit(0)
+
+            assert child_pid not in (None, 0)
+            child_status = os.waitpid(child_pid, 0)[1]
+            child_pid = None
+            assert os.waitstatus_to_exitcode(child_status) == 0
+            patched.assert_partial_patches(parent)
+            assert registered == [parent._persist_readback]
+            assert parent._persist_readback()
+        except BaseException:
+            if child_pid == 0:
+                traceback.print_exc()
+                os._exit(1)
+            raise
+        finally:
+            if child_pid:
+                os.waitpid(child_pid, 0)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_fork_after_reuse_commit_owner_check_aborts_child(
+    monkeypatch, request, tmp_path, canonical_checkpoint
+):
+    patched = canonical_checkpoint
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    existing = custom_megatron_init(args)
+    previous_strategy = getattr(patched.strategy, patched.strategy_name)
+    previous_forward = patched.attention.forward
+    [parent_readback] = tmp_path.glob("*.json")
+    previous_readback = parent_readback.read_bytes()
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    previous_env = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    transaction = state.MegatronInstallTransaction
+    check_owner = transaction.check_owner
+    commit = transaction.commit
+    child_pid = None
+
+    def assert_child_restored():
+        assert get_active_integration("megatron") is existing
+        patched.assert_clean(previous_strategy)
+        assert patched.attention.forward is previous_forward
+        assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
+        assert registered == [existing._persist_readback]
+        assert not unregistered
+
+    def check_then_fork(tx):
+        nonlocal child_pid
+        check_owner(tx)
+        if child_pid is None and sys._getframe(1).f_code is commit.__code__:
+            assert tx.integration is None
+            patched.assert_partial_patches(existing)
+            child_pid = os.fork()
+            if child_pid == 0:
+                signal.alarm(30)
+                assert_child_restored()
+
+    monkeypatch.setattr(transaction, "check_owner", check_then_fork)
+    try:
+        try:
+            reused = custom_megatron_init(args)
+        except RuntimeError as error:
+            if child_pid != 0:
+                raise
+            assert str(error) == "Installation interrupted by fork in child process"
+            assert_child_restored()
+            os._exit(0)
+
+        assert child_pid not in (None, 0), "interrupted reuse returned in the child"
+        status = os.waitpid(child_pid, 0)[1]
+        child_pid = None
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert reused is existing
+        patched.assert_partial_patches(existing)
+        assert list(tmp_path.glob("*.json")) == [parent_readback]
+        assert parent_readback.read_bytes() == previous_readback
+    except BaseException:
+        if child_pid == 0:
+            traceback.print_exc()
+            os._exit(1)
+        raise
+    finally:
+        if child_pid:
+            os.waitpid(child_pid, 0)
 
 
 @pytest.mark.parametrize("fail_first,fail_second", [(False, False), (True, False), (True, True)])
