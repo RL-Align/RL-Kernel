@@ -3,8 +3,7 @@
 
 """Runtime ``linear_logp`` provider shared by every Megatron training backend.
 
-The adapter accepts only structural objects. RL-Kernel never imports Vime;
-Vime owns token-row construction and loss composition, while this provider
+Callers own token-row construction and loss composition. The provider
 owns the numerical backend, TP reduction, and provenance.
 """
 
@@ -27,18 +26,19 @@ from rl_engine.contracts.operators.logprob import (
 )
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID, DEFAULT_NUM_VOCAB_TILES
 from rl_engine.runtime.plan import Implementation, operator_ablation_case
+from rl_engine.runtime.policy import RLKernelMode, rl_kernel_mode
 from rl_engine.runtime.registry import kernel_registry
 
 
 class LinearLogpProviderUnavailable(RuntimeError):
-    """Request Vime's native provider fallback in ``auto`` mode."""
+    """Request the caller's native provider fallback in ``auto`` mode."""
 
     linear_logp_provider_unavailable = True
 
 
 @dataclass(frozen=True)
 class LinearLogpResult:
-    """Structural result understood by Vime's provider boundary."""
+    """Result returned to the training caller."""
 
     logp: torch.Tensor
     entropy: torch.Tensor | None
@@ -295,21 +295,30 @@ def _metric_entropy_from_strict_lse(
     return entropy
 
 
-def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult:
-    """Compute Vime log-probabilities on the explicit TP/CP contract."""
+def _linear_logp_strict_enabled(env_var: str = "RL_KERNEL_LINEAR_LOGP_STRICT") -> bool:
+    configured = os.getenv("RL_KERNEL_MODE")
+    if configured is not None:
+        return rl_kernel_mode(configured) in {RLKernelMode.STRICT, RLKernelMode.AUDIT}
+    return os.getenv(env_var, "").strip().lower() in {"1", "true", "yes", "on"}
 
-    strict = os.getenv("VIME_RL_KERNEL_STRICT", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+
+def _provider_impl(
+    request: Any,
+    *,
+    linear_logp: Any = None,
+    strict: bool | None = None,
+    execution_role: str = "common_linear_logp",
+) -> LinearLogpResult:
+    """Compute training log-probabilities on the explicit TP/CP contract."""
+
+    if strict is None:
+        strict = _linear_logp_strict_enabled()
     context = getattr(request, "context", None)
     hidden = getattr(context, "hidden", None)
     projection = getattr(context, "projection", None)
     partition = getattr(context, "vocab_partition", None)
     if strict and not isinstance(hidden, torch.Tensor):
-        raise RuntimeError("strict Vime linear_logp request is missing structural context")
+        raise RuntimeError("strict linear_logp request is missing structural context")
     if linear_logp is None and strict and isinstance(hidden, torch.Tensor):
         linear_logp = _default_strict_linear_logp()
     if linear_logp is not None and isinstance(hidden, torch.Tensor):
@@ -486,7 +495,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             }
         provenance = dict(getattr(linear_logp, "provenance", {}))
         provenance["execution"] = {
-            "role": "vime_training_linear_logp",
+            "role": execution_role,
             "strict_backend": True,
             "top_p_replay": keep_mask is not None or sparse_nucleus_ids is not None,
             "cp_is_merge_axis": False,
@@ -522,7 +531,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
 
     if getattr(request, "log_prob_keep_mask", None) is not None:
         raise LinearLogpProviderUnavailable(
-            "RL-Kernel logp does not yet materialize Vime top-p replay masks"
+            "RL-Kernel logp does not yet materialize top-p replay masks"
         )
 
     contract, num_vocab_tiles = _contract_for_request(request)
@@ -562,7 +571,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         "cp_world_size": contract.sharding.cp_world_size,
     }
     provenance["execution"] = {
-        "role": "vime_training_linear_logp",
+        "role": execution_role,
         "strict_backend": True,
         "top_p_replay": False,
     }
@@ -586,8 +595,10 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
 _provider_impl.backend_id = BACKEND_ID  # type: ignore[attr-defined]
 
 
-def provider(request: Any) -> LinearLogpResult:
-    """Route Vime training logp through the active Megatron integration."""
+def provider(
+    request: Any, *, strict: bool | None = None, execution_role: str | None = None
+) -> LinearLogpResult:
+    """Route training logp through Megatron with optional caller configuration."""
 
     from rl_engine.integrations.common.linear_logp import use_linear_logp_case
     from rl_engine.integrations.common.state import (
@@ -608,9 +619,13 @@ def provider(request: Any) -> LinearLogpResult:
     if case.training is Implementation.PRODUCTION:
         raise RuntimeError(
             "the RL-Kernel linear_logp provider must not be configured for a "
-            "production Megatron logp route; omit --linear-logp-provider so "
-            "Vime executes calculate_log_probs_and_entropy directly"
+            "production Megatron logp route; omit --linear-logp-provider to use native logp"
         )
+    options: dict[str, Any] = {}
+    if strict is not None:
+        options["strict"] = strict
+    if execution_role is not None:
+        options["execution_role"] = execution_role
 
     def native_unavailable(_request: Any) -> LinearLogpResult:
         raise RuntimeError(
@@ -619,8 +634,8 @@ def provider(request: Any) -> LinearLogpResult:
 
     with use_linear_logp_case(case):
         if integration is None:
-            return _provider_impl(request)
-        return integration.execute("logp", native_unavailable, request)
+            return _provider_impl(request, **options)
+        return integration.execute("logp", native_unavailable, request, **options)
 
 
 __all__ = ["LinearLogpResult", "LinearLogpProviderUnavailable", "provider"]

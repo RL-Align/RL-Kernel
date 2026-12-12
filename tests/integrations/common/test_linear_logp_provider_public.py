@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""The logprob provider lives in the common layer; the vime path is a shim."""
+"""Public logprob provider routes and orchestrator configuration."""
 
 from __future__ import annotations
 
@@ -31,18 +31,17 @@ _COMMON_PATH = "rl_engine.integrations.common.linear_logp_provider"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_vime_provider_path_resolves_to_the_common_module():
-    assert vime_provider is common_provider
-    assert vime_provider.provider is common_provider.provider
+def test_vime_provider_preserves_shared_provider_types():
+    assert vime_provider.LinearLogpResult is common_provider.LinearLogpResult
     assert vime_provider.LinearLogpProviderUnavailable is (
         common_provider.LinearLogpProviderUnavailable
     )
 
 
-def test_legacy_integrations_vime_path_resolves_to_the_common_module():
+def test_legacy_integrations_vime_path_keeps_the_vime_provider():
     import rl_engine.integrations.vime.linear_logp_provider as legacy_provider
 
-    assert legacy_provider is common_provider
+    assert legacy_provider.provider is vime_provider.provider
 
 
 def test_megatron_runtime_does_not_import_the_vime_package():
@@ -193,6 +192,52 @@ def _structural_request(**overrides):
     return types.SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize("active", [False, True], ids=["standalone", "megatron"])
+@pytest.mark.parametrize("vime_strict", [False, True], ids=["common-strict", "vime-strict"])
+def test_common_and_vime_providers_keep_separate_strict_mode_and_provenance(
+    monkeypatch, active, vime_strict
+):
+    from rl_engine.integrations.common.state import clear_active_integration
+    from rl_engine.integrations.engines.train.megatron import operators, runtime
+
+    monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", str(int(vime_strict)))
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", str(int(not vime_strict)))
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp())
+    monkeypatch.setattr(runtime, "LinearLogpWrapper", _StructuralLinearLogp)
+    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
+    clear_active_integration("megatron")
+    try:
+        integration = _install_logp_route(monkeypatch, "R/P") if active else None
+        dense = _structural_request(
+            context=None,
+            logits=torch.zeros(2, 6),
+            metadata={"real_vocab_size": 5, "padded_vocab_size": 6, "num_vocab_tiles": 1},
+        )
+        structural = _structural_request()
+        common = common_provider.provider
+        vime = vime_provider.provider
+        strict_provider, dense_provider = (vime, common) if vime_strict else (common, vime)
+        common_role, vime_role = "common_linear_logp", "vime_training_linear_logp"
+        strict_role, dense_role = (
+            (vime_role, common_role) if vime_strict else (common_role, vime_role)
+        )
+
+        with pytest.raises(RuntimeError, match="missing.*structural"):
+            strict_provider(dense)
+        dense_result = dense_provider(dense)
+        assert dense_result.provenance["execution"]["role"] == dense_role
+        strict_result = strict_provider(structural)
+        assert strict_result.provenance["execution"]["role"] == strict_role
+        if integration is not None:
+            record = integration.readback()["operators"]["logp"]
+            assert record["call_count"] == 2
+            assert record["provenance"]["result"]["execution"]["role"] == strict_role
+    finally:
+        clear_active_integration("megatron")
+
+
 @pytest.mark.parametrize("metadata_mode", ["none", "absent", "null_tp"])
 def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
     request = _structural_request()
@@ -261,7 +306,7 @@ def _score_reused_logits(request, group, hip_version=None):
     extension = types.SimpleNamespace(linear_logp_local_bf16_forward=local_stats)
     rocm_op = types.SimpleNamespace(apply=rocm_stats, backend_id="rlkernel.test.rocm")
     with (
-        patch.dict(os.environ, VIME_RL_KERNEL_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
+        patch.dict(os.environ, RL_KERNEL_LINEAR_LOGP_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
         patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
         patch.object(cuda_linear_logp, "_C", extension),
         patch.object(cuda_linear_logp, "_EXT_AVAILABLE", True),
@@ -361,7 +406,7 @@ def _check_dp_rank_entropy(rank, port, hip_version):
             request.context.reuse_local_logits = False
             request.with_entropy_grad = True
             with (
-                patch.dict(os.environ, VIME_RL_KERNEL_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
+                patch.dict(os.environ, RL_KERNEL_LINEAR_LOGP_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
                 patch.object(
                     common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp()
                 ),
@@ -384,7 +429,7 @@ def _check_dp_rank_entropy(rank, port, hip_version):
             request.context = None
             request.metadata.update(real_vocab_size=2, padded_vocab_size=2)
             with (
-                patch.dict(os.environ, VIME_RL_KERNEL_STRICT="0", RL_KERNEL_LOGP_CASE="R/P"),
+                patch.dict(os.environ, RL_KERNEL_LINEAR_LOGP_STRICT="0", RL_KERNEL_LOGP_CASE="R/P"),
                 _forbid_world_calls(),
             ):
                 dense = common_provider.provider(request)

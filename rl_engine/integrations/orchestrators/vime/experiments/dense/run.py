@@ -27,7 +27,7 @@ from rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm import 
 DEFAULT_CONFIG = Path(__file__).with_name("qwen3_8b_tp4_cp2.json")
 RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS = (
     RL_KERNEL_LINEAR_LOGP_PROVIDER,
-    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider",
+    "rl_engine.integrations.common.linear_logp_provider.provider",
     "rl_engine.integrations.vime.linear_logp_provider.provider",
 )
 PROVIDER_MARKER = "linear_logp provider active"

@@ -1,28 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Compatibility entry; the canonical provider lives in the common layer.
-
-The implementation moved to ``rl_engine.integrations.common.linear_logp_provider``
-so that Megatron training no longer imports an orchestrator package.  This module
-keeps the historical import path and every configuration string that names it
-working by replacing itself with the canonical module object, which also keeps
-``monkeypatch`` on this path acting on the real implementation.
-"""
+"""Vime entry point for the shared training logprob provider."""
 
 from __future__ import annotations
 
-import importlib
-import sys
+from typing import Any
 
-from rl_engine.integrations.common.linear_logp_provider import (  # noqa: F401
-    LinearLogpProviderUnavailable as LinearLogpProviderUnavailable,
+from rl_engine.integrations.common import linear_logp_provider as common_provider
+from rl_engine.integrations.common.linear_logp_provider import (
+    LinearLogpProviderUnavailable,
+    LinearLogpResult,
 )
-from rl_engine.integrations.common.linear_logp_provider import (  # noqa: F401
-    LinearLogpResult as LinearLogpResult,
-)
-from rl_engine.integrations.common.linear_logp_provider import provider as provider  # noqa: F401
 
-sys.modules[__name__] = importlib.import_module(
-    "rl_engine.integrations.common.linear_logp_provider"
-)
+
+def provider(request: Any) -> LinearLogpResult:
+    return common_provider.provider(
+        request,
+        strict=common_provider._linear_logp_strict_enabled("VIME_RL_KERNEL_STRICT"),
+        execution_role="vime_training_linear_logp",
+    )
+
+
+__all__ = ["LinearLogpProviderUnavailable", "LinearLogpResult", "provider"]
