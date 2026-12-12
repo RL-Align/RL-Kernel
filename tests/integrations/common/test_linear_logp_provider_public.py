@@ -298,14 +298,21 @@ def _check_dp_rank_entropy(rank, port):
 
             request.context.reuse_local_logits = False
             request.with_entropy_grad = True
-            structural = common_provider._provider_impl(
-                request, linear_logp=_StructuralLinearLogp()
-            )
+            with (
+                patch.dict(os.environ, VIME_RL_KERNEL_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
+                patch.object(
+                    common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _StructuralLinearLogp()
+                ),
+            ):
+                structural = common_provider.provider(request)
+            assert structural.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
+            assert not structural.provenance["execution"]["lm_head_result_reused"]
             torch.testing.assert_close(structural.entropy, torch.full((2,), log(2)))
 
             request.context = None
             request.metadata.update(real_vocab_size=2, padded_vocab_size=2)
-            dense = common_provider._provider_impl(request)
+            with patch.dict(os.environ, VIME_RL_KERNEL_STRICT="0", RL_KERNEL_LOGP_CASE="R/P"):
+                dense = common_provider.provider(request)
             torch.testing.assert_close(dense.entropy, torch.full((2,), log(2)))
             torch.testing.assert_close(dense.logp, torch.full((2, 1), -log(2)))
             print(
