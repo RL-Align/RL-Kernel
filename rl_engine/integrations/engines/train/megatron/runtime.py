@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import logging
 import os
 import pathlib
 from collections.abc import Callable, Iterable
@@ -31,6 +32,8 @@ from rl_engine.integrations.engines.train.megatron.operators import (
 from rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider import _provider_impl
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
+logger = logging.getLogger(__name__)
+
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_ATTENTION_PATCH_MARKER = "__rl_kernel_original_strict_attention_init__"
 _STRICT_ATTENTION_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
@@ -40,6 +43,10 @@ _STRICT_LOGP_OUTPUT_PATCH_MARKER = "__rl_kernel_original_strict_logp_output_forw
 _STRICT_LOGP_REUSABLE_MARKER = "__rl_kernel_reusable_local_logits__"
 _STRICT_ROCM_ROPE_PATCH_MARKER = "__rl_kernel_original_rocm_rope_apply__"
 _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_forward__"
+_DEFAULT_LOGP_HOOK_ID = (
+    "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
+    "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward"
+)
 
 
 def _alignment_diagnostics_enabled() -> bool:
@@ -110,7 +117,7 @@ def _save_megatron_layer_diagnostic(
     else:
         raise RuntimeError("Megatron layer diagnostics require [S,B,H] or [T,H]")
     call_index = int(getattr(instance, "__rl_kernel_layer_diagnostic_call__", 0))
-    setattr(instance, "__rl_kernel_layer_diagnostic_call__", call_index + 1)
+    instance.__rl_kernel_layer_diagnostic_call__ = call_index + 1
     indices_cpu = _diagnostic_rows(int(input_rows.size(0)))
     indices = indices_cpu.to(device=input_rows.device)
     rank = _diagnostic_rank()
@@ -357,7 +364,7 @@ def _patch_strict_rocm_rope() -> None:
 
     strict_apply_rotary_pos_emb.__name__ = getattr(original, "__name__", "apply_rotary_pos_emb")
     setattr(attention_module, _STRICT_ROCM_ROPE_PATCH_MARKER, original)
-    setattr(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)
+    setattr(attention_module, "apply_rotary_pos_emb", strict_apply_rotary_pos_emb)  # noqa: B010
 
 
 def _install_torch_dist_object_compatibility() -> None:
@@ -377,8 +384,8 @@ def _install_torch_dist_object_compatibility() -> None:
             normalized[key] = value
         return original(normalized, flat_mapping, rename_mapping)
 
-    setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)
-    setattr(strategy, "_replace_sharded_keys_with_state_dict_keys", wrapped)
+    setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)  # noqa: B010
+    setattr(strategy, "_replace_sharded_keys_with_state_dict_keys", wrapped)  # noqa: B010
 
 
 class _DeterministicTensorParallelReduce(torch.autograd.Function):
@@ -633,6 +640,33 @@ class _DeterministicTPOutputProjection(torch.autograd.Function):
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_bias = dlogits.float().sum(dim=0).to(ctx.bias_dtype)
         return grad_input, grad_weight, grad_bias, None
+
+
+def strict_tp_lm_head_logits(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    tp_group: Any,
+) -> torch.Tensor:
+    """Project [T,H] or batch-major [B,S,H] hidden states through the strict TP LM head."""
+    if not isinstance(hidden, torch.Tensor) or not isinstance(weight, torch.Tensor):
+        raise TypeError("strict TP LM head requires tensor hidden and weight")
+    if bias is not None and not isinstance(bias, torch.Tensor):
+        raise TypeError("strict TP LM head bias must be a tensor or None")
+    if hidden.ndim not in (2, 3):
+        raise ValueError("strict TP LM head hidden must be [T, H] or [B, S, H]")
+    if weight.ndim != 2:
+        raise ValueError("strict TP LM head weight must be [V, H]")
+    if hidden.shape[-1] != weight.shape[-1]:
+        raise ValueError(
+            f"strict TP LM head hidden width {hidden.shape[-1]} does not match weight "
+            f"width {weight.shape[-1]}"
+        )
+    if bias is not None and bias.numel() != weight.shape[0]:
+        raise ValueError(
+            f"strict TP LM head bias has {bias.numel()} entries, expected {weight.shape[0]}"
+        )
+    return _DeterministicTPOutputProjection.apply(hidden, weight, bias, tp_group)
 
 
 def _optional_class(path: str) -> type[Any] | None:
@@ -1022,15 +1056,28 @@ def _patch_strict_te_rms_norm(rms_norm_cls: type[Any] | None = None) -> None:
 
 def _patch_strict_logp_output_layer(
     linear_cross_entropy_cls: type[Any] | None = None,
-) -> None:
-    """Replace Megatron's duplicate LM-head path with one reusable strict result."""
+) -> bool:
+    """Replace Megatron's duplicate LM-head path with one reusable strict result.
+
+    Returns whether the patch was applied.  megatron-core before 0.20 has no
+    ``linear_cross_entropy`` module -- and no fused duplicate LM-head path that
+    would need unifying -- so a missing module means there is nothing to patch.
+    The strict logp route still runs, through ``MegatronLogpOperator``.
+    """
 
     if linear_cross_entropy_cls is None:
-        from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
-
+        try:
+            from megatron.core.transformer.linear_cross_entropy import LinearCrossEntropyModule
+        except ModuleNotFoundError as error:
+            logger.info(
+                "megatron has no %s module; skipping the fused LM-head patch. Strict "
+                "logp runs through the operator route instead.",
+                error.name or "linear_cross_entropy",
+            )
+            return False
         linear_cross_entropy_cls = LinearCrossEntropyModule
     if hasattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER):
-        return
+        return False
     original = linear_cross_entropy_cls.forward
 
     def wrapped(
@@ -1069,9 +1116,7 @@ def _patch_strict_logp_output_layer(
         ):
             raise RuntimeError("strict reusable TP LM head requires ordinary TP dgrad reduction")
         bias = instance.bias if not instance.skip_bias_add else None
-        output = _DeterministicTPOutputProjection.apply(
-            input_, output_weight, bias, instance.tp_group
-        )
+        output = strict_tp_lm_head_logits(input_, output_weight, bias, instance.tp_group)
         instance._rl_kernel_local_logits = output
         output_bias = instance.bias if instance.skip_bias_add else None
         return output, output_bias
@@ -1081,6 +1126,23 @@ def _patch_strict_logp_output_layer(
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_OUTPUT_PATCH_MARKER, original)
     setattr(linear_cross_entropy_cls, _STRICT_LOGP_REUSABLE_MARKER, True)
     linear_cross_entropy_cls.forward = wrapped
+    return True
+
+
+def _record_logp_hook(
+    integration: MegatronIntegration,
+    plan: IntegrationPlan,
+    hook_logp_id: str | None,
+    *,
+    include_default: bool,
+) -> None:
+    if plan.implementation_for("logp", "training") is not Implementation.RL_KERNEL:
+        return
+    hook_id = hook_logp_id
+    if hook_id is None and include_default:
+        hook_id = _DEFAULT_LOGP_HOOK_ID
+    if hook_id is not None:
+        integration.record_installed_hook("logp", hook_id)
 
 
 def install_megatron_integration(
@@ -1088,8 +1150,14 @@ def install_megatron_integration(
     *,
     attention_classes: Iterable[type[Any]] | None = None,
     ffn_classes: Iterable[type[Any]] | None = None,
+    patch_logp_output_layer: bool = True,
+    hook_logp_id: str | None = None,
 ) -> MegatronIntegration:
-    """Install Attention, dense FFN and structural Logp routes in one actor."""
+    """Install Attention, dense FFN and structural Logp routes in one actor.
+
+    ``patch_logp_output_layer=False`` leaves Megatron's fused LM head untouched
+    for callers that compute logits through :func:`strict_tp_lm_head_logits`.
+    """
 
     existing = get_active_integration("megatron")
     if existing is not None:
@@ -1097,6 +1165,8 @@ def install_megatron_integration(
             raise RuntimeError("active Megatron integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("Megatron integration is already installed with another plan")
+        if hook_logp_id is not None:
+            _record_logp_hook(existing, plan, hook_logp_id, include_default=False)
         return existing
 
     rl_kernel_operators: dict[str, Any] = {}
@@ -1124,7 +1194,10 @@ def install_megatron_integration(
 
     set_active_integration("megatron", integration)
     _patch_layer_alignment_diagnostics()
-    if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
+    if (
+        patch_logp_output_layer
+        and plan.implementation_for("logp", "training") is Implementation.RL_KERNEL
+    ):
         _patch_strict_logp_output_layer()
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _patch_strict_rocm_rope()
@@ -1146,15 +1219,21 @@ def install_megatron_integration(
             ",".join(f"{cls.__module__}.{cls.__name__}.forward" for cls in resolved_ffn),
         )
     if plan.implementation_for("logp", "training") is Implementation.RL_KERNEL:
-        integration.record_installed_hook(
-            "logp",
-            "rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider.provider,"
-            "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule.forward",
+        _record_logp_hook(
+            integration,
+            plan,
+            hook_logp_id,
+            include_default=patch_logp_output_layer,
         )
     return integration
 
 
-def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
+def initialize_from_environment(
+    _args: Any = None,
+    *,
+    patch_logp_output_layer: bool = True,
+    hook_logp_id: str | None = None,
+) -> MegatronIntegration:
     """Vime-compatible custom-init entry point backed by the shared plan env.
 
     ``RL_KERNEL_MEGATRON_STRICT_MOE=1`` also installs the strict MoE layer (``moe.py``); it
@@ -1170,7 +1249,11 @@ def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
 
     _install_torch_dist_object_compatibility()
     plan = integration_plan_from_environment()
-    integration = install_megatron_integration(plan)
+    integration = install_megatron_integration(
+        plan,
+        patch_logp_output_layer=patch_logp_output_layer,
+        hook_logp_id=hook_logp_id,
+    )
     if plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
         _precompile_strict_attention_training(_args)
     if os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1":
@@ -1215,4 +1298,8 @@ def _precompile_strict_attention_training(args: Any) -> None:
     )
 
 
-__all__ = ["initialize_from_environment", "install_megatron_integration"]
+__all__ = [
+    "initialize_from_environment",
+    "install_megatron_integration",
+    "strict_tp_lm_head_logits",
+]
