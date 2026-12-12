@@ -29,6 +29,9 @@ _LAYER_CACHE = "sglang.srt.mem_cache.memory_pool.HybridReqToTokenPool.mamba2_lay
 _LOGGER = logging.getLogger(__name__)
 
 
+# --- State and context -----------------------------------------------------
+
+
 class GDNForwardState(NamedTuple):
     """Native GDN state borrowed read-only during the callback.
 
@@ -58,6 +61,9 @@ _state_consumer: Callable[[GDNForwardState], None] | None = None
 _FORWARD_SCOPE = local()
 
 
+# --- Hook registration -----------------------------------------------------
+
+
 def register_state_adapter() -> None:
     """Install the opt-in SGLang hooks for ordinary eager GDN."""
     if os.getenv("RL_KERNEL_SGLANG_GDN_STATE_ADAPTER") != "1":
@@ -81,6 +87,9 @@ def register_state_adapter() -> None:
     register_processed_length_hook()
 
 
+# --- Forward hooks ---------------------------------------------------------
+
+
 def _with_gdn_forward(
     mode: ForwardMode,
     in_capture: Callable[[], bool],
@@ -97,6 +106,7 @@ def _with_gdn_forward(
         and forward_batch.logical_forward_mode == mode
         and backend.mis_metadata is None
         and not in_capture()
+        and backend.forward_metadata.replayssm_write_pos is None
     ):
         context = _ForwardContext(
             backend.req_to_token_pool, layer.layer_id, backend.forward_metadata

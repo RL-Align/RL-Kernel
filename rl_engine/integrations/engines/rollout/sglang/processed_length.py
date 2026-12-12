@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 _RESULT_HANDLER = "sglang.srt.managers.scheduler.Scheduler.process_batch_result"
 _LOGGER = logging.getLogger(__name__)
 
+# --- Completion records ----------------------------------------------------
+
 CompletionStatus = Literal[
     "completed", "finished", "already_finished", "retracted", "discarded", "padding"
 ]
@@ -51,6 +53,9 @@ class _RowBeforeResult(NamedTuple):
 _processed_length_consumer: Callable[[GDNProcessedLength], None] | None = None
 
 
+# --- Hook registration -----------------------------------------------------
+
+
 def register_processed_length_hook() -> None:
     from sglang.srt.disaggregation.utils import DisaggregationMode
     from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
@@ -70,6 +75,9 @@ def register_processed_length_hook() -> None:
         partial(_process_batch_result, is_supported, ForwardMode.EXTEND, FINISH_ABORT),
         HookType.AROUND,
     )
+
+
+# --- Result handling -------------------------------------------------------
 
 
 def _ordinary_gdn(
