@@ -76,9 +76,10 @@ def resolve_device_type(requested: str) -> str:
     dispatch cannot select an NVIDIA backend on hardware that is not NVIDIA.
     A machine without that vendor runtime keeps the requested name, including
     the CPU-only case where ``cuda`` still describes the caller's intent.
-    Explicit vendor names (``rocm``, ``hip``, ``musa``) are trusted as written,
-    so dispatching one on a machine without that runtime is the caller's
-    responsibility and fails (or falls back) at backend load.
+    Explicit vendor names (``rocm``, ``hip``, ``musa``) are trusted as written
+    and returned unchanged. Dispatch is responsible for rejecting a request it
+    cannot satisfy: a ``musa`` request without a MUSA runtime raises, while a
+    ``rocm``/``hip`` request is passed through to the ROCm platform.
 
     The MUSA decision reuses ``device_ctx`` rather than probing the runtime
     again, so it costs nothing per request. ROCm is decided by build identity:

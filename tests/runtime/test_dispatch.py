@@ -180,13 +180,19 @@ def test_registry_explicit_device_selects_device_platform(monkeypatch):
     op = registry.get_op("logp", device="cuda:0")
 
     assert isinstance(op, DummyOp)
-    expected_platform = registry._platform_for_device("cuda:0")
+    # Derive the platform from torch's runtime signals rather than from the
+    # function under test, so a misattributed device cannot pass by agreeing
+    # with itself.
+    expected_platform = (
+        "rocm"
+        if torch.version.hip is not None
+        else "musa" if device_ctx.device_type == "musa" else "cuda"
+    )
     expected_by_platform = {
         "cuda": OpBackend.CUDA_FUSED_LOGP_GENERIC,
         "rocm": OpBackend.ROCM_AITER,
         "musa": OpBackend.MUSA_FUSED_LOGP_GENERIC,
     }
-    assert expected_platform in expected_by_platform
     assert loaded[0] == expected_by_platform[expected_platform]
 
 

@@ -1086,11 +1086,12 @@ class KernelRegistry:
         if device is None:
             return self._platform()
         text = str(device)
-        name, separator, index = text.partition(":")
+        canonical = text.strip().lower()
+        name, separator, index = canonical.partition(":")
         if name in {"cuda", "gpu", "hip", "rocm", "musa"}:
             # Match torch's own strictness: device names are exact, so an
             # upper-cased or padded name is a typo, not an alias.
-            if text != text.strip() or text != text.lower():
+            if text != canonical:
                 raise RuntimeError(f"invalid device string: {device!r}")
             if separator and not _is_valid_device_index(index):
                 # ``torch.device`` used to reject these; a typo must not select
