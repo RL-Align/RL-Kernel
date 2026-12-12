@@ -267,6 +267,7 @@ def _score_reused_logits(request, group):
     ):
         result = common_provider.provider(request)
     assert device_calls == [0]
+    assert result.provenance["runtime_platform"] == "cuda"
     assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
     assert result.provenance["tp_group_present"] is (group is not None)
     assert result.provenance["execution"]["entropy"]["strict_lse_reused"]
@@ -322,11 +323,15 @@ def _forbid_world_calls():
         yield
 
 
-def _check_dp_rank_entropy(rank, port):
+def _check_dp_rank_entropy(rank, port, hip_version):
     timeout = timedelta(seconds=30)
     store = dist.TCPStore("127.0.0.1", port, is_master=False, timeout=timeout)
     dist.init_process_group("gloo", store=store, rank=rank, world_size=2, timeout=timeout)
+    monkeypatch = pytest.MonkeyPatch()
     try:
+        if hip_version is not None:
+            monkeypatch.setattr(torch.version, "hip", hip_version)
+        monkeypatch.setattr(torch.version, "hip", None)
         singleton_groups = [dist.new_group([member]) for member in range(2)]
         for group in (None, singleton_groups[rank]):
             logits = torch.full((2, 2), float(rank), dtype=torch.bfloat16)
@@ -377,14 +382,15 @@ def _check_dp_rank_entropy(rank, port):
                 flush=True,
             )
     finally:
+        monkeypatch.undo()
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
-def test_tp1_entropy_does_not_reduce_across_two_gloo_dp_ranks(monkeypatch):
-    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+@pytest.mark.parametrize("hip_version", [None, "6.0"], ids=["native", "mocked-hip"])
+def test_tp1_entropy_does_not_reduce_across_two_gloo_dp_ranks(hip_version):
     store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
-    mp.spawn(_check_dp_rank_entropy, args=(store.port,), nprocs=2)
+    mp.spawn(_check_dp_rank_entropy, args=(store.port, hip_version), nprocs=2)
 
 
 @pytest.mark.parametrize(
