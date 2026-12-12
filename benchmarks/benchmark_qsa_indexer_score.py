@@ -83,15 +83,27 @@ def diagnostic():
     report_selection("BF16 vs FP8 input quantization", bf16, strict, ends)
 
 
-def report_selection(backend, strict, approximate, ends):
+def selection_metrics(strict, approximate, ends):
+    """Count rows with changed top-512 membership or order and measure visible error."""
+    ends = ends.resolve_neg()
     starts = torch.zeros_like(ends)
-    reference = stable_topk_per_row_cuda(strict, starts, ends, 512).sort().values
-    ids = stable_topk_per_row_cuda(approximate, starts, ends, 512).sort().values
-    changed = (ids != reference).any(dim=1).sum().item()
-    error = (strict - approximate).abs().max().item()
+    reference = stable_topk_per_row_cuda(strict, starts, ends, 512)
+    ids = stable_topk_per_row_cuda(approximate, starts, ends, 512)
+    ordered = (ids != reference).any(dim=1).sum().item()
+    membership = (ids.sort().values != reference.sort().values).any(dim=1).sum().item()
+    # The upstream prefill kernel leaves masked workspace cells unwritten.
+    live = torch.arange(strict.shape[1], device=strict.device) < ends[:, None]
+    diff = (strict[live] - approximate[live]).abs()
+    error = diff.max().item() if diff.numel() else 0.0
+    return membership, ordered, error
+
+
+def report_selection(backend, strict, approximate, ends):
+    membership, ordered, error = selection_metrics(strict, approximate, ends)
     print(
         f"{backend} seed=22 scale=1.5 candidates={strict.shape[1]} "
-        f"top512_changed={changed}/{len(strict)} max_abs_error={error:.8g}"
+        f"top512_changed={membership}/{len(strict)} "
+        f"top512_ordered_changed={ordered}/{len(strict)} max_abs_error={error:.8g}"
     )
 
 

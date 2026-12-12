@@ -11,7 +11,11 @@ Import the golden functions from `rl_engine.kernels.ops.pytorch.indexer` and the
 - The caller applies GemmaRMSNorm with the `1 + w` convention and epsilon `1e-6`, applies the model's rotary transform using the query or first-key coordinates, then casts to the selected profile. Both scoring operands use BF16 for `profile="bf16"` or scale-free E4M3FN for `profile="fp8"`.
 - Packed scoring takes `q[T,4,128]`, `k[B,1,128]` (also `[B,128]`), query and key cumulative offsets `[S+1]`, and visible counts `[T]`. Paged scoring takes the same Q, `k_cache[P,page_size,1,128]`, `page_table[S,max_pages]`, **`seq_num_blocks[S]`**, `token_to_seq[T]`, and visible counts. The cache accepts nonnegative page, block, and element strides. CUDA uses vector loads for aligned keys with unit element stride and reads other views, including `backing[..., ::2]`, directly. All scoring metadata is int32 on the operands' device. Live page IDs identify physical pages. Unused table slots can hold sentinels. A request with one logical block in a 16-block page can expose at most one block.
 
-`qsa_visible_blocks` uses the one-dimensional logical token index. Index 3 exposes the first block, index 7 the second, and padding at −1 exposes zero. Rotary coordinates may repeat in multimodal input. Eager validation defaults the output width to the largest logical block count, or zero for an empty batch. An explicit width may be smaller if every visible prefix fits.
+`qsa_visible_blocks` uses the request-local logical token index. Index 3 exposes the first block, index 7 the second, and padding at −1 exposes zero. Rotary coordinates may repeat. Transpose axis-major mRoPE positions from `[3,T]` to `[T,3]` before compression, including when `T=3`.
+
+For example, seven accepted tokens leave one committed block and three pending keys. Appending token 7 emits one new block with the coordinates saved for token 4. After transforming and appending it, supply both blocks to packed scoring or set `seq_num_blocks=[2]` for paged scoring. The query at index 7 sees both blocks.
+
+Eager scoring defaults the output width to the largest logical block count, or zero for an empty batch. A smaller explicit width is valid when all visible prefixes fit. Zero requests require empty Q and empty packed K. Paged storage may still be reserved, and a request with no queries can have keys.
 
 ## Score and selection
 
@@ -22,18 +26,24 @@ CUDA decodes E4M3FN through half to FP32. Each warp computes four products per l
 Pass the visible counts to the downstream selector so short rows receive the required −1 padding. For 513 tied candidates it returns local IDs 512 through 1 in descending order.
 
 ```python
+import torch
+
 from rl_engine.kernels.ops.cuda.indexer import qsa_indexer_score_packed_cuda
 from rl_engine.kernels.ops.cuda.topk import stable_topk_per_row_cuda
 
-logits = qsa_indexer_score_packed_cuda(q, k, query_cu, block_cu, visible, profile="bf16")
-ids = stable_topk_per_row_cuda(logits, torch.zeros_like(visible), visible, top_k=512)
+# The selector reads the stored int32 counts. Resolve lazy negative views first.
+ends = visible.resolve_neg()
+logits = qsa_indexer_score_packed_cuda(q, k, query_cu, block_cu, ends, profile="bf16")
+ids = stable_topk_per_row_cuda(logits, torch.zeros_like(ends), ends, top_k=512)
 ```
 
 ## CUDA Graph replay
 
-Validate each metadata snapshot before installing it. Both layouts retain host-side tensor structure checks during capture. With `validate=False` and an explicit integer width, scoring reads all metadata values on device. Compression sizes its outputs per call and uses eager metadata validation.
+Validate each metadata snapshot before installing it. Buffers must match the captured shapes, dtypes and devices. Both layouts retain host-side tensor structure checks during capture. Only the boolean `False` with an explicit integer width skips content validation. Compression sizes its outputs per call and uses eager metadata validation.
 
 ```python
+import torch
+
 from rl_engine.kernels.ops.cuda.indexer import (
     qsa_indexer_score_paged_cuda,
     validate_qsa_paged_metadata,
@@ -50,7 +60,10 @@ with torch.cuda.graph(graph):
 # On the replay stream, copy a validated snapshot to the captured addresses.
 for snapshot in snapshots:
     validate_qsa_paged_metadata(q, cache, *snapshot, **kwargs)
-    for dst, src in zip(static, snapshot):
+    # A valid snapshot may have a different page table size. Avoid copy_ broadcasting.
+    if any(dst.shape != src.shape for dst, src in zip(static, snapshot, strict=True)):
+        raise ValueError("snapshot shapes must match the captured buffers")
+    for dst, src in zip(static, snapshot, strict=True):
         dst.copy_(src)
     graph.replay()
     consume(logits)  # consume before the next replay overwrites these logits
@@ -58,7 +71,7 @@ for snapshot in snapshots:
 
 ## H200 timings
 
-Measured on one NVIDIA H200 (SM90), PyTorch 2.14.0+cu130 and CUDA 13.0. Each packed request exposes all B blocks to all T queries. Inputs are CUDA-generated normals with seed 22 and standard deviation 1.5, cast to the specified profile. Timings exclude setup, metadata validation, compression, and selection. The CUDA column is the median of 15 event-timed graph replays divided by eight scoring calls per replay. Eager is the median of three calls to the tiled PyTorch tree with the same explicit width. All times are microseconds per scoring call.
+Measured on one NVIDIA H200 (SM90), PyTorch 2.14.0+cu130 and CUDA 13.0. Each packed request exposes all B blocks to all T queries. Inputs are CUDA-generated normals with seed 22 and standard deviation 1.5, cast to the specified profile. The benchmark warms up each implementation once. Timings exclude setup, metadata validation, compression, and selection. The CUDA column is the median of 15 event-timed graph replays divided by eight scoring calls per replay. Eager is the median of three calls to the tiled PyTorch tree with the same explicit width. All times are microseconds per scoring call.
 
 | T | B | BF16 CUDA | BF16 eager | FP8 CUDA | FP8 eager |
 |---:|---:|---:|---:|---:|---:|
@@ -83,20 +96,22 @@ Measured on one NVIDIA H200 (SM90), PyTorch 2.14.0+cu130 and CUDA 13.0. Each pac
 | 4096 | 2048 | 984.51 | 39991.87 | 1012.90 | 40166.50 |
 | 4096 | 8192 | 3925.75 | 159609.18 | 4039.12 | 159894.74 |
 
-## Numerical diagnostics
+## Selection diagnostics on H100 NVL
 
-On 64 queries with 2,048 visible candidates each, the same CUDA stable top-512 selector processed each backend's FP32 scores. Sorting each row's selected IDs before comparison measures membership changes independently of ranking changes. All comparisons use the seed and scale above.
+These measurements used PyTorch 2.14.0+cu130, CUDA 13.0 and Triton 3.8.0. A CUDA generator seeded with 22 produced Q then K as FP32 standard normals, scaled by 1.5 before casting. Each of the 64 queries saw all 2,048 candidates. The same CUDA stable top-512 selector processed each backend's scores.
 
-| Strict reference | Comparison | Maximum absolute score error | Rows with changed top-512 membership |
-|---|---|---:|---:|
-| BF16 | vLLM Triton prefill | 4.58e−5 | 0 / 64 |
-| FP8 | vLLM Triton prefill | 0.0503845 | 5 / 64 |
-| FP8 | SM90 FP8 `torch._scaled_mm`, unit scales, `use_fast_accum=False` | 0.0503845 | 5 / 64 |
-| BF16 | Strict FP8 on the same pre-cast samples | 8.14102 | 64 / 64 |
+| Strict reference | Comparison | Max visible absolute error | Membership changed | Ordered IDs changed |
+|---|---|---:|---:|---:|
+| BF16 | vLLM Triton prefill | 4.58e−5 | 0 / 64 | 0 / 64 |
+| FP8 | vLLM Triton prefill | 0.0503845 | 5 / 64 | 64 / 64 |
+| FP8 | SM90 FP8 `torch._scaled_mm`, unit scales, `use_fast_accum=False` | 0.0503845 | 5 / 64 | 64 / 64 |
+| BF16 | Strict FP8 on the same pre-cast samples | 8.14102 | 64 / 64 | 64 / 64 |
+
+`top512_changed` compares sorted IDs to measure membership. `top512_ordered_changed` compares the original ordered IDs and includes every membership change. For FP8 versus vLLM, 59 rows selected the same blocks in a different order. Reuse the strict scorer and selector or replay the ordered IDs when exact selection is required. Score error excludes masked columns because the upstream kernel can leave them unwritten.
 
 The last row measures input quantization across profiles. For ordinary-range kernel accuracy, the tests instead widen each profile's exact decoded inputs to FP64 and check visible logits at `rtol=1e-4, atol=1e-4`. Separate bit-pattern tests cover overflow, subnormals, signed zero, and NaN.
 
-The vLLM rows ran the unchanged prefill launcher and Triton kernel extracted from the pinned source with 64-block pages. An earlier one-query H200 comparison with only 64 visible candidates found 43 BF16 bit differences (maximum 7.63e−6) and 57 FP8 differences (maximum 7.84e−3). Every candidate fit in top-512 on that fixture. Strict parity across batching, layouts, and replay is governed by the adjacent-pair tree. [Pinned vLLM scoring source](https://github.com/vllm-project/vllm/blob/90d317c06a31765c1ab8326ac1afe60533be01a4/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py)
+The vLLM rows ran the unchanged `_prefill_logits` launcher and Triton kernel extracted from the [pinned vLLM source](https://github.com/vllm-project/vllm/blob/90d317c06a31765c1ab8326ac1afe60533be01a4/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py) with 64-block pages and PDL disabled. An earlier one-query H200 comparison with only 64 visible candidates found 43 BF16 bit differences (maximum 7.63e−6) and 57 FP8 differences (maximum 7.84e−3). Every candidate fit in top-512 on that fixture. Strict parity across batching, layouts, and replay is governed by the adjacent-pair tree.
 
 ## Reproduce on Hopper
 
@@ -116,4 +131,4 @@ python -m benchmarks.benchmark_qsa_indexer_score
 # python -m benchmarks.benchmark_qsa_indexer_score --vllm
 ```
 
-The H200 verification run compiled the updated bindings and QSA source with the full-build C++20 flags for SM90a and linked against the `93384d0f` base objects. The scorer uses explicit `__fmul_rn` and `__fadd_rn` at every arithmetic edge and rejects fast math.
+The H100 NVL and H200 verification runs compiled the bindings and QSA source with the full-build C++20 flags for SM90a and linked against the `93384d0f` base objects. The scorer uses explicit `__fmul_rn` and `__fadd_rn` at every arithmetic edge and rejects fast math.

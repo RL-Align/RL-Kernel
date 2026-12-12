@@ -18,7 +18,12 @@ from rl_engine.kernels.ops.pytorch.indexer import (
     qsa_indexer_score_packed,
     qsa_indexer_score_paged,
     qsa_visible_blocks,
+    validate_qsa_packed_metadata,
+    validate_qsa_paged_metadata,
 )
+
+# Each request has nine tokens. The last case keeps a live tail across an empty step.
+CHUNK_STEPS = [(3, 1, 0, 4, 1), (1, 1, 1, 1, 0, 4, 1), (7, 1, 1, 0)]
 
 
 def ints(values, device="cpu"):
@@ -56,7 +61,7 @@ def check_chunks(device, steps, axes, full, step):
     assert torch.equal(first, pos[:, :8:4].flatten(0, 1))
     state = empty_state(raw, args[2], 2)
     seen = 0
-    for length in (*steps, 0, 4, 1):
+    for length in steps:
         sl = slice(seen, seen + length)
         chunk, bcu, positions, state = step(
             raw[:, sl].flatten(0, 1),
@@ -83,10 +88,11 @@ def check_chunks(device, steps, axes, full, step):
                 raw[:, seen - tail : seen].view(torch.int16),
             )
             assert torch.equal(state.tail_first_pos, pos[:, seen - tail])
+    assert seen == raw.shape[1]
 
 
 @pytest.mark.parametrize("axes", [1, 3])
-@pytest.mark.parametrize("steps", [(3, 1), (1, 1, 1, 1)])
+@pytest.mark.parametrize("steps", CHUNK_STEPS)
 def test_chunk_state(axes, steps):
     check_chunks("cpu", steps, axes, qsa_compress_keys_mean4, qsa_compress_keys_mean4_step)
 
@@ -115,6 +121,11 @@ def test_visible_and_selection_boundary():
     ]
     with pytest.raises(ValueError):
         qsa_visible_blocks(ints([4]), compress_ratio=2)
+    limit = torch.iinfo(torch.int32).max
+    assert qsa_visible_blocks(ints([limit])).item() == 2**29
+    assert qsa_visible_blocks(torch.tensor([4 * limit + 2])).item() == limit
+    with pytest.raises(ValueError, match="int32"):
+        qsa_visible_blocks(torch.tensor([4 * limit + 3, torch.iinfo(torch.int64).max]))
 
 
 def test_tree_cancellation():
@@ -128,8 +139,11 @@ def test_bit_comparison():
     for a, b in ((0.0, -0.0), (0.0, float("nan"))):
         with pytest.raises(AssertionError):
             assert_fp32_bits_equal(torch.tensor([a]), torch.tensor([b]))
-    with pytest.raises(AssertionError, match="noncanonical"):
-        assert_fp32_bits_equal(ints([0x7FC00001]).view(torch.float32), torch.tensor([float("nan")]))
+    bad = ints([0x7FC00001]).view(torch.float32)
+    good = ints([0x7FC00000]).view(torch.float32)
+    for actual, expected in [(bad, good), (good, bad), (bad, bad)]:
+        with pytest.raises(AssertionError, match="noncanonical"):
+            assert_fp32_bits_equal(actual, expected)
 
 
 @pytest.mark.parametrize("backend", ["no_cuda", "rocm", "missing_symbol"])
@@ -194,6 +208,15 @@ def test_cpu_fp8_neg_operands():
         )
 
 
+def test_fp8_neg_query_without_page_slots():
+    q = torch._neg_view(torch.ones(1, 4, 128).to(torch.float8_e4m3fn))
+    cache = torch.empty(1, 16, 1, 128, dtype=q.dtype)
+    args = q, cache, ints([[]]), ints([0]), ints([0]), ints([0])
+    for width in (None, 2):
+        out = qsa_indexer_score_paged(*args, logits_width=width, profile="fp8")
+        assert_fp32_bits_equal(out, torch.full((1, width or 0), -torch.inf))
+
+
 @pytest.mark.parametrize("profile,dtype", [("fp8", torch.float8_e4m3fn), ("bf16", torch.bfloat16)])
 def test_paged_strided_elements(profile, dtype):
     gen = torch.Generator().manual_seed(22)
@@ -214,6 +237,88 @@ def packed_args():
         ints([0, 1, 3]),
         ints([1, 2]),
     ]
+
+
+@pytest.mark.parametrize("flag", [None, 0, 1, "", torch.tensor(False)])
+def test_validate_requires_a_bool(flag):
+    q, k, qc, kc, vis = packed_args()
+    with pytest.raises(ValueError, match="validate"):
+        qsa_indexer_score_packed(q, k, qc, kc, vis, validate=flag, logits_width=2)
+    with pytest.raises(ValueError, match="validate"):
+        qsa_indexer_score_paged(
+            q, k[None], ints([[0]]), ints([3]), ints([0, 0]), vis, validate=flag, logits_width=2
+        )
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_zero_requests_and_empty_rows(validate):
+    q, k, _, _, vis = packed_args()
+    empty = vis[:0]
+    opts = dict(validate=validate, logits_width=2)
+    for query, keys in [(q, k[:0]), (q[:0], k)]:
+        with pytest.raises(ValueError):
+            qsa_indexer_score_packed(
+                query, keys, ints([0]), ints([0]), vis[: len(query)] * 0, **opts
+            )
+    pages = empty.reshape(0, 1)
+    with pytest.raises(ValueError):
+        qsa_indexer_score_paged(q, k[None], pages, empty, vis * 0, vis * 0, **opts)
+    # A reserved cache is fine with no requests. Likewise a request can have no queries.
+    out = qsa_indexer_score_paged(q[:0], k[None], pages, empty, empty, empty, **opts)
+    assert out.shape == (0, 2)
+    out = qsa_indexer_score_packed(q[:0], k, ints([0, 0]), ints([0, 3]), empty, **opts)
+    assert out.shape == (0, 2)
+
+
+def test_large_metadata_bounds_do_not_wrap():
+    # Validate only. No large allocation or scoring launch is necessary.
+    q, k, qc, kc, vis = packed_args()
+    width = 2**31
+    assert validate_qsa_packed_metadata(q, k, qc, kc, vis, logits_width=width) == width
+    for pages, page_size in [(1, 2**30), (2**31, 2)]:
+        cache = k[:1, None].expand(pages, page_size, 1, 128)
+        args = q, cache, ints([[0, -1]]), ints([2]), ints([0, 0]), vis
+        assert validate_qsa_paged_metadata(*args) == 2
+    # At slot 8192 the product of slot and page size would wrap to INT64_MIN.
+    cache = k[:1, None].expand(1, 2**50, 1, 128)
+    table = ints([[0] + [-1] * 8192])
+    assert validate_qsa_paged_metadata(q, cache, table, ints([2]), ints([0, 0]), vis) == 2
+
+
+def test_step_uses_first_coordinate_and_counts_new_blocks_only():
+    raw = torch.arange(8, dtype=torch.bfloat16)[:, None, None].expand(-1, 1, 128)
+    axes = torch.tensor(
+        [
+            [10, 10, 10, 11, 12, 13, 14, 15],
+            [21, 22, 23, 24, 25, 26, 27, 28],
+            [31, 31, 31, 32, 33, 34, 35, 36],
+        ]
+    )
+    pos = axes.T
+    state = empty_state(raw, pos, 1)
+    committed = []
+    outputs = []
+    for begin, end, count in [(0, 3, 0), (3, 4, 1), (4, 7, 0), (7, 8, 1)]:
+        pooled, cu, first, state = qsa_compress_keys_mean4_step(
+            raw[begin:end], ints([0, end - begin]), pos[begin:end], state
+        )
+        assert cu.tolist() == [0, count] and len(pooled) == count
+        committed.append(pooled)
+        outputs.extend(first.tolist())
+    assert outputs == [[10, 21, 31], [12, 25, 33]]
+    keys = torch.cat(committed)
+    whole, offsets, _ = qsa_compress_keys_mean4(raw, ints([0, 8]), pos)
+    assert torch.equal(keys.view(torch.int16), whole.view(torch.int16))
+    visible = qsa_visible_blocks(ints([7]))
+    assert visible.item() == 2 and state.tail_len.item() == 0
+    q = raw.new_ones(1, 4, 128)
+    packed = qsa_indexer_score_packed(q, keys, ints([0, 1]), offsets, visible)
+    cache = raw.new_zeros(1, 16, 1, 128)
+    cache[0, :2] = keys
+    paged = qsa_indexer_score_paged(q, cache, ints([[0]]), offsets.diff(), ints([0]), visible)
+    assert_fp32_bits_equal(paged, packed)
+    with pytest.raises(ValueError):
+        qsa_indexer_score_paged(q, cache, ints([[0]]), cu.diff(), ints([0]), visible)
 
 
 @pytest.mark.parametrize(

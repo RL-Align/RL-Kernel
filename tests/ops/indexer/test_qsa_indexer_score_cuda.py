@@ -11,6 +11,7 @@ from rl_engine.kernels.ops.cuda.indexer import (
     qsa_compress_keys_mean4_step_cuda,
     qsa_indexer_score_packed_cuda,
     qsa_indexer_score_paged_cuda,
+    validate_qsa_packed_metadata,
     validate_qsa_paged_metadata,
 )
 from rl_engine.kernels.ops.cuda.topk import stable_topk_per_row_cuda
@@ -22,7 +23,7 @@ from rl_engine.kernels.ops.pytorch.indexer import (
 )
 from rl_engine.kernels.ops.pytorch.topk import stable_topk_per_row
 
-from .test_qsa_indexer_score import check_chunks, empty_state, ints
+from .test_qsa_indexer_score import CHUNK_STEPS, check_chunks, empty_state, ints
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
@@ -78,7 +79,7 @@ def test_fp64_accuracy(profile, dtype):
     assert_fp32_bits_equal(actual[~live], torch.full_like(actual[~live], -torch.inf))
 
 
-@pytest.mark.parametrize("steps", [(3, 1), (1, 1, 1, 1)])
+@pytest.mark.parametrize("steps", CHUNK_STEPS)
 @pytest.mark.parametrize("axes", [1, 3])
 def test_cuda_chunk_compression(steps, axes):
     check_chunks(
@@ -95,7 +96,8 @@ def test_layouts_batch_reorder_and_width(page_size, profile, dtype):
     qc, kc = meta([0, 3, 3, 8]), meta([0, n, n, n + 2])
     seq = meta([0] * 3 + [2] * 5)
     vis = meta([n, 0, n - 1, 1, 2, 0, 2, 1])
-    table = meta([[2, 0], [-1, -1], [1, -1]])
+    table = meta([[2, -1, 1], [0, -1, -1]]).T
+    assert not table.is_contiguous()
     cache = keys.new_zeros(3, page_size, 1, 128)
     cache[2] = keys[:page_size]
     cache[0, :3] = keys[page_size:n]
@@ -200,6 +202,11 @@ def test_paged_neg_decode_and_graph(record_property):
     small_metadata = meta([[0]]), *metadata[1:]
     expected = qsa_indexer_score_paged(q, page, *small_metadata)
     assert_fp32_bits_equal(expected, torch.zeros_like(expected))
+    torch.cuda.reset_peak_memory_stats()
+    baseline = torch.cuda.memory_allocated()
+    golden = qsa_indexer_score_paged(q, cache, *metadata)
+    assert torch.cuda.max_memory_allocated() - baseline < 1024 * 1024
+    assert_fp32_bits_equal(golden, expected)
     assert_fp32_bits_equal(
         qsa_indexer_score_paged_cuda(q, page.resolve_neg(), *small_metadata), expected
     )
@@ -341,6 +348,29 @@ def test_graph_snapshots(profile, dtype, elem_stride):
 
 
 @pytest.mark.parametrize("profile,dtype", PROFILES)
+def test_packed_graph_snapshots(profile, dtype):
+    q, k, _, _, _ = inputs(7, 19, dtype)
+    initial = meta([0, 3, 7]), meta([0, 9, 19]), meta([7, 8, 9, 10, 1, 3, 5])
+    updated = meta([0, 0, 7]), meta([0, 8, 19]), meta([11, 0, 9, 10, 7, 2, 1])
+    static = tuple(x.clone() for x in initial)
+    opts = dict(logits_width=11, profile=profile)
+    validate_qsa_packed_metadata(q, k, *static, **opts)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = qsa_indexer_score_packed_cuda(q, k, *static, validate=False, **opts)
+    for snapshot in (initial, updated):
+        validate_qsa_packed_metadata(q, k, *snapshot, **opts)
+        expected = qsa_indexer_score_packed(q, k, *snapshot, **opts)
+        assert_fp32_bits_equal(qsa_indexer_score_packed_cuda(q, k, *snapshot, **opts), expected)
+        for dst, src in zip(static, snapshot, strict=True):
+            dst.copy_(src)
+        graph.replay()
+        assert_fp32_bits_equal(result, expected)
+    with pytest.raises(ValueError):
+        validate_qsa_packed_metadata(q, k, updated[0], initial[1], updated[2], **opts)
+
+
+@pytest.mark.parametrize("profile,dtype", PROFILES)
 def test_top512_smoke(profile, dtype):
     q, k, qc, kc, _ = inputs(3, 513, dtype)
     q.zero_()
@@ -352,6 +382,23 @@ def test_top512_smoke(profile, dtype):
     assert ids[0].tolist() == [-1] * 512
     assert ids[1].tolist() == [2, 1, 0] + [-1] * 509
     assert ids[2].tolist() == list(range(512, 0, -1))
+
+
+def test_selection_diagnostics():
+    from benchmarks.benchmark_qsa_indexer_score import selection_metrics
+
+    # One empty row, one change in order only, and one change in membership.
+    ends = torch._neg_view(meta([0, -3, -513]))
+    strict = torch.arange(513, device="cuda", dtype=torch.float32).repeat(3, 1)
+    strict[0] = -torch.inf
+    strict[1, 3:] = -torch.inf
+    other = strict.clone()
+    other[0] = torch.nan
+    other[1, 3:] = torch.nan
+    other[1, :2] = strict[1, :2].flip(0)
+    other[2, 0] = 2.0
+    assert selection_metrics(strict, other, ends) == (1, 2, 2.0)
+    assert selection_metrics(strict, other, torch.zeros_like(ends)) == (0, 0, 0.0)
 
 
 @pytest.mark.parametrize("profile,dtype", PROFILES)
@@ -383,6 +430,34 @@ def test_edge_bits(profile, dtype):
     if profile == "bf16":
         assert got[2, 4].isposinf() and got[3, 4].isnan()
         assert got[4, 0] > 0
+
+
+def test_fp8_neg_query_without_page_slots():
+    q, k, _, _, _ = inputs(1, 16, torch.float8_e4m3fn)
+    args = torch._neg_view(q), k[None], meta([[]]), meta([0]), meta([0]), meta([0])
+    for width in (None, 2):
+        opts = dict(logits_width=width, profile="fp8")
+        expected = torch.full((1, width or 0), -torch.inf, device="cuda")
+        assert_fp32_bits_equal(qsa_indexer_score_paged_cuda(*args, **opts), expected)
+        assert_fp32_bits_equal(qsa_indexer_score_paged(*args, **opts), expected)
+
+
+def test_zero_request_structure_before_launch():
+    import rl_engine._C as ext
+
+    # A zero-width output cannot launch a scoring kernel, even without the guard.
+    q, k, _, _, vis = inputs(6, 1, torch.bfloat16)
+    vis.zero_()
+    packed = q, k[:0], meta([0]), meta([0]), vis
+    paged = q, k[None], meta([[0]])[:0], vis[:0], vis, vis
+    for public, native, args in [
+        (qsa_indexer_score_packed_cuda, ext.qsa_score_packed, packed),
+        (qsa_indexer_score_paged_cuda, ext.qsa_score_paged, paged),
+    ]:
+        with pytest.raises(ValueError, match="request"):
+            public(*args, logits_width=0, validate=False)
+        with pytest.raises(ValueError, match="request"):
+            native(*args, 0)
 
 
 @pytest.mark.parametrize("profile,dtype", PROFILES)

@@ -245,6 +245,8 @@ at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tens
   TORCH_CHECK(qcu.dim() == 1 && qcu.numel() > 0 && qcu.sizes() == kcu.sizes() &&
               (k.dim() == 2 || (k.dim() == 3 && k.size(1) == 1)) && k.size(-1) == 128,
               "invalid QSA packed metadata");
+  TORCH_CHECK_VALUE(qcu.numel() > 1 || (q.size(0) == 0 && k.size(0) == 0),
+                    "nonempty packed inputs require at least one request");
   if (qcu.numel() == 2) return launch(q, k, SingleRequest{int(k.size(0))}, vis, width);
   Packed layout{qcu.data_ptr<int>(), kcu.data_ptr<int>(), int(qcu.numel() - 1)};
   return launch(q, k, layout, vis, width);
@@ -258,6 +260,8 @@ at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, a
   TORCH_CHECK(k_cache.dim() == 4 && k_cache.size(1) > 0 && k_cache.size(2) == 1 && k_cache.size(3) == 128 &&
               pages.dim() == 2 && counts.dim() == 1 && counts.size(0) == pages.size(0) &&
               seq.dim() == 1 && seq.size(0) == q.size(0), "invalid QSA paged metadata");
+  TORCH_CHECK_VALUE(pages.size(0) > 0 || q.size(0) == 0,
+                    "nonempty paged queries require at least one request");
   TORCH_CHECK(k_cache.device() == q.device() && k_cache.scalar_type() == q.scalar_type(),
               "k_cache must match the query device and dtype");
   const int64_t elem_stride = k_cache.stride(3);

@@ -42,8 +42,11 @@ def assert_fp32_bits_equal(actual: Tensor, expected: Tensor) -> None:
     assert actual.dtype == expected.dtype == torch.float32
     nan = expected.isnan()
     assert torch.equal(actual.isnan(), nan), "different NaN masks"
-    assert (actual.view(torch.int32)[nan] == 0x7FC00000).all(), "noncanonical NaN"
-    assert torch.equal(actual[~nan].view(torch.int32), expected[~nan].view(torch.int32))
+    lhs = actual.resolve_neg().view(torch.int32)
+    rhs = expected.resolve_neg().view(torch.int32)
+    assert (lhs[nan] == 0x7FC00000).all(), "noncanonical NaN in actual"
+    assert (rhs[nan] == 0x7FC00000).all(), "noncanonical NaN in expected"
+    assert torch.equal(lhs, rhs)
 
 
 def qsa_visible_blocks(positions: Tensor, compress_ratio: int = 4) -> Tensor:
@@ -175,6 +178,8 @@ def qsa_compress_keys_mean4_step(
 
 
 def _check_inputs(q, k, vis, profile, width, validate):
+    if type(validate) is not bool:
+        raise ValueError("validate must be a boolean")
     if q.ndim != 3 or q.shape[1:] != (4, 128):
         raise ValueError("q must have shape [tokens, 4, 128]")
     if profile not in _DTYPES or q.dtype != _DTYPES[profile] or k.dtype != q.dtype:
@@ -188,12 +193,18 @@ def _check_inputs(q, k, vis, profile, width, validate):
         raise ValueError("logits_width must be a nonnegative integer")
 
 
+def _above_limit(values: Tensor, limit: int) -> Tensor:
+    # PyTorch converts a Python bound to the int32 tensor dtype before comparing.
+    # All larger bounds admit every int32 value. Avoid widening whole page tables.
+    return values > min(limit, torch.iinfo(torch.int32).max)
+
+
 def _visible_width(counts, seq, vis, width) -> int:
     if ((vis < 0) | (vis > counts[seq])).any():
         raise ValueError("visible_blocks exceeds the request's logical bounds")
     if width is None:
         return int(counts.max().item()) if counts.numel() else 0
-    if (vis > width).any():
+    if _above_limit(vis, width).any():
         raise ValueError("visible_blocks exceeds logits_width")
     return width
 
@@ -212,6 +223,8 @@ def _packed_width(q, k, qcu, kcu, vis, width, profile, validate) -> int:
         raise ValueError("query_cu_seqlens must contain at least the starting offset")
     _tensor(qcu, "query_cu_seqlens", (qcu.numel(),), torch.int32, q.device)
     _tensor(kcu, "key_block_cu_seqlens", tuple(qcu.shape), torch.int32, q.device)
+    if qcu.numel() == 1 and (len(q) or len(k)):
+        raise ValueError("nonempty packed inputs require at least one request")
     if not validate:
         return width
     _offsets(qcu, len(q), "query_cu_seqlens")
@@ -253,14 +266,19 @@ def _paged_width(q, k, pages, counts, seq, vis, width, profile, validate) -> int
     _tensor(pages, "page_table", tuple(pages.shape), torch.int32, q.device)
     _tensor(counts, "seq_num_blocks", (len(pages),), torch.int32, q.device)
     _tensor(seq, "token_to_seq", (len(q),), torch.int32, q.device)
+    if not len(pages) and len(q):
+        raise ValueError("nonempty paged queries require at least one request")
     if not validate:
         return width
-    if ((seq < 0) | (seq >= len(pages))).any():
+    if ((seq < 0) | _above_limit(seq, len(pages) - 1)).any():
         raise ValueError("token_to_seq out of range")
-    if ((counts < 0) | (counts > pages.shape[1] * k.shape[1])).any():
+    if ((counts < 0) | _above_limit(counts, pages.shape[1] * k.shape[1])).any():
         raise ValueError("seq_num_blocks exceeds page table capacity")
-    live = torch.arange(pages.shape[1], device=q.device) * k.shape[1] < counts[:, None]
-    if (live & ((pages < 0) | (pages >= len(k)))).any():
+    # Empty requests end at slot -1. Multiplying each slot by a large page size
+    # could overflow even int64 for a zero-stride cache view.
+    last_slot = (counts.long() - 1) // k.shape[1]
+    live = torch.arange(pages.shape[1], device=q.device) <= last_slot[:, None]
+    if (live & ((pages < 0) | _above_limit(pages, len(k) - 1))).any():
         raise ValueError("invalid live physical page ID")
     return _visible_width(counts, seq.long(), vis, width)
 
@@ -390,12 +408,15 @@ def qsa_indexer_score_paged(
     )
     page_size = k_cache.shape[1]
     if page_table.shape[1] == 0:
-        return q.new_full((len(q), width), -torch.inf, dtype=torch.float32)
+        # q.new_full would resolve the lazy sign using unsupported FP8 negation.
+        return torch.full((len(q), width), -torch.inf, dtype=torch.float32, device=q.device)
 
     # Byte indexing also works on backends without advanced indexing for E4M3FN.
     keys = k_cache[:, :, 0, :]
-    negate_fp8 = keys.dtype == torch.float8_e4m3fn and keys.is_neg()
-    if negate_fp8:
+    # Advanced indexing can resolve the negative bit on the entire cache.
+    # Read the stored values first and negate only the gathered tile.
+    negate = keys.is_neg()
+    if negate:
         keys = torch._neg_view(keys)
     if keys.dtype == torch.float8_e4m3fn:
         keys = keys.view(torch.uint8)
@@ -404,7 +425,7 @@ def qsa_indexer_score_paged(
         slots = (cols // page_size).clamp_max(page_table.shape[1] - 1)
         physical = page_table[token_to_seq[rows, None].long(), slots].long()
         selected = keys[physical.clamp(0, len(keys) - 1), cols % page_size].view(q.dtype)
-        return -selected.float() if negate_fp8 else selected
+        return -selected.float() if negate else selected
 
     return _score(q, len(keys), visible_blocks, width, select_keys)
 
