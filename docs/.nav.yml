@@ -45,6 +45,7 @@ nav:
       - operators/dsv4-logprob.md
       - operators/final-logit-softcap.md
       - operators/latent-expert-mapping.md
+      - operators/mxfp4-grouped-expert-gemm.md
       - operators/mxfp4-weight-dequant.md
   - Developer Guide:
     - contributing/README.md
