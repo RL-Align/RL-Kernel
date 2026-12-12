@@ -105,14 +105,13 @@ def _request_tensor(request: Any, name: str) -> torch.Tensor:
 
 
 def _tp_coordinates(tp_group: Any) -> tuple[int, int]:
-    import torch.distributed as dist
-
-    if tp_group is not None and hasattr(tp_group, "rank") and hasattr(tp_group, "size"):
-        rank, size = tp_group.rank(), tp_group.size()
-    elif dist.is_available() and dist.is_initialized():
-        rank, size = dist.get_rank(group=tp_group), dist.get_world_size(group=tp_group)
-    else:
+    if tp_group is None:
         return 0, 1
+    group_rank = getattr(tp_group, "rank", None)
+    group_size = getattr(tp_group, "size", None)
+    if not callable(group_rank) or not callable(group_size):
+        raise TypeError("TP group must expose callable rank() and size() methods")
+    rank, size = group_rank(), group_size()
     if type(size) is not int or size <= 0:
         raise ValueError(f"TP group size must be a positive integer; got {size!r}")
     if type(rank) is not int or not 0 <= rank < size:
@@ -279,13 +278,12 @@ def _metric_entropy_from_strict_lse(
         0,
         min(local_logits.size(1), int(real_vocab_size) - int(vocab_start_index)),
     )
-    centered = local_logits[:, :local_real].float()
-    centered.sub_(lse.reshape(-1, 1).float())
+    centered = local_logits[:, :local_real].float() - lse.reshape(-1, 1).float()
     probabilities = centered.exp()
     centered.neg_()
     local_entropy = torch.einsum("ij,ij->i", probabilities, centered).contiguous()
     _rank, world = _tp_coordinates(tp_group)
-    if world == 1:
+    if tp_group is None or world == 1:
         return local_entropy
     import torch.distributed as dist
 
@@ -321,8 +319,10 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             raise RuntimeError("linear_logp context must expose vocab_partition")
         metadata = _metadata(request)
         tp_group = getattr(request, "tensor_parallel_group", None)
-        tp_rank, tp_world_size = (0, 1) if tp_group is None else _tp_coordinates(tp_group)
+        tp_rank, tp_world_size = _tp_coordinates(tp_group)
         _validate_tp_metadata(metadata, tp_rank, tp_world_size)
+        if tp_world_size == 1:
+            tp_group = None
         cp_rank, cp_world_size = _cp_coordinates(_token_layout(request))
         reuse_local_logits = bool(getattr(context, "reuse_local_logits", False))
         # Megatron's strict output-layer patch materializes the same local
@@ -528,6 +528,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
         )
 
     contract, num_vocab_tiles = _contract_for_request(request)
+    tp_group = request.tensor_parallel_group if contract.sharding.tp_world_size > 1 else None
     dispatch = kernel_registry.get_logprob_op(contract, requested_backend=BACKEND_ID)
     if dispatch.provenance["actual_backend"] != BACKEND_ID or dispatch.provenance["fallback"]:
         raise RuntimeError("explicit WS2 backend dispatch changed during materialization")
@@ -536,7 +537,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             request.logits,
             request.target_ids,
             contract=contract,
-            tp_group=getattr(request, "tensor_parallel_group", None),
+            tp_group=tp_group,
             num_vocab_tiles=num_vocab_tiles,
             with_entropy_grad=bool(getattr(request, "with_entropy_grad", False)),
         )
@@ -545,7 +546,7 @@ def _provider_impl(request: Any, *, linear_logp: Any = None) -> LinearLogpResult
             request.logits,
             request.target_ids,
             contract=contract,
-            tp_group=getattr(request, "tensor_parallel_group", None),
+            tp_group=tp_group,
             num_vocab_tiles=num_vocab_tiles,
         )
         entropy = None

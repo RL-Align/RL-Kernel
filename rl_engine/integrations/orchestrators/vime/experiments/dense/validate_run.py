@@ -545,14 +545,24 @@ def _inspect_offline_dumps(directory: Path) -> dict[str, Any]:
     }
 
 
-def _configures_linear_logp_provider(train_command: list[str]) -> bool:
-    """Whether a recorded training command names any accepted provider path."""
+def _command_option_values(command: list[str], flag: str) -> set[str]:
+    values: set[str] = set()
+    for index, argument in enumerate(command):
+        if argument == "--":
+            break
+        name, separator, value = argument.partition("=")
+        if name == flag:
+            if not separator and index + 1 < len(command):
+                value = command[index + 1]
+            values.add(value)
+    return values
 
-    return any(
-        train_command[index : index + 2] == ["--linear-logp-provider", path]
-        for path in RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS
-        for index in range(max(0, len(train_command) - 1))
-    )
+
+def _configures_linear_logp_provider(train_command: list[str]) -> bool:
+    """Whether all occurrences select one accepted provider path."""
+
+    providers = _command_option_values(train_command, "--linear-logp-provider")
+    return len(providers) == 1 and providers.issubset(RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS)
 
 
 def validate_run(run_dir: Path) -> dict[str, Any]:
@@ -667,20 +677,15 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         if "--offload-rollout" not in train_command:
             global_errors.append("train command does not offload rollout during training")
         training_logp_implementation = _side(str(arm["logp_case"]), "training")
-        strict_mode_pair = ["--linear-logp-provider-mode", "strict"]
-        has_provider = _configures_linear_logp_provider(train_command)
-        has_strict_mode = any(
-            train_command[index : index + 2] == strict_mode_pair
-            for index in range(max(0, len(train_command) - 1))
-        )
+        provider_modes = _command_option_values(train_command, "--linear-logp-provider-mode")
         if training_logp_implementation == "production":
-            if "--linear-logp-provider" in train_command:
+            if _command_option_values(train_command, "--linear-logp-provider"):
                 global_errors.append(
                     "production Megatron logp must not configure a linear_logp provider"
                 )
-            if "--linear-logp-provider-mode" in train_command:
+            if provider_modes:
                 global_errors.append("production Megatron logp must not configure provider mode")
-        elif not has_provider or not has_strict_mode:
+        elif not _configures_linear_logp_provider(train_command) or provider_modes != {"strict"}:
             global_errors.append(
                 "RL-Kernel Megatron logp must configure the strict RL-Kernel provider"
             )

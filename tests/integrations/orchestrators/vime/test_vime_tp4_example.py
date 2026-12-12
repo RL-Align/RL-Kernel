@@ -447,6 +447,49 @@ def test_unknown_provider_path_is_rejected_by_the_example_and_the_validator():
     )
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        ["--linear-logp-provider", "other.linear_logp.provider"],
+        ["--linear-logp-provider=other.linear_logp.provider"],
+        ["--linear-logp-provider-mode", "auto"],
+        ["--linear-logp-provider-mode=auto"],
+    ],
+    ids=["provider", "provider-equals", "mode", "mode-equals"],
+)
+def test_validate_run_rejects_overridden_provider_options(tmp_path, override):
+    command = [
+        "train.py",
+        "--linear-logp-provider",
+        RL_KERNEL_LINEAR_LOGP_PROVIDER,
+        "--linear-logp-provider-mode",
+        "strict",
+    ]
+    manifest = {
+        "arm": asdict(ARMS["M001"]),
+        "topology": {"tp": 4, "cp": 2},
+        "num_rollout": 1,
+        "batching": {"global_batch_size": 1},
+        "train_command": command,
+    }
+    (tmp_path / "run.log").write_text("", encoding="utf-8")
+    directory = tmp_path / "readbacks"
+    directory.mkdir()
+    for index, payload in enumerate(_production_readbacks()):
+        (directory / f"{index}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    manifest_path = tmp_path / "manifest.json"
+    message = "RL-Kernel Megatron logp must configure the strict RL-Kernel provider"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert message not in validate_run(tmp_path)["errors"]
+
+    manifest["train_command"] = command + override
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    report = validate_run(tmp_path)
+    assert message in report["errors"]
+    assert not report["passed"]
+
+
 @pytest.mark.parametrize("tp", [0, -1, True, 4.0, "4", None])
 def test_example_rejects_invalid_training_tp(tp):
     config = json.loads(run.DEFAULT_CONFIG.read_text(encoding="utf-8"))

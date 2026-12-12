@@ -10,10 +10,14 @@ import os
 import subprocess
 import sys
 import types
+from datetime import timedelta
+from math import log
 from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 import rl_engine.integrations.common.linear_logp_provider as common_provider
 import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as vime_provider
@@ -218,6 +222,90 @@ def test_structural_logp_without_a_tp_group_stays_local_in_a_distributed_worker(
     result = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
 
     assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=6"
+
+
+class _CpuLocalLogp(_StructuralLinearLogp):
+    def from_local_logits(self, logits, targets, *, tp_group, return_lse, **kwargs):
+        assert tp_group is None
+        assert return_lse
+        lse = logits.logsumexp(dim=-1)
+        return logits.gather(1, targets[:, None]).squeeze(1) - lse, lse
+
+
+def _check_dp_rank_entropy(rank, port):
+    timeout = timedelta(seconds=30)
+    store = dist.TCPStore("127.0.0.1", port, is_master=False, timeout=timeout)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=2, timeout=timeout)
+    try:
+        singleton_groups = [dist.new_group([member]) for member in range(2)]
+        for group in (None, singleton_groups[rank]):
+            logits = torch.full((2, 2), float(rank))
+            request = _structural_request(
+                logits=logits,
+                tensor_parallel_group=group,
+                with_entropy=True,
+                metadata={"tp_world_size": 1, "tp_rank": 0, "num_vocab_tiles": 1},
+            )
+            request.context.local_logits = logits
+            request.context.reuse_local_logits = True
+            request.context.projection.weight = torch.zeros(2, 4)
+            request.context.vocab_partition = types.SimpleNamespace(
+                local_start=0, padded_size=2, real_size=2
+            )
+            metric = common_provider._provider_impl(request, linear_logp=_CpuLocalLogp())
+            torch.testing.assert_close(metric.entropy, torch.full((2,), log(2)))
+            torch.testing.assert_close(metric.logp, torch.full((2, 1), -log(2)))
+            torch.testing.assert_close(logits, torch.full_like(logits, float(rank)))
+
+            request.context.reuse_local_logits = False
+            request.with_entropy_grad = True
+            structural = common_provider._provider_impl(
+                request, linear_logp=_StructuralLinearLogp()
+            )
+            torch.testing.assert_close(structural.entropy, torch.full((2,), log(2)))
+
+            request.context = None
+            request.metadata.update(real_vocab_size=2, padded_vocab_size=2)
+            dense = common_provider._provider_impl(request)
+            torch.testing.assert_close(dense.entropy, torch.full((2,), log(2)))
+            torch.testing.assert_close(dense.logp, torch.full((2, 1), -log(2)))
+            print(
+                f"DP rank {rank}, TP group {'implicit' if group is None else 'singleton'}: "
+                f"metric={metric.entropy[0]:.8f}, structured={structural.entropy[0]:.8f}, "
+                f"dense={dense.entropy[0]:.8f}",
+                flush=True,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_available() or not dist.is_gloo_available(), reason="requires Gloo")
+def test_tp1_entropy_does_not_reduce_across_two_gloo_dp_ranks(monkeypatch):
+    monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
+    mp.spawn(_check_dp_rank_entropy, args=(store.port,), nprocs=2)
+
+
+@pytest.mark.parametrize(
+    "group",
+    [object(), types.SimpleNamespace(rank=0, size=1)],
+    ids=["missing-methods", "non-callable-methods"],
+)
+def test_logp_rejects_malformed_tp_group_interfaces_when_distributed_is_uninitialized(
+    group, monkeypatch
+):
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    request = _structural_request(
+        tensor_parallel_group=group,
+        logits=torch.zeros(2, 6),
+        metadata={"real_vocab_size": 6, "padded_vocab_size": 6, "num_vocab_tiles": 1},
+    )
+    with pytest.raises(TypeError, match=r"callable rank\(\) and size\(\) methods"):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+    request.context = None
+    with pytest.raises(TypeError, match=r"callable rank\(\) and size\(\) methods"):
+        common_provider._contract_for_request(request)
 
 
 def test_structural_logp_reports_tp_coordinates_from_the_group():
