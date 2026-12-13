@@ -332,8 +332,15 @@ def run_tp_block_rows(
     trainable: Callable[[str], bool] | None = None,
     table: tuple[torch.Tensor, ...] | None = None,
     index_checked: Callable[[int], bool] | None = None,
+    batch: int = 1,
 ) -> torch.Tensor:
     """The block body for rows this rank already holds (what a chained model hands each block).
+
+    ``batch``: the rows are ``batch`` requests of one layout, concatenated request by request
+    (``ParallelImageTransformer.forward_batch``). Every op but attention is per row and sees
+    them as one longer sequence; attention runs on ``(batch, rows / batch, H, D)``, so requests
+    do not attend to each other. A request's output rows are the bytes of its own call. Needs
+    ``cp == 1`` and no ``sp`` (``idx_res`` / ``cos`` / ``sin`` repeat per request).
 
     ``h_res`` / ``idx_res`` are this rank's residual rows (its CP rows, or its TP share of them
     with ``sp``), ``cos`` / ``sin`` the rotary tables of its CP rows. Returns the residual rows.
@@ -363,6 +370,8 @@ def run_tp_block_rows(
     tp, w = grid.tp, (lambda name: weights[f"{hb.BLOCK}.{name}"])
     rows = shard.sizes[grid.cp_rank]
     coll = grid.tp_collective
+    if batch != 1 and (grid.cp != 1 or sp or rows % batch):
+        raise ValueError(f"batch={batch} needs cp=1, no sp and rows ({rows}) divisible by it")
 
     def leaf(name, tensor):
         """This block's weight shard ``name`` (see ``shard_leaf``)."""
@@ -451,21 +460,24 @@ def run_tp_block_rows(
     # the ``h3_mm_rope_3axis_partial`` row (#656), the one the one-block replay binds; forward
     # bytes equal the Diffusers rotation, the input gradient is rounded once from FP32
     q, k = ops.rope(q, cos, sin), ops.rope(k, cos, sin)
+    v = heads(v)
+    if batch != 1:
+        q, k, v = (t.view(batch, rows // batch, local_heads, HEAD_DIM) for t in (q, k, v))
     if grid.attention == "fa4":
         from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention as fa4
 
         if grid.cp > 1 and grid.cp_mode != "ulysses":
             raise ValueError("attention='fa4' runs with cp_mode='ulysses'")
-        attn = par.ulysses_attention(q, k, heads(v), fa4.attention, shard, grid.cp_group)
+        attn = par.ulysses_attention(q, k, v, fa4.attention, shard, grid.cp_group)
     elif grid.attention == "h3_full":
         from rl_engine.backends.cuda.model_specific.minimax_h3 import ring_attention as ring
 
         if grid.cp_mode == "ring":
-            attn = ring.ring_attention(q, k, heads(v), shard, grid.cp_group)
+            attn = ring.ring_attention(q, k, v, shard, grid.cp_group)
         else:
-            attn = par.ulysses_attention(q, k, heads(v), ring.local_attention, shard, grid.cp_group)
+            attn = par.ulysses_attention(q, k, v, ring.local_attention, shard, grid.cp_group)
     else:
-        attn = par.ulysses_attention(q, k, heads(v), _attention_fn(ops), shard, grid.cp_group)
+        attn = par.ulysses_attention(q, k, v, _attention_fn(ops), shard, grid.cp_group)
     o = proj_out(
         attn.reshape(rows, local_heads * HEAD_DIM),
         sharded(

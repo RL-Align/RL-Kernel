@@ -51,6 +51,7 @@ a block would compute, so no byte changes.
 
 from __future__ import annotations
 
+import dataclasses
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable
@@ -173,6 +174,24 @@ class _AdaLNMemo:
             "misses": self.misses,
             "bypassed": self.bypassed,
         }
+
+
+def _same_layout(a: Any, b: Any) -> bool:
+    """Whether two packed layouts are the same object or equal field by field (tensors bitwise)."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    for f in dataclasses.fields(a):
+        x, y = getattr(a, f.name), getattr(b, f.name)
+        if isinstance(x, torch.Tensor) or isinstance(y, torch.Tensor):
+            if not (
+                isinstance(x, torch.Tensor) and isinstance(y, torch.Tensor) and torch.equal(x, y)
+            ):
+                return False
+        elif x != y:
+            return False
+    return True
 
 
 def _lora_leaf(name: str) -> bool:
@@ -472,6 +491,131 @@ class ParallelImageTransformer:
             trace.head = bound.artifact()
         self.calls += 1
         return velocity
+
+    def _block_shards(self, index: int) -> dict[str, torch.Tensor] | None:
+        """Block ``index``'s stored weight shards for :meth:`forward_batch`; ``None``: cut them from
+        the full weights (``h3_tp.run_tp_block_rows``). A model that loads only its shards returns
+        them here."""
+        del index
+        return None
+
+    def forward_batch(
+        self, inputs_list: list[hs.StepInputs], training: GridTraining | None = None
+    ) -> list[torch.Tensor]:
+        """The velocities of several requests of one layout and one step, through the blocks in
+        one pass (``h3_tp.run_tp_block_rows(batch=B)``); the boundary (``stream``) and the head run
+        per request.
+
+        Each velocity has the bytes of ``forward(inputs, training=training)`` for that request
+        alone: every block op but attention is per row, and attention runs per request. With a
+        ``training`` that needs gradients, a leaf's gradient sums every request's rows in one
+        reduction, so its bytes differ from the sum of per-request gradients (it is deterministic).
+        TP grids only (``cp == 1``, no ``sp``): the batch amortises the per-block launches and
+        TP collectives of one request over ``B``.
+        """
+
+        if not inputs_list:
+            raise ValueError("forward_batch needs at least one request")
+        grid, sp, strict = self.grid, self.sp, self.strict
+        if grid.cp != 1 or sp:
+            raise TopologyError("forward_batch runs on TP grids only (cp=1, no sp)")
+        first = inputs_list[0]
+        for other in inputs_list[1:]:
+            if other.step != first.step:
+                raise ValueError("forward_batch takes requests of one step")
+            if not _same_layout(other.layout, first.layout):
+                raise ValueError("forward_batch takes requests of one layout")
+            if not (
+                torch.equal(other.unique_timesteps, first.unique_timesteps)
+                and torch.equal(other.timestep_indices, first.timestep_indices)
+            ):
+                raise ValueError("forward_batch takes requests of one row-timestep plan")
+        if len(inputs_list) == 1:
+            return [self.forward(first, training=training)]
+        lora = training.lora if training is not None else None
+        if lora is not None and len(lora) != strict.num_layers:
+            raise ValueError(
+                f"{len(lora)} block LoRAs for {strict.num_layers} blocks (None for none)"
+            )
+        train_blocks = training.train_blocks if training is not None else frozenset()
+        has_lora = lora is not None and any(b is not None for b in lora)
+        sink = training.grad_sink if training is not None else None
+        if torch.is_grad_enabled() and (train_blocks or has_lora) and sink is None:
+            raise ValueError("block shards and LoRA tensors hand their gradients to a grad_sink")
+        plan = geo.plan(first.layout, geo.Topology.of(grid, sp=sp), batch=first.batch)
+        plan.raise_if_refused(TopologyError)
+        count = len(inputs_list)
+        capacity = geo.collective_capacity(grid.tp_collective)
+        need = reduction_bytes(1, first.layout.sequence_length * count)
+        if grid.tp > 1 and capacity is not None and need > capacity:
+            # every rank refuses alike, before any collective
+            raise TopologyError(
+                f"collective_capacity: a batch of {count} needs {need} bytes per reduction, "
+                f"the collective holds {capacity}"
+            )
+        self.plan = plan
+        streams = [strict.stream(inp, None) for inp in inputs_list]
+        s = streams[0]
+        length = s.sequence_length
+        spans = plan.spans()
+        rank = _rank(grid)
+        shard = grid.seq_shard(length)
+        par.require_rows_on_every_rank(shard)
+        lo, hi = spans[rank]
+        cos, sin = par.coshard(shard, s.rope[0], s.rope[1], dim=0)
+        idx = par.coshard(shard, s.adaln, dim=0)[0][lo - shard.lo : hi - shard.lo].contiguous()
+        cos, sin, idx = (torch.cat([t] * count, 0) for t in (cos, sin, idx))
+        hidden = torch.cat([pm._RowsSlice.apply(t.hidden, spans, rank) for t in streams], 1)
+        batch_shard = grid.seq_shard(length * count)
+        tables = self.adaln_memo.tables(first, s.temb)
+        index_checked = _index_checked_once(idx)
+
+        def block(index: int, h: torch.Tensor) -> torch.Tensor:
+            block_lora = lora[index] if lora is not None else None
+            leaves: dict[str, torch.Tensor] = {}
+            out = h3_tp.run_tp_block_rows(
+                strict._block_weights[index],
+                h,
+                idx,
+                cos,
+                sin,
+                s.temb,
+                strict.ops,
+                grid,
+                sp=sp,
+                shard=batch_shard,
+                shards=self._block_shards(index),
+                leaves=leaves if training is not None else None,
+                lora=None if block_lora is None else block_lora["tensors"],
+                lora_scale=2.0 if block_lora is None else float(block_lora["scale"]),
+                trainable=None if index in train_blocks else _lora_leaf,
+                table=None if tables is None else tables[index],
+                index_checked=index_checked,
+                batch=count,
+            )
+            if sink is not None:
+                for name, leaf in leaves.items():
+                    _sink_on_grad(sink, index, name, leaf)
+            return out
+
+        checkpoint_blocks = training is not None and training.checkpoint_blocks
+        for index in range(strict.num_layers):
+            if checkpoint_blocks:
+                from torch.utils.checkpoint import checkpoint
+
+                hidden = checkpoint(block, index, hidden, use_reentrant=False)
+            else:
+                hidden = block(index, hidden)
+
+        velocities = []
+        single = og.RowOwnership.single(length)
+        for part, t, inp in zip(hidden.split(hi - lo, 1), streams, inputs_list, strict=True):
+            full = pm._RowsGather.apply(part, spans, rank, length)
+            out, bound = strict.head_rows(full, t.temb, t.timestep_indices, inp.step, single)
+            ph.check_ranks(bound.selection)  # every rank of the grid runs the same head
+            velocities.append(og.gather(out, t.selection(), single))
+        self.calls += 1
+        return velocities
 
     __call__ = forward
 
