@@ -33,7 +33,7 @@ so the same results. With ``tp > 1`` the AdaLN table is ``tp_adaln_3mod`` either
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import MethodType
 from typing import Any
 
@@ -400,7 +400,8 @@ def parallel_model_execution(
 
     ``strict_boundaries=False`` leaves the boundary modules (patch and audio projections, heads,
     time embedder, final norm) on the provider. That is for hardware the strict boundary rows do
-    not support (the video projections need SM90); the blocks run on ``grid`` either way.
+    not support (the video projections need SM90); the blocks run on ``grid`` either way. The
+    provider's token refiner then runs its attention on math SDPA (``h3_lora.refiner_math_sdpa``).
     """
 
     from rl_engine.validation.models import h3_lora
@@ -413,6 +414,8 @@ def parallel_model_execution(
             model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
         ),
         h3_lora.refiner_lora_gemm(model, grid.lora_gemm),
+        # the provider refiner on math SDPA with or without its LoRA (h3_lora.refiner_math_sdpa)
+        h3_lora.refiner_math_sdpa(model) if not strict_boundaries else nullcontext(),
     ):
         saved = [(block, block.forward) for block in model.transformer_blocks]
         try:
