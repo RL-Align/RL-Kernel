@@ -283,6 +283,7 @@ def test_fork_during_megatron_install_discards_pending_patches(tmp_path, monkeyp
         assert Attention.forward is not native_forward
         assert state.get_active_integration("megatron") is None
         assert Attention().forward("parent") == "parent"
+        assert integration.readback()["operators"] == {}
 
         def reinstall():
             assert Attention.forward is native_forward
@@ -317,6 +318,7 @@ def test_fork_during_megatron_install_discards_pending_patches(tmp_path, monkeyp
         integration = install()
         assert state.get_active_integration("megatron") is integration
         assert Attention.forward is not native_forward
+        assert Attention().forward("parent") == "parent"
         assert integration.readback()["operators"]["attention"]["call_count"] == 1
     finally:
         integration = state.get_active_integration("megatron")

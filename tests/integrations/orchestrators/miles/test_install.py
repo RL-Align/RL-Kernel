@@ -912,14 +912,15 @@ def canonical_checkpoint(monkeypatch, _framework_stubs):
         assert vars(CheckpointFunction)["forward"] is native_checkpoint
         assert data.get_batch is model.get_batch is get_batch
 
-    def assert_partial_patches(expected_integration):
+    def assert_partial_patches(expected_integration, *, staged=False):
         assert get_active_integration("megatron") is expected_integration
         assert Attention.forward is not native_forward
         assert getattr(strategy, strategy_name) is not native_strategy
         assert model.loss_function is not model_loss
         assert loss.loss_function is not loss_module_loss
-        assert model.loss_function() is None
-        assert loss.loss_function() is None
+        if staged:
+            assert model.loss_function() is None
+            assert loss.loss_function() is None
 
     return types.SimpleNamespace(
         attention=Attention,
@@ -1002,7 +1003,7 @@ def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
 
     def fail_checkpoint_import(name, *args, **kwargs):
         if name == patched.checkpoint_module:
-            patched.assert_partial_patches(existing)
+            patched.assert_partial_patches(existing, staged=True)
             assert registered == ([] if existing is None else [existing._persist_readback])
             raise ImportError("CheckpointFunction deliberately unavailable")
         return original_import(name, *args, **kwargs)
@@ -1548,7 +1549,7 @@ def test_fork_during_canonical_cp_rolls_back_before_child_resumes(
     def fork_during_checkpoint_import(name, *args, **kwargs):
         nonlocal child_pid
         if name == patched.checkpoint_module and child_pid is None:
-            patched.assert_partial_patches(None)
+            patched.assert_partial_patches(None, staged=True)
             child_pid = Context().run(os.fork) if new_context else os.fork()
             if child_pid == 0:
                 signal.alarm(30)
@@ -1632,7 +1633,7 @@ def test_fork_at_install_return_boundary_aborts_child(
     def fork_now(tx):
         nonlocal child_pid
         assert (tx.integration is None) is (existing is not None)
-        patched.assert_partial_patches(existing)
+        patched.assert_partial_patches(existing, staged=True)
         [path] = tmp_path.glob("*.json" if existing is not None else "*.tmp")
         assert json.loads(path.read_bytes())["installed_hooks"]["attention"]
         child_pid = os.fork()
