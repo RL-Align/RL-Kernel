@@ -30,6 +30,13 @@ std::vector<torch::Tensor> fused_linear_logp_sm90_global_target_forward(
     int64_t vocab_start_index,
     torch::optional<torch::Tensor> temperature,
     int64_t real_vocab_size);
+std::vector<torch::Tensor> fused_softcap_linear_logp_sm90_forward(
+    torch::Tensor hidden,
+    torch::Tensor weight,
+    torch::Tensor target,
+    torch::optional<torch::Tensor> bias,
+    double output_multiplier,
+    double softcap);
 std::vector<torch::Tensor> fused_linear_logp_sm90_backward(torch::Tensor grad_logp,
                                                            torch::Tensor hidden,
                                                            torch::Tensor weight,
@@ -669,6 +676,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("temperature") = py::none(), py::arg("real_vocab_size") = -1);
     m.def("fused_linear_logp_sm90_backward", &fused_linear_logp_sm90_backward,
           "CUDA fused backward for linear log-prob, SM90 backend");
+    m.def("fused_softcap_linear_logp_sm90", &fused_softcap_linear_logp_sm90_forward,
+          "Muse softcap LM-head selected log-prob forward, SM90; canonical 128-tile partials",
+          py::arg("hidden"), py::arg("weight"), py::arg("target"),
+          py::arg("bias") = py::none(), py::arg("output_multiplier"), py::arg("softcap"));
     m.def("linear_logp_probs_bf16_forward", &linear_logp_probs_bf16_forward,
           "Build bf16 softmax probabilities and selected log-prob from bf16 logits");
     m.def("linear_logp_bf16_forward", &linear_logp_bf16_forward,

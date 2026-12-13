@@ -61,6 +61,17 @@ def test_cuda_build_keeps_existing_ipc_collective(monkeypatch) -> None:
     assert "-lcuda" in extension["extra_link_args"]
 
 
+def test_fast_math_build_records_flag_for_strict_kernel_guard(monkeypatch) -> None:
+    monkeypatch.setenv("KERNEL_ALIGN_USE_FAST_MATH", "1")
+    flags = _load_extension_config(monkeypatch, hip=None)["extra_compile_args"]["nvcc"]
+    assert "--use_fast_math" in flags
+    assert "-DRL_KERNEL_USE_FAST_MATH" in flags
+    monkeypatch.setenv("KERNEL_ALIGN_USE_FAST_MATH", "0")
+    flags = _load_extension_config(monkeypatch, hip=None)["extra_compile_args"]["nvcc"]
+    assert "--use_fast_math" not in flags
+    assert "-DRL_KERNEL_USE_FAST_MATH" not in flags
+
+
 def test_package_data_json_links_resolve_to_real_content(tmp_path) -> None:
     target = tmp_path / "configs" / "profile.json"
     target.parent.mkdir()
