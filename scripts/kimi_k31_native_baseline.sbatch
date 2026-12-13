@@ -41,6 +41,10 @@ export TRITON_CACHE_DIR=$TMPDIR/triton TORCHINDUCTOR_CACHE_DIR=$TMPDIR/inductor
 [ -n "$IFACE" ] && export NCCL_SOCKET_IFNAME=$IFACE GLOO_SOCKET_IFNAME=$IFACE
 nvidia-smi --query-gpu=name --format=csv,noheader > $RUN/nodes/gpus-node$NODE.txt
 MY_IP=$(hostname -I | awk "{print \$1}")
+# Import the checkpoint remote code (config, tokenizer, processor) once per node before any rank
+# starts: the 8 SGLang ranks of a node otherwise write the transformers_modules cache at the same
+# time and some read a half-written module (no attribute KimiK3VisionProcessor).
+python3 -c "import sys; from transformers import AutoConfig, AutoProcessor, AutoTokenizer as T; p = sys.argv[1]; AutoConfig.from_pretrained(p, trust_remote_code=True); T.from_pretrained(p, trust_remote_code=True); AutoProcessor.from_pretrained(p, trust_remote_code=True); print(\"remote code cached\")" "$CKPT" || exit 4
 if [ "$NODE" != 0 ]; then
   until ray start --address=$HEAD_IP:6379 --node-ip-address=$MY_IP --num-gpus 8 --disable-usage-stats; do sleep 10; done
   # stay up until the head writes done
