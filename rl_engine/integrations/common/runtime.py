@@ -19,6 +19,7 @@ from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any
 from uuid import uuid4
+from weakref import WeakSet
 
 import torch
 
@@ -54,8 +55,17 @@ def _readback_disabled(value: str | None) -> bool:
 
 
 _PROCESS_IDS: dict[int, str] = {}
+_INTEGRATIONS: WeakSet[FrameworkOperatorIntegration] = WeakSet()
+
+
+def _reset_after_fork() -> None:
+    _PROCESS_IDS.clear()
+    for integration in _INTEGRATIONS:
+        integration._reset_after_fork()
+
+
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_PROCESS_IDS.clear)
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def worker_node_key(node: str) -> str:
@@ -123,11 +133,22 @@ class FrameworkOperatorIntegration:
         self._lock = RLock()
         self._atexit_registered = False
         self._readback_released = False
-        self._published_readback_paths: set[Path] = set()
+        self._staged_readback: tuple[Path, Path] | None = None
         self._readback_pending = defer_readback
         if not defer_readback and self._readback_dir:
             atexit.register(self._persist_readback)
             self._atexit_registered = True
+
+        _INTEGRATIONS.add(self)
+
+    def _reset_after_fork(self) -> None:
+        self._lock = RLock()
+        self._counts.clear()
+        self._profile_counts.clear()
+        self._readbacks.clear()
+        self._fallbacks.clear()
+        self._reported_routes.clear()
+        self._persisted_route_fingerprints.clear()
 
     def install_operator(self, module: str, operator: Callable[..., Any]) -> None:
         normalized = module.strip().lower()
@@ -142,18 +163,20 @@ class FrameworkOperatorIntegration:
         normalized = module.strip().lower()
         if normalized not in self.plan.cases:
             raise ValueError(f"unknown integration module {module!r}")
-        if not isinstance(hook_id, str) or not hook_id.strip():
+        hook = str.strip(hook_id) if isinstance(hook_id, str) else ""
+        if not hook:
             raise ValueError("hook_id must be a non-empty string")
         with self._lock:
-            self._installed_hooks[normalized] = hook_id.strip()
+            self._installed_hooks[normalized] = hook
         self._persist_readback()
 
     def record_fallback(self, module: str, reason: str) -> None:
         normalized = module.strip().lower()
         if normalized not in self.plan.cases:
             raise ValueError(f"unknown integration module {module!r}")
+        fallback = {"module": normalized, "reason": str(reason)}
         with self._lock:
-            self._fallbacks.append({"module": normalized, "reason": str(reason)})
+            self._fallbacks.append(fallback)
         self._persist_readback()
 
     def execute(
@@ -353,41 +376,48 @@ class FrameworkOperatorIntegration:
             _readback_disabled(readback_dir),
         )
 
-    def prepare_readback_installation(self) -> str | None:
-        directory = self._effective_readback_dir()
-        if directory:
-            Path(directory).mkdir(parents=True, exist_ok=True)
-        return directory
-
-    def finish_readback_installation(
+    def stage_readback_installation(
         self,
-        directory: str | None,
         *,
         write_initial: bool,
         add_undo: Callable[[Callable[[], None]], None],
     ) -> None:
+        directory = self._effective_readback_dir()
+        if not directory:
+            return
+        target = Path(directory).absolute()
+        target.mkdir(parents=True, exist_ok=True)
         publisher_pid = os.getpid()
 
         def withdraw_readback() -> None:
-            if os.getpid() != publisher_pid:
-                return
-            with self._lock:
-                self.release_readback()
-                for path in self._published_readback_paths:
-                    path.unlink(missing_ok=True)
+            self.release_readback()
+            staged, self._staged_readback = self._staged_readback, None
+            # The directory is shared with the parent after fork.
+            if staged is not None and os.getpid() == publisher_pid:
+                staged[0].unlink(missing_ok=True)
 
-        with self._lock:
-            add_undo(withdraw_readback)
-            if directory:
-                self._atexit_registered = True
-                try:
-                    atexit.register(self._persist_readback)
-                finally:
-                    if self._readback_released:
-                        atexit.unregister(self._persist_readback)
-            self._readback_pending = False
-            if directory and (write_initial or self._installed_hooks):
-                self._persist_readback(directory=directory)
+        add_undo(withdraw_readback)
+        self._atexit_registered = True
+        try:
+            atexit.register(self._persist_readback)
+        finally:
+            if self._readback_released:
+                atexit.unregister(self._persist_readback)
+        if not self._readback_released and (write_initial or self._installed_hooks):
+            self._staged_readback = self._write_readback_file(target)
+
+    def publish_readback_installation(self) -> None:
+        staged = self._staged_readback
+        if staged is not None:
+            temporary, path = staged
+            try:
+                os.replace(temporary, path)
+            except BaseException:
+                if not temporary.exists():
+                    path.unlink(missing_ok=True)
+                raise
+            self._staged_readback = None
+        self._readback_pending = False
 
     def release_readback(self) -> None:
         """Drop the exit hook so a discarded integration never writes its readback at exit.
@@ -430,37 +460,40 @@ class FrameworkOperatorIntegration:
             if not self._atexit_registered:
                 atexit.register(self._persist_readback)
                 self._atexit_registered = True
-            readback = self.readback()
-            worker = readback["worker"]
-            payload = json.dumps(readback, indent=2, sort_keys=True)
             target = Path(directory).absolute()
             target.mkdir(parents=True, exist_ok=True)
-            path = target / (
-                f"{self.framework}-{self.target}-{worker['pid']}--"
-                f"{worker['node_key']}--{worker['process_id']}.json"
-            )
-            temporary: Path | None = None
+            temporary, path = self._write_readback_file(target)
             try:
-                with NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    dir=target,
-                    prefix=f".{path.name}.",
-                    suffix=".tmp",
-                    delete=False,
-                ) as handle:
-                    temporary = Path(handle.name)
-                    handle.write(payload)
-                temporary.replace(path)
-            except BaseException:
-                if temporary is not None:
-                    try:
-                        temporary.unlink()
-                    except FileNotFoundError:
-                        self._published_readback_paths.add(path)
-                raise
-            self._published_readback_paths.add(path)
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
             return True
+
+    def _write_readback_file(self, target: Path) -> tuple[Path, Path]:
+        readback = self.readback()
+        worker = readback["worker"]
+        payload = json.dumps(readback, indent=2, sort_keys=True)
+        path = target / (
+            f"{self.framework}-{self.target}-{worker['pid']}--"
+            f"{worker['node_key']}--{worker['process_id']}.json"
+        )
+        temporary: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload)
+        except BaseException:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            raise
+        return temporary, path
 
 
 def _contains_triton(value: Any) -> bool:

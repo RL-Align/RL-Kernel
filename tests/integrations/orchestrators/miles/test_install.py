@@ -8,9 +8,11 @@ import importlib
 import json
 import logging
 import os
+import signal
 import socket
 import sys
 import threading
+import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
 
@@ -178,52 +180,42 @@ def test_reinstall_same_plan_is_idempotent():
 def test_concurrent_conflicting_install_cannot_redirect_readback(tmp_path, monkeypatch):
     first_dir, conflicting_dir = tmp_path / "first", tmp_path / "conflicting"
     monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(first_dir))
-    discovering, attempting, finish_first, first_finished = (threading.Event() for _ in range(4))
-    contender = None
-    registry_lock = state._LOCK
+    patching, attempting, finish_first = (threading.Event() for _ in range(3))
+    patch_forward = megatron_runtime._patch_forward
 
-    class ObservedLock:
-        def __enter__(self):
-            if threading.current_thread() is contender:
-                attempting.set()
-                assert first_finished.wait(timeout=10)
-            return registry_lock.__enter__()
-
-        def __exit__(self, *args):
-            return registry_lock.__exit__(*args)
+    class ObservedEvent(threading.Event):
+        def wait(self, timeout=None):
+            attempting.set()
+            return super().wait(timeout)
 
     class Attention(_FakeAttention):
         pass
 
-    def attention_classes():
-        discovering.set()
+    def hold_forward(cls, **kwargs):
+        patching.set()
         assert finish_first.wait(timeout=10)
-        yield Attention
+        patch_forward(cls, **kwargs)
 
     def install_first():
-        try:
-            return install_from_config(
-                _enabled_config(_NATIVE_PLAN),
-                attention_classes=attention_classes(),
-                ffn_classes=[],
-            )
-        finally:
-            first_finished.set()
+        return install_from_config(
+            _enabled_config(_NATIVE_PLAN),
+            attention_classes=[Attention],
+            ffn_classes=[],
+        )
 
     def install_conflicting():
-        nonlocal contender
-        contender = threading.current_thread()
         return install_from_config(
             _enabled_config(_NATIVE_PLAN, str(conflicting_dir)),
             attention_classes=[],
             ffn_classes=[],
         )
 
-    monkeypatch.setattr(state, "_LOCK", ObservedLock())
+    monkeypatch.setattr(state, "Event", ObservedEvent)
+    monkeypatch.setattr(megatron_runtime, "_patch_forward", hold_forward)
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(install_first)
         try:
-            assert discovering.wait(timeout=10)
+            assert patching.wait(timeout=10)
             conflicting = executor.submit(install_conflicting)
             assert attempting.wait(timeout=10)
             directory_during_install = os.environ["RL_KERNEL_READBACK_DIR"]
@@ -817,7 +809,7 @@ def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
 
     assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == environment_before
     assert get_active_integration("megatron") is existing
-    assert ("megatron" in state._ACTIVE) is reuse_existing
+    assert ("megatron" in state._PUBLISHED_SNAPSHOT) is reuse_existing
     patched.assert_clean(previous_strategy)
     assert patched.attention.forward is forward_before
     assert not unregistered
@@ -838,9 +830,7 @@ def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
     assert retry._persist_readback()
 
 
-@pytest.mark.parametrize(
-    "failure", ["commit", "after-commit", "hook", "after-publish", "after-forward"]
-)
+@pytest.mark.parametrize("failure", ["commit", "rename", "hook", "after-stage", "after-forward"])
 def test_failed_install_never_leaves_worker_readback(
     monkeypatch, request, tmp_path, canonical_checkpoint, failure
 ):
@@ -854,20 +844,20 @@ def test_failed_install_never_leaves_worker_readback(
         rl_kernel_attention_case="P/P",
         rl_kernel_readback_dir=str(readback_dir),
     )
-    commit = state.MegatronInstallTransaction.commit
-    finish = megatron_runtime.MegatronIntegration.finish_readback_installation
+    replace = os.replace
+    finish = megatron_runtime.MegatronIntegration.stage_readback_installation
     register = atexit.register
 
-    def commit_or_fail(tx):
-        assert readback_dir.is_dir()
-        assert not list(readback_dir.iterdir())
-        assert not registered
-        if failure == "commit":
-            raise RuntimeError("commit interrupted")
-        commit(tx)
-        assert get_active_integration("megatron") is tx.integration
-        if failure == "after-commit":
-            raise RuntimeError("commit interrupted")
+    def fail_commit(tx):
+        assert tx.integration is not None
+        assert get_active_integration("megatron") is None
+        assert len(list(readback_dir.glob("*.tmp"))) == 1
+        assert not list(readback_dir.glob("*.json"))
+        raise RuntimeError("commit interrupted")
+
+    def replace_then_fail(source, destination):
+        replace(source, destination)
+        raise RuntimeError("rename interrupted")
 
     def register_then_fail(callback, *args, **kwargs):
         result = register(callback, *args, **kwargs)
@@ -877,25 +867,29 @@ def test_failed_install_never_leaves_worker_readback(
 
     def finish_then_fail(integration, *args, **kwargs):
         finish(integration, *args, **kwargs)
-        [path] = readback_dir.glob("*.json")
+        [path] = readback_dir.glob("*.tmp")
+        assert not list(readback_dir.glob("*.json"))
         if failure == "after-forward":
-            initial = path.stat()
+            initial = path.read_bytes()
             hidden = torch.zeros(1)
             with ThreadPoolExecutor(max_workers=1) as executor:
                 result = executor.submit(canonical_checkpoint.attention().forward, hidden)
                 assert result.result(timeout=10) is hidden
-            assert not os.path.samestat(initial, path.stat())
-            assert json.loads(path.read_bytes())["operators"]["attention"]["call_count"] == 1
+            assert path.read_bytes() == initial
+            assert integration.readback()["operators"]["attention"]["call_count"] == 1
         raise RuntimeError("publish interrupted")
 
     with monkeypatch.context() as patch:
-        patch.setattr(state.MegatronInstallTransaction, "commit", commit_or_fail)
-        if failure == "hook":
+        if failure == "commit":
+            patch.setattr(state, "_publish_megatron_install", fail_commit)
+        elif failure == "rename":
+            patch.setattr(os, "replace", replace_then_fail)
+        elif failure == "hook":
             patch.setattr(atexit, "register", register_then_fail)
-        elif failure in {"after-publish", "after-forward"}:
+        elif failure in {"after-stage", "after-forward"}:
             patch.setattr(
                 megatron_runtime.MegatronIntegration,
-                "finish_readback_installation",
+                "stage_readback_installation",
                 finish_then_fail,
             )
         with pytest.raises(RuntimeError, match="interrupted"):
@@ -945,8 +939,8 @@ def test_install_log_handler_failure_rolls_back_install(
     class FailingHandler(logging.Handler):
         def emit(self, record):
             assert record.getMessage().startswith("miles integration installed:")
-            assert get_active_integration("megatron") is not None
-            [published] = tmp_path.glob("*.json")
+            assert get_active_integration("megatron") is existing
+            [published] = tmp_path.glob("*.json" if reuse else "*.tmp")
             assert json.loads(published.read_bytes())["installed_hooks"]["attention"]
             raise RuntimeError("installation log interrupted")
 
@@ -961,7 +955,7 @@ def test_install_log_handler_failure_rolls_back_install(
         handler.close()
 
     assert get_active_integration("megatron") is existing
-    assert bool(state._ACTIVE) is reuse
+    assert bool(state._PUBLISHED_SNAPSHOT) is reuse
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == previous_files
     assert canonical_checkpoint.attention.forward is previous_forward
     assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
@@ -1015,7 +1009,7 @@ def test_install_logging_does_not_deadlock_registry_lookup(
                 install = executor.submit(miles_install_entry)
                 integration = install.result(timeout=15)
                 lookup.result(timeout=15)
-        assert handler.observed is integration
+        assert handler.observed is None
         assert get_active_integration("megatron") is integration
     finally:
         logger.removeHandler(handler)
@@ -1048,7 +1042,7 @@ def test_failed_install_preserves_same_pid_readback_from_another_host(
         rl_kernel_attention_case="P/P",
         rl_kernel_readback_dir=str(tmp_path),
     )
-    finish = megatron_runtime.MegatronIntegration.finish_readback_installation
+    finish = megatron_runtime.MegatronIntegration.stage_readback_installation
 
     def finish_then_fail(integration, *args, **kwargs):
         finish(integration, *args, **kwargs)
@@ -1056,7 +1050,7 @@ def test_failed_install_preserves_same_pid_readback_from_another_host(
 
     with monkeypatch.context() as patch:
         patch.setattr(
-            megatron_runtime.MegatronIntegration, "finish_readback_installation", finish_then_fail
+            megatron_runtime.MegatronIntegration, "stage_readback_installation", finish_then_fail
         )
         with pytest.raises(RuntimeError, match="publish interrupted"):
             custom_megatron_init(args)
@@ -1174,7 +1168,7 @@ def test_custom_megatron_init_passes_callback_plan_to_the_installer(monkeypatch)
 
     assert custom_megatron_init(args) == "installed"
     ((seen_args, plan, readback_dir),) = seen
-    assert seen_args is args
+    assert seen_args is None
     assert plan.cases["attention"].case_id == "R/P"
     assert plan.cases["logp"].case_id == "R/R"
     assert readback_dir == "/tmp/from-callback"
@@ -1237,3 +1231,203 @@ def test_callback_arguments_parse_into_a_resolved_config():
     assert defaults.enabled is False
     assert defaults.readback_dir is None
     assert defaults.readback_disabled is False
+
+
+@pytest.mark.parametrize("fail_first,fail_second", [(False, False), (True, False), (True, True)])
+def test_staged_install_waits_for_log_outcome(
+    monkeypatch,
+    request,
+    tmp_path,
+    canonical_checkpoint,
+    miles_install_entry,
+    fail_first,
+    fail_second,
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path / "previous"))
+    before = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    parked, resume, second_started, second_logged = (threading.Event() for _ in range(4))
+    first_thread = None
+
+    def log(*args, **kwargs):
+        if threading.get_ident() == first_thread:
+            parked.set()
+            assert resume.wait(timeout=10)
+            if fail_first:
+                raise RuntimeError("first log failed")
+        else:
+            second_logged.set()
+            if fail_first:
+                assert len(unregistered) == 1
+                assert unregistered == registered[:1]
+                assert registered[1].__self__ is not registered[0].__self__
+                assert get_active_integration("megatron") is None
+            if fail_second:
+                raise RuntimeError("second log failed")
+
+    def first_install():
+        nonlocal first_thread
+        first_thread = threading.get_ident()
+        return miles_install_entry()
+
+    def second_install():
+        second_started.set()
+        return miles_install_entry()
+
+    monkeypatch.setattr(install_module.logger, "info", log)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(first_install)
+        try:
+            assert parked.wait(timeout=10)
+            second = executor.submit(second_install)
+            assert second_started.wait(timeout=10)
+            assert not second_logged.wait(timeout=0.25)
+            assert not second.done()
+            assert get_active_integration("megatron") is None
+            assert not list(tmp_path.glob("*.json"))
+        finally:
+            resume.set()
+        if fail_first:
+            with pytest.raises(RuntimeError, match="first log failed"):
+                first.result(timeout=10)
+        else:
+            assert first.result(timeout=10) is second.result(timeout=10)
+        if fail_second:
+            with pytest.raises(RuntimeError, match="second log failed"):
+                second.result(timeout=10)
+
+    if fail_second:
+        assert get_active_integration("megatron") is None
+        assert not list(tmp_path.iterdir())
+        assert registered == unregistered
+        assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
+        assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+    else:
+        integration = second.result()
+        assert get_active_integration("megatron") is integration
+        assert registered == unregistered + [integration._persist_readback]
+        [path] = tmp_path.iterdir()
+        assert json.loads(path.read_bytes())["installed_hooks"]["attention"]
+
+
+@pytest.mark.parametrize("entry", ["callback-property", "config-iterator"])
+def test_install_input_logging_does_not_block_registry_lookup(
+    monkeypatch, request, caplog, tmp_path, canonical_checkpoint, entry
+):
+    _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    holding_handler, reading_input = threading.Event(), threading.Event()
+    logger = logging.getLogger(f"{install_module.logger.name}.input_probe")
+
+    class RegistryLookupHandler(logging.Handler):
+        def handle(self, record):
+            if record.msg == "materialize input":
+                reading_input.set()
+                assert self.lock.acquire(timeout=3), "input logging deadlocked"
+                self.lock.release()
+            return super().handle(record)
+
+        def emit(self, record):
+            if record.msg == "query registry":
+                holding_handler.set()
+                assert reading_input.wait(timeout=10)
+                assert get_active_integration("megatron") is None
+
+    class Args:
+        rl_kernel_readback_dir = str(tmp_path)
+        rl_kernel_attention_case = "P/P"
+
+        @property
+        def rl_kernel_miles_enabled(self):
+            logger.info("materialize input")
+            return "1"
+
+    def classes():
+        logger.info("materialize input")
+        yield canonical_checkpoint.attention
+
+    def install():
+        if entry == "callback-property":
+            return custom_megatron_init(Args())
+        return install_from_config(
+            _enabled_config(_NATIVE_PLAN, str(tmp_path)),
+            attention_classes=classes(),
+            ffn_classes=[],
+        )
+
+    handler = RegistryLookupHandler()
+    logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                query = executor.submit(logger.info, "query registry")
+                assert holding_handler.wait(timeout=10)
+                installation = executor.submit(install)
+                query.result(timeout=10)
+                assert installation.result(timeout=10) is get_active_integration("megatron")
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+@pytest.mark.parametrize("fail_parent", [False, True], ids=["publish", "rollback"])
+def test_fork_unwinds_install_while_parent_logger_is_blocked(
+    monkeypatch, request, tmp_path, canonical_checkpoint, miles_install_entry, fail_parent
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(tmp_path / "previous"))
+    before = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    parked, resume = threading.Event(), threading.Event()
+
+    def log(*args, **kwargs):
+        parked.set()
+        assert resume.wait(timeout=15)
+        if fail_parent:
+            raise RuntimeError("parent log failed")
+
+    def fork_child():
+        pid = os.fork()
+        if pid != 0:
+            return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        signal.alarm(10)
+        try:
+            assert get_active_integration("megatron") is None
+            assert not list(tmp_path.glob("*.json"))
+            assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
+            assert not hasattr(canonical_checkpoint.attention, megatron_runtime._PATCH_MARKER)
+            assert len(unregistered) == 1
+            assert registered == unregistered
+            assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+
+    monkeypatch.setattr(install_module.logger, "info", log)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        parent = executor.submit(miles_install_entry)
+        try:
+            assert parked.wait(timeout=10)
+            child = executor.submit(fork_child)
+            assert child.result(timeout=10) == 0
+            assert not parent.done()
+            assert len(registered) == 1
+            assert not unregistered
+        finally:
+            resume.set()
+        if fail_parent:
+            with pytest.raises(RuntimeError, match="parent log failed"):
+                parent.result(timeout=10)
+            assert not list(tmp_path.iterdir())
+            assert registered == unregistered
+            assert len(unregistered) == 1
+            assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+            assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
+            assert get_active_integration("megatron") is None
+        else:
+            assert parent.result(timeout=10) is get_active_integration("megatron")
+            [path] = tmp_path.iterdir()
+            assert json.loads(path.read_bytes())["worker"]["pid"] == os.getpid()

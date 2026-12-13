@@ -10,7 +10,7 @@ import io
 import os
 import pathlib
 from collections.abc import Callable, Iterable
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import torch
@@ -21,8 +21,8 @@ from rl_engine.integrations.common.operators import _strict_attention_projection
 from rl_engine.integrations.common.state import (
     MegatronInstallTransaction,
     get_active_integration,
+    get_pending_megatron_install,
     megatron_installation,
-    pending_megatron_install,
 )
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
 from rl_engine.integrations.engines.train.megatron.operators import (
@@ -50,7 +50,7 @@ _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_f
 
 
 def _track_pending_undo(undo: Callable[[], None]) -> MegatronInstallTransaction | None:
-    pending = pending_megatron_install.get()
+    pending = get_pending_megatron_install()
     if pending is not None:
         pending.add_undo(undo)
     return pending
@@ -432,7 +432,7 @@ def _install_torch_dist_object_compatibility() -> None:
         return original(normalized, flat_mapping, rename_mapping)
 
     setattr(wrapped, "__rl_kernel_dcp_object_compatibility__", True)
-    pending = pending_megatron_install.get()
+    pending = get_pending_megatron_install()
     name = "_replace_sharded_keys_with_state_dict_keys"
     if pending is None:
         setattr(strategy, name, wrapped)
@@ -1226,8 +1226,11 @@ def install_megatron_integration(
 ) -> MegatronIntegration:
     """Install Attention, dense FFN and structural Logp routes in one actor."""
 
+    attention = None if attention_classes is None else tuple(attention_classes)
+    ffn = None if ffn_classes is None else tuple(ffn_classes)
+    directory = None if readback_dir is None else str.strip(readback_dir)
     with megatron_installation(transaction) as tx:
-        return _prepare_megatron_integration(plan, attention_classes, ffn_classes, readback_dir, tx)
+        return _prepare_megatron_integration(plan, attention, ffn, directory, tx)
 
 
 def _prepare_megatron_integration(
@@ -1358,14 +1361,16 @@ def initialize_from_environment(
 
     from rl_engine.runtime.plan import integration_plan_from_environment
 
-    resolved_plan = plan if plan is not None else integration_plan_from_environment()
-    canonical = os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1"
+    args = _args if transaction is not None else snapshot_attention_training_args(_args)
+    directory = None if readback_dir is None else str.strip(readback_dir)
     with megatron_installation(transaction) as tx:
-        integration = _prepare_megatron_integration(resolved_plan, None, None, readback_dir, tx)
+        resolved_plan = plan if plan is not None else integration_plan_from_environment()
+        canonical = os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1"
+        integration = _prepare_megatron_integration(resolved_plan, None, None, directory, tx)
         if canonical or transaction is None:
             _install_torch_dist_object_compatibility()
         if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
-            _precompile_strict_attention_training(_args)
+            _precompile_strict_attention_training(args)
         if canonical:
             canonical_cp.install(patch_attribute=tx.patch_attribute)
         tx.check_owner()
@@ -1374,22 +1379,42 @@ def initialize_from_environment(
     return integration
 
 
-def _precompile_strict_attention_training(args: Any) -> None:
-    """Warm FA4 CuTe fwd/bwd JIT outside Vime's actor_train timer."""
-
+def snapshot_attention_training_args(args: Any) -> SimpleNamespace | None:
     if args is None or torch.version.hip is not None or not torch.cuda.is_available():
-        return
+        return None
     if os.getenv("RL_KERNEL_PRECOMPILE_FA4", "1") == "0":
-        return
-
-    from rl_engine.backends.cuda.attention.flash_attn import StrictFlashAttention4Core
+        return None
 
     attention_heads = int(getattr(args, "num_attention_heads", 0) or 0)
+    if attention_heads <= 0:
+        return None
     query_groups = int(getattr(args, "num_query_groups", 0) or attention_heads)
     tp_size = int(getattr(args, "tensor_model_parallel_size", 1) or 1)
     head_dim = int(
         getattr(args, "kv_channels", 0)
         or (int(getattr(args, "hidden_size", 0) or 0) // attention_heads)
+    )
+    params_dtype = getattr(args, "params_dtype", None)
+    dtype = params_dtype if params_dtype in (torch.float16, torch.bfloat16) else torch.bfloat16
+    return SimpleNamespace(
+        attention_heads=attention_heads,
+        query_groups=query_groups,
+        tp_size=tp_size,
+        head_dim=head_dim,
+        dtype=dtype,
+    )
+
+
+def _precompile_strict_attention_training(args: SimpleNamespace | None) -> None:
+    """Warm FA4 CuTe fwd/bwd JIT outside Vime's actor_train timer."""
+
+    if args is None:
+        return
+    attention_heads, query_groups, tp_size, head_dim = (
+        args.attention_heads,
+        args.query_groups,
+        args.tp_size,
+        args.head_dim,
     )
     if (
         attention_heads <= 0
@@ -1401,13 +1426,13 @@ def _precompile_strict_attention_training(args: Any) -> None:
     ):
         return
 
-    params_dtype = getattr(args, "params_dtype", None)
-    dtype = params_dtype if params_dtype in (torch.float16, torch.bfloat16) else torch.bfloat16
+    from rl_engine.backends.cuda.attention.flash_attn import StrictFlashAttention4Core
+
     StrictFlashAttention4Core.precompile_training(
         q_heads=attention_heads // tp_size,
         kv_heads=query_groups // tp_size,
         head_dim=head_dim,
-        dtype=dtype,
+        dtype=args.dtype,
     )
 
 

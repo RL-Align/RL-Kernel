@@ -25,6 +25,7 @@ import os
 from argparse import ArgumentParser
 from collections.abc import Callable, Iterable
 from functools import partial
+from types import SimpleNamespace
 from typing import Any
 
 from rl_engine.integrations.common.state import (
@@ -36,12 +37,14 @@ from rl_engine.integrations.engines.train.megatron.runtime import (
     check_megatron_install_compatibility,
     initialize_from_environment,
     install_megatron_integration,
+    snapshot_attention_training_args,
 )
 from rl_engine.integrations.orchestrators.miles.config import (
     CALLBACK_CASE_FIELDS,
     CALLBACK_ENABLED_FIELD,
     CALLBACK_READBACK_FIELD,
     MilesConfig,
+    parse_flag,
 )
 from rl_engine.runtime.plan import configure_integration_environment
 
@@ -126,22 +129,42 @@ def _install(
         if not config.enabled:
             _ensure_no_active_megatron_integration()
             if log_disabled:
-                tx.after_publish = partial(
+                tx.before_publish = partial(
                     logger.info, "miles integration disabled; Megatron worker stays native"
                 )
             return None
         readback_dir = _installation_environment(config, tx)
         integration = initialize(plan=config.plan, readback_dir=readback_dir, transaction=tx)
-        tx.after_publish = partial(_log_installation, config, readback_dir)
+        tx.before_publish = partial(_log_installation, config, readback_dir)
     return integration
 
 
 def custom_megatron_init(args: Any = None) -> Any:
     """Install in this Megatron worker when the callback config or environment enables it."""
 
+    enabled = getattr(args, CALLBACK_ENABLED_FIELD, None)
+    source = CALLBACK_ENABLED_FIELD
+    if enabled is None:
+        source = "RL_KERNEL_MILES_INTEGRATION"
+        enabled = os.getenv(source, "0")
+    enabled = parse_flag(enabled, source=source)
+    fields: tuple[str, ...] = (CALLBACK_READBACK_FIELD,)
+    if enabled:
+        fields += tuple(CALLBACK_CASE_FIELDS.values())
+    values = {field: getattr(args, field, None) for field in fields}
+    callback = SimpleNamespace(
+        **{field: str(value) for field, value in values.items() if value is not None},
+        **{CALLBACK_ENABLED_FIELD: enabled},
+    )
+    attention_case = vars(callback).get(CALLBACK_CASE_FIELDS["attention"])
+    attention_args = (
+        snapshot_attention_training_args(args)
+        if enabled and (attention_case is None or attention_case.strip().upper() in {"R/R", "R/P"})
+        else None
+    )
     return _install(
-        lambda: MilesConfig.resolve(args),
-        partial(initialize_from_environment, args),
+        lambda: MilesConfig.resolve(callback),
+        partial(initialize_from_environment, attention_args),
         log_disabled=True,
     )
 
@@ -157,12 +180,17 @@ def install_from_config(
 ) -> Any:
     """Install the Megatron routes described by ``config`` in this process."""
 
+    config = MilesConfig(config.enabled, config.plan, config.readback_dir, config.readback_disabled)
+    attention = (
+        None if not config.enabled or attention_classes is None else tuple(attention_classes)
+    )
+    ffn = None if not config.enabled or ffn_classes is None else tuple(ffn_classes)
     return _install(
         lambda: config,
         partial(
             install_megatron_integration,
-            attention_classes=attention_classes,
-            ffn_classes=ffn_classes,
+            attention_classes=attention,
+            ffn_classes=ffn,
         ),
     )
 
