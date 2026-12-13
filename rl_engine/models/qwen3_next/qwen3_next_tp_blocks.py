@@ -170,6 +170,19 @@ def _packed_sequences(hidden, state, indices, cu_seqlens):
     return slots, ends
 
 
+def _zero_centred_norm(strict):
+    """The strict op, or each engine's own zero-centred RMSNorm under the A8a ablation."""
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    if not ablation.active("norm"):
+        return strict
+
+    def stock(value, weight, *, eps):
+        return ablation.stock_rms_norm(value, weight, eps)
+
+    return stock
+
+
 class TP4FullAttention(nn.Module):
     """Four local query heads and one pair-replicated KV head, with explicit state."""
 
@@ -217,7 +230,13 @@ class TP4FullAttention(nn.Module):
         return 1.0 / (float(rope_theta) ** exponents)
 
     def _rotate(self, value, positions):
+        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
         inv_freq = TP4FullAttention.inverse_frequencies(self.rope_theta, value.device)
+        if ablation.active("rope"):
+            if ablation.engine() == "vllm":
+                return ablation.stock_rotate_rollout(self, value, positions)
+            return ablation.stock_rotate_replay(value, positions, inv_freq)
         angles = positions.float()[:, None] * inv_freq[None, :]
         angles = torch.cat((angles, angles), dim=-1)
         cos, sin = angles.cos().to(value.dtype)[:, None], angles.sin().to(value.dtype)[:, None]
@@ -237,7 +256,7 @@ class TP4FullAttention(nn.Module):
         value = shared_linear(copied, _CopyToTP.apply(self.v_proj.weight, self.kv_group)).reshape(
             -1, 1, 256
         )
-        norm = Qwen3NextRMSNormCudaOp()
+        norm = _zero_centred_norm(Qwen3NextRMSNormCudaOp())
         query = norm(query, _CopyToTP.apply(self.q_norm.weight, self.group), eps=self.eps)
         key = norm(key, _CopyToTP.apply(self.k_norm.weight, self.group), eps=self.eps)
         next_keys, next_values = list(state.keys), list(state.values)

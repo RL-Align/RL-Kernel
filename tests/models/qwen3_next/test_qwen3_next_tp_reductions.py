@@ -32,9 +32,12 @@ REDUCTIONS = {
     "reduce_scatter_tensor",
     "_reduce_scatter_base",
 }
-# (module, function): why the reduction is exact regardless of order.
+# (module, function): why the reduction is exact regardless of order, or why it is allowed.
 ALLOWED = {
     ("qwen3_next_training.py", "_any_rank_nonzero"): "integer MAX of per-rank flags",
+    # The point of the A3/A11 ablation rows: the stock NCCL sum in place of the fixed-order
+    # one. Reachable only from an ablated identity, which never runs certified.
+    ("qwen3_next_ablation.py", "stock_reduce"): "the A3 ablation's stock reduction",
 }
 
 

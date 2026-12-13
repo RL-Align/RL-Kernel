@@ -56,7 +56,7 @@ def _vllm_grouped():
     return _prepare_expert_assignment, dispatch_fused_moe_kernel, resolve_moe_use_td
 
 
-def grouped_route_linear(rows, weight, route_indices, expert_map=None):
+def grouped_route_linear(rows, weight, route_indices, expert_map=None, config=None):
     """Per-route ``rows @ weight[expert].T`` through vLLM's fused MoE Triton kernel.
 
     ``rows`` is [T, K] (one row per token, shared by its ten routes) or
@@ -66,8 +66,10 @@ def grouped_route_linear(rows, weight, route_indices, expert_map=None):
 
     With ``expert_map`` (int32 [512], local index or -1), ``weight`` holds only
     this rank's experts and rows routed elsewhere are left unwritten.
+    ``config`` replaces the fixed tile; only the A6 ablation passes one.
     """
     prepare, dispatch, use_td = _vllm_grouped()
+    config = _GROUPED_CONFIG if config is None else config
     if use_td():
         raise RuntimeError("VLLM_TRITON_USE_TD changes the MoE kernel; strict mode requires 0")
     import triton.language as tl
@@ -79,7 +81,7 @@ def grouped_route_linear(rows, weight, route_indices, expert_map=None):
     indices = route_indices.to(torch.int32).contiguous()
     experts = weight.shape[0] if expert_map is None else expert_map.shape[0]
     sorted_ids, expert_ids, padded = prepare(
-        indices, _GROUPED_CONFIG, tokens, top_k, experts, expert_map, ignore_invalid_experts=True
+        indices, config, tokens, top_k, experts, expert_map, ignore_invalid_experts=True
     )
     dispatch(
         rows.contiguous(),
@@ -94,7 +96,7 @@ def grouped_route_linear(rows, weight, route_indices, expert_map=None):
         padded,
         False,
         top_k if rows.shape[0] == tokens else 1,
-        _GROUPED_CONFIG,
+        config,
         compute_type=tl.bfloat16,
         use_fp8_w8a8=False,
         use_int8_w8a8=False,
@@ -168,6 +170,10 @@ def shared_linear(x, weight, bias=None):
         raise ValueError("Shared linear weight dimensions must be positive")
     if bias is not None and (bias.shape != (weight.shape[0],) or bias.dtype != x.dtype):
         raise ValueError("Shared linear bias must be [N] with the input dtype")
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    if ablation.active("dense_gemm"):
+        return ablation.stock_linear(x, weight, bias)
     out = _SharedLinear.apply(x.reshape(-1, x.shape[-1]), weight, bias)
     return out.reshape(*x.shape[:-1], weight.shape[0])
 
@@ -369,9 +375,42 @@ def shared_moe(x, router_weight, gate_up_weights, down_weights):
         raise ValueError("down_weights must have shape [512, H, I_local]")
     if gate_up_weights.dtype != x.dtype or down_weights.dtype != x.dtype:
         raise ValueError("Qwen3-Next expert weights must remain BF16")
-    routes = stable_top10_routes(shared_router(x, router_weight))
-    outputs = _RoutedExperts.apply(x, gate_up_weights, down_weights, routes.indices)
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    logits = shared_router(x, router_weight)
+    if ablation.active("moe_route"):
+        _cuda_tensors(logits)
+        routes = Routing(*ablation.stock_routes(logits))
+    else:
+        routes = stable_top10_routes(logits)
+    if ablation.active("moe_gemm"):
+        outputs = _stock_routed_experts(x, gate_up_weights, down_weights, routes.indices)
+    else:
+        outputs = _RoutedExperts.apply(x, gate_up_weights, down_weights, routes.indices)
+    if ablation.active("moe_route"):
+        return ablation.stock_combine(outputs, routes.weights), routes
     return combine_routes(outputs, routes.weights), routes
+
+
+def _stock_routed_experts(x, gate_up, down, route_indices):
+    """A6: the grouped expert GEMMs on each engine's own tiling; SwiGLU stays strict.
+
+    vLLM uses its fused_moe kernel with the tile it picks for the token count (no backward
+    is needed in rollout). VIME groups expert-sorted rows with ``torch._grouped_mm``, whose
+    autograd provides the backward.
+    """
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    def activation(projected):
+        return _expert_activation(projected)[0].to(x.dtype)
+
+    if ablation.engine() == "vllm":
+        config = ablation.vllm_moe_config(x.shape[0], gate_up, down, route_indices.shape[1])
+        with torch.cuda.device(x.device):
+            projected = grouped_route_linear(x, gate_up, route_indices, config=config)
+            activated = activation(projected).reshape(-1, gate_up.shape[1] // 2)
+            return grouped_route_linear(activated, down, route_indices, config=config)
+    return ablation.grouped_experts_replay(x, gate_up, down, route_indices, activation)
 
 
 @lru_cache(maxsize=1)
@@ -397,6 +436,13 @@ def shared_attention(q, k, v):
         raise ValueError("Qwen3-Next attention inputs must be BF16")
     if q.shape[2] > k.shape[2]:
         raise ValueError("Query tokens must fit within the supplied KV prefix")
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    if ablation.active("attention"):
+        # vLLM swaps its attention backend instead (A7); only VIME reaches here ablated.
+        if ablation.engine() != "vime":
+            raise RuntimeError("The vLLM attention ablation uses vLLM's own backend")
+        return ablation.stock_attention_replay(q, k, v)
     return _attention_op()(q, k, v, causal=True, scale=1 / 16)
 
 

@@ -87,10 +87,12 @@ def _rank_main(rank, cases, staging):
         from rl_engine.integrations.orchestrators.vime.providers.qwen3_next_vime_runtime import (
             create_actor,
         )
+        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
         from rl_engine.models.qwen3_next.qwen3_next_forward import shared_logprob
         from rl_engine.models.qwen3_next.qwen3_next_logprob import qwen_logprob_contract
 
         first = cases[0][0]
+        ablation.activate_for_identity(first["identity"], engine="vime")
         args, model, optimizer, scheduler = create_actor(
             first["identity"]["checkpoint"], training=False, ep=first["identity"]["topology"]["ep"]
         )
@@ -207,13 +209,16 @@ def _rank_main(rank, cases, staging):
                 targets = torch.tensor(
                     request["response_tokens"], device="cuda", dtype=torch.long
                 ).reshape(-1)
-                selected, _lse, _entropy = shared_logprob(
-                    local,
-                    targets,
-                    contract=qwen_logprob_contract(local, rank=rank, world_size=4),
-                    tp_group=group,
-                    with_entropy=True,
-                )
+                if ablation.active("logprob"):
+                    selected = ablation.stock_logprob_replay(local, targets, group)
+                else:
+                    selected, _lse, _entropy = shared_logprob(
+                        local,
+                        targets,
+                        contract=qwen_logprob_contract(local, rank=rank, world_size=4),
+                        tp_group=group,
+                        with_entropy=True,
+                    )
                 peers = [torch.empty_like(local) for _ in range(4)]
                 dist.all_gather(peers, local.contiguous(), group=group)
                 record = {

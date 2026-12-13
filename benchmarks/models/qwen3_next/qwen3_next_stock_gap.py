@@ -374,6 +374,37 @@ def worker_main(args):
     return 0
 
 
+# Set on the stock rollout engine only (see ``step_environment``) and recorded in the report.
+ROLLOUT_COMPILE_SETTINGS = {
+    "VLLM_USE_AOT_COMPILE": "0",
+    "TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER": "0",
+}
+
+
+def step_environment(base_env, cache_root, step, workload):
+    """The arm's environment with a fresh vLLM compile cache for this step.
+
+    When one TP rank fails to load its cached graph it recompiles and waits in a collective
+    that the ranks which loaded theirs never enter, and the engine hangs. Two things cause
+    that: vLLM's default cache (``~/.cache/vllm``) is shared by every job, and on a shared
+    filesystem one rank may not yet see a file that another rank on the node is writing.
+    Each step gets an empty cache under ``cache_root``, which should be on node-local disk
+    (``--vllm-cache``).
+
+    Fresh local caches still left one TP rank failing with "CUDA driver error: file not
+    found" while it compiled: Inductor's static CUDA launcher loads each compiled Triton
+    kernel from a file, which can vanish under it. The stock rollout engine therefore runs
+    with that launcher off, so Triton loads kernels from memory, and with vLLM's AOT compile
+    off. Both change how kernels are compiled and loaded, not which kernels run.
+    """
+    kind, arm = STEPS[step]
+    env = arm_environment(base_env, arm)
+    env["VLLM_CACHE_ROOT"] = str(Path(cache_root) / f"{step}-{workload}")
+    if kind == "rollout":
+        env.update(ROLLOUT_COMPILE_SETTINGS)
+    return env
+
+
 def run_step(manifest, base_env, script, out, step, workload, inputs, args):
     name = f"{step}-{workload}"
     if not bench.wait_gpus_idle():
@@ -400,7 +431,9 @@ def run_step(manifest, base_env, script, out, step, workload, inputs, args):
         code = subprocess.run(
             command,
             cwd=manifest["source"],
-            env=arm_environment(base_env, STEPS[step][1]),
+            env=step_environment(
+                base_env, args.vllm_cache or out / "cache" / "vllm", step, workload
+            ),
             stdout=handle,
             stderr=subprocess.STDOUT,
             timeout=args.timeout,
@@ -502,6 +535,7 @@ def orchestrate(args):
         records[workload] = {
             "engine_arguments": steps["rollout-primary"]["engine_arguments"],
             "logprobs_mode": steps["rollout-primary"]["logprobs_mode"],
+            "rollout_compile_environment": dict(ROLLOUT_COMPILE_SETTINGS),
             "replay": {
                 step: {key: steps[step][key] for key in ("layout", "provider", "micro_batch")}
                 for step in ("replay-native", "replay-strict")
@@ -549,6 +583,11 @@ def parse_args(argv=None):
     parser.add_argument("--workloads", type=lambda v: v.split(","), default=list(GAP_WORKLOADS))
     parser.add_argument("--micro-batch", type=int, default=16)
     parser.add_argument("--timeout", type=int, default=3 * 3600)
+    parser.add_argument(
+        "--vllm-cache",
+        type=Path,
+        help="node-local directory for the per-step vLLM compile caches (default: OUT/cache/vllm)",
+    )
     parser.add_argument("--step", choices=tuple(STEPS))
     parser.add_argument("--workload", choices=tuple(GAP_WORKLOADS))
     parser.add_argument("--inputs", type=Path)

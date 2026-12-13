@@ -62,7 +62,10 @@ class SharedInputNorm(nn.Module):
 
     def forward(self, value):
         from rl_engine.backends.cuda.norm.rmsnorm import Qwen3NextRMSNormCudaOp
+        from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
 
+        if ablation.active("norm"):
+            return ablation.stock_rms_norm(value, self.weight, self.eps)
         return Qwen3NextRMSNormCudaOp()(value, self.weight, eps=self.eps)
 
 

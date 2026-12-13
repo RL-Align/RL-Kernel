@@ -30,6 +30,7 @@ class SharedQwenWorker(Worker):
         self.shared_provider_binary = imported_provider_identity()
         # Set before the native constructor so no override reached from it can miss them.
         self.shared_l2_trace = None
+        self.shared_forced_trace = None
         self.shared_provider_execution_mode = mode
         super().__init__(*args, **kwargs)
 
@@ -50,7 +51,26 @@ class SharedQwenWorker(Worker):
         self.shared_l2_trace = None
         return result
 
+    def configure_forced_trace(self, spec):
+        from rl_engine.integrations.engines.rollout.vllm.qwen3_next_forced_logprobs import (
+            ForcedLogprobTrace,
+        )
+
+        if self.shared_forced_trace is not None or self.shared_l2_trace is not None:
+            raise RuntimeError("Another rollout trace is active")
+        self.shared_forced_trace = ForcedLogprobTrace(self, spec)
+        return {"rank": self.rank}
+
+    def collect_forced_trace(self):
+        if self.shared_forced_trace is None:
+            raise RuntimeError("No active forced-logprob trace")
+        result = self.shared_forced_trace.finish()
+        self.shared_forced_trace = None
+        return result
+
     def execute_model(self, scheduler_output):
         if self.shared_l2_trace is not None:
             self.shared_l2_trace.before_execute(scheduler_output)
+        if self.shared_forced_trace is not None:
+            self.shared_forced_trace.before_execute(scheduler_output)
         return super().execute_model(scheduler_output)

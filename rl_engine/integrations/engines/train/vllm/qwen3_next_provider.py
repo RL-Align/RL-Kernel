@@ -86,10 +86,26 @@ def shared_gdn_core(
         or norm_weight.device != qkv.device
     ):
         raise ValueError("Gated norm weight must be BF16 [128] on the input device")
-    from rl_engine.backends.cuda.norm.rmsnorm import Qwen3NextRMSNormGatedCudaOp
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
 
-    norm = Qwen3NextRMSNormGatedCudaOp()
+    if ablation.active("gdn_core") or ablation.active("gdn_conv"):
+        from rl_engine.models.qwen3_next import qwen3_next_ablation_gdn as ablated
 
+        core = ablated.rollout_gdn_core if ablation.engine() == "vllm" else ablated.replay_gdn_core
+        recurrent, next_state = core(
+            qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            conv_weight,
+            state,
+            indices,
+            cu_seqlens,
+            num_k_heads=num_k_heads,
+            native_recurrence=ablation.active("gdn_core"),
+        )
+        return gated_norm(recurrent, norm_weight, z, eps), next_state
     convolved, conv_state = causal_conv_sequence(
         qkv, state.convolution, conv_weight, indices, cu_seqlens
     )
@@ -104,7 +120,18 @@ def shared_gdn_core(
         cu_seqlens,
         num_k_heads=num_k_heads,
     )
-    normed = norm(recurrent.reshape(-1, 128), norm_weight, z.reshape(-1, 128), eps=eps).reshape_as(
-        z
-    )
-    return normed, GDNState(conv_state, recurrent_state)
+    return gated_norm(recurrent, norm_weight, z, eps), GDNState(conv_state, recurrent_state)
+
+
+def gated_norm(recurrent, norm_weight, z, eps):
+    """``rms(recurrent) * w * silu(z)`` per 128-wide head; [tokens, heads, 128] in and out."""
+    from rl_engine.backends.cuda.norm.rmsnorm import Qwen3NextRMSNormGatedCudaOp
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    if ablation.active("gated_norm"):
+        normed = ablation.stock_gated_norm(
+            recurrent.reshape(-1, 128).contiguous(), norm_weight, z.reshape(-1, 128), eps
+        )
+        return normed.reshape_as(z)
+    norm = Qwen3NextRMSNormGatedCudaOp()
+    return norm(recurrent.reshape(-1, 128), norm_weight, z.reshape(-1, 128), eps=eps).reshape_as(z)

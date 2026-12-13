@@ -65,6 +65,17 @@ def activate_for_identity(identity):
     global _CERTIFIED
     certificate = identity.get("scheduler_profile_certificate")
     mode = os.environ.get("VLLM_BATCH_INVARIANT")
+    from rl_engine.models.qwen3_next import qwen3_next_ablation as ablation
+
+    if ablation.row_of(identity) is not None:
+        # An ablated run replaces a strict component: it is a qualification run and can
+        # never execute, or be mistaken for, the certified profile.
+        if certificate is not None:
+            raise ValueError("An ablated provider profile cannot carry a scheduler certificate")
+        if mode != "0" or _CERTIFIED is not None:
+            raise ValueError("Ablated shared providers run in qualification mode BI=0")
+        ablation.activate_for_identity(identity, engine="vllm")
+        return "qualification"
     if certificate is None:
         if mode != "0" or _CERTIFIED is not None:
             raise ValueError("Uncertified shared providers require explicit qualification BI=0")

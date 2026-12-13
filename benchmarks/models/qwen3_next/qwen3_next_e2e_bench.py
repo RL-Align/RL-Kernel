@@ -157,17 +157,18 @@ def strict_engine_arguments(identity, workload):
     return arguments
 
 
-def rollout_worker(manifest, identity, arm, workload, repeats):
+def rollout_worker(manifest, identity, arm, workload, repeats, arguments=None, shapes=None):
+    """``arguments`` / ``shapes`` let the ablation bench time its own engine on a subset."""
     from vllm import LLM, SamplingParams
 
-    if arm == STRICT_ARM:
+    if arguments is None and arm == STRICT_ARM:
         arguments = strict_engine_arguments(identity, workload)
-    else:
+    elif arguments is None:
         arguments = native_engine_arguments(manifest, arm, workload)
     engine = LLM(**arguments)
     records, first_rows = {}, {}
     try:
-        for shape in WORKLOADS[workload]["rollout"]:
+        for shape in WORKLOADS[workload]["rollout"] if shapes is None else shapes:
             rows = prompts(shape)
 
             def generate(max_tokens, rows=rows):

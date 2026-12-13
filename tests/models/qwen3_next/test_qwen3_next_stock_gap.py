@@ -5,6 +5,7 @@
 
 import json
 import math
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -210,6 +211,32 @@ def test_steps_run_stock_rollouts_stock_and_strict_replay():
         "replay-native": ("replay", "native"),
         "replay-strict": ("replay", "strict"),
     }
+
+
+def test_each_step_gets_its_own_vllm_compile_cache(tmp_path):
+    base = {"PATH": "/bin", "VLLM_CACHE_ROOT": "/home/shared"}
+    first = gap.step_environment(base, tmp_path, "rollout-primary", "synthetic")
+    second = gap.step_environment(base, tmp_path, "rollout-repeat", "synthetic")
+    assert first["VLLM_CACHE_ROOT"] != second["VLLM_CACHE_ROOT"]
+    assert first["VLLM_CACHE_ROOT"].startswith(str(tmp_path))
+    assert base["VLLM_CACHE_ROOT"] == "/home/shared"
+
+
+def test_only_rollout_steps_turn_off_the_static_launcher_and_aot_compile(tmp_path):
+    base = {"PATH": "/bin"}
+    for step in ("rollout-primary", "rollout-repeat"):
+        env = gap.step_environment(base, tmp_path, step, "gsm8k")
+        assert env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] == "0"
+        assert env["VLLM_USE_AOT_COMPILE"] == "0"
+    env = gap.step_environment(base, tmp_path, "replay-native", "gsm8k")
+    assert "TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER" not in env
+    assert "VLLM_USE_AOT_COMPILE" not in env
+
+
+def test_vllm_cache_option_is_optional():
+    assert gap.parse_args(["--run", "r", "--out", "o"]).vllm_cache is None
+    args = gap.parse_args(["--run", "r", "--out", "o", "--vllm-cache", "/tmp/x"])
+    assert args.vllm_cache == Path("/tmp/x")
 
 
 def test_engine_is_the_speed_tests_stock_graph_engine_at_this_length():
