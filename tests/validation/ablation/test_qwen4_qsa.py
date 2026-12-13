@@ -47,4 +47,4 @@ def test_ordered_replay_restores_attention_after_indexer_drift():
     drift = result["recomputed"]["fp8_indexer_k"]
     assert drift["removed"] == [511] and drift["added"] == [512]
     assert drift["attention_max_abs"] > 0
-    assert result["replay_bitwise"]
+    assert result["replay_mismatches"] == 0

@@ -144,13 +144,14 @@ def run(device: str) -> dict:
     replay = _attention(q.flip(0), k, v, replay_tokens).flip(0)
     if not report["fp8_indexer_k"]["attention_max_abs"]:
         raise AssertionError("FP8 recomputation did not perturb attention")
-    if not torch.equal(reference.view(torch.int32), replay.view(torch.int32)):
+    replay_mismatches = int((reference.view(torch.int32) != replay.view(torch.int32)).sum())
+    if replay_mismatches:
         raise AssertionError("ordered replay changed the fixed-QKV attention output")
     return {
         "device": device,
         "budget": BUDGET,
         "positions": positions.tolist(),
-        "replay_bitwise": True,
+        "replay_mismatches": replay_mismatches,
         "recomputed": report,
     }
 
