@@ -18,8 +18,8 @@ from rl_engine.backends.cuda.gemm import deterministic_gemm
 from rl_engine.reference.gemm import native_gemm
 
 try:
-    from rl_engine.backends.shared.triton.gemm import deterministic_gemm_triton
     from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_tree_gemm
+    from rl_engine.backends.shared.triton.gemm.det_gemm_fused import fused_tree_gemm_eligible
 
     _HAS_TRITON = True
 except ImportError:
@@ -63,11 +63,27 @@ def run():
         t_fp32 = _time(native_gemm, a, b)
         t_cuda = _time(deterministic_gemm, a, b)
         if _HAS_TRITON:
+            fused_active = fused_tree_gemm_eligible(a, b)
             t_tri_legacy = _time(lambda x, y: _triton_tree_gemm(x, y, fused=False), a, b)
-            t_tri = _time(deterministic_gemm_triton, a, b)
+            t_tri = _time(lambda x, y: _triton_tree_gemm(x, y, fused=True), a, b)
         else:
+            fused_active = False
             t_tri_legacy = t_tri = float("nan")
-        rows.append((name, M, K, N, t_tf32, t_fp32, t_cuda, t_tri_legacy, t_tri, t_cuda / t_fp32))
+        rows.append(
+            (
+                name,
+                M,
+                K,
+                N,
+                t_tf32,
+                t_fp32,
+                t_cuda,
+                t_tri_legacy,
+                t_tri,
+                fused_active,
+                t_cuda / t_fp32,
+            )
+        )
     return rows
 
 
@@ -76,22 +92,22 @@ def to_markdown(rows, dev, cap):
         f"## det_gemm overhead — {dev} (SM{cap[0]}{cap[1]})",
         "",
         "| shape | M | K | N | cuBLAS tf32 | cuBLAS fp32 | det CUDA | "
-        "det Triton legacy | det Triton fused | overhead |",
+        "det Triton legacy | det Triton fused | fused active | overhead |",
         "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for n, M, K, N, t1, t2, t3, t4, t5, ov in rows:
+    for n, M, K, N, t1, t2, t3, t4, t5, active, ov in rows:
         out.append(
             f"| {n} | {M} | {K} | {N} | {t1:.3f} | {t2:.3f} | {t3:.3f} | "
-            f"{t4:.3f} | {t5:.3f} | {ov:.1f}x |"
+            f"{t4:.3f} | {t5:.3f} | {'yes' if active else 'no'} | {ov:.1f}x |"
         )
     out += [
         "",
         "_Overhead = det CUDA vs cuBLAS (TF32 disabled). The det CUDA path uses "
         "SM90 TMA + mma.sync tensor cores with a fixed single-CTA-per-tile "
         "schedule (no split-K) for bitwise batch-invariance; both det paths "
-        "trade speed for invariance. The fused Triton column groups canonical "
-        "leaves in one program; it is selected automatically on CUDA and falls "
-        "back to the legacy schedule for unsupported shapes or devices._",
+        "trade speed for invariance. Both Triton columns call the same "
+        "_triton_tree_gemm entry point; the fused-active column records whether "
+        "the fused schedule was selected for that shape/device._",
     ]
     return "\n".join(out)
 

@@ -59,13 +59,23 @@ class _FusedConfig:
     full_leaf: bool
 
 
-def _dot_allowed(device: torch.device, override: bool | None) -> bool:
-    if override is not None:
-        return bool(override)
+def _dot_supported(device: torch.device) -> bool:
     if torch.version.hip is not None or not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability(device)
     return major == _DOT_CC_MAJOR
+
+
+def _dot_allowed(device: torch.device, override: bool | None) -> bool:
+    supported = _dot_supported(device)
+    if override is True and not supported:
+        raise RuntimeError(
+            "fused_dot=True is validated only on SM12x; use fused_dot=None "
+            "or fused_dot=False on other devices"
+        )
+    if override is False:
+        return False
+    return supported
 
 
 def _fused_config(
@@ -117,15 +127,18 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
         DOT: tl.constexpr,
     ):
+        offs_m64 = offs_m.to(tl.int64)
+        offs_n64 = offs_n.to(tl.int64)
         if DOT:
             offs_k = tl.arange(0, BLOCK_K)
+            k64 = (start + offs_k).to(tl.int64)
             a = tl.load(
-                a_ptr + offs_m[:, None] * stride_am + (start + offs_k[None, :]) * stride_ak,
+                a_ptr + offs_m64[:, None] * stride_am + k64[None, :] * stride_ak,
                 mask=offs_m[:, None] < M,
                 other=0.0,
             ).to(tl.float32)
             b = tl.load(
-                b_ptr + (start + offs_k[:, None]) * stride_bk + offs_n[None, :] * stride_bn,
+                b_ptr + k64[:, None] * stride_bk + offs_n64[None, :] * stride_bn,
                 mask=offs_n[None, :] < N,
                 other=0.0,
             ).to(tl.float32)
@@ -133,13 +146,14 @@ if _TRITON_AVAILABLE:
         else:
             acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
             for offset in tl.static_range(0, BLOCK_K):
+                k64 = (start + offset).to(tl.int64)
                 a = tl.load(
-                    a_ptr + offs_m[:, None] * stride_am + (start + offset) * stride_ak,
+                    a_ptr + offs_m64[:, None] * stride_am + k64 * stride_ak,
                     mask=offs_m[:, None] < M,
                     other=0.0,
                 ).to(tl.float32)
                 b = tl.load(
-                    b_ptr + (start + offset) * stride_bk + offs_n[None, :] * stride_bn,
+                    b_ptr + k64 * stride_bk + offs_n64[None, :] * stride_bn,
                     mask=offs_n[None, :] < N,
                     other=0.0,
                 ).to(tl.float32)
@@ -165,16 +179,19 @@ if _TRITON_AVAILABLE:
         BLOCK_K: tl.constexpr,
         DOT: tl.constexpr,
     ):
+        offs_m64 = offs_m.to(tl.int64)
+        offs_n64 = offs_n.to(tl.int64)
         if DOT:
             offs_k = tl.arange(0, BLOCK_K)
+            k64 = (start + offs_k).to(tl.int64)
             active = offs_k < leaf_length
             a = tl.load(
-                a_ptr + offs_m[:, None] * stride_am + (start + offs_k[None, :]) * stride_ak,
+                a_ptr + offs_m64[:, None] * stride_am + k64[None, :] * stride_ak,
                 mask=(offs_m[:, None] < M) & active[None, :],
                 other=0.0,
             ).to(tl.float32)
             b = tl.load(
-                b_ptr + (start + offs_k[:, None]) * stride_bk + offs_n[None, :] * stride_bn,
+                b_ptr + k64[:, None] * stride_bk + offs_n64[None, :] * stride_bn,
                 mask=active[:, None] & (offs_n[None, :] < N),
                 other=0.0,
             ).to(tl.float32)
@@ -182,14 +199,15 @@ if _TRITON_AVAILABLE:
         else:
             acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
             for offset in tl.static_range(0, BLOCK_K):
+                k64 = (start + offset).to(tl.int64)
                 active = offset < leaf_length
                 a = tl.load(
-                    a_ptr + offs_m[:, None] * stride_am + (start + offset) * stride_ak,
+                    a_ptr + offs_m64[:, None] * stride_am + k64 * stride_ak,
                     mask=(offs_m[:, None] < M) & active,
                     other=0.0,
                 ).to(tl.float32)
                 b = tl.load(
-                    b_ptr + (start + offset) * stride_bk + offs_n[None, :] * stride_bn,
+                    b_ptr + k64 * stride_bk + offs_n64[None, :] * stride_bn,
                     mask=(offs_n[None, :] < N) & active,
                     other=0.0,
                 ).to(tl.float32)
@@ -865,14 +883,11 @@ def _fused_tree_gemm_impl(
     return result
 
 
-def fused_tree_gemm(
+def _fused_plan(
     a: torch.Tensor,
     b: torch.Tensor,
-    *,
-    use_dot: bool | None = None,
-) -> torch.Tensor | None:
-    """Return the fused schedule result, or None when it is not eligible."""
-
+    use_dot: bool | None,
+) -> tuple[object, _FusedConfig] | None:
     if not _TRITON_AVAILABLE:
         return None
     if torch.version.hip is not None:
@@ -912,4 +927,30 @@ def fused_tree_gemm(
         return None
     if triton.cdiv(n_size, config.block_n) > 65535:
         return None
+    return k_plan, config
+
+
+def fused_tree_gemm_eligible(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    use_dot: bool | None = None,
+) -> bool:
+    """Whether the fused schedule would run for this call."""
+
+    return _fused_plan(a, b, use_dot) is not None
+
+
+def fused_tree_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    use_dot: bool | None = None,
+) -> torch.Tensor | None:
+    """Return the fused schedule result, or None when it is not eligible."""
+
+    plan = _fused_plan(a, b, use_dot)
+    if plan is None:
+        return None
+    k_plan, config = plan
     return _fused_tree_gemm_impl(a, b, k_plan, config)

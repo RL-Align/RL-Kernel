@@ -100,7 +100,8 @@ The schedule is selected automatically when all of these hold:
 - the canonical K tree has a power-of-two leaf count of at least 8;
 - on SM12x, where the FP32 `tl.dot` leaf has been checked bit-for-bit against
   the scalar leaf. Other CUDA architectures keep the established schedule
-  until their dot lowering is validated.
+  until their dot lowering is validated; forcing `fused_dot=True` there raises
+  a `RuntimeError` instead of running an unvalidated leaf.
 
 Validated on one RTX 6000D (85 GB, SM120), torch 2.11.0+cu128 / Triton 3.6.0,
 median of 5 iterations after 3 warmups:

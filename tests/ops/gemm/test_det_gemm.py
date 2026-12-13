@@ -34,6 +34,10 @@ try:
         _gfx942_qwen_tree_leaf_config,
         _triton_tree_gemm,
     )
+    from rl_engine.backends.shared.triton.gemm.det_gemm_fused import (
+        fused_tree_gemm,
+        fused_tree_gemm_eligible,
+    )
 
     _HAS_TRITON = True
 except ImportError:
@@ -666,6 +670,7 @@ def test_triton_tree_matches_python_reference_backward_bitwise():
 
 
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.skipif(IS_ROCM, reason="the fused schedule is CUDA-only")
 @pytest.mark.parametrize(
     "shape",
     (
@@ -688,15 +693,80 @@ def test_triton_fused_tree_matches_legacy_bitwise(shape):
     a = _rand(m_size, k_size)
     b = _rand(k_size, n_size)
 
+    # These shapes have fewer than eight canonical leaves, so the fused
+    # schedule must decline them and the comparisons below would be vacuous.
+    fused_declines = shape in {(1, 65, 17), (16, 130, 129), (80, 130, 129)}
     legacy = _triton_tree_gemm(a, b, fused=False)
+
+    direct_scalar = fused_tree_gemm(a, b, use_dot=False)
+    if fused_declines:
+        assert direct_scalar is None
+        assert fused_tree_gemm(a, b) is None
+        assert not fused_tree_gemm_eligible(a, b, use_dot=False)
+    else:
+        assert direct_scalar is not None
+        assert torch.equal(legacy, direct_scalar), f"scalar fused differs at {shape}"
+        assert fused_tree_gemm_eligible(a, b, use_dot=False)
+
     auto = _triton_tree_gemm(a, b, fused=True)
     scalar = _triton_tree_gemm(a, b, fused=True, fused_dot=False)
     assert torch.equal(legacy, auto), f"auto fused differs at {shape}"
     assert torch.equal(legacy, scalar), f"scalar fused differs at {shape}"
 
     if torch.cuda.get_device_capability()[0] == 12:
+        direct_auto = fused_tree_gemm(a, b)
+        if fused_declines:
+            assert direct_auto is None
+        else:
+            assert direct_auto is not None
+            assert torch.equal(legacy, direct_auto)
+            assert fused_tree_gemm_eligible(a, b, use_dot=True)
         dot = _triton_tree_gemm(a, b, fused=True, fused_dot=True)
         assert torch.equal(legacy, dot), f"dot fused differs at {shape}"
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.skipif(IS_ROCM, reason="the fused schedule is CUDA-only")
+def test_triton_fused_wide_b_column_index_does_not_overflow_int32():
+    """K * stride_bk must be widened before the B pointer add."""
+
+    m_size, k_size, n_size = 1, 8192, 262656
+    required = (k_size * n_size + m_size * k_size + m_size * n_size) * 2
+    free, _ = torch.cuda.mem_get_info()
+    if free < required + 2**30:
+        pytest.skip(f"needs {required / 2**30:.1f} GiB free for the wide-B regression")
+
+    a = _rand(m_size, k_size)
+    b = _rand(k_size, n_size)
+    assert fused_tree_gemm_eligible(a, b, use_dot=False)
+    legacy = _triton_tree_gemm(a, b, fused=False)
+    for kwargs in ({}, {"fused_dot": False}):
+        fused = _triton_tree_gemm(a, b, fused=True, **kwargs)
+        assert torch.equal(legacy, fused), f"wide-B fused differs for {kwargs}"
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+def test_triton_fused_backward_eligible_case():
+    """Both gradients have eight reduction leaves and can use fusion."""
+
+    torch.manual_seed(72)
+    m_size, k_size, n_size = 256, 64, 256
+    a = _rand(m_size, k_size).requires_grad_(True)
+    b = _rand(k_size, n_size).requires_grad_(True)
+    grad_output = _rand(m_size, n_size)
+
+    deterministic_gemm_triton(a, b).backward(grad_output)
+
+    expected = (
+        _k_tree_gemm_sequential(grad_output, b.detach().t().contiguous()),
+        _k_tree_gemm_sequential(a.detach().t().contiguous(), grad_output),
+    )
+    for expected_grad, actual_grad in zip(expected, (a.grad, b.grad), strict=True):
+        assert torch.equal(expected_grad, actual_grad)
+
+    if not IS_ROCM and torch.cuda.get_device_capability()[0] == 12:
+        assert fused_tree_gemm_eligible(grad_output, b.detach().t().contiguous())
+        assert fused_tree_gemm_eligible(a.detach().t().contiguous(), grad_output)
 
 
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
