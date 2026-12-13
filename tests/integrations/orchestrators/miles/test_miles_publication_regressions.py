@@ -5,6 +5,7 @@ import importlib
 import inspect
 import os
 import signal
+import subprocess
 import sys
 import threading
 import traceback
@@ -100,7 +101,7 @@ def test_keyboard_interrupt_keeps_prepublication_state_invisible(
         stage(integration, **kwargs)
         interrupt()
 
-    def interrupt_before_commit(transaction):
+    def interrupt_before_commit(transaction, check_sigint):
         interrupt()
 
     if phase == "logging":
@@ -390,10 +391,10 @@ def test_provider_reads_only_one_install_generation(monkeypatch, megatron_stubs,
             assert resume.wait(timeout=10)
         return integration
 
-    def finalize_then_wait(tx):
+    def finalize_then_wait(tx, check_sigint):
         parked.set()
         assert resume.wait(timeout=10)
-        finalize(tx)
+        finalize(tx, check_sigint)
 
     def wait_for_generation(delay):
         reader_started.set()
@@ -487,3 +488,172 @@ def test_fork_after_final_owner_check_preserves_vllm(monkeypatch, tmp_path, mega
         if child_pid:
             os.waitpid(child_pid, 0)
         state.clear_active_integration("vllm")
+
+
+@pytest.mark.parametrize("backfill", [False, True], ids=["fresh", "backfill"])
+def test_putenv_audit_hook_reads_precommit_state(tmp_path, backfill):
+    script = """
+import os
+import sys
+
+from rl_engine.integrations.common import state
+from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
+from rl_engine.runtime.plan import IntegrationPlan
+
+path, backfill = sys.argv[1], sys.argv[2] == "True"
+os.environ.pop("RL_KERNEL_READBACK_DIR", None)
+os.environ["RL_KERNEL_LOGP_CASE"] = "R/P"
+integration = FrameworkOperatorIntegration(
+    framework="megatron", target="training", plan=IntegrationPlan.from_case_ids(),
+    rl_kernel_operators={}, readback_dir=None,
+)
+if backfill:
+    state.set_active_integration("megatron", integration)
+observations = []
+
+def hook(event, arguments):
+    if event == "os.putenv" and arguments[0] == b"RL_KERNEL_LOGP_CASE":
+        observations.append((
+            state.get_active_integration("megatron"),
+            state.get_committed_env("RL_KERNEL_READBACK_DIR", ""),
+            integration.matches_readback(None),
+            integration.matches_readback(path),
+        ))
+
+sys.addaudithook(hook)
+with state.megatron_installation() as tx:
+    if backfill:
+        tx.readback_backfill = (integration, path)
+    else:
+        tx.integration = integration
+    tx.pending_env.update(RL_KERNEL_READBACK_DIR=path, RL_KERNEL_LOGP_CASE="R/R")
+
+assert observations == [(integration if backfill else None, "", True, False)], observations
+assert state.get_active_integration("megatron") is integration
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(backfill)],
+        check=True,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("directory", [False, True], ids=["memory-only", "readback"])
+def test_deferred_sigint_aborts_before_readback_replace(
+    monkeypatch, tmp_path, directory, megatron_stubs
+):
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    native = megatron_stubs.output_layer.forward
+    before = {name: os.getenv(name) for name in install_tests._ENVIRONMENT_VARIABLES}
+    publish = state.MegatronInstallTransaction.publish_environment
+    plan = IntegrationPlan.from_case_ids(logp="R/R")
+    destination = str(tmp_path) if directory else None
+    interrupted = []
+
+    def publish_and_interrupt(tx):
+        publish(tx)
+        assert os.environ["RL_KERNEL_LOGP_CASE"] == "R/R"
+        signal.raise_signal(signal.SIGINT)
+        interrupted.append(True)
+
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                state.MegatronInstallTransaction, "publish_environment", publish_and_interrupt
+            )
+            patch.setattr(
+                os, "replace", lambda *args: pytest.fail("readback must not be published")
+            )
+            with pytest.raises(KeyboardInterrupt):
+                _install(plan, destination)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGINT, handler)
+
+    assert interrupted == [True]
+    assert get_active_integration("megatron") is None
+    assert state._STAGED is None
+    assert {name: os.getenv(name) for name in before} == before
+    assert megatron_stubs.output_layer.forward is native
+    assert not list(tmp_path.iterdir())
+    assert _install(plan, destination) is get_active_integration("megatron")
+
+
+def test_sigint_after_checkpoint_rolls_back_before_replace(
+    monkeypatch, request, tmp_path, megatron_stubs
+):
+    registered, unregistered = install_tests._track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    before = {name: os.getenv(name) for name in install_tests._ENVIRONMENT_VARIABLES}
+    snapshot = state._PUBLISHED_SNAPSHOT
+    native = megatron_stubs.output_layer.forward
+    plan = IntegrationPlan.from_case_ids(logp="R/R")
+    publish = FrameworkOperatorIntegration.publish_readback_installation
+    lines, start = inspect.getsourcelines(publish)
+    [replace_line] = [
+        start + offset for offset, line in enumerate(lines) if line.strip() == "os.replace(*staged)"
+    ]
+    signals = []
+
+    def before_replace(frame, event, arg):
+        if event == "line" and frame.f_lineno == replace_line:
+            assert os.environ["RL_KERNEL_LOGP_CASE"] == "R/R"
+            assert list(tmp_path.glob("*.tmp"))
+            signals.append(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+        return before_replace
+
+    def trace_publish(frame, event, arg):
+        if event == "call" and frame.f_code is publish.__code__:
+            return before_replace
+        return None
+
+    previous_trace = sys.gettrace()
+    previous_handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        sys.settrace(trace_publish)
+        with pytest.raises(KeyboardInterrupt):
+            _install(plan, str(tmp_path))
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        sys.settrace(previous_trace)
+        signal.signal(signal.SIGINT, previous_handler)
+
+    assert signals == [signal.SIGINT]
+    assert not list(tmp_path.iterdir())
+    assert state._PUBLISHED_SNAPSHOT is snapshot
+    assert state._STAGED is None
+    assert {name: os.getenv(name) for name in before} == before
+    assert megatron_stubs.output_layer.forward is native
+    assert registered and registered == unregistered
+    assert _install(plan, str(tmp_path)) is get_active_integration("megatron")
+
+
+def test_standalone_execution_provenance_keeps_selected_case_during_rollback(monkeypatch):
+    from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    provider = importlib.import_module(megatron_runtime._provider_impl.__module__)
+    publish = state.MegatronInstallTransaction.publish_environment
+    observed = []
+
+    def publish_then_fail(tx):
+        publish(tx)
+        assert os.environ["RL_KERNEL_LOGP_CASE"] == "R/R"
+        observed.append(LinearLogpWrapper._mismatch_provenance())
+        raise RuntimeError("abort publication")
+
+    def execute(request):
+        with pytest.raises(RuntimeError, match="abort publication"):
+            with state.megatron_installation() as tx:
+                tx.pending_env["RL_KERNEL_LOGP_CASE"] = "R/R"
+        return observed[0]
+
+    monkeypatch.setattr(state.MegatronInstallTransaction, "publish_environment", publish_then_fail)
+    monkeypatch.setattr(provider, "_provider_impl", execute)
+    provenance = provider.provider(object())
+    assert provenance["case_id"] == "R/P"
+    assert provenance["training_implementation"] != provenance["rollout_implementation"]
+    assert os.environ["RL_KERNEL_LOGP_CASE"] == "R/P"
+    assert state._STAGED is None

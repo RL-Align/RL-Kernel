@@ -251,7 +251,7 @@ def install(*, patch_attribute=setattr, is_active=lambda: True):
         def loss_function(*args, **kwargs):
             if not is_active():
                 return native(*args, **kwargs)
-            value, normalizer, metrics = original_loss(*args, **kwargs)
+            value, normalizer, metrics = native(*args, **kwargs)
             return (
                 CanonicalLossGradient.apply(value, mpu.get_context_parallel_world_size()),
                 normalizer,
@@ -289,7 +289,7 @@ def install(*, patch_attribute=setattr, is_active=lambda: True):
         def get_batch(*args, **kwargs):
             if not is_active():
                 return native(*args, **kwargs)
-            batch = original_batch(*args, **kwargs)
+            batch = native(*args, **kwargs)
             batch["packed_seq_params"]._rlk_true_lengths = tuple(
                 t.numel() for t in batch["unconcat_tokens"]
             )

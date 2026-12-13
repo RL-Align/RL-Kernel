@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import pathlib
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,11 +19,24 @@ from rl_engine.contracts.operators.logprob import (
     ReductionSpec,
     ShardingSpec,
 )
+from rl_engine.integrations.common.state import get_committed_env
 from rl_engine.reference.logprob.vocab_parallel_logp import DEFAULT_NUM_VOCAB_TILES
-from rl_engine.runtime.plan import operator_ablation_case
+from rl_engine.runtime.plan import OperatorAblationCase, operator_ablation_case
 
 _ALIGNMENT_DIAGNOSTIC_LOCK = threading.Lock()
 _ALIGNMENT_DIAGNOSTIC_CALLS = 0
+_LINEAR_LOGP_CASE: ContextVar[OperatorAblationCase | None] = ContextVar(
+    "_LINEAR_LOGP_CASE", default=None
+)
+
+
+@contextmanager
+def use_linear_logp_case(case: OperatorAblationCase) -> Iterator[None]:
+    token = _LINEAR_LOGP_CASE.set(case)
+    try:
+        yield
+    finally:
+        _LINEAR_LOGP_CASE.reset(token)
 
 
 class _SparseTpSum(torch.autograd.Function):
@@ -1026,8 +1041,9 @@ class LinearLogpWrapper:
 
     @staticmethod
     def _mismatch_provenance() -> dict[str, Any]:
-        case_id = os.getenv("RL_KERNEL_LOGP_CASE", "P/P").strip().upper()
-        case = operator_ablation_case("logp", case_id)
+        case = _LINEAR_LOGP_CASE.get()
+        if case is None:
+            case = operator_ablation_case("logp", get_committed_env("RL_KERNEL_LOGP_CASE", "P/P"))
         cross_engine_mismatch = case.training is not case.rollout
         return {
             "module": "logp",

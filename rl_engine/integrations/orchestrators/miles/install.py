@@ -131,7 +131,7 @@ def custom_megatron_init(args: Any = None) -> Any:
     )
 
 
-setattr(custom_megatron_init, "add_arguments", callback_arguments)
+custom_megatron_init.add_arguments = callback_arguments  # type: ignore[attr-defined]
 
 
 def install_from_config(

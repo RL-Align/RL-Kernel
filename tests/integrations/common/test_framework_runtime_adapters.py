@@ -1593,3 +1593,37 @@ def test_production_readback_uses_structural_result_provenance():
     provenance = integration.readback()["operators"]["logp"]["provenance"]
     assert provenance["actual_backend"] == "production.logp.test"
     assert provenance["runtime_platform"] == "cpu"
+
+
+@pytest.mark.parametrize(
+    ("execution_mode", "evidence", "match"),
+    [
+        ("eager", {"actual_backend": "megatron.production.logp"}, "actual_backend"),
+        ("eager", {"actual_backend": 0}, "actual_backend"),
+        ("eager", {"fallback_used": True}, "fallback_used"),
+        ("eager", {"fallback_used": 0}, "fallback_used"),
+        ("compiled_hip_graph", {}, "execution_mode"),
+    ],
+)
+def test_strict_ready_rejects_contradictory_execution_evidence(
+    monkeypatch, execution_mode, evidence, match
+):
+    operator = _ReadbackOperator({"runtime_platform": "cuda"})
+    integration = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=IntegrationPlan.from_case_ids(logp="R/P"),
+        rl_kernel_operators={"logp": operator},
+        readback_dir="",
+    )
+    integration.record_installed_hook("logp", "test.logp")
+    integration.record_execution("logp", operator)
+    snapshot = integration.readback()
+    record = snapshot["operators"]["logp"]
+    record["backend_id"] = "rlkernel.adapter"
+    record["execution_mode"] = execution_mode
+    record["provenance"].update(evidence)
+    monkeypatch.setattr(integration, "readback", lambda: snapshot)
+
+    with pytest.raises(RuntimeError, match=match):
+        integration.assert_strict_ready()

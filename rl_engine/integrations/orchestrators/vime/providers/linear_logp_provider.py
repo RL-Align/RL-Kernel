@@ -551,11 +551,17 @@ _provider_impl.backend_id = BACKEND_ID  # type: ignore[attr-defined]
 def provider(request: Any) -> LinearLogpResult:
     """Route Vime training logp through the active Megatron integration."""
 
-    from rl_engine.integrations.common.state import get_active_integration, read_committed
-
-    integration, env_case = read_committed(
-        lambda: (get_active_integration("megatron"), os.getenv("RL_KERNEL_LOGP_CASE", "P/P"))
+    from rl_engine.integrations.common.linear_logp import use_linear_logp_case
+    from rl_engine.integrations.common.state import (
+        get_active_integration,
+        get_committed_env,
+        read_committed,
     )
+
+    def read_route():
+        return get_active_integration("megatron"), get_committed_env("RL_KERNEL_LOGP_CASE", "P/P")
+
+    integration, env_case = read_committed(read_route, lambda tx: read_route())
     case = (
         operator_ablation_case("logp", env_case)
         if integration is None
@@ -568,15 +574,15 @@ def provider(request: Any) -> LinearLogpResult:
             "Vime executes calculate_log_probs_and_entropy directly"
         )
 
-    if integration is None:
-        return _provider_impl(request)
-
     def native_unavailable(_request: Any) -> LinearLogpResult:
         raise RuntimeError(
             "the structural provider was invoked for a production Megatron logp route"
         )
 
-    return integration.execute("logp", native_unavailable, request)
+    with use_linear_logp_case(case):
+        if integration is None:
+            return _provider_impl(request)
+        return integration.execute("logp", native_unavailable, request)
 
 
 __all__ = ["LinearLogpResult", "LinearLogpProviderUnavailable", "provider"]

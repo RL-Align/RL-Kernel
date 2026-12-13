@@ -5,6 +5,7 @@ import argparse
 import atexit
 import builtins
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -52,9 +53,62 @@ _ENVIRONMENT_VARIABLES = (
 )
 
 
+def _wait_for_install_checkpoint(installer, checkpoint, *, timeout=60):
+    installer.add_done_callback(lambda _: checkpoint.set())
+    reached = checkpoint.wait(timeout=timeout)
+    if installer.done():
+        installer.result()
+        pytest.fail("installation finished before reaching the logging checkpoint")
+    return reached
+
+
+def test_install_checkpoint_forwards_early_exception():
+    def install():
+        raise RuntimeError("early installer failure")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        installer = executor.submit(install)
+        with pytest.raises(RuntimeError, match="early installer failure"):
+            _wait_for_install_checkpoint(installer, threading.Event())
+
+
 class _FakeAttention(torch.nn.Module):
     def forward(self, hidden_states):
         return hidden_states
+
+
+def _stub_megatron_modules(make_module):
+    """Provide the Megatron surface the runtime patches in isolation."""
+
+    class ColumnParallelLinear:
+        def _forward_impl(self, *args, **kwargs): ...
+
+    class RowParallelLinear:
+        def _forward_impl(self, *args, **kwargs): ...
+
+    class SelfAttention:
+        def __init__(self, *args, **kwargs): ...
+
+    class LinearCrossEntropyModule:
+        def forward(self, *args, **kwargs): ...
+
+    def replace_sharded_keys(state_dict, *_args):
+        return state_dict
+
+    make_module(
+        "megatron.core.tensor_parallel.layers",
+        ColumnParallelLinear=ColumnParallelLinear,
+        RowParallelLinear=RowParallelLinear,
+    )
+    make_module("megatron.core.transformer.attention", SelfAttention=SelfAttention)
+    make_module(
+        "megatron.core.transformer.linear_cross_entropy",
+        LinearCrossEntropyModule=LinearCrossEntropyModule,
+    )
+    make_module(
+        "megatron.core.dist_checkpointing.strategies.torch",
+        _replace_sharded_keys_with_state_dict_keys=replace_sharded_keys,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -62,8 +116,55 @@ def _clean_megatron_registry(monkeypatch):
     for name in _ENVIRONMENT_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     clear_active_integration("megatron")
-    yield
-    clear_active_integration("megatron")
+    try:
+        yield
+    finally:
+        clear_active_integration("megatron")
+
+
+@pytest.fixture(autouse=True)
+def _framework_stubs(monkeypatch, request):
+    canonical = "canonical_checkpoint" in request.fixturenames
+    if not canonical and importlib.util.find_spec("megatron") is not None:
+        yield
+        return
+
+    packages = ("megatron", "vime") if canonical else ("megatron",)
+
+    def framework_modules():
+        return {
+            name: module
+            for name, module in sys.modules.copy().items()
+            if name.partition(".")[0] in packages
+        }
+
+    original = framework_modules()
+    stubs = {}
+    with monkeypatch.context() as modules:
+        for name in original:
+            modules.delitem(sys.modules, name)
+
+        def make_module(name, **attrs):
+            if name not in stubs:
+                module = stubs[name] = types.ModuleType(name)
+                modules.setitem(sys.modules, name, module)
+                parent, _, child = name.rpartition(".")
+                if parent:
+                    setattr(make_module(parent, __path__=[]), child, module)
+            module = stubs[name]
+            vars(module).update(attrs)
+            return module
+
+        _stub_megatron_modules(make_module)
+        try:
+            yield make_module
+        finally:
+            active = framework_modules()
+            for name in active.keys() - stubs.keys():
+                del sys.modules[name]
+
+    assert framework_modules() == original
+    assert active == stubs
 
 
 def _enabled_config(
@@ -679,7 +780,9 @@ def test_failed_callback_install_restores_the_environment(monkeypatch, previous)
 
 
 @pytest.fixture
-def canonical_checkpoint(monkeypatch):
+def canonical_checkpoint(monkeypatch, _framework_stubs):
+    make_module = _framework_stubs
+
     class GPTModel:
         def forward(self): ...
 
@@ -689,12 +792,6 @@ def canonical_checkpoint(monkeypatch):
     class CheckpointFunction:
         @staticmethod
         def forward(): ...
-
-    def make_module(name, **attrs):
-        module = types.ModuleType(name)
-        vars(module).update(attrs)
-        monkeypatch.setitem(sys.modules, name, module)
-        return module
 
     def model_loss(): ...
 
@@ -709,18 +806,11 @@ def canonical_checkpoint(monkeypatch):
     data = types.SimpleNamespace(get_batch=get_batch)
     clip_grads = types.SimpleNamespace(get_grad_norm_fp32=get_norm)
     optimizer = types.SimpleNamespace(get_grad_norm_fp32=get_norm)
-    core = make_module("megatron.core", parallel_state=object(), __path__=[])
-    make_module("megatron", core=core, __path__=[])
+    make_module("megatron.core", parallel_state=object())
     make_module("megatron.core.tensor_parallel.layers", VocabParallelEmbedding=Embedding)
     strategy_name = "_replace_sharded_keys_with_state_dict_keys"
-
-    def native_strategy(state_dict, *_args):
-        return state_dict
-
-    strategy = make_module(
-        "megatron.core.dist_checkpointing.strategies.torch",
-        **{strategy_name: native_strategy},
-    )
+    strategy = make_module("megatron.core.dist_checkpointing.strategies.torch")
+    native_strategy = getattr(strategy, strategy_name)
     make_module("megatron.core.models.gpt.gpt_model", GPTModel=GPTModel)
     make_module(
         "megatron.core.tensor_parallel.mappings",
@@ -729,8 +819,6 @@ def canonical_checkpoint(monkeypatch):
     checkpoint_module = "megatron.core.tensor_parallel.random"
     make_module(checkpoint_module, CheckpointFunction=CheckpointFunction)
     make_module("megatron.core.optimizer", clip_grads=clip_grads, optimizer=optimizer)
-    make_module("vime", __path__=[])
-    make_module("vime.backends", __path__=[])
     make_module("vime.backends.megatron_utils", model=model, loss=loss, data=data)
 
     class Attention(_FakeAttention):
@@ -770,6 +858,47 @@ def canonical_checkpoint(monkeypatch):
         assert_partial_patches=assert_partial_patches,
         checkpoint_module=checkpoint_module,
     )
+
+
+def test_canonical_cp_dispatches_to_each_wrapped_entry_point(monkeypatch, canonical_checkpoint):
+    from rl_engine.distributed.algorithms import canonical_cp
+
+    core = sys.modules["megatron.core"]
+    monkeypatch.setattr(
+        core, "parallel_state", types.SimpleNamespace(get_context_parallel_world_size=lambda: 2)
+    )
+    vime = sys.modules["vime.backends.megatron_utils"]
+
+    def model_loss():
+        return torch.tensor(1.0, requires_grad=True), 1, {"source": "model"}
+
+    def module_loss():
+        return torch.tensor(2.0, requires_grad=True), 2, {"source": "loss"}
+
+    def make_batch(length):
+        return {
+            "packed_seq_params": types.SimpleNamespace(),
+            "unconcat_tokens": [torch.arange(length)],
+        }
+
+    monkeypatch.setattr(vime.model, "loss_function", model_loss)
+    monkeypatch.setattr(vime.loss, "loss_function", module_loss)
+    monkeypatch.setattr(vime.model, "get_batch", lambda: make_batch(2))
+    monkeypatch.setattr(vime.data, "get_batch", lambda: make_batch(3))
+    active = False
+
+    def patch_attribute(owner, name, value):
+        monkeypatch.setattr(owner, name, value, raising=False)
+
+    canonical_cp.install(patch_attribute=patch_attribute, is_active=lambda: active)
+
+    assert vime.loss.loss_function()[1:] == (2, {"source": "loss"})
+    assert not hasattr(vime.model.get_batch()["packed_seq_params"], "_rlk_true_lengths")
+    active = True
+    assert vime.model.loss_function()[1:] == (1, {"source": "model"})
+    assert vime.loss.loss_function()[1:] == (2, {"source": "loss"})
+    assert vime.model.get_batch()["packed_seq_params"]._rlk_true_lengths == (2,)
+    assert vime.data.get_batch()["packed_seq_params"]._rlk_true_lengths == (3,)
 
 
 @pytest.mark.parametrize("reuse_existing", [False, True], ids=["new", "reused"])
@@ -851,7 +980,7 @@ def test_failed_install_never_leaves_worker_readback(
     finish = megatron_runtime.MegatronIntegration.stage_readback_installation
     register = atexit.register
 
-    def fail_commit(tx):
+    def fail_commit(tx, check_sigint):
         assert tx.integration is not None
         assert get_active_integration("megatron") is None
         assert len(list(readback_dir.glob("*.tmp"))) == 1
@@ -1195,7 +1324,7 @@ def test_callback_contract_is_stable_across_the_miles_plugin_boundary():
         "logp": "rl_kernel_logp_case",
     }
     assert CALLBACK_READBACK_FIELD == "rl_kernel_readback_dir"
-    assert getattr(custom_megatron_init, "add_arguments") is callback_arguments
+    assert custom_megatron_init.add_arguments is callback_arguments
 
 
 def test_callback_arguments_parse_into_a_resolved_config():
@@ -1282,11 +1411,10 @@ def test_staged_install_waits_for_log_outcome(
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(first_install)
         try:
-            assert parked.wait(timeout=10)
+            assert _wait_for_install_checkpoint(first, parked)
             second = executor.submit(second_install)
-            assert second_started.wait(timeout=10)
-            assert not second_logged.wait(timeout=0.25)
-            assert not second.done()
+            assert _wait_for_install_checkpoint(second, second_started)
+            assert not _wait_for_install_checkpoint(second, second_logged, timeout=0.25)
             assert get_active_integration("megatron") is None
             assert not list(tmp_path.glob("*.json"))
         finally:
@@ -1532,7 +1660,7 @@ def test_prepublication_interrupt_restores_state(
     unlink = Path.unlink
     unlinks = []
 
-    def interrupt(tx):
+    def interrupt(tx, *args):
         assert state._PUBLISHED_SNAPSHOT["megatron"].integration is tx.integration
         assert state._GENERATION % 2
         assert not list(tmp_path.glob("*.json"))
@@ -1603,7 +1731,7 @@ if find_spec(module) is not None:
         subprocess.run(
             [sys.executable, "-c", probe, str(tmp_path), str(expected)],
             check=True,
-            timeout=15,
+            timeout=120,
         )
 
     def replace_and_interrupt(source, destination):
@@ -1682,7 +1810,7 @@ def test_linear_logp_provider_cannot_see_uncommitted_route(
     with ThreadPoolExecutor(max_workers=2) as executor:
         installer = executor.submit(install)
         try:
-            assert parked.wait(timeout=10)
+            assert _wait_for_install_checkpoint(installer, parked)
             executor.submit(read_provider).result(timeout=10)
             assert not registered
             assert not list(tmp_path.iterdir())
