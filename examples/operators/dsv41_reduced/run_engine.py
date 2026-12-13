@@ -34,9 +34,17 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    parser.add_argument(
+        "--prompt-tokens",
+        default="",
+        help="comma-separated lengths; long prompts make the indexer score instead of "
+        "taking every compressed position",
+    )
+    parser.add_argument("--max-num-seqs", type=int, default=None)
+    parser.add_argument("--record", type=Path, default=None, help="indexer IO directory")
     args = parser.parse_args()
 
-    from rl_engine.integrations.engines.rollout.vllm import dsv41_plugin
+    from rl_engine.integrations.engines.rollout.vllm import dsv41_indexer, dsv41_plugin
 
     plugin_dir = Path(tempfile.mkdtemp(prefix="rlk-dsv41-plugin-"))
     dsv41_plugin.write_plugin_metadata(plugin_dir)
@@ -49,9 +57,25 @@ def main():
     for stale in args.out.glob("provenance-[0-9]*.json"):
         stale.unlink()
     os.environ[dsv41_plugin.PROVENANCE_ENV] = str(args.out.resolve())
+    if args.record:
+        if args.record.exists() and any(args.record.iterdir()):
+            raise RuntimeError(f"{args.record} is not empty")
+        os.environ[dsv41_indexer.RECORD_ENV] = str(args.record.resolve())
 
     from vllm import LLM, SamplingParams
 
+    prompts = PROMPTS
+    if args.prompt_tokens:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(str(args.model))
+        text = tokenizer.encode(" ".join(PROMPTS), add_special_tokens=False)
+        prompts = []
+        for k, n in enumerate(int(v) for v in args.prompt_tokens.split(",")):
+            ids = (text * (n // len(text) + 2))[k : k + n]
+            prompts.append({"prompt_token_ids": ids})
+
+    extra = {} if args.max_num_seqs is None else {"max_num_seqs": args.max_num_seqs}
     llm = LLM(
         model=str(args.model),
         tokenizer=str(args.model),
@@ -63,16 +87,17 @@ def main():
         max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_memory_utilization,
         seed=0,
+        **extra,
     )
     params = SamplingParams(temperature=0.0, max_tokens=args.max_tokens, logprobs=0)
-    outputs = llm.generate(PROMPTS, params)
+    outputs = llm.generate(prompts, params)
     records = []
-    for prompt, out in zip(PROMPTS, outputs, strict=True):
+    for prompt, out in zip(prompts, outputs, strict=True):
         sample = out.outputs[0]
         chosen = [step[token].logprob for token, step in zip(sample.token_ids, sample.logprobs)]
         records.append(
             {
-                "prompt": prompt,
+                "prompt": prompt if isinstance(prompt, str) else None,
                 "prompt_token_ids": list(out.prompt_token_ids),
                 "token_ids": list(sample.token_ids),
                 "text": sample.text,
@@ -99,7 +124,8 @@ def main():
         + "\n"
     )
     for r in records:
-        print(json.dumps({k: r[k] for k in ("prompt", "token_ids", "text")}, ensure_ascii=False))
+        shown = {"prompt_tokens": len(r["prompt_token_ids"]), "token_ids": r["token_ids"]}
+        print(json.dumps({**shown, "text": r["text"]}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

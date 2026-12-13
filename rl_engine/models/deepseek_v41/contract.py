@@ -54,6 +54,8 @@ ARITHMETIC = {
         # The reference sums in BF16 and pinned vLLM on gfx942 keeps an FP8 index
         # cache; both sides here use v41_index_mxfp4 instead.
         "logits": "fp32; exact per-32 block dots, blocks then heads added in index order",
+        "weights": "fp32(weights_proj(x)) * fp32(index_head_dim**-0.5 * index_n_heads**-0.5)",
+        "row": "68 bytes: 64 code bytes, low nibble first, then 4 ue8m0 bytes",
         "kernel": "rl_engine.backends.rocm.attention.v41_index_mxfp4",
     },
     "mhc": {

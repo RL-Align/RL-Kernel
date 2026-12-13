@@ -40,3 +40,13 @@ def candidate_block_ids(scores, lengths, topk, block):
         torch.arange(blocks.shape[-1], device=scores.device) == last, torch.inf
     )
     return stable_topk(blocks, min(topk, blocks.shape[-1]))
+
+
+def candidate_mask(picked, width, block):
+    """Columns [..., width] that fall in the picked blocks (-1 entries pick nothing)."""
+    count = -(-width // block)
+    return (
+        torch.zeros((*picked.shape[:-1], count + 1), device=picked.device, dtype=torch.bool)
+        .scatter_(-1, torch.where(picked < 0, count, picked).long(), True)[..., :-1]
+        .repeat_interleave(block, -1)[..., :width]
+    )

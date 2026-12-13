@@ -8,8 +8,13 @@ Indexer selection is discrete, as in the released inference implementation.
 import math
 import torch
 
+from rl_engine.backends.rocm.attention import v41_index_mxfp4 as index_mxfp4
 from rl_engine.backends.rocm.attention.native_sparse import NativeSparseAttention
-from rl_engine.backends.rocm.attention.v41_topk import candidate_block_ids, stable_topk
+from rl_engine.backends.rocm.attention.v41_topk import (
+    candidate_block_ids,
+    candidate_mask,
+    stable_topk,
+)
 from rl_engine.backends.rocm.attention.v41_transforms import fp4_roundtrip, fp8_roundtrip, rotary
 from rl_engine.backends.rocm.norm.v41_rmsnorm import rmsnorm
 from .compressor import Compressor
@@ -46,14 +51,42 @@ def frequencies(config, ratio, positions, batch):
 
 
 def candidate_blocks(scores, lengths, topk, block):
-    width = scores.shape[-1]
     picked = candidate_block_ids(scores, lengths, topk, block)
-    count = -(-width // block)
-    return (
-        torch.zeros((*scores.shape[:-1], count + 1), device=scores.device, dtype=torch.bool)
-        .scatter_(-1, torch.where(picked < 0, count, picked).long(), True)[..., :-1]
-        .repeat_interleave(block, -1)[..., :width]
-    )
+    return candidate_mask(picked, scores.shape[-1], block)
+
+
+# The indexer arithmetic below is shared with the vLLM rollout indexer.
+def index_keys(config, ratio, k_pre, gain, positions):
+    """Packed MXFP4 keys [B, N, 68] of the compressed groups starting at ``positions``."""
+    cos, sin = frequencies(config, ratio, positions, k_pre.shape[0])
+    k = rmsnorm(k_pre, gain, eps=config.text["rms_norm_eps"])
+    return index_mxfp4.encode(rotary(k, cos, sin))
+
+
+def index_queries(config, q_pre, weights_pre, freqs):
+    """Packed MXFP4 queries [B, S, H, 68] and FP32 head weights [B, S, H]."""
+    t = config.text
+    q = q_pre.unflatten(-1, (-1, t["index_head_dim"]))
+    weights = weights_pre.float() * (t["index_head_dim"] ** -0.5 * t["index_n_heads"] ** -0.5)
+    return index_mxfp4.encode(rotary(q, *freqs)), weights
+
+
+def index_select(config, score, lengths, *, produce=False, candidates=None):
+    """Causal mask, then produce or apply candidate blocks, then Top-K.
+
+    Returns (picked, produced candidate block ids or None, masked score).
+    """
+    t = config.text
+    count = score.shape[-1]
+    score = score.masked_fill(torch.arange(count, device=score.device) >= lengths, -torch.inf)
+    ids = None
+    if produce:
+        ids = candidate_block_ids(
+            score, lengths, t["candidate_topk_blocks"], t["candidate_block_size"]
+        )
+    elif candidates is not None:
+        score = score.masked_fill(~candidates, -torch.inf)
+    return stable_topk(score, min(t["index_topk"], count)), ids, score
 
 
 class Attention(torch.nn.Module):
@@ -164,10 +197,8 @@ class Attention(torch.nn.Module):
                     0 if start_pos == 0 else start_pos + 1 - ratio
                 )
                 cf = frequencies(self.config, ratio, positions, b)
-                key = fp4_roundtrip(
-                    rotary(
-                        rmsnorm(self.index_k(latent), self.index_gain, eps=t["rms_norm_eps"]), *cf
-                    )
+                key = index_keys(
+                    self.config, ratio, self.index_k(latent), self.index_gain, positions
                 )
                 self.index_keys = (
                     key
@@ -188,7 +219,7 @@ class Attention(torch.nn.Module):
             if p.owns_kv:
                 if self.compressed is None:
                     self.compressed = x.new_empty((b, 0, t["head_dim"]))
-                    self.index_keys = x.new_empty((b, 0, t["index_head_dim"]))
+                    self.index_keys = x.new_empty((b, 0, index_mxfp4.ROW_BYTES), dtype=torch.uint8)
                 state["kv"] = (self.layer_id, self.compressed)
                 state["index_k"] = (self.layer_id, self.index_keys)
             if (
@@ -198,45 +229,33 @@ class Attention(torch.nn.Module):
                 raise RuntimeError("missing or incorrect original KV/index-key source")
             if p.owns_index:
                 if count:
-                    iq = fp4_roundtrip(
-                        rotary(
-                            self.index_q(qr).unflatten(
-                                -1, (t["index_n_heads"] // self.tp.size, t["index_head_dim"])
-                            ),
-                            *freqs,
-                        )
+                    iq, weights = index_queries(
+                        self.config, self.index_q(qr), self.index_weights(x), freqs
                     )
-                    weights = self.index_weights(x) * (
-                        t["index_head_dim"] ** -0.5 * t["index_n_heads"] ** -0.5
+                    keys = state["index_k"][1]
+                    score = torch.stack(
+                        [index_mxfp4.index_logits(iq[i], keys[i], weights[i]) for i in range(b)]
                     )
-                    score = (
-                        torch.einsum("bshd,btd->bsht", iq, state["index_k"][1]).relu()
-                        * weights[..., None]
-                    ).sum(2)
                     score = self.tp.reduce(score)
                     lengths = (
                         (torch.arange(1, s + 1, device=dev) // ratio)[:, None]
                         if start_pos == 0
                         else count
                     )
-                    score = score.masked_fill(
-                        torch.arange(count, device=dev) >= lengths, -torch.inf
-                    )
-                    if self.layer_id == t["candidate_source_layer_id"]:
-                        state["candidates"] = (
-                            self.layer_id,
-                            candidate_blocks(
-                                score,
-                                lengths,
-                                t["candidate_topk_blocks"],
-                                t["candidate_block_size"],
-                            ),
-                        )
-                    elif p.candidate_source_layer_id is not None:
+                    produce = self.layer_id == t["candidate_source_layer_id"]
+                    candidates = None
+                    if not produce and p.candidate_source_layer_id is not None:
                         if state.get("candidates", (None,))[0] != p.candidate_source_layer_id:
                             raise RuntimeError("missing original candidate source")
-                        score = score.masked_fill(~state["candidates"][1], -torch.inf)
-                    picked = stable_topk(score, min(t["index_topk"], count))
+                        candidates = state["candidates"][1]
+                    picked, ids, score = index_select(
+                        self.config, score, lengths, produce=produce, candidates=candidates
+                    )
+                    if produce:
+                        state["candidates"] = (
+                            self.layer_id,
+                            candidate_mask(ids, count, t["candidate_block_size"]),
+                        )
                     ci = torch.where(picked >= 0, picked + kv.shape[1], -1).int()
                     trace(f"layers.{self.layer_id}.attention.index_scores", score)
                 else:
