@@ -425,6 +425,8 @@ def test_forward_only_step_stops_before_the_update():
     assert step.index("forward_only(get_log_probs_and_entropy") < branch
     for later in ("compute_advantages_and_returns(self.args", "train_one_step(", "self.sync()"):
         assert branch < step.index(later), later
+    # The replay rows of this step must not reach the next step's routing diagnostic.
+    assert "RoutingReplay.clear_all()" in step[branch : step.index("return self._record", branch)]
     # No optimizer, no DDP wrapper, no weight-transfer engine in a forward-only run.
     assert "training=not self.forward_only" in source
     run = source[source.index("    def run(self") :]

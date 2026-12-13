@@ -915,6 +915,10 @@ class Trainer:
         if self.forward_only:
             # The weights never change, so every step scores the base checkpoint again on a
             # new rollout: no advantages, backward, optimizer step or weight sync.
+            if self.arm["r3"]:
+                # A training step ends with this; without it the rows filled for this step
+                # stay in every router and the next step's routing diagnostic reads them.
+                RoutingReplay.clear_all()
             record_extra["memory_gib"] = merge_memory(_gather_on_zero(memory))
             if self.rank != 0:
                 return None
