@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from typing import Any
 
 from rl_engine.integrations.common import linear_logp_provider as common_provider
@@ -22,10 +23,15 @@ def provider(request: Any) -> LinearLogpResult:
         mode is RLKernelMode.AUTO
         and os.getenv("VIME_RL_KERNEL_STRICT", "").strip().lower() in {"1", "true", "yes", "on"}
     )
+    metadata = getattr(request, "metadata", None)
+    options: dict[str, Any] = {}
+    if isinstance(metadata, Mapping) and metadata.get("logits_are_temperature_scaled") is True:
+        options["local_logits_temperature"] = None
     return common_provider.provider(
         request,
         strict=strict,
         execution_role="vime_training_linear_logp",
+        **options,
     )
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, TypeVar
@@ -480,13 +481,18 @@ class LogprobContract:
         without it.
         """
 
-        payload = self.to_dict()
-        payload["sharding"] = {
+        return self.cross_rank_fingerprint_from_dict(self.to_dict())
+
+    @staticmethod
+    def cross_rank_fingerprint_from_dict(contract: Mapping[str, Any]) -> str:
+        sharding = {
             key: value
-            for key, value in payload["sharding"].items()
+            for key, value in contract["sharding"].items()
             if key not in {"tp_rank", "cp_rank", "local_vocab_start", "local_vocab_end"}
         }
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        encoded = json.dumps(
+            {**contract, "sharding": sharding}, sort_keys=True, separators=(",", ":")
+        )
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 

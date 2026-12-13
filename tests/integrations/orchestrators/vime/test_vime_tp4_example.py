@@ -13,6 +13,14 @@ import pytest
 
 import rl_engine.integrations.orchestrators.vime.experiments.dense.run as run
 import rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm as run_arm
+from rl_engine.contracts.operators.logprob import (
+    LogprobContract,
+    LogprobDType,
+    LogprobRole,
+    MaskSpec,
+    ReductionSpec,
+    ShardingSpec,
+)
 from rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm import (
     ARMS,
     MEGATRON_ATTENTION_BACKEND,
@@ -511,3 +519,609 @@ def test_validator_rejects_invalid_tp_before_reading_runtime_artifacts(tmp_path,
         ValueError, match=rf"manifest\.topology\.{field} must be a positive integer"
     ):
         validate_run(tmp_path)
+
+
+def _worker_contract(tp, cp, vocab, tp_rank, cp_rank, real_vocab_size, dtype, rows):
+    width = vocab // tp
+    return LogprobContract(
+        role=LogprobRole.TRAIN,
+        dtype=dtype,
+        mask=MaskSpec(num_tokens=rows, active_mask=(True,) * rows),
+        sharding=ShardingSpec(
+            tp_rank=tp_rank,
+            tp_world_size=tp,
+            cp_rank=cp_rank,
+            cp_world_size=cp,
+            vocab_shard_bounds=tuple((rank * width, (rank + 1) * width) for rank in range(tp)),
+            real_vocab_size=real_vocab_size,
+            padded_vocab_size=vocab,
+        ),
+        reduction=ReductionSpec(),
+    )
+
+
+def _provider_worker_log(
+    path,
+    mode="strict",
+    backend_id="rlkernel.linear_logp.bitwise.v1",
+    payload=None,
+    *,
+    tp=4,
+    cp=2,
+    vocab=152064,
+    tp_rank=0,
+    cp_rank=0,
+    real_vocab_size=151936,
+    dtype=LogprobDType.BF16,
+    request_vocab=None,
+    rows=2,
+    invocation_id="call-0",
+    local_sequence=None,
+    data_parallel_rank=0,
+    amend=None,
+):
+    contract = _worker_contract(tp, cp, vocab, tp_rank, cp_rank, real_vocab_size, dtype, rows)
+    payload_contract = contract.to_dict()
+    request = {
+        "tp_world_size": tp,
+        "cp_world_size": cp,
+        "tp_rank": tp_rank,
+        "cp_rank": cp_rank,
+        "real_vocab_size": real_vocab_size,
+        "padded_vocab_size": vocab if request_vocab is None else request_vocab,
+        "target_shape": [rows],
+        "hidden_shape": [rows, 4096],
+        "hidden_dtype": "bfloat16",
+    }
+    if amend is not None:
+        amend(payload_contract, request)
+    digest = LogprobContract.cross_rank_fingerprint_from_dict(payload_contract)
+    contract_id = f"linear_logp:tp={tp}:cp={cp}:vocab={vocab}:sha256={digest}"
+    if payload is None:
+        payload = json.dumps(
+            {
+                "provider": path,
+                "mode": mode,
+                "contract_id": contract_id,
+                "contract": payload_contract,
+                "actual_backend": backend_id,
+                "invocation": {
+                    "data_parallel_rank": data_parallel_rank,
+                    "invocation_id": invocation_id,
+                    **({"sequence": local_sequence} if local_sequence is not None else {}),
+                },
+                "request": request,
+            }
+        )
+    return (
+        f"linear_logp provider active: path={path} mode={mode} backend_id={backend_id} "
+        f"contract_id={contract_id} provenance={payload}\n"
+    )
+
+
+@pytest.mark.parametrize("provider_path", run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS)
+def test_tp4_dry_run_and_launch_propagate_provider_and_strict_mode(
+    tmp_path, monkeypatch, provider_path
+):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    config["linear_logp_provider"]["path"] = provider_path
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    launcher = tmp_path / config["vime_script"]
+    launcher.parent.mkdir()
+    launcher.write_text(
+        "set -eu\n"
+        f'test "$RL_KERNEL_LINEAR_LOGP_PROVIDER" = "{provider_path}"\n'
+        'test "$RL_KERNEL_MODE" = "strict"\n'
+        f"cat <<'EOF'\n{''.join(_provider_batch(provider_path))}EOF\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "report.json"
+    args = ["--config", str(config_path), "--vime-root", str(tmp_path), "--output", str(output)]
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_PROVIDER", "invalid.provider")
+    monkeypatch.setenv("RL_KERNEL_MODE", "off")
+
+    assert run.main(args) == 0
+    dry_run = json.loads(output.read_text(encoding="utf-8"))
+    assert dry_run["status"] == "not_run"
+    assert dry_run["command"] == ["bash", str(launcher)]
+    assert dry_run["provider"]["launch_environment"] == {
+        "RL_KERNEL_LINEAR_LOGP_PROVIDER": provider_path,
+        "RL_KERNEL_MODE": "strict",
+    }
+    assert dry_run["provider"]["worker_execution"] == []
+    assert not output.with_suffix(".log").exists()
+
+    assert run.main([*args, "--run"]) == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["status"] == "passed"
+    assert report["provider"]["worker_execution"] == run.provider_execution_records(
+        "".join(_provider_batch(provider_path))
+    )
+
+
+def _write_provider_run(tmp_path, requested):
+    manifest = {
+        "arm": asdict(ARMS["M001"]),
+        "topology": dict(run_arm.TOPOLOGY),
+        "runtime_env": {"env_vars": {"RL_KERNEL_VLLM_PADDED_VOCAB_SIZE": "152064"}},
+        "num_rollout": 1,
+        "batching": {"global_batch_size": 1},
+        "train_command": [
+            "train.py",
+            "--linear-logp-provider",
+            requested,
+            "--linear-logp-provider-mode",
+            "strict",
+        ],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    directory = tmp_path / "readbacks"
+    directory.mkdir()
+    for index, payload in enumerate(_production_readbacks()):
+        (directory / f"{index}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.mark.parametrize("requested", run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[:2])
+def test_validate_run_requires_matching_worker_provider(tmp_path, requested):
+    _write_provider_run(tmp_path, requested)
+    other = next(path for path in run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS if path != requested)
+    expected_error = (
+        f"worker linear_logp execution or provenance did not match strict provider {requested}"
+    )
+    log = tmp_path / "run.log"
+    for content in (
+        "linear_logp provider active: backend_id=legacy-tag",
+        _provider_worker_log(other),
+        _provider_worker_log(requested, mode="auto"),
+        _provider_worker_log(requested) + _provider_worker_log(other),
+    ):
+        log.write_text(content, encoding="utf-8")
+        assert expected_error in validate_run(tmp_path)["errors"]
+
+    valid_log = _provider_worker_log(requested)
+    provenance = json.loads(valid_log.partition("provenance=")[2])
+    invalid_payloads = (
+        "",
+        "{}",
+        "{invalid}",
+        "[]",
+        json.dumps({**provenance, "provider": other}),
+        json.dumps({**provenance, "mode": "auto"}),
+        json.dumps({**provenance, "contract_id": "other-contract"}),
+    )
+    for payload in invalid_payloads:
+        log.write_text(
+            valid_log + _provider_worker_log(requested, payload=payload), encoding="utf-8"
+        )
+        report = validate_run(tmp_path)
+        assert expected_error in report["errors"], payload
+        assert not report["passed"]
+
+    log.write_text("".join(_provider_batch(requested)), encoding="utf-8")
+    report = validate_run(tmp_path)
+    assert expected_error not in report["errors"]
+    assert report["linear_logp_provider_execution"][0]["provenance"] == provenance
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "nan",
+        "infinity",
+        "negative-infinity",
+        "float-overflow",
+        "duplicate-provider",
+        "duplicate-nested-key",
+        "mixed-topology",
+        "wrong-topology",
+        "wrong-request-topology",
+        "noninteger-request-topology",
+        "mixed-contract",
+        "contract-digest-mismatch",
+        "wrong-backend",
+        "wrong-payload-backend",
+    ],
+)
+def test_provenance_rejects_invalid_worker_records(tmp_path, case):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    _write_provider_run(tmp_path, path)
+    valid = _provider_worker_log(path)
+    payload = valid.split("provenance=", 1)[1].strip()
+    provenance = json.loads(payload)
+
+    if case in {"nan", "infinity", "negative-infinity", "float-overflow"}:
+        value = {
+            "nan": "NaN",
+            "infinity": "Infinity",
+            "negative-infinity": "-Infinity",
+            "float-overflow": "1e400",
+        }[case]
+        invalid = _provider_worker_log(path, payload=f'{payload[:-1]}, "extra": {value}}}')
+    elif case == "duplicate-provider":
+        invalid = _provider_worker_log(path, payload='{"provider":"wrong",' + payload[1:])
+    elif case == "duplicate-nested-key":
+        invalid = _provider_worker_log(
+            path,
+            payload=payload.replace('"tp_world_size": 4', '"tp_world_size": 1, "tp_world_size": 4'),
+        )
+    elif case in {"mixed-topology", "wrong-topology"}:
+        invalid = _provider_worker_log(path, tp=1, cp=1)
+    elif case in {"wrong-request-topology", "noninteger-request-topology"}:
+        provenance["request"]["cp_world_size"] = 1 if case == "wrong-request-topology" else 2.0
+        invalid = _provider_worker_log(path, payload=json.dumps(provenance))
+    elif case == "mixed-contract":
+        invalid = _provider_worker_log(path, vocab=152576)
+    elif case == "contract-digest-mismatch":
+        provenance["contract"]["reduction"]["determinism_scope"] = "rank_local_bitwise"
+        invalid = _provider_worker_log(path, payload=json.dumps(provenance))
+    elif case == "wrong-backend":
+        invalid = _provider_worker_log(path, backend_id="other.backend")
+    else:
+        provenance["actual_backend"] = "other.backend"
+        invalid = _provider_worker_log(path, payload=json.dumps(provenance))
+
+    log_text = invalid if case == "wrong-topology" else valid + invalid
+    (tmp_path / "run.log").write_text(log_text, encoding="utf-8")
+    report = validate_run(tmp_path)
+    assert f"worker linear_logp execution or provenance did not match strict provider {path}" in (
+        report["errors"]
+    )
+    assert not report["passed"]
+    json.dumps(report, allow_nan=False)
+
+    report = run.build_report(
+        config,
+        vime_root=tmp_path,
+        rl_kernel_root=tmp_path,
+        command=["bash", "vime.sh"],
+        status="passed",
+        returncode=0,
+        log_text=log_text,
+        log_path=None,
+    )
+    assert report["status"] == "failed"
+    assert not report["claim_boundary"]["qwen3_8b_tp4_cp2_vime_training"]
+    json.dumps(report, allow_nan=False)
+
+
+_PROVENANCE_ERROR = "worker linear_logp execution or provenance did not match"
+
+
+def _provider_case_report(tmp_path, config, log_text):
+    return run.build_report(
+        config,
+        vime_root=tmp_path,
+        rl_kernel_root=tmp_path,
+        command=["bash", "vime.sh"],
+        status="passed",
+        returncode=0,
+        log_text=log_text,
+        log_path=None,
+    )
+
+
+def test_validate_run_rejects_configured_vocab_mismatch(tmp_path):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    provider = config["linear_logp_provider"]
+    assert provider["padded_vocab_size"] == 152064
+    path = provider["path"]
+    _write_provider_run(tmp_path, path)
+    log = "".join(_provider_batch(path, vocab=152576))
+    (tmp_path / "run.log").write_text(log, encoding="utf-8")
+
+    assert any(_PROVENANCE_ERROR in error for error in validate_run(tmp_path)["errors"])
+
+
+def test_validate_run_uses_recorded_matrix_vocab_size(tmp_path):
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    _write_provider_run(tmp_path, path)
+    manifest = tmp_path / "manifest.json"
+    contents = json.loads(manifest.read_text(encoding="utf-8"))
+    contents["runtime_env"] = {"env_vars": {"RL_KERNEL_VLLM_PADDED_VOCAB_SIZE": "152576"}}
+    manifest.write_text(json.dumps(contents), encoding="utf-8")
+    log = tmp_path / "run.log"
+
+    log.write_text("".join(_provider_batch(path, vocab=152576)), encoding="utf-8")
+    assert not any(_PROVENANCE_ERROR in error for error in validate_run(tmp_path)["errors"])
+    log.write_text("".join(_provider_batch(path, vocab=152064)), encoding="utf-8")
+    assert any(_PROVENANCE_ERROR in error for error in validate_run(tmp_path)["errors"])
+
+
+@pytest.mark.parametrize("expected_vocab", [None, 152064])
+@pytest.mark.parametrize("request_vocab", [152576, "152064", 152064.0])
+def test_shared_validator_rejects_request_vocab_mismatch(expected_vocab, request_vocab):
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    records = run.provider_execution_records(
+        "".join(_provider_batch(path, request_vocab=request_vocab))
+    )
+
+    assert not run.provider_execution_matches(
+        records,
+        path,
+        "strict",
+        run.STRICT_LINEAR_LOGP_BACKEND_ID,
+        tp=4,
+        cp=2,
+        dp_size=1,
+        padded_vocab_size=expected_vocab,
+    )
+
+
+@pytest.mark.parametrize("consumer", ["validate_run", "run"])
+@pytest.mark.parametrize("change", [{}, {"real_vocab_size": 151808}, {"dtype": LogprobDType.FP32}])
+def test_multi_worker_validation_compares_rank_independent_contract(tmp_path, consumer, change):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    batch = _provider_batch(path)
+    batch[-1] = _provider_worker_log(path, tp_rank=3, cp_rank=1, **change)
+    log = "".join(batch)
+
+    if consumer == "validate_run":
+        _write_provider_run(tmp_path, path)
+        (tmp_path / "run.log").write_text(log, encoding="utf-8")
+        matches = not any(_PROVENANCE_ERROR in error for error in validate_run(tmp_path)["errors"])
+    else:
+        matches = _provider_case_report(tmp_path, config, log)["status"] == "passed"
+
+    assert matches == (not change)
+
+
+def test_tp4_report_rejects_generic_provider_tag_and_wrong_backend(tmp_path):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    provider_path = config["linear_logp_provider"]["path"]
+    for log_text in (
+        "linear_logp provider active: backend_id=generic",
+        _provider_worker_log(provider_path, backend_id="other.backend"),
+    ):
+        report = run.build_report(
+            config,
+            vime_root=tmp_path,
+            rl_kernel_root=tmp_path,
+            command=["bash", "vime.sh"],
+            status="passed",
+            returncode=0,
+            log_text=log_text,
+            log_path=None,
+        )
+        assert report["status"] == "failed"
+        assert not report["claim_boundary"]["qwen3_8b_tp4_cp2_vime_training"]
+
+
+def _provider_batch(path, *, tp=4, cp=2, **kwargs):
+    return [
+        _provider_worker_log(path, tp=tp, cp=cp, tp_rank=t, cp_rank=c, **kwargs)
+        for t in range(tp)
+        for c in range(cp)
+    ]
+
+
+def _both_provider_consumers(tmp_path, config, records):
+    path = config["linear_logp_provider"]["path"]
+    _write_provider_run(tmp_path, path)
+    text = "".join(records)
+    (tmp_path / "run.log").write_text(text, encoding="utf-8")
+    errors = validate_run(tmp_path)["errors"]
+    return (
+        _provider_case_report(tmp_path, config, text)["status"] == "passed",
+        not any(_PROVENANCE_ERROR in error for error in errors),
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-request-vocab",
+        "boolean-vocab",
+        "missing-mask",
+        "bad-tp-rank",
+        "bad-cp-rank",
+        "bad-local-start",
+        "bad-local-end",
+        "bad-request-shape",
+        "bad-mask-digest",
+        "bad-shard-table",
+    ],
+)
+def test_invocation_rejects_invalid_contract_and_request(tmp_path, case):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+
+    def amend(contract, request):
+        sharding = contract["sharding"]
+        if case == "missing-request-vocab":
+            del request["padded_vocab_size"]
+        elif case == "boolean-vocab":
+            request["padded_vocab_size"] = True
+        elif case == "missing-mask":
+            del contract["mask"]
+        elif case == "bad-tp-rank":
+            sharding["tp_rank"] = request["tp_rank"] = 4
+        elif case == "bad-cp-rank":
+            sharding["cp_rank"] = request["cp_rank"] = -1
+        elif case == "bad-local-start":
+            sharding["local_vocab_start"] += 1
+        elif case == "bad-local-end":
+            sharding["local_vocab_end"] -= 1
+        elif case == "bad-mask-digest":
+            contract["mask"]["active_mask_sha256"] = "a" * 64
+        elif case == "bad-shard-table":
+            sharding["vocab_shard_bounds"][0][1] -= 1
+        else:
+            request["hidden_shape"][0] = 3
+
+    assert _both_provider_consumers(tmp_path, config, _provider_batch(path, amend=amend)) == (
+        False,
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "one-rank",
+        "duplicate",
+        "seven-plus-nine",
+        "complementary-halves",
+        "different-shape-halves",
+        "no-invocation",
+    ],
+)
+def test_invocation_rejects_incomplete_rank_grids(tmp_path, case):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    first = _provider_batch(path)
+    second = _provider_batch(path, invocation_id="call-1")
+    cases = {
+        "one-rank": first[:1],
+        "duplicate": first[:1] * 8,
+        "seven-plus-nine": first[:7] + second + second[-1:],
+        "complementary-halves": first[:7] + second[-1:],
+        "different-shape-halves": first[:7]
+        + _provider_batch(path, invocation_id="call-1", rows=3)[-1:],
+        "no-invocation": [
+            line.replace('"invocation": {"data_parallel_rank": 0, "invocation_id": "call-0"}, ', "")
+            for line in first
+        ],
+    }
+    assert _both_provider_consumers(tmp_path, config, cases[case]) == (False, False)
+
+
+@pytest.mark.parametrize("rows", [2, 3])
+@pytest.mark.parametrize("interleaved", [False, True])
+def test_invocation_accepts_complete_dynamic_batches(tmp_path, rows, interleaved):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    first = _provider_batch(path)
+    second = _provider_batch(path, invocation_id="call-1", rows=rows)
+    third = _provider_batch(path, invocation_id="call-2")
+    combined = (
+        [line for group in zip(first, reversed(second), third, strict=True) for line in group]
+        if interleaved
+        else first + second + third
+    )
+    assert _both_provider_consumers(tmp_path, config, combined) == (True, True)
+
+
+def test_invocation_accepts_single_worker_grid():
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    records = run.provider_execution_records("".join(_provider_batch(path, tp=1, cp=1)))
+    assert run.provider_execution_matches(
+        records,
+        path,
+        "strict",
+        run.STRICT_LINEAR_LOGP_BACKEND_ID,
+        tp=1,
+        cp=1,
+        dp_size=1,
+        padded_vocab_size=152064,
+    )
+
+
+@pytest.mark.parametrize("change", [{"real_vocab_size": 151808}, {"dtype": LogprobDType.FP32}])
+def test_invocation_rejects_changes_between_complete_batches(tmp_path, change):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    batches = _provider_batch(path) + _provider_batch(
+        path, invocation_id="call-1", rows=3, **change
+    )
+    assert _both_provider_consumers(tmp_path, config, batches) == (False, False)
+
+
+def test_invocation_requires_expected_vocab_in_fixed_config(tmp_path):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    del config["linear_logp_provider"]["padded_vocab_size"]
+    log = "".join(_provider_batch(path))
+    assert _provider_case_report(tmp_path, config, log)["status"] == "failed"
+    with pytest.raises(ValueError, match="padded_vocab_size"):
+        run.validate_config(config)
+
+
+def test_invocation_requires_expected_vocab_in_matrix_manifest(tmp_path):
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    _write_provider_run(tmp_path, path)
+    manifest = tmp_path / "manifest.json"
+    contents = json.loads(manifest.read_text(encoding="utf-8"))
+    contents["runtime_env"] = {"env_vars": {}}
+    manifest.write_text(json.dumps(contents), encoding="utf-8")
+    (tmp_path / "run.log").write_text("".join(_provider_batch(path)), encoding="utf-8")
+    assert any(_PROVENANCE_ERROR in error for error in validate_run(tmp_path)["errors"])
+
+
+def test_invocation_distinguishes_configured_data_parallel_replicas():
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    batches = _provider_batch(path) + _provider_batch(path, data_parallel_rank=1)
+    assert run.provider_execution_matches(
+        run.provider_execution_records("".join(batches)),
+        path,
+        "strict",
+        run.STRICT_LINEAR_LOGP_BACKEND_ID,
+        tp=4,
+        cp=2,
+        dp_size=2,
+        padded_vocab_size=152064,
+    )
+
+
+def test_invocation_rejects_same_shape_half_calls_with_equal_local_sequences(tmp_path):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    first = _provider_batch(path, invocation_id="call-a", local_sequence=0)
+    second = _provider_batch(path, invocation_id="call-b", local_sequence=0)
+
+    assert _both_provider_consumers(tmp_path, config, first[:4] + second[4:]) == (False, False)
+
+
+def test_invocation_rejects_out_of_range_data_parallel_rank_in_fixed_example(tmp_path):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    records = _provider_batch(path) + _provider_batch(path, data_parallel_rank=1)
+
+    assert _provider_case_report(tmp_path, config, "".join(records))["status"] == "failed"
+
+
+def test_invocation_rejects_out_of_range_data_parallel_rank_in_matrix(tmp_path):
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    _write_provider_run(tmp_path, path)
+    records = _provider_batch(path) + _provider_batch(path, data_parallel_rank=1)
+    (tmp_path / "run.log").write_text("".join(records), encoding="utf-8")
+
+    assert any(_PROVENANCE_ERROR in error for error in validate_run(tmp_path)["errors"])
+
+
+def test_invocation_rejects_matrix_without_schema_and_runtime_env(tmp_path):
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    _write_provider_run(tmp_path, path)
+    manifest = tmp_path / "manifest.json"
+    contents = json.loads(manifest.read_text(encoding="utf-8"))
+    del contents["runtime_env"]
+    assert "schema_version" not in contents
+    manifest.write_text(json.dumps(contents), encoding="utf-8")
+    (tmp_path / "run.log").write_text("".join(_provider_batch(path)), encoding="utf-8")
+
+    assert any(_PROVENANCE_ERROR in error for error in validate_run(tmp_path)["errors"])
+
+
+@pytest.mark.parametrize(
+    "invocation",
+    [
+        {"invocation_id": "call-0"},
+        {"data_parallel_rank": 0},
+        {"data_parallel_rank": 0, "invocation_id": "   "},
+        {"data_parallel_rank": True, "invocation_id": "call-0"},
+        {"data_parallel_rank": 0, "sequence": 0},
+    ],
+)
+def test_invocation_rejects_invalid_worker_identity(tmp_path, invocation):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+    records = [
+        line.replace(
+            '{"data_parallel_rank": 0, "invocation_id": "call-0"}',
+            json.dumps(invocation),
+        )
+        for line in _provider_batch(path)
+    ]
+    assert _both_provider_consumers(tmp_path, config, records) == (False, False)

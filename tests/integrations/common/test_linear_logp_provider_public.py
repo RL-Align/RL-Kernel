@@ -24,6 +24,7 @@ import torch.multiprocessing as mp
 
 import rl_engine.integrations.common.linear_logp_provider as common_provider
 import rl_engine.integrations.orchestrators.vime.providers.linear_logp_provider as vime_provider
+from rl_engine.contracts.operators.logprob import LogprobContract
 from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 
 _VIME_PACKAGE = "rl_engine.integrations.orchestrators.vime"
@@ -265,6 +266,12 @@ def test_vime_strict_in_auto_mode_rejects_logits_only_input(monkeypatch, active)
         clear_active_integration("megatron")
 
 
+def _assert_structural_identity(result, *, tp=1, cp=1, vocab):
+    contract = result.provenance["contract"]
+    fingerprint = LogprobContract.cross_rank_fingerprint_from_dict(contract)
+    assert result.contract_id == f"linear_logp:tp={tp}:cp={cp}:vocab={vocab}:sha256={fingerprint}"
+
+
 @pytest.mark.parametrize("metadata_mode", ["none", "absent", "null_tp"])
 def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
     request = _structural_request()
@@ -277,7 +284,7 @@ def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
 
     assert result.logp.shape == (2, 1)
     assert result.backend_id == "rlkernel.test.linear_logp"
-    assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=6"
+    _assert_structural_identity(result, vocab=6)
     assert result.provenance["request"] == {
         "hidden_shape": [2, 4],
         "hidden_dtype": "float32",
@@ -286,6 +293,8 @@ def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
         "tp_rank": 0,
         "cp_world_size": 1,
         "cp_rank": 0,
+        "real_vocab_size": 5,
+        "padded_vocab_size": 6,
     }
 
 
@@ -297,7 +306,7 @@ def test_structural_logp_without_a_tp_group_stays_local_in_a_distributed_worker(
 
     result = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
 
-    assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=6"
+    _assert_structural_identity(result, vocab=6)
 
 
 def _score_reused_logits(request, group, hip_version=None):
@@ -348,7 +357,7 @@ def _score_reused_logits(request, group, hip_version=None):
         result = common_provider.provider(request)
     assert device_calls == [0]
     assert result.provenance["runtime_platform"] == ("cuda" if hip_version is None else "rocm")
-    assert result.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
+    _assert_structural_identity(result, vocab=2)
     assert result.provenance["tp_group_present"] is (group is not None)
     assert result.provenance["execution"]["entropy"]["strict_lse_reused"]
     return result
@@ -441,7 +450,7 @@ def _check_dp_rank_entropy(rank, port, hip_version):
             ):
                 if hip_version is None:
                     structural = common_provider.provider(request)
-                    assert structural.contract_id == "linear_logp:tp=1:cp=1:vocab=2"
+                    _assert_structural_identity(structural, vocab=2)
                     assert not structural.provenance["execution"]["lm_head_result_reused"]
                     torch.testing.assert_close(structural.entropy, torch.full((2,), log(2)))
                     non_reuse = f"{structural.entropy[0]:.8f}"
@@ -519,6 +528,15 @@ def test_logp_rejects_malformed_tp_group_interfaces_when_distributed_is_uninitia
         common_provider._contract_for_request(request)
 
 
+def test_structural_provider_contract_identity_binds_real_vocab_size():
+    request = _structural_request()
+    first = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+    request.context.vocab_partition.real_size -= 1
+    second = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+    assert first.contract_id != second.contract_id
+
+
 def test_structural_logp_reports_tp_coordinates_from_the_group():
     group = types.SimpleNamespace(rank=lambda: 2, size=lambda: 4)
     request = _structural_request(tensor_parallel_group=group)
@@ -528,7 +546,7 @@ def test_structural_logp_reports_tp_coordinates_from_the_group():
 
     result = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
 
-    assert result.contract_id == "linear_logp:tp=4:cp=1:vocab=24"
+    _assert_structural_identity(result, tp=4, vocab=24)
     assert result.provenance["request"]["tp_world_size"] == 4
     assert result.provenance["request"]["tp_rank"] == 2
 
@@ -660,3 +678,26 @@ def test_common_provider_exposes_the_public_entry_points(module_path):
         "LinearLogpProviderUnavailable",
     ):
         assert hasattr(module, name), name
+
+
+def test_common_provider_does_not_interpret_vime_temperature_metadata(monkeypatch):
+    temperatures = []
+
+    class ReuseLinearLogp(_StructuralLinearLogp):
+        def from_local_logits(self, local_logits, target_ids, **kwargs):
+            temperatures.append(kwargs["temperature"])
+            return local_logits[:, 0]
+
+    monkeypatch.setenv("RL_KERNEL_MODE", "strict")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", ReuseLinearLogp())
+    request = _structural_request(temperature=0.7, metadata={"logits_are_temperature_scaled": True})
+    request.context.reuse_local_logits = True
+    request.context.local_logits = torch.zeros(2, 6)
+
+    common_provider.provider(request)
+    vime_provider.provider(request)
+
+    assert temperatures == [0.7, None]
+    assert request.temperature == 0.7
+    assert request.metadata == {"logits_are_temperature_scaled": True}

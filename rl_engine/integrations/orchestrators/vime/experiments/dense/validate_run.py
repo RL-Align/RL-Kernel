@@ -18,9 +18,15 @@ from typing import Any
 import torch
 
 from rl_engine.integrations.common.runtime import _contains_triton, _runtime_platform
+from rl_engine.integrations.orchestrators.vime.experiments.dense.provider_evidence import (
+    provider_execution_matches,
+)
 from rl_engine.integrations.orchestrators.vime.experiments.dense.run import (
     RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS,
+    STRICT_LINEAR_LOGP_BACKEND_ID,
+    provider_execution_records,
 )
+from rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm import data_parallel_size
 
 RECORD_RE = re.compile(r"\b(rollout|step|perf)\s+(\d+):\s+(\{.*\})\s*$")
 FRAMEWORKS = (("megatron", "training"), ("vllm", "rollout"))
@@ -50,6 +56,14 @@ CUDA_GRAPH_LAUNCHER_MARKERS = (
 )
 
 
+def _matrix_data_parallel_size(topology: Mapping[str, Any]) -> int | None:
+    inferred = data_parallel_size(
+        topology.get("actor_gpus"), topology.get("tp"), topology.get("cp"), topology.get("pp")
+    )
+    declared = topology.get("dp", inferred)
+    return inferred if type(declared) is int and declared == inferred else None
+
+
 def _validate_topology(value: Any) -> list[str]:
     if not isinstance(value, Mapping):
         return ["manifest does not contain the required colocated topology"]
@@ -59,19 +73,11 @@ def _validate_topology(value: Any) -> list[str]:
         if value.get(key) != expected
     ]
     rollout_gpus = value.get("rollout_gpus")
-    actor_gpus = value.get("actor_gpus")
     tensor_parallel = value.get("tp")
     context_parallel = value.get("cp")
-    if (
-        not isinstance(actor_gpus, int)
-        or not isinstance(tensor_parallel, int)
-        or not isinstance(context_parallel, int)
-        or tensor_parallel <= 0
-        or context_parallel <= 0
-        or tensor_parallel * context_parallel != actor_gpus
-    ):
-        errors.append("manifest training tp * cp must equal actor_gpus")
-    elif any(size % tensor_parallel for size in (32, 8, 152064)):
+    if _matrix_data_parallel_size(value) != 1:
+        errors.append("manifest training tp * cp must equal actor_gpus with pp=dp=1")
+    elif any(size % value["tp"] for size in (32, 8, 152064)):
         errors.append("manifest training tp does not divide Qwen3-8B heads/groups/vocabulary")
     rollout_gpus_per_engine = value.get("rollout_gpus_per_engine")
     rollout_cp = value.get("rollout_cp", 1)
@@ -565,6 +571,17 @@ def _configures_linear_logp_provider(train_command: list[str]) -> bool:
     return len(providers) == 1 and providers.issubset(RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS)
 
 
+def _expected_provider_vocab_size(manifest: Mapping[str, Any]) -> int | None:
+    runtime_env = manifest.get("runtime_env")
+    env_vars = runtime_env.get("env_vars") if isinstance(runtime_env, Mapping) else None
+    value = (
+        env_vars.get("RL_KERNEL_VLLM_PADDED_VOCAB_SIZE") if isinstance(env_vars, Mapping) else None
+    )
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,17}", value):
+        return int(value)
+    return None
+
+
 def validate_run(run_dir: Path) -> dict[str, Any]:
     manifest = _load_json(run_dir / "manifest.json")
     arm = manifest.get("arm")
@@ -657,6 +674,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
                 str(topology["rollout_cp"]),
             )
         )
+    provider_execution = provider_execution_records(log_text)
     if isinstance(train_command, list):
         for flag, value in required_command_pairs:
             if not any(
@@ -685,10 +703,28 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
                 )
             if provider_modes:
                 global_errors.append("production Megatron logp must not configure provider mode")
+            if provider_execution:
+                global_errors.append("production Megatron logp reported provider execution")
         elif not _configures_linear_logp_provider(train_command) or provider_modes != {"strict"}:
             global_errors.append(
                 "RL-Kernel Megatron logp must configure the strict RL-Kernel provider"
             )
+        else:
+            [requested_provider] = _command_option_values(train_command, "--linear-logp-provider")
+            if not provider_execution_matches(
+                provider_execution,
+                requested_provider,
+                "strict",
+                STRICT_LINEAR_LOGP_BACKEND_ID,
+                tp=training_tp,
+                cp=topology.get("cp"),
+                dp_size=_matrix_data_parallel_size(topology),
+                padded_vocab_size=_expected_provider_vocab_size(manifest),
+            ):
+                global_errors.append(
+                    "worker linear_logp execution or provenance did not match "
+                    f"strict provider {requested_provider}"
+                )
     expected_recompute = {
         "recompute_granularity": "full",
         "recompute_method": "uniform",
@@ -717,6 +753,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         "cudagraph": cudagraph,
         "pd_disaggregation": pd_disaggregation,
         "runtime_readbacks": readbacks,
+        "linear_logp_provider_execution": provider_execution,
         "pcp_execution": pcp,
         "train_rollout_logprob": logprobs,
         "runtime_scalar_logprob": runtime_logprobs,

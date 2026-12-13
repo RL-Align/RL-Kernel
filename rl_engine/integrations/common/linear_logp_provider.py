@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -48,6 +48,7 @@ class LinearLogpResult:
 
 
 _DEFAULT_STRICT_LINEAR_LOGP: Any | None = None
+_REQUEST_TEMPERATURE = object()
 
 
 def _default_strict_linear_logp() -> Any:
@@ -221,19 +222,44 @@ def _contract_for_request(request: Any) -> tuple[LogprobContract, int]:
     _local_start, local_size, real_vocab_size, padded_vocab_size = _vocab_partition(
         request, logits, tp_rank, tp_world_size
     )
-    bounds = tuple((rank * local_size, (rank + 1) * local_size) for rank in range(tp_world_size))
-    contract = LogprobContract(
+    contract = _training_logprob_contract(
+        logits,
+        tp=(tp_rank, tp_world_size),
+        cp=(cp_rank, cp_world_size),
+        local_vocab_size=local_size,
+        real_vocab_size=real_vocab_size,
+        padded_vocab_size=padded_vocab_size,
+    )
+    return contract, _tile_count(metadata, padded_vocab_size)
+
+
+def _training_logprob_contract(
+    score_input: torch.Tensor,
+    *,
+    tp: tuple[int, int],
+    cp: tuple[int, int],
+    local_vocab_size: int,
+    real_vocab_size: int,
+    padded_vocab_size: int,
+) -> LogprobContract:
+    tp_rank, tp_world_size = tp
+    cp_rank, cp_world_size = cp
+    num_tokens = score_input.size(0)
+    return LogprobContract(
         role=LogprobRole.TRAIN,
         dtype={
             torch.bfloat16: LogprobDType.BF16,
             torch.float16: LogprobDType.FP16,
             torch.float32: LogprobDType.FP32,
-        }[logits.dtype],
-        mask=MaskSpec(num_tokens=logits.shape[0], active_mask=(True,) * logits.shape[0]),
+        }[score_input.dtype],
+        mask=MaskSpec(num_tokens=num_tokens, active_mask=(True,) * num_tokens),
         sharding=ShardingSpec(
             tp_rank=tp_rank,
             tp_world_size=tp_world_size,
-            vocab_shard_bounds=bounds,
+            vocab_shard_bounds=tuple(
+                (rank * local_vocab_size, (rank + 1) * local_vocab_size)
+                for rank in range(tp_world_size)
+            ),
             real_vocab_size=real_vocab_size,
             padded_vocab_size=padded_vocab_size,
             cp_rank=cp_rank,
@@ -241,26 +267,10 @@ def _contract_for_request(request: Any) -> tuple[LogprobContract, int]:
         ),
         reduction=ReductionSpec(),
     )
-    return contract, _tile_count(metadata, padded_vocab_size)
 
 
 def _is_identity_temperature(value: Any) -> bool:
     return value is None or (not isinstance(value, torch.Tensor) and float(value) == 1.0)
-
-
-def _local_logits_temperature(request: Any) -> Any:
-    """Return scaling still required by the Vime local-logits contract.
-
-    Older Vime revisions scale ``request.logits`` before provider dispatch and
-    advertise that fact with ``logits_are_temperature_scaled``.  Current Vime
-    revisions dispatch unscaled logits and leave the marker absent.  Only the
-    reused-local-logits path consumes this distinction; recomputation from
-    hidden states always starts from unscaled values.
-    """
-
-    if _metadata(request).get("logits_are_temperature_scaled") is True:
-        return None
-    return getattr(request, "temperature", None)
 
 
 @torch.no_grad()
@@ -302,12 +312,307 @@ def _linear_logp_strict_enabled(env_var: str = "RL_KERNEL_LINEAR_LOGP_STRICT") -
     return os.getenv(env_var, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _prepare_structural_logits(
+    request: Any,
+    context: Any,
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    keep_mask: torch.Tensor | None,
+    metadata: Mapping[str, Any],
+) -> torch.Tensor | None:
+    request_logits = getattr(request, "logits", None)
+    local_logits: object
+    # Reuse the materialized shard so backward stays attached to the output projection.
+    if (
+        isinstance(request_logits, torch.Tensor)
+        and request_logits.ndim == 2
+        and request_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and request_logits.shape == (hidden.size(0), weight.size(0))
+        and (
+            torch.version.hip is not None
+            or keep_mask is not None
+            or metadata.get("complete_sampling_support") is True
+        )
+    ):
+        local_logits = request_logits
+    elif getattr(context, "reuse_local_logits", False):
+        local_logits = getattr(context, "local_logits", None)
+    elif keep_mask is not None:
+        raise RuntimeError("strict top-p replay requires reusable materialized local logits")
+    else:
+        return None
+
+    if not isinstance(local_logits, torch.Tensor):
+        raise RuntimeError("strict reusable LM-head context is missing local logits")
+    if keep_mask is not None:
+        if keep_mask.shape != local_logits.shape:
+            raise RuntimeError("strict top-p replay mask must match local logits")
+        local_logits = local_logits.masked_fill(~keep_mask, float("-inf"))
+    return local_logits
+
+
+def _score_reused_logits(
+    linear_logp: Any,
+    local_logits: torch.Tensor,
+    target_ids: torch.Tensor,
+    sparse_nucleus_ids: Any,
+    *,
+    diagnostics_hidden: torch.Tensor,
+    diagnostics_lm_head_weight: torch.Tensor,
+    temperature: Any,
+    return_lse: bool,
+    sparse_entropy: bool,
+    **vocab: Any,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    from_local_logits = getattr(linear_logp, "from_local_logits", None)
+    if not callable(from_local_logits):
+        raise RuntimeError("strict reusable LM-head logits require a from_local_logits provider")
+    if sparse_nucleus_ids is not None:
+        scored = linear_logp.from_local_logits_sparse_nucleus(
+            local_logits,
+            target_ids,
+            sparse_nucleus_ids,
+            target="training",
+            temperature=temperature,
+            return_entropy=sparse_entropy,
+            **vocab,
+        )
+        if sparse_entropy:
+            logp, entropy = scored
+            return logp, None, entropy
+        return scored, None, None
+
+    scored = from_local_logits(
+        local_logits,
+        target_ids,
+        target="training",
+        temperature=temperature,
+        return_lse=return_lse,
+        diagnostics_hidden=diagnostics_hidden,
+        diagnostics_lm_head_weight=diagnostics_lm_head_weight,
+        **vocab,
+    )
+    if return_lse:
+        logp, lse = scored
+        return logp, lse, None
+    return scored, None, None
+
+
+def _score_structural_entropy(
+    request: Any,
+    *,
+    temperature: Any,
+    tp_group: Any,
+    with_entropy_grad: bool,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    entropy_request = request
+    if not _is_identity_temperature(temperature):
+        entropy_request = replace(request, logits=request.logits.float() / temperature)
+    contract, num_vocab_tiles = _contract_for_request(entropy_request)
+    dispatch = kernel_registry.get_logprob_op(contract, requested_backend=BACKEND_ID)
+    if dispatch.provenance["actual_backend"] != BACKEND_ID or dispatch.provenance["fallback"]:
+        raise RuntimeError(
+            "explicit WS2 entropy dispatch changed during strict linear_logp execution"
+        )
+    _, _, entropy = dispatch.op.apply_with_entropy(
+        entropy_request.logits,
+        request.target_ids,
+        contract=contract,
+        tp_group=tp_group,
+        num_vocab_tiles=num_vocab_tiles,
+        with_entropy_grad=with_entropy_grad,
+    )
+    return entropy, {
+        "backend_id": dispatch.capability.backend_id,
+        "contract_id": contract.cross_rank_fingerprint(),
+        "num_vocab_tiles": num_vocab_tiles,
+        "logits_materialized": True,
+    }
+
+
+def _structural_result(
+    request: Any,
+    linear_logp: Any,
+    hidden: torch.Tensor,
+    logp: torch.Tensor,
+    entropy: torch.Tensor | None,
+    contract: LogprobContract,
+    *,
+    execution_role: str,
+    top_p_replay: bool,
+    reuse_local_logits: bool,
+    entropy_provenance: Mapping[str, Any],
+) -> LinearLogpResult:
+    provenance = dict(getattr(linear_logp, "provenance", {}))
+    provenance["execution"] = {
+        "role": execution_role,
+        "strict_backend": True,
+        "top_p_replay": top_p_replay,
+        "cp_is_merge_axis": False,
+        "logits_materialized": bool(reuse_local_logits or getattr(request, "with_entropy", False)),
+        "lm_head_result_reused": reuse_local_logits,
+        "entropy": entropy_provenance,
+    }
+    sharding = contract.sharding
+    provenance["request"] = {
+        "hidden_shape": list(hidden.shape),
+        "hidden_dtype": str(hidden.dtype).replace("torch.", ""),
+        "target_shape": list(request.target_ids.shape),
+        "tp_world_size": sharding.tp_world_size,
+        "tp_rank": sharding.tp_rank,
+        "cp_world_size": sharding.cp_world_size,
+        "cp_rank": sharding.cp_rank,
+        "real_vocab_size": sharding.real_vocab_size,
+        "padded_vocab_size": sharding.padded_vocab_size,
+    }
+    payload = contract.to_dict()
+    provenance["contract"] = payload
+    fingerprint = LogprobContract.cross_rank_fingerprint_from_dict(payload)
+    contract_id = (
+        f"linear_logp:tp={sharding.tp_world_size}:cp={sharding.cp_world_size}"
+        f":vocab={sharding.padded_vocab_size}:sha256={fingerprint}"
+    )
+    return LinearLogpResult(
+        logp=logp.reshape(-1, 1),
+        entropy=entropy,
+        backend_id=str(provenance.get("actual_backend", linear_logp.backend_id)),
+        contract_id=contract_id,
+        provenance=provenance,
+    )
+
+
+def _score_structural_request(
+    request: Any,
+    context: Any,
+    hidden: torch.Tensor,
+    linear_logp: Any,
+    execution_role: str,
+    local_logits_temperature: Any,
+) -> LinearLogpResult:
+    projection = getattr(context, "projection", None)
+    partition = getattr(context, "vocab_partition", None)
+    if projection is None or not isinstance(getattr(projection, "weight", None), torch.Tensor):
+        raise RuntimeError("linear_logp context must expose projection.weight")
+    if partition is None:
+        raise RuntimeError("linear_logp context must expose vocab_partition")
+    metadata = _metadata(request)
+    tp_group = getattr(request, "tensor_parallel_group", None)
+    tp_rank, tp_world_size = _tp_coordinates(tp_group)
+    _validate_tp_metadata(metadata, tp_rank, tp_world_size)
+    cp = _cp_coordinates(_token_layout(request))
+    keep_mask = getattr(request, "log_prob_keep_mask", None)
+    sparse_nucleus_ids = metadata.get("top_p_sparse_token_ids")
+    local_logits = _prepare_structural_logits(
+        request, context, hidden, projection.weight, keep_mask, metadata
+    )
+    with_entropy = bool(getattr(request, "with_entropy", False))
+    with_entropy_grad = bool(getattr(request, "with_entropy_grad", False))
+    if local_logits_temperature is _REQUEST_TEMPERATURE:
+        local_logits_temperature = getattr(request, "temperature", None)
+    fast_metric_entropy = (
+        local_logits is not None
+        and with_entropy
+        and not with_entropy_grad
+        and _is_identity_temperature(local_logits_temperature)
+        and keep_mask is None
+        and sparse_nucleus_ids is None
+    )
+    local_start = int(partition.local_start)
+    padded_vocab_size = int(partition.padded_size)
+    real_vocab_size = int(partition.real_size)
+    vocab = {
+        "tp_group": tp_group,
+        "vocab_start_index": local_start,
+        "global_vocab_size": padded_vocab_size,
+        "real_vocab_size": real_vocab_size,
+    }
+    strict_lse = sparse_metric_entropy = None
+    if local_logits is None:
+        logp = linear_logp(
+            hidden,
+            projection.weight,
+            request.target_ids,
+            getattr(projection, "bias", None),
+            temperature=getattr(request, "temperature", None),
+            **vocab,
+        )
+    else:
+        logp, strict_lse, sparse_metric_entropy = _score_reused_logits(
+            linear_logp,
+            local_logits,
+            request.target_ids,
+            sparse_nucleus_ids,
+            diagnostics_hidden=hidden,
+            diagnostics_lm_head_weight=projection.weight,
+            temperature=local_logits_temperature,
+            return_lse=fast_metric_entropy,
+            sparse_entropy=with_entropy and not with_entropy_grad,
+            **vocab,
+        )
+
+    entropy = None
+    entropy_provenance: dict[str, Any] = {}
+    if fast_metric_entropy:
+        if strict_lse is None:
+            raise RuntimeError("metric-only entropy requires the strict local-logits LSE")
+        assert local_logits is not None
+        entropy = _metric_entropy_from_strict_lse(
+            local_logits,
+            strict_lse,
+            vocab_start_index=local_start,
+            real_vocab_size=real_vocab_size,
+            tp_group=tp_group,
+        )
+        entropy_provenance = {
+            "backend_id": "rlkernel.strict-lse-metric-entropy.v1",
+            "logits_materialized": True,
+            "strict_lse_reused": True,
+            "with_entropy_grad": False,
+        }
+    elif sparse_metric_entropy is not None:
+        entropy = sparse_metric_entropy
+        entropy_provenance = {
+            "backend_id": "rlkernel.sparse-nucleus-metric-entropy.v1",
+            "sparse_nucleus_reused": True,
+            "with_entropy_grad": False,
+        }
+    elif with_entropy:
+        entropy, entropy_provenance = _score_structural_entropy(
+            request,
+            temperature=local_logits_temperature,
+            tp_group=tp_group,
+            with_entropy_grad=with_entropy_grad,
+        )
+
+    contract = _training_logprob_contract(
+        hidden if local_logits is None else local_logits,
+        tp=(tp_rank, tp_world_size),
+        cp=cp,
+        local_vocab_size=padded_vocab_size // tp_world_size,
+        real_vocab_size=real_vocab_size,
+        padded_vocab_size=padded_vocab_size,
+    )
+    return _structural_result(
+        request,
+        linear_logp,
+        hidden,
+        logp,
+        entropy,
+        contract,
+        execution_role=execution_role,
+        top_p_replay=keep_mask is not None or sparse_nucleus_ids is not None,
+        reuse_local_logits=local_logits is not None,
+        entropy_provenance=entropy_provenance,
+    )
+
+
 def _provider_impl(
     request: Any,
     *,
     linear_logp: Any = None,
     strict: bool | None = None,
     execution_role: str = "common_linear_logp",
+    local_logits_temperature: Any = _REQUEST_TEMPERATURE,
 ) -> LinearLogpResult:
     """Compute training log-probabilities on the explicit TP/CP contract."""
 
@@ -315,220 +620,18 @@ def _provider_impl(
         strict = _linear_logp_strict_enabled()
     context = getattr(request, "context", None)
     hidden = getattr(context, "hidden", None)
-    projection = getattr(context, "projection", None)
-    partition = getattr(context, "vocab_partition", None)
     if strict and not isinstance(hidden, torch.Tensor):
         raise RuntimeError("strict linear_logp request is missing structural context")
-    if linear_logp is None and strict and isinstance(hidden, torch.Tensor):
+    if linear_logp is None and strict:
         linear_logp = _default_strict_linear_logp()
     if linear_logp is not None and isinstance(hidden, torch.Tensor):
-        if projection is None or not isinstance(getattr(projection, "weight", None), torch.Tensor):
-            raise RuntimeError("linear_logp context must expose projection.weight")
-        if partition is None:
-            raise RuntimeError("linear_logp context must expose vocab_partition")
-        metadata = _metadata(request)
-        tp_group = getattr(request, "tensor_parallel_group", None)
-        tp_rank, tp_world_size = _tp_coordinates(tp_group)
-        _validate_tp_metadata(metadata, tp_rank, tp_world_size)
-        cp_rank, cp_world_size = _cp_coordinates(_token_layout(request))
-        reuse_local_logits = bool(getattr(context, "reuse_local_logits", False))
-        # Megatron's strict output-layer patch materializes the same local
-        # padded-vocabulary logits that vLLM serves.  A context without the
-        # explicit ``local_logits`` field hands that shard over as the request's
-        # own 2-D ``logits`` tensor shaped [tokens, local padded vocabulary].
-        # Treating such a tensor as the materialized local logits avoids a
-        # second GEMM and keeps the backward graph attached to the output
-        # projection.
-        request_logits = getattr(request, "logits", None)
-        keep_mask = getattr(request, "log_prob_keep_mask", None)
-        sparse_nucleus_ids = metadata.get("top_p_sparse_token_ids")
-        sparse_metric_entropy = None
-        materialized_local_logits = (
-            isinstance(request_logits, torch.Tensor)
-            and request_logits.ndim == 2
-            and request_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
-            and request_logits.shape
-            == (
-                hidden.size(0),
-                projection.weight.size(0),
-            )
-            and (
-                torch.version.hip is not None
-                or keep_mask is not None
-                or _metadata(request).get("complete_sampling_support") is True
-            )
+        return _score_structural_request(
+            request, context, hidden, linear_logp, execution_role, local_logits_temperature
         )
-        if materialized_local_logits:
-            reuse_local_logits = True
-        if keep_mask is not None and not reuse_local_logits:
-            raise RuntimeError("strict top-p replay requires reusable materialized local logits")
-        with_entropy = bool(getattr(request, "with_entropy", False))
-        with_entropy_grad = bool(getattr(request, "with_entropy_grad", False))
-        local_logits_temperature = _local_logits_temperature(request)
-        fast_metric_entropy = (
-            reuse_local_logits
-            and with_entropy
-            and not with_entropy_grad
-            and _is_identity_temperature(local_logits_temperature)
-            and keep_mask is None
-            and sparse_nucleus_ids is None
-        )
-        strict_lse = None
-        if reuse_local_logits:
-            local_logits = getattr(context, "local_logits", None)
-            if materialized_local_logits:
-                local_logits = request_logits
-            if not isinstance(local_logits, torch.Tensor):
-                raise RuntimeError("strict reusable LM-head context is missing local logits")
-            if keep_mask is not None:
-                if keep_mask.shape != local_logits.shape:
-                    raise RuntimeError("strict top-p replay mask must match local logits")
-                local_logits = local_logits.masked_fill(~keep_mask, float("-inf"))
-            from_local_logits = getattr(linear_logp, "from_local_logits", None)
-            if not callable(from_local_logits):
-                raise RuntimeError(
-                    "strict reusable LM-head logits require a from_local_logits provider"
-                )
-            if sparse_nucleus_ids is not None:
-                scored = linear_logp.from_local_logits_sparse_nucleus(
-                    local_logits,
-                    request.target_ids,
-                    sparse_nucleus_ids,
-                    tp_group=tp_group,
-                    vocab_start_index=int(partition.local_start),
-                    global_vocab_size=int(partition.padded_size),
-                    real_vocab_size=int(partition.real_size),
-                    target="training",
-                    temperature=local_logits_temperature,
-                    return_entropy=with_entropy and not with_entropy_grad,
-                )
-                if with_entropy and not with_entropy_grad:
-                    scored, sparse_metric_entropy = scored
-            else:
-                scored = from_local_logits(
-                    local_logits,
-                    request.target_ids,
-                    tp_group=tp_group,
-                    vocab_start_index=int(partition.local_start),
-                    global_vocab_size=int(partition.padded_size),
-                    real_vocab_size=int(partition.real_size),
-                    target="training",
-                    temperature=local_logits_temperature,
-                    return_lse=fast_metric_entropy,
-                    diagnostics_hidden=hidden,
-                    diagnostics_lm_head_weight=projection.weight,
-                )
-            if fast_metric_entropy:
-                logp, strict_lse = scored
-            else:
-                logp = scored
-        else:
-            logp = linear_logp(
-                hidden,
-                projection.weight,
-                request.target_ids,
-                getattr(projection, "bias", None),
-                tp_group=tp_group,
-                vocab_start_index=int(partition.local_start),
-                global_vocab_size=int(partition.padded_size),
-                real_vocab_size=int(partition.real_size),
-                temperature=getattr(request, "temperature", None),
-            )
-        entropy = None
-        entropy_provenance: dict[str, Any] = {}
-        if fast_metric_entropy:
-            if strict_lse is None:
-                raise RuntimeError("metric-only entropy requires the strict local-logits LSE")
-            assert isinstance(local_logits, torch.Tensor)
-            entropy = _metric_entropy_from_strict_lse(
-                local_logits,
-                strict_lse,
-                vocab_start_index=int(partition.local_start),
-                real_vocab_size=int(partition.real_size),
-                tp_group=tp_group,
-            )
-            entropy_provenance = {
-                "backend_id": "rlkernel.strict-lse-metric-entropy.v1",
-                "logits_materialized": True,
-                "strict_lse_reused": True,
-                "with_entropy_grad": False,
-            }
-        elif sparse_metric_entropy is not None:
-            entropy = sparse_metric_entropy
-            entropy_provenance = {
-                "backend_id": "rlkernel.sparse-nucleus-metric-entropy.v1",
-                "sparse_nucleus_reused": True,
-                "with_entropy_grad": False,
-            }
-        elif with_entropy:
-            from dataclasses import replace
+    return _score_logits_request(request, execution_role)
 
-            entropy_request = request
-            if not _is_identity_temperature(local_logits_temperature):
-                entropy_request = replace(
-                    request, logits=request.logits.float() / local_logits_temperature
-                )
-            entropy_contract, entropy_tiles = _contract_for_request(entropy_request)
-            entropy_dispatch = kernel_registry.get_logprob_op(
-                entropy_contract, requested_backend=BACKEND_ID
-            )
-            if (
-                entropy_dispatch.provenance["actual_backend"] != BACKEND_ID
-                or entropy_dispatch.provenance["fallback"]
-            ):
-                raise RuntimeError(
-                    "explicit WS2 entropy dispatch changed during strict linear_logp execution"
-                )
-            _, _, entropy = entropy_dispatch.op.apply_with_entropy(
-                entropy_request.logits,
-                request.target_ids,
-                contract=entropy_contract,
-                tp_group=tp_group,
-                num_vocab_tiles=entropy_tiles,
-                with_entropy_grad=with_entropy_grad,
-            )
-            entropy_provenance = {
-                "backend_id": entropy_dispatch.capability.backend_id,
-                "contract_id": entropy_contract.cross_rank_fingerprint(),
-                "num_vocab_tiles": entropy_tiles,
-                "logits_materialized": True,
-            }
-        provenance = dict(getattr(linear_logp, "provenance", {}))
-        provenance["execution"] = {
-            "role": execution_role,
-            "strict_backend": True,
-            "top_p_replay": keep_mask is not None or sparse_nucleus_ids is not None,
-            "cp_is_merge_axis": False,
-            "logits_materialized": bool(
-                reuse_local_logits or getattr(request, "with_entropy", False)
-            ),
-            "lm_head_result_reused": reuse_local_logits,
-            "entropy": entropy_provenance,
-        }
-        provenance["request"] = {
-            "hidden_shape": list(hidden.shape),
-            "hidden_dtype": str(hidden.dtype).replace("torch.", ""),
-            "target_shape": list(request.target_ids.shape),
-            "tp_world_size": tp_world_size,
-            "tp_rank": tp_rank,
-            "cp_world_size": cp_world_size,
-            "cp_rank": cp_rank,
-        }
-        backend_id = str(provenance.get("actual_backend", linear_logp.backend_id))
-        contract_id = (
-            "linear_logp:"
-            f"tp={tp_world_size}:"
-            f"cp={cp_world_size}:"
-            f"vocab={partition.padded_size}"
-        )
-        return LinearLogpResult(
-            logp=logp.reshape(-1, 1),
-            entropy=entropy,
-            backend_id=backend_id,
-            contract_id=contract_id,
-            provenance=provenance,
-        )
 
+def _score_logits_request(request: Any, execution_role: str) -> LinearLogpResult:
     if getattr(request, "log_prob_keep_mask", None) is not None:
         raise LinearLogpProviderUnavailable(
             "RL-Kernel logp does not yet materialize top-p replay masks"
@@ -596,9 +699,17 @@ _provider_impl.backend_id = BACKEND_ID  # type: ignore[attr-defined]
 
 
 def provider(
-    request: Any, *, strict: bool | None = None, execution_role: str | None = None
+    request: Any,
+    *,
+    strict: bool | None = None,
+    execution_role: str | None = None,
+    local_logits_temperature: Any = _REQUEST_TEMPERATURE,
 ) -> LinearLogpResult:
-    """Route training logp through Megatron with optional caller configuration."""
+    """Route training logp through Megatron.
+
+    An explicit local_logits_temperature applies only to supplied logits.
+    Hidden-state recomputation always uses the request temperature.
+    """
 
     from rl_engine.integrations.common.linear_logp import use_linear_logp_case
     from rl_engine.integrations.common.state import (
@@ -626,6 +737,8 @@ def provider(
         options["strict"] = strict
     if execution_role is not None:
         options["execution_role"] = execution_role
+    if local_logits_temperature is not _REQUEST_TEMPERATURE:
+        options["local_logits_temperature"] = local_logits_temperature
 
     def native_unavailable(_request: Any) -> LinearLogpResult:
         raise RuntimeError(

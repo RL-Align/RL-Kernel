@@ -5,7 +5,7 @@
 
 This is an integration example, not a synthetic pass generator.  A dry run
 only records the exact launch contract.  ``--run`` executes Vime and records
-whether the strict RL-Kernel provider was actually observed in the log.  The
+the worker's provider identity after successful logprob execution.  The
 report deliberately leaves attention/FFN unclaimed until both framework
 readbacks are supplied.
 """
@@ -14,14 +14,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from rl_engine.integrations.orchestrators.vime.experiments.dense.provider_evidence import (
+    provider_execution_matches as provider_execution_matches,
+)
 from rl_engine.integrations.orchestrators.vime.experiments.dense.run_arm import (
     RL_KERNEL_LINEAR_LOGP_PROVIDER,
+    data_parallel_size,
 )
 
 DEFAULT_CONFIG = Path(__file__).with_name("qwen3_8b_tp4_cp2.json")
@@ -30,7 +36,11 @@ RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS = (
     "rl_engine.integrations.common.linear_logp_provider.provider",
     "rl_engine.integrations.vime.linear_logp_provider.provider",
 )
-PROVIDER_MARKER = "linear_logp provider active"
+STRICT_LINEAR_LOGP_BACKEND_ID = "rlkernel.linear_logp.bitwise.v1"
+_PROVIDER_MARKER = "linear_logp provider active: "
+_PROVIDER_RECORD = re.compile(
+    r"path=(\S+) mode=(\S+) backend_id=(\S+) contract_id=(\S+) provenance=(.*)"
+)
 FALLBACK_MARKERS = ("using native path", "fallback=True", "fallback=true")
 RUNTIME_EVIDENCE_SCHEMA = "rlkernel.operator_runtime_evidence.v1"
 _OPERATOR_METRICS = {
@@ -79,11 +89,14 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ValueError("rollout.top_p must be in (0, 1]")
     if temperature <= 0.0:
         raise ValueError("rollout.temperature must be positive")
+    vocab = provider.get("padded_vocab_size")
+    if type(vocab) is not int or vocab <= 0:
+        raise ValueError("linear_logp_provider.padded_vocab_size must be a positive integer")
     if provider.get("mode") != "strict":
         raise ValueError("linear_logp_provider.mode must be strict")
     if provider.get("path") not in RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS:
         raise ValueError("example must use the RL-Kernel Vime provider")
-    if provider.get("backend_id") != "rlkernel.linear_logp.bitwise.v1":
+    if provider.get("backend_id") != STRICT_LINEAR_LOGP_BACKEND_ID:
         raise ValueError("example must pin the deterministic vocab-parallel backend")
 
 
@@ -149,7 +162,69 @@ def _revision(path: Path) -> str | None:
     return result.stdout.strip() or None
 
 
-def build_environment(vime_root: Path, rl_kernel_root: Path) -> dict[str, str]:
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"JSON number outside finite float range: {value}")
+    return number
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def provider_execution_records(log_text: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for line in log_text.split("\n"):
+        _, marker, message = line.partition(_PROVIDER_MARKER)
+        if not marker:
+            continue
+        match = _PROVIDER_RECORD.fullmatch(message.removesuffix("\r"))
+        if match is None:
+            records.append({"provenance": None})
+            continue
+        path, mode, backend_id, contract_id, payload = match.groups()
+        try:
+            provenance = json.loads(
+                payload,
+                parse_constant=_reject_json_constant,
+                parse_float=_finite_json_float,
+                object_pairs_hook=_unique_json_object,
+            )
+        except (ValueError, RecursionError):
+            provenance = None
+        records.append(
+            {
+                "path": path,
+                "mode": mode,
+                "backend_id": backend_id,
+                "contract_id": contract_id,
+                "provenance": provenance if isinstance(provenance, dict) else None,
+            }
+        )
+    return records
+
+
+def _provider_environment(config: Mapping[str, Any]) -> dict[str, str]:
+    provider = config["linear_logp_provider"]
+    return {
+        "RL_KERNEL_LINEAR_LOGP_PROVIDER": provider["path"],
+        "RL_KERNEL_MODE": provider["mode"],
+    }
+
+
+def build_environment(
+    config: Mapping[str, Any], vime_root: Path, rl_kernel_root: Path
+) -> dict[str, str]:
     env = dict(os.environ)
     existing = [str(vime_root), str(rl_kernel_root), "/root/Megatron-LM"]
     if env.get("PYTHONPATH"):
@@ -158,7 +233,9 @@ def build_environment(vime_root: Path, rl_kernel_root: Path) -> dict[str, str]:
     env["RL_KERNEL_ROOT"] = str(rl_kernel_root)
     env["TP_SIZE"] = "4"
     env["CP_SIZE"] = "2"
+    env["RAY_DEDUP_LOGS"] = "0"
     env["ROLLOUT_TOP_P"] = "1.0"
+    env.update(_provider_environment(config))
     return env
 
 
@@ -182,9 +259,25 @@ def build_report(
     runtime_evidence: Mapping[str, Any] | None = None,
     runtime_evidence_path: Path | None = None,
 ) -> dict[str, Any]:
-    provider_active = PROVIDER_MARKER in log_text
+    provider = config["linear_logp_provider"]
+    training = config["training"]
+    execution = provider_execution_records(log_text)
+    tp = training["tensor_model_parallel_size"]
+    cp = training["context_parallel_size"]
+    matches = provider_execution_matches(
+        execution,
+        provider["path"],
+        provider["mode"],
+        provider["backend_id"],
+        tp=tp,
+        cp=cp,
+        dp_size=data_parallel_size(
+            training.get("world_size"), tp, cp, training.get("pipeline_model_parallel_size")
+        ),
+        padded_vocab_size=provider.get("padded_vocab_size"),
+    )
     fallback_observed = any(marker in log_text for marker in FALLBACK_MARKERS)
-    strict_provider_passed = status == "passed" and provider_active and not fallback_observed
+    strict_provider_passed = status == "passed" and matches and not fallback_observed
     effective_status = (
         "passed" if strict_provider_passed else ("failed" if status == "passed" else status)
     )
@@ -206,10 +299,13 @@ def build_report(
         "config": dict(config),
         "topology": config["training"],
         "provider": {
-            "configured_path": config["linear_logp_provider"]["path"],
-            "configured_mode": config["linear_logp_provider"]["mode"],
-            "backend_id": config["linear_logp_provider"]["backend_id"],
-            "active_observed": provider_active,
+            "configured_path": provider["path"],
+            "configured_mode": provider["mode"],
+            "backend_id": provider["backend_id"],
+            "launch_environment": _provider_environment(config),
+            "active_observed": bool(execution),
+            "execution_matches_config": matches,
+            "worker_execution": execution,
             "fallback_observed": fallback_observed,
         },
         "command": command,
@@ -262,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.run:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         log_path = args.output.with_suffix(".log")
-        env = build_environment(vime_root, rl_kernel_root)
+        env = build_environment(config, vime_root, rl_kernel_root)
         with log_path.open("w", encoding="utf-8") as log_handle:
             process = subprocess.run(
                 command,
