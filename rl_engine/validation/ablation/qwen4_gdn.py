@@ -125,6 +125,20 @@ def _drift(ref: Trace, other: Trace) -> dict:
     }
 
 
+def _compare_reference(ref: Trace, actual: Trace) -> dict:
+    """Bound backend arithmetic differences separately from schedule invariance."""
+    if not torch.equal(ref.conv.view(torch.int16), actual.conv.view(torch.int16)):
+        raise AssertionError("Triton changed the stored convolution history")
+    errors = {}
+    for name in ("output", "recurrent"):
+        expected = getattr(ref, name).float()
+        error = (getattr(actual, name).float() - expected).norm() / expected.norm()
+        if not error <= 1e-3:
+            raise AssertionError(f"{name} relative L2 vs torch: {error.item()}")
+        errors[name] = error.item()
+    return errors
+
+
 @torch.no_grad()
 def run(device: str, *, triton=False, contract=QWEN4) -> dict:
     """Keep inputs and BF16 convolution history fixed across both recurrent profiles."""
@@ -163,7 +177,11 @@ def run(device: str, *, triton=False, contract=QWEN4) -> dict:
             if not drift["first_sample_token"] or drift["first_sample_token"][1] != boundary:
                 raise AssertionError(f"expected {name} reset to be visible at the handoff")
             controls[name] = drift
-        report[str(dtype)] = {"chunk_handoff_isolation_bitwise": True, "drop_at_decode": controls}
+        report[str(dtype)] = {"drop_at_decode": controls}
+        if triton:
+            report[str(dtype)]["relative_l2_vs_torch"] = _compare_reference(
+                execute(data, triton=False), full
+            )
 
     return {
         "device": device,

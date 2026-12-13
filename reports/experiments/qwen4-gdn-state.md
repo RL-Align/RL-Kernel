@@ -15,7 +15,11 @@ The seed-43 fixture packs two independent 17-token requests into reversed
 slots. It uses 16 Q/K heads, 32 value heads, D128, and a width-4 BF16 causal
 convolution. Only the recurrent bank changes dtype. The current output reads
 the updated state before the cache store rounds it. Comparisons are local to
-one backend. Equal mismatch counts do not imply cross-backend equality.
+one backend. A separate Triton check requires identical convolution history
+and relative L2 error below 0.001 for output and recurrent state against the
+PyTorch steps on this fixture. For FP32 state the errors were 5.43e-5 and
+6.61e-6. For BF16 state they were 7.20e-5 and 3.23e-5. This local tolerance
+does not establish cross-backend bitwise equality.
 
 ```sh
 python -m pytest -q tests/validation/ablation/test_qwen4_gdn.py
