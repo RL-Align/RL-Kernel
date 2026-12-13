@@ -10,10 +10,9 @@ Reads what the run left and writes ``<run>/evidence.json``:
 * N2 ``adapter_changed``: the adapter Miles saved after each update (``--save-interval 1``) has a
   different SHA-256 at every save;
 * N3 ``probe_logprobs_changed``: the fixed probe tokens (``kimi_k31_native_probe``) scored by the
-  same engine under two weight versions have different FP32 logprobs;
-* N4 ``post_update_rollout``: an engine served a weight version later than the first one it was
-  probed at, and Miles dumped a rollout after the first update (``rollout_data/<id>.pt`` with
-  id >= 1).
+  same engine in two rollout windows (before and after an update) have different FP32 logprobs;
+* N4 ``post_update_rollout``: an engine was probed in a later rollout window than its first, and
+  Miles dumped a rollout after the first update (``rollout_data/<id>.pt`` with id >= 1).
 
 Exit 0 only if every gate passes. Plain Python (torch only to list the rollout dump keys).
 """
@@ -93,8 +92,9 @@ def _version_key(v: str) -> tuple[int, str]:
 def gate_probe(records: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
     by_engine: dict[str, dict[str, dict[str, Any]]] = {}
     for r in records:
-        by_engine.setdefault(r["engine"], {})[str(r["weight_version"])] = r
-    best: dict[str, Any] = {"pass": False, "reason": "no engine probed at two weight versions"}
+        key = str(r["window"]) if "window" in r else str(r["weight_version"])
+        by_engine.setdefault(r["engine"], {})[key] = r
+    best: dict[str, Any] = {"pass": False, "reason": "no engine probed in two rollout windows"}
     served: dict[str, Any] = {"versions": {}}
     for engine, versions in by_engine.items():
         order = sorted(versions, key=_version_key)

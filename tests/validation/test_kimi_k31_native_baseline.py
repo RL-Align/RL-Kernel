@@ -203,13 +203,30 @@ def test_probe_discovers_urls(tmp_path):
     assert probe.discover(log) == ["http://192.0.2.3:30000", "http://192.0.2.4:15000"]
 
 
+def test_probe_window_opens_only_on_miles_rollout():
+    access = 'INFO:     192.0.2.4:1 - "POST /{} HTTP/1.1" {}\n'
+    log = access.format("generate", "400 Bad Request")
+    assert probe.rollout_window(log, 0) == (0, 0)
+    log += access.format("release_memory_occupation", "200 OK")
+    log += access.format("resume_memory_occupation", "200 OK")
+    log += access.format("register_lora_adapter", "200 OK")
+    # weights resumed, KV cache still released: closed
+    assert probe.rollout_window(log, 0) == (1, 0)
+    log += access.format("generate", "200 OK") * 3
+    assert probe.rollout_window(log, 0) == (1, 3)
+    assert probe.rollout_window(log, 4) == (1, 0)  # the probe's own completions do not count
+    log += access.format("release_memory_occupation", "200 OK")
+    assert probe.rollout_window(log, 0) == (2, 0)
+
+
 # --- evidence gates --------------------------------------------------------------------------
 
 
 def _record(version, values):
     return {
         "engine": "http://e:1",
-        "weight_version": version,
+        "window": int(version),
+        "weight_version": "default",
         "rows": [
             {
                 "id": "p0",

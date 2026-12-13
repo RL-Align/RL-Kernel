@@ -35,7 +35,11 @@ the trainer and rollout arguments are byte-identical to the H200 run. The plan r
 * `--extra-args=--seed 42` (from #986) and the recipe's `--extra-env-vars` for the NIC names.
 * A probe sidecar (`tools.validation.kimi_k31_native_probe`). It sends a few prefill-scoring
   requests (fixed dapo prompt + fixed answer tokens, `lora_path=miles_lora`, the request Miles
-  uses for prefill scoring) to every engine at each new weight version. It only reads.
+  uses for prefill scoring) to every engine once per rollout window. A window opens only when
+  the engine's access log shows Miles' own `/generate` completing after the latest
+  `release_memory_occupation` (the colocated engine resumes its weights before the adapter sync
+  but its KV cache only for the rollout; a prefill in between crashes the scheduler). It only
+  reads.
 
 ## Run (4 x 8 GPUs, one job)
 
@@ -77,8 +81,8 @@ the trainer and rollout arguments are byte-identical to the H200 run. The plan r
 | --- | --- |
 | N1 optimizer update | a train step logged a finite, non-zero grad norm and a non-zero learning rate |
 | N2 adapter changed | the adapter saved after each update has a different SHA-256 each time |
-| N3 probe logprobs changed | the same probe tokens on the same engine have different FP32 logprobs at two weight versions |
-| N4 post-update rollout | an engine served a later weight version than its first, and Miles dumped rollout >= 1 |
+| N3 probe logprobs changed | the same probe tokens on the same engine have different FP32 logprobs in two rollout windows |
+| N4 post-update rollout | an engine was probed in a later rollout window than its first, and Miles dumped rollout >= 1 |
 
 A zero launcher exit code alone accepts nothing. The recipe reuses the rollout logprob in the
 loss, so trainer/rollout parity is not measured here. It belongs to the controlled comparison

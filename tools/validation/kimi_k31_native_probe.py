@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""RFC #924 row 03: score fixed tokens on the live SGLang rollout engines at every weight version.
+"""RFC #924 row 03: score fixed tokens on the live SGLang rollout engines in every rollout.
 
 Native Miles samples new tokens every rollout, so its own logs never show the same token scored
-before and after an update. This sidecar does that from outside: while the run is up it polls each
-engine's ``/model_info`` and, the first time it sees a weight version, scores a fixed set of
+before and after an update. This sidecar does that from outside: once per rollout window (the
+engines' access log shows Miles' own generate requests completing after the latest memory release,
+so the KV cache is resident) it scores a fixed set of
 prompt + response token ids with the request Miles itself uses for prefill scoring (``input_ids``,
 ``max_new_tokens`` 0, ``return_logprob``, ``logprob_start_len`` one before the response,
 ``lora_path`` = Miles' single adapter ``miles_lora``). It only reads: a handful of prefill
@@ -14,7 +15,7 @@ requests next to the rollout's own, no weight, flag or state of the run is touch
     python -m tools.validation.kimi_k31_native_probe watch --tokens probe_tokens.json \
         --log <run>/native.log --out <run>/probe.jsonl --until <run>/exit.json
 
-Each output line: ``{"weight_version", "engine", "time", "rows": [{"id", "token_ids",
+Each output line: ``{"window", "weight_version", "engine", "time", "rows": [{"id", "token_ids",
 "logprobs", "bits"}]}``; ``bits`` are the FP32 bit patterns of the logprobs (hex).
 """
 
@@ -98,45 +99,64 @@ def score(engine: str, rows: list[dict[str, Any]], timeout: float) -> list[dict[
     return out
 
 
+RELEASE = re.compile(r'"POST /release_memory_occupation HTTP/1\.1" 200')
+GENERATE_OK = re.compile(r'"POST /generate HTTP/1\.1" 200')
+
+
+def rollout_window(log_text: str, own_since_release: int) -> tuple[int, int]:
+    """(window, Miles generate completions in it) from the engines' access log.
+
+    A colocated engine releases its memory before every weight sync and serves ``/generate`` only
+    once Miles resumed it for a rollout. The window is the number of releases seen so far; Miles'
+    own completed generate requests after the last release (minus the probe's) show the rollout is
+    running, so its KV cache is resident. Probing at any other time (released KV cache) crashes the
+    scheduler.
+    """
+    releases = list(RELEASE.finditer(log_text))
+    since = releases[-1].end() if releases else 0
+    done = len(GENERATE_OK.findall(log_text, since))
+    return len(releases), max(0, done - own_since_release)
+
+
 def watch(a: argparse.Namespace) -> int:
     rows = json.loads(Path(a.tokens).read_text())["rows"]
-    done: set[tuple[str, str]] = set()
-    out = Path(a.out)
+    done: set[tuple[str, int]] = set()
+    own: dict[int, int] = {}
+    out, log = Path(a.out), Path(a.log)
     deadline = time.time() + a.max_hours * 3600
     while time.time() < deadline and not (a.until and Path(a.until).exists()):
-        for engine in discover(Path(a.log)) + list(a.engine or []):
+        text = log.read_text(errors="replace") if log.exists() else ""
+        for engine in discover(log) + list(a.engine or []):
+            window, running = rollout_window(text, own.get(len(RELEASE.findall(text)), 0))
+            if (engine, window) in done or running < a.min_rollout_requests:
+                continue
             try:
                 version = str(_http(f"{engine}/model_info", timeout=5)["weight_version"])
             except (urllib.error.URLError, OSError, KeyError, ValueError):
                 continue
-            if (engine, version) in done:
-                continue
+            own[window] = own.get(window, 0) + len(rows)
             try:
                 scored = score(engine, rows, a.timeout)
             except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
-                print(f"probe {engine} v{version}: {exc}", file=sys.stderr)
+                print(f"probe {engine} window {window}: {exc}", file=sys.stderr)
+                done.add((engine, window))  # never retry inside a window
                 continue
-            # the engine may have moved on while we scored: keep only a stable version
-            try:
-                after = str(_http(f"{engine}/model_info", timeout=5)["weight_version"])
-            except (urllib.error.URLError, OSError, KeyError, ValueError):
+            # a release during scoring means the window closed: keep nothing from it
+            text = log.read_text(errors="replace")
+            if len(RELEASE.findall(text)) != window:
+                done.add((engine, window))
                 continue
-            if after != version:
-                continue
-            done.add((engine, version))
+            done.add((engine, window))
+            record = {
+                "window": window,
+                "weight_version": version,
+                "engine": engine,
+                "time": time.time(),
+                "rows": scored,
+            }
             with out.open("a") as f:
-                f.write(
-                    json.dumps(
-                        {
-                            "weight_version": version,
-                            "engine": engine,
-                            "time": time.time(),
-                            "rows": scored,
-                        }
-                    )
-                    + "\n"
-                )
-            print(f"probe {engine} v{version}: {len(scored)} rows", file=sys.stderr)
+                f.write(json.dumps(record) + "\n")
+            print(f"probe {engine} window {window}: {len(scored)} rows", file=sys.stderr)
         time.sleep(a.interval)
     return 0
 
@@ -184,6 +204,12 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--interval", type=float, default=10.0)
     w.add_argument("--timeout", type=float, default=600.0)
     w.add_argument("--max-hours", type=float, default=12.0)
+    w.add_argument(
+        "--min-rollout-requests",
+        type=int,
+        default=1,
+        help="Miles generate completions in the current window before probing",
+    )
     a = p.parse_args(argv)
     return make_tokens(a) if a.cmd == "make-tokens" else watch(a)
 
