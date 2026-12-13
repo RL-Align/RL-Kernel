@@ -1307,7 +1307,13 @@ def initialize_from_environment(_args: Any = None) -> MegatronIntegration:
 def _precompile_strict_attention_training(args: Any) -> None:
     """Warm FA4 CuTe fwd/bwd JIT outside Vime's actor_train timer."""
 
-    if args is None or torch.version.hip is not None or not torch.cuda.is_available():
+    # transfer_to_npu makes torch.cuda.is_available() true on Ascend.
+    if (
+        _npu_available()
+        or args is None
+        or torch.version.hip is not None
+        or not torch.cuda.is_available()
+    ):
         return
     if os.getenv("RL_KERNEL_PRECOMPILE_FA4", "1") == "0":
         return
