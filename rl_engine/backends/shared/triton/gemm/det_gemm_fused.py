@@ -908,4 +908,8 @@ def fused_tree_gemm(
     )
     if config is None:
         return None
+    if triton.cdiv(m_size, config.block_m) > 65535:
+        return None
+    if triton.cdiv(n_size, config.block_n) > 65535:
+        return None
     return _fused_tree_gemm_impl(a, b, k_plan, config)
