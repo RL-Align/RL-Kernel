@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import os
 from argparse import ArgumentParser
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from typing import Any
 
@@ -115,21 +115,35 @@ def _log_installation(config: MilesConfig, readback_dir: str | None) -> None:
     )
 
 
+def _install(
+    resolve_config: Callable[[], MilesConfig],
+    initialize: Callable[..., Any],
+    *,
+    log_disabled: bool = False,
+) -> Any:
+    with megatron_installation() as tx:
+        config = resolve_config()
+        if not config.enabled:
+            _ensure_no_active_megatron_integration()
+            if log_disabled:
+                tx.after_publish = partial(
+                    logger.info, "miles integration disabled; Megatron worker stays native"
+                )
+            return None
+        readback_dir = _installation_environment(config, tx)
+        integration = initialize(plan=config.plan, readback_dir=readback_dir, transaction=tx)
+        tx.after_publish = partial(_log_installation, config, readback_dir)
+    return integration
+
+
 def custom_megatron_init(args: Any = None) -> Any:
     """Install in this Megatron worker when the callback config or environment enables it."""
 
-    with megatron_installation() as tx:
-        config = MilesConfig.resolve(args)
-        if not config.enabled:
-            _ensure_no_active_megatron_integration()
-            logger.info("miles integration disabled; Megatron worker stays native")
-            return None
-        readback_dir = _installation_environment(config, tx)
-        integration = initialize_from_environment(
-            args, plan=config.plan, readback_dir=readback_dir, transaction=tx
-        )
-        tx.after_publish = partial(_log_installation, config, readback_dir)
-    return integration
+    return _install(
+        lambda: MilesConfig.resolve(args),
+        partial(initialize_from_environment, args),
+        log_disabled=True,
+    )
 
 
 setattr(custom_megatron_init, "add_arguments", callback_arguments)
@@ -143,20 +157,14 @@ def install_from_config(
 ) -> Any:
     """Install the Megatron routes described by ``config`` in this process."""
 
-    with megatron_installation() as tx:
-        if not config.enabled:
-            _ensure_no_active_megatron_integration()
-            return None
-        readback_dir = _installation_environment(config, tx)
-        integration = install_megatron_integration(
-            config.plan,
+    return _install(
+        lambda: config,
+        partial(
+            install_megatron_integration,
             attention_classes=attention_classes,
             ffn_classes=ffn_classes,
-            readback_dir=readback_dir,
-            transaction=tx,
-        )
-    _log_installation(config, readback_dir)
-    return integration
+        ),
+    )
 
 
 __all__ = [

@@ -914,18 +914,28 @@ def test_failed_install_never_leaves_worker_readback(
     assert json.loads(readback.read_bytes())["installed_hooks"]["attention"]
 
 
+@pytest.fixture(params=["callback", "config"])
+def miles_install_entry(request, tmp_path, canonical_checkpoint):
+    if request.param == "callback":
+        args = _callback_args(
+            rl_kernel_miles_enabled="1",
+            rl_kernel_attention_case="P/P",
+            rl_kernel_readback_dir=str(tmp_path),
+        )
+        return lambda: custom_megatron_init(args)
+    config = _enabled_config(_NATIVE_PLAN, str(tmp_path))
+    return lambda: install_from_config(
+        config, attention_classes=[canonical_checkpoint.attention], ffn_classes=[]
+    )
+
+
 @pytest.mark.parametrize("reuse", [False, True], ids=["fresh", "reused"])
-def test_callback_log_handler_failure_rolls_back_install(
-    monkeypatch, request, caplog, tmp_path, canonical_checkpoint, reuse
+def test_install_log_handler_failure_rolls_back_install(
+    monkeypatch, request, caplog, tmp_path, canonical_checkpoint, miles_install_entry, reuse
 ):
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
     monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
-    args = _callback_args(
-        rl_kernel_miles_enabled="1",
-        rl_kernel_attention_case="P/P",
-        rl_kernel_readback_dir=str(tmp_path),
-    )
-    existing = custom_megatron_init(args) if reuse else None
+    existing = miles_install_entry() if reuse else None
     previous_files = {path: path.read_bytes() for path in tmp_path.glob("*.json")}
     previous_forward = canonical_checkpoint.attention.forward
     monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
@@ -945,24 +955,71 @@ def test_callback_log_handler_failure_rolls_back_install(
     try:
         with caplog.at_level(logging.INFO, logger=logger.name):
             with pytest.raises(RuntimeError, match="installation log interrupted"):
-                custom_megatron_init(args)
+                miles_install_entry()
     finally:
         logger.removeHandler(handler)
         handler.close()
 
     assert get_active_integration("megatron") is existing
-    assert ("megatron" in state._ACTIVE) is reuse
+    assert bool(state._ACTIVE) is reuse
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == previous_files
     assert canonical_checkpoint.attention.forward is previous_forward
     assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
     assert unregistered == ([] if reuse else registered)
     assert len(registered) == 1
 
-    retry = custom_megatron_init(args)
+    retry = miles_install_entry()
     assert get_active_integration("megatron") is retry
     assert (retry is existing) is reuse
     [published] = tmp_path.glob("*.json")
     assert json.loads(published.read_bytes())["installed_hooks"]["attention"]
+
+
+@pytest.mark.parametrize("attempt", range(3))
+def test_install_logging_does_not_deadlock_registry_lookup(
+    monkeypatch, request, caplog, miles_install_entry, attempt
+):
+    _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    holding_handler, install_logging = threading.Event(), threading.Event()
+    logger = install_module.logger
+    probe = logging.getLogger(f"{logger.name}.lock_probe")
+
+    class RegistryLookupHandler(logging.Handler):
+        observed = None
+
+        def handle(self, record):
+            if record.name == logger.name:
+                install_logging.set()
+                if not self.lock.acquire(timeout=3):
+                    raise TimeoutError("install log blocked on handler lock during registry lookup")
+                try:
+                    return super().handle(record)
+                finally:
+                    self.release()
+            return super().handle(record)
+
+        def emit(self, record):
+            if record.name == probe.name:
+                holding_handler.set()
+                assert install_logging.wait(timeout=10)
+                self.observed = get_active_integration("megatron")
+
+    handler = RegistryLookupHandler()
+    logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                lookup = executor.submit(probe.info, "enter registry lookup with handler locked")
+                assert holding_handler.wait(timeout=10)
+                install = executor.submit(miles_install_entry)
+                integration = install.result(timeout=15)
+                lookup.result(timeout=15)
+        assert handler.observed is integration
+        assert get_active_integration("megatron") is integration
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def test_failed_install_preserves_same_pid_readback_from_another_host(

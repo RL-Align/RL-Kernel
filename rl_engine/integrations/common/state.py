@@ -112,13 +112,18 @@ def megatron_installation(
                 integration.finish_readback_installation(
                     directory, write_initial=tx.write_initial_readback, add_undo=tx.add_undo
                 )
-            if tx.after_publish is not None:
-                tx.after_publish()
         except BaseException as error:
             tx.rollback(error)
             raise
         finally:
             pending_megatron_install.reset(token)
+    try:
+        if tx.after_publish is not None:
+            tx.after_publish()
+    except BaseException as error:
+        with integration_installation():
+            tx.rollback(error)
+        raise
 
 
 @contextmanager
