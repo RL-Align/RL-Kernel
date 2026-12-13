@@ -8,6 +8,7 @@ import importlib
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import types
@@ -18,6 +19,7 @@ import torch
 
 from rl_engine.backends.cuda.gemm.det_gemm import _EXT_AVAILABLE as _STRICT_GEMM_AVAILABLE
 from rl_engine.integrations.common import state
+from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.integrations.common.state import clear_active_integration, get_active_integration
 from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
 from rl_engine.integrations.engines.train.megatron.runtime import install_megatron_integration
@@ -910,6 +912,113 @@ def test_failed_install_never_leaves_worker_readback(
     assert get_active_integration("megatron") is retry
     [readback] = readback_dir.glob("*.json")
     assert json.loads(readback.read_bytes())["installed_hooks"]["attention"]
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["fresh", "reused"])
+def test_callback_log_handler_failure_rolls_back_install(
+    monkeypatch, request, caplog, tmp_path, canonical_checkpoint, reuse
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    existing = custom_megatron_init(args) if reuse else None
+    previous_files = {path: path.read_bytes() for path in tmp_path.glob("*.json")}
+    previous_forward = canonical_checkpoint.attention.forward
+    monkeypatch.setenv("RL_KERNEL_ATTENTION_CASE", "stale")
+    previous_env = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    logger = install_module.logger
+
+    class FailingHandler(logging.Handler):
+        def emit(self, record):
+            assert record.getMessage().startswith("miles integration installed:")
+            assert get_active_integration("megatron") is not None
+            [published] = tmp_path.glob("*.json")
+            assert json.loads(published.read_bytes())["installed_hooks"]["attention"]
+            raise RuntimeError("installation log interrupted")
+
+    handler = FailingHandler()
+    logger.addHandler(handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            with pytest.raises(RuntimeError, match="installation log interrupted"):
+                custom_megatron_init(args)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    assert get_active_integration("megatron") is existing
+    assert ("megatron" in state._ACTIVE) is reuse
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == previous_files
+    assert canonical_checkpoint.attention.forward is previous_forward
+    assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
+    assert unregistered == ([] if reuse else registered)
+    assert len(registered) == 1
+
+    retry = custom_megatron_init(args)
+    assert get_active_integration("megatron") is retry
+    assert (retry is existing) is reuse
+    [published] = tmp_path.glob("*.json")
+    assert json.loads(published.read_bytes())["installed_hooks"]["attention"]
+
+
+def test_failed_install_preserves_same_pid_readback_from_another_host(
+    monkeypatch, request, tmp_path, canonical_checkpoint
+):
+    _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    monkeypatch.setattr(socket, "gethostname", lambda: "worker.one")
+    foreign = FrameworkOperatorIntegration(
+        framework="megatron",
+        target="training",
+        plan=_NATIVE_PLAN,
+        rl_kernel_operators={},
+        readback_dir=str(tmp_path),
+    )
+    try:
+        assert foreign._persist_readback()
+    finally:
+        foreign.release_readback()
+    [foreign_path] = tmp_path.glob("*.json")
+    foreign_bytes = foreign_path.read_bytes()
+    foreign_stat = foreign_path.stat()
+    monkeypatch.setattr(socket, "gethostname", lambda: "worker_one")
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    finish = megatron_runtime.MegatronIntegration.finish_readback_installation
+
+    def finish_then_fail(integration, *args, **kwargs):
+        finish(integration, *args, **kwargs)
+        raise RuntimeError("publish interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            megatron_runtime.MegatronIntegration, "finish_readback_installation", finish_then_fail
+        )
+        with pytest.raises(RuntimeError, match="publish interrupted"):
+            custom_megatron_init(args)
+
+    assert get_active_integration("megatron") is None
+    assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
+    assert list(tmp_path.iterdir()) == [foreign_path]
+    assert foreign_path.read_bytes() == foreign_bytes
+    assert os.path.samestat(foreign_stat, foreign_path.stat())
+
+    retry = custom_megatron_init(args)
+    assert get_active_integration("megatron") is retry
+    [local_path] = set(tmp_path.glob("*.json")) - {foreign_path}
+    local_worker = json.loads(local_path.read_bytes())["worker"]
+    foreign_worker = json.loads(foreign_path.read_bytes())["worker"]
+    assert local_worker["pid"] == foreign_worker["pid"] == os.getpid()
+    assert local_worker["node_key"] != foreign_worker["node_key"]
+    assert foreign_path.read_bytes() == foreign_bytes
+    assert os.path.samestat(foreign_stat, foreign_path.stat())
 
 
 @pytest.mark.parametrize("previous", [None, "stale"])

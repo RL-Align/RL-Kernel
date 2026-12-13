@@ -24,6 +24,7 @@ import logging
 import os
 from argparse import ArgumentParser
 from collections.abc import Iterable
+from functools import partial
 from typing import Any
 
 from rl_engine.integrations.common.state import (
@@ -127,7 +128,7 @@ def custom_megatron_init(args: Any = None) -> Any:
         integration = initialize_from_environment(
             args, plan=config.plan, readback_dir=readback_dir, transaction=tx
         )
-    _log_installation(config, readback_dir)
+        tx.after_publish = partial(_log_installation, config, readback_dir)
     return integration
 
 

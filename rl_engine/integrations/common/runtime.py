@@ -8,13 +8,17 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
+import socket
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 import torch
 
@@ -47,6 +51,47 @@ def _resolve_readback_dir(value: str | None) -> str | None:
 
 def _readback_disabled(value: str | None) -> bool:
     return value is not None and not value.strip()
+
+
+_PROCESS_IDS: dict[int, str] = {}
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_PROCESS_IDS.clear)
+
+
+def worker_node_key(node: str) -> str:
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", node)[:48]
+    return f"{safe_name}-{sha256(node.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _global_rank() -> int | None:
+    try:
+        rank = int(os.environ.get("RANK", ""))
+    except ValueError:
+        rank = -1
+    if rank >= 0:
+        return rank
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        rank = torch.distributed.get_rank()
+    return rank if rank >= 0 else None
+
+
+def _process_id(pid: int) -> str:
+    process_id = _PROCESS_IDS.get(pid)
+    if process_id is None:
+        process_id = _PROCESS_IDS.setdefault(pid, uuid4().hex)
+    return process_id
+
+
+def _worker_readback() -> dict[str, Any]:
+    pid = os.getpid()
+    node = socket.gethostname()
+    return {
+        "node": node,
+        "node_key": worker_node_key(node),
+        "pid": pid,
+        "process_id": _process_id(pid),
+        "global_rank": _global_rank(),
+    }
 
 
 class FrameworkOperatorIntegration:
@@ -251,6 +296,7 @@ class FrameworkOperatorIntegration:
             return {
                 "framework": self.framework,
                 "target": self.target,
+                "worker": _worker_readback(),
                 "plan": self.plan.to_dict(),
                 "installed_hooks": dict(self._installed_hooks),
                 "fallbacks": list(self._fallbacks),
@@ -384,10 +430,15 @@ class FrameworkOperatorIntegration:
             if not self._atexit_registered:
                 atexit.register(self._persist_readback)
                 self._atexit_registered = True
-            payload = json.dumps(self.readback(), indent=2, sort_keys=True)
+            readback = self.readback()
+            worker = readback["worker"]
+            payload = json.dumps(readback, indent=2, sort_keys=True)
             target = Path(directory).absolute()
             target.mkdir(parents=True, exist_ok=True)
-            path = target / f"{self.framework}-{self.target}-{os.getpid()}.json"
+            path = target / (
+                f"{self.framework}-{self.target}-{worker['pid']}--"
+                f"{worker['node_key']}--{worker['process_id']}.json"
+            )
             temporary: Path | None = None
             try:
                 with NamedTemporaryFile(

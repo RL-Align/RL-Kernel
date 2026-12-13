@@ -33,6 +33,7 @@ class MegatronInstallTransaction:
     integration: FrameworkOperatorIntegration | None = None
     write_initial_readback: bool = False
     undo_actions: list[Callable[[], None]] = field(default_factory=list)
+    after_publish: Callable[[], None] | None = None
     committed: bool = False
 
     def check_owner(self) -> None:
@@ -111,6 +112,8 @@ def megatron_installation(
                 integration.finish_readback_installation(
                     directory, write_initial=tx.write_initial_readback, add_undo=tx.add_undo
                 )
+            if tx.after_publish is not None:
+                tx.after_publish()
         except BaseException as error:
             tx.rollback(error)
             raise
