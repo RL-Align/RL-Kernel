@@ -918,6 +918,15 @@ void dispatch_out(bool bf16, torch::Tensor& o, F&& f) {
     f(o.data_ptr<float>());
 }
 
+// grid_dep_wait() is empty below SM90, and a PTX build for such an arch can be JIT-compiled
+// on SM90+. __CUDA_ARCH_LIST__ is ascending, so its first entry is the lowest arch built.
+#if defined(__CUDA_ARCH_LIST__)
+constexpr int kBuiltArches[] = {__CUDA_ARCH_LIST__};
+constexpr bool kEveryArchWaits = kBuiltArches[0] >= 900;
+#else
+constexpr bool kEveryArchWaits = false;
+#endif
+
 // Launch with programmatic stream serialization so the kernel starts (and prefetches) while
 // the preceding DeepGEMM kernel drains; the kernel waits with griddepcontrol.wait.
 template <typename... K, typename... A>
@@ -930,7 +939,7 @@ void launch_pdl(void (*kernel)(K...), unsigned grid, unsigned block, cudaStream_
   cfg.stream = stream;
   cudaLaunchAttribute attr[1];
   attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  attr[0].val.programmaticStreamSerializationAllowed = kEveryArchWaits;
   cfg.attrs = attr;
   cfg.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, std::forward<A>(args)...));

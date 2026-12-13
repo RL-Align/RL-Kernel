@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import runpy
 import sys
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ def _load_extension_config(
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_MOE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
+    monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
     if hip is None:
@@ -73,6 +75,34 @@ def test_cuda_build_keeps_existing_ipc_collective(monkeypatch) -> None:
     assert "-DKERNEL_ALIGN_WITH_CUDA" in extension["extra_compile_args"]["cxx"]
     assert "-DKERNEL_ALIGN_WITH_ROCM" not in extension["extra_compile_args"]["cxx"]
     assert "-lcuda" in extension["extra_link_args"]
+
+
+@pytest.mark.parametrize("arch_list", [None, "", "12.0+PTX"])
+def test_cuda_build_targets_visible_gpu_only_without_arch_list(monkeypatch, arch_list) -> None:
+    env = {} if arch_list is None else {"TORCH_CUDA_ARCH_LIST": arch_list}
+    (extension,) = _load_extension_config(monkeypatch, hip=None, env=env, capability=(9, 0))
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    # Any flag naming an arch makes BuildExtension drop TORCH_CUDA_ARCH_LIST.
+    expected = [] if arch_list else ["-gencode=arch=compute_90,code=sm_90"]
+    assert [flag for flag in nvcc if "arch" in flag] == expected
+
+
+@pytest.mark.parametrize(
+    ("arch_list", "expected"),
+    [
+        ("7.0 7.5 8.0 9.0+PTX", "8.0;9.0+PTX"),
+        ("8.6;12.0+PTX", "8.6;12.0+PTX"),
+        ("8.0; 9.0;", "8.0;9.0"),
+        ("Volta;Turing;Ampere", "Ampere"),
+        ("7.5", "7.5"),
+    ],
+)
+def test_cuda_build_skips_listed_arches_below_sm80(monkeypatch, arch_list, expected) -> None:
+    env = {"TORCH_CUDA_ARCH_LIST": arch_list}
+    _load_extension_config(monkeypatch, hip=None, env=env, capability=(9, 0))
+
+    assert os.environ["TORCH_CUDA_ARCH_LIST"] == expected
 
 
 SM90_MOE_SOURCE = "csrc/cuda/moe/sm90_fused_moe_mlp.cu"
