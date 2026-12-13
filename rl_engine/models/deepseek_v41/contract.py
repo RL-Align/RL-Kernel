@@ -51,6 +51,10 @@ ARITHMETIC = {
         "scale_fmt": "ue8m0",
         "topk": 512,
         "tie_break": "smaller_logical_id",
+        # The reference sums in BF16 and pinned vLLM on gfx942 keeps an FP8 index
+        # cache; both sides here use v41_index_mxfp4 instead.
+        "logits": "fp32; exact per-32 block dots, blocks then heads added in index order",
+        "kernel": "rl_engine.backends.rocm.attention.v41_index_mxfp4",
     },
     "mhc": {
         "hc_mult": 4,
