@@ -335,6 +335,8 @@ class MegatronAttentionOperator:
                         "actual_backend": "rlkernel.ascend.deterministic_attention",
                     },
                 )
+            if operator is None or strict_core_id is None or strict_schedule is None:
+                raise RuntimeError("strict RL-Kernel Attention backend was not resolved")
             positions, block_indices, block_starts, block_offsets = _megatron_zigzag_layout(
                 q_ready.size(2),
                 cp_rank=cp_rank,
