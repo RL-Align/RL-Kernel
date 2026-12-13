@@ -33,7 +33,7 @@ dx, dgate_up, ddown = torch.autograd.grad(y, (x, gate_up, down), torch.randn_lik
 All tensors use BF16 on one NVIDIA Hopper. Pass rank-two strided tensors.
 The GEMM wrapper makes contiguous copies where needed. Both widths must
 be positive. The target checkpoint uses `H=2048` and `I=512`. The kernel
-uses signed 32-bit element offsets and a 64-column tile. Each input and
+uses signed 32-bit element offsets and 32- or 64-column tiles. Each input and
 the packed activation must contain fewer than `2**31` elements, and neither
 `H` nor `2I` may exceed `65535 * 64`.
 
@@ -64,13 +64,23 @@ dG = dA * U * SiLU'(G)                  dU = dA * SiLU(G)
 dWgu = [dG | dU].T @ X                  dX = dG @ Wg + dU @ Wu
 ```
 
-`D` is the supplied upstream gradient. Each projection calls
-`TritonDetGemmOp.forward_fp32` with input promotion, fixed K order,
-TF32 disabled and no split-K. The custom first-order backward explicitly
-uses that same primitive. Packed CUDA SwiGLU reads and writes FP32.
+`D` is the supplied upstream gradient. Each projection launches the same
+`_det_gemm_fp32_kernel` used by `TritonDetGemmOp.forward_fp32`. Both
+operands are promoted to FP32. Each output tile processes the entire K
+dimension in fixed steps of 32, with TF32 and split-K disabled. The custom
+first-order backward uses the same primitive. Packed CUDA SwiGLU reads and writes FP32.
 The two input-gradient contributions add in FP32. Only the result and
 requested leaf gradients round to BF16. This choice preserves a unit in
 the regression with K-tile sums `256, 1, -256`.
+
+For the target widths the GEMM launcher uses 16 by 32 output tiles up
+to 256 output rows. It uses 32 by 32 tiles for the packed weight gradient
+and 64 by 64 for the other larger projections. Only the independent
+output dimensions change. Both forward weight transposes are materialized
+on each call to keep reads contiguous and reflect parameter updates.
+Weight gradients read transposed views directly. The output and weight
+gradients round in the GEMM store. The input-gradient sum writes directly
+to the BF16 destination.
 
 The independent `rl_engine.reference.moe.per_expert_mlp.per_expert_mlp_reference`
 takes FP32 or FP64 leaves. For accuracy tests, promote the same BF16
@@ -103,10 +113,40 @@ inputs. It measures single-expert calls and a five-expert loop, excluding
 packing, routing, communication and combination. The JSON includes CUDA
 event samples and incremental allocated and reserved memory peaks.
 
-### H200 baseline
+### Bitwise regression and performance
+
+The optimized operator was compared directly with `718898c4` on one H200
+in the same process, on identical BF16 tensors. The two versions matched
+on all 119,303,789 checked elements of `Y, dX, dWg, dWu, dWd` across 37
+fixtures. These included two gradient scales, 255/256/257 rows, strided
+views with masked tails and the cancellation case. All 65 focused tests
+passed, including graph replay with changed inputs and parameters. The test
+`test_bitwise_against_materialized_fp32_projections` keeps the earlier
+projection and cast sequence as a regression check.
+
+Each cell lists the original and optimized versions in that order.
+Eager measurements use five warmups and 35 timed calls. CUDA Graph
+measurements report the median of 11 groups of ten replays each,
+divided by ten. Graph capture is excluded. Memory is the incremental
+allocated peak from a separate eager forward and backward call.
+
+| Rows | Eager forward (ms) | Eager forward + backward (ms) | Graph forward + backward (ms) | Peak (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 0.498 / 0.388 | 1.672 / 1.265 | 0.273 / 0.162 | 14.01 / 6.03 |
+| 33 | 0.492 / 0.390 | 1.707 / 1.256 | 0.300 / 0.183 | 14.45 / 7.10 |
+| 128 | 0.493 / 0.386 | 1.715 / 1.263 | 0.314 / 0.208 | 15.75 / 10.25 |
+| 1024 | 0.498 / 0.433 | 1.715 / 1.286 | 0.806 / 0.737 | 44.00 / 40.00 |
+| 0, 1, 33, 0, 129 | 1.508 / 1.208 | 5.198 / 3.872 | 0.922 / 0.607 | 33.28 / 31.27 |
+
+The empty path is unchanged. The 1024-row graph forward alone took
+0.253 / 0.251 ms, so its improvement is small. These results compare two
+fixed-order implementations. Native BF16 still has lower eager latency
+for nonempty slices on this setup.
+
+### Initial H200 baseline at `718898c4`
 
 On a single H200 with PyTorch 2.14.0+cu130, CUDA 13.0 and Triton 3.8.0,
-all 53 focused tests passed. The following paired measurements use
+all 53 original focused tests passed. The following paired measurements use
 `H=2048` and `I=512`, five warmups, 25 synchronized CUDA event samples
 and a separate memory pass after warmup. Each cell lists PyTorch BF16
 first and the FP32-intermediate expert second. Times include eager launch

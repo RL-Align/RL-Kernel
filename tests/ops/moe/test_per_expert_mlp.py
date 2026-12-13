@@ -183,7 +183,7 @@ def test_accuracy_repeat_and_inference(n, scale, fp32_oracle):
 
 
 @requires_hopper
-@pytest.mark.parametrize("n", [1, 2, 31, 32, 33, 127, 128, 129, 1024])
+@pytest.mark.parametrize("n", [1, 2, 31, 32, 33, 127, 128, 129, 256, 257, 1024])
 def test_logical_rows_and_canonical_gradients(n):
     x, w, d, dy = _inputs(n)
     baseline = _run((x, w, d, dy))
@@ -325,16 +325,45 @@ def test_singleton_outer_products_and_refresh():
 
 
 @requires_hopper
-def test_no_projection_for_empty_expert(monkeypatch):
+@pytest.mark.parametrize("n", [1, 16, 33, 128, 255, 256, 257, 1024])
+def test_bitwise_against_materialized_fp32_projections(n):
+    """Pin the pre-optimization transposes, FP32 stores and final BF16 casts."""
+    from rl_engine.backends.extension import _C
     from rl_engine.backends.shared.triton.gemm import TritonDetGemmOp
+
+    x, w, d, dy = args = _inputs(n, seed=314159)
+    mm = TritonDetGemmOp().forward_fp32
+    gu = mm(x, w.T.contiguous())
+    activation = _C.swiglu_packed_forward(gu)
+    y = mm(activation, d.T.contiguous())
+    dd = mm(dy.T.contiguous(), activation)
+    dg, du = _C.swiglu_packed_backward(mm(dy, d), gu)
+    dw = mm(torch.cat((dg, du), dim=1).T.contiguous(), x)
+    gate, up = w.chunk(2)
+    dx = mm(dg, gate) + mm(du, up)
+    _bits(_run(args), tuple(t.bfloat16() for t in (y, dx, dw, dd)))
+
+
+@requires_hopper
+def test_no_projection_for_empty_expert(monkeypatch):
+    from rl_engine.backends.cuda.moe import per_expert_mlp as backend
 
     def fail(*args):
         pytest.fail("empty expert attempted GEMM")
 
-    monkeypatch.setattr(TritonDetGemmOp, "forward_fp32", fail)
+    monkeypatch.setattr(backend, "_project", fail)
     y, dx, dw, dd = _run(_inputs(0))
     assert y.shape == dx.shape == (0, H)
     assert dw.count_nonzero() == dd.count_nonzero() == 0
+
+
+@requires_hopper
+def test_missing_triton_projection(monkeypatch):
+    from rl_engine.backends.shared.triton.gemm import det_gemm
+
+    monkeypatch.delattr(det_gemm, "_det_gemm_fp32_kernel")
+    with pytest.raises(RuntimeError, match="Triton FP32 GEMM"):
+        per_expert_mlp(*_inputs(1)[:3])
 
 
 @requires_hopper
@@ -350,3 +379,23 @@ def test_registered_operator_and_amp_on_current_stream():
         _bits((op(*inputs[:3]),), expected[:1])
         _bits(_run(inputs), expected)
     torch.cuda.current_stream().wait_stream(stream)
+
+
+@requires_hopper
+def test_graph_replay_uses_current_rows_and_weights():
+    args = _inputs(33)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            _run(args)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        captured = _run(args)
+    for seed in (31, 32):
+        fresh = _inputs(33, seed=seed)
+        for dest, value in zip(args, fresh, strict=True):
+            dest.copy_(value)
+        graph.replay()
+        _bits(captured, _run(fresh))
