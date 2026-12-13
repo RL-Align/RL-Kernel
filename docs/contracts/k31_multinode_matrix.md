@@ -272,6 +272,53 @@ the same controls at the same layer, tensor and owner):
 | 2 | KDA relay dropped, CP4 round-robin over nodes | 2504 | layer 0 `kda.recurrence` | node 1, logical 1 (cp1) |
 | 2 | SP reduce-scatter row fault, SP4 round-robin over nodes | 0 | layer 1 `kda.o_proj_reduced` | node 1, SP rank 3 (physical 5) |
 
+### SM90 strict kernels (H100)
+
+`--dsa sm90_strict --experts sm90mx` replaces the portable DSA and the BF16 reference
+experts with the SM90-only kernels (they refuse every other device before any cell
+runs):
+
+* DSA: Q / KV from #956 `gated_mla_qkv_proj` with a heads-local contract (NoPE, as the
+  strict contract requires); indexer from #957, replicated; top-2048 and the #976 CP
+  merge as on the portable path; per-head FP32 masked softmax in the absorbed latent
+  space. #956's fused `o_proj` is not split consistent over TP (item 31 probe P2), so
+  the latent output is gathered over TP and every rank runs the fused op on all heads:
+  the DSA layer has no TP reduction.
+* Routed experts: item 32's MXFP8 x MXFP4 WGMMA kernel (DSv4 clamp-SwiGLU stand-in, not
+  the item 22 SiTU-GLU kernel). Each EP slice owns its backend (`preexpand=False`).
+
+The plan of this round keeps the cells of this module's chain and drops the SP cells,
+the item 35 cross-check and the SP control (item 35's chain has only the portable DSA).
+It adds `nc_dsa_oproj_bitflip`: one exponent bit of one rank's copy of the replicated
+DSA `o_proj` (layer 3). Measured at `2511ac3ea` on the same two H100 nodes, default
+routed FFN 3072. Results: `results-h100-sm90-{1,2}node.json`.
+
+| Nodes | Strict cells | Replica runs | Cells with a group across nodes (TP / CP / EP / PP) | Peak per rank | Matrix time | All bitwise |
+|---|---:|---:|---|---:|---:|---|
+| 1 | 34 | 68 | - | 22.57 GiB | 48.2 s | yes |
+| 2 | 28 | 88 | 6 / 6 / 6 / 10 | 22.57 GiB | 42.4 s | yes |
+
+Every strict cell passed its provenance checks, all 15 rejected layouts were rejected,
+and the test file passes on one H100 (69 tests, none skipped). Controls (all detected or
+rejected):
+
+| Nodes | Control | Logp tokens | First drift | Owner |
+|---|---|---:|---|---|
+| 1 | weight bit flip, TP2 x PP2 | 2018 | layer 2 `o_proj.weight_t` | node 0, logical 3 |
+| 1 | NCCL all-reduce, TP4 | 2917 | layer 0 `kda.o_proj_reduced` | node 0 |
+| 1 | PP wire corruption, PP2 | 2383 | layer 2 `attn_res.attn_mix` | node 0, logical 2 |
+| 1 | KDA relay dropped, CP2 | 2130 | layer 0 `kda.recurrence` | node 0, logical 1 |
+| 1 | layout disagreement | - | rejected before any data moved | - |
+| 1 | DSA `o_proj` exponent flip, TP2 | 37 | layer 3 `moe.routed_latent_combine` | node 0 |
+| 2 | weight bit flip, TP4 x PP2 | 1358 | layer 2 `o_proj.weight_t` | node 1, logical 7 |
+| 2 | NCCL all-reduce, TP8 across nodes | 2924 | layer 0 `kda.o_proj_reduced` | node 0 |
+| 2 | PP wire corruption, TP4 x PP2 | 2383 | layer 2 `attn_res.attn_mix` | node 1, logical 4 |
+| 2 | KDA relay dropped, CP4 round-robin over nodes | 2509 | layer 0 `kda.recurrence` | node 1, logical 1 |
+| 2 | DSA `o_proj` exponent flip, TP8 across nodes | 32 | layer 3 `moe.routed_latent_combine` | node 0 |
+
+The DSA output is replicated and recorded from TP rank 0, so the flipped rank's drift
+first shows at the next boundary that mixes ranks (the routed-expert combine of layer 3).
+
 ## Not covered
 
 * 93-layer real-checkpoint cells (item 29, unclaimed).
@@ -282,6 +329,6 @@ the same controls at the same layer, tensor and owner):
 * Query-sharded CP DSA.
 * The 4-node matrix on H100 (not run: no 4-node H100 allocation). B200 covers 1, 2 and
   4 nodes.
-* The #956/#957 strict DSA kernels and the SM90 MXFP4 experts inside this chain (the
-  matrix uses the portable DSA path and BF16 reference experts; items 31 and 32 qualify
-  those kernels on H100).
+* The SP cells with the #956/#957 strict DSA: item 35's SP chain has only the portable
+  DSA. The SM90 round covers every other cell kind on 1 and 2 H100 nodes.
+* The item 22 SiTU-GLU MXFP4 kernel (the `sm90mx` experts are its DSv4 stand-in).
