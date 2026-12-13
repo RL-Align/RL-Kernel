@@ -800,6 +800,25 @@ def _fused_tree_gemm_impl(
         65535 * _REDUCTION_BLOCK,
     )
     if m_size * n_size > max_elements:
+        if n_size > max_elements:
+            # A single row does not fit. Split columns because each output
+            # column's K-tree is independent; reuse the B chunk across rows.
+            cols_per_chunk = max(1, max_elements)
+            col_chunks = []
+            for col_start in range(0, n_size, cols_per_chunk):
+                col_stop = min(n_size, col_start + cols_per_chunk)
+                b_chunk = b[:, col_start:col_stop].contiguous()
+                row_chunks = [
+                    _fused_tree_gemm_impl(
+                        a[row : row + 1].contiguous(),
+                        b_chunk,
+                        k_plan,
+                        config,
+                    )
+                    for row in range(m_size)
+                ]
+                col_chunks.append(torch.cat(row_chunks, dim=0))
+            return torch.cat(col_chunks, dim=1)
         rows_per_chunk = max(1, max_elements // n_size)
         chunks = [
             _fused_tree_gemm_impl(

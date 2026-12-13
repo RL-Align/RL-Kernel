@@ -746,6 +746,24 @@ def test_triton_fused_wide_b_column_index_does_not_overflow_int32():
 
 
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+@pytest.mark.skipif(IS_ROCM, reason="the fused schedule is CUDA-only")
+def test_triton_fused_chunks_columns_when_n_exceeds_workspace(monkeypatch):
+    """A single row that exceeds the workspace cap must split columns."""
+
+    from rl_engine.backends.shared.triton.gemm import det_gemm_fused
+
+    monkeypatch.setattr(det_gemm_fused, "_MAX_TREE_WORKSPACE_ELEMENTS", 4096)
+    m_size, k_size, n_size = 4, 1024, 4096
+    a = _rand(m_size, k_size)
+    b = _rand(k_size, n_size)
+    assert fused_tree_gemm_eligible(a, b, use_dot=False)
+    legacy = _triton_tree_gemm(a, b, fused=False)
+    for kwargs in ({}, {"fused_dot": False}):
+        fused = _triton_tree_gemm(a, b, fused=True, **kwargs)
+        assert torch.equal(legacy, fused), f"column chunking differs for {kwargs}"
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
 def test_triton_fused_backward_eligible_case():
     """Both gradients have eight reduction leaves and can use fusion."""
 
