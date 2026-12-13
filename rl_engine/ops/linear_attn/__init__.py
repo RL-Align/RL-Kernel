@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Gated DeltaNet device operators (RFC #642 Tasks 21-23).
+"""Gated DeltaNet device operators (RFC #642 Tasks 21-23 and 25).
 
 Entry points, all taking packed variable-length sequences (``cu_seqlens`` on
 the CPU, as in the Task 20 contract) and an explicit state bank addressed by
@@ -14,6 +14,12 @@ the CPU, as in the Task 20 contract) and an explicit state bank addressed by
 * :func:`gated_delta_rule_recurrent`: the canonical fixed-order recurrence
   (Task 23), same signature and semantics as
   :func:`rl_engine.reference.linear_attn.gated_delta_rule_sequence`;
+* backward (Task 25): all three of the gate, Q/K-norm and recurrence operators
+  are differentiable. The recurrence backward replays the forward from
+  checkpoints taken every ``checkpoint_interval`` tokens and returns gradients
+  for ``mixed_qkv``, ``a``, ``b``, ``A_log``, ``dt_bias`` and the state bank
+  (initial state of every sequence, pass-through for unused slots). No atomics:
+  repeated calls give identical bits (see ``docs/operators/gdn.md``);
 * :mod:`.layout`: flat / group-major projection channel permutations (Task 21).
 
 The implementations are Triton kernels under
@@ -51,6 +57,7 @@ __all__ = [
 ]
 
 _FLOAT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+DEFAULT_CHECKPOINT_INTERVAL = 32
 
 
 def _require_cuda(*tensors: torch.Tensor) -> None:
@@ -94,15 +101,38 @@ def _check_indices(indices: torch.Tensor, sequences: int, blocks: int, device) -
         raise ValueError("indices must name unique nonnegative in-range state slots")
 
 
+def _needs_grad(*tensors: torch.Tensor) -> bool:
+    return torch.is_grad_enabled() and any(t.requires_grad for t in tensors)
+
+
 def gdn_gates(a, b, A_log, dt_bias):
-    """FP32 ``(g, beta)`` ``[T, HV]`` with the ``vllm_decode_v1`` gate formulas."""
+    """FP32 ``(g, beta)`` ``[T, HV]`` with the ``vllm_decode_v1`` gate formulas.
+
+    Differentiable in ``a``, ``b``, ``A_log`` and ``dt_bias`` (Task 25); the
+    parameter gradients are sums over tokens in a fixed order.
+    """
+    if _needs_grad(a, b, A_log, dt_bias):
+        from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule_backward import (
+            GDNGatesFunction,
+        )
+
+        return GDNGatesFunction.apply(a, b, A_log, dt_bias)
     from rl_engine.backends.shared.triton.linear_attn.gdn_gates import gdn_gates as _gates
 
     return _gates(a, b, A_log, dt_bias)
 
 
 def gdn_qk_l2norm(x):
-    """FP32 ``x / sqrt(sum(x*x) + 1e-6)`` over the last axis (the in-kernel Q/K norm)."""
+    """FP32 ``x / sqrt(sum(x*x) + 1e-6)`` over the last axis (the in-kernel Q/K norm).
+
+    Differentiable in ``x``; the gradient is returned in ``x``'s dtype.
+    """
+    if _needs_grad(x):
+        from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule_backward import (
+            GDNL2NormFunction,
+        )
+
+        return GDNL2NormFunction.apply(x)
     from rl_engine.backends.shared.triton.linear_attn.gdn_gates import gdn_qk_l2norm as _norm
 
     return _norm(x)
@@ -119,12 +149,24 @@ def gated_delta_rule_recurrent(
     cu_seqlens: torch.Tensor,
     *,
     contract: GDNContract,
+    checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed ``[T, HV, V]`` output and a new ``[blocks, HV, V, K]`` state bank.
 
     Arguments follow :class:`GDNContract.validate`, except that ``A_log`` and
     ``dt_bias`` may also be BF16 (the Qwen3.6 checkpoint dtype); they are
-    widened to FP32 exactly before use. Forward only (Task 25 owns backward).
+    widened to FP32 exactly before use.
+
+    Differentiable in ``mixed_qkv``, ``a``, ``b``, ``A_log``, ``dt_bias`` and
+    ``state`` (Task 25). The forward kernel is the same with or without a
+    gradient. The backward saves the state entering every
+    ``checkpoint_interval``-th token of each sequence (FP32) and replays from
+    those anchors: at the Qwen3.6 geometry the gradients do not depend on the
+    interval (bitwise) and memory scales as ``1 / interval``.
+    Both returned tensors may feed a loss: the gradient of the returned state
+    bank becomes the final-state gradient of every sequence in ``indices`` and
+    passes through unchanged for other slots. A BF16 state rounds every token in
+    the forward and is differentiated straight through.
     """
     if not isinstance(contract, GDNContract):
         raise ValueError("contract must be a GDNContract")
@@ -136,10 +178,10 @@ def gated_delta_rule_recurrent(
         params.append(param.float())
     A_log32, dt_bias32 = params
     boundaries = contract.validate(mixed_qkv, a, b, A_log32, dt_bias32, state, indices, cu_seqlens)
-    if any(t.requires_grad for t in (mixed_qkv, a, b, A_log, dt_bias, state)) and (
-        torch.is_grad_enabled()
-    ):
-        raise NotImplementedError("gated_delta_rule_recurrent is forward only (RFC #642 Task 25)")
+    if isinstance(checkpoint_interval, bool) or not isinstance(checkpoint_interval, int):
+        raise ValueError("checkpoint_interval must be a positive integer")
+    if checkpoint_interval < 1:
+        raise ValueError("checkpoint_interval must be a positive integer")
     from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule import (
         launch_gated_delta_rule_recurrent,
     )
@@ -147,18 +189,34 @@ def gated_delta_rule_recurrent(
     def last_dim_contiguous(t):
         return t if t.numel() == 0 or t.stride(-1) == 1 else t.contiguous()
 
-    return launch_gated_delta_rule_recurrent(
+    args = (
         last_dim_contiguous(mixed_qkv),
         last_dim_contiguous(a),
         last_dim_contiguous(b),
         A_log32.contiguous(),
         dt_bias32.contiguous(),
-        state,
+        state.contiguous(),
         indices,
         torch.tensor(boundaries, dtype=torch.int64).to(mixed_qkv.device),
-        num_k_heads=contract.num_k_heads,
-        scale=contract.scale,
-        use_qk_l2norm=contract.use_qk_l2norm,
+    )
+    if not _needs_grad(mixed_qkv, a, b, A_log, dt_bias, state):
+        return launch_gated_delta_rule_recurrent(
+            *args,
+            num_k_heads=contract.num_k_heads,
+            scale=contract.scale,
+            use_qk_l2norm=contract.use_qk_l2norm,
+        )
+    from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule_backward import (
+        GatedDeltaRuleFunction,
+    )
+
+    return GatedDeltaRuleFunction.apply(
+        *args,
+        boundaries,
+        contract.num_k_heads,
+        contract.scale,
+        contract.use_qk_l2norm,
+        checkpoint_interval,
     )
 
 

@@ -33,8 +33,9 @@ FP contraction (FMA) is kept, as in that kernel. The reduction tree of
 ``tl.sum`` is fixed by these constexprs for one Triton/driver build; changing
 the tile shape, warp count or compiler is a new qualification.
 
-This is a forward operator. Gradients and the efficient chunked prefill are
-RFC #642 Tasks 25 and 24; both must be compared against this recurrence.
+This is the forward operator. Its gradients (RFC #642 Task 25) are in
+``gated_delta_rule_backward.py``, which leaves this kernel untouched; the efficient
+chunked prefill (Task 24) must be compared against this recurrence.
 """
 
 from __future__ import annotations

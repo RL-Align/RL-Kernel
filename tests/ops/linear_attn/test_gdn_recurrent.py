@@ -260,6 +260,7 @@ def test_rejects_bad_inputs_and_autograd():
         _run(contract, bad)
     with pytest.raises(ValueError):
         _run(contract, [t.cpu() for t in args])
+    # Gradients are supported since Task 25 (tests/ops/linear_attn/test_gdn_backward.py).
     leaf = args[0].clone().requires_grad_(True)
-    with pytest.raises(NotImplementedError):
-        gated_delta_rule_recurrent(leaf, *args[1:], contract=contract)
+    out, _ = gated_delta_rule_recurrent(leaf, *args[1:], contract=contract)
+    assert out.requires_grad
