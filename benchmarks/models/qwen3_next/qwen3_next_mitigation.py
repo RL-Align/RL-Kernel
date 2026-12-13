@@ -622,9 +622,10 @@ class Trainer:
             # accepts FP32 or BF16 only. With it the FP16 arm differs from s0 in dtype only.
             policy["accumulate_allreduce_grads_in_fp32"] = True
         install_chunked_grad_clipping()
+        self.forward_only = self.options["forward_only"]
         self.args, self.model, self.optimizer, self.scheduler = create_actor(
             self.options["checkpoint"],
-            training=True,
+            training=not self.forward_only,
             ep=layout["ep"],
             providers=self.strict,
             seq_length=cases.MAX_MODEL_LEN,
@@ -638,12 +639,13 @@ class Trainer:
         self.tp_rank = mpu.get_tensor_model_parallel_rank()
         if self.dp_size != layout["dp"]:
             raise RuntimeError(f"Expected data parallel {layout['dp']}, got {self.dp_size}")
-        for chunk in self.model:
-            chunk.train()
-            config = get_model_config(chunk)
-            config.grad_scale_func = self.optimizer.scale_loss
-            config.finalize_model_grads_func = finalize_model_grads
-            config.timers = None
+        if not self.forward_only:
+            for chunk in self.model:
+                chunk.train()
+                config = get_model_config(chunk)
+                config.grad_scale_func = self.optimizer.scale_loss
+                config.finalize_model_grads_func = finalize_model_grads
+                config.timers = None
         if self.arm["r3"]:
             install_vime_routing_replay(self.model)
         if self.strict:
@@ -653,6 +655,18 @@ class Trainer:
 
             install_vime_gdn_weight_hooks()
         self.device = torch.cuda.current_device()
+        cap = os.environ.get("MITIGATION_MEMORY_CAP_GIB")
+        if cap:  # fit check: make a B200 trainer GPU as small as an H100
+            total = torch.cuda.get_device_properties(self.device).total_memory
+            torch.cuda.set_per_process_memory_fraction(float(cap) * (1 << 30) / total)
+
+    def connect_client(self):
+        """The rollout socket alone: forward-only runs never send weights."""
+        self.client = None
+        if self.rank == 0:
+            self.client = RolloutClient(
+                self.options["socket"], bytes.fromhex(self.options["authkey"]), 3600
+            )
 
     def connect(self):
         from vllm.distributed.weight_transfer.nccl_engine import (
@@ -810,7 +824,7 @@ class Trainer:
         if self.arm["r3"]:
             from vime.utils.routing_replay import RoutingReplay
 
-            if step % cases.DIAGNOSTIC_EVERY == 0:
+            if self.forward_only or step % cases.DIAGNOSTIC_EVERY == 0:
                 no_replay, parts = routing_diagnostic(
                     self.args, self.model, iterator, micro, data, data["total_lengths"]
                 )
@@ -827,6 +841,15 @@ class Trainer:
         release_cached_memory()
         data["log_probs"] = scored["log_probs"]
         trainer_lp = self._gather_logprobs(scored["log_probs"], data)
+        if self.forward_only:
+            # The weights never change, so every step scores the base checkpoint again on a
+            # new rollout: no advantages, backward, optimizer step or weight sync.
+            record_extra["memory_gib"] = merge_memory(_gather_on_zero(memory))
+            if self.rank != 0:
+                return None
+            return self._record(
+                step, questions, payload, trainer_lp, [], None, timings, record_extra
+            )
         compute_advantages_and_returns(self.args, data)
 
         if self.arm["r3"]:
@@ -926,7 +949,9 @@ class Trainer:
             "truncated_fraction": sum(r["finish_reason"] != "stop" for r in payload["results"])
             / count,
             "grad_norm": norm,
-            "update_skipped": norm is None or not math.isfinite(norm),
+            "update_skipped": (
+                None if self.forward_only else norm is None or not math.isfinite(norm)
+            ),
             "vime_loss": loss,
             "gap": gap,
             "timings": timings,
@@ -961,7 +986,10 @@ class Trainer:
         import torch.distributed as dist
 
         self.build()
-        self.connect()
+        if self.forward_only:
+            self.connect_client()
+        else:
+            self.connect()
         state = [None]
         if self.rank == 0:
             from transformers import AutoTokenizer
@@ -974,15 +1002,17 @@ class Trainer:
             }
             schedule = cases.step_schedule(pool, self.options["steps"], seed=self.options["seed"])
             state = [schedule]
-        identity = self.sync_identity()
-        if self.rank == 0:
-            (self.out / "sync-identity.json").write_text(json.dumps(identity, indent=2))
-            # FP16: the engine keeps some parameters (e.g. GDN A_log) in FP32 cast from the
-            # BF16 checkpoint, while the FP16 actor sends them rounded to FP16; recorded only.
-            if not identity["identical"] and self.arm["dtype"] != "float16":
-                raise RuntimeError(
-                    f"Weight sync changed engine parameters: {identity['changed'][:5]}"
-                )
+        if not self.forward_only:
+            identity = self.sync_identity()
+            if self.rank == 0:
+                (self.out / "sync-identity.json").write_text(json.dumps(identity, indent=2))
+                # FP16: the engine keeps some parameters (e.g. GDN A_log) in FP32 cast from the
+                # BF16 checkpoint, while the FP16 actor sends them rounded to FP16; recorded
+                # only.
+                if not identity["identical"] and self.arm["dtype"] != "float16":
+                    raise RuntimeError(
+                        f"Weight sync changed engine parameters: {identity['changed'][:5]}"
+                    )
         dist.broadcast_object_list(state, src=0)
         schedule = state[0]
         for step, questions in enumerate(schedule):
@@ -1029,6 +1059,7 @@ def trainer_main(args):
         "authkey": os.environ.pop("MITIGATION_AUTHKEY"),
         "nccl_port": args.nccl_port,
         "require_zero_gap": args.require_zero_gap,
+        "forward_only": args.forward_only,
     }
     mp.spawn(trainer_rank, args=(options, str(staging)), nprocs=4, join=True)
     return 0
@@ -1242,6 +1273,7 @@ def orchestrate(args):
                 "--nccl-port",
                 str(port),
                 *(["--require-zero-gap"] if args.require_zero_gap else []),
+                *(["--forward-only"] if args.forward_only else []),
             ],
             cwd=manifest["source"],
             env=trainer_env,
@@ -1300,7 +1332,8 @@ def orchestrate(args):
             "samples_per_prompt": cases.SAMPLES_PER_PROMPT,
             "max_response_tokens": cases.MAX_RESPONSE_TOKENS,
             "temperature": 1.0,
-            "optimizer_steps_per_rollout": 1,
+            "optimizer_steps_per_rollout": 0 if args.forward_only else 1,
+            "forward_only": args.forward_only,
             "pool_sha256": hashlib.sha256(Path(args.pool).read_bytes()).hexdigest(),
             "qa_sha256": hashlib.sha256(Path(args.qa).read_bytes()).hexdigest(),
         },
@@ -1335,6 +1368,12 @@ def parse_args(argv=None):
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--require-zero-gap", action="store_true")
+    parser.add_argument(
+        "--forward-only",
+        action="store_true",
+        help="score the base checkpoint only (rollout + old logprob): no optimizer, backward "
+        "or weight sync, so a trainer GPU holds weights alone and fits 80 GB",
+    )
     parser.add_argument("--socket")
     parser.add_argument("--nccl-port", type=int)
     args = parser.parse_args(argv)

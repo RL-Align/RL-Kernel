@@ -402,3 +402,60 @@ def test_grad_clipping_is_chunked_below_the_tensor_table(monkeypatch):
 def test_every_trainer_loads_kernels_from_memory():
     source = Path(mitigation.__file__).read_text()
     assert 'trainer_env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] = "0"' in source
+
+
+# --------------------------------------------------------------------------- forward-only
+
+
+def test_forward_only_flag_defaults_off_and_reaches_the_trainer():
+    flags = ["run", "--run", "r", "--out", "o", "--qa", "q", "--pool", "p"]
+    assert mitigation.parse_args(flags).forward_only is False
+    assert mitigation.parse_args([*flags, "--forward-only"]).forward_only is True
+    source = Path(mitigation.__file__).read_text()
+    assert '*(["--forward-only"] if args.forward_only else [])' in source
+    assert '"forward_only": args.forward_only' in source
+
+
+def test_forward_only_step_stops_before_the_update():
+    """The branch sits between the old-logprob pass and everything that needs gradients."""
+    source = Path(mitigation.__file__).read_text()
+    step = source[source.index("    def step(self") : source.index("    def _gather_logprobs")]
+    branch = step.index("if self.forward_only:")
+    assert step.index("forward_only(get_log_probs_and_entropy") < branch
+    for later in ("compute_advantages_and_returns(self.args", "train_one_step(", "self.sync()"):
+        assert branch < step.index(later), later
+    # No optimizer, no DDP wrapper, no weight-transfer engine in a forward-only run.
+    assert "training=not self.forward_only" in source
+    run = source[source.index("    def run(self") :]
+    assert (
+        "self.connect_client()" in run and "if not self.forward_only:\n            identity" in run
+    )
+
+
+def test_forward_only_records_have_no_update_and_still_summarize(tmp_path):
+    trainer = object.__new__(mitigation.Trainer)
+    trainer.strict, trainer.forward_only, trainer.out = False, True, tmp_path
+    (tmp_path / "steps").mkdir()
+    (tmp_path / "tokens").mkdir()
+    payload = {
+        "requests": [{}, {}],
+        "results": [
+            {"tokens": [1, 2], "finish_reason": "stop", "vllm_logprobs": [-1.0, -2.0]},
+            {"tokens": [3], "finish_reason": "stop", "vllm_logprobs": [-0.5]},
+        ],
+        "raw_rewards": [1.0, 0.0],
+    }
+    trainer_lp = {0: [-1.0, -2.0], 1: [-0.25]}
+    record = trainer._record(
+        0, [3], payload, trainer_lp, [], None, {"rollout_s": 1.0}, {"memory_gib": {}}
+    )
+    assert record["grad_norm"] is None and record["update_skipped"] is None
+    assert record["gap"]["bitwise_equal_fraction"] == pytest.approx(2 / 3)
+    summary = cases.stability_summary([record])
+    assert summary["skipped_update_steps"] == [] and summary["non_finite_grad_steps"] == []
+
+
+def test_memory_cap_makes_a_big_gpu_as_small_as_an_h100():
+    source = Path(mitigation.__file__).read_text()
+    assert 'os.environ.get("MITIGATION_MEMORY_CAP_GIB")' in source
+    assert "set_per_process_memory_fraction" in source
