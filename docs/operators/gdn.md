@@ -1,7 +1,7 @@
 # Gated DeltaNet device operators
 
 CUDA/Triton operators for the Gated DeltaNet (GDN) layers of hybrid models,
-written for [RFC #642][rfc] Tasks 21-23 (Qwen3.6-35B-A3B). They execute the
+written for [RFC #642][rfc] Tasks 21-23 and 25 (Qwen3.6-35B-A3B). They execute the
 contract and reference of Task 20 ([GDN contract](../contracts/gdn.md)) on the
 GPU. Entry points live in `rl_engine.ops.linear_attn`; kernels live in
 `rl_engine/backends/shared/triton/linear_attn/`.
@@ -10,8 +10,8 @@ GPU. Entry points live in `rl_engine.ops.linear_attn`; kernels live in
 | --- | --- | --- |
 | `GDNProjectionGeometry`, `reorder_qkv_channels`, `flat_qkv_tp_index`, `split_group_major_qkvz` | 21 | q/k/v projection and conv channel layouts |
 | `causal_conv1d_sequence` | 21 | width-W depthwise causal conv with boundary state; forward and backward |
-| `gdn_gates`, `gdn_qk_l2norm` | 22 | decay/beta gates and Q/K L2 norm (`vllm_decode_v1` formulas) |
-| `gated_delta_rule_recurrent` | 23 | canonical fixed-order recurrence; same signature as `gated_delta_rule_sequence` |
+| `gdn_gates`, `gdn_qk_l2norm` | 22, 25 | decay/beta gates and Q/K L2 norm (`vllm_decode_v1` formulas); differentiable |
+| `gated_delta_rule_recurrent` | 23, 25 | canonical fixed-order recurrence; same signature as `gated_delta_rule_sequence`; differentiable including state gradients |
 
 All entry points take packed variable-length sequences: `cu_seqlens` is a CPU
 int vector, as in the Task 20 contract. Each sequence names its own state slot
@@ -119,8 +119,84 @@ does not depend on batch composition, the other sequences' lengths, the state
 slot, chunk boundaries, or whether the sequence arrives as prefill or one
 token at a time. The tests assert each of these bitwise.
 
-The operator is forward only. Backward (Task 25) and chunked prefill (Task 24)
-must be qualified against it.
+Backward (Task 25, below) is the vector-Jacobian product of this recurrence.
+Chunked prefill (Task 24) must be qualified against it.
+
+## Backward and state gradients (Task 25)
+
+`gated_delta_rule_recurrent`, `gdn_gates` and `gdn_qk_l2norm` are
+differentiable through ordinary autograd. The recurrence returns gradients for
+`mixed_qkv`, `a`, `b`, `A_log`, `dt_bias` and the state bank. Convolution
+backward (Task 21) is unchanged, so conv -> q|k|v -> gated recurrence trains as
+one chain. Kernels: `backends/shared/triton/linear_attn/gated_delta_rule_backward.py`.
+
+- **State gradients:** the gradient of the returned bank is the final-state
+  gradient of every sequence in `indices` and passes through unchanged for the
+  other slots. The gradient of the input bank holds each sequence's initial-state
+  gradient at its slot and the pass-through elsewhere, so a zero-length sequence
+  and an unused slot return the incoming gradient bit for bit. Chained calls
+  (decode steps, temporal chunks, CP segments) therefore differentiate through
+  the handoff like one long call.
+- **Checkpoint replay:** the forward is the unmodified canonical kernel, so a
+  training forward and an inference forward are the same compiled code (the
+  outputs are bit-identical). The backward starts with one state-only pass that
+  saves the FP32 state entering every `checkpoint_interval`-th token of each
+  sequence (default 32), then replays one chunk at a time from those anchors
+  with the forward's expression sequence and launch configuration (one warp,
+  32-row V tiles) and reverses through it with the state gradient in registers.
+  At the Qwen3.6 geometry (K = V = 128) the saved and replayed states are
+  bit-identical to the forward's, so the gradients do not depend on the
+  interval (asserted bitwise for 1 to 1000) or on where a call is split. For
+  other widths (tested: K = 48, V = 40) the compiler may choose another
+  reduction layout for these kernels, which moves a state by about one ulp
+  (about 1e-9 absolute in the tests); those geometries agree to FP32
+  round-off, not bit for bit. Nothing but the inputs is held between forward
+  and backward; checkpoint memory scales as `1/interval`.
+- **Rounding:** a BF16 state bank rounds after every token in the forward; the
+  backward treats that rounding (and the output cast) as the identity.
+- **No atomics:** every output element has one writer. Sums over V tiles and
+  over the `HV/H` value heads that share a key head (dQ, dK, dg, dbeta) are
+  fixed-order loops in a second kernel; the L2-norm backward runs after that
+  sum. `dA_log` and `dt_bias` are sums over all tokens of the call, taken by
+  one program per head in token order.
+- **What is independent of packing:** at the Qwen3.6 geometry the input and
+  state gradients of a sequence are bitwise the same alone, packed with others,
+  and across split calls with state handoff. `dA_log`/`dt_bias` sum over the
+  whole call, so splitting a call re-associates them (equal to FP32 round-off,
+  not bit for bit).
+- **Cost:** during the backward, about `2 * (V/32) * T * HV * K * 4` bytes of
+  Q/K partials, plus the checkpoints and a strip of `min(checkpoint_interval,
+  longest sequence)` states per program; the extra state-only pass costs about
+  one forward. It is a correctness baseline: the backward walks every token of
+  a sequence serially, like the forward.
+
+Reference: a per-token FP64 PyTorch recurrence differentiated by autograd
+(`rl_engine/reference/linear_attn/fp64_autograd.py`, no shared code with the
+kernels), and the Task 20 CPU reference's autograd.
+
+Results (B200, development; `benchmarks/operators/linear_attn/gdn_backward_check.py`,
+torch 2.13, Triton 3.7.1; Hopper results reported separately):
+
+- **Accuracy vs FP64 autograd** (Qwen3.6 geometry, 232 tokens in 4 sequences,
+  FP32): relative error (max abs error / max abs value) of `dmixed_qkv`, `da`,
+  `db`, `dA_log`, `ddt_bias` and `dstate` is at most 2.7e-7. BF16 inputs and
+  parameters: at most 3e-3 (output rounding). The unit tests also cover K = 48,
+  V = 40, Q/K norm on and off, saturated gates and BF16 state banks.
+- **Real weights** (Qwen3.6-35B-A3B layers 0 and 1, FP32 chain in_proj -> conv
+  -> gates -> recurrence, 128 tokens in 3 sequences, both state banks):
+  gradients of the hidden states, `in_proj_{qkv,a,b}`, conv weight, `A_log`,
+  `dt_bias` and both initial states agree with FP64 to at most 1.8e-6.
+- **Bitwise** (Qwen3.6 geometry): 5 repeated runs; checkpoint interval 1, 7, 32,
+  64 and 4096; a sequence packed with others versus alone; a 232-token sequence
+  split in three calls versus one (input and state gradients; `dA_log` and
+  `dt_bias` differ by at most 9e-8 relative because their token sum is
+  re-associated).
+- **Cost:** 2048 tokens in one sequence: forward 4.6 ms, forward + backward
+  28 ms, 0.8 GiB peak; 16384 tokens: 36 ms and 224 ms, 5.4 GiB (interval 32).
+
+Not covered by Task 25's operator row: the gated RMSNorm and projection GEMM
+backward (Task 10 / the GEMM tasks), a chunked-scan backward matched to Task
+24's forward, and context-parallel state transfer (Task 41).
 
 ## Results (B200, development; Hopper results reported separately)
 
@@ -195,6 +271,8 @@ by the benchmark's `--plot` option.
 OMP_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 python -m pytest tests/ops/linear_attn tests/reference/linear_attn -q -rs
 python benchmarks/operators/linear_attn/gdn_prior_art.py --out gdn_prior_art.json
+python benchmarks/operators/linear_attn/gdn_backward_check.py --out gdn_backward.json \
+  [--weights <checkpoint dir> --layers 0 1] [--long]
 ```
 
 CUDA tests skip without a GPU. The vLLM agreement test skips without vLLM
