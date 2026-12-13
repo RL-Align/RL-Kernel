@@ -67,6 +67,10 @@ from benchmarks.models.qwen3_next.stock_gap_cases import (  # noqa: E402
 )
 
 TRAIN_GPUS, ROLLOUT_GPUS = "0,1,2,3", "4,5,6,7"
+# A forward-only run keeps the engine and the trainer apart in time, not on different GPUs:
+# the weights never change, so every rollout can be recorded first and scored afterwards. One
+# 4-GPU node (an H100 node has no more) holds either of them, never both.
+FORWARD_ONLY_GPUS = "0,1,2,3"
 # The engine starts in about 7 minutes; a worker that dies while compiling leaves the
 # engine core waiting forever, so the run gives up on an engine that is not up by then.
 ENGINE_STARTUP_LIMIT_S = 1800
@@ -247,6 +251,82 @@ def rollout_main(args):
                     raise
     engine.llm_engine.engine_core.shutdown()
     return 0
+
+
+def rollout_requests(prompts, seed, step, questions):
+    """The step's rollout requests: every question sampled ``SAMPLES_PER_PROMPT`` times."""
+    return [
+        {
+            "prompt": prompts[index],
+            "seed": cases.sample_seed(seed, step, slot, sample),
+            "question": index,
+        }
+        for slot, index in enumerate(questions)
+        for sample in range(cases.SAMPLES_PER_PROMPT)
+    ]
+
+
+def generate_payload(requests):
+    return {
+        "requests": [{"prompt": r["prompt"], "seed": r["seed"]} for r in requests],
+        "max_tokens": cases.MAX_RESPONSE_TOKENS,
+    }
+
+
+def generate_key(payload):
+    """Names a recorded reply by the request it answers (prompts, seeds, token limit)."""
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def prepare_prompts(checkpoint, qa_path, pool_path, steps, seed):
+    """Tokenizer, answers, chat prompt ids of the pool and the step schedule."""
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    qa = cases.qa_records(Path(qa_path).read_text().splitlines())
+    pool = json.loads(Path(pool_path).read_text())["pool"]
+    prompts = {index: chat_prompt_ids(tokenizer, qa[index]["question"]) for index in pool}
+    return tokenizer, qa, prompts, cases.step_schedule(pool, steps, seed=seed)
+
+
+def record_replies(client, prompts, seed, schedule, directory):
+    """Ask the engine for every step's rollout and keep each reply on disk.
+
+    The weights of a forward-only run never change, so the replies do not depend on what the
+    trainer does with them: ``ReplayClient`` serves them back to a trainer that runs later,
+    when the engine has released the GPUs.
+    """
+    import pickle
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    for step, questions in enumerate(schedule):
+        payload = generate_payload(rollout_requests(prompts, seed, step, questions))
+        reply = client.call("generate", payload)
+        path = directory / f"{generate_key(payload)}.pkl"
+        if path.exists():
+            raise RuntimeError(f"Reply {path.name} already recorded")
+        path.write_bytes(pickle.dumps(reply))
+        print(f"recorded step {step}: {reply['seconds']:.1f}s", flush=True)
+
+
+class ReplayClient:
+    """Serves recorded rollout replies; stands in for ``RolloutClient`` on the trainer."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+
+    def call(self, command, payload=None):
+        import pickle
+
+        if command == "shutdown":
+            return None
+        if command != "generate":
+            raise RuntimeError(f"A replayed rollout cannot answer {command!r}")
+        path = self.directory / f"{generate_key(payload)}.pkl"
+        if not path.exists():
+            raise RuntimeError("No recorded reply for this request: the schedule differs")
+        return pickle.loads(path.read_bytes())
 
 
 class RolloutClient:
@@ -661,12 +741,18 @@ class Trainer:
             torch.cuda.set_per_process_memory_fraction(float(cap) * (1 << 30) / total)
 
     def connect_client(self):
-        """The rollout socket alone: forward-only runs never send weights."""
+        """The rollout side alone: forward-only runs never send weights.
+
+        With recorded replies there is no engine to talk to.
+        """
         self.client = None
         if self.rank == 0:
-            self.client = RolloutClient(
-                self.options["socket"], bytes.fromhex(self.options["authkey"]), 3600
-            )
+            if self.options["replays"]:
+                self.client = ReplayClient(self.options["replays"])
+            else:
+                self.client = RolloutClient(
+                    self.options["socket"], bytes.fromhex(self.options["authkey"]), 3600
+                )
 
     def connect(self):
         from vllm.distributed.weight_transfer.nccl_engine import (
@@ -728,23 +814,8 @@ class Trainer:
 
     # ---- one step
     def rollout(self, step, questions):
-        requests = []
-        for slot, index in enumerate(questions):
-            for sample in range(cases.SAMPLES_PER_PROMPT):
-                requests.append(
-                    {
-                        "prompt": self.prompts[index],
-                        "seed": cases.sample_seed(self.options["seed"], step, slot, sample),
-                        "question": index,
-                    }
-                )
-        reply = self.client.call(
-            "generate",
-            {
-                "requests": [{"prompt": r["prompt"], "seed": r["seed"]} for r in requests],
-                "max_tokens": cases.MAX_RESPONSE_TOKENS,
-            },
-        )
+        requests = rollout_requests(self.prompts, self.options["seed"], step, questions)
+        reply = self.client.call("generate", generate_payload(requests))
         raw = []
         for request, result in zip(requests, reply["results"], strict=True):
             text = self.tokenizer.decode(result["tokens"], skip_special_tokens=True)
@@ -992,15 +1063,13 @@ class Trainer:
             self.connect()
         state = [None]
         if self.rank == 0:
-            from transformers import AutoTokenizer
-
-            self.tokenizer = AutoTokenizer.from_pretrained(self.options["checkpoint"])
-            self.qa = cases.qa_records(Path(self.options["qa"]).read_text().splitlines())
-            pool = json.loads(Path(self.options["pool"]).read_text())["pool"]
-            self.prompts = {
-                index: chat_prompt_ids(self.tokenizer, self.qa[index]["question"]) for index in pool
-            }
-            schedule = cases.step_schedule(pool, self.options["steps"], seed=self.options["seed"])
+            self.tokenizer, self.qa, self.prompts, schedule = prepare_prompts(
+                self.options["checkpoint"],
+                self.options["qa"],
+                self.options["pool"],
+                self.options["steps"],
+                self.options["seed"],
+            )
             state = [schedule]
         if not self.forward_only:
             identity = self.sync_identity()
@@ -1060,6 +1129,7 @@ def trainer_main(args):
         "nccl_port": args.nccl_port,
         "require_zero_gap": args.require_zero_gap,
         "forward_only": args.forward_only,
+        "replays": str(Path(args.replays).resolve()) if args.replays else None,
     }
     mp.spawn(trainer_rank, args=(options, str(staging)), nprocs=4, join=True)
     return 0
@@ -1146,7 +1216,7 @@ def _environment(base, arm, gpus):
     return env
 
 
-def rollout_environment(base, arm):
+def rollout_environment(base, arm, gpus=ROLLOUT_GPUS):
     """The rollout engine's environment.
 
     With AOT compile on, vLLM points every tensor-parallel rank of a node at one shared
@@ -1162,7 +1232,7 @@ def rollout_environment(base, arm):
     The strict engine keeps its certified environment: batch-invariant mode already turns
     AOT compile off in its workers, and its gates passed.
     """
-    env = _environment(base, arm, ROLLOUT_GPUS)
+    env = _environment(base, arm, gpus)
     if arm["path"] != "strict":
         env["VLLM_USE_AOT_COMPILE"] = "0"
         env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] = "0"
@@ -1207,6 +1277,60 @@ def engine_nccl_settings():
     with mock.patch.dict(os.environ, {}, clear=True):
         override_envs_for_invariance()
         return {name: value for name, value in os.environ.items() if name.startswith("NCCL_")}
+
+
+def write_report(args, out, sock, arm, manifest, identity, code, started):
+    """report.json from the step records; the exit status of the run."""
+    steps = [json.loads(path.read_text()) for path in sorted((out / "steps").glob("step-*.json"))]
+    report = {
+        "schema_version": 1,
+        "scope": "qwen3_next_mitigation",
+        "arm": args.arm,
+        "arm_settings": {**arm, "policy": cases.arm_policy(args.arm)},
+        "seed": args.seed,
+        "steps_requested": args.steps,
+        "steps_completed": len(steps),
+        "trainer_exit": code,
+        "wall_s": time.time() - started,
+        "rl_kernel_commit": manifest["source_commit"],
+        "source_tree": manifest["source_tree"],
+        "l2_run_id": manifest["run_id"],
+        "identity_sha256": hashlib.sha256(
+            json.dumps(identity, sort_keys=True).encode()
+        ).hexdigest(),
+        "layout": {
+            "trainer": (
+                actor_layout(1, STRICT_ARM) if arm["path"] == "strict" else STOCK_VIME_LAYOUT
+            ),
+            "trainer_gpus": FORWARD_ONLY_GPUS if args.forward_only else TRAIN_GPUS,
+            "rollout_gpus": FORWARD_ONLY_GPUS if args.forward_only else ROLLOUT_GPUS,
+            "engine_and_trainer": "one after the other" if args.forward_only else "side by side",
+            "rollout_tp": 4,
+        },
+        "protocol": {
+            "prompts_per_step": cases.PROMPTS_PER_STEP,
+            "samples_per_prompt": cases.SAMPLES_PER_PROMPT,
+            "max_response_tokens": cases.MAX_RESPONSE_TOKENS,
+            "temperature": 1.0,
+            "optimizer_steps_per_rollout": 0 if args.forward_only else 1,
+            "forward_only": args.forward_only,
+            "pool_sha256": hashlib.sha256(Path(args.pool).read_bytes()).hexdigest(),
+            "qa_sha256": hashlib.sha256(Path(args.qa).read_bytes()).hexdigest(),
+        },
+        "sync_identity": (
+            json.loads((out / "sync-identity.json").read_text())
+            if (out / "sync-identity.json").exists()
+            else None
+        ),
+        "stability": cases.stability_summary(steps) if steps else None,
+        "steps": steps,
+    }
+    ready = Path(sock + ".ready")
+    if ready.exists():
+        report["rollout_engine"] = json.loads(ready.read_text())
+        ready.unlink()
+    (out / "report.json").write_text(json.dumps(report, indent=2))
+    return 0 if code == 0 and len(steps) == args.steps else 1
 
 
 def orchestrate(args):
@@ -1273,7 +1397,6 @@ def orchestrate(args):
                 "--nccl-port",
                 str(port),
                 *(["--require-zero-gap"] if args.require_zero_gap else []),
-                *(["--forward-only"] if args.forward_only else []),
             ],
             cwd=manifest["source"],
             env=trainer_env,
@@ -1302,55 +1425,149 @@ def orchestrate(args):
         finally:
             for process in (trainer, rollout):
                 stop_process_group(process)
-    steps = [json.loads(path.read_text()) for path in sorted((out / "steps").glob("step-*.json"))]
-    report = {
-        "schema_version": 1,
-        "scope": "qwen3_next_mitigation",
-        "arm": args.arm,
-        "arm_settings": {**arm, "policy": cases.arm_policy(args.arm)},
-        "seed": args.seed,
-        "steps_requested": args.steps,
-        "steps_completed": len(steps),
-        "trainer_exit": code,
-        "wall_s": time.time() - started,
-        "rl_kernel_commit": manifest["source_commit"],
-        "source_tree": manifest["source_tree"],
-        "l2_run_id": manifest["run_id"],
-        "identity_sha256": hashlib.sha256(
-            json.dumps(identity, sort_keys=True).encode()
-        ).hexdigest(),
-        "layout": {
-            "trainer": (
-                actor_layout(1, STRICT_ARM) if arm["path"] == "strict" else STOCK_VIME_LAYOUT
-            ),
-            "trainer_gpus": TRAIN_GPUS,
-            "rollout_gpus": ROLLOUT_GPUS,
-            "rollout_tp": 4,
-        },
-        "protocol": {
-            "prompts_per_step": cases.PROMPTS_PER_STEP,
-            "samples_per_prompt": cases.SAMPLES_PER_PROMPT,
-            "max_response_tokens": cases.MAX_RESPONSE_TOKENS,
-            "temperature": 1.0,
-            "optimizer_steps_per_rollout": 0 if args.forward_only else 1,
-            "forward_only": args.forward_only,
-            "pool_sha256": hashlib.sha256(Path(args.pool).read_bytes()).hexdigest(),
-            "qa_sha256": hashlib.sha256(Path(args.qa).read_bytes()).hexdigest(),
-        },
-        "sync_identity": (
-            json.loads((out / "sync-identity.json").read_text())
-            if (out / "sync-identity.json").exists()
-            else None
-        ),
-        "stability": cases.stability_summary(steps) if steps else None,
-        "steps": steps,
-    }
-    ready = Path(sock + ".ready")
-    if ready.exists():
-        report["rollout_engine"] = json.loads(ready.read_text())
-        ready.unlink()
-    (out / "report.json").write_text(json.dumps(report, indent=2))
-    return 0 if code == 0 and len(steps) == args.steps else 1
+    return write_report(args, out, sock, arm, manifest, identity, code, started)
+
+
+# --------------------------------------------------------------------------- forward only
+
+
+def record_main(args):
+    """Record every step's rollout from the running engine, then stop it."""
+    out = Path(args.out).resolve()
+    key = bytes.fromhex(os.environ.pop("MITIGATION_AUTHKEY"))
+    _tokenizer, _qa, prompts, schedule = prepare_prompts(
+        bench.load_run(args.run)[0]["checkpoint"], args.qa, args.pool, args.steps, args.seed
+    )
+    client = RolloutClient(args.socket, key, ENGINE_STARTUP_LIMIT_S)
+    record_replies(client, prompts, args.seed, schedule, args.replays or out / "replays")
+    client.call("shutdown")
+    return 0
+
+
+def _watch(processes, ready, started, finished):
+    """Poll until ``finished`` exits (its code) or a watched process or the start-up limit fails."""
+    while True:
+        code = finished.poll()
+        if code is not None:
+            return code
+        for process, name in processes:
+            if process.poll() not in (None, 0):
+                return f"{name} failed"
+        if ready is not None and not Path(ready).exists():
+            if time.time() - started > ENGINE_STARTUP_LIMIT_S:
+                return "rollout engine did not start"
+        time.sleep(10)
+
+
+def orchestrate_forward_only(args):
+    """Forward-only run in two phases on one 4-GPU node: record rollouts, then score them."""
+    from qwen3_next_run import stage_environment
+
+    out = Path(args.out).resolve()
+    manifest, identity = bench.load_run(args.run)
+    if manifest["topology"]["ep"] != 1:
+        raise SystemExit("The strict actor runs only on an EP1 l2 run")
+    arm = cases.ARMS[args.arm]
+    if (out / "report.json").exists() or (out / "steps").exists():
+        raise SystemExit(f"--out {out} already holds a run")
+    for directory in ("steps", "tokens", "logs", "replays"):
+        (out / directory).mkdir(parents=True)
+    base = stage_environment(manifest, out, "mitigation")
+    script = Path(manifest["source"]) / "benchmarks/models/qwen3_next/qwen3_next_mitigation.py"
+    sock = str(Path(os.environ.get("TMPDIR", "/tmp")) / f"mit-{secrets.token_hex(4)}.sock")
+    key = secrets.token_hex(32)
+    replays = out / "replays"
+    common = ["--run", str(Path(args.run).resolve()), "--out", str(out), "--arm", args.arm]
+    common += ["--seed", str(args.seed), "--replays", str(replays)]
+    data = ["--qa", str(Path(args.qa).resolve()), "--pool", str(Path(args.pool).resolve())]
+    started = time.time()
+
+    # Phase 1: the engine alone on the node's GPUs, and a CPU driver that records its replies.
+    rollout_env = rollout_environment(base, arm, FORWARD_ONLY_GPUS)
+    record_env = dict(base, CUDA_VISIBLE_DEVICES="")
+    rollout_env["MITIGATION_AUTHKEY"] = record_env["MITIGATION_AUTHKEY"] = key
+    with (
+        (out / "logs" / "rollout.log").open("w") as rlog,
+        (out / "logs" / "record.log").open("w") as clog,
+    ):
+        rollout = subprocess.Popen(
+            [manifest["python"], str(script), "rollout-server", *common, "--socket", sock],
+            cwd=manifest["source"],
+            env=rollout_env,
+            stdout=rlog,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        record = subprocess.Popen(
+            [
+                manifest["python"],
+                str(script),
+                "record",
+                *common,
+                "--socket",
+                sock,
+                *data,
+                "--steps",
+                str(args.steps),
+            ],
+            cwd=manifest["source"],
+            env=record_env,
+            stdout=clog,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            code = _watch([(rollout, "rollout server")], sock + ".ready", started, record)
+            if code == 0:  # the driver sent shutdown; let the engine exit on its own
+                try:
+                    rollout.wait(timeout=600)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            for process in (record, rollout):
+                stop_process_group(process)
+    if code == 0:
+        # Phase 2: the engine is gone; the trainer scores the recorded replies on the same GPUs.
+        trainer_env = (
+            _environment(base, arm, FORWARD_ONLY_GPUS)
+            if arm["path"] == "strict"
+            else dict(arm_environment(base, "native"), CUDA_VISIBLE_DEVICES=FORWARD_ONLY_GPUS)
+        )
+        if arm["path"] == "strict":
+            trainer_env.update(engine_nccl_settings())
+        if arm["r3"]:
+            trainer_env["ENABLE_ROUTING_REPLAY"] = "1"
+            trainer_env["ROUTING_REPLAY_STAGE"] = "fallthrough"
+        trainer_env["TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER"] = "0"
+        trainer_env["MITIGATION_AUTHKEY"] = key
+        with (out / "logs" / "trainer.log").open("w") as tlog:
+            trainer = subprocess.Popen(
+                [
+                    manifest["python"],
+                    str(script),
+                    "trainer",
+                    *common,
+                    "--socket",
+                    sock,
+                    *data,
+                    "--steps",
+                    str(args.steps),
+                    "--nccl-port",
+                    str(_free_port()),
+                    "--forward-only",
+                    *(["--require-zero-gap"] if args.require_zero_gap else []),
+                ],
+                cwd=manifest["source"],
+                env=trainer_env,
+                stdout=tlog,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                code = _watch([], None, started, trainer)
+            finally:
+                stop_process_group(trainer)
+    return write_report(args, out, sock, arm, manifest, identity, code, started)
 
 
 def parse_args(argv=None):
@@ -1358,7 +1575,9 @@ def parse_args(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "role", choices=("run", "prefilter", "rollout-server", "trainer"), help="what to run"
+        "role",
+        choices=("run", "prefilter", "rollout-server", "trainer", "record"),
+        help="what to run",
     )
     parser.add_argument("--run", type=Path, required=True, help="passed certified l2 run (EP1)")
     parser.add_argument("--out", type=Path, required=True)
@@ -1374,10 +1593,11 @@ def parse_args(argv=None):
         help="score the base checkpoint only (rollout + old logprob): no optimizer, backward "
         "or weight sync, so a trainer GPU holds weights alone and fits 80 GB",
     )
+    parser.add_argument("--replays", type=Path, help="recorded rollout replies (forward-only)")
     parser.add_argument("--socket")
     parser.add_argument("--nccl-port", type=int)
     args = parser.parse_args(argv)
-    if args.role in ("run", "trainer") and (args.qa is None or args.pool is None):
+    if args.role in ("run", "trainer", "record") and (args.qa is None or args.pool is None):
         parser.error("run needs --qa and --pool")
     if args.role == "prefilter" and args.qa is None:
         parser.error("prefilter needs --qa")
@@ -1395,7 +1615,9 @@ def main(argv=None):
         return rollout_main(args)
     if args.role == "trainer":
         return trainer_main(args)
-    return orchestrate(args)
+    if args.role == "record":
+        return record_main(args)
+    return orchestrate_forward_only(args) if args.forward_only else orchestrate(args)
 
 
 if __name__ == "__main__":

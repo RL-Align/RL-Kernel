@@ -412,7 +412,8 @@ def test_forward_only_flag_defaults_off_and_reaches_the_trainer():
     assert mitigation.parse_args(flags).forward_only is False
     assert mitigation.parse_args([*flags, "--forward-only"]).forward_only is True
     source = Path(mitigation.__file__).read_text()
-    assert '*(["--forward-only"] if args.forward_only else [])' in source
+    forward = source[source.index("def orchestrate_forward_only") : source.index("def parse_args")]
+    assert '"--forward-only"' in forward and '"--replays"' in forward
     assert '"forward_only": args.forward_only' in source
 
 
@@ -459,3 +460,85 @@ def test_memory_cap_makes_a_big_gpu_as_small_as_an_h100():
     source = Path(mitigation.__file__).read_text()
     assert 'os.environ.get("MITIGATION_MEMORY_CAP_GIB")' in source
     assert "set_per_process_memory_fraction" in source
+
+
+def test_forward_only_records_first_and_scores_after_the_engine_is_gone():
+    """One 4-GPU node holds the engine or the trainer, so the two phases never overlap."""
+    source = Path(mitigation.__file__).read_text()
+    forward = source[source.index("def orchestrate_forward_only") : source.index("def parse_args")]
+    assert forward.index('"record"') < forward.index("stop_process_group(process)")
+    assert forward.index("stop_process_group(process)") < forward.index('"trainer"')
+    assert mitigation.FORWARD_ONLY_GPUS == "0,1,2,3"
+    for gpus in ("FORWARD_ONLY_GPUS",):
+        assert forward.count(gpus) >= 3
+    assert "ROLLOUT_GPUS" not in forward and "TRAIN_GPUS" not in forward
+
+
+class _Engine:
+    """Stands in for the rollout server: a reply that depends only on the request."""
+
+    def __init__(self):
+        self.calls = []
+
+    def call(self, command, payload=None):
+        self.calls.append(command)
+        if command == "shutdown":
+            return None
+        return {
+            "seconds": 1.5,
+            "results": [
+                {"tokens": [r["seed"]], "marker": r["prompt"]} for r in payload["requests"]
+            ],
+        }
+
+
+def test_recorded_rollouts_replay_exactly(tmp_path):
+    import numpy as np
+
+    prompts = {3: [1, 2, 3], 5: [4, 5]}
+    schedule = [[3, 5], [5, 3]]
+
+    class Engine(_Engine):
+        def call(self, command, payload=None):
+            reply = super().call(command, payload)
+            if command == "generate":
+                reply["results"][0]["routed_experts"] = np.arange(6, dtype=np.int16).reshape(3, 2)
+            return reply
+
+    engine = Engine()
+    mitigation.record_replies(engine, prompts, 7, schedule, tmp_path)
+    assert engine.calls == ["generate", "generate"] and len(list(tmp_path.glob("*.pkl"))) == 2
+    replay = mitigation.ReplayClient(tmp_path)
+    for step, questions in enumerate(schedule):
+        payload = mitigation.generate_payload(
+            mitigation.rollout_requests(prompts, 7, step, questions)
+        )
+        reply = replay.call("generate", payload)
+        assert reply["seconds"] == 1.5 and len(reply["results"]) == len(questions) * (
+            cases.SAMPLES_PER_PROMPT
+        )
+        assert reply["results"][0]["routed_experts"].dtype == np.int16
+    assert replay.call("shutdown") is None
+
+
+def test_replay_refuses_a_different_schedule_or_a_weight_update(tmp_path):
+    prompts = {3: [1, 2, 3]}
+    mitigation.record_replies(_Engine(), prompts, 7, [[3]], tmp_path)
+    replay = mitigation.ReplayClient(tmp_path)
+    other_seed = mitigation.generate_payload(mitigation.rollout_requests(prompts, 8, 0, [3]))
+    other_step = mitigation.generate_payload(mitigation.rollout_requests(prompts, 7, 1, [3]))
+    for payload in (other_seed, other_step):
+        with pytest.raises(RuntimeError, match="No recorded reply"):
+            replay.call("generate", payload)
+    with pytest.raises(RuntimeError, match="cannot answer"):
+        replay.call("update_weights", {})
+    with pytest.raises(RuntimeError, match="already recorded"):
+        mitigation.record_replies(_Engine(), prompts, 7, [[3]], tmp_path)
+
+
+def test_record_role_needs_the_questions_like_a_run():
+    flags = ["record", "--run", "r", "--out", "o", "--replays", "rep"]
+    with pytest.raises(SystemExit):
+        mitigation.parse_args(flags)
+    parsed = mitigation.parse_args([*flags, "--qa", "q", "--pool", "p", "--forward-only"])
+    assert parsed.role == "record" and str(parsed.replays) == "rep"
