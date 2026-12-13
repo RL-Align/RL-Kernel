@@ -15,7 +15,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any
 from uuid import uuid4
@@ -412,7 +411,8 @@ class FrameworkOperatorIntegration:
         add_undo(withdraw_hook)
         add_undo(withdraw_file)
         if write_initial or self._installed_hooks:
-            staged = self._write_readback_file(target)
+            staged, payload = self._prepare_readback_file(target)
+            self._write_readback_file(staged[0], payload)
             if staged[1].exists():
                 staged[0].unlink()
                 staged = None
@@ -474,14 +474,15 @@ class FrameworkOperatorIntegration:
                 self._atexit_registered = True
             target = Path(directory).absolute()
             target.mkdir(parents=True, exist_ok=True)
-            temporary, path = self._write_readback_file(target)
+            (temporary, path), payload = self._prepare_readback_file(target)
             try:
+                self._write_readback_file(temporary, payload)
                 os.replace(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)
             return True
 
-    def _write_readback_file(self, target: Path) -> tuple[Path, Path]:
+    def _prepare_readback_file(self, target: Path) -> tuple[tuple[Path, Path], str]:
         readback = self.readback()
         worker = readback["worker"]
         payload = json.dumps(readback, indent=2, sort_keys=True)
@@ -489,23 +490,17 @@ class FrameworkOperatorIntegration:
             f"{self.framework}-{self.target}-{worker['pid']}--"
             f"{worker['node_key']}--{worker['process_id']}.json"
         )
-        temporary: Path | None = None
-        try:
-            with NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=target,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(payload)
-        except BaseException:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-            raise
-        return temporary, path
+        temporary = target / f".{path.name}.{uuid4().hex}.tmp"
+        return (temporary, path), payload
+
+    def _write_readback_file(self, temporary: Path, payload: str) -> None:
+        with open(
+            temporary,
+            "x",
+            encoding="utf-8",
+            opener=lambda path, flags: os.open(path, flags, 0o600),
+        ) as handle:
+            handle.write(payload)
 
 
 def _contains_triton(value: Any) -> bool:

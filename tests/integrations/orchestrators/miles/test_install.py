@@ -755,8 +755,10 @@ def canonical_checkpoint(monkeypatch):
         assert get_active_integration("megatron") is expected_integration
         assert Attention.forward is not native_forward
         assert getattr(strategy, strategy_name) is not native_strategy
-        assert model.loss_function is loss.loss_function
         assert model.loss_function is not model_loss
+        assert loss.loss_function is not loss_module_loss
+        assert model.loss_function() is None
+        assert loss.loss_function() is None
 
     return types.SimpleNamespace(
         attention=Attention,
@@ -877,7 +879,7 @@ def test_failed_install_never_leaves_worker_readback(
                 result = executor.submit(canonical_checkpoint.attention().forward, hidden)
                 assert result.result(timeout=10) is hidden
             assert path.read_bytes() == initial
-            assert integration.readback()["operators"]["attention"]["call_count"] == 1
+            assert integration.readback()["operators"] == {}
         raise RuntimeError("publish interrupted")
 
     with monkeypatch.context() as patch:
@@ -1510,8 +1512,10 @@ def test_waiting_backfill_cannot_use_uncommitted_readback(
     assert not redirected.exists()
 
 
-@pytest.mark.parametrize("boundary", ["rename", "snapshot", "snapshot-transient-unlink"])
-def test_commit_sigint_restores_published_state(
+@pytest.mark.parametrize(
+    "boundary", ["rename", "before-snapshot", "before-snapshot-transient-unlink"]
+)
+def test_prepublication_sigint_restores_state(
     monkeypatch, request, tmp_path, canonical_checkpoint, boundary
 ):
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
@@ -1527,7 +1531,8 @@ def test_commit_sigint_restores_published_state(
     replace = os.replace
     unlink = Path.unlink
     interrupted = False
-    unlinks, visible_registrations = [], []
+    unlinks = []
+    publish = state._publish_megatron_install
 
     def interrupt():
         nonlocal interrupted
@@ -1543,30 +1548,22 @@ def test_commit_sigint_restores_published_state(
             assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
             interrupt()
 
-    def trace_publication(frame, event, arg):
-        if frame.f_code is not state._publish_megatron_install.__code__:
-            return None
-        if (
-            event == "line"
-            and not interrupted
-            and state._PUBLISHED_SNAPSHOT is not previous_snapshot
-        ):
-            visible_registrations.append(get_active_integration("megatron"))
-            assert len(registered) == 1
-            assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
-            interrupt()
-        return trace_publication
+    def prepare_then_interrupt(tx):
+        publish(tx)
+        assert get_active_integration("megatron") is None
+        assert len(registered) == 1
+        assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+        interrupt()
 
     def check_unlink(path, *args, **kwargs):
         if path.suffix == ".json":
             assert state._PUBLISHED_SNAPSHOT is previous_snapshot
             assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
             unlinks.append(path)
-            if boundary == "snapshot-transient-unlink" and len(unlinks) == 1:
+            if boundary == "before-snapshot-transient-unlink" and len(unlinks) == 1:
                 raise PermissionError("transient unlink failure")
         return unlink(path, *args, **kwargs)
 
-    old_trace = sys.gettrace()
     old_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
         with monkeypatch.context() as patch:
@@ -1574,16 +1571,14 @@ def test_commit_sigint_restores_published_state(
             if boundary == "rename":
                 patch.setattr(os, "replace", replace_then_interrupt)
             else:
-                sys.settrace(trace_publication)
+                patch.setattr(state, "_publish_megatron_install", prepare_then_interrupt)
             with pytest.raises(KeyboardInterrupt):
                 custom_megatron_init(args)
     finally:
-        sys.settrace(old_trace)
         signal.signal(signal.SIGINT, old_sigint)
 
     assert interrupted
-    assert visible_registrations == ([] if boundary == "rename" else [None])
-    assert len(unlinks) == (2 if boundary == "snapshot-transient-unlink" else 1)
+    assert len(unlinks) == (2 if boundary == "before-snapshot-transient-unlink" else 1)
     assert state._PUBLISHED_SNAPSHOT is previous_snapshot
     assert get_active_integration("megatron") is None
     assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
@@ -1595,6 +1590,37 @@ def test_commit_sigint_restores_published_state(
     retry = custom_megatron_init(args)
     assert get_active_integration("megatron") is retry
     assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+def test_interrupt_after_snapshot_keeps_install_committed(
+    monkeypatch, tmp_path, canonical_checkpoint
+):
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_logp_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    finalize = state._finalize_megatron_install
+    published = []
+
+    def interrupt_once(tx):
+        if not published:
+            assert get_active_integration("megatron") is tx.integration
+            published.append(tx.integration)
+            raise KeyboardInterrupt
+        finalize(tx)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "_finalize_megatron_install", interrupt_once)
+        with pytest.raises(KeyboardInterrupt):
+            custom_megatron_init(args)
+
+    [integration] = published
+    assert get_active_integration("megatron") is integration
+    assert canonical_checkpoint.attention.forward is not canonical_checkpoint.native_forward
+    assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    assert custom_megatron_init(args) is integration
 
 
 @pytest.mark.parametrize("entry", ["callback", "config"])

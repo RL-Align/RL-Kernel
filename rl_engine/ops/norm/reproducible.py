@@ -6,6 +6,7 @@ summed in exponent bins with integer atomics, then reduced across ranks.
 No floating-point reduction order enters the result. This also controls
 gradient clipping, rather than changing the printed metric.
 """
+
 import ctypes as C
 import glob
 import math
@@ -102,7 +103,8 @@ def _kernel(device):
     size = C.c_size_t()
     getter = "Code" if hip else "PTX"
     _checked(
-        getattr(rtc, prefix + "Get" + getter + "Size")(program, C.byref(size)), "get norm code size"
+        getattr(rtc, prefix + "Get" + getter + "Size")(program, C.byref(size)),
+        "get norm code size",
     )
     code = C.create_string_buffer(size.value)
     _checked(getattr(rtc, prefix + "Get" + getter)(program, code), "get norm code")
@@ -110,7 +112,8 @@ def _kernel(device):
     module = C.c_void_p()
     function = C.c_void_p()
     _checked(
-        getattr(driver, module_prefix + "ModuleLoadData")(C.byref(module), code), "load norm module"
+        getattr(driver, module_prefix + "ModuleLoadData")(C.byref(module), code),
+        "load norm module",
     )
     _checked(
         getattr(driver, module_prefix + "ModuleGetFunction")(
@@ -154,9 +157,10 @@ def _integer_square_bins(values):
         grid = min(1024, (value.numel() + 1023) // 1024)
         stream = C.c_void_p(torch.cuda.current_stream(device).cuda_stream)
         _checked(
-            getattr(driver, prefix + "LaunchKernel" if prefix == "cu" else "hipModuleLaunchKernel")(
-                function, grid, 1, 1, 256, 1, 1, 0, stream, params, None
-            ),
+            getattr(
+                driver,
+                prefix + "LaunchKernel" if prefix == "cu" else "hipModuleLaunchKernel",
+            )(function, grid, 1, 1, 256, 1, 1, 0, stream, params, None),
             "exact norm launch",
         )
     return result
@@ -174,29 +178,42 @@ def norm_from_bins(bins):
     return math.sqrt(math.ldexp(float(total), -298))
 
 
-def install(*, patch_attribute=setattr):
+def install(*, patch_attribute=setattr, is_active=lambda: True):
     from megatron.core.optimizer import clip_grads, optimizer
 
     if getattr(clip_grads, "_rlk_exact_norm", False):
         return
     original = clip_grads.get_grad_norm_fp32
+    original_optimizer = optimizer.get_grad_norm_fp32
 
-    def get_norm(grads_for_norm, norm_type=2, grad_stats_parallel_group=None):
-        if float(norm_type) != 2:
-            return original(grads_for_norm, norm_type, grad_stats_parallel_group)
-        values = (
-            [grads_for_norm] if isinstance(grads_for_norm, torch.Tensor) else list(grads_for_norm)
-        )
-        if any(not isinstance(v, torch.Tensor) or not v.is_cuda for v in values):
-            raise TypeError("exact gradient norm requires accelerator tensors")
-        group = grad_stats_parallel_group
-        world = torch.distributed.get_world_size(group)
-        if sum(v.numel() for v in values) * world >= (1 << 63) // 65535:
-            raise OverflowError("exact gradient norm integer accumulator capacity exceeded")
-        bins = integer_square_bins(values)
-        torch.distributed.all_reduce(bins, group=group)
-        return norm_from_bins(bins.cpu().tolist())
+    def wrap_norm(native):
+        def get_norm(grads_for_norm, norm_type=2, grad_stats_parallel_group=None):
+            if not is_active():
+                return native(grads_for_norm, norm_type, grad_stats_parallel_group)
+            if float(norm_type) != 2:
+                return original(grads_for_norm, norm_type, grad_stats_parallel_group)
+            values = (
+                [grads_for_norm]
+                if isinstance(grads_for_norm, torch.Tensor)
+                else list(grads_for_norm)
+            )
+            if any(not isinstance(v, torch.Tensor) or not v.is_cuda for v in values):
+                raise TypeError("exact gradient norm requires accelerator tensors")
+            group = grad_stats_parallel_group
+            world = torch.distributed.get_world_size(group)
+            if sum(v.numel() for v in values) * world >= (1 << 63) // 65535:
+                raise OverflowError("exact gradient norm integer accumulator capacity exceeded")
+            bins = integer_square_bins(values)
+            torch.distributed.all_reduce(bins, group=group)
+            return norm_from_bins(bins.cpu().tolist())
 
+        return get_norm
+
+    get_norm = wrap_norm(original)
     patch_attribute(clip_grads, "get_grad_norm_fp32", get_norm)
-    patch_attribute(optimizer, "get_grad_norm_fp32", get_norm)
+    patch_attribute(
+        optimizer,
+        "get_grad_norm_fp32",
+        get_norm if original_optimizer is original else wrap_norm(original_optimizer),
+    )
     patch_attribute(clip_grads, "_rlk_exact_norm", True)

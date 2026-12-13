@@ -228,7 +228,7 @@ class CPEmbedding(torch.autograd.Function):
         return None, dw, None, None
 
 
-def install(*, patch_attribute=setattr):
+def install(*, patch_attribute=setattr, is_active=lambda: True):
     """Install at the batch/model boundaries; no arithmetic changes in VIME."""
     from megatron.core import parallel_state as mpu
     from megatron.core.models.gpt.gpt_model import GPTModel
@@ -242,26 +242,39 @@ def install(*, patch_attribute=setattr):
         return
     from rl_engine.ops.norm.reproducible import install as install_norm
 
-    install_norm(patch_attribute=patch_attribute)
+    install_norm(patch_attribute=patch_attribute, is_active=is_active)
     original_loss = model.loss_function
+    original_loss_module = loss_module.loss_function
 
-    @wraps(original_loss)
-    def loss_function(*args, **kwargs):
-        value, normalizer, metrics = original_loss(*args, **kwargs)
-        return (
-            CanonicalLossGradient.apply(value, mpu.get_context_parallel_world_size()),
-            normalizer,
-            metrics,
-        )
+    def wrap_loss(native):
+        @wraps(native)
+        def loss_function(*args, **kwargs):
+            if not is_active():
+                return native(*args, **kwargs)
+            value, normalizer, metrics = original_loss(*args, **kwargs)
+            return (
+                CanonicalLossGradient.apply(value, mpu.get_context_parallel_world_size()),
+                normalizer,
+                metrics,
+            )
 
-    patch_attribute(model, "loss_function", loss_function)
-    patch_attribute(loss_module, "loss_function", loss_function)
+        return loss_function
+
+    model_loss = wrap_loss(original_loss)
+    patch_attribute(model, "loss_function", model_loss)
+    patch_attribute(
+        loss_module,
+        "loss_function",
+        (model_loss if original_loss_module is original_loss else wrap_loss(original_loss_module)),
+    )
     from megatron.core.tensor_parallel.random import CheckpointFunction
 
     checkpoint_forward = CheckpointFunction.forward
 
     @wraps(checkpoint_forward)
     def checkpoint(ctx, function, distribute_saved_activations, *args):
+        if not is_active():
+            return checkpoint_forward(ctx, function, distribute_saved_activations, *args)
         layout = current_layout()
         if layout is not None:
             function = bind_layout(function, layout)
@@ -269,21 +282,38 @@ def install(*, patch_attribute=setattr):
 
     patch_attribute(CheckpointFunction, "forward", staticmethod(checkpoint))
     original_batch = data.get_batch
+    original_model_batch = model.get_batch
 
-    @wraps(original_batch)
-    def get_batch(*args, **kwargs):
-        batch = original_batch(*args, **kwargs)
-        batch["packed_seq_params"]._rlk_true_lengths = tuple(
-            t.numel() for t in batch["unconcat_tokens"]
-        )
-        return batch
+    def wrap_batch(native):
+        @wraps(native)
+        def get_batch(*args, **kwargs):
+            if not is_active():
+                return native(*args, **kwargs)
+            batch = original_batch(*args, **kwargs)
+            batch["packed_seq_params"]._rlk_true_lengths = tuple(
+                t.numel() for t in batch["unconcat_tokens"]
+            )
+            return batch
 
-    patch_attribute(data, "get_batch", get_batch)
-    patch_attribute(model, "get_batch", get_batch)
+        return get_batch
+
+    data_batch = wrap_batch(original_batch)
+    patch_attribute(data, "get_batch", data_batch)
+    patch_attribute(
+        model,
+        "get_batch",
+        (
+            data_batch
+            if original_model_batch is original_batch
+            else wrap_batch(original_model_batch)
+        ),
+    )
     original_forward = GPTModel.forward
 
     @wraps(original_forward)
     def forward(self, *args, **kwargs):
+        if not is_active():
+            return original_forward(self, *args, **kwargs)
         packed = kwargs.get("packed_seq_params")
         lengths = getattr(packed, "_rlk_true_lengths", None)
         if lengths is None or not torch.is_grad_enabled():
@@ -312,6 +342,8 @@ def install(*, patch_attribute=setattr):
 
     @wraps(original_embedding)
     def embedding(self, ids):
+        if not is_active():
+            return original_embedding(self, ids)
         layout = current_layout()
         if layout is None:
             return original_embedding(self, ids)

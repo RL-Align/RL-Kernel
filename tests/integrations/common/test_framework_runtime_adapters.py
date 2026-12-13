@@ -751,6 +751,7 @@ def test_vllm_rocm_flattened_kv_cache_is_unpacked():
 def test_megatron_strict_attention_projections_install_without_debug_environment(
     monkeypatch,
 ):
+    monkeypatch.setattr(megatron_runtime, "get_active_integration", lambda framework: object())
     monkeypatch.delenv("RL_KERNEL_MODEL_DEBUG_DIR", raising=False)
 
     class ColumnLinear:
@@ -791,7 +792,8 @@ def test_megatron_strict_attention_projections_install_without_debug_environment
     assert attention.linear_qkv.allreduce_dgrad is False
 
 
-def test_megatron_te_attention_projection_uses_injected_strict_tp_reduce():
+def test_megatron_te_attention_projection_uses_injected_strict_tp_reduce(monkeypatch):
+    monkeypatch.setattr(megatron_runtime, "get_active_integration", lambda framework: object())
     calls: list[torch.Tensor] = []
 
     class ColumnLinear:
@@ -803,6 +805,9 @@ def test_megatron_te_attention_projection_uses_injected_strict_tp_reduce():
             del args, kwargs
             return input @ weight.t()
 
+        def forward(self, input):
+            return self._forward_impl(input, self.weight), None
+
     class RowLinear:
         def __init__(self):
             self.weight = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
@@ -810,6 +815,9 @@ def test_megatron_te_attention_projection_uses_injected_strict_tp_reduce():
         def _forward_impl(self, input, weight, *args, **kwargs):
             del args, kwargs
             return input @ weight.t()
+
+        def forward(self, input):
+            return self._forward_impl(input, self.weight), None
 
     class SelfAttention:
         def __init__(self):
@@ -840,6 +848,7 @@ def test_megatron_te_attention_projection_uses_injected_strict_tp_reduce():
 
 
 def test_megatron_attention_tp2_projection_reuses_canonical_tp4_subtrees(monkeypatch):
+    monkeypatch.setattr(megatron_runtime, "get_active_integration", lambda framework: object())
     calls = []
 
     class ColumnLinear:
@@ -851,6 +860,9 @@ def test_megatron_attention_tp2_projection_reuses_canonical_tp4_subtrees(monkeyp
             del args, kwargs
             return input @ weight.t()
 
+        def forward(self, input):
+            return self._forward_impl(input, self.weight), None
+
     class RowLinear:
         def __init__(self):
             self.weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -858,6 +870,9 @@ def test_megatron_attention_tp2_projection_reuses_canonical_tp4_subtrees(monkeyp
         def _forward_impl(self, input, weight, *args, **kwargs):
             del args, kwargs
             return input @ weight.t()
+
+        def forward(self, input):
+            return self._forward_impl(input, self.weight), None
 
     class SelfAttention:
         def __init__(self):
@@ -896,7 +911,9 @@ def test_megatron_attention_tp2_projection_reuses_canonical_tp4_subtrees(monkeyp
     assert all(lhs.size(1) == 2 and rhs.size(0) == 2 for lhs, rhs in calls)
 
 
-def test_megatron_strict_attention_projection_undo_restores_native_methods():
+def test_megatron_strict_attention_projection_undo_restores_native_methods(monkeypatch):
+    monkeypatch.setattr(megatron_runtime, "get_active_integration", lambda framework: object())
+
     class ColumnLinear:
         def _forward_impl(self, input, weight, *args, **kwargs):
             del args, kwargs
@@ -960,7 +977,10 @@ def test_megatron_strict_attention_projection_undo_restores_native_methods():
         ("attribute", "_forward_impl"),
     ],
 )
-def test_megatron_strict_attention_projection_mid_failure_leaves_no_markers(refused, blocked):
+def test_megatron_strict_attention_projection_mid_failure_leaves_no_markers(
+    refused, blocked, monkeypatch
+):
+    monkeypatch.setattr(megatron_runtime, "get_active_integration", lambda framework: object())
     refused_once = [blocked]
 
     class RefuseColumnPatch(type):

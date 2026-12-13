@@ -200,6 +200,8 @@ def _patch_layer_alignment_diagnostics() -> Callable[[], None] | None:
     original = TransformerLayer.forward
 
     def wrapped(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        if get_active_integration("megatron") is None:
+            return original(instance, *args, **kwargs)
         input_value = args[0] if args else kwargs.get("hidden_states")
         intermediates: dict[str, torch.Tensor] = {}
         handles: list[Any] = []
@@ -391,7 +393,7 @@ def _patch_strict_rocm_rope() -> Callable[[], None] | None:
         mscale: float = 1.0,
         cp_group: Any = None,
     ) -> torch.Tensor:
-        if torch.version.hip is None:
+        if torch.version.hip is None or get_active_integration("megatron") is None:
             return original(tensor, freqs, config, cu_seqlens, mscale, cp_group)
         if bool(getattr(config, "rotary_interleaved", False)):
             raise RuntimeError("strict ROCm RoPE requires non-interleaved Qwen3 layout")
@@ -414,7 +416,9 @@ def _patch_strict_rocm_rope() -> Callable[[], None] | None:
     )
 
 
-def _install_torch_dist_object_compatibility() -> None:
+def _install_torch_dist_object_compatibility(
+    is_active: Callable[[], bool] | None = None,
+) -> None:
     """Normalize the PyTorch DCP object shape expected by this Megatron revision."""
 
     strategy = importlib.import_module("megatron.core.dist_checkpointing.strategies.torch")
@@ -423,6 +427,8 @@ def _install_torch_dist_object_compatibility() -> None:
         return
 
     def wrapped(state_dict: dict[str, Any], flat_mapping: Any, rename_mapping: Any):
+        if is_active is not None and not is_active():
+            return original(state_dict, flat_mapping, rename_mapping)
         normalized = {}
         for key, value in state_dict.items():
             if isinstance(value, io.BytesIO):
@@ -732,6 +738,9 @@ def _patch_forward(
     original = cls.forward
 
     def wrapped(instance: Any, *args: Any, **kwargs: Any) -> Any:
+        if get_active_integration("megatron") is not integration:
+            return original(instance, *args, **kwargs)
+
         def native(_module: Any, *call_args: Any, **call_kwargs: Any) -> Any:
             return original(instance, *call_args, **call_kwargs)
 
@@ -948,6 +957,8 @@ def _patch_strict_attention_projections(
 
     def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
         attention_init(instance, *args, **kwargs)
+        if get_active_integration("megatron") is None:
+            return
         for norm_name in ("q_layernorm", "k_layernorm"):
             norm = getattr(instance, norm_name, None)
             if norm is not None:
@@ -988,8 +999,12 @@ def _patch_strict_attention_projections(
                 callback_backend(reduce_from_tp),
             )
         if hasattr(qkv, "layer_norm_weight"):
+            original_qkv_forward = qkv.forward
+            original_projection_forward = projection.forward
 
             def te_qkv_forward(module: Any, input_value: torch.Tensor) -> Any:
+                if get_active_integration("megatron") is None:
+                    return original_qkv_forward(input_value)
                 normalized = _fused_rms_norm_input(module, input_value, "linear_qkv")
                 normalized = strict_tp_copy(module, core_attention, normalized)
                 return (
@@ -1003,6 +1018,8 @@ def _patch_strict_attention_projections(
                 )
 
             def te_projection_forward(module: Any, input_value: torch.Tensor) -> Any:
+                if get_active_integration("megatron") is None:
+                    return original_projection_forward(input_value)
                 output = deterministic_output_projection(module, input_value, module.weight, None)
                 return strict_tp_reduce(module, core_attention, output), None
 
@@ -1012,9 +1029,23 @@ def _patch_strict_attention_projections(
             # Per-instance forwards bypass Megatron's arithmetic collectives.
             qkv.allreduce_dgrad = False
             if callable(getattr(qkv, "forward", None)):
-                qkv.forward = MethodType(local_qkv_forward, qkv)
+                original_qkv_forward = qkv.forward
+
+                def guarded_qkv_forward(module: Any, *args: Any, **kwargs: Any) -> Any:
+                    if get_active_integration("megatron") is None:
+                        return original_qkv_forward(*args, **kwargs)
+                    return local_qkv_forward(module, *args, **kwargs)
+
+                qkv.forward = MethodType(guarded_qkv_forward, qkv)
             if callable(getattr(projection, "forward", None)):
-                projection.forward = MethodType(local_projection_forward, projection)
+                original_projection_forward = projection.forward
+
+                def guarded_projection_forward(module: Any, *args: Any, **kwargs: Any) -> Any:
+                    if get_active_integration("megatron") is None:
+                        return original_projection_forward(*args, **kwargs)
+                    return local_projection_forward(module, *args, **kwargs)
+
+                projection.forward = MethodType(guarded_projection_forward, projection)
 
     def column_forward_impl_wrapped(
         instance: Any,
@@ -1023,7 +1054,10 @@ def _patch_strict_attention_projections(
         *args: Any,
         **kwargs: Any,
     ) -> torch.Tensor:
-        if getattr(instance, _STRICT_ATTENTION_PROJECTION_MARKER, None) == "qkv":
+        if (
+            get_active_integration("megatron") is not None
+            and getattr(instance, _STRICT_ATTENTION_PROJECTION_MARKER, None) == "qkv"
+        ):
             core_attention = getattr(instance, _STRICT_ATTENTION_CORE_MARKER, None)
             input = strict_tp_copy(instance, core_attention, input)
             return deterministic_projection(
@@ -1041,7 +1075,9 @@ def _patch_strict_attention_projections(
         *args: Any,
         **kwargs: Any,
     ) -> torch.Tensor:
-        if hasattr(instance, _STRICT_ATTENTION_PROJECTION_MARKER):
+        if get_active_integration("megatron") is not None and hasattr(
+            instance, _STRICT_ATTENTION_PROJECTION_MARKER
+        ):
             return deterministic_output_projection(instance, input, weight, kwargs.get("bias"))
         return row_forward_impl(instance, input, weight, *args, **kwargs)
 
@@ -1101,7 +1137,11 @@ def _patch_strict_te_rms_norm(
     if hasattr(rms_norm_cls, _STRICT_TE_RMS_NORM_PATCH_MARKER):
         return None
 
+    original = rms_norm_cls.forward
+
     def wrapped(instance: Any, input_value: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        if get_active_integration("megatron") is None:
+            return original(instance, input_value, *args, **kwargs)
         if args or kwargs:
             raise RuntimeError("strict TE RMSNorm does not accept extra forward arguments")
         if bool(getattr(instance, "zero_centered_gamma", False)):
@@ -1142,7 +1182,7 @@ def _patch_strict_logp_output_layer(
         reduction: str = "none",
         ignore_index: int = -100,
     ) -> Any:
-        if output_cross_entropy_loss:
+        if get_active_integration("megatron") is None or output_cross_entropy_loss:
             return original(
                 instance,
                 input_,
@@ -1375,12 +1415,16 @@ def initialize_from_environment(
         resolved_plan = plan if plan is not None else integration_plan_from_environment()
         canonical = os.getenv("RL_KERNEL_CANONICAL_CP_GRAD", "0") == "1"
         integration = _prepare_megatron_integration(resolved_plan, None, None, directory, tx)
+
+        def is_active() -> bool:
+            return tx.is_published() and get_active_integration("megatron") is integration
+
         if canonical or transaction is None:
-            _install_torch_dist_object_compatibility()
+            _install_torch_dist_object_compatibility(is_active=is_active)
         if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
             _precompile_strict_attention_training(args)
         if canonical:
-            canonical_cp.install(patch_attribute=tx.patch_attribute)
+            canonical_cp.install(patch_attribute=tx.patch_attribute, is_active=is_active)
         tx.check_owner()
         if tx.integration is integration:
             tx.write_initial_readback = True
