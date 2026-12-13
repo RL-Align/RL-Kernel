@@ -28,13 +28,8 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
-from rl_engine.integrations.common.state import (
-    MegatronInstallTransaction,
-    get_active_integration,
-    megatron_installation,
-)
+from rl_engine.integrations.common.state import get_active_integration, megatron_installation
 from rl_engine.integrations.engines.train.megatron.runtime import (
-    check_megatron_install_compatibility,
     initialize_from_environment,
     install_megatron_integration,
     snapshot_attention_training_args,
@@ -46,17 +41,9 @@ from rl_engine.integrations.orchestrators.miles.config import (
     MilesConfig,
     parse_flag,
 )
-from rl_engine.runtime.plan import configure_integration_environment
 
 CUSTOM_MEGATRON_INIT_PATH = (
     "rl_engine.integrations.orchestrators.miles.install.custom_megatron_init"
-)
-
-_INSTALLATION_ENVIRONMENT_KEYS = (
-    "RL_KERNEL_ATTENTION_CASE",
-    "RL_KERNEL_FFN_CASE",
-    "RL_KERNEL_LOGP_CASE",
-    "RL_KERNEL_READBACK_DIR",
 )
 
 logger = logging.getLogger(__name__)
@@ -69,37 +56,6 @@ def callback_arguments(parser: ArgumentParser) -> None:
     for module, field in CALLBACK_CASE_FIELDS.items():
         parser.add_argument(f"--rl-kernel-{module}-case", dest=field, default=None)
     parser.add_argument("--rl-kernel-readback-dir", dest=CALLBACK_READBACK_FIELD, default=None)
-
-
-def _installation_environment(
-    config: MilesConfig, transaction: MegatronInstallTransaction
-) -> str | None:
-    """Validate and export the plan variables, rolling them back on failure."""
-
-    readback_dir = "" if config.readback_disabled else config.readback_dir
-    check_megatron_install_compatibility(config.plan, readback_dir, export_readback=True)
-    before = {name: os.environ.get(name) for name in _INSTALLATION_ENVIRONMENT_KEYS}
-
-    def restore() -> None:
-        for name, value in before.items():
-            if value is None:
-                os.environ.pop(name, None)
-            elif os.environ.get(name) != value:
-                os.environ[name] = value
-
-    transaction.add_undo(restore)
-    try:
-        configure_integration_environment(config.plan)
-        transaction.check_owner()
-        if config.readback_disabled:
-            os.environ.pop("RL_KERNEL_READBACK_DIR", None)
-        elif readback_dir is not None:
-            os.environ["RL_KERNEL_READBACK_DIR"] = readback_dir
-        transaction.check_owner()
-    except BaseException:
-        restore()
-        raise
-    return readback_dir
 
 
 def _ensure_no_active_megatron_integration() -> None:
@@ -133,7 +89,13 @@ def _install(
                     logger.info, "miles integration disabled; Megatron worker stays native"
                 )
             return None
-        readback_dir = _installation_environment(config, tx)
+        readback_dir = "" if config.readback_disabled else config.readback_dir
+        tx.pending_env = {
+            f"RL_KERNEL_{module.upper()}_CASE": config.plan.cases[module].case_id
+            for module in CALLBACK_CASE_FIELDS
+        }
+        if readback_dir is not None:
+            tx.pending_env["RL_KERNEL_READBACK_DIR"] = readback_dir or None
         integration = initialize(plan=config.plan, readback_dir=readback_dir, transaction=tx)
         tx.before_publish = partial(_log_installation, config, readback_dir)
     return integration

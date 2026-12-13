@@ -134,6 +134,7 @@ class FrameworkOperatorIntegration:
         self._atexit_registered = False
         self._readback_released = False
         self._staged_readback: tuple[Path, Path] | None = None
+        self._register_readback_at_publish = False
         self._readback_pending = defer_readback
         if not defer_readback and self._readback_dir:
             atexit.register(self._persist_readback)
@@ -381,42 +382,53 @@ class FrameworkOperatorIntegration:
         *,
         write_initial: bool,
         add_undo: Callable[[Callable[[], None]], None],
+        directory: str | None,
     ) -> None:
-        directory = self._effective_readback_dir()
+        directory = directory or self._effective_readback_dir()
         if not directory:
             return
         target = Path(directory).absolute()
         target.mkdir(parents=True, exist_ok=True)
         publisher_pid = os.getpid()
+        staged: tuple[Path, Path] | None = None
+        owns_destination = False
+        register_exit_hook = not self._atexit_registered
 
-        def withdraw_readback() -> None:
-            self.release_readback()
-            staged, self._staged_readback = self._staged_readback, None
-            # The directory is shared with the parent after fork.
-            if staged is not None and os.getpid() == publisher_pid:
-                staged[0].unlink(missing_ok=True)
-
-        add_undo(withdraw_readback)
-        self._atexit_registered = True
-        try:
-            atexit.register(self._persist_readback)
-        finally:
-            if self._readback_released:
+        def withdraw_hook() -> None:
+            if register_exit_hook and self._atexit_registered:
                 atexit.unregister(self._persist_readback)
-        if not self._readback_released and (write_initial or self._installed_hooks):
-            self._staged_readback = self._write_readback_file(target)
+                self._atexit_registered = False
+
+        def withdraw_file() -> None:
+            if staged is not None and os.getpid() == publisher_pid:
+                temporary, path = staged
+                if temporary.exists():
+                    temporary.unlink(missing_ok=True)
+                elif owns_destination:
+                    path.unlink(missing_ok=True)
+            self._staged_readback = None
+            self._register_readback_at_publish = False
+
+        add_undo(withdraw_hook)
+        add_undo(withdraw_file)
+        if write_initial or self._installed_hooks:
+            staged = self._write_readback_file(target)
+            if staged[1].exists():
+                staged[0].unlink()
+                staged = None
+            else:
+                owns_destination = True
+        self._staged_readback = staged
+        self._register_readback_at_publish = register_exit_hook
 
     def publish_readback_installation(self) -> None:
-        staged = self._staged_readback
-        if staged is not None:
-            temporary, path = staged
-            try:
-                os.replace(temporary, path)
-            except BaseException:
-                if not temporary.exists():
-                    path.unlink(missing_ok=True)
-                raise
+        if self._staged_readback is not None:
+            os.replace(*self._staged_readback)
             self._staged_readback = None
+        if self._register_readback_at_publish:
+            self._atexit_registered = True
+            atexit.register(self._persist_readback)
+            self._register_readback_at_publish = False
         self._readback_pending = False
 
     def release_readback(self) -> None:
@@ -446,16 +458,16 @@ class FrameworkOperatorIntegration:
     ) -> bool:
         """Persist the readback file; return ``False`` when no directory is configured."""
 
-        if directory is None:
-            directory = self._effective_readback_dir()
-        if not directory:
-            return False
         # The lock is reentrant so ``readback`` can take it here.  Holding it
         # across the whole write serializes this method with
         # ``release_readback``: a released integration never writes a file, and
         # two callers never share one temporary path.
         with self._lock:
             if self._readback_released or self._readback_pending:
+                return False
+            if directory is None:
+                directory = self._effective_readback_dir()
+            if not directory:
                 return False
             if not self._atexit_registered:
                 atexit.register(self._persist_readback)

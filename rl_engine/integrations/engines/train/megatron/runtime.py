@@ -1240,8 +1240,18 @@ def _prepare_megatron_integration(
     readback_dir: str | None,
     transaction: MegatronInstallTransaction,
 ) -> MegatronIntegration:
-    existing = check_megatron_install_compatibility(plan, readback_dir)
+    export_readback = bool(transaction.pending_env)
+    existing = check_megatron_install_compatibility(
+        plan, readback_dir, export_readback=export_readback
+    )
     if existing is not None:
+        if (
+            export_readback
+            and readback_dir
+            and existing.matches_readback(None)
+            and not os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
+        ):
+            transaction.readback_backfill = (existing, readback_dir)
         return existing
     return _install_megatron_integration(
         plan,
@@ -1261,14 +1271,12 @@ def check_megatron_install_compatibility(
             raise RuntimeError("active Megatron integration has an unexpected type")
         if existing.plan != plan:
             raise RuntimeError("Megatron integration is already installed with another plan")
-        matches_readback = existing.matches_readback(readback_dir)
-        if (
+        matches_readback = existing.matches_readback(readback_dir) or (
             export_readback
-            and readback_dir
-            and not os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
+            and bool(readback_dir)
             and existing.matches_readback(None)
-        ):
-            matches_readback = True
+            and not os.getenv("RL_KERNEL_READBACK_DIR", "").strip()
+        )
         if not matches_readback:
             raise RuntimeError(
                 "Megatron integration is already installed with another readback directory"

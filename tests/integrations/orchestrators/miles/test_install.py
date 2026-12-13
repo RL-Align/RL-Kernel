@@ -15,6 +15,7 @@ import threading
 import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 import torch
@@ -101,8 +102,8 @@ def _assert_failed_install_restores_environment(monkeypatch, previous, install):
     snapshot = dict(os.environ)
 
     def failing_install(*args, **kwargs):
-        assert os.environ["RL_KERNEL_FFN_CASE"] == "P/P"
-        assert os.environ["RL_KERNEL_LOGP_CASE"] == "P/P"
+        assert dict(os.environ) == snapshot
+        assert kwargs["plan"] == _NATIVE_PLAN
         raise RuntimeError("install failed")
 
     monkeypatch.setattr(install_module, "initialize_from_environment", failing_install)
@@ -940,8 +941,10 @@ def test_install_log_handler_failure_rolls_back_install(
         def emit(self, record):
             assert record.getMessage().startswith("miles integration installed:")
             assert get_active_integration("megatron") is existing
-            [published] = tmp_path.glob("*.json" if reuse else "*.tmp")
-            assert json.loads(published.read_bytes())["installed_hooks"]["attention"]
+            assert {path: path.read_bytes() for path in tmp_path.iterdir()} == previous_files
+            assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
+            assert len(registered) == int(reuse)
+            assert not unregistered
             raise RuntimeError("installation log interrupted")
 
     handler = FailingHandler()
@@ -959,8 +962,8 @@ def test_install_log_handler_failure_rolls_back_install(
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == previous_files
     assert canonical_checkpoint.attention.forward is previous_forward
     assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == previous_env
-    assert unregistered == ([] if reuse else registered)
-    assert len(registered) == 1
+    assert not unregistered
+    assert len(registered) == int(reuse)
 
     retry = miles_install_entry()
     assert get_active_integration("megatron") is retry
@@ -1090,11 +1093,7 @@ def test_failed_install_rolls_back_only_the_synced_environment(monkeypatch, tmp_
     config = _enabled_config(_NATIVE_PLAN, readback_dir=str(tmp_path))
 
     def failing_install(*args, **kwargs):
-        assert set(os.environ) - snapshot == {
-            "RL_KERNEL_FFN_CASE",
-            "RL_KERNEL_LOGP_CASE",
-            "RL_KERNEL_READBACK_DIR",
-        }
+        assert set(os.environ) == snapshot
         monkeypatch.setenv("UNRELATED_ADDED", "during")
         monkeypatch.setenv("UNRELATED_UPDATED", "during")
         raise RuntimeError("install failed")
@@ -1259,9 +1258,8 @@ def test_staged_install_waits_for_log_outcome(
         else:
             second_logged.set()
             if fail_first:
-                assert len(unregistered) == 1
-                assert unregistered == registered[:1]
-                assert registered[1].__self__ is not registered[0].__self__
+                assert not registered
+                assert not unregistered
                 assert get_active_integration("megatron") is None
             if fail_second:
                 raise RuntimeError("second log failed")
@@ -1398,7 +1396,7 @@ def test_fork_unwinds_install_while_parent_logger_is_blocked(
             assert not list(tmp_path.glob("*.json"))
             assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
             assert not hasattr(canonical_checkpoint.attention, megatron_runtime._PATCH_MARKER)
-            assert len(unregistered) == 1
+            assert not unregistered
             assert registered == unregistered
             assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
         except BaseException:
@@ -1414,7 +1412,7 @@ def test_fork_unwinds_install_while_parent_logger_is_blocked(
             child = executor.submit(fork_child)
             assert child.result(timeout=10) == 0
             assert not parent.done()
-            assert len(registered) == 1
+            assert not registered
             assert not unregistered
         finally:
             resume.set()
@@ -1423,7 +1421,7 @@ def test_fork_unwinds_install_while_parent_logger_is_blocked(
                 parent.result(timeout=10)
             assert not list(tmp_path.iterdir())
             assert registered == unregistered
-            assert len(unregistered) == 1
+            assert not unregistered
             assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
             assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
             assert get_active_integration("megatron") is None
@@ -1431,3 +1429,230 @@ def test_fork_unwinds_install_while_parent_logger_is_blocked(
             assert parent.result(timeout=10) is get_active_integration("megatron")
             [path] = tmp_path.iterdir()
             assert json.loads(path.read_bytes())["worker"]["pid"] == os.getpid()
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["fresh", "backfill"])
+@pytest.mark.parametrize("entry", ["callback", "config"])
+def test_waiting_backfill_cannot_use_uncommitted_readback(
+    monkeypatch, request, tmp_path, canonical_checkpoint, entry, reuse
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    destination = str(tmp_path / "workers")
+
+    def install_at(directory):
+        if entry == "callback":
+            return custom_megatron_init(
+                _callback_args(rl_kernel_miles_enabled="1", rl_kernel_readback_dir=directory)
+            )
+        return install_from_config(
+            _enabled_config(_NATIVE_PLAN, directory),
+            attention_classes=[canonical_checkpoint.attention],
+            ffn_classes=[],
+        )
+
+    existing = install_at(None) if reuse else None
+    before = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    parked, waiting, resume = (threading.Event() for _ in range(3))
+    observed = []
+
+    class GateEvent(threading.Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    def log(*args, **kwargs):
+        observed.append(get_active_integration("megatron"))
+        if len(observed) == 1:
+            parked.set()
+            assert resume.wait(timeout=10)
+        raise RuntimeError("log failed")
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=3) as executor:
+        patch.setattr(state, "Event", GateEvent)
+        patch.setattr(install_module.logger, "info", log)
+        first = executor.submit(install_at, destination)
+        try:
+            assert parked.wait(timeout=10)
+            second = executor.submit(install_at, destination)
+            assert waiting.wait(timeout=10)
+            assert not second.done()
+            assert observed == [existing]
+            if existing is not None:
+                route = executor.submit(existing._persist_readback)
+                assert route.result(timeout=10) is False
+            assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+            assert not list(tmp_path.iterdir())
+            assert not registered
+        finally:
+            resume.set()
+        for installation in (first, second):
+            with pytest.raises(RuntimeError, match="log failed"):
+                installation.result(timeout=10)
+
+    assert observed == [existing, existing]
+    assert get_active_integration("megatron") is existing
+    assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+    assert not list(tmp_path.iterdir())
+    assert registered == unregistered == []
+
+    retry = install_at(destination)
+    assert get_active_integration("megatron") is retry
+    assert (retry is existing) is reuse
+    assert install_at(destination) is retry
+    assert os.environ["RL_KERNEL_READBACK_DIR"] == destination
+    assert registered == [retry._persist_readback]
+    [readback] = (tmp_path / "workers").iterdir()
+    assert json.loads(readback.read_bytes())["installed_hooks"]["attention"]
+    redirected = tmp_path / "redirected"
+    monkeypatch.setenv("RL_KERNEL_READBACK_DIR", str(redirected))
+    assert retry._persist_readback()
+    assert not redirected.exists()
+
+
+@pytest.mark.parametrize("boundary", ["rename", "snapshot", "snapshot-transient-unlink"])
+def test_commit_sigint_restores_published_state(
+    monkeypatch, request, tmp_path, canonical_checkpoint, boundary
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "stale")
+    before = {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES}
+    previous_snapshot = state._PUBLISHED_SNAPSHOT
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_logp_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    replace = os.replace
+    unlink = Path.unlink
+    interrupted = False
+    unlinks, visible_registrations = [], []
+
+    def interrupt():
+        nonlocal interrupted
+        interrupted = True
+        assert len(list(tmp_path.glob("*.json"))) == 1
+        signal.raise_signal(signal.SIGINT)
+
+    def replace_then_interrupt(source, destination):
+        replace(source, destination)
+        if not interrupted:
+            assert get_active_integration("megatron") is None
+            assert not registered
+            assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+            interrupt()
+
+    def trace_publication(frame, event, arg):
+        if frame.f_code is not state._publish_megatron_install.__code__:
+            return None
+        if (
+            event == "line"
+            and not interrupted
+            and state._PUBLISHED_SNAPSHOT is not previous_snapshot
+        ):
+            visible_registrations.append(get_active_integration("megatron"))
+            assert len(registered) == 1
+            assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
+            interrupt()
+        return trace_publication
+
+    def check_unlink(path, *args, **kwargs):
+        if path.suffix == ".json":
+            assert state._PUBLISHED_SNAPSHOT is previous_snapshot
+            assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+            unlinks.append(path)
+            if boundary == "snapshot-transient-unlink" and len(unlinks) == 1:
+                raise PermissionError("transient unlink failure")
+        return unlink(path, *args, **kwargs)
+
+    old_trace = sys.gettrace()
+    old_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", check_unlink)
+            if boundary == "rename":
+                patch.setattr(os, "replace", replace_then_interrupt)
+            else:
+                sys.settrace(trace_publication)
+            with pytest.raises(KeyboardInterrupt):
+                custom_megatron_init(args)
+    finally:
+        sys.settrace(old_trace)
+        signal.signal(signal.SIGINT, old_sigint)
+
+    assert interrupted
+    assert visible_registrations == ([] if boundary == "rename" else [None])
+    assert len(unlinks) == (2 if boundary == "snapshot-transient-unlink" else 1)
+    assert state._PUBLISHED_SNAPSHOT is previous_snapshot
+    assert get_active_integration("megatron") is None
+    assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
+    assert not list(tmp_path.iterdir())
+    assert registered == unregistered
+    assert canonical_checkpoint.attention.forward is canonical_checkpoint.native_forward
+    assert not hasattr(canonical_checkpoint.attention, megatron_runtime._PATCH_MARKER)
+    canonical_checkpoint.assert_clean()
+    retry = custom_megatron_init(args)
+    assert get_active_integration("megatron") is retry
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+@pytest.mark.parametrize("entry", ["callback", "config"])
+def test_linear_logp_provider_cannot_see_uncommitted_route(
+    monkeypatch, request, tmp_path, canonical_checkpoint, entry
+):
+    registered, unregistered = _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "P/P")
+    provider_module = importlib.import_module(megatron_runtime._provider_impl.__module__)
+    backend_calls = []
+    parked, resume = (threading.Event() for _ in range(2))
+
+    def provider_backend(request, **kwargs):
+        backend_calls.append(request)
+
+    def log(*args, **kwargs):
+        parked.set()
+        assert resume.wait(timeout=10)
+        raise RuntimeError("install log failed")
+
+    def install():
+        if entry == "callback":
+            return custom_megatron_init(
+                _callback_args(
+                    rl_kernel_miles_enabled="1",
+                    rl_kernel_logp_case="R/R",
+                    rl_kernel_readback_dir=str(tmp_path),
+                )
+            )
+        return install_from_config(
+            _enabled_config(IntegrationPlan.from_case_ids(logp="R/R"), str(tmp_path)),
+            attention_classes=[canonical_checkpoint.attention],
+            ffn_classes=[],
+        )
+
+    def read_provider():
+        assert get_active_integration("megatron") is None
+        with pytest.raises(RuntimeError, match="production Megatron logp route"):
+            provider_module.provider(object())
+        assert os.environ["RL_KERNEL_LOGP_CASE"] == "P/P"
+
+    monkeypatch.setattr(provider_module, "_provider_impl", provider_backend)
+    monkeypatch.setattr(install_module.logger, "info", log)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        installer = executor.submit(install)
+        try:
+            assert parked.wait(timeout=10)
+            executor.submit(read_provider).result(timeout=10)
+            assert not registered
+            assert not list(tmp_path.iterdir())
+        finally:
+            resume.set()
+        with pytest.raises(RuntimeError, match="install log failed"):
+            installer.result(timeout=10)
+
+    read_provider()
+    assert not backend_calls
+    assert registered == unregistered == []
+    assert "RL_KERNEL_READBACK_DIR" not in os.environ
+    assert not list(tmp_path.iterdir())
