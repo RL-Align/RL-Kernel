@@ -238,6 +238,33 @@ def test_common_and_vime_providers_keep_separate_strict_mode_and_provenance(
         clear_active_integration("megatron")
 
 
+@pytest.mark.parametrize("active", [False, True], ids=["standalone", "megatron"])
+def test_vime_strict_in_auto_mode_rejects_logits_only_input(monkeypatch, active):
+    from rl_engine.integrations.common.state import clear_active_integration
+    from rl_engine.integrations.engines.train.megatron import operators
+
+    monkeypatch.setenv("RL_KERNEL_MODE", "auto")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+    monkeypatch.setattr(operators, "_require_nvidia_cuda", lambda *_args: None)
+    clear_active_integration("megatron")
+    try:
+        if active:
+            _install_logp_route(monkeypatch, "R/P")
+        request = _structural_request(
+            context=None,
+            logits=torch.zeros(2, 6),
+            metadata={"real_vocab_size": 5, "padded_vocab_size": 6, "num_vocab_tiles": 1},
+        )
+
+        with pytest.raises(RuntimeError, match="missing.*structural"):
+            vime_provider.provider(request)
+        result = common_provider.provider(request)
+        assert result.provenance["execution"]["role"] == "common_linear_logp"
+    finally:
+        clear_active_integration("megatron")
+
+
 @pytest.mark.parametrize("metadata_mode", ["none", "absent", "null_tp"])
 def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
     request = _structural_request()
