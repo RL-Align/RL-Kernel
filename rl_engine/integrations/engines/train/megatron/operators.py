@@ -654,8 +654,7 @@ class MegatronFFNOperator:
         tp_world = int(parallel_state.get_tensor_model_parallel_world_size())
         if cp_world != 1 or tp_world != 1:
             raise RuntimeError(
-                "strict Ascend FFN requires TP=1 and CP=1, "
-                f"got TP={tp_world} CP={cp_world}"
+                "strict Ascend FFN requires TP=1 and CP=1, " f"got TP={tp_world} CP={cp_world}"
             )
         hidden_states = _fused_rms_norm_input(module.linear_fc1, hidden_states, "linear_fc1")
         gate, up = _split_gate_up(_weight(module.linear_fc1, "linear_fc1"), "linear_fc1")

@@ -8,11 +8,11 @@ import torch
 
 import rl_engine.integrations.common.operators as common_operators
 import rl_engine.integrations.engines.train.megatron.operators as megatron_operators
+import rl_engine.integrations.engines.train.megatron.runtime as megatron_runtime
 from rl_engine.integrations.engines.train.megatron.operators import (
     MegatronAttentionOperator,
     MegatronFFNOperator,
 )
-import rl_engine.integrations.engines.train.megatron.runtime as megatron_runtime
 from rl_engine.integrations.engines.train.megatron.runtime import (
     _CanonicalColumnProjection,
     _patch_strict_attention_projections,
@@ -174,9 +174,7 @@ def test_npu_ffn_uses_separate_ascend_linears(monkeypatch):
     assert calls == [(5, 4), (5, 4), (4, 5)]
     assert bias is None
     assert output.shape == (2, 1, 4)
-    assert operator.provenance["execution"]["actual_backend"] == (
-        "rlkernel.ascend.det_gemm_swiglu"
-    )
+    assert operator.provenance["execution"]["actual_backend"] == ("rlkernel.ascend.det_gemm_swiglu")
 
 
 def _install_fake_megatron(monkeypatch, tp_world: int = 1):

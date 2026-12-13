@@ -738,8 +738,7 @@ def _patch_strict_attention_projections(
         if _tensor_on_npu(input_2d):
             if column_tp_world not in (None, 1):
                 raise RuntimeError(
-                    "strict Ascend Attention projection requires TP=1, "
-                    f"got TP={column_tp_world}"
+                    "strict Ascend Attention projection requires TP=1, " f"got TP={column_tp_world}"
                 )
             if canonical_cp.current_layout() is not None:
                 raise RuntimeError("strict Ascend Attention projection requires CP=1")
