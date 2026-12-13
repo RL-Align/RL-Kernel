@@ -25,6 +25,8 @@ import torch
 
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
+OPERATOR_EXECUTION_MODES = frozenset({"eager", "compiled_cuda_graph", "compiled_hip_graph"})
+
 
 @dataclass(frozen=True)
 class OperatorReadback:
@@ -307,7 +309,7 @@ class FrameworkOperatorIntegration:
                 f"{self.framework} {normalized} execution evidence did not use "
                 "the installed RL-Kernel operator"
             )
-        if execution_mode not in {"eager", "compiled_cuda_graph", "compiled_hip_graph"}:
+        if execution_mode not in OPERATOR_EXECUTION_MODES:
             raise ValueError(f"unknown execution mode {execution_mode!r}")
         backend_id = getattr(selected, "backend_id", None)
         if not isinstance(backend_id, str) or not backend_id.strip():
@@ -412,10 +414,7 @@ class FrameworkOperatorIntegration:
     def matches_readback(self, readback_dir: str | None) -> bool:
         """Whether the caller requests the same dynamic, pinned, or disabled setting."""
 
-        from rl_engine.integrations.common.state import (
-            MegatronInstallTransaction,
-            read_committed,
-        )
+        from rl_engine.integrations.common.state import MegatronInstallTransaction, read_committed
 
         requested = None if readback_dir is None else readback_dir.strip()
 
@@ -425,7 +424,6 @@ class FrameworkOperatorIntegration:
             return self._readback_dir == requested
 
         return read_committed(lambda: self._readback_dir == requested, matches_before_commit)
-
 
     def stage_readback_installation(
         self,

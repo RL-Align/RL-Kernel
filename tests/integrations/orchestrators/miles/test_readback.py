@@ -7,10 +7,9 @@ import json
 
 import pytest
 
-from rl_engine.integrations.common.runtime import worker_node_key
+from rl_engine.integrations.common.runtime import OperatorReadback, worker_node_key
 from rl_engine.integrations.orchestrators.miles.readback import audit_readbacks, main
-
-_MODULES = ("attention", "ffn", "logp")
+from rl_engine.runtime.plan import IntegrationPlan
 
 
 def _readback(
@@ -22,17 +21,10 @@ def _readback(
     target: str = "training",
     framework: str = "megatron",
 ) -> dict:
-    resolved = cases or {module: "P/P" for module in _MODULES}
     return {
         "framework": framework,
         "target": target,
-        "plan": {
-            "schema_version": "rlkernel.debug_matrix.v1",
-            "cases": {
-                module: {"module": module, "case_id": case_id}
-                for module, case_id in resolved.items()
-            },
-        },
+        "plan": IntegrationPlan.from_case_ids(**(cases or {})).to_dict(),
         "installed_hooks": hooks or {},
         "operators": operators or {},
         "fallbacks": fallbacks or [],
@@ -54,12 +46,16 @@ def _healthy_logp_r(
 ) -> dict:
     operators = (
         {
-            "logp": {
-                "implementation": "rl_kernel",
-                "backend_id": "pytorch-vocab-parallel-logp",
-                "call_count": 4,
-                "provenance": {"runtime_platform": "cuda", "triton_used": False},
-            }
+            "logp": OperatorReadback(
+                framework=framework,
+                target=target,
+                module="logp",
+                case_id=case_id,
+                implementation="rl_kernel",
+                backend_id="pytorch-vocab-parallel-logp",
+                call_count=4,
+                provenance={"runtime_platform": "cuda", "triton_used": False},
+            ).to_dict()
         }
         if executed
         else {}
@@ -269,18 +265,128 @@ def test_rl_kernel_route_without_hook_is_reported(tmp_path):
     assert any("no installed hook" in problem for problem in report.workers[0].problems)
 
 
-@pytest.mark.parametrize("hook", [None, "", "   ", 7])
-def test_rl_kernel_route_with_an_invalid_hook_is_reported(tmp_path, hook):
+@pytest.mark.parametrize(
+    ("module", "hook"),
+    [
+        ("logp", None),
+        ("logp", ""),
+        ("logp", " \t\n"),
+        ("logp", True),
+        ("attention", 7),
+        ("ffn", {}),
+    ],
+)
+def test_invalid_hook_is_reported_for_any_module(tmp_path, module, hook):
     payload = _healthy_logp_r()
-    payload["installed_hooks"]["logp"] = hook
+    payload["installed_hooks"][module] = hook
     _write(tmp_path, 101, payload)
 
     report = audit_readbacks(tmp_path)
 
     assert not report.healthy
     assert report.workers[0].problems == (
-        f"logp: RL-Kernel route selected but installed hook {hook!r} is not a non-empty string",
+        f"installed_hooks.{module}: hook ID {hook!r} is not a non-empty string",
     )
+
+
+@pytest.mark.parametrize(
+    ("case_id", "worker_count"),
+    [("P/P", 1), ("P/P", 2), ("R/P", 2)],
+    ids=["native-alone", "matching-native", "mixed-routes"],
+)
+def test_invalid_logp_hook_does_not_count_as_a_valid_plan(tmp_path, case_id, worker_count):
+    payload = _readback(cases={"logp": case_id})
+    payload["installed_hooks"]["logp"] = 42
+    _write(tmp_path, 101, payload)
+    if worker_count == 2:
+        _write(tmp_path, 102, _readback())
+
+    report = audit_readbacks(tmp_path, expected_workers=worker_count)
+    malformed, *peers = report.workers
+
+    assert report.problems == ()
+    assert not report.healthy, (report.healthy, malformed.problems)
+    assert malformed.problems == ("installed_hooks.logp: hook ID 42 is not a non-empty string",)
+    assert all(not peer.problems for peer in peers)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("call_count", True),
+        ("module", "ffn"),
+        ("case_id", "P/P"),
+        ("framework", "sglang"),
+        ("target", "rollout"),
+        ("implementation", False),
+        ("backend_id", []),
+        ("execution_mode", "invalid"),
+        ("provenance", []),
+    ],
+)
+def test_invalid_execution_record_does_not_count_as_a_valid_plan(tmp_path, field, value):
+    payload = _healthy_logp_r()
+    payload["operators"]["logp"][field] = value
+    _write(tmp_path, 101, payload)
+    _write(tmp_path, 102, _readback())
+
+    report = audit_readbacks(tmp_path, expected_workers=2, require_execution=True)
+    malformed, peer = report.workers
+
+    assert not report.healthy
+    assert [message.split(":")[0] for message in malformed.problems] == [f"operators.logp.{field}"]
+    assert not peer.problems
+    assert report.problems == ()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [(None, None), ("module", "ffn"), ("case_id", "P/P"), ("implementation", "rl_kernel")],
+    ids=["matching", "module-mismatch", "case-mismatch", "implementation-mismatch"],
+)
+def test_execution_record_matches_the_plan_for_a_production_route(tmp_path, field, value):
+    record = OperatorReadback(
+        framework="megatron",
+        target="training",
+        module="logp",
+        case_id="P/R",
+        implementation="production",
+        backend_id="megatron.production.logp",
+        call_count=1,
+    ).to_dict()
+    if field is not None:
+        record[field] = value
+    _write(tmp_path, 101, _readback(cases={"logp": "P/R"}, operators={"logp": record}))
+
+    report = audit_readbacks(tmp_path, require_execution=True)
+    (worker,) = report.workers
+
+    if field is None:
+        assert report.healthy
+    else:
+        assert worker.problems[0].startswith(f"operators.logp.{field}:")
+
+
+def test_execution_record_cannot_report_an_unknown_operator(tmp_path):
+    payload = _healthy_logp_r()
+    payload["operators"]["other"] = dict(payload["operators"]["logp"], module="other")
+    _write(tmp_path, 101, payload)
+
+    report = audit_readbacks(tmp_path, require_execution=True)
+
+    assert not report.healthy
+    assert report.workers[0].problems == ("operators.other: unknown operator",)
+
+
+def test_strict_readback_compares_valid_execution_plans(tmp_path):
+    _write(tmp_path, 101, _healthy_logp_r())
+    _write(tmp_path, 102, _readback())
+
+    report = audit_readbacks(tmp_path, expected_workers=2, require_execution=True)
+
+    assert not report.healthy
+    assert all(not worker.problems for worker in report.workers)
+    assert report.problems == ("workers disagree on the integration plan",)
 
 
 def test_rl_kernel_route_that_never_executed_is_reported(tmp_path):
@@ -416,7 +522,112 @@ def test_inconsistent_plans_are_reported(tmp_path):
     report = audit_readbacks(tmp_path)
 
     assert not report.healthy
-    assert any("disagree on the integration plan" in problem for problem in report.problems)
+    assert all(not worker.problems for worker in report.workers)
+    assert report.problems == ("workers disagree on the integration plan",)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda payload: payload["plan"]["cases"].update(logp="R/P"),
+            "case record is not an object",
+        ),
+        (lambda payload: payload["plan"]["cases"]["logp"].pop("case_id"), "invalid case_id"),
+        (lambda payload: payload["plan"]["cases"].pop("ffn"), "plan modules are"),
+        (
+            lambda payload: payload["plan"]["cases"]["logp"].update(module="ffn"),
+            "plan.cases.logp.module",
+        ),
+        (
+            lambda payload: payload["plan"]["cases"]["logp"].update(module=[]),
+            "plan.cases.logp.module",
+        ),
+        (
+            lambda payload: payload["plan"]["cases"]["logp"].update(training_implementation=1),
+            "plan.cases.logp.training_implementation",
+        ),
+        (
+            lambda payload: payload["plan"]["cases"]["logp"].update(
+                rollout_implementation="rl_kernel"
+            ),
+            "plan.cases.logp.rollout_implementation",
+        ),
+        (
+            lambda payload: payload["plan"]["cases"]["logp"].update(diagnostic_axes=[False]),
+            "plan.cases.logp.diagnostic_axes",
+        ),
+        (
+            lambda payload: payload["plan"]["cases"]["logp"].pop("purpose"),
+            "plan.cases.logp: expected fields",
+        ),
+        (
+            lambda payload: payload["plan"]["cases"]["logp"].update(extra="unexpected"),
+            "plan.cases.logp: expected fields",
+        ),
+        (lambda payload: payload["plan"].update(extra=True), "plan fields must be"),
+        (lambda payload: payload.update(installed_hooks=[]), "installed_hooks is missing"),
+    ],
+    ids=[
+        "case-shape",
+        "case-id-missing",
+        "missing-module",
+        "module-mismatch",
+        "module-type",
+        "training-type",
+        "rollout-mismatch",
+        "axes-element-type",
+        "missing-field",
+        "extra-case-field",
+        "extra-plan-field",
+        "invalid-readback-shape",
+    ],
+)
+def test_malformed_readback_does_not_report_disagreement(tmp_path, mutate, message):
+    _write(tmp_path, 101, _readback())
+    payload = _healthy_logp_r()
+    mutate(payload)
+    _write(tmp_path, 102, payload)
+
+    report = audit_readbacks(tmp_path, expected_workers=2)
+
+    assert not report.healthy
+    assert not report.workers[0].problems
+    assert any(message in problem for problem in report.workers[1].problems)
+    assert report.problems == ()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("module", "ffn"),
+        ("schema_version", []),
+        ("schema_version", "invalid"),
+        ("schema_version", True),
+        ("schema_version", "rlkernel.debug_matrix.v2"),
+    ],
+    ids=["module-mismatch", "version-list", "version-str", "version-bool", "wrong-version"],
+)
+@pytest.mark.parametrize("with_valid_worker", [False, True], ids=["solo", "mixed"])
+def test_invalid_plan_reports_worker_diagnostic(tmp_path, field, value, with_valid_worker):
+    malformed = _healthy_logp_r()
+    plan = malformed["plan"]
+    if field == "module":
+        plan["cases"]["logp"][field] = value
+        message = "plan.cases.logp.module"
+    else:
+        plan[field] = value
+        message = "plan.schema_version"
+    _write(tmp_path, 101, malformed)
+    if with_valid_worker:
+        _write(tmp_path, 102, _readback())
+
+    report = audit_readbacks(tmp_path, expected_workers=2 if with_valid_worker else 1)
+
+    assert not report.healthy
+    assert len(report.workers[0].problems) == 1
+    assert message in report.workers[0].problems[0]
+    assert report.problems == ()
 
 
 def test_unexpected_file_name_is_reported(tmp_path):
@@ -462,6 +673,10 @@ def test_non_utf8_readback_file_is_reported(tmp_path):
             lambda payload: payload.update(installed_hooks=[]),
             "installed_hooks is missing or not an object",
         ),
+        (
+            lambda payload: payload["installed_hooks"].update(unknown="U.forward"),
+            "installed_hooks has unknown module 'unknown'",
+        ),
         (lambda payload: payload.update(operators=[]), "operators is missing or not an object"),
         (
             lambda payload: payload["operators"].update(logp="R/P"),
@@ -474,14 +689,18 @@ def test_malformed_payload_shapes_are_reported(tmp_path, mutate, message):
     payload = _healthy_logp_r()
     mutate(payload)
     _write(tmp_path, 101, payload)
+    _write(tmp_path, 102, _readback())
 
-    report = audit_readbacks(tmp_path)
+    report = audit_readbacks(tmp_path, expected_workers=2)
+    malformed, peer = report.workers
 
     assert not report.healthy
-    assert any(message in problem for problem in report.workers[0].problems)
+    assert any(message in problem for problem in malformed.problems)
+    assert not peer.problems
+    assert report.problems == ()
 
 
-@pytest.mark.parametrize("case_id", ["invalid", "", None])
+@pytest.mark.parametrize("case_id", ["invalid", "", None, " R/P", "r/p", "R/P\n"])
 def test_invalid_case_id_is_reported(tmp_path, case_id):
     payload = _healthy_logp_r()
     payload["plan"]["cases"]["logp"]["case_id"] = case_id
@@ -598,3 +817,120 @@ def test_training_side_routes_require_evidence(tmp_path, case_id):
 
     assert not report.healthy
     assert any("never executed" in problem for problem in report.workers[0].problems)
+
+
+@pytest.mark.parametrize(
+    ("record_fields", "provenance_fields", "message"),
+    [
+        ({"backend_id": "foreign.logp"}, {}, "not an RL-Kernel backend"),
+        ({}, {"runtime_platform": "cpu"}, "not cuda/rocm"),
+        (None, {}, "never executed"),
+        ({}, {"actual_backend": "megatron.production.logp"}, "actual_backend"),
+        ({}, {"actual_backend": []}, "actual_backend"),
+        ({}, {"fallback_used": True}, "fallback_used"),
+        ({}, {"fallback_used": 0}, "fallback_used"),
+        ({"call_count": True}, {}, "call_count"),
+        ({"execution_mode": "compiled_hip_graph"}, {}, "execution_mode"),
+        (
+            {"execution_mode": "compiled_cuda_graph"},
+            {"runtime_platform": "rocm"},
+            "execution_mode",
+        ),
+        (
+            {"execution_mode": "compiled_cuda_graph"},
+            {"runtime_platform": "cpu"},
+            "execution_mode",
+        ),
+        ({}, {"result": {"actual_backend": "torch.native"}}, "actual_backend"),
+    ],
+)
+def test_invalid_execution_worker_is_excluded_from_plan_comparison(
+    tmp_path, record_fields, provenance_fields, message
+):
+    payload = _healthy_logp_r(executed=record_fields is not None)
+    if record_fields is not None:
+        record = payload["operators"]["logp"]
+        record.update(backend_id="rlkernel.adapter")
+        record.update(record_fields)
+        record["provenance"].update(provenance_fields)
+    _write(tmp_path, 101, payload)
+    _write(tmp_path, 102, _readback())
+
+    report = audit_readbacks(tmp_path, expected_workers=2, require_execution=True)
+    invalid, peer = report.workers
+
+    assert not report.healthy
+    assert any(message in problem for problem in invalid.problems), invalid.problems
+    assert not peer.problems
+    assert report.problems == ()
+
+
+@pytest.mark.parametrize(
+    ("platform", "mode", "backend"),
+    [
+        ("cuda", "compiled_cuda_graph", "rlkernel.cuda.logp"),
+        ("rocm", "compiled_hip_graph", "rlkernel.rocm.logp"),
+        ("rocm", "eager", "pytorch-vocab-parallel-logp"),
+    ],
+)
+def test_strict_readback_accepts_matching_execution_evidence(tmp_path, platform, mode, backend):
+    payload = _healthy_logp_r()
+    payload["operators"]["logp"].update(
+        backend_id="rlkernel.adapter",
+        execution_mode=mode,
+        provenance={
+            "runtime_platform": platform,
+            "actual_backend": backend,
+            "fallback_used": False,
+        },
+    )
+    _write(tmp_path, 101, payload)
+
+    assert audit_readbacks(tmp_path, require_execution=True).healthy
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value", "message"),
+    [
+        ("installed_hooks", {}, "no installed hook"),
+        ("fallbacks", [{"module": "logp", "reason": "native"}], "fallbacks recorded"),
+    ],
+)
+def test_invalid_installation_worker_is_excluded_from_plan_comparison(
+    tmp_path, field, invalid_value, message
+):
+    payload = _healthy_logp_r()
+    payload[field] = invalid_value
+    _write(tmp_path, 101, payload)
+    _write(tmp_path, 102, _readback())
+
+    report = audit_readbacks(tmp_path, expected_workers=2)
+
+    assert not report.healthy
+    assert any(message in problem for problem in report.workers[0].problems)
+    assert report.problems == ()
+
+
+@pytest.mark.parametrize(
+    ("mode", "valid"),
+    [("eager", True), ("compiled_cuda_graph", False), ("compiled_hip_graph", False)],
+)
+def test_production_execution_mode_matches_the_platform(tmp_path, mode, valid):
+    record = OperatorReadback(
+        framework="megatron",
+        target="training",
+        module="logp",
+        case_id="P/P",
+        implementation="production",
+        backend_id="megatron.production.logp",
+        call_count=1,
+        execution_mode=mode,
+        provenance={"runtime_platform": "cpu", "actual_backend": "megatron.production.logp"},
+    ).to_dict()
+    _write(tmp_path, 101, _readback(operators={"logp": record}))
+
+    report = audit_readbacks(tmp_path, require_execution=True)
+
+    assert report.healthy == valid
+    if not valid:
+        assert "execution_mode" in report.workers[0].problems[0]

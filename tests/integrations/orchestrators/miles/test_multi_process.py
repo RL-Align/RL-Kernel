@@ -306,9 +306,9 @@ def test_fork_during_megatron_install_discards_pending_patches(tmp_path, monkeyp
         patch_forward(cls, integration=integration, module=module)
         fork_child(integration)
 
-    def fork_then_publish(tx):
+    def fork_then_publish(tx, check_sigint):
         fork_child(tx.integration)
-        publish(tx)
+        publish(tx, check_sigint)
 
     if during_patch:
         monkeypatch.setattr(runtime, "_patch_forward", patch_then_fork)
@@ -361,10 +361,10 @@ def test_fork_resume_aborts_install_and_retries_once(tmp_path, monkeypatch, fork
         def forward(self, value):
             return value
 
-    def fork_then_publish(tx):
+    def fork_then_publish(tx, check_sigint):
         if fork_point == "before_publish" and child_pid is None:
             fork_here()
-        publish(tx)
+        publish(tx, check_sigint)
 
     def check_owner_then_fork(transaction):
         check_owner(transaction)

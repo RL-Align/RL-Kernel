@@ -1402,7 +1402,10 @@ def test_custom_megatron_init_path_matches_miles_loader_format():
 
 @pytest.mark.parametrize(
     "declare",
-    [install_module.callback_arguments, getattr(custom_megatron_init, "add_arguments")],
+    [
+        install_module.callback_arguments,
+        custom_megatron_init.add_arguments,  # type: ignore[attr-defined]
+    ],
     ids=["callback_arguments", "custom_megatron_init.add_arguments"],
 )
 def test_callback_field_contract_declares_config_constants(declare):
@@ -1428,7 +1431,7 @@ def test_callback_field_contract_declares_config_constants(declare):
 
 
 def test_custom_megatron_init_exposes_callback_arguments():
-    assert getattr(custom_megatron_init, "add_arguments") is install_module.callback_arguments
+    assert custom_megatron_init.add_arguments is install_module.callback_arguments
 
 
 def test_custom_megatron_init_passes_callback_plan_to_the_installer(monkeypatch):
@@ -1647,9 +1650,9 @@ def test_fork_at_install_return_boundary_aborts_child(
         if child_pid is None and boundary.endswith("owner-check") and caller is publish.__code__:
             fork_now(tx)
 
-    def fork_then_publish(tx):
+    def fork_then_publish(tx, check_sigint):
         fork_now(tx)
-        publish(tx)
+        publish(tx, check_sigint)
 
     if boundary == "reuse-before-publish":
         monkeypatch.setattr(state, "_publish_megatron_install", fork_then_publish)

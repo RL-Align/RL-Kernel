@@ -55,9 +55,13 @@ python -m rl_engine.integrations.orchestrators.miles.readback /path/to/readback 
 The command exits 0 when the audited target has the expected number of distinct
 worker identities, the workers agree on one plan, no fallbacks were recorded,
 and every selected RL-Kernel route has an installed hook. Audit Megatron with
-the default training target, or SGLang and vLLM with `--target rollout`. Add `--require-execution` once training has run to also
-demand an execution record per RL-Kernel route (an RL-Kernel backend, a positive call
-count). Add `--json` for a machine-readable report.
+the default training target, or SGLang and vLLM with `--target rollout`.
+Add `--require-execution` after the run to require a positive call count and
+strict RL-Kernel backend evidence for every selected RL-Kernel route. Reported
+actual backends must identify RL-Kernel routes and fallback flags must be false.
+CUDA and HIP graph modes require CUDA and ROCm execution respectively. The
+audit compares plans from workers that pass all per-worker checks. Add `--json`
+for a machine-readable report.
 
 The readback file is a per-process snapshot: `call_count` is written when a route first
 executes and when its route or readback directory changes, plus once at process exit. A worker that

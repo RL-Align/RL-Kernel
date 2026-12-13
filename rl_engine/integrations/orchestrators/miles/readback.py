@@ -27,12 +27,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rl_engine.integrations.common.runtime import strict_route_problems, worker_node_key
+from rl_engine.integrations.common.runtime import (
+    OPERATOR_EXECUTION_MODES,
+    execution_platform_problem,
+    strict_route_problems,
+    worker_node_key,
+)
+from rl_engine.runtime.plan import Implementation, IntegrationPlan, OperatorAblationCase
 
 _MODULES = ("attention", "ffn", "logp")
-# The two characters in a case id describe training and rollout in that order, so
-# the segment that predicts execution depends on which target is being audited.
-_TARGET_ROUTE_INDEX = {"training": 0, "rollout": 1}
 _FRAMEWORKS = {"training": {"megatron"}, "rollout": {"sglang", "vllm"}}
 _FILE_NAME = re.compile(
     r"(?P<framework>[a-z]+)-(?P<target>[a-z]+)-(?P<pid>[0-9]+)"
@@ -40,8 +43,6 @@ _FILE_NAME = re.compile(
     r"(?P<process_id>[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*))?\.json"
 )
 WorkerIdentity = tuple[int] | tuple[str, int, str]
-
-_CASE_ID_PATTERN = re.compile(r"^[PR]/[PR]$")
 
 
 @dataclass(frozen=True)
@@ -94,16 +95,6 @@ class AuditReport:
         }
 
 
-def _route_for_target(case_id: str, target: str) -> str:
-    """Return the ``P``/``R`` segment that the audited target executes."""
-
-    try:
-        index = _TARGET_ROUTE_INDEX[target]
-    except KeyError as exc:
-        raise ValueError("target must be 'training' or 'rollout'") from exc
-    return case_id.split("/")[index].strip().upper()
-
-
 def _names_another_target(path: Path, target: str) -> bool:
     match = _FILE_NAME.fullmatch(path.name)
     if match is None:
@@ -145,32 +136,50 @@ def _worker_identity(
     return (node_key, pid, process_id), worker
 
 
-def _plan_cases(payload: dict[str, Any], problems: list[str]) -> dict[str, str]:
-    """Read the plan strictly; every malformed shape becomes an audit problem."""
+def _execution_record_problems(
+    record: dict[str, Any],
+    case: OperatorAblationCase,
+    framework: str,
+    target: str,
+) -> list[str]:
+    path = f"operators.{case.module}"
+    problems = []
+    for field, expected in (
+        ("framework", framework),
+        ("target", target),
+        ("module", case.module),
+        ("case_id", case.case_id),
+    ):
+        actual = record.get(field)
+        if actual != expected:
+            problems.append(f"{path}.{field}: expected {expected!r}, got {actual!r}")
 
-    plan = payload.get("plan")
-    if not isinstance(plan, dict):
-        problems.append("plan is missing or not an object")
-        return {}
-    cases_payload = plan.get("cases")
-    if not isinstance(cases_payload, dict):
-        problems.append("plan.cases is missing or not an object")
-        return {}
-    cases: dict[str, str] = {}
-    for module, case in cases_payload.items():
-        name = str(module)
-        if not isinstance(case, dict):
-            problems.append(f"{name}: case record is not an object")
-            cases[name] = ""
-            continue
-        raw_case_id = case.get("case_id")
-        case_id = raw_case_id.strip() if isinstance(raw_case_id, str) else ""
-        if not _CASE_ID_PATTERN.match(case_id):
-            problems.append(
-                f"{name}: invalid case_id {raw_case_id!r}; expected one of " "P/P, P/R, R/P or R/R"
-            )
-        cases[name] = case_id
-    return cases
+    expected_implementation = case.implementation_for(target).value
+    implementation = record.get("implementation")
+    if implementation != expected_implementation:
+        problems.append(
+            f"{path}.implementation: executed as {implementation!r}, "
+            f"not {expected_implementation!r}"
+        )
+    backend_id = record.get("backend_id")
+    if not isinstance(backend_id, str) or not backend_id.strip():
+        problems.append(f"{path}.backend_id: must be a non-empty string, got {backend_id!r}")
+    call_count = record.get("call_count")
+    if type(call_count) is not int:
+        problems.append(f"{path}.call_count: must be an integer, got {call_count!r}")
+    elif call_count <= 0:
+        problems.append(f"{path}: execution record has non-positive call_count {call_count}")
+    execution_mode = record.get("execution_mode")
+    if not isinstance(execution_mode, str) or execution_mode not in OPERATOR_EXECUTION_MODES:
+        problems.append(f"{path}.execution_mode: invalid execution mode {execution_mode!r}")
+    provenance = record.get("provenance")
+    if not isinstance(provenance, dict):
+        problems.append(f"{path}.provenance: must be an object")
+    elif expected_implementation == Implementation.PRODUCTION.value:
+        platform_problem = execution_platform_problem(execution_mode, provenance)
+        if platform_problem is not None:
+            problems.append(f"{path}.{platform_problem}")
+    return problems
 
 
 def _worker_record(
@@ -207,15 +216,25 @@ def _worker_record(
                     f"payload {field} {actual!r} does not match file name {field} {value!r}"
                 )
 
-    cases = _plan_cases(payload, problems)
-    if set(cases) != set(_MODULES):
-        problems.append(f"plan modules are {sorted(cases)}, expected {list(_MODULES)}")
+    try:
+        plan = IntegrationPlan.from_dict(payload.get("plan"))
+    except ValueError as exc:
+        plan = None
+        problems.append(str(exc))
+    cases = (
+        {module: case.case_id for module, case in plan.cases.items()} if plan is not None else {}
+    )
 
     hooks_payload = payload.get("installed_hooks")
     if not isinstance(hooks_payload, dict):
         problems.append("installed_hooks is missing or not an object")
         hooks_payload = {}
-    hooks = tuple(sorted(str(module) for module in hooks_payload))
+    for module, hook in hooks_payload.items():
+        if module not in _MODULES:
+            problems.append(f"installed_hooks has unknown module {module!r}")
+        if not isinstance(hook, str) or not hook.strip():
+            problems.append(f"installed_hooks.{module}: hook ID {hook!r} is not a non-empty string")
+    hooks = tuple(sorted(hooks_payload))
 
     operators_payload = payload.get("operators")
     if not isinstance(operators_payload, dict):
@@ -223,11 +242,25 @@ def _worker_record(
         operators_payload = {}
     operators: dict[str, str] = {}
     for module, record in operators_payload.items():
-        name = str(module)
         if not isinstance(record, dict):
-            problems.append(f"{name}: operator record is not an object")
+            problems.append(f"operators.{module}: operator record is not an object")
             continue
-        operators[name] = str(record.get("backend_id", ""))
+        operators[module] = str(record.get("backend_id", ""))
+        if not require_execution or plan is None:
+            continue
+        case = plan.cases.get(module)
+        if case is None:
+            problems.append(f"operators.{module}: unknown operator")
+            continue
+        record_problems = _execution_record_problems(record, case, framework, expected_target)
+        problems.extend(record_problems)
+        if (
+            not record_problems
+            and case.implementation_for(expected_target) is Implementation.RL_KERNEL
+        ):
+            problems.extend(
+                problem.description for problem in strict_route_problems(module, record)
+            )
 
     raw_fallbacks = payload.get("fallbacks")
     if not isinstance(raw_fallbacks, list):
@@ -235,29 +268,18 @@ def _worker_record(
         fallbacks: tuple[Any, ...] = ()
     else:
         fallbacks = tuple(raw_fallbacks)
-        if fallbacks:
-            problems.append(f"fallbacks recorded: {list(fallbacks)}")
 
-    for module, case_id in cases.items():
-        if not _CASE_ID_PATTERN.match(case_id):
-            continue
-        if _route_for_target(case_id, expected_target) != "R":
-            continue
-        hook = hooks_payload.get(module)
-        if module not in hooks_payload:
-            problems.append(f"{module}: RL-Kernel route selected but no installed hook")
-        elif not isinstance(hook, str) or not hook.strip():
-            problems.append(
-                f"{module}: RL-Kernel route selected but installed hook {hook!r} "
-                "is not a non-empty string"
-            )
-        if not require_execution:
-            continue
-        record = operators_payload.get(module)
-        if not isinstance(record, dict):
-            problems.append(f"{module}: RL-Kernel route selected but never executed")
-            continue
-        problems.extend(problem.description for problem in strict_route_problems(module, record))
+    if fallbacks:
+        problems.append(f"fallbacks recorded: {list(fallbacks)}")
+
+    if plan is not None:
+        for module, case in plan.cases.items():
+            if case.implementation_for(expected_target) is not Implementation.RL_KERNEL:
+                continue
+            if module not in hooks_payload:
+                problems.append(f"{module}: RL-Kernel route selected but no installed hook")
+            if require_execution and module not in operators_payload:
+                problems.append(f"{module}: RL-Kernel route selected but never executed")
 
     return WorkerRecord(
         path=path,
@@ -281,6 +303,8 @@ def _load(path: Path) -> tuple[dict[str, Any] | None, list[str]]:
         return None, [f"unreadable readback file: {exc}"]
     if not isinstance(payload, dict):
         return None, ["readback file is not a JSON object"]
+    if "readback_error" in payload:
+        return None, [f"readback persistence error: {payload['readback_error']}"]
     return payload, []
 
 
@@ -297,10 +321,10 @@ def audit_readbacks(
     another known target are ignored, every expected worker left a file under its own
     identity, the workers agree on one plan, no fallback was recorded, and each RL-Kernel
     route has an installed hook. ``require_execution`` additionally demands an
-    execution record per RL-Kernel route, which is meaningful once the target has run.
+    execution record per RL-Kernel route and checks every reported operator against the plan.
     """
     normalized_target = str(target).strip().lower()
-    if normalized_target not in _TARGET_ROUTE_INDEX:
+    if normalized_target not in _FRAMEWORKS:
         raise ValueError(f"target must be 'training' or 'rollout', got {target!r}")
     root = Path(directory)
     paths = sorted(root.glob("*.json")) if root.is_dir() else []
@@ -333,7 +357,7 @@ def audit_readbacks(
             continue
         workers.append(_worker_record(path, payload, normalized_target, require_execution))
 
-    plans = {tuple(sorted(worker.cases.items())) for worker in workers if worker.cases}
+    plans = {tuple(sorted(worker.cases.items())) for worker in workers if not worker.problems}
     if len(plans) > 1:
         problems.append("workers disagree on the integration plan")
 
@@ -389,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("directory", help="directory holding worker readback files")
     parser.add_argument("--expect-workers", type=int, default=None)
-    parser.add_argument("--target", default="training", choices=tuple(_TARGET_ROUTE_INDEX))
+    parser.add_argument("--target", default="training", choices=tuple(_FRAMEWORKS))
     parser.add_argument(
         "--require-execution",
         action="store_true",

@@ -11,7 +11,9 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from rl_engine.contracts.diagnostics.modules import module_debug_matrix
+from rl_engine.contracts.diagnostics.modules import DEBUG_MATRIX_SCHEMA_VERSION, module_debug_matrix
+
+_MODULES = ("attention", "ffn", "logp")
 
 
 class Implementation(str, Enum):
@@ -94,7 +96,7 @@ class IntegrationPlan:
 
     def __post_init__(self) -> None:
         normalized = dict(self.cases)
-        if set(normalized) != {"attention", "ffn", "logp"}:
+        if set(normalized) != set(_MODULES):
             raise ValueError("integration plan must define attention, ffn, and logp")
         for module, case in normalized.items():
             if not isinstance(case, OperatorAblationCase) or case.module != module:
@@ -117,6 +119,49 @@ class IntegrationPlan:
             }
         )
 
+    @classmethod
+    def from_dict(cls, payload: Any) -> IntegrationPlan:
+        """Parse the exact representation written by to_dict."""
+        if not isinstance(payload, dict):
+            raise ValueError("plan is missing or not an object")
+        version = payload.get("schema_version")
+        if type(version) is not str or version != DEBUG_MATRIX_SCHEMA_VERSION:
+            raise ValueError(
+                f"plan.schema_version must be {DEBUG_MATRIX_SCHEMA_VERSION!r}, got {version!r}"
+            )
+        if payload.keys() != {"schema_version", "cases"}:
+            raise ValueError("plan fields must be 'schema_version' and 'cases'")
+
+        records = payload["cases"]
+        if not isinstance(records, dict):
+            raise ValueError("plan.cases is missing or not an object")
+        if records.keys() != set(_MODULES):
+            raise ValueError(f"plan modules are {list(records)}, expected {list(_MODULES)}")
+
+        cases = {}
+        for module, record in records.items():
+            path = f"plan.cases.{module}"
+            if not isinstance(record, dict):
+                raise ValueError(f"{path}: case record is not an object")
+            case_id = record.get("case_id")
+            if not isinstance(case_id, str):
+                raise ValueError(f"{path}: invalid case_id {case_id!r}")
+            try:
+                case = operator_ablation_case(module, case_id)
+            except ValueError as exc:
+                raise ValueError(f"{path}: invalid case_id {case_id!r}") from exc
+            if case_id != case.case_id:
+                raise ValueError(f"{path}: invalid case_id {case_id!r}")
+            expected = case.to_dict()
+            if record.keys() != expected.keys():
+                raise ValueError(f"{path}: expected fields {sorted(expected)}, got {list(record)}")
+            for field, value in expected.items():
+                actual = record[field]
+                if type(actual) is not type(value) or actual != value:
+                    raise ValueError(f"{path}.{field} must be {value!r}, got {actual!r}")
+            cases[module] = case
+        return cls(cases)
+
     def implementation_for(self, module: str, target: str) -> Implementation:
         try:
             case = self.cases[module.strip().lower()]
@@ -125,9 +170,8 @@ class IntegrationPlan:
         return case.implementation_for(target)
 
     def to_dict(self) -> dict[str, Any]:
-        matrix = module_debug_matrix()
         return {
-            "schema_version": matrix["schema_version"],
+            "schema_version": DEBUG_MATRIX_SCHEMA_VERSION,
             "cases": {module: case.to_dict() for module, case in self.cases.items()},
         }
 
