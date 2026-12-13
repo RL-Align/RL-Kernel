@@ -726,6 +726,30 @@ def test_triton_fused_tree_matches_legacy_bitwise(shape):
 
 
 @pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
+def test_triton_fused_helpers_reject_k_mismatch():
+    """Direct helpers must not launch a leaf that reads past B's K dimension."""
+
+    a = _rand(4, 256)
+    b = _rand(255, 64)
+    assert not fused_tree_gemm_eligible(a, b, use_dot=False)
+    assert fused_tree_gemm(a, b, use_dot=False) is None
+
+
+@pytest.mark.skipif(not _HAS_TRITON or IS_ROCM, reason="CUDA dot gate")
+def test_triton_forced_dot_rejects_unsupported_device():
+    """Forcing the dot leaf outside SM12x must fail for every K."""
+
+    if torch.cuda.get_device_capability()[0] == 12:
+        pytest.skip("SM12x supports the dot leaf")
+    a = _rand(1, 32)
+    b = _rand(32, 64)
+    with pytest.raises(RuntimeError, match="SM12x"):
+        fused_tree_gemm(a, b, use_dot=True)
+    with pytest.raises(RuntimeError, match="SM12x"):
+        fused_tree_gemm_eligible(a, b, use_dot=True)
+
+
+@pytest.mark.skipif(not _HAS_TRITON, reason="Triton is unavailable")
 @pytest.mark.skipif(IS_ROCM, reason="the fused schedule is CUDA-only")
 def test_triton_fused_wide_b_column_index_does_not_overflow_int32():
     """K * stride_bk must be widened before the B pointer add."""

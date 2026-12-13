@@ -923,12 +923,16 @@ def _fused_plan(
     n_size = b.size(1)
     if m_size <= 0 or k_size <= 0 or n_size <= 0:
         return None
+    if b.size(0) != k_size:
+        return None
 
+    # Validate an explicit dot request before the leaf-count early return so
+    # unsupported devices fail consistently for every K.
+    dot = _dot_allowed(a.device, use_dot)
     k_plan = _device_tree_plan(k_size, a.device)
     n_leaves = len(k_plan.host.leaf_nodes)
     if n_leaves < 8 or n_leaves & (n_leaves - 1):
         return None
-    dot = _dot_allowed(a.device, use_dot)
     if use_dot is None and not dot:
         # Other CUDA architectures keep the established schedule until their
         # FP32 dot lowering has been validated against the scalar leaf.
