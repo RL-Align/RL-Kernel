@@ -121,6 +121,7 @@ KERNEL_IDS.update(
         "cp_topk_merge": "rlk_k31_cp_exact_topk_merge",
         "row_fingerprint": "rlk_k31_row_fingerprint",
         "provenance_hash": "rlk_k31_rank_slice_provenance_hash",
+        "dsa": tpm.KERNEL_IDS["dsa_portable"],
     }
 )
 
@@ -342,6 +343,55 @@ def set_routed_ffn(ffn: int) -> list[str]:
     return changed
 
 
+#: Kernel paths of the DSA layer and the routed experts. ``portable`` / ``ref`` are the
+#: defaults and run anywhere. ``sm90_strict`` is the #956 gated MLA projections plus the
+#: #957 indexer, ``sm90mx`` item 32's MXFP8 x MXFP4 expert kernel: both refuse every
+#: device except SM90. ``emulated`` has the ``sm90_strict`` layer structure with native
+#: PyTorch ops on full-head weights (sliced to the local heads), so the plumbing can be
+#: dry-run off Hopper; it qualifies no kernel.
+DSA_PATHS = ("portable", "sm90_strict", "emulated")
+EXPERT_PATHS = ("ref", "sm90mx")
+KERNEL_PROFILE: dict[str, str] = {"dsa": "portable", "experts": "ref"}
+DSA_KERNEL_IDS = {
+    "portable": tpm.KERNEL_IDS["dsa_portable"],
+    "sm90_strict": "rlk_k31_dsa_sm90_strict(#956 gated_mla + #957 indexer; latent FP32 "
+    "masked softmax; fused o_proj replicated over TP)",
+    "emulated": "rlk_k31_dsa_latent_native_emulation(plumbing only)",
+}
+
+
+def set_kernel_profile(*, dsa: str = "portable", experts: str = "ref") -> dict[str, str]:
+    """Select the DSA and routed-expert kernel paths (``--dsa`` / ``--experts``).
+
+    A run with a non-default profile is its own qualification: its reference must come
+    from a run with the same profile (the agreement digest, the manifest and the
+    reference JSON carry it). The SM90-only paths need full-geometry fixtures.
+    """
+
+    if dsa not in DSA_PATHS:
+        raise MeshError("unknown_dsa_path", f"{dsa!r}; use one of {DSA_PATHS}")
+    if experts not in EXPERT_PATHS:
+        raise MeshError("unknown_expert_path", f"{experts!r}; use one of {EXPERT_PATHS}")
+    KERNEL_PROFILE.update(dsa=dsa, experts=experts)
+    KERNEL_IDS["dsa"] = DSA_KERNEL_IDS[dsa]
+    from rl_engine.models.kimi_k31.moe_ep import EXPERT_BACKENDS
+
+    KERNEL_IDS["routed_experts"] = EXPERT_BACKENDS[experts].kernel_id
+    return dict(KERNEL_PROFILE)
+
+
+def require_profile_device(capability: Sequence[int]) -> None:
+    """Fail closed before any cell when an SM90-only path is selected off SM90."""
+
+    sm90 = [k for k, v in KERNEL_PROFILE.items() if v in ("sm90_strict", "sm90mx")]
+    if sm90 and tuple(capability) != (9, 0):
+        raise MeshError(
+            "sm90_required",
+            f"{', '.join(f'--{k} {KERNEL_PROFILE[k]}' for k in sm90)} needs an SM90 GPU "
+            f"(cc 9.0), not cc {tuple(capability)}",
+        )
+
+
 def resolve_stage_map(layout: K31Layout, num_layers: int) -> Any:
     """Stage map of the layout: NeMo block-aligned when it exists, else even layers."""
 
@@ -479,7 +529,10 @@ def layout_agreement_digest(layout: K31Layout, placement: Placement, fixture: st
     """64-bit digest every rank must agree on before any data moves."""
 
     routed = fixture_spec(fixture)["routed_ffn"]
-    raw = json.dumps([asdict(layout), placement.digest(), fixture, routed, CONTRACT]).encode()
+    raw = json.dumps(
+        [asdict(layout), placement.digest(), fixture, routed, CONTRACT, KERNEL_PROFILE],
+        sort_keys=True,
+    ).encode()
     return int.from_bytes(hashlib.sha256(raw).digest()[:8], "little", signed=True)
 
 
@@ -736,18 +789,29 @@ class LayoutRecorder:
 
 
 class ExpertBankCache:
-    """One rank's routed expert bank, built once and sliced per EP size (views)."""
+    """One rank's routed expert bank, built once and sliced per EP size (views).
+
+    ``sm90mx`` slices are cached, and each owns an ``Sm90FusedMoeMlp(preexpand=False)``:
+    the backend caches prepared weights by data pointer, and the first slice of every EP
+    size aliases the full bank, so a backend shared between slices rebuilds (and holds two
+    copies of) its about 30 GB weight expansion at every switch. Item 32 hit that on H100
+    and fixed it the same way in its own branch (#984).
+    """
 
     def __init__(self) -> None:
-        self._full: dict[tuple[int, int, int, str], Any] = {}
+        self._full: dict[tuple[int, int, int, str, str], Any] = {}
+        self._slices: dict[tuple[int, int], Any] = {}
 
     def experts(self, *, latent: int, ffn: int, seed: int, lo: int, hi: int, device: Any) -> Any:
-        from rl_engine.models.kimi_k31.moe_ep import K31ReferenceExperts
+        from rl_engine.models.kimi_k31.moe_ep import EXPERT_BACKENDS
 
-        key = (latent, ffn, seed, str(device))
+        path = KERNEL_PROFILE["experts"]
+        key = (latent, ffn, seed, str(device), path)
         full = self._full.get(key)
         if full is None:
-            full = K31ReferenceExperts(
+            self._full.clear()  # one bank per rank: a new width or path replaces the old one
+            self._slices.clear()
+            full = EXPERT_BACKENDS[path](
                 range(NUM_ROUTED_EXPERTS),
                 latent=latent,
                 ffn=ffn,
@@ -756,7 +820,16 @@ class ExpertBankCache:
                 backward=False,
             )
             self._full[key] = full
-        return full.subset(lo, hi)
+        if path == "ref":
+            return full.subset(lo, hi)
+        sub = self._slices.get((lo, hi))
+        if sub is None:
+            from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
+
+            sub = full.subset(lo, hi)
+            sub.backend = Sm90FusedMoeMlp(preexpand=False)
+            self._slices[(lo, hi)] = sub
+        return sub
 
 
 EXPERT_BANK = ExpertBankCache()
@@ -1041,6 +1114,176 @@ def _dsa_layer(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
     return _row_parallel(c, o, f"{p}.o_proj", g.hidden, g.attn_out_width, layer)
 
 
+def _dsa_layer_latent(c: ChainCtx, x_local, layer: int) -> torch.Tensor:
+    """DSA with the strict SM90 kernels (``--dsa sm90_strict``) or their plumbing emulation.
+
+    * Q / KV: #956 ``gated_mla_qkv_proj`` with a heads-local contract on the CP-gathered
+      sequence (item 31 probe P1: bitwise against the TP1 heads slice). NoPE, as the
+      strict contract requires (``mla_use_nope``).
+    * Indexer: #957 ``dsa_indexer_project`` / ``dsa_indexer_scores_prefill``, replicated
+      (its contract pins all 32 index heads). Top-2048 and the #976 CP merge as in the
+      portable layer.
+    * Sparse attention: per-head FP32 masked softmax in the absorbed latent space.
+    * Output: #956 ``gated_mla_output_gate_proj`` fuses ``o_proj``; its partials are not
+      split consistent over TP (item 31 probe P2), so the latent output is gathered over
+      TP (rank order = head order) and every rank runs the fused op on all heads. The
+      layer has no TP reduction; its output is replicated.
+    """
+
+    from rl_engine.contracts.operators.gated_mla import GatedMLAProjectionContract
+
+    g, tp, bank, rec, cp = c.geometry, c.tp, c.bank, c.rec, c.cp
+    if g.hidden != 7168:
+        raise MeshError("sm90_dsa_full_geometry_only", "the strict DSA contracts pin K3.1 widths")
+    strict = KERNEL_PROFILE["dsa"] == "sm90_strict"
+    x = cp.gather_rows(x_local)
+    cu = cp.cu
+    t, dev = x.shape[0], x.device
+    p = f"layers.{layer}.self_attn"
+    heads = g.num_heads
+    head_start, heads_local = tp.shard(heads)
+    qk = g.qk_nope_head_dim + g.qk_rope_head_dim
+    kv_unit = g.qk_nope_head_dim + g.v_head_dim
+
+    def norm(name: str, size: int) -> torch.Tensor:
+        return bank.full(name, 1, size, scale=0.1).reshape(-1) + 1
+
+    q_a = bank.full(f"{p}.q_a_proj", g.q_lora_rank, g.hidden)
+    kv_a = bank.full(f"{p}.kv_a_proj", g.kv_lora_rank + g.qk_rope_head_dim, g.hidden)
+    q_norm, kv_norm = norm(f"{p}.q_a_norm", g.q_lora_rank), norm(f"{p}.kv_a_norm", g.kv_lora_rank)
+    with torch.no_grad():
+        if strict:
+            from rl_engine.ops.attention.gated_mla import gated_mla_qkv_proj
+
+            q_b = bank.rows(f"{p}.q_b_proj", heads * qk, g.q_lora_rank, tp, unit=qk)
+            kv_b = bank.rows(f"{p}.kv_b_proj", heads * kv_unit, g.kv_lora_rank, tp, unit=kv_unit)
+            q_lora, q_abs, kv_c = gated_mla_qkv_proj(
+                x, q_a, q_norm, q_b, kv_a, kv_norm, kv_b,
+                contract=GatedMLAProjectionContract(num_attention_heads=heads_local),
+            )  # fmt: skip
+        else:
+            from rl_engine.reference.attention.gated_mla import gated_mla_qkv_proj_native
+
+            q_lora, q_abs, kv_c = gated_mla_qkv_proj_native(
+                x, q_a, q_norm, bank.full(f"{p}.q_b_proj", heads * qk, g.q_lora_rank),
+                kv_a, kv_norm, bank.full(f"{p}.kv_b_proj", heads * kv_unit, g.kv_lora_rank),
+                contract=GatedMLAProjectionContract(num_attention_heads=heads),
+            )  # fmt: skip
+            q_abs = q_abs[:, head_start : head_start + heads_local].contiguous()
+    rec.full(layer, "dsa.q_lora+kv_compressed", torch.cat((q_lora, kv_c), dim=1))
+    rec.sharded_full(layer, "dsa.q_absorbed", q_abs)
+
+    pi = f"{p}.indexer"
+    ih, idim = g.index_heads, g.index_head_dim
+    iargs = (
+        q_lora,
+        x,
+        bank.full(f"{pi}.wq_b", ih * idim, g.q_lora_rank),
+        bank.full(f"{pi}.wk", idim, g.hidden),
+        norm(f"{pi}.k_norm", idim),
+        bank.full(f"{pi}.k_norm_bias", 1, idim, scale=0.1).reshape(-1),
+        bank.full(f"{pi}.weights_proj", ih, g.hidden),
+    )
+    if strict:
+        from rl_engine.ops.attention.dsa_indexer import (
+            dsa_indexer_project,
+            dsa_indexer_scores_prefill,
+            dsa_indexer_weights_bf16,
+        )
+
+        iq, ik, gate = dsa_indexer_project(*iargs)
+        scores = dsa_indexer_scores_prefill(
+            iq, ik, dsa_indexer_weights_bf16(gate),
+            cu_seqlens=torch.tensor(cu, dtype=torch.int32, device=dev),
+        )  # fmt: skip
+    else:
+        scores = _indexer_scores_native(iargs, cu, ih, idim)
+    rec.full(layer, "dsa.indexer_scores", scores)
+    if cp.size == 1:
+        from rl_engine.contracts.operators.dsa_topk import DSATopKContract
+        from rl_engine.ops.attention.dsa_topk import dsa_topk_prefill
+
+        cu_host = torch.tensor(cu, dtype=torch.int32)
+        selected = dsa_topk_prefill(scores, cu_host, contract=DSATopKContract(top_k=g.index_topk))
+    else:
+        selected = _cp_topk_merge(c, scores, g.index_topk, layer)
+    rec.full(layer, "dsa.top2048_ids_sorted", torch.sort(selected.long(), dim=-1).values)
+    mask = torch.zeros(t, t, dtype=torch.bool, device=dev)
+    valid = selected >= 0
+    rows = torch.arange(t, device=dev)[:, None].expand_as(selected)
+    mask[rows[valid], selected[valid].long()] = True
+
+    keys = kv_c.float()
+    values = kv_c[:, : g.kv_lora_rank].float()
+    scale = qk**-0.5
+    outs = []
+    for h in range(heads_local):
+        logits = (q_abs[:, h].float() @ keys.t()) * scale
+        prob = torch.softmax(logits.masked_fill(~mask, float("-inf")), dim=-1)
+        outs.append(prob @ values)
+    latent = torch.stack(outs, dim=1).to(torch.bfloat16)  # [T, heads_local, kv_lora]
+    rec.sharded_full(layer, "dsa.latent_out", latent)
+    gathered = tp.all_gather_rank_ordered(latent.transpose(0, 1).contiguous())
+    latent_all = gathered.reshape(heads, t, g.kv_lora_rank).transpose(0, 1).contiguous()
+
+    kv_b_all = bank.full(f"{p}.kv_b_proj", heads * kv_unit, g.kv_lora_rank)
+    g_proj = bank.full(f"{p}.g_proj", g.attn_out_width, g.hidden)
+    o_proj = bank.full(f"{p}.o_proj", g.hidden, g.attn_out_width)
+    fault = c.mesh.case.fault
+    if (
+        fault is not None
+        and fault.layer == layer
+        and f"{p}.o_proj".endswith(fault.weight)
+        and fault.logical_rank == c.mesh.coords.logical
+    ):
+        # Flip the lowest exponent bit (x2 or /2), not the mantissa LSB: one LSB of one
+        # replicated weight rounds away in every BF16 output row (seen in the dry run).
+        o_proj.view(torch.int16).view(-1)[0] ^= 0x0080
+    contract = GatedMLAProjectionContract(num_attention_heads=heads)
+    with torch.no_grad():
+        if strict:
+            from rl_engine.ops.attention.gated_mla import gated_mla_output_gate_proj
+
+            out = gated_mla_output_gate_proj(
+                x, latent_all, kv_b_all, g_proj, o_proj, contract=contract
+            )
+        else:
+            from rl_engine.reference.attention.gated_mla import gated_mla_output_gate_proj_native
+
+            out = gated_mla_output_gate_proj_native(
+                x, latent_all, kv_b_all, g_proj, o_proj, contract=contract
+            )
+    if cp.size > 1:
+        out = out.index_select(0, cp.local_ids.to(dev)).contiguous()
+    c.provenance.setdefault("dsa_path", {})[str(layer)] = {
+        "path": KERNEL_PROFILE["dsa"],
+        "heads": [head_start, head_start + heads_local],
+        "o_proj": "replicated_all_heads",
+    }
+    return out.to(torch.bfloat16)
+
+
+def _indexer_scores_native(iargs, cu: Sequence[int], ih: int, idim: int) -> torch.Tensor:
+    """Native-op indexer scores (``--dsa emulated``): -inf outside each causal range."""
+
+    q_lora, x, wq_b, wk, k_w, k_b, w_p = iargs
+    t, dev = x.shape[0], x.device
+    iq = F.linear(q_lora, wq_b).view(t, ih, idim).float()
+    ik = F.layer_norm(F.linear(x, wk).float(), (idim,), k_w.float(), k_b.float(), eps=1e-5)
+    ik = ik.to(torch.bfloat16).float()
+    w = F.linear(x, w_p).float() * 0.015625
+    scores = torch.zeros(t, t, dtype=torch.float32, device=dev)
+    for h in range(ih):
+        scores = scores + torch.relu(iq[:, h] @ ik.t()) * w[:, h : h + 1]
+    cols = torch.arange(t, device=dev)
+    starts = torch.empty(t, dtype=torch.long, device=dev)
+    for s, e in zip(cu, cu[1:]):
+        starts[s:e] = s
+    return scores.masked_fill(
+        (cols[None] < starts[:, None]) | (cols[None] > cols[:, None]), -torch.inf
+    )
+
+
 def _cp_topk_merge(c: ChainCtx, scores: torch.Tensor, top_k: int, layer: int) -> torch.Tensor:
     """#976 on real ranks: per-CP-shard candidates, all-gather, exact merge, ids back."""
 
@@ -1297,7 +1540,12 @@ def run_layout_chain(
             bank.vector(f"layers.{i}.input_layernorm", geometry.hidden, offset=1.0, scale=0.1),
             geometry.rms_eps,
         )
-        attn = _kda_layer(c, normed, i) if lp.attention == "kda" else _dsa_layer(c, normed, i)
+        if lp.attention == "kda":
+            attn = _kda_layer(c, normed, i)
+        elif KERNEL_PROFILE["dsa"] == "portable":
+            attn = _dsa_layer(c, normed, i)
+        else:
+            attn = _dsa_layer_latent(c, normed, i)
         rec.replicated(i, f"{lp.attention}.o_proj_reduced", attn)
         prefix = attn if prefix is None else (prefix.float() + attn.float()).to(torch.bfloat16)
         mlp_in = mix(prefix, blocks, f"layers.{i}.mlp")
@@ -1637,13 +1885,31 @@ def _L(tp=1, pp=1, cp=1, ep=1, sp=1) -> K31Layout:  # noqa: N802 - table shortha
     return K31Layout(tp=tp, pp=pp, cp=cp, ep=ep, sp=sp)
 
 
-def default_cells(world: int, local_world: int) -> list[CellSpec]:
+def default_cells(world: int, local_world: int, *, sm90_plan: bool = False) -> list[CellSpec]:
     """The matrix for 1, 2 or 4 homogeneous nodes (``world = nodes * local_world``).
 
     8 GPUs per node is the main plan; 4 GPUs per node (e.g. 2 x 4 H100) has its own,
-    smaller plan with the same kinds of cells and controls.
+    smaller plan with the same kinds of cells and controls. ``sm90_plan`` keeps the cells
+    of this module's chain (the SP cells run item 35's chain with the portable DSA, so they
+    are left out together with the item 35 cross-check and the SP control).
     """
 
+    cells = _default_cells(world, local_world)
+    if sm90_plan:
+        sp = (SP_FIXTURE_4L, SP_FIXTURE_13L)
+        cells = [c for c in cells if c.fixture not in sp and c.case.chain != "item35"]
+        # The DSA layer (layer 3) has no TP reduction on this path: one rank's copy of
+        # the replicated o_proj is corrupted (one exponent bit), and the drift must show.
+        layout = _L(tp=2) if world < 8 else _L(tp=8)
+        fault = FaultSpec(layer=3, weight="o_proj", logical_rank=logical_rank(
+            layout, world, tp=1, cp=0, dp=0, pp=0))  # fmt: skip
+        cells.append(
+            CellSpec(FIXTURE_4L, layout, case=CellCase("nc_dsa_oproj_bitflip", fault=fault))
+        )
+    return cells
+
+
+def _default_cells(world: int, local_world: int) -> list[CellSpec]:
     if local_world == 4:
         return _cells_4gpu_nodes(world)
     if local_world != 8:
@@ -1873,6 +2139,7 @@ def manifest() -> dict[str, Any]:
         "tp_transports": list(TP_TRANSPORTS),
         "comm_orders": dict(COMM_ORDERS),
         "kernels": dict(KERNEL_IDS),
+        "kernel_profile": dict(KERNEL_PROFILE),
         "fixtures": {k: dict(v) for k, v in FIXTURES.items()},
         "stage_map_vs_977_93_layers": [stage_map_vs_977(pp) for pp in (2, 4, 8)],
         "pending": {
