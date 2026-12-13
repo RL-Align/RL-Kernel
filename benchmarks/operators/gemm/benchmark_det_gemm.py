@@ -6,8 +6,9 @@ det_gemm (CUDA: SM90 TMA + mma.sync tensor cores; naive scalar fallback below
 SM90) and the Triton path are batch-invariant and SLOWER than cuBLAS by design
 (no split-K/stream-K, fixed accumulation order, FP32 accum, no TF32). Reports
 overhead vs the fair baseline (cuBLAS, TF32 disabled), not a speedup. This is a
-correctness-and-invariance-first milestone; occupancy/throughput tuning of the
-tensor-core path is deferred per #146.
+correctness-and-invariance-first milestone.  The CUDA Triton schedule now
+fuses canonical leaf groups to cut the materialized K-tree; the legacy column
+keeps the previous one-node-per-program schedule for an A/B measurement.
 """
 import argparse
 
@@ -18,6 +19,7 @@ from rl_engine.reference.gemm import native_gemm
 
 try:
     from rl_engine.backends.shared.triton.gemm import deterministic_gemm_triton
+    from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_tree_gemm
 
     _HAS_TRITON = True
 except ImportError:
@@ -32,6 +34,7 @@ SHAPES = [
     ("mlp_up", 4096, 4096, 14336),
     ("mlp_dn", 4096, 14336, 4096),
     ("lm_head", 4096, 4096, 32000),
+    ("lm_head_decode", 16, 2048, 151936),
 ]
 
 
@@ -59,8 +62,12 @@ def run():
         torch.backends.cuda.matmul.allow_tf32 = False
         t_fp32 = _time(native_gemm, a, b)
         t_cuda = _time(deterministic_gemm, a, b)
-        t_tri = _time(deterministic_gemm_triton, a, b) if _HAS_TRITON else float("nan")
-        rows.append((name, M, K, N, t_tf32, t_fp32, t_cuda, t_tri, t_cuda / t_fp32))
+        if _HAS_TRITON:
+            t_tri_legacy = _time(lambda x, y: _triton_tree_gemm(x, y, fused=False), a, b)
+            t_tri = _time(deterministic_gemm_triton, a, b)
+        else:
+            t_tri_legacy = t_tri = float("nan")
+        rows.append((name, M, K, N, t_tf32, t_fp32, t_cuda, t_tri_legacy, t_tri, t_cuda / t_fp32))
     return rows
 
 
@@ -68,19 +75,23 @@ def to_markdown(rows, dev, cap):
     out = [
         f"## det_gemm overhead — {dev} (SM{cap[0]}{cap[1]})",
         "",
-        "| shape | M | K | N | cuBLAS tf32 | cuBLAS fp32 | det CUDA | det Triton | overhead |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| shape | M | K | N | cuBLAS tf32 | cuBLAS fp32 | det CUDA | "
+        "det Triton legacy | det Triton fused | overhead |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for n, M, K, N, t1, t2, t3, t4, ov in rows:
+    for n, M, K, N, t1, t2, t3, t4, t5, ov in rows:
         out.append(
-            f"| {n} | {M} | {K} | {N} | {t1:.3f} | {t2:.3f} | {t3:.3f} | {t4:.3f} | {ov:.1f}x |"
+            f"| {n} | {M} | {K} | {N} | {t1:.3f} | {t2:.3f} | {t3:.3f} | "
+            f"{t4:.3f} | {t5:.3f} | {ov:.1f}x |"
         )
     out += [
         "",
         "_Overhead = det CUDA vs cuBLAS (TF32 disabled). The det CUDA path uses "
         "SM90 TMA + mma.sync tensor cores with a fixed single-CTA-per-tile "
         "schedule (no split-K) for bitwise batch-invariance; both det paths "
-        "trade speed for invariance. Throughput tuning is deferred per #146._",
+        "trade speed for invariance. The fused Triton column groups canonical "
+        "leaves in one program; it is selected automatically on CUDA and falls "
+        "back to the legacy schedule for unsupported shapes or devices._",
     ]
     return "\n".join(out)
 
