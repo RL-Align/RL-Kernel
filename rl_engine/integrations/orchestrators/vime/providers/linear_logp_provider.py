@@ -551,7 +551,16 @@ _provider_impl.backend_id = BACKEND_ID  # type: ignore[attr-defined]
 def provider(request: Any) -> LinearLogpResult:
     """Route Vime training logp through the active Megatron integration."""
 
-    case = operator_ablation_case("logp", os.getenv("RL_KERNEL_LOGP_CASE", "P/P"))
+    from rl_engine.integrations.common.state import get_active_integration, read_committed
+
+    integration, env_case = read_committed(
+        lambda: (get_active_integration("megatron"), os.getenv("RL_KERNEL_LOGP_CASE", "P/P"))
+    )
+    case = (
+        operator_ablation_case("logp", env_case)
+        if integration is None
+        else integration.plan.cases["logp"]
+    )
     if case.training is Implementation.PRODUCTION:
         raise RuntimeError(
             "the RL-Kernel linear_logp provider must not be configured for a "
@@ -559,9 +568,6 @@ def provider(request: Any) -> LinearLogpResult:
             "Vime executes calculate_log_probs_and_entropy directly"
         )
 
-    from rl_engine.integrations.common.state import get_active_integration
-
-    integration = get_active_integration("megatron")
     if integration is None:
         return _provider_impl(request)
 

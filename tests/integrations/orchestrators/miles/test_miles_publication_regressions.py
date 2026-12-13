@@ -2,9 +2,12 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import importlib
+import inspect
 import os
+import signal
 import sys
 import threading
+import traceback
 import types
 from concurrent.futures import ThreadPoolExecutor
 
@@ -12,6 +15,7 @@ import pytest
 import torch
 
 from rl_engine.integrations.common import state
+from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 from rl_engine.integrations.common.state import get_active_integration
 from rl_engine.integrations.engines.train.megatron import runtime as megatron_runtime
 from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
@@ -67,7 +71,7 @@ def _install(plan, readback_dir=None):
     )
 
 
-@pytest.mark.parametrize("phase", ["logging", "staged-readback", "post-rename"])
+@pytest.mark.parametrize("phase", ["logging", "staged-readback", "before-commit"])
 @pytest.mark.parametrize("reuse", [False, True], ids=["provider", "readback-backfill"])
 def test_keyboard_interrupt_keeps_prepublication_state_invisible(
     monkeypatch, tmp_path, phase, reuse, megatron_stubs
@@ -86,7 +90,6 @@ def test_keyboard_interrupt_keeps_prepublication_state_invisible(
     monkeypatch.setattr(publication, "_provider_impl", backend_calls.append)
     parked, resume = threading.Event(), threading.Event()
     stage = MegatronIntegration.stage_readback_installation
-    prepare = state._publish_megatron_install
 
     def interrupt(*args, **kwargs):
         parked.set()
@@ -97,8 +100,7 @@ def test_keyboard_interrupt_keeps_prepublication_state_invisible(
         stage(integration, **kwargs)
         interrupt()
 
-    def prepare_then_interrupt(transaction):
-        prepare(transaction)
+    def interrupt_before_commit(transaction):
         interrupt()
 
     if phase == "logging":
@@ -108,7 +110,7 @@ def test_keyboard_interrupt_keeps_prepublication_state_invisible(
             MegatronIntegration, "stage_readback_installation", stage_then_interrupt
         )
     else:
-        monkeypatch.setattr(state, "_publish_megatron_install", prepare_then_interrupt)
+        monkeypatch.setattr(state, "_publish_megatron_install", interrupt_before_commit)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         installer = executor.submit(_install, plan, destination)
@@ -311,3 +313,177 @@ def test_keyboard_interrupt_after_staged_writer_return_leaves_no_temporary_file(
 
     assert list(tmp_path.iterdir()) == []
     assert get_active_integration("megatron") is None
+
+
+def test_interrupt_at_release_entry_wakes_waiter(monkeypatch):
+    waiting, owner_ready, release_owner, interrupted = (threading.Event() for _ in range(4))
+    installation = state.megatron_installation.__wrapped__
+    lines, first_line = inspect.getsourcelines(installation)
+    release_line = first_line + next(
+        i for i, line in enumerate(lines) if line.strip() == "_release_megatron_install(tx)"
+    )
+
+    class WaiterEvent(threading.Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    monkeypatch.setattr(state, "Event", WaiterEvent)
+
+    def trace(frame, event, arg):
+        if frame.f_code is installation.__code__:
+            if event == "line" and frame.f_lineno == release_line:
+                interrupted.set()
+                raise KeyboardInterrupt
+            return trace
+        return None
+
+    def owner():
+        sys.settrace(trace)
+        try:
+            with state.megatron_installation():
+                owner_ready.set()
+                assert release_owner.wait(timeout=10)
+        finally:
+            sys.settrace(None)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(owner)
+        try:
+            assert owner_ready.wait(timeout=10)
+            waiter = executor.submit(_install, install_tests._NATIVE_PLAN)
+            assert waiting.wait(timeout=10)
+        finally:
+            release_owner.set()
+        with pytest.raises(KeyboardInterrupt):
+            first.result(timeout=10)
+        assert waiter.result(timeout=10) is get_active_integration("megatron")
+    assert interrupted.is_set()
+    assert state._STAGED is None
+
+
+@pytest.mark.parametrize("phase", ["between-reads", "during-commit"])
+def test_provider_reads_only_one_install_generation(monkeypatch, megatron_stubs, phase):
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "P/P")
+    provider = importlib.import_module(megatron_runtime._provider_impl.__module__)
+    parked, resume, reader_started = (threading.Event() for _ in range(3))
+    finalize = state._finalize_megatron_install
+    get_active = state.get_active_integration
+    routed = object()
+    request = object()
+
+    def standalone(*args, **kwargs):
+        pytest.fail("provider bypassed the committed Megatron integration")
+
+    def execute(integration, module, native, value, **kwargs):
+        assert integration is get_active("megatron")
+        assert module == "logp"
+        assert value is request
+        assert os.environ["RL_KERNEL_LOGP_CASE"] == "R/R"
+        return routed
+
+    def read_integration(framework):
+        integration = get_active(framework)
+        if reader_started.is_set() and not parked.is_set():
+            assert integration is None
+            parked.set()
+            assert resume.wait(timeout=10)
+        return integration
+
+    def finalize_then_wait(tx):
+        parked.set()
+        assert resume.wait(timeout=10)
+        finalize(tx)
+
+    def wait_for_generation(delay):
+        reader_started.set()
+        assert resume.wait(timeout=10)
+
+    def read_provider():
+        if phase == "between-reads":
+            reader_started.set()
+        return provider.provider(request)
+
+    monkeypatch.setattr(provider, "_provider_impl", standalone)
+    monkeypatch.setattr(MegatronIntegration, "execute", execute)
+    if phase == "between-reads":
+        monkeypatch.setattr(state, "get_active_integration", read_integration)
+    else:
+        monkeypatch.setattr(state, "_finalize_megatron_install", finalize_then_wait)
+        monkeypatch.setattr(state, "sleep", wait_for_generation)
+
+    plan = IntegrationPlan.from_case_ids(logp="R/R")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            if phase == "between-reads":
+                reader = executor.submit(read_provider)
+                assert parked.wait(timeout=10)
+                assert executor.submit(_install, plan).result(timeout=10) is not None
+            else:
+                installer = executor.submit(_install, plan)
+                assert parked.wait(timeout=10)
+                reader = executor.submit(read_provider)
+                assert reader_started.wait(timeout=10)
+                assert not reader.done()
+        finally:
+            resume.set()
+        assert reader.result(timeout=10) is routed
+        if phase == "during-commit":
+            assert installer.result(timeout=10) is not None
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_fork_after_final_owner_check_preserves_vllm(monkeypatch, tmp_path, megatron_stubs):
+    sibling = FrameworkOperatorIntegration(
+        framework="vllm",
+        target="rollout",
+        plan=install_tests._NATIVE_PLAN,
+        rl_kernel_operators={},
+        readback_dir="",
+    )
+    state.set_active_integration("vllm", sibling)
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "P/P")
+    before = {name: os.getenv(name) for name in install_tests._ENVIRONMENT_VARIABLES}
+    check_owner = state.MegatronInstallTransaction.check_owner
+    publish = state._publish_megatron_install
+    child_pid = None
+
+    def fork_after_check(tx):
+        nonlocal child_pid
+        check_owner(tx)
+        if child_pid is None and sys._getframe(1).f_code is publish.__code__:
+            assert not list(tmp_path.glob("*.json"))
+            assert get_active_integration("vllm") is sibling
+            child_pid = os.fork()
+            if child_pid == 0:
+                signal.alarm(15)
+
+    monkeypatch.setattr(state.MegatronInstallTransaction, "check_owner", fork_after_check)
+    try:
+        try:
+            integration = _install(IntegrationPlan.from_case_ids(logp="R/R"), str(tmp_path))
+        except RuntimeError as error:
+            if child_pid != 0:
+                raise
+            assert str(error) == "Installation interrupted by fork in child process"
+            assert get_active_integration("vllm") is sibling
+            assert get_active_integration("megatron") is None
+            assert {name: os.getenv(name) for name in before} == before
+            os._exit(0)
+        assert child_pid not in (None, 0), "forked install returned in the child"
+        _, status = os.waitpid(child_pid, 0)
+        child_pid = None
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert get_active_integration("vllm") is sibling
+        assert get_active_integration("megatron") is integration
+        assert os.getenv("RL_KERNEL_LOGP_CASE") == "R/R"
+        assert len(list(tmp_path.glob("*.json"))) == 1
+    except BaseException:
+        if child_pid == 0:
+            traceback.print_exc()
+            os._exit(1)
+        raise
+    finally:
+        if child_pid:
+            os.waitpid(child_pid, 0)
+        state.clear_active_integration("vllm")

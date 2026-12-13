@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import os
+import signal
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from threading import Event, RLock, get_ident
-from types import MappingProxyType
-from typing import Literal
+from threading import Event, RLock, current_thread, get_ident, main_thread
+from time import sleep
+from types import FrameType, MappingProxyType
+from typing import Literal, TypeVar
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
 
@@ -26,6 +28,7 @@ class _Registration:
 
 _PUBLISHED_SNAPSHOT: Mapping[FrameworkName, _Registration] = MappingProxyType({})
 _STATE_LOCK = RLock()
+_GENERATION = 0
 
 
 @dataclass
@@ -37,8 +40,9 @@ class MegatronInstallTransaction:
     write_initial_readback: bool = False
     readback_backfill: tuple[FrameworkOperatorIntegration, str] | None = None
     pending_env: dict[str, str | None] = field(default_factory=dict)
-    snapshot: Mapping[FrameworkName, _Registration] | None = None
+    previous_snapshot: Mapping[FrameworkName, _Registration] | None = None
     committed: bool = False
+    aborted: bool = False
     undo_actions: list[Callable[[], None]] = field(default_factory=list)
     before_publish: Callable[[], None] | None = None
     fork_error: RuntimeError = field(
@@ -46,17 +50,13 @@ class MegatronInstallTransaction:
     )
 
     def check_owner(self) -> None:
-        if os.getpid() != self.pid:
+        if self.aborted or os.getpid() != self.pid:
             raise self.fork_error
         if get_pending_megatron_install() is not self:
             raise RuntimeError("Megatron install transaction is no longer active")
 
     def is_published(self) -> bool:
-        published = _PUBLISHED_SNAPSHOT
-        if self.committed or self.snapshot is published:
-            return True
-        registration = self.snapshot.get("megatron") if self.snapshot is not None else None
-        return registration is not None and published.get("megatron") is registration
+        return self.committed
 
     def add_undo(self, undo: Callable[[], None]) -> None:
         self.check_owner()
@@ -148,101 +148,164 @@ def _release_megatron_install(tx: MegatronInstallTransaction) -> None:
         tx.done.set()
 
 
-def _publish_megatron_install(tx: MegatronInstallTransaction) -> None:
-    tx.check_owner()
-    readback, _ = tx.readback_target()
-    if readback is not None:
-        readback.publish_readback_installation()
-    tx.check_owner()
+@contextmanager
+def _defer_sigint() -> Iterator[None]:
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = signal.getsignal(signal.SIGINT)
+    if not callable(previous):
+        yield
+        return
+    pending: tuple[int, FrameType | None] | None = None
+
+    def defer(signum: int, frame: FrameType | None) -> None:
+        nonlocal pending
+        pending = (signum, frame)
+
+    try:
+        signal.signal(signal.SIGINT, defer)
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if pending is not None:
+            previous(*pending)
 
 
 def _finalize_megatron_install(tx: MegatronInstallTransaction) -> None:
-    if not tx.is_published():
-        return
-    tx.committed = True
-    tx.snapshot = None
-    tx.undo_actions.clear()
-    if tx.readback_backfill is not None:
-        readback, directory = tx.readback_backfill
-        readback._readback_dir = directory
     tx.publish_environment()
+    if tx.readback_backfill is not None:
+        existing, directory = tx.readback_backfill
+        existing._readback_dir = directory
+    readback, _ = tx.readback_target()
+    if readback is not None:
+        readback.publish_readback_installation()
+
+
+def _publish_megatron_install(tx: MegatronInstallTransaction) -> None:
+    global _GENERATION, _PUBLISHED_SNAPSHOT
+    previous = _PUBLISHED_SNAPSHOT
+    snapshot = dict(previous)
+    integration = tx.integration
+    if integration is not None:
+        snapshot["megatron"] = _Registration(tx.pid, integration)
+    snapshot_to_publish = MappingProxyType(snapshot)
+    tx.previous_snapshot = previous
+
+    previous_env = {name: os.environ.get(name) for name in tx.pending_env}
+
+    def restore_environment() -> None:
+        for name, value in previous_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+    tx.undo_actions.append(restore_environment)
+    if tx.readback_backfill is not None:
+        existing, _ = tx.readback_backfill
+        previous_directory = existing._readback_dir
+        tx.undo_actions.append(lambda: setattr(existing, "_readback_dir", previous_directory))
+
+    readback, _ = tx.readback_target()
+    staged = readback._staged_readback if readback is not None else None
+    tx.check_owner()
+    if tx.aborted or os.getpid() != tx.pid:
+        raise tx.fork_error
+    try:
+        _GENERATION += 1
+        _PUBLISHED_SNAPSHOT = snapshot_to_publish
+        if tx.aborted or os.getpid() != tx.pid:
+            _PUBLISHED_SNAPSHOT = _registrations_for_pid(previous, os.getpid())
+            raise tx.fork_error
+        _finalize_megatron_install(tx)
+        if tx.aborted or os.getpid() != tx.pid:
+            raise tx.fork_error
+        tx.committed = True
+    except BaseException as error:
+        if not tx.aborted:
+            # Once the rename succeeds, another process can consume the readback.
+            if staged is not None and not staged[0].exists() and staged[1].is_file():
+                tx.committed = True
+            if not tx.committed:
+                _PUBLISHED_SNAPSHOT = previous
+                tx.rollback(error)
+        raise
+    finally:
+        if _GENERATION % 2:
+            _GENERATION += 1
+        if tx.committed:
+            tx.undo_actions.clear()
+        tx.previous_snapshot = None
+
+
+def _stage_and_publish(tx: MegatronInstallTransaction) -> None:
+    tx.check_owner()
+    if tx.before_publish is not None:
+        tx.before_publish()
+    tx.check_owner()
+    readback, directory = tx.readback_target()
+    if readback is not None:
+        readback.stage_readback_installation(
+            write_initial=tx.write_initial_readback or directory is not None,
+            add_undo=tx.add_undo,
+            directory=directory,
+        )
+    readback_lock = readback._lock if readback is not None else nullcontext()
+    with _STATE_LOCK, readback_lock, _defer_sigint():
+        _publish_megatron_install(tx)
 
 
 @contextmanager
 def megatron_installation(
     transaction: MegatronInstallTransaction | None = None,
 ) -> Iterator[MegatronInstallTransaction]:
-    global _PUBLISHED_SNAPSHOT
     if transaction is not None:
         transaction.check_owner()
         yield transaction
         return
     tx = MegatronInstallTransaction(os.getpid(), get_ident(), Event())
     try:
-        _reserve_megatron_install(tx)
-        yield tx
-        tx.check_owner()
-        if tx.before_publish is not None:
-            tx.before_publish()
-        tx.check_owner()
-        readback, directory = tx.readback_target()
-        if readback is not None:
-            readback.stage_readback_installation(
-                write_initial=tx.write_initial_readback or directory is not None,
-                add_undo=tx.add_undo,
-                directory=directory,
-            )
-
-        readback_lock = readback._lock if readback is not None else nullcontext()
-        with _STATE_LOCK, readback_lock:
-            try:
-                _publish_megatron_install(tx)
-                snapshot = dict(_PUBLISHED_SNAPSHOT)
-                integration = tx.integration
-                previous = snapshot.get("megatron")
-                if integration is None and previous is not None:
-                    integration = previous.integration
-                if integration is not None:
-                    snapshot["megatron"] = _Registration(tx.pid, integration)
-                tx.snapshot = MappingProxyType(snapshot)
-                tx.check_owner()
-                _PUBLISHED_SNAPSHOT = tx.snapshot
-            finally:
-                try:
-                    _finalize_megatron_install(tx)
-                except KeyboardInterrupt:
-                    _finalize_megatron_install(tx)
-                    raise
-    except BaseException as error:
-        if not tx.is_published():
-            tx.rollback(error)
-        if os.getpid() != tx.pid and error is not tx.fork_error:
-            raise tx.fork_error from error
-        raise
-    finally:
         try:
-            _release_megatron_install(tx)
-        except KeyboardInterrupt:
-            _release_megatron_install(tx)
+            _reserve_megatron_install(tx)
+            yield tx
+            _stage_and_publish(tx)
+        except BaseException as error:
+            if not tx.committed:
+                tx.rollback(error)
+            if (tx.aborted or os.getpid() != tx.pid) and error is not tx.fork_error:
+                raise tx.fork_error from error
             raise
+        finally:
+            _release_megatron_install(tx)
+    except KeyboardInterrupt:
+        _release_megatron_install(tx)
+        raise
+
+
+def _registrations_for_pid(
+    snapshot: Mapping[FrameworkName, _Registration], pid: int
+) -> Mapping[FrameworkName, _Registration]:
+    return MappingProxyType(
+        {
+            framework: _Registration(pid, registration.integration)
+            for framework, registration in snapshot.items()
+        }
+    )
 
 
 def _reset_registry_after_fork() -> None:
-    global _STATE_LOCK, _PUBLISHED_SNAPSHOT, _STAGED
+    global _GENERATION, _STATE_LOCK, _PUBLISHED_SNAPSHOT, _STAGED
     _STATE_LOCK = RLock()
-    pid = os.getpid()
     pending, _STAGED = _STAGED, None
-    if pending is not None and pending.is_published():
-        _finalize_megatron_install(pending)
-        pending = None
-    _PUBLISHED_SNAPSHOT = MappingProxyType(
-        {
-            framework: _Registration(pid, registration.integration)
-            for framework, registration in _PUBLISHED_SNAPSHOT.items()
-        }
-    )
-    if pending is not None:
+    if pending is not None and not pending.committed:
+        pending.aborted = True
+        if pending.previous_snapshot is not None and _GENERATION % 2:
+            _PUBLISHED_SNAPSHOT = pending.previous_snapshot
         pending.rollback(pending.fork_error)
+    _PUBLISHED_SNAPSHOT = _registrations_for_pid(_PUBLISHED_SNAPSHOT, os.getpid())
+    if _GENERATION % 2:
+        _GENERATION += 1
 
 
 if hasattr(os, "register_at_fork"):
@@ -273,8 +336,23 @@ def set_active_integration(
         )
 
 
+_T = TypeVar("_T")
+
+
+def read_committed(read: Callable[[], _T]) -> _T:
+    """Read registry state and installation environment from the same generation."""
+    while True:
+        generation = _GENERATION
+        if generation % 2:
+            sleep(0)
+            continue
+        value = read()
+        if generation == _GENERATION:
+            return value
+
+
 def get_active_integration(framework: FrameworkName) -> FrameworkOperatorIntegration | None:
-    registration = _PUBLISHED_SNAPSHOT.get(framework)
+    registration = read_committed(lambda: _PUBLISHED_SNAPSHOT.get(framework))
     if registration is None or registration.pid != os.getpid():
         return None
     return registration.integration

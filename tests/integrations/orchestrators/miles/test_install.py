@@ -10,6 +10,7 @@ import logging
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import traceback
@@ -847,7 +848,6 @@ def test_failed_install_never_leaves_worker_readback(
         rl_kernel_attention_case="P/P",
         rl_kernel_readback_dir=str(readback_dir),
     )
-    replace = os.replace
     finish = megatron_runtime.MegatronIntegration.stage_readback_installation
     register = atexit.register
 
@@ -858,9 +858,12 @@ def test_failed_install_never_leaves_worker_readback(
         assert not list(readback_dir.glob("*.json"))
         raise RuntimeError("commit interrupted")
 
-    def replace_then_fail(source, destination):
-        replace(source, destination)
-        raise RuntimeError("rename interrupted")
+    def fail_before_rename(source, destination):
+        assert source.is_file()
+        assert not destination.exists()
+        assert state._PUBLISHED_SNAPSHOT["megatron"].integration is not None
+        assert os.getenv("RL_KERNEL_READBACK_DIR") == str(readback_dir)
+        raise OSError("rename interrupted")
 
     def register_then_fail(callback, *args, **kwargs):
         result = register(callback, *args, **kwargs)
@@ -886,7 +889,7 @@ def test_failed_install_never_leaves_worker_readback(
         if failure == "commit":
             patch.setattr(state, "_publish_megatron_install", fail_commit)
         elif failure == "rename":
-            patch.setattr(os, "replace", replace_then_fail)
+            patch.setattr(os, "replace", fail_before_rename)
         elif failure == "hook":
             patch.setattr(atexit, "register", register_then_fail)
         elif failure in {"after-stage", "after-forward"}:
@@ -895,7 +898,7 @@ def test_failed_install_never_leaves_worker_readback(
                 "stage_readback_installation",
                 finish_then_fail,
             )
-        with pytest.raises(RuntimeError, match="interrupted"):
+        with pytest.raises(OSError if failure == "rename" else RuntimeError, match="interrupted"):
             custom_megatron_init(args)
 
     assert not list(readback_dir.iterdir())
@@ -1512,10 +1515,8 @@ def test_waiting_backfill_cannot_use_uncommitted_readback(
     assert not redirected.exists()
 
 
-@pytest.mark.parametrize(
-    "boundary", ["rename", "before-snapshot", "before-snapshot-transient-unlink"]
-)
-def test_prepublication_sigint_restores_state(
+@pytest.mark.parametrize("boundary", ["finalize", "partial-environment", "transient-unlink"])
+def test_prepublication_interrupt_restores_state(
     monkeypatch, request, tmp_path, canonical_checkpoint, boundary
 ):
     registered, unregistered = _track_readback_registrations(monkeypatch, request)
@@ -1528,57 +1529,36 @@ def test_prepublication_sigint_restores_state(
         rl_kernel_logp_case="P/P",
         rl_kernel_readback_dir=str(tmp_path),
     )
-    replace = os.replace
     unlink = Path.unlink
-    interrupted = False
     unlinks = []
-    publish = state._publish_megatron_install
 
-    def interrupt():
-        nonlocal interrupted
-        interrupted = True
-        assert len(list(tmp_path.glob("*.json"))) == 1
-        signal.raise_signal(signal.SIGINT)
-
-    def replace_then_interrupt(source, destination):
-        replace(source, destination)
-        if not interrupted:
-            assert get_active_integration("megatron") is None
-            assert not registered
-            assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
-            interrupt()
-
-    def prepare_then_interrupt(tx):
-        publish(tx)
-        assert get_active_integration("megatron") is None
-        assert len(registered) == 1
-        assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
-        interrupt()
+    def interrupt(tx):
+        assert state._PUBLISHED_SNAPSHOT["megatron"].integration is tx.integration
+        assert state._GENERATION % 2
+        assert not list(tmp_path.glob("*.json"))
+        if boundary != "finalize":
+            os.environ["RL_KERNEL_LOGP_CASE"] = tx.pending_env["RL_KERNEL_LOGP_CASE"]
+            assert os.environ["RL_KERNEL_LOGP_CASE"] != before["RL_KERNEL_LOGP_CASE"]
+        raise KeyboardInterrupt
 
     def check_unlink(path, *args, **kwargs):
-        if path.suffix == ".json":
+        if path.suffix == ".tmp":
             assert state._PUBLISHED_SNAPSHOT is previous_snapshot
             assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
             unlinks.append(path)
-            if boundary == "before-snapshot-transient-unlink" and len(unlinks) == 1:
+            if boundary == "transient-unlink" and len(unlinks) == 1:
                 raise PermissionError("transient unlink failure")
         return unlink(path, *args, **kwargs)
 
-    old_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(Path, "unlink", check_unlink)
-            if boundary == "rename":
-                patch.setattr(os, "replace", replace_then_interrupt)
-            else:
-                patch.setattr(state, "_publish_megatron_install", prepare_then_interrupt)
-            with pytest.raises(KeyboardInterrupt):
-                custom_megatron_init(args)
-    finally:
-        signal.signal(signal.SIGINT, old_sigint)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", check_unlink)
+        target = state if boundary == "finalize" else state.MegatronInstallTransaction
+        name = "_finalize_megatron_install" if boundary == "finalize" else "publish_environment"
+        patch.setattr(target, name, interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            custom_megatron_init(args)
 
-    assert interrupted
-    assert len(unlinks) == (2 if boundary == "before-snapshot-transient-unlink" else 1)
+    assert len(unlinks) == (2 if boundary == "transient-unlink" else 1)
     assert state._PUBLISHED_SNAPSHOT is previous_snapshot
     assert get_active_integration("megatron") is None
     assert {name: os.getenv(name) for name in _ENVIRONMENT_VARIABLES} == before
@@ -1592,28 +1572,62 @@ def test_prepublication_sigint_restores_state(
     assert len(list(tmp_path.glob("*.json"))) == 1
 
 
-def test_interrupt_after_snapshot_keeps_install_committed(
-    monkeypatch, tmp_path, canonical_checkpoint
+@pytest.mark.parametrize("real_signal", [False, True], ids=["injected", "sigint"])
+def test_readback_is_visible_only_after_state_publication(
+    monkeypatch, tmp_path, canonical_checkpoint, real_signal
 ):
     args = _callback_args(
         rl_kernel_miles_enabled="1",
         rl_kernel_logp_case="P/P",
         rl_kernel_readback_dir=str(tmp_path),
     )
-    finalize = state._finalize_megatron_install
+    replace = os.replace
     published = []
 
-    def interrupt_once(tx):
-        if not published:
-            assert get_active_integration("megatron") is tx.integration
-            published.append(tx.integration)
-            raise KeyboardInterrupt
-        finalize(tx)
+    def visible_to_another_process(expected):
+        probe = """
+from importlib.util import find_spec
+from pathlib import Path
+import sys
 
-    with monkeypatch.context() as patch:
-        patch.setattr(state, "_finalize_megatron_install", interrupt_once)
-        with pytest.raises(KeyboardInterrupt):
-            custom_megatron_init(args)
+directory = Path(sys.argv[1])
+expected = int(sys.argv[2])
+assert len(list(directory.glob("*.json"))) == expected
+module = "rl_engine.integrations.orchestrators.miles.readback"
+if find_spec(module) is not None:
+    from rl_engine.integrations.orchestrators.miles.readback import audit_readbacks
+
+    report = audit_readbacks(directory, expected_workers=1)
+    assert report.healthy is bool(expected), report.to_dict()
+"""
+        subprocess.run(
+            [sys.executable, "-c", probe, str(tmp_path), str(expected)],
+            check=True,
+            timeout=15,
+        )
+
+    def replace_and_interrupt(source, destination):
+        assert source.is_file()
+        visible_to_another_process(0)
+        assert os.environ["RL_KERNEL_READBACK_DIR"] == str(tmp_path)
+        assert os.environ["RL_KERNEL_LOGP_CASE"] == "P/P"
+        published.append(state._PUBLISHED_SNAPSHOT["megatron"].integration)
+        replace(source, destination)
+        visible_to_another_process(1)
+        if real_signal:
+            signal.raise_signal(signal.SIGINT)
+        else:
+            raise KeyboardInterrupt
+
+    old_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", replace_and_interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                custom_megatron_init(args)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
 
     [integration] = published
     assert get_active_integration("megatron") is integration

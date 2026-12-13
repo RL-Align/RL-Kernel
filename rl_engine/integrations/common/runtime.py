@@ -371,9 +371,11 @@ class FrameworkOperatorIntegration:
     def matches_readback(self, readback_dir: str | None) -> bool:
         """Whether this integration persists to the directory ``readback_dir`` requests."""
 
-        return (self._effective_readback_dir(), self._readback_disabled) == (
-            _resolve_readback_dir(readback_dir),
-            _readback_disabled(readback_dir),
+        from rl_engine.integrations.common.state import read_committed
+
+        return read_committed(
+            lambda: (self._effective_readback_dir(), self._readback_disabled)
+            == (_resolve_readback_dir(readback_dir), _readback_disabled(readback_dir))
         )
 
     def stage_readback_installation(
@@ -390,7 +392,7 @@ class FrameworkOperatorIntegration:
         target.mkdir(parents=True, exist_ok=True)
         publisher_pid = os.getpid()
         staged: tuple[Path, Path] | None = None
-        owns_destination = False
+        previous_pending = self._readback_pending
         register_exit_hook = not self._atexit_registered
 
         def withdraw_hook() -> None:
@@ -400,11 +402,8 @@ class FrameworkOperatorIntegration:
 
         def withdraw_file() -> None:
             if staged is not None and os.getpid() == publisher_pid:
-                temporary, path = staged
-                if temporary.exists():
-                    temporary.unlink(missing_ok=True)
-                elif owns_destination:
-                    path.unlink(missing_ok=True)
+                staged[0].unlink(missing_ok=True)
+            self._readback_pending = previous_pending
             self._staged_readback = None
             self._register_readback_at_publish = False
 
@@ -416,20 +415,18 @@ class FrameworkOperatorIntegration:
             if staged[1].exists():
                 staged[0].unlink()
                 staged = None
-            else:
-                owns_destination = True
         self._staged_readback = staged
         self._register_readback_at_publish = register_exit_hook
 
     def publish_readback_installation(self) -> None:
-        if self._staged_readback is not None:
-            os.replace(*self._staged_readback)
-            self._staged_readback = None
         if self._register_readback_at_publish:
             self._atexit_registered = True
             atexit.register(self._persist_readback)
             self._register_readback_at_publish = False
         self._readback_pending = False
+        staged, self._staged_readback = self._staged_readback, None
+        if staged is not None:
+            os.replace(*staged)
 
     def release_readback(self) -> None:
         """Drop the exit hook so a discarded integration never writes its readback at exit.
