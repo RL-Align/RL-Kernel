@@ -66,6 +66,8 @@ from verl.workers.config.engine import EngineConfig
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 
+from rl_engine.integrations.common.stochastic_round import copy_parameter_masters_
+
 BACKEND = "rlkernel"
 _MIN_TEMPERATURE = 1e-5
 
@@ -84,7 +86,10 @@ class RlkEngineConfig(EngineConfig):
     activation recompute in training forwards (``Dsv4Model.forward_train``): one BF16
     ``[T, 4, H]`` tensor per layer instead of the layer's activations, for one more forward
     per layer in the backward. Changes no forward byte. ``max_model_len``: the longest
-    sequence (RoPE tables).
+    sequence (RoPE tables). ``stochastic_rounding`` / ``stochastic_rounding_seed``:
+    round the FP32 master write back to BF16 with stochastic rounding; the seed defaults
+    to the engine's ``seed`` when left at zero. Both rollout and training read the same
+    BF16 tensor, so this changes no train/rollout log-probability byte.
     """
 
     strategy: str = BACKEND
@@ -98,6 +103,8 @@ class RlkEngineConfig(EngineConfig):
     expert_parallel_size: int = 1
     activation_recompute: bool = False
     max_model_len: int = 65536
+    stochastic_rounding: bool = True
+    stochastic_rounding_seed: int = 0
 
     def __post_init__(self):
         assert self.strategy == BACKEND, f"strategy {self.strategy} is not {BACKEND}"
@@ -200,6 +207,7 @@ class RlkernelEngine(BaseEngine):
         self.ep_size = 1
         self._routed: list[int] = []  # master indices of the routed (EP-summed) adapters
         self.family = "dsv4"
+        self._rounding_step = 0
 
     # ------------------------------------------------------------------ setup
     @property
@@ -456,6 +464,19 @@ class RlkernelEngine(BaseEngine):
         for m in self.master:
             m.grad.zero_()
 
+    def _copy_masters_to_parameters(self) -> None:
+        cfg = self.engine_config
+        copy_parameter_masters_(
+            self.model.lora_parameters(),
+            self.master,
+            enabled=bool(getattr(cfg, "stochastic_rounding", False)),
+            base_seed=int(
+                getattr(cfg, "stochastic_rounding_seed", 0) or getattr(cfg, "seed", 0) or 0
+            ),
+            step=self._rounding_step,
+        )
+        self._rounding_step += 1
+
     def optimizer_step(self):
         grads = [m.grad for m in self.master]
         if self.ep_size > 1:
@@ -475,8 +496,7 @@ class RlkernelEngine(BaseEngine):
         else:
             self.optimizer.step()
             with torch.no_grad():
-                for p, m in zip(self.model.lora_parameters(), self.master):
-                    p.copy_(m.to(p.dtype))
+                self._copy_masters_to_parameters()
         return grad_norm.item()
 
     def lr_scheduler_step(self):
@@ -564,6 +584,20 @@ class RlkernelEngine(BaseEngine):
                 "global_step": global_step,
                 "names": [n for n, _ in self.adapters],
                 "master": [m.detach().cpu() for m in self.master],
+                "adapters": (
+                    [p.detach().cpu() for p in self.model.lora_parameters()]
+                    if self.model is not None
+                    else []
+                ),
+                "rounding_step": self._rounding_step,
+                "rounding_seed": int(
+                    getattr(self.engine_config, "stochastic_rounding_seed", 0)
+                    or getattr(self.engine_config, "seed", 0)
+                    or 0
+                ),
+                "stochastic_rounding": bool(
+                    getattr(self.engine_config, "stochastic_rounding", False)
+                ),
                 "optimizer": self.optimizer.state_dict() if self.optimizer else None,
                 "lr_scheduler": self.lr_scheduler.state_dict() if self.lr_scheduler else None,
                 "peft_config": {k: str(v) for k, v in (self.peft_config() or {}).items()},
@@ -578,8 +612,15 @@ class RlkernelEngine(BaseEngine):
         with torch.no_grad():
             for m, saved in zip(self.master, state["master"]):
                 m.copy_(saved)
-            for p, m in zip(self.model.lora_parameters(), self.master):
-                p.copy_(m.to(p.dtype))
+            parameters = self.model.lora_parameters()
+            saved_adapters = state.get("adapters")
+            if saved_adapters is not None and len(saved_adapters) == len(parameters):
+                for p, saved in zip(parameters, saved_adapters, strict=True):
+                    p.copy_(saved.to(device=p.device, dtype=p.dtype))
+            else:
+                for p, m in zip(parameters, self.master, strict=True):
+                    p.copy_(m.to(p.dtype))
+        self._rounding_step = int(state.get("rounding_step", 0))
         if self.optimizer is not None and state["optimizer"] is not None:
             self.optimizer.load_state_dict(state["optimizer"])
         if self.lr_scheduler is not None and state["lr_scheduler"] is not None:
