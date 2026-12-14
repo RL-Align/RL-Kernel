@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 //
-// Single-card SM90 batch-invariant embedding and LM-head reference kernels.
+// Single-card batch-invariant embedding and LM-head reference kernels.
+// Plain CUDA (gather + fixed row-wise reduction, no WGMMA/TMA); built for
+// SM90/SM100/SM120.
 //
 // These kernels intentionally avoid Split-K. For LM-head, each output element
 // owns the full hidden-dimension reduction inside one CTA, so the K traversal
@@ -151,8 +153,8 @@ void check_sm90_device() {
             C10_CUDA_CHECK(cudaDeviceGetAttribute(&cached_minor[device],
                                                   cudaDevAttrComputeCapabilityMinor, device));
         });
-        TORCH_CHECK(cached_major[device] == 9,
-                    "SM90 embedding/lm_head kernels require Hopper, got sm_",
+        TORCH_CHECK(cached_major[device] >= 9,
+                    "embedding/lm_head kernels require SM90 or newer (Hopper/Blackwell), got sm_",
                     cached_major[device], cached_minor[device]);
         return;
     }
@@ -161,7 +163,8 @@ void check_sm90_device() {
     int minor = 0;
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
-    TORCH_CHECK(major == 9, "SM90 embedding/lm_head kernels require Hopper, got sm_",
+    TORCH_CHECK(major >= 9,
+                "embedding/lm_head kernels require SM90 or newer (Hopper/Blackwell), got sm_",
                 major, minor);
 }
 

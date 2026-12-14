@@ -15,7 +15,7 @@ def _sm90_linear_available() -> bool:
             _EXT_AVAILABLE
             and hasattr(_C, "embedding_sm90_forward")
             and hasattr(_C, "lm_head_sm90_forward")
-            and torch.cuda.get_device_capability()[0] == 9
+            and torch.cuda.get_device_capability()[0] in (9, 10, 12)
         )
     except Exception:
         return False
@@ -24,8 +24,7 @@ def _sm90_linear_available() -> bool:
 requires_sm90_linear = pytest.mark.skipif(
     not _sm90_linear_available(),
     reason=(
-        "SM90 embedding/lm_head kernels require an H200/Hopper-class GPU and "
-        "KERNEL_ALIGN_FORCE_SM90=1."
+        "SM90/SM100/SM120 embedding/lm_head kernels require a Hopper/Blackwell-class GPU."
     ),
 )
 
@@ -40,6 +39,8 @@ def test_sm90_embedding_rejects_non_hopper_fallback(monkeypatch):
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -68,6 +69,8 @@ def test_sm90_embedding_wrapper_calls_extension_symbol(monkeypatch):
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -97,6 +100,8 @@ def test_sm90_embedding_backward_accumulates_duplicate_ids_deterministically(mon
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -148,6 +153,8 @@ def test_sm90_lm_head_wrapper_calls_extension_symbol(monkeypatch):
 
     monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(lm_head_module, "_probe_lm_head_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         lm_head_module.SM90LMHeadOp,
         "_can_use_sm90",
@@ -188,6 +195,8 @@ def test_sm90_lm_head_bf16_backward_uses_fp32_reference_vjp(monkeypatch):
 
     monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(lm_head_module, "_probe_lm_head_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         lm_head_module.SM90LMHeadOp,
         "_can_use_sm90",
