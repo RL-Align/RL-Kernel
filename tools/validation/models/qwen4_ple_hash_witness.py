@@ -6,22 +6,35 @@
 import hashlib
 import json
 import platform
-import runpy
 import sys
-from itertools import accumulate, chain
 from pathlib import Path
 
 import torch
 
 from rl_engine.models.qwen4.ple import PleHashLayout, ple_ngram_hash
+from tools.validation.models.qwen4_ple_hash_golden import (
+    EOS,
+    PUBLISHED_MULTIPLIERS,
+    PUBLISHED_PRIMES,
+    PUBLISHED_REQUESTS,
+    PUBLISHED_WINDOWS,
+    oracle_rows,
+    packed_inputs,
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
 
 root = Path.cwd()
 expected_device, output_dir = sys.argv[1:]
 out = Path(output_dir)
 out.mkdir(parents=True, exist_ok=True)
 source = Path(ple_ngram_hash.__code__.co_filename).resolve()
-assert source == root / "rl_engine/models/qwen4/ple.py", source
-assert torch.cuda.is_available(), "PyTorch device unavailable"
+require(source == root / "rl_engine/models/qwen4/ple.py", f"Unexpected hash source {source}")
+require(torch.cuda.is_available(), "PyTorch device unavailable")
 
 device = torch.device("cuda:0")
 name = torch.cuda.get_device_name(device)
@@ -44,49 +57,42 @@ environment = {
 }
 (out / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
 if expected_device in ("RTX 3050 Ti", "H100"):
-    assert torch.version.cuda and not torch.version.hip and expected_device in name, environment
-    assert capability == {"RTX 3050 Ti": (8, 6), "H100": (9, 0)}[expected_device], environment
+    require(torch.version.cuda and not torch.version.hip and expected_device in name, environment)
+    require(capability == {"RTX 3050 Ti": (8, 6), "H100": (9, 0)}[expected_device], environment)
 else:
-    assert expected_device in ("MI350X", "MI355X"), expected_device
-    assert torch.version.hip and not torch.version.cuda, environment
-    assert arch and arch.split(":")[0] == "gfx950", environment
+    require(expected_device in ("MI350X", "MI355X"), expected_device)
+    require(torch.version.hip and not torch.version.cuda, environment)
+    require(arch and arch.split(":")[0] == "gfx950", environment)
     # Some AMD runtime versions expose the ASIC name in place of the marketing name.
     # The device inventory is also required to distinguish the two gfx950 SKUs.
     for sku in ("MI350X", "MI355X"):
         if sku in name.upper():
-            assert sku == expected_device, environment
+            require(sku == expected_device, environment)
 
-cases = runpy.run_path("tests/models/qwen4/test_ple_ngram_hash.py")
-eos, img, vid = (cases[key] for key in ("_EOS", "_IMAGE", "_VIDEO"))
-requests = ((13, img, img, 17, eos, 19, 23), (), (248319, vid, 29), (37,))
-windows = []
-for request in requests:
-    history = (eos, eos) + request
-    for index, token in enumerate(request):
-        older, previous = history[index : index + 2]
-        windows.append((token, previous, eos if previous == eos else older))
 expected = torch.tensor(
-    cases["_oracle_rows"](windows, cases["_PUBLISHED_MULTIPLIERS"], cases["_PUBLISHED_PRIMES"]),
-    dtype=torch.int64,
+    oracle_rows(PUBLISHED_WINDOWS, PUBLISHED_MULTIPLIERS, PUBLISHED_PRIMES), dtype=torch.int64
 )
 layout = PleHashLayout.from_config(
     vocab_size=248320,
-    eos_token_id=eos,
+    eos_token_id=EOS,
     ngram_vocab_size_base=10_000_000,
     ple_layer_index=0,
     device=device,
 )
-ids = torch.tensor(list(chain.from_iterable(requests)), device=device)
-offsets = torch.tensor(list(accumulate(map(len, requests), initial=0)), device=device)
-previous2 = torch.full((len(requests), 2), eos, device=device)
+ids, offsets, previous2 = packed_inputs(
+    PUBLISHED_REQUESTS, [(EOS, EOS)] * len(PUBLISHED_REQUESTS), device
+)
 
 activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
 with torch.profiler.profile(activities=activities) as profile:
     with torch.profiler.record_function("QW4-10 ple_ngram_hash"):
         rows = ple_ngram_hash(ids, offsets, previous2, layout)
     torch.cuda.synchronize(device)
-assert rows.device == device and rows.dtype == torch.int64 and rows.is_contiguous()
-assert rows.shape == expected.shape == (11, 16)
+require(
+    rows.device == device and rows.dtype == torch.int64 and rows.is_contiguous(),
+    "Expected contiguous int64 witness rows on the selected device",
+)
+require(rows.shape == expected.shape == (11, 16), f"Unexpected witness shape {rows.shape}")
 actual = rows.cpu()
 trace_path = out / "trace.json"
 profile.export_chrome_trace(str(trace_path))
@@ -122,13 +128,17 @@ print(
         {key: value for key, value in result.items() if key not in ("rows", "expected_rows")}
     )
 )
-assert result["mismatch_count"] == 0, result
-assert result["sha256"] == "bed802c8ac13760993eefde708d08f2a717081c5c6596f061a1dab6fcea9f04e"
-assert {
+require(result["mismatch_count"] == 0, result)
+require(
+    result["sha256"] == "bed802c8ac13760993eefde708d08f2a717081c5c6596f061a1dab6fcea9f04e",
+    "Published row SHA-256 mismatch",
+)
+required_ops = {
     "aten::searchsorted",
     "aten::index",
     "aten::mul",
     "aten::bitwise_xor",
     "aten::remainder",
-} <= aten_ops, aten_ops
-assert kernels, "Profiler trace contains no device kernel events"
+}
+require(required_ops <= aten_ops, f"Missing ATen operations {sorted(required_ops - aten_ops)}")
+require(kernels > 0, "Profiler trace contains no device kernel events")

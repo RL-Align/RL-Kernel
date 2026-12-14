@@ -51,7 +51,7 @@ DSv4.1 provides the history, multiply–XOR, prime remainder and head-offset pat
 
 ## Exact validation
 
-Run from the checkout root with PyTorch and pytest installed. Use one visible target GPU per run. The target checks assert the model, architecture and runtime. NVIDIA needs `nvidia-smi` for its device inventory. AMD needs `amd-smi` and `rocminfo`.
+Run from the checkout root with PyTorch and pytest installed. Use one visible target GPU per run. The runner checks the runtime and architecture. NVIDIA needs `nvidia-smi` for device inventory. AMD needs `amd-smi` and `rocminfo`. If PyTorch reports a generic ROCm device name, confirm the requested SKU using the saved hardware inventory and PCI IDs. Use the provider allocation record if needed to resolve the SKU.
 
 ```bash
 bash scripts/validate_qwen4_ple_hash.sh cpu /tmp/qw4-10-cpu
@@ -59,7 +59,9 @@ bash scripts/validate_qwen4_ple_hash.sh H100 /tmp/qw4-10-h100
 bash scripts/validate_qwen4_ple_hash.sh MI350X /tmp/qw4-10-mi350x  # Use MI355X for that SKU.
 ```
 
-The GPU runner executes the ten fixed `[cuda]` nodes on either runtime and saves collection, JUnit, inventory, environment, logs, raw oracle and device rows, the row hash and the provider trace. Match all 176 int64 values exactly and inspect the trace for the recorded hash range and its device kernels. Record the candidate source manifest and target image digest alongside each run.
+The GPU runner collects the full test module, rejects deselection, and saves all cases with the `device=cuda` parameter to `device-nodes.txt`. Every GPU case in the snapshot must pass. Pytest and the profiler witness use the same packed fixture and independent scalar oracle from `tools/validation/models/qwen4_ple_hash_golden.py`. Check the 176 int64 witness values and inspect the saved trace for the recorded hash range and device kernels.
+
+Keep the candidate source manifest and target image digest with each run's artifacts. `head.txt` records the checked-out commit. For a dirty checkout, the source manifest must also capture the file contents used in the run.
 
 ## Benchmark
 

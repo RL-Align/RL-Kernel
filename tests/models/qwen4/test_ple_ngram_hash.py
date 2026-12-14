@@ -2,36 +2,25 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 from dataclasses import replace
-from itertools import accumulate, chain
+from itertools import accumulate
 
 import pytest
 import torch
 
 from rl_engine.models.qwen4.ple import PleHashLayout, ple_ngram_hash
+from tools.validation.models.qwen4_ple_hash_golden import (
+    EOS,
+    IMAGE,
+    PUBLISHED_MULTIPLIERS,
+    PUBLISHED_PRIMES,
+    PUBLISHED_REQUESTS,
+    PUBLISHED_WINDOWS,
+    VIDEO,
+    oracle_rows,
+    packed_inputs,
+)
 
 _SMALL_PRIMES = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59)
-_PUBLISHED_MULTIPLIERS = (23703573157769, 20109073645365, 8052911324071)
-_PUBLISHED_PRIMES = (
-    10000019,
-    10000079,
-    10000103,
-    10000121,
-    10000139,
-    10000141,
-    10000169,
-    10000189,
-    10000223,
-    10000229,
-    10000247,
-    10000253,
-    10000261,
-    10000271,
-    10000303,
-    10000339,
-)
-_EOS = 248044
-_IMAGE = 248056
-_VIDEO = 248057
 
 
 @pytest.fixture(
@@ -54,7 +43,7 @@ def device(request):
 def layout(device):
     return PleHashLayout.from_config(
         vocab_size=248320,
-        eos_token_id=_EOS,
+        eos_token_id=EOS,
         ngram_vocab_size_base=10_000_000,
         ple_layer_index=0,
         device=device,
@@ -64,7 +53,7 @@ def layout(device):
 def test_nonzero_dense_layer_layout(device):
     layout = PleHashLayout.from_config(
         vocab_size=248320,
-        eos_token_id=_EOS,
+        eos_token_id=EOS,
         ngram_vocab_size_base=10_000_000,
         ple_layer_index=1,
         device=device,
@@ -97,15 +86,15 @@ def test_nonzero_dense_layer_layout(device):
 
 
 def test_published_layout_and_rows(device, layout):
-    assert tuple(layout.multipliers.tolist()) == _PUBLISHED_MULTIPLIERS
-    assert tuple(layout.primes.tolist()) == _PUBLISHED_PRIMES
-    assert layout.offsets.tolist() == list(accumulate(_PUBLISHED_PRIMES[:-1], initial=0))
+    assert tuple(layout.multipliers.tolist()) == PUBLISHED_MULTIPLIERS
+    assert tuple(layout.primes.tolist()) == PUBLISHED_PRIMES
+    assert layout.offsets.tolist() == list(accumulate(PUBLISHED_PRIMES[:-1], initial=0))
     assert (layout.offsets[-1] + layout.primes[-1]).item() == 160_003_086
 
     rows = ple_ngram_hash(
         torch.tensor([13], device=device),
         torch.tensor([0, 1], device=device),
-        torch.tensor([[_EOS, _EOS]], device=device),
+        torch.tensor([[EOS, EOS]], device=device),
         layout,
     )
     expected = torch.tensor(
@@ -134,27 +123,6 @@ def test_published_layout_and_rows(device, layout):
     torch.testing.assert_close(rows, expected, rtol=0, atol=0)
 
 
-def _oracle_rows(windows, multipliers, primes):
-    """Scalar Python oracle over explicit (current, previous, older) windows."""
-    rows = []
-    for window in windows:
-        current, previous, older = [
-            (token * multiplier) & ((1 << 64) - 1)
-            for token, multiplier in zip(window, multipliers, strict=True)
-        ]
-        bigram = current ^ previous
-        trigram = bigram ^ older
-        offset = 0
-        row = []
-        for head, prime in enumerate(primes):
-            mixed = bigram if head < 8 else trigram
-            signed = mixed - (1 << 64) if mixed >= 1 << 63 else mixed
-            row.append(offset + signed % prime)
-            offset += prime
-        rows.append(row)
-    return rows
-
-
 def _small_layout(device, multipliers, eos_token_id):
     return PleHashLayout(
         torch.tensor(multipliers, device=device),
@@ -166,33 +134,33 @@ def _small_layout(device, multipliers, eos_token_id):
 
 def test_signed_wrap_and_nonnegative_remainder(device):
     multipliers = ((1 << 62) + 1, 3, (1 << 62) + 3)
-    layout = _small_layout(device, multipliers, _EOS)
+    layout = _small_layout(device, multipliers, EOS)
     ids = torch.tensor([7, 1, 1], device=device)
     result = ple_ngram_hash(
         ids, torch.tensor([0, 3], device=device), torch.tensor([[0, 0]], device=device), layout
     )
     # The first bigram and the last trigram have their sign bit set after wrapping.
     expected = torch.tensor(
-        _oracle_rows([(7, 0, 0), (1, 7, 0), (1, 1, 7)], multipliers, _SMALL_PRIMES), device=device
+        oracle_rows([(7, 0, 0), (1, 7, 0), (1, 1, 7)], multipliers, _SMALL_PRIMES), device=device
     )
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_eos_caps_history_and_current_eos_can_see_previous_tokens(device, layout):
-    ids = torch.tensor([13, _EOS, 17, _EOS, _EOS, 19], device=device)
+    ids = torch.tensor([13, EOS, 17, EOS, EOS, 19], device=device)
     result = ple_ngram_hash(
         ids, torch.tensor([0, 6], device=device), torch.tensor([[7, 11]], device=device), layout
     )
     windows = [
         (13, 11, 7),
-        (_EOS, 13, 11),
-        (17, _EOS, _EOS),
-        (_EOS, 17, _EOS),
-        (_EOS, _EOS, _EOS),
-        (19, _EOS, _EOS),
+        (EOS, 13, 11),
+        (17, EOS, EOS),
+        (EOS, 17, EOS),
+        (EOS, EOS, EOS),
+        (19, EOS, EOS),
     ]
     expected = torch.tensor(
-        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
+        oracle_rows(windows, PUBLISHED_MULTIPLIERS, PUBLISHED_PRIMES), device=device
     )
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
@@ -206,7 +174,7 @@ def test_empty_packed_segments_own_no_rows(device, layout):
     )
     windows = [(13, 5, 3), (17, 11, 7), (19, 17, 11)]
     expected = torch.tensor(
-        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
+        oracle_rows(windows, PUBLISHED_MULTIPLIERS, PUBLISHED_PRIMES), device=device
     )
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
@@ -215,7 +183,7 @@ def test_empty_packed_segments_own_no_rows(device, layout):
         rows = ple_ngram_hash(
             empty_ids,
             torch.zeros(request_count + 1, dtype=torch.int64, device=device),
-            torch.full((request_count, 2), _EOS, device=device),
+            torch.full((request_count, 2), EOS, device=device),
             layout,
         )
         assert rows.shape == (0, 16)
@@ -225,14 +193,14 @@ def test_empty_packed_segments_own_no_rows(device, layout):
 
 def test_raw_image_and_video_ids_cross_chunk_boundaries(device, layout):
     result = ple_ngram_hash(
-        torch.tensor([_IMAGE, _VIDEO, 29], device=device),
+        torch.tensor([IMAGE, VIDEO, 29], device=device),
         torch.tensor([0, 3], device=device),
-        torch.tensor([[248319, _IMAGE]], device=device),
+        torch.tensor([[248319, IMAGE]], device=device),
         layout,
     )
-    windows = [(_IMAGE, _IMAGE, 248319), (_VIDEO, _IMAGE, _IMAGE), (29, _VIDEO, _IMAGE)]
+    windows = [(IMAGE, IMAGE, 248319), (VIDEO, IMAGE, IMAGE), (29, VIDEO, IMAGE)]
     expected = torch.tensor(
-        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
+        oracle_rows(windows, PUBLISHED_MULTIPLIERS, PUBLISHED_PRIMES), device=device
     )
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
@@ -241,42 +209,27 @@ def test_prefix_history_keeps_the_last_two_raw_ids(device, layout):
     result = ple_ngram_hash(
         torch.tensor([31, 37, 41, 43], device=device),
         torch.tensor([0, 1, 2, 3, 4], device=device),
-        torch.tensor([[_EOS, _EOS], [_EOS, 11], [7, 11], [7, _EOS]], device=device),
+        torch.tensor([[EOS, EOS], [EOS, 11], [7, 11], [7, EOS]], device=device),
         layout,
     )
-    windows = [(31, _EOS, _EOS), (37, 11, _EOS), (41, 11, 7), (43, _EOS, _EOS)]
+    windows = [(31, EOS, EOS), (37, 11, EOS), (41, 11, 7), (43, EOS, EOS)]
     expected = torch.tensor(
-        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
+        oracle_rows(windows, PUBLISHED_MULTIPLIERS, PUBLISHED_PRIMES), device=device
     )
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_packed_history_matches_decode(device, layout):
-    requests = [(13, _IMAGE, _IMAGE, 17, _EOS, 19, 23), (), (248319, _VIDEO, 29), (37,)]
-    windows = [
-        (13, _EOS, _EOS),
-        (_IMAGE, 13, _EOS),
-        (_IMAGE, _IMAGE, 13),
-        (17, _IMAGE, _IMAGE),
-        (_EOS, 17, _IMAGE),
-        (19, _EOS, _EOS),
-        (23, 19, _EOS),
-        (248319, _EOS, _EOS),
-        (_VIDEO, 248319, _EOS),
-        (29, _VIDEO, 248319),
-        (37, _EOS, _EOS),
-    ]
+    requests = PUBLISHED_REQUESTS
     expected = torch.tensor(
-        _oracle_rows(windows, _PUBLISHED_MULTIPLIERS, _PUBLISHED_PRIMES), device=device
+        oracle_rows(PUBLISHED_WINDOWS, PUBLISHED_MULTIPLIERS, PUBLISHED_PRIMES), device=device
     )
 
     def hash_chunks(chunks, histories):
-        ids = torch.tensor(list(chain.from_iterable(chunks)), dtype=torch.int64, device=device)
-        offsets = torch.tensor(list(accumulate(map(len, chunks), initial=0)), device=device)
-        return ple_ngram_hash(ids, offsets, torch.tensor(histories, device=device), layout)
+        return ple_ngram_hash(*packed_inputs(chunks, histories, device), layout)
 
     lengths = list(map(len, requests))
-    initial = [(_EOS, _EOS)] * len(requests)
+    initial = [(EOS, EOS)] * len(requests)
     prefill = hash_chunks(requests, initial)
     torch.testing.assert_close(prefill, expected, rtol=0, atol=0)
     expected_requests = expected.split(lengths)
@@ -284,7 +237,7 @@ def test_packed_history_matches_decode(device, layout):
         parts = [[] for _ in requests]
         for start in range(0, max(lengths), step):
             chunks = [request[start : start + step] for request in requests]
-            histories = [((_EOS, _EOS) + request[:start])[-2:] for request in requests]
+            histories = [((EOS, EOS) + request[:start])[-2:] for request in requests]
             rows = hash_chunks(chunks, histories)
             for collected, chunk_rows in zip(
                 parts, rows.split(list(map(len, chunks))), strict=True
@@ -298,7 +251,7 @@ def test_packed_history_matches_decode(device, layout):
     spans = (slice(4, 7), slice(0, 0), slice(1, 3), slice(0, 1))
     chunks = [request[span] for request, span in zip(requests, spans, strict=True)]
     histories = [
-        ((_EOS, _EOS) + request[: span.start])[-2:]
+        ((EOS, EOS) + request[: span.start])[-2:]
         for request, span in zip(requests, spans, strict=True)
     ]
     torch.testing.assert_close(
@@ -318,7 +271,7 @@ def test_packed_history_matches_decode(device, layout):
 def test_rejects_invalid_tensor_metadata(device, layout):
     ids = torch.tensor([13], device=device)
     offsets = torch.tensor([0, 1], device=device)
-    history = torch.tensor([[_EOS, _EOS]], device=device)
+    history = torch.tensor([[EOS, EOS]], device=device)
     invalid = [
         ("input_ids", ids.view(1, 1), offsets, history, layout),
         ("input_ids", ids.int(), offsets, history, layout),
@@ -348,7 +301,7 @@ def test_shard_rows_match_unsharded_head_columns(device, layout):
         small_layout,
     )
     expected = torch.tensor(
-        _oracle_rows([(3, 0, 0), (4, 0, 0), (7, 5, 2)], multipliers, _SMALL_PRIMES), device=device
+        oracle_rows([(3, 0, 0), (4, 0, 0), (7, 5, 2)], multipliers, _SMALL_PRIMES), device=device
     )
     assert result.shape == (3, 16)
     assert result.dtype == torch.int64
@@ -371,7 +324,7 @@ def test_shard_rows_match_unsharded_head_columns(device, layout):
     published = ple_ngram_hash(
         torch.tensor([228178, 226340, 17545], device=device),
         torch.tensor([0, 1, 2, 3], device=device),
-        torch.tensor([[_EOS, 22], [_EOS, 59], [_EOS, 42]], device=device),
+        torch.tensor([[EOS, 22], [EOS, 59], [EOS, 42]], device=device),
         layout,
     )
     rows = published[(0, 1, 2), (0, 0, 15)]
