@@ -248,13 +248,13 @@ class CheckpointManifest:
         checkpoint_dir: str | Path,
         *,
         verify_files: bool = True,
-        verify_shards: str | Sequence[str] | None = "none",
+        verify_shards: str | Sequence[str] | None = "all",
     ) -> dict[str, Any]:
         """Fail closed on any identity mismatch.
 
         Every shard's existence and size is always checked. ``verify_shards``
-        controls only the streaming SHA-256 pass: ``'none'`` skips it, ``'all'``
-        hashes every shard, and a sequence hashes the named shards.
+        defaults to ``'all'``; ``'none'`` is an explicit opt-out of the
+        streaming SHA-256 pass, and a sequence hashes only the named shards.
         """
 
         root = Path(checkpoint_dir)
@@ -400,6 +400,14 @@ def _validate_manifest(raw: Mapping[str, Any]) -> None:
         raise CheckpointIdentityError("manifest weight_index.shard_count must equal 18")
 
     manifest = CheckpointManifest(raw=raw, path=Path("<memory>"))
+    # Parse every record now so a malformed digest/size/type fails at load,
+    # not only when verify() happens to read that record.
+    parsed_shards = manifest.shards
+    parsed_index = manifest.weight_index
+    _parsed_files = manifest.files
+    if parsed_index.shard_count != len(parsed_shards):
+        raise CheckpointIdentityError("manifest weight_index.shard_count must equal 18")
+
     declared_hash = _validate_digest(
         str(raw.get("weight_snapshot_content_hash", "")),
         field="weight_snapshot_content_hash",
@@ -425,8 +433,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     parser.add_argument(
         "--verify-shards",
-        default="none",
-        help="'none' (existence/size only), 'all', or a comma-separated list of shard filenames",
+        default="all",
+        help="'all' (default), 'none' (explicit existence/size only), or a comma-separated list",
     )
     parser.add_argument(
         "--skip-files",

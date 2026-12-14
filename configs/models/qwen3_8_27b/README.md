@@ -31,6 +31,6 @@ python -m rl_engine.models.qwen3_8.arch_fingerprint \
   --index "$QWEN38_CHECKPOINT_DIR/model.safetensors.index.json" --json
 ```
 
-`--verify-shards none` still checks that all 18 shards exist with the pinned
-size; it only skips streaming 55.6 GB of SHA-256. Use `--verify-shards all`
-for the full hash pass.
+The verifier hashes all 18 shards by default. `--verify-shards none` is an
+explicit opt-out that still checks every shard exists with the pinned size but
+skips streaming 55.6 GB of SHA-256.

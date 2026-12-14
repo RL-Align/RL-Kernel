@@ -389,7 +389,9 @@ def keyset_sha256(names: Iterable[str]) -> str:
     return hashlib.sha256(("\n".join(sorted(names)) + "\n").encode("utf-8")).hexdigest()
 
 
-def _expected_tensor_templates(text: Mapping[str, Any]) -> dict[str, tuple[int, ...]]:
+def _expected_tensor_templates(
+    text: Mapping[str, Any],
+) -> dict[str, tuple[str, tuple[int, ...]]]:
     hidden = int(text["hidden_size"])
     vocab = int(text["vocab_size"])
     intermediate = int(text["intermediate_size"])
@@ -406,7 +408,7 @@ def _expected_tensor_templates(text: Mapping[str, Any]) -> dict[str, tuple[int, 
     conv_width = key_width * 2 + value_width
     q_width = q_heads * head_dim * 2
     kv_width = kv_heads * head_dim
-    return {
+    templates = {
         "model.language_model.embed_tokens.weight": (vocab, hidden),
         "lm_head.weight": (vocab, hidden),
         "model.language_model.norm.weight": (hidden,),
@@ -441,13 +443,16 @@ def _expected_tensor_templates(text: Mapping[str, Any]) -> dict[str, tuple[int, 
         "model.language_model.layers.{i}.self_attn.q_norm.weight": (head_dim,),
         "model.language_model.layers.{i}.self_attn.k_norm.weight": (head_dim,),
     }
+    # The pinned checkpoint stores every text template in BF16, including
+    # A_log and dt_bias; the GDN forward widens those two to FP32.
+    return {key: ("BF16", shape) for key, shape in templates.items()}
 
 
 def _validate_tensor_templates(weights: Mapping[str, Any], text: Mapping[str, Any]) -> None:
     raw = weights.get("tensor_templates")
     if not isinstance(raw, list):
         raise ArchFingerprintError("weight_schema.tensor_templates must be a list")
-    by_key: dict[str, tuple[int, ...]] = {}
+    by_key: dict[str, tuple[str, tuple[int, ...]]] = {}
     for item in raw:
         if not isinstance(item, Mapping):
             raise ArchFingerprintError("tensor_templates entries must be objects")
@@ -458,13 +463,13 @@ def _validate_tensor_templates(weights: Mapping[str, Any], text: Mapping[str, An
             raise ArchFingerprintError("tensor_templates entries need a non-empty key")
         if key in by_key:
             raise ArchFingerprintError(f"duplicate tensor template {key!r}")
-        if dtype != "BF16":
-            raise ArchFingerprintError(f"{key}: tensor template dtype must be BF16")
+        if not isinstance(dtype, str) or not dtype:
+            raise ArchFingerprintError(f"{key}: tensor template dtype must be a string")
         if not isinstance(shape, list) or not all(
             isinstance(dim, int) and dim > 0 for dim in shape
         ):
             raise ArchFingerprintError(f"{key}: tensor template shape must be positive ints")
-        by_key[key] = tuple(shape)
+        by_key[key] = (dtype, tuple(shape))
 
     expected = _expected_tensor_templates(text)
     missing = sorted(set(expected) - set(by_key))
@@ -473,10 +478,10 @@ def _validate_tensor_templates(weights: Mapping[str, Any], text: Mapping[str, An
         raise ArchFingerprintError(
             f"tensor templates mismatch: missing={missing[:3]} extra={extra[:3]}"
         )
-    for key, shape in expected.items():
-        if by_key[key] != shape:
+    for key, expected_value in expected.items():
+        if by_key[key] != expected_value:
             raise ArchFingerprintError(
-                f"{key}: tensor template shape {by_key[key]} != pinned {shape}"
+                f"{key}: tensor template {by_key[key]} != pinned {expected_value}"
             )
 
 

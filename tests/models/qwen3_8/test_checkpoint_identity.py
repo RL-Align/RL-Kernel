@@ -158,12 +158,20 @@ def test_manifest_verifies_synthetic_checkpoint(tmp_path):
     assert result["tensor_count"] == 18
 
 
-def test_manifest_default_checks_shard_presence_without_hashing(tmp_path):
+def test_manifest_none_checks_shard_presence_without_hashing(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    result = manifest.verify(tmp_path, verify_shards="none")
+    assert result["ok"] is True
+    assert result["shards_present"] == 18
+    assert result["shards_verified"] == 0
+
+
+def test_manifest_default_hashes_all_shards(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     result = manifest.verify(tmp_path)
     assert result["ok"] is True
     assert result["shards_present"] == 18
-    assert result["shards_verified"] == 0
+    assert result["shards_verified"] == 18
 
 
 def test_manifest_default_rejects_missing_shard(tmp_path):
@@ -207,6 +215,26 @@ def test_manifest_rejects_missing_shard(tmp_path):
     (tmp_path / "model-00001-of-00018.safetensors").unlink()
     with pytest.raises(CheckpointIdentityError, match="missing weight shard"):
         manifest.verify(tmp_path, verify_shards="all")
+
+
+def test_manifest_rejects_malformed_file_record(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    raw = json.loads(json.dumps(manifest.raw))
+    raw["files"][0]["sha256"] = "not-a-digest"
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError, match="64-hex"):
+        CheckpointManifest.load(path)
+
+
+def test_manifest_rejects_malformed_weight_index_record(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    raw = json.loads(json.dumps(manifest.raw))
+    raw["weight_index"]["size_bytes"] = "not-an-int"
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError, match="weight_index"):
+        CheckpointManifest.load(path)
 
 
 def test_manifest_rejects_non_integer_shard_count(tmp_path):

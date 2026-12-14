@@ -215,6 +215,16 @@ def test_fingerprint_rejects_forged_template_shape(tmp_path):
         ArchFingerprint.load(_write_fingerprint(tmp_path, mutate))
 
 
+def test_fingerprint_rejects_forged_template_dtype(tmp_path):
+    def mutate(raw):
+        for template in raw["weight_schema"]["tensor_templates"]:
+            if template["key"].endswith("q_proj.weight"):
+                template["dtype"] = "F32"
+
+    with pytest.raises(ArchFingerprintError, match="q_proj"):
+        ArchFingerprint.load(_write_fingerprint(tmp_path, mutate))
+
+
 def test_rejects_qwen3_next():
     config = _release_config()
     config["model_type"] = "qwen3_next"

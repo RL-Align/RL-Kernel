@@ -37,7 +37,7 @@
   },
   "limitations": [
     "All 18 shards (55,563,006,776 file bytes, 55,562,855,904 tensor bytes) were downloaded from HuggingFace at the pinned revision and streamed through SHA-256; all 18 matched.",
-    "The remote host has no pytest module; the local per-file suite passed (15 passed, 1 skipped) and the CLI evidence above was produced remotely.",
-    "Shard presence and size are always checked, including with --verify-shards none; that flag only skips the streaming hash pass."
+    "The remote host has no pytest module; the local per-file suite passed (18 passed, 1 skipped) and the CLI evidence above was produced remotely.",
+    "Shard presence, size and SHA-256 are checked by default; --verify-shards none is an explicit opt-out of the streaming hash pass."
   ]
 }
