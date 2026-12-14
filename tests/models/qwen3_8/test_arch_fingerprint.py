@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import rl_engine.models.qwen3_8 as qwen3_8_pkg
 from rl_engine.models.qwen3_8.arch_fingerprint import (
     EXPECTED_KEYSET_SHA256,
     EXPECTED_LAYER_TYPES,
@@ -66,6 +67,26 @@ def test_release_config_copy_is_byte_identical():
     )
 
 
+def test_packaged_artifacts_match_configs():
+    package_dir = Path(qwen3_8_pkg.__file__).resolve().parent
+    config_dir = Path(__file__).resolve().parents[3] / "configs/models/qwen3_8_27b"
+    for name in (
+        "checkpoint_manifest.json",
+        "arch_fingerprint.json",
+        "release_config.json",
+        "weight_keys.json",
+    ):
+        assert (package_dir / name).read_bytes() == (config_dir / name).read_bytes()
+
+
+def test_load_release_config_rejects_changed_bytes(tmp_path):
+    raw = json.loads(default_release_config_path().read_text(encoding="utf-8"))
+    changed = tmp_path / "config.json"
+    changed.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    with pytest.raises(ArchFingerprintError, match="config_sha256"):
+        load_release_config(changed)
+
+
 def test_committed_fingerprint_layer_schedule():
     text = load_arch_fingerprint().text_config
     assert tuple(text["layer_types"]) == EXPECTED_LAYER_TYPES
@@ -111,6 +132,13 @@ def test_committed_fingerprint_weight_schema():
         1,
         4,
     ]
+
+
+def test_keyset_hash_known_answer_fixture():
+    path = default_release_config_path().parent / "weight_keys.json"
+    keys = json.loads(path.read_text(encoding="utf-8"))
+    assert len(keys) == EXPECTED_TENSOR_COUNT
+    assert keyset_sha256(keys) == EXPECTED_KEYSET_SHA256
 
 
 def test_keyset_sha256_is_canonical():
@@ -272,6 +300,14 @@ def test_fingerprint_rejects_forged_template_dtype(tmp_path):
                 template["dtype"] = "F32"
 
     with pytest.raises(ArchFingerprintError, match="q_proj"):
+        ArchFingerprint.load(_write_fingerprint(tmp_path, mutate))
+
+
+def test_fingerprint_rejects_forged_semantics(tmp_path):
+    def mutate(raw):
+        raw["semantics"]["gdn_projection"]["split_sizes"] = [6144, 2048, 2048]
+
+    with pytest.raises(ArchFingerprintError, match="semantics"):
         ArchFingerprint.load(_write_fingerprint(tmp_path, mutate))
 
 

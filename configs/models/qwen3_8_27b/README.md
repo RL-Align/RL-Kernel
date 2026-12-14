@@ -7,6 +7,7 @@ This directory pins the foundation inputs for RFC #954 rows 01 and 02.
 | `checkpoint_manifest.json` | Row 01: HuggingFace revision, 10 non-weight artifacts, the safetensors index, and all 18 weight shards with size and SHA-256 |
 | `arch_fingerprint.json` | Row 02: machine-checkable architecture, RoPE, norm, GDN layout and 1,199-key weight schema |
 | `release_config.json` | Byte-identical copy of the pinned upstream `config.json` used by the offline tests |
+| `weight_keys.json` | Known-answer list of the 1,199 tensor names, used to recompute `keyset_sha256` independently of the index |
 
 ## Provenance
 
@@ -35,3 +36,7 @@ The verifier hashes all 18 shards by default. `--verify-shards none` is an
 explicit opt-out that still checks every shard exists with the pinned size but
 skips streaming 55.6 GB of SHA-256. Set `RLK_QWEN38_REQUIRE_REAL=1` to make the
 real-checkpoint tests fail instead of skip when the checkpoint/index is absent.
+
+The same four JSON artifacts are shipped inside `rl_engine/models/qwen3_8/` so
+the default loader works from an installed wheel; a test asserts the packaged
+copies and this directory stay byte-identical.

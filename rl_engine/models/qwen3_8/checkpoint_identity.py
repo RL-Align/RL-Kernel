@@ -68,6 +68,14 @@ def _validate_digest(value: str, *, field: str) -> str:
     return value.lower()
 
 
+def _validate_int(value: object, *, field: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise CheckpointIdentityError(f"{field}: expected an integer")
+    if value < minimum:
+        raise CheckpointIdentityError(f"{field}: must be >= {minimum}")
+    return value
+
+
 def _validate_relative_path(value: str, *, field: str) -> str:
     path = Path(value)
     if not value or path.is_absolute() or ".." in path.parts:
@@ -77,7 +85,12 @@ def _validate_relative_path(value: str, *, field: str) -> str:
 
 def default_model_dir() -> Path:
     override = os.environ.get(MODEL_DIR_ENV)
-    return Path(override) if override else _DEFAULT_MODEL_DIR
+    if override:
+        return Path(override)
+    if (_DEFAULT_MODEL_DIR / MANIFEST_FILENAME).is_file():
+        return _DEFAULT_MODEL_DIR
+    # Installed wheels carry the pinned artifacts inside the package.
+    return Path(__file__).resolve().parent
 
 
 def default_manifest_path() -> Path:
@@ -94,12 +107,10 @@ class FileRecord:
     def from_mapping(cls, raw: Mapping[str, Any], *, field: str) -> FileRecord:
         try:
             path = _validate_relative_path(str(raw["path"]), field=f"{field}.path")
-            size = int(raw["size_bytes"])
+            size = _validate_int(raw.get("size_bytes"), field=f"{field}.size_bytes")
             digest = _validate_digest(str(raw["sha256"]), field=f"{field}.sha256")
         except (KeyError, TypeError, ValueError) as exc:
             raise CheckpointIdentityError(f"{field}: malformed file record") from exc
-        if size < 0:
-            raise CheckpointIdentityError(f"{field}.size_bytes: must be non-negative")
         return cls(path=path, size_bytes=size, sha256=digest)
 
     def verify(self, root: Path) -> None:
@@ -124,12 +135,10 @@ class ShardRecord:
     def from_mapping(cls, raw: Mapping[str, Any], *, field: str) -> ShardRecord:
         try:
             filename = _validate_relative_path(str(raw["filename"]), field=f"{field}.filename")
-            size = int(raw["size_bytes"])
+            size = _validate_int(raw.get("size_bytes"), field=f"{field}.size_bytes", minimum=1)
             digest = _validate_digest(str(raw["sha256"]), field=f"{field}.sha256")
         except (KeyError, TypeError, ValueError) as exc:
             raise CheckpointIdentityError(f"{field}: malformed shard record") from exc
-        if size <= 0:
-            raise CheckpointIdentityError(f"{field}.size_bytes: expected a positive size")
         return cls(filename=filename, size_bytes=size, sha256=digest)
 
     def verify(self, root: Path) -> None:
@@ -161,15 +170,21 @@ class WeightIndexRecord:
     def from_mapping(cls, raw: Mapping[str, Any]) -> WeightIndexRecord:
         try:
             path = _validate_relative_path(str(raw["path"]), field="weight_index.path")
-            size = int(raw["size_bytes"])
+            size = _validate_int(raw.get("size_bytes"), field="weight_index.size_bytes", minimum=1)
             digest = _validate_digest(str(raw["sha256"]), field="weight_index.sha256")
-            tensor_count = int(raw["tensor_count"])
-            total_size = int(raw["total_size_bytes"])
-            shard_count = int(raw["shard_count"])
+            tensor_count = _validate_int(
+                raw.get("tensor_count"), field="weight_index.tensor_count", minimum=1
+            )
+            total_size = _validate_int(
+                raw.get("total_size_bytes"),
+                field="weight_index.total_size_bytes",
+                minimum=1,
+            )
+            shard_count = _validate_int(
+                raw.get("shard_count"), field="weight_index.shard_count", minimum=1
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise CheckpointIdentityError("weight_index: malformed record") from exc
-        if min(size, tensor_count, total_size, shard_count) <= 0:
-            raise CheckpointIdentityError("weight_index: all counts and sizes must be positive")
         return cls(
             path=path,
             size_bytes=size,
@@ -349,6 +364,7 @@ def _select_shards(
         names = [name.strip() for name in selection.split(",") if name.strip()]
     else:
         names = [str(name) for name in selection]
+    names = list(dict.fromkeys(names))
     by_name = {shard.filename: shard for shard in shards}
     unknown = sorted(set(names) - set(by_name))
     if unknown:
@@ -390,12 +406,9 @@ def _validate_manifest(raw: Mapping[str, Any]) -> None:
     index = raw.get("weight_index")
     if not isinstance(index, dict):
         raise CheckpointIdentityError("manifest weight_index must be an object")
-    try:
-        shard_count = int(index.get("shard_count", -1))
-    except (TypeError, ValueError) as exc:
-        raise CheckpointIdentityError(
-            "manifest weight_index.shard_count must be an integer"
-        ) from exc
+    shard_count = _validate_int(
+        index.get("shard_count"), field="manifest weight_index.shard_count", minimum=1
+    )
     if shard_count != len(shards):
         raise CheckpointIdentityError("manifest weight_index.shard_count must equal 18")
 

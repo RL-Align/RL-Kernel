@@ -168,6 +168,13 @@ def test_manifest_none_checks_shard_presence_without_hashing(tmp_path):
     assert result["shards_verified"] == 0
 
 
+def test_manifest_deduplicates_shard_selection(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    name = "model-00001-of-00018.safetensors"
+    result = manifest.verify(tmp_path, verify_shards=f"{name},{name}")
+    assert result["shards_verified"] == 1
+
+
 def test_manifest_default_hashes_all_shards(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     result = manifest.verify(tmp_path)
@@ -222,6 +229,16 @@ def test_manifest_rejects_malformed_file_record(tmp_path):
         CheckpointManifest.load(path)
 
 
+def test_manifest_rejects_non_integer_file_size(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    raw = json.loads(json.dumps(manifest.raw))
+    raw["files"][0]["size_bytes"] = 4312.9
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError, match="expected an integer"):
+        CheckpointManifest.load(path)
+
+
 def test_manifest_rejects_malformed_weight_index_record(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     raw = json.loads(json.dumps(manifest.raw))
@@ -238,7 +255,7 @@ def test_manifest_rejects_non_integer_shard_count(tmp_path):
     raw["weight_index"]["shard_count"] = "not-an-int"
     path = tmp_path / "checkpoint_manifest.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
-    with pytest.raises(CheckpointIdentityError, match="shard_count must be an integer"):
+    with pytest.raises(CheckpointIdentityError, match="shard_count.*expected an integer"):
         CheckpointManifest.load(path)
 
 

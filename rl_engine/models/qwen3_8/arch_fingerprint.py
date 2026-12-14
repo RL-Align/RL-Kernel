@@ -80,6 +80,7 @@ EXPECTED_VISION = {
 }
 
 EXPECTED_TRANSFORMERS_VERSION = "5.8.0.dev0"
+EXPECTED_CONFIG_SHA256 = "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab"
 
 EXPECTED_LAYER_TYPES = tuple(
     ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 16
@@ -93,6 +94,49 @@ EXPECTED_TOKEN_IDS = {
     "video_token_id": 248057,
     "vision_end_token_id": 248054,
     "vision_start_token_id": 248053,
+}
+EXPECTED_SEMANTICS = {
+    "rms_norm": {
+        "stored_weight": "zero_centered_gamma",
+        "compute": "output * (1.0 + weight.float())",
+        "eps": 0.000001,
+        "cast": "normalized value and (1+w) in FP32, result cast to input dtype",
+    },
+    "gdn_norm": {
+        "weight": "plain",
+        "activation": "silu",
+        "gate_dtype": "float32",
+        "eps": 0.000001,
+    },
+    "attention_output_gate": {
+        "packing": "q_proj output is [query, gate] per head",
+        "activation": "sigmoid",
+        "activation_authoritative": True,
+        "q_proj_out": 12288,
+        "config_output_gate_type": "swish",
+        "config_output_gate_type_scope": (
+            "pinned config value only; the reference Qwen3_5Attention path "
+            "hardcodes torch.sigmoid(gate), so output_gate_type does not "
+            "control the attention gate"
+        ),
+    },
+    "gdn_projection": {
+        "in_proj_qkv_out": 10240,
+        "split_order": ["q", "k", "v"],
+        "split_sizes": [2048, 2048, 6144],
+        "conv_channels": 10240,
+        "conv_kernel": 4,
+        "conv_activation": "silu",
+    },
+    "gdn_gates": {
+        "beta": "sigmoid(in_proj_b(x))",
+        "decay": "-exp(A_log.float()) * softplus(in_proj_a(x).float() + dt_bias)",
+        "A_log_dtype": "BF16",
+        "dt_bias_dtype": "BF16",
+        "widen_to": "FP32",
+    },
+    "mtp": "phase_b_only",
+    "vision": "phase_b_only",
 }
 
 _REJECTED_MODEL_TYPES = {
@@ -141,7 +185,11 @@ def _validate_layer_types(layer_types: Sequence[Any], *, field: str) -> None:
 
 
 def validate_release_config(config: Mapping[str, Any]) -> None:
-    """Fail closed unless *config* is the pinned Qwen3.8-27B release config."""
+    """Structural checks for a Qwen3.8-27B config mapping.
+
+    Content identity (the exact bytes) is pinned by ``load_release_config``
+    and ``verify_release_config``; this function alone does not hash a file.
+    """
 
     if not isinstance(config, Mapping):
         raise ArchFingerprintError("release config must be a JSON object")
@@ -208,6 +256,7 @@ def load_release_config(path: str | Path | None = None) -> Mapping[str, Any]:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ArchFingerprintError(f"cannot read release config: {config_path}") from exc
+    _require_equal(_sha256_file(config_path), EXPECTED_CONFIG_SHA256, field="config_sha256")
     validate_release_config(raw)
     return raw
 
@@ -509,6 +558,7 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
         int(digest, 16)
     except ValueError as exc:
         raise ArchFingerprintError("config_sha256 must be a 64-hex digest") from exc
+    _require_equal(digest, EXPECTED_CONFIG_SHA256, field="config_sha256")
 
     text = raw.get("text_config")
     if not isinstance(text, Mapping):
@@ -539,6 +589,7 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
     for key, expected in EXPECTED_VISION.items():
         _require_equal(vision.get(key), expected, field=f"vision_config.{key}")
     _require_equal(raw.get("token_ids"), EXPECTED_TOKEN_IDS, field="token_ids")
+    _require_equal(raw.get("semantics"), EXPECTED_SEMANTICS, field="semantics")
 
     weights = raw.get("weight_schema")
     if not isinstance(weights, Mapping):
