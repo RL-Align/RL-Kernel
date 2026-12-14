@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -51,6 +51,8 @@ class Kernels:
     # Strict Pro MoE FFN ``(x, block_weights) -> out`` replacing ``ops.moe`` (the golden is
     # eager and data dependent, so it cannot be captured in a CUDA Graph, row 39).
     moe: Callable[[Tensor, Weights], Tensor] | None = None
+    # Operator-provenance recorder (row 04); the session announces (chunk, step, layer) to it.
+    trace: Any = None
 
 
 GOLDEN = Kernels()
