@@ -1969,6 +1969,7 @@ def register_vllm_plugin() -> None:
             "logprob": "RlkQwen4ForConditionalGeneration",
             "qsa_logprob": "StableQsaQwen4ForConditionalGeneration",
             "gdn_qsa_logprob": "TrainingGdnQwen4ForConditionalGeneration",
+            "shared_logprob": "SharedQwen4ForConditionalGeneration",
         }
         if qwen4 not in models:
             raise NotImplementedError(

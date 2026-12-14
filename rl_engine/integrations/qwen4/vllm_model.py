@@ -63,6 +63,23 @@ class TrainingGdnQwen4ForConditionalGeneration(StableQsaQwen4ForConditionalGener
         install_training_gdn(self.language_model.model.layers, run)
 
 
+class SharedQwen4ForConditionalGeneration(TrainingGdnQwen4ForConditionalGeneration):
+    """Also share the HC mixers and fixed-order GDN projections."""
+
+    def __init__(self, *, vllm_config, prefix="model"):
+        if vllm_config.lora_config is not None or vllm_config.quant_config is not None:
+            raise NotImplementedError("shared Qwen4 projections require unquantized base weights")
+        try:
+            from .projections import install_projections
+        except ImportError as error:
+            raise NotImplementedError(
+                "shared Qwen4 projections require QW4-12 and QW4-13"
+            ) from error
+
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        install_projections(self.language_model.model)
+
+
 class Qwen4Worker(Worker):
     """Use with worker_cls for scoped eager traces through collective_rpc."""
 

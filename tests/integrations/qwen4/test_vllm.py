@@ -37,6 +37,13 @@ def test_lazy_registration_is_opt_in(monkeypatch):
         "Qwen4MoeForConditionalGeneration",
         "rl_engine.integrations.qwen4.vllm_model:TrainingGdnQwen4ForConditionalGeneration",
     )
+    registry.register_model.reset_mock()
+    monkeypatch.setenv("RL_KERNEL_QWEN4_ROLLOUT", "shared_logprob")
+    register_vllm_plugin()
+    registry.register_model.assert_called_once_with(
+        "Qwen4MoeForConditionalGeneration",
+        "rl_engine.integrations.qwen4.vllm_model:SharedQwen4ForConditionalGeneration",
+    )
     monkeypatch.setenv("RL_KERNEL_QWEN4_ROLLOUT", "strict")
     with pytest.raises(NotImplementedError, match="decoder"):
         register_vllm_plugin()
@@ -234,3 +241,65 @@ def test_training_gdn_checkpoint_and_decode(monkeypatch):
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
     assert torch.equal(conv[2:], window.bfloat16())
     assert torch.equal(state[2:].view(torch.int32), final.view(torch.int32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
+def test_shared_projection_matches_prefix_suffix_and_reads_refit(monkeypatch):
+    latency = pytest.importorskip("vllm.models.qwen4_exp.nvidia.low_latency_gemm")
+    pytest.importorskip("rl_engine.models.qwen4.hc")
+    pytest.importorskip("rl_engine.ops.mhc.qwen4_hc")
+    from rl_engine.integrations.qwen4 import projections
+
+    gen = torch.Generator(device="cuda").manual_seed(923)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    hc = SimpleNamespace(
+        config=SimpleNamespace(rms_norm_eps=1e-6),
+        hc_norm=SimpleNamespace(weight=rand(8192)),
+        use_combine=True,
+        input_mix_weight_down_block_inject=SimpleNamespace(weight=rand(272, 8192)),
+        input_mix_weight_up=SimpleNamespace(weight=rand(8192, 256)),
+    )
+
+    def projection(rows, cols):
+        return SimpleNamespace(
+            quant_method=projections.UnquantizedLinearMethod(), weight=rand(rows, cols), bias=None
+        )
+
+    qkvz = projection(6144, 2048)
+    qkvz.quant_method = latency.Qwen4ExpLowLatencyLinearMethod()
+    layer = SimpleNamespace(
+        attn_hyper_connection=hc,
+        mlp_hyper_connection=SimpleNamespace(),
+        linear_attn=SimpleNamespace(
+            norm=SimpleNamespace(
+                norm_before_gate=True, activation="sigmoid", eps=1e-6, weight=rand(128)
+            ),
+            in_proj_qkvz=qkvz,
+            in_proj_ba=projection(32, 2048),
+            out_proj=projection(2048, 2048),
+        ),
+    )
+    monkeypatch.setattr(projections, "LAYER_TYPES", ("linear_attention",))
+    projections.install_projections(
+        SimpleNamespace(layers=[layer], hyper_connection_mixer=SimpleNamespace())
+    )
+    # The output gate is sigmoid even though the causal convolution uses SiLU.
+    norm = layer.linear_attn.norm
+    unit = torch.ones_like(norm.weight)
+    assert torch.equal(norm.forward(unit, torch.zeros_like(unit)), norm.weight * 0.5)
+
+    def run(x):
+        _, mixed, injection = hc.mix(x)
+        return mixed, injection, qkvz.quant_method.apply(qkvz, mixed)
+
+    rows = rand(2120, 8192)
+    full = run(rows)
+    tail = run(rows[-8:])
+    for x, y in zip(full, tail, strict=True):
+        assert torch.equal(x[-8:].view(torch.int16), y.view(torch.int16))
+    assert torch.count_nonzero(tail[-1])
+    qkvz.weight = torch.zeros_like(qkvz.weight)
+    assert torch.count_nonzero(run(rows[-8:])[-1]) == 0
