@@ -127,6 +127,29 @@ def test_real_index_matches_fingerprint():
     load_arch_fingerprint().verify_index(root / "model.safetensors.index.json")
 
 
+def test_verify_index_checks_synthetic_index(tmp_path):
+    raw = json.loads(json.dumps(load_arch_fingerprint().raw))
+    names = ["tensor.a", "tensor.b"]
+    raw["weight_schema"].update(
+        tensor_count=2,
+        keyset_sha256=keyset_sha256(names),
+        shard_count=2,
+        total_size_bytes=7,
+    )
+    fingerprint = ArchFingerprint(raw=raw, path=Path("synthetic"))
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 7},
+                "weight_map": {"tensor.a": "a.safetensors", "tensor.b": "b.safetensors"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fingerprint.verify_index(index)
+
+
 def test_fingerprint_semantics_are_pinned():
     semantics = load_arch_fingerprint().raw["semantics"]
     assert semantics["rms_norm"]["stored_weight"] == "zero_centered_gamma"
@@ -172,6 +195,15 @@ def test_fingerprint_rejects_config_hash_mismatch():
         forged.verify_release_config()
 
 
+def test_fingerprint_accepts_uppercase_config_hash(tmp_path):
+    path = _write_fingerprint(
+        tmp_path,
+        lambda raw: raw.__setitem__("config_sha256", raw["config_sha256"].upper()),
+    )
+    fingerprint = ArchFingerprint.load(path)
+    fingerprint.verify_release_config()
+
+
 def test_fingerprint_rejects_non_hex_config_hash(tmp_path):
     path = _write_fingerprint(tmp_path, lambda raw: raw.__setitem__("config_sha256", "z" * 64))
     with pytest.raises(ArchFingerprintError, match="64-hex"):
@@ -188,6 +220,8 @@ def test_fingerprint_rejects_invalid_total_size(tmp_path):
 
 
 def test_fingerprint_rejects_forged_token_id(tmp_path):
+    committed = load_arch_fingerprint().raw["token_ids"]["image_token_id"]
+    assert committed != 248058
     path = _write_fingerprint(
         tmp_path,
         lambda raw: raw["token_ids"].__setitem__("image_token_id", 248058),
@@ -206,6 +240,13 @@ def test_fingerprint_rejects_wrong_total_size(tmp_path):
 
 
 def test_fingerprint_rejects_forged_template_shape(tmp_path):
+    committed = next(
+        template
+        for template in load_arch_fingerprint().raw["weight_schema"]["tensor_templates"]
+        if template["key"].endswith("q_proj.weight")
+    )
+    assert committed["shape"] != [1, 1]
+
     def mutate(raw):
         for template in raw["weight_schema"]["tensor_templates"]:
             if template["key"].endswith("q_proj.weight"):
@@ -216,6 +257,13 @@ def test_fingerprint_rejects_forged_template_shape(tmp_path):
 
 
 def test_fingerprint_rejects_forged_template_dtype(tmp_path):
+    committed = next(
+        template
+        for template in load_arch_fingerprint().raw["weight_schema"]["tensor_templates"]
+        if template["key"].endswith("q_proj.weight")
+    )
+    assert committed["dtype"] != "F32"
+
     def mutate(raw):
         for template in raw["weight_schema"]["tensor_templates"]:
             if template["key"].endswith("q_proj.weight"):

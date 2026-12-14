@@ -85,6 +85,8 @@ def _write_synthetic_checkpoint(
     if corrupt_file:
         file_records[0]["sha256"] = "0" * 64
     if corrupt_shard:
+        # Keep the pinned size equal to the file size: this isolates the
+        # hash-only mismatch from the size-only case below.
         shards[0]["sha256"] = "0" * 64
         (tmp_path / shards[0]["filename"]).write_bytes(b"tampered\n")
         shards[0]["size_bytes"] = len(b"tampered\n")
@@ -181,7 +183,7 @@ def test_manifest_default_rejects_missing_shard(tmp_path):
         manifest.verify(tmp_path)
 
 
-def test_manifest_default_rejects_truncated_shard(tmp_path):
+def test_manifest_rejects_size_only_shard_mismatch(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     (tmp_path / "model-00001-of-00018.safetensors").write_bytes(b"")
     with pytest.raises(CheckpointIdentityError, match="size 0 != pinned"):
@@ -207,13 +209,6 @@ def test_manifest_rejects_wrong_file_hash(tmp_path):
 def test_manifest_rejects_wrong_shard_hash(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path, corrupt_shard=True)
     with pytest.raises(CheckpointIdentityError, match="sha256"):
-        manifest.verify(tmp_path, verify_shards="all")
-
-
-def test_manifest_rejects_missing_shard(tmp_path):
-    manifest = _write_synthetic_checkpoint(tmp_path)
-    (tmp_path / "model-00001-of-00018.safetensors").unlink()
-    with pytest.raises(CheckpointIdentityError, match="missing weight shard"):
         manifest.verify(tmp_path, verify_shards="all")
 
 
@@ -285,7 +280,8 @@ def test_real_checkpoint_metadata_if_available():
     missing = [shard.filename for shard in manifest.shards if not (root / shard.filename).is_file()]
     if missing:
         pytest.skip(f"checkpoint dir has no weight shards (missing {len(missing)}/18)")
-    result = manifest.verify(root, verify_shards="none")
+    result = manifest.verify(root, verify_shards="all")
     assert result["ok"] is True
     assert result["shards_present"] == 18
+    assert result["shards_verified"] == 18
     assert result["tensor_count"] == 1199

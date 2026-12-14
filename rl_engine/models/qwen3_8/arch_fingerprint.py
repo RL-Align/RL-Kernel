@@ -97,7 +97,6 @@ EXPECTED_TOKEN_IDS = {
 
 _REJECTED_MODEL_TYPES = {
     "qwen3_next": "Qwen3-Next uses 16 QK / 32 V GDN heads at hidden 2048",
-    "qwen3_6": "Qwen3.6 uses a different attention/GDN geometry",
     "qwen4_exp": "Qwen4 uses 16 QK / 32 V GDN heads at hidden 2048",
 }
 
@@ -227,7 +226,7 @@ class ArchFingerprint:
 
     @property
     def config_sha256(self) -> str:
-        return str(self.raw["config_sha256"])
+        return str(self.raw["config_sha256"]).lower()
 
     @property
     def text_config(self) -> Mapping[str, Any]:
@@ -500,7 +499,7 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
         EXPECTED_TRANSFORMERS_VERSION,
         field="transformers_version",
     )
-    digest = str(raw.get("config_sha256", ""))
+    digest = str(raw.get("config_sha256", "")).lower()
     if len(digest) != 64:
         raise ArchFingerprintError("config_sha256 must be a 64-hex digest")
     try:
