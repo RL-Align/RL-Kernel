@@ -87,6 +87,13 @@ EXPECTED_LAYER_TYPES = tuple(
 EXPECTED_TENSOR_COUNT = 1199
 EXPECTED_KEYSET_SHA256 = "9b7ff830c287587cc6e63580e11c1658da33dabccc9b704052beaf947d3e6cf0"
 EXPECTED_SHARD_COUNT = 18
+EXPECTED_TOTAL_SIZE_BYTES = 55_562_855_904
+EXPECTED_TOKEN_IDS = {
+    "image_token_id": 248056,
+    "video_token_id": 248057,
+    "vision_end_token_id": 248054,
+    "vision_start_token_id": 248053,
+}
 
 _REJECTED_MODEL_TYPES = {
     "qwen3_next": "Qwen3-Next uses 16 QK / 32 V GDN heads at hidden 2048",
@@ -382,6 +389,97 @@ def keyset_sha256(names: Iterable[str]) -> str:
     return hashlib.sha256(("\n".join(sorted(names)) + "\n").encode("utf-8")).hexdigest()
 
 
+def _expected_tensor_templates(text: Mapping[str, Any]) -> dict[str, tuple[int, ...]]:
+    hidden = int(text["hidden_size"])
+    vocab = int(text["vocab_size"])
+    intermediate = int(text["intermediate_size"])
+    key_heads = int(text["linear_num_key_heads"])
+    value_heads = int(text["linear_num_value_heads"])
+    key_dim = int(text["linear_key_head_dim"])
+    value_dim = int(text["linear_value_head_dim"])
+    conv_kernel = int(text["linear_conv_kernel_dim"])
+    q_heads = int(text["num_attention_heads"])
+    kv_heads = int(text["num_key_value_heads"])
+    head_dim = int(text["head_dim"])
+    key_width = key_heads * key_dim
+    value_width = value_heads * value_dim
+    conv_width = key_width * 2 + value_width
+    q_width = q_heads * head_dim * 2
+    kv_width = kv_heads * head_dim
+    return {
+        "model.language_model.embed_tokens.weight": (vocab, hidden),
+        "lm_head.weight": (vocab, hidden),
+        "model.language_model.norm.weight": (hidden,),
+        "model.language_model.layers.{i}.input_layernorm.weight": (hidden,),
+        "model.language_model.layers.{i}.post_attention_layernorm.weight": (hidden,),
+        "model.language_model.layers.{i}.mlp.gate_proj.weight": (intermediate, hidden),
+        "model.language_model.layers.{i}.mlp.up_proj.weight": (intermediate, hidden),
+        "model.language_model.layers.{i}.mlp.down_proj.weight": (hidden, intermediate),
+        "model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight": (
+            conv_width,
+            hidden,
+        ),
+        "model.language_model.layers.{i}.linear_attn.in_proj_z.weight": (
+            value_width,
+            hidden,
+        ),
+        "model.language_model.layers.{i}.linear_attn.in_proj_b.weight": (value_heads, hidden),
+        "model.language_model.layers.{i}.linear_attn.in_proj_a.weight": (value_heads, hidden),
+        "model.language_model.layers.{i}.linear_attn.A_log": (value_heads,),
+        "model.language_model.layers.{i}.linear_attn.dt_bias": (value_heads,),
+        "model.language_model.layers.{i}.linear_attn.conv1d.weight": (
+            conv_width,
+            1,
+            conv_kernel,
+        ),
+        "model.language_model.layers.{i}.linear_attn.norm.weight": (value_dim,),
+        "model.language_model.layers.{i}.linear_attn.out_proj.weight": (hidden, value_width),
+        "model.language_model.layers.{i}.self_attn.q_proj.weight": (q_width, hidden),
+        "model.language_model.layers.{i}.self_attn.k_proj.weight": (kv_width, hidden),
+        "model.language_model.layers.{i}.self_attn.v_proj.weight": (kv_width, hidden),
+        "model.language_model.layers.{i}.self_attn.o_proj.weight": (hidden, q_heads * head_dim),
+        "model.language_model.layers.{i}.self_attn.q_norm.weight": (head_dim,),
+        "model.language_model.layers.{i}.self_attn.k_norm.weight": (head_dim,),
+    }
+
+
+def _validate_tensor_templates(weights: Mapping[str, Any], text: Mapping[str, Any]) -> None:
+    raw = weights.get("tensor_templates")
+    if not isinstance(raw, list):
+        raise ArchFingerprintError("weight_schema.tensor_templates must be a list")
+    by_key: dict[str, tuple[int, ...]] = {}
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise ArchFingerprintError("tensor_templates entries must be objects")
+        key = item.get("key")
+        dtype = item.get("dtype")
+        shape = item.get("shape")
+        if not isinstance(key, str) or not key:
+            raise ArchFingerprintError("tensor_templates entries need a non-empty key")
+        if key in by_key:
+            raise ArchFingerprintError(f"duplicate tensor template {key!r}")
+        if dtype != "BF16":
+            raise ArchFingerprintError(f"{key}: tensor template dtype must be BF16")
+        if not isinstance(shape, list) or not all(
+            isinstance(dim, int) and dim > 0 for dim in shape
+        ):
+            raise ArchFingerprintError(f"{key}: tensor template shape must be positive ints")
+        by_key[key] = tuple(shape)
+
+    expected = _expected_tensor_templates(text)
+    missing = sorted(set(expected) - set(by_key))
+    extra = sorted(set(by_key) - set(expected))
+    if missing or extra:
+        raise ArchFingerprintError(
+            f"tensor templates mismatch: missing={missing[:3]} extra={extra[:3]}"
+        )
+    for key, shape in expected.items():
+        if by_key[key] != shape:
+            raise ArchFingerprintError(
+                f"{key}: tensor template shape {by_key[key]} != pinned {shape}"
+            )
+
+
 def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
     _require_equal(raw.get("schema"), SCHEMA, field="schema")
     _require_equal(raw.get("model_id"), MODEL_ID, field="model_id")
@@ -433,6 +531,7 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
         raise ArchFingerprintError("vision_config must be a JSON object")
     for key, expected in EXPECTED_VISION.items():
         _require_equal(vision.get(key), expected, field=f"vision_config.{key}")
+    _require_equal(raw.get("token_ids"), EXPECTED_TOKEN_IDS, field="token_ids")
 
     weights = raw.get("weight_schema")
     if not isinstance(weights, Mapping):
@@ -451,6 +550,12 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
     total_size = weights.get("total_size_bytes")
     if not isinstance(total_size, int) or isinstance(total_size, bool) or total_size <= 0:
         raise ArchFingerprintError("weight_schema.total_size_bytes must be a positive integer")
+    _require_equal(
+        total_size,
+        EXPECTED_TOTAL_SIZE_BYTES,
+        field="weight_schema.total_size_bytes",
+    )
+    _validate_tensor_templates(weights, text)
 
 
 def load_arch_fingerprint(path: str | Path | None = None) -> ArchFingerprint:

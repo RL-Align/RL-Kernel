@@ -187,6 +187,34 @@ def test_fingerprint_rejects_invalid_total_size(tmp_path):
         ArchFingerprint.load(path)
 
 
+def test_fingerprint_rejects_forged_token_id(tmp_path):
+    path = _write_fingerprint(
+        tmp_path,
+        lambda raw: raw["token_ids"].__setitem__("image_token_id", 248058),
+    )
+    with pytest.raises(ArchFingerprintError, match="token_ids"):
+        ArchFingerprint.load(path)
+
+
+def test_fingerprint_rejects_wrong_total_size(tmp_path):
+    path = _write_fingerprint(
+        tmp_path,
+        lambda raw: raw["weight_schema"].__setitem__("total_size_bytes", 1),
+    )
+    with pytest.raises(ArchFingerprintError, match="total_size_bytes"):
+        ArchFingerprint.load(path)
+
+
+def test_fingerprint_rejects_forged_template_shape(tmp_path):
+    def mutate(raw):
+        for template in raw["weight_schema"]["tensor_templates"]:
+            if template["key"].endswith("q_proj.weight"):
+                template["shape"] = [1, 1]
+
+    with pytest.raises(ArchFingerprintError, match="q_proj"):
+        ArchFingerprint.load(_write_fingerprint(tmp_path, mutate))
+
+
 def test_rejects_qwen3_next():
     config = _release_config()
     config["model_type"] = "qwen3_next"
