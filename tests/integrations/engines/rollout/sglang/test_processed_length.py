@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -10,14 +9,6 @@ import torch
 from rl_engine.integrations.engines.rollout.sglang import processed_length
 
 pytestmark = pytest.mark.unit
-
-
-class _GDNBackend:
-    enable_mis = False
-
-
-class _Abort:
-    pass
 
 
 class _Req:
@@ -41,17 +32,10 @@ class _CopyDone:
         self.waits += 1
 
 
-_supported = partial(
-    processed_length._ordinary_gdn,
-    backend_type=_GDNBackend,
-    prefill_mode="extend",
-    decode_mode="decode",
-    disagg_disabled="none",
-)
-
-
 def _scheduler():
-    backend = SimpleNamespace(linear_attn_backend=_GDNBackend())
+    from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+
+    backend = SimpleNamespace(linear_attn_backend=GDNAttnBackend())
     return SimpleNamespace(
         tp_worker=SimpleNamespace(model_runner=SimpleNamespace(attn_backend=backend)),
         is_generation=True,
@@ -80,21 +64,26 @@ def consumed(monkeypatch):
     return records
 
 
-def _process(batch, native, *, scheduler=None, overlap=False, graph=False):
-    if scheduler is None:
-        scheduler = _scheduler()
-    result = SimpleNamespace(
-        can_run_cuda_graph=graph,
-        copy_done=_CopyDone() if overlap else None,
-    )
+@pytest.fixture
+def process(native_hooks):
+    processed_length._register_processed_length_hook()
+    [(kind, hook)] = native_hooks[processed_length._RESULT_HANDLER]
+    assert kind == "around"
 
-    return processed_length._process_batch_result(
-        _supported, "extend", _Abort, native, scheduler, batch, result
-    )
+    def run(batch, native, *, scheduler=None, overlap=False, graph=False):
+        if scheduler is None:
+            scheduler = _scheduler()
+        result = SimpleNamespace(
+            can_run_cuda_graph=graph,
+            copy_done=_CopyDone() if overlap else None,
+        )
+        return hook(native, scheduler, batch, result)
+
+    return run
 
 
 @pytest.mark.parametrize("overlap", [False, True])
-def test_length_belongs_to_completed_batch_and_excludes_its_sample(consumed, overlap):
+def test_length_belongs_to_completed_batch_and_excludes_its_sample(process, consumed, overlap):
     scheduler = _scheduler()
     request = _Req("short")
     native_calls = []
@@ -110,7 +99,7 @@ def test_length_belongs_to_completed_batch_and_excludes_its_sample(consumed, ove
     for tick, mode, length in [(1, "extend", 8), (2, "decode", 9), (3, "decode", 10)]:
         completed = _batch([request], [length], mode=mode, tick=tick)
         scheduler.running_batch = _batch([request], [length + 1], mode="decode", tick=tick + 1)
-        assert _process(completed, native, scheduler=scheduler, overlap=overlap) is marker
+        assert process(completed, native, scheduler=scheduler, overlap=overlap) is marker
 
     assert native_calls == [1, 2, 3]
     assert len(request.output_ids) == 3
@@ -121,7 +110,7 @@ def test_length_belongs_to_completed_batch_and_excludes_its_sample(consumed, ove
     ]
 
 
-def test_prefix_and_variable_input_rows_stay_aligned_on_reorder(consumed):
+def test_prefix_and_variable_input_rows_stay_aligned_on_reorder(process, consumed):
     long = _Req("reused")
     short = _Req("cold")
     prefill = _batch([long, short], [518, 14], request_rows=[7, 2], tick=10)
@@ -132,8 +121,8 @@ def test_prefix_and_variable_input_rows_stay_aligned_on_reorder(consumed):
         for req in batch.reqs:
             req.output_ids.append(5)
 
-    _process(prefill, native)
-    _process(_batch([short, long], [15, 519], mode="decode", request_rows=[2, 7], tick=11), native)
+    process(prefill, native)
+    process(_batch([short, long], [15, 519], mode="decode", request_rows=[2, 7], tick=11), native)
 
     assert consumed == [
         (10, 0, "reused", 518, "completed"),
@@ -144,7 +133,9 @@ def test_prefix_and_variable_input_rows_stay_aligned_on_reorder(consumed):
 
 
 @pytest.mark.parametrize("mode", ["extend", "decode"])
-def test_finished_retracted_discarded_and_padding_have_distinct_records(consumed, mode):
+def test_finished_retracted_discarded_and_padding_have_distinct_records(process, consumed, mode):
+    from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
     normal = _Req("normal")
     last = _Req("last")
     prior = _Req("prior", finished=True)
@@ -163,11 +154,11 @@ def test_finished_retracted_discarded_and_padding_have_distinct_records(consumed
         normal.output_ids.append(4)
         last.output_ids.append(5)
         last.finished_reason = object()
-        discarded.finished_reason = _Abort()
+        discarded.finished_reason = FINISH_ABORT()
         aborted.output_ids.append(6)
-        aborted.finished_reason = _Abort()
+        aborted.finished_reason = FINISH_ABORT()
 
-    _process(batch, native)
+    process(batch, native)
     assert consumed == [
         (1, 0, "normal", 8, "completed"),
         (1, 1, "last", 9, "finished"),
@@ -180,7 +171,7 @@ def test_finished_retracted_discarded_and_padding_have_distinct_records(consumed
     ]
 
 
-def test_middle_prefill_chunk_completes_without_a_sample(consumed):
+def test_middle_prefill_chunk_completes_without_a_sample(process, consumed):
     live = _Req("middle", middle_chunks=2)
     aborted = _Req("aborted-middle", finished=True, middle_chunks=1)
     batch = _batch([live, aborted], [256, 512])
@@ -189,7 +180,7 @@ def test_middle_prefill_chunk_completes_without_a_sample(consumed):
         live.inflight_middle_chunks -= 1
         aborted.inflight_middle_chunks -= 1
 
-    _process(batch, native, overlap=True)
+    process(batch, native, overlap=True)
     assert live.output_ids == []
     assert consumed == [
         (1, 0, "middle", 256, "completed"),
@@ -197,7 +188,7 @@ def test_middle_prefill_chunk_completes_without_a_sample(consumed):
     ]
 
 
-def test_nested_results_keep_their_own_snapshots(consumed):
+def test_nested_results_keep_their_own_snapshots(process, consumed):
     outer_req = _Req("outer", middle_chunks=1)
     inner_req = _Req("inner")
     outer = _batch([outer_req], [256])
@@ -207,15 +198,15 @@ def test_nested_results_keep_their_own_snapshots(consumed):
         inner_req.output_ids.append(5)
 
     def finish_outer(scheduler, _batch, _result):
-        _process(inner, finish_inner, scheduler=scheduler)
+        process(inner, finish_inner, scheduler=scheduler)
         outer_req.inflight_middle_chunks -= 1
 
-    _process(outer, finish_outer)
+    process(outer, finish_outer)
 
     assert consumed == [(2, 0, "inner", 9, "completed"), (1, 0, "outer", 256, "completed")]
 
 
-def test_delivery_requires_native_success(consumed):
+def test_delivery_requires_native_success(process, consumed):
     request = _Req("request")
     batch = _batch([request], [8])
     scheduler = _scheduler()
@@ -228,7 +219,7 @@ def test_delivery_requires_native_success(consumed):
         raise RuntimeError("native handler failed")
 
     with pytest.raises(RuntimeError, match="native handler failed"):
-        _process(batch, native, scheduler=scheduler, overlap=True)
+        process(batch, native, scheduler=scheduler, overlap=True)
     assert copy_events[0].waits == 1
     assert consumed == []
 
@@ -237,12 +228,12 @@ def test_delivery_requires_native_success(consumed):
         result.copy_done.synchronize()
         request.output_ids.append(6)
 
-    _process(_batch([request], [9], mode="decode", tick=2), recovered, overlap=True)
+    process(_batch([request], [9], mode="decode", tick=2), recovered, overlap=True)
     assert copy_events[1].waits == 1
     assert consumed == [(2, 0, "request", 9, "completed")]
 
 
-def test_length_consumer_error_does_not_interrupt_later_rows(caplog, monkeypatch):
+def test_length_consumer_error_does_not_interrupt_later_rows(process, caplog, monkeypatch):
     batch = _batch([_Req("first"), _Req("second")], [8, 11])
     records = []
     output = object()
@@ -258,20 +249,22 @@ def test_length_consumer_error_does_not_interrupt_later_rows(caplog, monkeypatch
         return output
 
     monkeypatch.setattr(processed_length, "_processed_length_consumer", consume)
-    assert _process(batch, native, overlap=True) is output
+    assert process(batch, native, overlap=True) is output
 
     assert records == [(1, 1, "second", 11, "completed")]
     assert "SGLang GDN length consumer failed at forward 1 row 0 (ValueError)" in caplog.text
     assert caplog.records[0].exc_info is None
 
 
-def test_unset_length_consumer_leaves_native_result_without_batch_metadata():
+def test_unset_length_consumer_leaves_native_result_without_batch_metadata(process):
     output = object()
-    assert _process(object(), lambda *_: output, scheduler=object()) is output
+    assert process(object(), lambda *_: output, scheduler=object()) is output
 
 
-@pytest.mark.parametrize("variant", ["graph", "mixed", "speculative", "non_gdn", "mis", "disagg"])
-def test_only_ordinary_eager_gdn_is_reported(consumed, variant):
+@pytest.mark.parametrize(
+    "variant", ["graph", "mixed", "speculative", "non_gdn", "mis", "disagg", "embedding", "beam"]
+)
+def test_only_ordinary_eager_gdn_is_reported(process, consumed, variant):
     req = _Req("request")
     batch = _batch(
         [req],
@@ -287,16 +280,52 @@ def test_only_ordinary_eager_gdn_is_reported(consumed, variant):
         backend.linear_attn_backend.enable_mis = True
     elif variant == "disagg":
         scheduler.disaggregation_mode = "prefill"
+    elif variant == "embedding":
+        scheduler.is_generation = False
+    elif variant == "beam":
+        beam = _Req("beam")
+        beam.beam_group = object()
+        batch = _batch([req, beam], [8, 12])
 
     def native(_scheduler, _batch, _result):
         req.output_ids.append(5)
 
-    _process(batch, native, scheduler=scheduler, graph=variant == "graph")
+    process(batch, native, scheduler=scheduler, graph=variant == "graph")
     assert req.output_ids == [5]
     assert consumed == []
 
 
-def test_gpu_metadata_is_never_read_by_the_adapter(consumed):
+@pytest.mark.parametrize("change", ["replace", "remove"])
+def test_changed_second_request_suppresses_the_whole_batch(process, consumed, change):
+    batch = _batch([_Req("first"), _Req("second")], [8, 11])
+
+    def native(_scheduler, batch, _result):
+        batch.reqs[0].output_ids.append(5)
+        if change == "replace":
+            batch.reqs[1] = _Req("other")
+        else:
+            batch.reqs.pop()
+
+    process(batch, native)
+    assert batch.reqs[0].output_ids == [5]
+    assert consumed == []
+
+
+def test_decode_ignores_middle_chunk_changes(process, consumed):
+    req = _Req("decode", middle_chunks=1)
+    batch = _batch([req], [9], mode="decode")
+    scheduler = _scheduler()
+    backend = scheduler.tp_worker.model_runner.attn_backend
+    backend.linear_attn_backend.enable_mis = True
+
+    def native(_scheduler, _batch, _result):
+        req.inflight_middle_chunks -= 1
+
+    process(batch, native, scheduler=scheduler)
+    assert consumed == [(1, 0, "decode", None, "discarded")]
+
+
+def test_gpu_metadata_is_never_read_by_the_adapter(process, consumed):
     req = _Req("request")
     batch = _batch([req], [8])
 
@@ -308,6 +337,6 @@ def test_gpu_metadata_is_never_read_by_the_adapter(consumed):
     def native(_scheduler, _batch, _result):
         req.output_ids.append(5)
 
-    _process(batch, native)
+    process(batch, native)
     assert req.output_ids == [5]
     assert consumed == []
