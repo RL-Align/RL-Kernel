@@ -34,6 +34,14 @@ def _release_config():
     return copy.deepcopy(dict(load_release_config()))
 
 
+def _write_fingerprint(tmp_path, mutate):
+    raw = json.loads(json.dumps(load_arch_fingerprint().raw))
+    mutate(raw)
+    path = tmp_path / "arch_fingerprint.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    return path
+
+
 def test_committed_fingerprint_matches_release_config():
     fingerprint = load_arch_fingerprint()
     fingerprint.verify_release_config()
@@ -126,6 +134,11 @@ def test_fingerprint_semantics_are_pinned():
     assert semantics["gdn_norm"]["activation"] == "silu"
     assert semantics["gdn_norm"]["gate_dtype"] == "float32"
     assert semantics["attention_output_gate"]["activation"] == "sigmoid"
+    assert semantics["attention_output_gate"]["activation_authoritative"] is True
+    assert (
+        "does not control the attention gate"
+        in semantics["attention_output_gate"]["config_output_gate_type_scope"]
+    )
     assert semantics["attention_output_gate"]["q_proj_out"] == 12288
     assert semantics["gdn_projection"]["split_sizes"] == [2048, 2048, 6144]
     assert semantics["gdn_projection"]["conv_channels"] == 10240
@@ -157,6 +170,21 @@ def test_fingerprint_rejects_config_hash_mismatch():
     forged = ArchFingerprint(raw=raw, path=fingerprint.path)
     with pytest.raises(ArchFingerprintError, match="config_sha256"):
         forged.verify_release_config()
+
+
+def test_fingerprint_rejects_non_hex_config_hash(tmp_path):
+    path = _write_fingerprint(tmp_path, lambda raw: raw.__setitem__("config_sha256", "z" * 64))
+    with pytest.raises(ArchFingerprintError, match="64-hex"):
+        ArchFingerprint.load(path)
+
+
+def test_fingerprint_rejects_invalid_total_size(tmp_path):
+    path = _write_fingerprint(
+        tmp_path,
+        lambda raw: raw["weight_schema"].__setitem__("total_size_bytes", "not-an-int"),
+    )
+    with pytest.raises(ArchFingerprintError, match="total_size_bytes"):
+        ArchFingerprint.load(path)
 
 
 def test_rejects_qwen3_next():

@@ -180,8 +180,10 @@
     "attention_output_gate": {
       "packing": "q_proj output is [query, gate] per head",
       "activation": "sigmoid",
+      "activation_authoritative": true,
       "q_proj_out": 12288,
-      "config_output_gate_type": "swish"
+      "config_output_gate_type": "swish",
+      "config_output_gate_type_scope": "pinned config value only; the reference Qwen3_5Attention path hardcodes torch.sigmoid(gate), so output_gate_type does not control the attention gate"
     },
     "gdn_projection": {
       "in_proj_qkv_out": 10240,

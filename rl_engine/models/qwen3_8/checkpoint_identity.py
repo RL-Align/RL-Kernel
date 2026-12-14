@@ -297,10 +297,13 @@ class CheckpointManifest:
                 f"weight index shard set mismatch: missing={missing[:3]} extra={extra[:3]}"
             )
         metadata = index_raw.get("metadata")
-        if (
-            not isinstance(metadata, dict)
-            or int(metadata.get("total_size", -1)) != index.total_size_bytes
-        ):
+        if not isinstance(metadata, dict):
+            raise CheckpointIdentityError("weight index has no metadata object")
+        try:
+            total_size = int(metadata.get("total_size", -1))
+        except (TypeError, ValueError) as exc:
+            raise CheckpointIdentityError("weight index total_size is not an integer") from exc
+        if total_size != index.total_size_bytes:
             raise CheckpointIdentityError(
                 "weight index total_size does not match the pinned manifest"
             )

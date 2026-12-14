@@ -34,6 +34,7 @@ def _write_synthetic_checkpoint(
     corrupt_file: bool = False,
     corrupt_shard: bool = False,
     index_shard: str | None = None,
+    index_total_size: object | None = None,
 ) -> CheckpointManifest:
     file_records = []
     for name in REQUIRED_FILES:
@@ -64,9 +65,10 @@ def _write_synthetic_checkpoint(
         weight_map[f"tensor.{index}"] = name
         total_size += len(payload)
 
+    metadata_total_size = total_size if index_total_size is None else index_total_size
     index_payload = json.dumps(
         {
-            "metadata": {"total_size": total_size},
+            "metadata": {"total_size": metadata_total_size},
             "weight_map": weight_map,
         }
     ).encode()
@@ -89,7 +91,7 @@ def _write_synthetic_checkpoint(
     if index_shard is not None:
         weight_map["tensor.1"] = index_shard
         index_payload = json.dumps(
-            {"metadata": {"total_size": total_size}, "weight_map": weight_map}
+            {"metadata": {"total_size": metadata_total_size}, "weight_map": weight_map}
         ).encode()
         (tmp_path / "model.safetensors.index.json").write_bytes(index_payload)
         index_record["size_bytes"] = len(index_payload)
@@ -205,6 +207,12 @@ def test_manifest_rejects_missing_shard(tmp_path):
     (tmp_path / "model-00001-of-00018.safetensors").unlink()
     with pytest.raises(CheckpointIdentityError, match="missing weight shard"):
         manifest.verify(tmp_path, verify_shards="all")
+
+
+def test_manifest_rejects_non_integer_index_total_size(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path, index_total_size="not-an-int")
+    with pytest.raises(CheckpointIdentityError, match="total_size is not an integer"):
+        manifest.verify(tmp_path)
 
 
 def test_manifest_rejects_index_shard_mismatch(tmp_path):

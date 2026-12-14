@@ -400,6 +400,10 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
     digest = str(raw.get("config_sha256", ""))
     if len(digest) != 64:
         raise ArchFingerprintError("config_sha256 must be a 64-hex digest")
+    try:
+        int(digest, 16)
+    except ValueError as exc:
+        raise ArchFingerprintError("config_sha256 must be a 64-hex digest") from exc
 
     text = raw.get("text_config")
     if not isinstance(text, Mapping):
@@ -444,6 +448,9 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
     _require_equal(
         weights.get("shard_count"), EXPECTED_SHARD_COUNT, field="weight_schema.shard_count"
     )
+    total_size = weights.get("total_size_bytes")
+    if not isinstance(total_size, int) or isinstance(total_size, bool) or total_size <= 0:
+        raise ArchFingerprintError("weight_schema.total_size_bytes must be a positive integer")
 
 
 def load_arch_fingerprint(path: str | Path | None = None) -> ArchFingerprint:
