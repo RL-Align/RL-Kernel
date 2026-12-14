@@ -188,6 +188,36 @@ def test_matches_the_numpy_float32_model_to_the_bit(seed, offset):
     assert torch.equal(_distributed(rewards, bounds), expected)
 
 
+# All three are positive in float32, but their squares are subnormal or zero there.
+_TINY_EPS = (1e-19, 1e-23, 1e-30)
+
+
+@pytest.mark.parametrize("std_eps", _TINY_EPS)
+def test_tiny_std_eps_keeps_a_zero_variance_group_at_zero(std_eps):
+    rewards = torch.full((3,), 1000.1, requires_grad=True)
+    zeros = torch.zeros(3)
+    advantages = group_advantages_fixed_order(rewards, [0, 3], std_eps=std_eps)
+    advantages.sum().backward()
+    assert torch.equal(advantages, zeros)
+    assert torch.isfinite(rewards.grad).all()
+    assert torch.equal(
+        NativeGRPOLossOp().group_advantages(rewards, group_boundaries=[0, 3], eps=std_eps), zeros
+    )
+    assert torch.equal(_distributed(rewards, [0, 3], std_eps=std_eps), zeros)
+
+
+@pytest.mark.parametrize("std_eps", _TINY_EPS)
+def test_triton_tiny_std_eps_keeps_a_zero_variance_group_at_zero(std_eps):
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("the Triton group kernel needs a CUDA device")
+    from rl_engine.backends.shared.triton.loss.grpo_loss import TritonGRPOLossOp
+
+    rewards = torch.full((3,), 1000.1, device="cuda")
+    out = TritonGRPOLossOp().group_advantages(rewards, group_boundaries=[0, 3], eps=std_eps)
+    assert torch.equal(out, torch.zeros_like(rewards))
+
+
 def test_sqrt_rn_is_the_correctly_rounded_float32_root():
     # 0x3FEDF2DD is an input for which float32 torch.sqrt (x86 CPU with MKL) is 1 ulp low.
     pinned = np.array([0x3FEDF2DD], dtype=np.uint32).view(np.float32)

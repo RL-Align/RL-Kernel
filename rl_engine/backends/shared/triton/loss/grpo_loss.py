@@ -10,6 +10,7 @@ import triton.language as tl
 
 from rl_engine.backends.shared.triton.loss.ratio_kl import TritonRatioKLOp
 from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
+from rl_engine.reference.loss.group_advantages import variance_floor
 
 
 def _next_pow2(x: int) -> int:
@@ -33,7 +34,7 @@ def _group_norm_kernel(
     rewards_ptr,
     bounds_ptr,  # int32[num_groups + 1], CSR-style group offsets
     adv_ptr,  # float32[N], per-sequence advantages (output)
-    var_floor,  # eps**2
+    var_floor,  # variance_floor(eps)
     GROUP_BLOCK: tl.constexpr,
 ):
     g = tl.program_id(0)
@@ -168,7 +169,7 @@ class TritonGRPOLossOp:
             flat,
             bounds,
             adv,
-            float(eps) ** 2,
+            variance_floor(float(eps)),
             GROUP_BLOCK=_next_pow2(max_group),
             enable_fp_fusion=False,
         )

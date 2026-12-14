@@ -197,13 +197,13 @@ is about the loss reductions; the group advantages are a separate, fixed-order c
 Reference semantics (`NativeGRPOLossOp`):
 
 ```python
-# advantages: group-normalized rewards (population variance, floored at std_eps**2, default
-# std_eps=1e-6); the exact floating-point sequence (fixed-order sums, correctly rounded
+# advantages: group-normalized rewards (population variance, floored at std_eps**2 and never
+# below float32's smallest normal; default std_eps=1e-6); the exact floating-point sequence (fixed-order sums, correctly rounded
 # sqrt and divide) is in "Group advantages are bit-identical" below
 grouped = rewards.view(-1, samples_per_prompt)
 centered = grouped - grouped.mean(1, keepdim=True)
 var = (centered * centered).mean(1, keepdim=True)
-adv = centered / torch.sqrt(torch.clamp(var, min=std_eps**2))
+adv = centered / torch.sqrt(torch.clamp(var, min=max(std_eps**2, torch.finfo(torch.float32).tiny)))
 adv = adv.reshape(-1)[:, None].expand_as(completion_mask).masked_fill(~completion_mask, 0.0)
 
 # ratio + kl from the ratio_kl op (mask-before-exp; see ratio-kl.md)
@@ -222,7 +222,8 @@ same advantage bits, not just values within a tolerance. For each group of `n` r
 1. `y = x - x[0]`: shift by the group's first reward. A constant group becomes exact zeros, and an
    offset shared by the rewards drops out before any sum is rounded.
 2. `mean = tree_sum(y) / n`, then `c = y - mean`: centre before squaring.
-3. `var = tree_sum(c * c) / n`, `std = sqrt(max(var, eps**2))`, `advantage = c / std`.
+3. `var = tree_sum(c * c) / n`, `std = sqrt(max(var, eps**2, tiny))`, `advantage = c / std`, where
+   `tiny` is float32's smallest normal and keeps the floor positive when `eps**2` underflows.
 
 `tree_sum` adds lanes `(0 + 1), (2 + 3), ...`, then the pairs of those, up to the root, over a block
 zero-padded to a power of two, so the result does not depend on a library's reduction split or on

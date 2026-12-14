@@ -13,7 +13,8 @@ For one group of ``n`` rewards ``x``:
    an offset shared by the rewards drops out before any sum is rounded.
 2. ``mean = tree_sum(y) / n``.
 3. ``c = y - mean``: centre before squaring (``VarianceFormula.TWO_PASS``).
-4. ``var = tree_sum(c * c) / n``; ``std = sqrt(max(var, eps**2))``; ``advantage = c / std``.
+4. ``var = tree_sum(c * c) / n``; ``std = sqrt(max(var, floor))``; ``advantage = c / std``, where
+   ``floor`` is ``eps**2``, but at least float32's smallest normal (:func:`variance_floor`).
 
 Division and square root are the correctly rounded IEEE operations and nothing is contracted into a
 fused multiply-add, which is what the Triton kernel gets from ``div_rn``, ``sqrt_rn`` and
@@ -53,6 +54,16 @@ def sqrt_rn(values: torch.Tensor) -> torch.Tensor:
     is 1 ulp off for about 0.7% of inputs.
     """
     return values.double().sqrt().float()
+
+
+def variance_floor(std_eps: float) -> float:
+    """``std_eps**2``, but never below float32's smallest normal.
+
+    The square underflows float32 for ``std_eps`` below about 1e-19, which would leave a
+    zero-variance group dividing zero by zero.
+    """
+
+    return max(std_eps**2, torch.finfo(torch.float32).tiny)
 
 
 def group_advantages_fixed_order(
@@ -95,8 +106,8 @@ def group_advantages_fixed_order(
     if mean_only:
         return centered
     variance = tree_sum(centered * centered) / counts
-    std = sqrt_rn(variance.clamp_min(std_eps**2))
+    std = sqrt_rn(variance.clamp_min(variance_floor(std_eps)))
     return centered / std[group_id]
 
 
-__all__ = ["adjacent_pair_sum", "group_advantages_fixed_order", "sqrt_rn"]
+__all__ = ["adjacent_pair_sum", "group_advantages_fixed_order", "sqrt_rn", "variance_floor"]
