@@ -83,13 +83,23 @@ def _validate_relative_path(value: str, *, field: str) -> str:
     return value
 
 
+def _is_json_object_file(path: Path) -> bool:
+    try:
+        return isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+
+
 def default_model_dir() -> Path:
     override = os.environ.get(MODEL_DIR_ENV)
     if override:
         return Path(override)
-    if (_DEFAULT_MODEL_DIR / MANIFEST_FILENAME).is_file():
+    repo_manifest = _DEFAULT_MODEL_DIR / MANIFEST_FILENAME
+    if repo_manifest.is_file() and _is_json_object_file(repo_manifest):
         return _DEFAULT_MODEL_DIR
-    # Installed wheels carry the pinned artifacts inside the package.
+    # Installed wheels carry the pinned artifacts inside the package. A checkout
+    # without symlink support materializes the configs/ links as text files;
+    # those fail the JSON check above and fall through here.
     return Path(__file__).resolve().parent
 
 
@@ -356,7 +366,9 @@ class CheckpointManifest:
 def _select_shards(
     selection: str | Sequence[str] | None, shards: Sequence[ShardRecord]
 ) -> tuple[ShardRecord, ...]:
-    if selection is None or selection == "none":
+    if selection is None:
+        return tuple(shards)
+    if selection == "none":
         return ()
     if selection == "all":
         return tuple(shards)
@@ -417,7 +429,9 @@ def _validate_manifest(raw: Mapping[str, Any]) -> None:
     # not only when verify() happens to read that record.
     parsed_shards = manifest.shards
     parsed_index = manifest.weight_index
-    _parsed_files = manifest.files
+    parsed_files = manifest.files
+    if len(parsed_files) != len(file_paths):
+        raise CheckpointIdentityError("manifest file records are malformed")
     if parsed_index.shard_count != len(parsed_shards):
         raise CheckpointIdentityError("manifest weight_index.shard_count must equal 18")
 

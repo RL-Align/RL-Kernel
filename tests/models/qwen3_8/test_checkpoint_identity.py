@@ -175,6 +175,30 @@ def test_manifest_deduplicates_shard_selection(tmp_path):
     assert result["shards_verified"] == 1
 
 
+def test_manifest_none_still_detects_missing_shard(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    (tmp_path / "model-00001-of-00018.safetensors").unlink()
+    with pytest.raises(CheckpointIdentityError, match="missing weight shard"):
+        manifest.verify(tmp_path, verify_shards="none")
+
+
+def test_manifest_none_selects_full_verification(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    result = manifest.verify(tmp_path, verify_shards=None)
+    assert result["shards_verified"] == 18
+
+
+def test_default_model_dir_skips_materialized_symlink(monkeypatch, tmp_path):
+    (tmp_path / "checkpoint_manifest.json").write_text(
+        "../../../rl_engine/models/qwen3_8/checkpoint_manifest.json",
+        encoding="utf-8",
+    )
+    from rl_engine.models.qwen3_8 import checkpoint_identity as identity
+
+    monkeypatch.setattr(identity, "_DEFAULT_MODEL_DIR", tmp_path)
+    assert identity.default_model_dir() == Path(identity.__file__).resolve().parent
+
+
 def test_manifest_default_hashes_all_shards(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     result = manifest.verify(tmp_path)

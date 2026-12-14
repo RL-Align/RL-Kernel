@@ -154,7 +154,13 @@ def test_real_index_matches_fingerprint():
             pytest.fail(message)
         pytest.skip(message)
     root = Path(checkpoint)
-    load_arch_fingerprint().verify_index(root / "model.safetensors.index.json")
+    index = root / "model.safetensors.index.json"
+    if not index.is_file():
+        message = f"checkpoint dir has no index: {index}"
+        if os.environ.get("RLK_QWEN38_REQUIRE_REAL"):
+            pytest.fail(message)
+        pytest.skip(message)
+    load_arch_fingerprint().verify_index(index)
 
 
 def test_verify_index_checks_synthetic_index(tmp_path):
