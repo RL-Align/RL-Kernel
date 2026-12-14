@@ -37,9 +37,21 @@ independent of `interval`; the interval only trades scratch memory against repla
 and follow the token order of the call (as every raw dW of this roadmap). `dx`, `dstate`, `da`, `db`, `dq`, `dk`, `dv`,
 `dg` and `dbeta` of one sequence do not depend on the other sequences of the call or on the slot.
 
+## Triton ports
+
+`rl_engine/backends/shared/triton/linear_attn/backward.py` (`gdn_conv_backward_triton`, `gdn_gates_l2norm_backward_triton`,
+`gdn_recurrence_backward_triton`) and `gdn_recurrence_with_checkpoints_triton` in `recurrence.py` follow the same
+contracts and formulas (RFC #954 §4 item 13). `tl.sum` has its own reduction order and last-bit behavior, so the bits are
+not equal to the CUDA path: the ports are held to the FP64 autograd golden with the CUDA bounds, to run-to-run
+reproducibility and to the same per-sequence invariances, and the CUDA-vs-Triton distance is measured
+(`[triton-vs-cuda ...]`, about 1e-7 in FP32). The recurrence port splits the 128 value rows into 8 blocks of 16;
+the block partials of `dq`, `dk`, `dg` and `dbeta` are written to separate slots and summed in ascending block order
+(no atomics).
+
 ## Validation
 
 ```bash
 python -m pytest tests/ops/linear_attn/test_gdn_backward_conv_gates.py \
-  tests/ops/linear_attn/test_gdn_backward_recurrence.py -q -s
+  tests/ops/linear_attn/test_gdn_backward_recurrence.py \
+  tests/ops/linear_attn/test_gdn_backward_triton.py -q -s
 ```

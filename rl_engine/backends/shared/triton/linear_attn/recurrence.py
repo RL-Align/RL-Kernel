@@ -40,6 +40,10 @@ if _TRITON_AVAILABLE:
         SLOTS,
         OUT,
         NEW_STATE,
+        CKPT,
+        INTERVAL,
+        NCHUNKS,
+        HAS_CKPT: tl.constexpr,
         HEADS: tl.constexpr,
         HV: tl.constexpr,
         DIM: tl.constexpr,
@@ -59,6 +63,13 @@ if _TRITON_AVAILABLE:
             S = tl.load(STATE + offs).to(tl.float32)
             for t in range(start, end):
                 t64 = tl.cast(t, tl.int64)
+                if HAS_CKPT:
+                    if (t - start) % INTERVAL == 0:
+                        cb = (
+                            (seq.to(tl.int64) * NCHUNKS + (t - start) // INTERVAL) * HV + hv
+                        ) * DIM
+                        coffs = (cb + rows[:, None]) * DIM + cols[None, :]
+                        tl.store(CKPT + coffs, S.to(CKPT.dtype.element_ty))
                 decay = tl.exp(tl.load(G + t64 * HV + hv))
                 b = tl.load(BETA + t64 * HV + hv)
                 vv = tl.load(V + (t64 * HV + hv) * DIM + rows).to(tl.float32)
@@ -71,6 +82,50 @@ if _TRITON_AVAILABLE:
                 tl.store(OUT + (t64 * HV + hv) * DIM + rows, o.to(OUT.dtype.element_ty))
                 S = U.to(NEW_STATE.dtype.element_ty).to(tl.float32)
             tl.store(NEW_STATE + offs, S.to(NEW_STATE.dtype.element_ty))
+
+
+def _forward(q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, interval):
+    if not _TRITON_AVAILABLE:
+        raise RuntimeError("Triton is not available")
+    cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
+    tokens, heads, dim = q.shape
+    hv = v.shape[1]
+    if dim & (dim - 1):
+        raise ValueError("the Triton port needs a power-of-two head dim")
+    out = torch.empty(v.shape, dtype=torch.float32 if out_fp32 else v.dtype, device=v.device)
+    new_state = state.clone()
+    nchunks = 0
+    if interval:
+        max_len = int((cu32[1:] - cu32[:-1]).max().item()) if slots64.numel() else 0
+        nchunks = (max_len + interval - 1) // interval
+        ckpt = torch.zeros(
+            slots64.numel(), nchunks, hv, dim, dim, dtype=state.dtype, device=state.device
+        )
+    else:
+        ckpt = torch.empty(0, dtype=state.dtype, device=state.device)
+    if tokens and slots64.numel():
+        block = 16
+        _recurrence_kernel[(triton.cdiv(dim, block), hv, slots64.numel())](
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            cu32,
+            slots64,
+            out,
+            new_state,
+            ckpt,
+            max(interval, 1),
+            nchunks,
+            HAS_CKPT=bool(interval),
+            HEADS=heads,
+            HV=hv,
+            DIM=dim,
+            BV=block,
+        )
+    return out, new_state, ckpt
 
 
 def gdn_recurrence_triton(
@@ -86,31 +141,27 @@ def gdn_recurrence_triton(
     out_fp32: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``(out [T, HV, V], new_state)``; ``out`` is FP32 or the dtype of ``v``."""
-    if not _TRITON_AVAILABLE:
-        raise RuntimeError("Triton is not available")
-    cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
-    tokens, heads, dim = q.shape
-    hv = v.shape[1]
-    if dim & (dim - 1):
-        raise ValueError("the Triton port needs a power-of-two head dim")
-    out = torch.empty(v.shape, dtype=torch.float32 if out_fp32 else v.dtype, device=v.device)
-    new_state = state.clone()
-    if tokens and slots64.numel():
-        block = 16
-        _recurrence_kernel[(triton.cdiv(dim, block), hv, slots64.numel())](
-            q,
-            k,
-            v,
-            g,
-            beta,
-            state,
-            cu32,
-            slots64,
-            out,
-            new_state,
-            HEADS=heads,
-            HV=hv,
-            DIM=dim,
-            BV=block,
-        )
+    out, new_state, _ = _forward(q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, 0)
     return out, new_state
+
+
+def gdn_recurrence_with_checkpoints_triton(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    interval: int,
+    out_fp32: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Like ``gdn_recurrence_triton``; also return ``ckpt [N, ceil(max_len / interval), HV, V, K]``.
+
+    ``ckpt[n, j]`` is the state of sequence ``n`` before its token ``j * interval``.
+    """
+    if interval <= 0:
+        raise ValueError("interval must be positive")
+    return _forward(q, k, v, g, beta, state, cu_seqlens, slots, out_fp32, int(interval))
