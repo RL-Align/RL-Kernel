@@ -20,6 +20,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from rl_engine.models.qwen3_8.checkpoint_identity import (
     MODEL_ID,
     REVISION,
+    CheckpointIdentityError,
     CheckpointManifest,
     default_model_dir,
     sha256_file,
@@ -233,12 +234,18 @@ def validate_release_config(config: Mapping[str, Any]) -> None:
 
 
 def load_release_config(path: str | Path | None = None) -> Mapping[str, Any]:
-    config_path = Path(path) if path is not None else default_release_config_path()
+    if path is None:
+        try:
+            config_path = default_release_config_path()
+        except CheckpointIdentityError as exc:
+            raise ArchFingerprintError(str(exc)) from exc
+    else:
+        config_path = Path(path)
     if not config_path.is_file():
         raise ArchFingerprintError(f"release config not found: {config_path}")
     try:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ArchFingerprintError(f"cannot read release config: {config_path}") from exc
     _require_equal(sha256_file(config_path), EXPECTED_CONFIG_SHA256, field="config_sha256")
     validate_release_config(raw)
@@ -278,12 +285,18 @@ class ArchFingerprint:
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> ArchFingerprint:
-        fingerprint_path = Path(path) if path is not None else default_fingerprint_path()
+        if path is None:
+            try:
+                fingerprint_path = default_fingerprint_path()
+            except CheckpointIdentityError as exc:
+                raise ArchFingerprintError(str(exc)) from exc
+        else:
+            fingerprint_path = Path(path)
         if not fingerprint_path.is_file():
             raise ArchFingerprintError(f"fingerprint not found: {fingerprint_path}")
         try:
             raw = json.loads(fingerprint_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ArchFingerprintError(f"cannot read fingerprint: {fingerprint_path}") from exc
         if not isinstance(raw, dict):
             raise ArchFingerprintError("fingerprint root must be a JSON object")
@@ -293,7 +306,13 @@ class ArchFingerprint:
     def verify_release_config(self, path: str | Path | None = None) -> None:
         """Check the stored config file hash and every pinned architecture value."""
 
-        config_path = Path(path) if path is not None else default_release_config_path()
+        if path is None:
+            try:
+                config_path = default_release_config_path()
+            except CheckpointIdentityError as exc:
+                raise ArchFingerprintError(str(exc)) from exc
+        else:
+            config_path = Path(path)
         config = load_release_config(config_path)
         digest = sha256_file(config_path)
         _require_equal(digest, self.config_sha256, field="config_sha256")
@@ -335,7 +354,7 @@ class ArchFingerprint:
             raise ArchFingerprintError(f"weight index not found: {path}")
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ArchFingerprintError(f"cannot read weight index: {path}") from exc
         weight_map = raw.get("weight_map") if isinstance(raw, Mapping) else None
         metadata = raw.get("metadata") if isinstance(raw, Mapping) else None

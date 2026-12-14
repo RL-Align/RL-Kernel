@@ -25,17 +25,27 @@ They are not recomputed from tensor data at import time.
 
 ```bash
 python -m pytest tests/models/qwen3_8 -q
+```
+
+## Authoritative real-checkpoint verification
+
+These commands fail non-zero if any pinned artifact or shard digest drifts:
+
+```bash
 python -m rl_engine.models.qwen3_8.checkpoint_identity \
-  --checkpoint-dir "$QWEN38_CHECKPOINT_DIR" --verify-shards none --json
+  --checkpoint-dir "$QWEN38_CHECKPOINT_DIR" --verify-shards all --json
 python -m rl_engine.models.qwen3_8.arch_fingerprint \
   --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json \
   --index "$QWEN38_CHECKPOINT_DIR/model.safetensors.index.json" --json
+RLK_QWEN38_CHECKPOINT_DIR="$QWEN38_CHECKPOINT_DIR" RLK_QWEN38_REQUIRE_REAL=1 \
+  python -m pytest tests/models/qwen3_8 -m real_checkpoint -q
 ```
 
 The verifier hashes all 18 shards by default. `--verify-shards none` is an
 explicit opt-out that still checks every shard exists with the pinned size but
-skips streaming 55.6 GB of SHA-256. Set `RLK_QWEN38_REQUIRE_REAL=1` to make the
-real-checkpoint tests fail instead of skip when the checkpoint/index is absent.
+skips streaming 55.6 GB of SHA-256. The `real_checkpoint` tests skip when
+`RLK_QWEN38_CHECKPOINT_DIR` is unset unless `RLK_QWEN38_REQUIRE_REAL=1` is set,
+which makes them fail instead.
 
 The four JSON entries in this directory are symlinks to the packaged copies
 under `rl_engine/models/qwen3_8/`, which are the single source. A checkout that

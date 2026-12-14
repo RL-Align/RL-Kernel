@@ -85,6 +85,31 @@ def test_config_artifacts_are_symlink_aliases():
             assert path.read_bytes() == (package_dir / name).read_bytes()
 
 
+def test_load_rejects_invalid_utf8_artifacts(tmp_path):
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(b"\xff\xfe")
+    with pytest.raises(ArchFingerprintError, match="cannot read fingerprint"):
+        ArchFingerprint.load(bad)
+    with pytest.raises(ArchFingerprintError, match="cannot read release config"):
+        load_release_config(bad)
+    fingerprint = load_arch_fingerprint()
+    with pytest.raises(ArchFingerprintError, match="cannot read weight index"):
+        fingerprint.verify_index(bad)
+
+
+def test_load_fingerprint_wraps_mirror_drift_error(monkeypatch, tmp_path):
+    import rl_engine.models.qwen3_8.checkpoint_identity as identity
+
+    package_dir = Path(identity.__file__).resolve().parent
+    for name in identity.PACKAGED_ARTIFACTS:
+        (tmp_path / name).write_bytes((package_dir / name).read_bytes())
+    drifted = tmp_path / "arch_fingerprint.json"
+    drifted.write_bytes(drifted.read_bytes() + b"\n")
+    monkeypatch.setattr(identity, "_DEFAULT_MODEL_DIR", tmp_path)
+    with pytest.raises(ArchFingerprintError, match="artifact mirror drift"):
+        load_arch_fingerprint()
+
+
 def test_load_release_config_rejects_changed_bytes(tmp_path):
     raw = json.loads(default_release_config_path().read_text(encoding="utf-8"))
     raw["image_token_id"] += 1
@@ -153,6 +178,7 @@ def test_keyset_sha256_is_canonical():
     assert keyset_sha256([]) == hashlib.sha256(b"\n").hexdigest()
 
 
+@pytest.mark.real_checkpoint
 def test_real_index_matches_fingerprint():
     checkpoint = os.environ.get("RLK_QWEN38_CHECKPOINT_DIR")
     if not checkpoint:
@@ -170,7 +196,7 @@ def test_real_index_matches_fingerprint():
     load_arch_fingerprint().verify_index(index)
 
 
-def test_verify_index_checks_synthetic_index(tmp_path):
+def _synthetic_index_fixture(tmp_path):
     raw = json.loads(json.dumps(load_arch_fingerprint().raw))
     names = ["tensor.a", "tensor.b"]
     raw["weight_schema"].update(
@@ -179,7 +205,11 @@ def test_verify_index_checks_synthetic_index(tmp_path):
         shard_count=2,
         total_size_bytes=7,
     )
-    fingerprint = ArchFingerprint(raw=raw, path=Path("synthetic"))
+    return ArchFingerprint(raw=raw, path=Path("synthetic"))
+
+
+def test_verify_index_checks_synthetic_index(tmp_path):
+    fingerprint = _synthetic_index_fixture(tmp_path)
     index = tmp_path / "model.safetensors.index.json"
     index.write_text(
         json.dumps(
@@ -191,6 +221,40 @@ def test_verify_index_checks_synthetic_index(tmp_path):
         encoding="utf-8",
     )
     fingerprint.verify_index(index)
+
+
+@pytest.mark.parametrize(
+    "payload,match",
+    [
+        (
+            {
+                "metadata": {"total_size": 7},
+                "weight_map": {"tensor.a": "a.safetensors", "tensor.c": "b.safetensors"},
+            },
+            "index keyset_sha256",
+        ),
+        (
+            {
+                "metadata": {"total_size": 7},
+                "weight_map": {"tensor.a": "a.safetensors", "tensor.b": "a.safetensors"},
+            },
+            "index shard_count",
+        ),
+        (
+            {
+                "metadata": {"total_size": 8},
+                "weight_map": {"tensor.a": "a.safetensors", "tensor.b": "b.safetensors"},
+            },
+            "index total_size_bytes",
+        ),
+    ],
+)
+def test_verify_index_rejects_mismatched_index(tmp_path, payload, match):
+    fingerprint = _synthetic_index_fixture(tmp_path)
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ArchFingerprintError, match=match):
+        fingerprint.verify_index(index)
 
 
 def test_fingerprint_semantics_are_pinned():

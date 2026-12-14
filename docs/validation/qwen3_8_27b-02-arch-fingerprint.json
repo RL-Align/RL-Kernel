@@ -37,15 +37,21 @@
     "mtp_layers": 1
   },
   "commands": [
-    "python -m pytest tests/models/qwen3_8/test_arch_fingerprint.py -q",
-    "python -m rl_engine.models.qwen3_8.arch_fingerprint --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json --index /root/qwen38_checkpoint/model.safetensors.index.json --json"
+    {
+      "command": "python -m pytest tests/models/qwen3_8/test_arch_fingerprint.py -q",
+      "host": "local CPU host with pytest; synthetic tests run, test_real_index_matches_fingerprint skipped because RLK_QWEN38_CHECKPOINT_DIR was unset"
+    },
+    {
+      "command": "python -m rl_engine.models.qwen3_8.arch_fingerprint --manifest configs/models/qwen3_8_27b/checkpoint_manifest.json --index /root/qwen38_checkpoint/model.safetensors.index.json --json",
+      "host": "remote Linux x86_64; produced keyset_sha256 and index_keyset_match against the real index"
+    }
   ],
   "environment": {
     "python": "3.12",
     "torch": "2.12.0+cu130",
     "gpu_required": false,
     "network_required": false,
-    "host": "remote Linux x86_64; index/keyset check on CPU"
+    "host": "remote Linux x86_64 for the CLI run; local CPU host for pytest"
   },
   "fail_closed": [
     "Qwen3-Next",
@@ -63,6 +69,6 @@
     "The fingerprint records vision and MTP keys but both remain Phase B; Phase A does not load or execute them.",
     "The keyset hash binds the exact 1,199 tensor names in the real index from the full downloaded checkpoint; tensor shapes are pinned as templates for the WS1 rows.",
     "keyset_sha256() defines the canonical serialization (sorted names, newline-joined, trailing newline), and verify_index() checks it against the real index.",
-    "The remote host has no pytest module; the local per-file suite passed 36 tests and skipped test_real_index_matches_fingerprint without RLK_QWEN38_CHECKPOINT_DIR (37 passed with the real index). index_keyset_match was produced only by the recorded remote CLI run; the local env-gated test was skipped in that run."
+    "The remote host has no pytest module; the local per-file suite passed 41 tests and skipped test_real_index_matches_fingerprint without RLK_QWEN38_CHECKPOINT_DIR. No local real-index pass is claimed: index_keyset_match was produced only by the recorded remote CLI run."
   ]
 }

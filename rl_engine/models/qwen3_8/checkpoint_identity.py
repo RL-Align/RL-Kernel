@@ -288,7 +288,7 @@ class CheckpointManifest:
             raise CheckpointIdentityError(f"manifest not found: {manifest_path}")
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointIdentityError(f"cannot read manifest: {manifest_path}") from exc
         if not isinstance(raw, dict):
             raise CheckpointIdentityError("manifest root must be a JSON object")
@@ -331,7 +331,7 @@ class CheckpointManifest:
             raise CheckpointIdentityError(f"missing weight index: {index.path}")
         try:
             index_raw = json.loads(index_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise CheckpointIdentityError(f"cannot read weight index: {index.path}") from exc
         weight_map = index_raw.get("weight_map") if isinstance(index_raw, dict) else None
         if not isinstance(weight_map, dict):

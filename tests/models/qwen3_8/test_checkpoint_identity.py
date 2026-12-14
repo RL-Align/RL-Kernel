@@ -119,8 +119,10 @@ def _write_synthetic_checkpoint(
 
 def test_committed_manifest_pins_real_checkpoint():
     manifest = load_checkpoint_manifest()
-    assert manifest.model_id == MODEL_ID
-    assert manifest.revision == REVISION
+    # Independent literals: a coordinated change to MODEL_ID/REVISION and a
+    # regenerated manifest must still fail this pinned-identity test.
+    assert manifest.model_id == "Qwen/Qwen3.8-27B"
+    assert manifest.revision == "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
     assert manifest.license == "apache-2.0"
     assert len(manifest.files) == 10
     assert len(manifest.shards) == 18
@@ -281,6 +283,26 @@ def test_manifest_rejects_wrong_shard_hash(tmp_path):
         manifest.verify(tmp_path, verify_shards="all")
 
 
+def test_manifest_rejects_invalid_utf8_manifest(tmp_path):
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(CheckpointIdentityError, match="cannot read manifest"):
+        CheckpointManifest.load(path)
+
+
+def test_manifest_rejects_invalid_utf8_weight_index(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    bad = b"\xff\xfe"
+    (tmp_path / "model.safetensors.index.json").write_bytes(bad)
+    raw = json.loads(json.dumps(manifest.raw))
+    raw["weight_index"]["size_bytes"] = len(bad)
+    raw["weight_index"]["sha256"] = _sha(bad)
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError, match="cannot read weight index"):
+        CheckpointManifest.load(path).verify(tmp_path)
+
+
 def test_manifest_rejects_malformed_file_record(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     raw = json.loads(json.dumps(manifest.raw))
@@ -364,6 +386,7 @@ def test_manifest_content_hash_is_order_independent(tmp_path):
     assert manifest.weight_snapshot_content_hash == expected
 
 
+@pytest.mark.real_checkpoint
 @pytest.mark.skipif(
     not os.environ.get("RLK_QWEN38_CHECKPOINT_DIR"),
     reason="set RLK_QWEN38_CHECKPOINT_DIR to verify a local checkpoint",
