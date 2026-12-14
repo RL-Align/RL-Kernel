@@ -30,16 +30,40 @@ Run the same single-turn text workload in separate CUDA jobs. Use VeOmni
 for A and the RL-Kernel engine and rollout plugin for B. Keep R3 enabled,
 MTP disabled and generation lengths fixed. Retain the original JSON inputs.
 
-At each completed step, call
-`benchmarks.e2e.qwen4_perf.measure_step(step, metrics, requests, peak_bytes)`.
-Pass verl's global step metrics, the final vLLM `RequestOutput` for each
-sample before conversion to `TokenOutput` (enable stats, one completion per
-request), and one peak allocation in bytes per GPU in rank order. Reset
-PyTorch peak stats in each measured worker before the step and read
-`torch.cuda.max_memory_allocated()` after synchronization. Use the same worker
-scope for both runs. This measures allocator peaks, excluding other processes
-and allocations outside PyTorch. The collector assumes no padding, filtering
-or prompt rewriting between the rollout and the GRPO token count.
+For a synchronous colocated verl V1 job, put this checkout on PYTHONPATH
+and set these variables in the launcher and its Ray runtime environment.
+Use separate output files for A and B. The config file contains the shared
+`config` object below. The plugin fills in the GPU UUIDs, R3/MTP flags and
+`memory_scope`. Use a fresh output path for each run.
+
+```bash
+export VERL_USE_EXTERNAL_MODULES=benchmarks.e2e.qwen4_verl
+export RLK_QWEN4_PERF_CONFIG="$PWD/config.json"
+export RLK_QWEN4_PERF_OUTPUT="$PWD/A.json"
+```
+
+Keep the trainer mode at `sync`, enable rollout routing replay and set
+`actor_rollout_ref.rollout.disable_log_stats=false`. Use one completion
+per request, no filtering, padding or prompt rewriting, and no speculative
+decoding. The opt-in module replaces the sync trainer and vLLM replica in
+the benchmark process. Run separately from diagnostic tracing and the
+single-request QSA capture plugin. Use native rollout for A. B requires
+a working `rlkernel` actor and `RL_KERNEL_QWEN4_ROLLOUT=strict`. A
+logprob-only plugin cannot produce a B measurement.
+
+The server records final request timings before conversion to TokenOutput.
+The trainer resets CUDA peaks on the actor workers at step start, reads
+them after weight sync and joins requests to verl's global metrics after
+the step timer stops. Both arms include measurement RPC overhead in the
+step time. Peak GiB covers PyTorch allocations in actor processes only.
+It excludes separate vLLM processes and allocations outside PyTorch.
+The trainer writes the run on normal completion.
+
+For an external collector, `benchmarks.e2e.qwen4_perf.measure_step` accepts
+the step number, verl metrics, completed RequestOutputs and one synchronized
+peak allocation per rank in bytes. Use the same measurement scope for both
+arms. The comparison checks the supplied metadata. It cannot attest which
+kernels actually ran.
 
 Save each job as a JSON object with `engine` (`veomni` or `rlkernel`),
 `steps` (the collected list), and `config` containing these shared inputs:

@@ -14,25 +14,30 @@ from rl_engine.contracts.profiles.precision.qwen4 import PrecisionPair
 
 def measure_step(step, metrics, requests, peak_bytes):
     """Collect final vLLM RequestOutputs and one peak allocation per CUDA rank."""
-    samples = []
-    for request in requests:
-        stats = request.metrics
-        if not request.finished or len(request.outputs) != 1 or stats is None:
-            raise ValueError("need a finished single-output request with vLLM metrics")
-        if stats.num_preemptions or stats.is_corrupted:
-            raise ValueError("invalid or preempted request")
-        # These three timestamps share the engine core's monotonic clock.
-        # arrival_time and TTFT include queueing and use a different clock.
-        prompt = json.dumps(list(request.prompt_token_ids)).encode()
-        samples.append(
-            {
-                "prompt_sha256": hashlib.sha256(prompt).hexdigest(),
-                "prompt_tokens": len(request.prompt_token_ids),
-                "output_tokens": len(request.outputs[0].token_ids),
-                "prefill_s": stats.first_token_ts - stats.scheduled_ts,
-                "decode_s": stats.last_token_ts - stats.first_token_ts,
-            }
-        )
+    return complete_step(step, metrics, [measure_request(r) for r in requests], peak_bytes)
+
+
+def measure_request(request):
+    """Extract the request before verl converts it to TokenOutput."""
+    stats = request.metrics
+    if not request.finished or len(request.outputs) != 1 or stats is None:
+        raise ValueError("need a finished single-output request with vLLM metrics")
+    if stats.num_preemptions or stats.is_corrupted:
+        raise ValueError("invalid or preempted request")
+    # These three timestamps share the engine core's monotonic clock.
+    # arrival_time and TTFT include queueing and use a different clock.
+    prompt = json.dumps(list(request.prompt_token_ids)).encode()
+    return {
+        "prompt_sha256": hashlib.sha256(prompt).hexdigest(),
+        "prompt_tokens": len(request.prompt_token_ids),
+        "output_tokens": len(request.outputs[0].token_ids),
+        "prefill_s": stats.first_token_ts - stats.scheduled_ts,
+        "decode_s": stats.last_token_ts - stats.first_token_ts,
+    }
+
+
+def complete_step(step, metrics, samples, peak_bytes):
+    """Join server timings to global metrics after verl stops the step timer."""
     return {
         "step": step,
         "tokens": metrics["perf/total_num_tokens"],
