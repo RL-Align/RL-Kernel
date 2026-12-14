@@ -39,11 +39,11 @@ Products wrap to signed int64. The hash XORs the first two or three products, ta
 
 ## Capability and device execution
 
-| Device | Provider | Evidence |
-| --- | --- | --- |
-| CPU | PyTorch ATen CPU | Independent scalar integer oracle and CPU handoff |
-| CUDA | PyTorch ATen CUDA | SM86 exact tests and device kernels for indexing, multiplication, XOR and remainder. H100 SM90 qualification pending. |
-| ROCm | PyTorch ATen HIP via the PyTorch `cuda` device API | MI350X or MI355X gfx950 qualification pending. |
+| Device | Provider |
+| --- | --- |
+| CPU | PyTorch ATen CPU |
+| CUDA | PyTorch ATen CUDA |
+| ROCm | PyTorch ATen HIP via the PyTorch `cuda` device API |
 
 The model entry point invokes ATen on the input device. It uses the same direct-call pattern as DSv4.1's model-local `NgramHasher`. Placement is explicit and there is no CPU fallback or RL-Kernel registry selection. This forward-only entry point processes a local packed step. The caller owns prefix state, checkpoint placement and the activation mask.
 
