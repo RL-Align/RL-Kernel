@@ -47,7 +47,10 @@ def _server(root, *, radix):
     assert "rlk_gdn_test_fixture" in plugins
     assert "rl_kernel_gdn_state" not in plugins, "Reinstall RL-Kernel to refresh entry points"
     model = Path(MODEL).resolve()
-    assert (model / "config.json").is_file(), model
+    config = json.loads((model / "config.json").read_text())
+    layer_types = config.get("text_config", config)["layer_types"]
+    gdn_layers = [i for i, kind in enumerate(layer_types) if kind == "linear_attention"]
+    assert gdn_layers, model
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -101,7 +104,7 @@ def _server(root, *, radix):
                     if worker.poll() is not None or time.monotonic() >= until:
                         pytest.fail(log_path.read_text(errors="replace")[-7000:])
                     time.sleep(1)
-            yield port, root
+            yield port, root, gdn_layers
         finally:
             worker.terminate()
             try:
@@ -119,13 +122,12 @@ def radix_engine(tmp_path_factory):
 
 def _generate(engine, names, tokens, *, salt=None, count=3):
     sampling = {"temperature": 0, "max_new_tokens": count, "ignore_eos": True}
+    salts = names if salt is None else salt
     if isinstance(names, list):
         rids = [PREFIX + name for name in names]
-        salts = names if salt is None else salt
         sampling = [sampling] * len(names)
     else:
         rids = PREFIX + names
-        salts = names if salt is None else salt
     return _request(
         engine[0],
         "/generate",
@@ -134,9 +136,10 @@ def _generate(engine, names, tokens, *, salt=None, count=3):
 
 
 def _trace(engine, name):
+    _, root, gdn_layers = engine
     rid = "dump-" + name
     _generate(engine, rid, [1990, 1991], count=1)
-    trace = json.loads((engine[1] / f"{PREFIX}{rid}.json").read_text())
+    trace = json.loads((root / f"{PREFIX}{rid}.json").read_text())
     by_tick = defaultdict(list)
     for record in _events(trace, "processed"):
         by_tick[record["forward_iter"]].append(record)
@@ -144,7 +147,8 @@ def _trace(engine, name):
     for frame in trace["frames"]:
         tick = frame["tick"]
         delivered = frame["delivered"]
-        assert [layer for layer, *_ in delivered] == frame["layers"], tick
+        assert frame["layers"] == gdn_layers, f"forward {tick} native GDN layers"
+        assert [layer for layer, *_ in delivered] == gdn_layers, f"forward {tick} delivered layers"
         for layer, conv_ok, ssm_ok, slots, offsets in delivered:
             where = f"forward {tick} layer {layer}"
             assert conv_ok, f"{where} conv_states"
@@ -199,10 +203,14 @@ def _inputs(frame, row):
 def _assert_equal_row(measured, row, reference, ref_row):
     assert _inputs(measured, row) == _inputs(reference, ref_row)
     assert len(measured["inputs"]) == len(reference["inputs"])
-    assert measured["layers"] == reference["layers"]
-    assert len(measured["layers"]) == 18
     assert _state(measured["after"], row) == _state(reference["after"], ref_row)
     assert measured["logits"][row] == reference["logits"][ref_row]
+
+
+def _assert_prompt_and_decode(trace, name, frames, reference):
+    for frame, control, length in zip(frames, reference, (8, 9, 10), strict=True):
+        _assert_equal_row(frame, 0, control, 0)
+        assert _record(trace, frame["tick"], name)["processed_length"] == length
 
 
 def _wait_for_signal(path, request, timeout):
@@ -261,14 +269,7 @@ def test_overlap_cancel_finishes_old_write_before_reset_and_slot_reuse(tmp_path)
     )
     assert new[0]["clear"]["after"] == new[0]["before"]
     assert all(row["nonzero"] == 0 for values in new[0]["before"].values() for row in values)
-    assert len(new) == len(cold) == 3
-    for current, expected in zip(new, cold, strict=True):
-        _assert_equal_row(current, 0, expected, 0)
-    assert [_record(trace, frame["tick"], "cancel-new")["processed_length"] for frame in new] == [
-        8,
-        9,
-        10,
-    ]
+    _assert_prompt_and_decode(trace, "cancel-new", new, cold)
 
 
 def test_overlap_eager_padding_keeps_state_and_completion_isolated(radix_engine):
@@ -277,19 +278,25 @@ def test_overlap_eager_padding_keeps_state_and_completion_isolated(radix_engine)
     trace = _trace(radix_engine, "padding")
     pad_frames, ref_frames = _frames(trace, "pad"), _frames(trace, "pad-ref-a")
     assert padded["output_ids"] == real[0]["output_ids"]
-    assert len(pad_frames) == len(ref_frames) == 3
+    _assert_prompt_and_decode(trace, "pad", pad_frames, ref_frames)
     assert pad_frames[0]["offsets"] == [0, 8] and len(pad_frames[0]["inputs"]) == 16
     for frame in pad_frames[1:]:
         live, padding = frame["slots"]
         assert live > 0 and padding == 0
         assert frame["offsets"] == [0, 1, 2]
-    for current, reference in zip(pad_frames, ref_frames, strict=True):
-        _assert_equal_row(current, 0, reference, 0)
-    assert [_record(trace, frame["tick"], "pad")["processed_length"] for frame in pad_frames] == [
-        8,
-        9,
-        10,
-    ]
+
+
+def _seed_checkpoint(trace, salt, copy, row=0):
+    name = salt + "-seed"
+    chunks = _frames(trace, name)
+    expected = [(256, "completed"), (512, "finished")]
+    for frame, (length, status) in zip(chunks, expected, strict=True):
+        assert frame["phase"] == "EXTEND" and frame["rids"] == [PREFIX + name]
+        record = _record(trace, frame["tick"], name)
+        assert (record["processed_length"], record["status"]) == (length, status)
+    last = chunks[-1]
+    assert _state(last["after"], 0) == _state(copy["source_before"], row), name
+    return last["checkpoint_slots"][0]
 
 
 def test_overlap_prefix_clone_has_independent_writers(radix_engine):
@@ -303,26 +310,20 @@ def test_overlap_prefix_clone_has_independent_writers(radix_engine):
         radix_engine, ["clone-ref-a", "clone-ref-b"], tokens, salt=["reference-a", "reference-b"]
     )
     trace = _trace(radix_engine, "clone")
-    for salt in salts:
-        name = salt + "-seed"
-        chunks = _frames(trace, name)
-        expected = [(256, "completed"), (512, "finished")]
-        for frame, (length, status) in zip(chunks, expected, strict=True):
-            assert frame["phase"] == "EXTEND" and frame["rids"] == [PREFIX + name]
-            record = _record(trace, frame["tick"], name)
-            assert (record["processed_length"], record["status"]) == (length, status)
     shared = _frames(trace, "clone-a")
     isolated = _frames(trace, "clone-ref-a")
     assert all(row["meta_info"]["cached_tokens"] == 512 for row in clone + control)
     assert [row["output_ids"] for row in clone] == [row["output_ids"] for row in control]
     assert len(shared) == len(isolated) == 3
-    source, ref_a, ref_b = (
-        _frames(trace, salt + "-seed")[-1]["checkpoint_slots"][0] for salt in salts
+    prefill = shared[0]
+    reference_prefill = isolated[0]
+    source = _seed_checkpoint(trace, salts[0], prefill["copy"])
+    ref_a, ref_b = (
+        _seed_checkpoint(trace, salt, reference_prefill["copy"], row)
+        for row, salt in enumerate(salts[1:])
     )
     sources = {source, ref_a, ref_b}
     assert len(sources) == 3 and min(sources) > 0
-    prefill = shared[0]
-    reference_prefill = isolated[0]
     assert prefill["prefixes"] == reference_prefill["prefixes"] == [512, 512]
     assert prefill["copy"]["src"] == [source, source]
     assert reference_prefill["copy"]["src"] == [ref_a, ref_b]
@@ -391,14 +392,12 @@ def test_overlap_retraction_discards_old_result_and_replays_input(radix_engine, 
     assert reference["meta_info"]["cached_tokens"] == prefix_len
     (baseline,) = _frames(_trace(radix_engine, kind + "-reference"), kind + "-reference")
     if prefix_len:
-        source, reference_source = (
-            _frames(trace, seed_salt + "-seed")[-1]["checkpoint_slots"][0]
-            for seed_salt in (salt, reference_salt)
-        )
-        assert source > 0 and reference_source > 0 and source != reference_source
         first = victim_frames[0]
         first_row = first["rids"].index(PREFIX + victim)
         first_copy, resumed_copy, reference_copy = first["copy"], resume["copy"], baseline["copy"]
+        source = _seed_checkpoint(trace, salt, first_copy)
+        reference_source = _seed_checkpoint(trace, reference_salt, reference_copy)
+        assert source > 0 and reference_source > 0 and source != reference_source
         for frame, row_id, copy, slot in (
             (first, first_row, first_copy, source),
             (resume, row, resumed_copy, source),

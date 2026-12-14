@@ -26,7 +26,9 @@ def register():
 SGLang applies registered hooks once after loading the plugins. Install during
 registration, before model initialization. The adapter checks SGLang v0.5.23's
 active plugin context and raises `RuntimeError` on a first installation outside
-registration. SGLang logs plugin registration errors and may continue startup.
+registration. The adapter resolves dependencies first. If registration fails,
+it removes its own pending hooks before propagating the error. SGLang logs
+plugin registration errors and may continue startup.
 
 Pass the callbacks you need together. A state consumer installs only the
 layer and cache hooks. A length consumer installs only the result hook. An
@@ -167,14 +169,17 @@ The test server loads only the test plugin. The plugin installs the adapter
 and its tracing hooks only when the server sets `RLK_GDN_TEST_CONTROL`.
 Logs and JSON traces are under the pytest base directory. The suite snapshots
 native slots and input offsets before the first layer callback and checks
-the order and count of layers and every delivered mapping against the native
-pool and batch metadata. It checks that each convolution and recurrent tensor
-is a view of the corresponding layer in the native pool.
+both the native pool and the delivered layer IDs against the ordered
+`linear_attention` layers in the model's `config.json`. For every layer it
+checks the delivered slots and offsets against native batch metadata and
+verifies that both state tensors are views of that layer in the native pool.
 
 Before launch, the test plugin saves request IDs and CPU sequence lengths
 from the scheduler batch. The suite matches completion records by forward
 iteration, row and request ID. Accepted lengths must match the corresponding
 input lengths. Cancelled and retracted rows must have no length. Each
-shared-prefix seed reports 256 tokens with status `completed` and 512 with
-`finished`. For matched controls the suite compares state and logit byte
-hashes and output token IDs.
+prefix seed reports 256 tokens with status `completed` and 512 with
+`finished`. For prefix cloning and warm retraction, the suite compares the
+copy source with the seed's active convolution and recurrent states at 512
+tokens. For matched controls it compares state and logit byte hashes and
+output token IDs.

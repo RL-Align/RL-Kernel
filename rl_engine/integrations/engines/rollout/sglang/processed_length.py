@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import FINISH_ABORT, Req, ScheduleBatch
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.utils import GenerationBatchResult
+    from sglang.srt.plugins.hook_registry import HookType
 
 
 _RESULT_HANDLER = "sglang.srt.managers.scheduler.Scheduler.process_batch_result"
@@ -52,12 +53,12 @@ _processed_length_consumer: Callable[[GDNProcessedLength], None] | None = None
 # --- Hook registration -----------------------------------------------------
 
 
-def _register_processed_length_hook() -> None:
+def _processed_length_hook() -> tuple[str, Callable, HookType]:
     from sglang.srt.disaggregation.utils import DisaggregationMode
     from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
     from sglang.srt.managers.schedule_batch import FINISH_ABORT
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.plugins.hook_registry import HookType
 
     def process_batch_result(
         native_result_handler: Callable,
@@ -92,7 +93,7 @@ def _register_processed_length_hook() -> None:
             _deliver_lengths(batch, rows_before, consumer, FINISH_ABORT)
         return native_return
 
-    HookRegistry.register(_RESULT_HANDLER, process_batch_result, HookType.AROUND)
+    return _RESULT_HANDLER, process_batch_result, HookType.AROUND
 
 
 def _snapshot_rows(reqs: list[Req], prefill: bool) -> list[_RowBeforeResult] | None:

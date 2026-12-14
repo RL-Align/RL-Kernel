@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, MambaPool
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+    from sglang.srt.plugins.hook_registry import HookType
 
 
 _GDN_BACKEND = "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend"
@@ -60,22 +61,18 @@ _FORWARD_SCOPE = local()
 # --- Hook registration -----------------------------------------------------
 
 
-def _register_state_hooks() -> None:
+def _state_hooks() -> list[tuple[str, Callable, HookType]]:
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
     from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
-    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.plugins.hook_registry import HookType
 
-    HookRegistry.register(
-        f"{_GDN_BACKEND}.forward_decode",
-        partial(_with_gdn_forward, ForwardMode.DECODE, get_is_capture_mode),
-        HookType.AROUND,
-    )
-    HookRegistry.register(
-        f"{_GDN_BACKEND}.forward_extend",
-        partial(_with_gdn_forward, ForwardMode.EXTEND, get_is_capture_mode),
-        HookType.AROUND,
-    )
-    HookRegistry.register(_LAYER_CACHE, _after_layer_cache, HookType.AFTER)
+    decode = partial(_with_gdn_forward, ForwardMode.DECODE, get_is_capture_mode)
+    extend = partial(_with_gdn_forward, ForwardMode.EXTEND, get_is_capture_mode)
+    return [
+        (f"{_GDN_BACKEND}.forward_decode", decode, HookType.AROUND),
+        (f"{_GDN_BACKEND}.forward_extend", extend, HookType.AROUND),
+        (_LAYER_CACHE, _after_layer_cache, HookType.AFTER),
+    ]
 
 
 # --- Forward hooks ---------------------------------------------------------
