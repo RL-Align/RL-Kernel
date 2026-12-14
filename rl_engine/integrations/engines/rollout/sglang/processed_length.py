@@ -26,9 +26,9 @@ CompletionStatus = Literal[
 
 
 class GDNProcessedLength(NamedTuple):
-    """Cumulative input endpoint for a completed batch row.
+    """Cumulative processed length per batch row.
 
-    Completed and finished rows carry a length. Records can be retained.
+    Length is None unless completed or finished. Records may be retained.
     """
 
     forward_iter: int

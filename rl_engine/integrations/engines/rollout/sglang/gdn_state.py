@@ -30,14 +30,13 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class GDNForwardState(NamedTuple):
-    """Native GDN state borrowed read-only during the callback.
+    """Read-only native GDN state borrowed during the callback.
 
-    Row i uses physical slot cache_indices[i] in both state tensors.
-    Slot 0 is padding, even with a nonempty input slice.
-    Inputs span [query_start_loc[i], query_start_loc[i + 1]).
+    Row i uses slot cache_indices[i] and input range
+    [query_start_loc[i], query_start_loc[i + 1]).
+    Slot 0 is padding, even for a nonempty input range.
 
-    Do not retain tensors or views after the callback.
-    Enqueue CUDA reads on the current SGLang forward stream.
+    Use the current forward stream and do not retain tensors or views.
     """
 
     layer_id: int
