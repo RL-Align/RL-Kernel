@@ -40,5 +40,14 @@ activation_recompute: False
 
 seed: 42
 
+# Round the FP32 master back to BF16 with stochastic rounding. Both the training
+# forward and the rollout read the same BF16 adapters, so this changes no
+# train/rollout log-probability byte. Set to False for the old round-to-nearest
+# write path (A/B or bitwise reproduction of pre-SR checkpoints).
+stochastic_rounding: True
+
+# 0 uses the engine seed above; set explicitly to decouple the rounding stream.
+stochastic_rounding_seed: 0
+
 # Longest sequence the model serves (RoPE tables)
 max_model_len: 65536
