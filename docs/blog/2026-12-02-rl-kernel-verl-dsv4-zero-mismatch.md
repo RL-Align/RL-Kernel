@@ -82,8 +82,10 @@ Both runs train the full DeepSeek-V4-Flash (43 layers) on 8 × H200 for 100 GRPO
 | | RL-Kernel + verl | Baseline (verl #7483) |
 |---|---|---|
 | Actor | RL-Kernel's model as a verl engine backend, batch-invariant kernels, EP 8 | Megatron, EP 8 |
-| Rollout | vLLM with RL-Kernel's model plugin, DP 8 / EP 8 | vLLM 0.32 with its own LoRA, DP 8 / EP 8 |
+| Rollout | vLLM with RL-Kernel's model plugin, DP 8 / EP 8 | vLLM 0.32 with its own LoRA, TP 8 / EP 8 |
 | Off-policy handling | none | token-level importance sampling |
+
+After removing the single-channel NCCL limit in our rollout, we [reran both stacks for 100 steps](../architecture/dsv4-design.md#12-status-and-open-work) on November 28–29. [Section 8 of the run guide](https://github.com/RL-Align/RL-Kernel/blob/main/scripts/verl_e2e_lora/README.md#8-the-full-model-experimentssh-8-x-h200-about-4-11-h-per-run) reports the earlier runs (E3 for 100 steps and BL2 for 50).
 
 ### Mismatch per step
 
