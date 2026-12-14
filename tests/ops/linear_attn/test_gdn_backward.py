@@ -13,9 +13,6 @@ independence, packing independence and run-to-run bit equality.
 import pytest
 import torch
 
-from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule_backward import (
-    launch_state_checkpoints,
-)
 from rl_engine.contracts.operators.gdn import GDNContract
 from rl_engine.ops.linear_attn import (
     causal_conv1d_sequence,
@@ -200,6 +197,11 @@ def test_training_forward_is_the_inference_forward():
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 def test_checkpoint_pass_reproduces_the_forward_states(state_dtype):
     """Every saved anchor equals the final state of the forward run on that prefix."""
+    # imported here: the module imports Triton, which CPU-only CI runners do not have
+    from rl_engine.backends.shared.triton.linear_attn.gated_delta_rule_backward import (
+        launch_state_checkpoints,
+    )
+
     contract, args, _ = _case([21, 6], state_dtype=state_dtype)
     qkv, a, b, A_log, dt_bias, state, slots, cu = args
     interval = 4
