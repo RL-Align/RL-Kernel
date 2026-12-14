@@ -11,6 +11,7 @@ from rl_engine.ops.linear_attn.qwen4_gdn_backward import (
     checkpoint_plan,
     qwen4_gdn,
     qwen4_gdn_training,
+    supports_ordered_replay,
 )
 from rl_engine.reference.linear_attn.sequence import gated_delta_rule_sequence
 from tests.reference.linear_attn.qwen4_gdn_oracle import (
@@ -23,6 +24,23 @@ from tests.reference.linear_attn.qwen4_gdn_oracle import (
 )
 
 NAMES = ("out", "final", "mixed_qkv", "a", "b", "A_log", "dt_bias", "state")
+
+
+def test_replay_qualification():
+    from scripts.benchmark_qwen4_gdn_backward import C
+
+    other, _ = fixture(torch.float32, torch.float32)
+    assert supports_ordered_replay(torch.bfloat16, C, (9, 0), "3.4.0")
+    assert not supports_ordered_replay(torch.float32, C, (9, 0), "3.4.0")
+    assert not supports_ordered_replay(torch.bfloat16, other, (9, 0), "3.4.0")
+    assert not supports_ordered_replay(torch.bfloat16, C, (8, 0), "3.4.0")
+    assert not supports_ordered_replay(torch.bfloat16, C, (9, 0), "3.5.0")
+
+
+def test_accuracy_uses_explicit_role():
+    x = torch.ones(1)
+    assert accuracy("state", x, x, gradient=False)["judgment"] == "forward_accuracy"
+    assert accuracy("state", x, x, gradient=True)["judgment"] == "gradient_accuracy"
 
 
 def test_checkpoint_plan():
@@ -102,13 +120,16 @@ def test_bf16_state_rounding_ablation():
             if mode == "both":
                 assert_bits(pairs[0][i], gold[5 + i])
                 assert_bits(pairs[1][i], recurrent[5 + i])
-            row = accuracy(name, pairs[1][i], pairs[0][i])
+            row = accuracy(name, pairs[1][i], pairs[0][i], gradient=True)
             print(json.dumps(dict(loss=mode, **row)))
             assert torch.isfinite(pairs[1][i]).all()
 
 
 def report(source, geometry, dtype, state_dtype, results, reference):
-    rows = [accuracy(n, g, w) for n, g, w in zip(NAMES, results, reference, strict=True)]
+    rows = [
+        accuracy(n, g, w, gradient=i >= 2)
+        for i, (n, g, w) in enumerate(zip(NAMES, results, reference, strict=True))
+    ]
     print(
         json.dumps(
             dict(
@@ -222,7 +243,7 @@ def test_cuda_single_output_and_repeat(target):
     second = torch.autograd.grad(actual[target].sum(), gpu)
     for got, repeat, want in zip(first, second, ref, strict=True):
         assert_bits(got, repeat)
-        row = accuracy("gradient", got, want)
+        row = accuracy("gradient", got, want, gradient=True)
         assert not row["violations"], row
 
 
@@ -274,7 +295,7 @@ def test_cuda_training_seed_and_continuation(device, dtype, geometry):
         assert_bits(split_grads[i], grads[i])
     # Across calls PyTorch combines two independently reduced parameter gradients.
     for i in (3, 4):
-        metric = accuracy(NAMES[i + 2], split_grads[i], gold[i + 2])
+        metric = accuracy(NAMES[i + 2], split_grads[i], gold[i + 2], gradient=True)
         assert not metric["violations"], metric
 
 
@@ -290,7 +311,7 @@ def test_cuda_small_softplus_is_not_lost():
     gpu = [x.detach().cuda().requires_grad_() for x in args]
     actual = qwen4_gdn(*gpu, slots.cuda(), bounds, contract=c, gradient_policy=POLICY)
     for name, x, y in zip(("out", "final"), actual, gold, strict=True):
-        metric = accuracy(name, x, y)
+        metric = accuracy(name, x, y, gradient=False)
         assert not metric["violations"], metric
 
 
@@ -324,9 +345,9 @@ def test_raw_bits_and_accuracy_are_distinct():
     with pytest.raises(AssertionError, match="bytes differ"):
         assert_bits(torch.tensor([0.0]), torch.tensor([-0.0]))
     ref = torch.tensor([1.0, 0.0, 2.0])
-    row = accuracy("out", torch.tensor([1.0, 0.5, float("nan")]), ref)
+    row = accuracy("out", torch.tensor([1.0, 0.5, float("nan")]), ref, gradient=False)
     assert row["violations"] == 2
-    assert accuracy("a", ref.bfloat16(), ref)["violations"] == 0
+    assert accuracy("a", ref.bfloat16(), ref, gradient=True)["violations"] == 0
 
 
 def test_fp32_gold_preserves_precision_and_same_source():

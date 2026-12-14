@@ -45,6 +45,17 @@ def _check_conv_offsets(boundaries, channels):
         raise ValueError("convolution weight partials exceed signed 32-bit indexing")
 
 
+def supports_ordered_replay(dtype, contract, capability, triton_version):
+    """The ordered fold matches the validated SM90 reduction tree only here."""
+    c = contract
+    return (
+        dtype == torch.bfloat16
+        and (c.num_k_heads, c.num_v_heads, c.key_dim, c.value_dim) == (16, 32, 128, 128)
+        and capability == (9, 0)
+        and triton_version == "3.4.0"
+    )
+
+
 class _GDN(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, a, b, al, bias, state, slots, bounds, offsets, count, contract, interval):
@@ -75,11 +86,8 @@ class _GDN(torch.autograd.Function):
         with torch.cuda.device(x.device):
             # The explicit row fold mirrors the SM90 Triton 3.4 lowering.
             # Keep the baseline elsewhere until byte parity is established.
-            optimized = (
-                x.dtype == torch.bfloat16
-                and (c.num_k_heads, c.num_v_heads, c.key_dim, c.value_dim) == (16, 32, 128, 128)
-                and torch.cuda.get_device_capability(x.device) == (9, 0)
-                and backend.triton.__version__ == "3.4.0"
+            optimized = supports_ordered_replay(
+                x.dtype, c, torch.cuda.get_device_capability(x.device), backend.triton.__version__
             )
             grads = backend.backward(
                 values[:6],

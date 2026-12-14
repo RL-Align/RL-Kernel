@@ -57,8 +57,10 @@ def prepare(args, c):
 
 
 def eager(args, lengths, c=C):
-    """FP32 recurrence with straight-through storage rounding for BF16 state."""
+    """Match the training operator with FP32 state throughout replay."""
     q, k, v, g, beta, state = prepare(args, c)
+    if state.dtype != torch.float32:
+        raise ValueError("benchmark requires FP32 recurrent state")
     group = c.num_v_heads // c.num_k_heads
     q = (q * c.scale).repeat_interleave(group, 1)
     k = k.repeat_interleave(group, 1)
@@ -77,8 +79,6 @@ def eager(args, lengths, c=C):
             r = vt - torch.bmm(d, kt.unsqueeze(-1)).squeeze(-1)
             h = d + (bt[:, None] * r).unsqueeze(-1) * kt[:, None, :]
             outputs.append(torch.bmm(h, qt.unsqueeze(-1)).squeeze(-1))
-            if state.dtype == torch.bfloat16:
-                h = h + (h.bfloat16().float() - h).detach()
         bank.append(h)
     return torch.stack(outputs).to(v.dtype), torch.stack(bank).to(state.dtype)
 

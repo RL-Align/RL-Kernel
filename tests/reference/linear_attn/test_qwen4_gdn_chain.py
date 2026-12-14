@@ -156,8 +156,10 @@ def _check_chain(device, dtype, geometry, lengths, *, extremes=False):
                 assert_bits(whole, split)
         assert tuple(t.dtype for t in result) == (dtype, torch.float32, torch.float32)
         grads = torch.autograd.grad(result, inputs, [s.to(device) for s in seeds])
-        for name, got, want in zip(names, (*result, *grads), (*expected, *gold_grads), strict=True):
-            metric = accuracy(name, got, want)
+        for i, (name, got, want) in enumerate(
+            zip(names, (*result, *grads), (*expected, *gold_grads), strict=True)
+        ):
+            metric = accuracy(name, got, want, gradient=i >= len(result))
             metrics[f"{fn.__name__}/{name}"] = metric
             assert metric["violations"] == 0, (fn.__name__, name, metric)
         for i, j in ((1, 2), (2, 7)):

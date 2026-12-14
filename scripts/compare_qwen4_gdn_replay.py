@@ -6,7 +6,7 @@ import statistics
 
 import torch
 
-from rl_engine.ops.linear_attn.qwen4_gdn_backward import checkpoint_plan
+from rl_engine.ops.linear_attn.qwen4_gdn_backward import checkpoint_plan, supports_ordered_replay
 from scripts.benchmark_qwen4_gdn_backward import NAMES, C, inputs
 
 
@@ -34,6 +34,18 @@ def compare(lengths, interval):
     from rl_engine.backends.shared.triton.linear_attn import qwen4_gdn_backward as backend
 
     args, seeds = inputs(lengths, torch.float32, "cuda")
+    if not supports_ordered_replay(
+        args[0].dtype,
+        C,
+        torch.cuda.get_device_capability(args[0].device),
+        backend.triton.__version__,
+    ):
+        print(
+            json.dumps(
+                dict(skipped="Unqualified replay configuration", lengths=lengths, interval=interval)
+            )
+        )
+        return False
     bounds = torch.tensor([0, *lengths]).cumsum(0)
     offsets, count = checkpoint_plan(bounds.tolist(), interval)
     metadata = (

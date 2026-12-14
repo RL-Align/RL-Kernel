@@ -40,10 +40,15 @@ def main():
     targets = [target]
     if opts.chain:
         targets.append("tests/reference/linear_attn/test_qwen4_gdn_chain.py")
-        subprocess.run(
+        probe = subprocess.run(
             [sys.executable, "-c", "from rl_engine.ops.linear_attn import causal_conv1d_sequence"],
-            check=True,
+            capture_output=True,
+            text=True,
         )
+        if probe.returncode:
+            detail = probe.stderr.strip().splitlines()
+            reason = detail[-1] if detail else "provider import failed"
+            parser.error(f"--chain requires causal_conv1d_sequence from #919 or #1022. {reason}")
     directory = opts.output or Path(
         "qw418-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     )

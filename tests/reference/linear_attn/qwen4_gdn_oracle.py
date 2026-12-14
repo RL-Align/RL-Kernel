@@ -19,18 +19,20 @@ def assert_bits(x, y):
 
 
 def fp32_reference(args, slots, bounds, c, cotangents):
+    # Training widens a BF16 seed once and stores FP32 states and checkpoints.
+    # Per-token BF16 rounding belongs only to the separate drift diagnostic.
     # CPU only: no CUDA TF32 path. Quantization precedes widening and leaf creation.
     assert all(x.device.type == "cpu" for x in args)
     with torch.autocast("cpu", enabled=False):
         leaves = [x.detach().float().requires_grad_() for x in args]
-        outputs = policy_oracle(leaves, slots, bounds, c)
+        outputs = policy_oracle(leaves, slots, bounds, c, round_intermediate=False)
         grads = torch.autograd.grad(outputs, leaves, [g.float() for g in cotangents])
     return (*outputs, *grads)
 
 
-def accuracy(name, actual, expected):
+def accuracy(name, actual, expected, *, gradient):
     assert actual.shape == expected.shape and expected.dtype == torch.float32
-    judgment = "forward_accuracy" if name in ("out", "final", "conv_final") else "gradient_accuracy"
+    judgment = "gradient_accuracy" if gradient else "forward_accuracy"
     spec = resolve_tolerance(WS1, judgment=judgment, op_class="attention", dtype=actual.dtype)
     got = actual.detach().cpu().float()
     ref = expected.detach()
@@ -94,6 +96,6 @@ def fixture(dtype, state_dtype, geometry=(2, 4, 3, 5), tokens=7):
     dtypes = [dtype, dtype, dtype, torch.float32, torch.float32, state_dtype]
     args = [
         (torch.randn(s, generator=gen) * 0.15).to(d).requires_grad_()
-        for s, d in zip(shapes, dtypes, strict=False)
+        for s, d in zip(shapes, dtypes, strict=True)
     ]
     return c, args

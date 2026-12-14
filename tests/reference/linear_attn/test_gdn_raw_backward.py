@@ -18,20 +18,30 @@ def case(dtype=torch.float64, normalize=True, tokens=7):
     def leaf(*shape):
         return (torch.randn(shape, dtype=dtype, generator=gen) * 0.2).requires_grad_()
 
-    args = (leaf(tokens, 20), leaf(tokens, 4), leaf(tokens, 4), leaf(4), leaf(4), leaf(4, 4, 2, 3))
-    dy, ds = leaf(tokens, 4, 2).detach(), leaf(4, 4, 2, 3).detach()
+    hv, kd, vd = c.num_v_heads, c.key_dim, c.value_dim
+    width = 2 * c.num_k_heads * kd + hv * vd
+    args = (
+        leaf(tokens, width),
+        leaf(tokens, hv),
+        leaf(tokens, hv),
+        leaf(hv),
+        leaf(hv),
+        leaf(4, hv, vd, kd),
+    )
+    dy, ds = leaf(tokens, hv, vd).detach(), leaf(4, hv, vd, kd).detach()
     return c, args, dy, ds
 
 
 def oracle(args, slots, bounds, c):
     packed, a, b, alog, bias, state = args
-    q, k, v = torch.split(packed, [6, 6, 8], dim=-1)
-    q, k, v = q.reshape(-1, 2, 3), k.reshape(-1, 2, 3), v.reshape(-1, 4, 2)
+    heads, hv, kd, vd = c.num_k_heads, c.num_v_heads, c.key_dim, c.value_dim
+    q, k, v = torch.split(packed, [heads * kd, heads * kd, hv * vd], dim=-1)
+    q, k, v = q.reshape(-1, heads, kd), k.reshape(-1, heads, kd), v.reshape(-1, hv, vd)
     if c.use_qk_l2norm:
         q = q / torch.sqrt(q.square().sum(-1, keepdim=True) + 1e-6)
         k = k / torch.sqrt(k.square().sum(-1, keepdim=True) + 1e-6)
-    q = (q * c.scale).repeat_interleave(2, 1)
-    k = k.repeat_interleave(2, 1)
+    q = (q * c.scale).repeat_interleave(hv // heads, 1)
+    k = k.repeat_interleave(hv // heads, 1)
     decay = torch.exp(-alog.exp() * F.softplus(a + bias, threshold=20))
     beta = b.sigmoid()
     bank, outputs = list(state.unbind()), []

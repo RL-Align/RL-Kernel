@@ -103,6 +103,9 @@ def test_backward_across_chunks_and_final_state():
     args = fixture()
     slots = torch.tensor([2])
     dy, ds = cotangents(args)
+    # This core traverses tokens in the same reverse order and folds shared
+    # heads in ascending order. Splitting only passes the carry across calls.
+    # No shared parameter gradients are regrouped here, so require exact equality.
     all_grads = gdn_core_backward(*args, slots, torch.tensor([0, 5]), dy, ds)
     left = (*[x[:2] for x in args[:5]], args[5])
     _, middle = gdn_core_forward(*left, slots, torch.tensor([0, 2]))
