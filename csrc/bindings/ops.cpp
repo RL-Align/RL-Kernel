@@ -346,6 +346,20 @@ void gdn_recurrence_token_serial_cuda(
   torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
   torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor out,
   torch::Tensor new_state);
+void gdn_gates_l2norm_cuda(
+  torch::Tensor mixed_qkv,
+  torch::Tensor a,
+  torch::Tensor b,
+  torch::Tensor A_log,
+  torch::Tensor dt_bias,
+  torch::Tensor q_out,
+  torch::Tensor k_out,
+  torch::Tensor g_out,
+  torch::Tensor beta_out,
+  int64_t heads,
+  int64_t head_dim,
+  double scale,
+  bool normalize);
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_cuda(), name, " must be a CUDA tensor");
@@ -477,6 +491,48 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
   auto new_state = state.clone();
   gdn_recurrence_token_serial_cuda(q, k, v, g, beta, state, cu_seqlens, slots, out, new_state);
   return {out, new_state};
+}
+
+// Gated DeltaNet gates and Q/K L2 norm (RFC #954 row 19).
+// mixed_qkv [T, 2*H*K + HV*V] (q|k|v), a / b [T, HV] in the input dtype, A_log / dt_bias [HV]
+// (FP32, BF16 or FP16, widened exactly). Returns {q [T, H, K] (normalized, times scale),
+// k [T, H, K] (normalized), g [T, HV], beta [T, HV]}, all FP32.
+std::vector<torch::Tensor> gdn_gates_l2norm(
+  torch::Tensor mixed_qkv,
+  torch::Tensor a,
+  torch::Tensor b,
+  torch::Tensor A_log,
+  torch::Tensor dt_bias,
+  int64_t heads,
+  int64_t head_dim,
+  double scale,
+  bool normalize)
+{
+  rmsnorm_check_input(mixed_qkv, "mixed_qkv");
+  rmsnorm_check_input(a, "a");
+  rmsnorm_check_input(b, "b");
+  rmsnorm_check_input(A_log, "A_log");
+  rmsnorm_check_input(dt_bias, "dt_bias");
+  TORCH_CHECK(mixed_qkv.dim() == 2 && a.dim() == 2 && a.sizes() == b.sizes(),
+              "mixed_qkv must be [T, W] and a / b must be [T, HV]");
+  TORCH_CHECK(a.size(0) == mixed_qkv.size(0), "a and mixed_qkv must have the same T");
+  TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == a.size(1) && dt_bias.sizes() == A_log.sizes() &&
+              A_log.scalar_type() == dt_bias.scalar_type(), "A_log and dt_bias must be [HV] of one dtype");
+  TORCH_CHECK(a.scalar_type() == mixed_qkv.scalar_type() && b.scalar_type() == mixed_qkv.scalar_type(),
+              "a and b must have the dtype of mixed_qkv");
+  TORCH_CHECK(mixed_qkv.is_contiguous() && a.is_contiguous() && b.is_contiguous() &&
+              A_log.is_contiguous() && dt_bias.is_contiguous(), "inputs must be contiguous");
+  TORCH_CHECK(heads > 0 && head_dim > 0 && head_dim % 32 == 0, "head_dim must be a positive multiple of 32");
+  TORCH_CHECK(a.size(1) % heads == 0, "HV must be a multiple of the q/k head count");
+  TORCH_CHECK(mixed_qkv.size(1) == 2 * heads * head_dim + a.size(1) * head_dim,
+              "mixed_qkv width must be 2*H*K + HV*V with V == K");
+  auto f32 = mixed_qkv.options().dtype(torch::kFloat32);
+  auto q = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
+  auto k = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
+  auto g = torch::empty(a.sizes(), f32);
+  auto beta = torch::empty(a.sizes(), f32);
+  gdn_gates_l2norm_cuda(mixed_qkv, a, b, A_log, dt_bias, q, k, g, beta, heads, head_dim, scale, normalize);
+  return {q, k, g, beta};
 }
 
 // SiLU / SwiGLU wrappers (WS1 elementwise activations)
@@ -1070,6 +1126,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rmsnorm_backward_dw", &rmsnorm_backward_dw, "Deterministic RMSNorm backward dweight CUDA");
     m.def("gdn_recurrence_token_serial", &gdn_recurrence_token_serial,
           "Gated DeltaNet FP32 token-serial canonical recurrence CUDA");
+    m.def("gdn_gates_l2norm", &gdn_gates_l2norm,
+          "Gated DeltaNet FP32 gates and Q/K L2 norm CUDA");
 #if !defined(USE_ROCM)
     m.def(
         "reduce_rows_fp32_left_fold",
