@@ -89,6 +89,16 @@ def test_hc_launches_distinct_injection_paths(monkeypatch):
 @requires_hc_triton
 @pytest.mark.parametrize("provider", ["unfused", "fused"])
 def test_hc_vjp_reuses_forward_reduction(provider, monkeypatch):
+    from rl_engine.backends.shared.triton.model_specific.qwen4 import hc as triton_hc
+
+    reduce_hidden = triton_hc.hc_reduce_hidden_triton
+    reductions = []
+
+    def record_reduction(x, *, mean=False):
+        reductions.append(mean)
+        return reduce_hidden(x, mean=mean)
+
+    monkeypatch.setattr(triton_hc, "hc_reduce_hidden_triton", record_reduction)
     generator = torch.Generator(device="cuda").manual_seed(923)
     residual = torch.randn((1, 4, 2048), generator=generator, device="cuda").bfloat16()
     pending = residual[:, 0].contiguous()
@@ -97,18 +107,21 @@ def test_hc_vjp_reuses_forward_reduction(provider, monkeypatch):
     _, normalized = hc_combine_norm(residual, pending, alpha, weight, provider=provider)
     (expected,) = torch.autograd.grad(normalized.sum(), alpha, retain_graph=True)
 
-    def fail_provider_probe(*args):
+    def fail_provider_probe(*args, **kwargs):
         pytest.fail("backward probed the forward provider again")
 
-    is_cuda = torch.Tensor.is_cuda
+    def fail_triton_lookup(*args, **kwargs):
+        pytest.fail("backward reselected the Triton reducer")
 
-    def is_cuda_without_hc_rows(tensor):
-        # Catch a device recheck on the intermediate H-axis reduction inputs.
-        return tensor.shape != residual.shape and is_cuda.__get__(tensor)
+    def fail_torch_reducer(*args, **kwargs):
+        pytest.fail("backward fell back to the Torch reducer")
 
+    reductions.clear()
     monkeypatch.setattr(hc, "_resolve_provider", fail_provider_probe)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(is_cuda_without_hc_rows))
+    monkeypatch.setattr(triton_hc, "hc_reduce_hidden_triton", fail_triton_lookup)
+    monkeypatch.setattr(hc, "_reduce_hidden_torch", fail_torch_reducer)
     (actual,) = torch.autograd.grad(normalized.sum(), alpha)
+    assert reductions == [True, True, False], "backward bypassed the captured Triton reducer"
     assert torch.equal(_bytes(actual), _bytes(expected))
 
 
@@ -308,7 +321,7 @@ def test_combine_keeps_fp32_alpha_and_fuses_multiply_add():
 
 
 @hc_providers
-def test_shared_residual_update(device, provider, record_property):
+def test_shared_residual_update(device, provider):
     residual = torch.zeros((2, 4, 2048), dtype=torch.bfloat16, device=device)
     residual[0, :, 0] = -2.328125
     residual[0, 1, 1] = -0.5625
@@ -335,11 +348,6 @@ def test_shared_residual_update(device, provider, record_property):
     assert staged[0, 1, 1].item() == -0.9296875
     rounded_via_fp64 = a[1, 0, 0].double() * u[1, 0, 2].double() + x[1, 0, 2].double()
     assert rounded_via_fp64.float().bfloat16().item() == 1.515625
-    native = torch.addcmul(x, a, u).bfloat16().cpu()
-    record_property(
-        "native_addcmul_byte_mismatches", (_bytes(native) != _bytes(expected)).sum().item()
-    )
-    record_property("native_addcmul_cancellation", native[0, 0, 0].item())
 
     standalone = hc._residual_update(residual, pending, alpha, use_triton=device == "cuda")
     inputs = tuple(t.requires_grad_() for t in (residual, pending, alpha))
@@ -397,8 +405,8 @@ def test_h2048_joint_vjp_and_split_cotangent_boundary(device, provider):
 @hc_providers
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
 def test_h2048_canonical_dw_recovers_whole_batch(device, provider, weight_dtype, record_property):
-    residual = torch.ones((4, 4, 2048), dtype=torch.bfloat16, device=device)
-    pending = torch.zeros((4, 2048), dtype=torch.bfloat16, device=device)
+    residual = torch.full((4, 4, 2048), 0.5, dtype=torch.bfloat16, device=device)
+    pending = torch.full((4, 2048), 0.25, dtype=torch.bfloat16, device=device)
     alpha = torch.ones((4, 4), device=device)
     weight = torch.zeros((4, 2048), dtype=weight_dtype, device=device, requires_grad=True)
     grad_norm = torch.tensor([2**27, 1, -(2**27), 1], dtype=torch.bfloat16, device=device)
@@ -408,11 +416,12 @@ def test_h2048_canonical_dw_recovers_whole_batch(device, provider, weight_dtype,
     )
 
     def run(index):
-        _, norm = hc_combine_norm(
-            residual[index], pending[index], alpha[index], weight, provider=provider
+        rounded, norm = hc_combine_norm(
+            residual[index], pending[index], alpha[index], weight, eps=0.4375, provider=provider
         )
-        rounded, rstd, *_ = norm.grad_fn.saved_tensors
-        rows = grad_norm[index].float() * (rounded.float() * rstd)
+        assert torch.equal(rounded, torch.full_like(rounded, 0.75))
+        # The exact squared mean plus epsilon is 0.75**2 + 0.4375 == 1.
+        rows = grad_norm[index].float() * rounded.float()
         (dw,) = torch.autograd.grad(norm, weight, grad_norm[index])
         return dw, rows
 
@@ -624,14 +633,7 @@ def test_hc_fused_unfused_parity(tokens, inject, layout, output_ids, record_prop
         residual_arg, pending_arg, alpha_arg, _ = args
         with torch.no_grad():
             standalone = hc._residual_update(residual_arg, pending_arg, alpha_arg, use_triton=True)
-            x, u, a = residual_arg.float(), pending_arg[:, None].float(), alpha_arg[..., None]
-            old = (x + a * u).bfloat16()
-            native = torch.addcmul(x, a, u).bfloat16()
         assert torch.equal(_bytes(standalone), _bytes(actual_next))
-        expected_gpu_bytes = _bytes(expected_next.cuda())
-        for name, result in (("old_separate", old), ("native_addcmul", native)):
-            mismatches = torch.count_nonzero(_bytes(result) != expected_gpu_bytes).item()
-            record_property(f"{name}_residual_byte_mismatches", mismatches)
     for name, actual, expected in zip(
         names[1:], (actual_norm, *actual_grads), (expected_norm, *expected_grads), strict=True
     ):

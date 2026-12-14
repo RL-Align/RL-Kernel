@@ -76,7 +76,9 @@ def main():
     )
     generator = torch.Generator().manual_seed(923)
     report = {
-        "device": str(torch.cuda.get_device_properties(0)) if gpu else "cpu",
+        "device": str(torch.cuda.get_device_properties(torch.cuda.current_device()))
+        if gpu
+        else "cpu",
         "torch": torch.__version__,
         "hip": torch.version.hip,
         "cuda": torch.version.cuda,
@@ -85,7 +87,9 @@ def main():
         "row_fold": "cuda_extension" if extension_fold else "torch_left_fold",
         "extension_path": getattr(_C, "__file__", None) if extension_fold else None,
         "timing": "synchronized eager wall clock; backward reuses a saved forward graph",
-        "memory": "PyTorch allocator peaks for one separate warmed call; backward includes saved graph",
+        "memory": (
+            "PyTorch allocator peaks for one separate warmed call; backward includes saved graph"
+        ),
         "workload": {"streams": 4, "hidden": 2048, "data_dtype": "bf16", "alpha_dtype": "fp32"},
         "warmup_calls": args.warmup,
         "calls_per_sample": args.iterations,
