@@ -35,15 +35,29 @@ def install_gdn_state_adapter(
 
     # SGLang v0.5.23 sets this only while running each plugin's registration
     # callback. Hooks registered later miss the single apply_hooks() pass.
-    from sglang.srt.plugins.hook_registry import _current_plugin_source
+    from sglang.srt.plugins.hook_registry import HookRegistry, _current_plugin_source
 
     if _current_plugin_source.get() is None:
         raise RuntimeError("Install the GDN state adapter during SGLang plugin registration")
 
-    if on_state is not None:
-        gdn_state._register_state_hooks()
+    # Resolve all requested dependencies before changing the native registry.
+    hooks = gdn_state._state_hooks() if on_state is not None else []
     if on_processed_length is not None:
-        processed_length._register_processed_length_hook()
+        hooks.append(processed_length._processed_length_hook())
+
+    # SGLang v0.5.23 registers serially and has no unregister operation.
+    pending = HookRegistry._hooks
+    sizes = {target: len(pending.get(target, ())) for target, _, _ in hooks}
+    try:
+        for target, hook, kind in hooks:
+            HookRegistry.register(target, hook, kind)
+    except Exception:
+        for target, size in sizes.items():
+            if size:
+                del pending[target][size:]
+            else:
+                pending.pop(target, None)
+        raise
 
     gdn_state._state_consumer = on_state
     processed_length._processed_length_consumer = on_processed_length

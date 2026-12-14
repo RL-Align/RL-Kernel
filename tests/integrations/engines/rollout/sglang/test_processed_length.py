@@ -6,7 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from rl_engine.integrations.engines.rollout.sglang import processed_length
+from rl_engine.integrations.engines.rollout.sglang import (
+    install_gdn_state_adapter,
+    processed_length,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -58,15 +61,14 @@ def _batch(reqs, lengths, *, mode="extend", tick=1, request_rows=None, speculati
 
 
 @pytest.fixture
-def consumed(monkeypatch):
-    records = []
-    monkeypatch.setattr(processed_length, "_processed_length_consumer", records.append)
-    return records
+def consumed():
+    return []
 
 
 @pytest.fixture
-def process(native_hooks):
-    processed_length._register_processed_length_hook()
+def process(native_hooks, monkeypatch, consumed):
+    monkeypatch.setattr(processed_length, "_processed_length_consumer", None)
+    install_gdn_state_adapter(on_processed_length=consumed.append)
     [(kind, hook)] = native_hooks[processed_length._RESULT_HANDLER]
     assert kind == "around"
 
@@ -256,7 +258,8 @@ def test_length_consumer_error_does_not_interrupt_later_rows(process, caplog, mo
     assert caplog.records[0].exc_info is None
 
 
-def test_unset_length_consumer_leaves_native_result_without_batch_metadata(process):
+def test_unset_length_consumer_leaves_native_result_without_batch_metadata(process, monkeypatch):
+    monkeypatch.setattr(processed_length, "_processed_length_consumer", None)
     output = object()
     assert process(object(), lambda *_: output, scheduler=object()) is output
 

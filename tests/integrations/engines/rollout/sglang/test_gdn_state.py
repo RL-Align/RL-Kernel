@@ -123,6 +123,38 @@ def test_install_rejects_conflicting_consumers(native_hooks):
     assert processed_length._processed_length_consumer is on_length
 
 
+@pytest.mark.parametrize("failure", ["import", "register"])
+def test_failed_install_preserves_existing_hooks_and_allows_retry(
+    native_hooks, monkeypatch, failure
+):
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
+    on_state, on_length = [].append, [].append
+    HookRegistry.register(gdn_state._LAYER_CACHE, on_state, "after")
+    previous = list(native_hooks[gdn_state._LAYER_CACHE])
+    with monkeypatch.context() as patch:
+        if failure == "import":
+            patch.delattr(sys.modules["sglang.srt.managers.schedule_batch"], "FINISH_ABORT")
+            error = ImportError
+        else:
+            register = HookRegistry.register
+
+            def fail(target, hook, kind):
+                register(target, hook, kind)
+                if target == processed_length._RESULT_HANDLER:
+                    raise RuntimeError("registration failed")
+
+            patch.setattr(HookRegistry, "register", fail)
+            error = RuntimeError
+        with pytest.raises(error):
+            install_gdn_state_adapter(on_state=on_state, on_processed_length=on_length)
+
+    assert native_hooks == {gdn_state._LAYER_CACHE: previous}
+    assert gdn_state._state_consumer is processed_length._processed_length_consumer is None
+    install_gdn_state_adapter(on_state=on_state, on_processed_length=on_length)
+    assert len(native_hooks) == 4 and sum(map(len, native_hooks.values())) == 5
+
+
 def test_install_outside_plugin_registration_is_rejected(monkeypatch, native_hooks):
     source = sys.modules["sglang.srt.plugins.hook_registry"]._current_plugin_source
     monkeypatch.setattr(source, "get", lambda: None)
@@ -138,6 +170,28 @@ def test_inactive_fixture_leaves_application_alone(monkeypatch, native_hooks):
     assert not native_hooks
     assert gdn_state._state_consumer is None
     assert processed_length._processed_length_consumer is None
+
+
+@pytest.mark.parametrize("mode", ["decode", "extend"])
+@pytest.mark.parametrize("case", ["ordinary", "mode_mismatch", "mis"])
+def test_registered_forward_only_delivers_ordinary_matching_mode(native_hooks, mode, case):
+    seen = []
+    install_gdn_state_adapter(on_state=lambda state: seen.append(state.layer_id))
+    [(_, forward)] = native_hooks[f"{gdn_state._GDN_BACKEND}.forward_{mode}"]
+    [(_, after_cache)] = native_hooks[gdn_state._LAYER_CACHE]
+    pool = _Pool()
+    backend = _backend(pool, [2], [0, 1])
+    if case == "mis":
+        backend.mis_metadata = object()
+    batch = SimpleNamespace(logical_forward_mode="mixed" if case == "mode_mismatch" else mode)
+    output = object()
+
+    def native(backend, layer, batch):
+        assert after_cache(pool.cache, pool, layer.layer_id) is None
+        return output
+
+    assert forward(native, backend, _LAYER, batch) is output
+    assert seen == ([_LAYER.layer_id] if case == "ordinary" else [])
 
 
 def test_decode_borrows_native_tensors_and_keeps_output():

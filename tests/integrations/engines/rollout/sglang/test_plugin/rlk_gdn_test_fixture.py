@@ -93,7 +93,7 @@ def _dump(rid):
         assert frame["done"].query(), frame["tick"]
         value = {}
         for key, item in frame.items():
-            if key in ("gate", "done", "capture_comparison", "capture_seed_slot"):
+            if key in ("gate", "done", "capture_comparison", "capture_seed", "shared_prefix"):
                 continue
             if key == "delivered":
                 item = [
@@ -157,7 +157,7 @@ def _run_batch(native, scheduler, batch, *args, **kwargs):
         or name in ("cold-reference", "warm-reference")
         for name in names
     )
-    capture_seed_slot = (
+    capture_seed = (
         prefill
         and len(names) == 1
         and names[0].endswith("-seed")
@@ -173,10 +173,11 @@ def _run_batch(native, scheduler, batch, *args, **kwargs):
         "delay": delay,
         "delivered": [],
         "capture_comparison": capture_comparison,
-        "capture_seed_slot": capture_seed_slot,
+        "capture_seed": capture_seed,
+        "shared_prefix": "clone-a" in names,
     }
     if delay == "overshoot" or (
-        prefill and (resumed or "cancel-new" in names or "clone-a" in names)
+        prefill and (resumed or "cancel-new" in names or frame["shared_prefix"])
     ):
         frame["before"] = {"conv": [], "ssm": []}
     _emit("launch", tick=tick, rids=rids)
@@ -229,7 +230,7 @@ def _model_forward(native, runner, batch, *args, **kwargs):
     value = native(runner, batch, *args, **kwargs)
     assert not value.can_run_graph
     frame["layers"] = list(pool.mamba_layer_ids)
-    if frame["capture_seed_slot"]:
+    if frame["capture_seed"]:
         # The native forward has already resolved the seed's physical checkpoint slot.
         frame["checkpoint_slots"] = _copy_to_host(batch.mamba_track_indices)
     if (indices := frame.pop("state_indices", None)) is not None:
@@ -239,7 +240,7 @@ def _model_forward(native, runner, batch, *args, **kwargs):
                 value.logits_output.next_token_logits[: indices.numel()]
             )
     source = frame.pop("source_indices", None)
-    if PREFIX + "clone-a" in frame["rids"]:
+    if frame["shared_prefix"]:
         source = SHARED_SOURCE
     if source is not None:
         frame["source_after"] = _snapshot(pool, source)
@@ -258,7 +259,7 @@ def _before_gdn_layer(backend, layer, forward_batch, *args, **kwargs):
         metadata = backend.forward_metadata
         frame["slots"] = _copy_to_host(metadata.mamba_cache_indices)
         frame["offsets"] = _copy_to_host(metadata.query_start_loc)
-        if frame["capture_comparison"] or frame["delay"] == "overshoot":
+        if frame["capture_comparison"] or frame["capture_seed"] or frame["delay"] == "overshoot":
             # Exclude padding and the padding control's peer from full state snapshots.
             rids = frame["rids"]
             rows = 1 if rids[0] == PREFIX + "pad-ref-a" else len(rids)
@@ -375,7 +376,7 @@ def _copy_mamba_state(native, req_pool, src, dst, *args, **kwargs):
     if frame is None:
         return native(req_pool, src, dst, *args, **kwargs)
     rids = frame["rids"]
-    shared = PREFIX + "clone-a" in rids
+    shared = frame["shared_prefix"]
     warm_victim = PREFIX + "warm-victim" in rids
     if not (
         shared or warm_victim or PREFIX + "clone-ref-a" in rids or PREFIX + "warm-reference" in rids

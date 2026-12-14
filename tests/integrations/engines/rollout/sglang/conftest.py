@@ -32,7 +32,7 @@ def native_hooks(monkeypatch):
         ),
         "plugins.hook_registry": SimpleNamespace(
             _current_plugin_source=SimpleNamespace(get=lambda: "test_plugin"),
-            HookRegistry=SimpleNamespace(register=register),
+            HookRegistry=SimpleNamespace(register=register, _hooks=hooks),
             HookType=SimpleNamespace(AFTER="after", AROUND="around"),
         ),
     }
