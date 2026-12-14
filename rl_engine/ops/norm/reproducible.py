@@ -74,10 +74,14 @@ def _kernel(device):
         arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
         source = "#include <hip/hip_runtime.h>\n" + _SOURCE
     else:
-        libs = glob.glob(
-            str(Path(torch.__file__).parent.parent / "nvidia/cuda_nvrtc/lib/libnvrtc.so*")
+        # NVRTC: nvidia/cuda_nvrtc/lib in CUDA 12 wheels, nvidia/cu13/lib in CUDA 13 wheels.
+        nvidia = Path(torch.__file__).parent.parent / "nvidia"
+        libs = glob.glob(str(nvidia / "cuda_nvrtc/lib/libnvrtc.so*")) + glob.glob(
+            str(nvidia / "cu*/lib/libnvrtc.so*")
         )
-        rtc = C.CDLL(sorted(libs, key=len)[0] if libs else "libnvrtc.so.12")
+        libs = [lib for lib in libs if "builtins" not in Path(lib).name]
+        fallback = f"libnvrtc.so.{torch.version.cuda.split('.')[0]}" if torch.version.cuda else None
+        rtc = C.CDLL(sorted(libs, key=len)[0] if libs else fallback or "libnvrtc.so.12")
         driver = C.CDLL("libcuda.so.1")
         prefix = "nvrtc"
         module_prefix = "cu"
