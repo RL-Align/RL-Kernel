@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from rl_engine.backends.shared.triton.loss.ratio_kl import TritonRatioKLOp
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
 
 
 def _next_pow2(x: int) -> int:
@@ -32,7 +33,7 @@ def _group_norm_kernel(
     rewards_ptr,
     bounds_ptr,  # int32[num_groups + 1], CSR-style group offsets
     adv_ptr,  # float32[N], per-sequence advantages (output)
-    eps,
+    var_floor,  # eps**2
     GROUP_BLOCK: tl.constexpr,
 ):
     g = tl.program_id(0)
@@ -44,16 +45,19 @@ def _group_norm_kernel(
     keep = offs < size
     rewards = tl.load(rewards_ptr + start + offs, mask=keep, other=0.0).to(tl.float32)
 
-    count = (end - start).to(tl.float32)
-    mean = tl.sum(rewards, axis=0) / count
-    # Two-pass population variance (unbiased=False): centre before squaring, as
-    # VarianceFormula.TWO_PASS requires. Masked lanes are re-zeroed after centring.
-    centered = tl.where(keep, rewards - mean, 0.0)
-    variance = tl.sum(centered * centered, axis=0) / count
-    std = tl.maximum(tl.sqrt(variance), eps)
+    # The same IEEE operations, in the same order, as group_advantages_fixed_order in
+    # rl_engine/reference/loss/group_advantages.py, so this kernel agrees with the native and the
+    # distributed reference to the bit: shift by the group's first reward, adjacent-pair tree sums
+    # (pair_tree), correctly rounded division and square root, and no FMA contraction (the launch
+    # sets enable_fp_fusion=False). Masked lanes are re-zeroed after every step that moves them.
+    count = size.to(tl.float32)
+    shifted = tl.where(keep, rewards - tl.load(rewards_ptr + start).to(tl.float32), 0.0)
+    mean = tl.div_rn(pair_tree_sum(shifted), count)
+    centered = tl.where(keep, shifted - mean, 0.0)  # two-pass: centre before squaring
+    variance = tl.div_rn(pair_tree_sum(centered * centered), count)
+    std = tl.sqrt_rn(tl.maximum(variance, var_floor))
 
-    adv = centered / std
-    tl.store(adv_ptr + start + offs, adv, mask=keep)
+    tl.store(adv_ptr + start + offs, tl.div_rn(centered, std), mask=keep)
 
 
 class TritonGRPOLossOp:
@@ -158,12 +162,15 @@ class TritonGRPOLossOp:
 
         # TODO: for larger groups, implement a tiled reduction version of the
         # kernel that can handle >1024 sequences per group.
+        # enable_fp_fusion=False: ptxas could otherwise fold a square into the first addition of a
+        # tree as an FMA, and whether it does follows the block's register layout (GROUP_BLOCK).
         _group_norm_kernel[(num_groups,)](
             flat,
             bounds,
             adv,
-            float(eps),
+            float(eps) ** 2,
             GROUP_BLOCK=_next_pow2(max_group),
+            enable_fp_fusion=False,
         )
         return adv
 
