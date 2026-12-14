@@ -288,16 +288,16 @@ class CheckpointManifest:
 
         checked_files = 0
         index = self.weight_index
+        FileRecord(
+            path=index.path,
+            size_bytes=index.size_bytes,
+            sha256=index.sha256,
+        ).verify(root)
+        checked_files += 1
         if verify_files:
             for record in self.files:
                 record.verify(root)
                 checked_files += 1
-            FileRecord(
-                path=index.path,
-                size_bytes=index.size_bytes,
-                sha256=index.sha256,
-            ).verify(root)
-            checked_files += 1
 
         index_path = root / index.path
         if not index_path.is_file():
@@ -466,7 +466,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser.add_argument(
         "--skip-files",
         action="store_true",
-        help="skip non-weight artifact hashing and verify only the index binding",
+        help="skip non-index artifact hashing; the index bytes are always verified",
     )
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     args = parser.parse_args(list(argv) if argv is not None else None)

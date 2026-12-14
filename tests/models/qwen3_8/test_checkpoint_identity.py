@@ -235,6 +235,16 @@ def test_manifest_rejects_missing_required_artifact(tmp_path):
         CheckpointManifest.load(path)
 
 
+def test_manifest_skip_files_still_verifies_index_digest(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    index_path = tmp_path / "model.safetensors.index.json"
+    tampered = index_path.read_bytes().replace(b'"tensor.1"', b'"tensor.0"')
+    assert len(tampered) == index_path.stat().st_size
+    index_path.write_bytes(tampered)
+    with pytest.raises(CheckpointIdentityError, match="sha256"):
+        manifest.verify(tmp_path, verify_files=False)
+
+
 def test_manifest_rejects_wrong_file_hash(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path, corrupt_file=True)
     with pytest.raises(CheckpointIdentityError, match="sha256"):

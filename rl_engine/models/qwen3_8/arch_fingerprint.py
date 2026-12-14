@@ -21,6 +21,7 @@ from rl_engine.models.qwen3_8.checkpoint_identity import (
     MODEL_ID,
     REVISION,
     CheckpointManifest,
+    _sha256_file,
     default_model_dir,
 )
 
@@ -151,14 +152,6 @@ def default_fingerprint_path() -> Path:
 
 def default_release_config_path() -> Path:
     return default_model_dir() / RELEASE_CONFIG_FILENAME
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _require_equal(actual: Any, expected: Any, *, field: str) -> None:
