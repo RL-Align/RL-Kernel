@@ -60,6 +60,14 @@ def _deterministic_embedding_grad_weight(
         rows = sorted_rows.index_select(0, starts[active] + slot_idx)
         acc[active] = acc[active] + rows
 
+    # The old padded algorithm added a +0.0 padding slot to every group with
+    # count < max_count. That leaves finite non-zero sums bitwise unchanged but
+    # flips a -0.0 result to +0.0, so reproduce it (one +0.0 add per such group)
+    # without materializing the (num_unique, max_count, hidden) tensor.
+    padded = counts < max_count
+    if bool(padded.any()):
+        acc[padded] = acc[padded] + 0.0
+
     grad_weight[unique_ids] = acc
     return grad_weight.to(weight_dtype)
 
