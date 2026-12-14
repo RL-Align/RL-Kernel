@@ -1965,15 +1965,19 @@ def register_vllm_plugin() -> None:
 
     qwen4 = os.getenv("RL_KERNEL_QWEN4_ROLLOUT", "").strip()
     if qwen4 and qwen4 != "0":
-        if qwen4 != "logprob":
+        models = {
+            "logprob": "RlkQwen4ForConditionalGeneration",
+            "qsa_logprob": "StableQsaQwen4ForConditionalGeneration",
+        }
+        if qwen4 not in models:
             raise NotImplementedError(
-                "Qwen4 supports 'logprob' only. Strict decoder kernels are not integrated."
+                "Use 'logprob' or 'qsa_logprob'. Strict Qwen4 decoder kernels are not integrated."
             )
         from vllm import ModelRegistry
 
         ModelRegistry.register_model(
             "Qwen4MoeForConditionalGeneration",
-            "rl_engine.integrations.qwen4.vllm_model:RlkQwen4ForConditionalGeneration",
+            f"rl_engine.integrations.qwen4.vllm_model:{models[qwen4]}",
         )
     if os.getenv("RL_KERNEL_DSV4_ROLLOUT", "").strip() in {"1", "true", "True"}:
         from rl_engine.integrations.dsv4.vllm_model import register

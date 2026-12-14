@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""QW4-48 selected-logprob profile. Decoder arithmetic is still vLLM's."""
+"""QW4-48 eager stable QSA selection and selected-logprob profiles."""
 
 from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForConditionalGeneration
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
@@ -24,6 +24,24 @@ class RlkQwen4ForConditionalGeneration(Qwen4ExpForConditionalGeneration):
         if not current_platform.is_cuda() or vllm_config.speculative_config is not None:
             raise NotImplementedError("Qwen4 logprob plugin requires non-speculative CUDA")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+
+class StableQsaQwen4ForConditionalGeneration(RlkQwen4ForConditionalGeneration):
+    """Use the same selection order in prefill and decode, leaving KV handling to vLLM."""
+
+    def __init__(self, *, vllm_config, prefix="model"):
+        from rl_engine.kernels.ops.cuda.topk import StableTopkCudaOp
+
+        from .qsa import install_stable_qsa
+
+        if (
+            not vllm_config.model_config.enforce_eager
+            or vllm_config.parallel_config.pipeline_parallel_size != 1
+        ):
+            raise NotImplementedError("stable QSA needs eager mode and PP=1")
+        select = StableTopkCudaOp()
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        install_stable_qsa(self.language_model.model.layers, select)
 
 
 class Qwen4Worker(Worker):

@@ -23,6 +23,13 @@ def test_lazy_registration_is_opt_in(monkeypatch):
         "Qwen4MoeForConditionalGeneration",
         "rl_engine.integrations.qwen4.vllm_model:RlkQwen4ForConditionalGeneration",
     )
+    registry.register_model.reset_mock()
+    monkeypatch.setenv("RL_KERNEL_QWEN4_ROLLOUT", "qsa_logprob")
+    register_vllm_plugin()
+    registry.register_model.assert_called_once_with(
+        "Qwen4MoeForConditionalGeneration",
+        "rl_engine.integrations.qwen4.vllm_model:StableQsaQwen4ForConditionalGeneration",
+    )
     monkeypatch.setenv("RL_KERNEL_QWEN4_ROLLOUT", "strict")
     with pytest.raises(NotImplementedError, match="decoder"):
         register_vllm_plugin()
@@ -108,3 +115,36 @@ def test_qwen4_vocab_bitwise_batch_invariance():
     assert torch.equal(actual.view(torch.int32), single.view(torch.int32))
     reference = z.double().log_softmax(-1).gather(1, ids[:, None]).flatten()
     torch.testing.assert_close(actual.double(), reference, atol=2e-6, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
+def test_stable_qsa_writes_vllm_buffer_and_preserves_prepared_tensors():
+    pytest.importorskip("vllm")
+    pytest.importorskip("rl_engine._C")
+    from vllm.platforms import current_platform
+
+    from rl_engine.integrations.qwen4.qsa import _forward
+    from rl_engine.kernels.ops.cuda.topk import StableTopkCudaOp
+    from rl_engine.kernels.ops.pytorch.topk import stable_topk_per_row
+
+    current_platform.import_kernels()
+    select = StableTopkCudaOp()
+    scores = torch.zeros(3, 516, device="cuda")
+    visible = torch.tensor([511, 512, 513], device="cuda", dtype=torch.int32)
+    output = torch.empty(3, 512, device="cuda", dtype=torch.int32)
+    prepared = (scores, visible)
+    workspace = torch.empty(1024 * 1024, device="cuda", dtype=torch.uint8)
+
+    class Indexer:
+        def forward(self):
+            for op, rows in (
+                (torch.ops._C.cooperative_topk, slice(0, 1)),
+                (torch.ops._C.persistent_topk, slice(1, 3)),
+            ):
+                op(scores[rows], visible[rows], output[rows], workspace, 512, 516)
+            return output, prepared
+
+    actual, tensors = _forward(Indexer().forward, select)
+    assert actual is output and tensors is prepared
+    expected = stable_topk_per_row(scores, torch.zeros_like(visible), visible, 512)
+    assert torch.equal(actual, expected)
