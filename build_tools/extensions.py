@@ -233,6 +233,7 @@ def get_extensions():
             "csrc/cuda/norm/rmsnorm.cu",
             "csrc/cuda/linear_attn/gdn_recurrence.cu",
             "csrc/cuda/linear_attn/gdn_gates_l2norm.cu",
+            "csrc/cuda/linear_attn/causal_conv1d.cu",
             "csrc/cuda/activation/activation.cu",
             "csrc/cuda/moe/fused_shared_expert_mlp.cu",
             "csrc/cuda/attention/deterministic_attention.cu",
