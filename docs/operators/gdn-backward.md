@@ -1,0 +1,45 @@
+# GDN Backward (conv, gates, L2 norm, recurrence)
+
+Deterministic backward of the Qwen3.8-27B Gated DeltaNet operators of RFC #954 rows 18-20, including the
+state gradients (row 21). No atomics: every sum has one fixed order, so the gradients are bitwise
+reproducible run to run. The gradient of every dtype rounding (token to the cache dtype, product to the
+promoted dtype, per-token state rounding of a BF16 bank) is the identity.
+
+| Operator | Forward | Backward |
+|---|---|---|
+| packed causal conv | `causal_conv1d_packed_cuda` | `gdn_conv_backward_cuda` -> `dx, dweight, dbias, dstate` |
+| gates + Q/K L2 norm | `gdn_gates_l2norm_cuda` | `gdn_gates_l2norm_backward_cuda` -> `dqkv, da, db, dA_log, ddt_bias` |
+| token-serial recurrence | `gdn_recurrence_with_checkpoints_cuda` | `gdn_recurrence_backward_cuda` -> `dq, dk, dv, dg, dbeta, dstate` |
+
+All three take the gradient of the returned state bank (`dnew_state`, zero if omitted) and return the gradient of the
+input bank; slots a call did not touch pass the new-state gradient through.
+
+## Recurrence backward and the checkpoint interval
+
+The forward saves the state before every `interval`-th token of each sequence. The backward walks the chunks from
+the last to the first: a replay kernel re-runs the forward arithmetic (same lane-strided fold, xor butterfly,
+explicit IEEE operations and per-token state rounding) from the checkpoint, so the replayed states are bit-identical to
+the forward states, and a reverse pass computes
+
+```text
+dU = dS + dO * q                ddelta = fold_k(dU * k)         dv = ddelta * beta
+da = -dv                        dbeta = fold_r(ddelta * (v - a))
+dD = dU + da * k                dS_prev = dD * decay            dg = decay * fold_r fold_k(dD * S)
+dq = fold_r(dO * U)             dk = fold_r(dU * delta + da * D)
+```
+
+with every fold ascending (per thread over k, in shared memory over the value rows r). The result is bitwise
+independent of `interval`; the interval only trades scratch memory against replay work.
+
+## Reductions that follow the caller's token order
+
+`dweight`, `dbias`, `dA_log` and `ddt_bias` are ascending-token FP32 left folds, so they are reproducible run to run
+and follow the token order of the call (as every raw dW of this roadmap). `dx`, `dstate`, `da`, `db`, `dq`, `dk`, `dv`,
+`dg` and `dbeta` of one sequence do not depend on the other sequences of the call or on the slot.
+
+## Validation
+
+```bash
+python -m pytest tests/ops/linear_attn/test_gdn_backward_conv_gates.py \
+  tests/ops/linear_attn/test_gdn_backward_recurrence.py -q -s
+```

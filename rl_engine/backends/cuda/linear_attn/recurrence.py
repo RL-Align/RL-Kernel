@@ -91,4 +91,35 @@ def gdn_recurrence_cuda(
     if not q.is_cuda:
         raise ValueError("q must be a CUDA tensor")
     cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
-    return _C.gdn_recurrence_token_serial(q, k, v, g, beta, state, cu32, slots64, out_fp32)
+    out, new_state, _ = _C.gdn_recurrence_token_serial(
+        q, k, v, g, beta, state, cu32, slots64, out_fp32, 0
+    )
+    return out, new_state
+
+
+def gdn_recurrence_with_checkpoints_cuda(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    interval: int,
+    out_fp32: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Like ``gdn_recurrence_cuda``; also return ``ckpt [N, ceil(max_len / interval), HV, V, K]``.
+
+    ``ckpt[n, j]`` is the state of sequence ``n`` before its token ``j * interval``. Its bits are
+    those of the forward state, so the backward replay does not depend on ``interval``.
+    """
+    if not (_EXT_AVAILABLE and hasattr(_C, "gdn_recurrence_token_serial")):
+        raise RuntimeError("gdn recurrence CUDA extension is unavailable; rebuild rl_engine._C")
+    if interval <= 0:
+        raise ValueError("interval must be positive")
+    cu32, slots64 = validate_recurrence_arguments(q, k, v, g, beta, state, cu_seqlens, slots)
+    return _C.gdn_recurrence_token_serial(
+        q, k, v, g, beta, state, cu32, slots64, out_fp32, int(interval)
+    )

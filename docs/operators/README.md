@@ -32,6 +32,7 @@ Every operator page should include:
 - [Matmul](matmul.md)
 - [Sampling](sampling.md)
 - [Token Embedding](embedding.md)
+- [GDN Backward](gdn-backward.md)
 - [GDN Token-Serial Recurrence](gdn-recurrence.md)
 - [GDN Gates and Q/K L2 Norm](gdn-gates-l2norm.md)
 - [GDN Causal Conv1d (packed)](gdn-causal-conv1d.md)

@@ -232,6 +232,8 @@ def get_extensions():
             "csrc/cuda/gemm/det_gemm_kernel.cu",
             "csrc/cuda/norm/rmsnorm.cu",
             "csrc/cuda/linear_attn/gdn_recurrence.cu",
+            "csrc/cuda/linear_attn/gdn_backward.cu",
+            "csrc/cuda/linear_attn/gdn_recurrence_backward.cu",
             "csrc/cuda/linear_attn/gdn_gates_l2norm.cu",
             "csrc/cuda/linear_attn/causal_conv1d.cu",
             "csrc/cuda/activation/activation.cu",

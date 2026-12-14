@@ -83,6 +83,9 @@ __global__ void gdn_recurrence_kernel(
     const int64_t* __restrict__ slots, // [N]
     o_t* __restrict__ out,             // [T, HV, V]
     s_t* __restrict__ new_state,
+    s_t* __restrict__ ckpt,            // [N, nchunks, HV, V, K] state before token j * interval, or null
+    int ckpt_interval,
+    int nchunks,
     int heads,
     int hv_heads,
     int v_dim
@@ -112,6 +115,14 @@ __global__ void gdn_recurrence_kernel(
     }
 
     for (int t = start; t < end; ++t) {
+        if (ckpt != nullptr && ((t - start) % ckpt_interval) == 0) {
+            const int64_t cbase =
+                ((((static_cast<int64_t>(seq) * nchunks + (t - start) / ckpt_interval) * hv_heads + hv) * v_dim + row) * K);
+#pragma unroll
+            for (int i = 0; i < KPL; ++i) {
+                ckpt[cbase + lane + 32 * i] = r_from_float<s_t>(S[i]);
+            }
+        }
         const float decay = expf(g[static_cast<int64_t>(t) * hv_heads + hv]);
         const float b = beta[static_cast<int64_t>(t) * hv_heads + hv];
         const float vv = r_to_float<v_t>(v[(static_cast<int64_t>(t) * hv_heads + hv) * v_dim + row]);
@@ -158,7 +169,7 @@ void launch(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const torch::Tensor& g, const torch::Tensor& beta, const torch::Tensor& state,
     const torch::Tensor& cu, const torch::Tensor& slots, torch::Tensor& out,
-    torch::Tensor& new_state
+    torch::Tensor& new_state, torch::Tensor& ckpt, int interval, int nchunks
 ) {
     const int heads = static_cast<int>(q.size(1));
     const int hv_heads = static_cast<int>(v.size(1));
@@ -169,6 +180,7 @@ void launch(
         q.data_ptr<float>(), k.data_ptr<float>(), v.data_ptr<v_t>(), g.data_ptr<float>(),
         beta.data_ptr<float>(), state.data_ptr<s_t>(), cu.data_ptr<int>(),
         slots.data_ptr<int64_t>(), out.data_ptr<o_t>(), new_state.data_ptr<s_t>(),
+        ckpt.numel() ? ckpt.data_ptr<s_t>() : nullptr, interval, nchunks,
         heads, hv_heads, v_dim);
 }
 
@@ -177,12 +189,12 @@ void dispatch_k(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const torch::Tensor& g, const torch::Tensor& beta, const torch::Tensor& state,
     const torch::Tensor& cu, const torch::Tensor& slots, torch::Tensor& out,
-    torch::Tensor& new_state
+    torch::Tensor& new_state, torch::Tensor& ckpt, int interval, int nchunks
 ) {
     switch (q.size(2)) {
-        case 64: launch<2, v_t, s_t, o_t>(q, k, v, g, beta, state, cu, slots, out, new_state); break;
-        case 128: launch<4, v_t, s_t, o_t>(q, k, v, g, beta, state, cu, slots, out, new_state); break;
-        case 256: launch<8, v_t, s_t, o_t>(q, k, v, g, beta, state, cu, slots, out, new_state); break;
+        case 64: launch<2, v_t, s_t, o_t>(q, k, v, g, beta, state, cu, slots, out, new_state, ckpt, interval, nchunks); break;
+        case 128: launch<4, v_t, s_t, o_t>(q, k, v, g, beta, state, cu, slots, out, new_state, ckpt, interval, nchunks); break;
+        case 256: launch<8, v_t, s_t, o_t>(q, k, v, g, beta, state, cu, slots, out, new_state, ckpt, interval, nchunks); break;
         default: TORCH_CHECK(false, "head_dim must be 64, 128 or 256");
     }
 }
@@ -192,13 +204,13 @@ void dispatch_out(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const torch::Tensor& g, const torch::Tensor& beta, const torch::Tensor& state,
     const torch::Tensor& cu, const torch::Tensor& slots, torch::Tensor& out,
-    torch::Tensor& new_state
+    torch::Tensor& new_state, torch::Tensor& ckpt, int interval, int nchunks
 ) {
     if (out.scalar_type() == torch::kFloat32) {
-        dispatch_k<v_t, s_t, float>(q, k, v, g, beta, state, cu, slots, out, new_state);
+        dispatch_k<v_t, s_t, float>(q, k, v, g, beta, state, cu, slots, out, new_state, ckpt, interval, nchunks);
     } else {
         // output is cast to the dtype of v (BF16 / FP16)
-        dispatch_k<v_t, s_t, v_t>(q, k, v, g, beta, state, cu, slots, out, new_state);
+        dispatch_k<v_t, s_t, v_t>(q, k, v, g, beta, state, cu, slots, out, new_state, ckpt, interval, nchunks);
     }
 }
 
@@ -207,7 +219,7 @@ void dispatch_out(
 void gdn_recurrence_token_serial_cuda(
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
     torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor out,
-    torch::Tensor new_state
+    torch::Tensor new_state, torch::Tensor ckpt, int64_t interval, int64_t nchunks
 ) {
     if (slots.size(0) == 0 || v.size(0) == 0) {
         return;
@@ -216,7 +228,8 @@ void gdn_recurrence_token_serial_cuda(
         using v_t = scalar_t;
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, state.scalar_type(), "gdn_recurrence_s", [&] {
             using s_t = scalar_t;
-            dispatch_out<v_t, s_t>(q, k, v, g, beta, state, cu_seqlens, slots, out, new_state);
+            dispatch_out<v_t, s_t>(q, k, v, g, beta, state, cu_seqlens, slots, out, new_state, ckpt,
+                                   static_cast<int>(interval), static_cast<int>(nchunks));
         });
     });
 }
