@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1340" viewBox="0 0 1600 1340" role="img">
+<defs><style><![CDATA[
+.title{font:700 25px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.subtitle{font:14.5px Arial,Helvetica,sans-serif;fill:#52655c}
+.label{font:700 17px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.body{font:13.5px Arial,Helvetica,sans-serif;fill:#4a5f54}
+.small{font:12px Arial,Helvetica,sans-serif;fill:#50675d}
+.green{font:700 17px Arial,Helvetica,sans-serif;fill:#16754f}
+.core1{font:700 18.5px Arial,Helvetica,sans-serif;fill:#ffffff}
+.core2{font:13.5px Arial,Helvetica,sans-serif;fill:#e9f7ef}
+.box{fill:#ffffff;stroke:#6b8d7c;stroke-width:1.65}
+.dashbox{fill:#ffffff;stroke:#7ea08d;stroke-width:1.6;stroke-dasharray:7 5}
+.section{fill:#f7fbf8;stroke:#78a38b;stroke-width:1.7}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.7}
+.soft{fill:#eaf6ee;stroke:#5c9b77;stroke-width:1.6}
+.delta{fill:#fff8eb;stroke:#c27803;stroke-width:1.7}
+.opt{fill:#f3f8fc;stroke:#3b78a8;stroke-width:1.6;stroke-dasharray:7 5}
+.pill-reuse{fill:#e3f5eb;stroke:#5c9b77;stroke-width:1.1}
+.pill-delta{fill:#fef0d5;stroke:#c27803;stroke-width:1.1}
+.pill-opt{fill:#e3f0fa;stroke:#3b78a8;stroke-width:1.1}
+.t-reuse{font:700 11.5px Arial,Helvetica,sans-serif;fill:#16754f}
+.t-delta{font:700 11.5px Arial,Helvetica,sans-serif;fill:#8a5200}
+.t-opt{font:700 11.5px Arial,Helvetica,sans-serif;fill:#1f5580}
+.line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
+.dline{fill:none;stroke:#3b78a8;stroke-width:1.65;stroke-dasharray:6 5;stroke-linejoin:round}
+]]></style>
+<marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker>
+<marker id="dasharrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#3b78a8"/></marker>
+</defs>
+<rect fill="#ffffff" x="0" y="0" width="1600" height="1340" rx="0" />
+<text class="title" x="72" y="48" text-anchor="start">DeepSeek-V4.1-Flash-1214 — one layer &amp; 1214 delta numerical boundaries</text>
+<text class="subtitle" x="72" y="80" text-anchor="start">Single-pass 4-stream mHC + Engram (L1, L14) + CED sparse attention + 384-expert MXFP4 MoE · Arrows mark consistency boundaries</text>
+
+<!-- Semantic Legend -->
+<rect class="pill-reuse" x="1084" y="24" width="142" height="24" rx="12" />
+<text class="t-reuse" x="1155" y="40" text-anchor="middle">Reuse #867 / #905</text>
+<rect class="pill-delta" x="1236" y="24" width="136" height="24" rx="12" />
+<text class="t-delta" x="1304" y="40" text-anchor="middle">New 1214 Delta</text>
+<rect class="pill-opt" x="1382" y="24" width="146" height="24" rx="12" />
+<text class="t-opt" x="1455" y="40" text-anchor="middle">Phase B / ROCm Gap</text>
+
+
+<!-- Input -->
+<rect class="dashbox" x="460" y="122" width="680" height="78" rx="12" />
+<text class="label" x="800" y="155" text-anchor="middle">Input 4-stream residual + carried pre</text>
+<text class="body" x="800" y="182" text-anchor="middle">streams [T, 4, 5120] BF16 · pre [T, 4] FP32 · token_types (text vs image 129264)</text>
+
+<polyline class="line" points="800,200 800,230" marker-end="url(#arrow)" />
+
+<!-- Engram -->
+<rect class="box" x="460" y="230" width="680" height="94" rx="12" />
+<rect class="pill-reuse" x="476" y="240" width="186" height="20" rx="10" />
+<text class="t-reuse" x="569" y="254" text-anchor="middle">L1 &amp; L14 only · Reuse #867</text>
+<text class="label" x="800" y="278" text-anchor="middle">Engram Conditional Memory (layers 1, 14)</text>
+<text class="body" x="800" y="300" text-anchor="middle">2/3/4-gram hash (chunk lookback [07]) · host-mmap MXFP8 lookup · gate + residual</text>
+<text class="small" x="800" y="317" text-anchor="middle">masked off on image_token_id=129264 (Phase B [24])</text>
+
+<polyline class="line" points="800,324 800,352" marker-end="url(#arrow)" />
+
+<!-- mHC Pre -->
+<rect class="box" x="460" y="352" width="680" height="78" rx="12" />
+<text class="label" x="800" y="385" text-anchor="middle">mHC Pre-Mix + Attention RMSNorm (eps = 1e-20, hc_eps = 1e-6)</text>
+<text class="body" x="800" y="412" text-anchor="middle">collapse with incoming pre · Sinkhorn 20 iters · outputs next_pre · ROCm BI fix [12]</text>
+
+<polyline class="line" points="800,430 800,460" marker-end="url(#arrow)" />
+
+<!-- Attention Section -->
+<rect class="section" x="80" y="460" width="1440" height="340" rx="14" />
+<text class="green" x="800" y="492" text-anchor="middle">CED Attention &amp; Sparse KV / Index Sharing  (CUDA: REUSE #867 verbatim · ROCm: close BI [12] &amp; varlen [13])</text>
+<path class="line" d="M 800 500 V 512 H 326 V 524" marker-end="url(#arrow)" />
+<polyline class="line" points="800,512 800,524" marker-end="url(#arrow)" />
+<path class="line" d="M 800 512 H 1274 V 524" marker-end="url(#arrow)" />
+
+<rect class="soft" x="112" y="524" width="428" height="172" rx="12" />
+<rect class="pill-reuse" x="128" y="534" width="102" height="20" rx="10" />
+<text class="t-reuse" x="179" y="548" text-anchor="middle">REUSE #867</text>
+<text class="label" x="326" y="576" text-anchor="middle">Local Sliding Window (All 40 Layers)</text>
+<text class="body" x="326" y="604" text-anchor="middle">wq_a (1280) → wq_b (64×512) · no q-norm</text>
+<text class="body" x="326" y="628" text-anchor="middle">wkv → kv_norm · interleaved RoPE + YaRN ×16</text>
+<text class="small" x="326" y="654" text-anchor="middle">SWA-128 FP8 cache (D8 exact; layer-staged [08])</text>
+
+<rect class="delta" x="572" y="524" width="456" height="172" rx="12" />
+<rect class="pill-delta" x="588" y="534" width="134" height="20" rx="10" />
+<text class="t-delta" x="655" y="548" text-anchor="middle">1214 DELTA · [07]</text>
+<text class="label" x="800" y="576" text-anchor="middle">CSA2 Compressor &amp; Two-Level Indexer</text>
+<text class="body" x="800" y="604" text-anchor="middle">Full (2,8,14,20): ratio-2/1 compress + FP8 idx K</text>
+<text class="body" x="800" y="628" text-anchor="middle">L20: 2048×8 candidates → Full/Reindex top-512</text>
+<text class="small" x="800" y="654" text-anchor="middle">1214 Delta [07]: parallel-tool-call prefix-cache</text>
+<text class="small" x="800" y="674" text-anchor="middle">hit == miss across pair-carry &amp; chunk boundaries</text>
+
+<rect class="box" x="1060" y="524" width="428" height="172" rx="12" />
+<rect class="pill-opt" x="1076" y="534" width="110" height="20" rx="10" />
+<text class="t-opt" x="1131" y="548" text-anchor="middle">ROCm BI [12]</text>
+<text class="label" x="1274" y="576" text-anchor="middle">Sparse Attention + Grouped Output</text>
+<text class="body" x="1274" y="604" text-anchor="middle">FlashMLA (SM90 fp8_ds_mla D11) / Triton (ROCm)</text>
+<text class="body" x="1274" y="628" text-anchor="middle">SWA-128 + ≤512 compressed KV + attn_sink</text>
+<text class="small" x="1274" y="654" text-anchor="middle">inverse RoPE → grouped wo_a (8×1024) → wo_b</text>
+<text class="small" x="1274" y="674" text-anchor="middle">ROCm BI fix [12]: indexer scores, wo_a, compress</text>
+
+<path class="line" d="M 326 696 V 710 H 800 V 722" marker-end="url(#arrow)" />
+<polyline class="line" points="800,696 800,722" />
+<path class="line" d="M 1274 696 V 710 H 800" />
+
+<rect class="soft" x="240" y="722" width="1120" height="62" rx="12" />
+<text class="label" x="800" y="749" text-anchor="middle">mHC Post-Mix #1 + mHC Pre-Mix #2 (FFN RMSNorm)</text>
+<text class="body" x="800" y="772" text-anchor="middle">carries next_pre · KV-group cross-layer backward fan-in &amp; recompute</text>
+
+<polyline class="line" points="800,800 800,830" marker-end="url(#arrow)" />
+
+<!-- MoE FFN Section -->
+<rect class="section" x="80" y="830" width="1440" height="300" rx="14" />
+<text class="green" x="800" y="862" text-anchor="middle">MoE Feed-Forward Block  (CUDA: REUSE #867 verbatim · ROCm: REUSE #905 M3 Triton)</text>
+<path class="line" d="M 800 870 V 880 H 326 V 892" marker-end="url(#arrow)" />
+<polyline class="line" points="800,880 800,892" marker-end="url(#arrow)" />
+<path class="line" d="M 800 880 H 1274 V 892" marker-end="url(#arrow)" />
+
+<rect class="box" x="112" y="892" width="428" height="142" rx="12" />
+<rect class="pill-opt" x="128" y="902" width="96" height="20" rx="10" />
+<text class="t-opt" x="176" y="916" text-anchor="middle">+bias_vl [24]</text>
+<text class="label" x="326" y="944" text-anchor="middle">Router &amp; Route Plan</text>
+<text class="body" x="326" y="971" text-anchor="middle">FP32 gate logits · sqrt-softplus + noaux_tc</text>
+<text class="body" x="326" y="994" text-anchor="middle">384 experts → stable top-6 (tie: smaller id)</text>
+<text class="small" x="326" y="1017" text-anchor="middle">text bias vs image bias_vl (id=129264)</text>
+
+<rect class="soft" x="572" y="892" width="456" height="142" rx="12" />
+<rect class="pill-reuse" x="588" y="902" width="148" height="20" rx="10" />
+<text class="t-reuse" x="662" y="916" text-anchor="middle">REUSE #867 / #905</text>
+<text class="label" x="800" y="944" text-anchor="middle">Routed MXFP4 Experts (Frozen)</text>
+<text class="body" x="800" y="971" text-anchor="middle">MXFP8 act quant (group 32, UE8M0) + EP all-to-all</text>
+<text class="body" x="800" y="994" text-anchor="middle">MXFP8 × MXFP4 FC1/FC2 · clamp(10.0) SwiGLU</text>
+<text class="small" x="800" y="1017" text-anchor="middle">scale 1.5 · unmerged LoRA (CUDA) / dX only (ROCm)</text>
+
+<rect class="soft" x="1060" y="892" width="428" height="142" rx="12" />
+<rect class="pill-reuse" x="1076" y="902" width="148" height="20" rx="10" />
+<text class="t-reuse" x="1150" y="916" text-anchor="middle">REUSE #867 / #905</text>
+<text class="label" x="1274" y="944" text-anchor="middle">Shared Expert (MXFP8, Trainable)</text>
+<text class="body" x="1274" y="971" text-anchor="middle">1 shared expert (D12 BF16+act quant / Triton)</text>
+<text class="body" x="1274" y="994" text-anchor="middle">computed once · deterministic dW / LoRA</text>
+<text class="small" x="1274" y="1017" text-anchor="middle">no double-add across EP ranks</text>
+
+<path class="line" d="M 326 1034 V 1046 H 800 V 1054" marker-end="url(#arrow)" />
+<polyline class="line" points="800,1034 800,1054" />
+<path class="line" d="M 1274 1034 V 1046 H 800" />
+
+<rect class="soft" x="240" y="1054" width="1120" height="58" rx="12" />
+<text class="label" x="800" y="1089" text-anchor="middle">Deterministic Fixed-Order FP32 Combine (slot-ascending sum) + Shared Expert + mHC Post-Mix #2</text>
+
+<!-- Output Core -->
+<polyline class="line" points="800,1130 800,1160" marker-end="url(#arrow)" />
+<rect class="core" x="460" y="1160" width="680" height="82" rx="12" />
+<text class="core1" x="800" y="1194" text-anchor="middle">Output 4-stream residual + carried pre</text>
+<text class="core2" x="800" y="1222" text-anchor="middle">byte-identical across prefill, chunked prefill, prefix-cache hit, decode &amp; recompute</text>
+
+<!-- Footer -->
+<text class="small" x="80" y="1278" text-anchor="start">CUDA SM90 reuse (#867): all text ops verbatim; new/extend = tokenize_prompt [03], prefix-cache replay [07], layer-staged SWA [08], Triton ViT + bias_vl [24–25].</text>
+<text class="small" x="80" y="1302" text-anchor="start">ROCm (dsv4.1-rocm): reuse #911 (M0), #905 (M3), #910 (M4-p1), #912 (M5); close 6 hipBLASLt GEMM sites [12], varlen/paged LayerCaches [13], M4/M6 [14–16].</text>
+</svg>

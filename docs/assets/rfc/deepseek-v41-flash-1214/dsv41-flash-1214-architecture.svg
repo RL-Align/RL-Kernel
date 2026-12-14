@@ -1,0 +1,173 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1300" viewBox="0 0 1600 1300" role="img">
+<defs><style><![CDATA[
+.title{font:700 25px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.subtitle{font:14.5px Arial,Helvetica,sans-serif;fill:#52655c}
+.label{font:700 17px Arial,Helvetica,sans-serif;fill:#1f3b2f}
+.body{font:13.5px Arial,Helvetica,sans-serif;fill:#4a5f54}
+.small{font:12px Arial,Helvetica,sans-serif;fill:#50675d}
+.green{font:700 17px Arial,Helvetica,sans-serif;fill:#16754f}
+.core1{font:700 18.5px Arial,Helvetica,sans-serif;fill:#ffffff}
+.core2{font:13.5px Arial,Helvetica,sans-serif;fill:#e9f7ef}
+.box{fill:#ffffff;stroke:#6b8d7c;stroke-width:1.65}
+.dashbox{fill:#ffffff;stroke:#7ea08d;stroke-width:1.6;stroke-dasharray:7 5}
+.section{fill:#f7fbf8;stroke:#78a38b;stroke-width:1.7}
+.core{fill:#16754f;stroke:#16754f;stroke-width:1.7}
+.soft{fill:#eaf6ee;stroke:#5c9b77;stroke-width:1.6}
+.delta{fill:#fff8eb;stroke:#c27803;stroke-width:1.7}
+.opt{fill:#f3f8fc;stroke:#3b78a8;stroke-width:1.6;stroke-dasharray:7 5}
+.pill-reuse{fill:#e3f5eb;stroke:#5c9b77;stroke-width:1.1}
+.pill-delta{fill:#fef0d5;stroke:#c27803;stroke-width:1.1}
+.pill-opt{fill:#e3f0fa;stroke:#3b78a8;stroke-width:1.1}
+.t-reuse{font:700 11.5px Arial,Helvetica,sans-serif;fill:#16754f}
+.t-delta{font:700 11.5px Arial,Helvetica,sans-serif;fill:#8a5200}
+.t-opt{font:700 11.5px Arial,Helvetica,sans-serif;fill:#1f5580}
+.line{fill:none;stroke:#527663;stroke-width:1.75;stroke-linejoin:round}
+.dline{fill:none;stroke:#3b78a8;stroke-width:1.65;stroke-dasharray:6 5;stroke-linejoin:round}
+]]></style>
+<marker id="arrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#527663"/></marker>
+<marker id="dasharrow" markerWidth="8" markerHeight="8" refX="6.5" refY="4" orient="auto"><path d="M0,0 L0,8 L7.5,4 Z" fill="#3b78a8"/></marker>
+</defs>
+<rect fill="#ffffff" x="0" y="0" width="1600" height="1300" rx="0" />
+<text class="title" x="72" y="48" text-anchor="start">DeepSeek-V4.1-Flash-1214 — RL-Kernel train / rollout consistency &amp; reuse map</text>
+<text class="subtitle" x="72" y="80" text-anchor="start">40-layer CED MoE (552B) · CUDA SM90 reuses #867 verbatim · ROCm consolidates dsv4.1-rocm (#905/#910/#911/#912) · 1214 deltas highlighted</text>
+
+<!-- Semantic Legend -->
+<rect class="pill-reuse" x="1084" y="24" width="142" height="24" rx="12" />
+<text class="t-reuse" x="1155" y="40" text-anchor="middle">Reuse #867 / #905</text>
+<rect class="pill-delta" x="1236" y="24" width="136" height="24" rx="12" />
+<text class="t-delta" x="1304" y="40" text-anchor="middle">New 1214 Delta</text>
+<rect class="pill-opt" x="1382" y="24" width="146" height="24" rx="12" />
+<text class="t-opt" x="1455" y="40" text-anchor="middle">Phase B / ROCm Gap</text>
+
+
+<!-- Row 1: Inputs & 1017->1214 Parity -->
+<rect class="delta" x="72" y="122" width="456" height="106" rx="12" />
+<rect class="pill-delta" x="88" y="132" width="134" height="20" rx="10" />
+<text class="t-delta" x="155" y="146" text-anchor="middle">1214 DELTA · [03]</text>
+<text class="label" x="300" y="176" text-anchor="middle">Prompt + Parallel Tool Calls</text>
+<text class="body" x="300" y="198" text-anchor="middle">_Prompt / tokenize_prompt · literal user &amp; tool spans</text>
+<text class="small" x="300" y="217" text-anchor="middle">8 grounding tokens (assistant only) · explicit eos_id</text>
+
+<rect class="soft" x="564" y="132" width="472" height="86" rx="12" />
+<text class="label" x="800" y="162" text-anchor="middle">Identical to DeepSeek-V4.1-Flash-1017</text>
+<text class="body" x="800" y="185" text-anchor="middle">config.json · tokenizer.json · inference/model.py</text>
+<text class="small" x="800" y="205" text-anchor="middle">96,085 tensors · 0 shape/dtype diffs · HF SHA 8108c1f4</text>
+
+<rect class="opt" x="1072" y="122" width="456" height="106" rx="12" />
+<rect class="pill-delta" x="1088" y="132" width="166" height="20" rx="10" />
+<text class="t-delta" x="1171" y="146" text-anchor="middle">1214 SHARD MOVE · [02]</text>
+<text class="label" x="1300" y="176" text-anchor="middle">Multimodal Images (OSWorld / VL)</text>
+<text class="body" x="1300" y="198" text-anchor="middle">patch 14 · min_pixels 295,936 · max 1024 tok/img</text>
+<text class="small" x="1300" y="217" text-anchor="middle">vision.blocks.{0..31} moved: shard 00001 → 00003..00034</text>
+
+<!-- Row 2: Embedding & Frozen Vision -->
+<rect class="box" x="72" y="258" width="456" height="108" rx="12" />
+<rect class="pill-reuse" x="88" y="268" width="108" height="20" rx="10" />
+<text class="t-reuse" x="142" y="282" text-anchor="middle">REUSE #867</text>
+<text class="label" x="300" y="312" text-anchor="middle">Token Embedding + Engram Hash</text>
+<text class="body" x="300" y="335" text-anchor="middle">vocab 129,280 · hidden 5120 · BF16</text>
+<text class="small" x="300" y="354" text-anchor="middle">2/3/4-gram lookback · masked on image_token_id=129264</text>
+
+<rect class="opt" x="1072" y="258" width="456" height="108" rx="12" />
+<rect class="pill-opt" x="1088" y="268" width="234" height="20" rx="10" />
+<text class="t-opt" x="1205" y="282" text-anchor="middle">Phase B · Reuse #912 → CUDA · [24–25]</text>
+<text class="label" x="1300" y="312" text-anchor="middle">Frozen 32-Layer ViT + 3× Aligner (Triton)</text>
+<text class="body" x="1300" y="335" text-anchor="middle">hidden 1024 · 16 heads · 2D RoPE · BF16</text>
+<text class="small" x="1300" y="354" text-anchor="middle">independent train &amp; rollout compute · vision=False default</text>
+
+<polyline class="line" points="300,228 300,258" marker-end="url(#arrow)" />
+<polyline class="dline" points="1300,228 1300,258" marker-end="url(#dasharrow)" />
+
+<!-- Row 3: Logical Stream Core -->
+<rect class="core" x="430" y="398" width="740" height="78" rx="12" />
+<text class="core1" x="800" y="431" text-anchor="middle">Logical Token Stream + inputs_embeds Merge → 4 mHC Streams</text>
+<text class="core2" x="800" y="458" text-anchor="middle">same input_ids, token_types, masks, policy version · bit-equal inputs_embeds</text>
+
+<path class="line" d="M 300 366 V 437 H 430" marker-end="url(#arrow)" />
+<path class="dline" d="M 1300 366 V 437 H 1170" marker-end="url(#dasharrow)" />
+
+<!-- Row 4: 40-Layer CED Backbone -->
+<rect class="section" x="72" y="508" width="1456" height="506" rx="15" />
+<text class="green" x="800" y="540" text-anchor="middle">40-Layer DeepSeek-V4.1-Flash CED Backbone  (CUDA SM90: REUSE #867 verbatim [06] · ROCm: dsv4.1-rocm [11–15])</text>
+<text class="body" x="800" y="563" text-anchor="middle">single-pass 4-stream mHC (carried pre, eps=1e-20) · Engram at layers 1 &amp; 14 (host mmap) · 384-expert MXFP4 MoE</text>
+
+<polyline class="line" points="800,476 800,508" marker-end="url(#arrow)" />
+
+<!-- 4 Topology Cards -->
+<rect class="soft" x="104" y="582" width="324" height="174" rx="12" />
+<rect class="pill-reuse" x="118" y="592" width="102" height="20" rx="10" />
+<text class="t-reuse" x="169" y="606" text-anchor="middle">REUSE #867</text>
+<text class="label" x="266" y="636" text-anchor="middle">Layers 0–1 · SWA-Only</text>
+<text class="body" x="266" y="663" text-anchor="middle">ratio = 0 · sliding_window = 128</text>
+<text class="body" x="266" y="687" text-anchor="middle">Layer 1 hosts Engram #0</text>
+<text class="small" x="266" y="712" text-anchor="middle">no compressed KV / index cache</text>
+
+<rect class="soft" x="456" y="582" width="336" height="174" rx="12" />
+<rect class="pill-reuse" x="470" y="592" width="102" height="20" rx="10" />
+<text class="t-reuse" x="521" y="606" text-anchor="middle">REUSE #867</text>
+<text class="label" x="624" y="636" text-anchor="middle">Layers 2–19 · Encoder (r=2)</text>
+<text class="body" x="624" y="663" text-anchor="middle">Full: 2, 8, 14 · Reuse: 3–7, 9–13, 15–19</text>
+<text class="body" x="624" y="687" text-anchor="middle">Layer 14 hosts Engram #1</text>
+<text class="small" x="624" y="712" text-anchor="middle">ratio-2 CSA2 compressed KV</text>
+
+<rect class="soft" x="820" y="582" width="336" height="174" rx="12" />
+<rect class="pill-reuse" x="834" y="592" width="102" height="20" rx="10" />
+<text class="t-reuse" x="885" y="606" text-anchor="middle">REUSE #867</text>
+<text class="label" x="988" y="636" text-anchor="middle">Layer 20 · Decoder Bridge</text>
+<text class="body" x="988" y="663" text-anchor="middle">Full · ratio = 1 · global encoder KV</text>
+<text class="body" x="988" y="687" text-anchor="middle">L20 Candidate Source</text>
+<text class="small" x="988" y="712" text-anchor="middle">2048 × 8 candidate blocks</text>
+
+<rect class="soft" x="1184" y="582" width="312" height="174" rx="12" />
+<rect class="pill-reuse" x="1198" y="592" width="154" height="20" rx="10" />
+<text class="t-reuse" x="1275" y="606" text-anchor="middle">REUSE #867 / OPT [26]</text>
+<text class="label" x="1340" y="636" text-anchor="middle">Layers 21–39 · Decoder (r=1)</text>
+<text class="body" x="1340" y="663" text-anchor="middle">Reindex: 24, 28, 32, 36 (top-512)</text>
+<text class="body" x="1340" y="687" text-anchor="middle">Reuse: 21–23, 25–27, 29–31, 33–35</text>
+<text class="small" x="1340" y="712" text-anchor="middle">37–39: optional DSpark taps [26]</text>
+
+<polyline class="line" points="428,669 456,669" marker-end="url(#arrow)" />
+<polyline class="line" points="792,669 820,669" marker-end="url(#arrow)" />
+<polyline class="line" points="1156,669 1184,669" marker-end="url(#arrow)" />
+
+<!-- Mid-bottom cards: MoE & 1214 Delta / ROCm gaps -->
+<rect class="soft" x="104" y="784" width="688" height="110" rx="12" />
+<text class="label" x="448" y="817" text-anchor="middle">MoE FFN on Every Layer (Reuse CUDA #867 / ROCm #905)</text>
+<text class="body" x="448" y="844" text-anchor="middle">384 routed MXFP4 experts (top-6, sqrtsoftplus + noaux_tc) + 1 MXFP8 shared</text>
+<text class="small" x="448" y="868" text-anchor="middle">fixed-order FP32 combine · text bias vs image bias_vl (id=129264) · LoRA / EP</text>
+
+<rect class="delta" x="820" y="784" width="676" height="110" rx="12" />
+<text class="label" x="1158" y="817" text-anchor="middle">1214 Agentic Cache &amp; ROCm Gap Closeout</text>
+<text class="body" x="1158" y="844" text-anchor="middle">CUDA [07–08]: parallel-tool-call prefix-cache hit==miss + exact layer-staged SWA</text>
+<text class="small" x="1158" y="868" text-anchor="middle">ROCm [12–13]: close 6 hipBLASLt GEMM sites + varlen/paged LayerCaches (HIP graph)</text>
+
+<!-- Platform Lanes -->
+<rect class="box" x="104" y="914" width="688" height="76" rx="12" />
+<text class="label" x="448" y="945" text-anchor="middle">CUDA SM90 Lane (G1 · Items 06, 07, 09, 21)</text>
+<text class="body" x="448" y="971" text-anchor="middle">8×H200 EP8 + decode CUDA Graphs · verl + vLLM · 0 text-kernel rewrites</text>
+
+<rect class="opt" x="820" y="914" width="676" height="76" rx="12" />
+<text class="label" x="1158" y="945" text-anchor="middle">ROCm MI300X / MI355X Lane (G2 · Items 11–16, 22)</text>
+<text class="body" x="1158" y="971" text-anchor="middle">8×MI300X 4+4→40L + M6 2/4-node · HIP Graphs · rename → deepseek_v41_rocm</text>
+
+<!-- Row 5: Final Head & Optional DSpark -->
+<polyline class="line" points="800,1014 800,1046" marker-end="url(#arrow)" />
+<rect class="box" x="430" y="1046" width="740" height="78" rx="12" />
+<text class="label" x="800" y="1079" text-anchor="middle">Final mHC Collapse (carried pre) + RMSNorm + LM Head</text>
+<text class="body" x="800" y="1105" text-anchor="middle">no hc_head · vocab 129,280 · deterministic FP32 selected-token logprob</text>
+
+<rect class="opt" x="1208" y="1046" width="320" height="78" rx="12" />
+<text class="label" x="1368" y="1079" text-anchor="middle">DSpark 3-Block Drafter [P2 · 26]</text>
+<text class="body" x="1368" y="1105" text-anchor="middle">taps L37–39 · 1+5 verify · off by default</text>
+
+<!-- DSpark dashed tap routed cleanly along right gutter -->
+<path class="dline" d="M 1496 669 H 1554 V 1085 H 1528" marker-end="url(#dasharrow)" />
+
+<!-- Row 6: Strict Output Gate -->
+<polyline class="line" points="800,1124 800,1154" marker-end="url(#arrow)" />
+<rect class="core" x="430" y="1154" width="740" height="80" rx="12" />
+<text class="core1" x="800" y="1188" text-anchor="middle">Bitwise-Identical Raw FP32 Selected-Token Logprobs</text>
+<text class="core2" x="800" y="1214" text-anchor="middle">independent trainer recompute == rollout bits (mismatch = 0) · ≥3 updates → 100 GRPO steps</text>
+
+<text class="small" x="72" y="1272" text-anchor="start">Platform cells (CUDA SM90 / SM100 / ROCm MI300X &amp; MI355X) are qualified independently. Unsupported switches fail closed.</text>
+</svg>
