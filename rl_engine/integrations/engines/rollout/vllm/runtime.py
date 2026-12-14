@@ -1968,10 +1968,11 @@ def register_vllm_plugin() -> None:
         models = {
             "logprob": "RlkQwen4ForConditionalGeneration",
             "qsa_logprob": "StableQsaQwen4ForConditionalGeneration",
+            "gdn_qsa_logprob": "TrainingGdnQwen4ForConditionalGeneration",
         }
         if qwen4 not in models:
             raise NotImplementedError(
-                "Use 'logprob' or 'qsa_logprob'. Strict Qwen4 decoder kernels are not integrated."
+                f"Choose one of {tuple(models)}. Strict Qwen4 decoder kernels are not integrated."
             )
         from vllm import ModelRegistry
 

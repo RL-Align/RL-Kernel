@@ -44,6 +44,19 @@ class StableQsaQwen4ForConditionalGeneration(RlkQwen4ForConditionalGeneration):
         install_stable_qsa(self.language_model.model.layers, select)
 
 
+class TrainingGdnQwen4ForConditionalGeneration(StableQsaQwen4ForConditionalGeneration):
+    """Use the training operator for GDN, with stable QSA and sampled scores."""
+
+    def __init__(self, *, vllm_config, prefix="model"):
+        from .gdn import install_training_gdn, training_forward
+
+        if vllm_config.scheduler_config.max_num_seqs != 1:
+            raise NotImplementedError("training GDN requires max_num_seqs=1")
+        run = training_forward()
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        install_training_gdn(self.language_model.model.layers, run)
+
+
 class Qwen4Worker(Worker):
     """Use with worker_cls for scoped eager traces through collective_rpc."""
 

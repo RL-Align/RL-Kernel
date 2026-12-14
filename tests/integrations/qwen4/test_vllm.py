@@ -30,6 +30,13 @@ def test_lazy_registration_is_opt_in(monkeypatch):
         "Qwen4MoeForConditionalGeneration",
         "rl_engine.integrations.qwen4.vllm_model:StableQsaQwen4ForConditionalGeneration",
     )
+    registry.register_model.reset_mock()
+    monkeypatch.setenv("RL_KERNEL_QWEN4_ROLLOUT", "gdn_qsa_logprob")
+    register_vllm_plugin()
+    registry.register_model.assert_called_once_with(
+        "Qwen4MoeForConditionalGeneration",
+        "rl_engine.integrations.qwen4.vllm_model:TrainingGdnQwen4ForConditionalGeneration",
+    )
     monkeypatch.setenv("RL_KERNEL_QWEN4_ROLLOUT", "strict")
     with pytest.raises(NotImplementedError, match="decoder"):
         register_vllm_plugin()
@@ -148,3 +155,72 @@ def test_stable_qsa_writes_vllm_buffer_and_preserves_prepared_tensors():
     assert actual is output and tensors is prepared
     expected = stable_topk_per_row(scores, torch.zeros_like(visible), visible, 512)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
+def test_training_gdn_checkpoint_and_decode(monkeypatch):
+    pytest.importorskip("vllm")
+    pytest.importorskip("rl_engine.ops.linear_attn.qwen4_gdn_backward")
+    from rl_engine.contracts.operators.gdn import GDNContract
+    from rl_engine.integrations.qwen4 import gdn
+
+    run = gdn.training_forward()
+    contract = GDNContract(8, 16, 128, 128, scale=128**-0.5)
+    gen = torch.Generator(device="cuda").manual_seed(923)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    x, a, b = rand(7, 4096), rand(7, 16), rand(7, 16)
+    weight, al, bias = rand(4096, 1, 4), rand(16).float(), rand(16).float()
+    conv = rand(3, 4096, 3)
+    state = torch.ones(3, 16, 128, 128, device="cuda")
+    layer = SimpleNamespace(
+        prefix="gdn",
+        kv_cache=(conv, state),
+        conv1d=SimpleNamespace(weight=weight),
+        A_log=al,
+        dt_bias=bias,
+    )
+    slot = torch.tensor([2], device="cuda")
+    meta = SimpleNamespace(
+        num_spec_decodes=0,
+        num_prefills=1,
+        num_decodes=0,
+        num_actual_tokens=6,
+        prefill_state_indices=slot,
+        prefill_has_initial_state=slot == 0,
+        checkpoint=SimpleNamespace(offsets=[4], state_indices=slot - 1),
+    )
+    context = SimpleNamespace(attn_metadata={"gdn": meta})
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: context)
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: True)
+
+    def reference(n):
+        return run(
+            x[:n],
+            weight,
+            torch.zeros_like(conv[:1]).float(),
+            a[:n],
+            b[:n],
+            al,
+            bias,
+            torch.zeros_like(state[:1]),
+            slot.new_zeros(1),
+            torch.tensor([0, n]),
+            contract=contract,
+        )
+
+    out = x.new_empty(7, 16, 128)
+    gdn._core(layer, None, run, contract, x[:6], b[:6], a[:6], out[:6])
+    _, window, checkpoint = reference(4)
+    assert torch.equal(conv[1:2], window.bfloat16())
+    assert torch.equal(state[1:2], checkpoint)
+
+    meta.num_prefills, meta.num_decodes, meta.num_actual_tokens = 0, 1, 1
+    meta.checkpoint, meta.non_spec_state_indices_tensor = None, slot
+    gdn._core(layer, None, run, contract, x[6:], b[6:], a[6:], out[6:])
+    expected, window, final = reference(7)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(conv[2:], window.bfloat16())
+    assert torch.equal(state[2:].view(torch.int32), final.view(torch.int32))
