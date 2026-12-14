@@ -390,7 +390,13 @@ def _validate_manifest(raw: Mapping[str, Any]) -> None:
     index = raw.get("weight_index")
     if not isinstance(index, dict):
         raise CheckpointIdentityError("manifest weight_index must be an object")
-    if int(index.get("shard_count", -1)) != len(shards):
+    try:
+        shard_count = int(index.get("shard_count", -1))
+    except (TypeError, ValueError) as exc:
+        raise CheckpointIdentityError(
+            "manifest weight_index.shard_count must be an integer"
+        ) from exc
+    if shard_count != len(shards):
         raise CheckpointIdentityError("manifest weight_index.shard_count must equal 18")
 
     manifest = CheckpointManifest(raw=raw, path=Path("<memory>"))

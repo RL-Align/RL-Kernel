@@ -209,6 +209,16 @@ def test_manifest_rejects_missing_shard(tmp_path):
         manifest.verify(tmp_path, verify_shards="all")
 
 
+def test_manifest_rejects_non_integer_shard_count(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    raw = json.loads(json.dumps(manifest.raw))
+    raw["weight_index"]["shard_count"] = "not-an-int"
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(CheckpointIdentityError, match="shard_count must be an integer"):
+        CheckpointManifest.load(path)
+
+
 def test_manifest_rejects_non_integer_index_total_size(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path, index_total_size="not-an-int")
     with pytest.raises(CheckpointIdentityError, match="total_size is not an integer"):
