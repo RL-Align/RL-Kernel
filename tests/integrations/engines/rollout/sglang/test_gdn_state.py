@@ -123,7 +123,7 @@ def test_install_rejects_conflicting_consumers(native_hooks):
     assert processed_length._processed_length_consumer is on_length
 
 
-@pytest.mark.parametrize("failure", ["import", "register"])
+@pytest.mark.parametrize("failure", ["import", "append", "prepend"])
 def test_failed_install_preserves_existing_hooks_and_allows_retry(
     native_hooks, monkeypatch, failure
 ):
@@ -131,7 +131,8 @@ def test_failed_install_preserves_existing_hooks_and_allows_retry(
 
     on_state, on_length = [].append, [].append
     HookRegistry.register(gdn_state._LAYER_CACHE, on_state, "after")
-    previous = list(native_hooks[gdn_state._LAYER_CACHE])
+    native_hooks[processed_length._RESULT_HANDLER] = []
+    previous = {target: list(hooks) for target, hooks in native_hooks.items()}
     with monkeypatch.context() as patch:
         if failure == "import":
             patch.delattr(sys.modules["sglang.srt.managers.schedule_batch"], "FINISH_ABORT")
@@ -140,7 +141,10 @@ def test_failed_install_preserves_existing_hooks_and_allows_retry(
             register = HookRegistry.register
 
             def fail(target, hook, kind):
-                register(target, hook, kind)
+                if failure == "prepend":
+                    native_hooks[target].insert(0, (kind, hook))
+                else:
+                    register(target, hook, kind)
                 if target == processed_length._RESULT_HANDLER:
                     raise RuntimeError("registration failed")
 
@@ -149,7 +153,7 @@ def test_failed_install_preserves_existing_hooks_and_allows_retry(
         with pytest.raises(error):
             install_gdn_state_adapter(on_state=on_state, on_processed_length=on_length)
 
-    assert native_hooks == {gdn_state._LAYER_CACHE: previous}
+    assert native_hooks == previous
     assert gdn_state._state_consumer is processed_length._processed_length_consumer is None
     install_gdn_state_adapter(on_state=on_state, on_processed_length=on_length)
     assert len(native_hooks) == 4 and sum(map(len, native_hooks.values())) == 5

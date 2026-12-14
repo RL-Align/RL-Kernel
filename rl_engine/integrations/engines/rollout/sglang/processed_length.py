@@ -60,6 +60,8 @@ def _processed_length_hook() -> tuple[str, Callable, HookType]:
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
     from sglang.srt.plugins.hook_registry import HookType
 
+    warned: set[str] = set()
+
     def process_batch_result(
         native_result_handler: Callable,
         self: Scheduler,
@@ -89,8 +91,16 @@ def _processed_length_hook() -> tuple[str, Callable, HookType]:
         native_return = native_result_handler(self, batch, result)
 
         # Step 3. Deliver completion records.
-        if rows_before is not None:
-            _deliver_lengths(batch, rows_before, consumer, FINISH_ABORT)
+        if rows_before is None:
+            return native_return
+        reason = _deliver_lengths(batch, rows_before, consumer, FINISH_ABORT)
+        if reason and reason not in warned:
+            warned.add(reason)
+            _LOGGER.warning(
+                "Skipped SGLang GDN lengths (forward_iter=%s, %s). Logged once per reason.",
+                batch.forward_iter,
+                reason,
+            )
         return native_return
 
     return _RESULT_HANDLER, process_batch_result, HookType.AROUND
@@ -118,35 +128,32 @@ def _deliver_lengths(
     rows_before: list[_RowBeforeResult],
     consumer: Callable[[GDNProcessedLength], None],
     abort_reason: type[FINISH_ABORT],
-) -> None:
+) -> str | None:
+    """Deliver the whole batch or return the reason it was skipped."""
     forward_iter = batch.forward_iter
     if forward_iter is None:
-        return
+        return "missing forward_iter"
 
     seq_lens_cpu = batch.seq_lens_cpu
     req_pool_indices_cpu = batch.req_pool_indices_cpu
-    if (
-        seq_lens_cpu is None
-        or req_pool_indices_cpu is None
-        or seq_lens_cpu.device.type != "cpu"
-        or req_pool_indices_cpu.device.type != "cpu"
-        or seq_lens_cpu.ndim != 1
-        or seq_lens_cpu.shape != req_pool_indices_cpu.shape
-    ):
-        return
+    if seq_lens_cpu is None or req_pool_indices_cpu is None:
+        return "missing CPU metadata"
+    if seq_lens_cpu.device.type != "cpu" or req_pool_indices_cpu.device.type != "cpu":
+        return "non-CPU metadata"
+    if seq_lens_cpu.ndim != 1 or seq_lens_cpu.shape != req_pool_indices_cpu.shape:
+        return "invalid metadata shape"
 
     reqs = batch.reqs
     row_count = len(rows_before)
     if len(reqs) != row_count or row_count > seq_lens_cpu.shape[0]:
-        return
+        return "row count mismatch"
     for i, before in enumerate(rows_before):
         if reqs[i].rid != before.request_id:
-            return
+            return "request ID changed"
 
-    for batch_row, (seq_len, req_pool_idx) in enumerate(
-        zip(seq_lens_cpu.tolist(), req_pool_indices_cpu.tolist(), strict=True)
-    ):
-        if req_pool_idx <= 0 or batch_row >= row_count:
+    req_pool_indices = req_pool_indices_cpu.tolist()
+    for batch_row, seq_len in enumerate(seq_lens_cpu.tolist()):
+        if batch_row >= row_count or req_pool_indices[batch_row] <= 0:
             record = GDNProcessedLength(forward_iter, batch_row, None, None, "padding")
         else:
             before = rows_before[batch_row]
@@ -165,6 +172,7 @@ def _deliver_lengths(
                 batch_row,
                 type(exc).__name__,
             )
+    return None
 
 
 def _row_status(

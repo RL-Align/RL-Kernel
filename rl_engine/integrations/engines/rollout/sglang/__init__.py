@@ -47,16 +47,18 @@ def install_gdn_state_adapter(
 
     # SGLang v0.5.23 registers serially and has no unregister operation.
     pending = HookRegistry._hooks
-    sizes = {target: len(pending.get(target, ())) for target, _, _ in hooks}
+    previous = {
+        target: list(pending[target]) if target in pending else None for target, _, _ in hooks
+    }
     try:
         for target, hook, kind in hooks:
             HookRegistry.register(target, hook, kind)
     except Exception:
-        for target, size in sizes.items():
-            if size:
-                del pending[target][size:]
-            else:
+        for target, saved in previous.items():
+            if saved is None:
                 pending.pop(target, None)
+            else:
+                pending[target] = saved
         raise
 
     gdn_state._state_consumer = on_state

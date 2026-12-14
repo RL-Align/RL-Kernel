@@ -27,7 +27,7 @@ SGLang applies registered hooks once after loading the plugins. Install during
 registration, before model initialization. The adapter checks SGLang v0.5.23's
 active plugin context and raises `RuntimeError` on a first installation outside
 registration. The adapter resolves dependencies first. If registration fails,
-it removes its own pending hooks before propagating the error. SGLang logs
+it restores the previous hook lists for the affected targets. SGLang logs
 plugin registration errors and may continue startup.
 
 Pass the callbacks you need together. A state consumer installs only the
@@ -100,6 +100,11 @@ excludes mixed modes, speculative decoding, disaggregated execution, beam
 search, and CUDA Graph batches. It also skips prefill when MIS is enabled on the
 backend, even when a specific forward has no active MIS metadata and delivers
 State.
+
+If the completed batch lacks a forward iteration, has invalid CPU metadata,
+or no longer matches the original request rows, the adapter skips the whole
+batch. It logs the first occurrence of each reason with the forward iteration
+when available. Unsupported batches are skipped silently.
 
 Each callback's ordinary Python exception is logged by location and exception
 type. Later callbacks still run and native results are preserved. Callback

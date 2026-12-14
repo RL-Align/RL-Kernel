@@ -267,7 +267,7 @@ def test_unset_length_consumer_leaves_native_result_without_batch_metadata(proce
 @pytest.mark.parametrize(
     "variant", ["graph", "mixed", "speculative", "non_gdn", "mis", "disagg", "embedding", "beam"]
 )
-def test_only_ordinary_eager_gdn_is_reported(process, consumed, variant):
+def test_only_ordinary_eager_gdn_is_reported(process, consumed, variant, caplog):
     req = _Req("request")
     batch = _batch(
         [req],
@@ -296,10 +296,11 @@ def test_only_ordinary_eager_gdn_is_reported(process, consumed, variant):
     process(batch, native, scheduler=scheduler, graph=variant == "graph")
     assert req.output_ids == [5]
     assert consumed == []
+    assert not caplog.records
 
 
 @pytest.mark.parametrize("change", ["replace", "remove"])
-def test_changed_second_request_suppresses_the_whole_batch(process, consumed, change):
+def test_changed_second_request_suppresses_the_whole_batch(process, consumed, change, caplog):
     batch = _batch([_Req("first"), _Req("second")], [8, 11])
 
     def native(_scheduler, batch, _result):
@@ -312,6 +313,29 @@ def test_changed_second_request_suppresses_the_whole_batch(process, consumed, ch
     process(batch, native)
     assert batch.reqs[0].output_ids == [5]
     assert consumed == []
+    assert ("request ID changed" if change == "replace" else "row count mismatch") in caplog.text
+
+
+def test_rejected_lengths_warn_once_per_reason(process, consumed, caplog):
+    def native(_scheduler, batch, _result):
+        batch.reqs[0].output_ids.append(5)
+        return 42
+
+    for tick in (10, 11):
+        batch = _batch([_Req("a")], [8], tick=tick)
+        batch.req_pool_indices_cpu = None
+        assert process(batch, native) == 42
+
+    process(_batch([_Req("a")], [8], tick=12, request_rows=[1, 2]), native)
+    process(_batch([_Req("a")], [8], tick=None), native)
+    assert consumed == []
+    assert len(caplog.records) == 3
+    assert "forward_iter=10, missing CPU metadata" in caplog.messages[0]
+    assert "forward_iter=12, invalid metadata shape" in caplog.messages[1]
+    assert "missing forward_iter" in caplog.messages[2]
+
+    process(_batch([_Req("a")], [8], tick=13), native)
+    assert consumed == [(13, 0, "a", 8, "completed")]
 
 
 def test_decode_ignores_middle_chunk_changes(process, consumed):
@@ -328,7 +352,7 @@ def test_decode_ignores_middle_chunk_changes(process, consumed):
     assert consumed == [(1, 0, "decode", None, "discarded")]
 
 
-def test_gpu_metadata_is_never_read_by_the_adapter(process, consumed):
+def test_gpu_metadata_is_never_read_by_the_adapter(process, consumed, caplog):
     req = _Req("request")
     batch = _batch([req], [8])
 
@@ -343,3 +367,4 @@ def test_gpu_metadata_is_never_read_by_the_adapter(process, consumed):
     process(batch, native)
     assert req.output_ids == [5]
     assert consumed == []
+    assert "non-CPU metadata" in caplog.text
