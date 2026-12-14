@@ -3,7 +3,7 @@
 By RL-Kernel Team
 
 ## TL;DR
-**We achieved zero-mismatch RL training on the full 43-layer DeepSeek-V4-Flash.** Across 100 GRPO steps, every response token's log-prob from the training engine is bitwise identical to the one from the rollout engine. On the same setup, verl's reference DeepSeek-V4 LoRA recipe mismatches on 616k response tokens per step on average.
+**We achieved zero-mismatch RL training on the full 43-layer DeepSeek-V4-Flash.** Across 100 GRPO steps, every response token's log-prob from the training engine is bitwise identical to the one from the rollout engine. On the same hardware and workload, verl's reference DeepSeek-V4 LoRA recipe mismatches on 616k response tokens per step on average.
 
 <a id="fig-1"></a>![DeepSeek-V4, 8×H200, 100 steps](../assets/blog/dsv4-zero-mismatch/dsv4-verl-100steps.png)
 Figure 1: 100 GRPO steps on the full DeepSeek-V4-Flash. Left: training reward. Middle: AIME 2024 accuracy. Right: mean $|\log p_{\text{actor}} - \log p_{\text{rollout}}|$ per response token.
@@ -77,7 +77,7 @@ The full reduction order of every module is in the [design document](../architec
 
 ### Setup
 
-Both runs train the full DeepSeek-V4-Flash (43 layers) on 8 × H200 for 100 GRPO steps: DAPO-Math-17k with verl's DAPO math reward, 32 prompts × 16 responses per step, responses of up to 4,096 tokens, LoRA rank 16, and AIME 2024 evaluated with greedy decoding every 10 steps. They share the verl commit, data, reward, batch, optimizer and PPO settings. What differs is the stack underneath:
+Both runs train the full DeepSeek-V4-Flash (43 layers) on 8 × H200 for 100 GRPO steps: DAPO-Math-17k with verl's DAPO math reward, 32 prompts × 16 responses per step, responses of up to 4,096 tokens, LoRA rank 16, and AIME 2024 evaluated with greedy decoding every 10 steps. They share the verl commit, data, reward, batch, optimizer and PPO settings. The two runs use different LoRA target sets and rollout parallelism.
 
 | | RL-Kernel + verl | Baseline (verl #7483) |
 |---|---|---|
