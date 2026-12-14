@@ -589,6 +589,26 @@ def _validate_fingerprint(raw: Mapping[str, Any]) -> None:
     _require_equal(
         weights.get("shard_count"), EXPECTED_SHARD_COUNT, field="weight_schema.shard_count"
     )
+    _require_equal(
+        weights.get("text_linear_layers"),
+        text["layer_type_counts"]["linear_attention"],
+        field="weight_schema.text_linear_layers",
+    )
+    _require_equal(
+        weights.get("text_full_layers"),
+        text["layer_type_counts"]["full_attention"],
+        field="weight_schema.text_full_layers",
+    )
+    _require_equal(
+        weights.get("vision_blocks"),
+        vision["depth"],
+        field="weight_schema.vision_blocks",
+    )
+    _require_equal(
+        weights.get("mtp_layers"),
+        text["mtp_num_hidden_layers"],
+        field="weight_schema.mtp_layers",
+    )
     total_size = weights.get("total_size_bytes")
     if not isinstance(total_size, int) or isinstance(total_size, bool) or total_size <= 0:
         raise ArchFingerprintError("weight_schema.total_size_bytes must be a positive integer")

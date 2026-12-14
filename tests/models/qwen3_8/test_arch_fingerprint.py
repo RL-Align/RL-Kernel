@@ -67,7 +67,7 @@ def test_release_config_copy_is_byte_identical():
     )
 
 
-def test_packaged_artifacts_match_configs():
+def test_config_artifacts_are_symlink_aliases():
     package_dir = Path(qwen3_8_pkg.__file__).resolve().parent
     config_dir = Path(__file__).resolve().parents[3] / "configs/models/qwen3_8_27b"
     for name in (
@@ -76,7 +76,10 @@ def test_packaged_artifacts_match_configs():
         "release_config.json",
         "weight_keys.json",
     ):
-        assert (package_dir / name).read_bytes() == (config_dir / name).read_bytes()
+        path = config_dir / name
+        if not path.is_symlink():
+            pytest.skip("checkout materialized symlinks as plain files")
+        assert path.resolve() == (package_dir / name).resolve()
 
 
 def test_load_release_config_rejects_changed_bytes(tmp_path):
@@ -308,6 +311,15 @@ def test_fingerprint_rejects_forged_template_dtype(tmp_path):
 
     with pytest.raises(ArchFingerprintError, match="q_proj"):
         ArchFingerprint.load(_write_fingerprint(tmp_path, mutate))
+
+
+def test_fingerprint_rejects_forged_layer_counter(tmp_path):
+    path = _write_fingerprint(
+        tmp_path,
+        lambda raw: raw["weight_schema"].__setitem__("text_linear_layers", 47),
+    )
+    with pytest.raises(ArchFingerprintError, match="text_linear_layers"):
+        ArchFingerprint.load(path)
 
 
 def test_fingerprint_rejects_forged_semantics(tmp_path):

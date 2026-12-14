@@ -37,6 +37,7 @@ explicit opt-out that still checks every shard exists with the pinned size but
 skips streaming 55.6 GB of SHA-256. Set `RLK_QWEN38_REQUIRE_REAL=1` to make the
 real-checkpoint tests fail instead of skip when the checkpoint/index is absent.
 
-The same four JSON artifacts are shipped inside `rl_engine/models/qwen3_8/` so
-the default loader works from an installed wheel; a test asserts the packaged
-copies and this directory stay byte-identical.
+The four JSON entries in this directory are symlinks to the packaged copies
+under `rl_engine/models/qwen3_8/`, which are the single source. A checkout that
+materializes symlinks as text stubs still works: the loader validates the
+manifest JSON and falls back to the packaged copy.
