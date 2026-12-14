@@ -21,8 +21,8 @@ from rl_engine.models.qwen3_8.checkpoint_identity import (
     MODEL_ID,
     REVISION,
     CheckpointManifest,
-    _sha256_file,
     default_model_dir,
+    sha256_file,
 )
 
 SCHEMA = "qwen3_8_27b.arch_fingerprint.v1"
@@ -240,7 +240,7 @@ def load_release_config(path: str | Path | None = None) -> Mapping[str, Any]:
         raw = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ArchFingerprintError(f"cannot read release config: {config_path}") from exc
-    _require_equal(_sha256_file(config_path), EXPECTED_CONFIG_SHA256, field="config_sha256")
+    _require_equal(sha256_file(config_path), EXPECTED_CONFIG_SHA256, field="config_sha256")
     validate_release_config(raw)
     return raw
 
@@ -295,7 +295,7 @@ class ArchFingerprint:
 
         config_path = Path(path) if path is not None else default_release_config_path()
         config = load_release_config(config_path)
-        digest = _sha256_file(config_path)
+        digest = sha256_file(config_path)
         _require_equal(digest, self.config_sha256, field="config_sha256")
         self.verify_config(config)
 

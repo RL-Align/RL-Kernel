@@ -77,9 +77,12 @@ def test_config_artifacts_are_symlink_aliases():
         "weight_keys.json",
     ):
         path = config_dir / name
-        if not path.is_symlink():
-            pytest.skip("checkout materialized symlinks as plain files")
-        assert path.resolve() == (package_dir / name).resolve()
+        if path.is_symlink():
+            assert path.resolve() == (package_dir / name).resolve()
+        else:
+            # Checkouts without symlink support materialize the alias as a
+            # plain file; it must still match the packaged copy byte for byte.
+            assert path.read_bytes() == (package_dir / name).read_bytes()
 
 
 def test_load_release_config_rejects_changed_bytes(tmp_path):

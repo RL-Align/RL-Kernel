@@ -155,6 +155,7 @@ def test_manifest_verifies_synthetic_checkpoint(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     result = manifest.verify(tmp_path, verify_shards="all")
     assert result["ok"] is True
+    assert result["full_integrity"] is True
     assert result["files_verified"] == 11
     assert result["shards_present"] == 18
     assert result["shards_verified"] == 18
@@ -165,8 +166,16 @@ def test_manifest_none_checks_shard_presence_without_hashing(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     result = manifest.verify(tmp_path, verify_shards="none")
     assert result["ok"] is True
+    assert result["full_integrity"] is False
     assert result["shards_present"] == 18
     assert result["shards_verified"] == 0
+
+
+def test_manifest_skip_files_is_not_full_integrity(tmp_path):
+    manifest = _write_synthetic_checkpoint(tmp_path)
+    result = manifest.verify(tmp_path, verify_files=False)
+    assert result["ok"] is True
+    assert result["full_integrity"] is False
 
 
 def test_manifest_deduplicates_shard_selection(tmp_path):
@@ -174,6 +183,7 @@ def test_manifest_deduplicates_shard_selection(tmp_path):
     name = "model-00001-of-00018.safetensors"
     result = manifest.verify(tmp_path, verify_shards=f"{name},{name}")
     assert result["shards_verified"] == 1
+    assert result["full_integrity"] is False
 
 
 def test_manifest_none_still_detects_missing_shard(tmp_path):
@@ -203,10 +213,24 @@ def test_default_model_dir_skips_non_json_manifest(monkeypatch, tmp_path):
     assert identity.default_model_dir() == Path(identity.__file__).resolve().parent
 
 
+def test_default_model_dir_rejects_drifted_mirror(monkeypatch, tmp_path):
+    from rl_engine.models.qwen3_8 import checkpoint_identity as identity
+
+    package_dir = Path(identity.__file__).resolve().parent
+    for name in identity.PACKAGED_ARTIFACTS:
+        (tmp_path / name).write_bytes((package_dir / name).read_bytes())
+    drifted = tmp_path / "release_config.json"
+    drifted.write_bytes(drifted.read_bytes() + b"\n")
+    monkeypatch.setattr(identity, "_DEFAULT_MODEL_DIR", tmp_path)
+    with pytest.raises(CheckpointIdentityError, match="artifact mirror drift"):
+        identity.default_model_dir()
+
+
 def test_manifest_default_hashes_all_shards(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     result = manifest.verify(tmp_path)
     assert result["ok"] is True
+    assert result["full_integrity"] is True
     assert result["shards_present"] == 18
     assert result["shards_verified"] == 18
 
@@ -317,20 +341,25 @@ def test_manifest_rejects_non_nonexistent_shard_selection(tmp_path):
 
 def test_manifest_content_hash_is_order_independent(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
+    # Independent canonical payload built from the synthetic shard files
+    # without calling weight_snapshot_hash, so the literal catches encoding or
+    # field-set changes in the helper.
+    records = []
+    for index in range(1, 19):
+        name = f"model-{index:05d}-of-00018.safetensors"
+        payload = f"synthetic-shard-{index}\n".encode()
+        records.append((name, _sha(payload), len(payload)))
+    blob = "".join(f"{name}\t{digest}\t{size}\n" for name, digest, size in sorted(records))
+    expected = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    assert expected == "1305a0557e92f56e4dd54580c397df761786b89d1e094b968598bc9307b5d574"
+    assert (
+        weight_snapshot_hash([{"filename": n, "sha256": d, "size_bytes": s} for n, d, s in records])
+        == expected
+    )
     reordered = dict(manifest.raw)
     reordered.pop("weight_snapshot_content_hash", None)
     reordered["shards"] = list(reversed(manifest.raw["shards"]))
     reordered_manifest = CheckpointManifest(raw=reordered, path=manifest.path)
-    expected = weight_snapshot_hash(
-        [
-            {
-                "filename": shard.filename,
-                "sha256": shard.sha256,
-                "size_bytes": shard.size_bytes,
-            }
-            for shard in manifest.shards
-        ]
-    )
     assert reordered_manifest.weight_snapshot_content_hash == expected
     assert manifest.weight_snapshot_content_hash == expected
 

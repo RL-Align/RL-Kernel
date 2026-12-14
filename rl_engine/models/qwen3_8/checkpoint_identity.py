@@ -32,6 +32,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DEFAULT_MODEL_DIR = _REPO_ROOT / "configs" / "models" / "qwen3_8_27b"
 _HASH_CHUNK_BYTES = 8 * 1024 * 1024
 
+PACKAGED_ARTIFACTS = (
+    "checkpoint_manifest.json",
+    "arch_fingerprint.json",
+    "release_config.json",
+    "weight_keys.json",
+)
+
 REQUIRED_FILES = (
     "config.json",
     "generation_config.json",
@@ -50,7 +57,7 @@ class CheckpointIdentityError(RuntimeError):
     """Raised when the checkpoint or its manifest cannot be trusted."""
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
@@ -90,17 +97,37 @@ def _is_json_object_file(path: Path) -> bool:
         return False
 
 
+def _verify_artifact_mirror(repo_dir: Path, package_dir: Path) -> None:
+    for name in PACKAGED_ARTIFACTS:
+        repo_path = repo_dir / name
+        package_path = package_dir / name
+        if repo_path.is_symlink():
+            if repo_path.resolve() != package_path.resolve():
+                raise CheckpointIdentityError(
+                    f"artifact symlink drift: {repo_path} -> {repo_path.resolve()}"
+                )
+            continue
+        if not repo_path.is_file():
+            raise CheckpointIdentityError(f"artifact mirror missing: {repo_path}")
+        if repo_path.read_bytes() != package_path.read_bytes():
+            raise CheckpointIdentityError(
+                f"artifact mirror drift: {repo_path} differs from {package_path}"
+            )
+
+
 def default_model_dir() -> Path:
     override = os.environ.get(MODEL_DIR_ENV)
     if override:
         return Path(override)
+    package_dir = Path(__file__).resolve().parent
     repo_manifest = _DEFAULT_MODEL_DIR / MANIFEST_FILENAME
     if repo_manifest.is_file() and _is_json_object_file(repo_manifest):
+        _verify_artifact_mirror(_DEFAULT_MODEL_DIR, package_dir)
         return _DEFAULT_MODEL_DIR
     # Installed wheels carry the pinned artifacts inside the package. A checkout
     # without symlink support materializes the configs/ links as text files;
     # those fail the JSON check above and fall through here.
-    return Path(__file__).resolve().parent
+    return package_dir
 
 
 def default_manifest_path() -> Path:
@@ -130,7 +157,7 @@ class FileRecord:
         size = path.stat().st_size
         if size != self.size_bytes:
             raise CheckpointIdentityError(f"{self.path}: size {size} != pinned {self.size_bytes}")
-        digest = _sha256_file(path)
+        digest = sha256_file(path)
         if digest != self.sha256:
             raise CheckpointIdentityError(f"{self.path}: sha256 {digest} != pinned {self.sha256}")
 
@@ -160,7 +187,7 @@ class ShardRecord:
             raise CheckpointIdentityError(
                 f"{self.filename}: size {size} != pinned {self.size_bytes}"
             )
-        digest = _sha256_file(path)
+        digest = sha256_file(path)
         if digest != self.sha256:
             raise CheckpointIdentityError(
                 f"{self.filename}: sha256 {digest} != pinned {self.sha256}"
@@ -353,6 +380,7 @@ class CheckpointManifest:
 
         return {
             "ok": True,
+            "full_integrity": verify_files and len(selected) == len(self.shards),
             "model_id": self.model_id,
             "revision": self.revision,
             "files_verified": checked_files,

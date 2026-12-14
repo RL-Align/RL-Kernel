@@ -9,8 +9,9 @@
   "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
   "transformers_version": "5.8.0.dev0",
   "keyset_sha256": "9b7ff830c287587cc6e63580e11c1658da33dabccc9b704052beaf947d3e6cf0",
-  "index_keyset_verified": true,
-  "index_keyset_verified_source": "remote CLI; the local env-gated test also verifies it when RLK_QWEN38_CHECKPOINT_DIR is set",
+  "index_keyset_match": true,
+  "index_keyset_match_derivation": "keyset_sha256 computed over the 1,199 tensor names in model.safetensors.index.json equals the pinned keyset_sha256; produced by arch_fingerprint.verify_index() in the recorded remote CLI run",
+  "index_keyset_match_provenance": "recorded remote CLI run only; local test_real_index_matches_fingerprint was skipped in the recorded test run because RLK_QWEN38_CHECKPOINT_DIR was unset",
   "checked": {
     "num_hidden_layers": 64,
     "linear_attention_layers": 48,
@@ -62,6 +63,6 @@
     "The fingerprint records vision and MTP keys but both remain Phase B; Phase A does not load or execute them.",
     "The keyset hash binds the exact 1,199 tensor names in the real index from the full downloaded checkpoint; tensor shapes are pinned as templates for the WS1 rows.",
     "keyset_sha256() defines the canonical serialization (sorted names, newline-joined, trailing newline), and verify_index() checks it against the real index.",
-    "The remote host has no pytest module; the local per-file suite passed 36 tests and skipped test_real_index_matches_fingerprint without RLK_QWEN38_CHECKPOINT_DIR (37 passed with the real index). index_keyset_verified came from the remote CLI and the env-gated local test."
+    "The remote host has no pytest module; the local per-file suite passed 36 tests and skipped test_real_index_matches_fingerprint without RLK_QWEN38_CHECKPOINT_DIR (37 passed with the real index). index_keyset_match was produced only by the recorded remote CLI run; the local env-gated test was skipped in that run."
   ]
 }
