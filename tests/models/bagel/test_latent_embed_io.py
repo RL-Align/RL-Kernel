@@ -13,6 +13,7 @@ import torch
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.contracts.operators.bagel_latent_embed_io import FREQ_DIM, HIDDEN_SIZE, PATCH_DIM
 from rl_engine.ops.packing.bagel_latent_io import (
+    bagel_latent_backend_id,
     bagel_latent_embed_in,
     bagel_latent_embed_out,
     bagel_latent_pack,
@@ -37,6 +38,15 @@ from rl_engine.validation.operators.operator_specs import make_candidate, make_o
 
 BF16 = torch.bfloat16
 FP32 = torch.float32
+INPUT_GRADS = (
+    "packed_latent",
+    "vae2llm_weight",
+    "vae2llm_bias",
+    "fc1_weight",
+    "fc1_bias",
+    "fc2_weight",
+    "fc2_bias",
+)
 CUDA_BF16 = (
     torch.version.hip is None
     and torch.cuda.is_available()
@@ -105,6 +115,14 @@ def _input_args(grids, generator):
         "pos_embed_table": _sample(generator, (4096, HIDDEN_SIZE)),
         "grid_shapes": grids,
     }
+
+
+def _zero_input_args(side=1):
+    args = _input_args([(side, side)], torch.Generator(device="cuda").manual_seed(435))
+    for value in args.values():
+        if torch.is_tensor(value):
+            value.zero_()
+    return args
 
 
 @pytest.fixture
@@ -228,6 +246,29 @@ def test_position_ids_reject_invalid_grid(grid):
         build_bagel_position_ids([grid], 64)
 
 
+@pytest.mark.parametrize("grids", [[], [(0, 1)], [(1, -1)], [(True, 2)], [(1, 2.0)], [(1,)]])
+def test_embedding_rejects_invalid_grid_metadata(cpu_args, grids):
+    with pytest.raises(ValueError, match="grid"):
+        bagel_latent_embed_in(**(cpu_args | {"grid_shapes": grids}))
+
+
+def test_embedding_rejects_invalid_table_and_ids(cpu_args):
+    with pytest.raises(ValueError, match="columns"):
+        bagel_latent_embed_in(**(cpu_args | {"pos_embed_table": torch.empty(4096, 1)}))
+    with pytest.raises(TypeError, match="pos_embed_table"):
+        bagel_latent_embed_in(
+            **(cpu_args | {"pos_embed_table": cpu_args["pos_embed_table"].half()})
+        )
+    with pytest.raises(TypeError, match="int32 or torch.int64"):
+        bagel_latent_embed_in(**cpu_args, position_ids=torch.zeros(1024))
+    with pytest.raises(ValueError, match="1D"):
+        bagel_latent_embed_in(**cpu_args, position_ids=torch.zeros(32, 32, dtype=torch.int64))
+    with pytest.raises(ValueError, match="same device"):
+        bagel_latent_embed_in(
+            **cpu_args, position_ids=torch.empty(1024, dtype=torch.int64, device="meta")
+        )
+
+
 @pytest.mark.parametrize("name", ["packed_latent", "vae2llm_weight", "fc1_bias", "fc2_weight"])
 def test_embedding_rejects_invalid_matrix_shape(name, cpu_args):
     x = cpu_args[name]
@@ -288,6 +329,9 @@ def test_operator_registration():
     assert OpBackend.CUDA_BAGEL_LATENT_EMBED_IO.name == "CUDA_BAGEL_LATENT_EMBED_IO"
     assert case.inputs["packed_latent"].shape == (64, PATCH_DIM)
     assert case.inputs["timesteps"].dtype == FP32
+    assert case.grad_input_names == INPUT_GRADS
+    assert case.grad_output_mode == "token_mean"
+    assert case.gold_grad_dtype == torch.float64
     with pytest.raises(RuntimeError, match="No functional backend"):
         kernel_registry.get_op(args.op, "cpu")
 
@@ -336,10 +380,12 @@ def test_varlen_permutation_and_grad():
 
 
 def _compare_vjp(output, reference, strict_inputs, fp64_inputs, dy, ws1):
-    strict_grads = torch.autograd.grad(output, strict_inputs, grad_outputs=dy)
+    strict_grads = torch.autograd.grad(output, strict_inputs, grad_outputs=dy, retain_graph=True)
+    repeated = torch.autograd.grad(output, strict_inputs, grad_outputs=dy)
     fp64_grads = torch.autograd.grad(reference, fp64_inputs, grad_outputs=dy.double())
-    for actual, expected in zip(strict_grads, fp64_grads, strict=True):
+    for actual, repeat, expected in zip(strict_grads, repeated, fp64_grads, strict=True):
         assert actual.dtype == BF16
+        assert _bit_diffs(actual, repeat) == 0
         _check_accuracy(actual, expected, ws1, grad=True)
 
 
@@ -348,18 +394,9 @@ def _compare_vjp(output, reference, strict_inputs, fp64_inputs, dy, ws1):
 def test_input_and_output_fp64_accuracy_and_backward(side, ws1):
     generator = torch.Generator(device="cuda").manual_seed(435)
     args = _input_args([(side, side)], generator)
-    grad_names = (
-        "packed_latent",
-        "vae2llm_weight",
-        "vae2llm_bias",
-        "fc1_weight",
-        "fc1_bias",
-        "fc2_weight",
-        "fc2_bias",
-    )
-    strict_vars = [args[name].requires_grad_() for name in grad_names]
+    strict_vars = [args[name].requires_grad_() for name in INPUT_GRADS]
     fp64_vars = [x.detach().double().requires_grad_() for x in strict_vars]
-    ref_args = args | dict(zip(grad_names, fp64_vars, strict=True))
+    ref_args = args | dict(zip(INPUT_GRADS, fp64_vars, strict=True))
     args["pos_embed_table"].requires_grad_()
     actual = bagel_latent_embed_in(**args)
     expected = BagelLatentEmbedIOReference().forward(**ref_args)
@@ -400,31 +437,56 @@ def test_standalone_timestep_embedding_accuracy(ws1):
 
 @requires_cuda_bf16
 def test_strict_left_associated_sum():
-    generator = torch.Generator(device="cuda").manual_seed(435)
-    args = _input_args([(1, 1)], generator)
-    for name, x in args.items():
-        if name != "grid_shapes":
-            x.zero_()
+    args = _zero_input_args()
+    # Column 0 detects intermediate BF16 rounding. Column 1 detects reassociation.
     args["vae2llm_bias"][0] = 1
     args["fc2_bias"][0] = 2**-8
     args["pos_embed_table"][0, 0] = -1
+    args["vae2llm_bias"][1] = 2**24
+    args["fc2_bias"][1] = 1
+    args["pos_embed_table"][0, 1] = -(2**24)
     actual = bagel_latent_embed_in(**args)
     expected = torch.zeros_like(actual)
     expected[0, 0] = 0.00390625
     assert _bit_diffs(actual, expected) == 0
     native_sum = (args["vae2llm_bias"] + args["fc2_bias"]) + args["pos_embed_table"][0]
     assert native_sum[0].item() == 0.0
+    right = args["vae2llm_bias"].float() + (
+        args["fc2_bias"].float() + args["pos_embed_table"][0].float()
+    )
+    assert right[1].item() == 1.0
+
+
+@requires_cuda_bf16
+def test_gemm_rounds_to_bf16_before_bias():
+    # The exact dot product is halfway between adjacent BF16 values at 1.
+    # Rounding first gives 1 - 1 = 0. A fused bias would leave 2**-8.
+    args = _zero_input_args()
+    args["packed_latent"][0, :2] = 1
+    args["vae2llm_weight"][0, 0] = 1
+    args["vae2llm_weight"][0, 1] = 2**-8
+    args["vae2llm_bias"][0] = -1
+    actual = bagel_latent_embed_in(**args)
+    assert _bit_diffs(actual, torch.zeros_like(actual)) == 0
+
+
+@requires_cuda_bf16
+def test_fp32_positions_keep_precision_through_sum():
+    args = _zero_input_args()
+    args["pos_embed_table"] = args["pos_embed_table"].float()
+    args["pos_embed_table"][0, 0] = 1 + 2**-8
+    args["vae2llm_bias"][0] = -1
+    actual = bagel_latent_embed_in(**args)
+    expected = torch.zeros_like(actual)
+    expected[0, 0] = 2**-8
+    assert _bit_diffs(actual, expected) == 0
 
 
 @requires_cuda_bf16
 def test_cancellation_separates_gemm_profiles():
     from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import bagel_latent_backend
 
-    generator = torch.Generator(device="cuda").manual_seed(435)
-    args = _input_args([(1, 1)], generator)
-    for name, x in args.items():
-        if name != "grid_shapes":
-            x.zero_()
+    args = _zero_input_args()
     args["packed_latent"].fill_(1)
     args["vae2llm_weight"][:, 0] = 256
     args["vae2llm_weight"][:, 1] = 1
@@ -438,16 +500,47 @@ def test_cancellation_separates_gemm_profiles():
 
 
 @requires_cuda_bf16
-def test_output_head_structured_vjp_and_bias_left_fold():
+@pytest.mark.parametrize("side", [32, 64])
+def test_input_structured_vjp(side):
+    # A token-mean random VJP can fit entirely below the WS1 absolute tolerance.
+    # Use a single active cotangent and check every gradient element exactly.
+    args = _zero_input_args(side)
+    args["packed_latent"][-1, 0] = 2
+    args["vae2llm_weight"][0, 0] = 3
+    args["fc1_weight"][0, 0] = 1
+    args["fc1_bias"][0] = -1  # cos(0) - 1 = 0, SiLU'(0) = 1/2
+    args["fc1_bias"][1] = 1
+    args["fc2_weight"][0, 0] = 4
+    inputs = [args[name].requires_grad_() for name in INPUT_GRADS]
+    y = bagel_latent_embed_in(**args)
+    dy = torch.zeros_like(y)
+    dy[-1, 0] = 1
+    grads = torch.autograd.grad(y, inputs, dy)
+
+    expected = {name: torch.zeros_like(args[name]) for name in INPUT_GRADS}
+    expected["packed_latent"][-1, 0] = 3
+    expected["vae2llm_weight"][0, 0] = 2
+    expected["vae2llm_bias"][0] = 1
+    expected["fc1_weight"][0, : FREQ_DIM // 2] = 2
+    expected["fc1_bias"][0] = 2
+    expected["fc2_weight"][0, 1] = 0.73046875  # BF16 round(SiLU(1))
+    expected["fc2_bias"][0] = 1
+    for name, actual in zip(INPUT_GRADS, grads, strict=True):
+        assert _bit_diffs(actual, expected[name]) == 0, name
+
+
+@requires_cuda_bf16
+@pytest.mark.parametrize("rows", [4, 1024, 4096])
+def test_output_head_structured_vjp_and_bias_left_fold(rows):
     def zeros(*shape):
         return torch.zeros(shape, dtype=BF16, device="cuda")
 
-    x, w, b = zeros(4, HIDDEN_SIZE), zeros(PATCH_DIM, HIDDEN_SIZE), zeros(PATCH_DIM)
-    x[3, 0], w[0, 0] = 2, 3
+    x, w, b = zeros(rows, HIDDEN_SIZE), zeros(PATCH_DIM, HIDDEN_SIZE), zeros(PATCH_DIM)
+    x[-1, 0], w[0, 0] = 2, 3
     for tensor in (x, w, b):
         tensor.requires_grad_()
-    dy = zeros(4, PATCH_DIM)
-    dy[:, 0] = torch.tensor([2**24, 1, -(2**24), 1], dtype=BF16, device="cuda")
+    dy = zeros(rows, PATCH_DIM)
+    dy[-4:, 0] = torch.tensor([2**24, 1, -(2**24), 1], dtype=BF16, device="cuda")
     actual = bagel_latent_embed_out(x, w, b)
     dx, dw, db = torch.autograd.grad(actual, (x, w, b), dy)
     expected_dx, expected_dw, expected_db = zeros(*x.shape), zeros(*w.shape), zeros(*b.shape)
@@ -465,12 +558,10 @@ def test_batch_cfg_and_varlen_invariance():
     common = {
         k: v for k, v in args.items() if k not in ("packed_latent", "timesteps", "grid_shapes")
     }
-    pos_table = args["pos_embed_table"]
     out_w = _sample(generator, (PATCH_DIM, HIDDEN_SIZE), HIDDEN_SIZE)
     out_b = _sample(generator, (PATCH_DIM,), HIDDEN_SIZE)
-    images = [
-        _sample(generator, (16, 2 * h, 2 * w)) for h, w in ((32, 32), (32, 32), (32, 32), (19, 23))
-    ]
+    shapes = [(32, 32), (32, 32), (32, 32), (19, 23)]
+    images = [_sample(generator, (16, 2 * h, 2 * w)) for h, w in shapes]
     times = [args["timesteps"]] * 3 + [torch.linspace(0, 1, 19 * 23, device="cuda", dtype=FP32)]
     # Hold the cotangent fixed as the batch changes. Its loss denominator
     # belongs to the caller and includes the same 1024 selected tokens.
@@ -478,40 +569,45 @@ def test_batch_cfg_and_varlen_invariance():
     g_out = _upstream(generator, _sample(generator, (1024, PATCH_DIM)))
     hidden = [_sample(generator, (t.numel(), HIDDEN_SIZE)) for t in times]
 
-    def run(packed, decoder_rows, steps, grids, external_ids=None):
+    def run(order, *, uniform=False, id_dtype=None, padded=False):
+        grids = [shapes[i] for i in order]
+        batch = [images[i] for i in order]
+        if padded:
+            # The caller strips spatial padding before packing. Retain the padded strides.
+            batch = [torch.nn.functional.pad(x, (1, 3), value=math.nan)[..., 1:-3] for x in batch]
+        if uniform:
+            packed = bagel_latent_pack(torch.stack(batch)).flatten(0, 1)
+        else:
+            packed = bagel_latent_pack_varlen(batch)
+        steps = torch.cat([times[i] for i in order])
+        decoder_rows = torch.cat([hidden[i] for i in order]).requires_grad_()
+        external_ids = None
+        if id_dtype is not None:
+            external_ids = build_bagel_position_ids(grids, 64, device="cuda").to(id_dtype)
+        start = sum(times[i].numel() for i in order[: order.index(0)])
+        target = slice(start, start + times[0].numel())
         packed.requires_grad_()
-        decoder_rows.requires_grad_()
         embedded = bagel_latent_embed_in(
             packed, steps, **common, grid_shapes=grids, position_ids=external_ids
-        )
-        projected = bagel_latent_embed_out(decoder_rows, out_w, out_b)
+        )[target]
+        projected = bagel_latent_embed_out(decoder_rows, out_w, out_b)[target]
         d_packed, d_hidden = torch.autograd.grad(
-            (embedded[:1024], projected[:1024]), (packed, decoder_rows), (g_in, g_out)
+            (embedded, projected), (packed, decoder_rows), (g_in, g_out)
         )
-        return embedded[:1024], projected[:1024], d_packed[:1024], d_hidden[:1024]
+        return embedded, projected, d_packed[target], d_hidden[target]
 
-    one = run(bagel_latent_pack(images[0][None])[0], hidden[0], times[0], [(32, 32)])
-    cfg_grids = [(32, 32)] * 3
-    cfg = run(
-        bagel_latent_pack(torch.stack(images[:3])).reshape(-1, 64),
-        torch.cat(hidden[:3]),
-        torch.cat(times[:3]),
-        cfg_grids,
-        build_bagel_position_ids(cfg_grids, 64, device="cuda").to(torch.int32),
-    )
-    mixed_grids = [(32, 32), (19, 23), (32, 32)]
-    mixed = run(
-        bagel_latent_pack_varlen([images[i] for i in (0, 3, 1)]),
-        torch.cat([hidden[i] for i in (0, 3, 1)]),
-        torch.cat([times[i] for i in (0, 3, 1)]),
-        mixed_grids,
-    )
-    for label, expected, cfg_value, mixed_value in zip(
-        ("embed in", "embed out", "dPacked", "dHidden"), one, cfg, mixed, strict=True
+    one = run([0], uniform=True)
+    labels = ("embed in", "embed out", "dPacked", "dHidden")
+    for order, options in (
+        ([0, 1, 2], dict(uniform=True, id_dtype=torch.int32)),
+        ([2, 0, 1], dict(uniform=True)),
+        ([1, 2, 0], dict(uniform=True)),
+        ([0, 3, 1], {}),
+        ([3, 0, 1], dict(padded=True, id_dtype=torch.int64)),
+        ([1, 3, 0], {}),
     ):
-        assert _bit_diffs(cfg_value, expected) == 0, label
-        assert _bit_diffs(mixed_value, expected) == 0, label
-    assert pos_table.shape == (4096, 3584)
+        for label, expected, actual in zip(labels, one, run(order, **options), strict=True):
+            assert _bit_diffs(actual, expected) == 0, (order, label)
     unpacked = bagel_latent_embed_out(hidden[0], out_w, out_b, grid_shape=(32, 32))
     assert _bit_diffs(unpacked, unpack_reference(one[1][None], 32, 32)) == 0
 
@@ -615,13 +711,59 @@ def test_linear_with_bias_scopes_device_for_backend_and_gemm(monkeypatch):
 @pytest.mark.parametrize("requested", ["sm90", "cublaslt_nosplitk"])
 def test_non_sm90_rejects_hopper_backends(monkeypatch, requested):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (8, 0))
-    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "auto")
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", requested)
     x = torch.zeros(1, HIDDEN_SIZE, dtype=BF16, device="cuda")
     w = torch.zeros(PATCH_DIM, HIDDEN_SIZE, dtype=BF16, device="cuda")
     b = torch.zeros(PATCH_DIM, dtype=BF16, device="cuda")
     with pytest.raises(RuntimeError, match="requires SM90"):
         bagel_latent_embed_out(x, w, b)
+
+
+@pytest.mark.parametrize(
+    "shared,bagel",
+    [
+        ("sm90", "triton"),
+        ("cublaslt_nosplitk", "triton"),
+        ("cuda", "cublaslt"),
+        ("cublaslt", "sm90"),
+    ],
+)
+def test_conflicting_backend_pins_fail_closed(monkeypatch, shared, bagel):
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", shared)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", bagel)
+    with pytest.raises(RuntimeError, match="conflicts with RL_KERNEL_DET_GEMM_BACKEND"):
+        bagel_latent_backend_id()
+
+
+@requires_hopper
+@pytest.mark.parametrize(
+    "shared,bagel,expected",
+    [
+        ("sm90", "auto", "rlkernel.det_gemm.sm90.v1"),
+        ("cuda", "sm90", "rlkernel.det_gemm.sm90.v1"),
+        ("cublaslt_nosplitk", "cublaslt", "rlkernel.det_gemm.cublaslt_nosplitk.v1"),
+        ("auto", "triton", "rlkernel.det_gemm.triton_nosplitk_cuda.v1"),
+    ],
+)
+def test_backend_id_matches_pins(monkeypatch, shared, bagel, expected):
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", shared)
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", bagel)
+    assert bagel_latent_backend_id(torch.device("cuda")) == expected
+
+
+@requires_hopper
+def test_backend_change_between_passes_fails_closed(monkeypatch):
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "sm90")
+    monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
+    x = torch.zeros(1, HIDDEN_SIZE, dtype=BF16, device="cuda", requires_grad=True)
+    w = torch.zeros(PATCH_DIM, HIDDEN_SIZE, dtype=BF16, device="cuda")
+    b = torch.zeros(PATCH_DIM, dtype=BF16, device="cuda")
+    y = bagel_latent_embed_out(x, w, b)
+    monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "auto")
+    monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
+    with pytest.raises(RuntimeError, match="backend changed between passes"):
+        y.sum().backward()
 
 
 @requires_cuda_bf16
@@ -641,18 +783,9 @@ def test_explicit_triton_backend_and_shared_env_isolation(monkeypatch, ws1):
 
     generator = torch.Generator(device="cuda").manual_seed(435)
     args = _input_args([(8, 8)], generator)
-    grad_names = (
-        "packed_latent",
-        "vae2llm_weight",
-        "vae2llm_bias",
-        "fc1_weight",
-        "fc1_bias",
-        "fc2_weight",
-        "fc2_bias",
-    )
-    strict_vars = [args[name].requires_grad_() for name in grad_names]
+    strict_vars = [args[name].requires_grad_() for name in INPUT_GRADS]
     fp64_vars = [x.detach().double().requires_grad_() for x in strict_vars]
-    ref_args = args | dict(zip(grad_names, fp64_vars, strict=True))
+    ref_args = args | dict(zip(INPUT_GRADS, fp64_vars, strict=True))
     actual = bagel_latent_embed_in(**args)
     expected = BagelLatentEmbedIOReference().forward(**ref_args)
     _check_accuracy(actual, expected, ws1)
@@ -685,6 +818,7 @@ def test_sm90_candidate_rejects_non_sm90_and_triton(monkeypatch):
     with pytest.raises(RuntimeError, match="requires an NVIDIA Hopper"):
         candidate.fn(**inputs)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: (9, 0))
+    monkeypatch.delenv("RL_KERNEL_DET_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_BAGEL_GEMM_BACKEND", "triton")
     with pytest.raises(RuntimeError, match="refuses the Triton backend"):
         candidate.fn(**inputs)

@@ -12,8 +12,8 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
-from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import bagel_latent_backend_id
 from rl_engine.ops.packing.bagel_latent_io import (
+    bagel_latent_backend_id,
     bagel_latent_embed_in,
     bagel_latent_embed_out,
     bagel_latent_pack,
@@ -110,6 +110,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=20)
+    parser.add_argument("--expected-backend-id", help="Require this resolved BAGEL GEMM profile")
     args = parser.parse_args()
     if args.warmup < 1 or args.iterations < 1:
         parser.error("--warmup and --iterations must be positive")
@@ -120,9 +121,12 @@ def main() -> None:
     ):
         parser.error("this benchmark requires an NVIDIA CUDA SM80+ GPU")
 
+    backend_id = bagel_latent_backend_id()
+    if args.expected_backend_id is not None and backend_id != args.expected_backend_id:
+        parser.error(f"expected backend {args.expected_backend_id!r}, resolved {backend_id!r}")
     print(
         f"GPU={torch.cuda.get_device_name()} capability={torch.cuda.get_device_capability()} "
-        f"torch={torch.__version__} backend={bagel_latent_backend_id()} "
+        f"torch={torch.__version__} backend={backend_id} "
         f"warmup={args.warmup} iterations={args.iterations}",
         flush=True,
     )

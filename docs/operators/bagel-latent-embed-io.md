@@ -36,13 +36,16 @@ timestep and position embeddings.
 - **Positions** come from a frozen `[4096, 3584]` checkpoint table. The
   operator derives the stride of 64 from the square row count.
   `grid_shapes=[(h, w), …]` describes the packed image order and resets
-  position IDs at each image. If supplied, `position_ids` must match the
+  position IDs at each image. Each side is a positive integer within the
+  table. Strip padding before packing so that `sum(h*w for h, w in grid_shapes) == T`.
+  If supplied, `position_ids` must match the
   derived IDs. A stale `max_latent_size=32` or stride-32 IDs raise
   `ValueError`. The standalone `bagel_latent_pos_embed` checks bounds.
   Callers of that helper own the stride.
 - **Summation** is `((proj.float() + time.float()) + pos.float()).to(torch.bfloat16)`.
   The BF16 triple `[1.0, 2^-8, -1.0]` yields `0.00390625` with this rule
-  and `0.0` with native sequential BF16 addition.
+  and `0.0` with native sequential BF16 addition. For `[2^24, 1, -2^24]`,
+  FP32 left association gives 0 and right association gives 1.
 
 `bagel_latent_embed_out` consumes decoder rows `[T, 3584]` and returns
 packed velocity rows `[T, 64]`. Pass `grid_shape=(h, w)` to unpack a batch
@@ -78,20 +81,26 @@ velocity = bagel_latent_embed_out(
 
 ## Determinism and validation
 
-Pin the backend to the same profile in rollout and training, and use the strict
-bridge in both. On Hopper, `RL_KERNEL_DET_GEMM_BACKEND=sm90` rounds across its
-BF16 tile merge tree, and `cublaslt_nosplitk` uses FP32 full-K accumulation
-with `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` at process
-startup. For SM80+ CUDA GPUs (including A100), set
-`RL_KERNEL_BAGEL_GEMM_BACKEND=triton` (`rlkernel.det_gemm.triton_nosplitk_cuda.v1`)
-to select the pinned 64x64x32 no-split-K FP32-accumulating Triton GEMM,
-`libdevice.exp`-backed Triton SiLU, and Triton FP32 left-fold bias gradient
-without conflicting with the shared `det_gemm` resolver; it is selected
-automatically on non-SM90 SM80+ GPUs when both variables are unset (`auto`),
-while explicitly requesting `sm90`/`cublaslt_nosplitk` on non-SM90 GPUs or
-setting `RL_KERNEL_DET_GEMM_BACKEND=triton` fails closed. The bridge disables
-reduced-precision reduction and Split-K after the base GEMM initializes and
-before the first GEMM runs.
+Use the strict bridge in both rollout and training. Record the result of
+`bagel_latent_backend_id(x.device)` from `rl_engine.ops.packing.bagel_latent_io`
+in each run and require identical IDs before comparing outputs.
+
+| Shared `RL_KERNEL_DET_GEMM_BACKEND` | `RL_KERNEL_BAGEL_GEMM_BACKEND` | Resolved ID |
+| --- | --- | --- |
+| `sm90` | unset | `rlkernel.det_gemm.sm90.v1` |
+| `cublaslt_nosplitk` | unset | `rlkernel.det_gemm.cublaslt_nosplitk.v1` |
+| unset or `auto` | `triton` | `rlkernel.det_gemm.triton_nosplitk_cuda.v1` |
+
+Conflicting explicit pins raise `RuntimeError` before GEMM. The BAGEL setting
+`auto` honors an explicit shared pin. With both variables unset or `auto`,
+Hopper uses the shared resolver and other SM80+ devices select Triton.
+The shared variable rejects `triton`. Both Hopper profiles require SM90.
+
+SM90 rounds the tile merges to BF16. cuBLASLt accumulates the full K in FP32
+and requires `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1`
+at process startup. The bridge disables reduced-precision reduction and
+Split-K after the base GEMM initializes and before the first cuBLASLt GEMM.
+Triton uses fixed 64x64x32 tiles with FP32 accumulation and no Split-K.
 
 Every linear layer adds its bias in FP32 after GEMM writes its BF16 result,
 then casts back to BF16. Backward uses deterministic GEMMs for activation
@@ -100,8 +109,12 @@ row-order left fold for bias gradients. The position table remains frozen.
 
 Acceptance uses the repository's [WS1 precision profile](../contracts/ws1-numerical-precision-standard.md).
 The FP64 comparison uses fan-in-scaled weights and a token-mean loss cotangent.
-Forward and input-gradient invariance use integer bit views across singleton,
-3-CFG and mixed-grid packing within each pinned backend. ROCm is open.
+At 1024 and 4096 tokens, separate tests use analytically known gradients
+and compare their BF16 bit patterns. This detects missing gradients that
+fit under the absolute tolerance. Repeated backward passes also check
+parameter gradients bitwise. For batch invariance, move the target request
+and its fixed cotangent together. Compare its outputs and input gradients
+at the start, middle and end of uniform and mixed batches. ROCm is open.
 
 ### Shapes and dispatch
 
@@ -129,9 +142,16 @@ The `ws1-c1-v2` profile uses `(atol, rtol) = (1e-5, 1e-5)` for FP32 timestep
 features, `(0.05, 0.02)` for BF16 embedding and projection outputs, and
 `(0.10, 0.02)` for BF16 gradients. Permutations preserve every input bit.
 
+For a pinned SM90 run from the repository root, use the following commands.
+
 ```bash
+unset RL_KERNEL_BAGEL_GEMM_BACKEND
+export RL_KERNEL_DET_GEMM_BACKEND=sm90
 python -m pytest -v tests/models/bagel/test_latent_embed_io.py
-python benchmarks/operators/embedding/benchmark_bagel_latent_embed_io.py
+python tools/validation/operators/check_operator.py --op bagel_latent_embed_io \
+    --candidate cuda --device cuda --dtype bf16 --batch 1 --seq 16 --check-grad
+PYTHONPATH="$PWD" python benchmarks/operators/embedding/benchmark_bagel_latent_embed_io.py \
+    --expected-backend-id rlkernel.det_gemm.sm90.v1
 ```
 
 The benchmark measures the strict bridge and a native PyTorch einsum and

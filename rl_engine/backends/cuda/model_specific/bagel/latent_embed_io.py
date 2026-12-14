@@ -233,32 +233,38 @@ def _triton_silu_bwd(dy: Tensor, x: Tensor) -> Tensor:
 def bagel_latent_backend(device: torch.device | None = None) -> str:
     """Resolve the active strict GEMM backend for CUDA SM80+ without silent fallback."""
     aliases = {"cuda": "sm90", "cublaslt": "cublaslt_nosplitk"}
-    bagel_raw = os.getenv(_BAGEL_BACKEND_ENV, "").strip().lower()
-    if bagel_raw:
-        requested = aliases.get(bagel_raw, bagel_raw)
-        if requested not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
-            raise RuntimeError(
-                f"{_BAGEL_BACKEND_ENV} must be 'auto', 'sm90', "
-                f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {requested!r}"
-            )
-    else:
-        shared_raw = os.getenv(_SHARED_BACKEND_ENV, "auto").strip().lower()
-        requested = aliases.get(shared_raw, shared_raw)
-        if requested not in {"auto", "sm90", "cublaslt_nosplitk"}:
-            raise RuntimeError(
-                f"{_SHARED_BACKEND_ENV} must be 'auto', 'sm90', or 'cublaslt_nosplitk', "
-                f"got {requested!r}; set {_BAGEL_BACKEND_ENV}=triton to select the "
-                "BAGEL SM80+ Triton backend without conflicting with shared det_gemm"
-            )
+    shared_raw = os.getenv(_SHARED_BACKEND_ENV, "auto").strip().lower()
+    bagel_raw = os.getenv(_BAGEL_BACKEND_ENV, "").strip().lower() or "auto"
+    shared = aliases.get(shared_raw, shared_raw)
+    bagel = aliases.get(bagel_raw, bagel_raw)
+    if shared not in {"auto", "sm90", "cublaslt_nosplitk"}:
+        raise RuntimeError(
+            f"{_SHARED_BACKEND_ENV} must be 'auto', 'sm90', or 'cublaslt_nosplitk', "
+            f"got {shared!r}; unset it and set {_BAGEL_BACKEND_ENV}=triton for Triton"
+        )
+    if bagel not in {"auto", "sm90", "cublaslt_nosplitk", _TRITON_BACKEND}:
+        raise RuntimeError(
+            f"{_BAGEL_BACKEND_ENV} must be 'auto', 'sm90', "
+            f"'cublaslt_nosplitk', or '{_TRITON_BACKEND}', got {bagel!r}"
+        )
+    if shared != "auto" and bagel not in {"auto", shared}:
+        raise RuntimeError(
+            f"{_BAGEL_BACKEND_ENV}={bagel!r} conflicts with {_SHARED_BACKEND_ENV}={shared!r}"
+        )
+    requested = shared if bagel == "auto" else bagel
     if requested == _TRITON_BACKEND:
         return _TRITON_BACKEND
     cc_major = torch.cuda.get_device_capability(device)[0]
-    if requested == "auto":
-        return det_gemm_backend() if cc_major == 9 else _TRITON_BACKEND
     if cc_major != 9:
+        if requested == "auto":
+            return _TRITON_BACKEND
         raise RuntimeError(f"BAGEL latent embedding backend {requested!r} requires SM90")
-    shared_backend = det_gemm_backend()
-    if bagel_raw and shared_backend != requested:
+    if shared != "auto":
+        return shared
+    # The shared auto resolver inspects the current device.
+    with torch.cuda.device(device):
+        shared_backend = det_gemm_backend()
+    if requested != "auto" and shared_backend != requested:
         raise RuntimeError(
             f"{_BAGEL_BACKEND_ENV}={requested!r} conflicts with shared det_gemm backend "
             f"{shared_backend!r}; set {_SHARED_BACKEND_ENV}={requested!r} to pin a Hopper profile"
@@ -271,7 +277,8 @@ def bagel_latent_backend_id(device: torch.device | None = None) -> str:
     backend = bagel_latent_backend(device)
     if backend == _TRITON_BACKEND:
         return _TRITON_BACKEND_ID
-    return det_gemm_backend_id()
+    with torch.cuda.device(device):
+        return det_gemm_backend_id()
 
 
 def _require_cuda_bf16(x: Tensor) -> None:

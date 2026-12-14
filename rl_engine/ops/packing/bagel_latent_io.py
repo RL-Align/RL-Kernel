@@ -9,6 +9,7 @@ import torch
 from torch import Tensor
 
 from rl_engine.backends.cuda.model_specific.bagel.latent_embed_io import (
+    bagel_latent_backend_id,
     bagel_latent_embed_in,
     bagel_timestep_embed,
     project_latent_out,
@@ -23,6 +24,7 @@ from rl_engine.contracts.operators.bagel_latent_embed_io import (
 )
 
 __all__ = [
+    "bagel_latent_backend_id",
     "bagel_latent_embed_in",
     "bagel_latent_embed_out",
     "bagel_latent_pack",
