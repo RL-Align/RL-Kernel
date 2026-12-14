@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -22,15 +21,12 @@ from rl_engine.models.qwen3_8.checkpoint_identity import (
     MODEL_ID,
     REVISION,
     CheckpointManifest,
+    default_model_dir,
 )
 
 SCHEMA = "qwen3_8_27b.arch_fingerprint.v1"
 FINGERPRINT_FILENAME = "arch_fingerprint.json"
 RELEASE_CONFIG_FILENAME = "release_config.json"
-MODEL_DIR_ENV = "RLK_QWEN38_MODEL_DIR"
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-_DEFAULT_MODEL_DIR = _REPO_ROOT / "configs" / "models" / "qwen3_8_27b"
 
 EXPECTED_TEXT = {
     "num_hidden_layers": 64,
@@ -147,11 +143,6 @@ _REJECTED_MODEL_TYPES = {
 
 class ArchFingerprintError(RuntimeError):
     """Raised when a config or fingerprint is not Qwen3.8-27B."""
-
-
-def default_model_dir() -> Path:
-    override = os.environ.get(MODEL_DIR_ENV)
-    return Path(override) if override else _DEFAULT_MODEL_DIR
 
 
 def default_fingerprint_path() -> Path:
