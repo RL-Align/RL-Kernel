@@ -77,9 +77,6 @@ def hc_combine_norm(
     software FP32 FMA and PyTorch norm and VJP. Injection on this path
     requires FP64 and nextafter support.
 
-    Byte parity has been measured on CUDA SM86. H100 and gfx950 qualification
-    are pending.
-
     In the local VJP, casts have identity derivatives. The two cotangents
     join in FP32 before the input gradients are cast to their input dtypes.
     """

@@ -29,10 +29,6 @@ The default `unfused` provider launches update and grouped norm separately.
 norm directly. Other unfused inputs use PyTorch, with FP64 and
 `torch.nextafter` required for software FMA.
 
-Local validation covers CPU eager and CUDA SM86. H100 (SM90) and
-MI350X/MI355X (gfx950) await target qualification. Other eager devices and
-ROCm architectures are unverified.
-
 ## Numerical contract
 
 ```text
@@ -106,5 +102,6 @@ and launch configuration for ordinary RMSNorm. The gate reruns its existing
 accuracy, repeat and layout regression tests.
 
 The benchmark reports synchronized eager latency, token throughput, and
-PyTorch allocator peaks. Forward compares the benefit of fusing update
-and norm. Both providers use the same joint backward implementation.
+PyTorch allocator peaks. Forward compares separate update
+and norm launches with the fused launch. Both providers use the same joint
+backward implementation.
