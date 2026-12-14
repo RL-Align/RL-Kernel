@@ -1963,6 +1963,18 @@ def register_vllm_plugin() -> None:
     ``RL_KERNEL_DSV4_ROLLOUT=1`` / ``RL_KERNEL_DSV41_ROLLOUT=1`` asks for the DeepSeek-V4 /
     V4.1 rollout model."""
 
+    qwen4 = os.getenv("RL_KERNEL_QWEN4_ROLLOUT", "").strip()
+    if qwen4 and qwen4 != "0":
+        if qwen4 != "logprob":
+            raise NotImplementedError(
+                "Qwen4 supports 'logprob' only. Strict decoder kernels are not integrated."
+            )
+        from vllm import ModelRegistry
+
+        ModelRegistry.register_model(
+            "Qwen4MoeForConditionalGeneration",
+            "rl_engine.integrations.qwen4.vllm_model:RlkQwen4ForConditionalGeneration",
+        )
     if os.getenv("RL_KERNEL_DSV4_ROLLOUT", "").strip() in {"1", "true", "True"}:
         from rl_engine.integrations.dsv4.vllm_model import register
 
