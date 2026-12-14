@@ -181,6 +181,27 @@ def pin_refiner_math_sdpa(model) -> int:
     return len(blocks)
 
 
+@contextmanager
+def refiner_math_sdpa(model):
+    """``pin_refiner_math_sdpa`` for the duration of the context: each refiner block's pin is
+    restored on exit. ``parallel_model_execution`` holds it on the provider path
+    (``strict_boundaries=False``), so actor and rollout run the same refiner forward with or without
+    a refiner LoRA: in another process the unpinned refiner's default SDPA may give the other result
+    (H100 G6 with ``refiner_lora=False``, 2026-12-13)."""
+
+    blocks = refiner_blocks(model)
+    saved = [block.__dict__.get(REFINER_MATH_ATTR) for block in blocks]
+    pin_refiner_math_sdpa(model)
+    try:
+        yield
+    finally:
+        for block, old in zip(blocks, saved):
+            if old is None:
+                block.__dict__.pop(REFINER_MATH_ATTR, None)
+            else:
+                block.__dict__[REFINER_MATH_ATTR] = old
+
+
 def _patch_refiner(block) -> None:
     """Route the block's six target linears through ``_refiner_forward`` and its attention onto
     the math SDPA backend (once)."""
