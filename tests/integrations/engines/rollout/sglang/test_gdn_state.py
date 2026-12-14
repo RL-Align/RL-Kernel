@@ -2,7 +2,6 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import sys
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from types import SimpleNamespace
@@ -78,34 +77,9 @@ def _state_rows(state):
 
 
 @pytest.fixture(autouse=True)
-def native_hooks(monkeypatch):
+def reset_consumers(monkeypatch, native_hooks):
     monkeypatch.setattr(gdn_state, "_state_consumer", None)
     monkeypatch.setattr(processed_length, "_processed_length_consumer", None)
-    hooks = defaultdict(list)
-
-    def register(target, hook, hook_type):
-        assert callable(hook)
-        hooks[target].append(hook_type)
-
-    modules = {
-        "disaggregation.utils": SimpleNamespace(DisaggregationMode=SimpleNamespace(NULL="none")),
-        "layers.attention.linear.gdn_backend": SimpleNamespace(GDNAttnBackend=object),
-        "managers.schedule_batch": SimpleNamespace(FINISH_ABORT=RuntimeError),
-        "model_executor.forward_batch_info": SimpleNamespace(
-            ForwardMode=SimpleNamespace(DECODE="decode", EXTEND="extend")
-        ),
-        "model_executor.runner_utils.capture_mode": SimpleNamespace(
-            get_is_capture_mode=lambda: False
-        ),
-        "plugins.hook_registry": SimpleNamespace(
-            _current_plugin_source=SimpleNamespace(get=lambda: "test_plugin"),
-            HookRegistry=SimpleNamespace(register=register),
-            HookType=SimpleNamespace(AFTER="after", AROUND="around"),
-        ),
-    }
-    for name, module in modules.items():
-        monkeypatch.setitem(sys.modules, f"sglang.srt.{name}", module)
-    return hooks
 
 
 @pytest.mark.parametrize(
@@ -128,7 +102,9 @@ def test_install_registers_only_requested_hooks_once(native_hooks, state, length
         ]
     if length:
         expected["sglang.srt.managers.scheduler.Scheduler.process_batch_result"] = ["around"]
-    assert native_hooks == expected
+    assert {
+        target: [kind for kind, _ in hooks] for target, hooks in native_hooks.items()
+    } == expected
     assert gdn_state._state_consumer is on_state
     assert processed_length._processed_length_consumer is on_length
 
