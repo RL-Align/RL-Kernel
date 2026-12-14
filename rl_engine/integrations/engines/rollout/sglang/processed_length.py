@@ -65,7 +65,7 @@ def _register_processed_length_hook() -> None:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
-        # Step 1. Observe only ordinary eager GDN prefill and decode.
+        # Step 1. Check batch eligibility.
         consumer = _processed_length_consumer
         if (
             consumer is None
@@ -83,11 +83,11 @@ def _register_processed_length_hook() -> None:
         if not isinstance(gdn, GDNAttnBackend) or (prefill and gdn.enable_mis):
             return native_result_handler(self, batch, result)
 
-        # Step 2. Snapshot shared requests before SGLang mutates them in place.
+        # Step 2. Snapshot requests before mutation.
         rows_before = _snapshot_rows(batch.reqs, prefill)
         native_return = native_result_handler(self, batch, result)
 
-        # Step 3. Verify row ownership before delivering any completion records.
+        # Step 3. Deliver completion records.
         if rows_before is not None:
             _deliver_lengths(batch, rows_before, consumer, FINISH_ABORT)
         return native_return
