@@ -29,7 +29,10 @@ def start_trace(model):
         )
 
     def observe(i, role, module, args, result):
-        if role == "hc":
+        if role == "qsa_blocks":
+            selected, _ = result
+            save(i, role, selected)
+        elif role == "hc":
             hidden, block, injection = result
             save(i, "hc_hidden", hidden)
             if isinstance(block, torch.Tensor):
@@ -48,6 +51,8 @@ def start_trace(model):
         if LAYER_TYPES[i] == "linear_attention":
             modules.append((i, "gdn", layer.linear_attn))
         else:
+            # The indexer reuses the same block-ID buffer across layers.
+            modules.append((i, "qsa_blocks", layer.self_attn.indexer))
             modules.append((i, "qsa", layer.self_attn))
         modules.append((i, "hc", layer))
     for i, role, module in modules:

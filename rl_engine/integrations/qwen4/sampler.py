@@ -51,10 +51,17 @@ class Qwen4Sampler:
             return output
         if output.sampled_token_ids.shape != (len(logits), 1):
             raise NotImplementedError("Qwen4 requires one sampled token per logit row")
-        # vLLM also requests five alternatives during worker memory profiling.
-        # Only column zero is the sampled token. Keep all other scores native.
         if scores.logprobs.dtype != torch.float32:
             raise NotImplementedError("expected FP32 scores")
         ids = output.sampled_token_ids[:, 0]
-        scores.logprobs[:, 0] = selected_logprobs(logits, ids)
+        chosen = selected_logprobs(logits, ids)
+        scores.logprobs[:, 0] = chosen
+        if scores.logprobs.shape[1] > 1:
+            # vLLM builds a dict in column order. A duplicate top-k entry
+            # would overwrite column zero. Leave masked custom-ID slots alone.
+            alternatives = scores.logprobs[:, 1:]
+            duplicate = scores.logprob_token_ids[:, 1:] == ids[:, None]
+            alternatives.copy_(
+                torch.where(duplicate & alternatives.isfinite(), chosen[:, None], alternatives)
+            )
         return output

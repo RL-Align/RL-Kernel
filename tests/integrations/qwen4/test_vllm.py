@@ -30,21 +30,29 @@ def test_lazy_registration_is_opt_in(monkeypatch):
 
 @pytest.mark.parametrize("alternatives", [0, 5])
 def test_sampler_uses_selected_ids_without_resampling(monkeypatch, alternatives):
-    scores = torch.zeros(2, 1 + alternatives)
+    ids = torch.tensor([[1, 1, 2, 3, 4, 5], [0, 2, 0, 4, 5, 0]])[:, : 1 + alternatives]
+    scores = torch.full(ids.shape, -3.0)
+    if alternatives:
+        scores[1, -1] = -torch.inf  # invalid slot padded with token ID zero
     output = SimpleNamespace(
-        logprobs_tensors=SimpleNamespace(logprobs=scores),
-        sampled_token_ids=torch.tensor([[1], [0]]),
+        logprobs_tensors=SimpleNamespace(logprobs=scores, logprob_token_ids=ids),
+        sampled_token_ids=ids[:, :1],
     )
     base = Mock(logprobs_mode="raw_logprobs", return_value=output)
     op = Mock(return_value=torch.tensor([-1.0, -2.0]))
     monkeypatch.setattr(sampler, "selected_logprobs", op)
     wrapped = sampler.Qwen4Sampler(base)
-    logits = torch.randn(2, 3)
+    logits = torch.randn(2, 6)
     assert wrapped(logits, None) is output
     base.assert_called_once_with(logits, None)
     assert op.call_args.args[1].tolist() == [1, 0]
     assert scores[:, 0].tolist() == [-1.0, -2.0]
-    assert not scores[:, 1:].count_nonzero()
+    if alternatives:
+        assert dict(zip(ids[0].tolist(), scores[0].tolist(), strict=True))[1] == -1.0
+        assert scores[:, 1:].tolist() == [
+            [-1.0, -3.0, -3.0, -3.0, -3.0],
+            [-3.0, -2.0, -3.0, -3.0, -torch.inf],
+        ]
     assert wrapped.add_request is base.add_request
     output.logprobs_tensors = None
     assert wrapped(logits, None) is output
@@ -64,22 +72,28 @@ def test_trace_keeps_bytes_before_buffer_reuse():
             return x, x, x
 
     layers = [Layer() for _ in range(4)]
+    layers[3].self_attn.indexer = torch.nn.Identity()
     model = SimpleNamespace(
         language_model=SimpleNamespace(model=SimpleNamespace(layers=layers)),
         rlk_weight_version=3,
     )
     rows, handles = start_trace(model)
     x = torch.zeros(1, 4, 2048, dtype=torch.bfloat16)
+    blocks = torch.tensor([[1, 0]], dtype=torch.int32)
+    layers[3].self_attn.indexer((blocks, None))
     layers[3](layers[3].self_attn(x))
+    blocks.zero_()
+    layers[3].self_attn.indexer((blocks, None))
     x.neg_()
     layers[3](layers[3].self_attn(x))
     for hook in handles:
         hook.remove()
     layers[3](x)
-    assert len(rows) == 8
+    assert len(rows) == 10
     assert first_drift(rows, rows) is None
-    assert first_drift(rows[:4], rows[4:])["actual"]["tensor_role"] == "qsa"
-    assert first_drift(rows, rows[:-1])["index"] == 7
+    assert first_drift(rows[:5], rows[5:])["actual"]["tensor_role"] == "qsa_blocks"
+    assert first_drift(rows[1:5], rows[6:])["actual"]["tensor_role"] == "qsa"
+    assert first_drift(rows, rows[:-1])["index"] == 9
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
