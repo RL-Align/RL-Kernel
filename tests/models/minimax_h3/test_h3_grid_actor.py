@@ -501,6 +501,38 @@ class TestRefinerLoRA:
         assert not block(1)["flash"]
         assert torch.backends.cuda.flash_sdp_enabled() == flash  # restored after each call
 
+    def test_the_scoped_pin_holds_inside_and_restores_on_exit(self):
+        model = _Model()
+        blocks = model.token_refiner.refiner_blocks
+        with h3_lora.refiner_math_sdpa(model):
+            for block in blocks:
+                seen = block(1)
+                assert seen["math"] and not seen["flash"]
+        assert all(h3_lora.REFINER_MATH_ATTR not in b.__dict__ for b in blocks)
+        assert blocks[0](1)["flash"] == torch.backends.cuda.flash_sdp_enabled()  # unpinned again
+        h3_lora.pin_refiner_math_sdpa(model)
+        with h3_lora.refiner_math_sdpa(model):
+            pass
+        assert all(b.__dict__[h3_lora.REFINER_MATH_ATTR] for b in blocks)  # a prior pin is kept
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_the_provider_path_pins_the_refiner_without_a_lora(self, monkeypatch, strict):
+        """S2 on H100 (refiner_lora=False, Diffusers boundaries): actor and rollout both enter
+        ``parallel_model_execution``; the refiner must run math SDPA there, LoRA or not."""
+
+        monkeypatch.setattr(pm, "full_model_execution", lambda *a, **k: contextlib.nullcontext())
+        model = _Model()
+        blocks = model.token_refiner.refiner_blocks
+        with pm.parallel_model_execution(
+            model, _grid(), sp=False, trace=None, ops=object(), strict_boundaries=strict
+        ):
+            pinned = [bool(b.__dict__.get(h3_lora.REFINER_MATH_ATTR)) for b in blocks]
+            seen = blocks[0](1)
+        assert pinned == [not strict] * 2
+        if not strict:
+            assert seen["math"] and not seen["flash"]
+        assert all(h3_lora.REFINER_MATH_ATTR not in b.__dict__ for b in blocks)
+
     def test_pinning_a_model_without_a_token_refiner_does_nothing(self):
         assert h3_lora.pin_refiner_math_sdpa(nn.Module()) == 0
 
