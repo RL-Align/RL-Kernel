@@ -182,8 +182,11 @@ def validate_release_config(config: Mapping[str, Any]) -> None:
 
     _validate_layer_types(text.get("layer_types", []), field="text_config.layer_types")
 
-    rotary_dim = int(EXPECTED_TEXT["head_dim"] * EXPECTED_TEXT["partial_rotary_factor"])
-    _require_equal(rotary_dim, 64, field="rotary_dim")
+    _require_equal(
+        int(text["head_dim"] * text["partial_rotary_factor"]),
+        64,
+        field="rotary_dim",
+    )
 
     vision = config.get("vision_config")
     if not isinstance(vision, Mapping):

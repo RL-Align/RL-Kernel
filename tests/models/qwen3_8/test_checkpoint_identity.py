@@ -263,11 +263,21 @@ def test_manifest_rejects_non_nonexistent_shard_selection(tmp_path):
 def test_manifest_content_hash_is_order_independent(tmp_path):
     manifest = _write_synthetic_checkpoint(tmp_path)
     reordered = dict(manifest.raw)
+    reordered.pop("weight_snapshot_content_hash", None)
     reordered["shards"] = list(reversed(manifest.raw["shards"]))
     reordered_manifest = CheckpointManifest(raw=reordered, path=manifest.path)
-    assert reordered_manifest.weight_snapshot_content_hash == (
-        manifest.weight_snapshot_content_hash
+    expected = weight_snapshot_hash(
+        [
+            {
+                "filename": shard.filename,
+                "sha256": shard.sha256,
+                "size_bytes": shard.size_bytes,
+            }
+            for shard in manifest.shards
+        ]
     )
+    assert reordered_manifest.weight_snapshot_content_hash == expected
+    assert manifest.weight_snapshot_content_hash == expected
 
 
 @pytest.mark.skipif(
@@ -279,7 +289,10 @@ def test_real_checkpoint_metadata_if_available():
     manifest = load_checkpoint_manifest()
     missing = [shard.filename for shard in manifest.shards if not (root / shard.filename).is_file()]
     if missing:
-        pytest.skip(f"checkpoint dir has no weight shards (missing {len(missing)}/18)")
+        message = f"checkpoint dir has no weight shards (missing {len(missing)}/18)"
+        if os.environ.get("RLK_QWEN38_REQUIRE_REAL"):
+            pytest.fail(message)
+        pytest.skip(message)
     result = manifest.verify(root, verify_shards="all")
     assert result["ok"] is True
     assert result["shards_present"] == 18

@@ -118,12 +118,14 @@ def test_keyset_sha256_is_canonical():
     assert keyset_sha256([]) == hashlib.sha256(b"\n").hexdigest()
 
 
-@pytest.mark.skipif(
-    not os.environ.get("RLK_QWEN38_CHECKPOINT_DIR"),
-    reason="set RLK_QWEN38_CHECKPOINT_DIR to verify the real index",
-)
 def test_real_index_matches_fingerprint():
-    root = Path(os.environ["RLK_QWEN38_CHECKPOINT_DIR"])
+    checkpoint = os.environ.get("RLK_QWEN38_CHECKPOINT_DIR")
+    if not checkpoint:
+        message = "set RLK_QWEN38_CHECKPOINT_DIR to verify the real index"
+        if os.environ.get("RLK_QWEN38_REQUIRE_REAL"):
+            pytest.fail(message)
+        pytest.skip(message)
+    root = Path(checkpoint)
     load_arch_fingerprint().verify_index(root / "model.safetensors.index.json")
 
 

@@ -33,4 +33,5 @@ python -m rl_engine.models.qwen3_8.arch_fingerprint \
 
 The verifier hashes all 18 shards by default. `--verify-shards none` is an
 explicit opt-out that still checks every shard exists with the pinned size but
-skips streaming 55.6 GB of SHA-256.
+skips streaming 55.6 GB of SHA-256. Set `RLK_QWEN38_REQUIRE_REAL=1` to make the
+real-checkpoint tests fail instead of skip when the checkpoint/index is absent.
