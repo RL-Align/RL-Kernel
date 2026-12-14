@@ -37,6 +37,7 @@ sequence sharding are computed from the gathered rows, so they equal the unshard
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -45,6 +46,15 @@ import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import (
+    all_gather,
+    by_columns,
+    reduce_scatter,
+    sp_gather,
+    sp_scatter,
+    sp_span,
+)
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.collectives import DeterministicCollective
 from rl_engine.distributed.algorithms.hierarchical import tree_add
@@ -135,6 +145,11 @@ def shard_gate_up(weight: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
 SPLIT_ALL_REDUCE_BYTES = 4 << 20
 
 
+# Capacity of an H3 grid's DeterministicCollective (the actor's and the rollout's): the largest
+# tensor one collective call moves.
+GRID_COLLECTIVE_BYTES = 256 << 20
+
+
 def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
     """The fixed-tree all-reduce of ``t`` over the TP ranks.
 
@@ -148,38 +163,210 @@ def all_reduce(collective, t: torch.Tensor) -> torch.Tensor:
     world = getattr(collective, "world_size", 1)
     if (
         isinstance(collective, DeterministicCollective)
-        and collective._backend == "cuda"
+        and collective.device.type == "cuda"
         and t.dim() > 0
         and t.shape[0] % world == 0
         and t.numel() * t.element_size() >= SPLIT_ALL_REDUCE_BYTES
     ):
-        return collective.all_gather(collective.reduce_scatter(t.contiguous()))
-    return collective.all_reduce(t)
+        return all_gather(collective, reduce_scatter(collective, t.contiguous()))
+    return by_columns(collective, t, collective.all_reduce)
+
+
+# --- FP32 passes around the GEMMs, one kernel each ------------------------------------------------
+
+_FUSED_UNIT_WIDTH = 4  # pieces per unit the fused kernel takes (csrc/cuda/h3/fp32_fused.cu)
+
+
+def _fused(*tensors: torch.Tensor) -> bool:
+    """Whether the fused FP32 kernels take these: contiguous FP32 CUDA tensors of one shape."""
+
+    first = tensors[0]
+    return (
+        _EXT_AVAILABLE
+        and hasattr(_C, "h3_fp32_unit_sum")
+        and first.is_cuda
+        and all(
+            t.dtype == torch.float32 and t.is_contiguous() and t.shape == first.shape
+            for t in tensors
+        )
+    )
+
+
+def unit_sum(units: Sequence[Sequence[torch.Tensor]]) -> torch.Tensor:
+    """The canonical-unit sum of FP32 pieces: each unit's pieces added in order, then the units by
+    the balanced tree (``tree_add``).
+
+    On CUDA one kernel with exactly those additions (``h3_fp32_unit_sum``), so the bytes are the
+    eager sum's; it reads every piece once, so all pieces of a call are alive together."""
+
+    width = len(units[0]) if units else 0
+    if any(len(unit) != width for unit in units) or not width:
+        raise ValueError("every unit needs the same, non-zero number of pieces")
+    flat = [piece for unit in units for piece in unit]
+    if len(flat) == 1:
+        return flat[0]
+    if len(units) in (1, 2, 4, 8) and width <= _FUSED_UNIT_WIDTH and _fused(*flat):
+        return _C.h3_fp32_unit_sum(flat, len(units))
+    sums = []
+    for unit in units:
+        acc = unit[0]
+        for piece in unit[1:]:
+            acc = acc + piece
+        sums.append(acc)
+    return tree_add(sums)
+
+
+# --- Reductions of a canonical-unit sum that never materialize it --------------------------------
+
+# reserve_staging takes payloads above the collective's single-block size; a smaller chunk goes
+# through a plain tensor and ``reduce_scatter`` (its fast path), with the same bytes.
+_RESERVE_MIN_BYTES = 256 * 1024
+
+
+def _units_shape(units: Sequence[Sequence[torch.Tensor]]) -> list[torch.Tensor] | None:
+    """The pieces of ``units``, group-major, when ``h3_fp32_unit_sum_blocks`` takes them: 1, 2,
+    4 or 8 units of the same 1-4 contiguous 2-D FP32 CUDA pieces of one shape; else ``None``."""
+
+    width = len(units[0]) if units else 0
+    if not 0 < width <= _FUSED_UNIT_WIDTH or any(len(unit) != width for unit in units):
+        return None
+    flat = [piece for unit in units for piece in unit]
+    if (
+        len(units) not in (1, 2, 4, 8)
+        or not _fused(*flat)
+        or flat[0].dim() != 2
+        or not hasattr(_C, "h3_fp32_unit_sum_blocks")
+    ):
+        return None
+    return flat
+
+
+def _stages(collective) -> bool:
+    """Whether ``collective`` lets the caller fill its staging payload (the CUDA IPC one)."""
+
+    return (
+        isinstance(collective, DeterministicCollective) and collective.supports_reserved_staging()
+    )
+
+
+def scatter_units(collective, units: Sequence[Sequence[torch.Tensor]]) -> torch.Tensor:
+    """``sp_scatter(collective, unit_sum(units))``, bitwise, without materializing the sum.
+
+    The sum is written chunk by chunk straight into the collective's staging payload, each chunk
+    holding the next rows of every rank's ``sp_span`` share in rank order (and zero pad rows past
+    the end), and reduce-scattered into this rank's next rows. Each element is the same unit sum
+    reduced by the same fixed tree over the ranks as in ``sp_scatter``; only where it sits in the
+    staging payload differs. This drops the sum's allocation, the copies ``by_columns`` makes to
+    stay within the capacity (pad, column slices, the join) and the staging copy of ``stage``.
+    A collective or pieces this does not apply to take ``sp_scatter(unit_sum(units))``.
+    """
+
+    flat = _units_shape(units)
+    if flat is None or not _stages(collective):
+        return sp_scatter(collective, unit_sum(units))
+    rows, columns = flat[0].shape
+    world = collective.world_size
+    share = -(-rows // world)
+    row_bytes = columns * flat[0].element_size()
+    per_chunk = collective.max_size_bytes // max(1, world * row_bytes)
+    if per_chunk < 1 or share == 0:
+        return sp_scatter(collective, unit_sum(units))
+    step = -(-share // -(-share // per_chunk))  # the chunks as even as the rows allow
+    out = flat[0].new_empty((share, columns))
+    for first in range(0, share, step):
+        count = min(step, share - first)
+        shape = (world * count, columns)
+        reserved = world * count * row_bytes > _RESERVE_MIN_BYTES
+        staged = (
+            collective.reserve_staging(shape, torch.float32) if reserved else out.new_empty(shape)
+        )
+        _C.h3_fp32_unit_sum_blocks(flat, len(units), staged, world, count, first, share, rows)
+        target = out[first : first + count]
+        if reserved:
+            collective.reduce_scatter_reserved(staged, out=target)
+        else:
+            collective.reduce_scatter(staged, out=target)
+    lo, hi = sp_span(rows, world, collective.rank)
+    return out if hi - lo == share else out[: hi - lo]
+
+
+def all_reduce_units(collective, units: Sequence[Sequence[torch.Tensor]]) -> torch.Tensor:
+    """``all_reduce(collective, unit_sum(units))``, bitwise.
+
+    Where ``all_reduce`` would run its reduce-scatter then all-gather (a large sum whose rows
+    split evenly, on the CUDA IPC collective), the reduce-scatter is ``scatter_units``: the same
+    elements reduced by the same tree, without the sum or its staging copy."""
+
+    flat = _units_shape(units)
+    world = getattr(collective, "world_size", 1)
+    if (
+        flat is not None
+        and _stages(collective)
+        and flat[0].shape[0] % world == 0
+        and flat[0].numel() * flat[0].element_size() >= SPLIT_ALL_REDUCE_BYTES
+    ):
+        return all_gather(collective, scatter_units(collective, units))
+    return all_reduce(collective, unit_sum(units))
+
+
+def scaled_add_cast(
+    base: torch.Tensor, low: torch.Tensor, scale: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """``(base + scale * low).to(dtype)`` for FP32 ``base`` and ``low``.
+
+    On CUDA one kernel with the same product, sum and cast (``h3_fp32_scaled_add_cast``), so the
+    bytes are the eager ones. ``scale=1.0`` is the plain ``(base + low).to(dtype)`` (the product
+    by one is exact)."""
+
+    if dtype in (torch.float32, torch.bfloat16, torch.float16) and _fused(base, low):
+        return _C.h3_fp32_scaled_add_cast(base, low, float(scale), dtype)
+    if scale == 1.0:
+        return (base + low).to(dtype)
+    return (base + scale * low).to(dtype)
 
 
 # --- Row-parallel linear (reduction over the sharded axis) ---------------------------------------
 
 
-def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) -> torch.Tensor:
-    """FP32 balanced-tree sum of this rank's ``8/tp`` K-units of ``x @ w.T``.
+def _unit_parts(
+    x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm
+) -> list[list[torch.Tensor]]:
+    """This rank's ``8/tp`` K-units of ``x @ w.T`` in FP32, one piece each (``unit_sum`` adds
+    them by the balanced tree).
 
-    ``kernel`` is the rows' ``fixed_fp32_gemm`` for the O / down base; the LoRA ``z = x A^T`` of
-    those targets (FP32 operands) passes ``h3_projection.gemm``.
+    ``kernel`` is the base GEMM (``base_gemm.gemm``) for the O / down base; the LoRA
+    ``z = x A^T`` of those targets passes ``parallel_lora._bf16_product`` with its ``gemm``.
     """
 
     check_tp_size(tp)
     local = UNITS // tp
     unit = x.shape[1] // local
-    parts = [
-        kernel(
-            x[:, i * unit : (i + 1) * unit],
-            w[:, i * unit : (i + 1) * unit],
-            b_t=True,
-            out_dtype=torch.float32,
-        )
+    return [
+        [
+            kernel(
+                x[:, i * unit : (i + 1) * unit],
+                w[:, i * unit : (i + 1) * unit],
+                b_t=True,
+                out_dtype=torch.float32,
+            )
+        ]
         for i in range(local)
     ]
-    return tree_add(parts)
+
+
+def _units_partial(x: torch.Tensor, w: torch.Tensor, tp: int, kernel=bg.gemm) -> torch.Tensor:
+    """FP32 balanced-tree sum of this rank's ``8/tp`` K-units of ``x @ w.T`` (``_unit_parts``)."""
+
+    return unit_sum(_unit_parts(x, w, tp, kernel))
+
+
+def reduce_units(collective, units, tp: int, scatter: bool) -> torch.Tensor:
+    """The cross-rank sum of this rank's canonical-unit partial ``unit_sum(units)``: this rank's
+    sequence-parallel rows with ``scatter``, all rows without; the partial itself at ``tp=1``."""
+
+    if tp == 1:
+        return unit_sum(units)
+    return scatter_units(collective, units) if scatter else all_reduce_units(collective, units)
 
 
 def _cp_rows(t: torch.Tensor, cp_shard: SeqShard | None, cp_group) -> torch.Tensor:
@@ -195,11 +382,7 @@ class _RowParallel(torch.autograd.Function):
         ctx.save_for_backward(x, w)
         ctx.scatter, ctx.collective = scatter, collective
         ctx.cp_shard, ctx.cp_group = cp_shard, cp_group
-        partial = _units_partial(x, w, tp)
-        if tp > 1:
-            partial = (
-                collective.reduce_scatter(partial) if scatter else all_reduce(collective, partial)
-            )
+        partial = reduce_units(collective, _unit_parts(x, w, tp), tp, scatter)
         return partial.to(x.dtype)
 
     @staticmethod
@@ -211,7 +394,7 @@ class _RowParallel(torch.autograd.Function):
         x, w = ctx.saved_tensors
         need_x, need_w = ctx.needs_input_grad[:2]
         if ctx.scatter:  # sequence-parallel: the rows of dY are sharded; gather them (exact)
-            grad = ctx.collective.all_gather(grad.contiguous())
+            grad = sp_gather(ctx.collective, grad.contiguous(), x.shape[0])
         grad = grad.contiguous()
         dx = bg.gemm(grad, w) if need_x else None  # reduction over N: independent of the shard
         # reduction over tokens: with CP the rows of every CP rank, so the token sweep is the
@@ -233,7 +416,8 @@ def row_parallel_linear(
 ):
     """``y = x @ W.T`` with ``x (T, K/tp)`` and ``w_shard (N, K/tp)``; ``y`` bitwise TP-invariant.
 
-    ``scatter`` gives this rank's ``T/tp`` rows of ``y`` (sequence parallel) instead of all of it.
+    ``scatter`` gives this rank's rows of ``y`` (sequence parallel, ``ws2_comm.sp_span``: ``T/tp``
+    when ``T`` splits evenly) instead of all of it.
     With context parallelism ``x`` holds this rank's rows only; passing ``cp_shard`` / ``cp_group``
     makes ``dW`` the sweep over all CP ranks' rows (bitwise the unsharded gradient).
     """
@@ -249,14 +433,33 @@ def row_parallel_linear(
 # --- Column-parallel linear (backward reduces over the sharded axis) ------------------------------
 
 
+def column_dx_pieces(
+    grads: Sequence[torch.Tensor], weights: Sequence[torch.Tensor], local: int, product
+) -> list[list[torch.Tensor]]:
+    """The FP32 pieces of a column-parallel ``dX``: for each of this rank's ``local`` canonical
+    units, ``product(dY block j, W block j)`` of every weight in order (``unit_sum`` adds them)."""
+
+    units = []
+    for j in range(local):
+        pieces = []
+        for grad, w in zip(grads, weights):
+            width = grad.shape[1] // local
+            pieces.append(
+                product(grad[:, j * width : (j + 1) * width], w[j * width : (j + 1) * width])
+            )
+        units.append(pieces)
+    return units
+
+
 class _ColumnParallel(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, collective, tp, gather, cp_shard, cp_group, kernel, *weights):
-        """Gather the rows if asked (SP), then one GEMM per weight shard."""
+        """Gather the rows if asked (SP: ``gather`` is the row count to gather, 0 for none),
+        then one GEMM per weight shard."""
         ctx.save_for_backward(x, *weights)
         ctx.collective, ctx.tp, ctx.gather = collective, tp, gather
         ctx.cp_shard, ctx.cp_group, ctx.kernel = cp_shard, cp_group, kernel
-        full_x = collective.all_gather(x) if gather else x
+        full_x = sp_gather(collective, x, gather) if gather else x
         ctx.full_x = full_x if gather else None
         return tuple(kernel(full_x, w, b_t=True) for w in weights)
 
@@ -267,26 +470,9 @@ class _ColumnParallel(torch.autograd.Function):
         full_x = ctx.full_x if ctx.gather else x
         local = UNITS // ctx.tp
         grads = [t.contiguous() for t in grads]
-        units = []
-        for j in range(local):
-            acc = None
-            for grad, w in zip(grads, weights):
-                width = grad.shape[1] // local
-                piece = ctx.kernel(
-                    grad[:, j * width : (j + 1) * width],
-                    w[j * width : (j + 1) * width],
-                    out_dtype=torch.float32,
-                )
-                acc = piece if acc is None else acc + piece
-            units.append(acc)
-        partial = tree_add(units)
-        if ctx.tp > 1:
-            partial = (
-                ctx.collective.reduce_scatter(partial)
-                if ctx.gather
-                else all_reduce(ctx.collective, partial)
-            )
-        dx = partial.to(x.dtype)
+        product = functools.partial(ctx.kernel, out_dtype=torch.float32)
+        units = column_dx_pieces(grads, weights, local, product)
+        dx = reduce_units(ctx.collective, units, ctx.tp, bool(ctx.gather)).to(x.dtype)
         need_w = ctx.needs_input_grad[7:]  # frozen weights: no dW, no row gathers for it
         rows_x = _cp_rows(full_x, ctx.cp_shard, ctx.cp_group) if any(need_w) else None
         dws = tuple(
@@ -326,6 +512,7 @@ def column_parallel_linear(
     cp_shard=None,
     cp_group=None,
     kernel: str = "projection",
+    gather_rows: int | None = None,
 ):
     """``[x @ w.T for w in weights]`` with each ``w`` a row shard ``(N/tp, K)``.
 
@@ -334,7 +521,9 @@ def column_parallel_linear(
 
     The forward is the unsharded projection's columns (no collective). With ``gather``, ``x`` is
     this rank's rows of a sequence-parallel activation, gathered first (exact), and ``dX`` is
-    reduce-scattered back to rows. ``dX`` is the canonical 8-unit tree for every ``tp``. With
+    reduce-scattered back to rows; ``gather_rows`` is the row count of the gathered activation
+    (``ws2_comm.sp_span`` splits it; ``None``: ``tp`` times this rank's rows, an even split).
+    ``dX`` is the canonical 8-unit tree for every ``tp``. With
     context parallelism, ``cp_shard`` / ``cp_group`` make each ``dW`` the sweep over all CP ranks'
     rows (bitwise the unsharded gradient).
     """
@@ -342,10 +531,17 @@ def column_parallel_linear(
     if tp > 1 and collective is None:
         raise ValueError("tp > 1 needs a collective")
     check_column_widths(weights, tp)
-    gather = gather and tp > 1  # one rank holds every row already
+    rows = sp_rows(x, tp, gather_rows) if gather and tp > 1 else 0  # one rank holds every row
     return _ColumnParallel.apply(
-        x.contiguous(), collective, tp, gather, cp_shard, cp_group, kernel_of(kernel), *weights
+        x.contiguous(), collective, tp, rows, cp_shard, cp_group, kernel_of(kernel), *weights
     )
+
+
+def sp_rows(x: torch.Tensor, tp: int, rows: int | None) -> int:
+    """The row count a sequence-parallel gather of ``x`` (this rank's rows) produces: ``rows``,
+    or ``tp`` times ``x``'s rows when it is ``None`` (an even split)."""
+
+    return x.shape[0] * tp if rows is None else rows
 
 
 # --- Context parallelism (Ulysses) ---------------------------------------------------------------

@@ -168,6 +168,32 @@ def _equal(a, b):
             assert a[k] == b[k], k
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_many_digests_at_once_are_the_single_ones(device):
+    """``tensor_digests`` moves the tensors in one buffer and hashes on threads: same digests."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    g = torch.Generator().manual_seed(0)
+    tensors = [
+        torch.randn(64, 37, generator=g).to(torch.bfloat16),
+        torch.randn(5, 64, generator=g).to(torch.bfloat16),
+        torch.randn(7, 9, generator=g),  # another dtype, between two of the first
+        torch.randn(6, 8, generator=g).to(torch.bfloat16).t(),  # not contiguous
+        torch.randn(4, 6, generator=g).to(torch.bfloat16)[:, 1::2],
+        torch.empty(0, 3, dtype=torch.bfloat16),
+        torch.full((3,), float("nan"), dtype=torch.bfloat16),
+        torch.tensor([-0.0, 0.0], dtype=torch.bfloat16),
+        torch.arange(11),
+    ]
+    tensors = [t.to(device) for t in tensors] + [
+        torch.randn(3, 3, generator=g)
+    ]  # one stays on the CPU
+    want = [om.tensor_digest(t) for t in tensors]
+    assert om.tensor_digests(tensors) == want
+    assert om.tensor_digests(tensors[:1]) == want[:1] and om.tensor_digests([]) == []
+    assert len(set(want)) == len(want)
+
+
 class TestConversion:
     @pytest.mark.parametrize("pad", [0, 5])
     def test_single_request_gives_the_diffusers_inputs_back(self, pad):
@@ -958,11 +984,12 @@ class TestInstallLifecycle:
             assert "forward" not in dit.__dict__ and len(ext.rlk_h3_install("ckpt")) == 4
 
     def test_the_grid_collective_staging_is_what_it_allocates(self):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
         from rl_engine.distributed.algorithms import collectives as col
         from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
 
         assert om.grid_collective_staging_bytes(1) == 0
-        per_frame = om.GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
+        per_frame = par.GRID_COLLECTIVE_BYTES + col._COLLECTIVE_FRAME_METADATA_BYTES
         assert om.grid_collective_staging_bytes(4) == col._COLLECTIVE_STAGING_FRAMES * per_frame
 
     def test_bound_engine_refuses_request_lora_and_remove_after_release(self, monkeypatch):

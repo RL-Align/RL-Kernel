@@ -6,19 +6,20 @@
 
 The grid's base GEMMs take BF16 operands and accumulate in FP32: Q/K/V on ``h3-projection-gemm-v1``
 (``h3_projection.gemm``, 128 x 128 x 64 tiles) and gate/up, O, down on the rows' fixed launch
-(``fixed_fp32_gemm``, 64 x 64 x 32). On SM100 both give the same bytes as quack's CuTe-DSL GEMM
-(``quack.gemm_interface.gemm``, ``tuned=False``, ``split_k=1``) at every shape, stride, transpose
-and output dtype checked (``tests/models/minimax_h3/test_h3_base_gemm.py``): each output element is
-the FP32 sum of the exact BF16 products in ascending ``K`` order, whatever the tile. quack runs them
-3-3.7x faster at the grid's shapes (RFC #420 ``cuda_perf_closeout``, step 3).
+(``fixed_fp32_gemm``, 64 x 64 x 32). On SM100 and SM90 both give the same bytes as quack's CuTe-DSL
+GEMM (``quack.gemm_interface.gemm``, ``tuned=False``, ``split_k=1``) at every shape, stride,
+transpose and output dtype checked (``tests/models/minimax_h3/test_h3_base_gemm.py``): each output
+element is the FP32 sum of the exact BF16 products in ascending ``K`` order, whatever the tile.
+quack runs them 3-3.7x faster at the grid's shapes on SM100 (RFC #420 ``cuda_perf_closeout``,
+step 3); on SM90 the TP4 forward of one G6 rollout DiT call takes 0.26 s instead of 0.35 s.
 
 So ``gemm`` / ``projection`` run quack when it applies and the Triton launch otherwise, and the
 choice changes no byte. quack applies when the backend is ``quack`` (see ``backend``), no bias is
 added, and both operands are 2-D with one unit stride, the other stride a multiple of 8 elements and
 a 16-byte aligned start (quack's TMA layout); otherwise the Triton launch runs.
 
-``RL_KERNEL_H3_BASE_GEMM``: ``auto`` (default: quack on SM100 when it imports, else Triton),
-``quack`` (refuse to run without it) or ``triton`` (never quack). ``auto`` leaves other
+``RL_KERNEL_H3_BASE_GEMM``: ``auto`` (default: quack on SM100 and SM90 when it imports, else
+Triton), ``quack`` (refuse to run without it) or ``triton`` (never quack). ``auto`` leaves other
 architectures on Triton until the same-bytes check has run there.
 """
 
@@ -36,7 +37,7 @@ from rl_engine.backends.shared.triton.gemm import h3_projection as g
 CONTRACT = "h3-base-gemm-v1"
 ENV = "RL_KERNEL_H3_BASE_GEMM"
 CHOICES = ("auto", "quack", "triton")
-AUTO_CAPABILITIES = ((10, 0),)  # architectures where the same-bytes check has passed
+AUTO_CAPABILITIES = ((9, 0), (10, 0))  # architectures where the same-bytes check has passed
 
 
 def _quack_gemm():

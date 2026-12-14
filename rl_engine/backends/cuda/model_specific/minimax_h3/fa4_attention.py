@@ -32,7 +32,7 @@ import torch
 
 CONTRACT = "h3-fa4-deterministic-v1"
 NAME = "fa4"
-LEGAL_HEADS = (56, 28, 14, 7)  # 56 / tp / cp for the grids the H3 tools run
+LEGAL_HEADS = (56, 28, 14, 7)  # 56 / tp / cp for the grids the H3 tools run (the ring's too)
 HEAD_DIM = 128
 SCALE = 1.0 / math.sqrt(HEAD_DIM)
 

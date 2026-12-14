@@ -146,6 +146,26 @@ class TestCuda:
             op(xi, w.detach()).backward(g[i : i + 1])
             assert _same(xi.grad, dx[i : i + 1])
 
+    def test_a_frozen_weight_gets_no_gradient_and_dx_is_unchanged(self):
+        """Under LoRA the Q/K norm weights are frozen: the backward returns the full backward's
+        ``dx`` and computes no weight gradient."""
+
+        op = _op()
+        g = _x((2, 7, 56, 128), seed=21, device="cuda")
+
+        def grads(frozen):
+            x = _x((2, 7, 56, 128), seed=20, device="cuda").requires_grad_(True)
+            w = _w(device="cuda").requires_grad_(not frozen)
+            out = op(x, w)
+            returned = out.grad_fn.apply(g)
+            out.backward(g)
+            return returned, x.grad, w.grad
+
+        (full_dx, full_dw, _), full_x_grad, _ = grads(False)
+        (dx, dw, _), x_grad, w_grad = grads(True)
+        assert full_dw is not None and dw is None and w_grad is None
+        assert _same(dx, full_dx) and _same(x_grad, full_x_grad)
+
     @pytest.mark.parametrize("seq", [3, 64, 257])
     def test_gradients_against_fp64(self, seq):
         op = _op()
@@ -196,6 +216,31 @@ class TestCuda:
 
 
 @needs_gpu
+@needs_gpu
+def test_a_narrow_row_keeps_the_full_launch_statistics_at_negative_zero():
+    """A 128-wide row runs on one warp instead of four. The idle warps of the full launch added
+    +0 to the row's sum, which turns a -0 sum into +0; the one-warp launch must do the same.
+
+    Row: every vec item starts with a product that underflows to -0 and continues with -0
+    gradients, so every lane's sum is -0. With the +0 the ``x * coef`` term is +0 and ``dx`` at
+    the -0 gradients stays -0; without it the term is -0 and ``dx`` flips to +0."""
+
+    ext = pytest.importorskip("rl_engine.backends.extension")
+    if not (ext._EXT_AVAILABLE and hasattr(ext._C, "h3_rmsnorm_backward_dx")):
+        pytest.skip("needs the H3 extension")
+    n = H3_QK_HEAD_DIM
+    x = torch.full((3, n), 1e-10, dtype=torch.bfloat16, device="cuda")
+    weight = torch.ones(n, dtype=torch.bfloat16, device="cuda")
+    grad = torch.full((3, n), -0.0, dtype=torch.bfloat16, device="cuda")
+    grad[:, ::4] = -1e-40  # w * g is an FP32 subnormal; times x it underflows to -0
+    _, rstd = ext._C.h3_rmsnorm_forward(x, weight, 1e-6, None, None, None)
+    dx = ext._C.h3_rmsnorm_backward_dx(grad, x, weight, rstd, None, None, None)
+    zero_grad = grad == 0
+    assert bool((dx[zero_grad] == 0).all())
+    assert bool(torch.signbit(dx[zero_grad].float()).all())
+    assert bool((dx[~zero_grad] < 0).all())
+
+
 def test_the_strict_block_and_refiner_bind_the_row(h3_block_weights_cuda):
     from rl_engine.validation.models import h3_block, h3_refiner
 

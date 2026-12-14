@@ -67,6 +67,9 @@ SIZES = {
     "928": dict(text=80, frames=3, side=32, audio=80),
     # about the recipe's 256 x 384, 121-frame request (4296 rows, 1024 text tokens)
     "recipe": dict(text=1024, frames=31, side=20, audio=86),
+    # the 1344 x 768, 5 s request of the rollout benchmark: 37,728 rows (36 frames of
+    # 24 x 42 patches)
+    "768p": dict(text=1024, frames=36, height=48, width=84, audio=208),
 }
 
 
@@ -328,6 +331,12 @@ def main() -> None:
     ap.add_argument("--repeat", action="store_true")
     ap.add_argument("--pp", type=int, default=1, help="pipeline stages")
     ap.add_argument("--dp", type=int, default=1, help="data-parallel replicas of the grid")
+    ap.add_argument(
+        "--collective-mib",
+        type=int,
+        help="capacity of the TP collective in MiB (default 256): a small value sends the FP32 "
+        "partials through it in column slices, the path of sequences above 12,483 rows",
+    )
     ap.add_argument("--schedule", choices=pipe.SCHEDULES, default="1f1b")
     ap.add_argument("--repeat-schedule", choices=pipe.SCHEDULES, default="serial")
     ap.add_argument(
@@ -386,6 +395,7 @@ def main() -> None:
             cp_mode=args.cp_mode,
             lora_gemm=args.lora_gemm,
             dp=args.dp,
+            collective_bytes=None if args.collective_mib is None else args.collective_mib << 20,
         )
     transformer = args.checkpoint / "transformer"
 
