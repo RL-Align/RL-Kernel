@@ -9,6 +9,7 @@ import torch
 from rl_engine.integrations.qwen4.sync import (
     Qwen4Sync,
     capture_qsa,
+    replay_actor_forward,
     replay_targets,
     teacher_forced_replay,
 )
@@ -79,6 +80,25 @@ def test_partial_ipc_never_reopens_generation():
     asyncio.run(run())
 
 
+def test_restore_requires_cache_and_reacknowledgement_of_previous_version():
+    async def run():
+        server = Colocated()
+        await server.collective_rpc("update_weights_from_ipc")
+        with pytest.raises(RuntimeError, match="cache"):
+            await server.restore_weight_version()
+        await server.clear_kv_cache()
+        with pytest.raises(RuntimeError, match="disagreement"):
+            await server.restore_weight_version()
+        with pytest.raises(RuntimeError, match="version"):
+            await server.generate([5], {}, "sample")
+        server.rpc.return_value = [6, 6]
+        await server.restore_weight_version()
+        server.rpc.assert_awaited_with("qwen4_commit", args=(6,))
+        assert server.global_steps == 6 and server._phase == "ready"
+
+    asyncio.run(run())
+
+
 class Indexer(torch.nn.Module):
     def forward(self, scratch):
         return scratch, None
@@ -141,6 +161,48 @@ def test_chunks_keep_logical_order_and_detach_the_shared_buffer():
     routes[0, 0, 0] = 1
     with pytest.raises(ValueError, match="R3"):
         replay_targets(output, weight_version=7, num_tokens=8, device="cpu")
+
+
+def test_veomni_replays_blocks_before_expansion_and_keeps_native_last_row():
+    blocks = torch.full((8, 512), -1, dtype=torch.int32)
+    blocks[3:7, 0] = 0
+    blocks[7, :2] = torch.tensor([1, 0])
+    selections = {i: blocks.numpy().tobytes() for i in range(3, 40, 4)}
+    routes = torch.arange(8).expand(9, 40, 8).clone()
+    routes[-1].zero_()
+    trajectory = dict(
+        prompts=torch.arange(6),
+        responses=torch.arange(6, 9),
+        routed_experts=routes,
+        extra_fields=dict(global_steps=7, qwen4_inputs=list(range(8)), qwen4_qsa=selections),
+    )
+    router = Mock()
+
+    def native(scores, visible, count):
+        assert scores.shape == (1, 1, 2)
+        return scores.topk(count).indices, visible
+
+    layers = [None] * 40
+    for i in selections:
+        indexer = SimpleNamespace(veomni_qsa_indexer=native)
+        layers[i] = SimpleNamespace(self_attn=SimpleNamespace(indexer=indexer))
+
+    def forward(input_ids):
+        assert input_ids.tolist() == [list(range(9))]
+        for i in selections:
+            select = layers[i].self_attn.indexer.veomni_qsa_indexer
+            scores = torch.tensor([1.0, 0.0]).expand(1, 9, 2)
+            visible = torch.ones_like(scores, dtype=torch.bool)
+            _, valid = select(scores[:, :7], visible[:, :7], 2)
+            assert valid.sum(-1).tolist() == [[0, 0, 0, 1, 1, 1, 1]]
+            ids, _ = select(scores[:, 7:], visible[:, 7:], 2)
+            assert ids.tolist() == [[[1, 0], [0, 1]]]
+
+    model = Mock(side_effect=forward)
+    model.get_decoder.return_value.layers = layers
+    replay_actor_forward(model, trajectory, weight_version=7, router=router)
+    assert torch.equal(router.begin_microbatch.call_args.kwargs["targets"][0], routes[:, 0])
+    assert all(layers[i].self_attn.indexer.veomni_qsa_indexer is native for i in selections)
 
 
 def test_generate_transports_only_scored_rows_and_always_finishes():

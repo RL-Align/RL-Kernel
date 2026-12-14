@@ -3,7 +3,9 @@
 
 import ray
 import torch
+from verl.workers.rollout.base import _ROLLOUT_REGISTRY
 from verl.workers.rollout.replica import RolloutReplicaRegistry
+from verl.workers.rollout.vllm import ServerAdapter
 from verl.workers.rollout.vllm.utils.vllm_utils import vLLMColocateWorkerExtension
 from verl.workers.rollout.vllm.vllm_async_server import vLLMHttpServer, vLLMReplica
 
@@ -13,7 +15,25 @@ from .sync import Qwen4Sync, capture_qsa
 class Qwen4WorkerExtension(vLLMColocateWorkerExtension):
     _qsa_capture = None
 
+    def __new__(cls, **kwargs):
+        worker = super().__new__(cls, **kwargs)
+        cfg = kwargs["vllm_config"]
+        # vLLM preserves the released architecture name. Enable verl's existing
+        # frozen-table loader and level-2 sleep tracking for that alias, too.
+        if "Qwen4MoeForConditionalGeneration" in cfg.model_config.architectures:
+            worker._is_engram_model = True
+        if (
+            cfg.engram_config
+            and cfg.engram_config.disk_offload
+            and not worker._engram_weights_loaded
+        ):
+            # vLLM's dummy disk loader skips binding the backing shards.
+            raise NotImplementedError("disk-backed Qwen4 PLE requires checkpoint initialization")
+        return worker
+
     def qwen4_commit(self, version):
+        if self._is_engram_model and not self._engram_weights_loaded:
+            raise RuntimeError("cannot publish Qwen4 weights before loading PLE")
         model = self.get_model()
         model.rlk_weight_version = version
         return model.rlk_weight_version
@@ -35,6 +55,17 @@ class Qwen4WorkerExtension(vLLMColocateWorkerExtension):
         # collective_rpc has no nested ndarray type hints. vLLM would
         # decode the shape/dtype/buffer descriptor as a list of fields.
         return {i: torch.cat(parts).cpu().numpy().tobytes() for i, parts in rows.items() if parts}
+
+
+class Qwen4ServerAdapter(ServerAdapter):
+    async def update_weights(
+        self, weights, global_steps=None, wire_format="named_tensors", **kwargs
+    ):
+        await super().update_weights(weights, global_steps, wire_format, **kwargs)
+        # verl omits the step only when waking unchanged weights after validation.
+        # The base adapter already completed IPC and cleared all caches.
+        if self._has_server and global_steps is None:
+            await self.server_handle.restore_weight_version.remote()
 
 
 class Qwen4Server(Qwen4Sync, vLLMHttpServer):
@@ -61,5 +92,6 @@ class Qwen4Replica(vLLMReplica):
 
 
 def register():
-    """Register in the current trainer process only, for a Qwen4-only rollout pool."""
+    """Register in the trainer and actor processes of a Qwen4-only rollout pool."""
+    _ROLLOUT_REGISTRY[("vllm", "async")] = f"{__name__}.Qwen4ServerAdapter"
     RolloutReplicaRegistry.register("vllm", lambda: Qwen4Replica)

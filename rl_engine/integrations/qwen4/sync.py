@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from types import SimpleNamespace
 
 import torch
 
@@ -37,6 +38,10 @@ def replay_targets(output, *, weight_version: int, num_tokens: int, device):
     if type(weight_version) is not int or output.extra_fields["global_steps"] != weight_version:
         raise ValueError("replay weight version mismatch")
     routes = torch.as_tensor(output.routed_experts)
+    # AgentLoopOutput.as_dict aligns R3 to prompt + response. Only its last
+    # unscored position may be the extra all-zero row.
+    if routes.shape == (num_tokens + 1, len(LAYER_TYPES), 8) and not routes[-1].any():
+        routes = routes[:-1]
     if routes.shape != (num_tokens, len(LAYER_TYPES), 8) or routes.dtype not in (
         torch.uint8,
         torch.int16,
@@ -72,21 +77,46 @@ def replay_targets(output, *, weight_version: int, num_tokens: int, device):
     return list(routes.to(device=device, dtype=torch.long).unbind(1)), targets
 
 
+def _veomni_selector(native, blocks, length, layer, pending):
+    """Supply ordered blocks before VeOmni expands them and adds the causal tail."""
+    offset = 0
+
+    def select(scores, visible, top_count):
+        nonlocal offset
+        end = offset + scores.shape[1]
+        if scores.shape[0] != 1 or scores.shape[-1] != length // 4 or end > length:
+            raise NotImplementedError("expected a single unsharded QSA trajectory")
+        ids = blocks[offset:end, :top_count].unsqueeze(0)
+        valid = ids >= 0
+        ids = ids.clamp_min(0).long()
+        # The final generated token has no rollout selection. Keep its native
+        # choice, just as verl's R3 controller does for an all-zero final row.
+        if end > len(blocks):
+            last, mask = native(scores[:, -1:], visible[:, -1:], top_count)
+            ids = torch.cat((ids, last), dim=1)
+            valid = torch.cat((valid, mask), dim=1)
+        offset = end
+        if end == length:
+            pending.remove(layer)
+        return ids, valid
+
+    return select
+
+
 @contextmanager
 def teacher_forced_replay(output, *, weight_version, input_ids, router, indexers):
-    """One full, unpadded forward. Use the same ordered indices on A and B.
-
-    The caller owns the installed R3 controller. Indexers must return vLLM's
-    (selection, prepared_q_and_gate) pair. Never bypass their cache writes.
-    """
+    """One unpadded forward with an installed R3 controller and exclusive indexers."""
     expected = output.extra_fields["qwen4_inputs"]
-    if input_ids.tolist() != expected:
+    full = len(input_ids) == len(expected) + 1
+    if input_ids.tolist() != (expected + [output.token_ids[-1]] if full else expected):
         raise ValueError("teacher-forced token IDs differ from rollout")
     routes, selections = replay_targets(
         output, weight_version=weight_version, num_tokens=len(expected), device=input_ids.device
     )
     if set(indexers) != set(QSA_LAYERS):
         raise ValueError("expected all QSA indexers")
+    if full:
+        routes = [torch.nn.functional.pad(ids, (0, 0, 0, 1)) for ids in routes]
     pending = set(indexers)
 
     def replace(layer, module, args, result):
@@ -101,12 +131,40 @@ def teacher_forced_replay(output, *, weight_version, input_ids, router, indexers
         stack.callback(router.clear)
         router.begin_microbatch(targets=routes)
         for layer, indexer in indexers.items():
-            hook = indexer.register_forward_hook(partial(replace, layer))
-            stack.callback(hook.remove)
+            if hasattr(indexer, "veomni_qsa_indexer"):
+                native = indexer.veomni_qsa_indexer
+                indexer.veomni_qsa_indexer = _veomni_selector(
+                    native, selections[layer], len(input_ids), layer, pending
+                )
+                stack.callback(setattr, indexer, "veomni_qsa_indexer", native)
+            else:
+                # vLLM returns (selection, prepared_q_and_gate). Never skip
+                # its indexer's cache writes or replace the prepared tensors.
+                hook = indexer.register_forward_hook(partial(replace, layer))
+                stack.callback(hook.remove)
         yield
         router.validate_replay()
         if pending:
             raise RuntimeError(f"missing QSA layers: {sorted(pending)}")
+
+
+def replay_actor_forward(model, trajectory, *, weight_version, router, **kwargs):
+    """Replay a single verl AgentLoopOutput.as_dict() on a VeOmni actor (SP=1)."""
+    tokens = torch.cat((trajectory["prompts"], trajectory["responses"]))
+    output = SimpleNamespace(
+        routed_experts=trajectory["routed_experts"],
+        extra_fields=trajectory["extra_fields"],
+        token_ids=trajectory["responses"].tolist(),
+    )
+    layers = model.get_decoder().layers
+    with teacher_forced_replay(
+        output,
+        weight_version=weight_version,
+        input_ids=tokens,
+        router=router,
+        indexers={i: layers[i].self_attn.indexer for i in QSA_LAYERS},
+    ):
+        return model(input_ids=tokens.unsqueeze(0), **kwargs)
 
 
 class Qwen4Sync:
@@ -160,6 +218,15 @@ class Qwen4Sync:
             or (self.global_steps is not None and global_steps <= self.global_steps)
         ):
             raise ValueError("expected an increasing Qwen4 weight version")
+        await self._publish(global_steps)
+
+    async def restore_weight_version(self):
+        """Resume the unchanged weights after colocated reward evaluation."""
+        if self._phase != "cleared" or self.global_steps is None:
+            raise RuntimeError("restore requires a committed version and a completed cache reset")
+        await self._publish(self.global_steps)
+
+    async def _publish(self, global_steps):
         self._phase = "publishing"
         try:
             acks = await self.collective_rpc("qwen4_commit", args=(global_steps,))
