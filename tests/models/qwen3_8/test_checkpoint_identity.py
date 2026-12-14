@@ -85,11 +85,12 @@ def _write_synthetic_checkpoint(
     if corrupt_file:
         file_records[0]["sha256"] = "0" * 64
     if corrupt_shard:
-        # Keep the pinned size equal to the file size: this isolates the
-        # hash-only mismatch from the size-only case below.
+        # Same length, different bytes: this isolates the hash-only mismatch
+        # and keeps the index total size consistent.
+        shard_path = tmp_path / shards[0]["filename"]
+        length = len(shard_path.read_bytes())
+        shard_path.write_bytes(b"x" * length)
         shards[0]["sha256"] = "0" * 64
-        (tmp_path / shards[0]["filename"]).write_bytes(b"tampered\n")
-        shards[0]["size_bytes"] = len(b"tampered\n")
     if index_shard is not None:
         weight_map["tensor.1"] = index_shard
         index_payload = json.dumps(
@@ -188,11 +189,14 @@ def test_manifest_none_selects_full_verification(tmp_path):
     assert result["shards_verified"] == 18
 
 
-def test_default_model_dir_skips_materialized_symlink(monkeypatch, tmp_path):
-    (tmp_path / "checkpoint_manifest.json").write_text(
-        "../../../rl_engine/models/qwen3_8/checkpoint_manifest.json",
-        encoding="utf-8",
-    )
+def test_default_model_dir_skips_non_json_manifest(monkeypatch, tmp_path):
+    target = tmp_path / "not-a-manifest.txt"
+    target.write_text("materialized symlink text, not JSON", encoding="utf-8")
+    link = tmp_path / "checkpoint_manifest.json"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("filesystem does not support symlinks")
     from rl_engine.models.qwen3_8 import checkpoint_identity as identity
 
     monkeypatch.setattr(identity, "_DEFAULT_MODEL_DIR", tmp_path)

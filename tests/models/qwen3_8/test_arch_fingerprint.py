@@ -81,6 +81,7 @@ def test_packaged_artifacts_match_configs():
 
 def test_load_release_config_rejects_changed_bytes(tmp_path):
     raw = json.loads(default_release_config_path().read_text(encoding="utf-8"))
+    raw["image_token_id"] += 1
     changed = tmp_path / "config.json"
     changed.write_text(json.dumps(raw, indent=2), encoding="utf-8")
     with pytest.raises(ArchFingerprintError, match="config_sha256"):
@@ -359,6 +360,8 @@ def test_rejects_changed_gdn_geometry():
 
 def test_rejects_changed_attention_geometry():
     config = _release_config()
+    committed = config["text_config"]["num_key_value_heads"]
+    assert committed != 8
     config["text_config"]["num_key_value_heads"] = 8
     with pytest.raises(ArchFingerprintError, match="num_key_value_heads"):
         validate_release_config(config)
