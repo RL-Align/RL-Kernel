@@ -270,7 +270,14 @@ def test_shared_projection_matches_prefix_suffix_and_reads_refit(monkeypatch):
 
     qkvz = projection(6144, 2048)
     qkvz.quant_method = latency.Qwen4ExpLowLatencyLinearMethod()
+    router = projection(256, 2048)
+    router.out_dtype = None
+    router.quant_method = latency.Qwen4ExpLowLatencyLinearMethod()
+    shared = SimpleNamespace(gate_up_proj=projection(512, 2048), down_proj=projection(2048, 256))
     layer = SimpleNamespace(
+        mlp=SimpleNamespace(
+            gate=router, shared_expert=shared, shared_expert_gate=projection(1, 2048)
+        ),
         attn_hyper_connection=hc,
         mlp_hyper_connection=SimpleNamespace(),
         linear_attn=SimpleNamespace(
@@ -293,7 +300,12 @@ def test_shared_projection_matches_prefix_suffix_and_reads_refit(monkeypatch):
 
     def run(x):
         _, mixed, injection = hc.mix(x)
-        return mixed, injection, qkvz.quant_method.apply(qkvz, mixed)
+        return (
+            mixed,
+            injection,
+            router.quant_method.apply(router, mixed),
+            qkvz.quant_method.apply(qkvz, mixed),
+        )
 
     rows = rand(2120, 8192)
     full = run(rows)
@@ -303,3 +315,50 @@ def test_shared_projection_matches_prefix_suffix_and_reads_refit(monkeypatch):
     assert torch.count_nonzero(tail[-1])
     qkvz.weight = torch.zeros_like(qkvz.weight)
     assert torch.count_nonzero(run(rows[-8:])[-1]) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
+def test_nvfp4_suffix_matches_full_prefill():
+    ops = pytest.importorskip("vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton")
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import qsa_store_nvfp4_cache
+    from vllm.platforms import current_platform
+
+    from rl_engine.integrations.qwen4.qsa import install_single_split
+
+    if not current_platform.has_device_capability(110):
+        pytest.skip("vLLM uses a different NVFP4 backend below SM110")
+
+    gen = torch.Generator(device="cuda").manual_seed(923)
+
+    def rand(heads):
+        return torch.randn(2048, heads, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+
+    # One TP2 partition. Each cache row stores 128 bytes and 16 scale bytes.
+    cache = torch.empty(16, 1, 128, 288, device="cuda", dtype=torch.uint8)
+    k, v = cache.transpose(1, 2).chunk(2, dim=-1)
+    positions = torch.arange(2048, device="cuda")
+    for bank in (k, v):
+        qsa_store_nvfp4_cache(bank, positions, rand(1))
+    query, gate = rand(8), rand(8)
+    table = torch.arange(16, device="cuda", dtype=torch.int32)[None]
+    blocks = torch.arange(512, device="cuda", dtype=torch.int32).repeat(2048, 1)
+    requests = torch.zeros(2048, device="cuda", dtype=torch.int32)
+    expected = torch.empty_like(query)
+    ops.qsa_nvfp4_triton(query, k, v, blocks, table, requests, positions, 4, expected, gate)
+    impl = SimpleNamespace(cache_head_size=144)
+    install_single_split(impl)
+    output = torch.empty_like(query[-8:])
+    impl.forward(
+        SimpleNamespace(indexer=SimpleNamespace(compress_ratio=4)),
+        query[-8:],
+        cache,
+        SimpleNamespace(num_actual_tokens=8, block_table=table),
+        output,
+        token_to_req=requests[-8:],
+        use_prefill_config=True,
+        output_gate=gate[-8:],
+        block_indices=blocks[-8:],
+        positions=positions[-8:],
+    )
+    assert torch.isfinite(output).all() and torch.count_nonzero(output)
+    assert torch.equal(output.view(torch.int16), expected[-8:].view(torch.int16))
