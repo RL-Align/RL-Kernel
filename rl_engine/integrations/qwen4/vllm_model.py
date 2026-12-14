@@ -14,6 +14,12 @@ class Qwen4ModelState(Qwen4ExpModelState):
     def custom_sampler(self, sampler):
         return Qwen4Sampler(sampler), None
 
+    def dummy_sampler_run(self, sampler, hidden_states):
+        # The padded QSA warmup can produce non-finite rows. Initialize only
+        # the runner's dummy sample buffer and retain both sampler warmup passes.
+        hidden_states.zero_()
+        return False
+
 
 class RlkQwen4ForConditionalGeneration(Qwen4ExpForConditionalGeneration):
     @staticmethod

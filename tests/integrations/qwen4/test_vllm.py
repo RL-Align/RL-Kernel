@@ -157,6 +157,16 @@ def test_stable_qsa_writes_vllm_buffer_and_preserves_prepared_tensors():
     assert torch.equal(actual, expected)
 
 
+def test_dummy_sampler_keeps_vllm_warmup_with_finite_rows():
+    pytest.importorskip("vllm.models.qwen4_exp.nvidia.model_state")
+    from rl_engine.integrations.qwen4.vllm_model import Qwen4ModelState
+
+    hidden = torch.full((1, 2048), torch.nan)
+    state = object.__new__(Qwen4ModelState)
+    assert state.dummy_sampler_run(None, hidden) is False
+    assert torch.isfinite(hidden).all()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip, reason="CUDA only")
 def test_training_gdn_checkpoint_and_decode(monkeypatch):
     pytest.importorskip("vllm")
