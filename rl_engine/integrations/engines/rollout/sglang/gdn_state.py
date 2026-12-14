@@ -104,7 +104,7 @@ def _with_gdn_forward(
             backend.req_to_token_pool, layer.layer_id, backend.forward_metadata
         )
 
-    # Hide the outer context even when the nested forward is not observed.
+    # Unobserved nested forwards must also hide the outer context.
     previous = getattr(_FORWARD_SCOPE, "current", None)
     _FORWARD_SCOPE.current = context
     try:
@@ -126,20 +126,19 @@ def _after_layer_cache(
     ):
         return
 
-    # Consume the match before the callback can re-enter the same cache lookup.
+    # Prevent duplicate delivery on reentrant cache lookups.
     _FORWARD_SCOPE.current = None
     state = GDNForwardState(
-        layer_id,
-        layer_cache.conv[0],
-        layer_cache.temporal,
-        context.metadata.mamba_cache_indices,
-        context.metadata.query_start_loc,
+        layer_id=layer_id,
+        conv_states=layer_cache.conv[0],
+        ssm_states=layer_cache.temporal,
+        cache_indices=context.metadata.mamba_cache_indices,
+        query_start_loc=context.metadata.query_start_loc,
     )
     try:
         consumer(state)
     except Exception as exc:
-        # Log without a traceback to avoid retaining borrowed tensors.
+        # Avoid retaining borrowed tensors through tracebacks.
         _LOGGER.error(
             "SGLang GDN state consumer failed at layer %d (%s)", layer_id, type(exc).__name__
         )
-    # Returning None from an AFTER hook preserves the native result.
