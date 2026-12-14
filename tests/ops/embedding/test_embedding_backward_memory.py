@@ -97,7 +97,7 @@ def test_embedding_backward_preserves_signed_zero(device, dtype):
     ref = _padded_reference(ids, grad, vocab, hidden)
 
     int_dtype = torch.int32 if dtype == torch.float32 else torch.int16
-    assert torch.equal(got.view(int_dtype), ref.view(int_dtype)), (
-        "raw-bit mismatch vs padded reference (signed-zero behavior changed)"
-    )
+    assert torch.equal(
+        got.view(int_dtype), ref.view(int_dtype)
+    ), "raw-bit mismatch vs padded reference (signed-zero behavior changed)"
     assert torch.equal(got, ref)
