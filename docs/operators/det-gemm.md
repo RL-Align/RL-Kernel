@@ -71,10 +71,12 @@ accum), the same mid-split K tree, no split-K. It builds for SM90, SM100 and
 SM120. It is **opt-in** because it is a different (not bitwise-equal) numerical
 path from the naive kernel:
 
-- Build: `KERNEL_ALIGN_DET_GEMM_TC=1 pip install -e .`
-  (backward-compatible alias: `KERNEL_ALIGN_DET_GEMM_SM90=1`). It uses a
-  det_gemm-specific macro (`RL_KERNEL_ENABLE_DET_GEMM_TC`) so enabling it does
-  not also compile the SM90 code paths in the MoE sources.
+- Build: `RL_KERNEL_REQUIRE_EXT=1 KERNEL_ALIGN_DET_GEMM_TC=1 python -m pip install --no-build-isolation -e .`
+  (install a matching CUDA-enabled PyTorch first; the alias is
+  `KERNEL_ALIGN_DET_GEMM_SM90=1`). `--no-build-isolation` lets the build use the
+  installed PyTorch, and `RL_KERNEL_REQUIRE_EXT=1` fails if `_C` cannot be built.
+  It uses a det_gemm-specific macro (`RL_KERNEL_ENABLE_DET_GEMM_TC`) so enabling it
+  does not also compile the SM90 code paths in the MoE sources.
 - Requires `N % 64 == 0` and `K % 32 == 0`. M need not be aligned: it is padded to
   the next multiple of 128 (e.g. M=129 → 256). **Every M uses the same kernel**,
   because M is the batch dimension and switching kernels by M would itself break
