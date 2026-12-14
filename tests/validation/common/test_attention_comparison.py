@@ -1113,3 +1113,67 @@ def test_operator_comparison_specs_register_attention():
 
     assert report.passed
     assert report.candidates[0].cases[0].op_class == "attention"
+
+
+def test_decode_append_applies_partial_rope_to_k_new():
+    from rl_engine.validation.common.attention_comparison import _decode_logical_qkv
+
+    generator = torch.Generator().manual_seed(72)
+    q = torch.randn(1, 4, 2, 8, generator=generator)
+    k_past = torch.randn(1, 2, 4, 8, generator=generator)
+    v_past = torch.randn(1, 2, 4, 8, generator=generator)
+    k_new = torch.randn(1, 2, 2, 8, generator=generator)
+    v_new = torch.randn(1, 2, 2, 8, generator=generator)
+    inputs = DecodeAttentionInputs(
+        q=q,
+        k_cache=k_past,
+        v_cache=v_past,
+        k_new=k_new,
+        v_new=v_new,
+        rope_rotary_dim=4,
+        metadata=DecodeKVCacheMetadata(
+            cache_position=torch.tensor([[104, 105]], dtype=torch.long),
+            kv_seq_lens=torch.tensor([4], dtype=torch.long),
+            block_table=torch.tensor([[0, 1]], dtype=torch.long),
+            global_token_positions=torch.tensor([[100, 101, 102, 103]], dtype=torch.long),
+            query_position_ids=torch.tensor([[104, 105]], dtype=torch.long),
+            key_position_ids=torch.tensor([[100, 101, 102, 103]], dtype=torch.long),
+            page_size=2,
+            q_rope_state="pre_rope",
+            k_cache_rope_state="pre_rope",
+            cp_block_owners=torch.tensor([[0, 1]], dtype=torch.long),
+            cp_world_size=2,
+        ),
+    )
+
+    _, key, _, _ = _decode_logical_qkv(inputs, 0)
+    rope = NativeRoPEOp()
+    past = rope.forward_fp32(
+        k_past,
+        torch.tensor([100, 101, 102, 103]),
+        theta=inputs.rope_theta,
+        rotary_dim=4,
+    )
+    new = rope.forward_fp32(
+        k_new,
+        torch.tensor([104, 105]),
+        theta=inputs.rope_theta,
+        rotary_dim=4,
+    )
+    assert torch.equal(key, torch.cat((past, new), dim=2))
+
+
+def test_rope_attention_rejects_non_integral_rotary_dim():
+    base = _comparison_inputs()
+    with pytest.raises(ValueError, match="rope_rotary_dim must be a positive integer"):
+        compare_single_gpu_rope_attention(
+            AttentionComparisonInputs(
+                q=base.q,
+                k=base.k,
+                v=base.v,
+                causal=True,
+                rope_positions=torch.arange(base.q.size(2), dtype=torch.long),
+                rope_theta=1_000_000.0,
+                rope_rotary_dim=4.0,
+            )
+        )
