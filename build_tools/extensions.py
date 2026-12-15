@@ -282,6 +282,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
+            # Kimi-K3.1 MoE combine / fan-in (16 routed + shared rows, fixed slot order).
+            cuda_sources.append("csrc/cuda/moe/k31_moe_combine.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
@@ -294,6 +296,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/linear_attn/kda_recurrent.cu")
             # Kimi-K3.1 operator trace deterministic GPU row fingerprint (RFC #924 item 06).
             cuda_sources.append("csrc/cuda/utils/k31_row_fingerprint.cu")
+            # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
+            cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
