@@ -132,6 +132,7 @@ def _make_collective(
     peer_signatures: list[tuple[Any, ...]] | None = None,
     peer_capacities: list[int] | None = None,
     max_size_bytes: int = 1024,
+    max_workspace_bytes: int | None = None,
 ) -> tuple[TorchDistributedDeterministicCollective, _FakeDistributed]:
     fake_dist = _FakeDistributed(
         peer_inputs,
@@ -145,6 +146,7 @@ def _make_collective(
         group=object(),
         device="cpu",
         max_size_bytes=max_size_bytes,
+        max_workspace_bytes=max_workspace_bytes,
     )
     return collective, fake_dist
 
@@ -454,6 +456,31 @@ def test_capacity_must_match_on_every_rank(monkeypatch: pytest.MonkeyPatch) -> N
         )
 
 
+def test_torch_distributed_collective_validates_and_enforces_max_workspace_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    peers = [torch.ones(2, 3), torch.ones(2, 3)]
+    for bad_budget in (0, -8, True, 1.5, "64"):
+        with pytest.raises(ValueError, match="max_workspace_bytes"):
+            _make_collective(
+                monkeypatch,
+                peers,
+                max_workspace_bytes=bad_budget,  # type: ignore[arg-type]
+            )
+
+    # Two ranks * 6 elements * 4 bytes = 48 bytes of gather workspace.
+    collective, fake_dist = _make_collective(
+        monkeypatch, peers, backend="nccl", max_workspace_bytes=47
+    )
+    assert collective.max_workspace_bytes == 47
+    with pytest.raises(ValueError, match="max_workspace_bytes=47"):
+        collective.all_reduce(peers[0])
+    assert fake_dist.tensor_transport_calls == 0
+
+    sufficient, _ = _make_collective(monkeypatch, peers, backend="nccl", max_workspace_bytes=48)
+    assert torch.equal(sufficient.all_reduce(peers[0]), torch.full((2, 3), 2.0))
+
+
 def test_validation_fails_closed_before_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     peers = [torch.ones(4, 2), torch.ones(4, 2)]
     collective, fake_dist = _make_collective(monkeypatch, peers, max_size_bytes=31)
@@ -545,7 +572,14 @@ def test_factory_dispatches_rocm_to_rccl(monkeypatch: pytest.MonkeyPatch) -> Non
     )
 
     assert result is sentinel
-    assert calls == [{"group": group, "device": "cuda:3", "max_size_bytes": 1234}]
+    assert calls == [
+        {
+            "group": group,
+            "device": "cuda:3",
+            "max_size_bytes": 1234,
+            "max_workspace_bytes": None,
+        }
+    ]
 
 
 def test_factory_preserves_existing_cuda_collective(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -567,4 +601,11 @@ def test_factory_preserves_existing_cuda_collective(monkeypatch: pytest.MonkeyPa
     )
 
     assert result is sentinel
-    assert calls == [{"group": group, "device": "cuda:1", "max_size_bytes": 4321}]
+    assert calls == [
+        {
+            "group": group,
+            "device": "cuda:1",
+            "max_size_bytes": 4321,
+            "max_workspace_bytes": None,
+        }
+    ]

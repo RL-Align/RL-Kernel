@@ -22,7 +22,7 @@ _COLLECTIVE_FRAME_METADATA_BYTES = 4 * 8
 _DIRECT_STAGING_MAX_BYTES = 256 * 1024
 _REDUCTION_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _REDUCTION_DTYPE_BYTES = {torch.float32: 4, torch.float16: 2, torch.bfloat16: 2}
-_COLLECTIVES: dict[tuple[int, int, int, int], Any] = {}
+_COLLECTIVES: dict[tuple[int, int, int, str, int | None, int | None], Any] = {}
 DETERMINISTIC_ALL_REDUCE_OP = "rl_kernel::deterministic_all_reduce_"
 DETERMINISTIC_STAGING_RESERVE_OP = "rl_kernel::deterministic_staging_reserve_"
 DETERMINISTIC_STAGED_ALL_REDUCE_OP = "rl_kernel::deterministic_staged_all_reduce"
@@ -1023,14 +1023,26 @@ def _explicit_device_type(device: torch.device | str | int | None) -> str | None
     return None
 
 
+def _validate_max_workspace_bytes(max_workspace_bytes: int | None) -> int | None:
+    if max_workspace_bytes is None:
+        return None
+    if isinstance(max_workspace_bytes, bool) or not isinstance(max_workspace_bytes, int):
+        raise ValueError("max_workspace_bytes must be a positive integer when provided")
+    if max_workspace_bytes <= 0:
+        raise ValueError("max_workspace_bytes must be positive")
+    return max_workspace_bytes
+
+
 def create_deterministic_collective(
     group: dist.ProcessGroup | None = None,
     device: torch.device | str | int | None = None,
     *,
     max_size_bytes: int = _DEFAULT_MAX_SIZE_BYTES,
+    max_workspace_bytes: int | None = None,
 ) -> Any:
     """Create the deterministic collective for the active accelerator."""
 
+    max_workspace_bytes = _validate_max_workspace_bytes(max_workspace_bytes)
     dev_type = _explicit_device_type(device)
     if (dev_type == "cuda" or not _npu_available()) and getattr(
         torch.version, "hip", None
@@ -1039,6 +1051,7 @@ def create_deterministic_collective(
             group=group,
             device=device,
             max_size_bytes=max_size_bytes,
+            max_workspace_bytes=max_workspace_bytes,
         )
 
     if dev_type == "npu" or (dev_type is None and _npu_available()):
@@ -1046,12 +1059,14 @@ def create_deterministic_collective(
             group=group,
             device=device,
             max_size_bytes=max_size_bytes,
+            max_workspace_bytes=max_workspace_bytes,
         )
 
     return DeterministicCollective(
         group=group,
         device=device,
         max_size_bytes=max_size_bytes,
+        max_workspace_bytes=max_workspace_bytes,
     )
 
 
@@ -1108,12 +1123,25 @@ def _normalize_group_device(
     return device_type, device_index, resolved_device
 
 
+def _cached_workspace_budget_matches(cached: Any, max_workspace_bytes: int | None) -> bool:
+    """Reject cache reuse when the cached workspace cap differs from the request."""
+    if max_workspace_bytes is None:
+        return True
+    cached_budget = getattr(cached, "max_workspace_bytes", None)
+    return (
+        not isinstance(cached_budget, bool)
+        and isinstance(cached_budget, int)
+        and cached_budget == max_workspace_bytes
+    )
+
+
 def collective_for_group(
     group: dist.ProcessGroup | None,
     *,
     min_size_bytes: int = 0,
     minimum_capacity_bytes: int = _DEFAULT_MAX_SIZE_BYTES,
     device: torch.device | str | int | None = None,
+    max_workspace_bytes: int | None = None,
 ) -> Any | None:
     """Return the process-local platform collective shared by hot-path ops."""
 
@@ -1123,6 +1151,7 @@ def collective_for_group(
         raise ValueError("min_size_bytes must be non-negative")
     if minimum_capacity_bytes <= 0:
         raise ValueError("minimum_capacity_bytes must be positive")
+    max_workspace_bytes = _validate_max_workspace_bytes(max_workspace_bytes)
 
     rank = dist.get_rank(group=group)
     world_size = dist.get_world_size(group=group)
@@ -1131,9 +1160,13 @@ def collective_for_group(
     device_type, device_index, resolved_device = _normalize_group_device(
         device, default_type=default_type
     )
-    key = (id(group), rank, world_size, device_type, device_index)
+    key = (id(group), rank, world_size, device_type, device_index, max_workspace_bytes)
     cached = _COLLECTIVES.get(key)
-    if cached is not None and cached.max_size_bytes >= min_size_bytes:
+    if (
+        cached is not None
+        and cached.max_size_bytes >= min_size_bytes
+        and _cached_workspace_budget_matches(cached, max_workspace_bytes)
+    ):
         return cached
     # Borrowers such as Attention autograd contexts can outlive this cache
     # entry. Replacing an undersized entry must not invalidate those live
@@ -1143,6 +1176,7 @@ def collective_for_group(
         group=group,
         device=resolved_device,
         max_size_bytes=max(minimum_capacity_bytes, min_size_bytes),
+        max_workspace_bytes=max_workspace_bytes,
     )
     _COLLECTIVES[key] = collective
     return collective

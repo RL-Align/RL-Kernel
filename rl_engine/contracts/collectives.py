@@ -109,6 +109,13 @@ class CollectiveKind(str, Enum):
     MERGE = "merge"
 
 
+_WORKSPACE_BOUND_KINDS: tuple[CollectiveKind, ...] = (
+    CollectiveKind.SUM,
+    CollectiveKind.ORDER_FREE,
+    CollectiveKind.MERGE,
+)
+
+
 class CollectiveOrder(str, Enum):
     # Balanced binary tree over rank indices; each tree add rounds in wire dtype
     # (matches CUDA ordered_add, ROCm balanced tree, and AscendC reduce kernel).
@@ -274,7 +281,7 @@ class CollectiveSpec:
         max_workspace_bytes: int | None = None
         if self.max_workspace_bytes is not None:
             max_workspace_bytes = _positive_int(self.max_workspace_bytes, "max_workspace_bytes")
-            if kind in (CollectiveKind.SUM, CollectiveKind.ORDER_FREE):
+            if kind in _WORKSPACE_BOUND_KINDS:
                 min_ws = min_gather_workspace_bytes(world_size, wire_dtype)
                 if max_workspace_bytes < min_ws:
                     raise CollectiveContractError(
@@ -410,12 +417,13 @@ class CollectiveSpec:
         if alignment_bytes is not None:
             _positive_int(alignment_bytes, "alignment_bytes")
         expected_dtype = dtype_name_to_torch(str(self.wire_dtype))
-        reference_device = expected_device if expected_device is not None else tensors[0].device
         for index, tensor in enumerate(tensors):
             if not isinstance(tensor, torch.Tensor):
                 raise CollectiveContractError(
                     f"tensor[{index}] must be a torch.Tensor; got {type(tensor)!r}"
                 )
+        reference_device = expected_device if expected_device is not None else tensors[0].device
+        for index, tensor in enumerate(tensors):
             if tensor.device != reference_device:
                 raise CollectiveContractError(
                     f"tensor[{index}] device mismatch: expected {reference_device}, "
@@ -544,7 +552,7 @@ class CollectiveBackendCapability:
         effective_workspace_cap = (
             min(effective_workspace_caps) if effective_workspace_caps else None
         )
-        if spec.kind in (CollectiveKind.SUM, CollectiveKind.ORDER_FREE):
+        if spec.kind in _WORKSPACE_BOUND_KINDS:
             if effective_workspace_cap is not None:
                 min_ws = min_gather_workspace_bytes(spec.world_size, spec.wire_dtype)
                 if effective_workspace_cap < min_ws:
@@ -835,6 +843,7 @@ def build_ascend_cp_attention_merge_spec(
     cp_world_size: int,
     wire_dtype: str | torch.dtype = "bf16",
     *,
+    max_workspace_bytes: int | None = None,
     strict: bool = True,
 ) -> CollectiveSpec:
     """Build a fail-closed CP attention (out, lse) merge contract bridged to attention.py.
@@ -858,6 +867,7 @@ def build_ascend_cp_attention_merge_spec(
         order=AttentionReductionOrder.GLOBAL_BLOCK_INDEX.value,
         downcast_at=AttentionDowncastPoint.FINAL_WRITE,
         profile=f"ascend-cp-attn-{AttentionMerge.ONLINE_SOFTMAX_LSE.value}-{resolved_wire}-v1",
+        max_workspace_bytes=max_workspace_bytes,
         strict=strict,
     )
 

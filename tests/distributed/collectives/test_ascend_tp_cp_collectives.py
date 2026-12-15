@@ -32,6 +32,7 @@ from rl_engine.contracts.collectives import (
     build_ascend_cp_gather_spec,
     build_ascend_tp_sum_spec,
     dispatch_collective_backend,
+    min_gather_workspace_bytes,
     resolve_cp_merge_accuracy_tolerance,
 )
 from rl_engine.contracts.operators.attention import (
@@ -1973,7 +1974,14 @@ def test_factory_respects_explicit_cuda_device_even_when_npu_available(
         group=group, device="cuda:1", max_size_bytes=4321
     )
     assert res_cuda is cuda_sentinel
-    assert cuda_calls == [{"group": group, "device": "cuda:1", "max_size_bytes": 4321}]
+    assert cuda_calls == [
+        {
+            "group": group,
+            "device": "cuda:1",
+            "max_size_bytes": 4321,
+            "max_workspace_bytes": None,
+        }
+    ]
     assert ascend_calls == []
 
     res_none = collectives_mod.create_deterministic_collective(
@@ -1985,8 +1993,8 @@ def test_factory_respects_explicit_cuda_device_even_when_npu_available(
     assert res_none is ascend_sentinel
     assert res_npu is ascend_sentinel
     assert ascend_calls == [
-        {"group": group, "device": None, "max_size_bytes": 1024},
-        {"group": group, "device": "npu:0", "max_size_bytes": 2048},
+        {"group": group, "device": None, "max_size_bytes": 1024, "max_workspace_bytes": None},
+        {"group": group, "device": "npu:0", "max_size_bytes": 2048, "max_workspace_bytes": None},
     ]
 
 
@@ -2786,3 +2794,309 @@ def test_multirank_gloo_strict_init_and_validate_signature_bypass_bounded_timeou
             p.join(timeout=5)
             pytest.fail(f"worker pid={p.pid} hung/timed out during strict bypass test")
         assert p.exitcode == 0, f"worker pid={p.pid} failed with exitcode={p.exitcode}"
+
+
+def test_ascend_direct_staging_view_api_parity_on_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OCR High #1: Ascend exposes bounded direct-staging views like CUDA/ROCm."""
+    peers = [torch.zeros(4, 2, dtype=torch.bfloat16) for _ in range(2)]
+    coll, _ = _make_ascend_sim(
+        monkeypatch,
+        peers,
+        max_size_bytes=64,
+        max_workspace_bytes=64,
+        enable_accounting=False,
+    )
+    assert callable(getattr(coll, "prepare_direct_staging_views", None))
+    assert callable(getattr(coll, "direct_staging_view", None))
+    assert coll.direct_staging_view((4, 2), dtype=torch.bfloat16) is None
+
+    # (4, 2) bf16 = 16B accepted; (8, 8) bf16 = 128B exceeds the 64B cap and is skipped.
+    coll.prepare_direct_staging_views([(4, 2), (8, 8), (0, 4), ()], dtype=torch.bfloat16)
+    view = coll.direct_staging_view((4, 2), dtype=torch.bfloat16)
+    assert isinstance(view, torch.Tensor)
+    assert view.shape == (4, 2)
+    assert view.dtype == torch.bfloat16
+    assert view.device == coll.device
+    assert view.is_contiguous()
+    view.fill_(3.0)
+    assert torch.equal(view, torch.full((4, 2), 3.0, dtype=torch.bfloat16))
+    assert coll.direct_staging_view((8, 8), dtype=torch.bfloat16) is None
+    empty_view = coll.direct_staging_view((0, 4), dtype=torch.bfloat16)
+    assert empty_view is not None and empty_view.shape == (0, 4)
+    scalar_view = coll.direct_staging_view((), dtype=torch.bfloat16)
+    assert scalar_view is not None and scalar_view.shape == ()
+    assert coll.direct_staging_view((4, 2), dtype=torch.float32) is None
+
+    # The 256 KiB direct-staging slot cap bounds views even with large capacity budgets.
+    large_coll, _ = _make_ascend_sim(
+        monkeypatch,
+        peers,
+        max_size_bytes=1024 * 1024,
+        max_workspace_bytes=1024 * 1024,
+        enable_accounting=False,
+    )
+    too_large_shape = (1024, 129)  # 264_192 bytes > 256 KiB direct-staging cap
+    large_coll.prepare_direct_staging_views([too_large_shape], dtype=torch.bfloat16)
+    assert large_coll.direct_staging_view(too_large_shape, dtype=torch.bfloat16) is None
+    with pytest.raises(TypeError, match="unsupported direct-staging dtype"):
+        large_coll.prepare_direct_staging_views([(1, 2)], dtype=torch.int32)
+    with pytest.raises(ValueError, match="non-negative"):
+        large_coll.prepare_direct_staging_views([(-1, 2)], dtype=torch.bfloat16)
+    large_coll.close()
+    assert large_coll.direct_staging_view((1, 2), dtype=torch.bfloat16) is None
+    with pytest.raises(RuntimeError, match="closed"):
+        large_coll.prepare_direct_staging_views([(1, 2)], dtype=torch.bfloat16)
+    coll.close()
+
+
+@pytest.mark.parametrize("bad_budget", [0, -1, True, 1.5, "1024"])
+def test_factory_rejects_invalid_max_workspace_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_budget: Any,
+) -> None:
+    """OCR High #1: factories validate max_workspace_bytes before dispatch."""
+    monkeypatch.setattr(collectives_mod.torch.version, "hip", None, raising=False)
+    with pytest.raises(ValueError, match="max_workspace_bytes"):
+        collectives_mod.create_deterministic_collective(max_workspace_bytes=bad_budget)
+
+    fake_dist = SimpleNamespace(get_rank=lambda group=None: 0, get_world_size=lambda group=None: 2)
+    monkeypatch.setattr(collectives_mod, "dist", fake_dist)
+    with pytest.raises(ValueError, match="max_workspace_bytes"):
+        collectives_mod.collective_for_group(object(), max_workspace_bytes=bad_budget)
+
+
+def test_factory_forwards_max_workspace_bytes_to_every_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OCR High #1: create_deterministic_collective forwards the workspace budget."""
+    group = object()
+    calls: dict[str, list[dict[str, Any]]] = {"rccl": [], "ascend": [], "cuda": []}
+
+    def make_fake(bucket: str) -> Any:
+        def fake(**kwargs: Any) -> Any:
+            calls[bucket].append(kwargs)
+            return bucket
+
+        return fake
+
+    monkeypatch.setattr(collectives_mod, "RCCLDeterministicCollective", make_fake("rccl"))
+    monkeypatch.setattr(collectives_mod, "AscendDeterministicCollective", make_fake("ascend"))
+    monkeypatch.setattr(collectives_mod, "DeterministicCollective", make_fake("cuda"))
+
+    monkeypatch.setattr(collectives_mod.torch.version, "hip", "6.3", raising=False)
+    assert (
+        collectives_mod.create_deterministic_collective(
+            group=group, device="cuda:0", max_size_bytes=1024, max_workspace_bytes=4096
+        )
+        == "rccl"
+    )
+
+    monkeypatch.setattr(collectives_mod.torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(collectives_mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(collectives_mod, "_npu_available", lambda: True)
+    assert (
+        collectives_mod.create_deterministic_collective(
+            group=group, device="npu:0", max_size_bytes=1024, max_workspace_bytes=4096
+        )
+        == "ascend"
+    )
+
+    monkeypatch.setattr(collectives_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(collectives_mod, "_npu_available", lambda: False)
+    assert (
+        collectives_mod.create_deterministic_collective(
+            group=group, device="cuda:0", max_size_bytes=1024, max_workspace_bytes=4096
+        )
+        == "cuda"
+    )
+
+    for bucket, device in (("rccl", "cuda:0"), ("ascend", "npu:0"), ("cuda", "cuda:0")):
+        assert calls[bucket] == [
+            {
+                "group": group,
+                "device": device,
+                "max_size_bytes": 1024,
+                "max_workspace_bytes": 4096,
+            }
+        ]
+
+
+def test_collective_for_group_forwards_and_caches_max_workspace_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OCR High #1: workspace budget is forwarded and part of cache validation."""
+    created: list[dict[str, Any]] = []
+
+    def fake_ascend(**kwargs: Any) -> Any:
+        created.append(kwargs)
+        budget = kwargs.get("max_workspace_bytes")
+        return SimpleNamespace(
+            max_size_bytes=kwargs["max_size_bytes"],
+            max_workspace_bytes=64 * 1024 * 1024 if budget is None else budget,
+            backend_id="fake_ascend",
+        )
+
+    fake_dist = SimpleNamespace(get_rank=lambda group=None: 0, get_world_size=lambda group=None: 2)
+    fake_npu = SimpleNamespace(current_device=lambda: 0)
+    monkeypatch.setattr(collectives_mod.torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(collectives_mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(collectives_mod, "_npu_available", lambda: True)
+    monkeypatch.setattr(collectives_mod, "AscendDeterministicCollective", fake_ascend)
+    monkeypatch.setattr(collectives_mod, "dist", fake_dist)
+    monkeypatch.setattr(collectives_mod.torch, "npu", fake_npu, raising=False)
+    collectives_mod._COLLECTIVES.clear()
+
+    group = object()
+    first = collectives_mod.collective_for_group(
+        group,
+        min_size_bytes=256,
+        minimum_capacity_bytes=1024,
+        max_workspace_bytes=2048,
+    )
+    assert created[-1]["max_workspace_bytes"] == 2048
+    assert first.max_size_bytes == 1024
+
+    # Same request reuses the cached entry without constructing another collective.
+    same = collectives_mod.collective_for_group(
+        group,
+        min_size_bytes=256,
+        minimum_capacity_bytes=1024,
+        max_workspace_bytes=2048,
+    )
+    assert same is first
+    assert len(created) == 1
+
+    # A different workspace budget must not reuse the cached collective.
+    second = collectives_mod.collective_for_group(
+        group,
+        min_size_bytes=256,
+        minimum_capacity_bytes=1024,
+        max_workspace_bytes=4096,
+    )
+    assert second is not first
+    assert created[-1]["max_workspace_bytes"] == 4096
+    assert len(created) == 2
+
+    # The default (None) budget is distinct from an explicit budget.
+    third = collectives_mod.collective_for_group(
+        group, min_size_bytes=256, minimum_capacity_bytes=1024
+    )
+    assert third is not first and third is not second
+    assert created[-1]["max_workspace_bytes"] is None
+    assert len(created) == 3
+
+    # Insufficient message capacity still forces recreation with the same budget.
+    fourth = collectives_mod.collective_for_group(
+        group,
+        min_size_bytes=4096,
+        minimum_capacity_bytes=1024,
+        max_workspace_bytes=2048,
+    )
+    assert fourth is not first
+    assert created[-1]["max_size_bytes"] == 4096
+    assert created[-1]["max_workspace_bytes"] == 2048
+    assert len(created) == 4
+
+    # A cached entry whose actual workspace budget differs from the request is rejected.
+    key = (id(group), 0, 2, "npu", 0, 4096)
+    for expected_count, stale_budget in enumerate((1024, 8192), start=5):
+        stale = SimpleNamespace(max_size_bytes=8192, max_workspace_bytes=stale_budget)
+        collectives_mod._COLLECTIVES[key] = stale
+        fresh = collectives_mod.collective_for_group(
+            group,
+            min_size_bytes=256,
+            minimum_capacity_bytes=1024,
+            max_workspace_bytes=4096,
+        )
+        assert fresh is not stale
+        assert created[-1]["max_workspace_bytes"] == 4096
+        assert len(created) == expected_count
+    collectives_mod._COLLECTIVES.clear()
+
+
+def test_validate_tensors_non_tensor_fails_closed_without_expected_device() -> None:
+    """OCR Medium #2: non-tensor inputs raise CollectiveContractError, not AttributeError."""
+    spec = build_ascend_tp_sum_spec("s", world_size=2, wire_dtype="bf16")
+    for bad in (None, 3, "tensor"):
+        with pytest.raises(CollectiveContractError, match=r"tensor\[0\] must be a torch.Tensor"):
+            spec.validate_tensors(bad)  # type: ignore[arg-type]
+    valid = torch.zeros(2, dtype=torch.bfloat16)
+    with pytest.raises(CollectiveContractError, match=r"tensor\[1\] must be a torch.Tensor"):
+        spec.validate_tensors(valid, None)  # type: ignore[arg-type]
+
+
+def test_merge_spec_and_compatibility_enforce_min_gather_workspace() -> None:
+    """OCR Medium #3: MERGE rejects workspace budgets below the gather floor."""
+    min_ws = min_gather_workspace_bytes(2, "bf16")
+    assert min_ws == 4
+    merge_kwargs: dict[str, Any] = {
+        "site": "layers.0.self_attn.cp_merge",
+        "group": "cp",
+        "kind": "merge",
+        "world_size": 2,
+        "wire_dtype": "bf16",
+        "acc_dtype": "fp32",
+        "order": "global_block_index",
+        "downcast_at": "final_write",
+        "profile": "ascend-cp-attn-online_softmax_lse-bf16-v1",
+    }
+    with pytest.raises(CollectiveContractError, match="minimum feasible gather workspace"):
+        CollectiveSpec(**merge_kwargs, max_workspace_bytes=min_ws - 1)
+    accepted = CollectiveSpec(**merge_kwargs, max_workspace_bytes=min_ws)
+    assert accepted.max_workspace_bytes == min_ws
+    with pytest.raises(CollectiveContractError, match="minimum feasible gather workspace"):
+        build_ascend_cp_attention_merge_spec(
+            "layers.0.self_attn.cp_merge",
+            cp_world_size=2,
+            wire_dtype="bf16",
+            max_workspace_bytes=min_ws - 1,
+        )
+    built_merge = build_ascend_cp_attention_merge_spec(
+        "layers.0.self_attn.cp_merge",
+        cp_world_size=2,
+        wire_dtype="bf16",
+        max_workspace_bytes=min_ws,
+    )
+    assert built_merge.max_workspace_bytes == min_ws
+
+    tiny_merge_cap = CollectiveBackendCapability(
+        backend_id="tiny_merge_cap",
+        platform="ascend",
+        supported_world_sizes=(1, 2, 4, 8),
+        supported_kinds=(CollectiveKind.MERGE,),
+        supported_orders=(CollectiveOrder.GLOBAL_BLOCK_INDEX,),
+        supported_wire_dtypes=("bf16", "fp32"),
+        max_message_bytes=1024 * 1024,
+        max_workspace_bytes=min_ws - 1,
+        supports_chunked_gather_fold=True,
+    )
+    merge_spec = build_ascend_cp_attention_merge_spec(
+        "layers.0.self_attn.cp_merge", cp_world_size=2, wire_dtype="bf16"
+    )
+    ok, reasons = tiny_merge_cap.check_compatibility(merge_spec, message_bytes=32)
+    assert not ok
+    assert any("minimum feasible gather workspace" in reason for reason in reasons)
+
+    ok_explicit, explicit_reasons = tiny_merge_cap.check_compatibility(
+        CollectiveSpec(**merge_kwargs, max_workspace_bytes=min_ws), message_bytes=32
+    )
+    assert not ok_explicit
+    assert any("minimum feasible gather workspace" in reason for reason in explicit_reasons)
+
+    sufficient_cap = CollectiveBackendCapability(
+        backend_id="sufficient_merge_cap",
+        platform="ascend",
+        supported_world_sizes=(1, 2, 4, 8),
+        supported_kinds=(CollectiveKind.MERGE,),
+        supported_orders=(CollectiveOrder.GLOBAL_BLOCK_INDEX,),
+        supported_wire_dtypes=("bf16", "fp32"),
+        max_message_bytes=1024 * 1024,
+        max_workspace_bytes=min_ws,
+        supports_chunked_gather_fold=True,
+    )
+    ok_sufficient, sufficient_reasons = sufficient_cap.check_compatibility(
+        CollectiveSpec(**merge_kwargs, max_workspace_bytes=min_ws), message_bytes=32
+    )
+    assert ok_sufficient, sufficient_reasons

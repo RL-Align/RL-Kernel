@@ -51,6 +51,7 @@ class TorchDistributedDeterministicCollective:
         device: torch.device | str | int | None = None,
         *,
         max_size_bytes: int = _DEFAULT_MAX_SIZE_BYTES,
+        max_workspace_bytes: int | None = None,
     ) -> None:
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError("torch.distributed must be initialized before collectives")
@@ -61,6 +62,12 @@ class TorchDistributedDeterministicCollective:
         try:
             if max_size_bytes <= 0:
                 raise ValueError("max_size_bytes must be positive")
+            if max_workspace_bytes is not None and (
+                isinstance(max_workspace_bytes, bool)
+                or not isinstance(max_workspace_bytes, int)
+                or max_workspace_bytes <= 0
+            ):
+                raise ValueError("max_workspace_bytes must be a positive integer when provided")
             if self.world_size not in _SUPPORTED_WORLD_SIZES:
                 raise ValueError(
                     "deterministic collectives require world_size in "
@@ -68,10 +75,14 @@ class TorchDistributedDeterministicCollective:
                 )
             self.device = self._normalize_device(device)
             self.max_size_bytes = int(max_size_bytes)
+            self.max_workspace_bytes: int | None = (
+                int(max_workspace_bytes) if max_workspace_bytes is not None else None
+            )
         except Exception as exc:
             local_error = exc
             self.device = torch.device("cpu")
             self.max_size_bytes = max_size_bytes
+            self.max_workspace_bytes = None
         self._backend = str(dist.get_backend(self.group)).lower()
         self._lock = threading.Lock()
         self._closed = False
@@ -594,6 +605,11 @@ class TorchDistributedDeterministicCollective:
 
     def _workspace_for(self, input: torch.Tensor, required_elements: int) -> torch.Tensor:
         required_bytes = required_elements * input.element_size()
+        if self.max_workspace_bytes is not None and required_bytes > self.max_workspace_bytes:
+            raise ValueError(
+                f"gather workspace requires {required_bytes} bytes but "
+                f"max_workspace_bytes={self.max_workspace_bytes}"
+            )
         workspace = self._workspace
         if workspace is None or workspace.numel() < required_bytes:
             workspace = torch.empty(required_bytes, dtype=torch.uint8, device=self.device)
@@ -690,6 +706,7 @@ class RCCLDeterministicCollective(TorchDistributedDeterministicCollective):
         device: torch.device | str | int | None = None,
         *,
         max_size_bytes: int = _DEFAULT_MAX_SIZE_BYTES,
+        max_workspace_bytes: int | None = None,
     ) -> None:
         if getattr(torch.version, "hip", None) is None:
             raise RuntimeError("RCCL deterministic collectives require a ROCm PyTorch build")
@@ -701,7 +718,12 @@ class RCCLDeterministicCollective(TorchDistributedDeterministicCollective):
                 raise ValueError(
                     f"RCCL deterministic collectives require a ROCm device, got {device!r}"
                 )
-        super().__init__(group=group, device=device, max_size_bytes=max_size_bytes)
+        super().__init__(
+            group=group,
+            device=device,
+            max_size_bytes=max_size_bytes,
+            max_workspace_bytes=max_workspace_bytes,
+        )
         if self.device.type != "cuda":
             raise ValueError(
                 f"RCCL deterministic collectives require a ROCm device, got {device!r}"
