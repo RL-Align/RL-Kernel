@@ -328,3 +328,37 @@ def test_large_sequence_head_grid(impl):
     ref, state = kda_sequence_reference(**tail, contract=contract)
     assert _rel(o[-1:], ref) < 0.01
     assert _rel(ht[-1:], state) < 2e-6
+
+
+@pytest.mark.parametrize("bad", ["h0", "ht", "g", "beta"])
+def test_native_forward_rejects_incomplete_buffers(bad):
+    from rl_engine.backends.cuda.linear_attn.kda import backend
+
+    x = _inputs(_contract(), [2])
+    if bad in ("g", "beta"):
+        x[bad] = x[bad][:1]
+    state = torch.zeros(1, 4, 128, 128, device=DEV)
+    with pytest.raises(RuntimeError, match="paired|must be"):
+        backend().kda_recurrent_fwd(
+            x["q"], x["k"], x["v"], x["g"], x["beta"], x["A_log"], x["dt_bias"],
+            x["cu_seqlens"].to(DEV, torch.int32), torch.empty_like(x["v"]),
+            state if bad == "h0" else None, None, state if bad == "ht" else None, None,
+            None, None, 0, -5.0, 1.0, 1e-6, True, 16,
+        )
+
+
+@pytest.mark.parametrize("bad", ["dv", "dh0", "dht"])
+def test_native_backward_rejects_short_gradients(bad):
+    from rl_engine.backends.cuda.linear_attn.kda import backend
+
+    x = _inputs(_contract(), [2])
+    state = torch.zeros(1, 4, 128, 128, device=DEV)
+    dv = torch.empty_like(x["v"], dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="invalid dout or dv|invalid state gradient"):
+        backend().kda_recurrent_bwd(
+            x["q"], x["k"], x["v"], x["g"], x["beta"], x["A_log"], x["dt_bias"],
+            x["cu_seqlens"].to(DEV, torch.int32), torch.zeros_like(x["v"]), state,
+            torch.zeros(1, device=DEV, dtype=torch.int64), state[:0] if bad == "dht" else None,
+            state, state, state, state, state, dv[:1] if bad == "dv" else dv,
+            state[:0] if bad == "dh0" else None, 0, -5.0, 1.0, 1e-6, True, 16,
+        )

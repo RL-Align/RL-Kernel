@@ -506,7 +506,11 @@ Params make_params(const torch::Tensor& q, const torch::Tensor& k, const torch::
                    double lower_bound, double scale, double eps, bool l2norm, int64_t ckpt_interval,
                    const std::optional<torch::Tensor>& ckpt,
                    const std::optional<torch::Tensor>& ckpt_off) {
-  for (auto* pair : {&q, &k, &v, &g, &beta, &A_log, &dt_bias, &cu}) check_cuda(*pair, "input");
+  for (auto* pair : {&q, &k, &v, &g, &beta, &A_log, &dt_bias, &cu}) {
+    check_cuda(*pair, "input");
+    TORCH_CHECK(pair->device() == q.device(), "kda: input device mismatch");
+  }
+  TORCH_CHECK(cu.dim() == 1 && cu.numel() >= 1, "kda: invalid cu_seqlens");
   TORCH_CHECK(q.dim() == 3 && k.sizes() == q.sizes(), "kda: q/k must be [T, H, K]");
   TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0), "kda: v must be [T, HV, V]");
   TORCH_CHECK(k.scalar_type() == q.scalar_type() && v.scalar_type() == q.scalar_type() &&
@@ -528,11 +532,11 @@ Params make_params(const torch::Tensor& q, const torch::Tensor& k, const torch::
   p.K = static_cast<int>(q.size(2));
   p.HV = static_cast<int>(v.size(1));
   p.V = static_cast<int>(v.size(2));
-  TORCH_CHECK(p.HV % p.H == 0, "kda: HV must be a multiple of H");
+  TORCH_CHECK(p.H > 0 && p.HV > 0 && p.HV % p.H == 0, "kda: HV must be a multiple of H");
   TORCH_CHECK(p.K == 64 || p.K == 128, "kda-recurrent-cuda-v1 supports K in {64, 128}");
   TORCH_CHECK(p.V == 64 || p.V == 128, "kda-recurrent-cuda-v1 supports V in {64, 128}");
-  TORCH_CHECK(g.dim() == 3 && g.size(1) == p.HV && g.size(2) == p.K, "kda: g must be [T, HV, K]");
-  TORCH_CHECK(beta.dim() == 2 && beta.size(1) == p.HV, "kda: beta must be [T, HV]");
+  TORCH_CHECK(g.dim() == 3 && g.size(0) == q.size(0) && g.size(1) == p.HV && g.size(2) == p.K, "kda: g must be [T, HV, K]");
+  TORCH_CHECK(beta.dim() == 2 && beta.size(0) == q.size(0) && beta.size(1) == p.HV, "kda: beta must be [T, HV]");
   TORCH_CHECK(A_log.numel() == p.HV && dt_bias.numel() == static_cast<int64_t>(p.HV) * p.K,
               "kda: A_log must be [HV] and dt_bias [HV * K]");
   TORCH_CHECK(gate_mode == 0 || gate_mode == 1, "kda: unknown gate mode");
@@ -549,6 +553,10 @@ Params make_params(const torch::Tensor& q, const torch::Tensor& k, const torch::
   p.pqs = p.pkn = p.pdecay = p.pbeta = nullptr;
   TORCH_CHECK(ckpt.has_value() == ckpt_off.has_value(), "kda: checkpoints and offsets must be paired");
   if (ckpt.has_value()) {
+    TORCH_CHECK(ckpt->device() == q.device() && ckpt_off->device() == q.device() &&
+                    ckpt_off->numel() == cu.numel() - 1 && ckpt->dim() == 4 &&
+                    ckpt->size(1) == p.HV && ckpt->size(2) == p.V && ckpt->size(3) == p.K,
+                "kda: invalid checkpoint geometry or device");
     check_cuda(*ckpt, "ckpt");
     check_cuda(*ckpt_off, "ckpt_offsets");
     TORCH_CHECK(ckpt->scalar_type() == torch::kFloat32, "kda: checkpoints must be FP32");
@@ -646,6 +654,7 @@ void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   float* htp = nullptr;
   const int64_t* hti = nullptr;
   auto check_state = [&](const torch::Tensor& s, const torch::Tensor& idx) {
+    TORCH_CHECK(s.device() == q.device() && idx.device() == q.device(), "kda: state device mismatch");
     check_cuda(s, "state");
     check_cuda(idx, "state index");
     TORCH_CHECK(s.scalar_type() == torch::kFloat32, "kda: the recurrent state must be FP32");
@@ -653,6 +662,8 @@ void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
                 "kda: state must be [slots, HV, V, K]");
     TORCH_CHECK(idx.scalar_type() == torch::kInt64 && idx.numel() == N, "kda: state index must be int64 [N]");
   };
+  TORCH_CHECK(h0.has_value() == h0_idx.has_value() && ht.has_value() == ht_idx.has_value(),
+              "kda: state and index must be paired");
   if (h0.has_value()) {
     check_state(*h0, *h0_idx);
     h0p = h0->data_ptr<float>();
@@ -701,10 +712,19 @@ void kda_recurrent_bwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   Params p = make_params(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, gate_mode, lower_bound,
                          scale, eps, l2norm, ckpt_interval, ckpt, ckpt_offsets);
   const int64_t N = cu_seqlens.numel() - 1;
+  TORCH_CHECK(dout.device() == q.device() && dv.sizes() == v.sizes(), "kda: invalid dout or dv");
+  for (const auto* state : {&dht, &dh0}) {
+    if (!state->has_value()) continue;
+    const auto& t = state->value();
+    TORCH_CHECK(t.device() == q.device() && t.scalar_type() == torch::kFloat32 &&
+                    t.dim() == 4 && t.size(0) == N && t.size(1) == p.HV &&
+                    t.size(2) == p.V && t.size(3) == p.K, "kda: invalid state gradient");
+  }
   check_cuda(dout, "dout");
   TORCH_CHECK(dout.scalar_type() == q.scalar_type() && dout.sizes() == v.sizes(),
               "kda: dout must match v");
   for (auto* t : {&scratch, &dqs, &dkn, &dgk, &dbeta, &dv}) {
+    TORCH_CHECK(t->device() == q.device(), "kda: grad device mismatch");
     check_cuda(*t, "grad buffer");
     TORCH_CHECK(t->scalar_type() == torch::kFloat32, "kda: grad buffers must be FP32");
   }
