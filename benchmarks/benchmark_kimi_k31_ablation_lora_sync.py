@@ -15,6 +15,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from rl_engine.validation.ablation.k31_lora_sync import (  # noqa: E402
+    LoRASliceIntegrityError,
     delta_diff_stats,
     golden_pack_expert_slice,
     pack_expert_slice,
@@ -49,6 +50,8 @@ def main() -> None:
     args = parser.parse_args()
     args.charts_dir.mkdir(parents=True, exist_ok=True)
     gpu_name = torch.cuda.get_device_name(0)
+    if "H20" not in gpu_name.split():
+        raise RuntimeError("This benchmark uses H20-specific hardware ceilings")
     print(f"Running K3.1 LoRA sync ablation validation on {gpu_name}")
 
     # 1. Parity verification
@@ -59,8 +62,21 @@ def main() -> None:
         eids = torch.tensor([7, 1, 4, 0], dtype=torch.int32, device="cuda")
         pc, dc = pack_expert_slice(a, b, eids, seed=50)
         pg, dg = golden_pack_expert_slice(a, b, eids, seed=50)
-        assert torch.equal(pc.cpu().view(torch.int16), pg.view(torch.int16))
-        assert torch.equal(dc.cpu(), dg)
+        if not torch.equal(pc.cpu().view(torch.int16), pg.view(torch.int16)) or not torch.equal(
+            dc.cpu(), dg
+        ):
+            raise RuntimeError("Pack/digest mismatch")
+        restored_a, restored_b = torch.zeros_like(a), torch.zeros_like(b)
+        unpack_verify_expert_slice(pc, dc, eids, restored_a, restored_b, seed=50)
+        if not torch.equal(restored_a[eids], a[eids]) or not torch.equal(restored_b[eids], b[eids]):
+            raise RuntimeError("Unpack mismatch")
+        pc.view(torch.int16)[0, 0] ^= 1
+        try:
+            unpack_verify_expert_slice(pc, dc, eids, restored_a, restored_b, seed=50)
+        except LoRASliceIntegrityError:
+            pass
+        else:
+            raise RuntimeError("Single-bit corruption went undetected")
 
     # 2. Full 896-expert pre/post-update ablation matrix
     arms = run_lora_sync_ablation_matrix(
@@ -73,6 +89,19 @@ def main() -> None:
         chunk_size=128,
         num_updates=3,
     )
+    strict = [arm for arm in arms if arm.arm_name.endswith("_same_version_strict")]
+    if len(strict) != 4 or any(arm.bit_mismatches for arm in strict):
+        raise RuntimeError("Strict pre/post-update parity failed")
+    expected = {
+        "post_update_stale_lag1": "sync_lag",
+        "post_update_partial_expert_slice": "partial_slice_lag",
+        "post_update_corrupted_slice": "slice_corruption",
+        "post_update_kernel_mismatch_only": "kernel_mismatch",
+        "post_update_combined_lag_and_kernel": "combined_lag_and_kernel",
+    }
+    causes = {arm.arm_name: arm.root_cause for arm in arms}
+    if any(causes.get(name) != cause for name, cause in expected.items()):
+        raise RuntimeError("Incorrect lag/kernel attribution")
     for arm in arms:
         print(
             f"[{arm.arm_name}] cause={arm.root_cause} bits={arm.bit_mismatches} "
@@ -124,7 +153,7 @@ def main() -> None:
         # Pack: 1x read + 1x write; Unpack: 2x read (verify+scatter) + 1x write
         total_rw_bytes = 2.0 * m * bytes_per_expert
         p_bw = (total_rw_bytes / (p_us * 1e-6)) / 1e12
-        u_bw = (total_rw_bytes / (u_us * 1e-6)) / 1e12
+        u_bw = (3.0 * m * bytes_per_expert / (u_us * 1e-6)) / 1e12
         pack_us.append(p_us)
         unpack_us.append(u_us)
         eager_pack_us.append(eg_us)
@@ -141,14 +170,17 @@ def main() -> None:
     # Delta diff stats benchmark on [8192, 7168] BF16
     ta = torch.randn((8192, 7168), device="cuda", dtype=torch.bfloat16)
     tb = ta.clone()
+    tb[:, ::32] += 1.0
     diff_us = _bench_us(lambda: delta_diff_stats(ta, tb))
-    eager_diff_us = _bench_us(
-        lambda: (
+    def eager_diff():
+        diff = (ta.float() - tb.float()).abs()
+        return (
             (ta.view(torch.int16) != tb.view(torch.int16)).sum(dim=-1),
-            (ta.float() - tb.float()).abs().max(dim=-1).values,
-            (ta.float() - tb.float()).abs().sum(dim=-1),
+            diff.max(dim=-1).values,
+            diff.sum(dim=-1),
         )
-    )
+
+    eager_diff_us = _bench_us(eager_diff)
     diff_tbps = ((2.0 * ta.numel() * 2) / (diff_us * 1e-6)) / 1e12
     print(
         f"DeltaDiff 8192x7168: CUDA={diff_us:.1f} us ({diff_tbps:.2f} TB/s) "
@@ -184,7 +216,7 @@ def main() -> None:
     ax1.set_title("Orthogonal Separation: Adapter Sync Lag vs Kernel Mismatch")
     ax1.legend(fontsize=8.2, loc="upper left")
     ax1.grid(axis="y", alpha=0.3)
-    for i, (lv, kv) in enumerate(zip(lag_vals, kern_vals)):
+    for i, (lv, kv) in enumerate(zip(lag_vals, kern_vals, strict=True)):
         if lv > 0.0:
             ax1.text(
                 i - w / 2, lv * 1.15, f"{lv:.2f}", ha="center", fontsize=6.8, fontweight="bold"
@@ -206,7 +238,7 @@ def main() -> None:
     ax2.set_ylim(0, max(bit_pct) * 1.25 if max(bit_pct) > 0 else 100)
     ax2.set_title("Per-Arm Bitwise Mismatch Rate (0.0% = Strict Aligned)")
     ax2.grid(axis="y", alpha=0.3)
-    for b, v in zip(bars, bit_pct):
+    for b, v in zip(bars, bit_pct, strict=True):
         ax2.text(
             b.get_x() + b.get_width() / 2,
             v + 1.5,
@@ -237,7 +269,7 @@ def main() -> None:
     ax1.set_title("896-Expert LoRA Slice Sync Latency (R=16, 3584<->3072)")
     ax1.legend(fontsize=8)
     ax1.grid(axis="y", alpha=0.3)
-    for i, (pu, eu) in enumerate(zip(pack_us, eager_pack_us)):
+    for i, (pu, eu) in enumerate(zip(pack_us, eager_pack_us, strict=True)):
         ax1.text(
             i - w3,
             pu + max(eager_pack_us) * 0.02,
@@ -307,7 +339,7 @@ def main() -> None:
         ax1.text(
             b.get_x() + b.get_width() / 2,
             0.5,
-            "PASS\n0 bit diff",
+            "PASS",
             ha="center",
             va="center",
             color="white",
@@ -321,7 +353,7 @@ def main() -> None:
     ax1.grid(axis="y", alpha=0.3)
 
     d_bars = ax2.bar(
-        ["CUDA\nk31_lora_delta_diff", "PyTorch Eager\n3-Pass Stats"],
+        ["CUDA\nk31_lora_delta_diff", "PyTorch Eager\nDiff Stats"],
         [diff_us, eager_diff_us],
         color=["#0891b2", "#94a3b8"],
         width=0.45,
@@ -330,7 +362,7 @@ def main() -> None:
     ax2.set_title(f"8192x7168 Diff Stats ({eager_diff_us / diff_us:.1f}x, {diff_tbps:.2f} TB/s)")
     ax2.set_ylim(0, max(eager_diff_us, diff_us) * 1.25)
     ax2.grid(axis="y", alpha=0.3)
-    for b, v in zip(d_bars, [diff_us, eager_diff_us]):
+    for b, v in zip(d_bars, [diff_us, eager_diff_us], strict=True):
         ax2.text(
             b.get_x() + b.get_width() / 2,
             v + max(eager_diff_us, diff_us) * 0.03,

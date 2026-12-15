@@ -515,6 +515,19 @@ __global__ void k31_lora_delta_diff_bf16_kernel(
 
 }  // namespace
 
+static void check_expert_slice(const torch::Tensor& a, const torch::Tensor& b,
+                               const torch::Tensor& ids) {
+    TORCH_CHECK(a.device() == b.device() && a.device() == ids.device(),
+                "adapter tensors and expert_ids must share a device");
+    TORCH_CHECK(a.dim() == 3 && b.dim() == 3 && a.size(0) == b.size(0) &&
+                    a.size(1) == b.size(2), "expected compatible [E,R,K] and [E,N,R] adapters");
+    TORCH_CHECK(ids.dim() == 1, "expert_ids must be one-dimensional");
+    if (ids.numel() > 0) {
+        TORCH_CHECK(at::logical_and(ids.ge(0), ids.lt(a.size(0))).all().item<bool>(),
+                    "expert_ids out of range");
+    }
+}
+
 std::vector<torch::Tensor> k31_lora_pack_expert_slice(
     torch::Tensor lora_a,
     torch::Tensor lora_b,
@@ -528,9 +541,7 @@ std::vector<torch::Tensor> k31_lora_pack_expert_slice(
                 "lora_a and lora_b must be bfloat16");
     TORCH_CHECK(expert_ids.scalar_type() == torch::kInt32 && expert_ids.dim() == 1,
                 "expert_ids must be 1D int32");
-    TORCH_CHECK(lora_a.dim() == 3 && lora_b.dim() == 3,
-                "lora_a [E, R, D_in] and lora_b [E, D_out, R] must be 3D");
-    TORCH_CHECK(lora_a.size(0) == lora_b.size(0), "expert count mismatch between lora_a and lora_b");
+    check_expert_slice(lora_a, lora_b, expert_ids);
 
     auto ac = lora_a.contiguous();
     auto bc = lora_b.contiguous();
@@ -591,6 +602,9 @@ std::vector<torch::Tensor> k31_lora_unpack_verify_expert_slice(
     TORCH_CHECK(dst_a.is_contiguous() && dst_b.is_contiguous(),
                 "dst_a and dst_b must be contiguous for in-place verified scatter");
 
+    check_expert_slice(dst_a, dst_b, expert_ids);
+    TORCH_CHECK(packed_in.device() == dst_a.device() && expected_digests.device() == dst_a.device(),
+                "packed_in and expected_digests must be on the destination device");
     auto pc = packed_in.contiguous();
     auto dc = expected_digests.contiguous();
     auto ec = expert_ids.contiguous();
@@ -637,6 +651,7 @@ std::vector<torch::Tensor> k31_lora_delta_diff_stats(
     torch::Tensor rollout_out
 ) {
     TORCH_CHECK(train_out.is_cuda() && rollout_out.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(train_out.device() == rollout_out.device(), "inputs must share a device");
     TORCH_CHECK(train_out.scalar_type() == torch::kBFloat16
                 && rollout_out.scalar_type() == torch::kBFloat16,
                 "train_out and rollout_out must be bfloat16");

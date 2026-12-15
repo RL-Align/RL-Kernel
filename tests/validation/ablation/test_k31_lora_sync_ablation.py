@@ -153,3 +153,20 @@ def test_full_lora_sync_ablation_matrix_896_experts() -> None:
     assert comb.root_cause == "combined_lag_and_kernel"
     assert comb.lag_component_max_abs_diff > 0.0
     assert comb.kernel_component_max_abs_diff > 0.0
+
+
+@requires_cuda
+@pytest.mark.parametrize("bad", [-1, 2])
+def test_invalid_expert_ids_rejected_before_scatter(bad):
+    a = torch.ones(2, 4, 8, dtype=torch.bfloat16, device="cuda")
+    b = torch.ones(2, 8, 4, dtype=torch.bfloat16, device="cuda")
+    ids = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    packed, digests = pack_expert_slice(a, b, ids)
+    ids[1] = bad
+    with pytest.raises(RuntimeError, match="expert_ids out of range"):
+        pack_expert_slice(a, b, ids)
+    a.zero_()
+    b.zero_()
+    with pytest.raises(RuntimeError, match="expert_ids out of range"):
+        unpack_verify_expert_slice(packed, digests, ids, a, b)
+    assert not a.any() and not b.any()
