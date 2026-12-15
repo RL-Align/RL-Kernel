@@ -764,3 +764,20 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_cp_zigzag_index_map(
+    cu_seqlens: torch.Tensor,
+    cp_world: int,
+    cp_rank: int,
+) -> list[torch.Tensor]: ...
+def k31_cp_exact_topk_merge(
+    cand_scores: torch.Tensor,
+    cand_global_ids: torch.Tensor,
+    top_k: int,
+    valid_min_id: torch.Tensor | None = None,
+    valid_max_id: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
+def k31_cp_kda_state_handoff(
+    chunk_decay: torch.Tensor,
+    chunk_state: torch.Tensor,
+    init_state: torch.Tensor | None = None,
+) -> list[torch.Tensor]: ...
