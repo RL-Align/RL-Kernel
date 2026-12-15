@@ -974,9 +974,7 @@ class EPForwardMappings:
         max_flat = self.num_tokens * self.top_k
         if self.num_valid_slots > 0:
             if int(vflat.min().item()) < 0 or int(vflat.max().item()) >= max_flat:
-                raise EPPlanError(
-                    f"valid_flat_indices out of bounds [0, {max_flat})"
-                )
+                raise EPPlanError(f"valid_flat_indices out of bounds [0, {max_flat})")
             # Strict ascending order guarantees both uniqueness and canonical (token, slot) order.
             if self.num_valid_slots > 1 and not bool((vflat[1:] > vflat[:-1]).all().item()):
                 raise EPPlanError(
@@ -1150,6 +1148,47 @@ class EPDispatchResult:
     recv_expert_ids: torch.Tensor
     recv_local_expert_ids: torch.Tensor
     saved_route: EPForwardMappings
+    request_digest: int = -1
+
+
+_UNSET_REQUEST_DIGEST = -1
+
+
+def _tensor_content_digest(tensor: torch.Tensor) -> bytes:
+    """Stable digest of a tensor's dtype, shape, and raw bytes (device-independent)."""
+    cpu = tensor.detach().to("cpu").contiguous()
+    digest = hashlib.sha256()
+    digest.update(f"{cpu.dtype}:{tuple(cpu.shape)}:".encode("ascii"))
+    if cpu.numel() > 0:
+        raw = cpu.view(torch.uint8)
+        try:
+            digest.update(raw.numpy().tobytes())
+        except Exception:
+            digest.update(bytes(raw.tolist()))
+    return digest.digest()
+
+
+def _local_request_digest(hidden_states: torch.Tensor, plan: EPDispatchPlan) -> int:
+    """Stable 63-bit digest of one rank's local forward request payload and route."""
+    mappings = plan.mappings
+    digest = hashlib.sha256()
+    digest.update(
+        f"ep_request_v1:{plan.plan_fingerprint()}:{mappings.topology.signature_hash()}:".encode(
+            "ascii"
+        )
+    )
+    digest.update(_tensor_content_digest(hidden_states))
+    return int.from_bytes(digest.digest()[:8], "big") & ((1 << 63) - 1)
+
+
+def _combine_request_digests(local_digests: Sequence[int], plan_fp: int) -> int:
+    """Combine ordered per-rank local digests into a cross-rank request instance digest."""
+    digest = hashlib.sha256()
+    digest.update(f"ep_request_global_v1:{plan_fp}:".encode("ascii"))
+    for value in local_digests:
+        digest.update(str(int(value)).encode("ascii"))
+        digest.update(b",")
+    return int.from_bytes(digest.digest()[:8], "big") & ((1 << 63) - 1)
 
 
 def _atomic_pre_transport_handshake(
@@ -1188,15 +1227,11 @@ def _atomic_pre_transport_handshake(
 
     stages = [int(gathered[r, 1].item()) for r in range(ws)]
     if len(set(stages)) != 1:
-        raise EPPlanError(
-            f"Cross-rank EP collective stage mismatch: per-rank stage_codes={stages}"
-        )
+        raise EPPlanError(f"Cross-rank EP collective stage mismatch: per-rank stage_codes={stages}")
 
     fps = [int(gathered[r, 2].item()) for r in range(ws)]
     if len(set(fps)) != 1:
-        raise EPPlanError(
-            f"Cross-rank EP {stage} plan fingerprint mismatch: per-rank values={fps}"
-        )
+        raise EPPlanError(f"Cross-rank EP {stage} plan fingerprint mismatch: per-rank values={fps}")
 
 
 def _validate_local_plan_inputs(
@@ -1475,9 +1510,7 @@ def build_ep_dispatch_plan(
     for col, fname in field_names:
         vals = [int(gathered_meta[r, col].item()) for r in range(ws)]
         if len(set(vals)) != 1:
-            raise EPPlanError(
-                f"Cross-rank EP contract mismatch on {fname}: per-rank values={vals}"
-            )
+            raise EPPlanError(f"Cross-rank EP contract mismatch on {fname}: per-rank values={vals}")
     reported_ranks = [int(gathered_meta[r, 2].item()) for r in range(ws)]
     if reported_ranks != list(range(ws)):
         raise EPPlanError(
@@ -1502,9 +1535,7 @@ def build_ep_dispatch_plan(
 
     local_ids = topology.local_expert_ids(rank)
     num_local_experts = len(local_ids)
-    global_to_local_lut = torch.full(
-        (topology.num_experts,), -1, dtype=torch.int64, device=device
-    )
+    global_to_local_lut = torch.full((topology.num_experts,), -1, dtype=torch.int64, device=device)
     for local_idx, global_eid in enumerate(local_ids):
         global_to_local_lut[global_eid] = local_idx
 
@@ -1583,6 +1614,7 @@ def dispatch(
     err_detail = ""
     plan_fp = -1
     plan_device = torch.device("cpu")
+    local_request_digest = _UNSET_REQUEST_DIGEST
 
     if not isinstance(plan, EPDispatchPlan):
         err_code = _ERR_PLAN_INVARIANT
@@ -1621,14 +1653,18 @@ def dispatch(
             )
         elif hidden_states.dtype != plan.dtype:
             err_code = _ERR_UNSUPPORTED_DTYPE
-            err_detail = (
-                f"hidden_states dtype ({hidden_states.dtype}) != plan.dtype ({plan.dtype})"
-            )
+            err_detail = f"hidden_states dtype ({hidden_states.dtype}) != plan.dtype ({plan.dtype})"
         elif hidden_states.device != plan_device:
             err_code = _ERR_DEVICE_MISMATCH
             err_detail = (
                 f"hidden_states device ({hidden_states.device}) != plan device ({plan_device})"
             )
+        if err_code == _ERR_NONE:
+            try:
+                local_request_digest = _local_request_digest(hidden_states, plan)
+            except Exception as exc:
+                err_code = _ERR_PLAN_INVARIANT
+                err_detail = f"failed to compute forward request digest: {exc}"
 
     _atomic_pre_transport_handshake(
         resolved_transport,
@@ -1639,6 +1675,15 @@ def dispatch(
         plan_fp=plan_fp,
         device=plan_device,
     )
+    if resolved_transport.world_size > 1:
+        local_vec = torch.tensor([local_request_digest], dtype=torch.int64, device=plan_device)
+        gathered = resolved_transport.all_gather_int64(local_vec).to("cpu")
+        if gathered.size(0) != resolved_transport.world_size:
+            raise EPPlanError("dispatch request-digest exchange returned inconsistent rank count")
+        digest_list = [int(gathered[r, 0].item()) for r in range(resolved_transport.world_size)]
+    else:
+        digest_list = [int(local_request_digest)]
+    request_digest = _combine_request_digests(digest_list, plan_fp)
 
     mappings = plan.mappings
     if dispatch_adapter is None:
@@ -1660,9 +1705,7 @@ def dispatch(
     if mappings.total_recv_slots > 0:
         expert_inputs = recv_buf.index_select(0, recv_expert_perm).contiguous()
         grouped_expert_ids = mappings._raw("recv_expert_ids").index_select(0, recv_expert_perm)
-        grouped_local_ids = mappings._raw("recv_local_expert_ids").index_select(
-            0, recv_expert_perm
-        )
+        grouped_local_ids = mappings._raw("recv_local_expert_ids").index_select(0, recv_expert_perm)
     else:
         expert_inputs = torch.empty(
             (0, plan.hidden_dim),
@@ -1679,6 +1722,7 @@ def dispatch(
         recv_expert_ids=grouped_expert_ids,
         recv_local_expert_ids=grouped_local_ids,
         saved_route=mappings,
+        request_digest=request_digest,
     )
 
 

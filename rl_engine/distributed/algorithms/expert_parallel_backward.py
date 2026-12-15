@@ -46,6 +46,7 @@ from typing import Any
 import torch
 
 from rl_engine.distributed.algorithms.expert_parallel import (
+    _ERROR_CODE_NAMES,
     _ERR_DEVICE_MISMATCH,
     _ERR_INPUT_SHAPE_DTYPE,
     _ERR_NONE,
@@ -56,11 +57,11 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     _SUPPORTED_COMBINE_ORDERS,
     _SUPPORTED_FLOAT_DTYPES,
     _SUPPORTED_INDEX_DTYPES,
+    _UNSET_REQUEST_DIGEST,
     EPDispatchPlan,
     EPDispatchResult,
     EPPlanError,
     EPTransport,
-    _atomic_pre_transport_handshake,
     _resolve_transport_for_handshake,
 )
 
@@ -335,10 +336,54 @@ def _stage_error_code(exc: BaseException) -> int:
     return _ERR_LOCAL_EXCEPTION
 
 
+def _backward_handshake(
+    transport: EPTransport,
+    *,
+    stage: str,
+    stage_code: int,
+    local_err_code: int,
+    local_err_detail: str,
+    plan_fp: int,
+    request_digest: int,
+    device: torch.device,
+) -> None:
+    """Atomic exchange of error status, stage, plan fingerprint, and forward request."""
+    ws = int(transport.world_size)
+    local_vec = torch.tensor(
+        [local_err_code, stage_code, plan_fp, request_digest],
+        dtype=torch.int64,
+        device=device,
+    )
+    gathered = transport.all_gather_int64(local_vec).to("cpu")
+    if gathered.size(0) != ws:
+        raise EPPlanError("EP backward handshake returned inconsistent rank count")
+    err_ranks = [
+        (r, int(gathered[r, 0].item()))
+        for r in range(ws)
+        if int(gathered[r, 0].item()) != _ERR_NONE
+    ]
+    if err_ranks:
+        summary = ", ".join(
+            f"rank {r}: {_ERROR_CODE_NAMES.get(code, f'code_{code}')}" for r, code in err_ranks
+        )
+        local_note = f" (local detail: {local_err_detail})" if local_err_detail else ""
+        raise EPPlanError(f"EP {stage} validation failed across ranks: {summary}{local_note}")
+    for col, name in (
+        (1, "stage"),
+        (2, "plan fingerprint"),
+        (3, "forward request instance"),
+    ):
+        values = [int(gathered[r, col].item()) for r in range(ws)]
+        if len(set(values)) != 1:
+            raise EPPlanError(f"Cross-rank EP {stage} {name} mismatch: per-rank values={values}")
+
+
 def dispatch_slot_gradients_to_experts(
     plan: EPDispatchPlan,
     slot_grads: torch.Tensor,
     transport: EPTransport | None = None,
+    *,
+    request_digest: int | None = None,
 ) -> torch.Tensor:
     """Route canonical ``[T, K, H]`` slot gradients to owning expert ranks.
 
@@ -350,8 +395,13 @@ def dispatch_slot_gradients_to_experts(
     err_detail = ""
     plan_fp = -1
     plan_device = torch.device("cpu")
+    handshake_request_digest = _UNSET_REQUEST_DIGEST if request_digest is None else request_digest
 
     try:
+        if isinstance(handshake_request_digest, bool) or not isinstance(
+            handshake_request_digest, int
+        ):
+            raise EPPlanError("request_digest must be an int or None")
         if not isinstance(plan, EPDispatchPlan):
             raise EPPlanError("plan must be an EPDispatchPlan instance")
         mappings = plan.mappings
@@ -382,13 +432,14 @@ def dispatch_slot_gradients_to_experts(
             err_code = _stage_error_code(exc)
         err_detail = str(exc)
 
-    _atomic_pre_transport_handshake(
+    _backward_handshake(
         resolved_transport,
         stage="backward_dispatch",
         stage_code=_STAGE_BACKWARD_DISPATCH,
         local_err_code=err_code,
         local_err_detail=err_detail,
         plan_fp=plan_fp,
+        request_digest=int(handshake_request_digest),
         device=plan_device,
     )
     if err_code != _ERR_NONE:
@@ -473,6 +524,7 @@ def return_expert_input_gradients(
     grouped_dx: torch.Tensor | None,
     transport: EPTransport | None = None,
     *,
+    request_digest: int | None = None,
     _local_error: BaseException | None = None,
 ) -> torch.Tensor:
     """Return local expert input gradients to origin ranks in canonical ``[T, K, H]``.
@@ -486,8 +538,13 @@ def return_expert_input_gradients(
     err_detail = ""
     plan_fp = -1
     plan_device = torch.device("cpu")
+    handshake_request_digest = _UNSET_REQUEST_DIGEST if request_digest is None else request_digest
 
     try:
+        if isinstance(handshake_request_digest, bool) or not isinstance(
+            handshake_request_digest, int
+        ):
+            raise EPPlanError("request_digest must be an int or None")
         if not isinstance(plan, EPDispatchPlan):
             raise EPPlanError("plan must be an EPDispatchPlan instance")
         mappings = plan.mappings
@@ -521,13 +578,14 @@ def return_expert_input_gradients(
             err_code = _stage_error_code(exc)
         err_detail = str(exc)
 
-    _atomic_pre_transport_handshake(
+    _backward_handshake(
         resolved_transport,
         stage="backward_return",
         stage_code=_STAGE_BACKWARD_RETURN,
         local_err_code=err_code,
         local_err_detail=err_detail,
         plan_fp=plan_fp,
+        request_digest=int(handshake_request_digest),
         device=plan_device,
     )
     if err_code != _ERR_NONE:
@@ -680,6 +738,7 @@ def ep_moe_backward(
     resolved_mask: torch.Tensor | None = None
     out_dtype: torch.dtype | None = None
     branches: tuple[torch.Tensor, ...] = ()
+    request_digest = _UNSET_REQUEST_DIGEST
 
     try:
         if not isinstance(plan, EPDispatchPlan):
@@ -706,6 +765,13 @@ def ep_moe_backward(
                 raise EPPlanError(
                     "dispatch_result.saved_route does not come from this forward plan"
                 )
+            if (
+                isinstance(dispatch_result.request_digest, bool)
+                or not isinstance(dispatch_result.request_digest, int)
+                or dispatch_result.request_digest == _UNSET_REQUEST_DIGEST
+            ):
+                raise EPPlanError("dispatch_result has no bound forward request instance digest")
+            request_digest = int(dispatch_result.request_digest)
             out_dtype = plan.dtype if output_dtype is None else output_dtype
             if not isinstance(out_dtype, torch.dtype):
                 raise EPPlanError(f"output_dtype must be a torch.dtype; got {out_dtype!r}")
@@ -766,13 +832,14 @@ def ep_moe_backward(
             err_code = _stage_error_code(exc)
         err_detail = str(exc)
 
-    _atomic_pre_transport_handshake(
+    _backward_handshake(
         resolved_transport,
         stage="backward_dispatch",
         stage_code=_STAGE_BACKWARD_DISPATCH,
         local_err_code=err_code,
         local_err_detail=err_detail,
         plan_fp=plan_fp,
+        request_digest=request_digest,
         device=plan_device,
     )
     if err_code != _ERR_NONE:
@@ -804,6 +871,7 @@ def ep_moe_backward(
         plan,
         grouped_dx,
         resolved_transport,
+        request_digest=request_digest,
         _local_error=vjp_error,
     )
 

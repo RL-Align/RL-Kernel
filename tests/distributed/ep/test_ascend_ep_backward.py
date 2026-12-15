@@ -9,6 +9,7 @@ import os
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -964,6 +965,132 @@ def test_backward_unilateral_errors_abort_all_ranks_and_retry_cleanly() -> None:
         _run_threaded(world_size, _mixed_plan_call)
     assert time.monotonic() - started < 5.0
     _assert_clean_retry()
+
+
+@pytest.mark.unit
+def test_backward_rejects_mixed_forward_requests_with_same_routing() -> None:
+    """Requests A/B share routing but differ in payload; mixing them must fail closed."""
+    world_size = 2
+    num_experts = 2
+    hidden_dim = 1
+    top_k = 1
+    dtype = torch.float32
+    fabric = SimulatedEPFabric(world_size)
+
+    def expert_fn(eid: int, x: torch.Tensor) -> torch.Tensor:
+        del eid
+        return (x.to(torch.float32) * x.to(torch.float32)).to(dtype=x.dtype)
+
+    def expert_vjp_fn(eid: int, x: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
+        del eid
+        return (2.0 * x.to(torch.float32) * dy.to(torch.float32)).to(dtype=dy.dtype)
+
+    # Mutual cross-rank routing: rank 0 token -> expert 1 (rank 1), rank 1 token ->
+    # expert 0 (rank 0). Request A x=(2, 7), request B x=(7, 2) -> expected dX A=(4, 14),
+    # B=(14, 4); mixing A on rank 0 with B on rank 1 would silently return (14, 4).
+    payloads = {"A": (2.0, 7.0), "B": (7.0, 2.0)}
+    state: dict[tuple[str, int], tuple] = {}
+    for name, values in payloads.items():
+        hidden_by_rank = {
+            rank: torch.tensor([[values[rank]]], dtype=dtype) for rank in range(world_size)
+        }
+
+        def _forward(rank: int, _hidden=hidden_by_rank, _name=name) -> None:
+            topo = EPTopology.contiguous(num_experts, world_size, rank)
+            transport = fabric.transport_for_rank(rank)
+            ids = torch.tensor([[1 if rank == 0 else 0]], dtype=torch.int64)
+            weights = torch.ones((1, top_k), dtype=dtype)
+            mask = torch.ones((1, top_k), dtype=torch.bool)
+            plan = build_ep_dispatch_plan(
+                topo,
+                ids,
+                topk_weights=weights,
+                valid_mask=mask,
+                hidden_dim=hidden_dim,
+                dtype=dtype,
+                transport=transport,
+            )
+            disp = dispatch(plan, _hidden[rank], transport)
+            exp_out = apply_local_experts(disp, expert_fn)
+            capture = _CaptureCombine()
+            forward = return_and_combine(
+                plan, exp_out, ids, weights, mask, transport, combine_adapter=capture
+            )
+            assert capture.slots is not None
+            state[(_name, rank)] = (
+                plan,
+                disp,
+                capture.slots,
+                ids,
+                weights,
+                mask,
+                _hidden[rank],
+                forward,
+            )
+
+        _run_threaded(world_size, _forward)
+
+    for rank in range(world_size):
+        plan_a, disp_a, *_ = state[("A", rank)]
+        plan_b, disp_b, *_ = state[("B", rank)]
+        assert plan_a.plan_fingerprint() == plan_b.plan_fingerprint()
+        assert disp_a.request_digest != disp_b.request_digest
+        assert disp_a.request_digest != -1
+
+    def _backward_call(name: str, rank: int) -> EPBackwardResult:
+        plan, disp, slots, ids, weights, mask, hidden, _ = state[(name, rank)]
+        transport = fabric.transport_for_rank(rank)
+        return ep_moe_backward(
+            plan,
+            disp,
+            grad_output=torch.ones_like(hidden),
+            slot_outputs=slots,
+            topk_ids=ids,
+            topk_weights=weights,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=transport,
+            output_dtype=dtype,
+        )
+
+    def _mixed_backward_call(rank: int) -> EPBackwardResult:
+        return _backward_call("A" if rank == 0 else "B", rank)
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _mixed_backward_call)
+    assert time.monotonic() - started < 5.0
+
+    expected = {"A": ((4.0,), (14.0,)), "B": ((14.0,), (4.0,))}
+    for name in ("A", "B"):
+        results = _run_threaded(world_size, lambda r, _name=name: _backward_call(_name, r))
+        for rank, result in enumerate(results):
+            expected_dx = torch.tensor([[expected[name][rank][0]]], dtype=dtype)
+            _assert_bitwise_equal(result.input_grad, expected_dx)
+            _, _, _, _, _, _, _, forward = state[(name, rank)]
+            # Forward values confirm the payload setup: 2^2=4, 7^2=49 summed per rank.
+            assert forward.shape == (1, hidden_dim)
+
+    # A dispatch result without a bound forward request digest must fail closed.
+    def _unset_digest_call(rank: int) -> EPBackwardResult:
+        plan, disp, slots, ids, weights, mask, hidden, _ = state[("A", rank)]
+        unset = replace(disp, request_digest=-1)
+        transport = fabric.transport_for_rank(rank)
+        return ep_moe_backward(
+            plan,
+            unset,
+            grad_output=torch.ones_like(hidden),
+            slot_outputs=slots,
+            topk_ids=ids,
+            topk_weights=weights,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=transport,
+            output_dtype=dtype,
+        )
+
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _unset_digest_call)
 
 
 @pytest.mark.unit
