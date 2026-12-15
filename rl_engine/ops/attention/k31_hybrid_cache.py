@@ -245,15 +245,32 @@ class K31HybridCacheConfig:
 
     def estimate_bytes_for_sequence(self, seq_len: int) -> dict[str, int]:
         """Exact byte footprint for one sequence of length ``seq_len``."""
-        kda_rec_per_layer = self.kda_num_heads * self.kda_head_dim_k * self.kda_head_dim_v * 4
-        kda_conv_per_layer = self.kda_num_heads * self.kda_conv_width * self.kda_head_dim_k * 4
+        if seq_len < 0:
+            raise HybridCacheContractError("negative sequence length")
+        kda_rec_per_layer = (
+            self.kda_num_heads * self.kda_head_dim_k * self.kda_head_dim_v
+            * self.kda_recurrent_dtype.itemsize
+        )
+        kda_conv_per_layer = (
+            self.kda_num_heads * self.kda_conv_width * self.kda_head_dim_k
+            * self.kda_conv_dtype.itemsize
+        )
         kda_bytes = self.num_kda_layers * (kda_rec_per_layer + kda_conv_per_layer)
 
         pages = (seq_len + self.block_size - 1) // self.block_size
         slots = pages * self.block_size
-        dsa_kv_per_layer = slots * self.dsa_latent_dim * 2
-        dsa_idx_k_per_layer = slots * self.dsa_index_heads * self.dsa_index_head_dim * 1
-        dsa_idx_s_per_layer = slots * self.dsa_index_heads * 4
+        dsa_kv_per_layer = (
+            slots * self.dsa_latent_dim
+            * self.dsa_kv_dtype.itemsize
+        )
+        dsa_idx_k_per_layer = (
+            slots * self.dsa_index_heads * self.dsa_index_head_dim
+            * self.dsa_index_k_dtype.itemsize
+        )
+        dsa_idx_s_per_layer = (
+            slots * self.dsa_index_heads
+            * self.dsa_index_scale_dtype.itemsize
+        )
         dsa_bytes = self.num_dsa_layers * (
             dsa_kv_per_layer + dsa_idx_k_per_layer + dsa_idx_s_per_layer
         )
@@ -302,6 +319,8 @@ class K31HybridStateCache:
     ) -> None:
         self.config = config
         self.device = torch.device(device)
+        if require_cuda_kernels and self.device.type != "cuda":
+            raise HybridCacheContractError("require_cuda_kernels needs a CUDA device")
         self.allow_fallback = not require_cuda_kernels
 
         self._kda_recurrent: dict[int, torch.Tensor] = {}
@@ -652,7 +671,7 @@ def dsa_cached_sparse_step_exact(
       - ``q_idx``: ``[T_q, H_idx, D_idx]`` FP32/BF16 indexer queries
       - ``q_latent``: ``[T_q, D_kv]`` BF16 latent queries
       - ``history_kv``: ``[T_hist, D_kv]`` BF16 gathered latent KV
-      - ``history_idx_k``: ``[T_hist, H_idx, D_idx]`` uint8 payload (signed [-128, 127] / 127)
+      - ``history_idx_k``: ``[T_hist, H_idx, D_idx]`` uint8 E4M3FN payload
       - ``history_idx_s``: ``[T_hist, H_idx]`` FP32 indexer scales
       - ``top_k``: number of sparse keys selected per query token
       - ``causal_lengths``: valid prefix length ``L_i`` for each query token ``i``
@@ -664,7 +683,9 @@ def dsa_cached_sparse_step_exact(
     device = q_idx.device
 
     # Decode raw uint8 FP8 payload deterministically into FP32 key representation.
-    k_signed = (history_idx_k.to(torch.int16) - 128).to(torch.float32) * (1.0 / 127.0)
+    if history_idx_k.dtype != torch.uint8:
+        raise HybridCacheContractError("expected raw uint8 E4M3FN payload")
+    k_signed = history_idx_k.view(torch.float8_e4m3fn).float()
     k_scaled = k_signed * history_idx_s.to(torch.float32).unsqueeze(-1)  # [T_hist, H_idx, D_idx]
     qf = q_idx.to(torch.float32)
     ql = q_latent.to(torch.float32)

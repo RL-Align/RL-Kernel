@@ -146,13 +146,9 @@ def _make_inputs(seq_len: int, cfg: K31HybridCacheConfig, device: torch.device, 
     dsa_kv = torch.randn((seq_len, cfg.dsa_latent_dim), generator=g).to(
         device=device, dtype=torch.bfloat16
     )
-    dsa_ik = torch.randint(
-        0,
-        256,
-        (seq_len, cfg.dsa_index_heads, cfg.dsa_index_head_dim),
-        generator=g,
-        dtype=torch.uint8,
-    ).to(device)
+    dsa_ik = torch.randn(
+        (seq_len, cfg.dsa_index_heads, cfg.dsa_index_head_dim), generator=g
+    ).to(device, torch.float8_e4m3fn).view(torch.uint8)
     dsa_is = (torch.rand((seq_len, cfg.dsa_index_heads), generator=g) + 0.1).to(device)
     return (
         q_kda,
@@ -385,3 +381,33 @@ class TestHybridCacheInvarianceContracts:
             cache, h_bad, *inp, chunk_sizes=[1] * (seq_len - pref), start_pos=pref
         )
         assert not torch.equal(k_ref[:, pref:], k_bad)
+
+
+@requires_cuda
+def test_e4m3_payload_sign_and_scale():
+    out, ids = dsa_cached_sparse_step_exact(
+        torch.ones(1, 1, 1, device="cuda"), torch.ones(1, 1, device="cuda"),
+        torch.tensor([[1], [2], [3]], dtype=torch.bfloat16, device="cuda"),
+        torch.tensor([[[0xB8]], [[0x38]], [[0x40]]], dtype=torch.uint8, device="cuda"),
+        torch.tensor([[1.0], [3.0], [1.0]], device="cuda"), top_k=1, causal_lengths=[3],
+    )
+    assert ids.item() == 1 and out.item() == 2
+
+
+@requires_cuda
+def test_long_dsa_grid():
+    slots = torch.arange(65536, device="cuda")
+    kv = torch.arange(65536, device="cuda", dtype=torch.float32).view(-1, 1)
+    keys, scales = kv.byte().unsqueeze(-1), kv.clone()
+    pool = [torch.empty_like(x).view(4096, 16, *x.shape[1:]) for x in (kv, keys, scales)]
+    dsa_cache_scatter(kv, keys, scales, *pool, slots, allow_fallback=False)
+    result = dsa_cache_gather(*pool, slots, allow_fallback=False)
+    assert all(torch.equal(a, b) for a, b in zip(result, (kv, keys, scales), strict=True))
+
+
+def test_cache_strict_cpu_and_invalid_length():
+    cfg = _small_hybrid_config()
+    with pytest.raises(HybridCacheContractError, match="CUDA device"):
+        K31HybridStateCache(cfg, device="cpu", require_cuda_kernels=True)
+    with pytest.raises(HybridCacheContractError, match="negative sequence"):
+        cfg.estimate_bytes_for_sequence(-1)

@@ -83,13 +83,9 @@ def _run_parity_checks() -> list[tuple[str, str, str, str]]:
     )
     dq_l = torch.randn((seq_len, cfg.dsa_latent_dim), generator=g).to(dev, torch.bfloat16)
     dkv = torch.randn((seq_len, cfg.dsa_latent_dim), generator=g).to(dev, torch.bfloat16)
-    dik = torch.randint(
-        0,
-        256,
-        (seq_len, cfg.dsa_index_heads, cfg.dsa_index_head_dim),
-        generator=g,
-        dtype=torch.uint8,
-    ).to(dev)
+    dik = torch.randn(
+        (seq_len, cfg.dsa_index_heads, cfg.dsa_index_head_dim), generator=g
+    ).to(dev, torch.float8_e4m3fn).view(torch.uint8)
     dis = (torch.rand((seq_len, cfg.dsa_index_heads), generator=g) + 0.1).to(dev)
 
     def run(handle, chunks, start_pos=0):
@@ -250,12 +246,11 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
         or_buf = torch.empty_like(sr)
         oc_buf = torch.empty_like(sc)
 
-        t_c = _cuda_time_us(
-            lambda sr=sr, sc=sc, pr=pool_r, pc=pool_c, sl=slots, ob=or_buf, oc=oc_buf: (
-                kda_state_scatter(sr, sc, pr, pc, sl, allow_fallback=False),
-                kda_state_gather(pr, pc, sl, ob, oc, allow_fallback=False),
-            )
-        )
+        def roundtrip_kda_state(sr=sr, sc=sc, pr=pool_r, pc=pool_c, sl=slots, ob=or_buf, oc=oc_buf):
+            kda_state_scatter(sr, sc, pr, pc, sl, allow_fallback=False)
+            kda_state_gather(pr, pc, sl, ob, oc, allow_fallback=False)
+
+        t_c = _cuda_time_us(roundtrip_kda_state)
 
         def eager_kda(sr=sr, sc=sc, pr=pool_r, pc=pool_c, sl=slots):
             valid = sl >= 0
@@ -292,12 +287,11 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
         oik = torch.empty_like(sik)
         ois = torch.empty_like(sis)
 
-        t_c = _cuda_time_us(
-            lambda skv=skv, sik=sik, sis=sis, sl=slots, okv=okv, oik=oik, ois=ois: (
-                dsa_cache_scatter(skv, sik, sis, pkv, pik, pis, sl, allow_fallback=False),
-                dsa_cache_gather(pkv, pik, pis, sl, okv, oik, ois, allow_fallback=False),
-            )
-        )
+        def roundtrip_dsa_cache(skv=skv, sik=sik, sis=sis, sl=slots, okv=okv, oik=oik, ois=ois):
+            dsa_cache_scatter(skv, sik, sis, pkv, pik, pis, sl, allow_fallback=False)
+            dsa_cache_gather(pkv, pik, pis, sl, okv, oik, ois, allow_fallback=False)
+
+        t_c = _cuda_time_us(roundtrip_dsa_cache)
 
         def eager_dsa(skv=skv, sik=sik, sis=sis, sl=slots):
             flat_kv = pkv.view(-1, 576)
@@ -321,7 +315,7 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
     w = 0.36
     ax1.bar(idx1 - w / 2, kda_cuda_us, width=w, label="CUDA k31_kda_state (S+G)", color="#1565c0")
     ax1.bar(idx1 + w / 2, kda_eager_us, width=w, label="PyTorch Eager Indexing", color="#ef6c00")
-    for i, (c, e) in enumerate(zip(kda_cuda_us, kda_eager_us)):
+    for i, (c, e) in enumerate(zip(kda_cuda_us, kda_eager_us, strict=True)):
         ax1.text(i, max(c, e) * 1.08, f"{e/c:.2f}x", ha="center", fontsize=8.5, fontweight="bold")
     ax1.set_xticks(idx1)
     ax1.set_xticklabels([str(b) for b in kda_batches])
@@ -335,7 +329,7 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
     idx2 = np.arange(len(dsa_tokens))
     ax2.bar(idx2 - w / 2, dsa_cuda_us, width=w, label="CUDA k31_dsa_cache (S+G)", color="#2e7d32")
     ax2.bar(idx2 + w / 2, dsa_eager_us, width=w, label="PyTorch Eager Indexing", color="#ef6c00")
-    for i, (c, e) in enumerate(zip(dsa_cuda_us, dsa_eager_us)):
+    for i, (c, e) in enumerate(zip(dsa_cuda_us, dsa_eager_us, strict=True)):
         ax2.text(i, max(c, e) * 1.08, f"{e/c:.2f}x", ha="center", fontsize=8.5, fontweight="bold")
     ax2.set_xticks(idx2)
     ax2.set_xticklabels([str(t) for t in dsa_tokens])
@@ -388,7 +382,9 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
             color="#2e7d32",
         )
     ax1.set_xticks(idx1)
-    ax1.set_xticklabels([f"B={b}\nT={t}" for b, t in zip(kda_batches, dsa_tokens)], fontsize=8.5)
+    ax1.set_xticklabels(
+        [f"B={b}\nT={t}" for b, t in zip(kda_batches, dsa_tokens, strict=True)], fontsize=8.5
+    )
     ax1.set_ylabel("Effective HBM Bandwidth (TB/s)")
     ax1.set_title("HBM Bandwidth Roofline (128-bit Vectorized Copy)")
     ax1.set_ylim(0, H20_HBM_TBS * 1.22)
@@ -433,13 +429,13 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
     plt.close(fig)
 
     print("KDA Summary (H20):")
-    for b, c, e, bw in zip(kda_batches, kda_cuda_us, kda_eager_us, kda_bw):
+    for b, c, e, bw in zip(kda_batches, kda_cuda_us, kda_eager_us, kda_bw, strict=True):
         print(
             f"  B={b:2d}: cuda={c:7.1f} us, eager={e:7.1f} us, "
             f"speedup={e/c:.2f}x, bw={bw:.2f} TB/s"
         )
     print("DSA Summary (H20):")
-    for t, c, e, bw in zip(dsa_tokens, dsa_cuda_us, dsa_eager_us, dsa_bw):
+    for t, c, e, bw in zip(dsa_tokens, dsa_cuda_us, dsa_eager_us, dsa_bw, strict=True):
         print(
             f"  T={t:4d}: cuda={c:7.1f} us, eager={e:7.1f} us, "
             f"speedup={e/c:.2f}x, bw={bw:.2f} TB/s"
