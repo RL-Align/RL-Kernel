@@ -1125,3 +1125,36 @@ def test_invocation_rejects_invalid_worker_identity(tmp_path, invocation):
         for line in _provider_batch(path)
     ]
     assert _both_provider_consumers(tmp_path, config, records) == (False, False)
+
+
+@pytest.mark.parametrize("present_replica", [0, 1])
+def test_invocation_rejects_missing_data_parallel_replica(present_replica):
+    path = run.RL_KERNEL_LINEAR_LOGP_PROVIDER_PATHS[0]
+    batches = _provider_batch(path, data_parallel_rank=present_replica)
+    assert not run.provider_execution_matches(
+        run.provider_execution_records("".join(batches)),
+        path,
+        "strict",
+        run.STRICT_LINEAR_LOGP_BACKEND_ID,
+        tp=4,
+        cp=2,
+        dp_size=2,
+        padded_vocab_size=152064,
+    )
+
+
+@pytest.mark.parametrize("cp_is_merge_axis", [False, True, None])
+def test_provider_evidence_enforces_cp_is_merge_axis_false_for_cp_gt_1(tmp_path, cp_is_merge_axis):
+    config = run.load_config(run.DEFAULT_CONFIG)
+    path = config["linear_logp_provider"]["path"]
+
+    def amend(contract, _request):
+        if cp_is_merge_axis is None:
+            del contract["reduction"]["cp_is_merge_axis"]
+        else:
+            contract["reduction"]["cp_is_merge_axis"] = cp_is_merge_axis
+
+    assert _both_provider_consumers(tmp_path, config, _provider_batch(path, amend=amend)) == (
+        cp_is_merge_axis is False,
+        cp_is_merge_axis is False,
+    )

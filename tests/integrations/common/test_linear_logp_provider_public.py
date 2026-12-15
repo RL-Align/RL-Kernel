@@ -701,3 +701,154 @@ def test_common_provider_does_not_interpret_vime_temperature_metadata(monkeypatc
     assert temperatures == [0.7, None]
     assert request.temperature == 0.7
     assert request.metadata == {"logits_are_temperature_scaled": True}
+
+
+def test_merge_tp_local_logp_local_only_supports_multiple_vocab_summaries(monkeypatch):
+    from rl_engine.reference.logprob.linear_logp import _merge_tp_local_logp
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    logits = torch.tensor(
+        [
+            [0.2, -0.4, 1.1, 0.0, -0.7, 0.5],
+            [-0.3, 0.8, -0.1, 0.6, 0.2, -0.5],
+        ],
+        dtype=torch.float32,
+    )
+    targets = torch.tensor([4, 1], dtype=torch.long)
+    shard_bounds = ((0, 2), (2, 4), (4, 6))
+    local_lses = []
+    local_targets = []
+    for start, end in shard_bounds:
+        tile = logits[:, start:end]
+        local_lses.append(torch.logsumexp(tile, dim=-1))
+        owns = (targets >= start) & (targets < end)
+        safe_idx = (targets - start).clamp(0, tile.size(1) - 1)
+        picked = tile.gather(1, safe_idx.unsqueeze(1)).squeeze(1)
+        local_targets.append(torch.where(owns, picked, torch.zeros_like(picked)))
+
+    with _forbid_world_calls():
+        logp, global_lse = _merge_tp_local_logp(
+            torch.stack(local_lses, dim=0),
+            torch.stack(local_targets, dim=0),
+            tp_group=None,
+            local_only=True,
+        )
+
+    expected_lse = torch.logsumexp(logits, dim=-1)
+    expected_logp = logits.gather(1, targets.unsqueeze(1)).squeeze(1) - expected_lse
+    torch.testing.assert_close(global_lse, expected_lse)
+    torch.testing.assert_close(logp, expected_logp)
+
+
+@pytest.mark.parametrize(
+    ("tp_rank", "tp_world_size", "partition_fields", "match"),
+    [
+        (
+            1,
+            2,
+            {"local_start": 0, "local_size": 6, "padded_size": 12, "real_size": 10},
+            "rank-contiguous",
+        ),
+        (
+            0,
+            1,
+            {"local_start": 0, "local_size": 5, "padded_size": 6, "real_size": 5},
+            "rank-contiguous",
+        ),
+        (
+            0,
+            2,
+            {"local_start": 0, "local_size": 6, "padded_size": 13, "real_size": 10},
+            "cover padded_vocab_size",
+        ),
+        (
+            0,
+            2,
+            {"local_start": 0, "local_size": 6, "padded_size": 10, "real_size": 10},
+            "cover padded_vocab_size",
+        ),
+        (
+            0,
+            1,
+            {"local_start": 0, "local_size": 6, "padded_size": 6, "real_size": 7},
+            "real_vocab_size must not exceed padded_vocab_size",
+        ),
+        (
+            0,
+            1,
+            {"local_start": True, "local_size": 6, "padded_size": 6, "real_size": 5},
+            "local_start must be an integer",
+        ),
+    ],
+)
+def test_structural_logp_rejects_invalid_vocab_partition(
+    tp_rank, tp_world_size, partition_fields, match
+):
+    group = types.SimpleNamespace(rank=lambda: tp_rank, size=lambda: tp_world_size)
+    request = _structural_request(tensor_parallel_group=group)
+    request.context.vocab_partition = types.SimpleNamespace(**partition_fields)
+
+    with pytest.raises(common_provider.LinearLogpProviderUnavailable, match=match):
+        common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
+
+
+def test_provider_strict_mode_reads_committed_env_during_install_transaction(monkeypatch):
+    from rl_engine.integrations.common import state
+
+    monkeypatch.setenv("RL_KERNEL_MODE", "auto")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "0")
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "0")
+    dense_request = _structural_request(
+        context=None,
+        logits=torch.zeros(2, 6),
+        metadata={"real_vocab_size": 5, "padded_vocab_size": 6, "num_vocab_tiles": 1},
+    )
+
+    publish = state.MegatronInstallTransaction.publish_environment
+    observed = {}
+
+    def publish_then_abort(tx):
+        publish(tx)
+        assert os.environ["RL_KERNEL_MODE"] == "strict"
+        observed["helper_strict"] = common_provider._linear_logp_strict_enabled()
+        observed["common_role"] = common_provider.provider(dense_request).provenance["execution"][
+            "role"
+        ]
+        observed["vime_role"] = vime_provider.provider(dense_request).provenance["execution"][
+            "role"
+        ]
+        raise RuntimeError("abort install")
+
+    def execute_during_publish(request):
+        with pytest.raises(RuntimeError, match="abort install"):
+            with state.megatron_installation() as tx:
+                tx.pending_env.update(
+                    RL_KERNEL_MODE="strict",
+                    RL_KERNEL_LINEAR_LOGP_STRICT="1",
+                    VIME_RL_KERNEL_STRICT="1",
+                )
+        return original_impl(request)
+
+    monkeypatch.setattr(state.MegatronInstallTransaction, "publish_environment", publish_then_abort)
+    original_impl = common_provider._provider_impl
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(
+            common_provider,
+            "_provider_impl",
+            lambda req, **kw: (
+                original_impl(req, **kw)
+                if state._STAGED is not None
+                else execute_during_publish(req)
+            ),
+        )
+        result = common_provider.provider(dense_request)
+
+    assert result.provenance["execution"]["role"] == "common_linear_logp"
+    assert observed == {
+        "helper_strict": False,
+        "common_role": "common_linear_logp",
+        "vime_role": "vime_training_linear_logp",
+    }
+    assert os.environ["RL_KERNEL_MODE"] == "auto"
+    assert state._STAGED is None

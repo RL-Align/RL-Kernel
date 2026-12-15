@@ -10,7 +10,9 @@ owns the numerical backend, TP reduction, and provenance.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -49,6 +51,10 @@ class LinearLogpResult:
 
 _DEFAULT_STRICT_LINEAR_LOGP: Any | None = None
 _REQUEST_TEMPERATURE = object()
+_UNSET_ENV = "__rl_kernel_env_unset__"
+_COMMITTED_STRICT_ENV: ContextVar[tuple[str, str] | None] = ContextVar(
+    "_COMMITTED_STRICT_ENV", default=None
+)
 
 
 def _default_strict_linear_logp() -> Any:
@@ -161,7 +167,7 @@ def _tile_count(metadata: Mapping[str, Any], padded_vocab_size: int) -> int:
 
 
 def _vocab_partition(
-    request: Any, logits: torch.Tensor, tp_rank: int, tp_world_size: int
+    request: Any, local_vocab_width: int, tp_rank: int, tp_world_size: int
 ) -> tuple[int, int, int, int]:
     metadata = _metadata(request)
     context = getattr(request, "context", None)
@@ -172,28 +178,36 @@ def _vocab_partition(
         real_vocab_size = getattr(partition, "real_size", None)
         padded_vocab_size = getattr(partition, "padded_size", None)
     else:
-        local_start = tp_rank * logits.shape[1]
-        local_size = logits.shape[1]
+        local_start = tp_rank * local_vocab_width
+        local_size = local_vocab_width
         real_vocab_size = metadata.get("real_vocab_size")
         padded_vocab_size = metadata.get("padded_vocab_size")
 
     local_start = 0 if local_start is None else local_start
-    local_size = logits.shape[1] if local_size is None else local_size
+    local_size = local_vocab_width if local_size is None else local_size
+    if isinstance(local_start, bool) or not isinstance(local_start, int):
+        raise LinearLogpProviderUnavailable(
+            f"linear_logp vocab local_start must be an integer; got {local_start!r}"
+        )
+    if isinstance(local_size, bool) or not isinstance(local_size, int):
+        raise LinearLogpProviderUnavailable(
+            f"linear_logp vocab local_size must be an integer; got {local_size!r}"
+        )
     real_vocab_size = _as_positive_int(real_vocab_size, "real_vocab_size")
     padded_vocab_size = _as_positive_int(padded_vocab_size, "padded_vocab_size")
-    if local_start != tp_rank * logits.shape[1] or local_size != logits.shape[1]:
+    if local_start != tp_rank * local_vocab_width or local_size != local_vocab_width:
         raise LinearLogpProviderUnavailable(
             "linear_logp vocabulary partition must be rank-contiguous and match local logits: "
-            f"start={local_start}, local={local_size}, rank={tp_rank}, width={logits.shape[1]}"
+            f"start={local_start}, local={local_size}, rank={tp_rank}, width={local_vocab_width}"
         )
-    if logits.shape[1] * tp_world_size != padded_vocab_size:
+    if local_vocab_width * tp_world_size != padded_vocab_size:
         raise LinearLogpProviderUnavailable(
             "local vocab width and TP group do not cover padded_vocab_size exactly: "
-            f"{logits.shape[1]} * {tp_world_size} != {padded_vocab_size}"
+            f"{local_vocab_width} * {tp_world_size} != {padded_vocab_size}"
         )
     if real_vocab_size > padded_vocab_size:
         raise LinearLogpProviderUnavailable("real_vocab_size must not exceed padded_vocab_size")
-    return local_start, logits.shape[1], real_vocab_size, padded_vocab_size
+    return local_start, local_vocab_width, real_vocab_size, padded_vocab_size
 
 
 def _contract_for_request(request: Any) -> tuple[LogprobContract, int]:
@@ -220,7 +234,7 @@ def _contract_for_request(request: Any) -> tuple[LogprobContract, int]:
     _validate_tp_metadata(metadata, tp_rank, tp_world_size)
 
     _local_start, local_size, real_vocab_size, padded_vocab_size = _vocab_partition(
-        request, logits, tp_rank, tp_world_size
+        request, logits.shape[1], tp_rank, tp_world_size
     )
     contract = _training_logprob_contract(
         logits,
@@ -305,11 +319,34 @@ def _metric_entropy_from_strict_lse(
     return entropy
 
 
-def _linear_logp_strict_enabled(env_var: str = "RL_KERNEL_LINEAR_LOGP_STRICT") -> bool:
-    configured = os.getenv("RL_KERNEL_MODE")
-    if configured is not None:
+@contextmanager
+def _use_committed_strict_env(configured_mode: str, strict_flag: str) -> Iterator[None]:
+    token = _COMMITTED_STRICT_ENV.set((configured_mode, strict_flag))
+    try:
+        yield
+    finally:
+        _COMMITTED_STRICT_ENV.reset(token)
+
+
+def _strict_from_env_values(configured: str, fallback_flag: str) -> bool:
+    if configured != _UNSET_ENV:
         return rl_kernel_mode(configured) in {RLKernelMode.STRICT, RLKernelMode.AUDIT}
-    return os.getenv(env_var, "").strip().lower() in {"1", "true", "yes", "on"}
+    return fallback_flag.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _linear_logp_strict_enabled(env_var: str = "RL_KERNEL_LINEAR_LOGP_STRICT") -> bool:
+    if env_var == "RL_KERNEL_LINEAR_LOGP_STRICT":
+        snapshot = _COMMITTED_STRICT_ENV.get()
+        if snapshot is not None:
+            return _strict_from_env_values(*snapshot)
+
+    from rl_engine.integrations.common.state import get_committed_env, read_committed
+
+    def read_strict() -> tuple[str, str]:
+        return get_committed_env("RL_KERNEL_MODE", _UNSET_ENV), get_committed_env(env_var, "")
+
+    configured, fallback_flag = read_committed(read_strict, lambda _tx: read_strict())
+    return _strict_from_env_values(configured, fallback_flag)
 
 
 def _prepare_structural_logits(
@@ -495,11 +532,16 @@ def _score_structural_request(
         raise RuntimeError("linear_logp context must expose projection.weight")
     if partition is None:
         raise RuntimeError("linear_logp context must expose vocab_partition")
+    if projection.weight.ndim != 2:
+        raise LinearLogpProviderUnavailable("linear_logp projection.weight must be 2-D")
     metadata = _metadata(request)
     tp_group = getattr(request, "tensor_parallel_group", None)
     tp_rank, tp_world_size = _tp_coordinates(tp_group)
     _validate_tp_metadata(metadata, tp_rank, tp_world_size)
     cp = _cp_coordinates(_token_layout(request))
+    local_start, local_vocab_size, real_vocab_size, padded_vocab_size = _vocab_partition(
+        request, int(projection.weight.shape[0]), tp_rank, tp_world_size
+    )
     keep_mask = getattr(request, "log_prob_keep_mask", None)
     sparse_nucleus_ids = metadata.get("top_p_sparse_token_ids")
     local_logits = _prepare_structural_logits(
@@ -517,9 +559,6 @@ def _score_structural_request(
         and keep_mask is None
         and sparse_nucleus_ids is None
     )
-    local_start = int(partition.local_start)
-    padded_vocab_size = int(partition.padded_size)
-    real_vocab_size = int(partition.real_size)
     vocab = {
         "tp_group": tp_group,
         "vocab_start_index": local_start,
@@ -588,7 +627,7 @@ def _score_structural_request(
         hidden if local_logits is None else local_logits,
         tp=(tp_rank, tp_world_size),
         cp=cp,
-        local_vocab_size=padded_vocab_size // tp_world_size,
+        local_vocab_size=local_vocab_size,
         real_vocab_size=real_vocab_size,
         padded_vocab_size=padded_vocab_size,
     )
@@ -719,9 +758,16 @@ def provider(
     )
 
     def read_route():
-        return get_active_integration("megatron"), get_committed_env("RL_KERNEL_LOGP_CASE", "P/P")
+        return (
+            get_active_integration("megatron"),
+            get_committed_env("RL_KERNEL_LOGP_CASE", "P/P"),
+            get_committed_env("RL_KERNEL_MODE", _UNSET_ENV),
+            get_committed_env("RL_KERNEL_LINEAR_LOGP_STRICT", ""),
+        )
 
-    integration, env_case = read_committed(read_route, lambda tx: read_route())
+    integration, env_case, configured_mode, strict_flag = read_committed(
+        read_route, lambda _tx: read_route()
+    )
     case = (
         operator_ablation_case("logp", env_case)
         if integration is None
@@ -745,7 +791,7 @@ def provider(
             "the structural provider was invoked for a production Megatron logp route"
         )
 
-    with use_linear_logp_case(case):
+    with use_linear_logp_case(case), _use_committed_strict_env(configured_mode, strict_flag):
         if integration is None:
             return _provider_impl(request, **options)
         return integration.execute("logp", native_unavailable, request, **options)

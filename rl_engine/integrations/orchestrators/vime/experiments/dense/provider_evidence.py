@@ -202,4 +202,7 @@ def provider_execution_matches(
     except (KeyError, TypeError, ValueError, RecursionError):
         return False
 
-    return all(len(group.ranks) == tp * cp for group in invocations.values())
+    replicas = {replica for replica, _ in invocations}
+    return replicas == set(range(dp_size)) and all(
+        len(group.ranks) == tp * cp for group in invocations.values()
+    )
