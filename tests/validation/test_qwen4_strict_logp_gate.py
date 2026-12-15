@@ -98,12 +98,14 @@ def _sync_version(ver: int = 12) -> WeightVersionMeta:
 
 
 def test_strict_gate_passes_on_exact_match() -> None:
-    lp = torch.tensor([[-1.25, -0.5, -2.0, -0.1]], dtype=torch.float32)
+    rollout_lp = torch.tensor([[-1.25, -0.5, -2.0, -0.1]], dtype=torch.float32)
+    actor_lp = rollout_lp.clone()
+    actor_lp[0, 3] = -9.5  # mismatch only at masked (False) position must be excluded
     mask = torch.tensor([[True, True, True, False]])
     traces = _sample_traces()
     report = evaluate_qwen4_strict_logp_gate(
-        rollout_logprobs=lp,
-        actor_logprobs=lp.clone(),
+        rollout_logprobs=rollout_lp,
+        actor_logprobs=actor_lp,
         active_mask=mask,
         weight_version=_sync_version(),
         rollout_traces=traces,
@@ -216,9 +218,10 @@ def test_verl_rollout_logprob_diff_payload_and_merge() -> None:
             "actor_traces": _sample_traces(),
         }
     )
-    # Asymmetric mismatch via old_log_probs alias proves both sides are read distinctly
-    lp1_r = torch.tensor([-1.5, -2.5], dtype=torch.float32)
-    lp1_a = torch.tensor([-1.501, -2.5], dtype=torch.float32)
+    # Asymmetric delta=+1.0 (actor - rollout) produces k3_kl = (exp(1)-2)/2 ~ 0.3591,
+    # whereas swapping sides (delta=-1.0) would yield exp(-1)/2 ~ 0.1839.
+    lp1_r = torch.tensor([-2.5, -2.5], dtype=torch.float32)
+    lp1_a = torch.tensor([-1.5, -2.5], dtype=torch.float32)
     r1 = evaluate_rollout_logprob_diff_payload(
         {
             "old_log_probs": lp1_r,
@@ -232,6 +235,7 @@ def test_verl_rollout_logprob_diff_payload_and_merge() -> None:
     assert r0["passed"] is True
     assert r1["passed"] is False
     assert r1["logprobs"]["mismatch_count"] == 1
+    assert r1["logprobs"]["k3_kl"] == pytest.approx((2.718281828459045 - 2.0) / 2.0, rel=1e-5)
     assert merged["passed"] is False
     assert merged["logprobs"]["tokens_compared"] == 4
     assert merged["logprobs"]["mismatch_count"] == 1
@@ -321,6 +325,25 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
     assert fail_report["logprobs"]["mismatch_count"] == 3
     assert any("selected_logprob bit mismatch" in r for r in fail_report["failure_reasons"])
 
+    # Combining --require-release-profile and --non-bi must be rejected (no false-pass release path)
+    res_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "logprob-diff",
+            "--input",
+            str(bad_payload),
+            "--require-release-profile",
+            "--non-bi",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res_conflict.returncode == 2
+    assert "cannot be combined" in res_conflict.stderr
+
     non_bi_json = tmp_path / "non_bi.json"
     res_non_bi = subprocess.run(
         [
@@ -329,7 +352,6 @@ def test_cli_compare_logprob_diff_and_non_bi(tmp_path: Path) -> None:
             "logprob-diff",
             "--input",
             str(bad_payload),
-            "--require-release-profile",
             "--non-bi",
             "--out",
             str(non_bi_json),
@@ -416,14 +438,36 @@ def test_fail_closed_regressions_for_release_profile_merge_types_and_site_key(
 
     bad_wv_rep = evaluate_qwen4_strict_logp_gate(
         rollout_logprobs=lp,
-        actor_logprobs=lp + 1000.0,  # exercises overflow-safe k3_kl
+        actor_logprobs=lp,
         weight_version={},
         rollout_traces=traces,
         actor_traces=traces,
     )
     assert bad_wv_rep["passed"] is False
     assert any("weight_version" in r for r in bad_wv_rep["failure_reasons"])
-    assert any("non-finite k3_kl" in r for r in bad_wv_rep["failure_reasons"])
+
+    overflow_rep = evaluate_qwen4_strict_logp_gate(
+        rollout_logprobs=lp,
+        actor_logprobs=lp + 1000.0,  # exercises overflow-safe k3_kl with valid metadata
+        weight_version=_sync_version(),
+        rollout_traces=traces,
+        actor_traces=traces,
+    )
+    assert overflow_rep["passed"] is False
+    assert any("non-finite k3_kl" in r for r in overflow_rep["failure_reasons"])
+
+    # Empty-logprob rank placed first must not poison merged max_abs_diff / pearson with NaN
+    empty_lp_rank = evaluate_qwen4_strict_logp_gate(
+        rollout_logprobs=lp,
+        actor_logprobs=lp[:1],  # shape mismatch -> tokens_compared=0, NaN stats
+        weight_version=_sync_version(5),
+        rollout_traces=traces,
+        actor_traces=traces,
+    )
+    merged_with_empty = merge_gate_reports([empty_lp_rank, r0])
+    assert merged_with_empty["passed"] is False
+    assert merged_with_empty["logprobs"]["max_abs_diff"] == 0.0
+    assert merged_with_empty["logprobs"]["pearson"] == pytest.approx(1.0)
 
     # 6. String "false" for refit_acked or bool for weight version must raise
     with pytest.raises(ValueError, match="refit_acked must be a boolean"):

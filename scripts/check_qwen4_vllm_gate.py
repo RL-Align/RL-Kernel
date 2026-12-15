@@ -21,7 +21,7 @@ from rl_engine.validation.models.qwen4_strict_logp_gate import (
 def _load_payload(path: Path) -> dict[str, Any]:
     if path.suffix == ".json":
         return json.loads(path.read_text(encoding="utf-8"))
-    return torch.load(path, map_location="cpu", weights_only=False)
+    return torch.load(path, map_location="cpu", weights_only=True)
 
 
 def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tuple[Any, Any, Any]:
@@ -126,6 +126,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     non_bi = bool(getattr(args, "non_bi", False))
+    if non_bi and getattr(args, "require_release_profile", False):
+        ap.error("--non-bi cannot be combined with --require-release-profile")
 
     if args.cmd == "compare":
         if args.dp < 1:

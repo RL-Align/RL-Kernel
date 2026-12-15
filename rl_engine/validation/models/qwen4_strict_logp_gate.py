@@ -69,7 +69,8 @@ class LayerTraceRecord:
         if not self.sublayer or not self.tensor_role or not self.kernel_id or not self.tensor_hash:
             raise ValueError("sublayer, tensor_role, kernel_id, and tensor_hash must be non-empty")
         required = list(REQUIRED_STATE_HASHES_BY_LAYER_TYPE.get(self.layer_type, ()))
-        if "moe" in self.sublayer or "router" in self.sublayer:
+        sublayer_lower = self.sublayer.lower()
+        if "moe" in sublayer_lower or "router" in sublayer_lower:
             required.append("route_replay_hash")
         missing = [
             f for f in required if not isinstance(getattr(self, f), str) or not getattr(self, f)
@@ -115,7 +116,7 @@ class WeightVersionMeta:
     trainer_mode: str
     actor_weight_version: int
     rollout_weight_version: int
-    refit_acked: bool = True
+    refit_acked: bool = False
     weight_sha256: str | None = None
 
     def __post_init__(self) -> None:
@@ -607,12 +608,24 @@ def merge_gate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "tokens_compared": total_tokens,
             "mismatch_count": total_mismatch,
             "mismatch_rate": total_mismatch / total_tokens if total_tokens else 0.0,
-            "max_abs_diff": max(float(r["logprobs"]["max_abs_diff"]) for r in reports),
+            "max_abs_diff": max(
+                (float(r["logprobs"]["max_abs_diff"]) for r in valid_lp_reports),
+                default=float("nan"),
+            ),
             "mean_abs_diff": weighted_mean_abs,
-            "p95_abs_diff": max(float(r["logprobs"]["p95_abs_diff"]) for r in reports),
-            "p99_abs_diff": max(float(r["logprobs"]["p99_abs_diff"]) for r in reports),
+            "p95_abs_diff": max(
+                (float(r["logprobs"]["p95_abs_diff"]) for r in valid_lp_reports),
+                default=float("nan"),
+            ),
+            "p99_abs_diff": max(
+                (float(r["logprobs"]["p99_abs_diff"]) for r in valid_lp_reports),
+                default=float("nan"),
+            ),
             "k3_kl": weighted_k3_kl,
-            "pearson": min(float(r["logprobs"]["pearson"]) for r in reports),
+            "pearson": min(
+                (float(r["logprobs"]["pearson"]) for r in valid_lp_reports),
+                default=float("nan"),
+            ),
         },
         "first_drift": earliest_drift,
         "layers": merged_layers,
