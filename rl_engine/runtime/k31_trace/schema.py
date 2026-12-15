@@ -174,10 +174,10 @@ class RoutingProvenance:
     replay_mode: str = "none"  # "none" or "r3_replay"
     indices_digest: str = ""
     weights_digest: str = ""
-    per_token_indices_hash: tuple[int, ...] = ()
+    per_token_indices_hash: Sequence[int] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
+        d = vars(self).copy()
         d["per_token_indices_hash"] = list(self.per_token_indices_hash)
         return d
 
@@ -229,7 +229,7 @@ class OperatorTraceEvent:
     shape: tuple[int, ...]
     split_order: str
     tensor_digest: str
-    row_fingerprints: tuple[int, ...] = ()
+    row_fingerprints: Sequence[int] = ()
     quant: QuantProvenance = field(default_factory=QuantProvenance)
     cache: CacheProvenance = field(default_factory=CacheProvenance)
     routing: RoutingProvenance = field(default_factory=RoutingProvenance)
@@ -311,7 +311,18 @@ class K31TraceEnvelope:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "K31TraceEnvelope":
+    def from_dict(
+        cls, data: dict[str, Any], *, allow_reduced_fixture: bool = False
+    ) -> "K31TraceEnvelope":
+        if data.get("schema_version") != TRACE_SCHEMA_VERSION:
+            raise K31TraceError("Unsupported K3.1 trace schema_version")
+        if data.get("model_id") != K31_MODEL_ID:
+            raise StaleArchitectureError("Unsupported K3.1 trace model_id")
+        if data.get("role") not in VALID_ROLES:
+            raise K31TraceError("Invalid K3.1 trace role")
+        schedule = validate_k31_layer_schedule(
+            data.get("layer_schedule", ()), allow_reduced_fixture=allow_reduced_fixture
+        )
         return cls(
             schema_version=str(data["schema_version"]),
             model_id=str(data["model_id"]),
@@ -319,7 +330,7 @@ class K31TraceEnvelope:
             policy_version=str(data["policy_version"]),
             platform=str(data.get("platform", "cuda")),
             strict_mode=bool(data.get("strict_mode", True)),
-            layer_schedule=tuple(str(x) for x in data["layer_schedule"]),
+            layer_schedule=schedule,
             metadata=dict(data.get("metadata", {})),
             events=[OperatorTraceEvent.from_dict(e) for e in data.get("events", [])],
         )

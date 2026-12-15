@@ -317,6 +317,7 @@ class K31FixtureBundle:
     packed_cu_seqlens: tuple[int, ...]
     has_dsa_sparse_eviction: bool
     crosses_attn_res_boundary: bool
+    base_seed: int = 20261207
 
     @property
     def total_materialized_bytes(self) -> int:
@@ -376,6 +377,9 @@ def _make_mxfp4_entry(
     )
 
 
+_DEFAULT_SPEC = KimiK31Spec()
+
+
 def _build_fixture(
     fixture_name: str,
     num_layers: int,
@@ -383,7 +387,7 @@ def _build_fixture(
     base_seed: int = 20261207,
     active_expert_slice: int = 4,
     packed_seqlens: tuple[int, ...] = (2560, 512),
-    spec: KimiK31Spec = KimiK31Spec(),
+    spec: KimiK31Spec = _DEFAULT_SPEC,
     materialize_weights: bool = True,
 ) -> K31FixtureBundle:
     if not torch.cuda.is_available():
@@ -497,6 +501,7 @@ def _build_fixture(
         packed_cu_seqlens=tuple(cu),
         has_dsa_sparse_eviction=has_eviction,
         crosses_attn_res_boundary=crosses_boundary,
+        base_seed=base_seed,
     )
 
 
@@ -505,7 +510,7 @@ def build_4layer_kda_dsa_fixture(
     base_seed: int = 20261207,
     active_expert_slice: int = 4,
     packed_seqlens: tuple[int, ...] = (2560, 512),
-    spec: KimiK31Spec = KimiK31Spec(),
+    spec: KimiK31Spec = _DEFAULT_SPEC,
 ) -> K31FixtureBundle:
     """Build the canonical 4-layer K3.1 KDA+DSA fixture (3 KDA + 1 DSA, dense-0 + 3 MoE)."""
     return _build_fixture(
@@ -523,7 +528,7 @@ def build_13layer_attnres_fixture(
     base_seed: int = 20261207,
     active_expert_slice: int = 2,
     packed_seqlens: tuple[int, ...] = (2560, 512),
-    spec: KimiK31Spec = KimiK31Spec(),
+    spec: KimiK31Spec = _DEFAULT_SPEC,
 ) -> K31FixtureBundle:
     """Build the canonical >=13-layer AttnRes-boundary fixture (crosses 12-layer block edge)."""
     return _build_fixture(
@@ -536,8 +541,10 @@ def build_13layer_attnres_fixture(
     )
 
 
-def verify_fixture_checksums(bundle: K31FixtureBundle, base_seed: int = 20261207) -> int:
+def verify_fixture_checksums(bundle: K31FixtureBundle, base_seed: int | None = None) -> int:
     """Recompute GPU checksums for every tensor in the bundle and fail closed on any drift."""
+    if base_seed is None:
+        base_seed = bundle.base_seed
     checked = 0
     for name, entry in bundle.tensors.items():
         seed = _name_seed(base_seed, name)

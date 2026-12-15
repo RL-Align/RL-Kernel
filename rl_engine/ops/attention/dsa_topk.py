@@ -30,7 +30,8 @@ def _auto_threads(scores: Tensor) -> int:
     kernel default); every other shape keeps the kernel default (1024 for few long rows, else 256).
     """
     rows, width = scores.shape
-    if rows <= _sm_count(scores.device.index or torch.cuda.current_device()) and width < 32768:
+    index = scores.device.index
+    if rows <= _sm_count(torch.cuda.current_device() if index is None else index) and width < 32768:
         return 512
     return 0
 
