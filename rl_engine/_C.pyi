@@ -764,3 +764,12 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_miles_independent_selected_logp(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+) -> list[torch.Tensor]: ...
+def k31_miles_logp_audit_compare(
+    trainer_logp: torch.Tensor,
+    rollout_logp: torch.Tensor,
+    active_mask: torch.Tensor | None = None,
+) -> torch.Tensor: ...
