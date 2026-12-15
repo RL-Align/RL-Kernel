@@ -315,3 +315,16 @@ def test_merge_host_or_empty_features(with_image):
     assert torch.equal(out, expected)
     assert mask.all()
     assert pos.tolist() == [list(range(expected.shape[1]))]
+
+
+@pytest.mark.parametrize("mask_device", ["cpu", "cuda"])
+def test_merge_cpu_ids_with_cuda_embeddings(mask_device):
+    ids = torch.tensor([[1, P, 2]])
+    mask = torch.ones_like(ids, device=mask_device)
+    emb = rnd(3).reshape(1, 3, H)
+    feats = [rnd(2, seed=1)]
+    expected = hf_merge_input_ids_with_image_features(feats, emb, ids, mask)
+    actual = merge_vision_embeddings(emb, ids, mask, feats, backend="cuda")
+    for idx in (0, 1, 3):
+        assert actual[idx].device == expected[idx].device == emb.device
+        assert beq(actual[idx], expected[idx])

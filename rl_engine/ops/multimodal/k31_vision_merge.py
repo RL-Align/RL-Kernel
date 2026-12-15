@@ -461,7 +461,9 @@ def merge_vision_embeddings(
         else inputs_embeds.new_empty((0, inputs_embeds.shape[-1]))
     )
     lengths = [int(f.shape[0]) for f in image_features]
-    layout = hf_merge_layout(input_ids, attention_mask, lengths, labels, contract)
+    layout = hf_merge_layout(
+        input_ids, attention_mask.to(input_ids.device), lengths, labels, contract
+    )
     B, S, H = inputs_embeds.shape
     rows = inputs_embeds.to(feats.dtype).reshape(B * S, H)
     out = merge_rows(
@@ -469,7 +471,7 @@ def merge_vision_embeddings(
     )
     return (
         out.reshape(B, layout.max_embed_dim, H),
-        layout.attention_mask,
+        layout.attention_mask.to(rows.device),
         layout.labels,
-        layout.position_ids,
+        layout.position_ids.to(rows.device),
     )
