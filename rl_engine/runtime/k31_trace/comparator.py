@@ -26,7 +26,7 @@ class TraceDivergence:
     category: str
     detail: str
     first_divergent_token: int = -1
-    mismatched_tokens: int = 0
+    mismatched_tokens: int = 0  # -1 when row-level attribution is unavailable
     total_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -81,21 +81,25 @@ def _diff_row_hashes(
     dev_a: torch.Tensor | None,
     dev_b: torch.Tensor | None,
 ) -> tuple[int, int, int]:
-    if dev_a is not None and dev_b is not None and dev_a.shape == dev_b.shape:
-        cnt, first = k31_row_fingerprint_diff(dev_a, dev_b)
+    if (
+        dev_a is not None and dev_b is not None
+        and dev_a.shape == dev_b.shape and dev_a.device == dev_b.device
+    ):
+        strict = any(ev.fallback is None or ev.fallback.strict_mode for ev in (ev_a, ev_b))
+        cnt, first = k31_row_fingerprint_diff(dev_a, dev_b, allow_fallback=not strict)
         return cnt, first, int(dev_a.numel())
     ha = ev_a.row_fingerprints
     hb = ev_b.row_fingerprints
     if ha and hb and len(ha) == len(hb):
         first = -1
         cnt = 0
-        for i, (va, vb) in enumerate(zip(ha, hb)):
+        for i, (va, vb) in enumerate(zip(ha, hb, strict=True)):
             if va != vb:
                 if first == -1:
                     first = i
                 cnt += 1
         return cnt, first, len(ha)
-    return 0, -1, 0
+    return -1, -1, ev_a.shape[0] if ev_a.shape else 1
 
 
 def _diff_routing_hashes(
@@ -106,13 +110,13 @@ def _diff_routing_hashes(
     if ha and hb and len(ha) == len(hb):
         first = -1
         cnt = 0
-        for i, (va, vb) in enumerate(zip(ha, hb)):
+        for i, (va, vb) in enumerate(zip(ha, hb, strict=True)):
             if va != vb:
                 if first == -1:
                     first = i
                 cnt += 1
         return cnt, first, len(ha)
-    return 0, -1, 0
+    return -1, -1, ev_a.shape[0] if ev_a.shape else 1
 
 
 def _classify_event_divergence(
@@ -203,11 +207,18 @@ def _classify_event_divergence(
         )
 
     if ev_a.routing.selection_kind != "none" or ev_b.routing.selection_kind != "none":
-        if (
-            ev_a.routing.selection_kind != ev_b.routing.selection_kind
-            or ev_a.routing.indices_digest != ev_b.routing.indices_digest
-        ):
-            cnt, first, total = _diff_routing_hashes(ev_a, ev_b)
+        fields = (
+            "selection_kind", "indices_digest", "weights_digest", "top_k", "universe_size",
+            "tie_break_order", "replay_mode",
+        )
+        changed = [k for k in fields if getattr(ev_a.routing, k) != getattr(ev_b.routing, k)]
+        if changed:
+            if "indices_digest" in changed:
+                cnt, first, total = _diff_routing_hashes(ev_a, ev_b)
+            elif "weights_digest" in changed and ev_a.routing.selection_kind == "moe_top16":
+                cnt, first, total = _diff_row_hashes(ev_a, ev_b, dev_a, dev_b)
+            else:
+                cnt, first, total = -1, -1, ev_a.shape[0] if ev_a.shape else 1
             cat = (
                 "dsa_key_divergence"
                 if ev_a.routing.selection_kind == "dsa_top2048"
@@ -221,9 +232,9 @@ def _classify_event_divergence(
                 op_group=ev_a.op_group,
                 op_name=ev_a.op_name,
                 category=cat,
-                detail=(
-                    f"indices digest train={ev_a.routing.indices_digest} vs "
-                    f"rollout={ev_b.routing.indices_digest}"
+                detail=", ".join(
+                    f"{k} train={getattr(ev_a.routing, k)} vs rollout={getattr(ev_b.routing, k)}"
+                    for k in changed
                 ),
                 first_divergent_token=first,
                 mismatched_tokens=cnt,
@@ -272,8 +283,8 @@ def compare_k31_traces(
     """Compare a training trace and rollout trace boundary by boundary."""
     train_tracer = train if isinstance(train, K31OperatorTracer) else None
     rollout_tracer = rollout if isinstance(rollout, K31OperatorTracer) else None
-    env_a = train_tracer.envelope if train_tracer is not None else train
-    env_b = rollout_tracer.envelope if rollout_tracer is not None else rollout
+    env_a = train.envelope if isinstance(train, K31OperatorTracer) else train
+    env_b = rollout.envelope if isinstance(rollout, K31OperatorTracer) else rollout
 
     policy_match = env_a.policy_version == env_b.policy_version
     schedule_match = env_a.layer_schedule == env_b.layer_schedule

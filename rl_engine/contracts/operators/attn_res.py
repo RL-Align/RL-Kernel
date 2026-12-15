@@ -149,7 +149,8 @@ class AttnResLayerStep:
     ``entries_in + 1`` entries (blocks + prefix sum) iff ``entries_in > 0``; if the layer pushes
     a block start (``layer_idx % block_size == 0``) the *unmixed* prefix sum becomes entry
     ``entries_in`` and the running prefix is reset, so ``entries_out = entries_in + 1``. The
-    MLP-side mix always runs, over ``entries_out + 1`` entries.
+    MLP-side mix always runs. ``mlp_mix_entries`` counts the stored blocks only,
+    excluding the running prefix that participates in the mix.
     """
 
     layer_idx: int

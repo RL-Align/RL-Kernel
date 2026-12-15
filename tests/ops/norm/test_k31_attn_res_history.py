@@ -139,3 +139,11 @@ def test_fails_closed_when_the_symbol_is_missing(monkeypatch):
     monkeypatch.setattr(op, "_C", _NoSymbol())
     with pytest.raises(RuntimeError, match="no silent fallback"):
         op.attn_res_history_commit(None, _rand(4, 7168, torch.bfloat16, 1))
+
+
+@pytest.mark.parametrize("tokens,width", [(65536, 8), (5, 0)])
+def test_history_grid_edges(tokens, width):
+    prefix = _rand(tokens, width, torch.bfloat16, 3)
+    hist = prefix.unsqueeze(1)
+    actual = op.attn_res_history_commit(hist, prefix)
+    assert torch.equal(actual, torch.stack((prefix, prefix), dim=1))
