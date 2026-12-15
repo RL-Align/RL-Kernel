@@ -649,6 +649,13 @@ std::vector<torch::Tensor> dsv41_mhc_collapse_backward(torch::Tensor dy, torch::
                                                        torch::Tensor pre,
                                                        std::optional<torch::Tensor> norm_weight,
                                                        double norm_eps, bool bf16_out);
+// Kimi-K3.1 vision soft-token injection (csrc/cuda/multimodal/k31_vision_merge.cu)
+torch::Tensor k31_vision_merge_forward(torch::Tensor text_rows,
+                                       torch::Tensor vision_feats,
+                                       torch::Tensor src_map);
+std::vector<torch::Tensor> k31_vision_merge_backward(torch::Tensor grad_out,
+                                                     torch::Tensor inv_text,
+                                                     torch::Tensor inv_feat);
 // DSv4.1 Engram gate (csrc/cuda/engram/dsv41_engram.cu)
 std::vector<torch::Tensor> dsv41_engram_gate(torch::Tensor x, torch::Tensor kv, torch::Tensor qw,
                                              torch::Tensor kw, std::optional<torch::Tensor> mask,
@@ -756,6 +763,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4.1 mHC delayed pre backward (frozen params) -> (d_residual, d_pre_in)");
     m.def("dsv41_mhc_collapse_backward", &dsv41_mhc_collapse_backward,
           "DSv4.1 mHC collapse backward -> (d_residual, d_pre)");
+    m.def("k31_vision_merge_forward", &k31_vision_merge_forward,
+          "Kimi-K3.1 deterministic vision soft-token injection forward (gather by int32 map)");
+    m.def("k31_vision_merge_backward", &k31_vision_merge_backward,
+          "Kimi-K3.1 vision soft-token injection backward (text / feature grad split)");
     m.def("dsv41_engram_gate", &dsv41_engram_gate,
           "DSv4.1 Engram gate (dsv41-engram-v1): streams + wkv rows -> (out, gate)");
     m.def("dsv41_engram_gate_backward", &dsv41_engram_gate_backward,
