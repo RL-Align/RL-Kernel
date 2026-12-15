@@ -667,6 +667,24 @@ void dsv4_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Ten
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
+// Kimi-K3.1 strict KDA recurrence, kda-recurrent-cuda-v1 (csrc/cuda/linear_attn/kda_recurrent.cu)
+void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+                            torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
+                            torch::Tensor cu_seqlens, torch::Tensor o,
+                            std::optional<torch::Tensor> h0, std::optional<torch::Tensor> h0_idx,
+                            std::optional<torch::Tensor> ht, std::optional<torch::Tensor> ht_idx,
+                            std::optional<torch::Tensor> ckpt,
+                            std::optional<torch::Tensor> ckpt_offsets, int64_t gate_mode,
+                            double lower_bound, double scale, double eps, bool l2norm,
+                            int64_t ckpt_interval);
+void kda_recurrent_bwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g,
+                            torch::Tensor beta, torch::Tensor A_log, torch::Tensor dt_bias,
+                            torch::Tensor cu_seqlens, torch::Tensor dout, torch::Tensor ckpt,
+                            torch::Tensor ckpt_offsets, std::optional<torch::Tensor> dht,
+                            torch::Tensor scratch, torch::Tensor dqs, torch::Tensor dkn,
+                            torch::Tensor dgk, torch::Tensor dbeta, torch::Tensor dv,
+                            std::optional<torch::Tensor> dh0, int64_t gate_mode, double lower_bound,
+                            double scale, double eps, bool l2norm, int64_t ckpt_interval);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -689,6 +707,16 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
                              int64_t threads);
+// First-divergence locator for top-k index tensors (csrc/cuda/topk/topk_divergence.cu)
+void topk_divergence_out(torch::Tensor a, torch::Tensor b, torch::Tensor first_rank,
+                         torch::Tensor a_only, torch::Tensor b_only, torch::Tensor summary,
+                         int64_t key_bits);
+// Chunked strict top-k merge of per-chunk stable_topk candidates (csrc/cuda/topk/stable_topk_merge.cu)
+void stable_topk_merge_out(torch::Tensor cand_scores, torch::Tensor cand_idx, torch::Tensor out,
+                           int64_t top_k);
+void stable_topk_merge_step_out(torch::Tensor tile, torch::Tensor local, torch::Tensor lo,
+                                torch::Tensor shift, torch::Tensor acc, torch::Tensor out,
+                                int64_t top_k, bool first, bool finalize);
 // DSv4 shared-expert clamped SwiGLU (csrc/cuda/activation/silu_and_mul_clamp.cu)
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
@@ -772,6 +800,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("check_finite") = true);
     m.def("mxfp8_act_quant_ste_backward", &mxfp8_act_quant_ste_backward_cuda,
           "Straight-through estimator backward for mxfp8_act_quant (dX = dY)");
+    m.def("kda_recurrent_fwd", &kda_recurrent_fwd_cuda,
+          "Strict KDA recurrent forward (kda-recurrent-cuda-v1)");
+    m.def("kda_recurrent_bwd", &kda_recurrent_bwd_cuda,
+          "Strict KDA recurrent backward (kda-recurrent-cuda-v1)");
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
@@ -797,6 +829,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
           py::arg("indices"), py::arg("top_k"), py::arg("threads") = 0);
+    m.def("topk_divergence_out", &topk_divergence_out,
+          "First differing rank and set-difference counts of two top-k index tensors",
+          py::arg("a"), py::arg("b"), py::arg("first_rank"), py::arg("a_only"),
+          py::arg("b_only"), py::arg("summary"), py::arg("key_bits") = 32);
+    m.def("stable_topk_merge_out", &stable_topk_merge_out,
+          "Merge per-chunk stable_topk candidate lists into the exact one-shot top-k",
+          py::arg("cand_scores"), py::arg("cand_idx"), py::arg("out"), py::arg("top_k"));
+    m.def("stable_topk_merge_step_out", &stable_topk_merge_step_out,
+          "Fold one chunk (tile + its stable_topk output) into a streaming top-k accumulator",
+          py::arg("tile"), py::arg("local"), py::arg("lo"), py::arg("shift"), py::arg("acc"),
+          py::arg("out"), py::arg("top_k"), py::arg("first"), py::arg("finalize"));
     m.def("silu_and_mul_clamp_quant_forward", &silu_and_mul_clamp_quant_forward,
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
