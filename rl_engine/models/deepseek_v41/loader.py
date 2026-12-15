@@ -625,6 +625,9 @@ def load_model(
     engram_table_device: str | torch.device | None = None,
     verify_revision: str | None = None,
     verify_shards: bool = False,
+    vision: bool = False,
+    vision_n_layers: int | None = None,
+    vision_gemm_backend: str = "auto",
 ):
     """Build :class:`Dsv41Model` from ``src`` (a checkpoint directory or a ``name -> tensor``
     mapping). ``num_layers`` keeps the first layers; ``ep_group`` slices the routed experts.
@@ -703,6 +706,11 @@ def load_model(
                 k_weight=t(e + "k_weight").to(torch.bfloat16).contiguous(),
                 hash_index=role.engram,
             )
+        bias_vl = None
+        if vision:
+            bvl_key = f"layers.{i}.ffn.gate.bias_vl"
+            if bvl_key in src:
+                bias_vl = src[bvl_key].to(device=device, dtype=torch.float32).contiguous()
         layers.append(
             Dsv41DecoderLayer(
                 index=i,
@@ -712,6 +720,7 @@ def load_model(
                 hc_ffn=mhc(f"layers.{i}.hc_ffn", f"layers.{i}.ffn_norm.weight"),
                 eps=config.rms_norm_eps,
                 engram=engram,
+                bias_vl=bias_vl,
             )
         )
         if isinstance(src, SafetensorsDir):
@@ -726,6 +735,16 @@ def load_model(
     head = t("head.weight").contiguous() if load_head else None
     if isinstance(src, SafetensorsDir):
         src._open.clear()
+    vision_tower = None
+    if vision:
+        from rl_engine.models.deepseek_v41.vision import Dsv41VisionTower
+
+        vision_tower = Dsv41VisionTower.from_checkpoint(
+            src,
+            device=device,
+            n_layers=vision_n_layers,
+            gemm_backend=vision_gemm_backend,
+        )
     return Dsv41Model(
         config=config,
         embed=embed,
@@ -734,4 +753,5 @@ def load_model(
         head=head,
         max_model_len=max_model_len,
         hasher=hasher,
+        vision=vision_tower,
     )

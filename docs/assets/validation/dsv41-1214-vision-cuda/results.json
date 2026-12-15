@@ -1,0 +1,301 @@
+{
+  "task": "24_cuda_vision_promote_m5",
+  "device": "H20 96GB HBM3",
+  "gemm_backend": "deepgemm",
+  "measured_copy_bw_gb_s": 3336.135393484147,
+  "real_weights_source": "deepseek-ai/DeepSeek-V4.1-Flash-1214 (8108c1f4, 266 tensors / 34 shards)",
+  "num_stages_traced": 35,
+  "consistency_rows": [
+    {
+      "row": "A0_packed_vs_rollout",
+      "expect": "bitwise",
+      "divergent_stage_images": 0,
+      "total_stage_images": 210,
+      "images_divergent": 0,
+      "images": 6,
+      "max_abs_diff": 0.0,
+      "ok": true
+    },
+    {
+      "row": "C0_alone_vs_packed",
+      "expect": "bitwise",
+      "divergent_stage_images": 0,
+      "total_stage_images": 210,
+      "images_divergent": 0,
+      "images": 6,
+      "max_abs_diff": 0.0,
+      "ok": true
+    },
+    {
+      "row": "C1_pack_order_reversed",
+      "expect": "bitwise",
+      "divergent_stage_images": 0,
+      "total_stage_images": 210,
+      "images_divergent": 0,
+      "images": 6,
+      "max_abs_diff": 0.0,
+      "ok": true
+    },
+    {
+      "row": "C2_repeat_run",
+      "expect": "bitwise",
+      "divergent_stage_images": 0,
+      "total_stage_images": 210,
+      "images_divergent": 0,
+      "images": 6,
+      "max_abs_diff": 0.0,
+      "ok": true
+    },
+    {
+      "row": "A1_cublas_default_drift",
+      "expect": "drift",
+      "divergent_stage_images": 128,
+      "total_stage_images": 210,
+      "images_divergent": 4,
+      "images": 6,
+      "max_abs_diff": 0.21875,
+      "ok": true
+    }
+  ],
+  "official_reference_comparison": [
+    {
+      "image_idx": 0,
+      "grid": [
+        39,
+        39
+      ],
+      "llm_tokens": 169,
+      "rel_fro": 0.07934118062257767,
+      "max_abs": 0.03369140625
+    },
+    {
+      "image_idx": 1,
+      "grid": [
+        34,
+        45
+      ],
+      "llm_tokens": 180,
+      "rel_fro": 0.032803013920784,
+      "max_abs": 0.0322265625
+    },
+    {
+      "image_idx": 2,
+      "grid": [
+        36,
+        50
+      ],
+      "llm_tokens": 204,
+      "rel_fro": 0.027486732229590416,
+      "max_abs": 0.019775390625
+    },
+    {
+      "image_idx": 3,
+      "grid": [
+        55,
+        28
+      ],
+      "llm_tokens": 190,
+      "rel_fro": 0.02494180202484131,
+      "max_abs": 0.0181884765625
+    },
+    {
+      "image_idx": 4,
+      "grid": [
+        28,
+        55
+      ],
+      "llm_tokens": 190,
+      "rel_fro": 0.029455872252583504,
+      "max_abs": 0.03125
+    },
+    {
+      "image_idx": 5,
+      "grid": [
+        42,
+        42
+      ],
+      "llm_tokens": 196,
+      "rel_fro": 0.021181220188736916,
+      "max_abs": 0.01513671875
+    }
+  ],
+  "kernels": {
+    "rmsnorm": {
+      "kernel_ms": 0.031231999397277832,
+      "torch_ms": 0.21145600080490112,
+      "speedup": 6.770491959708847,
+      "gb_per_s": 1271.6065819167993
+    },
+    "rope_split_qkv": {
+      "kernel_ms": 0.045951999723911285,
+      "torch_ms": 0.49350398778915405,
+      "speedup": 10.739554116343657,
+      "gb_per_s": 2160.445695431639
+    },
+    "silu_mul": {
+      "kernel_ms": 0.06790400296449661,
+      "torch_ms": 0.24665600061416626,
+      "speedup": 3.632422093630173,
+      "gb_per_s": 2412.32788714453
+    },
+    "gelu": {
+      "kernel_ms": 0.026240000501275063,
+      "torch_ms": 0.015487999655306341,
+      "speedup": 0.5902438780271266,
+      "gb_per_s": 840.5853497955611
+    },
+    "aligner_3x3": {
+      "kernel_ms": 0.029279999434947968,
+      "torch_ms": 0.0517439991235733,
+      "speedup": 1.7672131189255693,
+      "gb_per_s": 212.77377459795952
+    }
+  },
+  "encoder": {
+    "4 x 588x588": {
+      "images": 4,
+      "patch_tokens": 7056,
+      "strict_backend": "deepgemm",
+      "strict_s": 0.06628994531929493,
+      "strict_triton_s": 0.062236855179071425,
+      "official_s": 0.2503895923495293,
+      "strict_images_per_s": 60.3409760067448,
+      "strict_triton_images_per_s": 64.27059960679202,
+      "official_images_per_s": 15.975104885414858,
+      "strict_patch_tokens_per_s": 106441.48167589783,
+      "speedup_vs_official": 3.7771880960753896
+    },
+    "mixed 6-image\n(OSWorld/GUI)": {
+      "images": 6,
+      "patch_tokens": 9695,
+      "strict_backend": "deepgemm",
+      "strict_s": 0.09056627936661243,
+      "strict_triton_s": 0.08236445449292659,
+      "official_s": 0.3326559979468584,
+      "strict_images_per_s": 66.24982324505119,
+      "strict_triton_images_per_s": 72.84695852038061,
+      "official_images_per_s": 18.036650585084285,
+      "strict_patch_tokens_per_s": 107048.67272679521,
+      "speedup_vs_official": 3.673066844230913
+    }
+  },
+  "roofline": [
+    {
+      "label": "triton_rmsnorm",
+      "flop_per_byte": 1.2498710808580857,
+      "gflop_per_s": 1589.344292966606,
+      "gb_per_s": 1271.6065819167993,
+      "bound": "memory",
+      "pct_of_roof": 31.790164547919986,
+      "pct_of_measured_roof": 38.11615632867875
+    },
+    {
+      "label": "triton_rope_split_qkv",
+      "flop_per_byte": 0.6,
+      "gflop_per_s": 1296.2674172589834,
+      "gb_per_s": 2160.445695431639,
+      "bound": "memory",
+      "pct_of_roof": 54.011142385790976,
+      "pct_of_measured_roof": 64.75893333499702
+    },
+    {
+      "label": "triton_silu_mul",
+      "flop_per_byte": 1.0,
+      "gflop_per_s": 2412.32788714453,
+      "gb_per_s": 2412.32788714453,
+      "bound": "memory",
+      "pct_of_roof": 60.30819717861324,
+      "pct_of_measured_roof": 72.3090523201211
+    },
+    {
+      "label": "triton_gelu",
+      "flop_per_byte": 2.0,
+      "gflop_per_s": 1681.1706995911222,
+      "gb_per_s": 840.5853497955611,
+      "bound": "memory",
+      "pct_of_roof": 21.01463374488903,
+      "pct_of_measured_roof": 25.196379962195785
+    },
+    {
+      "label": "triton_aligner_3x3",
+      "flop_per_byte": 0.25,
+      "gflop_per_s": 53.19344364948988,
+      "gb_per_s": 212.77377459795952,
+      "bound": "memory",
+      "pct_of_roof": 5.3193443649489875,
+      "pct_of_measured_roof": 6.3778519005412955
+    },
+    {
+      "label": "triton_varlen_attn",
+      "flop_per_byte": 812.2350180505415,
+      "gflop_per_s": 113822.04715446812,
+      "gb_per_s": 140.1343756732556,
+      "bound": "compute",
+      "pct_of_roof": 76.90678861788386,
+      "pct_of_measured_roof": 76.90678861788386
+    },
+    {
+      "label": "BI GEMM (deepgemm) ViT patch_embed (K=640)",
+      "flop_per_byte": 378.47127444626585,
+      "gflop_per_s": 126025.76912851376,
+      "gb_per_s": 332.9863523008441,
+      "bound": "compute",
+      "pct_of_roof": 85.15254670845525,
+      "pct_of_measured_roof": 85.15254670845525
+    },
+    {
+      "label": "BI GEMM (deepgemm) ViT wqkv (1024->3072)",
+      "flop_per_byte": 711.6276402561407,
+      "gflop_per_s": 134328.02116769328,
+      "gb_per_s": 188.7616691214295,
+      "bound": "compute",
+      "pct_of_roof": 90.76217646465763,
+      "pct_of_measured_roof": 90.76217646465763
+    },
+    {
+      "label": "BI GEMM (deepgemm) ViT wo (1024->1024)",
+      "flop_per_byte": 486.3172332712844,
+      "gflop_per_s": 130225.76407770244,
+      "gb_per_s": 267.7794558126589,
+      "bound": "compute",
+      "pct_of_roof": 87.99038113358273,
+      "pct_of_measured_roof": 87.99038113358273
+    },
+    {
+      "label": "BI GEMM (deepgemm) ViT mlp_w1 (1024->5632)",
+      "flop_per_byte": 795.3770967013598,
+      "gflop_per_s": 135311.05876562177,
+      "gb_per_s": 170.12189479278786,
+      "bound": "compute",
+      "pct_of_roof": 91.42639105785254,
+      "pct_of_measured_roof": 91.42639105785254
+    },
+    {
+      "label": "BI GEMM (deepgemm) ViT mlp_w2 (2816->1024)",
+      "flop_per_byte": 696.9505198195151,
+      "gflop_per_s": 135752.5974758665,
+      "gb_per_s": 194.78082534614006,
+      "bound": "compute",
+      "pct_of_roof": 91.72472802423412,
+      "pct_of_measured_roof": 91.72472802423412
+    },
+    {
+      "label": "BI GEMM (deepgemm) Aligner w1 (9216->5120)",
+      "flop_per_byte": 811.4745413519082,
+      "gflop_per_s": 125551.51860180439,
+      "gb_per_s": 154.72021881627595,
+      "bound": "compute",
+      "pct_of_roof": 84.83210716338135,
+      "pct_of_measured_roof": 84.83210716338135
+    },
+    {
+      "label": "BI GEMM (deepgemm) Aligner w2 (5120->5120)",
+      "flop_per_byte": 758.0753368160572,
+      "gflop_per_s": 124395.96572100079,
+      "gb_per_s": 164.09446354430708,
+      "bound": "compute",
+      "pct_of_roof": 84.05132818986539,
+      "pct_of_measured_roof": 84.05132818986539
+    }
+  ]
+}
