@@ -2,6 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import json
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -120,6 +121,21 @@ def test_singleton_slice_and_expanded_mask(device):
     )
     assert result["mismatches"] == {"mask": 0, "tail": 1}
     assert result["first_drift"] == "tail"
+
+
+def test_integer_positions_and_bool_masks_skip_finiteness_checks(device):
+    positions = torch.tensor([1023, 1024, 1025], dtype=torch.int64, device=device)
+    mask = torch.tensor([True, True, False], device=device)
+    with patch.object(torch, "isfinite", wraps=torch.isfinite) as isfinite:
+        result = compare_gemma4_boundaries(
+            "cache_prefill_decode_tail",
+            {"position": positions, "mask": mask},
+            {"position": positions.roll(1), "mask": mask.roll(1)},
+        )
+    isfinite.assert_not_called()
+    assert result["mismatches"] == {"position": 3, "mask": 2}
+    assert result["first_drift"] == "position"
+    assert result["control_passed"] is False
 
 
 def test_incomparable_captures():

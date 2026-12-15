@@ -116,7 +116,9 @@ def compare_gemma4_boundaries(
             or left.numel() == 0
         ):
             raise ValueError(f"incomparable tensor boundary {name!r}")
-        if not bool(torch.isfinite(left).all() & torch.isfinite(right).all()):
+        if left.is_floating_point() and not bool(
+            torch.isfinite(left).all() & torch.isfinite(right).all()
+        ):
             raise ValueError(f"non-finite tensor boundary {name!r}")
         counts[name] = int((_element_bits(left) != _element_bits(right)).sum().item())
 
