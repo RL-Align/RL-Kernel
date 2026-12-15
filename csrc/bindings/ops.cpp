@@ -689,6 +689,10 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
                              int64_t threads);
+// First-divergence locator for top-k index tensors (csrc/cuda/topk/topk_divergence.cu)
+void topk_divergence_out(torch::Tensor a, torch::Tensor b, torch::Tensor first_rank,
+                         torch::Tensor a_only, torch::Tensor b_only, torch::Tensor summary,
+                         int64_t key_bits);
 // DSv4 shared-expert clamped SwiGLU (csrc/cuda/activation/silu_and_mul_clamp.cu)
 std::vector<torch::Tensor> silu_and_mul_clamp_quant_forward(torch::Tensor z, double limit,
                                                             bool scale_ue8m0, bool write_h);
@@ -797,6 +801,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
           py::arg("indices"), py::arg("top_k"), py::arg("threads") = 0);
+    m.def("topk_divergence_out", &topk_divergence_out,
+          "First differing rank and set-difference counts of two top-k index tensors",
+          py::arg("a"), py::arg("b"), py::arg("first_rank"), py::arg("a_only"),
+          py::arg("b_only"), py::arg("summary"), py::arg("key_bits") = 32);
     m.def("silu_and_mul_clamp_quant_forward", &silu_and_mul_clamp_quant_forward,
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
