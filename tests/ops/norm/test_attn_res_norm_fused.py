@@ -51,7 +51,7 @@ def test_k31_hidden_bf16_bitwise(T, k):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("H", [96, 37, 200, 256, 257, 1024, 4096, 7168, 12000])
+@pytest.mark.parametrize("H", [96, 37, 200, 256, 257, 1024, 4096, 7168, 12000, 12288])
 @pytest.mark.parametrize("k", [1, 5, 8, 12, 16])
 def test_dtypes_and_hidden_sizes_bitwise(dtype, H, k):
     fused, ref = _both(_make(9, k, H, dtype, seed=H + k), H)
@@ -115,7 +115,7 @@ def test_backward_bitwise_equal_to_unfused():
         leaves = [t.detach().clone().requires_grad_(True) for t in base]
         fn(*leaves, contract=c, eps_norm=EPS).backward(dout)
         grads.append([t.grad for t in leaves])
-    for a, b in zip(*grads):
+    for a, b in zip(*grads, strict=True):
         assert a is not None and torch.equal(_bits(a), _bits(b))
 
 

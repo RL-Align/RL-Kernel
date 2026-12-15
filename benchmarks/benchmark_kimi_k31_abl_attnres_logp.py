@@ -126,7 +126,9 @@ def _perf_mix_norm(contract, quick):
                 args = (x["prefix"], x["block"], x["nw"], x["pw"], x["norm_w"])
                 try:
                     with torch.no_grad():
-                        res[str(k)][name][str(T)] = do_bench(lambda: fn(*args), **kw)
+                        res[str(k)][name][str(T)] = do_bench(
+                            lambda fn=fn, args=args: fn(*args), **kw
+                        )
                 except Exception as exc:
                     if not _is_oom(exc):
                         raise
@@ -154,7 +156,7 @@ def _perf_fwdbwd(contract, quick):
                     for n in ("prefix", "block", "nw", "pw", "norm_w")
                 ]
 
-                def step(fn=fn, leaves=leaves):
+                def step(fn=fn, leaves=leaves, dout=dout):
                     fn(*leaves).backward(dout)
 
                 out.setdefault(f"k{k}_T{T}", {})[name] = do_bench(
@@ -315,7 +317,7 @@ def _plot_perf(mixnorm, fwdbwd, e2e, path):
 
     ks = list(mixnorm)
     fig, axes = plt.subplots(2, max(len(ks), 2), figsize=(5.2 * max(len(ks), 2), 9), squeeze=False)
-    for ax, k in zip(axes[0], ks):
+    for ax, k in zip(axes[0], ks, strict=True):
         for v in VARIANTS:
             ts = [t for t, ms in mixnorm[k][v].items() if ms is not None]
             ax.plot(
@@ -455,7 +457,7 @@ def _summary(device, abl, mixnorm, fwdbwd, e2e, roof_lines, bw):
 
 
 def main() -> None:
-    global ABL_T, VOCAB
+    global ABL_T, VOCAB, E2E_TS
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out-dir", default="docs/assets/validation/kimi-k31-abl-attnres-logp")
     ap.add_argument("--quick", action="store_true", help="smaller shapes and fewer repeats")
@@ -466,6 +468,7 @@ def main() -> None:
     VOCAB = args.vocab
     if args.quick:
         ABL_T = 256
+        E2E_TS = (1, 64, ABL_T)
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.cuda.get_device_name()

@@ -425,8 +425,8 @@ unsigned persistent_grid(K kern, size_t smem, int64_t tokens) {
 
 template <int E, typename F>
 bool dispatch_g(int G, F&& f) {
-  if (G == 1) { f(IC<E>{}, IC<1>{}); return true; }
-  if (G == 2) { f(IC<E>{}, IC<2>{}); return true; }
+  if (G == 1) { return f(IC<E>{}, IC<1>{}); }
+  if (G == 2) { return f(IC<E>{}, IC<2>{}); }
   return false;
 }
 
@@ -506,12 +506,18 @@ void attn_res_norm_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Te
         const size_t smem =
             static_cast<size_t>(kE) * kG * (8 * sizeof(T) / 16) * rl_arn::kThreads * sizeof(uint4) +
             (static_cast<size_t>(s.H) + rl_arn::kThreads) * sizeof(float);
+        // The opt-in limit includes the kernel's static reduction buffers.
+        cudaFuncAttributes attr{};
+        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, kern));
+        if (smem + attr.sharedSizeBytes > at::cuda::getCurrentDeviceProperties()->sharedMemPerBlockOptin)
+          return false;
         C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(smem)));
         kern<<<persistent_grid(kern, smem, s.tokens), rl_arn::kThreads, smem, stream>>>(
             static_cast<const T*>(prefix.data_ptr()), static_cast<const T*>(block.data_ptr()),
             sw.data_ptr<float>(), nw.data_ptr<float>(), static_cast<T*>(y.data_ptr()), s.tokens,
             s.H, static_cast<float>(eps_mix), static_cast<float>(eps_norm));
+        return true;
       });
     };
     done = st == torch::kBFloat16 ? launch(__nv_bfloat16{}) : launch(float{});
@@ -523,7 +529,12 @@ void attn_res_norm_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Te
       constexpr bool A = decltype(aligned)::value;
       auto kern = rl_arn::attn_res_norm_kernel<T, V, A>;
       const size_t smem = (static_cast<size_t>(s.H) + rl_arn::kThreads) * sizeof(float);
-      if (smem > 48 * 1024)
+      cudaFuncAttributes attr{};
+      C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, kern));
+      const auto* props = at::cuda::getCurrentDeviceProperties();
+      TORCH_CHECK(smem + attr.sharedSizeBytes <= props->sharedMemPerBlockOptin,
+                  "attn_res_norm: hidden size exceeds device shared memory capacity");
+      if (smem + attr.sharedSizeBytes > props->sharedMemPerBlock)
         C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                             static_cast<int>(smem)));
       kern<<<static_cast<unsigned>(s.tokens), rl_arn::kThreads, smem, stream>>>(
