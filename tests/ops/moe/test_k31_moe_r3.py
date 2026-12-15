@@ -228,3 +228,13 @@ def test_a6_slot_order_signature(layer):
     assert r["boundaries"]["expert_out"]["tokens"] == 0
     assert r["first_divergent_boundary"] == "router_ids_order"
     assert r["drift"]["dx_mismatch_frac"] > 0
+
+
+def test_empty_ep_and_mixed_device_combine():
+    import rl_engine._C as ext
+
+    rows = torch.empty(0, 128, device="cuda")
+    inv = torch.empty(0, 16, dtype=torch.long, device="cuda")
+    assert ep_rank_combine(rows, inv, inv, 16).shape == rows.shape
+    with pytest.raises(RuntimeError, match="share a CUDA device"):
+        ext.k31_moe_combine(rows, inv.cpu(), rows)

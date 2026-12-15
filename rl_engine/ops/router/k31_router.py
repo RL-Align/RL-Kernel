@@ -41,7 +41,11 @@ def k31_gate_logits(
     """
     from rl_engine.backends.extension import _C
 
+    if hidden.device != weight.device:
+        raise ValueError("gate weight and hidden must share a device")
     if gemm == "fma":
+        if _C is None or not hasattr(_C, "k31_gate_gemm"):
+            raise RuntimeError("rebuild rl_engine._C with k31_gate_gemm")
         if hidden.dtype not in (torch.float32, torch.bfloat16):
             hidden = hidden.float()
         return _C.k31_gate_gemm(hidden.contiguous(), weight.float().contiguous(), config)
@@ -103,8 +107,11 @@ class _K31RouterFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, d_weights, _d_ids):
         logits, ids, weight = ctx.saved_tensors
-        dx = k31_router_backward_dx(logits, ids, d_weights, weight, ctx.contract, ctx.hidden_dtype)
-        return dx, None, None, None
+        dx = k31_router_backward_dx(
+            logits, ids, d_weights, weight, ctx.contract,
+            torch.float32 if ctx.hidden_dtype == torch.float16 else ctx.hidden_dtype,
+        )
+        return dx.to(ctx.hidden_dtype), None, None, None
 
 
 def k31_router(
