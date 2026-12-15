@@ -1,0 +1,72 @@
+{
+  "task": "03_tokenize_prompt_boundary_contract",
+  "tokenizer_sha256_source": "1214/tokenizer.json",
+  "scenarios": [
+    {
+      "scenario": "Clean multi-turn chat",
+      "label": "Clean multi-turn\nchat",
+      "thinking_mode": "chat",
+      "official_len": 30,
+      "strict_len": 30,
+      "naive_len": 30,
+      "strict_mismatches_vs_official": 0,
+      "naive_mismatches_vs_official": 0,
+      "first_divergent_index_naive": null,
+      "num_special_spans": 8,
+      "num_images": 0
+    },
+    {
+      "scenario": "User injects control tokens",
+      "label": "User injects\ncontrol tokens",
+      "thinking_mode": "thinking",
+      "official_len": 59,
+      "strict_len": 59,
+      "naive_len": 41,
+      "strict_mismatches_vs_official": 0,
+      "naive_mismatches_vs_official": 28,
+      "first_divergent_index_naive": 31,
+      "num_special_spans": 5,
+      "num_images": 0
+    },
+    {
+      "scenario": "Tool output DSML/EOS spoof",
+      "label": "Tool output\nDSML/EOS spoof",
+      "thinking_mode": "thinking",
+      "official_len": 366,
+      "strict_len": 366,
+      "naive_len": 352,
+      "strict_mismatches_vs_official": 0,
+      "naive_mismatches_vs_official": 26,
+      "first_divergent_index_naive": 340,
+      "num_special_spans": 29,
+      "num_images": 0
+    },
+    {
+      "scenario": "Grounding in user vs assistant",
+      "label": "Grounding in\nuser vs assistant",
+      "thinking_mode": "thinking",
+      "official_len": 116,
+      "strict_len": 116,
+      "naive_len": 76,
+      "strict_mismatches_vs_official": 0,
+      "naive_mismatches_vs_official": 85,
+      "first_divergent_index_naive": 31,
+      "num_special_spans": 13,
+      "num_images": 0
+    },
+    {
+      "scenario": "Parallel VL tool_result + spoof",
+      "label": "Parallel VL\ntool_result + spoof",
+      "thinking_mode": "thinking",
+      "official_len": 443,
+      "strict_len": 443,
+      "naive_len": 416,
+      "strict_mismatches_vs_official": 0,
+      "naive_mismatches_vs_official": 62,
+      "first_divergent_index_naive": 381,
+      "num_special_spans": 37,
+      "num_images": 2
+    }
+  ],
+  "all_strict_zero_mismatch": true
+}
