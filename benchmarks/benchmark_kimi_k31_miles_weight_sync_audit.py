@@ -24,6 +24,7 @@ from rl_engine.integrations.miles.k31_weight_sync_audit import (  # noqa: E402
     MilesK31WeightSyncAuditor,
     MilesWeightSyncAuditError,
     audit_adapter_shard_ref,
+    has_cuda_kernels,
 )
 
 H20_HBM_BW_GBS = 4000.0
@@ -58,6 +59,8 @@ def _wall_us(fn, *, iters: int = 3) -> float:
 def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required"
     gpu_name = torch.cuda.get_device_name(0)
+    if "H20" not in gpu_name.split() or not has_cuda_kernels():
+        raise RuntimeError("H20 and native CUDA audit kernels required")
     out_dir = Path("docs/assets/validation/kimi-k31-miles-weight-sync-audit")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -96,7 +99,7 @@ def main() -> None:
     for step in (1, 2, 3):
         prev = [p.detach().to(torch.bfloat16).clone() for p in t_params]
         opt.zero_grad()
-        sum((p * p).sum() for p in t_params).backward()
+        torch.stack([(p * p).sum() for p in t_params]).sum().backward()
         opt.step()
         delta_ok = True
         for r in range(ep_world):
@@ -146,7 +149,7 @@ def main() -> None:
         (
             "Base Key in\nAdapter Sync",
             (
-                1
+                0
                 if _caught(
                     lambda: auditor.audit_trainer_pre_send(
                         policy_version=4,
@@ -156,7 +159,7 @@ def main() -> None:
                         cur_shard=base_w,
                     )
                 )
-                else 0
+                else 1
             ),
             "rejected_non_adapter",
         )
@@ -165,7 +168,7 @@ def main() -> None:
         (
             "Stale Adapter\n(0 Delta)",
             (
-                1
+                0
                 if _caught(
                     lambda: auditor.audit_trainer_pre_send(
                         policy_version=4,
@@ -177,7 +180,7 @@ def main() -> None:
                         expect_update_delta=True,
                     )
                 )
-                else 0
+                else 1
             ),
             "rejected_stale_sync",
         )
@@ -199,7 +202,7 @@ def main() -> None:
         (
             "1-Bit Wire\nCorruption",
             (
-                1
+                0
                 if _caught(
                     lambda: auditor.audit_rollout_post_receive(
                         policy_version=4,
@@ -208,7 +211,7 @@ def main() -> None:
                         received_shard=corrupt,
                     )
                 )
-                else 0
+                else 1
             ),
             "checksum_mismatch",
         )
@@ -220,18 +223,20 @@ def main() -> None:
         (
             "Partial EP\nShard Lag",
             (
-                1
+                0
                 if _caught(
                     lambda: auditor.verify_complete_ep_refresh(policy_version=4, param_name=pname)
                 )
-                else 0
+                else 1
             ),
             "partial_ep_lag",
         )
     )
 
     print(f"=== Item 41 Miles Weight Sync Audit Matrix on {gpu_name} ===")
-    for lbl, code, note in gate_cases:
+    if any(code for _, code, _ in gate_cases):
+        raise RuntimeError(f"Gate failures: {[lbl for lbl, code, _ in gate_cases if code]}")
+    for lbl, _, note in gate_cases:
         print(f"  {lbl.replace(chr(10), ' '):28s} -> {note}")
 
     # 2. Performance & Roofline Benchmarks (Pure GPU kernel timing)
@@ -341,7 +346,7 @@ def main() -> None:
     ax.set_ylim(0, 1.38)
     ax.set_yticks([])
     for idx, (_, code, note) in enumerate(gate_cases):
-        tag_txt = "0-BIT\nVERIFIED" if code == 0 else "FAIL-CLOSED\nCAUGHT"
+        tag_txt = "VERIFIED" if code == 0 else "FAILED"
         ax.text(
             idx,
             0.52,
@@ -367,8 +372,8 @@ def main() -> None:
         fontsize=11.5,
         fontweight="bold",
     )
-    for sp in ("top", "right", "left"):
-        ax.spines[sp].set_visible(False)
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
     fig.tight_layout()
     fig.savefig(out_dir / "milessync-parity.png", bbox_inches="tight")
     plt.close(fig)
@@ -385,7 +390,7 @@ def main() -> None:
     sps = [float(r["speedup"]) for r in perf_rows]
 
     h = 0.36
-    ax1.barh(y - h / 2, ba_us, h, label="Baseline (D2H+SHA256 / PyTorch Eager)", color="#94A3B8")
+    ax1.barh(y - h / 2, ba_us, h, label="D2H+SHA256 / delta only", color="#94A3B8")
     ax1.barh(y + h / 2, cu_us, h, label="K3.1 Audit CUDA Kernel (us)", color="#2563EB")
     ax1.set_xscale("log")
     ax1.set_yticks(y)
@@ -393,7 +398,7 @@ def main() -> None:
     ax1.invert_yaxis()
     ax1.set_xlabel("Latency (us, log scale -- lower is better)")
     ax1.set_title("CUDA Kernel vs Baseline Latency")
-    for idx, (c_val, sp) in enumerate(zip(cu_us, sps)):
+    for idx, (c_val, sp) in enumerate(zip(cu_us, sps, strict=True)):
         ax1.text(
             c_val * 1.15,
             idx + h / 2,

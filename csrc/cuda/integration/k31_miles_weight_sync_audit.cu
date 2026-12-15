@@ -16,6 +16,8 @@
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cmath>
 #include <cstdint>
@@ -381,11 +383,12 @@ torch::Tensor launch_miles_audit_impl(
     int64_t salt) {
     TORCH_CHECK(cur_shard.is_cuda() && cur_shard.is_contiguous(), "cur_shard must be contiguous CUDA");
 
-    const bool has_prev = prev_shard.has_value() && prev_shard->numel() > 0;
+    const c10::cuda::CUDAGuard guard(cur_shard.device());
+    const bool has_prev = prev_shard.has_value();
     torch::Tensor prev_c;
     if (has_prev) {
         prev_c = prev_shard->contiguous();
-        TORCH_CHECK(prev_c.is_cuda(), "prev_shard must be a CUDA tensor");
+        TORCH_CHECK(prev_c.device() == cur_shard.device(), "shards must share a device");
         TORCH_CHECK(prev_c.sizes() == cur_shard.sizes(), "cur_shard and prev_shard shapes must match");
         TORCH_CHECK(prev_c.scalar_type() == cur_shard.scalar_type(), "cur_shard and prev_shard dtypes must match");
     }
@@ -407,7 +410,9 @@ torch::Tensor launch_miles_audit_impl(
 
     const bool cur_aligned = (reinterpret_cast<uintptr_t>(cur_shard.data_ptr()) % 16 == 0);
     const bool prev_aligned = !has_prev || (reinterpret_cast<uintptr_t>(prev_c.data_ptr()) % 16 == 0);
-    const int64_t n_vec = (cur_aligned && prev_aligned) ? (total_bytes / 16) : 0;
+    if (!cur_aligned) cur_shard = cur_shard.clone();
+    if (!prev_aligned) prev_c = prev_c.clone();
+    const int64_t n_vec = total_bytes / 16;
 
     constexpr int kThreads = 256;
     int64_t num_blocks = 1;
@@ -454,9 +459,11 @@ torch::Tensor launch_miles_audit_impl(
         launch_typed(std::integral_constant<int, 0>{});
     }
 
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     k31_miles_audit_stage2_kernel<<<1, 256, 0, stream>>>(
         b_hash, b_nf, b_chg, b_max, b_sq, num_blocks, total_bytes, u_salt,
         out_stats.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out_stats;
 }
 

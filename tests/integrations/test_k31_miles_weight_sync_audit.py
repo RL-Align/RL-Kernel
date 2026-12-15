@@ -216,3 +216,21 @@ def test_miles_full_multi_step_adamw_sync_and_fail_closed_gates():
     base_bad[0, 0, 0] ^= 0x01
     with pytest.raises(MilesWeightSyncAuditError):
         auditor.verify_frozen_base_weight("layers.4.mlp.experts.w1.weight_packed", base_bad)
+
+
+@requires_cuda
+def test_receipt_can_be_delivered_to_a_separate_rollout_auditor():
+    trainer = MilesK31WeightSyncAuditor(ep_world=2)
+    rollout = MilesK31WeightSyncAuditor(ep_world=2)
+    shard = torch.ones(448 * 4 + 1, dtype=torch.bfloat16, device="cuda")[1:].view(448, 4)
+    name = "layers.4.mlp.experts.lora_A.weight"
+    receipt = trainer.audit_trainer_pre_send(
+        policy_version=1, optimizer_step=1, ep_rank=0, param_name=name, cur_shard=shard
+    )
+    with pytest.raises(MilesWeightSyncAuditError, match="invalid trainer receipt"):
+        MilesK31WeightSyncAuditor(ep_world=4).register_trainer_receipt(receipt)
+    rollout.register_trainer_receipt(receipt)
+    actual = rollout.audit_rollout_post_receive(
+        policy_version=1, ep_rank=0, param_name=name, received_shard=shard.clone()
+    )
+    assert actual.telemetry == receipt.telemetry
