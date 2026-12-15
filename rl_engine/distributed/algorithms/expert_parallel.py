@@ -1155,6 +1155,8 @@ class EPDispatchResult:
 _UNSET_REQUEST_DIGEST = -1
 _STAGE_DISPATCH_INSTANCE = 30
 _HANDSHAKE_PAD_LEN = 12
+_OVERLAP_META_START = 4
+_OVERLAP_META_WIDTH = 7
 
 
 def _normalize_handshake_int64(value: Any) -> int:
@@ -1186,6 +1188,23 @@ def _make_handshake_vector(
     padded = [_normalize_handshake_int64(value) for value in values]
     padded.extend([0] * (length - len(padded)))
     return torch.tensor(padded, dtype=torch.int64, device=device)
+
+
+def _validate_overlap_meta_tail(gathered: torch.Tensor, world_size: int, stage: str) -> None:
+    """Validate the reserved overlap-metadata tail shared by all EP handshakes."""
+    end = _OVERLAP_META_START + _OVERLAP_META_WIDTH
+    if gathered.ndim != 2 or gathered.size(1) < end:
+        raise EPPlanError(f"EP {stage} handshake vector is too short for reserved overlap metadata")
+    rows = [
+        tuple(int(gathered[r, c].item()) for c in range(_OVERLAP_META_START, end))
+        for r in range(world_size)
+    ]
+    if len(set(rows)) != 1:
+        raise EPPlanError(
+            f"Cross-rank EP {stage} overlap metadata mismatch: per-rank values={rows}"
+        )
+    if rows[0][0] != _ERR_NONE:
+        raise EPPlanError(f"EP {stage} overlap metadata error across ranks: code={rows[0][0]}")
 
 
 def _exchange_request_instance_digest(
@@ -1268,6 +1287,7 @@ def _atomic_pre_transport_handshake(
     fps = [int(gathered[r, 2].item()) for r in range(ws)]
     if len(set(fps)) != 1:
         raise EPPlanError(f"Cross-rank EP {stage} plan fingerprint mismatch: per-rank values={fps}")
+    _validate_overlap_meta_tail(gathered, ws, stage)
 
 
 def _validate_local_plan_inputs(

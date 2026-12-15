@@ -29,7 +29,8 @@ Numerical contract (shared with :func:`reference_single_device_moe_backward`):
   masked slots zeroed before the multiply, then cast once to the activation/transport
   dtype (``plan.dtype``).
 - ``topk_weight_grad[t, k] = sum_h (slot_outputs[t, k, h] * grad_output[t, h])``
-  accumulated in FP32 over the hidden dimension, masked slots zero, cast once to
+  accumulated in FP32 over the hidden dimension using a fixed pairwise binary-tree
+  order (zero-padded to a power of two), masked slots zero, cast once to
   ``topk_weights.dtype``.
 - Token input gradients accumulate active slots in the declared fixed order
   (``combine_order`` ``"expert_id"`` ascending, ties broken by slot index, or
@@ -64,6 +65,7 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     EPTransport,
     _make_handshake_vector,
     _resolve_transport_for_handshake,
+    _validate_overlap_meta_tail,
 )
 
 _ERR_LOCAL_EXCEPTION = 11
@@ -75,6 +77,36 @@ _STAGE_BACKWARD_DISPATCH = 20
 _STAGE_BACKWARD_RETURN = 21
 
 ExpertVjpFn = Callable[[int, torch.Tensor, torch.Tensor], torch.Tensor]
+
+
+def _fixed_order_last_dim_sum(values: torch.Tensor) -> torch.Tensor:
+    """Deterministic balanced-tree FP32 sum over the last dimension.
+
+    Explicit elementwise adds (instead of a backend ``sum`` reduction kernel) keep the
+    hidden-dimension reduction order identical across CPU and NPU backends.
+    Non-power-of-two lengths are zero-padded to the next power of two before the
+    pairwise binary-tree fold.
+    """
+    if not isinstance(values, torch.Tensor) or values.ndim < 1:
+        raise EPPlanError("fixed-order sum expects a tensor with a trailing dimension")
+    x = values.to(torch.float32)
+    width = int(x.size(-1))
+    if width == 0:
+        return torch.zeros(x.shape[:-1], dtype=torch.float32, device=x.device)
+    padded_width = 1
+    while padded_width < width:
+        padded_width <<= 1
+    if padded_width != width:
+        pad = torch.zeros(
+            (*x.shape[:-1], padded_width - width),
+            dtype=torch.float32,
+            device=x.device,
+        )
+        x = torch.cat([x, pad], dim=-1)
+    while x.size(-1) > 1:
+        half = x.size(-1) // 2
+        x = x[..., :half] + x[..., half:]
+    return x[..., 0]
 
 
 @dataclass(frozen=True)
@@ -253,7 +285,7 @@ def compute_ep_slot_gradients(
     slot_grads_f32 = grad_f32.unsqueeze(1) * safe_weights.unsqueeze(-1)
     slot_grads = torch.where(mask.unsqueeze(-1), slot_grads_f32, zero).to(dtype=out_dtype)
 
-    weight_grad_f32 = (safe_slots * grad_f32.unsqueeze(1)).sum(dim=-1)
+    weight_grad_f32 = _fixed_order_last_dim_sum(safe_slots * grad_f32.unsqueeze(1))
     weight_grad = torch.where(mask, weight_grad_f32, zero).to(dtype=topk_weights.dtype)
     return slot_grads, weight_grad
 
@@ -375,6 +407,7 @@ def _backward_handshake(
         values = [int(gathered[r, col].item()) for r in range(ws)]
         if len(set(values)) != 1:
             raise EPPlanError(f"Cross-rank EP {stage} {name} mismatch: per-rank values={values}")
+    _validate_overlap_meta_tail(gathered, ws, stage)
 
 
 def dispatch_slot_gradients_to_experts(
@@ -998,7 +1031,9 @@ def reference_single_device_moe_backward(
             weight = topk_weights[t, k].to(torch.float32)
             d_slot_f32 = dy_t * weight
             slot_grads[t, k] = d_slot_f32.to(dtype=hidden_states.dtype)
-            topk_weight_grad[t, k] = (expert_y * dy_t).sum().to(dtype=topk_weights.dtype)
+            topk_weight_grad[t, k] = _fixed_order_last_dim_sum(expert_y * dy_t).to(
+                dtype=topk_weights.dtype
+            )
             dx_slot = expert_vjp_fn(eid, x_t, slot_grads[t, k].unsqueeze(0))
             dx_row = dx_slot.squeeze(0).to(dtype=hidden_states.dtype)
             slot_input_grads[t, k] = dx_row

@@ -257,6 +257,40 @@ def test_compute_slot_gradients_empty_and_fail_closed() -> None:
         compute_ep_slot_gradients(slots.double(), grad, weights)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("hidden_dim", (1, 5, 16, 17))
+def test_weight_grad_uses_fixed_order_tree_reduction(hidden_dim: int) -> None:
+    """Hidden-dim weight gradients use explicit pairwise tree order, not backend sum."""
+    row = [float(i + 1) for i in range(hidden_dim)]
+    # Make a value where reduction order matters: 2**24 + small terms.
+    if hidden_dim >= 4:
+        row[0] = float(2**24)
+        row[1] = 1.0
+        row[2] = 1.0
+        row[3] = 1.0
+    slot = torch.tensor([row], dtype=torch.float32).view(1, 1, hidden_dim)
+    grad = torch.ones((1, hidden_dim), dtype=torch.float32)
+    weights = torch.ones((1, 1), dtype=torch.float32)
+    mask = torch.ones((1, 1), dtype=torch.bool)
+    _, weight_grad = compute_ep_slot_gradients(slot, grad, weights, mask)
+
+    # Independent explicit tree oracle: zero-pad to next power of two, half-fold.
+    padded_width = 1
+    while padded_width < hidden_dim:
+        padded_width <<= 1
+    values = [float(v) for v in row] + [0.0] * (padded_width - hidden_dim)
+    while len(values) > 1:
+        half = len(values) // 2
+        values = [
+            torch.tensor(values[i], dtype=torch.float32)
+            .add(torch.tensor(values[i + half], dtype=torch.float32))
+            .item()
+            for i in range(half)
+        ]
+    expected = torch.tensor([[values[0]]], dtype=torch.float32)
+    _assert_bitwise_equal(weight_grad, expected)
+
+
 # ---------------------------------------------------------------------------
 # 2. Fixed-order input-gradient combine, other branches, and permutation safety
 # ---------------------------------------------------------------------------
