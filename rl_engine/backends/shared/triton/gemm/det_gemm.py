@@ -582,6 +582,10 @@ if _TRITON_AVAILABLE:
             mask=mask,
         )
 
+    # The body has no ROCm-specific operations; the generic name is used by the
+    # canonical tree tests and by the CUDA fused-leaf schedule.
+    _det_gemm_tree_reduce_to_output_kernel = _det_gemm_tree_reduce_to_output_rocm_kernel
+
     @triton.jit
     def _det_gemm_tree_reduce_two_levels_rocm_kernel(
         workspace_ptr,
@@ -772,6 +776,8 @@ def _triton_tree_gemm(
     out: torch.Tensor | None = None,
     preserve_a_strides: bool = False,
     inference_schedule: bool = False,
+    fused: bool | None = None,
+    fused_dot: bool | None = None,
 ) -> torch.Tensor:
     if not _TRITON_AVAILABLE:
         raise RuntimeError("Triton is unavailable")
@@ -792,6 +798,12 @@ def _triton_tree_gemm(
     b = b.contiguous()
     m_size, k_size = a.shape
     n_size = b.size(1)
+    if fused is not False and not transpose_output and out is None and not preserve_a_strides:
+        from rl_engine.backends.shared.triton.gemm.det_gemm_fused import fused_tree_gemm
+
+        fused_result = fused_tree_gemm(a, b, use_dot=fused_dot)
+        if fused_result is not None:
+            return fused_result
     plan = _device_tree_plan(k_size, a.device)
     workspace_elements = plan.host.node_count * m_size * n_size
     if workspace_elements > _MAX_TREE_WORKSPACE_ELEMENTS and out is None:
@@ -808,6 +820,8 @@ def _triton_tree_gemm(
                 transpose_output=transpose_output,
                 preserve_a_strides=preserve_a_strides,
                 inference_schedule=inference_schedule,
+                fused=fused,
+                fused_dot=fused_dot,
             )
             chunks.append(chunk)
         return torch.cat(chunks, dim=1 if transpose_output else 0)
