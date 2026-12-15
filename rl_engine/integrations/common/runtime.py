@@ -20,6 +20,7 @@ from typing import Any
 import torch
 
 from rl_engine.integrations.common.layout import recorded_layout
+from rl_engine.integrations.common.readiness import deterministic_projection_verified
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
 
@@ -252,6 +253,7 @@ class FrameworkOperatorIntegration:
             actual_backend,
             fallback,
             _runtime_platform(provenance),
+            deterministic_projection_verified(provenance),
         )
         with self._lock:
             self._counts[normalized] += call_count
@@ -303,9 +305,20 @@ class FrameworkOperatorIntegration:
                 "fallbacks": list(self._fallbacks),
                 "profile_calls": dict(self._profile_counts),
                 "operators": {
-                    module: readback.to_dict() for module, readback in self._readbacks.items()
+                    module: self._live_operator_readback(module, readback)
+                    for module, readback in self._readbacks.items()
                 },
             }
+
+    def _live_operator_readback(self, module: str, readback: OperatorReadback) -> dict[str, Any]:
+        payload = readback.to_dict()
+        operator = self._rl_kernel_operators.get(module)
+        refresh = getattr(operator, "live_provenance", None)
+        if callable(refresh) and isinstance(payload.get("provenance"), Mapping):
+            refreshed = refresh(payload["provenance"])
+            if isinstance(refreshed, dict):
+                payload["provenance"] = refreshed
+        return payload
 
     def assert_strict_ready(self) -> None:
         """Fail unless every selected RL-Kernel route was installed and executed.

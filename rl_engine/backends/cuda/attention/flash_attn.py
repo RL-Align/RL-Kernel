@@ -7,6 +7,7 @@ import importlib
 import importlib.metadata
 import inspect
 from functools import lru_cache
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import torch
@@ -39,7 +40,7 @@ class StrictFlashAttentionUnavailable(RuntimeError):
     """Raised when the exact FlashAttention production contract is unavailable."""
 
 
-def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
+def _load_fa4_cute_module() -> tuple[Any, Callable[..., Any], str, str]:
     errors: list[str] = []
     for api_source in _FA4_API_SOURCES:
         try:
@@ -54,13 +55,18 @@ def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
             package_version = importlib.metadata.version(package_name)
         except importlib.metadata.PackageNotFoundError:
             package_version = "unknown"
-        return op, package_version, api_source
+        return module, op, package_version, api_source
 
     raise StrictFlashAttentionUnavailable(
         "strict CUDA Attention requires a FlashAttention CuTe API; tried "
         + ", ".join(_FA4_API_SOURCES)
         + (f" ({'; '.join(errors)})" if errors else "")
     )
+
+
+def _load_fa4_cute_op() -> tuple[Callable[..., Any], str, str]:
+    _, op, package_version, api_source = _load_fa4_cute_module()
+    return op, package_version, api_source
 
 
 @lru_cache(maxsize=8)
@@ -77,6 +83,263 @@ def _accepts_keyword(op: Callable[..., Any], name: str) -> bool:
         and parameter.kind
         in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     ) or any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
+
+
+@lru_cache(maxsize=8)
+def _load_fa4_config_module(api_source: str) -> Any | None:
+    package = api_source.rsplit(".", 1)[0]
+    try:
+        return importlib.import_module(f"{package}.config")
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return None
+
+
+@lru_cache(maxsize=64)
+def _callable_parameters(target: Any) -> frozenset[str] | None:
+    try:
+        parameters = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+        return None
+    return frozenset(parameters)
+
+
+def _build_fwd_heuristic_inputs(inputs_cls: Any | None, **fields: Any) -> Any:
+    if inputs_cls is None:
+        return SimpleNamespace(**fields)
+    allowed = _callable_parameters(inputs_cls)
+    filtered = fields if allowed is None else {k: v for k, v in fields.items() if k in allowed}
+    return inputs_cls(**filtered)
+
+
+def _validate_candidate_tile(
+    *,
+    select_fwd_config: Callable[..., Any],
+    validate_fwd_config: Callable[..., Any] | None,
+    inputs_cls: Any | None,
+    paged_fields: dict[str, Any],
+    candidate_m: int,
+    target_n: int,
+) -> tuple[int, int] | None:
+    candidate_inputs = _build_fwd_heuristic_inputs(
+        inputs_cls,
+        **{
+            **paged_fields,
+            "requested_tile_m": candidate_m,
+            "requested_tile_n": target_n,
+            "requested_use_swapab": False,
+        },
+    )
+    try:
+        candidate_cfg = select_fwd_config(candidate_inputs)
+        if validate_fwd_config is not None:
+            validate_fwd_config(candidate_cfg, candidate_inputs)
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    if bool(getattr(candidate_cfg, "use_swapab", False)):
+        return None
+    resolved_m = int(getattr(candidate_cfg, "tile_m", candidate_m))
+    resolved_n = int(getattr(candidate_cfg, "tile_n", target_n))
+    if resolved_n != target_n:
+        return None
+    return (resolved_m, resolved_n)
+
+
+def _resolve_paged_decode_tile_mn_uncached(
+    *,
+    config_module: Any | None,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    page_size: int | None,
+    capability: tuple[int, int],
+    num_sms: int,
+    num_splits: int,
+    deterministic: bool,
+    has_softcap: bool,
+    has_window: bool,
+) -> tuple[int, int] | None:
+    if dtype not in (torch.bfloat16, torch.float16) or q_heads <= 0 or kv_heads <= 0:
+        return None
+    if config_module is None:
+        # CPU-only or FA2 environments lack flash_attn.cute.config; preserve the
+        # validated SM90 small-query-tile decode schedule for injected decode tests.
+        if capability[0] == 9 and head_dim <= 128:
+            return (64, 128)
+        return None
+
+    select_fwd_config = getattr(config_module, "select_fwd_config", None)
+    if not callable(select_fwd_config):
+        return None
+    validate_fwd_config = getattr(config_module, "validate_fwd_config", None)
+    if not callable(validate_fwd_config):
+        validate_fwd_config = None
+    inputs_cls = getattr(config_module, "FwdHeuristicInputs", None)
+
+    common_fields = {
+        "device_arch": capability[0] * 10 + capability[1],
+        "num_sms": num_sms,
+        "dtype": str(dtype),
+        "head_dim": head_dim,
+        "head_dim_v": head_dim,
+        "num_heads": q_heads,
+        "num_heads_kv": kv_heads,
+        "batch_size": 1,
+        "local": has_window,
+        "pack_gqa": q_heads > kv_heads,
+        "has_score_mod": has_softcap,
+        "has_softcap": has_softcap,
+        "has_window": has_window,
+        "has_lse": True,
+        "requested_tile_m": None,
+        "requested_tile_n": None,
+        "requested_num_splits": num_splits,
+        "requested_use_swapab": None,
+        "deterministic": deterministic,
+    }
+    dense_fields = {
+        **common_fields,
+        "total_q": 128,
+        "total_k": 128,
+        "max_seqlen_q": 128,
+        "max_seqlen_k": 128,
+        "causal": True,
+        "page_size": None,
+        "requires_grad": deterministic,
+    }
+    try:
+        dense_cfg = select_fwd_config(_build_fwd_heuristic_inputs(inputs_cls, **dense_fields))
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    dense_tile_m = int(dense_cfg.tile_m)
+    dense_tile_n = int(dense_cfg.tile_n)
+
+    paged_seqlen_k = max(128, page_size or 128)
+    paged_fields = {
+        **common_fields,
+        "total_q": 1,
+        "total_k": paged_seqlen_k,
+        "max_seqlen_q": 1,
+        "max_seqlen_k": paged_seqlen_k,
+        "causal": False,
+        "has_seqused_k": True,
+        "page_size": page_size,
+        "requires_grad": False,
+    }
+    try:
+        paged_cfg = select_fwd_config(_build_fwd_heuristic_inputs(inputs_cls, **paged_fields))
+    except (RuntimeError, TypeError, ValueError):
+        return None
+
+    paged_tile_n = int(paged_cfg.tile_n)
+    paged_use_swapab = bool(getattr(paged_cfg, "use_swapab", False))
+    candidate_ms = (64, dense_tile_m) if dense_tile_m != 64 else (64,)
+    for candidate_m in candidate_ms:
+        resolved = _validate_candidate_tile(
+            select_fwd_config=select_fwd_config,
+            validate_fwd_config=validate_fwd_config,
+            inputs_cls=inputs_cls,
+            paged_fields=paged_fields,
+            candidate_m=candidate_m,
+            target_n=dense_tile_n,
+        )
+        if resolved is None:
+            continue
+        if (
+            not paged_use_swapab
+            and paged_tile_n == dense_tile_n
+            and resolved[0] >= int(paged_cfg.tile_m)
+        ):
+            return None
+        return resolved
+    return None
+
+
+@lru_cache(maxsize=256)
+def _resolve_paged_decode_tile_mn_cached(
+    config_module: Any | None,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    page_size: int | None,
+    capability: tuple[int, int],
+    num_sms: int,
+    num_splits: int,
+    deterministic: bool,
+    has_softcap: bool,
+    has_window: bool,
+) -> tuple[int, int] | None:
+    return _resolve_paged_decode_tile_mn_uncached(
+        config_module=config_module,
+        q_heads=q_heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        dtype=dtype,
+        page_size=page_size,
+        capability=capability,
+        num_sms=num_sms,
+        num_splits=num_splits,
+        deterministic=deterministic,
+        has_softcap=has_softcap,
+        has_window=has_window,
+    )
+
+
+def resolve_paged_decode_tile_mn(
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    page_size: int | None,
+    capability: tuple[int, int],
+    num_sms: int = 132,
+    num_splits: int = 1,
+    deterministic: bool = True,
+    has_softcap: bool = False,
+    has_window: bool = False,
+    api_source: str = _FA4_API_SOURCE,
+    config_module: Any | None = None,
+) -> tuple[int, int] | None:
+    """Resolve an architecture-neutral paged decode ``tile_mn`` aligned with dense ``tile_n``."""
+
+    resolved_module = (
+        _load_fa4_config_module(api_source) if config_module is None else config_module
+    )
+    try:
+        hash(resolved_module)
+    except TypeError:
+        return _resolve_paged_decode_tile_mn_uncached(
+            config_module=resolved_module,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            dtype=dtype,
+            page_size=page_size,
+            capability=capability,
+            num_sms=num_sms,
+            num_splits=num_splits,
+            deterministic=deterministic,
+            has_softcap=has_softcap,
+            has_window=has_window,
+        )
+    return _resolve_paged_decode_tile_mn_cached(
+        resolved_module,
+        q_heads,
+        kv_heads,
+        head_dim,
+        dtype,
+        page_size,
+        capability,
+        num_sms,
+        num_splits,
+        deterministic,
+        has_softcap,
+        has_window,
+    )
 
 
 class StrictFlashAttention4Core:
@@ -103,15 +366,18 @@ class StrictFlashAttention4Core:
         _op: Callable[..., Any] | None = None,
         _paged_op: Callable[..., Any] | None = None,
         _package_version: str | None = None,
+        _config_module: Any | None = None,
+        _device_capability: tuple[int, int] | None = None,
     ) -> None:
         requested = SplitKVSpec.disabled() if split_kv is None else split_kv
         if not isinstance(requested, SplitKVSpec):
             raise TypeError("split_kv must be a SplitKVSpec")
         if requested.mode is not SplitKVMode.DISABLED:
             raise ValueError("strict FA4 Attention requires Split-KV to be disabled")
+        fa4_module: Any | None = None
         if _op is None:
-            op, package_version, api_source = _load_fa4_cute_op()
-            paged_op = getattr(importlib.import_module(api_source), "flash_attn_varlen_func", None)
+            fa4_module, op, package_version, api_source = _load_fa4_cute_module()
+            paged_op = getattr(fa4_module, "flash_attn_varlen_func", None)
         else:
             op = _op
             paged_op = _paged_op
@@ -125,11 +391,13 @@ class StrictFlashAttention4Core:
         self.api_source = api_source
         self._op = op
         self._paged_op = paged_op
+        self._config_module = _config_module
+        self._device_capability = _device_capability
         self._paged_decode_fwd: Callable[..., Any] | None = None
-        if _op is None:
-            # Only the query tile changes. Keep the 128-key softmax blocks,
-            # no-split-KV order, GQA packing and FP32 accumulation intact.
-            fwd = getattr(importlib.import_module(api_source), "_flash_attn_fwd", None)
+        if fa4_module is not None:
+            # Align paged decode's KV tile_n with dense training (and prefer smaller valid
+            # query tiles) without altering SplitKV, GQA packing, or FP32 accumulation.
+            fwd = getattr(fa4_module, "_flash_attn_fwd", None)
             if callable(fwd) and "tile_mn" in inspect.signature(fwd).parameters:
                 self._paged_decode_fwd = fwd
         self._validated_position_layouts: dict[tuple[Any, ...], None] = {}
@@ -467,25 +735,53 @@ class StrictFlashAttention4Core:
             "deterministic": self.deterministic_backward,
             "return_lse": True,
         }
-        small_query_tile = (
+        can_align_decode_tile = (
             self._paged_decode_fwd is not None
             and q.size(1) == 1
-            and q.size(-1) == v_cache.size(-1) == 128
-            and q.dtype == torch.bfloat16
-            and q.size(2) == 4 * k_cache.size(2)
+            and q.size(-1) == v_cache.size(-1)
             and not q.requires_grad
             and not k_cache.requires_grad
             and not v_cache.requires_grad
-            and torch.cuda.get_device_capability(q.device)[0] == 9
         )
-        selected_op = self._paged_decode_fwd if small_query_tile else self._paged_op
+        tile_mn: tuple[int, int] | None = None
+        if can_align_decode_tile:
+            capability = self._device_capability
+            num_sms = 132
+            if q.device.type == "cuda":
+                if capability is None:
+                    device_capability = torch.cuda.get_device_capability(q.device)
+                    capability = (int(device_capability[0]), int(device_capability[1]))
+                num_sms = int(
+                    getattr(
+                        torch.cuda.get_device_properties(q.device),
+                        "multi_processor_count",
+                        132,
+                    )
+                )
+            if capability is not None:
+                tile_mn = resolve_paged_decode_tile_mn(
+                    q_heads=int(q.size(2)),
+                    kv_heads=int(k_cache.size(2)),
+                    head_dim=int(q.size(-1)),
+                    dtype=q.dtype,
+                    page_size=int(k_cache.size(1)),
+                    capability=capability,
+                    num_sms=num_sms,
+                    num_splits=self.num_splits,
+                    deterministic=self.deterministic_backward,
+                    has_softcap=False,
+                    has_window=False,
+                    api_source=self.api_source,
+                    config_module=self._config_module,
+                )
+        selected_op = self._paged_decode_fwd if tile_mn is not None else self._paged_op
         assert selected_op is not None
         forwarded_out = out is not None and _accepts_keyword(selected_op, "out")
         if forwarded_out:
             paged_kwargs["out"] = out
-        if small_query_tile:
+        if tile_mn is not None:
             paged_kwargs.pop("deterministic")  # backward-only public API option
-            out_fa, lse, *_ = selected_op(q, k_cache, v_cache, tile_mn=(64, 128), **paged_kwargs)
+            out_fa, lse, *_ = selected_op(q, k_cache, v_cache, tile_mn=tile_mn, **paged_kwargs)
         else:
             out_fa, lse = selected_op(q, k_cache, v_cache, **paged_kwargs)
         expected_lse_shape = (q.size(0), q.size(2), q.size(1))
@@ -531,7 +827,8 @@ class StrictFlashAttention4Core:
                 "accum_dtype": self.accum_dtype,
                 "downcast_at": self.downcast_at,
                 "kv_layout": "paged_direct",
-                "query_tile_m": 64 if small_query_tile else "library_default",
+                "query_tile_m": tile_mn[0] if tile_mn is not None else "library_default",
+                "paged_tile_mn": list(tile_mn) if tile_mn is not None else "library_default",
                 "output_buffer_reused": forwarded_out,
                 "fallback": False,
                 "fallback_reason": None,

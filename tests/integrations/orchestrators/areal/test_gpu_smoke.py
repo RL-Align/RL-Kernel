@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import yaml
@@ -16,7 +17,9 @@ from rl_engine.integrations.orchestrators.areal import gpu_smoke
 from rl_engine.integrations.orchestrators.areal.gpu_smoke_probe import (
     _forward_differences,
     _run_areal_entrypoint,
+    forward_zero_mismatch_verdict,
     validate_forward_probe,
+    validate_forward_zero_mismatch,
 )
 
 
@@ -54,7 +57,7 @@ def cuda(monkeypatch):
 @pytest.mark.parametrize(
     ("capability", "profile", "arms"),
     [
-        ((9, 0), "hopper", ["off", "observe", "strict"]),
+        ((9, 0), "hopper", ["off", "observe", "strict", "full-strict-forward"]),
         (
             (12, 0),
             "blackwell",
@@ -82,12 +85,12 @@ def test_auto_selects_hardware_plan(invocation, monkeypatch, capsys, capability,
         assert command[command.index("--injection") + 1] == "native"
         expected = "strict" if name.startswith("strict") else name
         assert command[command.index("--mode") + 1] == expected
+    forward = plan["arms"]["full-strict-forward"]
+    assert forward["variant"] == "default"
+    assert forward["environment"]["RL_KERNEL_PRECOMPILE_FA4"] == "0"
+    assert "gpu_smoke_probe.py" in " ".join(forward["command"])
     if profile == "blackwell":
         assert plan["arms"]["strict-no-attention"]["variant"] == "strict-no-attention"
-        forward = plan["arms"]["full-strict-forward"]
-        assert forward["variant"] == "default"
-        assert forward["environment"]["RL_KERNEL_PRECOMPILE_FA4"] == "0"
-        assert "gpu_smoke_probe.py" in " ".join(plan["arms"]["full-strict-forward"]["command"])
     assert not Path(invocation[-1]).exists()
 
 
@@ -265,6 +268,9 @@ def test_mocked_smoke_records_each_arm(invocation, cuda, monkeypatch, failure, f
             for entry in forward["verify"]["files"]
         )
         assert forward["probe"] == _FORWARD_PROBE
+        assert forward["tolerance_passed"] is True
+        assert forward["zero_mismatch_passed"] is True
+        assert forward["zero_mismatch"]["passed"] is True
 
 
 def _write_readbacks(directory, arm):
@@ -314,10 +320,57 @@ _FORWARD_PROBE = {
     "prompt_token_ids": [[10, 11]],
     "response_token_ids": [[20, 21]],
     "generated_tokens": 2,
+    "unequal_logp_tokens": 0,
+    "logp_abs_diff_avg": 0.0,
+    "logp_abs_diff_max": 0.0,
+    "extreme_frac_tau2": 0.0,
+    "tolerance": {
+        "passed": True,
+        "max_logp_abs_diff_avg": 0.1,
+        "max_logp_abs_diff_max": 2.0,
+        "max_extreme_frac_tau2": 0.05,
+    },
+    "tolerance_passed": True,
+    "zero_mismatch": {
+        "passed": True,
+        "generated_tokens": 2,
+        "same_version": True,
+        "unequal_logp_tokens": 0,
+        "logp_abs_diff_max": 0.0,
+        "same_version_tokens": 2,
+        "mismatch_rate": 0.0,
+    },
+    "zero_mismatch_passed": True,
+}
+
+_TOLERANCE_ONLY_PROBE = {
+    "step": 1,
+    "training_policy_version": 0,
+    "rollout_policy_version": 0,
+    "prompt_token_ids": [[10, 11]],
+    "response_token_ids": [[20, 21]],
+    "generated_tokens": 2,
     "unequal_logp_tokens": 1,
     "logp_abs_diff_avg": 0.0625,
     "logp_abs_diff_max": 0.125,
     "extreme_frac_tau2": 0.0,
+    "tolerance": {
+        "passed": True,
+        "max_logp_abs_diff_avg": 0.1,
+        "max_logp_abs_diff_max": 2.0,
+        "max_extreme_frac_tau2": 0.05,
+    },
+    "tolerance_passed": True,
+    "zero_mismatch": {
+        "passed": False,
+        "generated_tokens": 2,
+        "same_version": True,
+        "unequal_logp_tokens": 1,
+        "logp_abs_diff_max": 0.125,
+        "same_version_tokens": 2,
+        "mismatch_rate": 0.5,
+    },
+    "zero_mismatch_passed": False,
 }
 
 
@@ -364,8 +417,10 @@ def test_forward_differences_aligns_sampled_tokens(forward_batch, problem, messa
             _forward_differences(forward_batch, scores, **versions)
     else:
         result = _forward_differences(forward_batch, scores, **versions)
-        assert result == _FORWARD_PROBE
+        assert result == _TOLERANCE_ONLY_PROBE
         validate_forward_probe(result)
+        with pytest.raises(ValueError, match="zero-mismatch"):
+            validate_forward_zero_mismatch(result)
 
 
 @pytest.mark.parametrize(
@@ -418,13 +473,17 @@ def test_hopper_strict_does_not_inherit_fa4_setting(invocation, cuda, monkeypatc
     launched = []
 
     def run(command, *, env, stdout, **_kwargs):
-        launched.append(Path(stdout.name).parent.name)
-        assert "RL_KERNEL_PRECOMPILE_FA4" not in env
+        name = Path(stdout.name).parent.name
+        launched.append(name)
+        if name == "full-strict-forward":
+            assert env["RL_KERNEL_PRECOMPILE_FA4"] == "0"
+        else:
+            assert "RL_KERNEL_PRECOMPILE_FA4" not in env
         return subprocess.CompletedProcess(command, 1)
 
     monkeypatch.setattr(gpu_smoke.subprocess, "run", run)
     assert gpu_smoke.main(invocation) == 1
-    assert launched == ["off", "observe", "strict"]
+    assert launched == ["off", "observe", "strict", "full-strict-forward"]
 
 
 def test_smoke_config_uses_local_separated_vllm():
@@ -481,3 +540,151 @@ def test_smoke_entrypoint_reports_the_effective_training_limit(tmp_path, monkeyp
     monkeypatch.delenv("RLK_SMOKE_PROBE_OUTPUT", raising=False)
     _run_areal_entrypoint(["--config", "smoke.yaml"])
     assert reported == [(17, 2)]
+
+
+def test_one_ulp_diff_passes_tolerance_but_fails_zero_mismatch_and_smoke(
+    invocation, cuda, monkeypatch, capsys
+):
+    one_ulp = float(np.nextafter(np.float32(-2.0), np.float32(-3.0)))
+    batch = [
+        {
+            "input_ids": torch.tensor([[10, 11, 20, 21, 0]]),
+            "logprobs": torch.tensor([[0.0, 0.0, -2.0, -3.0, 0.0]]),
+            "loss_mask": torch.tensor([[0, 0, 1, 1, 0]]),
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 0]]),
+            "versions": torch.tensor([[-1, -1, 0, 0, -1]]),
+        }
+    ]
+    scores = [torch.tensor([[9.0, one_ulp, -3.0, 9.0, 9.0]])]
+    probe = _forward_differences(batch, scores, training_policy_version=0, rollout_policy_version=0)
+    assert probe["unequal_logp_tokens"] == 1
+    assert probe["tolerance_passed"] is True
+    assert probe["zero_mismatch_passed"] is False
+    validate_forward_probe(probe)
+    with pytest.raises(ValueError, match="zero-mismatch"):
+        validate_forward_zero_mismatch(probe)
+
+    output = Path(invocation[-1])
+
+    def run(command, *, stdout, **_kwargs):
+        directory = Path(stdout.name).parent
+        name = directory.name
+        if name in ("off", "observe", "strict-no-attention"):
+            stdout.write(_STEP_LOG.format(step=1) + _STEP_LOG.format(step=2))
+        if name != "off":
+            _write_readbacks(directory / "readbacks", name)
+        if "--verify-output" in command:
+            routes = ("ffn", "logp") if name == "strict-no-attention" else gpu_smoke._ROUTES
+            verdict = gpu_smoke.check_directory(
+                directory / "readbacks",
+                expected_routes=routes,
+                expected_worker_counts={"training": 1, "rollout": 1},
+                require_strict=name != "observe",
+                require_observation=name == "observe",
+            )
+            (directory / "verify.json").write_text(json.dumps(verdict.to_dict()))
+        if name.endswith("-rollout"):
+            (directory / "probe.json").write_text(
+                json.dumps({"token_ids": [20, 21, 22, 23], "logprobs": [-2.0, -1.1, -0.1, -3.0]})
+            )
+        if name == "full-strict-forward":
+            (directory / "probe.json").write_text(json.dumps(probe))
+            return subprocess.CompletedProcess(command, 1)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", run)
+    assert gpu_smoke.main(invocation) == 1
+    stdout_text = capsys.readouterr().out
+    assert "full-strict-forward: exit=1 (tolerance=PASS, zero_mismatch=FAIL)" in stdout_text
+    result = json.loads((output / "gpu-smoke.json").read_text())
+    assert result["ok"] is False
+    assert result["checks"] == {"tolerance_passed": True, "zero_mismatch_passed": False}
+    assert result["arms"]["full-strict-forward"]["tolerance_passed"] is True
+    assert result["arms"]["full-strict-forward"]["zero_mismatch_passed"] is False
+
+
+def test_identical_logps_with_signed_zero_and_ignored_prompt_padding_pass_both():
+    batch = [
+        {
+            "input_ids": torch.tensor([[10, 11, 20, 21, 99]]),
+            "logprobs": torch.tensor([[1.0, -5.0, -0.0, -3.5, -9.0]]),
+            "loss_mask": torch.tensor([[0, 0, 1, 1, 0]]),
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 0]]),
+            "versions": torch.tensor([[-1, -1, 0, 0, -1]]),
+        }
+    ]
+    scores = [torch.tensor([[77.0, 0.0, -3.5, 88.0, 99.0]])]
+    probe = _forward_differences(batch, scores, training_policy_version=0, rollout_policy_version=0)
+    assert probe["unequal_logp_tokens"] == 0
+    assert probe["logp_abs_diff_avg"] == 0.0
+    assert probe["logp_abs_diff_max"] == 0.0
+    assert probe["tolerance_passed"] is True
+    assert probe["zero_mismatch_passed"] is True
+    validate_forward_probe(probe)
+    validate_forward_zero_mismatch(probe)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"generated_tokens": 0}, "generated_tokens > 0"),
+        ({"training_policy_version": 1, "rollout_policy_version": 0}, "policy versions"),
+        ({"logp_abs_diff_max": float("nan")}, "finite"),
+        ({"unequal_logp_tokens": 1, "logp_abs_diff_max": 0.0}, "zero-mismatch"),
+        (
+            {
+                "logp_abs_diff_avg": 0.05,
+                "logp_abs_diff_max": 0.0,
+                "unequal_logp_tokens": 0,
+            },
+            "zero-mismatch",
+        ),
+    ],
+)
+def test_zero_mismatch_validator_fails_closed(overrides, message):
+    payload = {**_FORWARD_PROBE, **overrides}
+    assert forward_zero_mismatch_verdict(payload)["passed"] is False
+    with pytest.raises(ValueError, match=message):
+        validate_forward_zero_mismatch(payload)
+
+
+@pytest.mark.parametrize("probe_text", [None, "{corrupt-json"])
+def test_forward_crash_without_or_corrupt_probe_fails_tolerance_and_zero_mismatch_checks(
+    invocation, cuda, monkeypatch, probe_text
+):
+    output = Path(invocation[-1])
+
+    def run(command, *, stdout, **_kwargs):
+        directory = Path(stdout.name).parent
+        name = directory.name
+        if name in ("off", "observe", "strict-no-attention"):
+            stdout.write(_STEP_LOG.format(step=1) + _STEP_LOG.format(step=2))
+        if name != "off":
+            _write_readbacks(directory / "readbacks", name)
+        if "--verify-output" in command:
+            routes = ("ffn", "logp") if name == "strict-no-attention" else gpu_smoke._ROUTES
+            verdict = gpu_smoke.check_directory(
+                directory / "readbacks",
+                expected_routes=routes,
+                expected_worker_counts={"training": 1, "rollout": 1},
+                require_strict=name != "observe",
+                require_observation=name == "observe",
+            )
+            (directory / "verify.json").write_text(json.dumps(verdict.to_dict()))
+        if name.endswith("-rollout"):
+            (directory / "probe.json").write_text(
+                json.dumps({"token_ids": [20, 21, 22, 23], "logprobs": [-2.0, -1.1, -0.1, -3.0]})
+            )
+        if name == "full-strict-forward":
+            if probe_text is not None:
+                (directory / "probe.json").write_text(probe_text)
+            return subprocess.CompletedProcess(command, 1)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(gpu_smoke.subprocess, "run", run)
+    assert gpu_smoke.main(invocation) == 1
+    result = json.loads((output / "gpu-smoke.json").read_text())
+    assert result["ok"] is False
+    assert result["checks"] == {"tolerance_passed": False, "zero_mismatch_passed": False}
+    assert result["arms"]["full-strict-forward"]["tolerance_passed"] is False
+    assert result["arms"]["full-strict-forward"]["zero_mismatch_passed"] is False

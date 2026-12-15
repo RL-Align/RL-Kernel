@@ -28,7 +28,9 @@ from rl_engine.integrations.orchestrators.areal.config import (
 from rl_engine.integrations.orchestrators.areal.gpu_smoke_probe import (
     MAX_LOGP_ABS_DIFF_AVG,
     ROLLOUT_PARALLEL_SIZE,
+    forward_zero_mismatch_verdict,
     validate_forward_probe,
+    validate_forward_zero_mismatch,
     validate_rollout_probe,
 )
 from rl_engine.integrations.orchestrators.areal.launch import _planning_document
@@ -141,20 +143,18 @@ def _plan(args: argparse.Namespace, profile: str) -> list[Arm]:
         name = variant if variant != "default" else mode
         arms.append(_launch_arm(args, name, mode, expected_steps=expected_steps, variant=variant))
     if profile == "blackwell":
-        arms.extend(
-            (
-                _rollout_arm(
-                    args, "full-strict-rollout", args.model_path, args.padded_vocab, "0.30"
-                ),
-                _launch_arm(
-                    args,
-                    "full-strict-forward",
-                    "strict",
-                    expected_steps=expected_steps,
-                    forward=True,
-                ),
-            )
+        arms.append(
+            _rollout_arm(args, "full-strict-rollout", args.model_path, args.padded_vocab, "0.30")
         )
+    arms.append(
+        _launch_arm(
+            args,
+            "full-strict-forward",
+            "strict",
+            expected_steps=expected_steps,
+            forward=True,
+        )
+    )
     if args.include_qwen3_rollout_probe:
         arms.append(
             _rollout_arm(
@@ -334,6 +334,10 @@ def _execute_arm(arm: Arm, root: Path, cwd: Path, env: dict[str, str]) -> dict[s
 
 
 def _collect_evidence(arm: Arm, directory: Path, log_path: Path, row: dict[str, Any]) -> None:
+    if arm.kind in ("train", "forward"):
+        row["tolerance_passed"] = False
+    if arm.kind == "forward":
+        row["zero_mismatch_passed"] = False
     issues = row["issues"]
     verdict = None
     if arm.kind == "rollout":
@@ -364,14 +368,26 @@ def _collect_evidence(arm: Arm, directory: Path, log_path: Path, row: dict[str, 
     if arm.kind == "train":
         assert arm.expected_steps is not None
         row["steps"] = extract_step_metrics(log_path.read_text(encoding="utf-8", errors="replace"))
-        issues.extend(_training_issues(row["steps"], arm.expected_steps))
-    elif row["process_exit_code"] == 0:
-        probe = json.loads((directory / "probe.json").read_text(encoding="utf-8"))
+        training_issues = _training_issues(row["steps"], arm.expected_steps)
+        row["tolerance_passed"] = row["process_exit_code"] == 0 and not training_issues
+        issues.extend(training_issues)
+        return
+    probe_path = directory / "probe.json"
+    if row["process_exit_code"] == 0 or probe_path.is_file():
+        probe = json.loads(probe_path.read_text(encoding="utf-8"))
+        row["probe"] = probe
         if arm.kind == "forward":
-            validate_forward_probe(probe)
+            row["zero_mismatch"] = forward_zero_mismatch_verdict(probe)
+            row["zero_mismatch_passed"] = row["zero_mismatch"]["passed"]
+            try:
+                validate_forward_probe(probe)
+            except ValueError:
+                row["tolerance_passed"] = False
+                raise
+            row["tolerance_passed"] = True
+            validate_forward_zero_mismatch(probe)
         else:
             validate_rollout_probe(probe)
-        row["probe"] = probe
 
 
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -451,7 +467,23 @@ def _run(args: argparse.Namespace) -> int:
         print(f"{arm.name}: {args.output_dir / arm.name / 'run.log'}", flush=True)
         row = _execute_arm(arm, args.output_dir, args.areal_dir, env)
         summary["arms"][arm.name] = row
-        print(f"{arm.name}: exit={row['exit_code']}", flush=True)
+        status = f"{arm.name}: exit={row['exit_code']}"
+        if arm.kind == "forward":
+            status += (
+                f" (tolerance={'PASS' if row.get('tolerance_passed') else 'FAIL'}, "
+                f"zero_mismatch={'PASS' if row.get('zero_mismatch_passed') else 'FAIL'})"
+            )
+        print(status, flush=True)
+    tolerance_arms = [
+        row for row in summary["arms"].values() if row.get("kind") in ("train", "forward")
+    ]
+    forward_arms = [row for row in summary["arms"].values() if row.get("kind") == "forward"]
+    summary["checks"] = {
+        "tolerance_passed": bool(tolerance_arms)
+        and all(bool(row.get("tolerance_passed")) for row in tolerance_arms),
+        "zero_mismatch_passed": bool(forward_arms)
+        and all(bool(row.get("zero_mismatch_passed")) for row in forward_arms),
+    }
     summary["ok"] = all(row["exit_code"] == 0 for row in summary["arms"].values())
     output = args.output_dir / _SUMMARY
     output.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")

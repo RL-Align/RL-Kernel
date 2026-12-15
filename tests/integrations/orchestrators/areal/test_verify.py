@@ -330,3 +330,34 @@ def test_cli_expected_worker_counts(tmp_path, capsys):
     assert verify.main([*argv, "--expected-rollout-workers", "1"]) == 0
     assert verify.main([*argv, "--expected-rollout-workers", "2"]) == 1
     assert "rollout: expected 2 worker readbacks, found 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("bound", "executed", "expected_ok"),
+    [
+        ({"qkv": 2, "o_proj": 2}, {"qkv": 4, "o_proj": 4}, True),
+        ({"qkv": 0, "o_proj": 2}, {"qkv": 4, "o_proj": 4}, False),
+        ({"qkv": 2, "o_proj": 2}, {"qkv": 4, "o_proj": 0}, False),
+    ],
+)
+def test_verify_enforces_rollout_strict_projection_counts(
+    tmp_path: Path, bound, executed, expected_ok: bool
+) -> None:
+    _write(tmp_path, "megatron-training-1.json", _payload(target="training"))
+    rollout = _payload(target="rollout")
+    rollout["operators"]["attention"]["provenance"] = {
+        "runtime_platform": "cuda",
+        "execution": {
+            "runtime_platform": "cuda",
+            "deterministic_projection": {
+                "backend_id": "rlkernel.cuda.gemm.cublaslt_nosplitk.v1",
+                "bound_projections": bound,
+                "executed_projections": executed,
+            },
+        },
+    }
+    _write(tmp_path, "vllm-rollout-1.json", rollout)
+    verdict = verify.check_directory(tmp_path)
+    assert verdict.ok is expected_ok
+    if not expected_ok:
+        assert any("unverified-projection" in failure for failure in verdict.failures())

@@ -10,7 +10,7 @@ import os
 import pathlib
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
@@ -51,7 +51,17 @@ from rl_engine.utils.eager_dispatch import register_dispatch_transparent_type
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _WORKER_READBACK_PATCH_MARKER = "__rl_kernel_worker_readback__"
 _STRICT_MODEL_PATCH_MARKER = "__rl_kernel_original_strict_model_init__"
+_STRICT_ATTENTION_LINEAR_APPLY_PATCH_MARKER = "__rl_kernel_original_strict_attention_linear_apply__"
 _STRICT_PROJECTION_MARKER = "__rl_kernel_strict_attention_projection__"
+_STRICT_PROJECTION_ATTN_ROLES = frozenset({"qkv", "o_proj"})
+_STRICT_UNMARKED_ATTN_PROJECTION_NAMES = frozenset(
+    {"qkv_proj", "q_proj", "k_proj", "v_proj", "o_proj"}
+)
+_PRODUCTION_ATTENTION_CLASS_SPECS: tuple[tuple[str, str], ...] = (
+    ("vllm.model_executor.models.qwen3", "Qwen3Attention"),
+    ("vllm.model_executor.models.qwen2", "Qwen2Attention"),
+    ("vllm.model_executor.models.qwen3_moe", "Qwen3MoeAttention"),
+)
 _STRICT_FFN_INIT_MARKER = "__rl_kernel_original_strict_ffn_init__"
 _STRICT_RMS_NORM_INIT_MARKER = "__rl_kernel_original_strict_rms_norm_init__"
 _STRICT_ATTENTION_RMS_NORM_MARKER = "__rl_kernel_strict_attention_rms_norm__"
@@ -74,7 +84,91 @@ _STRICT_LAYER_DIAGNOSTIC_PATCH_MARKER = "__rl_kernel_original_layer_diagnostic_f
 _STRICT_WEIGHT_CACHE_REFRESH_MARKER = "__rl_kernel_original_finish_weight_update__"
 _VLLM_DUMMY_RUN_ACTIVE = False
 _GRAPH_PATCH_MARKER = "__rl_kernel_graph_replay__"
+_GRAPH_REPLAY_STATE_MARKER = "__rl_kernel_graph_replay_state__"
 _FFN_GRAPH_CALLS = "_rl_kernel_ffn_calls"
+_ATTN_QKV_GRAPH_CALLS = "_rl_kernel_attn_qkv_calls"
+_ATTN_O_PROJ_GRAPH_CALLS = "_rl_kernel_attn_o_proj_calls"
+
+
+@dataclass
+class _StrictAttentionProjectionStats:
+    bound_qkv: int = 0
+    bound_o_proj: int = 0
+    executed_qkv: int = 0
+    executed_o_proj: int = 0
+
+    def reset(self) -> None:
+        self.bound_qkv = 0
+        self.bound_o_proj = 0
+        self.executed_qkv = 0
+        self.executed_o_proj = 0
+
+    def snapshot(self) -> dict[str, dict[str, int]]:
+        return {
+            "bound_projections": {"qkv": self.bound_qkv, "o_proj": self.bound_o_proj},
+            "executed_projections": {
+                "qkv": self.executed_qkv,
+                "o_proj": self.executed_o_proj,
+            },
+        }
+
+
+_STRICT_PROJECTION_STATS = _StrictAttentionProjectionStats()
+
+
+def strict_attention_projection_counts() -> dict[str, dict[str, int]]:
+    """Return bound and executed attention projection counters for readback."""
+
+    return _STRICT_PROJECTION_STATS.snapshot()
+
+
+def _resolve_production_attention_classes() -> tuple[type[Any], ...]:
+    resolved: list[type[Any]] = []
+    for module_name, class_name in _PRODUCTION_ATTENTION_CLASS_SPECS:
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name and module_name.startswith(exc.name):
+                continue
+            raise
+        cls = getattr(module, class_name, None)
+        if cls is not None:
+            resolved.append(cls)
+    if not resolved:
+        raise RuntimeError(
+            "strict vLLM attention patching found no supported Qwen attention classes"
+        )
+    return tuple(resolved)
+
+
+def _normalize_attention_classes(
+    attention_cls: type[Any] | Iterable[type[Any]] | None,
+    *,
+    production_classes: bool,
+) -> tuple[type[Any], ...]:
+    if attention_cls is None:
+        if not production_classes:
+            raise ValueError("attention_cls must be provided when production_classes is False")
+        return _resolve_production_attention_classes()
+    if isinstance(attention_cls, type) or not isinstance(attention_cls, Iterable):
+        return (attention_cls,)
+    classes = tuple(attention_cls)
+    if not classes:
+        raise ValueError("attention_cls iterable must not be empty")
+    return classes
+
+
+def _is_unmarked_attention_projection(layer: Any) -> str | None:
+    prefix = getattr(layer, "prefix", "")
+    if isinstance(prefix, str) and prefix:
+        leaf = prefix.rsplit(".", 1)[-1]
+        if leaf in _STRICT_UNMARKED_ATTN_PROJECTION_NAMES:
+            return leaf
+    if type(layer).__name__ == "QKVParallelLinear":
+        return "qkv_proj"
+    return None
+
+
 _RLK_ATTENTION_BACKEND: type[Any] | None = None
 _RLK_ATTENTION_IMPL: type[Any] | None = None
 _RLK_ATTENTION_BUILDER: type[Any] | None = None
@@ -1039,7 +1133,7 @@ def _allow_vllm_parameters_on_eager_fast_path() -> bool:
     return register_dispatch_transparent_type(BasevLLMParameter)
 
 
-def _is_ffn_profile_forward() -> bool:
+def _is_strict_profile_forward() -> bool:
     if _VLLM_DUMMY_RUN_ACTIVE:
         return True
     forward_context = sys.modules.get("vllm.forward_context")
@@ -1053,6 +1147,8 @@ def _is_ffn_profile_forward() -> bool:
 @dataclass
 class _FfnGraphCapture:
     calls: int = 0
+    qkv_calls: int = 0
+    o_proj_calls: int = 0
 
 
 _FFN_GRAPH_CAPTURE: ContextVar[_FfnGraphCapture | None] = ContextVar(
@@ -1076,15 +1172,76 @@ def _compiled_ffn_capture_marker_fake(output: torch.Tensor) -> None:
     return None
 
 
-# The host-only marker survives Inductor and runs on the actual capture, after the FFN.
+def _count_strict_projection(role: str) -> None:
+    capture = _FFN_GRAPH_CAPTURE.get()
+    if capture is not None:
+        if role == "qkv":
+            capture.qkv_calls += 1
+        elif role == "o_proj":
+            capture.o_proj_calls += 1
+        return
+    if _is_strict_profile_forward():
+        return
+    if role == "qkv":
+        _STRICT_PROJECTION_STATS.executed_qkv += 1
+    elif role == "o_proj":
+        _STRICT_PROJECTION_STATS.executed_o_proj += 1
+
+
+@torch.library.custom_op("rl_kernel::vllm_strict_qkv_marker", mutates_args=())
+def _compiled_strict_qkv_marker(output: torch.Tensor) -> None:
+    _count_strict_projection("qkv")
+
+
+@_compiled_strict_qkv_marker.register_fake
+def _compiled_strict_qkv_marker_fake(output: torch.Tensor) -> None:
+    return None
+
+
+@torch.library.custom_op("rl_kernel::vllm_strict_o_proj_marker", mutates_args=())
+def _compiled_strict_o_proj_marker(output: torch.Tensor) -> None:
+    _count_strict_projection("o_proj")
+
+
+@_compiled_strict_o_proj_marker.register_fake
+def _compiled_strict_o_proj_marker_fake(output: torch.Tensor) -> None:
+    return None
+
+
+# The host-only markers survive Inductor and run on the actual capture/execution.
 has_side_effect(torch.ops.rl_kernel.vllm_ffn_capture_marker.default)
+has_side_effect(torch.ops.rl_kernel.vllm_strict_qkv_marker.default)
+has_side_effect(torch.ops.rl_kernel.vllm_strict_o_proj_marker.default)
 
 
-def _patch_graph_replay(integration: VllmIntegration, selected: Callable[..., Any]) -> None:
+def _record_strict_projection_execution(output: torch.Tensor, role: str) -> None:
+    if torch._dynamo.is_compiling():
+        if role == "qkv":
+            _compiled_strict_qkv_marker(output)
+        elif role == "o_proj":
+            _compiled_strict_o_proj_marker(output)
+        return
+    _count_strict_projection(role)
+
+
+def _patch_graph_replay(
+    integration: VllmIntegration, ffn_selected: Callable[..., Any] | None = None
+) -> None:
     graph_context: Any = torch.cuda.graph
     graph_type: Any = torch.cuda.CUDAGraph
     if getattr(graph_type, _GRAPH_PATCH_MARKER, False):
+        state = getattr(graph_type.replay, _GRAPH_REPLAY_STATE_MARKER, None)
+        if isinstance(state, dict):
+            if state.get("integration") is not integration:
+                state["integration"] = integration
+                state["ffn_selected"] = ffn_selected
+            elif ffn_selected is not None:
+                state["ffn_selected"] = ffn_selected
         return
+    state: dict[str, Any] = {
+        "integration": integration,
+        "ffn_selected": ffn_selected,
+    }
     enter, exit_, replay = graph_context.__enter__, graph_context.__exit__, graph_type.replay
     runtime_platform = "rocm" if torch.version.hip is not None else "cuda"
     execution_mode = "compiled_hip_graph" if runtime_platform == "rocm" else "compiled_cuda_graph"
@@ -1095,6 +1252,8 @@ def _patch_graph_replay(integration: VllmIntegration, selected: Callable[..., An
         context._rl_kernel_capture = _FfnGraphCapture()
         context._rl_kernel_token = _FFN_GRAPH_CAPTURE.set(context._rl_kernel_capture)
         setattr(context.cuda_graph, _FFN_GRAPH_CALLS, 0)
+        setattr(context.cuda_graph, _ATTN_QKV_GRAPH_CALLS, 0)
+        setattr(context.cuda_graph, _ATTN_O_PROJ_GRAPH_CALLS, 0)
         return result
 
     @wraps(exit_)
@@ -1103,6 +1262,16 @@ def _patch_graph_replay(integration: VllmIntegration, selected: Callable[..., An
             result = exit_(context, exc_type, exc_value, traceback)
             if exc_type is None:
                 setattr(context.cuda_graph, _FFN_GRAPH_CALLS, context._rl_kernel_capture.calls)
+                setattr(
+                    context.cuda_graph,
+                    _ATTN_QKV_GRAPH_CALLS,
+                    context._rl_kernel_capture.qkv_calls,
+                )
+                setattr(
+                    context.cuda_graph,
+                    _ATTN_O_PROJ_GRAPH_CALLS,
+                    context._rl_kernel_capture.o_proj_calls,
+                )
             return result
         finally:
             _FFN_GRAPH_CAPTURE.reset(context._rl_kernel_token)
@@ -1111,21 +1280,31 @@ def _patch_graph_replay(integration: VllmIntegration, selected: Callable[..., An
     def replay_graph(graph, *args, **kwargs):
         result = replay(graph, *args, **kwargs)
         calls = getattr(graph, _FFN_GRAPH_CALLS, 0)
-        if calls and not _VLLM_DUMMY_RUN_ACTIVE:
-            integration.record_execution(
-                "ffn",
-                selected,
-                call_count=calls,
-                execution_mode=execution_mode,
-                execution_provenance=(
-                    {"runtime_platform": runtime_platform}
-                    if integration.plan.implementation_for("ffn", "rollout")
-                    is Implementation.PRODUCTION
-                    else None
-                ),
-            )
+        qkv_calls = getattr(graph, _ATTN_QKV_GRAPH_CALLS, 0)
+        o_proj_calls = getattr(graph, _ATTN_O_PROJ_GRAPH_CALLS, 0)
+        active_integration = state["integration"]
+        active_ffn = state["ffn_selected"]
+        if not _VLLM_DUMMY_RUN_ACTIVE:
+            if qkv_calls:
+                _STRICT_PROJECTION_STATS.executed_qkv += qkv_calls
+            if o_proj_calls:
+                _STRICT_PROJECTION_STATS.executed_o_proj += o_proj_calls
+            if calls and active_ffn is not None and active_integration is not None:
+                active_integration.record_execution(
+                    "ffn",
+                    active_ffn,
+                    call_count=calls,
+                    execution_mode=execution_mode,
+                    execution_provenance=(
+                        {"runtime_platform": runtime_platform}
+                        if active_integration.plan.implementation_for("ffn", "rollout")
+                        is Implementation.PRODUCTION
+                        else None
+                    ),
+                )
         return result
 
+    setattr(replay_graph, _GRAPH_REPLAY_STATE_MARKER, state)
     graph_context.__enter__ = capture_enter
     graph_context.__exit__ = capture_exit
     graph_type.replay = replay_graph
@@ -1194,7 +1373,7 @@ def _patch_qwen_ffn(integration: VllmIntegration) -> None:
             _count_captured_ffn()
             return output
         return integration.execute(
-            "ffn", original, instance, hidden_states, profile_only=_is_ffn_profile_forward()
+            "ffn", original, instance, hidden_states, profile_only=_is_strict_profile_forward()
         )
 
     setattr(Qwen2MLP, _PATCH_MARKER, original)
@@ -1225,27 +1404,34 @@ def _patch_qwen3_strict_model(
     rms_norm_cls: type[Any] | None = None,
     rotary_cls: type[Any] | None = None,
     linear_method_cls: type[Any] | None = None,
-    attention_cls: type[Any] | None = None,
+    attention_cls: type[Any] | Iterable[type[Any]] | None = None,
     row_parallel_cls: type[Any] | None = None,
     det_gemm: Any | None = None,
 ) -> None:
-    """Align vLLM's RMSNorm and Attention projections with Megatron."""
+    """Align vLLM's RMSNorm and Attention projections across Qwen model families."""
 
     production_classes = rms_norm_cls is None or linear_method_cls is None or attention_cls is None
     if production_classes:
         from vllm.model_executor.layers.layernorm import RMSNorm
         from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
         from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
-        from vllm.model_executor.models.qwen3 import Qwen3Attention
 
-        rms_norm_cls = RMSNorm
-        rotary_cls = RotaryEmbedding
-        linear_method_cls = UnquantizedLinearMethod
-        attention_cls = Qwen3Attention
-        row_parallel_cls = RowParallelLinear
+        if rms_norm_cls is None:
+            rms_norm_cls = RMSNorm
+        if rotary_cls is None:
+            rotary_cls = RotaryEmbedding
+        if linear_method_cls is None:
+            linear_method_cls = UnquantizedLinearMethod
+        if row_parallel_cls is None:
+            row_parallel_cls = RowParallelLinear
+    active_integration = get_active_integration("vllm")
+    if isinstance(active_integration, VllmIntegration):
+        _patch_graph_replay(active_integration)
+    attention_classes = _normalize_attention_classes(
+        attention_cls, production_classes=production_classes
+    )
     assert rms_norm_cls is not None
     assert linear_method_cls is not None
-    assert attention_cls is not None
     if rotary_cls is not None:
         _patch_strict_rocm_rotary_embedding(rotary_cls)
     if det_gemm is None:
@@ -1264,8 +1450,6 @@ def _patch_qwen3_strict_model(
         rocm_reduce_from_slot = row_parallel_reduce_from_slot
         register_rocm_linear_staging = register_det_gemm_all_reduce_staging
 
-    attention_init = attention_cls.__init__
-    attention_forward = getattr(attention_cls, "forward", None)
     unquantized_apply = linear_method_cls.apply
     original_rms_forward_native = rms_norm_cls.forward_native
 
@@ -1275,11 +1459,37 @@ def _patch_qwen3_strict_model(
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not hasattr(layer, _STRICT_PROJECTION_MARKER):
+        marker = getattr(layer, _STRICT_PROJECTION_MARKER, None)
+        if marker not in _STRICT_PROJECTION_ATTN_ROLES:
+            unmarked_role = None if marker is not None else _is_unmarked_attention_projection(layer)
+            if unmarked_role is not None:
+                integration = get_active_integration("vllm")
+                if torch._dynamo.is_compiling():
+                    strict_attn_active = (
+                        integration is None
+                        or integration.plan.implementation_for("attention", "rollout")
+                        is Implementation.RL_KERNEL
+                    )
+                    if strict_attn_active:
+                        if integration is not None:
+                            integration.record_fallback(
+                                "attention",
+                                "unpatched vLLM attention projection attempted compiled stock "
+                                f"apply ({unmarked_role})",
+                            )
+                        raise RuntimeError(
+                            "strict vLLM attention projection is unpatched under torch.compile "
+                            f"({unmarked_role})"
+                        )
+                elif integration is not None:
+                    integration.record_fallback(
+                        "attention",
+                        "unpatched vLLM attention projection executed stock apply "
+                        f"({unmarked_role})",
+                    )
             return unquantized_apply(method, layer, x, bias)
         x_2d = x.reshape(-1, x.shape[-1])
         linear = getattr(det_gemm, "linear", None)
-        marker = getattr(layer, _STRICT_PROJECTION_MARKER)
         tp_world = int(getattr(layer, "tp_size", 1))
         canonical_tp = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
         if canonical_tp < tp_world or canonical_tp % tp_world:
@@ -1305,103 +1515,113 @@ def _patch_qwen3_strict_model(
                 result = result + projection_bias
             return result
 
-        if marker == "qkv" and canonical_chunks > 1 and torch.version.hip is None:
-            from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
+        def _compute_strict_projection() -> torch.Tensor:
+            if marker == "qkv" and canonical_chunks > 1 and torch.version.hip is None:
+                from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
 
-            if det_gemm_backend() == "cublaslt_nosplitk":
-                # Columns are independent: grouping them changes neither K nor
-                # any accumulation/reduction tree in the no-split-K backend.
-                return project(x_2d, layer.weight, bias).reshape(
-                    *x.shape[:-1], layer.weight.shape[0]
+                if det_gemm_backend() == "cublaslt_nosplitk":
+                    # Columns are independent: grouping them changes neither K nor
+                    # any accumulation/reduction tree in the no-split-K backend.
+                    return project(x_2d, layer.weight, bias)
+
+            if marker == "qkv" and canonical_chunks > 1:
+                partition_sizes = tuple(int(size) for size in layer.output_partition_sizes)
+                if len(partition_sizes) != 3 or sum(partition_sizes) != layer.weight.size(0):
+                    raise RuntimeError("strict QKV projection has an invalid fused weight layout")
+                # Functional split avoids binding Tensor.split through vLLM's
+                # Parameter.__torch_function__ override during AOT tracing.
+                weight_parts = torch.split(layer.weight, partition_sizes, dim=0)
+                bias_parts = (
+                    (None, None, None)
+                    if bias is None
+                    else torch.split(bias, partition_sizes, dim=0)
+                )
+                component_outputs: list[list[torch.Tensor]] = [[], [], []]
+                for chunk in range(canonical_chunks):
+                    chunk_weights = []
+                    chunk_biases = []
+                    chunk_sizes = []
+                    for weight_part, bias_part in zip(weight_parts, bias_parts, strict=True):
+                        if weight_part.size(0) % canonical_chunks:
+                            raise RuntimeError(
+                                "strict QKV projection cannot form canonical TP shards"
+                            )
+                        rows = weight_part.size(0) // canonical_chunks
+                        start = chunk * rows
+                        chunk_weights.append(weight_part.narrow(0, start, rows))
+                        chunk_sizes.append(rows)
+                        if bias_part is not None:
+                            chunk_biases.append(bias_part.narrow(0, start, rows))
+                    chunk_output = project(
+                        x_2d,
+                        torch.cat(chunk_weights, dim=0).contiguous(),
+                        None if bias is None else torch.cat(chunk_biases, dim=0).contiguous(),
+                    )
+                    for component, value in enumerate(chunk_output.split(chunk_sizes, dim=1)):
+                        component_outputs[component].append(value)
+                return torch.cat(
+                    [torch.cat(values, dim=1) for values in component_outputs],
+                    dim=1,
                 )
 
-        if marker == "qkv" and canonical_chunks > 1:
-            partition_sizes = tuple(int(size) for size in layer.output_partition_sizes)
-            if len(partition_sizes) != 3 or sum(partition_sizes) != layer.weight.size(0):
-                raise RuntimeError("strict QKV projection has an invalid fused weight layout")
-            # Functional split avoids binding Tensor.split through vLLM's
-            # Parameter.__torch_function__ override during AOT tracing.
-            weight_parts = torch.split(layer.weight, partition_sizes, dim=0)
-            bias_parts = (
-                (None, None, None) if bias is None else torch.split(bias, partition_sizes, dim=0)
-            )
-            component_outputs: list[list[torch.Tensor]] = [[], [], []]
-            for chunk in range(canonical_chunks):
-                chunk_weights = []
-                chunk_biases = []
-                chunk_sizes = []
-                for weight_part, bias_part in zip(weight_parts, bias_parts, strict=True):
-                    if weight_part.size(0) % canonical_chunks:
-                        raise RuntimeError("strict QKV projection cannot form canonical TP shards")
-                    rows = weight_part.size(0) // canonical_chunks
-                    start = chunk * rows
-                    chunk_weights.append(weight_part.narrow(0, start, rows))
-                    chunk_sizes.append(rows)
-                    if bias_part is not None:
-                        chunk_biases.append(bias_part.narrow(0, start, rows))
-                chunk_output = project(
+            collective = getattr(layer, _STRICT_O_PROJ_COLLECTIVE_MARKER, None)
+            if collective is not None and torch.version.hip is not None and canonical_chunks == 1:
+                if bias is not None or rocm_linear_all_reduce is None:
+                    raise RuntimeError("strict ROCm o_proj fusion requires a bias-free linear")
+                return rocm_linear_all_reduce(
                     x_2d,
-                    torch.cat(chunk_weights, dim=0).contiguous(),
-                    None if bias is None else torch.cat(chunk_biases, dim=0).contiguous(),
+                    layer.weight,
+                    collective_handle=int(getattr(layer, _STRICT_O_PROJ_COMPILED_COLLECTIVE_SLOT)),
                 )
-                for component, value in enumerate(chunk_output.split(chunk_sizes, dim=1)):
-                    component_outputs[component].append(value)
-            output_2d = torch.cat(
-                [torch.cat(values, dim=1) for values in component_outputs],
-                dim=1,
-            )
-            return output_2d.reshape(*x.shape[:-1], layer.weight.shape[0])
-
-        collective = getattr(layer, _STRICT_O_PROJ_COLLECTIVE_MARKER, None)
-        if collective is not None and torch.version.hip is not None and canonical_chunks == 1:
-            if bias is not None or rocm_linear_all_reduce is None:
-                raise RuntimeError("strict ROCm o_proj fusion requires a bias-free linear")
-            output_2d = rocm_linear_all_reduce(
-                x_2d,
-                layer.weight,
-                collective_handle=int(getattr(layer, _STRICT_O_PROJ_COMPILED_COLLECTIVE_SLOT)),
-            )
-            return output_2d.reshape(*x.shape[:-1], layer.weight.shape[0])
-        direct_output = None
-        if collective is not None and bias is None and linear is not None and canonical_chunks == 1:
-            direct_output = collective.direct_staging_view(
-                (x_2d.size(0), layer.weight.shape[0]),
-                dtype=x.dtype,
-            )
-            if direct_output is not None:
-                deterministic_staging_reserve(
-                    direct_output,
-                    collective_handle=int(collective._handle),
+            direct_output = None
+            if (
+                collective is not None
+                and bias is None
+                and linear is not None
+                and canonical_chunks == 1
+            ):
+                direct_output = collective.direct_staging_view(
+                    (x_2d.size(0), layer.weight.shape[0]),
+                    dtype=x.dtype,
                 )
-        if marker == "o_proj" and canonical_chunks > 1:
-            if x_2d.size(1) % canonical_chunks or layer.weight.size(1) != x_2d.size(1):
-                raise RuntimeError(
-                    "strict Attention output projection cannot form canonical TP shards"
-                )
-            width = x_2d.size(1) // canonical_chunks
-            partials = [
-                project(
-                    x_2d.narrow(1, chunk * width, width).contiguous(),
-                    _canonical_row_weight(layer.weight, chunk * width, width),
-                )
-                for chunk in range(canonical_chunks)
-            ]
-            while len(partials) > 1:
+                if direct_output is not None:
+                    deterministic_staging_reserve(
+                        direct_output,
+                        collective_handle=int(collective._handle),
+                    )
+            if marker == "o_proj" and canonical_chunks > 1:
+                if x_2d.size(1) % canonical_chunks or layer.weight.size(1) != x_2d.size(1):
+                    raise RuntimeError(
+                        "strict Attention output projection cannot form canonical TP shards"
+                    )
+                width = x_2d.size(1) // canonical_chunks
                 partials = [
-                    partials[index] + partials[index + 1] for index in range(0, len(partials), 2)
+                    project(
+                        x_2d.narrow(1, chunk * width, width).contiguous(),
+                        _canonical_row_weight(layer.weight, chunk * width, width),
+                    )
+                    for chunk in range(canonical_chunks)
                 ]
-            output_2d = partials[0]
-            if bias is not None:
-                output_2d = output_2d + bias
-        else:
-            output_2d = project(
-                x_2d,
-                layer.weight,
-                bias,
-                out=direct_output,
-            )
-        setattr(layer, _STRICT_DIRECT_STAGING_MARKER, direct_output is not None)
-        output = output_2d.reshape(*x.shape[:-1], layer.weight.shape[0])
+                while len(partials) > 1:
+                    partials = [
+                        partials[index] + partials[index + 1]
+                        for index in range(0, len(partials), 2)
+                    ]
+                output_2d = partials[0]
+                if bias is not None:
+                    output_2d = output_2d + bias
+            else:
+                output_2d = project(
+                    x_2d,
+                    layer.weight,
+                    bias,
+                    out=direct_output,
+                )
+            setattr(layer, _STRICT_DIRECT_STAGING_MARKER, direct_output is not None)
+            return output_2d
+
+        output = _compute_strict_projection().reshape(*x.shape[:-1], layer.weight.shape[0])
+        _record_strict_projection_execution(output, marker)
         return output
 
     def strict_attention_rms_norm_forward(
@@ -1592,56 +1812,83 @@ def _patch_qwen3_strict_model(
         setattr(rotary_cls, _STRICT_ROTARY_INIT_MARKER, rotary_init)
         rotary_cls.__init__ = rotary_init_wrapped
 
-    if hasattr(attention_cls, _STRICT_MODEL_PATCH_MARKER):
-        return
+    if not hasattr(linear_method_cls, _STRICT_ATTENTION_LINEAR_APPLY_PATCH_MARKER):
+        setattr(linear_method_cls, _STRICT_ATTENTION_LINEAR_APPLY_PATCH_MARKER, unquantized_apply)
+        linear_method_cls.apply = deterministic_linear_apply
 
-    def strict_attention_forward(instance, positions, hidden_states):
-        from rl_engine.backends.rocm.rope.qk_norm_rope import strict_qk_norm_rope
+    def patch_attention_class(target_cls: type[Any]) -> None:
+        if hasattr(target_cls, _STRICT_MODEL_PATCH_MARKER):
+            return
+        attention_init = target_cls.__init__
+        attention_forward = getattr(target_cls, "forward", None)
 
-        rotary = instance.rotary_emb
-        cosine = getattr(rotary, "_rl_kernel_rope_cos_fp32", None)
-        sine = getattr(rotary, "_rl_kernel_rope_sin_fp32", None)
-        if (
-            instance.head_dim != 128
-            or cosine is None
-            or sine is None
-            or instance.q_norm.variance_size_override is not None
-            or instance.k_norm.variance_size_override is not None
-            or not instance.q_norm.has_weight
-            or not instance.k_norm.has_weight
-        ):
-            return attention_forward(instance, positions, hidden_states)
-        qkv, _ = instance.qkv_proj(hidden_states)
-        q, k, v = qkv.split([instance.q_size, instance.kv_size, instance.kv_size], dim=-1)
-        query, key = strict_qk_norm_rope(
-            q.view(-1, instance.num_heads, instance.head_dim),
-            k.view(-1, instance.num_kv_heads, instance.head_dim),
-            instance.q_norm.weight,
-            instance.k_norm.weight,
-            positions,
-            cosine,
-            sine,
-            instance.q_norm.variance_epsilon,
-            instance.k_norm.variance_epsilon,
-        )
-        output, _ = instance.o_proj(instance.attn(query.reshape(q.shape), key.reshape(k.shape), v))
-        return output
+        def strict_attention_forward(instance, positions, hidden_states):
+            from rl_engine.backends.rocm.rope.qk_norm_rope import strict_qk_norm_rope
 
-    def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
-        require_rocm_graph_runtime()
-        attention_init(instance, *args, **kwargs)
-        setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
-        setattr(instance.o_proj, _STRICT_PROJECTION_MARKER, "o_proj")
-        if torch.version.hip is not None and production_classes:
-            bind_attention_rms_norm(instance, "q_norm")
-            bind_attention_rms_norm(instance, "k_norm")
-        bind_o_proj_collective(instance.o_proj)
+            q_norm = getattr(instance, "q_norm", None)
+            k_norm = getattr(instance, "k_norm", None)
+            rotary = instance.rotary_emb
+            cosine = getattr(rotary, "_rl_kernel_rope_cos_fp32", None)
+            sine = getattr(rotary, "_rl_kernel_rope_sin_fp32", None)
+            if (
+                q_norm is None
+                or k_norm is None
+                or instance.head_dim != 128
+                or cosine is None
+                or sine is None
+                or q_norm.variance_size_override is not None
+                or k_norm.variance_size_override is not None
+                or not q_norm.has_weight
+                or not k_norm.has_weight
+            ):
+                return attention_forward(instance, positions, hidden_states)
+            qkv, _ = instance.qkv_proj(hidden_states)
+            q, k, v = qkv.split([instance.q_size, instance.kv_size, instance.kv_size], dim=-1)
+            query, key = strict_qk_norm_rope(
+                q.view(-1, instance.num_heads, instance.head_dim),
+                k.view(-1, instance.num_kv_heads, instance.head_dim),
+                q_norm.weight,
+                k_norm.weight,
+                positions,
+                cosine,
+                sine,
+                q_norm.variance_epsilon,
+                k_norm.variance_epsilon,
+            )
+            output, _ = instance.o_proj(
+                instance.attn(query.reshape(q.shape), key.reshape(k.shape), v)
+            )
+            return output
 
-    setattr(attention_cls, _STRICT_MODEL_PATCH_MARKER, attention_init)
-    linear_method_cls.apply = deterministic_linear_apply
-    attention_cls.__init__ = attention_init_wrapped
-    if torch.version.hip is not None and production_classes:
-        attention_cls.forward = strict_attention_forward
+        def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
+            require_rocm_graph_runtime()
+            attention_init(instance, *args, **kwargs)
+            if getattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, None) != "qkv":
+                setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
+                _STRICT_PROJECTION_STATS.bound_qkv += 1
+            if getattr(instance.o_proj, _STRICT_PROJECTION_MARKER, None) != "o_proj":
+                setattr(instance.o_proj, _STRICT_PROJECTION_MARKER, "o_proj")
+                _STRICT_PROJECTION_STATS.bound_o_proj += 1
+            if torch.version.hip is not None and production_classes:
+                q_norm = getattr(instance, "q_norm", None)
+                k_norm = getattr(instance, "k_norm", None)
+                if (q_norm is None) != (k_norm is None):
+                    raise RuntimeError(
+                        "strict Attention requires both q_norm and k_norm when QK norm is enabled"
+                    )
+                if q_norm is not None and k_norm is not None:
+                    bind_attention_rms_norm(instance, "q_norm")
+                    bind_attention_rms_norm(instance, "k_norm")
+            if getattr(instance.o_proj, _STRICT_O_PROJ_COLLECTIVE_MARKER, None) is None:
+                bind_o_proj_collective(instance.o_proj)
+
+        setattr(target_cls, _STRICT_MODEL_PATCH_MARKER, attention_init)
+        target_cls.__init__ = attention_init_wrapped
+        if torch.version.hip is not None and production_classes and attention_forward is not None:
+            target_cls.forward = strict_attention_forward
+
+    for target_cls in attention_classes:
+        patch_attention_class(target_cls)
 
 
 def _patch_rocm_top_p_scan(integration: VllmIntegration) -> None:
@@ -1863,7 +2110,10 @@ def _register_attention_backend(integration: VllmIntegration) -> None:
 
     operator: VllmAttentionOperator | None = None
     if integration.plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL:
-        operator = VllmAttentionOperator(projection_collective_backend=_o_proj_collective_backend)
+        operator = VllmAttentionOperator(
+            projection_collective_backend=_o_proj_collective_backend,
+            projection_stats=strict_attention_projection_counts,
+        )
         integration.install_operator("attention", operator)
 
     class RlKernelAttentionImpl(PlatformAttentionImpl):
@@ -2086,6 +2336,7 @@ def install_vllm_integration(plan: IntegrationPlan) -> VllmIntegration:
         if existing.plan != plan:
             raise RuntimeError("vLLM integration is already installed with another plan")
         return existing
+    _STRICT_PROJECTION_STATS.reset()
     integration = VllmIntegration(plan, rl_kernel_operators={}, defer_persist=True)
     _patch_rollout_compile_factors(plan)
     set_active_integration("vllm", integration)

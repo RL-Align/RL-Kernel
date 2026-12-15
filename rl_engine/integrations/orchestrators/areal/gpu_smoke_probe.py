@@ -15,8 +15,10 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from unittest.mock import patch
 
+import numpy as np
 import torch
 
+from rl_engine.integrations.orchestrators.areal import mismatch
 from rl_engine.integrations.orchestrators.areal.config import (
     CANONICAL_TP_FIELD,
     CANONICAL_VOCAB_FIELD,
@@ -49,7 +51,84 @@ def _token_ids(value: Any) -> bool:
 
 
 def _bounded(value: Any, maximum: float) -> bool:
-    return type(value) in (int, float) and 0 <= value <= maximum
+    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= maximum
+
+
+def _canonicalize_fp32_zeros(tensor: torch.Tensor) -> np.ndarray:
+    values = tensor.detach().cpu().to(dtype=torch.float32).numpy().copy()
+    values[values == 0.0] = 0.0
+    return values
+
+
+_TOLERANCE_LIMITS = (
+    ("logp_abs_diff_avg", MAX_LOGP_ABS_DIFF_AVG),
+    ("logp_abs_diff_max", MAX_LOGP_ABS_DIFF_MAX),
+    ("extreme_frac_tau2", MAX_EXTREME_FRAC_TAU2),
+)
+
+
+def _tolerance_metric_issues(payload: Mapping[str, Any]) -> list[str]:
+    issues = [
+        f"forward probe requires finite {key} in [0, {limit}]"
+        for key, limit in _TOLERANCE_LIMITS
+        if not _bounded(payload.get(key), limit)
+    ]
+    if not issues and payload["logp_abs_diff_max"] < payload["logp_abs_diff_avg"]:
+        issues.append("forward probe maximum logprob difference is below the average")
+    return issues
+
+
+def forward_tolerance_verdict(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Evaluate aggregate tolerance thresholds for a forward comparison probe."""
+
+    generated = payload.get("generated_tokens")
+    passed = type(generated) is int and generated > 0 and not _tolerance_metric_issues(payload)
+    return {
+        "passed": passed,
+        "max_logp_abs_diff_avg": MAX_LOGP_ABS_DIFF_AVG,
+        "max_logp_abs_diff_max": MAX_LOGP_ABS_DIFF_MAX,
+        "max_extreme_frac_tau2": MAX_EXTREME_FRAC_TAU2,
+    }
+
+
+def forward_zero_mismatch_verdict(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Evaluate Task 10 same-version zero-mismatch invariants for a forward probe."""
+
+    generated = payload.get("generated_tokens")
+    unequal = payload.get("unequal_logp_tokens")
+    avg_diff = payload.get("logp_abs_diff_avg")
+    max_diff = payload.get("logp_abs_diff_max")
+    train_ver = payload.get("training_policy_version")
+    roll_ver = payload.get("rollout_policy_version")
+    same_version = (
+        type(train_ver) is int
+        and type(roll_ver) is int
+        and train_ver >= 0
+        and train_ver == roll_ver
+    )
+    finite_metrics = (
+        type(avg_diff) in (int, float)
+        and math.isfinite(avg_diff)
+        and type(max_diff) in (int, float)
+        and math.isfinite(max_diff)
+    )
+    passed = (
+        type(generated) is int
+        and generated > 0
+        and same_version
+        and finite_metrics
+        and type(unequal) is int
+        and unequal == 0
+        and avg_diff == 0.0
+        and max_diff == 0.0
+    )
+    return {
+        "passed": passed,
+        "generated_tokens": generated if type(generated) is int else 0,
+        "same_version": same_version,
+        "unequal_logp_tokens": unequal if type(unequal) is int else None,
+        "logp_abs_diff_max": float(max_diff) if finite_metrics else None,
+    }
 
 
 def validate_forward_probe(payload: Any) -> None:
@@ -78,15 +157,46 @@ def validate_forward_probe(payload: Any) -> None:
     ):
         if type(payload.get(key)) is not int or payload[key] != expected:
             raise ValueError(f"forward probe requires {key}={expected}")
-    for key, limit in (
-        ("logp_abs_diff_avg", MAX_LOGP_ABS_DIFF_AVG),
-        ("logp_abs_diff_max", MAX_LOGP_ABS_DIFF_MAX),
-        ("extreme_frac_tau2", MAX_EXTREME_FRAC_TAU2),
+    issues = _tolerance_metric_issues(payload)
+    if issues:
+        raise ValueError(issues[0])
+    if payload.get("tolerance_passed") is False or (
+        isinstance(payload.get("tolerance"), Mapping)
+        and payload["tolerance"].get("passed") is False
     ):
-        if not _bounded(payload.get(key), limit):
-            raise ValueError(f"forward probe requires finite {key} in [0, {limit}]")
-    if payload["logp_abs_diff_max"] < payload["logp_abs_diff_avg"]:
-        raise ValueError("forward probe maximum logprob difference is below the average")
+        raise ValueError("forward probe failed aggregate tolerance thresholds")
+
+
+def validate_forward_zero_mismatch(payload: Any) -> None:
+    """Enforce zero token-level logprob drift on the same-version forward probe."""
+
+    if not isinstance(payload, Mapping):
+        raise ValueError("forward probe must contain a comparison summary")
+    verdict = forward_zero_mismatch_verdict(payload)
+    if verdict["generated_tokens"] <= 0:
+        raise ValueError("forward probe zero-mismatch check requires generated_tokens > 0")
+    if not verdict["same_version"]:
+        raise ValueError(
+            "forward probe zero-mismatch check requires matching non-negative policy versions"
+        )
+    if verdict["logp_abs_diff_max"] is None:
+        raise ValueError("forward probe zero-mismatch check requires finite logprob metrics")
+    if (
+        verdict["unequal_logp_tokens"] != 0
+        or verdict["logp_abs_diff_max"] != 0.0
+        or float(payload["logp_abs_diff_avg"]) != 0.0
+    ):
+        raise ValueError(
+            "forward probe failed zero-mismatch check: "
+            f"unequal_logp_tokens={verdict['unequal_logp_tokens']}, "
+            f"logp_abs_diff_avg={float(payload['logp_abs_diff_avg'])}, "
+            f"logp_abs_diff_max={verdict['logp_abs_diff_max']}"
+        )
+    if payload.get("zero_mismatch_passed") is False or (
+        isinstance(payload.get("zero_mismatch"), Mapping)
+        and payload["zero_mismatch"].get("passed") is False
+    ):
+        raise ValueError("forward probe zero_mismatch verdict reported failure")
 
 
 def validate_rollout_probe(payload: Any) -> None:
@@ -113,7 +223,10 @@ def _forward_differences(
     training_policy_version: int,
     rollout_policy_version: int,
 ) -> dict[str, Any]:
-    differences = []
+    train_chunks: list[np.ndarray] = []
+    roll_chunks: list[np.ndarray] = []
+    train_ver_chunks: list[np.ndarray] = []
+    roll_ver_chunks: list[np.ndarray] = []
     prompts = []
     responses = []
     for trajectory, train_logp in zip(batch, scored, strict=True):
@@ -145,29 +258,50 @@ def _forward_differences(
                 raise ValueError("forward probe sampled tokens from a different rollout policy")
             prompts.append(ids[:prompt_length].tolist())
             responses.append(ids[prompt_length:length].tolist())
-            differences.append(
-                (
-                    train[prompt_length - 1 : length - 1].float()
-                    - rollout[prompt_length:length].float()
-                ).abs()
-            )
-    if not differences:
+            aligned_train = _canonicalize_fp32_zeros(train[prompt_length - 1 : length - 1])
+            aligned_roll = _canonicalize_fp32_zeros(rollout[prompt_length:length])
+            roll_ver = version[prompt_length:length].detach().cpu().to(dtype=torch.int64).numpy()
+            train_ver = np.full(roll_ver.shape, training_policy_version, dtype=np.int64)
+            train_chunks.append(aligned_train)
+            roll_chunks.append(aligned_roll)
+            train_ver_chunks.append(train_ver)
+            roll_ver_chunks.append(roll_ver)
+    if not train_chunks:
         raise ValueError("compute_logp returned no trajectories")
-    absolute = torch.cat(differences)
-    if not torch.isfinite(absolute).all().item():
+    train_fp32 = np.concatenate(train_chunks)
+    roll_fp32 = np.concatenate(roll_chunks)
+    if not (np.isfinite(train_fp32).all() and np.isfinite(roll_fp32).all()):
         raise ValueError("expected finite training and rollout logprobs on generated tokens")
-    return {
+    comparison = mismatch.compare(
+        train_fp32,
+        roll_fp32,
+        policy_version=np.concatenate(train_ver_chunks),
+        behaviour_version=np.concatenate(roll_ver_chunks),
+    )
+    absolute = torch.from_numpy(np.abs(train_fp32 - roll_fp32))
+    summary: dict[str, Any] = {
         "step": _PROBE_STEP,
         "training_policy_version": training_policy_version,
         "rollout_policy_version": rollout_policy_version,
         "prompt_token_ids": prompts,
         "response_token_ids": responses,
-        "generated_tokens": absolute.numel(),
-        "unequal_logp_tokens": int(absolute.count_nonzero().item()),
+        "generated_tokens": int(comparison.tokens),
+        "unequal_logp_tokens": int(comparison.mismatched),
         "logp_abs_diff_avg": float(absolute.mean().item()),
         "logp_abs_diff_max": float(absolute.max().item()),
         "extreme_frac_tau2": float((absolute > math.log(2.0)).float().mean().item()),
     }
+    tolerance = forward_tolerance_verdict(summary)
+    zero_mismatch = {
+        **forward_zero_mismatch_verdict(summary),
+        "same_version_tokens": int(comparison.same_version.tokens),
+        "mismatch_rate": float(comparison.mismatch_rate),
+    }
+    summary["tolerance"] = tolerance
+    summary["tolerance_passed"] = tolerance["passed"]
+    summary["zero_mismatch"] = zero_mismatch
+    summary["zero_mismatch_passed"] = zero_mismatch["passed"]
+    return summary
 
 
 class _ForwardComplete(Exception):
@@ -227,8 +361,9 @@ def _run_areal_entrypoint(argv: Sequence[str]) -> None:
                     training_policy_version=training_version,
                     rollout_policy_version=rollout_version,
                 )
-                validate_forward_probe(summary)
                 _write(Path(output), summary)
+                validate_forward_probe(summary)
+                validate_forward_zero_mismatch(summary)
                 raise _ForwardComplete
 
             def block_update(*_args: Any, **_kwargs: Any) -> None:
