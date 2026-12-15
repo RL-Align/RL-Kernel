@@ -750,6 +750,29 @@ def moe_slot_sum(
     residual: torch.Tensor | None,
     out: torch.Tensor,
 ) -> None: ...
+def moe_fma_combine(
+    values: torch.Tensor, inv: torch.Tensor, weights: torch.Tensor, out: torch.Tensor
+) -> None: ...
+def moe_fma_combine_backward(
+    dout: torch.Tensor,
+    values: torch.Tensor,
+    inv: torch.Tensor,
+    weights: torch.Tensor,
+    d_values: torch.Tensor,
+    d_weights: torch.Tensor,
+) -> None: ...
+def vidu_router_topk(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    top_k: int,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+    margin: torch.Tensor | None = None,
+) -> None: ...
+def vidu_router_replay(logits: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> None: ...
+def vidu_router_backward(
+    logits: torch.Tensor, ids: torch.Tensor, d_weights: torch.Tensor, d_logits: torch.Tensor
+) -> None: ...
 def stable_topk_per_row_out(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
