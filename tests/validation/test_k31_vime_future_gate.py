@@ -296,7 +296,11 @@ def test_framework_gate_structural_problems_are_inconsistent():
     vime = next(r for r in K31_FRAMEWORK_RECORDS if r.framework == "vime")
     for change in (
         {"repo": "someone/else"},
-        {"role": "secondary_rocm_comparator"},
+        {
+            "role": "secondary_rocm_comparator",
+            "main_head_sha": gate.VIME_MAIN_SHA,
+            "pinned_head_sha": gate.VIME_MAIN_SHA,
+        },
         {"merged_to_main": True},
     ):
         records = tuple(
@@ -488,6 +492,9 @@ def test_evidence_verifier_checks_lines_and_absence(tmp_path):
     assert not hit["ok"] and "hit" in hit["detail"]
     scoped = _evidence(scope="sub", patterns=("second",), **absent)
     assert verify_evidence_entry(root, scoped)["ok"]
+    partial = dataclasses.replace(scoped, scope="sub missing")
+    assert not verify_evidence_entry(root, partial)["ok"]
+    assert not verify_evidence_entry(root, _evidence(line=0, excerpt="second x"))["ok"]
     empty = _evidence(scope="sub/none", patterns=("x",), **absent)
     assert not verify_evidence_entry(root, empty)["ok"]
     no_snapshot = _evidence(sha=gate.VIME_MAIN_SHA)

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Kimi-K3.1 framework support gate (RFC #924 item 02).
 
-Records exact live Miles, verl, and Vime support across model definition,
+Records the audited snapshot of Miles, verl, and Vime support across model definition,
 training, rollout, weight sync, multi-node orchestration, and LoRA by source
 tier (`main` vs `pr` / `draft_pr` vs `custom_image`) and selects the primary
 reproducible CUDA revision (`radixark/miles` PR #4667 stacked on PR #4666)
@@ -11,7 +11,11 @@ plus secondary ROCm comparator (`verl-project/verl` draft PR #8574).
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
+from types import MappingProxyType
 from typing import Any
 
 FRAMEWORK_SUPPORT_GATE_SCHEMA_VERSION = "rlkernel.k31.framework_support_gate.v1"
@@ -47,11 +51,13 @@ class FrameworkRevisionRecord:
     pinned_head_sha: str
     merged_to_main: bool
     is_draft_pr: bool
-    capabilities: dict[str, str]
+    capabilities: Mapping[str, str]
     key_evidence_files: tuple[str, ...]
     notes: str
+    snapshot_date: str | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "capabilities", MappingProxyType(dict(self.capabilities)))
         if self.role not in VALID_ROLES:
             raise FrameworkSupportGateError(f"invalid role {self.role!r}")
         if set(self.capabilities.keys()) != set(CAPABILITY_AXES):
@@ -63,10 +69,12 @@ class FrameworkRevisionRecord:
                 raise FrameworkSupportGateError(
                     f"invalid support tier {tier!r} on {self.framework}.{axis}"
                 )
+        if self.role != "future_gate":
+            for sha in (self.main_head_sha, self.pinned_head_sha):
+                if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                    raise FrameworkSupportGateError(f"{self.role} must pin a full 40-char hex SHA")
         if self.role == "primary_cuda":
-            if len(self.pinned_head_sha) != 40:
-                raise FrameworkSupportGateError("primary_cuda must pin a full 40-char commit SHA")
-            if self.is_draft_pr:
+            if self.is_draft_pr or "draft_pr" in self.capabilities.values():
                 raise FrameworkSupportGateError("primary_cuda cannot select an unready draft PR")
             if any(tier == "unsupported" for tier in self.capabilities.values()):
                 raise FrameworkSupportGateError("primary_cuda must cover all 6 capability axes")
@@ -85,6 +93,7 @@ class FrameworkRevisionRecord:
     def to_dict(self) -> dict[str, Any]:
         return {
             "framework": self.framework,
+            "snapshot_date": self.snapshot_date,
             "repo": self.repo,
             "role": self.role,
             "backend": self.backend,
@@ -102,9 +111,10 @@ class FrameworkRevisionRecord:
         }
 
 
-# Live snapshot audited 2026-12-07 via GitHub API against radixark/miles & verl-project/verl
+# Snapshot audited 2026-12-07 via GitHub API against radixark/miles & verl-project/verl
 K31_FRAMEWORK_RECORDS: tuple[FrameworkRevisionRecord, ...] = (
     FrameworkRevisionRecord(
+        snapshot_date="2026-12-07",
         framework="miles",
         repo="radixark/miles",
         role="primary_cuda",
@@ -141,6 +151,7 @@ K31_FRAMEWORK_RECORDS: tuple[FrameworkRevisionRecord, ...] = (
         ),
     ),
     FrameworkRevisionRecord(
+        snapshot_date="2026-12-07",
         framework="verl",
         repo="verl-project/verl",
         role="secondary_rocm_comparator",
@@ -173,6 +184,7 @@ K31_FRAMEWORK_RECORDS: tuple[FrameworkRevisionRecord, ...] = (
         ),
     ),
     FrameworkRevisionRecord(
+        snapshot_date="2026-12-07",
         framework="vime",
         repo="RL-Align/vime",
         role="future_gate",
@@ -215,7 +227,7 @@ def select_primary_cuda_framework(
             f"expected exactly 1 primary_cuda record, found {len(primaries)}"
         )
     chosen = primaries[0]
-    if chosen.is_draft_pr or len(chosen.pinned_head_sha) != 40:
+    if chosen.is_draft_pr or not re.fullmatch(r"[0-9a-fA-F]{40}", chosen.pinned_head_sha):
         raise FrameworkSupportGateError("primary_cuda must pin a non-draft 40-char revision")
     return chosen
 
@@ -223,8 +235,10 @@ def select_primary_cuda_framework(
 def validate_framework_support_gate(
     records: tuple[FrameworkRevisionRecord, ...] = K31_FRAMEWORK_RECORDS,
 ) -> dict[str, Any]:
-    """Validate completeness, non-merged honesty, and primary selection invariants."""
+    """Validate a dated snapshot offline. PR status reflects the audit date only."""
     by_name = {r.framework: r for r in records}
+    if len(by_name) != len(records):
+        raise FrameworkSupportGateError("duplicate framework name")
     for required in ("miles", "verl", "vime"):
         if required not in by_name:
             raise FrameworkSupportGateError(f"missing required framework {required!r}")
@@ -232,12 +246,28 @@ def validate_framework_support_gate(
     primary = select_primary_cuda_framework(records)
     verl = by_name["verl"]
     vime = by_name["vime"]
+    if primary.framework != "miles" or primary.merged_to_main:
+        raise FrameworkSupportGateError("Miles must be the unmerged primary CUDA selection")
+    if verl.role != "secondary_rocm_comparator" or not verl.is_draft_pr:
+        raise FrameworkSupportGateError("verl must be the draft ROCm comparator")
+    if vime.role != "future_gate":
+        raise FrameworkSupportGateError("vime must retain its future gate role")
     if verl.merged_to_main:
         raise FrameworkSupportGateError("verl #8574 must not be falsely marked merged_to_main")
     if any(t != "unsupported" for t in vime.capabilities.values()):
         raise FrameworkSupportGateError("vime must remain unsupported until G5 smoke evidence")
 
+    snapshot = primary.snapshot_date
+    if not snapshot or any(r.snapshot_date != snapshot for r in records):
+        raise FrameworkSupportGateError("records must share one snapshot date")
+    try:
+        if date.fromisoformat(snapshot).isoformat() != snapshot:
+            raise ValueError
+    except ValueError as exc:
+        raise FrameworkSupportGateError("invalid snapshot date, expected YYYY-MM-DD") from exc
+
     return {
+        "snapshot_date": snapshot,
         "schema_version": FRAMEWORK_SUPPORT_GATE_SCHEMA_VERSION,
         "primary_cuda_framework": primary.framework,
         "primary_cuda_sha": primary.pinned_head_sha,

@@ -83,6 +83,8 @@ def verify_evidence_entry(root: Path, ev: EvidenceRef) -> dict[str, Any]:
         if not path.is_file():
             return {"ok": False, "detail": f"file not in snapshot: {ev.path}"}
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if ev.line < 1:
+            return {"ok": False, "detail": "line must be positive"}
         if ev.line > len(lines):
             return {"ok": False, "detail": f"line {ev.line} beyond EOF ({len(lines)} lines)"}
         text = lines[ev.line - 1]
@@ -101,6 +103,9 @@ def verify_evidence_entry(root: Path, ev: EvidenceRef) -> dict[str, Any]:
             scanned += 1
             hits += [f"{path_line} ~ {c.pattern}" for c in compiled if c.search(path_line)]
     else:
+        for part in ev.scope.split():
+            if not (base / part).exists():
+                return {"ok": False, "detail": f"missing search scope: {part}"}
         for path in _iter_text_files(base, ev.scope):
             scanned += 1
             for number, text in enumerate(
@@ -489,8 +494,10 @@ def plot_matrix(path: Path, evidence: dict | None, cuda: dict | None) -> None:
         else:
             run_text, run_color = "-", _GREY
         for c, (text, color) in enumerate(
-            [("present" if present else PROVIDER_MISSING, _GREEN if present else _RED),
-             (run_text, run_color)]  # fmt: skip
+            [
+                ("present" if present else PROVIDER_MISSING, _GREEN if present else _RED),
+                (run_text, run_color),
+            ]  # fmt: skip
         ):
             ax2.add_patch(Rectangle((c, len(ops) - r - 1), 0.96, 0.92, color=color, alpha=0.85))
             ax2.text(c + 0.48, len(ops) - r - 0.55, text, ha="center", va="center", fontsize=8,
@@ -520,12 +527,12 @@ def plot_perf(path: Path, cuda: dict) -> None:
 
     paths = [p for p in PROVIDER_PATHS if any(r["path"] == p.key for r in cuda["rows"])]
     fig, axes = plt.subplots(1, len(paths), figsize=(6.2 * len(paths), 5.2), squeeze=False)
-    for ax, prov in zip(axes[0], paths):
+    for ax, prov in zip(axes[0], paths, strict=True):
         rows = [r for r in cuda["rows"] if r["path"] == prov.key and r.get("status") == "ok"]
         xs = np.arange(len(rows))
         ax.bar(xs - 0.2, [r["ms_torch"] for r in rows], 0.4, label="torch reference", color=_GREY)
         ax.bar(xs + 0.2, [r["ms_provider"] for r in rows], 0.4, label=prov.kernel, color="#2f6db5")
-        for x, r in zip(xs, rows):
+        for x, r in zip(xs, rows, strict=True):
             ax.text(x + 0.2, r["ms_provider"], f"{r['speedup_vs_torch']:.2f}x", ha="center",
                     va="bottom", fontsize=8)  # fmt: skip
         ax.set_xticks(xs)
