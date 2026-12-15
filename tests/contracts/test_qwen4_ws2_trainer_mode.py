@@ -122,21 +122,34 @@ def test_async_modes_record_per_token_versions_and_fail_strict_gate(mode: Traine
         validate_strict_trainer_mode(batch.to_dict())
 
 
-def test_async_rejects_future_token_version() -> None:
-    with pytest.raises(ContractResolveError, match="newer than actor_weight_version"):
+def test_async_rejects_future_token_or_rollout_version() -> None:
+    with pytest.raises(ContractResolveError, match="newer than rollout_weight_version"):
         TrainerModeBatchContract(
             mode=TrainerMode.COLOCATE_ASYNC,
-            actor_weight_version=5,
-            rollout_weight_version=5,
+            actor_weight_version=6,
+            rollout_weight_version=4,
             refit_acked=True,
             samples=(
                 SamplePolicyVersions(
                     sample_id="s0",
-                    token_policy_versions=(5, 6),
+                    token_policy_versions=(4, 5),
                     active_mask=(True, True),
                 ),
             ),
         )
+    with pytest.raises(
+        ContractResolveError, match="rollout_weight_version .* <= actor_weight_version"
+    ):
+        TrainerModeBatchContract(
+            mode=TrainerMode.COLOCATE_ASYNC,
+            actor_weight_version=5,
+            rollout_weight_version=6,
+            refit_acked=True,
+            samples=(SamplePolicyVersions.uniform("s0", 2, 5),),
+        )
+    sample = SamplePolicyVersions.uniform("s0", 2, 5)
+    with pytest.raises(ContractResolveError, match="newer than actor_weight_version"):
+        sample.max_staleness(actor_weight_version=4)
 
 
 def test_sample_policy_version_input_validation() -> None:
@@ -162,8 +175,13 @@ def test_tampered_derived_labels_and_invalid_fields_fail_closed() -> None:
         TrainerModeBatchContract.from_dict({**raw, "strict_gate_eligible": False})
     with pytest.raises(ContractResolveError, match="unique_batch_versions"):
         TrainerModeBatchContract.from_dict({**raw, "unique_batch_versions": [6]})
+    raw_v1 = _sync_batch(version=1).to_dict()
+    with pytest.raises(ContractResolveError, match="unique_batch_versions"):
+        TrainerModeBatchContract.from_dict({**raw_v1, "unique_batch_versions": [True]})
     with pytest.raises(ContractResolveError, match="unknown trainer mode"):
         TrainerModeBatchContract.from_dict({**raw, "mode": "bogus"})
+    with pytest.raises(ContractResolveError, match="unknown trainer mode"):
+        TrainerModeBatchContract.from_dict({**raw, "mode": []})
     with pytest.raises(ContractResolveError, match="weight_sha256"):
         TrainerModeBatchContract.from_dict({**raw, "weight_sha256": "not-a-sha"})
     with pytest.raises(ContractResolveError, match="duplicate sample_id"):

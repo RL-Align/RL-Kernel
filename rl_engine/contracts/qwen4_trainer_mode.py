@@ -155,6 +155,11 @@ class SamplePolicyVersions:
 
     def max_staleness(self, actor_weight_version: int) -> int:
         _require_non_neg_int(actor_weight_version, "actor_weight_version")
+        if actor_weight_version < self._unique_active_versions[-1]:
+            raise ContractResolveError(
+                f"sample {self.sample_id!r} has active policy versions newer than "
+                f"actor_weight_version {actor_weight_version}: {self._unique_active_versions}"
+            )
         return actor_weight_version - self._unique_active_versions[0]
 
     def to_dict(self) -> dict[str, Any]:
@@ -204,6 +209,8 @@ class TrainerModeBatchContract:
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, TrainerMode):
+            if not isinstance(self.mode, str):
+                raise ContractResolveError(f"unknown trainer mode: {self.mode!r}")
             try:
                 object.__setattr__(self, "mode", TrainerMode(self.mode))
             except ValueError as exc:
@@ -252,12 +259,20 @@ class TrainerModeBatchContract:
                 )
 
     def _validate_async_versions(self) -> None:
+        if self.rollout_weight_version > self.actor_weight_version:
+            raise ContractResolveError(
+                f"{self.mode.value} requires rollout_weight_version "
+                f"({self.rollout_weight_version}) <= actor_weight_version "
+                f"({self.actor_weight_version})"
+            )
         for sample in self.samples:
-            if sample.unique_active_versions[-1] > self.actor_weight_version:
-                future = [v for v in sample.unique_active_versions if v > self.actor_weight_version]
+            if sample.unique_active_versions[-1] > self.rollout_weight_version:
+                future = [
+                    v for v in sample.unique_active_versions if v > self.rollout_weight_version
+                ]
                 raise ContractResolveError(
                     f"{self.mode.value} sample {sample.sample_id!r} has token policy versions "
-                    f"{future} newer than actor_weight_version {self.actor_weight_version}"
+                    f"{future} newer than rollout_weight_version {self.rollout_weight_version}"
                 )
 
     @property
@@ -327,12 +342,22 @@ class TrainerModeBatchContract:
         )
         resolved = contract.to_dict()
         for label in ("strict_gate_eligible", "unique_batch_versions", "max_token_staleness"):
-            if label in data and (
-                type(data[label]) is not type(resolved[label]) or data[label] != resolved[label]
-            ):
-                raise ContractResolveError(
-                    f"{label}: claimed {data[label]!r}, resolved {resolved[label]!r}"
+            if label not in data:
+                continue
+            claimed, expected = data[label], resolved[label]
+            if isinstance(expected, list):
+                ok = (
+                    isinstance(claimed, list)
+                    and len(claimed) == len(expected)
+                    and all(
+                        type(c) is type(e) and c == e
+                        for c, e in zip(claimed, expected, strict=True)
+                    )
                 )
+            else:
+                ok = type(claimed) is type(expected) and claimed == expected
+            if not ok:
+                raise ContractResolveError(f"{label}: claimed {claimed!r}, resolved {expected!r}")
         return contract
 
 
