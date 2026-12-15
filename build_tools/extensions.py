@@ -275,8 +275,12 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
-            # DSv4 MoE route plan (counting sort by expert).
+            # MoE route plan (counting sort by expert, any top-K).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
+            # Vidu S3 weighted combine (FP32 fma in slot order) and its backward.
+            cuda_sources.append("csrc/cuda/moe/moe_fma_combine.cu")
+            # Vidu S3 router selection (sigmoid, biased top-K, replay, backward).
+            cuda_sources.append("csrc/cuda/router/vidu_router.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
