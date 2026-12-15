@@ -597,6 +597,21 @@ void dsv4_ds_mla_gather(torch::Tensor cache, int64_t block_size, torch::Tensor s
                         torch::Tensor out);
 void dsv4_save_states(torch::Tensor kv, torch::Tensor score, torch::Tensor ape,
                       torch::Tensor positions, torch::Tensor state, torch::Tensor slots);
+// Kimi-K3.1 hybrid state cache (csrc/cuda/attention/k31_hybrid_cache.cu)
+void k31_kda_state_scatter_cuda(torch::Tensor src_recurrent, torch::Tensor src_conv,
+                                torch::Tensor pool_recurrent, torch::Tensor pool_conv,
+                                torch::Tensor slots);
+void k31_kda_state_gather_cuda(torch::Tensor pool_recurrent, torch::Tensor pool_conv,
+                               torch::Tensor slots, torch::Tensor out_recurrent,
+                               torch::Tensor out_conv);
+void k31_dsa_cache_scatter_cuda(torch::Tensor src_kv, torch::Tensor src_idx_k,
+                                torch::Tensor src_idx_s, torch::Tensor paged_kv,
+                                torch::Tensor paged_idx_k, torch::Tensor paged_idx_s,
+                                torch::Tensor slots);
+void k31_dsa_cache_gather_cuda(torch::Tensor paged_kv, torch::Tensor paged_idx_k,
+                               torch::Tensor paged_idx_s, torch::Tensor slots,
+                               torch::Tensor out_kv, torch::Tensor out_idx_k,
+                               torch::Tensor out_idx_s);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -801,6 +816,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "vLLM silu_and_mul_with_clamp fused with per-token-group FP8 quantization");
     m.def("silu_and_mul_clamp_backward", &silu_and_mul_clamp_backward_cuda,
           "Deterministic backward of the clamped SwiGLU");
+    m.def("k31_kda_state_scatter", &k31_kda_state_scatter_cuda,
+          "Kimi-K3.1 bit-exact KDA recurrent+conv state scatter into slot pool (CUDA)");
+    m.def("k31_kda_state_gather", &k31_kda_state_gather_cuda,
+          "Kimi-K3.1 bit-exact KDA recurrent+conv state gather from slot pool (CUDA)");
+    m.def("k31_dsa_cache_scatter", &k31_dsa_cache_scatter_cuda,
+          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache scatter (CUDA)");
+    m.def("k31_dsa_cache_gather", &k31_dsa_cache_gather_cuda,
+          "Kimi-K3.1 bit-exact DSA paged latent KV + FP8 index cache gather (CUDA)");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
