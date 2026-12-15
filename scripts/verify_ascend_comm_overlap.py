@@ -660,12 +660,18 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
             num_chunks: int = args.num_chunks,
             max_inflight: int = args.max_inflight,
             vjp=expert_vjp_fn,
+            ctx_dispatch=None,
+            ctx_slots=None,
         ):
             return ep_moe_backward_overlapped(
                 fail_plan,
-                fail_overlap_fwd.dispatch_result,
+                fail_overlap_fwd.dispatch_result
+                if ctx_dispatch is None
+                else ctx_dispatch,
                 grad_output=dy,
-                slot_outputs=fail_overlap_capture.slots,
+                slot_outputs=fail_overlap_capture.slots
+                if ctx_slots is None
+                else ctx_slots,
                 topk_ids=ids,
                 topk_weights=w,
                 expert_vjp_fn=vjp,
@@ -722,7 +728,9 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
             "expert_vjp_error", lambda: _overlap_bwd(vjp=_bad_vjp)
         )
 
-        # Clean retry after all aborted calls.
+        # Clean retry after all aborted calls: retry backward uses this retry
+        # forward's dispatch/slot context rather than the pre-abort context.
+        retry_capture = _CaptureCombine()
         retry_fwd = ep_moe_forward_overlapped(
             fail_plan,
             h,
@@ -731,12 +739,17 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
             topk_weights=w,
             expert_fn=expert_fn,
             valid_mask=mask,
+            combine_adapter=retry_capture,
             output_dtype=torch.float32,
             num_chunks=args.num_chunks,
             max_inflight=args.max_inflight,
         )
+        assert retry_capture.slots is not None
         _assert_bitwise_equal(retry_fwd.output.to("cpu"), fail_sync_out.to("cpu"), "retry_fwd")
-        retry_bwd = _overlap_bwd()
+        retry_bwd = _overlap_bwd(
+            ctx_dispatch=retry_fwd.dispatch_result,
+            ctx_slots=retry_capture.slots,
+        )
         _assert_bitwise_equal(
             retry_bwd.result.input_grad.to("cpu"),
             fail_sync_bwd.input_grad.to("cpu"),
