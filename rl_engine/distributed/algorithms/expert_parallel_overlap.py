@@ -50,6 +50,7 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     EPTransport,
     FixedSlotCombineAdapter,
     TokenDispatchAdapter,
+    _make_handshake_vector,
     _resolve_transport_for_handshake,
     apply_local_experts,
     dispatch,
@@ -529,11 +530,12 @@ def _overlap_handshake(
     """Atomic fixed-size cross-rank metadata exchange for one overlapped phase."""
     if len(meta) != 9:
         raise AssertionError("overlap meta vector must have 9 entries")
-    local_vec = torch.tensor(list(meta), dtype=torch.int64, device=device)
+    ws = int(getattr(transport, "world_size", 0))
+    local_vec = _make_handshake_vector(meta, ws, device=device)
     gathered = transport.all_gather_int64(local_vec).to("cpu")
-    ws = int(getattr(transport, "world_size", gathered.size(0)))
-    if gathered.size(0) != ws:
+    if gathered.size(0) != int(transport.world_size):
         raise EPPlanError("all_gather_int64 returned an inconsistent rank count")
+    ws = int(transport.world_size)
     err_ranks = [
         (r, int(gathered[r, 0].item())) for r in range(ws) if int(gathered[r, 0].item()) != 0
     ]

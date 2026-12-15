@@ -50,6 +50,7 @@ from rl_engine.distributed.algorithms.expert_parallel_backward import (
 )
 from rl_engine.distributed.algorithms.expert_parallel_overlap import (
     NodeTopology,
+    build_ep_overlap_plan,
     ep_moe_backward_overlapped,
     ep_moe_forward_overlapped,
 )
@@ -105,6 +106,19 @@ def _make_experts(num_experts: int, hidden_dim: int):
         return (dy.to(torch.float32) * s).to(dtype=dy.dtype)
 
     return expert_fn, expert_vjp_fn
+
+
+def _work_unit(x: torch.Tensor) -> torch.Tensor:
+    """Deterministic real tensor computation used for equal overlap callback work."""
+    xf = x.to(torch.float32)
+    if xf.numel() == 0:
+        return xf.sum()
+    return (torch.mm(xf, xf.transpose(0, 1)) * 0.5).sum()
+
+
+def _shared_branch(x: torch.Tensor) -> torch.Tensor:
+    """Deterministic shared-expert-like branch used in both sync and overlapped paths."""
+    return (x.to(torch.float32) * 0.25 + 0.125).to(dtype=x.dtype)
 
 
 class _CaptureCombine(DefaultFixedSlotCombineAdapter):
@@ -260,6 +274,8 @@ def _new_topology_report(num_nodes: int) -> dict:
         "max_cross_node_bytes": 0,
         "buffer_allocations": 0,
         "buffer_reuses": 0,
+        "sync_work_units": 0,
+        "overlap_work_units": 0,
     }
 
 
@@ -374,10 +390,29 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                     for topo_name, node_topo in topologies:
                         report = topology_reports[topo_name]
                         check_prefix = f"{dtype_name}/{scenario}/{order}/{topo_name}"
+                        dispatch_overlap_plan = build_ep_overlap_plan(
+                            plan,
+                            direction="dispatch",
+                            num_chunks=args.num_chunks,
+                            node_topology=node_topo,
+                            max_inflight=args.max_inflight,
+                        )
+                        return_overlap_plan = build_ep_overlap_plan(
+                            plan,
+                            direction="return",
+                            num_chunks=args.num_chunks,
+                            node_topology=node_topo,
+                            max_inflight=args.max_inflight,
+                        )
+                        step_work_units = 2 * (
+                            dispatch_overlap_plan.num_chunks + return_overlap_plan.num_chunks
+                        )
 
                         # Synchronous baseline with equal workload for this topology.
                         sync_proxy = _CommTimingTransport(transport)
                         t0 = time.perf_counter()
+                        sync_shared = _shared_branch(h)
+                        sync_work_acc = [_work_unit(h) for _ in range(step_work_units)]
                         sync_disp = dispatch(plan, h, sync_proxy)
                         sync_exp = apply_local_experts(sync_disp, expert_fn)
                         sync_capture = _CaptureCombine()
@@ -408,6 +443,7 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                         report["sync_step_host_ms"] += sync_host_ms
                         report["sync_comm_host_ms"] += sync_proxy.comm_ms
                         report["sync_all_to_all_calls"] += sync_proxy.all_to_all_calls
+                        report["sync_work_units"] += len(sync_work_acc)
                         assert sync_proxy.all_to_all_calls == 4
                         _assert_bitwise_equal(
                             sync_out.to("cpu"), golden_fwd, f"{check_prefix}/sync_fwd"
@@ -421,6 +457,31 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                         # Overlapped path with the same workload and data.
                         work_samples: list[int] = []
                         bwd_samples: list[int] = []
+                        fwd_work_acc: list[torch.Tensor] = []
+                        bwd_work_acc: list[torch.Tensor] = []
+
+                        def _fwd_work(
+                            call_idx: int,
+                            chunk_idx: int,
+                            _s=work_samples,
+                            _a=fwd_work_acc,
+                            _h=h,
+                        ) -> None:
+                            del call_idx, chunk_idx
+                            _s.append(int(transport.stats().active_inflight_ops))
+                            _a.append(_work_unit(_h))
+
+                        def _bwd_work(
+                            call_idx: int,
+                            chunk_idx: int,
+                            _s=bwd_samples,
+                            _a=bwd_work_acc,
+                            _h=h,
+                        ) -> None:
+                            del call_idx, chunk_idx
+                            _s.append(int(transport.stats().active_inflight_ops))
+                            _a.append(_work_unit(_h))
+
                         t0 = time.perf_counter()
                         capture = _CaptureCombine()
                         fwd = ep_moe_forward_overlapped(
@@ -436,15 +497,14 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                             num_chunks=args.num_chunks,
                             node_topology=node_topo,
                             max_inflight=args.max_inflight,
-                            work_per_chunk=lambda call_idx, chunk_idx, _s=work_samples: _s.append(
-                                int(transport.stats().active_inflight_ops)
-                            ),
+                            shared_branch_fn=_shared_branch,
+                            work_per_chunk=_fwd_work,
                         )
                         bwd = ep_moe_backward_overlapped(
                             plan,
-                            sync_disp,
+                            fwd.dispatch_result,
                             grad_output=dy,
-                            slot_outputs=sync_capture.slots,
+                            slot_outputs=capture.slots,
                             topk_ids=ids,
                             topk_weights=w,
                             expert_vjp_fn=expert_vjp_fn,
@@ -455,9 +515,7 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                             num_chunks=args.num_chunks,
                             node_topology=node_topo,
                             max_inflight=args.max_inflight,
-                            work_per_chunk=lambda call_idx, chunk_idx, _s=bwd_samples: _s.append(
-                                int(transport.stats().active_inflight_ops)
-                            ),
+                            work_per_chunk=_bwd_work,
                         )
                         overlap_host_ms = (time.perf_counter() - t0) * 1000.0
                         report["overlap_step_host_ms"] += overlap_host_ms
@@ -468,6 +526,11 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                             f"{check_prefix}/fwd",
                         )
                         assert capture.slots is not None
+                        _assert_bitwise_equal(
+                            fwd.shared_output.to("cpu"),
+                            sync_shared.to("cpu"),
+                            f"{check_prefix}/shared",
+                        )
                         _assert_bitwise_equal(
                             capture.slots.to("cpu"),
                             sync_capture.slots.to("cpu"),
@@ -500,6 +563,11 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                             assert max(work_samples) >= 1, "expected in-flight overlap work"
                         if bwd_samples and any(s.active_chunks for s in bwd.stats):
                             assert max(bwd_samples) >= 1, "expected in-flight overlap work"
+                        overlap_work_units = sum(s.work_calls for s in fwd.stats + bwd.stats)
+                        assert overlap_work_units == step_work_units
+                        assert len(fwd_work_acc) + len(bwd_work_acc) == step_work_units
+                        assert len(sync_work_acc) == step_work_units
+                        report["overlap_work_units"] += overlap_work_units
                         report["checks"] += 1
 
         # Fail-closed evidence over the real transport (all ranks must abort together).
@@ -554,6 +622,21 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
             other_branch_grads=branches,
             output_dtype=torch.float32,
         )
+        fail_overlap_capture = _CaptureCombine()
+        fail_overlap_fwd = ep_moe_forward_overlapped(
+            fail_plan,
+            h,
+            transport,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            combine_adapter=fail_overlap_capture,
+            output_dtype=torch.float32,
+            num_chunks=args.num_chunks,
+            max_inflight=args.max_inflight,
+        )
+        assert fail_overlap_capture.slots is not None
 
         col_sums = [
             sum(fail_plan.global_send_matrix[src][dst] for src in range(world_size))
@@ -580,9 +663,9 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
         ):
             return ep_moe_backward_overlapped(
                 fail_plan,
-                fail_disp,
+                fail_overlap_fwd.dispatch_result,
                 grad_output=dy,
-                slot_outputs=fail_capture.slots,
+                slot_outputs=fail_overlap_capture.slots,
                 topk_ids=ids,
                 topk_weights=w,
                 expert_vjp_fn=vjp,
@@ -674,6 +757,7 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                 report["overlap_over_sync_step_ratio_host"] = round(
                     report["overlap_step_host_ms"] / report["sync_step_host_ms"], 6
                 )
+            report["work_units_match"] = report["sync_work_units"] == report["overlap_work_units"]
         dist.barrier()
         print(
             json.dumps(

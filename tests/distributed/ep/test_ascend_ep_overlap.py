@@ -34,6 +34,7 @@ from rl_engine.distributed.algorithms.expert_parallel_backward import (
     reference_single_device_moe_backward,
 )
 from rl_engine.distributed.algorithms.expert_parallel_overlap import (
+    ChunkedEPTransport,
     EPOverlapPlan,
     NodeTopology,
     build_ep_overlap_plan,
@@ -1013,9 +1014,9 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
                     bwd_work_samples: list[int] = []
                     bwd = ep_moe_backward_overlapped(
                         plan,
-                        sync_disp,
+                        fwd.dispatch_result,
                         grad_output=dy,
-                        slot_outputs=sync_capture.slots,
+                        slot_outputs=capture.slots,
                         topk_ids=ids,
                         topk_weights=w,
                         expert_vjp_fn=expert_vjp_fn,
@@ -1073,6 +1074,21 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
             transport=transport,
             other_branch_grads=branches,
         )
+        overlap_ctx_capture = _CaptureCombine()
+        overlap_ctx_fwd = ep_moe_forward_overlapped(
+            plan,
+            h,
+            transport,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            combine_adapter=overlap_ctx_capture,
+            output_dtype=torch.float32,
+            num_chunks=2,
+            max_inflight=2,
+        )
+        assert overlap_ctx_capture.slots is not None
 
         def _bwd_call(
             num_chunks: int = 2,
@@ -1083,9 +1099,9 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
         ):
             return ep_moe_backward_overlapped(
                 plan,
-                sync_disp,
+                overlap_ctx_fwd.dispatch_result,
                 grad_output=dy if bad_dy is None else bad_dy,
-                slot_outputs=sync_capture.slots,
+                slot_outputs=overlap_ctx_capture.slots,
                 topk_ids=ids,
                 topk_weights=w,
                 expert_vjp_fn=vjp,
@@ -1173,6 +1189,40 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
             _bwd_call(work=_bad_work)
         assert time.monotonic() - started < 10.0
         _assert_bitwise_equal(_bwd_call().result.input_grad, sync_bwd.input_grad)
+
+        # Wrong-stage unified handshake: overlap wrapper pre-meta vs forward dispatch.
+        wrong_stage_failed = False
+        try:
+            if rank == 0:
+                ov_plan = build_ep_overlap_plan(
+                    plan, direction="dispatch", num_chunks=2, max_inflight=2
+                )
+                wrapper = ChunkedEPTransport(
+                    plan,
+                    transport,
+                    overlap_plans=(ov_plan,),
+                    directions=("dispatch",),
+                    max_inflight=2,
+                )
+                send_buf = torch.zeros(
+                    (sum(plan.mappings.send_rank_counts), hidden_dim),
+                    dtype=torch.float32,
+                )
+                wrapper.all_to_all_v(
+                    send_buf,
+                    plan.mappings.send_rank_counts,
+                    plan.mappings.recv_rank_counts,
+                )
+            else:
+                dispatch(plan, h, transport)
+        except EPPlanError:
+            wrong_stage_failed = True
+        assert wrong_stage_failed
+        dist.barrier()
+        retry_disp = dispatch(plan, h, transport)
+        _assert_bitwise_equal(
+            retry_disp.expert_inputs, overlap_ctx_fwd.dispatch_result.expert_inputs
+        )
         dist.barrier()
     finally:
         dist.destroy_process_group()
