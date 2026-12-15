@@ -469,6 +469,26 @@ std::vector<torch::Tensor> swiglu_packed_backward(
   return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+std::vector<torch::Tensor> k31_dsa_sparse_fwd_recompute(
+    torch::Tensor q,
+    torch::Tensor k,
+    torch::Tensor v,
+    torch::Tensor topk_idx,
+    double scale,
+    c10::optional<torch::Tensor> gate_opt);
+std::vector<torch::Tensor> k31_dsa_sparse_bwd(
+    torch::Tensor q,
+    torch::Tensor k,
+    torch::Tensor v,
+    torch::Tensor topk_idx,
+    torch::Tensor pre_gate_o,
+    torch::Tensor lse,
+    torch::Tensor dy,
+    double scale,
+    c10::optional<torch::Tensor> gate_opt);
+#endif
+
 // Deterministic standard-softmax attention (issue #147)
 std::vector<torch::Tensor> deterministic_attention_forward(
     torch::Tensor q,
@@ -1089,6 +1109,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    // Kimi-K3.1 zero-atomic deterministic DSA sparse backward (RFC #924 item 18)
+    m.def(
+        "k31_dsa_sparse_fwd_recompute",
+        &k31_dsa_sparse_fwd_recompute,
+        "Deterministic Kimi-K3.1 Gated DSA sparse attention forward recompute",
+        py::arg("q"),
+        py::arg("k"),
+        py::arg("v"),
+        py::arg("topk_idx"),
+        py::arg("scale"),
+        py::arg("gate") = py::none());
+    m.def(
+        "k31_dsa_sparse_bwd",
+        &k31_dsa_sparse_bwd,
+        "Zero-atomic deterministic Kimi-K3.1 Gated DSA sparse attention backward",
+        py::arg("q"),
+        py::arg("k"),
+        py::arg("v"),
+        py::arg("topk_idx"),
+        py::arg("pre_gate_o"),
+        py::arg("lse"),
+        py::arg("dy"),
+        py::arg("scale"),
+        py::arg("gate") = py::none());
+#endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",
