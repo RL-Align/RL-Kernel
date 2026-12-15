@@ -18,8 +18,9 @@ every computation is :class:`Dsv41Model`'s, the actor's model:
 - Logits: FP32 from the BF16 head; the sampled token's log-prob is recomputed with the
   fixed-order kernel (``dsv4-logprob-v1``, :func:`_rlk_sampler_v2`), as for DSv4.
 
-Supported: vLLM's V2 model runner, eager mode, no prefix caching, tensor and pipeline
-parallel 1, no speculative decoding; data parallel attention with expert parallel MoE.
+Supported: vLLM's V2 model runner, eager mode, prefix caching (with ratio-2 compressor
+pair carry validation and Engram lookback), tensor and pipeline parallel 1, no speculative
+decoding; data parallel attention with expert parallel MoE.
 
 CUDA graphs: ``RL_KERNEL_DSV41_GRAPH=1`` (vLLM itself stays eager) captures the plugin's own
 graphs of decode-only steps (``decode_graphs.py``), one per padded request count
@@ -196,8 +197,6 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
             problems.append("prefill context parallel")
         if pc.enable_eplb:
             problems.append("EPLB")
-        if vllm_config.cache_config.enable_prefix_caching:
-            problems.append("prefix caching (enable_prefix_caching=False)")
         if vllm_config.speculative_config is not None:
             problems.append("speculative decoding")
         if not mc.enforce_eager:
@@ -223,6 +222,10 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         self.rlk_dump_step = 0
         self.rlk_graphs: Any = None  # decode_graphs.DecodeGraphs, with RL_KERNEL_DSV41_GRAPH=1
         self.rlk_max_seqs = vllm_config.scheduler_config.max_num_seqs
+        self.rlk_prefix_caching = bool(vllm_config.cache_config.enable_prefix_caching)
+        from rl_engine.integrations.dsv41.engine_caches import ScratchStatePool
+
+        self.rlk_scratch_pool = ScratchStatePool()
 
         # vLLM's attention layers, built on the meta device: they register their caches
         # (SWA, compressed KV, indexer K, compressor ring) under these prefixes.
@@ -443,7 +446,14 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         qsl_list = qsl.tolist()
         qlen = [qsl_list[r + 1] - qsl_list[r] for r in range(reqs)]
         tokens = qsl_list[-1]
-        step = StepCaches(m.config, self._engine_layers(md, reqs, qsl), seq, qlen)
+        step = StepCaches(
+            m.config,
+            self._engine_layers(md, reqs, qsl),
+            seq,
+            qlen,
+            scratch_pool=self.rlk_scratch_pool,
+            validate_prefix_carry=self.rlk_prefix_caching,
+        )
         batch = Dsv41Batch.from_lens(seq, qlen, m.config.sliding_window)
         ids = input_ids[:tokens]
         windows = None

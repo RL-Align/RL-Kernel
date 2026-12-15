@@ -112,6 +112,16 @@ class DecodeGraphs:
             for i, el in enumerate(layers)
             if el.ring is not None
         }
+        self._state_bufs = {
+            i: torch.full(
+                (B + 1, STATE_BLOCK, el.ring.shape[2]),
+                float("nan"),
+                dtype=torch.float32,
+                device=dev,
+            )
+            for i, el in enumerate(layers)
+            if el.ring is not None
+        }
         self.rows = {
             layer.index: torch.zeros(
                 B, layer.engram.wkv.in_features, dtype=torch.bfloat16, device=dev
@@ -174,22 +184,24 @@ class DecodeGraphs:
                 c.extra["kv_block"] = src.kv.shape[1]
                 c.extra["idx_block"] = src.idx_k.shape[1]
                 if j == i and role.ratio > 1:
-                    rings.append(self._state(c, el, self.ring_blocks[i][:B], role.ratio, seq, B))
+                    rings.append(self._state(i, c, el, self.ring_blocks[i][:B], role.ratio, seq, B))
             caches.append(c)
         return caches, rings
 
-    def _state(self, c: LayerCaches, el: EngineLayer, rb: Tensor, ratio: int, seq, B: int):
+    def _state(
+        self, layer_idx: int, c: LayerCaches, el: EngineLayer, rb: Tensor, ratio: int, seq, B: int
+    ):
         """``StepCaches._scratch_state`` with fixed shapes: one scratch block per request
-        (block ``r + 1``; a decode step's open group lies in one block)."""
+        (block ``r + 1``; a decode step's open group lies in one block). Reuses pre-allocated
+        static state buffers so graph capture avoids extra allocator churn and preserves exact
+        odd/even ratio-2 prefix-cache carry."""
         ring = el.ring
         assert ring is not None
-        cap, width = ring.shape[1], ring.shape[2]
+        cap = ring.shape[1]
         if cap < ratio or STATE_BLOCK % ratio:
             raise ValueError(f"compressor ring of {cap} rows, ratio {ratio}")
         dev = ring.device
-        state = torch.full(
-            (B + 1, STATE_BLOCK, width), float("nan"), dtype=torch.float32, device=dev
-        )
+        state = self._state_bufs[layer_idx][: B + 1]
         blk = torch.arange(1, B + 1, dtype=torch.int32, device=dev)
         cols = max(math.ceil(self.max_len / STATE_BLOCK), 1)
         c.state = state
