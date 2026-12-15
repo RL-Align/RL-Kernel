@@ -1230,13 +1230,13 @@ def _patch_graph_replay(
     graph_context: Any = torch.cuda.graph
     graph_type: Any = torch.cuda.CUDAGraph
     if getattr(graph_type, _GRAPH_PATCH_MARKER, False):
-        state = getattr(graph_type.replay, _GRAPH_REPLAY_STATE_MARKER, None)
-        if isinstance(state, dict):
-            if state.get("integration") is not integration:
-                state["integration"] = integration
-                state["ffn_selected"] = ffn_selected
+        existing_state = getattr(graph_type.replay, _GRAPH_REPLAY_STATE_MARKER, None)
+        if isinstance(existing_state, dict):
+            if existing_state.get("integration") is not integration:
+                existing_state["integration"] = integration
+                existing_state["ffn_selected"] = ffn_selected
             elif ffn_selected is not None:
-                state["ffn_selected"] = ffn_selected
+                existing_state["ffn_selected"] = ffn_selected
         return
     state: dict[str, Any] = {
         "integration": integration,

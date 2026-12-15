@@ -50,8 +50,15 @@ def _token_ids(value: Any) -> bool:
     )
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
 def _bounded(value: Any, maximum: float) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and 0 <= value <= maximum
+    number = _finite_number(value)
+    return number is not None and 0 <= number <= maximum
 
 
 def _canonicalize_fp32_zeros(tensor: torch.Tensor) -> np.ndarray:
@@ -96,8 +103,8 @@ def forward_zero_mismatch_verdict(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     generated = payload.get("generated_tokens")
     unequal = payload.get("unequal_logp_tokens")
-    avg_diff = payload.get("logp_abs_diff_avg")
-    max_diff = payload.get("logp_abs_diff_max")
+    avg_diff = _finite_number(payload.get("logp_abs_diff_avg"))
+    max_diff = _finite_number(payload.get("logp_abs_diff_max"))
     train_ver = payload.get("training_policy_version")
     roll_ver = payload.get("rollout_policy_version")
     same_version = (
@@ -106,12 +113,7 @@ def forward_zero_mismatch_verdict(payload: Mapping[str, Any]) -> dict[str, Any]:
         and train_ver >= 0
         and train_ver == roll_ver
     )
-    finite_metrics = (
-        type(avg_diff) in (int, float)
-        and math.isfinite(avg_diff)
-        and type(max_diff) in (int, float)
-        and math.isfinite(max_diff)
-    )
+    finite_metrics = avg_diff is not None and max_diff is not None
     passed = (
         type(generated) is int
         and generated > 0
@@ -127,7 +129,7 @@ def forward_zero_mismatch_verdict(payload: Mapping[str, Any]) -> dict[str, Any]:
         "generated_tokens": generated if type(generated) is int else 0,
         "same_version": same_version,
         "unequal_logp_tokens": unequal if type(unequal) is int else None,
-        "logp_abs_diff_max": float(max_diff) if finite_metrics else None,
+        "logp_abs_diff_max": max_diff if finite_metrics else None,
     }
 
 
