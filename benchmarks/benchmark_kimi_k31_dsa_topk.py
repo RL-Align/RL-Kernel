@@ -23,15 +23,10 @@ import json
 import math
 from pathlib import Path
 
-import matplotlib
+import numpy as np
+import torch
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
-import triton.testing  # noqa: E402
-
-from benchmarks.common.roofline import (  # noqa: E402
+from benchmarks.common.roofline import (
     RooflinePoint,
     device_roofs,
     measured_copy_bandwidth,
@@ -39,8 +34,8 @@ from benchmarks.common.roofline import (  # noqa: E402
     roofline_markdown,
     roofline_rows,
 )
-from rl_engine.contracts.operators.dsa_topk import DSATopKContract  # noqa: E402
-from rl_engine.ops.attention.dsa_topk import (  # noqa: E402
+from rl_engine.contracts.operators.dsa_topk import DSATopKContract
+from rl_engine.ops.attention.dsa_topk import (
     dsa_topk_decode,
     dsa_topk_prefill,
     dsa_topk_select,
@@ -278,6 +273,8 @@ def safe(fn):
 
 
 def bench_ms(fn):
+    import triton.testing
+
     return float(triton.testing.do_bench(fn, warmup=25, rep=100, return_mode="median"))
 
 
@@ -340,7 +337,17 @@ def run_perf(quick):
 # --------------------------------------------------------------------------- Part C
 
 
+def _pyplot():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
 def style():
+    plt = _pyplot()
     plt.rcParams.update({"axes.spines.top": False, "axes.spines.right": False, "axes.grid": True,
                          "grid.alpha": 0.25, "font.size": 9})  # fmt: skip
 
@@ -353,6 +360,7 @@ def geom_title(what):
 
 
 def plot_consistency(abl, path):
+    plt = _pyplot()
     runs = abl["runs"]
     lengths = list(runs)
     big = lengths[-1]
@@ -420,6 +428,7 @@ def plot_consistency(abl, path):
 
 
 def plot_perf(perf, path):
+    plt = _pyplot()
     fig, axs = plt.subplots(1, 2, figsize=(15, 5))
     for ax, key, title in ((axs[0], "decode", "decode: one query row per sequence"),
                            (axs[1], "prefill", "prefill: causal sequence, all rows")):  # fmt: skip
@@ -444,7 +453,7 @@ def plot_perf(perf, path):
 
 
 def roofline_points(perf):
-    """Compulsory-traffic roofline points: scores read once (visible keys), ranges, indices out.
+    """Model one read per scanned score and the actual outputs of each implementation.
 
     flops = 1 comparison per scanned score element (rounded up to ``top_k`` is not counted).
     """
@@ -457,7 +466,9 @@ def roofline_points(perf):
         for key, name in impls.items():
             if isinstance(row[key], float):
                 scanned = n * w
-                nbytes = scanned * 4 + 8 * n + n * TOPK * 4
+                # torch.topk writes FP32 values and int64 indices, without range inputs.
+                per_row = TOPK * 12 if key == "torch.topk" else 8 + TOPK * 4
+                nbytes = scanned * 4 + n * per_row
                 pts.append(RooflinePoint(f"{name} decode N={n} W={w // 1024}K", scanned, nbytes,
                                          row[key] / 1e3))  # fmt: skip
     for case, row in perf["prefill"].items():
@@ -465,8 +476,20 @@ def roofline_points(perf):
         for key, name in (("torch.topk (2048-query chunks)", "torch.topk"),
                           ("stable_topk", "stable_topk")):  # fmt: skip
             if isinstance(row[key], float):
-                scanned = t * (t + 1) // 2
-                nbytes = scanned * 4 + 8 * t + t * TOPK * 4
+                if key == "stable_topk":
+                    scanned = t * (t + 1) // 2
+                    nbytes = scanned * 4 + t * (8 + TOPK * 4)
+                else:
+                    # Mirror torch_topk_chunked, including its skipped initial block.
+                    scanned = written = 0
+                    for start in range(0, t, CHUNK):
+                        end = min(start + CHUNK, t)
+                        if end > TOPK:
+                            scanned += (end - start) * end
+                            written += (end - start) * TOPK
+                    if not written:
+                        continue
+                    nbytes = scanned * 4 + written * 12
                 pts.append(RooflinePoint(f"{name} prefill T={t}", scanned, nbytes, row[key] / 1e3))
     return pts
 
@@ -529,13 +552,15 @@ def write_summary(abl, perf, path, roof_lines=None):
         L += [
             "Decode uses preallocated buffers for both operators. torch.topk also writes "
             "values and int64 indices and does not guarantee stable ties. "
-            "Strict timings use the allocation-free hot path "
-            "(`out=`, `zero_starts=`, `check_ranges=False`) and precomputed ranges.",
+            "Strict decode uses the allocation-free hot path "
+            "(`out=`, `zero_starts=`, `check_ranges=False`) and precomputed ranges. "
+            "Prefill includes output allocation. torch.topk skips the first query chunk and "
+            "processes rectangular prefixes, while stable_topk uses per-row causal ranges.",
             "",
         ]
         if roof_lines:
             L += [
-                "Roofline (compulsory HBM traffic = visible scores + row ranges + indices out; "
+                "Roofline (scanned scores, strict row ranges, and implementation-specific outputs; "
                 "FLOP = 1 comparison per scanned score; `dsa-topk-roofline.png`):",
                 "",
                 *roof_lines,
