@@ -23,6 +23,7 @@ strictly ``None`` on CPU/Gloo).
 from __future__ import annotations
 
 import hashlib
+import math
 import pickle
 import queue
 import socket
@@ -181,8 +182,54 @@ def count_raw_bit_mismatches(actual: torch.Tensor, expected: torch.Tensor) -> in
     return int((a_cpu.view(view_dtype) != e_cpu.view(view_dtype)).sum().item())
 
 
-def compute_accuracy_metrics(actual: torch.Tensor, reference: torch.Tensor) -> tuple[float, float]:
-    """Compute ``(max_abs_diff, max_rel_diff)`` in FP64 against an independent reference."""
+def _safe_max_diff(values: Sequence[float]) -> float:
+    """NaN-safe maximum over non-negative diff values (never swallows NaN/Inf as 0.0)."""
+    best = 0.0
+    for val in values:
+        f = float(val)
+        if math.isnan(f) or math.isinf(f):
+            return float("inf")
+        if f > best:
+            best = f
+    return best
+
+
+def count_unexpected_nonfinite(
+    actual: torch.Tensor,
+    reference: torch.Tensor,
+    *,
+    allow_matching_neginf: bool = False,
+) -> int:
+    """Count unexpected NaN/+Inf/-Inf entries in ``actual`` or ``reference``.
+
+    When ``allow_matching_neginf=True`` (for LSE tensors with masked rows), positions
+    where BOTH ``actual`` and ``reference`` are ``-inf`` are valid; any ``NaN`` (even
+    on both sides), any ``+inf``, or any mismatched ``-inf`` counts as unexpected.
+    """
+    a64 = actual.detach().to(device="cpu", dtype=torch.float64)
+    r64 = reference.detach().to(device="cpu", dtype=torch.float64)
+    if a64.shape != r64.shape:
+        raise TopologyValidationError(
+            f"finiteness comparison shape mismatch: {tuple(a64.shape)} vs {tuple(r64.shape)}"
+        )
+    if a64.numel() == 0:
+        return 0
+    nonfinite = (~torch.isfinite(a64)) | (~torch.isfinite(r64))
+    if allow_matching_neginf:
+        both_neginf = torch.isneginf(a64) & torch.isneginf(r64)
+        unexpected = nonfinite & (~both_neginf)
+    else:
+        unexpected = nonfinite
+    return int(unexpected.sum().item())
+
+
+def compute_accuracy_metrics(
+    actual: torch.Tensor,
+    reference: torch.Tensor,
+    *,
+    allow_matching_neginf: bool = False,
+) -> tuple[float, float]:
+    """Compute ``(max_abs_diff, max_rel_diff)`` in FP64 with fail-closed finiteness check."""
     a64 = actual.detach().to(device="cpu", dtype=torch.float64)
     r64 = reference.detach().to(device="cpu", dtype=torch.float64)
     if a64.shape != r64.shape:
@@ -191,12 +238,21 @@ def compute_accuracy_metrics(actual: torch.Tensor, reference: torch.Tensor) -> t
         )
     if a64.numel() == 0:
         return 0.0, 0.0
-    both_neginf = torch.isneginf(a64) & torch.isneginf(r64)
-    abs_diff = torch.where(both_neginf, torch.zeros_like(a64), (a64 - r64).abs())
+    if count_unexpected_nonfinite(a64, r64, allow_matching_neginf=allow_matching_neginf) > 0:
+        return float("inf"), float("inf")
+    if allow_matching_neginf:
+        both_neginf = torch.isneginf(a64) & torch.isneginf(r64)
+        abs_diff = torch.where(both_neginf, torch.zeros_like(a64), (a64 - r64).abs())
+        denom = torch.where(both_neginf, torch.ones_like(r64), r64.abs().clamp_min(1e-12))
+        rel_diff = torch.where(both_neginf, torch.zeros_like(a64), abs_diff / denom)
+    else:
+        abs_diff = (a64 - r64).abs()
+        denom = r64.abs().clamp_min(1e-12)
+        rel_diff = abs_diff / denom
     max_abs = float(abs_diff.max().item())
-    denom = torch.where(both_neginf, torch.ones_like(r64), r64.abs().clamp_min(1e-12))
-    rel_diff = torch.where(both_neginf, torch.zeros_like(a64), abs_diff / denom)
     max_rel = float(rel_diff.max().item())
+    if not math.isfinite(max_abs) or not math.isfinite(max_rel):
+        return float("inf"), float("inf")
     return max_abs, max_rel
 
 
@@ -670,10 +726,23 @@ def _run_moe_ep_case(
         expert_fn,
     )
     out_cpu = out_dev.detach().to("cpu")
-    bit_mismatches = count_raw_bit_mismatches(out_cpu, ref_out)
-    max_abs, max_rel = compute_accuracy_metrics(out_cpu, ref_out)
-    accuracy_ok = (bit_mismatches == 0) if topology.strict else (max_abs <= 1e-2)
+    nonfinite_count = count_unexpected_nonfinite(out_cpu, ref_out, allow_matching_neginf=False)
+    bit_mismatches = max(count_raw_bit_mismatches(out_cpu, ref_out), nonfinite_count)
+    max_abs, max_rel = compute_accuracy_metrics(out_cpu, ref_out, allow_matching_neginf=False)
+    accuracy_ok = (
+        nonfinite_count == 0
+        and math.isfinite(max_abs)
+        and ((bit_mismatches == 0) if topology.strict else (max_abs <= 1e-2))
+    )
     passed = accuracy_ok and expert_audit_ok
+    case_errors: list[str] = []
+    if nonfinite_count > 0:
+        case_errors.append(f"unexpected non-finite values in moe_output (count={nonfinite_count})")
+    if not expert_audit_ok:
+        case_errors.append(
+            f"expert audit failed: rows={expert_audit['executed_expert_rows']} "
+            f"vs expected={expected_exec_rows}"
+        )
 
     masked_slot_count = (
         int((~workload.valid_mask).sum().item()) if workload.valid_mask.numel() else 0
@@ -734,6 +803,8 @@ def _run_moe_ep_case(
             accuracy_passed=accuracy_ok,
             accuracy_atol=0.0 if topology.strict else 1e-2,
             accuracy_rtol=0.0 if topology.strict else 1e-2,
+            has_unexpected_nonfinite=(nonfinite_count > 0),
+            nonfinite_count=nonfinite_count,
         ),
         stage_timings_ms={
             "plan_ms": plan_ms,
@@ -743,14 +814,7 @@ def _run_moe_ep_case(
             "total_ms": total_ms,
         },
         memory=memory,
-        error=(
-            None
-            if expert_audit_ok
-            else (
-                f"expert audit failed: rows={expert_audit['executed_expert_rows']} "
-                f"vs expected={expected_exec_rows}"
-            )
-        ),
+        error="; ".join(case_errors) if case_errors else None,
     )
 
 
@@ -827,19 +891,34 @@ def _run_tp_collectives_case(
     ag_cpu = ag_out_dev.detach().to("cpu")
     rs_rt_cpu = rs_roundtrip_dev.detach().to("cpu")
 
-    ar_bits = count_raw_bit_mismatches(ar_cpu, ref_ar)
-    rs_bits = count_raw_bit_mismatches(rs_cpu, ref_rs)
-    ag_bits = count_raw_bit_mismatches(ag_cpu, ref_ag)
-    rs_rt_bits = count_raw_bit_mismatches(rs_rt_cpu, ref_ar)
+    ar_nf = count_unexpected_nonfinite(ar_cpu, ref_ar, allow_matching_neginf=False)
+    rs_nf = count_unexpected_nonfinite(rs_cpu, ref_rs, allow_matching_neginf=False)
+    ag_nf = count_unexpected_nonfinite(ag_cpu, ref_ag, allow_matching_neginf=False)
+    rs_rt_nf = count_unexpected_nonfinite(rs_rt_cpu, ref_ar, allow_matching_neginf=False)
+    nonfinite_count = ar_nf + rs_nf + ag_nf + rs_rt_nf
+
+    ar_bits = max(count_raw_bit_mismatches(ar_cpu, ref_ar), ar_nf)
+    rs_bits = max(count_raw_bit_mismatches(rs_cpu, ref_rs), rs_nf)
+    ag_bits = max(count_raw_bit_mismatches(ag_cpu, ref_ag), ag_nf)
+    rs_rt_bits = max(count_raw_bit_mismatches(rs_rt_cpu, ref_ar), rs_rt_nf)
     total_bits = ar_bits + rs_bits + ag_bits + rs_rt_bits
 
-    abs_ar, rel_ar = compute_accuracy_metrics(ar_cpu, ref_ar)
-    abs_rs, rel_rs = compute_accuracy_metrics(rs_cpu, ref_rs)
-    abs_ag, rel_ag = compute_accuracy_metrics(ag_cpu, ref_ag)
-    abs_rt, rel_rt = compute_accuracy_metrics(rs_rt_cpu, ref_ar)
-    max_abs = max(abs_ar, abs_rs, abs_ag, abs_rt)
-    max_rel = max(rel_ar, rel_rs, rel_ag, rel_rt)
-    passed = (total_bits == 0) if topology.strict else (max_abs <= 1e-2)
+    abs_ar, rel_ar = compute_accuracy_metrics(ar_cpu, ref_ar, allow_matching_neginf=False)
+    abs_rs, rel_rs = compute_accuracy_metrics(rs_cpu, ref_rs, allow_matching_neginf=False)
+    abs_ag, rel_ag = compute_accuracy_metrics(ag_cpu, ref_ag, allow_matching_neginf=False)
+    abs_rt, rel_rt = compute_accuracy_metrics(rs_rt_cpu, ref_ar, allow_matching_neginf=False)
+    max_abs = _safe_max_diff((abs_ar, abs_rs, abs_ag, abs_rt))
+    max_rel = _safe_max_diff((rel_ar, rel_rs, rel_ag, rel_rt))
+    passed = (
+        nonfinite_count == 0
+        and math.isfinite(max_abs)
+        and ((total_bits == 0) if topology.strict else (max_abs <= 1e-2))
+    )
+    tp_error = (
+        f"unexpected non-finite values in tp_collectives (count={nonfinite_count})"
+        if nonfinite_count > 0
+        else None
+    )
 
     ar_digest = tensor_bit_digest("tp_all_reduce_out", ar_cpu)
     rs_digest = tensor_bit_digest("tp_reduce_scatter_out", rs_cpu)
@@ -886,6 +965,8 @@ def _run_tp_collectives_case(
             accuracy_passed=passed,
             accuracy_atol=0.0 if topology.strict else 1e-2,
             accuracy_rtol=0.0 if topology.strict else 1e-2,
+            has_unexpected_nonfinite=(nonfinite_count > 0),
+            nonfinite_count=nonfinite_count,
         ),
         stage_timings_ms={
             "all_reduce_ms": ar_ms,
@@ -900,6 +981,7 @@ def _run_tp_collectives_case(
             "tp:all_gather": ag_digest.sha256_raw_bytes,
             "tp:rs_roundtrip_all_gather": rs_rt_digest.sha256_raw_bytes,
         },
+        error=tp_error,
     )
 
 
@@ -1014,17 +1096,50 @@ def _run_cp_merge_case(
 
     # Axis 2 (Accuracy): local LSE exactness + merged out/LSE vs CPU FP64 reference.
     gathered_lse_cpu = gathered_lse.detach().to("cpu")
-    local_lse_diffs = [
-        compute_accuracy_metrics(gathered_lse_cpu[r], all_partials_cpu[r][2])
-        for r in range(topology.cp_size)
-    ]
+    gathered_out_cpu = gathered_out.detach().to("cpu")
     fp64_out, fp64_lse = independent_cpu_fp64_cp_merge(all_partials_cpu)
     merged_out_cpu = merged_out_dev.detach().to("cpu")
     merged_lse_cpu = merged_lse_dev.detach().to("cpu")
-    abs_out, rel_out = compute_accuracy_metrics(merged_out_cpu, fp64_out)
-    abs_lse, rel_lse = compute_accuracy_metrics(merged_lse_cpu, fp64_lse)
-    max_abs = max(abs_out, abs_lse, *(d[0] for d in local_lse_diffs))
-    max_rel = max(rel_out, rel_lse, *(d[1] for d in local_lse_diffs))
+
+    cp_nonfinite_count = (
+        sum(
+            count_unexpected_nonfinite(
+                gathered_out_cpu[r], all_partials_cpu[r][1], allow_matching_neginf=False
+            )
+            + count_unexpected_nonfinite(
+                gathered_lse_cpu[r], all_partials_cpu[r][2], allow_matching_neginf=True
+            )
+            for r in range(topology.cp_size)
+        )
+        + count_unexpected_nonfinite(merged_out_cpu, fp64_out, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(merged_lse_cpu, fp64_lse, allow_matching_neginf=True)
+    )
+    total_bits = max(total_bits, cp_nonfinite_count)
+
+    local_lse_diffs = [
+        compute_accuracy_metrics(
+            gathered_lse_cpu[r], all_partials_cpu[r][2], allow_matching_neginf=True
+        )
+        for r in range(topology.cp_size)
+    ]
+    local_out_diffs = [
+        compute_accuracy_metrics(
+            gathered_out_cpu[r], all_partials_cpu[r][1], allow_matching_neginf=False
+        )
+        for r in range(topology.cp_size)
+    ]
+    abs_out, rel_out = compute_accuracy_metrics(
+        merged_out_cpu, fp64_out, allow_matching_neginf=False
+    )
+    abs_lse, rel_lse = compute_accuracy_metrics(
+        merged_lse_cpu, fp64_lse, allow_matching_neginf=True
+    )
+    max_abs = _safe_max_diff(
+        [abs_out, abs_lse, *(d[0] for d in local_lse_diffs), *(d[0] for d in local_out_diffs)]
+    )
+    max_rel = _safe_max_diff(
+        [rel_out, rel_lse, *(d[1] for d in local_lse_diffs), *(d[1] for d in local_out_diffs)]
+    )
 
     out_close = bool(
         torch.allclose(
@@ -1043,8 +1158,19 @@ def _run_cp_merge_case(
         torch.allclose(safe_lse_a, safe_lse_r, atol=cp_tol.lse_atol, rtol=cp_tol.lse_rtol)
     )
     local_lse_exact = transport_lse_bits == 0
-    accuracy_passed = out_close and lse_close and local_lse_exact
+    accuracy_passed = (
+        cp_nonfinite_count == 0
+        and math.isfinite(max_abs)
+        and out_close
+        and lse_close
+        and local_lse_exact
+    )
     passed = accuracy_passed and (total_bits == 0 if topology.strict else True)
+    cp_error = (
+        f"unexpected non-finite values in cp_attention_merge (count={cp_nonfinite_count})"
+        if cp_nonfinite_count > 0
+        else None
+    )
 
     out_digest = tensor_bit_digest("cp_merged_out", merged_out_cpu)
     lse_digest = tensor_bit_digest("cp_merged_lse", merged_lse_cpu)
@@ -1096,6 +1222,8 @@ def _run_cp_merge_case(
             accuracy_passed=accuracy_passed,
             accuracy_atol=cp_tol.out_atol,
             accuracy_rtol=cp_tol.out_rtol,
+            has_unexpected_nonfinite=(cp_nonfinite_count > 0),
+            nonfinite_count=cp_nonfinite_count,
         ),
         stage_timings_ms={
             "gather_out_ms": gather_out_ms,
@@ -1110,6 +1238,7 @@ def _run_cp_merge_case(
             "cp:merged_lse": lse_digest.sha256_raw_bytes,
             "cp:gathered_local_lse": local_lse_gathered_digest.sha256_raw_bytes,
         },
+        error=cp_error,
     )
 
 
@@ -1362,7 +1491,24 @@ def _run_combined_tp_cp_ep_case(
         for r in range(topology.cp_size)
     )
     rs_vs_ar_bits = count_raw_bit_mismatches(tp_ag_cpu, tp_ar_cpu)
-    bit_mismatches = (
+    fp64_cp_out, fp64_cp_lse = independent_cpu_fp64_cp_merge(local_partials_cpu)
+    comb_nonfinite_count = (
+        sum(
+            count_unexpected_nonfinite(
+                gathered_local_lse_cpu[r], local_partials_cpu[r][2], allow_matching_neginf=True
+            )
+            for r in range(topology.cp_size)
+        )
+        + count_unexpected_nonfinite(cp_out_cpu, ref_local_cp_out, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(cp_lse_cpu, ref_local_cp_lse, allow_matching_neginf=True)
+        + count_unexpected_nonfinite(cp_out_cpu, fp64_cp_out, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(cp_lse_cpu, fp64_cp_lse, allow_matching_neginf=True)
+        + count_unexpected_nonfinite(ep_out_cpu, ref_local_ep_out, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(tp_ar_cpu, ref_tp_ar, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(tp_rs_cpu, ref_tp_rs, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(tp_ag_cpu, ref_tp_ag, allow_matching_neginf=False)
+    )
+    bit_mismatches = max(
         local_lse_bits
         + count_raw_bit_mismatches(cp_out_cpu, ref_local_cp_out)
         + count_raw_bit_mismatches(cp_lse_cpu, ref_local_cp_lse)
@@ -1370,37 +1516,45 @@ def _run_combined_tp_cp_ep_case(
         + count_raw_bit_mismatches(tp_ar_cpu, ref_tp_ar)
         + count_raw_bit_mismatches(tp_rs_cpu, ref_tp_rs)
         + count_raw_bit_mismatches(tp_ag_cpu, ref_tp_ag)
-        + rs_vs_ar_bits
+        + rs_vs_ar_bits,
+        comb_nonfinite_count,
     )
 
     # Accuracy metrics explicitly include BOTH local LSE and combined LSE!
     local_lse_diffs = [
-        compute_accuracy_metrics(gathered_local_lse_cpu[r], local_partials_cpu[r][2])
+        compute_accuracy_metrics(
+            gathered_local_lse_cpu[r], local_partials_cpu[r][2], allow_matching_neginf=True
+        )
         for r in range(topology.cp_size)
     ]
-    fp64_cp_out, fp64_cp_lse = independent_cpu_fp64_cp_merge(local_partials_cpu)
     diffs = [
         *local_lse_diffs,
-        compute_accuracy_metrics(cp_out_cpu, ref_local_cp_out),
-        compute_accuracy_metrics(cp_lse_cpu, ref_local_cp_lse),
-        compute_accuracy_metrics(cp_out_cpu, fp64_cp_out),
-        compute_accuracy_metrics(cp_lse_cpu, fp64_cp_lse),
-        compute_accuracy_metrics(ep_out_cpu, ref_local_ep_out),
-        compute_accuracy_metrics(tp_ar_cpu, ref_tp_ar),
-        compute_accuracy_metrics(tp_rs_cpu, ref_tp_rs),
-        compute_accuracy_metrics(tp_ag_cpu, ref_tp_ag),
+        compute_accuracy_metrics(cp_out_cpu, ref_local_cp_out, allow_matching_neginf=False),
+        compute_accuracy_metrics(cp_lse_cpu, ref_local_cp_lse, allow_matching_neginf=True),
+        compute_accuracy_metrics(cp_out_cpu, fp64_cp_out, allow_matching_neginf=False),
+        compute_accuracy_metrics(cp_lse_cpu, fp64_cp_lse, allow_matching_neginf=True),
+        compute_accuracy_metrics(ep_out_cpu, ref_local_ep_out, allow_matching_neginf=False),
+        compute_accuracy_metrics(tp_ar_cpu, ref_tp_ar, allow_matching_neginf=False),
+        compute_accuracy_metrics(tp_rs_cpu, ref_tp_rs, allow_matching_neginf=False),
+        compute_accuracy_metrics(tp_ag_cpu, ref_tp_ag, allow_matching_neginf=False),
     ]
-    max_abs = max(d[0] for d in diffs)
-    max_rel = max(d[1] for d in diffs)
+    max_abs = _safe_max_diff([d[0] for d in diffs])
+    max_rel = _safe_max_diff([d[1] for d in diffs])
 
-    cp_lse_ref_abs, _ = compute_accuracy_metrics(cp_lse_cpu, ref_local_cp_lse)
-    cp_out_ref_abs, _ = compute_accuracy_metrics(cp_out_cpu, ref_local_cp_out)
-    non_cp_max_abs = max(
-        compute_accuracy_metrics(ep_out_cpu, ref_local_ep_out)[0],
-        compute_accuracy_metrics(tp_ar_cpu, ref_tp_ar)[0],
-        compute_accuracy_metrics(tp_rs_cpu, ref_tp_rs)[0],
-        compute_accuracy_metrics(tp_ag_cpu, ref_tp_ag)[0],
-        *(d[0] for d in local_lse_diffs),
+    cp_lse_ref_abs, _ = compute_accuracy_metrics(
+        cp_lse_cpu, ref_local_cp_lse, allow_matching_neginf=True
+    )
+    cp_out_ref_abs, _ = compute_accuracy_metrics(
+        cp_out_cpu, ref_local_cp_out, allow_matching_neginf=False
+    )
+    non_cp_max_abs = _safe_max_diff(
+        [
+            compute_accuracy_metrics(ep_out_cpu, ref_local_ep_out, allow_matching_neginf=False)[0],
+            compute_accuracy_metrics(tp_ar_cpu, ref_tp_ar, allow_matching_neginf=False)[0],
+            compute_accuracy_metrics(tp_rs_cpu, ref_tp_rs, allow_matching_neginf=False)[0],
+            compute_accuracy_metrics(tp_ag_cpu, ref_tp_ag, allow_matching_neginf=False)[0],
+            *(d[0] for d in local_lse_diffs),
+        ]
     )
     both_neginf_lse = torch.isneginf(cp_lse_cpu.to(torch.float64)) & torch.isneginf(fp64_cp_lse)
     safe_lse_a = torch.where(
@@ -1408,7 +1562,9 @@ def _run_combined_tp_cp_ep_case(
     )
     safe_lse_r = torch.where(both_neginf_lse, torch.zeros_like(fp64_cp_lse), fp64_cp_lse)
     cp_accuracy_ok = (
-        bool(
+        comb_nonfinite_count == 0
+        and math.isfinite(max_abs)
+        and bool(
             torch.allclose(
                 cp_out_cpu.to(torch.float64),
                 fp64_cp_out,
@@ -1422,9 +1578,20 @@ def _run_combined_tp_cp_ep_case(
         and cp_lse_ref_abs <= cp_tol.lse_atol
         and cp_out_ref_abs <= cp_tol.out_atol
     )
-    non_strict_ok = cp_accuracy_ok and non_cp_max_abs <= 1e-2
+    non_strict_ok = cp_accuracy_ok and math.isfinite(non_cp_max_abs) and non_cp_max_abs <= 1e-2
     accuracy_ok = (bit_mismatches == 0 and cp_accuracy_ok) if topology.strict else non_strict_ok
     passed = accuracy_ok and expert_audit_ok
+    comb_errors: list[str] = []
+    if comb_nonfinite_count > 0:
+        comb_errors.append(
+            f"unexpected non-finite values in combined_tp_cp_ep_pipeline "
+            f"(count={comb_nonfinite_count})"
+        )
+    if not expert_audit_ok:
+        comb_errors.append(
+            f"expert audit failed: rows={expert_audit['executed_expert_rows']} "
+            f"vs expected={expected_exec_rows}"
+        )
 
     cp_out_digest = tensor_bit_digest("combined_cp_out", cp_out_cpu)
     cp_lse_digest = tensor_bit_digest("combined_cp_lse", cp_lse_cpu)
@@ -1508,8 +1675,10 @@ def _run_combined_tp_cp_ep_case(
             max_rel_diff=max_rel,
             bit_mismatches=bit_mismatches,
             accuracy_passed=accuracy_ok,
-            accuracy_atol=cp_tol.out_atol if not topology.strict else 0.0,
-            accuracy_rtol=cp_tol.out_rtol if not topology.strict else 0.0,
+            accuracy_atol=cp_tol.out_atol,
+            accuracy_rtol=cp_tol.out_rtol,
+            has_unexpected_nonfinite=(comb_nonfinite_count > 0),
+            nonfinite_count=comb_nonfinite_count,
         ),
         stage_timings_ms={
             "cp_lse_gather_ms": cp_lse_gather_ms,
@@ -1526,14 +1695,7 @@ def _run_combined_tp_cp_ep_case(
             "tp:combined_all_reduce": tp_ar_digest.sha256_raw_bytes,
             "tp:combined_all_gather": tp_ag_digest.sha256_raw_bytes,
         },
-        error=(
-            None
-            if expert_audit_ok
-            else (
-                f"expert audit failed: rows={expert_audit['executed_expert_rows']} "
-                f"vs expected={expected_exec_rows}"
-            )
-        ),
+        error="; ".join(comb_errors) if comb_errors else None,
     )
 
 
@@ -2131,6 +2293,7 @@ __all__ = [
     "build_moe_workload_case",
     "compute_accuracy_metrics",
     "count_raw_bit_mismatches",
+    "count_unexpected_nonfinite",
     "independent_cpu_fp64_cp_merge",
     "independent_fixed_tree_reduce",
     "independent_moe_forward_reference",

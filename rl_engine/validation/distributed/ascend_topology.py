@@ -35,6 +35,7 @@ from rl_engine.contracts.collectives import (
     SUPPORTED_NESTED_WORLD_SIZES,
     CollectiveOrder,
     normalize_dtype_name,
+    resolve_cp_merge_accuracy_tolerance,
 )
 
 REPORT_SCHEMA_VERSION = "ascend_topology_validation.v1"
@@ -81,6 +82,92 @@ _HIDDEN_DIM_TENSOR_NAMES: frozenset[str] = frozenset(
     }
 )
 _NON_WIRE_DTYPE_TENSOR_SUBSTRINGS: tuple[str, ...] = ("topk_ids", "valid_mask", "lse")
+
+REQUIRED_CASE_TENSOR_DIGESTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "moe_balanced": (
+        ("hidden_states", "topk_ids", "topk_weights", "valid_mask"),
+        ("moe_output",),
+    ),
+    "moe_severe_skew": (
+        ("hidden_states", "topk_ids", "topk_weights", "valid_mask"),
+        ("moe_output",),
+    ),
+    "moe_empty_expert": (
+        ("hidden_states", "topk_ids", "topk_weights", "valid_mask"),
+        ("moe_output",),
+    ),
+    "moe_empty_rank": (
+        ("hidden_states", "topk_ids", "topk_weights", "valid_mask"),
+        ("moe_output",),
+    ),
+    "moe_all_empty": (
+        ("hidden_states", "topk_ids", "topk_weights", "valid_mask"),
+        ("moe_output",),
+    ),
+    "tp_collectives": (
+        ("tp_local_input",),
+        (
+            "tp_all_reduce_out",
+            "tp_reduce_scatter_out",
+            "tp_all_gather_out",
+            "tp_rs_roundtrip_out",
+        ),
+    ),
+    "cp_attention_merge": (
+        ("cp_local_out", "cp_local_lse"),
+        ("cp_merged_out", "cp_merged_lse", "cp_gathered_local_lse"),
+    ),
+    "combined_tp_cp_ep_pipeline": (
+        (
+            "combined_cp_local_out",
+            "combined_cp_local_lse",
+            "combined_topk_ids",
+            "combined_topk_weights",
+            "combined_valid_mask",
+        ),
+        (
+            "combined_cp_out",
+            "combined_cp_lse",
+            "combined_cp_gathered_local_lse",
+            "combined_ep_out",
+            "combined_tp_all_reduce",
+            "combined_tp_reduce_scatter",
+            "combined_tp_all_gather",
+        ),
+    ),
+}
+
+REQUIRED_CASE_COLLECTIVE_DIGEST_BINDINGS: dict[str, tuple[tuple[str, str], ...]] = {
+    "tp_collectives": (
+        ("tp:all_reduce", "tp_all_reduce_out"),
+        ("tp:all_gather", "tp_all_gather_out"),
+        ("tp:rs_roundtrip_all_gather", "tp_rs_roundtrip_out"),
+    ),
+    "cp_attention_merge": (
+        ("cp:merged_out", "cp_merged_out"),
+        ("cp:merged_lse", "cp_merged_lse"),
+        ("cp:gathered_local_lse", "cp_gathered_local_lse"),
+    ),
+    "combined_tp_cp_ep_pipeline": (
+        ("cp:combined_cp_out", "combined_cp_out"),
+        ("cp:combined_cp_lse", "combined_cp_lse"),
+        ("cp:combined_local_lse", "combined_cp_gathered_local_lse"),
+        ("tp:combined_all_reduce", "combined_tp_all_reduce"),
+        ("tp:combined_all_gather", "combined_tp_all_gather"),
+    ),
+}
+
+
+def _safe_max_diff(values: Sequence[float]) -> float:
+    """NaN-safe maximum over non-negative diff metrics (never swallows NaN/Inf as 0.0)."""
+    best = 0.0
+    for val in values:
+        f = float(val)
+        if math.isnan(f) or math.isinf(f):
+            return float("inf")
+        if f > best:
+            best = f
+    return best
 
 
 class TopologyValidationError(ValueError):
@@ -841,6 +928,8 @@ class AccuracyMetricsRecord:
     accuracy_passed: bool
     accuracy_atol: float | None = None
     accuracy_rtol: float | None = None
+    has_unexpected_nonfinite: bool = False
+    nonfinite_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -851,6 +940,8 @@ class AccuracyMetricsRecord:
             "accuracy_passed": self.accuracy_passed,
             "accuracy_atol": self.accuracy_atol,
             "accuracy_rtol": self.accuracy_rtol,
+            "has_unexpected_nonfinite": self.has_unexpected_nonfinite,
+            "nonfinite_count": self.nonfinite_count,
         }
 
 
@@ -1028,6 +1119,54 @@ class ConfigurationValidationReport:
     extension_stages: tuple[ExtensionStageRecord, ...]
     workspace_accounting_scope: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.status is ValidationStatus.PASSED:
+            recomputed_bits = sum(
+                int(c.accuracy.bit_mismatches)
+                for r in self.rank_records
+                for c in r.cases
+            )
+            recomputed_abs = _safe_max_diff(
+                [float(c.accuracy.max_abs_diff) for r in self.rank_records for c in r.cases]
+            )
+            recomputed_rel = _safe_max_diff(
+                [float(c.accuracy.max_rel_diff) for r in self.rank_records for c in r.cases]
+            )
+            recomputed_fb = sum(
+                1
+                for r in self.rank_records
+                for c in r.cases
+                if c.provenance.fallback_detected
+            )
+            if recomputed_bits != self.total_bit_mismatches:
+                raise TopologyValidationError(
+                    f"summary total_bit_mismatches ({self.total_bit_mismatches}) != "
+                    f"recomputed per-rank sum ({recomputed_bits})"
+                )
+            if not math.isfinite(recomputed_abs) or not math.isfinite(self.max_abs_diff):
+                raise TopologyValidationError(
+                    "passed configuration cannot have non-finite max_abs_diff"
+                )
+            if abs(recomputed_abs - float(self.max_abs_diff)) > 1e-12:
+                raise TopologyValidationError(
+                    f"summary max_abs_diff ({self.max_abs_diff}) != "
+                    f"recomputed per-rank max ({recomputed_abs})"
+                )
+            if not math.isfinite(recomputed_rel) or not math.isfinite(self.max_rel_diff):
+                raise TopologyValidationError(
+                    "passed configuration cannot have non-finite max_rel_diff"
+                )
+            if abs(recomputed_rel - float(self.max_rel_diff)) > 1e-12:
+                raise TopologyValidationError(
+                    f"summary max_rel_diff ({self.max_rel_diff}) != "
+                    f"recomputed per-rank max ({recomputed_rel})"
+                )
+            if recomputed_fb != self.unexpected_fallback_count:
+                raise TopologyValidationError(
+                    f"summary unexpected_fallback_count ({self.unexpected_fallback_count}) != "
+                    f"recomputed per-rank count ({recomputed_fb})"
+                )
+
     @property
     def passed(self) -> bool:
         return self.status is ValidationStatus.PASSED
@@ -1168,8 +1307,8 @@ def _validate_tensor_digests(
     case: RankCaseRecord,
     topology: AscendTopologySpec,
     errors: list[str],
-) -> None:
-    """Verify non-empty, valid SHA-256 digests matching expected dtype and hidden_dim."""
+) -> tuple[dict[str, TensorDigestRecord], dict[str, TensorDigestRecord]]:
+    """Verify exact required non-empty SHA-256 digests matching dtype and hidden_dim."""
     expected_torch_dtype = _CANONICAL_TORCH_DTYPE_NAMES[topology.dtype]
 
     if not case.input_tensors:
@@ -1177,13 +1316,26 @@ def _validate_tensor_digests(
     if not case.output_tensors:
         errors.append(f"rank {rank} case {case.case_name!r} has empty output_tensors digests")
 
-    for direction, tensors in (("input", case.input_tensors), ("output", case.output_tensors)):
+    in_by_name: dict[str, TensorDigestRecord] = {}
+    out_by_name: dict[str, TensorDigestRecord] = {}
+
+    for direction, tensors, target_map in (
+        ("input", case.input_tensors, in_by_name),
+        ("output", case.output_tensors, out_by_name),
+    ):
         for td in tensors:
             if not isinstance(td.name, str) or not td.name.strip():
                 errors.append(
                     f"rank {rank} case {case.case_name!r} has unnamed {direction} tensor digest"
                 )
                 continue
+            if td.name in target_map:
+                errors.append(
+                    f"rank {rank} case {case.case_name!r} has duplicate {direction} "
+                    f"tensor digest {td.name!r}"
+                )
+            else:
+                target_map[td.name] = td
             if not isinstance(td.sha256_raw_bytes, str) or not _SHA256_HEX_RE.match(
                 td.sha256_raw_bytes
             ):
@@ -1211,6 +1363,104 @@ def _validate_tensor_digests(
                         f"trailing dim={td.shape[-1] if td.shape else None} != "
                         f"topology.hidden_dim={topology.hidden_dim}"
                     )
+
+    req_spec = REQUIRED_CASE_TENSOR_DIGESTS.get(case.case_name)
+    if req_spec is not None:
+        req_in, req_out = req_spec
+        missing_in = [name for name in req_in if name not in in_by_name]
+        missing_out = [name for name in req_out if name not in out_by_name]
+        if missing_in:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} missing required input tensor digests: "
+                f"{missing_in}"
+            )
+        if missing_out:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} missing required output tensor digests: "
+                f"{missing_out}"
+            )
+
+    return in_by_name, out_by_name
+
+
+def _validate_case_accuracy_and_bounds(
+    rank: int,
+    case: RankCaseRecord,
+    topology: AscendTopologySpec,
+    effective_strict: bool,
+    errors: list[str],
+) -> None:
+    """Independently verify finiteness, bounds, and bit-vs-diff consistency (anti-tamper)."""
+    acc = case.accuracy
+    abs_val = float(acc.max_abs_diff)
+    rel_val = float(acc.max_rel_diff)
+
+    if acc.has_unexpected_nonfinite or acc.nonfinite_count > 0:
+        errors.append(
+            f"rank {rank} case {case.case_name!r} reported unexpected non-finite values "
+            f"(nonfinite_count={acc.nonfinite_count})"
+        )
+    if not math.isfinite(abs_val) or abs_val < 0.0:
+        errors.append(
+            f"rank {rank} case {case.case_name!r} has non-finite or negative "
+            f"max_abs_diff={acc.max_abs_diff!r}"
+        )
+    if not math.isfinite(rel_val) or rel_val < 0.0:
+        errors.append(
+            f"rank {rank} case {case.case_name!r} has non-finite or negative "
+            f"max_rel_diff={acc.max_rel_diff!r}"
+        )
+    if int(acc.bit_mismatches) < 0:
+        errors.append(
+            f"rank {rank} case {case.case_name!r} has negative "
+            f"bit_mismatches={acc.bit_mismatches!r}"
+        )
+
+    if not math.isfinite(abs_val) or not math.isfinite(rel_val):
+        return
+
+    # Impossible numeric combination: positive abs diff with exact zero rel diff.
+    if abs_val > 0.0 and rel_val == 0.0:
+        errors.append(
+            f"rank {rank} case {case.case_name!r} has inconsistent metrics: "
+            f"max_abs_diff={abs_val} > 0 while max_rel_diff=0.0"
+        )
+
+    if case.category in ("moe_ep", "tp_collective"):
+        # Same-dtype bitwise oracle: zero bit mismatches mathematically implies zero diff.
+        if int(acc.bit_mismatches) == 0 and (abs_val > 0.0 or rel_val > 0.0):
+            errors.append(
+                f"rank {rank} case {case.case_name!r} claims bit_mismatches=0 yet "
+                f"max_abs_diff={abs_val}, max_rel_diff={rel_val}"
+            )
+        if effective_strict and (abs_val > 0.0 or rel_val > 0.0):
+            errors.append(
+                f"rank {rank} case {case.case_name!r} exceeds strict zero-diff bound: "
+                f"max_abs_diff={abs_val}, max_rel_diff={rel_val}"
+            )
+        bound = 0.0 if effective_strict else (
+            float(acc.accuracy_atol) if acc.accuracy_atol is not None else 1e-2
+        )
+        if abs_val > bound:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} max_abs_diff={abs_val} exceeds "
+                f"accuracy bound {bound}"
+            )
+    elif case.category in ("cp_merge", "combined_tp_cp_ep"):
+        cp_tol = resolve_cp_merge_accuracy_tolerance(topology.dtype)
+        max_atol = max(float(cp_tol.out_atol), float(cp_tol.lse_atol))
+        max_rtol = max(float(cp_tol.out_rtol), float(cp_tol.lse_rtol))
+        if abs_val > max_atol and rel_val > max_rtol:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} exceeds CP merge contract tolerances: "
+                f"max_abs_diff={abs_val} > atol={max_atol} and "
+                f"max_rel_diff={rel_val} > rtol={max_rtol}"
+            )
+        if abs_val > max(max_atol * 100.0, 1.0):
+            errors.append(
+                f"rank {rank} case {case.case_name!r} max_abs_diff={abs_val} exceeds "
+                f"contract sanity ceiling for dtype={topology.dtype!r}"
+            )
 
 
 def _validate_case_provenance(
@@ -1419,8 +1669,11 @@ def aggregate_rank_records(
             )
 
         for case in rec.cases:
-            _validate_tensor_digests(rec.global_rank, case, topology, errors)
+            _, out_by_name = _validate_tensor_digests(rec.global_rank, case, topology, errors)
             _validate_case_provenance(rec.global_rank, case, topology, errors)
+            _validate_case_accuracy_and_bounds(
+                rec.global_rank, case, topology, effective_strict, errors
+            )
 
             # Memory truthfulness checks.
             npu_scopes.add(case.memory.npu_peak_memory_scope)
@@ -1458,8 +1711,8 @@ def aggregate_rank_records(
                 collective_workspaces.append(int(case.memory.collective_max_workspace_bytes))
 
             total_bit_mismatches += int(case.accuracy.bit_mismatches)
-            max_abs_diff = max(max_abs_diff, float(case.accuracy.max_abs_diff))
-            max_rel_diff = max(max_rel_diff, float(case.accuracy.max_rel_diff))
+            max_abs_diff = _safe_max_diff((max_abs_diff, float(case.accuracy.max_abs_diff)))
+            max_rel_diff = _safe_max_diff((max_rel_diff, float(case.accuracy.max_rel_diff)))
 
             if case.provenance.fallback_detected:
                 unexpected_fallbacks += 1
@@ -1493,8 +1746,41 @@ def aggregate_rank_records(
                 active_case_names_all_ranks[case.case_name] = prev and (
                     case.status == ValidationStatus.PASSED.value
                     and case.accuracy.accuracy_passed
+                    and not case.accuracy.has_unexpected_nonfinite
                     and (not effective_strict or case.accuracy.bit_mismatches == 0)
                 )
+
+            # Verify required collective_digest_checks keys & bind them to output_tensors.
+            required_bindings = REQUIRED_CASE_COLLECTIVE_DIGEST_BINDINGS.get(case.case_name, ())
+            for check_key, bound_output_name in required_bindings:
+                if check_key not in case.collective_digest_checks:
+                    errors.append(
+                        f"rank {rec.global_rank} case {case.case_name!r} missing required "
+                        f"collective_digest_checks key {check_key!r}"
+                    )
+                    continue
+                check_digest = case.collective_digest_checks[check_key]
+                bound_td = out_by_name.get(bound_output_name)
+                if bound_td is not None and check_digest != bound_td.sha256_raw_bytes:
+                    errors.append(
+                        f"rank {rec.global_rank} case {case.case_name!r} output tensor "
+                        f"{bound_output_name!r} digest ({bound_td.sha256_raw_bytes}) disagrees "
+                        f"with collective_digest_checks[{check_key!r}] ({check_digest})"
+                    )
+                if bound_td is not None and _SHA256_HEX_RE.match(bound_td.sha256_raw_bytes):
+                    grp = (
+                        rec.membership.tp_group_ranks
+                        if check_key.startswith("tp:")
+                        else rec.membership.cp_group_ranks
+                        if check_key.startswith("cp:")
+                        else rec.membership.ep_group_ranks
+                        if check_key.startswith("ep:")
+                        else tuple(range(topology.world_size))
+                    )
+                    out_bucket_key = (case.case_name, f"output:{bound_output_name}", grp)
+                    digest_buckets.setdefault(out_bucket_key, {})[rec.global_rank] = (
+                        bound_td.sha256_raw_bytes
+                    )
 
             # Collect subgroup collective output digests for cross-rank verification.
             for check_key, digest in case.collective_digest_checks.items():
@@ -1867,6 +2153,8 @@ __all__ = [
     "RankGroupMembership",
     "RankValidationRecord",
     "REPORT_SCHEMA_VERSION",
+    "REQUIRED_CASE_COLLECTIVE_DIGEST_BINDINGS",
+    "REQUIRED_CASE_TENSOR_DIGESTS",
     "REQUIRED_WORKLOAD_CASES",
     "SUPPORTED_BACKENDS",
     "SUPPORTED_DTYPES",

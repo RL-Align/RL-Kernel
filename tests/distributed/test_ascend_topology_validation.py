@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import sys
 import time
@@ -39,6 +40,8 @@ from rl_engine.validation.distributed import (
     build_moe_workload_case,
     build_process_group_mesh,
     build_progression_matrix,
+    compute_accuracy_metrics,
+    count_unexpected_nonfinite,
     default_deferred_extension_stages,
     format_summary_table,
     load_preset_topologies,
@@ -136,6 +139,13 @@ def _make_synthetic_case(
                 _sha(f"{case_name}:ids:{rank}"),
             ),
             TensorDigestRecord(
+                "topk_weights",
+                (resolved_tokens, topology.top_k),
+                torch_dtype_str,
+                resolved_tokens * topology.top_k,
+                _sha(f"{case_name}:weights:{rank}"),
+            ),
+            TensorDigestRecord(
                 "valid_mask",
                 (resolved_tokens, topology.top_k),
                 "bool",
@@ -187,6 +197,8 @@ def _make_synthetic_case(
                 _sha(f"tp:in:{rank}"),
             ),
         )
+        ag_sha = _sha("tp:ag:shared")
+        rs_rt_sha = _sha("tp:rs_rt:shared")
         out_tensors = (
             TensorDigestRecord(
                 "tp_all_reduce_out",
@@ -202,8 +214,26 @@ def _make_synthetic_case(
                 8 * eff_hidden,
                 _sha(f"tp:rs:{rank}"),
             ),
+            TensorDigestRecord(
+                "tp_all_gather_out",
+                (8 * topology.tp_size, eff_hidden),
+                torch_dtype_str,
+                8 * topology.tp_size * eff_hidden,
+                ag_sha,
+            ),
+            TensorDigestRecord(
+                "tp_rs_roundtrip_out",
+                (8 * topology.tp_size, eff_hidden),
+                torch_dtype_str,
+                8 * topology.tp_size * eff_hidden,
+                rs_rt_sha,
+            ),
         )
-        digest_checks = {"tp:all_reduce": ar_sha}
+        digest_checks = {
+            "tp:all_reduce": ar_sha,
+            "tp:all_gather": ag_sha,
+            "tp:rs_roundtrip_all_gather": rs_rt_sha,
+        }
         details = {
             "actual_backend": topology.backend,
             "actual_dtype": eff_dtype,
@@ -257,10 +287,18 @@ def _make_synthetic_case(
                 1 * 4 * 8,
                 _sha("cp:lse:shared"),
             ),
+            TensorDigestRecord(
+                "cp_gathered_local_lse",
+                (topology.cp_size, 1, 4, 8),
+                "float32",
+                topology.cp_size * 1 * 4 * 8,
+                _sha("cp:local_lse:shared"),
+            ),
         )
         digest_checks = {
             "cp:merged_out": _sha("cp:out:shared"),
             "cp:merged_lse": _sha("cp:lse:shared"),
+            "cp:gathered_local_lse": _sha("cp:local_lse:shared"),
         }
         details = {
             "actual_backend": topology.backend,
@@ -299,7 +337,29 @@ def _make_synthetic_case(
                 4,
                 _sha(f"comb:lse_in:{rank}"),
             ),
+            TensorDigestRecord(
+                "combined_topk_ids",
+                (4, topology.top_k),
+                "int64",
+                4 * topology.top_k,
+                _sha(f"comb:ids:{rank}"),
+            ),
+            TensorDigestRecord(
+                "combined_topk_weights",
+                (4, topology.top_k),
+                torch_dtype_str,
+                4 * topology.top_k,
+                _sha(f"comb:w:{rank}"),
+            ),
+            TensorDigestRecord(
+                "combined_valid_mask",
+                (4, topology.top_k),
+                "bool",
+                4 * topology.top_k,
+                _sha(f"comb:m:{rank}"),
+            ),
         )
+        comb_ag_sha = _sha("comb:ag:shared")
         out_tensors = (
             TensorDigestRecord(
                 "combined_cp_out",
@@ -316,6 +376,20 @@ def _make_synthetic_case(
                 _sha("comb:cp_lse:shared"),
             ),
             TensorDigestRecord(
+                "combined_cp_gathered_local_lse",
+                (topology.cp_size, 1, 1, 4),
+                "float32",
+                topology.cp_size * 4,
+                _sha("comb:cp_local_lse:shared"),
+            ),
+            TensorDigestRecord(
+                "combined_ep_out",
+                (4, eff_hidden),
+                torch_dtype_str,
+                4 * eff_hidden,
+                _sha(f"comb:ep:{rank}"),
+            ),
+            TensorDigestRecord(
                 "combined_tp_all_reduce",
                 (4, eff_hidden),
                 torch_dtype_str,
@@ -329,11 +403,20 @@ def _make_synthetic_case(
                 (4 // topology.tp_size) * eff_hidden,
                 _sha(f"comb:rs:{rank}"),
             ),
+            TensorDigestRecord(
+                "combined_tp_all_gather",
+                (4, eff_hidden),
+                torch_dtype_str,
+                4 * eff_hidden,
+                comb_ag_sha,
+            ),
         )
         digest_checks = {
             "cp:combined_cp_out": _sha("comb:cp_out:shared"),
             "cp:combined_cp_lse": _sha("comb:cp_lse:shared"),
+            "cp:combined_local_lse": _sha("comb:cp_local_lse:shared"),
             "tp:combined_all_reduce": ar_sha,
+            "tp:combined_all_gather": comb_ag_sha,
         }
         details = {
             "actual_backend": topology.backend,
@@ -1617,3 +1700,246 @@ def test_cli_end_to_end_explicit_and_matrix_json_reports(tmp_path: Path) -> None
         )
     )
     assert "Non-Generalization Notice" in summary_text
+
+
+# ---------------------------------------------------------------------------
+# 6. Second-Review Regression Tests (Non-Finite NaN/Inf & Report Tampering)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_finiteness_checks_preserve_masked_neginf_and_reject_nan_or_mismatch() -> None:
+    """P1 #1 unit test: matching masked -inf LSE passes; NaN, +inf, mismatched -inf fail."""
+    # Legitimate masked -inf LSE row (both actual and reference == -inf) passes.
+    lse_a = torch.tensor([float("-inf"), 1.25, -0.5], dtype=torch.float32)
+    lse_r = torch.tensor([float("-inf"), 1.25, -0.5], dtype=torch.float32)
+    assert count_unexpected_nonfinite(lse_a, lse_r, allow_matching_neginf=True) == 0
+    assert compute_accuracy_metrics(lse_a, lse_r, allow_matching_neginf=True) == (0.0, 0.0)
+
+    # Non-LSE tensor with -inf must fail closed even when both sides are -inf.
+    assert count_unexpected_nonfinite(lse_a, lse_r, allow_matching_neginf=False) == 1
+    assert compute_accuracy_metrics(lse_a, lse_r, allow_matching_neginf=False) == (
+        float("inf"),
+        float("inf"),
+    )
+
+    # Mismatched -inf vs finite in LSE fails closed.
+    lse_bad_mask = torch.tensor([0.0, 1.25, -0.5], dtype=torch.float32)
+    assert count_unexpected_nonfinite(lse_bad_mask, lse_r, allow_matching_neginf=True) == 1
+    assert compute_accuracy_metrics(lse_bad_mask, lse_r, allow_matching_neginf=True) == (
+        float("inf"),
+        float("inf"),
+    )
+
+    # NaN in actual (or even on both sides) fails closed for both LSE and non-LSE.
+    nan_t = torch.tensor([float("nan"), 1.25, -0.5], dtype=torch.float32)
+    assert count_unexpected_nonfinite(nan_t, lse_r, allow_matching_neginf=True) == 1
+    assert count_unexpected_nonfinite(nan_t, nan_t, allow_matching_neginf=True) == 1
+    assert compute_accuracy_metrics(nan_t, lse_r, allow_matching_neginf=True) == (
+        float("inf"),
+        float("inf"),
+    )
+
+    # +inf fails closed for LSE too.
+    posinf_t = torch.tensor([float("inf"), 1.25, -0.5], dtype=torch.float32)
+    assert count_unexpected_nonfinite(posinf_t, lse_r, allow_matching_neginf=True) == 1
+    assert compute_accuracy_metrics(posinf_t, lse_r, allow_matching_neginf=True) == (
+        float("inf"),
+        float("inf"),
+    )
+
+
+@pytest.mark.ws2
+def test_tp2_reduce_scatter_nan_injection_fails_under_no_strict(tmp_path: Path) -> None:
+    """P1 #1 regression: NaN in TP2 non-combined reduce_scatter fails even under --no-strict."""
+    report_json = tmp_path / "tp2_rs_nan_nonstrict.json"
+    patch_dir = tmp_path / "nan_patch_pkg"
+    patch_dir.mkdir()
+    (patch_dir / "sitecustomize.py").write_text(
+        """
+from rl_engine.distributed.transports.hccl import AscendDeterministicCollective
+
+_orig_rs = AscendDeterministicCollective.reduce_scatter
+
+def _nan_rs(self, input, *, spec=None, **kwargs):
+    out = _orig_rs(self, input, spec=spec, **kwargs)
+    if spec is not None and spec.site == "validation.task28.tp_sum":
+        out = out.clone()
+        out.reshape(-1)[0] = float("nan")
+    return out
+
+AscendDeterministicCollective.reduce_scatter = _nan_rs
+""",
+        encoding="utf-8",
+    )
+
+    env = dict(**__import__("os").environ)
+    env["PYTHONPATH"] = f"{patch_dir}:{REPO_ROOT}"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_SCRIPT),
+            "--backend",
+            "gloo",
+            "--world-size",
+            "2",
+            "--tp",
+            "2",
+            "--cp",
+            "1",
+            "--ep",
+            "1",
+            "--no-strict",
+            "--output-json",
+            str(report_json),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 1, (
+        f"expected non-zero exit on NaN under --no-strict!\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+    data = json.loads(report_json.read_text(encoding="utf-8"))
+    assert data["strict"] is False
+    assert data["summary"]["overall_passed"] is False
+    assert data["summary"]["validated_count"] == 0
+    assert data["summary"]["failed_count"] == 1
+
+    failed_cfg = data["failed_configurations"][0]
+    assert failed_cfg["total_bit_mismatches"] > 0
+    assert math.isinf(failed_cfg["max_abs_diff"])
+    for rank_rec in failed_cfg["rank_records"]:
+        tp_case = next(c for c in rank_rec["cases"] if c["case_name"] == "tp_collectives")
+        assert tp_case["status"] == "failed"
+        assert tp_case["accuracy"]["accuracy_passed"] is False
+        assert tp_case["accuracy"]["has_unexpected_nonfinite"] is True
+        assert tp_case["accuracy"]["nonfinite_count"] >= 1
+        assert tp_case["accuracy"]["bit_mismatches"] >= 1
+        assert math.isinf(tp_case["accuracy"]["max_abs_diff"])
+        assert "non-finite" in (tp_case["error"] or "")
+
+
+@pytest.mark.unit
+def test_report_evidence_completeness_and_tampering_rejection() -> None:
+    """P2 #2 regression: reproduce all four report-tampering counterexamples."""
+    topo = AscendTopologySpec(
+        num_nodes=1,
+        devices_per_node=4,
+        world_size=4,
+        tp_size=2,
+        cp_size=1,
+        ep_size=2,
+        backend="gloo",
+        transport_mode="all_to_all",
+        dtype="bf16",
+        execution_scope=ExecutionScope.SINGLE_NODE_SIMULATED,
+    )
+
+    # Baseline valid report passes.
+    base_recs = _make_synthetic_rank_records(topo)
+    base_rep = aggregate_rank_records(topo, base_recs)
+    assert base_rep.passed, f"baseline failed: {base_rep.aggregation_errors}"
+
+    # (a) Replace ONLY rank 0's combined_tp_all_reduce output SHA with "a" * 64 -> FAILS.
+    recs_a = list(_make_synthetic_rank_records(topo))
+    r0_cases_a: list[RankCaseRecord] = []
+    for c in recs_a[0].cases:
+        if c.case_name == "combined_tp_cp_ep_pipeline":
+            new_outs = tuple(
+                replace(td, sha256_raw_bytes="a" * 64)
+                if td.name == "combined_tp_all_reduce"
+                else td
+                for td in c.output_tensors
+            )
+            c = replace(c, output_tensors=new_outs)
+        r0_cases_a.append(c)
+    recs_a[0] = replace(recs_a[0], cases=tuple(r0_cases_a))
+    rep_a = aggregate_rank_records(topo, recs_a)
+    assert not rep_a.passed
+    assert any("disagrees with collective_digest_checks" in err for err in rep_a.aggregation_errors)
+    assert any(
+        "cross-rank bit digest divergence" in err and "combined_tp_all_reduce" in err
+        for err in rep_a.aggregation_errors
+    )
+
+    # (b) Delete collective_digest_checks -> FAILS.
+    recs_b = [
+        replace(
+            rec,
+            cases=tuple(replace(c, collective_digest_checks={}) for c in rec.cases),
+        )
+        for rec in _make_synthetic_rank_records(topo)
+    ]
+    rep_b = aggregate_rank_records(topo, recs_b)
+    assert not rep_b.passed
+    assert any(
+        "missing required collective_digest_checks key" in err
+        for err in rep_b.aggregation_errors
+    )
+
+    # (c) Truncate each workload case's inputs/outputs to keep ONLY the first digest -> FAILS.
+    recs_c = [
+        replace(
+            rec,
+            cases=tuple(
+                replace(
+                    c,
+                    input_tensors=c.input_tensors[:1],
+                    output_tensors=c.output_tensors[:1],
+                )
+                for c in rec.cases
+            ),
+        )
+        for rec in _make_synthetic_rank_records(topo)
+    ]
+    rep_c = aggregate_rank_records(topo, recs_c)
+    assert not rep_c.passed
+    assert any("missing required input tensor digests" in err for err in rep_c.aggregation_errors)
+    assert any("missing required output tensor digests" in err for err in rep_c.aggregation_errors)
+
+    # (d1) Modify moe_balanced's max_abs_diff to 999 (even keeping accuracy_passed=True) -> FAILS.
+    recs_d = list(_make_synthetic_rank_records(topo))
+    r0_cases_d = tuple(
+        replace(c, accuracy=replace(c.accuracy, max_abs_diff=999.0))
+        if c.case_name == "moe_balanced"
+        else c
+        for c in recs_d[0].cases
+    )
+    recs_d[0] = replace(recs_d[0], cases=r0_cases_d)
+    rep_d = aggregate_rank_records(topo, recs_d)
+    assert not rep_d.passed
+    assert any("999.0" in err for err in rep_d.aggregation_errors)
+
+    # (d2) Even under non-strict with bit_mismatches=1 and matching rel_diff, max_abs=999 FAILS.
+    recs_d2 = list(_make_synthetic_rank_records(topo))
+    r0_cases_d2 = tuple(
+        replace(
+            c,
+            accuracy=replace(
+                c.accuracy,
+                max_abs_diff=999.0,
+                max_rel_diff=99.0,
+                bit_mismatches=1,
+                accuracy_passed=True,
+                accuracy_atol=1e-2,
+            ),
+        )
+        if c.case_name == "moe_balanced"
+        else c
+        for c in recs_d2[0].cases
+    )
+    recs_d2[0] = replace(recs_d2[0], cases=r0_cases_d2)
+    rep_d2 = aggregate_rank_records(replace(topo, strict=False), recs_d2, strict=False)
+    assert not rep_d2.passed
+    assert any("exceeds accuracy bound" in err for err in rep_d2.aggregation_errors)
+
+    # (d3) Tampering summary max_abs_diff vs detail records on a passed report fails __post_init__.
+    with pytest.raises(TopologyValidationError, match="summary max_abs_diff"):
+        replace(base_rep, max_abs_diff=999.0)

@@ -11,6 +11,7 @@ from rl_engine.validation.distributed.ascend_runner import (
     build_moe_workload_case,
     compute_accuracy_metrics,
     count_raw_bit_mismatches,
+    count_unexpected_nonfinite,
     independent_cpu_fp64_cp_merge,
     independent_fixed_tree_reduce,
     independent_moe_forward_reference,
@@ -24,6 +25,8 @@ from rl_engine.validation.distributed.ascend_runner import (
 )
 from rl_engine.validation.distributed.ascend_topology import (
     REPORT_SCHEMA_VERSION,
+    REQUIRED_CASE_COLLECTIVE_DIGEST_BINDINGS,
+    REQUIRED_CASE_TENSOR_DIGESTS,
     REQUIRED_WORKLOAD_CASES,
     SUPPORTED_BACKENDS,
     SUPPORTED_DTYPES,
@@ -69,6 +72,8 @@ __all__ = [
     "ProcessGroupMesh",
     "ProvenanceRecord",
     "REPORT_SCHEMA_VERSION",
+    "REQUIRED_CASE_COLLECTIVE_DIGEST_BINDINGS",
+    "REQUIRED_CASE_TENSOR_DIGESTS",
     "REQUIRED_WORKLOAD_CASES",
     "RankCaseRecord",
     "RankGroupMembership",
@@ -88,6 +93,7 @@ __all__ = [
     "build_progression_matrix",
     "compute_accuracy_metrics",
     "count_raw_bit_mismatches",
+    "count_unexpected_nonfinite",
     "default_deferred_extension_stages",
     "format_summary_table",
     "independent_cpu_fp64_cp_merge",
