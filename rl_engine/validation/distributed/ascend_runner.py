@@ -5,7 +5,8 @@
 
 Exercises Tasks 23-25 primitives across explicit 2D/3D process-group meshes:
 - Task 23 (:class:`AscendDeterministicCollective`): TP ``all_reduce``,
-  ``reduce_scatter``, ``all_gather``, and CP attention ``(out, lse)`` merge.
+  ``reduce_scatter``, ``all_gather``, and CP attention ``(out, lse)`` merge
+  (including both local and combined LSE verification).
 - Task 24 (:mod:`rl_engine.distributed.algorithms.expert_parallel`):
   ``EPTopology``, ``build_ep_dispatch_plan``, ``dispatch``,
   ``apply_local_experts``, and ``return_and_combine``.
@@ -13,21 +14,24 @@ Exercises Tasks 23-25 primitives across explicit 2D/3D process-group meshes:
   exchanges with 0-numel safety and buffer/sync stats.
 
 Every rank records its full execution provenance, raw-byte tensor digests,
-independent-reference accuracy & raw bit-mismatch counts, per-stage timings,
-and device-truthful memory metrics (NPU peak memory via
-``torch.npu.max_memory_allocated`` ONLY on NPU; strictly ``None`` on CPU/Gloo).
+independent-reference accuracy & raw bit-mismatch counts, device-synchronized
+per-stage timings, and device-truthful memory/workspace metrics with explicit
+scope tags (NPU peak memory via ``torch.npu.max_memory_allocated`` ONLY on NPU;
+strictly ``None`` on CPU/Gloo).
 """
 
 from __future__ import annotations
 
 import hashlib
-import os
+import pickle
 import queue
 import socket
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -87,6 +91,12 @@ MOE_WORKLOAD_CASES: tuple[str, ...] = (
     "moe_all_empty",
 )
 
+EXPERT_OPERATOR_ID = (
+    "rl_engine.validation.distributed.ascend_runner:deterministic_expert_mixed_affine_v1"
+)
+DEFAULT_WORKER_TIMEOUT_SECONDS = 120.0
+_COLLECTIVE_WORKSPACE_CAP_BYTES = 4096
+
 ExtensionHook = Callable[
     [AscendTopologySpec, ProcessGroupMesh, Sequence[RankValidationRecord]],
     ExtensionStageRecord,
@@ -104,12 +114,6 @@ _BIT_VIEW_DTYPES: dict[torch.dtype, torch.dtype] = {
 }
 
 
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _npu_device_count() -> int:
     try:
         import torch_npu  # noqa: F401
@@ -119,6 +123,27 @@ def _npu_device_count() -> int:
     except Exception:
         pass
     return 0
+
+
+def synchronize_device_for_timing(device: torch.device) -> str:
+    """Synchronize accelerator streams before/after stage timers; return sync method."""
+    if device.type == "npu":
+        torch.npu.synchronize(device)
+        return "torch.npu.synchronize"
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+        return "torch.cuda.synchronize"
+    return "cpu_synchronous"
+
+
+def _timed_call(device: torch.device, fn: Callable[[], Any]) -> tuple[Any, float, str]:
+    """Run ``fn`` bracketed by accelerator synchronization and return ``(res, ms, method)``."""
+    method = synchronize_device_for_timing(device)
+    t0 = time.perf_counter()
+    res = fn()
+    synchronize_device_for_timing(device)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return res, elapsed_ms, method
 
 
 def tensor_bit_digest(name: str, tensor: torch.Tensor) -> TensorDigestRecord:
@@ -166,7 +191,6 @@ def compute_accuracy_metrics(actual: torch.Tensor, reference: torch.Tensor) -> t
         )
     if a64.numel() == 0:
         return 0.0, 0.0
-    # Treat matching -inf/-inf (e.g. masked LSE rows) as exact zero diff.
     both_neginf = torch.isneginf(a64) & torch.isneginf(r64)
     abs_diff = torch.where(both_neginf, torch.zeros_like(a64), (a64 - r64).abs())
     max_abs = float(abs_diff.max().item())
@@ -174,6 +198,18 @@ def compute_accuracy_metrics(actual: torch.Tensor, reference: torch.Tensor) -> t
     rel_diff = torch.where(both_neginf, torch.zeros_like(a64), abs_diff / denom)
     max_rel = float(rel_diff.max().item())
     return max_abs, max_rel
+
+
+def _independent_contiguous_owner(expert_id: int, num_experts: int, ep_world_size: int) -> int:
+    """Independent contiguous expert-owner oracle (does not call EPTopology)."""
+    base, rem = divmod(num_experts, ep_world_size)
+    offset = 0
+    for r in range(ep_world_size):
+        count = base + (1 if r < rem else 0)
+        if offset <= expert_id < offset + count:
+            return r
+        offset += count
+    raise TopologyValidationError(f"expert_id {expert_id} out of range [0, {num_experts})")
 
 
 # ---------------------------------------------------------------------------
@@ -187,10 +223,12 @@ def make_deterministic_expert_fn(
     *,
     seed: int = 20260563,
 ) -> Callable[[int, torch.Tensor], torch.Tensor]:
-    """Batch-size-independent per-expert affine transform for deterministic EP parity."""
+    """Batch-size-independent per-expert mixed-sign affine transform for EP parity."""
     gen = torch.Generator().manual_seed(seed)
-    scales = torch.linspace(0.55, 1.45, num_experts, dtype=torch.float32).unsqueeze(-1)
-    bias = torch.randn(num_experts, hidden_dim, generator=gen, dtype=torch.float32) * 0.2
+    # Per-expert, per-channel mixed-sign scales and biases (strictly row-independent).
+    raw_scales = torch.randn(num_experts, hidden_dim, generator=gen, dtype=torch.float32) * 0.6
+    scales = torch.where(raw_scales >= 0, raw_scales + 0.35, raw_scales - 0.35)
+    bias = torch.randn(num_experts, hidden_dim, generator=gen, dtype=torch.float32) * 0.25
 
     def expert_fn(global_eid: int, x: torch.Tensor) -> torch.Tensor:
         s = scales[global_eid].to(device=x.device, dtype=torch.float32)
@@ -198,6 +236,37 @@ def make_deterministic_expert_fn(
         return (x.to(torch.float32) * s + b).to(dtype=x.dtype)
 
     return expert_fn
+
+
+def _make_audited_expert_fn(
+    base_expert_fn: Callable[[int, torch.Tensor], torch.Tensor],
+    *,
+    ep_rank: int,
+    ep_world_size: int,
+    num_experts: int,
+) -> tuple[Callable[[int, torch.Tensor], torch.Tensor], dict[str, Any]]:
+    """Wrap expert_fn with independent owner-rank and row-count audit tracking."""
+    audit: dict[str, Any] = {
+        "expert_operator_id": EXPERT_OPERATOR_ID,
+        "executed_expert_ids": [],
+        "executed_expert_rows": 0,
+        "owner_mismatch_errors": [],
+    }
+
+    def audited(global_eid: int, x: torch.Tensor) -> torch.Tensor:
+        expected_owner = _independent_contiguous_owner(global_eid, num_experts, ep_world_size)
+        if ep_rank != expected_owner:
+            msg = (
+                f"expert {global_eid} executed on ep_rank={ep_rank}, "
+                f"independent expected owner={expected_owner}"
+            )
+            audit["owner_mismatch_errors"].append(msg)
+            raise TopologyValidationError(msg)
+        audit["executed_expert_ids"].append(int(global_eid))
+        audit["executed_expert_rows"] += int(x.size(0))
+        return base_expert_fn(global_eid, x)
+
+    return audited, audit
 
 
 def independent_moe_forward_reference(
@@ -348,6 +417,23 @@ class MoEWorkloadCase:
     active_tokens: int
 
 
+def _make_mixed_router_weights(
+    num_tokens: int,
+    top_k: int,
+    dtype: torch.dtype,
+    gen: torch.Generator,
+) -> torch.Tensor:
+    """Generate non-uniform, asymmetric mixed-magnitude router weights."""
+    if num_tokens == 0:
+        return torch.empty((0, top_k), dtype=dtype)
+    # Mix sharp softmax-like skew with varied scales so slot order & weighting matter.
+    logits = torch.randn(num_tokens, top_k, generator=gen, dtype=torch.float32) * 1.4
+    probs = torch.softmax(logits, dim=-1)
+    # Apply deterministic per-token non-unit gain in [0.5, 1.75] for mixed magnitudes.
+    gains = 0.5 + 1.25 * torch.rand(num_tokens, 1, generator=gen, dtype=torch.float32)
+    return (probs * gains).to(dtype)
+
+
 def build_moe_workload_case(
     case_name: str,
     *,
@@ -375,8 +461,7 @@ def build_moe_workload_case(
         num_tokens = 6 + (ep_rank % 4) * 2
 
     hidden = torch.randn(num_tokens, hidden_dim, generator=gen, dtype=torch.float32).to(dtype)
-    weights = torch.rand(num_tokens, top_k, generator=gen, dtype=torch.float32) + 0.1
-    weights = (weights / weights.sum(dim=-1, keepdim=True)).to(dtype)
+    weights = _make_mixed_router_weights(num_tokens, top_k, dtype, gen)
     valid_mask = torch.ones((num_tokens, top_k), dtype=torch.bool)
 
     if num_tokens == 0:
@@ -384,9 +469,17 @@ def build_moe_workload_case(
     elif case_name == "moe_balanced":
         rows = [torch.randperm(num_experts, generator=gen)[:top_k] for _ in range(num_tokens)]
         topk_ids = torch.stack(rows, dim=0).to(torch.int64)
+        # Exercise explicit masked-slot exclusion with sentinel expert_id=-1 and
+        # extreme poison weight (99.0) so leaking a masked slot immediately fails parity.
         if num_tokens >= 2 and top_k >= 2:
             valid_mask[0, -1] = False
             topk_ids[0, -1] = -1
+            weights[0, -1] = torch.tensor(99.0, dtype=dtype)
+        if num_tokens >= 3:
+            # Fully-masked token row: all slots dropped -> must combine to exact zero.
+            valid_mask[-1, :] = False
+            topk_ids[-1, :] = -1
+            weights[-1, :] = torch.tensor(77.0, dtype=dtype)
     elif case_name == "moe_severe_skew":
         # Route every token on every rank to a single expert (expert 0 on EP rank 0).
         topk_ids = torch.zeros((num_tokens, top_k), dtype=torch.int64)
@@ -438,7 +531,18 @@ def _capture_memory_metrics(
     *,
     transport_peak_buffer_bytes: int | None = None,
     collective_max_workspace_bytes: int | None = None,
+    collective_configured_workspace_cap_bytes: int | None = None,
 ) -> MemoryMetricsRecord:
+    transport_scope = (
+        "cumulative_ep_transport_tracked_buffer_peak_bytes"
+        if transport_peak_buffer_bytes is not None
+        else None
+    )
+    collective_scope = (
+        "per_case_collective_gather_workspace_peak_bytes"
+        if collective_max_workspace_bytes is not None
+        else None
+    )
     if device.type == "npu":
         torch.npu.synchronize(device)
         peak_bytes = int(torch.npu.max_memory_allocated(device))
@@ -446,16 +550,24 @@ def _capture_memory_metrics(
             device_type="npu",
             npu_memory_available=True,
             npu_peak_memory_bytes=peak_bytes,
+            npu_peak_memory_scope="per_case_device_peak_allocated",
             transport_peak_buffer_bytes=transport_peak_buffer_bytes,
+            transport_buffer_scope=transport_scope,
             collective_max_workspace_bytes=collective_max_workspace_bytes,
+            collective_configured_workspace_cap_bytes=collective_configured_workspace_cap_bytes,
+            collective_workspace_scope=collective_scope,
         )
     # CPU / Gloo: NEVER misreport NPU peak memory on CPU.
     return MemoryMetricsRecord(
         device_type="cpu",
         npu_memory_available=False,
         npu_peak_memory_bytes=None,
+        npu_peak_memory_scope="unavailable_on_cpu_gloo",
         transport_peak_buffer_bytes=transport_peak_buffer_bytes,
+        transport_buffer_scope=transport_scope,
         collective_max_workspace_bytes=collective_max_workspace_bytes,
+        collective_configured_workspace_cap_bytes=collective_configured_workspace_cap_bytes,
+        collective_workspace_scope=collective_scope,
     )
 
 
@@ -484,8 +596,15 @@ def _run_moe_ep_case(
         dtype=wire_dtype,
         seed=20260563 + membership.dp_rank * 10000 + membership.tp_rank * 100 + membership.cp_rank,
     )
+    audited_expert_fn, expert_audit = _make_audited_expert_fn(
+        expert_fn,
+        ep_rank=membership.ep_rank,
+        ep_world_size=topology.ep_size,
+        num_experts=topology.num_experts,
+    )
 
     _reset_device_peak_memory(device)
+    sync_method = synchronize_device_for_timing(device)
     t_total_start = time.perf_counter()
 
     h_dev = workload.hidden_states.to(device=device)
@@ -493,38 +612,49 @@ def _run_moe_ep_case(
     w_dev = workload.topk_weights.to(device=device)
     m_dev = workload.valid_mask.to(device=device)
 
-    t0 = time.perf_counter()
-    plan = build_ep_dispatch_plan(
-        ep_topo,
-        ids_dev,
-        topk_weights=w_dev,
-        valid_mask=m_dev,
-        hidden_dim=topology.hidden_dim,
-        dtype=wire_dtype,
-        transport=ep_transport,
+    plan, plan_ms, _ = _timed_call(
+        device,
+        lambda: build_ep_dispatch_plan(
+            ep_topo,
+            ids_dev,
+            topk_weights=w_dev,
+            valid_mask=m_dev,
+            hidden_dim=topology.hidden_dim,
+            dtype=wire_dtype,
+            transport=ep_transport,
+        ),
     )
     plan.verify_invariants()
-    plan_ms = (time.perf_counter() - t0) * 1000.0
 
-    t1 = time.perf_counter()
-    disp = dispatch(plan, h_dev, transport=ep_transport)
-    dispatch_ms = (time.perf_counter() - t1) * 1000.0
-
-    t2 = time.perf_counter()
-    exp_out = apply_local_experts(disp, expert_fn)
-    expert_ms = (time.perf_counter() - t2) * 1000.0
-
-    t3 = time.perf_counter()
-    out_dev = return_and_combine(
-        plan,
-        exp_out,
-        ids_dev,
-        w_dev,
-        m_dev,
-        transport=ep_transport,
+    disp, dispatch_ms, _ = _timed_call(
+        device,
+        lambda: dispatch(plan, h_dev, transport=ep_transport),
     )
-    return_combine_ms = (time.perf_counter() - t3) * 1000.0
+
+    exp_out, expert_ms, _ = _timed_call(
+        device,
+        lambda: apply_local_experts(disp, audited_expert_fn),
+    )
+
+    out_dev, return_combine_ms, _ = _timed_call(
+        device,
+        lambda: return_and_combine(
+            plan,
+            exp_out,
+            ids_dev,
+            w_dev,
+            m_dev,
+            transport=ep_transport,
+        ),
+    )
+    synchronize_device_for_timing(device)
     total_ms = (time.perf_counter() - t_total_start) * 1000.0
+
+    expected_exec_rows = sum(plan.mappings.local_expert_counts)
+    expert_audit_ok = (
+        len(expert_audit["owner_mismatch_errors"]) == 0
+        and expert_audit["executed_expert_rows"] == expected_exec_rows
+    )
 
     st = ep_transport.stats()
     memory = _capture_memory_metrics(
@@ -542,8 +672,12 @@ def _run_moe_ep_case(
     out_cpu = out_dev.detach().to("cpu")
     bit_mismatches = count_raw_bit_mismatches(out_cpu, ref_out)
     max_abs, max_rel = compute_accuracy_metrics(out_cpu, ref_out)
-    passed = (bit_mismatches == 0) if topology.strict else (max_abs <= 1e-2)
+    accuracy_ok = (bit_mismatches == 0) if topology.strict else (max_abs <= 1e-2)
+    passed = accuracy_ok and expert_audit_ok
 
+    masked_slot_count = (
+        int((~workload.valid_mask).sum().item()) if workload.valid_mask.numel() else 0
+    )
     return RankCaseRecord(
         case_name=case_name,
         category="moe_ep",
@@ -554,12 +688,14 @@ def _run_moe_ep_case(
             tensor_bit_digest("hidden_states", workload.hidden_states),
             tensor_bit_digest("topk_ids", workload.topk_ids),
             tensor_bit_digest("topk_weights", workload.topk_weights),
+            tensor_bit_digest("valid_mask", workload.valid_mask),
         ),
         output_tensors=(tensor_bit_digest("moe_output", out_cpu),),
         provenance=ProvenanceRecord(
             operator_ids=(
                 "rl_engine.distributed.algorithms.expert_parallel:build_ep_dispatch_plan",
                 "rl_engine.distributed.algorithms.expert_parallel:dispatch",
+                EXPERT_OPERATOR_ID,
                 "rl_engine.distributed.algorithms.expert_parallel:return_and_combine",
             ),
             backend_id=ep_transport.backend_id,
@@ -571,11 +707,23 @@ def _run_moe_ep_case(
             ),
             fallback_detected=False,
             details={
+                "actual_backend": topology.backend,
+                "actual_dtype": topology.dtype,
+                "actual_hidden_dim": topology.hidden_dim,
+                "actual_transport_mode": topology.transport_mode,
+                "actual_num_experts": topology.num_experts,
+                "actual_top_k": topology.top_k,
                 "ep_world_size": topology.ep_size,
                 "ep_rank": membership.ep_rank,
                 "send_rank_counts": list(plan.mappings.send_rank_counts),
                 "recv_rank_counts": list(plan.mappings.recv_rank_counts),
                 "local_expert_counts": list(plan.mappings.local_expert_counts),
+                "masked_slot_count": masked_slot_count,
+                "expert_operator_id": EXPERT_OPERATOR_ID,
+                "executed_expert_ids": list(expert_audit["executed_expert_ids"]),
+                "executed_expert_rows": int(expert_audit["executed_expert_rows"]),
+                "timing_synchronized": True,
+                "timing_sync_method": sync_method,
             },
         ),
         accuracy=AccuracyMetricsRecord(
@@ -583,7 +731,7 @@ def _run_moe_ep_case(
             max_abs_diff=max_abs,
             max_rel_diff=max_rel,
             bit_mismatches=bit_mismatches,
-            accuracy_passed=passed,
+            accuracy_passed=accuracy_ok,
             accuracy_atol=0.0 if topology.strict else 1e-2,
             accuracy_rtol=0.0 if topology.strict else 1e-2,
         ),
@@ -595,6 +743,14 @@ def _run_moe_ep_case(
             "total_ms": total_ms,
         },
         memory=memory,
+        error=(
+            None
+            if expert_audit_ok
+            else (
+                f"expert audit failed: rows={expert_audit['executed_expert_rows']} "
+                f"vs expected={expected_exec_rows}"
+            )
+        ),
     )
 
 
@@ -611,7 +767,6 @@ def _run_tp_collectives_case(
     total_rows = rows_per_rank * topology.tp_size
     cols = topology.hidden_dim
 
-    # Deterministic inputs across the TP subgroup keyed by (dp, ep, cp).
     group_seed = 310000 + membership.dp_rank * 1000 + membership.ep_rank * 100 + membership.cp_rank
     gen = torch.Generator().manual_seed(group_seed)
     all_tp_inputs_cpu = torch.randn(
@@ -633,32 +788,32 @@ def _run_tp_collectives_case(
         message_bytes=local_in_cpu.numel() * local_in_cpu.element_size(),
     )
 
+    tp_coll.accounting.reset()
     _reset_device_peak_memory(device)
+    sync_method = synchronize_device_for_timing(device)
     t_start = time.perf_counter()
 
     local_in_dev = local_in_cpu.to(device=device)
     local_ag_dev = local_ag_in_cpu.to(device=device)
 
-    t0 = time.perf_counter()
-    ar_out_dev = tp_coll.all_reduce(local_in_dev, spec=tp_sum_spec)
-    ar_ms = (time.perf_counter() - t0) * 1000.0
-
-    t1 = time.perf_counter()
-    rs_out_dev = tp_coll.reduce_scatter(local_in_dev, spec=tp_sum_spec)
-    rs_ms = (time.perf_counter() - t1) * 1000.0
-
-    t2 = time.perf_counter()
-    ag_out_dev = tp_coll.all_gather(local_ag_dev)
-    ag_ms = (time.perf_counter() - t2) * 1000.0
+    ar_out_dev, ar_ms, _ = _timed_call(
+        device, lambda: tp_coll.all_reduce(local_in_dev, spec=tp_sum_spec)
+    )
+    rs_out_dev, rs_ms, _ = _timed_call(
+        device, lambda: tp_coll.reduce_scatter(local_in_dev, spec=tp_sum_spec)
+    )
+    ag_out_dev, ag_ms, _ = _timed_call(device, lambda: tp_coll.all_gather(local_ag_dev))
+    rs_roundtrip_dev, rs_rt_ms, _ = _timed_call(device, lambda: tp_coll.all_gather(rs_out_dev))
+    synchronize_device_for_timing(device)
     total_ms = (time.perf_counter() - t_start) * 1000.0
 
     acct = tp_coll.accounting.summary()
     memory = _capture_memory_metrics(
         device,
         collective_max_workspace_bytes=int(acct["max_gather_workspace_bytes"]),
+        collective_configured_workspace_cap_bytes=int(tp_coll.max_workspace_bytes),
     )
 
-    # Independent oracles
     ref_ar = independent_fixed_tree_reduce(all_tp_inputs_cpu, order=order)
     ref_rs = ref_ar[
         membership.tp_rank * rows_per_rank : (membership.tp_rank + 1) * rows_per_rank
@@ -670,22 +825,26 @@ def _run_tp_collectives_case(
     ar_cpu = ar_out_dev.detach().to("cpu")
     rs_cpu = rs_out_dev.detach().to("cpu")
     ag_cpu = ag_out_dev.detach().to("cpu")
+    rs_rt_cpu = rs_roundtrip_dev.detach().to("cpu")
 
     ar_bits = count_raw_bit_mismatches(ar_cpu, ref_ar)
     rs_bits = count_raw_bit_mismatches(rs_cpu, ref_rs)
     ag_bits = count_raw_bit_mismatches(ag_cpu, ref_ag)
-    total_bits = ar_bits + rs_bits + ag_bits
+    rs_rt_bits = count_raw_bit_mismatches(rs_rt_cpu, ref_ar)
+    total_bits = ar_bits + rs_bits + ag_bits + rs_rt_bits
 
     abs_ar, rel_ar = compute_accuracy_metrics(ar_cpu, ref_ar)
     abs_rs, rel_rs = compute_accuracy_metrics(rs_cpu, ref_rs)
     abs_ag, rel_ag = compute_accuracy_metrics(ag_cpu, ref_ag)
-    max_abs = max(abs_ar, abs_rs, abs_ag)
-    max_rel = max(rel_ar, rel_rs, rel_ag)
+    abs_rt, rel_rt = compute_accuracy_metrics(rs_rt_cpu, ref_ar)
+    max_abs = max(abs_ar, abs_rs, abs_ag, abs_rt)
+    max_rel = max(rel_ar, rel_rs, rel_ag, rel_rt)
     passed = (total_bits == 0) if topology.strict else (max_abs <= 1e-2)
 
     ar_digest = tensor_bit_digest("tp_all_reduce_out", ar_cpu)
     rs_digest = tensor_bit_digest("tp_reduce_scatter_out", rs_cpu)
     ag_digest = tensor_bit_digest("tp_all_gather_out", ag_cpu)
+    rs_rt_digest = tensor_bit_digest("tp_rs_roundtrip_out", rs_rt_cpu)
 
     return RankCaseRecord(
         case_name="tp_collectives",
@@ -694,7 +853,7 @@ def _run_tp_collectives_case(
         is_empty_edge_case=False,
         active_tokens=total_rows,
         input_tensors=(tensor_bit_digest("tp_local_input", local_in_cpu),),
-        output_tensors=(ar_digest, rs_digest, ag_digest),
+        output_tensors=(ar_digest, rs_digest, ag_digest, rs_rt_digest),
         provenance=ProvenanceRecord(
             operator_ids=(
                 "rl_engine.distributed.transports.hccl:AscendDeterministicCollective.all_reduce",
@@ -709,7 +868,15 @@ def _run_tp_collectives_case(
                 f"reduction_order:{order.value}",
             ),
             fallback_detected=bool(tp_prov.fallback),
-            details={"tp_provenance": tp_prov.to_dict()},
+            details={
+                "actual_backend": topology.backend,
+                "actual_dtype": topology.dtype,
+                "actual_hidden_dim": topology.hidden_dim,
+                "actual_reduction_order": order.value,
+                "tp_provenance": tp_prov.to_dict(),
+                "timing_synchronized": True,
+                "timing_sync_method": sync_method,
+            },
         ),
         accuracy=AccuracyMetricsRecord(
             reference_kind="independent_fixed_tree_oracle",
@@ -724,12 +891,14 @@ def _run_tp_collectives_case(
             "all_reduce_ms": ar_ms,
             "reduce_scatter_ms": rs_ms,
             "all_gather_ms": ag_ms,
+            "rs_roundtrip_ms": rs_rt_ms,
             "total_ms": total_ms,
         },
         memory=memory,
         collective_digest_checks={
             "tp:all_reduce": ar_digest.sha256_raw_bytes,
             "tp:all_gather": ag_digest.sha256_raw_bytes,
+            "tp:rs_roundtrip_all_gather": rs_rt_digest.sha256_raw_bytes,
         },
     )
 
@@ -754,6 +923,12 @@ def _run_cp_merge_case(
         wire_dtype=topology.dtype,
         strict=topology.strict,
     )
+    cp_lse_gather_spec = build_ascend_cp_gather_spec(
+        site="validation.task28.cp_local_lse_gather",
+        world_size=topology.cp_size,
+        wire_dtype="fp32",
+        strict=topology.strict,
+    )
     cp_tol = resolve_cp_merge_accuracy_tolerance(topology.dtype)
     cp_prov = cp_coll.provenance(cp_spec, message_bytes=1 * 4 * 8 * 16 * 2)
 
@@ -766,50 +941,60 @@ def _run_cp_merge_case(
         if r == 0:
             # Exercise masked (-inf LSE) sanitization on query row 0.
             r_lse[:, :, 0] = float("-inf")
-        # Assign reversed global block index to verify canonical ordering.
         blk_idx = topology.cp_size - 1 - r
         all_partials_cpu.append((blk_idx, r_out, r_lse))
 
     local_blk, local_out_cpu, local_lse_cpu = all_partials_cpu[membership.cp_rank]
 
+    cp_coll.accounting.reset()
     _reset_device_peak_memory(device)
+    sync_method = synchronize_device_for_timing(device)
     t_start = time.perf_counter()
 
     local_out_dev = local_out_cpu.to(device=device)
     local_lse_dev = local_lse_cpu.to(device=device)
 
-    t0 = time.perf_counter()
-    gathered_out = cp_coll.all_gather(local_out_dev.unsqueeze(0), spec=cp_gather_spec)
-    gather_ms = (time.perf_counter() - t0) * 1000.0
-
-    t1 = time.perf_counter()
-    merged_out_dev, merged_lse_dev = cp_coll.merge_cp_attention_partials(
-        local_out_dev,
-        local_lse_dev,
-        global_block_index=local_blk,
-        spec=cp_spec,
+    gathered_out, gather_out_ms, _ = _timed_call(
+        device, lambda: cp_coll.all_gather(local_out_dev.unsqueeze(0), spec=cp_gather_spec)
     )
-    merge_ms = (time.perf_counter() - t1) * 1000.0
-
-    t2 = time.perf_counter()
-    repeat_out_dev, repeat_lse_dev = cp_coll.merge_cp_attention_partials(
-        local_out_dev,
-        local_lse_dev,
-        global_block_index=local_blk,
-        spec=cp_spec,
+    gathered_lse, gather_lse_ms, _ = _timed_call(
+        device, lambda: cp_coll.all_gather(local_lse_dev.unsqueeze(0), spec=cp_lse_gather_spec)
     )
-    repeat_ms = (time.perf_counter() - t2) * 1000.0
+    (merged_out_dev, merged_lse_dev), merge_ms, _ = _timed_call(
+        device,
+        lambda: cp_coll.merge_cp_attention_partials(
+            local_out_dev,
+            local_lse_dev,
+            global_block_index=local_blk,
+            spec=cp_spec,
+        ),
+    )
+    (repeat_out_dev, repeat_lse_dev), repeat_ms, _ = _timed_call(
+        device,
+        lambda: cp_coll.merge_cp_attention_partials(
+            local_out_dev,
+            local_lse_dev,
+            global_block_index=local_blk,
+            spec=cp_spec,
+        ),
+    )
+    synchronize_device_for_timing(device)
     total_ms = (time.perf_counter() - t_start) * 1000.0
 
     acct = cp_coll.accounting.summary()
     memory = _capture_memory_metrics(
         device,
         collective_max_workspace_bytes=int(acct["max_gather_workspace_bytes"]),
+        collective_configured_workspace_cap_bytes=int(cp_coll.max_workspace_bytes),
     )
 
-    # Axis 1 (Invariance, bitwise): transport gather + same-device oracle + repeat call.
-    transport_bits = sum(
+    # Axis 1 (Invariance, bitwise): local out + local LSE gather, same-device merge, repeat call.
+    transport_out_bits = sum(
         count_raw_bit_mismatches(gathered_out[r], all_partials_cpu[r][1])
+        for r in range(topology.cp_size)
+    )
+    transport_lse_bits = sum(
+        count_raw_bit_mismatches(gathered_lse[r], all_partials_cpu[r][2])
         for r in range(topology.cp_size)
     )
     all_partials_dev = [
@@ -825,14 +1010,22 @@ def _run_cp_merge_case(
     repeat_bits = count_raw_bit_mismatches(
         merged_out_dev, repeat_out_dev
     ) + count_raw_bit_mismatches(merged_lse_dev, repeat_lse_dev)
-    total_bits = transport_bits + same_dev_bits + repeat_bits
+    total_bits = transport_out_bits + transport_lse_bits + same_dev_bits + repeat_bits
 
-    # Axis 2 (Accuracy): independent CPU FP64 reference vs contract tolerances.
+    # Axis 2 (Accuracy): local LSE exactness + merged out/LSE vs CPU FP64 reference.
+    gathered_lse_cpu = gathered_lse.detach().to("cpu")
+    local_lse_diffs = [
+        compute_accuracy_metrics(gathered_lse_cpu[r], all_partials_cpu[r][2])
+        for r in range(topology.cp_size)
+    ]
     fp64_out, fp64_lse = independent_cpu_fp64_cp_merge(all_partials_cpu)
     merged_out_cpu = merged_out_dev.detach().to("cpu")
     merged_lse_cpu = merged_lse_dev.detach().to("cpu")
     abs_out, rel_out = compute_accuracy_metrics(merged_out_cpu, fp64_out)
     abs_lse, rel_lse = compute_accuracy_metrics(merged_lse_cpu, fp64_lse)
+    max_abs = max(abs_out, abs_lse, *(d[0] for d in local_lse_diffs))
+    max_rel = max(rel_out, rel_lse, *(d[1] for d in local_lse_diffs))
+
     out_close = bool(
         torch.allclose(
             merged_out_cpu.to(torch.float64),
@@ -849,11 +1042,13 @@ def _run_cp_merge_case(
     lse_close = bool(
         torch.allclose(safe_lse_a, safe_lse_r, atol=cp_tol.lse_atol, rtol=cp_tol.lse_rtol)
     )
-    accuracy_passed = out_close and lse_close
+    local_lse_exact = transport_lse_bits == 0
+    accuracy_passed = out_close and lse_close and local_lse_exact
     passed = accuracy_passed and (total_bits == 0 if topology.strict else True)
 
     out_digest = tensor_bit_digest("cp_merged_out", merged_out_cpu)
     lse_digest = tensor_bit_digest("cp_merged_lse", merged_lse_cpu)
+    local_lse_gathered_digest = tensor_bit_digest("cp_gathered_local_lse", gathered_lse_cpu)
 
     return RankCaseRecord(
         case_name="cp_attention_merge",
@@ -865,9 +1060,11 @@ def _run_cp_merge_case(
             tensor_bit_digest("cp_local_out", local_out_cpu),
             tensor_bit_digest("cp_local_lse", local_lse_cpu),
         ),
-        output_tensors=(out_digest, lse_digest),
+        output_tensors=(out_digest, lse_digest, local_lse_gathered_digest),
         provenance=ProvenanceRecord(
             operator_ids=(
+                "rl_engine.distributed.transports.hccl:"
+                "AscendDeterministicCollective.all_gather",
                 "rl_engine.distributed.transports.hccl:"
                 "AscendDeterministicCollective.merge_cp_attention_partials",
             ),
@@ -877,21 +1074,32 @@ def _run_cp_merge_case(
             contract_ids=(
                 f"cp_merge_spec:{cp_spec.fingerprint()}",
                 f"cp_gather_spec:{cp_gather_spec.fingerprint()}",
+                f"cp_local_lse_gather_spec:{cp_lse_gather_spec.fingerprint()}",
             ),
             fallback_detected=bool(cp_prov.fallback),
-            details={"cp_provenance": cp_prov.to_dict(), "cp_tolerance": cp_tol.to_dict()},
+            details={
+                "actual_backend": topology.backend,
+                "actual_dtype": topology.dtype,
+                "actual_hidden_dim": topology.hidden_dim,
+                "cp_provenance": cp_prov.to_dict(),
+                "cp_tolerance": cp_tol.to_dict(),
+                "local_lse_transport_bit_mismatches": transport_lse_bits,
+                "timing_synchronized": True,
+                "timing_sync_method": sync_method,
+            },
         ),
         accuracy=AccuracyMetricsRecord(
-            reference_kind="independent_same_device_cp_merge+cpu_fp64_accuracy",
-            max_abs_diff=max(abs_out, abs_lse),
-            max_rel_diff=max(rel_out, rel_lse),
+            reference_kind="independent_same_device_cp_merge+local_lse+cpu_fp64_accuracy",
+            max_abs_diff=max_abs,
+            max_rel_diff=max_rel,
             bit_mismatches=total_bits,
             accuracy_passed=accuracy_passed,
             accuracy_atol=cp_tol.out_atol,
             accuracy_rtol=cp_tol.out_rtol,
         ),
         stage_timings_ms={
-            "gather_ms": gather_ms,
+            "gather_out_ms": gather_out_ms,
+            "gather_lse_ms": gather_lse_ms,
             "merge_ms": merge_ms,
             "repeat_ms": repeat_ms,
             "total_ms": total_ms,
@@ -900,6 +1108,7 @@ def _run_cp_merge_case(
         collective_digest_checks={
             "cp:merged_out": out_digest.sha256_raw_bytes,
             "cp:merged_lse": lse_digest.sha256_raw_bytes,
+            "cp:gathered_local_lse": local_lse_gathered_digest.sha256_raw_bytes,
         },
     )
 
@@ -916,7 +1125,7 @@ def _build_combined_stage_inputs(
     torch.Tensor,
     torch.Tensor,
 ]:
-    """Deterministically build CP partials and MoE routing for ``target_rank``."""
+    """Deterministically build CP partials, mixed weights, and masked MoE routing."""
     topo = mesh.topology
     mem = mesh.rank_membership(target_rank)
     cp_seed = 550000 + mem.dp_rank * 10000 + mem.ep_rank * 100 + mem.tp_rank
@@ -927,18 +1136,24 @@ def _build_combined_stage_inputs(
             1, 1, num_tokens, topo.hidden_dim, generator=g, dtype=torch.float32
         ).to(wire_dtype)
         part_lse = torch.randn(1, 1, num_tokens, generator=g, dtype=torch.float32)
+        if cp_i == 0 and num_tokens >= 2:
+            # Exercise masked (-inf LSE) sanitization in the combined pipeline too.
+            part_lse[:, :, 0] = float("-inf")
         partials.append((topo.cp_size - 1 - cp_i, part_out, part_lse))
 
-    # Routing for this rank's tokens after CP attention merge.
     route_gen = torch.Generator().manual_seed(660000 + target_rank * 73)
     rows = [
         torch.randperm(topo.num_experts, generator=route_gen)[: topo.top_k]
         for _ in range(num_tokens)
     ]
     topk_ids = torch.stack(rows, dim=0).to(torch.int64)
-    weights = torch.rand(num_tokens, topo.top_k, generator=route_gen, dtype=torch.float32) + 0.1
-    weights = (weights / weights.sum(dim=-1, keepdim=True)).to(wire_dtype)
+    weights = _make_mixed_router_weights(num_tokens, topo.top_k, wire_dtype, route_gen)
     valid_mask = torch.ones((num_tokens, topo.top_k), dtype=torch.bool)
+    if num_tokens >= 2 and topo.top_k >= 2:
+        # Masked slot with sentinel -1 and poison weight 88.0.
+        valid_mask[0, -1] = False
+        topk_ids[0, -1] = -1
+        weights[0, -1] = torch.tensor(88.0, dtype=wire_dtype)
     return partials, topk_ids, weights, valid_mask
 
 
@@ -957,6 +1172,7 @@ def _run_combined_tp_cp_ep_case(
     wire_dtype = dtype_name_to_torch(topology.dtype)
     order = CollectiveOrder(topology.reduction_order)
     num_tokens = max(4, topology.tp_size * 2)
+    cp_tol = resolve_cp_merge_accuracy_tolerance(topology.dtype)
 
     local_partials_cpu, topk_ids_cpu, weights_cpu, mask_cpu = _build_combined_stage_inputs(
         mesh=mesh,
@@ -970,6 +1186,12 @@ def _run_combined_tp_cp_ep_case(
         site="validation.task28.combined.cp_merge",
         cp_world_size=topology.cp_size,
         wire_dtype=topology.dtype,
+        strict=topology.strict,
+    )
+    cp_lse_gather_spec = build_ascend_cp_gather_spec(
+        site="validation.task28.combined.cp_local_lse_gather",
+        world_size=topology.cp_size,
+        wire_dtype="fp32",
         strict=topology.strict,
     )
     tp_spec = build_ascend_tp_sum_spec(
@@ -994,57 +1216,93 @@ def _run_combined_tp_cp_ep_case(
         ep_world_size=topology.ep_size,
         ep_rank=membership.ep_rank,
     )
+    audited_expert_fn, expert_audit = _make_audited_expert_fn(
+        expert_fn,
+        ep_rank=membership.ep_rank,
+        ep_world_size=topology.ep_size,
+        num_experts=topology.num_experts,
+    )
 
+    tp_coll.accounting.reset()
+    cp_coll.accounting.reset()
     _reset_device_peak_memory(device)
+    sync_method = synchronize_device_for_timing(device)
     t_start = time.perf_counter()
 
-    # Stage 1: CP attention merge on cp_group
-    t0 = time.perf_counter()
-    cp_out_dev, cp_lse_dev = cp_coll.merge_cp_attention_partials(
-        local_cp_out_cpu.to(device=device),
-        local_cp_lse_cpu.to(device=device),
-        global_block_index=local_blk,
-        spec=cp_spec,
+    # Stage 1: CP local LSE gather + CP attention merge on cp_group
+    local_cp_out_dev = local_cp_out_cpu.to(device=device)
+    local_cp_lse_dev = local_cp_lse_cpu.to(device=device)
+    gathered_local_lse_dev, cp_lse_gather_ms, _ = _timed_call(
+        device,
+        lambda: cp_coll.all_gather(local_cp_lse_dev.unsqueeze(0), spec=cp_lse_gather_spec),
     )
-    cp_ms = (time.perf_counter() - t0) * 1000.0
+    (cp_out_dev, cp_lse_dev), cp_ms, _ = _timed_call(
+        device,
+        lambda: cp_coll.merge_cp_attention_partials(
+            local_cp_out_dev,
+            local_cp_lse_dev,
+            global_block_index=local_blk,
+            spec=cp_spec,
+        ),
+    )
 
     # Stage 2: MoE EP dispatch -> local experts -> return & combine on ep_group
-    t1 = time.perf_counter()
     ids_dev = topk_ids_cpu.to(device=device)
     w_dev = weights_cpu.to(device=device)
     m_dev = mask_cpu.to(device=device)
-    ep_plan = build_ep_dispatch_plan(
-        ep_topo,
-        ids_dev,
-        topk_weights=w_dev,
-        valid_mask=m_dev,
-        hidden_dim=topology.hidden_dim,
-        dtype=wire_dtype,
-        transport=ep_transport,
-    )
-    ep_plan.verify_invariants()
-    ep_in_dev = cp_out_dev.reshape(num_tokens, topology.hidden_dim).contiguous()
-    ep_disp = dispatch(ep_plan, ep_in_dev, transport=ep_transport)
-    ep_exp = apply_local_experts(ep_disp, expert_fn)
-    ep_out_dev = return_and_combine(
-        ep_plan, ep_exp, ids_dev, w_dev, m_dev, transport=ep_transport
-    )
-    ep_ms = (time.perf_counter() - t1) * 1000.0
+
+    def _run_ep_stage() -> tuple[Any, torch.Tensor]:
+        ep_plan_inner = build_ep_dispatch_plan(
+            ep_topo,
+            ids_dev,
+            topk_weights=w_dev,
+            valid_mask=m_dev,
+            hidden_dim=topology.hidden_dim,
+            dtype=wire_dtype,
+            transport=ep_transport,
+        )
+        ep_plan_inner.verify_invariants()
+        ep_in_dev = cp_out_dev.reshape(num_tokens, topology.hidden_dim).contiguous()
+        ep_disp = dispatch(ep_plan_inner, ep_in_dev, transport=ep_transport)
+        ep_exp = apply_local_experts(ep_disp, audited_expert_fn)
+        ep_out_inner = return_and_combine(
+            ep_plan_inner, ep_exp, ids_dev, w_dev, m_dev, transport=ep_transport
+        )
+        return ep_plan_inner, ep_out_inner
+
+    (ep_plan, ep_out_dev), ep_ms, _ = _timed_call(device, _run_ep_stage)
 
     # Stage 3: TP deterministic all_reduce + reduce_scatter + all_gather on tp_group
-    t2 = time.perf_counter()
-    tp_ar_dev = tp_coll.all_reduce(ep_out_dev, spec=tp_spec)
-    tp_rs_dev = tp_coll.reduce_scatter(ep_out_dev, spec=tp_spec)
-    tp_ag_dev = tp_coll.all_gather(tp_rs_dev)
-    tp_ms = (time.perf_counter() - t2) * 1000.0
+    def _run_tp_stage() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ar = tp_coll.all_reduce(ep_out_dev, spec=tp_spec)
+        rs = tp_coll.reduce_scatter(ep_out_dev, spec=tp_spec)
+        ag = tp_coll.all_gather(rs)
+        return ar, rs, ag
+
+    (tp_ar_dev, tp_rs_dev, tp_ag_dev), tp_ms, _ = _timed_call(device, _run_tp_stage)
+    synchronize_device_for_timing(device)
     total_ms = (time.perf_counter() - t_start) * 1000.0
+
+    expected_exec_rows = sum(ep_plan.mappings.local_expert_counts)
+    expert_audit_ok = (
+        len(expert_audit["owner_mismatch_errors"]) == 0
+        and expert_audit["executed_expert_rows"] == expected_exec_rows
+    )
 
     st = ep_transport.stats()
     tp_acct = tp_coll.accounting.summary()
+    cp_acct = cp_coll.accounting.summary()
+    max_coll_ws = max(
+        int(tp_acct["max_gather_workspace_bytes"]),
+        int(cp_acct["max_gather_workspace_bytes"]),
+    )
     memory = _capture_memory_metrics(
         device,
         transport_peak_buffer_bytes=int(st.peak_active_buffer_bytes),
-        collective_max_workspace_bytes=int(tp_acct["max_gather_workspace_bytes"]),
+        collective_max_workspace_bytes=max_coll_ws,
+        collective_configured_workspace_cap_bytes=max(
+            int(tp_coll.max_workspace_bytes), int(cp_coll.max_workspace_bytes)
+        ),
     )
 
     # Independent single-device fixed-order reference for every peer in this rank's TP group.
@@ -1090,6 +1348,7 @@ def _run_combined_tp_cp_ep_case(
     ].contiguous()
     ref_tp_ag = ref_tp_ar.contiguous()
 
+    gathered_local_lse_cpu = gathered_local_lse_dev.detach().to("cpu")
     cp_out_cpu = cp_out_dev.detach().to("cpu")
     cp_lse_cpu = cp_lse_dev.detach().to("cpu")
     ep_out_cpu = ep_out_dev.detach().to("cpu")
@@ -1097,16 +1356,35 @@ def _run_combined_tp_cp_ep_case(
     tp_rs_cpu = tp_rs_dev.detach().to("cpu")
     tp_ag_cpu = tp_ag_dev.detach().to("cpu")
 
+    # Local LSE + combined LSE + CP out + EP out + TP AR/RS/AG bit-mismatch counts.
+    local_lse_bits = sum(
+        count_raw_bit_mismatches(gathered_local_lse_cpu[r], local_partials_cpu[r][2])
+        for r in range(topology.cp_size)
+    )
+    rs_vs_ar_bits = count_raw_bit_mismatches(tp_ag_cpu, tp_ar_cpu)
     bit_mismatches = (
-        count_raw_bit_mismatches(cp_out_cpu, ref_local_cp_out)
+        local_lse_bits
+        + count_raw_bit_mismatches(cp_out_cpu, ref_local_cp_out)
         + count_raw_bit_mismatches(cp_lse_cpu, ref_local_cp_lse)
         + count_raw_bit_mismatches(ep_out_cpu, ref_local_ep_out)
         + count_raw_bit_mismatches(tp_ar_cpu, ref_tp_ar)
         + count_raw_bit_mismatches(tp_rs_cpu, ref_tp_rs)
         + count_raw_bit_mismatches(tp_ag_cpu, ref_tp_ag)
+        + rs_vs_ar_bits
     )
+
+    # Accuracy metrics explicitly include BOTH local LSE and combined LSE!
+    local_lse_diffs = [
+        compute_accuracy_metrics(gathered_local_lse_cpu[r], local_partials_cpu[r][2])
+        for r in range(topology.cp_size)
+    ]
+    fp64_cp_out, fp64_cp_lse = independent_cpu_fp64_cp_merge(local_partials_cpu)
     diffs = [
+        *local_lse_diffs,
         compute_accuracy_metrics(cp_out_cpu, ref_local_cp_out),
+        compute_accuracy_metrics(cp_lse_cpu, ref_local_cp_lse),
+        compute_accuracy_metrics(cp_out_cpu, fp64_cp_out),
+        compute_accuracy_metrics(cp_lse_cpu, fp64_cp_lse),
         compute_accuracy_metrics(ep_out_cpu, ref_local_ep_out),
         compute_accuracy_metrics(tp_ar_cpu, ref_tp_ar),
         compute_accuracy_metrics(tp_rs_cpu, ref_tp_rs),
@@ -1114,30 +1392,79 @@ def _run_combined_tp_cp_ep_case(
     ]
     max_abs = max(d[0] for d in diffs)
     max_rel = max(d[1] for d in diffs)
-    passed = (bit_mismatches == 0) if topology.strict else (max_abs <= 1e-2)
+
+    cp_lse_ref_abs, _ = compute_accuracy_metrics(cp_lse_cpu, ref_local_cp_lse)
+    cp_out_ref_abs, _ = compute_accuracy_metrics(cp_out_cpu, ref_local_cp_out)
+    non_cp_max_abs = max(
+        compute_accuracy_metrics(ep_out_cpu, ref_local_ep_out)[0],
+        compute_accuracy_metrics(tp_ar_cpu, ref_tp_ar)[0],
+        compute_accuracy_metrics(tp_rs_cpu, ref_tp_rs)[0],
+        compute_accuracy_metrics(tp_ag_cpu, ref_tp_ag)[0],
+        *(d[0] for d in local_lse_diffs),
+    )
+    both_neginf_lse = torch.isneginf(cp_lse_cpu.to(torch.float64)) & torch.isneginf(fp64_cp_lse)
+    safe_lse_a = torch.where(
+        both_neginf_lse, torch.zeros_like(fp64_cp_lse), cp_lse_cpu.to(torch.float64)
+    )
+    safe_lse_r = torch.where(both_neginf_lse, torch.zeros_like(fp64_cp_lse), fp64_cp_lse)
+    cp_accuracy_ok = (
+        bool(
+            torch.allclose(
+                cp_out_cpu.to(torch.float64),
+                fp64_cp_out,
+                atol=cp_tol.out_atol,
+                rtol=cp_tol.out_rtol,
+            )
+        )
+        and bool(
+            torch.allclose(safe_lse_a, safe_lse_r, atol=cp_tol.lse_atol, rtol=cp_tol.lse_rtol)
+        )
+        and cp_lse_ref_abs <= cp_tol.lse_atol
+        and cp_out_ref_abs <= cp_tol.out_atol
+    )
+    non_strict_ok = cp_accuracy_ok and non_cp_max_abs <= 1e-2
+    accuracy_ok = (bit_mismatches == 0 and cp_accuracy_ok) if topology.strict else non_strict_ok
+    passed = accuracy_ok and expert_audit_ok
 
     cp_out_digest = tensor_bit_digest("combined_cp_out", cp_out_cpu)
     cp_lse_digest = tensor_bit_digest("combined_cp_lse", cp_lse_cpu)
+    cp_local_lse_digest = tensor_bit_digest(
+        "combined_cp_gathered_local_lse", gathered_local_lse_cpu
+    )
     ep_out_digest = tensor_bit_digest("combined_ep_out", ep_out_cpu)
     tp_ar_digest = tensor_bit_digest("combined_tp_all_reduce", tp_ar_cpu)
+    tp_rs_digest = tensor_bit_digest("combined_tp_reduce_scatter", tp_rs_cpu)
     tp_ag_digest = tensor_bit_digest("combined_tp_all_gather", tp_ag_cpu)
 
+    masked_slot_count = int((~mask_cpu).sum().item())
     return RankCaseRecord(
         case_name="combined_tp_cp_ep_pipeline",
         category="combined_tp_cp_ep",
         status=ValidationStatus.PASSED.value if passed else ValidationStatus.FAILED.value,
         is_empty_edge_case=False,
-        active_tokens=num_tokens,
+        active_tokens=int(mask_cpu.any(dim=-1).sum().item()),
         input_tensors=(
             tensor_bit_digest("combined_cp_local_out", local_cp_out_cpu),
+            tensor_bit_digest("combined_cp_local_lse", local_cp_lse_cpu),
             tensor_bit_digest("combined_topk_ids", topk_ids_cpu),
+            tensor_bit_digest("combined_topk_weights", weights_cpu),
+            tensor_bit_digest("combined_valid_mask", mask_cpu),
         ),
-        output_tensors=(cp_out_digest, ep_out_digest, tp_ar_digest, tp_ag_digest),
+        output_tensors=(
+            cp_out_digest,
+            cp_lse_digest,
+            cp_local_lse_digest,
+            ep_out_digest,
+            tp_ar_digest,
+            tp_rs_digest,
+            tp_ag_digest,
+        ),
         provenance=ProvenanceRecord(
             operator_ids=(
                 "rl_engine.distributed.transports.hccl:"
                 "AscendDeterministicCollective.merge_cp_attention_partials",
                 "rl_engine.distributed.algorithms.expert_parallel:dispatch",
+                EXPERT_OPERATOR_ID,
                 "rl_engine.distributed.algorithms.expert_parallel:return_and_combine",
                 "rl_engine.distributed.transports.hccl:AscendDeterministicCollective.all_reduce",
                 "rl_engine.distributed.transports.hccl:AscendDeterministicCollective.reduce_scatter",
@@ -1148,27 +1475,44 @@ def _run_combined_tp_cp_ep_case(
             transport_mode=topology.transport_mode,
             contract_ids=(
                 f"cp_spec:{cp_spec.fingerprint()}",
+                f"cp_local_lse_gather_spec:{cp_lse_gather_spec.fingerprint()}",
                 f"ep_plan_fp:{ep_plan.plan_fingerprint()}",
                 f"tp_spec:{tp_spec.fingerprint()}",
+                f"reduction_order:{order.value}",
             ),
             fallback_detected=bool(tp_prov.fallback or cp_prov.fallback),
             details={
+                "actual_backend": topology.backend,
+                "actual_dtype": topology.dtype,
+                "actual_hidden_dim": topology.hidden_dim,
+                "actual_transport_mode": topology.transport_mode,
+                "actual_num_experts": topology.num_experts,
+                "actual_top_k": topology.top_k,
+                "actual_reduction_order": order.value,
                 "mesh_layout": topology.mesh_layout,
                 "tp_group_ranks": list(membership.tp_group_ranks),
                 "cp_group_ranks": list(membership.cp_group_ranks),
                 "ep_group_ranks": list(membership.ep_group_ranks),
+                "masked_slot_count": masked_slot_count,
+                "local_lse_transport_bit_mismatches": local_lse_bits,
+                "expert_operator_id": EXPERT_OPERATOR_ID,
+                "executed_expert_ids": list(expert_audit["executed_expert_ids"]),
+                "executed_expert_rows": int(expert_audit["executed_expert_rows"]),
+                "timing_synchronized": True,
+                "timing_sync_method": sync_method,
             },
         ),
         accuracy=AccuracyMetricsRecord(
-            reference_kind="independent_single_device_tp_cp_ep_pipeline",
+            reference_kind="independent_single_device_tp_cp_ep_pipeline+local_and_combined_lse",
             max_abs_diff=max_abs,
             max_rel_diff=max_rel,
             bit_mismatches=bit_mismatches,
-            accuracy_passed=passed,
-            accuracy_atol=0.0 if topology.strict else 1e-2,
-            accuracy_rtol=0.0 if topology.strict else 1e-2,
+            accuracy_passed=accuracy_ok,
+            accuracy_atol=cp_tol.out_atol if not topology.strict else 0.0,
+            accuracy_rtol=cp_tol.out_rtol if not topology.strict else 0.0,
         ),
         stage_timings_ms={
+            "cp_lse_gather_ms": cp_lse_gather_ms,
             "cp_merge_ms": cp_ms,
             "ep_moe_ms": ep_ms,
             "tp_collectives_ms": tp_ms,
@@ -1178,9 +1522,18 @@ def _run_combined_tp_cp_ep_case(
         collective_digest_checks={
             "cp:combined_cp_out": cp_out_digest.sha256_raw_bytes,
             "cp:combined_cp_lse": cp_lse_digest.sha256_raw_bytes,
+            "cp:combined_local_lse": cp_local_lse_digest.sha256_raw_bytes,
             "tp:combined_all_reduce": tp_ar_digest.sha256_raw_bytes,
             "tp:combined_all_gather": tp_ag_digest.sha256_raw_bytes,
         },
+        error=(
+            None
+            if expert_audit_ok
+            else (
+                f"expert audit failed: rows={expert_audit['executed_expert_rows']} "
+                f"vs expected={expected_exec_rows}"
+            )
+        ),
     )
 
 
@@ -1220,6 +1573,7 @@ def _execute_rank_workload(
     device: torch.device,
 ) -> RankValidationRecord:
     """Run all Task 28 cases on one initialized rank and return its complete record."""
+    synchronize_device_for_timing(device)
     rank_t0 = time.perf_counter()
     membership = mesh.rank_membership(global_rank)
     hostname = socket.gethostname()
@@ -1244,7 +1598,7 @@ def _execute_rank_workload(
             group=tp_group,
             device=device,
             max_size_bytes=16 * 1024 * 1024,
-            max_workspace_bytes=4096,
+            max_workspace_bytes=_COLLECTIVE_WORKSPACE_CAP_BYTES,
             reduction_order=topology.reduction_order,
             strict=topology.strict,
             allow_cpu_simulation=not use_npu,
@@ -1258,7 +1612,7 @@ def _execute_rank_workload(
             group=cp_group,
             device=device,
             max_size_bytes=16 * 1024 * 1024,
-            max_workspace_bytes=4096,
+            max_workspace_bytes=_COLLECTIVE_WORKSPACE_CAP_BYTES,
             reduction_order=topology.reduction_order,
             strict=topology.strict,
             allow_cpu_simulation=not use_npu,
@@ -1323,10 +1677,12 @@ def _execute_rank_workload(
         if comb_rec.status != ValidationStatus.PASSED.value:
             rank_errors.append(
                 "case combined_tp_cp_ep_pipeline failed: "
-                f"bit_mismatches={comb_rec.accuracy.bit_mismatches}"
+                f"bit_mismatches={comb_rec.accuracy.bit_mismatches}, "
+                f"max_abs={comb_rec.accuracy.max_abs_diff}"
             )
 
     dist.barrier()
+    synchronize_device_for_timing(device)
     wall_ms = (time.perf_counter() - rank_t0) * 1000.0
     return RankValidationRecord(
         global_rank=global_rank,
@@ -1410,17 +1766,26 @@ def run_in_initialized_process_group(
     )
 
 
+def _write_rank_record_file(result_dir: str, rank: int, record: RankValidationRecord) -> str:
+    """Write a rank record atomically to disk so children never stall on pipe buffers."""
+    final_path = Path(result_dir) / f"rank_{rank}.pkl"
+    tmp_path = Path(result_dir) / f"rank_{rank}.pkl.tmp"
+    with tmp_path.open("wb") as fh:
+        pickle.dump(record, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    tmp_path.replace(final_path)
+    return str(final_path)
+
+
 def _mp_spawn_worker(
     rank: int,
     topology_dict: dict[str, Any],
-    port: int,
+    init_method: str,
+    result_dir: str,
     result_queue: Any,
 ) -> None:
     topology = AscendTopologySpec.from_dict(topology_dict)
     mesh = build_process_group_mesh(topology)
     membership = mesh.rank_membership(rank)
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
 
     device = torch.device("cpu")
     initialized = False
@@ -1433,16 +1798,15 @@ def _mp_spawn_worker(
 
         dist.init_process_group(
             backend=topology.backend,
-            init_method=f"tcp://127.0.0.1:{port}",
+            init_method=init_method,
             rank=rank,
             world_size=topology.world_size,
             timeout=timedelta(minutes=3),
         )
         initialized = True
         rec = _execute_rank_workload(topology, mesh, rank, device)
-        result_queue.put(rec)
     except Exception as exc:
-        err_rec = RankValidationRecord(
+        rec = RankValidationRecord(
             global_rank=rank,
             hostname=socket.gethostname(),
             device=str(device),
@@ -1452,18 +1816,70 @@ def _mp_spawn_worker(
             rank_errors=(f"{type(exc).__name__}: {exc}",),
             rank_wall_time_ms=0.0,
         )
-        result_queue.put(err_rec)
     finally:
         if initialized:
             dist.destroy_process_group()
+
+    record_path = _write_rank_record_file(result_dir, rank, rec)
+    result_queue.put((rank, record_path, bool(rec.rank_passed)))
+
+
+def _terminate_and_cleanup_processes(processes: Sequence[Any], grace_seconds: float = 1.0) -> None:
+    """Deterministically terminate and reap any surviving worker child processes."""
+    for proc in processes:
+        if proc.is_alive():
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+    deadline = time.monotonic() + grace_seconds
+    for proc in processes:
+        remaining = max(0.0, deadline - time.monotonic())
+        proc.join(timeout=remaining)
+    for proc in processes:
+        if proc.is_alive():
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            proc.join(timeout=1.0)
+
+
+def _drain_result_queue(
+    result_queue: Any,
+    collected_paths: dict[int, str],
+    failed_ranks: set[int],
+    *,
+    poll_timeout: float,
+) -> None:
+    while True:
+        try:
+            item = result_queue.get(timeout=poll_timeout)
+        except queue.Empty:
+            break
+        if isinstance(item, tuple) and len(item) >= 2:
+            rank_idx = int(item[0])
+            collected_paths[rank_idx] = str(item[1])
+            if len(item) >= 3 and not bool(item[2]):
+                failed_ranks.add(rank_idx)
+        poll_timeout = 0.0
 
 
 def run_single_topology_validation(
     topology: AscendTopologySpec,
     *,
     extension_hooks: Mapping[str, ExtensionHook] | None = None,
+    timeout_seconds: float = DEFAULT_WORKER_TIMEOUT_SECONDS,
+    _worker_fn: Callable[..., None] = _mp_spawn_worker,
 ) -> ConfigurationValidationReport:
-    """Spawn local multi-rank workers for one single-node topology and aggregate all ranks."""
+    """Spawn local multi-rank workers, drain results concurrently, and aggregate all ranks.
+
+    Workers persist their full :class:`RankValidationRecord` to a temporary directory and
+    send only a tiny ``(rank, path)`` notification over ``multiprocessing.Queue`` while the
+    parent drains the queue concurrently with child execution. This eliminates OS pipe-buffer
+    deadlocks on large world sizes (e.g. ``world_size=8``) and enforces a bounded timeout
+    with deterministic child termination and cleanup.
+    """
     if topology.num_nodes != 1:
         raise TopologyValidationError(
             f"run_single_topology_validation spawns local single-node processes only "
@@ -1476,25 +1892,115 @@ def run_single_topology_validation(
             raise TopologyValidationError(
                 f"HCCL topology requires {topology.world_size} Ascend NPUs, found {npus}"
             )
+    if timeout_seconds <= 0:
+        raise TopologyValidationError(f"timeout_seconds must be > 0; got {timeout_seconds!r}")
 
     mesh = build_process_group_mesh(topology)
-    port = _find_free_port()
     ctx = mp.get_context("spawn")
     result_queue = ctx.Queue()
+    collected_paths: dict[int, str] = {}
+    failed_ranks: set[int] = set()
+    timed_out_ranks: list[int] = []
+    crashed_ranks: dict[int, int] = {}
 
-    mp.spawn(
-        _mp_spawn_worker,
-        args=(topology.to_dict(), port, result_queue),
-        nprocs=topology.world_size,
-        join=True,
-    )
+    with tempfile.TemporaryDirectory(prefix="task28_topo_") as result_dir:
+        store_file = Path(result_dir) / "dist_filestore"
+        init_method = f"file://{store_file}"
+        spawn_ctx = mp.spawn(
+            _worker_fn,
+            args=(topology.to_dict(), init_method, result_dir, result_queue),
+            nprocs=topology.world_size,
+            join=False,
+        )
+        assert spawn_ctx is not None
+        processes = list(spawn_ctx.processes)
+        deadline = time.monotonic() + float(timeout_seconds)
+        peer_abort_deadline: float | None = None
 
-    rank_records: list[RankValidationRecord] = []
-    for _ in range(topology.world_size):
         try:
-            rank_records.append(result_queue.get(timeout=15))
-        except queue.Empty:
-            break
+            while True:
+                _drain_result_queue(result_queue, collected_paths, failed_ranks, poll_timeout=0.05)
+                all_done = all(not p.is_alive() for p in processes)
+                if all_done:
+                    _drain_result_queue(
+                        result_queue, collected_paths, failed_ranks, poll_timeout=0.01
+                    )
+                    break
+
+                # If any rank failed or crashed early, give peers a short grace period to
+                # report their own errors cleanly before terminating orphaned waiters.
+                any_crashed = any(
+                    not p.is_alive() and p.exitcode not in (0, None) for p in processes
+                )
+                if (failed_ranks or any_crashed) and peer_abort_deadline is None:
+                    peer_abort_deadline = min(deadline, time.monotonic() + 3.0)
+
+                effective_deadline = (
+                    peer_abort_deadline if peer_abort_deadline is not None else deadline
+                )
+                if time.monotonic() >= effective_deadline:
+                    timed_out_ranks = [
+                        r for r, p in enumerate(processes) if p.is_alive()
+                    ]
+                    _terminate_and_cleanup_processes(processes)
+                    _drain_result_queue(
+                        result_queue, collected_paths, failed_ranks, poll_timeout=0.01
+                    )
+                    break
+
+            for r, p in enumerate(processes):
+                p.join(timeout=1.0)
+                if p.exitcode not in (0, None) and r not in timed_out_ranks:
+                    crashed_ranks[r] = int(p.exitcode)
+        finally:
+            _terminate_and_cleanup_processes(processes, grace_seconds=0.2)
+            result_queue.close()
+            if timed_out_ranks or crashed_ranks:
+                result_queue.cancel_join_thread()
+            else:
+                result_queue.join_thread()
+
+        rank_records: list[RankValidationRecord] = []
+        for r in range(topology.world_size):
+            path_str = collected_paths.get(r)
+            if path_str is None:
+                fallback_path = Path(result_dir) / f"rank_{r}.pkl"
+                if fallback_path.exists():
+                    path_str = str(fallback_path)
+            if path_str is not None and Path(path_str).exists():
+                with Path(path_str).open("rb") as fh:
+                    rank_records.append(pickle.load(fh))
+            elif r in timed_out_ranks:
+                rank_records.append(
+                    RankValidationRecord(
+                        global_rank=r,
+                        hostname=socket.gethostname(),
+                        device="cpu" if topology.backend == "gloo" else f"npu:{r}",
+                        membership=mesh.rank_membership(r),
+                        cases=(),
+                        rank_passed=False,
+                        rank_errors=(
+                            f"worker rank {r} timed out after {timeout_seconds:.2f}s "
+                            "and was terminated",
+                        ),
+                        rank_wall_time_ms=float(timeout_seconds) * 1000.0,
+                    )
+                )
+            elif r in crashed_ranks:
+                rank_records.append(
+                    RankValidationRecord(
+                        global_rank=r,
+                        hostname=socket.gethostname(),
+                        device="cpu" if topology.backend == "gloo" else f"npu:{r}",
+                        membership=mesh.rank_membership(r),
+                        cases=(),
+                        rank_passed=False,
+                        rank_errors=(
+                            f"worker rank {r} exited abnormally with exitcode={crashed_ranks[r]}",
+                        ),
+                        rank_wall_time_ms=0.0,
+                    )
+                )
 
     stages = _resolve_extension_stages(topology, mesh, rank_records, extension_hooks)
     return aggregate_rank_records(
@@ -1555,19 +2061,32 @@ def run_ascend_topology_validation(
     available_num_nodes: int = 1,
     strict: bool = True,
     extension_hooks: Mapping[str, ExtensionHook] | None = None,
+    timeout_seconds: float = DEFAULT_WORKER_TIMEOUT_SECONDS,
 ) -> TopologyValidationReport:
-    """Execute eligible topologies and emit a strict non-generalizing validation report."""
+    """Execute eligible topologies and emit a strict non-generalizing validation report.
+
+    When ``strict=True``, strict enforcement is propagated to every executed topology spec
+    (overriding any ``strict=False`` preset entries) so report strictness, execution
+    strictness, aggregation, and pass/fail status can never diverge.
+    """
     if not topologies:
         raise TopologyValidationError("topologies must be non-empty")
 
     norm_backend = str(requested_backend).strip().lower()
+    effective_strict = bool(strict)
     available_npus = _npu_device_count() if norm_backend == "hccl" else 0
 
     validated: list[ConfigurationValidationReport] = []
     failed: list[ConfigurationValidationReport] = []
     skipped: list[SkippedConfigurationRecord] = []
 
-    for spec in topologies:
+    for raw_spec in topologies:
+        # Unify strictness: strict=True always enforces strict mode on every spec.
+        spec = (
+            replace(raw_spec, strict=True)
+            if effective_strict and not raw_spec.strict
+            else raw_spec
+        )
         skip_info = _classify_unexecutable_reason(
             spec,
             requested_backend=norm_backend,
@@ -1580,7 +2099,11 @@ def run_ascend_topology_validation(
             skipped.append(SkippedConfigurationRecord(topology=spec, status=status, reason=reason))
             continue
 
-        cfg_report = run_single_topology_validation(spec, extension_hooks=extension_hooks)
+        cfg_report = run_single_topology_validation(
+            spec,
+            extension_hooks=extension_hooks,
+            timeout_seconds=timeout_seconds,
+        )
         if cfg_report.passed:
             validated.append(cfg_report)
         else:
@@ -1591,7 +2114,7 @@ def run_ascend_topology_validation(
         execution_host=socket.gethostname(),
         requested_backend=norm_backend,
         requested_world_size=requested_world_size,
-        strict=strict,
+        strict=effective_strict,
         validated_configurations=tuple(validated),
         failed_configurations=tuple(failed),
         unvalidated_or_skipped_configurations=tuple(skipped),
@@ -1600,6 +2123,8 @@ def run_ascend_topology_validation(
 
 
 __all__ = [
+    "DEFAULT_WORKER_TIMEOUT_SECONDS",
+    "EXPERT_OPERATOR_ID",
     "ExtensionHook",
     "MOE_WORKLOAD_CASES",
     "MoEWorkloadCase",
@@ -1614,5 +2139,6 @@ __all__ = [
     "run_ascend_topology_validation",
     "run_in_initialized_process_group",
     "run_single_topology_validation",
+    "synchronize_device_for_timing",
     "tensor_bit_digest",
 ]

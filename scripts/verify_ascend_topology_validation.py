@@ -28,10 +28,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from rl_engine.contracts.collectives import CollectiveOrder
-from rl_engine.validation.distributed.ascend_runner import run_ascend_topology_validation
+from rl_engine.validation.distributed.ascend_runner import (
+    DEFAULT_WORKER_TIMEOUT_SECONDS,
+    run_ascend_topology_validation,
+)
 from rl_engine.validation.distributed.ascend_topology import (
     SUPPORTED_BACKENDS,
     SUPPORTED_DTYPES,
@@ -123,6 +127,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Strict fail-closed mode: fail on any raw bit mismatch, missing rank, or fallback.",
     )
     parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=DEFAULT_WORKER_TIMEOUT_SECONDS,
+        help="Per-configuration worker timeout in seconds before deterministic termination.",
+    )
+    parser.add_argument(
         "--output-json",
         type=str,
         default=None,
@@ -141,7 +151,10 @@ def _resolve_topologies(args: argparse.Namespace) -> list[AscendTopologySpec]:
         raise TopologyValidationError("--matrix cannot be combined with explicit --tp/--cp/--ep")
 
     if args.preset is not None:
-        return list(load_preset_topologies(args.preset))
+        loaded = load_preset_topologies(args.preset)
+        # Unify strictness across CLI flags and preset configs:
+        # --strict overrides strict=false in presets; --no-strict propagates uniformly.
+        return [replace(spec, strict=bool(args.strict)) for spec in loaded]
 
     transport_modes = (
         ("all_to_all", "p2p") if args.transport_mode == "both" else (args.transport_mode,)
@@ -215,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             requested_world_size=args.world_size,
             available_num_nodes=args.num_nodes,
             strict=args.strict,
+            timeout_seconds=args.timeout_seconds,
         )
     except TopologyValidationError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

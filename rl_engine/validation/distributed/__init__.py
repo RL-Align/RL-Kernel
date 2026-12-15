@@ -3,6 +3,8 @@
 """Distributed validation harnesses for multi-device/topology verification."""
 
 from rl_engine.validation.distributed.ascend_runner import (
+    DEFAULT_WORKER_TIMEOUT_SECONDS,
+    EXPERT_OPERATOR_ID,
     MOE_WORKLOAD_CASES,
     ExtensionHook,
     MoEWorkloadCase,
@@ -17,10 +19,12 @@ from rl_engine.validation.distributed.ascend_runner import (
     run_ascend_topology_validation,
     run_in_initialized_process_group,
     run_single_topology_validation,
+    synchronize_device_for_timing,
     tensor_bit_digest,
 )
 from rl_engine.validation.distributed.ascend_topology import (
     REPORT_SCHEMA_VERSION,
+    REQUIRED_WORKLOAD_CASES,
     SUPPORTED_BACKENDS,
     SUPPORTED_DTYPES,
     SUPPORTED_REDUCTION_ORDERS,
@@ -54,6 +58,8 @@ __all__ = [
     "AccuracyMetricsRecord",
     "AscendTopologySpec",
     "ConfigurationValidationReport",
+    "DEFAULT_WORKER_TIMEOUT_SECONDS",
+    "EXPERT_OPERATOR_ID",
     "ExecutionScope",
     "ExtensionHook",
     "ExtensionStageRecord",
@@ -63,6 +69,7 @@ __all__ = [
     "ProcessGroupMesh",
     "ProvenanceRecord",
     "REPORT_SCHEMA_VERSION",
+    "REQUIRED_WORKLOAD_CASES",
     "RankCaseRecord",
     "RankGroupMembership",
     "RankValidationRecord",
@@ -93,5 +100,6 @@ __all__ = [
     "run_ascend_topology_validation",
     "run_in_initialized_process_group",
     "run_single_topology_validation",
+    "synchronize_device_for_timing",
     "tensor_bit_digest",
 ]

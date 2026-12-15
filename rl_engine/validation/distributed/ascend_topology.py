@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -44,6 +46,41 @@ SUPPORTED_REDUCTION_ORDERS: tuple[str, ...] = (
     CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1.value,
     CollectiveOrder.ASCEND_FIXED_TREE_FP32_ACC_V1.value,
 )
+REQUIRED_WORKLOAD_CASES: tuple[str, ...] = (
+    "moe_balanced",
+    "moe_severe_skew",
+    "moe_empty_expert",
+    "moe_empty_rank",
+    "moe_all_empty",
+    "tp_collectives",
+    "cp_attention_merge",
+    "combined_tp_cp_ep_pipeline",
+)
+
+_CANONICAL_TORCH_DTYPE_NAMES: dict[str, str] = {
+    "fp32": "float32",
+    "bf16": "bfloat16",
+    "fp16": "float16",
+}
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_NPU_DEVICE_RE = re.compile(r"^npu:(\d+)$")
+_HIDDEN_DIM_TENSOR_NAMES: frozenset[str] = frozenset(
+    {
+        "hidden_states",
+        "moe_output",
+        "tp_local_input",
+        "tp_all_reduce_out",
+        "tp_reduce_scatter_out",
+        "tp_all_gather_out",
+        "combined_cp_local_out",
+        "combined_cp_out",
+        "combined_ep_out",
+        "combined_tp_all_reduce",
+        "combined_tp_reduce_scatter",
+        "combined_tp_all_gather",
+    }
+)
+_NON_WIRE_DTYPE_TENSOR_SUBSTRINGS: tuple[str, ...] = ("topk_ids", "valid_mask", "lse")
 
 
 class TopologyValidationError(ValueError):
@@ -306,7 +343,7 @@ class AscendTopologySpec:
             f"ws={self.world_size}|tp={self.tp_size}|cp={self.cp_size}|ep={self.ep_size}|"
             f"backend={self.backend}|transport={self.transport_mode}|dtype={self.dtype}|"
             f"scope={self.execution_scope.value}|experts={self.num_experts}|"
-            f"topk={self.top_k}|order={self.reduction_order}"
+            f"topk={self.top_k}|hidden={self.hidden_dim}|order={self.reduction_order}"
         )
 
     def fingerprint(self) -> str:
@@ -317,7 +354,8 @@ class AscendTopologySpec:
         """Strict no-cross-topology-generalization check against ``target``.
 
         Returns ``(True, ())`` ONLY when ``self`` and ``target`` match identically
-        on every topology, backend, transport, dtype, and execution-scope axis.
+        on every topology, backend, transport, dtype, workload-dimension, and
+        execution-scope axis.
         """
         if not isinstance(target, AscendTopologySpec):
             raise TopologyValidationError(
@@ -337,6 +375,7 @@ class AscendTopologySpec:
             ("dtype", self.dtype, target.dtype),
             ("num_experts", self.num_experts, target.num_experts),
             ("top_k", self.top_k, target.top_k),
+            ("hidden_dim", self.hidden_dim, target.hidden_dim),
             ("reduction_order", self.reduction_order, target.reduction_order),
         )
         for field_name, actual, expected in comparisons:
@@ -763,21 +802,31 @@ class TensorDigestRecord:
 
 @dataclass(frozen=True)
 class MemoryMetricsRecord:
-    """Device-truthful memory measurements (never fabricates NPU memory on CPU)."""
+    """Device-truthful memory and workspace measurements with explicit scope tags."""
 
     device_type: str
     npu_memory_available: bool
     npu_peak_memory_bytes: int | None
     transport_peak_buffer_bytes: int | None = None
     collective_max_workspace_bytes: int | None = None
+    npu_peak_memory_scope: str = "unavailable_on_cpu_gloo"
+    transport_buffer_scope: str | None = None
+    collective_configured_workspace_cap_bytes: int | None = None
+    collective_workspace_scope: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "device_type": self.device_type,
             "npu_memory_available": self.npu_memory_available,
             "npu_peak_memory_bytes": self.npu_peak_memory_bytes,
+            "npu_peak_memory_scope": self.npu_peak_memory_scope,
             "transport_peak_buffer_bytes": self.transport_peak_buffer_bytes,
+            "transport_buffer_scope": self.transport_buffer_scope,
             "collective_max_workspace_bytes": self.collective_max_workspace_bytes,
+            "collective_configured_workspace_cap_bytes": (
+                self.collective_configured_workspace_cap_bytes
+            ),
+            "collective_workspace_scope": self.collective_workspace_scope,
         }
 
 
@@ -977,6 +1026,7 @@ class ConfigurationValidationReport:
     aggregation_errors: tuple[str, ...]
     rank_records: tuple[RankValidationRecord, ...]
     extension_stages: tuple[ExtensionStageRecord, ...]
+    workspace_accounting_scope: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -1001,6 +1051,7 @@ class ConfigurationValidationReport:
             "max_npu_peak_memory_bytes": self.max_npu_peak_memory_bytes,
             "max_transport_peak_buffer_bytes": self.max_transport_peak_buffer_bytes,
             "max_collective_workspace_bytes": self.max_collective_workspace_bytes,
+            "workspace_accounting_scope": dict(self.workspace_accounting_scope),
             "max_rank_wall_time_ms": round(float(self.max_rank_wall_time_ms), 6),
             "aggregation_errors": list(self.aggregation_errors),
             "extension_stages": [s.to_dict() for s in self.extension_stages],
@@ -1035,28 +1086,243 @@ class SkippedConfigurationRecord:
         }
 
 
+def _validate_host_and_device_identity(
+    topology: AscendTopologySpec,
+    ordered_records: Sequence[RankValidationRecord],
+    errors: list[str],
+) -> None:
+    """Fail-closed verification of real node/host/device identity vs execution_scope."""
+    if not ordered_records:
+        return
+
+    hostnames_by_node: dict[int, set[str]] = {}
+    ranks_by_host: dict[str, list[int]] = {}
+    host_device_owners: dict[tuple[str, str], list[int]] = {}
+
+    for rec in ordered_records:
+        host = rec.hostname.strip() if isinstance(rec.hostname, str) else ""
+        dev = rec.device.strip().lower() if isinstance(rec.device, str) else ""
+        if not host:
+            errors.append(f"rank {rec.global_rank} reported empty hostname")
+        if not dev:
+            errors.append(f"rank {rec.global_rank} reported empty device")
+
+        hostnames_by_node.setdefault(rec.membership.node_rank, set()).add(host)
+        ranks_by_host.setdefault(host, []).append(rec.global_rank)
+        host_device_owners.setdefault((host, dev), []).append(rec.global_rank)
+
+        if topology.execution_scope is ExecutionScope.SINGLE_NODE_SIMULATED:
+            if dev != "cpu":
+                errors.append(
+                    f"rank {rec.global_rank} reported device={rec.device!r} under "
+                    "single_node_simulated scope (expected 'cpu')"
+                )
+        else:
+            # single_node_npu or multi_node_npu requires real npu:<index> devices.
+            if _NPU_DEVICE_RE.match(dev) is None:
+                errors.append(
+                    f"rank {rec.global_rank} reported non-NPU device={rec.device!r} under "
+                    f"{topology.execution_scope.value} scope (expected 'npu:<idx>')"
+                )
+
+    distinct_hosts = sorted(h for h in ranks_by_host if h)
+    if topology.execution_scope is ExecutionScope.SINGLE_NODE_SIMULATED:
+        if len(distinct_hosts) != 1:
+            errors.append(
+                f"single_node_simulated expects 1 distinct hostname, got {distinct_hosts}"
+            )
+    elif topology.execution_scope is ExecutionScope.SINGLE_NODE_NPU:
+        if len(distinct_hosts) != 1:
+            errors.append(
+                f"single_node_npu expects 1 distinct hostname, got {distinct_hosts}"
+            )
+    elif topology.execution_scope is ExecutionScope.MULTI_NODE_NPU:
+        if len(distinct_hosts) != topology.num_nodes:
+            errors.append(
+                f"multi_node_npu requires {topology.num_nodes} distinct hostnames, "
+                f"got {len(distinct_hosts)} ({distinct_hosts})"
+            )
+        for node_rank, hosts in sorted(hostnames_by_node.items()):
+            if len(hosts) != 1:
+                errors.append(
+                    f"node_rank {node_rank} spans multiple hostnames: {sorted(hosts)}"
+                )
+        for host, host_ranks in sorted(ranks_by_host.items()):
+            if len(host_ranks) != topology.devices_per_node:
+                errors.append(
+                    f"multi_node_npu host {host!r} ran {len(host_ranks)} ranks, "
+                    f"expected devices_per_node={topology.devices_per_node}"
+                )
+
+    if topology.execution_scope in (ExecutionScope.SINGLE_NODE_NPU, ExecutionScope.MULTI_NODE_NPU):
+        for (host, dev), owners in sorted(host_device_owners.items()):
+            if len(owners) > 1:
+                errors.append(
+                    f"duplicate NPU device {dev!r} on host {host!r} shared by ranks "
+                    f"{owners} (possible device spoofing)"
+                )
+
+
+def _validate_tensor_digests(
+    rank: int,
+    case: RankCaseRecord,
+    topology: AscendTopologySpec,
+    errors: list[str],
+) -> None:
+    """Verify non-empty, valid SHA-256 digests matching expected dtype and hidden_dim."""
+    expected_torch_dtype = _CANONICAL_TORCH_DTYPE_NAMES[topology.dtype]
+
+    if not case.input_tensors:
+        errors.append(f"rank {rank} case {case.case_name!r} has empty input_tensors digests")
+    if not case.output_tensors:
+        errors.append(f"rank {rank} case {case.case_name!r} has empty output_tensors digests")
+
+    for direction, tensors in (("input", case.input_tensors), ("output", case.output_tensors)):
+        for td in tensors:
+            if not isinstance(td.name, str) or not td.name.strip():
+                errors.append(
+                    f"rank {rank} case {case.case_name!r} has unnamed {direction} tensor digest"
+                )
+                continue
+            if not isinstance(td.sha256_raw_bytes, str) or not _SHA256_HEX_RE.match(
+                td.sha256_raw_bytes
+            ):
+                errors.append(
+                    f"rank {rank} case {case.case_name!r} {direction} tensor {td.name!r} has "
+                    f"empty or invalid sha256_raw_bytes={td.sha256_raw_bytes!r}"
+                )
+            expected_numel = math.prod(td.shape) if td.shape else 1
+            if int(td.numel) != int(expected_numel):
+                errors.append(
+                    f"rank {rank} case {case.case_name!r} {direction} tensor {td.name!r} "
+                    f"numel={td.numel} != prod(shape={list(td.shape)})={expected_numel}"
+                )
+            lower_name = td.name.lower()
+            is_non_wire = any(sub in lower_name for sub in _NON_WIRE_DTYPE_TENSOR_SUBSTRINGS)
+            if not is_non_wire and td.dtype != expected_torch_dtype:
+                errors.append(
+                    f"rank {rank} case {case.case_name!r} {direction} tensor {td.name!r} "
+                    f"dtype={td.dtype!r} != expected topology dtype {expected_torch_dtype!r}"
+                )
+            if td.name in _HIDDEN_DIM_TENSOR_NAMES:
+                if not td.shape or int(td.shape[-1]) != topology.hidden_dim:
+                    errors.append(
+                        f"rank {rank} case {case.case_name!r} {direction} tensor {td.name!r} "
+                        f"trailing dim={td.shape[-1] if td.shape else None} != "
+                        f"topology.hidden_dim={topology.hidden_dim}"
+                    )
+
+
+def _validate_case_provenance(
+    rank: int,
+    case: RankCaseRecord,
+    topology: AscendTopologySpec,
+    errors: list[str],
+) -> None:
+    """Verify executed backend, transport mode, dtype, hidden_dim, and operators."""
+    prov = case.provenance
+    if not prov.operator_ids:
+        errors.append(f"rank {rank} case {case.case_name!r} reported empty operator_ids")
+    if not prov.contract_ids:
+        errors.append(f"rank {rank} case {case.case_name!r} reported empty contract_ids")
+
+    expected_coll_backend = (
+        "ascend_cpu_simulation"
+        if topology.backend == "gloo"
+        else "ascend_hccl_gather_fixed_tree"
+    )
+    expected_ep_backend = f"hccl_ep_{topology.backend}_{topology.transport_mode}"
+
+    if case.category in ("moe_ep", "combined_tp_cp_ep"):
+        if prov.transport_mode != topology.transport_mode:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} transport_mode={prov.transport_mode!r} "
+                f"!= topology.transport_mode={topology.transport_mode!r}"
+            )
+        if prov.transport_backend_id != expected_ep_backend:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} "
+                f"transport_backend_id={prov.transport_backend_id!r} "
+                f"!= expected {expected_ep_backend!r}"
+            )
+        if not any("expert" in op_id.lower() for op_id in prov.operator_ids):
+            errors.append(
+                f"rank {rank} case {case.case_name!r} missing expert operator provenance"
+            )
+
+    if case.category in ("tp_collective", "cp_merge", "combined_tp_cp_ep"):
+        if prov.backend_id != expected_coll_backend:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} backend_id={prov.backend_id!r} "
+                f"!= expected {expected_coll_backend!r} for backend={topology.backend!r}"
+            )
+    elif case.category == "moe_ep":
+        if prov.backend_id != expected_ep_backend:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} backend_id={prov.backend_id!r} "
+                f"!= expected {expected_ep_backend!r}"
+            )
+
+    details = prov.details
+    required_checks: list[tuple[str, Any]] = [
+        ("actual_backend", topology.backend),
+        ("actual_dtype", topology.dtype),
+        ("actual_hidden_dim", topology.hidden_dim),
+    ]
+    if case.category in ("moe_ep", "combined_tp_cp_ep"):
+        required_checks.extend(
+            [
+                ("actual_transport_mode", topology.transport_mode),
+                ("actual_num_experts", topology.num_experts),
+                ("actual_top_k", topology.top_k),
+            ]
+        )
+    if case.category in ("tp_collective", "combined_tp_cp_ep"):
+        required_checks.append(("actual_reduction_order", topology.reduction_order))
+
+    for key, expected_val in required_checks:
+        if key not in details:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} missing required provenance.details[{key!r}]"
+            )
+        elif details[key] != expected_val:
+            errors.append(
+                f"rank {rank} case {case.case_name!r} provenance.details[{key!r}]="
+                f"{details[key]!r} != expected {expected_val!r}"
+            )
+
+
 def aggregate_rank_records(
     topology: AscendTopologySpec,
     rank_records: Sequence[RankValidationRecord],
     *,
     strict: bool | None = None,
     extension_stages: Sequence[ExtensionStageRecord] | None = None,
+    required_cases: Sequence[str] | None = None,
 ) -> ConfigurationValidationReport:
     """Aggregate and fail-closed validate all ranks' records for one topology.
 
     Fails closed if:
     - Any rank in ``0 .. world_size - 1`` is missing or duplicated.
+    - Hostnames or device identifiers conflict with ``execution_scope``, ``num_nodes``,
+      or ``devices_per_node`` (blocks single-host/duplicate-device spoofing).
     - Any rank reports group memberships disagreeing with :func:`build_process_group_mesh`.
-    - Ranks report inconsistent case lists.
+    - Ranks report inconsistent case lists or omit any case in ``required_cases``.
+    - Any case omits input/output SHA-256 digests, has invalid digest format, or
+      disagrees with ``topology.dtype``, ``topology.transport_mode``,
+      ``topology.backend``, or ``topology.hidden_dim``.
     - CPU/Gloo records report non-None NPU memory or ``npu_memory_available=True``,
       or NPU/HCCL records omit NPU memory availability.
     - Any rank encountered an error, failed a case, had ``bit_mismatches > 0``
       (when ``strict=True``), or triggered an unexpected fallback (when ``strict=True``).
     - Subgroup peers disagree on collective output digests (TP ``all_reduce`` /
-      ``all_gather`` or CP ``merge_out`` / ``merge_lse``).
+      ``all_gather`` / ``reduce_scatter`` round-trip or CP ``merge_out`` / ``merge_lse``).
     - Zero non-empty active-token cases executed and passed.
     """
     effective_strict = topology.strict if strict is None else bool(strict)
+    expected_required_cases = (
+        tuple(REQUIRED_WORKLOAD_CASES) if required_cases is None else tuple(required_cases)
+    )
     mesh = build_process_group_mesh(topology)
     stages = (
         tuple(extension_stages)
@@ -1093,6 +1359,7 @@ def aggregate_rank_records(
     all_ranks_recorded = len(missing) == 0 and len(unexpected) == 0 and len(duplicate_ranks) == 0
 
     ordered_records = tuple(by_rank[r] for r in sorted(by_rank.keys()))
+    _validate_host_and_device_identity(topology, ordered_records, errors)
 
     # Verify per-rank mesh membership, case list consistency, errors, and memory truthfulness.
     ref_case_names: tuple[str, ...] | None = None
@@ -1103,6 +1370,10 @@ def aggregate_rank_records(
     npu_peaks: list[int] = []
     transport_peaks: list[int] = []
     collective_workspaces: list[int] = []
+    collective_caps: list[int] = []
+    npu_scopes: set[str] = set()
+    transport_scopes: set[str] = set()
+    collective_scopes: set[str] = set()
     max_wall_ms = 0.0
     active_case_names_all_ranks: dict[str, bool] = {}
 
@@ -1141,8 +1412,25 @@ def aggregate_rank_records(
                 f"reference {list(ref_case_names)}"
             )
 
+        missing_req = [name for name in expected_required_cases if name not in case_names]
+        if missing_req:
+            errors.append(
+                f"rank {rec.global_rank} missing required workload cases: {missing_req}"
+            )
+
         for case in rec.cases:
+            _validate_tensor_digests(rec.global_rank, case, topology, errors)
+            _validate_case_provenance(rec.global_rank, case, topology, errors)
+
             # Memory truthfulness checks.
+            npu_scopes.add(case.memory.npu_peak_memory_scope)
+            if case.memory.transport_buffer_scope:
+                transport_scopes.add(case.memory.transport_buffer_scope)
+            if case.memory.collective_workspace_scope:
+                collective_scopes.add(case.memory.collective_workspace_scope)
+            if case.memory.collective_configured_workspace_cap_bytes is not None:
+                collective_caps.append(int(case.memory.collective_configured_workspace_cap_bytes))
+
             if topology.backend == "gloo":
                 if (
                     case.memory.npu_memory_available
@@ -1210,6 +1498,12 @@ def aggregate_rank_records(
 
             # Collect subgroup collective output digests for cross-rank verification.
             for check_key, digest in case.collective_digest_checks.items():
+                if not isinstance(digest, str) or not _SHA256_HEX_RE.match(digest):
+                    errors.append(
+                        f"rank {rec.global_rank} case {case.case_name!r} collective digest "
+                        f"{check_key!r} is empty or invalid: {digest!r}"
+                    )
+                    continue
                 if check_key.startswith("tp:"):
                     grp = rec.membership.tp_group_ranks
                 elif check_key.startswith("cp:"):
@@ -1246,6 +1540,15 @@ def aggregate_rank_records(
             "zero non-empty active-token workload cases passed; empty-only execution cannot pass"
         )
 
+    workspace_scope_summary = {
+        "npu_peak_memory_scopes": sorted(npu_scopes),
+        "transport_buffer_scopes": sorted(transport_scopes),
+        "collective_workspace_scopes": sorted(collective_scopes),
+        "collective_configured_workspace_cap_bytes": (
+            max(collective_caps) if collective_caps else None
+        ),
+    }
+
     final_status = ValidationStatus.PASSED if not errors else ValidationStatus.FAILED
     return ConfigurationValidationReport(
         topology=topology,
@@ -1270,6 +1573,7 @@ def aggregate_rank_records(
         aggregation_errors=tuple(errors),
         rank_records=ordered_records,
         extension_stages=stages,
+        workspace_accounting_scope=workspace_scope_summary,
     )
 
 
@@ -1294,10 +1598,37 @@ class TopologyValidationReport:
                     f"configuration {cfg.topology.name!r} failed validation or is missing ranks "
                     "and must not be placed in validated_configurations"
                 )
+            if self.strict:
+                if not cfg.topology.strict:
+                    raise TopologyValidationError(
+                        f"configuration {cfg.topology.name!r} ran with strict=False and cannot "
+                        "be placed in validated_configurations of a strict=True report"
+                    )
+                if cfg.total_bit_mismatches > 0:
+                    raise TopologyValidationError(
+                        f"configuration {cfg.topology.name!r} has "
+                        f"{cfg.total_bit_mismatches} bit mismatches and cannot be placed "
+                        "in validated_configurations of a strict=True report"
+                    )
+                if cfg.unexpected_fallback_count > 0:
+                    raise TopologyValidationError(
+                        f"configuration {cfg.topology.name!r} had "
+                        f"{cfg.unexpected_fallback_count} unexpected fallbacks and cannot be "
+                        "placed in validated_configurations of a strict=True report"
+                    )
 
     @property
     def overall_passed(self) -> bool:
-        return len(self.validated_configurations) > 0 and len(self.failed_configurations) == 0
+        if len(self.validated_configurations) == 0 or len(self.failed_configurations) > 0:
+            return False
+        if self.strict and any(
+            not c.topology.strict
+            or c.total_bit_mismatches > 0
+            or c.unexpected_fallback_count > 0
+            for c in self.validated_configurations
+        ):
+            return False
+        return True
 
     def is_certified(self, target: AscendTopologySpec) -> tuple[bool, tuple[str, ...]]:
         """Check whether ``target`` is strictly certified by this report (no generalization)."""
@@ -1536,6 +1867,7 @@ __all__ = [
     "RankGroupMembership",
     "RankValidationRecord",
     "REPORT_SCHEMA_VERSION",
+    "REQUIRED_WORKLOAD_CASES",
     "SUPPORTED_BACKENDS",
     "SUPPORTED_DTYPES",
     "SUPPORTED_REDUCTION_ORDERS",
