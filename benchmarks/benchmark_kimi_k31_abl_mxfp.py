@@ -194,7 +194,7 @@ def _chain(acc, delta, scale):
 
 
 def run_perf(quick: bool) -> dict:
-    shapes = [(64, 4096), (512, 7168)] if quick else [
+    shapes = [(64, 4096), (512, 7168), (4096, 4096)] if quick else [
         (64, 7168), (512, 7168), (4096, 4096), (4096, 7168), (16384, 7168),
     ]  # fmt: skip
     scale = 2.0
@@ -204,33 +204,44 @@ def run_perf(quick: bool) -> dict:
         key = f"M={m} N={n}"
         row: dict = {}
         row["fused CUDA k31_mx_epilogue"] = safe(
-            lambda: bench_ms(lambda: epi.k31_mx_epilogue(acc, delta, scale, check_finite=False))
+            lambda acc=acc, delta=delta: bench_ms(
+                lambda: epi.k31_mx_epilogue(acc, delta, scale, check_finite=False)
+            )
         )
         row["fused CUDA, no re-quant"] = safe(
-            lambda: bench_ms(
+            lambda acc=acc, delta=delta: bench_ms(
                 lambda: epi.k31_mx_epilogue(acc, delta, scale, requant=False, check_finite=False)
             )
         )
         row["CUDA chain (lora_epilogue_add + mxfp8_act_quant)"] = safe(
-            lambda: bench_ms(lambda: _chain(acc, delta, scale))
+            lambda acc=acc, delta=delta: bench_ms(lambda: _chain(acc, delta, scale))
         )
         row["torch golden (unfused)"] = safe(
-            lambda: bench_ms(lambda: epi.k31_mx_epilogue_reference(acc, delta, scale))
+            lambda acc=acc, delta=delta: bench_ms(
+                lambda: epi.k31_mx_epilogue_reference(acc, delta, scale)
+            )
         )
-        fused = epi.k31_mx_epilogue(acc, delta, scale)
-        gold = epi.k31_mx_epilogue_reference(acc, delta, scale)
-        chain_out, chain_mx = _chain(acc, delta, scale)
-        eq = lambda a, b: bool(torch.equal(a.view(torch.int16), b.view(torch.int16)))  # noqa: E731
-        row["byte_equal_to_torch_golden"] = (
-            eq(fused.out, gold.out)
-            and bool(torch.equal(fused.mx.codes, gold.mx.codes))
-            and bool(torch.equal(fused.mx.scales, gold.mx.scales))
-        )
-        row["byte_equal_to_cuda_chain"] = (
-            eq(fused.out, chain_out)
-            and bool(torch.equal(fused.mx.codes, chain_mx.codes))
-            and bool(torch.equal(fused.mx.scales, chain_mx.scales))
-        )
+        try:
+            fused = epi.k31_mx_epilogue(acc, delta, scale)
+            gold = epi.k31_mx_epilogue_reference(acc, delta, scale)
+            chain_out, chain_mx = _chain(acc, delta, scale)
+            if fused.mx is None or gold.mx is None:
+                raise RuntimeError("missing re-quantized payload")
+            eq = lambda a, b: bool(torch.equal(a.view(torch.int16), b.view(torch.int16)))  # noqa: E731
+            row["byte_equal_to_torch_golden"] = (
+                eq(fused.out, gold.out)
+                and bool(torch.equal(fused.mx.codes, gold.mx.codes))
+                and bool(torch.equal(fused.mx.scales, gold.mx.scales))
+            )
+            row["byte_equal_to_cuda_chain"] = (
+                eq(fused.out, chain_out)
+                and bool(torch.equal(fused.mx.codes, chain_mx.codes))
+                and bool(torch.equal(fused.mx.scales, chain_mx.scales))
+            )
+        except (RuntimeError, MemoryError) as exc:
+            row["byte_equal_to_torch_golden"] = row["byte_equal_to_cuda_chain"] = (
+                f"unverified: {type(exc).__name__}: {str(exc)[:160]}"
+            )
         perf["epilogue"][key] = row
         print(f"[perf] {key}: {row}", flush=True)
         torch.cuda.empty_cache()
@@ -287,9 +298,13 @@ def plot_perf(perf: dict, path: Path) -> None:
     axes[0].legend(fontsize=8)
     axes[0].grid(True, axis="y", alpha=0.3)
     for i, k in enumerate(keys[1:], start=1):
-        sp = [perf["epilogue"][c][k] / perf["epilogue"][c][keys[0]] for c in cases
-              if isinstance(perf["epilogue"][c][k], float)]  # fmt: skip
-        axes[1].bar(x[: len(sp)] + (i - 1.5) * 0.4, sp, 0.4, label=f"vs {k}", color=colors[i])
+        sp = []
+        for case in cases:
+            row = perf["epilogue"][case]
+            base, fused = row[k], row[keys[0]]
+            valid = isinstance(base, float) and isinstance(fused, float) and fused > 0 and base > 0
+            sp.append(base / fused if valid else np.nan)
+        axes[1].bar(x + (i - 1.5) * 0.4, sp, 0.4, label=f"vs {k}", color=colors[i])
     axes[1].axhline(1.0, color="black", linewidth=0.8)
     axes[1].set_yscale("log")
     axes[1].set_xticks(x, [c.replace(" ", "\n") for c in cases], fontsize=8)

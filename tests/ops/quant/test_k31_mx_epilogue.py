@@ -48,6 +48,7 @@ def _assert_same(a: mod.MXEpilogueResult, b: mod.MXEpilogueResult) -> None:
     assert torch.equal(_i16(a.out), _i16(b.out)), "BF16 output bytes differ"
     assert (a.mx is None) == (b.mx is None)
     if a.mx is not None:
+        assert b.mx is not None
         assert torch.equal(a.mx.codes, b.mx.codes), "MXFP8 codes differ"
         assert torch.equal(a.mx.scales, b.mx.scales), "E8M0 scales differ"
         assert a.mx.shape == b.mx.shape
@@ -307,3 +308,11 @@ def test_c_extension_rejects_bad_calls_directly():
         _C.k31_mx_epilogue(torch.zeros(4, 64, device=DEV).t())  # non-contiguous
     with pytest.raises(RuntimeError):
         _C.k31_mx_epilogue(torch.zeros(4, 64, device=DEV, dtype=torch.float16))
+
+
+def test_quick_benchmark_produces_roofline_points():
+    from benchmarks.benchmark_kimi_k31_abl_mxfp import roofline_points, run_perf
+
+    points = roofline_points(run_perf(quick=True))
+    assert len(points) == 3
+    assert all(point.seconds > 0 for point in points)
