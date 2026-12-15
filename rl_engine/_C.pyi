@@ -764,3 +764,12 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_rank_slice_provenance_hash(
+    tensor: torch.Tensor,
+    salt: int = 0,
+) -> list[torch.Tensor]: ...
+def k31_ep_token_ownership_map(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    ep_world: int,
+) -> list[torch.Tensor]: ...
