@@ -48,6 +48,17 @@ reproducibility and to the same per-sequence invariances, and the CUDA-vs-Triton
 the block partials of `dq`, `dk`, `dg` and `dbeta` are written to separate slots and summed in ascending block order
 (no atomics).
 
+## State lifecycle (RFC #954 row 23)
+
+`tests/ops/linear_attn/test_gdn_state_lifecycle.py` qualifies the conv and recurrent state around these operators at the
+Qwen3.8-27B geometry, once for the CUDA and once for the Triton operators (operator isolation; the full-model run does not
+inject rollout state): the state bytes after a prompt are the same whether it was prefilled in one pass or fed token by
+token, at every boundary tested; replaying the rollout state at the prompt boundary into a training pass reproduces the
+response outputs and the gradients (`dx`, `da`, `db`, `dv`) of the full pass bitwise (the chunk boundaries of the replay
+coincide with the full pass because the checkpoint interval divides the prompt length); a reused slot only leaks without
+a reset; padding sequences and unused slots keep their bytes; a state built with old weights differs from a fresh one
+until the bank is reset.
+
 ## Validation
 
 ```bash
