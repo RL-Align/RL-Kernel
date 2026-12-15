@@ -27,7 +27,7 @@ from __future__ import annotations
 import socket
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from types import ModuleType, TracebackType
 from typing import Any, Literal
@@ -54,6 +54,7 @@ from rl_engine.reference.attention.cp_attention import (
 
 _DEFAULT_MAX_SIZE_BYTES = 64 * 1024 * 1024
 _DEFAULT_MAX_WORKSPACE_BYTES = 64 * 1024 * 1024
+_DIRECT_STAGING_MAX_BYTES = 256 * 1024
 _REDUCTION_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _INT_SUM_DTYPES = (torch.int32, torch.int64)
 _ORDER_FREE_OPS = ("max", "min", "int_sum")
@@ -569,6 +570,8 @@ class AscendDeterministicCollective:
         self._closed = False
         self._handle = id(self)
         self._workspace: torch.Tensor | None = None
+        self._direct_staging: torch.Tensor | None = None
+        self._direct_staging_views: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] = {}
         self._call_index = 0
         # Native AscendC extension state is lazily initialized only when needed.
         self._npu_ext: ModuleType | None = None
@@ -764,6 +767,53 @@ class AscendDeterministicCollective:
     # ------------------------------------------------------------------ #
     # Public collectives
     # ------------------------------------------------------------------ #
+
+    def _direct_staging_capacity_bytes(self) -> int:
+        """Bound direct staging views by max size, workspace budget, and slot cap."""
+        return min(self.max_size_bytes, self.max_workspace_bytes, _DIRECT_STAGING_MAX_BYTES)
+
+    def prepare_direct_staging_views(
+        self,
+        shapes: Iterable[tuple[int, ...]],
+        *,
+        dtype: torch.dtype,
+    ) -> None:
+        """Materialize stable views of the bounded local direct-staging slot."""
+        self._check_open()
+        if dtype not in _REDUCTION_DTYPES:
+            raise TypeError(f"unsupported direct-staging dtype {dtype}")
+        element_size = torch.empty((), dtype=dtype).element_size()
+        capacity = self._direct_staging_capacity_bytes()
+        prepared: list[tuple[tuple[int, ...], int]] = []
+        for raw_shape in shapes:
+            shape = tuple(int(dim) for dim in raw_shape)
+            numel = 1
+            for dim in shape:
+                if dim < 0:
+                    raise ValueError(f"direct-staging dimensions must be non-negative, got {shape}")
+                numel *= dim
+            size_bytes = numel * element_size
+            if size_bytes > capacity:
+                continue
+            prepared.append((shape, size_bytes))
+        if not prepared:
+            return
+        staging = self._direct_staging
+        if staging is None:
+            staging = torch.zeros(capacity, dtype=torch.uint8, device=self.device)
+            self._direct_staging = staging
+        for shape, size_bytes in prepared:
+            byte_view = staging.narrow(0, 0, size_bytes)
+            self._direct_staging_views[(shape, dtype)] = byte_view.view(dtype).view(shape)
+
+    def direct_staging_view(
+        self,
+        shape: tuple[int, ...],
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        """Return a pre-bound direct-output view, or ``None`` for an uncaptured shape."""
+        return self._direct_staging_views.get((tuple(int(dim) for dim in shape), dtype))
 
     def all_reduce(
         self,
@@ -1687,6 +1737,7 @@ class AscendDeterministicCollective:
         if spec.max_workspace_bytes is not None and expected_kind in (
             CollectiveKind.SUM,
             CollectiveKind.ORDER_FREE,
+            CollectiveKind.MERGE,
         ):
             min_ws = min_gather_workspace_bytes(self.world_size, input.dtype)
             if spec.max_workspace_bytes < min_ws:
@@ -1876,6 +1927,8 @@ class AscendDeterministicCollective:
                     self._npu_ext.deterministic_collective_destroy(handle)
             self._npu_staging = None
             self._workspace = None
+            self._direct_staging = None
+            self._direct_staging_views.clear()
             self._call_index = 0
             self._closed = True
             self._handle = 0
