@@ -26,25 +26,32 @@ def _load_payload(path: Path) -> dict[str, Any]:
 
 def _reconcile_dump_meta(rollout: dict[str, Any], actor: dict[str, Any]) -> tuple[Any, Any, Any]:
     r_wv, a_wv = rollout.get("weight_version"), actor.get("weight_version")
-    if r_wv is None and a_wv is None:
-        raise ValueError("rollout.pt and actor.pt are both missing 'weight_version'")
-    if r_wv is not None and a_wv is not None and r_wv != a_wv:
-        raise ValueError(f"rollout.pt and actor.pt weight_version disagree: {r_wv!r} != {a_wv!r}")
-
     r_mask, a_mask = rollout.get("active_mask"), actor.get("active_mask")
-    if r_mask is not None and a_mask is not None:
-        if not torch.equal(torch.as_tensor(r_mask).cpu(), torch.as_tensor(a_mask).cpu()):
-            raise ValueError("rollout.pt and actor.pt active_mask disagree")
-
     r_prec, a_prec = rollout.get("precision_pair"), actor.get("precision_pair")
-    if r_prec is not None and a_prec is not None and r_prec != a_prec:
+
+    for name, r_val, a_val in (
+        ("active_mask", r_mask, a_mask),
+        ("weight_version", r_wv, a_wv),
+        ("precision_pair", r_prec, a_prec),
+    ):
+        if (r_val is None) != (a_val is None):
+            raise ValueError(
+                f"rollout.pt and actor.pt disagree on presence of {name!r}: "
+                f"rollout={r_val is not None}, actor={a_val is not None}"
+            )
+
+    if r_wv is None:
+        raise ValueError("rollout.pt and actor.pt are both missing 'weight_version'")
+    if r_wv != a_wv:
+        raise ValueError(f"rollout.pt and actor.pt weight_version disagree: {r_wv!r} != {a_wv!r}")
+    if r_mask is not None and not torch.equal(
+        torch.as_tensor(r_mask).cpu(), torch.as_tensor(a_mask).cpu()
+    ):
+        raise ValueError("rollout.pt and actor.pt active_mask disagree")
+    if r_prec is not None and r_prec != a_prec:
         raise ValueError("rollout.pt and actor.pt precision_pair disagree")
 
-    return (
-        r_mask if r_mask is not None else a_mask,
-        r_wv if r_wv is not None else a_wv,
-        r_prec if r_prec is not None else a_prec,
-    )
+    return r_mask, r_wv, r_prec
 
 
 def _compare_one_dir(dump_dir: Path, *, require_release_profile: bool) -> dict[str, Any]:
@@ -70,11 +77,12 @@ def _print_summary(report: dict[str, Any], *, non_bi: bool = False) -> None:
     lp = report["logprobs"]
     wv = report["weight_version"]
     print(f"Qwen4-35B-A3B strict logprob gate: {verdict}")
-    print(
-        f"  weight_version: actor={wv['actor_weight_version']} "
-        f"rollout={wv['rollout_weight_version']} mode={wv['trainer_mode']} "
-        f"acked={wv['refit_acked']}"
-    )
+    if wv is not None:
+        print(
+            f"  weight_version: actor={wv['actor_weight_version']} "
+            f"rollout={wv['rollout_weight_version']} mode={wv['trainer_mode']} "
+            f"acked={wv['refit_acked']}"
+        )
     print(
         f"  selected-token logprobs differ {lp['mismatch_count']} / {lp['tokens_compared']} "
         f"(max |diff|={lp['max_abs_diff']:.3e}, k3_kl={lp['k3_kl']:.3e}, "
