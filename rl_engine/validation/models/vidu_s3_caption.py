@@ -18,10 +18,11 @@ a hash tokenizer so the fixture stays plain text.
 
 from __future__ import annotations
 
+import contextlib
 import pathlib
 import zlib
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -273,6 +274,40 @@ def encode_placement(
     hidden, layers = encode(encoder, ids, mask, with_layers=with_layers)
     n = int(mask[pl.index].sum())
     return hidden[pl.index, :n], tuple(h[pl.index, :n] for h in layers)
+
+
+@contextlib.contextmanager
+def sdpa_calls() -> Iterator[list[dict]]:
+    """Record every ``scaled_dot_product_attention`` call (mask present, shapes) in the block."""
+    seen: list[dict] = []
+    original = F.scaled_dot_product_attention
+
+    def spy(q, k, v, attn_mask=None, *args, **kwargs):
+        seen.append({"mask": attn_mask is not None, "q": list(q.shape), "k": list(k.shape)})
+        return original(q, k, v, attn_mask, *args, **kwargs)
+
+    F.scaled_dot_product_attention = spy  # type: ignore[assignment]
+    try:
+        yield seen
+    finally:
+        F.scaled_dot_product_attention = original  # type: ignore[assignment]
+
+
+def sdpa_call_kinds(
+    encoder: torch.nn.Module, tok: HashTokenizer, texts: Sequence[str], *, max_length: int
+) -> dict:
+    """Whether the attention calls of caption ``texts[0]`` alone vs batched carry a mask."""
+    out = {}
+    for name, batch, padding in (("alone", texts[:1], False), ("batched", texts, True)):
+        ids, mask = tok(batch, max_length=max_length, padding=padding)
+        with sdpa_calls() as calls:
+            encode(encoder, ids, mask)
+        out[name] = {
+            "calls": len(calls),
+            "with_mask": sum(c["mask"] for c in calls),
+            "q_shape": calls[0]["q"] if calls else None,
+        }
+    return out
 
 
 def first_divergence(a: Sequence[Tensor], b: Sequence[Tensor]) -> dict | None:

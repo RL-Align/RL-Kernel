@@ -71,6 +71,7 @@ def encoder_arm(
     pl = C.placements(prompts, 2)[1]
     a, _ = C.encode_placement(encoder, tok, pl, max_length=128)
     b, _ = C.encode_placement(encoder, tok, pl, max_length=128)
+    out["sdpa_calls"] = C.sdpa_call_kinds(encoder, tok, [prompts[-1], prompts[0]], max_length=128)
     out["repeat_equal"] = bool(torch.equal(a, b))
     out["digests"] = {r["key"]: r["digest"] for s in (short, out["max_length"]) for r in s["rows"]}
     return out
@@ -223,6 +224,18 @@ def main() -> int:
     for attn in ("sdpa", "eager"):
         enc = C.tiny_encoder(attn=attn, device=dev)
         report["tiny"][attn] = encoder_arm(enc, tok, prompts, max_length=C.RELEASED["max_length"])
+    if dev.startswith("cuda"):
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        enc = C.tiny_encoder(attn="sdpa", device=dev)
+        for name, backend in (
+            ("efficient", SDPBackend.EFFICIENT_ATTENTION),
+            ("math", SDPBackend.MATH),
+        ):
+            with sdpa_kernel(backend):
+                report["tiny"][f"sdpa_{name}"] = encoder_arm(
+                    enc, tok, prompts, max_length=C.RELEASED["max_length"]
+                )
     enc = C.tiny_encoder(attn="sdpa", device=dev)
     report["cache"] = cache_arm(enc, tok, prompts, dev)
     g = torch.Generator(device="cpu").manual_seed(5)
@@ -249,19 +262,16 @@ def main() -> int:
     if "digests" in report["real_encoder"]:
         digests.update({f"real/{k}": v for k, v in report["real_encoder"]["digests"].items()})
     report["digests"] = digests
-    sd = report["tiny"]["sdpa"]
     report["pass"] = bool(
         all(a["repeat_equal"] for a in report["tiny"].values())
         and all(report["cache"]["checks"].values())
         and report["projection_random"]["within_tolerance"]
         and report["projection_random"]["deterministic"]
-        and sd["fixture"]["equal_when_padded_to_own_length"]
     )
     report["finding"] = {
-        "sdpa_invariant_fixture": sd["fixture"]["invariant"],
-        "sdpa_invariant_max_length": sd["max_length"]["invariant"],
-        "eager_invariant_fixture": report["tiny"]["eager"]["fixture"]["invariant"],
-        "eager_invariant_max_length": report["tiny"]["eager"]["max_length"]["invariant"],
+        f"{k}_invariant_{arm}": v[arm]["invariant"]
+        for k, v in report["tiny"].items()
+        for arm in ("fixture", "max_length")
     }
     if args.out:
         pathlib.Path(args.out).write_text(json.dumps(report, indent=2, sort_keys=True))

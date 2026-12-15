@@ -232,3 +232,14 @@ def test_gate_compare_mode(tmp_path):
     spec.loader.exec_module(gate)
     assert gate.long_prompt(["a b c"], 100).split()[:3] == ["a", "b", "c"]
     assert len(gate.long_prompt(["a b c"], 100).split()) > 100
+
+
+def test_alone_caption_attends_without_mask_batched_with_mask(prompts):
+    """The released single-string path has no mask; any batch carries one (different kernel)."""
+    kinds = C.sdpa_call_kinds(
+        C.tiny_encoder(attn="sdpa"), C.HashTokenizer(), [prompts[-1], prompts[0]], max_length=128
+    )
+    assert kinds["alone"]["calls"] == kinds["batched"]["calls"] == 4
+    assert kinds["alone"]["with_mask"] == 0
+    assert kinds["batched"]["with_mask"] == 4
+    assert kinds["alone"]["q_shape"][0] == 1 and kinds["batched"]["q_shape"][0] == 2
