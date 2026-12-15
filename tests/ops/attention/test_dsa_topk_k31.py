@@ -306,3 +306,11 @@ def test_wide_rows_hit_split_bucket_path_and_match_golden(kind, width):
     starts = torch.tensor([0, 1, 5], dtype=torch.int32).cuda()
     cuda, gold = _both(s, starts, ends)
     assert torch.equal(cuda, gold)
+
+
+def test_auto_threads_device_zero(monkeypatch):
+    from rl_engine.ops.attention import dsa_topk
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(dsa_topk, "_sm_count", lambda index: 8 if index == 0 else 1)
+    assert dsa_topk._auto_threads(torch.empty(4, 32, device="cuda:0")) == 512

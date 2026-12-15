@@ -56,7 +56,6 @@ CHUNK = 2048  # NeMo KimiDSAIndexer._query_chunk_size
 ACTIVE_FRACTION = 0.25  # share of keys any query head fires on; the rest score exactly 0
 ATT_DIM = 64
 CONTRACT = DSATopKContract(top_k=TOPK)
-HBM_BYTES_PER_S = 3.35e12  # H100 SXM HBM3 peak
 COLORS = {"native": "#d1495b", "cross": "#edae49", "strict": "#00798c"}
 LABELS = {
     "native": "torch.topk train vs torch.topk rollout",
@@ -301,28 +300,33 @@ def run_perf(quick):
             lens = torch.full((N,), W, dtype=torch.int32, device=DEV)
             zeros, out = torch.zeros_like(lens), torch.empty(N, TOPK, dtype=torch.int32, device=DEV)
             row = perf["decode"].setdefault(f"N={N} W={W}", {})
-            row["torch.topk"] = safe(lambda: bench_ms(lambda: x.topk(TOPK, dim=-1)))
+            buffers = (x.new_empty(N, TOPK), torch.empty_like(out, dtype=torch.long))
+            row["torch.topk"] = safe(
+                lambda x=x, buffers=buffers: bench_ms(lambda: x.topk(TOPK, dim=-1, out=buffers))
+            )
             kw = dict(contract=CONTRACT, out=out, zero_starts=zeros, check_ranges=False)
-            row["stable_topk"] = safe(lambda: bench_ms(lambda: dsa_topk_decode(x, lens, **kw)))
+            row["stable_topk"] = safe(
+                lambda x=x, lens=lens, kw=kw: bench_ms(lambda: dsa_topk_decode(x, lens, **kw))
+            )
             sweep = perf["threads"].setdefault(f"N={N} W={W}", {})
             for th in (0, 256, 512, 1024):
                 sweep[str(th or "auto")] = safe(
-                    lambda th=th: bench_ms(
+                    lambda th=th, x=x, lens=lens, out=out, zeros=zeros: bench_ms(
                         lambda: dsa_topk_decode(x, lens, contract=CONTRACT, out=out, threads=th,
                                                 zero_starts=zeros, check_ranges=False)
                     )  # fmt: skip
                 )
-            sweep["hbm_floor_1pass"] = N * W * 4 / HBM_BYTES_PER_S * 1e3
+            sweep["hbm_floor_1pass"] = N * W * 4 / device_roofs().hbm_bytes_per_s * 1e3
             print(f"[perf] decode N={N} W={W}: {row}", flush=True)
     for T in Ts:
         scores = make_scores(T, seed=T)
         starts, ends, _ = packed_causal_ranges(torch.tensor([0, T]), device=DEV)
         row = perf["prefill"].setdefault(f"T={T}", {})
         row["torch.topk (2048-query chunks)"] = safe(
-            lambda: bench_ms(lambda: torch_topk_chunked(scores))
+            lambda scores=scores: bench_ms(lambda: torch_topk_chunked(scores))
         )
         row["stable_topk"] = safe(
-            lambda: bench_ms(
+            lambda scores=scores, starts=starts, ends=ends: bench_ms(
                 lambda: dsa_topk_select(scores, starts, ends, contract=CONTRACT, check_ranges=False)
             )
         )
@@ -358,7 +362,7 @@ def plot_consistency(abl, path):
         vals = [runs[L][name]["fraction_queries_differing"] for L in lengths]
         bars = ax.bar(xs + (j - 1) * 0.27, [max(v, 1e-6) for v in vals], 0.27,
                       color=COLORS[name], label=LABELS[name])  # fmt: skip
-        for b, v in zip(bars, vals):
+        for b, v in zip(bars, vals, strict=True):
             ax.annotate(f"{v:.3f}" if v else "0", (b.get_x() + b.get_width() / 2, b.get_height()),
                         ha="center", va="bottom", fontsize=9)  # fmt: skip
     ax.set_yscale("log")
@@ -511,7 +515,7 @@ def write_summary(abl, perf, path, roof_lines=None):
         keys = ["auto", "256", "512", "1024", "hbm_floor_1pass"]
         L += ["Launch-shape sweep for `stable_topk` decode (ms; every shape returns identical "
               "bytes, verified by tests) vs the HBM floor for reading the scores once at "
-              f"{HBM_BYTES_PER_S / 1e12:.2f} TB/s:", "",
+              f"{device_roofs().hbm_bytes_per_s / 1e12:.2f} TB/s:", "",
               "| case | threads=auto | 256 | 512 | 1024 | HBM floor (1 pass) | auto / floor |",
               "|---|---|---|---|---|---|---|"]  # fmt: skip
         for case, row in perf["threads"].items():
@@ -521,13 +525,9 @@ def write_summary(abl, perf, path, roof_lines=None):
             L.append(f"| {case} | " + " | ".join(cells) + f" | {ratio} |")
         L.append("")
         L += [
-            "Reading the numbers: `stable_topk` launches one block per row, so it is latency "
-            "bound (flat in the row count up to the SM count, 100-1000x above the HBM floor), "
-            "not bandwidth bound: with <= 128 rows it reaches 0.1-15% of the measured copy "
-            "roof (decode N=1 sits at the latency floor of its multi-pass radix select). It "
-            "makes 2-3 passes over the row (histogram, gather, plus one extra split pass when "
-            "the k-th key's bucket holds more than 2048 keys, e.g. rows >= 128K). "
-            "Timings use the allocation-free hot path "
+            "Decode uses preallocated buffers for both operators. torch.topk also writes "
+            "values and int64 indices and does not guarantee stable ties. "
+            "Strict timings use the allocation-free hot path "
             "(`out=`, `zero_starts=`, `check_ranges=False`) and precomputed ranges.",
             "",
         ]
