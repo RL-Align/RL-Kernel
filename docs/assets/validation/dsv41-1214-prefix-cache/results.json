@@ -1,0 +1,262 @@
+{
+  "task": "07_cuda_multiturn_prefix_cache",
+  "device": "H20 96GB HBM3",
+  "measured_copy_bw_gb_s": 3335.6295926351995,
+  "scope_note": "Single-GPU H20 SM90 qualification on full-topology 7-layer DSv4.1 model (WINDOW + FULL r2/Engram + REUSE r2 + FULL r1/L20-candidates + REUSE r1 + REINDEX r1 + REUSE r1). Full 40-layer EP4 qualification stays on 4xH200 gate #06.",
+  "consistency_rows": [
+    {
+      "row": "A0_even_hit_P128",
+      "expect": "bitwise",
+      "prefix_len": 128,
+      "suffix_tokens": 64,
+      "logprob_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "hidden_diff_cells": 0,
+      "ok": true
+    },
+    {
+      "row": "A0_odd_hit_P127",
+      "expect": "bitwise",
+      "prefix_len": 127,
+      "suffix_tokens": 64,
+      "logprob_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "hidden_diff_cells": 0,
+      "ok": true
+    },
+    {
+      "row": "A0_odd_hit_P191",
+      "expect": "bitwise",
+      "prefix_len": 191,
+      "suffix_tokens": 64,
+      "logprob_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "hidden_diff_cells": 0,
+      "ok": true
+    },
+    {
+      "row": "A0_engram_P3",
+      "expect": "bitwise",
+      "prefix_len": 3,
+      "suffix_tokens": 64,
+      "logprob_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "hidden_diff_cells": 0,
+      "ok": true
+    },
+    {
+      "row": "A0_parallel_toolcall",
+      "expect": "bitwise",
+      "prefix_len": 177,
+      "suffix_tokens": 66,
+      "logprob_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "hidden_diff_cells": 0,
+      "ok": true
+    },
+    {
+      "row": "A0_hit_decode_graph",
+      "expect": "bitwise",
+      "prefix_len": 243,
+      "suffix_tokens": 8,
+      "logprob_mismatches": 0,
+      "max_abs_diff": 0.0,
+      "mean_abs_diff": 0.0,
+      "hidden_diff_cells": 0,
+      "ok": true
+    },
+    {
+      "row": "A1_drop_r2_carry",
+      "expect": "drift",
+      "prefix_len": 127,
+      "suffix_tokens": 64,
+      "logprob_mismatches": 64,
+      "max_abs_diff": 1.0927371978759766,
+      "mean_abs_diff": 0.21782302856445312,
+      "hidden_diff_cells": 324881,
+      "ok": true
+    },
+    {
+      "row": "A2_drop_engram_lb",
+      "expect": "drift",
+      "prefix_len": 128,
+      "suffix_tokens": 64,
+      "logprob_mismatches": 64,
+      "max_abs_diff": 1.2630043029785156,
+      "mean_abs_diff": 0.2749730348587036,
+      "hidden_diff_cells": 325606,
+      "ok": true
+    }
+  ],
+  "prefill_hit_vs_miss": [
+    {
+      "prefix_len": 255,
+      "suffix_len": 64,
+      "total_len": 319,
+      "miss_ms": 30.91663932800293,
+      "hit_ms": 26.280384063720703,
+      "ttft_speedup": 1.176415049834924,
+      "miss_tok_s": 10318.068423144034,
+      "hit_effective_tok_s": 12138.330978213142
+    },
+    {
+      "prefix_len": 511,
+      "suffix_len": 64,
+      "total_len": 575,
+      "miss_ms": 41.95951843261719,
+      "hit_ms": 27.319616317749023,
+      "ttft_speedup": 1.535875099583917,
+      "miss_tok_s": 13703.68444345692,
+      "hit_effective_tok_s": 21047.14770926097
+    },
+    {
+      "prefix_len": 1023,
+      "suffix_len": 64,
+      "total_len": 1087,
+      "miss_ms": 64.6137924194336,
+      "hit_ms": 25.916736602783203,
+      "ttft_speedup": 2.4931299572838466,
+      "miss_tok_s": 16823.033586139856,
+      "hit_effective_tok_s": 41942.00900599757
+    },
+    {
+      "prefix_len": 2047,
+      "suffix_len": 64,
+      "total_len": 2111,
+      "miss_ms": 110.0913314819336,
+      "hit_ms": 25.70889663696289,
+      "ttft_speedup": 4.2822270063371795,
+      "miss_tok_s": 19174.988362697957,
+      "hit_effective_tok_s": 82111.65301294634
+    }
+  ],
+  "post_hit_decode_graphs": {
+    "B=1": {
+      "batch": 1,
+      "eager_ms": 23.014816284179688,
+      "graph_ms": 5.908512115478516,
+      "speedup": 3.895196596768893,
+      "graph_tok_s": 169.24734695564086
+    },
+    "B=8": {
+      "batch": 8,
+      "eager_ms": 23.99286460876465,
+      "graph_ms": 7.473311901092529,
+      "speedup": 3.2104728032637193,
+      "graph_tok_s": 1070.4758620914074
+    },
+    "B=16": {
+      "batch": 16,
+      "eager_ms": 24.370655059814453,
+      "graph_ms": 8.58579158782959,
+      "speedup": 2.8384866800587147,
+      "graph_tok_s": 1863.543953556955
+    }
+  },
+  "roofline": [
+    {
+      "label": "MISS cold prefill T=319",
+      "flop_per_byte": 105.83062794506937,
+      "gflop_per_s": 25286.007233907785,
+      "gb_per_s": 238.92901067385054,
+      "bound": "compute",
+      "pct_of_roof": 17.085140022910664,
+      "pct_of_measured_roof": 17.085140022910664
+    },
+    {
+      "label": "HIT suffix q=64 (P=255)",
+      "flop_per_byte": 21.882232462877624,
+      "gflop_per_s": 5968.017948128677,
+      "gb_per_s": 272.73350460256705,
+      "bound": "memory",
+      "pct_of_roof": 6.818337615064175,
+      "pct_of_measured_roof": 8.17637261657411
+    },
+    {
+      "label": "MISS cold prefill T=575",
+      "flop_per_byte": 202.99268037118281,
+      "gflop_per_s": 36801.713348541,
+      "gb_per_s": 181.29576535098272,
+      "bound": "compute",
+      "pct_of_roof": 24.866022532797974,
+      "pct_of_measured_roof": 24.866022532797974
+    },
+    {
+      "label": "HIT suffix q=64 (P=511)",
+      "flop_per_byte": 23.97951868919611,
+      "gflop_per_s": 6291.237304102865,
+      "gb_per_s": 262.35878149369864,
+      "bound": "memory",
+      "pct_of_roof": 6.558969537342466,
+      "pct_of_measured_roof": 7.8653451831991665
+    },
+    {
+      "label": "MISS cold prefill T=1087",
+      "flop_per_byte": 370.79931878264466,
+      "gflop_per_s": 46182.12021739364,
+      "gb_per_s": 124.54747859033878,
+      "bound": "compute",
+      "pct_of_roof": 31.20413528202273,
+      "pct_of_measured_roof": 31.20413528202273
+    },
+    {
+      "label": "HIT suffix q=64 (P=1023)",
+      "flop_per_byte": 24.512032770097285,
+      "gflop_per_s": 6779.0558913629775,
+      "gb_per_s": 276.5603307952852,
+      "bound": "memory",
+      "pct_of_roof": 6.914008269882132,
+      "pct_of_measured_roof": 8.29109837033189
+    },
+    {
+      "label": "MISS cold prefill T=2111",
+      "flop_per_byte": 649.0670468923614,
+      "gflop_per_s": 52638.64054000466,
+      "gb_per_s": 81.09892620805633,
+      "bound": "compute",
+      "pct_of_roof": 35.56664901351666,
+      "pct_of_measured_roof": 35.56664901351666
+    },
+    {
+      "label": "HIT suffix q=64 (P=2047)",
+      "flop_per_byte": 24.512032770097285,
+      "gflop_per_s": 6833.8602170659,
+      "gb_per_s": 278.7961439657775,
+      "bound": "memory",
+      "pct_of_roof": 6.969903599144439,
+      "pct_of_measured_roof": 8.358126591193965
+    },
+    {
+      "label": "Post-HIT decode graph B=1",
+      "flop_per_byte": 1.374981246436823,
+      "gflop_per_s": 444.7365774398834,
+      "gb_per_s": 323.4491951016714,
+      "bound": "memory",
+      "pct_of_roof": 8.086229877541786,
+      "pct_of_measured_roof": 9.696795945683572
+    },
+    {
+      "label": "Post-HIT decode graph B=8",
+      "flop_per_byte": 8.425078139363853,
+      "gflop_per_s": 2812.923095706309,
+      "gb_per_s": 333.87501565875124,
+      "bound": "memory",
+      "pct_of_roof": 8.346875391468782,
+      "pct_of_measured_roof": 10.009355247234891
+    },
+    {
+      "label": "Post-HIT decode graph B=16",
+      "flop_per_byte": 13.293878735132,
+      "gflop_per_s": 4896.893066400214,
+      "gb_per_s": 368.3569832376383,
+      "bound": "memory",
+      "pct_of_roof": 9.208924580940955,
+      "pct_of_measured_roof": 11.043102149319598
+    }
+  ]
+}

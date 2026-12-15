@@ -130,6 +130,16 @@ def ngram_windows(sequences: list[Tensor], positions: list[Tensor], max_ngram: i
     return torch.cat(rows)
 
 
+def prefix_lookback_windows(prefix_ids: Tensor, suffix_ids: Tensor, max_ngram: int) -> Tensor:
+    """int64 ``[len(suffix_ids), max_ngram]`` windows for ``suffix_ids`` immediately following
+    a cached ``prefix_ids`` boundary (exact 2/3/4-gram carry across prefix-cache HITs)."""
+    dev = suffix_ids.device
+    full = torch.cat([prefix_ids.to(dev).long(), suffix_ids.long()])
+    start = int(prefix_ids.shape[0])
+    pos = torch.arange(start, start + int(suffix_ids.shape[0]), device=dev)
+    return ngram_windows([full], [pos], max_ngram)
+
+
 @dataclass
 class EngramWeights:
     table: Tensor  # E4M3 [rows, head_dim], on the device or in host memory
