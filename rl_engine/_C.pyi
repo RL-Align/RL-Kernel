@@ -806,6 +806,19 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def k31_lora_epilogue_add(
+    y_base: torch.Tensor, delta: torch.Tensor, scale: float
+) -> torch.Tensor: ...
+def k31_grouped_expert_lora_down(
+    x: torch.Tensor, lora_a: torch.Tensor, expert_ids: torch.Tensor
+) -> torch.Tensor: ...
+def k31_grouped_expert_lora_up_add(
+    y_base: torch.Tensor,
+    h: torch.Tensor,
+    lora_b: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scale: float,
+) -> torch.Tensor: ...
 def k31_fixture_synth_bf16(
     num_rows: int,
     cols: int,
@@ -840,3 +853,19 @@ def k31_miles_base_weight_freeze_guard(
     base_weight: torch.Tensor,
     salt: int = 0,
 ) -> torch.Tensor: ...
+def k31_det_fixed_order_reduce(
+    partials: torch.Tensor,
+    rank_order: torch.Tensor | None = None,
+    schedule_mode: int = 0,
+) -> torch.Tensor: ...
+def k31_pack_unpack_reorder(src: torch.Tensor, row_map: torch.Tensor) -> torch.Tensor: ...
+def k31_parallel_schedule_diff(a: torch.Tensor, b: torch.Tensor) -> list[torch.Tensor]: ...
+def k31_rank_slice_provenance_hash(
+    tensor: torch.Tensor,
+    salt: int = 0,
+) -> list[torch.Tensor]: ...
+def k31_ep_token_ownership_map(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    ep_world: int,
+) -> list[torch.Tensor]: ...

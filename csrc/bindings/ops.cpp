@@ -383,6 +383,22 @@ torch::Tensor k31_miles_adapter_shard_audit(
 torch::Tensor k31_miles_base_weight_freeze_guard(
     torch::Tensor base_weight,
     int64_t salt);
+
+// Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
+torch::Tensor k31_det_fixed_order_reduce(
+    torch::Tensor partials,
+    c10::optional<torch::Tensor> rank_order,
+    int64_t schedule_mode);
+torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map);
+std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b);
+// Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
+    torch::Tensor tensor,
+    int64_t salt);
+std::vector<torch::Tensor> k31_ep_token_ownership_map(
+    torch::Tensor topk_ids,
+    int64_t num_experts,
+    int64_t ep_world);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -772,6 +788,13 @@ void dsv4_ds_mla_gather(torch::Tensor cache, int64_t block_size, torch::Tensor s
                         torch::Tensor out);
 void dsv4_save_states(torch::Tensor kv, torch::Tensor score, torch::Tensor ape,
                       torch::Tensor positions, torch::Tensor state, torch::Tensor slots);
+// Kimi-K3.1 unmerged all-linear & routed-expert LoRA (csrc/cuda/lora/k31_unmerged_lora.cu)
+torch::Tensor k31_lora_epilogue_add_cuda(torch::Tensor y_base, torch::Tensor delta, double scale);
+torch::Tensor k31_grouped_expert_lora_down_cuda(torch::Tensor x, torch::Tensor lora_a,
+                                                torch::Tensor expert_ids);
+torch::Tensor k31_grouped_expert_lora_up_add_cuda(torch::Tensor y_base, torch::Tensor h,
+                                                  torch::Tensor lora_b, torch::Tensor expert_ids,
+                                                  double scale);
 // DSv4 selected-token log-probability (csrc/cuda/logprob/dsv4_logprob.cu)
 std::vector<torch::Tensor> dsv4_logprob_tile_stats(torch::Tensor z, int64_t tile_len,
                                                    double temperature);
@@ -848,6 +871,13 @@ void dsv4_router_topk(torch::Tensor logits, std::optional<torch::Tensor> bias,
 void dsv4_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Tensor d_weights,
                              torch::Tensor gate_weight, double routed_scaling_factor,
                              torch::Tensor dx);
+// Kimi-K3.1 router (same file; RFC #924 item 20)
+torch::Tensor k31_gate_gemm(torch::Tensor hidden, torch::Tensor weight, int64_t config);
+void k31_router_topk(torch::Tensor logits, torch::Tensor bias, double routed_scaling_factor,
+                     torch::Tensor weights, torch::Tensor ids);
+void k31_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Tensor d_weights,
+                            torch::Tensor gate_weight, double routed_scaling_factor,
+                            torch::Tensor dx);
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
@@ -887,6 +917,8 @@ std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
+// Kimi-K3.1 MoE combine / fan-in, any slot count <= 32 (csrc/cuda/moe/k31_moe_combine.cu)
+void k31_moe_combine(torch::Tensor rows, torch::Tensor inv, torch::Tensor out);
 // DSv4 indexer stable per-row top-k (csrc/cuda/topk/stable_topk.cu)
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
@@ -988,6 +1020,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("routed_scaling_factor"), py::arg("weights"), py::arg("ids"));
     m.def("dsv4_router_backward_dx", &dsv4_router_backward_dx,
           "DSv4 router backward: dL/dweights -> dX through the frozen gate (six-row gather)");
+    m.def("k31_router_topk", &k31_router_topk,
+          "Kimi-K3.1 router (k31-router-sigmoid-top16-v1): sigmoid, top-16 of 896 with the "
+          "selection bias, renormalised weights",
+          py::arg("logits"), py::arg("bias"), py::arg("routed_scaling_factor"), py::arg("weights"),
+          py::arg("ids"));
+    m.def("k31_gate_gemm", &k31_gate_gemm,
+          "Kimi-K3.1 gate GEMM (k31-gate-gemm-fp32-v1): tile- and batch-invariant FP32 logits",
+          py::arg("hidden"), py::arg("weight"), py::arg("config") = -1);
+    m.def("k31_router_backward_dx", &k31_router_backward_dx,
+          "Kimi-K3.1 router backward: dL/dweights -> dX through the frozen gate (16-row gather)");
     m.def("mxfp8_act_quant_forward", &mxfp8_act_quant_forward_cuda,
           "MXFP8 (E4M3 + block-32 E8M0) activation quantization; "
           "returns {codes, scales, nonfinite_flag}",
@@ -1019,6 +1061,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "DSv4 MoE combine / dX fan-in: slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
           py::arg("out"));
+    m.def("k31_moe_combine", &k31_moe_combine,
+          "Kimi-K3.1 MoE combine / dX fan-in: fixed slot-order FP32 sum of S dispatched rows",
+          py::arg("rows"), py::arg("inv"), py::arg("out"));
     m.def("stable_topk_per_row_out", &stable_topk_per_row_out,
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
@@ -1032,6 +1077,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("situ_glu_bwd", &situ_glu_bwd_cuda, "Strict SiTU-GLU backward (situ-glu-cuda-v1)",
           py::arg("x"), py::arg("w"), py::arg("dout"), py::arg("beta"), py::arg("linear_beta"),
           py::arg("dx"), py::arg("dw"));
+    m.def("k31_lora_epilogue_add", &k31_lora_epilogue_add_cuda,
+          "Kimi-K3.1 fused unmerged LoRA epilogue: BF16(FP32(y_base) + scale * delta)");
+    m.def("k31_grouped_expert_lora_down", &k31_grouped_expert_lora_down_cuda,
+          "Kimi-K3.1 batch-invariant grouped routed-expert LoRA down projection h = BF16(x @ A[e]^T)");
+    m.def("k31_grouped_expert_lora_up_add", &k31_grouped_expert_lora_up_add_cuda,
+          "Kimi-K3.1 batch-invariant grouped routed-expert LoRA up projection + residual epilogue");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_SM90)
@@ -1379,6 +1430,35 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Kimi-K3.1 frozen MXFP4/BF16 base weight digest + non-finite guard CUDA",
         py::arg("base_weight"),
         py::arg("salt") = 0);
+    // Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
+    m.def(
+        "k31_det_fixed_order_reduce",
+        &k31_det_fixed_order_reduce,
+        "Kimi-K3.1 deterministic fixed-order / schedule-variant reduction CUDA",
+        py::arg("partials"),
+        py::arg("rank_order") = py::none(),
+        py::arg("schedule_mode") = 0);
+    m.def(
+        "k31_pack_unpack_reorder",
+        &k31_pack_unpack_reorder,
+        "Kimi-K3.1 vectorized pack/unpack/batch-reorder CUDA");
+    m.def(
+        "k31_parallel_schedule_diff",
+        &k31_parallel_schedule_diff,
+        "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
+#endif
+#if !defined(USE_ROCM)
+    // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+    m.def(
+        "k31_rank_slice_provenance_hash",
+        &k31_rank_slice_provenance_hash,
+        "Kimi-K3.1 streaming order-sensitive rank-slice provenance hash + non-finite guard CUDA",
+        py::arg("tensor"),
+        py::arg("salt") = 0);
+    m.def(
+        "k31_ep_token_ownership_map",
+        &k31_ep_token_ownership_map,
+        "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(

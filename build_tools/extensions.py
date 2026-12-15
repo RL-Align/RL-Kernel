@@ -250,6 +250,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
             cuda_sources.append("csrc/cuda/integration/k31_miles_mode_switch.cu")
             cuda_sources.append("csrc/cuda/integration/k31_miles_weight_sync_audit.cu")
+            cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
+            cuda_sources.append("csrc/cuda/ablation/k31_parallel_batch_ablation.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
@@ -281,6 +283,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
+            # Kimi-K3.1 MoE combine / fan-in (16 routed + shared rows, fixed slot order).
+            cuda_sources.append("csrc/cuda/moe/k31_moe_combine.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
             # Kimi-K3.1 KDA q/k/v short convolution (k31-kda-short-conv-v1, RFC #924 item 27).
@@ -293,6 +297,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/utils/k31_fixture_synth.cu")
             # Kimi-K3.1 strict KDA recurrence (kda-recurrent-cuda-v1).
             cuda_sources.append("csrc/cuda/linear_attn/kda_recurrent.cu")
+            # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).
+            cuda_sources.append("csrc/cuda/lora/k31_unmerged_lora.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
