@@ -27,12 +27,23 @@ def main() -> None:
     ap.add_argument("--moe-intermediate", type=int, default=256, help="2304 in the release")
     ap.add_argument("--shard-gib", type=float, default=4.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--with-vision-multishard",
+        action="store_true",
+        help="emit synthetic BF16 vision/aligner tensors in 1214 multi-shard layout",
+    )
+    ap.add_argument(
+        "--vision-layers",
+        type=int,
+        default=4,
+        help="ViT blocks to include with --with-vision-multishard (default 4, release 32)",
+    )
     args = ap.parse_args()
 
     from safetensors.torch import save_file
 
     from rl_engine.models.deepseek_v41 import Dsv41Config, toy_config
-    from rl_engine.models.deepseek_v41.loader import random_checkpoint
+    from rl_engine.models.deepseek_v41.loader import random_checkpoint, random_vision_checkpoint
 
     meta, out = pathlib.Path(args.meta), pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -60,6 +71,22 @@ def main() -> None:
             size = 0
         shards[-1][name] = t
         size += nbytes
+    if args.with_vision_multishard:
+        v_tensors = random_vision_checkpoint(n_layers=args.vision_layers, seed=args.seed + 101)
+        # Mirror 1214's layout: patch_embed/norm/aligner in shard 1, delimiters in shard 2,
+        # and 1 ViT block per dedicated shard starting at shard 3.
+        while len(shards) < 2 + args.vision_layers:
+            shards.append({})
+        for vname, vt in v_tensors.items():
+            vt = vt.contiguous().cpu()
+            if vname.startswith(("image_start", "image_end", "image_newline")):
+                shards[1][vname] = vt
+            elif vname.startswith("vision.blocks."):
+                blk = int(vname.split(".")[2])
+                shards[2 + blk][vname] = vt
+            else:
+                shards[0][vname] = vt
+        tensors = {**tensors, **v_tensors}
     weight_map, total = {}, 0
     for i, shard in enumerate(shards):
         fname = f"model-{i + 1:05d}-of-{len(shards):05d}.safetensors"

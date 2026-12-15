@@ -1,0 +1,141 @@
+{
+  "task": "01_checkpoint_identity_1214",
+  "revisions": [
+    {
+      "tag": "0909",
+      "release_date": "2026-09-09",
+      "hf_repo_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "hf_revision": "314113f8a7dadb388215396ba5fbee2c610a04d6",
+      "modelscope_repo_id": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "modelscope_revision": "master",
+      "config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+      "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+      "index_sha256": "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8",
+      "model_00001_bytes": 970533624,
+      "model_00001_sha256": "886aebdafa08cc27bbae2165ed35bdfe0de9370bf88c1411283c155c6ae4ff89",
+      "engram_l1_sha256": "824db4881320407ac340736d14dcee5ecd748c27d0f5836b8127ecc2e3781b0f",
+      "engram_l14_sha256": "976330f4954338e1ad8b508c32aa912032c7ad908959fd53c8307650fe4520ed",
+      "vision_blocks_layout": "single_shard_00001",
+      "prompt_contract": "tokenizer_encode",
+      "num_shards": 48,
+      "num_tensors": 96085,
+      "total_size_bytes": 510286023000
+    },
+    {
+      "tag": "1017",
+      "release_date": "2026-10-17",
+      "hf_repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "hf_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+      "modelscope_repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "modelscope_revision": "master",
+      "config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+      "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+      "index_sha256": "74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8",
+      "model_00001_bytes": 970533624,
+      "model_00001_sha256": "13bd121075f0b68cb7e8e8021a1011d42a81a83f557a2602fd9c07d52fddb0ec",
+      "engram_l1_sha256": "76a05106ece259be83d1bfea0dcb54f23377864ee60fd321690f35e6698a2af5",
+      "engram_l14_sha256": "9dc51433e195bc78b5ad846b68643cc0351d3b174e5e4309222d3b7402c83afd",
+      "vision_blocks_layout": "single_shard_00001",
+      "prompt_contract": "tokenizer_encode",
+      "num_shards": 48,
+      "num_tensors": 96085,
+      "total_size_bytes": 510286023000
+    },
+    {
+      "tag": "1214",
+      "release_date": "2026-12-14",
+      "hf_repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "hf_revision": "8108c1f477ea07125394e8be834696f6f9b13cfe",
+      "modelscope_repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "modelscope_revision": "master",
+      "config_sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+      "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+      "index_sha256": "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e",
+      "model_00001_bytes": 148030088,
+      "model_00001_sha256": "17a6baca72a616b1de7f0764b0a28795d8478f4e87542b98a3255916963afab5",
+      "engram_l1_sha256": "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf",
+      "engram_l14_sha256": "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead",
+      "vision_blocks_layout": "multishard_00003_00034",
+      "prompt_contract": "prompt_boundary_v1",
+      "num_shards": 48,
+      "num_tensors": 96085,
+      "total_size_bytes": 510286023000
+    }
+  ],
+  "probes": [
+    {
+      "probe": "release_config_sha256_0909",
+      "expect": "pass",
+      "ok": true
+    },
+    {
+      "probe": "release_config_sha256_1017",
+      "expect": "pass",
+      "ok": true
+    },
+    {
+      "probe": "release_config_sha256_1214",
+      "expect": "pass",
+      "ok": true
+    },
+    {
+      "probe": "tampered_config_rejected",
+      "expect": "reject",
+      "ok": true
+    },
+    {
+      "probe": "missing_tokenizer_rejected",
+      "expect": "reject",
+      "ok": true
+    },
+    {
+      "probe": "real_1214_metadata_verified",
+      "expect": "pass",
+      "ok": true
+    },
+    {
+      "probe": "cross_revision_1214_as_1017_rejected",
+      "expect": "reject",
+      "ok": true
+    }
+  ],
+  "real_1214_metadata_verified": true,
+  "real_1214_verified_files": {
+    "config.json": {
+      "size_bytes": 3311,
+      "sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879"
+    },
+    "tokenizer.json": {
+      "size_bytes": 6367257,
+      "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"
+    },
+    "model.safetensors.index.json": {
+      "size_bytes": 7470294,
+      "sha256": "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e"
+    },
+    "tokenizer_config.json": {
+      "size_bytes": 801,
+      "sha256": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547"
+    },
+    "chat_template.jinja": {
+      "size_bytes": 17077,
+      "sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910"
+    },
+    "encoding/encoding.py": {
+      "size_bytes": 43858,
+      "sha256": "bd194ea0bb5f65f0ceb16d9c7264edcc78e7abfee39b3722d943813626c5487f"
+    },
+    "inference/generate.py": {
+      "size_bytes": 8781,
+      "sha256": "6ebc1484a2d5506255d1111687b7f1c27a3ff8434319d074be4dc1ece3088a80"
+    },
+    "inference/image_processor.py": {
+      "size_bytes": 7927,
+      "sha256": "a7879f4e2459d35f23f6aa61d6eaa8d287e8a7c501bfe304864237b18ed2efe6"
+    },
+    "inference/vision.py": {
+      "size_bytes": 4457,
+      "sha256": "5d49edc196a4ef22384abe76d35a40098cbe1e74b586c8f66a2edff4f076b26c"
+    }
+  }
+}

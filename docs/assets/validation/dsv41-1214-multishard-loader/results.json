@@ -1,0 +1,24 @@
+{
+  "task": "02_multishard_vision_loader_audit",
+  "total_vision_tensors": 266,
+  "vision_block_tensors": 256,
+  "vision_block_bf16_bytes": 822476800,
+  "total_vision_bf16_bytes": 970536960,
+  "real_1214_index_audit": {
+    "layout_kind": "multishard_00003_00034",
+    "total_vision_tensors": 266,
+    "vision_block_tensors": 256,
+    "shards_touched": 34,
+    "all_blocks_relocated_out_of_shard1": true,
+    "first_block_shard": "model-00003-of-00048.safetensors",
+    "last_block_shard": "model-00034-of-00048.safetensors"
+  },
+  "per_shard_unmap_lifecycle": {
+    "shards_touched": 34,
+    "tensors_loaded": 266,
+    "peak_open_shards_unmap_true": 1,
+    "open_after_load_unmap_true": 0,
+    "peak_open_shards_unmap_false": 34,
+    "bitwise_identical": true
+  }
+}

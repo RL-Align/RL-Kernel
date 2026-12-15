@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""DeepSeek-V4.1-Flash checkpoint layout (``deepseek-ai/DeepSeek-V4.1-Flash``).
+"""DeepSeek-V4.1-Flash checkpoint layout (pinned revisions ``0909`` / ``1017`` / ``1214``).
 
-Formats, as stored in the release (safetensors headers at ``314113f8``):
+Formats, as stored in the release (all 96,085 tensor keys/shapes/dtypes identical across
+``0909`` ``314113f8``, ``1017`` ``08c8657f``, and ``1214`` ``8108c1f4``):
 
 - Dense linears (attention ``wq_a`` / ``wkv`` / ``wq_b`` / ``wo_a`` / ``wo_b``, the shared
   expert, the indexer's ``wq_b``, Engram's ``wkv``): MXFP8, ``<name>.weight`` E4M3 ``[N, K]``
@@ -116,6 +117,258 @@ def checkpoint_spec(
             spec[f"{p}hc_{site}_base"] = ((mix,), f32)
             spec[f"{p}hc_{site}_scale"] = ((3,), f32)
     return spec
+
+
+def vision_checkpoint_spec(
+    n_layers: int = 32,
+    *,
+    dim: int = 1024,
+    inter_dim: int = 2816,
+    patch_size: int = 14,
+    downsample_ratio: int = 3,
+    llm_dim: int = 5120,
+) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
+    """``{name: (shape, dtype)}`` of all ViT, 3x aligner, and image delimiter tensors.
+
+    With defaults (``n_layers=32``), returns all 266 BF16 tensors: 256 ``vision.blocks.{0..31}.*``
+    tensors (relocated to shards ``model-00003..00034`` in ``1214``), 7 patch/norm/aligner
+    tensors (``model-00001``), and 3 image delimiter embeddings (``model-00002``).
+    """
+    if not 0 <= n_layers <= 32:
+        raise ValueError(f"n_layers must be in [0, 32], got {n_layers}")
+    bf = torch.bfloat16
+    r2 = downsample_ratio**2
+    spec: dict[str, tuple[tuple[int, ...], torch.dtype]] = {
+        "vision.patch_embed.proj.weight": ((dim, 3 * patch_size**2), bf),
+        "vision.patch_embed.proj.bias": ((dim,), bf),
+        "vision.norm.weight": ((dim,), bf),
+        "aligner.w1.weight": ((llm_dim, dim * r2), bf),
+        "aligner.w1.bias": ((llm_dim,), bf),
+        "aligner.w2.weight": ((llm_dim, llm_dim), bf),
+        "aligner.w2.bias": ((llm_dim,), bf),
+        "image_start": ((llm_dim,), bf),
+        "image_end": ((llm_dim,), bf),
+        "image_newline": ((llm_dim,), bf),
+    }
+    for i in range(n_layers):
+        b = f"vision.blocks.{i}"
+        spec[f"{b}.norm1.weight"] = ((dim,), bf)
+        spec[f"{b}.attn.wqkv.weight"] = ((3 * dim, dim), bf)
+        spec[f"{b}.attn.wqkv.bias"] = ((3 * dim,), bf)
+        spec[f"{b}.attn.wo.weight"] = ((dim, dim), bf)
+        spec[f"{b}.attn.wo.bias"] = ((dim,), bf)
+        spec[f"{b}.norm2.weight"] = ((dim,), bf)
+        spec[f"{b}.mlp.w1.weight"] = ((2 * inter_dim, dim), bf)
+        spec[f"{b}.mlp.w2.weight"] = ((dim, inter_dim), bf)
+    return spec
+
+
+def audit_vision_shard_layout(
+    index_or_dir,
+    *,
+    n_layers: int = 32,
+    strict: bool = True,
+) -> dict:
+    """Audit index-driven shard placement of all vision/aligner/delimiter tensors.
+
+    Accepts a checkpoint directory, a ``model.safetensors.index.json`` file path, a
+    :class:`SafetensorsDir`, or a ``weight_map`` dict. Makes zero assumptions about
+    ``model-00001``; classifies the layout as ``multishard_00003_00034`` (``1214``),
+    ``single_shard_00001`` (``0909``/``1017``), or ``custom``.
+    """
+    import pathlib
+
+    if isinstance(index_or_dir, dict):
+        weight_map = index_or_dir.get("weight_map", index_or_dir)
+    elif hasattr(index_or_dir, "_where"):
+        weight_map = index_or_dir._where
+    else:
+        p = pathlib.Path(index_or_dir)
+        idx_path = p / "model.safetensors.index.json" if p.is_dir() else p
+        if not idx_path.is_file():
+            raise ValueError(f"missing safetensors index file: {idx_path}")
+        weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+
+    spec = vision_checkpoint_spec(n_layers=n_layers)
+    missing: list[str] = []
+    shard_to_tensors: dict[str, list[str]] = {}
+    block_to_shards: dict[int, set[str]] = {i: set() for i in range(n_layers)}
+
+    for name in spec:
+        shard = weight_map.get(name)
+        if shard is None:
+            missing.append(name)
+            continue
+        shard_to_tensors.setdefault(shard, []).append(name)
+        m = re.match(r"^vision\.blocks\.(\d+)\.", name)
+        if m is not None:
+            block_to_shards[int(m.group(1))].add(shard)
+
+    if strict and missing:
+        raise ValueError(
+            f"missing {len(missing)} vision tensors in weight_map (first: {missing[0]!r})"
+        )
+
+    block_to_shard: dict[int, str] = {}
+    split_blocks: list[int] = []
+    for i, shards in block_to_shards.items():
+        if len(shards) == 1:
+            block_to_shard[i] = next(iter(shards))
+        elif len(shards) > 1:
+            split_blocks.append(i)
+            block_to_shard[i] = ",".join(sorted(shards))
+
+    is_1214 = (
+        n_layers == 32
+        and not missing
+        and not split_blocks
+        and all(
+            block_to_shard.get(i) == f"model-{i + 3:05d}-of-00048.safetensors" for i in range(32)
+        )
+    )
+    is_legacy = (
+        n_layers == 32
+        and not missing
+        and not split_blocks
+        and all(block_to_shard.get(i) == "model-00001-of-00048.safetensors" for i in range(32))
+    )
+    layout_kind = (
+        "multishard_00003_00034" if is_1214 else "single_shard_00001" if is_legacy else "custom"
+    )
+    block_shards_in_shard1 = sum(
+        1 for i in range(n_layers) if block_to_shard.get(i) == "model-00001-of-00048.safetensors"
+    )
+    return {
+        "layout_kind": layout_kind,
+        "n_layers": n_layers,
+        "total_vision_tensors": len(spec) - len(missing),
+        "vision_block_tensors": sum(
+            1 for k in spec if k.startswith("vision.blocks.") and k not in missing
+        ),
+        "shards_touched": len(shard_to_tensors),
+        "shard_to_tensors": {k: sorted(v) for k, v in sorted(shard_to_tensors.items())},
+        "block_to_shard": block_to_shard,
+        "split_blocks": split_blocks,
+        "all_blocks_relocated_out_of_shard1": block_shards_in_shard1 == 0 and not missing,
+        "missing_tensors": missing,
+    }
+
+
+def random_vision_checkpoint(
+    n_layers: int = 32,
+    *,
+    dim: int = 1024,
+    inter_dim: int = 2816,
+    patch_size: int = 14,
+    downsample_ratio: int = 3,
+    llm_dim: int = 5120,
+    seed: int = 0,
+    device: str | torch.device = "cpu",
+) -> dict[str, Tensor]:
+    """Random BF16 vision/aligner/delimiter tensors matching :func:`vision_checkpoint_spec`."""
+    g = torch.Generator(device=device).manual_seed(seed)
+    spec = vision_checkpoint_spec(
+        n_layers=n_layers,
+        dim=dim,
+        inter_dim=inter_dim,
+        patch_size=patch_size,
+        downsample_ratio=downsample_ratio,
+        llm_dim=llm_dim,
+    )
+    out: dict[str, Tensor] = {}
+    for name, (shape, dtype) in spec.items():
+        if (
+            name.endswith("norm.weight")
+            or name.endswith("norm1.weight")
+            or name.endswith("norm2.weight")
+        ):
+            out[name] = (1.0 + 0.1 * torch.randn(*shape, generator=g, device=device)).to(dtype)
+        elif len(shape) == 2:
+            out[name] = (torch.randn(*shape, generator=g, device=device) / shape[1] ** 0.5).to(
+                dtype
+            )
+        else:
+            out[name] = (0.02 * torch.randn(*shape, generator=g, device=device)).to(dtype)
+    return out
+
+
+def load_vision_tensors(
+    src,
+    *,
+    n_layers: int = 32,
+    dim: int = 1024,
+    inter_dim: int = 2816,
+    patch_size: int = 14,
+    downsample_ratio: int = 3,
+    llm_dim: int = 5120,
+    device: str | torch.device = "cpu",
+    unmap_per_shard: bool = True,
+    verify_revision: str | None = None,
+) -> dict[str, Tensor]:
+    """Load all ViT + aligner + delimiter tensors strictly via ``model.safetensors.index.json``.
+
+    Groups reads by shard filename and unmaps each shard immediately after copying its vision
+    tensors to ``device`` (``unmap_per_shard=True``), keeping peak open shard count at 1 even
+    when the 256 ``vision.blocks.{0..31}.*`` tensors span 32 shards (``1214`` layout). Fails
+    closed on missing tensors, shape mismatch, or non-BF16 dtype.
+    """
+    from collections.abc import Mapping
+
+    from rl_engine.models.deepseek_v4.loader import SafetensorsDir
+
+    spec = vision_checkpoint_spec(
+        n_layers=n_layers,
+        dim=dim,
+        inter_dim=inter_dim,
+        patch_size=patch_size,
+        downsample_ratio=downsample_ratio,
+        llm_dim=llm_dim,
+    )
+    target_device = torch.device(device)
+    if not isinstance(src, Mapping):
+        if verify_revision is not None:
+            from rl_engine.models.deepseek_v41.revisions import verify_checkpoint_identity
+
+            verify_checkpoint_identity(
+                src, verify_revision, require_tokenizer=False, require_index=True
+            )
+        src = SafetensorsDir(src)
+    elif verify_revision is not None:
+        raise ValueError("verify_revision requires a checkpoint directory, not a tensor mapping")
+
+    out: dict[str, Tensor] = {}
+    if isinstance(src, SafetensorsDir):
+        missing = [name for name in spec if name not in src._where]
+        if missing:
+            raise ValueError(
+                f"checkpoint is missing {len(missing)} vision tensors (first: {missing[0]!r})"
+            )
+        by_shard: dict[str, list[str]] = {}
+        for name in spec:
+            by_shard.setdefault(src._where[name], []).append(name)
+        for shard in sorted(by_shard):
+            try:
+                for name in by_shard[shard]:
+                    out[name] = src[name].to(device=target_device).contiguous()
+            finally:
+                if unmap_per_shard:
+                    src._open.clear()
+    else:
+        missing = [name for name in spec if name not in src]
+        if missing:
+            raise ValueError(
+                f"mapping is missing {len(missing)} vision tensors (first: {missing[0]!r})"
+            )
+        for name in spec:
+            out[name] = src[name].to(device=target_device).contiguous()
+
+    for name, (want_shape, want_dtype) in spec.items():
+        t = out[name]
+        if tuple(t.shape) != want_shape:
+            raise ValueError(f"{name}: expected shape {want_shape}, got {tuple(t.shape)}")
+        if t.dtype != want_dtype:
+            raise TypeError(f"{name}: expected dtype {want_dtype}, got {t.dtype}")
+    return out
 
 
 def skipped(name: str) -> bool:
@@ -370,9 +623,18 @@ def load_model(
     load_head: bool = True,
     token_map: list[int] | None = None,
     engram_table_device: str | torch.device | None = None,
+    verify_revision: str | None = None,
+    verify_shards: bool = False,
+    vision: bool = False,
+    vision_n_layers: int | None = None,
+    vision_gemm_backend: str = "auto",
 ):
     """Build :class:`Dsv41Model` from ``src`` (a checkpoint directory or a ``name -> tensor``
     mapping). ``num_layers`` keeps the first layers; ``ep_group`` slices the routed experts.
+
+    Pass ``verify_revision`` (``"0909"``, ``"1017"``, ``"1214"``, or an HF SHA) to fail closed
+    on ``config.json`` / ``tokenizer.json`` / ``model.safetensors.index.json`` (and optional
+    shard) SHA-256 verification before reading weights.
 
     Engram: ``token_map`` (``engram.build_compressed_token_map``) enables the hasher; the
     tables stay on ``engram_table_device`` (default: the model's device; pass ``"cpu"`` for
@@ -387,9 +649,21 @@ def load_model(
     from rl_engine.models.deepseek_v41.model import Dsv41DecoderLayer, Dsv41Model
 
     if not isinstance(src, Mapping):
+        if verify_revision is not None:
+            from rl_engine.models.deepseek_v41.revisions import verify_checkpoint_identity
+
+            verify_checkpoint_identity(
+                src,
+                verify_revision,
+                require_tokenizer=bool(token_map is not None),
+                require_index=True,
+                verify_shards=verify_shards,
+            )
         if config is None:
-            config = Dsv41Config.from_pretrained(src)
+            config = Dsv41Config.from_pretrained(src, verify_revision=verify_revision)
         src = SafetensorsDir(src)
+    elif verify_revision is not None:
+        raise ValueError("verify_revision requires a checkpoint directory, not a tensor mapping")
     if config is None:
         raise ValueError("config is required when src is a mapping")
     config.check_supported()
@@ -432,6 +706,11 @@ def load_model(
                 k_weight=t(e + "k_weight").to(torch.bfloat16).contiguous(),
                 hash_index=role.engram,
             )
+        bias_vl = None
+        if vision:
+            bvl_key = f"layers.{i}.ffn.gate.bias_vl"
+            if bvl_key in src:
+                bias_vl = src[bvl_key].to(device=device, dtype=torch.float32).contiguous()
         layers.append(
             Dsv41DecoderLayer(
                 index=i,
@@ -441,6 +720,7 @@ def load_model(
                 hc_ffn=mhc(f"layers.{i}.hc_ffn", f"layers.{i}.ffn_norm.weight"),
                 eps=config.rms_norm_eps,
                 engram=engram,
+                bias_vl=bias_vl,
             )
         )
         if isinstance(src, SafetensorsDir):
@@ -450,12 +730,28 @@ def load_model(
     hasher = None
     if token_map is not None and config.engram_layer_ids:
         hasher = NgramHasher(config, token_map, device=device)
+    embed = t("embed.weight").contiguous()
+    norm = t("norm.weight").to(torch.bfloat16).contiguous()
+    head = t("head.weight").contiguous() if load_head else None
+    if isinstance(src, SafetensorsDir):
+        src._open.clear()
+    vision_tower = None
+    if vision:
+        from rl_engine.models.deepseek_v41.vision import Dsv41VisionTower
+
+        vision_tower = Dsv41VisionTower.from_checkpoint(
+            src,
+            device=device,
+            n_layers=vision_n_layers,
+            gemm_backend=vision_gemm_backend,
+        )
     return Dsv41Model(
         config=config,
-        embed=t("embed.weight").contiguous(),
+        embed=embed,
         layers=layers,
-        norm=t("norm.weight").to(torch.bfloat16).contiguous(),
-        head=t("head.weight").contiguous() if load_head else None,
+        norm=norm,
+        head=head,
         max_model_len=max_model_len,
         hasher=hasher,
+        vision=vision_tower,
     )

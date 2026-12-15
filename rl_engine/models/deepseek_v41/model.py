@@ -50,6 +50,7 @@ class Dsv41DecoderLayer:
     hc_ffn: MhcParams
     eps: float
     engram: EngramWeights | None = None
+    bias_vl: Tensor | None = None
 
     def forward_batch(
         self,
@@ -61,6 +62,7 @@ class Dsv41DecoderLayer:
         hashes: Tensor | None = None,
         engram_mask: Tensor | None = None,
         engram_rows: Tensor | None = None,
+        image_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """``streams`` BF16 ``[T, 4, H]`` and the carried pre ``[T, 4]`` (None at the model
         entry) -> the layer's output streams and the pre for the next layer."""
@@ -81,7 +83,12 @@ class Dsv41DecoderLayer:
         x, post, comb, ffn_pre = mhc_pre_delayed_cuda(
             streams, p.fn, p.scale, p.base, attn_pre, p.norm, self.eps
         )[:4]
-        y = self.moe.forward(x, None, None)
+        if image_mask is not None and self.bias_vl is not None:
+            from rl_engine.models.deepseek_v41.moe import forward_moe_vl
+
+            y = forward_moe_vl(self.moe, x, image_mask, self.bias_vl)
+        else:
+            y = self.moe.forward(x, None, None)
         return mhc_post_cuda(y, streams, post, comb), ffn_pre
 
     def forward_train(
@@ -135,6 +142,8 @@ class Dsv41Model:
     head: Tensor | None = None  # BF16 [vocab, H]
     max_model_len: int = 65536
     hasher: NgramHasher | None = None
+    vision: object | None = None  # opt-in Dsv41VisionTower (vision=False default -> None)
+    image_token_id: int = 129264
     extra: dict = field(default_factory=dict)
 
     def new_caches(self, requests: int, max_len: int | None = None, seed: int = 0):
@@ -189,24 +198,49 @@ class Dsv41Model:
         engram_mask: Tensor | None = None,
         engram_rows: dict[int, Tensor] | None = None,
         return_streams: bool = False,
+        image_inputs: list | None = None,
+        image_mask: Tensor | None = None,
     ):
         """Final hidden BF16 ``[T, H]`` (collapse by the last pre, then the final norm).
 
         ``input_ids`` int64 ``[T]`` in :class:`Dsv41Batch` order; ``engram_windows`` int64
         ``[T, max_ngram]`` (``engram.ngram_windows``) when the model has Engram layers, or
         ``engram_rows`` (:meth:`engram_rows`). ``return_streams`` also returns each layer's
-        output streams.
+        output streams. When ``image_inputs`` and ``image_mask`` are ``None`` (default
+        ``vision=False``), executes the exact ``#867`` text path with zero overhead.
         """
         input_ids = input_ids.long()
+        if image_inputs is not None or image_mask is not None:
+            from rl_engine.models.deepseek_v41.engram import (
+                engram_image_gate_mask,
+                mask_engram_windows_for_images,
+            )
+
+            if image_mask is None:
+                image_mask = input_ids == self.image_token_id
+            if engram_windows is not None:
+                engram_windows = mask_engram_windows_for_images(
+                    engram_windows, image_token_id=self.image_token_id
+                )
+            engram_mask = engram_image_gate_mask(
+                input_ids, engram_mask, image_token_id=self.image_token_id
+            )
         hashes = None if engram_rows is not None else self.engram_hashes(engram_windows)
-        streams = self.embed_streams(input_ids)
+        if image_inputs:
+            if self.vision is None:
+                raise RuntimeError("image_inputs passed to Dsv41Model loaded with vision=False")
+            h_emb = self.embed.index_select(0, input_ids).clone()
+            self.vision.merge_image_embeddings(h_emb, image_inputs)  # type: ignore[attr-defined]
+            streams = h_emb.unsqueeze(1).expand(-1, self.config.hc_mult, -1).contiguous()
+        else:
+            streams = self.embed_streams(input_ids)
         pre: Tensor | None = None
         shared: dict = {}
         per_layer = []
         for layer, cache in zip(self.layers, caches):
             rows = engram_rows.get(layer.index) if engram_rows is not None else None
             streams, pre = layer.forward_batch(
-                streams, pre, batch, cache, shared, hashes, engram_mask, rows
+                streams, pre, batch, cache, shared, hashes, engram_mask, rows, image_mask
             )
             if return_streams:
                 per_layer.append(streams)

@@ -178,3 +178,25 @@ def engram_forward_train(
         rows = lookup_rows(w, hashes[:, w.hash_index], streams.device)
         kv = w.wkv(rows).float()
     return engram_gate(streams, kv, w.q_weight, w.k_weight, mask, eps)
+
+
+def mask_engram_windows_for_images(windows: Tensor, image_token_id: int = 129264) -> Tensor:
+    """Replace ``image_token_id`` positions in n-gram lookback windows with :data:`DEAD` (``-2``).
+
+    Matches official ``inference/engram.py``: image positions participate in no n-grams and
+    n-gram lookback stops at image boundaries (padded with ``engram_pad_token_id``).
+    """
+    return torch.where(windows == image_token_id, torch.full_like(windows, DEAD), windows)
+
+
+def engram_image_gate_mask(
+    input_ids: Tensor,
+    existing_mask: Tensor | None = None,
+    *,
+    image_token_id: int = 129264,
+) -> Tensor:
+    """Boolean ``[T]`` mask (``True`` = apply Engram, ``False`` = skip image positions)."""
+    text_mask = input_ids != image_token_id
+    if existing_mask is None:
+        return text_mask
+    return existing_mask.bool() & text_mask

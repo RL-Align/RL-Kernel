@@ -4,8 +4,9 @@
 
 Field names and their meaning follow vLLM's DSv4.1 implementation (``vllm/models/
 deepseek_v41`` at ``3f86db3``); each helper below cites the vLLM code it mirrors. The
-defaults are the release's (``release_config.json``: ``deepseek-ai/DeepSeek-V4.1-Flash``
-``config.json`` at ``314113f8``); its ``text_config`` holds the model, the top level the
+defaults are the release's (``release_config.json``, byte-identical across pinned revisions
+``0909`` / ``1017`` / ``1214`` in :mod:`rl_engine.models.deepseek_v41.revisions`); its
+``text_config`` holds the model, the top level the
 quantization config. Note ``rms_norm_eps = 1e-20`` (DeepSeek's ``norm_eps``): every RMSNorm,
 the mHC controller's rms and the Engram gate use it; ``hc_eps = 1e-6`` stays. It is a
 separate class from :class:`rl_engine.models.deepseek_v4.config.Dsv4Config` so DSv4's checks
@@ -135,8 +136,16 @@ class Dsv41Config:
         return cfg
 
     @classmethod
-    def from_pretrained(cls, path: str | pathlib.Path) -> "Dsv41Config":
-        return cls.from_dict(json.loads((pathlib.Path(path) / "config.json").read_text()))
+    def from_pretrained(
+        cls, path: str | pathlib.Path, *, verify_revision: str | None = None
+    ) -> "Dsv41Config":
+        cfg_path = pathlib.Path(path) / "config.json"
+        raw = cfg_path.read_bytes()
+        if verify_revision is not None:
+            from rl_engine.models.deepseek_v41.revisions import check_config_bytes
+
+            check_config_bytes(raw, revision=verify_revision)
+        return cls.from_dict(json.loads(raw.decode("utf-8")))
 
     # ------------------------------------------------------------------ topology
     def validate(self) -> None:
@@ -392,9 +401,17 @@ def _next_prime(start: int, seen: set[int]) -> int:
 RELEASE_CONFIG = pathlib.Path(__file__).with_name("release_config.json")
 
 
-def release_config() -> dict:
-    """The release ``config.json`` (``deepseek-ai/DeepSeek-V4.1-Flash`` at ``314113f8``)."""
-    return json.loads(RELEASE_CONFIG.read_text())
+def release_config(revision: str | None = None, *, verify: bool = False) -> dict:
+    """The release ``config.json`` (byte-identical across pinned ``0909``/``1017``/``1214``).
+
+    When ``revision`` is given or ``verify=True``, validates the file's LF bytes against the
+    pinned SHA-256 in :mod:`rl_engine.models.deepseek_v41.revisions` (fail-closed)."""
+    raw = RELEASE_CONFIG.read_bytes()
+    if revision is not None or verify:
+        from rl_engine.models.deepseek_v41.revisions import check_config_bytes
+
+        check_config_bytes(raw, revision=revision)
+    return json.loads(raw.decode("utf-8"))
 
 
 def toy_config(vocab_size: int = 129280, engram_vocab_size: int = 1009) -> dict:
