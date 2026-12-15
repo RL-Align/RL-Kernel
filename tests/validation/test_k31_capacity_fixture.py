@@ -196,7 +196,8 @@ def test_4layer_kda_dsa_fixture_original_shapes_and_determinism() -> None:
     assert b1.tensors["layers.1.block_sparse_moe.experts.w1"].full_shape == (896, 3072, 3584)
     assert b1.tensors["layers.3.self_attn.indexer_q_proj"].full_shape == (4096, 7168)
 
-    checked = verify_fixture_checksums(b1, base_seed=777)
+    assert b1.base_seed == 777
+    checked = verify_fixture_checksums(b1)
     assert checked == len(b1.tensors)
     for k in b1.tensors:
         assert torch.equal(b1.tensors[k].row_checksums, b2.tensors[k].row_checksums)
@@ -220,7 +221,8 @@ def test_13layer_attnres_boundary_fixture() -> None:
     assert not bundle.layer_specs[12].is_attn_res_boundary
 
     # Verify checksum integrity + fail-closed detection of single-bit corruption
-    assert verify_fixture_checksums(bundle, base_seed=888) == len(bundle.tensors)
+    assert bundle.base_seed == 888
+    assert verify_fixture_checksums(bundle) == len(bundle.tensors)
     entry = bundle.tensors["layers.12.attn_res_query"]
     raw_i16 = entry.tensor.view(torch.int16)
     raw_i16[0, 17] ^= 1
@@ -234,3 +236,28 @@ def test_device_checksum_and_transfer_preserve_rows():
     host = torch.empty_like(x, device="cpu", pin_memory=True)
     host.copy_(x)
     assert torch.equal(fixture_checksum_u64(x, 99).cpu(), golden_checksum_u64(host, 99))
+
+
+@pytest.mark.parametrize("seed", [0, 777])
+def test_checksum_uses_recorded_seed(monkeypatch, seed):
+    from rl_engine.validation.k31_capacity_fixture import fixtures
+
+    monkeypatch.setattr(fixtures, "fixture_checksum_u64", golden_checksum_u64)
+    monkeypatch.setattr(fixtures, "synth_bf16", golden_synth_bf16)
+    entry = fixtures._make_bf16_entry("probe", 2, 16, seed)
+    bundle = fixtures.K31FixtureBundle(
+        fixture_name="probe",
+        num_layers=0,
+        active_expert_slice=1,
+        spec=KimiK31Spec(),
+        layer_specs=(),
+        tensors={entry.name: entry},
+        packed_cu_seqlens=(0, 2),
+        has_dsa_sparse_eviction=False,
+        crosses_attn_res_boundary=False,
+        base_seed=seed,
+    )
+    assert verify_fixture_checksums(bundle) == 1
+    assert verify_fixture_checksums(bundle, base_seed=seed) == 1
+    with pytest.raises(AssertionError, match="checksum mismatch on probe"):
+        verify_fixture_checksums(bundle, base_seed=seed + 1)
