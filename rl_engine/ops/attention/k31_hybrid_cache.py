@@ -397,37 +397,24 @@ class K31HybridStateCache:
         explicit_pages: Sequence[int] | None = None,
     ) -> SequenceCacheHandle:
         """Allocate a KDA slot and required DSA physical pages for a new sequence."""
-        if explicit_kda_slot is not None:
-            if explicit_kda_slot not in self._free_kda_slots:
-                raise HybridCacheContractError(
-                    f"Requested KDA slot {explicit_kda_slot} is unavailable or out of range"
-                )
-            self._free_kda_slots.remove(explicit_kda_slot)
-            kda_slot = explicit_kda_slot
-        else:
-            if not self._free_kda_slots:
-                raise HybridCacheContractError("KDA slot pool exhausted")
-            kda_slot = self._free_kda_slots.pop()
+        if initial_tokens < 0:
+            raise HybridCacheContractError("initial_tokens must be nonnegative")
+        if not self._free_kda_slots:
+            raise HybridCacheContractError("KDA slot pool exhausted")
+        kda_slot = self._free_kda_slots[-1] if explicit_kda_slot is None else explicit_kda_slot
+        if kda_slot not in self._free_kda_slots:
+            raise HybridCacheContractError(f"Requested KDA slot {kda_slot} is unavailable")
 
-        num_pages = (
-            0
-            if initial_tokens <= 0
-            else (initial_tokens + self.config.block_size - 1) // self.config.block_size
-        )
-        pages: list[int] = []
+        num_pages = (initial_tokens + self.config.block_size - 1) // self.config.block_size
+        if num_pages > len(self._free_dsa_pages):
+            raise HybridCacheContractError("DSA page pool exhausted")
         if explicit_pages is not None:
-            if len(explicit_pages) < num_pages:
-                raise HybridCacheContractError("Not enough explicit pages for initial_tokens")
-            for p in explicit_pages:
-                if p not in self._free_dsa_pages:
-                    raise HybridCacheContractError(f"Requested DSA page {p} is unavailable")
-                self._free_dsa_pages.remove(p)
-                pages.append(int(p))
-        else:
-            for _ in range(num_pages):
-                if not self._free_dsa_pages:
-                    raise HybridCacheContractError("DSA page pool exhausted")
-                pages.append(self._free_dsa_pages.pop())
+            pages = list(explicit_pages)
+            if len(pages) != num_pages or len(set(pages)) != num_pages:
+                raise HybridCacheContractError(f"Expected exactly {num_pages} distinct DSA pages")
+            for page in pages:
+                if page not in self._free_dsa_pages:
+                    raise HybridCacheContractError(f"Requested DSA page {page} is unavailable")
 
         # Zero-initialize the newly claimed KDA slot across all KDA layers.
         slot_t = torch.tensor([kda_slot], dtype=torch.int64, device=self.device)
@@ -454,6 +441,13 @@ class K31HybridStateCache:
         for layer_idx in self._kda_recurrent:
             self.write_kda_state(layer_idx, z_rec, z_conv, slot_t)
 
+        # Commit reservations only after validation and successful initialization.
+        self._free_kda_slots.remove(kda_slot)
+        if explicit_pages is None:
+            pages = [self._free_dsa_pages.pop() for _ in range(num_pages)]
+        else:
+            for page in pages:
+                self._free_dsa_pages.remove(page)
         handle = SequenceCacheHandle(
             seq_id=self._next_seq_id,
             kda_slot=kda_slot,
@@ -471,9 +465,9 @@ class K31HybridStateCache:
             if total_tokens <= 0
             else (total_tokens + self.config.block_size - 1) // self.config.block_size
         )
+        if needed > len(handle.page_table) + len(self._free_dsa_pages):
+            raise HybridCacheContractError("DSA page pool exhausted")
         while len(handle.page_table) < needed:
-            if not self._free_dsa_pages:
-                raise HybridCacheContractError("DSA page pool exhausted")
             handle.page_table.append(self._free_dsa_pages.pop())
 
     def fork_prefix_snapshot(
@@ -485,9 +479,9 @@ class K31HybridStateCache:
         explicit_pages: Sequence[int] | None = None,
     ) -> SequenceCacheHandle:
         """Create an isolated cache-hit sequence initialized from ``src``'s prefix."""
-        if prefix_tokens < 0 or prefix_tokens > src.seq_len:
+        if prefix_tokens < 0 or prefix_tokens != src.seq_len:
             raise HybridCacheContractError(
-                f"Invalid prefix_tokens={prefix_tokens} for seq_len={src.seq_len}"
+                f"KDA state cannot rewind: prefix_tokens={prefix_tokens} must equal {src.seq_len}"
             )
         dst = self.allocate_sequence(
             initial_tokens=prefix_tokens,
@@ -521,6 +515,12 @@ class K31HybridStateCache:
     def free_sequence(self, handle: SequenceCacheHandle) -> None:
         if handle.seq_id not in self._handles:
             raise HybridCacheContractError(f"Sequence {handle.seq_id} is not active")
+        # Both allocation and growth can reuse these pages, including unwritten lanes.
+        if handle.page_table:
+            pages = torch.tensor(handle.page_table, dtype=torch.int64, device=self.device)
+            for pool in (self._dsa_kv, self._dsa_idx_k, self._dsa_idx_s):
+                for storage in pool.values():
+                    storage.index_fill_(0, pages, 0)
         del self._handles[handle.seq_id]
         self._free_kda_slots.append(handle.kda_slot)
         self._free_dsa_pages.extend(handle.page_table)
@@ -678,6 +678,8 @@ def dsa_cached_sparse_step_exact(
 
     Returns ``(out_bf16 [T_q, D_kv], selected_indices [T_q, top_k] int32)``.
     """
+    if top_k <= 0:
+        raise HybridCacheContractError("top_k must be positive")
     tq = int(q_idx.shape[0])
     t_hist, d_kv = int(history_kv.shape[0]), int(history_kv.shape[1])
     device = q_idx.device

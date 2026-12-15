@@ -252,12 +252,12 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
 
         t_c = _cuda_time_us(roundtrip_kda_state)
 
-        def eager_kda(sr=sr, sc=sc, pr=pool_r, pc=pool_c, sl=slots):
-            valid = sl >= 0
-            vs = sl[valid]
-            pr[vs] = sr[valid]
-            pc[vs] = sc[valid]
-            return pr[vs].clone(), pc[vs].clone()
+        def eager_kda(sr=sr, sc=sc, pr=pool_r, pc=pool_c, sl=slots, ob=or_buf, oc=oc_buf):
+            # randperm produces only valid slots. Reuse the CUDA path's output buffers.
+            pr.index_copy_(0, sl, sr)
+            pc.index_copy_(0, sl, sc)
+            torch.index_select(pr, 0, sl, out=ob)
+            torch.index_select(pc, 0, sl, out=oc)
 
         t_e = _cuda_time_us(eager_kda)
         # Scatter (R+W) + Gather (R+W) = 4x payload bytes
@@ -293,14 +293,16 @@ def plot_perf_and_roofline(out_dir: Path) -> None:
 
         t_c = _cuda_time_us(roundtrip_dsa_cache)
 
-        def eager_dsa(skv=skv, sik=sik, sis=sis, sl=slots):
+        def eager_dsa(skv=skv, sik=sik, sis=sis, sl=slots, okv=okv, oik=oik, ois=ois):
             flat_kv = pkv.view(-1, 576)
             flat_ik = pik.view(-1, 32, 128)
             flat_is = pis.view(-1, 32)
-            flat_kv[sl] = skv
-            flat_ik[sl] = sik
-            flat_is[sl] = sis
-            return flat_kv[sl], flat_ik[sl], flat_is[sl]
+            flat_kv.index_copy_(0, sl, skv)
+            flat_ik.index_copy_(0, sl, sik)
+            flat_is.index_copy_(0, sl, sis)
+            torch.index_select(flat_kv, 0, sl, out=okv)
+            torch.index_select(flat_ik, 0, sl, out=oik)
+            torch.index_select(flat_is, 0, sl, out=ois)
 
         t_e = _cuda_time_us(eager_dsa)
         payload = tok * (576 * 2 + 32 * 128 * 1 + 32 * 4)
