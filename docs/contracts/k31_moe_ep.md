@@ -86,7 +86,9 @@ global tokens and reports the first mismatch of each kind.
   output element, row-local), SiTU-GLU (#931, `beta = 4`, `linear_beta = 25`) with `p_s` as its
   per-row weight. Not the item-22 MXFP4 grouped GEMM; an item-22 kernel plugs in through
   `K31ExpertCompute` (`forward(x_rows, local_ids, p_s)`, `backward(ctx, dy_rows)`), and the EP
-  contract only needs it to be row-local.
+  contract only needs it to be row-local. Rows arrive grouped by local expert in ascending
+  order, routed and shared alike (shared rows are expert-major: every token for shared
+  expert 0, then 1); `require_grouped_rows` raises `ungrouped_expert_rows` otherwise.
 * `K31Sm90MxExperts`: the repo's SM90 MXFP8 x MXFP4 WGMMA expert kernel (`Sm90FusedMoeMlp`,
   P5 profile, DSv4 clamp-SwiGLU) on the same synthesized MXFP4 weights. SM90 only; it is the
   H100 handoff row, not a K3.1 activation.

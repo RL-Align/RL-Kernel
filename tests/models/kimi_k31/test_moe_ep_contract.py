@@ -197,3 +197,51 @@ def test_sha256_takes_every_dtype():
         t = torch.arange(6).to(dt)
         assert _sha256(t) == _sha256(t.clone())
     assert _sha256(torch.zeros(0, dtype=torch.bfloat16)) == _sha256(torch.zeros(0))
+
+
+def test_sm90mx_subset_owns_its_backend(monkeypatch):
+    """An EP slice aliases the full weights (rank 0's slice starts at the same address), so
+    it must not share the backend whose caches are keyed by data pointer."""
+    from rl_engine.models.kimi_k31.moe_ep import K31Sm90MxExperts
+    from rl_engine.moe.mx_format import MXTensor
+
+    made: list[object] = []
+
+    def fake_backend() -> object:
+        made.append(object())
+        return made[-1]
+
+    monkeypatch.setattr(K31Sm90MxExperts, "_make_backend", staticmethod(fake_backend))
+    e, n, k = 8, 64, 32
+    full = object.__new__(K31Sm90MxExperts)
+    full.experts = tuple(range(e))
+    full.latent, full.ffn = k, n // 2
+    full.w1 = MXTensor(
+        torch.zeros(e, n, k // 2, dtype=torch.uint8),
+        torch.zeros(e, n, k // 32, dtype=torch.uint8),
+        "e2m1",
+        (e, n, k),
+    )
+    full.w2 = full.w1
+    full.backend = fake_backend()
+    head, tail = full.subset(0, 4), full.subset(4, 8)
+    assert len({id(full.backend), id(head.backend), id(tail.backend)}) == 3
+    assert head.w1.codes.data_ptr() == full.w1.codes.data_ptr()  # the aliasing the fix guards
+    assert head.experts == (0, 1, 2, 3) and tail.experts == (4, 5, 6, 7)
+    assert tuple(tail.w1.shape) == (4, n, k)
+
+
+def test_expert_rows_must_be_grouped():
+    """Grouped backends read one segment per expert; the old token-major shared order
+    (0, 1, 0, 1, ...) gave rows to the wrong shared expert on SM90."""
+    from rl_engine.models.kimi_k31.moe_ep import require_grouped_rows
+
+    t = 5
+    require_grouped_rows(torch.arange(2, dtype=torch.int32).repeat_interleave(t), "shared")
+    require_grouped_rows(torch.tensor([3, 3, 7, 9, 9], dtype=torch.int32), "routed")
+    require_grouped_rows(torch.zeros(0, dtype=torch.int32), "routed")
+    require_grouped_rows(torch.zeros(1, dtype=torch.int32), "routed")
+    assert (
+        _code(lambda: require_grouped_rows(torch.arange(2, dtype=torch.int32).repeat(t), "shared"))
+        == "ungrouped_expert_rows"
+    )

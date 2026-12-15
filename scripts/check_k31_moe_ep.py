@@ -213,7 +213,7 @@ def main() -> int:
     dev = torch.device("cuda", local)
     os.makedirs(args.out_dir, exist_ok=True)
 
-    report: dict[str, Any] = {"profile": K31_EP_PROFILE, "ep_size": world, "kernel_ids": KERNEL_IDS}
+    report: dict[str, Any] = {"profile": K31_EP_PROFILE, "ep_size": world}
     report["local_map_controls"] = _local_map_controls(world)
 
     own = K31ExpertOwnership.contiguous(world)  # raises for an unsupported world size
@@ -249,6 +249,13 @@ def main() -> int:
     model = K31LatentMoEEP(
         cfg, own, rank, None, device=dev, experts=local_experts, shared=shared, replicated=rep
     )
+    # Record what actually ran (from the instances), not the reference defaults.
+    report["expert_backend"] = args.experts
+    report["kernel_ids"] = {
+        **KERNEL_IDS,
+        "experts": model.experts.kernel_id,
+        "shared_experts": model.shared.kernel_id,
+    }
     torch.cuda.synchronize()
     dist.barrier()
     report["setup_s"] = time.perf_counter() - t0
