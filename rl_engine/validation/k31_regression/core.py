@@ -46,8 +46,8 @@ class CellResult:
     """One (op, variant) cell. ``first_divergence`` is ``(tensor, row, col)`` in the ``[R, N]``
     view of the first differing tensor (N = last dimension)."""
 
-    op: st
-    variant: st
+    op: str
+    variant: str
     status: str  # bitwise | drift | n/a | erro
     bitwise_equal: bool | None = None
     n_diff: int = 0
@@ -125,11 +125,15 @@ class Comparator:
         return False
 
     def compare_dicts(self, prefix: str, got: dict, ref: dict) -> None:
+        if not ref or got.keys() != ref.keys():
+            raise ValueError(f"{prefix}expected identical, nonempty output keys")
         for key in ref:
             self.compare(f"{prefix}{key}", got[key], ref[key])
 
     def result(self, op: str, variant: str, *, expect: str = "bitwise", control: bool = False,
                note: str = "") -> CellResult:  # fmt: skip
+        if not self.n_comparisons:
+            raise ValueError("no comparisons recorded")
         status = "bitwise" if self.n_diff == 0 else "drift"
         notes = "; ".join(([note] if note else []) + self.notes[:3])
         return CellResult(
@@ -174,14 +178,14 @@ def gen(seed: int, device="cuda") -> torch.Generator:
 
 @dataclass
 class MatrixReport:
-    device: st
-    size: st
+    device: str
+    size: str
     cells: list[CellResult] = field(default_factory=list)
     controls: list[CellResult] = field(default_factory=list)
     info: list[CellResult] = field(default_factory=list)
 
     def strict_ok(self) -> bool:
-        return all(c.ok for c in self.cells)
+        return any(c.status != "n/a" for c in self.cells) and all(c.ok for c in self.cells)
 
     def controls_detected(self) -> bool:
         return all(c.ok for c in self.controls)

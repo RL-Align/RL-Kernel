@@ -204,3 +204,15 @@ def test_run_cell_captures_unexpected_exception_as_error():
     assert res.status == "error"
     assert res.ok is False
     assert "RuntimeError: boom" in res.note
+
+
+def test_missing_or_extra_evidence_fails_closed():
+    cmp = Comparator(impl="torch")
+    with pytest.raises(ValueError, match="no comparisons"):
+        cmp.result("op", "V1_insert")
+    x = torch.ones(2)
+    for got, ref in [({}, {}), ({"x": x, "y": x}, {"x": x}), ({}, {"x": x})]:
+        with pytest.raises(ValueError, match="output keys"):
+            cmp.compare_dicts("op.", got, ref)
+    assert not MatrixReport("cuda", "quick").strict_ok()
+    assert not MatrixReport("cuda", "quick", [na_cell("op", "V1_insert", "disabled")]).strict_ok()
