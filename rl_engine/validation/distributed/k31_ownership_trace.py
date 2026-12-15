@@ -431,7 +431,7 @@ class DistributedOwnershipTracer:
             ^ (self._coords["ep_rank"] << 24)
             ^ (self._coords["cp_rank"] << 16)
             ^ (layer_id << 8)
-            ^ (step & 0xFF)
+            ^ _splitmix64_py(step)
         )
         digest, nf = rank_slice_provenance_hash(tensor, salt=salt)
         if self.topology.mode == "strict" and nf > 0:
@@ -469,7 +469,19 @@ def compare_distributed_traces(
             "train_count": len(train_events),
             "rollout_count": len(rollout_events),
         }
-    for idx, (te, re) in enumerate(zip(train_events, rollout_events)):
+    for idx, (te, re) in enumerate(zip(train_events, rollout_events, strict=True)):
+        if (te.step, te.layer_id, te.op_name) != (re.step, re.layer_id, re.op_name):
+            return {
+                "aligned": False, "mismatch_kind": "event_identity_drift",
+                "first_mismatch_index": idx, "layer_id": te.layer_id, "op_name": te.op_name,
+            }
+        if (te.dtype, te.tensor_shape, te.non_finite_count) != (
+            re.dtype, re.tensor_shape, re.non_finite_count
+        ):
+            return {
+                "aligned": False, "mismatch_kind": "tensor_metadata_drift",
+                "first_mismatch_index": idx, "layer_id": te.layer_id, "op_name": te.op_name,
+            }
         if te.rank_coords != re.rank_coords:
             return {
                 "aligned": False,

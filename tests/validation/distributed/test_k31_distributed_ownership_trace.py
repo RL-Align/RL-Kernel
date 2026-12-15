@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -12,6 +14,7 @@ from rl_engine.validation.distributed.k31_ownership_trace import (
     DistributedOwnershipError,
     DistributedOwnershipTracer,
     K31ParallelTopology,
+    RankTraceEvent,
     compare_distributed_traces,
     ep_token_ownership_map,
     ep_token_ownership_map_ref,
@@ -261,3 +264,22 @@ def test_distributed_tracer_strict_fail_closed_and_comparator():
     cmp_drift = compare_distributed_traces(train_tracer.events, audit_rollout.events)
     assert cmp_drift["aligned"] is False
     assert cmp_drift["mismatch_kind"] == "kernel_or_fallback_drift"
+
+
+@requires_cuda
+def test_misaligned_slice_hash_matches_aligned_and_counts_nonfinite():
+    view = torch.arange(257, dtype=torch.float32, device="cuda")[1:]
+    view[127] = torch.inf
+    result = rank_slice_provenance_hash(view)
+    assert result == rank_slice_provenance_hash(view.clone())
+    assert result[1] == 1
+    with pytest.raises(RuntimeError, match="Unsupported floating dtype"):
+        rank_slice_provenance_hash(view.double())
+
+
+def test_matching_digest_does_not_hide_trace_drift():
+    ev = RankTraceEvent(0, 1, "kda", {}, "sum", "cuda", False, 5, 0, (8,), "float32")
+    for other in (replace(ev, step=256), replace(ev, layer_id=2), replace(ev, op_name="dsa"),
+                  replace(ev, dtype="int32"), replace(ev, tensor_shape=(2, 4)),
+                  replace(ev, non_finite_count=1)):
+        assert not compare_distributed_traces([ev], [other])["aligned"]
