@@ -256,6 +256,13 @@ def main() -> int:
         report["real_encoder"] = encoder_arm(
             real, rtok, prompts, max_length=C.RELEASED["max_length"]
         )
+        if dev.startswith("cuda"):
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+
+            with sdpa_kernel(SDPBackend.MATH):
+                report["real_encoder_math"] = encoder_arm(
+                    real, rtok, prompts, max_length=C.RELEASED["max_length"]
+                )
     else:
         report["real_encoder"] = {"status": "NOT RUN", "reason": "no encoder weights given"}
     digests: dict = {}
@@ -263,6 +270,10 @@ def main() -> int:
         digests.update({f"tiny/{attn}/{k}": v for k, v in arm["digests"].items()})
     digests.update({f"tiny/{k}": v for k, v in report["cache"]["digests"].items()})
     digests.update(report["projection_random"]["digests"])
+    if "digests" in report.get("real_encoder_math", {}):
+        digests.update(
+            {f"real_math/{k}": v for k, v in report["real_encoder_math"]["digests"].items()}
+        )
     if "digests" in report["real_encoder"]:
         digests.update({f"real/{k}": v for k, v in report["real_encoder"]["digests"].items()})
     report["digests"] = digests
