@@ -49,6 +49,9 @@ from rl_engine.reference.multimodal.moonvit3d import (
 
 LayerHook = Callable[[str, torch.Tensor, Sequence[tuple[int, int]]], None]
 
+_DEFAULT_VISION = MoonViTConfig()
+_DEFAULT_STRICT = StrictConfig()
+
 _REQUIRED_OPS = (
     "k31_moonvit_patchify",
     "k31_moonvit_pos_add",
@@ -94,6 +97,9 @@ def build_meta(
     if len(grids) == 0:
         raise ValueError("at least one image is required")
     rows, soft, tab, ranges, counts = 0, 0, [], [], []
+    if pix_bytes is not None and len(pix_bytes) != len(grids):
+        raise ValueError("pix_bytes must have one entry per image")
+    patch_elems = _DEFAULT_VISION.patch_elems
     pix_off = 0
     norm: list[tuple[int, int, int]] = []
     for i, g in enumerate(grids):
@@ -116,8 +122,10 @@ def build_meta(
         norm.append((t, h, w))
         rows += n
         soft += nsoft
-        if pix_bytes is not None:
-            pix_off += int(pix_bytes[i])
+        expected = n * patch_elems
+        if pix_bytes is not None and pix_bytes[i] != expected:
+            raise ValueError(f"pix_bytes[{i}] must equal {expected}")
+        pix_off += expected
     meta = torch.tensor(tab, dtype=torch.int64).to(device)
     return PackMeta(tuple(norm), meta, rows, soft, tuple(ranges), tuple(counts))
 
@@ -139,7 +147,7 @@ def k31_moonvit_patchify(pix: torch.Tensor, lut: torch.Tensor, pack: PackMeta) -
     _require_extension()
     _check(pix, torch.uint8, 1, "pix")
     _check(lut, torch.bfloat16, 2, "lut")
-    expect = sum(t * h * 14 * w * 14 * 3 for t, h, w in pack.grids)
+    expect = pack.in_rows * _DEFAULT_VISION.patch_elems
     if pix.numel() != expect:
         raise ValueError(f"pix has {pix.numel()} bytes, the grids need {expect}")
     return _C.k31_moonvit_patchify(pix, lut, pack.meta, pack.in_rows)
@@ -277,7 +285,7 @@ def _merge_transposed_control(h: torch.Tensor, pack: PackMeta) -> torch.Tensor:
     """Negative control (d): the 2x2 blocks in (kx, ky) order instead of (ky, kx)."""
     outs = []
     c = h.shape[1]
-    for (t, gh, gw), (r0, r1) in zip(pack.grids, pack.row_ranges):
+    for (t, gh, gw), (r0, r1) in zip(pack.grids, pack.row_ranges, strict=True):
         seq = h[r0:r1].view(t, gh // 2, 2, gw // 2, 2, c)
         outs.append(seq.permute(0, 1, 3, 4, 2, 5).contiguous().mean(dim=0).reshape(-1, 4 * c))
     return torch.cat(outs)
@@ -296,7 +304,7 @@ class K31MoonViTStrict:
     def __init__(
         self,
         weights: dict[str, torch.Tensor],
-        cfg: MoonViTConfig = MoonViTConfig(),
+        cfg: MoonViTConfig = _DEFAULT_VISION,
         device: str | torch.device = "cuda",
     ) -> None:
         _require_extension()
@@ -364,7 +372,7 @@ class K31MoonViTStrict:
         self,
         patches: torch.Tensor,
         pack: PackMeta,
-        conf: StrictConfig = StrictConfig(),
+        conf: StrictConfig = _DEFAULT_STRICT,
         hook: Optional[LayerHook] = None,
     ) -> torch.Tensor:
         """bf16 patch rows ``[L, 588]`` -> projected soft tokens ``[N, 7168]``."""
@@ -404,7 +412,7 @@ class K31MoonViTStrict:
     def encode_images(
         self,
         images: Sequence[PreparedImage],
-        conf: StrictConfig = StrictConfig(),
+        conf: StrictConfig = _DEFAULT_STRICT,
         hook: Optional[LayerHook] = None,
     ) -> tuple[torch.Tensor, list[int]]:
         patches, pack = self.pack_images(images)
