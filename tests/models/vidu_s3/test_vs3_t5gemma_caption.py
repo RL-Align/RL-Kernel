@@ -242,4 +242,5 @@ def test_alone_caption_attends_without_mask_batched_with_mask(prompts):
     assert kinds["alone"]["calls"] == kinds["batched"]["calls"] == 4
     assert kinds["alone"]["with_mask"] == 0
     assert kinds["batched"]["with_mask"] == 4
+    assert kinds["alone"]["enable_gqa"] == 4 and kinds["batched"]["enable_gqa"] == 0
     assert kinds["alone"]["q_shape"][0] == 1 and kinds["batched"]["q_shape"][0] == 2

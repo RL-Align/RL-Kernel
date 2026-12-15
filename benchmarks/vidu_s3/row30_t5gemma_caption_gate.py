@@ -230,12 +230,16 @@ def main() -> int:
         enc = C.tiny_encoder(attn="sdpa", device=dev)
         for name, backend in (
             ("efficient", SDPBackend.EFFICIENT_ATTENTION),
+            ("flash", SDPBackend.FLASH_ATTENTION),
+            ("cudnn", SDPBackend.CUDNN_ATTENTION),
             ("math", SDPBackend.MATH),
         ):
-            with sdpa_kernel(backend):
-                report["tiny"][f"sdpa_{name}"] = encoder_arm(
-                    enc, tok, prompts, max_length=C.RELEASED["max_length"]
-                )
+            try:
+                with sdpa_kernel(backend):
+                    arm = encoder_arm(enc, tok, prompts, max_length=C.RELEASED["max_length"])
+                report["tiny"][f"sdpa_{name}"] = arm
+            except RuntimeError as exc:  # a forced backend that cannot take every call
+                report.setdefault("forced_backend_unsupported", {})[name] = str(exc)[:120]
     enc = C.tiny_encoder(attn="sdpa", device=dev)
     report["cache"] = cache_arm(enc, tok, prompts, dev)
     g = torch.Generator(device="cpu").manual_seed(5)

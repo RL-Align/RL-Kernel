@@ -283,7 +283,14 @@ def sdpa_calls() -> Iterator[list[dict]]:
     original = F.scaled_dot_product_attention
 
     def spy(q, k, v, attn_mask=None, *args, **kwargs):
-        seen.append({"mask": attn_mask is not None, "q": list(q.shape), "k": list(k.shape)})
+        seen.append(
+            {
+                "mask": attn_mask is not None,
+                "gqa": bool(kwargs.get("enable_gqa", False)),
+                "q": list(q.shape),
+                "k": list(k.shape),
+            }
+        )
         return original(q, k, v, attn_mask, *args, **kwargs)
 
     F.scaled_dot_product_attention = spy  # type: ignore[assignment]
@@ -305,6 +312,7 @@ def sdpa_call_kinds(
         out[name] = {
             "calls": len(calls),
             "with_mask": sum(c["mask"] for c in calls),
+            "enable_gqa": sum(c["gqa"] for c in calls),
             "q_shape": calls[0]["q"] if calls else None,
         }
     return out
