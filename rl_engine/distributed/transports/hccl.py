@@ -186,8 +186,7 @@ def _validate_writable_out_tensor(tensor: torch.Tensor, name: str = "out") -> No
     """Fail closed before handshake if an in-place write into ``tensor`` would raise."""
     if torch.is_grad_enabled() and tensor.requires_grad:
         raise RuntimeError(
-            f"{name} cannot require grad when grad is enabled during an in-place "
-            "collective write"
+            f"{name} cannot require grad when grad is enabled during an in-place collective write"
         )
     if tensor.is_inference() and not torch.is_inference_mode_enabled():
         raise RuntimeError(
@@ -1064,9 +1063,7 @@ class AscendDeterministicCollective:
                     )
                 return out
 
-            src_flat = (
-                input.clone().view(-1) if _tensors_overlap(input, out) else input.view(-1)
-            )
+            src_flat = input.clone().view(-1) if _tensors_overlap(input, out) else input.view(-1)
             out_flat = out.view(-1)
             total_elements = src_flat.numel()
             shard_elements = out_flat.numel()
@@ -1658,9 +1655,7 @@ class AscendDeterministicCollective:
         workspace_budget: int | None = None,
     ) -> torch.Tensor:
         required = self.world_size * chunk_flat.numel()
-        gathered_flat = self._workspace_for(
-            chunk_flat, required, workspace_budget=workspace_budget
-        )
+        gathered_flat = self._workspace_for(chunk_flat, required, workspace_budget=workspace_budget)
         self._transport_all_gather(chunk_flat, gathered_flat)
         return gathered_flat.reshape(self.world_size, chunk_flat.numel())
 
@@ -1892,9 +1887,7 @@ class AscendDeterministicCollective:
                 raise local_exc
             return
 
-        local_error = (
-            None if local_exc is None else f"{type(local_exc).__name__}: {local_exc}"
-        )
+        local_error = None if local_exc is None else f"{type(local_exc).__name__}: {local_exc}"
         local_msg = (payload, local_error)
         gathered: list[Any] = [None] * self.world_size
         dist.all_gather_object(gathered, local_msg, group=self.group)
@@ -2495,9 +2488,7 @@ class EPBufferPool:
 
     def close(self) -> None:
         with self._lock:
-            inflight = [
-                lid for lid, lease in self._active_leases.items() if lease.in_flight
-            ]
+            inflight = [lid for lid, lease in self._active_leases.items() if lease.in_flight]
             if inflight:
                 raise EPTransportBufferInUseError(
                     f"cannot close EPBufferPool with in-flight leases: {inflight}"
@@ -2949,9 +2940,7 @@ class HCCLEPTransport:
         try:
             with self._lock:
                 if self._poisoned:
-                    raise EPTransportError(
-                        f"HCCLEPTransport is poisoned: {self._poison_reason}"
-                    )
+                    raise EPTransportError(f"HCCLEPTransport is poisoned: {self._poison_reason}")
             if not isinstance(local_vec, torch.Tensor):
                 raise EPTransportError(
                     f"all_gather_int64 expects a 1D torch.int64 tensor; got {type(local_vec)!r}"
@@ -3069,6 +3058,40 @@ class HCCLEPTransport:
             recv_buf=recv_buf,
             recv_lease=recv_lease,
             tag=tag,
+        )
+
+    def all_to_all_async_trusted(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        pad_all: bool = False,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+    ) -> EPTransferHandle:
+        """Async all-to-all for a caller-validated chunk sequence (Task 27 overlap).
+
+        Skips the per-launch cross-rank metadata and memory-preparation handshakes and
+        relies on the caller's fixed-length cross-rank validation (plan/counts/config/
+        topology/order) performed before submitting the chunk sequence. ``pad_all``
+        must be identical on every rank and True exactly when any peer split in this
+        call is zero, so zero-split padding stays globally consistent. All ranks must
+        launch the same chunk sequence in the same order.
+        """
+        if not isinstance(pad_all, bool):
+            raise EPTransportError(f"pad_all must be a bool; got {pad_all!r}")
+        return self._launch_exchange_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            mode=EPTransportMode.ALL_TO_ALL,
+            recv_buf=recv_buf,
+            recv_lease=recv_lease,
+            tag=tag,
+            _trusted=True,
+            _trusted_pad_all=pad_all,
         )
 
     def all_to_all(
@@ -3226,8 +3249,7 @@ class HCCLEPTransport:
                     for dev, r_span in spans:
                         if _spans_overlap(send_buf.device, s_span, dev, r_span):
                             raise EPTransportBufferInUseError(
-                                f"{send_label} overlaps {label} receive buffer of "
-                                f"transfer {tid}"
+                                f"{send_label} overlaps {label} receive buffer of transfer {tid}"
                             )
 
         recv_check_dev: torch.device | None = None
@@ -3250,8 +3272,7 @@ class HCCLEPTransport:
                     for dev, s_span in spans:
                         if _spans_overlap(recv_check_dev, recv_check_span, dev, s_span):
                             raise EPTransportBufferInUseError(
-                                f"recv buffer overlaps {label} {kind} buffer of "
-                                f"transfer {tid}"
+                                f"recv buffer overlaps {label} {kind} buffer of transfer {tid}"
                             )
 
     def _launch_exchange_async(
@@ -3265,6 +3286,8 @@ class HCCLEPTransport:
         recv_lease: EPBufferLease | None = None,
         tag: str | int | None = None,
         _allow_stage_send: bool = False,
+        _trusted: bool = False,
+        _trusted_pad_all: bool = False,
     ) -> EPTransferHandle:
         if self._world_size <= 1:
             return self._launch_exchange_async_impl(
@@ -3276,6 +3299,8 @@ class HCCLEPTransport:
                 recv_lease=recv_lease,
                 tag=tag,
                 _allow_stage_send=_allow_stage_send,
+                _trusted=_trusted,
+                _trusted_pad_all=_trusted_pad_all,
             )
         state = _group_init_state(self._group)
         state.init_lock.acquire()
@@ -3293,6 +3318,8 @@ class HCCLEPTransport:
                 _allow_stage_send=_allow_stage_send,
                 order_seq=order_seq,
                 p2p_tags_supported=("gloo" in self._dist_backend),
+                _trusted=_trusted,
+                _trusted_pad_all=_trusted_pad_all,
             )
         finally:
             state.init_lock.release()
@@ -3310,6 +3337,8 @@ class HCCLEPTransport:
         _allow_stage_send: bool = False,
         order_seq: int = 0,
         p2p_tags_supported: bool = False,
+        _trusted: bool = False,
+        _trusted_pad_all: bool = False,
     ) -> EPTransferHandle:
         local_exc: EPTransportError | None = None
         resolved_mode: EPTransportMode | None = None
@@ -3381,9 +3410,7 @@ class HCCLEPTransport:
         try:
             with self._lock:
                 if self._poisoned:
-                    raise EPTransportError(
-                        f"HCCLEPTransport is poisoned: {self._poison_reason}"
-                    )
+                    raise EPTransportError(f"HCCLEPTransport is poisoned: {self._poison_reason}")
 
             if not isinstance(mode, EPTransportMode):
                 try:
@@ -3405,9 +3432,7 @@ class HCCLEPTransport:
             total_recv = sum(r_counts)
 
             if not isinstance(send_buf, torch.Tensor):
-                raise EPTransportError(
-                    f"send_buf must be a torch.Tensor; got {type(send_buf)!r}"
-                )
+                raise EPTransportError(f"send_buf must be a torch.Tensor; got {type(send_buf)!r}")
             if send_buf.device.type == "meta":
                 raise EPTransportError("send_buf cannot be a meta tensor")
             if send_buf.ndim < 1:
@@ -3485,11 +3510,7 @@ class HCCLEPTransport:
 
             # Same-pool recv_buf views must not bypass lease isolation: bind the backing
             # FREE lease so it stays in flight until wait/release completes.
-            if (
-                recv_buf is not None
-                and self._buffer_pool is not None
-                and recv_buf.numel() > 0
-            ):
+            if recv_buf is not None and self._buffer_pool is not None and recv_buf.numel() > 0:
                 derived_lease = self._buffer_pool._resolve_recv_buf_lease(recv_buf)
                 if derived_lease is not None:
                     recv_lease = derived_lease
@@ -3534,9 +3555,7 @@ class HCCLEPTransport:
 
             with self._lock:
                 if self._poisoned:
-                    raise EPTransportError(
-                        f"HCCLEPTransport is poisoned: {self._poison_reason}"
-                    )
+                    raise EPTransportError(f"HCCLEPTransport is poisoned: {self._poison_reason}")
                 if len(self._inflight_handles) + self._reserved_ops >= self.config.max_inflight_ops:
                     raise EPTransportCapacityError(
                         f"max_inflight_ops ({self.config.max_inflight_ops}) exceeded"
@@ -3560,9 +3579,7 @@ class HCCLEPTransport:
                 self._next_transfer_id += 1
                 pending_send: list[tuple[torch.device, tuple[int, int]]] = []
                 if send_buf.numel() > 0:
-                    pending_send.append(
-                        (send_buf.device, _tensor_byte_span(send_buf))
-                    )
+                    pending_send.append((send_buf.device, _tensor_byte_span(send_buf)))
                 pending_recv: list[tuple[torch.device, tuple[int, int]]] = []
                 if recv_lease is not None and recv_lease.capacity_bytes > 0:
                     pending_recv.append((recv_lease.device, recv_lease.byte_span()))
@@ -3600,15 +3617,13 @@ class HCCLEPTransport:
         all_send_counts: list[tuple[int, ...]] | None = None
         all_recv_counts: list[tuple[int, ...]] | None = None
 
-        if self._world_size > 1:
+        if self._world_size > 1 and not _trusted:
             with self._lock:
                 cur_active_bytes = max(
                     0, self._active_buffer_bytes + self._reserved_bytes - reserved_bytes
                 )
             cur_recv_req = (
-                recv_lease.capacity_bytes
-                if isinstance(recv_lease, EPBufferLease)
-                else recv_bytes
+                recv_lease.capacity_bytes if isinstance(recv_lease, EPBufferLease) else recv_bytes
             ) + input_staging_bytes
             local_msg = (
                 "meta",
@@ -3637,14 +3652,8 @@ class HCCLEPTransport:
 
             meta_mismatch: str | None = None
             for item in gathered:
-                if (
-                    not isinstance(item, (tuple, list))
-                    or len(item) != 16
-                    or item[0] != "meta"
-                ):
-                    meta_mismatch = (
-                        "malformed or cross-phase metadata handshake envelope"
-                    )
+                if not isinstance(item, (tuple, list)) or len(item) != 16 or item[0] != "meta":
+                    meta_mismatch = "malformed or cross-phase metadata handshake envelope"
                     break
                 if int(item[1]) != order_seq:
                     meta_mismatch = (
@@ -3764,6 +3773,11 @@ class HCCLEPTransport:
             if all_send_counts is not None
             else False
         )
+        if _trusted:
+            # Caller validated the chunk plan/counts cross-rank and passes pad_all
+            # consistently on every rank for this call.
+            all_empty = False
+            any_zero_split = bool(_trusted_pad_all)
         need_padding = (
             self._world_size > 1
             and not all_empty
@@ -3776,13 +3790,9 @@ class HCCLEPTransport:
         if need_padding:
             padded_s_counts = [c if c > 0 else 1 for c in s_counts]
             padded_r_counts = [c if c > 0 else 1 for c in r_counts]
-            padding_staging_bytes = (
-                sum(padded_s_counts) + sum(padded_r_counts)
-            ) * row_bytes
+            padding_staging_bytes = (sum(padded_s_counts) + sum(padded_r_counts)) * row_bytes
         actual_staging_bytes = input_staging_bytes + padding_staging_bytes
-        base_recv_req_bytes = (
-            recv_lease.capacity_bytes if recv_lease is not None else recv_bytes
-        )
+        base_recv_req_bytes = recv_lease.capacity_bytes if recv_lease is not None else recv_bytes
         tracked_buffer_bytes = base_recv_req_bytes + actual_staging_bytes
 
         # Reserve the post-handshake staging bytes before allocating them so concurrent
@@ -3873,14 +3883,12 @@ class HCCLEPTransport:
                 ):
                     launch_event = _create_completion_event(self._device)
             except Exception as exc:
-                prep_exc = (
-                    exc if isinstance(exc, EPTransportError) else EPTransportError(str(exc))
-                )
+                prep_exc = exc if isinstance(exc, EPTransportError) else EPTransportError(str(exc))
 
         # Confirm final memory-preparation status across all ranks before submitting any
         # real payload Work. A unilateral allocation failure aborts every rank atomically
         # with no backend Work submitted, so peers neither hang nor lose retryability.
-        if self._world_size > 1:
+        if self._world_size > 1 and not _trusted:
             prep_msg = (
                 "prep",
                 order_seq,
@@ -3898,14 +3906,8 @@ class HCCLEPTransport:
                 raise
             prep_mismatch: str | None = None
             for item in gathered_prep:
-                if (
-                    not isinstance(item, (tuple, list))
-                    or len(item) != 3
-                    or item[0] != "prep"
-                ):
-                    prep_mismatch = (
-                        "malformed or cross-phase memory preparation envelope"
-                    )
+                if not isinstance(item, (tuple, list)) or len(item) != 3 or item[0] != "prep":
+                    prep_mismatch = "malformed or cross-phase memory preparation envelope"
                     break
                 if int(item[1]) != order_seq:
                     prep_mismatch = (
@@ -3932,12 +3934,8 @@ class HCCLEPTransport:
                 _rollback_attempt()
                 if prep_exc is not None:
                     raise prep_exc
-                detail = "; ".join(
-                    f"rank {r}: {cls}: {msg}" for r, cls, msg in peer_prep_errors
-                )
-                err_type = _EP_ERROR_CLASS_MAP.get(
-                    peer_prep_errors[0][1], EPTransportError
-                )
+                detail = "; ".join(f"rank {r}: {cls}: {msg}" for r, cls, msg in peer_prep_errors)
+                err_type = _EP_ERROR_CLASS_MAP.get(peer_prep_errors[0][1], EPTransportError)
                 raise err_type(
                     f"EP transfer aborted due to peer memory preparation error: {detail}"
                 )
@@ -3958,9 +3956,7 @@ class HCCLEPTransport:
                 p_off = 0
                 for c, pc in zip(r_counts, padded_r_counts):
                     if c > 0:
-                        recv_tensor[dst_off : dst_off + c].copy_(
-                            padded_recv[p_off : p_off + c]
-                        )
+                        recv_tensor[dst_off : dst_off + c].copy_(padded_recv[p_off : p_off + c])
                     dst_off += c
                     p_off += pc
 
@@ -4061,9 +4057,7 @@ class HCCLEPTransport:
                                             tag=p2p_wire_tag,
                                         )
                                     else:
-                                        work = dist.isend(
-                                            s_slice, dst=global_hi, group=self._group
-                                        )
+                                        work = dist.isend(s_slice, dst=global_hi, group=self._group)
                                     if work is not None:
                                         works.append(work)
                                 if r_cnt > 0:
@@ -4077,9 +4071,7 @@ class HCCLEPTransport:
                                             tag=p2p_wire_tag,
                                         )
                                     else:
-                                        work = dist.irecv(
-                                            r_slice, src=global_hi, group=self._group
-                                        )
+                                        work = dist.irecv(r_slice, src=global_hi, group=self._group)
                                     if work is not None:
                                         works.append(work)
                             elif self._rank == hi:
@@ -4099,9 +4091,7 @@ class HCCLEPTransport:
                                             tag=p2p_wire_tag,
                                         )
                                     else:
-                                        work = dist.irecv(
-                                            r_slice, src=global_lo, group=self._group
-                                        )
+                                        work = dist.irecv(r_slice, src=global_lo, group=self._group)
                                     if work is not None:
                                         works.append(work)
                                 if s_cnt > 0:
@@ -4115,9 +4105,7 @@ class HCCLEPTransport:
                                             tag=p2p_wire_tag,
                                         )
                                     else:
-                                        work = dist.isend(
-                                            s_slice, dst=global_lo, group=self._group
-                                        )
+                                        work = dist.isend(s_slice, dst=global_lo, group=self._group)
                                     if work is not None:
                                         works.append(work)
 

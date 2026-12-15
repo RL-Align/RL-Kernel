@@ -650,6 +650,7 @@ def _run_chunked_all_to_all(
     out_device: torch.device,
     call_index: int,
     work_per_chunk: WorkPerChunkFn | None,
+    allow_trusted: bool = False,
 ) -> tuple[torch.Tensor, EPOverlapRunStats]:
     t_start = time.perf_counter()
     if not isinstance(overlap_plan, EPOverlapPlan):
@@ -672,7 +673,9 @@ def _run_chunked_all_to_all(
         dtype=send_buf.dtype,
         device=out_device,
     )
-    async_fn = getattr(transport, "all_to_all_async", None)
+    trusted_fn = getattr(transport, "all_to_all_async_trusted", None) if allow_trusted else None
+    use_trusted = callable(trusted_fn)
+    async_fn = trusted_fn if use_trusted else getattr(transport, "all_to_all_async", None)
     any_active = any(overlap_plan.chunk_active)
     use_async = callable(async_fn) and any_active
     comm_device = _resolve_exec_device(transport, out_device)
@@ -746,12 +749,21 @@ def _run_chunked_all_to_all(
                 if not send_slice.is_contiguous():
                     send_slice = send_slice.contiguous()
                 t0 = time.perf_counter()
-                handle = async_fn(
-                    send_slice,
-                    overlap_plan.chunk_send_counts[c],
-                    overlap_plan.chunk_recv_counts[c],
-                    recv_buf=recv_arg,
-                )
+                if use_trusted:
+                    handle = async_fn(
+                        send_slice,
+                        overlap_plan.chunk_send_counts[c],
+                        overlap_plan.chunk_recv_counts[c],
+                        pad_all=overlap_plan.chunk_has_zero_split[c],
+                        recv_buf=recv_arg,
+                    )
+                else:
+                    handle = async_fn(
+                        send_slice,
+                        overlap_plan.chunk_send_counts[c],
+                        overlap_plan.chunk_recv_counts[c],
+                        recv_buf=recv_arg,
+                    )
                 launch_ms += (time.perf_counter() - t0) * 1000.0
                 pending.append((c, handle, slot))
                 launch_counter += 1
@@ -961,6 +973,11 @@ class ChunkedEPTransport:
                 )
             if not isinstance(send_buf, torch.Tensor) or send_buf.ndim < 1:
                 raise EPPlanError("send_buf must be a tensor with at least one dimension")
+            if base_plan is not None:
+                if send_buf.dtype != base_plan.dtype:
+                    raise EPPlanError("send_buf dtype disagrees with EP plan")
+                if tuple(send_buf.shape[1:]) != (overlap_plan.hidden_dim,):
+                    raise EPPlanError("send_buf trailing shape disagrees with overlap plan")
             if int(send_buf.size(0)) != sum(send_tuple):
                 raise EPPlanError(
                     f"send_buf leading dim ({send_buf.size(0)}) != sum(send_counts) "
@@ -1020,6 +1037,7 @@ class ChunkedEPTransport:
                 out_device=send_device,
                 call_index=call_idx,
                 work_per_chunk=self._work_per_chunk,
+                allow_trusted=isinstance(self._plan, EPDispatchPlan),
             )
         except _WorkCallbackError as exc:
             post_err = _ERR_OVERLAP_WORK
