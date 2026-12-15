@@ -20,6 +20,8 @@ from rl_engine.runtime.k31_trace import (
     K31_NUM_LAYERS,
     CacheProvenance,
     K31OperatorTracer,
+    K31TraceEnvelope,
+    K31TraceError,
     QuantProvenance,
     StaleArchitectureError,
     StrictFallbackViolationError,
@@ -442,3 +444,107 @@ def test_strict_trace_requires_native_fingerprint(monkeypatch):
         k31_row_fingerprint(torch.ones(1, device="cuda"), allow_fallback=tracer.allow_fp_fallback)
     with pytest.raises(ValueError, match="same device"):
         k31_row_fingerprint_diff(torch.zeros(1, device="cuda"), torch.zeros(1))
+
+
+@pytest.mark.parametrize("rows", [0, 3])
+def test_unsupported_dtype_rejected_consistently(rows):
+    x = torch.empty((rows, 2), dtype=torch.complex64)
+    for fn in (k31_row_fingerprint, k31_row_fingerprint_reference, tensor_digest_64):
+        with pytest.raises(TypeError, match="Unsupported dtype"):
+            fn(x)
+
+
+@pytest.mark.parametrize("field", ["schema_version", "model_id", "role", "layer_schedule"])
+def test_invalid_trace_identity_rejected(field):
+    data = K31OperatorTracer(role="train").envelope.to_dict()
+    data[field] = "stale"
+    with pytest.raises(K31TraceError):
+        K31TraceEnvelope.from_dict(data)
+
+
+def test_load_reduced_fixture_requires_opt_in(tmp_path):
+    tracer = K31OperatorTracer(
+        role="train", layer_schedule=["kda", "dsa"], allow_reduced_fixture=True
+    )
+    path = tracer.save_json(tmp_path / "trace.json")
+    with pytest.raises(StaleArchitectureError):
+        tracer.load_json(path)
+    assert tracer.load_json(path, allow_reduced_fixture=True).layer_schedule == ("kda", "dsa")
+
+
+@pytest.mark.parametrize("field", ["weights_digest", "top_k", "universe_size", "tie_break_order"])
+def test_dsa_matching_indices_do_not_hide_routing_drift(field):
+    train = K31OperatorTracer(role="train")
+    rollout = K31OperatorTracer(role="rollout")
+    for tracer in (train, rollout):
+        change = field if tracer is rollout else ""
+        tracer.record_dsa_topk(
+            layer_idx=3, selected_indices=torch.ones(2, 1, dtype=torch.int32), impl_id="test",
+            selected_scores=torch.full((2, 1), float(change == "weights_digest")),
+            top_k=2 if change == "top_k" else 1,
+            universe_size=4 if change == "universe_size" else 3,
+            tie_break_order="reverse" if change == "tie_break_order" else "canonical",
+        )
+    diff = compare_k31_traces(train, rollout).first_divergence
+    assert diff is not None and field in diff.detail
+    assert (diff.mismatched_tokens, diff.total_tokens) == (-1, 2)
+
+
+def test_moe_replay_mode_checked():
+    train = K31OperatorTracer(role="train")
+    rollout = K31OperatorTracer(role="rollout")
+    for tracer in (train, rollout):
+        tracer.record_moe_routing(
+            layer_idx=1, expert_ids=torch.zeros(2, 1, dtype=torch.int64),
+            expert_weights=torch.ones(2, 1), impl_id="test",
+            replay_mode="none" if tracer is train else "r3_replay",
+        )
+    diff = compare_k31_traces(train, rollout).first_divergence
+    assert diff is not None and "replay_mode" in diff.detail
+
+
+def test_digest_only_drift_reports_unknown_count():
+    train = K31OperatorTracer(role="train", per_token=False)
+    rollout = K31OperatorTracer(role="rollout", per_token=False)
+    for tracer in (train, rollout):
+        tracer.record(
+            layer_idx=1, op_group="router", op_name="test", impl_id="test",
+            numeric_profile="test", tensor=torch.full((3, 2), int(tracer is train)),
+        )
+    diff = compare_k31_traces(train, rollout).first_divergence
+    assert diff is not None and (diff.mismatched_tokens, diff.total_tokens) == (-1, 3)
+
+
+@requires_cuda
+def test_device_hash_release_preserves_export():
+    from rl_engine import _C
+
+    unsupported = torch.ones(2, device="cuda", dtype=torch.complex64)
+    with pytest.raises(TypeError, match="Unsupported dtype"):
+        k31_row_fingerprint(unsupported)
+    # Raw pybind builds can translate c10::TypeError into RuntimeError.
+    with pytest.raises((TypeError, RuntimeError), match="Unsupported dtype"):
+        _C.k31_row_fingerprint(unsupported)
+    tracer = K31OperatorTracer(role="train")
+    ids = torch.arange(8, device="cuda").reshape(2, 4)
+    tracer.record_dsa_topk(layer_idx=3, selected_indices=ids, impl_id="test")
+    assert tracer.device_row_hashes(0) is not None
+    tracer.release_device_hashes()
+    assert tracer.device_row_hashes(0) is None
+    data = tracer.envelope.to_dict()["events"][0]
+    assert data["row_fingerprints"] == k31_row_fingerprint_reference(ids.cpu()).tolist()
+    assert data["routing"]["per_token_indices_hash"] == data["row_fingerprints"]
+
+
+def test_deferred_hashes_materialize_once_on_export():
+    from rl_engine.runtime.k31_trace.recorder import _DeferredRows
+    from rl_engine.runtime.k31_trace.schema import RoutingProvenance
+
+    tensor = torch.tensor([123, -1])
+    rows = _DeferredRows(tensor)
+    routing = RoutingProvenance(per_token_indices_hash=rows)
+    assert len(rows) == 2 and rows.device_rows is tensor
+    assert routing.to_dict()["per_token_indices_hash"] == [123, -1]
+    assert rows.device_rows is None
+    tensor.zero_()
+    assert tuple(rows) == (123, -1)

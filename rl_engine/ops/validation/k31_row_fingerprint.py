@@ -87,6 +87,7 @@ def k31_row_fingerprint_reference(x: torch.Tensor) -> torch.Tensor:
     """Pure-Python bit-exact golden reference matching ``_C.k31_row_fingerprint``."""
     if x.dim() < 1:
         raise ValueError("k31_row_fingerprint requires tensor with dim >= 1")
+    dtype_tag = _canonical_dtype_tag(x.dtype)
     xc = x.detach().contiguous()
     num_rows = int(xc.size(0))
     if num_rows == 0:
@@ -94,7 +95,6 @@ def k31_row_fingerprint_reference(x: torch.Tensor) -> torch.Tensor:
 
     row_elems = xc.numel() // num_rows
     row_bytes = row_elems * xc.element_size()
-    dtype_tag = _canonical_dtype_tag(xc.dtype)
     raw = _raw_bytes(xc)
 
     num_v16 = row_bytes >> 4
@@ -208,6 +208,7 @@ def k31_row_fingerprint(x: torch.Tensor, *, allow_fallback: bool = True) -> torc
         raise ValueError("k31_row_fingerprint requires tensor with dim >= 1")
     xc = x.detach().contiguous()
     if xc.is_cuda:
+        _canonical_dtype_tag(xc.dtype)
         ext = _get_cuda_ext()
         if ext is not None:
             return ext.k31_row_fingerprint(xc)

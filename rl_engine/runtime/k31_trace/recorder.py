@@ -3,14 +3,15 @@
 """Runtime trace recorder for Kimi-K3.1-Pro (RFC #924 item 06).
 
 Records per-layer, per-token operator boundary provenance for both training and
-rollout paths, using ``k31_row_fingerprint`` on CUDA for zero-D2H per-token
-bit-exact hashing, and failing closed when strict mode detects silent fallback
+rollout paths, keeping row hashes on CUDA until host access or export. Only the
+scalar digest is read eagerly. Strict mode fails closed on silent fallback
 or stale K3 architecture schedules.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -42,17 +43,37 @@ def _dtype_str(t: torch.Tensor) -> str:
     return str(t.dtype).removeprefix("torch.")
 
 
+class _DeferredRows(Sequence[int]):
+    """Keep row hashes on device until serialization, CPU comparison or release."""
+
+    def __init__(self, rows: torch.Tensor) -> None:
+        self.device_rows: torch.Tensor | None = rows
+        self._host: tuple[int, ...] = ()
+
+    def release(self) -> None:
+        if self.device_rows is not None:
+            self._host = tuple(self.device_rows.tolist())
+            self.device_rows = None
+
+    def __len__(self) -> int:
+        return self.device_rows.numel() if self.device_rows is not None else len(self._host)
+
+    def __getitem__(self, index: Any) -> Any:
+        self.release()
+        return self._host[index]
+
+
 def _tensor_row_hashes(
     t: torch.Tensor,
     *,
     per_token: bool,
     allow_fallback: bool,
-) -> tuple[str, tuple[int, ...], torch.Tensor | None]:
+) -> tuple[str, Sequence[int]]:
     digest = tensor_digest_64(t, allow_fallback=allow_fallback)
     if not per_token or t.dim() < 1 or t.size(0) == 0:
-        return digest, (), None
+        return digest, ()
     row_fp = k31_row_fingerprint(t, allow_fallback=allow_fallback)
-    return digest, tuple(int(v) for v in row_fp.cpu().tolist()), row_fp
+    return digest, _DeferredRows(row_fp) if row_fp.is_cuda else tuple(row_fp.tolist())
 
 
 class K31OperatorTracer:
@@ -94,8 +115,6 @@ class K31OperatorTracer:
             layer_schedule=sched,
             metadata=dict(metadata or {}),
         )
-        # Keep optional on-device int64 per-row hashes for fast GPU diffing.
-        self._device_row_hashes: dict[int, torch.Tensor] = {}
 
     def __enter__(self) -> "K31OperatorTracer":
         return self
@@ -149,11 +168,16 @@ class K31OperatorTracer:
         fb.validate()
 
         use_per_token = self.per_token if per_token is None else per_token
-        digest, row_hashes, dev_hashes = _tensor_row_hashes(
+        digest, row_hashes = _tensor_row_hashes(
             tensor,
             per_token=use_per_token,
             allow_fallback=self.allow_fp_fallback,
         )
+        if routing is not None:
+            if routing.selection_kind == "moe_top16" and not routing.weights_digest:
+                routing = replace(routing, weights_digest=digest)
+            elif routing.selection_kind == "dsa_top2048" and not routing.indices_digest:
+                routing = replace(routing, indices_digest=digest, per_token_indices_hash=row_hashes)
         meta_extra = dict(extra or {})
         if operator_obj is not None:
             meta_extra.setdefault("stable_operator_path", stable_operator_path(operator_obj))
@@ -180,8 +204,6 @@ class K31OperatorTracer:
             extra=meta_extra,
         )
         self.envelope.events.append(event)
-        if dev_hashes is not None:
-            self._device_row_hashes[seq_idx] = dev_hashes
         return event
 
     def record_moe_routing(
@@ -200,12 +222,11 @@ class K31OperatorTracer:
         num_experts: int = K31_NUM_ROUTED_EXPERTS,
     ) -> OperatorTraceEvent:
         """Record K3.1 MoE top-16 / 896-expert selection provenance."""
-        ids_digest, ids_rows, _ = _tensor_row_hashes(
+        ids_digest, ids_rows = _tensor_row_hashes(
             expert_ids,
             per_token=self.per_token,
             allow_fallback=self.allow_fp_fallback,
         )
-        w_digest = tensor_digest_64(expert_weights, allow_fallback=self.allow_fp_fallback)
         routing = RoutingProvenance(
             selection_kind="moe_top16",
             top_k=top_k,
@@ -213,7 +234,6 @@ class K31OperatorTracer:
             tie_break_order=tie_break_order,
             replay_mode=replay_mode,
             indices_digest=ids_digest,
-            weights_digest=w_digest,
             per_token_indices_hash=ids_rows,
         )
         return self.record(
@@ -245,11 +265,6 @@ class K31OperatorTracer:
         tie_break_order: str = "score_desc_id_asc",
     ) -> OperatorTraceEvent:
         """Record Gated DSA top-2048 index selection and cache provenance."""
-        ids_digest, ids_rows, _ = _tensor_row_hashes(
-            selected_indices,
-            per_token=self.per_token,
-            allow_fallback=self.allow_fp_fallback,
-        )
         w_digest = (
             ""
             if selected_scores is None
@@ -261,9 +276,7 @@ class K31OperatorTracer:
             universe_size=universe_size,
             tie_break_order=tie_break_order,
             replay_mode="none",
-            indices_digest=ids_digest,
             weights_digest=w_digest,
-            per_token_indices_hash=ids_rows,
         )
         return self.record(
             layer_idx=layer_idx,
@@ -281,7 +294,17 @@ class K31OperatorTracer:
 
     def device_row_hashes(self, seq_idx: int) -> torch.Tensor | None:
         """Return cached on-device int64 row fingerprints for ``seq_idx``, if any."""
-        return self._device_row_hashes.get(seq_idx)
+        if not 0 <= seq_idx < len(self.envelope.events):
+            return None
+        rows = self.envelope.events[seq_idx].row_fingerprints
+        return rows.device_rows if isinstance(rows, _DeferredRows) else None
+
+    def release_device_hashes(self) -> None:
+        """Offload retained row hashes to host without losing token-level attribution."""
+        for event in self.envelope.events:
+            for rows in (event.row_fingerprints, event.routing.per_token_indices_hash):
+                if isinstance(rows, _DeferredRows):
+                    rows.release()
 
     def to_expert_trace(self, numeric_profile: str = "k31-operator-trace-v1") -> ExpertTrace:
         """Bridge to the existing P5 :class:`rl_engine.moe.trace.ExpertTrace` format."""
@@ -310,5 +333,10 @@ class K31OperatorTracer:
         return out
 
     @classmethod
-    def load_json(cls, path: str | Path) -> K31TraceEnvelope:
-        return K31TraceEnvelope.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+    def load_json(
+        cls, path: str | Path, *, allow_reduced_fixture: bool = False
+    ) -> K31TraceEnvelope:
+        return K31TraceEnvelope.from_dict(
+            json.loads(Path(path).read_text(encoding="utf-8")),
+            allow_reduced_fixture=allow_reduced_fixture,
+        )

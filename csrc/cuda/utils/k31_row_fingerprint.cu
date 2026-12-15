@@ -285,7 +285,7 @@ inline uint64_t k31_canonical_dtype_tag(c10::ScalarType st) {
     case c10::ScalarType::Float8_e5m2:
       return 12ULL;
     default:
-      return 1000ULL + static_cast<uint64_t>(static_cast<int64_t>(st));
+      TORCH_CHECK_TYPE(false, "Unsupported dtype for k31_row_fingerprint: ", st);
   }
 }
 

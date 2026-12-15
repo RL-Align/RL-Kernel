@@ -26,7 +26,7 @@ class TraceDivergence:
     category: str
     detail: str
     first_divergent_token: int = -1
-    mismatched_tokens: int = 0
+    mismatched_tokens: int = 0  # -1 when row-level attribution is unavailable
     total_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -99,7 +99,7 @@ def _diff_row_hashes(
                     first = i
                 cnt += 1
         return cnt, first, len(ha)
-    return 0, -1, 0
+    return -1, -1, ev_a.shape[0] if ev_a.shape else 1
 
 
 def _diff_routing_hashes(
@@ -116,7 +116,7 @@ def _diff_routing_hashes(
                     first = i
                 cnt += 1
         return cnt, first, len(ha)
-    return 0, -1, 0
+    return -1, -1, ev_a.shape[0] if ev_a.shape else 1
 
 
 def _classify_event_divergence(
@@ -207,11 +207,18 @@ def _classify_event_divergence(
         )
 
     if ev_a.routing.selection_kind != "none" or ev_b.routing.selection_kind != "none":
-        if (
-            ev_a.routing.selection_kind != ev_b.routing.selection_kind
-            or ev_a.routing.indices_digest != ev_b.routing.indices_digest
-        ):
-            cnt, first, total = _diff_routing_hashes(ev_a, ev_b)
+        fields = (
+            "selection_kind", "indices_digest", "weights_digest", "top_k", "universe_size",
+            "tie_break_order", "replay_mode",
+        )
+        changed = [k for k in fields if getattr(ev_a.routing, k) != getattr(ev_b.routing, k)]
+        if changed:
+            if "indices_digest" in changed:
+                cnt, first, total = _diff_routing_hashes(ev_a, ev_b)
+            elif "weights_digest" in changed and ev_a.routing.selection_kind == "moe_top16":
+                cnt, first, total = _diff_row_hashes(ev_a, ev_b, dev_a, dev_b)
+            else:
+                cnt, first, total = -1, -1, ev_a.shape[0] if ev_a.shape else 1
             cat = (
                 "dsa_key_divergence"
                 if ev_a.routing.selection_kind == "dsa_top2048"
@@ -225,9 +232,9 @@ def _classify_event_divergence(
                 op_group=ev_a.op_group,
                 op_name=ev_a.op_name,
                 category=cat,
-                detail=(
-                    f"indices digest train={ev_a.routing.indices_digest} vs "
-                    f"rollout={ev_b.routing.indices_digest}"
+                detail=", ".join(
+                    f"{k} train={getattr(ev_a.routing, k)} vs rollout={getattr(ev_b.routing, k)}"
+                    for k in changed
                 ),
                 first_divergent_token=first,
                 mismatched_tokens=cnt,
