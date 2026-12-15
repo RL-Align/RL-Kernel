@@ -2669,3 +2669,120 @@ def test_cp_merge_rejects_gapped_block_indices() -> None:
     )
     assert merged_out.shape == out0.shape
     assert merged_lse.shape == lse0.shape
+
+
+def _gloo_strict_init_and_validate_bypass_worker(rank: int, port: int) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        # 1. Unilateral strict=True with verify_signatures="off"/"first_call" vs "always".
+        for bad_policy in ("off", "first_call"):
+            with pytest.raises(ValueError):
+                AscendDeterministicCollective(
+                    group=dist.group.WORLD,
+                    device="cpu",
+                    allow_cpu_simulation=True,
+                    strict=True,
+                    verify_signatures="always" if rank == 1 else bad_policy,
+                )
+
+        # 2. Mismatched strict=True vs strict=False across ranks.
+        with pytest.raises(ValueError, match="same strict mode"):
+            AscendDeterministicCollective(
+                group=dist.group.WORLD,
+                device="cpu",
+                allow_cpu_simulation=True,
+                strict=(rank == 0),
+                verify_signatures="always",
+            )
+
+        # 3. Subsequent valid construction + strict=True validate_signature=False bypass tests.
+        with AscendDeterministicCollective(
+            group=dist.group.WORLD,
+            device="cpu",
+            max_size_bytes=1024 * 1024,
+            max_workspace_bytes=128,
+            allow_cpu_simulation=True,
+            strict=True,
+            verify_signatures="always",
+        ) as coll:
+            t = torch.tensor([rank + 1.0, rank + 2.0], dtype=torch.float32)
+            assert torch.equal(
+                coll.all_gather(t), torch.tensor([1.0, 2.0, 2.0, 3.0], dtype=torch.float32)
+            )
+
+            # 3a. Both ranks pass validate_signature=False with unilateral bad out.
+            for op_name in ("all_reduce", "all_gather", "reduce_scatter", "all_reduce_order_free"):
+                fn = getattr(coll, op_name)
+                bad_out = torch.empty(9, dtype=torch.float32) if rank == 0 else None
+                with pytest.raises(ValueError, match="validate_signature=False is disallowed"):
+                    fn(t, out=bad_out, validate_signature=False)
+
+            # 3b. Unilateral validate_signature=False (only rank 0 passes False, rank 1 True).
+            with pytest.raises(ValueError):
+                coll.all_reduce(t, validate_signature=(rank == 1))
+            with pytest.raises(ValueError):
+                coll.all_gather(t, validate_signature=(rank == 1))
+
+            # 3c. *_many with validate_signature=False and [] vs [torch.empty(0)].
+            for many_name in ("all_gather_many", "reduce_scatter_many"):
+                fn_many = getattr(coll, many_name)
+                seq = [] if rank == 0 else [torch.empty(0, dtype=torch.float32)]
+                with pytest.raises(ValueError, match="validate_signature=False is disallowed"):
+                    fn_many(seq, validate_signature=False)
+
+            # 3d. merge_cp_attention_partials with validate_signature=False.
+            cp_out = torch.full((1, 1, 1, 2), float(rank), dtype=torch.float32)
+            cp_lse = torch.zeros((1, 1, 1), dtype=torch.float32)
+            with pytest.raises(ValueError):
+                coll.merge_cp_attention_partials(
+                    cp_out, cp_lse, rank, validate_signature=(rank == 1)
+                )
+
+            # 3e. Immediate valid retries succeed with exact values and zero desync.
+            retry_t = torch.tensor([10.0 * (rank + 1), 20.0 * (rank + 1)], dtype=torch.float32)
+            assert torch.equal(
+                coll.all_reduce(retry_t), torch.tensor([30.0, 60.0], dtype=torch.float32)
+            )
+            assert torch.equal(
+                coll.all_gather(retry_t),
+                torch.tensor([10.0, 20.0, 20.0, 40.0], dtype=torch.float32),
+            )
+            expected_rs = torch.tensor([30.0 if rank == 0 else 60.0], dtype=torch.float32)
+            assert torch.equal(coll.reduce_scatter(retry_t), expected_rs)
+            (rs_many_res,) = coll.reduce_scatter_many([retry_t])
+            assert torch.equal(rs_many_res, expected_rs)
+            (ag_many_res,) = coll.all_gather_many([retry_t])
+            assert torch.equal(
+                ag_many_res, torch.tensor([10.0, 20.0, 20.0, 40.0], dtype=torch.float32)
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 1,
+    reason="multi-rank simulation owns its worker processes",
+)
+def test_multirank_gloo_strict_init_and_validate_signature_bypass_bounded_timeout() -> None:
+    """Codex P1 regression: strict init mismatch and validate_signature=False fail atomically."""
+    ctx = mp.get_context("spawn")
+    port = _find_free_port()
+    procs = [
+        ctx.Process(target=_gloo_strict_init_and_validate_bypass_worker, args=(r, port))
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=20)
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5)
+            pytest.fail(f"worker pid={p.pid} hung/timed out during strict bypass test")
+        assert p.exitcode == 0, f"worker pid={p.pid} failed with exitcode={p.exitcode}"

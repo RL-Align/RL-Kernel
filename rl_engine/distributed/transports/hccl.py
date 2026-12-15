@@ -471,43 +471,6 @@ class AscendDeterministicCollective:
     ) -> None:
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError("torch.distributed must be initialized before collectives")
-        if (
-            isinstance(max_size_bytes, bool)
-            or not isinstance(max_size_bytes, int)
-            or max_size_bytes <= 0
-        ):
-            raise ValueError("max_size_bytes must be a positive integer")
-        if max_workspace_bytes is not None and (
-            isinstance(max_workspace_bytes, bool)
-            or not isinstance(max_workspace_bytes, int)
-            or max_workspace_bytes <= 0
-        ):
-            raise ValueError("max_workspace_bytes must be a positive integer when provided")
-        if verify_signatures not in _SIGNATURE_POLICIES:
-            raise ValueError(
-                f"verify_signatures must be one of {_SIGNATURE_POLICIES}; got {verify_signatures!r}"
-            )
-        if strict and verify_signatures != "always":
-            raise ValueError(
-                "strict=True requires verify_signatures='always' so unilateral local "
-                "validation errors are exchanged across ranks instead of hanging peers; "
-                f"got verify_signatures={verify_signatures!r} (pass strict=False to opt out)"
-            )
-
-        try:
-            self.reduction_order = CollectiveOrder(reduction_order)
-        except ValueError as exc:
-            raise CollectiveContractError(
-                f"unsupported reduction_order: {reduction_order!r}"
-            ) from exc
-        if self.reduction_order not in (
-            CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1,
-            CollectiveOrder.ASCEND_FIXED_TREE_FP32_ACC_V1,
-        ):
-            raise CollectiveContractError(
-                "reduction_order must be fixed_tree_per_add_round_v1 or "
-                f"ascend_fixed_tree_fp32_acc_v1; got {self.reduction_order.value!r}"
-            )
 
         self.group = group if group is not None else dist.group.WORLD
         self.rank = int(dist.get_rank(group=self.group))
@@ -518,33 +481,89 @@ class AscendDeterministicCollective:
                 f"{SUPPORTED_NESTED_WORLD_SIZES}, got {self.world_size}"
             )
 
-        self.verify_signatures: Literal["always", "first_call", "off"] = verify_signatures
         self.strict = bool(strict)
+        self.verify_signatures: Any = verify_signatures
         self.allow_cpu_simulation = bool(allow_cpu_simulation)
         self.require_single_node = bool(require_single_node)
         self.enable_accounting = bool(enable_accounting)
-        self.max_size_bytes = int(max_size_bytes)
-        self.max_workspace_bytes = int(
-            max_workspace_bytes
-            if max_workspace_bytes is not None
-            else min(self.max_size_bytes * self.world_size, _DEFAULT_MAX_WORKSPACE_BYTES)
-        )
-        # Minimum feasible gather workspace for float16/bfloat16 (2 bytes/elem) is
-        # world_size * 2; reject budgets below world_size * 2 up front when world_size > 1
-        # unless the caller only constructs for world_size == 1.
-        if self.world_size > 1 and self.max_workspace_bytes < self.world_size:
-            raise ValueError(
-                f"max_workspace_bytes={self.max_workspace_bytes} is smaller than "
-                f"world_size={self.world_size}"
+        self.max_size_bytes = 0
+        self.max_workspace_bytes = 0
+        self.reduction_order: Any = None
+        self.device: Any = None
+        self._is_npu = False
+        self._dist_backend = ""
+
+        init_exc: BaseException | None = None
+        try:
+            if (
+                isinstance(max_size_bytes, bool)
+                or not isinstance(max_size_bytes, int)
+                or max_size_bytes <= 0
+            ):
+                raise ValueError("max_size_bytes must be a positive integer")
+            if max_workspace_bytes is not None and (
+                isinstance(max_workspace_bytes, bool)
+                or not isinstance(max_workspace_bytes, int)
+                or max_workspace_bytes <= 0
+            ):
+                raise ValueError("max_workspace_bytes must be a positive integer when provided")
+            if verify_signatures not in _SIGNATURE_POLICIES:
+                raise ValueError(
+                    f"verify_signatures must be one of {_SIGNATURE_POLICIES}; "
+                    f"got {verify_signatures!r}"
+                )
+            if self.strict and verify_signatures != "always":
+                raise ValueError(
+                    "strict=True requires verify_signatures='always' so unilateral local "
+                    "validation errors are exchanged across ranks instead of hanging peers; "
+                    f"got verify_signatures={verify_signatures!r} (pass strict=False to opt out)"
+                )
+
+            try:
+                self.reduction_order = CollectiveOrder(reduction_order)
+            except ValueError as exc:
+                raise CollectiveContractError(
+                    f"unsupported reduction_order: {reduction_order!r}"
+                ) from exc
+            if self.reduction_order not in (
+                CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1,
+                CollectiveOrder.ASCEND_FIXED_TREE_FP32_ACC_V1,
+            ):
+                raise CollectiveContractError(
+                    "reduction_order must be fixed_tree_per_add_round_v1 or "
+                    f"ascend_fixed_tree_fp32_acc_v1; got {self.reduction_order.value!r}"
+                )
+
+            self.max_size_bytes = int(max_size_bytes)
+            self.max_workspace_bytes = int(
+                max_workspace_bytes
+                if max_workspace_bytes is not None
+                else min(self.max_size_bytes * self.world_size, _DEFAULT_MAX_WORKSPACE_BYTES)
             )
-        self.device = self._normalize_device(device)
-        self._is_npu = self.device.type == "npu"
-        self._dist_backend = str(dist.get_backend(self.group)).lower()
-        if self._is_npu and "hccl" not in self._dist_backend:
-            raise RuntimeError(
-                "AscendDeterministicCollective on NPU requires an HCCL process group; "
-                f"got backend {self._dist_backend!r}"
-            )
+            # Minimum feasible gather workspace for float16/bfloat16 (2 bytes/elem) is
+            # world_size * 2; reject budgets below world_size up front when world_size > 1
+            # unless the caller only constructs for world_size == 1.
+            if self.world_size > 1 and self.max_workspace_bytes < self.world_size:
+                raise ValueError(
+                    f"max_workspace_bytes={self.max_workspace_bytes} is smaller than "
+                    f"world_size={self.world_size}"
+                )
+            self.device = self._normalize_device(device)
+            self._is_npu = self.device.type == "npu"
+            self._dist_backend = str(dist.get_backend(self.group)).lower()
+            if self._is_npu and "hccl" not in self._dist_backend:
+                raise RuntimeError(
+                    "AscendDeterministicCollective on NPU requires an HCCL process group; "
+                    f"got backend {self._dist_backend!r}"
+                )
+        except Exception as exc:
+            init_exc = exc
+
+        if self.world_size == 1:
+            if init_exc is not None:
+                raise init_exc
+        else:
+            self._exchange_and_validate_meta(init_exc)
 
         self._lock = threading.Lock()
         self._closed = False
@@ -557,7 +576,6 @@ class AscendDeterministicCollective:
         self._npu_ext_handle = 0
         self._npu_staging: torch.Tensor | None = None
 
-        self._exchange_and_validate_meta()
         self._accounting: CollectiveAccounting | None = (
             CollectiveAccounting(
                 config_name=config_name,
@@ -634,21 +652,39 @@ class AscendDeterministicCollective:
             self._npu_staging = staging
         return True
 
-    def _exchange_and_validate_meta(self) -> None:
+    def _exchange_and_validate_meta(self, init_exc: BaseException | None = None) -> None:
         if self.world_size == 1:
+            if init_exc is not None:
+                raise init_exc
             return
         local_meta = {
-            "capacity": self.max_size_bytes,
-            "max_workspace_bytes": self.max_workspace_bytes,
-            "reduction_order": self.reduction_order.value,
+            "capacity": self.max_size_bytes if init_exc is None else None,
+            "max_workspace_bytes": self.max_workspace_bytes if init_exc is None else None,
+            "reduction_order": (
+                self.reduction_order.value
+                if isinstance(self.reduction_order, CollectiveOrder)
+                else None
+            ),
+            "strict": self.strict,
             "verify_signatures": self.verify_signatures,
             "hostname": socket.gethostname(),
+            "init_error": None if init_exc is None else f"{type(init_exc).__name__}: {init_exc}",
         }
         gathered: list[dict[str, Any] | None] = [None] * self.world_size
         dist.all_gather_object(gathered, local_meta, group=self.group)
+        if init_exc is not None:
+            raise init_exc
         if any(meta is None for meta in gathered):
             raise RuntimeError("failed to exchange Ascend collective metadata")
         complete = [meta for meta in gathered if meta is not None]
+        peer_errors = [
+            (r, m["init_error"]) for r, m in enumerate(complete) if m.get("init_error") is not None
+        ]
+        if peer_errors:
+            detail = "; ".join(f"rank {r}: {err}" for r, err in peer_errors)
+            raise ValueError(
+                f"AscendDeterministicCollective init aborted due to peer error: {detail}"
+            )
         if self.require_single_node and len({m["hostname"] for m in complete}) != 1:
             raise ValueError("deterministic collectives require all ranks on one host")
         if {m["capacity"] for m in complete} != {self.max_size_bytes}:
@@ -657,6 +693,8 @@ class AscendDeterministicCollective:
             raise ValueError("all ranks must use the same max_workspace_bytes")
         if {m["reduction_order"] for m in complete} != {self.reduction_order.value}:
             raise ValueError("all ranks must use the same reduction_order")
+        if {m["strict"] for m in complete} != {self.strict}:
+            raise ValueError("all ranks must use the same strict mode")
         if {m["verify_signatures"] for m in complete} != {self.verify_signatures}:
             raise ValueError("all ranks must use the same verify_signatures policy")
 
@@ -747,6 +785,11 @@ class AscendDeterministicCollective:
         op_label = "all_reduce"
 
         try:
+            if self.strict and not validate_signature:
+                raise ValueError(
+                    "validate_signature=False is disallowed when strict=True "
+                    "(construct with strict=False to opt out of cross-rank handshakes)"
+                )
             self._validate_reduction_input(input)
             resolved_order = self._resolve_sum_order(order, spec)
             if spec is not None:
@@ -867,6 +910,7 @@ class AscendDeterministicCollective:
         order: CollectiveOrder | str | None = None,
         spec: CollectiveSpec | None = None,
         _count_call: bool = True,
+        _already_validated: bool = False,
     ) -> torch.Tensor:
         """Chunked gather-then-fold fixed-tree sum, writing this rank's dim-0 shard."""
         self._check_open()
@@ -879,6 +923,11 @@ class AscendDeterministicCollective:
         op_label = "reduce_scatter"
 
         try:
+            if not _already_validated and self.strict and not validate_signature:
+                raise ValueError(
+                    "validate_signature=False is disallowed when strict=True "
+                    "(construct with strict=False to opt out of cross-rank handshakes)"
+                )
             self._validate_reduction_input(input)
             if input.dim() == 0:
                 raise ValueError("reduce_scatter input must have at least one dimension")
@@ -939,6 +988,7 @@ class AscendDeterministicCollective:
                 local_exc,
                 validate_signature=validate_signature,
                 count_call=_count_call,
+                already_validated=_already_validated,
             )
             assert resolved_order is not None and out is not None
             if input.numel() == 0:
@@ -1022,6 +1072,11 @@ class AscendDeterministicCollective:
         op_label = "reduce_scatter_many"
 
         try:
+            if self.strict and not validate_signature:
+                raise ValueError(
+                    "validate_signature=False is disallowed when strict=True "
+                    "(construct with strict=False to opt out of cross-rank handshakes)"
+                )
             inputs_seq = tuple(inputs)
             if not inputs_seq:
                 raise ValueError("reduce_scatter_many requires at least one input")
@@ -1088,9 +1143,9 @@ class AscendDeterministicCollective:
             self.reduce_scatter(
                 value,
                 out=None if outs_seq is None else outs_seq[idx],
-                validate_signature=False,
                 order=resolved_order,
                 _count_call=False,
+                _already_validated=True,
             )
             for idx, value in enumerate(safe_inputs)
         )
@@ -1103,6 +1158,7 @@ class AscendDeterministicCollective:
         validate_signature: bool = True,
         spec: CollectiveSpec | None = None,
         _count_call: bool = True,
+        _already_validated: bool = False,
     ) -> torch.Tensor:
         """Bit-exact rank-ordered data movement along dimension 0."""
         self._check_open()
@@ -1111,6 +1167,11 @@ class AscendDeterministicCollective:
         payload: tuple[Any, ...] | None = None
 
         try:
+            if not _already_validated and self.strict and not validate_signature:
+                raise ValueError(
+                    "validate_signature=False is disallowed when strict=True "
+                    "(construct with strict=False to opt out of cross-rank handshakes)"
+                )
             self._validate_gather_input(input)
             if spec is not None:
                 self._validate_spec(spec, input, CollectiveKind.MOVE)
@@ -1156,6 +1217,7 @@ class AscendDeterministicCollective:
                 local_exc,
                 validate_signature=validate_signature,
                 count_call=_count_call,
+                already_validated=_already_validated,
             )
             assert out is not None
             if input.numel() == 0:
@@ -1206,6 +1268,11 @@ class AscendDeterministicCollective:
         payload: tuple[Any, ...] | None = None
 
         try:
+            if self.strict and not validate_signature:
+                raise ValueError(
+                    "validate_signature=False is disallowed when strict=True "
+                    "(construct with strict=False to opt out of cross-rank handshakes)"
+                )
             inputs_seq = tuple(inputs)
             if not inputs_seq:
                 raise ValueError("all_gather_many requires at least one input")
@@ -1254,8 +1321,8 @@ class AscendDeterministicCollective:
             self.all_gather(
                 value,
                 out=None if outs_seq is None else outs_seq[idx],
-                validate_signature=False,
                 _count_call=False,
+                _already_validated=True,
             )
             for idx, value in enumerate(safe_inputs)
         )
@@ -1279,6 +1346,11 @@ class AscendDeterministicCollective:
         op_label = f"all_reduce_order_free:{op}"
 
         try:
+            if self.strict and not validate_signature:
+                raise ValueError(
+                    "validate_signature=False is disallowed when strict=True "
+                    "(construct with strict=False to opt out of cross-rank handshakes)"
+                )
             self._validate_tensor(input)
             if op not in _ORDER_FREE_OPS:
                 raise CollectiveContractError(f"op must be one of {_ORDER_FREE_OPS}; got {op!r}")
@@ -1406,6 +1478,11 @@ class AscendDeterministicCollective:
         payload: tuple[Any, ...] | None = None
 
         try:
+            if self.strict and not validate_signature:
+                raise ValueError(
+                    "validate_signature=False is disallowed when strict=True "
+                    "(construct with strict=False to opt out of cross-rank handshakes)"
+                )
             self._validate_reduction_input(local_out)
             self._validate_tensor(local_lse)
             _validate_cp_partial_shapes(local_out, local_lse, global_block_index)
@@ -1443,10 +1520,10 @@ class AscendDeterministicCollective:
         if any(idx is None for idx in block_indices):
             raise RuntimeError("failed to exchange CP global_block_index metadata")
         gathered_out = self.all_gather(
-            local_out.unsqueeze(0), validate_signature=False, _count_call=False
+            local_out.unsqueeze(0), _count_call=False, _already_validated=True
         )
         gathered_lse = self.all_gather(
-            local_lse.unsqueeze(0), validate_signature=False, _count_call=False
+            local_lse.unsqueeze(0), _count_call=False, _already_validated=True
         )
         partials = [
             (int(block_indices[r]), gathered_out[r], gathered_lse[r])  # type: ignore[arg-type]
@@ -1720,6 +1797,7 @@ class AscendDeterministicCollective:
         validate_signature: bool = True,
         count_call: bool = True,
         is_many: bool = False,
+        already_validated: bool = False,
     ) -> None:
         """Atomic cross-rank handshake carrying signature payload and local error status.
 
@@ -1733,10 +1811,16 @@ class AscendDeterministicCollective:
             self._call_index += 1
         should_exchange = (
             self.world_size > 1
-            and validate_signature
+            and not already_validated
             and (
-                self.verify_signatures == "always"
-                or (self.verify_signatures == "first_call" and call_idx == 0)
+                self.strict
+                or (
+                    validate_signature
+                    and (
+                        self.verify_signatures == "always"
+                        or (self.verify_signatures == "first_call" and call_idx == 0)
+                    )
+                )
             )
         )
         if not should_exchange:
