@@ -23,15 +23,10 @@ import json
 import math
 from pathlib import Path
 
-import matplotlib
+import numpy as np
+import torch
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
-import triton.testing  # noqa: E402
-
-from benchmarks.common.roofline import (  # noqa: E402
+from benchmarks.common.roofline import (
     RooflinePoint,
     device_roofs,
     measured_copy_bandwidth,
@@ -39,8 +34,8 @@ from benchmarks.common.roofline import (  # noqa: E402
     roofline_markdown,
     roofline_rows,
 )
-from rl_engine.contracts.operators.dsa_topk import DSATopKContract  # noqa: E402
-from rl_engine.ops.attention.dsa_topk import (  # noqa: E402
+from rl_engine.contracts.operators.dsa_topk import DSATopKContract
+from rl_engine.ops.attention.dsa_topk import (
     dsa_topk_decode,
     dsa_topk_prefill,
     dsa_topk_select,
@@ -56,7 +51,6 @@ CHUNK = 2048  # NeMo KimiDSAIndexer._query_chunk_size
 ACTIVE_FRACTION = 0.25  # share of keys any query head fires on; the rest score exactly 0
 ATT_DIM = 64
 CONTRACT = DSATopKContract(top_k=TOPK)
-HBM_BYTES_PER_S = 3.35e12  # H100 SXM HBM3 peak
 COLORS = {"native": "#d1495b", "cross": "#edae49", "strict": "#00798c"}
 LABELS = {
     "native": "torch.topk train vs torch.topk rollout",
@@ -279,6 +273,8 @@ def safe(fn):
 
 
 def bench_ms(fn):
+    import triton.testing
+
     return float(triton.testing.do_bench(fn, warmup=25, rep=100, return_mode="median"))
 
 
@@ -301,28 +297,35 @@ def run_perf(quick):
             lens = torch.full((N,), W, dtype=torch.int32, device=DEV)
             zeros, out = torch.zeros_like(lens), torch.empty(N, TOPK, dtype=torch.int32, device=DEV)
             row = perf["decode"].setdefault(f"N={N} W={W}", {})
-            row["torch.topk"] = safe(lambda: bench_ms(lambda: x.topk(TOPK, dim=-1)))
+            buffers = (x.new_empty(N, TOPK), torch.empty_like(out, dtype=torch.long))
+            row["torch.topk"] = safe(
+                lambda x=x, buffers=buffers: bench_ms(
+                    lambda: torch.topk(x, TOPK, dim=-1, out=buffers)
+                )
+            )
             kw = dict(contract=CONTRACT, out=out, zero_starts=zeros, check_ranges=False)
-            row["stable_topk"] = safe(lambda: bench_ms(lambda: dsa_topk_decode(x, lens, **kw)))
+            row["stable_topk"] = safe(
+                lambda x=x, lens=lens, kw=kw: bench_ms(lambda: dsa_topk_decode(x, lens, **kw))
+            )
             sweep = perf["threads"].setdefault(f"N={N} W={W}", {})
             for th in (0, 256, 512, 1024):
                 sweep[str(th or "auto")] = safe(
-                    lambda th=th: bench_ms(
+                    lambda th=th, x=x, lens=lens, out=out, zeros=zeros: bench_ms(
                         lambda: dsa_topk_decode(x, lens, contract=CONTRACT, out=out, threads=th,
                                                 zero_starts=zeros, check_ranges=False)
                     )  # fmt: skip
                 )
-            sweep["hbm_floor_1pass"] = N * W * 4 / HBM_BYTES_PER_S * 1e3
+            sweep["hbm_floor_1pass"] = N * W * 4 / device_roofs().hbm_bytes_per_s * 1e3
             print(f"[perf] decode N={N} W={W}: {row}", flush=True)
     for T in Ts:
         scores = make_scores(T, seed=T)
         starts, ends, _ = packed_causal_ranges(torch.tensor([0, T]), device=DEV)
         row = perf["prefill"].setdefault(f"T={T}", {})
         row["torch.topk (2048-query chunks)"] = safe(
-            lambda: bench_ms(lambda: torch_topk_chunked(scores))
+            lambda scores=scores: bench_ms(lambda: torch_topk_chunked(scores))
         )
         row["stable_topk"] = safe(
-            lambda: bench_ms(
+            lambda scores=scores, starts=starts, ends=ends: bench_ms(
                 lambda: dsa_topk_select(scores, starts, ends, contract=CONTRACT, check_ranges=False)
             )
         )
@@ -334,7 +337,17 @@ def run_perf(quick):
 # --------------------------------------------------------------------------- Part C
 
 
+def _pyplot():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
 def style():
+    plt = _pyplot()
     plt.rcParams.update({"axes.spines.top": False, "axes.spines.right": False, "axes.grid": True,
                          "grid.alpha": 0.25, "font.size": 9})  # fmt: skip
 
@@ -347,6 +360,7 @@ def geom_title(what):
 
 
 def plot_consistency(abl, path):
+    plt = _pyplot()
     runs = abl["runs"]
     lengths = list(runs)
     big = lengths[-1]
@@ -358,7 +372,7 @@ def plot_consistency(abl, path):
         vals = [runs[L][name]["fraction_queries_differing"] for L in lengths]
         bars = ax.bar(xs + (j - 1) * 0.27, [max(v, 1e-6) for v in vals], 0.27,
                       color=COLORS[name], label=LABELS[name])  # fmt: skip
-        for b, v in zip(bars, vals):
+        for b, v in zip(bars, vals, strict=True):
             ax.annotate(f"{v:.3f}" if v else "0", (b.get_x() + b.get_width() / 2, b.get_height()),
                         ha="center", va="bottom", fontsize=9)  # fmt: skip
     ax.set_yscale("log")
@@ -414,6 +428,7 @@ def plot_consistency(abl, path):
 
 
 def plot_perf(perf, path):
+    plt = _pyplot()
     fig, axs = plt.subplots(1, 2, figsize=(15, 5))
     for ax, key, title in ((axs[0], "decode", "decode: one query row per sequence"),
                            (axs[1], "prefill", "prefill: causal sequence, all rows")):  # fmt: skip
@@ -438,7 +453,7 @@ def plot_perf(perf, path):
 
 
 def roofline_points(perf):
-    """Compulsory-traffic roofline points: scores read once (visible keys), ranges, indices out.
+    """Model one read per scanned score and the actual outputs of each implementation.
 
     flops = 1 comparison per scanned score element (rounded up to ``top_k`` is not counted).
     """
@@ -451,7 +466,9 @@ def roofline_points(perf):
         for key, name in impls.items():
             if isinstance(row[key], float):
                 scanned = n * w
-                nbytes = scanned * 4 + 8 * n + n * TOPK * 4
+                # torch.topk writes FP32 values and int64 indices, without range inputs.
+                per_row = TOPK * 12 if key == "torch.topk" else 8 + TOPK * 4
+                nbytes = scanned * 4 + n * per_row
                 pts.append(RooflinePoint(f"{name} decode N={n} W={w // 1024}K", scanned, nbytes,
                                          row[key] / 1e3))  # fmt: skip
     for case, row in perf["prefill"].items():
@@ -459,8 +476,20 @@ def roofline_points(perf):
         for key, name in (("torch.topk (2048-query chunks)", "torch.topk"),
                           ("stable_topk", "stable_topk")):  # fmt: skip
             if isinstance(row[key], float):
-                scanned = t * (t + 1) // 2
-                nbytes = scanned * 4 + 8 * t + t * TOPK * 4
+                if key == "stable_topk":
+                    scanned = t * (t + 1) // 2
+                    nbytes = scanned * 4 + t * (8 + TOPK * 4)
+                else:
+                    # Mirror torch_topk_chunked, including its skipped initial block.
+                    scanned = written = 0
+                    for start in range(0, t, CHUNK):
+                        end = min(start + CHUNK, t)
+                        if end > TOPK:
+                            scanned += (end - start) * end
+                            written += (end - start) * TOPK
+                    if not written:
+                        continue
+                    nbytes = scanned * 4 + written * 12
                 pts.append(RooflinePoint(f"{name} prefill T={t}", scanned, nbytes, row[key] / 1e3))
     return pts
 
@@ -511,7 +540,7 @@ def write_summary(abl, perf, path, roof_lines=None):
         keys = ["auto", "256", "512", "1024", "hbm_floor_1pass"]
         L += ["Launch-shape sweep for `stable_topk` decode (ms; every shape returns identical "
               "bytes, verified by tests) vs the HBM floor for reading the scores once at "
-              f"{HBM_BYTES_PER_S / 1e12:.2f} TB/s:", "",
+              f"{device_roofs().hbm_bytes_per_s / 1e12:.2f} TB/s:", "",
               "| case | threads=auto | 256 | 512 | 1024 | HBM floor (1 pass) | auto / floor |",
               "|---|---|---|---|---|---|---|"]  # fmt: skip
         for case, row in perf["threads"].items():
@@ -521,19 +550,17 @@ def write_summary(abl, perf, path, roof_lines=None):
             L.append(f"| {case} | " + " | ".join(cells) + f" | {ratio} |")
         L.append("")
         L += [
-            "Reading the numbers: `stable_topk` launches one block per row, so it is latency "
-            "bound (flat in the row count up to the SM count, 100-1000x above the HBM floor), "
-            "not bandwidth bound: with <= 128 rows it reaches 0.1-15% of the measured copy "
-            "roof (decode N=1 sits at the latency floor of its multi-pass radix select). It "
-            "makes 2-3 passes over the row (histogram, gather, plus one extra split pass when "
-            "the k-th key's bucket holds more than 2048 keys, e.g. rows >= 128K). "
-            "Timings use the allocation-free hot path "
-            "(`out=`, `zero_starts=`, `check_ranges=False`) and precomputed ranges.",
+            "Decode uses preallocated buffers for both operators. torch.topk also writes "
+            "values and int64 indices and does not guarantee stable ties. "
+            "Strict decode uses the allocation-free hot path "
+            "(`out=`, `zero_starts=`, `check_ranges=False`) and precomputed ranges. "
+            "Prefill includes output allocation. torch.topk skips the first query chunk and "
+            "processes rectangular prefixes, while stable_topk uses per-row causal ranges.",
             "",
         ]
         if roof_lines:
             L += [
-                "Roofline (compulsory HBM traffic = visible scores + row ranges + indices out; "
+                "Roofline (scanned scores, strict row ranges, and implementation-specific outputs; "
                 "FLOP = 1 comparison per scanned score; `dsa-topk-roofline.png`):",
                 "",
                 *roof_lines,

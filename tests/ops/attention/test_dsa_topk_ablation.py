@@ -184,3 +184,9 @@ def test_full_size_strict_and_invariance_rows():
     a2 = res["rows"]["A2"]
     assert a2["set_diff_frac_selectable"] > 0.5 and res["meta"]["zero_score_frac"] > 0.5
     assert a2["first_divergent_token"]["key_a"] != a2["first_divergent_token"]["key_b"]
+
+
+def test_c0_small_layout():
+    config = abl.AblationConfig(layouts={"tiny": (512,)}, top_k=128, chunk=256)
+    result = abl.run_ablation(config)
+    assert result["tiny"]["rows"]["C0"]["bitwise_equal"]

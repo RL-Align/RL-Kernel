@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Callable, Union
 
 import torch
-from torch import Tenso
+from torch import Tensor
 
 from rl_engine.contracts.operators.dsa_topk import DSATopKContract
 from rl_engine.ops.attention.dsa_topk import dsa_topk_select

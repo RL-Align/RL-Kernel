@@ -12,7 +12,7 @@ from __future__ import annotations
 import importlib
 
 import torch
-from torch import Tenso
+from torch import Tensor
 from torch.version import hip as torch_hip
 
 from rl_engine.kernels.ops.pytorch.topk.stable_topk_merge import check_candidates

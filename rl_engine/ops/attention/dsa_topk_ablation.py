@@ -237,7 +237,7 @@ def build_paged_cache(fx: Fixture, k8: Tensor, ksc: Tensor, seed: int = 3):
     cache = torch.zeros(total, PAGED_BLOCK * (d + 4), dtype=torch.uint8, device=k8.device)
     table = torch.zeros(len(blocks), max(blocks), dtype=torch.int32, device=k8.device)
     used = 0
-    for s, (start, n) in enumerate(zip(fx.seq_starts, fx.lengths)):
+    for s, (start, n) in enumerate(zip(fx.seq_starts, fx.lengths, strict=True)):
         for b in range(blocks[s]):
             phys = order[used]
             used += 1
@@ -286,6 +286,7 @@ def rollout_indices(
     def compare(row0: int, nrows: int, s0: int, got: Tensor, ends: Tensor) -> None:
         if ref_logits is None:
             return
+        assert mism is not None and maxabs is not None
         width = got.shape[1]
         ref = ref_logits[row0 : row0 + nrows, s0 : s0 + width]
         valid = torch.arange(width, device=dev)[None] < ends[:, None]
@@ -294,7 +295,7 @@ def rollout_indices(
         ad = (got[:, : ref.shape[1]] - ref).abs()
         maxabs[row0 : row0 + nrows] = ad.masked_fill(~valid[:, : ref.shape[1]], 0).amax(1)
 
-    for s, (s0, n) in enumerate(zip(fx.seq_starts, fx.lengths)):
+    for s, (s0, n) in enumerate(zip(fx.seq_starts, fx.lengths, strict=True)):
         n_dec = max(1, int(n * cfg.decode_frac))
         n_pre = max(1, n - n_dec)
         for c0 in range(s0, s0 + n_pre, cfg.chunk):
@@ -403,7 +404,8 @@ class _OutCache:
     """Sparse-attention outputs of the same index tensor are computed once."""
 
     def __init__(self, fx: Fixture):
-        self.fx, self._store = fx, {}
+        self.fx = fx
+        self._store: dict[tuple[int, torch.Size, int], tuple[Tensor, Tensor]] = {}
 
     def __call__(self, idx: Tensor, chunk: int = 16) -> Tensor:
         key = (idx.data_ptr(), idx.shape, chunk)
@@ -679,6 +681,8 @@ class Ablation:
         pos = 0
         sel = _dg()
         for size in [*sizes, fx.total - sum(sizes)]:
+            if pos >= fx.total:
+                break
             rows = perm[pos : pos + size]
             pos += size
             ks, ke = fx.ks[rows].contiguous(), fx.ke[rows].contiguous()
@@ -688,7 +692,7 @@ class Ablation:
         parts = {"permuted_batches": self._cmp(self.idx_train, rebuilt, attn=self.attn)}
         if len(fx.lengths) > 1:
             alone = torch.empty_like(self.idx_train)
-            for s0, n in zip(fx.seq_starts, fx.lengths):
+            for s0, n in zip(fx.seq_starts, fx.lengths, strict=True):
                 ends = torch.arange(1, n + 1, device=fx.q.device, dtype=torch.int32)
                 lg = sel.indexer_logits_prefill(
                     fx.q8[s0 : s0 + n], fx.w_eff[s0 : s0 + n], fx.k8[s0 : s0 + n],
@@ -715,7 +719,7 @@ class Ablation:
         bounds = sorted({0, t // 3, t // 2 + 17, t})
         sel = _dg()
         shards = {}
-        for qs, qe in reversed(list(zip(bounds[:-1], bounds[1:]))):  # arrival order is arbitrary
+        for qs, qe in reversed(list(zip(bounds[:-1], bounds[1:], strict=True))):
             lg = sel.indexer_logits_prefill(
                 fx.q8[qs:qe], fx.w_eff[qs:qe], fx.k8, fx.ksc, fx.ks[qs:qe], fx.ke[qs:qe]
             )

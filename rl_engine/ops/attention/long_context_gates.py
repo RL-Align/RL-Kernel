@@ -23,11 +23,12 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable
 
 import torch
-from torch import Tenso
+from torch import Tensor
 
 from rl_engine.contracts.operators.dsa_topk import DSATopKContract
 from rl_engine.contracts.operators.kda import KDAContract
@@ -135,21 +136,21 @@ class TokenStream:
     """Deterministic per-position inputs of one KDA layer and one DSA indexer layer."""
 
     n: int
-    q: Tenso
-    k: Tenso
-    v: Tenso
-    g: Tenso
-    beta: Tenso
-    A_log: Tenso
-    dt_bias: Tenso
-    q8: Tenso
-    w_eff: Tenso
-    k8: Tenso
-    ksc: Tenso
+    q: Tensor
+    k: Tensor
+    v: Tensor
+    g: Tensor
+    beta: Tensor
+    A_log: Tensor
+    dt_bias: Tensor
+    q8: Tensor
+    w_eff: Tensor
+    k8: Tensor
+    ksc: Tensor
 
     _PER_POSITION = ("q", "k", "v", "g", "beta", "q8", "w_eff", "k8", "ksc")
 
-    def kda_slice(self, lo: int, hi: int) -> tuple[Tensor, ...]:
+    def kda_slice(self, lo: int, hi: int) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         return self.q[lo:hi], self.k[lo:hi], self.v[lo:hi], self.g[lo:hi], self.beta[lo:hi]
 
 
@@ -185,7 +186,7 @@ def splice_streams(a: TokenStream, b: TokenStream, at: int) -> TokenStream:
 
 @dataclass
 class Snapshot:
-    state: Tenso
+    state: Tensor
     length: int
 
 
@@ -368,7 +369,9 @@ class Engine:
             self.decode_step(p)
 
     def prefill_chunked(self, pos0: int, n: int, chunk: int | None = None) -> None:
-        chunk = chunk or self.cfg.prefill_chunk
+        chunk = self.cfg.prefill_chunk if chunk is None else chunk
+        if chunk <= 0 or n < 0:
+            raise ValueError("prefill needs a positive chunk and nonnegative length")
         for c0 in range(pos0, pos0 + n, chunk):
             self.prefill(c0, min(chunk, pos0 + n - c0))
 
@@ -424,7 +427,8 @@ class Engine:
 
 
 def compare_engines(
-    a: Engine, b: Engine, lo: int, hi: int, *, states: tuple[Tensor, Tensor] | None = None
+    a: Engine, b: Engine | SimpleNamespace, lo: int, hi: int, *,
+    states: tuple[Tensor, Tensor] | None = None,
 ) -> dict[str, Any]:
     """Bitwise comparison of KDA outputs, DSA selections and (optionally) states on ``[lo, hi)``.
 
@@ -1011,7 +1015,8 @@ def gate_g2_scale(
     chunk_in = (rnd(t, h, kd), rnd(t, h, kd), rnd(t, h, kd), rnd(t, h, kd, scale=2.0), rnd(t, h))
     state = torch.zeros(1, h, kd, kd, device=dev)
     slot = torch.zeros(1, dtype=torch.int64, device=dev)
-    one = tuple(x[:1] for x in chunk_in)
+    q, k, v, g, beta = chunk_in
+    one = (q[:1], k[:1], v[:1], g[:1], beta[:1])
     kda_decode_ms = _time(
         lambda: kda_decode_(*one, a_log, dt_b, state, slot, contract=kda_c, check_indices=False),
         reps=20,
@@ -1050,13 +1055,14 @@ def gate_g2_scale(
         s1 = logits1[:, :n].contiguous()
         z1 = torch.zeros(1, dtype=torch.int32, device=dev)
         e1 = torch.full((1,), n, dtype=torch.int32, device=dev)
-        ref, peak_o = _peak(lambda: stable_topk_per_row_cuda(s1, z1, e1, cfg.top_k))
-        ch = lambda: dsa_topk_select_chunked(  # noqa: E731
+        ref, peak_o = _peak(partial(stable_topk_per_row_cuda, s1, z1, e1, cfg.top_k))
+        ch = partial(
+            dsa_topk_select_chunked,
             s1, n, z1, e1, contract=contract, chunk_keys=key_chunk, check_ranges=False
         )
         got, peak_c = _peak(ch)
         entry["select_decode"] = {
-            "oneshot_ms": _time(lambda: stable_topk_per_row_cuda(s1, z1, e1, cfg.top_k), reps),
+            "oneshot_ms": _time(partial(stable_topk_per_row_cuda, s1, z1, e1, cfg.top_k), reps),
             "oneshot_peak_mb": peak_o,
             "chunked_ms": _time(ch, reps),
             "chunked_peak_mb": peak_c,
@@ -1081,22 +1087,24 @@ def gate_g2_scale(
             scores, peak_full = _peak(full_fn)
             pre["indexer_oneshot_ms"] = _time(full_fn, reps)
             pre["indexer_oneshot_peak_mb"] = peak_full
-            ref_p, pk = _peak(lambda: stable_topk_per_row_cuda(scores, zq, ends, cfg.top_k))
+            ref_p, pk = _peak(partial(stable_topk_per_row_cuda, scores, zq, ends, cfg.top_k))
             pre["select_oneshot_ms"] = _time(
-                lambda: stable_topk_per_row_cuda(scores, zq, ends, cfg.top_k), reps
+                partial(stable_topk_per_row_cuda, scores, zq, ends, cfg.top_k), reps
             )
             pre["select_oneshot_peak_mb"] = pk
-            sc = lambda: dsa_topk_select_chunked(  # noqa: E731
+            sc = partial(
+                dsa_topk_select_chunked,
                 scores, n, zq, ends, contract=contract, chunk_keys=key_chunk, check_ranges=False
             )
             got_p, pk = _peak(sc)
             pre["select_chunked_ms"] = _time(sc, reps)
             pre["select_chunked_peak_mb"] = pk
             pre["chunked_equals_oneshot"] = bool(torch.equal(got_p, ref_p))
-            del scores
+            del sc, scores
         else:
             pre["oneshot"] = f"infeasible: score tile {tile_bytes / 2**30:.0f} GiB"
-        stream_fn = lambda: dsa_topk_select_chunked(  # noqa: E731
+        stream_fn = partial(
+            dsa_topk_select_chunked,
             tile_of,
             n,
             zq,

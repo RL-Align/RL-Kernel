@@ -170,3 +170,11 @@ def test_gate_g5_speculative_passes_and_detects_controls():
     assert res["negative_control"]["detected"] is True
     assert res["negative_control"]["controls"]["triton_verify"]["detected"] is True
     assert res["negative_control"]["controls"]["torch_topk_verify"]["detected"] is True
+
+
+@pytest.mark.parametrize("n, chunk", [(3, 0), (8, -1), (-1, 2)])
+def test_chunk_rejection(n, chunk):
+    from rl_engine.ops.attention.long_context_gates import Engine
+
+    with pytest.raises(ValueError, match="positive chunk"):
+        Engine.prefill_chunked(Engine.__new__(Engine), 0, n, chunk)

@@ -11,7 +11,7 @@ the one-shot result byte for byte (NaN / -inf / tie semantics are inherited from
 from __future__ import annotations
 
 import torch
-from torch import Tenso
+from torch import Tensor
 
 from rl_engine.kernels.ops.pytorch.topk.stable_topk import MAX_TOP_K, ordered_bits
 
