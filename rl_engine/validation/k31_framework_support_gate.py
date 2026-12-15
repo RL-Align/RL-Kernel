@@ -11,7 +11,10 @@ plus secondary ROCm comparator (`verl-project/verl` draft PR #8574).
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 FRAMEWORK_SUPPORT_GATE_SCHEMA_VERSION = "rlkernel.k31.framework_support_gate.v1"
@@ -47,11 +50,12 @@ class FrameworkRevisionRecord:
     pinned_head_sha: str
     merged_to_main: bool
     is_draft_pr: bool
-    capabilities: dict[str, str]
+    capabilities: Mapping[str, str]
     key_evidence_files: tuple[str, ...]
     notes: str
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "capabilities", MappingProxyType(dict(self.capabilities)))
         if self.role not in VALID_ROLES:
             raise FrameworkSupportGateError(f"invalid role {self.role!r}")
         if set(self.capabilities.keys()) != set(CAPABILITY_AXES):
@@ -63,10 +67,12 @@ class FrameworkRevisionRecord:
                 raise FrameworkSupportGateError(
                     f"invalid support tier {tier!r} on {self.framework}.{axis}"
                 )
+        if self.role == "primary_cuda" or self.framework == "verl":
+            for sha in (self.main_head_sha, self.pinned_head_sha):
+                if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                    raise FrameworkSupportGateError(f"{self.role} must pin a full 40-char hex SHA")
         if self.role == "primary_cuda":
-            if len(self.pinned_head_sha) != 40:
-                raise FrameworkSupportGateError("primary_cuda must pin a full 40-char commit SHA")
-            if self.is_draft_pr:
+            if self.is_draft_pr or "draft_pr" in self.capabilities.values():
                 raise FrameworkSupportGateError("primary_cuda cannot select an unready draft PR")
             if any(tier == "unsupported" for tier in self.capabilities.values()):
                 raise FrameworkSupportGateError("primary_cuda must cover all 6 capability axes")
@@ -225,6 +231,8 @@ def validate_framework_support_gate(
 ) -> dict[str, Any]:
     """Validate completeness, non-merged honesty, and primary selection invariants."""
     by_name = {r.framework: r for r in records}
+    if len(by_name) != len(records):
+        raise FrameworkSupportGateError("duplicate framework name")
     for required in ("miles", "verl", "vime"):
         if required not in by_name:
             raise FrameworkSupportGateError(f"missing required framework {required!r}")
@@ -232,6 +240,12 @@ def validate_framework_support_gate(
     primary = select_primary_cuda_framework(records)
     verl = by_name["verl"]
     vime = by_name["vime"]
+    if primary.framework != "miles" or primary.merged_to_main:
+        raise FrameworkSupportGateError("Miles must be the unmerged primary CUDA selection")
+    if verl.role != "secondary_rocm_comparator" or not verl.is_draft_pr:
+        raise FrameworkSupportGateError("verl must be the draft ROCm comparator")
+    if vime.role != "future_gate":
+        raise FrameworkSupportGateError("vime must retain its future gate role")
     if verl.merged_to_main:
         raise FrameworkSupportGateError("verl #8574 must not be falsely marked merged_to_main")
     if any(t != "unsupported" for t in vime.capabilities.values()):

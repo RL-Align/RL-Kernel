@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from rl_engine.validation.k31_framework_support_gate import (
@@ -39,7 +41,7 @@ def test_primary_selector_and_fail_closed_rejections():
     assert primary.readiness_score > 0.8
 
     # Reject draft PR masquerading as primary_cuda
-    with pytest.raises(FrameworkSupportGateError):
+    with pytest.raises(FrameworkSupportGateError, match="unready draft"):
         FrameworkRevisionRecord(
             framework="bad",
             repo="org/bad",
@@ -58,7 +60,7 @@ def test_primary_selector_and_fail_closed_rejections():
         )
 
     # Reject short/unpinned SHA on primary_cuda
-    with pytest.raises(FrameworkSupportGateError):
+    with pytest.raises(FrameworkSupportGateError, match="40-char hex SHA"):
         FrameworkRevisionRecord(
             framework="bad",
             repo="org/bad",
@@ -79,7 +81,7 @@ def test_primary_selector_and_fail_closed_rejections():
     # Reject unsupported capability on primary_cuda
     caps = {a: "pr" for a in CAPABILITY_AXES}
     caps["lora"] = "unsupported"
-    with pytest.raises(FrameworkSupportGateError):
+    with pytest.raises(FrameworkSupportGateError, match="cover all 6"):
         FrameworkRevisionRecord(
             framework="bad",
             repo="org/bad",
@@ -96,3 +98,25 @@ def test_primary_selector_and_fail_closed_rejections():
             key_evidence_files=(),
             notes="",
         )
+
+
+def test_revision_and_capabilities_are_pinned():
+    primary = select_primary_cuda_framework()
+    with pytest.raises(FrameworkSupportGateError, match="hex SHA"):
+        replace(primary, pinned_head_sha="g" * 40)
+    caps = dict(primary.capabilities)
+    snapshot = replace(primary, capabilities=caps)
+    caps["training"] = "draft_pr"
+    assert snapshot.capabilities == primary.capabilities
+    with pytest.raises(FrameworkSupportGateError, match="unready draft"):
+        replace(primary, capabilities=caps)
+
+
+def test_gate_rejects_duplicate_and_mislabeled_records():
+    miles, verl, vime = K31_FRAMEWORK_RECORDS
+    with pytest.raises(FrameworkSupportGateError, match="duplicate"):
+        validate_framework_support_gate((miles, verl, vime, verl))
+    with pytest.raises(FrameworkSupportGateError, match="unmerged primary"):
+        validate_framework_support_gate((replace(miles, merged_to_main=True), verl, vime))
+    with pytest.raises(FrameworkSupportGateError, match="draft ROCm"):
+        validate_framework_support_gate((miles, replace(verl, role="future_gate"), vime))

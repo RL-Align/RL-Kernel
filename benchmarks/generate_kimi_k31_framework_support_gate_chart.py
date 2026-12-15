@@ -19,13 +19,6 @@ from rl_engine.validation.k31_framework_support_gate import (  # noqa: E402
     validate_framework_support_gate,
 )
 
-TIER_SCORE = {
-    "main": 4,
-    "pr": 3,
-    "custom_image": 2,
-    "draft_pr": 1,
-    "unsupported": 0,
-}
 TIER_COLORS = {
     "main": "#059669",
     "pr": "#2563EB",
@@ -37,7 +30,9 @@ TIER_COLORS = {
 
 def main() -> None:
     report = validate_framework_support_gate()
-    out_dir = Path("docs/assets/validation/kimi-k31-framework-support-gate")
+    out_dir = Path(__file__).resolve().parents[1] / (
+        "docs/assets/validation/kimi-k31-framework-support-gate"
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     fig, (ax1, ax2) = plt.subplots(
@@ -85,7 +80,12 @@ def main() -> None:
 
     # Right: Composite readiness score & pinned selection
     scores = [r.readiness_score * 100.0 for r in K31_FRAMEWORK_RECORDS]
-    bar_cols = ["#2563EB", "#D97706", "#94A3B8"]
+    role_colors = {
+        "primary_cuda": "#2563EB",
+        "secondary_rocm_comparator": "#D97706",
+        "future_gate": "#94A3B8",
+    }
+    bar_cols = [role_colors[r.role] for r in K31_FRAMEWORK_RECORDS]
     y = np.arange(len(K31_FRAMEWORK_RECORDS))
     ax2.barh(y, scores, height=0.52, color=bar_cols, edgecolor="#111827", linewidth=0.9)
     ax2.set_yticks(y)
@@ -94,9 +94,9 @@ def main() -> None:
     )
     ax2.invert_yaxis()
     ax2.set_xlim(0, 142)
-    ax2.set_xlabel("Reproducibility & Coverage Score (%)")
+    ax2.set_xlabel("Weighted capability readiness (%)")
     ax2.set_title("Primary Revision Selection")
-    for idx, (rec, sc) in enumerate(zip(K31_FRAMEWORK_RECORDS, scores)):
+    for idx, (rec, sc) in enumerate(zip(K31_FRAMEWORK_RECORDS, scores, strict=True)):
         sha_tag = rec.pinned_head_sha[:10] if rec.pinned_head_sha else "N/A"
         ax2.text(
             sc + 2.0,
