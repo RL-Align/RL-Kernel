@@ -17,6 +17,7 @@ from rl_engine.models.qwen3_8.checkpoint_identity import (
     MODEL_ID,
     REQUIRED_FILES,
     REVISION,
+    EXPECTED_WEIGHT_SNAPSHOT_CONTENT_HASH,
     CheckpointIdentityError,
     CheckpointManifest,
     default_manifest_path,
@@ -114,7 +115,10 @@ def _write_synthetic_checkpoint(
     }
     manifest_path = tmp_path / "checkpoint_manifest.json"
     manifest_path.write_text(json.dumps(raw), encoding="utf-8")
-    return CheckpointManifest.load(manifest_path)
+    # Synthetic shards cannot satisfy the production snapshot-hash pin, so
+    # construct directly; tests that exercise load() mutate one field and
+    # expect validation to fail before/at the hash pin.
+    return CheckpointManifest(raw=raw, path=manifest_path)
 
 
 def test_committed_manifest_pins_real_checkpoint():
@@ -144,6 +148,19 @@ def test_committed_manifest_pins_real_checkpoint():
     assert manifest.weight_snapshot_content_hash == (
         "4948fb6009cd7295e9ab7cfff8746698867a5eaea1089b3632d495f0f4847fc4"
     )
+    assert manifest.weight_snapshot_content_hash == EXPECTED_WEIGHT_SNAPSHOT_CONTENT_HASH
+
+
+def test_load_checkpoint_manifest_rejects_forged_snapshot_hash(monkeypatch, tmp_path):
+    raw = json.loads(json.dumps(load_checkpoint_manifest().raw))
+    raw["shards"][0]["sha256"] = "0" * 64
+    raw["weight_snapshot_content_hash"] = weight_snapshot_hash(raw["shards"])
+    assert raw["weight_snapshot_content_hash"] != EXPECTED_WEIGHT_SNAPSHOT_CONTENT_HASH
+    path = tmp_path / "checkpoint_manifest.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    monkeypatch.setenv("RLK_QWEN38_MODEL_DIR", str(tmp_path))
+    with pytest.raises(CheckpointIdentityError, match="pinned checkpoint"):
+        load_checkpoint_manifest()
 
 
 def test_committed_manifest_path_is_repo_relative():
@@ -300,7 +317,7 @@ def test_manifest_rejects_invalid_utf8_weight_index(tmp_path):
     path = tmp_path / "checkpoint_manifest.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(CheckpointIdentityError, match="cannot read weight index"):
-        CheckpointManifest.load(path).verify(tmp_path)
+        CheckpointManifest(raw=raw, path=path).verify(tmp_path)
 
 
 def test_manifest_rejects_malformed_file_record(tmp_path):

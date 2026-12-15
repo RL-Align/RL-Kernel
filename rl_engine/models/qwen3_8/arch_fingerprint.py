@@ -138,8 +138,8 @@ EXPECTED_SEMANTICS = {
 }
 
 _REJECTED_MODEL_TYPES = {
-    "qwen3_next": "Qwen3-Next uses 16 QK / 32 V GDN heads at hidden 2048",
-    "qwen4_exp": "Qwen4 uses 16 QK / 32 V GDN heads at hidden 2048",
+    "qwen3_next": "Qwen3-Next is not the pinned Qwen3.8-27B architecture",
+    "qwen4_exp": "Qwen4 is not the pinned Qwen3.8-27B architecture",
 }
 
 
@@ -385,6 +385,20 @@ class ArchFingerprint:
         )
 
 
+def _norms_table_value() -> str:
+    rms = EXPECTED_SEMANTICS["rms_norm"]
+    gdn = EXPECTED_SEMANTICS["gdn_norm"]
+    stored = rms["stored_weight"]
+    rms_label = "`1+w` RMSNorm" if stored == "zero_centered_gamma" else f"`{stored}` RMSNorm"
+    precision = "FP32" if "FP32" in rms["cast"] else "input dtype"
+    eps = f"{rms['eps']:.0e}".replace("e-0", "e-")
+    gdn_weight = "w*norm(x)" if gdn["weight"] == "plain" else f"{gdn['weight']}*norm(x)"
+    return (
+        f"{rms_label} ({precision}, eps {eps}); "
+        f"gated GDN norm `{gdn_weight}*{gdn['activation']}(z)`"
+    )
+
+
 def render_model_identity_table(fingerprint: ArchFingerprint) -> str:
     """Render the RFC §2 model-identity table from the fingerprint."""
 
@@ -423,10 +437,7 @@ def render_model_identity_table(fingerprint: ArchFingerprint) -> str:
             f"{text['linear_num_key_heads']} QK / {text['linear_num_value_heads']} V, "
             f"D{text['linear_key_head_dim']}, conv k{text['linear_conv_kernel_dim']}",
         ),
-        (
-            "Norms",
-            "`1+w` RMSNorm (FP32, eps 1e-6); gated GDN norm `w*norm(x)*silu(z)`",
-        ),
+        ("Norms", _norms_table_value()),
         ("Vocabulary", f"{text['vocab_size']}, untied"),
         ("Max positions", f"{text['max_position_embeddings']}"),
         ("MTP", f"{text['mtp_num_hidden_layers']} layer (Phase B)"),

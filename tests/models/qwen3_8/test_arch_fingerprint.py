@@ -135,6 +135,7 @@ def test_model_identity_table_regenerates_from_fingerprint():
     assert "partial 64/256" in table
     assert "interleaved [11, 11, 10]" in table
     assert "`1+w` RMSNorm (FP32, eps 1e-6)" in table
+    assert "gated GDN norm `w*norm(x)*silu(z)`" in table
 
 
 def test_committed_fingerprint_weight_schema():

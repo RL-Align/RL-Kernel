@@ -24,6 +24,9 @@ from rl_engine.config.workload import weight_snapshot_hash
 MODEL_ID = "Qwen/Qwen3.8-27B"
 REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 SHORT_REVISION = "37561816"
+EXPECTED_WEIGHT_SNAPSHOT_CONTENT_HASH = (
+    "4948fb6009cd7295e9ab7cfff8746698867a5eaea1089b3632d495f0f4847fc4"
+)
 SCHEMA = "qwen3_8_27b.checkpoint_identity.v1"
 MANIFEST_FILENAME = "checkpoint_manifest.json"
 MODEL_DIR_ENV = "RLK_QWEN38_MODEL_DIR"
@@ -327,8 +330,6 @@ class CheckpointManifest:
                 checked_files += 1
 
         index_path = root / index.path
-        if not index_path.is_file():
-            raise CheckpointIdentityError(f"missing weight index: {index.path}")
         try:
             index_raw = json.loads(index_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -467,6 +468,10 @@ def _validate_manifest(raw: Mapping[str, Any]) -> None:
         str(raw.get("weight_snapshot_content_hash", "")),
         field="weight_snapshot_content_hash",
     )
+    if declared_hash != EXPECTED_WEIGHT_SNAPSHOT_CONTENT_HASH:
+        raise CheckpointIdentityError(
+            "weight_snapshot_content_hash does not match the pinned checkpoint"
+        )
     computed = manifest.weight_snapshot_content_hash
     if declared_hash != computed:
         raise CheckpointIdentityError(
