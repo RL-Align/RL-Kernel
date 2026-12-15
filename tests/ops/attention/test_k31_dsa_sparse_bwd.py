@@ -72,12 +72,14 @@ def _explicit_masked_autograd_ref(
     y = o * torch.sigmoid(gf) if gf is not None else o
     loss = (y * dy.to(torch.float32)).sum()
     loss.backward()
+    assert qf.grad is not None and kf.grad is not None and vf.grad is not None
+    assert gf is None or gf.grad is not None
     return (
         y.detach().to(torch.bfloat16),
         qf.grad.detach().to(torch.bfloat16),
         kf.grad.detach().to(torch.bfloat16),
         vf.grad.detach().to(torch.bfloat16),
-        gf.grad.detach().to(torch.bfloat16) if gf is not None else None,
+        gf.grad.detach().to(torch.bfloat16) if gf is not None and gf.grad is not None else None,
     )
 
 
@@ -153,13 +155,15 @@ def test_cuda_vs_golden_zero_bit_diff(
     assert (dk_c.float() - dk_ref.float()).abs().max().item() < 5e-3
     assert (dv_c.float() - dv_ref.float()).abs().max().item() < 5e-3
     if gated:
+        assert dg_c is not None and dg_ref is not None
         assert (dg_c.float() - dg_ref.float()).abs().max().item() < 5e-3
 
 
 @requires_cuda
-def test_over_2048_valid_history_and_run_to_run_determinism() -> None:
-    """Real K3.1 sparse regime: S_kv=2560 > 2048 valid keys, K=2048, repeated runs 0-bit diff."""
-    t_len, s_kv, h_num, h_kv, d_qk, d_v, k_sel = 16, 2560, 8, 1, 192, 128, 2048
+@pytest.mark.parametrize("k_sel", [2048, 2049])
+def test_over_2048_valid_history_and_run_to_run_determinism(k_sel) -> None:
+    """K3.1 sparse regime: S_kv=2560 > 2048 valid keys, K=2048/2049, repeated runs 0-bit diff."""
+    t_len, s_kv, h_num, h_kv, d_qk, d_v = 16, 2560, 8, 1, 192, 128
     g = torch.Generator(device="cuda").manual_seed(2048)
     q = torch.randn((t_len, h_num, d_qk), generator=g, device="cuda", dtype=torch.bfloat16) * 0.15
     k = torch.randn((s_kv, h_kv, d_qk), generator=g, device="cuda", dtype=torch.bfloat16) * 0.15
@@ -178,7 +182,8 @@ def test_over_2048_valid_history_and_run_to_run_determinism() -> None:
         if ref_out is None:
             ref_out = cur
         else:
-            for a, b in zip(ref_out, cur):
+            for a, b in zip(ref_out, cur, strict=True):
+                assert a is not None and b is not None
                 assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
     # Recompute-in-backward vs saved-forward autograd must be 0-bit diff
@@ -197,9 +202,13 @@ def test_over_2048_valid_history_and_run_to_run_determinism() -> None:
     y2.backward(dy)
 
     assert torch.equal(y1.view(torch.int16), y2.view(torch.int16))
+    assert q1.grad is not None and q2.grad is not None
     assert torch.equal(q1.grad.view(torch.int16), q2.grad.view(torch.int16))
+    assert k1.grad is not None and k2.grad is not None
     assert torch.equal(k1.grad.view(torch.int16), k2.grad.view(torch.int16))
+    assert v1.grad is not None and v2.grad is not None
     assert torch.equal(v1.grad.view(torch.int16), v2.grad.view(torch.int16))
+    assert g1.grad is not None and g2.grad is not None
     assert torch.equal(g1.grad.view(torch.int16), g2.grad.view(torch.int16))
 
 
@@ -226,6 +235,7 @@ def test_batch_row_invariance_dq_and_dgate() -> None:
 
     assert torch.equal(y_a[perm].view(torch.int16), y_p.view(torch.int16))
     assert torch.equal(dq_a[perm].view(torch.int16), dq_p.view(torch.int16))
+    assert dg_a is not None and dg_p is not None
     assert torch.equal(dg_a[perm].view(torch.int16), dg_p.view(torch.int16))
 
 

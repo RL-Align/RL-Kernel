@@ -67,6 +67,11 @@ def _eager_sparse_bwd(
     y.backward(dy)
 
 
+def _cuda_step(q, k, v, idx, dy, gate, scale):
+    _, pre_o, lse = k31_dsa_sparse_fwd_recompute(q, k, v, idx, scale=scale, gate=gate)
+    return k31_dsa_sparse_bwd(q, k, v, idx, pre_o, lse, dy, scale=scale, gate=gate)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -113,6 +118,7 @@ def main() -> None:
             + int((dvc.view(torch.int16) != dvg.view(torch.int16)).sum().item())
         )
         if gated:
+            assert dgc is not None and dgg is not None
             diffs += int((dgc.view(torch.int16) != dgg.view(torch.int16)).sum().item())
         assert diffs == 0, f"Bit diff on {name}: {diffs}"
         bit_diffs.append(diffs)
@@ -141,7 +147,8 @@ def main() -> None:
     base_bwd = k31_dsa_sparse_bwd(qd, kd, vd, idxd, pre_d, lse_d, dyd, scale=sc_det, gate=gd)
     for _ in range(10):
         cur = k31_dsa_sparse_bwd(qd, kd, vd, idxd, pre_d, lse_d, dyd, scale=sc_det, gate=gd)
-        for a, b in zip(base_bwd, cur):
+        for a, b in zip(base_bwd, cur, strict=True):
+            assert a is not None and b is not None
             assert torch.equal(a.view(torch.int16), b.view(torch.int16))
     print("All parity & 10-run K=2048 S_kv=2560 determinism checks: 0 bit diff")
 
@@ -153,6 +160,7 @@ def main() -> None:
         ("T=64, K=2048\nH=96, H_kv=1", 64, 4096, 96, 1, 192, 128, 2048),
         ("T=32, K=2048\nH=96, H_kv=16", 32, 2560, 96, 16, 192, 128, 2048),
     ]
+    step_us_list = []
     fwd_us_list, bwd_us_list, eager_us_list, bw_tbps_list = [], [], [], []
     for label, t, s_kv, h, h_kv, dqk, dv, ks in configs:
         q = torch.randn((t, h, dqk), device="cuda", dtype=torch.bfloat16) * 0.1
@@ -174,6 +182,14 @@ def main() -> None:
                 k31_dsa_sparse_bwd(qq, kk, vv, ii, po, ls, d, scale=ss, gate=gg)
             )
         )
+        step_us = _bench_us(
+            lambda qq=q, kk=k, vv=v, ii=idx, d=dy, gg=gate, ss=sc: _cuda_step(
+                qq, kk, vv, ii, d, gg, ss
+            ),
+            warmup=5,
+            iters=15,
+        )
+        step_us_list.append(step_us)
         # Eager baseline (only compare on configs that fit comfortably without OOM)
         try:
             eager_us = _bench_us(
@@ -197,10 +213,11 @@ def main() -> None:
         bwd_us_list.append(bwd_us)
         eager_us_list.append(eager_us)
         bw_tbps_list.append(tbps)
-        sp = eager_us / bwd_us if np.isfinite(eager_us) else float("nan")
+        sp = eager_us / step_us if np.isfinite(eager_us) else float("nan")
         print(
             f"{label.replace(chr(10), ' ')}: fwd={fwd_us:.1f} us, bwd={bwd_us:.1f} us, "
-            f"eager={eager_us:.1f} us ({sp:.2f}x), logical_bw={tbps:.2f} TB/s"
+            f"cuda_step={step_us:.1f} us, eager_step={eager_us:.1f} us ({sp:.2f}x), "
+            f"logical_bw={tbps:.2f} TB/s"
         )
         del q, k, v, gate, dy, idx, pre_o, lse
         torch.cuda.empty_cache()
@@ -251,7 +268,7 @@ def main() -> None:
     ax2.set_title("Kimi-K3.1 Gated DSA (H=96, D_qk=192, D_v=128) Fwd vs Bwd")
     ax2.legend(fontsize=8.5)
     ax2.grid(axis="y", alpha=0.3)
-    for i, (fu, bu) in enumerate(zip(fwd_us_list, bwd_us_list)):
+    for i, (fu, bu) in enumerate(zip(fwd_us_list, bwd_us_list, strict=True)):
         ax2.text(i - w / 2, fu / 1e3 + 0.05, f"{fu / 1e3:.2f}", ha="center", fontsize=7.8)
         ax2.text(
             i + w / 2,
@@ -272,20 +289,20 @@ def main() -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 4.6), dpi=160)
     valid_idx = [i for i, eu in enumerate(eager_us_list) if np.isfinite(eu)]
     xv = np.arange(len(valid_idx))
-    cuda_ms = [bwd_us_list[i] / 1e3 for i in valid_idx]
+    cuda_ms = [step_us_list[i] / 1e3 for i in valid_idx]
     eager_ms = [eager_us_list[i] / 1e3 for i in valid_idx]
-    speedups = [eager_us_list[i] / bwd_us_list[i] for i in valid_idx]
+    speedups = [eager_us_list[i] / step_us_list[i] for i in valid_idx]
 
-    ax1.bar(xv - w / 2, cuda_ms, w, label="CUDA Zero-Atomic DSA Bwd", color="#059669")
+    ax1.bar(xv - w / 2, cuda_ms, w, label="CUDA DSA Fwd+Bwd", color="#059669")
     ax1.bar(xv + w / 2, eager_ms, w, label="PyTorch Eager Sparse Autograd", color="#94a3b8")
     ax1.set_yscale("log")
     ax1.set_xticks(xv)
     ax1.set_xticklabels([configs[i][0] for i in valid_idx], fontsize=8)
-    ax1.set_ylabel("Backward Latency (ms, log scale)")
-    ax1.set_title("Deterministic CUDA Backward vs PyTorch Eager Autograd")
+    ax1.set_ylabel("Fwd+Bwd Latency (ms, log scale)")
+    ax1.set_title("Deterministic CUDA Fwd+Bwd vs PyTorch Eager Autograd")
     ax1.legend(fontsize=8.5)
     ax1.grid(axis="y", alpha=0.3)
-    for i, (cm, em) in enumerate(zip(cuda_ms, eager_ms)):
+    for i, (cm, em) in enumerate(zip(cuda_ms, eager_ms, strict=True)):
         ax1.text(i - w / 2, cm * 1.18, f"{cm:.2f}ms", ha="center", fontsize=7.8, fontweight="bold")
         ax1.text(i + w / 2, em * 1.18, f"{em:.1f}ms", ha="center", fontsize=7.8)
 
@@ -293,10 +310,10 @@ def main() -> None:
     ax2.set_xticks(xv)
     ax2.set_xticklabels([configs[i][0] for i in valid_idx], fontsize=8)
     ax2.set_ylabel("Speedup over PyTorch Eager (x)")
-    ax2.set_title("Zero-Atomic DSA Backward Speedup (K3.1 H=96)")
+    ax2.set_title("Zero-Atomic DSA Fwd+Bwd Speedup (K3.1 H=96)")
     ax2.set_ylim(0, max(speedups) * 1.25 if speedups else 10)
     ax2.grid(axis="y", alpha=0.3)
-    for b, sp in zip(b_sp, speedups):
+    for b, sp in zip(b_sp, speedups, strict=True):
         ax2.text(
             b.get_x() + b.get_width() / 2,
             sp + max(speedups) * 0.03,
@@ -322,11 +339,11 @@ def main() -> None:
     ax.set_title(f"Kimi-K3.1 Zero-Atomic DSA Sparse Backward Logical Throughput ({gpu_name})")
     ax.set_ylim(0, max(bw_tbps_list) * 1.25)
     ax.grid(axis="y", alpha=0.3)
-    for b, v in zip(bars, bw_tbps_list):
+    for b, bw in zip(bars, bw_tbps_list, strict=True):
         ax.text(
             b.get_x() + b.get_width() / 2,
-            v + max(bw_tbps_list) * 0.03,
-            f"{v:.2f} TB/s",
+            bw + max(bw_tbps_list) * 0.03,
+            f"{bw:.2f} TB/s",
             ha="center",
             fontsize=8.8,
             fontweight="bold",
