@@ -554,7 +554,7 @@ class DeterministicCollective:
         inputs: tuple[torch.Tensor, ...],
         *,
         validate_signature: bool = True,
-    ) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
+    ) -> tuple[torch.Tensor, ...]:
         """Gather several tensors with one staging handshake and no packing."""
 
         if self._backend == "cuda":
@@ -584,6 +584,8 @@ class DeterministicCollective:
         outputs = []
         try:
             inputs_seq = tuple(inputs)
+            if not inputs_seq:
+                raise ValueError("all_gather_many requires at least one input")
             for input in inputs_seq:
                 self._validate_gather_input(input)
                 output_shape = (input.size(0) * self.world_size, *input.shape[1:])
@@ -600,8 +602,6 @@ class DeterministicCollective:
                 )
             elif local_exc is not None:
                 raise local_exc
-            if not inputs_seq:
-                return []
             for inp, out in zip(inputs_seq, outputs, strict=True):
                 if inp.numel() == 0:
                     continue
@@ -681,7 +681,7 @@ class DeterministicCollective:
         inputs: tuple[torch.Tensor, ...],
         *,
         validate_signature: bool = True,
-    ) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
+    ) -> tuple[torch.Tensor, ...]:
         """Reduce-scatter several tensors through the single-tensor ABI."""
 
         if self._backend == "cuda":
@@ -697,6 +697,8 @@ class DeterministicCollective:
         inputs_seq = ()
         try:
             inputs_seq = tuple(inputs)
+            if not inputs_seq:
+                raise ValueError("reduce_scatter_many requires at least one input")
             for inp in inputs_seq:
                 self._validate_reduction_input(inp)
                 if inp.dim() == 0:
@@ -715,8 +717,6 @@ class DeterministicCollective:
                 )
             elif local_exc is not None:
                 raise local_exc
-        if not inputs_seq:
-            return []
         return tuple(
             self.reduce_scatter(input, validate_signature=False) for input in inputs_seq
         )
@@ -1055,6 +1055,59 @@ def create_deterministic_collective(
     )
 
 
+def _normalize_group_device(
+    device: torch.device | str | int | None,
+    *,
+    default_type: str,
+) -> tuple[str, int | None, torch.device | str]:
+    """Normalize a group device into (device_type, device_index, resolved_device)."""
+    if device is None:
+        device_type = default_type
+        device_index: int | None = (
+            torch.npu.current_device()
+            if device_type == "npu"
+            else torch.cuda.current_device()
+        )
+    elif isinstance(device, int) and not isinstance(device, bool):
+        device_type = default_type
+        device_index = device
+    elif isinstance(device, torch.device):
+        device_type = device.type
+        device_index = device.index
+    elif isinstance(device, str):
+        raw = device.strip()
+        if ":" in raw:
+            dev_type_raw, idx_raw = raw.split(":", 1)
+            device_type = dev_type_raw.lower()
+            device_index = int(idx_raw)
+        else:
+            device_type = raw.lower()
+            device_index = None
+    else:
+        normalized = torch.device(device)
+        device_type = normalized.type
+        device_index = normalized.index
+
+    if device_index is None:
+        if device_type == "npu":
+            device_index = torch.npu.current_device()
+        elif device_type == "cuda":
+            device_index = torch.cuda.current_device()
+
+    resolved_device: torch.device | str
+    if device_index is None:
+        try:
+            resolved_device = torch.device(device_type)
+        except RuntimeError:
+            resolved_device = device_type
+    else:
+        try:
+            resolved_device = torch.device(device_type, device_index)
+        except RuntimeError:
+            resolved_device = f"{device_type}:{device_index}"
+    return device_type, device_index, resolved_device
+
+
 def collective_for_group(
     group: dist.ProcessGroup | None,
     *,
@@ -1074,24 +1127,11 @@ def collective_for_group(
     rank = dist.get_rank(group=group)
     world_size = dist.get_world_size(group=group)
     use_npu = _npu_available()
-    default_device_type = "npu" if use_npu else "cuda"
-    if device is None:
-        device_index = torch.npu.current_device() if use_npu else torch.cuda.current_device()
-    else:
-        normalized_device = (
-            torch.device(default_device_type, device)
-            if isinstance(device, int)
-            else torch.device(device)
-        )
-        if normalized_device.index is None:
-            device_index = (
-                torch.npu.current_device()
-                if normalized_device.type == "npu"
-                else torch.cuda.current_device()
-            )
-        else:
-            device_index = normalized_device.index
-    key = (id(group), rank, world_size, device_index)
+    default_type = "npu" if use_npu else "cuda"
+    device_type, device_index, resolved_device = _normalize_group_device(
+        device, default_type=default_type
+    )
+    key = (id(group), rank, world_size, device_type, device_index)
     cached = _COLLECTIVES.get(key)
     if cached is not None and cached.max_size_bytes >= min_size_bytes:
         return cached
@@ -1101,7 +1141,7 @@ def collective_for_group(
 
     collective = create_deterministic_collective(
         group=group,
-        device=device_index,
+        device=resolved_device,
         max_size_bytes=max(minimum_capacity_bytes, min_size_bytes),
     )
     _COLLECTIVES[key] = collective
