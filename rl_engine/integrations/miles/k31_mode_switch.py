@@ -78,7 +78,7 @@ def is_k31_model_family(model_name: str) -> bool:
     norm = model_name.strip().lower()
     if norm in K31_MODEL_IDENTIFIERS:
         return True
-    return "kimi-k3.1" in norm or "kimi_k31" in norm
+    return norm.rsplit("/", 1)[-1] in K31_MODEL_IDENTIFIERS
 
 
 def resolve_miles_k31_mode(value: str | MilesK31Mode | RLKernelMode | None = None) -> MilesK31Mode:
@@ -129,6 +129,9 @@ def independent_selected_logp_ref(
     """FP32 reference for independent selected-token log-probability recomputation."""
     if logits.dim() != 2 or token_ids.dim() != 1 or logits.size(0) != token_ids.size(0):
         raise MilesModeSwitchError("logits must be [T, V] and token_ids must be [T]")
+    if logits.size(1) == 0:
+        raise MilesModeSwitchError("vocabulary cannot be empty")
+    token_ids = token_ids.to(device=logits.device, dtype=torch.int64)
     x = logits.to(torch.float32)
     lse = torch.logsumexp(x, dim=-1)
     vocab = int(logits.size(1))
@@ -200,7 +203,13 @@ def compare_independent_logprobs_ref(
     if trainer_logp.shape != rollout_logp.shape:
         raise MilesModeSwitchError("trainer_logp and rollout_logp lengths must match")
 
-    independent = trainer_logp.data_ptr() != rollout_logp.data_ptr()
+    if trainer_logp.device != rollout_logp.device:
+        raise MilesModeSwitchError("logp tensors must share a device")
+    if active_mask is not None and active_mask.shape != trainer_logp.shape:
+        raise MilesModeSwitchError("active_mask must be [T]")
+    independent = (
+        trainer_logp.untyped_storage().data_ptr() != rollout_logp.untyped_storage().data_ptr()
+    )
     if require_independent_storage and not independent and trainer_logp.numel() > 0:
         raise MilesModeSwitchError(
             "trainer_logp aliases rollout_logp storage (reused rollout logp is forbidden "
@@ -263,7 +272,13 @@ def compare_independent_logprobs(
     if trainer_logp.shape != rollout_logp.shape:
         raise MilesModeSwitchError("trainer_logp and rollout_logp lengths must match")
 
-    independent = trainer_logp.data_ptr() != rollout_logp.data_ptr()
+    if trainer_logp.device != rollout_logp.device:
+        raise MilesModeSwitchError("logp tensors must share a device")
+    if active_mask is not None and active_mask.shape != trainer_logp.shape:
+        raise MilesModeSwitchError("active_mask must be [T]")
+    independent = (
+        trainer_logp.untyped_storage().data_ptr() != rollout_logp.untyped_storage().data_ptr()
+    )
     if require_independent_storage and not independent and trainer_logp.numel() > 0:
         raise MilesModeSwitchError(
             "trainer_logp aliases rollout_logp storage (reused rollout logp is forbidden "
@@ -273,7 +288,7 @@ def compare_independent_logprobs(
     if use_cuda_kernel and trainer_logp.is_cuda and rollout_logp.is_cuda and has_cuda_kernels():
         ext = _load_c_ext()
         mask_arg = (
-            active_mask.to(device=trainer_logp.device, dtype=torch.uint8).contiguous()
+            active_mask.bool().to(device=trainer_logp.device, dtype=torch.uint8).contiguous()
             if active_mask is not None
             else None
         )
@@ -381,6 +396,8 @@ class MilesK31ModeSwitch:
                 logp_audit=None,
             )
 
+        if self.mode == MilesK31Mode.STRICT and trainer_logits.is_cuda and not has_cuda_kernels():
+            raise MilesModeSwitchError("STRICT mode requires native CUDA logp kernels")
         recomputed_logp, _ = independent_selected_logp(trainer_logits, token_ids)
         cmp = compare_independent_logprobs(
             recomputed_logp,

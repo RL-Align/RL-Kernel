@@ -113,9 +113,12 @@ def test_compare_independent_logprobs_and_alias_rejection():
 @requires_cuda
 def test_mode_switch_off_audit_strict_end_to_end():
     torch.manual_seed(99)
-    logits = torch.randn((32, 20480), device="cuda", dtype=torch.bfloat16)
+    # Separate projections model independent trainer and rollout forwards on a fixed fixture.
+    hidden = torch.randn((32, 128), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((128, 20480), device="cuda", dtype=torch.bfloat16)
+    logits = hidden @ weight
     toks = torch.randint(0, 20480, (32,), device="cuda", dtype=torch.int64)
-    rollout_logp, _ = independent_selected_logp(logits, toks)
+    rollout_logp, _ = independent_selected_logp(hidden @ weight, toks)
 
     # 1. OFF mode -> passthrough
     with miles_k31_mode_context("off", "moonshotai/Kimi-K3.1-Pro") as sw:
@@ -152,3 +155,18 @@ def test_mode_switch_off_audit_strict_end_to_end():
         assert prov.fallback_events == 1
         assert prov.logp_audit["bitwise_mismatches"] == 1
         assert prov.logp_audit["first_bad_token"] == 10
+
+
+@requires_cuda
+def test_offset_alias_and_reference_ids():
+    x = torch.arange(6, dtype=torch.float32, device="cuda")
+    for compare in (compare_independent_logprobs, compare_independent_logprobs_ref):
+        with pytest.raises(MilesModeSwitchError, match="aliases"):
+            compare(x[1:], x[:-1])
+        with pytest.raises(MilesModeSwitchError, match="active_mask"):
+            compare(x, x.clone(), x[:1])
+    ids = torch.tensor([1, 0], dtype=torch.int32)
+    got, _ = independent_selected_logp(x.view(2, 3), ids, use_cuda_kernel=False)
+    ref, _ = independent_selected_logp(x.view(2, 3), ids)
+    torch.testing.assert_close(got, ref)
+    assert not is_k31_model_family("test/kimi-k3.10")
