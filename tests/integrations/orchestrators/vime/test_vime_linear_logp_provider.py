@@ -261,9 +261,7 @@ def test_pre_scaled_marker_does_not_change_hidden_recomputation_temperature(
     assert observed["temperature"] == 0.7
 
 
-def test_pre_scaled_marker_does_not_change_hidden_recomputation_entropy_temperature(
-    monkeypatch,
-):
+def test_pre_scaled_marker_does_not_double_scale_supplied_logits_entropy(monkeypatch):
     monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
     observed = {}
 
@@ -288,11 +286,53 @@ def test_pre_scaled_marker_does_not_change_hidden_recomputation_entropy_temperat
     request = _structural_request(with_entropy=True)
     request.with_entropy_grad = True
     request.temperature = 0.7
+    raw_logits = request.logits.detach().clone()
+    request.logits = (raw_logits / 0.7).detach().requires_grad_(True)
     request.metadata["logits_are_temperature_scaled"] = True
-    unscaled_logits = request.logits.detach().clone()
 
     result = provider(request)
-    log_probs = torch.log_softmax(unscaled_logits[:, :7].float() / 0.7, dim=-1)
+    log_probs = torch.log_softmax(raw_logits[:, :7].float() / 0.7, dim=-1)
+    expected_entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
+
+    assert observed["temperature"] == 0.7
+    torch.testing.assert_close(result.entropy, expected_entropy)
+
+
+def test_pre_scaled_marker_hidden_only_recomputes_entropy_with_request_temperature(monkeypatch):
+    monkeypatch.setenv("VIME_RL_KERNEL_STRICT", "1")
+    observed = {}
+
+    class FakeLinearLogp:
+        backend_id = "fake-linear-logp"
+        provenance = {"actual_backend": "fake-linear-logp"}
+
+        def __call__(self, hidden, weight, target_ids, bias, **kwargs):
+            observed["temperature"] = kwargs["temperature"]
+            logits = hidden @ weight.transpose(0, 1)
+            if bias is not None:
+                logits = logits + bias
+            logits = logits / kwargs["temperature"]
+            return torch.log_softmax(logits[:, :7], dim=-1)[
+                torch.arange(target_ids.size(0)), target_ids
+            ]
+
+    import rl_engine.integrations.common.linear_logp_provider as provider_module
+
+    monkeypatch.setattr(provider_module.torch.version, "hip", None)
+    monkeypatch.setattr(provider_module, "_default_strict_linear_logp", lambda: FakeLinearLogp())
+    request = _structural_request(with_entropy=True)
+    request.with_entropy_grad = True
+    request.logits = None
+    request.temperature = 0.7
+    request.metadata["logits_are_temperature_scaled"] = True
+
+    result = provider(request)
+    raw_logits = torch.nn.functional.linear(
+        request.context.hidden,
+        request.context.projection.weight,
+        request.context.projection.bias,
+    )
+    log_probs = torch.log_softmax(raw_logits[:, :7].float() / 0.7, dim=-1)
     expected_entropy = -(log_probs.exp() * log_probs).sum(dim=-1)
 
     assert observed["temperature"] == 0.7

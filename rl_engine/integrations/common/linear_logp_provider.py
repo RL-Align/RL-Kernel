@@ -651,14 +651,18 @@ def _score_structural_request(
             "with_entropy_grad": False,
         }
     elif with_entropy:
-        entropy_temperature = (
-            getattr(request, "temperature", None)
-            if local_logits is None
-            else local_logits_temperature
-        )
+        entropy_logits = local_logits
+        entropy_temperature = local_logits_temperature
+        if entropy_logits is None and not isinstance(
+            getattr(request, "logits", None), torch.Tensor
+        ):
+            entropy_logits = torch.nn.functional.linear(
+                hidden, projection.weight, getattr(projection, "bias", None)
+            )
+            entropy_temperature = getattr(request, "temperature", None)
         entropy, entropy_provenance = _score_structural_entropy(
             request,
-            local_logits=local_logits,
+            local_logits=entropy_logits,
             temperature=entropy_temperature,
             tp_group=tp_group,
             with_entropy_grad=with_entropy_grad,

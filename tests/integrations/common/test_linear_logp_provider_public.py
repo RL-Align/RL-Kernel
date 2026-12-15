@@ -314,7 +314,6 @@ def test_structural_logp_without_a_tp_group_stays_local_in_a_distributed_worker(
 
 def test_reused_local_logits_without_tp_group_forbids_world_calls(monkeypatch):
     from rl_engine.backends.cuda.logprob import linear_logp as cuda_linear_logp
-    from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
 
     def local_stats(logits, targets, vocab_start):
         assert vocab_start == 0
