@@ -257,7 +257,7 @@ def _consistency(stacks, T, runs):
                 sl = slice(start, start + n)
                 sub = _fwdbwd(fn, _slice(x, sl))
                 per_subset[f"start{start}_n{n}"] = {
-                    t: _diff(s, f[sl]) for t, s, f in zip(TENSORS[:3], sub[:3], full[name][:3])
+                    t: _diff(s, f[sl]) for t, s, f in zip(TENSORS[:3], sub[:3], full[name][:3], strict=True)
                 }
         batch_invariance[name] = {
             t: {k: max(d[t][k] for d in per_subset.values()) for k in ("max_abs", "mismatch")}
@@ -326,14 +326,14 @@ def _perf(quick):
                     with torch.no_grad():
                         return fn(*leaves)
 
-                def fwdbwd(fn=fn, leaves=leaves):
+                def fwdbwd(fn=fn, leaves=leaves, x=x):
                     for t in leaves:
                         t.grad = None
                     fn(*leaves).backward(x["dout"])
 
                 for key, f in (("fwd_ms", fwd), ("fwdbwd_ms", fwdbwd)):
                     try:
-                        rec[key][str(T)] = do_bench(f, **kw)
+                        rec[key][str(T)] = do_bench(f, return_mode="median", **kw)
                         if key == "fwdbwd_ms":
                             torch.cuda.synchronize()
                             for t in leaves:
@@ -363,7 +363,7 @@ def _perf(quick):
 def _logbars(ax, xs, vals, width, floor, **kw):
     vals = np.asarray(vals, dtype=float)
     ax.bar(xs, np.maximum(vals, floor), width, **kw)
-    for xv, v in zip(xs, vals):
+    for xv, v in zip(xs, vals, strict=True):
         if v == 0:
             ax.text(xv, floor, "0", ha="center", va="bottom", fontsize=8)
     ax.set_yscale("log")
@@ -421,7 +421,7 @@ def _plot_consistency(cons, per_token, path):
     _logbars(
         ax_d, xs, [d["max_abs"] for d in det.values()], 0.6, FLOOR, color=[COLORS[n] for n in det]
     )
-    for xv, d in zip(xs, det.values()):
+    for xv, d in zip(xs, det.values(), strict=True):
         ax_d.text(xv, max(d["max_abs"], FLOOR) * 1.5, f"{d['not_bitwise_equal_to_first']}/{d['runs'] - 1} runs differ",
                   ha="center", fontsize=8)  # fmt: skip
     ax_d.set_xticks(xs, list(det))
@@ -445,7 +445,7 @@ def _plot_accuracy(acc, path):
 
     keys = ("out", "d_prefix", "d_block", "d_norm", "d_proj")
     fig, axes = plt.subplots(1, len(acc), figsize=(6.5 * len(acc), 4.5))
-    for ax, (dtype, by_stack) in zip(np.atleast_1d(axes), acc.items()):
+    for ax, (dtype, by_stack) in zip(np.atleast_1d(axes), acc.items(), strict=True):
         width = 0.8 / len(by_stack)
         for i, (name, vals) in enumerate(by_stack.items()):
             pos = np.arange(len(keys)) + (i - (len(by_stack) - 1) / 2) * width
@@ -477,7 +477,7 @@ def _plot_perf(perf, path):
             for name in STACKS:
                 pts = [(int(t), v) for t, v in perf[k][name][key].items() if v is not None]
                 if pts:
-                    ax.plot(*zip(*sorted(pts)), marker="o", color=COLORS[name], label=name)
+                    ax.plot(*zip(*sorted(pts), strict=True), marker="o", color=COLORS[name], label=name)
             ax.set_xscale("log")
             ax.set_yscale("log")
             ax.set_xlabel("tokens T")
@@ -614,7 +614,7 @@ def _summary_lines(device, acc, cons, perf):
                     r = by_stack[n]
                     e = by_stack["native-eager"]
 
-                    def sp(key, r=r, e=e):
+                    def sp(key, r=r, e=e, T=T):
                         a, b = e[key].get(T), r[key].get(T)
                         return "-" if a is None or b is None else f"{a / b:.2f}x"
 
@@ -655,8 +655,9 @@ def main() -> None:
         _plot_consistency(cons, per_token, out_dir / "attnres-consistency.png")
         _plot_accuracy(acc, out_dir / "attnres-accuracy.png")
     if not args.skip_perf:
+        roofs = device_roofs()
         perf = _perf(args.quick)
-        roofs, bw = device_roofs(), measured_copy_bandwidth()
+        bw = measured_copy_bandwidth()
         (out_dir / "perf.json").write_text(
             json.dumps(
                 {"device": device, "hidden": HIDDEN, "measured_copy_bw_Bps": bw, "perf": perf},
