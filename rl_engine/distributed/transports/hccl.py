@@ -279,10 +279,11 @@ def merge_cp_attention_partials_ordered(
 
     normalized.sort(key=lambda item: item[0])
 
-    # Build contiguous AttentionPartialState entries in sorted global_block_index order
+    # Build AttentionPartialState entries in sorted global_block_index order
+    # preserving real block indices so gap-free contiguous range checks run,
     # and sanitize masked (-inf LSE) rows so NaN in masked outputs cannot multiply by 0.
     states: list[AttentionPartialState] = []
-    for pos, (_, out_part, lse_part) in enumerate(normalized):
+    for block_idx, out_part, lse_part in normalized:
         out_f32 = out_part.to(torch.float32)
         lse_f32 = lse_part.to(torch.float32)
         masked = torch.isneginf(lse_f32).unsqueeze(-1)
@@ -291,8 +292,8 @@ def merge_cp_attention_partials_ordered(
             AttentionPartialState(
                 out=safe_out,
                 lse=lse_f32,
-                block_start=pos,
-                block_end=pos + 1,
+                block_start=block_idx,
+                block_end=block_idx + 1,
             )
         )
 
@@ -485,6 +486,12 @@ class AscendDeterministicCollective:
         if verify_signatures not in _SIGNATURE_POLICIES:
             raise ValueError(
                 f"verify_signatures must be one of {_SIGNATURE_POLICIES}; got {verify_signatures!r}"
+            )
+        if strict and verify_signatures != "always":
+            raise ValueError(
+                "strict=True requires verify_signatures='always' so unilateral local "
+                "validation errors are exchanged across ranks instead of hanging peers; "
+                f"got verify_signatures={verify_signatures!r} (pass strict=False to opt out)"
             )
 
         try:
@@ -767,8 +774,9 @@ class AscendDeterministicCollective:
             if local_exc is not None:
                 raise local_exc
             assert resolved_order is not None and out is not None
-            if input.numel() > 0:
-                out.copy_(input)
+            if input.numel() > 0 and not _is_exact_inplace(input, out):
+                src = input.clone() if _tensors_overlap(input, out) else input
+                out.copy_(src)
             if self.enable_accounting:
                 self._record_accounting(
                     op_name="all_reduce",
@@ -907,8 +915,9 @@ class AscendDeterministicCollective:
             if local_exc is not None:
                 raise local_exc
             assert resolved_order is not None and out is not None
-            if input.numel() > 0:
-                out.copy_(input)
+            if input.numel() > 0 and not _is_exact_inplace(input, out):
+                src = input.clone() if _tensors_overlap(input, out) else input
+                out.copy_(src)
             if self.enable_accounting:
                 self._record_accounting(
                     op_name="reduce_scatter",
@@ -1001,7 +1010,7 @@ class AscendDeterministicCollective:
         outs: tuple[torch.Tensor, ...] | list[torch.Tensor] | None = None,
         validate_signature: bool = True,
         order: CollectiveOrder | str | None = None,
-    ) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
+    ) -> tuple[torch.Tensor, ...]:
         """Reduce-scatter multiple tensors with atomic cross-rank batch validation."""
         self._check_open()
         local_exc: BaseException | None = None
@@ -1014,6 +1023,8 @@ class AscendDeterministicCollective:
 
         try:
             inputs_seq = tuple(inputs)
+            if not inputs_seq:
+                raise ValueError("reduce_scatter_many requires at least one input")
             if outs is not None:
                 outs_seq = tuple(outs)
             resolved_order = self._resolve_sum_order(order, None)
@@ -1063,8 +1074,6 @@ class AscendDeterministicCollective:
                 is_many=True,
             )
         assert resolved_order is not None
-        if not inputs_seq:
-            return []
         # Clone only inputs whose byte range overlaps a caller-provided output
         # before iteration 0 so writing outs[i] cannot corrupt later inputs[j].
         safe_inputs = (
@@ -1123,8 +1132,9 @@ class AscendDeterministicCollective:
             if local_exc is not None:
                 raise local_exc
             assert out is not None
-            if input.numel() > 0:
-                out.copy_(input)
+            if input.numel() > 0 and not _is_exact_inplace(input, out):
+                src = input.clone() if _tensors_overlap(input, out) else input
+                out.copy_(src)
             if self.enable_accounting:
                 self._record_accounting(
                     op_name="all_gather",
@@ -1162,7 +1172,8 @@ class AscendDeterministicCollective:
                     )
                 return out
             t_tr = time.perf_counter() if self.enable_accounting else 0.0
-            self._transport_all_gather(input.view(-1), out.view(-1))
+            src = input.clone() if _tensors_overlap(input, out) else input
+            self._transport_all_gather(src.view(-1), out.view(-1))
             transport_time_ms = (
                 (time.perf_counter() - t_tr) * 1000.0 if self.enable_accounting else 0.0
             )
@@ -1186,7 +1197,7 @@ class AscendDeterministicCollective:
         *,
         outs: tuple[torch.Tensor, ...] | list[torch.Tensor] | None = None,
         validate_signature: bool = True,
-    ) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
+    ) -> tuple[torch.Tensor, ...]:
         """Gather several tensors in canonical rank order with atomic batch check."""
         self._check_open()
         local_exc: BaseException | None = None
@@ -1196,6 +1207,8 @@ class AscendDeterministicCollective:
 
         try:
             inputs_seq = tuple(inputs)
+            if not inputs_seq:
+                raise ValueError("all_gather_many requires at least one input")
             if outs is not None:
                 outs_seq = tuple(outs)
                 if len(outs_seq) != len(inputs_seq):
@@ -1229,8 +1242,6 @@ class AscendDeterministicCollective:
                 validate_signature=validate_signature,
                 is_many=True,
             )
-        if not inputs_seq:
-            return []
         safe_inputs = (
             tuple(
                 inp.clone() if any(_tensors_overlap(inp, out_t) for out_t in outs_seq) else inp
@@ -1307,8 +1318,9 @@ class AscendDeterministicCollective:
             if local_exc is not None:
                 raise local_exc
             assert out is not None
-            if input.numel() > 0:
-                out.copy_(input)
+            if input.numel() > 0 and not _is_exact_inplace(input, out):
+                src = input.clone() if _tensors_overlap(input, out) else input
+                out.copy_(src)
             if self.enable_accounting:
                 self._record_accounting(
                     op_name=f"all_reduce_order_free:{op}",

@@ -1011,6 +1011,7 @@ def test_verify_signatures_first_call_rejects_dynamic_order_override(
         group=object(),
         device="cpu",
         allow_cpu_simulation=True,
+        strict=False,
         verify_signatures="first_call",
         reduction_order=CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1,
     )
@@ -1142,9 +1143,17 @@ def _gloo_many_batch_validation_worker(rank: int, port: int) -> None:
             t1_bad_shape = torch.full((4, 4), 2.0, dtype=torch.bfloat16)
             t1_bad_dtype = torch.full((4, 8), 2.0, dtype=torch.float32)
 
-            # 1. All ranks pass [] -> succeed and return [] without transport.
-            assert coll.reduce_scatter_many([]) == []
-            assert coll.all_gather_many([]) == []
+            # 1. All ranks pass [] -> fail closed with ValueError atomically on every rank.
+            with pytest.raises(ValueError, match="requires at least one input"):
+                coll.reduce_scatter_many([])
+            with pytest.raises(ValueError, match="requires at least one input"):
+                coll.all_gather_many([])
+
+            # Valid non-empty calls return tuples matching CUDA ABI.
+            rs_ok = coll.reduce_scatter_many([t0])
+            ag_ok = coll.all_gather_many([t0])
+            assert isinstance(rs_ok, tuple) and len(rs_ok) == 1
+            assert isinstance(ag_ok, tuple) and len(ag_ok) == 1
 
             # 2. Mismatched sequence lengths where tensor 0 matches ([t0] vs [t0, t1]).
             seq_len_mismatch = [t0] if rank == 0 else [t0, t1]
@@ -1153,11 +1162,11 @@ def _gloo_many_batch_validation_worker(rank: int, port: int) -> None:
             with pytest.raises(ValueError, match="matching tensor sequences"):
                 coll.all_gather_many(seq_len_mismatch)
 
-            # 3. Empty sequence [] vs non-empty [t0] across ranks.
+            # 3. Empty sequence [] vs non-empty [t0] across ranks -> both fail closed atomically.
             empty_vs_nonempty = [] if rank == 0 else [t0]
-            with pytest.raises(ValueError, match="matching tensor sequences"):
+            with pytest.raises(ValueError):
                 coll.reduce_scatter_many(empty_vs_nonempty)
-            with pytest.raises(ValueError, match="matching tensor sequences"):
+            with pytest.raises(ValueError):
                 coll.all_gather_many(empty_vs_nonempty)
 
             # 4. reduce_scatter_many with mismatched order across ranks.
@@ -1932,7 +1941,7 @@ def test_factory_and_collective_for_group_dispatch_to_ascend_on_npu(
     )
     assert cached is sentinel
     assert len(calls) == 2
-    assert calls[1]["device"] == 3
+    assert str(calls[1]["device"]) == "npu:3"
     collectives_mod._COLLECTIVES.clear()
 
 
@@ -2382,3 +2391,281 @@ def _npu_worker(rank: int, world_size: int, port: int) -> None:
 def test_ascend_npu_hccl_chunked_collectives() -> None:
     world_size = 8 if _npu_visible_count() >= 8 else (4 if _npu_visible_count() >= 4 else 2)
     mp.spawn(_npu_worker, args=(world_size, _find_free_port()), nprocs=world_size, join=True)
+
+
+# ---------------------------------------------------------------------------
+# 10. PR #1130 OpenCodeReview (OCR) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_capability_workspace_cap_checked_when_spec_workspace_is_none() -> None:
+    """OCR High #1: capability.max_workspace_bytes and ORDER_FREE footprint are enforced."""
+    tiny_cap = CollectiveBackendCapability(
+        backend_id="tiny_ws_backend",
+        platform="ascend",
+        supported_world_sizes=(1, 2, 4, 8),
+        supported_kinds=(CollectiveKind.SUM, CollectiveKind.ORDER_FREE),
+        supported_orders=(
+            CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1,
+            CollectiveOrder.EXACT_ORDER_FREE_V1,
+        ),
+        supported_wire_dtypes=("bf16", "fp32"),
+        max_message_bytes=1024 * 1024,
+        max_workspace_bytes=1,
+        supports_chunked_gather_fold=True,
+    )
+    sum_spec_no_ws = build_ascend_tp_sum_spec(
+        site="ocr.tiny.sum",
+        world_size=8,
+        wire_dtype="bf16",
+        max_workspace_bytes=None,
+    )
+    of_spec_no_ws = CollectiveSpec(
+        site="ocr.tiny.order_free",
+        group="tp",
+        world_size=8,
+        kind=CollectiveKind.ORDER_FREE,
+        order=CollectiveOrder.EXACT_ORDER_FREE_V1,
+        wire_dtype="bf16",
+        acc_dtype="bf16",
+        downcast_at="none",
+        profile="ascend-tp-order-free-bf16-v1",
+        max_workspace_bytes=None,
+    )
+    ok_sum, reasons_sum = tiny_cap.check_compatibility(sum_spec_no_ws, message_bytes=32)
+    assert not ok_sum
+    assert any("minimum feasible gather workspace" in r for r in reasons_sum)
+    ok_of, reasons_of = tiny_cap.check_compatibility(of_spec_no_ws, message_bytes=32)
+    assert not ok_of
+    assert any("minimum feasible gather workspace" in r for r in reasons_of)
+
+    no_chunk_cap = CollectiveBackendCapability(
+        backend_id="no_chunk_backend",
+        platform="ascend",
+        supported_world_sizes=(1, 2, 4, 8),
+        supported_kinds=(CollectiveKind.SUM, CollectiveKind.ORDER_FREE),
+        supported_orders=(
+            CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1,
+            CollectiveOrder.EXACT_ORDER_FREE_V1,
+        ),
+        supported_wire_dtypes=("bf16", "fp32"),
+        max_message_bytes=1024 * 1024,
+        max_workspace_bytes=64,
+        supports_chunked_gather_fold=False,
+    )
+    sum_spec_ws4 = build_ascend_tp_sum_spec(
+        site="ocr.nochunk.sum",
+        world_size=4,
+        wire_dtype="bf16",
+        max_workspace_bytes=None,
+    )
+    of_spec_ws4 = CollectiveSpec(
+        site="ocr.nochunk.order_free",
+        group="tp",
+        world_size=4,
+        kind=CollectiveKind.ORDER_FREE,
+        order=CollectiveOrder.EXACT_ORDER_FREE_V1,
+        wire_dtype="bf16",
+        acc_dtype="bf16",
+        downcast_at="none",
+        profile="ascend-tp-order-free-bf16-v1",
+        max_workspace_bytes=None,
+    )
+    of_spec_explicit_ws = CollectiveSpec(
+        site="ocr.nochunk.order_free_explicit",
+        group="tp",
+        world_size=4,
+        kind=CollectiveKind.ORDER_FREE,
+        order=CollectiveOrder.EXACT_ORDER_FREE_V1,
+        wire_dtype="bf16",
+        acc_dtype="bf16",
+        downcast_at="none",
+        profile="ascend-tp-order-free-bf16-v1",
+        max_workspace_bytes=64,
+    )
+    for spec_item in (sum_spec_ws4, of_spec_ws4, of_spec_explicit_ws):
+        ok, reasons = no_chunk_cap.check_compatibility(spec_item, message_bytes=32)
+        assert not ok
+        assert any("chunked gather-then-fold" in r for r in reasons)
+
+
+def _gloo_all_gather_overlap_worker(rank: int, port: int) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=10),
+    )
+    try:
+        with AscendDeterministicCollective(
+            group=dist.group.WORLD,
+            device="cpu",
+            max_size_bytes=1024 * 1024,
+            max_workspace_bytes=128,
+            allow_cpu_simulation=True,
+            verify_signatures="always",
+        ) as coll:
+            # 1. Normal slice overlap: input = buf[1:3], out = buf[0:4]
+            buf = (
+                torch.tensor([10.0, 11.0, 12.0, 13.0], dtype=torch.float32)
+                if rank == 0
+                else torch.tensor([20.0, 21.0, 22.0, 23.0], dtype=torch.float32)
+            )
+            expected = torch.tensor([11.0, 12.0, 21.0, 22.0], dtype=torch.float32)
+            out = coll.all_gather(buf[1:3], out=buf[0:4])
+            assert torch.equal(out, expected)
+            assert torch.equal(buf, expected)
+
+            # 2. Shifted DLPack view overlap: out = from_dlpack(buf2[0:4]), input = buf2[1:3]
+            buf2 = (
+                torch.tensor([30.0, 31.0, 32.0, 33.0], dtype=torch.float32)
+                if rank == 0
+                else torch.tensor([40.0, 41.0, 42.0, 43.0], dtype=torch.float32)
+            )
+            dl_out = torch.from_dlpack(buf2[0:4])
+            expected2 = torch.tensor([31.0, 32.0, 41.0, 42.0], dtype=torch.float32)
+            out2 = coll.all_gather(buf2[1:3], out=dl_out)
+            assert torch.equal(out2, expected2)
+            assert torch.equal(buf2, expected2)
+
+            # 3. Shifted DLPack input overlap: input = from_dlpack(buf3[1:3]), out = buf3[0:4]
+            buf3 = (
+                torch.tensor([50.0, 51.0, 52.0, 53.0], dtype=torch.float32)
+                if rank == 0
+                else torch.tensor([60.0, 61.0, 62.0, 63.0], dtype=torch.float32)
+            )
+            dl_in = torch.from_dlpack(buf3[1:3])
+            expected3 = torch.tensor([51.0, 52.0, 61.0, 62.0], dtype=torch.float32)
+            out3 = coll.all_gather(dl_in, out=buf3[0:4])
+            assert torch.equal(out3, expected3)
+            assert torch.equal(buf3, expected3)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 1,
+    reason="multi-rank simulation owns its worker processes",
+)
+def test_multirank_gloo_all_gather_overlapping_out_and_dlpack() -> None:
+    """OCR High #2: single-tensor all_gather clones overlapping input (slice & DLPack)."""
+    ctx = mp.get_context("spawn")
+    port = _find_free_port()
+    procs = [
+        ctx.Process(target=_gloo_all_gather_overlap_worker, args=(r, port)) for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=20)
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5)
+            pytest.fail(f"worker pid={p.pid} hung/timed out during all_gather overlap test")
+        assert p.exitcode == 0, f"worker pid={p.pid} failed with exitcode={p.exitcode}"
+
+
+def test_strict_mode_rejects_non_always_verify_signatures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OCR High #3: strict=True requires verify_signatures='always'; strict=False opts out."""
+    peers = [torch.ones(4, dtype=torch.bfloat16) for _ in range(2)]
+    fake = _FakeDistributed(peers, rank=0)
+    monkeypatch.setattr(hccl_mod, "dist", fake)
+
+    for policy in ("first_call", "off"):
+        with pytest.raises(ValueError, match="strict=True requires verify_signatures='always'"):
+            AscendDeterministicCollective(
+                group=object(),
+                device="cpu",
+                allow_cpu_simulation=True,
+                strict=True,
+                verify_signatures=policy,
+            )
+        coll = AscendDeterministicCollective(
+            group=object(),
+            device="cpu",
+            allow_cpu_simulation=True,
+            strict=False,
+            verify_signatures=policy,
+        )
+        assert coll.verify_signatures == policy
+        coll.close()
+
+
+def test_collective_for_group_separates_cuda_and_npu_cache_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OCR Medium #5: collective_for_group separates cuda:0 and npu:0 cache entries."""
+    cuda_sentinel = SimpleNamespace(max_size_bytes=4096, kind="cuda")
+    npu_sentinel = SimpleNamespace(max_size_bytes=4096, kind="npu")
+    cuda_calls: list[dict[str, Any]] = []
+    npu_calls: list[dict[str, Any]] = []
+
+    def fake_cuda(**kwargs: Any) -> Any:
+        cuda_calls.append(kwargs)
+        return cuda_sentinel
+
+    def fake_npu_coll(**kwargs: Any) -> Any:
+        npu_calls.append(kwargs)
+        return npu_sentinel
+
+    fake_dist = SimpleNamespace(get_rank=lambda group=None: 0, get_world_size=lambda group=None: 2)
+    fake_npu = SimpleNamespace(current_device=lambda: 0)
+
+    monkeypatch.setattr(collectives_mod.torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(collectives_mod.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(collectives_mod, "_npu_available", lambda: True)
+    monkeypatch.setattr(collectives_mod, "DeterministicCollective", fake_cuda)
+    monkeypatch.setattr(collectives_mod, "AscendDeterministicCollective", fake_npu_coll)
+    monkeypatch.setattr(collectives_mod, "dist", fake_dist)
+    monkeypatch.setattr(collectives_mod.torch, "npu", fake_npu, raising=False)
+    collectives_mod._COLLECTIVES.clear()
+
+    group = object()
+    c_cuda = collectives_mod.collective_for_group(
+        group, min_size_bytes=1024, minimum_capacity_bytes=4096, device="cuda:0"
+    )
+    c_npu = collectives_mod.collective_for_group(
+        group, min_size_bytes=1024, minimum_capacity_bytes=4096, device="npu:0"
+    )
+    assert c_cuda is cuda_sentinel
+    assert c_npu is npu_sentinel
+    assert len(cuda_calls) == 1
+    assert len(npu_calls) == 1
+    assert cuda_calls[0]["device"] == torch.device("cuda", 0)
+    assert str(npu_calls[0]["device"]) == "npu:0"
+
+    # Second calls hit their own separate cache entries without recreating.
+    assert collectives_mod.collective_for_group(group, min_size_bytes=1024, device="cuda:0") is (
+        cuda_sentinel
+    )
+    assert collectives_mod.collective_for_group(group, min_size_bytes=1024, device="npu:0") is (
+        npu_sentinel
+    )
+    assert len(cuda_calls) == 1
+    assert len(npu_calls) == 1
+    collectives_mod._COLLECTIVES.clear()
+
+
+def test_cp_merge_rejects_gapped_block_indices() -> None:
+    """OCR Medium #6: merge_cp_attention_partials_ordered preserves gap-free range checks."""
+    out0 = torch.randn(1, 2, 4, 8, dtype=torch.bfloat16)
+    lse0 = torch.randn(1, 2, 4, dtype=torch.float32)
+    out2 = torch.randn(1, 2, 4, 8, dtype=torch.bfloat16)
+    lse2 = torch.randn(1, 2, 4, dtype=torch.float32)
+
+    with pytest.raises(ValueError):
+        merge_cp_attention_partials_ordered(
+            [(0, out0, lse0), (2, out2, lse2)],
+            output_dtype=torch.bfloat16,
+        )
+
+    # Contiguous out-of-order blocks [1, 0] still merge cleanly.
+    merged_out, merged_lse = merge_cp_attention_partials_ordered(
+        [(1, out2, lse2), (0, out0, lse0)],
+        output_dtype=torch.bfloat16,
+    )
+    assert merged_out.shape == out0.shape
+    assert merged_lse.shape == lse0.shape

@@ -42,16 +42,50 @@ from rl_engine.contracts.collectives import (
     build_ascend_tp_sum_spec,
     resolve_cp_merge_accuracy_tolerance,
 )
-from rl_engine.distributed.transports.hccl import (
-    AscendDeterministicCollective,
-    fixed_tree_reduce,
-)
+from rl_engine.distributed.transports.hccl import AscendDeterministicCollective
 
 
 def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _standalone_fixed_tree_reduce(
+    leaves: torch.Tensor,
+    *,
+    order: CollectiveOrder,
+) -> torch.Tensor:
+    """Independent balanced binary-tree reduction oracle (no call to hccl.fixed_tree_reduce).
+
+    Implements the contracted reduction schedules directly from raw leaves:
+    - ``fixed_tree_per_add_round_v1``: pairwise addition in FP32 with per-add
+      round back to the wire dtype.
+    - ``ascend_fixed_tree_fp32_acc_v1``: pairwise addition in FP32 throughout
+      with a single downcast to the wire dtype at the root.
+    """
+    n = int(leaves.size(0))
+    if n == 0 or (n & (n - 1)) != 0:
+        raise ValueError(f"standalone fixed-tree oracle requires power-of-two leaves, got {n}")
+    wire_dtype = leaves.dtype
+    if order is CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1:
+        level = [leaves[i].clone() for i in range(n)]
+        while len(level) > 1:
+            next_level: list[torch.Tensor] = []
+            for idx in range(0, len(level), 2):
+                s = level[idx].to(torch.float32) + level[idx + 1].to(torch.float32)
+                next_level.append(s if wire_dtype == torch.float32 else s.to(wire_dtype))
+            level = next_level
+        return level[0]
+    if order is CollectiveOrder.ASCEND_FIXED_TREE_FP32_ACC_V1:
+        level_f32 = [leaves[i].to(torch.float32, copy=True) for i in range(n)]
+        while len(level_f32) > 1:
+            level_f32 = [
+                level_f32[idx] + level_f32[idx + 1] for idx in range(0, len(level_f32), 2)
+            ]
+        root = level_f32[0]
+        return root if wire_dtype == torch.float32 else root.to(wire_dtype)
+    raise ValueError(f"unsupported reduction order for standalone oracle: {order!r}")
 
 
 def _bit_mismatch_count(a: torch.Tensor, b: torch.Tensor) -> int:
@@ -262,7 +296,7 @@ def _worker(
                     ).to(dtype=torch.bfloat16)
                     leaves_per_rank = 8 // tp_size
                     rank_inputs_cpu = [
-                        fixed_tree_reduce(
+                        _standalone_fixed_tree_reduce(
                             all_leaves_cpu[r * leaves_per_rank : (r + 1) * leaves_per_rank],
                             order=order,
                         )
@@ -270,12 +304,14 @@ def _worker(
                     ]
                     local_input = rank_inputs_cpu[g_rank].to(device=device)
                     out = coll.all_reduce(local_input, spec=spec)
-                    expected_cpu = fixed_tree_reduce(
+                    expected_cpu = _standalone_fixed_tree_reduce(
                         torch.stack(rank_inputs_cpu, dim=0), order=order
                     )
                     assert torch.equal(out.cpu(), expected_cpu), f"TP={tp_size} bitwise mismatch"
                     if order is CollectiveOrder.FIXED_TREE_PER_ADD_ROUND_V1:
-                        canonical_cpu = fixed_tree_reduce(all_leaves_cpu, order=order)
+                        canonical_cpu = _standalone_fixed_tree_reduce(
+                            all_leaves_cpu, order=order
+                        )
                         assert torch.equal(out.cpu(), canonical_cpu), (
                             f"TP={tp_size} cross-TP nested-prefix mismatch"
                         )

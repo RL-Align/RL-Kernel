@@ -536,22 +536,29 @@ class CollectiveBackendCapability:
             reasons.append(
                 f"message_bytes={message_bytes} exceeds max_message_bytes={self.max_message_bytes}"
             )
-        if spec.max_workspace_bytes is not None:
-            if spec.kind in (CollectiveKind.SUM, CollectiveKind.ORDER_FREE):
+        effective_workspace_caps = [
+            cap
+            for cap in (self.max_workspace_bytes, spec.max_workspace_bytes)
+            if cap is not None
+        ]
+        effective_workspace_cap = (
+            min(effective_workspace_caps) if effective_workspace_caps else None
+        )
+        if spec.kind in (CollectiveKind.SUM, CollectiveKind.ORDER_FREE):
+            if effective_workspace_cap is not None:
                 min_ws = min_gather_workspace_bytes(spec.world_size, spec.wire_dtype)
-                if spec.max_workspace_bytes < min_ws:
+                if effective_workspace_cap < min_ws:
                     reasons.append(
-                        f"spec.max_workspace_bytes={spec.max_workspace_bytes} is below minimum "
-                        f"feasible gather workspace {min_ws} bytes"
+                        f"effective max_workspace_bytes={effective_workspace_cap} is below "
+                        f"minimum feasible gather workspace {min_ws} bytes"
                     )
-            if not self.supports_chunked_gather_fold:
                 if (
-                    spec.kind is CollectiveKind.SUM
-                    and message_bytes * spec.world_size > spec.max_workspace_bytes
+                    not self.supports_chunked_gather_fold
+                    and message_bytes * spec.world_size > effective_workspace_cap
                 ):
                     reasons.append(
                         "backend does not support chunked gather-then-fold to satisfy "
-                        f"max_workspace_bytes={spec.max_workspace_bytes}"
+                        f"max_workspace_bytes={effective_workspace_cap}"
                     )
         if multi_node and not self.supports_multi_node:
             reasons.append("multi-node topology not supported")
