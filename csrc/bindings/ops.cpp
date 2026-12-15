@@ -362,6 +362,13 @@ void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
 
+// Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
+torch::Tensor k31_det_fixed_order_reduce(
+    torch::Tensor partials,
+    c10::optional<torch::Tensor> rank_order,
+    int64_t schedule_mode);
+torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map);
+std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b);
 // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
 std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
     torch::Tensor tensor,
@@ -1455,18 +1462,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
-#if !defined(USE_ROCM)
-    // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    // Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07)
     m.def(
-        "k31_rank_slice_provenance_hash",
-        &k31_rank_slice_provenance_hash,
-        "Kimi-K3.1 streaming order-sensitive rank-slice provenance hash + non-finite guard CUDA",
-        py::arg("tensor"),
-        py::arg("salt") = 0);
+        "k31_fixture_synth_bf16",
+        &k31_fixture_synth_bf16,
+        "Deterministic shard-invariant BF16 fixture synthesis CUDA kernel");
     m.def(
-        "k31_ep_token_ownership_map",
-        &k31_ep_token_ownership_map,
-        "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
+        "k31_fixture_synth_mxfp4",
+        &k31_fixture_synth_mxfp4,
+        "Deterministic shard-invariant MXFP4 (codes, scales) fixture synthesis CUDA kernel");
+    m.def(
+        "k31_fixture_checksum_u64",
+        &k31_fixture_checksum_u64,
+        "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
 #endif
 #if !defined(USE_ROCM)
     // Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
@@ -1487,6 +1496,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
 #endif
 #if !defined(USE_ROCM)
+    // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
+    m.def(
+        "k31_rank_slice_provenance_hash",
+        &k31_rank_slice_provenance_hash,
+        "Kimi-K3.1 streaming order-sensitive rank-slice provenance hash + non-finite guard CUDA",
+        py::arg("tensor"),
+        py::arg("salt") = 0);
+    m.def(
+        "k31_ep_token_ownership_map",
+        &k31_ep_token_ownership_map,
+        "Kimi-K3.1 EP 896-expert token ownership map, counts & routing digest CUDA");
     // Kimi-K3.1 CP2/CP4 DSA global index mapping & KDA handoff (RFC #924 item 34)
     m.def(
         "k31_cp_zigzag_index_map",
@@ -1534,21 +1554,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Kimi-K3.1 frozen MXFP4/BF16 base weight digest + non-finite guard CUDA",
         py::arg("base_weight"),
         py::arg("salt") = 0);
-#endif
-#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
-    // Kimi-K3.1 deterministic fixture synthesis & shard checksum (RFC #924 item 07)
-    m.def(
-        "k31_fixture_synth_bf16",
-        &k31_fixture_synth_bf16,
-        "Deterministic shard-invariant BF16 fixture synthesis CUDA kernel");
-    m.def(
-        "k31_fixture_synth_mxfp4",
-        &k31_fixture_synth_mxfp4,
-        "Deterministic shard-invariant MXFP4 (codes, scales) fixture synthesis CUDA kernel");
-    m.def(
-        "k31_fixture_checksum_u64",
-        &k31_fixture_checksum_u64,
-        "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
 #endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
