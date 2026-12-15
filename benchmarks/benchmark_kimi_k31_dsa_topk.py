@@ -302,7 +302,9 @@ def run_perf(quick):
             row = perf["decode"].setdefault(f"N={N} W={W}", {})
             buffers = (x.new_empty(N, TOPK), torch.empty_like(out, dtype=torch.long))
             row["torch.topk"] = safe(
-                lambda x=x, buffers=buffers: bench_ms(lambda: x.topk(TOPK, dim=-1, out=buffers))
+                lambda x=x, buffers=buffers: bench_ms(
+                    lambda: torch.topk(x, TOPK, dim=-1, out=buffers)
+                )
             )
             kw = dict(contract=CONTRACT, out=out, zero_starts=zeros, check_ranges=False)
             row["stable_topk"] = safe(
