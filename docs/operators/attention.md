@@ -263,6 +263,27 @@ Hq=32: each tensor is ~17 GB. This is acceptable for correctness verification an
 sequence lengths but OOM-prone for long sequences. See `benchmarks/operators/attention/benchmark_deterministic_attention.py`
 for measured peak memory at representative shapes.
 
+## Per-head Q/K RMSNorm at D256 (Qwen3.8-27B, RFC #954 row 12)
+
+`rl_engine.ops.attention.preprocess.qk_rmsnorm_per_head(q, k, q_weight, k_weight, eps=, zero_centered=True,
+backend="cuda" | "triton")` normalizes every `(token, head)` row of `q` and `k` over the head dimension with
+the strict row-local RMSNorm kernels (the CUDA kernel, or its Triton port). The same entry works on
+`[T, H, D]`, `[B, H, S, D]` and a strided query slice of the packed `q_proj` output; query and KV heads may
+differ in count (24 and 4 at D256). `H100AttentionPreprocessor` and `RocmAttentionPreprocessor` take the same
+`zero_centered` flag (default `False`, the plain `w` of Qwen3-8B) and pass it to Transformer Engine's
+`zero_centered_gamma` for the bitwise probe.
+
+* **Weight form (pinned here, for the maintainers to confirm).** `zero_centered=True` is `x * rstd * (1 + w)`
+  with the `1 + w` add in FP32 before the multiply, the form row 02 pins for Qwen3.8 RMSNorm; the stored
+  weight is `w`. Row 02's text does not name the Q/K norm separately, so this applies the row 09 form to it.
+* **Forward** bits depend only on the row: invariant to token count, token and head position, the head count and
+  the layout. **dX** is row-local. **dW** is the ascending-row FP32 left fold over the flattened `(token, head)`
+  rows, so it follows the token set (RFC #954 section 4 item 17); the canonical backward session makes it
+  independent of chunking and order.
+* No new kernel: the row 09 kernels are used at hidden size 256, so the Triton port is row 09's.
+
+Tests: `tests/ops/attention/test_qk_rmsnorm_d256.py`.
+
 ## Known Limitations
 
 - First version: `D=128` only (Qwen3-8B alignment).

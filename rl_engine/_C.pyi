@@ -382,14 +382,26 @@ def rmsnorm_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    zero_centered: bool = False,
+    vectorized: bool = False,
 ) -> list[torch.Tensor]: ...
 def rmsnorm_backward_dx(
     dy: torch.Tensor,
     x: torch.Tensor,
     weight: torch.Tensor,
     rstd: torch.Tensor,
+    zero_centered: bool = False,
+    vectorized: bool = False,
 ) -> torch.Tensor: ...
 def rmsnorm_backward_dw(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    rstd: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor: ...
+# CUDA-only (not registered when compiled with USE_ROCM); the Python CUDA
+# backend guards the call with hasattr(_C, ...) and torch.version.hip is None.
+def rmsnorm_backward_dw_fused(
     dy: torch.Tensor,
     x: torch.Tensor,
     rstd: torch.Tensor,
