@@ -25,10 +25,23 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     reference_single_device_moe_forward,
     return_and_combine,
 )
+from rl_engine.distributed.algorithms.expert_parallel_backward import (
+    EPBackwardResult,
+    apply_local_expert_backward,
+    combine_ep_input_gradients,
+    compute_ep_slot_gradients,
+    dispatch_slot_gradients_to_experts,
+    ep_moe_backward,
+    pack_ep_slot_gradients,
+    reference_single_device_moe_backward,
+    return_expert_input_gradients,
+    unpack_ep_slot_gradients,
+)
 
 __all__ = [
     "DefaultFixedSlotCombineAdapter",
     "DefaultTokenDispatchAdapter",
+    "EPBackwardResult",
     "EPDispatchPlan",
     "EPDispatchResult",
     "EPForwardMappings",
@@ -42,9 +55,18 @@ __all__ = [
     "SingleRankEPTransport",
     "TokenDispatchAdapter",
     "TorchDistributedEPTransport",
+    "apply_local_expert_backward",
     "apply_local_experts",
     "build_ep_dispatch_plan",
+    "combine_ep_input_gradients",
+    "compute_ep_slot_gradients",
     "dispatch",
+    "dispatch_slot_gradients_to_experts",
+    "ep_moe_backward",
+    "pack_ep_slot_gradients",
+    "reference_single_device_moe_backward",
     "reference_single_device_moe_forward",
+    "return_expert_input_gradients",
     "return_and_combine",
+    "unpack_ep_slot_gradients",
 ]
