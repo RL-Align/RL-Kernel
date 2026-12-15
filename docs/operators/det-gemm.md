@@ -71,6 +71,27 @@ gemm = kernel_registry.get_op("det_gemm")     # CUDA if built, else Triton
 c = gemm(a, b)                                 # a:[M,K] bf16, b:[K,N] bf16
 ```
 
+## Qwen3.8-27B shape families
+
+RFC #954 row 10 qualifies the strict backends (`sm90`, `cublaslt_nosplitk` and the
+Triton port) on every dense linear of Qwen3.8-27B, on synthetic tensors with the
+model's shapes (`tests/ops/gemm/test_det_gemm_qwen38_shapes.py`, no checkpoint):
+
+| Family | `[N, K]` weight |
+|---|---|
+| GDN `in_proj_qkv` / `in_proj_z` / `in_proj_b` / `in_proj_a` | 10240 x 5120, 6144 x 5120, 48 x 5120, 48 x 5120 |
+| GDN `out_proj` | 5120 x 6144 |
+| Attention `q_proj` (query + gate) / `k_proj` / `v_proj` / `o_proj` | 12288 x 5120, 1024 x 5120, 1024 x 5120, 5120 x 6144 |
+| FFN gate or up / fused gate-up / down | 17408 x 5120, 34816 x 5120, 5120 x 17408 |
+
+For each shape the forward `Y = X W^T` and the input gradient `dX = dY W` are
+bitwise invariant to the row count of the batch and to a row's position in it.
+The weight gradient `dW = dY^T X` reduces over tokens, so it is checked for
+repeatability, for independence of which output rows are computed together, and (through
+`canonical_linear_fp32` and the canonical backward session) for invariance to the
+physical order and chunking of the same logical rows. Adding real tokens changes
+`dW` by definition and is not covered.
+
 ## Scope
 
 In: single-rank forward + backward, BF16 / FP32-accum, SM80+.
