@@ -341,6 +341,13 @@ void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
 
+// Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
+torch::Tensor k31_det_fixed_order_reduce(
+    torch::Tensor partials,
+    c10::optional<torch::Tensor> rank_order,
+    int64_t schedule_mode);
+torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map);
+std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b);
 // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
 std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
     torch::Tensor tensor,
