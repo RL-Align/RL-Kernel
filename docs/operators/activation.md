@@ -300,6 +300,17 @@ accuracy against the FP32 gold path.
 - `tests/ops/activation/test_swiglu.py`
 - `tests/backends/ascend/test_silu_ascend.py`
 
+## Qwen3.8-27B FFN size (5120 / 17408)
+
+The strict CUDA FFN (`qwen3_ffn`, backend ID `rlkernel.ffn.qwen3.deterministic.v1`) takes its
+shapes from the tensors, so Qwen3.8-27B (hidden 5120, intermediate 17408) runs under the
+same backend ID with no model-specific constant. `QWEN3_8B_HIDDEN_SIZE` and
+`QWEN3_8B_INTERMEDIATE_SIZE` in `rl_engine/backends/cuda/ffn/ffn.py` are labels only.
+`tests/layers/test_qwen38_27b_ffn.py` (RFC #954 row 11, synthetic weights) checks forward
+bits against row count and position, fused against separate gate/up weights, the training
+forward against the packed rollout entry, and the backward: dX against row count and
+position, dW for repeatability (dW sums over tokens, so changing the token set changes it).
+
 ## Known Limitations
 
 - SwiGLU requires `gate` and `up` to share shape, dtype, and device; no broadcasting.
