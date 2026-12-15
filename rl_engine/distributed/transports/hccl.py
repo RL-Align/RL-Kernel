@@ -3014,6 +3014,32 @@ class HCCLEPTransport:
         dist.all_gather(gathered, send, group=self._group)
         return torch.stack(gathered, dim=0).to(device=src_device)
 
+    def all_gather_handshake_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
+        """Fast fixed-length int64 handshake exchange, returning CPU gathered rows.
+
+        Used by the Task 27 overlap wrapper after its fixed-size EP handshake metadata
+        has been validated on every rank. Skips the per-call ``all_gather_object``
+        prologue because every rank is contractually sending the same fixed-length
+        int64 vector built by ``_make_handshake_vector``.
+        """
+        if (
+            not isinstance(local_vec, torch.Tensor)
+            or local_vec.ndim != 1
+            or local_vec.dtype != torch.int64
+            or local_vec.numel() < 1
+        ):
+            raise EPTransportError("all_gather_handshake_int64 expects a non-empty 1D int64 tensor")
+        with self._lock:
+            self._check_inflight_collisions_locked(
+                local_vec, None, None, send_label="all_gather_int64 input"
+            )
+        send = local_vec.to(device=self._device, dtype=torch.int64).contiguous()
+        if self._world_size == 1:
+            return send.unsqueeze(0).to("cpu")
+        gathered = [torch.empty_like(send) for _ in range(self._world_size)]
+        dist.all_gather(gathered, send, group=self._group)
+        return torch.stack(gathered, dim=0).to("cpu")
+
     def all_to_all_v(
         self,
         send_buf: torch.Tensor,

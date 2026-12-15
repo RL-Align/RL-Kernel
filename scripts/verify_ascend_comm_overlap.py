@@ -74,6 +74,13 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _sync_device(device: torch.device) -> None:
+    if device.type == "npu":
+        torch.npu.synchronize(device)
+    elif device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
 def _assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor, ctx: str) -> None:
     if actual.dtype != expected.dtype or actual.shape != expected.shape:
         raise AssertionError(
@@ -269,6 +276,8 @@ def _new_topology_report(num_nodes: int) -> dict:
         "sync_all_to_all_calls": 0,
         "overlap_step_host_ms": 0.0,
         "overlap_comm_host_ms": 0.0,
+        "overlap_launch_host_ms": 0.0,
+        "overlap_wait_host_ms": 0.0,
         "overlap_work_host_ms": 0.0,
         "peak_inflight_ops": 0,
         "max_cross_node_bytes": 0,
@@ -311,9 +320,11 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                 "cann_version": str(getattr(torch.version, "cann", "unknown")),
                 "device_count": int(torch.npu.device_count()),
                 "note": (
-                    "host timings are perf_counter wall-clock; peak_device_memory_bytes is "
-                    "device-side torch_npu max_memory_allocated (device-wide since process "
-                    "start), not an event-based device timing"
+                    "host timings are perf_counter wall-clock with device synchronization "
+                    "before/after every timed step and the median of timing_repeats runs per "
+                    "combo/topology; peak_device_memory_bytes is device-side torch_npu "
+                    "max_memory_allocated (device-wide since process start), not an "
+                    "event-based device timing"
                 ),
             }
         )
@@ -408,146 +419,225 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                             dispatch_overlap_plan.num_chunks + return_overlap_plan.num_chunks
                         )
 
-                        # Synchronous baseline with equal workload for this topology.
-                        sync_proxy = _CommTimingTransport(transport)
-                        t0 = time.perf_counter()
-                        sync_shared = _shared_branch(h)
-                        sync_work_acc = [_work_unit(h) for _ in range(step_work_units)]
-                        sync_disp = dispatch(plan, h, sync_proxy)
-                        sync_exp = apply_local_experts(sync_disp, expert_fn)
-                        sync_capture = _CaptureCombine()
-                        sync_out = return_and_combine(
-                            plan,
-                            sync_exp,
-                            ids,
-                            w,
-                            mask,
-                            sync_proxy,
-                            combine_adapter=sync_capture,
-                        )
-                        assert sync_capture.slots is not None
-                        sync_bwd = ep_moe_backward(
-                            plan,
-                            sync_disp,
-                            grad_output=dy,
-                            slot_outputs=sync_capture.slots,
-                            topk_ids=ids,
-                            topk_weights=w,
+                        def _run_sync_once(
+                            plan=plan,
+                            h=h,
+                            ids=ids,
+                            w=w,
+                            mask=mask,
+                            dy=dy,
+                            branches=branches,
+                            expert_fn=expert_fn,
                             expert_vjp_fn=expert_vjp_fn,
-                            valid_mask=mask,
-                            transport=sync_proxy,
-                            other_branch_grads=branches,
-                            output_dtype=dtype,
-                        )
-                        sync_host_ms = (time.perf_counter() - t0) * 1000.0
-                        report["sync_step_host_ms"] += sync_host_ms
-                        report["sync_comm_host_ms"] += sync_proxy.comm_ms
-                        report["sync_all_to_all_calls"] += sync_proxy.all_to_all_calls
-                        report["sync_work_units"] += len(sync_work_acc)
-                        assert sync_proxy.all_to_all_calls == 4
+                            dtype=dtype,
+                            step_work_units=step_work_units,
+                        ) -> dict:
+                            sync_proxy = _CommTimingTransport(transport)
+                            _sync_device(device)
+                            t0 = time.perf_counter()
+                            sync_shared = _shared_branch(h)
+                            sync_work_acc = [_work_unit(h) for _ in range(step_work_units)]
+                            sync_disp = dispatch(plan, h, sync_proxy)
+                            sync_exp = apply_local_experts(sync_disp, expert_fn)
+                            sync_capture = _CaptureCombine()
+                            sync_out = return_and_combine(
+                                plan,
+                                sync_exp,
+                                ids,
+                                w,
+                                mask,
+                                sync_proxy,
+                                combine_adapter=sync_capture,
+                            )
+                            assert sync_capture.slots is not None
+                            sync_bwd = ep_moe_backward(
+                                plan,
+                                sync_disp,
+                                grad_output=dy,
+                                slot_outputs=sync_capture.slots,
+                                topk_ids=ids,
+                                topk_weights=w,
+                                expert_vjp_fn=expert_vjp_fn,
+                                valid_mask=mask,
+                                transport=sync_proxy,
+                                other_branch_grads=branches,
+                                output_dtype=dtype,
+                            )
+                            _sync_device(device)
+                            elapsed = (time.perf_counter() - t0) * 1000.0
+                            assert sync_proxy.all_to_all_calls == 4
+                            return {
+                                "host_ms": elapsed,
+                                "comm_ms": sync_proxy.comm_ms,
+                                "calls": sync_proxy.all_to_all_calls,
+                                "work_units": len(sync_work_acc),
+                                "shared": sync_shared,
+                                "out": sync_out,
+                                "slots": sync_capture.slots,
+                                "bwd": sync_bwd,
+                            }
+
+                        def _run_overlap_once(
+                            plan=plan,
+                            h=h,
+                            ids=ids,
+                            w=w,
+                            mask=mask,
+                            dy=dy,
+                            branches=branches,
+                            expert_fn=expert_fn,
+                            expert_vjp_fn=expert_vjp_fn,
+                            dtype=dtype,
+                            node_topo=node_topo,
+                            dispatch_overlap_plan=dispatch_overlap_plan,
+                            return_overlap_plan=return_overlap_plan,
+                        ) -> dict:
+                            work_samples: list[int] = []
+                            bwd_samples: list[int] = []
+                            fwd_work_acc: list[torch.Tensor] = []
+                            bwd_work_acc: list[torch.Tensor] = []
+
+                            def _fwd_work(
+                                call_idx: int,
+                                chunk_idx: int,
+                                _s=work_samples,
+                                _a=fwd_work_acc,
+                                _h=h,
+                            ) -> None:
+                                del call_idx, chunk_idx
+                                _s.append(int(transport.stats().active_inflight_ops))
+                                _a.append(_work_unit(_h))
+
+                            def _bwd_work(
+                                call_idx: int,
+                                chunk_idx: int,
+                                _s=bwd_samples,
+                                _a=bwd_work_acc,
+                                _h=h,
+                            ) -> None:
+                                del call_idx, chunk_idx
+                                _s.append(int(transport.stats().active_inflight_ops))
+                                _a.append(_work_unit(_h))
+
+                            _sync_device(device)
+                            t0 = time.perf_counter()
+                            capture = _CaptureCombine()
+                            fwd = ep_moe_forward_overlapped(
+                                plan,
+                                h,
+                                transport,
+                                topk_ids=ids,
+                                topk_weights=w,
+                                expert_fn=expert_fn,
+                                valid_mask=mask,
+                                combine_adapter=capture,
+                                output_dtype=dtype,
+                                num_chunks=args.num_chunks,
+                                node_topology=node_topo,
+                                max_inflight=args.max_inflight,
+                                shared_branch_fn=_shared_branch,
+                                work_per_chunk=_fwd_work,
+                                dispatch_overlap_plan=dispatch_overlap_plan,
+                                return_overlap_plan=return_overlap_plan,
+                            )
+                            bwd = ep_moe_backward_overlapped(
+                                plan,
+                                fwd.dispatch_result,
+                                grad_output=dy,
+                                slot_outputs=capture.slots,
+                                topk_ids=ids,
+                                topk_weights=w,
+                                expert_vjp_fn=expert_vjp_fn,
+                                valid_mask=mask,
+                                transport=transport,
+                                other_branch_grads=branches,
+                                output_dtype=dtype,
+                                num_chunks=args.num_chunks,
+                                node_topology=node_topo,
+                                max_inflight=args.max_inflight,
+                                work_per_chunk=_bwd_work,
+                                dispatch_overlap_plan=dispatch_overlap_plan,
+                                return_overlap_plan=return_overlap_plan,
+                            )
+                            _sync_device(device)
+                            elapsed = (time.perf_counter() - t0) * 1000.0
+                            return {
+                                "host_ms": elapsed,
+                                "fwd": fwd,
+                                "bwd": bwd,
+                                "capture": capture,
+                                "stats": fwd.stats + bwd.stats,
+                                "work_samples": work_samples,
+                                "bwd_samples": bwd_samples,
+                                "fwd_work_acc": fwd_work_acc,
+                                "bwd_work_acc": bwd_work_acc,
+                            }
+
+                        # Warm both paths and device before timing this combo/topology.
+                        _run_sync_once()
+                        _run_overlap_once()
+                        _sync_device(device)
+
+                        sync_runs = [_run_sync_once() for _ in range(args.timing_repeats)]
+                        overlap_runs = [_run_overlap_once() for _ in range(args.timing_repeats)]
+                        sync_sel = sorted(sync_runs, key=lambda r: r["host_ms"])[
+                            args.timing_repeats // 2
+                        ]
+                        overlap_sel = sorted(overlap_runs, key=lambda r: r["host_ms"])[
+                            args.timing_repeats // 2
+                        ]
+                        sync_ref = sync_runs[-1]
+                        overlap_ref = overlap_runs[-1]
+
+                        report["sync_step_host_ms"] += sync_sel["host_ms"]
+                        report["sync_comm_host_ms"] += sync_sel["comm_ms"]
+                        report["sync_all_to_all_calls"] += sync_sel["calls"]
+                        report["sync_work_units"] += sync_sel["work_units"]
                         _assert_bitwise_equal(
-                            sync_out.to("cpu"), golden_fwd, f"{check_prefix}/sync_fwd"
+                            sync_ref["out"].to("cpu"),
+                            golden_fwd,
+                            f"{check_prefix}/sync_fwd",
                         )
                         _assert_bitwise_equal(
-                            sync_bwd.input_grad.to("cpu"),
+                            sync_ref["bwd"].input_grad.to("cpu"),
                             golden_bwd.input_grad,
                             f"{check_prefix}/sync_bwd",
                         )
 
-                        # Overlapped path with the same workload and data.
-                        work_samples: list[int] = []
-                        bwd_samples: list[int] = []
-                        fwd_work_acc: list[torch.Tensor] = []
-                        bwd_work_acc: list[torch.Tensor] = []
-
-                        def _fwd_work(
-                            call_idx: int,
-                            chunk_idx: int,
-                            _s=work_samples,
-                            _a=fwd_work_acc,
-                            _h=h,
-                        ) -> None:
-                            del call_idx, chunk_idx
-                            _s.append(int(transport.stats().active_inflight_ops))
-                            _a.append(_work_unit(_h))
-
-                        def _bwd_work(
-                            call_idx: int,
-                            chunk_idx: int,
-                            _s=bwd_samples,
-                            _a=bwd_work_acc,
-                            _h=h,
-                        ) -> None:
-                            del call_idx, chunk_idx
-                            _s.append(int(transport.stats().active_inflight_ops))
-                            _a.append(_work_unit(_h))
-
-                        t0 = time.perf_counter()
-                        capture = _CaptureCombine()
-                        fwd = ep_moe_forward_overlapped(
-                            plan,
-                            h,
-                            transport,
-                            topk_ids=ids,
-                            topk_weights=w,
-                            expert_fn=expert_fn,
-                            valid_mask=mask,
-                            combine_adapter=capture,
-                            output_dtype=dtype,
-                            num_chunks=args.num_chunks,
-                            node_topology=node_topo,
-                            max_inflight=args.max_inflight,
-                            shared_branch_fn=_shared_branch,
-                            work_per_chunk=_fwd_work,
-                        )
-                        bwd = ep_moe_backward_overlapped(
-                            plan,
-                            fwd.dispatch_result,
-                            grad_output=dy,
-                            slot_outputs=capture.slots,
-                            topk_ids=ids,
-                            topk_weights=w,
-                            expert_vjp_fn=expert_vjp_fn,
-                            valid_mask=mask,
-                            transport=transport,
-                            other_branch_grads=branches,
-                            output_dtype=dtype,
-                            num_chunks=args.num_chunks,
-                            node_topology=node_topo,
-                            max_inflight=args.max_inflight,
-                            work_per_chunk=_bwd_work,
-                        )
-                        overlap_host_ms = (time.perf_counter() - t0) * 1000.0
-                        report["overlap_step_host_ms"] += overlap_host_ms
-
+                        report["overlap_step_host_ms"] += overlap_sel["host_ms"]
+                        fwd = overlap_ref["fwd"]
+                        bwd = overlap_ref["bwd"]
+                        capture = overlap_ref["capture"]
                         _assert_bitwise_equal(
                             fwd.output.to("cpu"),
-                            sync_out.to("cpu"),
+                            sync_ref["out"].to("cpu"),
                             f"{check_prefix}/fwd",
                         )
                         assert capture.slots is not None
                         _assert_bitwise_equal(
                             fwd.shared_output.to("cpu"),
-                            sync_shared.to("cpu"),
+                            sync_ref["shared"].to("cpu"),
                             f"{check_prefix}/shared",
                         )
                         _assert_bitwise_equal(
                             capture.slots.to("cpu"),
-                            sync_capture.slots.to("cpu"),
+                            sync_ref["slots"].to("cpu"),
                             f"{check_prefix}/slots",
                         )
                         _assert_bitwise_equal(
                             bwd.result.input_grad.to("cpu"),
-                            sync_bwd.input_grad.to("cpu"),
+                            sync_ref["bwd"].input_grad.to("cpu"),
                             f"{check_prefix}/bwd",
                         )
                         _assert_bitwise_equal(
                             bwd.result.topk_weight_grad.to("cpu"),
-                            sync_bwd.topk_weight_grad.to("cpu"),
+                            sync_ref["bwd"].topk_weight_grad.to("cpu"),
                             f"{check_prefix}/wgrad",
                         )
-                        for stats in fwd.stats + bwd.stats:
+                        for stats in overlap_sel["stats"]:
                             report["overlap_comm_host_ms"] += stats.launch_ms + stats.wait_ms
+                            report["overlap_launch_host_ms"] += stats.launch_ms
+                            report["overlap_wait_host_ms"] += stats.wait_ms
                             report["overlap_work_host_ms"] += stats.work_ms
                             report["peak_inflight_ops"] = max(
                                 report["peak_inflight_ops"], stats.peak_inflight_ops
@@ -559,14 +649,19 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                             report["buffer_reuses"] += stats.buffer_reuses
                             if stats.active_chunks > 0 and stats.used_async:
                                 assert stats.peak_inflight_ops <= args.max_inflight
+                        work_samples = overlap_sel["work_samples"]
+                        bwd_samples = overlap_sel["bwd_samples"]
                         if work_samples and any(s.active_chunks for s in fwd.stats):
                             assert max(work_samples) >= 1, "expected in-flight overlap work"
                         if bwd_samples and any(s.active_chunks for s in bwd.stats):
                             assert max(bwd_samples) >= 1, "expected in-flight overlap work"
-                        overlap_work_units = sum(s.work_calls for s in fwd.stats + bwd.stats)
+                        overlap_work_units = sum(s.work_calls for s in overlap_sel["stats"])
                         assert overlap_work_units == step_work_units
-                        assert len(fwd_work_acc) + len(bwd_work_acc) == step_work_units
-                        assert len(sync_work_acc) == step_work_units
+                        assert (
+                            len(overlap_sel["fwd_work_acc"]) + len(overlap_sel["bwd_work_acc"])
+                            == step_work_units
+                        )
+                        assert sync_sel["work_units"] == step_work_units
                         report["overlap_work_units"] += overlap_work_units
                         report["checks"] += 1
 
@@ -665,13 +760,9 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
         ):
             return ep_moe_backward_overlapped(
                 fail_plan,
-                fail_overlap_fwd.dispatch_result
-                if ctx_dispatch is None
-                else ctx_dispatch,
+                fail_overlap_fwd.dispatch_result if ctx_dispatch is None else ctx_dispatch,
                 grad_output=dy,
-                slot_outputs=fail_overlap_capture.slots
-                if ctx_slots is None
-                else ctx_slots,
+                slot_outputs=fail_overlap_capture.slots if ctx_slots is None else ctx_slots,
                 topk_ids=ids,
                 topk_weights=w,
                 expert_vjp_fn=vjp,
@@ -779,6 +870,8 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                     "rank": rank,
                     "world_size": world_size,
                     "timer_scope": "host_wall_clock_perf_counter",
+                    "timing_repeats": args.timing_repeats,
+                    "timing_aggregation": ("median_per_combo_topology_of_device_synchronized_runs"),
                     "device_evidence": device_evidence,
                     "topologies": topology_reports,
                     "fail_closed": fail_closed,
@@ -800,7 +893,15 @@ def main() -> int:
     parser.add_argument("--num-chunks", type=int, default=3)
     parser.add_argument("--max-inflight", type=int, default=2)
     parser.add_argument("--ranks-per-node", type=int, action="append", default=None)
+    parser.add_argument(
+        "--timing-repeats",
+        type=int,
+        default=3,
+        help="timed repetitions per combo/topology (median host step is reported)",
+    )
     args = parser.parse_args()
+    if args.timing_repeats < 1:
+        parser.error("--timing-repeats must be >= 1")
     if args.world_size < 2:
         parser.error("--world-size must be >= 2 for multi-rank overlap verification")
     if args.num_experts < args.world_size:

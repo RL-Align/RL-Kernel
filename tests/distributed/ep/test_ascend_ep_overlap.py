@@ -873,6 +873,145 @@ def test_direct_overlapped_dispatch_and_return_api_matches_sync() -> None:
     _run_threaded(world_size, _run_rank)
 
 
+class _CountingHCCLTransport(HCCLEPTransport):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.int_gather_calls = 0
+        self.fixed_gather_calls = 0
+        self.trusted_launch_calls = 0
+
+    def all_gather_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
+        self.int_gather_calls += 1
+        return super().all_gather_int64(local_vec)
+
+    def all_gather_handshake_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
+        self.fixed_gather_calls += 1
+        return super().all_gather_handshake_int64(local_vec)
+
+    def all_to_all_async_trusted(self, *args, **kwargs):
+        self.trusted_launch_calls += 1
+        return super().all_to_all_async_trusted(*args, **kwargs)
+
+
+@pytest.mark.unit
+def test_overlap_handshake_fusion_and_trusted_chunk_launches() -> None:
+    port = _find_free_port()
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=15),
+    )
+    try:
+        transport = _CountingHCCLTransport(
+            device="cpu",
+            config=HCCLEPTransportConfig(max_inflight_ops=4, max_buffer_bytes=1 << 20),
+        )
+        num_experts = 4
+        hidden_dim = 8
+        top_k = 2
+        num_tokens = 16
+        dtype = torch.float32
+        gen = torch.Generator().manual_seed(222)
+        h = torch.randn(num_tokens, hidden_dim, generator=gen)
+        ids = torch.randint(0, num_experts, (num_tokens, top_k), generator=gen, dtype=torch.int64)
+        w = torch.rand(num_tokens, top_k, generator=gen)
+        mask = torch.ones((num_tokens, top_k), dtype=torch.bool)
+        dy = torch.randn(num_tokens, hidden_dim, generator=gen)
+        expert_fn, expert_vjp_fn = _make_experts(num_experts, hidden_dim, seed=222)
+        topo = EPTopology.contiguous(num_experts, 1, 0)
+        plan = build_ep_dispatch_plan(
+            topo,
+            ids,
+            topk_weights=w,
+            valid_mask=mask,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            transport=transport,
+        )
+        dispatch_plan = build_ep_overlap_plan(
+            plan, direction="dispatch", num_chunks=3, max_inflight=2
+        )
+        return_plan = build_ep_overlap_plan(plan, direction="return", num_chunks=3, max_inflight=2)
+        capture = _CaptureCombine()
+        fwd = ep_moe_forward_overlapped(
+            plan,
+            h,
+            transport,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            combine_adapter=capture,
+            output_dtype=dtype,
+            num_chunks=3,
+            max_inflight=2,
+            dispatch_overlap_plan=dispatch_plan,
+            return_overlap_plan=return_plan,
+        )
+        assert capture.slots is not None
+        # Plan build + first dispatch/return wrapper handshake use the normal
+        # gather; the second dispatch handshake and final post use the fast gather.
+        assert transport.int_gather_calls == 3
+        assert transport.fixed_gather_calls == 2
+        forward_trusted = sum(s.active_chunks for s in fwd.stats)
+        assert transport.trusted_launch_calls == forward_trusted == 6
+
+        bwd = ep_moe_backward_overlapped(
+            plan,
+            fwd.dispatch_result,
+            grad_output=dy,
+            slot_outputs=capture.slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=transport,
+            output_dtype=dtype,
+            num_chunks=3,
+            max_inflight=2,
+            dispatch_overlap_plan=dispatch_plan,
+            return_overlap_plan=return_plan,
+        )
+        # Backward wrapper validates its first handshake with the normal gather;
+        # the return handshake and final post use the fast gather.
+        assert transport.int_gather_calls == 4
+        assert transport.fixed_gather_calls == 4
+        backward_trusted = sum(s.active_chunks for s in bwd.stats)
+        assert backward_trusted == 6
+        assert transport.trusted_launch_calls == forward_trusted + backward_trusted
+        golden = reference_single_device_moe_backward(
+            h,
+            ids,
+            w,
+            dy,
+            expert_fn,
+            expert_vjp_fn,
+            mask,
+            output_dtype=dtype,
+        )
+        _assert_bitwise_equal(bwd.result.input_grad, golden.input_grad)
+        with pytest.raises(EPPlanError):
+            ep_moe_forward_overlapped(
+                plan,
+                h,
+                transport,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_fn=expert_fn,
+                valid_mask=mask,
+                combine_adapter=_CaptureCombine(),
+                output_dtype=dtype,
+                num_chunks=3,
+                max_inflight=2,
+                dispatch_overlap_plan=return_plan,
+                return_overlap_plan=return_plan,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
 # ---------------------------------------------------------------------------
 # 5. Gloo async overlap: parity, overlap evidence, buffer reuse, topologies
 # ---------------------------------------------------------------------------

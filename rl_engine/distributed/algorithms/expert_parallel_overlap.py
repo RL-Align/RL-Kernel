@@ -20,10 +20,13 @@ infrastructure:
   wrapping an existing transport (``HCCLEPTransport`` with async handles, or any sync
   transport as fallback). Each ``all_to_all_v`` call runs a chunk pipeline with bounded
   in-flight operations, reused scratch receive buffers, an optional per-chunk compute
-  callback (communication/computation overlap), and two atomic cross-rank metadata
-  handshakes (pre-transfer validation/config agreement and post-transfer error
-  dissemination). The numerical result is byte-for-byte identical to the unwrapped
-  transport.
+  callback (communication/computation overlap), and fail-closed cross-rank metadata
+  validation fused into the existing Task 24/26 EP handshakes (with explicit pre/post
+  fallback for direct wrapper use and a final post-transfer error handshake for the
+  last phase). When the underlying transport supports trusted chunk launches, per-chunk
+  metadata/memory-preparation handshakes are skipped because the fused handshake
+  already validated plan, counts, config, topology, and order. The numerical result is
+  byte-for-byte identical to the unwrapped transport.
 - :func:`dispatch_overlapped`, :func:`return_and_combine_overlapped`,
   :func:`ep_moe_forward_overlapped`, and :func:`ep_moe_backward_overlapped` reuse the
   Task 24/26 validation, handshakes, adapters, and fixed-order combine unchanged, so the
@@ -44,6 +47,8 @@ import torch
 
 from rl_engine.distributed.algorithms.expert_parallel import (
     _ERR_PLAN_INVARIANT,
+    _OVERLAP_META_START,
+    _OVERLAP_META_WIDTH,
     EPDispatchPlan,
     EPDispatchResult,
     EPPlanError,
@@ -526,13 +531,18 @@ def _overlap_handshake(
     local_detail: str,
     *,
     device: torch.device,
+    allow_fast: bool = False,
 ) -> None:
     """Atomic fixed-size cross-rank metadata exchange for one overlapped phase."""
     if len(meta) != 9:
         raise AssertionError("overlap meta vector must have 9 entries")
     ws = int(getattr(transport, "world_size", 0))
     local_vec = _make_handshake_vector(meta, ws, device=device)
-    gathered = transport.all_gather_int64(local_vec).to("cpu")
+    fast_handshake = getattr(transport, "all_gather_handshake_int64", None) if allow_fast else None
+    if callable(fast_handshake):
+        gathered = fast_handshake(local_vec).to("cpu")
+    else:
+        gathered = transport.all_gather_int64(local_vec).to("cpu")
     if gathered.size(0) != int(transport.world_size):
         raise EPPlanError("all_gather_int64 returned an inconsistent rank count")
     ws = int(transport.world_size)
@@ -651,7 +661,7 @@ def _run_chunked_all_to_all(
     call_index: int,
     work_per_chunk: WorkPerChunkFn | None,
     allow_trusted: bool = False,
-) -> tuple[torch.Tensor, EPOverlapRunStats]:
+) -> tuple[torch.Tensor, EPOverlapRunStats, BaseException | None]:
     t_start = time.perf_counter()
     if not isinstance(overlap_plan, EPOverlapPlan):
         raise EPPlanError("overlap_plan must be an EPOverlapPlan")
@@ -790,8 +800,7 @@ def _run_chunked_all_to_all(
                 _scatter_chunk(recv_full, chunk_out, overlap_plan, c, out_device=out_device)
             _call_work(c)
 
-    if work_errors:
-        raise _WorkCallbackError(work_errors[0])
+    work_error = work_errors[0] if work_errors else None
 
     total_ms = (time.perf_counter() - t_start) * 1000.0
     cross_rows = sum(overlap_plan.chunk_cross_node_send_rows) + sum(
@@ -817,13 +826,7 @@ def _run_chunked_all_to_all(
         cross_node_bytes=int(cross_rows * overlap_plan.row_bytes),
         num_nodes=overlap_plan.node_topology.num_nodes,
     )
-    return recv_full, stats
-
-
-class _WorkCallbackError(Exception):
-    def __init__(self, cause: BaseException) -> None:
-        super().__init__(f"{type(cause).__name__}: {cause}")
-        self.cause = cause
+    return recv_full, stats, work_error
 
 
 class ChunkedEPTransport:
@@ -832,10 +835,11 @@ class ChunkedEPTransport:
     ``overlap_plans`` lists one :class:`EPOverlapPlan` per expected ``all_to_all_v`` call
     on this wrapper (for example ``(dispatch_plan, return_plan)`` for a backward pass,
     or a single dispatch plan for a forward dispatch wrapper). Calls are matched in
-    order. Both the pre-transfer and post-transfer metadata handshakes are fixed-size
-    ``all_gather_int64`` exchanges on the underlying transport, so a unilateral
-    validation error, work-callback failure, or cross-rank configuration/topology
-    mismatch raises :class:`EPPlanError` on every rank before returning.
+    order. Overlap metadata is fused into the reserved tail of Task 24/26 fixed-length
+    ``all_gather_int64`` handshakes and validated there; direct wrapper transfers (no
+    preceding EP handshake) and the final phase still perform explicit pre/post metadata
+    handshakes. Any unilateral validation error, work-callback failure, or cross-rank
+    configuration/topology mismatch raises :class:`EPPlanError` on every rank.
     """
 
     def __init__(
@@ -849,6 +853,7 @@ class ChunkedEPTransport:
         work_per_chunk: WorkPerChunkFn | None = None,
         max_inflight: int = 2,
         call_index_offset: int = 0,
+        defer_last_error: bool = False,
     ) -> None:
         self._plan = plan
         self._transport = transport
@@ -867,12 +872,21 @@ class ChunkedEPTransport:
         self._call_index = int(call_index_offset)
         self._stats: list[EPOverlapRunStats] = []
         self._pending_error: BaseException | None = None
+        self._defer_last_error = bool(defer_last_error)
+        self._transport_sig = _transport_capacity_signature(transport)
+        self._meta_verified_call = -1
+        self._meta_tensor_cache: dict[tuple[tuple[int, ...], torch.device], torch.Tensor] = {}
+        self._peer_wrapper_verified = False
 
     def set_pending_error(self, error: BaseException) -> None:
         """Attach a local stage error to be exchanged at the next transfer handshake."""
         if not isinstance(error, BaseException):
             raise TypeError("pending error must be a BaseException instance")
         self._pending_error = error
+
+    @property
+    def pending_error(self) -> BaseException | None:
+        return self._pending_error
 
     @property
     def world_size(self) -> int:
@@ -899,8 +913,96 @@ class ChunkedEPTransport:
     def transport(self) -> EPTransport:
         return self._transport
 
+    def _overlap_meta_for_current_call(self) -> tuple[int, ...]:
+        idx = self._call_index
+        plan = (
+            self._overlap_plans[idx]
+            if 0 <= idx < len(self._overlap_plans)
+            and isinstance(self._overlap_plans[idx], EPOverlapPlan)
+            else None
+        )
+        if plan is not None:
+            direction_code = _DIRECTION_CODES.get(plan.direction, 0)
+            topology_sig = plan.node_topology.signature_hash()
+        else:
+            direction_code = (
+                _DIRECTION_CODES.get(self._directions[idx], 0)
+                if 0 <= idx < len(self._directions)
+                else 0
+            )
+            topology_sig = 0
+        if self._init_error is not None:
+            err_code = _ERR_OVERLAP_LOCAL
+        elif self._pending_error is not None:
+            err_code = _ERR_OVERLAP_WORK
+        else:
+            err_code = 0
+        return (
+            err_code,
+            plan.chunk_rows if plan is not None else 0,
+            plan.num_chunks if plan is not None else 0,
+            direction_code,
+            plan.max_inflight if plan is not None else self._max_inflight,
+            self._transport_sig,
+            topology_sig,
+        )
+
+    def _local_meta_error_detail(self) -> str:
+        error = self._init_error if self._init_error is not None else self._pending_error
+        if error is None:
+            return ""
+        return f" (local detail: {type(error).__name__}: {error})"
+
     def all_gather_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
-        return self._transport.all_gather_int64(local_vec)
+        """Exchange EP handshakes while fusing overlap metadata into reserved tail slots."""
+        if (
+            not isinstance(local_vec, torch.Tensor)
+            or local_vec.ndim != 1
+            or local_vec.dtype != torch.int64
+            or local_vec.numel() < _OVERLAP_META_START + _OVERLAP_META_WIDTH
+        ):
+            return self._transport.all_gather_int64(local_vec)
+        meta = self._overlap_meta_for_current_call()
+        meta_key = (meta, local_vec.device)
+        meta_tensor = self._meta_tensor_cache.get(meta_key)
+        if meta_tensor is None:
+            meta_tensor = torch.tensor(meta, dtype=torch.int64, device=local_vec.device)
+            self._meta_tensor_cache[meta_key] = meta_tensor
+        injected = local_vec.clone()
+        injected[_OVERLAP_META_START : _OVERLAP_META_START + _OVERLAP_META_WIDTH].copy_(meta_tensor)
+        fast_handshake = getattr(self._transport, "all_gather_handshake_int64", None)
+        if self._peer_wrapper_verified and callable(fast_handshake):
+            gathered_cpu = fast_handshake(injected).to("cpu")
+        else:
+            gathered_cpu = self._transport.all_gather_int64(injected).to("cpu")
+        ws = self.world_size
+        if (
+            gathered_cpu.ndim != 2
+            or gathered_cpu.size(0) != ws
+            or gathered_cpu.size(1) < _OVERLAP_META_START + _OVERLAP_META_WIDTH
+        ):
+            raise EPPlanError("overlapped EP handshake returned malformed vector")
+        rows = [
+            tuple(
+                int(gathered_cpu[r, c].item())
+                for c in range(_OVERLAP_META_START, _OVERLAP_META_START + _OVERLAP_META_WIDTH)
+            )
+            for r in range(ws)
+        ]
+        detail = self._local_meta_error_detail()
+        if len(set(rows)) != 1:
+            raise EPPlanError(
+                "overlapped EP transfer validation failed across ranks: overlap metadata "
+                f"mismatch (rows={rows}){detail}"
+            )
+        if rows[0][0] != 0:
+            raise EPPlanError(
+                "overlapped EP transfer validation failed across ranks: overlap error "
+                f"code={rows[0][0]}{detail}"
+            )
+        self._peer_wrapper_verified = True
+        self._meta_verified_call = self._call_index
+        return gathered_cpu
 
     def _next_plan(self) -> tuple[int, EPOverlapPlan | None]:
         idx = self._call_index
@@ -920,6 +1022,9 @@ class ChunkedEPTransport:
         send_counts: Sequence[int],
         recv_counts: Sequence[int],
     ) -> torch.Tensor:
+        expected_call_idx = self._call_index
+        meta_verified = self._meta_verified_call == expected_call_idx
+        self._meta_verified_call = -1
         call_idx, overlap_plan = self._next_plan()
         base_plan = self._plan if isinstance(self._plan, EPDispatchPlan) else None
         plan_device = (
@@ -938,7 +1043,7 @@ class ChunkedEPTransport:
         direction_code = 0
         if call_idx < len(self._directions):
             direction_code = _DIRECTION_CODES.get(self._directions[call_idx], 0)
-        transport_sig = _transport_capacity_signature(self._transport)
+        transport_sig = self._transport_sig
         topology_sig = 0
         try:
             if self._init_error is not None:
@@ -1019,18 +1124,23 @@ class ChunkedEPTransport:
             if overlap_plan is not None
             else (base_plan.plan_fingerprint() if base_plan is not None else -1)
         )
-        pre_meta = (err_code, 100 + call_idx, plan_fp, *meta_values)
-        _overlap_handshake(self._transport, pre_meta, err_detail, device=send_device)
-        if err_code != 0:
+        if not meta_verified:
+            pre_meta = (err_code, 100 + call_idx, plan_fp, *meta_values)
+            _overlap_handshake(self._transport, pre_meta, err_detail, device=send_device)
+            if err_code != 0:
+                raise EPPlanError(err_detail)
+        elif err_code != 0:
+            # Metadata was already exchanged and validated through an EP handshake;
+            # reaching here with a late local error means caller-side misuse.
             raise EPPlanError(err_detail)
         assert overlap_plan is not None
 
-        post_err = 0
-        post_detail = ""
+        runner_error: BaseException | None = None
+        work_error: BaseException | None = None
         stats: EPOverlapRunStats | None = None
         recv_full: torch.Tensor | None = None
         try:
-            recv_full, stats = _run_chunked_all_to_all(
+            recv_full, stats, work_error = _run_chunked_all_to_all(
                 overlap_plan,
                 self._transport,
                 send_buf,
@@ -1039,26 +1149,46 @@ class ChunkedEPTransport:
                 work_per_chunk=self._work_per_chunk,
                 allow_trusted=isinstance(self._plan, EPDispatchPlan),
             )
-        except _WorkCallbackError as exc:
-            post_err = _ERR_OVERLAP_WORK
-            post_detail = str(exc)
         except BaseException as exc:  # noqa: BLE001 - exchanged atomically below
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
-            post_err = _ERR_OVERLAP_LOCAL
-            post_detail = f"{type(exc).__name__}: {exc}"
-
-        post_meta = (
-            post_err,
-            200 + call_idx,
-            plan_fp,
-            *meta_values,
+            runner_error = exc
+        if work_error is not None:
+            self.set_pending_error(work_error)
+        is_last_call = call_idx >= max(0, len(self._overlap_plans) - 1)
+        need_post = (
+            (not meta_verified)
+            or (not self._defer_last_error and is_last_call)
+            or runner_error is not None
         )
-        _overlap_handshake(self._transport, post_meta, post_detail, device=send_device)
-        if post_err != 0:
-            raise EPPlanError(post_detail)
+        if need_post:
+            post_err = 0
+            post_detail = ""
+            if runner_error is not None:
+                post_err = _ERR_OVERLAP_LOCAL
+                post_detail = f"{type(runner_error).__name__}: {runner_error}"
+            elif work_error is not None:
+                post_err = _ERR_OVERLAP_WORK
+                post_detail = f"{type(work_error).__name__}: {work_error}"
+            post_meta = (
+                post_err,
+                200 + call_idx,
+                plan_fp,
+                *meta_values,
+            )
+            _overlap_handshake(
+                self._transport,
+                post_meta,
+                post_detail,
+                device=send_device,
+                allow_fast=bool(meta_verified and self._peer_wrapper_verified),
+            )
+            if post_err != 0:
+                raise EPPlanError(post_detail)
         if stats is not None:
             self._stats.append(stats)
+        if runner_error is not None:
+            raise runner_error
         assert recv_full is not None
         return recv_full
 
@@ -1085,6 +1215,62 @@ def _build_plans_for(
             for direction in directions
         )
         return plans, None
+    except BaseException as exc:  # noqa: BLE001 - exchanged atomically at transfer
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return None, exc
+
+
+def _resolve_overlap_plans(
+    plan: EPDispatchPlan,
+    directions: tuple[str, ...],
+    provided: tuple[EPOverlapPlan | None, ...] | None,
+    *,
+    num_chunks: int | None,
+    chunk_rows: int | None,
+    node_topology: NodeTopology | None,
+    max_inflight: int,
+) -> tuple[tuple[EPOverlapPlan, ...] | None, BaseException | None]:
+    if provided is None:
+        return _build_plans_for(
+            plan,
+            directions,
+            num_chunks=num_chunks,
+            chunk_rows=chunk_rows,
+            node_topology=node_topology,
+            max_inflight=max_inflight,
+        )
+    try:
+        if len(provided) != len(directions):
+            raise EPPlanError("supplied overlap plans must match the requested direction list")
+        row_bytes = int(plan.hidden_dim) * int(torch.empty((), dtype=plan.dtype).element_size())
+        resolved: list[EPOverlapPlan] = []
+        for candidate, direction in zip(provided, directions):
+            if not isinstance(candidate, EPOverlapPlan):
+                raise EPPlanError("supplied overlap plan must be an EPOverlapPlan")
+            if candidate.direction != direction:
+                raise EPPlanError(
+                    f"supplied overlap plan direction {candidate.direction!r} != {direction!r}"
+                )
+            if candidate.plan_fingerprint != plan.plan_fingerprint():
+                raise EPPlanError("supplied overlap plan fingerprint disagrees with EP plan")
+            if (
+                candidate.world_size != plan.topology.ep_world_size
+                or candidate.rank != plan.topology.ep_rank
+            ):
+                raise EPPlanError("supplied overlap plan world_size/rank disagrees with EP plan")
+            if candidate.max_inflight != max_inflight:
+                raise EPPlanError("supplied overlap plan max_inflight disagrees with argument")
+            if candidate.hidden_dim != plan.hidden_dim or candidate.row_bytes != row_bytes:
+                raise EPPlanError(
+                    "supplied overlap plan hidden_dim/row_bytes disagrees with EP plan"
+                )
+            if node_topology is not None and candidate.node_topology != node_topology:
+                raise EPPlanError("supplied overlap plan node_topology disagrees with argument")
+            if chunk_rows is not None and candidate.chunk_rows != chunk_rows:
+                raise EPPlanError("supplied overlap plan chunk_rows disagrees with argument")
+            resolved.append(candidate)
+        return tuple(resolved), None
     except BaseException as exc:  # noqa: BLE001 - exchanged atomically at transfer
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
@@ -1214,6 +1400,8 @@ def ep_moe_forward_overlapped(
     max_inflight: int = 2,
     shared_branch_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     work_per_chunk: WorkPerChunkFn | None = None,
+    dispatch_overlap_plan: EPOverlapPlan | None = None,
+    return_overlap_plan: EPOverlapPlan | None = None,
 ) -> EPOverlapForwardResult:
     """Forward MoE layer with chunked async dispatch/return and overlapped work.
 
@@ -1223,9 +1411,15 @@ def ep_moe_forward_overlapped(
     ``return_and_combine`` path, so it is bitwise identical to the synchronous baseline.
     """
     resolved_transport = _resolve_transport_for_handshake(plan, transport)
-    dispatch_plans, init_error = _build_plans_for(
+    provided_plans = (
+        (dispatch_overlap_plan, return_overlap_plan)
+        if dispatch_overlap_plan is not None or return_overlap_plan is not None
+        else None
+    )
+    dispatch_plans, init_error = _resolve_overlap_plans(
         plan,
         ("dispatch", "return"),
+        provided_plans,
         num_chunks=num_chunks,
         chunk_rows=chunk_rows,
         node_topology=node_topology,
@@ -1273,6 +1467,7 @@ def ep_moe_forward_overlapped(
             directions=("dispatch",),
             work_per_chunk=_dispatch_work,
             max_inflight=max_inflight,
+            defer_last_error=True,
         )
         return_wrapper = ChunkedEPTransport(
             plan,
@@ -1286,13 +1481,20 @@ def ep_moe_forward_overlapped(
     dispatch_result = dispatch(
         plan, hidden_states, dispatch_wrapper, dispatch_adapter=dispatch_adapter
     )
-    try:
-        expert_outputs = apply_local_experts(dispatch_result, expert_fn)
-    except BaseException as exc:  # noqa: BLE001 - fail closed via return handshake
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            raise
-        return_wrapper.set_pending_error(exc)
+    dispatch_error = dispatch_wrapper.pending_error
+    if dispatch_error is not None and return_wrapper.pending_error is None:
+        return_wrapper.set_pending_error(dispatch_error)
+    if dispatch_error is not None:
         expert_outputs = torch.zeros_like(dispatch_result.expert_inputs)
+    else:
+        try:
+            expert_outputs = apply_local_experts(dispatch_result, expert_fn)
+        except BaseException as exc:  # noqa: BLE001 - fail closed via return handshake
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if return_wrapper.pending_error is None:
+                return_wrapper.set_pending_error(exc)
+            expert_outputs = torch.zeros_like(dispatch_result.expert_inputs)
     output = return_and_combine(
         plan,
         expert_outputs,
@@ -1340,6 +1542,8 @@ def ep_moe_backward_overlapped(
     node_topology: NodeTopology | None = None,
     max_inflight: int = 2,
     work_per_chunk: WorkPerChunkFn | None = None,
+    dispatch_overlap_plan: EPOverlapPlan | None = None,
+    return_overlap_plan: EPOverlapPlan | None = None,
 ) -> EPOverlapBackwardResult:
     """Task 26 ``ep_moe_backward`` with chunked async grad-dispatch/return pipelines.
 
@@ -1348,9 +1552,15 @@ def ep_moe_backward_overlapped(
     overlapped with ``work_per_chunk``.
     """
     resolved_transport = _resolve_transport_for_handshake(plan, transport)
-    overlap_plans, init_error = _build_plans_for(
+    provided_plans = (
+        (dispatch_overlap_plan, return_overlap_plan)
+        if dispatch_overlap_plan is not None or return_overlap_plan is not None
+        else None
+    )
+    overlap_plans, init_error = _resolve_overlap_plans(
         plan,
         ("dispatch", "return"),
+        provided_plans,
         num_chunks=num_chunks,
         chunk_rows=chunk_rows,
         node_topology=node_topology,
