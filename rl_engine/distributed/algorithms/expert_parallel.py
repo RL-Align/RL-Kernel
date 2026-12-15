@@ -62,6 +62,7 @@ _ERR_INVALID_DIM = 6
 _ERR_INVALID_COMBINE_ORDER = 7
 _ERR_PLAN_DRIFT = 8
 _ERR_PLAN_INVARIANT = 9
+_ERR_EXPERT_OWNER = 10
 
 _ERROR_CODE_NAMES: dict[int, str] = {
     _ERR_TOPOLOGY_RANK: "topology_rank_or_world_size_mismatch",
@@ -73,11 +74,13 @@ _ERROR_CODE_NAMES: dict[int, str] = {
     _ERR_INVALID_COMBINE_ORDER: "unsupported_combine_order",
     _ERR_PLAN_DRIFT: "return_routing_drift_from_saved_plan",
     _ERR_PLAN_INVARIANT: "saved_plan_invariant_violation",
+    _ERR_EXPERT_OWNER: "received expert IDs not owned by this rank",
 }
 
 _META_HEADER_LEN = 10
 _STAGE_DISPATCH = 1
 _STAGE_RETURN = 2
+_STAGE_PLAN_READY = 3
 
 _MAPPING_TENSOR_FIELDS: frozenset[str] = frozenset(
     {
@@ -410,7 +413,13 @@ class TorchDistributedEPTransport:
             if self._backend == "gloo":
                 self._device = torch.device("cpu")
             elif self._backend == "hccl":
-                self._device = torch.device("npu", torch.npu.current_device())
+                npu = getattr(torch, "npu", None)
+                if npu is None:
+                    raise EPPlanError(
+                        "HCCL default device requires torch.npu. Import torch_npu before "
+                        "constructing TorchDistributedEPTransport."
+                    )
+                self._device = torch.device("npu", npu.current_device())
             elif self._backend == "nccl":
                 self._device = torch.device("cuda", torch.cuda.current_device())
             else:
@@ -974,9 +983,7 @@ class EPForwardMappings:
         max_flat = self.num_tokens * self.top_k
         if self.num_valid_slots > 0:
             if int(vflat.min().item()) < 0 or int(vflat.max().item()) >= max_flat:
-                raise EPPlanError(
-                    f"valid_flat_indices out of bounds [0, {max_flat})"
-                )
+                raise EPPlanError(f"valid_flat_indices out of bounds [0, {max_flat})")
             # Strict ascending order guarantees both uniqueness and canonical (token, slot) order.
             if self.num_valid_slots > 1 and not bool((vflat[1:] > vflat[:-1]).all().item()):
                 raise EPPlanError(
@@ -1152,7 +1159,7 @@ class EPDispatchResult:
     saved_route: EPForwardMappings
 
 
-def _atomic_pre_transport_handshake(
+def _atomic_plan_handshake(
     transport: EPTransport,
     *,
     stage: str,
@@ -1162,7 +1169,7 @@ def _atomic_pre_transport_handshake(
     plan_fp: int,
     device: torch.device,
 ) -> None:
-    """Exchange ``(local_err_code, stage_code, plan_fp)`` across all ranks before transport.
+    """Exchange ``(local_err_code, stage_code, plan_fp)`` at a plan or payload boundary.
 
     Guarantees that any unilateral local validation failure, stage mismatch
     (dispatch vs return), or cross-rank plan mismatch aborts all ranks simultaneously
@@ -1188,15 +1195,11 @@ def _atomic_pre_transport_handshake(
 
     stages = [int(gathered[r, 1].item()) for r in range(ws)]
     if len(set(stages)) != 1:
-        raise EPPlanError(
-            f"Cross-rank EP collective stage mismatch: per-rank stage_codes={stages}"
-        )
+        raise EPPlanError(f"Cross-rank EP collective stage mismatch: per-rank stage_codes={stages}")
 
     fps = [int(gathered[r, 2].item()) for r in range(ws)]
     if len(set(fps)) != 1:
-        raise EPPlanError(
-            f"Cross-rank EP {stage} plan fingerprint mismatch: per-rank values={fps}"
-        )
+        raise EPPlanError(f"Cross-rank EP {stage} plan fingerprint mismatch: per-rank values={fps}")
 
 
 def _validate_local_plan_inputs(
@@ -1351,7 +1354,8 @@ def build_ep_dispatch_plan(
     All ranks participate in a single fixed-size ``int64`` metadata exchange before any
     data movement, ensuring topology, ``num_experts``, ``top_k``, ``hidden_dim``, ``dtype``,
     ``combine_order``, or unilateral invalid expert IDs fail closed on all ranks without
-    hanging.
+    hanging. After exchanging expert IDs, ranks confirm ownership and plan invariants
+    together before any rank can return a plan.
     """
     if transport is None:
         if isinstance(topology, EPTopology) and topology.ep_world_size == 1:
@@ -1475,9 +1479,7 @@ def build_ep_dispatch_plan(
     for col, fname in field_names:
         vals = [int(gathered_meta[r, col].item()) for r in range(ws)]
         if len(set(vals)) != 1:
-            raise EPPlanError(
-                f"Cross-rank EP contract mismatch on {fname}: per-rank values={vals}"
-            )
+            raise EPPlanError(f"Cross-rank EP contract mismatch on {fname}: per-rank values={vals}")
     reported_ranks = [int(gathered_meta[r, 2].item()) for r in range(ws)]
     if reported_ranks != list(range(ws)):
         raise EPPlanError(
@@ -1500,68 +1502,94 @@ def build_ep_dispatch_plan(
         recv_rank_counts,
     ).to(dtype=torch.int64, device=device)
 
-    local_ids = topology.local_expert_ids(rank)
-    num_local_experts = len(local_ids)
-    global_to_local_lut = torch.full(
-        (topology.num_experts,), -1, dtype=torch.int64, device=device
-    )
-    for local_idx, global_eid in enumerate(local_ids):
-        global_to_local_lut[global_eid] = local_idx
+    # A rank must not start dispatch while another rejects its received IDs or mappings.
+    plan = None
+    try:
+        if recv_expert_ids.shape != (total_recv_slots,):
+            raise EPPlanError(f"Expected {total_recv_slots} received expert IDs in a 1D tensor")
+        local_ids = topology.local_expert_ids(rank)
+        num_local_experts = len(local_ids)
+        global_to_local_lut = torch.full(
+            (topology.num_experts,), -1, dtype=torch.int64, device=device
+        )
+        for local_idx, global_eid in enumerate(local_ids):
+            global_to_local_lut[global_eid] = local_idx
 
-    if total_recv_slots > 0:
-        recv_local_expert_ids = global_to_local_lut.index_select(0, recv_expert_ids)
-        if (recv_local_expert_ids < 0).any().item():
-            raise EPPlanError(f"Rank {rank} received expert IDs not owned by this rank")
-        # Group received slots stably by local_expert_idx (preserves source-rank &
-        # canonical token order within each local expert).
-        recv_expert_perm = torch.argsort(recv_local_expert_ids, stable=True).to(torch.int64)
-        inv_recv_expert_perm = _invert_permutation(recv_expert_perm)
-        local_counts_t = torch.bincount(recv_local_expert_ids, minlength=num_local_experts)
-        local_expert_counts = tuple(int(local_counts_t[e].item()) for e in range(num_local_experts))
-    else:
-        empty_i64 = torch.empty((0,), dtype=torch.int64, device=device)
-        recv_local_expert_ids = empty_i64
-        recv_expert_perm = empty_i64
-        inv_recv_expert_perm = empty_i64
-        local_expert_counts = tuple(0 for _ in range(num_local_experts))
+        if total_recv_slots > 0:
+            if ((recv_expert_ids < 0) | (recv_expert_ids >= topology.num_experts)).any().item():
+                err_code = _ERR_INVALID_EXPERT_ID
+                raise EPPlanError("Received expert IDs out of range")
+            recv_local_expert_ids = global_to_local_lut.index_select(0, recv_expert_ids)
+            if (recv_local_expert_ids < 0).any().item():
+                err_code = _ERR_EXPERT_OWNER
+                raise EPPlanError(f"Rank {rank} received expert IDs not owned by this rank")
+            # Group received slots stably by local_expert_idx (preserves source-rank &
+            # canonical token order within each local expert).
+            recv_expert_perm = torch.argsort(recv_local_expert_ids, stable=True).to(torch.int64)
+            inv_recv_expert_perm = _invert_permutation(recv_expert_perm)
+            local_counts_t = torch.bincount(recv_local_expert_ids, minlength=num_local_experts)
+            local_expert_counts = tuple(
+                int(local_counts_t[e].item()) for e in range(num_local_experts)
+            )
+        else:
+            empty_i64 = torch.empty((0,), dtype=torch.int64, device=device)
+            recv_local_expert_ids = empty_i64
+            recv_expert_perm = empty_i64
+            inv_recv_expert_perm = empty_i64
+            local_expert_counts = tuple(0 for _ in range(num_local_experts))
 
-    mappings = EPForwardMappings(
-        topology=topology,
-        num_tokens=num_tokens,
-        top_k=top_k,
-        num_valid_slots=num_valid_slots,
-        valid_flat_indices=valid_flat_indices,
-        valid_token_indices=valid_token_indices,
-        valid_slot_indices=valid_slot_indices,
-        valid_expert_ids=valid_expert_ids,
-        send_perm=send_perm,
-        inv_send_perm=inv_send_perm,
-        send_token_indices=send_token_indices,
-        send_expert_ids=send_expert_ids,
-        send_rank_counts=send_rank_counts,
-        send_rank_offsets=_prefix_sums(send_rank_counts),
-        recv_rank_counts=recv_rank_counts,
-        recv_rank_offsets=_prefix_sums(recv_rank_counts),
-        total_recv_slots=total_recv_slots,
-        recv_expert_ids=recv_expert_ids,
-        recv_local_expert_ids=recv_local_expert_ids,
-        recv_expert_perm=recv_expert_perm,
-        inv_recv_expert_perm=inv_recv_expert_perm,
-        local_expert_counts=local_expert_counts,
-        local_expert_offsets=_prefix_sums(local_expert_counts),
-    )
+        mappings = EPForwardMappings(
+            topology=topology,
+            num_tokens=num_tokens,
+            top_k=top_k,
+            num_valid_slots=num_valid_slots,
+            valid_flat_indices=valid_flat_indices,
+            valid_token_indices=valid_token_indices,
+            valid_slot_indices=valid_slot_indices,
+            valid_expert_ids=valid_expert_ids,
+            send_perm=send_perm,
+            inv_send_perm=inv_send_perm,
+            send_token_indices=send_token_indices,
+            send_expert_ids=send_expert_ids,
+            send_rank_counts=send_rank_counts,
+            send_rank_offsets=_prefix_sums(send_rank_counts),
+            recv_rank_counts=recv_rank_counts,
+            recv_rank_offsets=_prefix_sums(recv_rank_counts),
+            total_recv_slots=total_recv_slots,
+            recv_expert_ids=recv_expert_ids,
+            recv_local_expert_ids=recv_local_expert_ids,
+            recv_expert_perm=recv_expert_perm,
+            inv_recv_expert_perm=inv_recv_expert_perm,
+            local_expert_counts=local_expert_counts,
+            local_expert_offsets=_prefix_sums(local_expert_counts),
+        )
 
-    plan = EPDispatchPlan(
-        mappings=mappings,
-        hidden_dim=hidden_dim,
-        dtype=dtype,
-        combine_order=combine_order,
-        acc_dtype=torch.float32,
-        transport_backend_id=resolved_transport.backend_id,
-        global_send_matrix=global_send_matrix,
-        per_rank_route_digests=per_rank_route_digests,
+        plan = EPDispatchPlan(
+            mappings=mappings,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            combine_order=combine_order,
+            acc_dtype=torch.float32,
+            transport_backend_id=resolved_transport.backend_id,
+            global_send_matrix=global_send_matrix,
+            per_rank_route_digests=per_rank_route_digests,
+        )
+        plan.verify_invariants()
+    except EPPlanError as exc:
+        if err_code == _ERR_NONE:
+            err_code = _ERR_PLAN_INVARIANT
+        err_detail = str(exc)
+
+    _atomic_plan_handshake(
+        resolved_transport,
+        stage="plan finalization",
+        stage_code=_STAGE_PLAN_READY,
+        local_err_code=err_code,
+        local_err_detail=err_detail,
+        plan_fp=plan.plan_fingerprint() if plan is not None else -1,
+        device=device,
     )
-    plan.verify_invariants()
+    assert plan is not None
     return plan
 
 
@@ -1621,16 +1649,14 @@ def dispatch(
             )
         elif hidden_states.dtype != plan.dtype:
             err_code = _ERR_UNSUPPORTED_DTYPE
-            err_detail = (
-                f"hidden_states dtype ({hidden_states.dtype}) != plan.dtype ({plan.dtype})"
-            )
+            err_detail = f"hidden_states dtype ({hidden_states.dtype}) != plan.dtype ({plan.dtype})"
         elif hidden_states.device != plan_device:
             err_code = _ERR_DEVICE_MISMATCH
             err_detail = (
                 f"hidden_states device ({hidden_states.device}) != plan device ({plan_device})"
             )
 
-    _atomic_pre_transport_handshake(
+    _atomic_plan_handshake(
         resolved_transport,
         stage="dispatch",
         stage_code=_STAGE_DISPATCH,
@@ -1660,9 +1686,7 @@ def dispatch(
     if mappings.total_recv_slots > 0:
         expert_inputs = recv_buf.index_select(0, recv_expert_perm).contiguous()
         grouped_expert_ids = mappings._raw("recv_expert_ids").index_select(0, recv_expert_perm)
-        grouped_local_ids = mappings._raw("recv_local_expert_ids").index_select(
-            0, recv_expert_perm
-        )
+        grouped_local_ids = mappings._raw("recv_local_expert_ids").index_select(0, recv_expert_perm)
     else:
         expert_inputs = torch.empty(
             (0, plan.hidden_dim),
@@ -1814,7 +1838,7 @@ def return_and_combine(
                 err_code = _ERR_PLAN_DRIFT
                 err_detail = "topk_ids on valid slots disagree with saved forward plan expert IDs"
 
-    _atomic_pre_transport_handshake(
+    _atomic_plan_handshake(
         resolved_transport,
         stage="return_and_combine",
         stage_code=_STAGE_RETURN,

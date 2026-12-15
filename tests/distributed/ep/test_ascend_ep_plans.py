@@ -36,6 +36,7 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     reference_single_device_moe_forward,
     return_and_combine,
 )
+from scripts import verify_ascend_ep_plans as verifier
 
 _EXTERNAL_WORLD_SIZE = int(os.environ.get("WORLD_SIZE", "1"))
 _FLOAT_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
@@ -84,6 +85,55 @@ def _make_expert_fn(num_experts: int, hidden_dim: int, seed: int = 20261215):
 # ---------------------------------------------------------------------------
 # 1. Topology & Expert Ownership Validation (Unit)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_hccl_default_device_requires_registered_npu(monkeypatch) -> None:
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    monkeypatch.delattr(torch, "npu", raising=False)
+    with pytest.raises(EPPlanError, match="torch_npu"):
+        TorchDistributedEPTransport()
+
+
+@pytest.mark.unit
+def test_slot_audit_detects_zero_identity_copied_into_masked_slot(monkeypatch) -> None:
+    # Only (source=0, token=0, slot=0, expert=0, owner=0) is valid.
+    ids = torch.tensor([[0, -1]])
+    example = (torch.zeros(1, 5), ids, torch.ones(1, 2), ids >= 0)
+
+    def gather_local(dst, src):
+        dst[0] = src
+
+    monkeypatch.setattr(verifier, "_build_scenario", lambda *args, **kwargs: [example])
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "all_gather_object", gather_local)
+
+    def audit() -> None:
+        verifier._audit_owner_and_slot_identity(
+            scenario="balanced",
+            rank=0,
+            world_size=1,
+            num_experts=2,
+            top_k=2,
+            device=torch.device("cpu"),
+            topology=EPTopology.contiguous(2, 1, 0),
+            transport=SingleRankEPTransport(),
+        )
+
+    audit()
+    unpack = DefaultTokenDispatchAdapter.unpack_from_return
+
+    def corrupt_return(self, *args, **kwargs):
+        slots = unpack(self, *args, **kwargs)
+        slots[0, 1] = slots[0, 0]
+        return slots
+
+    monkeypatch.setattr(DefaultTokenDispatchAdapter, "unpack_from_return", corrupt_return)
+    with pytest.raises(AssertionError, match="slot_identity"):
+        audit()
 
 
 @pytest.mark.unit
@@ -222,9 +272,7 @@ def test_return_path_restores_saved_mask_and_rejects_drift() -> None:
 
     # Explicitly passing a drifted valid_mask must fail closed.
     with pytest.raises(EPPlanError):
-        return_and_combine(
-            plan, disp.expert_inputs, bad_ids, weights, torch.tensor([[True, True]])
-        )
+        return_and_combine(plan, disp.expert_inputs, bad_ids, weights, torch.tensor([[True, True]]))
 
     # Drifting topk_ids on valid slots (e.g. changing combine order on [2^24, 1, -2^24])
     # must fail closed instead of silently re-ordering reduction.
@@ -715,9 +763,9 @@ def test_cross_rank_atomic_fail_closed_simulated(mismatch_kind: str) -> None:
     with ThreadPoolExecutor(max_workers=world_size) as pool:
         errors = list(pool.map(_run_rank, range(world_size)))
 
-    assert all(isinstance(err, EPPlanError) for err in errors), (
-        f"Expected EPPlanError on all ranks, got {errors}"
-    )
+    assert all(
+        isinstance(err, EPPlanError) for err in errors
+    ), f"Expected EPPlanError on all ranks, got {errors}"
 
 
 # ---------------------------------------------------------------------------
@@ -833,9 +881,7 @@ def _gloo_unilateral_fail_and_retry_worker(rank: int, port: int) -> None:
         topo = EPTopology.contiguous(4, 2, rank)
         ids = torch.tensor([[0, 3], [2, 1]], dtype=torch.int64)
         w = torch.tensor([[0.6, 0.4], [0.3, 0.7]], dtype=torch.float32)
-        h = torch.tensor(
-            [[1.0 + rank, 2.0 + rank], [3.0 + rank, 4.0 + rank]], dtype=torch.float32
-        )
+        h = torch.tensor([[1.0 + rank, 2.0 + rank], [3.0 + rank, 4.0 + rank]], dtype=torch.float32)
         expert_fn = _make_expert_fn(4, 2, seed=88)
 
         def _assert_clean_retry() -> None:
@@ -933,7 +979,7 @@ def _gloo_unilateral_fail_and_retry_worker(rank: int, port: int) -> None:
 
 
 class _FaultInjectingGlooTransport(TorchDistributedEPTransport):
-    """Test-only transport wrapper injecting controlled wire faults on rank 0."""
+    """Test-only transport wrapper injecting controlled wire faults."""
 
     def __init__(self, fault: str) -> None:
         super().__init__(device="cpu")
@@ -948,6 +994,14 @@ class _FaultInjectingGlooTransport(TorchDistributedEPTransport):
         ):
             send_buf = send_buf.flip(0)
         out = super().all_to_all_v(send_buf, send_counts, recv_counts)
+        if self.a2a_step == 1:
+            if self.rank == 1 and self.fault == "wrong_owner":
+                out[0] = 0
+            elif self.rank == 1 and self.fault == "out_of_range":
+                out[0] = -1
+            elif self.rank == 0 and self.fault == "invariant":
+                # Break only the sender's saved mapping after the IDs are already on the wire.
+                send_buf[0] = 1
         if self.rank == 0 and self.a2a_step == 3:
             if self.fault == "return_rev":
                 out = out.flip(0)
@@ -955,6 +1009,52 @@ class _FaultInjectingGlooTransport(TorchDistributedEPTransport):
                 out = out.clone()
                 out[1] = out[0]
         return out
+
+
+def _gloo_post_exchange_worker(rank: int, port: int, fault: str, expected: str) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=3),
+    )
+    try:
+        tr = _FaultInjectingGlooTransport(fault)
+        topo = EPTopology.contiguous(2, 2, rank)
+        ids = torch.tensor([[0, 1]])
+        x = torch.tensor([[10.0 + rank]])
+
+        def build() -> EPDispatchPlan:
+            return build_ep_dispatch_plan(topo, ids, hidden_dim=1, dtype=x.dtype, transport=tr)
+
+        start = time.monotonic()
+        with pytest.raises(EPPlanError, match=expected):
+            build()
+        assert time.monotonic() - start < 2.0
+        assert tr.a2a_step == 1
+
+        # The fault was injected only once. Reuse both the process group and the transport.
+        plan = build()
+        y = apply_local_experts(dispatch(plan, x, tr), lambda eid, rows: rows + eid)
+        out = return_and_combine(plan, y, ids, torch.tensor([[1.0, 2.0]]), transport=tr)
+        _assert_bitwise_equal(out, 3 * x + 2)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+@pytest.mark.skipif(_EXTERNAL_WORLD_SIZE != 1, reason="this test spawns its own processes")
+@pytest.mark.parametrize(
+    "fault,expected",
+    [
+        ("wrong_owner", "rank 1: .*not owned"),
+        ("out_of_range", "rank 1: invalid_expert_id_out_of_range"),
+        ("invariant", "rank 0: saved_plan_invariant_violation"),
+    ],
+)
+def test_gloo_post_exchange_rejection_and_retry(fault: str, expected: str) -> None:
+    mp.spawn(_gloo_post_exchange_worker, args=(_find_free_port(), fault, expected), nprocs=2)
 
 
 class _SlotCaptureCombine(DefaultFixedSlotCombineAdapter):

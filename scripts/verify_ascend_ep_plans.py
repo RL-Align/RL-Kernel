@@ -34,6 +34,7 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     DefaultFixedSlotCombineAdapter,
     DefaultTokenDispatchAdapter,
     EPTopology,
+    EPTransport,
     SimulatedEPFabric,
     TorchDistributedEPTransport,
     apply_local_experts,
@@ -279,7 +280,7 @@ def _audit_owner_and_slot_identity(
     top_k: int,
     device: torch.device,
     topology: EPTopology,
-    transport: TorchDistributedEPTransport,
+    transport: EPTransport,
 ) -> None:
     """Independently verify executing owner rank & exact-once per-slot identity.
 
@@ -337,7 +338,8 @@ def _audit_owner_and_slot_identity(
             tok_i = int(x_cpu[row_idx, 1].item())
             slot_i = int(x_cpu[row_idx, 2].item())
             observed_local.append((src_r, tok_i, slot_i, global_eid, actual_rank))
-        return out
+        # Reserve the all-zero row for masked slots, including when every ID is zero.
+        return out + 1
 
     exp_out = apply_local_experts(disp, _identity_expert)
     observer = _SlotIdentityObserver()
@@ -359,11 +361,11 @@ def _audit_owner_and_slot_identity(
             if bool(m_cpu[t, k].item()):
                 eid = int(ids_cpu[t, k].item())
                 owner = _independent_contiguous_owner(eid, num_experts, world_size)
-                expected_slots[t, k, 0] = float(rank)
-                expected_slots[t, k, 1] = float(t)
-                expected_slots[t, k, 2] = float(k)
-                expected_slots[t, k, 3] = float(eid)
-                expected_slots[t, k, 4] = float(owner)
+                expected_slots[t, k, 0] = float(rank + 1)
+                expected_slots[t, k, 1] = float(t + 1)
+                expected_slots[t, k, 2] = float(k + 1)
+                expected_slots[t, k, 3] = float(eid + 1)
+                expected_slots[t, k, 4] = float(owner + 1)
     _assert_bitwise_equal(
         observer.captured_slots,
         expected_slots,
