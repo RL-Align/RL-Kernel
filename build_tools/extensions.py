@@ -248,6 +248,8 @@ def get_extensions():
             # CUDA IPC and the fixed-tree collective implementation are not
             # part of the ROCm extension.
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
+            cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
+            cuda_sources.append("csrc/cuda/ablation/k31_parallel_batch_ablation.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
@@ -281,6 +283,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
+            # Kimi-K3.1 MoE combine / fan-in (16 routed + shared rows, fixed slot order).
+            cuda_sources.append("csrc/cuda/moe/k31_moe_combine.cu")
             # DSv4 MoE route plan (counting sort by expert).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).

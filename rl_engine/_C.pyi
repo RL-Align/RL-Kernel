@@ -825,3 +825,19 @@ def k31_dsa_cache_gather(
     out_idx_k: torch.Tensor,
     out_idx_s: torch.Tensor,
 ) -> None: ...
+def k31_det_fixed_order_reduce(
+    partials: torch.Tensor,
+    rank_order: torch.Tensor | None = None,
+    schedule_mode: int = 0,
+) -> torch.Tensor: ...
+def k31_pack_unpack_reorder(src: torch.Tensor, row_map: torch.Tensor) -> torch.Tensor: ...
+def k31_parallel_schedule_diff(a: torch.Tensor, b: torch.Tensor) -> list[torch.Tensor]: ...
+def k31_rank_slice_provenance_hash(
+    tensor: torch.Tensor,
+    salt: int = 0,
+) -> list[torch.Tensor]: ...
+def k31_ep_token_ownership_map(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    ep_world: int,
+) -> list[torch.Tensor]: ...
