@@ -118,7 +118,7 @@ class StandIn:
 
 def request_features(si: StandIn, r: Request) -> list[torch.Tensor]:
     counts = soft_token_counts(r.grids)
-    return [si.features(k, n) for k, n in zip(r.keys, counts)]
+    return [si.features(k, n) for k, n in zip(r.keys, counts, strict=True)]
 
 
 def rollout_prefill(si: StandIn, r: Request):
@@ -169,6 +169,7 @@ def row_a0(si: StandIn, reqs: list[Request]) -> dict[str, Any]:
         r_emb, r_pos, r_mask = rollout_prefill(si, r)
         emb_ok &= bytes_equal(out[a:b], r_emb)
         pos_ok &= bool((batch.position_ids[a:b].to(torch.int64) == r_pos.cpu()).all())
+        mask_ok &= not bool(dense[a:b, :a].any() or dense[a:b, b:].any())
         sub = dense[a:b, a:b]
         causal = torch.tril(torch.ones(b - a, b - a, dtype=torch.bool))
         mask_ok &= bool((r_mask == 1).all()) and bool(torch.equal(sub, causal))
@@ -289,7 +290,7 @@ def row_a4(si: StandIn, reqs: list[Request]) -> dict[str, Any]:
     sel = [r for r in reqs if r.sizes][1]
     batch = pack_batch([sel.ids], [sel.grids])
     counts = soft_token_counts(sel.grids)
-    f32 = torch.cat([si.features_fp32(k, n) for k, n in zip(sel.keys, counts)])
+    f32 = torch.cat([si.features_fp32(k, n) for k, n in zip(sel.keys, counts, strict=True)])
     bf = f32.to(torch.bfloat16)
     text = si.embed(batch.input_ids)
     ref = merge_packed(text, batch, bf, backend="cuda")

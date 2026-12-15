@@ -149,7 +149,7 @@ def pack_batch(
     if len(samples) != len(grids):
         raise K31VisionMergeError("samples and grids must have the same length")
     seqs, off, img_off = [], 0, 0
-    for ids, g in zip(samples, grids):
+    for ids, g in zip(samples, grids, strict=True):
         e = expand_placeholders(ids, g, contract, feature_offset=off)
         seqs.append(e)
         off += e.num_features
@@ -455,7 +455,11 @@ def merge_vision_embeddings(
     ``inputs_embeds`` is cast to the feature dtype first (modeling_kimi_k3.py l.1157); the merged
     result equals ``hf_merge_input_ids_with_image_features`` bit for bit.
     """
-    feats = torch.cat(list(image_features), dim=0)
+    feats = (
+        torch.cat([f.to(inputs_embeds.device) for f in image_features], dim=0)
+        if image_features
+        else inputs_embeds.new_empty((0, inputs_embeds.shape[-1]))
+    )
     lengths = [int(f.shape[0]) for f in image_features]
     layout = hf_merge_layout(input_ids, attention_mask, lengths, labels, contract)
     B, S, H = inputs_embeds.shape

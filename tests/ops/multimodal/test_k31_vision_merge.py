@@ -216,7 +216,7 @@ def test_hf_merge_backward_matches_autograd_of_transcription(name):
     ref = run(lambda e, fs: hf_merge_input_ids_with_image_features(fs, e, ids, mask))
     ours = run(lambda e, fs: merge_vision_embeddings(e, ids, mask, fs, backend="cuda"))
     assert beq(ours[0], ref[0]) and beq(ours[1], ref[1])
-    assert all(beq(a, b) for a, b in zip(ours[2], ref[2]))
+    assert all(beq(a, b) for a, b in zip(ours[2], ref[2], strict=True))
 
 
 def test_hf_merge_embeds_cast_to_feature_dtype():
@@ -301,3 +301,17 @@ def test_zero_rows_and_empty_features():
     f = feats.clone().requires_grad_(True)
     merge_rows(t, f, m, backend="cuda").backward(g)
     assert beq(t.grad, g) and f.grad.shape == (0, H)
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_merge_host_or_empty_features(with_image):
+    ids = torch.tensor([[10, P if with_image else 11]], device="cuda")
+    emb = torch.randn(1, 2, H, device="cuda", dtype=torch.bfloat16)
+    features = [torch.randn(2, H, dtype=emb.dtype)] if with_image else []
+    out, mask, _, pos = merge_vision_embeddings(
+        emb, ids, torch.ones_like(ids), features, backend="cuda"
+    )
+    expected = torch.cat((emb[:, :1], features[0].cuda()[None]), 1) if with_image else emb
+    assert torch.equal(out, expected)
+    assert mask.all()
+    assert pos.tolist() == [list(range(expected.shape[1]))]
