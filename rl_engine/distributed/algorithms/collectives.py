@@ -179,11 +179,14 @@ class DeterministicCollective:
         device: torch.device | str | int | None = None,
         *,
         max_size_bytes: int = _DEFAULT_MAX_SIZE_BYTES,
+        max_workspace_bytes: int | None = None,
     ) -> None:
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError("torch.distributed must be initialized before collectives")
         if max_size_bytes <= 0:
             raise ValueError("max_size_bytes must be positive")
+        if max_workspace_bytes is not None and max_workspace_bytes <= 0:
+            raise ValueError("max_workspace_bytes must be positive")
 
         self.group = group if group is not None else dist.group.WORLD
         self.rank = dist.get_rank(group=self.group)
@@ -194,6 +197,11 @@ class DeterministicCollective:
                 f"{_SUPPORTED_WORLD_SIZES}, got {self.world_size}"
             )
         self.max_size_bytes = int(max_size_bytes)
+        self.max_workspace_bytes = (
+            int(max_workspace_bytes)
+            if max_workspace_bytes is not None
+            else min(self.max_size_bytes * self.world_size, _DEFAULT_MAX_SIZE_BYTES)
+        )
 
         is_cuda = torch.cuda.is_available()
         is_npu = _npu_available()
@@ -351,18 +359,23 @@ class DeterministicCollective:
         )
 
     def _create_npu_state(self) -> None:
+        self.backend_id = "ascend_hccl_gather_fixed_tree"
         self._lock = threading.Lock()
         self._handle = 0
+        self._validated_signatures: set[tuple[Any, ...]] = set()
+        self._direct_staging_views: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] = {}
+        self._npu_workspace: torch.Tensor | None = None
         self._staging = torch.empty(
             self.max_size_bytes,
             dtype=torch.uint8,
             device=self.device,
         )
 
-        # No device IPC on Ascend: only the capacity / hostname invariants are
-        # exchanged (the data itself moves through HCCL all_gather per call).
+        # No device IPC on Ascend: exchange capacity, workspace cap, and hostname
+        # invariants so all ranks agree on chunking before any HCCL gather.
         local_meta = {
             "capacity": self.max_size_bytes,
+            "max_workspace_bytes": self.max_workspace_bytes,
             "hostname": socket.gethostname(),
         }
         gathered_meta = self._exchange_meta(local_meta)
@@ -388,6 +401,10 @@ class DeterministicCollective:
         capacities = {meta["capacity"] for meta in complete_meta}
         if capacities != {self.max_size_bytes}:
             raise ValueError("all ranks must use the same max_size_bytes")
+        if any("max_workspace_bytes" in meta for meta in complete_meta):
+            ws_caps = {meta.get("max_workspace_bytes") for meta in complete_meta}
+            if ws_caps != {self.max_workspace_bytes}:
+                raise ValueError("all ranks must use the same max_workspace_bytes")
 
     # ------------------------------------------------------------------ #
     # Public collectives
@@ -447,21 +464,36 @@ class DeterministicCollective:
         """
 
         self._check_open()
-        self._validate_reduction_input(input)
-        if out is None:
-            out = torch.empty_like(input)
-        self._validate_output(out, input)
+        if self._backend == "cuda":
+            self._validate_reduction_input(input)
+            if out is None:
+                out = torch.empty_like(input)
+            self._validate_output(out, input)
+            with self._lock:
+                if validate_signature:
+                    self._validate_matching_signature("all_reduce", input)
+                self._extension.deterministic_collective_all_reduce_fused(self._handle, input, out)
+            return out
+
+        local_exc: BaseException | None = None
+        try:
+            self._validate_reduction_input(input)
+            if out is None:
+                out = torch.empty_like(input)
+            self._validate_output(out, input)
+        except Exception as exc:
+            local_exc = exc
 
         with self._lock:
             if validate_signature:
-                self._validate_matching_signature("all_reduce", input)
-            if self._backend == "cuda":
-                self._extension.deterministic_collective_all_reduce_fused(self._handle, input, out)
-            else:
-                self._extension.deterministic_collective_stage(self._handle, input)
-                self._synchronize_ranks()
-                self._run_reduction(input, out, slice_offset=0)
-                self._synchronize_ranks()
+                self._validate_matching_signature("all_reduce", input, local_exc=local_exc)
+            elif local_exc is not None:
+                raise local_exc
+            assert out is not None
+            self._extension.deterministic_collective_stage(self._handle, input)
+            self._synchronize_ranks()
+            self._run_reduction(input, out, slice_offset=0)
+            self._synchronize_ranks()
         return out
 
     def all_gather(
@@ -478,24 +510,40 @@ class DeterministicCollective:
         """
 
         self._check_open()
-        self._validate_gather_input(input)
-        output_shape = (input.size(0) * self.world_size, *input.shape[1:])
-        if out is None:
-            out = torch.empty(output_shape, dtype=input.dtype, device=input.device)
-        self._validate_sharded_output(out, input, output_shape)
+        if self._backend == "cuda":
+            self._validate_gather_input(input)
+            output_shape = (input.size(0) * self.world_size, *input.shape[1:])
+            if out is None:
+                out = torch.empty(output_shape, dtype=input.dtype, device=input.device)
+            self._validate_sharded_output(out, input, output_shape)
+            with self._lock:
+                if validate_signature:
+                    self._validate_matching_signature("all_gather", input)
+                self._extension.deterministic_collective_all_gather_fused(self._handle, input, out)
+            return out
+
+        local_exc: BaseException | None = None
+        try:
+            self._validate_gather_input(input)
+            output_shape = (input.size(0) * self.world_size, *input.shape[1:])
+            if out is None:
+                out = torch.empty(output_shape, dtype=input.dtype, device=input.device)
+            self._validate_sharded_output(out, input, output_shape)
+        except Exception as exc:
+            local_exc = exc
 
         with self._lock:
             if validate_signature:
-                self._validate_matching_signature("all_gather", input)
-            if self._backend == "cuda":
-                self._extension.deterministic_collective_all_gather_fused(self._handle, input, out)
-            else:
+                self._validate_matching_signature("all_gather", input, local_exc=local_exc)
+            elif local_exc is not None:
+                raise local_exc
+            assert out is not None
+            if input.numel() > 0:
                 self._extension.deterministic_collective_stage(self._handle, input)
                 self._synchronize_ranks()
                 staged = self._staged_view(input)
-                shard = input.size(0)
-                slices = [out[index : index + shard] for index in range(0, out.size(0), shard)]
-                dist.all_gather(slices, staged, group=self.group)
+                flat_slices = list(out.view(self.world_size, input.numel()).unbind(0))
+                dist.all_gather(flat_slices, staged, group=self.group)
                 self._synchronize_ranks()
         return out
 
@@ -504,27 +552,63 @@ class DeterministicCollective:
         inputs: tuple[torch.Tensor, ...],
         *,
         validate_signature: bool = True,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
         """Gather several tensors with one staging handshake and no packing."""
 
-        if not inputs:
-            raise ValueError("all_gather_many requires at least one input")
+        if self._backend == "cuda":
+            inputs_seq = tuple(inputs)
+            if not inputs_seq:
+                raise ValueError("all_gather_many requires at least one input")
+            outputs = []
+            for input in inputs_seq:
+                self._validate_gather_input(input)
+                output_shape = (input.size(0) * self.world_size, *input.shape[1:])
+                output = torch.empty(output_shape, dtype=input.dtype, device=input.device)
+                self._validate_sharded_output(output, input, output_shape)
+                outputs.append(output)
+            with self._lock:
+                if validate_signature:
+                    self._validate_matching_many_signature("all_gather_many", inputs_seq)
+                self._validate_many_capacity(inputs_seq)
+                self._extension.deterministic_collective_all_gather_many(
+                    self._handle,
+                    list(inputs_seq),
+                    outputs,
+                )
+            return tuple(outputs)
+
+        local_exc: BaseException | None = None
+        inputs_seq = ()
         outputs = []
-        for input in inputs:
-            self._validate_gather_input(input)
-            output_shape = (input.size(0) * self.world_size, *input.shape[1:])
-            output = torch.empty(output_shape, dtype=input.dtype, device=input.device)
-            self._validate_sharded_output(output, input, output_shape)
-            outputs.append(output)
+        try:
+            inputs_seq = tuple(inputs)
+            for input in inputs_seq:
+                self._validate_gather_input(input)
+                output_shape = (input.size(0) * self.world_size, *input.shape[1:])
+                output = torch.empty(output_shape, dtype=input.dtype, device=input.device)
+                self._validate_sharded_output(output, input, output_shape)
+                outputs.append(output)
+        except Exception as exc:
+            local_exc = exc
+
         with self._lock:
             if validate_signature:
-                self._validate_matching_many_signature("all_gather_many", inputs)
-            self._validate_many_capacity(inputs)
-            self._extension.deterministic_collective_all_gather_many(
-                self._handle,
-                list(inputs),
-                outputs,
-            )
+                self._validate_matching_many_signature(
+                    "all_gather_many", inputs_seq, local_exc=local_exc
+                )
+            elif local_exc is not None:
+                raise local_exc
+            if not inputs_seq:
+                return []
+            for inp, out in zip(inputs_seq, outputs, strict=True):
+                if inp.numel() == 0:
+                    continue
+                self._extension.deterministic_collective_stage(self._handle, inp)
+                self._synchronize_ranks()
+                staged = self._staged_view(inp)
+                flat_slices = list(out.view(self.world_size, inp.numel()).unbind(0))
+                dist.all_gather(flat_slices, staged, group=self.group)
+                self._synchronize_ranks()
         return tuple(outputs)
 
     def reduce_scatter(
@@ -541,32 +625,53 @@ class DeterministicCollective:
         """
 
         self._check_open()
-        self._validate_reduction_input(input)
-        if input.dim() == 0:
-            raise ValueError("reduce_scatter input must have at least one dimension")
-        if input.size(0) % self.world_size != 0:
-            raise ValueError(
-                "reduce_scatter input.size(0) must be divisible by "
-                f"world_size={self.world_size}; got {input.size(0)}"
-            )
-        output_shape = (input.size(0) // self.world_size, *input.shape[1:])
-        if out is None:
-            out = torch.empty(output_shape, dtype=input.dtype, device=input.device)
-        self._validate_sharded_output(out, input, output_shape)
+        if self._backend == "cuda":
+            self._validate_reduction_input(input)
+            if input.dim() == 0:
+                raise ValueError("reduce_scatter input must have at least one dimension")
+            if input.size(0) % self.world_size != 0:
+                raise ValueError(
+                    "reduce_scatter input.size(0) must be divisible by "
+                    f"world_size={self.world_size}; got {input.size(0)}"
+                )
+            output_shape = (input.size(0) // self.world_size, *input.shape[1:])
+            if out is None:
+                out = torch.empty(output_shape, dtype=input.dtype, device=input.device)
+            self._validate_sharded_output(out, input, output_shape)
+            with self._lock:
+                if validate_signature:
+                    self._validate_matching_signature("reduce_scatter", input)
+                self._extension.deterministic_collective_stage(self._handle, input)
+                self._extension.deterministic_collective_reduce_scatter(self._handle, out)
+            return out
+
+        local_exc: BaseException | None = None
+        try:
+            self._validate_reduction_input(input)
+            if input.dim() == 0:
+                raise ValueError("reduce_scatter input must have at least one dimension")
+            if input.size(0) % self.world_size != 0:
+                raise ValueError(
+                    "reduce_scatter input.size(0) must be divisible by "
+                    f"world_size={self.world_size}; got {input.size(0)}"
+                )
+            output_shape = (input.size(0) // self.world_size, *input.shape[1:])
+            if out is None:
+                out = torch.empty(output_shape, dtype=input.dtype, device=input.device)
+            self._validate_sharded_output(out, input, output_shape)
+        except Exception as exc:
+            local_exc = exc
 
         with self._lock:
             if validate_signature:
-                self._validate_matching_signature("reduce_scatter", input)
+                self._validate_matching_signature("reduce_scatter", input, local_exc=local_exc)
+            elif local_exc is not None:
+                raise local_exc
+            assert out is not None
             self._extension.deterministic_collective_stage(self._handle, input)
-            if self._backend == "cuda":
-                # CUDA staging, peer readiness and payload retirement already
-                # use stream-ordered device sequence handshakes, as in AG/AR.
-                # Host-wide barriers here serialize every attention layer.
-                self._extension.deterministic_collective_reduce_scatter(self._handle, out)
-            else:
-                self._synchronize_ranks()
-                self._run_reduction(input, out, slice_offset=self.rank * out.numel())
-                self._synchronize_ranks()
+            self._synchronize_ranks()
+            self._run_reduction(input, out, slice_offset=self.rank * out.numel())
+            self._synchronize_ranks()
         return out
 
     def reduce_scatter_many(
@@ -574,13 +679,44 @@ class DeterministicCollective:
         inputs: tuple[torch.Tensor, ...],
         *,
         validate_signature: bool = True,
-    ) -> tuple[torch.Tensor, ...]:
+    ) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
         """Reduce-scatter several tensors through the single-tensor ABI."""
 
-        if not inputs:
-            raise ValueError("reduce_scatter_many requires at least one input")
+        if self._backend == "cuda":
+            inputs_seq = tuple(inputs)
+            if not inputs_seq:
+                raise ValueError("reduce_scatter_many requires at least one input")
+            return tuple(
+                self.reduce_scatter(input, validate_signature=validate_signature)
+                for input in inputs_seq
+            )
+
+        local_exc: BaseException | None = None
+        inputs_seq = ()
+        try:
+            inputs_seq = tuple(inputs)
+            for inp in inputs_seq:
+                self._validate_reduction_input(inp)
+                if inp.dim() == 0:
+                    raise ValueError("reduce_scatter input must have at least one dimension")
+                if inp.size(0) % self.world_size != 0:
+                    raise ValueError(
+                        "reduce_scatter input.size(0) must be divisible by "
+                        f"world_size={self.world_size}; got {inp.size(0)}"
+                    )
+        except Exception as exc:
+            local_exc = exc
+        with self._lock:
+            if validate_signature:
+                self._validate_matching_many_signature(
+                    "reduce_scatter_many", inputs_seq, local_exc=local_exc
+                )
+            elif local_exc is not None:
+                raise local_exc
+        if not inputs_seq:
+            return []
         return tuple(
-            self.reduce_scatter(input, validate_signature=validate_signature) for input in inputs
+            self.reduce_scatter(input, validate_signature=False) for input in inputs_seq
         )
 
     # ------------------------------------------------------------------ #
@@ -591,6 +727,15 @@ class DeterministicCollective:
         """The staged input as a typed view of the staging buffer."""
         return self._staging.narrow(0, 0, input.numel() * input.element_size()).view(input.dtype)
 
+    def _npu_workspace_for(self, dtype: torch.dtype, required_elements: int) -> torch.Tensor:
+        element_size = torch.empty((), dtype=dtype).element_size()
+        required_bytes = required_elements * element_size
+        ws = self._npu_workspace
+        if ws is None or ws.numel() < required_bytes:
+            ws = torch.empty(required_bytes, dtype=torch.uint8, device=self.device)
+            self._npu_workspace = ws
+        return ws[:required_bytes].view(dtype)
+
     def _run_reduction(
         self,
         input: torch.Tensor,
@@ -598,24 +743,51 @@ class DeterministicCollective:
         *,
         slice_offset: int,
     ) -> None:
-        """NPU reduction: HCCL-gather every rank's staged input, then apply the
-        fixed-tree kernel locally over the [world_size, N] gathered buffer."""
-        gathered = torch.empty(
-            (self.world_size, input.numel()),
-            dtype=input.dtype,
-            device=input.device,
-        )
-        dist.all_gather(
-            list(gathered.unbind(0)),
-            self._staged_view(input),
-            group=self.group,
-        )
-        self._extension.deterministic_collective_reduce(
-            self._handle,
-            gathered,
-            out,
-            slice_offset,
-        )
+        """NPU reduction: bounded-workspace chunked HCCL gather + fixed-tree kernel."""
+        total_elements = input.numel()
+        if total_elements == 0 or out.numel() == 0:
+            return
+        element_size = input.element_size()
+        chunk_elements = self.max_workspace_bytes // (self.world_size * element_size)
+        if chunk_elements <= 0:
+            raise ValueError(
+                f"max_workspace_bytes={self.max_workspace_bytes} is too small for "
+                f"world_size={self.world_size} and element_size={element_size}"
+            )
+        staged_flat = self._staged_view(input)
+        out_flat = out.view(-1)
+        out_start = slice_offset
+        out_end = slice_offset + out_flat.numel()
+
+        if total_elements <= chunk_elements:
+            gathered_flat = self._npu_workspace_for(input.dtype, self.world_size * total_elements)
+            gathered = gathered_flat.reshape(self.world_size, total_elements)
+            dist.all_gather(list(gathered.unbind(0)), staged_flat, group=self.group)
+            self._extension.deterministic_collective_reduce(
+                self._handle,
+                gathered,
+                out,
+                slice_offset,
+            )
+            return
+
+        for chunk_idx, start in enumerate(range(0, total_elements, chunk_elements)):
+            if chunk_idx > 0 and self.device.type == "npu":
+                # Ensure previous chunk's reduction kernel finished reading _npu_workspace.
+                torch.npu.current_stream(self.device).synchronize()
+            end = min(start + chunk_elements, total_elements)
+            chunk_len = end - start
+            chunk_staged = staged_flat[start:end].contiguous()
+            gathered_flat = self._npu_workspace_for(input.dtype, self.world_size * chunk_len)
+            gathered = gathered_flat.reshape(self.world_size, chunk_len)
+            dist.all_gather(list(gathered.unbind(0)), chunk_staged, group=self.group)
+            ov_start = max(start, out_start)
+            ov_end = min(end, out_end)
+            if ov_start < ov_end:
+                local_sub = gathered[:, ov_start - start : ov_end - start].contiguous()
+                out_flat[ov_start - out_start : ov_end - out_start].copy_(
+                    fixed_tree_reduce(local_sub)
+                )
 
     def close(self) -> None:
         """Release the collective state (and CUDA IPC mappings) after the last call."""
@@ -628,6 +800,7 @@ class DeterministicCollective:
         else:
             torch.npu.synchronize(self.device)
         self._handle = 0
+        self._npu_workspace = None
         self._extension.deterministic_collective_destroy(handle)
 
     def __enter__(self) -> DeterministicCollective:
@@ -653,6 +826,8 @@ class DeterministicCollective:
             raise RuntimeError("deterministic collective is closed")
 
     def _validate_reduction_input(self, input: torch.Tensor) -> None:
+        if not isinstance(input, torch.Tensor):
+            raise TypeError(f"input must be a torch.Tensor, got {type(input)!r}")
         if input.device != self.device:
             raise ValueError(f"input must be on {self.device}, got {input.device}")
         if not input.is_contiguous():
@@ -669,6 +844,8 @@ class DeterministicCollective:
             )
 
     def _validate_gather_input(self, input: torch.Tensor) -> None:
+        if not isinstance(input, torch.Tensor):
+            raise TypeError(f"input must be a torch.Tensor, got {type(input)!r}")
         if input.device != self.device:
             raise ValueError(f"input must be on {self.device}, got {input.device}")
         if not input.is_contiguous():
@@ -682,6 +859,8 @@ class DeterministicCollective:
             )
 
     def _validate_output(self, output: torch.Tensor, input: torch.Tensor) -> None:
+        if not isinstance(output, torch.Tensor):
+            raise TypeError(f"out must be a torch.Tensor, got {type(output)!r}")
         if output.device != input.device:
             raise ValueError("out must be on the same device as input")
         if output.dtype != input.dtype:
@@ -690,6 +869,7 @@ class DeterministicCollective:
             raise ValueError("out must have the same shape as input")
         if not output.is_contiguous():
             raise ValueError("out must be contiguous")
+        _validate_writable_out_tensor(output, "out")
 
     def _validate_sharded_output(
         self,
@@ -697,6 +877,8 @@ class DeterministicCollective:
         input: torch.Tensor,
         output_shape: tuple[int, ...],
     ) -> None:
+        if not isinstance(output, torch.Tensor):
+            raise TypeError(f"out must be a torch.Tensor, got {type(output)!r}")
         if output.device != input.device:
             raise ValueError("out must be on the same device as input")
         if output.dtype != input.dtype:
@@ -705,37 +887,106 @@ class DeterministicCollective:
             raise ValueError(f"out must have shape {output_shape}, got {tuple(output.shape)}")
         if not output.is_contiguous():
             raise ValueError("out must be contiguous")
+        _validate_writable_out_tensor(output, "out")
 
-    def _validate_matching_signature(self, op_name: str, input: torch.Tensor) -> None:
-        signature = (op_name, tuple(input.shape), str(input.dtype), input.numel())
-        if signature in self._validated_signatures:
+    def _validate_matching_signature(
+        self,
+        op_name: str,
+        input: torch.Tensor,
+        *,
+        local_exc: BaseException | None = None,
+    ) -> None:
+        if self._backend == "cuda":
+            if local_exc is not None:
+                raise local_exc
+            signature = (op_name, tuple(input.shape), str(input.dtype), input.numel())
+            if signature in self._validated_signatures:
+                return
+            signatures: list[tuple[Any, ...] | None] = [None] * self.world_size
+            dist.all_gather_object(signatures, signature, group=self.group)
+            if any(peer_signature != signature for peer_signature in signatures):
+                raise ValueError(
+                    f"all ranks must call {op_name} with matching shapes and dtypes; "
+                    f"got {signatures}"
+                )
+            self._validated_signatures.add(signature)
             return
-        signatures: list[tuple[Any, ...] | None] = [None] * self.world_size
-        dist.all_gather_object(signatures, signature, group=self.group)
-        if any(peer_signature != signature for peer_signature in signatures):
+
+        # On Ascend NPU, carry local validation status in the handshake so a
+        # unilateral local error never leaves peers blocked or desynchronized.
+        payload = (
+            None
+            if local_exc is not None
+            else (op_name, tuple(input.shape), str(input.dtype), input.numel())
+        )
+        local_error = None if local_exc is None else f"{type(local_exc).__name__}: {local_exc}"
+        gathered: list[Any] = [None] * self.world_size
+        dist.all_gather_object(gathered, (payload, local_error), group=self.group)
+        if local_exc is not None:
+            raise local_exc
+        peer_errors = [
+            (r, item[1]) for r, item in enumerate(gathered) if isinstance(item, tuple) and item[1]
+        ]
+        if peer_errors:
+            detail = "; ".join(f"rank {r}: {err}" for r, err in peer_errors)
+            raise ValueError(f"collective {op_name} aborted due to peer validation error: {detail}")
+        peer_payloads = [item[0] if isinstance(item, tuple) else item for item in gathered]
+        if any(peer_sig != payload for peer_sig in peer_payloads):
             raise ValueError(
-                f"all ranks must call {op_name} with matching shapes and dtypes; got {signatures}"
+                f"all ranks must call {op_name} with matching shapes and dtypes; "
+                f"got {peer_payloads}"
             )
-        self._validated_signatures.add(signature)
 
     def _validate_matching_many_signature(
         self,
         op_name: str,
         inputs: tuple[torch.Tensor, ...],
+        *,
+        local_exc: BaseException | None = None,
     ) -> None:
-        signature = (
-            op_name,
-            tuple((tuple(input.shape), str(input.dtype), input.numel()) for input in inputs),
-        )
-        if signature in self._validated_signatures:
-            return
-        signatures: list[tuple[Any, ...] | None] = [None] * self.world_size
-        dist.all_gather_object(signatures, signature, group=self.group)
-        if any(peer_signature != signature for peer_signature in signatures):
-            raise ValueError(
-                f"all ranks must call {op_name} with matching tensors; got {signatures}"
+        if self._backend == "cuda":
+            if local_exc is not None:
+                raise local_exc
+            signature = (
+                op_name,
+                tuple((tuple(input.shape), str(input.dtype), input.numel()) for input in inputs),
             )
-        self._validated_signatures.add(signature)
+            if signature in self._validated_signatures:
+                return
+            signatures: list[tuple[Any, ...] | None] = [None] * self.world_size
+            dist.all_gather_object(signatures, signature, group=self.group)
+            if any(peer_signature != signature for peer_signature in signatures):
+                raise ValueError(
+                    f"all ranks must call {op_name} with matching tensors; got {signatures}"
+                )
+            self._validated_signatures.add(signature)
+            return
+
+        payload = (
+            None
+            if local_exc is not None
+            else (
+                op_name,
+                len(inputs),
+                tuple((tuple(t.shape), str(t.dtype), t.numel()) for t in inputs),
+            )
+        )
+        local_error = None if local_exc is None else f"{type(local_exc).__name__}: {local_exc}"
+        gathered: list[Any] = [None] * self.world_size
+        dist.all_gather_object(gathered, (payload, local_error), group=self.group)
+        if local_exc is not None:
+            raise local_exc
+        peer_errors = [
+            (r, item[1]) for r, item in enumerate(gathered) if isinstance(item, tuple) and item[1]
+        ]
+        if peer_errors:
+            detail = "; ".join(f"rank {r}: {err}" for r, err in peer_errors)
+            raise ValueError(f"collective {op_name} aborted due to peer validation error: {detail}")
+        peer_payloads = [item[0] if isinstance(item, tuple) else item for item in gathered]
+        if any(peer_sig != payload for peer_sig in peer_payloads):
+            raise ValueError(
+                f"all ranks must call {op_name} with matching tensors; got {peer_payloads}"
+            )
 
     def _validate_many_capacity(self, inputs: tuple[torch.Tensor, ...]) -> None:
         total_bytes = 0
@@ -760,6 +1011,16 @@ class DeterministicCollective:
             dist.barrier(group=self.group)
 
 
+def _explicit_device_type(device: torch.device | str | int | None) -> str | None:
+    """Return explicit device type when specified, or None for None/int."""
+    if isinstance(device, torch.device):
+        return device.type
+    if isinstance(device, str):
+        prefix = device.strip().split(":", 1)[0].lower()
+        return prefix or None
+    return None
+
+
 def create_deterministic_collective(
     group: dist.ProcessGroup | None = None,
     device: torch.device | str | int | None = None,
@@ -770,6 +1031,16 @@ def create_deterministic_collective(
 
     if getattr(torch.version, "hip", None) is not None:
         return RCCLDeterministicCollective(
+            group=group,
+            device=device,
+            max_size_bytes=max_size_bytes,
+        )
+
+    dev_type = _explicit_device_type(device)
+    if dev_type == "npu" or (
+        dev_type is None and not torch.cuda.is_available() and _npu_available()
+    ):
+        return AscendDeterministicCollective(
             group=group,
             device=device,
             max_size_bytes=max_size_bytes,
@@ -800,17 +1071,24 @@ def collective_for_group(
 
     rank = dist.get_rank(group=group)
     world_size = dist.get_world_size(group=group)
+    use_npu = not torch.cuda.is_available() and _npu_available()
     if device is None:
-        device_index = torch.cuda.current_device()
+        device_index = torch.npu.current_device() if use_npu else torch.cuda.current_device()
     else:
+        default_type = "npu" if use_npu else "cuda"
         normalized_device = (
-            torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+            torch.device(default_type, device)
+            if isinstance(device, int)
+            else torch.device(device)
         )
-        device_index = (
-            torch.cuda.current_device()
-            if normalized_device.index is None
-            else normalized_device.index
-        )
+        if normalized_device.index is None:
+            device_index = (
+                torch.npu.current_device()
+                if normalized_device.type == "npu"
+                else torch.cuda.current_device()
+            )
+        else:
+            device_index = normalized_device.index
     key = (id(group), rank, world_size, device_index)
     cached = _COLLECTIVES.get(key)
     if cached is not None and cached.max_size_bytes >= min_size_bytes:
@@ -832,12 +1110,22 @@ def collective_for_group(
 # implementation above identical to PR377. The ROCm classes own no device
 # resources until constructed, so importing their definitions has no hot-path
 # or accelerator side effect.
+from rl_engine.distributed.transports.hccl import (  # noqa: E402
+    AscendDeterministicCollective,
+    CollectiveAccounting,
+    CollectiveCallRecord,
+    _validate_writable_out_tensor,
+    fixed_tree_reduce,
+)
 from rl_engine.distributed.transports.rccl import (  # noqa: E402
     RCCLDeterministicCollective,
     TorchDistributedDeterministicCollective,
 )
 
 __all__ = [
+    "AscendDeterministicCollective",
+    "CollectiveAccounting",
+    "CollectiveCallRecord",
     "DETERMINISTIC_ALL_REDUCE_OP",
     "DeterministicCollective",
     "RCCLDeterministicCollective",
@@ -845,4 +1133,5 @@ __all__ = [
     "collective_for_group",
     "create_deterministic_collective",
     "deterministic_all_reduce_inplace",
+    "fixed_tree_reduce",
 ]
