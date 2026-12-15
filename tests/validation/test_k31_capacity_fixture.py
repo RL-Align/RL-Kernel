@@ -27,7 +27,10 @@ from rl_engine.validation.k31_capacity_fixture import (
     verify_fixture_checksums,
 )
 
-requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="CUDA fixture kernels require an NVIDIA build",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -132,8 +135,8 @@ def test_synth_shard_invariance_row_and_col_splits() -> None:
     row_splits = [0, 7, 23, 64]
     col_splits = [0, 128, 1536, 3584, 7168]
     reconstructed = torch.empty_like(full_bf16)
-    for r0, r1 in zip(row_splits[:-1], row_splits[1:]):
-        for c0, c1 in zip(col_splits[:-1], col_splits[1:]):
+    for r0, r1 in zip(row_splits[:-1], row_splits[1:], strict=True):
+        for c0, c1 in zip(col_splits[:-1], col_splits[1:], strict=True):
             shard = synth_bf16(r1 - r0, c1 - c0, seed, row_offset=r0, col_offset=c0, scale=0.02)
             reconstructed[r0:r1, c0:c1] = shard
     assert torch.equal(full_bf16.view(torch.int16), reconstructed.view(torch.int16))
@@ -223,3 +226,11 @@ def test_13layer_attnres_boundary_fixture() -> None:
     raw_i16[0, 17] ^= 1
     with pytest.raises(AssertionError, match="checksum mismatch"):
         verify_fixture_checksums(bundle, base_seed=888)
+
+
+@requires_cuda
+def test_device_checksum_and_transfer_preserve_rows():
+    x = synth_bf16(3, 128, 99)
+    host = torch.empty_like(x, device="cpu", pin_memory=True)
+    host.copy_(x)
+    assert torch.equal(fixture_checksum_u64(x, 99).cpu(), golden_checksum_u64(host, 99))
