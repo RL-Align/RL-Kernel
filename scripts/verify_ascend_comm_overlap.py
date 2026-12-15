@@ -5,15 +5,19 @@
 """Multi-rank verification script for Ascend/Gloo EP comm/compute overlap (Task 27).
 
 Supports ``--backend gloo`` (CPU multi-process) and ``--backend hccl`` (Ascend NPU
-multi-process), verifying:
+multi-process), verifying per topology and with equal workload:
 - Bitwise parity of chunked async overlapped forward/backward against the synchronous
   Task 24/26 baseline and the independent single-device references.
+- Separate host wall-clock timings for the synchronous baseline and overlapped path,
+  including the synchronous all-to-all communication baseline (measured by a timing
+  transport proxy) and overlapped chunk launch/wait/work times. These timings are host
+  elapsed times (``perf_counter``); device evidence is reported separately.
 - One-node, two-node, and other rank-per-node topologies independently, including
   cross-node traffic accounting and identical results across topologies.
 - Communication/computation overlap evidence (compute callback runs while async
   transfers are in flight), bounded in-flight chunks, and scratch buffer reuse.
-- Fail-closed atomic errors for cross-rank chunk configuration mismatch and work
-  callback failure with clean retry.
+- Fail-closed atomic errors for cross-rank chunk configuration mismatch, one-sided
+  ``max_inflight=0``, and one-sided expert-callback failure, with clean retry.
 """
 
 from __future__ import annotations
@@ -128,6 +132,42 @@ class _CaptureCombine(DefaultFixedSlotCombineAdapter):
         )
 
 
+class _CommTimingTransport:
+    """Synchronous-baseline proxy measuring host elapsed time in all_to_all_v."""
+
+    def __init__(self, base) -> None:
+        self._base = base
+        self.comm_ms = 0.0
+        self.all_to_all_calls = 0
+
+    @property
+    def world_size(self) -> int:
+        return int(self._base.world_size)
+
+    @property
+    def rank(self) -> int:
+        return int(self._base.rank)
+
+    @property
+    def backend_id(self) -> str:
+        return str(self._base.backend_id)
+
+    @property
+    def device(self):
+        return getattr(self._base, "device", None)
+
+    def all_gather_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
+        return self._base.all_gather_int64(local_vec)
+
+    def all_to_all_v(self, send_buf, send_counts, recv_counts) -> torch.Tensor:
+        t0 = time.perf_counter()
+        try:
+            return self._base.all_to_all_v(send_buf, send_counts, recv_counts)
+        finally:
+            self.comm_ms += (time.perf_counter() - t0) * 1000.0
+            self.all_to_all_calls += 1
+
+
 def _build_data(
     scenario: str,
     world_size: int,
@@ -197,14 +237,40 @@ def _divisors_topologies(world_size: int, ranks_per_node_arg: list[int] | None):
         if rpn < 1 or world_size % rpn != 0:
             raise ValueError(f"ranks_per_node={rpn} must divide world_size={world_size}")
         out.append(
-            (f"{world_size // rpn}node_x{rpn}", NodeTopology.from_ranks_per_node(world_size, rpn))
+            (
+                f"{world_size // rpn}node_x{rpn}",
+                NodeTopology.from_ranks_per_node(world_size, rpn),
+            )
         )
     return out
+
+
+def _new_topology_report(num_nodes: int) -> dict:
+    return {
+        "num_nodes": num_nodes,
+        "checks": 0,
+        "raw_bit_mismatches": 0,
+        "sync_step_host_ms": 0.0,
+        "sync_comm_host_ms": 0.0,
+        "sync_all_to_all_calls": 0,
+        "overlap_step_host_ms": 0.0,
+        "overlap_comm_host_ms": 0.0,
+        "overlap_work_host_ms": 0.0,
+        "peak_inflight_ops": 0,
+        "max_cross_node_bytes": 0,
+        "buffer_allocations": 0,
+        "buffer_reuses": 0,
+    }
 
 
 def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.Namespace) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
+    device_evidence: dict = {
+        "backend": backend,
+        "timer_scope": "host_wall_clock_perf_counter",
+        "device_timing_collected": False,
+    }
     if backend == "hccl":
         import torch_npu  # noqa: F401
 
@@ -221,6 +287,20 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
             device=device,
             config=HCCLEPTransportConfig(max_inflight_ops=4, use_dedicated_stream=True),
         )
+        device_evidence.update(
+            {
+                "device_type": "npu",
+                "device_name": torch.npu.get_device_name(device),
+                "torch_npu_version": getattr(torch_npu, "__version__", "unknown"),
+                "cann_version": str(getattr(torch.version, "cann", "unknown")),
+                "device_count": int(torch.npu.device_count()),
+                "note": (
+                    "host timings are perf_counter wall-clock; peak_device_memory_bytes is "
+                    "device-side torch_npu max_memory_allocated (device-wide since process "
+                    "start), not an event-based device timing"
+                ),
+            }
+        )
     else:
         device = torch.device("cpu")
         dist.init_process_group(
@@ -231,19 +311,21 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
             timeout=timedelta(minutes=5),
         )
         transport = HCCLEPTransport(device="cpu", config=HCCLEPTransportConfig(max_inflight_ops=4))
+        device_evidence.update(
+            {
+                "device_type": "cpu",
+                "note": "CPU/Gloo simulation only; no accelerator/device timing evidence",
+            }
+        )
 
     try:
         topo = EPTopology.contiguous(args.num_experts, world_size, rank)
         expert_fn, expert_vjp_fn = _make_experts(args.num_experts, args.hidden_dim)
         topologies = _divisors_topologies(world_size, args.ranks_per_node)
-        checks = 0
-        bit_mismatches = 0
-        sync_step_ms = 0.0
-        overlap_step_ms = 0.0
-        comm_ms = 0.0
-        work_ms = 0.0
-        max_inflight_seen = 0
-        max_cross_node_bytes = 0
+        topology_reports = {
+            name: _new_topology_report(node_topo.num_nodes) for name, node_topo in topologies
+        }
+
         for dtype_name, dtype in _DTYPES:
             for scenario in _SCENARIOS:
                 for order in _ORDERS:
@@ -263,45 +345,6 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                     mask = mask_cpu.to(device)
                     dy = dy_cpu.to(device)
                     branches = tuple(b.to(device) for b in branches_cpu)
-                    plan = build_ep_dispatch_plan(
-                        topo,
-                        ids,
-                        topk_weights=w,
-                        valid_mask=mask,
-                        hidden_dim=args.hidden_dim,
-                        dtype=dtype,
-                        combine_order=order,
-                        transport=transport,
-                    )
-                    # Synchronous baseline forward + backward.
-                    t0 = time.perf_counter()
-                    sync_disp = dispatch(plan, h, transport)
-                    sync_exp = apply_local_experts(sync_disp, expert_fn)
-                    sync_capture = _CaptureCombine()
-                    sync_out = return_and_combine(
-                        plan,
-                        sync_exp,
-                        ids,
-                        w,
-                        mask,
-                        transport,
-                        combine_adapter=sync_capture,
-                    )
-                    assert sync_capture.slots is not None
-                    sync_bwd = ep_moe_backward(
-                        plan,
-                        sync_disp,
-                        grad_output=dy,
-                        slot_outputs=sync_capture.slots,
-                        topk_ids=ids,
-                        topk_weights=w,
-                        expert_vjp_fn=expert_vjp_fn,
-                        valid_mask=mask,
-                        transport=transport,
-                        other_branch_grads=branches,
-                        output_dtype=dtype,
-                    )
-                    sync_step_ms += (time.perf_counter() - t0) * 1000.0
                     golden_fwd = reference_single_device_moe_forward(
                         h_cpu, ids_cpu, w_cpu, mask_cpu, expert_fn, combine_order=order
                     )
@@ -317,16 +360,65 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                         other_branch_grads=branches_cpu,
                         output_dtype=dtype,
                     )
-                    _assert_bitwise_equal(
-                        sync_out.to("cpu"), golden_fwd, f"{dtype_name}/{scenario}/{order}/sync_fwd"
-                    )
-                    _assert_bitwise_equal(
-                        sync_bwd.input_grad.to("cpu"),
-                        golden_bwd.input_grad,
-                        f"{dtype_name}/{scenario}/{order}/sync_bwd",
+                    plan = build_ep_dispatch_plan(
+                        topo,
+                        ids,
+                        topk_weights=w,
+                        valid_mask=mask,
+                        hidden_dim=args.hidden_dim,
+                        dtype=dtype,
+                        combine_order=order,
+                        transport=transport,
                     )
 
                     for topo_name, node_topo in topologies:
+                        report = topology_reports[topo_name]
+                        check_prefix = f"{dtype_name}/{scenario}/{order}/{topo_name}"
+
+                        # Synchronous baseline with equal workload for this topology.
+                        sync_proxy = _CommTimingTransport(transport)
+                        t0 = time.perf_counter()
+                        sync_disp = dispatch(plan, h, sync_proxy)
+                        sync_exp = apply_local_experts(sync_disp, expert_fn)
+                        sync_capture = _CaptureCombine()
+                        sync_out = return_and_combine(
+                            plan,
+                            sync_exp,
+                            ids,
+                            w,
+                            mask,
+                            sync_proxy,
+                            combine_adapter=sync_capture,
+                        )
+                        assert sync_capture.slots is not None
+                        sync_bwd = ep_moe_backward(
+                            plan,
+                            sync_disp,
+                            grad_output=dy,
+                            slot_outputs=sync_capture.slots,
+                            topk_ids=ids,
+                            topk_weights=w,
+                            expert_vjp_fn=expert_vjp_fn,
+                            valid_mask=mask,
+                            transport=sync_proxy,
+                            other_branch_grads=branches,
+                            output_dtype=dtype,
+                        )
+                        sync_host_ms = (time.perf_counter() - t0) * 1000.0
+                        report["sync_step_host_ms"] += sync_host_ms
+                        report["sync_comm_host_ms"] += sync_proxy.comm_ms
+                        report["sync_all_to_all_calls"] += sync_proxy.all_to_all_calls
+                        assert sync_proxy.all_to_all_calls == 4
+                        _assert_bitwise_equal(
+                            sync_out.to("cpu"), golden_fwd, f"{check_prefix}/sync_fwd"
+                        )
+                        _assert_bitwise_equal(
+                            sync_bwd.input_grad.to("cpu"),
+                            golden_bwd.input_grad,
+                            f"{check_prefix}/sync_bwd",
+                        )
+
+                        # Overlapped path with the same workload and data.
                         work_samples: list[int] = []
                         bwd_samples: list[int] = []
                         t0 = time.perf_counter()
@@ -367,42 +459,50 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                                 int(transport.stats().active_inflight_ops)
                             ),
                         )
-                        overlap_step_ms += (time.perf_counter() - t0) * 1000.0
+                        overlap_host_ms = (time.perf_counter() - t0) * 1000.0
+                        report["overlap_step_host_ms"] += overlap_host_ms
+
                         _assert_bitwise_equal(
                             fwd.output.to("cpu"),
                             sync_out.to("cpu"),
-                            f"{dtype_name}/{scenario}/{order}/{topo_name}/fwd",
+                            f"{check_prefix}/fwd",
                         )
                         assert capture.slots is not None
                         _assert_bitwise_equal(
                             capture.slots.to("cpu"),
                             sync_capture.slots.to("cpu"),
-                            f"{dtype_name}/{scenario}/{order}/{topo_name}/slots",
+                            f"{check_prefix}/slots",
                         )
                         _assert_bitwise_equal(
                             bwd.result.input_grad.to("cpu"),
                             sync_bwd.input_grad.to("cpu"),
-                            f"{dtype_name}/{scenario}/{order}/{topo_name}/bwd",
+                            f"{check_prefix}/bwd",
                         )
                         _assert_bitwise_equal(
                             bwd.result.topk_weight_grad.to("cpu"),
                             sync_bwd.topk_weight_grad.to("cpu"),
-                            f"{dtype_name}/{scenario}/{order}/{topo_name}/wgrad",
+                            f"{check_prefix}/wgrad",
                         )
                         for stats in fwd.stats + bwd.stats:
-                            comm_ms += stats.launch_ms + stats.wait_ms
-                            work_ms += stats.work_ms
-                            max_inflight_seen = max(max_inflight_seen, stats.peak_inflight_ops)
-                            max_cross_node_bytes = max(max_cross_node_bytes, stats.cross_node_bytes)
+                            report["overlap_comm_host_ms"] += stats.launch_ms + stats.wait_ms
+                            report["overlap_work_host_ms"] += stats.work_ms
+                            report["peak_inflight_ops"] = max(
+                                report["peak_inflight_ops"], stats.peak_inflight_ops
+                            )
+                            report["max_cross_node_bytes"] = max(
+                                report["max_cross_node_bytes"], stats.cross_node_bytes
+                            )
+                            report["buffer_allocations"] += stats.buffer_allocations
+                            report["buffer_reuses"] += stats.buffer_reuses
                             if stats.active_chunks > 0 and stats.used_async:
                                 assert stats.peak_inflight_ops <= args.max_inflight
                         if work_samples and any(s.active_chunks for s in fwd.stats):
                             assert max(work_samples) >= 1, "expected in-flight overlap work"
                         if bwd_samples and any(s.active_chunks for s in bwd.stats):
                             assert max(bwd_samples) >= 1, "expected in-flight overlap work"
-                        checks += 1
+                        report["checks"] += 1
 
-        # Fail-closed check: cross-rank num_chunks mismatch aborts all ranks atomically.
+        # Fail-closed evidence over the real transport (all ranks must abort together).
         per_rank = _build_data(
             "balanced",
             world_size,
@@ -413,48 +513,167 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
             seed=321,
         )
         h_cpu, ids_cpu, w_cpu, mask_cpu, dy_cpu, branches_cpu = per_rank[rank]
-        plan = build_ep_dispatch_plan(
+        h = h_cpu.to(device)
+        ids = ids_cpu.to(device)
+        w = w_cpu.to(device)
+        mask = mask_cpu.to(device)
+        dy = dy_cpu.to(device)
+        branches = tuple(b.to(device) for b in branches_cpu)
+        fail_plan = build_ep_dispatch_plan(
             topo,
-            ids_cpu.to(device),
-            topk_weights=w_cpu.to(device),
-            valid_mask=mask_cpu.to(device),
+            ids,
+            topk_weights=w,
+            valid_mask=mask,
             hidden_dim=args.hidden_dim,
             dtype=torch.float32,
             transport=transport,
         )
-        disp = dispatch(plan, h_cpu.to(device), transport)
-        exp_out = apply_local_experts(disp, expert_fn)
-        cap = _CaptureCombine()
-        return_and_combine(
-            plan,
-            exp_out,
-            ids_cpu.to(device),
-            w_cpu.to(device),
-            mask_cpu.to(device),
+        fail_disp = dispatch(fail_plan, h, transport)
+        fail_slots = apply_local_experts(fail_disp, expert_fn)
+        fail_capture = _CaptureCombine()
+        fail_sync_out = return_and_combine(
+            fail_plan,
+            fail_slots,
+            ids,
+            w,
+            mask,
             transport,
-            combine_adapter=cap,
+            combine_adapter=fail_capture,
         )
-        assert cap.slots is not None
-        aborted = False
-        try:
-            ep_moe_backward_overlapped(
-                plan,
-                disp,
-                grad_output=dy_cpu.to(device),
-                slot_outputs=cap.slots,
-                topk_ids=ids_cpu.to(device),
-                topk_weights=w_cpu.to(device),
-                expert_vjp_fn=expert_vjp_fn,
-                valid_mask=mask_cpu.to(device),
+        assert fail_capture.slots is not None
+        fail_sync_bwd = ep_moe_backward(
+            fail_plan,
+            fail_disp,
+            grad_output=dy,
+            slot_outputs=fail_capture.slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=transport,
+            other_branch_grads=branches,
+            output_dtype=torch.float32,
+        )
+
+        col_sums = [
+            sum(fail_plan.global_send_matrix[src][dst] for src in range(world_size))
+            for dst in range(world_size)
+        ]
+        fail_rank = next(r for r, count in enumerate(col_sums) if count > 0)
+
+        def _fail_check(label: str, fn) -> float:
+            t0 = time.perf_counter()
+            aborted = False
+            try:
+                fn()
+            except EPPlanError:
+                aborted = True
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            assert aborted, f"{label} must abort atomically on every rank"
+            assert elapsed < 5000.0, f"{label} took {elapsed:.1f} ms (possible peer hang)"
+            return round(elapsed, 3)
+
+        def _overlap_bwd(
+            num_chunks: int = args.num_chunks,
+            max_inflight: int = args.max_inflight,
+            vjp=expert_vjp_fn,
+        ):
+            return ep_moe_backward_overlapped(
+                fail_plan,
+                fail_disp,
+                grad_output=dy,
+                slot_outputs=fail_capture.slots,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_vjp_fn=vjp,
+                valid_mask=mask,
                 transport=transport,
-                other_branch_grads=tuple(b.to(device) for b in branches_cpu),
+                other_branch_grads=branches,
                 output_dtype=torch.float32,
-                num_chunks=(args.num_chunks if rank == 0 else args.num_chunks + 1),
-                max_inflight=args.max_inflight,
+                num_chunks=num_chunks,
+                max_inflight=max_inflight,
             )
-        except EPPlanError:
-            aborted = True
-        assert aborted, "cross-rank overlap config mismatch must fail closed on all ranks"
+
+        def _overlap_fwd(max_inflight: int = args.max_inflight, expert=expert_fn):
+            return ep_moe_forward_overlapped(
+                fail_plan,
+                h,
+                transport,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_fn=expert,
+                valid_mask=mask,
+                output_dtype=torch.float32,
+                num_chunks=args.num_chunks,
+                max_inflight=max_inflight,
+            )
+
+        fail_closed = {
+            "config_mismatch_host_ms": _fail_check(
+                "config_mismatch",
+                lambda: _overlap_bwd(
+                    num_chunks=(args.num_chunks if rank == 0 else args.num_chunks + 1)
+                ),
+            ),
+            "max_inflight_zero_host_ms": _fail_check(
+                "max_inflight_zero",
+                lambda: _overlap_bwd(max_inflight=(0 if rank == 0 else args.max_inflight)),
+            ),
+        }
+
+        def _bad_expert(eid: int, x: torch.Tensor) -> torch.Tensor:
+            if rank == fail_rank:
+                raise RuntimeError("injected one-sided expert_fn failure")
+            return expert_fn(eid, x)
+
+        fail_closed["expert_fn_error_host_ms"] = _fail_check(
+            "expert_fn_error", lambda: _overlap_fwd(expert=_bad_expert)
+        )
+
+        def _bad_vjp(eid: int, x: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+            if rank == fail_rank:
+                raise RuntimeError("injected one-sided expert_vjp failure")
+            return expert_vjp_fn(eid, x, grad)
+
+        fail_closed["expert_vjp_error_host_ms"] = _fail_check(
+            "expert_vjp_error", lambda: _overlap_bwd(vjp=_bad_vjp)
+        )
+
+        # Clean retry after all aborted calls.
+        retry_fwd = ep_moe_forward_overlapped(
+            fail_plan,
+            h,
+            transport,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            output_dtype=torch.float32,
+            num_chunks=args.num_chunks,
+            max_inflight=args.max_inflight,
+        )
+        _assert_bitwise_equal(retry_fwd.output.to("cpu"), fail_sync_out.to("cpu"), "retry_fwd")
+        retry_bwd = _overlap_bwd()
+        _assert_bitwise_equal(
+            retry_bwd.result.input_grad.to("cpu"),
+            fail_sync_bwd.input_grad.to("cpu"),
+            "retry_bwd",
+        )
+        fail_closed["clean_retry_bitwise_equal"] = True
+
+        if backend == "hccl":
+            try:
+                device_evidence["peak_device_memory_bytes"] = int(
+                    torch.npu.max_memory_allocated(device)
+                )
+            except Exception as exc:  # pragma: no cover - platform-dependent
+                device_evidence["peak_device_memory_bytes_error"] = str(exc)
+
+        for report in topology_reports.values():
+            if report["sync_step_host_ms"] > 0:
+                report["overlap_over_sync_step_ratio_host"] = round(
+                    report["overlap_step_host_ms"] / report["sync_step_host_ms"], 6
+                )
         dist.barrier()
         print(
             json.dumps(
@@ -462,16 +681,11 @@ def _worker(rank: int, world_size: int, port: int, backend: str, args: argparse.
                     "backend": backend,
                     "rank": rank,
                     "world_size": world_size,
-                    "topologies": [name for name, _ in topologies],
-                    "checks": checks,
-                    "raw_bit_mismatches": bit_mismatches,
-                    "sync_step_ms": round(sync_step_ms, 3),
-                    "overlap_step_ms": round(overlap_step_ms, 3),
-                    "overlap_comm_ms": round(comm_ms, 3),
-                    "overlap_work_ms": round(work_ms, 3),
-                    "peak_inflight_ops": max_inflight_seen,
-                    "max_cross_node_bytes": max_cross_node_bytes,
-                    "config_mismatch_fail_closed": aborted,
+                    "timer_scope": "host_wall_clock_perf_counter",
+                    "device_evidence": device_evidence,
+                    "topologies": topology_reports,
+                    "fail_closed": fail_closed,
+                    "config_mismatch_fail_closed": True,
                 }
             )
         )

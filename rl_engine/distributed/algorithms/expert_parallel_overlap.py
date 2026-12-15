@@ -836,17 +836,29 @@ class ChunkedEPTransport:
         max_inflight: int = 2,
         call_index_offset: int = 0,
     ) -> None:
-        if not _is_int(max_inflight) or max_inflight < 1:
-            raise EPPlanError(f"max_inflight must be >= 1; got {max_inflight!r}")
         self._plan = plan
         self._transport = transport
         self._overlap_plans = tuple(overlap_plans)
         self._init_error = init_error
+        if not _is_int(max_inflight) or max_inflight < 1:
+            if self._init_error is None:
+                self._init_error = EPPlanError(
+                    f"max_inflight must be an integer >= 1; got {max_inflight!r}"
+                )
+            self._max_inflight = int(max_inflight) if _is_int(max_inflight) else 0
+        else:
+            self._max_inflight = int(max_inflight)
         self._directions = tuple(directions) if directions is not None else ()
         self._work_per_chunk = work_per_chunk
-        self._max_inflight = int(max_inflight)
         self._call_index = int(call_index_offset)
         self._stats: list[EPOverlapRunStats] = []
+        self._pending_error: BaseException | None = None
+
+    def set_pending_error(self, error: BaseException) -> None:
+        """Attach a local stage error to be exchanged at the next transfer handshake."""
+        if not isinstance(error, BaseException):
+            raise TypeError("pending error must be a BaseException instance")
+        self._pending_error = error
 
     @property
     def world_size(self) -> int:
@@ -917,6 +929,8 @@ class ChunkedEPTransport:
         try:
             if self._init_error is not None:
                 raise self._init_error
+            if self._pending_error is not None:
+                raise self._pending_error
             if overlap_plan is None:
                 raise EPPlanError(
                     "all_to_all_v called more times than overlap plans were configured"
@@ -1252,7 +1266,13 @@ def ep_moe_forward_overlapped(
     dispatch_result = dispatch(
         plan, hidden_states, dispatch_wrapper, dispatch_adapter=dispatch_adapter
     )
-    expert_outputs = apply_local_experts(dispatch_result, expert_fn)
+    try:
+        expert_outputs = apply_local_experts(dispatch_result, expert_fn)
+    except BaseException as exc:  # noqa: BLE001 - fail closed via return handshake
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return_wrapper.set_pending_error(exc)
+        expert_outputs = torch.zeros_like(dispatch_result.expert_inputs)
     output = return_and_combine(
         plan,
         expert_outputs,

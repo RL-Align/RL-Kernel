@@ -29,6 +29,7 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     return_and_combine,
 )
 from rl_engine.distributed.algorithms.expert_parallel_backward import (
+    EPBackwardResult,
     ep_moe_backward,
     reference_single_device_moe_backward,
 )
@@ -590,6 +591,174 @@ def test_overlap_config_mismatch_and_work_errors_abort_atomically() -> None:
     assert time.monotonic() - started < 5.0
     _clean_retry()
 
+    # One-sided invalid max_inflight must abort atomically at the transfer handshake.
+    def _bad_max_inflight_forward(rank: int) -> torch.Tensor:
+        plan, sync_disp, sync_slots, sync_out, h, ids, w, mask, dy, branches = state[rank]
+        return ep_moe_forward_overlapped(
+            plan,
+            h,
+            transports[rank],
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=(0 if rank == 0 else 2),
+        ).output
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _bad_max_inflight_forward)
+    assert time.monotonic() - started < 5.0
+    _clean_retry()
+
+    def _bad_max_inflight_backward(rank: int) -> EPBackwardResult:
+        plan, sync_disp, sync_slots, sync_out, h, ids, w, mask, dy, branches = state[rank]
+        return ep_moe_backward_overlapped(
+            plan,
+            sync_disp,
+            grad_output=dy,
+            slot_outputs=sync_slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=transports[rank],
+            other_branch_grads=branches,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=(0 if rank == 0 else 2),
+        ).result
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _bad_max_inflight_backward)
+    assert time.monotonic() - started < 5.0
+    _clean_retry()
+
+
+@pytest.mark.unit
+def test_one_sided_expert_and_vjp_errors_abort_all_ranks_with_clean_retry() -> None:
+    world_size = 2
+    dtype = torch.float32
+    state, per_rank, expert_fn, expert_vjp_fn = _build_forward_state(
+        world_size, "skew", dtype=dtype
+    )
+    fabric = SimulatedEPFabric(world_size)
+    transports = {rank: fabric.transport_for_rank(rank) for rank in range(world_size)}
+
+    def _clean_forward(rank: int) -> torch.Tensor:
+        plan, sync_disp, sync_slots, sync_out, h, ids, w, mask, dy, branches = state[rank]
+        return ep_moe_forward_overlapped(
+            plan,
+            h,
+            transports[rank],
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=expert_fn,
+            valid_mask=mask,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        ).output
+
+    def _clean_retry() -> None:
+        outputs = _run_threaded(world_size, _clean_forward)
+        for rank, out in enumerate(outputs):
+            _assert_bitwise_equal(out, state[rank][3])
+
+    _clean_retry()
+
+    def _bad_expert_forward(rank: int) -> torch.Tensor:
+        plan, sync_disp, sync_slots, sync_out, h, ids, w, mask, dy, branches = state[rank]
+
+        def _bad_expert(eid: int, x: torch.Tensor) -> torch.Tensor:
+            if rank == 0:
+                raise RuntimeError("injected one-sided expert_fn failure")
+            return expert_fn(eid, x)
+
+        return ep_moe_forward_overlapped(
+            plan,
+            h,
+            transports[rank],
+            topk_ids=ids,
+            topk_weights=w,
+            expert_fn=_bad_expert,
+            valid_mask=mask,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        ).output
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _bad_expert_forward)
+    assert time.monotonic() - started < 5.0
+    _clean_retry()
+
+    def _clean_backward(rank: int) -> EPBackwardResult:
+        plan, sync_disp, sync_slots, sync_out, h, ids, w, mask, dy, branches = state[rank]
+        return ep_moe_backward_overlapped(
+            plan,
+            sync_disp,
+            grad_output=dy,
+            slot_outputs=sync_slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=transports[rank],
+            other_branch_grads=branches,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        ).result
+
+    def _bad_vjp_backward(rank: int) -> EPBackwardResult:
+        plan, sync_disp, sync_slots, sync_out, h, ids, w, mask, dy, branches = state[rank]
+
+        def _bad_vjp(eid: int, x: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+            if rank == 0:
+                raise RuntimeError("injected one-sided expert_vjp failure")
+            return expert_vjp_fn(eid, x, grad)
+
+        return ep_moe_backward_overlapped(
+            plan,
+            sync_disp,
+            grad_output=dy,
+            slot_outputs=sync_slots,
+            topk_ids=ids,
+            topk_weights=w,
+            expert_vjp_fn=_bad_vjp,
+            valid_mask=mask,
+            transport=transports[rank],
+            other_branch_grads=branches,
+            output_dtype=dtype,
+            num_chunks=2,
+            max_inflight=2,
+        ).result
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _bad_vjp_backward)
+    assert time.monotonic() - started < 5.0
+    clean_results = _run_threaded(world_size, _clean_backward)
+    for rank, result in enumerate(clean_results):
+        plan, sync_disp, sync_slots, sync_out, h, ids, w, mask, dy, branches = state[rank]
+        golden = reference_single_device_moe_backward(
+            h,
+            ids,
+            w,
+            dy,
+            expert_fn,
+            expert_vjp_fn,
+            mask,
+            other_branch_grads=branches,
+            output_dtype=dtype,
+        )
+        _assert_bitwise_equal(result.input_grad, golden.input_grad)
+
 
 @pytest.mark.unit
 def test_async_chunk_buffer_reuse_overlap_evidence_and_stats_single_rank() -> None:
@@ -782,6 +951,7 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
                 _assert_bitwise_equal(sync_bwd.input_grad, golden_bwd.input_grad)
 
                 for topo_name, node_topo in topologies:
+
                     def shared(x: torch.Tensor, _dtype=dtype) -> torch.Tensor:
                         return (x.to(torch.float32) * 0.25).to(_dtype)
 
@@ -887,7 +1057,9 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
         sync_disp = dispatch(plan, h, transport)
         sync_exp = apply_local_experts(sync_disp, expert_fn)
         sync_capture = _CaptureCombine()
-        return_and_combine(plan, sync_exp, ids, w, mask, transport, combine_adapter=sync_capture)
+        sync_out = return_and_combine(
+            plan, sync_exp, ids, w, mask, transport, combine_adapter=sync_capture
+        )
         assert sync_capture.slots is not None
         sync_bwd = ep_moe_backward(
             plan,
@@ -902,7 +1074,13 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
             other_branch_grads=branches,
         )
 
-        def _bwd_call(num_chunks: int = 2, bad_dy: torch.Tensor | None = None, work=None):
+        def _bwd_call(
+            num_chunks: int = 2,
+            bad_dy: torch.Tensor | None = None,
+            work=None,
+            vjp=expert_vjp_fn,
+            max_inflight: int = 2,
+        ):
             return ep_moe_backward_overlapped(
                 plan,
                 sync_disp,
@@ -910,14 +1088,32 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
                 slot_outputs=sync_capture.slots,
                 topk_ids=ids,
                 topk_weights=w,
-                expert_vjp_fn=expert_vjp_fn,
+                expert_vjp_fn=vjp,
                 valid_mask=mask,
                 transport=transport,
                 other_branch_grads=branches,
                 num_chunks=num_chunks,
-                max_inflight=2,
+                max_inflight=max_inflight,
                 work_per_chunk=work,
             )
+
+        def _fwd_call(expert=expert_fn, max_inflight: int = 2):
+            return ep_moe_forward_overlapped(
+                plan,
+                h,
+                transport,
+                topk_ids=ids,
+                topk_weights=w,
+                expert_fn=expert,
+                valid_mask=mask,
+                output_dtype=torch.float32,
+                num_chunks=2,
+                max_inflight=max_inflight,
+            )
+
+        # Rank that owns at least one receiving local expert (identical on all ranks).
+        col_sums = [sum(plan.global_send_matrix[src][dst] for src in range(2)) for dst in range(2)]
+        fail_rank = next(r for r, count in enumerate(col_sums) if count > 0)
 
         retry = _bwd_call()
         _assert_bitwise_equal(retry.result.input_grad, sync_bwd.input_grad)
@@ -928,6 +1124,43 @@ def _worker_gloo_overlap(rank: int, port: int) -> None:
 
         with pytest.raises(EPPlanError):
             _bwd_call(num_chunks=(2 if rank == 0 else 1))
+        _assert_bitwise_equal(_bwd_call().result.input_grad, sync_bwd.input_grad)
+
+        # One-sided max_inflight=0 on backend/forward paths must abort atomically.
+        started = time.monotonic()
+        with pytest.raises(EPPlanError):
+            _bwd_call(max_inflight=(0 if rank == 0 else 2))
+        assert time.monotonic() - started < 5.0
+        _assert_bitwise_equal(_bwd_call().result.input_grad, sync_bwd.input_grad)
+
+        started = time.monotonic()
+        with pytest.raises(EPPlanError):
+            _fwd_call(max_inflight=(0 if rank == 0 else 2))
+        assert time.monotonic() - started < 5.0
+        _assert_bitwise_equal(_fwd_call().output, sync_out)
+
+        # One-sided expert_fn failure during forward must not hang the peer.
+        def _bad_expert(eid: int, x: torch.Tensor) -> torch.Tensor:
+            if rank == fail_rank:
+                raise RuntimeError("injected one-sided expert_fn failure")
+            return expert_fn(eid, x)
+
+        started = time.monotonic()
+        with pytest.raises(EPPlanError):
+            _fwd_call(expert=_bad_expert)
+        assert time.monotonic() - started < 5.0
+        _assert_bitwise_equal(_fwd_call().output, sync_out)
+
+        # One-sided expert_vjp failure during backward must not hang the peer.
+        def _bad_vjp(eid: int, x: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+            if rank == fail_rank:
+                raise RuntimeError("injected one-sided expert_vjp failure")
+            return expert_vjp_fn(eid, x, grad)
+
+        started = time.monotonic()
+        with pytest.raises(EPPlanError):
+            _bwd_call(vjp=_bad_vjp)
+        assert time.monotonic() - started < 5.0
         _assert_bitwise_equal(_bwd_call().result.input_grad, sync_bwd.input_grad)
 
         def _bad_work(call_idx: int, chunk_idx: int) -> None:
