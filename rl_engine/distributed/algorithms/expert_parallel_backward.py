@@ -62,6 +62,7 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     EPDispatchResult,
     EPPlanError,
     EPTransport,
+    _make_handshake_vector,
     _resolve_transport_for_handshake,
 )
 
@@ -344,15 +345,13 @@ def _backward_handshake(
     local_err_code: int,
     local_err_detail: str,
     plan_fp: int,
-    request_digest: int,
+    request_digest: Any,
     device: torch.device,
 ) -> None:
     """Atomic exchange of error status, stage, plan fingerprint, and forward request."""
     ws = int(transport.world_size)
-    local_vec = torch.tensor(
-        [local_err_code, stage_code, plan_fp, request_digest],
-        dtype=torch.int64,
-        device=device,
+    local_vec = _make_handshake_vector(
+        [local_err_code, stage_code, plan_fp, request_digest], ws, device=device
     )
     gathered = transport.all_gather_int64(local_vec).to("cpu")
     if gathered.size(0) != ws:
@@ -439,7 +438,7 @@ def dispatch_slot_gradients_to_experts(
         local_err_code=err_code,
         local_err_detail=err_detail,
         plan_fp=plan_fp,
-        request_digest=int(handshake_request_digest),
+        request_digest=handshake_request_digest,
         device=plan_device,
     )
     if err_code != _ERR_NONE:
@@ -585,7 +584,7 @@ def return_expert_input_gradients(
         local_err_code=err_code,
         local_err_detail=err_detail,
         plan_fp=plan_fp,
-        request_digest=int(handshake_request_digest),
+        request_digest=handshake_request_digest,
         device=plan_device,
     )
     if err_code != _ERR_NONE:
@@ -769,6 +768,7 @@ def ep_moe_backward(
                 isinstance(dispatch_result.request_digest, bool)
                 or not isinstance(dispatch_result.request_digest, int)
                 or dispatch_result.request_digest == _UNSET_REQUEST_DIGEST
+                or not 0 <= dispatch_result.request_digest < (1 << 63)
             ):
                 raise EPPlanError("dispatch_result has no bound forward request instance digest")
             request_digest = int(dispatch_result.request_digest)

@@ -24,6 +24,7 @@ from rl_engine.distributed.algorithms.expert_parallel import (
     EPPlanError,
     EPTopology,
     SimulatedEPFabric,
+    TorchDistributedEPTransport,
     build_ep_dispatch_plan,
     dispatch,
     apply_local_experts,
@@ -1094,6 +1095,286 @@ def test_backward_rejects_mixed_forward_requests_with_same_routing() -> None:
 
 
 @pytest.mark.unit
+def test_backward_rejects_same_payload_different_forward_experts() -> None:
+    """Two full forwards with identical x/w/route but different expert weights."""
+    world_size = 2
+    num_experts = 2
+    hidden_dim = 1
+    dtype = torch.float32
+    fabric = SimulatedEPFabric(world_size)
+    ids = {
+        0: torch.tensor([[1]], dtype=torch.int64),
+        1: torch.tensor([[0]], dtype=torch.int64),
+    }
+    hidden = torch.ones((1, 1), dtype=dtype)
+    weights = torch.ones((1, 1), dtype=dtype)
+    mask = torch.ones((1, 1), dtype=torch.bool)
+    plans: dict[int, EPDispatchPlan] = {}
+
+    def _build(rank: int) -> None:
+        topo = EPTopology.contiguous(num_experts, world_size, rank)
+        transport = fabric.transport_for_rank(rank)
+        plans[rank] = build_ep_dispatch_plan(
+            topo,
+            ids[rank],
+            topk_weights=weights,
+            valid_mask=mask,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            transport=transport,
+        )
+
+    _run_threaded(world_size, _build)
+    state: dict[tuple[str, int], tuple] = {}
+    for name, multiplier in (("A", 2.0), ("B", 7.0)):
+
+        def _forward(rank: int, _mul=multiplier, _name=name) -> None:
+            plan = plans[rank]
+            transport = fabric.transport_for_rank(rank)
+            disp = dispatch(plan, hidden, transport)
+
+            def expert_fn(eid: int, x: torch.Tensor, _m=_mul) -> torch.Tensor:
+                del eid
+                return (_m * x.to(torch.float32)).to(dtype=x.dtype)
+
+            capture = _CaptureCombine()
+            out = return_and_combine(
+                plan,
+                apply_local_experts(disp, expert_fn),
+                ids[rank],
+                weights,
+                mask,
+                transport,
+                combine_adapter=capture,
+            )
+            assert capture.slots is not None
+            state[(_name, rank)] = (plan, disp, capture.slots, out)
+
+        _run_threaded(world_size, _forward)
+
+    for rank in range(world_size):
+        assert state[("A", rank)][3].item() == 2.0
+        assert state[("B", rank)][3].item() == 7.0
+        assert state[("A", rank)][1].request_digest != state[("B", rank)][1].request_digest
+
+    def _vjp(multiplier: float):
+        def expert_vjp_fn(eid: int, x: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
+            del eid, x
+            return (multiplier * dy.to(torch.float32)).to(dtype=dy.dtype)
+
+        return expert_vjp_fn
+
+    def _mixed_backward(rank: int) -> EPBackwardResult:
+        name = "A" if rank == 0 else "B"
+        multiplier = 2.0 if rank == 0 else 7.0
+        dy_value = 3.0 if rank == 0 else 5.0
+        plan, disp, slots, _ = state[(name, rank)]
+        transport = fabric.transport_for_rank(rank)
+        return ep_moe_backward(
+            plan,
+            disp,
+            grad_output=torch.full_like(hidden, dy_value),
+            slot_outputs=slots,
+            topk_ids=ids[rank],
+            topk_weights=weights,
+            expert_vjp_fn=_vjp(multiplier),
+            valid_mask=mask,
+            transport=transport,
+            output_dtype=dtype,
+        )
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _mixed_backward)
+    assert time.monotonic() - started < 5.0
+
+    for name, multiplier in (("A", 2.0), ("B", 7.0)):
+
+        def _uniform_backward(rank: int, _name=name, _mul=multiplier) -> EPBackwardResult:
+            plan, disp, slots, _ = state[(_name, rank)]
+            dy_value = 3.0 if rank == 0 else 5.0
+            return ep_moe_backward(
+                plan,
+                disp,
+                grad_output=torch.full_like(hidden, dy_value),
+                slot_outputs=slots,
+                topk_ids=ids[rank],
+                topk_weights=weights,
+                expert_vjp_fn=_vjp(_mul),
+                valid_mask=mask,
+                transport=fabric.transport_for_rank(rank),
+                output_dtype=dtype,
+            )
+
+        results = _run_threaded(world_size, _uniform_backward)
+        expected = (multiplier * 3.0, multiplier * 5.0)
+        assert results[0].input_grad.item() == pytest.approx(expected[0])
+        assert results[1].input_grad.item() == pytest.approx(expected[1])
+
+
+@pytest.mark.unit
+def test_low_level_bad_digest_and_transposed_input_regressions() -> None:
+    world_size = 2
+    num_experts = 6
+    hidden_dim = 12
+    top_k = 2
+    dtype = torch.float32
+    fabric = SimulatedEPFabric(world_size, timeout_seconds=3.0)
+    expert_fn, expert_vjp_fn = _make_linear_experts(num_experts, hidden_dim, seed=101)
+    per_rank = _make_scenario("balanced", world_size, num_experts, hidden_dim, top_k, dtype)
+    state: dict[int, tuple] = {}
+
+    def _setup(rank: int) -> None:
+        h, ids, w, mask, dy, branches = per_rank[rank]
+        topo = EPTopology.contiguous(num_experts, world_size, rank)
+        transport = fabric.transport_for_rank(rank)
+        plan = build_ep_dispatch_plan(
+            topo,
+            ids,
+            topk_weights=w,
+            valid_mask=mask,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            transport=transport,
+        )
+        disp = dispatch(plan, h, transport)
+        exp_out = apply_local_experts(disp, expert_fn)
+        capture = _CaptureCombine()
+        out = return_and_combine(plan, exp_out, ids, w, mask, transport, combine_adapter=capture)
+        assert capture.slots is not None
+        state[rank] = (plan, disp, capture.slots, out, h, ids, w, mask, dy, branches)
+
+    _run_threaded(world_size, _setup)
+
+    def _slot_grads(rank: int) -> torch.Tensor:
+        plan = state[rank][0]
+        return torch.zeros(
+            (plan.mappings.num_tokens, plan.mappings.top_k, plan.hidden_dim),
+            dtype=plan.dtype,
+        )
+
+    def _grouped_dx(rank: int) -> torch.Tensor:
+        plan = state[rank][0]
+        return torch.zeros((plan.mappings.total_recv_slots, plan.hidden_dim), dtype=plan.dtype)
+
+    def _bad_low_dispatch(rank: int) -> torch.Tensor:
+        plan = state[rank][0]
+        return dispatch_slot_gradients_to_experts(
+            plan,
+            _slot_grads(rank),
+            fabric.transport_for_rank(rank),
+            request_digest=("bad" if rank == 0 else 5),  # type: ignore[arg-type]
+        )
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _bad_low_dispatch)
+    assert time.monotonic() - started < 5.0
+    clean_dispatch = _run_threaded(
+        world_size,
+        lambda r: dispatch_slot_gradients_to_experts(
+            state[r][0],
+            _slot_grads(r),
+            fabric.transport_for_rank(r),
+            request_digest=7,
+        ),
+    )
+    for rank, out in enumerate(clean_dispatch):
+        plan = state[rank][0]
+        assert out.shape == (plan.mappings.total_recv_slots, plan.hidden_dim)
+
+    def _bad_low_return(rank: int) -> torch.Tensor:
+        plan = state[rank][0]
+        return return_expert_input_gradients(
+            plan,
+            _grouped_dx(rank),
+            fabric.transport_for_rank(rank),
+            request_digest=("bad" if rank == 0 else 5),  # type: ignore[arg-type]
+        )
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _bad_low_return)
+    assert time.monotonic() - started < 5.0
+    clean_return = _run_threaded(
+        world_size,
+        lambda r: return_expert_input_gradients(
+            state[r][0],
+            _grouped_dx(r),
+            fabric.transport_for_rank(r),
+            request_digest=7,
+        ),
+    )
+    for rank, out in enumerate(clean_return):
+        plan = state[rank][0]
+        assert out.shape == (
+            plan.mappings.num_tokens,
+            plan.mappings.top_k,
+            plan.hidden_dim,
+        )
+
+    # High-level tampered digest type aborts atomically too.
+    def _tampered_high(rank: int) -> EPBackwardResult:
+        plan, disp, slots, out, h, ids, weights, mask, dy, branches = state[rank]
+        bad_disp = replace(disp, request_digest="bad")  # type: ignore[arg-type]
+        return ep_moe_backward(
+            plan,
+            bad_disp,
+            grad_output=dy,
+            slot_outputs=slots,
+            topk_ids=ids,
+            topk_weights=weights,
+            expert_vjp_fn=expert_vjp_fn,
+            valid_mask=mask,
+            transport=fabric.transport_for_rank(rank),
+            other_branch_grads=branches,
+            output_dtype=dtype,
+        )
+
+    started = time.monotonic()
+    with pytest.raises(EPPlanError):
+        _run_threaded(world_size, _tampered_high)
+    assert time.monotonic() - started < 5.0
+
+    # Transposed/non-contiguous hidden_states must be accepted without CPU hashing.
+    num_tokens, top_k, hidden_dim = 4, 1, 1
+    topo = EPTopology.contiguous(2, 1, 0)
+    ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int64)
+    weights = torch.ones((num_tokens, top_k), dtype=dtype)
+    mask = torch.ones((num_tokens, top_k), dtype=torch.bool)
+    plan = build_ep_dispatch_plan(
+        topo,
+        ids,
+        topk_weights=weights,
+        valid_mask=mask,
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+        transport=None,
+    )
+    transposed = torch.ones(1, 4).T
+    assert tuple(transposed.shape) == (num_tokens, hidden_dim)
+    disp_t = dispatch(plan, transposed, None)
+    out_t = return_and_combine(
+        plan,
+        apply_local_experts(disp_t, lambda eid, x: x.clone()),
+        ids,
+        weights,
+        mask,
+        None,
+    )
+    disp_c = dispatch(plan, torch.ones(4, 1), None)
+    out_c = return_and_combine(
+        plan,
+        apply_local_experts(disp_c, lambda eid, x: x.clone()),
+        ids,
+        weights,
+        mask,
+        None,
+    )
+    _assert_bitwise_equal(out_t, out_c)
+
+
+@pytest.mark.unit
 def test_backward_rejects_plan_and_dispatch_result_mismatch() -> None:
     num_experts = 4
     hidden_dim = 8
@@ -1298,6 +1579,25 @@ def _worker_gloo_backward(rank: int, port: int) -> None:
                         output_dtype=dtype,
                     )
                     _assert_bitwise_equal(retry.input_grad, golden.input_grad)
+        # Low-level malformed digest must reject all ranks over Gloo and retry cleanly.
+        low_slots = torch.zeros(
+            (plan.mappings.num_tokens, plan.mappings.top_k, plan.hidden_dim),
+            dtype=plan.dtype,
+        )
+        low_failed = False
+        try:
+            dispatch_slot_gradients_to_experts(
+                plan,
+                low_slots,
+                transport,
+                request_digest=("bad" if rank == 0 else 5),  # type: ignore[arg-type]
+            )
+        except EPPlanError:
+            low_failed = True
+        assert low_failed
+        dist.barrier()
+        retry_low = dispatch_slot_gradients_to_experts(plan, low_slots, transport, request_digest=7)
+        assert retry_low.shape == (plan.mappings.total_recv_slots, plan.hidden_dim)
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -1308,6 +1608,62 @@ def _worker_gloo_backward(rank: int, port: int) -> None:
 def test_gloo_multirank_ep_backward_parity() -> None:
     port = _find_free_port()
     mp.spawn(_worker_gloo_backward, args=(port,), nprocs=2, join=True)
+
+
+def _worker_gloo_wrong_stage(rank: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(
+        "gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        transport = TorchDistributedEPTransport(device="cpu")
+        topo = EPTopology.contiguous(2, 2, rank)
+        ids = torch.tensor([[1 if rank == 0 else 0]], dtype=torch.int64)
+        weights = torch.ones((1, 1), dtype=torch.float32)
+        mask = torch.ones((1, 1), dtype=torch.bool)
+        hidden = torch.ones((1, 1), dtype=torch.float32)
+        plan = build_ep_dispatch_plan(
+            topo,
+            ids,
+            topk_weights=weights,
+            valid_mask=mask,
+            hidden_dim=1,
+            dtype=torch.float32,
+            transport=transport,
+        )
+        failed = False
+        try:
+            if rank == 0:
+                dispatch(plan, hidden, transport)
+            else:
+                dispatch_slot_gradients_to_experts(
+                    plan,
+                    torch.zeros((1, 1, 1), dtype=torch.float32),
+                    transport,
+                    request_digest=123,
+                )
+        except EPPlanError:
+            failed = True
+        assert failed, "wrong-stage unified handshake must raise EPPlanError"
+        dist.barrier()
+        # Clean retry with matching stages succeeds.
+        disp = dispatch(plan, hidden, transport)
+        assert disp.expert_inputs.shape == (1, 1)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.ws2
+@pytest.mark.skipif(_EXTERNAL_WORLD_SIZE != 1, reason="Self-spawns 2-rank Gloo processes")
+def test_gloo_wrong_stage_handshakes_fail_closed_without_abort() -> None:
+    port = _find_free_port()
+    mp.spawn(_worker_gloo_wrong_stage, args=(port,), nprocs=2, join=True)
 
 
 # ---------------------------------------------------------------------------

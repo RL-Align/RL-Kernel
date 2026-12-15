@@ -23,6 +23,7 @@ This module implements RL-Kernel issue #563 Task 24:
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1152,41 +1153,78 @@ class EPDispatchResult:
 
 
 _UNSET_REQUEST_DIGEST = -1
+_STAGE_DISPATCH_INSTANCE = 30
+_HANDSHAKE_PAD_LEN = 12
 
 
-def _tensor_content_digest(tensor: torch.Tensor) -> bytes:
-    """Stable digest of a tensor's dtype, shape, and raw bytes (device-independent)."""
-    cpu = tensor.detach().to("cpu").contiguous()
-    digest = hashlib.sha256()
-    digest.update(f"{cpu.dtype}:{tuple(cpu.shape)}:".encode("ascii"))
-    if cpu.numel() > 0:
-        raw = cpu.view(torch.uint8)
-        try:
-            digest.update(raw.numpy().tobytes())
-        except Exception:
-            digest.update(bytes(raw.tolist()))
-    return digest.digest()
+def _normalize_handshake_int64(value: Any) -> int:
+    """Safely encode an arbitrary metadata value into a torch.int64 slot."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    if -(1 << 63) <= value < (1 << 63):
+        return value
+    return value & ((1 << 63) - 1)
 
 
-def _local_request_digest(hidden_states: torch.Tensor, plan: EPDispatchPlan) -> int:
-    """Stable 63-bit digest of one rank's local forward request payload and route."""
-    mappings = plan.mappings
-    digest = hashlib.sha256()
-    digest.update(
-        f"ep_request_v1:{plan.plan_fingerprint()}:{mappings.topology.signature_hash()}:".encode(
-            "ascii"
+def _handshake_vector_length(world_size: int) -> int:
+    """Single fixed handshake vector length shared by all EP handshake stages."""
+    ws = int(world_size)
+    if ws < 1:
+        raise EPPlanError(f"world_size must be >= 1; got {world_size!r}")
+    return _HANDSHAKE_PAD_LEN + ws
+
+
+def _make_handshake_vector(
+    values: Sequence[Any], world_size: int, *, device: torch.device
+) -> torch.Tensor:
+    """Build a fixed-length int64 handshake vector (padded with zeros)."""
+    length = _handshake_vector_length(world_size)
+    if len(values) > length:
+        raise EPPlanError(
+            f"handshake payload length ({len(values)}) exceeds fixed vector length ({length})"
         )
+    padded = [_normalize_handshake_int64(value) for value in values]
+    padded.extend([0] * (length - len(padded)))
+    return torch.tensor(padded, dtype=torch.int64, device=device)
+
+
+def _exchange_request_instance_digest(
+    transport: EPTransport, plan_fp: int, *, device: torch.device
+) -> int:
+    """Agree on a fresh random forward-instance digest for this dispatch call.
+
+    Every rank contributes a fresh 63-bit random nonce (no tensor content hashing or
+    host copies), exchanged in a fixed-length stage-tagged handshake so distinct
+    forward executions always get distinct cross-rank consistent instance ids.
+    """
+    ws = int(transport.world_size)
+    nonce = int.from_bytes(os.urandom(8), "big") & ((1 << 63) - 1)
+    local_vec = _make_handshake_vector(
+        [_ERR_NONE, _STAGE_DISPATCH_INSTANCE, plan_fp, nonce], ws, device=device
     )
-    digest.update(_tensor_content_digest(hidden_states))
-    return int.from_bytes(digest.digest()[:8], "big") & ((1 << 63) - 1)
-
-
-def _combine_request_digests(local_digests: Sequence[int], plan_fp: int) -> int:
-    """Combine ordered per-rank local digests into a cross-rank request instance digest."""
+    gathered = transport.all_gather_int64(local_vec).to("cpu")
+    if gathered.size(0) != ws:
+        raise EPPlanError("dispatch instance handshake returned inconsistent rank count")
+    err_ranks = [
+        (r, int(gathered[r, 0].item()))
+        for r in range(ws)
+        if int(gathered[r, 0].item()) != _ERR_NONE
+    ]
+    if err_ranks:
+        raise EPPlanError(f"dispatch instance handshake failed across ranks: {err_ranks}")
+    stages = [int(gathered[r, 1].item()) for r in range(ws)]
+    if len(set(stages)) != 1:
+        raise EPPlanError(f"Cross-rank EP collective stage mismatch: per-rank stage_codes={stages}")
+    fps = [int(gathered[r, 2].item()) for r in range(ws)]
+    if len(set(fps)) != 1:
+        raise EPPlanError(
+            f"Cross-rank EP dispatch plan fingerprint mismatch: per-rank values={fps}"
+        )
+    nonces = [int(gathered[r, 3].item()) for r in range(ws)]
     digest = hashlib.sha256()
-    digest.update(f"ep_request_global_v1:{plan_fp}:".encode("ascii"))
-    for value in local_digests:
-        digest.update(str(int(value)).encode("ascii"))
+    digest.update(f"ep_request_instance_v1:{plan_fp}:".encode("ascii"))
+    for value in nonces:
+        digest.update(str(value).encode("ascii"))
         digest.update(b",")
     return int.from_bytes(digest.digest()[:8], "big") & ((1 << 63) - 1)
 
@@ -1208,9 +1246,7 @@ def _atomic_pre_transport_handshake(
     with :class:`EPPlanError` instead of timing out peers.
     """
     ws = transport.world_size
-    local_vec = torch.tensor(
-        [local_err_code, stage_code, plan_fp], dtype=torch.int64, device=device
-    )
+    local_vec = _make_handshake_vector([local_err_code, stage_code, plan_fp], ws, device=device)
     gathered = transport.all_gather_int64(local_vec).to("cpu")
 
     err_ranks = [
@@ -1465,7 +1501,7 @@ def build_ep_dispatch_plan(
         hidden_dim if (not isinstance(hidden_dim, bool) and isinstance(hidden_dim, int)) else -1
     )
 
-    local_meta = torch.tensor(
+    local_meta = _make_handshake_vector(
         [
             err_code,
             topo_ws,
@@ -1479,7 +1515,7 @@ def build_ep_dispatch_plan(
             local_route_digest,
             *send_rank_counts,
         ],
-        dtype=torch.int64,
+        ws,
         device=device,
     )
     gathered_meta = resolved_transport.all_gather_int64(local_meta).to("cpu")
@@ -1614,7 +1650,6 @@ def dispatch(
     err_detail = ""
     plan_fp = -1
     plan_device = torch.device("cpu")
-    local_request_digest = _UNSET_REQUEST_DIGEST
 
     if not isinstance(plan, EPDispatchPlan):
         err_code = _ERR_PLAN_INVARIANT
@@ -1659,12 +1694,6 @@ def dispatch(
             err_detail = (
                 f"hidden_states device ({hidden_states.device}) != plan device ({plan_device})"
             )
-        if err_code == _ERR_NONE:
-            try:
-                local_request_digest = _local_request_digest(hidden_states, plan)
-            except Exception as exc:
-                err_code = _ERR_PLAN_INVARIANT
-                err_detail = f"failed to compute forward request digest: {exc}"
 
     _atomic_pre_transport_handshake(
         resolved_transport,
@@ -1675,15 +1704,9 @@ def dispatch(
         plan_fp=plan_fp,
         device=plan_device,
     )
-    if resolved_transport.world_size > 1:
-        local_vec = torch.tensor([local_request_digest], dtype=torch.int64, device=plan_device)
-        gathered = resolved_transport.all_gather_int64(local_vec).to("cpu")
-        if gathered.size(0) != resolved_transport.world_size:
-            raise EPPlanError("dispatch request-digest exchange returned inconsistent rank count")
-        digest_list = [int(gathered[r, 0].item()) for r in range(resolved_transport.world_size)]
-    else:
-        digest_list = [int(local_request_digest)]
-    request_digest = _combine_request_digests(digest_list, plan_fp)
+    request_digest = _exchange_request_instance_digest(
+        resolved_transport, plan_fp, device=plan_device
+    )
 
     mappings = plan.mappings
     if dispatch_adapter is None:
