@@ -109,9 +109,10 @@ def main() -> None:
         )
     ax2.grid(axis="x", alpha=0.3)
 
+    prs = ", ".join(f"#{number}" for number in report["primary_cuda_prs"])
     fig.suptitle(
-        f"Kimi-K3.1 Framework Support Gate (Primary CUDA: {report['primary_cuda_framework']} "
-        f"PRs {report['primary_cuda_prs']}, SHA {report['primary_cuda_sha'][:10]})",
+        f"Kimi-K3.1 ({report['snapshot_date']}) Primary CUDA: {report['primary_cuda_framework']} "
+        f"PRs {prs}, SHA {report['primary_cuda_sha'][:10]}",
         fontsize=12.0,
         fontweight="bold",
     )

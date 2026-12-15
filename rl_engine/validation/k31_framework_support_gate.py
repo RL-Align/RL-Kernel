@@ -2,7 +2,7 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Kimi-K3.1 framework support gate (RFC #924 item 02).
 
-Records exact live Miles, verl, and Vime support across model definition,
+Records the audited snapshot of Miles, verl, and Vime support across model definition,
 training, rollout, weight sync, multi-node orchestration, and LoRA by source
 tier (`main` vs `pr` / `draft_pr` vs `custom_image`) and selects the primary
 reproducible CUDA revision (`radixark/miles` PR #4667 stacked on PR #4666)
@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from types import MappingProxyType
 from typing import Any
 
@@ -53,6 +54,7 @@ class FrameworkRevisionRecord:
     capabilities: Mapping[str, str]
     key_evidence_files: tuple[str, ...]
     notes: str
+    snapshot_date: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "capabilities", MappingProxyType(dict(self.capabilities)))
@@ -67,7 +69,7 @@ class FrameworkRevisionRecord:
                 raise FrameworkSupportGateError(
                     f"invalid support tier {tier!r} on {self.framework}.{axis}"
                 )
-        if self.role == "primary_cuda" or self.framework == "verl":
+        if self.role != "future_gate":
             for sha in (self.main_head_sha, self.pinned_head_sha):
                 if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
                     raise FrameworkSupportGateError(f"{self.role} must pin a full 40-char hex SHA")
@@ -91,6 +93,7 @@ class FrameworkRevisionRecord:
     def to_dict(self) -> dict[str, Any]:
         return {
             "framework": self.framework,
+            "snapshot_date": self.snapshot_date,
             "repo": self.repo,
             "role": self.role,
             "backend": self.backend,
@@ -108,9 +111,10 @@ class FrameworkRevisionRecord:
         }
 
 
-# Live snapshot audited 2026-12-07 via GitHub API against radixark/miles & verl-project/verl
+# Snapshot audited 2026-12-07 via GitHub API against radixark/miles & verl-project/verl
 K31_FRAMEWORK_RECORDS: tuple[FrameworkRevisionRecord, ...] = (
     FrameworkRevisionRecord(
+        snapshot_date="2026-12-07",
         framework="miles",
         repo="radixark/miles",
         role="primary_cuda",
@@ -147,6 +151,7 @@ K31_FRAMEWORK_RECORDS: tuple[FrameworkRevisionRecord, ...] = (
         ),
     ),
     FrameworkRevisionRecord(
+        snapshot_date="2026-12-07",
         framework="verl",
         repo="verl-project/verl",
         role="secondary_rocm_comparator",
@@ -179,6 +184,7 @@ K31_FRAMEWORK_RECORDS: tuple[FrameworkRevisionRecord, ...] = (
         ),
     ),
     FrameworkRevisionRecord(
+        snapshot_date="2026-12-07",
         framework="vime",
         repo="RL-Align/vime",
         role="future_gate",
@@ -221,7 +227,7 @@ def select_primary_cuda_framework(
             f"expected exactly 1 primary_cuda record, found {len(primaries)}"
         )
     chosen = primaries[0]
-    if chosen.is_draft_pr or len(chosen.pinned_head_sha) != 40:
+    if chosen.is_draft_pr or not re.fullmatch(r"[0-9a-fA-F]{40}", chosen.pinned_head_sha):
         raise FrameworkSupportGateError("primary_cuda must pin a non-draft 40-char revision")
     return chosen
 
@@ -229,7 +235,7 @@ def select_primary_cuda_framework(
 def validate_framework_support_gate(
     records: tuple[FrameworkRevisionRecord, ...] = K31_FRAMEWORK_RECORDS,
 ) -> dict[str, Any]:
-    """Validate completeness, non-merged honesty, and primary selection invariants."""
+    """Validate a dated snapshot offline. PR status reflects the audit date only."""
     by_name = {r.framework: r for r in records}
     if len(by_name) != len(records):
         raise FrameworkSupportGateError("duplicate framework name")
@@ -251,7 +257,17 @@ def validate_framework_support_gate(
     if any(t != "unsupported" for t in vime.capabilities.values()):
         raise FrameworkSupportGateError("vime must remain unsupported until G5 smoke evidence")
 
+    snapshot = primary.snapshot_date
+    if not snapshot or any(r.snapshot_date != snapshot for r in records):
+        raise FrameworkSupportGateError("records must share one snapshot date")
+    try:
+        if date.fromisoformat(snapshot).isoformat() != snapshot:
+            raise ValueError
+    except ValueError as exc:
+        raise FrameworkSupportGateError("invalid snapshot date, expected YYYY-MM-DD") from exc
+
     return {
+        "snapshot_date": snapshot,
         "schema_version": FRAMEWORK_SUPPORT_GATE_SCHEMA_VERSION,
         "primary_cuda_framework": primary.framework,
         "primary_cuda_sha": primary.pinned_head_sha,

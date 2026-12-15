@@ -18,13 +18,15 @@ from rl_engine.validation.k31_framework_support_gate import (
 )
 
 
-def test_framework_support_gate_validates_live_pinned_revisions():
+def test_framework_support_gate_validates_snapshot_revisions():
     report = validate_framework_support_gate()
     assert report["primary_cuda_framework"] == "miles"
     assert report["primary_cuda_prs"] == [4666, 4667]
-    assert len(report["primary_cuda_sha"]) == 40
+    assert report["primary_cuda_sha"] == "e48b55133a96758c4c3de47a21c4aa14882faa47"
     assert report["secondary_rocm_framework"] == "verl"
-    assert len(report["secondary_rocm_sha"]) == 40
+    assert report["secondary_rocm_sha"] == "d070603b11e0727603707571ef021ffdb40c1277"
+    assert report["snapshot_date"] == "2026-12-07"
+    assert all(r["snapshot_date"] == report["snapshot_date"] for r in report["records"])
     assert len(report["records"]) == 3
 
     by_name = {r["framework"]: r for r in report["records"]}
@@ -120,3 +122,20 @@ def test_gate_rejects_duplicate_and_mislabeled_records():
         validate_framework_support_gate((replace(miles, merged_to_main=True), verl, vime))
     with pytest.raises(FrameworkSupportGateError, match="draft ROCm"):
         validate_framework_support_gate((miles, replace(verl, role="future_gate"), vime))
+
+
+def test_pinning_follows_role():
+    _, comparator, future = K31_FRAMEWORK_RECORDS
+    with pytest.raises(FrameworkSupportGateError, match="hex SHA"):
+        replace(comparator, framework="other", pinned_head_sha="z" * 40)
+    assert replace(future, framework="verl").role == "future_gate"
+
+
+def test_snapshot_date_is_consistent():
+    miles, verl, vime = K31_FRAMEWORK_RECORDS
+    with pytest.raises(FrameworkSupportGateError, match="share one snapshot date"):
+        validate_framework_support_gate((miles, replace(verl, snapshot_date=None), vime))
+    with pytest.raises(FrameworkSupportGateError, match="invalid snapshot date"):
+        validate_framework_support_gate(
+            tuple(replace(r, snapshot_date="2026-02-30") for r in K31_FRAMEWORK_RECORDS)
+        )
