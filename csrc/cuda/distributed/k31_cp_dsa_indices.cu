@@ -6,6 +6,8 @@
 // (RFC #924 item 34).
 
 #include <cuda.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <torch/extension.h>
@@ -26,7 +28,7 @@ constexpr int64_t kMaxGlobalKeyId = (1LL << 31) - 1;
 // Bijection from IEEE-754 float to uint32_t preserving total order (-inf .. +inf).
 // NaNs are mapped to 0 (same as -inf) and rejected upstream by invalid mask.
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
-    uint32_t bits = __float_as_uint(v);
+    uint32_t bits = v == 0.0f ? 0u : __float_as_uint(v);
     uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return bits ^ mask;
 }
@@ -479,8 +481,8 @@ __global__ void k31_cp_kda_handoff_f32_generic_kernel(
     int64_t cp_world,
     int64_t bhdk,
     int64_t dv) {
-    const int64_t row = blockIdx.y;
-    const int64_t col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t row = blockIdx.x;
+    const int64_t col = static_cast<int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
     if (row >= bhdk || col >= dv) {
         return;
     }
@@ -510,6 +512,7 @@ std::vector<torch::Tensor> k31_cp_zigzag_index_map(
     TORCH_CHECK(cp_world >= 1, "cp_world must be >= 1");
     TORCH_CHECK(cp_rank >= 0 && cp_rank < cp_world, "cp_rank out of range");
 
+    const c10::cuda::CUDAGuard guard(cu_seqlens.device());
     const int64_t num_seqs = cu_seqlens.size(0) - 1;
     auto cu_cpu = cu_seqlens.cpu();
     const int64_t* cu_ptr = cu_cpu.data_ptr<int64_t>();
@@ -565,6 +568,7 @@ std::vector<torch::Tensor> k31_cp_zigzag_index_map(
             out_gather_idx.data_ptr<int64_t>());
     }
 
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_global_ids, out_seq_ids, out_pos_in_seq, out_gather_idx};
 }
 
@@ -575,6 +579,8 @@ std::vector<torch::Tensor> k31_cp_exact_topk_merge(
     c10::optional<torch::Tensor> valid_min_id,
     c10::optional<torch::Tensor> valid_max_id) {
     TORCH_CHECK(cand_scores.is_cuda() && cand_global_ids.is_cuda(), "inputs must be CUDA tensors");
+    const c10::cuda::CUDAGuard guard(cand_scores.device());
+    TORCH_CHECK(cand_scores.device() == cand_global_ids.device(), "candidate device mismatch");
     TORCH_CHECK(cand_scores.is_contiguous() && cand_global_ids.is_contiguous(), "inputs must be contiguous");
     TORCH_CHECK(cand_scores.dim() == 2 && cand_global_ids.dim() == 2, "inputs must be 2D [Q, M]");
     TORCH_CHECK(cand_scores.sizes() == cand_global_ids.sizes(), "scores and ids must match shape");
@@ -590,13 +596,13 @@ std::vector<torch::Tensor> k31_cp_exact_topk_merge(
     torch::Tensor min_c, max_c;
     if (valid_min_id.has_value() && valid_min_id->numel() > 0) {
         min_c = valid_min_id->contiguous();
-        TORCH_CHECK(min_c.is_cuda() && min_c.scalar_type() == torch::kInt64 && min_c.size(0) == num_queries,
+        TORCH_CHECK(min_c.device() == cand_scores.device() && min_c.dim() == 1 && min_c.scalar_type() == torch::kInt64 && min_c.size(0) == num_queries,
                     "valid_min_id must be CUDA int64 [Q]");
         min_ptr = min_c.data_ptr<int64_t>();
     }
     if (valid_max_id.has_value() && valid_max_id->numel() > 0) {
         max_c = valid_max_id->contiguous();
-        TORCH_CHECK(max_c.is_cuda() && max_c.scalar_type() == torch::kInt64 && max_c.size(0) == num_queries,
+        TORCH_CHECK(max_c.device() == cand_scores.device() && max_c.dim() == 1 && max_c.scalar_type() == torch::kInt64 && max_c.size(0) == num_queries,
                     "valid_max_id must be CUDA int64 [Q]");
         max_ptr = max_c.data_ptr<int64_t>();
     }
@@ -620,6 +626,7 @@ std::vector<torch::Tensor> k31_cp_exact_topk_merge(
         out_scores.data_ptr<float>(),
         out_ids.data_ptr<int64_t>());
 
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_scores, out_ids};
 }
 
@@ -628,6 +635,8 @@ std::vector<torch::Tensor> k31_cp_kda_state_handoff(
     torch::Tensor chunk_state,
     c10::optional<torch::Tensor> init_state) {
     TORCH_CHECK(chunk_decay.is_cuda() && chunk_state.is_cuda(), "inputs must be CUDA tensors");
+    const c10::cuda::CUDAGuard guard(chunk_decay.device());
+    TORCH_CHECK(chunk_decay.device() == chunk_state.device(), "state device mismatch");
     TORCH_CHECK(chunk_decay.is_contiguous() && chunk_state.is_contiguous(), "inputs must be contiguous");
     TORCH_CHECK(chunk_decay.scalar_type() == torch::kFloat32, "chunk_decay must be float32");
     TORCH_CHECK(chunk_state.scalar_type() == torch::kFloat32, "chunk_state must be float32");
@@ -648,7 +657,7 @@ std::vector<torch::Tensor> k31_cp_kda_state_handoff(
     torch::Tensor init_c;
     if (init_state.has_value() && init_state->numel() > 0) {
         init_c = init_state->contiguous();
-        TORCH_CHECK(init_c.is_cuda() && init_c.scalar_type() == torch::kFloat32, "init_state must be CUDA float32");
+        TORCH_CHECK(init_c.device() == chunk_decay.device() && init_c.scalar_type() == torch::kFloat32, "init_state must be CUDA float32");
         TORCH_CHECK(
             init_c.sizes() == torch::IntArrayRef({b_sz, heads, dk, dv}),
             "init_state must have shape [B, H, D_k, D_v]");
@@ -701,13 +710,14 @@ std::vector<torch::Tensor> k31_cp_kda_state_handoff(
                 bhdk,
                 dv_vec4);
         }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         return {out_shard_init, out_final};
     }
 
     constexpr int kThreads = 128;
     dim3 grid(
-        static_cast<unsigned int>((dv + kThreads - 1) / kThreads),
-        static_cast<unsigned int>(bhdk));
+        static_cast<unsigned int>(bhdk),
+        static_cast<unsigned int>((dv + kThreads - 1) / kThreads));
     k31_cp_kda_handoff_f32_generic_kernel<<<grid, kThreads, 0, stream>>>(
         chunk_decay.data_ptr<float>(),
         chunk_state.data_ptr<float>(),
@@ -717,5 +727,6 @@ std::vector<torch::Tensor> k31_cp_kda_state_handoff(
         cp_world,
         bhdk,
         dv);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {out_shard_init, out_final};
 }
