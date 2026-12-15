@@ -37,6 +37,8 @@ def _sync_batch(version: int = 7, backend: str = "cuda") -> TrainerModeBatchCont
 def test_sync_colocate_passes_strict_gate_and_roundtrips(backend: str) -> None:
     batch = _sync_batch(version=5, backend=backend)
     assert batch.policy.strict_gate_eligible is True
+    assert batch.policy.requires_single_version_per_sample is True
+    assert batch.policy.requires_per_token_policy_version is False
     assert batch.unique_batch_versions == (5,)
     assert batch.max_token_staleness == 0
 
@@ -55,14 +57,24 @@ def test_sync_colocate_rejects_unacked_or_mismatched_versions() -> None:
             rollout_weight_version=5,
             refit_acked=False,
             samples=(sample,),
+            weight_sha256=SHA,
         )
-    with pytest.raises(ContractResolveError, match="actor_weight_version"):
+    with pytest.raises(ContractResolveError, match="requires weight_sha256"):
+        TrainerModeBatchContract(
+            mode=TrainerMode.SYNC_COLOCATE,
+            actor_weight_version=5,
+            rollout_weight_version=5,
+            refit_acked=True,
+            samples=(sample,),
+        )
+    with pytest.raises(ContractResolveError, match="requires actor_weight_version"):
         TrainerModeBatchContract(
             mode=TrainerMode.SYNC_COLOCATE,
             actor_weight_version=6,
             rollout_weight_version=5,
             refit_acked=True,
-            samples=(sample,),
+            samples=(SamplePolicyVersions.uniform("s0", 3, 6),),
+            weight_sha256=SHA,
         )
     with pytest.raises(ContractResolveError, match="multiple active policy versions"):
         TrainerModeBatchContract(
@@ -77,6 +89,7 @@ def test_sync_colocate_rejects_unacked_or_mismatched_versions() -> None:
                     active_mask=(True, True, False),
                 ),
             ),
+            weight_sha256=SHA,
         )
     with pytest.raises(ContractResolveError, match="version 4 != actor_weight_version 5"):
         TrainerModeBatchContract(
@@ -85,14 +98,16 @@ def test_sync_colocate_rejects_unacked_or_mismatched_versions() -> None:
             rollout_weight_version=5,
             refit_acked=True,
             samples=(SamplePolicyVersions.uniform("s0", 3, 4),),
+            weight_sha256=SHA,
         )
 
 
 @pytest.mark.parametrize("mode", [TrainerMode.COLOCATE_ASYNC, TrainerMode.OFF_POLICY])
 def test_async_modes_record_per_token_versions_and_fail_strict_gate(mode: TrainerMode) -> None:
+    # Inactive token carries a distinct valid version (9) to prove active_mask excludes it
     s0 = SamplePolicyVersions(
         sample_id="s0",
-        token_policy_versions=(3, 3, 5, -1),
+        token_policy_versions=(3, 3, 5, 9),
         active_mask=(True, True, True, False),
     )
     s1 = SamplePolicyVersions(
@@ -108,6 +123,7 @@ def test_async_modes_record_per_token_versions_and_fail_strict_gate(mode: Traine
         samples=(s0, s1),
     )
     assert batch.policy.strict_gate_eligible is False
+    assert batch.policy.requires_single_version_per_sample is False
     assert batch.policy.requires_per_token_policy_version is True
     assert batch.unique_batch_versions == (3, 4, 5)
     assert batch.max_token_staleness == 3
@@ -194,4 +210,5 @@ def test_tampered_derived_labels_and_invalid_fields_fail_closed() -> None:
                 SamplePolicyVersions.uniform("dup", 2, 1),
                 SamplePolicyVersions.uniform("dup", 2, 1),
             ),
+            weight_sha256=SHA,
         )

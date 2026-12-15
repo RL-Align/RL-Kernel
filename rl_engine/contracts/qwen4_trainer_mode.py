@@ -245,6 +245,10 @@ class TrainerModeBatchContract:
     def _validate_sync_colocate(self) -> None:
         if not self.refit_acked:
             raise ContractResolveError("sync_colocate requires refit_acked=True")
+        if self.weight_sha256 is None:
+            raise ContractResolveError(
+                "sync_colocate requires weight_sha256 to bind the refit weight snapshot"
+            )
         if self.actor_weight_version != self.rollout_weight_version:
             raise ContractResolveError(
                 f"sync_colocate requires actor_weight_version ({self.actor_weight_version}) == "
