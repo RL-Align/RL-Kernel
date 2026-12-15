@@ -1094,12 +1094,14 @@ def _run_cp_merge_case(
     ) + count_raw_bit_mismatches(merged_lse_dev, repeat_lse_dev)
     total_bits = transport_out_bits + transport_lse_bits + same_dev_bits + repeat_bits
 
-    # Axis 2 (Accuracy): local LSE exactness + merged out/LSE vs CPU FP64 reference.
+    # Axis 2 (Accuracy): local LSE exactness + primary & repeated merged out/LSE vs FP64.
     gathered_lse_cpu = gathered_lse.detach().to("cpu")
     gathered_out_cpu = gathered_out.detach().to("cpu")
     fp64_out, fp64_lse = independent_cpu_fp64_cp_merge(all_partials_cpu)
     merged_out_cpu = merged_out_dev.detach().to("cpu")
     merged_lse_cpu = merged_lse_dev.detach().to("cpu")
+    repeat_out_cpu = repeat_out_dev.detach().to("cpu")
+    repeat_lse_cpu = repeat_lse_dev.detach().to("cpu")
 
     cp_nonfinite_count = (
         sum(
@@ -1113,6 +1115,10 @@ def _run_cp_merge_case(
         )
         + count_unexpected_nonfinite(merged_out_cpu, fp64_out, allow_matching_neginf=False)
         + count_unexpected_nonfinite(merged_lse_cpu, fp64_lse, allow_matching_neginf=True)
+        + count_unexpected_nonfinite(repeat_out_cpu, fp64_out, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(repeat_lse_cpu, fp64_lse, allow_matching_neginf=True)
+        + count_unexpected_nonfinite(repeat_out_cpu, merged_out_cpu, allow_matching_neginf=False)
+        + count_unexpected_nonfinite(repeat_lse_cpu, merged_lse_cpu, allow_matching_neginf=True)
     )
     total_bits = max(total_bits, cp_nonfinite_count)
 
@@ -1134,12 +1140,49 @@ def _run_cp_merge_case(
     abs_lse, rel_lse = compute_accuracy_metrics(
         merged_lse_cpu, fp64_lse, allow_matching_neginf=True
     )
+    abs_rep_out, rel_rep_out = compute_accuracy_metrics(
+        repeat_out_cpu, fp64_out, allow_matching_neginf=False
+    )
+    abs_rep_lse, rel_rep_lse = compute_accuracy_metrics(
+        repeat_lse_cpu, fp64_lse, allow_matching_neginf=True
+    )
+    abs_rep_vs_m_out, rel_rep_vs_m_out = compute_accuracy_metrics(
+        repeat_out_cpu, merged_out_cpu, allow_matching_neginf=False
+    )
+    abs_rep_vs_m_lse, rel_rep_vs_m_lse = compute_accuracy_metrics(
+        repeat_lse_cpu, merged_lse_cpu, allow_matching_neginf=True
+    )
     max_abs = _safe_max_diff(
-        [abs_out, abs_lse, *(d[0] for d in local_lse_diffs), *(d[0] for d in local_out_diffs)]
+        [
+            abs_out,
+            abs_lse,
+            abs_rep_out,
+            abs_rep_lse,
+            abs_rep_vs_m_out,
+            abs_rep_vs_m_lse,
+            *(d[0] for d in local_lse_diffs),
+            *(d[0] for d in local_out_diffs),
+        ]
     )
     max_rel = _safe_max_diff(
-        [rel_out, rel_lse, *(d[1] for d in local_lse_diffs), *(d[1] for d in local_out_diffs)]
+        [
+            rel_out,
+            rel_lse,
+            rel_rep_out,
+            rel_rep_lse,
+            rel_rep_vs_m_out,
+            rel_rep_vs_m_lse,
+            *(d[1] for d in local_lse_diffs),
+            *(d[1] for d in local_out_diffs),
+        ]
     )
+
+    def _lse_allclose(actual_lse: torch.Tensor, ref_lse: torch.Tensor) -> bool:
+        a64 = actual_lse.to(torch.float64)
+        both_neginf = torch.isneginf(a64) & torch.isneginf(ref_lse)
+        safe_a = torch.where(both_neginf, torch.zeros_like(ref_lse), a64)
+        safe_r = torch.where(both_neginf, torch.zeros_like(ref_lse), ref_lse)
+        return bool(torch.allclose(safe_a, safe_r, atol=cp_tol.lse_atol, rtol=cp_tol.lse_rtol))
 
     out_close = bool(
         torch.allclose(
@@ -1149,20 +1192,24 @@ def _run_cp_merge_case(
             rtol=cp_tol.out_rtol,
         )
     )
-    both_neginf_lse = torch.isneginf(merged_lse_cpu.to(torch.float64)) & torch.isneginf(fp64_lse)
-    safe_lse_a = torch.where(
-        both_neginf_lse, torch.zeros_like(fp64_lse), merged_lse_cpu.to(torch.float64)
+    repeat_out_close = bool(
+        torch.allclose(
+            repeat_out_cpu.to(torch.float64),
+            fp64_out,
+            atol=cp_tol.out_atol,
+            rtol=cp_tol.out_rtol,
+        )
     )
-    safe_lse_r = torch.where(both_neginf_lse, torch.zeros_like(fp64_lse), fp64_lse)
-    lse_close = bool(
-        torch.allclose(safe_lse_a, safe_lse_r, atol=cp_tol.lse_atol, rtol=cp_tol.lse_rtol)
-    )
+    lse_close = _lse_allclose(merged_lse_cpu, fp64_lse)
+    repeat_lse_close = _lse_allclose(repeat_lse_cpu, fp64_lse)
     local_lse_exact = transport_lse_bits == 0
     accuracy_passed = (
         cp_nonfinite_count == 0
         and math.isfinite(max_abs)
         and out_close
+        and repeat_out_close
         and lse_close
+        and repeat_lse_close
         and local_lse_exact
     )
     passed = accuracy_passed and (total_bits == 0 if topology.strict else True)

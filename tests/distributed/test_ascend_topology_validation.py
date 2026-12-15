@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import subprocess
 import sys
 import time
@@ -1806,7 +1805,13 @@ AscendDeterministicCollective.reduce_scatter = _nan_rs
         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
 
-    data = json.loads(report_json.read_text(encoding="utf-8"))
+    raw_json_text = report_json.read_text(encoding="utf-8")
+    assert "Infinity" not in raw_json_text
+    assert "NaN" not in raw_json_text
+    data = json.loads(raw_json_text)
+    # Strict RFC 8259 JSON round-trip with allow_nan=False must succeed.
+    json.dumps(data, allow_nan=False)
+
     assert data["strict"] is False
     assert data["summary"]["overall_passed"] is False
     assert data["summary"]["validated_count"] == 0
@@ -1814,7 +1819,9 @@ AscendDeterministicCollective.reduce_scatter = _nan_rs
 
     failed_cfg = data["failed_configurations"][0]
     assert failed_cfg["total_bit_mismatches"] > 0
-    assert math.isinf(failed_cfg["max_abs_diff"])
+    assert failed_cfg["max_abs_diff"] is None
+    assert failed_cfg["has_unexpected_nonfinite"] is True
+    assert failed_cfg["total_nonfinite_count"] >= 2
     for rank_rec in failed_cfg["rank_records"]:
         tp_case = next(c for c in rank_rec["cases"] if c["case_name"] == "tp_collectives")
         assert tp_case["status"] == "failed"
@@ -1822,8 +1829,100 @@ AscendDeterministicCollective.reduce_scatter = _nan_rs
         assert tp_case["accuracy"]["has_unexpected_nonfinite"] is True
         assert tp_case["accuracy"]["nonfinite_count"] >= 1
         assert tp_case["accuracy"]["bit_mismatches"] >= 1
-        assert math.isinf(tp_case["accuracy"]["max_abs_diff"])
+        assert tp_case["accuracy"]["max_abs_diff"] is None
+        assert tp_case["accuracy"]["max_abs_diff_nonfinite"] is True
         assert "non-finite" in (tp_case["error"] or "")
+
+
+@pytest.mark.ws2
+@pytest.mark.parametrize("poison_target", ("out", "lse"))
+def test_cp2_repeated_merge_nan_injection_fails_under_no_strict(
+    tmp_path: Path,
+    poison_target: str,
+) -> None:
+    """P1 regression: NaN in SECOND merge_cp_attention_partials out/lse fails under --no-strict."""
+    report_json = tmp_path / f"cp2_repeat_{poison_target}_nan.json"
+    patch_dir = tmp_path / f"cp_repeat_patch_{poison_target}"
+    patch_dir.mkdir()
+    (patch_dir / "sitecustomize.py").write_text(
+        f"""
+from rl_engine.distributed.transports.hccl import AscendDeterministicCollective
+
+_orig_merge = AscendDeterministicCollective.merge_cp_attention_partials
+_call_count = 0
+
+def _poisoned_second_cp_merge(self, local_out, local_lse, global_block_index, *, spec=None, **kw):
+    global _call_count
+    out, lse = _orig_merge(self, local_out, local_lse, global_block_index, spec=spec, **kw)
+    if spec is not None and spec.site == "validation.task28.cp_merge":
+        _call_count += 1
+        if _call_count == 2:
+            if {poison_target!r} == "out":
+                out = out.clone()
+                out.reshape(-1)[1] = float("nan")
+            else:
+                lse = lse.clone()
+                lse.reshape(-1)[1] = float("nan")
+    return out, lse
+
+AscendDeterministicCollective.merge_cp_attention_partials = _poisoned_second_cp_merge
+""",
+        encoding="utf-8",
+    )
+
+    env = dict(**__import__("os").environ)
+    env["PYTHONPATH"] = f"{patch_dir}:{REPO_ROOT}"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CLI_SCRIPT),
+            "--backend",
+            "gloo",
+            "--world-size",
+            "2",
+            "--tp",
+            "1",
+            "--cp",
+            "2",
+            "--ep",
+            "1",
+            "--no-strict",
+            "--output-json",
+            str(report_json),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 1, (
+        f"expected non-zero exit on repeated CP {poison_target} NaN under --no-strict!\n"
+        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    )
+
+    raw_json_text = report_json.read_text(encoding="utf-8")
+    assert "Infinity" not in raw_json_text
+    assert "NaN" not in raw_json_text
+    data = json.loads(raw_json_text)
+    json.dumps(data, allow_nan=False)
+
+    assert data["summary"]["overall_passed"] is False
+    assert data["summary"]["validated_count"] == 0
+    assert data["summary"]["failed_count"] == 1
+    failed_cfg = data["failed_configurations"][0]
+    assert failed_cfg["has_unexpected_nonfinite"] is True
+    assert failed_cfg["total_nonfinite_count"] >= 2
+    for rank_rec in failed_cfg["rank_records"]:
+        cp_case = next(c for c in rank_rec["cases"] if c["case_name"] == "cp_attention_merge")
+        assert cp_case["status"] == "failed"
+        assert cp_case["accuracy"]["accuracy_passed"] is False
+        assert cp_case["accuracy"]["has_unexpected_nonfinite"] is True
+        assert cp_case["accuracy"]["nonfinite_count"] >= 1
+        assert cp_case["accuracy"]["max_abs_diff"] is None
+        assert "non-finite" in (cp_case["error"] or "")
 
 
 @pytest.mark.unit
@@ -1943,3 +2042,53 @@ def test_report_evidence_completeness_and_tampering_rejection() -> None:
     # (d3) Tampering summary max_abs_diff vs detail records on a passed report fails __post_init__.
     with pytest.raises(TopologyValidationError, match="summary max_abs_diff"):
         replace(base_rep, max_abs_diff=999.0)
+
+
+@pytest.mark.unit
+def test_report_reconstruction_tampering_rank_truncation_and_negative_metrics() -> None:
+    """P2 #3 regression: dataclasses.replace tampering on passing TP2 config must fail closed."""
+    tp2 = AscendTopologySpec(
+        num_nodes=1,
+        devices_per_node=2,
+        world_size=2,
+        tp_size=2,
+        cp_size=1,
+        ep_size=1,
+        backend="gloo",
+        transport_mode="all_to_all",
+        dtype="bf16",
+        execution_scope=ExecutionScope.SINGLE_NODE_SIMULATED,
+    )
+    recs = _make_synthetic_rank_records(tp2)
+    cfg = aggregate_rank_records(tp2, recs)
+    assert cfg.passed
+
+    # (a) Truncating rank_records to 1 entry instead of world_size=2 fails closed.
+    with pytest.raises(TopologyValidationError, match="len\\(rank_records\\)"):
+        replace(cfg, rank_records=cfg.rank_records[:1])
+
+    # (b) Setting max_rank_wall_time_ms=-1 fails closed.
+    with pytest.raises(TopologyValidationError, match="max_rank_wall_time_ms"):
+        replace(cfg, max_rank_wall_time_ms=-1.0)
+
+    # (c) Setting max_collective_workspace_bytes=-1 fails closed.
+    with pytest.raises(TopologyValidationError, match="max_collective_workspace_bytes"):
+        replace(cfg, max_collective_workspace_bytes=-1)
+
+    # Negative per-rank wall time or negative workspace bytes also fail aggregate_rank_records.
+    neg_wt_recs = [replace(recs[0], rank_wall_time_ms=-5.0), recs[1]]
+    neg_wt_rep = aggregate_rank_records(tp2, neg_wt_recs)
+    assert not neg_wt_rep.passed
+    assert any("rank_wall_time_ms" in err for err in neg_wt_rep.aggregation_errors)
+
+    bad_tp_case = replace(
+        recs[0].cases[5],
+        memory=replace(recs[0].cases[5].memory, collective_max_workspace_bytes=-1),
+    )
+    neg_ws_recs = [
+        replace(recs[0], cases=(*recs[0].cases[:5], bad_tp_case, *recs[0].cases[6:])),
+        recs[1],
+    ]
+    neg_ws_rep = aggregate_rank_records(tp2, neg_ws_recs)
+    assert not neg_ws_rep.passed
+    assert any("collective_max_workspace_bytes" in err for err in neg_ws_rep.aggregation_errors)

@@ -170,6 +170,16 @@ def _safe_max_diff(values: Sequence[float]) -> float:
     return best
 
 
+def _json_safe_float(value: float | None, *, ndigits: int | None = None) -> float | None:
+    """Return a strict RFC 8259 JSON-compliant float, or ``None`` if non-finite."""
+    if value is None:
+        return None
+    f = float(value)
+    if not math.isfinite(f):
+        return None
+    return round(f, ndigits) if ndigits is not None else f
+
+
 class TopologyValidationError(ValueError):
     """Fail-closed error raised on invalid topology, mesh, scope, or aggregation state."""
 
@@ -934,12 +944,14 @@ class AccuracyMetricsRecord:
     def to_dict(self) -> dict[str, Any]:
         return {
             "reference_kind": self.reference_kind,
-            "max_abs_diff": self.max_abs_diff,
-            "max_rel_diff": self.max_rel_diff,
+            "max_abs_diff": _json_safe_float(self.max_abs_diff),
+            "max_rel_diff": _json_safe_float(self.max_rel_diff),
+            "max_abs_diff_nonfinite": not math.isfinite(float(self.max_abs_diff)),
+            "max_rel_diff_nonfinite": not math.isfinite(float(self.max_rel_diff)),
             "bit_mismatches": self.bit_mismatches,
             "accuracy_passed": self.accuracy_passed,
-            "accuracy_atol": self.accuracy_atol,
-            "accuracy_rtol": self.accuracy_rtol,
+            "accuracy_atol": _json_safe_float(self.accuracy_atol),
+            "accuracy_rtol": _json_safe_float(self.accuracy_rtol),
             "has_unexpected_nonfinite": self.has_unexpected_nonfinite,
             "nonfinite_count": self.nonfinite_count,
         }
@@ -999,7 +1011,8 @@ class RankCaseRecord:
             "provenance": self.provenance.to_dict(),
             "accuracy": self.accuracy.to_dict(),
             "stage_timings_ms": {
-                str(k): round(float(v), 6) for k, v in sorted(self.stage_timings_ms.items())
+                str(k): _json_safe_float(v, ndigits=6)
+                for k, v in sorted(self.stage_timings_ms.items())
             },
             "memory": self.memory.to_dict(),
             "collective_digest_checks": dict(sorted(self.collective_digest_checks.items())),
@@ -1029,7 +1042,7 @@ class RankValidationRecord:
             "cases": [c.to_dict() for c in self.cases],
             "rank_passed": self.rank_passed,
             "rank_errors": list(self.rank_errors),
-            "rank_wall_time_ms": round(float(self.rank_wall_time_ms), 6),
+            "rank_wall_time_ms": _json_safe_float(self.rank_wall_time_ms, ndigits=6),
         }
 
 
@@ -1093,6 +1106,173 @@ def default_deferred_extension_stages() -> tuple[ExtensionStageRecord, ...]:
     )
 
 
+def _validate_passed_configuration_invariants(cfg: ConfigurationValidationReport) -> list[str]:
+    """Check all completeness, non-negativity, and summary-vs-detail invariants on a passed cfg."""
+    issues: list[str] = []
+    ws = cfg.topology.world_size
+
+    if cfg.status is not ValidationStatus.PASSED:
+        issues.append(f"configuration status is {cfg.status.value!r}, expected 'passed'")
+    if not cfg.all_ranks_recorded:
+        issues.append("all_ranks_recorded must be True")
+    if cfg.aggregation_errors:
+        issues.append(
+            f"passed configuration has non-empty aggregation_errors: "
+            f"{list(cfg.aggregation_errors)}"
+        )
+    if cfg.expected_world_size != ws:
+        issues.append(
+            f"expected_world_size ({cfg.expected_world_size}) != topology.world_size ({ws})"
+        )
+    if len(cfg.rank_records) != ws:
+        issues.append(
+            f"len(rank_records) ({len(cfg.rank_records)}) != topology.world_size ({ws})"
+        )
+    recorded_ids = [r.global_rank for r in cfg.rank_records]
+    if len(set(recorded_ids)) != len(recorded_ids) or set(recorded_ids) != set(range(ws)):
+        issues.append(
+            f"rank_records must contain exact unique ranks 0..{ws - 1}, got {recorded_ids}"
+        )
+    if cfg.recorded_ranks != tuple(range(ws)) or cfg.missing_ranks != ():
+        issues.append(
+            f"recorded_ranks={list(cfg.recorded_ranks)} / missing_ranks={list(cfg.missing_ranks)} "
+            f"inconsistent with world_size={ws}"
+        )
+
+    # Check non-negativity and finiteness of timing, memory, and workspace summaries.
+    max_wt = float(cfg.max_rank_wall_time_ms)
+    if not math.isfinite(max_wt) or max_wt < 0.0:
+        issues.append(
+            f"max_rank_wall_time_ms must be finite and >= 0, got {cfg.max_rank_wall_time_ms!r}"
+        )
+    for field_name, value in (
+        ("max_npu_peak_memory_bytes", cfg.max_npu_peak_memory_bytes),
+        ("max_transport_peak_buffer_bytes", cfg.max_transport_peak_buffer_bytes),
+        ("max_collective_workspace_bytes", cfg.max_collective_workspace_bytes),
+    ):
+        if value is not None and (isinstance(value, bool) or int(value) < 0):
+            issues.append(f"{field_name} must be >= 0 when present, got {value!r}")
+
+    # Recompute all per-rank / per-case aggregates and verify exact agreement.
+    recomputed_bits = 0
+    abs_vals: list[float] = []
+    rel_vals: list[float] = []
+    recomputed_fb = 0
+    wall_times: list[float] = []
+    npu_peaks: list[int] = []
+    transport_peaks: list[int] = []
+    collective_workspaces: list[int] = []
+
+    for r in cfg.rank_records:
+        if not r.rank_passed or r.rank_errors:
+            issues.append(f"rank {r.global_rank} did not pass cleanly")
+        wt = float(r.rank_wall_time_ms)
+        if not math.isfinite(wt) or wt < 0.0:
+            issues.append(
+                f"rank {r.global_rank} has invalid rank_wall_time_ms={r.rank_wall_time_ms!r}"
+            )
+        else:
+            wall_times.append(wt)
+        if len(r.cases) != cfg.total_cases_per_rank:
+            issues.append(
+                f"rank {r.global_rank} has {len(r.cases)} cases != "
+                f"total_cases_per_rank ({cfg.total_cases_per_rank})"
+            )
+        for c in r.cases:
+            recomputed_bits += int(c.accuracy.bit_mismatches)
+            abs_vals.append(float(c.accuracy.max_abs_diff))
+            rel_vals.append(float(c.accuracy.max_rel_diff))
+            if c.provenance.fallback_detected:
+                recomputed_fb += 1
+            if c.accuracy.has_unexpected_nonfinite or c.accuracy.nonfinite_count > 0:
+                issues.append(f"rank {r.global_rank} case {c.case_name!r} has non-finite error")
+            if not c.accuracy.accuracy_passed or c.status != ValidationStatus.PASSED.value:
+                issues.append(f"rank {r.global_rank} case {c.case_name!r} did not pass")
+            for stage_name, ms in c.stage_timings_ms.items():
+                fms = float(ms)
+                if not math.isfinite(fms) or fms < 0.0:
+                    issues.append(
+                        f"rank {r.global_rank} case {c.case_name!r} has invalid "
+                        f"stage_timings_ms[{stage_name!r}]={ms!r}"
+                    )
+            for mem_field, mem_val, bucket in (
+                ("npu_peak_memory_bytes", c.memory.npu_peak_memory_bytes, npu_peaks),
+                (
+                    "transport_peak_buffer_bytes",
+                    c.memory.transport_peak_buffer_bytes,
+                    transport_peaks,
+                ),
+                (
+                    "collective_max_workspace_bytes",
+                    c.memory.collective_max_workspace_bytes,
+                    collective_workspaces,
+                ),
+            ):
+                if mem_val is not None:
+                    if isinstance(mem_val, bool) or int(mem_val) < 0:
+                        issues.append(
+                            f"rank {r.global_rank} case {c.case_name!r} has negative "
+                            f"{mem_field}={mem_val!r}"
+                        )
+                    else:
+                        bucket.append(int(mem_val))
+
+    recomputed_abs = _safe_max_diff(abs_vals)
+    recomputed_rel = _safe_max_diff(rel_vals)
+    recomputed_wall = max(wall_times) if wall_times else 0.0
+    recomputed_npu = max(npu_peaks) if npu_peaks else None
+    recomputed_transport = max(transport_peaks) if transport_peaks else None
+    recomputed_coll_ws = max(collective_workspaces) if collective_workspaces else None
+
+    if recomputed_bits != cfg.total_bit_mismatches:
+        issues.append(
+            f"summary total_bit_mismatches ({cfg.total_bit_mismatches}) != "
+            f"recomputed per-rank sum ({recomputed_bits})"
+        )
+    if not math.isfinite(recomputed_abs) or not math.isfinite(float(cfg.max_abs_diff)):
+        issues.append("passed configuration cannot have non-finite max_abs_diff")
+    elif abs(recomputed_abs - float(cfg.max_abs_diff)) > 1e-12:
+        issues.append(
+            f"summary max_abs_diff ({cfg.max_abs_diff}) != "
+            f"recomputed per-rank max ({recomputed_abs})"
+        )
+    if not math.isfinite(recomputed_rel) or not math.isfinite(float(cfg.max_rel_diff)):
+        issues.append("passed configuration cannot have non-finite max_rel_diff")
+    elif abs(recomputed_rel - float(cfg.max_rel_diff)) > 1e-12:
+        issues.append(
+            f"summary max_rel_diff ({cfg.max_rel_diff}) != "
+            f"recomputed per-rank max ({recomputed_rel})"
+        )
+    if recomputed_fb != cfg.unexpected_fallback_count:
+        issues.append(
+            f"summary unexpected_fallback_count ({cfg.unexpected_fallback_count}) != "
+            f"recomputed per-rank count ({recomputed_fb})"
+        )
+    if math.isfinite(max_wt) and abs(recomputed_wall - max_wt) > 1e-6:
+        issues.append(
+            f"summary max_rank_wall_time_ms ({cfg.max_rank_wall_time_ms}) != "
+            f"recomputed per-rank max ({recomputed_wall})"
+        )
+    if cfg.max_npu_peak_memory_bytes != recomputed_npu:
+        issues.append(
+            f"summary max_npu_peak_memory_bytes ({cfg.max_npu_peak_memory_bytes}) != "
+            f"recomputed ({recomputed_npu})"
+        )
+    if cfg.max_transport_peak_buffer_bytes != recomputed_transport:
+        issues.append(
+            f"summary max_transport_peak_buffer_bytes ({cfg.max_transport_peak_buffer_bytes}) != "
+            f"recomputed ({recomputed_transport})"
+        )
+    if cfg.max_collective_workspace_bytes != recomputed_coll_ws:
+        issues.append(
+            f"summary max_collective_workspace_bytes ({cfg.max_collective_workspace_bytes}) != "
+            f"recomputed ({recomputed_coll_ws})"
+        )
+    if cfg.active_token_cases_passed < 1:
+        issues.append("passed configuration must have active_token_cases_passed >= 1")
+    return issues
+
+
 @dataclass(frozen=True)
 class ConfigurationValidationReport:
     """Aggregated all-rank validation result for one exact topology and scope."""
@@ -1121,50 +1301,10 @@ class ConfigurationValidationReport:
 
     def __post_init__(self) -> None:
         if self.status is ValidationStatus.PASSED:
-            recomputed_bits = sum(
-                int(c.accuracy.bit_mismatches)
-                for r in self.rank_records
-                for c in r.cases
-            )
-            recomputed_abs = _safe_max_diff(
-                [float(c.accuracy.max_abs_diff) for r in self.rank_records for c in r.cases]
-            )
-            recomputed_rel = _safe_max_diff(
-                [float(c.accuracy.max_rel_diff) for r in self.rank_records for c in r.cases]
-            )
-            recomputed_fb = sum(
-                1
-                for r in self.rank_records
-                for c in r.cases
-                if c.provenance.fallback_detected
-            )
-            if recomputed_bits != self.total_bit_mismatches:
+            issues = _validate_passed_configuration_invariants(self)
+            if issues:
                 raise TopologyValidationError(
-                    f"summary total_bit_mismatches ({self.total_bit_mismatches}) != "
-                    f"recomputed per-rank sum ({recomputed_bits})"
-                )
-            if not math.isfinite(recomputed_abs) or not math.isfinite(self.max_abs_diff):
-                raise TopologyValidationError(
-                    "passed configuration cannot have non-finite max_abs_diff"
-                )
-            if abs(recomputed_abs - float(self.max_abs_diff)) > 1e-12:
-                raise TopologyValidationError(
-                    f"summary max_abs_diff ({self.max_abs_diff}) != "
-                    f"recomputed per-rank max ({recomputed_abs})"
-                )
-            if not math.isfinite(recomputed_rel) or not math.isfinite(self.max_rel_diff):
-                raise TopologyValidationError(
-                    "passed configuration cannot have non-finite max_rel_diff"
-                )
-            if abs(recomputed_rel - float(self.max_rel_diff)) > 1e-12:
-                raise TopologyValidationError(
-                    f"summary max_rel_diff ({self.max_rel_diff}) != "
-                    f"recomputed per-rank max ({recomputed_rel})"
-                )
-            if recomputed_fb != self.unexpected_fallback_count:
-                raise TopologyValidationError(
-                    f"summary unexpected_fallback_count ({self.unexpected_fallback_count}) != "
-                    f"recomputed per-rank count ({recomputed_fb})"
+                    "invalid passed ConfigurationValidationReport: " + "; ".join(issues)
                 )
 
     @property
@@ -1172,6 +1312,15 @@ class ConfigurationValidationReport:
         return self.status is ValidationStatus.PASSED
 
     def to_dict(self) -> dict[str, Any]:
+        total_nonfinite = sum(
+            int(c.accuracy.nonfinite_count) for r in self.rank_records for c in r.cases
+        )
+        has_nonfinite = (
+            total_nonfinite > 0
+            or not math.isfinite(float(self.max_abs_diff))
+            or not math.isfinite(float(self.max_rel_diff))
+            or any(c.accuracy.has_unexpected_nonfinite for r in self.rank_records for c in r.cases)
+        )
         return {
             "topology": self.topology.to_dict(),
             "mesh": self.mesh.to_dict(),
@@ -1184,14 +1333,16 @@ class ConfigurationValidationReport:
             "total_cases_per_rank": self.total_cases_per_rank,
             "active_token_cases_passed": self.active_token_cases_passed,
             "total_bit_mismatches": self.total_bit_mismatches,
-            "max_abs_diff": self.max_abs_diff,
-            "max_rel_diff": self.max_rel_diff,
+            "max_abs_diff": _json_safe_float(self.max_abs_diff),
+            "max_rel_diff": _json_safe_float(self.max_rel_diff),
+            "has_unexpected_nonfinite": has_nonfinite,
+            "total_nonfinite_count": total_nonfinite,
             "unexpected_fallback_count": self.unexpected_fallback_count,
             "max_npu_peak_memory_bytes": self.max_npu_peak_memory_bytes,
             "max_transport_peak_buffer_bytes": self.max_transport_peak_buffer_bytes,
             "max_collective_workspace_bytes": self.max_collective_workspace_bytes,
             "workspace_accounting_scope": dict(self.workspace_accounting_scope),
-            "max_rank_wall_time_ms": round(float(self.max_rank_wall_time_ms), 6),
+            "max_rank_wall_time_ms": _json_safe_float(self.max_rank_wall_time_ms, ndigits=6),
             "aggregation_errors": list(self.aggregation_errors),
             "extension_stages": [s.to_dict() for s in self.extension_stages],
             "rank_records": [r.to_dict() for r in self.rank_records],
@@ -1631,7 +1782,14 @@ def aggregate_rank_records(
     digest_buckets: dict[tuple[str, str, tuple[int, ...]], dict[int, str]] = {}
 
     for rec in ordered_records:
-        max_wall_ms = max(max_wall_ms, float(rec.rank_wall_time_ms))
+        rank_wt = float(rec.rank_wall_time_ms)
+        if not math.isfinite(rank_wt) or rank_wt < 0.0:
+            errors.append(
+                f"rank {rec.global_rank} reported invalid rank_wall_time_ms="
+                f"{rec.rank_wall_time_ms!r}"
+            )
+        else:
+            max_wall_ms = max(max_wall_ms, rank_wt)
 
         if rec.global_rank < topology.world_size:
             expected_mem = mesh.rank_membership(rec.global_rank)
@@ -1703,12 +1861,35 @@ def aggregate_rank_records(
                         "measurement on HCCL backend"
                     )
 
-            if case.memory.npu_peak_memory_bytes is not None:
-                npu_peaks.append(int(case.memory.npu_peak_memory_bytes))
-            if case.memory.transport_peak_buffer_bytes is not None:
-                transport_peaks.append(int(case.memory.transport_peak_buffer_bytes))
-            if case.memory.collective_max_workspace_bytes is not None:
-                collective_workspaces.append(int(case.memory.collective_max_workspace_bytes))
+            for stage_name, ms_val in case.stage_timings_ms.items():
+                fms = float(ms_val)
+                if not math.isfinite(fms) or fms < 0.0:
+                    errors.append(
+                        f"rank {rec.global_rank} case {case.case_name!r} has invalid "
+                        f"stage_timings_ms[{stage_name!r}]={ms_val!r}"
+                    )
+
+            for mem_field, mem_val, target_list in (
+                ("npu_peak_memory_bytes", case.memory.npu_peak_memory_bytes, npu_peaks),
+                (
+                    "transport_peak_buffer_bytes",
+                    case.memory.transport_peak_buffer_bytes,
+                    transport_peaks,
+                ),
+                (
+                    "collective_max_workspace_bytes",
+                    case.memory.collective_max_workspace_bytes,
+                    collective_workspaces,
+                ),
+            ):
+                if mem_val is not None:
+                    if isinstance(mem_val, bool) or int(mem_val) < 0:
+                        errors.append(
+                            f"rank {rec.global_rank} case {case.case_name!r} has negative "
+                            f"{mem_field}={mem_val!r}"
+                        )
+                    else:
+                        target_list.append(int(mem_val))
 
             total_bit_mismatches += int(case.accuracy.bit_mismatches)
             max_abs_diff = _safe_max_diff((max_abs_diff, float(case.accuracy.max_abs_diff)))
@@ -1879,10 +2060,11 @@ class TopologyValidationReport:
 
     def __post_init__(self) -> None:
         for cfg in self.validated_configurations:
-            if not cfg.passed or not cfg.all_ranks_recorded:
+            issues = _validate_passed_configuration_invariants(cfg)
+            if issues:
                 raise TopologyValidationError(
-                    f"configuration {cfg.topology.name!r} failed validation or is missing ranks "
-                    "and must not be placed in validated_configurations"
+                    f"configuration {cfg.topology.name!r} violates passed invariants "
+                    f"and must not be placed in validated_configurations: " + "; ".join(issues)
                 )
             if self.strict:
                 if not cfg.topology.strict:
@@ -1934,18 +2116,19 @@ class TopologyValidationReport:
         for cfg in self.validated_configurations:
             ok, reasons = cfg.topology.certifies(target)
             if ok:
+                inv_issues = _validate_passed_configuration_invariants(cfg)
                 if (
-                    cfg.passed
-                    and cfg.all_ranks_recorded
+                    not inv_issues
                     and (not target.strict or cfg.total_bit_mismatches == 0)
                     and (not target.strict or cfg.unexpected_fallback_count == 0)
                 ):
                     return (True, ())
+                detail = "; ".join(inv_issues) if inv_issues else "strict invariants failed"
                 return (
                     False,
                     (
                         f"matching topology {cfg.topology.name!r} did not satisfy strict "
-                        "certification invariants",
+                        f"certification invariants: {detail}",
                     ),
                 )
             if closest_reasons is None or len(reasons) < len(closest_reasons):
@@ -2010,7 +2193,7 @@ class TopologyValidationReport:
         }
 
     def to_json(self, *, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True, allow_nan=False)
 
 
 def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
@@ -2062,7 +2245,7 @@ def format_summary_table(report: TopologyValidationReport) -> str:
                 c.topology.dtype,
                 f"{len(c.recorded_ranks)}/{c.expected_world_size}",
                 str(c.total_bit_mismatches),
-                f"{c.max_abs_diff:.2e}",
+                f"{c.max_abs_diff:.2e}" if math.isfinite(float(c.max_abs_diff)) else "NON_FINITE",
                 "N/A(CPU)"
                 if c.max_npu_peak_memory_bytes is None
                 else str(c.max_npu_peak_memory_bytes),
