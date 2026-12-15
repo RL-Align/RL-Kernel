@@ -24,7 +24,7 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA is required", allow_module_level=True)
 
 EPS = 1e-5
-KS = [1, 2, 4, 7, 8]  # 8 = ceil(93 / 12) block starts, the maximum for Kimi-K3.1
+KS = [1, 2, 3, 4, 7, 8]  # 8 = ceil(93 / 12) block starts, the maximum for Kimi-K3.1
 DTYPES = [torch.bfloat16, torch.float32]
 HS = [7168, 96, 37]  # K3.1 hidden; VEC=8 small; VEC=1 (H % 8 != 0)
 
@@ -198,7 +198,7 @@ def test_misaligned_storage_gives_same_bits(dtype, H):
     sh = [shifted(a) for a in args]
     o2, g2 = _run(*sh, H)
     assert _same(o2, out)
-    for a, b in zip(grads, g2):
+    for a, b in zip(grads, g2, strict=True):
         assert _same(a, b)
 
 
@@ -359,7 +359,12 @@ def test_fast_and_generic_variants_agree_bitwise(k, H, dtype):
         view.copy_(t)
         return view
 
-    o2, g2 = _run(*[shifted(a) for a in args], H)
+    # _run clones its inputs, restoring alignment and defeating this control.
+    leaves = [shifted(a).requires_grad_(True) for a in args[:-1]]
+    assert leaves[0].data_ptr() % 16 != 0
+    o2 = attn_res_mix(*leaves, contract=_contract(H))
+    o2.backward(shifted(args[-1]))
+    g2 = [a.grad for a in leaves]
     assert _same(o2, out)
     for a, b in zip(grads, g2):
         assert _same(a, b)

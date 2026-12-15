@@ -336,6 +336,8 @@ def _perf(quick):
                         rec[key][str(T)] = do_bench(f, **kw)
                         if key == "fwdbwd_ms":
                             torch.cuda.synchronize()
+                            for t in leaves:
+                                t.grad = None
                             base = torch.cuda.memory_allocated()
                             torch.cuda.reset_peak_memory_stats()
                             f()
