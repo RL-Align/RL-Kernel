@@ -469,6 +469,24 @@ std::vector<torch::Tensor> swiglu_packed_backward(
   return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+std::vector<torch::Tensor> k31_lora_pack_expert_slice(
+    torch::Tensor lora_a,
+    torch::Tensor lora_b,
+    torch::Tensor expert_ids,
+    int64_t seed);
+std::vector<torch::Tensor> k31_lora_unpack_verify_expert_slice(
+    torch::Tensor packed_in,
+    torch::Tensor expected_digests,
+    torch::Tensor expert_ids,
+    torch::Tensor dst_a,
+    torch::Tensor dst_b,
+    int64_t seed);
+std::vector<torch::Tensor> k31_lora_delta_diff_stats(
+    torch::Tensor train_out,
+    torch::Tensor rollout_out);
+#endif
+
 // Deterministic standard-softmax attention (issue #147)
 std::vector<torch::Tensor> deterministic_attention_forward(
     torch::Tensor q,
@@ -1089,6 +1107,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_attention_backward",
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
+#if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
+    // Kimi-K3.1 streamed LoRA sync & ablation diff kernels (RFC #924 item 50)
+    m.def(
+        "k31_lora_pack_expert_slice",
+        &k31_lora_pack_expert_slice,
+        "Fused pack + deterministic 64-bit digest for streamed K3.1 expert LoRA slices");
+    m.def(
+        "k31_lora_unpack_verify_expert_slice",
+        &k31_lora_unpack_verify_expert_slice,
+        "Fail-closed digest verification + scatter for streamed K3.1 expert LoRA slices");
+    m.def(
+        "k31_lora_delta_diff_stats",
+        &k31_lora_delta_diff_stats,
+        "Vectorized per-row bitwise mismatch, max_abs_diff, and sum_abs_diff CUDA kernel");
+#endif
 #if defined(KERNEL_ALIGN_WITH_ROCM)
     m.def(
         "deterministic_rope_apply_rocm",
