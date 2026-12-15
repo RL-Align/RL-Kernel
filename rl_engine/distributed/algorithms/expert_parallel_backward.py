@@ -397,10 +397,13 @@ def dispatch_slot_gradients_to_experts(
     handshake_request_digest = _UNSET_REQUEST_DIGEST if request_digest is None else request_digest
 
     try:
-        if isinstance(handshake_request_digest, bool) or not isinstance(
-            handshake_request_digest, int
-        ):
-            raise EPPlanError("request_digest must be an int or None")
+        if request_digest is not None:
+            if isinstance(request_digest, bool) or not isinstance(request_digest, int):
+                raise EPPlanError("request_digest must be an int in [0, 2**63) or None")
+            if not 0 <= request_digest < (1 << 63):
+                raise EPPlanError(
+                    f"request_digest must satisfy 0 <= digest < 2**63; got {request_digest!r}"
+                )
         if not isinstance(plan, EPDispatchPlan):
             raise EPPlanError("plan must be an EPDispatchPlan instance")
         mappings = plan.mappings
@@ -540,10 +543,13 @@ def return_expert_input_gradients(
     handshake_request_digest = _UNSET_REQUEST_DIGEST if request_digest is None else request_digest
 
     try:
-        if isinstance(handshake_request_digest, bool) or not isinstance(
-            handshake_request_digest, int
-        ):
-            raise EPPlanError("request_digest must be an int or None")
+        if request_digest is not None:
+            if isinstance(request_digest, bool) or not isinstance(request_digest, int):
+                raise EPPlanError("request_digest must be an int in [0, 2**63) or None")
+            if not 0 <= request_digest < (1 << 63):
+                raise EPPlanError(
+                    f"request_digest must satisfy 0 <= digest < 2**63; got {request_digest!r}"
+                )
         if not isinstance(plan, EPDispatchPlan):
             raise EPPlanError("plan must be an EPDispatchPlan instance")
         mappings = plan.mappings

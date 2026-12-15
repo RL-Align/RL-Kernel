@@ -1313,6 +1313,70 @@ def test_low_level_bad_digest_and_transposed_input_regressions() -> None:
             plan.hidden_dim,
         )
 
+    # Negative and out-of-range digests must be rejected before truncation can make
+    # rank 0 D and rank 1 D + 2**63 look equal.
+    for bad_a, bad_b in (
+        (7, (1 << 63) + 7),
+        ((1 << 63) + 7, 7),
+        (-1, 7),
+        (7, -1),
+    ):
+
+        def _bad_dispatch_pair(rank: int, _a=bad_a, _b=bad_b) -> torch.Tensor:
+            return dispatch_slot_gradients_to_experts(
+                state[rank][0],
+                _slot_grads(rank),
+                fabric.transport_for_rank(rank),
+                request_digest=_a if rank == 0 else _b,
+            )
+
+        started = time.monotonic()
+        with pytest.raises(EPPlanError):
+            _run_threaded(world_size, _bad_dispatch_pair)
+        assert time.monotonic() - started < 5.0
+
+        def _bad_return_pair(rank: int, _a=bad_a, _b=bad_b) -> torch.Tensor:
+            return return_expert_input_gradients(
+                state[rank][0],
+                _grouped_dx(rank),
+                fabric.transport_for_rank(rank),
+                request_digest=_a if rank == 0 else _b,
+            )
+
+        started = time.monotonic()
+        with pytest.raises(EPPlanError):
+            _run_threaded(world_size, _bad_return_pair)
+        assert time.monotonic() - started < 5.0
+
+        retry_disp = _run_threaded(
+            world_size,
+            lambda r: dispatch_slot_gradients_to_experts(
+                state[r][0],
+                _slot_grads(r),
+                fabric.transport_for_rank(r),
+                request_digest=9,
+            ),
+        )
+        retry_ret = _run_threaded(
+            world_size,
+            lambda r: return_expert_input_gradients(
+                state[r][0],
+                _grouped_dx(r),
+                fabric.transport_for_rank(r),
+                request_digest=9,
+            ),
+        )
+        for rank in range(world_size):
+            assert retry_disp[rank].shape == (
+                state[rank][0].mappings.total_recv_slots,
+                12,
+            )
+            assert retry_ret[rank].shape == (
+                state[rank][0].mappings.num_tokens,
+                state[rank][0].mappings.top_k,
+                12,
+            )
+
     # High-level tampered digest type aborts atomically too.
     def _tampered_high(rank: int) -> EPBackwardResult:
         plan, disp, slots, out, h, ids, weights, mask, dy, branches = state[rank]
