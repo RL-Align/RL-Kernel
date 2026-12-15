@@ -45,6 +45,9 @@ class Kernels:
 
     attention: Callable[[Tensor, Tensor, Tensor], Tensor] = ops.attention
     rotary: Callable[..., Tensor] = apply_rotary
+    # Segment-aware attention ``(q, [(name, k, v), ...])`` in the variant's KV order
+    # (rows 11/12). When set it replaces ``attention`` at every call site.
+    joint_attention: Callable[[Tensor, Sequence[tuple[str, Tensor, Tensor]]], Tensor] | None = None
 
 
 GOLDEN = Kernels()
@@ -121,6 +124,19 @@ def _qkv(cfg: ViduS3Config, x: Tensor, weight: Tensor) -> tuple[Tensor, Tensor, 
 
 def _cat(parts: Sequence[Tensor]) -> Tensor:
     return torch.cat(list(parts)) if len(parts) > 1 else parts[0]
+
+
+def _attend(
+    kernels: Kernels,
+    q: Tensor,
+    names: Sequence[str],
+    keys: Sequence[Tensor],
+    values: Sequence[Tensor],
+) -> Tensor:
+    """Attention over named KV segments; the golden path concatenates and calls ``attention``."""
+    if kernels.joint_attention is not None:
+        return kernels.joint_attention(q, list(zip(names, keys, values)))
+    return kernels.attention(q, _cat(keys), _cat(values))
 
 
 def modulation_tables(
@@ -206,7 +222,7 @@ def pro_avatar_block(
     if not (cfg.is_pro and cfg.is_avatar):
         raise ValueError("pro_avatar_block needs an Avatar-Pro config")
     last = layer == cfg.num_layers - 1
-    rot, attn = kernels.rotary, kernels.attention
+    rot = kernels.rotary
     xs, xg, xms, xmg = tables["x"][step].unbind(0)
     aas, ag, ams, amg = tables["a"].unbind(0)
     cs, cg, cms, cmg = tables["c"].unbind(0)
@@ -240,23 +256,29 @@ def pro_avatar_block(
     aq = rot(_norm(cfg, aq, aqn), pos.audio)
     ak = rot(_norm(cfg, raw_ak, akn), pos.audio)
 
+    video_names: list[str] = []
     video_keys: list[Tensor] = []
     video_values: list[Tensor] = []
+    audio_names: list[str] = []
     audio_keys: list[Tensor] = []
     audio_values: list[Tensor] = []
     if history:
         hk, hv, hak, hav = (torch.cat(parts) for parts in zip(*history))
+        video_names.append("hist_video")
         video_keys.append(rot(_norm(cfg, hk, kn), pos.history_video) + identity)
         video_values.append(hv)
         hak = rot(_norm(cfg, hak, akn), pos.history_audio)
+        video_names.append("hist_audio")
         video_keys.append(hak)
         video_values.append(hav)
+        audio_names.append("hist_audio")
         audio_keys.append(hak)
         audio_values.append(hav)
 
     ref_out = None
     new_reference_kv = None
     if reference_kv is not None:
+        video_names.append("refs")
         video_keys.append(reference_kv[0])
         video_values.append(reference_kv[1])
     elif has_refs:
@@ -265,26 +287,37 @@ def pro_avatar_block(
         rid = w["self_attention.r_embed.weight"][pos.reference_ids].to(rk.dtype).unsqueeze(1)
         rk = rot(_norm(cfg, rk, kn), pos.references) + rid
         new_reference_kv = (rk, rv)
+        video_names.append("refs")
         video_keys.append(rk)
         video_values.append(rv)
         if not last:
             rq = rot(_norm(cfg, rq, qn), pos.references) + rid
-            outs = [attn(qq, rk, rv) for qq in rq.split(pos.reference_sizes)]
+            outs = [
+                _attend(kernels, qq, ("refs",), (rk,), (rv,))
+                for qq in rq.split(pos.reference_sizes)
+            ]
             ref_out = F.linear(torch.cat(outs).flatten(1), w["self_attention.x_proj.weight"])
 
+    video_names += ["video", "audio", "caption"]
     video_keys += [k, ak, ck]
     video_values += [v, av, cv]
+    audio_names += ["audio", "caption"]
     audio_keys += [ak, ck]
     audio_values += [av, cv]
     vx = F.linear(
-        attn(q, _cat(video_keys), _cat(video_values)).flatten(1), w["self_attention.x_proj.weight"]
+        _attend(kernels, q, video_names, video_keys, video_values).flatten(1),
+        w["self_attention.x_proj.weight"],
     )
     ax = F.linear(
-        attn(aq, _cat(audio_keys), _cat(audio_values)).flatten(1), w["self_attention.a_proj.weight"]
+        _attend(kernels, aq, audio_names, audio_keys, audio_values).flatten(1),
+        w["self_attention.a_proj.weight"],
     )
     cx = None
     if not last and caption_kv is None:
-        cx = F.linear(attn(cq, ck, cv).flatten(1), w["self_attention.c_proj.weight"])
+        cx = F.linear(
+            _attend(kernels, cq, ("caption",), (ck,), (cv,)).flatten(1),
+            w["self_attention.c_proj.weight"],
+        )
 
     # ---- residuals and FFNs
     if ref_out is not None:
@@ -367,7 +400,7 @@ def mini_avatar_conditions(
 ) -> MiniConditionOutput:
     """``DenseBlock.prepare_conditions``: caption/audio/reference streams at t=0, once per chunk."""
     last = layer == cfg.num_layers - 1
-    rot, attn = kernels.rotary, kernels.attention
+    rot = kernels.rotary
     cs, cg, cms, cmg = tables["c"].unbind(0)
     aas, ag, ams, amg = tables["a"].unbind(0)
     rs, rg, rms, rmg = tables["x"][0].unbind(0)
@@ -377,7 +410,13 @@ def mini_avatar_conditions(
     cq, ck = _norm(cfg, cq, w[p + "c_q_layernorm.weight"]), _norm(
         cfg, ck, w[p + "c_k_layernorm.weight"]
     )
-    cx = F.linear(attn(cq, ck, cv).flatten(1), w[p + "c_proj.weight"]) if not last else None
+    cx = (
+        F.linear(
+            _attend(kernels, cq, ("caption",), (ck,), (cv,)).flatten(1), w[p + "c_proj.weight"]
+        )
+        if not last
+        else None
+    )
 
     aq, ak, av = _qkv(cfg, _norm(cfg, audio) * aas, w[p + "a_qkv.weight"])
     aq, ak = _norm(cfg, aq, w[p + "a_q_layernorm.weight"]), _norm(
@@ -385,12 +424,13 @@ def mini_avatar_conditions(
     )
     raw_audio = (ak, av)
     aq, ak = rot(aq, pos.audio), rot(ak, pos.audio)
-    keys, values = [ak, ck], [av, cv]
+    names, keys, values = ["audio", "caption"], [ak, ck], [av, cv]
     if audio_history:
         hk, hv = (torch.cat(parts) for parts in zip(*audio_history))
+        names.insert(0, "hist_audio")
         keys.insert(0, rot(hk, pos.history_audio))
         values.insert(0, hv)
-    ax = F.linear(attn(aq, _cat(keys), _cat(values)).flatten(1), w[p + "a_proj.weight"])
+    ax = F.linear(_attend(kernels, aq, names, keys, values).flatten(1), w[p + "a_proj.weight"])
 
     rx, ref_kv = None, None
     if refs is not None:
@@ -402,7 +442,9 @@ def mini_avatar_conditions(
             ident = w[p + "r_embed.weight"][pos.reference_ids].unsqueeze(1)
             rq, rk = rq + ident, rk + ident
         ref_kv = (rk, rv)
-        rx = F.linear(attn(rq, rk, rv).flatten(1), w[p + "x_proj.weight"])
+        rx = F.linear(
+            _attend(kernels, rq, ("refs",), (rk,), (rv,)).flatten(1), w[p + "x_proj.weight"]
+        )
 
     if not last:
         assert cx is not None
@@ -463,7 +505,7 @@ def mini_avatar_block(
     kernels: Kernels = GOLDEN,
 ) -> tuple[Tensor, tuple[Tensor, Tensor]]:
     """``DenseBlock.forward`` for the video stream; returns the normed, un-roped (K, V)."""
-    rot, attn = kernels.rotary, kernels.attention
+    rot = kernels.rotary
     p = "self_attention."
     s, g, ms, mg = tables["x"][step].unbind(0)
     q, k, v = _qkv(cfg, _norm(cfg, video) * s, w[p + "x_qkv.weight"])
@@ -473,9 +515,11 @@ def mini_avatar_block(
     identity = w[p + "r_embed.weight"][0] if p + "r_embed.weight" in w else None
     if identity is not None:
         q, k = q + identity, k + identity
+    names: list[str] = []
     keys: list[Tensor] = []
     values: list[Tensor] = []
     if conditions.reference is not None:
+        names.append("refs")
         keys.append(conditions.reference[0])
         values.append(conditions.reference[1])
     if history:
@@ -483,11 +527,13 @@ def mini_avatar_block(
         hk = rot(hk, pos.history_video)
         if identity is not None:
             hk = hk + identity
+        names.append("hist_video")
         keys.append(hk)
         values.append(hv)
+    names += ["video", "audio", "caption"]
     keys += [k, conditions.audio[0], conditions.caption[0]]
     values += [v, conditions.audio[1], conditions.caption[1]]
-    attended = F.linear(attn(q, _cat(keys), _cat(values)).flatten(1), w[p + "x_proj.weight"])
+    attended = F.linear(_attend(kernels, q, names, keys, values).flatten(1), w[p + "x_proj.weight"])
     video = video + _norm(cfg, attended) * g
     video = (
         video
