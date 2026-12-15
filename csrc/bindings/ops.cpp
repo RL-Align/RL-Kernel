@@ -342,6 +342,18 @@ void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor output);
 #endif
 
+void causal_conv1d_packed_forward_cuda(
+  torch::Tensor x,
+  torch::Tensor weight,
+  c10::optional<torch::Tensor> bias,
+  torch::Tensor state,
+  torch::Tensor cu_seqlens,
+  torch::Tensor slots,
+  torch::Tensor out,
+  torch::Tensor new_state,
+  bool silu,
+  int64_t product_round);
+
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_cuda(), name, " must be a CUDA tensor");
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
@@ -438,6 +450,51 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
   return output;
 }
 #endif
+
+// Packed causal depthwise conv1d with a boundary-state bank (RFC #954 row 18).
+// x [T, C], weight [C, W], state [slots, C, W-1] (cache dtype), cu_seqlens [N + 1] int32,
+// slots [N] int64. Returns {out [T, C] in x.dtype, new_state}: the state is out of place.
+std::vector<torch::Tensor> causal_conv1d_packed_forward(
+  torch::Tensor x,
+  torch::Tensor weight,
+  c10::optional<torch::Tensor> bias,
+  torch::Tensor state,
+  torch::Tensor cu_seqlens,
+  torch::Tensor slots,
+  bool silu)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(state, "state");
+  rmsnorm_check_input(cu_seqlens, "cu_seqlens");
+  rmsnorm_check_input(slots, "slots");
+  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, C]");
+  TORCH_CHECK(weight.dim() == 2 && weight.size(0) == x.size(1), "weight must be [C, W]");
+  TORCH_CHECK(state.dim() == 3 && state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
+              "state must be [slots, C, W-1]");
+  TORCH_CHECK(cu_seqlens.dim() == 1 && cu_seqlens.scalar_type() == torch::kInt32,
+              "cu_seqlens must be a 1D int32 CUDA tensor");
+  TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64 &&
+              slots.size(0) + 1 == cu_seqlens.size(0),
+              "slots must be a 1D int64 CUDA tensor with one entry per sequence");
+  TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && state.is_contiguous(),
+              "x, weight and state must be contiguous");
+  if (bias.has_value()) {
+    rmsnorm_check_input(*bias, "bias");
+    TORCH_CHECK(bias->is_contiguous() && bias->dim() == 1 && bias->size(0) == x.size(1) &&
+                bias->scalar_type() == weight.scalar_type(),
+                "bias must be [C] with the weight dtype");
+  }
+  const auto promoted = at::promote_types(state.scalar_type(), weight.scalar_type());
+  int64_t product_round = 0;
+  if (promoted == torch::kBFloat16) product_round = 1;
+  else if (promoted == torch::kHalf) product_round = 2;
+  auto out = torch::empty_like(x);
+  auto new_state = state.clone();
+  causal_conv1d_packed_forward_cuda(
+      x, weight, bias, state, cu_seqlens, slots, out, new_state, silu, product_round);
+  return {out, new_state};
+}
 
 // SiLU / SwiGLU wrappers (WS1 elementwise activations)
 torch::Tensor silu_forward(torch::Tensor x) {
@@ -1028,6 +1085,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
     m.def("rmsnorm_backward_dw", &rmsnorm_backward_dw, "Deterministic RMSNorm backward dweight CUDA");
+    m.def("causal_conv1d_packed_forward", &causal_conv1d_packed_forward,
+          "Packed causal depthwise conv1d with a boundary-state bank CUDA");
 #if !defined(USE_ROCM)
     m.def(
         "reduce_rows_fp32_left_fold",
