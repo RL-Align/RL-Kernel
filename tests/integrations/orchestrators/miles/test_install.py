@@ -1574,7 +1574,9 @@ def test_fork_during_canonical_cp_rolls_back_before_child_resumes(
                 retry = custom_megatron_init(args)
                 assert get_active_integration("megatron") is retry
                 assert retry._persist_readback()
-                patched.assert_clean()
+                retry_strategy = getattr(patched.strategy, patched.strategy_name)
+                assert getattr(retry_strategy, "__rl_kernel_dcp_object_compatibility__", False)
+                patched.assert_clean(retry_strategy)
                 os._exit(0)
 
             assert child_pid not in (None, 0)
