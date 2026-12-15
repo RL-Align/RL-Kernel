@@ -315,3 +315,16 @@ def test_backward_per_token_grads_are_batch_invariant(impl):
     torch.autograd.backward((o, ht), (do[120:], dht[1:2]))
     for name in ("q", "k", "v", "g", "beta"):
         assert torch.equal(leaves[name].grad, packed[name][120:153]), name
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+def test_large_sequence_head_grid(impl):
+    contract = _contract(H=1, HV=4, K=64, V=64)
+    x = _inputs(contract, [1] * 16384)
+    for name in ("A_log", "dt_bias"):
+        x[name] = torch.stack((x[name], torch.zeros_like(x[name])), dim=-1)[:, 0]
+    o, ht = kda_recurrent(**x, contract=contract, impl=impl, output_final_state=True)
+    tail = _slice_tokens(x, slice(-1, None), 1)
+    ref, state = kda_sequence_reference(**tail, contract=contract)
+    assert _rel(o[-1:], ref) < 0.01
+    assert _rel(ht[-1:], state) < 2e-6

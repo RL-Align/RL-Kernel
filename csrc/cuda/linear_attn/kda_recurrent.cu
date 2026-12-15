@@ -268,9 +268,9 @@ __global__ void __launch_bounds__(kFwdWarps* kWarp)
                    const int64_t* __restrict__ h0_idx, float* ht, const int64_t* __restrict__ ht_idx) {
   const int warp = threadIdx.x / kWarp;
   const int lane = threadIdx.x % kWarp;
-  const int n = blockIdx.y / p.HV;
-  const int hv = blockIdx.y % p.HV;
-  const int row0 = blockIdx.x * kFwdBlockRows + warp * kFwdRows;
+  const int n = blockIdx.x / p.HV;
+  const int hv = blockIdx.x % p.HV;
+  const int row0 = blockIdx.y * kFwdBlockRows + warp * kFwdRows;
   const int64_t bos = p.cu[n];
   const int64_t eos = p.cu[n + 1];
   const int64_t VK = static_cast<int64_t>(p.V) * p.K;
@@ -322,7 +322,7 @@ __global__ void __launch_bounds__(kFwdWarps* kWarp)
 // grid: (V / kBwdBlockRows, N * HV); block: kBwdWarps warps of kBwdRows rows.
 // Each block owns kBwdBlockRows V rows of one (sequence, value head) and
 // writes its partial cross-row sums (dqs, dkn, dgk, dbeta) to its own slice
-// [blockIdx.x] of the output; the host adds the slices in ascending order.
+// [blockIdx.y] of the output; the host adds the slices in ascending order.
 template <typename in_t, int KPL>
 __global__ void __launch_bounds__(kBwdWarps* kWarp)
     kda_bwd_kernel(Params p, const in_t* __restrict__ dout, const float* __restrict__ dht,
@@ -336,14 +336,14 @@ __global__ void __launch_bounds__(kBwdWarps* kWarp)
   __shared__ float red_beta[2][kBwdWarps];
   const int warp = threadIdx.x / kWarp;
   const int lane = threadIdx.x % kWarp;
-  const int n = blockIdx.y / p.HV;
-  const int hv = blockIdx.y % p.HV;
-  const int row0 = blockIdx.x * kBwdBlockRows + warp * RB;
+  const int n = blockIdx.x / p.HV;
+  const int hv = blockIdx.x % p.HV;
+  const int row0 = blockIdx.y * kBwdBlockRows + warp * RB;
   const int64_t bos = p.cu[n];
   const int64_t eos = p.cu[n + 1];
   const int64_t VK = static_cast<int64_t>(p.V) * p.K;
-  const int64_t part = static_cast<int64_t>(blockIdx.x) * p.T * p.HV;
-  float* sbase = scratch + static_cast<int64_t>(blockIdx.y) * p.ckpt_interval * VK + lane * KPL;
+  const int64_t part = static_cast<int64_t>(blockIdx.y) * p.T * p.HV;
+  float* sbase = scratch + static_cast<int64_t>(blockIdx.x) * p.ckpt_interval * VK + lane * KPL;
 
   float dS[RB][KPL];
   if (dht != nullptr) {
@@ -547,6 +547,7 @@ Params make_params(const torch::Tensor& q, const torch::Tensor& k, const torch::
   p.ckpt_off = nullptr;
   p.T = q.size(0);
   p.pqs = p.pkn = p.pdecay = p.pbeta = nullptr;
+  TORCH_CHECK(ckpt.has_value() == ckpt_off.has_value(), "kda: checkpoints and offsets must be paired");
   if (ckpt.has_value()) {
     check_cuda(*ckpt, "ckpt");
     check_cuda(*ckpt_off, "ckpt_offsets");
@@ -591,7 +592,7 @@ void launch_fwd(const Params& p, int64_t N, torch::Tensor& o, const float* h0, c
                 float* ht, const int64_t* ht_idx, cudaStream_t stream) {
   TORCH_CHECK(p.V % rl_kda::kFwdBlockRows == 0, "kda: V must be a multiple of 16");
   launch_prep<in_t>(p, stream);
-  const dim3 grid(p.V / rl_kda::kFwdBlockRows, static_cast<unsigned>(N * p.HV));
+  const dim3 grid(static_cast<unsigned>(N * p.HV), p.V / rl_kda::kFwdBlockRows);
   const dim3 block(rl_kda::kFwdWarps * rl_kda::kWarp);
   out_t* out = static_cast<out_t*>(o.data_ptr());
   if (p.K == 128) {
@@ -607,7 +608,7 @@ void launch_bwd(const Params& p, int64_t N, const torch::Tensor& dout, const flo
                 float* scratch, float* dqs, float* dkn, float* dgk, float* dbeta, float* dv,
                 float* dh0, cudaStream_t stream) {
   launch_prep<in_t>(p, stream);
-  const dim3 grid(p.V / rl_kda::kBwdBlockRows, static_cast<unsigned>(N * p.HV));
+  const dim3 grid(static_cast<unsigned>(N * p.HV), p.V / rl_kda::kBwdBlockRows);
   const dim3 block(rl_kda::kBwdWarps * rl_kda::kWarp);
   const in_t* d = static_cast<const in_t*>(dout.data_ptr());
   if (p.K == 128) {
@@ -638,6 +639,7 @@ void kda_recurrent_fwd_cuda(torch::Tensor q, torch::Tensor k, torch::Tensor v, t
   Params p = make_params(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, gate_mode, lower_bound,
                          scale, eps, l2norm, ckpt_interval, ckpt, ckpt_offsets);
   check_cuda(o, "o");
+  TORCH_CHECK(o.device() == q.device() && o.sizes() == v.sizes(), "kda: invalid output device or shape");
   const int64_t N = cu_seqlens.numel() - 1;
   const float* h0p = nullptr;
   const int64_t* h0i = nullptr;
