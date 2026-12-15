@@ -13,6 +13,7 @@ import json
 import math
 import os
 import pathlib
+from fractions import Fraction
 
 import pytest
 import torch
@@ -20,7 +21,7 @@ import torch.nn.functional as F
 
 from rl_engine.models.vidu_s3.config import NUMERICS, ViduS3Config, preset
 from rl_engine.models.vidu_s3.loader import unshard
-from rl_engine.reference.vidu_s3 import ops
+from rl_engine.reference.vidu_s3 import ops, rope
 from rl_engine.reference.vidu_s3.block import (
     avatar_positions,
     block_weight_shapes,
@@ -369,3 +370,46 @@ def test_unshard_column_row_and_experts():
 
 def test_math_constants():
     assert math.isclose(preset("avatar-mini").rope_interpolate_factor, 8.333333333333334)
+
+
+# ------------------------------------------------------------------------ pow-mode phase tables
+
+
+def test_golden_fma_is_correctly_rounded():
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(4096, generator=gen)
+    b = torch.randn(4096, generator=gen)
+    c = torch.randn(4096, generator=gen) * torch.exp2(
+        torch.randint(-30, 30, (4096,), generator=gen)
+    )
+    got = rope.fma_f32(a, b, c)
+    for i in range(0, 4096, 37):
+        exact = Fraction(a[i].item()) * Fraction(b[i].item()) + Fraction(c[i].item())
+        lo = torch.tensor(float(exact), dtype=torch.float32)
+        # The correctly rounded fp32 value is the fp32 neighbour closest to ``exact``.
+        cands = [
+            lo,
+            torch.nextafter(lo, torch.tensor(float("inf"))),
+            torch.nextafter(lo, torch.tensor(-float("inf"))),
+        ]
+        best = min(
+            cands, key=lambda v: (abs(Fraction(v.item()) - exact), int(v.view(torch.int32)) & 1)
+        )
+        assert got[i].item() == best.item()
+
+
+def test_golden_pow256_close_to_exact_on_cpu():
+    # On CPU exp2 is not the CUDA ex2 instruction, so only accuracy is pinned here;
+    # tests/models/vidu_s3/test_vs3_rope_tables.py pins the bits against libdevice on CUDA.
+    e = (torch.arange(24, dtype=torch.float32) * 2.0) * torch.tensor(1 / 48, dtype=torch.float32)
+    ours = rope.pow256_f32(e).double()
+    exact = torch.pow(torch.tensor(256.0, dtype=torch.float64), e.double())
+    assert ((ours - exact).abs() / exact).max() < 4 * 2.0**-24
+
+
+def test_golden_pow_mode_uses_the_uncontracted_evaluation():
+    t = rope.temporal_rotary(0, 3, 48, "cpu", mode="pow")
+    freq = 1.0 / rope.pow256_f32(
+        (torch.arange(24, dtype=torch.float32) * 2.0) * torch.tensor(1 / 48, dtype=torch.float32)
+    )
+    assert torch.equal(t.cos[1], torch.cos(freq))
