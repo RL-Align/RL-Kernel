@@ -158,6 +158,39 @@ def _engram_windows(ids: torch.Tensor, lens: list[int], max_ngram: int) -> torch
     return ngram_windows(seqs, [torch.arange(n, device=ids.device) for n in lens], max_ngram)
 
 
+def tokenize_dsv41_for_verl(
+    prompt_or_messages,
+    tokenizer,
+    *,
+    thinking_mode: str = "thinking",
+    drop_thinking: bool = True,
+    reasoning_effort: str | int | None = None,
+    append_eos: bool = False,
+) -> list[int]:
+    """Tokenize DSv4.1-1214 training inputs for ``verl`` with the exact ``_Prompt`` boundary
+    contract (``#1125`` Task 03). DSv4 runs never call this path."""
+    from rl_engine.models.deepseek_v41.prompt_encoding import (
+        _Prompt,
+        encode_messages,
+        tokenize_prompt,
+    )
+
+    if isinstance(prompt_or_messages, _Prompt):
+        return tokenize_prompt(prompt_or_messages, tokenizer, append_eos=append_eos)
+    if isinstance(prompt_or_messages, list):
+        prompt = encode_messages(
+            prompt_or_messages,
+            thinking_mode=thinking_mode,
+            drop_thinking=drop_thinking,
+            reasoning_effort=reasoning_effort,
+        )
+        return tokenize_prompt(prompt, tokenizer, append_eos=append_eos)
+    raise TypeError(
+        "DSv4.1-1214 verl tokenization requires an intact _Prompt or list of message dicts "
+        "(plain str loses control-token boundaries)"
+    )
+
+
 def named_adapters(model) -> list[tuple[str, Any]]:
     """``(name, LoraAdapter)`` for every adapter of ``model``, in
     :meth:`Dsv4Model.lora_parameters` order."""
