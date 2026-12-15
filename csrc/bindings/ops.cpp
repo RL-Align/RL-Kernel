@@ -680,11 +680,24 @@ void dsv4_compressor_backward(torch::Tensor score, torch::Tensor ape, torch::Ten
 std::vector<torch::Tensor> moe_swiglu_quant(torch::Tensor z, torch::Tensor p_s,
                                             c10::optional<torch::Tensor> z_add,
                                             c10::optional<torch::Tensor> token);
-// DSv4 MoE route plan (csrc/cuda/moe/moe_route_plan.cu)
+// MoE route plan, top-K pairs (csrc/cuda/moe/moe_route_plan.cu)
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts);
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
+// Vidu S3 weighted combine in slot order (csrc/cuda/moe/moe_fma_combine.cu)
+void moe_fma_combine(torch::Tensor values, torch::Tensor inv, torch::Tensor weights,
+                     torch::Tensor out);
+void moe_fma_combine_backward(torch::Tensor dout, torch::Tensor values, torch::Tensor inv,
+                              torch::Tensor weights, torch::Tensor d_values,
+                              torch::Tensor d_weights);
+// Vidu S3 router selection (csrc/cuda/router/vidu_router.cu)
+void vidu_router_topk(torch::Tensor logits, torch::Tensor bias, int64_t top_k,
+                      torch::Tensor weights, torch::Tensor ids,
+                      std::optional<torch::Tensor> margin);
+void vidu_router_replay(torch::Tensor logits, torch::Tensor ids, torch::Tensor weights);
+void vidu_router_backward(torch::Tensor logits, torch::Tensor ids, torch::Tensor d_weights,
+                          torch::Tensor d_logits);
 // DSv4 indexer stable per-row top-k (csrc/cuda/topk/stable_topk.cu)
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
@@ -787,12 +800,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("z"), py::arg("p_s"), py::arg("z_add") = py::none(),
           py::arg("token") = py::none());
     m.def("moe_route_plan", &moe_route_plan,
-          "DSv4 MoE route plan: stable counting sort of (token, slot) pairs by expert"
-          " -> (perm, token, inv, expert_offsets)");
+          "MoE route plan: stable counting sort of (token, slot) pairs by expert"
+          " -> (perm, token, inv, expert_offsets); any top-K up to 32");
     m.def("moe_slot_sum", &moe_slot_sum,
-          "DSv4 MoE combine / dX fan-in: slot-ordered FP32 sum + shared + residual",
+          "MoE combine / dX fan-in (top-6 or top-8): slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
           py::arg("out"));
+    m.def("moe_fma_combine", &moe_fma_combine,
+          "Vidu S3 MoE combine: FP32 fma of values[inv] * weights in slot order, one cast",
+          py::arg("values"), py::arg("inv"), py::arg("weights"), py::arg("out"));
+    m.def("moe_fma_combine_backward", &moe_fma_combine_backward,
+          "Vidu S3 MoE combine backward -> d_values rows, d_weights (pinned tree)",
+          py::arg("dout"), py::arg("values"), py::arg("inv"), py::arg("weights"),
+          py::arg("d_values"), py::arg("d_weights"));
+    m.def("vidu_router_topk", &vidu_router_topk,
+          "Vidu S3 router: sigmoid, biased top-K (ties -> lower id), unbiased renorm, margin",
+          py::arg("logits"), py::arg("bias"), py::arg("top_k"), py::arg("weights"),
+          py::arg("ids"), py::arg("margin") = py::none());
+    m.def("vidu_router_replay", &vidu_router_replay,
+          "Vidu S3 router R3 replay: weights for given expert ids",
+          py::arg("logits"), py::arg("ids"), py::arg("weights"));
+    m.def("vidu_router_backward", &vidu_router_backward,
+          "Vidu S3 router backward: dL/dweights -> dL/dlogits at the selected experts",
+          py::arg("logits"), py::arg("ids"), py::arg("d_weights"), py::arg("d_logits"));
     m.def("stable_topk_per_row_out", &stable_topk_per_row_out,
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
