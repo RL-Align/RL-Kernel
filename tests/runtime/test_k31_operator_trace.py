@@ -432,3 +432,13 @@ class TestK31OperatorTraceParityAndControls:
         assert report.first_divergence is not None
         assert report.first_divergence.category == "fallback_violation"
         assert report.first_divergence.layer_idx == 5
+
+
+@requires_cuda
+def test_strict_trace_requires_native_fingerprint(monkeypatch):
+    monkeypatch.setattr("rl_engine.ops.validation.k31_row_fingerprint._get_cuda_ext", lambda: None)
+    tracer = K31OperatorTracer(role="train", strict_mode=True)
+    with pytest.raises(RuntimeError, match="refusing silent fallback"):
+        k31_row_fingerprint(torch.ones(1, device="cuda"), allow_fallback=tracer.allow_fp_fallback)
+    with pytest.raises(ValueError, match="same device"):
+        k31_row_fingerprint_diff(torch.zeros(1, device="cuda"), torch.zeros(1))

@@ -227,9 +227,11 @@ def k31_row_fingerprint_diff(
     """Compare two per-row fingerprint vectors and return ``(mismatch_count, first_row)``."""
     a = hash_a.detach().contiguous()
     b = hash_b.detach().contiguous()
+    if a.device != b.device:
+        raise ValueError("hash tensors must be on the same device")
     if a.is_cuda and b.is_cuda:
         ext = _get_cuda_ext()
-        if ext is not None:
+        if ext is not None and hasattr(ext, "k31_row_fingerprint_diff"):
             res = ext.k31_row_fingerprint_diff(a, b)
             return int(res[0].item()), int(res[1].item())
         if not allow_fallback:

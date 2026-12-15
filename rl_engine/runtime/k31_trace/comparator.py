@@ -81,15 +81,19 @@ def _diff_row_hashes(
     dev_a: torch.Tensor | None,
     dev_b: torch.Tensor | None,
 ) -> tuple[int, int, int]:
-    if dev_a is not None and dev_b is not None and dev_a.shape == dev_b.shape:
-        cnt, first = k31_row_fingerprint_diff(dev_a, dev_b)
+    if (
+        dev_a is not None and dev_b is not None
+        and dev_a.shape == dev_b.shape and dev_a.device == dev_b.device
+    ):
+        strict = any(ev.fallback is None or ev.fallback.strict_mode for ev in (ev_a, ev_b))
+        cnt, first = k31_row_fingerprint_diff(dev_a, dev_b, allow_fallback=not strict)
         return cnt, first, int(dev_a.numel())
     ha = ev_a.row_fingerprints
     hb = ev_b.row_fingerprints
     if ha and hb and len(ha) == len(hb):
         first = -1
         cnt = 0
-        for i, (va, vb) in enumerate(zip(ha, hb)):
+        for i, (va, vb) in enumerate(zip(ha, hb, strict=True)):
             if va != vb:
                 if first == -1:
                     first = i
@@ -106,7 +110,7 @@ def _diff_routing_hashes(
     if ha and hb and len(ha) == len(hb):
         first = -1
         cnt = 0
-        for i, (va, vb) in enumerate(zip(ha, hb)):
+        for i, (va, vb) in enumerate(zip(ha, hb, strict=True)):
             if va != vb:
                 if first == -1:
                     first = i
@@ -272,8 +276,8 @@ def compare_k31_traces(
     """Compare a training trace and rollout trace boundary by boundary."""
     train_tracer = train if isinstance(train, K31OperatorTracer) else None
     rollout_tracer = rollout if isinstance(rollout, K31OperatorTracer) else None
-    env_a = train_tracer.envelope if train_tracer is not None else train
-    env_b = rollout_tracer.envelope if rollout_tracer is not None else rollout
+    env_a = train.envelope if isinstance(train, K31OperatorTracer) else train
+    env_b = rollout.envelope if isinstance(rollout, K31OperatorTracer) else rollout
 
     policy_match = env_a.policy_version == env_b.policy_version
     schedule_match = env_a.layer_schedule == env_b.layer_schedule

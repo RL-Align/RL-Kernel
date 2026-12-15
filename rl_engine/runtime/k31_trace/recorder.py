@@ -84,7 +84,7 @@ class K31OperatorTracer:
         )
         self.strict_mode = strict_mode
         self.per_token = per_token
-        self.allow_fp_fallback = not require_cuda_fingerprint
+        self.allow_fp_fallback = not (strict_mode or require_cuda_fingerprint)
         self.envelope = K31TraceEnvelope(
             role=role,
             policy_version=policy_version,
