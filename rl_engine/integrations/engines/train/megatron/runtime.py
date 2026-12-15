@@ -1419,8 +1419,7 @@ def initialize_from_environment(
         def is_active() -> bool:
             return tx.is_published() and get_active_integration("megatron") is integration
 
-        if canonical or transaction is None:
-            _install_torch_dist_object_compatibility(is_active=is_active)
+        _install_torch_dist_object_compatibility(is_active=is_active)
         if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
             _precompile_strict_attention_training(args)
         if canonical:

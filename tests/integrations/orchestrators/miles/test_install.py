@@ -6,6 +6,7 @@ import atexit
 import builtins
 import importlib
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -959,8 +960,70 @@ def test_checkpoint_import_failure_rolls_back_megatron_and_canonical_cp(
     assert (retry is existing) is reuse_existing
     assert os.environ["RL_KERNEL_READBACK_DIR"] == args.rl_kernel_readback_dir
     assert retry.matches_readback(args.rl_kernel_readback_dir)
-    patched.assert_clean(previous_strategy)
+    active_strategy = getattr(patched.strategy, patched.strategy_name)
+    assert getattr(active_strategy, "__rl_kernel_dcp_object_compatibility__", False)
+    if reuse_existing:
+        assert active_strategy is previous_strategy
+    else:
+        assert active_strategy is not previous_strategy
+    patched.assert_clean(active_strategy)
     assert retry._persist_readback()
+
+
+def test_callback_installs_dcp_compatibility_without_canonical_cp(
+    monkeypatch, request, tmp_path, canonical_checkpoint
+):
+    patched = canonical_checkpoint
+    _track_readback_registrations(monkeypatch, request)
+    monkeypatch.setenv("RL_KERNEL_CANONICAL_CP_GRAD", "0")
+    observed = []
+
+    def record_strategy(state_dict, flat_mapping, rename_mapping):
+        observed.append((state_dict["state"], flat_mapping, rename_mapping))
+        return state_dict
+
+    monkeypatch.setattr(patched.strategy, patched.strategy_name, record_strategy)
+    args = _callback_args(
+        rl_kernel_miles_enabled="1",
+        rl_kernel_attention_case="P/P",
+        rl_kernel_readback_dir=str(tmp_path),
+    )
+    staged_payload = io.BytesIO()
+    torch.save({"step": 1}, staged_payload)
+    fail_once = [True]
+
+    def log_and_inspect(*_args, **_kwargs):
+        strategy_fn = getattr(patched.strategy, patched.strategy_name)
+        assert getattr(strategy_fn, "__rl_kernel_dcp_object_compatibility__", False)
+        strategy_fn({"state": staged_payload}, "flat-staged", "rename-staged")
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("abort before commit")
+
+    monkeypatch.setattr(install_module.logger, "info", log_and_inspect)
+    with pytest.raises(RuntimeError, match="abort before commit"):
+        custom_megatron_init(args)
+
+    assert getattr(patched.strategy, patched.strategy_name) is record_strategy
+    assert get_active_integration("megatron") is None
+    patched.assert_clean(record_strategy)
+
+    integration = custom_megatron_init(args)
+    assert get_active_integration("megatron") is integration
+    wrapped = getattr(patched.strategy, patched.strategy_name)
+    assert wrapped is not record_strategy
+    assert getattr(wrapped, "__rl_kernel_dcp_object_compatibility__", False)
+    patched.assert_clean(wrapped)
+
+    committed_payload = io.BytesIO()
+    torch.save({"step": 2}, committed_payload)
+    wrapped({"state": committed_payload}, "flat-live", "rename-live")
+
+    assert observed == [
+        (staged_payload, "flat-staged", "rename-staged"),
+        (staged_payload, "flat-staged", "rename-staged"),
+        ({"step": 2}, "flat-live", "rename-live"),
+    ]
 
 
 @pytest.mark.parametrize("failure", ["commit", "rename", "hook", "after-stage", "after-forward"])
