@@ -299,14 +299,53 @@ def test_structural_logp_accepts_a_request_without_metadata(metadata_mode):
 
 
 def test_structural_logp_without_a_tp_group_stays_local_in_a_distributed_worker(monkeypatch):
+    def unexpected_world_call(*_args, **_kwargs):
+        pytest.fail("TP=1 structural path must not query WORLD rank or world size")
+
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda **kwargs: 2)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kwargs: 8)
+    monkeypatch.setattr(torch.distributed, "get_rank", unexpected_world_call)
+    monkeypatch.setattr(torch.distributed, "get_world_size", unexpected_world_call)
     request = _structural_request()
 
     result = common_provider._provider_impl(request, linear_logp=_StructuralLinearLogp())
 
     _assert_structural_identity(result, vocab=6)
+
+
+def test_reused_local_logits_without_tp_group_forbids_world_calls(monkeypatch):
+    from rl_engine.backends.cuda.logprob import linear_logp as cuda_linear_logp
+    from rl_engine.integrations.common.linear_logp import LinearLogpWrapper
+
+    def local_stats(logits, targets, vocab_start):
+        assert vocab_start == 0
+        values = logits.float()
+        return values.gather(1, targets[:, None]).squeeze(1), values.logsumexp(dim=-1)
+
+    request = _structural_request(
+        logits=torch.tensor([[0.5, -0.5], [1.0, 0.0]], dtype=torch.bfloat16),
+        metadata={"num_vocab_tiles": 1},
+    )
+    request.context.reuse_local_logits = True
+    request.context.local_logits = request.logits
+    request.context.projection.weight = torch.zeros(2, 4)
+    request.context.vocab_partition = types.SimpleNamespace(
+        local_start=0, padded_size=2, real_size=2
+    )
+    extension = types.SimpleNamespace(linear_logp_local_bf16_forward=local_stats)
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    with (
+        patch.dict(os.environ, RL_KERNEL_LINEAR_LOGP_STRICT="1", RL_KERNEL_LOGP_CASE="R/P"),
+        patch.object(torch.Tensor, "is_cuda", property(lambda self: True)),
+        patch.object(torch.version, "hip", None),
+        patch.object(cuda_linear_logp, "_C", extension),
+        patch.object(cuda_linear_logp, "_EXT_AVAILABLE", True),
+        _forbid_world_calls(),
+    ):
+        result = common_provider.provider(request)
+
+    _assert_structural_identity(result, vocab=2)
+    assert result.provenance["execution"]["lm_head_result_reused"] is True
 
 
 def _score_reused_logits(request, group, hip_version=None):
@@ -852,3 +891,128 @@ def test_provider_strict_mode_reads_committed_env_during_install_transaction(mon
     }
     assert os.environ["RL_KERNEL_MODE"] == "auto"
     assert state._STAGED is None
+
+
+def test_structural_entropy_uses_reused_and_masked_local_logits(monkeypatch):
+    class _ReusableStructuralLinearLogp(_StructuralLinearLogp):
+        def from_local_logits(self, local_logits, target_ids, **_kwargs):
+            return torch.log_softmax(local_logits[:, :5].float(), dim=-1)[
+                torch.arange(target_ids.size(0)), target_ids
+            ]
+
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "1")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setattr(
+        common_provider, "_DEFAULT_STRICT_LINEAR_LOGP", _ReusableStructuralLinearLogp()
+    )
+
+    unmasked_logits = torch.tensor(
+        [[2.0, -1.0, 0.5, 0.0, 0.2, -0.3], [-0.5, 1.5, 0.1, -0.2, 0.4, 3.0]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    reused_request = _structural_request(
+        logits=None,
+        with_entropy=True,
+        with_entropy_grad=True,
+        temperature=0.7,
+        metadata={"num_vocab_tiles": 2},
+    )
+    reused_request.context.reuse_local_logits = True
+    reused_request.context.local_logits = unmasked_logits
+
+    reused_result = common_provider.provider(reused_request)
+    probs = torch.log_softmax((unmasked_logits[:, :5].float() / 0.7), dim=-1)
+    expected_entropy = -(probs.exp() * probs).sum(dim=-1)
+    torch.testing.assert_close(reused_result.entropy, expected_entropy)
+
+    keep_mask = torch.tensor(
+        [
+            [True, False, True, False, False, False],
+            [False, True, False, False, True, False],
+        ]
+    )
+    masked_request = _structural_request(
+        logits=unmasked_logits,
+        target_ids=torch.tensor([0, 1]),
+        with_entropy=True,
+        with_entropy_grad=True,
+        log_prob_keep_mask=keep_mask,
+        temperature=0.7,
+        metadata={"num_vocab_tiles": 2},
+    )
+    masked_result = common_provider.provider(masked_request)
+    masked = unmasked_logits.masked_fill(~keep_mask, float("-inf"))
+    masked_probs = torch.log_softmax((masked[:, :5].float() / 0.7), dim=-1)
+    masked_log_gap = torch.where(
+        torch.isfinite(masked[:, :5]),
+        masked_probs,
+        torch.zeros_like(masked_probs),
+    )
+    expected_masked_entropy = -(masked_probs.exp() * masked_log_gap).sum(dim=-1)
+    torch.testing.assert_close(masked_result.entropy, expected_masked_entropy)
+
+
+def test_metric_entropy_from_strict_lse_matches_across_tile_widths():
+    logits = torch.randn(3, 13, dtype=torch.bfloat16)
+    lse = torch.logsumexp(logits[:, :10].float(), dim=-1)
+    log_probs = torch.log_softmax(logits[:, :10].float(), dim=-1)
+    expected = -(log_probs.exp() * log_probs).sum(dim=-1)
+
+    for tile_width in (None, 1, 3, 10):
+        actual = common_provider._metric_entropy_from_strict_lse(
+            logits,
+            lse,
+            vocab_start_index=0,
+            real_vocab_size=10,
+            tp_group=None,
+            tile_width=tile_width,
+        )
+        torch.testing.assert_close(actual, expected)
+
+    empty_rank = common_provider._metric_entropy_from_strict_lse(
+        logits,
+        lse,
+        vocab_start_index=10,
+        real_vocab_size=10,
+        tp_group=None,
+        tile_width=3,
+    )
+    torch.testing.assert_close(empty_rank, torch.zeros(3, dtype=torch.float32))
+
+
+def test_provider_with_active_integration_propagates_unavailable_in_auto_mode(monkeypatch):
+    from rl_engine.integrations.common.state import clear_active_integration, set_active_integration
+    from rl_engine.integrations.engines.train.megatron.adapter import MegatronIntegration
+    from rl_engine.integrations.engines.train.megatron.operators import MegatronLogpOperator
+    from rl_engine.runtime.plan import IntegrationPlan
+
+    monkeypatch.setenv("RL_KERNEL_MODE", "auto")
+    monkeypatch.setenv("RL_KERNEL_LOGP_CASE", "R/P")
+    monkeypatch.setenv("RL_KERNEL_LINEAR_LOGP_STRICT", "0")
+    integration = MegatronIntegration(
+        IntegrationPlan.from_case_ids(logp="R/P"),
+        rl_kernel_operators={
+            "logp": MegatronLogpOperator(
+                common_provider._provider_impl,
+                linear_logp=_StructuralLinearLogp(),
+            )
+        },
+    )
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.train.megatron.operators._require_nvidia_cuda",
+        lambda *_args: None,
+    )
+    bad_dense_request = _structural_request(
+        context=None,
+        logits=torch.zeros(2, 6),
+        metadata={},
+    )
+
+    clear_active_integration("megatron")
+    set_active_integration("megatron", integration)
+    try:
+        with pytest.raises(common_provider.LinearLogpProviderUnavailable, match="real_vocab_size"):
+            common_provider.provider(bad_dense_request)
+    finally:
+        clear_active_integration("megatron")

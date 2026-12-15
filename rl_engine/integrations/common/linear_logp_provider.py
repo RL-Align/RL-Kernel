@@ -13,7 +13,7 @@ import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -287,6 +287,14 @@ def _is_identity_temperature(value: Any) -> bool:
     return value is None or (not isinstance(value, torch.Tensor) and float(value) == 1.0)
 
 
+def _metric_entropy_tile_width(metadata: Mapping[str, Any], padded_vocab_size: int) -> int | None:
+    configured = metadata.get("num_vocab_tiles", os.getenv("RL_KERNEL_LOGPROB_NUM_VOCAB_TILES"))
+    if configured is None or configured == "":
+        return None
+    tiles = _tile_count(metadata, padded_vocab_size)
+    return max(1, padded_vocab_size // tiles)
+
+
 @torch.no_grad()
 def _metric_entropy_from_strict_lse(
     local_logits: torch.Tensor,
@@ -295,6 +303,7 @@ def _metric_entropy_from_strict_lse(
     vocab_start_index: int,
     real_vocab_size: int,
     tp_group: Any,
+    tile_width: int | None = None,
 ) -> torch.Tensor:
     """Compute metric-only entropy without re-running selected-logp/LSE."""
 
@@ -302,10 +311,22 @@ def _metric_entropy_from_strict_lse(
         0,
         min(local_logits.size(1), int(real_vocab_size) - int(vocab_start_index)),
     )
-    centered = local_logits[:, :local_real].float() - lse.reshape(-1, 1).float()
-    probabilities = centered.exp()
-    centered.neg_()
-    local_entropy = torch.einsum("ij,ij->i", probabilities, centered).contiguous()
+    local_entropy = torch.zeros(
+        local_logits.size(0), dtype=torch.float32, device=local_logits.device
+    )
+    if local_real > 0:
+        step = (
+            max(1, (local_real + DEFAULT_NUM_VOCAB_TILES - 1) // DEFAULT_NUM_VOCAB_TILES)
+            if tile_width is None
+            else max(1, min(local_real, int(tile_width)))
+        )
+        lse_col = lse.reshape(-1, 1).float()
+        for start in range(0, local_real, step):
+            end = min(start + step, local_real)
+            centered = local_logits[:, start:end].float() - lse_col
+            probabilities = centered.exp()
+            centered.neg_()
+            local_entropy.add_(torch.einsum("ij,ij->i", probabilities, centered))
     _rank, world = _tp_coordinates(tp_group)
     if tp_group is None or world == 1:
         return local_entropy
@@ -435,16 +456,29 @@ def _score_reused_logits(
     return scored, None, None
 
 
+class _WithLogitsRequest:
+    def __init__(self, base: Any, logits: Any) -> None:
+        self._base = base
+        self.logits = logits
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
 def _score_structural_entropy(
     request: Any,
     *,
+    local_logits: torch.Tensor | None = None,
     temperature: Any,
     tp_group: Any,
     with_entropy_grad: bool,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    entropy_request = request
-    if not _is_identity_temperature(temperature):
-        entropy_request = replace(request, logits=request.logits.float() / temperature)
+    source_logits = getattr(request, "logits", None) if local_logits is None else local_logits
+    entropy_request = (
+        request if local_logits is None else _WithLogitsRequest(request, source_logits)
+    )
+    if isinstance(source_logits, torch.Tensor) and not _is_identity_temperature(temperature):
+        entropy_request = _WithLogitsRequest(request, source_logits.float() / temperature)
     contract, num_vocab_tiles = _contract_for_request(entropy_request)
     dispatch = kernel_registry.get_logprob_op(contract, requested_backend=BACKEND_ID)
     if dispatch.provenance["actual_backend"] != BACKEND_ID or dispatch.provenance["fallback"]:
@@ -601,6 +635,7 @@ def _score_structural_request(
             vocab_start_index=local_start,
             real_vocab_size=real_vocab_size,
             tp_group=tp_group,
+            tile_width=_metric_entropy_tile_width(metadata, padded_vocab_size),
         )
         entropy_provenance = {
             "backend_id": "rlkernel.strict-lse-metric-entropy.v1",
@@ -616,9 +651,15 @@ def _score_structural_request(
             "with_entropy_grad": False,
         }
     elif with_entropy:
+        entropy_temperature = (
+            getattr(request, "temperature", None)
+            if local_logits is None
+            else local_logits_temperature
+        )
         entropy, entropy_provenance = _score_structural_entropy(
             request,
-            temperature=local_logits_temperature,
+            local_logits=local_logits,
+            temperature=entropy_temperature,
             tp_group=tp_group,
             with_entropy_grad=with_entropy_grad,
         )
