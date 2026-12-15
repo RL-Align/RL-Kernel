@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""DeepSeek-V4.1-Flash checkpoint layout (``deepseek-ai/DeepSeek-V4.1-Flash``).
+"""DeepSeek-V4.1-Flash checkpoint layout (pinned revisions ``0909`` / ``1017`` / ``1214``).
 
-Formats, as stored in the release (safetensors headers at ``314113f8``):
+Formats, as stored in the release (all 96,085 tensor keys/shapes/dtypes identical across
+``0909`` ``314113f8``, ``1017`` ``08c8657f``, and ``1214`` ``8108c1f4``):
 
 - Dense linears (attention ``wq_a`` / ``wkv`` / ``wq_b`` / ``wo_a`` / ``wo_b``, the shared
   expert, the indexer's ``wq_b``, Engram's ``wkv``): MXFP8, ``<name>.weight`` E4M3 ``[N, K]``
@@ -370,9 +371,15 @@ def load_model(
     load_head: bool = True,
     token_map: list[int] | None = None,
     engram_table_device: str | torch.device | None = None,
+    verify_revision: str | None = None,
+    verify_shards: bool = False,
 ):
     """Build :class:`Dsv41Model` from ``src`` (a checkpoint directory or a ``name -> tensor``
     mapping). ``num_layers`` keeps the first layers; ``ep_group`` slices the routed experts.
+
+    Pass ``verify_revision`` (``"0909"``, ``"1017"``, ``"1214"``, or an HF SHA) to fail closed
+    on ``config.json`` / ``tokenizer.json`` / ``model.safetensors.index.json`` (and optional
+    shard) SHA-256 verification before reading weights.
 
     Engram: ``token_map`` (``engram.build_compressed_token_map``) enables the hasher; the
     tables stay on ``engram_table_device`` (default: the model's device; pass ``"cpu"`` for
@@ -387,9 +394,21 @@ def load_model(
     from rl_engine.models.deepseek_v41.model import Dsv41DecoderLayer, Dsv41Model
 
     if not isinstance(src, Mapping):
+        if verify_revision is not None:
+            from rl_engine.models.deepseek_v41.revisions import verify_checkpoint_identity
+
+            verify_checkpoint_identity(
+                src,
+                verify_revision,
+                require_tokenizer=bool(token_map is not None),
+                require_index=True,
+                verify_shards=verify_shards,
+            )
         if config is None:
-            config = Dsv41Config.from_pretrained(src)
+            config = Dsv41Config.from_pretrained(src, verify_revision=verify_revision)
         src = SafetensorsDir(src)
+    elif verify_revision is not None:
+        raise ValueError("verify_revision requires a checkpoint directory, not a tensor mapping")
     if config is None:
         raise ValueError("config is required when src is a mapping")
     config.check_supported()
