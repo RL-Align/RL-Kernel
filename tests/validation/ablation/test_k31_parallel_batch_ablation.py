@@ -144,3 +144,21 @@ def test_multi_run_determinism_10x():
     for _ in range(10):
         cur = det_fixed_order_reduce(partials, None, SCHEDULE_FIXED_TREE)
         assert parallel_schedule_diff(first, cur).is_bit_exact
+
+
+@requires_cuda
+@pytest.mark.parametrize("cols", [3, 8])
+def test_large_reorder(cols):
+    src = torch.randn(17, cols, device="cuda")
+    mapping = torch.arange(65537, device="cuda") % 17
+    got = pack_unpack_reorder(src, mapping, use_cuda_kernel=True)
+    assert torch.equal(got, src[mapping])
+
+
+@requires_cuda
+def test_raw_invalid_rank_order():
+    import rl_engine._C as ext
+
+    x = torch.randn(2, 16, device="cuda")
+    with pytest.raises(RuntimeError, match="permutation"):
+        ext.k31_det_fixed_order_reduce(x, torch.tensor([1, 1], device="cuda"), SCHEDULE_FIXED_TREE)
