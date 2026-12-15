@@ -9,7 +9,7 @@ For each arm it records the gap, the training run (reward, gradient norm, correc
 
 **Status: B200 training runs for the five stock arms with two seeds (0 and 1), 50 steps each; strict with one seed and 8 steps. A forward-only gap measurement on both B200 and H100.** The training runs are the reduced plan: strict ran 8 steps and seed 0 only. The forward-only measurement (see "Forward-only gap on H100 and B200") exists because a stock trainer GPU holds 118-130 GiB, which does not fit an H100's 80 GB, so the training loop cannot run there.
 
-[Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-mitigation-b200.zip). ZIP SHA-256: `4c3dc486fc2836b126ac9134fa45944a8890296f0754f3ffaf2a59a0d3818a3d`. It holds the seed-0 runs: every arm's per-step records, per-token logprobs and logs, the l2 chain results of both harness commits, and the question pool. **The seed-1 runs and the B200 forward-only runs are not in the ZIP yet.** The H100 forward-only results are on the fork's branch `handoff/h100-qwen3-next-mitigation-c-results-20261213` (commit `944f42db7`).
+[Download raw results (ZIP)](https://github.com/fusheng-ji/RL-Kernel/releases/download/qwen3-next-rfc428-evidence/qwen3-next-mitigation-b200.zip). ZIP SHA-256: `8642bd2fa75f042310ad9d1d3e05554c9f4b830e5731c764613d3c501b0ffd4d`. It holds every arm's per-step records, per-token logprobs and logs for seed 0, for seed 1 (`arms-seed1/`) and for the B200 forward-only runs (`forward-only/`, without the recorded rollouts), the l2 chain results of the four harness commits, the question pool and the charts. The H100 forward-only results are on the fork's branch `handoff/h100-qwen3-next-mitigation-c-results-20261213` (commit `944f42db7`).
 
 ## Results at a glance
 
@@ -46,7 +46,13 @@ Seed 1 reruns the five stock arms with another sampling seed (so other samples f
 
 ## Charts
 
-The charts show seed 0.
+The charts below show seed 0. The same three charts for seed 1:
+
+![Seed 1: train-rollout gap per step](https://github.com/fusheng-ji/RL-Kernel/blob/ec55fb3d22a50533bda42a46468a2e0499858c78/pending/qwen3-next-mitigation/mitigation-gap-seed1.png?raw=1)
+
+![Seed 1: reward, gradient norm, corrected tokens](https://github.com/fusheng-ji/RL-Kernel/blob/ec55fb3d22a50533bda42a46468a2e0499858c78/pending/qwen3-next-mitigation/mitigation-training-seed1.png?raw=1)
+
+![Seed 1: R3 routing agreement and the gap with and without replay](https://github.com/fusheng-ji/RL-Kernel/blob/ec55fb3d22a50533bda42a46468a2e0499858c78/pending/qwen3-next-mitigation/mitigation-r3-seed1.png?raw=1)
 
 ![Train-rollout gap per step](https://github.com/fusheng-ji/RL-Kernel/blob/45b99d41740715ff742346889fa16d3e78e55247/pending/qwen3-next-mitigation/mitigation-gap.png?raw=1)
 
