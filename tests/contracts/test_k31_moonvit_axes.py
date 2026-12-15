@@ -44,10 +44,18 @@ def test_one_factor_at_a_time_and_expectations():
         if row.row_id in m.BITWISE_ROWS:
             assert row.train_kwargs() == row.rollout_kwargs() == {}
         elif row.row_id in m.DETECTED_CONTROLS:
-            assert len(row.train_kwargs()) == 1 and row.rollout_kwargs() == {}
+            knobs = {
+                "gemm_impl": "gemm",
+                "pos_interp_align": "align_corners",
+                "pos_add_precision": "posadd",
+                "merge_order": "merge_order",
+            }
+            assert row.axis_id and set(row.train_kwargs()) == {knobs[row.axis_id]}
+            assert row.rollout_kwargs() == {}
 
 
 def test_contract_constants():
+    assert m.BOUNDARIES == c.STAGES
     assert c.VISION_RMS_EPS == 2.0**-23 and c.GEMM_K_ALIGN == 8 and c.META_FIELDS == 8
     assert c.STAGES[0] == "patch_embed" and c.STAGES[-1] == "projector" and len(c.STAGES) == 30
     assert c.GEMM_ENV == {"CUBLAS_WORKSPACE_CONFIG": ":16:8", "CUBLASLT_WORKSPACE_SIZE": "1"}

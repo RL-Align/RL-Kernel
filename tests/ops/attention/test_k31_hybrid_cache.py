@@ -146,13 +146,9 @@ def _make_inputs(seq_len: int, cfg: K31HybridCacheConfig, device: torch.device, 
     dsa_kv = torch.randn((seq_len, cfg.dsa_latent_dim), generator=g).to(
         device=device, dtype=torch.bfloat16
     )
-    dsa_ik = torch.randint(
-        0,
-        256,
-        (seq_len, cfg.dsa_index_heads, cfg.dsa_index_head_dim),
-        generator=g,
-        dtype=torch.uint8,
-    ).to(device)
+    dsa_ik = torch.randn(
+        (seq_len, cfg.dsa_index_heads, cfg.dsa_index_head_dim), generator=g
+    ).to(device, torch.float8_e4m3fn).view(torch.uint8)
     dsa_is = (torch.rand((seq_len, cfg.dsa_index_heads), generator=g) + 0.1).to(device)
     return (
         q_kda,
@@ -226,6 +222,13 @@ class TestHybridCacheKernels:
         )
         perm[3] = -1  # skipped slot
         dsa_cache_scatter(skv, sik, sis, pkv, pik, pis, perm, allow_fallback=False)
+
+        for pool, src in ((pkv, skv), (pik, sik), (pis, sis)):
+            expected = torch.zeros_like(pool)
+            for i, slot in enumerate(perm.tolist()):
+                if slot >= 0:
+                    expected[divmod(slot, block_size)] = src[i]
+            assert torch.equal(pool, expected)
 
         okv, oik, ois = dsa_cache_gather(pkv, pik, pis, perm, allow_fallback=False)
         for i, s in enumerate(perm.tolist()):
@@ -385,3 +388,85 @@ class TestHybridCacheInvarianceContracts:
             cache, h_bad, *inp, chunk_sizes=[1] * (seq_len - pref), start_pos=pref
         )
         assert not torch.equal(k_ref[:, pref:], k_bad)
+
+
+@requires_cuda
+def test_e4m3_payload_sign_and_scale():
+    out, ids = dsa_cached_sparse_step_exact(
+        torch.ones(1, 1, 1, device="cuda"), torch.ones(1, 1, device="cuda"),
+        torch.tensor([[1], [2], [3]], dtype=torch.bfloat16, device="cuda"),
+        torch.tensor([[[0xB8]], [[0x38]], [[0x40]]], dtype=torch.uint8, device="cuda"),
+        torch.tensor([[1.0], [3.0], [1.0]], device="cuda"), top_k=1, causal_lengths=[3],
+    )
+    assert ids.item() == 1 and out.item() == 2
+
+
+@requires_cuda
+def test_long_dsa_grid():
+    slots = torch.arange(65536, device="cuda")
+    kv = torch.arange(65536, device="cuda", dtype=torch.float32).view(-1, 1)
+    keys, scales = kv.byte().unsqueeze(-1), kv.clone()
+    pool = [torch.empty_like(x).view(4096, 16, *x.shape[1:]) for x in (kv, keys, scales)]
+    dsa_cache_scatter(kv, keys, scales, *pool, slots, allow_fallback=False)
+    result = dsa_cache_gather(*pool, slots, allow_fallback=False)
+    assert all(torch.equal(a, b) for a, b in zip(result, (kv, keys, scales), strict=True))
+
+
+def test_cache_strict_cpu_and_invalid_length():
+    cfg = _small_hybrid_config()
+    with pytest.raises(HybridCacheContractError, match="CUDA device"):
+        K31HybridStateCache(cfg, device="cpu", require_cuda_kernels=True)
+    with pytest.raises(HybridCacheContractError, match="negative sequence"):
+        cfg.estimate_bytes_for_sequence(-1)
+
+
+@pytest.mark.parametrize("pages", [[1], [1, 2, 3], [1, 1], [1, 0], [1, 32], None])
+def test_sequence_allocation_failure_is_atomic(pages):
+    cache = K31HybridStateCache(_small_hybrid_config(), device="cpu")
+    first = cache.allocate_sequence(initial_tokens=1)
+    with pytest.raises(HybridCacheContractError):
+        cache.allocate_sequence(
+            initial_tokens=32 if pages is not None else 512,
+            explicit_kda_slot=1,
+            explicit_pages=pages,
+        )
+    with pytest.raises(HybridCacheContractError):
+        cache.ensure_capacity(first, 513)
+    assert first.page_table == [0]
+    cache.allocate_sequence(initial_tokens=496, explicit_kda_slot=1, explicit_pages=range(1, 32))
+
+
+@pytest.mark.parametrize("grow", [False, True])
+def test_dsa_pages_zeroed_before_reuse(grow):
+    dev = torch.device("cuda" if CUDA_AVAILABLE else "cpu")
+    cache = K31HybridStateCache(
+        _small_hybrid_config(), device=dev, require_cuda_kernels=CUDA_AVAILABLE
+    )
+    old = cache.allocate_sequence(initial_tokens=1)
+    slots = torch.tensor([0], device=dev)
+    payload = cache.read_dsa_tokens(3, slots)
+    cache.write_dsa_tokens(3, *(torch.ones_like(t) for t in payload), slots)
+    assert all(t.count_nonzero() for t in cache.read_dsa_tokens(3, slots))
+    cache.free_sequence(old)
+    new = cache.allocate_sequence(initial_tokens=0 if grow else 1)
+    cache.ensure_capacity(new, 1)
+    assert new.page_table == [0]
+    assert all(not t.count_nonzero() for t in cache.read_dsa_tokens(3, slots))
+
+
+@pytest.mark.parametrize("top_k", [0, -1])
+def test_sparse_step_rejects_invalid_top_k(top_k):
+    x = torch.ones(1, 1)
+    with pytest.raises(HybridCacheContractError, match="top_k"):
+        dsa_cached_sparse_step_exact(
+            x[:, None], x, x, x[:, None].byte(), x, top_k=top_k, causal_lengths=[1]
+        )
+
+
+@pytest.mark.parametrize("prefix", [0, 1, 3])
+def test_prefix_requires_matching_kda_state(prefix):
+    cache = K31HybridStateCache(_small_hybrid_config(), device="cpu")
+    src = cache.allocate_sequence(initial_tokens=2)
+    src.seq_len = 2
+    with pytest.raises(HybridCacheContractError, match="cannot rewind"):
+        cache.fork_prefix_snapshot(src, prefix_tokens=prefix)

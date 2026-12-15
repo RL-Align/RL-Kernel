@@ -247,6 +247,9 @@ std::vector<torch::Tensor> k31_mm_rl_grpo_loss_cuda(torch::Tensor logp, torch::T
   TORCH_CHECK(logp.is_contiguous() && old_logp.is_contiguous() && labels.is_contiguous() &&
                   cu.is_contiguous() && adv.is_contiguous(),
               "all tensors must be contiguous");
+  TORCH_CHECK(old_logp.device() == logp.device() && labels.device() == logp.device() &&
+                  cu.device() == logp.device() && adv.device() == logp.device(),
+              "all loss tensors must be on one device");
   const c10::cuda::CUDAGuard guard(logp.device());
   const int S = static_cast<int>(adv.size(0));
   auto fopt = logp.options();
@@ -254,19 +257,19 @@ std::vector<torch::Tensor> k31_mm_rl_grpo_loss_cuda(torch::Tensor logp, torch::T
   auto dlogp = torch::empty_like(logp);
   auto loss = torch::empty({1}, fopt);
   auto stats = torch::empty({4}, fopt);
+  auto cu_h = cu.cpu();
+  const int32_t* cuh = cu_h.data_ptr<int32_t>();
+  TORCH_CHECK(cuh[0] == 0 && cuh[S] == logp.numel(), "cu must cover exactly all tokens");
   if (S == 0) {
     dlogp.zero_();
     loss.zero_();
     stats.zero_();
     return {loss, dlogp, stats};
   }
-  // Chunk table from the sequence boundaries (one tiny D2H of cu; depends only on the lengths).
-  auto cu_h = cu.cpu();
-  const int32_t* cuh = cu_h.data_ptr<int32_t>();
   std::vector<int32_t> cs(S + 1, 0);
   for (int s = 0; s < S; ++s) {
-    const int len = cuh[s + 1] - cuh[s];
-    TORCH_CHECK(len >= 0, "cu must be non-decreasing");
+    const int64_t len = static_cast<int64_t>(cuh[s + 1]) - cuh[s];
+    TORCH_CHECK(len >= 0 && cuh[s + 1] <= logp.numel(), "cu must be non-decreasing");
     cs[s + 1] = cs[s] + (len + kChunk - 1) / kChunk;
   }
   const int nc = cs[S];

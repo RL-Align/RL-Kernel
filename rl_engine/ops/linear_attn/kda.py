@@ -54,7 +54,8 @@ def _gate_mode_id(contract: KDAContract) -> int:
 
 def _ckpt_offsets(boundaries: tuple[int, ...], interval: int, device) -> tuple[torch.Tensor, int]:
     counts = [
-        (end - start + interval - 1) // interval for start, end in zip(boundaries, boundaries[1:])
+        (end - start + interval - 1) // interval
+        for start, end in zip(boundaries, boundaries[1:], strict=False)
     ]
     offsets, total = [], 0
     for c in counts:
@@ -236,7 +237,7 @@ def _prepare(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, initial_sta
     boundaries = contract.validate(q, k, v, g, beta, A_log, dt_bias, cu_seqlens, initial_state)
     if cu_dev is None:
         cu_dev = torch.tensor(boundaries, dtype=torch.int32, device=q.device)
-    tensors = tuple(x.contiguous() for x in (q, k, v, g, beta))
+    tensors = tuple(x.contiguous() for x in (q, k, v, g, beta, A_log, dt_bias))
     return tensors, boundaries, cu_dev
 
 
@@ -265,14 +266,16 @@ def kda_recurrent(
     ``ckpt_interval`` only trades memory for recompute: gradients are
     bitwise independent of it.
     """
-    (q, k, v, g, beta), boundaries, cu_dev = _prepare(
+    (q, k, v, g, beta, A_log, dt_bias), boundaries, cu_dev = _prepare(
         q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, initial_state, impl
     )
     if not isinstance(ckpt_interval, int) or ckpt_interval <= 0:
         raise ValueError("ckpt_interval must be a positive integer")
     out_dtype = v.dtype if out_dtype is None else out_dtype
     return _KDARecurrentFn.apply(
-        q, k, v, g, beta, A_log, dt_bias, initial_state, cu_dev, boundaries, contract, impl,
+        q, k, v, g, beta, A_log, dt_bias,
+        None if initial_state is None else initial_state.contiguous(),
+        cu_dev, boundaries, contract, impl,
         ckpt_interval, out_dtype, output_final_state,
     )  # fmt: skip
 
@@ -311,7 +314,7 @@ def kda_decode_(
     cu_dev = None
     if cu_seqlens is None:
         cu_seqlens, cu_dev = _unit_cu_seqlens(T, q.device)
-    (q, k, v, g, beta), boundaries, cu_dev = _prepare(
+    (q, k, v, g, beta, A_log, dt_bias), boundaries, cu_dev = _prepare(
         q, k, v, g, beta, A_log, dt_bias, cu_seqlens, contract, None, impl, cu_dev
     )
     N = len(boundaries) - 1

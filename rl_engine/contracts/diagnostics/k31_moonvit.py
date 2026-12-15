@@ -18,12 +18,13 @@ from types import MappingProxyType
 from typing import Any
 
 from rl_engine.contracts.diagnostics.modules import ModuleDebugAxis
+from rl_engine.contracts.operators.k31_moonvit import STAGES
 
 MODULE = "k31_moonvit"
 SCHEMA_VERSION = "rlkernel.k31_moonvit.v1"
 
 #: Boundaries recorded per image, in execution order; the first divergent one localises a drift.
-BOUNDARIES = ("patch_embed", "layer0..layer26", "final_norm", "projector")
+BOUNDARIES = STAGES
 
 K31_MOONVIT_AXES: tuple[ModuleDebugAxis, ...] = (
     ModuleDebugAxis(

@@ -96,7 +96,7 @@ def test_pos_add_edge_alignment_and_pack_invariance(table, time_w):
     pack = _meta(grids, merge=(1, 1))
     x = torch.randn(pack.in_rows, 1024).to(torch.bfloat16).to(DEV)
     full = O.k31_moonvit_pos_add(x, table, time_w, pack)
-    for g, (r0, r1) in zip(grids, pack.row_ranges):
+    for g, (r0, r1) in zip(grids, pack.row_ranges, strict=True):
         p1 = _meta([g], merge=(1, 1))
         # unaligned source pointer: copy the rows into a shifted buffer
         alone = O.k31_moonvit_pos_add(x[r0:r1].contiguous(), table, time_w, p1)
@@ -129,7 +129,7 @@ def test_patchify_byte_equal_to_processor_path():
 
 def test_patchify_multiframe_and_full_byte_range():
     # every uint8 value on every channel, t = 3 frames
-    pix = np.arange(3 * 28 * 28 * 3, dtype=np.int64) % 256
+    pix: np.ndarray = np.arange(3 * 28 * 28 * 3, dtype=np.int64) % 256
     prep = R.PreparedImage(
         pix.astype(np.uint8).reshape(3, 28, 28, 3),
         (3, 2, 2),
@@ -212,7 +212,7 @@ def test_merge_pool_pack_invariance_and_counts():
     x = torch.randn(pack.in_rows, 1024).to(torch.bfloat16).to(DEV)
     full = O.k31_moonvit_merge_pool(x, pack)
     o = 0
-    for g, (r0, r1), n in zip(grids, pack.row_ranges, pack.soft_counts):
+    for g, (r0, r1), n in zip(grids, pack.row_ranges, pack.soft_counts, strict=True):
         alone = O.k31_moonvit_merge_pool(x[r0:r1].contiguous(), _meta([g]))
         assert ne(alone, full[o : o + n]) == 0
         o += n
@@ -287,7 +287,7 @@ def test_flash_attention_backend_is_pinned_deterministic_and_pack_invariant():
         for s in sizes
     ]
     first = []
-    for (q, k, v), s in zip(imgs, sizes):
+    for (q, k, v), s in zip(imgs, sizes, strict=True):
         out = torch.empty(s, 1536, dtype=torch.bfloat16, device=DEV)
         O.strict_attention_image(q, k, v, out, "flash")
         first.append(out)
@@ -412,3 +412,13 @@ def test_missing_extension_symbol_fails_closed(monkeypatch):
         O.k31_moonvit_merge_pool(
             torch.zeros(4, 1024, dtype=torch.bfloat16, device=DEV), _meta([(1, 2, 2)])
         )
+
+
+def test_packed_pixel_offsets_are_derived_and_checked():
+    grids = [(1, 2, 2), (2, 2, 2)]
+    size = 4 * CFG.patch_elems
+    assert _meta(grids).meta[:, 4].tolist() == [0, size]
+    assert torch.equal(_meta(grids, pix_bytes=[size, 2 * size]).meta, _meta(grids).meta)
+    for malformed in ([size], [size - 1, 2 * size + 1], [-1, 2 * size]):
+        with pytest.raises(ValueError, match="pix_bytes"):
+            _meta(grids, pix_bytes=malformed)

@@ -50,3 +50,23 @@ def test_negative_controls_are_detected(result):
     for rid in ("A1", "A2", "A3", "A4"):
         row = next(r for r in result["rows"] if r["id"] == rid)
         assert row["category"] == "root_cause" and row["passed"], rid
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cross_request_attention_fails_alignment(monkeypatch, reverse):
+    from rl_engine.validation.k31_vision import merge_alignment as alignment
+
+    original = alignment.dense_attention_mask
+
+    def leak(cu):
+        mask = original(cu)
+        boundary = int(cu[1])
+        i, j = (0, boundary) if reverse else (boundary, 0)
+        mask[i, j] = True
+        return mask
+
+    monkeypatch.setattr(alignment, "dense_attention_mask", leak)
+    si = alignment.StandIn("cuda", alignment.CONTRACT.hidden_size, 0)
+    result = alignment.row_a0(si, alignment.make_requests(0))
+    assert not result["checks"]["attention_mask_identical"]
+    assert not result["passed"]

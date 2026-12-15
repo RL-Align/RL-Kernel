@@ -22,6 +22,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 
@@ -284,7 +285,7 @@ inline uint64_t k31_canonical_dtype_tag(c10::ScalarType st) {
     case c10::ScalarType::Float8_e5m2:
       return 12ULL;
     default:
-      return 1000ULL + static_cast<uint64_t>(static_cast<int64_t>(st));
+      TORCH_CHECK_TYPE(false, "Unsupported dtype for k31_row_fingerprint: ", st);
   }
 }
 
@@ -319,6 +320,7 @@ torch::Tensor k31_row_fingerprint_cuda(torch::Tensor x) {
 }
 
 torch::Tensor k31_row_fingerprint_diff_cuda(torch::Tensor hash_a, torch::Tensor hash_b) {
+  TORCH_CHECK(hash_a.device() == hash_b.device(), "hash tensors must be on the same device");
   TORCH_CHECK(hash_a.is_cuda() && hash_b.is_cuda(),
               "k31_row_fingerprint_diff_cuda: inputs must be CUDA tensors");
   TORCH_CHECK(hash_a.is_contiguous() && hash_b.is_contiguous(),

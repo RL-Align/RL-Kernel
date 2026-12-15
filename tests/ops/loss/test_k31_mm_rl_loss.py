@@ -183,3 +183,11 @@ def test_fails_closed_without_symbol(monkeypatch):
     logp, old, lab, cu, adv = _case((10,), 9)
     with pytest.raises(RuntimeError, match="rebuild"):
         L.k31_mm_rl_grpo_loss(logp, old, lab, cu, adv)
+
+
+@pytest.mark.parametrize("bounds", [[-1, 2, 4], [0, 2, 5], [0, 2, 3], [0, 5, 4]])
+def test_invalid_chunk_boundaries(bounds):
+    args = _case([2, 2])
+    args[3] = torch.tensor(bounds, device=DEV, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="cu must"):
+        L.k31_mm_rl_grpo_loss(*args)
