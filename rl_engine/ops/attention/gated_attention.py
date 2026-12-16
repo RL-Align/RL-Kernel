@@ -149,6 +149,8 @@ def _validate_paged(
     if not 1 <= batch <= 65535:
         raise ValueError("paged attention requires 1 to 65535 sequences")
     if q.is_cuda:
+        _check_device(q)
+        # Both validation kernels guard the device of cu_seqlens_q.
         # One launch and one host read, including the error flags. No trust in padded IDs.
         packed = (
             _triton().check_pages(cu_seqlens_q, seq_lens, block_table, pages)
@@ -173,7 +175,8 @@ def _validate_paged(
             raise ValueError("each seq_len must cover its new tokens and fit the block table")
     if outside:
         raise ValueError("block_table references a page outside the cache")
-    _check_device(q)
+    if not q.is_cuda:
+        _check_device(q)
     return host[: batch + 1], kv
 
 
